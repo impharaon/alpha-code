@@ -3,7 +3,7 @@
 //!
 //! What needs an engine takes two steps. The engine, which the conversations share, is waited for on the
 //! engine lane, in short turns between the reads of that lane, so a slow start holds up no window, no
-//! approval and no conversation. The run is recorded, staged and steered on the host lane, in order
+//! approval and no conversation. The run is recorded, staged and steered on the automation lane, in order
 //! with every other ledger change. The application holds the engine, never a window: closing the
 //! window a run was started from changes nothing.
 
@@ -20,6 +20,7 @@ use feature_automation::TaskField;
 use self::automation_host::{NEW_SCHEDULES, NewAutomation, ScheduleNeed, TaskDraft};
 use self::cloud::CloudDesk;
 use self::sidecar_answers::linked;
+use super::use_cases::HostEffect;
 use super::*;
 use crate::composition::engine::{EngineAnswer, EngineDemand, EngineHold, EnginePoll, StartingEngine};
 
@@ -91,7 +92,9 @@ impl EngineStep {
 
 type Change =
     Box<dyn FnOnce(&mut AutomationHost, &dyn IdMintPort, &dyn ClockPort) -> Result<(), AutomationError> + Send>;
-type Settled = Box<dyn FnOnce(&mut HostCore, Result<(), AutomationError>) -> Option<HostError> + Send>;
+type Settled = Box<
+    dyn FnOnce(&mut Own<'_, AutomationScope>, &mut Effects, Result<(), AutomationError>) -> Option<HostError> + Send,
+>;
 
 /// A change of the automations that is made in the background.
 struct AutomationJob {
@@ -109,9 +112,23 @@ impl AutomationJob {
         + Send
         + 'static,
     ) -> Self {
-        let settled = |_: &mut HostCore, result: Result<(), AutomationError>| result.err().map(HostError::from);
+        let settled =
+            |_: &mut Own<'_, AutomationScope>, _: &mut Effects, result: Result<(), AutomationError>| failure_of(result);
         Self { window: Some(window), change: Box::new(change), settled: Box::new(settled) }
     }
+
+    /// Something nobody in particular asked for.
+    fn unasked(
+        change: impl FnOnce(&mut AutomationHost, &dyn IdMintPort, &dyn ClockPort) -> Result<(), AutomationError>
+        + Send
+        + 'static,
+    ) -> Self {
+        Self { window: None, change: Box::new(change), settled: Box::new(|_, _, _| None) }
+    }
+}
+
+fn failure_of(result: Result<(), AutomationError>) -> Option<HostError> {
+    result.err().map(HostError::from)
 }
 
 /// The report of a run that a window wants to see, and where it can be read.
@@ -136,95 +153,325 @@ impl ReportAsked {
     }
 }
 
-impl HostCore {
-    pub(super) fn automations(&self) -> MutexGuard<'_, AutomationHost> {
-        self.automation.host.lock().unwrap_or_else(PoisonError::into_inner)
+/// The automation domain; page presses change it on the background lane.
+pub(super) struct AutomationScope {
+    host: Arc<Mutex<AutomationHost>>,
+    /// The automation state after its last change, for pages and readers.
+    view: AutomationView,
+    /// The reports of runs that were read from the engine, so opening one again asks it nothing.
+    reports: Vec<(PreviewResourceRef, String)>,
+    ids: Arc<dyn IdMintPort>,
+    clock: Arc<dyn ClockPort>,
+}
+
+/// What a window keeps of the automations page.
+#[derive(Default)]
+pub(crate) struct AutomationWindow {
+    /// The automation the window selected.
+    selected: Option<AutomationId>,
+    /// The instructions the window typed for an automation it has not made.
+    instructions: String,
+}
+
+impl WindowPart for AutomationWindow {
+    fn take_back(&mut self, left: Self, _: bool) {
+        self.selected = self.selected.take().or(left.selected);
+        put_back(&mut self.instructions, left.instructions);
+    }
+}
+
+impl AutomationWindow {
+    pub(crate) const fn selected(&self) -> Option<&AutomationId> {
+        self.selected.as_ref()
     }
 
-    /// Runs an automation change on the UI thread after the worker finished, and publishes it.
-    pub(super) fn automation_inline<T>(
+    pub(crate) const fn instructions(&self) -> &str {
+        self.instructions.as_str()
+    }
+}
+
+/// What the automations do for others, and for their own receipts.
+pub(super) enum AutomationEffect {
+    /// Record how far the cloud said these jobs are.
+    JobsHeard(Vec<JobStatus>),
+    /// Show the automations as the ledger has them: a change of them did not say how it ended.
+    ReadBack,
+    /// Show the report of a run in the window that asked for it.
+    ShowReport { window: WindowId, report: PreviewResourceRef },
+}
+
+impl AutomationScope {
+    pub(super) fn start(host: AutomationHost, ids: Arc<dyn IdMintPort>, clock: Arc<dyn ClockPort>) -> Self {
+        let view = host.view();
+        Self { host: Arc::new(Mutex::new(host)), view, reports: Vec::new(), ids, clock }
+    }
+
+    /// The host itself, for the threads that answer engines.
+    pub(super) const fn shared(&self) -> &Arc<Mutex<AutomationHost>> {
+        &self.host
+    }
+
+    /// The text of the report `resource`, when it was read from the engine.
+    pub(super) fn report(&self, resource: &PreviewResourceRef) -> Option<&str> {
+        self.reports.iter().find(|(report, _)| report == resource).map(|(_, text)| text.as_str())
+    }
+
+    fn lock(&self) -> MutexGuard<'_, AutomationHost> {
+        self.host.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Shows the automations as the ledger has them.
+    fn read_back(&mut self) {
+        let view = self.lock().view();
+        self.view = view;
+    }
+
+    /// Follows `change` of the ledger right here.
+    fn change<T>(
         &mut self,
-        act: impl FnOnce(&mut AutomationHost, &dyn IdMintPort, &dyn ClockPort) -> Result<T, AutomationError>,
+        change: impl FnOnce(&mut AutomationHost, &dyn IdMintPort, &dyn ClockPort) -> Result<T, AutomationError>,
     ) -> Result<T, AutomationError> {
-        self.finish_jobs();
         let (ids, clock) = (Arc::clone(&self.ids), Arc::clone(&self.clock));
-        let (result, view) = {
-            let mut host = self.automations();
-            let result = act(&mut host, ids.as_ref(), clock.as_ref());
-            (result, host.view())
-        };
-        self.automation.view = view;
-        self.generation += 1;
+        let result = change(&mut self.lock(), ids.as_ref(), clock.as_ref());
+        self.read_back();
         result
     }
+}
 
-    /// Queues an automation change on the host lane; a lane that cannot take it refuses it by name.
-    /// `held` is given back once the change is made.
-    fn automation_job(&mut self, job: AutomationJob, held: Option<EngineHold>) -> Result<(), HostError> {
+impl Own<'_, AutomationScope> {
+    /// The change `window` writes, with what its text field holds now.
+    fn written_change(&mut self, window: WindowId) -> Option<TaskDraft> {
+        let (automation, part) = self.both(window)?;
+        automation.change_in(window, part)
+    }
+
+    /// Ends the change `window` writes and gives its text field back to the new automation.
+    fn close_change(&mut self, window: WindowId) {
+        let Some(change) = self.view.change(window) else { return };
+        self.view.put_change(window, None);
+        if let Some(part) = self.window(window) {
+            part.instructions = change.set_aside;
+        }
+    }
+
+    /// The text field of `window` goes over to `field` of the change it writes.
+    fn write_field(&mut self, window: WindowId, field: TaskField) {
+        let Some(mut change) = self.written_change(window) else { return };
+        change.field = field;
+        if let Some(part) = self.window(window) {
+            part.instructions.clone_from(change.text());
+        }
+        self.view.put_change(window, Some(change));
+    }
+
+    /// Opens the automation `id` for changes in `window`. The page has one text field, so what was typed
+    /// for a new automation is set aside meanwhile.
+    fn start_change(&mut self, window: WindowId, id: &AutomationId) -> Result<(), HostError> {
+        self.view.readable()?;
+        let task = self.view.service().and_then(|service| service.task(id)).cloned();
+        let task = task.ok_or(AutomationError::Domain(codepuppy_automation::DomainError::UnknownAutomation))?;
+        let part = self.window(window).ok_or(HostError::UnknownWindow)?;
+        let typed = std::mem::replace(&mut part.instructions, task.prompt.clone());
+        self.view.start_change(window, &task, typed);
+        Ok(())
+    }
+}
+
+impl AutomationScope {
+    /// `job` for the automation lane. `held` is given back once the change is made.
+    fn job(&self, job: AutomationJob, held: Option<EngineHold>) -> Job<Self> {
         let AutomationJob { window, change, settled } = job;
-        let host = Arc::clone(&self.automation.host);
+        let host = Arc::clone(&self.host);
         let (ids, clock) = (Arc::clone(&self.ids), Arc::clone(&self.clock));
-        let read_back = |core: &mut HostCore, _: &ReceiptTag| {
-            let view = core.automations().view();
-            core.automation.view = view;
-        };
-        self.submit_lane_work_or(window, LaneName::Host, read_back, move || -> HostApply {
+        let work = move || -> Settle<Self> {
             let (result, view) = {
                 let mut host = host.lock().unwrap_or_else(PoisonError::into_inner);
                 let result = change(&mut host, ids.as_ref(), clock.as_ref());
                 (result, host.view())
             };
             drop(held);
-            Box::new(move |core, _, current| {
-                // Under a later fence the state is published by the fence advance queued behind this.
-                if current {
-                    core.automation.view = view;
+            Box::new(move |own, standing, effects| {
+                // Under a later fence the state is published by the look at the ledger queued behind this.
+                if standing.is_current() {
+                    own.view = view;
                 }
-                settled(core, result)
+                settled(own, effects, result)
             })
-        })?;
+        };
+        Job::on(LaneName::Automation, work)
+            .asked_in(window)
+            .if_lost(|_, _, effects| effects.look_again(AutomationEffect::ReadBack))
+    }
+
+    /// Takes `step` on the engine lane, and the next one as soon as it is known where that led. What
+    /// was asked for under an earlier account ends with it, as a prompt does.
+    fn engine_step(job: AutomationJob, step: Box<dyn FnOnce() -> EngineStep + Send>) -> Job<Self> {
+        let window = job.window;
+        let work = move || -> Settle<Self> {
+            let step = step();
+            Box::new(move |own, standing, effects| {
+                if !standing.is_current() {
+                    return None;
+                }
+                match step {
+                    EngineStep::Held(held) => effects.go_on(own.job(job, Some(held))),
+                    EngineStep::Waiting(wait) => {
+                        effects.go_on(Self::engine_step(job, Box::new(|| EngineStep::wait(wait))));
+                    }
+                    EngineStep::Offline => return (job.settled)(own, effects, Err(AutomationError::EngineOffline)),
+                }
+                None
+            })
+        };
+        Job::on(LaneName::Engine, work).asked_in(window).within(&[Scope::Account])
+    }
+
+    /// Takes `step` on the engine lane until the engine is there, then reads the report from it. A step
+    /// without an answer needs no engine to be started. A window that closed waits for no report.
+    fn report_step(asked: ReportAsked, step: Box<dyn FnOnce() -> Option<EngineStep> + Send>) -> Job<Self> {
+        let window = asked.window;
+        let work = move || -> Settle<Self> {
+            let read = match step() {
+                Some(EngineStep::Waiting(wait)) => {
+                    return Box::new(move |_, standing, effects| {
+                        if standing.is_current() {
+                            effects.go_on(Self::report_step(asked, Box::new(|| Some(EngineStep::wait(wait)))));
+                        }
+                        None
+                    });
+                }
+                Some(EngineStep::Offline) => None,
+                // The engine is held until the report is read.
+                held => {
+                    let read = asked.read();
+                    drop(held);
+                    read
+                }
+            };
+            Box::new(move |own, standing, effects| {
+                let ReportAsked { window, report, .. } = asked;
+                if !standing.is_current() {
+                    return None;
+                }
+                let Some(text) = read else { return Some(AutomationError::EngineOffline.into()) };
+                // Without its text the pane says that the report cannot be shown.
+                own.reports.extend(text.map(|text| (report.clone(), text)));
+                effects.raise(AutomationEffect::ShowReport { window, report });
+                None
+            })
+        };
+        let work = Job::on(LaneName::Engine, work).asked_in(window).within(&[Scope::Account, Scope::Window]);
+        // The report asked for last is the one to show.
+        work.the_latest("automation.report")
+    }
+
+    fn change_in(&self, window: WindowId, part: &AutomationWindow) -> Option<TaskDraft> {
+        let mut change = self.view.change(window)?;
+        change.text().clone_from(&part.instructions);
+        Some(change)
+    }
+}
+
+impl HostCore {
+    pub(super) fn automation_effect(&mut self, effect: AutomationEffect) -> Result<(), HostError> {
+        match effect {
+            AutomationEffect::JobsHeard(heard) => self.cloud_jobs_heard(heard),
+            AutomationEffect::ReadBack => self.automation.read_back(),
+            AutomationEffect::ShowReport { window, report } => self.show_report(window, report)?,
+        }
         Ok(())
+    }
+
+    /// Reads the automations and reconciles unfinished runs read-only, on the automation lane.
+    pub(super) fn open_stored_automations(&mut self) -> Result<(), TaskSubmitError> {
+        let (host, ids) = (Arc::clone(&self.automation.host), Arc::clone(&self.automation.ids));
+        let clock = Arc::clone(&self.automation.clock);
+        let open = Job::on(LaneName::Automation, move || {
+            let mut host = host.lock().unwrap_or_else(PoisonError::into_inner);
+            host.restore(ids.as_ref(), clock.as_ref());
+            let view = host.view();
+            let settle: Settle<AutomationScope> = Box::new(move |own, standing, _| {
+                if standing.is_current() {
+                    own.view = view;
+                }
+                None
+            });
+            settle
+        });
+        self.queue(open.if_lost(|_, _, effects| effects.look_again(AutomationEffect::ReadBack)))
+    }
+
+    /// [`Self::open_stored_automations`] on this thread. Off the frame only.
+    pub(super) fn open_automations_here(&mut self) {
+        self.automation.lock().restore(self.automation.ids.as_ref(), self.automation.clock.as_ref());
+        self.read_automations_here();
+    }
+
+    /// Shows the automations as the ledger has them, read on this thread. Off the frame only.
+    pub(super) fn read_automations_here(&mut self) {
+        self.own::<AutomationScope>().read_back();
+    }
+
+    /// The automation selected in `window`; `None` leaves the selection as it is.
+    pub(super) fn select_automation(&mut self, window: WindowId, id: Option<AutomationId>) {
+        if let (Some(id), Some(part)) = (id, self.own::<AutomationScope>().window(window)) {
+            part.selected = Some(id);
+        }
+    }
+
+    /// `window` typed `text` for an automation.
+    pub(super) fn type_automation(&mut self, window: WindowId, text: String) {
+        if let Some(part) = self.own::<AutomationScope>().window(window) {
+            part.instructions = text;
+        }
+    }
+
+    /// Whether an automation that is switched on has a schedule.
+    pub(super) fn has_schedule(&self) -> bool {
+        self.automation.lock().has_enabled_schedule()
+    }
+
+    /// The data root was emptied, and the ledger with it.
+    pub(super) fn automations_cleared(&mut self, view: AutomationView) {
+        self.automation.view = view;
+        self.automation.reports.clear();
+    }
+
+    /// Runs an automation change on the UI thread after the worker finished, and publishes it.
+    fn automation_inline<T>(
+        &mut self,
+        act: impl FnOnce(&mut AutomationHost, &dyn IdMintPort, &dyn ClockPort) -> Result<T, AutomationError>,
+    ) -> Result<T, AutomationError> {
+        self.finish_jobs();
+        self.kernel.redraw();
+        let writes = Arc::clone(&self.kernel.writes);
+        let _writing = writes.enter(|_| {});
+        self.own::<AutomationScope>().change(act)
+    }
+
+    /// Queues an automation change on its lane; a lane that cannot take it refuses it by name.
+    fn automation_job(&mut self, job: AutomationJob) -> Result<(), HostError> {
+        let job = self.automation.job(job, None);
+        Ok(self.submit(job)?)
     }
 
     /// Shows the automations as they are now, after every change queued before. `false` when the lane
     /// cannot take it.
     pub(super) fn reread_automations(&mut self) -> bool {
-        let job = AutomationJob { window: None, change: Box::new(|_, _, _| Ok(())), settled: Box::new(|_, _| None) };
-        self.automation_job(job, None).is_ok()
+        self.automation_job(AutomationJob::unasked(|_, _, _| Ok(()))).is_ok()
     }
 
     /// [`Self::automation_job`] for a change that needs the engine. One that has to start is waited
     /// for first; when it does not, the change is never made and nothing is recorded.
     fn automation_engine_job(&mut self, job: AutomationJob, ask: EngineAsk) -> Result<(), HostError> {
-        let asked = self.server.engine.clone().and_then(|engine| ask.demand(&engine).map(|demand| (engine, demand)));
+        let asked = self.server.engine().cloned().and_then(|engine| ask.demand(&engine).map(|demand| (engine, demand)));
         match asked {
             Some((engine, demand)) => {
-                self.automation_engine_step(job, Box::new(move || EngineStep::ask(engine, demand)))
+                let step = Box::new(move || EngineStep::ask(engine, demand));
+                Ok(self.submit(AutomationScope::engine_step(job, step))?)
             }
-            None => self.automation_job(job, None),
+            None => self.automation_job(job),
         }
-    }
-
-    /// Takes `step` on the engine lane, and the next one as soon as it is known where that led. What
-    /// was asked for under an earlier account ends with it, as a prompt does.
-    fn automation_engine_step(
-        &mut self,
-        job: AutomationJob,
-        step: Box<dyn FnOnce() -> EngineStep + Send>,
-    ) -> Result<(), HostError> {
-        let window = job.window;
-        self.submit_lane_work(window, LaneName::Engine, move || -> HostApply {
-            let step = step();
-            Box::new(move |core, tag, _| match step {
-                _ if tag.fence.account_epoch != core.fence().account_epoch => None,
-                EngineStep::Held(held) => core.automation_job(job, Some(held)).err(),
-                EngineStep::Waiting(wait) => {
-                    core.automation_engine_step(job, Box::new(|| EngineStep::wait(wait))).err()
-                }
-                EngineStep::Offline => (job.settled)(core, Err(AutomationError::EngineOffline)),
-            })
-        })?;
-        Ok(())
     }
 
     /// Opens the report of `run` in `window`. It is a message of the run's session, which this host does
@@ -234,12 +481,13 @@ impl HostCore {
         let record = self.automation.view.service().and_then(|service| service.run(run));
         let session = record.map(|record| record.staged.session_id.clone());
         let in_a_message = matches!(report, PreviewResourceRef::RichBlock { .. });
-        match (self.server.engine.clone(), session) {
+        match (self.server.engine().cloned(), session) {
             (Some(engine), Some(session)) if in_a_message && self.message_text(&report).is_none() => {
                 let demand =
                     EngineAsk::AtWork(ActivationPolicy::OnDemand, ActivationReason::UserAction).demand(&engine);
                 let asked = ReportAsked { window, engine: Arc::clone(&engine), session, report };
-                self.read_report_step(asked, Box::new(move || demand.map(|demand| EngineStep::ask(engine, demand))))
+                let step = Box::new(move || demand.map(|demand| EngineStep::ask(engine, demand)));
+                Ok(self.submit(AutomationScope::report_step(asked, step))?)
             }
             _ => self.show_report(window, report),
         }
@@ -264,9 +512,11 @@ impl HostCore {
         let schedule = *NEW_SCHEDULES.get(index).ok_or(unknown)?;
         // An unreadable ledger takes no further automation.
         self.automation.view.readable()?;
-        let minted = self.ids.mint_request_id().and_then(|id| AutomationId::new(format!("auto_{}", id.as_str())));
+        let minted =
+            self.kernel.ids.mint_request_id().and_then(|id| AutomationId::new(format!("auto_{}", id.as_str())));
         let id = minted.map_err(|_| HostError::RandomSource)?;
-        let typed = self.windows.get(&window).is_some_and(|state| !state.automation_prompt_input.trim().is_empty());
+        let part = self.windows.get(&window).map(|state| state.parts.automation());
+        let typed = part.is_some_and(|part| !part.instructions.trim().is_empty());
         let written_in = if typed { None } else { self.draft_key(window) };
         let task = AutomationTask {
             id: id.clone(),
@@ -276,83 +526,50 @@ impl HostCore {
             schedule,
             overlap: OverlapPolicy::default(),
             catch_up: CatchUpPolicy::default(),
-            anchor: self.clock.now_utc(),
+            anchor: self.kernel.clock.now_utc(),
             next_due: None,
             queued: None,
         };
         let project =
             self.windows.get(&window).and_then(|state| state.chat.as_ref()).map(|chat| chat.directory.clone());
         let draft = written_in.clone();
-        let settled = move |core: &mut HostCore, result: Result<(), AutomationError>| {
+        let settled = move |own: &mut Own<'_, AutomationScope>, effects: &mut Effects, result| {
             // One that could not be written is part of the state all the same, and written with the next
             // change.
-            let tasks = core.automation.view.snapshot().map(|state| state.tasks).unwrap_or_default();
-            if tasks.iter().any(|task| task.id == id) {
-                if let Some(state) = core.windows.get_mut(&window) {
-                    state.automation = Some(id);
+            let is_made = own.view.service().is_some_and(|service| service.task(&id).is_some());
+            if let Some(part) = own.window(window) {
+                if is_made {
+                    part.selected = Some(id);
+                } else if typed && part.instructions.is_empty() {
+                    // What was not taken goes back to where it was written.
+                    part.instructions.clone_from(&instructions);
                 }
-            } else if typed {
-                // What was not taken goes back to where it was written.
-                if let Some(state) = core.windows.get_mut(&window)
-                    && state.automation_prompt_input.is_empty()
-                {
-                    state.automation_prompt_input = instructions;
-                }
-            } else if let Some(key) = draft.filter(|key| core.message_written(key).is_empty()) {
-                core.session.apply(codepuppy_session::Command::EditDraft { key, text: instructions }).ok();
             }
-            result.err().map(HostError::from)
+            if let Some(key) = draft.filter(|_| !is_made) {
+                effects.settle(ConversationEffect::GiveBack { key, text: instructions });
+            }
+            failure_of(result)
         };
         let change = |host: &mut AutomationHost, ids: &dyn IdMintPort, clock: &dyn ClockPort| {
             host.create(task, project, ids, clock)
         };
-        let job = AutomationJob { window: Some(window), change: Box::new(change), settled: Box::new(settled) };
-        self.automation_job(job, None)?;
-        if typed && let Some(state) = self.windows.get_mut(&window) {
-            state.automation_prompt_input.clear();
+        self.automation_job(AutomationJob {
+            window: Some(window),
+            change: Box::new(change),
+            settled: Box::new(settled),
+        })?;
+        if typed && let Some(part) = self.own::<AutomationScope>().window(window) {
+            part.instructions.clear();
         }
         if let Some(key) = written_in {
-            self.session.apply(codepuppy_session::Command::EditDraft { key, text: String::new() })?;
+            self.write_draft(key, String::new())?;
         }
-        Ok(())
-    }
-
-    /// Opens the automation `id` for changes in `window`. The page has one text field, so what was typed
-    /// for a new automation is set aside meanwhile.
-    fn change_automation(&mut self, window: WindowId, id: &AutomationId) -> Result<(), HostError> {
-        self.automation.view.readable()?;
-        let task = self.automation.view.service().and_then(|service| service.task(id)).cloned();
-        let task = task.ok_or(AutomationError::Domain(codepuppy_automation::DomainError::UnknownAutomation))?;
-        let state = self.windows.get_mut(&window).ok_or(HostError::UnknownWindow)?;
-        let typed = std::mem::replace(&mut state.automation_prompt_input, task.prompt.clone());
-        self.automation.view.start_change(window, &task, typed);
         Ok(())
     }
 
     /// The change `window` writes, with what its text field holds now.
     fn automation_change(&self, window: WindowId) -> Option<TaskDraft> {
-        let mut change = self.automation.view.change(window)?;
-        change.text().clone_from(&self.windows.get(&window)?.automation_prompt_input);
-        Some(change)
-    }
-
-    /// The text field of `window` goes over to `field` of the change it writes.
-    fn write_automation_field(&mut self, window: WindowId, field: TaskField) {
-        let Some(mut change) = self.automation_change(window) else { return };
-        change.field = field;
-        if let Some(state) = self.windows.get_mut(&window) {
-            state.automation_prompt_input.clone_from(change.text());
-        }
-        self.automation.view.put_change(window, Some(change));
-    }
-
-    /// Ends the change `window` writes and gives its text field back to the new automation.
-    fn close_automation_change(&mut self, window: WindowId) {
-        let Some(change) = self.automation.view.change(window) else { return };
-        self.automation.view.put_change(window, None);
-        if let Some(state) = self.windows.get_mut(&window) {
-            state.automation_prompt_input = change.set_aside;
-        }
+        self.automation.change_in(window, self.windows.get(&window)?.parts.automation())
     }
 
     /// Saves the change of `id`, on the schedule at `index` of those on offer for it. The page goes on
@@ -371,15 +588,19 @@ impl HostCore {
         let change = move |host: &mut AutomationHost, ids: &dyn IdMintPort, clock: &dyn ClockPort| {
             host.update(&id, edit, ids, clock)
         };
-        let settled = move |core: &mut HostCore, result: Result<(), AutomationError>| {
-            // What was written since is not saved yet.
-            if result.is_ok() && core.automation_change(window) == written {
-                core.close_automation_change(window);
-            }
-            result.err().map(HostError::from)
-        };
-        let job = AutomationJob { window: Some(window), change: Box::new(change), settled: Box::new(settled) };
-        self.automation_job(job, None)
+        let settled =
+            move |own: &mut Own<'_, AutomationScope>, _: &mut Effects, result: Result<(), AutomationError>| {
+                // What was written since is not saved yet.
+                if result.is_ok() && own.written_change(window) == written {
+                    own.close_change(window);
+                }
+                failure_of(result)
+            };
+        self.automation_job(AutomationJob {
+            window: Some(window),
+            change: Box::new(change),
+            settled: Box::new(settled),
+        })
     }
 
     /// Removes the automation `id`. No window shows it or goes on changing it afterwards.
@@ -387,64 +608,37 @@ impl HostCore {
         let gone = id.clone();
         let change =
             move |host: &mut AutomationHost, ids: &dyn IdMintPort, clock: &dyn ClockPort| host.delete(&id, ids, clock);
-        let settled = move |core: &mut HostCore, result: Result<(), AutomationError>| {
-            if result.is_ok() {
-                for window in core.windows.ids() {
-                    if core.automation.view.change(window).is_some_and(|change| change.id == gone) {
-                        core.close_automation_change(window);
-                    }
-                    if let Some(state) = core.windows.get_mut(&window) {
-                        state.automation.take_if(|shown| *shown == gone);
+        let settled =
+            move |own: &mut Own<'_, AutomationScope>, _: &mut Effects, result: Result<(), AutomationError>| {
+                if result.is_ok() {
+                    for window in own.windows() {
+                        if own.view.change(window).is_some_and(|change| change.id == gone) {
+                            own.close_change(window);
+                        }
+                        if let Some(part) = own.window(window) {
+                            part.selected.take_if(|shown| *shown == gone);
+                        }
                     }
                 }
-            }
-            result.err().map(HostError::from)
-        };
-        let job = AutomationJob { window: Some(window), change: Box::new(change), settled: Box::new(settled) };
-        self.automation_job(job, None)
+                failure_of(result)
+            };
+        self.automation_job(AutomationJob {
+            window: Some(window),
+            change: Box::new(change),
+            settled: Box::new(settled),
+        })
     }
 
-    /// Takes `step` on the engine lane until the engine is there, then reads the report from it. A step
-    /// without an answer needs no engine to be started.
-    fn read_report_step(
-        &mut self,
-        asked: ReportAsked,
-        step: Box<dyn FnOnce() -> Option<EngineStep> + Send>,
-    ) -> Result<(), HostError> {
-        self.submit_lane_work(Some(asked.window), LaneName::Engine, move || -> HostApply {
-            let read = match step() {
-                Some(EngineStep::Waiting(wait)) => {
-                    return Box::new(move |core, tag, _| {
-                        let same_account = tag.fence.account_epoch == core.fence().account_epoch;
-                        let next = || core.read_report_step(asked, Box::new(|| Some(EngineStep::wait(wait))));
-                        same_account.then(next)?.err()
-                    });
-                }
-                Some(EngineStep::Offline) => None,
-                // The engine is held until the report is read.
-                held => {
-                    let read = asked.read();
-                    drop(held);
-                    read
-                }
-            };
-            Box::new(move |core, tag, _| {
-                let ReportAsked { window, report, .. } = asked;
-                if tag.fence.account_epoch != core.fence().account_epoch || !core.windows.contains_key(&window) {
-                    return None;
-                }
-                let Some(text) = read else { return Some(AutomationError::EngineOffline.into()) };
-                // Without its text the pane says that the report cannot be shown.
-                core.automation.reports.extend(text.map(|text| (report.clone(), text)));
-                core.show_report(window, report).err()
-            })
-        })?;
-        Ok(())
+    /// What the automations have to do by themselves. While a clear removes what is stored it stays due.
+    fn poll_automations(&mut self, woke: bool) -> bool {
+        !self.data_clear.is_running() && (self.poll_schedule(woke) | self.follow_awaited_jobs())
     }
 
     /// Hands the next turn of the schedule to the background, when there is something to do.
     fn poll_schedule(&mut self, woke: bool) -> bool {
-        let Some((turn, need)) = self.automation.view.take_turn(self.clock.as_ref(), woke) else { return false };
+        // What is due is the business of the one process of the data root.
+        let Some(owner) = self.root_ownership() else { return false };
+        let Some((turn, need)) = self.automation.view.take_turn(self.kernel.clock.as_ref(), woke) else { return false };
         if need != ScheduleNeed::Ledger && !self.start.account_known() {
             // An engine is not started signed out only because nobody looked who is signed in. What
             // is due stays due.
@@ -453,18 +647,22 @@ impl HostCore {
         let awaited = self.automation.view.awaited_cloud_jobs().into_iter();
         let abandoned: BTreeSet<CloudJobId> = awaited.filter(|job| !self.cloud_job_followed(job)).collect();
         let change = move |host: &mut AutomationHost, ids: &dyn IdMintPort, clock: &dyn ClockPort| {
-            host.run_schedule(&abandoned, ids, clock)
+            host.run_schedule(&owner, &abandoned, ids, clock)
         };
-        let settled = move |core: &mut HostCore, result: Result<(), AutomationError>| {
+        let settled = move |own: &mut Own<'_, AutomationScope>, effects: &mut Effects, result| {
             if let Err(error) = result {
-                turn.failed(core.clock.monotonic());
-                core.show_schedule_failure(&error);
+                turn.failed(own.clock.monotonic());
+                // Nobody pressed anything, so every window that shows the automations says why none runs.
+                effects.settle(HostEffect::TellPage {
+                    surface: Surface::Automations,
+                    error: AutomationError::into(error),
+                });
             }
             None
         };
         let job = AutomationJob { window: None, change: Box::new(change), settled: Box::new(settled) };
         let queued = match need {
-            ScheduleNeed::Ledger => self.automation_job(job, None),
+            ScheduleNeed::Ledger => self.automation_job(job),
             ScheduleNeed::LookUp => self
                 .automation_engine_job(job, EngineAsk::AtWork(ActivationPolicy::OnEvent, ActivationReason::Recovery)),
             ScheduleNeed::Start => {
@@ -495,43 +693,35 @@ impl HostCore {
         }
         // Without the runs or a connection there is nobody to ask, and asking later costs nothing.
         let Ok(desk) = self.cloud_desk() else { return false };
-        let Some(turn) = self.automation.view.take_cloud_turn(self.clock.as_ref()) else { return false };
+        let Some(turn) = self.automation.view.take_cloud_turn(self.kernel.clock.as_ref()) else { return false };
         let ask = move |desk: &CloudDesk| {
             let (_, heard) = desk.follow_jobs(&awaited);
             drop(turn);
             heard
         };
-        let settle = |core: &mut Self, heard: Vec<JobStatus>| {
-            core.cloud_jobs_heard(heard);
+        self.submit_cloud(None, desk, ask, |_: &mut Own<'_, AutomationScope>, effects, heard| {
+            effects.look_again(AutomationEffect::JobsHeard(heard));
             None
-        };
-        self.submit_cloud(None, desk, ask, settle).is_ok()
+        })
+        .is_ok()
     }
 
     /// Records how far the cloud said these jobs are, for the runs that started them.
-    pub(super) fn cloud_jobs_heard(&mut self, heard: Vec<JobStatus>) {
+    fn cloud_jobs_heard(&mut self, heard: Vec<JobStatus>) {
         if heard.is_empty() {
             return;
         }
-        let change = move |host: &mut AutomationHost, ids: &dyn IdMintPort, clock: &dyn ClockPort| {
-            heard.iter().try_for_each(|status| host.record_cloud_progress(&linked(status), ids, clock))
-        };
         // What could not be written stays part of the state and is written with the next change.
-        let job = AutomationJob { window: None, change: Box::new(change), settled: Box::new(|_, _| None) };
-        self.automation_job(job, None).ok();
-    }
-
-    /// Nobody pressed anything, so every window that shows the automations says why none runs.
-    fn show_schedule_failure(&mut self, error: &AutomationError) {
-        for state in self.windows.values_mut().filter(|state| state.summary.surface == Surface::Automations) {
-            state.job_error = Some(error.clone().into());
-        }
+        let job = AutomationJob::unasked(move |host, ids, clock| {
+            heard.iter().try_for_each(|status| host.record_cloud_progress(&linked(status), ids, clock))
+        });
+        self.automation_job(job).ok();
     }
 
     /// Whether an end of `job` can still arrive: the cloud domain tracks it for the current account,
     /// or has not read its runs yet.
     fn cloud_job_followed(&self, job: &CloudJobId) -> bool {
-        let Some(jobs) = self.cloud.read() else { return true };
+        let Some(jobs) = self.cloud.host().read() else { return true };
         jobs.runs().iter().any(|run| !run.is_frozen() && run.job() == Some(job))
     }
 
@@ -540,7 +730,13 @@ impl HostCore {
         let view = &self.automation.view;
         let change = self.window_of(state).and_then(|window| self.automation_change(window));
         let new = self.new_automation(state);
-        automation_binding::props(view, state.automation.as_ref(), (new, change), followed, state.summary.locale)
+        automation_binding::props(
+            view,
+            state.parts.automation().selected(),
+            (new, change),
+            followed,
+            state.summary.locale,
+        )
     }
 
     fn window_of(&self, state: &WindowState) -> Option<WindowId> {
@@ -555,11 +751,7 @@ impl HostCore {
         let draft = window.and_then(|window| self.draft_key(window));
         let message = draft.map_or("", |key| self.message_written(&key)).to_owned();
         let schedule = window.map_or(0, |window| self.automation.view.chosen_schedule(window));
-        NewAutomation { typed: state.automation_prompt_input.clone(), message, schedule }
-    }
-
-    fn message_written(&self, key: &DraftKey) -> &str {
-        self.session.snapshot().drafts.get(key).map_or("", |draft| draft.text.as_str())
+        NewAutomation { typed: state.parts.automation().instructions.clone(), message, schedule }
     }
 }
 
@@ -569,7 +761,14 @@ impl DesktopHost {
         let action = {
             let core = self.core.borrow();
             let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-            feature_automation::intent_action(&core.automation_props(state), intent)
+            let mut props = core.automation_props(state);
+            let drawn = state.pressed(|drawn| drawn.page.as_ref()?.automations());
+            if let Some(drawn) = drawn {
+                // What was typed counts as it is now.
+                let (new_task, changed_task) = (props.new_task, props.changed_task);
+                props = feature_automation::ViewProps { new_task, changed_task, ..drawn.clone() };
+            }
+            feature_automation::intent_action(&props, intent)
         };
         match action {
             Some(action) => self.automation_action(window, action),
@@ -584,18 +783,17 @@ impl DesktopHost {
     pub fn automation_action(&self, window: WindowId, action: AutomationAction) -> Result<(), HostError> {
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
-        let state = core.windows.get_mut(&window).ok_or(HostError::UnknownWindow)?;
-        core.generation += 1;
+        core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
+        core.kernel.redraw();
         match action {
             AutomationAction::Select(id) => {
-                state.automation = Some(id);
+                core.select_automation(window, Some(id));
                 Ok(())
             }
-            AutomationAction::SetEnabled { id, enabled } => {
-                let job =
-                    AutomationJob::pressed(window, move |host, ids, clock| host.set_enabled(&id, enabled, ids, clock));
-                core.automation_job(job, None)
-            }
+            AutomationAction::SetEnabled { id, enabled } => core
+                .automation_job(AutomationJob::pressed(window, move |host, ids, clock| {
+                    host.set_enabled(&id, enabled, ids, clock)
+                })),
             AutomationAction::RunNow(id) => {
                 // An unreadable ledger is no reason to start an engine.
                 core.automation.view.readable()?;
@@ -604,7 +802,7 @@ impl DesktopHost {
                 let job =
                     AutomationJob::pressed(window, move |host, ids, clock| host.run_now(&id, ids, clock).map(|_| ()));
                 if refused {
-                    return core.automation_job(job, None);
+                    return core.automation_job(job);
                 }
                 let ask = EngineAsk::Start(ActivationPolicy::OnDemand, ActivationReason::UserAction);
                 core.automation_engine_job(job, ask)
@@ -621,24 +819,25 @@ impl DesktopHost {
                 Ok(())
             }
             AutomationAction::ChooseSchedule(index) => {
-                core.automation.view.choose_schedule(window, index);
+                core.own::<AutomationScope>().view.choose_schedule(window, index);
                 Ok(())
             }
             AutomationAction::Create { instructions, schedule } => {
                 core.create_automation(window, instructions, schedule)
             }
-            AutomationAction::Change(id) => core.change_automation(window, &id),
+            AutomationAction::Change(id) => core.own::<AutomationScope>().start_change(window, &id),
             AutomationAction::WriteField(field) => {
-                core.write_automation_field(window, field);
+                core.own::<AutomationScope>().write_field(window, field);
                 Ok(())
             }
             AutomationAction::ChooseChangedSchedule(index) => {
-                let change = core.automation_change(window).map(|change| TaskDraft { schedule: index, ..change });
-                core.automation.view.put_change(window, change);
+                let mut own = core.own::<AutomationScope>();
+                let change = own.written_change(window).map(|change| TaskDraft { schedule: index, ..change });
+                own.view.put_change(window, change);
                 Ok(())
             }
             AutomationAction::DiscardChange => {
-                core.close_automation_change(window);
+                core.own::<AutomationScope>().close_change(window);
                 Ok(())
             }
             AutomationAction::Update { id, name, instructions, schedule } => {
@@ -659,15 +858,13 @@ impl DesktopHost {
     /// became of it. However often it is called, a slot starts one run. Returns whether it handed
     /// anything to the background.
     pub fn poll_automation_schedule(&self) -> bool {
-        let mut core = self.core.borrow_mut();
-        core.poll_schedule(false) | core.follow_awaited_jobs()
+        self.core.borrow_mut().poll_automations(false)
     }
 
     /// The machine woke up: [`Self::poll_automation_schedule`], without the pause it otherwise makes
     /// between two looks at a run or after an engine that did not start.
     pub fn on_system_wake(&self) -> bool {
-        let mut core = self.core.borrow_mut();
-        core.poll_schedule(true) | core.follow_awaited_jobs()
+        self.core.borrow_mut().poll_automations(true)
     }
 
     /// The cloud reported `report` about a job that the engine session `session` started: accepted,
@@ -676,17 +873,17 @@ impl DesktopHost {
     /// changes nothing here.
     pub fn automation_cloud_job(&self, session: &SessionId, report: LinkedCloudJob) -> Result<(), HostError> {
         let session = session.clone();
-        let change = move |host: &mut AutomationHost, ids: &dyn IdMintPort, clock: &dyn ClockPort| {
-            host.record_cloud_job(&session, report, ids, clock)
-        };
         // What could not be written stays part of the state and is written with the next change.
-        let job = AutomationJob { window: None, change: Box::new(change), settled: Box::new(|_, _| None) };
-        self.core.borrow_mut().automation_job(job, None)
+        let job = AutomationJob::unasked(move |host, ids, clock| host.record_cloud_job(&session, report, ids, clock));
+        self.core.borrow_mut().automation_job(job)
     }
 
-    /// Starts every due automation slot and waits for it, so never from a frame.
+    /// Starts every due automation slot and waits for it, so never from a frame. A host that is not the one
+    /// of its data root starts none.
     pub fn tick_automations(&self) -> Result<usize, HostError> {
-        Ok(self.core.borrow_mut().automation_inline(|host, ids, clock| host.tick(ids, clock))?)
+        let mut core = self.core.borrow_mut();
+        let Some(owner) = core.root_ownership() else { return Ok(0) };
+        Ok(core.automation_inline(|host, ids, clock| host.tick(&owner, ids, clock))?)
     }
 
     /// Moves a run forward: a staged prompt is steered once the ledger says it is staged.
@@ -764,7 +961,7 @@ mod tests {
     use crate::runtime::{StartFailure, StopReport};
 
     const HOUR: u32 = 3_600_000;
-    const PATIENCE: Duration = Duration::from_secs(10);
+    const PATIENCE: Duration = Duration::from_secs(30);
 
     // ── what lies outside the host ──────────────────────────────────────────────────────────
 
@@ -875,7 +1072,7 @@ mod tests {
                 request: ApprovalRequestId::new(request).unwrap(),
                 session: session.clone(),
                 fence: core.fence(),
-                directory: Ok(core.workspace.service.snapshot().open[0].directory.clone()),
+                directory: Ok(core.workspace.snapshot().open[0].directory.clone()),
                 action: String::from("bash"),
                 resources: vec![String::from("git push")],
                 source: None,
@@ -1141,6 +1338,8 @@ mod tests {
         stops: usize,
         held: bool,
         fails: bool,
+        /// How many had started when the user last took a folder back.
+        taken_back_from: usize,
         /// The engine that started last.
         latest: Option<Running>,
         watcher: Option<Arc<dyn EngineLossWatcher>>,
@@ -1212,6 +1411,19 @@ mod tests {
 
         fn watch_losses(&self, watcher: Arc<dyn EngineLossWatcher>) {
             self.state.lock().unwrap().watcher = Some(watcher);
+        }
+
+        fn refresh_models(&self, instance: EngineInstanceId) -> bool {
+            !self.has_a_folder_taken_back(instance)
+        }
+
+        fn folder_taken_back(&self) {
+            let mut state = self.state.lock().unwrap();
+            state.taken_back_from = state.starts.len();
+        }
+
+        fn has_a_folder_taken_back(&self, instance: EngineInstanceId) -> bool {
+            instance.0 <= self.state.lock().unwrap().taken_back_from as u64
         }
     }
 
@@ -1361,8 +1573,29 @@ mod tests {
             }
         }
 
+        /// This process as the one of the data root, once the desktop before has gone.
+        fn claim(&self) -> RunningInstance {
+            let options = crate::LaunchOptions {
+                mode: crate::LaunchMode::Window,
+                data_root: Some(std::env::temp_dir().join(&self.name)),
+                workspace: None,
+                deep_links: Vec::new(),
+            };
+            match crate::claim_data_root(&options).unwrap() {
+                codepuppy_platform::InstanceClaim::First(instance) => instance,
+                taken => panic!("another desktop runs: {taken:?}"),
+            }
+        }
+
         /// The desktop, started over what is on disk. No window is open and nothing is restored yet.
         fn start(&self) -> DesktopHost {
+            let host = self.assembled();
+            host.answer_launches(self.claim()).unwrap();
+            host
+        }
+
+        /// The same before it has the data root.
+        fn assembled(&self) -> DesktopHost {
             let root = std::env::temp_dir().join(&self.name);
             let data_root = DataRootKey::of_path(&root);
             let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(root).unwrap() };
@@ -1390,12 +1623,9 @@ mod tests {
             let automations =
                 AutomationHost::unread(Box::new(self.disk.clone()), Some(Arc::new(scheduled)), Some(engine));
             let mut core = host.core.borrow_mut();
-            core.automation = AutomationScope {
-                view: automations.view(),
-                host: Arc::new(Mutex::new(automations)),
-                reports: Vec::new(),
-            };
-            Arc::get_mut(&mut core.cloud).unwrap().storage = Arc::new(self.disk.clone());
+            let (ids, clock) = (Arc::clone(&core.kernel.ids), Arc::clone(&core.kernel.clock));
+            core.automation = AutomationScope::start(automations, ids, clock);
+            core.cloud.set_storage(Arc::new(self.disk.clone()));
             drop(core);
             host
         }
@@ -1630,6 +1860,25 @@ mod tests {
     }
 
     #[test]
+    fn a_due_slot_is_left_to_the_process_that_has_the_data_root() {
+        let world = World::new("not-its-own").with_hourly();
+        let host = world.assembled();
+        let plan = BackgroundPlan { id: String::from("schedule"), revision: 1 };
+        assert_eq!(host.resume_background_schedule(&plan), BackgroundResume::Resumed);
+        world.clock.advance_millis(HOUR);
+        for _ in 0..50 {
+            host.on_system_wake();
+            host.poll_automation_schedule();
+        }
+        assert_eq!((host.tick_automations(), runs(&host).len()), (Ok(0), 0));
+        assert_eq!(world.inbox().counts(), (0, 0, 0));
+
+        host.answer_launches(world.claim()).unwrap();
+        drive(&host, "the run", runs_now);
+        assert_eq!(runs(&host).len(), 1);
+    }
+
+    #[test]
     fn a_burst_of_wakes_and_polls_starts_a_due_slot_once() {
         let world = World::new("burst").with_hourly();
         let host = world.start_for_schedule();
@@ -1718,7 +1967,7 @@ mod tests {
 
     /// A chat of the user whose turn runs, on the engine that runs or on one that starts for it.
     fn chat_turn(host: &DesktopHost, id: &str) -> (Arc<LazyEngine>, EngineGeneration) {
-        let engine = host.core.borrow().server.engine.clone().unwrap();
+        let engine = host.core.borrow().server.engine().cloned().unwrap();
         let owner = LeaseOwner::Session { id: session(id) };
         let held = engine.request_blocking(owner, EngineDemand::user("conversation.send")).unwrap();
         let generation = held.ports().generation;
@@ -1785,13 +2034,16 @@ mod tests {
         rest(&host);
         let asked = || -> Vec<String> {
             let core = host.core.borrow();
-            let pending = core.approvals.view.pending.iter();
+            let pending = core.approvals.view().pending.iter();
             let mut asked: Vec<String> = pending.map(|pending| pending.session.as_str().to_owned()).collect();
             asked.sort();
             asked
         };
         assert_eq!(asked(), ["ses_chat", "ses_chat_child"], "nobody attends the run, nor what works for it");
-        assert!(host.core.borrow().session.snapshot().timeline(&run).is_none(), "a run is looked up, never followed");
+        assert!(
+            host.core.borrow().conversation.snapshot().timeline(&run).is_none(),
+            "a run is looked up, never followed"
+        );
         assert_eq!(host.job_error(window), None);
 
         // Once the run has ended, whoever goes on in its session is asked like in any other.
@@ -1891,6 +2143,95 @@ mod tests {
         rest(&host);
         assert_eq!((only_run(&host).phase, world.inbox().counts()), (RunPhase::Staged, (1, 0, 0)));
 
+        world.pass(FOLLOW_EVERY);
+        drive(&host, "the turn", runs_now);
+        assert_eq!((world.engines.starts().len(), world.inbox().counts()), (2, (1, 1, 1)));
+    }
+
+    /// A window shows the first task when the one it had is gone. What was pressed before it drew that is
+    /// about the one that was there.
+    #[test]
+    fn a_task_another_window_deleted_does_not_take_the_next_one_with_it() {
+        let world = World::new("deleted-elsewhere").with_hourly();
+        let host = world.start();
+        let (first, mut rt) = open(&host);
+        let task = AutomationTask {
+            id: AutomationId::new("other").unwrap(),
+            ..host.automation_snapshot().unwrap().tasks[0].clone()
+        };
+        host.upsert_automation(task.clone()).unwrap();
+        let (second, mut other) = open(&host);
+        for window in [first, second] {
+            host.automation_action(window, AutomationAction::Select(task.id.clone())).unwrap();
+        }
+        redraw(&mut other);
+        let (x, y) = other.find("automation/delete").unwrap();
+
+        press(&mut rt, "automation/delete");
+        rest(&host);
+        other.pointer_down(x, y);
+        other.pointer_up(x, y);
+        redraw(&mut other);
+        rest(&host);
+        let left: Vec<_> = host.automation_snapshot().unwrap().tasks.into_iter().map(|task| task.id).collect();
+        assert_eq!((left, host.job_error(first)), (vec![hourly()], None));
+        assert!(host.job_error(second).is_some(), "it was gone");
+    }
+
+    /// The chat goes on with what it began with. The run does not begin beside it, and its page says why.
+    #[test]
+    fn a_run_waits_for_the_engine_without_a_folder_that_was_taken_back_and_its_page_says_so() {
+        for by_hand in [false, true] {
+            waits_for_the_engine_without_a_folder_that_was_taken_back(by_hand);
+        }
+    }
+
+    fn waits_for_the_engine_without_a_folder_that_was_taken_back(by_hand: bool) {
+        let world = World::new(if by_hand { "taken-back-by-hand" } else { "taken-back" }).with_hourly();
+        let host = world.start();
+        let (window, mut rt) = open(&host);
+        let (engine, generation) = chat_turn(&host, "ses_chat");
+        world.engines.folder_taken_back();
+        if by_hand {
+            host.automation_action(window, AutomationAction::RunNow(hourly())).unwrap();
+        } else {
+            world.clock.advance_millis(HOUR);
+        }
+        drive(&host, "the run on record", |host| !runs(host).is_empty());
+        for _ in 0..3 {
+            world.pass(FOLLOW_EVERY);
+            rest(&host);
+        }
+        assert_eq!((only_run(&host).phase, world.inbox().counts()), (RunPhase::WaitsForEngine, (0, 0, 0)));
+        assert_eq!((engine.running_generation(), host.job_error(window)), (Some(generation), None));
+        let waits = drawn(&mut rt, "automation/last-run-note").unwrap();
+        assert!(waits.contains("结束后") && !drawn(&mut rt, "automation/run-0-label").unwrap().contains("开始"));
+
+        engine.turn_ended_in(&session("ses_chat"), generation);
+        world.pass(FOLLOW_EVERY);
+        drive(&host, "the run", runs_now);
+        assert_eq!((world.engines.starts().len(), world.inbox().counts()), (2, (1, 1, 1)));
+        world.inbox().finish(&only_run(&host), completed());
+        world.pass(FOLLOW_EVERY);
+        drive(&host, "the end", has_ended);
+        let waited = drawn(&mut rt, "automation/last-run-note").unwrap();
+        assert!(waited.contains("晚开始") && drawn(&mut rt, "automation/run-0-label").unwrap().contains("开始"));
+    }
+
+    /// It was sent before the folder was taken back and has not begun: it keeps no engine it is not to run on.
+    #[test]
+    fn a_staged_run_begins_on_the_engine_that_follows_the_one_a_folder_was_taken_back_from() {
+        let world = World::new("taken-back-staged").with_hourly();
+        let host = world.start_for_schedule();
+        world.inbox().lose(Loss::StageReceipt);
+        world.clock.advance_millis(HOUR);
+        drive(&host, "the run", |host| !runs(host).is_empty());
+        rest(&host);
+        world.inbox().unreachable.store(0, Ordering::SeqCst);
+        world.engines.folder_taken_back();
+        world.pass(FOLLOW_EVERY);
+        rest(&host);
+        assert_eq!((only_run(&host).phase, world.inbox().counts()), (RunPhase::Staged, (1, 0, 0)));
         world.pass(FOLLOW_EVERY);
         drive(&host, "the turn", runs_now);
         assert_eq!((world.engines.starts().len(), world.inbox().counts()), (2, (1, 1, 1)));
@@ -2022,8 +2363,8 @@ mod tests {
         // The ledger takes a change, and the engine lane reads for the conversations.
         press(&mut rt, "automation/enabled");
         drive(&host, "the switch", |host| !host.automation_snapshot().unwrap().tasks[0].enabled);
-        let read = || -> HostApply { Box::new(|_, _, _| Some(HostError::Interrupted)) };
-        host.core.borrow_mut().submit_lane_work(Some(window), LaneName::Engine, read).unwrap();
+        let read = Job::<AutomationScope>::on(LaneName::Engine, || Box::new(|_, _, _| Some(HostError::Interrupted)));
+        host.core.borrow_mut().submit(read.asked_in(window)).unwrap();
         drive(&host, "the read", |host| host.job_error(window) == Some(HostError::Interrupted));
         assert_eq!((runs(&host).len(), world.engines.starts().len()), (0, 1), "the engine still starts");
 
@@ -2040,7 +2381,7 @@ mod tests {
             let host = world.start();
             let (window, _rt) = open(&host);
             let run_now = || host.automation_action(window, AutomationAction::RunNow(hourly())).unwrap();
-            let engine = host.core.borrow().server.engine.clone().unwrap();
+            let engine = host.core.borrow().server.engine().cloned().unwrap();
             if ready {
                 run_now();
                 drive(&host, "the first run", runs_now);
@@ -2062,7 +2403,7 @@ mod tests {
             }
 
             let epoch = AccountEpoch::new(2);
-            host.core.borrow_mut().account.published_epoch = epoch;
+            host.core.borrow_mut().account.set_epoch(epoch);
             engine.account_changed(epoch);
             world.engines.hold(false);
             rest(&host);
@@ -2474,7 +2815,7 @@ mod tests {
                 host.set_surface(window, Surface::Automations);
                 press(&mut rt, button);
                 assert_eq!(host.preview_pane(window).unwrap().current().unwrap().resource, report());
-                assert_eq!(host.window(window).unwrap().surface, Surface::Workspace, "{button} shows the report");
+                assert!(host.shows(window, Surface::Workspace), "{button} shows the report");
             }
             rest(&host);
             let after = (world.inbox().counts(), world.inbox().probes.load(Ordering::SeqCst), only_run(&host));

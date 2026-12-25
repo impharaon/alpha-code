@@ -52,7 +52,8 @@ use codepuppy_cloud::{
     UploadIntent, VideoAnswer, VideoSource,
 };
 use codepuppy_contracts::entities::{
-    AccountEpoch, AccountId, AutomationId, CloudJobId, EngineGeneration, PreviewResourceRef, RequestId, WorkspaceId,
+    AccountEpoch, AccountId, AutomationId, CloudJobId, EngineGeneration, PreviewResourceRef, RequestId, WindowId,
+    WorkspaceId,
 };
 use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::models::{ModelSource, PreflightBlockReason, ProviderId, SendBlockReason};
@@ -84,6 +85,7 @@ use codepuppy_platform::{
 };
 use codepuppy_ui::host::Runtime;
 use codepuppy_ui::{ChoiceLabel, Message, Node, format_money};
+use codepuppy_workspace::ClearPhase;
 use entrypoints::{Platform, Reply, World, access_token};
 use feature_automation::FeatureAction as AutomationAction;
 use feature_settings::{EndpointKind, FeatureAction as SettingsAction};
@@ -509,7 +511,7 @@ struct Website {
 }
 
 impl WalletPagePort for Website {
-    fn open_wallet_page(&self) -> Result<(), GatewayError> {
+    fn open_wallet_page(&self, _: WindowId) -> Result<(), GatewayError> {
         let mut pages = self.pages.lock().unwrap();
         *pages = Some(pages.ok_or(GatewayError::Unreachable)? + 1);
         Ok(())
@@ -645,7 +647,7 @@ fn the_account_page_shows_live_status_and_tasks_and_reads_them_again_on_a_press(
     // Nobody pressed anything: the sign-in itself read the status, and models can be used.
     assert_eq!(balance(&rt), yuan(100_000));
     assert_eq!(badge(&rt, "account/membership"), Some(Message::AccountMembershipActive.key()));
-    assert_eq!(host_of(&rt).models_snapshot().send_block, None);
+    assert_eq!(host_of(&rt).window_models(entrypoints::id_of(&rt)).send_block, None);
     assert!(element(&rt, "account/cloud-empty").is_some());
     let blocked = ModerationVerdict::BlockedByModeration {
         source: ContentBlockSource::LocalKeywords,
@@ -849,7 +851,7 @@ fn an_engine_call_is_answered_for_the_account_and_an_unknown_outcome_is_never_se
 #[test]
 fn an_engine_asks_about_a_clip_over_the_pipe_and_is_told_what_is_said_in_it() {
     // A real clip of 40 ms (`platform-sample.provenance.json`).
-    const CLIP: &[u8] = include_bytes!("../../../packages/ui-mac/src/main/fixtures/video/platform-sample.mp4");
+    const CLIP: &[u8] = include_bytes!("../samples/platform-sample.mp4");
     let root = TempRoot::new("w1-clip", BuildChannel::Dev);
     let composition = sealed_composition(&root);
     let website = Arc::new(Website::default());
@@ -907,7 +909,9 @@ fn a_job_an_engine_starts_belongs_to_the_run_whose_session_asked_for_it() {
     let mut environment = outside(&website, StartOrder::BeforeFirstFrame, false);
     let anchor = environment.clock.now_utc();
     environment.automation_engine = Some(inbox.clone());
-    let rt = signed_in_at(&composition.desktop_host(signed_out_config(), environment), &website);
+    let host = composition.desktop_host(signed_out_config(), environment);
+    host.answer_launches(root.claim()).unwrap();
+    let rt = signed_in_at(&host, &website);
     let host = host_of(&rt);
     let id = AutomationId::new("nightly").unwrap();
     let task = AutomationTask {
@@ -1068,6 +1072,46 @@ fn a_sign_in_brings_the_platform_catalog_of_that_account_and_a_refused_read_is_r
     assert_eq!(website.catalogs_for.lock().unwrap().last(), Some(&epoch_a), "a dead network is not asked again");
 }
 
+/// Once the data root was emptied nothing says any more who was signed in: neither where the services of that
+/// account were found nor which models it was offered. A credentials clear leaves both, as a sign-out does.
+#[test]
+fn a_data_clear_forgets_where_the_account_was_served_and_what_it_was_offered() {
+    for (action, is_data) in [(SettingsAction::ClearCredentials, false), (SettingsAction::ClearData, true)] {
+        let root = TempRoot::new("w1-traces", BuildChannel::Dev);
+        let composition = sealed_composition(&root);
+        let website = Arc::new(Website::default());
+        website.catalogs.lock().unwrap().push_back(Ok(platform_catalog(&["deepseek-v4-flash"])));
+        let host = connected(&composition, &website, StartOrder::BeforeFirstFrame, false);
+        let known = |host: &DesktopHost| {
+            let models = host.models_snapshot().choices.into_iter();
+            let platform = models.filter(|choice| choice.key.source == ModelSource::Platform);
+            let names: Vec<_> = platform.map(|choice| choice.key.model_id.as_str().to_owned()).collect();
+            (host.resolve_endpoints().unwrap(), names)
+        };
+        let first = known(&host);
+        let mut rt = runtime(host.open_window(Surface::Account), false);
+        website.browser.will_grant(grant("a", Edition::Cn, Some(found())));
+        website.cloud.answer(CloudRoute::AccountStatus, status_with(100_000));
+        website.cloud.answer(CloudRoute::ArchiveKeywords, sample(KEYWORDS, |_| ()));
+        browser_sign_in(&mut rt, &website.browser, "account/sign-in", "code-a");
+        let of_account = known(host_of(&rt));
+        assert_eq!(of_account.0.source, EndpointSource::Discovery);
+        assert!(first.0 != of_account.0 && first.1 != of_account.1, "{first:?} {of_account:?}");
+
+        host.settings_action(rt.state.window(), action).unwrap();
+        let deadline = std::time::Instant::now() + StepGate::PATIENCE;
+        while !matches!(host.clear_phase(), ClearPhase::Completed { .. } | ClearPhase::Aborted { .. }) {
+            assert!(std::time::Instant::now() < deadline, "{:?}", host.clear_phase());
+            host.poll_background();
+            std::thread::yield_now();
+        }
+        host.flush_background();
+        assert!(matches!(host.clear_phase(), ClearPhase::Completed { .. }), "{:?}", host.clear_phase());
+        assert_eq!(host.account_snapshot().unwrap().auth_state, AuthState::SignedOut);
+        assert_eq!(known(&host), if is_data { first } else { of_account });
+    }
+}
+
 #[test]
 fn a_sign_in_that_could_not_be_stored_says_so() {
     let root = TempRoot::new("w1-unsealed", BuildChannel::Dev);
@@ -1083,7 +1127,7 @@ fn a_sign_in_that_could_not_be_stored_says_so() {
     let link = format!("codepuppy://auth/callback?state={nonce}&code=code-a");
     assert_eq!(host_of(&rt).ingest_deep_link(&link).unwrap(), LinkOutcome::SignedIn { stored: false });
     refresh(&mut rt);
-    assert_eq!(notice(&rt), Some(HostNotice::Says(Message::SettingsErrorWriteFailed)));
+    assert_eq!(notice(&rt), Some(HostNotice::Says(Message::AccountNotKeptKeychain)));
     assert!(!composition.layout.path(LayoutKey::Auth).exists());
 }
 
@@ -1128,10 +1172,11 @@ fn ep06_a_key_saved_through_the_link_is_sealed_and_in_force_at_once_and_a_remove
         .unwrap();
     models.apply(ModelsCommand::CatalogChanged(catalog())).unwrap();
     let picked = model_key(ModelSource::Byok, BYOK, "deepseek-chat");
-    models.apply(ModelsCommand::Select(picked.clone())).unwrap();
+    let chat = codepuppy_models::ChatChoice { explicit: Some(picked.clone()), ..Default::default() };
     let mut judged = |status: &ByokKeyStatus, engine: &[(&str, &str)]| {
         models.apply(ModelsCommand::ConfiguredByokChanged(status.configured.clone())).unwrap();
-        models.apply(ModelsCommand::EngineFactsArrived(ready(engine))).unwrap().clone()
+        models.apply(ModelsCommand::EngineFactsArrived(ready(engine))).unwrap();
+        models.snapshot_for(&chat)
     };
     let without = link.byok_status();
     assert!(without.configured.is_empty());
@@ -1432,7 +1477,7 @@ fn rt01_a_cold_start_has_the_stored_models_and_says_what_each_lacks_without_an_e
         let paid = codepuppy_models::AccountFacts { epoch, ..support::signed_in() };
         models.apply(ModelsCommand::AccountFactsArrived(paid)).unwrap();
         models.apply(ModelsCommand::StoredModelsArrived(stored)).unwrap();
-        models.apply(ModelsCommand::Select(pick.clone())).unwrap().clone()
+        models.snapshot_for(&codepuppy_models::ChatChoice { explicit: Some(pick.clone()), ..Default::default() })
     };
     let (link, host, epoch) = start();
     assert_eq!(host.account_snapshot().unwrap().auth_state, AuthState::SignedIn);
@@ -1915,7 +1960,7 @@ fn p0_03_each_of_the_three_routes_streams_a_whole_answer_and_a_missing_key_never
         entrypoints::fill(&mut rt, feature_conversation::COMPOSER, "without a key");
         press(&mut rt, "conversation/send");
         entrypoints::until(&mut rt, "the refusal", |rt| host_of(rt).pending_background_jobs() == 0);
-        let snapshot = host_of(&rt).models_snapshot();
+        let snapshot = host_of(&rt).window_models(entrypoints::id_of(&rt));
         assert_eq!(snapshot.selected.as_ref(), Some(unkeyed));
         assert!(matches!(snapshot.send_block, Some(SendBlockReason::Selected(_))), "{:?}", snapshot.send_block);
         assert_eq!((world.engine.prompts_of("without a key"), calls()), (0, [1, 0, 0]));

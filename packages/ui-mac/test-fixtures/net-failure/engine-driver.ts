@@ -5,16 +5,16 @@
 // → 生产 `assertExtPluginActive`(ext 没装上 sidecar 不报 ready,这里同样不报 LISTENING)。
 // 与 sidecar 一样先安装 Scheme B 执行宿主和文件 worker；引擎经监听端口而不是 parentPort 对外。
 // 由测试用 Bun.build 打成 node 脚本再交给 Electron 跑;argv[2] 是一个 JSON(见 DriverInput)。
-import { installExecutionHost } from "../../src/main/execution-host"
+import { installExecutionHost } from "../../../ext/host/main/execution-host"
 import http from "node:http"
 import { pathToFileURL } from "node:url"
-import { injectCodePuppyConfig } from "../../src/main/codepuppy-config-injection"
-import { withEngineAuthorization } from "../../src/main/engine-authorization"
-import { buildEngineServerOptions } from "../../src/main/engine-server-options"
-import { assertExtPluginActive } from "../../src/main/sidecar-ext-ready"
-import { acceptCodePuppyBootstrap, assertEngineReadsBootstrap } from "../../src/main/sidecar-bootstrap-gate"
-import type { EngineFetch } from "../../src/main/in-process-engine"
-import { engineProjectTrust } from "../../src/main/engine-project-trust"
+import { injectCodePuppyConfig } from "../../../ext/host/main/codepuppy-config-injection"
+import { withEngineAuthorization } from "../../../ext/host/main/engine-authorization"
+import { buildEngineServerOptions } from "../../../ext/host/main/engine-server-options"
+import { assertExtPluginActive } from "../../../ext/host/main/sidecar-ext-ready"
+import { acceptCodePuppyBootstrap, assertEngineReadsBootstrap } from "../../../ext/host/main/sidecar-bootstrap-gate"
+import type { EngineFetch } from "../../../ext/host/main/in-process-engine"
+import { engineProjectTrust } from "../../../ext/host/main/engine-project-trust"
 import { parseCodePuppyCredentials, publishCodePuppyCredentials } from "@opencode/util/codepuppy-credentials"
 
 export type DriverInput = {
@@ -40,7 +40,7 @@ const content = JSON.parse(injection.config.content) as { providers: Record<stri
 content.providers.codepuppy!.models = { m: { name: "m" } }
 
 ;(http as typeof http & { setGlobalProxyFromEnv: () => void }).setGlobalProxyFromEnv()
-const engineModule = (await import(pathToFileURL(input.engine).href)) as typeof import("../../engine/engine-embed")
+const engineModule = (await import(pathToFileURL(input.engine).href)) as typeof import("../../../ext/engine/engine-embed")
 assertEngineReadsBootstrap(engineModule)
 const { startEngine } = engineModule
 let fetch: EngineFetch | undefined

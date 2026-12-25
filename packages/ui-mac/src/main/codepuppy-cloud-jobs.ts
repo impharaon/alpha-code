@@ -11,7 +11,7 @@
 // tier (T1/T2/T3) is invisible; autonomy (pipeline|bounded-agent) discriminates. Overridable via
 // CODEPUPPY_CLOUD_URL for dev/staging (consistent with CODEPUPPY_ACCOUNT_URL; see shared/codepuppy-config.ts).
 
-import { CODEPUPPY_PATHS } from "../shared/codepuppy-config"
+import { CODEPUPPY_PATHS } from "../../../ext/host/shared/codepuppy-config"
 import { decodeJsonContract, type RoutePurpose } from "@codepuppy/contracts-consumer"
 import { resolveEndpoints } from "./codepuppy-endpoints"
 import { getAccessToken, getAuthIdentityTag } from "./codepuppy-auth"

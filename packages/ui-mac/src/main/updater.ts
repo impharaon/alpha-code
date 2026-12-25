@@ -14,13 +14,13 @@ import {
   verifyUpdaterFeed,
   type AppEnvironment,
   type PackagedFeed,
-} from "./codepuppy-environment"
+} from "../../../ext/host/main/codepuppy-environment"
 import { createUpdaterController, feedHostBackend, type UpdaterReadyRecord } from "./updater-controller"
 import { getLogger } from "./logging"
 import { getStore } from "./store"
 import { UPDATER_STORE } from "./store-keys"
 import { windowClose } from "./window-close"
-import { verifyReleaseManifestBytes } from "./release-manifest"
+import { verifyReleaseManifestBytes } from "../../../../scripts/native-package/release-manifest"
 
 const { autoUpdater } = pkg
 const key = "ready"

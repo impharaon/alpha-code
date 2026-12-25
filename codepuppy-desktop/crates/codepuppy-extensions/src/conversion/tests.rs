@@ -250,7 +250,7 @@ fn host_code_is_bound_to_its_source_and_a_runtime_tree() {
 /// contracts do not model yet.
 #[test]
 fn every_published_catalog_package_but_the_cloud_ones_is_admitted() {
-    let bundle = include_str!("../../../../../packages/ui-mac/resources/catalog-v2/snapshot.json");
+    let bundle = include_str!("../../../../tests/samples/catalog-v2/snapshot.json");
     let bundle: Value = serde_json::from_str(bundle).unwrap();
     let payload = bundle["channels"]["stable"]["payload"]["body"].as_str().unwrap();
     let version = serde_json::from_str::<Value>(payload).unwrap()["version"].as_str().unwrap().to_owned();

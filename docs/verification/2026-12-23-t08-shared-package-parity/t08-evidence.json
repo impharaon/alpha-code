@@ -18,7 +18,7 @@
   "corpus": {
     "definitions.json": "a1530fd78732611f971a7eef1d7d79b712a2d313403d53960292ff075c6cad53",
     "conversions.json": "9ea2ec2c59fd9373e273c18ce409282da725461be2c12c2c206a9ef0c6fc9b07",
-    "record-conversions.ts": "7090a0dd137fa39a78e088e0f9f13559a5772e3bd8f618b458d2de8548428a2f"
+    "record-conversions.ts": "47fdb9f815e81e8ff55b40bd6d1fa86be14b8de004abbacda3e6f03176a8ba06"
   },
   "counts": {
     "definitions": 89,
@@ -225,9 +225,33 @@
     "note": "the 15 core files also ran once in one shared process, where 16 tests failed; every file passes alone and none of them changed here"
   },
   "consumers": {
-    "@codepuppy/kernel": "the whole corpus",
-    "codepuppy-extensions": "the whole corpus, by a decoder of its own: cross-verified, not compiled from one source and not a Wasm artifact",
-    "ext runtime snapshot reader": "see engineReader.scope"
+    "@codepuppy/kernel": {
+      "given": "the whole corpus",
+      "definitions": 89,
+      "catalogs": 12,
+      "callbackAddresses": 51,
+      "conversions": 8,
+      "staging": 2,
+      "role": "the rules themselves"
+    },
+    "codepuppy-extensions": {
+      "given": "the whole corpus",
+      "definitions": 89,
+      "catalogs": 12,
+      "callbackAddresses": 51,
+      "conversions": 8,
+      "staging": 2,
+      "namedDifferences": 10,
+      "role": "a decoder of its own: cross-verified, not compiled from one source and not a Wasm artifact. It converts nothing and checks what the converter recorded"
+    },
+    "ext runtime snapshot reader": {
+      "given": "a part of the definitions",
+      "valid": 22,
+      "malformed": 6,
+      "skipped": 3,
+      "loaded": 25,
+      "role": "it relies on the ledger checked at install and judges nothing again"
+    }
   },
   "callbackAddressProbe": {
     "kept": false,

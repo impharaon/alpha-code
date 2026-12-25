@@ -15,8 +15,8 @@ mockElectron(() => ({
 }))
 const { registerMemoryIpc } = await import("./memory-ipc")
 const { registerSettingsIpcHandlers } = await import("./settings-ipc")
-const { memoryContextFileName } = await import("./codepuppy-memory")
-const { MEMORY_USER_PRIVATE_KEY } = await import("../shared/memory-context")
+const { memoryContextFileName } = await import("../../../ext/host/main/codepuppy-memory")
+const { MEMORY_USER_PRIVATE_KEY } = await import("../../../ext/host/shared/memory-context")
 import type { MemoryItem } from "../shared/domain-services"
 
 let workspace = ""
@@ -125,7 +125,7 @@ test("turning 在对话中使用记忆 off in settings empties what goes into co
 // #2000 样张 #settings-memory-storage「每次最多带入 N 条」:设置写下去 ⇒ 下一次对话读到的条数跟着变(本项目的先、新的在前)。
 test("每次最多带入 in settings caps how many memories the next conversation reads (this project first, newest first)", async () => {
   registerSettingsIpcHandlers()
-  const { readMemoryContext } = await import("../shared/memory-context-file")
+  const { readMemoryContext } = await import("../../../ext/host/shared/memory-context-file")
   for (const n of [1, 2, 3]) {
     const saved = await call<{ ok: true; item: MemoryItem }>("memory-upsert", { title: `项目 ${n}`, body: `CP-P${n}`, scope: { kind: "project", projectKey: "/repo/a" } })
     const at = new Date(Date.UTC(2026, 11, 1, 0, 0, n))

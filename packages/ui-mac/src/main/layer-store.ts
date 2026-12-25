@@ -13,9 +13,9 @@ import {
   CLOUD_AWAITING_ADMISSION_KEY,
   WSL_SERVERS_KEY,
 } from "./store-keys"
-import { layoutPaths } from "./user-data-layout"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
 import { readUserSettings, readAppState } from "./layer-state"
-import { writeLayerFile } from "./layer-file"
+import { writeLayerFile } from "../../../ext/host/main/layer-file"
 
 const APP_KEYS: Record<string, string> = {
   [CLOUD_SCHEDULE_LAST_PULL_KEY]: "cloudScheduleLastPull",

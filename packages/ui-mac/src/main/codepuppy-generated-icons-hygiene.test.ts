@@ -63,7 +63,7 @@ const REPO_ROOT = resolve(import.meta.dir, "..", "..", "..", "..")
 /** 生成物落点 —— 本闸的主语。 */
 const GENERATED = "packages/ui-mac/resources/icons"
 /** 频道字节的真源(被追踪,是 `copy-icons.ts` 的输入)。 */
-const CHANNEL_SRC = "packages/ui-mac/icons"
+const CHANNEL_SRC = "codepuppy-desktop/apps/desktop/icons"
 /**
  * `ac#1160` 起每个频道 8 个文件(`make-icons.py` 写的那 8 个,也是 Electron 唯一消费的那 8 个)。
  * 这里是**地板**,防的是「两边都空 ⇒ 集合相等 ⇒ 恒绿」那一类退化,不是钉住资产清单
@@ -127,11 +127,12 @@ describe("#1115 频道图标是生成物,不进版本控制", () => {
   })
 
   test("copy-icons.ts 铺的是实参点名的那个频道 —— 用一个自造的诱饵频道证明", () => {
-    const work = mkdtempSync(join(tmpdir(), "codepuppy-1115-"))
+    const root = mkdtempSync(join(tmpdir(), "codepuppy-1115-"))
+    const work = join(root, "packages", "ui-mac")
     try {
-      // 只搬 prod 一个频道 + 两个脚本:`copy-icons.ts` 的 `cp -R ./icons/<channel>` 与
+      // 只搬 prod 一个频道 + 两个脚本:`copy-icons.ts` 的 `cp -R ../../codepuppy-desktop/apps/desktop/icons/<channel>` 与
       // `import { resolveChannel } from "./utils"` 都按 cwd / 脚本自身位置解析。
-      cpSync(join(REPO_ROOT, CHANNEL_SRC, "prod"), join(work, "icons", "prod"), { recursive: true })
+      cpSync(join(REPO_ROOT, CHANNEL_SRC, "prod"), join(root, CHANNEL_SRC, "prod"), { recursive: true })
       cpSync(join(REPO_ROOT, "packages/ui-mac/scripts"), join(work, "scripts"), { recursive: true })
       // `cp -R src dest` 要求 dest 的**父目录**在场。生产里 `packages/ui-mac/resources/`
       // 恒在场(NOTICE.txt / entitlements.plist / skills/ 都被追踪),tmp 树要自己补上。
@@ -141,7 +142,7 @@ describe("#1115 频道图标是生成物,不进版本控制", () => {
       // 前者让「铺错频道」在 sha256 上红,后者让「把两个频道并起来铺」在集合相等上红。
       // 频道字节相不相同是资产的自由(`ac#1160` 之后三个频道逐字节全等,那是合法状态),
       // 所以判别力必须由本夹具自己造,不能借生产资产。
-      const decoy = join(work, "icons", "dev")
+      const decoy = join(root, CHANNEL_SRC, "dev")
       cpSync(join(REPO_ROOT, CHANNEL_SRC, "prod"), decoy, { recursive: true })
       const prodFiles = filesUnder(join(REPO_ROOT, CHANNEL_SRC, "prod"))
       expect(prodFiles.length).toBeGreaterThanOrEqual(CHANNEL_FILE_FLOOR)
@@ -183,7 +184,7 @@ describe("#1115 频道图标是生成物,不进版本控制", () => {
         ).toBe(sha256(join(REPO_ROOT, CHANNEL_SRC, "prod", rel)))
       }
     } finally {
-      rmSync(work, { recursive: true, force: true })
+      rmSync(root, { recursive: true, force: true })
     }
   })
 })

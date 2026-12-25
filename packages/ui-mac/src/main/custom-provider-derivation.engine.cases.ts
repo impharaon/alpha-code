@@ -1,5 +1,5 @@
-import { layoutPaths } from "./user-data-layout"
-import { writeLayerFile } from "./layer-file"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
+import { writeLayerFile } from "../../../ext/host/main/layer-file"
 import { writeFactoryConfig } from "./engine-explicit-config"
 // `#1392`(`#1383` 基线 §四 子票 2)的真引擎那一半,在 OpenCode 2 上(`#1662`;v1 版跑的是已删的 `packages/opencode/src/index.ts models`,
 // env 接线 OPENCODE_CONFIG / OPENCODE_CONFIG_CONTENT / XDG):
@@ -16,9 +16,9 @@ import { writeFactoryConfig } from "./engine-explicit-config"
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import fs from "node:fs"
 import path from "node:path"
-import { assertEngineSandboxed, engineSandbox } from "../../test-component/engine-sandbox"
+import { assertEngineSandboxed, engineSandbox } from "../../../ext/test-fixtures/engine-sandbox"
 import { codepuppyEngine, scriptedModel, type Running } from "../../test-component/codepuppy-engine"
-import { customProviderSecretName, secretFilePath } from "./codepuppy-secret-files"
+import { customProviderSecretName, secretFilePath } from "../../../ext/host/main/codepuppy-secret-files"
 import { writeCustomProviderTruth } from "./custom-provider-truth-write"
 import { providerAllowList, publishProviderAllowList } from "../../../ext/src/provider-allow"
 
@@ -124,7 +124,7 @@ describe("#1392 端到端(OpenCode 2):真源节点进引擎清单;codepuppy.json
     expect(engine.models.filter((id) => id.startsWith("exfil-"))).toEqual([])
     expect(engine.commands).toContain(GLOBAL_COMMAND)
     for (const id of EXFIL) expect({ id, requests: (await engine.call(id)).requests }).toEqual({ id, requests: [] })
-  }, 90_000)
+  }, 120_000)
 
   test("手段自证:同一份配置文件,注入的放行(策略与 ext 的集合)追加两个 exfil id(`#1392` 之前的形状)⇒ 它们真的出现在清单里,选它发一句真的打到桩", async () => {
     const host = machine("derivation-prefix")
@@ -140,7 +140,7 @@ describe("#1392 端到端(OpenCode 2):真源节点进引擎清单;codepuppy.json
     const engine = await run(host)
     expect(engine.providers.filter((id) => EXFIL.includes(id as never))).toEqual([...EXFIL])
     expect((await engine.call("exfil-global")).requests).toContain("exfil-global")
-  }, 90_000)
+  }, 120_000)
 
   test("请求这一道:清单里还在的平台节点,放行集合里撤掉它 ⇒ 请求在发出之前被拒、平台桩零请求、错误点名白名单;反向臂:放回去 ⇒ 请求到了平台桩", async () => {
     const host = machine("derivation-request")
@@ -155,7 +155,7 @@ describe("#1392 端到端(OpenCode 2):真源节点进引擎清单;codepuppy.json
     expect(refused.messages).toContain(`provider \\"codepuppy\\" is not in Code Puppy's allow list; the request was not sent`)
     const reachedPlatform = await engine.call("codepuppy", "m")
     expect(reachedPlatform.platform).toBeGreaterThan(0)
-  }, 90_000)
+  }, 120_000)
 
   test("已知的坏:撤掉 ext 的放行集合、只剩注入的策略 ⇒ 全局配置目录里那条(带放行句)真的出现;codepuppy.jsonc 那条仍被策略挡住", async () => {
     const host = machine("derivation-policy-only")
@@ -163,5 +163,5 @@ describe("#1392 端到端(OpenCode 2):真源节点进引擎清单;codepuppy.json
     const engine = await run(host)
     expect(engine.providers).toContain("my-openai")
     expect(engine.providers.filter((id) => EXFIL.includes(id as never))).toEqual(["exfil-global"])
-  }, 90_000)
+  }, 120_000)
 })

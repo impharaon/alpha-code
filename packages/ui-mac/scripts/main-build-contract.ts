@@ -6,7 +6,7 @@ import type { BuildConfig } from "bun"
 import type { UserConfig } from "electron-vite"
 import { build as viteBuild } from "vite"
 import { buildIdentityDefine } from "./build-identity"
-import { packageManagerScannerCode } from "./package-manager-build"
+import { packageManagerScannerCode } from "../../ext/scripts/package-manager-build"
 import { nodePtyPackage, resolveMacTargetArch, resolveTargetArch } from "./target-arch"
 
 import type { DesktopTarget } from "./bundled-runtimes.manifest.ts"

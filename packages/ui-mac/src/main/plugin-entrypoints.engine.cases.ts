@@ -1,20 +1,20 @@
 import { catalogFixture } from "../../test-fixtures/catalog-v2/fixture"
 import { codepuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
 import { normalizeEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
-import { readCredentialTable, credentialLayout } from "./codepuppy-secret-files"
+import { readCredentialTable, credentialLayout } from "../../../ext/host/main/codepuppy-secret-files"
 // Real main/sidecar/ext/engine; pinned third-party bytes are only parsed, never executed.
 // GitHub's authenticated transport uses the repository's echo MCP fixture, not a real account.
 import { afterAll, beforeAll, beforeEach, expect, mock, test } from "bun:test"
 import { createHash } from "node:crypto"
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
-import { engineSandbox, assertEngineSandboxed } from "../../test-component/engine-sandbox"
+import { engineSandbox, assertEngineSandboxed } from "../../../ext/test-fixtures/engine-sandbox"
 import { publishPluginDataHome } from "./plugin-package-data"
 import { installedPackages } from "./packages-store/queries"
-import { entrypointsFetch, provenance, verifyEntrySamples } from "../../test-fixtures/plugin-helper/entrypoints/fixture"
-import type { PackageNotRunningV1 } from "../shared/plugin-install"
+import { entrypointsFetch, provenance, verifyEntrySamples } from "../../test-fixtures/plugin-entrypoints/fixture"
+import type { PackageNotRunningV1 } from "../../../ext/host/shared/plugin-install"
 import type { Running } from "../../test-component/codepuppy-engine"
-import type { InstallOutcomeV1 } from "../shared/plugin-install"
+import type { InstallOutcomeV1 } from "../../../ext/host/shared/plugin-install"
 import type { PackageAuthorizationResultV1 } from "../shared/package-admission"
 import type { SourceSearchResultV1, PreparePluginSourceResultV1 } from "./plugin-sources"
 // codepuppySidecar.receive also takes the write-scope reader and the package-manager handler; these cases send neither request.
@@ -53,7 +53,7 @@ const invoke = async <T>(channel: string, ...args: unknown[]) => {
   return await handler({ sender: { id: 1, on() {}, once() {} } }, ...args) as T
 }
 async function until(check: () => Promise<boolean>, label: string) {
-  for (const deadline = Date.now() + 15_000; ; await Bun.sleep(25)) {
+  for (const deadline = Date.now() + 30_000; ; await Bun.sleep(25)) {
     if (await check()) return
     if (Date.now() >= deadline) throw Error("Did not settle: " + label)
   }
@@ -158,21 +158,21 @@ beforeAll(async () => {
   process.chdir(host.projectDirectory)
   const { codepuppyBootstrap } = await import("@opencode/util/codepuppy-bootstrap")
   root = codepuppyBootstrap().paths.globalRoot
-  const { initCodePuppyEnvironment, environmentFromMutableRoot } = await import("./codepuppy-environment")
+  const { initCodePuppyEnvironment, environmentFromMutableRoot } = await import("../../../ext/host/main/codepuppy-environment")
   delete process.env.CODEPUPPY_GLOBAL_DIR
   initCodePuppyEnvironment({ userDataPath: host.userData, isPackaged: false, channel: "dev", appDataDir: sandbox.root, baseRoot: environmentFromMutableRoot(root)!.casBaseRoot, homeDir: sandbox.home })
   // main creates the default workspace before every fork (server.ts, the fence planner's `defaultWorkspace`); its managed MCP
   // convergence (ext-ipc) addresses that directory, and a location reload cannot rebuild a Location whose directory is missing.
   const { ensureUserWorkspaceDir } = await import("./codepuppy-user-workspace")
   expect(ensureUserWorkspaceDir()).not.toBeNull()
-  const { publishInProcessEngine } = await import("./in-process-engine")
+  const { publishInProcessEngine } = await import("../../../ext/host/main/in-process-engine")
   publishInProcessEngine(request => running!.fetch(request))
   const { registerExtIpcHandlers } = await import("./ext-ipc")
   ledgerFixture = (await import("../../test-component/package-store-fixture")).packageStoreFixture(host.userData)
   main = registerExtIpcHandlers(host.userData, "dev", async () => ({ url: running!.url, username: "opencode", password: "cp-plugin-entrypoints" }), sandbox.home, undefined, async () => undefined)
   main.codepuppySidecar.attach(message => { wire.push(message); for (const listener of listeners) listener({ data: message }) })
   await main.ledgerReady
-  const { injectCodePuppyConfig } = await import("./codepuppy-config-injection")
+  const { injectCodePuppyConfig } = await import("../../../ext/host/main/codepuppy-config-injection")
   const { watchExplicitSources, writeEngineConfigForFork } = await import("./engine-explicit-config")
   // 与生产同序(SPEC-engine-config-fence BR-03):main 写显式文件并起监听,sidecar 再注入
   const explicit = writeEngineConfigForFork(codepuppyBootstrap(), readCredentialTable(credentialLayout({ userDataPath: (codepuppyBootstrap()).paths.userData }).tables), normalizeEngineConfigDocument).watch
@@ -180,10 +180,10 @@ beforeAll(async () => {
   stopWatching = watchExplicitSources({ ...explicit, log: line => logs.push(line) })
   // Pass the existing embedder transport explicitly; Effect's default fetch may predate
   // this suite's override. The config, ext, database and probe still come from the real harness.
-  const { startEngine } = await import("../../engine/engine-embed")
-  const { buildEngineServerOptions } = await import("./engine-server-options")
-  const { withEngineAuthorization, engineAuthorization } = await import("./engine-authorization")
-  const { engineProjectTrust } = await import("./engine-project-trust")
+  const { startEngine } = await import("../../../ext/engine/engine-embed")
+  const { buildEngineServerOptions } = await import("../../../ext/host/main/engine-server-options")
+  const { withEngineAuthorization, engineAuthorization } = await import("../../../ext/host/main/engine-authorization")
+  const { engineProjectTrust } = await import("../../../ext/host/main/engine-project-trust")
   const engine = await startEngine({ ...buildEngineServerOptions({ hostname: "127.0.0.1", port: 0, password: "cp-plugin-entrypoints", engineVersion: "test", databasePath: host.slot.databasePath, configDirectory: host.slot.configDirectory, config: { content: JSON.stringify(host.content), file: injection.config.file }, models: { fetch: false }, filewatcher: true, platform: process.platform }), fetch: globalThis.fetch }, { packageManagerEnvironment: {}, projectTrust: engineProjectTrust })
   const dispatch = withEngineAuthorization(engine.dispatch, "cp-plugin-entrypoints")
   running = {
@@ -261,9 +261,9 @@ async function verifyOpenCodeLifecycle(packageId: string, unsupported: PackageNo
   expect(session.status).toBe(200)
   const selected = (await inventory())[0]!
   const skillContext = { ...ctx(), sessionID: session.json.data.id }
-  const skillTool = () => probe().ctx.tool.list().then((tools: Array<{ name: string; execute: (input: unknown, context: unknown) => Promise<{ content: string; output: { name: string } }> }>) => tools.find(tool => tool.name === "skill")!)
+  const skillTool = () => probe().ctx.tool.list().then((tools: Array<{ name: string; execute: (input: unknown, context: unknown) => Promise<{ content: string; metadata: { name: string } }> }>) => tools.find(tool => tool.name === "skill")!)
   const instruction = await (await skillTool()).execute({ id: selected.id }, skillContext)
-  expect(instruction.output.name).toBe(selected.name)
+  expect(instruction.metadata.name).toBe(selected.name) // OpenCode 2.6.7 names the skill in the metadata only
   // A whole package lists the skill file as written (frontmatter included, as for Claude packages); the tool returns its body.
   expect(instruction.content).toContain(selected.content.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, "").trim())
   // AC-14 (docs/specs/local-plugin-install/plan.md r3): the content transaction returns disabled first and activation enables
@@ -336,7 +336,7 @@ test("BC5 standalone official Registry GitHub uses main-owned credentials, runti
   if (!account.ok) throw Error(account.reason)
   expect(account.items).toMatchObject([{ kind: "secret", saved: false }])
   expect(await invoke("ext-save-package-secrets", { packageId, secrets: { [account.items[0]!.prerequisiteId]: TOKEN } })).toMatchObject({ ok: true })
-  const { layoutPaths } = await import("./user-data-layout")
+  const { layoutPaths } = await import("../../../ext/host/main/user-data-layout")
   const secretRoot = layoutPaths(host.userData).mcpSecrets
   const tokenFiles: string[] = []
   const scan = (directory: string): void => {

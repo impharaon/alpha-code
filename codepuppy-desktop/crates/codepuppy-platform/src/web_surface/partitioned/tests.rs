@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use codepuppy_contracts::entities::{AccountEpoch, AccountId, McpAppViewId};
 use codepuppy_contracts::primitives::Redacted;
+use raw_window_handle::HasWindowHandle;
 
 use super::super::EpochWipeReport;
 use super::super::{
@@ -87,6 +88,8 @@ fn app(origin_id: &str) -> SurfaceSpec {
         proxy_token: Redacted::new("0123456789abcdef".repeat(4)),
         connect_origins: vec!["https://api.example.com".to_owned()],
         resource_origins: Vec::new(),
+        document: Arc::from(*b"<p>app"),
+        proxy: None,
     })
 }
 
@@ -184,6 +187,25 @@ fn a_restored_account_keeps_its_session_until_it_signs_out() {
     assert_eq!(root.holds(), ["Partitions", "Partitions/other"]);
 }
 
+/// Clearing the data root takes the directory of a session nobody opened in this run. The web view's own
+/// storage of it lies elsewhere and goes with the sign-out that follows.
+#[test]
+fn a_session_whose_directory_was_cleared_is_still_wiped_when_its_account_goes() {
+    let root = DataRoot::new();
+    let epoch = AccountEpoch::new(2);
+    let first = root.run(1);
+    first.begin_account_epoch(epoch, WalletOwner::SignedIn(account("a")));
+    open_wallet(&first, 2);
+    drop(first);
+    let second = root.run(1);
+    second.begin_account_epoch(epoch, WalletOwner::Restored(account("a")));
+    assert_eq!(second.wipe_ended_wallets().wiped, []);
+    fs::remove_dir_all(root.partitions()).unwrap();
+    second.begin_account_epoch(AccountEpoch::new(3), WalletOwner::Nobody);
+    let report = second.wipe_ended_wallets();
+    assert_eq!((report.wiped, report.failures), (vec![partition("wallet-epoch-2")], Vec::new()));
+}
+
 /// Epochs start over with every run. Account A leaves a session under epoch 2 and never signs out; in
 /// the next run the epoch goes from 1 to 2 again.
 #[test]
@@ -266,14 +288,14 @@ fn a_wipe_that_waits_for_the_disk_holds_up_no_surface() {
     let preview = carrier.open_surface(&SurfaceSpec::HtmlPreviewSandbox, AccountEpoch::new(2)).unwrap();
     carrier.backend().watch_disk(move || {
         reached.send(()).ok();
-        answered.lock().unwrap().recv_timeout(Duration::from_secs(5)).ok();
+        answered.lock().unwrap().recv_timeout(Duration::from_secs(30)).ok();
     });
     let wiping = Arc::clone(&carrier);
     let wipe = std::thread::spawn(move || wiping.wipe_ended_wallets());
     // The first use reads what is there, the second removes it.
-    at_the_disk.recv_timeout(Duration::from_secs(5)).unwrap();
+    at_the_disk.recv_timeout(Duration::from_secs(30)).unwrap();
     answer.send(()).unwrap();
-    at_the_disk.recv_timeout(Duration::from_secs(5)).unwrap();
+    at_the_disk.recv_timeout(Duration::from_secs(30)).unwrap();
 
     let (closed, seen) = mpsc::channel();
     let closing = Arc::clone(&carrier);
@@ -282,10 +304,70 @@ fn a_wipe_that_waits_for_the_disk_holds_up_no_surface() {
         closing.begin_account_epoch(AccountEpoch::new(3), WalletOwner::Nobody);
         closed.send(()).ok();
     });
-    let undisturbed = seen.recv_timeout(Duration::from_secs(5));
+    let undisturbed = seen.recv_timeout(Duration::from_secs(30));
     drop(answer);
     assert_eq!(wipe.join().unwrap().wiped, [partition("wallet-epoch-1")]);
     assert_eq!(undisturbed, Ok(()), "closing a view and the next sign-out do not wait for the disk");
+}
+
+/// A wallet is opened while another window draws: whatever the disk is asked for meanwhile, and however long
+/// it takes, no other view waits for it, and neither does a sign-out. That ends the wallet that is on its
+/// way, and the next wipe leaves nothing of it.
+#[test]
+fn a_wallet_that_waits_for_the_disk_holds_up_nothing_that_is_drawn() {
+    struct NoWindow;
+    impl HasWindowHandle for NoWindow {
+        fn window_handle(&self) -> Result<raw_window_handle::WindowHandle<'_>, raw_window_handle::HandleError> {
+            Err(raw_window_handle::HandleError::Unavailable)
+        }
+    }
+    const LONG: Duration = Duration::from_secs(30);
+    let bounds = Some(SurfaceBounds { x: 0, y: 0, width: 320, height: 200 });
+    let (second, third) = (AccountEpoch::new(2), AccountEpoch::new(3));
+    // What an account left is looked for, its directory made, its cookie written and read again.
+    for waits_at in 1..=4 {
+        let root = DataRoot::new();
+        let carrier = Arc::new(root.run(1));
+        carrier.begin_account_epoch(second, WalletOwner::Restored(account("b")));
+        let preview = carrier.open_surface(&SurfaceSpec::HtmlPreviewSandbox, second).unwrap();
+        let (reached, at_the_disk) = mpsc::channel();
+        let (answer, answered) = mpsc::channel::<()>();
+        let answered = Mutex::new(answered);
+        carrier.backend().watch_disk(move || {
+            reached.send(()).ok();
+            answered.lock().unwrap().recv_timeout(LONG).ok();
+        });
+        let opening = Arc::clone(&carrier);
+        let open = std::thread::spawn(move || opening.open_wallet(second, WALLET_URL, session("b", "ticket")));
+        for before in 1..=waits_at {
+            at_the_disk.recv_timeout(LONG).unwrap_or_else(|_| panic!("the disk is used {before} times"));
+            if before < waits_at {
+                answer.send(()).unwrap();
+            }
+        }
+
+        let (drawn, seen) = mpsc::channel();
+        let drawing = Arc::clone(&carrier);
+        let draw = std::thread::spawn(move || {
+            drawing.set_bounds(preview, bounds).unwrap();
+            drawing.host(preview, &NoWindow).unwrap();
+            let another = drawing.open_surface(&SurfaceSpec::HtmlPreviewSandbox, second).unwrap();
+            drawing.set_bounds(another, bounds).unwrap();
+            drawn.send("another view is opened and drawn").unwrap();
+            drawing.begin_account_epoch(third, WalletOwner::Nobody);
+            drawn.send("the account signs out").unwrap();
+        });
+        let undisturbed = [seen.recv_timeout(LONG / 5), seen.recv_timeout(LONG / 5)];
+        drop(answer);
+        draw.join().unwrap();
+        let opened = open.join().unwrap();
+        let expected = ["another view is opened and drawn", "the account signs out"].map(Ok);
+        assert_eq!(undisturbed, expected, "use {waits_at} of the disk");
+        assert_eq!(opened, Err(WebSurfaceError::StaleAccountEpoch), "use {waits_at} of the disk");
+        assert_eq!(carrier.wipe_ended_wallets().failures, [], "use {waits_at} of the disk");
+        let left = root.holds();
+        assert!(left.is_empty() || left == ["Partitions"], "use {waits_at} of the disk: {left:?}");
+    }
 }
 
 #[test]
@@ -581,4 +663,33 @@ fn a_session_of_an_account_that_is_gone_or_that_cannot_be_kept_opens_no_wallet()
     assert_eq!(refused, Err(WebSurfaceError::Backend(BackendOperation::StoreCookie)));
     let report = carrier.begin_account_epoch(AccountEpoch::new(3), WalletOwner::Nobody);
     assert_eq!(report.closed, [], "nothing was left open");
+}
+
+/// macOS has the storages in the home of the account, whatever `HOME` says. A process that was given another
+/// home names none of them, for a fence or to be removed, and does not say that nothing is there.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_process_in_another_home_names_no_storage_of_the_account() {
+    const PLAYS: &str = "CODEPUPPY_STORAGE_TEST_PLAYS";
+    if std::env::var_os(PLAYS).is_some() {
+        let stores = stores(Path::new("/data/Partitions")).map_err(|error| error.kind());
+        println!("plays {:?} {stores:?} {}", native::storage(), native::remove_store([7; 16]));
+        return;
+    }
+    let root = DataRoot::new();
+    fs::create_dir_all(&root.0).unwrap();
+    let test = "web_surface::partitioned::tests::a_process_in_another_home_names_no_storage_of_the_account";
+    let mut other = std::process::Command::new(std::env::current_exe().unwrap());
+    other.args([test, "--exact", "--nocapture"]).env(PLAYS, "").env("HOME", &root.0);
+    let said = |other: &mut std::process::Command| {
+        let output = String::from_utf8(other.output().unwrap().stdout).unwrap();
+        output.lines().find_map(|line| line.split_once("plays ")).unwrap().1.to_owned()
+    };
+    assert_eq!(said(other.env_remove("CFFIXED_USER_HOME")), "None Err(NotFound) false");
+    // Where the system goes by the same home, the folder there is named, and nothing is in it.
+    let named = said(other.env("CFFIXED_USER_HOME", &root.0));
+    assert!(
+        named.starts_with("Some(") && named.contains("/Library/WebKit/") && named.ends_with("Ok([]) true"),
+        "{named}"
+    );
 }

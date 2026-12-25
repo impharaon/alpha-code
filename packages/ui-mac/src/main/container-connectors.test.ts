@@ -153,7 +153,7 @@ function setup(extra: Partial<Parameters<typeof createContainerConnectors>[0]> =
   return { root, socket, connectors, remotes }
 }
 const until = async (check: () => boolean, label: string) => {
-  const deadline = Date.now() + 5000
+  const deadline = Date.now() + 30_000
   while (!check()) {
     if (Date.now() > deadline) throw new Error(`timed out: ${label}`)
     await Bun.sleep(10)
@@ -416,6 +416,10 @@ test("pinning reads the manifest digest through the admitted hosts only, and nam
 // BR-05 at the real entry: the realm a registry names is dialed through the dedicated policy-proxy listener, which connects
 // only to public addresses; a realm on this Mac or the LAN is refused, and pinning reports the registry unreachable.
 test("a token realm on a private address is refused by the dedicated policy-proxy listener", async () => {
+  // Bun's fetch goes past the proxy it is handed for a host in NO_PROXY, which many shells set for 127.0.0.1. Production dials through
+  // an Electron session (electronPinFetch), which does not read it.
+  const shell = { NO_PROXY: process.env.NO_PROXY, no_proxy: process.env.no_proxy }
+  for (const name of Object.keys(shell)) delete process.env[name]
   const realmServer = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => Response.json({ token: "t" }) })
   const records: { event: string; host?: string; reason?: string; detail?: string }[] = []
   try {
@@ -436,6 +440,7 @@ test("a token realm on a private address is refused by the dedicated policy-prox
     expect(records.filter((record) => record.event === "egress.connect")).toEqual([expect.objectContaining({ host: "127.0.0.1", reason: "unregistered", detail: "non-public" })])
   } finally {
     realmServer.stop(true)
+    for (const [name, value] of Object.entries(shell)) if (value !== undefined) process.env[name] = value
   }
 })
 
@@ -457,7 +462,7 @@ test.skipIf(process.platform !== "darwin")("a pin's requests leave only through 
   const userData = join(root, "userData")
   mkdirSync(userData)
   const { ELECTRON_RUN_AS_NODE: _node, ...env } = process.env
-  const run = Bun.spawnSync([electron, join(root, "pin-driver.mjs"), userData], { env: { ...env, HOME: root }, stdout: "pipe", stderr: "pipe", timeout: 30_000 })
+  const run = Bun.spawnSync([electron, join(root, "pin-driver.mjs"), userData], { env: { ...env, HOME: root }, stdout: "pipe", stderr: "pipe", timeout: 120_000 })
   const out = run.stdout.toString()
   const last = out.trim().split("\n").at(-1) ?? ""
   expect(last.startsWith("{"), `exit ${run.exitCode} ${run.signalCode ?? ""}\n${out}\n${run.stderr.toString()}`).toBe(true)

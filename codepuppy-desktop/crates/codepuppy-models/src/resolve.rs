@@ -17,10 +17,11 @@ use codepuppy_contracts::models::{
     DefaultResolution, EngineModelFacts, EngineModelRef, ModelId, ModelKey, ModelSource, PreflightBlockReason,
     ProviderId, ReasoningVariantId, ResolvedModel, SelectedInvalidReason, SelectedVerdict, SendBlockReason,
 };
+use codepuppy_contracts::settings::ModelSettings;
 
-use crate::ModelChoice;
 use crate::catalog_wire::{BYOK_ADAPTERS, ModelTraits, ModelTraitsIndex, byok_adapter};
 use crate::custom_providers::CustomProvidersV1;
+use crate::{ModelChoice, SavedDefault};
 
 /// Suffix of the engine-side provider id of an injected BYOK direct node (`<id>-byok`).
 const BYOK_ENGINE_SUFFIX: &str = "-byok";
@@ -201,6 +202,11 @@ pub fn preferred_model_ref(raw: &str) -> Option<EngineModelRef> {
         return None;
     }
     Some(EngineModelRef { provider_id: ProviderId::new(provider).ok()?, model_id: ModelId::new(model).ok()? })
+}
+
+/// The model of new chats as the user saved it in `settings`.
+pub fn saved_default(settings: &ModelSettings) -> SavedDefault {
+    preferred_model_ref(&settings.new_chat)
 }
 
 /// Does the platform catalog say that `model_id` is not served any more? A catalog that is not known,

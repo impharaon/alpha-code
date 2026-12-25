@@ -6,7 +6,7 @@ resolver = "3"
 members = ["apps/desktop", "features/*", "crates/*"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.99.1"
 license = "MIT"
@@ -42,15 +42,20 @@ codepuppy-engine = { path = "crates/codepuppy-engine" }
 codepuppy-platform = { path = "crates/codepuppy-platform" }
 codepuppy-storage = { path = "crates/codepuppy-storage" }
 
-# External crates. Every anomalyco/rune crate shares one git URL and rev (E5); only the two
-# crates the design system renders with are declared (`rune-kit-core` carries an upstream look).
+# External crates. Every anomalyco/rune crate shares one git URL and rev (E5), and stands here because a
+# package takes it that the baseline lets. `rune-kit-core` does not: it carries an upstream look.
 # Rune features: real window surfaces (Metal, WGSL, CPU fallback), the desktop shell, text editing
 # and input methods, selection, the accessibility tree and platform accessibility, embedded fonts.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+raw-window-handle = "0.6"
 rusqlite = { version = "0.32", features = ["bundled", "backup"] }
-rune = { git = "https://github.com/anomalyco/rune", rev = "cf16c6a1109477a8efe848cc8884134ba3d01334", default-features = false, features = ["full-runtime", "headless", "text-full", "metal-backend", "metal-wgsl-compiler", "wgsl-compiler", "cpu-boot", "desktop-shell", "a11y-tree", "accessibility", "embedded-fonts", "text-edit", "text-selection", "virtual-list"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "cf16c6a1109477a8efe848cc8884134ba3d01334", default-features = false, features = ["full-runtime", "headless", "text-full", "metal-backend", "metal-wgsl-compiler", "wgsl-compiler", "cpu-boot", "desktop-shell", "a11y-tree", "accessibility", "embedded-fonts", "text-edit", "text-selection", "virtual-list", "native-file-dialog"] }
+rune-objc = { git = "https://github.com/anomalyco/rune", rev = "cf16c6a1109477a8efe848cc8884134ba3d01334" }
+rune-notify = { git = "https://github.com/anomalyco/rune", rev = "cf16c6a1109477a8efe848cc8884134ba3d01334" }
+# Without its feeds, its transport and its keys: what we offer and what we trust is in our own signed manifest.
+rune-update = { git = "https://github.com/anomalyco/rune", rev = "cf16c6a1109477a8efe848cc8884134ba3d01334", default-features = false, features = ["in-app"] }
 rune-headless = { git = "https://github.com/anomalyco/rune", rev = "cf16c6a1109477a8efe848cc8884134ba3d01334" }
 
 [workspace.lints.rust]

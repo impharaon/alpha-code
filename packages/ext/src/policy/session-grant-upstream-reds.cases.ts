@@ -3,10 +3,11 @@
 // again — any sign that our patch no longer decides these cases — is noticed. Two groups:
 //   · I-05 contract A invariant 4 (design upgrade-fewer-takeovers §4; orchestrator ruling 甲, 2026-11-12): "allow for
 //     this session" no longer writes the project's saved approvals, so tests asserting "an always reply writes a saved
-//     approval" fail (10 cases).
+//     approval" fail (11 cases).
 //   · I-13 L1 (SPEC-engine-config-fence BR-02, DESIGN-engine-config-fence §4.6): saved approvals take no part in a
-//     decision, so tests that seed one with `saved.add` / `saved.update` and expect it to allow fail (64 cases; every one
-//     comes from a test body that seeds a saved approval, and none of them fails with L2 alone).
+//     decision, so tests that seed one with `saved.add` / `saved.update` and expect it to allow fail (55 cases; every one
+//     comes from a test body that seeds a saved approval, and none of them fails with L2 alone). OpenCode 2.6.7 removed 11
+//     more such shell cases and added two permission cases (its third new red here belongs to the group above).
 // The other cases of those upstream files are upstream's own behaviour and are not replayed here (ADR-0014). The
 // tool-shell reds wait for an approval nobody gives; a 2 s per-case limit turns that wait into the red quickly, and a
 // case that our patch stopped deciding would pass well inside it. Recorded in ADR-047 「精确接管面」 and the registry
@@ -29,30 +30,21 @@ const REPO = path.resolve(import.meta.dir, "../../../..")
 const I13_SAVED_APPROVALS_IGNORED: Record<string, readonly string[]> = {
   "packages/core/test/tool-shell.test.ts": [
     "pipeline redirect keeps the redirect target visible to exact approval and denial",
-    'zsh: for value (a b) printf %s "$value"',
-    'zsh: for value (a b) { printf %s "$value"; }',
     'zsh: for value ($(printf a)) do printf %s "$value"; done',
-    'bash: probe() for value in a b; do printf %s "$value"; done; probe',
     'bash: printf %s "$(probe() case value in (value) printf hello;; esac; probe)"',
-    "bash: quoted heredoc reuses existing approvals",
     "bash: heredoc substitution reuses existing approvals",
-    "bash: loop with a conditional reuses existing approvals",
     "bash: function and case reuses existing approvals",
-    "bash: parameter fallback reuses existing approvals",
     "bash: arithmetic statement reuses existing approvals",
-    "bash: ANSI-C quoting reuses existing approvals",
-    "zsh: quoted heredoc reuses existing approvals",
     "zsh: heredoc substitution reuses existing approvals",
-    "zsh: loop with a conditional reuses existing approvals",
     "zsh: function and case reuses existing approvals",
-    "zsh: parameter fallback reuses existing approvals",
     "zsh: arithmetic statement reuses existing approvals",
-    "zsh: ANSI-C quoting reuses existing approvals",
   ],
   "packages/core/test/permission.test.ts": [
     "merges session rules after agent rules and before saved approvals",
     "uses saved bash approvals while preserving configured deny precedence",
     "edits saved approvals and enforces the edited rule",
+    "applies saved broad approvals to machine paths with normal configured deny precedence",
+    "experimental.permission.save deny blocks saving and saved replays without prompting allowed tools",
     "timed command preserves wrapper approvals: saved wildcard",
     "timed command preserves wrapper approvals: saved command approvals",
     "timed command preserves wrapper approvals: exact saved approvals",
@@ -101,6 +93,7 @@ const I13_SAVED_APPROVALS_IGNORED: Record<string, readonly string[]> = {
 const KNOWN_RED: Record<string, readonly string[]> = {
   "packages/core/test/permission.test.ts": [
     "stores and removes saved resources for a project",
+    "lets an Allow always grant artifact_publish where a blanket allow doesn't",
     ...[
       "numeric npm script prefix",
       "numeric AWS option prefix",
@@ -117,6 +110,15 @@ const KNOWN_RED: Record<string, readonly string[]> = {
     ...I13_SAVED_APPROVALS_IGNORED["packages/core/test/tool-shell.test.ts"]!,
   ],
   "packages/server/test/permission-saved.test.ts": ["edits saved permissions through PATCH"],
+}
+
+/** The cases of `file` that are red by design, by the decision of the registry that has them so. */
+export function redByDesign(file: string): { decision: string; cases: string[] }[] {
+  const ignored = I13_SAVED_APPROVALS_IGNORED[file] ?? []
+  return [
+    { decision: "engine-db-records-not-honoured", cases: [...ignored] },
+    { decision: "permission-session-grant", cases: (KNOWN_RED[file] ?? []).filter((name) => !ignored.includes(name)) },
+  ].filter(({ cases }) => cases.length > 0)
 }
 
 type Case = { file: string; name: string; failed: boolean }

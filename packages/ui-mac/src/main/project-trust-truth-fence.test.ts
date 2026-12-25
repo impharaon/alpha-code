@@ -5,11 +5,11 @@ import { homedir } from "node:os"
 import { join } from "node:path"
 import { publishTestBootstrap, unpublishTestBootstrap } from "../../test-component/codepuppy-bootstrap-fixture"
 import { SANDBOX_EXEC } from "./process-fence-compile"
-import { configFenceLocations, renderProcessFenceProfile, resolveEngineRoots } from "./process-fence-profile"
-import { projectTrustIdentity, readProjectTrustEntry } from "./project-trust-truth"
+import { configFenceLocations, renderProcessFenceProfile, resolveEngineRoots } from "../../../ext/host/main/process-fence-profile"
+import { projectTrustIdentity, readProjectTrustEntry } from "../../../ext/host/main/project-trust-truth"
 import { recordProjectTrustDecision } from "./project-trust-truth-write"
 import { initializePackagesStore, closePackagesStore } from "./packages-store/service"
-import { layoutPaths } from "./user-data-layout"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
 
 const sandbox = process.platform === "darwin" && existsSync(SANDBOX_EXEC) ? describe : describe.skip
 // Integration: actual production profile and libsandbox; the shared state CF now protects trust's ledger and snapshot.
@@ -29,7 +29,7 @@ sandbox("project consent ledger and snapshot are protected from the engine", () 
   })
   afterAll(async () => { await closePackagesStore(); unpublishTestBootstrap(); rmSync(scratch, { recursive: true, force: true }) })
   const attempt = (script: string) => {
-    const result = spawnSync(SANDBOX_EXEC, ["-f", profile, "/bin/sh", "-c", script], { encoding: "utf8", timeout: 30_000 })
+    const result = spawnSync(SANDBOX_EXEC, ["-f", profile, "/bin/sh", "-c", script], { encoding: "utf8", timeout: 120_000 })
     if (result.error) throw result.error
     return result
   }

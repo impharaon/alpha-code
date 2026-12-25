@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { cleanupLegacyLayout } from "./layout-cleanup"
-import { layoutPaths, USER_DATA_LAYOUT } from "./user-data-layout"
+import { layoutPaths, USER_DATA_LAYOUT } from "../../../ext/host/main/user-data-layout"
 
 // Integration: actual desktop files, using the R1 encrypted envelope and backup names.
 let root: string

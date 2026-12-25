@@ -13,6 +13,7 @@ pub mod multiplexer;
 pub mod perception;
 pub mod permission_rules;
 pub mod ports;
+pub mod project;
 pub mod projection;
 pub mod registration;
 mod session_shapes;
@@ -22,7 +23,7 @@ pub mod storage;
 #[cfg(test)]
 mod test_support;
 
-pub use catalog::{FileRegistrationSource, LiveModelsFileAdapter, ReplayCatalogAdapter, decode_engine_models};
+pub use catalog::{FileRegistrationSource, LiveModelsFileAdapter, RegistersFor, ReplayCatalogAdapter};
 pub use client::{
     ClientTimeouts, EndpointError, EngineEndpoint, EngineHttpClient, EngineInfo, EventCursor, ExchangeFailure,
     HandshakeError, NotSentReason,
@@ -52,6 +53,7 @@ pub use perception::{
 };
 pub use permission_rules::{PermissionRule, PermissionRules, PermissionRulesError};
 pub use ports::LiveEngineRegistrationSource;
+pub use project::{project_of, project_opened_by};
 pub use projection::{
     ConfigDiagnostic, EngineConfigFiles, EngineConfigPathError, EngineConfigStore, KeepCause, LastGoodState,
     ProjectionOutcome, ProjectionReport, UserConfigError, merge_runtime_overlay, project_user_engine_config,

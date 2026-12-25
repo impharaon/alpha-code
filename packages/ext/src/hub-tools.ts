@@ -1,11 +1,11 @@
-import { ONE_LOCAL_CONNECTOR_NEEDED, type CreatedPluginDraftV1 } from "../../ui-mac/src/shared/plugin-install"
+import { ONE_LOCAL_CONNECTOR_NEEDED, type CreatedPluginDraftV1 } from "../host/shared/plugin-install"
 import { randomUUID } from "node:crypto"
 import type { Plugin } from "@opencode/plugin"
 import type { Info as ToolInfo, ToolContext } from "@opencode/plugin/promise/tool"
 import { CLOUD_READ_ONLY_TOOLS, CLOUD_SERVICE_ORIGIN } from "../../schema/src/codepuppy-cloud-tools"
 import type { ToolAuthority, ToolIdentity } from "../../schema/src/tool-identity"
-import { COMPUTER_USE_MCP_NAME, COMPUTER_USE_READ_ONLY_TOOLS } from "../../ui-mac/src/shared/computer-use-service"
-import { AGENT_NOTE_DENIED, AGENT_NOTE_UNVERIFIED, connectorDeclarationOf, createdDraftOf, type ConnectorDeclaration, type HubInstallRequest, type HubRequestRecord, type HubStatusItem, type HubView } from "../../ui-mac/src/main/codepuppy-sidecar-messages"
+import { COMPUTER_USE_MCP_NAME, COMPUTER_USE_READ_ONLY_TOOLS } from "../host/shared/computer-use-service"
+import { AGENT_NOTE_DENIED, AGENT_NOTE_UNVERIFIED, connectorDeclarationOf, createdDraftOf, type ConnectorDeclaration, type HubInstallRequest, type HubRequestRecord, type HubStatusItem, type HubView } from "../host/main/codepuppy-sidecar-messages"
 import { TOOL_TEXT } from "./context-injection"
 import type { BridgeFailure, HubBridge, HubInstallSubject } from "./hub-bridge"
 
@@ -169,7 +169,7 @@ export function createHubTools(bridge: HubBridge, context: HubToolContext, askIn
     // #1994:主题由 main 核实,不依赖本进程的搜索缓存;核实不了就不写(时间线卡显示「来源待核实」)。#2000:与审批卡同一份安装计划。
     const subject = ref.kind === "created" && !ref.draft.name.trim() ? undefined
       : (await resolveHubInstallAsk({ tool: action, input: ref.kind === "created" ? { ...ref.draft, ...input, scope } : { ...input, id: ref.id, scope } }, true, bridge.resolveInstallSubject, directory))?.subject
-    // 进度更新原样成为工具状态的 metadata(core session/runner/publish-llm-event.ts progress),所以是扁平的键,时间线直接读。
+    // 进度更新原样成为工具状态的 metadata(core session/runner/publish-stream-event.ts progress),所以是扁平的键,时间线直接读。
     await ctx.progress({ ...(subject ? { install: subject } : {}), stage: "awaiting-approval" })
     // #2000 R2 #1:批准的那张卡(等审批期间换过内容就是换过之后的那张)才是要装的;时间线跟着写它,main 只装与它对得上的那份。
     const approved = (await askInstall({ sessionID: ctx.sessionID, messageID: ctx.messageID, id: ctx.id })) ?? undefined

@@ -8,10 +8,10 @@
 // export named 'app'"). Keeping this electron-touching code in its own main-only module keeps the
 // sidecar's module graph electron-free.
 
-import type { ProviderKeyState, ProviderKeyStatus } from "../shared/codepuppy-model-types"
+import type { ProviderKeyState, ProviderKeyStatus } from "../../../ext/host/shared/codepuppy-model-types"
 import { readConfiguredProviderKeys, type ProviderKeyKind } from "./ext-config"
 import { byokKeyMap } from "./codepuppy-byok-keys"
-import { BYOK_ADAPTERS } from "./byok-adapters"
+import { BYOK_ADAPTERS } from "../../../ext/host/main/byok-adapters"
 
 /** Masked tail only (never the full key) so the renderer can show WHICH key is set, not its value. */
 const last4 = (k: string): string => (k.length >= 4 ? k.slice(-4) : "••")

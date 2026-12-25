@@ -36,8 +36,8 @@ use crate::client::{ClientTimeouts, EngineEndpoint, EngineInfo, HandshakeError};
 use crate::connection::{ConnectionIdentity, ConnectionSpec, EngineConnectionHandle, EngineConnections, OpenError};
 use crate::sidecar_wire::{
     BootstrapInput, CodePuppyBootstrap, CredentialsSnapshot, CredentialsTable, EngineHeartbeat, EngineLaunch,
-    FatalStartupError, FenceRevision, FenceRuntime, HostNotice, PackageManagerEnvironment, StartCommand,
-    StartCommandInput, UnattendedSession, WireError,
+    EngineRuntime, FatalStartupError, FenceRevision, FenceRuntime, HostNotice, PackageManagerEnvironment,
+    PermissionStep, StartCommand, StartCommandInput, UnattendedSession, WireError,
 };
 use crate::sse::EngineEventStream;
 
@@ -99,6 +99,8 @@ pub struct ManagedEngineSpec {
     pub runtime: ManagedNodeRuntime,
     /// The sidecar script that hosts the engine.
     pub entry: PathBuf,
+    /// What the command line of the process carries, for whoever looks for the engines of its data root.
+    pub root_mark: String,
     /// The user's home directory.
     pub home: PathBuf,
     /// Where the process runs. It must exist and, under a fence, be writable: the entry proves its
@@ -200,10 +202,19 @@ pub struct EngineLost {
 pub trait SidecarHost: Send + Sync {
     fn receive(&self, call: SidecarCall);
 
+    /// The process of an engine was started, as the leader of a tree of its own, and was told nothing yet:
+    /// until this returns it does nothing.
+    fn process_started(&self, pid: u32) {
+        let _ = pid;
+    }
+
     /// The engine opened a stream. A host that takes none cancels it, which dropping it does.
     fn stream_opened(&self, stream: EngineStreamChannel) {
         drop(stream);
     }
+
+    /// The engine of `generation` measured a model step. An engine without that ability never does.
+    fn step_measured(&self, _generation: EngineGeneration, _step: PermissionStep) {}
 
     /// The engine ended or broke its pipe after it had been ready. Its connection is closed.
     fn engine_lost(&self, lost: EngineLost);
@@ -424,6 +435,11 @@ impl ManagedEngineProcess {
         self.running.connection.get()
     }
 
+    /// What it runs in and is, as it said itself when it got ready.
+    pub fn runtime(&self) -> Option<EngineRuntime> {
+        self.running.link.runtime()
+    }
+
     /// The last sign of life, which the engine gives only while it answers requests.
     pub fn heartbeat(&self) -> Option<EngineHeartbeat> {
         self.running.link.heartbeat()
@@ -619,6 +635,7 @@ impl ManagedEngineSupervisor {
         else {
             return Err(StartError::Launch(io::ErrorKind::BrokenPipe));
         };
+        self.host.process_started(child.pid());
         let (link, calls) = Link::open(spec.generation, Pipes { stdin, stdout, stderr })?;
         // Before anyone else can see the process, so nothing reaches the engine ahead of its start.
         link.start(command)?;
@@ -635,18 +652,13 @@ impl ManagedEngineSupervisor {
             state: Mutex::new(RuntimeState::Starting),
             stopped: Mutex::new(None),
         });
-        let [host, stream_host, lost_host] = std::array::from_fn(|_| Arc::clone(&self.host));
+        let lost_host = Arc::clone(&self.host);
         let watched = Arc::downgrade(&running);
-        running.link.dispatch(
-            calls,
-            move |call| host.receive(call),
-            move |stream| stream_host.stream_opened(stream),
-            move || {
-                if let Some(running) = watched.upgrade() {
-                    running.pipe_closed(lost_host.as_ref());
-                }
-            },
-        );
+        running.link.dispatch(calls, Arc::clone(&self.host), move || {
+            if let Some(running) = watched.upgrade() {
+                running.pipe_closed(lost_host.as_ref());
+            }
+        });
         Ok(ManagedEngineProcess { running })
     }
 

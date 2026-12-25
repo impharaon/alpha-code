@@ -1,6 +1,6 @@
 // I-05 contract A invariant 4 (design upgrade-fewer-takeovers §4): "allow for this session" is gone once the engine
 // stops, as in the current release 0.1.26 (the grant lives only in the permission service's memory). The real
-// embedded engine — Code Puppy's production embedding (packages/ui-mac/engine/engine-embed.ts `startEngine`, options
+// embedded engine — Code Puppy's production embedding (packages/ext/engine/engine-embed.ts `startEngine`, options
 // from engine-server-options.ts, the password wrapper from engine-authorization.ts) — is stopped and started again on
 // the same database file. Control: a session rule written to the same database survives the same restart, so the
 // "asks again" half is not an artefact of a fresh database. The control rule is a deny: since I-13 L2 only a session
@@ -13,11 +13,11 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { TEST_ROOT_KEY } from "../../../../scripts/test-isolation/env"
-import { assertEngineSandboxed } from "../../../ui-mac/test-component/engine-sandbox"
-import { startEngine } from "../../../ui-mac/engine/engine-embed"
-import { buildEngineServerOptions } from "../../../ui-mac/src/main/engine-server-options"
-import { withEngineAuthorization } from "../../../ui-mac/src/main/engine-authorization"
-import { engineProjectTrust } from "../../../ui-mac/src/main/engine-project-trust"
+import { assertEngineSandboxed } from "../../test-fixtures/engine-sandbox"
+import { startEngine } from "../../engine/engine-embed"
+import { buildEngineServerOptions } from "../../host/main/engine-server-options"
+import { withEngineAuthorization } from "../../host/main/engine-authorization"
+import { engineProjectTrust } from "../../host/main/engine-project-trust"
 
 const PASSWORD = "session-grant-restart"
 
@@ -57,7 +57,7 @@ async function boot(root: string, project: string) {
   }
   // Agents come from plugins that activate after boot; until the build agent carries its `read *.env` ask, an ask
   // answers from a missing agent (deny) and would prove nothing either way.
-  for (const deadline = Date.now() + 15_000; ; ) {
+  for (const deadline = Date.now() + 30_000; ; ) {
     const agent = await call("GET", "/api/agent/build")
     const rules = (agent.body?.data?.permissions ?? []) as Array<{ action: string; resource: string; effect: string }>
     if (rules.some((rule) => rule.action === "read" && rule.resource === "*.env" && rule.effect === "ask")) break

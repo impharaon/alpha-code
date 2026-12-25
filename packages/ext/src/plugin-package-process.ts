@@ -5,7 +5,7 @@ import { AppProcess } from "../../util/src/process"
 import { ExtensionExecutionOrigin, extensionProcessLayer } from "./execution"
 import { ShellSelect } from "../../core/src/shell/select"
 import { bindPackageShellCommand, type RuntimeLocation } from "@opencode/plugin/codepuppy-package-runtime"
-import { pluginProcessConfig } from "../../ui-mac/src/shared/plugin-mcp-config"
+import { pluginProcessConfig } from "../host/shared/plugin-mcp-config"
 import type { Text } from "@codepuppy/kernel"
 
 type PackageProcessInput = {

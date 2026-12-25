@@ -1,4 +1,4 @@
-import { configureUserDataPath } from "./user-data-path"
+import { configureUserDataPath } from "../../../ext/host/main/user-data-path"
 import { afterEach, expect, spyOn, test } from "bun:test"
 import { parse } from "jsonc-parser"
 import * as fs from "node:fs"
@@ -7,20 +7,20 @@ import * as path from "node:path"
 import { normalizeEngineConfigDocument } from "@opencode/core/config/codepuppy-document-check"
 import { writeFactoryConfig, writeUserEngineConfig, writeEngineConfigFiles, watchExplicitSources, syncExplicitConfig, explicitConfigPath, engineModelsPath, type ExplicitLayer } from "./engine-explicit-config"
 import { convertMcpServerDefinition, convertPluginTree, pluginTreeDigest, type PluginPackageV2 } from "@codepuppy/kernel"
-import { captureStandardFixture } from "../../test-fixtures/plugin-helper/fixture"
-import registry from "../../test-fixtures/plugin-helper/registry/github-registry-version.json"
+import { captureStandardFixture } from "../../../ext/test-fixtures/plugin-helper/fixture"
+import registry from "../../../ext/test-fixtures/plugin-helper/registry/github-registry-version.json"
 import { openPackagesStore } from "./packages-store"
 import { installPackage, uninstallPackage } from "./packages-store/packages"
 import { writeRuntimeSnapshot } from "./packages-store/snapshot"
 import { writeProjectPackageProjection } from "./packages-store/projections"
-import { layoutPaths } from "./user-data-layout"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
 import { writeCustomProviderTruth } from "./custom-provider-truth-write"
-import { writeLayerFile } from "./layer-file"
-import { customProviderSecretName, secretFilePath } from "./codepuppy-secret-files"
+import { writeLayerFile } from "../../../ext/host/main/layer-file"
+import { customProviderSecretName, secretFilePath } from "../../../ext/host/main/codepuppy-secret-files"
 import { testBootstrap } from "../../test-component/codepuppy-bootstrap-fixture"
-import { recordForkBootstrap, __resetForkBootstrapsForTests } from "./fork-bootstrap"
-import { pinAppliedCatalog, writeCatalogSnapshot } from "./codepuppy-live-allowlist"
-import { NEUTRALIZED_MCP_SERVER } from "./mcp-default-deny"
+import { recordForkBootstrap, __resetForkBootstrapsForTests } from "../../../ext/host/main/fork-bootstrap"
+import { pinAppliedCatalog, writeCatalogSnapshot } from "../../../ext/host/main/codepuppy-live-allowlist"
+import { NEUTRALIZED_MCP_SERVER } from "../../../ext/host/main/mcp-default-deny"
 const LAYER: ExplicitLayer = {
   policies: [
     { action: "provider.use", resource: "*", effect: "deny" },
@@ -144,15 +144,15 @@ test("main watcher updates user last-good and factory skills separately; malform
   let skills=["/gen/one"]
   const logs:string[]=[]
   const stop=watchExplicitSources({file:factory,userFile:files.explicitConfig,normalize:normalizeEngineConfigDocument,root:input.root,userConfig:input.userConfig,layer:LAYER,skills:()=>skills,log:line=>logs.push(line)})
-  const until=async(check:()=>boolean)=>{for(let n=0;n<80;n++){if(check())return true;await Bun.sleep(25)}return false}
+  const until=async(check:()=>boolean,tries=1_200)=>{for(let n=0;n<tries;n++){if(check())return true;await Bun.sleep(25)}return false}
   const atomic=(file:string,text:string)=>{fs.writeFileSync(file+".tmp",text);fs.renameSync(file+".tmp",file)}
   try {
     // fs.watch can return before the OS has finished registering the directory (macOS FSEvents under load), so a write made
     // right after it may produce no event. Re-issue the same write until the first event is observed; later steps need no retry.
     let seen=false
-    for(let attempt=0;attempt<6&&!seen;attempt++){
+    for(let attempt=0;attempt<15&&!seen;attempt++){
       atomic(input.userConfig,'{"commands":{"two":{"template":"2"}}}')
-      seen=await until(()=>fs.readFileSync(files.explicitConfig,"utf8").includes('"two"'))
+      seen=await until(()=>fs.readFileSync(files.explicitConfig,"utf8").includes('"two"'),80)
     }
     expect(seen).toBe(true)
     const good=fs.readFileSync(files.explicitConfig,"utf8")

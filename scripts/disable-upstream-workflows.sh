@@ -12,10 +12,16 @@ set -uo pipefail
 REPO="impharaon/alpha-code"
 
 # 33f94fce96 里有、换代前的 alpha(e56ae0c036)没有的 20 个,加上 alpha 早就有、M0 换成上游新版的 deploy.yml。
+# 2.6.7(adc7011828)又带来 10 个、删掉 3 个(bot-docs-locale / nightly-beta / release-dry-run);表 = 上游该提交里的全部 workflow。
 WORKFLOWS=(
-  bot-docs-locale.yml
+  _build-desktop.yml
+  _build-engines.yml
+  bot-catalog-refresh.yml
   bot-nix-hashes.yml
+  check-ai-rs.yml
   check-bot-scope.yml
+  check-cli-rs.yml
+  check-desktop.yml
   check-docs.yml
   check-nix.yml
   check-process-daemon.yml
@@ -24,15 +30,17 @@ WORKFLOWS=(
   deploy-files.yml
   deploy-site.yml
   deploy-update.yml
-  nightly-beta.yml
-  release-dry-run.yml
+  release-ai-rs.yml
+  release-cli-rs.yml
   release-process-daemon.yml
   release.yml
   triage-close-issues.yml
+  triage-close-linked.yml
   triage-close-prs.yml
   triage-compliance-close.yml
   triage-contributor.yml
   triage-pr-standards.yml
+  triage-slop.yml
   deploy.yml
 )
 

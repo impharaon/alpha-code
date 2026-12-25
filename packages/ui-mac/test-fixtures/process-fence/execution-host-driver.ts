@@ -20,9 +20,9 @@ import {
 } from "@opencode/util/codepuppy-execution"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { ConfigVariable } from "@opencode/core/config/variable"
-import { installExecutionHost } from "../../src/main/execution-host"
-import { createNetworkEgressActivity } from "../../src/main/network-egress-activity"
-import { unattendedRuns } from "../../src/main/codepuppy-unattended"
+import { installExecutionHost } from "../../../ext/host/main/execution-host"
+import { createNetworkEgressActivity } from "../../../ext/host/main/network-egress-activity"
+import { unattendedRuns } from "../../../ext/host/main/codepuppy-unattended"
 
 const input = JSON.parse(readFileSync(0, "utf8"))
 const activity = createNetworkEgressActivity()
@@ -77,7 +77,7 @@ const run = (source: ExecutionOrigin | undefined, code: string) =>
 const write = (file: string) =>
   `try { require("node:fs").writeFileSync(${JSON.stringify(file)}, "landed"); console.log("landed") } catch(e) { console.log(e.code) }`
 try {
-  const { FSUtil } = await import("../../engine/fenced-fs-util")
+  const { FSUtil } = await import("../../../ext/engine/fenced-fs-util")
   const fsRuntime = ManagedRuntime.make(LayerNode.compile(FSUtil.node))
   try {
     const fs = await fsRuntime.runPromise(FSUtil.Service)

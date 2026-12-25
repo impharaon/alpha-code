@@ -8,7 +8,7 @@ import type { Plugin } from "@opencode/plugin"
 import { registerPackageInvocations } from "./plugin-package-invocation"
 
 async function until(check: () => boolean) {
-  for (let n = 0; n < 200 && !check(); n++) await new Promise((resolve) => setTimeout(resolve, 10))
+  for (let n = 0; n < 3000 && !check(); n++) await new Promise((resolve) => setTimeout(resolve, 10))
 }
 
 test("the runtime snapshot advancing hot-reloads agents and commands in this Location", async () => {

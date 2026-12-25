@@ -91,15 +91,71 @@ macro_rules! messages {
 messages! {
     // ── navigation ──────────────────────────────────────────────────────────────────────
     NavConversation = "nav.conversation" { zh: "对话", en: "Chat" }
-    NavModels = "nav.models" { zh: "模型", en: "Models" }
+    NavModels = "nav.models" { zh: "模型与服务商", en: "Models and providers" }
     NavSettings = "nav.settings" { zh: "设置", en: "Settings" }
     NavCustomization = "nav.customization" { zh: "定制中心", en: "Customize" }
     NavAutomations = "nav.automations" { zh: "自动化", en: "Automations" }
     NavWorkspace = "nav.workspace" { zh: "工作区", en: "Workspace" }
-    NavAccount = "nav.account" { zh: "账户", en: "Account" }
-    NavLabel = "nav.label" { zh: "主导航", en: "Main navigation" }
+    NavAccount = "nav.account" { zh: "账户与用量", en: "Account and usage" }
+    NavLabel = "nav.label" { zh: "模块", en: "Modules" }
+    AppNotResponding = "app.not-responding" {
+        zh: "Code Puppy 已在运行，但没有响应",
+        en: "Code Puppy is already running but isn’t responding"
+    }
+    AppQuit = "app.quit" { zh: "退出", en: "Quit" }
     CommonLoading = "common.loading" { zh: "正在载入…", en: "Loading…" }
-    StatusReady = "app.status.ready" { zh: "已就绪", en: "Ready" }
+    FrameRailShow = "app.rail.show" { zh: "展开右栏", en: "Show the right sidebar" }
+    FrameRailHide = "app.rail.hide" { zh: "收起右栏", en: "Hide the right sidebar" }
+    FrameNoticeClose = "app.notice.close" { zh: "关闭", en: "Close" }
+    FrameSidebar = "app.sidebar" { zh: "左栏", en: "Left sidebar" }
+    FrameSidebarResize = "app.sidebar.resize" { zh: "调整左栏宽度", en: "Resize the left sidebar" }
+    FrameRail = "app.rail" { zh: "右栏", en: "Right sidebar" }
+    FrameRailResize = "app.rail.resize" { zh: "调整右栏宽度", en: "Resize the right sidebar" }
+    FrameAvatarSignedOut = "app.avatar.signed-out" { zh: "我", en: "Me" }
+    AccountSignedOut = "account.signed-out" { zh: "未登录", en: "Not signed in" }
+    AppOperationFailed = "app.operation.failed" { zh: "操作没有完成，请重试", en: "That didn’t work. Try again." }
+    AppOperationUnconfirmed = "app.operation.unconfirmed" {
+        zh: "操作可能已生效但未确认，请先核对再继续",
+        en: "This may have taken effect but isn’t confirmed. Check before you go on."
+    }
+    AppBusy = "app.busy" { zh: "前面的操作还没完成，请稍后重试", en: "Earlier work is still running. Try again shortly." }
+    AppWorkerStopped = "app.worker-stopped" {
+        zh: "后台处理已停止，请重新打开应用",
+        en: "Background work has stopped. Reopen the app."
+    }
+    AppEngineUnconfirmed = "app.engine-unconfirmed" {
+        zh: "还不能确认上一个引擎已退出，这次没有启动，请再试一次",
+        en: "Couldn’t confirm that the previous engine quit, so none was started. Try again."
+    }
+    AppItemChanged = "app.item-changed" {
+        zh: "这一项已变化或不存在，请重新选择",
+        en: "This item changed or no longer exists. Choose it again."
+    }
+    AppRecordUnreadable = "app.record-unreadable" {
+        zh: "本地记录读不出来，原文件没有改动",
+        en: "The local records can’t be read. The file was left as it is."
+    }
+    AppRecordRefused = "app.record-refused" {
+        zh: "本地记录没有接受这次改动，什么也没有变",
+        en: "The local records didn’t take this change. Nothing changed."
+    }
+    AppDataNoPermission = "app.data.no-permission" {
+        zh: "没有权限写入 Code Puppy 的数据文件夹，没有保存，请检查文件夹权限后重试",
+        en: "Code Puppy isn’t allowed to write to its data folder, so nothing was saved. Check the folder’s permissions and try again."
+    }
+    AppDataBlocked = "app.data.blocked" {
+        zh: "数据文件的位置被别的文件或文件夹占用，请移开后再试",
+        en: "Something else is where a data file belongs. Move it away and try again."
+    }
+    AppKeychainUnavailable = "app.keychain-unavailable" {
+        zh: "系统钥匙串不可用，没有保存，请解锁钥匙串后再试",
+        en: "The system keychain isn’t available, so nothing was saved. Unlock it and try again."
+    }
+    AppServiceMissing = "app.service-missing" {
+        zh: "这个版本没有接上这项服务，没有执行任何操作",
+        en: "This version isn’t connected to that service. Nothing was done."
+    }
+    AppLinkUnusable = "app.link-unusable" { zh: "这个链接打不开，没有执行任何操作", en: "This link can’t be opened. Nothing was done." }
     StatusFollowupQueue = "app.status.followup-queue" {
         zh: "回答进行中继续发送：排队",
         en: "Sending while answering: queue"
@@ -168,6 +224,23 @@ messages! {
     ModelsCustomUrlLabel = "models.custom.url.label" { zh: "接口地址", en: "Base URL" }
     ModelsCustomModelLabel = "models.custom.model.label" { zh: "模型标识", en: "Model ID" }
     ModelsCustomKeyLabel = "models.custom.key.label" { zh: "访问密钥", en: "API key" }
+    ModelsCatalogFailed = "models.catalog.failed" {
+        zh: "模型目录没有更新，仍用上次的内容，请稍后重试",
+        en: "The model list wasn’t updated, so the last one is still in use. Try again later."
+    }
+    ModelsCustomUnconfirmed = "models.custom.unconfirmed" {
+        zh: "节点可能已保存但未确认，请先在列表里核对",
+        en: "The endpoint may be saved but isn’t confirmed. Check the list first."
+    }
+    ModelsCustomUnreadable = "models.custom.unreadable" {
+        zh: "读不到已保存的自定义节点，没有保存，原文件没有改动",
+        en: "Your saved endpoints can’t be read, so nothing was saved. The file was left as it was."
+    }
+    ModelsCustomDamaged = "models.custom.damaged" {
+        zh: "自定义节点文件已损坏，没有改动。修复会先备份原文件，再重新开始",
+        en: "The endpoint file is damaged and was left as it was. Repair backs up the file first, then starts a new one."
+    }
+    ModelsCustomRepair = "models.custom.repair" { zh: "修复节点文件", en: "Repair endpoint file" }
     ModelsByokLabel = "models.byok.label" { zh: "内置服务商密钥", en: "Built-in provider keys" }
     ModelsByokConfigured = "models.byok.configured" { zh: "已配置", en: "Configured" }
     ModelsByokNotConfigured = "models.byok.not-configured" { zh: "未配置", en: "Not configured" }
@@ -188,6 +261,10 @@ messages! {
     SettingsThemeSystem = "settings.theme.system" { zh: "跟随系统", en: "Match system" }
     SettingsThemeLight = "settings.theme.light" { zh: "浅色", en: "Light" }
     SettingsThemeDark = "settings.theme.dark" { zh: "深色", en: "Dark" }
+    SettingsThemeUnsaved = "settings.theme.unsaved" {
+        zh: "没有保存，只在这个窗口生效",
+        en: "Not saved. Applies to this window only."
+    }
     SettingsAutoSaveLabel = "settings.auto-save.label" { zh: "自动保存", en: "Auto-save" }
     SettingsNewChatModelLabel = "settings.new-chat-model.label" { zh: "新对话默认模型", en: "Default model for new chats" }
     SettingsNewChatModelAutomatic = "settings.new-chat-model.automatic" { zh: "自动", en: "Automatic" }
@@ -208,6 +285,14 @@ messages! {
         zh: "读不到当前设置，没有保存，请稍后重试",
         en: "Couldn’t read the current settings, so nothing was saved. Try again."
     }
+    SettingsErrorNeedsRepair = "settings.error.needs-repair" {
+        zh: "设置文件已损坏，没有保存，请先在设置里修复",
+        en: "The settings file is damaged, so nothing was saved. Repair it in Settings first."
+    }
+    SettingsErrorNoReadPermission = "settings.error.no-read-permission" {
+        zh: "无法读取现有设置，请检查设置文件的读取权限后重试",
+        en: "Existing settings could not be read. Check read permissions for the settings file and try again."
+    }
     SettingsErrorRevisionConflict = "settings.error.revision-conflict" {
         zh: "设置已在其他窗口修改，请确认后重新保存",
         en: "Settings changed in another window. Review and save again."
@@ -216,8 +301,11 @@ messages! {
         zh: "没有保存下来，请重试",
         en: "Couldn’t save. Try again."
     }
-    SettingsSectionsLabel = "settings.sections.label" { zh: "设置分组", en: "Settings sections" }
-    SettingsTabGeneral = "settings.tab.general" { zh: "通用", en: "General" }
+    SettingsGroupGeneral = "settings.group.general" { zh: "通用", en: "General" }
+    SettingsGroupAccount = "settings.group.account" { zh: "账户", en: "Account" }
+    SettingsGroupSafety = "settings.group.safety" { zh: "安全", en: "Safety" }
+    SettingsGroupData = "settings.group.data" { zh: "数据", en: "Data" }
+    SettingsTabGeneral = "settings.tab.general" { zh: "常规", en: "General" }
     SettingsTabAppearance = "settings.tab.appearance" { zh: "外观", en: "Appearance" }
     SettingsTabKeybinds = "settings.tab.keybinds" { zh: "快捷键", en: "Shortcuts" }
     SettingsTabPermissions = "settings.tab.permissions" { zh: "权限", en: "Permissions" }
@@ -283,6 +371,10 @@ messages! {
         en: "Memory changed elsewhere. Reload it before saving."
     }
     SettingsMemoryUnavailable = "settings.memory.unavailable" { zh: "暂时读不到记忆", en: "Memory can’t be read right now" }
+    SettingsMemoryNoText = "settings.memory.no-text" {
+        zh: "记忆文件不是文本，没有改动它，请用其他应用修正",
+        en: "The memory file isn’t text and was left as it is. Correct it in another app."
+    }
     SettingsMemorySave = "settings.memory.save" { zh: "保存记忆", en: "Save memory" }
     SettingsMemoryReload = "settings.memory.reload" { zh: "重新载入记忆", en: "Reload memory" }
     SettingsMemoryCandidates = "settings.memory.candidates" { zh: "待确认的记忆", en: "Memory waiting for your confirmation" }
@@ -300,6 +392,10 @@ messages! {
     SettingsSoundAgent = "settings.sound.agent" { zh: "回答完成提示音", en: "Answer finished sound" }
     SettingsSoundPermissions = "settings.sound.permissions" { zh: "需要批准提示音", en: "Approval needed sound" }
     SettingsSoundErrors = "settings.sound.errors" { zh: "出错提示音", en: "Error sound" }
+    SettingsFolderRuleHint = "settings.folder-rule.hint" {
+        zh: "收回的文件夹从下一轮对话、新开的终端起不能再写入；正在进行的不受影响",
+        en: "A folder you take back is closed from the next turn and in new terminals. What is running keeps it."
+    }
     SettingsEndpointsIntro = "settings.endpoints.intro" {
         zh: "手动服务地址仅用于排查问题；留空即使用默认地址",
         en: "Manual endpoints are for troubleshooting only. Leave one blank to use its default."
@@ -316,11 +412,39 @@ messages! {
     SettingsEndpointsApply = "settings.endpoints.apply" { zh: "应用服务地址", en: "Apply endpoints" }
     SettingsClearCredentials = "settings.clear.credentials" { zh: "清除登录凭据", en: "Clear sign-in credentials" }
     SettingsClearData = "settings.clear.data" { zh: "重置本地应用数据", en: "Reset local app data" }
+    SettingsClearNotStarted = "settings.clear.not-started" {
+        zh: "还有任务没停下来，没有清除任何内容，请稍后重试",
+        en: "Something is still running, so nothing was cleared. Try again shortly."
+    }
+    SettingsClearKeepsKey = "settings.clear.keeps-key" {
+        zh: "macOS 钥匙串里的 com.tide.codepuppy.desktop 会留下。加密的文件删掉后它什么也打不开；不想留的话，可以在“钥匙串访问”里删掉",
+        en: "The com.tide.codepuppy.desktop entry in the macOS keychain stays. It opens nothing once the encrypted files are gone, and you can delete it in Keychain Access."
+    }
+    SettingsClearIncomplete = "settings.clear.incomplete" {
+        zh: "没有清完，剩下的内容还在这台电脑上，请再清一次",
+        en: "Not everything was cleared. The rest is still on this computer. Clear again."
+    }
     SettingsCapabilityLabel = "settings.capability.label" {
         zh: "引擎与扩展能力配置",
         en: "Engine and capability configuration"
     }
     SettingsCapabilityApply = "settings.capability.apply" { zh: "保存能力配置", en: "Save capability configuration" }
+    SettingsCapabilityBroken = "settings.capability.broken" {
+        zh: "现有能力配置格式有误，没有生效，请在下面改好后保存",
+        en: "The capability configuration has an invalid format and isn’t in effect. Correct it below and save it."
+    }
+    SettingsCapabilityNoText = "settings.capability.no-text" {
+        zh: "现有能力配置不是文本，没有生效，请用其他应用修正这个文件",
+        en: "The capability configuration isn’t text and isn’t in effect. Correct this file in another app."
+    }
+    SettingsCapabilityInvalid = "settings.capability.invalid" {
+        zh: "能力配置格式有误，没有保存，请修正格式后再保存",
+        en: "The capability configuration has an invalid format and wasn’t saved. Correct the format and save it again."
+    }
+    SettingsCapabilityNoPlugins = "settings.capability.no-plugins" {
+        zh: "这里不能新增插件，没有保存，请去掉新增的插件后再保存",
+        en: "Plugins can’t be added here, so nothing was saved. Take out the added plugin and save again."
+    }
 
     // ── workspace, account, customization ───────────────────────────────────────────────
     WorkspaceChoose = "workspace.choose" { zh: "选择工作目录", en: "Choose a folder" }
@@ -328,6 +452,10 @@ messages! {
     WorkspaceSwitchFolder = "workspace.switch-folder" { zh: "切换文件夹", en: "Switch folder" }
     WorkspacePathLabel = "workspace.path.label" { zh: "工作目录路径", en: "Workspace folder path" }
     WorkspaceOpenPath = "workspace.open-path" { zh: "打开目录", en: "Open folder" }
+    WorkspaceFolderMissing = "workspace.folder.missing" {
+        zh: "找不到这个文件夹，请检查后重试，或选择其他文件夹",
+        en: "This folder can’t be found. Check it and try again, or choose another folder."
+    }
     WorkspaceFolderExpand = "workspace.folder.expand" { zh: "展开目录", en: "Expand folder" }
     WorkspaceFolderCollapse = "workspace.folder.collapse" { zh: "收起目录", en: "Collapse folder" }
     WorkspaceFileTreeLabel = "workspace.file-tree.label" { zh: "文件", en: "Files" }
@@ -355,6 +483,15 @@ messages! {
         en: "This kind of file can’t be previewed yet."
     }
     WorkspacePreviewFailed = "workspace.preview.failed" { zh: "预览没有载入，请重试", en: "The preview didn’t load. Try again." }
+    WorkspacePreviewNotConverted = "workspace.preview.not-converted" {
+        zh: "这个文档没有转换成功，请重新载入，或用其他应用打开",
+        en: "This document couldn’t be converted. Load it again, or open it in another app."
+    }
+    WorkspacePreviewReload = "workspace.preview.reload" { zh: "重新载入", en: "Load again" }
+    WorkspacePreviewTooLarge = "workspace.preview.too-large" {
+        zh: "文件太大，请用其他应用打开",
+        en: "This file is too large to preview. Open it in another app."
+    }
     WorkspacePreviewVerified = "workspace.preview.verified" { zh: "内容已核验", en: "Verified" }
     WorkspacePreviewUnverified = "workspace.preview.unverified" { zh: "内容未核验", en: "Not verified" }
     WorkspaceDiffOpen = "workspace.diff.open" { zh: "打开", en: "Open" }
@@ -367,10 +504,70 @@ messages! {
     WorkspaceFileEdit = "workspace.file.edit" { zh: "编辑文件", en: "Edit file" }
     WorkspaceFileSave = "workspace.file.save" { zh: "保存文件", en: "Save file" }
     WorkspaceFileDiscard = "workspace.file.discard" { zh: "放弃修改", en: "Discard changes" }
+    WorkspaceFileOverwrite = "workspace.file.overwrite" { zh: "覆盖保存", en: "Save over it" }
+    WorkspaceFileTakeDisk = "workspace.file.take-disk" { zh: "使用磁盘版本", en: "Use the version on disk" }
+    WorkspaceFileRecreate = "workspace.file.recreate" { zh: "重新创建", en: "Create it again" }
+    WorkspaceFileLookUp = "workspace.file.look-up" { zh: "核对保存结果", en: "Check whether it was saved" }
+    WorkspaceFileChangedOutside = "workspace.file.changed-outside" {
+        zh: "文件已在别处改动，没有覆盖，请比较两个版本",
+        en: "This file was changed elsewhere, so it wasn’t overwritten. Compare the two versions."
+    }
+    WorkspaceFileGone = "workspace.file.gone" { zh: "文件已被删除或移走", en: "This file was deleted or moved." }
+    WorkspaceFileNoPermission = "workspace.file.no-permission" {
+        zh: "没有权限读写这个文件，改好权限后再试",
+        en: "You don’t have permission for this file. Change its permissions and try again."
+    }
+    WorkspaceFileUnconfirmed = "workspace.file.unconfirmed" {
+        zh: "文件可能已保存但未确认，请核对",
+        en: "The file may be saved but isn’t confirmed. Check it."
+    }
+    WorkspaceFileNoText = "workspace.file.no-text" {
+        zh: "这里没有可编辑的文本，请打开文本文件",
+        en: "There’s no text to edit here. Open a text file."
+    }
+    WorkspaceFileOutside = "workspace.file.outside" {
+        zh: "这个文件不在工作目录内，不能编辑",
+        en: "This file is outside the open folder and can’t be edited."
+    }
+    WorkspaceFileElsewhere = "workspace.file.elsewhere" {
+        zh: "修改还在，可以放弃修改或选择其他文件",
+        en: "Your changes are still here. Discard them or choose another file."
+    }
+    WorkspaceDiskFull = "workspace.disk.full" {
+        zh: "磁盘空间不足，腾出空间后再试",
+        en: "The disk is full. Free some space and try again."
+    }
+    WorkspaceDiskFailed = "workspace.disk.failed" {
+        zh: "磁盘没有读写成功，请重试",
+        en: "The disk couldn’t be read or written. Try again."
+    }
+    WorkspaceGitMissing = "workspace.git.missing" { zh: "没有找到 Git，请先安装", en: "Git wasn’t found. Install it first." }
+    WorkspaceGitRefused = "workspace.git.refused" { zh: "Git 没有执行这次操作，文件没有改动", en: "Git didn’t do this. Nothing was changed." }
+    WorkspaceGitTimedOut = "workspace.git.timed-out" {
+        zh: "Git 没有及时完成，请先核对改动列表",
+        en: "Git didn’t finish in time. Check the list of changes first."
+    }
+    WorkspaceGitTooLarge = "workspace.git.too-large" {
+        zh: "改动太多，列不全，请在终端用 Git 查看",
+        en: "There are too many changes to list. Use Git in a terminal."
+    }
+    WorkspaceTerminalNotStarted = "workspace.terminal.not-started" {
+        zh: "终端没有启动，请重试",
+        en: "The terminal didn’t start. Try again."
+    }
+    WorkspaceTerminalEnded = "workspace.terminal.ended" {
+        zh: "这个终端已结束，请新建终端",
+        en: "This terminal has ended. Open a new one."
+    }
+    WorkspaceTerminalLeftRunning = "workspace.terminal.left-running" {
+        zh: "终端已关闭，其中的程序可能还在运行",
+        en: "The terminal is closed, but its program may still be running."
+    }
     WorkspaceAutoSaveOff = "workspace.auto-save.off" { zh: "自动保存已关闭", en: "Auto-save is off" }
     WorkspaceAutoSaveSaving = "workspace.auto-save.saving" { zh: "正在保存…", en: "Saving…" }
     WorkspaceAutoSaveSaved = "workspace.auto-save.saved" { zh: "已保存", en: "Saved" }
     WorkspaceAutoSaveFailed = "workspace.auto-save.failed" { zh: "没有保存下来", en: "Couldn’t save" }
+    WorkspaceAutoSaveUnconfirmed = "workspace.auto-save.unconfirmed" { zh: "保存结果未确认", en: "Not sure it was saved" }
     AccountSignIn = "account.sign-in" { zh: "登录 Code Puppy", en: "Sign in to Code Puppy" }
     AccountTitle = "account.title" { zh: "Code Puppy 账户", en: "Code Puppy account" }
     AccountSignedOutPrompt = "account.signed-out.prompt" {
@@ -402,15 +599,59 @@ messages! {
         zh: "登录已失效，请重新登录",
         en: "Your sign-in has expired. Sign in again."
     }
+    AccountUnreachable = "account.unreachable" {
+        zh: "账户服务暂时连不上，请检查网络后重试",
+        en: "The account service can’t be reached. Check your connection and try again."
+    }
+    AccountBrowserFailed = "account.browser-failed" { zh: "没有打开浏览器，请重试", en: "The browser didn’t open. Try again." }
+    AccountSignInIncomplete = "account.sign-in.incomplete" {
+        zh: "这次登录没有完成，请重新登录",
+        en: "This sign-in wasn’t completed. Sign in again."
+    }
+    AccountNotKept = "account.not-kept" {
+        zh: "已登录，但不确定有没有存到这台电脑，下次打开可能要重新登录",
+        en: "You’re signed in, but it may not be stored on this computer. You may have to sign in again next time."
+    }
+    AccountNotKeptKeychain = "account.not-kept.keychain" {
+        zh: "已登录，但系统钥匙串不可用，没有存下来，下次打开要重新登录",
+        en: "You’re signed in, but the system keychain isn’t available, so it wasn’t stored. You’ll have to sign in again next time."
+    }
+    AccountNotKeptFull = "account.not-kept.full" {
+        zh: "已登录，但磁盘空间不足，没有存下来，下次打开要重新登录",
+        en: "You’re signed in, but the disk is full, so it wasn’t stored. You’ll have to sign in again next time."
+    }
+    AccountNotKeptNoPermission = "account.not-kept.no-permission" {
+        zh: "已登录，但没有权限写入 Code Puppy 的数据文件夹，下次打开要重新登录",
+        en: "You’re signed in, but Code Puppy isn’t allowed to write to its data folder. You’ll have to sign in again next time."
+    }
+    AccountChanged = "account.changed" {
+        zh: "账户已切换，这次操作没有执行，请重试",
+        en: "The account changed, so this wasn’t done. Try again."
+    }
     AccountReauth = "account.reauth" { zh: "重新登录", en: "Sign in again" }
     AccountRefresh = "account.refresh" { zh: "刷新账户状态", en: "Refresh account" }
     AccountWalletOpen = "account.wallet.open" { zh: "打开钱包", en: "Open wallet" }
+    AccountWalletClose = "account.wallet.close" { zh: "关闭钱包", en: "Close wallet" }
     AccountWalletUnavailable = "account.wallet.unavailable" {
         zh: "当前环境暂未启用内置钱包视图，请在浏览器中打开账户页",
         en: "Built-in wallet view is unavailable; open your account in the browser."
     }
     AccountCloudTasksLabel = "account.cloud-tasks.label" { zh: "云端任务", en: "Cloud tasks" }
     AccountCloudEmpty = "account.cloud-tasks.empty" { zh: "暂无运行中的云端任务", en: "No active cloud tasks" }
+    CloudUnreachable = "cloud.unreachable" {
+        zh: "云服务暂时连不上，请检查网络后重试",
+        en: "The cloud can’t be reached. Check your connection and try again."
+    }
+    CloudRateLimited = "cloud.rate-limited" { zh: "请求太频繁，请稍后重试", en: "Too many requests. Try again shortly." }
+    CloudOverLimit = "cloud.over-limit" {
+        zh: "内容超出云端上限，请缩小后重试",
+        en: "This is over the cloud limit. Make it smaller and try again."
+    }
+    CloudRefused = "cloud.refused" { zh: "云服务没有接受这次请求", en: "The cloud didn’t accept this request." }
+    CloudAnswerUnreadable = "cloud.answer-unreadable" {
+        zh: "这个版本读不懂云服务的回答，请更新应用",
+        en: "This version doesn’t understand the cloud’s answer. Update the app."
+    }
     CustomizationEmpty = "customization.empty" { zh: "还没有安装扩展", en: "No extensions installed yet" }
     CustomizationPackagesLabel = "customization.packages.label" { zh: "已安装的扩展", en: "Installed extensions" }
     CustomizationChannelsLabel = "customization.channels.label" { zh: "扩展类型", en: "Extension types" }
@@ -460,6 +701,38 @@ messages! {
         zh: "没有导入：这个文件读不了，或者里面没有 MCP 服务器、技能或助手",
         en: "Nothing was imported: the file can’t be read, or has no MCP server, skill or agent in it."
     }
+    CustomizationReopen = "customization.reopen" {
+        zh: "扩展记录还没恢复，请重新打开应用",
+        en: "Your extensions haven’t recovered yet. Reopen the app."
+    }
+    CustomizationNameConflict = "customization.name-conflict" {
+        zh: "已有扩展提供了同名内容，没有安装，请先卸载那个扩展",
+        en: "Another extension already provides something with this name, so nothing was installed. Uninstall that one first."
+    }
+    CustomizationWithdrawn = "customization.withdrawn" {
+        zh: "这个扩展已下架，没有安装",
+        en: "This extension was withdrawn and wasn’t installed."
+    }
+    CustomizationConsentChanged = "customization.consent-changed" {
+        zh: "扩展需要的权限有变化，没有安装，请重新确认",
+        en: "The permissions this extension needs have changed, so nothing was installed. Review them again."
+    }
+    CustomizationCatalogUntrusted = "customization.catalog-untrusted" {
+        zh: "扩展目录没有通过校验，仍显示上次的内容，请稍后再刷新",
+        en: "The extension list couldn’t be verified, so the last one is still shown. Refresh again later."
+    }
+    CustomizationNotVerified = "customization.not-verified" {
+        zh: "下载的扩展没有通过校验，没有安装，请刷新后重试",
+        en: "The download couldn’t be verified, so nothing was installed. Refresh and try again."
+    }
+    CustomizationCannotRun = "customization.cannot-run" {
+        zh: "这个版本装不了这个扩展，没有安装",
+        en: "This version can’t install this extension. Nothing was installed."
+    }
+    CustomizationCannotTest = "customization.cannot-test" {
+        zh: "这个连接器不能在这里测试",
+        en: "This connector can’t be tested here."
+    }
     CustomizationOptionsLabel = "customization.options.label" { zh: "扩展选项", en: "Extension options" }
     CustomizationOptionsSave = "customization.options.save" { zh: "保存选项", en: "Save options" }
     CustomizationInstallConfirm = "customization.install.confirm" { zh: "确认安装", en: "Confirm install" }
@@ -484,6 +757,12 @@ messages! {
     AutomationEdit = "automation.edit" { zh: "编辑任务", en: "Edit task" }
     AutomationSave = "automation.save" { zh: "保存任务", en: "Save task" }
     AutomationDelete = "automation.delete" { zh: "删除任务", en: "Delete task" }
+    AutomationAlreadyRunning = "automation.already-running" {
+        zh: "这个任务正在运行，结束后再试",
+        en: "This task is running. Try again when it ends."
+    }
+    AutomationNotStarted = "automation.not-started" { zh: "任务没有启动，请重试", en: "The task didn’t start. Try again." }
+    AutomationTaskBlank = "automation.task-blank" { zh: "请填写任务名称和内容", en: "Give the task a name and instructions." }
     AutomationReportNoRerun = "automation.report.no-rerun" {
         zh: "查看报告不会重新运行任务",
         en: "Viewing a report doesn’t run the task again."
@@ -503,6 +782,14 @@ messages! {
         zh: "引擎尚未连接，草稿已保留，没有发送",
         en: "The engine isn’t connected yet. Your draft is kept and nothing was sent."
     }
+    ConversationNodeMissing = "conversation.node-missing" {
+        zh: "应用缺少 Node，没有发送，草稿已保留，请重新安装",
+        en: "The app is missing Node, so nothing was sent. Your draft is kept. Install the app again."
+    }
+    ConversationEngineIncomplete = "conversation.engine-incomplete" {
+        zh: "应用缺少引擎文件，没有发送，草稿已保留，请重新安装",
+        en: "The app is missing engine files, so nothing was sent. Your draft is kept. Install the app again."
+    }
     ConversationRejectedConflict = "conversation.rejected.conflict" {
         zh: "会话状态已变化，这条消息没有发送，草稿已保留",
         en: "The session changed, so this message wasn’t sent. Your draft is kept."
@@ -514,6 +801,18 @@ messages! {
     ConversationRejectedSessionGone = "conversation.rejected.session-gone" {
         zh: "这个会话已不存在，草稿已保留，可在新会话中发送",
         en: "This session no longer exists. Your draft is kept; send it in a new session."
+    }
+    ConversationUnread = "conversation.unread" {
+        zh: "对话读取失败，重新打开这个对话会再读一次",
+        en: "Couldn’t load this conversation. Open it again to read it once more."
+    }
+    ConversationSessionsUnread = "conversation.sessions.unread" {
+        zh: "历史对话读取失败，重新打开列表会再读一次",
+        en: "Couldn’t load your past chats. Open the list again to read them once more."
+    }
+    ConversationControlRefused = "conversation.control-refused" {
+        zh: "引擎没有接受这次操作，对话没有变化",
+        en: "The engine didn’t accept this. The conversation hasn’t changed."
     }
     ConversationRejectedSelection = "conversation.rejected.selection" {
         zh: "所选模型或助手不可用，这条消息没有发送，草稿已保留",
@@ -539,6 +838,10 @@ messages! {
         zh: "消息可能已保存但未确认，正在只读核实",
         en: "The message may be saved but isn’t confirmed yet. Checking without resending it."
     }
+    ConversationHeld = "conversation.held" {
+        zh: "引擎正在启动，就绪后自动发送",
+        en: "The engine is starting. Your message goes out once it’s ready."
+    }
     ConversationRejected = "conversation.rejected" {
         zh: "这条消息没有发送，草稿已保留，可以修改后重新发送",
         en: "This message wasn’t sent. Your draft is kept; edit it or send it again."
@@ -555,6 +858,18 @@ messages! {
     }
     ConversationSteered = "conversation.steered" { zh: "已插入当前回答", en: "Added to the current answer" }
     ConversationStop = "conversation.stop" { zh: "停止回答", en: "Stop answering" }
+    ConversationEngineStuck = "conversation.engine-stuck" {
+        zh: "上一个引擎还没有退出，没有发送，请复制草稿后重新打开应用",
+        en: "The previous engine hasn’t quit, so nothing was sent. Copy your draft, then reopen the app."
+    }
+    ConversationEngineUnconfirmed = "conversation.engine-unconfirmed" {
+        zh: "还不能确认上一个引擎已退出，没有发送，草稿已保留，请再发送一次",
+        en: "Couldn’t confirm that the previous engine quit, so nothing was sent. Your draft is kept; send it again."
+    }
+    ConversationAttachmentUnusable = "conversation.attachment.unusable" {
+        zh: "这不是可以添加的文件，请选择其他文件",
+        en: "This isn’t a file you can attach. Choose another one."
+    }
     ConversationAttach = "conversation.attachment.add" { zh: "添加附件", en: "Add attachment" }
     ConversationRemoveAttachment = "conversation.attachment.remove" { zh: "移除附件", en: "Remove attachment" }
     ConversationAttachmentLoading = "conversation.attachment.loading" { zh: "正在读取附件…", en: "Reading the attachment…" }
@@ -570,6 +885,7 @@ messages! {
     ConversationQueuedCancel = "conversation.queued.cancel" { zh: "取消排队", en: "Remove from queue" }
     ConversationTurnError = "conversation.turn-error" { zh: "本轮回答出错", en: "This answer ran into an error" }
     ConversationNew = "conversation.new" { zh: "新建对话", en: "New chat" }
+    ConversationNoChat = "conversation.no-chat" { zh: "请先打开一个对话", en: "Open a chat first." }
     ConversationSessionsLabel = "conversation.sessions.label" { zh: "历史对话", en: "Past chats" }
     ConversationSessionsSearch = "conversation.sessions.search" { zh: "搜索对话", en: "Search chats" }
     ConversationUntitled = "conversation.untitled" { zh: "未命名对话", en: "Untitled chat" }
@@ -592,6 +908,39 @@ messages! {
     ApprovalAllowAlways = "approval.allow-always" { zh: "始终允许", en: "Always allow" }
     ApprovalDeny = "approval.deny" { zh: "拒绝", en: "Deny" }
     ApprovalDismiss = "approval.dismiss" { zh: "收起", en: "Collapse" }
+    ApprovalGone = "approval.gone" { zh: "这个请求已经处理过或撤回，不用再批准", en: "This request was already answered or withdrawn." }
+    ApprovalChanged = "approval.changed" {
+        zh: "请求内容有变化，还没有执行，请看清后重新回答",
+        en: "The request changed and nothing was run. Read it again and answer."
+    }
+    ApprovalNotRemembered = "approval.not-remembered" {
+        zh: "没有记住这个选择，请求还在等，可以先「允许一次」",
+        en: "Your choice couldn’t be saved. The request is still waiting; you can allow it once."
+    }
+    ApprovalNotDelivered = "approval.not-delivered" {
+        zh: "引擎没有接受这次回答，请重新回答",
+        en: "The engine didn’t accept your answer. Answer again."
+    }
+    ApprovalUnconfirmed = "approval.unconfirmed" {
+        zh: "回答可能已送达但未确认，再选一次同样的回答就会核对",
+        en: "Your answer may have arrived but isn’t confirmed. Give the same answer again to check."
+    }
+    ApprovalScreenUnavailable = "approval.screen-unavailable" {
+        zh: "屏幕已锁定或窗口被挡住，还没有允许，请解锁后重新回答",
+        en: "The screen is locked or the window is covered, so nothing was allowed. Unlock it and answer again."
+    }
+    ApprovalProtected = "approval.protected" {
+        zh: "这个位置受保护，不能授权写入",
+        en: "This location is protected and can’t be opened for writing."
+    }
+    ApprovalNotTaken = "approval.not-taken" {
+        zh: "还没有允许，请求还在等，请重新回答",
+        en: "Nothing was allowed yet. The request is still waiting; answer it again."
+    }
+    ApprovalFolderClosed = "approval.folder-closed" {
+        zh: "这个文件夹不能单独放开，请求还在等，可以拒绝后换一个位置",
+        en: "This folder can’t be opened on its own. The request is still waiting; you can deny it and use another place."
+    }
 
     // ── permission tiers ────────────────────────────────────────────────────────────────
     PermissionTierLabel = "permission.tier.label" { zh: "会话权限", en: "Session permissions" }
@@ -626,6 +975,8 @@ messages! {
     // ── commands ────────────────────────────────────────────────────────────────────────
     CommandThemeToggle = "command.theme.toggle" { zh: "切换浅色与深色", en: "Toggle light and dark" }
     CommandWindowNew = "command.window.new" { zh: "新建窗口", en: "New Window" }
+    CommandSidebarToggle = "command.sidebar.toggle" { zh: "显示或隐藏左栏", en: "Show or hide the left sidebar" }
+    CommandRailToggle = "command.rail.toggle" { zh: "显示或隐藏右栏", en: "Show or hide the right sidebar" }
 
     // ── native menus ────────────────────────────────────────────────────────────────────
     MenuFile = "menu.file" { zh: "文件", en: "File" }
@@ -890,10 +1241,14 @@ impl I18nCatalog {
                 check(label_message);
                 check(placeholder_message);
             }
-            Node::Badge { label, .. } => {
-                if let crate::ChoiceLabel::Message(message) = label {
-                    check(message);
-                }
+            Node::Badge { label, .. } => label.message_key().into_iter().for_each(check),
+            Node::Head { title, buttons, .. } => {
+                title.message_key().into_iter().for_each(&mut check);
+                buttons.iter().for_each(|button| check(button.message));
+            }
+            Node::NavList { label_message, entries, .. } => {
+                check(label_message);
+                entries.iter().filter_map(|entry| entry.label.message_key()).for_each(check);
             }
             Node::Listbox { message: label, choices, .. } | Node::Tabs { label_message: label, tabs: choices, .. } => {
                 check(label);
@@ -1101,6 +1456,7 @@ mod tests {
         let en = I18nCatalog::new(Locale::EnUs);
         for (message, chinese, english) in [
             (Message::AccountWalletOpen, "打开钱包", "Open wallet"),
+            (Message::AccountWalletClose, "关闭钱包", "Close wallet"),
             (Message::AccountRefresh, "刷新账户状态", "Refresh account"),
             (Message::AccountCloudTasksLabel, "云端任务", "Cloud tasks"),
             (Message::AccountCloudEmpty, "暂无运行中的云端任务", "No active cloud tasks"),

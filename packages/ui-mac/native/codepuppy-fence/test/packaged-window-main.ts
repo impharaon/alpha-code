@@ -1,4 +1,4 @@
-import { writeLayerFile } from "../../../src/main/layer-file"
+import { writeLayerFile } from "../../../../ext/host/main/layer-file"
 // V4/V5/V6: production renderer/preload, main registry/IPC/listener and signed utilityProcess.
 // Account/background-service boundaries use inert fixtures; no real account is loaded.
 import { app, BrowserWindow, dialog, ipcMain, utilityProcess } from "electron"
@@ -24,22 +24,22 @@ import { registerIpcHandlers } from "../../../src/main/ipc"
 import { registerSessionInspectorIpc } from "../../../src/main/session-inspector-ipc"
 import { registerActivityIpc } from "../../../src/main/activity-ipc"
 import { registerProviderIpcHandlers } from "../../../src/main/provider-ipc"
-import { layoutPaths } from "../../../src/main/user-data-layout"
-import { MEMORY_CONTEXT_DIR } from "../../../src/shared/memory-context"
+import { layoutPaths } from "../../../../ext/host/main/user-data-layout"
+import { MEMORY_CONTEXT_DIR } from "../../../../ext/host/shared/memory-context"
 import { createDirectoryWriteApproval } from "../../../src/main/directory-write-approval"
-import { initCodePuppyEnvironment } from "../../../src/main/codepuppy-environment"
+import { initCodePuppyEnvironment } from "../../../../ext/host/main/codepuppy-environment"
 import {
   bootFenceWorkspaceTruth,
   readWorkspaceTruthOrThrow,
   writeWorkspaceTruth,
 } from "../../../src/main/process-fence-workspaces"
-import { LOCAL_SIDECAR_SERVER_KEY, renderProcessFenceProfile, resolveEngineRoots } from "../../../src/main/process-fence-profile"
+import { LOCAL_SIDECAR_SERVER_KEY, renderProcessFenceProfile, resolveEngineRoots } from "../../../../ext/host/main/process-fence-profile"
 import { creditDanglingSweepForSpawn } from "../../../src/main/dangling-sweep-latch"
-import { engineAuthorization } from "../../../src/main/engine-authorization"
+import { engineAuthorization } from "../../../../ext/host/main/engine-authorization"
 import { initLogging } from "../../../src/main/logging"
 import { getStore } from "../../../src/main/store"
 import { initByokKeys, storeByokKey } from "../../../src/main/codepuppy-byok-keys"
-import { customProviderTruthPath } from "../../../src/main/custom-provider-truth"
+import { customProviderTruthPath } from "../../../../ext/host/main/custom-provider-truth"
 import { writeCustomProviderTruth } from "../../../src/main/custom-provider-truth-write"
 import { configureEngineStoragePaths, resolveEngineStoragePaths } from "../../../src/main/engine-paths"
 import { usableExportedPaths } from "../../../src/main/codepuppy-bootstrap-build"
@@ -54,17 +54,17 @@ import {
 } from "../../../src/main/codepuppy-automations"
 import { getPlannedFireAt, isAutomationRunning, startAutomationScheduler } from "../../../src/main/automation-scheduler"
 import { createDeepLinkQueue, trackRendererLifecycle } from "../../../src/main/deep-link-queue"
-import { unattendedRuns } from "../../../src/main/codepuppy-unattended"
-import { buildNativeFileSyncReply, parseNativeFileSync, parseUnattendedAck } from "../../../src/main/codepuppy-sidecar-messages"
-import type { WriteApprovalKind } from "../../../src/shared/directory-write-approval"
+import { unattendedRuns } from "../../../../ext/host/main/codepuppy-unattended"
+import { buildNativeFileSyncReply, parseNativeFileSync, parseUnattendedAck } from "../../../../ext/host/main/codepuppy-sidecar-messages"
+import type { WriteApprovalKind } from "../../../../ext/host/shared/directory-write-approval"
 // R-06:wire 形状只认 sidecar 的协议属主 —— 修订字段改了而这里没跟,PR typecheck 即红。
-import type { FenceRevisionAck, FenceRevisionCommand, SidecarControlMessage, SidecarMessage } from "../../../src/main/sidecar-protocol"
+import type { FenceRevisionAck, FenceRevisionCommand, SidecarControlMessage, SidecarMessage } from "../../../../ext/host/main/sidecar-protocol"
 
 /** Every FenceRevisionAck variant: adding one without listing it here fails `satisfies` (tsconfig.cases.json). */
 const FENCE_REVISION_REPLIES = { "fence-revision-ack": true, "fence-revision-failed": true } as const satisfies Record<FenceRevisionAck["type"], true>
 const isFenceRevisionReply = (message: SidecarMessage): message is FenceRevisionAck => Object.hasOwn(FENCE_REVISION_REPLIES, message.type)
 import { dict } from "../../../src/renderer/i18n/zh"
-import { credentialLayout } from "../../../src/main/codepuppy-secret-files"
+import { credentialLayout } from "../../../../ext/host/main/codepuppy-secret-files"
 const root = process.env.CODEPUPPY_WINDOW_RUN!
 const report: Record<string, unknown> = { mainPid: process.pid, arms: [], events: [], console: [] }
 const events = report.events as Array<Record<string, unknown>>

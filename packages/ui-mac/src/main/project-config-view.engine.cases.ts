@@ -5,17 +5,17 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import fs from "node:fs"
 import path from "node:path"
-import { assertEngineSandboxed, engineSandbox } from "../../test-component/engine-sandbox"
+import { assertEngineSandboxed, engineSandbox } from "../../../ext/test-fixtures/engine-sandbox"
 import { allowProject, codepuppyEngine, scriptedModel, type Running } from "../../test-component/codepuppy-engine"
-import { answerProjectConfigView } from "./sidecar-project-config-view"
-import { buildProjectConfigViewRequest } from "./project-config-view-message"
-import { projectExecutableRows } from "./codepuppy-ext-trust"
+import { answerProjectConfigView } from "../../../ext/host/main/sidecar-project-config-view"
+import { buildProjectConfigViewRequest } from "../../../ext/host/main/project-config-view-message"
+import { projectExecutableRows } from "../../../ext/host/main/codepuppy-ext-trust"
 
 type Arm = "unallowed" | "allowed"
 const sandbox = engineSandbox()
 const model = scriptedModel()
 let engine: Running
-let projectConfigView: (typeof import("../../engine/engine-embed"))["projectConfigView"]
+let projectConfigView: (typeof import("../../../ext/engine/engine-embed"))["projectConfigView"]
 const projects = {} as Record<Arm, string>
 const markers = (arm: Arm) => path.join(sandbox.root, "view-markers", arm)
 const mark = (arm: Arm, name: string) => `echo ran >> '${path.join(markers(arm), name)}'`
@@ -64,7 +64,7 @@ function fixture(arm: Arm, directory: string) {
 
 beforeAll(async () => {
   await assertEngineSandboxed(sandbox)
-  projectConfigView = (await import("../../engine/engine-embed")).projectConfigView
+  projectConfigView = (await import("../../../ext/engine/engine-embed")).projectConfigView
   const host = codepuppyEngine({ sandbox, name: "project-view", modelBaseURL: model.baseURL, filewatcher: true })
   projects.allowed = host.projectDirectory
   projects.unallowed = path.join(sandbox.root, "view-unallowed")
@@ -101,6 +101,8 @@ for (const arm of ["unallowed", "allowed"] as const) {
       ]
       for (const name of PROJECT_NAMES) expect(await listed(), name).not.toContain(name)
       expect(await names(p(), "/api/plugin")).not.toContain("view.notify")
+      // 2.6.7 的清单不等插件装载完就回,装好后以 command.updated 通知
+      for (let i = 0; i < 200 && !(await names(p(), "/api/command")).includes("init"); i++) await Bun.sleep(50)
       expect(await names(p(), "/api/command")).toEqual(expect.arrayContaining(["init", "review"]))
       // 改项目配置:引擎的 watcher 照常扫描,但宿主的发现不读项目文件
       write(path.join(p(), "opencode.json"), JSON.stringify({ mcp: { servers: { hot: { type: "local", command: ["/bin/sh", "-c", `${mark(arm, "mcp-hot")}; exec cat`] } } } }))

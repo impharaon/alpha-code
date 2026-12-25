@@ -4,7 +4,7 @@ import { Error } from "@opencode/plugin/promise/tool"
 import type { Tool } from "../../schema/src/tool"
 import { networkEgressNote } from "./context-injection"
 import type { Plugin } from "@opencode/plugin"
-import { activitySession, networkActivityKey, parseNetworkActivity, sessionRefKey, type EgressNotice, type SessionRef, type NetworkActivity, type NetworkActivityReply, type NetworkInbound, type NetworkOutbound } from "../../ui-mac/src/shared/network-egress-wire"
+import { activitySession, networkActivityKey, parseNetworkActivity, sessionRefKey, type EgressNotice, type SessionRef, type NetworkActivity, type NetworkActivityReply, type NetworkInbound, type NetworkOutbound } from "../host/shared/network-egress-wire"
 
 // Core shallow-copies results before execute.after. An invocation-local marker survives that
 // boundary and metadata spreads, without a serializable field or a shared-callID collision.

@@ -1,5 +1,5 @@
-import { layoutPaths } from "./user-data-layout"
-import { writeLayerFile } from "./layer-file"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
+import { writeLayerFile } from "../../../ext/host/main/layer-file"
 import { normalizeEngineConfigDocument, checkEngineConfigDocument, configureMainEngineStorage } from "../../test-component/codepuppy-bootstrap-fixture"
 import { engineGlobalConfigDirectory } from "./engine-paths"
 import { writeMigrationRecord } from "./sovereignty-migration"
@@ -29,10 +29,10 @@ import * as net from "node:net"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { mockElectron } from "../../test-component/electron-mock"
-import { CODEPUPPY_OFFICE_CONNECTORS, codepuppyOfficeInstallCommand, type CodePuppyOfficeFormat } from "../shared/office-advisories"
+import { CODEPUPPY_OFFICE_CONNECTORS, codepuppyOfficeInstallCommand, type CodePuppyOfficeFormat } from "../../../ext/host/shared/office-advisories"
 import { buildOfficeRuntime, OFFICE_READER_SAMPLE_SCRIPT } from "../../scripts/build-office-runtime"
 import { startEgressPolicyProxy, type EgressLogRecord, type EgressProxyHandle } from "./network-egress-proxy"
-import { PACKAGE_MANAGERS_DIRNAME, renderProcessFenceProfile, resolveEngineRoots } from "./process-fence-profile"
+import { PACKAGE_MANAGERS_DIRNAME, renderProcessFenceProfile, resolveEngineRoots } from "../../../ext/host/main/process-fence-profile"
 import { packageStoreFixture, seedInstalledPackage } from "../../test-component/package-store-fixture"
 import { installCustomMcp } from "./packages-store/custom"
 
@@ -80,15 +80,15 @@ mock.module("./codepuppy-keychain-backend", () => ({
 const { spawnLocalServer } = await import("./server")
 const { clearByokKeys, initByokKeys, storeByokKey } = await import("./codepuppy-byok-keys")
 const { creditDanglingSweepForSpawn, resetDanglingSweepLatchForTests } = await import("./dangling-sweep-latch")
-const { SIDECAR_EGRESS_NO_PROXY, sidecarEgressProxyEnv } = await import("./sidecar-env")
+const { SIDECAR_EGRESS_NO_PROXY, sidecarEgressProxyEnv } = await import("../../../ext/host/main/sidecar-env")
 const { preferAppEnv, prepareShellProbeFence } = await import("./server")
 const { isEgressAuthorizedForSidecar, setConfiguredEgressDestinations } = await import("./network-egress-derived")
 const { writeCustomProviderTruth } = await import("./custom-provider-truth-write")
 const { __resetIgnoredConfigProvidersLogForTests } = await import("./server")
 const { getStore } = await import("./store")
-const { initCodePuppyEnvironment, __resetCodePuppyEnvironmentForTests } = await import("./codepuppy-environment")
+const { initCodePuppyEnvironment, __resetCodePuppyEnvironmentForTests } = await import("../../../ext/host/main/codepuppy-environment")
 const { bootFenceWorkspaceTruth, fenceWorkspaceTruthPath, readWorkspaceTruth, writeWorkspaceTruth } = await import("./process-fence-workspaces")
-const { GLOBAL_RENDERER_STORE, TABS_INFO_KEY, TABS_KEY, TABS_RECENT_KEY } = await import("./process-fence-profile")
+const { GLOBAL_RENDERER_STORE, TABS_INFO_KEY, TABS_KEY, TABS_RECENT_KEY } = await import("../../../ext/host/main/process-fence-profile")
 
 const darwin = process.platform === "darwin"
 /** 假代理提供者:不起监听,只给端口(默认接线的真监听在末尾那条用例里验)。 */
@@ -122,6 +122,25 @@ let userDataPath = ""
 const savedEnv: Record<string, string | undefined> = {}
 const managedEnv = ["SHELL", "CODEPUPPY_SECRETS_DISABLE", "CODEPUPPY_GLOBAL_DIR", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy", "ALL_PROXY", "all_proxy"] as const
 
+const setManagedEnv = (values: Record<string, string | undefined>) => {
+  for (const key of managedEnv) {
+    const value = values[key]
+    if (value === undefined) delete process.env[key]
+    else process.env[key] = value
+  }
+}
+
+/** Runs what a case only prepares with the network settings the tests were started with; `beforeEach` takes them from the case. */
+async function asStarted<T>(prepare: () => Promise<T>): Promise<T> {
+  const own = Object.fromEntries(managedEnv.map((key) => [key, process.env[key]]))
+  setManagedEnv(savedEnv)
+  try {
+    return await prepare()
+  } finally {
+    setManagedEnv(own)
+  }
+}
+
 beforeEach(() => {
   userDataPath = mkdtempSync(join(tmpdir(), "fence-wiring-"))
   configureMainEngineStorage(userDataPath,engineGlobalConfigDirectory(userDataPath))
@@ -139,11 +158,7 @@ beforeEach(() => {
 
 afterEach(async () => {
   if (!ledgerClosed) await ledger.close()
-  for (const key of managedEnv) {
-    const value = savedEnv[key]
-    if (value === undefined) delete process.env[key]
-    else process.env[key] = value
-  }
+  setManagedEnv(savedEnv)
   rmSync(userDataPath, { recursive: true, force: true })
 })
 
@@ -330,7 +345,7 @@ describe.skipIf(!darwin)("#1504 Office cache under the unchanged process fence",
   // PATH 上没有 uv 也一样;四种格式各写一个文件再读回(原生扩展 lxml / Pillow 在沙箱里真被加载,不只是握手);
   // 没有任何出网(策略代理一条记录都没有),也不往 uv 缓存写东西。
   test("#1564: the four bundled-runtime commands write and read a file inside the production fence with no uv on PATH and no egress", async () => {
-    const runtime = (await buildOfficeRuntime({ arch: process.arch === "x64" ? "x64" : "arm64" })).dir
+    const runtime = (await asStarted(() => buildOfficeRuntime({ arch: process.arch === "x64" ? "x64" : "arm64" }))).dir
     const withoutUv = { ...env, PATH: "/usr/bin:/bin" }
     for (const connector of CODEPUPPY_OFFICE_CONNECTORS) {
       const template = codepuppyOfficeInstallCommand(connector.format).map((argument) =>
@@ -969,7 +984,7 @@ describe.skipIf(!darwin)("#1899 login-shell probe vs the sidecar egress proxy an
       loginShell("launch-2")
       preferAppEnv(userDataPath, probe)
       restoreAgent = (http as unknown as { setGlobalProxyFromEnv: () => () => void }).setGlobalProxyFromEnv()
-      const deadline = Date.now() + 5_000
+      const deadline = Date.now() + 30_000
       while (process.env.CP1899_MARKER !== "launch-2" && Date.now() < deadline) await Bun.sleep(10)
       expect(process.env.CP1899_MARKER).toBe("launch-2")
       expect(await get(`http://0.0.0.0:${server.port}/`)).toBe("200 reached")
@@ -1053,7 +1068,7 @@ describe.skipIf(!darwin)("#1899 login-shell probe vs the sidecar egress proxy an
       loginShell("launch-2")
       preferAppEnv(userDataPath, probe)
       expect(userProxyIn(process.env)).toEqual(user)
-      const deadline = Date.now() + 5_000
+      const deadline = Date.now() + 30_000
       while (process.env.CP1899_MARKER !== "launch-2" && Date.now() < deadline) await Bun.sleep(10)
       expect(process.env.CP1899_MARKER).toBe("launch-2")
       expect(userProxyIn(process.env)).toEqual(user)

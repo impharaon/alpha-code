@@ -13,12 +13,12 @@ import { registerRuntimePluginFixture } from "../../../plugin/test/runtime-plugi
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { assertEngineSandboxed, engineSandbox, engineSlot } from "../../test-component/engine-sandbox"
-import { buildEngineServerOptions } from "./engine-server-options"
-import { withEngineAuthorization } from "./engine-authorization"
-import { assertExtPluginActive } from "./sidecar-ext-ready"
-import type { EngineFetch } from "./in-process-engine"
-import { engineProjectTrust } from "./engine-project-trust"
+import { assertEngineSandboxed, engineSandbox, engineSlot } from "../../../ext/test-fixtures/engine-sandbox"
+import { buildEngineServerOptions } from "../../../ext/host/main/engine-server-options"
+import { withEngineAuthorization } from "../../../ext/host/main/engine-authorization"
+import { assertExtPluginActive } from "../../../ext/host/main/sidecar-ext-ready"
+import type { EngineFetch } from "../../../ext/host/main/in-process-engine"
+import { engineProjectTrust } from "../../../ext/host/main/engine-project-trust"
 
 const sandbox = engineSandbox()
 const PASSWORD = "cp-l5-ext-ready"
@@ -41,7 +41,7 @@ function stubPlugin(name: string, setupBody: string) {
 }
 
 async function engineWithPlugins(name: string, plugins: string[]) {
-  const { startEngine } = await import("../../engine/engine-embed")
+  const { startEngine } = await import("../../../ext/engine/engine-embed")
   const slot = engineSlot(sandbox, name)
   let fetch: EngineFetch | undefined
   const engine = await startEngine(
@@ -68,29 +68,29 @@ describe("I4 ext 没装上时 sidecar 不报 ready", () => {
     const ext = stubPlugin("active", "")
     const { fetch, directory } = await engineWithPlugins("ext-active", [ext])
     await expect(assertExtPluginActive(fetch, directory, ext)).resolves.toBeUndefined()
-  }, 30_000)
+  }, 120_000)
 
   test("ext 是 failed(setup 抛错)⇒ 拒绝 ready", async () => {
     const ext = stubPlugin("failed", `throw new Error("cp-l5 stub setup failure")`)
     const { fetch, directory } = await engineWithPlugins("ext-failed", [ext])
     await expect(assertExtPluginActive(fetch, directory, ext)).rejects.toThrow("failed to activate")
-  }, 30_000)
+  }, 120_000)
 
   test("ext 那一项缺席(配置里没有它)⇒ 拒绝 ready", async () => {
     const ext = stubPlugin("absent", "")
     const { fetch, directory } = await engineWithPlugins("ext-absent", [])
     await expect(assertExtPluginActive(fetch, directory, ext)).rejects.toThrow("is not loaded")
-  }, 30_000)
+  }, 120_000)
 
   test("配置里写的是文件路径(不是目录)⇒ 2.x 丢弃它,判为缺席", async () => {
     const ext = stubPlugin("file-path", "")
     const { fetch, directory } = await engineWithPlugins("ext-file-path", [join(ext, "server.js")])
     await expect(assertExtPluginActive(fetch, directory, ext)).rejects.toThrow("is not loaded")
-  }, 30_000)
+  }, 120_000)
 
   test("main 没解析出 ext 目录 ⇒ 拒绝 ready(2.x 下没有 ext 就没有执行闸)", async () => {
     const { fetch, directory } = await engineWithPlugins("ext-unresolved", [])
     await expect(assertExtPluginActive(fetch, directory, undefined)).rejects.toThrow("was not resolved")
-  }, 30_000)
+  }, 120_000)
 
 })

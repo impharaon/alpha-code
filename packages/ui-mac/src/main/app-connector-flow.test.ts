@@ -22,23 +22,23 @@ import { createRequire } from "node:module"
 import { dirname, join, resolve } from "node:path"
 import pins from "../../resources/pinned-files.json"
 import type { PinnedFiles } from "../../../util/src/codepuppy-pinned-files"
-import { buildFenceAddon } from "../../scripts/build-fence-addon"
+import { buildFenceAddon } from "../../../ext/scripts/build-fence-addon"
 import { buildPackageManagerHelper } from "../../scripts/build-package-manager-helper"
-import { PACKAGE_MANAGER_SCANNER, packageManagerScannerCode } from "../../scripts/package-manager-build"
+import { PACKAGE_MANAGER_SCANNER, packageManagerScannerCode } from "../../../ext/scripts/package-manager-build"
 import { configureMainEngineStorage, publishTestBootstrap, unpublishTestBootstrap } from "../../test-component/codepuppy-bootstrap-fixture"
 import { writeLauncherFixture } from "../../test-component/connector-launcher-fixture"
-import { fixtureFetch } from "../../test-fixtures/plugin-helper/source-fetch"
-import { addonCommandText } from "../shared/extension-runtime-snapshot"
-import { readRuntimeSnapshot } from "../shared/extension-runtime-snapshot-read"
-import { packageMcpDefinition } from "../shared/plugin-mcp-config"
+import { fixtureFetch } from "../../test-fixtures/source-fetch"
+import { addonCommandText } from "../../../ext/host/shared/extension-runtime-snapshot"
+import { readRuntimeSnapshot } from "../../../ext/host/shared/extension-runtime-snapshot-read"
+import { packageMcpDefinition } from "../../../ext/host/shared/plugin-mcp-config"
 import { createAppBundles, run } from "./app-bundles"
 import { loadListeningProcesses, mainStateHome } from "./app-endpoints"
 import { describeLauncherEnvironment } from "./connector-launchers"
 import { resolveEngineStoragePaths } from "./engine-paths"
 import { closePackagesStore, initializePackagesStore, packagesStore } from "./packages-store/service"
 import { createPluginSources } from "./plugin-sources"
-import { processFenceRulesReachBundle, processFenceWriteRules, renderProcessFenceProfile, resolveEngineRoots } from "./process-fence-profile"
-import { layoutPaths } from "./user-data-layout"
+import { processFenceRulesReachBundle, processFenceWriteRules, renderProcessFenceProfile, resolveEngineRoots } from "../../../ext/host/main/process-fence-profile"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
 
 const BUNDLE_ID = `app.codepuppy.test.flow${process.pid}`
 const LSREGISTER = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
@@ -178,16 +178,24 @@ test.skipIf(process.platform !== "darwin")("a registry app connector: installed 
     const fencedShell = (command: string) => {
       const source = join(scratch, `shell-${++shells}.sh`)
       writeFileSync(source, command)
-      const result = spawnSync(electron, [join(fixtures, "flow-fenced-shell.mjs"), addon, profileFile, source, "", cwd, "/usr/bin:/bin", home], { input: "go\n", encoding: "utf8", timeout: 30_000, env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" } })
+      const result = spawnSync(electron, [join(fixtures, "flow-fenced-shell.mjs"), addon, profileFile, source, "", cwd, "/usr/bin:/bin", home], { input: "go\n", encoding: "utf8", timeout: 120_000, env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" } })
       expect(result.status, result.stdout + result.stderr).toBe(0)
       return JSON.parse(result.stdout.trim().split("\n").at(-1)!) as { exit: number; stdout: string; stderr: string }
     }
     const listening = loadListeningProcesses(addon)
     const opened = async () => {
-      const deadline = Date.now() + 15_000
+      const deadline = Date.now() + 30_000
       while (!existsSync(connectionFile) && Date.now() < deadline) await Bun.sleep(50)
       const written = JSON.parse(readFileSync(connectionFile, "utf8")) as { pid: number; port: number }
       return { written, listener: listening().find((item) => item.pid === written.pid) }
+    }
+    // The fence answers the same way each time; LaunchServices itself now and then fails to start an app on a very busy machine (once
+    // in three whole runs at a load of 50). So it may be asked three times: what the fence refuses is refused three times.
+    const open = (target: string) => {
+      const attempts = [1, 2, 3].map(() => () => fencedShell(`/usr/bin/open -n -g ${target}`))
+      let last = attempts[0]!()
+      for (const attempt of attempts.slice(1)) if (last.exit !== 0 && !existsSync(connectionFile)) last = attempt()
+      expect(last.exit, last.stdout + last.stderr).toBe(0)
     }
     // The app's binary run by the shell itself is the shell's child and keeps the fence: its bridge socket is refused (`deny
     // network*`, listener.c exit 5) and it writes no connection file.
@@ -196,7 +204,7 @@ test.skipIf(process.platform !== "darwin")("a registry app connector: installed 
     expect(direct.stdout.trim()).toBe("exit=5")
     expect(existsSync(connectionFile)).toBe(false)
     // `open -a` by path: outside the tree, it writes its state.
-    expect(fencedShell(`/usr/bin/open -n -g -a ${JSON.stringify(app)}`).exit).toBe(0)
+    open(`-a ${JSON.stringify(app)}`)
     const byPath = await opened()
     expect(byPath.listener).toMatchObject({ pid: byPath.written.pid, descendsFromHost: false, tcpPorts: [byPath.written.port] })
     process.kill(byPath.written.pid, "SIGKILL")
@@ -204,7 +212,7 @@ test.skipIf(process.platform !== "darwin")("a registry app connector: installed 
     // `open -b` by bundle identifier, once LaunchServices knows the bundle (as an installed app is known): the bridge used below.
     expect(spawnSync(LSREGISTER, ["-f", app]).status).toBe(0)
     registered = app
-    expect(fencedShell(`/usr/bin/open -n -g -b ${BUNDLE_ID}`).exit).toBe(0)
+    open(`-b ${BUNDLE_ID}`)
     const byIdentifier = await opened()
     expect(byIdentifier.listener).toMatchObject({ pid: byIdentifier.written.pid, descendsFromHost: false, tcpPorts: [byIdentifier.written.port] })
     const bridge = byIdentifier.written

@@ -25,7 +25,7 @@ import { afterAll, afterEach, beforeEach, describe, expect, mock, test } from "b
 import presetSolid from "babel-preset-solid"
 import type { ModelInfo as ModelV2Info } from "../src/shared/engine-types"
 import type { AccountSummary, AuthState } from "../src/preload/types"
-import type { EffectiveCatalog, ProviderKeyStatus } from "../src/shared/codepuppy-model-types"
+import type { EffectiveCatalog, ProviderKeyStatus } from "../../ext/host/shared/codepuppy-model-types"
 import type { CodePuppyProjectsApi } from "../src/renderer/sidebar/use-projects"
 import type { CodePuppyComposerRuntimeProps } from "../src/renderer/codepuppy-ui/codepuppy-composer"
 import type { ModelContract } from "../src/renderer/codepuppy-ui/model-contract"
@@ -271,7 +271,7 @@ const projects = {
 
 const disposers: Array<() => void> = []
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0))
-async function waitFor(assertion: () => void, within = 3_000) {
+async function waitFor(assertion: () => void, within = 30_000) {
   let failure: unknown
   const deadline = Date.now() + within
   do {

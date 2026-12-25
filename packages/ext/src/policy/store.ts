@@ -29,13 +29,13 @@ import {
   parseCapabilityRulesDocument,
   type CapabilityRule,
   type CapabilityRuleEntry,
-} from "../../../ui-mac/src/shared/tool-policy-wire"
+} from "../../host/shared/tool-policy-wire"
 import { match as matchWildcard } from "../../../core/src/util/wildcard"
 import {
   buildToolPolicyWriteReply,
   parseToolPolicyWriteRequest,
   type ToolPolicyWriteReply,
-} from "../../../ui-mac/src/main/codepuppy-sidecar-messages"
+} from "../../host/main/codepuppy-sidecar-messages"
 
 export function policyFilePath(baseDir: string, partition: ToolPolicyPartition): string {
   const digest = canonicalJsonDigest({ account: partition.account, workspace: partition.workspace })

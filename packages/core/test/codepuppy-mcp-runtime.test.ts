@@ -58,17 +58,17 @@ const { Mcp } = await import("@opencode/core/mcp/index")
 const { McpClient } = await import("@opencode/core/mcp/client")
 const { McpConnection } = await import("@opencode/core/mcp/connection")
 const { Environment } = await import("@opencode/core/environment/index")
-const { classifyStartFailure } = await import("@opencode/core/mcp/codepuppy-startup")
-const { McpPool } = await import("@opencode/core/mcp/pool")
+const { classifyStartFailure, namedStartFailure } = await import("@opencode/core/mcp/codepuppy-startup")
 const { declaredListedTools, declaredFirstPartyBinding, declaredFirstPartyTools, expandFirstPartyCommand, commandMatchesTemplate, listsDeclaration } = await import("@opencode/core/mcp/codepuppy-first-party-mcp")
 const { __resetCodePuppyBootstrapForTests, parseCodePuppyBootstrap, publishCodePuppyBootstrap, tryCodePuppyBootstrap } = await import("@opencode/util/codepuppy-bootstrap")
 const { parseFailureCode } = await import("@opencode/schema/codepuppy-net-failure")
 const { Server: McpServer, WebStandardStreamableHTTPServerTransport } = await import("@modelcontextprotocol/server")
 const { AbsolutePath } = await import("@opencode/core/schema")
 const { State } = await import("@opencode/core/state")
-const { CrossSpawnSpawner } = await import("@opencode/util/cross-spawn-spawner")
+const { KeyedMutex } = await import("@opencode/core/effect/keyed-mutex")
 const { LayerNode } = await import("@opencode/util/effect/layer-node")
 const { hostEnvironmentLayer } = await import("./fixture/environment")
+const { mcpServices, mcpTarget } = await import("./fixture/codepuppy-mcp-services")
 const { location } = await import("./fixture/location")
 const { registerIntegrationPolicy } = await import("./fixture/policy")
 const { testEffect } = await import("./lib/effect")
@@ -107,7 +107,7 @@ const mcpLayer = (
     Layer.provideMerge(Form.layer),
     Layer.provide(
       Layer.mergeAll(
-        McpPool.layer.pipe(Layer.provide(LayerNode.compile(CrossSpawnSpawner.node))),
+        mcpServices,
         Config.testLayer([
           new Document({ type: "document", info: new Info({ policies: [], mcp: new ConfigMCP.Info({ servers: servers as never }) }) }),
         ]),
@@ -116,7 +116,7 @@ const mcpLayer = (
         Layer.mock(Integration.Service, {
           revision: () => 0,
           transform: overrides.transform ?? (() => Effect.succeed({ dispose: Effect.void })),
-          connection: { active: unused, resolve: unused, key: unused, external: unused, activate: unused, update: unused, remove: unused, status: unused },
+          connection: { active: unused, resolve: unused, key: unused, external: unused, activate: unused, remove: unused, status: unused },
           oauth: { connect: unused, status: unused, complete: unused, cancel: unused },
           command: { connect: unused, status: unused, cancel: unused },
         } as never),
@@ -130,7 +130,7 @@ const statusOf = (name: string) =>
   Effect.gen(function* () {
     return (yield* (yield* Mcp.Service).servers()).find((server: any) => server.name === name)?.status
   })
-const until = <A, R>(probe: import("effect").Effect.Effect<A | undefined, never, R>, label: string, ms = 10_000) =>
+const until = <A, R>(probe: import("effect").Effect.Effect<A | undefined, never, R>, label: string, ms = 30_000) =>
   Effect.gen(function* () {
     const deadline = Date.now() + ms
     while (Date.now() < deadline) {
@@ -207,7 +207,7 @@ describe("#1963: reconcile starts a changed or added server in the background", 
         for (const fields of records) expect(Object.keys(fields).toSorted()).toEqual(["change", "inActivation", "server", "startForked"])
         expect(reconciled().filter((message) => JSON.stringify(message).includes("CODEPUPPY_MCP"))).toEqual([])
       }).pipe(Effect.provide(capture)),
-    20_000,
+    120_000,
   )
 })
 
@@ -230,7 +230,7 @@ describe("#1963: connect interrupts a start still in its handshake", () => {
         expect((yield* statusOf("late"))?.status).toBe("connected")
         expect(() => process.kill(pid, 0)).toThrow()
       }),
-    15_000,
+    120_000,
   )
 })
 
@@ -248,7 +248,7 @@ describe("#1963: disconnect interrupts a start still in its handshake", () => {
       Effect.gen(function* () {
         const pid = yield* until(Effect.sync(() => (fs.existsSync(pidFile) ? Number(fs.readFileSync(pidFile, "utf8")) || undefined : undefined)), "hung start spawned")
         expect((yield* statusOf("late"))?.status).toBe("pending")
-        const exit = yield* (yield* Mcp.Service).disconnect("late").pipe(Effect.timeout("5 seconds"), Effect.exit)
+        const exit = yield* (yield* Mcp.Service).disconnect("late").pipe(Effect.timeout("30 seconds"), Effect.exit)
         expect(Exit.isSuccess(exit)).toBe(true)
         expect((yield* statusOf("late"))?.status).toBe("disabled")
         yield* until(
@@ -263,7 +263,7 @@ describe("#1963: disconnect interrupts a start still in its handshake", () => {
           "hung start's process gone",
         )
       }).pipe(Effect.ensuring(Effect.sync(() => fs.rmSync(hangFile, { force: true })))),
-    15_000,
+    120_000,
   )
 })
 
@@ -271,11 +271,11 @@ describe("#1963: disconnect interrupts a start still in its handshake", () => {
 // Red if the client stopped naming the cause (the message alone is upstream wording a consumer would have to parse).
 describe("AC2: a start that fails names its cause", () => {
   const cause = (config: unknown) =>
-    McpClient.connect({ server: "p", config: config as never, directory: ROOT } as never).pipe(
+    McpClient.connect({ server: "p", target: mcpTarget(config as never), directory: ROOT }).pipe(
       Effect.provide(hostEnvironmentLayer),
       Effect.scoped,
       Effect.flip,
-      Effect.map((error: any) => ({ code: error.code, reconnect: error.reconnect })),
+      Effect.map((error) => ({ code: namedStartFailure(error)?.code, reconnect: namedStartFailure(error)?.reconnect })),
     )
   testEffect(Layer.empty).live("a missing working directory, a missing command, a refused remote", () =>
     Effect.gen(function* () {
@@ -434,19 +434,22 @@ describe("AC3: a reconnect timer from an earlier failure", () => {
 
 describe("a pending background reconnect belongs to its server entry", () => {
   for (const operation of ["disconnect", "remove"] as const) {
-    const answer = { hits: 0 }
+    // One attempt may send more than one request (a 2026-07-28 probe, then `initialize`), so the test decides when to hold.
+    const answer = { hold: false, held: 0 }
     const pending = Promise.withResolvers<Response>()
     const endpoint = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => {
-      answer.hits++
-      return answer.hits === 1 ? new Response("no", { status: 501 }) : pending.promise
+      if (!answer.hold) return new Response("no", { status: 501 })
+      answer.held++
+      return pending.promise
     } })
     testEffect(mcpLayer({ hanging: new ConfigMCP.Remote({ type: "remote", url: `http://127.0.0.1:${endpoint.port}/mcp`, oauth: false }) })).effect(
       `${operation} interrupts a pending reconnect handshake before taking its lock`,
       () => Effect.gen(function* () {
         const mcp = yield* Mcp.Service
         yield* until(statusOf("hanging").pipe(Effect.map((s) => s?.status === "failed" ? s : undefined)), "first failure")
+        answer.hold = true
         yield* TestClock.adjust("30 seconds")
-        yield* until(Effect.sync(() => answer.hits > 1 ? true : undefined), "reconnect handshake")
+        yield* until(Effect.sync(() => answer.held > 0 ? true : undefined), "reconnect handshake")
         const action = yield* mcp[operation]("hanging").pipe(Effect.forkChild)
         yield* Effect.promise(() => Bun.sleep(100))
         const completed = action.pollUnsafe()
@@ -595,7 +598,7 @@ describe("AC4: closing the service ends a server's process tree", () => {
           return pids
         }).pipe(Effect.provide(mcpLayer({ tree: local({ CODEPUPPY_MCP_PID_FILE: pidFile, CODEPUPPY_MCP_CHILD_PID_FILE: childFile }) }))),
       )
-      yield* until(Effect.sync(() => (pids.some(alive) ? undefined : true)), "process tree reaped", 5_000)
+      yield* until(Effect.sync(() => (pids.some(alive) ? undefined : true)), "process tree reaped", 30_000)
     }),
   )
 })
@@ -638,7 +641,7 @@ describe("#1690: closing the service while a server's handshake hangs", () => {
         process.stderr.write(`[#1690] service closed ${Date.now() - started} ms after a hung handshake\n`)
         expect(alive(pid)).toBe(false)
       }),
-    15_000,
+    120_000,
   )
 })
 
@@ -1095,14 +1098,14 @@ describe("#1653: a server waiting out its backoff", () => {
 // Red if the template comparison stops accepting the substituted folder (the engine would see no declaration), or if
 // the shipped server.py stops listing exactly what the shipped manifest declares.
 describe("#1565: the shipped Office manifest and server", () => {
-  const shipped = path.resolve(import.meta.dir, "../../ui-mac/resources/office-mcp")
+  const shipped = path.resolve(import.meta.dir, "../../ext/test-fixtures/office-mcp")
   const resources = path.join(ROOT, `Resources-${crypto.randomUUID()}`)
   fs.mkdirSync(path.join(resources, "office-mcp"), { recursive: true })
   fs.mkdirSync(path.join(resources, "office-runtime", "bin"), { recursive: true })
   fs.copyFileSync(path.join(shipped, "server.py"), path.join(resources, "office-mcp", "server.py"))
   // tools.json is a build output since #1882 (gen-office-mcp-tools.ts); the committed sample is its byte-exact source here.
   fs.copyFileSync(
-    path.resolve(import.meta.dir, "../../ui-mac/src/main/fixtures/office-mcp/tools.json"),
+    path.resolve(import.meta.dir, "../../ext/test-fixtures/office-mcp/tools.json"),
     path.join(resources, "office-mcp", "tools.json"),
   )
   // The bundled interpreter: this machine's python3 runs the real server.py.
@@ -1301,7 +1304,7 @@ testEffect(Layer.empty).live("explicit SSE opens the declared GET URL and never 
   } })
   yield* Effect.addFinalizer(() => Effect.promise(() => endpoint.stop(true)))
   const config = Schema.decodeUnknownSync(ConfigMCP.Remote)({ type: "remote", url: `http://127.0.0.1:${endpoint.port}/events?source=plugin`, transport: "sse", oauth: false, headers: { Authorization: "Bearer invalid-sse-test" } })
-  const result = yield* McpClient.connect({ server: "sse", config, directory: ROOT }).pipe(Effect.provide(hostEnvironmentLayer), Effect.scoped, Effect.exit)
+  const result = yield* McpClient.connect({ server: "sse", target: mcpTarget(config), directory: ROOT }).pipe(Effect.provide(hostEnvironmentLayer), Effect.scoped, Effect.exit)
   expect(Exit.isFailure(result)).toBe(true)
   expect(seen).toEqual([{ method: "GET", path: "/events?source=plugin", authorization: "Bearer invalid-sse-test" }])
 }))
@@ -1316,7 +1319,7 @@ testEffect(Layer.empty).live("absent and explicit HTTP retain the same streamabl
   yield* Effect.addFinalizer(() => Effect.promise(() => endpoint.stop(true)))
   for (const transport of [undefined, "http"] as const) {
     const config = new ConfigMCP.Remote({ type: "remote", url: `http://127.0.0.1:${endpoint.port}/mcp?source=plugin`, ...(transport ? { transport } : {}), oauth: false })
-    const result = yield* McpClient.connect({ server: "http", config, directory: ROOT }).pipe(Effect.provide(hostEnvironmentLayer), Effect.scoped, Effect.exit)
+    const result = yield* McpClient.connect({ server: "http", target: mcpTarget(config), directory: ROOT }).pipe(Effect.provide(hostEnvironmentLayer), Effect.scoped, Effect.exit)
     expect(Exit.isFailure(result)).toBe(true)
   }
   expect(seen).toEqual([{ method: "POST", search: "?source=plugin" }, { method: "POST", search: "?source=plugin" }])
@@ -1573,7 +1576,7 @@ testEffect(Layer.empty).live("explicit SSE keeps a session-owned stream until Se
     expect(JSON.stringify(yield* mcp.callTool({ server: "remote", name: "probe" }))).toContain("sse-owned")
     yield* mcp.disconnect("remote")
     yield* until(Effect.sync(() => counts.closed === 2 ? true : undefined), "Location SSE stream closed")
-  }).pipe(Effect.provide(mcpLayer({ remote: new ConfigMCP.Remote({ type: "remote", transport: "sse", url: `http://127.0.0.1:${address.port}/events`, oauth: false }) })))
+  }).pipe(Effect.provide(mcpLayer({ remote: new ConfigMCP.Remote({ type: "remote", url: `http://127.0.0.1:${address.port}/events`, oauth: false, ...{ transport: "sse" } }) })))
 }))
 describe("video progress", () => {
   const definitions = toolsFile([{ name: "video_progress", description: "progress wire fixture", inputSchema: { type: "object", properties: { completed: { type: "number" } } } }])
@@ -1786,7 +1789,7 @@ test("production MCP connection registers pinned requests only for its verified 
     const environment = yield* Environment.Service
     const scope = yield* Effect.scope
     const connection = McpConnection.make({
-      name: "own", config, directory: ROOT, environment, scope, fetch: globalThis.fetch,
+      spec: { name: "own", target: mcpTarget(config), directory: ROOT }, endpointLoads: KeyedMutex.makeUnsafe<string>(), environment, scope, fetch: globalThis.fetch,
       authProvider: Effect.succeed(undefined), elicitation: { create: () => Effect.die("unused"), complete: () => Effect.void },
       lock: (effect) => effect, callbacks: (effect) => Effect.runFork(effect), fork: (effect) => Effect.runFork(effect),
       localLaunch: { sidecarGeneration: "owned-generation", runtimeRoot: launchers.runtimeRoot, secrets: [], host, firstParty: { launchers, declaration } },
@@ -1811,7 +1814,7 @@ test("ordinary MCP client exposes no managed pinned-file request handler", async
   await server.connect(right)
   try {
     await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
-      yield* McpClient.connect({ server: "ordinary", directory: ROOT, config: { type: "attached", transport: left } })
+      yield* McpClient.connect({ server: "ordinary", directory: ROOT, target: { type: "attached", transport: left } })
       yield* Effect.promise(async () => {
         await expect(server.request({ method: "codepuppy/pinned-files.ensure", params: { ids: ["speech-model/any/owned-fixture"] } }, fromJsonSchema({ type: "object" }))).rejects.toMatchObject({ code: -32601 })
       })

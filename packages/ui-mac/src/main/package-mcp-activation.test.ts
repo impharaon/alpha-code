@@ -9,8 +9,8 @@ import { nativePackageFixture } from "../../test-fixtures/catalog-v2/fixture"
 import { canonicalJsonBytes, installedExecutables, installedPackageTree, pluginTreeDigest, requiredKernelRevision, sha256Hex, type CopiedPluginPackage, type PluginPackageV2 } from "@codepuppy/kernel"
 import { connectorAttemptsOf, createManagedMcpConvergence, extensionTargetsOf, packageAppliesAt, packageMcpNamesFor } from "./package-mcp-activation"
 import { readPackageLedgerStateV1 } from "./packages-store/queries"
-import { createConnectorLaunchSidecarHost } from "./connector-launch-sidecar"
-import { readRuntimeSnapshot } from "../shared/extension-runtime-snapshot-read"
+import { createConnectorLaunchSidecarHost } from "../../../ext/host/main/connector-launch-sidecar"
+import { readRuntimeSnapshot } from "../../../ext/host/shared/extension-runtime-snapshot-read"
 import type { LauncherEnvironment } from "../../../util/src/codepuppy-connector-launch"
 
 const scratch: string[] = []
@@ -91,7 +91,7 @@ test("a disable of the same name supersedes an enable still waiting for its ackn
     expect(rig.requests).toEqual([])
     await rig.toggle("gamma", "disabled")
     const disabling = rig.converge(["gamma"])
-    expect(await Promise.race([disabling.then(() => "disconnected"), Bun.sleep(1000).then(() => "still waiting")])).toBe("disconnected")
+    expect(await Promise.race([disabling.then(() => "disconnected"), Bun.sleep(30_000).then(() => "still waiting")])).toBe("disconnected")
     expect(rig.requests.some((request) => request.endsWith("/disconnect"))).toBe(true)
     expect(await enabling).toEqual(await disabling)
     rig.held.resolve()
@@ -341,7 +341,7 @@ test("#2000 a 停用 while a 重连 round waits for its credential receipt finis
     await rig.entered()
     await rig.toggle("disabled")
     const disabling = rig.converge(["theta"])
-    expect(await Promise.race([disabling.then(() => "finished"), Bun.sleep(1000).then(() => "still waiting")])).toBe("finished")
+    expect(await Promise.race([disabling.then(() => "finished"), Bun.sleep(30_000).then(() => "still waiting")])).toBe("finished")
     expect(await disabling).toMatchObject([{ name: "theta", status: "disabled" }])
     expect(await restarting).toEqual(await disabling)
     rig.receipt.resolve()

@@ -6,10 +6,10 @@ import { render } from "solid-js/web"
 import { createSignal, type JSX } from "solid-js"
 import { researchTurn } from "../test-component/process-fold.fixture"
 import { installPreloadStub } from "../test-component/preload-stub"
-import catalogJson from "../src/main/codepuppy-models.json"
+import catalogJson from "../../ext/host/main/codepuppy-models.json"
 import producer from "../../codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v4/fixtures/producer/model-catalog.json"
-import { BYOK_ADAPTERS } from "../src/main/byok-adapters"
-import type { EffectiveCatalog, ProviderKeyStatus } from "../src/shared/codepuppy-model-types"
+import { BYOK_ADAPTERS } from "../../ext/host/main/byok-adapters"
+import type { EffectiveCatalog, ProviderKeyStatus } from "../../ext/host/shared/codepuppy-model-types"
 import type { AccountSummary } from "../src/preload/types"
 import { projectTimelineRows, type TimelineRow, type TimelineTurnWait } from "../src/renderer/codepuppy-ui/session-timeline/timeline-model"
 import { SessionTimelineView } from "../src/renderer/codepuppy-ui/session-timeline/session-timeline-view"
@@ -157,6 +157,8 @@ const projects = {
                 ],
               }),
             },
+            // 输入框先等这个文件夹的插件到齐(`GET /api/plugin`)再读助手一节。
+            plugin: { list: async () => ({ data: [{ id: "codepuppy.ext", state: { status: "active" } }] }) },
             mcp: { resource: { catalog: async () => ({ data: { resources: [], templates: [] } }) } },
           },
           catalog: { commands: async () => [] },

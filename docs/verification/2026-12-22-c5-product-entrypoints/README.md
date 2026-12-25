@@ -2,6 +2,7 @@
 id: VERIFY-2026-12-22-c5-product-entrypoints
 title: "C5 第三批：七个产品入口与 HC-05 用户旅程"
 kind: verification
+scope: native
 status: active
 summary: "核实原生桌面七大产品页面在正式装配上的真实动作、中文输入法、读屏角色、跨窗隔离、故障恢复及独立 HC-05 完整流程（G8）。"
 owners: [owner]

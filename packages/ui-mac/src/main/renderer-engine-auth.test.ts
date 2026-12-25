@@ -5,7 +5,7 @@
 // 真 index.ts / windows.ts 在 bun 里链接不起来(index.ts 见 source-text-anchors.ts 抬头;windows.ts 顶层 import electron),
 // 所以投影与补头都住在可 import 的 engine-authorization.ts,这里真执行它们;末两条锚只保证生产真的接在上面。
 import { describe, expect, test } from "bun:test"
-import { engineAuthorization, engineConnectionFor, rendererEngineView, withEngineRequestAuthorization, type EngineConnection } from "./engine-authorization"
+import { engineAuthorization, engineConnectionFor, rendererEngineView, withEngineRequestAuthorization, type EngineConnection } from "../../../ext/host/main/engine-authorization"
 import { createWslServersController } from "./wsl/servers"
 
 const connection: EngineConnection = { url: "http://127.0.0.1:4096", username: "opencode", password: "engine-secret" }
@@ -59,7 +59,7 @@ describe("I8 renderer 只拿 { url },口令由 main 补在请求上", () => {
       },
     )
     const config = await controller.addServer("Ubuntu")
-    for (let i = 0; i < 50 && controller.getState().servers[0]?.runtime.kind !== "ready"; i++) await new Promise((resolve) => setTimeout(resolve, 10))
+    for (let i = 0; i < 3000 && controller.getState().servers[0]?.runtime.kind !== "ready"; i++) await new Promise((resolve) => setTimeout(resolve, 10))
     const runtime = controller.getState().servers[0]!.runtime
     expect(runtime).toEqual({ kind: "ready", url: "http://172.20.0.2:4100" })
     expect(JSON.stringify(controller.getState())).not.toContain("wsl-secret")

@@ -5,7 +5,7 @@ import { describe, expect, test } from "bun:test"
 // `agents.<name>.permissions` 规则数组。
 import { Permission } from "@opencode/core/permission"
 import { CLOUD_NATIVE_TOOLS } from "../../../schema/src/codepuppy-cloud-tools"
-import { applyWebSearchDenies, CLOUD_WEB_SEARCH_TOOL_ID, LOCAL_WEB_SEARCH_TOOL_ID } from "./cloud-web-search"
+import { applyWebSearchDenies, CLOUD_WEB_SEARCH_TOOL_ID, LOCAL_WEB_SEARCH_TOOL_ID } from "../../../ext/host/main/cloud-web-search"
 
 /** 原生云搜网工具在名单里的那一员(期望值的来源,不是被测常量)。 */
 const nativeCloudWebSearch = CLOUD_NATIVE_TOOLS.find((tool) => tool === "cloud_web_search")!

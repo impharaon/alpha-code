@@ -4,7 +4,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/server/stdio"
 import { pathToFileURL, fileURLToPath } from "node:url"
 import { createVideoRuntime, preparedFilesResult, videoInvocation, type VideoInvocation } from "./assets"
 import { mediaFailure } from "./runtime"
-import { videoToolDefinitions } from "./contracts"
+import { videoToolDefinitions } from "../../../ext/host/video-mcp/contracts"
 import { callVideoTool } from "./tools"
 import type { VideoRuntime } from "./runtime"
 

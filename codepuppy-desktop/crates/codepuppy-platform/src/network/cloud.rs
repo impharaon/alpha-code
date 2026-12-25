@@ -134,7 +134,7 @@ impl CloudRouteTable {
     }
 
     /// The routes the desktop baseline sends (`packages/ui-mac/src/main/cloud-native-tools.ts`
-    /// with `CODEPUPPY_PATHS` of `src/shared/codepuppy-config.ts`): the five synchronous tools on
+    /// with `CODEPUPPY_PATHS` of `packages/ext/host/shared/codepuppy-config.ts`): the five synchronous tools on
     /// the platform gateway, account status and the jobs API on the cloud endpoint, and the chat
     /// archive on the website. Video understanding is a job whose clip travels with its envelope;
     /// the gateway's `/v1/tools/video` serves its own jobs only. The wallet session belongs to the

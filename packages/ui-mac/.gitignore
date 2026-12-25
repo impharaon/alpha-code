@@ -18,8 +18,8 @@ __pycache__/
 # 且没有任何闸会红。刻意**不带**结尾斜杠(与 packages/desktop 逐字相同):目录与同名文件都罩住。
 resources/icons
 
-# 构建产物:REQ-159 进程围栏的原生模块(scripts/build-fence-addon.ts 编出的 fat .node)。源码在
-# native/codepuppy-fence/codepuppy_fence.c(追踪);产物随 prebuild/predev 重编,经 extraResources 进包。
+# 构建产物:REQ-159 进程围栏的原生模块(ext 的 scripts/build-fence-addon.ts 编出的 fat .node)。源码在
+# packages/ext/native/codepuppy-fence/codepuppy_fence.c(追踪);产物随 prebuild/predev 重编,经 extraResources 进包。
 native/codepuppy-fence/build/
 
 # 构建产物:#1564 随包 Office 运行时(scripts/build-office-runtime.ts 按 resources/office-runtime/ 的 lock 产出,

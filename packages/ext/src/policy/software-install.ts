@@ -9,8 +9,8 @@
 // with a pipeline's stages and a substitution's inner command as separate resources. A script handed to a shell as text
 // (`bash -c "…"`, `eval "…"`) is scanned the same way and judged by the same rules.
 import { ShellScan } from "../../../core/src/shell/scan"
-import { addonCommandText } from "../../../ui-mac/src/shared/extension-runtime-snapshot"
-import { isGlobalPackageInstall, programIndex, staticWord } from "../../../ui-mac/src/shared/software-install-command"
+import { addonCommandText } from "../../host/shared/extension-runtime-snapshot"
+import { isGlobalPackageInstall, programIndex, staticWord } from "../../host/shared/software-install-command"
 
 type Command = { resource: string; words: string[] }
 

@@ -23,7 +23,7 @@
 // 上面几处的分支从「没有这个能力」翻成「有」,悄悄改掉四个文件里已经绿着的用例。
 // 未提供的键一律保持 `undefined`;需要它在场的 cases 文件自己经 `extras` 注入。
 import type { AccountSummary, AuthState, ElectronAPI } from "../src/preload/types"
-import type { CatalogRefreshHealth, EffectiveCatalog, ProviderKeyStatus } from "../src/shared/codepuppy-model-types"
+import type { CatalogRefreshHealth, EffectiveCatalog, ProviderKeyStatus } from "../../ext/host/shared/codepuppy-model-types"
 
 /** 只约束**顶层键名**属于真面,不约束各成员形状 —— 桩在成员一级本来就是残缺的。 */
 type PreloadSurfaceShape = { [Key in keyof ElectronAPI]?: unknown }

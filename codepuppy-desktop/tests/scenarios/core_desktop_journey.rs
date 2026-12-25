@@ -26,8 +26,9 @@ use std::sync::Arc;
 
 use codepuppy_account::{AuthState, Edition};
 use codepuppy_contracts::entities::{
-    A11yNodeKey, ApprovalRequestId, ApprovalScope, ArtifactId, CanonicalToolId, CloudJobId, MessageId, PartId,
-    PreviewResourceRef, RiskClassification, ToolAuthority, ToolLocation, ToolOrigin, TurnId, WebSurfaceProfile,
+    A11yNodeKey, ApprovalRequestId, ApprovalScope, ArtifactId, CanonicalDirectory, CanonicalToolId, CloudJobId,
+    MessageId, PartId, PreviewResourceRef, RiskClassification, ToolAuthority, ToolLocation, ToolOrigin, TurnId,
+    WebSurfaceProfile,
 };
 use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_contracts::models::ModelSource;
@@ -38,6 +39,7 @@ use codepuppy_desktop::application::WorkspaceFacts;
 use codepuppy_desktop::application::approval_desk::EngineControl;
 use codepuppy_desktop::{DesktopHost, HostConfig, Surface};
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
+use codepuppy_permissions::partitions::account_partition;
 use codepuppy_preview::{Command as PreviewCommand, Effect, NativeBounds, OverlayKind, PreviewBody, PreviewStatus};
 use codepuppy_session::timeline::{
     EventSeq, ExecutionStatus, HistoryExecution, HistoryMessage, HistoryPart, LiveEvent, LiveOutcome, MessageRole,
@@ -125,7 +127,7 @@ fn write_facts(workspace: codepuppy_contracts::entities::CanonicalDirectory, tar
         normalized_resources: vec![format!("{target}/notes.md")],
         binding_evidence_digest: None,
         workspace_directory: Some(workspace),
-        target_identity: Some(codepuppy_desktop::composition::local::identify_directory(target).unwrap()),
+        target_identity: identified(target),
     }
 }
 
@@ -211,7 +213,7 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
     assert!(element(&rt, feature_models::SEARCH_KEY).is_some(), "the picker's search field is drawn");
     press(&mut rt, "models/picker-option-custom");
     let custom = model_key(ModelSource::Custom, "lab", "qwen");
-    assert_eq!(host_of(&rt).models_snapshot().executable_target.as_ref(), Some(&custom));
+    assert_eq!(host_of(&rt).window_models(window).executable_target.as_ref(), Some(&custom));
 
     // A new chat: the window composes in the workspace's new-chat slot; no session exists yet.
     let host = host_of(&rt);
@@ -401,8 +403,7 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
     refresh(&mut rt);
     assert!(element(&rt, &approval_part_key("conversation/approval", "allow-always")).is_some());
     press(&mut rt, "nav/workspace");
-    assert_eq!(host_of(&rt).window(window).unwrap().surface, Surface::Workspace);
-    press(&mut rt, "nav/conversation");
+    assert!(host_of(&rt).shows(window, Surface::Workspace), "the rail opens beside the chat");
     assert!(element(&rt, "conversation/approval").is_some(), "the request is still waiting");
     assert!(row_with(&host_of(&rt).page(window).unwrap(), "需求一：导出报表").is_some());
     press(&mut rt, COMPOSER);
@@ -463,8 +464,10 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
     assert_eq!(sent_replies.len(), 2, "{sent_replies:?}");
     assert_eq!((&sent_replies[1].request, sent_replies[1].reply), (&write_request, Reply::Once));
     assert!(sent_replies[1].rules_on_disk, "the folder rule was saved before the reply left");
-    let locations = std::fs::read_to_string(composition.policy.path(PolicyDocument::WriteLocations)).unwrap();
-    assert!(locations.contains(&format!("\"{target}\"")), "the fence may write there: {locations}");
+    let folders_of = |account| composition.policy.folders_of(&account_partition(account));
+    assert!(folders_of(None).is_empty(), "it is the account's");
+    let folders = folders_of(host_of(&rt).account_snapshot().unwrap().account.as_ref());
+    assert_eq!(folders.iter().map(CanonicalDirectory::as_str).collect::<Vec<_>>(), [target.as_str()], "the fences");
     let rules = std::fs::read_to_string(composition.policy.path(PolicyDocument::CapabilityRules)).unwrap();
     assert!(rules.contains("\"external_directory\""), "{rules}");
     assert!(rules.contains(&format!("\"{target}/*\"")), "the folder and everything below it: {rules}");
@@ -515,6 +518,7 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
         execution: HistoryExecution::Running { turn_id: Some(turn.clone()) },
         inbox: Vec::new(),
         last_agent: None,
+        last_model: None,
     };
     let report = host_of(&rt).session_history(session.clone(), history).unwrap();
     assert_eq!(report.user_messages, vec![user_message.clone()]);
@@ -732,7 +736,7 @@ fn custom_endpoints_are_saved_read_back_at_start_and_the_chosen_reasoning_varian
     let window = shell.window();
     let mut rt = runtime(shell, false);
     host_of(&rt).picker_action(window, PickerAction::SelectVariant(Some(high.clone()))).unwrap();
-    assert_eq!(host_of(&rt).models_snapshot().variant.as_ref(), Some(&high));
+    assert_eq!(host_of(&rt).window_models(window).variant.as_ref(), Some(&high));
     refresh(&mut rt);
     press(&mut rt, COMPOSER);
     type_text(&mut rt, "用高推理档位回答");
@@ -817,7 +821,8 @@ fn a_data_clear_rebuilds_every_domain_empty_and_nothing_held_before_it_is_writte
     refresh(&mut rt);
     let host = host_of(&rt);
     let fresh = runtime(host.open_window(Surface::Conversation), false).state.window();
-    assert_eq!(host.presented(window).unwrap().status, host.presented(fresh).unwrap().status);
+    let models = |window| (host.window_models(window).selected, host.window_models(window).send_block);
+    assert_eq!(models(window), models(fresh));
 }
 
 #[test]

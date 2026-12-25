@@ -38,7 +38,7 @@ const electronRuntimeShape: Record<string, unknown> = {
   clipboard: {},
   crashReporter: {},
   dialog: {},
-  ipcMain: {},
+  ipcMain: { on: () => {} }, // electron-log listens on it as it loads
   Menu: {},
   nativeImage: {},
   nativeTheme: {},

@@ -14,18 +14,19 @@ import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
 import { parseArgs } from "node:util"
 import {
+  DEFAULT_RELEASE_REPO,
   FEED_PREFIX,
+  MANIFEST_ASSET,
   RELEASE_CHANNELS,
   parseUpdaterFeed,
   sha256Hex,
   verifyReleaseManifestBytes,
   type ReleaseChannel,
   type ReleaseManifestV1,
-} from "../src/main/release-manifest"
+} from "../../../scripts/native-package/release-manifest"
 import { ReleaseError, assertReleaseVersionChannel, parseReleaseVersion, type ReleaseVersion } from "./release-version"
 
-export const MANIFEST_ASSET = "codepuppy-release-manifest.json"
-export const DEFAULT_RELEASE_REPO = "impharaon/alpha-code"
+export { MANIFEST_ASSET }
 const GITHUB_REPO = /^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/
 const TRANSIENT_ATTEMPTS = 3
 

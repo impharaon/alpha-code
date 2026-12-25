@@ -4,9 +4,9 @@
 
 import type { LocatedFiles } from "./plugin-sources"
 import { realpathSync, statSync } from "node:fs"
-import { readRegularFileNoFollow } from "./codepuppy-secret-files"
+import { readRegularFileNoFollow } from "../../../ext/host/main/codepuppy-secret-files"
 import { credentialReferenceGuard } from "./process-fence-plan"
-import { renderCommandSourceProfile, type ConfigFenceRule, type CredentialStoreRule } from "./process-fence-profile"
+import { renderCommandSourceProfile, type ConfigFenceRule, type CredentialStoreRule } from "../../../ext/host/main/process-fence-profile"
 
 let fence: { profile: string; egressProxyPort: number; credentialStores: readonly CredentialStoreRule[] } | undefined
 

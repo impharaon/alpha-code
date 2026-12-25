@@ -7,8 +7,7 @@
 use codepuppy_contracts::models::SelectedInvalidReason;
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_contracts::settings::{
-    CodePuppySettings, EndpointOverridesV1, GeneralSettings, NotificationSettings, SettingsWriteError, SoundSettings,
-    TitlebarPosition,
+    CodePuppySettings, EndpointOverridesV1, GeneralSettings, NotificationSettings, SoundSettings, TitlebarPosition,
 };
 use std::collections::BTreeMap;
 
@@ -21,6 +20,7 @@ use crate::{DocumentHealth, FONT_SIZES, ModelOption};
 /// The memory projection's item limit the document accepts; the page offers every value in it.
 pub const MEMORY_MAX_ITEMS: std::ops::RangeInclusive<u32> = 1..=40;
 
+/// Names the sections in the intent of their entries ([`SettingsSectionTab::intent`]).
 const TABS_KEY: &str = "settings/tabs";
 const FOLLOWUP_KEY: &str = "settings/followup";
 const TITLEBAR_KEY: &str = "settings/titlebar";
@@ -43,6 +43,11 @@ const MEMORY_CANDIDATE_BUTTONS: [ActionListButton; 2] = [
 /// What the user allowed for good, each with its button to take it back.
 pub const SAVED_RULES: &str = "settings/saved-rules";
 const SAVED_RULES_SECTION: &str = "settings/saved-rules-section";
+/// Says from when a folder that is taken back is closed: the engine that runs keeps its fence for the turn
+/// it works on.
+const FOLDER_RULE_HINT: &str = "settings/folder-rule-hint";
+/// The action of the rule that opens a folder outside the project.
+const FOLDER_RULE: &str = "external_directory";
 const REVOKE_BUTTON: ActionListButton = ActionListButton { part: "revoke", message: Message::ModelsCustomRemove.key() };
 /// Says that this system has no sandbox, whatever tier a chat is in.
 pub const NO_OS_SANDBOX: &str = "settings/no-os-sandbox";
@@ -62,6 +67,7 @@ const ENDPOINTS_APPLY: &str = "settings.endpoints.apply";
 const CAPABILITY_SAVE: &str = "settings.capability.apply";
 const CLEAR_CREDENTIALS: &str = "settings.clear.credentials";
 const CLEAR_DATA: &str = "settings.clear.data";
+const CLEAR_KEEPS_KEY: &str = "settings/clear-keeps-key";
 const FOLLOWUPS: [PromptDelivery; 2] = [PromptDelivery::Queue, PromptDelivery::Steer];
 const TITLEBARS: [TitlebarPosition; 2] = [TitlebarPosition::Top, TitlebarPosition::Bottom];
 
@@ -108,7 +114,13 @@ impl SettingsSectionTab {
         }
     }
 
-    /// Key of the tab in the tab list.
+    /// What a press on the entry of this section asks for. The sidebar of the window has the entries.
+    pub fn intent(self) -> UiIntent {
+        let index = Self::ALL.iter().position(|section| *section == self).unwrap_or_default();
+        UiIntent::Choose { listbox: TABS_KEY, index }
+    }
+
+    /// Key of the entry of this section.
     pub const fn tab_key(self) -> &'static str {
         match self {
             Self::General => "settings/tab-general",
@@ -574,8 +586,10 @@ pub enum MemoryProjectionStatus {
     Pending,
     /// The memory changed elsewhere since it was shown; saving would overwrite that change.
     Conflict,
-    /// It cannot be read.
-    Unavailable,
+    /// The last edit was not written, for this reason. The text is still the window's.
+    NotSaved(Message),
+    /// It cannot be read, for this reason.
+    Unavailable(Message),
 }
 
 /// An agent-proposed memory waiting for the user (never part of the editable text).
@@ -602,12 +616,12 @@ impl MemoryProjectionView {
             MemoryProjectionStatus::Synced => Message::SettingsMemorySynced,
             MemoryProjectionStatus::Pending => Message::SettingsMemoryPending,
             MemoryProjectionStatus::Conflict => Message::SettingsMemoryConflict,
-            MemoryProjectionStatus::Unavailable => Message::SettingsMemoryUnavailable,
+            MemoryProjectionStatus::NotSaved(reason) | MemoryProjectionStatus::Unavailable(reason) => reason,
         }
     }
 
     const fn can_save(&self) -> bool {
-        matches!(self.status, MemoryProjectionStatus::Synced)
+        matches!(self.status, MemoryProjectionStatus::Synced | MemoryProjectionStatus::NotSaved(_))
     }
 }
 
@@ -630,6 +644,16 @@ pub struct CapabilityDocumentView {
     pub status: CapabilityDocumentStatus,
     /// The text shown and edited (the window's own once the user types).
     pub text: String,
+    /// Why what is stored has no effect or cannot be shown.
+    pub problem: Option<CapabilityProblemView>,
+}
+
+/// What is wrong with the stored capability document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CapabilityProblemView {
+    pub reason: Message,
+    /// The file it is in, to be opened wherever the user mends it.
+    pub file: String,
 }
 
 impl std::fmt::Debug for CapabilityDocumentView {
@@ -655,7 +679,7 @@ impl SavedRuleView {
     fn label(&self) -> String {
         let resource = self.resource.as_str();
         match self.action.as_str() {
-            "external_directory" => resource.strip_suffix("/*").or_else(|| resource.strip_suffix("\\*")),
+            FOLDER_RULE => resource.strip_suffix("/*").or_else(|| resource.strip_suffix("\\*")),
             "shell" | "bash" => resource.strip_suffix(" *"),
             action if resource == "*" => Some(action),
             action => return format!("{action} · {resource}"),
@@ -681,14 +705,16 @@ pub struct ViewProps {
     pub saved_rules: Vec<SavedRuleView>,
     /// Whether this system confines what the assistant runs.
     pub os_sandbox: bool,
+    /// Whether what opens the stored credentials is in the keychain of the system, where a clear leaves it.
+    pub keychain: bool,
     /// A clear of stored data runs; no other can start.
     pub clearing: bool,
     /// The model this window would send on waits for a membership or wallet balance.
     pub needs_credit: bool,
-    /// The window's own theme choice.
-    pub theme: ThemeChoice,
     pub revision: Option<String>,
-    pub last_error: Option<SettingsWriteError>,
+    pub last_error: Option<Message>,
+    /// The scheme picked in this window while the document could not be read. It holds here only.
+    pub unsaved_scheme: Option<ThemeChoice>,
     pub new_chat_options: Vec<ModelOption>,
     /// Sound ids the page offers; a committed sound outside the list is shown too.
     pub sound_options: Vec<String>,
@@ -730,7 +756,7 @@ impl ViewProps {
     /// Whether `field` takes typing now.
     pub fn editable(&self, field: SettingsTextField) -> bool {
         match field {
-            SettingsTextField::Memory => self.memory.status != MemoryProjectionStatus::Unavailable,
+            SettingsTextField::Memory => !matches!(self.memory.status, MemoryProjectionStatus::Unavailable(_)),
             // What is being written is what the window shows until the write lands.
             SettingsTextField::Capability => self.capability.as_ref().is_some_and(|document| {
                 matches!(document.status, CapabilityDocumentStatus::Stored | CapabilityDocumentStatus::Edited)
@@ -765,7 +791,7 @@ pub enum FeatureAction {
     SetFont(FontSlot, String),
     /// Every font family back to the default.
     ResetFonts,
-    /// The window's own theme; nothing is written.
+    /// Light or dark for every window that is not switched for now.
     SetTheme(ThemeChoice),
     /// Drops the overrides of every listed command; overrides of other surfaces are kept.
     ResetKeybinds,
@@ -813,6 +839,7 @@ impl FeatureAction {
             Self::SetFollowup(delivery) => ui.general.followup = *delivery,
             Self::SetTitlebar(position) => ui.general.mobile_titlebar_position = *position,
             Self::SetOpenFilesWith(bundle) => ui.general.open_files_with.clone_from(bundle),
+            Self::SetTheme(scheme) => ui.appearance.color_scheme = *scheme,
             Self::SetFontSize(size) => ui.appearance.font_size = *size,
             Self::SetFont(slot, family) => slot.slot(ui).clone_from(family),
             Self::ResetFonts => FontSlot::ALL.into_iter().for_each(|slot| slot.slot(ui).clear()),
@@ -856,7 +883,6 @@ impl FeatureAction {
                 AlertKind::Errors => ui.sounds.errors.clone_from(sound),
             },
             Self::SelectSection(_)
-            | Self::SetTheme(_)
             | Self::SetMemoryMaxItems(_)
             | Self::SaveMemory(_)
             | Self::ReloadMemory
@@ -1070,7 +1096,7 @@ fn font_size_control(props: &ViewProps) -> Node {
     }
 }
 
-fn appearance(props: &ViewProps, ui: Option<&CodePuppySettings>, theme: ThemeChoice) -> Vec<Node> {
+fn appearance(props: &ViewProps, ui: Option<&CodePuppySettings>) -> Vec<Node> {
     let mut nodes = Vec::new();
     if let Some(ui) = ui {
         nodes.push(font_size_control(props));
@@ -1095,8 +1121,27 @@ fn appearance(props: &ViewProps, ui: Option<&CodePuppySettings>, theme: ThemeCho
             ],
         });
     }
-    // The window theme works even when the document cannot be read.
-    nodes.push(theme_control(theme));
+    let unsaved = props.unsaved_scheme.filter(|_| ui.is_none());
+    let saved = ui.map(|ui| ui.appearance.color_scheme);
+    nodes.push(theme_control(saved.or(unsaved).unwrap_or_default()));
+    if unsaved.is_some() {
+        nodes.push(Node::Row {
+            key: "settings/theme-unsaved-row",
+            children: vec![
+                Node::Badge {
+                    key: "settings/theme-unsaved",
+                    tone: Tone::Warning,
+                    label: ChoiceLabel::Message(Message::SettingsThemeUnsaved.key()),
+                },
+                Node::Button {
+                    key: "settings/theme-repair",
+                    message: Message::SettingsRepair.key(),
+                    command: Command::SettingsRepair.id_str(),
+                    enabled: repairable(props.health),
+                },
+            ],
+        });
+    }
     nodes
 }
 
@@ -1117,7 +1162,9 @@ const fn shortcut_row_key(command: Command) -> &'static str {
         Command::AccountSignIn => "settings/keybind-sign-in",
         Command::SurfaceCustomization => "settings/keybind-mode-extensions",
         Command::SurfaceAutomations => "settings/keybind-mode-automations",
-        Command::SurfaceWorkspace => "settings/keybind-mode-workspace",
+        Command::ChatSearch => "settings/keybind-search",
+        Command::SidebarToggle => "settings/keybind-sidebar-toggle",
+        Command::RailToggle => "settings/keybind-rail-toggle",
         Command::SurfaceAccount => "settings/keybind-account-open",
         Command::ConversationStop => "settings/keybind-stop",
         Command::ApprovalAllowOnce => "settings/keybind-approval-allow-once",
@@ -1178,16 +1225,21 @@ fn permissions(props: &ViewProps) -> Vec<Node> {
         nodes.push(Node::Notice { key: NO_OS_SANDBOX, message: Message::PermissionNoOsSandbox.key() });
     }
     if !props.saved_rules.is_empty() {
+        let mut children = Vec::new();
+        if props.saved_rules.iter().any(|rule| rule.action == FOLDER_RULE) {
+            children.push(Node::Notice { key: FOLDER_RULE_HINT, message: Message::SettingsFolderRuleHint.key() });
+        }
+        children.push(Node::ActionList {
+            key: SAVED_RULES,
+            label_message: Message::ApprovalAllowAlways.key(),
+            buttons: vec![REVOKE_BUTTON],
+            entries: props.saved_rules.iter().map(SavedRuleView::label).collect(),
+            enabled: true,
+        });
         nodes.push(Node::Section {
             key: SAVED_RULES_SECTION,
             title_message: Message::ApprovalAllowAlways.key(),
-            children: vec![Node::ActionList {
-                key: SAVED_RULES,
-                label_message: Message::ApprovalAllowAlways.key(),
-                buttons: vec![REVOKE_BUTTON],
-                entries: props.saved_rules.iter().map(SavedRuleView::label).collect(),
-                enabled: true,
-            }],
+            children,
         });
     }
     nodes
@@ -1196,18 +1248,17 @@ fn permissions(props: &ViewProps) -> Vec<Node> {
 /// The capability document as text and its save button. A refused save shows where every refused edit
 /// of the page does.
 fn capability(props: &ViewProps, document: &CapabilityDocumentView) -> Vec<Node> {
-    let mut nodes = vec![text_field(
+    let mut nodes = Vec::new();
+    if let Some(CapabilityProblemView { reason, file }) = &document.problem {
+        nodes.push(Node::Alert { key: "settings/capability-problem", message: reason.key() });
+        nodes.push(Node::Text { key: "settings/capability-file", text: file.clone() });
+    }
+    nodes.push(text_field(
         props,
         SettingsTextField::Capability,
         Message::SettingsCapabilityLabel,
         Message::SettingsCapabilityLabel,
-    )];
-    if document.status == CapabilityDocumentStatus::Unavailable {
-        nodes.push(Node::Alert {
-            key: "settings/capability-unavailable",
-            message: Message::SettingsErrorReadFailed.key(),
-        });
-    }
+    ));
     nodes.push(apply_button(
         "settings/capability-save",
         Message::SettingsCapabilityApply,
@@ -1248,9 +1299,9 @@ fn memory(props: &ViewProps, ui: Option<&CodePuppySettings>, projection: &Memory
         MemoryProjectionStatus::Synced | MemoryProjectionStatus::Pending => {
             Node::Notice { key: "settings/memory-status", message: status }
         }
-        MemoryProjectionStatus::Conflict | MemoryProjectionStatus::Unavailable => {
-            Node::Alert { key: "settings/memory-status", message: status }
-        }
+        MemoryProjectionStatus::Conflict
+        | MemoryProjectionStatus::NotSaved(_)
+        | MemoryProjectionStatus::Unavailable(_) => Node::Alert { key: "settings/memory-status", message: status },
     });
     nodes.push(text_field(
         props,
@@ -1412,9 +1463,12 @@ fn section_body(props: &ViewProps) -> Vec<Node> {
         SettingsSectionTab::General => {
             let mut nodes = ui.map(|ui| general(props, ui)).unwrap_or_default();
             nodes.push(clear_controls(props));
+            if props.keychain {
+                nodes.push(Node::Notice { key: CLEAR_KEEPS_KEY, message: Message::SettingsClearKeepsKey.key() });
+            }
             nodes
         }
-        SettingsSectionTab::Appearance => appearance(props, ui, props.theme),
+        SettingsSectionTab::Appearance => appearance(props, ui),
         SettingsSectionTab::Keybinds => ui.map(|_| keybinds(&props.shortcuts)).unwrap_or_default(),
         SettingsSectionTab::Permissions => {
             // None of this is a preference: it stays when those cannot be read.
@@ -1438,18 +1492,21 @@ fn section_body(props: &ViewProps) -> Vec<Node> {
 
 /// The settings page.
 pub fn view(props: &ViewProps) -> Node {
-    let mut children = vec![
-        Node::Heading { key: "settings/title", message: Message::SettingsTitle.key() },
-        Node::Tabs {
-            key: TABS_KEY,
-            label_message: Message::SettingsSectionsLabel.key(),
-            tabs: SettingsSectionTab::ALL
-                .into_iter()
-                .map(|tab| Choice::message(tab.tab_key(), tab.message().key(), tab == props.section, true))
-                .collect(),
-        },
-    ];
+    let mut children = vec![Node::Heading { key: "settings/title", message: Message::SettingsTitle.key() }];
     children.extend(crate::health_notice(props.health));
+    // Right below why the document cannot be used, whatever the section; at the end while it can.
+    let repair = Node::Button {
+        key: "settings/repair",
+        message: Message::SettingsRepair.key(),
+        command: Command::SettingsRepair.id_str(),
+        enabled: repairable(props.health),
+    };
+    let at_the_end = if repairable(props.health) {
+        children.push(repair);
+        None
+    } else {
+        Some(repair)
+    };
     children.push(Node::Section {
         key: props.section.section_key(),
         title_message: props.section.message().key(),
@@ -1458,15 +1515,10 @@ pub fn view(props: &ViewProps) -> Node {
     if let Some(revision) = &props.revision {
         children.push(Node::Text { key: "settings/revision", text: revision.clone() });
     }
-    if let Some(error) = props.last_error {
-        children.push(Node::Alert { key: "settings/error", message: Message::settings_error(error).key() });
+    if let Some(reason) = props.last_error {
+        children.push(Node::Alert { key: "settings/error", message: reason.key() });
     }
-    children.push(Node::Button {
-        key: "settings/repair",
-        message: Message::SettingsRepair.key(),
-        command: Command::SettingsRepair.id_str(),
-        enabled: repairable(props.health),
-    });
+    children.extend(at_the_end);
     Node::Column { key: "settings/root", children }
 }
 

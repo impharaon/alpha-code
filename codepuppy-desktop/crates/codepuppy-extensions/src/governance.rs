@@ -5,8 +5,12 @@
 //! Customization Center channel read this same projection, so no surface can disagree about
 //! whether a package runs (AC-14). Only committed ledger rows take part, and the next engine
 //! generation receives only rows that are `Active` or waiting to load their committed content.
+//!
+//! What becomes of an install that is asked for is decided here too, by [`decide_install`]: the page and
+//! a chat that ask for the same package get the same answer.
 
-use codepuppy_contracts::entities::{ContentDigest, InstallScope};
+use codepuppy_contracts::entities::{CanonicalDirectory, ContentDigest, InstallScope, PackageId};
+use codepuppy_contracts::primitives::Sha256Digest;
 
 use crate::InstalledPackage;
 use crate::supervisor::{QuarantineState, TripReason};
@@ -153,6 +157,84 @@ pub fn project_runtime(rows: &[PackageRuntimeInputs]) -> ExtensionRuntimeProject
         .collect();
     packages.sort_by_key(|row| sort_key(&row.package));
     ExtensionRuntimeProjection { packages }
+}
+
+/// What an install is about: the package as the very definition `digest` names, for `project` or, without
+/// one, for all of them. Two that are about the same are one install, whoever asks for it and wherever.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct InstallSubject {
+    pub id: PackageId,
+    pub digest: Sha256Digest,
+    pub project: Option<CanonicalDirectory>,
+}
+
+/// What the user of this app agreed to of an install.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum InstallConsent {
+    /// Nothing: a chat asks for it, and a card an engine showed is no agreement this app knows of.
+    None,
+    /// The package, by asking for it here. They were not told that it runs code of its own.
+    Package,
+    /// The definition they were shown, with the code it runs (ADR-040#host-code).
+    Definition,
+}
+
+/// What of a package is committed for the projects an install is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeldPackage {
+    /// The definition it is installed as.
+    pub digest: Sha256Digest,
+    pub consent: McpSkillConsentState,
+}
+
+/// The facts an install is decided by, when it is asked for and once more when it is committed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InstallInputs {
+    pub digest: Sha256Digest,
+    /// Whether its code runs inside the engine.
+    pub runs_code: bool,
+    pub consent: InstallConsent,
+    /// The catalog took the package back, or nobody vouches for that catalog any more.
+    pub withdrawn: bool,
+    /// The user removed the package after they agreed to this.
+    pub removed_since: bool,
+    pub held: Option<HeldPackage>,
+}
+
+/// How an install goes on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum InstallDecision {
+    Withdrawn,
+    /// It is installed as it is asked for. Nothing changes: neither a switch the user turned nor a trip of
+    /// its code is undone by asking for it again.
+    IsThere,
+    /// The user wants it gone.
+    Removed,
+    /// The user is shown it first.
+    AsksUser,
+    Goes,
+}
+
+/// Decides an install that was asked for. What a user agreed to before it was on its way may have changed
+/// by the time it could be committed, so it is asked at both ends.
+pub fn decide_install(inputs: &InstallInputs) -> InstallDecision {
+    let held = inputs.held.filter(|held| held.digest == inputs.digest);
+    let agreed = match inputs.consent {
+        InstallConsent::None => false,
+        InstallConsent::Package => !inputs.runs_code,
+        InstallConsent::Definition => true,
+    };
+    if inputs.withdrawn {
+        InstallDecision::Withdrawn
+    } else if held.is_some_and(|held| held.consent != McpSkillConsentState::Pending) {
+        InstallDecision::IsThere
+    } else if inputs.removed_since {
+        InstallDecision::Removed
+    } else if agreed {
+        InstallDecision::Goes
+    } else {
+        InstallDecision::AsksUser
+    }
 }
 
 #[cfg(test)]

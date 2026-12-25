@@ -1,18 +1,19 @@
-import type { DiscoverExternalCandidatesInput, ExtensionDiagnosticsReport, ExtensionScope, ExtensionStatusProjectionV1, ExtensionStatusQuery, ExternalCandidate, ImportSelectedCandidatesInput, ImportSelectedCandidatesResult, InstallReference, InstallResult, PackageActionResult, PackageScopeKey } from "../shared/extension-status-projection"
+import type { ServerReadyData } from "../../../ext/host/main/engine-authorization"
+import type { DiscoverExternalCandidatesInput, ExtensionDiagnosticsReport, ExtensionScope, ExtensionStatusProjectionV1, ExtensionStatusQuery, ExternalCandidate, ImportSelectedCandidatesInput, ImportSelectedCandidatesResult, InstallReference, InstallResult, PackageActionResult, PackageScopeKey } from "../../../ext/host/shared/extension-status-projection"
 import type { FeedbackSubmission, FeedbackSubmissionResult } from "../main/feedback-ipc"
-import type { HostCodePreviewRequest, HostCodePreview, HostCodeResult, HostCodeRecoveryRequest, HostCodeRuntimeView } from "../shared/host-code"
+import type { HostCodePreviewRequest, HostCodePreview, HostCodeResult, HostCodeRecoveryRequest, HostCodeRuntimeView } from "../../../ext/host/shared/host-code"
 import type { ConnectorLaunchApi } from "../../../util/src/codepuppy-connector-launch"
-import type { DirectoryAccessDescriptionInput, DirectoryAccessDescription, DirectoryWriteApproval, DirectoryWriteApprovalResult } from "../shared/directory-write-approval"
-import type { NetworkEgressApi } from "../shared/network-egress-wire"
+import type { DirectoryAccessDescriptionInput, DirectoryAccessDescription, DirectoryWriteApproval, DirectoryWriteApprovalResult } from "../../../ext/host/shared/directory-write-approval"
+import type { NetworkEgressApi } from "../../../ext/host/shared/network-egress-wire"
 import type { InstalledEditor } from "../shared/editor-apps"
 import type { SourceSearchResultV1, PreparePluginSourceInputV1, PreparePluginSourceResultV1 } from "../main/plugin-sources"
-import type { InstallRequestV1, InstallOutcomeV1, PackageUpdateCheckV1 } from "../shared/plugin-install"
+import type { InstallRequestV1, InstallOutcomeV1, PackageUpdateCheckV1 } from "../../../ext/host/shared/plugin-install"
 import type { DesktopMenuAction } from "../shared/desktop-menu-contract"
 import type { WslServersPlatform } from "../shared/wsl-types"
 import type { UpdaterState } from "../shared/updater-types"
-import type { CodePuppyEndpoints } from "../shared/codepuppy-config"
+import type { CodePuppyEndpoints } from "../../../ext/host/shared/codepuppy-config"
 import type { BuildIdentity } from "../shared/build-identity"
-import type { CodePuppyEnvironmentInfo } from "../main/codepuppy-environment"
+import type { CodePuppyEnvironmentInfo } from "../../../ext/host/main/codepuppy-environment"
 // Type-only (erased at build): the IPC row must not restate the wire's kind enum and drift from it.
 import type { AccountStatusV1, CloudPipelineKind, LedgerFactKindV1 } from "@codepuppy/contracts-consumer"
 import type {
@@ -30,12 +31,12 @@ import type {
 export type { SessionGrantsEndedEventWire } from "../shared/ext-session-grant-wire"
 import type { ArtifactDescriptor } from "../shared/cloud-artifact-descriptor"
 import type { NetFailureLayer } from "@opencode/schema/codepuppy-net-failure"
-import type { ToolPolicyApi } from "../shared/tool-policy-wire"
-import type { PackageEffectV1 } from "../shared/plugin-install"
+import type { ToolPolicyApi } from "../../../ext/host/shared/tool-policy-wire"
+import type { PackageEffectV1 } from "../../../ext/host/shared/plugin-install"
 import type { CatalogPackageViewV1 } from "../shared/catalog-package-view"
-import type { OfficeRuntimeReadiness } from "../shared/office-advisories"
-import type { MediaAttachmentResult } from "../shared/media-attachment"
-import type { AttachmentReader, AttachmentStageResult } from "../shared/attachment-path"
+import type { OfficeRuntimeReadiness } from "../../../ext/host/shared/office-advisories"
+import type { MediaAttachmentResult } from "../../../ext/host/shared/media-attachment"
+import type { AttachmentReader, AttachmentStageResult } from "../../../ext/host/shared/attachment-path"
 import type {
   PackageAdmissionAuthorizationV1,
   PackageAdmissionPreviewV1,
@@ -84,8 +85,8 @@ import type {
   ProviderTestInput,
   ProviderTestResult,
   CustomProviderSummary,
-} from "../shared/codepuppy-model-types"
-export type { CatalogRefreshFailure, CatalogRefreshHealth } from "../shared/codepuppy-model-types"
+} from "../../../ext/host/shared/codepuppy-model-types"
+export type { CatalogRefreshFailure, CatalogRefreshHealth } from "../../../ext/host/shared/codepuppy-model-types"
 export type {
   WslDistroProbe,
   WslInstalledDistro,
@@ -105,7 +106,7 @@ export type {
  * main 在 `onBeforeSendHeaders` 里补 `Authorization`(windows.ts);main 内部带口令的类型是 `main/engine-authorization.ts`
  * 的 `EngineConnection`,不经 IPC 出去。
  */
-export type ServerReadyData = { url: string }
+export type { ServerReadyData }
 
 /**
  * `#1669`:main 持有的两个引擎目录(main/engine-internal-directories.ts),每项是引擎可能记下的几种写法。引擎适配器据此
@@ -116,11 +117,11 @@ export type EngineInternalDirectories = { scratch: string[]; defaultWorkspace: s
 export type SidecarGenerationReason = "boot" | "structural"
 
 /** REQ-159 `#1322`:工作区写探针的回答(合同本体在 main/workspace-write-probe.ts,这里是 renderer 可见的形状)。 */
-export type WorkspaceWriteProbeResult = import("../main/workspace-write-probe").WorkspaceWriteProbeResult
-export type WorkspaceWriteProbeRequest = import("../main/workspace-write-probe").WorkspaceWriteProbeRequest
-export type WorkspaceOpenRecordRequest = import("../main/workspace-write-probe").WorkspaceOpenRecordRequest
-export type WorkspaceOpenRecordResult = import("../main/workspace-write-probe").WorkspaceOpenRecordResult
-export type WorkspaceWritableChanged = import("../main/workspace-write-probe").WorkspaceWritableChanged
+export type WorkspaceWriteProbeResult = import("../../../ext/host/main/workspace-write-probe").WorkspaceWriteProbeResult
+export type WorkspaceWriteProbeRequest = import("../../../ext/host/main/workspace-write-probe").WorkspaceWriteProbeRequest
+export type WorkspaceOpenRecordRequest = import("../../../ext/host/main/workspace-write-probe").WorkspaceOpenRecordRequest
+export type WorkspaceOpenRecordResult = import("../../../ext/host/main/workspace-write-probe").WorkspaceOpenRecordResult
+export type WorkspaceWritableChanged = import("../../../ext/host/main/workspace-write-probe").WorkspaceWritableChanged
 // #577:"failed" 是健康探测失败/超时的终态 —— consumer 拿到事实后自证(有界自探),
 // 而不是永远等一个不会再来的 "ready"。
 // #613:"injection-failed" 是与其并列的第三终态 —— 引擎就绪(健康线已过)但 alpha 配置注入
@@ -623,7 +624,7 @@ export type {
 // REQ-103(#195):governance 只读视图形状(真源 main/ext-inventory.ts;shared/ext-ownership +
 // ext-states 的五维/三态纯值)。
 import type { ExtInventory } from "../main/ext-inventory"
-import type { HubRequestRecord, HubView, LanguageServerStateV1, ReloadItem } from "../main/codepuppy-sidecar-messages"
+import type { HubRequestRecord, HubView, LanguageServerStateV1, ReloadItem } from "../../../ext/host/main/codepuppy-sidecar-messages"
 export type { InventoryRow, ExtInventory } from "../main/ext-inventory"
 
 /**
@@ -858,7 +859,7 @@ export type ElectronAPI = {
   imageAction: (action: "copy" | "save", png: Uint8Array, name: string) => Promise<boolean>
   writeClipboard: (text: string) => Promise<boolean>
   pluginSessionViewed: (sessionId: string | undefined) => Promise<void>
-  pluginSessionLeave: (input: Omit<Extract<import("../main/codepuppy-sidecar-messages").PackageSessionMessage, { action: "leave" }>, "id" | "type">) => Promise<void>
+  pluginSessionLeave: (input: Omit<Extract<import("../../../ext/host/main/codepuppy-sidecar-messages").PackageSessionMessage, { action: "leave" }>, "id" | "type">) => Promise<void>
   showNotification: (title: string, body?: string) => void
   getWindowFocused: () => Promise<boolean>
   setWindowFocus: () => Promise<void>
@@ -984,8 +985,8 @@ export type ElectronAPI = {
      *  **「读不出」与「没装」是两件事**,合并成一句「暂无扩展包」会让用户以为东西丢了。 */
     installedPackages: () => Promise<InstalledPackagesResultV1>
     /** D6 片 6b:本机文件条目行(main 的安全视图);`projectDir` 缺席 = 没打开项目,只列全局目录。 */
-    nativeSources: (projectDir?: string) => Promise<import("../shared/native-source-view").NativeSourceRowsResultV1>
-    setNativeSourceState: (intent: import("../shared/native-source-view").NativeSourceActionV1) => Promise<import("../shared/native-source-view").NativeSourceActionResultV1>
+    nativeSources: (projectDir?: string) => Promise<import("../../../ext/host/shared/native-source-view").NativeSourceRowsResultV1>
+    setNativeSourceState: (intent: import("../../../ext/host/shared/native-source-view").NativeSourceActionV1) => Promise<import("../../../ext/host/shared/native-source-view").NativeSourceActionResultV1>
     /** 0.3.7 r2:定制中心单个技能 / 助手的详情(包里的条目或看得见的本机绑定;只读,密钥只留占位)。 */
     entityDetail: (ref: import("../shared/hub-entity-detail").HubEntityRefV1) => Promise<import("../shared/hub-entity-detail").HubEntityDetailResultV1>
     installPackage: (packageId: string) => Promise<PackageActionResultV1>

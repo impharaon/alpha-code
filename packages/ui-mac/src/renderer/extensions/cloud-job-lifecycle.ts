@@ -6,7 +6,7 @@
 import { onCleanup } from "solid-js"
 import { t } from "../i18n"
 import type { CloudDispatchResult, CloudJobEnvelope, CloudRunState } from "../../preload/types"
-import { PROJECT_HIDDEN_DIR } from "../../shared/project-hidden-dir"
+import { PROJECT_HIDDEN_DIR } from "../../../../ext/host/shared/project-hidden-dir"
 import { failureCodeFromEvent, failureCopy } from "./cloud-failure-copy"
 import type { NetFailureLayer } from "@opencode/schema/codepuppy-net-failure"
 import { netFailureCopy } from "../codepuppy-ui/net-failure-copy"

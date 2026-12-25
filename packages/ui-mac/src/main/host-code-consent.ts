@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto"
-import type { HostCodeError, HostCodePreview, HostCodePreviewRequest, HostCodeResult } from "../shared/host-code"
+import type { HostCodeError, HostCodePreview, HostCodePreviewRequest, HostCodeResult } from "../../../ext/host/shared/host-code"
 import { HostCodeFailure } from "./host-code-prepare"
 
 export type HostCodeCandidate = {

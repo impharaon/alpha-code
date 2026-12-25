@@ -18,9 +18,16 @@ import { PluginHost } from "../../core/src/plugin/host.ts"
 import { PluginPromise } from "../../core/src/plugin/promise.ts"
 import { testEffect } from "../../core/test/lib/effect.ts"
 import { emptyMcp } from "../../core/test/fixture/mcp.ts"
-import { PluginTestLayer } from "../../core/test/plugin/fixture.ts"
+import { makePluginTestLayer } from "../../core/test/plugin/fixture.ts"
+import { Watcher } from "../../core/src/filesystem/watcher"
 
-export const it = testEffect(PluginTestLayer)
+/**
+ * The upstream watcher service with its whole life cycle, its events in memory, as the core tests have it. `@parcel/watcher` 2.5.1 opens
+ * and closes its FSEvents stream while the callback thread already or still uses it, and ends the process when files change at that
+ * moment (#366: seven of ten runs of plugin-host.test.ts); no case here is about watching.
+ */
+export const watchesInMemory = Watcher.node.replace(Watcher.testLayer)
+export const it = testEffect(makePluginTestLayer(undefined, undefined, [watchesInMemory]))
 
 /** 记账的 MCP 编辑器状态:ext 的 mcp.transform 每次被宿主调用,都在 `servers` 上重放。 */
 export function recordingMcp(initial: Record<string, unknown> = {}) {
@@ -118,34 +125,36 @@ import { Config } from "../../core/src/config"
 import { Global } from "../../util/src/global"
 import { Location } from "../../core/src/location"
 import { ShellSelect } from "../../core/src/shell/select"
+import { Flag } from "../../core/src/flag"
 import { Job } from "../../core/src/job"
 import { SdkPlugins } from "../../core/src/plugin/sdk"
 import { SubagentJob } from "../../core/src/session/subagent-job"
 import { SessionRunnerModel } from "../../core/src/session/runner/model"
-import { LanguageModel } from "../../ai/src/effect"
-import { OpenAIChat } from "../../ai/src/protocols/openai-chat"
+import { ChatCompletions } from "../../ai/src/apis"
+import { languageModel } from "../../ai/test/lib/model"
 import { TestLLM } from "../../ai/src/testing"
 import { Layer } from "effect"
 import { tempGlobalLayer } from "../../core/test/fixture/global"
 import { tempLocationLayer } from "../../core/test/fixture/location"
 import { offlineModels } from "../../core/test/fixture/models"
 
-import { ReadToolFileSystem } from "../../core/src/tool/read-filesystem"
 import { FileAccess } from "../../core/src/file-access"
 import { SessionInstructions } from "../../core/src/session/instructions"
 import { Environment } from "../../core/src/environment/index"
 import { SkillDiscovery } from "../../core/src/skill/discovery"
-const packageLlm = TestLLM.testLayer({ fallback: TestLLM.text("Package child result", "package-child") })
+const packageLlm = TestLLM.layer({ fallback: TestLLM.text("Package child result", "package-child") })
 export const packageIt = testEffect(Layer.merge(packageLlm, AppNodeBuilder.build(
-  LayerNode.group([PluginHost.requirements, SdkPlugins.node, ReadToolFileSystem.node, FileAccess.node, SessionInstructions.node, Environment.node, SkillDiscovery.node, Config.node, Job.node, Plugin.node, SubagentJob.node, ShellSelect.node, AppProcess.node, FSUtil.node]),
+  LayerNode.group([PluginHost.requirements, SdkPlugins.node, FileAccess.node, SessionInstructions.node, Environment.node, SkillDiscovery.node, Config.node, Flag.node, Job.node, Plugin.node, SubagentJob.node, ShellSelect.node, AppProcess.node, FSUtil.node]),
   [
     Config.node.replace(Config.testLayer([])),
     Global.node.replace(tempGlobalLayer),
     Location.node.replace(tempLocationLayer),
+    watchesInMemory,
     offlineModels,
-    LayerNodePlatform.llmClient.replace(packageLlm),
+    LayerNodePlatform.aiClient.replace(packageLlm),
     SessionRunnerModel.node.replace(Layer.succeed(SessionRunnerModel.Service, {
-      resolve: session => Effect.succeed(SessionRunnerModel.resolved(LanguageModel.make({ id: session.model?.id ?? "source", provider: "test", route: OpenAIChat.route }), {
+      select: session => Effect.fail(new SessionRunnerModel.ModelNotSelectedError({ sessionID: session.id })),
+      resolve: session => Effect.succeed(SessionRunnerModel.resolved(languageModel({ id: session.model?.id ?? "source", provider: "test", api: ChatCompletions.with({ baseURL: "https://api.openai.com/v1", metadataKey: "openai" }) }), {
         capabilities: { tools: true, input: ["text"], output: ["text"] }, cost: [], limit: { context: 200_000, output: 32_000 }, ...(session.model?.variant ? { variant: session.model.variant } : {}),
       })),
     })),

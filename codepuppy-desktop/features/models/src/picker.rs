@@ -24,6 +24,9 @@ pub const SEARCH_KEY: &str = "models/search";
 /// Command id of the "add custom endpoint" button: the closed [`Command::ModelsCustomAdd`].
 pub const ADD_CUSTOM_PROVIDER_COMMAND: &str = Command::ModelsCustomAdd.id_str();
 
+/// Command id of the button beside a damaged endpoint file. It belongs to this page and has no keybind.
+const REPAIR_CUSTOM_PROVIDERS_COMMAND: &str = "models.custom.repair";
+
 const ROOT_KEY: &str = "models/picker-root";
 const SELECTED_KEY: &str = "models/picker-selected";
 const VARIANT_KEY: &str = "models/variant";
@@ -34,6 +37,8 @@ const CUSTOM_SECTION_KEY: &str = "models/custom";
 const CUSTOM_ENABLED_KEY: &str = "models/custom-enabled";
 const CUSTOM_DISABLED_KEY: &str = "models/custom-disabled";
 const CUSTOM_ADD_KEY: &str = "models/custom-add";
+const CUSTOM_DAMAGED_KEY: &str = "models/custom-damaged";
+const CUSTOM_REPAIR_KEY: &str = "models/custom-repair";
 const BYOK_SECTION_KEY: &str = "models/byok";
 const BYOK_CONFIGURED_KEY: &str = "models/byok-configured";
 const BYOK_MISSING_KEY: &str = "models/byok-missing";
@@ -164,6 +169,8 @@ pub struct PickerProps {
     pub byok_providers: Vec<ByokProviderRow>,
     /// The custom endpoint the window is adding or editing, or the built-in provider it types a key of.
     pub form: Option<CustomProviderForm>,
+    /// The file of the custom endpoints is damaged: none can be saved before it is set aside.
+    pub is_custom_damaged: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -185,6 +192,8 @@ pub enum PickerAction {
         enabled: bool,
     },
     RemoveCustomProvider(ProviderId),
+    /// Sets the damaged file of the endpoints aside, so that the next one starts a new file.
+    RepairCustomProviders,
     /// Opens the form that takes the key of this built-in provider, whether or not it has one.
     EditByokKey(ProviderId),
     SaveByokKey,
@@ -299,6 +308,15 @@ fn custom_list(props: &PickerProps, enabled: bool) -> Option<Node> {
 
 fn custom_section(props: &PickerProps) -> Node {
     let mut children: Vec<Node> = [true, false].into_iter().filter_map(|enabled| custom_list(props, enabled)).collect();
+    if props.is_custom_damaged {
+        children.push(Node::Alert { key: CUSTOM_DAMAGED_KEY, message: Message::ModelsCustomDamaged.key() });
+        children.push(Node::Button {
+            key: CUSTOM_REPAIR_KEY,
+            message: Message::ModelsCustomRepair.key(),
+            command: REPAIR_CUSTOM_PROVIDERS_COMMAND,
+            enabled: true,
+        });
+    }
     // The open form takes the place of the button that opens one.
     children.push(props.form.as_ref().filter(|form| form.built_in.is_none()).map_or(
         Node::Button {
@@ -396,6 +414,7 @@ pub(crate) fn picker_intent_action(props: &PickerProps, intent: UiIntent) -> Opt
     }
     match intent {
         UiIntent::Command(ADD_CUSTOM_PROVIDER_COMMAND) => Some(PickerAction::AddCustomProvider),
+        UiIntent::Command(REPAIR_CUSTOM_PROVIDERS_COMMAND) => Some(PickerAction::RepairCustomProviders),
         UiIntent::Command(_) | UiIntent::Placed { .. } => None,
         UiIntent::Choose { listbox: VARIANT_KEY, index } => match index.checked_sub(1) {
             None => Some(PickerAction::SelectVariant(None)),

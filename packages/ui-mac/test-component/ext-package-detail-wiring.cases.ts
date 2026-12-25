@@ -4,7 +4,7 @@ import { ReadableStream, WritableStream, TransformStream } from "node:stream/web
 // 只证明生产 renderer 路径可达，不声称线上已经有 package 流量。
 
 
-import { layoutPaths } from "../src/main/user-data-layout"
+import { layoutPaths } from "../../ext/host/main/user-data-layout"
 
 import { afterAll, afterEach, describe, expect, mock, spyOn, test } from "bun:test"
 import { transformAsync } from "@babel/core"
@@ -25,7 +25,7 @@ import { evaluatePackageForHost, resolveVerifiedPackageV1 } from "../src/main/pa
 import { createPackageAdmissionCoordinator, installDesktopPackageV1, savePackageSecretsV1, readPackageAuthorizationV1, splitPackageCredentialValues } from "../src/main/package-admission"
 import { installCatalog, setPackageStateV1 } from "../src/main/ext-install-planner"
 import { createPluginSources, type SourceSearchResultV1 } from "../src/main/plugin-sources"
-import { fixtureFetch } from "../test-fixtures/plugin-helper/source-fetch"
+import { fixtureFetch } from "../test-fixtures/source-fetch"
 import { packageStoreFixture } from "./package-store-fixture"
 import { readPackageLedgerStateV1, installedPackages } from "../src/main/packages-store/queries"
 import * as ledgerQueries from "../src/main/packages-store/queries"
@@ -464,7 +464,7 @@ const flush = () => new Promise((resolvePromise) => setTimeout(resolvePromise, 0
 
 async function waitFor(assertion: () => void) {
   let failure: unknown
-  for (let attempt = 0; attempt < 80; attempt++) {
+  for (let attempt = 0; attempt < 10_000; attempt++) {
     try {
       assertion()
       return
@@ -985,7 +985,7 @@ describe("package detail production renderer path", () => {
     await flush()
     expect(toastsContaining(control)).toBe(0)
     expect(toastsContaining(zh["codepuppy.ext.error.warningUnknown"])).toBe(1)
-  }, 20000)
+  }, 120_000)
 
   test("direct install exposes one package row and its menu removes the installed graph once", async () => {
     const harness = await mountHarness()

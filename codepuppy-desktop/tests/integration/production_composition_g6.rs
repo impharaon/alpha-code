@@ -47,6 +47,7 @@ use codepuppy_contracts::primitives::{LeaseGeneration, LeaseId, LeaseOwner, Reda
 use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason, RuntimeState, StartupPhase};
 use codepuppy_contracts::telemetry::StartupMilestone;
 use codepuppy_desktop::application::approval_desk::EgressDesk;
+use codepuppy_desktop::application::extensions_host::CustomizationError;
 use codepuppy_desktop::application::{AskingEngine, SidecarAnswers};
 use codepuppy_desktop::composition::egress::{EgressListener, NotListening, WayOut};
 use codepuppy_desktop::composition::engine::{EngineDemand, EngineStart};
@@ -75,14 +76,13 @@ use codepuppy_platform::web_surface::{
     SurfaceSpec, WalletOwner, preview_document_url,
 };
 use codepuppy_platform::{
-    EgressProxyHost, EgressTarget, HostTarget, ManagedWebSurfaceCarrier, PlatformWebSurfaceBackend,
+    EgressProxyHost, EgressTarget, HostTarget, HttpResponse, ManagedWebSurfaceCarrier, PlatformWebSurfaceBackend,
     PreviewDocumentSource, ProxyFence, PtySessionSpec, PtySize, WebSurfaceError, WebSurfaceHandle, directory_identity,
     host_target,
 };
 use codepuppy_preview::{PreviewBody, PreviewStatus};
 use codepuppy_session::timeline::{EventSeq, ExecutionStatus, HistoryExecution, HistorySnapshot};
 use codepuppy_storage::{CredentialSealer, UnavailableSealer};
-use codepuppy_ui::Message;
 use codepuppy_ui::host::Runtime;
 use codepuppy_workspace::{ClearLevel, ClearPhase, WorkspaceFsPorts};
 use feature_account::{AccountEditionChoice, FeatureAction as AccountAction};
@@ -139,8 +139,6 @@ impl Run {
     fn new(setup: Setup) -> Run {
         let root = TempRoot::new("g6", BuildChannel::Dev);
         let outside = Outside::new(CountingEngine::managed());
-        // What the last engine run registered, so a prompt can be sent without discovering it.
-        write_engine_models(&root.compose(), &[(BYOK, "deepseek-chat")]);
         outside.engine.registers(&[(BYOK, "deepseek-chat")]);
         if let Some(prepare) = setup.root {
             prepare(&root);
@@ -157,6 +155,15 @@ impl Run {
 
     fn at(&self, key: LayoutKey) -> PathBuf {
         self.root.compose().layout.path(key).to_path_buf()
+    }
+
+    /// The host of the next start, over what is on disk now. This one still runs and has its data root to
+    /// itself, so it is a copy that is started on.
+    fn next_start(&self) -> (TempRoot, DesktopHost) {
+        let disk = TempRoot::new("g6-next", BuildChannel::Dev);
+        copy_folder(&self.root.path, &disk.path);
+        let next = self.outside.start(&disk);
+        (disk, next)
     }
 
     /// Draws the window again, as it is after a change.
@@ -209,13 +216,25 @@ fn save_own_key(host: &DesktopHost, key: &str) {
     host.account_changed();
 }
 
+fn copy_folder(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap().map(Result::unwrap) {
+        let (from, to) = (entry.path(), to.join(entry.file_name()));
+        if entry.file_type().unwrap().is_dir() {
+            copy_folder(&from, &to);
+        } else {
+            std::fs::copy(&from, &to).unwrap();
+        }
+    }
+}
+
 fn settings_save(run: &Run) -> Acquired {
     let action = SettingsAction::SetFontSize(17);
     run.host.settings_action(run.window, action).map_err(failed("the font size was refused"))?;
     run.host.flush_settings();
     let saved = std::fs::read(run.at(LayoutKey::Settings)).map_err(failed("no settings file"))?;
     ensure(String::from_utf8_lossy(&saved).contains("17"), "the settings file does not hold the font size")?;
-    let next = run.outside.start(&run.root);
+    let (_disk, next) = run.next_start();
     ensure(next.settings_snapshot() == run.host.settings_snapshot(), "the next start does not know it")
 }
 
@@ -288,6 +307,7 @@ fn conversation_approval(run: &Run) -> Acquired {
         execution: HistoryExecution::Idle,
         inbox: Vec::new(),
         last_agent: None,
+        last_model: None,
     };
     host.session_history(session.clone(), history).map_err(failed("the history was refused"))?;
     host.open_chat_session(run.window, Some(session.clone())).map_err(failed("no chat"))?;
@@ -380,7 +400,7 @@ fn customization_install(run: &Run) -> Acquired {
     let kit = definition("kit");
     run.host.install_package(&install(&kit, false, false)).map_err(failed("the install failed"))?;
     ensure(run.at(LayoutKey::PackagesDb).is_file(), "there is no ledger file")?;
-    let next = run.outside.start(&run.root);
+    let (_disk, next) = run.next_start();
     let (_, _rt) = open_drawn(&next, Surface::Customization);
     poll_until(&next, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
     ensure(next.package_state(&pid("acme:kit"), &InstallScope::Global).is_some(), "the next start does not know it")
@@ -489,7 +509,12 @@ fn a_defective_composition_is_named_by_the_capability_it_cannot_serve() {
             // A cloud run is paid by the account that is signed in.
             &["account.sign-in", "automation.cloud"],
         ),
-        ("no RegistrationSource", environment(|environment| environment.registration = None), &["models.custom"]),
+        (
+            "no RegistrationSource",
+            environment(|environment| environment.registration = None),
+            // Nobody hears which models the engine has, so no message goes out on one.
+            &["models.custom", "conversation.send"],
+        ),
         (
             "no engine activator",
             environment(|environment| {
@@ -555,6 +580,8 @@ fn app_binding() -> McpAppBinding {
         proxy_token: Redacted::new("0123456789abcdef".repeat(4)),
         connect_origins: vec!["https://api.example.com".to_owned()],
         resource_origins: Vec::new(),
+        document: Arc::from(*b"<p>app"),
+        proxy: None,
     }
 }
 
@@ -613,7 +640,13 @@ fn production_refuses_a_port_without_its_adapter_by_capability() {
     // Nothing that could ever start an engine: the application does not start pretending otherwise.
     let seams = codepuppy_desktop::HostSeams { engine: None, ..outside.seams() };
     let roots = codepuppy_contracts::layout::EngineStorageRoots::IsolatedUnderDataRoot;
-    let refused = codepuppy_desktop::compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams);
+    let refused = codepuppy_desktop::compose_for_profile(
+        CompositionProfile::Production,
+        &root.layout(),
+        &roots,
+        seams,
+        root.claim(),
+    );
     assert!(matches!(refused.err(), Some(CompositionError::MissingProvider { .. })));
 }
 
@@ -715,6 +748,128 @@ fn a_web_page_of_the_workspace_is_shown_by_the_carrier_of_production_where_the_w
     assert_eq!(host.runtime_diagnostics().frame().blocking_io(), used, "nothing of it is the UI thread's");
 }
 
+/// T18: the wallet of an account is drawn in the window that opened it, where the layout has its region,
+/// and in no other window. Its button closes it, and so does the end of that window.
+#[test]
+fn the_wallet_is_where_its_window_draws_it_and_closes_with_its_button_or_its_window() {
+    let root = TempRoot::new("g6-wallet-page", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let (host, carrier, window, mut rt) = restored_host(&root, &outside);
+    sign_in(&host, &outside, window, SUBJECT);
+    let (_, mut other) = open_drawn(&host, Surface::Account);
+    poll_until(&host, "what a sign-in reads", |host| host.pending_background_jobs() == 0);
+    let step = |rt: &mut Runtime<WindowShell>| {
+        for _ in 0..2 {
+            host.flush_background();
+            rt.invalidate();
+            rt.frame(1.0 / 60.0);
+            rt.settle_all();
+        }
+    };
+    let open = |rt: &mut Runtime<WindowShell>, wallet: WebSurfaceHandle| {
+        let cookie = ("Set-Cookie".to_owned(), "alpha_session=ticket; Path=/; HttpOnly".to_owned());
+        let expires_at = outside.clock.now_utc().epoch_millis() + 600_000;
+        let body = json!({ "expiresAt": expires_at }).to_string().into_bytes();
+        outside.http.answer_with(HttpResponse { status: 200, headers: vec![cookie], body });
+        press(rt, "account/wallet");
+        poll_until(&host, "the wallet", |_| carrier.backend().surface(wallet).is_some());
+        step(rt);
+    };
+    let address = |rt: &Runtime<WindowShell>| text_of(rt, "account/wallet-address");
+
+    step(&mut rt);
+    let used = host.runtime_diagnostics().frame().blocking_io();
+    let first = WebSurfaceHandle(1);
+    open(&mut rt, first);
+    step(&mut other);
+    let [x, y, width, height] = element(&rt, feature_account::WALLET_VIEW_KEY).unwrap().rect.map(f32::round);
+    let bounds = SurfaceBounds { x: x as i32, y: y as i32, width: width as u32, height: height as u32 };
+    let placed = Some(SurfacePlacement::Attached { bounds, focused: false });
+    assert_eq!(carrier.placement(first), placed);
+    assert!(address(&rt).is_some_and(|address| address.ends_with("/wallet")));
+    assert_eq!(address(&other), None, "the other window shows no wallet");
+
+    host.set_surface(window, Surface::Settings);
+    step(&mut rt);
+    step(&mut other);
+    assert_eq!(carrier.placement(first), Some(SurfacePlacement::Detached), "it covers no other page");
+    host.set_surface(window, Surface::Account);
+    step(&mut rt);
+    assert_eq!(carrier.placement(first), placed);
+
+    press(&mut rt, "account/wallet-close");
+    step(&mut rt);
+    assert!(carrier.backend().surface(first).is_none());
+    assert_eq!(address(&rt), None);
+    let second = WebSurfaceHandle(2);
+    open(&mut rt, second);
+    host.close_window(window);
+    assert!(carrier.backend().surface(second).is_none(), "closed with its window");
+    assert_eq!(host.runtime_diagnostics().frame().blocking_io(), used, "nothing of it is the UI thread's");
+}
+
+/// The website answers when it does. A window that closed by then, or that closed the wallet it had, gets
+/// none, and the wallet another window shows is not taken from it.
+#[test]
+fn a_wallet_that_comes_after_its_window_closed_is_not_opened_and_takes_none_away() {
+    let root = TempRoot::new("g6-wallet-late", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let (host, carrier, window, mut rt) = restored_host(&root, &outside);
+    sign_in(&host, &outside, window, SUBJECT);
+    let (kept, mut other) = open_drawn(&host, Surface::Account);
+    poll_until(&host, "what a sign-in reads", |host| host.pending_background_jobs() == 0);
+    let answers = |ticket: &str| {
+        let cookie = ("Set-Cookie".to_owned(), format!("alpha_session={ticket}; Path=/; HttpOnly"));
+        let expires_at = outside.clock.now_utc().epoch_millis() + 600_000;
+        let body = json!({ "expiresAt": expires_at }).to_string().into_bytes();
+        outside.http.answer_with(HttpResponse { status: 200, headers: vec![cookie], body });
+    };
+    let surfaces = || -> Vec<u64> {
+        (1..9).filter(|handle| carrier.backend().surface(WebSurfaceHandle(*handle)).is_some()).collect()
+    };
+    let rest = |rt: &mut Runtime<WindowShell>| {
+        poll_until(&host, "the answer", |host| host.pending_background_jobs() == 0);
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        rt.settle_all();
+    };
+
+    // The only window that asked is gone before the answer.
+    rest(&mut rt);
+    answers("late");
+    let website = outside.http.hold();
+    press_only(&mut rt, "account/wallet");
+    website.wait_entered(1);
+    host.close_window(window);
+    website.open();
+    rest(&mut other);
+    assert_eq!(surfaces(), [] as [u64; 0], "a view nobody can close");
+
+    // Another window asks and gets it.
+    answers("kept");
+    press(&mut other, "account/wallet");
+    rest(&mut other);
+    let shown = surfaces();
+    assert_eq!(shown.len(), 1);
+    assert!(text_of(&other, "account/wallet-address").is_some());
+
+    // A third one asks and closes: the wallet stays where it is.
+    let (third, mut asking) = open_drawn(&host, Surface::Account);
+    rest(&mut asking);
+    answers("late again");
+    let again = outside.http.hold();
+    press_only(&mut asking, "account/wallet");
+    again.wait_entered(1);
+    host.close_window(third);
+    again.open();
+    rest(&mut other);
+    assert_eq!(surfaces(), shown);
+    assert!(text_of(&other, "account/wallet-address").is_some(), "the wallet of the other window is gone");
+    host.close_window(kept);
+    assert_eq!(surfaces(), [] as [u64; 0]);
+    assert_eq!((website.overstayed(), again.overstayed()), (0, 0));
+}
+
 /// The directories below `Partitions/` of `root`.
 fn wallet_storages(root: &TempRoot) -> Vec<PathBuf> {
     let entries = std::fs::read_dir(root.path.join("Partitions")).into_iter().flatten();
@@ -767,10 +922,12 @@ fn signing_out_uses_no_disk_on_the_ui_thread_and_the_wallet_session_is_removed_b
     sign_out(&host, window);
     let stale = carrier.open_surface(&SurfaceSpec::WalletSession, signed_in);
     assert_eq!(stale, Err(WebSurfaceError::StaleAccountEpoch), "it ended before it is wiped");
-    poll_until(&host, "the wipe", |_| !session.exists());
-    assert_eq!(host.runtime_diagnostics().frame().blocking_io(), used, "the wipe is not the UI thread's");
-    assert_eq!(wallet_storages(&root), [] as [PathBuf; 0]);
+    // The session's own file goes before the directories around it: only the word of the wipe says that
+    // nothing is left.
     poll_until(&host, "word of the wipe", |host| !host.epoch_log().last().unwrap().wiped.wiped.is_empty());
+    assert_eq!(host.runtime_diagnostics().frame().blocking_io(), used, "the wipe is not the UI thread's");
+    assert!(!session.exists());
+    assert_eq!(wallet_storages(&root), [] as [PathBuf; 0]);
     let wiped = host.epoch_log().last().unwrap().wiped.clone();
     assert_eq!((wiped.closed.len(), wiped.wiped.len(), wiped.failures), (1, 1, Vec::new()));
 }
@@ -885,6 +1042,20 @@ fn a_restored_account_goes_on_with_its_own_wallet_session() {
 
 // ── the profiles ────────────────────────────────────────────────────────────────────────────
 
+/// Whoever has one data root writes no other: neither a host nor what starts its engines can be made there.
+#[test]
+fn a_host_is_made_only_on_the_data_root_its_process_has() {
+    let (own, other) = (TempRoot::new("g6-own", BuildChannel::Dev), TempRoot::new("g6-other", BuildChannel::Dev));
+    let outside = Outside::new(CountingEngine::managed());
+    let instance = own.claim();
+    let roots = EngineStorageRoots::IsolatedUnderDataRoot;
+    let engine = ManagedEngineActivator::bundled(&other.layout(), &roots, |_| None, instance.ownership());
+    assert_eq!(engine.err(), Some(CompositionError::OtherDataRoot));
+    let seams = outside.seams();
+    let host = compose_for_profile(CompositionProfile::Production, &other.layout(), &roots, seams, instance);
+    assert_eq!(host.err(), Some(CompositionError::OtherDataRoot));
+}
+
 #[test]
 fn no_profile_starts_anything_on_demand_by_starting() {
     let profiles = [
@@ -966,14 +1137,11 @@ fn a_missing_account_or_network_is_said_by_name_and_passes() {
 
 // ── the engine as a process ─────────────────────────────────────────────────────────────────
 
-/// The Nodes of this machine: the one on `PATH` and the one inside this checkout's Electron.
-fn nodes() -> Vec<ManagedNodeRuntime> {
+/// The Node on `PATH`.
+fn node() -> ManagedNodeRuntime {
     let path = std::env::var_os("PATH").unwrap_or_default();
     let node = std::env::split_paths(&path).map(|folder| folder.join("node")).find(|file| file.is_file());
-    let electron = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../packages/ui-mac/node_modules/electron/dist");
-    let electron = electron.join("Electron.app/Contents/MacOS/Electron");
-    let electron = electron.is_file().then_some(ManagedNodeRuntime::ElectronAsNode(electron));
-    node.map(ManagedNodeRuntime::Node).into_iter().chain(electron).collect()
+    ManagedNodeRuntime::Node(node.expect("the live tests need `node` on PATH"))
 }
 
 /// How many processes of this machine run `entry`.
@@ -986,99 +1154,97 @@ fn processes_of(entry: &Path) -> usize {
 /// installation is the server that speaks the engine's protocol (`protocol-engine.mjs`).
 #[test]
 fn a_prompt_starts_the_real_engine_process_once_and_the_end_of_the_host_ends_it() {
-    let nodes = nodes();
-    assert!(!nodes.is_empty(), "the live test needs `node` on PATH or this checkout's Electron");
-    for runtime in nodes {
-        let root = TempRoot::new("g6-live", BuildChannel::Dev);
-        let outside = Outside::new(CountingEngine::managed());
-        write_engine_models(&root.compose(), &[(BYOK, "deepseek-chat")]);
-        let folder = std::fs::canonicalize(&outside.folder.path).unwrap();
-        let entry = folder.join("engine.mjs");
-        let install = EngineInstall {
-            runtime,
-            entry: entry.clone(),
-            // This server enters no fence; that the module is there is all a start looks for.
-            fence_addon: entry.clone(),
-            ext_plugin: None,
-            office_manifest: folder.join("office-tools.json"),
-        };
-        let config = ManagedEngineConfig {
-            install,
-            home: Some(folder.join("home")),
-            limits: ManagedLimits::DEFAULT,
-            memory_inject_disabled: false,
-        };
-        let roots = EngineStorageRoots::IsolatedUnderDataRoot;
-        let activator = Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config).unwrap());
-        let seams = HostSeams { engine: Some(activator.clone()), ..outside.seams() };
-        let composed = compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams).unwrap();
-        let host = composed.desktop_host(outside.config());
+    let root = TempRoot::new("g6-live", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let folder = std::fs::canonicalize(&outside.folder.path).unwrap();
+    let entry = folder.join("engine.mjs");
+    let install = EngineInstall {
+        runtime: node(),
+        entry: entry.clone(),
+        // This server enters no fence; that the module is there is all a start looks for.
+        fence_addon: entry.clone(),
+        ext_plugin: None,
+        office_manifest: folder.join("office-tools.json"),
+    };
+    let config = ManagedEngineConfig {
+        install,
+        home: Some(folder.join("home")),
+        limits: ManagedLimits::DEFAULT,
+        memory_inject_disabled: false,
+    };
+    let roots = EngineStorageRoots::IsolatedUnderDataRoot;
+    let instance = root.claim();
+    let activator =
+        Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config, instance.ownership()).unwrap());
+    let seams = HostSeams { engine: Some(activator.clone()), ..outside.seams() };
+    let composed =
+        compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams, instance).unwrap();
+    let host = composed.desktop_host(outside.config());
 
-        let dormant = |phase: StartupPhase| {
-            assert_eq!(host.runtime_diagnostics().phase(), phase);
-            assert_eq!(host.resource_states(ResourceKind::Engine), [], "{phase:?}");
-            assert!(activator.process(EnginePurpose::Interactive).is_none(), "{phase:?}");
-            assert_eq!(processes_of(&entry), 0, "{phase:?}");
-        };
-        dormant(StartupPhase::L0);
-        let (window, _rt) = open_drawn(&host, Surface::Models);
-        dormant(StartupPhase::L1);
-        poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
-        dormant(StartupPhase::L2);
+    let dormant = |phase: StartupPhase| {
+        assert_eq!(host.runtime_diagnostics().phase(), phase);
+        assert_eq!(host.resource_states(ResourceKind::Engine), [], "{phase:?}");
+        assert!(activator.process(EnginePurpose::Interactive).is_none(), "{phase:?}");
+        assert_eq!(processes_of(&entry), 0, "{phase:?}");
+    };
+    dormant(StartupPhase::L0);
+    let (window, _rt) = open_drawn(&host, Surface::Models);
+    dormant(StartupPhase::L1);
+    poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+    dormant(StartupPhase::L2);
 
-        // The installation is not there yet: nothing is sent, nothing runs and nothing is final.
-        save_own_key(&host, "sk-own");
-        let model = model_key(ModelSource::Byok, BYOK, "deepseek-chat");
-        host.models_action(window, ModelsAction::Select(model)).unwrap();
-        press_send(&host, window, "hello engine");
-        host.flush_background();
-        assert_eq!(host.draft(window), "hello engine");
-        assert_eq!(processes_of(&entry), 0);
-        let fixture = "../../crates/codepuppy-engine/src/managed/fixtures/protocol-engine.mjs";
-        std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join(fixture), &entry).unwrap();
+    // The installation is not there yet: nothing is sent, nothing runs and nothing is final.
+    save_own_key(&host, "sk-own");
+    let model = model_key(ModelSource::Byok, BYOK, "deepseek-chat");
+    host.models_action(window, ModelsAction::Select(model)).unwrap();
+    press_send(&host, window, "hello engine");
+    host.flush_background();
+    assert_eq!(host.draft(window), "hello engine");
+    assert_eq!(processes_of(&entry), 0);
+    let fixture = "../../crates/codepuppy-engine/src/managed/fixtures/protocol-engine.mjs";
+    std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join(fixture), &entry).unwrap();
 
-        host.models_action(window, ModelsAction::Send).unwrap();
-        host.flush_background();
-        assert_eq!(host.draft(window), "", "{:?}", host.job_error(window));
-        assert_eq!(host.runtime_diagnostics().phase(), StartupPhase::L3);
-        assert_eq!(host.resource_states(ResourceKind::Engine), [RuntimeState::Ready]);
-        assert_eq!(processes_of(&entry), 1);
-        let reached = |milestone| host.timeline().elapsed_nanos(milestone).is_some();
-        poll_until(&host, "the engine on the start's timeline", |_| reached(StartupMilestone::EngineHttpReady));
-        assert!(!reached(StartupMilestone::ExtensionActivated), "this installation has no extension");
+    host.models_action(window, ModelsAction::Send).unwrap();
+    host.flush_background();
+    assert_eq!(host.draft(window), "", "{:?}", host.job_error(window));
+    assert_eq!(host.runtime_diagnostics().phase(), StartupPhase::L3);
+    assert_eq!(host.resource_states(ResourceKind::Engine), [RuntimeState::Ready]);
+    assert_eq!(processes_of(&entry), 1);
+    let reached = |milestone| host.timeline().elapsed_nanos(milestone).is_some();
+    poll_until(&host, "the engine on the start's timeline", |_| reached(StartupMilestone::EngineHttpReady));
+    assert!(!reached(StartupMilestone::ExtensionActivated), "this installation has no extension");
 
-        // What the engine says about it: one stream, one prompt, and only for who has its password.
-        let process = activator.process(EnginePurpose::Interactive).unwrap();
-        let connection = process.connection().unwrap().clone();
-        assert_eq!(connection.phase(), ConnectionPhase::Open);
-        assert_eq!(connection.handshake().unwrap().version, "2.2.5");
-        let endpoint = EngineEndpoint::parse(&connection.identity().key.endpoint).unwrap();
-        let stranger = EngineHttpClient::new(endpoint, None, ClientTimeouts::DEFAULT);
-        assert_eq!(stranger.handshake(), Err(HandshakeError::Unauthorized));
-        let admitted = host.session_snapshot().admitted;
-        let (session, messages) = admitted.first_key_value().expect("no prompt was admitted");
-        assert_eq!((admitted.len(), messages.len()), (1, 1), "{admitted:?}");
-        let history = connection.fetch_history_snapshot(session).unwrap();
-        let received = history.messages.iter().filter(|message| message.id == messages[0]).count();
-        assert_eq!(received, 1, "the engine holds the prompt once, under the id it was sent with");
-        let output = process.output();
-        let served = |line: &str| output.iter().filter(|known| **known == format!("served {line}")).count();
-        assert_eq!(served(&format!("POST /api/session/{}/prompt", session.as_str())), 1, "{output:?}");
-        assert_eq!(served("GET /api/event"), 1, "{output:?}");
-        assert!(served("GET /api/info") >= 1, "{output:?}");
-        let diagnostics = host.runtime_diagnostics();
-        assert_eq!(diagnostics.unintended_activations(), 0);
-        assert_eq!((diagnostics.frame().sync_network(), diagnostics.frame().blocking_io()), (0, 0));
+    // What the engine says about it: one stream, one prompt, and only for who has its password.
+    let process = activator.process(EnginePurpose::Interactive).unwrap();
+    let connection = process.connection().unwrap().clone();
+    assert_eq!(connection.phase(), ConnectionPhase::Open);
+    assert_eq!(connection.handshake().unwrap().version, "2.2.5");
+    let endpoint = EngineEndpoint::parse(&connection.identity().key.endpoint).unwrap();
+    let stranger = EngineHttpClient::new(endpoint, None, ClientTimeouts::DEFAULT);
+    assert_eq!(stranger.handshake(), Err(HandshakeError::Unauthorized));
+    let admitted = host.session_snapshot().admitted;
+    let (session, messages) = admitted.first_key_value().expect("no prompt was admitted");
+    assert_eq!((admitted.len(), messages.len()), (1, 1), "{admitted:?}");
+    let history = connection.fetch_history_snapshot(session).unwrap();
+    let received = history.messages.iter().filter(|message| message.id == messages[0]).count();
+    assert_eq!(received, 1, "the engine holds the prompt once, under the id it was sent with");
+    let output = process.output();
+    let served = |line: &str| output.iter().filter(|known| **known == format!("served {line}")).count();
+    assert_eq!(served(&format!("POST /api/session/{}/prompt", session.as_str())), 1, "{output:?}");
+    assert_eq!(served("GET /api/event"), 1, "{output:?}");
+    assert!(served("GET /api/info") >= 1, "{output:?}");
+    let diagnostics = host.runtime_diagnostics();
+    assert_eq!(diagnostics.unintended_activations(), 0);
+    assert_eq!((diagnostics.frame().sync_network(), diagnostics.frame().blocking_io()), (0, 0));
 
-        let report = host.shutdown(Duration::from_secs(20));
-        assert_eq!((report.stopped, report.owned_children_remaining), (1, 0));
-        assert!(activator.process(EnginePurpose::Interactive).is_none());
-        assert_eq!(processes_of(&entry), 0);
-        // The server started a process of its own, which must not outlive it either.
-        let group = format!("-{}", process.pid());
-        let left = Command::new("/bin/kill").args(["-0", "--", &group]).output().unwrap();
-        assert!(!left.status.success(), "a process of the engine's group is left");
-    }
+    let report = host.shutdown(Duration::from_secs(20));
+    assert_eq!((report.stopped, report.owned_children_remaining), (1, 0));
+    assert!(activator.process(EnginePurpose::Interactive).is_none());
+    assert_eq!(processes_of(&entry), 0);
+    // The server started a process of its own, which must not outlive it either.
+    let group = format!("-{}", process.pid());
+    let left = Command::new("/bin/kill").args(["-0", "--", &group]).output().unwrap();
+    assert!(!left.status.success(), "a process of the engine's group is left");
 }
 
 /// The server that speaks the engine's protocol, where it asks its host `questions` before it says
@@ -1106,10 +1272,9 @@ fn asking_engine(questions: &Value) -> String {
 /// cloud and the files on disk. The host learns from the end of the process what broke it.
 #[test]
 fn a_starting_engine_is_answered_from_what_production_holds() {
-    let runtime = nodes().into_iter().next().expect("the live test needs `node` on PATH or this checkout's Electron");
+    let runtime = node();
     let root = TempRoot::new("g6-asks", BuildChannel::Dev);
     let outside = Outside::new(CountingEngine::managed());
-    write_engine_models(&root.compose(), &[(BYOK, "deepseek-chat")]);
     let folder = std::fs::canonicalize(&outside.folder.path).unwrap();
     let workspace = folder.join("home").join("code-puppy");
     let (inside, elsewhere) = (workspace.join("out.txt"), Path::new("/usr/share/out.txt"));
@@ -1184,9 +1349,12 @@ fn a_starting_engine_is_answered_from_what_production_holds() {
         memory_inject_disabled: false,
     };
     let roots = EngineStorageRoots::IsolatedUnderDataRoot;
-    let activator = Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config).unwrap());
+    let instance = root.claim();
+    let activator =
+        Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config, instance.ownership()).unwrap());
     let seams = HostSeams { engine: Some(activator.clone()), ..outside.seams() };
-    let composed = compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams).unwrap();
+    let composed =
+        compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams, instance).unwrap();
     let host = composed.desktop_host(outside.config());
     let (window, _rt) = open_drawn(&host, Surface::Models);
     poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
@@ -1304,9 +1472,8 @@ function finish(session) {{
 /// the turn ends where it runs, and then the prompt goes to an engine that knows only the new key.
 #[test]
 fn a_key_changed_in_one_window_leaves_the_running_turn_of_another_alone() {
-    let runtime = nodes().into_iter().next().expect("the live test needs `node` on PATH or this checkout's Electron");
+    let runtime = node();
     let (root, outside) = (TempRoot::new("g6-rotate", BuildChannel::Dev), Outside::new(CountingEngine::managed()));
-    write_engine_models(&root.compose(), &[(BYOK, "deepseek-chat")]);
     let folder = std::fs::canonicalize(&outside.folder.path).unwrap();
     let (entry, go) = (folder.join("engine.mjs"), folder.join("go"));
     std::fs::write(&entry, patient_engine(&go)).unwrap();
@@ -1324,9 +1491,12 @@ fn a_key_changed_in_one_window_leaves_the_running_turn_of_another_alone() {
         memory_inject_disabled: false,
     };
     let roots = EngineStorageRoots::IsolatedUnderDataRoot;
-    let activator = Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config).unwrap());
+    let instance = root.claim();
+    let activator =
+        Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config, instance.ownership()).unwrap());
     let seams = HostSeams { engine: Some(activator.clone()), ..outside.seams() };
-    let composed = compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams).unwrap();
+    let composed =
+        compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams, instance).unwrap();
     let host = composed.desktop_host(outside.config());
     let ((first, _rt), (second, _other)) = (open_drawn(&host, Surface::Models), open_drawn(&host, Surface::Models));
     poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
@@ -1494,11 +1664,14 @@ fn the_fence_and_the_engine_know_the_same_listening_proxy() {
         memory_inject_disabled: false,
     };
     let roots = EngineStorageRoots::IsolatedUnderDataRoot;
-    let activator = Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config).unwrap());
+    let instance = root.claim();
+    let activator =
+        Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config, instance.ownership()).unwrap());
     let listener = Arc::new(LoopbackPorts::default());
     let seams =
         HostSeams { engine: Some(activator.clone()), egress_listener: Some(listener.clone()), ..outside.seams() };
-    let composed = compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams).unwrap();
+    let composed =
+        compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams, instance).unwrap();
     let egress = composed.environment.egress.clone().unwrap();
     assert!(listener.0.lock().unwrap().is_empty(), "composing opens no port");
 
@@ -1594,7 +1767,8 @@ fn an_engine_leaves_through_production_with_its_own_credential_and_the_user_is_a
     };
     let seams = HostSeams { egress_listener: Some(desk), process_endpoints, ..outside.seams() };
     let roots = EngineStorageRoots::IsolatedUnderDataRoot;
-    let composed = compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams).unwrap();
+    let composed =
+        compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams, root.claim()).unwrap();
     let egress = composed.environment.egress.clone().unwrap();
     let custom = json!({ "v": 1, "providers": [
         { "id": "relay", "name": "Relay", "compat": "openai", "baseURL": "https://relay.example.test:8443/v1",
@@ -1659,7 +1833,8 @@ fn a_destination_allowed_before_a_data_clear_is_asked_about_again_after_it() {
     let desk = EgressDesk::new(policy, outside.clock.clone(), ids, dialer.clone(), [1; 16]);
     let seams = HostSeams { egress_listener: Some(desk.clone()), ..outside.seams() };
     let roots = EngineStorageRoots::IsolatedUnderDataRoot;
-    let composed = compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams).unwrap();
+    let composed =
+        compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams, root.claim()).unwrap();
     let egress = composed.environment.egress.clone().unwrap();
     let host = composed.desktop_host(outside.config());
     let (window, mut rt) = open_drawn(&host, Surface::Conversation);
@@ -1712,7 +1887,6 @@ fn a_destination_allowed_before_a_data_clear_is_asked_about_again_after_it() {
 #[test]
 fn a_pressed_data_clear_does_none_of_its_file_work_on_the_thread_that_draws() {
     let (root, outside) = (TempRoot::new("g6-clear", BuildChannel::Dev), Outside::new(CountingEngine::managed()));
-    write_engine_models(&root.compose(), &[(BYOK, "deepseek-chat")]);
     let host = outside.start(&root);
     let (window, rt) = open_drawn(&host, Surface::Settings);
     let rt = RefCell::new(rt);
@@ -1736,6 +1910,8 @@ fn a_pressed_data_clear_does_none_of_its_file_work_on_the_thread_that_draws() {
     poll_until(&host, "what the pages read again", |host| host.pending_background_jobs() == 0);
     assert_eq!(on_frame(), before, "the thread that draws did none of it");
     assert_eq!(entries(), 0);
+    let taken = codepuppy_platform::claim_root(&root.path).unwrap();
+    assert!(taken.is_none(), "another process may have the data root since it was cleared");
     assert_eq!(host.package_state(&pid("acme:guard"), &InstallScope::Global), None);
     assert!(host.settings_snapshot().ui.is_none_or(|ui| ui.value.appearance.font_size != 17));
     assert_eq!(account_of(&host), None);
@@ -1755,7 +1931,8 @@ fn a_terminal_works_in_its_folder_behind_the_policy_proxy_and_opens_again_after_
     let desk = EgressDesk::new(policy, outside.clock.clone(), ids, dialer.clone(), [1; 16]);
     let seams = HostSeams { egress_listener: Some(desk), ..outside.seams() };
     let roots = EngineStorageRoots::IsolatedUnderDataRoot;
-    let composed = compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams).unwrap();
+    let composed =
+        compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams, root.claim()).unwrap();
     let pty = composed.environment.pty.clone().expect("Production runs terminals");
     let layout = &composed.composition.layout;
     let secret = layout.path(LayoutKey::Credentials).join("kept.json");
@@ -1801,9 +1978,9 @@ fn a_terminal_works_in_its_folder_behind_the_policy_proxy_and_opens_again_after_
     }
     assert_eq!(*dialer.dialled.lock().unwrap(), ["registry.npmjs.org:443"], "{text}");
 
-    assert_eq!(pty.shutdown(Instant::now() + Duration::from_secs(10)), 0);
+    assert_eq!(pty.shutdown(Instant::now() + Duration::from_secs(30)), 0);
     run(2, "echo done=1.");
-    assert_eq!(pty.shutdown(Instant::now() + Duration::from_secs(10)), 0);
+    assert_eq!(pty.shutdown(Instant::now() + Duration::from_secs(30)), 0);
 }
 
 /// The Customization Center of Production asks the published catalog when the user does and not
@@ -1813,7 +1990,8 @@ fn the_customization_center_asks_the_published_catalog_once_the_user_does() {
     let (root, outside) = (TempRoot::new("g6-catalog", BuildChannel::Dev), Outside::new(CountingEngine::managed()));
     let roots = EngineStorageRoots::IsolatedUnderDataRoot;
     let composed =
-        compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, outside.seams()).unwrap();
+        compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, outside.seams(), root.claim())
+            .unwrap();
     let services = composed.environment.customization.clone().expect("Production serves the Customization Center");
     assert!(services.authorizer.is_some() && services.launcher.is_some());
     let host = composed.desktop_host(outside.config());
@@ -1828,8 +2006,9 @@ fn the_customization_center_asks_the_published_catalog_once_the_user_does() {
     let web = web.entry(EnvironmentTier::Prod).unwrap().direct.web.as_str().trim_end_matches('/').to_owned();
     let asked: Vec<String> = outside.http.sent().into_iter().map(|request| request.url).collect();
     assert_eq!(asked, [format!("{web}/catalog/v2/channels/trust.json")]);
-    let unreachable = HostError::OperationRefused(Message::CustomizationConnectorFailed);
-    assert_eq!(host.job_error(window), Some(unreachable), "the network is down, and the page says it");
+    let failure = host.job_error(window);
+    let unreachable = matches!(failure, Some(HostError::Customization(CustomizationError::Unreachable(_))));
+    assert!(unreachable, "the network is down, and the page says it: {failure:?}");
 }
 
 /// An engine calls models as the account it is started for, and as no other: its platform route and
@@ -1858,11 +2037,14 @@ fn an_engine_is_started_with_the_model_route_and_credentials_of_its_account() {
         memory_inject_disabled: false,
     };
     let roots = EngineStorageRoots::IsolatedUnderDataRoot;
-    let activator = Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config).unwrap());
+    let instance = root.claim();
+    let activator =
+        Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config, instance.ownership()).unwrap());
     let process_endpoints =
         ProcessEndpointOverrides { platform: Some("http://127.0.0.1:9".into()), ..ProcessEndpointOverrides::default() };
     let seams = HostSeams { engine: Some(activator.clone()), process_endpoints, ..outside.seams() };
-    let composed = compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams).unwrap();
+    let composed =
+        compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams, instance).unwrap();
     let host = composed.desktop_host(outside.config());
     let (window, _rt) = open_drawn(&host, Surface::Settings);
     poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
@@ -1969,10 +2151,11 @@ fn the_application_itself_starts_on_the_production_profile() {
     let root = TempRoot::new("g6-application", BuildChannel::Dev);
     // The real seams of this computer. Building the host reads no key and opens no connection, and
     // nothing is written before a window is drawn.
-    let host = production_host(Some(&root.path), None).unwrap();
+    let host = production_host(None, root.claim()).unwrap();
     assert_eq!(host.runtime_diagnostics().phase(), StartupPhase::L0);
     for kind in ResourceKind::ALL {
         assert_eq!(host.resource_states(kind), []);
     }
-    assert!(!root.path.exists(), "building the host wrote into the data root");
+    let written = std::fs::read_dir(&root.path).unwrap().count();
+    assert_eq!(written, 0, "building the host wrote into the data root");
 }

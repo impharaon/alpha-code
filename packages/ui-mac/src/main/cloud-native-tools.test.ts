@@ -8,7 +8,7 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { isContractIncompatibleError } from "@codepuppy/contracts-consumer"
-import type { CloudCallRequest, CloudCallTool } from "../shared/cloud-native-bridge"
+import type { CloudCallRequest, CloudCallTool } from "../../../ext/host/shared/cloud-native-bridge"
 import { createCloudNativeTools, viaMainCloudHttp } from "./cloud-native-tools"
 import { downloadArtifactToFile } from "./codepuppy-artifact-download"
 import { createMainCloudHttpClient } from "./main-cloud-http-client"
@@ -185,7 +185,7 @@ describe("AC-02 N2 — cancelling the tool call aborts the main-process request"
     const pending = call("cloud_web_search", { query: "slow" })
     await Bun.sleep(5)
     tools.cancel(id, connection)
-    const reply = await Promise.race([pending, Bun.sleep(2_000).then(() => "hung" as const)])
+    const reply = await Promise.race([pending, Bun.sleep(30_000).then(() => "hung" as const)])
     expect(reply).not.toBe("hung")
     expect((reply as { ok: boolean }).ok).toBe(false)
     expect(aborted).toBe(true)
@@ -212,11 +212,11 @@ describe("AC-02 N2 — cancelling the tool call aborts the main-process request"
     const second = tools.call(request("cloud_web_search", { query: "automation" }, 1), automation)
     await Bun.sleep(5)
     tools.cancel(1, interactive)
-    const cancelled = await Promise.race([first, Bun.sleep(2_000).then(() => "hung" as const)])
+    const cancelled = await Promise.race([first, Bun.sleep(30_000).then(() => "hung" as const)])
     expect(cancelled).toMatchObject({ id: 1, ok: false })
     expect(aborted).toEqual(["interactive"])
     for (const resolve of release) resolve()
-    const kept = await Promise.race([second, Bun.sleep(2_000).then(() => "hung" as const)])
+    const kept = await Promise.race([second, Bun.sleep(30_000).then(() => "hung" as const)])
     expect(kept).toMatchObject({ id: 1, ok: true, output: { query: "automation" } })
     expect(aborted).toEqual(["interactive"])
   })

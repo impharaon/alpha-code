@@ -1,10 +1,10 @@
 import type { InstallRecordV2 } from "../../shared/installed-package-view"
 import { packageScope } from "./packages"
-import { packageInstallChannel, readInstallMetadata } from "../../shared/package-install-metadata"
+import { packageInstallChannel, readInstallMetadata } from "../../../../ext/host/shared/package-install-metadata"
 import { pluginInstructionDefinition, decodePluginPackageV2, type PluginPackageV2 } from "@codepuppy/kernel"
 import { dirname, join } from "node:path"
-import { layoutPaths } from "../user-data-layout"
-import { desktopUserDataPath } from "../user-data-path"
+import { layoutPaths } from "../../../../ext/host/main/user-data-layout"
+import { desktopUserDataPath } from "../../../../ext/host/main/user-data-path"
 import { packagesStore, packagesStoreForRead, packagesStoreDegradedReason } from "./service"
 import { PackagesStoreError, type PackagesStore, type Reader } from "./index"
 
@@ -133,13 +133,13 @@ export function readLedgerV2(root: string, _options?: { sideEffectFree?: boolean
 }
 export function findRecordV2(root: string, kind: string, name: string) { return readLedgerV2(root).records.find(record => record.kind === kind && record.name === name) ?? null }
 
-import { environmentFromMutableRoot } from "../codepuppy-environment"
+import { environmentFromMutableRoot } from "../../../../ext/host/main/codepuppy-environment"
 import { packageKey, packageComponentId } from "./names"
 import type { PackageGraphV1 } from "../../shared/installed-package-view"
 import type { InstalledPackageCapabilitiesV1 } from "../../shared/catalog-package-view"
 import { sourceOf } from "../package-source"
-import { diagnosticNotRunning, type PackageDeclarationV1 } from "../../shared/plugin-install"
-import { pluginMcpConfig } from "../../shared/plugin-mcp-config"
+import { diagnosticNotRunning, type PackageDeclarationV1 } from "../../../../ext/host/shared/plugin-install"
+import { pluginMcpConfig } from "../../../../ext/host/shared/plugin-mcp-config"
 
 export function projectScopeIdentity(projectDir: string) {
   try { const scope = packageScope({ project: projectDir }); return { ok: true as const, scope: { kind: "project" as const, projectPath: scope.projectPath!, projectPathHash: scope.scopeKey } } }

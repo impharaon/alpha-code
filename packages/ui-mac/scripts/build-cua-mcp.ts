@@ -11,7 +11,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 
-import { classifyComputerUseTools, cuaDriverEnvironment, cuaDriverExecutable, type RawCuaTool } from "../src/shared/computer-use-service"
+import { classifyComputerUseTools, cuaDriverEnvironment, cuaDriverExecutable, type RawCuaTool } from "../../ext/host/shared/computer-use-service"
 import { cuaDriverBuildDir } from "./build-cua-runtime"
 
 export const CUA_MCP_DIST = path.join(import.meta.dir, "..", "dist-cua-mcp")

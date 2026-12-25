@@ -17,7 +17,7 @@ import {
   secretFilePath,
   secretFileRef,
   syncSecretFiles,
-} from "./codepuppy-secret-files"
+} from "../../../ext/host/main/codepuppy-secret-files"
 
 let tmp = ""
 

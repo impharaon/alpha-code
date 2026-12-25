@@ -8,7 +8,7 @@ import { join } from "node:path"
 test("Electron resolves self-root modules and erasable TS but rejects import escape before evaluation", async () => {
   const root = mkdtempSync(join(tmpdir(), "runtime-resolve-node-"))
   try {
-    const built = await Bun.build({ entrypoints: [join(import.meta.dir, "host-code-resolve-guard.ts"), join(import.meta.dir, "../../../plugin/src/host.ts")], outdir: root, naming: "[name].js", target: "node", format: "esm" })
+    const built = await Bun.build({ entrypoints: [join(import.meta.dir, "../../../ext/host/main/host-code-resolve-guard.ts"), join(import.meta.dir, "../../../plugin/src/host.ts")], outdir: root, naming: "[name].js", target: "node", format: "esm" })
     expect(built.success).toBe(true)
     writeFileSync(join(root, "package.json"), '{"type":"module"}')
     const driver = join(root, "driver.mjs")

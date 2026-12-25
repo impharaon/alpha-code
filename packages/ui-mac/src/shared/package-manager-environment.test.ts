@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { createPackageManagerEnvironmentRequester, parsePackageManagerEnvironmentRequest, refreshPackageManagerEnvironment, installPackageManagerEnvironment, packageManagerEnvironment, parsePackageManagerEnvironment, projectPackageManagerEnvironment } from "./package-manager-environment"
+import { createPackageManagerEnvironmentRequester, parsePackageManagerEnvironmentRequest, refreshPackageManagerEnvironment, installPackageManagerEnvironment, packageManagerEnvironment, parsePackageManagerEnvironment, projectPackageManagerEnvironment } from "../../../ext/host/shared/package-manager-environment"
 
 test("package manager spawn environment only replaces the host's projected keys", () => {
   const input = { npm_config_cache: "/app/cache/npm", GOCACHE: "/app/cache/go" }

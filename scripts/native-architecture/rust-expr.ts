@@ -9,7 +9,8 @@ export type Expr = { offset: number } & (
   | { kind: "method"; receiver: Expr; name: string; args: Expr[] }
   | { kind: "field"; receiver: Expr; name: string }
   | { kind: "struct"; segments: string[]; fields: Array<{ name: string; value: Expr }>; base?: Expr }
-  | { kind: "closure"; params: Pattern[]; body: Expr }
+  /** `types` are the token ranges of the written parameter types. */
+  | { kind: "closure"; params: Pattern[]; body: Expr; types?: Array<[number, number] | undefined> }
   | { kind: "block"; statements: Statement[]; tail?: Expr }
   | { kind: "match"; scrutinee: Expr; arms: Array<{ pattern: Pattern; guard?: Expr; body: Expr }> }
   | { kind: "if"; condition: Expr; then: Expr; otherwise?: Expr }
@@ -24,8 +25,9 @@ export type Expr = { offset: number } & (
   | { kind: "assign"; target: Expr; value: Expr }
   | { kind: "array"; items: Expr[] }
   | { kind: "text"; value: string }
-  /** `operators` stand between the parts, as written: precedence is not read. */
-  | { kind: "opaque"; parts: Expr[]; text: string; operators?: string[] }
+  /** `operators` stand between the parts, as written: precedence is not read. `inside` is the token range between the
+   *  brackets of a macro, `digits` a number as written. */
+  | { kind: "opaque"; parts: Expr[]; text: string; operators?: string[]; inside?: [number, number]; digits?: string }
 )
 export type Pattern =
   | { kind: "bind"; name: string; inner?: Pattern }
@@ -37,7 +39,8 @@ export type Pattern =
   | { kind: "or"; items: Pattern[] }
   | { kind: "any" }
 export type Statement =
-  | { kind: "let"; pattern: Pattern; value?: Expr; otherwise?: Expr }
+  /** `type` is the token range of the written type. */
+  | { kind: "let"; pattern: Pattern; value?: Expr; otherwise?: Expr; type?: [number, number] }
   | { kind: "use"; bindings: UseBinding[] }
   | { kind: "expr"; value: Expr }
 
@@ -118,15 +121,16 @@ export class RustReader {
       this.idx += 1
     } while (depth > 0)
   }
-  /** Skips a type, stopping where an expression or pattern goes on. */
-  private type() {
+  /** Skips a type, stopping where an expression or pattern goes on, and says which tokens it took. */
+  private type(): [number, number] {
+    const from = this.idx
     for (;;) {
       if (this.is("&") || this.is("*") || this.is("!") || this.is("+") || this.is("::")) this.idx += 1
       else if (this.is("(") || this.is("[")) this.idx = this.closeOf(this.idx) + 1
       else if (this.is("<")) this.generics()
       else if (this.pair("-", ">")) this.idx += 2
       else if (this.word() && !this.word("else")) this.idx += 1
-      else return
+      else return [from, this.idx]
     }
   }
 
@@ -241,11 +245,11 @@ export class RustReader {
       if (this.word("let")) {
         this.idx += 1
         const pattern = this.pattern()
-        if (this.eat(":")) this.type()
+        const type = this.eat(":") ? this.type() : undefined
         const value = this.eat("=") ? this.expr() : undefined
         const otherwise = value && this.word("else") ? (this.idx += 1, this.block()) : undefined
         this.expect(";")
-        statements.push({ kind: "let", pattern, value, otherwise })
+        statements.push({ kind: "let", pattern, value, otherwise, type })
         continue
       }
       if (this.word("use")) {
@@ -355,6 +359,16 @@ export class RustReader {
     }
     return items
   }
+  /** Values up to the end, `name = value` read as the value: what `format!` and `vec!` take. */
+  list(): Expr[] {
+    const items: Expr[] = []
+    while (!this.done()) {
+      const value = this.expr()
+      items.push(value.kind === "assign" ? value.value : value)
+      if (!this.done() && !this.eat(",") && !this.eat(";")) this.fail("unread argument")
+    }
+    return items
+  }
   private postfix(first: Expr, noStruct: boolean): Expr {
     let value = first
     for (;;) {
@@ -387,18 +401,19 @@ export class RustReader {
 
   private closure(offset: number): Expr {
     const params: Pattern[] = []
+    const types: Array<[number, number] | undefined> = []
     this.expect("|")
     while (!this.eat("|")) {
       params.push(this.onePattern())
-      if (this.eat(":")) this.type()
+      types.push(this.eat(":") ? this.type() : undefined)
       if (!this.is("|")) this.expect(",")
     }
     if (this.pair("-", ">")) {
       this.idx += 2
       this.type()
-      return { kind: "closure", offset, params, body: this.block() }
+      return { kind: "closure", offset, params, types, body: this.block() }
     }
-    return { kind: "closure", offset, params, body: this.expr() }
+    return { kind: "closure", offset, params, types, body: this.expr() }
   }
 
   private primary(noStruct: boolean): Expr {
@@ -412,6 +427,7 @@ export class RustReader {
     if (tok.kind === "punct") {
       if (/^\d/.test(tok.value)) {
         // A number literal: digits, then a suffix or hex digits the lexer read as a name.
+        const from = this.idx
         while (this.peek() && /^\d/.test(this.peek()!.value)) this.idx += 1
         const last = this.tokens[this.idx - 1]!
         if (this.word() && this.peek()!.offset === last.offset! + 1 && !this.word("as")) this.idx += 1
@@ -419,7 +435,7 @@ export class RustReader {
           this.idx += 1
           while (this.peek() && /^\d/.test(this.peek()!.value)) this.idx += 1
         }
-        return { kind: "opaque", offset, parts: [], text: "number" }
+        return { kind: "opaque", offset, parts: [], text: "number", digits: this.tokens.slice(from, this.idx).map(tok => tok.value).join("") }
       }
       if (this.eat("(")) {
         const items: Expr[] = []
@@ -517,8 +533,9 @@ export class RustReader {
         // A guard is not weighed: the answer then stays open.
         return guarded ? { kind: "opaque", offset, parts: [value], text: "matches!" } : { kind: "test", offset, pattern, value }
       }
+      const inside: [number, number] = [this.idx + 2, close]
       this.idx = close + 1
-      return { kind: "opaque", offset, parts: [], text: segments.join("::") + "!" }
+      return { kind: "opaque", offset, parts: [], text: segments.join("::") + "!", inside }
     }
     if (this.is("{") && !noStruct && /^(?:Self|[A-Z])/.test(segments.at(-1)!)) {
       this.idx += 1
@@ -591,4 +608,10 @@ export function readParams(tokens: RustToken[], open: number, close: number): st
   }
   take(start, close)
   return names
+}
+
+/** The values between the brackets of a macro, when it takes them as a function would. */
+export function readArguments(tokens: RustToken[], [from, to]: [number, number]): Expr[] {
+  const reader = new RustReader(tokens, from, to)
+  return reader.list()
 }

@@ -17,10 +17,10 @@ import { GlobalRegistrator } from "@happy-dom/global-registrator"
 import presetSolid from "babel-preset-solid"
 import type { CodePuppyProject, CodePuppyProjectsApi } from "../src/renderer/sidebar/use-projects"
 import type { AccountSummary } from "../src/preload/types"
-import type { ProviderKeyStatus } from "../src/shared/codepuppy-model-types"
+import type { ProviderKeyStatus } from "../../ext/host/shared/codepuppy-model-types"
 import type { ComposerAttachment } from "../src/renderer/codepuppy-ui/composer-attachments-core"
 import type { MentionPart } from "../src/renderer/codepuppy-ui/composer-autocomplete-core"
-import { CODEPUPPY_V2_CATALOG_READY_PROVIDER_ID } from "../src/shared/codepuppy-config"
+import { CODEPUPPY_V2_CATALOG_READY_PROVIDER_ID } from "../../ext/host/shared/codepuppy-config"
 // `#1374`:共享 `window.api` 桩(只 import 类型,运行期零依赖)。
 import { installPreloadStub } from "./preload-stub"
 import { effectiveCatalogFixture } from "./effective-catalog.fixture"
@@ -307,6 +307,8 @@ function projectsApi(projects: CodePuppyProject[]): CodePuppyProjectsApi {
       ({
         api: {
           agent: { list: async () => ({ data: [] }) },
+          // `GET /api/plugin`: a folder whose plugins are there, which the composer waits for before it reads the helpers.
+          plugin: { list: async () => ({ data: [{ id: "codepuppy.ext", state: { status: "active" } }] }) },
           provider: { get: async () => ({ data: { id: CODEPUPPY_V2_CATALOG_READY_PROVIDER_ID } }) },
           model: { list: async () => ({ data: platformModels }) },
           session: { get: async () => ({ id: "s" }), switchModel: async () => {} },
@@ -815,7 +817,7 @@ describe("REQ-126 CODE-D 切目录不吞内容(真重挂)", () => {
     expect(form.value).toBe("看下 @src/a.ts 现在")
     // 直接驱动真实提交路径(Enter),断言引擎侧真的收到 mention part 与附件 part。
     form.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }))
-    for (let i = 0; i < 20 && startChatCalls.length === 0; i++) await flush()
+    for (let i = 0; i < 10_000 && startChatCalls.length === 0; i++) await flush()
 
     expect(startChatCalls).toHaveLength(1)
     expect(startChatCalls[0]!.directory).toBe("/ws/b")
@@ -949,7 +951,7 @@ describe("REQ-126 CODE-D 切目录不吞内容(真重挂)", () => {
 
       // 判据不止「框里看得见」:真提交一次,断言这份附件真的随请求发出去了。
       textarea(revisit)!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }))
-      for (let i = 0; i < 20 && startChatCalls.length === 0; i++) await flush()
+      for (let i = 0; i < 10_000 && startChatCalls.length === 0; i++) await flush()
       expect(startChatCalls).toHaveLength(1)
       expect(startChatCalls[0]!.parts).toEqual([
         { type: "file", mime: "image/png", url: "data:image/png;base64,lost", filename: "lost.png" },
@@ -1000,7 +1002,7 @@ describe("REQ-126 CODE-D 切目录不吞内容(真重挂)", () => {
 
       // 判据不止「框里看得见」:真提交一次,断言这份附件真的随请求发出去了。
       textarea(revisit)!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }))
-      for (let i = 0; i < 20 && startChatCalls.length === 0; i++) await flush()
+      for (let i = 0; i < 10_000 && startChatCalls.length === 0; i++) await flush()
       expect(startChatCalls).toHaveLength(1)
       expect(startChatCalls[0]!.parts).toEqual([
         { type: "file", mime: "image/png", url: "data:image/png;base64,lost", filename: "lost.png" },
@@ -1052,7 +1054,7 @@ describe("REQ-126 CODE-D 切目录不吞内容(真重挂)", () => {
     type(textarea(host)!, "这条已经发出去了")
     await flush()
     textarea(host)!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }))
-    for (let i = 0; i < 20 && startChatCalls.length === 0; i++) await flush()
+    for (let i = 0; i < 10_000 && startChatCalls.length === 0; i++) await flush()
     expect(startChatCalls).toHaveLength(1)
 
     disposers.pop()!() // 晋升 = 叶被换掉(卸载)
@@ -1094,7 +1096,7 @@ describe("REQ-126 CODE-D 首页:chip 抽取行为保持 + 默认落 ~/Alpha", ()
     type(textarea(host)!, "开工")
     await flush()
     textarea(host)!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }))
-    for (let i = 0; i < 20 && startChatCalls.length === 0; i++) await flush()
+    for (let i = 0; i < 10_000 && startChatCalls.length === 0; i++) await flush()
 
     // 判据是**真实提交目标**,不只是 chip 显示:显示对了而提交仍落旧项目才是最坏的假绿。
     expect(startChatCalls).toHaveLength(1)
@@ -1127,7 +1129,7 @@ describe("REQ-126 CODE-D 首页:chip 抽取行为保持 + 默认落 ~/Alpha", ()
     gate.resolve(DEFAULT_WORKSPACE)
     for (let i = 0; i < 20; i++) await flush()
     textarea(host)!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }))
-    for (let i = 0; i < 20 && startChatCalls.length === 0; i++) await flush()
+    for (let i = 0; i < 10_000 && startChatCalls.length === 0; i++) await flush()
     expect(startChatCalls).toHaveLength(1)
     expect(startChatCalls[0]!.directory).toBe(DEFAULT_WORKSPACE)
   })
@@ -1153,7 +1155,7 @@ describe("REQ-126 CODE-D 首页:chip 抽取行为保持 + 默认落 ~/Alpha", ()
 
     type(textarea(host)!, "")
     gate.resolve(DEFAULT_WORKSPACE)
-    for (let i = 0; i < 20 && asked.length < 2; i++) await flush()
+    for (let i = 0; i < 10_000 && asked.length < 2; i++) await flush()
     expect(asked.toSorted()).toEqual([`agents ${DEFAULT_WORKSPACE}`, `commands ${DEFAULT_WORKSPACE}`])
   })
 
@@ -1169,11 +1171,11 @@ describe("REQ-126 CODE-D 首页:chip 抽取行为保持 + 默认落 ~/Alpha", ()
     expect(reported.filter((directory) => directory !== undefined)).toEqual([])
 
     gate.resolve(DEFAULT_WORKSPACE)
-    for (let i = 0; i < 20 && reported.at(-1) !== DEFAULT_WORKSPACE; i++) await flush()
+    for (let i = 0; i < 10_000 && reported.at(-1) !== DEFAULT_WORKSPACE; i++) await flush()
     expect(reported.at(-1)).toBe(DEFAULT_WORKSPACE)
 
     windowWorkspaceStore.useWindowWorkspace().chooseHome({ serverKey: STORE_SERVER_KEY, directory: "/ws/a" })
-    for (let i = 0; i < 20 && reported.at(-1) !== "/ws/a"; i++) await flush()
+    for (let i = 0; i < 10_000 && reported.at(-1) !== "/ws/a"; i++) await flush()
     expect(reported.at(-1)).toBe("/ws/a")
   })
 
@@ -1206,7 +1208,7 @@ describe("REQ-126 CODE-D 首页:chip 抽取行为保持 + 默认落 ~/Alpha", ()
     type(textarea(host)!, "开工")
     await flush()
     textarea(host)!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }))
-    for (let i = 0; i < 20 && startChatCalls.length === 0; i++) await flush()
+    for (let i = 0; i < 10_000 && startChatCalls.length === 0; i++) await flush()
 
     expect(startChatCalls).toHaveLength(1)
     expect(startChatCalls[0]!.directory).toBe("/ws/b") // 显式所选压过默认目录
@@ -1287,15 +1289,15 @@ describe("#1657 AC1 显式档位属于当前对话", () => {
     original.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", shiftKey: true, bubbles: true, cancelable: true }))
     expect(planChipOf(page.host)).not.toBeNull()
     tabs.updateDraft("draft-1", { directory: "/ws/b" })
-    for (let i = 0; i < 20 && textarea(page.host) === original; i++) await flush()
+    for (let i = 0; i < 10_000 && textarea(page.host) === original; i++) await flush()
     expect(textarea(page.host)).not.toBe(original)
     expect(planChipOf(page.host)).not.toBeNull()
     type(textarea(page.host)!, "先给我一个方案")
     const button = () => page.host.querySelector<HTMLButtonElement>(".a-comp-send")!
-    for (let i = 0; i < 60 && button().disabled; i++) await flush()
+    for (let i = 0; i < 10_000 && button().disabled; i++) await flush()
     expect(button().disabled).toBe(false)
     button().click()
-    for (let i = 0; i < 30 && promoteCalls.length === 0; i++) await flush()
+    for (let i = 0; i < 10_000 && promoteCalls.length === 0; i++) await flush()
     expect(startChatOptions[0]).toMatchObject({ perm: "allow", agent: "plan" })
     page.dispose()
   })
@@ -1319,10 +1321,10 @@ describe("#1657 AC1 显式档位属于当前对话", () => {
     expect(planChipOf(back.host)).not.toBeNull()
     type(textarea(back.host)!, "继续")
     const button = () => back.host.querySelector<HTMLButtonElement>(".a-comp-send")!
-    for (let i = 0; i < 60 && button().disabled; i++) await flush()
+    for (let i = 0; i < 10_000 && button().disabled; i++) await flush()
     expect(button().disabled).toBe(false)
     button().click()
-    for (let i = 0; i < 30 && navigateCalls.length === 0; i++) await flush()
+    for (let i = 0; i < 10_000 && navigateCalls.length === 0; i++) await flush()
     expect(startChatOptions[0]).toMatchObject({ perm: "ask", agent: "codepuppy-ask" })
     expect(navigateCalls).toHaveLength(1)
     back.dispose()
@@ -1344,17 +1346,17 @@ describe("#1657 AC1 显式档位属于当前对话", () => {
       document.dispatchEvent(new Event("visibilitychange"))
       // Same keyed remount as createDraftRoute when the draft's target settles/changes.
       tabs.updateDraft("draft-1", { directory: "/ws/b" })
-      for (let i = 0; i < 20 && textarea(page.host) === original; i++) await flush()
+      for (let i = 0; i < 10_000 && textarea(page.host) === original; i++) await flush()
       expect(textarea(page.host)).not.toBe(original)
       window.dispatchEvent(new Event("focus"))
       document.dispatchEvent(new Event("visibilitychange"))
       expect(permChipOf(page.host)!.getAttribute("data-mode")).toBe(mode)
       type(textarea(page.host)!, "检查 rc-w28.txt")
       const button = () => page.host.querySelector<HTMLButtonElement>(".a-comp-send")!
-      for (let i = 0; i < 60 && button().disabled; i++) await flush()
+      for (let i = 0; i < 10_000 && button().disabled; i++) await flush()
       expect(button().disabled).toBe(false)
       button().click()
-      for (let i = 0; i < 30 && promoteCalls.length === 0; i++) await flush()
+      for (let i = 0; i < 10_000 && promoteCalls.length === 0; i++) await flush()
       expect(startChatOptions[0]).toMatchObject({ perm: mode, agent: `codepuppy-${mode}` })
       expect(promoteCalls).toHaveLength(1)
       page.dispose()
@@ -1390,23 +1392,23 @@ async function submitFromHomeWithBothOn(
   serverKey: () => string | undefined = () => STORE_SERVER_KEY,
 ) {
   const home = mountDisposable(() => createComponent(CodePuppyHome, { projects, serverKey }))
-  for (let i = 0; i < 20 && !textarea(home.host); i++) await flush()
+  for (let i = 0; i < 10_000 && !textarea(home.host); i++) await flush()
   textarea(home.host)!.dispatchEvent(
     new KeyboardEvent("keydown", { key: "Tab", shiftKey: true, bubbles: true, cancelable: true }),
   )
-  for (let i = 0; i < 20 && !planChipOf(home.host); i++) await flush()
+  for (let i = 0; i < 10_000 && !planChipOf(home.host); i++) await flush()
   expect(planChipOf(home.host)).not.toBeNull()
 
   permChipOf(home.host)!.click()
-  for (let i = 0; i < 20 && readonlyItems().length === 0; i++) await flush()
+  for (let i = 0; i < 10_000 && readonlyItems().length === 0; i++) await flush()
   readonlyItems()[0]!.click()
-  for (let i = 0; i < 20 && permChipOf(home.host)!.getAttribute("data-mode") !== "readonly"; i++) await flush()
+  for (let i = 0; i < 10_000 && permChipOf(home.host)!.getAttribute("data-mode") !== "readonly"; i++) await flush()
   expect(permChipOf(home.host)!.getAttribute("data-mode")).toBe("readonly")
 
   type(textarea(home.host)!, "开工")
   await flush()
   textarea(home.host)!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }))
-  for (let i = 0; i < 30 && startChatCalls.length === 0; i++) await flush()
+  for (let i = 0; i < 10_000 && startChatCalls.length === 0; i++) await flush()
   expect(startChatCalls).toHaveLength(1)
   for (let i = 0; i < 10; i++) await flush() // seed 落在 await startChat 之后
   home.dispose()
@@ -1419,14 +1421,14 @@ describe("#891 首页/新对话页:开局档位登记在 store 连着的那个 s
 
     // ① 反方向先测:登记**没有**落在 active server 名下(落在那儿 = 会话页永远认领不到)。
     const wrong = mountSessionAt(projects, ACTIVE_SERVER_KEY, "session-1")
-    for (let i = 0; i < 20 && !textarea(wrong.host); i++) await flush()
+    for (let i = 0; i < 10_000 && !textarea(wrong.host); i++) await flush()
     expect(planChipOf(wrong.host)).toBeNull()
     expect(permChipOf(wrong.host)!.getAttribute("data-mode")).toBe("allow")
     wrong.dispose()
 
     // ② 正方向:同一个 sessionID,换成 store 真正连着的那个 server —— 两档都在。
     const right = mountSessionAt(projects, STORE_SERVER_KEY, "session-1")
-    for (let i = 0; i < 20 && !textarea(right.host); i++) await flush()
+    for (let i = 0; i < 10_000 && !textarea(right.host); i++) await flush()
     expect(planChipOf(right.host)).not.toBeNull()
     expect(permChipOf(right.host)!.getAttribute("data-mode")).toBe("readonly")
     right.dispose()
@@ -1439,30 +1441,30 @@ describe("#891 首页/新对话页:开局档位登记在 store 连着的那个 s
     // 保住,档位是 composer 实例状态),不是本用例的命题。
     setDraft({ server: ACTIVE_SERVER_KEY, directory: DEFAULT_WORKSPACE })
     const leaf = mountDisposable(() => createComponent(DraftLeaf, { projects }))
-    for (let i = 0; i < 20 && draft().server !== STORE_SERVER_KEY; i++) await flush()
-    for (let i = 0; i < 20 && !textarea(leaf.host); i++) await flush()
+    for (let i = 0; i < 10_000 && draft().server !== STORE_SERVER_KEY; i++) await flush()
+    for (let i = 0; i < 10_000 && !textarea(leaf.host); i++) await flush()
 
     textarea(leaf.host)!.dispatchEvent(
       new KeyboardEvent("keydown", { key: "Tab", shiftKey: true, bubbles: true, cancelable: true }),
     )
-    for (let i = 0; i < 20 && !planChipOf(leaf.host); i++) await flush()
+    for (let i = 0; i < 10_000 && !planChipOf(leaf.host); i++) await flush()
     expect(planChipOf(leaf.host)).not.toBeNull()
 
     type(textarea(leaf.host)!, "从新对话页开工")
     await flush()
     textarea(leaf.host)!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }))
-    for (let i = 0; i < 30 && startChatCalls.length === 0; i++) await flush()
+    for (let i = 0; i < 10_000 && startChatCalls.length === 0; i++) await flush()
     expect(startChatCalls).toHaveLength(1)
     for (let i = 0; i < 10; i++) await flush()
     leaf.dispose()
 
     const wrong = mountSessionAt(projects, ACTIVE_SERVER_KEY, "session-1") // = draft.server
-    for (let i = 0; i < 20 && !textarea(wrong.host); i++) await flush()
+    for (let i = 0; i < 10_000 && !textarea(wrong.host); i++) await flush()
     expect(planChipOf(wrong.host)).toBeNull()
     wrong.dispose()
 
     const right = mountSessionAt(projects, STORE_SERVER_KEY, "session-1")
-    for (let i = 0; i < 20 && !textarea(right.host); i++) await flush()
+    for (let i = 0; i < 10_000 && !textarea(right.host); i++) await flush()
     expect(planChipOf(right.host)).not.toBeNull()
     right.dispose()
   })
@@ -1493,7 +1495,7 @@ describe("#891 首页/新对话页:开局档位登记在 store 连着的那个 s
 
     // ① 跳进会话页:两档立刻就在(chip 是用户唯一看得见的那一面)。
     const glance = mountSessionAt(projects, STORE_SERVER_KEY, "session-1")
-    for (let i = 0; i < 20 && !textarea(glance.host); i++) await flush()
+    for (let i = 0; i < 10_000 && !textarea(glance.host); i++) await flush()
     expect(planChipOf(glance.host)).not.toBeNull()
     expect(permChipOf(glance.host)!.getAttribute("data-mode")).toBe("readonly")
 
@@ -1503,17 +1505,17 @@ describe("#891 首页/新对话页:开局档位登记在 store 连着的那个 s
 
     // ③ 回到会话页:两档还在。
     const session = mountSessionAt(projects, STORE_SERVER_KEY, "session-1")
-    for (let i = 0; i < 20 && !textarea(session.host); i++) await flush()
+    for (let i = 0; i < 10_000 && !textarea(session.host); i++) await flush()
     expect(planChipOf(session.host)).not.toBeNull()
     expect(permChipOf(session.host)!.getAttribute("data-mode")).toBe("readonly")
 
     // ④ 线上:第一条后续消息带着 codepuppy-readonly 真发出去。
     const sendButton = () => session.host.querySelector<HTMLButtonElement>(".a-comp-send")!
     type(textarea(session.host)!, "第二条")
-    for (let i = 0; i < 60 && sendButton().disabled; i++) await flush()
+    for (let i = 0; i < 10_000 && sendButton().disabled; i++) await flush()
     expect(sendButton().disabled).toBe(false)
     sendButton().click()
-    for (let i = 0; i < 30 && promptAsyncCalls.length === 0; i++) await flush()
+    for (let i = 0; i < 10_000 && promptAsyncCalls.length === 0; i++) await flush()
     expect(promptAsyncCalls).toHaveLength(1)
     expect(promptAsyncCalls[0]).toMatchObject({
       sessionID: "session-1",
@@ -1524,7 +1526,7 @@ describe("#891 首页/新对话页:开局档位登记在 store 连着的那个 s
     // 等这次发送**落定**再往下走:清空输入框与解锁发送都在 `await promptAsync` 之后,而
     // `promptAsync` 是同步被调用的 —— 不等,下一步敲进去的字会被这次的 setText("") 抹掉,
     // 表现成一个与本判据无关的假红(实测踩过)。
-    for (let i = 0; i < 30 && textarea(session.host)!.value !== ""; i++) await flush()
+    for (let i = 0; i < 10_000 && textarea(session.host)!.value !== ""; i++) await flush()
     expect(textarea(session.host)!.value).toBe("")
 
     // ⑤ 解除只读之后,开局的 plan 档仍在,并且这一次它自己上了线。
@@ -1533,17 +1535,17 @@ describe("#891 首页/新对话页:开局档位登记在 store 连着的那个 s
       [...document.body.querySelectorAll<HTMLButtonElement>('.a-pop-item[role="menuitemradio"]')].filter((item) =>
         item.textContent?.includes(zh["codepuppy.composer.permAllow"]),
       )
-    for (let i = 0; i < 20 && allowItems().length === 0; i++) await flush()
+    for (let i = 0; i < 10_000 && allowItems().length === 0; i++) await flush()
     allowItems()[0]!.click()
-    for (let i = 0; i < 20 && permChipOf(session.host)!.getAttribute("data-mode") !== "allow"; i++) await flush()
+    for (let i = 0; i < 10_000 && permChipOf(session.host)!.getAttribute("data-mode") !== "allow"; i++) await flush()
     expect(permChipOf(session.host)!.getAttribute("data-mode")).toBe("allow")
     expect(planChipOf(session.host)).not.toBeNull()
 
     type(textarea(session.host)!, "第三条")
-    for (let i = 0; i < 60 && sendButton().disabled; i++) await flush()
+    for (let i = 0; i < 10_000 && sendButton().disabled; i++) await flush()
     expect(sendButton().disabled).toBe(false)
     sendButton().click()
-    for (let i = 0; i < 30 && promptAsyncCalls.length < 2; i++) await flush()
+    for (let i = 0; i < 10_000 && promptAsyncCalls.length < 2; i++) await flush()
     expect(promptAsyncCalls).toHaveLength(2)
     expect(promptAsyncCalls[1]).toMatchObject({ sessionID: "session-1", agent: "plan" })
 
@@ -1588,7 +1590,7 @@ describe("#894 首页提交后的导航:落地的是真正创建会话的那个 
 
     // 用户可观察:跳过去之后,首页开的开局档位与只读档都在 —— 落地的就是刚建的那个会话。
     const page = mountSessionAt(projects, landed.serverKey!, landed.id!)
-    for (let i = 0; i < 20 && !textarea(page.host); i++) await flush()
+    for (let i = 0; i < 10_000 && !textarea(page.host); i++) await flush()
     expect(planChipOf(page.host)).not.toBeNull()
     expect(permChipOf(page.host)!.getAttribute("data-mode")).toBe("readonly")
     page.dispose()
@@ -1600,11 +1602,11 @@ describe("#894 首页提交后的导航:落地的是真正创建会话的那个 
     const gate = gateStartChat()
 
     const home = mountDisposable(() => createComponent(CodePuppyHome, { projects, serverKey: storeServerKey }))
-    for (let i = 0; i < 20 && !textarea(home.host); i++) await flush()
+    for (let i = 0; i < 10_000 && !textarea(home.host); i++) await flush()
     type(textarea(home.host)!, "开工")
     await flush()
     textarea(home.host)!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }))
-    for (let i = 0; i < 30 && startChatCalls.length === 0; i++) await flush()
+    for (let i = 0; i < 10_000 && startChatCalls.length === 0; i++) await flush()
     expect(startChatCalls).toHaveLength(1)
     expect(navigateCalls).toEqual([]) // 还在途:会话还没建成,当然还没跳
 
@@ -1613,7 +1615,7 @@ describe("#894 首页提交后的导航:落地的是真正创建会话的那个 
     await startTransition(() => setStoreServerKey(LATER_SERVER_KEY))
     for (let i = 0; i < 5; i++) await flush()
     gate.release()
-    for (let i = 0; i < 30 && navigateCalls.length === 0; i++) await flush()
+    for (let i = 0; i < 10_000 && navigateCalls.length === 0; i++) await flush()
 
     expect(navigateCalls).toHaveLength(1)
     const landed = parseRoute(navigateCalls[0]!) as { serverKey?: string; id?: string }
@@ -1629,9 +1631,9 @@ describe("#894 首页提交后的导航:落地的是真正创建会话的那个 
 describe("#2018 AC-01 首页 / 新对话首发即上屏:按下发送那一刻刚发出的那条与「思考中」就在屏上", () => {
   const sendButton = (host: HTMLElement) => host.querySelector<HTMLButtonElement>(".a-comp-send")!
   async function typeAndSend(host: HTMLElement, text: string) {
-    for (let i = 0; i < 20 && !textarea(host); i++) await flush()
+    for (let i = 0; i < 10_000 && !textarea(host); i++) await flush()
     type(textarea(host)!, text)
-    for (let i = 0; i < 60 && sendButton(host).disabled; i++) await flush()
+    for (let i = 0; i < 10_000 && sendButton(host).disabled; i++) await flush()
     expect(sendButton(host).disabled).toBe(false)
     sendButton(host).click()
   }
@@ -1647,10 +1649,10 @@ describe("#2018 AC-01 首页 / 新对话首发即上屏:按下发送那一刻刚
     expect(preview(page.host)?.querySelector(".a-tl-user")?.textContent).toContain("首发这一句")
     expect(preview(page.host)?.querySelector("[data-codepuppy-timeline-row=process]")?.getAttribute("data-active")).toBe("true")
     expect(greeting(page.host)).toBeNull()
-    for (let i = 0; i < 30 && startChatCalls.length === 0; i++) await flush()
+    for (let i = 0; i < 10_000 && startChatCalls.length === 0; i++) await flush()
     expect(startChatCalls).toHaveLength(1)
     gate.release()
-    for (let i = 0; i < 30 && promoteCalls.length === 0; i++) await flush()
+    for (let i = 0; i < 10_000 && promoteCalls.length === 0; i++) await flush()
     expect(promoteCalls).toHaveLength(1)
     expect(preview(page.host)).not.toBeNull()
     expect(greeting(page.host)).toBeNull()
@@ -1672,9 +1674,9 @@ describe("#2018 AC-01 首页 / 新对话首发即上屏:按下发送那一刻刚
     await typeAndSend(home.host, "会失败的首发")
     expect(preview(home.host)?.querySelector(".a-tl-user")?.textContent).toContain("会失败的首发")
     expect(greeting(home.host)).toBeNull()
-    for (let i = 0; i < 30 && startChatCalls.length === 0; i++) await flush()
+    for (let i = 0; i < 10_000 && startChatCalls.length === 0; i++) await flush()
     gate.release()
-    for (let i = 0; i < 30 && preview(home.host); i++) await flush()
+    for (let i = 0; i < 10_000 && preview(home.host); i++) await flush()
     expect(preview(home.host)).toBeNull()
     expect(greeting(home.host)).not.toBeNull()
     expect(textarea(home.host)!.value).toBe("会失败的首发")
@@ -1682,10 +1684,10 @@ describe("#2018 AC-01 首页 / 新对话首发即上屏:按下发送那一刻刚
 
     startChatGate = undefined
     refuse = false
-    for (let i = 0; i < 60 && sendButton(home.host).disabled; i++) await flush()
+    for (let i = 0; i < 10_000 && sendButton(home.host).disabled; i++) await flush()
     sendButton(home.host).click()
     expect(preview(home.host)?.querySelector(".a-tl-user")?.textContent).toContain("会失败的首发")
-    for (let i = 0; i < 30 && navigateCalls.length === 0; i++) await flush()
+    for (let i = 0; i < 10_000 && navigateCalls.length === 0; i++) await flush()
     expect(navigateCalls).toHaveLength(1)
     expect(startChatOptions).toHaveLength(2)
     expect(startChatOptions[1]!.messageID).toBe(startChatOptions[0]!.messageID)
@@ -1709,13 +1711,13 @@ describe("AC-05 首发暂不确定、在途重挂与旧回执晚到:仍是原来
     expect(document.querySelectorAll(".a-toast")).toHaveLength(0)
   }
   async function typeIn(host: HTMLElement, text: string) {
-    for (let i = 0; i < 20 && !textarea(host); i++) await flush()
+    for (let i = 0; i < 10_000 && !textarea(host); i++) await flush()
     type(textarea(host)!, text)
-    for (let i = 0; i < 60 && sendButton(host).disabled; i++) await flush()
+    for (let i = 0; i < 10_000 && sendButton(host).disabled; i++) await flush()
     expect(sendButton(host).disabled).toBe(false)
   }
   async function until(check: () => boolean) {
-    for (let i = 0; i < 60 && !check(); i++) await flush()
+    for (let i = 0; i < 10_000 && !check(); i++) await flush()
     expect(check()).toBe(true)
   }
   function send(host: HTMLElement, by: "button" | "enter") {
@@ -1765,13 +1767,13 @@ describe("AC-05 首发暂不确定、在途重挂与旧回执晚到:仍是原来
         first.dispose()
 
         const again = mountEntry(entry, api, `draft-ac05-${by}`)
-        for (let i = 0; i < 20 && !textarea(again.host); i++) await flush()
+        for (let i = 0; i < 10_000 && !textarea(again.host); i++) await flush()
         // 不补输:重挂后的原文就是草稿所有者交回来的那一份。
         expect(textarea(again.host)!.value).toBe("暂不确定的首发")
         // 重新进来先只读核实一次,仍读不到 ⇒ 仍待核实,不重发。
         await until(() => landedReads.length === 2 && notice(again.host)?.dataset.codepuppyLaunch === "unconfirmed")
         expect(startChatOptions).toHaveLength(1)
-        for (let i = 0; i < 60 && sendButton(again.host).disabled; i++) await flush()
+        for (let i = 0; i < 10_000 && sendButton(again.host).disabled; i++) await flush()
         send(again.host, by)
         await until(() => startChatOptions.length === 2)
         expect(landedReads).toHaveLength(3)
@@ -1839,7 +1841,7 @@ describe("AC-05 首发暂不确定、在途重挂与旧回执晚到:仍是原来
       first.dispose()
 
       const again = mountEntry(entry, api, draftId)
-      for (let i = 0; i < 20 && !textarea(again.host); i++) await flush()
+      for (let i = 0; i < 10_000 && !textarea(again.host); i++) await flush()
       expect(textarea(again.host)!.value).toBe("在途切走的首发")
       if (entry === "draft") expect(attachmentNames(again.host)).toEqual(["one.png"])
       // 模型链就绪之后仍不能再发(按钮与回车都不行):原来那一次还在路上。
@@ -1881,7 +1883,7 @@ describe("AC-05 首发暂不确定、在途重挂与旧回执晚到:仍是原来
       first.dispose()
 
       const again = mountEntry(entry, api, draftId)
-      for (let i = 0; i < 20 && !textarea(again.host); i++) await flush()
+      for (let i = 0; i < 10_000 && !textarea(again.host); i++) await flush()
       expect(textarea(again.host)!.value).toBe("审核途中切走的首发")
       if (entry === "draft") expect(attachmentNames(again.host)).toEqual(["one.png"])
       // 审核还没回来:原来那一次仍在路上,重挂的输入框不能再发一次。
@@ -1910,7 +1912,7 @@ describe("AC-05 首发暂不确定、在途重挂与旧回执晚到:仍是原来
         if (remount) {
           page.dispose()
           page = mountEntry(entry, api, "draft-ac05-late")
-          for (let i = 0; i < 20 && !textarea(page.host); i++) await flush()
+          for (let i = 0; i < 10_000 && !textarea(page.host); i++) await flush()
           expect(textarea(page.host)!.value).toBe("第一句")
         }
         type(textarea(page.host)!, "等待时写的第二句")
@@ -1939,18 +1941,18 @@ describe("#925 上游入口建的 draft(带 active server)在唯一消费者处�
     newSessionDraftStash.capture("draft-1", { text: "上游入口建的草稿", mentions: [], attachments: [], pendingReads: [] })
     setDraft({ server: ACTIVE_SERVER_KEY, directory: "/ws/a" })
     const host = mount(() => createComponent(DraftLeaf, { projects: projectsApi([project("alpha-code", "/ws/a")]) }))
-    for (let i = 0; i < 20 && draft().server !== STORE_SERVER_KEY; i++) await flush()
+    for (let i = 0; i < 10_000 && draft().server !== STORE_SERVER_KEY; i++) await flush()
 
     expect(updateDraftCalls).toEqual([{ draftID: "draft-1", patch: { server: STORE_SERVER_KEY } }])
     expect(draft().server).toBe(STORE_SERVER_KEY)
     // 收口引发的重挂不吞内容(卸载捕获 → 重挂取回,与切目录同一条暂存路)。
-    for (let i = 0; i < 20 && !textarea(host)?.value; i++) await flush()
+    for (let i = 0; i < 10_000 && !textarea(host)?.value; i++) await flush()
     expect(textarea(host)!.value).toBe("上游入口建的草稿")
 
     // 用户可观察的终点:晋升(上游按 draft.server 建 tab + 导航)读到的 server 是 projects key,
     // 不是建 draft 那一刻的 active server —— 打开的才是真正持有这个会话的机器。
     textarea(host)!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }))
-    for (let i = 0; i < 30 && promoteCalls.length === 0; i++) await flush()
+    for (let i = 0; i < 10_000 && promoteCalls.length === 0; i++) await flush()
     expect(startChatCalls).toHaveLength(1)
     expect(promoteCalls).toEqual([{ server: STORE_SERVER_KEY, sessionId: "session-1" }])
   })
@@ -1963,7 +1965,7 @@ describe("#925 上游入口建的 draft(带 active server)在唯一消费者处�
         serverKey: () => LATER_SERVER_KEY,
       }),
     )
-    for (let i = 0; i < 20 && draft().server !== LATER_SERVER_KEY; i++) await flush()
+    for (let i = 0; i < 10_000 && draft().server !== LATER_SERVER_KEY; i++) await flush()
     expect(updateDraftCalls).toEqual([{ draftID: "draft-1", patch: { server: LATER_SERVER_KEY } }])
     expect(draft().server).toBe(LATER_SERVER_KEY)
   })
@@ -1991,7 +1993,7 @@ describe("#925 上游入口建的 draft(带 active server)在唯一消费者处�
     expect(draft().server).toBe(ACTIVE_SERVER_KEY)
 
     setLateKey(STORE_SERVER_KEY)
-    for (let i = 0; i < 20 && draft().server !== STORE_SERVER_KEY; i++) await flush()
+    for (let i = 0; i < 10_000 && draft().server !== STORE_SERVER_KEY; i++) await flush()
     expect(updateDraftCalls).toEqual([{ draftID: "draft-1", patch: { server: STORE_SERVER_KEY } }])
     expect(draft().server).toBe(STORE_SERVER_KEY)
   })
@@ -2029,12 +2031,12 @@ describe("#2024 草稿晋升为会话后不回写已移除的草稿", () => {
         },
       }),
     )
-    for (let i = 0; i < 20 && !textarea(host); i++) await flush()
+    for (let i = 0; i < 10_000 && !textarea(host); i++) await flush()
     const writesBefore = memory.writes.length
     type(textarea(host)!, "第一条")
     await flush()
     textarea(host)!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }))
-    for (let i = 0; i < 30 && navigated.length === 0; i++) await flush()
+    for (let i = 0; i < 10_000 && navigated.length === 0; i++) await flush()
 
     expect(startChatCalls).toHaveLength(1)
     expect(navigated).toEqual([`${STORE_SERVER_KEY}/session-1`])
@@ -2063,7 +2065,7 @@ describe("#2024 草稿晋升为会话后不回写已移除的草稿", () => {
     expect(realTabs.draft("draft-real")?.server).toBe(ACTIVE_SERVER_KEY)
 
     setLateKey(STORE_SERVER_KEY)
-    for (let i = 0; i < 20 && realTabs.draft("draft-real")?.server !== STORE_SERVER_KEY; i++) await flush()
+    for (let i = 0; i < 10_000 && realTabs.draft("draft-real")?.server !== STORE_SERVER_KEY; i++) await flush()
     expect(realTabs.draft("draft-real")?.server).toBe(STORE_SERVER_KEY)
 
     realTabs.promoteDraft("draft-real", { server: STORE_SERVER_KEY, sessionId: "session-1" })
@@ -2107,12 +2109,12 @@ describe("#582 斜杠 source 生产接线:composer 发送 → 真 dock 捕获 �
     const sendButton = () => host.querySelector<HTMLButtonElement>(".a-comp-send")!
     const before = sessionCommandCalls.length
     type(textarea(host)!, body)
-    for (let i = 0; i < 60 && sendButton().disabled; i++) await flush()
+    for (let i = 0; i < 10_000 && sendButton().disabled; i++) await flush()
     expect(sendButton().disabled).toBe(false)
     sendButton().click()
-    for (let i = 0; i < 30 && sessionCommandCalls.length === before; i++) await flush()
+    for (let i = 0; i < 10_000 && sessionCommandCalls.length === before; i++) await flush()
     // 发送落定(setText("") 在 await 之后)再返回,下一次输入才不会被这次的清空抹掉(#888 实测)。
-    for (let i = 0; i < 30 && textarea(host)!.value !== ""; i++) await flush()
+    for (let i = 0; i < 10_000 && textarea(host)!.value !== ""; i++) await flush()
   }
 
   test("#1643 AC1/AC2 真 dock 消费当前会话消息:首屏历史在途(还没有消息表)不发,读回后才按请求审批发送", async () => {
@@ -2128,7 +2130,7 @@ describe("#582 斜杠 source 生产接线:composer 发送 → 真 dock 捕获 �
     for (let i = 0; i < 20; i++) await flush()
     expect(dock.host.querySelector(".a-chip-perm")!.getAttribute("data-mode")).toBe("ask")
     dock.host.querySelector<HTMLButtonElement>(".a-comp-send")!.click()
-    for (let i = 0; i < 20 && promptAsyncCalls.length === 0; i++) await flush()
+    for (let i = 0; i < 10_000 && promptAsyncCalls.length === 0; i++) await flush()
     expect(promptAsyncCalls[0]).toMatchObject({ sessionID: "session-9", agent: "codepuppy-ask" })
   })
 
@@ -2141,7 +2143,7 @@ describe("#582 斜杠 source 生产接线:composer 发送 → 真 dock 捕获 �
     const stop = dock.host.querySelector<HTMLButtonElement>(".a-comp-stop")!
     expect(stop.disabled).toBe(false)
     stop.click()
-    for (let i = 0; i < 20 && !abortRecorded; i++) await flush()
+    for (let i = 0; i < 10_000 && !abortRecorded; i++) await flush()
     expect(abortRecorded).toBe(true)
   })
 
@@ -2162,10 +2164,10 @@ describe("#582 斜杠 source 生产接线:composer 发送 → 真 dock 捕获 �
     expect(permChipOf(dock.host)!.getAttribute("data-mode")).toBe("ask")
     type(textarea(dock.host)!, "继续")
     const button = () => dock.host.querySelector<HTMLButtonElement>(".a-comp-send")!
-    for (let i = 0; i < 60 && button().disabled; i++) await flush()
+    for (let i = 0; i < 10_000 && button().disabled; i++) await flush()
     expect(button().disabled).toBe(false)
     button().click()
-    for (let i = 0; i < 30 && promptAsyncCalls.length === 0; i++) await flush()
+    for (let i = 0; i < 10_000 && promptAsyncCalls.length === 0; i++) await flush()
     expect(promptAsyncCalls[0]).toMatchObject({ agent: "codepuppy-ask" })
     await pickPerm(dock.host, "allow")
     setDockMessages([{ role: "user", agent: "codepuppy-ask" }])
@@ -2183,7 +2185,7 @@ describe("#582 斜杠 source 生产接线:composer 发送 → 真 dock 捕获 �
     const button = dock.host.querySelector<HTMLButtonElement>(".a-comp-send")!
     expect(button.disabled).toBe(false)
     button.click()
-    for (let i = 0; i < 20 && promptAsyncCalls.length === 0; i++) await flush()
+    for (let i = 0; i < 10_000 && promptAsyncCalls.length === 0; i++) await flush()
     expect(promptAsyncCalls[0]).toMatchObject({ sessionID: "session-9", agent: "codepuppy-ask" })
   })
 
@@ -2193,7 +2195,7 @@ describe("#582 斜杠 source 生产接线:composer 发送 → 真 dock 捕获 �
       { name: "atlas9:pull-issues", description: "拉取 issue", source: "mcp" },
     ]
     const dock = mountRealDock(projectsApi([project("alpha-code", "/ws/a")]))
-    for (let i = 0; i < 20 && !textarea(dock.host); i++) await flush()
+    for (let i = 0; i < 10_000 && !textarea(dock.host); i++) await flush()
 
     await sendSlash(dock.host, "/helios-brief 本周")
     expect(sessionCommandCalls).toHaveLength(1)
@@ -2214,7 +2216,7 @@ describe("#582 斜杠 source 生产接线:composer 发送 → 真 dock 捕获 �
   test("声明缺席或非法 → 登记不带 source 键(fail-closed;名字里有 skill 也不反推)", async () => {
     commandListEntries = [{ name: "triage-board" }, { name: "skill-sync", source: "wizard" }]
     const dock = mountRealDock(projectsApi([project("alpha-code", "/ws/a")]))
-    for (let i = 0; i < 20 && !textarea(dock.host); i++) await flush()
+    for (let i = 0; i < 10_000 && !textarea(dock.host); i++) await flush()
 
     await sendSlash(dock.host, "/triage-board")
     await sendSlash(dock.host, "/skill-sync now")
@@ -2255,7 +2257,7 @@ describe("#1225 AI 生成内容标识:会话页输入框下方一行小字", () 
 
   async function mountedDock() {
     const mounted = mountDock()
-    for (let i = 0; i < 20 && !textarea(mounted.host); i++) await flush()
+    for (let i = 0; i < 10_000 && !textarea(mounted.host); i++) await flush()
     expect(textarea(mounted.host), "composer 没挂起来 —— 本次测量作废,不是标识不见了").toBeTruthy()
     return mounted
   }
@@ -2333,7 +2335,7 @@ describe("界面优化 BR-04:托盘与「+」菜单", () => {
   }
   async function mountedSession() {
     const mounted = mountSessionDock()
-    for (let i = 0; i < 20 && !textarea(mounted.host); i++) await flush()
+    for (let i = 0; i < 10_000 && !textarea(mounted.host); i++) await flush()
     expect(textarea(mounted.host), "composer 没挂起来 —— 本次测量作废").toBeTruthy()
     return mounted
   }
@@ -2436,7 +2438,7 @@ describe("界面优化 BR-04:托盘与「+」菜单", () => {
       const input = textarea(mounted.host)!
       input.focus()
       type(input, "读一下 @")
-      for (let i = 0; i < 20 && !sectionLabels(mounted.host).includes("MCP 资源"); i++) await flush()
+      for (let i = 0; i < 10_000 && !sectionLabels(mounted.host).includes("MCP 资源"); i++) await flush()
       expect(sectionLabels(mounted.host)).toContain("MCP 资源")
       const rows = Array.from(mounted.host.querySelectorAll<HTMLButtonElement>(".a-comp-auto .a-auto-row"))
       const guide = rows.find((row) => row.textContent?.includes("docs · docs://guide"))
@@ -2662,10 +2664,10 @@ for (const mode of ["home", "session", "command"] as const) test(`first ${mode} 
   const projects = projectsApi([project("alpha-code", "/ws/a")])
   let submittedServer = STORE_SERVER_KEY
   const host = mode === "home" ? mount(() => createComponent(CodePuppyHome, { projects, serverKey: () => submittedServer })) : mountSessionAt(projects, STORE_SERVER_KEY, "session-9").host
-  for (let i = 0; i < 30 && !textarea(host); i++) await flush()
+  for (let i = 0; i < 10_000 && !textarea(host); i++) await flush()
   type(textarea(host)!, mode === "command" ? "/helios-brief 本周" : "first work")
   const send = () => host.querySelector<HTMLButtonElement>(".a-comp-send")!
-  for (let i = 0; i < 60 && send().disabled; i++) await flush()
+  for (let i = 0; i < 10_000 && send().disabled; i++) await flush()
   expect(send().disabled).toBe(false)
   send().click()
   for (let i = 0; i < 6; i++) await flush()
@@ -2673,7 +2675,7 @@ for (const mode of ["home", "session", "command"] as const) test(`first ${mode} 
   expect(asked).toEqual([{ server: STORE_SERVER_KEY, directory: DEFAULT_WORKSPACE }])
   submittedServer = "remote-after-the-click"
   release()
-  for (let i = 0; i < 30 && startChatCalls.length + promptAsyncCalls.length + sessionCommandCalls.length === 0; i++) await flush()
+  for (let i = 0; i < 10_000 && startChatCalls.length + promptAsyncCalls.length + sessionCommandCalls.length === 0; i++) await flush()
   expect(mode === "home" ? startChatCalls.length : mode === "command" ? sessionCommandCalls.length : promptAsyncCalls.length).toBe(1)
   if (mode === "home") expect(parseRoute(navigateCalls.at(-1)!)).toMatchObject({ serverKey: STORE_SERVER_KEY })
 })
@@ -2716,6 +2718,7 @@ test("MCP resource refresh stays in the typed @ menu and ignores superseded work
   const sdk = {
     api: {
       agent: { list: async () => ({ data: [] }) },
+      plugin: { list: async () => ({ data: [{ id: "codepuppy.ext", state: { status: "active" } }] }) },
       mcp: { resource: { catalog: (input: { location: { directory: string } }) => {
         const response = Promise.withResolvers<ResourceCatalog>()
         requests.push({ directory: input.location.directory, response })

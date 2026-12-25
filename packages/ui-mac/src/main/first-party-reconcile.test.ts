@@ -6,15 +6,15 @@ import { join } from "node:path"
 import { KERNEL_REVISION, type PluginPackageV2 } from "@codepuppy/kernel"
 import { agentZip, catalogFixture, catalogWithPackages } from "../../test-fixtures/catalog-v2/fixture"
 import { packageStoreFixture } from "../../test-component/package-store-fixture"
-import { readRuntimeSnapshot } from "../shared/extension-runtime-snapshot-read"
-import { COMPUTER_USE_PACKAGE_ID, computerUseEnabled } from "../shared/computer-use-service"
+import { readRuntimeSnapshot } from "../../../ext/host/shared/extension-runtime-snapshot-read"
+import { COMPUTER_USE_PACKAGE_ID, computerUseEnabled } from "../../../ext/host/shared/computer-use-service"
 import { reconcilePreinstalledPackages, reconcileRemoteFirstPartyUpdates, type FirstPartyWarning } from "./first-party-reconcile"
 import { PREINSTALL_SEED_SCHEMA, readPreinstallSeed, seedPackageFiles, type PreinstallSeedManifestV1, type PreinstallSeedPackage } from "./first-party-seed"
 import { commitCatalogPackage, prepareCatalogPackage } from "./packages-store/catalog"
 import { hasPreinstalledTombstone, setComponentState, uninstallPackage, upgradePreservingPreferences } from "./packages-store/packages"
 import { installedPackages } from "./packages-store/queries"
 import { packagesStore } from "./packages-store/service"
-import { layoutPaths } from "./user-data-layout"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
 
 let directory: string
 let ledger: ReturnType<typeof packageStoreFixture>

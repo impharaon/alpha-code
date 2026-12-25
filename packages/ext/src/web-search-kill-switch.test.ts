@@ -1,5 +1,5 @@
 import { mkdtempSync, realpathSync } from "node:fs"
-import { publishTestBootstrap, testBootstrap, unpublishTestBootstrap } from "../../ui-mac/test-component/codepuppy-bootstrap-fixture"
+import { publishTestBootstrap, testBootstrap, unpublishTestBootstrap } from "../test-fixtures/codepuppy-bootstrap"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"

@@ -1,0 +1,4 @@
+[test]
+# I-08:任何测试文件求值之前,HOME / 全部 XDG_* / OPENCODE_DB / TMPDIR 已指进新建的临时根。实现与理由在
+# scripts/test-isolation/preload.ts,判据 test/isolation.test.ts。
+preload = ["../../scripts/test-isolation/preload.ts"]

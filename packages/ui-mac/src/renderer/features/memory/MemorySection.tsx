@@ -22,7 +22,7 @@ import {
   toast,
 } from "../../design-system"
 import { memoryProjectKey, memoryService, type MemoryItem, type MemoryScope } from "../../services/memory"
-import { MEMORY_CONTEXT_MAX_ITEMS } from "../../../shared/memory-context"
+import { MEMORY_CONTEXT_MAX_ITEMS } from "../../../../../ext/host/shared/memory-context"
 import { settingsStore, type SettingsStore } from "../settings"
 
 type MemoryScopeOption = MemoryScope["kind"]

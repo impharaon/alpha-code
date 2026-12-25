@@ -1,6 +1,6 @@
 //! HC-02 (AC-09, AC-15): package admission decides headlessly, with no window, binding or ledger.
 //! The fixtures follow the shape of the published preinstall seed's `package:dev-kit` definition
-//! (`packages/ui-mac/resources/catalog-v2/preinstall-seed.json`), reduced to one skill.
+//! (`tests/samples/catalog-v2/preinstall-seed.json`), reduced to one skill.
 
 use std::collections::BTreeSet;
 

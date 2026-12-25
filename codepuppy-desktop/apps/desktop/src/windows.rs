@@ -1,145 +1,40 @@
-//! Windows: the window scope (ADR-059 `LifecycleScope::Window`). Each window keeps its own page,
-//! theme, locale, model choice, picker, page selections, typed drafts, input-method composition and
-//! the leases it holds. Nothing here is a business fact: every window reads the domains' published
-//! facts, so a commit in one window is what every window shows on its next frame, while what one
-//! window types or selects never reaches another.
+//! Windows: the window scope (ADR-059 `LifecycleScope::Window`). Each window keeps its own page, theme,
+//! locale, picker and chat, and what every use case keeps in it: its selections, typed drafts and
+//! compositions ([`WindowParts`]), of a type the use case has in its own file. Nothing here is a business
+//! fact: every window reads the domains' published facts, so a commit in one window is what every window
+//! shows on its next frame, while what one window types or selects never reaches another.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use codepuppy_contracts::entities::{
-    AccountEpoch, ApprovalReceipt, ApprovalRequestId, AutomationId, CanonicalDirectory, ElicitationRequestId, PartId,
-    SessionId, WindowId, WorkspaceId,
+    AccountEpoch, CanonicalDirectory, ElicitationRequestId, SessionId, SurfaceMode, WindowId, WorkspaceId,
 };
-use codepuppy_contracts::models::{ModelKey, ReasoningVariantId};
-use codepuppy_contracts::primitives::{LeaseOwner, Redacted, ResourceLease};
 use codepuppy_contracts::session::PromptDelivery;
-use codepuppy_contracts::settings::{SettingsAuthority, SettingsWriteError};
-use codepuppy_ui::{DesktopTheme, Locale, Node, ThemeChoice};
-use codepuppy_workspace::{DeepLinkRoute, MemoryError, MemoryProjection};
-use feature_customization::{CustomizationChannel, ItemRef};
-use feature_models::{CustomProviderField, CustomProviderForm, SendNotice};
-use feature_settings::{SavedRuleView, SettingsSectionTab, SettingsTextField};
+use codepuppy_contracts::settings::SettingsAuthority;
+use codepuppy_session::DraftKey;
+use codepuppy_ui::{Column, Columns, DesktopTheme, Locale, Node, ThemeChoice};
+use codepuppy_workspace::DeepLinkRoute;
+use feature_models::CustomProviderField;
 
-use crate::application::HostError;
-use crate::application::approval_desk::{ApprovalError, PresentedApproval};
+use crate::application::approval_desk::PresentedApproval;
+use crate::application::approvals::SavedRules;
+use crate::application::pages::Place;
+use crate::application::{HostError, WindowParts, WorkspacePart};
+use crate::bindings::sidebar::Sidebar;
 use crate::navigation::Surface;
-use crate::runtime::{HeldLease, LastRefusal, LeaseBook};
+use crate::shell::SystemAsk;
 
 /// Window size of a real window, in points.
-pub const WINDOW_SIZE: (f32, f32) = (960.0, 720.0);
-
-/// What one window shows of the memory projection.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct WindowMemory {
-    /// The projection the window's draft is based on; `None` while it cannot be read.
-    pub base: Option<MemoryProjection>,
-    /// The window's unsaved text; `None` shows the base text.
-    pub draft: Option<String>,
-    /// The memory changed elsewhere while the window held a draft (or a save was refused for it).
-    pub conflict: bool,
-    /// The window's own writes still with the memory worker.
-    pub writing: usize,
-    /// The last write of this window refused for a reason other than a conflict.
-    pub refused: LastRefusal<MemoryError>,
-}
-
-impl WindowMemory {
-    /// Adopts a fresh read: a window without a draft simply shows it; a window with a draft keeps
-    /// its text and is told the memory changed underneath it.
-    pub fn observe(&mut self, current: Result<MemoryProjection, MemoryError>) {
-        match current {
-            Ok(projection) => {
-                let moved = self.base.as_ref().is_some_and(|base| base.revision != projection.revision);
-                if self.draft.is_some() && moved {
-                    self.conflict = true;
-                } else if self.draft.is_none() {
-                    self.base = Some(projection);
-                    self.conflict = false;
-                }
-            }
-            Err(MemoryError::RevisionConflict { current }) => {
-                self.conflict = true;
-                if self.draft.is_none() {
-                    self.base = Some(*current);
-                }
-            }
-            Err(_) => {
-                if self.draft.is_none() {
-                    self.base = None;
-                }
-            }
-        }
-    }
-
-    /// Throws the draft away and shows `current`.
-    pub fn reload(&mut self, current: Result<MemoryProjection, MemoryError>) {
-        self.draft = None;
-        self.conflict = false;
-        self.refused.clear();
-        self.base = current.ok();
-    }
-
-    /// The result of this window's own write `seq`. A text typed while the write was in flight stays.
-    pub fn written(&mut self, seq: u64, saved_text: Option<&str>, result: Result<MemoryProjection, MemoryError>) {
-        self.writing = self.writing.saturating_sub(1);
-        match result {
-            Ok(projection) => {
-                if self.draft.as_deref() == saved_text {
-                    self.draft = None;
-                }
-                self.base = Some(projection);
-                self.conflict = false;
-                self.refused.committed(seq);
-            }
-            Err(conflict @ MemoryError::RevisionConflict { .. }) => self.observe(Err(conflict)),
-            Err(error) => self.refused.refused(seq, error),
-        }
-    }
-}
-
-/// The window-local choices of the workspace page.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct WorkspaceWindow {
-    pub tab: feature_workspace::WorkspaceTab,
-    /// Paths of the folders the window expanded in the file tree.
-    pub expanded_folders: BTreeSet<String>,
-    /// Entries the window asked to list of long folders, by path; the others keep the first batch.
-    pub folder_limits: BTreeMap<String, usize>,
-    /// Rows the window asked the whole tree to hold; less than the first batch asks for nothing.
-    pub tree_row_limit: usize,
-    pub selected_file: Option<String>,
-    pub selected_change: Option<String>,
-    pub selected_terminal: Option<codepuppy_contracts::primitives::LeaseId>,
-}
-
-/// The window-local choices of the Customization Center.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct CustomizationWindow {
-    pub channel: CustomizationChannel,
-    pub selected: Option<ItemRef>,
-    /// What the window typed for the options of the selected entry and has not saved, by option.
-    pub option_drafts: BTreeMap<String, Redacted<String>>,
-    /// The path of a file to import the window typed.
-    pub import_input: String,
-    /// What the window's last connector test or install ended in, as the page says it.
-    pub notice: Option<String>,
-}
-
-/// What the user allowed for good, as a window last read it: by the account signed in then, in the
-/// workspace the window was in.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SavedRules {
-    pub account_epoch: AccountEpoch,
-    pub workspace: Option<WorkspaceId>,
-    pub rules: Vec<SavedRuleView>,
-}
+pub const WINDOW_SIZE: (f32, f32) = (1280.0, 800.0);
 
 /// The window-local choices of one window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WindowSummary {
+    /// The page in the middle. The workspace is never here: it stands beside the chat.
     pub surface: Surface,
-    pub theme: ThemeChoice,
+    /// What the window was switched to for now; without it the window follows the settings.
+    pub theme: Option<ThemeChoice>,
     pub locale: Locale,
     pub picker_open: bool,
 }
@@ -151,6 +46,42 @@ pub struct PresentedWorkspace {
     /// The workspace the window was in; `None` without one.
     pub workspace: Option<WorkspaceId>,
     pub props: feature_workspace::ViewProps,
+}
+
+/// What the page of a window was drawn from, where a press finds what it is about by a row or by what is
+/// shown in detail. It means the entry drawn there, whatever another window changed since.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PresentedPage {
+    Settings(Box<PresentedSettings>),
+    Models(Box<feature_models::ViewProps>),
+    Customization(Box<feature_customization::ViewProps>),
+    Automations(Box<feature_automation::ViewProps>),
+}
+
+impl PresentedPage {
+    pub(crate) fn settings(&self) -> Option<&PresentedSettings> {
+        if let Self::Settings(page) = self { Some(page) } else { None }
+    }
+
+    pub(crate) fn models(&self) -> Option<&feature_models::ViewProps> {
+        if let Self::Models(page) = self { Some(page) } else { None }
+    }
+
+    pub(crate) fn customization(&self) -> Option<&feature_customization::ViewProps> {
+        if let Self::Customization(page) = self { Some(page) } else { None }
+    }
+
+    pub(crate) fn automations(&self) -> Option<&feature_automation::ViewProps> {
+        if let Self::Automations(page) = self { Some(page) } else { None }
+    }
+}
+
+/// The settings page a window drew.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PresentedSettings {
+    /// The rules it listed, with where they are saved; `None` until they were read.
+    pub(crate) rules: Option<SavedRules>,
+    pub props: feature_settings::ViewProps,
 }
 
 /// What a window showed in its last frame.
@@ -166,18 +97,29 @@ pub struct Presented {
     pub account_epoch: AccountEpoch,
     pub followup: PromptDelivery,
     pub font_size: u32,
-    /// The page tree rendered in the body.
-    pub page: Node,
-    /// The status bar tree rendered under the body.
-    pub status: Node,
+    /// What the window drew, by the place it stood in.
+    pub places: BTreeMap<Place, Node>,
     /// The approval card the window drew, if any: its buttons decide exactly this request.
     pub approval: Option<PresentedApproval>,
     /// The question the window drew, if any: its card settles exactly this one.
     pub elicitation: Option<ElicitationRequestId>,
     /// The past chats the window listed: a press finds its chat by position.
     pub chats: Option<Vec<feature_conversation::ChatView>>,
-    /// What the page was drawn from while it was the workspace page.
-    pub workspace: Option<Arc<PresentedWorkspace>>,
+    /// The draft of the chat the window was in: a notice about a message that went nowhere was of that chat.
+    pub draft: Option<DraftKey>,
+    /// Where the entries of the sidebar led.
+    pub sidebar: Sidebar,
+    /// What the rail beside the chat was drawn from while it was open.
+    pub workspace: Option<PresentedWorkspace>,
+    /// What the page in the middle was drawn from; `None` for one whose presses do not go by it.
+    pub page: Option<PresentedPage>,
+}
+
+impl Presented {
+    /// The node keyed `key`, wherever in the window it stood.
+    pub fn find(&self, key: &str) -> Option<&Node> {
+        self.places.values().find_map(|node| node.find(key))
+    }
 }
 
 /// The chat a window shows: its workspace, that workspace's directory and the session slot
@@ -248,199 +190,170 @@ impl PageTextField {
 /// Everything one window owns.
 pub(crate) struct WindowState {
     pub(crate) summary: WindowSummary,
-    pub(crate) section: SettingsSectionTab,
-    /// The saved rules its settings page lists; `None` until it asked for them.
-    pub(crate) saved_rules: Option<SavedRules>,
-    pub(crate) memory: WindowMemory,
+    /// The columns beside the page.
+    pub(crate) columns: Columns,
     /// The chat this window composes in; `None` until a workspace is chosen or a link opens one.
     pub(crate) chat: Option<ChatSlot>,
-    /// The model this window's user chose; without one the window sends on the default.
-    pub(crate) selected_model: Option<ModelKey>,
-    /// The reasoning variant this window's user asked for; it applies while the model lists it.
-    pub(crate) selected_variant: Option<ReasoningVariantId>,
-    /// What the window typed into the open model picker's search field.
-    pub(crate) picker_query: String,
-    /// The custom endpoint the window is adding or editing; `None` while its form is closed.
-    pub(crate) custom_provider_form: Option<CustomProviderForm>,
-    /// The folder path the window typed and has not opened.
-    pub(crate) workspace_folder_input: String,
-    /// The attachment path the window typed and has not attached.
-    pub(crate) attachment_input: String,
-    /// The instructions the window typed for an automation it has not made.
-    pub(crate) automation_prompt_input: String,
-    /// The Customization Center channel and entry the window selected.
-    pub(crate) customization: CustomizationWindow,
-    /// The automation the window selected.
-    pub(crate) automation: Option<AutomationId>,
-    /// The workspace page's tab and selections.
-    pub(crate) workspace_view: WorkspaceWindow,
-    /// What the window typed into settings text fields and has not applied.
-    pub(crate) text_drafts: BTreeMap<SettingsTextField, String>,
-    /// The input method's open composition in a settings text field.
-    pub(crate) composing: Option<(SettingsTextField, String)>,
     /// The input method's open composition in a page text field or the picker's search, as it shows,
     /// and the key of the field it is in.
     pub(crate) page_composing: Option<(&'static str, String)>,
-    /// The input method's open composition in this window's draft.
-    pub(crate) preedit: Option<String>,
     /// The window took the deep-link stream on its first frame.
     pub(crate) links_ready: bool,
     /// What the window still has to open, in the order it was asked.
     pub(crate) opening: VecDeque<Opening>,
     /// The folder of the first of them is being looked up; the others wait for it.
     pub(crate) looking_up: bool,
-    /// A send that never reached the session domain (blocked, or no engine).
-    pub(crate) transient: Option<SendNotice>,
-    /// Why the window's last settings edit was refused, until a later edit commits.
-    pub(crate) settings_error: LastRefusal<SettingsWriteError>,
-    pub(crate) presented: Option<Presented>,
-    /// The workspace page on the screen when the window's frame began. What the frame's poll brings
-    /// is drawn, and so presented, before the frame hands on the press that waits: the press was
-    /// made on this page and finds its row by position.
-    pub(crate) workspace_on_screen: Option<Arc<PresentedWorkspace>>,
+    pub(crate) presented: Option<Arc<Presented>>,
+    /// What was on the screen when the window's frame began ([`Self::pressed`]).
+    on_screen: Option<Arc<Presented>>,
+    /// The shared generation of the host its last frame showed.
     pub(crate) rendered_generation: u64,
-    /// The waiting approval requests whose card this window collapsed.
-    pub(crate) collapsed_approvals: BTreeSet<ApprovalRequestId>,
-    /// The tier selector of the conversation page is open.
-    pub(crate) choosing_tier: bool,
-    /// What the window searches the past chats for; `None` while their list is closed.
-    pub(crate) chat_search: Option<String>,
-    /// The tool cards this window opened or folded against what the settings say.
-    pub(crate) turned_cards: BTreeSet<PartId>,
-    /// What the window's last background approval decision ended in, until read.
-    pub(crate) approval_outcome: Option<Result<Option<ApprovalReceipt>, ApprovalError>>,
+    /// Something this window shows and not every window does changed since its last frame.
+    pub(crate) is_changed: bool,
     /// Why the window's last press, or the background work it queued, failed; until a later press
     /// is accepted.
     pub(crate) job_error: Option<HostError>,
-    /// Where the layout last had the region of the native preview view.
-    pub(crate) preview_region: Option<codepuppy_preview::NativeBounds>,
+    /// What the window still has to have the system do, in this order.
+    pub(crate) asks: Vec<SystemAsk>,
+    /// What the use cases keep in this window.
+    pub(crate) parts: WindowParts,
 }
 
 impl WindowState {
     pub(crate) fn new(summary: WindowSummary, chat: Option<ChatSlot>) -> WindowState {
         WindowState {
             summary,
-            section: SettingsSectionTab::default(),
-            saved_rules: None,
-            memory: WindowMemory::default(),
+            columns: Columns::default(),
             chat,
-            selected_model: None,
-            selected_variant: None,
-            picker_query: String::new(),
-            custom_provider_form: None,
-            workspace_folder_input: String::new(),
-            attachment_input: String::new(),
-            automation_prompt_input: String::new(),
-            customization: CustomizationWindow::default(),
-            automation: None,
-            workspace_view: WorkspaceWindow::default(),
-            text_drafts: BTreeMap::new(),
-            composing: None,
             page_composing: None,
-            preedit: None,
             links_ready: false,
             opening: VecDeque::new(),
             looking_up: false,
-            transient: None,
-            settings_error: LastRefusal::default(),
             presented: None,
-            workspace_on_screen: None,
+            on_screen: None,
             rendered_generation: 0,
-            collapsed_approvals: BTreeSet::new(),
-            choosing_tier: false,
-            chat_search: None,
-            turned_cards: BTreeSet::new(),
-            approval_outcome: None,
+            is_changed: false,
             job_error: None,
-            preview_region: None,
+            asks: Vec::new(),
+            parts: WindowParts::default(),
         }
     }
 
-    /// The page text field keyed `key` with its text, when the page the window shows has it now.
+    /// A frame of the window begins, or the host looks after itself between two of them.
+    pub(crate) fn frame_begins(&mut self) {
+        self.on_screen.clone_from(&self.presented);
+    }
+
+    /// The part `of` the picture a press was made on. What a frame's poll brings is drawn, and so presented,
+    /// before the frame hands on the press that waits: that one was made on what was there before, and a row
+    /// or a card in its place may be another one by now. `None` before that part was ever drawn.
+    pub(crate) fn pressed<T: ?Sized>(&self, of: impl Fn(&Presented) -> Option<&T>) -> Option<&T> {
+        self.on_screen.as_deref().and_then(&of).or_else(|| self.presented.as_deref().and_then(&of))
+    }
+
+    /// Whether the window shows the page `surface` now: in the middle, or beside the chat.
+    pub(crate) fn shows(&self, surface: Surface) -> bool {
+        match surface {
+            Surface::Workspace => self.columns.shows(Column::Rail, self.is_in_chat()),
+            page => self.summary.surface == page,
+        }
+    }
+
+    /// Whether the window is in the chat mode, which alone has the rail.
+    pub(crate) fn is_in_chat(&self) -> bool {
+        self.summary.surface.mode() == SurfaceMode::Chat
+    }
+
+    /// The page text field keyed `key` with its text, when a page the window shows has it now.
     pub(crate) fn page_text(&self, key: &str) -> Option<(PageTextField, &str)> {
-        match self.summary.surface {
+        Surface::ALL.into_iter().filter(|page| self.shows(*page)).find_map(|page| self.text_on(page, key))
+    }
+
+    fn text_on(&self, page: Surface, key: &str) -> Option<(PageTextField, &str)> {
+        match page {
             Surface::Models => {
-                let form = self.custom_provider_form.as_ref()?;
+                let form = self.parts.models().form()?;
                 let field = CustomProviderField::from_key(key)?;
                 Some((PageTextField::CustomProvider(field), form.text(field)))
             }
             Surface::Workspace => (key == feature_workspace::FOLDER_INPUT_KEY)
-                .then_some((PageTextField::WorkspaceFolder, self.workspace_folder_input.as_str())),
+                .then_some((PageTextField::WorkspaceFolder, self.parts.workspace().typed())),
             Surface::Conversation if key == feature_conversation::CHAT_SEARCH => {
-                self.chat_search.as_deref().map(|query| (PageTextField::ChatSearch, query))
+                self.parts.conversation().chat_search().map(|query| (PageTextField::ChatSearch, query))
             }
             Surface::Conversation => (key == feature_conversation::ATTACHMENT_INPUT)
-                .then_some((PageTextField::Attachment, self.attachment_input.as_str())),
+                .then_some((PageTextField::Attachment, self.parts.conversation().attachment_input())),
             Surface::Automations => (key == feature_automation::INSTRUCTIONS_INPUT_KEY)
-                .then_some((PageTextField::AutomationPrompt, self.automation_prompt_input.as_str())),
+                .then_some((PageTextField::AutomationPrompt, self.parts.automation().instructions())),
             Surface::Customization => (key == feature_customization::IMPORT_INPUT_KEY)
-                .then_some((PageTextField::Import, self.customization.import_input.as_str())),
+                .then_some((PageTextField::Import, self.parts.extensions().import_input())),
             Surface::Settings | Surface::Account => None,
         }
     }
 
-    /// Replaces the text of a page text field; a form closed since then takes nothing.
-    pub(crate) fn set_page_text(&mut self, field: PageTextField, text: String) {
-        match field {
-            PageTextField::CustomProvider(field) => {
-                if let Some(form) = self.custom_provider_form.as_mut() {
-                    form.set_text(field, text);
-                }
-            }
-            PageTextField::WorkspaceFolder => self.workspace_folder_input = text,
-            PageTextField::Attachment => self.attachment_input = text,
-            PageTextField::AutomationPrompt => self.automation_prompt_input = text,
-            PageTextField::ChatSearch => {
-                if let Some(query) = self.chat_search.as_mut() {
-                    *query = text;
-                }
-            }
-            PageTextField::Import => self.customization.import_input = text,
-            // The question itself keeps it, and the option at an index is the host's to know.
-            PageTextField::Elicitation(_) | PageTextField::Option { .. } => {}
+    /// The scheme this window is drawn in; `saved` is the one of the settings, if they can be read.
+    pub(crate) fn scheme(&self, saved: Option<ThemeChoice>) -> ThemeChoice {
+        self.summary.theme.or(saved).or(self.parts.settings().unsaved_scheme()).unwrap_or_default()
+    }
+
+    /// Switches this window to the other of light and dark for now; `saved` as in [`Self::scheme`].
+    pub(crate) fn switch_scheme(&mut self, saved: Option<ThemeChoice>) {
+        let system_dark = self.presented.as_ref().is_some_and(|presented| presented.system_dark);
+        self.summary.theme = Some(self.scheme(saved).toggled(system_dark));
+    }
+
+    /// Forgets everything the window typed, selected or was told as the data root is emptied; the page it
+    /// shows and its theme stay, and its chat returns to the new-chat slot. Returns what it had.
+    pub(crate) fn reset_for_data_clear(&mut self) -> LeftInWindow {
+        let left = LeftInWindow { parts: self.parts.forget(), chat: self.chat.clone() };
+        self.page_composing = None;
+        self.presented = None;
+        self.on_screen = None;
+        self.job_error = None;
+        self.leave_session();
+        left
+    }
+
+    /// The data root was not emptied after all: the window has what [`Self::reset_for_data_clear`] took, beside
+    /// what it did since. It is back in its chat unless it went to another folder or chat, or `writes` in a new
+    /// one.
+    pub(crate) fn return_after_data_clear(&mut self, left: LeftInWindow, writes: bool) {
+        let stayed = left.other_folder(self.chat.as_ref()).is_none();
+        let LeftInWindow { parts, chat: was } = left;
+        self.parts.take_back(parts, stayed);
+        if let Some(chat) = self.chat.as_mut().filter(|chat| stayed && !writes && chat.session.is_none()) {
+            chat.session = was.and_then(|chat| chat.session);
         }
     }
 
-    /// Forgets everything the window typed, selected or was told after the data root was emptied;
-    /// the page it shows and its theme stay, and its chat returns to the new-chat slot.
-    pub(crate) fn reset_after_data_clear(&mut self) {
-        self.memory = WindowMemory::default();
-        self.saved_rules = None;
-        self.selected_model = None;
-        self.selected_variant = None;
-        self.picker_query.clear();
-        self.custom_provider_form = None;
-        self.workspace_folder_input.clear();
-        self.attachment_input.clear();
-        self.automation_prompt_input.clear();
-        self.customization = CustomizationWindow::default();
-        self.automation = None;
-        self.workspace_view = WorkspaceWindow::default();
-        self.text_drafts.clear();
-        self.composing = None;
-        self.page_composing = None;
-        self.preedit = None;
-        self.transient = None;
-        self.settings_error.clear();
-        self.presented = None;
-        self.workspace_on_screen = None;
-        self.collapsed_approvals.clear();
-        self.choosing_tier = false;
-        self.chat_search = None;
-        self.turned_cards.clear();
-        self.approval_outcome = None;
-        self.job_error = None;
+    /// The chat of the window returns to the new-chat slot.
+    pub(crate) fn leave_session(&mut self) {
         if let Some(chat) = self.chat.as_mut() {
             chat.session = None;
         }
     }
 }
 
-/// The open windows and the leases each holds.
+/// What a window had of the data root as a clear began to empty it.
+pub(crate) struct LeftInWindow {
+    parts: WindowParts,
+    chat: Option<ChatSlot>,
+}
+
+impl LeftInWindow {
+    /// The folder the window was in and what it had of its page, when `now` it is in another one.
+    pub(crate) fn other_folder(&self, now: Option<&ChatSlot>) -> Option<(&WorkspaceId, &WorkspacePart)> {
+        let was = &self.chat.as_ref()?.workspace;
+        now.is_none_or(|now| now.workspace != *was).then_some((was, self.parts.workspace()))
+    }
+}
+
+/// The open windows.
 #[derive(Default)]
 pub(crate) struct WindowManager {
     windows: BTreeMap<WindowId, WindowState>,
-    leases: LeaseBook,
+    /// How often something changed that not every window shows.
+    changes: u64,
 }
 
 impl WindowManager {
@@ -448,11 +361,8 @@ impl WindowManager {
         self.windows.insert(window, state);
     }
 
-    /// Closes `window` and forgets the leases it held; the workspace domain releases those leases
-    /// (and only those) when the window detaches.
     pub(crate) fn remove(&mut self, window: WindowId) {
         self.windows.remove(&window);
-        self.leases.take_owned_by(&LeaseOwner::Window { id: window });
     }
 
     pub(crate) fn get(&self, window: &WindowId) -> Option<&WindowState> {
@@ -471,68 +381,97 @@ impl WindowManager {
         self.windows.keys().copied().collect()
     }
 
-    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = (&WindowId, &mut WindowState)> {
-        self.windows.iter_mut()
+    /// Something changed that `window` alone shows: its page and look, where it is scrolled, what is typed in it.
+    pub(crate) fn redraw(&mut self, window: WindowId) {
+        self.changes += 1;
+        if let Some(state) = self.windows.get_mut(&window) {
+            state.is_changed = true;
+        }
+    }
+
+    /// The chat `session` went on: the windows that are in it show that, whatever page they are on.
+    pub(crate) fn redraw_chat(&mut self, session: &SessionId) {
+        self.changes += 1;
+        for state in self.windows.values_mut() {
+            state.is_changed |= state.chat.as_ref().is_some_and(|chat| chat.session.as_ref() == Some(session));
+        }
+    }
+
+    /// Something of the folder `directory` changed that every window in it shows.
+    pub(crate) fn redraw_folder(&mut self, directory: &CanonicalDirectory) {
+        self.changes += 1;
+        for state in self.windows.values_mut() {
+            state.is_changed |= state.chat.as_ref().is_some_and(|chat| chat.directory == *directory);
+        }
+    }
+
+    pub(crate) const fn changes(&self) -> u64 {
+        self.changes
+    }
+
+    /// The window opened last.
+    pub(crate) fn newest(&self) -> Option<WindowId> {
+        self.windows.keys().last().copied()
     }
 
     pub(crate) fn values(&self) -> impl Iterator<Item = &WindowState> {
         self.windows.values()
     }
 
+    /// `window` has the system do `ask` with its next poll.
+    pub(crate) fn ask_system(&mut self, window: WindowId, ask: SystemAsk) {
+        if let Some(state) = self.windows.get_mut(&window) {
+            state.asks.push(ask);
+        }
+    }
+
+    /// `window` says why something failed, until a later press of it is accepted.
+    pub(crate) fn tell(&mut self, window: WindowId, error: HostError) {
+        if let Some(state) = self.windows.get_mut(&window) {
+            state.job_error = Some(error);
+            self.redraw(window);
+        }
+    }
+
+    /// `window` does not say `told` any more; a failure it says instead by now stays.
+    pub(crate) fn take_back(&mut self, window: WindowId, told: Option<HostError>) {
+        if let Some(state) = self.windows.get_mut(&window)
+            && told.is_some()
+            && state.job_error == told
+        {
+            state.job_error = None;
+            self.redraw(window);
+        }
+    }
+
+    /// The model picker of `window` is open, or not.
+    pub(crate) fn show_picker(&mut self, window: WindowId, is_open: bool) {
+        if let Some(state) = self.windows.get_mut(&window) {
+            state.summary.picker_open = is_open;
+        }
+    }
+
+    /// `window` shows the settings `shown`: its next edit is based on them.
+    pub(crate) fn settings_shown(&mut self, window: WindowId, shown: &Option<SettingsAuthority>) {
+        if let Some(presented) = self.windows.get_mut(&window).and_then(|state| state.presented.as_mut()) {
+            Arc::make_mut(presented).settings.clone_from(shown);
+        }
+    }
+
+    /// `window` is not switched to a scheme of its own any more.
+    pub(crate) fn follow_scheme(&mut self, window: WindowId) {
+        if let Some(state) = self.windows.get_mut(&window) {
+            state.summary.theme = None;
+        }
+    }
+
+    /// The open windows on the page `surface`.
+    pub(crate) fn on_page(&self, surface: Surface) -> Vec<WindowId> {
+        let shown = self.windows.iter().filter(|(_, state)| state.shows(surface));
+        shown.map(|(window, _)| *window).collect()
+    }
+
     pub(crate) fn values_mut(&mut self) -> impl Iterator<Item = &mut WindowState> {
         self.windows.values_mut()
-    }
-
-    /// Records a lease `window` took in `workspace`; it goes back when the window closes.
-    pub(crate) fn hold_lease(&mut self, workspace: WorkspaceId, lease: ResourceLease) {
-        self.leases.record(workspace, lease);
-    }
-
-    /// Forgets a lease that was released by its exact id and generation.
-    pub(crate) fn lease_released(&mut self, lease: &ResourceLease) {
-        self.leases.release(lease.lease_id, lease.generation);
-    }
-
-    /// The leases `window` holds now.
-    pub(crate) fn leases_of(&self, window: WindowId) -> Vec<HeldLease> {
-        self.leases.owned_by(&LeaseOwner::Window { id: window })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_data_clear_forgets_every_page_draft_and_selection_of_the_window() {
-        let summary = WindowSummary {
-            surface: Surface::Workspace,
-            theme: ThemeChoice::System,
-            locale: Locale::ZhCn,
-            picker_open: false,
-        };
-        let mut state = WindowState::new(summary, None);
-        state.custom_provider_form = Some(CustomProviderForm::default());
-        state.set_page_text(PageTextField::CustomProvider(CustomProviderField::ApiKey), String::from("sk-typed"));
-        state.set_page_text(PageTextField::WorkspaceFolder, String::from("/project"));
-        state.set_page_text(PageTextField::Attachment, String::from("/project/a.png"));
-        state.set_page_text(PageTextField::AutomationPrompt, String::from("summarise"));
-        state.chat_search = Some(String::new());
-        state.set_page_text(PageTextField::ChatSearch, String::from("定价"));
-        state.saved_rules =
-            Some(SavedRules { account_epoch: AccountEpoch::new(1), workspace: None, rules: Vec::new() });
-        state.turned_cards.extend(PartId::new("prt_1"));
-        state.workspace_view.expanded_folders.insert(String::from("src"));
-        state.customization.notice = Some(String::from("search"));
-
-        state.reset_after_data_clear();
-
-        assert_eq!(state.custom_provider_form, None);
-        assert_eq!((state.workspace_folder_input.as_str(), state.attachment_input.as_str()), ("", ""));
-        assert_eq!(state.automation_prompt_input, "");
-        assert_eq!((state.chat_search, state.saved_rules.is_none(), state.turned_cards.len()), (None, true, 0));
-        assert_eq!(state.workspace_view, WorkspaceWindow::default());
-        assert_eq!(state.customization, CustomizationWindow::default());
-        assert_eq!(state.summary, summary, "the page and theme stay");
     }
 }

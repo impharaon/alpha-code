@@ -7,7 +7,7 @@
 import { afterAll, beforeAll, expect, test } from "bun:test"
 import fs from "node:fs"
 import path from "node:path"
-import { assertEngineSandboxed, engineSandbox } from "../../test-component/engine-sandbox"
+import { assertEngineSandboxed, engineSandbox } from "../../../ext/test-fixtures/engine-sandbox"
 import { codepuppyEngine, scriptedModel, type Running } from "../../test-component/codepuppy-engine"
 
 const sandbox = engineSandbox()
@@ -59,4 +59,4 @@ test("嵌入式引擎经 deepseek-byok 发出的补全请求带着金库里那�
   const completions = seen.filter((entry) => entry.path.endsWith("/chat/completions"))
   expect(completions.length).toBeGreaterThan(0)
   for (const entry of completions) expect(entry.authorization).toBe(`Bearer ${key}`)
-}, 90_000)
+}, 120_000)

@@ -1,4 +1,4 @@
-import type { TimeRange, TranscriptSegment } from "./contracts"
+import type { TimeRange, TranscriptSegment } from "../../../ext/host/video-mcp/contracts"
 import { overlaps } from "./transcript"
 
 export function searchTranscript(segments: readonly TranscriptSegment[], input: { text?: string; range?: TimeRange; contextBefore: number; contextAfter: number }) {

@@ -3,10 +3,13 @@
 // defined by its consumer domain and nowhere else; the desktop bindings only translate, so they hold no store handle
 // and write no port; each feature exposes one ViewProps / FeatureAction / view entry, public submodules included; the
 // application carries no delivery-wave organization in production. `g5-policy.ts` adds that a page shows by the committed
-// settings and that the application decides no verdict of a domain.
+// settings and that the application decides no verdict of a domain, `g5-host.ts` that the use cases of the host stay apart,
+// `g5-owners.ts` that one crate decides which model runs and that one place joins the engine's event stream.
 import assert from "node:assert/strict"
 import { posix } from "node:path"
 import type { ModuleStandards, PortTarget } from "./foundation"
+import { collectHostViolations, type HostRule } from "./g5-host"
+import { collectOwnerViolations, type OwnerRule } from "./g5-owners"
 import { collectPolicyViolations, type PolicyRule } from "./g5-policy"
 import { type checkPolicy, isDirectIoModule, lexRust, stripCfgTestTokens } from "./rules"
 import {
@@ -33,6 +36,8 @@ export type G5Rule =
   | "feature-competing-view"
   | "wave-organization"
   | PolicyRule
+  | HostRule
+  | OwnerRule
 export type G5Violation = { rule: G5Rule; crate: string; location: string; message: string }
 
 const TYPE_KINDS = new Set(["struct", "enum", "union", "type", "reexport"])
@@ -234,6 +239,8 @@ export function collectG5Violations(
       }
     }
     collectPolicyViolations(files, crates, app, resolve, { crateIdent: rustIdent(app.name), exportsOf: ident => crateIdents.get(ident), resolve }, report)
+    collectHostViolations(files, app, report)
+    collectOwnerViolations(files, crates, resolve, { exportsOf: ident => crateIdents.get(ident), resolve }, report)
   }
 
   const entry = moduleStandards.publicSurface.feature.entry

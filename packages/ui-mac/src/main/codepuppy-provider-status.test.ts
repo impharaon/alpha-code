@@ -1,4 +1,4 @@
-import { layoutPaths } from "./user-data-layout"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
 import { configureMainEngineStorage } from "../../test-component/codepuppy-bootstrap-fixture"
 // Unit tests for the picker's key-status logic (codepuppy-provider-status.ts). The source-priority
 // (keychain > env > codepuppy.jsonc reference) and the last-4 masking are what the model picker shows as

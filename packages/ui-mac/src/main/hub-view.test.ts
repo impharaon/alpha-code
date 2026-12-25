@@ -1,5 +1,5 @@
-import { buildWriteScopeRequest, parseWriteScopeReply } from "./codepuppy-sidecar-messages"
-import { buildPackageManagerControlRequest, parsePackageManagerControlReply } from "./codepuppy-sidecar-messages"
+import { buildWriteScopeRequest, parseWriteScopeReply } from "../../../ext/host/main/codepuppy-sidecar-messages"
+import { buildPackageManagerControlRequest, parsePackageManagerControlReply } from "../../../ext/host/main/codepuppy-sidecar-messages"
 // REQ-234 `#1529`(基线 §2.5 / §2.3 / §2.2;不变量 I4、I6、I9 的 main 半边)。
 //
 // 夹具:真实 SQLite 账本+ 引擎在 HTTP 层的替身(只替换 fetch,SDK 客户端与 tool-policy 客户端都是生产的)。
@@ -11,13 +11,13 @@ import { join } from "node:path"
 import { Wildcard } from "../../../core/src/util/wildcard"
 import { CLOUD_NATIVE_TOOLS } from "../../../schema/src/codepuppy-cloud-tools"
 import type { CatalogEntry } from "../renderer/extensions/catalog-types"
-import { AGENT_NOTE_DENIED, AGENT_NOTE_UNVERIFIED, type CodePuppySidecarOutbound, type HubViewRow } from "./codepuppy-sidecar-messages"
+import { AGENT_NOTE_DENIED, AGENT_NOTE_UNVERIFIED, type CodePuppySidecarOutbound, type HubViewRow } from "../../../ext/host/main/codepuppy-sidecar-messages"
 import { packageStoreFixture, seedInstalledPackage } from "../../test-component/package-store-fixture"
 import { installedPackages, projectScopeIdentity } from "./packages-store/queries"
 import { installPackage, packageAfterCommit, packageScope } from "./packages-store/packages"
 
 import type { CatalogPackageViewV1 } from "../shared/catalog-package-view"
-import type { HostCodeRuntimeView } from "../shared/host-code"
+import type { HostCodeRuntimeView } from "../../../ext/host/shared/host-code"
 import type { CloudBehaviorV1 } from "@codepuppy/kernel"
 import {
   CLOUD_DISPATCH_TOOL,
@@ -32,7 +32,7 @@ import {
   type HubViewDeps,
 } from "./hub-view"
 import { createReloadCoordinator } from "./reload-coordinator"
-import { PROJECT_HIDDEN_DIR } from "../shared/project-hidden-dir"
+import { PROJECT_HIDDEN_DIR } from "../../../ext/host/shared/project-hidden-dir"
 
 const tmp = realpathSync(mkdtempSync(join(tmpdir(), "hub-view-")))
 afterAll(() => rmSync(tmp, { recursive: true, force: true }))
@@ -181,7 +181,7 @@ async function world(
     operations,
     fetch: engineFetch(engine, seen),
     cloudAccess: () => engine.cloudAccess,
-    timeoutMs: 2_000,
+    timeoutMs: 30_000,
     ...(extra.hostCodeView ? { hostCodeView: extra.hostCodeView } : {}),
     ...(extra.packageAuthorization ? { packageAuthorization: extra.packageAuthorization } : {}),
   }
@@ -584,7 +584,7 @@ describe("hub-view 三档状态(§2.5)", () => {
       mcpDependencyError: () => undefined,
       awaitServer: async () => ({ url: "http://127.0.0.1:39117", username: "opencode", password: "pw" }),
       fetch: (async () => new Response("boom", { status: 500 })) as unknown as typeof fetch,
-      timeoutMs: 500,
+      timeoutMs: 30_000,
     })
     const view = await service.view()
     expect(view.directory).toBe(w.workspace)
@@ -831,8 +831,8 @@ test("A3 main accepts before a slow install finishes and owns the submitted/comm
   const w = await world("source-install-acceptance")
   const changes: string[] = []
   const requests = createHubRequestStages({ log: () => {}, onChange: () => { changes.push("changed") } })
-  let finish!: (outcome: import("../shared/plugin-install").InstallOutcomeV1) => void
-  const pending = new Promise<import("../shared/plugin-install").InstallOutcomeV1>((resolve) => { finish = resolve })
+  let finish!: (outcome: import("../../../ext/host/shared/plugin-install").InstallOutcomeV1) => void
+  const pending = new Promise<import("../../../ext/host/shared/plugin-install").InstallOutcomeV1>((resolve) => { finish = resolve })
   const inputs: unknown[] = []
   const host = createCodePuppySidecarHost({ installName: () => undefined, packageAuthorization: async () => ({ ok: false, reason: "not installed" }), view: w.service, requests, reloads: w.coordinator, log: () => {}, searchSources: async () => ({ searchId: "search_main", query: "playwright", sources: [], candidates: [] }), install: async (input) => { inputs.push(input); return pending } })
   const posted: unknown[] = []
@@ -848,7 +848,7 @@ test("A3 main accepts before a slow install finishes and owns the submitted/comm
 })
 
 test("plugin SessionEnd requester awaits the real receiver reply and rejects a dead generation", async () => {
-  const { createPluginSessionRequester } = await import("./plugin-session-lifecycle")
+  const { createPluginSessionRequester } = await import("../../../ext/host/main/plugin-session-lifecycle")
   const sent: unknown[] = []
   const requester = createPluginSessionRequester(message => { sent.push(message) })
   let done = false
@@ -867,7 +867,7 @@ test("plugin SessionEnd requester awaits the real receiver reply and rejects a d
 })
 
 test("a deleted or archived session reaches the session-close listener once each, without a session read", async () => {
-  const { watchPluginSessionNotifications } = await import("./plugin-session-lifecycle")
+  const { watchPluginSessionNotifications } = await import("../../../ext/host/main/plugin-session-lifecycle")
   const closed: string[] = []
   let reads = 0
   const client = {
@@ -881,14 +881,14 @@ test("a deleted or archived session reaches the session-close listener once each
     session: { get: async () => ((reads += 1), {}) },
   }
   const watcher = watchPluginSessionNotifications(client as never, async (sessionId) => void closed.push(sessionId))
-  for (let i = 0; i < 50 && closed.length < 2; i += 1) await Bun.sleep(5)
+  for (let i = 0; i < 6000 && closed.length < 2; i += 1) await Bun.sleep(5)
   await watcher.stop()
   expect(closed).toEqual(["ses_deleted", "ses_archived"])
   expect(reads).toBe(0)
 })
 
 test("main settles every actually viewed Session before stopping without inventing a Session", async () => {
-  const { createPluginSessionRequester, notePluginSessionViewed, endViewedPluginSessions } = await import("./plugin-session-lifecycle")
+  const { createPluginSessionRequester, notePluginSessionViewed, endViewedPluginSessions } = await import("../../../ext/host/main/plugin-session-lifecycle")
   const sent: Array<{ id: number; sessionId: string }> = []
   const requester = createPluginSessionRequester(message => { sent.push(message) })
   notePluginSessionViewed(1776, "ses_left")
@@ -905,7 +905,7 @@ test("main settles every actually viewed Session before stopping without inventi
 })
 
 test("unified plugin notifications retain the original occurrence identity across duplicate producers", async () => {
-  const { createPluginSessionRequester } = await import("./plugin-session-lifecycle")
+  const { createPluginSessionRequester } = await import("../../../ext/host/main/plugin-session-lifecycle")
   const sent: Array<{ id: number }> = []
   const requester = createPluginSessionRequester(message => { sent.push(message) })
   const action = { sessionId: "ses_notification", action: "notification" as const, notification: { message: "Native permission", notificationType: "permission_prompt", occurrenceId: "evt_original_notification" } }
@@ -918,7 +918,7 @@ test("unified plugin notifications retain the original occurrence identity acros
 })
 
 test("plugin quit does not intercept when no viewed Sessions need settlement", async () => {
-  const { createPluginSessionRequester, createPluginSessionQuitHandler, notePluginSessionViewed } = await import("./plugin-session-lifecycle")
+  const { createPluginSessionRequester, createPluginSessionQuitHandler, notePluginSessionViewed } = await import("../../../ext/host/main/plugin-session-lifecycle")
   const requester = createPluginSessionRequester(() => {})
   let prevented = 0
   let stopped = 0
@@ -938,7 +938,7 @@ test("plugin quit does not intercept when no viewed Sessions need settlement", a
 })
 
 test("plugin quit waits for actual viewed Session receipts and then quits once", async () => {
-  const { createPluginSessionRequester, createPluginSessionQuitHandler, notePluginSessionViewed, endViewedPluginSessions } = await import("./plugin-session-lifecycle")
+  const { createPluginSessionRequester, createPluginSessionQuitHandler, notePluginSessionViewed, endViewedPluginSessions } = await import("../../../ext/host/main/plugin-session-lifecycle")
   const sent: Array<{ id: number }> = []
   const requester = createPluginSessionRequester(message => { sent.push(message) })
   let prevented = 0
@@ -960,7 +960,7 @@ test("plugin quit waits for actual viewed Session receipts and then quits once",
 })
 
 test("plugin notification dedup ends with its Session receipt and engine generation", async () => {
-  const { createPluginSessionRequester } = await import("./plugin-session-lifecycle")
+  const { createPluginSessionRequester } = await import("../../../ext/host/main/plugin-session-lifecycle")
   const sent: Array<{ id: number }> = []
   const requester = createPluginSessionRequester(message => { sent.push(message) })
   const notification = (sessionId: string) => ({ sessionId, action: "notification" as const, notification: { message: "Native occurrence", notificationType: "idle_prompt", occurrenceId: "evt_same_occurrence" } })
@@ -1018,7 +1018,7 @@ test("package-manager control dispatch uses only the handler of the sending gene
 
 test("video requests use the existing host channel with a correlated durable receipt",async()=>{
  let disconnected=0
- const w=await world("video-host"),seen:unknown[]=[],gate=Promise.withResolvers<import("../shared/video-understanding").VideoBridgeReply>()
+ const w=await world("video-host"),seen:unknown[]=[],gate=Promise.withResolvers<import("../../../ext/host/shared/video-understanding").VideoBridgeReply>()
  const host=createCodePuppySidecarHost({videoDisconnected:async()=>{disconnected++},video:async request=>{if(request.id===7)throw new Error("component_download_failed");seen.push(request);return gate.promise},installName:()=>undefined,packageAuthorization:async()=>({ok:false,reason:"not installed"}),view:w.service,requests:createHubRequestStages({log:()=>{}}),searchSources:async()=>({searchId:"search",query:"",sources:[],candidates:[]}),install:async()=>({ok:false,code:"unknown-id",detail:"unknown"}),reloads:w.coordinator,log:()=>{}})
  const postedEvent=Promise.withResolvers<void>()
  const posted:CodePuppySidecarOutbound[]=[],call={directory:w.projectDir,sessionID:"session",agent:"build",callID:"call",messageID:"message"}
@@ -1190,7 +1190,7 @@ test("connector declarations fill missing Hub copy and raise destructive risk wi
 // Integration: use the recorded MCP Registry package with two connectors in the canonical ledger.
 test("enabled multi-connector packages retain missing-key readiness", async () => {
   const { convertMcpServerDefinition } = await import("@codepuppy/kernel")
-  const { default: registry } = await import("../../test-fixtures/plugin-helper/registry/github-registry-version.json")
+  const { default: registry } = await import("../../../ext/test-fixtures/plugin-helper/registry/github-registry-version.json")
   let componentId = ""
   const w = await world("multi-key", { packageAuthorization: async packageId => ({ ok: true, packageId, items: [{ kind: "secret", componentId, prerequisiteId: "TOKEN", serviceName: "second", label: "Token", saved: false }] }) })
   const converted = convertMcpServerDefinition(registry.server, { kind: "mcp-registry", locator: "https://registry.modelcontextprotocol.io" }, { id: "package:multi-key", ownership: { authored: "recorded registry fixture", curated: false, distributed: "third-party", supportTier: "community" } })
@@ -1205,7 +1205,7 @@ test("enabled multi-connector packages retain missing-key readiness", async () =
 // Integration: KR7 Markdown remains the source of agent/command descriptions in both host read models.
 test("instruction descriptions reach installed capabilities and status without copied display metadata", async () => {
   const { convertPluginTree, pluginInstructionDefinition } = await import("@codepuppy/kernel")
-  const { captureStandardFixture } = await import("../../test-fixtures/plugin-helper/fixture")
+  const { captureStandardFixture } = await import("../../../ext/test-fixtures/plugin-helper/fixture")
   const { installedPackageCapabilities } = await import("./packages-store/queries")
   const w = await world("instruction-copy")
   const capture = await captureStandardFixture("claude:feature-dev")

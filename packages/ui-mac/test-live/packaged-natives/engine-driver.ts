@@ -6,9 +6,9 @@
 import { readdirSync } from "node:fs"
 import path from "node:path"
 import { pathToFileURL } from "node:url"
-import { buildEngineServerOptions } from "../../src/main/engine-server-options"
-import { acceptCodePuppyBootstrap, assertEngineReadsBootstrap } from "../../src/main/sidecar-bootstrap-gate"
-import { engineProjectTrust } from "../../src/main/engine-project-trust"
+import { buildEngineServerOptions } from "../../../ext/host/main/engine-server-options"
+import { acceptCodePuppyBootstrap, assertEngineReadsBootstrap } from "../../../ext/host/main/sidecar-bootstrap-gate"
+import { engineProjectTrust } from "../../../ext/host/main/engine-project-trust"
 
 export type DriverInput = {
   app: string
@@ -21,7 +21,7 @@ const bootstrap = acceptCodePuppyBootstrap(input.bootstrap)
 const chunks = path.join(input.app, "Contents", "Resources", "app.asar", "out", "main", "chunks")
 const engineChunks = readdirSync(chunks).filter((name) => /^engine-.*\.js$/.test(name))
 if (engineChunks.length !== 1) throw new Error(`${chunks} holds ${engineChunks.length} engine chunk(s)`)
-const engineModule = (await import(pathToFileURL(path.join(chunks, engineChunks[0]!)).href)) as typeof import("../../engine/engine-embed")
+const engineModule = (await import(pathToFileURL(path.join(chunks, engineChunks[0]!)).href)) as typeof import("../../../ext/engine/engine-embed")
 assertEngineReadsBootstrap(engineModule)
 const { startEngine } = engineModule
 const engine = await startEngine(

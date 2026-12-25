@@ -1,7 +1,7 @@
 import type { McpUiResourceRead } from "@opencode/util/codepuppy-mcp-runtime"
 import { resolveMcpIcons, type SafeIcon } from "../shared/mcp-safe-icons"
 import type { McpAppServices } from "./mcp-app-bridge"
-import type { createMcpRuntimeClient, McpRuntimeRequest } from "./mcp-runtime-message"
+import type { createMcpRuntimeClient, McpRuntimeRequest } from "../../../ext/host/main/mcp-runtime-message"
 
 type Runtime = Pick<ReturnType<typeof createMcpRuntimeClient>, "request">
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value)

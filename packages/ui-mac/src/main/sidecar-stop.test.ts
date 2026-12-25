@@ -16,7 +16,7 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
-import { parseSidecarStopCommand, stopSidecarEngine } from "./sidecar-stop"
+import { parseSidecarStopCommand, stopSidecarEngine } from "../../../ext/host/main/sidecar-stop"
 import { mockElectron } from "../../test-component/electron-mock"
 
 const appEvents = new EventEmitter()
@@ -199,8 +199,8 @@ test("#1647 AC2 a hung engine close stays inside the five-second stop budget", a
 })
 
 test("main waits for SessionEnd acknowledgements before sending the sidecar stop command", async () => {
-  const { requestSidecarStop } = await import("./sidecar-stop")
-  const { createPluginSessionRequester, notePluginSessionViewed } = await import("./plugin-session-lifecycle")
+  const { requestSidecarStop } = await import("../../../ext/host/main/sidecar-stop")
+  const { createPluginSessionRequester, notePluginSessionViewed } = await import("../../../ext/host/main/plugin-session-lifecycle")
   const messages: Array<{ id: number }> = []
   const requester = createPluginSessionRequester(message => { messages.push(message) })
   notePluginSessionViewed(1776, "ses_shutdown")
@@ -219,8 +219,8 @@ test("main waits for SessionEnd acknowledgements before sending the sidecar stop
 })
 
 test("without a viewed Session main posts stop immediately and waits for the real child exit", async () => {
-  const { requestSidecarStop } = await import("./sidecar-stop")
-  const { createPluginSessionRequester } = await import("./plugin-session-lifecycle")
+  const { requestSidecarStop } = await import("../../../ext/host/main/sidecar-stop")
+  const { createPluginSessionRequester } = await import("../../../ext/host/main/plugin-session-lifecycle")
   const requester = createPluginSessionRequester(() => { throw Error("no Session should be invented") })
   const messages: unknown[] = []
   let exited!: () => void
@@ -233,8 +233,8 @@ test("without a viewed Session main posts stop immediately and waits for the rea
 })
 
 test("a deaf child with a viewed Session is killed within the existing stop budget", async () => {
-  const { requestSidecarStop } = await import("./sidecar-stop")
-  const { createPluginSessionRequester, notePluginSessionViewed } = await import("./plugin-session-lifecycle")
+  const { requestSidecarStop } = await import("../../../ext/host/main/sidecar-stop")
+  const { createPluginSessionRequester, notePluginSessionViewed } = await import("../../../ext/host/main/plugin-session-lifecycle")
   const requester = createPluginSessionRequester(() => {})
   notePluginSessionViewed(1776, "ses_deaf_shutdown")
   let exited!: () => void
@@ -261,8 +261,8 @@ test("a deaf child with a viewed Session is killed within the existing stop budg
 
 
 test("stopping automation never ends the interactive viewed Session", async () => {
-  const { requestSidecarStop } = await import("./sidecar-stop")
-  const { createPluginSessionRequester, notePluginSessionViewed } = await import("./plugin-session-lifecycle")
+  const { requestSidecarStop } = await import("../../../ext/host/main/sidecar-stop")
+  const { createPluginSessionRequester, notePluginSessionViewed } = await import("../../../ext/host/main/plugin-session-lifecycle")
   const messages: unknown[] = []
   const requester = createPluginSessionRequester(message => { messages.push(message) })
   notePluginSessionViewed(1776, "ses_interactive_remains")

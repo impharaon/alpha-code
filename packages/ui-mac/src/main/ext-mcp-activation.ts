@@ -18,7 +18,7 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
     }),
   ])
 }
-import type { EngineConnection } from "./engine-authorization"
+import type { EngineConnection } from "../../../ext/host/main/engine-authorization"
 import { engineClient } from "./engine-client"
 
 export type ProjectMcpActivationVerdict = "active" | "shadowed" | "pending" | "unverifiable"

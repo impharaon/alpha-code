@@ -1,25 +1,34 @@
 export * as Permission from "./permission.js"
 
 import { makeLocationNode } from "@opencode/util/effect/app-node"
-import { Context, Deferred, Effect, Layer, Schema } from "effect"
+import { isRecord } from "@opencode/util/record"
+import path from "node:path"
+import { Context, Deferred, Effect, Layer, Option, Schema, Scope, Stream } from "effect"
 import { Permission } from "@opencode/schema/permission"
 import type { Tool } from "@opencode/schema/tool"
 import { Bus } from "./bus.js"
+import { Config } from "./config.js"
+import { Environment } from "./environment/index.js"
 import { Location } from "./location.js"
+import { Machines } from "./machine/machines.js"
+import { ManagedPolicy } from "./managed-policy.js"
 import { Agent } from "./agent.js"
 import { SessionErrors } from "./session/error.js"
+import { SessionEvent } from "./session/event.js"
+import { InteractionSettlement } from "./session/interaction-settlement.js"
 import { SessionSchema } from "./session/schema.js"
 import { SessionStore } from "./session/store.js"
-import { Wildcard } from "./util/wildcard.js"
+import { PermissionPolicy } from "./permission/policy.js"
 import { PermissionSaved } from "./permission/saved.js"
 import { PluginHooks } from "./plugin/hooks.js"
 // codepuppy(ADR-038, #668): the deadline failure ends the step and shows its own message, as a question dismissal does.
-import { QuestionTool } from "./tool/plugin/question.js"
+import type { QuestionTool } from "./tool/plugin/question.js" // codepuppy(ADR-038)
 import { isCodePuppyPolicyRequest } from "@opencode/schema/codepuppy-tool-policy" // codepuppy(I-05)
 import { codepuppyEngineSettings } from "@opencode/util/codepuppy-bootstrap" // codepuppy(ADR-038, #1698)
 import type { PermissionEvaluation } from "@opencode/plugin/effect/permission" // codepuppy(#2000 U-53)
 import type { PermissionEvaluationSave } from "@opencode/plugin/codepuppy-permission" // codepuppy(#2000 U-53)
 
+export * as Policy from "./permission/policy.js"
 const PermissionEffect = Permission.Effect
 export { PermissionEffect as Effect }
 export { Rule, Ruleset } from "@opencode/schema/permission"
@@ -72,6 +81,12 @@ export const Unattended = Context.Reference<Permission.Ruleset | undefined>("@op
 
 export class DeclinedError extends Schema.TaggedError<DeclinedError>()("Permission.DeclinedError", {}) {}
 
+export class CancelledError extends Schema.TaggedError<CancelledError>()("Permission.CancelledError", {}) {
+  override get message() {
+    return "Permission request cancelled because the location shut down."
+  }
+}
+
 export class CorrectedError extends Schema.TaggedError<CorrectedError>()("Permission.CorrectedError", {
   feedback: Schema.String,
 }) {
@@ -95,6 +110,14 @@ export class NotFoundError extends Schema.TaggedError<NotFoundError>()("Permissi
   requestID: ID,
 }) {}
 
+export class AlreadyExistsError extends Schema.TaggedError<AlreadyExistsError>()("Permission.AlreadyExistsError", {
+  requestID: ID,
+}) {
+  override get message() {
+    return `Permission request already pending: ${this.requestID}`
+  }
+}
+
 export type Error = BlockedError | CorrectedError
 
 // codepuppy(ADR-038, #668, #1698) ── an approval request nobody answers fails by name after a deadline; it never allows.
@@ -109,11 +132,13 @@ let unansweredClass: (new (input: UnansweredInput) => QuestionTool.CancelledErro
 /**
  * The named deadline failure. It extends the question tool's dismissal so the session runner ends the step and
  * writes this message on the tool call (`session/runner/step.ts` passes a dismissal's message through; a plain
- * decline would read "The user declined this tool call", which is not what happened). Created on first use: the
- * question module imports this one, so its class is only touched at call time.
+ * decline would read "The user declined this tool call", which is not what happened). `CancelledError` above would not
+ * do: the runner keeps that turn to resume after a restart, which would ask again. Loaded on first use, because the
+ * question module reaches this one through Code Mode and file access.
  */
-export function unansweredError(input: UnansweredInput): QuestionTool.CancelledError {
-  unansweredClass ??= class UnansweredError extends QuestionTool.CancelledError {
+export async function unansweredError(input: UnansweredInput): Promise<QuestionTool.CancelledError> {
+  const question = await import("./tool/plugin/question.js")
+  unansweredClass ??= class UnansweredError extends question.CancelledError {
     readonly unanswered = true as const
     readonly detail: string
     constructor(value: UnansweredInput) {
@@ -134,25 +159,58 @@ export function unansweredError(input: UnansweredInput): QuestionTool.CancelledE
 }
 // codepuppy(ADR-038) ── end
 
-export function evaluate(action: string, resource: string, ...rulesets: Permission.Ruleset[]): Permission.Rule {
-  return (
-    rulesets
-      .flat()
-      .findLast((rule) => Wildcard.match(action, rule.action) && Wildcard.match(resource, rule.resource)) ?? {
-      action,
-      resource: "*",
-      effect: "ask",
-    }
-  )
+export { type EvaluateOptions, ignoresCase, pathActions } from "./permission/policy.js"
+
+/** Path case-sensitivity options for the enclosing Location and any paired machines. */
+export const evaluateOptions = Effect.gen(function* () {
+  const environment = Option.getOrUndefined(yield* Effect.serviceOption(Environment.Service))
+  const location = Option.getOrUndefined(yield* Effect.serviceOption(Location.Service))
+  const machines = Option.getOrUndefined(yield* Effect.serviceOption(Machines.Service))
+  const isServerLocation =
+    (!environment || environment.id === Environment.localID) && location?.workspaceID === undefined
+  const caseInsensitive = locationCaseInsensitive(environment, location)
+  const machineCaseInsensitive =
+    isServerLocation && machines
+      ? (machine: string) => machines.caseInsensitive(Environment.ID.make(machine))
+      : undefined
+  if (caseInsensitive === undefined && machineCaseInsensitive === undefined) return undefined
+  return {
+    ...(caseInsensitive !== undefined ? { caseInsensitive } : {}),
+    ...(machineCaseInsensitive ? { machineCaseInsensitive } : {}),
+  } satisfies PermissionPolicy.EvaluateOptions
+})
+
+function locationCaseInsensitive(environment?: Environment.Interface, location?: Location.Interface) {
+  if (environment && !environment.local) return environment.caseInsensitive ?? environment.path === path.win32
+  if (location?.workspaceID !== undefined) return false
+  return environment?.caseInsensitive
 }
 
-export function merge(...rulesets: Permission.Ruleset[]): Permission.Ruleset {
-  return rulesets.flat()
+/**
+ * What "Allow always" saves for a web URL: its site, so approving one page doesn't allow every URL. Rules match the URL
+ * as written, so the site is kept as written, with and without a path. The site ends where URL parsing ends it,
+ * including at `\`, which parsers treat as `/`. A URL with credentials or whitespace in its site
+ * (`https://opencode.ai@evil.com` goes to evil.com) saves only itself. Rules treat `*` and `?` as wildcards, so a site
+ * with either, such as `https://*`, gets no pattern, and neither does an unusual URL with either: no "Allow always".
+ */
+export function site(url: string) {
+  const origin = /^https?:\/\/[^/\\?#@\s*]+(?=[/\\?#]|$)/i.exec(url)?.[0]
+  if (origin) return [origin, `${origin}/*`]
+  return /[*?]/.test(url) ? [] : [url]
+}
+
+export function evaluate(action: string, resource: string, ...rulesets: Permission.Ruleset[]): Permission.Rule {
+  return PermissionPolicy.evaluate(PermissionPolicy.fromRules(...rulesets), action, resource)
+}
+
+/** True when every resource for `action` is denied; trailing narrow denies preserve a blanket deny while any `allow` or `ask` keeps the action reachable. */
+export function isActionDenied(action: string, ...rulesets: Permission.Ruleset[]): boolean {
+  return PermissionPolicy.isActionDenied(PermissionPolicy.fromRules(...rulesets), action)
 }
 
 export interface Interface {
   readonly close: Effect.Effect<void>
-  readonly ask: (input: AssertInput) => Effect.Effect<AskResult, SessionErrors.NotFoundError>
+  readonly ask: (input: AssertInput) => Effect.Effect<AskResult, SessionErrors.NotFoundError | AlreadyExistsError>
   readonly assert: (input: AssertInput) => Effect.Effect<void, Error | SessionErrors.NotFoundError>
   /** Fails only when the rules deny the request; never asks the user. */
   readonly assertNotDenied: (input: AssertInput) => Effect.Effect<void, BlockedError | SessionErrors.NotFoundError>
@@ -162,6 +220,11 @@ export interface Interface {
   readonly get: (id: ID) => Effect.Effect<Request | undefined>
   readonly forSession: (sessionID: SessionSchema.ID) => Effect.Effect<ReadonlyArray<Request>>
   readonly list: () => Effect.Effect<ReadonlyArray<Request>>
+  /**
+   * Marks `call` as made by `parent`, such as a call inside a Code Mode program. It has an ID of its own but no row,
+   * so until the scope closes, requests naming it as their source show on `parent`'s row.
+   */
+  readonly nested: (call: Tool.CallID, parent: Tool.CallID) => Effect.Effect<void, never, Scope.Scope>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/Permission") {}
@@ -169,18 +232,20 @@ export class Service extends Context.Service<Service, Interface>()("@opencode/Pe
 interface Pending {
   readonly request: Request
   readonly agent?: Agent.ID
-  readonly deferred: Deferred.Deferred<void, DeclinedError | CorrectedError>
+  readonly deferred: Deferred.Deferred<void, DeclinedError | CancelledError | CorrectedError>
 }
 
 const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
     const bus = yield* Bus.Service
+    const config = yield* Config.Service
     // codepuppy(I-13 L1): upstream's `const location = yield* Location.Service` was here; only the removed saved-approval merge used it.
     const agents = yield* Agent.Service
     const sessions = yield* SessionStore.Service
     // codepuppy(I-13 L1): upstream's `const saved = yield* PermissionSaved.Service` was here; only the removed saved-approval merge used it.
     const hooks = yield* PluginHooks.Service
+    const options = yield* evaluateOptions
     const pending = new Map<ID, Pending>()
     // codepuppy(#1128 §4.4, I-05) ── "allow for this session" as in 0.1.26: an always reply grants (action, each save
     // item) to its session only, in this service's memory — never the session row, never the project's saved approvals,
@@ -188,6 +253,7 @@ const layer = Layer.effect(
     // decided before it is merged (evaluateInput). Design upgrade-fewer-takeovers §4 contract A.
     const sessionGrants = new Map<SessionSchema.ID, Permission.Rule[]>()
     // codepuppy ── end
+    const parents = new Map<string, Tool.CallID>()
     let closed = false
 
     const close = Effect.gen(function* () {
@@ -199,7 +265,7 @@ const layer = Layer.effect(
             requestID: item.request.id,
             reply: "reject",
           })
-          .pipe(Effect.ensuring(Deferred.fail(item.deferred, new DeclinedError()))),
+          .pipe(Effect.ensuring(Deferred.fail(item.deferred, new CancelledError()))),
       )
       pending.clear()
       sessionGrants.clear() // codepuppy(I-05)
@@ -219,24 +285,37 @@ const layer = Layer.effect(
       // codepuppy(I-13 L2) ── only deny entries of the session row take part. The row lives in the engine database, which a
       // fenced process can write; Code Puppy writes only deny there. ask is dropped too: it sorts after the agent's rules and
       // would soften a tier's static deny into a question. DESIGN-engine-config-fence §4.6, D9.
-      return merge(agent?.permissions ?? missingAgentPermissions, (session.permissions ?? []).filter((rule) => rule.effect === "deny"))
+      return PermissionPolicy.fromRules(
+        agent?.permissions ?? missingAgentPermissions,
+        (session.permissions ?? []).filter((rule) => rule.effect === "deny"),
+      )
       // codepuppy ── end
     })
 
-    function denied(input: Pick<Request, "action" | "resources">, rules: Permission.Ruleset) {
-      return input.resources.some((resource) => evaluate(input.action, resource, rules).effect === "deny")
-    }
+    const nested: Interface["nested"] = (call, parent) =>
+      Effect.acquireRelease(
+        // A call nested in a nested call shows on the row the outer one shows on.
+        Effect.sync(() => void parents.set(call, parents.get(parent) ?? parent)),
+        () => Effect.sync(() => void parents.delete(call)),
+      )
 
-    function relevant(input: AssertInput, rules: Permission.Ruleset) {
-      return rules.filter((rule) => Wildcard.match(input.action, rule.action))
+    function row(source: AssertInput["source"]) {
+      const parent = source && parents.get(source.id)
+      return parent ? { ...source, id: parent } : source
     }
 
     const evaluateInput = Effect.fnUntraced(function* (input: AssertInput) {
-      const rules = yield* configured(input.sessionID, input.agent)
-      if (denied(input, rules)) return { effect: "deny" as const, rules }
-      const all = [...rules, ...(sessionGrants.get(input.sessionID) ?? [])] // codepuppy(I-05, I-13 L1)
-      const effects = input.resources.map((resource) => evaluate(input.action, resource, all).effect)
-      const effect: Permission.Effect = effects.includes("ask") ? "ask" : "allow"
+      const statements = ManagedPolicy.statements(yield* config.entries())
+      const base = yield* configured(input.sessionID, input.agent)
+      if (PermissionPolicy.evaluateAll(base, input.action, input.resources, options) === "deny")
+        return { effect: "deny" as const, policy: base }
+      const policy = ManagedPolicy.toolPolicy(statements, input, options)
+      if (policy?.effect === "deny") return { effect: "deny" as const, message: policy.message, policy: base }
+      const saveDenied = ManagedPolicy.saveDenied(statements, input, options)
+      // codepuppy(I-05, I-13 L1): the session's in-memory grants take the place of upstream's saved approvals; `fallback` settles asks only.
+      const grants = PermissionPolicy.fromRules(sessionGrants.get(input.sessionID) ?? [])
+      const effective = saveDenied ? base : PermissionPolicy.fallback(base, grants)
+      const effect = PermissionPolicy.evaluateAll(effective, input.action, input.resources, options)
       // codepuppy(#2000 U-53): the event also carries what "always allow" saves; a hook may narrow it on this same object.
       const evaluation: PermissionEvaluation & PermissionEvaluationSave = {
         sessionID: input.sessionID,
@@ -244,52 +323,79 @@ const layer = Layer.effect(
         action: input.action,
         resources: input.resources,
         metadata: input.metadata,
-        source: input.source,
+        source: row(input.source),
         effect,
         save: input.save,
       }
       const event = yield* hooks.trigger("permission", "evaluate", evaluation)
       const unattended = yield* Unattended
+      if (event.effect !== "deny" && policy?.effect === "ask") {
+        if (unattended === undefined)
+          return { effect: "ask" as const, message: event.message, policy: effective, required: true }
+        return {
+          effect: "deny" as const,
+          message: `Permission ${input.action} needs approval, and nobody is present to give it`,
+          policy: effective,
+        }
+      }
+      const save = saveDenied ? undefined : evaluation.save // codepuppy(#2000 U-53)
       if (event.effect !== "ask" || unattended === undefined)
-        return { effect: event.effect, message: event.message, rules: all, save: evaluation.save }
-      const settled = [...all, ...unattended]
-      const allowed = input.resources.every((resource) => evaluate(input.action, resource, settled).effect === "allow")
-      if (allowed) return { effect: "allow" as const, rules: all }
+        return { effect: event.effect, message: event.message, policy: effective, save }
+      // When an evaluate hook downgraded `allow` to `ask`, unattended rules must explicitly allow the request
+      // rather than inheriting the pre-hook `allow` from `effective`.
+      const settled =
+        effect === "ask" ? PermissionPolicy.override(effective, unattended) : PermissionPolicy.fromRules(unattended)
+      if (
+        (effect === "ask" || input.resources.length > 0) &&
+        PermissionPolicy.evaluateAll(settled, input.action, input.resources, options) === "allow"
+      )
+        return { effect: "allow" as const, policy: effective }
       return {
         effect: "deny" as const,
         message: `Permission ${input.action} needs approval, and nobody is present to give it`,
-        rules: all,
+        policy: effective,
       }
     })
 
-    function request(input: AssertInput, message?: string): Request {
+    const blocked = (
+      input: AssertInput,
+      result: { readonly policy: PermissionPolicy.Policy; readonly message?: string },
+    ) =>
+      new BlockedError({
+        rules: PermissionPolicy.relevant(result.policy, input.action),
+        permission: input.action,
+        resources: input.resources,
+        reason: result.message,
+      })
+
+    function request(
+      input: AssertInput,
+      result: { readonly message?: string; readonly required?: boolean; readonly save?: readonly string[] },
+    ): Request {
+      const base = input.metadata && withoutUndefined(input.metadata)
+      const metadata = result.required ? { ...base, required: true } : base
       return {
         id: input.id ?? ID.create(),
         sessionID: input.sessionID,
         action: input.action,
         resources: input.resources,
-        save: input.save,
-        // Tools copy optional inputs straight into metadata; undefined values are not JSON and would
-        // fail the HttpApi response encoder when clients list pending requests.
-        metadata:
-          input.metadata &&
-          Object.fromEntries(Object.entries(input.metadata).filter(([, value]) => value !== undefined)),
-        source: input.source,
-        message,
+        save: result.save,
+        metadata,
+        source: row(input.source),
+        message: result.message,
       }
     }
 
     const create = (request: Request, agent?: Agent.ID) =>
       Effect.uninterruptible(
         Effect.gen(function* () {
-          const deferred = yield* Deferred.make<void, DeclinedError | CorrectedError>()
+          const deferred = yield* Deferred.make<void, DeclinedError | CancelledError | CorrectedError>()
           const item = { request, agent, deferred }
           if (closed) {
-            yield* Deferred.fail(deferred, new DeclinedError())
+            yield* Deferred.fail(deferred, new CancelledError())
             return item
           }
-          if (pending.has(request.id))
-            return yield* Effect.die(new Error(`Duplicate pending permission ID: ${request.id}`))
+          if (pending.has(request.id)) return yield* new AlreadyExistsError({ requestID: request.id })
           pending.set(request.id, item)
           yield* bus
             .publish(Permission.Event.Asked, request)
@@ -301,27 +407,23 @@ const layer = Layer.effect(
     const ask = Effect.fn("Permission.ask")(function* (input: AssertInput) {
       if (closed) return { id: input.id ?? ID.create(), effect: "deny" as const }
       const result = yield* evaluateInput(input)
-      const value = request({ ...input, save: "save" in result ? result.save : input.save }, result.message)
+      const value = request(input, result)
       if (result.effect === "ask") yield* create(value, input.agent)
       return { id: value.id, effect: result.effect }
     })
 
     const assert = Effect.fn("Permission.assert")((input: AssertInput) =>
       Effect.gen(function* () {
-        if (closed) return yield* Effect.die(new DeclinedError())
+        // A running step still borrows this Location after reload. Only creating a prompt needs an open Location.
         const result = yield* evaluateInput(input)
         return yield* Effect.uninterruptibleMask((restore) =>
           Effect.gen(function* () {
-            if (result.effect === "deny") {
-              return yield* new BlockedError({
-                rules: relevant(input, result.rules),
-                permission: input.action,
-                resources: input.resources,
-                reason: result.message,
-              })
-            }
+            if (result.effect === "deny") return yield* blocked(input, result)
             if (result.effect === "allow") return
-            const item = yield* create(request({ ...input, save: "save" in result ? result.save : input.save }, result.message), input.agent)
+            const item = yield* create(request(input, result), input.agent).pipe(
+              // Internal callers never supply a request ID, so a duplicate is a defect here, not caller input.
+              Effect.catchTag("Permission.AlreadyExistsError", (error) => Effect.die(error)),
+            )
             // codepuppy(ADR-038): bounded wait; at the deadline only this request ends (no cascade), its card is
             // retracted with a replied event, and the call fails by name.
             const timeoutMs = codepuppyEngineSettings().askTimeoutMs
@@ -336,19 +438,19 @@ const layer = Layer.effect(
                       requestID: item.request.id,
                       reply: "reject",
                     })
-                    return yield* Effect.die(
-                      unansweredError({ action: item.request.action, resources: item.request.resources, timeoutMs }),
+                    return yield* Effect.flatMap(
+                      Effect.promise(() =>
+                        unansweredError({ action: item.request.action, resources: item.request.resources, timeoutMs }),
+                      ),
+                      Effect.die,
                     )
                   }),
               }),
             )
             return yield* restore(bounded).pipe(
-              // Deliberate defect tunnel: leaves wrap execution in blanket `mapError`, which
-              // must not convert a user's decline into model-facing tool output. The decline
-              // resurfaces as a typed failure at SessionModelRequest.executeTool. A decline
-              // WITH feedback (CorrectedError) intentionally stays typed so the leaf can turn
-              // it into ToolFailure and the model continues.
-              Effect.catchTag("Permission.DeclinedError", (error) => Effect.die(error)),
+              // Raise defects so tool mapError handlers can't turn a stop into a regular tool result.
+              // SessionModelRequest recovers them. Corrections stay typed so the model gets the feedback.
+              Effect.catchTag(["Permission.DeclinedError", "Permission.CancelledError"], Effect.die),
               Effect.ensuring(
                 Effect.sync(() => {
                   pending.delete(item.request.id)
@@ -363,16 +465,10 @@ const layer = Layer.effect(
     const assertNotDenied = Effect.fn("Permission.assertNotDenied")(function* (input: AssertInput) {
       const result = yield* evaluateInput(input)
       if (result.effect !== "deny") return
-      return yield* new BlockedError({
-        rules: relevant(input, result.rules),
-        permission: input.action,
-        resources: input.resources,
-        reason: result.message,
-      })
+      return yield* blocked(input, result)
     })
 
     const allows = Effect.fn("Permission.allows")(function* (input: AssertInput) {
-      if (closed) return false
       return (yield* evaluateInput(input)).effect === "allow"
     })
 
@@ -395,6 +491,7 @@ const layer = Layer.effect(
             pending.delete(input.requestID)
             for (const [id, item] of pending) {
               if (item.request.sessionID !== existing.request.sessionID) continue
+              if (item.request.source?.messageID !== existing.request.source?.messageID) continue
               yield* bus.publish(Permission.Event.Replied, {
                 sessionID: item.request.sessionID,
                 requestID: item.request.id,
@@ -423,6 +520,7 @@ const layer = Layer.effect(
           for (const [id, item] of pending) {
             if (item.request.sessionID !== existing.request.sessionID) continue // codepuppy(I-05): the cascade stays in the session
             if (isCodePuppyPolicyRequest(item.request.metadata)) continue // codepuppy(I-05): only its own card settles a Code Puppy policy ask
+            if (item.request.metadata?.required === true) continue
             const result = yield* evaluateInput({ ...item.request, agent: item.agent }).pipe(
               Effect.catchTag("Session.NotFoundError", () => Effect.undefined),
             )
@@ -451,12 +549,40 @@ const layer = Layer.effect(
       return Array.from(pending.values(), (item) => item.request).filter((request) => request.sessionID === sessionID)
     })
 
-    return Service.of({ ask, assert, assertNotDenied, allows, reply, get, forSession, list, close })
+    // Standalone asks have no awaiting fiber, so a Session delete must reject them at the owner.
+    yield* bus.subscribe(SessionEvent.Deleted).pipe(
+      Stream.runForEach((event) =>
+        InteractionSettlement.settle({ sessionID: event.data.sessionID, permission: { forSession, reply } }),
+      ),
+      Effect.forkScoped({ startImmediately: true }),
+    )
+
+    return Service.of({ ask, assert, assertNotDenied, allows, reply, get, forSession, list, nested, close })
   }),
 )
+
+// Tools copy optional inputs straight into metadata, nested objects included; undefined values are not JSON
+// and would fail the HttpApi response encoder when clients list pending requests.
+function withoutUndefined(record: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(
+    Object.entries(record)
+      .filter(([, value]) => value !== undefined)
+      .map(([key, value]) => [key, isRecord(value) ? withoutUndefined(value) : value]),
+  )
+}
 
 export const node = makeLocationNode({
   service: Service,
   layer,
-  deps: [Bus.node, Location.node, Agent.node, SessionStore.node, PermissionSaved.node, PluginHooks.node],
+  deps: [
+    Bus.node,
+    Config.node,
+    Environment.node,
+    Location.node,
+    Machines.node,
+    Agent.node,
+    SessionStore.node,
+    PermissionSaved.node,
+    PluginHooks.node,
+  ],
 })

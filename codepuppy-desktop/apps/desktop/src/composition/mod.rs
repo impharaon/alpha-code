@@ -12,7 +12,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use codepuppy_account::{EnvironmentTier, EnvironmentsV1, ProcessEndpointOverrides, RestoredAccount};
-use codepuppy_contracts::entities::{AccountEpoch, CanonicalDirectory, EngineGeneration};
+use codepuppy_contracts::entities::{AccountEpoch, CanonicalDirectory, EngineGeneration, WindowId};
 use codepuppy_contracts::layout::{
     DataRootLayout, EngineStoragePaths, EngineStorageRoots, LayoutError, LayoutKey, ResolvedDataLayout,
 };
@@ -24,9 +24,11 @@ use codepuppy_engine::{
     project_user_engine_config, resolve_engine_storage,
 };
 use codepuppy_models::{AccountFacts, CatalogFacts, RegistrationSource};
-use codepuppy_platform::web_surface::{EpochWipeReport, ManagedWebSurfaceCarrier, NativeWebViewBackend, WalletOwner};
+use codepuppy_platform::web_surface::{
+    EpochWipeReport, ManagedWebSurfaceCarrier, NativeWebViewBackend, SurfaceBounds, ViewContainer, WalletOwner,
+};
 use codepuppy_platform::{
-    OsSecretSource, PlatformAccountGateway, PlatformError, PtySupervisor, SecretSource, SystemClock,
+    OsSecretSource, PlatformAccountGateway, PlatformError, PtySupervisor, RootOwnership, SecretSource, SystemClock,
 };
 use codepuppy_preview::PreviewReadPort;
 use codepuppy_settings::CapabilityEditService;
@@ -34,10 +36,11 @@ use codepuppy_storage::{
     AppStateFileStore, ApprovalDecisionJournalStore, AutomationsFileStore, CapabilityConfigFileStore,
     CloudStateFileStore, CredentialFileStore, CredentialSealer, CustomProvidersFileStore, DataRootWiper,
     EngineInputFiles, EngineStorageError, ExtensionRuntimeSnapshotStore, MemoryFileStore, PackagesDb, PackagesDbError,
-    PolicyJsonStores, SettingsFileStore, UnavailableSealer, WriteHardening, data_root_memory_dir, resolve_data_layout,
+    PolicyJsonStores, SettingsFileStore, UnavailableSealer, WorkspaceFileStore, WriteHardening, data_root_memory_dir,
+    resolve_data_layout,
 };
 use codepuppy_ui::Locale;
-use codepuppy_workspace::{MemoryPorts, WorkspaceFsPorts};
+use codepuppy_workspace::{FolderDisk, MemoryPorts, WorkspaceFsPorts};
 
 use codepuppy_permissions::ApprovalReplyPort;
 use codepuppy_permissions::directory_fence::ProtectedRoots;
@@ -80,6 +83,16 @@ impl WriteHardening for PlatformWriteHardening {
     }
 }
 
+/// The files and the git of this computer, for the folders that are open.
+pub(crate) fn system_disk() -> FolderDisk {
+    let keep_permissions = codepuppy_platform::pty::keep_permissions;
+    FolderDisk {
+        files: Arc::new(codepuppy_platform::PlatformWorkspaceFs),
+        store: Arc::new(WorkspaceFileStore::new(Arc::new(PlatformWriteHardening), keep_permissions)),
+        git: Arc::new(codepuppy_platform::PlatformFolderGit),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum CompositionError {
     #[error(transparent)]
@@ -95,6 +108,14 @@ pub enum CompositionError {
     MissingProvider { capability: &'static str, port: &'static str },
     #[error("{capability}: {adapter} is not the production adapter of {port}")]
     NotAProductionAdapter { capability: &'static str, port: &'static str, adapter: &'static str },
+    /// This process claimed another data root than the one it is about to write.
+    #[error("the data root is not the one this process holds")]
+    OtherDataRoot,
+}
+
+/// Whether `ownership` is about the data root of `layout`: only its one process writes it.
+fn owned(layout: &DataRootLayout, ownership: &RootOwnership) -> Result<(), CompositionError> {
+    ownership.is_of(layout.root.as_path()).then_some(()).ok_or(CompositionError::OtherDataRoot)
 }
 
 /// Adapters composed for one data root.
@@ -261,6 +282,7 @@ impl Composition {
             preview_authority,
             engine,
             workspace_fs,
+            workspace_disk,
             pty,
             customization,
             preview_reader,
@@ -310,6 +332,7 @@ impl Composition {
             preview_views,
             engine,
             workspace_fs: workspace_fs.unwrap_or_else(|| Arc::new(LexicalWorkspaces)),
+            workspace_disk: workspace_disk.unwrap_or_else(system_disk),
             pty,
             account_link,
             diagnostics,
@@ -326,7 +349,17 @@ impl Composition {
         let host = DesktopHost::assemble(parts, config);
         host.connect_capability_editor(self.capability_service());
         if let Some(engines) = engines {
-            engines.answer_with(host.sidecar_answers());
+            let answers = host.sidecar_answers();
+            // Weakly: what runs the connectors holds the engines.
+            let launcher = customization.as_ref().and_then(|services| services.launcher.as_ref()).map(Arc::downgrade);
+            if let Some(launcher) = launcher {
+                let answers = answers.clone();
+                engines.prepare_folders_with(move |folder| {
+                    let (Some(launcher), Some(on)) = (launcher.upgrade(), answers.connectors_on()) else { return };
+                    launcher.prepare(folder, &on);
+                });
+            }
+            engines.answer_with(answers);
         }
         if let Some(desk) = egress_desk {
             host.serve_egress(desk);
@@ -361,12 +394,34 @@ impl<B: NativeWebViewBackend> AccountEpochSink for ManagedWebSurfaceCarrier<B> {
 
 /// Shows the wallet page of the signed-in account's website.
 pub trait WalletPagePort: Send + Sync {
-    /// Opens it in the user's browser. Never called from a frame.
-    fn open_wallet_page(&self) -> Result<(), GatewayError>;
+    /// `window` asks for it, and waits until it closes its wallet or itself. The website is asked first.
+    fn await_wallet_page(&self, _window: WindowId) {}
+    /// Whether `window` still waits for it. Without one that does there is nothing to open.
+    fn is_awaited_in(&self, _window: WindowId) -> bool {
+        true
+    }
+    /// Opens it for `window`, if that still waits for it. Never called from a frame.
+    fn open_wallet_page(&self, window: WindowId) -> Result<(), GatewayError>;
+    /// Whether the open page is one `window` shows.
+    fn is_shown_in(&self, _window: WindowId) -> bool {
+        true
+    }
+    /// Draws the page of `window` in `place`, or nowhere while the window shows no place for it. Called on
+    /// the thread that draws. Returns whether a page of it was loaded or closed since: the account may have
+    /// changed there.
+    fn draw_in(&self, _window: WindowId, _place: Option<(&dyn ViewContainer, SurfaceBounds)>) -> bool {
+        false
+    }
+    /// Whether a page of the wallet `window` shows could not be loaded. Said once.
+    fn take_failure_in(&self, _window: WindowId) -> bool {
+        false
+    }
+    /// Closes the page of `window`, if it has one.
+    fn close_wallet_page(&self, _window: WindowId) {}
 }
 
 impl WalletPagePort for PlatformAccountGateway {
-    fn open_wallet_page(&self) -> Result<(), GatewayError> {
+    fn open_wallet_page(&self, _window: WindowId) -> Result<(), GatewayError> {
         Self::open_wallet_page(self)
     }
 }
@@ -432,6 +487,8 @@ pub struct HostEnvironment {
     pub engine: Option<Arc<LazyEngine>>,
     /// How a chosen directory becomes a workspace; `None` takes its spelling as it is.
     pub workspace_fs: Option<Arc<dyn WorkspaceFsPorts>>,
+    /// The files and the git of the open folders; `None` uses those of this computer.
+    pub workspace_disk: Option<FolderDisk>,
     /// What runs terminals; `None` leaves every terminal not running.
     pub pty: Option<Arc<dyn PtySupervisor>>,
     /// What the Customization Center needs from outside this process; `None` refuses what needs it
@@ -476,6 +533,7 @@ impl HostEnvironment {
             preview_authority: None,
             engine: None,
             workspace_fs: None,
+            workspace_disk: None,
             pty: None,
             customization: None,
             preview_reader: None,
@@ -544,6 +602,7 @@ pub(crate) struct HostParts {
     pub preview_views: Option<Arc<dyn PreviewViewsPort>>,
     pub engine: Option<Arc<LazyEngine>>,
     pub workspace_fs: Arc<dyn WorkspaceFsPorts>,
+    pub workspace_disk: FolderDisk,
     pub pty: Option<Arc<dyn PtySupervisor>>,
     pub account_link: Option<Arc<AccountLink>>,
     pub diagnostics: Arc<RuntimeDiagnostics>,

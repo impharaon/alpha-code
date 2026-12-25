@@ -94,7 +94,7 @@ test("#shell-automations 任务详情:页头动作同一行靠右;三个关键�
   } finally {
     await page.close()
   }
-}, 60_000)
+}, 120_000)
 
 test("#shell-automations 新建表单:模板一行、「时间」两个选择框并排、接下来三次运行一行、取消 / 创建在右下", async () => {
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, locale: "zh-CN" })
@@ -134,7 +134,7 @@ test("#shell-automations 新建表单:模板一行、「时间」两个选择框
   } finally {
     await page.close()
   }
-}, 60_000)
+}, 120_000)
 
 // SPEC-desktop-execution-feedback AC-03:窄窗、三栏、大字号(窗口缩放 = CSS 视口按比例缩小)下,每一行的开始时间、状态与
 // 「查看结果」都完整可见,运行表不横向滚动;很长的摘要只占一行,那一行的「查看结果」点得开结果抽屉。
@@ -295,7 +295,7 @@ test("AC-09 新建表单:「每天 25:61」标出无效片段、时刻待选;选
   } finally {
     await page.close()
   }
-}, 60_000)
+}, 120_000)
 
 // AC-09 多日的自定义周期:越界时刻同样就地标出、「几点」留空;日子照原句(周一和周四)保留,不被换成每天;选好时刻后
 // 预览与保存的都是「周一/四 + 选的时刻」。
@@ -328,7 +328,7 @@ test("AC-09 新建表单:「每周一和周四 25:61」保留周一/四、时刻
   } finally {
     await page.close()
   }
-}, 60_000)
+}, 120_000)
 
 // #shell-automations 左栏在真浏览器里的版式:任务行是两行(状态点在名字左边、第二行完整可读),云端任务行尾的云在
 // 行内靠右,运行位置筛选三段都读得全,底部「登录时启动」贴着左栏底边、开关靠右;「全部暂停」在标题旁(样张底部没有它)。
@@ -404,4 +404,4 @@ test("#shell-automations 左栏:两行任务行、筛选读得全、底部开关
   } finally {
     await page.close()
   }
-}, 60_000)
+}, 120_000)

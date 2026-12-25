@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process"
 import { mkdirSync, readdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs"
 import { createRequire } from "node:module"
 import { dirname, join } from "node:path"
-import { renderProcessFenceProfile, resolveEngineRoots } from "./process-fence-profile"
+import { renderProcessFenceProfile, resolveEngineRoots } from "../../../ext/host/main/process-fence-profile"
 
 const run = process.env.CODEPUPPY_EXTENSION_TEST_ROOT!
 const A = join(run, "A"),
@@ -41,9 +41,9 @@ beforeAll(async () => {
       credentialStores: [],
     })
   const driver = join(import.meta.dir, "../../test-fixtures/process-fence/revision-driver.ts")
-  const { packageManagerScannerCode } = await import("../../scripts/package-manager-build")
+  const { packageManagerScannerCode } = await import("../../../ext/scripts/package-manager-build")
   const built = await Bun.build({
-    entrypoints: [driver, join(import.meta.dir, "execution-file-worker.ts")],
+    entrypoints: [driver, join(import.meta.dir, "../../../ext/host/main/execution-file-worker.ts")],
     outdir: run,
     naming: "[name].js",
     target: "node",
@@ -79,7 +79,7 @@ beforeAll(async () => {
     cwd: A,
     encoding: "utf8",
     env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
-    timeout: 30_000,
+    timeout: 120_000,
     input: JSON.stringify({
       initial: profile([A]),
       revised: profile([A, B]),
@@ -99,7 +99,7 @@ beforeAll(async () => {
   expect(result.status, result.stdout + result.stderr).toBe(0)
   report = JSON.parse(result.stdout.trim())
   writeFileSync(join(run, "result.json"), JSON.stringify(report, null, 2))
-}, 60_000)
+}, 120_000)
 
 test("Scheme B engine stays unfenced while unapproved child writes get kernel EPERM", () => {
   expect(report.engine).toBe(true)

@@ -1,0 +1,190 @@
+{
+  "candidates": [
+    {
+      "build": "native267",
+      "sourceCommit": "821279b55533d52a64907972f0fa37097672556f",
+      "modified": [],
+      "bundleSha256": "80691f87fb677ea0b7e344e33f83702916927f90f13a5e614da494d56a355aeb",
+      "bundleBytes": 240937712,
+      "desktopBytes": 49350528,
+      "files": 56,
+      "zipBytes": 81555954,
+      "dmgBytes": 81060591
+    },
+    {
+      "build": "native267RustAi",
+      "sourceCommit": "821279b55533d52a64907972f0fa37097672556f",
+      "modified": [],
+      "bundleSha256": "6a9060fedb1d3b8c36d50edd825a7d3f825abd7b9bf36532b609c85a158eb77e",
+      "bundleBytes": 245476589,
+      "desktopBytes": 49350528,
+      "files": 57,
+      "zipBytes": 83575195,
+      "dmgBytes": 83087565
+    }
+  ],
+  "steps": [
+    {
+      "build": "native267",
+      "step": "build",
+      "held": true,
+      "seconds": 33
+    },
+    {
+      "build": "native267",
+      "step": "verify",
+      "held": true,
+      "seconds": 28
+    },
+    {
+      "build": "native267",
+      "step": "upgrade",
+      "held": true,
+      "seconds": 90
+    },
+    {
+      "build": "native267",
+      "step": "benchmarks",
+      "held": true,
+      "seconds": 399
+    },
+    {
+      "build": "native267",
+      "step": "journey-1",
+      "held": true,
+      "seconds": 43
+    },
+    {
+      "build": "native267",
+      "step": "journey-2",
+      "held": true,
+      "seconds": 46
+    },
+    {
+      "build": "native267",
+      "step": "journey-3",
+      "held": true,
+      "seconds": 45
+    },
+    {
+      "build": "native267",
+      "step": "journey-4",
+      "held": true,
+      "seconds": 48
+    },
+    {
+      "build": "native267",
+      "step": "journey-5",
+      "held": true,
+      "seconds": 46
+    },
+    {
+      "build": "native267",
+      "step": "journey-6",
+      "held": true,
+      "seconds": 48
+    },
+    {
+      "build": "native267",
+      "step": "journey-7",
+      "held": true,
+      "seconds": 56
+    },
+    {
+      "build": "native267",
+      "step": "journey-8",
+      "held": true,
+      "seconds": 48
+    },
+    {
+      "build": "native267",
+      "step": "journey-9",
+      "held": true,
+      "seconds": 48
+    },
+    {
+      "build": "native267",
+      "step": "journey-10",
+      "held": true,
+      "seconds": 47
+    },
+    {
+      "build": "native267RustAi",
+      "step": "build",
+      "held": true,
+      "seconds": 33
+    },
+    {
+      "build": "native267RustAi",
+      "step": "verify",
+      "held": true,
+      "seconds": 28
+    },
+    {
+      "build": "native267RustAi",
+      "step": "upgrade",
+      "held": true,
+      "seconds": 101
+    },
+    {
+      "build": "native267RustAi",
+      "step": "journey-1",
+      "held": true,
+      "seconds": 50
+    },
+    {
+      "build": "native267RustAi",
+      "step": "journey-2",
+      "held": true,
+      "seconds": 46
+    },
+    {
+      "build": "native267RustAi",
+      "step": "journey-3",
+      "held": true,
+      "seconds": 51
+    },
+    {
+      "build": "native267RustAi",
+      "step": "journey-4",
+      "held": true,
+      "seconds": 46
+    },
+    {
+      "build": "native267RustAi",
+      "step": "journey-5",
+      "held": true,
+      "seconds": 47
+    },
+    {
+      "build": "native267RustAi",
+      "step": "journey-6",
+      "held": true,
+      "seconds": 46
+    },
+    {
+      "build": "native267RustAi",
+      "step": "journey-7",
+      "held": true,
+      "seconds": 50
+    },
+    {
+      "build": "native267RustAi",
+      "step": "journey-8",
+      "held": true,
+      "seconds": 48
+    },
+    {
+      "build": "native267RustAi",
+      "step": "journey-9",
+      "held": true,
+      "seconds": 49
+    },
+    {
+      "build": "native267RustAi",
+      "step": "journey-10",
+      "held": true,
+      "seconds": 52
+    }
+  ]
+}

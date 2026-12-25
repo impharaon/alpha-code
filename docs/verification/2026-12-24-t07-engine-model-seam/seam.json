@@ -1,0 +1,608 @@
+{
+  "schema": 1,
+  "task": "T07",
+  "engine": {
+    "engineVersion": "2.6.7",
+    "node": "24.24.0",
+    "modules": "137",
+    "electron": null
+  },
+  "node": "~/.cache/cp-native-u30/node24/bin/node",
+  "checks": {
+    "the relay changes nothing": true,
+    "every request of the engine passed the seam": true,
+    "nothing is sent when the seam refuses": true,
+    "each step is one request": true,
+    "a hook that answers by itself sends nothing": true,
+    "a hook changes the request body": true,
+    "a hook changes the response body": true,
+    "a cancelled step hangs up": true
+  },
+  "turns": {
+    "official": {
+      "text": {
+        "requests": 1,
+        "reply": "plain answer"
+      },
+      "tool and next step": {
+        "requests": 2,
+        "reply": "read it"
+      },
+      "compaction": {
+        "requests": 1
+      },
+      "generate": {
+        "requests": 1,
+        "reply": "{\"data\":{\"text\":\"plain answer\",\"tokens\":{\"input\":0,\"output\":0,\"reasoning\":0,\"cache\":{\"read\":0,\"write\":0}},\"cost\":0}}"
+      },
+      "hook answers by itself": {
+        "requests": 0,
+        "reply": "answered by the hook"
+      },
+      "hook changes the request body": {
+        "requests": 1,
+        "reply": "plain answer"
+      },
+      "hook changes the response body": {
+        "requests": 1,
+        "reply": "answer changed by the hook"
+      },
+      "refused with 401": {
+        "requests": 1,
+        "error": "provider.auth"
+      },
+      "cancel in the stream": {
+        "requests": 1,
+        "reply": "first",
+        "error": "aborted",
+        "hungUp": true
+      },
+      "cancel before the headers": {
+        "requests": 1,
+        "hungUp": true
+      },
+      "text and title": {
+        "requests": 2,
+        "reply": "plain answer"
+      }
+    },
+    "relay": {
+      "text": {
+        "requests": 1,
+        "reply": "plain answer"
+      },
+      "tool and next step": {
+        "requests": 2,
+        "reply": "read it"
+      },
+      "compaction": {
+        "requests": 1
+      },
+      "generate": {
+        "requests": 1,
+        "reply": "{\"data\":{\"text\":\"plain answer\",\"tokens\":{\"input\":0,\"output\":0,\"reasoning\":0,\"cache\":{\"read\":0,\"write\":0}},\"cost\":0}}"
+      },
+      "hook answers by itself": {
+        "requests": 0,
+        "reply": "answered by the hook"
+      },
+      "hook changes the request body": {
+        "requests": 1,
+        "reply": "plain answer"
+      },
+      "hook changes the response body": {
+        "requests": 1,
+        "reply": "answer changed by the hook"
+      },
+      "refused with 401": {
+        "requests": 1,
+        "error": "provider.auth"
+      },
+      "cancel in the stream": {
+        "requests": 1,
+        "reply": "first",
+        "error": "aborted",
+        "hungUp": true
+      },
+      "cancel before the headers": {
+        "requests": 1,
+        "hungUp": true
+      },
+      "text and title": {
+        "requests": 2,
+        "reply": "plain answer"
+      }
+    },
+    "refuse": {
+      "text": {
+        "requests": 0,
+        "error": "provider.unsupported-operation"
+      },
+      "tool and next step": {
+        "requests": 0,
+        "error": "provider.unsupported-operation"
+      },
+      "compaction": {
+        "requests": 0
+      },
+      "generate": {
+        "requests": 0,
+        "reply": "{\"_tag\":\"ServiceUnavailableError\",\"message\":\"the probe refuses at the seam\",\"service\":\"session generation\"}"
+      },
+      "hook answers by itself": {
+        "requests": 0,
+        "error": "provider.unsupported-operation"
+      },
+      "hook changes the request body": {
+        "requests": 0,
+        "error": "provider.unsupported-operation"
+      },
+      "hook changes the response body": {
+        "requests": 0,
+        "error": "provider.unsupported-operation"
+      },
+      "refused with 401": {
+        "requests": 0,
+        "error": "provider.unsupported-operation"
+      },
+      "cancel in the stream": {
+        "requests": 0,
+        "error": "provider.unsupported-operation"
+      },
+      "cancel before the headers": {
+        "requests": 0,
+        "error": "provider.unsupported-operation"
+      },
+      "text and title": {
+        "requests": 0,
+        "error": "provider.unsupported-operation"
+      }
+    }
+  },
+  "requestsThatReachedTheModel": {
+    "official": 13,
+    "relay": 13,
+    "refuse": 0
+  },
+  "atTheSeam": [
+    {
+      "call": 1,
+      "op": "stream",
+      "provider": "codepuppy",
+      "api": "chat-completions",
+      "model": "m",
+      "requestHook": true,
+      "webSocket": false,
+      "custom": false
+    },
+    {
+      "call": 1,
+      "end": "success",
+      "events": {
+        "text-start": 1,
+        "text-delta": 1,
+        "text-end": 1,
+        "finish": 1
+      }
+    },
+    {
+      "call": 2,
+      "op": "stream",
+      "provider": "codepuppy",
+      "api": "chat-completions",
+      "model": "m",
+      "requestHook": true,
+      "webSocket": false,
+      "custom": false
+    },
+    {
+      "call": 2,
+      "end": "success",
+      "events": {
+        "tool-input-start": 1,
+        "tool-input-delta": 1,
+        "tool-input-end": 1,
+        "tool-call": 1,
+        "finish": 1
+      }
+    },
+    {
+      "call": 3,
+      "op": "stream",
+      "provider": "codepuppy",
+      "api": "chat-completions",
+      "model": "m",
+      "requestHook": true,
+      "webSocket": false,
+      "custom": false
+    },
+    {
+      "call": 3,
+      "end": "success",
+      "events": {
+        "text-start": 1,
+        "text-delta": 1,
+        "text-end": 1,
+        "finish": 1
+      }
+    },
+    {
+      "call": 4,
+      "op": "stream",
+      "provider": "codepuppy",
+      "api": "chat-completions",
+      "model": "m",
+      "requestHook": true,
+      "webSocket": false,
+      "custom": false
+    },
+    {
+      "call": 4,
+      "end": "success",
+      "events": {
+        "text-start": 1,
+        "text-delta": 1,
+        "text-end": 1,
+        "finish": 1
+      }
+    },
+    {
+      "call": 5,
+      "op": "stream",
+      "provider": "codepuppy",
+      "api": "chat-completions",
+      "model": "m",
+      "requestHook": true,
+      "webSocket": false,
+      "custom": false
+    },
+    {
+      "call": 5,
+      "end": "success",
+      "events": {
+        "text-start": 1,
+        "text-delta": 1,
+        "text-end": 1,
+        "finish": 1
+      }
+    },
+    {
+      "op": "generate",
+      "next": 6
+    },
+    {
+      "call": 6,
+      "op": "stream",
+      "provider": "codepuppy",
+      "api": "chat-completions",
+      "model": "m",
+      "requestHook": true,
+      "webSocket": false,
+      "custom": false
+    },
+    {
+      "call": 6,
+      "end": "success",
+      "events": {
+        "text-start": 1,
+        "text-delta": 1,
+        "text-end": 1,
+        "finish": 1
+      }
+    },
+    {
+      "call": 7,
+      "op": "stream",
+      "provider": "codepuppy",
+      "api": "chat-completions",
+      "model": "m",
+      "requestHook": true,
+      "webSocket": false,
+      "custom": false
+    },
+    {
+      "call": 7,
+      "end": "success",
+      "events": {
+        "text-start": 1,
+        "text-delta": 1,
+        "text-end": 1,
+        "finish": 1
+      }
+    },
+    {
+      "call": 8,
+      "op": "stream",
+      "provider": "codepuppy",
+      "api": "chat-completions",
+      "model": "m",
+      "requestHook": true,
+      "webSocket": false,
+      "custom": false
+    },
+    {
+      "call": 8,
+      "end": "success",
+      "events": {
+        "text-start": 1,
+        "text-delta": 1,
+        "text-end": 1,
+        "finish": 1
+      }
+    },
+    {
+      "call": 9,
+      "op": "stream",
+      "provider": "codepuppy",
+      "api": "chat-completions",
+      "model": "m",
+      "requestHook": true,
+      "webSocket": false,
+      "custom": false
+    },
+    {
+      "call": 9,
+      "end": "success",
+      "events": {
+        "text-start": 1,
+        "text-delta": 1,
+        "text-end": 1,
+        "finish": 1
+      }
+    },
+    {
+      "call": 10,
+      "op": "stream",
+      "provider": "codepuppy",
+      "api": "chat-completions",
+      "model": "m",
+      "requestHook": true,
+      "webSocket": false,
+      "custom": false
+    },
+    {
+      "call": 10,
+      "end": "failure",
+      "error": "Authentication",
+      "events": {}
+    },
+    {
+      "call": 11,
+      "op": "stream",
+      "provider": "codepuppy",
+      "api": "chat-completions",
+      "model": "m",
+      "requestHook": true,
+      "webSocket": false,
+      "custom": false
+    },
+    {
+      "call": 11,
+      "end": "interrupted",
+      "events": {
+        "text-start": 1,
+        "text-delta": 1
+      }
+    },
+    {
+      "call": 12,
+      "op": "stream",
+      "provider": "codepuppy",
+      "api": "chat-completions",
+      "model": "m",
+      "requestHook": true,
+      "webSocket": false,
+      "custom": false
+    },
+    {
+      "call": 12,
+      "end": "interrupted",
+      "events": {}
+    },
+    {
+      "call": 13,
+      "op": "stream",
+      "provider": "codepuppy",
+      "api": "chat-completions",
+      "model": "m",
+      "requestHook": true,
+      "webSocket": false,
+      "custom": false
+    },
+    {
+      "call": 14,
+      "op": "stream",
+      "provider": "codepuppy",
+      "api": "chat-completions",
+      "model": "m",
+      "requestHook": true,
+      "webSocket": false,
+      "custom": false
+    },
+    {
+      "call": 13,
+      "end": "success",
+      "events": {
+        "text-start": 1,
+        "text-delta": 1,
+        "text-end": 1,
+        "finish": 1
+      }
+    },
+    {
+      "call": 14,
+      "end": "success",
+      "events": {
+        "text-start": 1,
+        "text-delta": 1,
+        "text-end": 1,
+        "finish": 1
+      }
+    }
+  ],
+  "hooks": [
+    {
+      "hook": "request",
+      "kind": "primary",
+      "url": "/v1/chat/completions",
+      "bytes": 47915,
+      "authorized": true
+    },
+    {
+      "hook": "response",
+      "kind": "primary",
+      "status": 200
+    },
+    {
+      "hook": "request",
+      "kind": "primary",
+      "url": "/v1/chat/completions",
+      "bytes": 48047,
+      "authorized": true
+    },
+    {
+      "hook": "response",
+      "kind": "primary",
+      "status": 200
+    },
+    {
+      "hook": "request",
+      "kind": "primary",
+      "url": "/v1/chat/completions",
+      "bytes": 48534,
+      "authorized": true
+    },
+    {
+      "hook": "response",
+      "kind": "primary",
+      "status": 200
+    },
+    {
+      "hook": "request",
+      "kind": "primary",
+      "url": "/v1/chat/completions",
+      "bytes": 48001,
+      "authorized": true
+    },
+    {
+      "hook": "response",
+      "kind": "primary",
+      "status": 200
+    },
+    {
+      "hook": "request",
+      "kind": "compaction",
+      "url": "/v1/chat/completions",
+      "bytes": 50862,
+      "authorized": true
+    },
+    {
+      "hook": "response",
+      "kind": "compaction",
+      "status": 200
+    },
+    {
+      "hook": "request",
+      "kind": "generate",
+      "url": "/v1/chat/completions",
+      "bytes": 48271,
+      "authorized": true
+    },
+    {
+      "hook": "response",
+      "kind": "generate",
+      "status": 200
+    },
+    {
+      "hook": "request",
+      "kind": "primary",
+      "url": "/v1/chat/completions",
+      "bytes": 47921,
+      "authorized": true
+    },
+    {
+      "hook": "response",
+      "kind": "primary",
+      "status": 200
+    },
+    {
+      "hook": "request",
+      "kind": "primary",
+      "url": "/v1/chat/completions",
+      "bytes": 47922,
+      "authorized": true
+    },
+    {
+      "hook": "response",
+      "kind": "primary",
+      "status": 200
+    },
+    {
+      "hook": "request",
+      "kind": "primary",
+      "url": "/v1/chat/completions",
+      "bytes": 47919,
+      "authorized": true
+    },
+    {
+      "hook": "response",
+      "kind": "primary",
+      "status": 200
+    },
+    {
+      "hook": "request",
+      "kind": "primary",
+      "url": "/v1/chat/completions",
+      "bytes": 47918,
+      "authorized": true
+    },
+    {
+      "hook": "response",
+      "kind": "primary",
+      "status": 401
+    },
+    {
+      "hook": "request",
+      "kind": "primary",
+      "url": "/v1/chat/completions",
+      "bytes": 47919,
+      "authorized": true
+    },
+    {
+      "hook": "response",
+      "kind": "primary",
+      "status": 200
+    },
+    {
+      "hook": "request",
+      "kind": "primary",
+      "url": "/v1/chat/completions",
+      "bytes": 47921,
+      "authorized": true
+    },
+    {
+      "hook": "request",
+      "kind": "title",
+      "url": "/v1/chat/completions",
+      "bytes": 2105,
+      "authorized": true
+    },
+    {
+      "hook": "request",
+      "kind": "primary",
+      "url": "/v1/chat/completions",
+      "bytes": 47917,
+      "authorized": true
+    },
+    {
+      "hook": "response",
+      "kind": "title",
+      "status": 200
+    },
+    {
+      "hook": "response",
+      "kind": "primary",
+      "status": 200
+    }
+  ]
+}

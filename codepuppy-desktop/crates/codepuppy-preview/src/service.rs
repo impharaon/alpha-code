@@ -23,7 +23,7 @@ use crate::path::{WorkspaceRelativePath, lies_within};
 use crate::placement::{ActiveNativePlacement, NativeBounds, NativePlacementCoordinator, NativeTarget, NativeView};
 use crate::{
     AuthorisedResource, Command, DomainError, Effect, Outcome, PaneSnapshot, Ports, PreviewBody, PreviewDescriptor,
-    PreviewFailure, PreviewRequestId, PreviewStatus, ReadGrant, ReadPlan, ReadyPreview, Snapshot,
+    PreviewFailure, PreviewReadError, PreviewRequestId, PreviewStatus, ReadGrant, ReadPlan, ReadyPreview, Snapshot,
 };
 
 /// Most bytes of a text entry shown; the rest is still read and verified.
@@ -277,6 +277,11 @@ impl PreviewService {
                     self.set_status(window, PreviewStatus::Failed(PreviewFailure::FetchFailed));
                 }
             }
+            Command::ReadFailed { window, request, error } => {
+                if self.take_load(window, request).is_some() {
+                    self.set_status(window, unread_status(error));
+                }
+            }
             Command::OfficePagesArrived { window, request, source_digest, pages, advisories, finished } => {
                 self.office_pages(window, request, &source_digest, pages, advisories, finished, out);
             }
@@ -382,23 +387,27 @@ impl PreviewService {
         let fence = self.fence_for(workspace);
         match authorise(&resource, &fence, ports) {
             Ok(grant) => self.start(window, resource, fence, grant, out),
-            Err(_) => self.set_status(window, PreviewStatus::BlockedNotAuthorised),
+            Err(refusal) => self.set_status(window, refused_status(&refusal)),
         }
     }
 
     /// Re-checks access to the current entry. A refusal clears it at once; when `reload` (the
-    /// identity moved) or the entry was blocked, an authorised entry is read again.
+    /// identity moved) or the entry was refused before, an authorised entry is read again.
     fn reauthorise(&mut self, window: WindowId, reload: bool, ports: &dyn Ports, out: &mut Outcome) {
         let Some(pane) = self.panes.get(&window) else { return };
         let Some(resource) = pane.current().cloned() else { return };
         let fence = self.fence_of(pane);
-        let blocked = pane.status == PreviewStatus::BlockedNotAuthorised;
+        let refused = matches!(
+            pane.status,
+            PreviewStatus::BlockedNotAuthorised
+                | PreviewStatus::Failed(PreviewFailure::Gone | PreviewFailure::NoPermission)
+        );
         match authorise(&resource, &fence, ports) {
-            Err(_) => {
+            Err(refusal) => {
                 self.abort_load(window, out);
-                self.set_status(window, PreviewStatus::BlockedNotAuthorised);
+                self.set_status(window, refused_status(&refusal));
             }
-            Ok(grant) if reload || blocked => {
+            Ok(grant) if reload || refused => {
                 self.abort_load(window, out);
                 self.set_status(window, PreviewStatus::Empty);
                 self.start(window, resource, fence, grant, out);
@@ -730,7 +739,10 @@ fn authorise(
             return Err(DomainError::NotAuthorised);
         }
     }
-    let grant = ports.authorise(resource, fence).map_err(|_| DomainError::NotAuthorised)?;
+    let grant = ports.authorise(resource, fence).map_err(|refusal| match refusal {
+        DomainError::Unread(_) => refusal,
+        _ => DomainError::NotAuthorised,
+    })?;
     if !grant.fence.admits(fence) {
         return Err(DomainError::NotAuthorised);
     }
@@ -745,6 +757,25 @@ fn authorise(
         _ => false,
     };
     if consistent { Ok(grant) } else { Err(DomainError::NotAuthorised) }
+}
+
+/// What a pane says of an entry it may not show, or that is not there to be shown.
+fn refused_status(refusal: &DomainError) -> PreviewStatus {
+    match refusal {
+        DomainError::Unread(error) => unread_status(*error),
+        _ => PreviewStatus::BlockedNotAuthorised,
+    }
+}
+
+const fn unread_status(error: PreviewReadError) -> PreviewStatus {
+    match error {
+        PreviewReadError::NotFound => PreviewStatus::Failed(PreviewFailure::Gone),
+        PreviewReadError::NoPermission => PreviewStatus::Failed(PreviewFailure::NoPermission),
+        PreviewReadError::TooLarge => PreviewStatus::Failed(PreviewFailure::TooLarge),
+        PreviewReadError::Io => PreviewStatus::Failed(PreviewFailure::FetchFailed),
+        PreviewReadError::NotAFile => PreviewStatus::Unsupported,
+        PreviewReadError::NotContained => PreviewStatus::BlockedNotAuthorised,
+    }
 }
 
 fn failure_status(error: &DomainError) -> PreviewStatus {

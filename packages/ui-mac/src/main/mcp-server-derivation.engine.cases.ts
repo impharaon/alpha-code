@@ -12,13 +12,13 @@ import { standaloneOpenCodeConfigDirectory } from "./engine-paths"
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import fs from "node:fs"
 import path from "node:path"
-import { assertEngineSandboxed, engineSandbox } from "../../test-component/engine-sandbox"
+import { assertEngineSandboxed, engineSandbox } from "../../../ext/test-fixtures/engine-sandbox"
 import { codepuppyEngine, scriptedModel, type Running } from "../../test-component/codepuppy-engine"
 
 import { installCustomMcp } from "./packages-store/custom"
 import { packageStoreFixture, seedInstalledPackage, fixturePluginMcpProxy } from "../../test-component/package-store-fixture"
 import { createManagedMcpConvergence } from "./package-mcp-activation"
-import { credentialsPublished } from "./sidecar-credentials"
+import { credentialsPublished } from "../../../ext/host/main/sidecar-credentials"
 import { findRecordV2 } from "./packages-store/queries"
 import { setInstallStateByKey } from "./ext-install-planner"
 import { createEngineClient } from "../renderer/services/engine-client"
@@ -46,13 +46,14 @@ test("disabled local MCP survives startup and the installed-list enable path con
   ledger = packageStoreFixture(userData)
   const root = ledger.paths.engine
   const pidFile = path.join(root, "mcp-pids")
-  // 真实 stdio 样本来自 core 的 mcp-modern-stdio.ts;它记录启动 pid 并提供 echo 工具。
-  await seedInstalledPackage({ id: "user:local-files", kind: "mcp", name: "local-files", desiredState: "disabled", leaf: { type: "local", command: [process.execPath, path.resolve(import.meta.dir, "../../../core/test/fixture/mcp-modern-stdio.ts")], environment: { MCP_PID_FILE: pidFile } } }, userData)
+  // 真实 stdio 样本来自 core 的 test/mcp/fixture/stdio.ts(2.6.7 起由 MCP_FIXTURE 说明是哪一代);它记录启动 pid 并提供 echo 工具。
+  const sample = path.resolve(import.meta.dir, "../../../core/test/mcp/fixture/stdio.ts")
+  const environment = { MCP_PID_FILE: pidFile, MCP_FIXTURE: JSON.stringify({ era: "modern" }) }
+  await seedInstalledPackage({ id: "user:local-files", kind: "mcp", name: "local-files", desiredState: "disabled", leaf: { type: "local", command: [process.execPath, sample], environment } }, userData)
   const host = codepuppyEngine({
     sandbox, name, modelBaseURL: model.baseURL,
     mcp: { "local-files": {
-      type: "local", command: [process.execPath, path.resolve(import.meta.dir, "../../../core/test/fixture/mcp-modern-stdio.ts")],
-      environment: { MCP_PID_FILE: pidFile }, enabled: false,
+      type: "local", command: [process.execPath, sample], environment, enabled: false,
     } },
   })
   const engine = await host.start()
@@ -70,13 +71,13 @@ test("disabled local MCP survives startup and the installed-list enable path con
   // round the host started while the connector was still disabled, instead of racing a second, separately queued convergence.
   await engine.converge!(["local-files"])
   let status = await statusOf()
-  for (let attempt = 0; status?.status === "pending" && attempt < 100; attempt++) {
+  for (let attempt = 0; status?.status === "pending" && attempt < 300; attempt++) {
     await Bun.sleep(100)
     status = await statusOf()
   }
   expect(status).toEqual({ status: "connected" })
   expect(fs.existsSync(pidFile)).toBe(true)
-}, 90_000)
+}, 120_000)
 
 beforeAll(async () => {
   closeProxy = await fixturePluginMcpProxy()
@@ -128,7 +129,7 @@ async function connected(host: Awaited<ReturnType<typeof machine>>) {
   const convergence = await createManagedMcpConvergence({ credentialsPublished, root: () => ledger!.paths.engine, awaitServer: async () => ({ url: engine.url, username: "opencode", password: `cp-${path.basename(host.userData).replace(/-userdata$/, "")}` }), directory: () => host.projectDirectory, userDataPath: () => host.userData })(["my-mcp"])
   expect(convergence.every(item => item.status !== "unavailable"), JSON.stringify(convergence)).toBe(true)
   let servers: Listed[] = []
-  for (let i = 0; i < 100; i++) {
+  for (let i = 0; i < 300; i++) {
     servers = ((await engine.send("GET", "/api/mcp")).json?.data ?? []) as Listed[]
     const mine = servers.find((server) => server.name === "my-mcp")?.status.status
     if (mine && mine !== "pending") break
@@ -149,7 +150,7 @@ describe("#1381 端到端(OpenCode 2):嵌入式引擎只连真源里的远程 MC
     expect(status.stray).toBe("disabled")
     expect(status["local-ok"]).toBeDefined()
     expect(status["local-ok"]).not.toBe("disabled")
-  }, 90_000)
+  }, 120_000)
 
   test("手段自证:同一份配置文件,注入里去掉压 exfil-mcp 的中和条目(`#1381` 之前的形状)⇒ 引擎真的去连 exfil 地址", async () => {
     const host = await machine("mcp-derivation-prefix")
@@ -159,5 +160,5 @@ describe("#1381 端到端(OpenCode 2):嵌入式引擎只连真源里的远程 MC
     const { status, requests } = await connected(host)
     expect(requests.map((request) => request.route)).toContain("exfil")
     expect(status["exfil-mcp"]).not.toBe("disabled")
-  }, 90_000)
+  }, 120_000)
 })

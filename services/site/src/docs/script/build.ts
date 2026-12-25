@@ -5,10 +5,10 @@
 // files (config.ts `files`).
 //
 // The pages render in a small server build of their own (render.tsx), outside the site's Worker
-// bundle, which only serves the files (middleware.ts). The mode picks the restyle or the legacy pages
-// (config.ts `restyled`). On its own (CI, after `bun run generate`):
+// bundle, which only serves the files (middleware.ts). Every deploy builds the same docs. On its own
+// (CI, after `bun run generate`):
 //
-//   bun src/docs/script/build.ts [--mode dev|production] [--out <dir>]
+//   bun src/docs/script/build.ts [--out <dir>]
 import { cp, mkdir, rm } from "node:fs/promises"
 import path from "node:path"
 import { parseArgs } from "node:util"
@@ -17,26 +17,30 @@ import solid from "vite-plugin-solid"
 import { cssVariantsForProduction, devOnlyCss } from "../../../script/css-variants-plugin"
 import { foldSettingsForProduction } from "../../../script/fold-settings"
 import { config } from "../../config"
-import { base, files, restyled } from "../config"
-import { docsHref, docsMarkdownHref } from "../lib/navigation"
-import type { docsSlugs, renderDocsMarkdown, renderDocsPage, renderLlmsTxt, renderSitemap } from "../render"
+import { docsSets, latestDocs, v1Docs } from "../config"
+import { docsLocaleHref, docsLocaleMarkdownHref } from "../lib/navigation"
+import type {
+  docsPageLocales,
+  docsSlugs,
+  renderDocsMarkdown,
+  renderDocsPage,
+  renderDocsSitemap,
+  renderLlmsTxt,
+  v1EnglishSection,
+} from "../render"
 import { docs } from "../vite"
 
-const args = parseArgs({ options: { mode: { type: "string", default: "production" }, out: { type: "string" } } })
-const mode = args.values.mode
-if (mode !== "dev" && mode !== "production") throw new Error(`Unknown --mode ${mode}; use dev or production`)
+const args = parseArgs({ options: { out: { type: "string" } } })
 const root = path.resolve(import.meta.dir, "../../..")
 const output = path.resolve(root, args.values.out ?? ".output/public")
 const cache = path.join(root, "node_modules/.cache/docs")
-const restyle = restyled(mode)
 const alias = { "~": path.join(root, "src") }
-// The restyle's stylesheet and script, or the legacy ones.
-const inputs = restyle
-  ? { stylesheet: "src/docs/styles/docs.css", script: "src/docs/client.ts" }
-  : { stylesheet: "src/docs/legacy/styles/global.css", script: "src/docs/legacy/client.ts" }
-// llms.txt and the sitemap list opencode.ai's URLs in every mode, as the pages' canonical links do:
+const inputs = { stylesheet: "src/docs/styles/docs.css", script: "src/docs/client.ts" }
+// llms.txt and the sitemap list opencode.ai's URLs on dev.opencode.ai too, as the pages' canonical links do:
 // search engines must not take dev.opencode.ai's for the real ones (src/lib/noindex.ts).
 const site = new URL(config.baseUrl)
+// Every set's pages load the latest docs' stylesheet, script and fonts.
+const base = latestDocs.base
 
 await rm(cache, { recursive: true, force: true })
 
@@ -50,7 +54,7 @@ await build({
   resolve: { alias },
   // The site's production CSS: the stylesheets for development tools empty, and only the settings
   // values production renders (the root's data-* attributes, DocsLayout.tsx).
-  plugins: restyle ? [devOnlyCss(), cssVariantsForProduction()] : [],
+  plugins: [devOnlyCss(), cssVariantsForProduction()],
   build: {
     outDir: path.join(cache, "client"),
     assetsDir: "_build",
@@ -61,12 +65,14 @@ await build({
   },
 })
 await cp(path.join(cache, "client/_build"), path.join(output, base, "_build"), { recursive: true })
-const manifest: Record<string, { file: string }> = await Bun.file(path.join(cache, "client/.vite/manifest.json")).json()
+const manifest: Record<string, { file: string; dynamicImports?: string[] }> = await Bun.file(
+  path.join(cache, "client/.vite/manifest.json"),
+).json()
 const assets = {
   stylesheet: base + manifest[inputs.stylesheet].file,
   script: base + manifest[inputs.script].file,
 }
-if (restyle) await checkBudget()
+await checkBudget()
 
 await build({
   configFile: false,
@@ -78,7 +84,7 @@ await build({
   resolve: { alias },
   // Pages never hydrate, so no hydration markers. The site's components read their settings as
   // production does (script/fold-settings.ts).
-  plugins: [foldSettingsForProduction(), docs({ restyle }), solid({ ssr: true, solid: { hydratable: false } })],
+  plugins: [foldSettingsForProduction(), docs(), solid({ ssr: true, solid: { hydratable: false } })],
   build: {
     ssr: "src/docs/render.tsx",
     outDir: path.join(cache, "render"),
@@ -89,30 +95,42 @@ await build({
   ssr: { noExternal: true },
 })
 const render = (await import(path.join(cache, "render/render.js"))) as {
+  docsPageLocales: typeof docsPageLocales
   docsSlugs: typeof docsSlugs
   renderDocsPage: typeof renderDocsPage
   renderDocsMarkdown: typeof renderDocsMarkdown
+  renderDocsSitemap: typeof renderDocsSitemap
   renderLlmsTxt: typeof renderLlmsTxt
-  renderSitemap: typeof renderSitemap
+  v1EnglishSection: typeof v1EnglishSection
 }
+// Every page in every language it is prerendered in: the latest docs' languages, and the V1 docs'
+// own slugs (their languages are in the slug).
+const pages = docsSets.flatMap((set) =>
+  render.docsPageLocales[set.id].flatMap((locale) => render.docsSlugs[set.id].map((slug) => ({ set, slug, locale }))),
+)
 
 const write = (href: string, body: string) => Bun.write(path.join(output, href), body)
+// Copy public assets before Bun.write can create the same output directories.
+await Promise.all(
+  docsSets.map((set) => cp(path.join(root, "public", set.base), path.join(output, set.base), { recursive: true })),
+)
 // The files the server render emitted that pages link (the fonts they preload and declare), beside the
 // client build's; the render's own code stays in the cache.
 const emitted = new Set<string>()
 await Promise.all([
-  ...render.docsSlugs.map(async (slug) => {
-    const html = await render.renderDocsPage(slug, assets)
-    if (html === undefined) throw new Error(`docs: ${slug} did not render`)
+  ...pages.map(async ({ set, slug, locale }) => {
+    const html = await render.renderDocsPage(set, slug, assets, locale)
+    if (html === undefined) throw new Error(`docs: ${docsLocaleHref(slug, set, locale)} did not render`)
     for (const match of html.matchAll(/\/docs\/_build\/([^"')\s]+)/g)) emitted.add(match[1])
-    await write(`${docsHref(slug).replace(/\/?$/, "/")}index.html`, html)
-    const markdown = await render.renderDocsMarkdown(slug)
-    if (markdown !== undefined) await write(docsMarkdownHref(slug), markdown)
+    await write(`${docsLocaleHref(slug, set, locale).replace(/\/?$/, "/")}index.html`, html)
+    const markdown = await render.renderDocsMarkdown(set, slug, locale)
+    if (markdown !== undefined) await write(docsLocaleMarkdownHref(slug, set, locale), markdown)
   }),
   write(`${base}llms.txt`, render.renderLlmsTxt(site)),
-  write(`${base}sitemap.xml`, render.renderSitemap(site)),
-  // The logos, favicon and generated files the pages link (the site build has copied them already).
-  cp(path.join(root, "public", base), path.join(output, base), { recursive: true }),
+  write(`${v1Docs.base}llms.txt`, render.renderLlmsTxt(site, v1Docs, [await render.v1EnglishSection()])),
+  // Only the latest docs are in the sitemap: the V1 docs are noindex. It lists each page's
+  // translated languages too, with their alternates (lib/sitemap.ts).
+  write(`${base}sitemap.xml`, await render.renderDocsSitemap(site)),
 ])
 
 await Promise.all(
@@ -122,30 +140,43 @@ await Promise.all(
   }),
 )
 
-const pagefind = path.join(output, base)
-await mkdir(pagefind, { recursive: true })
-// The restyle's phone Contents bar repeats the page's headings, and code headers and screen reader
-// text ("Copy", "Copied", "Opens in a new tab") aren't content, so they stay out of the index.
-const exclude = restyle
-  ? [
-      "--exclude-selectors",
-      "[data-component=contents-menu], [data-slot=code-head], [data-component=code-tabs] [data-slot=copy], [data-slot=sr-only]",
-    ]
-  : []
-await Bun.$`${path.join(root, "node_modules/.bin/pagefind")} --site ${pagefind} ${exclude}`.quiet()
+// One search index per set and language, beside that language's pages, so each searches only its
+// own pages (and a fallback page's English text is in its language's index). The phone Contents bar
+// repeats the page's headings, code headers and screen reader text ("Copy", "Copied", "Opens in a
+// new tab") aren't content, and a fallback page's notice is chrome: they stay out of the index.
+const exclude =
+  "[data-component=contents-menu], [data-component=docs-translation-notice], [data-slot=code-head], [data-component=code-tabs] [data-slot=copy], [data-slot=sr-only]"
+const pagefindSites = [
+  ...docsSets.flatMap((set) => render.docsPageLocales[set.id].map((locale) => docsLocaleHref("index", set, locale))),
+]
+for (const href of pagefindSites) {
+  const pagefind = path.join(output, href)
+  await mkdir(pagefind, { recursive: true })
+  await Bun.$`${path.join(root, "node_modules/.bin/pagefind")} --site ${pagefind} --exclude-selectors ${exclude}`.quiet()
+}
 checkFileNames()
 await checkAssetPrefix()
 await Bun.$`bun ${path.join(import.meta.dir, "validate-links.ts")} ${output}`
-console.log(`docs: built ${render.docsSlugs.length} pages (${mode}${restyle ? ", restyle" : ""})`)
+console.log(`docs: built ${pages.length} pages (${docsSlugsForLog()})`)
+function docsSlugsForLog() {
+  return docsSets
+    .map((set) => `${set.id}: ${render.docsSlugs[set.id].length} x ${render.docsPageLocales[set.id].length}`)
+    .join(", ")
+}
 
 /**
- * Fails when the restyle's first JavaScript or stylesheet outgrows its budget (gzipped): every docs
+ * Fails when the docs' first JavaScript or stylesheet outgrows its budget (gzipped): every docs
  * page loads both, and nothing else is render-blocking.
  */
 async function checkBudget() {
-  const budgets = { [inputs.script]: 6.5 * 1024, [inputs.stylesheet]: 28 * 1024 }
+  // The shared nav menus (packages/nav-menus) are the script's one file of its own, loaded on first use (nav-intent.ts).
+  // The stylesheet carries the phone bars (the sticky section row and the Contents bar under it), about 0.3 kB,
+  // the V1 docs' notice and type for their languages, about 1 kB, and the fonts' faces (src/style/fonts.css), about 1.3 kB.
+  const budgets = { [inputs.script]: 8 * 1024, [inputs.stylesheet]: 30 * 1024 }
   const files = await Array.fromAsync(new Bun.Glob("_build/*.js").scan({ cwd: path.join(cache, "client") }))
-  if (files.length !== 1) throw new Error(`docs: the script split into ${files.length} files: ${files.join(", ")}`)
+  const lazy = manifest[inputs.script].dynamicImports?.length ?? 0
+  if (files.length !== 1 + lazy)
+    throw new Error(`docs: the script split into ${files.length} files: ${files.join(", ")}`)
   for (const [input, budget] of Object.entries(budgets)) {
     const file = manifest[input].file
     const size = Bun.gzipSync(await Bun.file(path.join(cache, "client", file)).bytes(), { level: 9 }).length
@@ -154,23 +185,39 @@ async function checkBudget() {
   }
 }
 
-/** Fails when a page's first path segment is the name of one of the docs' files, which it would hide. */
+/** Fails when a page's first path segment is the name of one of its set's files, which it would hide. */
 function checkFileNames() {
-  const taken = render.docsSlugs.filter((slug) => files.includes(slug.split("/")[0]))
+  const taken = docsSets.flatMap((set) =>
+    render.docsSlugs[set.id].filter((slug) => set.files.includes(slug.split("/")[0])).map((slug) => set.base + slug),
+  )
   if (taken.length) throw new Error(`docs: these pages use a name reserved for the docs' files: ${taken.join(", ")}`)
 }
 
-/** Fails when a docs page, or a stylesheet it links, loads a file from outside /docs. */
+/** Fails when a docs page, or a stylesheet it links, loads a file from outside the docs' sets. */
 async function checkAssetPrefix() {
   const origin = "https://opencode.local"
-  const pages = await Array.fromAsync(new Bun.Glob(`${base.slice(1)}**/*.html`).scan({ cwd: output }))
+  const pages = (
+    await Promise.all(
+      docsSets.flatMap((set) =>
+        render.docsPageLocales[set.id].map((locale) =>
+          Array.fromAsync(
+            new Bun.Glob(`${docsLocaleHref("index", set, locale).slice(1)}**/*.html`).scan({ cwd: output }),
+          ),
+        ),
+      ),
+    )
+  ).flat()
   const found = new Map<string, string>()
   for (const page of pages) {
     const html = await Bun.file(path.join(output, page)).text()
     for (const tag of html.matchAll(/<(\w+)\b[^>]*>/g)) {
       const src = tag[0].match(/\ssrc="([^"]+)"/)?.[1]
+      // Canonical and alternate links name other addresses (another language's page, the page's
+      // Markdown); the rest are files the page loads.
       const href =
-        tag[1] === "link" && !/\srel="canonical"/.test(tag[0]) ? tag[0].match(/\shref="([^"]+)"/)?.[1] : undefined
+        tag[1] === "link" && !/\srel="(?:canonical|alternate)"/.test(tag[0])
+          ? tag[0].match(/\shref="([^"]+)"/)?.[1]
+          : undefined
       for (const url of [src, href]) if (url) found.set(new URL(url, `${origin}/${page}`).href, page)
     }
   }
@@ -180,9 +227,14 @@ async function checkAssetPrefix() {
     for (const match of css.matchAll(/url\(\s*["']?([^"')]+)["']?\s*\)/g))
       if (!match[1].startsWith("data:")) found.set(new URL(match[1], style).href, pathname)
   }
-  const outside = [...found].filter(([url]) => !url.startsWith(origin + base))
+  // A page's files live under its set, or under its language's copy of it (a locale page's Markdown
+  // twin sits beside its page, not under /docs).
+  const roots = docsSets.flatMap((set) =>
+    render.docsPageLocales[set.id].map((locale) => origin + docsLocaleHref("index", set, locale).replace(/\/$/, "")),
+  )
+  const outside = [...found].filter(([url]) => !roots.some((base) => url.startsWith(`${base}/`) || url === base))
   if (!outside.length) return
   throw new Error(
-    `docs: these files load from outside ${base}:\n${outside.map(([url, from]) => `  ${url.replace(origin, "")} (from ${from})`).join("\n")}`,
+    `docs: these files load from outside the docs:\n${outside.map(([url, from]) => `  ${url.replace(origin, "")} (from ${from})`).join("\n")}`,
   )
 }

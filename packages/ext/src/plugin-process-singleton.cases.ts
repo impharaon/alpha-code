@@ -4,7 +4,7 @@
 // OpenCode 2 给每个 Location 各求值一次 ext(开工实测;Node 下 URL 带递增的 `?__opencode_reload=`)。这里用两个不同的 URL
 // 求值同一个模块两次,模拟两个 Location。
 import { expect, test } from "bun:test"
-import { buildReloadRequest, parseCodePuppySidecarInbound } from "../../ui-mac/src/main/codepuppy-sidecar-messages"
+import { buildReloadRequest, parseCodePuppySidecarInbound } from "../host/main/codepuppy-sidecar-messages"
 
 const sent: unknown[] = []
 const listeners: Array<(event: { data: unknown }) => void> = []
@@ -45,7 +45,7 @@ test("#2000 item 21: a bundled declaration decoded by one evaluation is reused b
   writeFileSync(file, text)
   const parse = JSON.parse
   let parses = 0
-  JSON.parse = ((value: string, reviver?: Parameters<typeof JSON.parse>[1]) => {
+  JSON.parse = ((value: string, reviver?: (this: any, key: string, value: any) => any) => {
     if (value === text) parses += 1
     return parse(value, reviver)
   }) as typeof JSON.parse

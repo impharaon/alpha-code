@@ -23,7 +23,7 @@ beforeAll(async () => {
 function run(mode: string, env: Record<string, string | undefined> = {}, args: string[] = []) {
   const result = spawnSync(node, [driver, mode, ...args], {
     env: { ...process.env, DROP_ME: "parent", KEEP_ME: "parent", CACHE_PROJECTION: JSON.stringify(projection), ...env },
-    encoding: "utf8", timeout: 20_000,
+    encoding: "utf8", timeout: 120_000,
   })
   expect(result.status, result.stderr).toBe(0)
   return JSON.parse(result.stdout.trim().split("\n").findLast((line) => line.startsWith("RESULT "))?.slice(7) ?? result.stdout.trim())

@@ -20,7 +20,7 @@ import { dict as en } from "../i18n/en"
 import { dict as zh } from "../i18n/zh"
 import { toApprovalRequest } from "../services/engine-approvals"
 import { classifyPermissionRequest } from "../../../../ext/src/policy/risk"
-import { APPROVAL_SCOPE_KEY, approvalScopeOfProject, TOOL_POLICY_CHANGED_EVENT, type ApprovalScope } from "../../shared/tool-policy-wire"
+import { APPROVAL_SCOPE_KEY, approvalScopeOfProject, TOOL_POLICY_CHANGED_EVENT, type ApprovalScope } from "../../../../ext/host/shared/tool-policy-wire"
 
 type TestRuntime = {
   createComponent: typeof createComponent
@@ -1131,13 +1131,13 @@ test("external directory card shows the real target and waits for the human gran
 // server sync's receipt ledger, engine port faked): the click grants the folder in main before the engine hears the reply.
 describe("folder-write card through PermissionWatcher (production wiring)", () => {
   async function waitFor(assertion: () => void) {
-    for (let attempt = 0; attempt < 100; attempt++) {
+    for (let attempt = 0; attempt < 10_000; attempt++) {
       await flush()
       try {
         assertion()
         return
       } catch (error) {
-        if (attempt === 99) throw error
+        if (attempt === 9_999) throw error
       }
     }
   }

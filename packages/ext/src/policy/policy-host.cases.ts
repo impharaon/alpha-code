@@ -12,7 +12,7 @@ import { createHash } from "node:crypto"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { publishTestBootstrap, unpublishTestBootstrap } from "../../../ui-mac/test-component/codepuppy-bootstrap-fixture"
+import { publishTestBootstrap, unpublishTestBootstrap } from "../../test-fixtures/codepuppy-bootstrap"
 import { tryCodePuppyBootstrap } from "../../../util/src/codepuppy-bootstrap"
 
 export const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), "codepuppy-policy-host-"))
@@ -106,6 +106,7 @@ const { Npm } = await resolve("@opencode/util/npm")
 export const { Plugin } = await load("src/plugin.ts")
 export const { PluginHooks } = await load("src/plugin/hooks.ts")
 export const { Tool } = await load("src/tool.ts")
+export const { PermissionPolicy } = await load("src/permission/policy.ts")
 export const { Permission } = await load("src/permission.ts")
 export const { PermissionSaved } = await load("src/permission/saved.ts")
 export const { Agent } = await load("src/agent.ts")
@@ -161,8 +162,7 @@ const nodes = {
   SharedCache: (await load("src/shared-cache.ts")).SharedCache,
   SubagentJob: (await load("src/session/subagent-job.ts")).SubagentJob,
   InstructionEntry: (await load("src/session/instruction-entry.ts")).InstructionEntry,
-  PersistentPty: (await load("src/persistent-pty.ts")).PersistentPty,
-  ReadToolFileSystem: (await load("src/tool/read-filesystem.ts")).ReadToolFileSystem,
+  PersistentPty: (await load("src/persistent-pty/index.ts")).PersistentPty,
   SessionInstructions: (await load("src/session/instructions.ts")).SessionInstructions,
   LocationServiceMap: (await load("src/location-service-map.ts")).LocationServiceMap,
   Reference: (await load("src/reference.ts")).Reference,
@@ -173,7 +173,23 @@ const nodes = {
   WebSearch: (await load("src/websearch.ts")).WebSearch,
   Worktree: (await load("src/worktree.ts")).Worktree,
   WorktreeStrategies: (await load("src/worktree/strategies.ts")).WorktreeStrategies,
+  // OpenCode 2.6.7: what its builtin plugins newly need (packages/core/test/plugin/fixture.ts lists the same nodes).
+  App: (await load("src/app.ts")).App,
+  Automation: (await load("src/automation.ts")).Automation,
+  BlobStore: (await load("src/blob-store.ts")).BlobStore,
+  Flag: (await load("src/flag.ts")).Flag,
+  Identity: (await load("src/identity.ts")).Identity,
+  Machines: (await load("src/machine/machines.ts")).Machines,
+  ModelsDev: (await load("src/models-dev.ts")).ModelsDev,
+  ProviderRefresh: (await load("src/plugin/provider/refresh.ts")).ProviderRefresh,
+  PushList: (await load("src/push/list.ts")).PushList,
+  PushSender: (await load("src/push/sender.ts")).PushSender,
+  RipgrepBinary: (await load("src/ripgrep/binary.ts")).RipgrepBinary,
+  SessionInbox: (await load("src/session/inbox.ts")).SessionInbox,
+  SessionRunnerModel: (await load("src/session/runner/model.ts")).SessionRunnerModel,
+  VideoGeneration: (await load("src/video-generation.ts")).VideoGeneration,
 }
+const { aiHttpClient } = await load("src/effect/app-node-platform.ts")
 const { tempLocationLayer } = await load("test/fixture/location.ts")
 const { emptyMcp } = await load("test/fixture/mcp.ts")
 const { State } = await load("src/state.ts")
@@ -187,6 +203,8 @@ const npmLayer = Layer.succeed(
     resolve: (name: string) => Effect.succeed({ directory: "", name }),
     check: () => Effect.succeed(false),
     update: (name: string) => Effect.succeed({ directory: "", name }),
+    follows: () => Effect.succeed(false),
+    reject: () => Effect.succeed(false),
     which: () => Effect.undefined,
   }),
 )
@@ -270,7 +288,6 @@ export const HostLayer = AppNodeBuilder.build(
     nodes.SharedCache.node,
     nodes.InstructionEntry.node,
     nodes.PersistentPty.node,
-    nodes.ReadToolFileSystem.node,
     nodes.SessionInstructions.node,
     nodes.LocationServiceMap.node,
     Permission.node,
@@ -286,13 +303,33 @@ export const HostLayer = AppNodeBuilder.build(
     nodes.WebSearch.node,
     nodes.Worktree.node,
     nodes.WorktreeStrategies.node,
+    nodes.App.node,
+    nodes.Automation.node,
+    nodes.BlobStore.node,
+    nodes.Flag.node,
+    nodes.Identity.node,
+    nodes.Machines.node,
+    nodes.ModelsDev.node,
+    nodes.ProviderRefresh.node,
+    nodes.PushList.node,
+    nodes.PushSender.node,
+    nodes.RipgrepBinary.node,
+    nodes.SessionInbox.node,
+    nodes.SessionRunnerModel.node,
+    nodes.VideoGeneration.node,
+    aiHttpClient,
   ]),
   [
+    // The channel Code Puppy's engine is built with (packages/ext/scripts/build-engine.ts). A source run is `local`, where OpenCode
+    // turns its experimental flags on; one of them moves shell and the file tools into Code Mode.
+    nodes.App.node.replace(nodes.App.layer({ channel: "latest" })),
     Location.node.replace(tempLocationLayer),
     Npm.node.replace(npmLayer),
     nodes.Config.node.replace(configLayer),
     Mcp.node.replace(configuredMcpLayer),
     nodes.Generate.node.replace(generateLayer),
+    // Watches in memory: no policy case is about watching, and the native module can end the process (plugin-host.harness.ts).
+    nodes.Watcher.node.replace(nodes.Watcher.testLayer),
     offlineModels,
   ],
 ).pipe(Layer.provideMerge(configLayer))

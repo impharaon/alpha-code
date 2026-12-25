@@ -18,6 +18,10 @@ pub const REAUTH_COMMAND: &str = "account.reauth";
 pub const REFRESH_COMMAND: &str = "account.refresh";
 /// Command id of the button that opens the wallet.
 pub const OPEN_WALLET_COMMAND: &str = "account.wallet.open";
+/// Command id of the button that closes it.
+pub const CLOSE_WALLET_COMMAND: &str = "account.wallet.close";
+/// Key of the place the page of the open wallet is drawn in.
+pub const WALLET_VIEW_KEY: &str = "account/wallet-view";
 
 /// The service region an account belongs to.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -176,6 +180,8 @@ pub enum FeatureAction {
     /// Open the browser sign-in for `edition`.
     SignIn(AccountEditionChoice),
     CancelSignIn,
+    /// Close the wallet the window shows.
+    CloseWallet,
     SignOut {
         epoch: AccountEpoch,
     },
@@ -345,15 +351,20 @@ fn signed_in(
     nodes
 }
 
-/// The open wallet. No view of this build draws its page, so this says so, and where the account's
-/// wallet is.
+/// The open wallet: where it is, and the place for its page.
 fn open_wallet(address: &str) -> Node {
     Node::Section {
         key: "account/wallet-session",
         title_message: Message::AccountWalletOpen.key(),
         children: vec![
-            Node::Notice { key: "account/wallet-not-drawn", message: Message::AccountWalletUnavailable.key() },
-            Node::Text { key: "account/wallet-address", text: address.to_owned() },
+            Node::Row {
+                key: "account/wallet-actions",
+                children: vec![
+                    Node::Text { key: "account/wallet-address", text: address.to_owned() },
+                    button("account/wallet-close", Message::AccountWalletClose, CLOSE_WALLET_COMMAND),
+                ],
+            },
+            Node::NativeRegion { key: WALLET_VIEW_KEY },
         ],
     }
 }
@@ -411,6 +422,7 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
                 SWITCH_ACCOUNT_COMMAND => Some(FeatureAction::SwitchAccount { epoch }),
                 REFRESH_COMMAND => Some(FeatureAction::RefreshAccount { epoch }),
                 OPEN_WALLET_COMMAND => Some(FeatureAction::OpenWallet { epoch }),
+                CLOSE_WALLET_COMMAND => props.wallet.is_some().then_some(FeatureAction::CloseWallet),
                 REAUTH_COMMAND => reauth_required.then_some(FeatureAction::Reauthenticate { epoch }),
                 _ => (Command::from_id_str(id) == Some(Command::AccountSignOut))
                     .then_some(FeatureAction::SignOut { epoch }),

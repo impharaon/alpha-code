@@ -5,7 +5,7 @@
 // C 引擎 `patch` 新建(`metadata.files[].type === "add"`)。B、C 只收「文档类型」(viewerPlanFor 的结论),编码对话里的源码与
 // 配置在审查面板。身份 = 会话目录内的 POSIX 相对路径,同一路径只留最近一次。
 import type { Message, Part, ToolPart } from "../../../../shared/engine-types"
-import { normalizePosixPath } from "../../../../shared/attachment-path"
+import { normalizePosixPath } from "../../../../../../ext/host/shared/attachment-path"
 import { DOCUMENT_WORK_DIR, documentArtifactFromMetadata, documentOutcomeFromMetadata, type DocumentOutcome } from "../../../../../../util/src/codepuppy-document"
 import { isDocumentTool, openTargetOf, taskCardInfoOf, toolCardDispatchOf } from "../../session-timeline/cards/tool-card-model"
 import { splitViewerPath, viewerPlanFor } from "../files/file-viewer-core"

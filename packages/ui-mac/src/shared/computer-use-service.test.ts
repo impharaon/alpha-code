@@ -15,7 +15,7 @@ import {
   isComputerUseExposedTool,
   stripOutputFileArguments,
   type RawCuaTool,
-} from "./computer-use-service"
+} from "../../../ext/host/shared/computer-use-service"
 
 const SAMPLE = path.join(import.meta.dir, "..", "main", "fixtures", "cua-mcp", "describe-darwin.json")
 const sample = () => JSON.parse(readFileSync(SAMPLE, "utf8")) as { tools: RawCuaTool[] }

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { createNetworkEgressFeed } from "./network-egress"
-import type { EgressApproval, EgressChange, NetworkEgressApi, Result } from "../../shared/network-egress-wire"
+import type { EgressApproval, EgressChange, NetworkEgressApi, Result } from "../../../../ext/host/shared/network-egress-wire"
 
 test("先订阅再拉取；读取期间的失效重拉，销毁后的旧结果不进入其它会话", async () => {
   let listener: ((event: EgressChange) => void) | undefined

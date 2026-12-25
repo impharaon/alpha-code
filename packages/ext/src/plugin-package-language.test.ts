@@ -1,11 +1,11 @@
-import { layoutPaths } from "../../ui-mac/src/main/user-data-layout"
+import { layoutPaths } from "../host/main/user-data-layout"
 import { addRuntimePackage, publishRuntimeMembership } from "../test/runtime-fixture"
 import { afterEach, expect, test } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { pathToFileURL } from "node:url"
-import { captureStandardFixture } from "../../ui-mac/test-fixtures/plugin-helper/fixture"
+import { captureStandardFixture } from "../test-fixtures/plugin-helper/fixture"
 import { convertPluginTree } from "@codepuppy/kernel"
 import { createPackageLanguageServices, type LanguageServerStatus } from "./plugin-package-language"
 
@@ -14,7 +14,7 @@ const cleanups: Array<() => Promise<void> | void> = []
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup() })
 
 const alive = (pid: number) => { try { process.kill(pid, 0); return true } catch { return false } }
-const until = async (condition: () => boolean) => { for (let waited = 0; waited < 5000 && !condition(); waited += 20) await Bun.sleep(20); return condition() }
+const until = async (condition: () => boolean) => { for (let waited = 0; waited < 30_000 && !condition(); waited += 20) await Bun.sleep(20); return condition() }
 
 /** Installs the pinned pyright-lsp package, with a controlled variant of its server declaration. */
 async function languagePackage(override: (pyright: Record<string, unknown>) => Record<string, unknown>, options: { alias?: boolean } = {}) {

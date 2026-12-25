@@ -22,8 +22,8 @@ use std::time::{Duration, Instant};
 use codepuppy_account::Command as AccountCommand;
 use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, RunPhase, ScheduleSpec, TurnOutcome};
 use codepuppy_contracts::entities::{
-    AccountEpoch, ApprovalRequestId, AutomationId, EngineGeneration, EnginePurpose, InboxItemId, ServerOwner,
-    SessionId, WindowId,
+    AccountEpoch, ApprovalRequestId, AutomationId, CanonicalDirectory, EngineGeneration, EnginePurpose, InboxItemId,
+    ServerOwner, SessionId, WindowId,
 };
 use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::models::{EngineModelFacts, ModelSource, ProviderId};
@@ -41,9 +41,11 @@ use codepuppy_desktop::{
     HostError, HostSeams, LazyEngine, Surface, WindowShell, compose_for_profile,
 };
 use codepuppy_engine::{ConnectionPhase, EngineApproval, EngineLiveNotification, ManagedLimits, ManagedNodeRuntime};
+use codepuppy_permissions::directory_fence::folder_rule;
 use codepuppy_permissions::egress_cua::EgressDestination;
 use codepuppy_permissions::fingerprint::{ApprovalAction, OutboundTransport};
-use codepuppy_platform::{HostTarget, ProcessSpec, host_target};
+use codepuppy_permissions::rules::{AccountPartition, PolicyPartition, SavedAt, WorkspacePartition};
+use codepuppy_platform::{HostTarget, ProcessSpec, RunningInstance, host_target};
 use codepuppy_session::SessionTimeline;
 use codepuppy_session::timeline::{
     EventSeq, ExecutionStatus, HistoryExecution, HistorySnapshot, LiveEvent, MessageRole, TimelineEvent,
@@ -71,10 +73,18 @@ fn save_own_key(host: &DesktopHost) {
     host.account_changed();
 }
 
-/// A signed-in host over `root` whose last engine run registered the platform model.
+/// A signed-in host over `root`, whose engine registers the platform model once it runs.
 fn signed_in_host(root: &TempRoot, outside: &Outside) -> (DesktopHost, WindowId, Runtime<WindowShell>) {
-    write_engine_models(&root.compose(), &[(PLATFORM, "fable")]);
-    outside.engine.registers(&[(PLATFORM, "fable")]);
+    signed_in_host_with(root, outside, &[(PLATFORM, "fable")])
+}
+
+/// [`signed_in_host`] whose engine registers `models`.
+fn signed_in_host_with(
+    root: &TempRoot,
+    outside: &Outside,
+    models: &[(&str, &str)],
+) -> (DesktopHost, WindowId, Runtime<WindowShell>) {
+    outside.engine.registers(models);
     let host = outside.start(root);
     let (window, rt) = open_drawn(&host, Surface::Models);
     sign_in(&host, outside, window, SUBJECT);
@@ -166,6 +176,41 @@ fn an_engine_that_does_not_start_leaves_nothing_sent_and_the_next_press_asks_aga
     assert!(!says_engine_offline(&host, window));
 }
 
+/// AC-21: whoever is told to connect again when a part of the application is gone tries that for ever.
+#[test]
+fn a_part_of_the_application_that_is_gone_is_named_in_the_window() {
+    let root = TempRoot::new("c4-part-gone", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let (host, window, _rt) = signed_in_host(&root, &outside);
+    let says = || match host.page(window).unwrap().find("models/send-blocked") {
+        Some(Node::Alert { message, .. }) => Some(*message),
+        _ => None,
+    };
+    let parts = [
+        ("engine-node-missing", Message::ConversationNodeMissing),
+        ("engine-files-missing", Message::ConversationEngineIncomplete),
+        ("engine-not-installed", Message::ConversationEngineIncomplete),
+    ];
+    // The engine was whole before, so it is known which models it has.
+    host.models_action(window, ModelsAction::TogglePicker).unwrap();
+    poll_until(&host, "the models", |host| host.models_snapshot().engine.facts != EngineModelFacts::NotReady);
+    host.models_action(window, ModelsAction::TogglePicker).unwrap();
+    poll_until(&host, "the idle stop", |_| {
+        outside.idle();
+        outside.engine.stop_count() == 1
+    });
+    for (starts, (code, message)) in (2..).zip(parts) {
+        outside.engine.fail_next_start(code);
+        press_send(&host, window, "keep me");
+        poll_until(&host, "the refusal", |host| {
+            outside.engine.start_count() == starts && host.pending_background_jobs() == 0
+        });
+        assert_eq!(says(), Some(message.key()), "{code}");
+        assert_eq!(host.draft(window), "keep me");
+    }
+    assert!(outside.engine.prompts.submitted().is_empty());
+}
+
 #[test]
 fn two_windows_share_one_start_and_a_closed_window_takes_nothing_from_the_other() {
     let root = TempRoot::new("c4-two-windows", BuildChannel::Dev);
@@ -212,7 +257,7 @@ fn a_running_turn_keeps_the_engine_and_idleness_reclaims_it_without_forgetting_a
     poll_until(&host, "the idle stop", |_| outside.engine.stop_count() == 1);
     poll_until(&host, "dormancy", |host| engine_states(host).iter().all(|state| *state == RuntimeState::Dormant));
     assert_eq!((host.account_snapshot(), host.settings_snapshot()), before, "reclaiming loses no authorization");
-    assert_eq!(host.status().models, Message::StatusReady, "what the last engine registered is still offered");
+    assert_eq!(host.window_models(window).send_block, None, "what the last engine registered is still offered");
 
     press_send(&host, window, "more work");
     host.flush_background();
@@ -276,6 +321,49 @@ fn an_unconfirmed_prompt_keeps_the_engine_for_as_long_as_its_window_can_look_for
         outside.idle();
         poll_until(&host, "the idle stop", |_| outside.engine.stop_count() == 1);
         assert_eq!(outside.engine.prompts.submitted().len(), 1, "it is never sent again");
+    }
+}
+
+/// The first prompt of a chat waits, for the engine to start or for its answer, and the user begins another
+/// new chat. What was sent stays with its own chat and its own model; the late answer neither fills nor
+/// empties the new draft, and the window is not taken out of it.
+#[test]
+fn a_late_answer_finds_the_chat_it_is_for_and_not_the_new_chat_begun_meanwhile() {
+    for (name, starting) in [("late-start", true), ("late-answer", false)] {
+        let root = TempRoot::new(name, BuildChannel::Dev);
+        let outside = Outside::new(CountingEngine::managed());
+        let both = [(PLATFORM, "fable"), (BYOK, "deepseek-chat")];
+        let (host, window, _rt) = signed_in_host_with(&root, &outside, &both);
+        // The platform's model is picked; without a pick a chat runs on the one the user has a key of.
+        save_own_key(&host);
+        let picked = model_key(ModelSource::Platform, PLATFORM, "fable");
+        let gate = if starting { outside.engine.hold_starts() } else { outside.engine.prompts.hold() };
+        press_send(&host, window, "the first chat");
+        poll_until(&host, "the wait", |_| gate.entered() == 1);
+
+        host.conversation_action(window, ConversationAction::NewChat).unwrap();
+        assert_eq!(host.draft(window), "", "{name}: it begins empty");
+        assert_eq!(host.window_models(window).selected, None, "{name}: and without a pick");
+        host.conversation_action(window, ConversationAction::EditDraft(String::from("the second"))).unwrap();
+        gate.open();
+        poll_until(&host, "the first prompt", |host| {
+            outside.engine.prompts.submitted().len() == 1 && host.pending_background_jobs() == 0
+        });
+        assert_eq!(host.draft(window), "the second", "{name}");
+        assert_eq!(host.chat(window).unwrap().session, None, "{name}: the window stays where the user is");
+
+        host.models_action(window, ModelsAction::Send).unwrap();
+        poll_until(&host, "the second prompt", |_| outside.engine.prompts.submitted().len() == 2);
+        host.flush_background();
+        let sent = outside.engine.prompts.submitted();
+        let ran = |at: usize| (sent[at].text.as_str(), sent[at].model.clone());
+        assert_eq!(ran(0), ("the first chat", Some(picked.engine_ref())), "{name}");
+        assert_eq!(ran(1), ("the second", Some(model_ref(BYOK, "deepseek-chat"))), "{name}");
+        assert_ne!(sent[0].session_id, sent[1].session_id, "{name}");
+        assert_eq!(host.chat(window).unwrap().session, sent[1].session_id, "{name}");
+        // The first chat is there to be gone back to, on the model it was started with.
+        host.open_chat_session(window, sent[0].session_id.clone()).unwrap();
+        assert_eq!((host.draft(window), host.window_models(window).selected), (String::new(), Some(picked)), "{name}");
     }
 }
 
@@ -488,8 +576,8 @@ fn a_supervised_engine_process_ends_with_its_instance_and_with_a_start_that_fail
     assert_eq!(running.supervised(), 0);
 }
 
-/// The activator Production uses, on `script` as the engine's entry.
-fn managed(root: &TempRoot, folder: &TempRoot, script: &str) -> Arc<ManagedEngineActivator> {
+/// The activator Production uses, on `script` as the engine's entry, and the claim it was made for.
+fn managed(root: &TempRoot, folder: &TempRoot, script: &str) -> (Arc<ManagedEngineActivator>, RunningInstance) {
     std::fs::create_dir_all(&folder.path).unwrap();
     let entry = folder.path.join("engine.mjs");
     std::fs::write(&entry, script).unwrap();
@@ -507,7 +595,9 @@ fn managed(root: &TempRoot, folder: &TempRoot, script: &str) -> Arc<ManagedEngin
     let config =
         ManagedEngineConfig { install, home: Some(folder.path.join("home")), limits, memory_inject_disabled: false };
     let roots = EngineStorageRoots::IsolatedUnderDataRoot;
-    Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config).unwrap())
+    let instance = root.claim();
+    let activator = ManagedEngineActivator::new(&root.layout(), &roots, config, instance.ownership()).unwrap();
+    (Arc::new(activator), instance)
 }
 
 fn until(what: &str, done: impl Fn() -> bool) {
@@ -553,11 +643,11 @@ fn shown(host: &DesktopHost, session: &SessionId) -> (usize, Option<ExecutionSta
 fn what_a_real_engine_reports_reaches_the_timeline_and_the_end_of_a_turn_lets_the_engine_go() {
     let (root, folder) = (TempRoot::new("c4-live", BuildChannel::Dev), TempRoot::new("c4-live-app", BuildChannel::Dev));
     let outside = Outside::new(CountingEngine::managed());
-    write_engine_models(&root.compose(), &[(BYOK, "deepseek-chat")]);
-    let activator = managed(&root, &folder, &eventful_engine());
+    let (activator, instance) = managed(&root, &folder, &eventful_engine());
     let seams = HostSeams { engine: Some(activator.clone()), ..outside.seams() };
     let roots = EngineStorageRoots::IsolatedUnderDataRoot;
-    let composed = compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams).unwrap();
+    let composed =
+        compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams, instance).unwrap();
     let host = composed.desktop_host(outside.config());
     let (window, mut rt) = open_drawn(&host, Surface::Models);
     poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
@@ -670,6 +760,7 @@ fn reports_about_approvals_and_models_reach_the_host_also_when_the_stream_missed
         execution: HistoryExecution::Idle,
         inbox: Vec::new(),
         last_agent: None,
+        last_model: None,
     };
     live.histories.lock().unwrap().insert(session.clone(), history);
     live.report(EngineLiveNotification::GapDetected { cursor: None });
@@ -699,7 +790,7 @@ fn reports_about_approvals_and_models_reach_the_host_also_when_the_stream_missed
 }
 
 #[test]
-fn a_stop_does_not_wait_for_a_prompt_on_its_way_and_a_full_lane_says_so_at_once() {
+fn a_stop_waits_for_no_prompt_and_for_no_full_lane_and_what_a_full_lane_refuses_is_said_at_once() {
     let root = TempRoot::new("c4-controls", BuildChannel::Dev);
     let outside = Outside::new(CountingEngine::managed());
     let (host, window, _rt) = signed_in_host(&root, &outside);
@@ -723,31 +814,43 @@ fn a_stop_does_not_wait_for_a_prompt_on_its_way_and_a_full_lane_says_so_at_once(
     slow.wait_entered(1);
     host.conversation_action(window, ConversationAction::Stop).unwrap();
     let stop = EngineControl::Interrupt { session: session.clone(), turn: None };
+    // The engine took it before the host looks again. That look is also the first one since this engine
+    // started, so it tells the engine which folders are open: work of its own, which the stop waits for as little.
+    let load = |lane| host.runtime_diagnostics().lane_loads()[lane];
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while load("control").unread == 0 {
+        assert!(Instant::now() < deadline, "the stop never ended: {:?}", host.runtime_diagnostics().lane_loads());
+        std::thread::yield_now();
+    }
     poll_until(&host, "the stop", |host| engine.controls.sent() == [stop.clone()] && host.engine_controls().len() == 1);
     assert_eq!(host.engine_controls(), [(stop.clone(), Ok(()))]);
-    assert_eq!((slow.entered(), host.pending_background_jobs()), (1, 1), "the prompt is still being sent");
+    let (prompt, control) = (load("prompt"), load("control"));
+    assert_eq!((slow.entered(), prompt.running, control.held()), (1, 1, 0), "the prompt is still being sent");
     slow.open();
     host.flush_background();
 
     // An engine that does not answer controls fills the lane: the press that finds no room is told
-    // so at once, and a stop that could not leave can be pressed again.
+    // so at once. The stop of the turn finds one all the same, behind what was asked before.
     host.session_live_event(session.clone(), started(2));
     let stuck = engine.controls.hold();
     let withdraw = |name: String| ConversationAction::CancelQueued(InboxItemId::new(name).unwrap());
     let busy = Err(HostError::Busy(TaskSubmitError::QueueFull));
     let taken = (0..200).take_while(|n| host.conversation_action(window, withdraw(format!("msg_{n}"))).is_ok()).count();
-    assert!((64..=65).contains(&taken), "the lane is bounded: {taken}");
     stuck.wait_entered(1);
-    host.conversation_action(window, withdraw("msg_more".to_owned())).ok();
+    let load = host.runtime_diagnostics().lane_loads()["control"];
+    assert_eq!((load.waiting, load.running), (taken - 1, 1), "{load:?}");
+    assert!(taken < load.capacity, "the lane is bounded, and the last places are for stopping");
     assert_eq!(host.conversation_action(window, withdraw("msg_late".to_owned())), busy);
-    assert_eq!(host.conversation_action(window, ConversationAction::Stop), busy);
-    assert_eq!(shown(&host, &session).1, Some(running.clone()), "nothing is being stopped");
+    host.conversation_action(window, ConversationAction::Stop).unwrap();
+    assert_eq!(shown(&host, &session).1, Some(ExecutionStatus::Stopping));
 
     // The engine answers again and refuses the stop: the window says why, and the turn is shown as
     // the engine has it.
     stuck.open();
     host.flush_background();
     assert_eq!(host.job_error(window), None);
+    assert_eq!(engine.controls.sent().last(), Some(&stop), "it left after what was asked before");
+    host.session_live_event(session.clone(), started(3));
     engine.controls.failures.lock().unwrap().push_back(ControlFailure::Refused);
     let history = HistorySnapshot {
         generation,
@@ -756,6 +859,7 @@ fn a_stop_does_not_wait_for_a_prompt_on_its_way_and_a_full_lane_says_so_at_once(
         execution: HistoryExecution::Running { turn_id: None },
         inbox: Vec::new(),
         last_agent: None,
+        last_model: None,
     };
     engine.live.histories.lock().unwrap().insert(session.clone(), history);
     host.conversation_action(window, ConversationAction::Stop).unwrap();
@@ -765,13 +869,13 @@ fn a_stop_does_not_wait_for_a_prompt_on_its_way_and_a_full_lane_says_so_at_once(
     assert_eq!(shown(&host, &session).1, Some(running));
     host.conversation_action(window, ConversationAction::Stop).unwrap();
     host.flush_background();
-    assert_eq!(engine.controls.sent().iter().filter(|control| **control == stop).count(), 3);
+    assert_eq!(engine.controls.sent().iter().filter(|control| **control == stop).count(), 4);
 }
 
 #[test]
 fn an_engine_process_that_dies_is_replaced_when_something_needs_it_and_not_before() {
     let (root, folder) = (TempRoot::new("c4-lost", BuildChannel::Dev), TempRoot::new("c4-lost-app", BuildChannel::Dev));
-    let activator = managed(&root, &folder, &protocol_engine());
+    let (activator, _instance) = managed(&root, &folder, &protocol_engine());
     let (engine, _clock) = lazy(activator.clone());
     let demand = EngineDemand::user("conversation.send");
     let first = engine.request_blocking(LeaseOwner::Application, demand).unwrap();
@@ -803,7 +907,7 @@ fn an_engine_process_that_dies_is_replaced_when_something_needs_it_and_not_befor
 fn a_real_start_nobody_waits_for_any_more_ends_at_once_and_leaves_no_process() {
     let (root, folder) = (TempRoot::new("c4-stop", BuildChannel::Dev), TempRoot::new("c4-stop-app", BuildChannel::Dev));
     // Takes its start message and never says that it is ready.
-    let activator = managed(&root, &folder, "process.parentPort.on('message', () => {})");
+    let (activator, _instance) = managed(&root, &folder, "process.parentPort.on('message', () => {})");
     let (engine, _clock) = lazy(activator.clone());
     let answer = engine.request(LeaseOwner::Application, EngineDemand::user("conversation.send")).unwrap();
     let EngineAnswer::Starting(starting) = answer else { panic!("the engine cannot be ready") };
@@ -835,12 +939,14 @@ fn the_installation_of_the_data_root_is_looked_for_by_every_start_and_a_missing_
     let bundled = ManagedEngineConfig::bundled(&layout);
     let config = ManagedEngineConfig { home: Some(home.path.clone()), ..bundled.clone() };
     let roots = EngineStorageRoots::IsolatedUnderDataRoot;
-    let activator = ManagedEngineActivator::new(&root.layout(), &roots, config).unwrap();
+    let instance = root.claim();
+    let activator = ManagedEngineActivator::new(&root.layout(), &roots, config, instance.ownership()).unwrap();
     for generation in 1..=2 {
         let failure = activator.activate_engine(&start_of(generation)).unwrap_err();
         assert_eq!((failure.code.as_str(), failure.cleaned_up), ("engine-not-installed", true));
     }
-    assert!(!root.path.exists() && !home.path.exists(), "looking for an engine wrote something");
+    let nothing = std::fs::read_dir(&root.path).unwrap().next().is_none() && !home.path.exists();
+    assert!(nothing, "looking for an engine wrote something");
 
     // The files arrive, and the same activator goes on to start them. These are no programs.
     let install = &bundled.install;
@@ -866,10 +972,9 @@ fn an_engine_is_told_to_fence_itself_off_from_the_desktops_files_and_credentials
     let granted = folder.path.join("granted");
     std::fs::create_dir_all(&granted).unwrap();
     let granted = std::fs::canonicalize(granted).unwrap().to_str().unwrap().to_owned();
-    let grant = serde_json::json!({ "sourcePath": granted, "targetPath": granted, "kind": "directory" });
-    let grants = serde_json::json!({ "v": 1, "entries": [grant] }).to_string();
-    std::fs::create_dir_all(layout.path(LayoutKey::Fence)).unwrap();
-    std::fs::write(layout.path(LayoutKey::WriteLocations), grants).unwrap();
+    let user = PolicyPartition { account: AccountPartition::Anonymous, workspace: WorkspacePartition::UserGlobal };
+    let rule = folder_rule(&CanonicalDirectory::new(granted.as_str()).unwrap(), SavedAt::parse("2026-12-24").unwrap());
+    root.compose().policy.save_rules(&[user], &[rule]).unwrap();
     std::fs::write(layout.path(LayoutKey::Settings), "{}").unwrap();
 
     // Keeps what it was told, without the password, where it runs; it never becomes ready.
@@ -879,7 +984,7 @@ fn an_engine_is_told_to_fence_itself_off_from_the_desktops_files_and_credentials
                     writeFileSync('told', JSON.stringify({ fence: data.fence, paths: data.bootstrap.paths }))\n\
                     renameSync('told', 'told.json')\n\
                   })";
-    let activator = managed(&root, &folder, script);
+    let (activator, _instance) = managed(&root, &folder, script);
     let (engine, _clock) = lazy(activator);
     let answer = engine.request(LeaseOwner::Application, EngineDemand::user("conversation.send")).unwrap();
     let EngineAnswer::Starting(starting) = answer else { panic!("the engine cannot be ready") };
@@ -908,7 +1013,8 @@ fn an_engine_is_told_to_fence_itself_off_from_the_desktops_files_and_credentials
     for folder in [workspace, granted.as_str()] {
         assert!(profile.contains(&format!("(subpath \"{folder}\")")), "{folder} is not in {profile}");
     }
-    for desktop in [LayoutKey::Settings, LayoutKey::WriteLocations, LayoutKey::EngineModels, LayoutKey::Runtimes] {
+    let inputs = [LayoutKey::Settings, LayoutKey::PolicyCapabilityRules, LayoutKey::EngineModels, LayoutKey::Runtimes];
+    for desktop in inputs {
         assert!(!fenced("/usr/bin/touch", layout.path(desktop)).status.success(), "{desktop:?} is writable");
     }
     assert!(fenced("/bin/cat", layout.path(LayoutKey::Settings)).status.success(), "the engine reads its inputs");

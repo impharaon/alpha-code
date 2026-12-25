@@ -6,8 +6,9 @@
 //! ([`PermissionsService`] is a single writer: every decision runs to its end before the next).
 //!
 //! Modules: [`fingerprint`] (canonical fingerprint and risk), [`rules`] (capability rules and the
-//! policy evaluator), [`protected`] (the one list of protected locations), [`directory_fence`]
-//! (directory-write approval), [`egress_cua`] (egress passes and computer-use grants),
+//! policy evaluator), [`partitions`] (for whom and where a saved rule counts), [`protected`] (the one
+//! list of protected locations), [`directory_fence`] (directory-write approval), [`egress_cua`] (egress
+//! passes and computer-use grants),
 //! [`egress_documents`] (the remembered sites and the pass log), [`tool_policy`] (the document of
 //! the user's tool settings), [`unfence`] (when one tool call may leave the fence) and
 //! [`approval_reply`] (the engine reply port and which answers a card may offer).
@@ -18,6 +19,7 @@ pub mod directory_fence;
 pub mod egress_cua;
 pub mod egress_documents;
 pub mod fingerprint;
+pub mod partitions;
 pub mod protected;
 pub mod rules;
 pub mod tool_policy;

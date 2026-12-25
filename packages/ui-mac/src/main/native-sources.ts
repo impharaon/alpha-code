@@ -4,7 +4,7 @@
 // 不重新发现来源;项目同意沿项目连接器行的同一份 #1709 记录(由调用方注入)。动作写账本后请一次 force 重载,
 // 生效与否仍由引擎下一代视图决定。
 import { nativeFileBlocked, nativeFileKey, NATIVE_FILE_KINDS, type NativeFileRef, type NativeFileSource } from "../../../schema/src/codepuppy-project-config"
-import { nativeDirectoryLabel, nativeSourceScope, type NativeSourceActionResultV1, type NativeSourceRowV1 } from "../shared/native-source-view"
+import { nativeDirectoryLabel, nativeSourceScope, type NativeSourceActionResultV1, type NativeSourceRowV1 } from "../../../ext/host/shared/native-source-view"
 import type { HubEntityDetailResultV1, HubEntityRefV1 } from "../shared/hub-entity-detail"
 import { nativeEntityDetail, nativeMarkdownHeader } from "./hub-entity-detail"
 import { realpathSync } from "node:fs"

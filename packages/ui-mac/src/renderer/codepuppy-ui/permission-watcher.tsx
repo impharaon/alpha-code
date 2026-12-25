@@ -16,7 +16,7 @@ import { useServerSync } from "../stores/engine-sync"
 import { toApprovalRequest } from "../services/engine-approvals"
 import { resolveRequestAgent } from "../stores/pending-requests"
 import { t } from "../i18n"
-import { approvalScopeOfProject } from "../../shared/tool-policy-wire"
+import { approvalScopeOfProject } from "../../../../ext/host/shared/tool-policy-wire"
 
 /**
  * 审批面的数据源 = 服务器同步 store 里当前工作区目录的待审请求;交出前经收据账本记下快照指纹(sha256),

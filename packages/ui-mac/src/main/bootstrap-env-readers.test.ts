@@ -61,7 +61,7 @@ const MAIN_ONLY = [
 /** ② 的逐条例外。 */
 const EXCEPTIONS = [
   {
-    file: "packages/ui-mac/src/main/codepuppy-environment.ts",
+    file: "packages/ext/host/main/codepuppy-environment.ts",
     name: "CODEPUPPY_GLOBAL_DIR",
     why: "main 与 sidecar 共用的根解析:快照 → 已发布文档 → 环境,环境这一支只服务没有快照的单元测试,生产启动里到不了(design §10 R31;bootstrap-launch-parity.engine.cases.ts 断言)。同文件里另有 main 启动时写自己的环境(initCodePuppyEnvironment)。",
   },
@@ -109,7 +109,7 @@ function offenders(files: readonly string[], names: readonly string[]) {
 }
 
 const allProduction = () =>
-  ["packages/ui-mac/src", "packages/ui-mac/engine", "packages/ext/src", "packages/core/src", "packages/plugin/src", "packages/schema/src", "packages/util/src"].flatMap((dir) =>
+  ["packages/ui-mac/src", "packages/ext/engine", "packages/ext/host", "packages/ext/src", "packages/core/src", "packages/plugin/src", "packages/schema/src", "packages/util/src"].flatMap((dir) =>
     walk(join(REPO, dir)),
   )
 const sidecarProcess = () => [
@@ -145,7 +145,7 @@ describe("#1698 迁进启动文档的键没有剩下的读者", () => {
 
   test("② main 仍持有的键:sidecar 进程里的 Code Puppy 代码只在登记的例外上出现,例外都还成立", () => {
     const files = sidecarProcess()
-    expect(files).toContain("packages/ui-mac/src/main/codepuppy-config-injection.ts")
+    expect(files).toContain("packages/ext/host/main/codepuppy-config-injection.ts")
     expect(files).toContain("packages/ext/src/plugin.ts")
     const found = offenders(files, MAIN_ONLY)
     const excepted = (hit: { file: string; name: string }) => EXCEPTIONS.some((entry) => entry.file === hit.file && entry.name === hit.name)

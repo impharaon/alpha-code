@@ -5,9 +5,13 @@
 //! then the inbox is read before the messages. A prompt delivered in between is found in both and
 //! kept once, as a message; one that arrives later is on the live stream.
 
-use codepuppy_contracts::entities::{CanonicalDirectory, SessionId};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use codepuppy_contracts::entities::{CanonicalDirectory, MessageId, SessionId};
+use codepuppy_contracts::models::{EngineModelRef, ModelId, ProviderId, ReasoningVariantId};
 use codepuppy_session::timeline::{HistoryExecution, HistoryMessage};
-use codepuppy_session::{HistorySnapshot, LastAgent, ListedChat};
+use codepuppy_session::{HistorySnapshot, LastAgent, LastModel, ListedChat};
 use serde_json::Value;
 
 use super::EngineConnectionHandle;
@@ -25,6 +29,10 @@ const UNATTENDED_TITLE: &str = "⏱ 自动化";
 /// Most pages read before the listing is taken for one that never ends.
 const MAX_PAGES: usize = 5_000;
 
+/// How long an engine may take to open a folder.
+const OPENS_WITHIN: Duration = Duration::from_secs(5);
+const OPENS_POLL: Duration = Duration::from_millis(25);
+
 /// Why a read has no result. Reads have no effect and can be repeated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum EngineReadError {
@@ -36,6 +44,9 @@ pub enum EngineReadError {
     Unavailable(ExchangeFailure),
     #[error("the engine's answer was not understood")]
     Malformed,
+    /// Nothing found says nothing yet: ask again later.
+    #[error("the engine has not opened the folder yet")]
+    Opening,
 }
 
 /// Reads a JSON answer.
@@ -56,6 +67,45 @@ fn read_list(connection: &EngineConnectionHandle, request: &EngineRequest) -> Re
         Some(Value::Array(items)) => Ok(items),
         _ => Err(EngineReadError::Malformed),
     }
+}
+
+/// Asks about `folder`, as the engine names it; `None` for the engine's own.
+pub(super) fn at(request: EngineRequest, folder: Option<&str>) -> EngineRequest {
+    match folder {
+        Some(folder) => request.query("location[directory]", folder),
+        None => request,
+    }
+}
+
+/// Waits until `folder` has its plugins, which it lists all at the same time.
+pub(super) fn await_plugins(connection: &EngineConnectionHandle, folder: Option<&str>) -> Result<(), EngineReadError> {
+    let plugins = at(EngineRequest::get(&["api", "plugin"]), folder);
+    let until = Instant::now() + OPENS_WITHIN;
+    loop {
+        match read_list(connection, &plugins) {
+            Ok(plugins) if !plugins.is_empty() => return Ok(()),
+            Ok(_) if Instant::now() < until => thread::sleep(OPENS_POLL),
+            Err(error @ EngineReadError::Unavailable(_)) => return Err(error),
+            Ok(_) | Err(_) => return Err(EngineReadError::Opening),
+        }
+    }
+}
+
+/// What `find` finds in the answer to `request` about `folder`. What an
+/// engine lists for a folder comes from its plugins, and one that is still opening the folder answers without
+/// them. So nothing found is an answer only once the [folder has its plugins](await_plugins).
+pub(crate) fn find_in_folder<T>(
+    connection: &EngineConnectionHandle,
+    request: EngineRequest,
+    folder: Option<&str>,
+    find: impl Fn(Value) -> Result<Option<T>, EngineReadError>,
+) -> Result<Option<T>, EngineReadError> {
+    let request = at(request, folder);
+    if let Some(found) = find(read(connection, &request)?)? {
+        return Ok(Some(found));
+    }
+    await_plugins(connection, folder)?;
+    find(read(connection, &request)?)
 }
 
 /// One page of messages, newest first, and the cursor of the next older page.
@@ -127,6 +177,18 @@ fn read_info(connection: &EngineConnectionHandle, session: &SessionId) -> Result
     answer.get_mut("data").map(Value::take).ok_or(EngineReadError::Malformed)
 }
 
+/// The model the session `info` describes works with, as of its last prompt `message_id`. A session nobody
+/// chose one for says none.
+fn model_of(message_id: &MessageId, info: &Value) -> Option<LastModel> {
+    let model = info.get("model")?;
+    let reference = EngineModelRef {
+        provider_id: ProviderId::new(text(model, "providerID")?).ok()?,
+        model_id: ModelId::new(text(model, "id")?).ok()?,
+    };
+    let variant = text(model, "variant").and_then(|variant| ReasoningVariantId::new(variant).ok());
+    Some(LastModel { message_id: message_id.clone(), model: reference, variant })
+}
+
 /// The conversations of `directory`, the latest first: no subagent's session, none the user archived, none
 /// an automation ran in, and none in which nothing was ever said.
 pub(super) fn list(
@@ -178,10 +240,13 @@ pub(super) fn fetch(
     let running = read_active(connection, session)?;
     let inbox = read_inbox(connection, session)?;
     let stored = read_all_messages(connection, session)?;
-    let last_agent = last_prompt(&stored, &inbox).and_then(|(message_id, agent)| {
-        // What the messages do not say the session does. Unread, it is unknown, and the history stays good.
+    let last = last_prompt(&stored, &inbox);
+    // What the messages do not say the session does. Unread, it is unknown, and the history stays good.
+    let info = last.as_ref().and_then(|_| read_info(connection, session).ok());
+    let last_model = last.as_ref().zip(info.as_ref()).and_then(|((message_id, _), info)| model_of(message_id, info));
+    let last_agent = last.and_then(|(message_id, agent)| {
         let agent = match agent {
-            None => text(&read_info(connection, session).ok()?, "agent").map(str::to_owned),
+            None => text(info.as_ref()?, "agent").map(str::to_owned),
             named => named,
         };
         Some(LastAgent { message_id, agent })
@@ -199,7 +264,7 @@ pub(super) fn fetch(
         .filter(|item| !delivered(item.id.as_str()))
         .collect();
     let execution = if running { HistoryExecution::Running { turn_id } } else { HistoryExecution::Idle };
-    Ok(HistorySnapshot { generation: connection.generation(), seq, messages, execution, inbox, last_agent })
+    Ok(HistorySnapshot { generation: connection.generation(), seq, messages, execution, inbox, last_agent, last_model })
 }
 
 /// The questions that wait for an answer in `directory`, those of its sessions and those of none.

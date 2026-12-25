@@ -9,7 +9,7 @@ import {
   assertGenericStoreAccess,
   assertGenericStoreName,
 } from "./store-keys"
-import { USER_DATA_LAYOUT } from "./user-data-layout"
+import { USER_DATA_LAYOUT } from "../../../ext/host/main/user-data-layout"
 
 describe("generic renderer store Settings ratchet", () => {
   test("rejects get/set/delete access to the typed Settings authority target", () => {

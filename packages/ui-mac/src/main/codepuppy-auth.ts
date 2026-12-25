@@ -15,7 +15,7 @@
 //
 // dev:DEV_PLATFORM_TOKEN 把"已登录 + platform"静态短路,跳过 ①②(doc §A,不等 web)。
 
-import { cloudAccessOfAuth, type CloudAccessStateV1 } from "../shared/cloud-native-bridge"
+import { cloudAccessOfAuth, type CloudAccessStateV1 } from "../../../ext/host/shared/cloud-native-bridge"
 import { createHash, randomBytes, randomUUID } from "node:crypto"
 import { readFileSync, rmSync } from "node:fs"
 import { join } from "node:path"
@@ -29,17 +29,17 @@ import {
 import type { AuthErrorCode, AuthMode, AuthState } from "../preload/types"
 import { getLogger } from "./logging"
 import { mainOutboundFetch } from "./main-outbound"
-import { CODEPUPPY_PATHS, type CodePuppyEndpoints } from "../shared/codepuppy-config"
+import { CODEPUPPY_PATHS, type CodePuppyEndpoints } from "../../../ext/host/shared/codepuppy-config"
 import { deepLinkFor, matchAuthDeepLink } from "../shared/route-manifest"
 import { hasUsableLifetime, isTokenExpired, shouldRefreshToken } from "./codepuppy-auth-clock"
 import { decodeEndpointDiscovery, inheritedEngineEndpointEnv, preferredEndpoints, resolveEndpoints, setDiscoveredEndpoints } from "./codepuppy-endpoints"
 import { reportContractFailure } from "./codepuppy-contract-health"
 import { parseAccessTokenIdentity } from "./codepuppy-auth-identity"
 import { errorOutcome, markStartupTimeline } from "./startup-timeline"
-import type { HotApplyOutcome } from "./codepuppy-secret-files"
+import type { HotApplyOutcome } from "../../../ext/host/main/codepuppy-secret-files"
 import type { SidecarRespawnTrigger } from "./sidecar-lifecycle"
-import { layoutPaths } from "./user-data-layout"
-import { writeLayerFile } from "./layer-file"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
+import { writeLayerFile } from "../../../ext/host/main/layer-file"
 
 export { parseAccessTokenIdentity } from "./codepuppy-auth-identity"
 

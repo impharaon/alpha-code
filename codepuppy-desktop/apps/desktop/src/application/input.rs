@@ -3,10 +3,9 @@
 
 use std::path::PathBuf;
 
-use codepuppy_platform::directory_identity;
 use codepuppy_ui::EditChord;
+use codepuppy_ui::host::Mods;
 
-use self::background::HostApply;
 use super::*;
 use crate::shell::{DropInbox, DroppedPaths, EditOrigin, EditedField, TextEditing};
 use codepuppy_session::ElicitationEdit;
@@ -18,10 +17,6 @@ fn single_line(typed: &str) -> String {
     typed.chars().filter(|c| *c != '\n' && *c != '\r').collect()
 }
 
-fn lock(inbox: &DropInbox) -> MutexGuard<'_, Vec<DroppedPaths>> {
-    inbox.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 impl DesktopHost {
     /// The text field that has the focus in `window`, with its text.
     fn edited_field(&self, window: WindowId, focused: Option<&str>) -> Option<(String, EditedField, String)> {
@@ -31,7 +26,11 @@ impl DesktopHost {
         }
         if self.search_focused(window, focused) {
             let core = self.core.borrow();
-            return Some((key, EditedField::Search, core.windows.get(&window)?.picker_query.clone()));
+            return Some((
+                key,
+                EditedField::Search,
+                core.windows.get(&window)?.parts.models().picker_query().to_owned(),
+            ));
         }
         if let Some((field, text)) = self.focused_page_text(window, focused) {
             return Some((key, EditedField::Page(field), text));
@@ -121,13 +120,17 @@ impl DesktopHost {
         editing.edited(self.edited_field(window, focused), origin);
     }
 
-    /// Adds the text of the clipboard to the focused text, in place of what is selected of it.
+    /// Adds the text of the clipboard to the focused text, in place of what is selected of it. That goes the way
+    /// of what is typed: nothing an input method has open is ended by it, for this text or for another one.
     pub(crate) fn paste(&self, window: WindowId, text: &str, focused: Option<&str>, editing: &mut TextEditing) -> bool {
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         let text = if self.search_focused(window, focused) { single_line(&text) } else { text };
-        let pasted = Ime::Commit(text);
-        self.edit_before_ime(window, &pasted, focused, editing);
-        let taken = self.handle_ime(window, &pasted, focused);
+        if text.is_empty() {
+            return false;
+        }
+        let pasted = KeyEvent { key: Key::Text(text), mods: Mods::NONE };
+        self.edit_before_key(window, &pasted, focused, editing);
+        let taken = self.handle_key(window, &pasted, focused);
         self.edit_done(window, focused, EditOrigin::Pasted, editing);
         taken
     }
@@ -135,17 +138,9 @@ impl DesktopHost {
     /// Paths were dropped on `window`. Which of them are folders is looked up off the frame, and left in
     /// `inbox` for [`Self::take_dropped`], with the chat they were dropped on.
     pub(crate) fn drop_paths(&self, window: WindowId, paths: &[PathBuf], inbox: &DropInbox) {
-        let (paths, inbox) = (paths.to_vec(), Arc::clone(inbox));
         let target = self.core.borrow().drop_target(window);
-        let look_up = move || -> HostApply {
-            let (folders, files) = paths.into_iter().partition(|path| directory_identity(path).is_ok());
-            Box::new(move |_, _, _| {
-                lock(&inbox).push(DroppedPaths { target, folders, files });
-                None
-            })
-        };
-        let queued = self.core.borrow_mut().submit_lane_work(Some(window), LaneName::Folder, look_up);
-        self.record_intent_result(window, queued.map_err(HostError::from));
+        let queued = self.core.borrow_mut().sort_dropped(window, target, paths.to_vec(), Arc::clone(inbox));
+        self.record_intent_result(window, queued);
     }
 
     /// Attaches the dropped files to the chat they were dropped on and opens the dropped folders: the
@@ -153,7 +148,7 @@ impl DesktopHost {
     /// The window shows where they went, or why they went nowhere. What was dropped under another
     /// account goes nowhere; an engine that started since changes nothing.
     pub(crate) fn take_dropped(&self, window: WindowId, inbox: &DropInbox) {
-        let dropped = std::mem::take(&mut *lock(inbox));
+        let dropped = std::mem::take(&mut *inbox.lock().unwrap_or_else(PoisonError::into_inner));
         for DroppedPaths { target, folders, files } in dropped {
             if target.account_epoch != self.core.borrow().fence().account_epoch {
                 continue;
@@ -191,7 +186,7 @@ impl DesktopHost {
             return None;
         }
         let settings = core.settings.shared_snapshot();
-        let props = core.settings_props(state, &settings);
+        let props = core.settings_props(state, &settings, &core.window_models(window, &settings));
         if !props.editable(field) {
             return None;
         }
@@ -206,11 +201,7 @@ impl DesktopHost {
             self.set_memory_draft(window, &text).ok();
             return;
         }
-        let mut core = self.core.borrow_mut();
-        if let Some(state) = core.windows.get_mut(&window) {
-            state.text_drafts.insert(field, text);
-        }
-        core.generation += 1;
+        self.core.borrow_mut().type_setting(window, field, text);
     }
 
     /// Text arriving in a settings field: a single-line field takes no line breaks.
@@ -232,14 +223,19 @@ impl DesktopHost {
     /// Replaces the text of a page text field with what the user typed.
     fn edit_page_text(&self, window: WindowId, field: PageTextField, text: String) {
         let mut core = self.core.borrow_mut();
-        if let PageTextField::Elicitation(asked) = field {
-            core.fill_elicitation(window, asked, ElicitationEdit::Type(text));
-        } else if let PageTextField::Option { field, .. } = field {
-            core.type_option(window, field, text);
-        } else if let Some(state) = core.windows.get_mut(&window) {
-            state.set_page_text(field, text);
+        match field {
+            PageTextField::CustomProvider(field) => core.type_in_form(window, field, text),
+            PageTextField::WorkspaceFolder => core.type_in_workspace(window, text),
+            PageTextField::Attachment => core.type_attachment(window, text),
+            PageTextField::AutomationPrompt => core.type_automation(window, text),
+            PageTextField::ChatSearch => core.type_chat_search(window, text),
+            PageTextField::Elicitation(asked) => {
+                core.fill_elicitation(window, asked, ElicitationEdit::Type(text));
+            }
+            PageTextField::Import => core.type_import(window, text),
+            PageTextField::Option { field, .. } => core.type_option(window, field, text),
         }
-        core.generation += 1;
+        core.windows.redraw(window);
     }
 
     /// Keeps the composition the input method has open in the page text field or picker search keyed
@@ -253,10 +249,11 @@ impl DesktopHost {
         };
         let shown = if secret { dots(composition) } else { composition.to_owned() };
         let mut core = self.core.borrow_mut();
+        core.drop_composition(window);
         if let Some(state) = core.windows.get_mut(&window) {
             state.page_composing = (!shown.is_empty()).then_some((field, shown));
         }
-        core.generation += 1;
+        core.windows.redraw(window);
         true
     }
 
@@ -286,8 +283,9 @@ impl DesktopHost {
         let action = {
             let core = self.core.borrow();
             let Some(state) = core.windows.get(&window) else { return };
+            let models = core.window_models(window, &core.settings.shared_snapshot());
             feature_models::edit_search(
-                &models_binding::picker_props(&core.window_models(window), &state.picker_query),
+                &models_binding::picker_props(&models, state.parts.models().picker_query()),
                 edit,
             )
         };
@@ -306,13 +304,10 @@ impl DesktopHost {
                 _ => None,
             };
             let Some(composing) = composing else { return false };
-            {
-                let mut core = self.core.borrow_mut();
-                if let Some(state) = core.windows.get_mut(&window) {
-                    state.composing = composing;
-                }
-                core.generation += 1;
-            }
+            let mut core = self.core.borrow_mut();
+            core.drop_composition(window);
+            core.compose_setting(window, composing);
+            drop(core);
             if let Ime::Commit(text) = event {
                 self.edit_settings_field(window, field, Self::typed_into(field, &current, text));
             }
@@ -335,23 +330,16 @@ impl DesktopHost {
         if !self.draft_focused(window, focused) {
             return false;
         }
-        let composing = match event {
-            Ime::Preedit(text, ..) => Some((!text.is_empty()).then(|| text.clone())),
-            Ime::Commit(_) | Ime::Disabled => Some(None),
-            _ => None,
-        };
-        let Some(preedit) = composing else { return false };
-        {
-            let mut core = self.core.borrow_mut();
-            if let Some(state) = core.windows.get_mut(&window) {
-                state.preedit = preedit;
+        match event {
+            Ime::Preedit(text, ..) => {
+                let text = text.clone();
+                self.core.borrow_mut().compose_draft(window, text);
             }
-            core.generation += 1;
+            Ime::Commit(text) => self.write_composed(window, text),
+            Ime::Disabled => self.core.borrow_mut().drop_composition(window),
+            _ => return false,
         }
-        if let Ime::Commit(text) = event {
-            // A refused edit leaves the draft as it was; the commit is still consumed.
-            self.models_action(window, ModelsAction::AppendDraft(text.clone())).ok();
-        }
+        self.core.borrow_mut().windows.redraw(window);
         true
     }
 
@@ -385,8 +373,8 @@ impl DesktopHost {
         true
     }
 
-    /// Routes a key: typed text and backspace edit the focused draft, settings text field, picker
-    /// search or page text field; other keys run the command bound to them in the user's keybinds.
+    /// Takes a key for the text that has the focus: typed text and backspace edit the draft, settings text
+    /// field, picker search or page text field. Any other key is left to [`Self::run_key`].
     pub fn handle_key(&self, window: WindowId, event: &KeyEvent, focused: Option<&str>) -> bool {
         let plain = !(event.mods.cmd || event.mods.ctrl || event.mods.alt || event.mods.logo);
         if plain
@@ -421,16 +409,7 @@ impl DesktopHost {
                 return true;
             }
         }
-        let typing = self.draft_focused(window, focused);
-        let registry = {
-            let core = self.core.borrow();
-            let settings = core.settings.shared_snapshot();
-            match &settings.ui {
-                Some(ui) => CommandRegistry::from_overrides(&ui.value.keybinds),
-                None => CommandRegistry::with_defaults(),
-            }
-        };
-        if typing && plain {
+        if plain && self.draft_focused(window, focused) {
             let action = match &event.key {
                 Key::Text(text) => Some(ModelsAction::AppendDraft(text.clone())),
                 Key::Backspace => Some(ModelsAction::DeleteBackward),
@@ -442,6 +421,12 @@ impl DesktopHost {
                 return true;
             }
         }
+        false
+    }
+
+    /// Runs the command bound to a key in the user's keybinds, if there is one.
+    pub(crate) fn run_key(&self, window: WindowId, event: &KeyEvent) -> bool {
+        let registry = CommandRegistry::from_overrides(&self.keybinds());
         match registry.lookup(event, KeyPlatform::current()) {
             Some(command) => {
                 // A bound command is a press: a refused one leaves every domain as it was and the
@@ -462,13 +447,11 @@ pub(super) mod tests {
     use std::path::Path;
 
     use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
-    use codepuppy_contracts::session::PromptAdmission;
     use codepuppy_platform::{ManagedChild, ProcessSpec};
-    use codepuppy_session::{PromptOrigin, PromptReceipt};
-    use codepuppy_ui::host::{A11yRole, Mods, Runtime};
+    use codepuppy_ui::host::{A11yRole, Runtime};
     use feature_automation::INSTRUCTIONS_INPUT_KEY;
     use feature_conversation::{ATTACHMENT_INPUT, CHAT_SEARCH, COMPOSER, elicitation_input};
-    use feature_models::{CustomProviderField, CustomProviderForm};
+    use feature_models::CustomProviderField;
     use feature_workspace::FOLDER_INPUT_KEY;
 
     use super::*;
@@ -503,15 +486,16 @@ pub(super) mod tests {
         let composing = Ime::Preedit(String::from("yan shi"), None, Vec::new());
         assert!(host.handle_ime(window, &composing, Some(FOLDER_INPUT_KEY)));
         assert!(host.handle_ime(window, &Ime::Commit(String::from("演示\n")), Some(FOLDER_INPUT_KEY)));
-        assert_eq!(read(&host, window, |state| state.workspace_folder_input.clone()), "/项目/a演示");
-        assert_eq!(read(&host, other, |state| state.workspace_folder_input.clone()), "");
+        assert_eq!(read(&host, window, |state| state.parts.workspace().typed().to_owned()), "/项目/a演示");
+        assert_eq!(read(&host, other, |state| state.parts.workspace().typed().to_owned()), "");
 
-        // The conversation page has an attachment field and no folder field.
-        host.set_surface(window, Surface::Conversation);
+        // The settings have no folder field; the chat has one for attachments beside it.
+        host.set_surface(window, Surface::Settings);
         assert!(!press(&host, window, FOLDER_INPUT_KEY, Key::Text(String::from("x"))));
+        host.set_surface(window, Surface::Conversation);
         assert!(press(&host, window, ATTACHMENT_INPUT, Key::Text(String::from("/图.png"))));
-        assert_eq!(read(&host, window, |state| state.attachment_input.clone()), "/图.png");
-        assert_eq!(read(&host, window, |state| state.workspace_folder_input.clone()), "/项目/a演示");
+        assert_eq!(read(&host, window, |state| state.parts.conversation().attachment_input().to_owned()), "/图.png");
+        assert_eq!(read(&host, window, |state| state.parts.workspace().typed().to_owned()), "/项目/a演示");
     }
 
     /// The open composition `window`'s page shows in the field keyed `key`.
@@ -526,13 +510,8 @@ pub(super) mod tests {
     fn an_open_composition_shows_in_every_page_text_field_and_is_gone_once_committed_or_dropped() {
         let host = host("composition");
         let window = host.open_window(Surface::Workspace).window();
-        {
-            let mut core = host.core.borrow_mut();
-            let state = core.windows.get_mut(&window).unwrap();
-            state.custom_provider_form = Some(CustomProviderForm::default());
-            state.summary.picker_open = true;
-            state.chat_search = Some(String::new());
-        }
+        host.picker_action(window, PickerAction::AddCustomProvider).unwrap();
+        host.conversation_action(window, ConversationAction::ToggleChats).unwrap();
         let form =
             r#"{ "id": "frm_1", "sessionID": "global", "title": "?", "fields": [{ "key": "a", "type": "string" }] }"#;
         host.elicitation_asked(serde_json::from_str(form).unwrap());
@@ -559,9 +538,16 @@ pub(super) mod tests {
                 assert_eq!(composition(&host, window, field), None, "{field} after {end:?}");
             }
         }
-        assert_eq!(read(&host, window, |state| state.workspace_folder_input.clone()), "演", "only the commit is kept");
-        assert_eq!(read(&host, window, |state| state.chat_search.clone()).as_deref(), Some("演"));
-        host.set_surface(window, Surface::Workspace);
+        assert_eq!(
+            read(&host, window, |state| state.parts.workspace().typed().to_owned()),
+            "演",
+            "only the commit is kept"
+        );
+        assert_eq!(
+            read(&host, window, |state| state.parts.conversation().chat_search().map(str::to_owned)).as_deref(),
+            Some("演")
+        );
+        host.set_surface(window, Surface::Automations);
         assert!(!press(&host, window, elicitation_input(0), Key::Text(String::from("示"))), "it is on another page");
         host.set_surface(window, Surface::Conversation);
         assert!(press(&host, window, elicitation_input(0), Key::Text(String::from("示x"))));
@@ -581,12 +567,11 @@ pub(super) mod tests {
         let key = CustomProviderField::ApiKey.key();
         assert!(!press(&host, window, key, Key::Text(String::from("sk"))));
 
-        host.core.borrow_mut().windows.get_mut(&window).unwrap().custom_provider_form =
-            Some(CustomProviderForm::default());
+        host.picker_action(window, PickerAction::AddCustomProvider).unwrap();
         for field in CustomProviderField::ALL {
             assert!(press(&host, window, field.key(), Key::Text(format!("{field:?}"))));
         }
-        let form = read(&host, window, |state| state.custom_provider_form.clone()).unwrap();
+        let form = read(&host, window, |state| state.parts.models().form().cloned()).unwrap();
         for field in CustomProviderField::ALL {
             assert_eq!(form.text(field), format!("{field:?}"));
         }
@@ -701,12 +686,7 @@ pub(super) mod tests {
         paths: Vec<PathBuf>,
         meanwhile: impl FnOnce(&DesktopHost, WindowId),
     ) {
-        let (release, held) = std::sync::mpsc::channel::<()>();
-        let busy = move || -> HostApply {
-            held.recv().ok();
-            Box::new(|_, _, _| None)
-        };
-        host.core.borrow_mut().submit_lane_work(None, LaneName::Folder, busy).unwrap();
+        let release = host.core.borrow_mut().hold_lane(LaneName::Folder);
         // What the host changed since the last frame is drawn before anything is dropped on it.
         rt.frame(0.0);
         rt.drop_files(paths, None);
@@ -757,7 +737,10 @@ pub(super) mod tests {
 
         click(&mut rt, ATTACHMENT_INPUT);
         paste(&mut rt, "/项目/图\n.png");
-        assert_eq!(read(&host, window, |state| state.attachment_input.clone()), "/项目/图.png");
+        assert_eq!(
+            read(&host, window, |state| state.parts.conversation().attachment_input().to_owned()),
+            "/项目/图.png"
+        );
     }
 
     #[test]
@@ -943,17 +926,11 @@ pub(super) mod tests {
         let host = host("secret");
         let mut rt = live(&host, Surface::Models);
         let window = rt.state.window();
-        {
-            let mut core = host.core.borrow_mut();
-            let state = core.windows.get_mut(&window).unwrap();
-            state.custom_provider_form = Some(CustomProviderForm::default());
-            state.summary.picker_open = true;
-            core.generation += 1;
-        }
+        host.picker_action(window, PickerAction::AddCustomProvider).unwrap();
         rt.frame(0.0);
         let field = CustomProviderField::ApiKey;
         let typed = |host: &DesktopHost| {
-            read(host, window, |state| state.custom_provider_form.clone()).unwrap().text(field).to_owned()
+            read(host, window, |state| state.parts.models().form().cloned()).unwrap().text(field).to_owned()
         };
         click(&mut rt, field.key());
         paste(&mut rt, "sk-secret\n");
@@ -971,13 +948,13 @@ pub(super) mod tests {
         let files = vec![folder.with("第一份 报告.txt"), folder.with("图.png"), folder.with("空格结尾 ")];
         let mut rt = live(&host, Surface::Settings);
         let window = rt.state.window();
-        host.core.borrow_mut().windows.get_mut(&window).unwrap().attachment_input = String::from("/写了一半");
+        host.core.borrow_mut().type_attachment(window, String::from("/写了一半"));
 
         drop_paths(&host, &mut rt, files);
         let key = host.draft_key(window).unwrap();
         assert_eq!(attached(&host, &key), ["第一份 报告.txt", "图.png", "空格结尾 "]);
         assert_eq!(host.window(window).unwrap().surface, Surface::Conversation, "the files show where they went");
-        assert_eq!(read(&host, window, |state| state.attachment_input.clone()), "/写了一半");
+        assert_eq!(read(&host, window, |state| state.parts.conversation().attachment_input().to_owned()), "/写了一半");
         assert_eq!(host.job_error(window), None);
 
         // A file that is gone by the time it is read is said, and is not attached.
@@ -1018,7 +995,7 @@ pub(super) mod tests {
         });
         assert_eq!((attached(&host, &first).len(), attached(&host, &second).len()), (1, 0));
         assert!(host.job_error(window).is_some());
-        assert_eq!(read(&host, window, |state| state.attachment_input.clone()), "");
+        assert_eq!(read(&host, window, |state| state.parts.conversation().attachment_input().to_owned()), "");
     }
 
     #[test]
@@ -1032,14 +1009,7 @@ pub(super) mod tests {
         drop_paths_slowly(&host, &mut rt, vec![folder.with("后到.txt")], |host, window| {
             let slot = host.draft_key(window).unwrap();
             let directory = host.chat(window).unwrap().directory;
-            let mut core = host.core.borrow_mut();
-            let ids = Arc::clone(&core.ids);
-            let sent = core.session.prepare_prompt_submission(&slot, directory, PromptOrigin::Composer, &*ids).unwrap();
-            let message = sent.submission().message_id.clone();
-            core.session.begin_prompt_submission(sent);
-            let tag = ReceiptTag { window: Some(window), fence: core.fence() };
-            let receipt = PromptReceipt { admission: PromptAdmission::Admitted, probed: None };
-            core.prompt_ended(&tag, &slot, &message, receipt);
+            host.core.borrow_mut().send_and_admit(window, &slot, directory);
         });
         let became = host.draft_key(window).unwrap();
         assert!(became.session.is_some());
@@ -1053,6 +1023,147 @@ pub(super) mod tests {
         assert_eq!((attached(&host, &became).len(), attached(&host, &slot)), (1, vec![String::from("留在新会话.txt")]));
     }
 
+    /// Another new chat may have become a session meanwhile, or the window may have gone on to one: the file is of
+    /// the new chat it was dropped on, whatever that has become.
+    #[test]
+    fn a_file_dropped_on_a_new_chat_goes_to_what_that_chat_became_and_to_no_other() {
+        let host = host("drop-became");
+        let folder = Folder::new("drop-became");
+        let (mut rt, beside) = (live(&host, Surface::Conversation), live(&host, Surface::Conversation));
+        let (window, other) = (rt.state.window(), beside.state.window());
+        let write = |window, text: &str| {
+            host.conversation_action(window, ConversationAction::EditDraft(text.to_owned())).unwrap();
+        };
+        let start = |host: &DesktopHost, window| {
+            let slot = host.draft_key(window).unwrap();
+            let directory = host.chat(window).unwrap().directory;
+            host.core.borrow_mut().send_and_admit(window, &slot, directory);
+            host.draft_key(window).unwrap()
+        };
+        write(other, "另一个窗口先发");
+        let slot = host.draft_key(window).unwrap();
+        drop_paths_slowly(&host, &mut rt, vec![folder.with("留在这里.txt")], |host, window| {
+            let theirs = start(host, other);
+            host.open_chat_session(window, theirs.session).unwrap();
+        });
+        let shown = host.draft_key(window).unwrap();
+        assert_eq!((attached(&host, &shown), attached(&host, &slot)), (vec![], vec![String::from("留在这里.txt")]));
+
+        // Its own first message left, and it is in the next new chat by now.
+        host.open_chat_session(window, None).unwrap();
+        write(window, "这一条先发");
+        let became = std::cell::RefCell::new(None);
+        drop_paths_slowly(&host, &mut rt, vec![folder.with("跟着走.txt")], |host, window| {
+            became.replace(Some(start(host, window)));
+            host.conversation_action(window, ConversationAction::NewChat).unwrap();
+        });
+        let became = became.take().unwrap();
+        assert_eq!(attached(&host, &became), ["跟着走.txt"], "the other one left with the message");
+        assert_eq!((host.draft_key(window), attached(&host, &slot)), (Some(slot.clone()), vec![]));
+    }
+
+    /// An open composition is of the chat it was begun in. The input method may end it after the window went to
+    /// another one: it is neither shown there nor written there.
+    #[test]
+    fn a_composition_stays_with_the_chat_it_was_begun_in() {
+        let host = host("compose-switch");
+        let mut rt = live(&host, Surface::Conversation);
+        let window = rt.state.window();
+        let draft_in = |id: &str, text: &str| {
+            host.open_chat_session(window, session(id)).unwrap();
+            host.conversation_action(window, ConversationAction::EditDraft(text.to_owned())).unwrap();
+            host.draft_key(window).unwrap()
+        };
+        let second = draft_in("ses_b", "乙的草稿");
+        let first = draft_in("ses_a", "甲的草稿");
+        rt.frame(0.0);
+        let written = |key: &DraftKey| host.session_snapshot().drafts[key].text.clone();
+        let composed = || format!("{:?}", host.page(window).unwrap()).contains("ni hao");
+        click(&mut rt, COMPOSER);
+        compose(&mut rt, "ni hao");
+        assert!(composed());
+
+        host.open_chat_session(window, session("ses_b")).unwrap();
+        rt.frame(0.0);
+        assert!(!composed(), "it is not of this chat");
+        // macOS ends the composition before it says what it came to, both at once.
+        rt.ime(Ime::Preedit(String::new(), None, Vec::new()));
+        commit(&mut rt, "你好");
+        assert_eq!((written(&first), written(&second)), (String::from("甲的草稿你好"), String::from("乙的草稿")));
+
+        // The next one is of the chat it is begun in.
+        compose(&mut rt, "ni hao");
+        assert!(composed());
+        commit(&mut rt, "你好");
+        assert_eq!(written(&second), "乙的草稿你好");
+
+        // One that was given up writes nothing, and what is put in without one is of the chat in the window.
+        compose(&mut rt, "ni hao");
+        host.open_chat_session(window, session("ses_a")).unwrap();
+        compose(&mut rt, "");
+        commit(&mut rt, "🙂");
+        assert_eq!((written(&first), written(&second)), (String::from("甲的草稿你好🙂"), String::from("乙的草稿你好")));
+    }
+
+    /// What the user puts in is for the chat in front of them, whatever is still composed for another one.
+    #[test]
+    fn what_is_put_in_goes_to_the_chat_of_the_window_while_another_one_is_composed_in() {
+        type PutIn = fn(&DesktopHost, &mut Runtime<WindowShell>, PathBuf);
+        let ways: [(&str, PutIn); 3] = [
+            ("typed", |_, rt, _| write(rt, "放进来的")),
+            ("pasted", |_, rt, _| paste(rt, "放进来的")),
+            ("dropped", |host, rt, file| drop_paths(host, rt, vec![file])),
+        ];
+        let folder = Folder::new("put-in");
+        let put = |host: &DesktopHost, key: &DraftKey| {
+            (host.session_snapshot().drafts[key].text.clone(), attached(host, key))
+        };
+        let with = |draft: &str, way: &str| match way {
+            "dropped" => (draft.to_owned(), vec![String::from("放进来的.txt")]),
+            _ => (format!("{draft}放进来的"), vec![]),
+        };
+        let mut astray = Vec::new();
+        for (way, put_in) in ways {
+            for is_beside in [false, true] {
+                let host = host("put-in");
+                let (mut rt, mut beside) = (live(&host, Surface::Conversation), live(&host, Surface::Conversation));
+                let (window, other) = (rt.state.window(), beside.state.window());
+                let draft_in = |window, id: &str, text: &str| {
+                    host.open_chat_session(window, session(id)).unwrap();
+                    host.conversation_action(window, ConversationAction::EditDraft(text.to_owned())).unwrap();
+                    host.draft_key(window).unwrap()
+                };
+                let second = draft_in(if is_beside { other } else { window }, "ses_b", "乙的草稿");
+                let first = draft_in(window, "ses_a", "甲的草稿");
+                rt.frame(0.0);
+                click(&mut rt, COMPOSER);
+                compose(&mut rt, "ni hao");
+
+                // The other chat comes into this window, or is in one beside it.
+                let shown = if is_beside {
+                    beside.frame(0.0);
+                    click(&mut beside, COMPOSER);
+                    &mut beside
+                } else {
+                    host.open_chat_session(window, session("ses_b")).unwrap();
+                    rt.frame(0.0);
+                    &mut rt
+                };
+                put_in(&host, shown, folder.with("放进来的.txt"));
+                let came = (put(&host, &first), put(&host, &second));
+                commit(&mut rt, "你好");
+                let ended = (put(&host, &first).0, put(&host, &second));
+                let theirs = with("乙的草稿", way);
+                let is_right = came == ((String::from("甲的草稿"), vec![]), theirs.clone())
+                    && ended == (String::from("甲的草稿你好"), theirs);
+                if !is_right {
+                    astray.push((way, is_beside, came, ended));
+                }
+            }
+        }
+        assert!(astray.is_empty(), "{astray:#?}");
+    }
+
     #[test]
     fn a_dropped_file_outlives_an_engine_start_but_neither_its_account_nor_its_folder() {
         let host = host("drop-fences");
@@ -1061,12 +1172,12 @@ pub(super) mod tests {
         let window = rt.state.window();
         let key = host.draft_key(window).unwrap();
         drop_paths_slowly(&host, &mut rt, vec![folder.with("引擎启动.txt")], |host, _| {
-            host.core.borrow_mut().server.engine_generation = EngineGeneration::new(9);
+            host.core.borrow_mut().server.set_generation(EngineGeneration::new(9));
         });
         assert_eq!(attached(&host, &key), ["引擎启动.txt"], "an engine that starts takes no file away");
 
         drop_paths_slowly(&host, &mut rt, vec![folder.with("换了账号.txt")], |host, _| {
-            host.core.borrow_mut().account.published_epoch = AccountEpoch::new(9);
+            host.core.borrow_mut().account.set_epoch(AccountEpoch::new(9));
         });
         assert_eq!((attached(&host, &key).len(), host.job_error(window)), (1, None));
 
@@ -1100,7 +1211,7 @@ pub(super) mod tests {
         let opened = |window| host.chat(window).map(|chat| chat.directory.as_str().to_owned());
         assert_eq!(host.job_error(window), None);
         assert_eq!(opened(window).as_deref(), first.0.to_str());
-        assert_eq!(host.window(window).unwrap().surface, Surface::Workspace);
+        assert!(host.shows(window, Surface::Workspace));
         let others: Vec<_> = host.open_windows().iter().map(WindowShell::window).filter(|one| *one != window).collect();
         assert_eq!(others.iter().map(|one| opened(*one)).collect::<Vec<_>>(), [second.0.to_str().map(str::to_owned)]);
 
@@ -1120,7 +1231,7 @@ pub(super) mod tests {
         rt.frame(0.0);
         drop_paths(&host, &mut rt, vec![folder.with("图.png")]);
         assert_eq!(host.job_error(window), Some(HostError::NoWorkspace));
-        assert_eq!(read(&host, window, |state| state.attachment_input.clone()), "");
+        assert_eq!(read(&host, window, |state| state.parts.conversation().attachment_input().to_owned()), "");
 
         // The folder that opens before the file was looked at takes it.
         drop_paths_slowly(&host, &mut rt, vec![folder.with("早到.txt")], |host, window| {

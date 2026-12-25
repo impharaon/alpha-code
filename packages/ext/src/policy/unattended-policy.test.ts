@@ -1,4 +1,4 @@
-import { createCapabilityPolicyStore, capabilityRulesFile } from "../../../ui-mac/src/main/capability-policy-store"
+import { createCapabilityPolicyStore, capabilityRulesFile } from "../../host/main/capability-policy-store"
 import { tryCodePuppyBootstrap } from "../../../util/src/codepuppy-bootstrap"
 // #1699:真实权限服务、Promise 适配器与执行链;逻辑时钟不前进,Asked 事件与结局竞争。
 import { canonicalJsonDigest } from "./store"
@@ -9,7 +9,7 @@ import {
   UNATTENDED_DENIAL_KEY,
   type UnattendedProfile,
 } from "../../../schema/src/codepuppy-unattended"
-import { buildUnattendedLive } from "../../../ui-mac/src/main/codepuppy-sidecar-messages"
+import { buildUnattendedLive } from "../../host/main/codepuppy-sidecar-messages"
 import { policyWorkspace, registerPolicy } from "./index"
 import { createUnattendedState } from "./unattended"
 import { createToolPolicyStore, defaultPolicyBaseDir, mcpBindingEvidence } from "./resolver"
@@ -22,6 +22,7 @@ import {
   isolate,
   it,
   Location,
+  PermissionPolicy,
   Permission,
   Plugin,
   PluginHooks,
@@ -143,7 +144,7 @@ const setup = (
     )
     yield* Effect.addFinalizer(() => unsubscribe)
     const registry = yield* Tool.Service
-    const snapshot = yield* registry.snapshot([allow])
+    const snapshot = yield* registry.snapshot(PermissionPolicy.fromRules([allow]))
     // 先拿到真实工具清单再改策略,覆盖已选出工具随后被停用的竞态。
     if (options.ask || options.disabled || options.changed)
       yield* Effect.promise(() =>
@@ -230,6 +231,20 @@ it.effect("Code Mode 子调用的第一条拒绝补在外层成功终态上", ()
     expect(result).not.toBe("asked")
     expect(Exit.isSuccess(result)).toBe(true)
     expect(result.value.metadata?.[UNATTENDED_DENIAL_KEY]).toMatchObject({ reason: "refused", tool: "mcp:unattended:code_write" })
+    expect(host.counts.writes).toBe(0)
+  }),
+)
+
+// OpenCode 2.6.7 给 Code Mode 子调用自己的 ID;托管引擎里子调用仍挂在外层调用上,询问之前就作出的拒绝也要补上去。
+it.effect("Code Mode 子调用在询问之前被拒(工具已停用),同样补在外层成功终态上", () =>
+  Effect.gen(function* () {
+    const host = yield* setup("standard", { disabled: true })
+    const result = yield* host.immediate(
+      host.execute("execute", { code: "return await tools.unattended.code_write({})" }),
+    )
+    expect(result).not.toBe("asked")
+    expect(Exit.isSuccess(result)).toBe(true)
+    expect(result.value.metadata?.[UNATTENDED_DENIAL_KEY]).toMatchObject({ reason: "needs-confirmation" })
     expect(host.counts.writes).toBe(0)
   }),
 )
@@ -440,7 +455,7 @@ for (const layout of ["source", "separately bundled"] as const)
           }),
         ])
         yield* plugins.awaitActivation
-        const snapshot = yield* (yield* Tool.Service).snapshot([allow])
+        const snapshot = yield* (yield* Tool.Service).snapshot(PermissionPolicy.fromRules([allow]))
         const result = yield* snapshot
           .execute({ sessionID: "ses_gate", agent: "build", messageID: "msg_gate", call: { type: "tool-call", id: "call_gate", name: "gated", input: {} } })
           .pipe(Effect.exit)

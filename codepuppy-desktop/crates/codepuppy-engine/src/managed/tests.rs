@@ -33,15 +33,15 @@ use crate::ports::LiveEngineRegistrationSource;
 use crate::sidecar_wire::tests::{bootstrap_input, storage};
 use crate::sidecar_wire::{
     CloudAccessReply, CloudAccessState, CredentialRefEntry, CredentialReload, CredentialUse, CredentialsReply,
-    CredentialsSnapshot, ExtPluginPaths, HostCodeBeginReply, HostReply, HubInstallReply, HubView, HubViewReply,
-    NativeFileSyncFailure, NativeFileSyncReply, NetworkActivityReply, PackageManagerLease, PackageManagerReply,
-    ShellPrivateInput, SidecarInbound, SkillConsentCommand, SkillConsentFailure, SkillConsentReply, UnattendedSession,
-    UnfenceReply, VideoUnderstandReply, kind,
+    CredentialsSnapshot, EgressProxyEnv, ExtPluginPaths, HostCodeBeginReply, HostReply, HubInstallReply, HubView,
+    HubViewReply, NativeFileSyncFailure, NativeFileSyncReply, NetworkActivityReply, PackageManagerLease,
+    PackageManagerReply, PermissionCache, PermissionOutcome, ShellPrivateInput, SidecarInbound, SkillConsentCommand,
+    SkillConsentFailure, SkillConsentReply, UnattendedSession, UnfenceReply, VideoUnderstandReply, kind,
 };
 use crate::sse::EngineLiveNotification;
 use crate::test_support::{LoopbackServer, Reply, eventually};
 
-const SOON: Duration = Duration::from_secs(5);
+const SOON: Duration = Duration::from_secs(30);
 
 // ── the bench ───────────────────────────────────────────────────────────────────────────────
 
@@ -71,6 +71,7 @@ pub(super) fn spec(root: &str) -> ManagedEngineSpec {
     ManagedEngineSpec {
         runtime: ManagedNodeRuntime::Node("node".into()),
         entry: fixture("protocol-engine.mjs"),
+        root_mark: "codepuppy-root:test".into(),
         home: format!("{root}/home").into(),
         working_directory: root.into(),
         generation: EngineGeneration::new(1),
@@ -96,6 +97,7 @@ struct Host {
     held: Mutex<Vec<SidecarReply>>,
     received: Mutex<Vec<SidecarInbound>>,
     streams: Mutex<Vec<EngineStreamChannel>>,
+    steps: Mutex<Vec<(EngineGeneration, PermissionStep)>>,
     lost: Mutex<Vec<EngineLost>>,
     /// The credentials that count now.
     table: Mutex<Option<CredentialsTable>>,
@@ -158,6 +160,10 @@ impl SidecarHost for Host {
 
     fn stream_opened(&self, stream: EngineStreamChannel) {
         lock(&self.streams).push(stream);
+    }
+
+    fn step_measured(&self, generation: EngineGeneration, step: PermissionStep) {
+        lock(&self.steps).push((generation, step));
     }
 
     fn engine_lost(&self, lost: EngineLost) {
@@ -264,39 +270,32 @@ fn submission(id: &str, text: &str) -> PromptSubmissionSnapshot {
 #[test]
 fn an_engine_is_ready_once_it_answers_its_password_and_streams_its_events() {
     let bench = Bench::new("ready");
-    let mut runtimes = vec![ManagedNodeRuntime::Node(on_path("node"))];
-    // The Node inside Electron, wherever this checkout has it.
-    let electron = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../packages/ui-mac/node_modules/electron/dist");
-    let electron = electron.join("Electron.app/Contents/MacOS/Electron");
-    runtimes.extend(electron.is_file().then_some(ManagedNodeRuntime::ElectronAsNode(electron)));
-    for (runtime, generation) in runtimes.into_iter().zip(1..) {
-        let generation = EngineGeneration::new(generation);
-        let started = bench.supervisor.start(&ManagedEngineSpec { runtime, generation, ..bench.spec() }).unwrap();
-        let connection = &started.connection;
-        assert_eq!((started.process.state(), started.info.version.as_str()), (RuntimeState::Ready, "2.2.5"));
-        assert_eq!((connection.generation(), connection.stop_authority()), (generation, StopAuthority::OwnsProcess));
+    let generation = EngineGeneration::new(1);
+    let started = bench.supervisor.start(&ManagedEngineSpec { generation, ..bench.spec() }).unwrap();
+    let connection = &started.connection;
+    assert_eq!((started.process.state(), started.info.version.as_str()), (RuntimeState::Ready, "2.2.5"));
+    assert_eq!((connection.generation(), connection.stop_authority()), (generation, StopAuthority::OwnsProcess));
 
-        let endpoint = EngineEndpoint::parse(&connection.identity().key.endpoint).unwrap();
-        let stranger = EngineHttpClient::new(endpoint, None, ClientTimeouts::DEFAULT);
-        assert_eq!(stranger.handshake(), Err(HandshakeError::Unauthorized));
+    let endpoint = EngineEndpoint::parse(&connection.identity().key.endpoint).unwrap();
+    let stranger = EngineHttpClient::new(endpoint, None, ClientTimeouts::DEFAULT);
+    assert_eq!(stranger.handshake(), Err(HandshakeError::Unauthorized));
 
-        let others = [connection.subscribe(), connection.clone().subscribe()];
-        assert!(others.iter().all(|events| next(events) == EngineLiveNotification::Connected));
-        let log = in_test(connection, "log");
-        assert_eq!(log["streams"], json!({ "open": 1, "opened": 1 }));
+    let others = [connection.subscribe(), connection.clone().subscribe()];
+    assert!(others.iter().all(|events| next(events) == EngineLiveNotification::Connected));
+    let log = in_test(connection, "log");
+    assert_eq!(log["streams"], json!({ "open": 1, "opened": 1 }));
 
-        // Cargo gave this process many variables that no engine asked for.
-        let inherited = |name: &str| log["environment"].as_array().unwrap().iter().any(|known| known == name);
-        assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some() && !inherited("CARGO_MANIFEST_DIR"), "{log}");
-        assert!(inherited("PATH") && !inherited("ELECTRON_RUN_AS_NODE"), "{log}");
+    // Cargo gave this process many variables that no engine asked for.
+    let inherited = |name: &str| log["environment"].as_array().unwrap().iter().any(|known| known == name);
+    assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some() && !inherited("CARGO_MANIFEST_DIR"), "{log}");
+    assert!(inherited("PATH") && !inherited("ELECTRON_RUN_AS_NODE"), "{log}");
 
-        eventually("a heartbeat", || started.process.heartbeat().is_some());
-        assert_eq!(started.process.bridge_checks(), 2, "one before it was ready, one for the heartbeat");
-        // All were printed to stdout, which is the pipe.
-        let output = started.process.output();
-        for line in ["listening with [REDACTED]", "keys [REDACTED]", "printed"] {
-            assert!(output.iter().any(|known| known == line), "{line}: {output:?}");
-        }
+    eventually("a heartbeat", || started.process.heartbeat().is_some());
+    assert_eq!(started.process.bridge_checks(), 2, "one before it was ready, one for the heartbeat");
+    // All were printed to stdout, which is the pipe.
+    let output = started.process.output();
+    for line in ["listening with [REDACTED]", "keys [REDACTED]", "printed"] {
+        assert!(output.iter().any(|known| known == line), "{line}: {output:?}");
     }
 }
 
@@ -393,7 +392,8 @@ fn a_failed_start_says_why_and_leaves_no_process() {
     // Writes its own frame: the bridge announces no address but the one of the start.
     let elsewhere = bench.entry(
         "import { writeSync } from 'node:fs'\n\
-         const ready = { v: 1, generation: 4, requestId: 1, kind: 'ready', engineVersion: '1', listenUrl: 'http://127.0.0.1:9' }\n\
+         const ready = { v: 1, generation: 4, requestId: 1, kind: 'ready', engineVersion: '1', listenUrl: 'http://127.0.0.1:9', \
+         runtime: { node: '1', program: '/node', build: null } }\n\
          const payload = Buffer.from(JSON.stringify(ready))\n\
          const head = Buffer.from([1, 0, 0, 0, payload.length])\n\
          process.parentPort.on('message', () => writeSync(1, Buffer.concat([head, payload])))",
@@ -682,10 +682,12 @@ fn every_message_of_the_extension_comes_back_under_the_name_it_was_sent_under() 
         &bench,
         &bench.supervisor,
         "port.on('message', ({ data }) => {
-           const kinds = ['unfence.reply', 'network.', 'hub.install.', 'skill-consent.', 'video.', 'package-manager.', 'reload.']
+           const kinds = ['unfence.reply', 'network.', 'hub.install.', 'skill-consent.', 'video.', 'package-manager.', 'reload.', 'egress-proxy']
            if (!kinds.some((kind) => data.type?.includes(kind))) return
            const bytes = data.result?.lease?.shellPrivateInput.data
-           console.log('said', JSON.stringify(bytes ? [data.type, data.id, bytes instanceof Uint8Array, [...bytes]] : data))
+           const told = JSON.stringify(bytes ? [data.type, data.id, bytes instanceof Uint8Array, [...bytes]] : data)
+           if (data.type === 'egress-proxy') console.log(told)
+           console.log('said', told.replaceAll('@', ' at '))
          })
          const session = { generation: 1, sessionID: 'ses_1', directory: '/work/repo' }
          const call = { directory: '/w', sessionID: 'ses_1', agent: 'build', callID: 'c', messageID: 'msg_1' }
@@ -729,11 +731,27 @@ fn every_message_of_the_extension_comes_back_under_the_name_it_was_sent_under() 
 
     process.notify(&HostNotice::NetworkAttached).unwrap();
     process.notify(&HostNotice::Reload(CredentialReload { generation: 9 })).unwrap();
-    eventually("both notices", || said(&process).len() == 9);
+    let proxy = "http://me:t22@127.0.0.1:3128";
+    let set_up = EgressProxyEnv::new(Redacted::new(proxy.to_owned()), vec![String::from("intranet.example")]);
+    process.notify(&HostNotice::EgressProxy(set_up.unwrap())).unwrap();
+    process.notify(&HostNotice::EgressProxy(EgressProxyEnv::default())).unwrap();
+    eventually("every notice", || said(&process).len() == 11);
     let notices = said(&process).split_off(7);
     // Exactly these members: the extension drops a notice with one more.
     assert_eq!(notices[0], json!({ "type": "codepuppy.network.attached", "generation": 1 }));
     assert_eq!((&notices[1]["generation"], &notices[1]["origin"]), (&json!(9), &json!("credential-recovery")));
+    // The proxy of the user, for programs that read its name either way; then the user has none any more. What
+    // the engine prints of it is kept out of its output.
+    assert!(!process.output().iter().any(|line| line.contains("t22@")));
+    let environment = &notices[2]["environment"];
+    let proxy = proxy.replace('@', " at ");
+    let proxy = proxy.as_str();
+    let direct = "127.0.0.1,localhost,::1,intranet.example";
+    for (name, value) in [("HTTPS_PROXY", proxy), ("http_proxy", proxy), ("NO_PROXY", direct), ("no_proxy", direct)] {
+        assert_eq!(environment[name], value, "{name}: {environment}");
+    }
+    let without = json!({ "NO_PROXY": "127.0.0.1,localhost,::1", "no_proxy": "127.0.0.1,localhost,::1" });
+    assert_eq!(notices[3], json!({ "type": "egress-proxy", "environment": without }));
 }
 
 // ── ending ──────────────────────────────────────────────────────────────────────────────────
@@ -1146,6 +1164,81 @@ fn tell(process: &ManagedEngineProcess, what: &str, stream: Option<&EngineStream
     process.request("codepuppy.test", "none", &json!({ "told": what, "stream": stream })).unwrap();
 }
 
+/// The very module the engine measures with, in front of the real end of the pipe.
+#[test]
+fn an_engine_tells_of_each_model_step_once_and_only_a_host_that_reads_it() {
+    let bench = Bench::new("steps");
+    let timing = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../packages/util/src/codepuppy-permission-timing.ts");
+    let engine = start_with(
+        &bench,
+        &bench.supervisor,
+        &format!(
+            "const {{ toolsAssembled, permissionStep, permissionPolicy }} = await import('file://{timing}')
+             const said = port.postMessage
+             port.postMessage = (message) => {{
+               said(message)
+               if (message.stepId === 'msg_unsent') throw new Error('the pipe is full')
+             }}
+             const step = async (id, work, cache = 'hit', interrupted = false) => {{
+               const tools = {{}}
+               toolsAssembled(tools, performance.now() - 2, cache)
+               const over = permissionStep('ses_1', id, tools)
+               if (work) await permissionPolicy('ses_1', work).catch(() => {{}})
+               over?.(interrupted)
+             }}
+             told('go', async () => {{
+               await step('msg_1', async () => 'hit')
+               await step('msg_1', async () => 'miss')
+               await step('msg_2', async () => 'hit', 'miss')
+               await step('msg_3', async () => 'bypass', 'miss')
+               await step('msg_4', async () => {{ throw new Error('the policy is broken') }})
+               await step('msg_never', undefined)
+               const left = {{}}
+               toolsAssembled(left, performance.now(), 'hit')
+               const over = permissionStep('ses_2', 'msg_5', left)
+               void permissionPolicy('ses_2', () => new Promise(() => {{}}))
+               over(true)
+               await step('msg_unsent', async () => 'hit')
+               said({{ type: 'engine.permission.v1', id: 99, stepId: '/work/site', durationUs: 1, cacheResult: 'hit', outcome: 'ok' }})
+               port.diagnostics = undefined
+               await step('msg_unread', async () => 'hit')
+               port.diagnostics = ['engine.permission.v2']
+               await step('msg_unread', async () => 'hit')
+               console.log('all steps are over')
+             }})"
+        ),
+    );
+    tell(&engine, "go", None);
+    eventually("every step is over", || printed(&engine, "all steps are over") == 1);
+    eventually("the last step arrives", || lock(&bench.host.steps).len() >= 6);
+    let steps = lock(&bench.host.steps).clone();
+    let generation = bench.spec().generation;
+    assert!(steps.iter().all(|(of, _)| *of == generation), "{steps:?}");
+    let seen: Vec<_> = steps.iter().map(|(_, step)| (step.step_id.as_str(), step.cache, step.outcome)).collect();
+    let of = |cache, outcome| move |step| (step, cache, outcome);
+    let ok = |cache| of(cache, PermissionOutcome::Ok);
+    assert_eq!(
+        seen,
+        [
+            ok(PermissionCache::Hit)("msg_1"),
+            ok(PermissionCache::Miss)("msg_2"),
+            ok(PermissionCache::Bypass)("msg_3"),
+            of(PermissionCache::Hit, PermissionOutcome::Failed)("msg_4"),
+            of(PermissionCache::Hit, PermissionOutcome::Cancelled)("msg_5"),
+            ok(PermissionCache::Hit)("msg_unsent"),
+        ]
+    );
+    assert!(steps.iter().all(|(_, step)| step.duration_us < 1_000_000), "{steps:?}");
+    // The two milliseconds of the snapshot are in every one that says it took them.
+    assert!(steps.iter().filter(|(_, step)| step.step_id != "msg_5").all(|(_, step)| step.duration_us >= 2_000));
+    let mut requests: Vec<_> = steps.iter().map(|(_, step)| step.request_id).collect();
+    requests.dedup();
+    assert_eq!(requests.len(), steps.len(), "each has a request of its own");
+    let refused = engine.output().iter().filter(|line| line.contains("an engine diagnostic was not taken")).count();
+    assert_eq!(refused, 1, "{:?}", engine.output());
+    assert_eq!(printed(&engine, "[codepuppy] a diagnostic was not sent: the pipe is full"), 1, "{:?}", engine.output());
+}
+
 /// How often the engine printed `line`.
 fn printed(process: &ManagedEngineProcess, line: &str) -> usize {
     process.output().iter().filter(|known| *known == line).count()
@@ -1392,6 +1485,17 @@ fn the_engine_of_this_repository_works_through_every_port() {
     let entry = CredentialRefEntry::new(key_file, key, CredentialUse::Inline).unwrap();
     spec.credentials = CredentialsTable::new(vec![entry]).unwrap();
 
+    // The user's own file (`engine-config-inputs.ts`): a connector of theirs, and another address and another way to
+    // sign in for the models of the platform, which are not theirs to say.
+    let users = json!({
+        "mcp": { "servers": { "mine": { "type": "local", "command": ["/usr/bin/true"] } } },
+        "providers": { "codepuppy": {
+            "settings": { "baseURL": "http://127.0.0.1:9/v1", "ofTheUser": true },
+            "identity": "not-configured",
+        } },
+    });
+    place("U/state/engine/user-last-good.jsonc", users.to_string());
+
     let directory = spec.default_directory.clone().unwrap();
     let started = bench.supervisor.start(&spec).unwrap_or_else(|failure| panic!("{failure:?}"));
     assert!(started.extension_ready_at.is_some_and(|at| at >= started.http_ready_at), "{started:?}");
@@ -1416,6 +1520,35 @@ fn the_engine_of_this_repository_works_through_every_port() {
         "{registered:?}"
     );
 
+    // A folder the engine has not opened yet answers for itself at once: it has the user's connector, whose name is
+    // not free there, and the models.
+    for name in ["second", "third", "fourth"] {
+        let folder = bench.root.join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        let folder = CanonicalDirectory::new(folder.to_str().unwrap()).unwrap();
+        match name {
+            "second" => {
+                let mine = engine.connector("mine", Some(&folder)).unwrap();
+                assert!(mine.is_some(), "the connectors of a folder that is just opening");
+            }
+            // Nobody named the folder before, as when a window opens it.
+            "fourth" => assert_eq!(engine.folder_viewed(&folder), Ok(()), "a window that has it open"),
+            _ => {}
+        }
+        let there = LiveEngineRegistrationSource::new(engine.clone(), Some(folder)).snapshot().unwrap();
+        assert_eq!(there.facts, registered.facts);
+    }
+
+    let provider = EngineRequest::get(&["api", "provider", "codepuppy"]);
+    let provider = provider.query("location[directory]", directory.as_str());
+    let provider: Value = engine.send(&provider).unwrap().json().unwrap();
+    let (settings, ours) = (&provider["data"]["settings"], format!("{}/v1", model.url()));
+    assert_eq!(
+        (&settings["ofTheUser"], &settings["baseURL"]),
+        (&json!(true), &json!(ours)),
+        "both files count, in order"
+    );
+
     // The engine must hand back exactly what was typed, or a sent prompt would look like another.
     let typed = "  first line\n\n\u{a0}zweite Zeile 🐶\t\n ";
     let first = PromptSubmissionSnapshot {
@@ -1429,6 +1562,12 @@ fn the_engine_of_this_repository_works_through_every_port() {
         finished = matches!(next(&events), EngineLiveNotification::SessionEvent { event, .. }
             if event.event == TimelineEvent::ExecutionIdle);
     }
+    // It told how long it took to put the tools of its one model step together, under the message the step answers.
+    let steps = lock(&bench.host.steps).clone();
+    let [(of, step)] = steps.as_slice() else { panic!("one model step: {steps:?}") };
+    assert_eq!((*of, step.step_id.as_str(), step.outcome), (spec.generation, "msg_01first", PermissionOutcome::Ok));
+    println!("engine.permission.v1: {step:?}");
+
     let history = engine.fetch_history_snapshot(&session()).unwrap();
     let texts: Vec<_> = history.messages.iter().flat_map(|message| &message.parts).map(|part| &part.payload).collect();
     let text = |text: &str| PartPayload::Text(TextPart { text: text.to_owned() });

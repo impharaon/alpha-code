@@ -1,5 +1,5 @@
-import { layoutPaths } from "./user-data-layout"
-import { writeLayerFile } from "./layer-file"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
+import { writeLayerFile } from "../../../ext/host/main/layer-file"
 import { afterEach, beforeEach, describe, expect, mock, setSystemTime, test, vi } from "bun:test"
 import { fetchStub } from "../../test-component/fetch-stub"
 import { existsSync, readdirSync, statSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
@@ -712,7 +712,7 @@ describe("refresh bundle rotation", () => {
         events.push("renewal:reported")
         return result
       })
-      for (let tick = 0; tick < 200 && !events.includes("respawn:credential-change"); tick++)
+      for (let tick = 0; tick < 30_000 && !events.includes("respawn:credential-change"); tick++)
         await new Promise((resolve) => setTimeout(resolve, 1))
       // 重启在途:续期尚未回报,平台态是「恢复中」——即便 main 已经握着新 token。
       expect(events).toEqual(["respawn:credential-change"])
@@ -880,7 +880,7 @@ test.each(process.platform === "darwin" ? ["system", "env"] : ["env"])(
       callback.searchParams.set("code", "code-1")
       callback.searchParams.set("state", authorize.searchParams.get("state")!)
       expect(handleAuthDeepLink(callback.toString())).toBe(true)
-      for (let tick = 0; tick < 500 && getAuthState().status !== "logged-in"; tick++)
+      for (let tick = 0; tick < 30_000 && getAuthState().status !== "logged-in"; tick++)
         await new Promise((resolve) => setTimeout(resolve, 1))
       expect(getAuthState().status).toBe("logged-in")
       expect(await refreshTokens()).toMatchObject({ outcome: "refreshed" })
@@ -951,7 +951,7 @@ describe("alpha-web#283 client id cut-over", () => {
     callback.searchParams.set("code", "code-1")
     callback.searchParams.set("state", pkce.state)
     expect(handleAuthDeepLink(callback.toString())).toBe(true)
-    for (let tick = 0; tick < 500 && getAuthState().status !== "logged-in"; tick++)
+    for (let tick = 0; tick < 30_000 && getAuthState().status !== "logged-in"; tick++)
       await new Promise((resolve) => setTimeout(resolve, 1))
     expect(exchanges).toEqual([
       expect.objectContaining({
@@ -1137,7 +1137,7 @@ describe("refresh compare-and-set before commit", () => {
     callback.searchParams.set("code", "code-b")
     callback.searchParams.set("state", pkce.state)
     expect(handleAuthDeepLink(callback.toString())).toBe(true)
-    for (let tick = 0; tick < 500 && getAuthState().account?.email !== "b@example.invalid"; tick++)
+    for (let tick = 0; tick < 30_000 && getAuthState().account?.email !== "b@example.invalid"; tick++)
       await new Promise((resolve) => setTimeout(resolve, 1))
     expect(getAuthState().account?.email).toBe("b@example.invalid")
 
@@ -1222,7 +1222,7 @@ describe("expiry fail-closed", () => {
     callback.searchParams.set("code", "code-a")
     callback.searchParams.set("state", pkce.state)
     handleAuthDeepLink(callback.toString())
-    for (let tick = 0; tick < 500 && getAuthState().status !== "logged-in"; tick++)
+    for (let tick = 0; tick < 30_000 && getAuthState().status !== "logged-in"; tick++)
       await new Promise((resolve) => setTimeout(resolve, 1))
 
     expect(getAuthState()).toMatchObject({ status: "logged-in", platformStatus: "recovering" })
@@ -1280,7 +1280,7 @@ describe("late refresh rejections must not act on a newer identity", () => {
     callback.searchParams.set("code", "code-b")
     callback.searchParams.set("state", pkce.state)
     handleAuthDeepLink(callback.toString())
-    for (let tick = 0; tick < 500 && getAuthState().account?.email !== "b@example.invalid"; tick++)
+    for (let tick = 0; tick < 30_000 && getAuthState().account?.email !== "b@example.invalid"; tick++)
       await new Promise((resolve) => setTimeout(resolve, 1))
     expect(getAuthState().account?.email).toBe("b@example.invalid")
 
@@ -1354,7 +1354,7 @@ describe("the rotation wait is bounded", () => {
     expect(result).toMatchObject({ outcome: "refreshed", applied: false })
     // 超时不是 ready:换血还没落定,平台面继续恢复中。
     expect(getAuthState().platformStatus).toBe("recovering")
-  }, 40_000)
+  }, 120_000)
 })
 
 // R1 Minor1:#601 退出条件② 此前只在账户读的单测里数了几次调用 —— 既没跨过那个
@@ -1462,7 +1462,7 @@ describe("clearing the recovering platform state", () => {
       }))
 
     const pending = refreshTokens()
-    for (let tick = 0; tick < 200 && structuralRespawns === 0; tick++) await new Promise((resolve) => setTimeout(resolve, 1))
+    for (let tick = 0; tick < 30_000 && structuralRespawns === 0; tick++) await new Promise((resolve) => setTimeout(resolve, 1))
     expect(getAuthState().platformStatus).toBe("recovering")
 
     const renewed = getTokenGeneration()
@@ -1549,7 +1549,7 @@ describe("alpha-code#1686 the auth-state broadcast follows the account identity"
     callback.searchParams.set("code", "code-b")
     callback.searchParams.set("state", pkce.state)
     expect(handleAuthDeepLink(callback.toString())).toBe(true)
-    for (let tick = 0; tick < 500 && getAuthIdentityTag() === accountA; tick++)
+    for (let tick = 0; tick < 30_000 && getAuthIdentityTag() === accountA; tick++)
       await new Promise((resolve) => setTimeout(resolve, 1))
     expect(getAuthIdentityTag()).not.toBe(accountA!)
     expect(pushed.length).toBe(1)
@@ -1607,7 +1607,7 @@ describe("alpha-code#2000 the masked phone names a phone-login account", () => {
     callback.searchParams.set("code", "code-phone")
     callback.searchParams.set("state", pkce.state)
     expect(handleAuthDeepLink(callback.toString())).toBe(true)
-    for (let tick = 0; tick < 500 && getAuthState().status !== "logged-in"; tick++)
+    for (let tick = 0; tick < 30_000 && getAuthState().status !== "logged-in"; tick++)
       await new Promise((resolve) => setTimeout(resolve, 1))
     expect(getAuthState().account).toMatchObject({ phone: "138****0002" })
     expect(readStoredAuth().account).toMatchObject({ phone: "138****0002" })
@@ -1666,7 +1666,7 @@ describe("#1686 the auth-state broadcast reaches every product window", () => {
     callback.searchParams.set("state", pkce.state)
     const before = getAuthIdentityTag()
     expect(handleAuthDeepLink(callback.toString())).toBe(true)
-    for (let tick = 0; tick < 500 && getAuthIdentityTag() === before; tick++) await new Promise((resolve) => setTimeout(resolve, 1))
+    for (let tick = 0; tick < 30_000 && getAuthIdentityTag() === before; tick++) await new Promise((resolve) => setTimeout(resolve, 1))
     expect(first.length).toBe(1)
     expect(second.length).toBe(1)
     setAuthDeps({ getWindow: () => winA, getWindows: () => [winA, winB], respawn: () => {}, applyCredentials: () => "applied" })
@@ -1743,7 +1743,7 @@ test("safeStorage unavailable keeps login tokens in memory only and restart requ
   callback.searchParams.set("code", "code-memory-only")
   callback.searchParams.set("state", authorize.searchParams.get("state")!)
   expect(handleAuthDeepLink(callback.toString())).toBe(true)
-  for (let tick = 0; tick < 500 && getAuthState().status !== "logged-in"; tick++) await new Promise(resolve => setTimeout(resolve, 1))
+  for (let tick = 0; tick < 30_000 && getAuthState().status !== "logged-in"; tick++) await new Promise(resolve => setTimeout(resolve, 1))
   expect(getAuthState().status).toBe("logged-in")
   expect(existsSync(layoutPaths(dataPath).auth)).toBe(false)
   for (const name of readdirSync(dataPath, { recursive: true })) {

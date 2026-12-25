@@ -23,7 +23,7 @@ import type { CloudJobStatus } from "../preload/types"
 // #1112 回归走真账本:真 registerDownloadedArtifact + 真 registeredArtifactNameOwner(生产装配)。
 import { registerDownloadedArtifact, registeredArtifactNameOwner } from "./artifact-service"
 import { ARTIFACT_SCHEMA_VERSION, type ArtifactDescriptor } from "../shared/cloud-artifact-descriptor"
-import { PROJECT_HIDDEN_DIR } from "../shared/project-hidden-dir"
+import { PROJECT_HIDDEN_DIR } from "../../../ext/host/shared/project-hidden-dir"
 
 let projectDir: string
 beforeEach(() => {

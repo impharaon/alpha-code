@@ -13,6 +13,8 @@
 mod entrypoints;
 #[path = "../support/wave1.rs"]
 mod fixtures;
+#[path = "../support/home.rs"]
+mod home;
 #[path = "../support/packages.rs"]
 mod packages;
 #[path = "../support/production.rs"]
@@ -43,8 +45,9 @@ use codepuppy_platform::release_manifest::{
 };
 use codepuppy_platform::{
     ELECTRON_DATA_DIRS, Ed25519Verifier, ReleaseManifestV1, ReleaseTrustRootV1, ReleaseVerifyError,
-    RootPreparationError, WindowsFenceInput, WindowsLauncherDescriptor, build_windows_fence, native_data_dir,
-    owner_only_effective, prepare_channel_root, verify_release_manifest, windows_owner_only_acl_args,
+    RootPreparationError, WINDOWS_LAUNCHER_DESCRIPTOR, WindowsFenceInput, WindowsLauncherDescriptor,
+    build_windows_fence, native_data_dir, owner_only_effective, prepare_channel_root, verify_release_manifest,
+    windows_owner_only_acl_args,
 };
 use codepuppy_storage::packages_db::{PackagesDb, PackagesDbError, TxOp};
 use codepuppy_storage::resolve_data_layout;
@@ -530,13 +533,13 @@ const files = ["sidecar.js", "engine.mjs", "node/bin/node"].map((path) => ({ pat
 const bill = (runtimeFiles) => ({
   name: "CodePuppyNative", version: "0.4.0", channel: "dev", timestamp: publishedAt,
   cargoLock: readFileSync(join(scripts, "../../codepuppy-desktop/Cargo.lock"), "utf8"),
-  runtime: { schemaVersion: 1, sourceCommit: "0".repeat(40), node: "22.22.3", engine: "2.2.5", files: runtimeFiles },
+  runtime: { schemaVersion: 2, version: "0.4.0", buildId: "native267", sdkMode: "ts", sourceCommit: "0".repeat(40), node: "24.24.0", engine: "2.6.7", files: runtimeFiles },
 })
 const [sbom, again] = [buildSbom(bill(files)), buildSbom(bill(files.toReversed()))]
 const artifacts = [
-  make("CodePuppyNative-0.4.0-mac-arm64.dmg", "darwin", "arm64", "installer"),
-  make("CodePuppyNative-0.4.0-mac-arm64.zip", "darwin", "arm64", "updater-archive"),
-  make("CodePuppyNative-0.4.0-win-x64.exe", "win32", "x64", "installer"),
+  make("codepuppy-mac-arm64.dmg", "darwin", "arm64", "installer"),
+  make("codepuppy-mac-arm64.zip", "darwin", "arm64", "updater-archive"),
+  make("codepuppy-win-x64.exe", "win32", "x64", "installer"),
 ]
 const unsigned = ({ filename, sha256 }) => ({ filename, sha256, status: "NotSigned", signed: false, publisher: null, thumbprint: null })
 const windowsFacts = { schema: "codepuppy.release.windows-signing-facts.v1", channel: "dev", collectedAt: publishedAt, artifacts: [unsigned(artifacts[2])] }
@@ -601,7 +604,7 @@ fn a_release_is_accepted_only_as_it_was_signed_and_today_s_client_can_update_to_
     };
     manifest.admit_update(&expected(BuildChannel::Dev)).unwrap();
     assert!(manifest.admit_update(&expected(BuildChannel::Prod)).is_err(), "an update of another channel");
-    let zip = "CodePuppyNative-0.4.0-mac-arm64.zip";
+    let zip = "codepuppy-mac-arm64.zip";
     let staged = observe_file(&folder.path.join(zip)).unwrap();
     manifest.verify_staged_artifact(zip, ArtifactPlatform::Darwin, &staged).unwrap();
     write(&folder.path.join(zip), b"the bytes of something else");
@@ -631,38 +634,60 @@ fn a_release_is_accepted_only_as_it_was_signed_and_today_s_client_can_update_to_
 
 // ── 5. the engine of the package ────────────────────────────────────────────────────────────
 
-/// Puts an engine that answers the engine's protocol into `runtimes`, on the Node of this computer.
-fn install_engine(runtimes: &Path) {
+/// Puts an engine that answers the engine's protocol and says it is `build` into `runtimes`, on the Node of
+/// this computer.
+fn install_engine(runtimes: &Path, build: &str) {
     let source = repo().join("codepuppy-desktop/crates/codepuppy-engine/src/managed/fixtures/protocol-engine.mjs");
     let engine = runtimes.join("engine");
-    write(&engine.join("sidecar.js"), &std::fs::read(source).unwrap());
+    let mark = format!("globalThis[Symbol.for('codepuppy.engine.build')] = {{ buildId: '{build}', sdkMode: 'ts' }}\n");
+    write(&engine.join("sidecar.js"), (mark + &std::fs::read_to_string(source).unwrap()).as_bytes());
     write(&engine.join("package.json"), br#"{ "type": "module" }"#);
     for named in ["codepuppy-fence/codepuppy_fence.node", "codepuppy-ext/server.js", "office-mcp/tools.json"] {
         write(&engine.join(named), b"{}");
     }
-    let found = Command::new("node").args(["-p", "process.execPath"]).output().expect("an engine runs on node");
-    let node = String::from_utf8(found.stdout).unwrap();
+    let (node, own) = (ask_node("process.execPath"), engine.join(NODE));
+    std::fs::create_dir_all(own.parent().unwrap()).unwrap();
     #[cfg(unix)]
-    {
-        std::fs::create_dir_all(engine.join("node/bin")).unwrap();
-        std::os::unix::fs::symlink(node.trim(), engine.join("node/bin/node")).unwrap();
-    }
+    std::os::unix::fs::symlink(&node, &own).unwrap();
     #[cfg(windows)]
-    write(&engine.join("node/node.exe"), &std::fs::read(node.trim()).unwrap());
+    std::fs::copy(&node, &own).unwrap();
 }
 
-/// AC-02: the real program in an application folder finds the engine it was packaged with on a data
-/// root that holds none, without a variable or a folder of a developer, and ends it again. An engine
-/// that the data root carries comes first, and without either it says so.
+/// What the Node of this computer says about itself.
+fn ask_node(what: &str) -> String {
+    let said = Command::new("node").args(["-p", what]).output().expect("an engine runs on node");
+    String::from_utf8(said.stdout).unwrap().trim().to_owned()
+}
+
+/// The Node of an installed engine, below its folder.
+const NODE: &str = if cfg!(windows) { "node/node.exe" } else { "node/bin/node" };
+
+/// An engine of another build in the data root of an installed program. Its Node is none: it says that it
+/// ran, in the file that is returned, and ends.
+fn leave_another_engine(runtimes: &Path) -> PathBuf {
+    install_engine(runtimes, "another");
+    let (node, ran) = (runtimes.join("engine").join(NODE), runtimes.join("it-ran"));
+    std::fs::remove_file(&node).unwrap();
+    write(&node, format!("#!/bin/sh\n: > '{}'\nexit 9\n", ran.display()).as_bytes());
+    #[cfg(unix)]
+    std::fs::set_permissions(&node, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    ran
+}
+
+/// AC-02, AC-21: the real program in an application folder runs the Node and the engine it was packaged with
+/// on a data root that holds none, without a variable or a folder of a developer, and ends them again. A
+/// whole engine that lies in its data root is not started, neither beside its own nor in place of a part
+/// that is gone, and it says which part that is.
 #[test]
-fn a_packaged_desktop_runs_the_engine_of_its_own_bundle_on_a_clean_root() {
+fn a_packaged_desktop_runs_the_engine_of_its_own_bundle_and_no_other() {
     let folder = TempRoot::new("g10-bundle", BuildChannel::Dev);
     // A macOS application folder, and the flat one of the other systems.
     let (programs, runtimes) = if cfg!(target_os = "macos") {
-        let contents = folder.path.join("Applications/CodePuppyNative.app/Contents");
+        let contents = folder.path.join("Applications/Code Puppy.app/Contents");
         (contents.join("MacOS"), contents.join("Resources/runtimes"))
     } else {
-        let flat = folder.path.join("CodePuppyNative");
+        let flat = folder.path.join("Code Puppy");
+        write(&flat.join(WINDOWS_LAUNCHER_DESCRIPTOR), b"{}");
         (flat.clone(), flat.join("runtimes"))
     };
     let built = Path::new(env!("CARGO_BIN_EXE_codepuppy-desktop"));
@@ -674,33 +699,54 @@ fn a_packaged_desktop_runs_the_engine_of_its_own_bundle_on_a_clean_root() {
     let root = home.join("data-root");
     let start = || -> Output {
         let mut command = Command::new(&program);
-        command.env_clear().env("HOME", &home).current_dir(&home).arg("--engine-smoke").arg("--data-root").arg(&root);
-        command.output().unwrap()
+        home::live_in(command.env_clear(), &home).current_dir(&home);
+        command.arg("--engine-smoke").arg("--data-root").arg(&root).output().unwrap()
     };
-    let used = |output: Output| -> PathBuf {
+    let refused = |code: &str| {
+        let output = start();
+        let said = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(!output.status.success() && said.contains(&format!(": {code}")), "{code}: {output:?}");
+    };
+    let runs_its_own = || {
+        let output = start();
         let said = String::from_utf8(output.stdout).unwrap();
         assert!(output.status.success(), "{said}{}", String::from_utf8_lossy(&output.stderr));
-        assert!(said.starts_with("engine-smoke version=2.2.5 ") && said.contains(" stopped=true "), "{said}");
+        let as_it_says =
+            format!("engine-smoke version=2.2.5 build=packaged sdk=ts node={} pid=", ask_node("process.versions.node"));
+        assert!(said.starts_with(&as_it_says) && said.contains(" stopped=true "), "{said}");
         #[cfg(unix)]
         {
             let pid = said.split_once("pid=").unwrap().1.split(' ').next().unwrap();
             let left = Command::new("/bin/ps").args(["-p", pid, "-o", "pid="]).output().unwrap();
             assert!(left.stdout.is_empty(), "the engine is gone");
         }
-        PathBuf::from(said.trim().split_once("entry=").unwrap().1)
+        let (program, entry) = said.trim().split_once("program=").unwrap().1.split_once(" entry=").unwrap();
+        for (used, own) in [(program, NODE), (entry, "sidecar.js")] {
+            let own = runtimes.join("engine").join(own);
+            assert_eq!(std::fs::canonicalize(used).unwrap(), std::fs::canonicalize(own).unwrap());
+        }
     };
 
-    let bare = start();
-    assert!(!bare.status.success(), "there is no engine yet");
-    assert!(String::from_utf8_lossy(&bare.stderr).contains("engine-not-installed"), "{bare:?}");
-
-    install_engine(&runtimes);
-    let same = |used: &Path, expected: PathBuf| {
-        assert_eq!(std::fs::canonicalize(used).unwrap(), std::fs::canonicalize(expected).unwrap());
-    };
-    same(&used(start()), runtimes.join("engine/sidecar.js"));
+    refused("engine-not-installed");
+    install_engine(&runtimes, "packaged");
+    runs_its_own();
     assert!(!root.join("runtimes/engine/sidecar.js").exists(), "it runs where it lies");
 
-    install_engine(&root.join("runtimes"));
-    same(&used(start()), root.join("runtimes/engine/sidecar.js"));
+    let ran = leave_another_engine(&root.join("runtimes"));
+    runs_its_own();
+
+    // With a part of its own gone it does not fall back to the other one.
+    let parts = [
+        (NODE, "engine-node-missing"),
+        ("sidecar.js", "engine-files-missing"),
+        ("codepuppy-ext/server.js", "engine-files-missing"),
+    ];
+    for (part, code) in parts {
+        let (lies, aside) = (runtimes.join("engine").join(part), folder.path.join("aside"));
+        std::fs::rename(&lies, &aside).unwrap();
+        refused(code);
+        std::fs::rename(&aside, &lies).unwrap();
+    }
+    runs_its_own();
+    assert!(!ran.exists(), "the Node of the data root was started");
 }

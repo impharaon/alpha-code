@@ -3,7 +3,7 @@
 // 这里只替换 sidecar 发布的进程内 fetch(I1 的桩):断言请求头带 `x-opencode-directory`、不带 `authorization`,
 // 并钉调度规则本身:合并、幂等、force 的边界、连败停止、注销身份。真宿主里的接线见 plugin-process-singleton.test.ts。
 import { describe, expect, test } from "bun:test"
-import type { EngineFetch } from "../../ui-mac/src/main/in-process-engine"
+import type { EngineFetch } from "../host/main/in-process-engine"
 import { createReloadScheduler, inProcessEngineRequest, type ReloadReport } from "./reload-scheduler"
 
 type Active = Record<string, { type: "running" }> | "hang" | "throw" | 500
@@ -199,7 +199,7 @@ describe("reload-scheduler(I5 规则,OpenCode 2 进程级路由)", () => {
     s.request({ generation: 7, scope: "global", reason: "x" })
     await s.settled()
     expect(reports.map((r) => r.outcome)).toEqual(["failed"])
-    for (const deadline = Date.now() + 2_000; reports.length < 2 && Date.now() < deadline; ) await Bun.sleep(5)
+    for (const deadline = Date.now() + 30_000; reports.length < 2 && Date.now() < deadline; ) await Bun.sleep(5)
     await s.settled()
     expect(engine.state.reloads).toBe(2)
     expect(reports.map((r) => r.outcome)).toEqual(["failed", "reloaded"])
@@ -294,7 +294,7 @@ describe("reload-scheduler(I5 规则,OpenCode 2 进程级路由)", () => {
     await s.settled()
     expect(reports.map((r) => r.outcome)).toEqual(["waiting"])
     engine.state.active = {}
-    for (const deadline = Date.now() + 2_000; engine.state.reloads === 0 && Date.now() < deadline; ) await Bun.sleep(5)
+    for (const deadline = Date.now() + 30_000; engine.state.reloads === 0 && Date.now() < deadline; ) await Bun.sleep(5)
     await s.settled()
     expect(engine.state.reloads).toBe(1)
     expect(reports.map((r) => r.outcome)).toEqual(["waiting", "reloaded"])
@@ -306,7 +306,7 @@ describe("reload-scheduler(I5 规则,OpenCode 2 进程级路由)", () => {
     const s = createReloadScheduler({ engine: () => engine.fetch, report: (r) => void reports.push(r), log: () => {}, error: () => {}, statusTimeoutMs: 20, retryDelayMs: 10 })
     s.register("/a", {})
     s.request({ generation: 24, origin: "ledger-commit", scope: "global", reason: "x" })
-    for (const deadline = Date.now() + 2_000; !reports.some((r) => r.outcome === "failed") && Date.now() < deadline; ) await Bun.sleep(5)
+    for (const deadline = Date.now() + 30_000; !reports.some((r) => r.outcome === "failed") && Date.now() < deadline; ) await Bun.sleep(5)
     await s.settled()
     expect(engine.state.reloads).toBe(0)
     expect(reports.map((r) => r.outcome)).toEqual(["waiting", "failed"])

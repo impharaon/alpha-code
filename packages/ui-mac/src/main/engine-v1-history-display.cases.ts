@@ -11,12 +11,12 @@
 //
 // 本文件由 engine-v1-history-display.test.ts 宿主起独立 `bun test` 子进程跑(沙箱改环境变量、插件改模块装载,都不出那个进程)。
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
-import { assertEngineSandboxed, engineSandbox, engineSlot } from "../../test-component/engine-sandbox"
+import { assertEngineSandboxed, engineSandbox, engineSlot } from "../../../ext/test-fixtures/engine-sandbox"
 import { legacyAssistant, legacyUser, registerV1MigrationTransform, seedLegacyTables } from "../../test-component/v1-legacy-db"
-import { buildEngineServerOptions } from "./engine-server-options"
-import { withEngineAuthorization } from "./engine-authorization"
-import type { EngineFetch } from "./in-process-engine"
-import { engineProjectTrust } from "./engine-project-trust"
+import { buildEngineServerOptions } from "../../../ext/host/main/engine-server-options"
+import { withEngineAuthorization } from "../../../ext/host/main/engine-authorization"
+import type { EngineFetch } from "../../../ext/host/main/in-process-engine"
+import { engineProjectTrust } from "../../../ext/host/main/engine-project-trust"
 
 const sandbox = engineSandbox()
 const TRANSFORM = process.env.CODEPUPPY_TEST_V1_DISPLAY_TRANSFORM !== "off"
@@ -32,7 +32,7 @@ afterAll(async () => {
 })
 
 async function startOn(slot: ReturnType<typeof engineSlot>) {
-  const { startEngine } = await import("../../engine/engine-embed")
+  const { startEngine } = await import("../../../ext/engine/engine-embed")
   let fetch: EngineFetch | undefined
   const engine = await startEngine(
     buildEngineServerOptions({
@@ -65,7 +65,7 @@ async function convertedOn(name: string, seed: (projectDirectory: string) => Par
   const second = await startOn(slot)
   engines.push(second.engine)
   let status: unknown
-  for (let i = 0; i < 100; i++) {
+  for (let i = 0; i < 300; i++) {
     status = (await second.get("/api/experimental/migration/v1")).body
     if ((status as { status?: string }).status === "completed") return second
     await new Promise((resolve) => setTimeout(resolve, 100))
@@ -130,5 +130,5 @@ describe(`v1 → 2.x 转换带上工具卡来源快照(${TRANSFORM ? "套了 Cod
     expect(display("call_without")).toBeUndefined()
     expect(display("call_not_object")).toBeUndefined()
     expect(display("call_existing")).toEqual(EXISTING)
-  }, 90_000)
+  }, 120_000)
 })

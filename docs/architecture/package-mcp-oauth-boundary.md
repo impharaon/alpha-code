@@ -41,7 +41,7 @@ the engine's `credential` table owns an MCP OAuth credential.
 | Callback page (success and failure) | engine | `packages/core/src/oauth/page.ts` ([ADR-042](../../docs/decisions/ADR-042-oauth-callback-brand.md)) |
 | Driving a sign-in (list, get, `connect/oauth`, open the browser, poll the attempt, wait for the MCP to leave `pending`) | renderer adapter | the U6 route behind v1 `POST /mcp/:name/auth/authenticate` in `packages/ui-mac/src/engine-adapter/routes.ts` |
 | Opening the browser | main | the `open-link` IPC in `packages/ui-mac/src/main/ipc.ts` (http / https / mailto only) |
-| Engine password | main | I8: `packages/ui-mac/src/main/engine-authorization.ts`; the renderer never holds it |
+| Engine password | main | I8: `packages/ext/host/main/engine-authorization.ts`; the renderer never holds it |
 | Prerequisite projection from the signed payload | shared decoder | `packages/ui-mac/src/shared/package-mcp-oauth.ts` |
 | Readiness at admission time | engine, asked each time | `resolveMcpOauthBinding` in `package-admission.ts` → `probePackageMcpOauthPrerequisiteV1` in `package-mcp-oauth.ts` |
 

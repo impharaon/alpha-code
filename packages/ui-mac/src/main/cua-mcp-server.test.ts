@@ -9,7 +9,7 @@ import { tmpdir } from "node:os"
 import path from "node:path"
 import { bundleCuaMcpServer, writeCuaToolsSchema } from "../../scripts/build-cua-mcp"
 import { OFFICE_MCP_TOOLS_FIXTURE } from "../../scripts/gen-office-mcp-tools"
-import { COMPUTER_USE_DECLARATION_ID, COMPUTER_USE_SERVER_INSTRUCTIONS, COMPUTER_USE_UNREACHABLE_NOTE, type RawCuaTool } from "../shared/computer-use-service"
+import { COMPUTER_USE_DECLARATION_ID, COMPUTER_USE_SERVER_INSTRUCTIONS, COMPUTER_USE_UNREACHABLE_NOTE, type RawCuaTool } from "../../../ext/host/shared/computer-use-service"
 
 const raw = JSON.parse(readFileSync(path.join(import.meta.dir, "fixtures", "cua-mcp", "describe-darwin.json"), "utf8")).tools as RawCuaTool[]
 const cleanup: Array<() => Promise<void> | void> = []
@@ -104,8 +104,8 @@ describe("bridge server", () => {
     }
     const host = await hostStub((request) => ({ ok: true, result: answers[request.name as string]! }))
     const { client } = await connect(host)
-    // What core tool/mcp.ts gives the model for an isError result: the text blocks only, joined (upstream pins that in
-    // packages/core/test/mcp.test.ts "fails the call when MCP reports isError"; structuredContent never reaches the model).
+    // What core tool/mcp.ts gives the model for an isError result: the text blocks only, joined (upstream covers isError in
+    // packages/core/test/mcp/client.test.ts; structuredContent never reaches the model).
     const engineText = (result: Awaited<ReturnType<typeof client.callTool>>) =>
       (result.content as { type: string; text?: string }[]).flatMap((part) => (part.type === "text" ? [part.text!] : [])).join("\n")
     const pressed = await client.callTool({ name: "press_key", arguments: { key: "a" } })

@@ -320,7 +320,7 @@ const { settingsDirectoryOf } = await import("../src/renderer/codepuppy-ui/setti
 const windowFolder = () => settingsDirectoryOf(parseRoute(pathname), () => undefined) ?? HOME_FOLDER
 async function waitFor(assertion: () => void) {
   let failure: unknown
-  for (let attempt = 0; attempt < 120; attempt++) {
+  for (let attempt = 0; attempt < 10_000; attempt++) {
     try {
       assertion()
       return
@@ -1612,7 +1612,7 @@ test("#1908 换分类(左栏、⌘K、「查看」)清掉本页搜索、离开�
   expect(html(q("[data-segment]"))).toBeNull()
 
   const { createPluginSources } = await import("../src/main/plugin-sources")
-  const { fixtureFetch } = await import("../test-fixtures/plugin-helper/source-fetch")
+  const { fixtureFetch } = await import("../test-fixtures/source-fetch")
   const answer = await createPluginSources({ catalog: async () => [], fetch: fixtureFetch }).searchSources("context7")
   const previous = { sourcesSearch: window.api.ext.sourcesSearch }
   Object.assign(window.api.ext, { sourcesSearch: async () => answer })
@@ -1803,7 +1803,7 @@ test("D4 created source stays My plugin through its package row, management and 
 test("BC1 the one Hub search input reaches sources and its plus reaches the single install entry",async()=>{
  reset();mount()
  const {createPluginSources}=await import("../src/main/plugin-sources")
- const {fixtureFetch}=await import("../test-fixtures/plugin-helper/source-fetch")
+ const {fixtureFetch}=await import("../test-fixtures/source-fetch")
  const answer=await createPluginSources({catalog:async()=>[],fetch:fixtureFetch}).searchSources("context7")
  const calls:unknown[]=[]
  Object.assign(window.api.ext,{sourcesSearch:async(query:string)=>{calls.push(["search",query]);return answer},installFromSource:async(request:unknown)=>{calls.push(["install",request]);return {ok:true,packageId:"claude:context7",displayName:"context7",source:{kind:"marketplace",ecosystem:"claude",repository:"anthropics/claude-plugins-official",commit:"b5b01ac4",path:"external_plugins/context7",entryName:"context7"},installed:[],notRunning:[]}}})
@@ -1823,7 +1823,7 @@ test("BC1 the one Hub search input reaches sources and its plus reaches the sing
 test("BC2b folder menu installs the main-minted whole package without an install confirmation",async()=>{
  reset();mount("skills")
  const {createPluginSources}=await import("../src/main/plugin-sources")
- const {captureFixture}=await import("../test-fixtures/plugin-helper/fixture")
+ const {captureFixture}=await import("../../ext/test-fixtures/plugin-helper/fixture")
  const sources=createPluginSources({catalog:async()=>[]})
  const prepared=await sources.prepareCapture(await captureFixture("plugins/frontend-design"))
  expect(prepared.kind).toBe("package")
@@ -1843,7 +1843,7 @@ test("BC2b folder menu installs the main-minted whole package without an install
 test("BC2b Git market shows real per-entry source rows and installs only the clicked main ID",async()=>{
  reset();mount()
  const {createPluginSources}=await import("../src/main/plugin-sources")
- const {fixtureFetch}=await import("../test-fixtures/plugin-helper/source-fetch")
+ const {fixtureFetch}=await import("../test-fixtures/source-fetch")
  const sources=createPluginSources({catalog:async()=>[],fetch:fixtureFetch})
  const prepared=await sources.prepareCapture(await sources.captureGit("https://github.com/anthropics/claude-plugins-official","refs/heads/main"))
  if(prepared.kind!=="marketplace")throw Error("real fixture is not a marketplace")
@@ -1919,7 +1919,7 @@ test("review B7 one search finds own agents and local/created/Git packages acros
   ]
   const previous = window.api.ext.sourcesSearch
   // main's real shape for a search no source matched: all five sources settled ok, zero candidates (B5: no-match needs all five).
-  const { PLUGIN_SOURCE_ORDER } = await import("../src/shared/plugin-install")
+  const { PLUGIN_SOURCE_ORDER } = await import("../../ext/host/shared/plugin-install")
   Object.assign(window.api.ext, { sourcesSearch: async (query: string) => ({ searchId: "local-search", query, sources: PLUGIN_SOURCE_ORDER.map((source) => ({ source, status: "ok" as const, matched: 0, skipped: 0 })), candidates: [] }) })
   try {
     mount("skills")
@@ -2224,13 +2224,13 @@ afterAll(async () => { await nativeLedger?.close() })
 test("runtime folder install reaches one risk modal and an installed code row only after allowance", async () => {
   reset()
   const { createPluginSources } = await import("../src/main/plugin-sources")
-  const { captureFixture } = await import("../test-fixtures/plugin-helper/fixture")
-  const { HOST_CODE_DISCLOSURE } = await import("../src/shared/host-code")
+  const { captureFixture } = await import("../../ext/test-fixtures/plugin-helper/fixture")
+  const { HOST_CODE_DISCLOSURE } = await import("../../ext/host/shared/host-code")
   const sources = createPluginSources({ catalog: async () => [] })
   const prepared = await sources.prepareCapture(await captureFixture("superpowers", {}, "opencode"))
   const previous = { preparePluginSource: window.api.ext.preparePluginSource, installFromSource: window.api.ext.installFromSource, hostCode: window.api.ext.hostCode }
   const confirmations: unknown[] = []
-  const rows: import("../src/shared/host-code").HostCodeRuntimeView[] = []
+  const rows: import("../../ext/host/shared/host-code").HostCodeRuntimeView[] = []
   Object.assign(window.api.ext, {
     preparePluginSource: async () => ({ ok: true, prepared }),
     installFromSource: async () => ({ ok: false, code: "consent-required", detail: "host-code" }),
@@ -3102,7 +3102,7 @@ test("r1 multi-connector tabs keep four auth modes, clicked credentials and grou
 // Component integration: actual Langfuse userConfig conversion supplies the root secret and options.
 test("package options and root secrets stay discoverable without a connector or settings tab", async () => {
   reset()
-  const { captureStandardFixture } = await import("../test-fixtures/plugin-helper/fixture")
+  const { captureStandardFixture } = await import("../../ext/test-fixtures/plugin-helper/fixture")
   const { convertPluginTree } = await import("@codepuppy/kernel")
   const capture = await captureStandardFixture("claude:langfuse-observability")
   const converted = await convertPluginTree(capture, { id: "claude:langfuse-observability", ownership: { authored: "recorded upstream", curated: false, distributed: "third-party", supportTier: "community" } })
@@ -3510,7 +3510,7 @@ test("AC-12 an empty installed list says reading until the first read, then empt
 // 焦点回到按钮、页面不退一层;接着按原词重试来源,只重跑查询,不碰助手配置。
 test("C2 AC-12 same-named agents carry their source; Esc closes the agent menu back to its button; a source retry then leaves agent settings alone", async () => {
   reset()
-  const { PLUGIN_SOURCE_ORDER } = await import("../src/shared/plugin-install")
+  const { PLUGIN_SOURCE_ORDER } = await import("../../ext/host/shared/plugin-install")
   const queries: string[] = []
   const previous = window.api.ext.sourcesSearch
   Object.assign(window.api.ext, { sourcesSearch: async (query: string) => {

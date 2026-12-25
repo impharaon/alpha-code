@@ -1,0 +1,1166 @@
+//! The web views of the system as they really are: each profile draws a page in a real window, against
+//! servers of this test only, and what it guarantees is asked of the page, the servers and the disk.
+//!
+//! The main thread runs the application and the cases run one after the other beside it. The window lies
+//! behind all others and the application never becomes active.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, unsafe_code)]
+
+#[cfg(target_os = "macos")]
+#[path = "../support/supervised.rs"]
+mod supervised;
+
+#[cfg(not(target_os = "macos"))]
+fn main() {}
+
+#[cfg(target_os = "macos")]
+fn main() {
+    macos::main();
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::ffi::{CStr, c_char, c_int, c_void};
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::ptr::NonNull;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::{Duration, Instant};
+    use std::{fs, thread};
+
+    use codepuppy_contracts::entities::{AccountEpoch, AccountId, McpAppViewId, OcclusionState};
+    use codepuppy_contracts::primitives::{Redacted, Sha256Digest, UtcTimestamp};
+    use codepuppy_platform::crypto::sha256;
+    use codepuppy_platform::proxy::{DialFailure, DialScope, EgressDialer, EgressTarget};
+    use codepuppy_platform::web_surface::{
+        BackendOperation, McpAppBinding, NetworkAccess, OffscreenCaptureSpec, PageEvents, SurfaceBounds,
+        WebsiteSession, application_draws, preview_document_url, web_view_storage, web_view_stores,
+    };
+    use codepuppy_platform::{
+        ManagedWebSurfaceCarrier, PlatformWebSurfaceBackend, PreviewDocumentSource, SurfaceSpec, WalletOwner,
+        WebOrigin, WebSurfaceCarrier, WebSurfaceHandle,
+    };
+    use raw_window_handle::{AppKitWindowHandle, HandleError, HasWindowHandle, RawWindowHandle, WindowHandle};
+    use rune_objc::runtime::objc_getClass;
+    use rune_objc::{AnyObject, NIL, NO, NSPoint, NSRect, NSSize, autoreleasepool, msg_send};
+
+    use crate::supervised;
+
+    type Case = (&'static str, fn(&Desk));
+
+    const CASES: [Case; 13] = [
+        ("a_wallet_is_signed_in_stays_at_its_origin_and_leaves_nothing", wallet),
+        ("a_storage_nobody_could_remove_is_not_taken_for_removed", not_removed),
+        ("a_storage_is_gone_once_nobody_writes_to_it_any_more", written_late),
+        ("a_storage_nothing_names_any_more_is_found_and_removed", unnamed),
+        ("an_application_removes_a_storage_before_it_drew_any_page", never_drawn),
+        ("an_application_in_another_home_leaves_that_of_the_account_alone", another_home),
+        ("a_preview_is_drawn_without_script_or_network", preview),
+        ("an_mcp_app_has_its_origins_its_bridge_and_no_storage", mcp_app),
+        ("a_capture_has_the_pixels_it_was_asked_for", capture),
+        ("a_page_that_cannot_be_loaded_is_told_and_loads_when_it_is_asked_for_again", unreachable),
+        ("a_covered_view_stops_and_a_page_that_ended_comes_back", covered),
+        ("a_page_has_the_keyboard_again_after_it_was_covered", keyboard),
+        ("fifty_rounds_leave_nothing_behind", fifty_rounds),
+    ];
+    const TICKET: &str = "ticket-nobody-may-read";
+    const KEPT: &str = "kept-by-the-page";
+
+    /// Has this program wipe the partitions in the folder it names, and be no application or one.
+    const WIPES: &str = "CODEPUPPY_WEB_VIEW_TEST_WIPES";
+    const WIPES_AS_APPLICATION: &str = "CODEPUPPY_WEB_VIEW_TEST_WIPES_AS_APPLICATION";
+
+    // ── the process ──────────────────────────────────────────────────────────────────────────
+
+    pub fn main() {
+        if let Some(partitions) = std::env::var_os(WIPES) {
+            wipe(partitions.into());
+        }
+        if std::env::var_os(WIPES_AS_APPLICATION).is_some() {
+            return run(PathBuf::new(), vec![("wipes", wipe_as_application)]);
+        }
+        let (chosen, home) = supervised::begin(&CASES.map(|(name, _)| name));
+        run(home, CASES.into_iter().filter(|(name, _)| chosen.contains(name)).collect());
+    }
+
+    fn run(home: PathBuf, cases: Vec<Case>) {
+        const ACCESSORY: isize = 1;
+        const BUFFERED: usize = 2;
+        const TITLED: usize = 1;
+        let window = unsafe {
+            let app: *mut AnyObject = msg_send![objc_getClass(c"NSApplication".as_ptr()), sharedApplication];
+            let _: rune_objc::BOOL = msg_send![app, setActivationPolicy: ACCESSORY];
+            let size = NSRect::new(NSPoint::new(40.0, 40.0), NSSize::new(WIDTH as f64, HEIGHT as f64));
+            let window: *mut AnyObject = msg_send![objc_getClass(c"NSWindow".as_ptr()), alloc];
+            let window: *mut AnyObject =
+                msg_send![window, initWithContentRect: size, styleMask: TITLED, backing: BUFFERED, defer: NO];
+            let (): () = msg_send![window, setReleasedWhenClosed: NO];
+            let (): () = msg_send![window, orderBack: NIL];
+            window as usize
+        };
+        let desk = Arc::new(Desk { home, window });
+        let beside = |(name, case): Case| {
+            let desk = Arc::clone(&desk);
+            (name, Box::new(move || case(&desk)) as supervised::Work)
+        };
+        supervised::run_beside(cases.into_iter().map(beside).collect());
+        unsafe {
+            let app: *mut AnyObject = msg_send![objc_getClass(c"NSApplication".as_ptr()), sharedApplication];
+            let (): () = msg_send![app, run];
+        }
+    }
+
+    /// Runs `work` on the main thread and waits for it.
+    fn on_main<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+        type Work = Box<dyn FnOnce() + Send>;
+        extern "C" fn carry_out(work: *mut c_void) {
+            let work = unsafe { Box::from_raw(work.cast::<Work>()) };
+            autoreleasepool(work);
+        }
+        let (done, said) = mpsc::channel();
+        let work: Work = Box::new(move || drop(done.send(work())));
+        unsafe { dispatch_async_f(&raw const _dispatch_main_q, Box::into_raw(Box::new(work)).cast(), carry_out) };
+        said.recv_timeout(Duration::from_secs(20)).expect("the main thread answers")
+    }
+
+    unsafe extern "C" {
+        static _dispatch_main_q: c_void;
+        fn dispatch_async_f(queue: *const c_void, context: *mut c_void, work: extern "C" fn(*mut c_void));
+        fn dlsym(library: *mut c_void, name: *const c_char) -> *mut c_void;
+        fn kill(process: c_int, signal: c_int) -> c_int;
+    }
+
+    // ── the window ───────────────────────────────────────────────────────────────────────────
+
+    const WIDTH: usize = 480;
+    const HEIGHT: usize = 320;
+
+    struct Desk {
+        home: PathBuf,
+        /// The `NSWindow`, for the main thread.
+        window: usize,
+    }
+
+    /// An empty view that fills the window, as the shell reserves one for a page.
+    #[derive(Clone, Copy)]
+    struct Container(usize);
+
+    impl HasWindowHandle for Container {
+        fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
+            let view = NonNull::new(self.0 as *mut c_void).ok_or(HandleError::Unavailable)?;
+            Ok(unsafe { WindowHandle::borrow_raw(RawWindowHandle::AppKit(AppKitWindowHandle::new(view))) })
+        }
+    }
+
+    impl Desk {
+        fn container(&self) -> Container {
+            let window = self.window;
+            on_main(move || unsafe {
+                let content: *mut AnyObject = msg_send![window as *mut AnyObject, contentView];
+                let bounds: NSRect = msg_send![content, bounds];
+                let view: *mut AnyObject = msg_send![objc_getClass(c"NSView".as_ptr()), alloc];
+                let view: *mut AnyObject = msg_send![view, initWithFrame: bounds];
+                let (): () = msg_send![content, addSubview: view];
+                Container(view as usize)
+            })
+        }
+
+        /// Colours of the window as the window server has it, at points of its content.
+        fn colours(&self, points: &'static [(usize, usize)]) -> Vec<[u8; 3]> {
+            type Snapshot = unsafe extern "C" fn(NSRect, u32, u32, u32) -> *mut c_void;
+            const THIS_WINDOW: u32 = 8;
+            const WITHOUT_FRAME: u32 = 1;
+            const RED_GREEN_BLUE_ALPHA: u32 = 1;
+            const DEFAULT: *mut c_void = -2_isize as *mut c_void;
+            let window = self.window;
+            on_main(move || unsafe {
+                let snapshot = dlsym(DEFAULT, c"CGWindowListCreateImage".as_ptr());
+                let snapshot: Snapshot = std::mem::transmute(NonNull::new(snapshot).unwrap());
+                let number: isize = msg_send![window as *mut AnyObject, windowNumber];
+                let everything = NSRect::new(NSPoint::new(f64::INFINITY, f64::INFINITY), NSSize::new(0.0, 0.0));
+                let image = snapshot(everything, THIS_WINDOW, number as u32, WITHOUT_FRAME);
+                let (width, height) = (CGImageGetWidth(image), CGImageGetHeight(image));
+                let mut pixels = vec![0_u8; width * height * 4];
+                let space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+                let data = pixels.as_mut_ptr().cast();
+                let context = CGBitmapContextCreate(data, width, height, 8, width * 4, space, RED_GREEN_BLUE_ALPHA);
+                let whole = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width as f64, height as f64));
+                CGContextDrawImage(context, whole, image);
+                CGContextRelease(context);
+                CGColorSpaceRelease(space);
+                CGImageRelease(image);
+                let scale = (width / WIDTH).max(1);
+                // The title bar is above the content.
+                let top = height - HEIGHT * scale;
+                let at = |(x, y): (usize, usize)| ((top + y * scale) * width + x * scale) * 4;
+                points.iter().map(|point| pixels[at(*point)..at(*point) + 3].try_into().unwrap()).collect()
+            })
+        }
+
+        /// Waits until the window is about `wanted`: the display has colours of its own.
+        fn shows(&self, wanted: [u8; 3]) {
+            if supervised::is_out_of_sight() {
+                return;
+            }
+            let mut seen = Vec::new();
+            until(|| {
+                seen = self.colours(&[(WIDTH / 2, HEIGHT / 2), (WIDTH / 4, HEIGHT / 4), (WIDTH - 20, HEIGHT - 20)]);
+                seen.iter().all(|seen| seen.iter().zip(wanted).all(|(seen, wanted)| seen.abs_diff(wanted) < 24))
+            })
+            .unwrap_or_else(|| panic!("the window shows {seen:?} and not {wanted:?}"));
+        }
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        static kCGColorSpaceSRGB: *const c_void;
+        fn CGColorSpaceCreateWithName(name: *const c_void) -> *mut c_void;
+        fn CGColorSpaceRelease(space: *mut c_void);
+        fn CGBitmapContextCreate(
+            data: *mut c_void,
+            width: usize,
+            height: usize,
+            bits: usize,
+            row: usize,
+            space: *mut c_void,
+            info: u32,
+        ) -> *mut c_void;
+        fn CGContextDrawImage(context: *mut c_void, rect: NSRect, image: *mut c_void);
+        fn CGContextRelease(context: *mut c_void);
+        fn CGImageGetWidth(image: *mut c_void) -> usize;
+        fn CGImageGetHeight(image: *mut c_void) -> usize;
+        fn CGImageRelease(image: *mut c_void);
+    }
+
+    #[link(name = "AppKit", kind = "framework")]
+    unsafe extern "C" {}
+
+    #[link(name = "Network", kind = "framework")]
+    unsafe extern "C" {
+        fn nw_proxy_config_get_failover_allowed(proxy: *mut AnyObject) -> bool;
+    }
+
+    impl Container {
+        /// Whether a document in it may have hosts looked up that it only names. Nothing else shows that:
+        /// the system's own resolver asks for them.
+        fn looks_names_up(self) -> bool {
+            on_main(move || unsafe {
+                let views: *mut AnyObject = msg_send![self.0 as *mut AnyObject, subviews];
+                let view: *mut AnyObject = msg_send![views, firstObject];
+                let configuration: *mut AnyObject = msg_send![view, configuration];
+                let preferences: *mut AnyObject = msg_send![configuration, preferences];
+                let features: *mut AnyObject = msg_send![objc_getClass(c"WKPreferences".as_ptr()), _features];
+                let count: usize = msg_send![features, count];
+                (0..count).any(|at| {
+                    let feature: *mut AnyObject = msg_send![features, objectAtIndex: at];
+                    let key: *mut AnyObject = msg_send![feature, key];
+                    let key: *const c_char = msg_send![key, UTF8String];
+                    CStr::from_ptr(key) == c"LinkDNSPrefetchEnabled"
+                        && msg_send![preferences, _isEnabledForFeature: feature]
+                })
+            })
+        }
+
+        /// Whether all that the page in it asks another machine for goes to one proxy, or nowhere if that
+        /// does not answer. The case of the MCP App shows that the system keeps to it.
+        fn is_behind_a_proxy(self) -> bool {
+            on_main(move || unsafe {
+                let views: *mut AnyObject = msg_send![self.0 as *mut AnyObject, subviews];
+                let view: *mut AnyObject = msg_send![views, firstObject];
+                let configuration: *mut AnyObject = msg_send![view, configuration];
+                let store: *mut AnyObject = msg_send![configuration, websiteDataStore];
+                let proxies: *mut AnyObject = msg_send![store, proxyConfigurations];
+                let count: usize = msg_send![proxies, count];
+                count == 1 && !nw_proxy_config_get_failover_allowed(msg_send![proxies, firstObject])
+            })
+        }
+
+        /// Gives the page in it the keyboard, as a click on one of its fields does.
+        fn is_clicked(self) {
+            on_main(move || unsafe {
+                let views: *mut AnyObject = msg_send![self.0 as *mut AnyObject, subviews];
+                let view: *mut AnyObject = msg_send![views, firstObject];
+                let window: *mut AnyObject = msg_send![view, window];
+                let taken: bool = msg_send![window, makeFirstResponder: view];
+                assert!(taken);
+            });
+        }
+
+        /// Whether what the user types goes to the page in it.
+        fn has_keyboard(self) -> bool {
+            on_main(move || unsafe {
+                let views: *mut AnyObject = msg_send![self.0 as *mut AnyObject, subviews];
+                let view: *mut AnyObject = msg_send![views, firstObject];
+                let window: *mut AnyObject = msg_send![self.0 as *mut AnyObject, window];
+                let responder: *mut AnyObject = msg_send![window, firstResponder];
+                !view.is_null() && responder == view
+            })
+        }
+
+        /// The web views in it.
+        fn views(self) -> usize {
+            on_main(move || unsafe {
+                let views: *mut AnyObject = msg_send![self.0 as *mut AnyObject, subviews];
+                msg_send![views, count]
+            })
+        }
+
+        /// The process of the page in it, once it has one. The window is behind others, which is no reason
+        /// for a page of this test to rest.
+        fn process(self) -> Option<c_int> {
+            on_main(move || unsafe {
+                let views: *mut AnyObject = msg_send![self.0 as *mut AnyObject, subviews];
+                let view: *mut AnyObject = msg_send![views, firstObject];
+                if view.is_null() {
+                    return None;
+                }
+                let (): () = msg_send![view, _setWindowOcclusionDetectionEnabled: NO];
+                let process: c_int = msg_send![view, _webProcessIdentifier];
+                Some(process).filter(|process| *process > 0)
+            })
+        }
+
+        /// The process that keeps the storage and the cache of the page in it.
+        fn writer(self) -> c_int {
+            let writer = move || {
+                on_main(move || unsafe {
+                    let views: *mut AnyObject = msg_send![self.0 as *mut AnyObject, subviews];
+                    let view: *mut AnyObject = msg_send![views, firstObject];
+                    let configuration: *mut AnyObject = msg_send![view, configuration];
+                    let store: *mut AnyObject = msg_send![configuration, websiteDataStore];
+                    let process: c_int = msg_send![store, _networkProcessIdentifier];
+                    process
+                })
+            };
+            until(|| writer() > 0).expect("the page has a process for the network");
+            writer()
+        }
+    }
+
+    /// A process that gets no turn, like one on a machine with much to do, until this is dropped.
+    struct Held(c_int);
+
+    impl Held {
+        fn new(process: c_int) -> Self {
+            const STOP: c_int = 17;
+            // Zero would be this program and all it was started with.
+            assert!(process > 1 && unsafe { kill(process, STOP) } == 0);
+            Self(process)
+        }
+    }
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            const CONTINUE: c_int = 19;
+            unsafe { kill(self.0, CONTINUE) };
+        }
+    }
+
+    fn until(mut holds: impl FnMut() -> bool) -> Option<()> {
+        let end = Instant::now() + Duration::from_secs(30);
+        while !holds() {
+            if Instant::now() > end {
+                return None;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        Some(())
+    }
+
+    /// Long enough for a page that may do something to have done it.
+    fn settle() {
+        thread::sleep(Duration::from_millis(500));
+    }
+
+    // ── the servers ──────────────────────────────────────────────────────────────────────────
+
+    /// A website on this machine. It notes every request and even a connection without one.
+    struct Site {
+        port: u16,
+        seen: Arc<Mutex<Vec<(String, String)>>>,
+        connections: Arc<Mutex<usize>>,
+    }
+
+    impl Site {
+        /// Answers with what `page` has for the path, or with nothing.
+        fn start(page: impl Fn(&str) -> String + Send + Sync + 'static) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let (seen, connections) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(0)));
+            let (noted, counted, page) = (Arc::clone(&seen), Arc::clone(&connections), Arc::new(page));
+            thread::spawn(move || {
+                for stream in listener.incoming() {
+                    *counted.lock().unwrap() += 1;
+                    let (noted, page) = (Arc::clone(&noted), Arc::clone(&page));
+                    thread::spawn(move || answer(stream.unwrap(), &noted, page.as_ref()));
+                }
+            });
+            Self { port, seen, connections }
+        }
+
+        fn url(&self, path: &str) -> String {
+            format!("http://127.0.0.1:{}{path}", self.port)
+        }
+
+        fn connections(&self) -> usize {
+            *self.connections.lock().unwrap()
+        }
+
+        /// The head of every request for a path that begins with `path`.
+        fn requests(&self, path: &str) -> Vec<String> {
+            let seen = self.seen.lock().unwrap();
+            seen.iter().filter(|(asked, _)| asked.starts_with(path)).map(|(_, head)| head.clone()).collect()
+        }
+
+        fn is_asked(&self, path: &str, times: usize) -> String {
+            until(|| self.requests(path).len() >= times).unwrap_or_else(|| panic!("nobody asked for {path}"));
+            self.requests(path).pop().unwrap()
+        }
+    }
+
+    /// A page the server ends the connection for instead of sending it.
+    const HANGS_UP: &str = "(hangs up)";
+
+    /// What a handshake is noted as. This server speaks no TLS and hangs up.
+    const HANDSHAKE: &str = "(handshake)";
+
+    fn answer(mut stream: TcpStream, noted: &Mutex<Vec<(String, String)>>, page: &dyn Fn(&str) -> String) {
+        let mut head = Vec::new();
+        let mut byte = [0];
+        while !head.ends_with(b"\r\n\r\n") {
+            match stream.read(&mut byte) {
+                Ok(1) if head.is_empty() && byte[0] == 0x16 => {
+                    noted.lock().unwrap().push((HANDSHAKE.to_owned(), String::new()));
+                    return;
+                }
+                Ok(1) => head.push(byte[0]),
+                _ => return,
+            }
+        }
+        let head = String::from_utf8_lossy(&head).into_owned();
+        let path = head.split(' ').nth(1).unwrap_or_default().to_owned();
+        noted.lock().unwrap().push((path.clone(), head));
+        let body = page(&path);
+        if body == HANGS_UP {
+            return;
+        }
+        let answer = match body.strip_prefix("goto ") {
+            Some(place) => format!("HTTP/1.1 302 Found\r\nLocation: {place}\r\nContent-Length: 0\r\n\r\n"),
+            None => format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+        };
+        stream.write_all(answer.as_bytes()).ok();
+    }
+
+    // ── the carrier ──────────────────────────────────────────────────────────────────────────
+
+    /// What the pages told the application.
+    #[derive(Default)]
+    struct Heard {
+        loaded: Mutex<BTreeMap<WebSurfaceHandle, usize>>,
+        failed: Mutex<Vec<WebSurfaceHandle>>,
+        left: Mutex<Vec<String>>,
+        said: Mutex<Vec<String>>,
+    }
+
+    impl PageEvents for Heard {
+        fn loaded(&self, handle: WebSurfaceHandle) {
+            *self.loaded.lock().unwrap().entry(handle).or_default() += 1;
+        }
+
+        fn failed(&self, handle: WebSurfaceHandle) {
+            self.failed.lock().unwrap().push(handle);
+        }
+
+        fn leaves(&self, _: WebSurfaceHandle, url: &str) {
+            self.left.lock().unwrap().push(url.to_owned());
+        }
+
+        fn app_message(&self, _: WebSurfaceHandle, message: &str) {
+            self.said.lock().unwrap().push(message.to_owned());
+        }
+    }
+
+    impl Heard {
+        fn is_loaded(&self, handle: WebSurfaceHandle, times: usize) {
+            let loaded = || self.loaded.lock().unwrap().get(&handle).copied().unwrap_or_default();
+            until(|| loaded() >= times).unwrap_or_else(|| panic!("{handle:?} was loaded {} times", loaded()));
+        }
+
+        fn is_told(&self, message: &str) {
+            let said = || self.said.lock().unwrap().clone();
+            until(|| said().iter().any(|said| said.contains(message)))
+                .unwrap_or_else(|| panic!("the application said {:?} and not {message}", said()));
+        }
+    }
+
+    #[derive(Default)]
+    struct Documents(Mutex<BTreeMap<[u8; 32], Arc<[u8]>>>);
+
+    impl Documents {
+        fn add(&self, html: &str) -> String {
+            let digest = sha256(html.as_bytes());
+            self.0.lock().unwrap().insert(*digest.as_bytes(), Arc::from(html.as_bytes()));
+            preview_document_url(&digest)
+        }
+    }
+
+    impl PreviewDocumentSource for Documents {
+        fn document(&self, digest: &Sha256Digest) -> Option<Arc<[u8]>> {
+            self.0.lock().unwrap().get(digest.as_bytes()).cloned()
+        }
+    }
+
+    struct Host {
+        carrier: ManagedWebSurfaceCarrier<PlatformWebSurfaceBackend>,
+        heard: Arc<Heard>,
+        documents: Arc<Documents>,
+        partitions: PathBuf,
+        container: Container,
+    }
+
+    const FIRST: AccountEpoch = AccountEpoch::new(1);
+    const SECOND: AccountEpoch = AccountEpoch::new(2);
+
+    impl Host {
+        fn new(desk: &Desk, name: &str, website: Option<&Site>) -> Arc<Self> {
+            let partitions = desk.home.join(name).join("Partitions");
+            let backend = PlatformWebSurfaceBackend::new(partitions.clone());
+            let (heard, documents) = (Arc::new(Heard::default()), Arc::new(Documents::default()));
+            backend.report_to(heard.clone());
+            backend.serve_documents(documents.clone());
+            let origin = website.map(|site| WebOrigin::parse(&site.url("")).unwrap());
+            let carrier = ManagedWebSurfaceCarrier::new(backend, origin, FIRST);
+            Arc::new(Self { carrier, heard, documents, partitions, container: desk.container() })
+        }
+
+        /// Puts `handle` in the window, as the shell does with a page it shows.
+        fn show(self: &Arc<Self>, handle: WebSurfaceHandle) {
+            let bounds = SurfaceBounds { x: 0, y: 0, width: WIDTH as u32, height: HEIGHT as u32 };
+            self.carrier.set_bounds(handle, Some(bounds)).unwrap();
+            let host = Arc::clone(self);
+            on_main(move || host.carrier.host(handle, &host.container).unwrap());
+            until(|| self.container.process().is_some()).expect("the page has a process");
+        }
+
+        fn sign_in(&self, epoch: AccountEpoch, account: &str) {
+            self.carrier.begin_account_epoch(epoch, WalletOwner::SignedIn(AccountId::new(account).unwrap()));
+        }
+
+        fn open_wallet(&self, epoch: AccountEpoch, account: &str, url: &str) -> WebSurfaceHandle {
+            let session = WebsiteSession {
+                account: AccountId::new(account).unwrap(),
+                ticket: Redacted::new(format!("{TICKET}-{account}")),
+                expires_at: UtcTimestamp::from_epoch_millis(4_000_000_000_000),
+            };
+            self.carrier.open_wallet(epoch, url, session).unwrap()
+        }
+
+        fn open_preview(&self, html: &str) -> WebSurfaceHandle {
+            let url = self.documents.add(html);
+            let handle = self.carrier.open_surface(&SurfaceSpec::HtmlPreviewSandbox, FIRST).unwrap();
+            self.carrier.navigate(handle, &url).unwrap();
+            handle
+        }
+
+        fn open_app(&self, binding: McpAppBinding) -> WebSurfaceHandle {
+            let shell = format!("codepuppy-mcp-app://shell-{}/", binding.origin_id);
+            let handle = self.carrier.open_surface(&SurfaceSpec::McpAppSandbox(binding), FIRST).unwrap();
+            self.carrier.navigate(handle, &shell).unwrap();
+            handle
+        }
+
+        fn is_closed(&self, processes: &BTreeSet<c_int>) {
+            assert_eq!(self.container.views(), 0, "no view stays in the window");
+            let left = || processes.iter().copied().filter(|process| is_running(*process)).collect::<Vec<_>>();
+            until(|| left().is_empty()).unwrap_or_else(|| panic!("the processes {:?} still run", left()));
+        }
+    }
+
+    fn is_running(process: c_int) -> bool {
+        unsafe { kill(process, 0) == 0 }
+    }
+
+    fn files(folder: &Path) -> Vec<PathBuf> {
+        let entries = fs::read_dir(folder).into_iter().flatten().flatten().map(|entry| entry.path());
+        entries.flat_map(|path| if path.is_dir() { files(&path) } else { vec![path] }).collect()
+    }
+
+    /// Every file below `folder` that holds `text`, in the encodings a web view stores text in.
+    fn files_with(folder: &Path, text: &str) -> Vec<PathBuf> {
+        let wide: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let holds = |bytes: &[u8], text: &[u8]| bytes.windows(text.len()).any(|found| found == text);
+        let is_with =
+            |path: &PathBuf| fs::read(path).is_ok_and(|bytes| holds(&bytes, text.as_bytes()) || holds(&bytes, &wide));
+        files(folder).into_iter().filter(is_with).collect()
+    }
+
+    /// The storages the web view has on the disk.
+    fn storages(home: &Path) -> Vec<PathBuf> {
+        let apps = fs::read_dir(home.join("Library/WebKit")).into_iter().flatten().flatten();
+        let stores = apps.flat_map(|app| fs::read_dir(app.path().join("WebsiteDataStore")).into_iter().flatten());
+        stores.flatten().map(|store| store.path()).collect()
+    }
+
+    const GREEN: [u8; 3] = [20, 180, 60];
+    const BLUE: [u8; 3] = [30, 80, 220];
+    const ORANGE: [u8; 3] = [240, 140, 20];
+
+    fn filled([red, green, blue]: [u8; 3]) -> String {
+        format!("<!doctype html><style>html{{background:rgb({red},{green},{blue})}}</style>")
+    }
+
+    // ── the cases ────────────────────────────────────────────────────────────────────────────
+
+    fn wallet(desk: &Desk) {
+        let other = Site::start(|_| filled(ORANGE));
+        let away = other.url("/pay");
+        let page = move |path: &str| match path {
+            "/wallet" => format!(
+                "{}<script>const kept = localStorage.getItem('kept'); localStorage.setItem('kept', '{KEPT}');
+                 fetch('/report?cookie=[' + document.cookie + ']&kept=[' + kept + ']')</script>",
+                filled(GREEN)
+            ),
+            "/leaves" => format!("<script>location.href = '{away}?script'</script>"),
+            "/redirected" => format!("goto {away}?redirect"),
+            "/popup" => String::from("<script>window.open('/checkout')</script>"),
+            "/popup-away" => format!("<script>window.open('{away}?window')</script>"),
+            "/checkout" => filled(BLUE),
+            _ => String::new(),
+        };
+        let site = Site::start(page);
+        let host = Host::new(desk, "wallet", Some(&site));
+        host.sign_in(FIRST, "anna");
+        let wallet = host.open_wallet(FIRST, "anna", &site.url("/wallet"));
+        host.show(wallet);
+        desk.shows(GREEN);
+        let cookie = format!("alpha_session={TICKET}-anna");
+        assert!(site.is_asked("/wallet", 1).contains(&cookie), "the page is asked for with the session");
+        let report = site.is_asked("/report", 1);
+        assert!(report.contains(&cookie), "and so is what it asks for: {report}");
+        assert!(report.starts_with("GET /report?cookie=[]&kept=[null] "), "no script reads it: {report}");
+
+        // Its own pages stay in the view, a window of its own included.
+        host.carrier.navigate(wallet, &site.url("/popup")).unwrap();
+        site.is_asked("/checkout", 1);
+        desk.shows(BLUE);
+        // Another website's do not, however the page goes there.
+        for (path, away) in [("/leaves", "?script"), ("/redirected", "?redirect"), ("/popup-away", "?window")] {
+            host.carrier.navigate(wallet, &site.url(path)).unwrap();
+            until(|| host.heard.left.lock().unwrap().iter().any(|url| url.ends_with(away)))
+                .unwrap_or_else(|| panic!("{path} is for the browser"));
+        }
+        settle();
+        assert_eq!(other.connections(), 0, "another website is never asked from here");
+        assert_eq!(*host.heard.failed.lock().unwrap(), [], "a page that is shown elsewhere did not fail");
+
+        // The next account finds nothing of this one, in the page or on the disk.
+        let kept = |home: &Path| files_with(&home.join("Library"), KEPT).len();
+        until(|| kept(&desk.home) > 0).expect("the page keeps what it stores, or nothing below says anything");
+        assert_eq!((storages(&desk.home).len(), files_with(&desk.home, TICKET)), (1, Vec::new()));
+        // The folder the application keeps closed to commands is all the system uses.
+        let own = web_view_storage().unwrap();
+        assert!(storages(&desk.home).iter().all(|store| store.starts_with(&own)), "{own:?}");
+        let elsewhere = files(&desk.home.join("Library")).into_iter().find(|file| !file.starts_with(&own));
+        assert_eq!(elsewhere, None);
+        let processes = BTreeSet::from_iter(host.container.process());
+        host.sign_in(SECOND, "berta");
+        let wiped = host.carrier.wipe_ended_wallets();
+        assert_eq!((wiped.wiped.len(), wiped.failures), (1, Vec::new()));
+        assert_eq!((storages(&desk.home), kept(&desk.home)), (Vec::new(), 0), "nothing of the storage is left");
+        assert_eq!(fs::read_dir(&host.partitions).unwrap().count(), 0);
+        host.is_closed(&processes);
+        let wallet = host.open_wallet(SECOND, "berta", &site.url("/wallet"));
+        host.show(wallet);
+        let report = site.is_asked("/report", 2);
+        assert!(report.contains("kept=[null]") && report.contains(&format!("{TICKET}-berta")), "{report}");
+        host.sign_in(AccountEpoch::new(3), "berta");
+        assert_eq!(host.carrier.wipe_ended_wallets().failures, Vec::new());
+        // Even of a page that was hardly loaded nothing comes back: its cache is written late.
+        thread::sleep(Duration::from_millis(1_500));
+        assert_eq!(storages(&desk.home), Vec::<PathBuf>::new());
+    }
+
+    /// The process of the network writes to the cache a second after a page came, whether its view is still
+    /// open or not, and ends when it has time for that. Its storage is gone after it, and not before.
+    fn written_late(desk: &Desk) {
+        let site = Site::start(|_| filled(GREEN));
+        let host = Host::new(desk, "written-late", Some(&site));
+        let records = || fs::read_dir(&host.partitions).unwrap().count();
+        let opened = |epoch| {
+            let wallet = host.open_wallet(epoch, "anna", &site.url("/wallet"));
+            host.show(wallet);
+            host.heard.is_loaded(wallet, 1);
+            let writer = host.container.writer();
+            (wallet, writer, Held::new(writer))
+        };
+        host.sign_in(FIRST, "anna");
+        let (wallet, writer, held) = opened(FIRST);
+        host.carrier.close(wallet).unwrap();
+        // The account signs out long after that.
+        thread::sleep(Duration::from_millis(1_600));
+        host.sign_in(SECOND, "anna");
+        let store = storages(&desk.home).remove(0);
+        // What the process has not come to yet is written in its place, as it does it, once all was removed.
+        let late = thread::spawn(move || {
+            until(|| !store.exists()).expect("what is there goes at once");
+            let record = store.join("NetworkCache/Version 17/Records/0/Resource");
+            fs::create_dir_all(&record).unwrap();
+            fs::write(record.join("late"), KEPT).unwrap();
+            drop(held);
+        });
+        let wiped = host.carrier.wipe_ended_wallets();
+        late.join().unwrap();
+        assert_eq!((wiped.wiped.len(), wiped.failures), (1, Vec::new()));
+        assert_eq!(storages(&desk.home), Vec::<PathBuf>::new(), "it was said to be gone");
+        assert!(!is_running(writer), "and who could write it again has ended");
+        assert_eq!(records(), 0);
+
+        // One that does not end may still write: nobody says that all is gone, and the next wipe knows of it.
+        let (_, writer, held) = opened(SECOND);
+        host.sign_in(AccountEpoch::new(3), "anna");
+        let wiped = host.carrier.wipe_ended_wallets();
+        assert_eq!((wiped.wiped.len(), wiped.failures), (0, vec![BackendOperation::WipePartition]));
+        assert_eq!(records(), 1);
+        drop(held);
+        until(|| !is_running(writer)).expect("the process ends once it has its turn");
+        assert_eq!(host.carrier.wipe_ended_wallets().failures, Vec::new());
+        assert_eq!((storages(&desk.home), records()), (Vec::new(), 0));
+    }
+
+    /// A run that crashed or a cleared data root leaves a storage without the directory it is known by. The
+    /// next start finds it on the disk, and leaves alone what another data root has there.
+    fn unnamed(desk: &Desk) {
+        let site = Site::start(|_| filled(GREEN));
+        let start = |name| {
+            let host = Host::new(desk, name, Some(&site));
+            host.sign_in(FIRST, "anna");
+            host
+        };
+        let (other, cleared) = (left_by(desk, "another-root", &site), left_by(desk, "cleared-root", &site));
+        let stores = |partitions: &Path| web_view_stores(partitions).unwrap();
+        let (others, left) = (stores(&other), stores(&cleared));
+        assert_eq!((others.len(), left.len(), storages(&desk.home).len()), (1, 1, 2));
+        fs::remove_dir_all(&cleared).unwrap();
+        assert_eq!(stores(&cleared), left, "it is named without the directory");
+
+        assert_eq!(start("cleared-root").carrier.wipe_ended_wallets().failures, Vec::new());
+        assert_eq!((stores(&cleared), storages(&desk.home)), (Vec::new(), others));
+        // That one goes with its own account.
+        let host = start("another-root");
+        host.sign_in(SECOND, "berta");
+        assert_eq!(host.carrier.wipe_ended_wallets().failures, Vec::new());
+        assert_eq!(storages(&desk.home), Vec::<PathBuf>::new());
+    }
+
+    fn wipe_as_application(_: &Desk) {
+        assert!(on_main(application_draws));
+        wipe(std::env::var_os(WIPES_AS_APPLICATION).unwrap().into());
+    }
+
+    /// The run of a program on the data root. It says what it wiped.
+    fn wipe(partitions: PathBuf) -> ! {
+        let backend = PlatformWebSurfaceBackend::new(partitions);
+        let wiped = ManagedWebSurfaceCarrier::new(backend, None, FIRST).wipe_ended_wallets();
+        println!("{} wiped, {:?}", wiped.wiped.len(), wiped.failures);
+        std::process::exit(0);
+    }
+
+    /// The directory of a partition is the only trace of the storage the system has for it. A program that
+    /// cannot have that removed says so and leaves the directory for the next one that can.
+    fn not_removed(desk: &Desk) {
+        let site = Site::start(|_| format!("{}<script>localStorage.setItem('kept', '{KEPT}')</script>", filled(GREEN)));
+        let host = Host::new(desk, "not-removed", Some(&site));
+        host.sign_in(FIRST, "anna");
+        let wallet = host.open_wallet(FIRST, "anna", &site.url("/wallet"));
+        host.heard.is_loaded(wallet, 1);
+        let kept = || files_with(&desk.home.join("Library"), KEPT).len();
+        until(|| kept() > 0).expect("the page keeps what it stores");
+        host.sign_in(SECOND, "berta");
+
+        let mut other = Command::new(std::env::current_exe().unwrap());
+        let said = other.env(WIPES, &host.partitions).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&said.stdout), "0 wiped, [WipePartition]\n");
+        assert_eq!((storages(&desk.home).len(), fs::read_dir(&host.partitions).unwrap().count()), (1, 1));
+
+        assert_eq!(host.carrier.wipe_ended_wallets().failures, Vec::new());
+        assert_eq!((storages(&desk.home), kept()), (Vec::new(), 0));
+        assert_eq!(fs::read_dir(&host.partitions).unwrap().count(), 0);
+        // Now that nothing is left, that program finds nothing undone either.
+        fs::create_dir(host.partitions.join("wallet-epoch-9-left")).unwrap();
+        let said = other.output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&said.stdout), "1 wiped, []\n");
+    }
+
+    /// An application on `partitions` that wipes them and never drew a page; what it says of that. It lives in
+    /// `home`, and the system has the storages in `account`.
+    fn wipes_in(home: &Path, account: &Path, partitions: &Path) -> String {
+        let mut other = Command::new(std::env::current_exe().unwrap());
+        supervised::at_home(&mut other, home).env("CFFIXED_USER_HOME", account);
+        let said = other.env(WIPES_AS_APPLICATION, partitions).output().unwrap();
+        assert!(said.status.success(), "{said:?}");
+        String::from_utf8(said.stdout).unwrap()
+    }
+
+    /// The wallet was open in the run before, and this one has shown no page yet when the account signs out.
+    fn never_drawn(desk: &Desk) {
+        let site = Site::start(|_| filled(GREEN));
+        let left = left_by(desk, "never-drawn", &site);
+        assert_eq!(wipes_in(&desk.home, &desk.home, &left), "1 wiped, []\n");
+        assert_eq!((storages(&desk.home), fs::read_dir(&left).unwrap().count()), (Vec::new(), 0));
+    }
+
+    /// The system has the storages in the home of the account. An application that was given another one, as a
+    /// harness does, is none of that home: it leaves alone what it finds there and does not say that it is gone.
+    fn another_home(desk: &Desk) {
+        let site = Site::start(|_| filled(GREEN));
+        let left = left_by(desk, "another-home", &site);
+        let before = storages(&desk.home);
+        assert_eq!(before.len(), 1);
+        let elsewhere = desk.home.join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        // Neither the partition it knows nor what may lie there without a name.
+        assert_eq!(wipes_in(&elsewhere, &desk.home, &left), "0 wiped, [WipePartition, WipePartition]\n");
+        assert_eq!((storages(&desk.home), fs::read_dir(&left).unwrap().count()), (before, 1));
+        assert_eq!(wipes_in(&desk.home, &desk.home, &left), "1 wiped, []\n");
+    }
+
+    /// The partitions of a run called `name` whose wallet was open.
+    fn left_by(desk: &Desk, name: &str, site: &Site) -> PathBuf {
+        let host = Host::new(desk, name, Some(site));
+        host.sign_in(FIRST, "anna");
+        let wallet = host.open_wallet(FIRST, "anna", &site.url("/wallet"));
+        host.show(wallet);
+        host.heard.is_loaded(wallet, 1);
+        let writer = host.container.writer();
+        host.carrier.close(wallet).unwrap();
+        // The process of the network goes with a run. This program goes on, and its process would write the
+        // cache where another program has removed the storage meanwhile.
+        until(|| !is_running(writer)).expect("the process ends when it has written");
+        host.partitions.clone()
+    }
+
+    fn preview(desk: &Desk) {
+        let site = Site::start(|_| String::new());
+        let asked = |path: &str| site.url(path);
+        let html = format!(
+            "{}<meta http-equiv=refresh content='0;url={}'><link rel=stylesheet href='{}'><style>@import '{}';
+             body{{background:url({})}} body *{{position:absolute;left:-2000px}}</style><img src='{}'><iframe src='{}'></iframe><video src='{}'></video>
+             <link rel=preconnect href='{}'><object data='{}'></object>
+             <script>document.documentElement.style.background = 'red'; fetch('{}')</script>",
+            filled(BLUE),
+            asked("/refresh"),
+            asked("/link"),
+            asked("/import"),
+            asked("/background"),
+            asked("/img"),
+            asked("/frame"),
+            asked("/video"),
+            asked("/"),
+            asked("/object"),
+            asked("/fetch"),
+        );
+        let host = Host::new(desk, "preview", None);
+        let shown = host.open_preview(&html);
+        host.show(shown);
+        host.heard.is_loaded(shown, 1);
+        settle();
+        desk.shows(BLUE);
+        assert_eq!(site.connections(), 0, "a preview reaches no network: {:?}", site.requests("/"));
+        assert!(!host.container.looks_names_up());
+        assert!(host.container.is_behind_a_proxy(), "its rules and that switch are the only wall");
+        assert_eq!(host.heard.left.lock().unwrap().len(), 0, "nor does it send the user there");
+        assert_eq!(storages(&desk.home), Vec::<PathBuf>::new(), "and it keeps nothing");
+        let processes = BTreeSet::from_iter(host.container.process());
+        host.carrier.close(shown).unwrap();
+        host.is_closed(&processes);
+    }
+
+    /// Connects every destination to a server of this test and notes which one was asked for.
+    struct Dialer {
+        port: u16,
+        asked: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl EgressDialer for Dialer {
+        fn dial(&self, target: &EgressTarget, _: DialScope, _: Duration) -> Result<TcpStream, DialFailure> {
+            self.asked.lock().unwrap().push(target.authority());
+            TcpStream::connect(("127.0.0.1", self.port)).map_err(|_| DialFailure::Unreachable)
+        }
+    }
+
+    fn app(view: &str, document: &str, dialer: Dialer) -> McpAppBinding {
+        let view = McpAppViewId::new(view).unwrap();
+        let (connect, resource) = (vec![String::from("https://api.example.com")], Vec::new());
+        McpAppBinding::start(view, Arc::from(document.as_bytes()), connect, resource, Arc::new(dialer)).unwrap()
+    }
+
+    fn port_of(host: &Host, handle: WebSurfaceHandle) -> u16 {
+        let NetworkAccess::LoopbackProxy { port, .. } = host.carrier.policy(handle).unwrap().network else { panic!() };
+        port
+    }
+
+    fn mcp_app(desk: &Desk) {
+        let (site, stranger) = (Site::start(|_| String::new()), Site::start(|_| String::new()));
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let document = format!(
+            "<!doctype html><link rel=preconnect href='{0}'><script>
+             const say = (value) => parent.postMessage(value, '*');
+             const tries = (name, work) => {{ try {{ return name + ':' + work() }} catch {{ return name + ':refused' }} }};
+             say({{ first: [
+               tries('origin', () => location.origin),
+               tries('bridge', () => typeof window.webkit?.messageHandlers?.codepuppy),
+               tries('peer', () => typeof RTCPeerConnection),
+               tries('shell', () => parent.document.title),
+               tries('top', () => {{ top.location.href = '{0}/top'; return 'asked' }}),
+             ].join() }});
+             fetch('https://api.example.com/data').catch(() => 0).then(() =>
+             fetch('https://elsewhere.example.com/data').then(() => 'reached', () => 'refused')).then((elsewhere) =>
+             fetch('{0}/direct').then(() => 'reached', () => 'refused').then((direct) =>
+               say({{ second: elsewhere + ',' + direct }})));
+             addEventListener('message', (event) => {{
+               document.documentElement.style.background = event.data.colour;
+               say({{ third: event.data.colour }});
+             }});
+             </script>",
+            stranger.url("")
+        );
+        let host = Host::new(desk, "app", None);
+        let binding = app("view-1", &document, Dialer { port: site.port, asked: Arc::clone(&asked) });
+        let origin = format!("codepuppy-mcp-app://app-{}", binding.origin_id);
+        let shown = host.open_app(binding);
+        host.show(shown);
+        host.heard.is_told("first");
+        let first = host.heard.said.lock().unwrap()[0].clone();
+        let expected = format!("origin:{origin},bridge:undefined,peer:undefined,shell:refused,");
+        assert!(first.contains(&expected), "the frame is on its own: {first}");
+        settle();
+        assert_eq!(host.heard.said.lock().unwrap().len(), 1, "the next message waits for a credit");
+        host.carrier.accept_app_message(shown).unwrap();
+        host.carrier.return_app_credit(shown).unwrap();
+        host.heard.is_told(r#"{"second":"refused,refused"}"#);
+        let destinations: BTreeSet<String> = asked.lock().unwrap().iter().cloned().collect();
+        assert_eq!(destinations, BTreeSet::from([String::from("api.example.com:443")]), "only what it declared");
+        site.is_asked(HANDSHAKE, 1);
+        assert!(!host.container.looks_names_up() && host.container.is_behind_a_proxy());
+        assert_eq!(stranger.connections(), 0, "and nothing goes around the proxy: {:?}", stranger.requests("/"));
+
+        host.carrier.accept_app_message(shown).unwrap();
+        host.carrier.return_app_credit(shown).unwrap();
+        let [red, green, blue] = ORANGE;
+        host.carrier.send_app_message(shown, &format!(r#"{{"colour":"rgb({red},{green},{blue})"}}"#)).unwrap();
+        host.heard.is_told("third");
+        desk.shows(ORANGE);
+
+        assert_eq!(storages(&desk.home), Vec::<PathBuf>::new(), "it keeps nothing");
+        let (port, processes) = (port_of(&host, shown), BTreeSet::from_iter(host.container.process()));
+        host.carrier.close(shown).unwrap();
+        host.is_closed(&processes);
+        until(|| TcpStream::connect(("127.0.0.1", port)).is_err()).expect("its proxy ends with it");
+    }
+
+    fn capture(desk: &Desk) {
+        // One CSS pixel is two device pixels here: a line of one CSS pixel is exactly two wide.
+        let html = "<!doctype html><style>html,body{margin:0;background:#fff}div{position:absolute;top:0;height:100px}
+            </style><div style='left:0;width:40px;background:rgb(200,0,0)'></div>
+            <div style='left:60px;width:1px;background:rgb(0,0,200)'></div>";
+        let host = Host::new(desk, "capture", None);
+        let bounds = OffscreenCaptureSpec {
+            css_width: 120,
+            css_height: 100,
+            device_scale_factor_percent: 200,
+            timeout_ms: 10_000,
+        };
+        let url = host.documents.add(html);
+        let handle = host.carrier.open_surface(&SurfaceSpec::OffscreenHtmlCapture(bounds), FIRST).unwrap();
+        host.carrier.navigate(handle, &url).unwrap();
+        let image = host.carrier.backend().captured(handle).unwrap();
+        assert_eq!((image.width, image.height, image.rgba.len()), (240, 200, 240 * 200 * 4));
+        let pixel = |x: usize, y: usize| <[u8; 4]>::try_from(&image.rgba[(y * 240 + x) * 4..][..4]).unwrap();
+        let near = |seen: [u8; 4], wanted: [u8; 4]| seen.iter().zip(wanted).all(|(a, b)| a.abs_diff(b) < 6);
+        for (x, wanted) in [
+            (0, [200, 0, 0, 255]),
+            (79, [200, 0, 0, 255]),
+            (80, [255, 255, 255, 255]),
+            (119, [255, 255, 255, 255]),
+            (120, [0, 0, 200, 255]),
+            (121, [0, 0, 200, 255]),
+            (122, [255, 255, 255, 255]),
+            (239, [255, 255, 255, 255]),
+        ] {
+            for y in [0, 199] {
+                assert!(near(pixel(x, y), wanted), "{x},{y} is {:?} and not {wanted:?}", pixel(x, y));
+            }
+        }
+        assert!(host.carrier.backend().captured(handle).is_err(), "the pixels are handed out once");
+
+        // One page takes the place of another that is anywhere on its way: the pixels are those of the last.
+        for delay in 0..24_u64 {
+            let (first, second) = if delay % 2 == 0 { (ORANGE, BLUE) } else { (BLUE, ORANGE) };
+            let [first, last] = [first, second].map(|colour| host.documents.add(&filled(colour)));
+            host.carrier.navigate(handle, &first).unwrap();
+            thread::sleep(Duration::from_micros(delay * 500));
+            host.carrier.navigate(handle, &last).unwrap();
+            let image = host.carrier.backend().captured(handle).expect("the last page has pixels");
+            let ([red, green, blue], seen) = (second, <[u8; 4]>::try_from(&image.rgba[..4]).unwrap());
+            assert!(
+                near(seen, [red, green, blue, 255]),
+                "{seen:?} of the page before, after {delay} half milliseconds"
+            );
+        }
+        host.carrier.close(handle).unwrap();
+    }
+
+    fn unreachable(desk: &Desk) {
+        let hangs_up = Arc::new(AtomicBool::new(true));
+        let hung = Arc::clone(&hangs_up);
+        let site = Site::start(move |_| if hung.load(Relaxed) { HANGS_UP.to_owned() } else { filled(GREEN) });
+        let host = Host::new(desk, "unreachable", Some(&site));
+        host.sign_in(FIRST, "anna");
+        let wallet = host.open_wallet(FIRST, "anna", &site.url("/wallet"));
+        let failed = || host.heard.failed.lock().unwrap().clone();
+        until(|| failed() == [wallet]).expect("nobody hears that the page did not come");
+        assert_eq!(host.heard.loaded.lock().unwrap().len(), 0);
+
+        hangs_up.store(false, Relaxed);
+        assert_eq!(host.open_wallet(FIRST, "anna", &site.url("/wallet")), wallet, "it is the same wallet");
+        host.heard.is_loaded(wallet, 1);
+
+        // Another page of it does not come: the one it shows stays.
+        hangs_up.store(true, Relaxed);
+        host.carrier.navigate(wallet, &site.url("/history")).unwrap();
+        until(|| failed() == [wallet, wallet]).expect("nobody hears that the next page did not come");
+        host.sign_in(SECOND, "anna");
+        assert_eq!(host.carrier.wipe_ended_wallets().failures, Vec::new());
+    }
+
+    /// No window has to be seen for this: the keyboard belongs to a view of the window, whether it is the
+    /// one the user types in or not.
+    fn keyboard(desk: &Desk) {
+        let host = Host::new(desk, "keyboard", None);
+        let page = host.open_preview(&filled(GREEN));
+        host.show(page);
+        assert!(!host.container.has_keyboard(), "a page that is only shown takes no keyboard");
+        let cover = |occlusion| {
+            host.carrier.set_occlusion(occlusion).unwrap();
+            until(|| host.container.views() == 0).unwrap();
+            assert!(!host.container.has_keyboard());
+            host.carrier.set_occlusion(OcclusionState::Visible).unwrap();
+            until(|| host.container.views() == 1).unwrap();
+        };
+        cover(OcclusionState::Occluded);
+        assert!(!host.container.has_keyboard(), "nor does one that comes back");
+        host.container.is_clicked();
+        for occlusion in [OcclusionState::Occluded, OcclusionState::Minimized, OcclusionState::Hidden] {
+            cover(occlusion);
+            assert!(host.container.has_keyboard(), "the user types on in the page after {occlusion:?}");
+        }
+        host.carrier.close(page).unwrap();
+    }
+
+    fn covered(desk: &Desk) {
+        let site = Site::start(|path| match path {
+            "/wallet" => format!(
+                "{}<script>let drawn = 0; const count = () => {{ drawn++; requestAnimationFrame(count) }}; count();
+                 setInterval(() => fetch('/beat?' + document.visibilityState + '=' + drawn), 50)</script>",
+                filled(GREEN)
+            ),
+            _ => String::new(),
+        });
+        let host = Host::new(desk, "covered", Some(&site));
+        host.sign_in(FIRST, "anna");
+        let wallet = host.open_wallet(FIRST, "anna", &site.url("/wallet"));
+        host.show(wallet);
+        desk.shows(GREEN);
+        let drawn = || {
+            let last = site.requests("/beat").pop().unwrap_or_default();
+            let count = last.split(['=', ' ']).nth(2).and_then(|count| count.parse::<u64>().ok()).unwrap_or_default();
+            (last.contains("?visible="), count)
+        };
+        let is_drawing = || {
+            let (_, before) = drawn();
+            until(|| matches!(drawn(), (true, now) if now > before + 5)).is_some()
+        };
+        let unseen = supervised::is_out_of_sight();
+        assert!(unseen || is_drawing());
+        for occlusion in [OcclusionState::Occluded, OcclusionState::Minimized, OcclusionState::Hidden] {
+            host.carrier.set_occlusion(occlusion).unwrap();
+            until(|| host.container.views() == 0).unwrap();
+            settle();
+            let (visible, before) = drawn();
+            let beats = site.requests("/beat").len();
+            thread::sleep(Duration::from_millis(2_000));
+            assert_eq!((visible, drawn().1), (false, before), "nothing is drawn while {occlusion:?}");
+            // It may wait for a payment, so it is not stopped: it does something every second and not every
+            // 50 milliseconds.
+            let beats = site.requests("/beat").len() - beats;
+            assert!((1..=4).contains(&beats), "{beats} beats in two seconds while {occlusion:?}");
+            host.carrier.set_occlusion(OcclusionState::Visible).unwrap();
+            until(|| host.container.process().is_some()).unwrap();
+            assert!(unseen || is_drawing(), "the same page goes on after {occlusion:?}");
+        }
+        assert_eq!(site.requests("/wallet").len(), 1, "it was never loaded again");
+
+        const AT_ONCE: c_int = 9;
+        let page = host.container.process().unwrap();
+        assert_eq!(unsafe { kill(page, AT_ONCE) }, 0);
+        site.is_asked("/wallet", 2);
+        desk.shows(GREEN);
+        let processes = BTreeSet::from_iter(host.container.process());
+        host.carrier.close(wallet).unwrap();
+        host.is_closed(&processes);
+        settle();
+        let beats = site.requests("/beat").len();
+        thread::sleep(Duration::from_millis(500));
+        assert_eq!(site.requests("/beat").len(), beats, "a closed page does nothing any more");
+        host.sign_in(SECOND, "anna");
+        assert_eq!(host.carrier.wipe_ended_wallets().failures, Vec::new());
+    }
+
+    fn fifty_rounds(desk: &Desk) {
+        let site = Site::start(|_| filled(GREEN));
+        let host = Host::new(desk, "rounds", Some(&site));
+        host.sign_in(FIRST, "anna");
+        let (mut processes, mut ports) = (BTreeSet::new(), Vec::new());
+        // The first of each kind starts what the system keeps for all: the graphics process and its files.
+        let mut files = 0;
+        for round in 0..54 {
+            let shown = match round % 3 {
+                0 => host.open_wallet(FIRST, "anna", &site.url("/wallet")),
+                1 => host.open_preview(&format!("{}{round}", filled(BLUE))),
+                _ => {
+                    let dialer = Dialer { port: site.port, asked: Arc::default() };
+                    let shown = host.open_app(app(&format!("view-{round}"), &filled(ORANGE), dialer));
+                    ports.push(port_of(&host, shown));
+                    shown
+                }
+            };
+            host.show(shown);
+            host.heard.is_loaded(shown, 1);
+            processes.extend(host.container.process());
+            host.carrier.close(shown).unwrap();
+            if round == 3 {
+                host.is_closed(&processes);
+                files = open_files();
+            }
+        }
+        assert!(processes.len() > 3, "every page had a process: {processes:?}");
+        host.is_closed(&processes);
+        assert!(ports.iter().all(|port| TcpStream::connect(("127.0.0.1", *port)).is_err()), "every proxy ended");
+        until(|| open_files() <= files + 4)
+            .unwrap_or_else(|| panic!("{} files and sockets are open, and {files} were", open_files()));
+        host.sign_in(SECOND, "anna");
+        assert_eq!(host.carrier.wipe_ended_wallets().failures, Vec::new());
+        assert_eq!(storages(&desk.home), Vec::<PathBuf>::new());
+    }
+
+    /// The files and sockets this process has open.
+    fn open_files() -> usize {
+        fs::read_dir("/dev/fd").unwrap().count()
+    }
+}

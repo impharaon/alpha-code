@@ -20,7 +20,7 @@
       "candidatePackage": "codepuppy-engine-native",
       "candidateManifest": "packages/codepuppy-engine-native/Cargo.toml",
       "match": "exact-package-manifest-loader",
-      "registered": false,
+      "registered": true,
       "ownershipCheck": "north-star-guard",
       "requiresVerifiedSelfOwnedPackage": true,
       "creation": "conditional-on-T07",

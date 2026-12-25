@@ -1,6 +1,6 @@
-import { configureUserDataPath } from "./user-data-path"
-import { layoutPaths } from "./user-data-layout"
-import { writeLayerFile } from "./layer-file"
+import { configureUserDataPath } from "../../../ext/host/main/user-data-path"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
+import { writeLayerFile } from "../../../ext/host/main/layer-file"
 // `#1392`(`#1383` 基线 §四 子票 2)—— 自定义节点从真源派生的**端到端**判据(基线 I1 的原文):
 //   正样本:真源里有一个自定义节点 ⇒ ①它出现在模型清单;②它的地址进了这一代放行集合。
 //   反样本(承重):往 codepuppy.jsonc 写一个带 baseURL 的 provider ⇒ **既不出现在模型清单,也不在放行集合里**。
@@ -15,9 +15,9 @@ import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:tes
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
-import { environmentFromMutableRoot, environmentMutableRoot } from "./codepuppy-environment"
-import { buildCodePuppyModelConfig } from "./codepuppy-models"
-import { customProviderSecretName, secretFilePath } from "./codepuppy-secret-files"
+import { environmentFromMutableRoot, environmentMutableRoot } from "../../../ext/host/main/codepuppy-environment"
+import { buildCodePuppyModelConfig } from "../../../ext/host/main/codepuppy-models"
+import { customProviderSecretName, secretFilePath } from "../../../ext/host/main/codepuppy-secret-files"
 import { readCustomProviderRecords, resolveCustomProviderTruthLocation } from "./custom-provider-records"
 import { writeCustomProviderTruth } from "./custom-provider-truth-write"
 import { deriveEgressDestinations, isEgressAuthorizedForSidecar, setConfiguredEgressDestinations } from "./network-egress-derived"

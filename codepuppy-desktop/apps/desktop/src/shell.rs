@@ -9,27 +9,29 @@
 //! window the host has is put on it, whichever way it was opened.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use codepuppy_contracts::entities::{AccountEpoch, SessionId, WindowId};
+use codepuppy_contracts::entities::{AccountEpoch, SurfaceMode, WindowId};
 use codepuppy_platform::{HostTarget, host_target};
-use codepuppy_preview::NativeBounds;
 use codepuppy_session::DraftKey;
+use codepuppy_ui::frame::{DIALOG_KEY, TITLE_BAR_HEIGHT, TRAFFIC_LIGHTS};
 use codepuppy_ui::host::{
-    App, AppHandle, AppSpec, CloseResponse, Cx, El, Env, Ime, Key, KeyEvent, KeyPlatform, MenuItem, Mods, Runtime, Tx,
-    WindowSpec, open_window,
+    App, AppHandle, AppSpec, CloseResponse, Cx, El, Env, Ime, Key, KeyEvent, KeyPlatform, MenuItem, Mods, Runtime,
+    Titlebar, Tx, WindowSpec, col, open_window,
 };
 use codepuppy_ui::{
-    ApprovalEscapeOutcome, Command, CommandRegistry, DesktopMenu, I18nCatalog, Message, NavTab, Node, RenderContext,
-    UiIntent, app_frame, name_menus, press_scope, render_node, render_node_selecting,
+    ApprovalEscapeOutcome, Column, ColumnSlot, Command, CommandRegistry, DesktopMenu, I18nCatalog, IconName, Message,
+    ModeButton, NativeSlots, Node, NoticeSlot, PageSlot, RailToggle, RenderContext, UiIntent, WindowFrame, WindowParts,
+    name_menus, press_scope, render_node, render_node_in, window_frame,
 };
 use feature_settings::SettingsTextField;
 
 use crate::application::background::TICK_EVERY;
+use crate::application::pages::Place;
 use crate::application::{DesktopHost, Frame, LinkOutcome, OpenFrame};
 use crate::bootstrap::LaterLaunch;
 use crate::navigation::Surface;
@@ -37,6 +39,9 @@ use crate::windows::{PageTextField, WINDOW_SIZE};
 
 /// How long quitting waits for the host's background work and the engines it started.
 const QUIT_WITHIN: Duration = Duration::from_secs(10);
+
+/// How long what waits for the first frame of a window waits at most.
+const DRAWN_WITHIN: Duration = Duration::from_secs(5);
 
 /// Title of a headless window; nothing shows it.
 const HEADLESS_TITLE: &str = "Code Puppy (headless)";
@@ -171,6 +176,8 @@ pub(crate) struct TextEditing {
     /// The text as the last edit left it.
     text: String,
     selected: bool,
+    /// The key of the field that was written in last, whatever has the focus since.
+    written: Option<String>,
     /// The text before each step, oldest first.
     steps: Vec<String>,
     last: Option<LastEdit>,
@@ -200,7 +207,7 @@ impl TextEditing {
         let (field, text) = now.map(|(key, field, text)| ((key, field), text)).unzip();
         let text = text.unwrap_or_default();
         if self.field != field || self.text != text {
-            *self = Self { field, text, ..Self::default() };
+            *self = Self { field, text, written: self.written.take(), ..Self::default() };
         }
     }
 
@@ -242,13 +249,14 @@ impl TextEditing {
     /// next space, and so are characters erased. Several characters an input method writes at once
     /// start a step, and what was pasted is a step of its own, a single character too.
     pub(crate) fn edited(&mut self, now: Option<FocusedText>, origin: EditOrigin) {
-        let text = match now {
-            Some((key, field, text)) if self.field == Some((key.clone(), field.clone())) => text,
+        let (key, text) = match now {
+            Some((key, field, text)) if self.field == Some((key.clone(), field.clone())) => (key, text),
             other => return self.follow(other),
         };
         if text == self.text {
             return;
         }
+        self.written = Some(key);
         let edit = match text.strip_prefix(self.text.as_str()) {
             Some(added) => {
                 let mut typed = added.chars();
@@ -279,8 +287,8 @@ pub(crate) struct DropTarget {
     /// The draft of its chat; `None` while it had no folder open.
     pub(crate) draft: Option<DraftKey>,
     pub(crate) account_epoch: AccountEpoch,
-    /// The sessions that had taken a message by then. One that has since may be what a new chat became.
-    pub(crate) sessions: BTreeSet<SessionId>,
+    /// How many new chats had become sessions by then. One that has since may be the one of `draft`.
+    pub(crate) started: usize,
 }
 
 /// The folders and the files among dropped paths, each in the order they were dropped.
@@ -293,6 +301,13 @@ pub(crate) struct DroppedPaths {
 /// Where the application leaves the paths dropped on a window once it told them apart; the window's
 /// next poll takes them.
 pub(crate) type DropInbox = Arc<Mutex<Vec<DroppedPaths>>>;
+
+/// What only the window itself can have the system do. The host leaves it here for the window's next poll.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SystemAsk {
+    /// Gives the keyboard to the control with this key.
+    Focus(&'static str),
+}
 
 /// Rune state of one window: the shared host, this window's id and the text it edits.
 #[derive(Clone)]
@@ -309,6 +324,12 @@ pub struct WindowShell {
     editing: TextEditing,
     /// Files and folders dropped on the window, once they are told apart.
     dropped: DropInbox,
+    /// Where the views of the operating system go in the window.
+    slots: NativeSlots,
+    /// The window was drawn.
+    drawn: Cell<bool>,
+    /// What runs beside it from then on, and since when it waits.
+    once_drawn: Option<(Instant, Arc<dyn Fn() + Send + Sync>)>,
 }
 
 impl WindowShell {
@@ -321,7 +342,16 @@ impl WindowShell {
             full_screen: Cell::new(false),
             editing: TextEditing::default(),
             dropped: DropInbox::default(),
+            slots: NativeSlots::default(),
+            drawn: Cell::new(false),
+            once_drawn: None,
         }
+    }
+
+    /// Has `work` run once, on a thread of its own, when this window has drawn its first frame. One nobody
+    /// sees is not drawn, and then it runs after [`DRAWN_WITHIN`].
+    pub(crate) fn once_drawn(&mut self, work: impl Fn() + Send + Sync + 'static) {
+        self.once_drawn = Some((Instant::now(), Arc::new(work)));
     }
 
     /// Waits for this host's queued settings writes; off the frame path only.
@@ -340,6 +370,11 @@ impl WindowShell {
 
     pub const fn host(&self) -> &DesktopHost {
         &self.host
+    }
+
+    /// Where the views of the operating system go in this window.
+    pub const fn native_slots(&self) -> &NativeSlots {
+        &self.slots
     }
 
     /// A headless Rune runtime of this window (tests and `--headless-smoke`): the same
@@ -387,16 +422,24 @@ impl WindowShell {
         let mut spec = AppSpec::without_init(title, WINDOW_SIZE, window_view);
         spec.poll = Some(window_poll);
         spec.on_key = Some(window_key);
+        let (x, y) = TRAFFIC_LIGHTS;
         spec.with_state(self)
+            .titlebar(Titlebar::new(TITLE_BAR_HEIGHT).traffic_lights(x, y))
             .on_ime(window_ime)
             .on_quit_cleanup(QUIT_WITHIN + Duration::from_secs(2), |shell, finished, _| {
                 // Every window hears that the application quits; the host they share ends once.
                 if shell.screen.as_ref().is_none_or(|screen| !screen.ended.swap(true, Ordering::AcqRel)) {
-                    shell.host.shutdown(QUIT_WITHIN);
+                    shell.host.end(QUIT_WITHIN, || finished.finish());
                 }
-                finished.finish();
             })
             .args(Vec::new())
+    }
+
+    /// The field the next letter belongs in once what has the focus is gone with `place`: the one that was
+    /// written in last, and in a chat the message.
+    fn writes_beside(&self, place: Place, places: &BTreeMap<Place, Node>) -> Option<&str> {
+        let is_beside = |key: &&str| places.iter().any(|(other, node)| *other != place && node.find(key).is_some());
+        self.editing.written.as_deref().into_iter().chain([feature_conversation::COMPOSER]).find(is_beside)
     }
 
     /// The menu entries of this window, in its language and with the user's shortcuts.
@@ -404,6 +447,23 @@ impl WindowShell {
         let locale = self.host.window(self.window).map(|summary| summary.locale).unwrap_or_default();
         let registry = CommandRegistry::from_overrides(&self.menu_keybinds);
         DesktopMenu::items(&registry, KeyPlatform::current(), &I18nCatalog::new(locale), window_menu)
+    }
+
+    /// The buttons of the narrow bar while the window shows `surface`.
+    fn modes<'a>(&self, surface: Surface, catalog: &'a I18nCatalog) -> Vec<ModeButton<'a>> {
+        let registry = CommandRegistry::from_overrides(&self.host.keybinds());
+        let button =
+            |(mode, page, command, icon, label): (SurfaceMode, Surface, Command, IconName, Message)| ModeButton {
+                key: page.tab_key(),
+                icon,
+                label: catalog.text(label),
+                shortcut: Some(registry.shortcut_label(command, KeyPlatform::current()))
+                    .filter(|keys| !keys.is_empty()),
+                count: 0,
+                is_selected: surface.mode() == mode,
+                is_last: mode == SurfaceMode::Settings,
+            };
+        MODES.into_iter().map(button).collect()
     }
 
     /// Shows a shortcut the user changed in the menu.
@@ -456,8 +516,8 @@ impl WindowShell {
     }
 
     /// The application was started again: the folder that launch names opens in a window of its own,
-    /// its links land, and without either the application comes forward.
-    fn take_launch(&self, LaterLaunch { workspace, links }: LaterLaunch) {
+    /// its links land, and without either the application comes forward. Whoever started it hears so then.
+    fn take_launch(&self, LaterLaunch { workspace, links, receipt }: LaterLaunch) {
         let nothing_asked = workspace.is_none() && links.is_empty();
         if let Some(folder) = workspace {
             self.host.open_window_in(folder);
@@ -468,6 +528,9 @@ impl WindowShell {
         }
         if nothing_asked && let Some(screen) = &self.screen {
             screen.bring_forward(screen.front().unwrap_or(self.window));
+        }
+        if let Some(receipt) = receipt {
+            receipt.acted();
         }
     }
 
@@ -527,94 +590,119 @@ fn window_closed(shell: &mut WindowShell, _tx: &mut Tx) {
 
 fn ignore(_: &mut WindowShell, _: UiIntent) {}
 
+/// The modes of the narrow bar with what leads to each: the first page of the mode, and the command whose
+/// shortcut the button shows.
+const MODES: [(SurfaceMode, Surface, Command, IconName, Message); 4] = [
+    (
+        SurfaceMode::Chat,
+        Surface::Conversation,
+        Command::SurfaceConversation,
+        IconName::Message,
+        Message::NavConversation,
+    ),
+    (
+        SurfaceMode::Extensions,
+        Surface::Customization,
+        Command::SurfaceCustomization,
+        IconName::Blocks,
+        Message::NavCustomization,
+    ),
+    (
+        SurfaceMode::Automations,
+        Surface::Automations,
+        Command::SurfaceAutomations,
+        IconName::Clock,
+        Message::NavAutomations,
+    ),
+    (SurfaceMode::Settings, Surface::Settings, Command::SurfaceSettings, IconName::Settings, Message::NavSettings),
+];
+
 /// The view function every window runs: the frame the application projected, drawn with the
 /// window's own locale and theme.
 pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
     shell.full_screen.set(cx.is_full_screen());
-    match shell.host.present(shell.window, cx.env()) {
+    shell.drawn.set(true);
+    match shell.host.present(shell.window, cx.env(), cx.window_size().0) {
         Frame::Closed { locale, theme } => {
             let catalog = I18nCatalog::new(locale);
             let closed = Node::Column { key: "app/closed", children: Vec::new() };
             render_node(&closed, RenderContext { catalog: &catalog, theme: &theme }, ignore)
         }
         Frame::Open(open) => {
-            let OpenFrame { summary, theme, page, status, account_epoch } = *open;
+            let OpenFrame { summary, theme, title, account, columns, places, account_epoch } = *open;
             let theme = match shell.host.settings_snapshot().ui {
                 Some(ui) => theme.with_fonts(&ui.value.appearance),
                 None => theme,
             };
             let catalog = I18nCatalog::new(summary.locale);
             let context = RenderContext { catalog: &catalog, theme: &theme };
-            let selected = shell.editing.selected_key();
-            // A refused press leaves the domains as they were; its window says why.
-            let body = match summary.surface {
-                Surface::Models => {
-                    render_node_selecting(&page, context, selected, |shell: &mut WindowShell, intent| {
-                        let taken = shell.host.models_intent(shell.window, intent);
-                        shell.host.record_intent_result(shell.window, taken);
-                    })
-                }
-                Surface::Settings => {
-                    render_node_selecting(&page, context, selected, |shell: &mut WindowShell, intent| {
-                        let taken = shell.host.settings_intent(shell.window, intent);
-                        shell.host.record_intent_result(shell.window, taken);
-                    })
-                }
-                // The account page is drawn under its account epoch: a press on a frame of an
-                // earlier account never reaches the controls of the account that replaced it.
-                Surface::Account => press_scope(
-                    format!("account-epoch-{}", account_epoch.get()),
-                    render_node_selecting(&page, context, selected, |shell: &mut WindowShell, intent| {
-                        let taken = shell.host.account_intent(shell.window, intent);
-                        shell.host.record_intent_result(shell.window, taken);
-                    }),
-                ),
-                Surface::Conversation => {
-                    render_node_selecting(&page, context, selected, |shell: &mut WindowShell, intent| {
-                        let taken = shell.host.conversation_intent(shell.window, intent);
-                        shell.host.record_intent_result(shell.window, taken);
-                    })
-                }
-                Surface::Workspace => {
-                    render_node_selecting(&page, context, selected, |shell: &mut WindowShell, intent| {
-                        if let UiIntent::Placed { x, y, width, height, .. } = intent {
-                            return shell.host.place_preview(shell.window, NativeBounds { x, y, width, height });
-                        }
-                        let taken = shell.host.workspace_intent(shell.window, intent);
-                        shell.host.record_intent_result(shell.window, taken);
-                    })
-                }
-                Surface::Customization => {
-                    render_node_selecting(&page, context, selected, |shell: &mut WindowShell, intent| {
-                        let taken = shell.host.customization_intent(shell.window, intent);
-                        shell.host.record_intent_result(shell.window, taken);
-                    })
-                }
-                Surface::Automations => {
-                    render_node_selecting(&page, context, selected, |shell: &mut WindowShell, intent| {
-                        let taken = shell.host.automation_intent(shell.window, intent);
-                        shell.host.record_intent_result(shell.window, taken);
-                    })
-                }
-            };
-            let status = render_node(&status, context, ignore);
-            let tabs: Vec<NavTab<'_>> = Surface::ALL
-                .into_iter()
-                .map(|surface| NavTab {
-                    key: surface.tab_key(),
-                    label: catalog.text(surface.label()),
-                    selected: summary.surface == surface,
+            let parts = WindowParts { selected: shell.editing.selected_key(), slots: Some(&shell.slots) };
+            let surface = summary.surface;
+            let in_chat = surface.mode() == SurfaceMode::Chat;
+            let mut drawn: BTreeMap<Place, El> = places
+                .iter()
+                .map(|(place, node)| {
+                    let place = *place;
+                    let take = move |shell: &mut WindowShell, intent| {
+                        shell.host.take(shell.window, place, surface, intent);
+                    };
+                    (place, render_node_in(node, context, parts, take))
                 })
                 .collect();
-            app_frame(
-                catalog.text(Message::NavLabel),
-                &tabs,
-                |shell: &mut WindowShell, key| shell.host.select_tab(shell.window, key),
-                body,
-                Some(status),
-                &theme,
-            )
-            .on_key(|shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx| window_key(shell, event, tx))
+            // The account page is drawn under its account epoch: a press on a frame of an earlier account
+            // never reaches the controls of the account that replaced it.
+            let page = drawn.remove(&Place::Page).unwrap_or_else(col);
+            let page = match surface {
+                Surface::Account => press_scope(format!("account-epoch-{}", account_epoch.get()), page),
+                _ => page,
+            };
+            let rail_open = columns.shows(Column::Rail, in_chat);
+            let toggle = RailToggle {
+                key: Surface::Workspace.tab_key(),
+                label: catalog.text(if rail_open { Message::FrameRailHide } else { Message::FrameRailShow }),
+                is_open: rail_open,
+            };
+            let mut beside = |place, column, label, edge_label| {
+                let body = drawn.remove(&place).filter(|_| columns.shows(column, in_chat))?;
+                let (label, edge_label) = (catalog.text(label), catalog.text(edge_label));
+                let (width, most) = (columns.width(column, in_chat), columns.most(column, in_chat));
+                Some(ColumnSlot {
+                    body,
+                    width,
+                    most,
+                    label,
+                    edge_label,
+                    focus_return: shell.writes_beside(place, &places),
+                })
+            };
+            let sidebar = beside(Place::Sidebar, Column::Sidebar, Message::FrameSidebar, Message::FrameSidebarResize);
+            let rail = beside(Place::Rail, Column::Rail, Message::FrameRail, Message::FrameRailResize);
+            let frame = WindowFrame {
+                modes_label: catalog.text(Message::NavLabel),
+                modes: &shell.modes(surface, &catalog),
+                account: (&account.0, &account.1),
+                controls_end: cx.chrome_insets().leading,
+                title: &title,
+                tools: drawn.remove(&Place::Tools),
+                rail_toggle: in_chat.then_some(toggle),
+                sidebar,
+                page: PageSlot {
+                    key: surface.tab_key(),
+                    body: page,
+                    is_subtle: surface.mode() == SurfaceMode::Settings,
+                },
+                rail,
+                notice: drawn.remove(&Place::Notices).map(|body| NoticeSlot {
+                    body,
+                    close_label: catalog.text(Message::FrameNoticeClose),
+                    focus_return: shell.writes_beside(Place::Notices, &places),
+                }),
+                dialog: drawn.remove(&Place::Dialog),
+            };
+            window_frame(frame, &theme, |shell: &mut WindowShell, intent| {
+                shell.host.frame_intent(shell.window, intent);
+            })
+            .on_key(|shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx| shell.handle_key(event, tx))
             .on_paste(|shell: &mut WindowShell, text: &str, tx: &mut Tx| {
                 shell.host.paste(shell.window, text, tx.focused(), &mut shell.editing);
             })
@@ -627,13 +715,45 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
     }
 }
 
+impl WindowShell {
+    /// Writes a key in the text that has the focus. The text hears it first: Rune makes a press of the space
+    /// bar and Return on what has the focus.
+    fn handle_key(&mut self, event: &KeyEvent, tx: &Tx) -> bool {
+        let focused = tx.focused();
+        if self.host.edit_before_key(self.window, event, focused, &mut self.editing) {
+            return true;
+        }
+        let taken = self.host.handle_key(self.window, event, focused);
+        let origin = if event.key == Key::Backspace { EditOrigin::Erased } else { EditOrigin::Typed };
+        self.host.edit_done(self.window, focused, origin, &mut self.editing);
+        taken
+    }
+}
+
+impl WindowShell {
+    fn have_done(ask: SystemAsk, tx: &mut Tx) {
+        match ask {
+            SystemAsk::Focus(key) => tx.focus_when_shown(key, true),
+        }
+    }
+}
+
 /// Redraws a window when another window, a background write or a memory read changed what it
 /// shows. The automations are due whatever page is open, so every window keeps them going.
-fn window_poll(shell: &mut WindowShell, _seconds: f64, _tx: &mut Tx) -> bool {
+fn window_poll(shell: &mut WindowShell, _seconds: f64, tx: &mut Tx) -> bool {
+    let is_due = |(since, _): &mut (Instant, _)| shell.drawn.get() || since.elapsed() > DRAWN_WITHIN;
+    if let Some((_, work)) = shell.once_drawn.take_if(is_due) {
+        std::thread::Builder::new().name(String::from("once-drawn")).spawn(move || work()).ok();
+    }
     for launch in shell.host.later_launches() {
         shell.take_launch(launch);
     }
+    shell.host.settle_composition(shell.window);
     shell.host.run_due_work();
+    for ask in shell.host.take_asks(shell.window) {
+        WindowShell::have_done(ask, tx);
+    }
+    shell.host.draw_web_views(shell.window, &shell.slots);
     shell.host.take_dropped(shell.window, &shell.dropped);
     shell.show_new_windows();
     shell.refresh_menu();
@@ -652,9 +772,10 @@ fn window_ime(shell: &mut WindowShell, event: &Ime, tx: &mut Tx) -> bool {
     taken
 }
 
-/// Keys no focused control handled, or every key while nothing has focus.
+/// What a key does that no focused control and no text took, or any key while nothing has the focus.
 fn window_key(shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx) -> bool {
-    // Escape never answers a waiting request: it returns to the composer, and there collapses the card.
+    // Escape never answers a waiting request: it returns to the composer, and there collapses the card. Then
+    // it closes the notice.
     if event.key == Key::Escape && event.mods == Mods::NONE {
         match shell.host.approval_escape(shell.window, tx.focused()) {
             Some(ApprovalEscapeOutcome::ReturnFocusToComposer) => {
@@ -666,16 +787,16 @@ fn window_key(shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx) -> bool {
                 shell.host.record_intent_result(shell.window, taken);
                 return true;
             }
+            None if shell.host.close_notice(shell.window) => return true,
             None => {}
         }
     }
-    let focused = tx.focused();
-    if shell.host.edit_before_key(shell.window, event, focused, &mut shell.editing) {
+    // A dialog keeps its keys from the page behind it, where a text would have heard them.
+    if tx.focus_within(DIALOG_KEY) && shell.handle_key(event, tx) {
         return true;
     }
-    let taken = shell.host.handle_key(shell.window, event, focused);
-    let origin = if event.key == Key::Backspace { EditOrigin::Erased } else { EditOrigin::Typed };
-    shell.host.edit_done(shell.window, focused, origin, &mut shell.editing);
+    let taken = shell.host.run_key(shell.window, event);
+    shell.host.edit_done(shell.window, tx.focused(), EditOrigin::Typed, &mut shell.editing);
     shell.show_new_windows();
     taken
 }
@@ -759,6 +880,23 @@ mod tests {
         assert_eq!(gone, [], "a window that was brought back stays");
         let hidden = (host_target() == HostTarget::MacOs).then(|| String::from("Hide"));
         assert_eq!(tick(&mut left_closed), hidden, "one nobody brought back is hidden");
+    }
+
+    /// What waits for the first frame holds nobody up: it runs after that, once and on a thread of its own.
+    #[test]
+    fn what_waits_for_the_first_frame_runs_once_beside_the_window() {
+        let root = std::env::temp_dir().join("cp-shell-once-drawn");
+        let host = desktop_host(&run_at(Some(&root)).unwrap(), None).unwrap();
+        let (runs, ran) = std::sync::mpsc::channel();
+        let mut window = host.open_window(Surface::Models);
+        window.once_drawn(move || runs.send(std::thread::current().id()).unwrap());
+        let mut rt = window.app("Code Puppy (test)").headless_runtime(WINDOW_SIZE, Env::new(false, 2.0));
+        assert!(ran.try_recv().is_err(), "before the first frame");
+        for _ in 0..3 {
+            rt.frame(0.1);
+        }
+        assert_ne!(ran.recv().unwrap(), std::thread::current().id());
+        assert!(ran.recv().is_err(), "it ran twice");
     }
 
     /// #1753: the last window of macOS stays for the Dock, and only that one.

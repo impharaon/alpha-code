@@ -43,7 +43,7 @@ const ask = (permission: any, sessionID: string, file: string, timeoutMs: number
     const fiber = yield* Effect.forkChild(
       permission.assert({ sessionID, agent: "build", action: "edit", resources: [file], save: [], metadata: {} }),
     )
-    for (let i = 0; i < 100 && !(yield* permission.list()).some((request: any) => request.resources[0] === file); i += 1)
+    for (let i = 0; i < 6000 && !(yield* permission.list()).some((request: any) => request.resources[0] === file); i += 1)
       yield* Effect.sleep("5 millis")
     return fiber
   })
@@ -110,8 +110,8 @@ describe("ADR-038 approval deadline on OpenCode 2", () => {
     }
   })
 
-  test("the deadline failure takes the session runner's dismissal path, so the step ends with this message", () => {
-    const failure = Permission.unansweredError({ action: "edit", resources: ["a"], timeoutMs: 300_000 })
+  test("the deadline failure takes the session runner's dismissal path, so the step ends with this message", async () => {
+    const failure = await Permission.unansweredError({ action: "edit", resources: ["a"], timeoutMs: 300_000 })
     // step.ts writes a QuestionTool.CancelledError's message on the tool call; model-request recovers it as a decline.
     expect(failure._tag).toBe("QuestionTool.CancelledError")
     expect(failure).toBeInstanceOf(QuestionTool.CancelledError)

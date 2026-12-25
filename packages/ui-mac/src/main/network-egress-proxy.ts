@@ -52,7 +52,7 @@ import { canonicalEgressHost, admitUserEgressGrant, isFakeIpAddress, currentEgre
 import { connectorAttemptOf } from "./connector-egress-attribution"
 import type { LaunchIdentity } from "../../../util/src/codepuppy-connector-launch"
 import { isLoopbackHost } from "./network-egress-registry"
-import type { EgressPass } from "../shared/network-egress-wire"
+import type { EgressPass } from "../../../ext/host/shared/network-egress-wire"
 import { dialEgressUpstream, resolveEgressRoutes } from "./network-egress-upstream"
 
 // 拒绝正文的格式住在 `shared/egress-denial.ts`,因为 `#1382` 起它**有读者**了(renderer 的

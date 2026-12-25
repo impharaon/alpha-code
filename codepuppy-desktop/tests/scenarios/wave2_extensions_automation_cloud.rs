@@ -116,11 +116,11 @@ fn assert_typed_snapshot(composition: &Composition) {
     assert_eq!(fs::read(composition.runtime_snapshot.path()).unwrap(), typed.encode().unwrap());
 }
 
-/// What the engine's real reader (`packages/ui-mac/src/shared/extension-runtime-snapshot-read.ts`,
+/// What the engine's real reader (`packages/ext/host/shared/extension-runtime-snapshot-read.ts`,
 /// run with Bun) accepts from the published snapshot.
 fn real_reader(composition: &Composition) -> Value {
     const SCRIPT: &str = r#"
-import { runtimeSnapshotCache } from "./src/shared/extension-runtime-snapshot-read.ts"
+import { runtimeSnapshotCache } from "./host/shared/extension-runtime-snapshot-read.ts"
 const logged = []
 const original = console.warn
 console.warn = (line) => logged.push(String(line))
@@ -137,7 +137,7 @@ console.log(JSON.stringify({
     let bun = std::env::var_os("BUN").unwrap_or_else(|| "bun".into());
     let output = Command::new(&bun)
         .args(["-e", SCRIPT])
-        .current_dir(repo().join("packages/ui-mac"))
+        .current_dir(repo().join("packages/ext"))
         .env("SNAPSHOT_ROOT", engine)
         .output()
         .unwrap_or_else(|error| panic!("the engine's reader needs Bun ({bun:?}): {error}"));
@@ -291,7 +291,7 @@ fn the_packages_ledger_admits_installs_enables_tombstones_and_recovers() {
     assert_eq!(live_entries(&snapshot, "acme:guard"), Some(vec![PLUGIN_ENTRY.to_owned()]));
     assert_eq!(real_reader(&composition)["live"]["acme:guard"], json!([PLUGIN_ENTRY]));
     assert_typed_snapshot(&composition);
-    drop(rt);
+    drop((rt, host));
 
     // The process dies twice mid-change: once before commit, once after commit but before the
     // runtime snapshot was published.
@@ -449,7 +449,7 @@ fn crashing_host_code_stays_quarantined_and_out_of_the_snapshot_across_restarts_
     assert_typed_snapshot(&composition);
     refresh(&mut rt);
     assert!(element(&rt, "customization/quarantined").is_some(), "the quarantine banner is drawn");
-    drop(rt);
+    drop((rt, host));
 
     // After a restart the ledger's quarantine is restored before anything is republished: the
     // package is still quarantined, still not live, and a new load attempt is refused.
@@ -481,7 +481,7 @@ fn crashing_host_code_stays_quarantined_and_out_of_the_snapshot_across_restarts_
     assert!(element(&rt, "customization/quarantined").is_none());
     assert_eq!(live_entries(&published(&composition), "acme:guard"), Some(vec![PLUGIN_ENTRY.to_owned()]));
     assert_eq!(real_reader(&composition)["live"]["acme:guard"], json!([PLUGIN_ENTRY]));
-    drop(rt);
+    drop((rt, host));
 
     let host = start_host(&composition, config(), &world);
     assert_eq!(host.package_state(&key.id, &key.scope), Some(PackageRuntimeState::PendingReload));
@@ -604,7 +604,7 @@ fn an_automation_whose_steer_receipt_was_lost_runs_once_across_a_restart_and_its
         "the report is read"
     );
     // The window went to the page with the preview pane; the report is reopened from the automations.
-    assert_eq!(host_of(&rt).window(rt.state.window()).unwrap().surface, Surface::Workspace);
+    assert!(host_of(&rt).shows(rt.state.window(), Surface::Workspace));
     press(&mut rt, Surface::Automations.tab_key());
     press(&mut rt, "automation/run-0-report");
     press(&mut rt, Surface::Automations.tab_key());
@@ -850,6 +850,7 @@ fn an_unconfirmed_approval_replays_its_original_decision_after_a_restart_and_a_c
 /// `crates/codepuppy-engine/src/managed`, whose extension side writes down what its host tells it.
 mod on_a_managed_engine {
     use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, Instant};
 
@@ -862,6 +863,7 @@ mod on_a_managed_engine {
     use codepuppy_desktop::runtime::resource_registry::CancelFlag;
     use codepuppy_desktop::{CompositionProfile, HostSeams, compose_for_profile};
     use codepuppy_engine::{ManagedLimits, ManagedNodeRuntime};
+    use codepuppy_platform::RunningInstance;
     use codepuppy_preview::PreviewStatus;
     use codepuppy_storage::packages_db::{ComponentRecord, LedgerComponentKind, PackageInstall};
     use feature_customization::CustomizationChannel;
@@ -891,6 +893,8 @@ mod on_a_managed_engine {
         root: TempRoot,
         app: PathBuf,
         activator: Arc<ManagedEngineActivator>,
+        /// The claim it was made for, until there is a host.
+        instance: Mutex<Option<RunningInstance>>,
         generation: AtomicU64,
     }
 
@@ -923,14 +927,19 @@ mod on_a_managed_engine {
             let config =
                 ManagedEngineConfig { install, home: Some(app.join("home")), limits, memory_inject_disabled: false };
             let roots = EngineStorageRoots::IsolatedUnderDataRoot;
-            let activator = Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config).unwrap());
-            Self { root, app, activator, generation: AtomicU64::new(1) }
+            let instance = root.claim();
+            let activator =
+                Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config, instance.ownership()).unwrap());
+            let instance = Mutex::new(Some(instance));
+            Self { root, app, activator, instance, generation: AtomicU64::new(1) }
         }
 
         fn host(&self, outside: &Outside) -> DesktopHost {
             let seams = HostSeams { engine: Some(self.activator.clone()), ..outside.seams() };
             let roots = EngineStorageRoots::IsolatedUnderDataRoot;
-            let composed = compose_for_profile(CompositionProfile::Production, &self.root.layout(), &roots, seams);
+            let instance = self.instance.lock().unwrap().take().expect("this activator has its host");
+            let layout = self.root.layout();
+            let composed = compose_for_profile(CompositionProfile::Production, &layout, &roots, seams, instance);
             composed.unwrap().desktop_host(outside.config())
         }
 
@@ -974,7 +983,7 @@ mod on_a_managed_engine {
         }
 
         /// Where the published app keeps the credentials of the package `id`
-        /// (`packages/ui-mac/src/main/codepuppy-secret-files.ts`: `<packageKey>/<transaction>/<name>`).
+        /// (`packages/ext/host/main/codepuppy-secret-files.ts`: `<packageKey>/<transaction>/<name>`).
         fn credentials_of(&self, id: &str) -> PathBuf {
             let key = Sha256Digest::hash_bytes(format!("global\n\n{id}").as_bytes()).to_hex();
             self.root.compose().layout.path(LayoutKey::PackageSecrets).join(&key[..32])
@@ -1156,10 +1165,10 @@ mod on_a_managed_engine {
         use std::io::{BufRead, BufReader, Write};
         use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 
-        use codepuppy_contracts::entities::{AccountEpoch, CanonicalDirectory};
-        use codepuppy_contracts::primitives::EpochFence;
+        use codepuppy_contracts::entities::{AccountEpoch, ApprovalScope, CanonicalDirectory};
         use codepuppy_desktop::composition::local::LocalDirectoryApprovals;
-        use codepuppy_permissions::directory_fence::DirectoryApprovalPorts;
+        use codepuppy_permissions::directory_fence::{DirectoryApprovalPorts, folder_rule};
+        use codepuppy_permissions::rules::SavedAt;
 
         const CONNECTOR: &str = r#"
             import { readFileSync, writeFileSync } from "node:fs"
@@ -1240,12 +1249,8 @@ mod on_a_managed_engine {
         let stores = bench.root.compose().policy;
         let approvals = LocalDirectoryApprovals { stores: &stores, account: None };
         let opened = CanonicalDirectory::new(project.to_str().unwrap()).unwrap();
-        let fence = EpochFence {
-            account_epoch: AccountEpoch::new(1),
-            engine_generation: EngineGeneration::new(1),
-            workspace_id: None,
-        };
-        approvals.grant_fence_directory(&opened, &fence).unwrap();
+        let rule = folder_rule(&opened, SavedAt::parse("2026-12-24").unwrap());
+        approvals.persist_folder_rule(&ApprovalScope::User, &rule).unwrap();
         assert_eq!(first.call("write", &note), "EPERM", "the one that runs stays in the fence it has");
         let mut again = start(2);
         assert_eq!(
@@ -1462,11 +1467,12 @@ mod with_the_engine_of_this_repository {
     use crate::entrypoints::*;
     use crate::support::*;
 
-    /// Says that it runs, and answers with what it was started with.
+    /// Says that it runs, and answers with what it was started with. It says that it was told to end, and
+    /// takes its time to, as a program does on a busy computer.
     const PROGRAM: &str = r#"
         import { appendFileSync } from "node:fs"
         import { createInterface } from "node:readline"
-        const [started, project] = process.argv.slice(2)
+        const [started, project, ending] = process.argv.slice(2)
         appendFileSync(started, `${process.pid}\n`)
         const note = `the note says ${process.env.NOTE} with ${process.env.API_KEY.length} letters of a key for ${project}`
         const read = { name: "read", description: "Reads the note.", inputSchema: { type: "object", properties: {} } }
@@ -1482,6 +1488,8 @@ mod with_the_engine_of_this_repository {
           const said = answer ? { result: answer } : { error: { code: -32601, message: "Method not found" } }
           console.log(JSON.stringify({ jsonrpc: "2.0", id, ...said }))
         }
+        appendFileSync(ending, `${process.pid}\n`)
+        await new Promise((ended) => setTimeout(ended, 1000))
     "#;
 
     fn wait(rt: &mut Runtime<WindowShell>, what: &str, done: impl Fn(&Runtime<WindowShell>) -> bool) {
@@ -1501,12 +1509,12 @@ mod with_the_engine_of_this_repository {
         let machine = Machine::new("local-mcp");
         let folder = machine.world.directory();
         let tool = Path::new(folder.as_str()).join("other-tool");
-        let (program, started) = (tool.join("server.mjs"), tool.join("started"));
+        let (program, started, ending) = (tool.join("server.mjs"), tool.join("started"), tool.join("ending"));
         let ManagedNodeRuntime::Node(node_program) = &machine.install.runtime else { panic!("it runs on Node") };
         write(&program, PROGRAM.as_bytes());
         let config = json!({ "mcpServers": { "notes": {
             "command": node_program,
-            "args": [program, started, "${CLAUDE_PROJECT_DIR}"],
+            "args": [program, started, "${CLAUDE_PROJECT_DIR}", ending],
             "env": { "NOTE": "friday", "API_KEY": "FAKE-in-the-file" },
         } } });
         write(&tool.join("mcp.json"), config.to_string().as_bytes());
@@ -1526,7 +1534,7 @@ mod with_the_engine_of_this_repository {
         let platform = ("models/picker-option-platform", "DeepSeek V4 Flash");
         wait(&mut rt, "the platform's models", |rt| offers(rt, platform.0, platform.1).is_some());
         choose(&mut rt, platform.0, platform.1);
-        wait(&mut rt, "the model", |rt| host_of(rt).models_snapshot().send_block.is_none());
+        wait(&mut rt, "the model", |rt| host_of(rt).window_models(id_of(rt)).send_block.is_none());
         go(&mut rt, Surface::Workspace);
         fill(&mut rt, "workspace/folder-input", folder.as_str());
         press(&mut rt, "workspace/choose");
@@ -1553,7 +1561,10 @@ mod with_the_engine_of_this_repository {
         // (`packages/core/src/mcp/codepuppy-first-use.ts`).
         assert!(programs().0 > 0);
 
-        // The model finds its tool and uses it.
+        // The engine ends it again once it knows them. The model finds its tool and uses it even while that
+        // is under way: the connection was there all along.
+        wait(&mut rt, "the end of the first program", |_| ending.exists());
+        assert_eq!(state(), Some(ConnectorState::Connected));
         let read = json!({ "code": "return await tools.notes.read({})" });
         let heard = || machine.gateway.turns().last().unwrap().texts("tool").pop().unwrap();
         machine.gateway.calls_next("call_read", "execute", &read);
@@ -1583,12 +1594,16 @@ mod with_the_engine_of_this_repository {
         let note = format!("the note says friday with 8 letters of a key for {}", other.as_str());
         assert!(heard().contains(&note), "{}", heard());
 
-        // Switched off, its processes end and the tool is gone.
+        // Switched off, its processes end and the tool is gone. The engine closes its folders for that. One it has opened
+        // again since knows the name of the installed package, switched off (`is_free` of `composition/connectors.rs`).
         go(&mut rt, Surface::Customization);
         press(&mut rt, "customization/detail-enabled");
         wait(&mut rt, "the end of the programs", |_| {
-            let listed = |folder| engine.connector("notes", Some(folder)).unwrap().is_some();
-            programs().1 == 0 && !listed(&folder) && !listed(&other)
+            let is_off = |folder| {
+                let listed = engine.connector("notes", Some(folder)).unwrap();
+                listed.is_none_or(|notes| notes.state == ConnectorState::Disabled)
+            };
+            programs().1 == 0 && is_off(&folder) && is_off(&other)
         });
         let before = programs();
         machine.gateway.calls_next("call_gone", "execute", &read);

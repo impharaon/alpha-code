@@ -1,7 +1,7 @@
 import { launcherPinSet, hostLauncherPlatform, launcherBundleDirectory, launcherEntries, safe, launcherFileDigest, readLauncherBundle, checkLauncherBundle, finalizeLauncherSignatures, connectorNodeSigningOptions } from "../shared/connector-launchers-manifest"
 export { launcherPinSet, hostLauncherPlatform, launcherBundleDirectory, launcherEntries, launcherFileDigest, readLauncherBundle, checkLauncherBundle, finalizeLauncherSignatures, connectorNodeSigningOptions, type LauncherBundle } from "../shared/connector-launchers-manifest"
 import type { LauncherBundle } from "../shared/connector-launchers-manifest"
-import { writeLayerFile } from "./layer-file"
+import { writeLayerFile } from "../../../ext/host/main/layer-file"
 import { execFile, spawn } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import { readFileSync, realpathSync } from "node:fs"
@@ -16,7 +16,7 @@ import { ensurePinnedDirectory } from "./pinned-files"
 import type { PinnedFiles, PinnedFileId, EnsurePinnedFileResult } from "../../../util/src/codepuppy-pinned-files"
 import lock from "../../resources/connector-launchers/lock.json"
 import { videoBinaryTarget } from "../shared/binary-target"
-import { layoutPaths } from "./user-data-layout"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
 
 const execute = promisify(execFile)
 import { CONNECTOR_LAUNCHER_BUILD_DIR } from "./connector-launcher-paths"

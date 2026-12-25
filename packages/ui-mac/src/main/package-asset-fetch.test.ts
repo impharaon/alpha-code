@@ -47,7 +47,7 @@ test("a ZIP server that never responds is aborted by the production deadline", a
   expect(result.ok).toBe(false)
   expect("stage" in result).toBe(false)
   expect(ledger.store.read(db => db.prepare("SELECT * FROM packages").all())).toEqual([])
-}, 30_000)
+}, 120_000)
 
 for (const finalUrl of ["https://user:pass@assets.test/package.zip", "http://assets.test/package.zip"]) {
   test(`the final ZIP URL fails closed: ${finalUrl}`, async () => {

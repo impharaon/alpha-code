@@ -283,6 +283,38 @@ fn a_link_out_of_the_workspace_is_never_followed() {
     assert_eq!(read_pinned_file(&moved, "secret.txt", 1024), Err(PreviewReadError::NotContained));
 }
 
+#[cfg(unix)]
+#[test]
+fn a_file_for_an_edit_is_read_whole_and_says_why_it_was_not() {
+    let (scratch, outside) = (Scratch::new("edited"), Scratch::new("edited-outside"));
+    put(&scratch, "docs/note.md", "12345");
+    put(&outside, "secret.txt", "secret");
+    let link = |target: &Path, name: &str| std::os::unix::fs::symlink(target, scratch.path().join(name)).unwrap();
+    link(&scratch.path().join("docs"), "alias");
+    link(outside.path(), "away");
+    let read = |path: &str| PlatformWorkspaceFs.read(&root(&scratch), path);
+    assert_eq!(read("alias/note.md").unwrap(), b"12345");
+    assert_eq!(read("docs/gone.md"), Err(FileFailure::Missing));
+    assert_eq!(read("docs"), Err(FileFailure::NotAFile));
+    for path in ["away/secret.txt", "../secret.txt", "/etc/hosts", ""] {
+        assert_eq!(read(path), Err(FileFailure::Outside), "{path}");
+        assert_eq!(PlatformWorkspaceFs.place(&root(&scratch), path), Err(FileFailure::Outside), "{path}");
+    }
+    let closed = std::os::unix::fs::PermissionsExt::from_mode(0o000);
+    std::fs::set_permissions(scratch.path().join("docs/note.md"), closed).unwrap();
+    assert_eq!(read("docs/note.md"), Err(FileFailure::NoPermission));
+
+    // Where a file lies really, also while it is not there; a link out of the folder never is a way.
+    let place = |path: &str| PlatformWorkspaceFs.place(&root(&scratch), path);
+    assert_eq!(place("alias/note.md").as_deref(), Ok("docs/note.md"));
+    assert_eq!(place("alias/new.md").as_deref(), Ok("docs/new.md"));
+    assert_eq!(place("alias/deep/er/new.md").as_deref(), Ok("docs/deep/er/new.md"));
+    assert_eq!(place("away/new.txt"), Err(FileFailure::Outside));
+    let folder = |name: &str| CanonicalDirectory::new(scratch.path().join(name).to_str().unwrap()).unwrap();
+    assert_eq!(PlatformWorkspaceFs.place(&folder("nowhere"), "a.txt"), Err(FileFailure::Missing));
+    assert_eq!(PlatformWorkspaceFs.place(&folder("away"), "a.txt"), Err(FileFailure::Outside));
+}
+
 #[test]
 fn a_pinned_file_is_delivered_whole_or_not_at_all() {
     let scratch = Scratch::new("pinned");
@@ -461,4 +493,28 @@ fn a_long_diff_is_cut_and_says_how_much_is_missing() {
     assert_eq!(hunks[1], GitHunk { header: String::from("… +5"), lines: Vec::new() });
     let wide = format!("@@ -1 +1 @@\n+{}\n", "宽".repeat(DIFF_LINE_CHARS + 1));
     assert_eq!(parse_hunks(&wide)[0].lines[0].1.chars().count(), DIFF_LINE_CHARS + 1);
+}
+
+/// A file the user may not read is there: it is neither gone nor broken.
+#[cfg(unix)]
+#[test]
+fn a_file_closed_to_the_user_is_told_from_one_that_cannot_be_read() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let scratch = Scratch::new("closed-files");
+    let (folder, file) = (scratch.path().join("closed"), scratch.path().join("closed/note.md"));
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(&file, b"note").unwrap();
+    let allow = |path: &Path, mode| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    let reader = PlatformPreviewReader::default();
+    let read = || reader.read_chunks(&grant(scratch.path(), &file));
+    allow(&file, 0o000);
+    assert_eq!(read(), Err(PreviewReadError::NoPermission));
+    assert_eq!(read_named_file(&file, 9), Err(PreviewReadError::NoPermission));
+    allow(&file, 0o600);
+    allow(&folder, 0o000);
+    let closed = (read(), read_folder(scratch.path(), 9, 9));
+    allow(&folder, 0o700);
+    assert_eq!(closed, (Err(PreviewReadError::NoPermission), Err(PreviewReadError::NoPermission)));
+    assert_eq!(read().unwrap().concat(), b"note");
 }

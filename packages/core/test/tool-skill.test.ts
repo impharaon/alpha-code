@@ -21,7 +21,7 @@ import { imagePassthrough } from "./lib/image"
 import { permissionLayer } from "./lib/permission"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { FSUtil } from "@opencode/util/fs-util"
-import { toolIdentity, executeTool, registerToolPlugin, toolDefinitions } from "./lib/tool"
+import { toolIdentity, executeTool, registerToolPlugin, toolDefinitions, toolNodeReplacements } from "./lib/tool"
 import { registerIntegrationPolicy, setOrganizationPolicy } from "./fixture/policy"
 
 const skillToolNode = makeLocationNode({
@@ -101,6 +101,7 @@ describe("SkillTool", () => {
                           rules: [],
                           permission: input.action,
                           resources: input.resources,
+                          reason: "Blocked by Acme's policy",
                         }),
                       )
                     : Effect.void,
@@ -114,14 +115,16 @@ describe("SkillTool", () => {
               const found = current.find((skill) => skill.id === id)
               return Effect.succeed(found && Skill.describeLocal(found))
             },
+            resolve: (id) => Effect.succeed(current.find((skill) => skill.id === id)),
+            instructions: (id) => Effect.succeed(current.find((skill) => skill.id === id)?.content ?? ""),
             files: () => Effect.undefined,
+            approval: (id) => Effect.succeed({ resources: [id], save: [id] }),
             list: () => Effect.succeed(current),
           })
           const skillToolLayer = AppNodeBuilder.build(LayerNode.group([Tool.node, skillToolNode]), [
             Location.node.replace(tempLocationLayer), // codepuppy(#1885)
-            Permission.node.replace(permission),
+            ...toolNodeReplacements(permission),
             Skill.node.replace(skills),
-            Image.node.replace(imagePassthrough),
           ])
 
           return yield* Effect.gen(function* () {
@@ -149,7 +152,7 @@ describe("SkillTool", () => {
               }),
             ).toEqual({
               status: "completed",
-              output: { name: "Effect", directory, output: Skill.toModelOutput(info, [reference]) },
+              output: { directory, content: Skill.toModelOutput(info, [reference]) },
               content: [{ type: "text", text: Skill.toModelOutput(info, [reference]) }],
               metadata: { name: "Effect", directory },
             })
@@ -168,16 +171,20 @@ describe("SkillTool", () => {
               error: { type: "tool.execution", message: "Unable to load skill missing" },
             })
             deny = true
-            expect(
-              yield* executeTool(registry, {
-                sessionID,
-                ...toolIdentity,
-                call: { type: "tool-call", id: "call-denied-skill", name: "skill", input: { id: "effect" } },
-              }),
-            ).toEqual({
+            const deniedCall = {
+              sessionID,
+              ...toolIdentity,
+              call: { type: "tool-call" as const, id: "call-denied-skill", name: "skill", input: { id: "effect" } },
+            }
+            expect(yield* executeTool(registry, deniedCall)).toEqual({
               status: "error",
-              error: { type: "permission.rejected", message: "Permission denied: skill" },
+              error: { type: "permission.rejected", message: "Blocked by Acme's policy" },
             })
+            const denied = yield* registry.snapshot().pipe(
+              Effect.flatMap((tools) => tools.execute(deniedCall)),
+              Effect.flip,
+            )
+            expect(denied.message).toBe("Blocked by Acme's policy")
             deny = false
             const flat = Skill.Info.make({
               id: Skill.ID.make("public"),
@@ -230,7 +237,7 @@ describe("SkillTool", () => {
                     content: "Remote instructions",
                   }),
                 )
-              : Effect.fail(new Skill.LoadError({ message: "Remote skill is not approved" }))
+              : Effect.fail(new Skill.RemoteLoadError({ message: "Remote skill is not approved" }))
           }),
         readFile: () => Effect.undefined,
       })

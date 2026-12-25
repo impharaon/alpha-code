@@ -10,13 +10,16 @@ use codepuppy_contracts::models::{
 };
 
 use super::catalog_wire::{BYOK_PRODUCER, V4_PRODUCER, fixture_text};
-use super::{PLATFORM, catalog, engine_with_ds, engine_with_proxy, mid, mref, pid, var};
+use super::{Chat, PLATFORM, catalog, engine_with_ds, engine_with_proxy, mid, mref, pid, var};
 use crate::catalog_wire::{ProviderProtocol, byok_adapter, decode_model_catalog_v4};
 use crate::custom_providers::{CustomModelEntryV1, CustomProviderEntryV1, CustomProvidersV1};
 use crate::recovery::ModelRecoveryAction;
 use crate::resolve::send_verdict;
-use crate::service::{AccountFacts, CatalogFacts, ModelsService, StoredModels};
-use crate::{CatalogError, Command, DomainError, EngineModelsSnapshot, Ports, RegistrationSource, Snapshot};
+use crate::service::{AccountFacts, CatalogFacts, StoredModels};
+use crate::{
+    CatalogError, ChatChoice, ChoiceSource, Command, DomainError, EngineModelsSnapshot, Ports, RegistrationSource,
+    SavedDefault, SessionBinding, Snapshot,
+};
 
 /// Registration source whose recorded answer the test can change between reads.
 #[derive(Clone)]
@@ -59,9 +62,9 @@ fn key(source: ModelSource, provider: &str, model: &str) -> ModelKey {
     ModelKey { source, provider_id: pid(provider), model_id: mid(model) }
 }
 
-fn service(answer: Result<EngineModelsSnapshot, CatalogError>) -> (ModelsService, Recorded) {
+fn service(answer: Result<EngineModelsSnapshot, CatalogError>) -> (Chat, Recorded) {
     let source = Recorded::new(answer);
-    (ModelsService::new(Box::new(source.clone()), AccountEpoch::new(1)), source)
+    (Chat::new(Box::new(source.clone()), AccountEpoch::new(1)), source)
 }
 
 fn default_id(snapshot: &Snapshot) -> Option<&str> {
@@ -94,12 +97,12 @@ fn account_facts_pending_decide_nothing_account_dependent() {
     let (mut models, _) = service(Ok(facts(1, engine_with_proxy())));
     models.refresh().unwrap();
     models.apply(Command::CatalogChanged(catalog_facts(&[], &[]))).unwrap();
-    let snapshot = models.apply(Command::Select(key(ModelSource::Platform, PLATFORM, "claude-sonnet-5"))).unwrap();
+    let snapshot = models.pick(key(ModelSource::Platform, PLATFORM, "claude-sonnet-5"));
     assert_eq!(snapshot.default, DefaultResolution::Wait);
     assert_eq!(snapshot.selected_invalid, None, "a platform selection is not suspended before the account is known");
     assert_eq!(snapshot.preflight, Some(PreflightBlockReason::NotReady));
     // A vanished custom provider does not depend on the account and is still reported.
-    let snapshot = models.apply(Command::Select(key(ModelSource::Custom, "my-endpoint", "x"))).unwrap();
+    let snapshot = models.pick(key(ModelSource::Custom, "my-endpoint", "x"));
     assert_eq!(snapshot.selected_invalid, Some(SelectedInvalidReason::ProviderGone));
     assert_eq!(snapshot.preflight, Some(PreflightBlockReason::NotReady));
 }
@@ -119,7 +122,7 @@ fn ac07_account_waiting_keeps_platform_selection_and_waits_for_preference() {
     assert_eq!(snapshot.preflight, None);
     // An explicit platform selection under an unverified account is kept, not suspended.
     models.apply(Command::AccountFactsArrived(account(1, true, false, false))).unwrap();
-    let snapshot = models.apply(Command::Select(key(ModelSource::Platform, PLATFORM, "claude-sonnet-5"))).unwrap();
+    let snapshot = models.pick(key(ModelSource::Platform, PLATFORM, "claude-sonnet-5"));
     assert_eq!(snapshot.selected_invalid, None);
     // Once the value is verified as unusable, the selection stays and is explained.
     let snapshot = models.apply(Command::AccountFactsArrived(account(1, true, false, true))).unwrap();
@@ -143,7 +146,7 @@ fn a_platform_model_is_offered_until_the_account_is_known_to_be_unable_to_pay() 
     };
     let snapshot = models.apply(Command::AccountFactsArrived(account(1, true, false, false))).unwrap();
     assert_eq!(offered(snapshot), (true, None));
-    let snapshot = models.apply(Command::Select(sonnet.clone())).unwrap();
+    let snapshot = models.pick(sonnet.clone());
     assert_eq!((snapshot.executable_target.as_ref(), snapshot.send_block), (Some(&sonnet), None));
     let snapshot = models.apply(Command::AccountFactsArrived(account(1, true, false, true))).unwrap();
     assert_eq!(offered(snapshot), (false, Some(SelectedInvalidReason::NeedsCredit)));
@@ -164,7 +167,7 @@ fn ac07_a_pending_account_refuses_nothing_in_the_rows_the_selection_or_the_send(
     };
     let waiting = Some(SendBlockReason::Preflight(PreflightBlockReason::NotReady));
     // No facts of this epoch at all, then the start before the stored sign-in was read.
-    assert_eq!(verdicts(models.apply(Command::Select(sonnet.clone())).unwrap()), (None, None, waiting));
+    assert_eq!(verdicts(models.pick(sonnet.clone())), (None, None, waiting));
     let snapshot = models.apply(Command::AccountFactsArrived(account(1, false, false, false))).unwrap();
     assert_eq!(verdicts(snapshot), (None, None, waiting), "nobody is asked to sign in yet");
     // Signed in with a balance nobody read yet.
@@ -186,7 +189,7 @@ fn ac07_configured_byok_with_unready_engine_keeps_selection_and_reports_not_read
     models.apply(Command::AccountFactsArrived(account(1, false, false, true))).unwrap();
     models.apply(Command::CatalogChanged(catalog_facts(&[], &["deepseek-byok"]))).unwrap();
     let byok = key(ModelSource::Byok, "deepseek-byok", "deepseek-v4-flash");
-    let snapshot = models.apply(Command::Select(byok.clone())).unwrap();
+    let snapshot = models.pick(byok.clone());
     assert_eq!(snapshot.selected_invalid, None);
     assert_eq!(snapshot.preflight, Some(PreflightBlockReason::NotReady), "#686: never a fabricated refusal");
     assert_eq!(snapshot.default, DefaultResolution::Wait);
@@ -209,7 +212,7 @@ fn ac07_catalog_refresh_invalidating_explicit_selection_keeps_and_explains_it() 
     models.apply(Command::AccountFactsArrived(account(1, false, false, true))).unwrap();
     models.apply(Command::CatalogChanged(catalog_facts(&["deepseek"], &[]))).unwrap();
     let custom = key(ModelSource::Custom, "deepseek", "deepseek-chat");
-    assert_eq!(models.apply(Command::Select(custom.clone())).unwrap().selected_invalid, None);
+    assert_eq!(models.pick(custom.clone()).selected_invalid, None);
     // A refreshed list without the provider: kept, explained.
     source.set(Ok(facts(2, engine_with_proxy())));
     let snapshot = models.refresh().unwrap();
@@ -293,13 +296,13 @@ fn registration_source_can_be_swapped_at_runtime() {
     models.apply(Command::AccountFactsArrived(account(1, false, false, true))).unwrap();
     // A replay source of a newer generation replaces the live one.
     let replay = Recorded::new(Ok(facts(3, engine_with_ds())));
-    let snapshot = models.replace_source(Box::new(replay)).unwrap();
+    let snapshot = models.models.replace_source(Box::new(replay)).unwrap();
     assert_eq!(snapshot.engine, facts(3, engine_with_ds()));
     // A source reporting an older generation is refused and leaves facts unknown, not stale.
     let older = Recorded::new(Ok(facts(1, engine_with_proxy())));
-    assert_eq!(models.replace_source(Box::new(older)), Err(DomainError::StaleGeneration));
-    assert_eq!(models.snapshot().engine.facts, EngineModelFacts::NotReady);
-    assert_eq!(models.snapshot().preflight, Some(PreflightBlockReason::NotReady));
+    assert_eq!(models.models.replace_source(Box::new(older)), Err(DomainError::StaleGeneration));
+    assert_eq!(models.models.snapshot().engine.facts, EngineModelFacts::NotReady);
+    assert_eq!(models.models.snapshot().preflight, Some(PreflightBlockReason::NotReady));
 }
 
 #[test]
@@ -371,7 +374,7 @@ fn a_directory_refresh_that_removes_the_provider_blocks_the_kept_selection() {
     models.apply(Command::AccountFactsArrived(account(1, false, false, true))).unwrap();
     models.apply(Command::CatalogChanged(catalog_facts(&["deepseek"], &[]))).unwrap();
     let custom = key(ModelSource::Custom, "deepseek", "deepseek-chat");
-    let snapshot = models.apply(Command::Select(custom.clone())).unwrap();
+    let snapshot = models.pick(custom.clone());
     assert_one_verdict(snapshot);
     assert_eq!(snapshot.executable_target, Some(custom.clone()));
     source.set(Ok(facts(2, engine_with_proxy())));
@@ -391,7 +394,7 @@ fn an_account_change_that_loses_credit_blocks_the_kept_platform_selection() {
     models.apply(Command::CatalogChanged(catalog_facts(&[], &[]))).unwrap();
     models.apply(Command::AccountFactsArrived(account(1, true, true, true))).unwrap();
     let platform = key(ModelSource::Platform, PLATFORM, "claude-sonnet-5");
-    let snapshot = models.apply(Command::Select(platform.clone())).unwrap();
+    let snapshot = models.pick(platform.clone());
     assert_eq!(snapshot.executable_target, Some(platform.clone()));
     let snapshot = models.apply(Command::AccountFactsArrived(account(1, true, false, true))).unwrap();
     assert_one_verdict(snapshot);
@@ -466,7 +469,7 @@ fn keys(providers: &[&str]) -> Command {
 
 /// A signed-in account that can pay, on an engine that registers `models`: whatever is refused below
 /// could have run on the platform's default model.
-fn paid_service(models: Vec<EngineModelRef>) -> (ModelsService, Recorded) {
+fn paid_service(models: Vec<EngineModelRef>) -> (Chat, Recorded) {
     let (mut service, source) = service(Ok(facts(1, models)));
     service.refresh().unwrap();
     service.apply(Command::CatalogChanged(catalog_facts(&[], &[]))).unwrap();
@@ -487,7 +490,7 @@ fn ep06_a_saved_key_frees_the_selection_and_a_removed_one_blocks_it_at_once() {
     let missing = |snapshot: &Snapshot| snapshot.missing_key.as_ref().map(|provider| provider.as_str().to_owned());
 
     models.apply(keys(&[])).unwrap();
-    let snapshot = models.apply(Command::Select(own.clone())).unwrap();
+    let snapshot = models.pick(own.clone());
     assert_one_verdict(snapshot);
     assert_eq!((snapshot.selected.as_ref(), snapshot.send_block), (Some(&own), gone));
     assert_eq!(missing(snapshot).as_deref(), Some("zhipuai"), "the reason names whose key it is");
@@ -523,7 +526,7 @@ fn ep06_a_key_is_only_missing_once_the_key_table_was_read_and_the_engine_has_no_
     models.apply(Command::AccountFactsArrived(account(1, false, false, true))).unwrap();
     let waiting = Some(SendBlockReason::Preflight(PreflightBlockReason::NotReady));
     let own = key(ModelSource::Byok, "zhipuai-byok", "glm-4.5-air");
-    let snapshot = models.apply(Command::Select(own.clone())).unwrap();
+    let snapshot = models.pick(own.clone());
     assert_eq!((&snapshot.missing_key, snapshot.send_block), (&None, waiting), "nobody read the keys yet");
 
     let snapshot = models.apply(keys(&["deepseek"])).unwrap();
@@ -535,7 +538,7 @@ fn ep06_a_key_is_only_missing_once_the_key_table_was_read_and_the_engine_has_no_
 
     // What is no built-in provider is not judged by its keys.
     for other in ["openrouter-byok", "my-endpoint", PLATFORM] {
-        let snapshot = models.apply(Command::Select(key(ModelSource::Custom, other, "x"))).unwrap();
+        let snapshot = models.pick(key(ModelSource::Custom, other, "x"));
         assert_eq!(snapshot.missing_key, None, "{other}");
     }
 }
@@ -563,6 +566,27 @@ fn ep06_the_automatic_default_runs_only_on_a_provider_whose_key_is_there() {
     models.refresh().unwrap();
     let snapshot = models.apply(keys(&["minimax"])).unwrap();
     assert_eq!(snapshot.send_block, Some(SendBlockReason::Preflight(PreflightBlockReason::NotReady)));
+}
+
+/// Who asks brings the default of the settings it goes by. The one that was published last counts for nobody
+/// else.
+#[test]
+fn a_choice_is_resolved_by_the_default_it_brings() {
+    let registered = vec![mref("deepseek-byok", "deepseek-chat"), mref("zhipuai-byok", "glm-4.5-air")];
+    let (mut models, _) = service(Ok(facts(1, registered)));
+    models.refresh().unwrap();
+    models.apply(Command::CatalogChanged(catalog_facts(&[], &[]))).unwrap();
+    models.apply(Command::AccountFactsArrived(account(1, false, false, true))).unwrap();
+    models.apply(keys(&["deepseek", "zhipuai"])).unwrap();
+    models.apply(Command::PreferenceChanged(Some(mref("deepseek-byok", "deepseek-chat")))).unwrap();
+    let on = |saved: Option<SavedDefault>| {
+        let resolved = models.models.snapshot_for(&ChatChoice { saved, ..ChatChoice::default() });
+        (default_id(&resolved).map(str::to_owned), resolved.source)
+    };
+    let saved = |model: &str| (Some(model.to_owned()), Some(ChoiceSource::SavedDefault));
+    assert_eq!(on(None), saved("deepseek-chat"));
+    assert_eq!(on(Some(Some(mref("zhipuai-byok", "glm-4.5-air")))), saved("glm-4.5-air"));
+    assert_eq!(on(Some(None)), (Some(String::from("deepseek-chat")), Some(ChoiceSource::PlatformDefault)));
 }
 
 // ── a start without an engine (RT-01, AC-07) ────────────────────────────────────────────────
@@ -610,7 +634,7 @@ fn rt01_ac07_the_stored_models_are_offered_and_judged_while_no_engine_runs() {
     let gone = SendBlockReason::Selected(SelectedInvalidReason::ProviderGone);
     let needs_login = SendBlockReason::Selected(SelectedInvalidReason::NeedsLogin);
     for (logged_in, of_the_platform) in [(true, waiting), (false, needs_login)] {
-        let mut models = ModelsService::new(Box::new(Asleep), AccountEpoch::new(1));
+        let mut models = Chat::new(Box::new(Asleep), AccountEpoch::new(1));
         models.apply(Command::AccountFactsArrived(account(1, logged_in, logged_in, true))).unwrap();
         let snapshot = models.apply(Command::StoredModelsArrived(stored())).unwrap();
         assert_eq!(snapshot.engine.facts, EngineModelFacts::NotReady);
@@ -634,7 +658,7 @@ fn rt01_ac07_the_stored_models_are_offered_and_judged_while_no_engine_runs() {
             (&key(ModelSource::Custom, "no-key", "gpt-5.4"), gone, None),
         ];
         for (pick, block, missing) in cases {
-            let snapshot = models.apply(Command::Select(pick.clone())).unwrap();
+            let snapshot = models.pick(pick.clone());
             assert_eq!((snapshot.selected.as_ref(), snapshot.send_block), (Some(pick), Some(block)), "{pick:?}");
             assert_eq!(snapshot.missing_key, missing.map(pid), "{pick:?}");
             assert_eq!(snapshot.executable_target, None);
@@ -642,15 +666,15 @@ fn rt01_ac07_the_stored_models_are_offered_and_judged_while_no_engine_runs() {
     }
 
     // The engine a send started registers them: the pick made before it runs as it was made.
-    let mut models = ModelsService::new(Box::new(Asleep), AccountEpoch::new(1));
+    let mut models = Chat::new(Box::new(Asleep), AccountEpoch::new(1));
     models.apply(Command::AccountFactsArrived(account(1, true, true, true))).unwrap();
     models.apply(Command::StoredModelsArrived(stored())).unwrap();
-    let snapshot = models.apply(Command::Select(direct.clone())).unwrap();
+    let snapshot = models.pick(direct.clone());
     assert_eq!(snapshot.variant_choices, ["低", "中", "高", "最高"].map(var), "from the stored catalog");
     let registered = vec![platform.engine_ref(), direct.engine_ref(), custom.engine_ref()];
     models.apply(Command::EngineFactsArrived(facts(1, registered))).unwrap();
     for pick in [direct, custom, platform] {
-        let snapshot = models.apply(Command::Select(pick.clone())).unwrap();
+        let snapshot = models.pick(pick.clone());
         assert_eq!((snapshot.executable_target.as_ref(), snapshot.send_block), (Some(&pick), None));
     }
 }
@@ -682,7 +706,7 @@ fn ac07_damaged_stored_catalogs_stay_unknown_and_never_move_a_pick_to_the_platfo
         assert_eq!(read, StoredModels::default());
         let (mut models, _) = service(Ok(facts(1, engine_with_proxy())));
         models.apply(Command::AccountFactsArrived(account(1, true, true, true))).unwrap();
-        models.apply(Command::Select(pick.clone())).unwrap();
+        models.pick(pick.clone());
         let read = StoredModels { configured_byok: Some([pid("deepseek")].into()), ..read };
         let snapshot = models.apply(Command::StoredModelsArrived(read)).unwrap();
         assert_eq!((snapshot.selected.as_ref(), snapshot.selected_invalid), (Some(&pick), None));
@@ -696,7 +720,7 @@ fn ac07_damaged_stored_catalogs_stay_unknown_and_never_move_a_pick_to_the_platfo
     for at in (0..byok.len()).step_by(17) {
         let mut changed = byok.as_bytes().to_vec();
         changed[at] ^= 0x01;
-        let mut models = ModelsService::new(Box::new(Asleep), AccountEpoch::new(1));
+        let mut models = Chat::new(Box::new(Asleep), AccountEpoch::new(1));
         let read = StoredModels::of_catalogs(None, Some(&changed));
         let configured_byok = read.byok.iter().flat_map(|byok| &byok.providers).map(|provider| provider.id.clone());
         let configured_byok = Some(configured_byok.collect());
@@ -711,7 +735,7 @@ fn ac07_damaged_stored_catalogs_stay_unknown_and_never_move_a_pick_to_the_platfo
 
 #[test]
 fn what_this_run_learned_is_not_replaced_by_what_an_earlier_one_stored() {
-    let mut models = ModelsService::new(Box::new(Asleep), AccountEpoch::new(1));
+    let mut models = Chat::new(Box::new(Asleep), AccountEpoch::new(1));
     let mut fetched = decode_model_catalog_v4(fixture_text(V4_PRODUCER)).unwrap();
     fetched.models.truncate(1);
     let only = fetched.models[0].id.clone();
@@ -771,13 +795,101 @@ fn ac19_the_default_model_rules_hold_over_the_key_table() {
 
     // "#595:本地目录 BYOK(KEY 已配置)+ 引擎表非空且查无此 provider → 仍 ok", and it is said to be unregistered.
     let mut models = start(engine_with_proxy(), paid);
-    let snapshot = models.apply(Command::Select(own.clone())).unwrap();
+    let snapshot = models.pick(own.clone());
     assert_eq!((snapshot.selected_invalid, snapshot.executable_target.as_ref()), (None, None));
     assert_eq!(snapshot.preflight, Some(PreflightBlockReason::ByokNotRegistered));
     assert!(offers(snapshot, &own));
     // "BYOK 模型 + 引擎表已加载且查无此 provider → provider-gone": the pick stays, with its reason.
     let unknown = key(ModelSource::Custom, "removed-endpoint", "x");
-    let snapshot = models.apply(Command::Select(unknown.clone())).unwrap();
+    let snapshot = models.pick(unknown.clone());
     assert_eq!((snapshot.selected.as_ref(), &snapshot.executable_target), (Some(&unknown), &None));
     assert_eq!(snapshot.send_block, Some(SendBlockReason::Selected(SelectedInvalidReason::ProviderGone)));
+}
+
+/// What the user picked for a chat goes before the model its session works with, and that before the
+/// saved default. A pick or a session's model that cannot run any more is kept with its reason; the
+/// default never takes its place.
+#[test]
+fn a_pick_goes_before_the_session_and_the_session_before_the_saved_default() {
+    let (mut chat, _) = service(Ok(facts(1, engine_with_proxy())));
+    chat.refresh().unwrap();
+    chat.apply(Command::CatalogChanged(catalog_facts(&[], &[]))).unwrap();
+    chat.apply(Command::AccountFactsArrived(account(1, true, true, true))).unwrap();
+    let of = |snapshot: &Snapshot| (snapshot.source, snapshot.chat_model().cloned());
+    let platform = |model: &str| Some(key(ModelSource::Platform, PLATFORM, model));
+    let (fable, sonnet, flash) = ("claude-fable-5", "claude-sonnet-5", "deepseek-v4-flash");
+    assert_eq!(of(chat.snapshot()), (Some(ChoiceSource::PlatformDefault), platform(flash)), "nothing is saved");
+    let snapshot = chat.apply(Command::PreferenceChanged(Some(mref(PLATFORM, fable)))).unwrap();
+    assert_eq!(of(snapshot), (Some(ChoiceSource::SavedDefault), platform(fable)));
+
+    chat.choice.session = Some(SessionBinding::Model(mref(PLATFORM, sonnet)));
+    let snapshot = chat.apply(Command::PreferenceChanged(Some(mref(PLATFORM, flash)))).unwrap();
+    assert_eq!(of(snapshot), (Some(ChoiceSource::Session), platform(sonnet)), "a new default is for new chats");
+    assert_eq!(of(chat.pick(platform(fable).unwrap())), (Some(ChoiceSource::Explicit), platform(fable)));
+    let elsewhere = chat.models.snapshot();
+    assert_eq!(of(elsewhere), (Some(ChoiceSource::SavedDefault), platform(flash)), "no pick is another chat's");
+
+    let without = |models: &[&str]| {
+        let mut left = catalog_facts(&[], &[]);
+        left.catalog.as_mut().unwrap().platform_models.retain(|model| models.contains(&model.id.as_str()));
+        left
+    };
+    let gone = Err(SendBlockReason::Selected(SelectedInvalidReason::ProviderGone));
+    let snapshot = chat.apply(Command::CatalogChanged(without(&[flash]))).unwrap();
+    assert_eq!((of(snapshot), snapshot.send_target()), ((Some(ChoiceSource::Explicit), platform(fable)), gone));
+    chat.choice.explicit = None;
+    let snapshot = chat.apply(Command::CatalogChanged(without(&[flash]))).unwrap();
+    assert_eq!((of(snapshot), snapshot.send_target()), ((Some(ChoiceSource::Session), platform(sonnet)), gone));
+}
+
+/// A saved default that cannot run now is passed over, and the source says so. It counts again as soon as
+/// it can run.
+#[test]
+fn a_saved_default_that_cannot_run_is_no_saved_default_until_it_can() {
+    let (mut chat, source) = service(Ok(facts(1, engine_with_proxy())));
+    chat.refresh().unwrap();
+    chat.apply(Command::CatalogChanged(catalog_facts(&[], &[]))).unwrap();
+    chat.apply(Command::AccountFactsArrived(account(1, true, true, true))).unwrap();
+    let snapshot = chat.apply(Command::PreferenceChanged(Some(mref("deepseek", "deepseek-chat")))).unwrap();
+    assert_eq!(
+        (snapshot.source, default_id(snapshot)),
+        (Some(ChoiceSource::PlatformDefault), Some("deepseek-v4-flash"))
+    );
+    source.set(Ok(facts(2, [engine_with_proxy(), engine_with_ds()].concat())));
+    let snapshot = chat.refresh().unwrap();
+    assert_eq!((snapshot.source, default_id(snapshot)), (Some(ChoiceSource::SavedDefault), Some("deepseek-chat")));
+}
+
+/// A session of an earlier run whose model nobody read yet: a prompt names none, and the engine goes on
+/// with the one it has. The default would move the session to another model.
+#[test]
+fn a_session_whose_model_is_unknown_is_sent_to_without_naming_one() {
+    let (mut chat, _) = service(Ok(facts(1, engine_with_proxy())));
+    chat.choice.session = Some(SessionBinding::Unknown);
+    chat.apply(Command::CatalogChanged(catalog_facts(&[], &[]))).unwrap();
+    let snapshot = chat.apply(Command::AccountFactsArrived(account(1, true, true, true))).unwrap();
+    let waiting = Err(SendBlockReason::Preflight(PreflightBlockReason::NotReady));
+    assert_eq!(snapshot.send_target(), waiting, "no engine said yet what it has");
+    let snapshot = chat.refresh().unwrap();
+    assert_eq!((snapshot.source, snapshot.chat_model()), (Some(ChoiceSource::Session), None));
+    assert_eq!((snapshot.send_target(), &snapshot.variant_choices), (Ok(None), &Vec::new()));
+    let snapshot = chat.apply(Command::AccountFactsArrived(account(2, false, false, true))).unwrap();
+    assert_eq!(snapshot.send_target(), Err(SendBlockReason::Preflight(PreflightBlockReason::NothingUsable)));
+}
+
+/// The model an earlier run used last leads the list and is nobody's choice.
+#[test]
+fn the_last_used_model_orders_the_list_and_decides_nothing() {
+    let (mut chat, _) = service(Ok(facts(1, engine_with_proxy())));
+    chat.refresh().unwrap();
+    chat.apply(Command::CatalogChanged(catalog_facts(&[], &[]))).unwrap();
+    let before = chat.apply(Command::AccountFactsArrived(account(1, true, true, true))).unwrap().clone();
+    let ids = |snapshot: &Snapshot| -> Vec<String> {
+        snapshot.choices.iter().map(|choice| choice.key.model_id.as_str().to_owned()).collect()
+    };
+    assert_eq!(ids(&before), ["claude-fable-5", "claude-sonnet-5", "deepseek-v4-flash"]);
+    let sonnet = key(ModelSource::Platform, PLATFORM, "claude-sonnet-5");
+    let after = chat.apply(Command::LastUsed(sonnet)).unwrap();
+    assert_eq!(ids(after), ["claude-sonnet-5", "claude-fable-5", "deepseek-v4-flash"]);
+    assert_eq!(Snapshot { choices: before.choices.clone(), ..after.clone() }, before);
 }

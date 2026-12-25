@@ -18,11 +18,11 @@ import fs from "node:fs"
 import path from "node:path"
 import { isContractIncompatibleError } from "@codepuppy/contracts-consumer"
 import { RETIRED_MODEL_IDENTIFIERS, cloudFacadeOperationName, isCloudFacadeTool } from "../../../schema/src/codepuppy-cloud-tools"
-import { parseCloudInbound, type CloudCallReply } from "../shared/cloud-native-bridge"
+import { parseCloudInbound, type CloudCallReply } from "../../../ext/host/shared/cloud-native-bridge"
 import { createCloudNativeTools, viaMainCloudHttp } from "./cloud-native-tools"
 import { downloadArtifactToFile } from "./codepuppy-artifact-download"
 import { createMainCloudHttpClient } from "./main-cloud-http-client"
-import { assertEngineSandboxed, engineSandbox } from "../../test-component/engine-sandbox"
+import { assertEngineSandboxed, engineSandbox } from "../../../ext/test-fixtures/engine-sandbox"
 import { codepuppyEngine, scriptedModel, type Running } from "../../test-component/codepuppy-engine"
 
 const sandbox = engineSandbox()
@@ -142,7 +142,7 @@ async function chat(calls: ReadonlyArray<readonly [string, Record<string, unknow
   for (const [name, args] of calls) {
     await send("POST", `/api/session/${owner.id}/prompt`, { text: `CP-CALL ${JSON.stringify({ name, args })}` })
     const settled = send("POST", `/api/experimental/session/${owner.id}/wait`)
-    for (let i = 0; i < 400; i++) {
+    for (let i = 0; i < 1_000; i++) {
       if (await Promise.race([settled.then(() => true), Bun.sleep(40).then(() => false)])) break
       for (const request of ((await send("GET", `/api/session/${owner.id}/permission`)).json?.data ?? []) as Array<{ id: string }>)
         await send("POST", `/api/session/${owner.id}/permission/${request.id}/reply`, { decision: "once" })

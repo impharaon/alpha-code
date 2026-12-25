@@ -13,7 +13,7 @@ import {
 import type { McpSkillConsentAction, McpSkillConsentItem } from "../shared/mcp-extension-views"
 import type { Reader, Writer } from "./packages-store"
 import { decideMcpSkillConsent, invalidateMcpSkillConsent, observeMcpSkillConsent, readMcpSkillConsent } from "./packages-store/mcp-skill-consents"
-import { parseSkillConsentRequest, type EngineSkillConsentCommand, type SkillConsentReplyMessage } from "./skill-consent-message"
+import { parseSkillConsentRequest, type EngineSkillConsentCommand, type SkillConsentReplyMessage } from "../../../ext/host/main/skill-consent-message"
 
 export type SkillConsentStore = { read<T>(fn: (db: Reader) => T): T; write<T>(fn: (db: Writer) => T): Promise<T> }
 

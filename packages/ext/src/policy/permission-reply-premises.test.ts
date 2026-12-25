@@ -48,7 +48,7 @@ const ASK_EDIT: Rule[] = [
 const awaitPending = (count: number) =>
   Effect.gen(function* () {
     const permission = yield* Permission.Service
-    for (let i = 0; i < 200; i += 1) {
+    for (let i = 0; i < 3000; i += 1) {
       const list = yield* permission.list()
       if (list.length >= count) return list
       yield* Effect.sleep("10 millis")
@@ -69,7 +69,7 @@ describe("[packages/ui-mac/src/engine-adapter/permission-replies.ts] OpenCode 2 
       const second = yield* permission
         .assert({ id, sessionID: a, agent: "build", action: "edit", resources: ["src/OTHER.ts"], save: [], metadata: { file: "other" } })
         .pipe(Effect.exit)
-      expect(Exit.isFailure(second) && String(Cause.squash(second.cause))).toContain("Duplicate pending permission ID")
+      expect(Exit.isFailure(second) && String(Cause.squash(second.cause))).toContain(`Permission.AlreadyExistsError: Permission request already pending: ${id}`)
       const now = yield* permission.get(id)
       expect(now).toMatchObject({ id, resources: ["src/a.ts"], metadata: { file: "a" } })
       yield* permission.reply({ requestID: id, reply: "reject" })

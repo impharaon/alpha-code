@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 
 use codepuppy_contracts::session::PromptDelivery;
-use codepuppy_contracts::settings::{CodePuppySettings, EndpointOverridesV1, SettingsWriteError, TitlebarPosition};
+use codepuppy_contracts::settings::{CodePuppySettings, EndpointOverridesV1, TitlebarPosition};
 use codepuppy_ui::host::{Cx, El, ElementInfo, Env, Key, KeyEvent, KeyPlatform, Mods, Runtime};
 use codepuppy_ui::{
     ChoiceLabel, DesktopTheme, I18nCatalog, Locale, Node, RenderContext, ShortcutReport, ThemeChoice, UiIntent,
@@ -82,14 +82,16 @@ fn props(section: SettingsSectionTab) -> ViewProps {
         capability: Some(CapabilityDocumentView {
             status: CapabilityDocumentStatus::Edited,
             text: String::from("{\n  // 我的服务\n  \"permission\": \"ask\"\n}\n"),
+            problem: None,
         }),
         saved_rules: vec![rule("shell", "cargo test"), rule("external_directory", "/Users/a/图/*")],
         os_sandbox: false,
+        keychain: false,
         clearing: false,
         needs_credit: true,
-        theme: ThemeChoice::Dark,
         revision: Some(String::from("rev 1a2b3c4d")),
         last_error: None,
+        unsaved_scheme: None,
         new_chat_options: vec![ModelOption {
             reference: String::from("deepseek-byok/deepseek-chat"),
             name: String::from("deepseek-chat"),
@@ -181,6 +183,7 @@ fn expected_field(action: &FeatureAction) -> Option<Vec<&'static str>> {
         A::SetFont(FontSlot::Mono, _) => "appearance.mono",
         A::ResetFonts => return Some(vec!["appearance.mono", "appearance.sans", "appearance.terminal"]),
         A::SetFont(FontSlot::Terminal, _) => "appearance.terminal",
+        A::SetTheme(_) => "appearance.color_scheme",
         A::ResetKeybinds => "keybinds",
         A::SetMemoryInject(_) => "memory.inject",
         A::SetMemoryMaxItems(_) => "memory.max_items",
@@ -210,7 +213,6 @@ fn expected_field(action: &FeatureAction) -> Option<Vec<&'static str>> {
             return (!changed.is_empty()).then_some(changed);
         }
         A::SelectSection(_)
-        | A::SetTheme(_)
         | A::SaveMemory(_)
         | A::ReloadMemory
         | A::ConfirmMemoryCandidate(_)
@@ -318,8 +320,6 @@ fn every_section_validates_resolves_and_renders_accessibly() {
             (rendered.role, rendered.label.as_deref()),
             ("group", Some(I18nCatalog::new(Locale::ZhCn).text(tab.message())))
         );
-        let selected = element(&rt, tab.tab_key());
-        assert_eq!(selected.role, "tab");
         let mut controls = 0;
         let mut keys = std::collections::BTreeSet::new();
         for info in rt.elements().into_iter().filter(|info| INTERACTIVE.contains(&info.role)) {
@@ -330,7 +330,7 @@ fn every_section_validates_resolves_and_renders_accessibly() {
             assert!(info.focusable || info.disabled, "{tab:?}: {key} not focusable");
             controls += 1;
         }
-        assert!(controls > SettingsSectionTab::ALL.len(), "{tab:?} renders only the tabs");
+        assert!(controls > 0, "{tab:?} has nothing to operate");
     }
 }
 
@@ -425,7 +425,9 @@ fn toggles_flip_the_committed_value_and_lists_pick_their_row() {
         intent_action(&notifications, UiIntent::Command("settings.notify.errors")),
         Some(FeatureAction::SetNotification(AlertKind::Errors, true))
     );
-    assert_eq!(choose(&props, "settings/tabs", 8), Some(FeatureAction::SelectSection(SettingsSectionTab::Endpoints)));
+    for section in SettingsSectionTab::ALL {
+        assert_eq!(intent_action(&props, section.intent()), Some(FeatureAction::SelectSection(section)));
+    }
     assert_eq!(choose(&props, "settings/tabs", 9), None);
     assert_eq!(choose(&props, "models/list-byok", 0), None);
     assert_eq!(intent_action(&props, UiIntent::Command("settings.repair")), None, "a healthy document is not repaired");
@@ -561,7 +563,14 @@ fn memory_projection_states_gate_save_and_reload() {
     assert_eq!(reload(&props), Some(FeatureAction::ReloadMemory));
     props.memory.status = MemoryProjectionStatus::Pending;
     assert_eq!((save(&props), reload(&props)), (None, None));
-    props.memory.status = MemoryProjectionStatus::Unavailable;
+    // One that was not saved says why instead of being up to date, and the same press saves it.
+    props.memory.status = MemoryProjectionStatus::NotSaved(Message::WorkspaceDiskFull);
+    assert!(matches!(
+        view(&props).find("settings/memory-status"),
+        Some(Node::Alert { message: "workspace.disk.full", .. })
+    ));
+    assert_eq!(save(&props), Some(FeatureAction::SaveMemory(String::from("偏好简洁的中文回答"))));
+    props.memory.status = MemoryProjectionStatus::Unavailable(Message::SettingsMemoryUnavailable);
     let tree = view(&props);
     assert!(matches!(tree.find("settings/memory-text"), Some(Node::TextInput { editable: false, .. })));
     assert!(matches!(
@@ -656,13 +665,16 @@ fn an_unreadable_document_keeps_tabs_theme_memory_and_repair() {
         props.health = health;
         props.settings = None;
         props.endpoints = None;
-        props.last_error = Some(SettingsWriteError::WriteFailed);
+        props.last_error = Some(Message::SettingsErrorWriteFailed);
         let tree = view(&props);
         assert_eq!(tree.validate(), Ok(()));
         assert!(tree.find("settings/auto-save").is_none());
         assert!(matches!(tree.find("settings/health"), Some(Node::Alert { .. })));
         assert!(matches!(tree.find("settings/repair"), Some(Node::Button { enabled: true, .. })));
         assert_eq!(intent_action(&props, UiIntent::Command("settings.repair")), Some(FeatureAction::Repair));
+        let Node::Column { children, .. } = &tree else { panic!("{tree:?}") };
+        let place = |key| children.iter().position(|child| child.key() == key);
+        assert_eq!(place("settings/repair"), place("settings/health").map(|reason| reason + 1), "{health:?}");
         assert!(matches!(
             tree.find("settings/error"),
             Some(Node::Alert { message: "settings.error.write-failed", .. })
@@ -675,6 +687,15 @@ fn an_unreadable_document_keeps_tabs_theme_memory_and_repair() {
         // The clears and the capability document do not depend on the preferences.
         assert!(matches!(tree.find("settings/clear-data"), Some(Node::Button { enabled: true, .. })));
         assert_eq!(intent_action(&props, UiIntent::Command("settings.clear.data")), Some(FeatureAction::ClearData));
+        // The scheme can be picked, and says beside itself that it is not saved.
+        props.section = SettingsSectionTab::Appearance;
+        assert!(view(&props).find("settings/theme-unsaved").is_none());
+        props.unsaved_scheme = Some(ThemeChoice::Dark);
+        let tree = view(&props);
+        assert_eq!(tree.validate(), Ok(()));
+        assert!(matches!(tree.find("settings/theme-unsaved"), Some(Node::Badge { .. })));
+        assert!(matches!(tree.find("settings/theme-repair"), Some(Node::Button { enabled: true, .. })));
+        assert!(matches!(tree.find("settings/theme"), Some(Node::Listbox { choices, .. }) if choices[2].selected));
         props.section = SettingsSectionTab::Permissions;
         let tree = view(&props);
         assert!(tree.find(SAVED_RULES).is_some(), "what was allowed can be taken back all the same");
@@ -690,23 +711,6 @@ fn an_unreadable_document_keeps_tabs_theme_memory_and_repair() {
             Some(FeatureAction::SelectSection(SettingsSectionTab::Permissions))
         );
     }
-}
-
-#[test]
-fn arrow_keys_on_the_section_tabs_raise_select_section() {
-    let props = props(SettingsSectionTab::General);
-    let mut rt = runtime(view(&props), Locale::ZhCn);
-    for _ in 0..64 {
-        if rt.elements().into_iter().any(|info| info.focused && info.key.as_deref() == Some("settings/tab-general")) {
-            break;
-        }
-        rt.key(KeyEvent { key: Key::Tab, mods: Mods::NONE });
-        rt.frame(1.0 / 60.0);
-    }
-    rt.key(KeyEvent { key: Key::Right, mods: Mods::NONE });
-    rt.frame(1.0 / 60.0);
-    let intent = *rt.state.intents.last().expect("the arrow raised an intent");
-    assert_eq!(intent_action(&props, intent), Some(FeatureAction::SelectSection(SettingsSectionTab::Appearance)));
 }
 
 #[test]
@@ -825,7 +829,13 @@ fn each_clear_has_its_own_button_and_none_starts_while_one_runs() {
         assert!(matches!(view(&props).find(key), Some(Node::Button { enabled: false, .. })), "{key}");
         assert_eq!(intent_action(&props, UiIntent::Command(command)), None, "{key}");
     }
-    let mut rt = runtime(view(&ViewProps { clearing: false, ..props }), Locale::ZhCn);
+    assert!(view(&props).find("settings/clear-keeps-key").is_none(), "there is no such entry on this system");
+    let page = view(&ViewProps { clearing: false, keychain: true, ..props });
+    assert!(matches!(
+        page.find("settings/clear-keeps-key"),
+        Some(Node::Notice { message, .. }) if *message == Message::SettingsClearKeepsKey.key()
+    ));
+    let mut rt = runtime(page, Locale::ZhCn);
     let named = |key| element(&rt, key).label;
     assert_eq!(named("settings/clear-credentials").as_deref(), Some("清除登录凭据"));
     assert_eq!(named("settings/clear-data").as_deref(), Some("重置本地应用数据"));
@@ -858,7 +868,7 @@ fn a_model_without_credit_is_explained_and_leads_to_the_code_puppy_account() {
 }
 
 #[test]
-fn the_capability_document_saves_only_a_changed_text_and_says_when_it_cannot_be_read() {
+fn the_capability_document_saves_only_a_changed_text_and_says_what_is_wrong_with_the_stored_one() {
     use CapabilityDocumentStatus as Status;
     let mut props = props(SettingsSectionTab::Permissions);
     let save = |props: &ViewProps| intent_action(props, UiIntent::Command("settings.capability.apply"));
@@ -873,12 +883,18 @@ fn the_capability_document_saves_only_a_changed_text_and_says_when_it_cannot_be_
         assert_eq!(props.editable(SettingsTextField::Capability), editable, "{status:?}");
         assert_eq!(save(&props), saves.then(|| FeatureAction::SaveCapability(typed.clone())), "{status:?}");
         let tree = view(&props);
-        let unavailable = tree.find("settings/capability-unavailable").is_some();
-        assert_eq!(unavailable, status == Status::Unavailable, "{status:?}");
+        assert!(tree.find("settings/capability-problem").is_none(), "{status:?}");
         assert!(
             matches!(tree.find("settings/capability-save"), Some(Node::Button { enabled, .. }) if *enabled == saves)
         );
     }
+    let file = String::from("/data/capability");
+    let problem = CapabilityProblemView { reason: Message::SettingsCapabilityNoText, file: file.clone() };
+    props.capability.as_mut().unwrap().problem = Some(problem);
+    let tree = view(&props);
+    let reason = tree.find("settings/capability-problem");
+    assert!(matches!(reason, Some(Node::Alert { message: "settings.capability.no-text", .. })), "{reason:?}");
+    assert!(matches!(tree.find("settings/capability-file"), Some(Node::Text { text, .. }) if *text == file));
     assert!(!format!("{props:?}").contains("我的服务"), "a printed page shows none of the document");
     // A page without an editor offers none.
     props.capability = None;
@@ -894,6 +910,10 @@ fn nothing_in_any_section_leaves_the_side_of_the_window_at_any_font_size() {
             id: String::from("mem_a"),
             text: String::from("提交前先跑测试，再核对每一项改动，最后写清楚为什么要改"),
         }];
+        props.capability.as_mut().unwrap().problem = Some(CapabilityProblemView {
+            reason: Message::SettingsCapabilityBroken,
+            file: format!("/Users/someone{}/capability", "/a folder with a long name".repeat(9)),
+        });
         for locale in [Locale::ZhCn, Locale::EnUs] {
             for font_size in [8, 14, 72] {
                 let rt = runtime_at(view(&props), locale, font_size);
@@ -963,11 +983,16 @@ fn what_was_allowed_for_good_is_listed_in_the_users_words_and_each_can_be_taken_
     };
     assert_eq!(entries, &["cargo test", "/Users/a/图", "git", "edit", "webfetch · https://a.test/*"]);
     assert_eq!(buttons.len(), 1);
+    let hint = |props: &ViewProps| view(props).find(FOLDER_RULE_HINT).cloned();
+    let from_when = Node::Notice { key: FOLDER_RULE_HINT, message: Message::SettingsFolderRuleHint.key() };
+    assert_eq!(hint(&props), Some(from_when), "a folder is not closed to the turn that runs");
     let revoke = |props: &ViewProps, index| intent_action(props, UiIntent::Choose { listbox: SAVED_RULES, index });
     for (index, saved) in props.saved_rules.iter().enumerate() {
         assert_eq!(revoke(&props, index), Some(FeatureAction::RevokeRule(saved.clone())));
     }
     assert_eq!(revoke(&props, props.saved_rules.len()), None);
+    props.saved_rules.retain(|rule| rule.action != "external_directory");
+    assert_eq!(hint(&props), None, "anything else counts from the next call on");
     props.saved_rules.clear();
     assert!(view(&props).find(SAVED_RULES).is_none());
 }

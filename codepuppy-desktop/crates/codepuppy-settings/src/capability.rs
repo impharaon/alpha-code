@@ -19,8 +19,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError};
 
-use codepuppy_contracts::primitives::{MutationFailure, RevisionToken};
-use codepuppy_contracts::settings::SettingsWriteError;
+use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, RevisionToken};
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 use serde_json::Value;
 
@@ -131,7 +130,7 @@ impl CapabilityEdit {
 }
 
 /// The capability members of the stored document and the revision of its exact bytes.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CapabilityConfigView {
     pub revision: RevisionToken,
     /// `false` when no document is stored yet; an edit then creates it.
@@ -151,6 +150,8 @@ pub struct CapabilityEditSuccess {
 pub struct CapabilityDocument {
     pub revision: RevisionToken,
     pub text: String,
+    /// Whether it is one capability document. What the user broke by hand has no effect until it is mended.
+    pub is_usable: bool,
 }
 
 impl std::fmt::Debug for CapabilityDocument {
@@ -159,12 +160,13 @@ impl std::fmt::Debug for CapabilityDocument {
         f.debug_struct("CapabilityDocument")
             .field("revision", &self.revision)
             .field("bytes", &self.text.len())
+            .field("is_usable", &self.is_usable)
             .finish_non_exhaustive()
     }
 }
 
 /// Why an edit or read was refused. No variant carries document contents.
-#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum CapabilityEditError {
     #[error("the value for `{}` does not have the required shape", key.member())]
     InvalidValue { key: CapabilityKey },
@@ -172,34 +174,22 @@ pub enum CapabilityEditError {
     InvalidText,
     #[error("`{}` may only lose entries, never gain one", key.member())]
     PluginAdditionRefused { key: CapabilityKey },
-    #[error("the capability document could not be read")]
-    ReadFailed,
+    #[error("the capability document could not be read: {0}")]
+    ReadFailed(StorageFailure),
+    #[error("the capability document is not text")]
+    NotText { revision: RevisionToken },
     #[error("the capability document is not valid JSONC")]
     Malformed { revision: RevisionToken },
     #[error("the capability document's root is not an object")]
     NotAnObject { revision: RevisionToken },
     #[error("the capability document names `{}` more than once", key.member())]
     AmbiguousKey { key: CapabilityKey, revision: RevisionToken },
+    /// `current` is `None` when what is stored now has no members to show.
     #[error("the capability document changed since it was read")]
-    RevisionConflict { current: Box<CapabilityConfigView> },
+    RevisionConflict { current: Option<Box<CapabilityConfigView>> },
+    /// `failure` is `None` when the disk said nothing and holds something else.
     #[error("the capability document could not be written")]
-    WriteFailed { persisted: Option<RevisionToken> },
-}
-
-impl CapabilityEditError {
-    /// The closed settings code this refusal maps to.
-    pub const fn code(&self) -> SettingsWriteError {
-        match self {
-            Self::InvalidValue { .. } | Self::InvalidText | Self::PluginAdditionRefused { .. } => {
-                SettingsWriteError::InvalidInput
-            }
-            Self::ReadFailed | Self::Malformed { .. } | Self::NotAnObject { .. } | Self::AmbiguousKey { .. } => {
-                SettingsWriteError::ReadFailed
-            }
-            Self::RevisionConflict { .. } => SettingsWriteError::RevisionConflict,
-            Self::WriteFailed { .. } => SettingsWriteError::WriteFailed,
-        }
-    }
+    WriteFailed { persisted: Option<RevisionToken>, failure: Option<MutationFailure<StorageFailure>> },
 }
 
 /// Storage the coordinator needs: a side-effect-free read and an atomic durable commit.
@@ -222,7 +212,7 @@ fn load_raw(raw: RawReadOutcome) -> Result<Loaded, CapabilityEditError> {
         RawReadOutcome::Bytes(bytes) => {
             let revision = revision_of(bytes);
             let text = String::from_utf8(bytes.clone())
-                .map_err(|_| CapabilityEditError::Malformed { revision: revision.clone() })?;
+                .map_err(|_| CapabilityEditError::NotText { revision: revision.clone() })?;
             Ok(Loaded { raw, text, revision })
         }
     }
@@ -244,6 +234,11 @@ fn view_of(loaded: &Loaded) -> Result<CapabilityConfigView, CapabilityEditError>
     })
 }
 
+fn shown(loaded: Loaded) -> CapabilityDocument {
+    let is_usable = view_of(&loaded).is_ok();
+    CapabilityDocument { revision: loaded.revision, text: loaded.text, is_usable }
+}
+
 /// Serial coordinator of the user capability document.
 pub struct CapabilityEditService<P> {
     ports: P,
@@ -261,8 +256,13 @@ impl<P: CapabilityConfigPorts> CapabilityEditService<P> {
         Self { ports, queue: Mutex::new(()) }
     }
 
+    /// The storage the document is in.
+    pub const fn ports(&self) -> &P {
+        &self.ports
+    }
+
     fn load(&self) -> Result<Loaded, CapabilityEditError> {
-        self.ports.read_config().map_err(|_| CapabilityEditError::ReadFailed).and_then(load_raw)
+        self.ports.read_config().map_err(CapabilityEditError::ReadFailed).and_then(load_raw)
     }
 
     /// The current capability members. Never writes, renames or repairs.
@@ -290,7 +290,7 @@ impl<P: CapabilityConfigPorts> CapabilityEditService<P> {
         let loaded = self.load()?;
         let current = view_of(&loaded)?;
         if loaded.revision != *expected {
-            return Err(CapabilityEditError::RevisionConflict { current: Box::new(current) });
+            return Err(CapabilityEditError::RevisionConflict { current: Some(Box::new(current)) });
         }
         let mut text = loaded.text.clone();
         for edit in edits {
@@ -317,10 +317,19 @@ impl<P: CapabilityConfigPorts> CapabilityEditService<P> {
     /// Writes `text` and reads it back; anything but exactly those bytes on disk is a failure.
     fn commit(&self, text: String) -> Result<Loaded, CapabilityEditError> {
         let bytes = text.into_bytes();
-        let committed = self.ports.commit_config(&bytes);
-        let persisted = self.load().map_err(|_| CapabilityEditError::WriteFailed { persisted: None })?;
-        if committed.is_err() || persisted.raw != RawReadOutcome::Bytes(bytes) {
-            return Err(CapabilityEditError::WriteFailed { persisted: Some(persisted.revision) });
+        let refused = self.ports.commit_config(&bytes).err();
+        let Ok(persisted) = self.load() else {
+            // It was written, and nobody can look whether it is there.
+            let unseen = || MutationFailure::Ambiguous {
+                correlation_id: String::from("config"),
+                cause: AmbiguousCause::DurabilityUnconfirmed,
+            };
+            let failure = Some(refused.unwrap_or_else(unseen));
+            return Err(CapabilityEditError::WriteFailed { persisted: None, failure });
+        };
+        if refused.is_some() || persisted.raw != RawReadOutcome::Bytes(bytes) {
+            let persisted = Some(persisted.revision);
+            return Err(CapabilityEditError::WriteFailed { persisted, failure: refused });
         }
         Ok(persisted)
     }
@@ -329,7 +338,7 @@ impl<P: CapabilityConfigPorts> CapabilityEditService<P> {
     /// only bytes that are no text at all are refused. Never writes, renames or repairs.
     pub fn read_document(&self) -> Result<CapabilityDocument, CapabilityEditError> {
         let _queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-        self.load().map(|Loaded { text, revision, .. }| CapabilityDocument { revision, text })
+        self.load().map(shown)
     }
 
     /// Replaces the whole document with `text`, byte for byte, against `expected`. The text must be
@@ -341,11 +350,11 @@ impl<P: CapabilityConfigPorts> CapabilityEditService<P> {
         let loaded = self.load()?;
         let stored = view_of(&loaded);
         if loaded.revision != *expected {
-            // Broken by hand since it was read: there is no view to show, and nothing is written.
-            return Err(CapabilityEditError::RevisionConflict { current: Box::new(stored?) });
+            // Broken by hand since it was read, there is no view to show.
+            return Err(CapabilityEditError::RevisionConflict { current: stored.ok().map(Box::new) });
         }
         if text == loaded.text {
-            return Ok(CapabilityDocument { revision: loaded.revision, text: loaded.text });
+            return Ok(shown(loaded));
         }
         let stored = stored.map(|view| view.values).unwrap_or_default();
         let next = view_of(&Loaded { raw: loaded.raw, text: text.to_owned(), revision: loaded.revision })
@@ -362,14 +371,13 @@ impl<P: CapabilityConfigPorts> CapabilityEditService<P> {
         if let Some(key) = added_plugin(&stored, &next) {
             return Err(CapabilityEditError::PluginAdditionRefused { key });
         }
-        self.commit(text.to_owned()).map(|Loaded { text, revision, .. }| CapabilityDocument { revision, text })
+        self.commit(text.to_owned()).map(shown)
     }
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use codepuppy_contracts::primitives::AmbiguousCause;
     use serde_json::json;
 
     use super::*;
@@ -460,7 +468,8 @@ mod tests {
         let edited = USER_DOC.replace("\"manual\"", "\"auto\"");
         *service.ports.file.lock().unwrap() = Some(edited.clone().into_bytes());
         let edit = [CapabilityEdit::Remove { key: CapabilityKey::Mcp }];
-        let CapabilityEditError::RevisionConflict { current } = service.apply(&seen.revision, &edit).unwrap_err()
+        let CapabilityEditError::RevisionConflict { current: Some(current) } =
+            service.apply(&seen.revision, &edit).unwrap_err()
         else {
             panic!("expected a revision conflict")
         };
@@ -487,12 +496,15 @@ mod tests {
             assert_eq!(service.apply(&revision, &edit).unwrap_err(), expected);
             assert_eq!(service.ports.text().as_deref(), Some(text));
             assert_eq!(service.ports.commits(), 0);
-            assert_eq!(expected.code(), SettingsWriteError::ReadFailed);
+            // The page shows it all the same, and says that it is broken.
+            let shown = service.read_document().unwrap();
+            assert_eq!((shown.text.as_str(), shown.is_usable), (text, false));
         }
         let not_utf8 = Memory::default();
         *not_utf8.file.lock().unwrap() = Some(vec![0xff, 0xfe]);
         let service = CapabilityEditService::new(not_utf8);
-        assert!(matches!(service.read(), Err(CapabilityEditError::Malformed { .. })));
+        assert!(matches!(service.read(), Err(CapabilityEditError::NotText { .. })));
+        assert!(matches!(service.read_document(), Err(CapabilityEditError::NotText { .. })));
     }
 
     #[test]
@@ -512,9 +524,8 @@ mod tests {
         for (key, value) in cases {
             let error = service.apply(&revision, &[CapabilityEdit::Set { key, value }]).unwrap_err();
             assert_eq!(error, CapabilityEditError::InvalidValue { key });
-            assert_eq!(error.code(), SettingsWriteError::InvalidInput);
         }
-        assert_eq!(service.read(), Err(CapabilityEditError::ReadFailed));
+        assert_eq!(service.read(), Err(CapabilityEditError::ReadFailed(StorageFailure::PermissionDenied)));
     }
 
     #[test]
@@ -535,7 +546,8 @@ mod tests {
             let service = CapabilityEditService::new(Memory::with(document));
             let revision = service.read().unwrap().revision;
             let Err(error) = service.apply(&revision, &[set(value.clone())]) else { panic!("{value} was added") };
-            assert_eq!(error.code(), SettingsWriteError::InvalidInput, "{value}");
+            let refused = CapabilityEditError::PluginAdditionRefused { key: CapabilityKey::Plugin };
+            assert_eq!(error, refused, "{value}");
             assert_eq!(service.ports.text().as_deref(), Some(document), "{value}");
             assert_eq!(service.ports.commits(), 0, "{value}");
         }
@@ -725,7 +737,7 @@ mod tests {
             let service = CapabilityEditService::new(Memory::with(sealed));
             let shown = service.read_document().unwrap();
             let refused = service.replace(&shown.revision, typed).unwrap_err();
-            assert_eq!((refused.code(), refused), (SettingsWriteError::InvalidInput, expected), "{typed}");
+            assert_eq!(refused, expected, "{typed}");
             assert_eq!((service.ports.text().as_deref(), service.ports.commits()), (Some(sealed), 0), "{typed}");
         }
     }
@@ -738,8 +750,14 @@ mod tests {
         let typed = r#"{ "mcp": { "docs": {} }, "permission": "ask" }"#;
         let saved = service.replace(&shown.revision, typed).unwrap();
         let stale = service.replace(&shown.revision, "{}").unwrap_err();
-        let CapabilityEditError::RevisionConflict { current } = stale else { panic!("{stale:?}") };
-        assert_eq!((current.revision, service.ports.text().as_deref()), (saved.revision, Some(typed)));
+        let CapabilityEditError::RevisionConflict { current: Some(current) } = stale else { panic!("{stale:?}") };
+        assert_eq!((current.revision, service.ports.text().as_deref()), (saved.revision.clone(), Some(typed)));
+
+        // Broken since it was read, it is as much a change nobody here saw, and is not written over.
+        *service.ports.file.lock().unwrap() = Some(b"{ broken".to_vec());
+        let stale = service.replace(&saved.revision, "{}");
+        assert_eq!(stale, Err(CapabilityEditError::RevisionConflict { current: None }));
+        assert_eq!(service.ports.text().as_deref(), Some("{ broken"));
     }
 
     #[test]
@@ -765,8 +783,10 @@ mod tests {
             let revision = service.read().unwrap().revision;
             let edit = [CapabilityEdit::Set { key: CapabilityKey::Instructions, value: json!(["a"]) }];
             let error = service.apply(&revision, &edit).unwrap_err();
-            assert!(matches!(error, CapabilityEditError::WriteFailed { persisted: Some(_) }), "{fault}: {error:?}");
-            assert_eq!(error.code(), SettingsWriteError::WriteFailed);
+            let CapabilityEditError::WriteFailed { persisted: Some(_), failure: Some(failure) } = error else {
+                panic!("{fault}: {error:?}")
+            };
+            assert_eq!(failure.is_ambiguous(), fault == "ambiguous", "what the disk said is kept: {failure:?}");
         }
     }
 }

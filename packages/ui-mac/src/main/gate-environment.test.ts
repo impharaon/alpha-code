@@ -105,3 +105,28 @@ test("happy-dom MutationObserver 在强制 GC 之后仍然回报,disconnect 之�
     await GlobalRegistrator.unregister()
   }
 })
+
+// ── 失败信息里的 happy-dom 节点(scripts/test-preload.ts ⑥)───────────────────────────
+// 没有那一段,bun 把节点连着的整张页面与 window 写进失败信息:会话页上一条要写 4 秒,等一个节点消失的用例就在这 4 秒里到时。
+test("happy-dom 节点在失败信息里只占一行", async () => {
+  const { GlobalRegistrator } = await import("@happy-dom/global-registrator")
+  GlobalRegistrator.register()
+  try {
+    document.body.innerHTML = `<ul><li data-row="queued" class="row">第一条</li></ul>`
+    const messageOf = (assertion: () => void) => {
+      try {
+        assertion()
+      } catch (error) {
+        return (error as Error).message
+      }
+      throw new Error("the assertion held")
+    }
+    const row = messageOf(() => expect(document.querySelector("li")).toBeNull())
+    expect(row).toContain(`<li data-row="queued" class="row"> 第一条`)
+    expect(row.length).toBeLessThan(500)
+    expect(messageOf(() => expect(document.querySelectorAll("li")).toHaveLength(0)).length).toBeLessThan(500)
+    expect(messageOf(() => expect(document.activeElement).not.toBe(document.body)).length).toBeLessThan(500)
+  } finally {
+    await GlobalRegistrator.unregister()
+  }
+})

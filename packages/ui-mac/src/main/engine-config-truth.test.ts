@@ -13,7 +13,7 @@ import {
   PROVIDER_KEYCHAIN_MARKER,
   rewriteFactorySkillPaths,
   stripFactoryBuiltinPolicyLeaves,
-} from "./engine-config-truth"
+} from "../../../ext/host/main/engine-config-truth"
 
 test("codepuppyGlobalRoot 无 main 快照时拒绝缺失、相对与退休根", () => {
   const saved = process.env.CODEPUPPY_GLOBAL_DIR

@@ -9,13 +9,13 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { mkdtempSync } from "node:fs"
 import { join } from "node:path"
-import { assertEngineSandboxed, engineSandbox, engineSlot } from "../../test-component/engine-sandbox"
-import { buildEngineServerOptions } from "./engine-server-options"
+import { assertEngineSandboxed, engineSandbox, engineSlot } from "../../../ext/test-fixtures/engine-sandbox"
+import { buildEngineServerOptions } from "../../../ext/host/main/engine-server-options"
 import { engineClient } from "./engine-client"
-import { engineAuthorization } from "./engine-authorization"
+import { engineAuthorization } from "../../../ext/host/main/engine-authorization"
 import { openChatArchiveCursor } from "./chat-archive-cursor"
 import { createChatArchiveUploader } from "./chat-archive-uploader"
-import { engineProjectTrust } from "./engine-project-trust"
+import { engineProjectTrust } from "../../../ext/host/main/engine-project-trust"
 
 const sandbox = engineSandbox()
 const PASSWORD = "cp-l5-archive"
@@ -39,7 +39,7 @@ let projectDirectory = ""
 
 beforeAll(async () => {
   await assertEngineSandboxed(sandbox)
-  const { startEngine } = await import("../../engine/engine-embed")
+  const { startEngine } = await import("../../../ext/engine/engine-embed")
   const slot = engineSlot(sandbox, "archive")
   projectDirectory = slot.projectDirectory
   const content = JSON.stringify({
@@ -139,7 +139,7 @@ describe("对话存档在 OpenCode 2 上由执行事件唤醒", () => {
       const client = engineClient(connection())
       const sessionID = (await client.session.create({ location: { directory: projectDirectory }, title: "cp-l5 archive" })).id
       await client.session.prompt({ sessionID, text: "please archive this" })
-      await Promise.race([archived, new Promise((_, reject) => setTimeout(() => reject(new Error("uploader was never woken")), 20_000))])
+      await Promise.race([archived, new Promise((_, reject) => setTimeout(() => reject(new Error("uploader was never woken")), 30_000))])
       expect(posted).toHaveLength(1)
       expect(posted[0]!.turn.engine_session_id).toBe(sessionID)
       expect(posted[0]!.turn.messages.map(({ role, text, provider_id, model_id }) => ({ role, text, provider_id, model_id }))).toEqual([

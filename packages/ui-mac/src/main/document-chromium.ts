@@ -11,7 +11,7 @@ import {
   type RenderPage,
   type DocumentArtifactRecord,
 } from "../../../util/src/codepuppy-document"
-import { resolveWorkspaceFile, resolveDocumentArtifact, documentPngInfo } from "../shared/workspace-file"
+import { resolveWorkspaceFile, resolveDocumentArtifact, documentPngInfo } from "../../../ext/host/shared/workspace-file"
 import { hardenPreviewSession, hardenPreviewContents } from "./preview-isolation"
 import { HTML_PREVIEW_SCHEME } from "../shared/html-preview"
 

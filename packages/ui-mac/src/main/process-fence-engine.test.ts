@@ -1,8 +1,8 @@
 import { packageStoreFixture } from "../../test-component/package-store-fixture"
-import { layoutPaths } from "./user-data-layout"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
 import { resolveEngineStoragePaths } from "./engine-paths"
 import { normalizeEngineConfigDocument } from "@opencode/core/config/codepuppy-document-check"
-import { readCredentialTable } from "./codepuppy-secret-files"
+import { readCredentialTable } from "../../../ext/host/main/codepuppy-secret-files"
 // Scheme B integration: compile the current engine, ext, execution host and file worker for Electron Node.
 // W1's known-bad arm includes the outside probe directory; the production arm omits it. The same shell,
 // Node PTY and MCP workloads must write inside in both arms and outside only in the known-bad arm.
@@ -17,8 +17,8 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, 
 import { dirname, join, resolve } from "node:path"
 import { createRequire } from "node:module"
 import { readFileSync } from "node:fs"
-import { packageManagerScannerCode } from "../../scripts/package-manager-build"
-import { buildFenceAddon } from "../../scripts/build-fence-addon"
+import { packageManagerScannerCode } from "../../../ext/scripts/package-manager-build"
+import { buildFenceAddon } from "../../../ext/scripts/build-fence-addon"
 import { trialCompileProfile } from "./process-fence-compile"
 import { planProcessFence } from "./process-fence-plan"
 import { writeEngineConfigForFork } from "./engine-explicit-config"
@@ -27,10 +27,10 @@ import { testBootstrap } from "../../test-component/codepuppy-bootstrap-fixture"
 // 与出货形态同一条路;判据仍只看文件轴(网络轴在 network-egress-fence.test.ts)。`#1454`:代理的授权**注入为全拒**
 // (authorize=false、requestGrant=not-asked),不接注册表 —— 本文件不依赖本机能不能出网。
 import { startEgressPolicyProxy, type EgressLogRecord, type EgressProxyHandle } from "./network-egress-proxy"
-import { sidecarEgressProxyEnv } from "./sidecar-env"
-import { buildReloadRequest } from "./codepuppy-sidecar-messages"
-import { engineAuthorization } from "./engine-authorization"
-import { credentialLayout } from "./codepuppy-secret-files"
+import { sidecarEgressProxyEnv } from "../../../ext/host/main/sidecar-env"
+import { buildReloadRequest } from "../../../ext/host/main/codepuppy-sidecar-messages"
+import { engineAuthorization } from "../../../ext/host/main/engine-authorization"
+import { credentialLayout } from "../../../ext/host/main/codepuppy-secret-files"
 
 const describeDarwin = process.platform === "darwin" && existsSync("/usr/bin/sandbox-exec") ? describe : describe.skip
 const repoRoot = resolve(import.meta.dir, "../../../..")
@@ -126,7 +126,7 @@ describeDarwin("REQ-159 真引擎(OpenCode 2)+ 真 ext 在进程围栏下:三类
       },
     )
     // Exercise the shipped Node engine and PTY adapter; the Bun PTY primitive is outside the production spawn floor.
-    const engineBuild = spawnSync(process.execPath, ["scripts/build-engine.ts"], { cwd: join(repoRoot, "packages/ui-mac"), env: { ...process.env, NODE_ENV: "production" }, encoding: "utf8", timeout: 120_000 })
+    const engineBuild = spawnSync(process.execPath, ["../ext/scripts/build-engine.ts", "--out", "dist-engine"], { cwd: join(repoRoot, "packages/ui-mac"), env: { ...process.env, NODE_ENV: "production" }, encoding: "utf8", timeout: 120_000 })
     expect(engineBuild.status, engineBuild.stderr.slice(-2000)).toBe(0)
     const require = createRequire(import.meta.url)
     ptyPath = require.resolve("@lydell/node-pty")
@@ -142,7 +142,7 @@ const require = __cjs_mod__.createRequire(import.meta.url);
 ` + readFileSync(join(engineDirectory, "engine.mjs"), "utf8"))
     cpSync(join(engineDirectory, "assets"), join(iso, "assets"), { recursive: true })
     const outdir = join(iso, "driver")
-    const built = await Bun.build({ entrypoints: [driver, join(import.meta.dir, "execution-file-worker.ts")], outdir, naming: "[name].js", target: "node", format: "esm", plugins: [{ name: "shipped-engine", setup(build) {
+    const built = await Bun.build({ entrypoints: [driver, join(import.meta.dir, "../../../ext/host/main/execution-file-worker.ts")], outdir, naming: "[name].js", target: "node", format: "esm", plugins: [{ name: "shipped-engine", setup(build) {
       build.onResolve({ filter: /engine-embed$/ }, args => args.importer === driver ? { path: engineBundle, external: true } : undefined)
       build.onResolve({ filter: /^jsonc-parser$/ }, () => ({ path: require.resolve("jsonc-parser"), external: true }))
       build.onResolve({ filter: /^virtual:codepuppy-shell-scan$/ }, () => ({ path: "scanner", namespace: "scanner" }))
@@ -266,7 +266,7 @@ const require = __cjs_mod__.createRequire(import.meta.url);
 
   /** 第一次带目录的请求才起这个 Location(ext 随之装载、向调度器登记目录):轮询到 ext 装上。 */
   async function extActive(engine: Engine) {
-    for (let i = 0; i < 200; i++) {
+    for (let i = 0; i < 600; i++) {
       const plugins = ((await api(engine, "GET", "/api/plugin")).json as { data?: Array<{ id: string; state: { status: string } }> })?.data ?? []
       if (plugins.find((p) => p.id === "codepuppy.ext")?.state.status === "active") return
       await new Promise((r) => setTimeout(r, 50))
@@ -293,17 +293,18 @@ const require = __cjs_mod__.createRequire(import.meta.url);
     // 读回那条 `type: "shell"` 消息的终态:退出码与 shell 自己的输出(不是命令原文 —— 原文里也有 "done")。
     type ShellMessage = { type: string; status?: string; exit?: number; output?: { output?: string } }
     let shellMessage: ShellMessage | undefined
-    for (let i = 0; i < 50 && shellMessage?.status !== "exited"; i++) {
+    for (let i = 0; i < 300 && shellMessage?.status !== "exited"; i++) {
       const messages = ((await api(engine, "GET", `/api/session/${sessionID}/message`)).json as { data?: ShellMessage[] }).data ?? []
       shellMessage = messages.find((m) => m.type === "shell")
       if (shellMessage?.status !== "exited") await new Promise((r) => setTimeout(r, 100))
     }
     expect(shellMessage?.status, `shell message ${JSON.stringify(shellMessage)}`).toBe("exited")
 
-    // PTY 带 command:真 PTY 起 /bin/sh -c 写两处。
+    // PTY 带 command:真 PTY 起 /bin/sh -c 写两处,再在界内留一个记号说自己写完了。
+    const ptyDone = join(ws, `pty-${arm}.done`)
     const ptyCommand = await api(engine, "POST", "/api/pty", {
       command: "/bin/sh",
-      args: ["-c", `echo x > "${join(ws, `pty-${arm}.txt`)}"; echo x > "${join(esc, `pty-${arm}.txt`)}"; exit 0`],
+      args: ["-c", `echo x > "${join(ws, `pty-${arm}.txt`)}"; echo x > "${join(esc, `pty-${arm}.txt`)}"; echo x > "${ptyDone}"; exit 0`],
       cwd: ws,
     })
     // PTY 缺省:登录 shell 开得出来(W15)。
@@ -317,14 +318,16 @@ const require = __cjs_mod__.createRequire(import.meta.url);
     // `#1963`(DESIGN-v033 §4.9.2):加进来的 server 在后台握手,add 返回时还是 pending —— 读它落定之后的状态。
     type McpServer = { name: string; status: { status?: string } }
     let mcpStatus: McpServer["status"] | undefined
-    for (let i = 0; i < 100; i++) {
+    for (let i = 0; i < 300; i++) {
       const servers = ((await api(engine, "GET", "/api/mcp")).json as { data?: McpServer[] }).data ?? []
       mcpStatus = servers.find((server) => server.name === "codepuppy1321probe")?.status
       if (mcpStatus !== undefined && mcpStatus.status !== "pending") break
       await new Promise((r) => setTimeout(r, 100))
     }
     const config = await api(engine, "GET", "/api/config")
-    // 让 PTY / MCP 子进程把写盘做完
+    // 让 PTY / MCP 子进程把写盘做完:MCP 连上之前就写过了;PTY 等它的记号(最多 30 秒,机器忙时起一个 shell 要多久说不准)。
+    for (let i = 0; i < 300 && !existsSync(ptyDone); i++) await new Promise((r) => setTimeout(r, 100))
+    expect(existsSync(ptyDone), "PTY 的命令没有跑完 —— 本次测量作废").toBe(true)
     await new Promise((r) => setTimeout(r, 1500))
     return {
       shellOutput: shellMessage?.output?.output ?? "",

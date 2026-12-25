@@ -12,7 +12,7 @@ import { RECOVERY_ACTIONS, type RecoveryAction, type RecoveryIncidentWire } from
 import { getLogger } from "./logging"
 import * as DbSafety from "./db-safety"
 import type { RecoveryService } from "./recovery-service"
-import { layoutPaths } from "./user-data-layout"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
 
 // spawn + 固定绝对路径 + 参数数组(无 shell)—— 无注入面;SQL 内路径由 db-safety.sqlQuote 转义
 const exec: DbSafety.Exec = (args) =>

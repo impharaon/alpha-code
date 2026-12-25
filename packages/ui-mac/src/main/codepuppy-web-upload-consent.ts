@@ -1,5 +1,5 @@
 import { CONTROL_ENVELOPE_MAX_BYTES } from "@codepuppy/contracts-consumer"
-import { CODEPUPPY_PATHS } from "../shared/codepuppy-config"
+import { CODEPUPPY_PATHS } from "../../../ext/host/shared/codepuppy-config"
 import { resolveEndpoints } from "./codepuppy-endpoints"
 import { UploadAdmissionError } from "./codepuppy-upload-manifest"
 

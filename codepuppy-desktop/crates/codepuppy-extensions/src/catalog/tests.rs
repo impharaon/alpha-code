@@ -1,4 +1,4 @@
-//! The payload alpha-web published and signed (`packages/ui-mac/resources/catalog-v2/snapshot.json`)
+//! The payload alpha-web published and signed (`tests/samples/catalog-v2/snapshot.json`)
 //! and its controlled variants.
 
 use serde_json::json;
@@ -8,7 +8,7 @@ use crate::definition::{ConnectorEndpoint, PackageText};
 use crate::package_validator::AdmissionDiagnosticCode;
 
 fn published() -> Value {
-    let bundle = include_str!("../../../../../packages/ui-mac/resources/catalog-v2/snapshot.json");
+    let bundle = include_str!("../../../../tests/samples/catalog-v2/snapshot.json");
     let bundle: Value = serde_json::from_str(bundle).unwrap();
     serde_json::from_str(bundle["channels"]["stable"]["payload"]["body"].as_str().unwrap()).unwrap()
 }

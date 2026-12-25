@@ -13,14 +13,14 @@ import { createDocumentRuntime, extractDocumentRuntime } from "./document-runtim
 const roots: string[] = []
 const runtimes: ReturnType<typeof createDocumentRuntime>[] = []
 afterEach(async () => { for (const runtime of runtimes.splice(0)) await runtime.dispose(); for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }) })
-const pdf = readFileSync(join(import.meta.dir, "fixtures/document-runtime/control.pdf"))
+const pdf = readFileSync(join(import.meta.dir, "../../../ext/test-fixtures/document-runtime/control.pdf"))
 const digest = createHash("sha256").update(pdf).digest("hex")
 // This is our own manifest contract, not a mocked download or a published release claim.
 const pin = { id: "libreoffice/darwin-arm64/test-version", family: "libreoffice", target: "darwin-arm64", version: "test-version", originUrl: "https://github.com/test/test/releases/download/test-version/fixture.dmg", provenanceUrl: "https://example.org/fixture", sha256: "a".repeat(64), bytes: 1 } as const
 function fixture() {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "document-runtime-"))); roots.push(root)
   const assets = join(root, "assets")
-  cpSync(join(import.meta.dir, "fixtures/document-assets"), assets, { recursive: true })
+  cpSync(join(import.meta.dir, "../../../ext/test-fixtures/document-assets"), assets, { recursive: true })
   const location = { directory: root as Location.Ref["directory"] }
   const counts = { acquire: 0, extract: 0, verify: 0 }
   const input = {
@@ -32,7 +32,7 @@ function fixture() {
   const completed = async (task: DocumentRuntimeVerifyTask): Promise<DocumentRuntimeVerifyReceipt> => {
     counts.verify++
     const pdfPath = join(task.jobRoot, "control.pdf")
-    copyFileSync(join(import.meta.dir, "fixtures/document-runtime/control.pdf"), pdfPath)
+    copyFileSync(join(import.meta.dir, "../../../ext/test-fixtures/document-runtime/control.pdf"), pdfPath)
     return { ...task, status: "completed", version: pin.version, pdfPath, pdfSha256: digest, pageCount: 1 }
   }
   return { input, location, counts, completed }
@@ -263,7 +263,11 @@ test.skipIf(process.platform !== "darwin")("mac extraction copies the mounted bu
   const bundle = join(root, "volume", "LibreOffice.app", "Contents", "MacOS")
   mkdirSync(bundle, { recursive: true }); writeFileSync(join(bundle, "soffice"), "fixture executable")
   const archive = join(root, "fixture.dmg")
-  expect(spawnSync("/usr/bin/hdiutil", ["create", "-quiet", "-srcfolder", join(root, "volume"), "-volname", "LibreOffice", "-format", "UDRW", archive]).status).toBe(0)
+  // 造映像是准备,不是被测的事:系统同时在挂别的映像时会报「资源忙」,再造一次即可;三次都不成就把系统的话写出来。
+  const create = () => spawnSync("/usr/bin/hdiutil", ["create", "-ov", "-srcfolder", join(root, "volume"), "-volname", "LibreOffice", "-format", "UDRW", archive], { encoding: "utf8" })
+  let made = create()
+  for (let again = 0; again < 2 && made.status !== 0; again++) made = create()
+  expect({ status: made.status, said: made.status === 0 ? "" : made.stderr }).toEqual({ status: 0, said: "" })
   const destination = join(root, "candidate"); mkdirSync(destination)
   await extractDocumentRuntime({ archive, destination, platform: "darwin-arm64", python: process.execPath, resources: root, signal: new AbortController().signal })
   expect(readFileSync(join(destination, "LibreOffice/Contents/MacOS/soffice"), "utf8")).toBe("fixture executable")

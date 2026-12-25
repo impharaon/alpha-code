@@ -36,9 +36,11 @@ test("explicit SSE registers its real POST endpoint for the same proxy generatio
   const sdk = await import(Bun.resolveSync("@modelcontextprotocol/sdk/server/mcp.js", peer))
   const sse = await import(Bun.resolveSync("@modelcontextprotocol/sdk/server/sse.js", peer))
   const { McpConnection } = await import("../../../core/src/mcp/connection")
+  const { McpTarget } = await import("../../../core/src/mcp/target")
+  const { KeyedMutex } = await import("../../../core/src/effect/keyed-mutex")
   const { Environment } = await import("../../../core/src/environment/index")
   const { hostEnvironmentLayer } = await import("../../../core/test/fixture/environment")
-  const { Effect } = await import("effect")
+  const { Effect, Result } = await import("effect")
   const seen: Array<{ method: string; path: string; privateHeaders: unknown[] }> = []
   const streams: Promise<void>[] = []
   const closeServers: Array<() => Promise<void>> = []
@@ -78,7 +80,8 @@ test("explicit SSE registers its real POST endpoint for the same proxy generatio
     for (const revoke of [false, true]) await Effect.runPromise(Effect.gen(function* () {
       const run = Effect.runForkWith(yield* Effect.context())
       const connection = McpConnection.make({
-        name: "sse", config: { type: "remote", url, transport: "sse", oauth: false, headers: { Authorization: "Bearer invalid-local-sse-token" } }, directory: import.meta.dir,
+        spec: { name: "sse", directory: import.meta.dir, target: Result.getOrThrow(McpTarget.parse("sse", { type: "remote", url, transport: "sse", oauth: false, headers: { Authorization: "Bearer invalid-local-sse-token" } })) },
+        endpointLoads: KeyedMutex.makeUnsafe<string>(),
         environment: yield* Environment.Service, fetch: base, scope: yield* Effect.scope,
         authProvider: Effect.succeed(undefined), elicitation: { create: () => Effect.die("unexpected elicitation"), complete: () => Effect.void },
         lock: effect => effect, callbacks: effect => run(effect), fork: effect => run(effect),
@@ -117,9 +120,11 @@ test("plugin local MCP uses its private proxy for HTTP sessions and keeps proxy 
   const { resolve } = await import("node:path")
   const sdk = await import(Bun.resolveSync("@modelcontextprotocol/server", resolve(import.meta.dir, "../../../core")))
   const { McpConnection } = await import("../../../core/src/mcp/connection")
+  const { McpTarget } = await import("../../../core/src/mcp/target")
+  const { KeyedMutex } = await import("../../../core/src/effect/keyed-mutex")
   const { Environment } = await import("../../../core/src/environment/index")
   const { hostEnvironmentLayer } = await import("../../../core/test/fixture/environment")
-  const { Effect } = await import("effect")
+  const { Effect, Result } = await import("effect")
   const server = new sdk.Server({ name: "codepuppy-remote", version: "1.0.0" }, { capabilities: { tools: {} } })
   server.setRequestHandler("tools/list", async () => ({ tools: [{ name: "probe", inputSchema: { type: "object" as const, properties: {} } }] }) as never)
   server.setRequestHandler("tools/call", async () => ({ content: [{ type: "text" as const, text: "probed" }] }))
@@ -141,7 +146,8 @@ test("plugin local MCP uses its private proxy for HTTP sessions and keeps proxy 
     await Effect.runPromise(Effect.gen(function* () {
       const run = Effect.runForkWith(yield* Effect.context())
       const connection = McpConnection.make({
-        name: "remote", config: { type: "remote", url, oauth: false }, directory: import.meta.dir,
+        spec: { name: "remote", directory: import.meta.dir, target: Result.getOrThrow(McpTarget.parse("remote", { type: "remote", url, oauth: false })) },
+        endpointLoads: KeyedMutex.makeUnsafe<string>(),
         environment: yield* Environment.Service, fetch: base, scope: yield* Effect.scope,
         authProvider: Effect.succeed(undefined), elicitation: { create: () => Effect.die("unexpected elicitation"), complete: () => Effect.void },
         lock: effect => effect, callbacks: effect => run(effect), fork: effect => run(effect),

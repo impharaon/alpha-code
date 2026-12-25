@@ -11,11 +11,20 @@
 //! - [`commands`]: the closed [`Command`] set and its keyboard shortcuts.
 //! - [`timeline`]: the six-milestone [`StartupTimeline`].
 //! - [`widgets`]: accessible keyed Rune controls; [`render`] turns [`Node`] trees into them.
+//! - [`frame`]: the frame of a window with its named places; [`columns`]: which of them fit.
+//! - [`icons`]: the icons of the design system.
+//! - [`native_slot`]: where a window has the views the operating system draws.
+//! - [`system`]: starting at login, sleep and lock, and what else only Rune has of the system.
 #![forbid(unsafe_code)]
 
+pub mod columns;
 pub mod commands;
+pub mod frame;
 pub mod i18n;
+pub mod icons;
+pub mod native_slot;
 pub mod render;
+pub mod system;
 pub mod theme;
 pub mod timeline;
 pub mod widgets;
@@ -27,27 +36,39 @@ pub mod host {
     pub use rune::rune_a11y::{Node as A11yNode, Role as A11yRole};
     pub use rune::{App, AppSpec, Cx, El, ElementInfo, Env, Ime, Key, KeyEvent, KeyPlatform, Mods, Runtime, Tx};
     // Windows, links, later launches and menus of the operating system.
+    /// The first statement of a `main` that may run a window: the helper of an update that opened this
+    /// process hears that it runs, and with its first frame that it is up.
+    pub use rune::handoff::init as announce_start;
     pub use rune::{
         AppHandle, CloseResponse, LaunchArgs, MenuItem, MenuItemAction, MenuLocation, NativeView, StandardEditAction,
         WindowHandle, WindowSpec, open_window, run_windows, single_instance, url_schemes,
     };
+    // Draws a runtime without a window into a picture, for the tools that compare pages.
+    pub use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer, write_png};
+    // Dialogs, the share sheet and the events `system` puts into words.
+    pub use rune::{FileDialogOptions, PowerEvent, Share};
+    // What the frame of a window is put together from.
+    pub use rune::{Titlebar, col};
 }
 
+pub use columns::{Column, Columns};
 pub use commands::{
     Command, CommandRegistry, DesktopMenu, EditChord, InvalidKeybind, KeybindConflict, ShortcutReport, ShortcutRow,
     name_menus,
 };
+pub use frame::{ColumnSlot, FrameIntent, ModeButton, NoticeSlot, PageSlot, RailToggle, WindowFrame, window_frame};
 pub use i18n::{I18nCatalog, Locale, Message, format_money};
+pub use icons::IconName;
+pub use native_slot::{NativeSlot, NativeSlots};
 pub use render::{
-    RenderContext, UiIntent, action_list_key, approval_part_key, choice_text, list_item_key, option_key, render_node,
-    render_node_selecting, section_title_key,
+    RenderContext, UiIntent, WindowParts, action_list_key, approval_part_key, choice_text, list_item_key, option_key,
+    render_node, render_node_in, section_title_key,
 };
 pub use theme::risk_tone;
 pub use theme::{ColorMode, DesktopTheme, Palette, Swatch, ThemeChoice, Tone, ToneColors, Typography};
 pub use timeline::{DiagnosticLabel, StartupTimeline, TimelineEntry, TimelineError, validate_records};
 pub use widgets::{
-    BannerRole, NavTab, action_button, app_frame, choice_pill, info_banner, press_scope, status_badge, switch_control,
-    text_preview_box,
+    BannerRole, action_button, choice_pill, info_banner, press_scope, status_badge, switch_control, text_preview_box,
 };
 
 use codepuppy_contracts::entities::{A11yNodeKey, CommandId, I18nKey, IdError, RiskClassification};
@@ -109,6 +130,16 @@ pub enum ChoiceLabel {
     Text(String),
 }
 
+impl ChoiceLabel {
+    /// The message key of a translated label.
+    pub const fn message_key(&self) -> Option<&'static str> {
+        match self {
+            Self::Message(message) => Some(message),
+            Self::Text(_) => None,
+        }
+    }
+}
+
 /// One choice of a selection list.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Choice {
@@ -131,10 +162,7 @@ impl Choice {
 
     /// The message key of a translated label.
     pub const fn message_key(&self) -> Option<&'static str> {
-        match self.label {
-            ChoiceLabel::Message(message) => Some(message),
-            ChoiceLabel::Text(_) => None,
-        }
+        self.label.message_key()
     }
 }
 
@@ -263,6 +291,21 @@ pub enum Node {
         /// Whether the buttons can be pressed now.
         enabled: bool,
     },
+    /// The head of a column: its name, and buttons with an icon at its right end.
+    Head {
+        key: &'static str,
+        title: ChoiceLabel,
+        buttons: Vec<HeadButton>,
+    },
+    /// Where a sidebar leads: entries one under another (`role="list"`), under the title of the list if it
+    /// has one. It is one Tab stop, and the arrow keys move between the entries. A press arrives as
+    /// [`UiIntent::Choose`] with this node's key and the index of the entry.
+    NavList {
+        key: &'static str,
+        label_message: &'static str,
+        is_titled: bool,
+        entries: Vec<NavEntry>,
+    },
     /// Code, a diff or terminal output, in the user's font for it, line breaks as they are.
     Code {
         key: &'static str,
@@ -300,6 +343,26 @@ pub struct ActionListButton {
     pub message: &'static str,
 }
 
+/// One button of a [`Node::Head`]: an icon, read as `message`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeadButton {
+    pub key: &'static str,
+    pub icon: IconName,
+    pub message: &'static str,
+    pub command: &'static str,
+}
+
+/// One entry of a [`Node::NavList`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NavEntry {
+    /// The key of the entry. One of a list that changes has none and is keyed by its place in the list.
+    pub key: Option<&'static str>,
+    pub label: ChoiceLabel,
+    pub icon: Option<IconName>,
+    /// The window shows what the entry leads to.
+    pub is_selected: bool,
+}
+
 /// Which key of a node failed validation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InvalidKey {
@@ -323,6 +386,8 @@ impl Node {
             | Self::Row { key, .. }
             | Self::Section { key, .. }
             | Self::Tabs { key, .. }
+            | Self::Head { key, .. }
+            | Self::NavList { key, .. }
             | Self::Badge { key, .. }
             | Self::TextInput { key, .. }
             | Self::ApprovalBanner { key, .. }
@@ -338,7 +403,8 @@ impl Node {
     pub const fn role(&self) -> Role {
         match self {
             Self::Column { .. } => Role::Group,
-            Self::Heading { .. } => Role::Heading,
+            Self::Heading { .. } | Self::Head { .. } => Role::Heading,
+            Self::NavList { .. } => Role::List,
             Self::Text { .. } | Self::Code { .. } => Role::Text,
             Self::Notice { .. } => Role::Status,
             Self::Alert { .. } => Role::Alert,
@@ -392,6 +458,7 @@ impl Node {
         let check_command = |command: &'static str| {
             CommandId::new(command).map(|_| ()).map_err(|error| InvalidKey { key: command, error })
         };
+        let check_label = |label: &ChoiceLabel| label.message_key().map_or(Ok(()), check_message);
         let check_choices = |choices: &[Choice]| {
             choices.iter().try_for_each(|choice| {
                 A11yNodeKey::new(choice.key).map_err(|error| InvalidKey { key: choice.key, error })?;
@@ -424,10 +491,23 @@ impl Node {
                 check_message(label_message)?;
                 check_choices(tabs)
             }
-            Self::Badge { label, .. } => match label {
-                ChoiceLabel::Message(message) => check_message(message),
-                ChoiceLabel::Text(_) => Ok(()),
-            },
+            Self::Badge { label, .. } => check_label(label),
+            Self::Head { title, buttons, .. } => {
+                check_label(title)?;
+                buttons.iter().try_for_each(|button| {
+                    A11yNodeKey::new(button.key).map_err(|error| InvalidKey { key: button.key, error })?;
+                    check_message(button.message)?;
+                    check_command(button.command)
+                })
+            }
+            Self::NavList { label_message, entries, .. } => {
+                check_message(label_message)?;
+                entries.iter().try_for_each(|entry| {
+                    let own = entry.key.map(|key| A11yNodeKey::new(key).map_err(|error| InvalidKey { key, error }));
+                    own.transpose()?;
+                    check_label(&entry.label)
+                })
+            }
             Self::TextInput { label_message, placeholder_message, .. } => {
                 check_message(label_message)?;
                 check_message(placeholder_message)

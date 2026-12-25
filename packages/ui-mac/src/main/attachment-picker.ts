@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto"
 import { open } from "node:fs/promises"
-import { mediaKindOf } from "../shared/media-attachment"
-import { MAX_ATTACHMENT_BYTES } from "../shared/attachment-path"
+import { mediaKindOf } from "../../../ext/host/shared/media-attachment"
+import { MAX_ATTACHMENT_BYTES } from "../../../ext/host/shared/attachment-path"
 
 export function createPickedFileAuthorizations(
   read: (path: string, maxBytes: number) => Promise<ArrayBuffer> = readAttachment,

@@ -1,9 +1,9 @@
 import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, rmSync, statSync, unlinkSync } from "node:fs"
 import { basename, dirname, join } from "node:path"
 import type { DatabaseSync } from "node:sqlite"
-import type { AppEnvironment } from "./codepuppy-environment"
-import { fsyncFileSync, writeFileAtomicSync } from "./ext-atomic-fs"
-import { buildSessionRewriteSql, buildSessionRewriteCheckSql } from "./legacy-data-names"
+import type { AppEnvironment } from "../../../ext/host/main/codepuppy-environment"
+import { fsyncFileSync, writeFileAtomicSync } from "../../../ext/host/main/ext-atomic-fs"
+import { buildSessionRewriteSql, buildSessionRewriteCheckSql } from "../../../ext/host/main/legacy-data-names"
 import { canonicalMigrationTarget, migrationDirectory, migrationManifest, publishMigrationFiles, readMigrationRecord, stageMigrationTree, verifyMigrationFile, writeMigrationJson, writeMigrationRecord, type MigrationFile, type SovereigntyMigrationRecord } from "./sovereignty-migration"
 
 const quote = (name: string) => `"${name.replaceAll('"', '""')}"`

@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 // Runs the T25 matrix of the native desktop on this computer and says what it measured:
 //
-//   bun scripts/native-package/run-benchmarks.ts --bundle <…/CodePuppyNative.app> [--runs 3] [--evidence <folder>]
+//   bun scripts/native-package/run-benchmarks.ts --bundle "<…/Code Puppy.app>" [--runs 3] [--evidence <folder>]
 //
 // Every run is a process of its own (`codepuppy-desktop/tests/scenarios/candidate_runtime_benchmarks.rs`): the release build of the
 // candidate's desktop, with a window that is drawn but not shown, over the engine of the unpacked candidate. The model, the account
@@ -16,12 +16,12 @@
 //
 // A broken invariant, a failed run or a missing sample fails this script. No time does: the targets are not calibrated.
 import { cpSync, mkdirSync, rmSync, writeFileSync } from "node:fs"
-import { join, resolve } from "node:path"
+import { basename, join, resolve } from "node:path"
 import { parseArgs } from "node:util"
-import { POPULATIONS, SPANS, cell, cellName, contract, reportProblems, summary, type Measured, type Population, type Run, type Start } from "./benchmarks"
-import { buildReleaseTest } from "./build-candidate"
+import { ENGINE_SPANS, POPULATIONS, SPANS, cell, cellName, contract, ranOf, reportProblems, subjectOf, summary, type Measured, type Population, type Run, type Start } from "./benchmarks"
+import { buildReleaseTest, bundleFiles } from "./build-candidate"
 import { executable } from "./candidate"
-import { detachedEnvironment, detachedFolder, dropFromMemory, machineFacts, openCandidate, place, sourceProblems, unpack } from "./detached"
+import { detachedEnvironment, detachedFolder, dropFromMemory, machineFacts, madeFrom, openCandidate, place, sourceProblems, unpack } from "./detached"
 
 const DRIVER = "candidate_runtime_benchmarks"
 /** The other tests of the program are about its own means of looking. */
@@ -29,7 +29,7 @@ const RUN_TEST = "a_run_measures_every_duration_and_counts_every_invariant_as_ze
 /** Begins the line that holds what a run measured. */
 const MEASURED = "T25-RUN "
 const PATIENCE_MS = 180_000
-const REPORT_FILE = "t25-benchmarks.json"
+export const REPORT_FILE = "t25-benchmarks.json"
 
 const now = () => performance.timeOrigin + performance.now()
 
@@ -59,10 +59,12 @@ async function main() {
   if (!values.bundle) throw new Error("--bundle names the application to measure")
   const runs = Number(values.runs)
   if (!Number.isInteger(runs) || runs < contract.minimumRuns) throw new Error(`--runs is a whole number from ${contract.minimumRuns}`)
-  const { bundle, candidate } = openCandidate(values.bundle)
+  const opened = openCandidate(values.bundle)
+  const { candidate, runtime } = opened
   const problems = sourceProblems(candidate)
   if (problems.length > 0) throw new Error(problems.join("\n"))
-  const built = await buildReleaseTest(DRIVER, candidate.channel)
+  const built = await buildReleaseTest(DRIVER, candidate.channel, candidate.buildId)
+  const made = madeFrom(candidate)
 
   const folder = detachedFolder("native-benchmarks")
   const began = Date.now()
@@ -73,13 +75,13 @@ async function main() {
   const files = Object.fromEntries(["candidate", "testProgram"].map((name) => [name, { firstStartOfACopy: [] as number[], nextStartFromDisk: [] as number[] }]))
   let driver: string | undefined
   try {
-    const unpacked = unpack(bundle, join(folder, "unpacked"))
+    const unpacked = unpack(opened, join(folder, "unpacked"))
     for (let run = 0; run < runs; run++) {
       const copies = join(folder, `${run}-copies`)
       mkdirSync(copies, { recursive: true })
-      cpSync(unpacked, join(copies, "CodePuppyNative.app"), { recursive: true })
+      cpSync(unpacked, join(copies, basename(unpacked)), { recursive: true })
       const nothing = {
-        candidate: [executable(join(copies, "CodePuppyNative.app")), "--headless-smoke", "--data-root", join(copies, "data")],
+        candidate: [executable(join(copies, basename(unpacked))), "--headless-smoke", "--data-root", join(copies, "data")],
         testProgram: [place(built, join(copies, "driver")).path, "--list"],
       }
       for (const [name, command] of Object.entries(nothing))
@@ -95,18 +97,18 @@ async function main() {
         const here = join(folder, `${run}-${cellName(population)}`)
         // One process fills the data root; the measured ones are of another copy.
         const filler = place(built, join(here, "fill", "driver"))
-        driver = filler.sha256
         const order = (step: string, starts: number) => (spawnedAtMs: number) => ({
-          CODEPUPPY_CANDIDATE_APP: join(here, "app/CodePuppyNative.app"),
+          CODEPUPPY_CANDIDATE_APP: join(here, "app", basename(unpacked)),
           CODEPUPPY_BENCHMARK_RUN: JSON.stringify({ step, folder: here, ...population, starts, spawnedAtMs }),
         })
         mkdirSync(join(here, "app"), { recursive: true })
-        cpSync(unpacked, join(here, "app/CodePuppyNative.app"), { recursive: true })
+        cpSync(unpacked, join(here, "app", basename(unpacked)), { recursive: true })
+        const copy = bundleFiles(join(here, "app", basename(unpacked)))
         const filled = await start([filler.path, "--exact", RUN_TEST], here, order("fill", 0))
         if (filled.code !== 0 || !filled.out.includes(" 1 passed;")) throw new Error(`the data root of ${cellName(population)} was not filled:\n${filled.out}${filled.err}`)
 
         // The candidate's own program, on a copy of that data root.
-        const program = [executable(join(here, "app/CodePuppyNative.app")), "--headless-smoke", "--data-root", join(here, "program-data")]
+        const program = [executable(join(here, "app", basename(unpacked))), "--headless-smoke", "--data-root", join(here, "program-data")]
         cpSync(join(here, "data"), join(here, "program-data"), { recursive: true })
         evicted.push(dropFromMemory(here))
         for (const begins of contract.startup as Start[]) {
@@ -116,6 +118,8 @@ async function main() {
         }
 
         const measuring = place(built, join(here, "run", "driver"))
+        driver = measuring.sha256
+        const ran = ranOf(copy, measuring.sha256)
         evicted.push(dropFromMemory(here))
         for (const [starts, begins] of (contract.startup as Start[]).entries()) {
           const { code, out, err, timedOut } = await start([measuring.path, "--exact", RUN_TEST, "--nocapture"], here, order("measure", starts + 1))
@@ -123,7 +127,7 @@ async function main() {
           const measured = line && (JSON.parse(line.slice(line.indexOf(MEASURED) + MEASURED.length)) as Measured)
           const left = leftIn(here)
           const failure = timedOut ? `not done after ${PATIENCE_MS} ms` : code !== 0 || !measured ? `ended with ${code}: ${err.slice(-2_000)}` : left.length > 0 ? `left ${left.join("; ")}` : undefined
-          raw.push({ population, start: begins, run, ...(timedOut ? { timedOut } : {}), ...(failure ? { failure } : { measured: measured as Measured }) })
+          raw.push({ population, start: begins, run, ran, ...(timedOut ? { timedOut } : {}), ...(failure ? { failure } : { measured: measured as Measured }) })
           console.error(`${run + 1}/${runs} ${cellName(population)} ${begins}: ${failure ?? `first frame ${Math.round((measured as Measured).durationsMs.frame!)} ms`}`)
         }
         rmSync(here, { recursive: true, force: true })
@@ -136,22 +140,31 @@ async function main() {
   const of = <T extends { population: Population; start: Start }>(all: T[], population: Population, begins: Start) =>
     all.filter((one) => one.population === population && one.start === begins)
   const each = POPULATIONS.flatMap((population) => (contract.startup as Start[]).map((begins) => ({ population, begins })))
+  const subject = subjectOf(candidate, runtime, made)
   const report = {
-    schemaVersion: 1,
+    schemaVersion: 3,
     contract: "scripts/native-architecture/baseline/runtime-benchmarks.json",
     measuredAt: new Date(began).toISOString(),
     tookSeconds: Math.round((Date.now() - began) / 1_000),
     machine: { ...machine, loadAverageAtTheEnd: machineFacts().loadAverage },
-    candidate: { ...candidate, build: "release", testProgramSha256: driver },
+    candidate: { ...subject, build: "release", testProgramSha256: driver },
+    /** What became of the one case that is a run, by its name. */
+    cases: { [`codepuppy-desktop/tests/scenarios/${DRIVER}.rs::${RUN_TEST}`]: raw.every((one) => !one.failure) ? "ok" : "FAILED" },
     minimumRuns: contract.minimumRuns,
     runsPerCell: runs,
     timingGate: contract.timingGate,
     /** What each duration of the contract was measured by, and what is in it besides. */
     spans: SPANS,
+    /** What the engine measured by itself. */
+    engineSpans: ENGINE_SPANS,
     /** Suggested, not agreed on: a comparison and no verdict. */
     candidateTargetsMs: contract.candidateMs,
     /** The other builds the contract lists. Nothing here stands in for them. */
-    notMeasured: { builds: contract.builds, platforms: ["Windows-x64"], reason: "only this candidate, with engine 2.2.5, was built and run" },
+    notMeasured: {
+      builds: contract.builds.filter((build) => build !== subject.buildId),
+      platforms: ["Windows-x64"],
+      reason: `only this candidate, with engine ${subject.engine}, was built and run`,
+    },
     cold: { restarted: false, droppedFromMemory: evicted },
     /** From the start of a program to its end. The candidate draws two frames, the test program lists its tests. */
     programFileMs: Object.fromEntries(

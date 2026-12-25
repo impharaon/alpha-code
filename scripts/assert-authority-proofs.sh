@@ -53,7 +53,8 @@ while IFS= read -r file; do
   fi
   # 证明文件路径 = <工作目录>/<测试文件>:工作目录取到包根(packages/<包>),其余是包内相对路径。
   workdir="$(cut -d/ -f1-2 <<< "$file")"
-  relpath="${file#"$workdir"/}"
+  # 前面带 `./`,bun 才把它当路径;不带就只是名字过滤,而名字过滤找不到 `*.cases.ts`。
+  relpath="./${file#"$workdir"/}"
   if ! bash scripts/bun-test-floor.sh 1 "$workdir" "$relpath"; then
     echo "::error title=authority proof failed::$ids —— 证明测试没通过(或一条都没跑):$file"
     failed=1

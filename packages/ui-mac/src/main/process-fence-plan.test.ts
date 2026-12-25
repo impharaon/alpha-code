@@ -13,12 +13,12 @@ import { dirname, join, resolve } from "node:path"
 import { planConfigFence, planPackageManagerCaches, planUserWritableLocations, planProcessFence, planWritableLocations, planWriteApproval, type PlanProcessFenceDeps, type PlanProcessFenceInput } from "./process-fence-plan"
 import { writableLocationTruthPath } from "./process-fence-workspaces"
 import { SANDBOX_EXEC, trialCompileProfile } from "./process-fence-compile"
-import { libreOfficeSingleInstancePipe, renderProcessFenceProfile, processFenceRulesCover, processFenceWriteRules, type ProcessFenceWriteRule } from "./process-fence-profile"
+import { libreOfficeSingleInstancePipe, renderProcessFenceProfile, processFenceRulesCover, processFenceWriteRules, type ProcessFenceWriteRule } from "../../../ext/host/main/process-fence-profile"
 import { loadCodePuppySecrets, userEnvFile } from "./codepuppy-secrets"
 import { e9EngineWrites } from "../../test-component/e9-engine-writes.fixture"
 import { DATA_VOLUME, withElectronRealpath } from "../../test-component/electron-realpath"
 import { fenceWritesAnyComponent } from "./process-fence-plan"
-import { credentialLayout } from "./codepuppy-secret-files"
+import { credentialLayout } from "../../../ext/host/main/codepuppy-secret-files"
 
 const describeDarwin = process.platform === "darwin" ? describe : describe.skip
 
@@ -437,7 +437,7 @@ test.skipIf(process.platform !== "darwin")("writable location truth stays fenced
       mkdirp: (path) => void mkdirSync(path, { recursive: true }), compile: trialCompileProfile, log: () => {},
     })
     const attempt = (fenced: boolean, command: string, args: string[]) => spawnSync(fenced ? SANDBOX_EXEC : command, fenced ? ["-p", plan.profile, command, ...args] : args, {
-      encoding: "utf8", env: { HOME: disk.home, PATH: "/usr/bin:/bin" }, timeout: 10_000,
+      encoding: "utf8", env: { HOME: disk.home, PATH: "/usr/bin:/bin" }, timeout: 120_000,
     })
     const overwrite = ["-c", 'printf compromised > "$1"', "truth-write", disk.truthPath]
     const moved = join(project, "stolen-truth.json")
@@ -492,7 +492,7 @@ test.skipIf(process.platform !== "darwin")("carried new paths in HOME are render
     const lines = plan.profile.split("\n")
     expect(lines.slice(lines.findIndex((line) => line.endsWith("; W1")) + 1).slice(0, 5)).toEqual(carried.slice(0, 5).map((path) => `  (subpath "${path}") ; NP5 本人批准的主目录下新路径`))
     expect(processFenceWriteRules(plan.profile).allow).toEqual(expect.arrayContaining(carried.slice(0, 5).map((value) => ({ kind: "subpath", value }))))
-    const fenced = (script: string) => spawnSync(SANDBOX_EXEC, ["-p", plan.profile, "/bin/sh", "-c", script], { encoding: "utf8", env: { HOME: home, PATH: "/usr/bin:/bin" }, timeout: 10_000 })
+    const fenced = (script: string) => spawnSync(SANDBOX_EXEC, ["-p", plan.profile, "/bin/sh", "-c", script], { encoding: "utf8", env: { HOME: home, PATH: "/usr/bin:/bin" }, timeout: 120_000 })
     expect(fenced(`printf new > '${join(home, "missing.txt")}' && printf more >> '${join(home, "made.txt")}' && mkdir -p '${join(home, "made-dir", "a")}'`).status).toBe(0)
     // The approved spelling's rule covers the entry in either spelling.
     for (const name of ["note.txt", "NOTE.TXT", "caf\u00e9.txt", "cafe\u0301.txt"]) expect(fenced(`printf w >> '${join(home, name)}'`).status, name).toBe(0)

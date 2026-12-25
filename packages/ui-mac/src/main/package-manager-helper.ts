@@ -1,5 +1,5 @@
 import { dirname, join } from "node:path"
-import { loadFenceAddon } from "./process-fence-apply"
+import { loadFenceAddon } from "../../../ext/host/main/process-fence-apply"
 
 export const PACKAGE_MANAGER_HELPER = "codepuppy-package-manager"
 export function packageManagerHelperPath(addonPath: string) { return join(dirname(addonPath), PACKAGE_MANAGER_HELPER) }

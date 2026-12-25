@@ -2,7 +2,7 @@ import cp from "node:child_process"
 import net from "node:net"
 import { join } from "node:path"
 import { readFileSync } from "node:fs"
-import { installExecutionSpawnFloor } from "../../src/main/execution-spawn-floor"
+import { installExecutionSpawnFloor } from "../../../ext/host/main/execution-spawn-floor"
 
 // DESIGN-connector-local-reach §4.3: two live loopback listeners and two live local sockets. The floor's reach grant opens the
 // granted port and socket for the granted launch (and the processes it starts) only; an ordinary command from the same engine,

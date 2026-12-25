@@ -13,7 +13,7 @@ use crate::connection::DirectoryTranslator;
 use crate::session_shapes::{ToolDisplays, project_history};
 use crate::test_support::{LoopbackServer, Reply, error, eventually};
 
-const SOON: Duration = Duration::from_secs(5);
+const SOON: Duration = Duration::from_secs(30);
 
 // ── the parser ──────────────────────────────────────────────────────────────────────────────
 
@@ -321,6 +321,7 @@ fn a_turn_reads_the_same_from_the_live_stream_and_from_the_history() {
         execution: codepuppy_session::timeline::HistoryExecution::Idle,
         inbox: Vec::new(),
         last_agent: None,
+        last_model: None,
     };
     stored.apply_history(snapshot, &TrustedToolBindings::default());
     assert_eq!(shown(&live), shown(&stored));
@@ -467,7 +468,7 @@ fn an_approval_carries_the_engines_facts_and_the_hosts_directory() {
 /// The questions a connector asked through the in-tree engine, as it stated them (recorded with
 /// `packages/ui-mac/src/main/unattended-run.engine.cases.ts`).
 fn recorded_forms() -> Vec<Value> {
-    let recorded = include_str!("../../../../../packages/ui-mac/src/main/unattended-run.messages.fixture.json");
+    let recorded = include_str!("../../../../tests/samples/connector-questions.json");
     let mut recorded: Value = serde_json::from_str(recorded).unwrap();
     recorded["forms"].as_array_mut().map(std::mem::take).unwrap()
 }

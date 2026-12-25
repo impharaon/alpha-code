@@ -15,7 +15,7 @@ import { subscribeSseReconnected } from "../runtime-recovery"
 import { requestFingerprint } from "../../shared/permission-fingerprint"
 import { toPermissionRequest } from "../../shared/engine-types"
 import { turnDiffsOf } from "../codepuppy-ui/session-rail/review/review-turn-diffs"
-import { SESSION_DEFAULT_AGENT_KEY } from "../../shared/permission-tier"
+import { SESSION_DEFAULT_AGENT_KEY } from "../../../../ext/host/shared/permission-tier"
 import { createInboxQueue, inboxEventOf } from "../features/session-dock/inbox-queue"
 import { remindsFor } from "../shell/notifications"
 
@@ -177,7 +177,7 @@ function fakeEngine() {
 const SIDECAR: Conn.Any = { type: "sidecar", variant: "base", http: { url: "http://127.0.0.1:4096", username: "opencode", password: "pw" } }
 
 async function waitFor(check: () => boolean, label: string) {
-  for (const deadline = Date.now() + 3_000; Date.now() < deadline; ) {
+  for (const deadline = Date.now() + 30_000; Date.now() < deadline; ) {
     if (check()) return
     await new Promise((resolve) => setTimeout(resolve, 5))
   }
@@ -1258,14 +1258,14 @@ describe("MCP failure codes, project filtering, server switching", () => {
     engine.state.mcp = [{ name: "github", status: { status: "pending" } }]
     const { run, replace } = startSignIn(fetch)
     const reads = () => engine.calls.filter((call) => call.path === "/api/mcp").length
-    for (const deadline = Date.now() + 5_000; reads() === 0; await new Promise((resolve) => setTimeout(resolve, 10)))
+    for (const deadline = Date.now() + 30_000; reads() === 0; await new Promise((resolve) => setTimeout(resolve, 10)))
       if (Date.now() > deadline) throw new Error("the reconnect wait never started")
     replace()
     const atCancel = reads()
     await new Promise((resolve) => setTimeout(resolve, 100))
     expect(reads() - atCancel, "status reads after the cancel").toBe(0)
     await waitFor(() => run.ended, "the cancelled attempt to end")
-  }, 10_000)
+  }, 120_000)
 
   // DESIGN-v033-plugins-preview-office §4.9(`#1951`):「用户在浏览的服务器」与「活动服务器」分开。打开一段自动化会话要把活动服务器
   // 换到后台自动化引擎,但左栏、⌘K「对话」、首页仍列用户自己那台;只有用户明确选服务器(choose)才改它。

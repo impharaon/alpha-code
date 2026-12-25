@@ -68,7 +68,7 @@ export const turn = Effect.fn("SessionDiff.turn")(function* (
   const synthetics = yield* boundaries("synthetic")
   const opening = [...users, ...synthetics].toSorted((a, b) => a - b)
   // codepuppy ── end
-  const resolve = Effect.fn(function* (field: "from" | "to", id: SessionMessage.ID) {
+  const resolve = Effect.fnUntraced(function* (field: "from" | "to", id: SessionMessage.ID) {
     const row = yield* db
       .select({ id: SessionMessageTable.id, type: SessionMessageTable.type, seq: SessionMessageTable.seq })
       .from(SessionMessageTable)

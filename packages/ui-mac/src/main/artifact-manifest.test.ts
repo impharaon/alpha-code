@@ -16,7 +16,7 @@ import {
   type ArtifactManifestV1,
   type ManifestArtifactEntry,
 } from "./artifact-manifest"
-import { PROJECT_HIDDEN_DIR } from "../shared/project-hidden-dir"
+import { PROJECT_HIDDEN_DIR } from "../../../ext/host/shared/project-hidden-dir"
 
 let projectDir: string
 const RUN = "job_1234"

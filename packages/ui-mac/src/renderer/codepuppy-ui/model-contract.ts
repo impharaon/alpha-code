@@ -1,7 +1,7 @@
 import type { EngineClient } from "../services/engine-client"
 import type { ModelInfo as ModelV2Info, ModelSelection as ModelRef } from "../../shared/engine-types"
-import { CODEPUPPY_V2_CATALOG_READY_PROVIDER_ID } from "../../shared/codepuppy-config"
-import { withoutTitleAlias } from "../../shared/codepuppy-model-types"
+import { CODEPUPPY_V2_CATALOG_READY_PROVIDER_ID } from "../../../../ext/host/shared/codepuppy-config"
+import { withoutTitleAlias } from "../../../../ext/host/shared/codepuppy-model-types"
 import { subscribeCatalogUpdated } from "../runtime-recovery"
 import { ENGINE_FETCH_TIMEOUT_MS } from "./model-picker-logic"
 

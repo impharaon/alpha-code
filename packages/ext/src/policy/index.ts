@@ -1,15 +1,15 @@
-import { UNSANDBOXED_AGENT } from "../../../ui-mac/src/shared/permission-tier"
+import { UNSANDBOXED_AGENT } from "../../host/shared/permission-tier"
 import { NOTHING_PRODUCED_NOTE, PACKAGE_TOOL_DEPENDENCY_ID, renderWrapper } from "../context-injection"
 import { canonicalJsonDigest, capabilityRulesAllow, loadCapabilityRules } from "./store"
-import { APPROVAL_SCOPE_KEY, approvalScopeOfWorkspace, capabilityRuleWorkspaces, workspaceOfProject } from "../../../ui-mac/src/shared/tool-policy-wire"
-import { layoutPaths } from "../../../ui-mac/src/main/user-data-layout"
+import { APPROVAL_SCOPE_KEY, approvalScopeOfWorkspace, capabilityRuleWorkspaces, workspaceOfProject } from "../../host/shared/tool-policy-wire"
+import { layoutPaths } from "../../host/main/user-data-layout"
 import { subjectBindingDigest } from "./resolver"
 import { packageToolRule, packageToolCall } from "./identity"
 import type { Invocation } from "@codepuppy/kernel"
 import { ShellScan } from "../../../core/src/shell/scan"
 import { match } from "../../../core/src/util/wildcard"
 import { canonicalToolIdentity } from "../../../schema/src/tool-identity"
-import { directoryAccessMetadata } from "../../../ui-mac/src/shared/directory-write-approval"
+import { directoryAccessMetadata } from "../../host/shared/directory-write-approval"
 import { documentPythonEnvironmentFor } from "../../../util/src/codepuppy-document"
 // Code Puppy tool policy inside the extension (lane seams I3): everything L4 hangs on the OpenCode 2 plugin Context
 // goes through `registerPolicy`. The extension's `setup` awaits it first and awaits `seal()` last (L3 owns the call
@@ -49,8 +49,8 @@ import { classifyPermissionRequest, RISK_METADATA_KEY } from "./risk"
 import { approvedInstallCommands, declaredAddonResources, isSoftwareInstall } from "./software-install"
 import { recordInstallApproval } from "./install-approval"
 import type { PermissionEvaluationSave } from "@opencode/plugin/codepuppy-permission"
-import { readRuntimeSnapshot } from "../../../ui-mac/src/shared/extension-runtime-snapshot-read"
-import { declaredAddonCommands } from "../../../ui-mac/src/shared/extension-runtime-snapshot"
+import { readRuntimeSnapshot } from "../../host/shared/extension-runtime-snapshot-read"
+import { declaredAddonCommands } from "../../host/shared/extension-runtime-snapshot"
 import type { ExecutionBinding } from "./execution"
 import { TOOL_POLICY_RPC_DEFINITION, toolPolicyHandlers } from "./rpc"
 import type { ToolDisplaySnapshotV1 } from "../../../schema/src/tool-identity"
@@ -60,8 +60,9 @@ import { confirmShownInstall, resolveHubInstallAsk, type HubInstallApproval } fr
 import { createExternalDirectoryRead } from "../external-directory-rule"
 import { createSecretMask } from "../secret-mask"
 import { createSessionStagedAttachments } from "../attachment-reader-hooks"
-import { credentialLayout } from "../../../ui-mac/src/main/codepuppy-secret-files"
+import { storesBesideMask } from "../../host/main/codepuppy-secret-files"
 import type { ProtectedFiles } from "../../../schema/src/codepuppy-protected-files"
+import { permissionPolicy } from "../../../util/src/codepuppy-permission-timing"
 
 export interface PolicyRegistration {
   onPackagePermissionRequest(handler: (call: GateCall) => Promise<void>): () => void
@@ -135,7 +136,7 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
     localAppData: process.platform === "win32" ? env.LOCALAPPDATA ?? path.join(home, "AppData", "Local") : path.join(home, "Library"),
     // Node supplies strings; Schema reads only its published path-variable keys.
     pathVariables: env as ProtectedFiles.ProtectedRoots["pathVariables"],
-  }, credentialLayout({ userDataPath: bootstrap.paths.userData }).fence, undefined, {
+  }, storesBesideMask(bootstrap.paths.userData), undefined, {
     displayOf: (call) => displays.get(call.id),
     attachmentOf: stagedAttachments.attachmentOf,
   })
@@ -295,15 +296,19 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
   const backgroundShells = new Map<string, RefusedWriteCall>()
   const backgroundDecisions = new Map<string, Promise<void>>()
   const backgroundOutcomes = new Map<string, "approved" | "refused">()
+  type RefusedWriteRequest = { id: string; sessionID: string; action: string; source?: { type: string; messageID: string; id: string } }
+  const withdrawnCard = (request: Omit<RefusedWriteRequest, "id">) => request.action === "external_directory" && request.source?.type === "tool"
+    && withdrawnRefusedWrites.has(toolCallKey({ sessionID: request.sessionID, messageID: request.source.messageID, id: request.source.id }))
+  // Reject is the only reply that cannot grant; the engine retracts the card with a replied event.
+  const retractCard = (request: RefusedWriteRequest) => context.permission.reply({ sessionID: request.sessionID, requestID: request.id, decision: "reject" } as never).catch(() => undefined)
+  // One look, no waiting: a card the engine has not listed yet is denied by the evaluate hook, or retracted when the engine announces it
+  // (`permission.asked`, below). The mark goes with the card's decision, which the engine always gives (reply, ask limit or shutdown).
   const withdrawRefusedWriteCard = async (sessionID: string, card: RefusedWriteCard) => {
     for (const key of card.keys) if (refusedWriteCards.get(key) === card) refusedWriteCards.delete(key)
-    const owner = toolCallKey({ sessionID, ...card.owner })
-    withdrawnRefusedWrites.add(owner)
+    withdrawnRefusedWrites.add(toolCallKey({ sessionID, ...card.owner }))
     const listed = await context.permission.list({ sessionID } as never).catch(() => [])
-    const pending = ((listed as { data?: unknown }).data ?? listed) as readonly { id: string; action: string; source?: { type: string; messageID: string; id: string } }[]
-    const request = pending.find((item) => item.action === "external_directory" && item.source?.type === "tool" && item.source.messageID === card.owner.messageID && item.source.id === card.owner.id)
-    // Reject is the only reply that cannot grant; the engine retracts the card with a replied event.
-    if (request) await context.permission.reply({ sessionID, requestID: request.id, decision: "reject" } as never).catch(() => undefined)
+    const pending = ((listed as { data?: unknown }).data ?? listed) as readonly RefusedWriteRequest[]
+    for (const request of pending) if (withdrawnCard(request)) await retractCard(request)
   }
   /** AB3: offer the card for the folders `output` names; resolves "approved" once main reads every one as writable. */
   const approveRefusedWrites = async (call: RefusedWriteCall, output: string, signal?: AbortSignal): Promise<"approved" | "not-offered"> => {
@@ -386,7 +391,7 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
     const after = await classify([...offered.values()])
     return after?.every((target) => target.outcome === "writable" || target.outcome === "fixed" || target.outcome === "no-fence") ? "approved" : "not-offered"
   }
-  /** AB5: a background shell's result reaches the model as the engine's `<shell id="…" state="…">` notification. */
+  /** AB5: a background shell's result reaches the model as the engine's `<background-result kind="shell" id="…" …>` notification. */
   const approveBackgroundRefusedWrites = async (event: { sessionID: string; messages: unknown[] }) => {
     type MessageLike = { role?: unknown; content?: unknown; constructor: new (fields: Record<string, unknown>) => unknown }
     for (const [index, raw] of event.messages.entries()) {
@@ -394,13 +399,13 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
       if (message.role !== "user" || !Array.isArray(message.content)) continue
       const text = (message.content[0] as { type?: unknown; text?: unknown } | undefined)?.text
       if (typeof text !== "string") continue
-      const shellID = /^<shell id="([^"]+)" state="/.exec(text)?.[1]
+      const shellID = /^<background-result kind="shell" id="([^"]+)" state="/.exec(text)?.[1]
       if (!shellID) continue
       const key = event.sessionID + "\0" + shellID
       const call = backgroundShells.get(key)
       if (call && !backgroundDecisions.has(key)) {
         backgroundShells.delete(key)
-        const body = text.slice(text.indexOf("\n") + 1).replace(/\n<\/shell>$/, "")
+        const body = text.slice(text.indexOf("\n") + 1).replace(/\n<\/background-result>$/, "")
         // The card belongs to the finished command, not to this request: it survives a stopped request (no signal).
         const decided = approveRefusedWrites(call, body).then(
           (outcome) => { if (outcome === "approved") backgroundOutcomes.set(key, "approved") },
@@ -462,19 +467,21 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
   const pruneDenied = async (event: { sessionID: string; agent: string; tools: Record<string, unknown> }) => {
     const selected = await profile(event.sessionID, event.agent)
     let shared: Promise<[ToolPolicySnapshot, readonly PermissionRule[]]> | undefined
-    await catalog.prune(event, async (name, derived) => {
+    return catalog.prune(event, async (name, derived) => {
       const facts = name === CODE_MODE_TOOL ? codeModeFacts() : derived.get(modelToolAliases.get(name) ?? name)
       if (!facts) return true
       const [snapshot, rules] = await (shared ??= Promise.all([store.snapshot(), sessionRules(event.sessionID, event.agent, selected)]))
       return effectiveFor(facts, snapshot, [...rules, ...invocationRules(event.sessionID, facts, undefined)]).action === "deny"
     })
   }
-  await context.session.hook("compaction", pruneDenied)
-  await context.session.hook("generate", pruneDenied)
+  const pruned = async (event: Parameters<typeof pruneDenied>[0]) => void (await pruneDenied(event))
+  await context.session.hook("compaction", pruned)
+  await context.session.hook("generate", pruned)
 
   await context.session.hook("context", async (event) => {
     await approveBackgroundRefusedWrites(event as never)
-    await pruneDenied(event)
+    // The policy's part of the model step's `engine.permission.v1`: not what a person was asked above.
+    await permissionPolicy(event.sessionID, () => pruneDenied(event))
     const current = invocationScopes.get(event.sessionID)
     if (!current) return
     const facts = await allFacts()
@@ -503,11 +510,11 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
   await context.permission.hook("evaluate", async (event) => {
     const selected = await profile(event.sessionID, event.agent)
     externalRead.evaluate(event)
-    // v7 BR-11: an after-the-fact card whose calls all stopped before the engine created the request is not shown.
-    if (event.action === "external_directory" && event.source?.type === "tool" && withdrawnRefusedWrites.has(toolCallKey({ sessionID: event.sessionID, messageID: event.source.messageID, id: event.source.id }))) { event.effect = "deny"; return }
     // #2000: a subagent's session takes the tier of the step that started it (execution.ts), as its fence decision does.
     const tier = executionBindings?.get(event.sessionID)?.tier ?? event.agent
     const directoryAsked = await evaluateDirectoryWrite(event, readWriteScope, tier)
+    // v7 BR-11: an after-the-fact card whose calls all stopped by now (main has answered for it) is not shown.
+    if (withdrawnCard(event)) { event.effect = "deny"; return }
     if (isCodePuppyPolicyRequest(event.metadata)) {
       // BR-10: an assistant-initiated install asks in every tier — no allow rule, saved approval or tier skips it.
       if (isInstallAsk(event.metadata) && event.effect !== "deny") event.effect = "ask"
@@ -587,8 +594,10 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
 
   const terminalEvents = new AbortController()
   void (async () => {
-    for await (const event of context.event.subscribe({ types: ["session.tool.success", "session.tool.failed"], signal: terminalEvents.signal }))
+    for await (const event of context.event.subscribe({ types: ["session.tool.success", "session.tool.failed", "permission.asked"], signal: terminalEvents.signal }))
       {
+        // v7 BR-11: the calls stopped between the evaluate hook's look and the engine's request.
+        if (event.type === "permission.asked") { if (withdrawnCard(event.data)) void retractCard(event.data); continue }
         const call = { sessionID: event.data.sessionID, messageID: event.data.assistantMessageID, id: event.data.id }
         secrets.release(call)
         externalRead.end(call)

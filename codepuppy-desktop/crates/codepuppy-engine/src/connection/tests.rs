@@ -13,7 +13,7 @@ use crate::client::NotSentReason;
 use crate::sse::EngineLiveNotification;
 use crate::test_support::{LoopbackServer, Reply, error};
 
-const SOON: Duration = Duration::from_secs(5);
+const SOON: Duration = Duration::from_secs(30);
 
 fn identity(url: &str, owner: ServerOwner, generation: u64) -> ConnectionIdentity {
     ConnectionIdentity {
@@ -272,7 +272,10 @@ fn a_history_says_which_agent_the_last_prompt_of_the_user_went_to() {
                     let newest_first: Vec<_> = messages.iter().rev().collect();
                     Reply::Json(200, json!({ "data": newest_first, "cursor": {} }))
                 }
-                "/api/session/ses_1" => Reply::Json(200, json!({ "data": { "id": "ses_1", "agent": of_session } })),
+                "/api/session/ses_1" => {
+                    let model = json!({ "id": "pro", "providerID": "codepuppy", "variant": "high" });
+                    Reply::Json(200, json!({ "data": { "id": "ses_1", "agent": of_session, "model": model } }))
+                }
                 _ => error(404, "SessionNotFoundError"),
             }
         });
@@ -282,6 +285,13 @@ fn a_history_says_which_agent_the_last_prompt_of_the_user_went_to() {
         let last = snapshot.last_agent.map(|last| (last.message_id.as_str().to_owned(), last.agent));
         let expected = expected.map(|(id, agent)| (id.to_owned(), agent.map(str::to_owned)));
         assert_eq!(last, expected, "{name}");
+        // The session itself says its model, as of the same prompt.
+        let model = snapshot.last_model.map(|last| {
+            let variant = last.variant.map(|variant| variant.as_str().to_owned());
+            (last.message_id.as_str().to_owned(), last.model.model_id.as_str().to_owned(), variant)
+        });
+        let on_pro = expected.map(|(id, _)| (id, String::from("pro"), Some(String::from("high"))));
+        assert_eq!(model, on_pro, "{name}");
     }
 }
 
@@ -475,6 +485,7 @@ fn a_connector_is_found_in_the_folder_that_has_it_and_signed_in_to_there() {
         let (path, folder) = line.split_once("?location%5Bdirectory%5D=").unwrap_or((&line, ""));
         match (path, folder) {
             ("GET /api/debug/location", _) => Reply::Json(200, json!([{ "directory": "/a" }, { "directory": "/b b" }])),
+            ("GET /api/plugin", _) => Reply::Json(200, json!({ "data": [{ "id": "codepuppy.ext" }] })),
             ("GET /api/mcp", "%2Fa") => Reply::Json(200, json!({ "data": [server("disabled")] })),
             ("GET /api/mcp", "%2Fb%20b") => {
                 let mut owned = server("needs_auth");

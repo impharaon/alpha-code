@@ -1,0 +1,1923 @@
+// What binds a row of `t24-parity-manifest.json` to its id.
+//
+// The manifest says for every published surface, entry point, component and authority what stands for it here and how that is
+// known. Every such claim can be true of something and still sit in the wrong row, so each is held to the row it stands in: here
+// is, for each id, the native name that does it, the words by which a test shows that it drove that, and the word its reason has to
+// be about. `verify-t24-parity.ts` reads all of them in the sources: the name is defined in a cited file of the owner crate, a
+// cited test says one of the words in the code it runs, and the live names an id covers are the ones of its own pattern. A row that
+// carries what belongs to another one disagrees with this file, or with a source, whichever field was moved.
+//
+// When the product changes, both are changed: the manifest says what is true now, and this file why that is about the same thing.
+import { dirname } from "node:path"
+import { receiptOf } from "./records"
+import type { PLAN_COMPONENTS, UPSTREAM_GROUPS } from "./verify-t24-parity"
+
+/** The texts of a row that give a reason. */
+export type Reason = "gap" | "justification" | "closure" | "hold" | "correction"
+/** What the test a row is proven by has to do: in itself or in the step `in` that it runs, and in this order. The code is quoted as it stands. */
+export type Proof = { in?: string; says: string[] }
+export type Binding = {
+  /** The native name that does it, defined in the owner crate. For a row without a counterpart, a name the native desktop does not have. */
+  action: string
+  /** What shows it, in the test the row names as its proof. A row without a counterpart has none. */
+  proof?: Proof
+  /** What every other cited test says one of: a control of a page, a request, a call. `action` always counts. */
+  seen?: string[]
+  /** How many of its published channels nothing serves: one that is left out of the manifest is not thereby served. */
+  unserved?: number
+  /** What the native desktop would have if it did the part that is missing. Whoever adds one has to say so in the row. */
+  absent?: string[]
+  /** The word each of its reasons has to say. A reason without one is about something else, or about nothing. */
+  says?: Partial<Record<Reason, string>>
+  /** The live names it stands for: IPC channels and published files, menu entries and shortcuts, callbacks. Left out: its own id. */
+  published?: RegExp
+  /** The ids of the native commands it runs. Left out: its own id. */
+  native?: RegExp
+}
+
+export const SURFACES: Record<string, Binding> = {
+  "route.home": { action: "Surface::Home", seen: ["NoWorkspace"], absent: ["Surface::Home"], says: { gap: "首页" } },
+  "route.directory": {
+    action: "DeepLinkRoute",
+    proof: {
+      says: [
+        'let link = "codepuppy://chat?directory=%2Ftmp%2Fcp-t05-other&session=ses_review',
+        'assert_eq!(review.directory.as_str(), "/tmp/cp-t05-other");',
+      ],
+    },
+    seen: ["codepuppy://", "workspace/directory"],
+  },
+  "route.session-admission": {
+    action: "SessionService",
+    proof: {
+      says: [
+        'assert_eq!(host.ingest_deep_link("codepuppy://chat?prompt=Fresh%20start").unwrap(), LinkOutcome::Delivered(b));',
+        "assert_eq!((fresh.workspace.clone(), fresh.session.clone()), (review.workspace.clone(), None));",
+        'assert_eq!(host.draft(b), "Fresh start");',
+      ],
+    },
+    seen: ["codepuppy://chat"],
+  },
+  "route.new-session": {
+    action: "ChatSlot",
+    proof: {
+      says: [
+        'desk.compose(first, "你好", " foundation proof 🐶");',
+        'desk.press(first, "conversation/send");',
+        'let session = desk.host.chat(one).unwrap().session.expect("the chat has its session");',
+      ],
+    },
+    seen: ["NEW_CHAT"],
+    says: { gap: "新建对话" },
+  },
+  "route.session": {
+    action: "dock_node",
+    proof: {
+      in: "the_next_start",
+      says: [
+        'press_only(&mut run.rt, &action_list_key(CHATS, 0, "open"));',
+        'run.wait("the chat", |rt| shows(rt, "answer from custom"));',
+        'run.answered("answer after the restart");',
+      ],
+    },
+    seen: ["COMPOSER"],
+    says: { gap: "并排" },
+  },
+  "shell.sidebar": {
+    action: "Sidebar",
+    proof: {
+      says: [
+        "go_by_keyboard(&mut rt, surface);",
+        'assert!(host.shows(id_of(&rt), surface), "Tab leads to it");',
+      ],
+    },
+    seen: ["tab_key", "Surface::ALL", "SidebarTarget", "CHATS_KEY"],
+    absent: ["rename_session", "delete_session"],
+    says: { gap: "会话树" },
+  },
+  "overlay.onboarding": {
+    action: "prepare_channel_root",
+    proof: {
+      says: [
+        "prepare_channel_root(&world.root.layout()).unwrap();",
+        '.font_size, 14, "{channel:?}: a first run");',
+        'assert_eq!(tree(&computer.path), before, "the older clients are as they were");',
+      ],
+    },
+    seen: ["NoWorkspace"],
+    says: { justification: "引导" },
+  },
+  "overlay.extensions": {
+    action: "CustomizationChannel",
+    proof: {
+      says: [
+        'press(&mut rt, "customization/tab-connectors");',
+        'press(&mut rt, "customization/refresh");',
+        'assert!(offered.len() > 10, "{offered:?}");',
+      ],
+    },
+    seen: ["customization/"],
+    says: { gap: "定制中心" },
+  },
+  "overlay.automations": {
+    action: "CREATE_COMMAND",
+    proof: {
+      in: "a_first_task_is_made_on_its_page",
+      says: [
+        'press(rt, "automation/new-create");',
+        'until(rt, "the task", |rt| offers(rt, "automation/task", "巡检项目").is_some());',
+      ],
+    },
+    seen: ["automation/task"],
+    says: { gap: "每日定时" },
+  },
+  "inline.composer": {
+    action: "COMPOSER",
+    proof: {
+      in: "a_prompt_with_a_file",
+      says: [
+        "press(&mut run.rt, ATTACH);",
+        'assert!(sent.starts_with("read the notes") && sent.contains("the notes say friday")',
+      ],
+    },
+    seen: ["TIER_BUTTON", "attachment_input"],
+    absent: ["SlashCommand", "NSOpenPanel"],
+    says: { gap: "斜杠命令" },
+  },
+  "overlay.model-picker": {
+    action: "PickerAction",
+    proof: {
+      in: "an_account_and_models",
+      says: [
+        'press(&mut run.rt, "models/picker");',
+        'choose(&mut run.rt, "models/picker-option-platform", FLASH);',
+        "assert_eq!(run.host.window_models(id_of(&run.rt)).send_block, None);",
+      ],
+    },
+    seen: ["models/picker", "models/badge", "view_picker"],
+    says: { gap: "选择器" },
+  },
+  "inline.timeline": {
+    action: "TimelineItemView",
+    proof: {
+      in: "a_stream_is_shown_and_stopped",
+      says: ['held.say(" upon");', 'run.wait("the second piece", |rt| shows(rt, "once upon"));'],
+    },
+    seen: ["conversation/item-"],
+    absent: ["pulldown_cmark"],
+    says: { gap: "Markdown" },
+  },
+  "overlay.settings": {
+    action: "SettingsSectionTab",
+    proof: {
+      in: "a_larger_font",
+      says: [
+        'press(&mut run.rt, "settings/tab-appearance");',
+        "type_font_size(&mut run.rt, FONT_SIZE);",
+        "assert!(height(run) > drawn,",
+      ],
+    },
+    seen: ["settings/tab-"],
+    says: { gap: "九个分区" },
+  },
+  "overlay.session-search": {
+    action: "chats_in",
+    proof: {
+      in: "the_next_start",
+      says: [
+        'fill(&mut run.rt, CHAT_SEARCH, "journey");',
+        'run.wait("the search", |rt| entries(rt, CHATS) == [TITLE]);',
+      ],
+    },
+    seen: ["CHAT_SEARCH"],
+    says: { gap: "跨项目搜索" },
+  },
+  "inline.permission": {
+    action: "InlineApprovalView",
+    proof: {
+      in: "a_prompt_with_a_file",
+      says: [
+        'press(&mut run.rt, &card("allow-once"));',
+        'assert_eq!(run.told(), "t22-allowed\\n", "the command really ran");',
+      ],
+    },
+    seen: ["conversation/approval"],
+  },
+  "overlay.dialog": {
+    action: "ApprovalBanner",
+    proof: {
+      in: "a_chat_about_a_clip_that_may_use_the_computer",
+      says: [
+        'press(rt, &card("allow-once"));',
+        'until(rt, "the upload", |_| world.platform.state().uploaded.len() == 1);',
+      ],
+    },
+    seen: ["settings/clear-data", "ClearData"],
+    absent: ["DialogNode", "ConfirmDialog"],
+    says: { gap: "没有对话框" },
+  },
+  "boot.recovery": {
+    action: "repair",
+    proof: {
+      says: [
+        'press(&mut rt, "settings/repair");',
+        '.ends_with(".corrupt-1.bak"));',
+        "assert_eq!(repaired.state, DocumentState::Valid);",
+      ],
+    },
+    seen: ["Repair"],
+    says: { gap: "恢复窗口" },
+  },
+  "inline.surface-recovery": {
+    action: "window_error",
+    proof: {
+      says: [
+        "world.platform.state().offline = true;",
+        "assert!(alert(&rt) && host.job_error(id_of(&rt)).is_some(),",
+        'assert!(!alert(&rt) && !entries(&rt, "customization/catalog").is_empty());',
+      ],
+    },
+    seen: ["LazyEngine"],
+    says: { gap: "页面恢复" },
+  },
+  "dev.surface-map": {
+    action: "Surface",
+    proof: { says: ["for surface in Surface::ALL {", '.count(), 1, "{surface:?}")'] },
+    says: { justification: "界面地图" },
+  },
+}
+
+/** `published` holds the channels of the capability, every live one in exactly one row, and the published files of one without. */
+export const IPC: Record<string, Binding> = {
+  "ipc.account": {
+    action: "AccountService",
+    proof: {
+      in: "an_account_and_models",
+      says: ['sign_in(&run.machine.world, &mut run.rt, "account/sign-in", SUBJECT);', "assert!(epoch(run) > before);"],
+    },
+    seen: ["account/", "sign_in"],
+    says: { gap: "余额", justification: "auth-set-mode" },
+    published: /^(codepuppy-endpoints|auth-.+|account-(refresh|summary)|cloud-account-status)$/,
+  },
+  "ipc.cloud": {
+    action: "CloudToolCall",
+    unserved: 19,
+    proof: {
+      says: [
+        "let reply = cloud_tool(&host.sidecar_answers(), epoch, &session, CloudCallTool::CloudDispatch, review);",
+        'assert_eq!(badge(&rt, "automation/cloud-0-status"), Some(Message::AutomationRunSucceeded.key()));',
+      ],
+    },
+    seen: ["DispatchOutcome", "cloud_dispatch", "GENERATE"],
+    absent: ["quick_look", "cloud_git_diff"],
+    says: { gap: "云端任务" },
+    published:
+      /^(codepuppy-moderation-check|cloud-(?!account-status$|open-billing-page$).+|run-artifacts?-.+|activity-.+)$/,
+  },
+  "ipc.wallet": {
+    action: "PlatformWebSurfaceBackend",
+    unserved: 2,
+    proof: {
+      says: [
+        'press(&mut rt, "account/wallet");',
+        'assert_eq!(text_of(&rt, "account/wallet-address"), Some(format!("{}/wallet", world.platform.url)));',
+        "assert_eq!(change.wiped.closed.len(), 1,",
+      ],
+    },
+    seen: ["open_wallet", "account/wallet"],
+    absent: ["WebView2"],
+    says: { gap: "WalletSession" },
+    published: /^(cloud-open-billing-page|account-(transactions|daily-usage))$/,
+  },
+  "ipc.models": {
+    action: "decode_model_catalog_v4",
+    unserved: 2,
+    proof: {
+      in: "an_account_and_models",
+      says: [
+        'run.wait("the platform\'s models", |rt| offers(rt, "models/picker-option-platform", FLASH).is_some());',
+        'choose(&mut run.rt, "models/picker-option-platform", FLASH);',
+        "assert_eq!(run.host.window_models(id_of(&run.rt)).send_block, None);",
+      ],
+    },
+    seen: ["catalog_bytes", "platform_catalog", "check_send"],
+    says: { gap: "保留旧目录" },
+    published: /^(models-.+|codepuppy-catalog-.+)$/,
+  },
+  "ipc.byok": {
+    action: "ByokKeyTable",
+    unserved: 1,
+    proof: {
+      in: "an_account_and_models",
+      says: [
+        'fill(&mut run.rt, "models/custom-key", DEEPSEEK.1);',
+        'press(&mut run.rt, "models/byok-save");',
+        'run.wait("the key", |rt| offers(rt, "models/byok-configured", "deepseek").is_some());',
+      ],
+    },
+    seen: ["models/byok-", "ByokKeyStatus"],
+    absent: ["test_provider", "provider_test"],
+    says: { gap: "末四位" },
+    published: /^providers-(set-key|remove-key|key-status|test-saved)$/,
+  },
+  "ipc.custom-providers": {
+    action: "CustomProvidersV1",
+    unserved: 1,
+    proof: {
+      in: "an_account_and_models",
+      says: [
+        'press(&mut run.rt, "models/custom-save");',
+        'run.wait("the own model", |rt| offers(rt, "models/picker-option-custom", LARGE).is_some());',
+      ],
+    },
+    seen: ["models/custom-", "CustomProviderEdit"],
+    absent: ["probe_provider"],
+    says: { gap: "自定义端点" },
+    published: /^providers-(add|list-custom|remove|test)$/,
+  },
+  "ipc.session": {
+    action: "chats_in",
+    unserved: 8,
+    proof: {
+      in: "the_next_start",
+      says: [
+        'run.wait("the past chats", |rt| entries(rt, CHATS).iter().any(|title| title == TITLE));',
+        'press_only(&mut run.rt, &action_list_key(CHATS, 0, "open"));',
+        'run.wait("the chat", |rt| shows(rt, "answer from custom"));',
+      ],
+    },
+    seen: ["CHAT_SEARCH", "ListedChat", "open_chat_session"],
+    absent: ["session_stats", "export_session", "UNUserNotificationCenter"],
+    says: { gap: "八个通道" },
+    published: /^(session-.+|plugin-session-.+|show-notification|parse-markdown)$/,
+  },
+  "ipc.turn": {
+    action: "EngineControl",
+    unserved: 3,
+    proof: {
+      in: "a_stream_is_shown_and_stopped",
+      says: [
+        'press_only(&mut run.rt, "conversation/stop");',
+        'run.wait("the end of the request to the model", |_| held.hung_up());',
+      ],
+    },
+    seen: ["conversation_action", "COMPOSER"],
+    says: { gap: "附件", justification: "读取令牌" },
+    published: /^(composer-.+|open-file-picker|(read|release)-picked-files?|read-clipboard-image)$/,
+  },
+  "ipc.elicitation": {
+    action: "ElicitationVerdict",
+    proof: {
+      in: "a_connector_asks_the_user",
+      says: ["press(&mut run.rt, ELICITATION_SUBMIT);", 'assert!(run.told().contains("the user said friday"),'],
+    },
+    seen: ["ELICITATION_SUBMIT", "ElicitationView"],
+    says: { gap: "表单能填写" },
+    published: /elicitation\.ts$/,
+  },
+  "ipc.archive": {
+    action: "ChatArchiveTurn",
+    proof: {
+      in: "a_chat_about_a_clip_that_may_use_the_computer",
+      says: [
+        "world.engine.end_turn(&session);",
+        'until(rt, "the archive", |_| world.platform.state().archived.len() == 1);',
+        'assert_eq!(kept["messages"][1]["text"], json!("周五交付，已记下"));',
+      ],
+    },
+    seen: ["ArchiveTurn", "archive_turn", "not-archived"],
+    says: { gap: "归档" },
+    published: /\/chat-archive-/,
+  },
+  "ipc.permissions": {
+    action: "CapabilityRulesDocument",
+    unserved: 7,
+    proof: {
+      in: "a_command_is_allowed_for_good",
+      says: [
+        'press(&mut run.rt, &card("allow-always"));',
+        'assert!(kept.contains(COMMAND), "{kept}");',
+        'run.follow("third prompt, allowed by the rule", None, "call_ruled");',
+      ],
+    },
+    seen: ["save_rules", "conversation/approval"],
+    absent: ["tool_inventory", "SessionGrantView"],
+    says: { gap: "收回规则" },
+    published: /^(tool-policy-.+|ext-session-grant.*)$/,
+  },
+  "ipc.tier": {
+    action: "PermissionTier",
+    proof: {
+      in: "nothing_is_written_when_only_reading",
+      says: ["run.choose_tier(PermissionTier::ReadOnly);", "assert!(!written.exists());"],
+    },
+    seen: ["TIER_BUTTON"],
+    published: /\/(composer-state|codepuppy-config-injection)\.ts$/,
+  },
+  "ipc.fence": {
+    action: "decide_directory_write",
+    unserved: 1,
+    proof: {
+      in: "folders_outside_the_project",
+      says: [
+        'assert_eq!(asked.action, "external_directory");',
+        'assert_eq!(std::fs::read_to_string(&notes).unwrap(), "outside\\nrevised\\n");',
+        "assert!(!everywhere.exists());",
+      ],
+    },
+    seen: ["unfence", "WriteProbe", "LiveFence", "compile_seatbelt_profile", "fence-revision"],
+    says: { gap: "FullUnsandboxed", justification: "围栏改版" },
+    published: /^(directory-.+|workspace-writ.+)$/,
+  },
+  "ipc.egress": {
+    action: "EgressPolicy",
+    unserved: 3,
+    proof: {
+      says: [
+        'poll_until(&host, "the card of the held connection", |host| host.pending_approvals().len() == 1);',
+        "ConversationAction::AnswerApproval(ApprovalAnswer::AllowOnce)",
+        'assert_eq!(status(&mut held), "HTTP/1.1 200");',
+      ],
+    },
+    seen: ["EgressDesk", "EgressProxyHost", "forget_site"],
+    says: { gap: "已允许的网站", justification: "状态直接从领域快照取" },
+    published: /^network-egress-/,
+  },
+  "ipc.cua": {
+    action: "ComputerUsePolicy",
+    proof: {
+      in: "a_chat_about_a_clip_that_may_use_the_computer",
+      says: [
+        'world.engine.ask(&session, "per_first", "computer_use", &["*"]);',
+        'until(rt, "the permission", |rt| may(rt) && decided("per_first").len() == 1);',
+        "assert!(!may(rt) && !world.engine.is_running(&session));",
+      ],
+    },
+    seen: ["ComputerUse", "computer_use"],
+    says: { gap: "屏幕" },
+    published: /\/cua-daemon-host\.ts$/,
+  },
+  "ipc.workspace": {
+    action: "WorkspaceRegistry",
+    unserved: 17,
+    proof: {
+      in: "a_project_is_opened_and_looked_at",
+      says: [
+        'press(&mut run.rt, "workspace/choose");',
+        'run.wait("the folder", |rt| offers(rt, "workspace/file", "chart.png").is_some());',
+      ],
+    },
+    seen: ["workspace/directory", "workspace/choose", "drop_paths", "OpenDirectory", "last_active_workspace"],
+    absent: ["install_wsl", "default_workspace"],
+    says: { gap: "默认工作区" },
+    published:
+      /^(open-directory-picker|workspace-open-record|codepuppy-workspace-.+|codepuppy-engine-internal-directories|wsl-servers-.+)$/,
+  },
+  "ipc.files": {
+    action: "PlatformPreviewReader",
+    unserved: 11,
+    proof: {
+      says: [
+        'choose(&mut rt, "workspace/file", "README.md");',
+        'assert_eq!(value(&rt, "workspace/preview-text"), "# read me\\n");',
+      ],
+    },
+    seen: ["FILES_KEY", "SaveFile"],
+    absent: ["NSWorkspace", "installed_editors", "reveal_file"],
+    says: { gap: "访达" },
+    published:
+      /^(workspace-file-.+|save-file-picker|check-app-exists|resolve-app-path|installed-editors|open-(path|link))$/,
+  },
+  "ipc.diff": {
+    action: "WorkspaceGit",
+    proof: {
+      says: [
+        'press(&mut rt, "workspace/tab-changes");',
+        '["-one", "+two"]',
+        'press(&mut rt, &change(0, "stage"));',
+        '"git has it staged"',
+      ],
+    },
+    seen: ["porcelain"],
+    says: { gap: "Git 改动" },
+    published: /\/review-turn-diffs\.ts$/,
+  },
+  "ipc.terminal": {
+    action: "SystemPtySupervisor",
+    proof: {
+      says: [
+        "let (mine, theirs) = (terminal(&mut rt), terminal(&mut other));",
+        'assert_eq!(told(&mut other, "pwd", |line| line.ends_with("folder")), folder);',
+      ],
+    },
+    seen: ["WayOut", "PtySize"],
+    says: { gap: "真实 shell" },
+    published: /\/terminal-rail-panel\.tsx$/,
+  },
+  "ipc.memory": {
+    action: "MemoryScope",
+    unserved: 1,
+    proof: {
+      says: [
+        'desk.press(settings, "settings/memory-save");',
+        'assert_eq!(told(&mut desk, "two", "reply-two"), [PROJECT_MEMORY, USER_MEMORY]);',
+      ],
+    },
+    seen: ["SaveMemory"],
+    says: { gap: "记忆" },
+    published: /^memory-/,
+  },
+  "ipc.preview": {
+    action: "PreviewService",
+    unserved: 2,
+    proof: {
+      in: "a_project_is_opened_and_looked_at",
+      says: [
+        'choose(&mut run.rt, "workspace/file", "chart.png");',
+        'run.wait("the picture", |rt| node(rt, "workspace/preview-picture").is_some());',
+      ],
+    },
+    seen: ["preview_pane", "workspace/preview", "PreviewResourceRef"],
+    says: { gap: "运行产物", justification: "系统网页视图" },
+    published: /^rail-preview-(?!plan$|open-high-fidelity$)/,
+  },
+  "ipc.office": {
+    action: "OfficeRendition",
+    unserved: 3,
+    proof: {
+      in: "a_project_is_opened_and_looked_at",
+      says: [
+        'choose(&mut run.rt, "workspace/file", "contract.docx");',
+        'assert!(text.contains("First bold & plain text")',
+      ],
+    },
+    seen: ["convert_office", "docx", "deck.pptx", "workspace/preview-pages"],
+    says: { gap: "PowerPoint" },
+    published: /^(rail-preview-(plan|open-high-fidelity)|ext-office-runtime)$/,
+  },
+  "ipc.raster": {
+    action: "PictureJob",
+    unserved: 2,
+    proof: {
+      in: "a_project_is_opened_and_looked_at",
+      says: [
+        'let Some(Node::RasterImage { width, height, rgba, .. }) = node(&run.rt, "workspace/preview-picture")',
+        '"it is not black");',
+      ],
+    },
+    seen: ["RasterImage", "workspace/preview-picture"],
+    absent: ["write_clipboard", "set_clipboard"],
+    says: { gap: "WebP" },
+    published: /^(image-action|write-clipboard)$/,
+  },
+  "ipc.web-surface": {
+    action: "ManagedWebSurfaceCarrier",
+    unserved: 7,
+    proof: {
+      says: [
+        "(SurfaceSpec::HtmlPreviewSandbox, report.clone()),",
+        "assert_eq!(carrier.navigate(handle, url), Ok(()),",
+        "Err(WebSurfaceError::NavigationRefused(profile))",
+      ],
+    },
+    seen: ["PreviewSurfaces", "SurfacePlacement"],
+    absent: ["WebView2"],
+    says: { gap: "HtmlPreviewSandbox" },
+    published: /^(native-view-|html-preview-|mcp-app-|mcp-view-)/,
+  },
+  "ipc.extensions": {
+    action: "HostCodeSupervisor",
+    unserved: 19,
+    proof: {
+      says: [
+        "answers.engine_broke(EngineGeneration::new(11), TripReason::SidecarUnexpectedExit);",
+        "Some(PackageRuntimeState::Quarantined(_))",
+        'press(&mut rt, "customization/detail-reset");',
+        "assert_eq!(state_of(&host, &guard_id), Some(PackageRuntimeState::PendingReload));",
+      ],
+    },
+    seen: ["customization/", "PackagesDb", "unserved_shell", "PackageManagerReply"],
+    absent: ["residuals_check", "list_generations"],
+    says: { gap: "代次回滚", justification: "ext-factory-skill-ids" },
+    published:
+      /^(extensions-(status|diagnostics)|extension-storage-.+|ext-(installed-.+|entity-detail|set-.+|package-authorization|save-package-secrets|list-.+|uninstall-.+|advisory-active|trust-check|inventory-view|config-health|host-code-.+|reload-request|journal-.+|factory-skill-ids|check-runtime|native-sources|read-builtin-skill|rollback|project-residuals-.+)|builtin-.+|runtimes-.+)$/,
+  },
+  "ipc.hub-install": {
+    action: "CatalogTrustV1",
+    unserved: 4,
+    proof: {
+      in: "an_extension_is_installed_from_the_chat",
+      says: [
+        'press(&mut run.rt, "customization/refresh");',
+        'run.wait("the catalog", |rt| !entries(rt, "customization/catalog").is_empty());',
+        'installed(machine) == ["package:dev-kit"]',
+      ],
+    },
+    seen: ["customization/request", "CatalogSource"],
+    says: { gap: "目录验签", justification: "状态直接从领域快照取" },
+    published:
+      /^(ext-hub-.+|ext-remote-catalog|ext-install-(package|catalog)|extensions-install|ext-package-(installed|detail)|ext-seed-browse|ext-curation-blob|ext-check-package-updates)$/,
+  },
+  "ipc.local-import": {
+    action: "LocalFile",
+    unserved: 5,
+    proof: {
+      in: "a_connector_is_imported",
+      says: [
+        'fill(&mut run.rt, "customization/import-path", config.to_str().unwrap());',
+        'press(&mut run.rt, "customization/import-start");',
+        'run.wait("the connector", |rt| element(rt, "customization/installed-item").is_some());',
+      ],
+    },
+    seen: ["import_file", "IMPORT_KEY"],
+    absent: ["discover_external", "external_candidate"],
+    says: { gap: "按路径导入" },
+    published:
+      /^(ext-import-agent-.+|ext-install-from-source|extensions-(import-selected|discover-external)-candidates|ext-prepare-plugin-source|ext-preflight-package-source|ext-sources-search.*)$/,
+  },
+  "ipc.connectors": {
+    action: "ConnectionState",
+    unserved: 8,
+    proof: {
+      in: "a_connector_asks_the_user",
+      says: [
+        '(call, "execute", json!({ "code": code }))',
+        'assert!(run.told().contains("the user said friday"),',
+      ],
+    },
+    seen: ["credentials_of", "EngineConnectors", "AuthorizationRequest", "mcpServers"],
+    absent: ["McpTask", "mcp_task"],
+    says: { gap: "OAuth", justification: "登录由宿主" },
+    published:
+      /^(extensions-(reconnect|track-oauth-attempt|report-oauth-failure|cancel-prerequisite|save-credentials|reset-oauth-client)|connector-launch-.+|ext-(persist|remove)-mcp|mcp-(tasks|task-.+|tool-.+))$/,
+  },
+  "ipc.lsp": {
+    action: "PackageLanguageOpen",
+    proof: {
+      says: [
+        'host.install_package(&with_language_service("pyright")).unwrap();',
+        'open("one.py");',
+        'assert_eq!(bench.heard(OPENED), [told("one.py")],',
+      ],
+    },
+    says: { gap: "语言服务" },
+    published: /\/codepuppy-sidecar-messages\.ts$/,
+  },
+  "ipc.skill-consent": {
+    action: "SkillConsents",
+    proof: {
+      says: [
+        'press(&mut rt, &action_list_key("customization/skill-consents", 0, "allow"));',
+        'assert_eq!(consent(&rt, read()), "approved");',
+        'assert_eq!(consent(&rt, observe(b"three")), "changed");',
+      ],
+    },
+    seen: ["SkillPrompt"],
+    says: { justification: "状态直接从领域快照取" },
+    published: /^mcp-skill-consent/,
+  },
+  "ipc.automations": {
+    action: "ScheduleSpec",
+    unserved: 4,
+    proof: {
+      in: "a_first_task_is_made_on_its_page",
+      says: [
+        'press(rt, "automation/new-schedule-choice#0");',
+        'press(rt, "automation/new-create");',
+        'until(rt, "the task", |rt| offers(rt, "automation/task", "巡检项目").is_some());',
+      ],
+    },
+    seen: ["automation/new-", "automation/task"],
+    absent: ["pause_all", "CloudSchedule", "SMAppService"],
+    says: { gap: "cron", justification: "状态直接从领域快照取" },
+    published: /^(automations-(list|save|edit|delete|toggle|pause-all|login-item|nl-llm|cloud-sync)|automation-event)$/,
+  },
+  "ipc.runner": {
+    action: "AutomationService",
+    proof: {
+      says: [
+        "machine.outside.clock.advance_millis(5 * 60_000);",
+        "assert!(matches!(run(&desk).phase, RunPhase::Running { .. }),",
+        "assert!(matches!(run(&desk).phase, RunPhase::Succeeded { .. }),",
+      ],
+    },
+    seen: ["run_due_work", "poll_automation_schedule", "start_background_schedule_ticker"],
+    absent: ["SMAppService", "schtasks", "LaunchdWakes::new"],
+    says: { gap: "launchd", justification: "共用一个引擎" },
+    published: /^(automations-(run-now|stop|recheck)|automation-engine-connection)$/,
+  },
+  "ipc.settings": {
+    action: "SettingsService",
+    unserved: 18,
+    proof: { in: "a_larger_font", says: ["type_font_size(&mut run.rt, FONT_SIZE);", ".font_size == FONT_SIZE);"] },
+    seen: ["settings/tab-", "patch_updater", "codepuppy://settings"],
+    absent: ["check_for_updates", "zoom_factor"],
+    says: { gap: "设置读写", justification: "键值桥" },
+    published:
+      /^(settings-.+|consume-initial-deep-links|deep-link|acknowledge-deep-links|menu-command|popup-app-menu|run-desktop-menu-action|recovery-.+|STARTUP_TIMELINE_CHANNEL|kill-sidecar|sidecar-generation.*|await-initialization|[gs]et-(default-server-url|display-backend|zoom-factor|pinch-zoom-enabled)|store-.+|get-window-.+|set-window-focus|show-window|set-(titlebar|background-color)|relaunch|codepuppy-(environment|surface-failure|recovery-incident|contract-.+)|record-fatal-renderer-error|updater-.+|app-version|build-identity|(pinch-)?zoom-.+-changed|zoom-factor-changed)$/,
+  },
+  "ipc.wipe": {
+    action: "DataRootWiper",
+    unserved: 1,
+    proof: {
+      says: [
+        'press_only(&mut rt, "settings/clear-data");',
+        '"no terminal is left"',
+        "assert!(!composition.layout.path(LayoutKey::Settings).exists());",
+      ],
+    },
+    seen: ["ClearLevel", "ClearData", "settings/clear-data"],
+    absent: ["storage_usage"],
+    says: { gap: "清空数据根" },
+    published: /^storage-usage$|\/data-clear(-boot)?\.ts$/,
+  },
+  "ipc.feedback": {
+    action: "submit_feedback",
+    unserved: 2,
+    seen: ["RuntimeInvariantReport"],
+    absent: ["feedback", "submit_feedback", "export_debug_logs"],
+    says: { gap: "反馈入口" },
+    published: /^(feedback-submit|export-debug-logs)$|\/feedback-ipc\.ts$/,
+  },
+  "ipc.cli": {
+    action: "install_cli",
+    unserved: 1,
+    seen: ["parse", "parse_arguments"],
+    absent: ["install_cli", "cli_installer"],
+    says: { gap: "命令行工具" },
+    published: /^install-cli$|\/cli-installer\.ts$/,
+  },
+}
+
+const MENUS = ["menu_label"]
+const EVERY_PAGE = ["Surface::ALL", "{surface:?}"]
+export const COMMANDS: Record<string, Binding> = {
+  "session.new": {
+    action: "NEW_CHAT",
+    proof: {
+      says: [
+        "press(&host, window, feature_conversation::NEW_CHAT);",
+        "assert_eq!((host.chat(window).unwrap().session, host.draft(window)), (None, String::new()));",
+      ],
+    },
+    says: { gap: "新建对话" },
+  },
+  "project.open": {
+    action: "WorkspaceChoose",
+    proof: {
+      says: [
+        'press(&mut rt, "workspace/choose");',
+        'assert_eq!(text_of(&rt, "workspace/directory").as_deref(), Some(folder.as_str()));',
+      ],
+    },
+    native: /^workspace\.choose$/,
+  },
+  "settings.open": {
+    action: "SurfaceSettings",
+    proof: {
+      says: [
+        "rt.key(KeyEvent { key: Key::Command(','), mods: Mods::CMD });",
+        "assert_eq!(rt.state.surface, Surface::Settings);",
+        "assert_eq!(rt.state.commands.last(), Some(&Command::SurfaceSettings));",
+      ],
+    },
+    seen: EVERY_PAGE,
+  },
+  "window.new": {
+    action: "WindowNew",
+    proof: {
+      says: ["live.rt.key(KeyEvent { key: Key::Command('n'), mods: Mods::CMD });", '"one press opens one window"'],
+    },
+  },
+  "window.close": {
+    action: "window_close_request",
+    proof: { says: ["live.rt.request_close()", '"the host forgets a window that has gone"'] },
+    seen: ["close_window", "closes_by_hiding"],
+  },
+  edit: {
+    action: "EditChord",
+    proof: { says: ['paste(&mut rt, "，世界");', "undo(&mut rt); assert_eq!(host.draft(window), before);"] },
+    seen: ["select_all", "undo", ...MENUS],
+    says: { gap: "撤销" },
+    published: /^edit\./,
+  },
+  "view.zoom": {
+    action: "font_size_control",
+    proof: {
+      says: ["type_font_size(&mut other, 17);", "assert_eq!(host.presented(id_of(rt)).unwrap().font_size, 17);"],
+    },
+    seen: ["font_size"],
+    absent: ["zoom_in", "ZoomIn"],
+    says: { gap: "缩小" },
+    published: /^view\.(resetZoom|zoomIn|zoomOut)$/,
+  },
+  "view.toggleFullscreen": {
+    action: "hide_when_due",
+    proof: { says: ["left_closed.close_in_full_screen();", '"one nobody brought back is hidden"'] },
+    says: { gap: "全屏" },
+  },
+  "window.standard": {
+    action: "menu_label",
+    proof: { says: ['[Label::Minimize, Label::Close].map(named), [Some("最小化"), Some("关闭窗口")]'] },
+    says: { gap: "最小化" },
+    published: /^(window\.(minimize|toggleMaximize)|role:windowMenu)$/,
+  },
+  "app.standard": {
+    action: "ShutdownReport",
+    proof: {
+      says: [
+        "let report = host.shutdown(Duration::from_millis(50));",
+        "assert!(took < Duration::from_millis(500),",
+        "assert_eq!((report.unconfirmed_work, report.work_not_begun), (2, 1),",
+      ],
+    },
+    seen: [...MENUS],
+    says: { gap: "隐藏" },
+    published: /^role:(about|hide|hideOthers|unhide|quit)$/,
+  },
+  "sidebar.toggle": {
+    action: "Columns",
+    proof: {
+      says: [
+        "key(&mut rt, Key::Command('b'), mods);",
+        'assert_eq!(columns(&rt), shown, "{mods:?}");',
+      ],
+    },
+    seen: ["columns("],
+    native: /^(sidebar|rail)\.toggle$/,
+    published: /^(sidebar|rail)\.toggle$/,
+  },
+  "command.palette": {
+    action: "CHAT_SEARCH",
+    proof: {
+      in: "go_back",
+      says: [
+        "Some(feature_conversation::CHAT_SEARCH)",
+        "host.conversation_intent(window, intent).unwrap();",
+        '"it closes with the choice"',
+      ],
+    },
+    says: { gap: "命令面板" },
+  },
+  "session.stop": {
+    action: "ConversationStop",
+    proof: {
+      in: "a_stream_is_shown_and_stopped",
+      says: [
+        'press_only(&mut run.rt, "conversation/stop");',
+        'run.wait("the end of the request to the model", |_| held.hung_up());',
+      ],
+    },
+    seen: ["EngineControl"],
+    says: { gap: "mod+period" },
+    native: /^conversation\.stop$/,
+  },
+  "mode.chat": {
+    action: "SurfaceConversation",
+    proof: { says: ["for surface in Surface::ALL {", '.count(), 1, "{surface:?}")'] },
+    seen: EVERY_PAGE,
+  },
+  "mode.extensions": {
+    action: "SurfaceCustomization",
+    proof: { says: ["for surface in Surface::ALL {", '.count(), 1, "{surface:?}")'] },
+    seen: EVERY_PAGE,
+  },
+  "mode.automations": {
+    action: "SurfaceAutomations",
+    proof: { says: ["for surface in Surface::ALL {", '.count(), 1, "{surface:?}")'] },
+    seen: EVERY_PAGE,
+  },
+  "app.checkForUpdates": {
+    action: "ReleaseManifestV1",
+    proof: {
+      says: [
+        "manifest.admit_update(&expected(BuildChannel::Dev)).unwrap();",
+        "Err(ReleaseVerifyError::SignatureInvalid)",
+      ],
+    },
+    absent: ["check_for_updates", "CheckForUpdates"],
+    says: { gap: "检查更新" },
+  },
+  "logs.export": {
+    action: "export_logs",
+    seen: ["RuntimeInvariantReport"],
+    absent: ["export_debug_logs", "export_logs"],
+    says: { gap: "导出日志" },
+  },
+  "app.relaunch": {
+    action: "LazyEngine",
+    proof: {
+      says: [
+        'Command::new("/bin/kill").args(["-9", &process.pid().to_string()])',
+        "assert!(second.ports().generation > first.ports().generation,",
+      ],
+    },
+    seen: ["shutdown"],
+    says: { gap: "重启应用" },
+  },
+  "view.reload": {
+    action: "WindowShell",
+    proof: { says: ["pages.push(rendered(&rt));", "assert_eq!(drawn_as[0], drawn_as[1],"] },
+    says: { justification: "重新加载网页" },
+    published: /^view\.(reload|toggleDevTools)$/,
+  },
+  "help.links": {
+    action: "I18nCatalog",
+    proof: { says: ["for &message in Message::ALL {", 'assert!(!text.contains("opencode"),'] },
+    seen: ["DesktopMenu"],
+    says: { justification: "议题页" },
+    published: /^https:/,
+  },
+  "data.backup": {
+    action: "restore_from_backup",
+    proof: {
+      says: [
+        "ledger.backup(at).unwrap()",
+        "whole.integrity_check().unwrap();",
+        "assert_eq!(ledger.restore_from_backup(spoiled), Err(PackagesDbError::Integrity));",
+      ],
+    },
+    says: { gap: "导出会话数据库" },
+    published: /^label:.*(会话数据库|备份文件夹)/,
+  },
+  "data.clear": {
+    action: "press_clear",
+    proof: {
+      says: [
+        'press_only(&mut rt, "settings/clear-data");',
+        "ClearPhase::Completed { .. }",
+        "assert_eq!(host.presented(id_of(&other)).unwrap().font_size, 14);",
+      ],
+    },
+    seen: ["ClearData", "begin_clear", "settings/clear-data"],
+    says: { gap: "二次确认" },
+    published: /^label:清除数据/,
+  },
+  "help.static": {
+    action: "menu_label",
+    proof: { says: ['assert_eq!(named(Label::Menu("Help")), None,'] },
+    absent: ["NOTICE"],
+    says: { gap: "开源声明" },
+    published: /^label:(卸载|关于|开源声明)/,
+  },
+  "native.pages": {
+    action: "SurfaceModels",
+    proof: {
+      in: "journey",
+      says: [
+        "press(&mut rt1, Surface::Models.tab_key());",
+        "assert_eq!(host.window(id1).unwrap().surface, Surface::Models);",
+      ],
+    },
+    seen: EVERY_PAGE,
+    native: /^(mode\.models|account\.open)$/,
+    published: /(?!)/,
+  },
+  "native.conversation": {
+    action: "ConversationSend",
+    proof: {
+      says: [
+        'press(&mut rt, "conversation/send");',
+        'until(&mut rt, "the new turn", |_| world.engine.prompts_of("重新开始") == 1);',
+      ],
+    },
+    seen: ["ConversationSendSteer"],
+    says: { gap: "插入" },
+    native: /^(models\.picker\.toggle|conversation\.(send.*|reconcile))$/,
+    published: /(?!)/,
+  },
+  "native.approval": {
+    action: "ApprovalAllowOnce",
+    proof: {
+      in: "a_chat_about_a_clip_that_may_use_the_computer",
+      says: [
+        'press(rt, &card("allow-once"));',
+        'until(rt, "the upload", |_| world.platform.state().uploaded.len() == 1);',
+      ],
+    },
+    seen: ["submit_approval", "ApprovalDismiss"],
+    native: /^approval\./,
+    published: /(?!)/,
+  },
+  "native.page-actions": {
+    action: "AccountSignIn",
+    proof: {
+      says: [
+        'sign_in(&world, &mut rt, "account/sign-in", "acct_a");',
+        'assert_eq!(value(&rt, "account/balance"), yuan(100_000));',
+      ],
+    },
+    seen: ["CustomizationRefresh"],
+    native:
+      /^(theme\.toggle|settings\.repair|account\.sign-(in|out)|automation\.run-now|customization\.refresh|models\.custom\.add)$/,
+    published: /(?!)/,
+  },
+}
+
+export const CALLBACKS: Record<string, Binding> = {
+  "deep-link": {
+    action: "parse_deep_link",
+    proof: {
+      says: [
+        'live.link("codepuppy://settings?section=memory");',
+        "assert_eq!(host.settings_section(window), Some(SettingsSectionTab::Memory));",
+      ],
+    },
+    seen: ["ingest_deep_link", "codepuppy://"],
+    says: { gap: "Info.plist" },
+    published: /^app:(open-url|setAsDefaultProtocolClient)$/,
+  },
+  "single-instance": {
+    action: "claim_instance",
+    proof: {
+      says: [
+        'open_application(program, &spelled, &[&format!("codepuppy://settings?section={section}")]);',
+        "assert_eq!(host.settings_section(window), Some(shown),",
+        "assert_eq!(host.open_windows().len(), 1);",
+      ],
+    },
+    seen: ["HandedLaunch", "claim_data_root"],
+    published: /^app:(requestSingleInstanceLock|second-instance|activate)$/,
+  },
+  "cli-installer": {
+    action: "install_cli",
+    seen: ["parse_arguments"],
+    absent: ["install_cli", "cli_installer"],
+    says: { gap: "命令行工具安装器" },
+    published: /(?!)/,
+  },
+  "feedback-report": {
+    action: "submit_feedback",
+    seen: ["RuntimeInvariantReport"],
+    absent: ["feedback", "submit_feedback"],
+    says: { gap: "反馈报告" },
+    published: /(?!)/,
+  },
+  "data-wipe": {
+    action: "DataRootWiper",
+    proof: { says: ["host.settings_action(window, SettingsAction::ClearData).unwrap();", "assert_eq!(entries(), 0);"] },
+    seen: ["ClearLevel", "ClearData"],
+    says: { gap: "停不下来" },
+    published: /(?!)/,
+  },
+  "sleep-wake": {
+    action: "WakeDetector",
+    proof: { says: ["world.clock.sleep_millis(HOUR / 2);", 'drive(&host, "the end", has_ended);'] },
+    seen: ["CatchUpPolicy", "catch_up", "notify_system_wake"],
+    absent: ["SMAppService", "schtasks", "LaunchdWakes::new"],
+    says: { gap: "睡眠通知" },
+    published: /^power:/,
+  },
+  "shutdown-drain": {
+    action: "release_all",
+    proof: {
+      in: "the_application_ends",
+      says: [
+        "let report = run.host.shutdown(END);",
+        "(report.stopped, report.owned_children_remaining, report.unconfirmed_work), (1, 0, 0)",
+        "assert!(!lives(process.pid()),",
+      ],
+    },
+    seen: ["shutdown", "shutdown_and_drain", "StopOutcome"],
+    published: /^app:(before|will)-quit$/,
+  },
+  "engine-process-gone": {
+    action: "EngineLost",
+    proof: {
+      says: [
+        "world.engine.crash();",
+        'until(&mut rt, "the failure", alert);',
+        'until(&mut rt, "the turn", |_| world.engine.prompts_of("try this") == 1);',
+      ],
+    },
+    seen: ["LazyEngine", "AlreadyExited"],
+    published: /^app:child-process-gone$/,
+  },
+  "renderer-process-gone": {
+    action: "WindowShell",
+    proof: { says: ['assert_eq!(host.job_error(id_of(&other)), None, "the window that did not ask hears nothing");'] },
+    says: { justification: "渲染进程" },
+    published: /^app:render-process-gone$/,
+  },
+  notifications: {
+    action: "SetSound",
+    proof: { says: ['press(&mut rt, &format!("settings/sound-agent-option#{index}"));', '.sounds.agent, "yup-02");'] },
+    absent: ["UNUserNotificationCenter", "NSUserNotification", "show_notification"],
+    says: { gap: "系统通知" },
+    published: /^notification$/,
+  },
+  "login-item": {
+    action: "start_background_schedule_ticker",
+    proof: {
+      says: [
+        "host.start_background_schedule_ticker(Duration::from_millis(2), move || {",
+        "while starts() == 0 {",
+        "assert!(!host.is_ticking());",
+      ],
+    },
+    absent: ["SMAppService", "dyn LoginItemPort"],
+    says: { gap: "登录时启动" },
+    published: /^app:setLoginItemSettings$/,
+  },
+  updater: {
+    action: "ReleaseManifestV1",
+    proof: {
+      says: [
+        "manifest.verify_staged_artifact(zip, ArtifactPlatform::Darwin, &staged).unwrap();",
+        "assert!(manifest.verify_staged_artifact(zip, ArtifactPlatform::Darwin, &swapped).is_err());",
+      ],
+    },
+    seen: ["NotNewer"],
+    absent: ["check_for_updates"],
+    says: { gap: "安装更新" },
+    published: /^autoUpdater$/,
+  },
+}
+
+type Group = (typeof UPSTREAM_GROUPS)[number]
+const INVENTORY = "scripts/native-architecture/upstream-rust-inventory.json"
+const POLICY = "scripts/native-architecture/baseline/architecture.json"
+/**
+ * The group of each component of the plan, and the file that shows the component itself: its manifest in the upstream inventory, or
+ * the pin it comes by. Its group cites that file for that name, so a component does not change its group alone.
+ */
+export const COMPONENTS: Record<(typeof PLAN_COMPONENTS)[number], { group: Group; file: string; names: string }> = {
+  "rune-kit": { group: "rune-ui-primitives", file: POLICY, names: "/pins/rune" },
+  "opencode-ui": {
+    group: "rune-ui-primitives",
+    file: INVENTORY,
+    names: "packages/desktop/crates/opencode-ui/Cargo.toml",
+  },
+  "opencode-pickers": {
+    group: "rune-ui-primitives",
+    file: INVENTORY,
+    names: "packages/desktop/crates/opencode-pickers/Cargo.toml",
+  },
+  "session-view": {
+    group: "rune-ui-primitives",
+    file: INVENTORY,
+    names: "packages/desktop/crates/session-view/Cargo.toml",
+  },
+  "opencode-code-view": {
+    group: "rune-ui-primitives",
+    file: INVENTORY,
+    names: "packages/desktop/crates/opencode-code-view/Cargo.toml",
+  },
+  terminal: { group: "rune-ui-primitives", file: INVENTORY, names: "packages/desktop/crates/terminal/Cargo.toml" },
+  "opencode-feature-composer-input": {
+    group: "rune-ui-primitives",
+    file: INVENTORY,
+    names: "packages/desktop/features/composer-input/Cargo.toml",
+  },
+  "opencode-kit": {
+    group: "engine-server-event-stream",
+    file: INVENTORY,
+    names: "packages/desktop/crates/opencode-kit/Cargo.toml",
+  },
+  "opencode-runtime": {
+    group: "engine-server-event-stream",
+    file: INVENTORY,
+    names: "packages/desktop/crates/opencode-runtime/Cargo.toml",
+  },
+  "opencode-servers": {
+    group: "engine-server-event-stream",
+    file: INVENTORY,
+    names: "packages/desktop/crates/opencode-servers/Cargo.toml",
+  },
+  ai: { group: "rust-ai-sdk-candidate", file: INVENTORY, names: "packages/ai-rs/crates/opencode-ai/Cargo.toml" },
+}
+
+const PROBE_267 = `${dirname(receiptOf("probe-manifest.json"))}/`
+/** What the probe of 2.6.7 recorded of one part of the engine. */
+const of267 = (recorded: string) => `^${PROBE_267}probe-manifest\\.json#/t06/(${recorded})$`
+const PORT_267 = `${dirname(receiptOf("t06-evidence.json"))}/`
+/** That 2.6.7 came in by its own commit, and that nothing upstream was changed without being on the list. */
+const TAKEN_267 = `^${PORT_267}t06-evidence\\.json#/(upstream/ancestryRecorded|takeovers/unregistered)$`
+/** A file of this checkout and what stands in it. */
+type Source = { file: string; contains: string[] }
+export type UpstreamBinding = Binding & {
+  /** What its component is called. */
+  component: string
+  /** What uses it, and by what: each is cited, and nothing else is. */
+  consumers: Source[]
+  /** Where its probes and its recorded facts (`file#pointer`) are. */
+  probes: RegExp
+  facts: RegExp
+}
+export const UPSTREAM: Record<Group, UpstreamBinding> = {
+  "rune-ui-primitives": {
+    action: "DesktopTheme",
+    proof: {
+      says: [
+        "let way = a11y_node(&rt, surface.tab_key()).unwrap();",
+        'assert_eq!((way.role(), is_shown), (A11yRole::Button, Some(true)), "{surface:?}");',
+        "pages.push(rendered(&rt));",
+      ],
+    },
+    seen: ["I18nCatalog", "A11yNodeKey"],
+    says: { hold: "Rune 基础件" },
+    component: "Rune",
+    consumers: [
+      { file: "codepuppy-desktop/Cargo.toml", contains: ["https://github.com/anomalyco/rune"] },
+      { file: "codepuppy-desktop/crates/codepuppy-ui/Cargo.toml", contains: ["rune = { workspace = true }"] },
+    ],
+    probes: /\/upstream-rust-inventory\.json$/,
+    facts: /\/architecture\.json#\/pins\//,
+  },
+  "agent-turn-orchestration": {
+    action: "EngineControl",
+    proof: {
+      in: "a_stream_is_shown_and_stopped",
+      says: [
+        'run.send("tell a long story");',
+        'press_only(&mut run.rt, "conversation/stop");',
+        'run.idle("the end of the turn");',
+      ],
+    },
+    seen: ["RuntimeState"],
+    says: { hold: "回合编排" },
+    component: "回合编排",
+    consumers: [
+      { file: "packages/core/src/session/runner/step.ts", contains: ["llm.stream"] },
+      { file: "packages/ext/engine/engine-embed.ts", contains: ["@opencode/server/process"] },
+    ],
+    probes: new RegExp(`^${PORT_267}README\\.md$`),
+    facts: new RegExp(`${TAKEN_267}|/readiness-report\\.json#/candidate/engine$`),
+  },
+  "model-protocol-streaming": {
+    action: "SseParser",
+    proof: {
+      in: "a_stream_is_shown_and_stopped",
+      says: [
+        'held.say("once");',
+        'run.wait("the first piece", |rt| shows(rt, "once"));',
+        'held.say(" upon");',
+        'run.wait("the second piece", |rt| shows(rt, "once upon"));',
+      ],
+    },
+    seen: ["reasoning", "assistantMessageID"],
+    says: { hold: "TypeScript AI SDK", gap: "流式回答" },
+    component: "模型协议",
+    consumers: [
+      { file: "packages/core/src/session/model-request.ts", contains: ["@opencode/ai/effect"] },
+      { file: "packages/core/src/aisdk.ts", contains: ["@ai-sdk/provider"] },
+    ],
+    probes: /^packages\/core\/test\/session-runner-recorded\.test\.ts$/,
+    facts: /\/t12-evidence\.json#\/ac03Status$|\/readiness-report\.json#\/candidate\/engine$/,
+  },
+  "engine-model-registration": {
+    action: "ModelsService",
+    proof: {
+      in: "the_other_models_answer_where_they_are",
+      says: [
+        "run.choose_model(kind, name);",
+        "assert_eq!((last.host.as_str(), last.bearer.as_deref()), (host, Some(secret)));",
+      ],
+    },
+    seen: ["EngineModelFacts"],
+    says: { hold: "注册了哪些模型" },
+    component: "模型注册",
+    consumers: [
+      { file: "codepuppy-desktop/crates/codepuppy-contracts/src/models.rs", contains: ["EngineModelFacts"] },
+      { file: "codepuppy-desktop/crates/codepuppy-engine/src/ports.rs", contains: ['&["api", "model"]'] },
+      { file: "packages/protocol/src/groups/model.ts", contains: ['"/api/model"'] },
+    ],
+    probes: new RegExp(`^${PROBE_267}README\\.md$`),
+    facts: new RegExp(of267("runtimeProbe/(notCovered/5|observed/extState)")),
+  },
+  "builtin-tool-execution": {
+    action: "compile_seatbelt_profile",
+    proof: {
+      in: "folders_outside_the_project",
+      says: [
+        '("call_outside", "write", input)',
+        '("call_revised", "shell", shell)',
+        'assert_eq!(std::fs::read_to_string(&notes).unwrap(), "outside\\nrevised\\n");',
+      ],
+    },
+    seen: ["WriteProbe", "SANDBOX_EXEC", "unsandboxed", "conversation/approval"],
+    says: { hold: "codepuppy-fence", gap: "在围栏里走过" },
+    component: "工具执行",
+    consumers: [
+      { file: "packages/core/src/tool/plugin/shell.ts", contains: ['export const name = "shell"'] },
+      { file: "packages/core/src/tool/plugin/read.ts", contains: ['export const name = "read"'] },
+      { file: "packages/core/src/tool/plugin/edit.ts", contains: ['export const name = "edit"'] },
+      { file: "packages/core/src/tool/plugin/write.ts", contains: ['export const name = "write"'] },
+      { file: "packages/core/src/tool/plugin/glob.ts", contains: ['export const name = "glob"'] },
+      { file: "packages/core/src/tool/plugin/grep.ts", contains: ['export const name = "grep"'] },
+      { file: "packages/ext/host/main/execution-file-worker.ts", contains: ["localFiles"] },
+      { file: "packages/ext/engine/execution-local-files.js", contains: ["localFiles"] },
+      { file: "packages/ext/host/main/execution-host.ts", contains: ["createExecutionFileClient"] },
+    ],
+    probes: /\/process-fence-engine\.test\.ts$/,
+    facts: new RegExp(of267("trialMerge/takeoverPathsConflicting|runtimeProbe/notCovered/1")),
+  },
+  "generic-mcp-runtime": {
+    action: "ConnectionState",
+    proof: {
+      in: "a_connector_asks_the_user",
+      says: [
+        '("return await tools.calendar.ask_day({})", format!("answer to {call}"));',
+        'assert!(run.told().contains("the user said friday"),',
+      ],
+    },
+    seen: ["ConnectorState", "EngineConnectors", "bind_plugin_mcp", "mcpServers"],
+    says: { hold: "MCP 协议", gap: "MCP 任务" },
+    component: "MCP",
+    consumers: [
+      { file: "packages/core/src/mcp/index.ts", contains: ["@opencode/MCP"] },
+      { file: "packages/core/src/mcp/client.ts", contains: ["export const connect = "] },
+      { file: "packages/ui-mac/src/main/plugin-mcp-proxy.ts", contains: ["bindPluginMcpProxy"] },
+    ],
+    probes: /\/plugin-mcp-proxy\.test\.ts$/,
+    facts: new RegExp(of267("runtimeProbe/notCovered/[25]")),
+  },
+  "plugin-api-execution": {
+    action: "HostCodeSupervisor",
+    proof: {
+      says: [
+        "let first = begin(11);",
+        "assert!(matches!(first, HostCodeBeginReply::Admitted(_)),",
+        "assert_eq!(begin(12), HostCodeBeginReply::Refused(HostCodeError::Quarantined));",
+      ],
+    },
+    seen: ["allow_consent", "begin_host_code", "customization/quarantined", "SupervisorEvent"],
+    says: { hold: "host-code-supervisor", gap: "第三方插件" },
+    component: "插件接口",
+    consumers: [
+      { file: "packages/ext/src/plugin.ts", contains: ['import type { Plugin } from "@opencode/plugin"'] },
+      { file: "packages/core/src/plugin/supervisor.ts", contains: ["plugin-supervisor"] },
+      { file: "packages/ui-mac/src/main/host-code-supervisor.ts", contains: ["createHostCodeSupervisor"] },
+    ],
+    probes: /\/host-code-supervisor\.scenario\.test\.ts$/,
+    facts: new RegExp(of267("runtimeProbe/(notCovered/5|observed/pluginCount)")),
+  },
+  "session-history-persistence": {
+    action: "read_messages",
+    proof: {
+      in: "the_next_start",
+      says: [
+        'run.wait("the past chats", |rt| entries(rt, CHATS).iter().any(|title| title == TITLE));',
+        'assert_eq!(machine.gateway.calls(), calls, "reading it asks no model");',
+        'assert!(said.iter().any(|text| text.contains("the notes say friday")),',
+      ],
+    },
+    seen: ["opencode.db", "HistoryMessage", "CHAT_SEARCH", "ListedChat"],
+    says: { hold: "opencode.db", gap: "迁移" },
+    component: "会话历史",
+    consumers: [
+      { file: "packages/core/src/database/migration.ts", contains: ['CREATE TABLE ${sql.identifier("migration")}'] },
+      { file: "packages/core/src/database/database.ts", contains: ["@opencode/storage/Database"] },
+      { file: "packages/core/src/permission/saved.ts", contains: ["@opencode/PermissionSaved"] },
+    ],
+    probes: /\/engine-db-records\.engine\.test\.ts$/,
+    facts: new RegExp(of267("runtimeProbe/notCovered/3")),
+  },
+  "engine-config-interpretation": {
+    action: "project_user_engine_config",
+    proof: {
+      in: "the_other_models_answer_where_they_are",
+      says: [
+        '[("byok", "deepseek-flash", DEEPSEEK), ("custom", LARGE, LAB)]',
+        "assert_eq!((last.host.as_str(), last.bearer.as_deref()), (host, Some(secret)));",
+      ],
+    },
+    seen: ["EngineConfigFiles", "BEHAVIOR", "LayoutKey::Config", "ManagedEngineConfig"],
+    says: { hold: "引擎解释配置" },
+    component: "引擎配置",
+    consumers: [
+      { file: "packages/core/src/config.ts", contains: ["@opencode/Config"] },
+      { file: "packages/ext/host/main/codepuppy-config-injection.ts", contains: ["CodePuppyConfigInjectionFailure"] },
+    ],
+    probes: /\/config-injection-throat\.test\.ts$/,
+    facts: new RegExp(of267("runtimeProbe/observed/injectionLine")),
+  },
+  "engine-server-event-stream": {
+    action: "EventByteStream",
+    proof: {
+      in: "a_broken_stream_is_caught_up",
+      says: [
+        "(before.len(), break_connections_to(port)), (1, 1)",
+        'run.answered("they lived happily");',
+        "after.len() == 1 && after.keys().all(|socket| !before.contains_key(socket))",
+      ],
+    },
+    seen: ["SseParser", "EngineHttpClient", "StartFailed", "disconnected", "the event stream"],
+    says: { hold: "断开事件流" },
+    component: "事件流",
+    consumers: [
+      { file: "packages/ext/host/main/sidecar.ts", contains: ["installExecutionHost"] },
+      { file: "packages/server/src/process.ts", contains: ["ServerProcess.start"] },
+      { file: "packages/server/src/event-feed.ts", contains: ["EventFeed"] },
+    ],
+    probes: new RegExp(`^${PORT_267}README\\.md$|/engine-runtime\\.ts$|/upstream-rust-inventory\\.json$`),
+    facts: new RegExp(`${TAKEN_267}|/readiness-report\\.json#/candidate/node$`),
+  },
+  "rust-ai-sdk-candidate": {
+    action: "LocalModelStream",
+    proof: {
+      says: [
+        "prepare_call(spec(byok(), ModelSource::Byok), &credentials).unwrap_err(),",
+        "ModelStreamError::MissingCredential { route: RouteKind::Byok }",
+      ],
+    },
+    seen: ["MissingCredential"],
+    says: { hold: "ADR-037#switch", gap: "没有进入生产" },
+    component: "Rust AI SDK",
+    consumers: [
+      { file: "scripts/native-sdk-probe/verify-t12.ts", contains: ["switchAxes"] },
+      { file: "packages/codepuppy-engine-native/src/call.rs", contains: ["opencode_ai"] },
+    ],
+    probes: /^scripts\/native-sdk-probe\/|\/upstream-rust-inventory\.json$/,
+    facts:
+      /\/t12-evidence\.json#\/(capabilityInventory|switchAxes)\/|\/probe-manifest\.json#\/t07\/|\/rust-workspaces\.json#\/classes\/engineNative\//,
+  },
+}
+
+/** What an authority is proven by on the engine's side alone, for the code that runs there. */
+export const ENGINE_SIDE = "只有引擎侧的 TypeScript 用例证明。这部分代码随引擎在受管 sidecar 里运行"
+/**
+ * `crate` is the one that carries the authority here, where it is not the crate that writes its role (`writers` of the architecture
+ * baseline): there the role decides, and this decision of it is kept somewhere else.
+ */
+export const AUTHORITIES: Record<string, Binding & { crate?: string }> = {
+  "unattended-run-permissions": {
+    action: "AUTOMATIC_AGENT",
+    proof: { says: ["assert_eq!(desk.host.pending_approvals(), [],", '(of_run.session_id.as_str(), Some("build"))'] },
+    seen: ["unattended"],
+    says: { closure: "无人值守名单" },
+    crate: "codepuppy-automation",
+  },
+  "tool-policy-execution-gate": {
+    action: "project_user_engine_config",
+    proof: {
+      in: "nothing_is_written_when_only_reading",
+      says: [
+        'run.asks_for("write a file", ("call_write", "write", write), "answer to a refused write");',
+        "assert!(!written.exists());",
+      ],
+    },
+    seen: ["echo c5-deny"],
+    says: { gap: "先于其他钩子" },
+    crate: "codepuppy-engine",
+  },
+  "tool-policy-three-state-ask": {
+    action: "submit_approval",
+    proof: {
+      in: "a_prompt_with_a_file",
+      says: [
+        "let asked = run.card();",
+        '"nothing goes on before the answer"',
+        'press(&mut run.rt, &card("allow-once"));',
+      ],
+    },
+    seen: ["conversation/approval", "pending_approvals"],
+    says: { gap: "询问会等用户" },
+    crate: "codepuppy-desktop",
+  },
+  "tool-policy-document": {
+    action: "ToolPolicyRecord",
+    proof: {
+      says: ['assert_eq!(ask("save", records.clone()), json!({ "ok": true }));', "assert_eq!(saved(), first);"],
+    },
+    seen: ["tool_policy_document"],
+    says: { gap: "整份文档" },
+  },
+  "tool-policy-partitions": {
+    action: "partition_of",
+    proof: {
+      says: [
+        'bootstrap.policy_account.expect("somebody is signed in");',
+        'document["partitions"].as_object().unwrap().keys().collect::<Vec<_>>(), [&told]',
+      ],
+    },
+    seen: ["project_of"],
+    says: { closure: "账户分区" },
+  },
+  "tool-policy-tier-default": {
+    action: "PermissionTier",
+    proof: {
+      in: "nothing_is_written_when_only_reading",
+      says: ["assert_eq!(run.tier(), Some(Message::permission_tier(PermissionTier::Auto).key()));"],
+    },
+    seen: ["TIER_BUTTON", "FullUnsandboxed", "{name}: one tier throughout"],
+    says: { closure: "默认值" },
+    crate: "codepuppy-contracts",
+  },
+  "composer-tier-matrix": {
+    action: "tier_nodes",
+    proof: {
+      in: "folders_outside_the_project",
+      says: [
+        "run.choose_tier(PermissionTier::Auto);",
+        "run.choose_tier(PermissionTier::FullUnsandboxed);",
+        'assert_eq!(std::fs::read_to_string(&everywhere).unwrap(), "free\\n");',
+      ],
+    },
+    seen: ["TIER_BUTTON", "UNSANDBOXED_AGENT"],
+    says: { closure: "四档选择器" },
+    crate: "feature-conversation",
+  },
+  "tool-policy-settings-api": {
+    action: "write_tool_policy",
+    proof: {
+      says: [
+        "for refused in [twice,",
+        'assert!(answer["error"].is_string() && answer.get("ok").is_none(),',
+        'let put_aside = ask("reset", Value::Null);',
+      ],
+    },
+    seen: ["bindingDigest"],
+    says: { closure: "工具策略写入", gap: "按工具改策略" },
+    crate: "codepuppy-desktop",
+  },
+  "adr041-display-snapshot": {
+    action: "ToolDisplaySnapshotV1",
+    proof: {
+      says: [
+        'None, "nothing vouches for it yet"',
+        'assert_eq!((shown.canonical_id.as_str(), shown.provenance()), ("builtin:opencode:shell", ToolProvenance::Builtin));',
+      ],
+    },
+    seen: ["TrustedBinding"],
+    says: { gap: "快照" },
+    crate: "codepuppy-session",
+  },
+  "adr033-receipt-premises": {
+    action: "canonical_permission_fingerprint",
+    proof: {
+      in: "what_is_planted_in_the_engine_allows_nothing",
+      says: [
+        'assert!(planted.starts_with("1 [") && planted.contains("allow"),',
+        "let asked = run.card();",
+        'assert!(!marker.exists(), "it did not run");',
+      ],
+    },
+    seen: ["fingerprint", "StaleFence"],
+    says: { gap: "指纹" },
+  },
+  "adr033-decision-receipt": {
+    action: "PermissionsService",
+    proof: {
+      in: "a_prompt_with_a_file",
+      says: [
+        'press(&mut run.rt, &card("allow-once"));',
+        'run.follow("first prompt, allowed once", Some(&asked), "call_once");',
+      ],
+    },
+    seen: ["DecisionPendingReconciliation", "conversation/approval"],
+    says: { gap: "重放原决定" },
+  },
+  "permission-session-grant": {
+    action: "CapabilityRulesDocument",
+    proof: {
+      in: "a_command_is_allowed_for_good",
+      says: [
+        'press(&mut run.rt, &card("allow-always"));',
+        'run.follow("third prompt, allowed by the rule", None, "call_ruled");',
+      ],
+    },
+    seen: ["persistable_rules_for_call", "save_rules", "PolicyInputs", "conversation/approval"],
+    says: { closure: "始终允许" },
+  },
+  "engine-db-records-not-honoured": {
+    action: "opencode.db",
+    proof: {
+      in: "what_is_planted_in_the_engine_allows_nothing",
+      says: [
+        '"insert into permission(id, project_id, action, resource, time_created, time_updated)',
+        'assert!(!marker.exists(), "it did not run");',
+      ],
+    },
+    says: { closure: "引擎的库", gap: "库里的其他记录" },
+    crate: "codepuppy-storage",
+  },
+  "plan-directory-in-engine-data": {
+    action: "resolve_engine_storage_paths",
+    proof: {
+      in: "plans_and_planted_sources",
+      says: [
+        'let plan = storage.data.join("plan/plan.md");',
+        'assert_eq!(std::fs::read_to_string(&plan).unwrap(), "a plan",',
+      ],
+    },
+    says: { closure: "计划", gap: "plan 代理" },
+    crate: "codepuppy-storage",
+  },
+  "stored-credentials-in-memory": {
+    action: "CredentialTable",
+    proof: {
+      says: [
+        "account.settle_renewal(ticket_id, epoch, renewed).unwrap();",
+        'assert_eq!((second, machine.traffic.starts.load(Ordering::SeqCst)), (first, 1), "the engine goes on");',
+        "assert_eq!(bearers(&machine.model), [signed_in.as_str(), &renewed]);",
+      ],
+    },
+  },
+  "adr041-history-display-conversion": {
+    action: "ToolDisplaySnapshotV1",
+    proof: {
+      says: [
+        "tool_event(ToolOrigin::Mcp, cloud(0xab), ToolCallStatus::Completed)",
+        "assert_eq!((card.origin, card.authority.clone()), (ToolOrigin::Plugin, cloud(0xab)));",
+      ],
+    },
+    seen: ["HistorySnapshot"],
+    says: { closure: "历史", gap: "转换" },
+  },
+  "l1r-platform-credential-header": {
+    action: "TokenPurpose",
+    proof: {
+      says: [
+        'turn.authorization.unwrap().replace("Bearer ", "")',
+        "assert_eq!(bearers(&machine.model), [signed_in.as_str()]);",
+      ],
+    },
+  },
+  "l1r-telemetry-credential": {
+    action: "PASSED",
+    proof: {
+      says: [
+        "assert_eq!(ambient, []);",
+        'assert_eq!(*credential, credential_of(line, subject, serial), "{line}");',
+        "without_account(host_of(&rt));",
+      ],
+    },
+    seen: ["OPENCODE_CONFIG_DIR"],
+    says: { closure: "遥测" },
+  },
+  "l1r-review-turn-supply": {
+    action: "SessionService",
+    proof: {
+      says: [
+        "pick(&host, window, PermissionTier::ReadOnly);",
+        'Some(READONLY_AGENT), "{text}");',
+        '(&files, Some(&model())), "{text}");',
+      ],
+    },
+    says: { closure: "审查回合", gap: "审查过" },
+  },
+  "chat-install-main-owned": {
+    action: "request_from_chat",
+    proof: {
+      in: "an_extension_is_installed_from_the_chat",
+      says: [
+        '("call_install", "codepuppy_hub_install", install)',
+        'press_only(&mut run.rt, "customization/request-confirm");',
+        'installed(machine) == ["package:dev-kit"]',
+      ],
+    },
+    seen: ["customization/request"],
+    says: { closure: "安装请求", gap: "codepuppy.hub.request.request" },
+    crate: "codepuppy-desktop",
+  },
+  "sidecar-stop-drains": {
+    action: "stop_all",
+    proof: {
+      in: "the_application_ends",
+      says: ["let report = run.host.shutdown(END);", "assert!(!lives(process.pid()),"],
+    },
+    seen: ["shutdown", "shutdown_and_drain", "drain"],
+  },
+  "project-file-change-events": {
+    action: "filesystem.changed",
+    proof: {
+      says: [
+        "EngineLiveNotification::FolderChanged { event, directory, file }",
+        'assert!(!host.folder_changed(&change), "the folder has heard of it");',
+      ],
+    },
+    seen: ["FolderChanged"],
+    says: { closure: "filesystem.changed", gap: "事件由测试引擎" },
+  },
+  "project-agent-permissions": {
+    action: "ProjectConfigViewReply",
+    proof: {
+      says: [
+        'ProjectConfigViewReply::new(dir("/work/repo"), false, sections());',
+        'assert_eq!(withheld, ["evil", "plugin-x", "deploy"]);',
+      ],
+    },
+    says: { gap: "只读代理" },
+    crate: "codepuppy-engine",
+  },
+  "provider-allowlist": {
+    action: "preflight_block_reason",
+    proof: {
+      in: "the_other_models_answer_where_they_are",
+      says: [
+        "run.choose_model(kind, name);",
+        "assert_eq!((last.host.as_str(), last.bearer.as_deref()), (host, Some(secret)));",
+      ],
+    },
+    seen: ["models/picker", "SetByokKey"],
+    says: { gap: "名单" },
+  },
+  "project-opencode-config-trust": {
+    action: "grant_project_trust",
+    proof: {
+      says: [
+        "assert!(!trusted(&rt, &directory));",
+        'press(&mut rt, "customization/project-trust-allow");',
+        "assert!(trusted(&rt, &directory));",
+      ],
+    },
+    seen: ["trusted"],
+    crate: "codepuppy-desktop",
+  },
+  "package-disable-pending-mcp-requests": {
+    action: "set_enabled",
+    proof: {
+      says: [
+        'press(&mut rt, "customization/detail-enabled");',
+        'assert_eq!(denied(), ["apr_1", "apr_2"]);',
+        '"each is settled once"',
+      ],
+    },
+    seen: ["waits_in", "report_host_code_crash"],
+    says: { closure: "只被拒绝一次", gap: "停用过包" },
+    crate: "codepuppy-desktop",
+  },
+  "plugin-local-mcp": {
+    action: "LocalProcess",
+    proof: {
+      in: "a_connector_is_imported",
+      says: [
+        'let file = json!({ "mcpServers": { "calendar": { "command": runtime, "args": [program] } } });',
+        'run.wait("the connector", |rt| element(rt, "customization/installed-item").is_some());',
+        'assert!(run.told().contains("the user said friday"),',
+      ],
+    },
+    seen: ["mcpServers", "IMPORT_KEY"],
+    says: { closure: "本机连接器" },
+  },
+  "plugin-hook-elicitation": {
+    action: "ElicitationVerdict",
+    proof: {
+      says: [
+        "press(&host, window, ELICITATION_SUBMIT);",
+        'assert_eq!((told, waiting_questions(&host)), (vec![String::from("frm_1")], Vec::new()));',
+      ],
+    },
+    says: { closure: "钩子提的问题", gap: "由插件钩子发起" },
+    crate: "codepuppy-session",
+  },
+  "plugin-language-services": {
+    action: "tell_opened_files",
+    proof: {
+      says: [
+        'host.install_package(&with_language_service("pyright")).unwrap();',
+        'assert_eq!(bench.heard(OPENED), [told("one.py")],',
+        "assert_eq!(bench.heard(OPENED).len(), 3);",
+      ],
+    },
+    says: { closure: "codepuppy.package.lsp.open", gap: "语言服务" },
+    crate: "codepuppy-desktop",
+  },
+  "mcp-elicitation-reaches-user": {
+    action: "form.created",
+    proof: {
+      in: "a_connector_asks_the_user",
+      says: [
+        'run.wait("the question", |rt| element(rt, elicitation_input(0)).is_some());',
+        "press(&mut run.rt, ELICITATION_SUBMIT);",
+        'assert!(run.told().contains("the user said friday"),',
+      ],
+    },
+    seen: ["ELICITATION_SUBMIT"],
+    says: { closure: "重新查找", gap: "本机连接器提问" },
+    crate: "codepuppy-engine",
+  },
+  "engine-data-config-sovereignty": {
+    action: "plan_instructions",
+    proof: {
+      says: [
+        'identity: told(IDENTITY).includes("You are running inside **Code Puppy**"), behavior: told(BEHAVIOR) === guidance',
+        "expect(instructions.identity && instructions.behavior,",
+      ],
+    },
+    seen: ["BEHAVIOR", "engine_storage"],
+    says: { closure: "身份与行为说明", gap: "说明" },
+  },
+  "execution-fence-scope": {
+    action: "compile_seatbelt_profile",
+    proof: {
+      in: "folders_outside_the_project",
+      says: [
+        'assert_eq!(asked.action, "external_directory");',
+        "assert!(!everywhere.exists());",
+        "run.choose_tier(PermissionTier::FullUnsandboxed);",
+        'assert_eq!(std::fs::read_to_string(&everywhere).unwrap(), "free\\n");',
+      ],
+    },
+    seen: ["fence-revision", "UNSANDBOXED_AGENT", "WriteProbe", "SANDBOX_EXEC", "LiveFence"],
+    says: { gap: "FullUnsandboxed" },
+  },
+  "runtime-plugin-admission": {
+    action: "prepare_runtime",
+    proof: {
+      says: [
+        'press(&mut rt, "customization/consent-allow");',
+        "HostCodeBeginReply::Refused(HostCodeError::IntegrityMismatch)",
+        "HostCodeBeginReply::Refused(HostCodeError::Quarantined)",
+      ],
+    },
+    seen: ["HOST_CODE_CAPABILITY"],
+    says: { gap: "绑定到来源" },
+  },
+  "mcp-2026-skills-and-tasks": {
+    action: "SkillConsents",
+    proof: {
+      says: [
+        'assert_eq!(consent(&rt, observe(b"one")), "unapproved");',
+        'assert_eq!(consent(&rt, read()), "approved");',
+      ],
+    },
+    says: { closure: "连接器技能", gap: "MCP 任务" },
+  },
+  "mcp-local-first-use-start": {
+    action: "reclaim_idle_connectors",
+    proof: {
+      in: "measure",
+      says: [
+        'let known = numbered(|index| matches!(handle.connector(&format!("connector-{index}"), None), Ok(Some(_))));',
+        'counted.add(Z::UnusedPluginProcesses, "connector programs that ran", count(started));',
+      ],
+    },
+    seen: ["EngineConnectors", "manifest_scans"],
+    crate: "codepuppy-desktop",
+  },
+  "location-viewed-not-idle": {
+    action: "folder_viewed",
+    proof: {
+      says: ["let viewed = told();", "let [directory] = viewed.as_slice() else", 'assert_eq!(told(), viewed, "opening: {is_opening}");'],
+    },
+    seen: ["codepuppy.location-view", "viewed"],
+    says: { closure: "正被查看", gap: "不回收该目录" },
+  },
+  // On the engine's side, and with a reason of their own: no engine runs a check of this repository or the start of its tests.
+  "mcp-declared-tools-before-connect": {
+    action: "",
+    says: { closure: "office-mcp/tools.json", gap: "Office 连接器" },
+  },
+  "adr043-owned-file-predicate": { action: "", says: { gap: "north-star-guard.sh" } },
+  "test-isolation-default": { action: "", says: { gap: "test-isolation/preload.ts" } },
+}
+
+/**
+ * `corrects` are the facts of the earlier readiness report that a correction takes back, and `requires` each place of the product that
+ * says otherwise now: without one of them it is an opinion.
+ */
+export const CORRECTIONS: Record<string, { says: string; corrects: string[]; requires: Source[] }> = {
+  "execution-fence-scope": {
+    says: "一次批准多个文件夹",
+    corrects: ["/authorities/[id=execution-fence-scope]/level", "/authorities/[id=execution-fence-scope]/gaps"],
+    requires: [
+      { file: "codepuppy-desktop/crates/codepuppy-engine/src/sidecar_wire.rs", contains: ["fence-revision"] },
+      { file: "codepuppy-desktop/crates/codepuppy-engine/src/managed.rs", contains: ["revise_fence"] },
+      {
+        file: "codepuppy-desktop/apps/desktop/src/composition/managed_engine.rs",
+        contains: ["LiveFence", "revise_fence"],
+      },
+      {
+        file: "codepuppy-desktop/crates/codepuppy-permissions/src/unfence.rs",
+        contains: ["UNSANDBOXED_AGENT", "may_leave_fence"],
+      },
+      { file: "codepuppy-desktop/apps/desktop/src/application/sidecar_answers.rs", contains: ["unfence"] },
+    ],
+  },
+  "execution-host-is-bundled": {
+    says: "execution-host.ts",
+    corrects: ["/authorities/[id=execution-fence-scope]/carriedBy"],
+    requires: [
+      { file: "packages/ext/host/main/sidecar.ts", contains: ["await installExecutionHost("] },
+      { file: "packages/ext/host/main/execution-host.ts", contains: ["export async function installExecutionHost"] },
+      { file: "scripts/native-package/engine-runtime.ts", contains: ['"host/main/sidecar.ts"'] },
+      { file: "scripts/native-package/candidate.ts", contains: ["sidecar.js"] },
+    ],
+  },
+  "tool-policy-partitions": {
+    says: "policy_account",
+    corrects: ["/authorities/[id=tool-policy-partitions]/gaps"],
+    requires: [
+      {
+        file: "codepuppy-desktop/crates/codepuppy-permissions/src/partitions.rs",
+        contains: ["pub fn policy_account"],
+      },
+      { file: "codepuppy-desktop/apps/desktop/src/composition/managed_engine.rs", contains: ["policy_account"] },
+      { file: "codepuppy-desktop/crates/codepuppy-engine/src/sidecar_wire/launch.rs", contains: ["policy_account"] },
+    ],
+  },
+  "unattended-run-permissions": {
+    says: "publish_unattended",
+    corrects: ["/authorities/[id=unattended-run-permissions]/gaps"],
+    requires: [
+      { file: "codepuppy-desktop/crates/codepuppy-automation/src/lib.rs", contains: ["AUTOMATIC_AGENT", '"build"'] },
+      { file: "codepuppy-desktop/apps/desktop/src/composition/engine.rs", contains: ["publish_unattended"] },
+      {
+        file: "codepuppy-desktop/apps/desktop/src/application/automation_host.rs",
+        contains: ["publish_unattended", "workspace_directory"],
+      },
+    ],
+  },
+}

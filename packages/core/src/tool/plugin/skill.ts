@@ -22,9 +22,8 @@ export const Input = Schema.Struct({
 })
 
 const LoadOutput = Schema.Struct({
-  name: Skill.Name,
   directory: Schema.String,
-  output: Schema.String,
+  content: Schema.String,
 })
 const ListOutput = Schema.Struct({
   skills: Schema.Array(Schema.Struct({ id: Schema.String, name: Schema.String, description: Schema.optional(Schema.String) })),
@@ -79,20 +78,29 @@ export const Plugin = {
                 }
                 return { output: listed, content: listText(listed), metadata: {} }
               }
-              const id = input.id
-              if (!id) return yield* new ToolFailure({ message: 'The skill ID is required for action "load"' })
-              // Permission comes before a remote skill is fetched; only a known skill asks.
-              if (!(yield* skills.describe(id))) return yield* unableToLoad(id)
+              if (!input.id) return yield* new ToolFailure({ message: 'The skill ID is required for action "load"' })
+              const requested = input.id
+              // Permission comes before a remote skill is fetched; only a known skill asks. A resolver may know the address
+              // of one that is not listed.
+              const id = (yield* skills.describe(requested))
+                ? requested
+                : (yield* skills.resolve(requested).pipe(Effect.mapError((error) => unableToLoad(requested, error))))?.id
+              if (!id) return yield* unableToLoad(requested)
               yield* permission
-                .assert({ action: name, resources: [id], save: [id], ...Permission.invocation(context) })
+                .assert({ action: name, ...(yield* skills.approval(id)), ...Permission.invocation(context) })
                 .pipe(Effect.mapError((error) => unableToLoad(id, error)))
               const skill = yield* skills.load(id).pipe(Effect.mapError((error) => new ToolFailure({ message: error.message, error })))
               if (!skill) return yield* unableToLoad(id)
-              const output = yield* Effect.gen(function* () {
-                const files = yield* skills.files(skill.id)
-                return { name: skill.name, ...(yield* Skill.prepare(fs, skill, files)) }
+              // The remote body was verified by `load`; a local one may still be read from its source on first use.
+              const local = (yield* skills.describe(id))?.origin.kind === "local"
+              const { directory, output: content } = yield* Effect.gen(function* () {
+                return yield* Skill.prepare(
+                  fs,
+                  local ? { ...skill, content: yield* skills.instructions(skill.id) } : skill,
+                  yield* skills.files(skill.id),
+                )
               }).pipe(Effect.mapError((error) => unableToLoad(id, error)))
-              return { output, content: output.output, metadata: { name: output.name, directory: output.directory } }
+              return { output: { directory, content }, content, metadata: { name: skill.name, directory } }
             }),
         }),
       )

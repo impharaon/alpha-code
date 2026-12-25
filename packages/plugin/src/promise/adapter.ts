@@ -1,3 +1,4 @@
+import { Session } from "@opencode/schema/session"
 import { Tool } from "@opencode/schema/tool"
 import type { Rpc } from "@opencode/schema/rpc"
 import type { OpenCodeEvent } from "@opencode/client"
@@ -7,10 +8,9 @@ import { EXECUTION_ORIGIN_KEY, ExecutionScope, isExecutionOrigin } from "@openco
 import type { Scope } from "effect"
 import { HttpApiEndpoint, HttpApiSchema } from "effect/http-api"
 import { define } from "../effect/plugin.js"
-import type { ToolFailures, ToolHooks } from "../effect/tool.js"
 import { AssertInput } from "../permission.js"
 import type { Plugin } from "./plugin.js"
-import type { Info } from "./tool.js"
+import type { Info, ToolHooks } from "./tool.js"
 import type { RpcDomain, RpcHandlers } from "./rpc.js"
 
 type HostRegistration = { readonly dispose: Effect.Effect<void> }
@@ -30,6 +30,9 @@ interface CompiledEndpoint {
 
 const compiledEndpoints = new WeakMap<object, CompiledEndpoint>()
 const JsonInput = Schema.fromJsonString(Schema.Unknown)
+const isMissingSession = Schema.is(
+  Schema.Struct({ _tag: Schema.Literal("Session.NotFoundError"), sessionID: Session.ID }),
+)
 
 interface HostRpcCallContext {
   readonly error: (type: string, message: string, data?: unknown) => unknown
@@ -221,8 +224,12 @@ export function fromPromise(plugin: Plugin) {
     id: plugin.id,
     effect: (host) =>
       Effect.gen(function* () {
-        const [{ ClientApi }, { OpenCodeEvent }] = yield* Effect.promise(() =>
-          Promise.all([import("@opencode/protocol/client"), import("@opencode/protocol/groups/event")]),
+        const [{ ClientApi }, { OpenCodeEvent }, { SessionNotFoundError }] = yield* Effect.promise(() =>
+          Promise.all([
+            import("@opencode/protocol/client"),
+            import("@opencode/protocol/groups/event"),
+            import("@opencode/protocol/errors"),
+          ]),
         )
         const encodeOpenCodeEvent = Schema.encodeUnknownEffect(OpenCodeEvent)
         const AgentEndpoints = ClientApi.groups["server.agent"].endpoints
@@ -257,31 +264,87 @@ export function fromPromise(plugin: Plugin) {
           (execute: Tool.Info["execute"]): Info["execute"] =>
           (input, context) => {
             const handle = (context as typeof context & { [EXECUTION_ORIGIN_KEY]?: unknown })[EXECUTION_ORIGIN_KEY]
+            const { signal, ...stop } = wrappedStop(context) // codepuppy(T06)
             return Effect.runPromiseWith(Context.add(runtime, ExecutionScope, isExecutionOrigin(handle) ? handle : undefined))(
               execute(input, {
                 ...context,
+                ...stop,
                 progress: (update) => Effect.promise(() => context.progress(update)),
               }),
-              { signal: context.signal },
+              { signal },
             )
           }
+
+        // Only execute.before may reject a call; a rejection fails that call alone, like an Effect hook.
+        const adaptToolHook: {
+          readonly [Name in keyof ToolHooks]: (
+            callback: (event: ToolHooks[Name], options: { readonly signal: AbortSignal }) => Promise<void> | void,
+          ) => Parameters<typeof host.tool.hook<Name>>[1]
+        } = {
+          "execute.before": (callback) => (event) => {
+            // codepuppy(I-05 S1): the approval step makes `tool` and `input` read-only once the call is approved. Copying
+            // values into and out of each callback's own event would drop that, and a later plugin could then change an
+            // approved call, so both properties travel with their descriptors: rewriting a locked one throws here too.
+            const adapted: ToolHooks["execute.before"] = Object.defineProperties(
+              { ...event, info: event.info && { ...event.info, execute: promiseExecutor(event.info.execute) } },
+              callFields(event),
+            )
+            return Effect.tryPromise({
+              try: (signal) =>
+                Promise.resolve(callback(adapted, { signal })).then(() => {
+                  Object.defineProperties(event, callFields(adapted))
+                }),
+              catch: toolError,
+            })
+          },
+          "execute.after": (callback) => (event) => {
+            const adapted: ToolHooks["execute.after"] = {
+              ...event,
+              info: event.info && { ...event.info, execute: promiseExecutor(event.info.execute) },
+            }
+            return Effect.promise((signal) =>
+              Promise.resolve(callback(adapted, { signal })).then(() => {
+                if (event.status === "completed" && adapted.status === "completed") event.result = adapted.result
+                if (event.status === "error" && adapted.status === "error") event.error = adapted.error
+              }),
+            )
+          },
+          // codepuppy(ADR-050 SC-02)
+          "execute.progress": (callback) => (event) =>
+            Effect.promise((signal) => Promise.resolve(callback(event, { signal }))),
+        }
 
         const adaptApiMethod = <PromiseMethod>(
           endpoint: HttpApiEndpoint.Top,
           method: (input: never) => Effect.Effect<unknown, unknown>,
         ) => {
           const compiled = compileEndpoint(endpoint)
-          return ((input?: unknown) =>
-            Effect.gen(function* () {
-              // Match the generated Promise client, whose request body crosses JSON before endpoint decoding.
-              const normalized = yield* Schema.encodeUnknownEffect(JsonInput)(input ?? {}).pipe(
-                Effect.flatMap(Schema.decodeUnknownEffect(JsonInput)),
-              )
-              const decoded = yield* Effect.forEach(compiled.decode, (decode) => decode(normalized))
-              const result = yield* method(Object.assign({}, ...decoded) as never)
-              if (compiled.noContent) return undefined
-              return yield* compiled.encode(result)
-            }).pipe(Effect.runPromiseWith(runtime))) as PromiseMethod
+          return ((input?: unknown, options?: { readonly signal?: AbortSignal }) => {
+            // The runner evaluates synchronously before it checks the signal, so an aborted call could start a mutation.
+            if (options?.signal?.aborted) return Promise.reject(options.signal.reason)
+            return Effect.runPromiseWith(runtime)(
+              Effect.gen(function* () {
+                // Match the generated Promise client, whose request body crosses JSON before endpoint decoding.
+                const normalized = yield* Schema.encodeUnknownEffect(JsonInput)(input ?? {}).pipe(
+                  Effect.flatMap(Schema.decodeUnknownEffect(JsonInput)),
+                )
+                const decoded = yield* Effect.forEach(compiled.decode, (decode) => decode(normalized))
+                const result = yield* method(Object.assign({}, ...decoded) as never).pipe(
+                  Effect.mapError((error) =>
+                    isMissingSession(error)
+                      ? new SessionNotFoundError({
+                          sessionID: error.sessionID,
+                          message: `Session not found: ${error.sessionID}`,
+                        })
+                      : error,
+                  ),
+                )
+                if (compiled.noContent) return undefined
+                return yield* compiled.encode(result)
+              }),
+              { signal: options?.signal },
+            )
+          }) as PromiseMethod
         }
 
         const transform =
@@ -332,7 +395,9 @@ export function fromPromise(plugin: Plugin) {
             activate: adaptApiMethod(CredentialEndpoints["credential.activate"], host.credential.activate),
           },
           event: {
-            subscribe: <Type extends Exclude<OpenCodeEvent["type"], "server.connected">>(
+            subscribe: <
+              Type extends Exclude<OpenCodeEvent["type"], "server.connected" | `experimental.space.${string}`>,
+            >(
               options?: SubscribeOptions<Type>,
             ) =>
               streams(
@@ -351,6 +416,10 @@ export function fromPromise(plugin: Plugin) {
               text: adaptApiMethod(GenerateEndpoints["generate.text"], host.experimental.generate.text),
               image: adaptApiMethod(GenerateEndpoints["generate.image"], host.experimental.generate.image),
               decisions: adaptApiMethod(GenerateEndpoints["generate.decisions"], host.experimental.generate.decisions),
+              transcription: adaptApiMethod(
+                GenerateEndpoints["generate.transcription"],
+                host.experimental.generate.transcription,
+              ),
             },
             artifact: {
               reload: () => run(host.experimental.artifact.reload()),
@@ -358,22 +427,42 @@ export function fromPromise(plugin: Plugin) {
                 register(
                   host.experimental.artifact.transform((editor) => {
                     callback({
-                      add: (definition) =>
+                      add: (definition) => {
+                        const read = definition.read
                         editor.add({
-                          id: definition.id,
-                          name: definition.name,
-                          capabilities: definition.capabilities,
-                          prompt: definition.prompt,
+                          ...definition,
+                          destination: (target) => attempt((signal) => definition.destination(target, { signal })),
                           create: (input) => attempt((signal) => definition.create(input, { signal })),
-                          read: (id) => attempt((signal) => definition.read(id, { signal })),
+                          read: read && ((id, receipt) => attempt((signal) => read(id, receipt, { signal }))),
                           update: (id, input) => attempt((signal) => definition.update(id, input, { signal })),
-                          delete: (id) => attempt((signal) => definition.delete(id, { signal })),
-                        }),
+                          delete: (id, receipt) => attempt((signal) => definition.delete(id, receipt, { signal })),
+                        })
+                      },
                       remove: editor.remove,
                       default: editor.default,
                     })
                   }),
                 ),
+            },
+            automation: {
+              create: adaptApiMethod(ExperimentalEndpoints["automation.create"], host.experimental.automation.create),
+              list: adaptApiMethod(ExperimentalEndpoints["automation.list"], host.experimental.automation.list),
+              delete: adaptApiMethod(ExperimentalEndpoints["automation.delete"], host.experimental.automation.delete),
+            },
+            push: {
+              hook: (name, callback) =>
+                register(
+                  host.experimental.push.hook(name, (event) =>
+                    Effect.promise((signal) => Promise.resolve(callback(event, { signal }))),
+                  ),
+                ),
+              send: (notification) =>
+                run(
+                  Schema.decodeUnknownEffect(Session.ID)(notification.sessionID).pipe(
+                    Effect.flatMap((sessionID) => host.experimental.push.send({ ...notification, sessionID })),
+                  ),
+                ),
+              clear: (ids) => run(host.experimental.push.clear(ids)),
             },
           },
           generate: {
@@ -440,26 +529,39 @@ export function fromPromise(plugin: Plugin) {
                       update: (input) => {
                         if (!("authorize" in input)) return editor.method.update(input)
                         const refresh = input.refresh
+                        const revoke = input.revoke
                         editor.method.update({
                           ...input,
                           authorize: (answer) =>
-                            Effect.promise(() => input.authorize(answer)).pipe(
-                              Effect.map((authorization) =>
-                                authorization.mode === "auto"
-                                  ? {
-                                      ...authorization,
-                                      callback: Effect.promise(() => authorization.callback),
-                                    }
-                                  : {
-                                      ...authorization,
-                                      callback: (code) => Effect.promise(() => authorization.callback(code)),
-                                    },
-                              ),
+                            Effect.tryPromise({ try: () => input.authorize(answer), catch: (error) => error }).pipe(
+                              Effect.map((authorization) => {
+                                if (authorization.mode === "code")
+                                  return {
+                                    ...authorization,
+                                    callback: (code: string) => Effect.promise(() => authorization.callback(code)),
+                                  }
+                                const submit = authorization.submit
+                                return {
+                                  ...authorization,
+                                  callback: Effect.promise(() => authorization.callback),
+                                  // A rejected paste keeps its own error, which the dialog shows as is.
+                                  submit: submit
+                                    ? (redirect: string) =>
+                                        Effect.tryPromise({ try: () => submit(redirect), catch: (error) => error })
+                                    : undefined,
+                                }
+                              }),
                             ),
                           refresh:
                             refresh === undefined
                               ? undefined
-                              : (credential) => Effect.promise(() => refresh(credential)),
+                              : (credential) =>
+                                  Effect.tryPromise({ try: () => refresh(credential), catch: (error) => error }),
+                          revoke:
+                            revoke === undefined
+                              ? undefined
+                              : (credential) =>
+                                  Effect.tryPromise({ try: () => revoke(credential), catch: (error) => error }),
                         })
                       },
                       remove: editor.method.remove,
@@ -531,24 +633,29 @@ export function fromPromise(plugin: Plugin) {
                       }),
                     update: (id, update) =>
                       editor.update(id, (tool) => {
+                        const original = tool.execute
+                        const wrapped = promiseExecutor(original)
                         const value: Info = {
                           ...tool,
-                          execute: promiseExecutor(tool.execute),
+                          execute: wrapped,
                         }
                         update(value)
                         Object.assign(tool, value, {
                           output: value.output,
+                          freeform: value.freeform,
                           options: value.options,
-                          execute: (input: Parameters<Info["execute"]>[0], context: Tool.Context) =>
-                            executePromiseTool(value, input, context),
+                          execute:
+                            value.execute === wrapped
+                              ? original
+                              : (input: Parameters<Info["execute"]>[0], context: Tool.Context) =>
+                                  executePromiseTool(value, input, context),
                         })
                       }),
                     remove: editor.remove,
                   }),
                 ),
               ),
-            hook: (name, callback) =>
-              register(host.tool.hook(name, (event) => toolHook[name]((signal) => Promise.resolve(callback(event, { signal }))))),
+            hook: (name, callback) => register(host.tool.hook(name, adaptToolHook[name](callback))),
           },
           vcs: {
             get: adaptApiMethod(VcsEndpoints["vcs.get"], host.vcs.get),
@@ -643,6 +750,13 @@ export function fromPromise(plugin: Plugin) {
             move: adaptApiMethod(SessionEndpoints["session.move"], host.session.move),
             wait: adaptApiMethod(SessionEndpoints["session.wait"], host.session.wait),
             context: adaptApiMethod(SessionEndpoints["session.context"], host.session.context),
+            form: {
+              list: adaptApiMethod(SessionEndpoints["session.form.list"], host.session.form.list),
+              create: adaptApiMethod(SessionEndpoints["session.form.create"], host.session.form.create),
+              get: adaptApiMethod(SessionEndpoints["session.form.get"], host.session.form.get),
+              reply: adaptApiMethod(SessionEndpoints["session.form.reply"], host.session.form.reply),
+              cancel: adaptApiMethod(SessionEndpoints["session.form.cancel"], host.session.form.cancel),
+            },
             instructions: {
               entry: {
                 list: adaptApiMethod(
@@ -668,7 +782,8 @@ export function fromPromise(plugin: Plugin) {
 
         yield* Effect.acquireRelease(
           Effect.promise(() => Promise.resolve(plugin.setup(context2))),
-          (cleanup) => (cleanup ? Effect.promise(() => Promise.resolve(cleanup())) : Effect.void),
+          // JavaScript plugins may return anything, such as a v1-style hooks object; only a function is a cleanup.
+          (cleanup) => (typeof cleanup === "function" ? Effect.promise(() => Promise.resolve(cleanup())) : Effect.void),
         )
       }),
   })
@@ -699,25 +814,78 @@ const toolError = (error: unknown) =>
         })
       : new Tool.Error({ message: error instanceof Error ? error.message : String(error), error })
 
-// Only execute.before may reject a call; a rejection fails that call alone, like an Effect hook.
-const toolHook: {
-  readonly [Name in keyof ToolHooks]: (run: (signal: AbortSignal) => Promise<void>) => Effect.Effect<void, ToolFailures[Name]>
-} = {
-  "execute.before": (run) => Effect.tryPromise({ try: run, catch: toolError }),
-  "execute.after": (run) => Effect.promise(run),
-  "execute.progress": (run) => Effect.promise(run), // codepuppy(ADR-050 SC-02)
+// codepuppy(I-05 S1): what a before hook may change about a call, with whatever lock a hook put on it.
+const callFields = (event: { tool: string; input: unknown }) => {
+  const { tool, input } = Object.getOwnPropertyDescriptors(event)
+  return { tool, input }
 }
+
+// codepuppy(T06, 2.6.7) ── a user's stop reaches a tool through `cancel`: one that awaits it ends by itself, keeps its output and
+// says that it was interrupted (shell does). Upstream leaves `cancel` out of the promise context, so a tool that a plugin wrapped
+// was interrupted instead and its output was lost. It travels under a private symbol and spreading keeps it; a wrapped tool that
+// does not await it is interrupted as before, and so is every tool when the call itself is interrupted or its wrapper gives it up.
+const TOOL_STOP: unique symbol = Symbol("codepuppy.tool.stop")
+type ToolStop = { readonly cancel: Effect.Effect<void>; readonly interrupted: AbortSignal; readonly stopped: AbortSignal }
+const wrappedStop = (context: Parameters<Info["execute"]>[1]): { signal: AbortSignal; cancel?: Effect.Effect<void> } => {
+  const stop = (context as typeof context & { [TOOL_STOP]?: ToolStop })[TOOL_STOP]
+  const given = context.signal
+  if (!stop) return { signal: given }
+  const ends = new AbortController()
+  let awaiting = 0
+  const end = () => {
+    if (awaiting === 0 || !stop.stopped.aborted || stop.interrupted.aborted) ends.abort(given.reason)
+  }
+  if (given.aborted) end()
+  given.addEventListener("abort", end, { once: true })
+  stop.interrupted.addEventListener("abort", end, { once: true })
+  return {
+    signal: ends.signal,
+    cancel: Effect.suspend(() => {
+      awaiting++
+      return stop.cancel.pipe(Effect.onInterrupt(() => Effect.sync(() => void awaiting--)))
+    }),
+  }
+}
+// codepuppy ── end
 
 const executePromiseTool = (tool: Info, input: any, context: Tool.Context) =>
   Effect.gen(function* () {
+    // codepuppy(ADR-051): the handle travels on the Promise context under a private symbol; spreading keeps its authority.
     const handle = yield* ExecutionScope
     return yield* Effect.tryPromise({
-      try: (signal) => tool.execute(input, {
-        ...context,
-        ...(handle ? { [EXECUTION_ORIGIN_KEY]: handle } : {}),
-        signal,
-        progress: (update) => Effect.runPromise(context.progress(update).pipe(Effect.provideService(ExecutionScope, undefined)), { signal }),
-      }),
+      try: (interrupted) => {
+        // `signal` aborts when the call is interrupted, and also when the user stops the call once the tool has read
+        // it. Reading it awaits `cancel`, which tells the step this tool stops on its own instead of being interrupted.
+        const stopped = new AbortController()
+        const finished = new AbortController()
+        const signal = AbortSignal.any([interrupted, stopped.signal])
+        // `cancel` stays out of the promise context; promise tools stop through `signal`.
+        const { cancel, ...rest } = context
+        let listening = false
+        const listen = () => {
+          if (listening || !cancel) return
+          listening = true
+          Effect.runPromise(cancel, { signal: AbortSignal.any([interrupted, finished.signal]) }).then(
+            () => stopped.abort(),
+            () => {},
+          )
+        }
+        return Promise.resolve(
+          tool.execute(input, {
+            ...rest,
+            ...(handle ? { [EXECUTION_ORIGIN_KEY]: handle } : {}),
+            ...(cancel ? { [TOOL_STOP]: { cancel, interrupted, stopped: stopped.signal } } : {}), // codepuppy(T06)
+            get signal() {
+              listen()
+              return signal
+            },
+            progress: (update) =>
+              Effect.runPromise(context.progress(update).pipe(Effect.provideService(ExecutionScope, undefined)), {
+                signal: interrupted,
+              }),
+          }),
+        ).finally(() => finished.abort())
+      },
       catch: toolError,
     })
   })

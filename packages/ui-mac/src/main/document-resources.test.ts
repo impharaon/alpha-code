@@ -87,7 +87,7 @@ describe("document resources", () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "document-real-copier-"))); temporary.push(root)
     const entries = getConfig("prod").extraResources
     if (!Array.isArray(entries)) throw Error("missing resources")
-    const source = join(import.meta.dir, "fixtures/document-assets")
+    const source = join(import.meta.dir, "../../../ext/test-fixtures/document-assets")
     const matchers = entries.flatMap((entry) => typeof entry !== "string" && entry.from.startsWith(DOCUMENT_ASSET_BUILD_DIR + "/") ? [new copier.FileMatcher(join(source, entry.from.slice(DOCUMENT_ASSET_BUILD_DIR.length)), join(root, entry.to), (value: string) => value, entry.filter)] : [])
     await copier.copyFiles(matchers)
     expect(readDocumentAssets(join(root, "document-assets")).files.length).toBeGreaterThan(0)
@@ -158,7 +158,7 @@ function fixture(packaged: boolean) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "document-resources-"))); temporary.push(root)
   const resourcesRoot = join(root, "resources")
   const assets = packaged ? join(resourcesRoot, "document-assets") : join(root, DOCUMENT_ASSET_BUILD_DIR)
-  cpSync(join(import.meta.dir, "fixtures/document-assets"), assets, { recursive: true })
+  cpSync(join(import.meta.dir, "../../../ext/test-fixtures/document-assets"), assets, { recursive: true })
   mkdirSync(join(assets, "node_modules"), { recursive: true })
   const runtime = packaged ? join(resourcesRoot, "office-runtime") : join(root, OFFICE_RUNTIME_BUILD_DIR, "arm64")
   mkdirSync(join(runtime, "bin"), { recursive: true })

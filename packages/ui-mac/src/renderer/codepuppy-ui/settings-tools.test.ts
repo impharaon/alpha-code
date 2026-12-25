@@ -1,4 +1,4 @@
-import { createNetworkEgressActivity } from "../../main/network-egress-activity"
+import { createNetworkEgressActivity } from "../../../../ext/host/main/network-egress-activity"
 import { createNetworkEgressApproval } from "../../main/network-egress-approval"
 // REQ-131 / #1130 —— Settings「工具」节的行为闸(真 Solid 渲染,happy-dom;vite 运行时构建模式,挂生产
 // CodePuppySettingsTools —— features/settings 的「工具」节挂的就是它)。判据来自已批设计稿 docs/design/2026-08-25-req131-settings-tool-policy §3/§4:
@@ -22,13 +22,13 @@ import type { CodePuppySettingsTools, ToolsHeader, createToolsView } from "./set
 import type { SettingsNetworkEgress } from "./settings-network-egress"
 import type { SettingsSurfaceApi } from "./settings-authority-client"
 import { CODEPUPPY_SETTINGS_DEFAULTS } from "../../shared/settings-adapters"
-import { TOOL_POLICY_CHANGED_EVENT } from "../../shared/tool-policy-wire"
+import { TOOL_POLICY_CHANGED_EVENT } from "../../../../ext/host/shared/tool-policy-wire"
 import type {
   ToolPolicyInventoryV1,
   ToolPolicyRecord,
   ToolPolicySelector,
   ToolPolicyWriteResult,
-} from "../../shared/tool-policy-wire"
+} from "../../../../ext/host/shared/tool-policy-wire"
 import { dict as zh } from "../i18n/zh"
 import { dict as en } from "../i18n/en"
 

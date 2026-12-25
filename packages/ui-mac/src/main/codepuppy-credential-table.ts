@@ -4,9 +4,9 @@ import { LEGACY_APP_IDS } from "./user-data-migration"
 // SPEC-stored-credentials-fence(DESIGN §4.3):main 交给 sidecar 的凭据整表 —— T1(start)、回复拉取(P)与续期推送(T2)用的同一个读法。
 // 只在 main 里跑(它 import 官方连接器配方,那会把钥匙串带进 sidecar 闭包;存放点清单与读表本身在 codepuppy-secret-files.ts)。
 import type { CodePuppyCredentials } from "@opencode/util/codepuppy-credentials"
-import { tryGetCodePuppyEnvironment } from "./codepuppy-environment"
-import { credentialLayout, readCredentialTable } from "./codepuppy-secret-files"
-import { codepuppyGlobalRoot } from "./engine-config-truth"
+import { tryGetCodePuppyEnvironment } from "../../../ext/host/main/codepuppy-environment"
+import { credentialLayout, readCredentialTable } from "../../../ext/host/main/codepuppy-secret-files"
+import { codepuppyGlobalRoot } from "../../../ext/host/main/engine-config-truth"
 import { officialRuntimeParentPath } from "./official-connector-recipes"
 
 /**

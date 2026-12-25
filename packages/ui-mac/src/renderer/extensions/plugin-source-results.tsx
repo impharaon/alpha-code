@@ -1,6 +1,6 @@
 import { createEffect, createMemo, createResource, createSignal, For, Show, onCleanup, type JSX } from "solid-js"
 import type { CandidateV1, SourceSearchResultV1, SourceStatusV1 } from "../../main/plugin-sources"
-import { PLUGIN_SOURCE_ORDER, allPluginSourcesSucceeded, type InstallOutcomeV1 } from "../../shared/plugin-install"
+import { PLUGIN_SOURCE_ORDER, allPluginSourcesSucceeded, type InstallOutcomeV1 } from "../../../../ext/host/shared/plugin-install"
 import { t } from "../i18n"
 import { iconForRow, PackageLogo } from "./ext-presentation"
 import { pluginSourceLabelKey, pluginInstallFailureDetail, pluginInstallFailureKey, pluginSourceFailureKey, pluginSourceStageKey } from "./ext-package-presentation"

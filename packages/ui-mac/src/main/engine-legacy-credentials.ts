@@ -7,16 +7,16 @@
 // Code Puppy 引擎可用的凭证表。
 //
 // 什么时候会导入(读码 + 沙箱真引擎实测,engine-legacy-credentials.cases.ts):只有**已有的库**升级时 —— 2.x 对已有会话表的库
-// 逐条补跑缺的迁移(`packages/core/src/database/migration.ts` 的 `applyOnly`);全新的库走 schema bootstrap,只登记迁移、
-// 不跑数据迁移,不导入。
+// 逐条补跑缺的迁移(`packages/core/src/database/migration.ts` 的 `applyOnly`)。上游 2.6.7 起新建库文件时也会导入,所以全新的库由
+// 引擎入口先建好(`packages/ext/engine/engine-embed.ts` 的 `createDatabase`),不导入。
 // 处置:库在、读得出、里面没有这条迁移,而 `auth.json` 在场 ⇒ 拒绝 fork,原因写清楚(fail-closed,与围栏计划失败同一条路);
-// 库读不出同样拒绝(判断不了就不放)。库不存在 ⇒ bootstrap 不导入,放行;迁移已经跑过 ⇒ 不会再导入,放行。
+// 库读不出同样拒绝(判断不了就不放)。库不存在 ⇒ 引擎入口建库时不导入,放行;迁移已经跑过 ⇒ 不会再导入,放行。
 // 不动用户的文件:它是独立 OpenCode 的,搬走会弄坏用户自己的安装。
 // S7:同一目录里看得到别的 OpenCode 留下的数据时,在启动日志里点名(只列文件名,不读内容)。
 import { existsSync, readdirSync } from "node:fs"
 import { basename, dirname, join } from "node:path"
 import { readDbMigrationIds, resolveDbPath, SQLITE3, type WatermarkRead } from "./db-safety"
-import { sqliteRunner } from "./legacy-data-names"
+import { sqliteRunner } from "../../../ext/host/main/legacy-data-names"
 
 export const LEGACY_CREDENTIAL_IMPORT_MIGRATION = "20260805200742_import_legacy_credentials"
 export const LEGACY_CREDENTIAL_FILE = "auth.json"

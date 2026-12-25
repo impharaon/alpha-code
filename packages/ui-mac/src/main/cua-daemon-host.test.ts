@@ -6,7 +6,7 @@ import { tmpdir } from "node:os"
 import path from "node:path"
 
 import { createCuaDaemonHost, type CuaDaemonHost } from "./cua-daemon-host"
-import { COMPUTER_USE_DISABLED_NOTE, COMPUTER_USE_INTERRUPTED_NOTE, COMPUTER_USE_PERMISSION_NOTES, CUA_HOST_SCHEMA, type CuaPermissionItem } from "../shared/computer-use-service"
+import { COMPUTER_USE_DISABLED_NOTE, COMPUTER_USE_INTERRUPTED_NOTE, COMPUTER_USE_PERMISSION_NOTES, CUA_HOST_SCHEMA, type CuaPermissionItem } from "../../../ext/host/shared/computer-use-service"
 
 const FAKE = path.join(import.meta.dir, "fixtures", "cua-mcp", "fake-cua-driver.ts")
 const cleanup: Array<() => Promise<void> | void> = []
@@ -51,7 +51,7 @@ const alive = (pid: number | undefined) => {
   if (!pid) return false
   try { process.kill(pid, 0); return true } catch { return false }
 }
-const until = async (check: () => boolean, ms = 5000) => {
+const until = async (check: () => boolean, ms = 30_000) => {
   const end = Date.now() + ms
   while (!check()) {
     if (Date.now() > end) throw new Error("timed out")

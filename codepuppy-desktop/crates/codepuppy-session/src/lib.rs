@@ -22,7 +22,7 @@ use codepuppy_contracts::entities::{
     CanonicalDirectory, ElicitationRequestId, EngineGeneration, IdError, InboxItemId, MessageId, SessionId, WindowId,
     WorkspaceId,
 };
-use codepuppy_contracts::models::{EngineModelRef, ReasoningVariantId};
+use codepuppy_contracts::models::{EngineModelRef, ModelKey, ReasoningVariantId};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_contracts::session::{
@@ -128,6 +128,29 @@ pub struct LastAgent {
     pub agent: Option<String>,
 }
 
+/// The model a session works with since one of its user messages.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LastModel {
+    pub message_id: MessageId,
+    pub model: EngineModelRef,
+    pub variant: Option<ReasoningVariantId>,
+}
+
+/// The model the user picked for one draft or session, with the reasoning variant asked for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelPick {
+    pub model: ModelKey,
+    pub variant: Option<ReasoningVariantId>,
+}
+
+/// A new chat whose first prompt was admitted: what was in `slot` is `session`'s by now, and a window that
+/// still shows the slot goes along.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartedChat {
+    pub slot: DraftKey,
+    pub session: SessionId,
+}
+
 /// Immutable view published to windows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
@@ -143,6 +166,11 @@ pub struct Snapshot {
     /// The agent each session goes on with, by the last user message this host sent there or found in its
     /// history. A session is absent while nothing is known of it.
     pub last_agents: BTreeMap<SessionId, LastAgent>,
+    /// The model picked for the next prompt of a chat, until that prompt was admitted.
+    pub picked_models: BTreeMap<DraftKey, ModelPick>,
+    /// The model each session goes on with, by the last user message this host sent there or found in its
+    /// history. A session is absent while nothing is known of it.
+    pub last_models: BTreeMap<SessionId, LastModel>,
     /// The projected timeline of each session the engine reported.
     pub timelines: BTreeMap<SessionId, SessionTimeline>,
     /// Where each window scrolled in each session; absent means following the tail.
@@ -192,6 +220,20 @@ impl Snapshot {
         }
     }
 
+    /// The model the chat of `key` works with and its variant: that of the prompt on its way, whoever
+    /// changed the session meanwhile, else that of the last one its session took. A prompt that was refused
+    /// started nothing. `None` for a new chat, and for a session this host knows no model of.
+    pub fn bound_model(&self, key: &DraftKey) -> Option<(&EngineModelRef, Option<&ReasoningVariantId>)> {
+        let sent =
+            self.latest_submission(key).filter(|record| !matches!(record.state, SubmissionState::Rejected { .. }));
+        if let Some(submission) = sent.map(|record| &record.submission)
+            && let Some(model) = &submission.model
+        {
+            return Some((model, submission.variant.as_ref()));
+        }
+        self.last_models.get(key.session.as_ref()?).map(|last| (&last.model, last.variant.as_ref()))
+    }
+
     pub fn timeline(&self, session: &SessionId) -> Option<&SessionTimeline> {
         self.timelines.get(session)
     }
@@ -225,6 +267,11 @@ pub enum Command {
     SelectTier {
         key: DraftKey,
         tier: PermissionTier,
+    },
+    /// The next prompts of this chat go out on what was picked. What was sent before keeps its own.
+    PickModel {
+        key: DraftKey,
+        pick: ModelPick,
     },
     DiscardDraft {
         key: DraftKey,

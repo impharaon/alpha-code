@@ -136,7 +136,7 @@ BYOK 目录 = **远程发布 → 本机校验采纳 → 钉住应用**;安装包
 - **钉住应用**:每次 fork 前与平台快照一起钉进 `codepuppy-applied-catalog.json`;picker 与引擎配置只读钉住的那份。
   已下载 ≠ 已应用:新目录在下一次引擎换代时生效。
 - **可执行字段不在远程数据里**:端点 `baseURL`、Key 名 `keyEnv`、协议适配器 `compat` 只来自 App 内置适配器表
-  (`packages/ui-mac/src/main/byok-adapters.ts`);远程文档出现这些字段即整份拒绝,远程目录也就**不能**重定向用户的 Key,
+  (`packages/ext/host/main/byok-adapters.ts`);远程文档出现这些字段即整份拒绝,远程目录也就**不能**重定向用户的 Key,
   不能给引擎新增出网放行主机(放行集合从注入的 baseURL 派生)。新供应商仍需发版。
 - 平台模型目录自 V3 起不带 `byok_providers`(REQ-109 #595 后它本就没有策略消费方),V4 同样没有。live allowlist 仍然收窄
   **平台代理模型清单**(edition-scoped),这一半不变。
@@ -185,12 +185,12 @@ BYOK 目录 = **远程发布 → 本机校验采纳 → 钉住应用**;安装包
 | 谓词 2 的发送门约束(`byok-not-registered`) | `model-default-core.ts`(`preflightBlockReason`)+ `codepuppy-composer.tsx`(`canSend` / `submit` / 行内说明) |
 | 禁止引擎清单反向撤销已选本地 BYOK | `packages/ui-mac/src/renderer/codepuppy-ui/model-default-core.ts`(`checkSelectedModel`) |
 | 目录主权:BYOK 目录拉取(不带凭据)与采纳规则 | `packages/ui-mac/src/main/catalog-refresher.ts`(`adoptByokCatalog`) |
-| BYOK 已下载 / 已应用文件、首启引导取高者 | `packages/ui-mac/src/main/codepuppy-live-allowlist.ts` |
-| 端点 / Key 名 / 协议适配器 / 保留 id 的唯一来源 | `packages/ui-mac/src/main/byok-adapters.ts` |
+| BYOK 已下载 / 已应用文件、首启引导取高者 | `packages/ext/host/main/codepuppy-live-allowlist.ts` |
+| 端点 / Key 名 / 协议适配器 / 保留 id 的唯一来源 | `packages/ext/host/main/byok-adapters.ts` |
 | 失败域隔离(平台段) | `packages/ui-mac/src/main/codepuppy-platform-models.ts` |
 | 刷新失败的用户可观察出口 | `packages/ui-mac/src/main/codepuppy-catalog-health.ts` + `renderer/codepuppy-ui/Banner.tsx`(`CatalogFailureBanner`) |
-| 注入不受 allowlist 收窄 | `packages/ui-mac/src/main/codepuppy-models.ts` |
-| 缓存不含 BYOK 策略面 | `packages/ui-mac/src/main/codepuppy-live-allowlist.ts` |
+| 注入不受 allowlist 收窄 | `packages/ext/host/main/codepuppy-models.ts` |
+| 缓存不含 BYOK 策略面 | `packages/ext/host/main/codepuppy-live-allowlist.ts` |
 
 ## 回归闸门
 

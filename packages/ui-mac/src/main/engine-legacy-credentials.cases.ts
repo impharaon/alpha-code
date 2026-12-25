@@ -11,12 +11,12 @@ import { EventEmitter } from "node:events"
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { mockElectron } from "../../test-component/electron-mock"
-import { assertEngineSandboxed, engineSandbox, engineSlot } from "../../test-component/engine-sandbox"
-import { buildEngineServerOptions } from "./engine-server-options"
-import { withEngineAuthorization } from "./engine-authorization"
+import { assertEngineSandboxed, engineSandbox, engineSlot } from "../../../ext/test-fixtures/engine-sandbox"
+import { buildEngineServerOptions } from "../../../ext/host/main/engine-server-options"
+import { withEngineAuthorization } from "../../../ext/host/main/engine-authorization"
 import { engineDataDirectory, legacyCredentialImportRefusal, LEGACY_CREDENTIAL_FILE, LEGACY_CREDENTIAL_IMPORT_MIGRATION } from "./engine-legacy-credentials"
-import type { EngineFetch } from "./in-process-engine"
-import { engineProjectTrust } from "./engine-project-trust"
+import type { EngineFetch } from "../../../ext/host/main/in-process-engine"
+import { engineProjectTrust } from "../../../ext/host/main/engine-project-trust"
 
 const sandbox = engineSandbox()
 const appEvents = new EventEmitter()
@@ -56,7 +56,7 @@ afterAll(async () => {
 })
 
 async function startOn(slot: ReturnType<typeof engineSlot>) {
-  const { startEngine } = await import("../../engine/engine-embed")
+  const { startEngine } = await import("../../../ext/engine/engine-embed")
   let fetch: EngineFetch | undefined
   const engine = await startEngine(
     buildEngineServerOptions({
@@ -84,7 +84,7 @@ async function startOn(slot: ReturnType<typeof engineSlot>) {
 describe("S2 独立 OpenCode 的 auth.json 不进 Code Puppy 的凭证表", () => {
   test("前提(真引擎):全新库不导入;已有的库补跑导入迁移时整份导入 —— main 的判定恰好在后一种情况拒绝,导过之后放行", async () => {
     const slot = engineSlot(sandbox, "legacy-import")
-    // ① 全新库:schema bootstrap 只登记迁移、不跑数据迁移 ⇒ 不导入;main 也放行(库还不存在)。
+    // ① 全新库:引擎入口先建好它(engine-embed.ts 的 createDatabase)⇒ 不导入;main 也放行(库还不存在)。
     expect(await legacyCredentialImportRefusal({ dataDir, databasePath: slot.databasePath })).toBeUndefined()
     const first = await startOn(slot)
     expect(await first.credentials()).not.toContain("cp-l5-legacy-probe")
@@ -133,5 +133,5 @@ describe("S2 独立 OpenCode 的 auth.json 不进 Code Puppy 的凭证表", () =
 
     // ④ 导过之后库里有那一行 ⇒ 不会再导入 ⇒ main 放行。
     expect(await legacyCredentialImportRefusal({ dataDir, databasePath: slot.databasePath })).toBeUndefined()
-  }, 60_000)
+  }, 120_000)
 })

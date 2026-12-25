@@ -100,14 +100,14 @@ UPSTREAM_PATHS="packages"
 
 # carve-out:Code Puppy 自有的 workspace 包 —— `origin/dev` 里**根本没有**这些路径
 # (ADR-004 后果②:新增 workspace 包必然改写根 bun.lock;ADR-016 前端接管;REQ-224 契约消费者;
-# `codepuppy-kernel` 插件包内核(ADR-052)。`#1668` 的五个冻结前端落点 `codepuppy-{app,ui,session-ui,sdk-v1,core-util}`
+# `codepuppy-kernel` 插件包内核(ADR-052);`codepuppy-engine-native` 受管引擎的 Rust AI SDK 模块(ADR-061)。`#1668` 的五个冻结前端落点 `codepuppy-{app,ui,session-ui,sdk-v1,core-util}`
 # 已随 ADR-056 删除(#1911,已落 origin/alpha),自 `#1912` 起从清单拿掉 —— 包都不在了,留着豁免只是空白支票)。
 # 为什么是整包豁免、而不是走 ADR-043 的逐文件谓词:那个谓词要求每个文件**自报家门**
 # (`codepuppy-*` 命名或写一行 marker),而这些包里成千上万个文件全归 Code Puppy 管 —— 逐文件登记
 # 只会把「改自己的代码」变成一道恒红门。
 # **这张清单由下面的运行期自检逐条对着上游镜像验一遍**:把一个真上游包写进来,是绕开整道门
 # 最便宜的一步(一行配置换一整个包的豁免),它不能只靠人看。
-CODEPUPPY_OWNED_PACKAGES="ext ui-mac codepuppy-contracts-consumer codepuppy-kernel"
+CODEPUPPY_OWNED_PACKAGES="ext ui-mac codepuppy-contracts-consumer codepuppy-kernel codepuppy-engine-native"
 
 # `#1668`:原来的 carve-out ②(ROUNDTRIP_PACKAGES="app ui")已撤。`packages/{app,ui}` 是上游 2.x 原样、
 # Code Puppy 不用(前端在 packages/ui-mac,ADR-056),是普通上游路径,本门照常判。
@@ -135,10 +135,9 @@ UPSTREAM_EXCLUDES=(
   ':(exclude)packages/core/src/config/discovery.ts'
   ':(exclude)packages/core/src/plugin/internal.ts'
 
-  # ADR-051: call-scoped execution host dispatch in the local Environment driver.
-  ':(exclude)packages/core/src/environment/environment.ts'
-  # Paired test fixtures bind Tool's newly required Location; no additional runtime seam (ADR-051).
-  ':(exclude)packages/core/test/mcp.test.ts'
+  # ADR-051: call-scoped execution host dispatch in the local Environment driver. OpenCode 2.6.7 moved the driver from
+  # environment/environment.ts to environment/index.ts; the takeover follows it, with the same scope.
+  ':(exclude)packages/core/src/environment/index.ts'
   # #1776 S-01 / r22: native Effect cancellation reaches the approved promise command/hook callback context.
   ':(exclude)packages/plugin/src/promise/adapter.ts'
   ':(exclude)packages/plugin/src/promise/command.ts'
@@ -195,9 +194,9 @@ UPSTREAM_EXCLUDES=(
   ':(exclude)packages/core/src/mcp/connection.ts'
   ':(exclude)packages/core/src/mcp/index.ts'
   # INT-mcp-and-plugin-platform I-01: DCR consent uses Code Puppy; RFC 7009 revokes tokens on disconnect/re-auth.
-  # Paired OAuth regression replaces the upstream brand assertion; no SDK or Protocol generation change.
+  # OpenCode 2.6.7 deleted test/mcp-oauth.test.ts and test/mcp.test.ts; Code Puppy's cases live in its own
+  # packages/core/test/codepuppy-mcp-{oauth,client}.test.ts, so neither test is a takeover any more.
   ':(exclude)packages/core/src/mcp/oauth.ts'
-  ':(exclude)packages/core/test/mcp-oauth.test.ts'
   # #1572 settle(#1666 裁决 6737930969、6756103246 第 2 项 (b)):模型请求的网络失败在 toSessionError 结算,插件到不了 ——
   # `session.hook.retry` 的 `error` 是只读的。接管面只有 Transport 分支(`codepuppy(#1572)` 标注块):调 Code Puppy 自有的
   # 分类器,把层作为登记码前缀写进 message(packages/schema/src/codepuppy-net-failure.ts)。上游

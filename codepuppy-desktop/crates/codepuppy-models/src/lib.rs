@@ -25,6 +25,7 @@ use codepuppy_contracts::models::{
     DefaultResolution, EngineModelFacts, EngineModelRef, ModelKey, PreflightBlockReason, ProviderId,
     ReasoningVariantId, SelectedInvalidReason, SendBlockReason,
 };
+use codepuppy_contracts::primitives::Sha256Digest;
 
 pub use catalog_wire::{
     BYOK_ADAPTERS, ByokAdapter, ByokCatalogEntryV2, ByokCatalogV2, ByokModelV2, CatalogWireError, MinPlan, Modality,
@@ -40,10 +41,10 @@ pub use recovery::{ModelRecoveryAction, RecoveryPage, preflight_recovery, select
 pub use resolve::{
     ByokCatalogProvider, ByokModelMeta, CatalogModel, ModelCatalog, ModelResolveCtx, PreflightCtx,
     check_selected_model, is_byok_engine_id, keyed_byok_providers, missing_byok_key, model_choices, model_source,
-    model_traits, model_variants, preferred_model_ref, preflight_block_reason, resolve_default_model,
+    model_traits, model_variants, preferred_model_ref, preflight_block_reason, resolve_default_model, saved_default,
     selection_verdict, send_verdict,
 };
-pub use service::{AccountFacts, CatalogFacts, ModelsService, StoredModels};
+pub use service::{AccountFacts, CatalogFacts, DEFAULT_PLATFORM_MODEL, ModelsService, StoredModels};
 pub use variants::{
     ReasoningScalar, ReasoningScalarKind, ReasoningVariant, VARIANT_REASONING_OBJECTS, VARIANT_REASONING_SCALARS,
     VariantError, VariantOptions, VariantTable, resolve_active_variant, sanitize_variant_options,
@@ -67,9 +68,26 @@ pub enum CatalogError {
     Invalid,
 }
 
-/// Read-only source of engine registration facts (live engine adapter or replay adapter).
+/// What an engine registers its models for. What it registered for another account or another
+/// configuration says nothing about the engine that would start now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegisteredFor {
+    /// The account, by the name its rules are kept under; `None` while nobody is signed in.
+    pub account: Option<String>,
+    /// Of everything else that decides which models there are.
+    pub configuration: Sha256Digest,
+}
+
+/// Source of engine registration facts (live engine adapter or replay adapter).
 pub trait RegistrationSource: Send + Sync {
     fn snapshot(&self) -> Result<EngineModelsSnapshot, CatalogError>;
+
+    /// Keeps what the engine that runs registered, together with what it registered that for, so that
+    /// the next run knows it before its engine starts. Without such an engine nothing is kept. It
+    /// writes a file, so it is never called from a frame.
+    fn keep(&self) -> Result<(), CatalogError> {
+        Ok(())
+    }
 }
 
 /// The models domain needs registration facts only.
@@ -89,24 +107,67 @@ pub struct ModelChoice {
     pub traits: Option<ModelTraits>,
 }
 
-/// Immutable view published to windows.
+/// Where the model of a chat comes from. The first of them that applies decides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChoiceSource {
+    /// The user picked it for exactly this draft or session.
+    Explicit,
+    /// The session works with it.
+    Session,
+    /// The user saved it as the model of new chats.
+    SavedDefault,
+    /// Nothing usable is saved: the platform's own default, else what the user has set up.
+    PlatformDefault,
+}
+
+/// The model a session works with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SessionBinding {
+    Model(EngineModelRef),
+    /// Not known here yet. The engine knows it, so a prompt that names none goes on with it.
+    Unknown,
+}
+
+/// What one draft or session brings to the resolution of its model. An empty one is a new chat nobody
+/// picked a model for.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChatChoice {
+    /// The model the user picked for exactly this draft or session.
+    pub explicit: Option<ModelKey>,
+    /// The model of the session; `None` for a chat that has not started.
+    pub session: Option<SessionBinding>,
+    /// The reasoning variant asked for with either of them.
+    pub variant: Option<ReasoningVariantId>,
+    /// The saved model of new chats as it was when this was asked. Without one the published one counts
+    /// ([`Command::PreferenceChanged`]).
+    pub saved: Option<SavedDefault>,
+}
+
+/// The user's new-chat default model in one revision of the settings; `None` while none is set.
+pub type SavedDefault = Option<EngineModelRef>;
+
+/// Immutable view published to windows: the facts, resolved for one chat.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snapshot {
     pub account_epoch: AccountEpoch,
     pub engine: EngineModelsSnapshot,
     pub choices: Vec<ModelChoice>,
-    /// The user's explicit selection; kept even when it is not currently usable.
+    /// What decided the model of the chat; `None` while there is none.
+    pub source: Option<ChoiceSource>,
+    /// The model the user picked for the chat, or the one its session works with; kept even when it is
+    /// not currently usable. `None` while the chat is on a default or its session's model is unknown.
     pub selected: Option<ModelKey>,
     pub selected_invalid: Option<SelectedInvalidReason>,
     /// The built-in direct provider, by display id, whose key the selection needs and the user has not
     /// given. The selection is then invalid as well; this says what puts it right.
     pub missing_key: Option<ProviderId>,
-    /// Automatic default used when there is no explicit selection.
+    /// What a new chat runs on when nobody picked a model for it.
     pub default: DefaultResolution,
-    /// Preflight of the explicit selection, or of the default when there is none.
+    /// Preflight of the selection, or of the default when there is none.
     pub preflight: Option<PreflightBlockReason>,
-    /// The model a send runs on. `None` exactly when [`Snapshot::send_block`] is set: whenever
-    /// the kept selection is unusable or the preflight blocks. Consumers submit only this.
+    /// The model a send runs on. `None` whenever [`Snapshot::send_block`] is set (the kept selection is
+    /// unusable or the preflight blocks), and for a session whose model is not known here. Consumers
+    /// submit only this.
     pub executable_target: Option<ModelKey>,
     /// Why a send cannot go out now, if it cannot.
     pub send_block: Option<SendBlockReason>,
@@ -126,6 +187,7 @@ impl Snapshot {
             account_epoch,
             engine: EngineModelsSnapshot { generation: EngineGeneration::new(0), facts: EngineModelFacts::NotReady },
             choices: Vec::new(),
+            source: None,
             selected: None,
             selected_invalid: None,
             missing_key: None,
@@ -150,12 +212,21 @@ impl Snapshot {
         self.preflight.map(preflight_recovery)
     }
 
-    /// The model a send goes out on now, or what stops it. Every snapshot without a target names its
-    /// block; one that does not is not known yet.
-    pub fn send_target(&self) -> Result<&ModelKey, SendBlockReason> {
-        self.executable_target
-            .as_ref()
-            .ok_or_else(|| self.send_block.unwrap_or(SendBlockReason::Preflight(PreflightBlockReason::NotReady)))
+    /// The model a send goes out on now, or what stops it. `Ok(None)` names no model: the engine goes on
+    /// with the one the session has. Any other snapshot without a target names its block; one that does
+    /// not is not known yet.
+    pub fn send_target(&self) -> Result<Option<&ModelKey>, SendBlockReason> {
+        match (self.send_block, &self.executable_target, self.source) {
+            (Some(block), ..) => Err(block),
+            (None, Some(target), _) => Ok(Some(target)),
+            (None, None, Some(ChoiceSource::Session)) => Ok(None),
+            (None, None, _) => Err(SendBlockReason::Preflight(PreflightBlockReason::NotReady)),
+        }
+    }
+
+    /// The model the chat is on, whatever decided it: the one its page shows and its next send runs on.
+    pub fn chat_model(&self) -> Option<&ModelKey> {
+        self.selected.as_ref().or(self.executable_target.as_ref())
     }
 
     /// Where the user gets a blocked send going again, if anywhere.
@@ -166,7 +237,6 @@ impl Snapshot {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
-    Select(ModelKey),
     EngineFactsArrived(EngineModelsSnapshot),
     /// A new account epoch: facts of earlier epochs are dropped.
     AccountChanged(AccountEpoch),
@@ -181,9 +251,9 @@ pub enum Command {
     /// What an earlier run stored was read at the start. It fills in only what this run does not know yet.
     StoredModelsArrived(StoredModels),
     /// The user's new-chat default model, parsed with [`preferred_model_ref`].
-    PreferenceChanged(Option<EngineModelRef>),
-    /// The requested reasoning variant; `None` asks for the model's default level.
-    SelectVariant(Option<ReasoningVariantId>),
+    PreferenceChanged(SavedDefault),
+    /// The model an earlier run used last. It leads the list of its source and decides nothing.
+    LastUsed(ModelKey),
     /// Picker facts of the catalog models ([`model_traits_index`]).
     ModelTraitsChanged(ModelTraitsIndex),
     /// The stored custom endpoint list was read.

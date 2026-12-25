@@ -128,7 +128,15 @@ async function announceReady(message) {
   if (message.injectionFailure) console.error("the configuration was not applied:", reason(message.injectionFailure.message))
   try {
     const { version } = await engine("/api/info")
-    notice("ready", { listenUrl: `http://${start.hostname}:${start.port}`, engineVersion: String(version) })
+    // What really runs, as this process has it. A packaged engine says which build it is
+    // (`scripts/native-package/builds.ts`); one of the repository is of none.
+    const build = globalThis[Symbol.for("codepuppy.engine.build")]
+    const runtime = {
+      node: process.versions.node,
+      program: process.execPath,
+      build: build ? { buildId: String(build.buildId), sdkMode: String(build.sdkMode) } : null,
+    }
+    notice("ready", { listenUrl: `http://${start.hostname}:${start.port}`, engineVersion: String(version), runtime })
   } catch (error) {
     fail("engine-not-answering", error)
     process.exit(1)
@@ -158,6 +166,8 @@ async function beat() {
 
 const port = new EventEmitter()
 port.setMaxListeners(0)
+/** The diagnostics the host reads. An engine is told by nothing else, and tells no host of what it does not name here. */
+port.diagnostics = Object.freeze(["engine.permission.v1"])
 /** Messages that arrived before the entry listened. */
 let early = []
 
@@ -556,8 +566,10 @@ function receiveControl(payload) {
       return deliver(body.message)
     case "egress-proxy": {
       const direct = [...new Set([...LOOPBACK, ...body.bypass])].join(",")
-      const environment = { HTTPS_PROXY: body.proxyUrl, HTTP_PROXY: body.proxyUrl, NO_PROXY: direct, no_proxy: direct }
-      return deliver({ type: kind, environment })
+      // curl reads the proxy of an unencrypted address from the small name only.
+      const names = body.proxyUrl ? ["HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"] : []
+      const proxied = Object.fromEntries(names.map((name) => [name, body.proxyUrl]))
+      return deliver({ type: kind, environment: { ...proxied, NO_PROXY: direct, no_proxy: direct } })
     }
     case "write-probe":
       return deliver({ type: kind, id: requestId, directory: body.directory })

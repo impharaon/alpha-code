@@ -1,7 +1,7 @@
 // Address admission stays shared by remembered and temporary user grants. Approval ownership lives in main's conversation service.
 import { BlockList, isIP } from "node:net"
 import { isEgressHostShape, isLoopbackHost } from "./network-egress-registry"
-import type { Destination, EgressPass } from "../shared/network-egress-wire"
+import type { Destination, EgressPass } from "../../../ext/host/shared/network-egress-wire"
 import type { EgressDenialDetail } from "../shared/egress-denial"
 import type { LaunchIdentity } from "../../../util/src/codepuppy-connector-launch"
 

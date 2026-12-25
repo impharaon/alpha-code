@@ -7,41 +7,14 @@ use codepuppy_contracts::entities::RiskClassification;
 use codepuppy_contracts::settings::AppearanceSettings;
 use rune::{Color, Env, Family};
 
-/// The colour scheme the user picked; `System` follows the operating system.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum ThemeChoice {
-    #[default]
-    System,
-    Light,
-    Dark,
-}
+/// The colour scheme of the settings, or of one window that was switched.
+pub use codepuppy_contracts::settings::ColorScheme as ThemeChoice;
 
 /// The colour mode in effect after resolving a [`ThemeChoice`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ColorMode {
     Light,
     Dark,
-}
-
-impl ThemeChoice {
-    pub const ALL: [ThemeChoice; 3] = [ThemeChoice::System, ThemeChoice::Light, ThemeChoice::Dark];
-
-    /// The mode in effect: `System` follows `system_dark`, the others ignore it.
-    pub const fn resolve(self, system_dark: bool) -> ColorMode {
-        match self {
-            Self::System if system_dark => ColorMode::Dark,
-            Self::System | Self::Light => ColorMode::Light,
-            Self::Dark => ColorMode::Dark,
-        }
-    }
-
-    /// The explicit mode opposite to the one in effect, as a "toggle theme" command picks it.
-    pub const fn toggled(self, system_dark: bool) -> ThemeChoice {
-        match self.resolve(system_dark) {
-            ColorMode::Light => ThemeChoice::Dark,
-            ColorMode::Dark => ThemeChoice::Light,
-        }
-    }
 }
 
 /// One colour token: packed sRGB `0xRRGGBBAA` with straight alpha.
@@ -336,7 +309,7 @@ pub struct DesktopTheme {
 impl DesktopTheme {
     /// Resolves the user's choice against the system appearance and body font size.
     pub fn resolve(choice: ThemeChoice, system_dark: bool, font_size: u32) -> DesktopTheme {
-        let mode = choice.resolve(system_dark);
+        let mode = if choice.is_dark(system_dark) { ColorMode::Dark } else { ColorMode::Light };
         let typography = Typography::for_font_size(font_size);
         DesktopTheme {
             choice,
@@ -378,10 +351,10 @@ mod tests {
 
     #[test]
     fn system_choice_follows_the_system_and_explicit_choices_do_not() {
-        assert_eq!(ThemeChoice::System.resolve(true), ColorMode::Dark);
-        assert_eq!(ThemeChoice::System.resolve(false), ColorMode::Light);
-        assert_eq!(ThemeChoice::Light.resolve(true), ColorMode::Light);
-        assert_eq!(ThemeChoice::Dark.resolve(false), ColorMode::Dark);
+        assert_eq!(DesktopTheme::resolve(ThemeChoice::System, true, 14).mode, ColorMode::Dark);
+        assert_eq!(DesktopTheme::resolve(ThemeChoice::System, false, 14).mode, ColorMode::Light);
+        assert_eq!(DesktopTheme::resolve(ThemeChoice::Light, true, 14).mode, ColorMode::Light);
+        assert_eq!(DesktopTheme::resolve(ThemeChoice::Dark, false, 14).mode, ColorMode::Dark);
         assert_eq!(ThemeChoice::System.toggled(true), ThemeChoice::Light);
         assert_eq!(ThemeChoice::Light.toggled(true), ThemeChoice::Dark);
     }
@@ -422,7 +395,7 @@ mod tests {
     fn the_fonts_of_the_settings_are_the_fonts_of_every_text_style() {
         let fonts = |sans: &str, mono: &str, terminal: &str| {
             let [sans, mono, terminal] = [sans, mono, terminal].map(str::to_owned);
-            AppearanceSettings { font_size: 18, sans, mono, terminal }
+            AppearanceSettings { font_size: 18, sans, mono, terminal, color_scheme: ThemeChoice::System }
         };
         let families = |theme: DesktopTheme| {
             let scale = theme.typography;

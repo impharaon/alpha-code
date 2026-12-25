@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use codepuppy_automation::{AutomationEnginePort, EngineRefusal, StageRequest, StagedProbe, TurnOutcome};
@@ -7,11 +7,12 @@ use codepuppy_contracts::entities::{
     AccountEpoch, AutomationId, AutomationRunId, EngineGeneration, EnginePurpose, PartId, PreviewResourceRef,
     ServerConnectionKey, ServerEndpoint, ServerOwner, StagedPromptRef, TurnId, WorkspaceId, WslPathMapping,
 };
-use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, LayoutKey};
+use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout};
 use codepuppy_contracts::models::ReasoningVariantId;
 use codepuppy_contracts::primitives::Sha256Digest;
+use codepuppy_models::RegisteredFor;
 use codepuppy_session::{MediaKind, PrefetchKey};
-use codepuppy_storage::resolve_data_layout;
+use codepuppy_storage::{WriteHardening, resolve_data_layout};
 
 use super::*;
 use crate::client::ClientTimeouts;
@@ -531,7 +532,7 @@ fn a_transcript_request_is_refused_without_reaching_the_engine() {
 // ── questions ───────────────────────────────────────────────────────────────────────────────
 
 /// Two questions that wait, one of a session and one of none, as the in-tree engine stated them
-/// (`packages/ui-mac/src/main/unattended-run.messages.fixture.json`). What ends one is answered with `reply`.
+/// (`tests/samples/connector-questions.json`). What ends one is answered with `reply`.
 fn questioning(reply: impl Fn(&Request) -> Reply + Send + Sync + 'static) -> LoopbackServer {
     let form = |id: &str, owner: &str| {
         json!({ "id": id, "sessionID": owner, "title": "elicitor is requesting input",
@@ -733,33 +734,52 @@ fn registered_models_are_read_live_and_tagged_with_the_connected_generation() {
     assert_eq!(source.snapshot(), Err(CatalogError::Stale), "a retired engine registers nothing any more");
 }
 
+struct NoHardening;
+
+impl WriteHardening for NoHardening {
+    fn restrict_to_owner(&self, _path: &std::path::Path) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn sync_directory(&self, _directory: &std::path::Path) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 #[test]
 fn the_models_file_answers_only_for_a_running_engine_that_does_not() {
     let root = std::env::temp_dir().join(format!("cp-engine-ports-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(root.clone()).unwrap() };
     let layout = resolve_data_layout(&layout).unwrap();
-    let file = layout.path(LayoutKey::EngineModels);
-    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-    std::fs::write(file, r#"{ "codepuppy": { "models": { "m": {} } } }"#).unwrap();
+    let kept_for = |configuration: &[u8]| {
+        let configuration = Sha256Digest::hash_bytes(configuration);
+        move || RegisteredFor { account: None, configuration }
+    };
+    let (now, later) = (kept_for(b"now"), kept_for(b"later"));
+    let EngineModelFacts::Ready(kept) = models(&[("codepuppy", "m")]) else { unreachable!() };
+    LiveModelsFileAdapter::new(&layout, EngineGeneration::new(1)).keep(&now(), &kept, &NoHardening).unwrap();
 
     let failing = LoopbackServer::start(|_| error(500, "UnknownError"));
     let engine = external(&failing);
     let source = LiveEngineRegistrationSource::new(engine.handle.clone(), None);
     assert_eq!(source.snapshot(), Err(CatalogError::Unavailable));
-    let snapshot = source.with_models_file(&layout).snapshot().unwrap();
+    let snapshot = source.clone().with_models_file(&layout, Arc::new(now)).snapshot().unwrap();
     assert_eq!((snapshot.generation, snapshot.facts), (EngineGeneration::new(4), models(&[("codepuppy", "m")])));
+    let snapshot = source.with_models_file(&layout, Arc::new(later)).snapshot().unwrap();
+    assert_eq!(snapshot.facts, EngineModelFacts::NotReady, "that was another engine's to offer");
 
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let away = connect(spec(&format!("http://127.0.0.1:{port}"), ServerOwner::External));
-    let source = LiveEngineRegistrationSource::new(away.handle.clone(), None).with_models_file(&layout);
+    let source = LiveEngineRegistrationSource::new(away.handle.clone(), None).with_models_file(&layout, Arc::new(now));
     assert_eq!(source.snapshot().unwrap().facts, EngineModelFacts::NotReady, "no engine runs yet");
 
     let foreign = LoopbackServer::start(|_| ok(json!([{ "id": "m" }])));
     let source = LiveEngineRegistrationSource::new(external(&foreign).handle.clone(), None);
     assert_eq!(source.snapshot(), Err(CatalogError::Stale), "its registry is gone");
     let engine = external(&foreign);
-    let source = LiveEngineRegistrationSource::new(engine.handle.clone(), None).with_models_file(&layout);
+    let source =
+        LiveEngineRegistrationSource::new(engine.handle.clone(), None).with_models_file(&layout, Arc::new(now));
     assert_eq!(source.snapshot(), Err(CatalogError::Invalid), "a wrong answer is not covered up");
     std::fs::remove_dir_all(root).unwrap();
 }

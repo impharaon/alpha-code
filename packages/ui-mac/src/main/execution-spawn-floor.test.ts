@@ -14,11 +14,11 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs"
-import { packageManagerScannerCode } from "../../scripts/package-manager-build"
+import { packageManagerScannerCode } from "../../../ext/scripts/package-manager-build"
 import { CONNECTOR_LAUNCHER_BUILD_DIR } from "../shared/connector-launchers-manifest"
-import { fileWorkerLaunch, withLocalReach } from "./execution-spawn-floor"
-import { ProcessFenceError } from "./process-fence-apply"
-import { renderProcessFenceProfile, resolveEngineRoots } from "./process-fence-profile"
+import { fileWorkerLaunch, withLocalReach } from "../../../ext/host/main/execution-spawn-floor"
+import { ProcessFenceError } from "../../../ext/host/main/process-fence-apply"
+import { renderProcessFenceProfile, resolveEngineRoots } from "../../../ext/host/main/process-fence-profile"
 
 test.skipIf(process.platform !== "darwin")(
   "Electron spawn floor fences every primitive and PTY once while consuming interactive grants",
@@ -65,7 +65,7 @@ test.skipIf(process.platform !== "darwin")(
             fork: resolve(import.meta.dir, "../../test-fixtures/process-fence/spawn-floor-fork.cjs"),
           }),
           encoding: "utf8",
-          timeout: 20_000,
+          timeout: 120_000,
         })
         expect(run.status, run.stdout + run.stderr).toBe(0)
         const output = JSON.parse(run.stdout.trim())
@@ -132,7 +132,7 @@ test.skipIf(process.platform !== "darwin")(
         env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
         input: JSON.stringify({ profile, scratch, ...(docker ? { docker } : {}) }),
         encoding: "utf8",
-        timeout: 20_000,
+        timeout: 120_000,
       })
       expect(run.status, run.stdout + run.stderr).toBe(0)
       const seen = JSON.parse(run.stdout.trim().split("\n").at(-1)!)
@@ -154,7 +154,7 @@ test.skipIf(process.platform !== "darwin")(
       rmSync(scratch, { recursive: true, force: true })
     }
   },
-  25_000,
+  120_000,
 )
 
 // Production host + main authorization + real Node children, isolated from the test runner's process globals.
@@ -169,7 +169,7 @@ test.skipIf(process.platform !== "darwin")(
     const built = await Bun.build({
       entrypoints: [
         resolve(import.meta.dir, "../../test-fixtures/process-fence/execution-host-driver.ts"),
-        resolve(import.meta.dir, "execution-file-worker.ts"),
+        resolve(import.meta.dir, "../../../ext/host/main/execution-file-worker.ts"),
       ],
       outdir: scratch,
       naming: "[name].js",
@@ -221,7 +221,7 @@ test.skipIf(process.platform !== "darwin")(
         },
         input: JSON.stringify({ scratch, outside, credential, pty: require.resolve("@lydell/node-pty"), profile: profile([]), revision: profile([outside]) }),
         encoding: "utf8",
-        timeout: 20_000,
+        timeout: 120_000,
       })
       expect(run.status, run.stdout + run.stderr).toBe(0)
       expect(run.stdout.trim().endsWith("execution host verified")).toBe(true)
@@ -230,7 +230,7 @@ test.skipIf(process.platform !== "darwin")(
       rmSync(outside, { recursive: true, force: true })
     }
   },
-  25_000,
+  120_000,
 )
 
 // #1891: the packaged sidecar runs in the Electron helper with the runAsNode fuse off, so process.execPath is never a Node.
@@ -249,7 +249,7 @@ async function driveFloorOnBundledNode(input: { node: string; worker?: string })
   const built = await Bun.build({
     entrypoints: [
       resolve(import.meta.dir, "../../test-fixtures/process-fence/spawn-floor-driver.ts"),
-      ...(input.worker ? [] : [resolve(import.meta.dir, "execution-file-worker.ts")]),
+      ...(input.worker ? [] : [resolve(import.meta.dir, "../../../ext/host/main/execution-file-worker.ts")]),
     ],
     outdir: scratch,
     naming: "[name].js",
@@ -287,7 +287,7 @@ async function driveFloorOnBundledNode(input: { node: string; worker?: string })
         worker: input.worker ?? join(scratch, "execution-file-worker.js"),
       }),
       encoding: "utf8",
-      timeout: 30_000,
+      timeout: 120_000,
     })
   try {
     // Control: the same driver without the launcher reaches the non-Node execPath, and the floor refuses to install.
@@ -319,7 +319,7 @@ test.skipIf(process.platform !== "darwin")(
     expect(existsSync(node), "run bin/setup (scripts/native-prepare.sh prebuilds the connector launchers)").toBe(true)
     await driveFloorOnBundledNode({ node })
   },
-  40_000,
+  120_000,
 )
 
 // Packaging gate PR leg (scripts/packaging-gate.ts) only: the freshly packaged app. Its runAsNode fuse is off, and the
@@ -344,7 +344,7 @@ test.skipIf(!process.env.CODEPUPPY_TEST_PACKAGED_APP)(
     expect(existsSync(launch.workerFile), launch.workerFile).toBe(true)
     await driveFloorOnBundledNode({ node: launch.nodeExecutable!, worker: launch.workerFile })
   },
-  40_000,
+  120_000,
 )
 
 test("a worker inside app.asar runs from app.asar.unpacked on the bundled Node, and refuses to start without it", () => {

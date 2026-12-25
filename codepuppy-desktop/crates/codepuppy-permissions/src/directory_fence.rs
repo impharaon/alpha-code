@@ -19,7 +19,9 @@ use codepuppy_contracts::storage::StorageFailure;
 
 use crate::fingerprint::{ApprovalFacts, canonical_permission_fingerprint};
 pub use crate::protected::{ProtectedRoots, WriteStanding};
-use crate::rules::{CapabilityGrant, CapabilityRule, EXTERNAL_DIRECTORY_ACTION, SavedAt};
+use crate::rules::{
+    AccountPartition, CapabilityGrant, CapabilityRule, CapabilityRulesDocument, EXTERNAL_DIRECTORY_ACTION, SavedAt,
+};
 use crate::{Admission, DomainError, PermissionsService, Ports, is_persistent};
 
 /// The directory a write targets, as identified when the card was shown.
@@ -43,6 +45,28 @@ impl DirectoryTargets {
     /// `None` for no target at all: such a request is no directory write.
     pub fn new(targets: Vec<DirectoryTargetIdentity>) -> Option<Self> {
         (!targets.is_empty()).then_some(Self(targets))
+    }
+
+    /// The targets of a card about every one of `requested_paths`, as `restat` finds them now and with what
+    /// `protected` says of each. `None` when any of them cannot be identified: the card then stands for no
+    /// folder rather than for some.
+    pub fn identify(
+        requested_paths: &[String],
+        protected: &ProtectedRoots,
+        restat: impl Fn(&str) -> Result<DirectoryStat, DirectoryStatFailure>,
+    ) -> Option<Self> {
+        let identified = |requested_path: &String| {
+            let found = restat(requested_path).ok()?;
+            let target = DirectoryTargetIdentity {
+                requested_path: requested_path.clone(),
+                canonical_dir: found.canonical_dir,
+                device_id: found.device_id,
+                inode_id: found.inode_id,
+                is_protected_subpath: false,
+            };
+            Some(DirectoryTargetIdentity { is_protected_subpath: protected.protects(&target), ..target })
+        };
+        Self::new(requested_paths.iter().map(identified).collect::<Option<_>>()?)
     }
 
     pub fn as_slice(&self) -> &[DirectoryTargetIdentity] {
@@ -86,6 +110,15 @@ pub struct DirectoryStat {
     pub canonical_dir: CanonicalDirectory,
     pub device_id: u64,
     pub inode_id: u64,
+}
+
+impl DirectoryStat {
+    /// The folder the user opened as `path` before, only while that still is the real directory it was then
+    /// and is not `protected` itself.
+    pub fn still_opened(self, path: &str, protected: &ProtectedRoots) -> Option<CanonicalDirectory> {
+        let found = self.canonical_dir;
+        (found.as_str() == path && !protected.closes(&found)).then_some(found)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -139,15 +172,34 @@ pub trait DirectoryApprovalPorts: Send + Sync {
     }
 }
 
+/// What a folder rule names after the folder itself: everything below it.
+const BELOW: &str = "/*";
+
 /// The rule that remembers a folder grant, as V1 saves it: the engine's `external_directory`
-/// action for the directory and everything below it (`<directory>/*`).
+/// action for the directory and everything below it (`<directory>/*`). It is the one record of the grant:
+/// the fences to come are made from it too ([`CapabilityRulesDocument::folders_of`]).
 pub fn folder_rule(directory: &CanonicalDirectory, saved_at: SavedAt) -> CapabilityRule {
     CapabilityRule::from(CapabilityGrant {
         action: EXTERNAL_DIRECTORY_ACTION.to_owned(),
-        resource: format!("{}/*", directory.as_str().trim_end_matches('/')),
+        resource: format!("{}{BELOW}", directory.as_str().trim_end_matches('/')),
         exact: false,
         saved_at,
     })
+}
+
+impl CapabilityRulesDocument {
+    /// The folders `account` opened for good, in whichever of its projects: one engine works for all of
+    /// them, and so does its fence.
+    pub fn folders_of(&self, account: &AccountPartition) -> Vec<CanonicalDirectory> {
+        let mut folders = Vec::new();
+        let rules = self.grants_of(account).filter(|rule| rule.action == EXTERNAL_DIRECTORY_ACTION && !rule.exact);
+        for folder in rules.filter_map(|rule| CanonicalDirectory::new(rule.resource.strip_suffix(BELOW)?).ok()) {
+            if !folders.contains(&folder) {
+                folders.push(folder);
+            }
+        }
+        folders
+    }
 }
 
 /// One user decision on a directory-write card.

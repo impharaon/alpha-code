@@ -1,5 +1,5 @@
 import { canonicalJson, sha256Hex, renderPluginText, type PluginPackageV2, type SourceV2, type Text } from "@codepuppy/kernel"
-import type { PackageSourceV1 } from "../shared/plugin-install"
+import type { PackageSourceV1 } from "../../../ext/host/shared/plugin-install"
 type PluginPackage = PluginPackageV2
 
 export function pluginContentDigest(pkg: PluginPackage): string {

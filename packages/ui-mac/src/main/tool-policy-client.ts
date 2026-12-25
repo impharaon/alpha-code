@@ -8,6 +8,7 @@
 // (`packages/protocol/src/groups/rpc.ts`),请求体 `{ input }`、成功体 `{ output }`。RPC 的错误(400 `RpcError { type }`、
 // 500 `RpcInternalError`)按冻结的映射表翻回**现有**失败码,renderer 看到的 `ToolPolicyApi` 与失败码都不变。
 // 返回的清单在 main 侧再 decode 一次 wire 契约(`parseToolPolicyInventory`)—— 与 ext 侧 decode 同一份 schema。
+import { fetchPluginRpc } from "../shared/engine-plugins-loaded"
 import { parseToolPolicyInventory } from "@opencode/schema/codepuppy-tool-inventory"
 import { TOOL_POLICY_RPC } from "@opencode/schema/codepuppy-tool-policy"
 import {
@@ -22,8 +23,8 @@ import {
   type ToolPolicyResetResult,
   type ToolPolicyScope,
   type ToolPolicyWriteResult,
-} from "../shared/tool-policy-wire"
-import type { CapabilityPolicyStore } from "./capability-policy-store"
+} from "../../../ext/host/shared/tool-policy-wire"
+import type { CapabilityPolicyStore } from "../../../ext/host/main/capability-policy-store"
 
 export type ToolPolicyServerInfo = {
   url: string
@@ -109,7 +110,7 @@ export function createToolPolicyClient(deps: ToolPolicyClientDeps): ToolPolicyAp
     }
     if (!server?.url) return { ok: false, code: "engine-unavailable" }
     try {
-      const response = await doFetch(new URL(toolPolicyRpcRoute(method), server.url), {
+      const response = await fetchPluginRpc(doFetch, new URL(toolPolicyRpcRoute(method), server.url), {
         method: "POST",
         headers: {
           ...authorization(server),

@@ -281,7 +281,15 @@ impl EngineConnectionHandle {
     pub fn folder_viewed(&self, directory: &CanonicalDirectory) -> Result<(), EngineReadError> {
         let directory = self.directories().to_engine(directory).map_err(|_| EngineReadError::Refused)?;
         let viewing = EngineRequest::post(&["api", "rpc", "codepuppy.location-view", "viewing"], &json!({}));
-        self.done(&viewing.query("location[directory]", &directory))
+        let viewing = viewing.query("location[directory]", &directory);
+        match self.done(&viewing) {
+            // A plugin of the folder takes it, and the first to name the folder may be this report.
+            Err(EngineReadError::Refused) => {
+                history::await_plugins(self, Some(&directory))?;
+                self.done(&viewing)
+            }
+            said => said,
+        }
     }
 
     /// Refuses new work and keeps waiting for answers already due.

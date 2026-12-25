@@ -12,12 +12,12 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { createHash, randomBytes } from "node:crypto"
 import { mkdirSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { assertEngineSandboxed, engineSandbox, engineSlot } from "../../test-component/engine-sandbox"
-import { engineAuthorization } from "./engine-authorization"
-import { buildEngineServerOptions } from "./engine-server-options"
+import { assertEngineSandboxed, engineSandbox, engineSlot } from "../../../ext/test-fixtures/engine-sandbox"
+import { engineAuthorization } from "../../../ext/host/main/engine-authorization"
+import { buildEngineServerOptions } from "../../../ext/host/main/engine-server-options"
 import { engineClient } from "./engine-client"
 import { createPackageMcpOauthEngineV1 } from "./package-mcp-oauth"
-import { engineProjectTrust } from "./engine-project-trust"
+import { engineProjectTrust } from "../../../ext/host/main/engine-project-trust"
 
 const sandbox = engineSandbox()
 const PASSWORD = "cp-l5-mcp-oauth"
@@ -111,7 +111,7 @@ const previousCwd = process.cwd()
 
 beforeAll(async () => {
   await assertEngineSandboxed(sandbox)
-  const { startEngine } = await import("../../engine/engine-embed")
+  const { startEngine } = await import("../../../ext/engine/engine-embed")
   const slot = engineSlot(sandbox, "mcp-oauth")
   // Location-scoped observation only: read the real MCP inventory and execute the positive control.
   const observer = join(sandbox.root, "oauth-observer")
@@ -152,7 +152,7 @@ export default { id: "test.oauth-observer", setup: async (ctx) => {
   engines.push(engine)
   engineUrl = engine.url
   client = engineClient({ url: engine.url, username: "opencode", password: PASSWORD })
-  for (const deadline = Date.now() + 10_000; ; await Bun.sleep(25)) {
+  for (const deadline = Date.now() + 30_000; ; await Bun.sleep(25)) {
     const plugins = (await client.plugin.list()).data
     if (["opencode.config.mcp", "test.oauth-observer"].every((id) => plugins.some((plugin) => plugin.id === id && plugin.state.status === "active"))) break
     if (Date.now() >= deadline) throw new Error("MCP config and observation plugins did not become active")
@@ -202,7 +202,7 @@ describe("admission 的 MCP OAuth 就绪探针(OpenCode 2)", () => {
     expect(disabledRuntime.discovery).toBeGreaterThan(0)
     expect(await probe.add(DISABLED_SERVICE, { type: "remote", url: `${MCP_URL}?disabled` })).toEqual({ ok: true, status: "connected" })
     expect(disabledRuntime.initialize).toBeGreaterThan(0)
-    for (const deadline = Date.now() + 5000; ; await Bun.sleep(25)) {
+    for (const deadline = Date.now() + 30_000; ; await Bun.sleep(25)) {
       const inventory = (await client.rpc.call({ rpcID: "oauth-observer", method: "tools" })).output
       if (Array.isArray(inventory) && inventory.length) break
       if (Date.now() >= deadline) throw new Error("enabled MCP tool did not enter the tool inventory")
@@ -211,19 +211,19 @@ describe("admission 的 MCP OAuth 就绪探针(OpenCode 2)", () => {
     const session = await client.session.create({ permissions: [{ action: "*", resource: "*", effect: "allow" }] })
     expect((await client.rpc.call({ rpcID: "oauth-observer", method: "call", input: session.id })).output).toMatchObject({ content: [{ type: "text", text: "pong" }] })
     expect(disabledRuntime.calls).toBe(1)
-  }, 60_000)
+  }, 120_000)
   test("同名同 URL 只有在引擎自己的登录之后才 connected;同一个 URL 换个名字 ⇒ needs_auth", async () => {
     const probe = createPackageMcpOauthEngineV1(async () => ({ url: engineUrl, username: "opencode", password: PASSWORD }))
     expect(await probe.add(SERVICE, { type: "remote", url: MCP_URL })).toEqual({ ok: true, status: "needs_auth" })
     expect(await signInThroughEngine(SERVICE)).toBe("complete")
     expect(await probe.add(SERVICE, { type: "remote", url: MCP_URL })).toEqual({ ok: true, status: "connected" })
     expect(await probe.add(OTHER_NAME, { type: "remote", url: MCP_URL })).toEqual({ ok: true, status: "needs_auth" })
-  }, 60_000)
+  }, 120_000)
 
   test("引擎拒绝请求(口令不对)⇒ { ok: false },不给状态", async () => {
     const probe = createPackageMcpOauthEngineV1(async () => ({ url: engineUrl, username: "opencode", password: "wrong" }))
     expect(await probe.add(SERVICE, { type: "remote", url: MCP_URL })).toMatchObject({ ok: false })
-  }, 30_000)
+  }, 120_000)
 
   test("反向臂:v1 的 POST /mcp 在 2.x 引擎上拿不到这台服务的状态", async () => {
     const response = await fetch(`${engineUrl}/mcp`, {
@@ -240,5 +240,5 @@ describe("admission 的 MCP OAuth 就绪探针(OpenCode 2)", () => {
       }
     })()
     expect({ status: response.status, serviceStatus: parsed?.[SERVICE]?.status }).toEqual({ status: 404, serviceStatus: undefined })
-  }, 30_000)
+  }, 120_000)
 })

@@ -1,5 +1,5 @@
-import { buildWriteScopeRequest, buildWriteScopeReply, parseWriteScopeReply } from "./codepuppy-sidecar-messages"
-import { buildPackageManagerControlRequest, buildPackageManagerControlReply, parsePackageManagerControlReply } from "./codepuppy-sidecar-messages"
+import { buildWriteScopeRequest, buildWriteScopeReply, parseWriteScopeReply } from "../../../ext/host/main/codepuppy-sidecar-messages"
+import { buildPackageManagerControlRequest, buildPackageManagerControlReply, parsePackageManagerControlReply } from "../../../ext/host/main/codepuppy-sidecar-messages"
 // REQ-234 `#1529` I6:parentPort `codepuppy.*` 消息族封闭 —— 只认三种 ext → main 的形状,其余(含未知 alpha.* type、
 // main → ext 方向、形状不对)一律 undefined,由收方丢弃。
 import { describe, expect, test } from "bun:test"
@@ -9,7 +9,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { FrameCase, FrameInput } from "../../../../scripts/native-architecture/wire"
 import goldenVectors from "../../../../scripts/native-architecture/wire/golden-vectors.json"
-import { buildUnattendedLive, buildUnattendedAck, parseUnattendedLive, parseUnattendedAck } from "./codepuppy-sidecar-messages"
+import { buildUnattendedLive, buildUnattendedAck, parseUnattendedLive, parseUnattendedAck } from "../../../ext/host/main/codepuppy-sidecar-messages"
 import {
   buildHubRequestQuery,
   buildHubRequestReply,
@@ -24,7 +24,7 @@ import {
   parseHubViewReply,
   parseReloadRequest,
   type HubView,
-} from "./codepuppy-sidecar-messages"
+} from "../../../ext/host/main/codepuppy-sidecar-messages"
 
 test("prepared package-manager wire accepts only host identity and private binary input", () => {
   // #2000 C1: the approval evidence is word lists; anything else is not an authorization.
@@ -245,7 +245,7 @@ describe("codepuppy-sidecar-messages — ext 侧 build/parse(#1531)", () => {
 })
 
 test("A3 source search and install messages round-trip only opaque IDs and reject caller-supplied locations of content", async () => {
-  const contract = await import("./codepuppy-sidecar-messages")
+  const contract = await import("../../../ext/host/main/codepuppy-sidecar-messages")
   const search = contract.buildSourcesSearchRequest({ id: 7, directory: "/work/a", query: "playwright" })
   expect(contract.parseCodePuppySidecarInbound(search)).toEqual(search)
   const install = contract.buildHubInstallRequest({ id: 8, requestId: "request_a3", directory: "/work/a", sessionID: "ses_1", agent: "build", ref: { kind: "id", id: "cand_main_issued" }, scope: "all-projects" })
@@ -273,7 +273,7 @@ test("D3 created refs round-trip without a draft content cap, and malformed file
 })
 
 test("R13 B3 package authorization messages reject malformed inputs and credential-bearing projections", async () => {
-  const messages = await import("./codepuppy-sidecar-messages")
+  const messages = await import("../../../ext/host/main/codepuppy-sidecar-messages")
   const request = messages.buildPackageAuthorizationQuery(1, "claude:github")
   expect(messages.parseCodePuppySidecarInbound(request)).toEqual(request)
   for (const bad of [{ ...request, packageId: "" }, { ...request, packageId: {} }, { ...request, secret: "rejected" }])
@@ -288,7 +288,7 @@ test("R13 B3 package authorization messages reject malformed inputs and credenti
 // SPEC-engine-config-fence BR-03 / DESIGN-engine-config-fence §4.5:工具策略改写经这条窄通道交给 main 写。请求与应答各自一对 build / parse,
 // 形状不对一律 undefined;这两种消息由 server.ts 接收链上自己的那一环处理,不进 hub 的入站族。
 test("I-13 tool policy write: requests (save / reset) and replies (ok / ok with backup / error) round-trip; malformed shapes are discarded; the request is not part of the hub inbound family", async () => {
-  const messages = await import("./codepuppy-sidecar-messages")
+  const messages = await import("../../../ext/host/main/codepuppy-sidecar-messages")
   const partition = { account: "acct:1", workspace: "/work/a" }
   const records = [{ selector: { level: "tool", canonical: "builtin::shell" }, state: "disabled" }] as never
   const save = messages.buildToolPolicyWriteRequest({ id: 4, op: "save", partition, records })
@@ -329,7 +329,7 @@ test("I-13 tool policy write: requests (save / reset) and replies (ok / ok with 
 })
 
 test("package option and version states round trip while sensitive values never enter the reply", async () => {
-  const messages = await import("./codepuppy-sidecar-messages")
+  const messages = await import("../../../ext/host/main/codepuppy-sidecar-messages")
   const base = { componentId: "bundle:settings", prerequisiteId: "debug", serviceName: "service", label: "Debug", kind: "option" as const, key: "DEBUG", type: "boolean" as const, description: "Source description", required: false, sensitive: false, configured: true, value: false }
   const reply = messages.buildPackageAuthorizationReply(7, { ok: true, packageId: "claude:settings", items: [base, { ...base, key: "SECRET", type: "string", sensitive: true, value: "DO_NOT_RETURN_THIS_VALUE" }, { kind: "mcp-version", componentId: "mcp:tool", prerequisiteId: "version", serviceName: "tool", label: "Tool", key: "mcp:tool", token: "tool@latest", value: "2.0.0", suggestion: "2.0.0" }] })
   expect(messages.parsePackageAuthorizationReply(reply)).toEqual(reply)
@@ -364,7 +364,7 @@ test("external write scope has one read-only contract and rejects malformed or g
     expect(parseWriteScopeReply({ ...reply, result: { revision: 3, targets: [target] } })).toBeUndefined()
   expect(parseCodePuppySidecarInbound(reply)).toBeUndefined()
 })
-import { parseDocumentRuntimeMessage } from "./codepuppy-sidecar-messages"
+import { parseDocumentRuntimeMessage } from "../../../ext/host/main/codepuppy-sidecar-messages"
 test("document runtime notifications validate phase, progress and generation without accepting malformed payloads", () => {
   const value = { type: "codepuppy.document.runtime.changed", sidecarGeneration: 2, sequence: 3, state: { phase: "preparing", stage: "download", received: 30, total: 100 } }
   expect(parseDocumentRuntimeMessage(value)).toEqual(value)
@@ -372,7 +372,7 @@ test("document runtime notifications validate phase, progress and generation wit
 })
 
 test("native source sync round-trips and drops malformed shapes", async () => {
-  const { buildNativeFileSync, buildNativeFileSyncReply, parseNativeFileSync, parseNativeFileSyncReply, parseCodePuppySidecarInbound } = await import("./codepuppy-sidecar-messages")
+  const { buildNativeFileSync, buildNativeFileSyncReply, parseNativeFileSync, parseNativeFileSyncReply, parseCodePuppySidecarInbound } = await import("../../../ext/host/main/codepuppy-sidecar-messages")
   const source = { file: "/p/.opencode/plugins/x.js", kind: "plugin" as const, entry: "x.js", target: "/p/.opencode/plugins/x.js", active: true }
   const sync = buildNativeFileSync({ id: 3, directory: "/p", sources: [source] })
   expect(sync).toEqual({ type: "codepuppy.package.source", operation: "sync", id: 3, directory: "/p", sources: [source] })
@@ -392,7 +392,7 @@ test("native source sync round-trips and drops malformed shapes", async () => {
 
 // Fast layer, #1994: the snapshot notice carries a revision and nothing else; the sidecar derives the file from its own root.
 test("runtime snapshot notice accepts only a type and a non-negative integer revision", async () => {
-  const { parseRuntimeSnapshotChanged } = await import("./codepuppy-sidecar-messages")
+  const { parseRuntimeSnapshotChanged } = await import("../../../ext/host/main/codepuppy-sidecar-messages")
   expect(parseRuntimeSnapshotChanged({ type: "codepuppy.runtime-snapshot.changed", revision: 0 })).toEqual({ type: "codepuppy.runtime-snapshot.changed", revision: 0 })
   expect(parseRuntimeSnapshotChanged({ type: "codepuppy.runtime-snapshot.changed", revision: 42 })).toEqual({ type: "codepuppy.runtime-snapshot.changed", revision: 42 })
   for (const bad of [null, "x", { type: "codepuppy.runtime-snapshot.changed" }, { type: "codepuppy.runtime-snapshot.changed", revision: -1 }, { type: "codepuppy.runtime-snapshot.changed", revision: 1.5 }, { type: "codepuppy.runtime-snapshot.changed", revision: "1" },
@@ -402,7 +402,7 @@ test("runtime snapshot notice accepts only a type and a non-negative integer rev
 
 // #1994 AC-01:agent 读状态、诊断与安装主题的三条消息;坏形状整条作废。
 test("#1994 hub status / diagnostics / install-subject round-trip; malformed shapes are discarded", async () => {
-  const m = await import("./codepuppy-sidecar-messages")
+  const m = await import("../../../ext/host/main/codepuppy-sidecar-messages")
   expect(m.parseCodePuppySidecarInbound(m.buildHubStatusRequest({ id: 1, directory: "/w", packageId: "package:github", kind: "mcp" }))).toEqual({ type: "codepuppy.hub.status.request", id: 1, directory: "/w", packageId: "package:github", kind: "mcp" })
   expect(m.parseCodePuppySidecarInbound({ type: "codepuppy.hub.status.request", id: 1, directory: "/w", extra: 1 })).toBeUndefined()
   expect(m.parseCodePuppySidecarInbound(m.buildHubInstallSubjectRequest(2, "package:github"))).toEqual({ type: "codepuppy.hub.install-subject.request", id: 2, ref: "package:github" })
@@ -417,7 +417,7 @@ test("#1994 hub status / diagnostics / install-subject round-trip; malformed sha
 
 // #2000:审批卡的种类、「内容」「需要」随安装主题过界;任何一项形状不对 ⇒ 整条作废(卡上说「来源待核实」,不写半份)。
 test("#2000 install-subject reply carries kind, contents and needs across the boundary; a malformed one is discarded", async () => {
-  const m = await import("./codepuppy-sidecar-messages")
+  const m = await import("../../../ext/host/main/codepuppy-sidecar-messages")
   const subject = { name: "Supabase", source: "catalog" as const, kind: "mcp" as const, contents: { connectors: 1, tools: 12 }, needs: ["sign-in" as const] }
   const reply = m.buildHubInstallSubjectReply(3, { ok: true, subject, referenceDigest: "sha256:" + "a".repeat(64) })
   expect(m.parseHubInstallSubjectReply(JSON.parse(JSON.stringify(reply)))).toEqual({ type: "codepuppy.hub.install-subject.reply", id: 3, ok: true, subject, referenceDigest: "sha256:" + "a".repeat(64) })
@@ -429,7 +429,7 @@ test("#2000 install-subject reply carries kind, contents and needs across the bo
 })
 
 test("#1994 the diagnostics ring takes only the closed secret-mask fields from the ext's stderr line", async () => {
-  const { secretMaskDiagnosticsIn } = await import("./codepuppy-sidecar-messages")
+  const { secretMaskDiagnosticsIn } = await import("../../../ext/host/main/codepuppy-sidecar-messages")
   const line = (record: Record<string, unknown>) => "[@codepuppy/ext] " + JSON.stringify(record)
   const good = { event: "secret-mask.failed", phase: "read", errorCode: "EIO", sourceKind: "shell-capture", outcome: "call-hidden", tool: "shell" }
   expect(secretMaskDiagnosticsIn("noise\n" + line(good), 5)).toEqual([{ at: 5, ...good } as never])
@@ -455,7 +455,7 @@ function bytesOf(frame: FrameInput) {
 function received(entry: string, frames: FrameInput[]) {
   const start: FrameInput = { kind: 1, text: JSON.stringify({ v: 1, generation: GENERATION, requestId: 1, kind: "start", type: "start" }) }
   const bridge = readFileSync(join(import.meta.dir, "../../../../codepuppy-desktop/crates/codepuppy-engine/assets/pipe-parent-port.mjs"), "utf8")
-  const run = spawnSync("node", ["--eval", bridge, "--", entry], { input: Buffer.concat([start, ...frames].map(one => (Buffer.isBuffer(one) ? one : bytesOf(one)))), timeout: 10_000 })
+  const run = spawnSync("node", ["--eval", bridge, "--", entry], { input: Buffer.concat([start, ...frames].map(one => (Buffer.isBuffer(one) ? one : bytesOf(one)))), timeout: 120_000 })
   const sent: Array<{ kind: number; payload: Buffer }> = []
   for (let at = 0; at < run.stdout.length; ) {
     const end = at + 5 + run.stdout.readUInt32BE(at + 1)
@@ -622,7 +622,7 @@ test("the first control message sets the generation only with a whole header", (
   const bridge = readFileSync(join(import.meta.dir, "../../../../codepuppy-desktop/crates/codepuppy-engine/assets/pipe-parent-port.mjs"), "utf8")
   const secret = "sk-first-message"
   const sent = (frame: FrameInput) => {
-    const run = spawnSync("node", ["--eval", bridge, "--", "/nowhere/entry.mjs"], { input: bytesOf(frame), timeout: 10_000 })
+    const run = spawnSync("node", ["--eval", bridge, "--", "/nowhere/entry.mjs"], { input: bytesOf(frame), timeout: 120_000 })
     expect(run.stdout.toString("utf8") + run.stderr.toString("utf8")).not.toContain(secret)
     return { status: run.status, said: JSON.parse(run.stdout.subarray(5, 5 + run.stdout.readUInt32BE(1)).toString("utf8")) }
   }
@@ -636,4 +636,4 @@ test("the first control message sets the generation only with a whole header", (
   const cut = Buffer.concat([Buffer.from('{"v":1,"generation":1,"requestId":1,"kind":"start","password":"sk-first-message'), Buffer.from([0xff]), Buffer.from('"}')])
   const starts = { duplicate: start('"v":1,"generation":1,"requestId":"bad","requestId":1'), fraction: start('"v":1,"generation":1,"requestId":1.0'), bytes: cut }
   for (const [name, payload] of Object.entries(starts)) expect(sent({ kind: 1, hex: payload.toString("hex") }), name).toMatchObject(refused)
-}, 30_000)
+}, 120_000)

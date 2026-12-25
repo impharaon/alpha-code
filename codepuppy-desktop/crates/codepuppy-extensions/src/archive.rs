@@ -1,7 +1,7 @@
 //! Reads a package's ZIP payload against the tree its signed definition pins.
 //!
 //! The rules are `readPluginPackageArchive` and `packageFilesFromArchive` of the desktop client
-//! (`packages/ui-mac/src/shared/ooxml.ts`, `packages/ui-mac/src/main/first-party-seed.ts`): the
+//! (`packages/ext/host/shared/ooxml.ts`, `packages/ui-mac/src/main/first-party-seed.ts`): the
 //! archive holds exactly the tree's files, no entry leaves the package or is a link, and no entry
 //! grows past the size the definition signs. Every file is returned only after its SHA-256 matched,
 //! so a wrong decoder can fail an install but never change what is installed.

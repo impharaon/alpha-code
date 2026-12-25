@@ -1,10 +1,9 @@
 // The G10 gate over the real tree and the evidence committed with it, and over both with one defect at a time. The one place that runs
-// it is `packages/ui-mac/src/main/native-architecture.fast.test.ts`. It needs no candidate: what a candidate showed is in the evidence.
+// it is `scripts/native-architecture/gates.fast.test.ts`. It needs no candidate: what a candidate showed is in the evidence.
 import { expect, test } from "bun:test"
-import { createRequire } from "node:module"
 import { join, resolve } from "node:path"
-import { ENGINE_DIRECTORY, ENGINE_FILES, EXECUTABLE, forbiddenContents, missingContents } from "../native-package/candidate"
-import { EVIDENCE_FILE, MANIFEST_FILE, SAMPLES, TRUST_FILE, feedBridgeProblems } from "../native-package/release"
+import { ENGINE_DIRECTORY, ENGINE_FILES, PRODUCT_NAMES, forbiddenContents, missingContents } from "../native-package/candidate"
+import { EVIDENCE_FILE, MANIFEST_FILE, SAMPLES, TRUST_FILE, UPGRADE_FILE, feedBridgeProblems } from "../native-package/release"
 import { buildSbom, checkSbom, type RuntimeManifest } from "../native-package/sbom"
 import { checkG10, collectG10Violations, G10_EVIDENCE, G10_GATE, readG10Inputs, type G10Inputs } from "./g10"
 import { readWorkspaceSources } from "./rules"
@@ -55,7 +54,7 @@ test("the real tree and its evidence hold", () => {
   expect(checkG10(files, inputs)).toEqual({
     proofs: 6,
     tests: 7,
-    refused: 15,
+    refused: 18,
     platforms: { "macOS-arm64": "verified-detached-candidate", "Windows-x64": "contracts-verified" },
   })
 })
@@ -91,8 +90,9 @@ test("a candidate holds nothing of Electron, of the TypeScript desktop or of a d
     ["a build of the Electron desktop", "Contents/Resources/out/main/index.js"],
     ["a source map", engine("sidecar.js.map")],
     ["has no place", "Contents/Resources/readme.md"],
+    ["has no place", "Contents/MacOS/codepuppy-desktop"],
     ["has no place", engine("../other/index.js")],
-    ["a link to Electron", `Contents/MacOS/${EXECUTABLE}`, "@rpath/Electron Framework.framework/Electron Framework"],
+    ["a link to Electron", `Contents/MacOS/${PRODUCT_NAMES.prod}`, "@rpath/Electron Framework.framework/Electron Framework"],
     ["Electron run as Node", engine(ENGINE_FILES.entry), `env.ELECTRON_RUN_AS_NODE = "1"`],
     ["Electron run as Node", "Contents/Info.plist", "<key>ELECTRON_RUN_AS_NODE</key><string>1</string>"],
     ["an import of Electron", engine(ENGINE_FILES.engine), `await import("electron")`],
@@ -100,28 +100,68 @@ test("a candidate holds nothing of Electron, of the TypeScript desktop or of a d
     ["/Users/somebody/", engine(ENGINE_FILES.fence), "/Users/somebody/fence.node"],
     ["/home/runner/", engine(ENGINE_FILES.engine), "/home/runner/work"],
   ]
+  const secrets: [string, string][] = [
+    ["a private key", `-----BEGIN RSA PRIVATE${" "}KEY-----\\n${"A".repeat(64)}`],
+    ["a token of GitHub", ["gh", "o_", "a".repeat(36)].join("")],
+    ["a key of a model provider", ["sk", "-or-v1-", "0".repeat(64)].join("")],
+    ["a key of a model provider", ["sk", "-ant-api03-", "x".repeat(80)].join("")],
+    ["a key of Google", ["AI", "za", "b".repeat(35)].join("")],
+    ["a token of Slack", ["xo", "xb-", "1".repeat(12), "-", "2".repeat(12), "-", "d".repeat(24)].join("")],
+    ["a token of npm", ["npm", "_", "c".repeat(36)].join("")],
+    ["an address with a password", ["https://robot:", "hunter2", "@registry.example/"].join("")],
+  ]
+  // Also where a publisher built the file, and its words are not repeated.
+  for (const [why, text] of secrets) for (const path of [engine(ENGINE_FILES.engine), engine("assets/some-package/index.js")]) expect(forbiddenContents(at(path, text), machine), why).toEqual([`${path}: holds ${why}`])
   for (const [why, path, text] of refused) expect(forbiddenContents(at(path, text), machine), path).toEqual([expect.stringContaining(why)])
   // Taking the variable away, comparing it, and the published files of others are none of that.
   const allowed: [string, string][] = [
     [engine(ENGINE_FILES.entry), "delete process.env.ELECTRON_RUN_AS_NODE"],
     [engine(ENGINE_FILES.entry), `if (env.ELECTRON_RUN_AS_NODE === "1") leave()`],
     [engine("assets/web-tree-sitter/tree-sitter.wasm"), "/Users/runner/work/tree-sitter"],
+    // How a program looks that knows the beginnings of such tokens, to take them out of what it sends.
+    [`Contents/MacOS/${PRODUCT_NAMES.prod}`, "xoxb-xoxa-xoxp-xoxr-xoxs-constraintsallowed_toolsprivate-key-blockopenai-anthropic-key"],
+    [engine("assets/some-package/index.js"), "-----BEGIN PRIVATE KEY----- is how a key begins"],
+    [engine(ENGINE_FILES.engine), "https://user:${password}@example.org and https://example.org/a:b@c"],
   ]
   for (const [path, text] of allowed) expect(forbiddenContents(at(path, text), machine), text).toEqual([])
-  expect(missingContents(new Set()).length).toBe(Object.keys(ENGINE_FILES).length + 4)
+  expect(missingContents(new Set(), "prod").length).toBe(Object.keys(ENGINE_FILES).length + 9)
+  // The program of another channel is not the one a package of this channel starts.
+  expect(missingContents(new Set([`Contents/MacOS/${PRODUCT_NAMES.beta}`]), "prod")).toContain(`Contents/MacOS/${PRODUCT_NAMES.prod}: missing`)
 })
 
 test("a package keeps the names the native code looks for", () => {
-  expect(found(rust("crates/codepuppy-platform/src/data_root.rs", `BuildChannel::Beta => "com.tide.codepuppy.native.beta"`, `BuildChannel::Beta => "com.tide.codepuppy.beta"`))).toEqual(["package-layout: beta"])
-  expect(found(rust("crates/codepuppy-platform/src/data_root.rs", `["com.tide.codepuppy", `, `["com.tide.codepuppy.native", `))).toEqual(["package-layout: older client"])
+  expect(found(rust("crates/codepuppy-platform/src/data_root.rs", `BuildChannel::Beta => "com.tide.codepuppy.native.beta"`, `BuildChannel::Beta => "com.tide.codepuppy.preview"`))).toEqual(["package-layout: beta"])
   expect(found(rust("apps/desktop/src/composition/managed_engine.rs", `engine.join("sidecar.js")`, `engine.join("main.js")`))).toEqual([`package-layout: ${ENGINE_FILES.entry}`])
+})
+
+test("a package has the identity of the released client and shares nothing else with it", () => {
+  const [roots, production] = ["crates/codepuppy-platform/src/data_root.rs", "apps/desktop/src/composition/production.rs"]
+  // The native release would open the data of the client it replaces.
+  expect(found(rust(roots, `BuildChannel::Prod => "com.tide.codepuppy.native"`, `BuildChannel::Prod => "com.tide.codepuppy"`))).toEqual(["package-layout: prod", "package-layout: older client"])
+  expect(found(rust(roots, `BuildChannel::Prod => "com.tide.codepuppy.native"`, `BuildChannel::Prod => "com.tide.CodePuppy"`))).toEqual(["package-layout: prod", "package-layout: older client"])
+  expect(found(rust(roots, `["com.tide.codepuppy", `, `["com.tide.another", `))).toEqual(["package-layout: older client"])
+  for (const service of ["Code Puppy Safe Storage", "Code Puppy Dev Safe Storage", "com.tide.codepuppy"]) expect(found(rust(production, `"com.tide.codepuppy.desktop"`, `"${service}"`)), service).toEqual(["package-layout: key store"])
+  // A name nobody can read is none that was checked.
+  expect(found(rust(production, "KeyStoreLabel::new(KEY_SERVICE, ", "KeyStoreLabel::new(service(), "))).toEqual(["package-layout: key store"])
+  expect(found(rust(production, "fn sign_in_client()", "fn kept() { NSUserDefaults::standard(); }\nfn sign_in_client()"))).toEqual(["package-layout: preferences"])
 })
 
 test("the packaging scripts keep their checks and take nothing from an Electron build", () => {
   const builder = "packaging-script: build-candidate.ts"
   for (const call of ["forbiddenContents(", "missingContents(", "checkSbom(", "releaseProblems("]) expect(found(script("build-candidate.ts", call, "skip(")), call).toEqual([builder])
+  for (const call of ["chooseBuild(", "= clientVersion()", "= versionProblems(", "...identityProblems("]) expect(found(script("build-candidate.ts", call, "skip")), call).toEqual([builder])
+  for (const [name, call] of [["engine-runtime.ts", "placeNode("], ["engine-runtime.ts", "askNode("], ["engine-drive.ts", "= runningProblems("], ["detached.ts", "refuse(manifestProblems("], ["detached.ts", "...versionProblems("], ["detached.ts", "...identityProblems("]] as const)
+    expect(found(script(name, call, "skip")), `${name} ${call}`).toEqual([`packaging-script: ${name}`])
+  // Nothing of a candidate is chosen by whoever happens to build it.
+  for (const line of [`Bun.which("node")`, "values.node", "values.version", "process.env.CODEPUPPY_SDK_MODE", "process.env.CODEPUPPY_NATIVE_BUILD"]) {
+    for (const [name, at] of [["build-candidate.ts", "async function main() {"], ["engine-runtime.ts", "export async function buildEngineRuntime("]] as const)
+      expect(found(script(name, at, `const taken = ${line}\n${at}`)), `${name} ${line}`).toEqual([`packaging-script: ${name}`])
+  }
   for (const call of ["driveEngine(", "lsof", `"--engine-smoke"`]) expect(found(script("verify-candidate.ts", call, "skip")), call).toEqual(["packaging-script: verify-candidate.ts"])
-  for (const line of ["packages/ui-mac/out/main/index.js", "electron-builder", "/Users/somebody/checkout/"]) {
+  // A released client is started only where it reaches no keychain and no server, and installs only what was looked at.
+  for (const [call, instead] of [[`"a keychain is in reach"`, `""`], ["request.targetBundleURL", "installed"], ["= await offer(native, true)", "= await offer(native, false)"], ["!request.launchAfterInstallation", "true"]] as const)
+    expect(found(script("verify-upgrade.ts", call, instead)), call).toEqual(["packaging-script: verify-upgrade.ts"])
+  for (const line of ["packages/ui-mac/out/main/index.js", "../../packages/ui-mac/src/main/sidecar.ts", "electron-builder", "/Users/somebody/checkout/"]) {
     expect(found(script("build-candidate.ts", "async function main() {", `const taken = "${line}"\nasync function main() {`)), line).toEqual([builder])
   }
 })
@@ -194,25 +234,51 @@ test("the bill names every crate and file, and depends on them alone", () => {
   const { bomFormat, specVersion, components } = JSON.parse(bill)
   expect([bomFormat, specVersion, components.length]).toEqual(["CycloneDX", "1.6", crates + runtime.files.length + 2])
   expect(checkSbom(bill.replace(`"1.6"`, `"1.5"`), input)).toHaveLength(2)
+  // Where a crate comes from is written into the bill: an address with an account or a folder of the builder's is not.
+  for (const source of [["git+https://robot:", "hunter2", "@example.org/repo#abc"].join(""), "git+https://token@example.org/repo?branch=main#abc", "git+file:///srv/repo#abc", "registry+file:///srv/index"]) {
+    const cargoLock = `${input.cargoLock}\n[[package]]\nname = "one-more"\nversion = "1.0.0"\nsource = "${source}"\n`
+    expect(checkSbom(buildSbom({ ...input, cargoLock }), { ...input, cargoLock }), source).toEqual(["one-more comes from an address that is for the builder only"])
+  }
   expect(checkSbom(bill, { ...input, runtime: { ...runtime, files: [...runtime.files, { path: "more.js", bytes: 1, sha256: "0".repeat(64) }] } })).toEqual([expect.stringContaining("more.js")])
   expect(checkSbom(bill, { ...input, cargoLock: input.cargoLock.replace(/checksum = "[0-9a-f]{4}/, `checksum = "zzzz`) })).toHaveLength(1)
 })
 
-test("the updater of today reads the feed and would fetch the archive", () => {
-  const provider = createRequire(join(root, "packages/ui-mac/package.json"))("electron-updater/out/providers/Provider")
+test("the feed names the files of the release, and says which installed version it replaces", () => {
   const { updater, artifacts, version } = JSON.parse(inputs.evidence.get(`${SAMPLES}/${MANIFEST_FILE}`)!.toString("utf8"))
-  const name = updater.feeds[0].filename as string
-  const feed = inputs.evidence.get(`${SAMPLES}/${name}`)!.toString("utf8")
-  const info = provider.parseUpdateInfo(feed, name, new URL(`https://example.invalid/${name}`))
-  expect(info.version).toBe(version)
-  // What `MacUpdater` does with them: the files of its architecture, and of those the archive.
-  const offered = provider.resolveFiles(info, new URL("https://example.invalid/")).filter((file: { url: URL }) => file.url.pathname.includes("arm64"))
-  const chosen = provider.findFile(offered, "zip", ["pkg", "dmg"])
-  const archive = artifacts.find((file: { kind: string }) => file.kind === "updater-archive")
-  expect([chosen.url.pathname, chosen.info.sha512, chosen.info.size]).toEqual([`/${archive.filename}`, archive.sha512, archive.size])
-  expect(feedBridgeProblems({ feed, platform: "darwin", artifacts, installed: "0.0.9" })).toEqual([])
+  const feed = inputs.evidence.get(`${SAMPLES}/${updater.feeds[0].filename}`)!.toString("utf8")
+  expect(feedBridgeProblems({ feed, platform: "darwin", artifacts, installed: "0.3.10" })).toEqual([])
   // Such a client does not take this one: it has a newer version already. A release that replaces it needs a higher one.
-  expect(feedBridgeProblems({ feed, platform: "darwin", artifacts, installed: "0.3.10" })).toEqual([`${version} is not newer than the installed 0.3.10`])
+  expect(feedBridgeProblems({ feed, platform: "darwin", artifacts, installed: "99.0.0" })).toEqual([`${version} is not newer than the installed 99.0.0`])
+  const order = ["0.3.10", "0.4.0-alpha.1", "0.4.0-beta.1", "0.4.0-beta.2", "0.4.0-beta.10", "0.4.0", "0.4.1-beta.1", "0.10.0"]
+  for (const [at, installed] of order.entries())
+    for (const [than, offered] of order.entries())
+      expect(feedBridgeProblems({ feed: feed.replace(version, offered), platform: "darwin", artifacts, installed }), `${offered} over ${installed}`).toEqual(than > at ? [] : [`${offered} is not newer than the installed ${installed}`])
+})
+
+test("a released client updates itself to the version of the candidate, and its data stays as it was", () => {
+  const upgraded = (edit: (seen: any) => void) => {
+    const tree = real()
+    const seen = JSON.parse(inputs.evidence.get(UPGRADE_FILE)!.toString("utf8"))
+    edit(seen)
+    tree.inputs.evidence.set(UPGRADE_FILE, Buffer.from(JSON.stringify(seen)))
+    return found(tree)
+  }
+  expect(upgraded(() => {})).toEqual([])
+  const claims: [string, (seen: any) => void, string][] = [
+    ["another application", (seen) => (seen.native.bundleId = "com.tide.codepuppy.native"), "identity"],
+    ["a client that takes another one", (seen) => (seen.released.requirement = seen.released.requirement.replace("com.tide.codepuppy", "com.example")), "identity"],
+    ["a client of no version", (seen) => delete seen.released.version, "exchange"],
+    ["another version", (seen) => (seen.update.offered = "0.0.1"), "exchange"],
+    ["a second application beside it", (seen) => (seen.update.startableApplications = 2), "exchange"],
+    ["a changed file", (seen) => (seen.data.changed = 1), "data"],
+    ["no file to compare", (seen) => (seen.data.files = 0), "data"],
+  ]
+  for (const [name, edit, subject] of claims) expect(new Set(upgraded(edit)), name).toEqual(new Set([`upgrade: ${subject}`]))
+  // A client that has the version already takes no update, whatever the record says of one.
+  expect(upgraded((seen) => (seen.released.version = seen.update.offered))).toEqual(["release: latest-mac.yml"])
+  const silent = real()
+  silent.inputs.evidence.delete(UPGRADE_FILE)
+  expect(found(silent)).toEqual(["upgrade: record"])
 })
 
 test("a platform is verified by facts of its own only, and leaves no process behind", () => {
@@ -237,7 +303,7 @@ test("a platform is verified by facts of its own only, and leaves no process beh
       const facts = windowsWords(all["macOS-arm64"])
       for (const file of facts.release.artifacts) file.filename = file.filename.replace("mac-arm64", "win-x64").replace(/dmg|zip/, "exe")
       facts.execution.installedFrom = facts.release.artifacts[1].filename
-      facts.execution.engine.entry = facts.execution.engine.entry.replace("CodePuppyNative.app/Contents/Resources", "CodePuppyNative")
+      facts.execution.engine.entry = facts.execution.engine.entry.replace(/[^/]+\.app\/Contents\/Resources/, "Code Puppy")
       all["Windows-x64"] = facts
     }],
     ["a word of its own", (all) => (all["Windows-x64"].status = "ready")],
@@ -263,10 +329,10 @@ test("a platform is verified by facts of its own only, and leaves no process beh
     ["silent about notarization", (facts) => (facts.unverified = ["a window on a screen"])],
     ["another host", (facts) => (facts.host.arch = "x64")],
     ["a candidate of another platform", (facts) => (facts.candidate.platform = "Windows-x64")],
-    ["an artifact of another platform", (facts) => (facts.release.artifacts[1].filename = "CodePuppyNative-0.1.0-win-x64.exe")],
+    ["an artifact of another platform", (facts) => (facts.release.artifacts[1].filename = "codepuppy-win-x64.exe")],
     ["an artifact nobody signed for", (facts) => (facts.release.artifacts[1].sha256 = "0".repeat(64))],
     ["no artifact", (facts) => (facts.release.artifacts = [])],
-    ["another archive than the released one", (facts) => (facts.execution.installedFrom = "CodePuppyNative.zip")],
+    ["another archive than the released one", (facts) => (facts.execution.installedFrom = "codepuppy.zip")],
     ["an engine outside an application", (facts) => (facts.execution.engine.entry = "engine/sidecar.js")],
     ["another manifest", (facts) => (facts.release.manifestSha256 = "0".repeat(64))],
     ["the published trust", (facts) => (facts.release.acceptedByPublishedTrust = true)],

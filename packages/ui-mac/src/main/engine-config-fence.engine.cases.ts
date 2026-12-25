@@ -14,8 +14,8 @@ import fs from "node:fs"
 import path from "node:path"
 import childProcess from "node:child_process"
 import readline from "node:readline"
-import { buildFenceAddon } from "../../scripts/build-fence-addon"
-import { assertEngineSandboxed, engineSandbox } from "../../test-component/engine-sandbox"
+import { buildFenceAddon } from "../../../ext/scripts/build-fence-addon"
+import { assertEngineSandboxed, engineSandbox } from "../../../ext/test-fixtures/engine-sandbox"
 import { codepuppyEngine, writeScopeReplyWithoutFence, MCP_FIXTURE, policyStore, probe, scriptedModel, textOf, type Running } from "../../test-component/codepuppy-engine"
 import { serveCredentialsFromOutside } from "../../test-component/credential-table"
 import { codepuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
@@ -23,18 +23,18 @@ import { Hash } from "@opencode/util/hash"
 import { installEngineExecutionFence } from "../../test-component/engine-execution-fence"
 import { trialCompileProfile } from "./process-fence-compile"
 import { planConfigFence, planProcessFence } from "./process-fence-plan"
-import { credentialLayout } from "./codepuppy-secret-files"
+import { credentialLayout } from "../../../ext/host/main/codepuppy-secret-files"
 import { engineGlobalConfigDirectory } from "./engine-paths"
-import { configFenceLocations, processFenceRulesCover, processFenceWriteRules, resolveEngineRoots } from "./process-fence-profile"
+import { configFenceLocations, processFenceRulesCover, processFenceWriteRules, resolveEngineRoots } from "../../../ext/host/main/process-fence-profile"
 import { readMcpLeafStrict } from "./ext-config"
 import { engineModelsPath, explicitConfigPath, writeFactoryConfig, type ExplicitLayer } from "./engine-explicit-config"
-import { layoutPaths } from "./user-data-layout"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
 import { initializePackagesStore } from "./packages-store/service"
-import { injectCodePuppyConfig } from "./codepuppy-config-injection"
-import { pinAppliedCatalog, writeCatalogSnapshot } from "./codepuppy-live-allowlist"
+import { injectCodePuppyConfig } from "../../../ext/host/main/codepuppy-config-injection"
+import { pinAppliedCatalog, writeCatalogSnapshot } from "../../../ext/host/main/codepuppy-live-allowlist"
 import { v4Snapshot } from "../../test-component/effective-catalog.fixture"
 import { loadPolicyDocument, policyFilePath } from "../../../ext/src/policy/store"
-import { buildPackageManagerControlReply } from "./codepuppy-sidecar-messages"
+import { buildPackageManagerControlReply } from "../../../ext/host/main/codepuppy-sidecar-messages"
 import { createToolPolicyClient } from "./tool-policy-client"
 import { defaultPolicyBaseDir } from "../../../ext/src/policy/resolver"
 import { policyWorkspace } from "../../../ext/src/policy/index"
@@ -63,7 +63,7 @@ import fs from "node:fs"
 import path from "node:path"
 import readline from "node:readline"
 import { explicitSkillDirs, watchExplicitSources } from ${JSON.stringify(path.join(import.meta.dir, "engine-explicit-config.ts"))}
-import { configureUserDataPath } from ${JSON.stringify(path.join(import.meta.dir, "user-data-path.ts"))}
+import { configureUserDataPath } from ${JSON.stringify(path.join(import.meta.dir, "../../../ext/host/main/user-data-path.ts"))}
 import { writeConfigTextAtomic } from ${JSON.stringify(path.join(import.meta.dir, "ext-config.ts"))}
 import { receiveToolPolicyWrite } from ${JSON.stringify(path.join(import.meta.dir, "../../../ext/src/policy/store.ts"))}
 import { normalizeEngineConfigDocument } from ${JSON.stringify(path.join(import.meta.dir, "../../../core/src/config/codepuppy-document-check.ts"))}
@@ -704,9 +704,10 @@ describe.if(ARM === "fresh")("fresh machine: no engine data directory, no ~/.ope
       return model.requests.slice(before)
     }
 
-    // the user asks for a plan file; the model reads where Plan mode lets it write from the reminder the engine sent
+    // the user asks for a plan file; the model reads where Plan mode lets it write from the plan agent's instructions, which
+    // OpenCode 2.6.7 sends as a system message
     const first = await send("Please write the plan to a plan file.")
-    const reminder = first.flatMap((request) => request.messages.filter((message) => message.role === "user").map((message) => textOf(message.content))).find((text) => text.includes("You are in Plan mode"))
+    const reminder = first.flatMap((request) => request.messages.filter((message) => message.role === "system").map((message) => textOf(message.content))).find((text) => text.includes("You are in Plan mode"))
     expect(reminder, JSON.stringify(first.map((request) => request.messages))).toBeDefined()
     const named = /write them only in:\n(.+)\n/.exec(reminder!)?.[1]
     expect(named).toBe(planDir)

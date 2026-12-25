@@ -85,7 +85,8 @@
   },
   "direct_external_candidates": {
     "codepuppy-ui": ["rune", "rune-headless", "rune-kit-core", "rune-markdown", "rune-text"],
-    "codepuppy-engine": ["opencode-kit", "opencode-runtime", "opencode-servers"]
+    "codepuppy-engine": ["opencode-kit", "opencode-runtime", "opencode-servers"],
+    "codepuppy-platform": ["rune-notify", "rune-objc", "rune-update"]
   },
   "contract_allowed_external_crates": ["serde", "serde_json", "thiserror", "bitflags"],
   "forbidden_ui_closure": [
@@ -218,7 +219,7 @@
     "release-distribution": "codepuppy-platform"
   },
   "configuration": {
-    "paths": "packages/ui-mac/src/main/user-data-layout.ts",
+    "paths": "packages/ext/host/main/user-data-layout.ts",
     "document": "UserSettingsV1",
     "example": "settings.example.json",
     "staticContracts": ["EnvironmentsV1", "LIMITS"],
@@ -235,7 +236,7 @@
       "engineConfig": {
         "mode": "derived",
         "writer": "engine-config-projection",
-        "resolver": "packages/ui-mac/src/main/engine-config-inputs.ts",
+        "resolver": "packages/ext/host/main/engine-config-inputs.ts",
         "purposeType": "packages/schema/src/codepuppy-runtime-plugins.ts",
         "purposes": ["interactive"]
       },

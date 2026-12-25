@@ -8,13 +8,13 @@
 // 文件损坏/不可读 → 按空处理(留一行日志)。
 
 import { app, ipcMain } from "electron"
-import { writeLayerFile } from "./layer-file"
+import { writeLayerFile } from "../../../ext/host/main/layer-file"
 import { readAppState } from "./layer-state"
 import { type SurfaceId } from "../shared/codepuppy-surfaces"
 import { getLogger } from "./logging"
 import { RECOVERY_CODES } from "../shared/recovery"
 import type { RecoveryService, SurfaceRecoveryRequest } from "./recovery-service"
-import { layoutPaths } from "./user-data-layout"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
 
 const SURFACE_IDS = ["home", "newSession", "session"] as const
 export type SurfaceFailure = { at: string; appVersion: string; error: string }

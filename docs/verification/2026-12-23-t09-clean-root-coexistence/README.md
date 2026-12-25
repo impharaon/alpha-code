@@ -2,6 +2,7 @@
 id: VERIFY-2026-12-23-t09-clean-root-coexistence
 title: "T09 纯净数据根、隔离钥匙串与真实旧端并行"
 kind: verification
+scope: native
 status: active
 summary: "在 macOS arm64 上用一次性钥匙串默认验证系统凭据往返，并让真实的 Electron 旧端与编译好的原生桌面在同一个临时主目录里同时运行、各写各的数据，强杀原生端后旧端继续正常写入。"
 owners: [owner]

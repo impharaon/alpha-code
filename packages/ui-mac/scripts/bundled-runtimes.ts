@@ -137,7 +137,7 @@ export async function verifyBundledRuntimes(input: {
         const { checkLauncherBundle } = await import("../src/shared/connector-launchers-manifest")
         await checkLauncherBundle(root, launcherTarget)
       } else if (check === "document-assets") {
-        const { readDocumentAssets } = await import("../src/shared/document-resources")
+        const { readDocumentAssets } = await import("../../ext/host/shared/document-resources")
         readDocumentAssets(root)
       } else if (check === "office-runtime") {
         const { checkOfficeRuntime } = await import("./target-arch")
@@ -166,7 +166,7 @@ export async function verifyBundledRuntimes(input: {
         assertPackagedEngineAssets({ resourcesDir: input.resourcesDir!, packingArch: input.target.arch })
       } else if (check === "fence") {
         const { PACKAGE_MANAGER_HELPER } = await import("../src/main/package-manager-helper")
-        const { FENCE_ADDON_BASENAME } = await import("./build-fence-addon")
+        const { FENCE_ADDON_BASENAME } = await import("../../ext/scripts/build-fence-addon")
         for (const file of [FENCE_ADDON_BASENAME, PACKAGE_MANAGER_HELPER])
           if (!fs.existsSync(path.join(root, file))) throw new Error(`fence: ${file} missing at ${input.stage}`)
         if ((fs.statSync(path.join(root, PACKAGE_MANAGER_HELPER)).mode & 0o111) === 0)
@@ -174,11 +174,18 @@ export async function verifyBundledRuntimes(input: {
       } else if (check === "node-entry") {
         // #1891: the bundled Node resolves nothing inside app.asar, so the unpacked entry may import Node builtins only.
         if (!fs.existsSync(root)) throw new Error(`${item.id}: missing at ${input.stage}: ${root}`)
+        // Read as a program: a bundle also carries source code in strings (effect's Schema: `import * as DateTime from "effect/DateTime"`).
         const { builtinModules } = await import("node:module")
-        const source = fs.readFileSync(root, "utf8")
-        const imports = [...source.matchAll(/(?:\bfrom\s*|\bimport\s*\(?\s*)["']([^"']+)["']/g)].map((match) => match[1]!)
-        const foreign = imports.filter((name) => !builtinModules.includes(name.replace(/^node:/, "")))
-        if (foreign.length) throw new Error(`${item.id}: imports outside Node builtins at ${input.stage}: ${[...new Set(foreign)].join(", ")}`)
+        const { default: ts } = await import("typescript")
+        const foreign = new Set<string>()
+        const visit = (node: import("typescript").Node): void => {
+          const declared = ts.isImportDeclaration(node) || ts.isExportDeclaration(node) ? node.moduleSpecifier : undefined
+          const from = declared ?? (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword ? node.arguments[0] : undefined)
+          if (from && ts.isStringLiteralLike(from) && !builtinModules.includes(from.text.replace(/^node:/, ""))) foreign.add(from.text)
+          ts.forEachChild(node, visit)
+        }
+        visit(ts.createSourceFile(root, fs.readFileSync(root, "utf8"), ts.ScriptTarget.Latest))
+        if (foreign.size) throw new Error(`${item.id}: imports outside Node builtins at ${input.stage}: ${[...foreign].join(", ")}`)
       } else if (check !== "required-files") throw new Error(`unknown bundled runtime check: ${check}`)
     }
   }

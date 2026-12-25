@@ -1,7 +1,9 @@
 //! Conversation page states rendered headlessly, and their intents.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use codepuppy_contracts::entities::{ArtifactId, CloudJobId, InboxItemId, PreviewResourceRef, RiskClassification};
+use codepuppy_contracts::entities::{
+    ArtifactId, CloudJobId, InboxItemId, PartId, PreviewResourceRef, RiskClassification,
+};
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_ui::host::{Cx, El, ElementInfo, Env, Runtime};
 use codepuppy_ui::{
@@ -18,8 +20,17 @@ fn artifact() -> PreviewResourceRef {
     }
 }
 
+/// The page of a conversation that has the rows `items` and is scrolled to `anchor`: the host hands over
+/// those in view.
+fn page(items: Vec<TimelineItemView>, anchor: TimelineAnchor) -> ViewProps {
+    let total_rows = items.len();
+    let timeline = items[viewport(total_rows, anchor)].to_vec();
+    ViewProps { total_rows, anchor, timeline, ..ViewProps::new(None) }
+}
+
 fn downgraded_card() -> ToolCardView {
     ToolCardView {
+        part: PartId::new("call_2").unwrap(),
         title: String::from("云端搜索"),
         summary: None,
         provenance: ProvenanceView::ThirdParty,
@@ -29,8 +40,9 @@ fn downgraded_card() -> ToolCardView {
     }
 }
 
-fn command_card(expanded: Option<bool>) -> TimelineItemView {
+fn command_card(call: &str, expanded: Option<bool>) -> TimelineItemView {
     TimelineItemView::ToolCard(ToolCardView {
+        part: PartId::new(call).unwrap(),
         title: String::from("运行命令"),
         summary: Some(String::from("bun test --watch")),
         provenance: ProvenanceView::Builtin,
@@ -40,8 +52,9 @@ fn command_card(expanded: Option<bool>) -> TimelineItemView {
     })
 }
 
-fn timeline() -> Vec<TimelineItemView> {
-    vec![
+/// The rows of a short conversation; the host leaves its reasoning out unless it is shown.
+fn timeline(reasoning: bool) -> Vec<TimelineItemView> {
+    let mut rows = vec![
         TimelineItemView::UserText { text: String::from("帮我总结这段会议录像") },
         TimelineItemView::Attachment(AttachmentChipView {
             name: String::from("会议.mp4"),
@@ -49,6 +62,7 @@ fn timeline() -> Vec<TimelineItemView> {
         }),
         TimelineItemView::Reasoning { summary: String::from("先读文字稿，再按议题归纳") },
         TimelineItemView::ToolCard(ToolCardView {
+            part: PartId::new("call_1").unwrap(),
             title: String::from("读取文件 notes.md"),
             summary: Some(String::from("共 120 行")),
             provenance: ProvenanceView::Builtin,
@@ -60,12 +74,13 @@ fn timeline() -> Vec<TimelineItemView> {
         TimelineItemView::AssistantText { text: String::from("会议有三个结论。") },
         TimelineItemView::Artifact { label: String::from("会议纪要.docx"), preview: artifact() },
         TimelineItemView::TurnError { message: String::from("工具服务暂时不可用") },
-    ]
+    ];
+    rows.retain(|row| reasoning || !matches!(row, TimelineItemView::Reasoning { .. }));
+    rows
 }
 
 fn busy_with_approval() -> ViewProps {
     ViewProps {
-        timeline: timeline(),
         execution: ExecutionView::Running,
         queued: vec![
             QueuedPromptView {
@@ -91,7 +106,7 @@ fn busy_with_approval() -> ViewProps {
             AttachmentChipView { name: String::from("访谈.mp3"), status: ChipStatus::Transcribing },
             AttachmentChipView { name: String::from("数据.csv"), status: ChipStatus::Plain },
         ],
-        ..ViewProps::new(None)
+        ..page(timeline(false), TimelineAnchor::FollowTail)
     }
 }
 
@@ -141,13 +156,13 @@ fn every_state_validates_and_resolves_in_both_locales() {
         ViewProps {
             execution: ExecutionView::Disconnected { pending_reconcile: true },
             show_reasoning_summaries: true,
-            timeline: timeline(),
-            ..ViewProps::new(None)
+            ..page(timeline(true), TimelineAnchor::FollowTail)
         },
         ViewProps { execution: ExecutionView::Stopping, ..busy_with_approval() },
         ViewProps { submission: SubmissionState::Refused, draft: String::from("hi"), ..ViewProps::new(None) },
+        ViewProps { submission: SubmissionState::Held, draft: String::from("hi"), ..ViewProps::new(None) },
         ViewProps { choosing_tier: true, os_sandbox: false, ..ViewProps::new(None) },
-        ViewProps { timeline: vec![command_card(Some(true)), command_card(Some(false))], ..ViewProps::new(None) },
+        page(vec![command_card("call_1", Some(true)), command_card("call_2", Some(false))], TimelineAnchor::FollowTail),
     ];
     for props in states {
         let tree = view(&props);
@@ -171,12 +186,31 @@ fn send_is_disabled_while_an_outcome_is_reconciled() {
 }
 
 #[test]
+fn a_message_that_waits_for_the_engine_says_so_and_can_be_taken_back() {
+    let idle = ViewProps { draft: String::from("hi"), ..ViewProps::new(None) };
+    let (send, stop) = (UiIntent::Command("conversation.send"), UiIntent::Command("conversation.stop"));
+    assert!(view(&idle).find(HELD).is_none() && view(&idle).find(STOP).is_none());
+    assert_eq!(intent_action(&idle, stop), None);
+
+    let held = ViewProps { submission: SubmissionState::Held, ..idle };
+    let mut rt = runtime(&held, Locale::ZhCn);
+    assert_eq!(element(&rt, HELD).label.as_deref(), Some("引擎正在启动，就绪后自动发送"));
+    assert_eq!(press(&mut rt, STOP), Some(stop));
+    assert_eq!(intent_action(&held, stop), Some(FeatureAction::Stop));
+    // What was typed since is sent like any other message.
+    assert_eq!(press(&mut rt, "conversation/send"), Some(send));
+    assert_eq!(intent_action(&held, send), Some(FeatureAction::Send));
+    let emptied = ViewProps { draft: String::new(), ..held };
+    assert_eq!(intent_action(&emptied, send), None);
+    assert_eq!(intent_action(&emptied, stop), Some(FeatureAction::Stop), "also with nothing left in the composer");
+}
+
+#[test]
 fn the_timeline_is_a_virtual_list_with_provenance_and_risk_badges() {
     let props = busy_with_approval();
     let rt = runtime(&props, Locale::ZhCn);
     let list = element(&rt, "conversation/timeline");
     assert_eq!((list.role, list.label.as_deref()), ("list", Some("对话记录")));
-    // Reasoning is hidden unless summaries are shown: 7 of 8 rows.
     let Node::VirtualList { total_count, items, .. } = view(&props).find("conversation/timeline").cloned().unwrap()
     else {
         panic!("timeline is a virtual list")
@@ -193,7 +227,7 @@ fn the_timeline_is_a_virtual_list_with_provenance_and_risk_badges() {
     // The media attachment says its transcript is ready (#233).
     assert_eq!(element(&rt, "conversation/item-01:detail").label.as_deref(), Some("文字稿已就绪"));
 
-    let shown = ViewProps { show_reasoning_summaries: true, ..props };
+    let shown = ViewProps { show_reasoning_summaries: true, ..page(timeline(true), TimelineAnchor::FollowTail) };
     let rt = runtime(&shown, Locale::EnUs);
     assert_eq!(element(&rt, "conversation/item-02:body").text.as_deref(), Some("先读文字稿，再按议题归纳"));
     assert_eq!(element(&rt, "conversation/item-04:provenance").label.as_deref(), Some("Third-party extension"));
@@ -274,13 +308,11 @@ fn the_dock_queues_steers_and_stops_while_a_turn_runs() {
 
 #[test]
 fn tool_cards_transcripts_and_turn_errors_name_their_state() {
-    let props = ViewProps { timeline: timeline(), ..ViewProps::new(None) };
-    let tree = view(&props);
+    let tree = view(&page(timeline(false), TimelineAnchor::FollowTail));
     let badge = |key: &str| match tree.find(key) {
         Some(Node::Badge { tone, label: ChoiceLabel::Message(message), .. }) => (*tone, *message),
         other => panic!("{key}: {other:?}"),
     };
-    // Reasoning summaries are hidden by default, so the cards mount one row earlier.
     // The read tool finished, the downgraded third-party call failed.
     assert_eq!(badge("conversation/item-02:status"), (Tone::Success, "conversation.tool.done"));
     assert_eq!(badge("conversation/item-03:status"), (Tone::Danger, "conversation.tool.error"));
@@ -290,14 +322,13 @@ fn tool_cards_transcripts_and_turn_errors_name_their_state() {
         matches!(tree.find("conversation/item-06:detail"), Some(Node::Text { text, .. }) if text == "工具服务暂时不可用")
     );
     let running = ViewProps {
-        timeline: vec![TimelineItemView::ToolCard(ToolCardView {
-            status: ToolStatusView::Running,
-            ..downgraded_card()
-        })],
         attachments: vec![AttachmentChipView {
             name: String::from("录音.m4a"), status: ChipStatus::TranscriptFailed
         }],
-        ..ViewProps::new(None)
+        ..page(
+            vec![TimelineItemView::ToolCard(ToolCardView { status: ToolStatusView::Running, ..downgraded_card() })],
+            TimelineAnchor::FollowTail,
+        )
     };
     let tree = view(&running);
     assert!(matches!(
@@ -317,26 +348,25 @@ fn tool_cards_transcripts_and_turn_errors_name_their_state() {
 fn the_window_follows_the_tail_or_starts_at_the_pinned_row() {
     let many: Vec<TimelineItemView> =
         (0..40).map(|index| TimelineItemView::AssistantText { text: format!("第 {index} 段") }).collect();
-    let mut props = ViewProps { timeline: many, ..ViewProps::new(None) };
     let start_of = |props: &ViewProps| match view(props).find("conversation/timeline") {
         Some(Node::VirtualList { viewport_start, items, total_count, .. }) => {
             (*viewport_start, items.len(), *total_count)
         }
         other => panic!("{other:?}"),
     };
-    assert_eq!(start_of(&props), (16, VIEWPORT_ROWS, 40));
-    props.anchor = TimelineAnchor::Pinned { item: 5 };
-    assert_eq!(start_of(&props), (5, VIEWPORT_ROWS, 40));
+    let at = |anchor| page(many.clone(), anchor);
+    assert_eq!(start_of(&at(TimelineAnchor::FollowTail)), (16, VIEWPORT_ROWS, 40));
+    assert_eq!(start_of(&at(TimelineAnchor::Pinned { item: 5 })), (5, VIEWPORT_ROWS, 40));
     // Pinned near the end keeps the window full.
-    props.anchor = TimelineAnchor::Pinned { item: 39 };
-    assert_eq!(start_of(&props), (16, VIEWPORT_ROWS, 40));
-    assert_eq!(view(&props).validate(), Ok(()));
+    let near_the_end = at(TimelineAnchor::Pinned { item: 39 });
+    assert_eq!(start_of(&near_the_end), (16, VIEWPORT_ROWS, 40));
+    assert_eq!(view(&near_the_end).validate(), Ok(()));
 
     // A row keeps its slot keys while it stays in view.
-    let rt = runtime(&ViewProps { anchor: TimelineAnchor::Pinned { item: 5 }, ..props.clone() }, Locale::ZhCn);
-    assert_eq!(element(&rt, "conversation/item-10:body").text.as_deref(), Some("第 10 段"));
-    let rt = runtime(&ViewProps { anchor: TimelineAnchor::Pinned { item: 6 }, ..props }, Locale::ZhCn);
-    assert_eq!(element(&rt, "conversation/item-10:body").text.as_deref(), Some("第 10 段"));
+    for item in [5, 6] {
+        let rt = runtime(&at(TimelineAnchor::Pinned { item }), Locale::ZhCn);
+        assert_eq!(element(&rt, "conversation/item-10:body").text.as_deref(), Some("第 10 段"));
+    }
 }
 
 #[test]
@@ -432,7 +462,7 @@ fn an_unconfirmed_send_is_only_reconciled_while_the_draft_stays_editable() {
 fn history_controls_reach_the_first_message_and_return_to_the_latest() {
     let many: Vec<TimelineItemView> =
         (1..=40).map(|number| TimelineItemView::UserText { text: format!("消息 {number}") }).collect();
-    let mut props = ViewProps { timeline: many, ..ViewProps::new(None) };
+    let mut props = page(many.clone(), TimelineAnchor::FollowTail);
     assert_eq!((props.viewport_start(), props.following_tail()), (16, true));
     let mut rt = runtime(&props, Locale::ZhCn);
     let history = element(&rt, "conversation/history");
@@ -450,7 +480,7 @@ fn history_controls_reach_the_first_message_and_return_to_the_latest() {
         assert_eq!(intent_action(&props, intent), None, "moving the window is not a page action");
         let scroll = scroll_intent(&props, intent).unwrap();
         assert_eq!(scroll, TimelineScroll::Older);
-        props.anchor = props.scrolled(scroll);
+        props = page(many.clone(), props.scrolled(scroll));
         assert_eq!((props.viewport_start(), props.following_tail()), (expected_start, false));
         rt = runtime(&props, Locale::ZhCn);
     }
@@ -460,12 +490,12 @@ fn history_controls_reach_the_first_message_and_return_to_the_latest() {
 
     // "Later" moves back half a window; "latest" follows the newest message again.
     let intent = press(&mut rt, "conversation/history-newer").unwrap();
-    props.anchor = props.scrolled(scroll_intent(&props, intent).unwrap());
+    props = page(many.clone(), props.scrolled(scroll_intent(&props, intent).unwrap()));
     assert_eq!(props.viewport_start(), 12);
     rt = runtime(&props, Locale::ZhCn);
     let intent = press(&mut rt, "conversation/history-latest").unwrap();
     assert_eq!(scroll_intent(&props, intent), Some(TimelineScroll::Latest));
-    props.anchor = props.scrolled(TimelineScroll::Latest);
+    props = page(many, props.scrolled(TimelineScroll::Latest));
     assert_eq!((props.anchor, props.viewport_start()), (TimelineAnchor::FollowTail, 16));
     let rt = runtime(&props, Locale::ZhCn);
     assert!(shown(&rt, "消息 40"));
@@ -474,7 +504,7 @@ fn history_controls_reach_the_first_message_and_return_to_the_latest() {
 
 #[test]
 fn history_controls_show_only_when_there_is_somewhere_to_go() {
-    let short = ViewProps { timeline: timeline(), ..ViewProps::new(None) };
+    let short = page(timeline(false), TimelineAnchor::FollowTail);
     assert!(view(&short).find("conversation/history").is_none(), "one window holds the whole conversation");
     assert_eq!(scroll_intent(&short, UiIntent::Choose { listbox: "conversation/history", index: 2 }), None);
     // A window pinned away from the tail can always return to it.
@@ -484,13 +514,6 @@ fn history_controls_show_only_when_there_is_somewhere_to_go() {
         scroll_intent(&pinned, UiIntent::Choose { listbox: "conversation/history", index: 2 }),
         Some(TimelineScroll::Latest)
     );
-
-    // The anchor names the timeline item, past rows the page hides.
-    let mut items = vec![TimelineItemView::Reasoning { summary: String::from("隐藏的推理") }];
-    items.extend((0..30).map(|index| TimelineItemView::AssistantText { text: format!("第 {index} 段") }));
-    let hidden = ViewProps { timeline: items, ..ViewProps::new(None) };
-    assert_eq!(hidden.viewport_start(), 6);
-    assert_eq!(hidden.scrolled(TimelineScroll::Older), TimelineAnchor::Pinned { item: 1 });
     for locale in Locale::ALL {
         assert_eq!(I18nCatalog::new(locale).missing_keys(&view(&pinned)), Vec::<&str>::new(), "{locale:?}");
     }
@@ -543,18 +566,18 @@ fn a_system_without_a_sandbox_is_said_to_have_none_and_every_tier_stays_to_be_pi
 
 #[test]
 fn a_card_that_folds_opens_and_closes_and_the_others_always_say_what_they_did() {
-    let props = ViewProps {
-        timeline: vec![command_card(Some(false)), command_card(Some(true)), command_card(None)],
-        ..ViewProps::new(None)
-    };
+    let calls = ["call_1", "call_2", "call_3"];
+    let cards = calls.into_iter().zip([Some(false), Some(true), None]);
+    let props = page(cards.map(|(call, expanded)| command_card(call, expanded)).collect(), TimelineAnchor::FollowTail);
     let tree = view(&props);
     let details: Vec<bool> = (0..3).map(|row| tree.find(slot(row).detail).is_some()).collect();
     assert_eq!(details, [false, true, true]);
     let mut rt = runtime(&props, Locale::ZhCn);
     assert!(shown(&rt, "运行命令") && shown(&rt, "打开") && shown(&rt, "收起"));
-    for row in 0..2 {
+    for (row, call) in calls.into_iter().enumerate().take(2) {
         let pressed = press(&mut rt, &action_list_key(slot(row).actions, 0, "fold")).unwrap();
-        assert_eq!(intent_action(&props, pressed), Some(FeatureAction::ToggleToolCard(row)));
+        let card = PartId::new(call).unwrap();
+        assert_eq!(intent_action(&props, pressed), Some(FeatureAction::ToggleToolCard(card)));
     }
     let pick = UiIntent::Choose { listbox: slot(2).actions, index: 0 };
     assert_eq!(intent_action(&props, pick), None);

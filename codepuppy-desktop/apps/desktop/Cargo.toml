@@ -90,8 +90,36 @@ name = "host_convergence"
 path = "../../tests/scenarios/host_convergence.rs"
 
 [[test]]
+name = "appearance"
+path = "../../tests/scenarios/appearance.rs"
+
+[[test]]
+name = "superseded_work"
+path = "../../tests/scenarios/superseded_work.rs"
+
+[[test]]
+name = "data_clear"
+path = "../../tests/scenarios/data_clear.rs"
+
+[[test]]
+name = "failure_reasons"
+path = "../../tests/scenarios/failure_reasons.rs"
+
+[[test]]
+name = "model_choice"
+path = "../../tests/scenarios/model_choice.rs"
+
+[[test]]
 name = "engine_on_demand"
 path = "../../tests/scenarios/engine_on_demand.rs"
+
+[[test]]
+name = "sending"
+path = "../../tests/scenarios/sending.rs"
+
+[[test]]
+name = "shell"
+path = "../../tests/scenarios/shell.rs"
 
 [[test]]
 name = "staged_start"
@@ -102,6 +130,10 @@ name = "foundation_proof_c5"
 path = "../../tests/scenarios/foundation_proof_c5.rs"
 
 [[test]]
+name = "first_scenes_c5"
+path = "../../tests/scenarios/first_scenes_c5.rs"
+
+[[test]]
 name = "production_composition_g6"
 path = "../../tests/integration/production_composition_g6.rs"
 
@@ -110,8 +142,42 @@ name = "runtime_lifecycle_g7"
 path = "../../tests/integration/runtime_lifecycle_g7.rs"
 
 [[test]]
+name = "data_root_ownership"
+path = "../../tests/integration/data_root_ownership.rs"
+
+[[test]]
 name = "c5_product_entrypoints_g8"
 path = "../../tests/integration/c5_product_entrypoints_g8.rs"
+
+# It runs in a real window, which the main thread of a process does.
+[[test]]
+name = "native_web_view_shell"
+path = "../../tests/integration/native_web_view_shell.rs"
+harness = false
+
+# It opens windows on the screen of whoever runs it, so it runs only when it is named.
+[[test]]
+name = "on_screen_t05"
+path = "../../tests/scenarios/on_screen_t05.rs"
+harness = false
+test = false
+
+# It draws one page into a file for `scripts/native-pages/shot.ts`, which names it.
+[[test]]
+name = "native_page"
+path = "../../tests/scenarios/native_page.rs"
+harness = false
+test = false
+
+# It is the application that replaces itself as well, so its `main` decides which of the two it is.
+[[test]]
+name = "native_app_update"
+path = "../../tests/integration/native_app_update.rs"
+harness = false
+
+[[test]]
+name = "native_system"
+path = "../../tests/integration/native_system.rs"
 
 [[test]]
 name = "candidate_packaging_and_backup"

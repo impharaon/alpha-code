@@ -1,5 +1,5 @@
 // I-08(由 `#1665` 审计 R1 的 ext 版升格):测试不许读写开发机真实的 HOME / XDG 目录 / 引擎库。
-// packages/{ext,ui-mac,core,schema,ai,plugin}/bunfig.toml 的 `[test] preload` 在任何测试文件求值之前装本文件 —— 必须是预载:
+// 各包 bunfig.toml 的 `[test] preload` 在任何测试文件求值之前装本文件(哪些包必须有,check-packages.ts 逐个查)—— 必须是预载:
 // `bun test` 把一个包的很多文件跑在同一个进程里,而上游 `util/src/global-roots.ts` 在**模块求值时**就把全局路径算死,
 // 测试文件里再改环境变量已经晚了;逐文件函数在混跑时会被别的文件抢先或还原(ui-mac `#1667` 实测)。
 //
@@ -18,9 +18,12 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs"
 import os from "node:os"
 import { join } from "node:path"
 import { ISOLATED_KEYS, REAL_HOME_KEY, REAL_XDG_KEY, REMOVED_KEYS, TEST_ROOT_KEY, isInside } from "./env"
+import { homeVariables } from "./home"
 
 if (!process.env[TEST_ROOT_KEY] && process.env.OPENCODE_TEST_HOME) {
   process.env[TEST_ROOT_KEY] = process.env.OPENCODE_TEST_HOME
+  // 入口换了 HOME,没有告诉 macOS。
+  Object.assign(process.env, homeVariables(process.env.HOME ?? process.env.OPENCODE_TEST_HOME))
   process.env[REAL_HOME_KEY] ??= Bun.spawnSync({ cmd: [process.execPath, "-e", "console.log(require('os').userInfo().homedir)"], env: {} })
     .stdout.toString()
     .trim()
@@ -30,7 +33,7 @@ if (!process.env[TEST_ROOT_KEY] && process.env.OPENCODE_TEST_HOME) {
   const root = realpathSync(mkdtempSync(join(os.tmpdir(), "cp-test-")))
   const home = join(root, "home")
   const dirs = {
-    HOME: home,
+    ...homeVariables(home),
     XDG_DATA_HOME: join(home, ".local", "share"),
     XDG_CONFIG_HOME: join(home, ".config"),
     XDG_STATE_HOME: join(home, ".local", "state"),

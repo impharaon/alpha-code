@@ -28,12 +28,10 @@
 // 说明成员判断坏了 ⇒ 整个脚本按失守退出。绿之前先证明它能红。
 import { readFileSync, existsSync } from "node:fs"
 import { homedir } from "node:os"
-import { join, dirname } from "node:path"
-import { fileURLToPath } from "node:url"
-import { BYOK_ADAPTERS } from "../src/main/byok-adapters"
+import { join } from "node:path"
+import { BYOK_ADAPTERS } from "../../ext/host/main/byok-adapters"
+import bundled from "../../ext/host/main/codepuppy-models.json"
 
-const HERE = dirname(fileURLToPath(import.meta.url))
-const CATALOG = join(HERE, "..", "src", "main", "codepuppy-models.json")
 /** 两个 userData 根(prod / dev 渠道各一份);main 每次 fork 前把 keychain 里的 key 落成这些文件。 */
 const SECRET_DIRS = ["ai.opencode.desktop", "ai.opencode.desktop.dev"].map((r) =>
   join(homedir(), "Library", "Application Support", r, "codepuppy-secrets"),
@@ -78,9 +76,6 @@ async function liveIds(baseURL: string, key: string): Promise<{ ids?: string[]; 
 }
 
 // `#1556`:随包 BYOK 段是 ByokCatalogV1 形状的首启引导(`byokCatalog`),端点与 Key 名在 App 内置适配器表里。
-const bundled = JSON.parse(readFileSync(CATALOG, "utf8")) as {
-  byokCatalog: { providers: Array<{ id: string; name: string; models: Array<{ id: string }> }> }
-}
 const catalog = {
   byokProviders: bundled.byokCatalog.providers.flatMap((p): Provider[] => {
     const adapter = BYOK_ADAPTERS.find((a) => a.id === p.id)

@@ -1,5 +1,5 @@
 // #1565 AC1(REQ-236 §2.3):tools.json 是 server.py 的 tools_for() 在构建期导出的清单;#1882 起产品实例只在忽略输出,
-// 这里比对的是带 PROVENANCE 的测试样本 src/main/fixtures/office-mcp/tools.json。
+// 这里比对的是带 PROVENANCE 的测试样本 packages/ext/test-fixtures/office-mcp/tools.json。
 // 引擎在文档工具连上之前把它当作这四个工具的声明定义(packages/opencode/src/mcp/codepuppy-first-party-mcp.ts);它与 server.py
 // 一旦不同步,模型拿到的就是错的用法。判据:
 //   · 由生产生成脚本重新生成,与入库内容逐字节相等,且生成前后 server.py 的字节不变;
@@ -13,9 +13,9 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from "nod
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { OFFICE_MCP_TOOLS_FIXTURE, OFFICE_MCP_SERVER, renderOfficeMcpTools } from "../../scripts/gen-office-mcp-tools"
-import { CODEPUPPY_OFFICE_CONNECTORS, codepuppyOfficeInstallCommand } from "../shared/office-advisories"
-import { VIDEO_DECLARATION_ID } from "../shared/video-service"
-import { COMPUTER_USE_DECLARATION_ID, COMPUTER_USE_SERVICE_COMMAND, classifyComputerUseTools, type RawCuaTool } from "../shared/computer-use-service"
+import { CODEPUPPY_OFFICE_CONNECTORS, codepuppyOfficeInstallCommand } from "../../../ext/host/shared/office-advisories"
+import { VIDEO_DECLARATION_ID } from "../../../ext/host/shared/video-service"
+import { COMPUTER_USE_DECLARATION_ID, COMPUTER_USE_SERVICE_COMMAND, classifyComputerUseTools, type RawCuaTool } from "../../../ext/host/shared/computer-use-service"
 import { buildVideoMcp } from "../../scripts/build-video-mcp"
 
 const scratch = mkdtempSync(join(tmpdir(), "codepuppy-1565-snapshot-"))
@@ -31,6 +31,10 @@ beforeAll(() => { if (buildOutputs) buildVideoMcp(videoRoot) })
 afterAll(() => rmSync(scratch, { recursive: true, force: true }))
 
 const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex")
+
+test("the server.py beside the sample, which packages/ext reads, is the one that ships", () => {
+  expect(readFileSync(join(import.meta.dir, "../../../ext/test-fixtures/office-mcp/server.py")).equals(readFileSync(OFFICE_MCP_SERVER))).toBe(true)
+})
 
 test.skipIf(!buildOutputs)("regeneration preserves Office definitions and video source declaration without rebuilding native code", () => {
   const before = sha256(readFileSync(OFFICE_MCP_SERVER))

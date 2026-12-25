@@ -525,6 +525,13 @@ fn each_memory_candidate_is_confirmed_or_dismissed_with_its_own_button() {
     assert!(stored.contains("- [x] use two-space indents"), "{stored}");
     assert!(stored.contains("- [ ] run the gate before pushing"), "{stored}");
 
+    // Window 2 still shows both. A press on the first is about that one, and the other keeps waiting.
+    let (x, y) = rt2.find(&codepuppy_ui::action_list_key("settings/memory-candidates", 0, "dismiss")).unwrap();
+    rt2.pointer_down(x, y);
+    rt2.pointer_up(x, y);
+    refresh(&mut rt2);
+    assert_eq!(fs::read_to_string(&file).unwrap(), stored, "the row it was pressed in has another one by now");
+
     // Window 2 sees it and dismisses the other: it is deleted from the file.
     refresh(&mut rt2);
     assert_eq!(candidates(id2), ["run the gate before pushing"]);
@@ -697,5 +704,6 @@ fn a_link_on_the_command_line_lands_before_the_first_frame() {
     assert_eq!(summary.settings_section, Some(SettingsSectionTab::Memory));
     assert_eq!(summary.refused_links, 1, "the malformed link was refused, not queued");
     assert!(summary.elements > 0);
-    assert!(!root.path.exists(), "a headless run reads; it writes nothing");
+    let written = std::fs::read_dir(&root.path).unwrap().count();
+    assert_eq!(written, 0, "a headless run without anything stored reads; it writes nothing");
 }

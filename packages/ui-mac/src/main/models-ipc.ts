@@ -11,14 +11,14 @@
 // 重试/目录变化重载。刷新只经 catalog-refresher.ts 的 requestCatalogRefresh(单飞 + 序号/身份仲裁)。
 // 零调用的 `models-platform-live` IPC 已随 `#1555` 删除。
 
-import { pinAppliedCatalog } from "./codepuppy-live-allowlist"
+import { pinAppliedCatalog } from "../../../ext/host/main/codepuppy-live-allowlist"
 import { ipcMain } from "electron"
 import { getEffectiveCatalog } from "./codepuppy-platform-models"
 import { requestCatalogRefresh } from "./catalog-refresher"
-import { buildCodePuppyModelConfig, getModelCatalog } from "./codepuppy-models"
+import { buildCodePuppyModelConfig, getModelCatalog } from "../../../ext/host/main/codepuppy-models"
 import { existsSync } from "node:fs"
 import { engineModelsPath, materializeGovernedModelsBase } from "./engine-explicit-config"
-import { generationBootstrap } from "./fork-bootstrap"
+import { generationBootstrap } from "../../../ext/host/main/fork-bootstrap"
 
 export function registerModelsIpcHandlers(userDataPath: string) {
   ipcMain.handle("models-catalog", () => getEffectiveCatalog(userDataPath))

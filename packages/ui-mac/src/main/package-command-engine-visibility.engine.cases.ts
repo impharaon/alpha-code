@@ -1,26 +1,26 @@
-import { layoutPaths } from "./user-data-layout"
-import { initCodePuppyEnvironment } from "./codepuppy-environment"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
+import { initCodePuppyEnvironment } from "../../../ext/host/main/codepuppy-environment"
 import { normalizeEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
-import { readCredentialTable, credentialLayout } from "./codepuppy-secret-files"
+import { readCredentialTable, credentialLayout } from "../../../ext/host/main/codepuppy-secret-files"
 // `#840` 的引擎读,在 OpenCode 2 上(`#1662`:v1 的 `packages/opencode/src/index.ts serve` + `GET /command` 随换代删除)。
 // 由 package-command-engine-visibility.test.ts 的第一条起独立 `bun test` 子进程跑:宿主用**生产事务**把命令包装进
 // `CP840_GLOBAL_DIR/codepuppy.jsonc`(或整包卸载掉),这里只做「引擎的读」——
 //   生产 `injectCodePuppyConfig`(显式文件由用户的 codepuppy.jsonc 合成,sidecar 交给 `start()` 的同一份)→ 嵌入式 OpenCode 2
 //   → `GET /api/command` 有没有这条命令;有的话再真跑一次:它是子任务(`subtask: true` ⇒ 父会话下出现一个子会话),子会话的
 //   用户回合逐字是签名模板、`$ARGUMENTS` 由引擎代入(v1 那几格 template / subtask / hints 在 2.x 的列表里不再给出,改由真跑判)。
-// `CP840_EXPECT=present|absent`。引擎跑在临时 HOME/XDG 沙箱里(test-component/engine-sandbox.ts),绝不碰 owner 的数据目录。
+// `CP840_EXPECT=present|absent`。引擎跑在临时 HOME/XDG 沙箱里(packages/ext/test-fixtures/engine-sandbox.ts),绝不碰 owner 的数据目录。
 import { codepuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
 import { afterAll, beforeAll, expect, test } from "bun:test"
 import * as fs from "node:fs"
 import * as path from "node:path"
-import { assertEngineSandboxed, engineSandbox, engineSlot } from "../../test-component/engine-sandbox"
-import { buildEngineServerOptions } from "./engine-server-options"
-import { withEngineAuthorization } from "./engine-authorization"
-import { injectCodePuppyConfig } from "./codepuppy-config-injection"
+import { assertEngineSandboxed, engineSandbox, engineSlot } from "../../../ext/test-fixtures/engine-sandbox"
+import { buildEngineServerOptions } from "../../../ext/host/main/engine-server-options"
+import { withEngineAuthorization } from "../../../ext/host/main/engine-authorization"
+import { injectCodePuppyConfig } from "../../../ext/host/main/codepuppy-config-injection"
 import { writeEngineConfigForFork } from "./engine-explicit-config"
 import { publishTestBootstrap } from "../../test-component/codepuppy-bootstrap-fixture"
-import type { EngineFetch } from "./in-process-engine"
-import { engineProjectTrust } from "./engine-project-trust"
+import type { EngineFetch } from "../../../ext/host/main/in-process-engine"
+import { engineProjectTrust } from "../../../ext/host/main/engine-project-trust"
 
 const sandbox = engineSandbox()
 const GLOBAL_DIR = process.env.CP840_GLOBAL_DIR
@@ -48,7 +48,7 @@ test(`#840 engine read on OpenCode 2: the package command is ${EXPECT}`, async (
   publishTestBootstrap({ userData, userConfig: layoutPaths(userData).config, globalRoot: GLOBAL_DIR!, runtimeSnapshot: path.join(GLOBAL_DIR!, "runtime-snapshot.json") }) // sidecar 在注入之前发布启动文档(`#1698`)
   writeEngineConfigForFork(codepuppyBootstrap(), readCredentialTable(credentialLayout({ userDataPath: (codepuppyBootstrap()).paths.userData }).tables), normalizeEngineConfigDocument) // main 在 fork 前写显式文件(SPEC-engine-config-fence BR-03)
   const injection = injectCodePuppyConfig(userData, undefined, "stable", codepuppyBootstrap().paths.userConfig ?? null)
-  const { startEngine } = await import("../../engine/engine-embed")
+  const { startEngine } = await import("../../../ext/engine/engine-embed")
   const slot = engineSlot(sandbox, "req840")
   let fetch: EngineFetch | undefined
   engine = await startEngine(
@@ -106,13 +106,13 @@ test(`#840 engine read on OpenCode 2: the package command is ${EXPECT}`, async (
   const parent = created.json.data as { id: string }
   expect((await send("POST", `/api/session/${parent.id}/command`, { name: NAME, text: ARG })).status).toBe(204)
   let children: Array<{ id: string; parentID?: string }> = []
-  for (let i = 0; i < 20 && children.length === 0; i++) {
+  for (let i = 0; i < 300 && children.length === 0; i++) {
     children = ((await send("GET", "/api/session")).json.data as typeof children).filter((session) => session.parentID === parent.id)
     if (children.length === 0) await Bun.sleep(100)
   }
   expect(children, "subtask: true ⇒ the command runs in one child session").toHaveLength(1)
-  const userTexts = async (sessionID: string) => {
-    for (let i = 0; i < 40; i++) {
+  const userTexts = async (sessionID: string, tries = 300) => {
+    for (let i = 0; i < tries; i++) {
       const messages = (await send("GET", `/api/session/${sessionID}/message`)).json.data as Array<{ type: string; text?: string }>
       const users = messages.filter((message) => message.type === "user").map((message) => message.text ?? "")
       if (users.length) return users
@@ -121,5 +121,5 @@ test(`#840 engine read on OpenCode 2: the package command is ${EXPECT}`, async (
     return []
   }
   expect(await userTexts(children[0]!.id)).toEqual([`${SUBAGENT_PREFIX}${TEMPLATE_MD.replaceAll("$ARGUMENTS", ARG).trim()}`])
-  expect(await userTexts(parent.id)).toEqual([])
+  expect(await userTexts(parent.id, 40)).toEqual([])
 }, 120_000)

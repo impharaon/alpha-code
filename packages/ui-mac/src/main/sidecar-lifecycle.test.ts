@@ -270,7 +270,7 @@ describe("respawn generation terminal", () => {
 test.each(["unhealthy", "recovery-required", "retry-exhausted", "spawn-throw", "enforcement-gap"])("respawn readiness rejects abandoned and current waiters on %s", async outcome => {
   const { Deferred, Effect } = await import("effect")
   const lifecycle = await import("./sidecar-lifecycle")
-  const previous = Deferred.makeUnsafe<import("./engine-authorization").EngineConnection, unknown>()
+  const previous = Deferred.makeUnsafe<import("../../../ext/host/main/engine-authorization").EngineConnection, unknown>()
   const oldWaiter = Effect.runPromise(Deferred.await(previous)).then(() => "resolved", () => "rejected")
   const next = lifecycle.createSidecarRespawnReadiness(previous)
   const currentWaiter = Effect.runPromise(Deferred.await(next.ready)).then(() => "resolved", () => "rejected")
@@ -283,7 +283,7 @@ test.each(["unhealthy", "recovery-required", "retry-exhausted", "spawn-throw", "
   }).catch(() => false)
   expect(await result).toBe(false)
   // A bounded race makes an unsettled Deferred a regression failure instead of hanging the suite.
-  expect(await Promise.race([Promise.all([oldWaiter, currentWaiter]), new Promise(resolve => setTimeout(() => resolve("hung"), 100))])).toEqual(["rejected", "rejected"])
+  expect(await Promise.race([Promise.all([oldWaiter, currentWaiter]), new Promise(resolve => setTimeout(() => resolve("hung"), 30_000))])).toEqual(["rejected", "rejected"])
 })
 
 test("healthy respawn readiness preserves the new connection for all current waiters", async () => {

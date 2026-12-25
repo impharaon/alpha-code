@@ -460,6 +460,12 @@ impl AccountService {
         self.applied(&state, persisted)
     }
 
+    /// The data root was emptied, and the announced endpoints that were kept there with it: services are found as
+    /// at a first start until an account signs in.
+    pub fn forget_discovery(&self) {
+        self.state().discovery = None;
+    }
+
     /// Checks a callback against the pending sign-in and, when it matches and has not expired,
     /// consumes it: the code can be exchanged once. A mismatched callback leaves the pending
     /// sign-in in place; an expired one is discarded.

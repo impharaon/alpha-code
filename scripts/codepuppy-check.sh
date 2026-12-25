@@ -40,7 +40,7 @@ export CODEPUPPY_TEST_FULL="$full"
 # PR 门只在本分支碰到其中之一时跑它(约 4~5 分钟);`--full`(夜间)总跑 —— registry、bun 版本这类环境漂移不随分支变,归夜间抓。
 # package.json / bun.lock 只改了自身 "version" 行(发版)不算:装出来的依赖图不变。改动集与 docs gate 同口径:相对 origin/alpha
 # 分叉点的提交与未提交改动 ∪ 未跟踪文件,`--no-renames`(rename 的源路径也算);量不出分叉点 ⇒ 当作碰到了,照跑。
-WORKTREE_BOOTSTRAP_INPUTS='^(scripts/(assert-worktree-bootstrap|worktree-bootstrap|worktree-probe-sweep|native-prepare)\.sh|(.+/)?(bunfig\.toml|\.npmrc|tsconfig[^/]*\.json)|patches/.+|\.husky/.+|packages/ui-mac/(native/codepuppy-fence/[^/]+\.c|scripts/build-fence-addon\.ts|src/main/(network-egress-fence\.test|process-fence-apply\.test|process-fence-wiring\.test|process-fence-apply|worktree-probe-sweep\.scenario\.test)\.ts))$'
+WORKTREE_BOOTSTRAP_INPUTS='^(scripts/(assert-worktree-bootstrap|worktree-bootstrap|worktree-probe-sweep|native-prepare)\.sh|(.+/)?(bunfig\.toml|\.npmrc|tsconfig[^/]*\.json)|patches/.+|\.husky/.+|packages/ext/(native/codepuppy-fence/[^/]+\.c|scripts/build-fence-addon\.ts|host/main/process-fence-apply\.ts)|packages/ui-mac/src/main/(network-egress-fence\.test|process-fence-apply\.test|process-fence-wiring\.test|worktree-probe-sweep\.scenario\.test)\.ts)$'
 WORKTREE_BOOTSTRAP_MANIFESTS='^(bun\.lock|(.+/)?package\.json)$'
 worktree_bootstrap_inputs_changed() {
   local base names manifests diff
@@ -262,6 +262,7 @@ static_check() {
   trap 'typecheck_reap; terminate_probe "$static_census_pid"; wait "$static_census_pid" 2>/dev/null; rm -f "$static_census_log" "$static_census_log.secs"' EXIT
   static_step "[1/14] north-star guard (zero upstream edits; local origin refs, no fetch)" bash scripts/north-star-guard.sh --no-fetch
   static_step "[native] desktop architecture G1-G4" bun scripts/native-architecture/check.ts
+  static_step "[isolation] tests that load the engine's data folder run behind the isolation preload" bun scripts/test-isolation/check-packages.ts
   static_step "[3/14] no literal NUL bytes in version-controlled files" docs_gate_nul
   static_step "[4/14] typecheck (contracts-consumer + ext + ui-mac + plugin + core + schema)" typecheck_packages
   static_step "[5/14] contract vendor lock (contracts-consumer check:vendor)" bun run --cwd packages/codepuppy-contracts-consumer check:vendor
@@ -309,6 +310,9 @@ fi
 
 echo "▶ [native] desktop architecture G1-G4"
 bun scripts/native-architecture/check.ts || fail=1
+
+echo "▶ [isolation] tests that load the engine's data folder run behind the isolation preload"
+bun scripts/test-isolation/check-packages.ts || fail=1
 
 # [2/14] 已退役:冻结前端的 pin + 补丁 round-trip 随 ADR-056(#1911)删除;编号保留,文档与测试的引用不漂移。
 echo "▶ [3/14] no literal NUL bytes in version-controlled files"

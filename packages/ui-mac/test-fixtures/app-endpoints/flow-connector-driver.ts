@@ -7,11 +7,13 @@
 // preparation projects from main's descriptor.
 import { createHash } from "node:crypto"
 import { readFileSync } from "node:fs"
-import { Effect, Layer } from "effect"
+import { Effect, Layer, Result } from "effect"
 import { ChildProcessSpawner } from "effect/process"
 import { ConfigMCP } from "@opencode/schema/config/mcp"
 import { Environment } from "@opencode/core/environment/index"
+import { KeyedMutex } from "@opencode/core/effect/keyed-mutex"
 import { McpConnection } from "@opencode/core/mcp/connection"
+import { McpTarget } from "@opencode/core/mcp/target"
 import { connectorRunnerEnvironment } from "@opencode/core/mcp/codepuppy-connector-launch"
 import { connectorLocalLaunch } from "@opencode/core/mcp/codepuppy-local-launch"
 import { CrossSpawnSpawner } from "@opencode/util/cross-spawn-spawner"
@@ -21,11 +23,11 @@ import type { LauncherEnvironment, LaunchIdentity } from "../../../util/src/code
 import { createAppBundles } from "../../src/main/app-bundles"
 import { createAppEndpoints, loadListeningProcesses } from "../../src/main/app-endpoints"
 import { createConnectorLaunchMainBridge } from "../../src/main/connector-launch-host"
-import { createConnectorLaunchSidecarHost } from "../../src/main/connector-launch-sidecar"
+import { createConnectorLaunchSidecarHost } from "../../../ext/host/main/connector-launch-sidecar"
 import { connectorRuntimeDependencyReader } from "../../src/main/connector-runtime-dependencies"
-import { installExecutionSpawnFloor } from "../../src/main/execution-spawn-floor"
-import { processFenceRulesReachBundle, processFenceWriteRules } from "../../src/main/process-fence-profile"
-import { readRuntimeSnapshot } from "../../src/shared/extension-runtime-snapshot-read"
+import { installExecutionSpawnFloor } from "../../../ext/host/main/execution-spawn-floor"
+import { processFenceRulesReachBundle, processFenceWriteRules } from "../../../ext/host/main/process-fence-profile"
+import { readRuntimeSnapshot } from "../../../ext/host/shared/extension-runtime-snapshot-read"
 
 type Arm = { identity: LaunchIdentity; requested: { command: string[]; environment: Record<string, string> }; launchers: LauncherEnvironment }
 const input = JSON.parse(readFileSync(0, "utf8")) as { addon: string; profile: string; globalRoot: string; connector: string; stateDirectory: string; arms: Record<string, Arm> }
@@ -65,8 +67,7 @@ function sidecarHost(launchers: LauncherEnvironment) {
 const engineEnvironment = Layer.effect(
   Environment.Service,
   Effect.gen(function* () {
-    const driver = Environment.makeLocalDriver(yield* ChildProcessSpawner.ChildProcessSpawner)
-    return Environment.Service.of({ files: Environment.makeFiles(driver), spawner: driver.spawner })
+    return Environment.local(yield* ChildProcessSpawner.ChildProcessSpawner)
   }),
 ).pipe(Layer.provide(LayerNode.compile(CrossSpawnSpawner.node)))
 
@@ -85,7 +86,8 @@ const callThroughEngine = (arm: Arm) =>
         const key = createHash("sha256").update(arm.identity.server).digest("hex")
         const failures: unknown[] = []
         const connection = McpConnection.make({
-          name: arm.identity.server, config, directory: arm.identity.directory, environment, scope, fetch: globalThis.fetch,
+          spec: { name: arm.identity.server, target: Result.getOrThrow(McpTarget.parse(arm.identity.server, config)), directory: arm.identity.directory },
+          endpointLoads: KeyedMutex.makeUnsafe<string>(), environment, scope, fetch: globalThis.fetch,
           authProvider: Effect.succeed(undefined), elicitation: { create: () => Effect.die("unused"), complete: () => Effect.void },
           lock: (effect) => effect, callbacks: (effect) => Effect.runFork(effect), fork: (effect) => Effect.runFork(effect),
           localLaunch: {

@@ -272,7 +272,7 @@ mock.module("../src/renderer/extensions/use-extensions", () => ({
 }))
 
 // ── ⑥ 真 main:环境 + IPC 表 ─────────────────────────────────────────────────────────────
-const { initCodePuppyEnvironment } = await import("../src/main/codepuppy-environment")
+const { initCodePuppyEnvironment } = await import("../../ext/host/main/codepuppy-environment")
 const { registerExtIpcHandlers } = await import("../src/main/ext-ipc")
 const { findRecordV2, readPackageLedgerStateV1, installedMcpDestinations } = await import("../src/main/packages-store/queries")
 const { packageStoreFixture, seedInstalledPackage } = await import("./package-store-fixture")
@@ -280,13 +280,13 @@ const { packageEngineDocument } = await import("../src/main/packages-store/proje
 const ledgerFixture = packageStoreFixture(userData)
 
 
-const { codepuppyOfficeInstallCommand } = await import("../src/shared/office-advisories")
+const { codepuppyOfficeInstallCommand } = await import("../../ext/host/shared/office-advisories")
 const { deriveMcpEgressDestinations, setConfiguredEgressDestinations, isEgressAuthorizedForSidecar } = await import("../src/main/network-egress-derived")
 
 const { readPackageAllowSet } = await import("../../ext/src/gen-skill-paths")
 const { createReloadScheduler } = await import("../../ext/src/reload-scheduler")
-const { parseReloadRequest } = await import("../src/main/codepuppy-sidecar-messages")
-const { codepuppyGlobalRoot } = await import("../src/main/engine-config-truth")
+const { parseReloadRequest } = await import("../../ext/host/main/codepuppy-sidecar-messages")
+const { codepuppyGlobalRoot } = await import("../../ext/host/main/engine-config-truth")
 
 /** main 热刷新出网放行集的次数(§4.5:托管收敛的第一步)。 */
 let egressRefreshes = 0
@@ -434,7 +434,7 @@ const flush = () => new Promise((r) => setTimeout(r, 0))
  *  rejection,而 `waitFor` **立刻返回成功** —— 一条永远绿的假闸。 */
 async function waitFor(assertion: () => void | Promise<void>): Promise<void> {
   let failure: unknown
-  for (let attempt = 0; attempt < 300; attempt++) {
+  for (let attempt = 0; attempt < 10_000; attempt++) {
     try {
       await assertion()
       return

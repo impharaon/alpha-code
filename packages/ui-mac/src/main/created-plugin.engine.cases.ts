@@ -4,16 +4,16 @@ import { normalizeEngineConfigDocument } from "../../test-component/codepuppy-bo
 import { expect, test } from "bun:test"
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { engineSandbox, assertEngineSandboxed, engineSlot } from "../../test-component/engine-sandbox"
+import { engineSandbox, assertEngineSandboxed, engineSlot } from "../../../ext/test-fixtures/engine-sandbox"
 import { publishPluginDataHome } from "./plugin-package-data"
 import { pluginHostName } from "./packages-store/names"
 import { publishTestBootstrap } from "../../test-component/codepuppy-bootstrap-fixture"
-import { fixtureFetch } from "../../test-fixtures/plugin-helper/source-fetch"
+import { fixtureFetch } from "../../test-fixtures/source-fetch"
 import { skillGenerationLiveDirs } from "../../../ext/src/gen-skill-paths"
 import { createPluginSources } from "./plugin-sources"
 import { createSourceInstaller } from "./install-from-source"
 import { writeFactoryConfig, watchExplicitSources } from "./engine-explicit-config"
-import { buildEngineServerOptions } from "./engine-server-options"
+import { buildEngineServerOptions } from "../../../ext/host/main/engine-server-options"
 import type { JsonValue } from "@opencode/client"
 import { engineClient } from "./engine-client"
 import { readPackageLedgerStateV1 } from "./packages-store/queries"
@@ -27,7 +27,7 @@ publishPluginDataHome(sandbox.data)
 const REPORT = pluginHostName({ kind: "skill", sourceName: "report", sourcePath: "" }, "mine:own-report", new Set(), () => true)
 const repo = join(import.meta.dir, "../../../..")
 async function until<T>(read: () => Promise<T>, done: (value: T) => boolean) {
-  for (const end = Date.now() + 20000;; await Bun.sleep(20)) {
+  for (const end = Date.now() + 30000;; await Bun.sleep(20)) {
     const value = await read()
     if (done(value)) return value
     if (Date.now() > end) throw Error("Created plugin did not become usable: " + JSON.stringify(value))
@@ -45,7 +45,7 @@ test("created skill installs hot through the shared entry, completes its task an
   mkdirSync(root, { recursive: true })
   process.env.CODEPUPPY_GLOBAL_DIR = root
   // `#1889`: plugin-helper now ships in the core-skills first-party package; this engine case keeps a pinned copy as its fixture.
-  const factory = new URL("../../test-fixtures/plugin-helper/skill", import.meta.url).pathname
+  const factory = new URL("../../../ext/test-fixtures/plugin-helper/skill", import.meta.url).pathname
   const input = join(slot.projectDirectory, "input.json")
   writeFileSync(input, JSON.stringify({ rows: [{ name: "柚子", count: 2 }, { name: "柚子", count: 5 }, { name: "苹果", count: 3 }] }))
   const before = snapshot(slot.projectDirectory)
@@ -74,7 +74,7 @@ export default {id:"test.created-plugin",setup:async(ctx)=>{
   publishTestBootstrap({ registryChannel: "dev", userData: join(sandbox.root, "created-userdata"), globalRoot: root, factoryDirs: [factory], extPlugin: ext, extBundledManifest: join(ext, "bundled-tools.json") })
   const previous = process.cwd()
   process.chdir(slot.projectDirectory)
-  const { startEngine } = await import("../../engine/engine-embed")
+  const { startEngine } = await import("../../../ext/engine/engine-embed")
   const engine = await startEngine(buildEngineServerOptions({ hostname: "127.0.0.1", port: 0, password: "created-plugin-test", engineVersion: "test", databasePath: slot.databasePath, configDirectory: slot.configDirectory, config: { file: explicit, content: JSON.stringify({ plugins: [ext, observer] }) }, models: { fetch: false }, filewatcher: true, platform: process.platform }), { packageManagerEnvironment: {}, projectTrust: () => true })
   try {
     const client = engineClient({ url: engine.url, username: "opencode", password: "created-plugin-test" })
@@ -86,7 +86,7 @@ export default {id:"test.created-plugin",setup:async(ctx)=>{
     const builtins = await until(() => listSkills(), (skills) => skills.some((skill) => skill.name === "plugin-helper"))
     const helper = builtins.find((skill) => skill.name === "plugin-helper")!
     expect(helper.path).toBe(join(factory, "SKILL.md"))
-    expect((await rpc("use", { id: helper.id, sessionID: session.id })).output.name).toBe("plugin-helper")
+    expect((await rpc("use", { id: helper.id, sessionID: session.id })).metadata.name).toBe("plugin-helper")
     expect(existsSync(join(root, "installs.json"))).toBe(false)
     const sources = createPluginSources({ catalog: async () => [], fetch: fixtureFetch })
     const search = await sources.searchSources("frontend-design")
@@ -105,7 +105,7 @@ export default {id:"test.created-plugin",setup:async(ctx)=>{
     expect(reloaded).toEqual([])
     const report = skills.find((skill) => skill.name === REPORT)!
     const result = await rpc("run", { id: report.id, sessionID: session.id, file: input })
-    expect(result.output.exit).toBe(0)
+    expect(result.metadata.exit).toBe(0)
     expect(JSON.stringify(result)).toContain("柚子=7|苹果=3")
     const state = readPackageLedgerStateV1(root)
     expect(state.ok && state.packageGraphs).toHaveLength(1)

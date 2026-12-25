@@ -43,7 +43,7 @@ grep -cE '(^|[^A-Za-z0-9_])ALPHA_|\.alpha-code-signing' ~/.codepuppy-signing/sig
   每次检查先经香港 GitHub 转发入口 `github-hk.codepuppy.cn`(只转发本仓发行物与插件助手的两份市场清单,
   [DESIGN-domestic-cloud-connectivity §4.5–§4.7](https://github.com/impharaon/alpha-work/blob/afcfa35e08688bc7cf28c1e8e21caf7a172cd3aa/docs/specs/domestic-cloud-connectivity/design.md)),
   转发不通时同一次检查改走 github.com;经转发下载失败时同一轮改走 github.com 重查一次、版本相同才再下载(主进程日志 `updater feed reroute`)。
-  常量在 `packages/ui-mac/src/main/codepuppy-environment.ts` 的 `UPDATE_FEED_HOSTS` 与 `src/shared/codepuppy-config.ts` 的 `CODEPUPPY_GITHUB_RELAY_HOST`;发布步骤不变。
+  常量在 `packages/ext/host/main/codepuppy-environment.ts` 的 `UPDATE_FEED_HOSTS` 与 `packages/ext/host/shared/codepuppy-config.ts` 的 `CODEPUPPY_GITHUB_RELAY_HOST`;发布步骤不变。
 - `CODEPUPPY_SIGN=1` → Developer ID 签名 + 公证;否则 ad-hoc(仅本机双击)。
 - `notarize` 是 boolean(electron-builder 26.x);team/凭证走 env。
 - 搜索工具随包带 ripgrep:prebuild 的 `scripts/build-ripgrep.ts` 按引擎 `packages/core/src/ripgrep/binary.ts` 钉住的版本与 sha256
@@ -254,7 +254,7 @@ Word / Excel / PowerPoint / PDF 四个文档工具的命令是 `<Resources>/offi
 本仓 CI 与开发机都没有 x86_64 运行时,Mach-O 架构检查只证明**装进去的片对**,不证明跑得起来。
 
 **进程围栏的原生模块**(REQ-159 `#1321`):`prebuild` 里的
-`scripts/build-fence-addon.ts` 一次编出 **fat** 的 `native/codepuppy-fence/build/codepuppy_fence.node`(arm64 + x86_64
+`packages/ext/scripts/build-fence-addon.ts` 一次编出 **fat** 的 `native/codepuppy-fence/build/codepuppy_fence.node`(arm64 + x86_64
 同一个文件),编完逐片判 —— `lipo -archs` 缺任一片、或某一片没有 N-API 入口 ⇒ 删产物、构建红。它经
 `extraResources` 落到 `Contents/Resources/codepuppy-fence/codepuppy_fence.node`,由流水线深签(与 `pty.node` 同 Team)。
 漏了它的包**起不了引擎**(main 拒 fork / sidecar 拒启动,原因可读),不会静默无围栏。
@@ -315,7 +315,7 @@ Word / Excel / PowerPoint / PDF 四个文档工具的命令是 `<Resources>/offi
 - **打包态 CSP + 回环-only CORS**(C24,`renderer-security.ts`):没有环境逃生门(#1850)。打包态同样不读其它开发开关(界面地址 `ELECTRON_RENDERER_URL`、截图 `CODEPUPPY_SHOT*`、目录短路 `CODEPUPPY_OPEN_DIR`)、不开 9222 远程调试端口(`env-injection-guard.ts`);要在打包版上用 CDP,启动时直接传 Chromium 的 `--remote-debugging-port`。
 - **引擎进程围栏**(REQ-159 `#1321`,2026-09-09):引擎 sidecar 在 import 引擎前用自己的 N-API 模块
   `sandbox_init` 把整个进程关进 seatbelt,派生的 shell / MCP / LSP / PTY 全部继承;可写集 = 工作区并集 +
-  应用目录 + 引擎缓存根(`packages/ui-mac/src/main/process-fence-profile.ts`,唯一权威)。
+  应用目录 + 引擎缓存根(`packages/ext/host/main/process-fence-profile.ts`,唯一权威)。
   **失败形态是「引擎起不来 + 可读原因」,不是「没有围栏但照常服务」**:main 日志 `process fence plan FAILED …`
   或 sidecar 的 `process fence: …` 就是它。排障:①`Contents/Resources/codepuppy-fence/codepuppy_fence.node` 在不在、
   `lipo -archs` 两片、`codesign -dv` 同 Team;②`~/code-puppy` 是不是目录;③日志里 `process fence planned:` 那行

@@ -5,7 +5,7 @@ import os from "node:os"
 import path from "node:path"
 import { initializePackagesStore, closePackagesStore, packagesStore } from "./packages-store/service"
 import { createNativeSources } from "./native-sources"
-import { nativeDirectoryLabel, nativeSourceScope } from "../shared/native-source-view"
+import { nativeDirectoryLabel, nativeSourceScope } from "../../../ext/host/shared/native-source-view"
 
 const roots: string[] = []
 afterEach(async () => { await closePackagesStore(); for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true }) })

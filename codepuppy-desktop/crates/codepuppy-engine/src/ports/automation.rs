@@ -60,9 +60,10 @@ const fn read_cause(error: EngineReadError) -> AmbiguousCause {
     match error {
         EngineReadError::Unavailable(ExchangeFailure::Unconfirmed(cause)) => cause,
         EngineReadError::Unavailable(ExchangeFailure::NotSent(_)) => AmbiguousCause::Transport,
-        EngineReadError::SessionNotFound | EngineReadError::Refused | EngineReadError::Malformed => {
-            AmbiguousCause::ServerError
-        }
+        EngineReadError::SessionNotFound
+        | EngineReadError::Refused
+        | EngineReadError::Malformed
+        | EngineReadError::Opening => AmbiguousCause::ServerError,
     }
 }
 

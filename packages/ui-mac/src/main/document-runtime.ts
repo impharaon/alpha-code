@@ -1,4 +1,4 @@
-import { writeLayerFile } from "./layer-file"
+import { writeLayerFile } from "../../../ext/host/main/layer-file"
 import { createHash, randomUUID } from "node:crypto"
 import { cp, mkdir, mkdtemp, readFile, realpath, readdir, rm, rename, stat, writeFile } from "node:fs/promises"
 import { execFile } from "node:child_process"
@@ -11,8 +11,8 @@ import type { PinnedFiles, PinnedFileId } from "../../../util/src/codepuppy-pinn
 import { isDocumentRuntimeVerifyReceipt, sameDocumentVerifyRef, type DocumentRuntimeState, type DocumentRuntimeVerifyTask, type DocumentRuntimeVerifyReceipt } from "../../../util/src/codepuppy-document"
 import { prepareDocumentFonts } from "./document-runtime-fonts"
 import { readDocumentAssets } from "./document-resources"
-import { createDocumentPythonProjections } from "./document-python"
-import { layoutPaths } from "./user-data-layout"
+import { createDocumentPythonProjections } from "../../../ext/host/main/document-python"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
 
 const execute = promisify(execFile)
 // The mac bundle directory has no .app extension: executing a .app copy registers it and its QuickLook extensions with

@@ -13,7 +13,7 @@ import { installPackage } from "./packages-store/packages"
 import { PackagesStoreError } from "./packages-store"
 import { join } from "node:path"
 import { initializePackagesStore, closePackagesStore } from "./packages-store/service"
-import { layoutPaths } from "./user-data-layout"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
 import { configureMainEngineStorage, publishTestBootstrap, unpublishTestBootstrap } from "../../test-component/codepuppy-bootstrap-fixture"
 import { canonicalJsonBytes, KERNEL_REVISION, pluginTreeDigest, sha256Hex, type EntryV2, type PluginPackageV2 } from "@codepuppy/kernel"
 import {

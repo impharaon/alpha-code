@@ -1,11 +1,12 @@
 // I-08(由 `#1665` 审计 R1 的 ext 版升格):测试隔离的键表与给测试用的函数。预载本体在 ./preload.ts,
-// 由 packages/{ext,ui-mac,core,schema,ai,plugin}/bunfig.toml 在任何测试文件求值之前装上。
+// 由各包的 bunfig.toml 在任何测试文件求值之前装上(哪些包必须有,check-packages.ts 逐个查)。
 // 本文件没有副作用:守卫与子进程用例 import 它,不会再触发一次隔离。
 import path from "node:path"
 
-/** 预载改写的键。XDG 列全:四个 *_HOME、运行时目录、两条搜索路径。 */
+/** 预载改写的键。家目录两个都要(./home.ts 说为什么);XDG 列全:四个 *_HOME、运行时目录、两条搜索路径。 */
 export const ISOLATED_KEYS = [
   "HOME",
+  "CFFIXED_USER_HOME",
   "XDG_DATA_HOME",
   "XDG_CONFIG_HOME",
   "XDG_STATE_HOME",

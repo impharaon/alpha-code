@@ -36,6 +36,7 @@ fn open(sessions: &mut SessionService, id: &str, directory: CanonicalDirectory, 
         execution: HistoryExecution::Idle,
         inbox: Vec::new(),
         last_agent: None,
+        last_model: None,
     };
     sessions.apply(Command::ApplyHistory { session: session(id), snapshot }).unwrap();
 }

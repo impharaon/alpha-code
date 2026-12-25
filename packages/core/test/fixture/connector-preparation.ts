@@ -117,8 +117,8 @@ const layer = Layer.effect(Environment.Service, Effect.gen(function* () {
 })).pipe(Layer.provide(hostEnvironmentLayer))
 const prepare = (attempt: string) => prepareConnectorLaunch({ runner: "npm-exec", identity: identity(attempt), command: ["npx", "--package=semver@" + input.version, "semver", "1.2.3"], cwd: root, environment: {
   HOME: path.join(root, "home"), PATH: process.env.PATH!, OWN_ROOT: root, OWN_SOURCE: input.source,
-  OWN_MANIFEST: new URL("./npm-launch/installed-package.json", import.meta.url).pathname,
-  OWN_LOCK: new URL("./npm-launch/installed-package-lock.json", import.meta.url).pathname,
+  OWN_MANIFEST: new URL("./npm-launch/codepuppy-installed-package.json", import.meta.url).pathname,
+  OWN_LOCK: new URL("./npm-launch/codepuppy-installed-package-lock.json", import.meta.url).pathname,
   OWN_BLOCK: ["merge", "cancel-waiter", "cancel-owner", "cancel-owner-peer"].includes(input.scenario) ? "true" : "false",
 }, runtimeDep: { runtimeDep: [], executables: {}, missing: [] } }).pipe(Effect.provideService(ConnectorPreparationProgress, (stage, value) => {
   ;(progress[attempt] ??= []).push({ stage, value })

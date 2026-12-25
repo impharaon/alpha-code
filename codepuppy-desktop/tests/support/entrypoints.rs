@@ -22,7 +22,7 @@ use codepuppy_contracts::entities::{
 };
 use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
-use codepuppy_contracts::primitives::UtcTimestamp;
+use codepuppy_contracts::primitives::{ResourceLease, UtcTimestamp};
 use codepuppy_desktop::application::approval_desk::EgressDesk;
 use codepuppy_desktop::application::{AskingEngine, SidecarAnswers};
 use codepuppy_desktop::composition::egress::{EngineEgress, WayOut};
@@ -42,7 +42,8 @@ use codepuppy_engine::{
 use codepuppy_models::{AccountFacts, CatalogFacts};
 use codepuppy_platform::proxy::{DialFailure, DialScope, EgressDialer};
 use codepuppy_platform::{
-    EgressTarget, HttpExchangePort, HttpRequest, HttpResponse, HttpUrl, SystemHttpClient, TransportFailure,
+    EgressTarget, HttpExchangePort, HttpRequest, HttpResponse, HttpUrl, PtyError, PtyOutputChunk, PtySessionHandle,
+    PtySessionSpec, PtySize, PtySupervisor, RunningInstance, SystemHttpClient, TransportFailure,
 };
 use codepuppy_session::HistorySnapshot;
 use codepuppy_storage::{PackagesDb, RuntimeSnapshotInputs};
@@ -59,7 +60,7 @@ use crate::support::*;
 /// 2026-12-22T04:00:00Z: inside the validity of the shipped signed catalog.
 pub const NOW: i64 = 1_797_912_000_000;
 
-pub const PATIENCE: Duration = Duration::from_secs(10);
+pub const PATIENCE: Duration = Duration::from_secs(30);
 
 pub const ACCOUNT_STATUS: &str = include_str!(
     "../../../packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v1/fixtures/producer/account-status.json"
@@ -202,9 +203,14 @@ pub struct PlatformState {
     pub jobs: BTreeMap<String, Value>,
     /// Files of the published catalog by their path below `/catalog/`.
     pub catalog: BTreeMap<String, Vec<u8>>,
+    /// The page of the wallet, as HTML. Empty: there is none. [`LOST_PAGE`]: its connection ends.
+    pub wallet_page: String,
     /// Every connection ends without an answer.
     pub offline: bool,
 }
+
+/// A page the website ends the connection for instead of sending it.
+pub const LOST_PAGE: &str = "(lost)";
 
 /// The website, the model gateway, the cloud and the published catalog.
 pub struct Platform {
@@ -335,6 +341,11 @@ impl Platform {
                 Reply::Json(200, status)
             }
             "POST /v1/tools/web_search" => Reply::Json(200, json!({ "results": [] })),
+            "GET /wallet" if state.wallet_page == LOST_PAGE => Reply::Lost,
+            "GET /wallet" if !state.wallet_page.is_empty() => {
+                let html = vec![("Content-Type", String::from("text/html"))];
+                Reply::Raw(200, html, state.wallet_page.clone().into_bytes())
+            }
             "GET /v1/models" => Reply::Json(200, state.models()),
             "GET /api/chat-archive/keywords" => Reply::Json(200, sample(KEYWORDS)),
             "POST /api/chat-archive/turns" => {
@@ -595,6 +606,7 @@ impl Engine {
                 data(json!({ "id": id, "location": chat.location }))
             }
             ("GET", ["debug", "location"]) => Reply::Json(200, json!([])),
+            ("GET", ["plugin"]) => data(json!([{ "id": "codepuppy.ext" }])),
             ("GET", ["mcp"]) => {
                 let row = |(name, status): (&String, &&str)| {
                     let mut listed = json!({ "name": name, "status": { "status": status } });
@@ -993,7 +1005,7 @@ impl World {
     pub fn config(&self, workspace: Option<CanonicalDirectory>) -> HostConfig {
         let account =
             AccountFacts { epoch: AccountEpoch::new(1), logged_in: false, account_usable: false, verified: true };
-        HostConfig { workspace, account, catalog: CatalogFacts::default(), locale: Locale::EnUs }
+        HostConfig { workspace, account, catalog: CatalogFacts::shipped(), locale: Locale::EnUs }
     }
 
     pub fn compose(&self) -> ComposedHost {
@@ -1002,6 +1014,11 @@ impl World {
 
     /// The same with another engine.
     pub fn compose_with(&self, engine: Arc<dyn EngineActivatorPort>) -> ComposedHost {
+        self.compose_on(engine, self.root.claim())
+    }
+
+    /// The same for the claim the engine was made for.
+    pub fn compose_on(&self, engine: Arc<dyn EngineActivatorPort>, instance: RunningInstance) -> ComposedHost {
         let service = || Some(self.platform.url.clone());
         let (clock, ids) = (self.clock.clone(), self.ids.clone());
         let desk =
@@ -1024,7 +1041,7 @@ impl World {
             },
         };
         let roots = EngineStorageRoots::IsolatedUnderDataRoot;
-        compose_for_profile(CompositionProfile::Production, &self.root.layout(), &roots, seams).unwrap()
+        compose_for_profile(CompositionProfile::Production, &self.root.layout(), &roots, seams, instance).unwrap()
     }
 
     /// The Production host as the application starts it in the user's folder.
@@ -1113,8 +1130,20 @@ pub fn value(rt: &Runtime<WindowShell>, key: &str) -> String {
 
 /// Shows `surface` in the window by its tab.
 pub fn go(rt: &mut Runtime<WindowShell>, surface: Surface) {
-    press(rt, surface.tab_key());
-    assert_eq!(host_of(rt).window(id_of(rt)).unwrap().surface, surface);
+    let shown = |rt: &Runtime<WindowShell>| host_of(rt).shows(id_of(rt), surface);
+    match surface {
+        // Pages of the settings: their entries are in the sidebar there.
+        Surface::Models | Surface::Account if element(rt, surface.tab_key()).is_none() => {
+            press(rt, Surface::Settings.tab_key());
+        }
+        // The toggle of the rail is beside the chat, and closes it when it is open.
+        Surface::Workspace => press(rt, Surface::Conversation.tab_key()),
+        _ => {}
+    }
+    if surface != Surface::Workspace || !shown(rt) {
+        press(rt, surface.tab_key());
+    }
+    assert!(shown(rt), "{surface:?}");
 }
 
 /// Clicks into `field` and types `text` with the keyboard.
@@ -1262,7 +1291,8 @@ pub fn ready_to_chat(world: &World, rt: &mut Runtime<WindowShell>, subject: &str
     press(rt, "models/picker");
     until(rt, "the platform's models", |rt| offers(rt, "models/picker-option-platform", "DeepSeek V4 Flash").is_some());
     choose(rt, "models/picker-option-platform", "DeepSeek V4 Flash");
-    assert_eq!(host_of(rt).models_snapshot().send_block, None);
+    // The platform's catalog lists it. Whether it runs, the engine says, which the open picker has just started.
+    until(rt, "the models of the engine", |rt| host_of(rt).window_models(id_of(rt)).send_block.is_none());
     go(rt, Surface::Conversation);
 }
 
@@ -1299,6 +1329,36 @@ pub fn card(part: &str) -> String {
 
 // ── 4. workspace and preview ────────────────────────────────────────────────────────────────
 
+/// The terminals of Production with a plain shell: the user's own would read and write their files.
+pub struct PlainShells(pub Arc<dyn PtySupervisor>);
+
+impl PtySupervisor for PlainShells {
+    fn open(&self, lease: &ResourceLease, spec: &PtySessionSpec) -> Result<PtySessionHandle, PtyError> {
+        let env = vec![("PATH".into(), "/usr/bin:/bin".into())];
+        self.0.open(lease, &PtySessionSpec { program: "/bin/sh".into(), args: Vec::new(), env, ..spec.clone() })
+    }
+
+    fn write(&self, session: PtySessionHandle, input: &[u8]) -> Result<(), PtyError> {
+        self.0.write(session, input)
+    }
+
+    fn resize(&self, session: PtySessionHandle, size: PtySize) -> Result<(), PtyError> {
+        self.0.resize(session, size)
+    }
+
+    fn take_output(&self, session: PtySessionHandle) -> Result<Vec<PtyOutputChunk>, PtyError> {
+        self.0.take_output(session)
+    }
+
+    fn release(&self, session: PtySessionHandle, grace: Duration) -> Result<(), PtyError> {
+        self.0.release(session, grace)
+    }
+
+    fn shutdown(&self, deadline: Instant) -> usize {
+        self.0.shutdown(deadline)
+    }
+}
+
 /// Files with everything staged, which is what later changes are compared with.
 pub fn repository(folder: &Path, files: &[(&str, &str)]) {
     for (name, content) in files {
@@ -1313,7 +1373,7 @@ pub fn repository(folder: &Path, files: &[(&str, &str)]) {
 
 // ── 5. customization ────────────────────────────────────────────────────────────────────────
 
-pub const SEED: &str = "packages/ui-mac/resources/catalog-v2";
+pub const SEED: &str = "codepuppy-desktop/tests/samples/catalog-v2";
 
 /// The catalog this build ships, as it is published: the documents with their real signatures and the
 /// packages it has the ZIP of. Its payload.

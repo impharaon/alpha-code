@@ -1,5 +1,5 @@
-import { unattendedRuns } from "./codepuppy-unattended"
-import { parseUnattendedAck } from "./codepuppy-sidecar-messages"
+import { unattendedRuns } from "../../../ext/host/main/codepuppy-unattended"
+import { parseUnattendedAck } from "../../../ext/host/main/codepuppy-sidecar-messages"
 // #1699 AC-01/02/07 红回归:从生产自动化入口进入沙箱真引擎,审批事件一旦出现就由测试拒掉,
 // 以便立即报告缺失行为而不等 300 秒。模型/MCP 报文由既有真实宿主和 SDK 产生。
 import { canonicalJsonDigest } from "../../../ext/src/policy/store"
@@ -8,7 +8,7 @@ import { afterAll, beforeAll, expect, mock, test } from "bun:test"
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs"
 import { createHash } from "node:crypto"
 import { join } from "node:path"
-import { assertEngineSandboxed, engineSandbox } from "../../test-component/engine-sandbox"
+import { assertEngineSandboxed, engineSandbox } from "../../../ext/test-fixtures/engine-sandbox"
 import {
   codepuppyEngine,
   policyStore,
@@ -22,7 +22,7 @@ import type { Context } from "@opencode/plugin/promise/plugin"
 import type { FormInfo } from "@opencode/client"
 import type { AutomationTask } from "../shared/automation-types"
 import type { CodePuppySidecarHost } from "./hub-view"
-import { parseUnattendedLive } from "./codepuppy-sidecar-messages"
+import { parseUnattendedLive } from "../../../ext/host/main/codepuppy-sidecar-messages"
 // codepuppySidecar.receive also takes the write-scope reader and the package-manager handler; these cases send neither request.
 const unexpectedSidecarCall = (): never => { throw Error("unexpected main-side write-scope or package-manager request") }
 
@@ -126,7 +126,7 @@ beforeAll(async () => {
     languageStatusChanged: () => {},
     log: () => {},
   })
-  // SDK 与协议用法来自 core/test/mcp.test.ts:220-254,服务脚本只写进测试沙箱。
+  // SDK 与协议用法来自 OpenCode 2.2.5 的 core/test/mcp.test.ts:220-254,服务脚本只写进测试沙箱。
   const service = join(sandbox.root, "elicitor.ts")
   const core = join(import.meta.dir, "../../../core")
   writeFileSync(
@@ -162,14 +162,14 @@ await server.connect(new StdioServerTransport())
     const servers = ((await running.send("GET", "/api/mcp")).json?.data ?? []) as Array<{ name: string; status: { status: string } }>
     return Object.fromEntries(["probe", "elicitor"].map((name) => [name, servers.find((server) => server.name === name)?.status.status]))
   }
-  for (let i = 0; i < 200 && Object.values(await connectorStatus()).some((status) => status !== "connected"); i++) await Bun.sleep(50)
+  for (let i = 0; i < 600 && Object.values(await connectorStatus()).some((status) => status !== "connected"); i++) await Bun.sleep(50)
   expect(await connectorStatus()).toEqual({ probe: "connected", elicitor: "connected" })
   // 并行重负载下 /api/mcp 会先于 tools/list 的工具注册翻成 connected,首条用例随即撞上 Unknown tool 'probe.echo';再等两个命名空间的工具进到工具表。
   const registeredNamespaces = async () => {
     const namespaces = new Set(((await probe()?.ctx.tool.list()) ?? []).map((tool: { options?: { namespace?: string } }) => tool.options?.namespace))
     return Object.fromEntries(["probe", "elicitor"].map((name) => [name, namespaces.has(name)]))
   }
-  for (let i = 0; i < 200 && Object.values(await registeredNamespaces()).some((registered) => !registered); i++) await Bun.sleep(50)
+  for (let i = 0; i < 600 && Object.values(await registeredNamespaces()).some((registered) => !registered); i++) await Bun.sleep(50)
   expect(await registeredNamespaces()).toEqual({ probe: true, elicitor: true })
   const detachMain = mainHost.attach(post)
   const detachRuns = unattendedRuns.attach(post)

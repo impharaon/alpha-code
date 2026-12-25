@@ -75,6 +75,16 @@ fn a_folder_around_a_protected_location_opens_without_it() {
     }
 }
 
+#[test]
+fn the_command_of_the_application_is_protected_where_it_is_installed() {
+    for installed in [true, false] {
+        let protected = ProtectedRoots::default().with_command(&dir("/Users/a"), |_| installed);
+        let standing = |name: &str| protected.standing(&format!("/Users/a/.local/bin/{name}"), &[dir("/Users/a")]);
+        assert_eq!(standing("codepuppy") == WriteStanding::Protected, installed);
+        assert_eq!(standing("uv"), WriteStanding::Writable);
+    }
+}
+
 /// The engine's storage lies in the data root and is open; the tool policy lies in that storage.
 #[test]
 fn the_storage_of_the_engine_is_open_but_not_what_it_is_governed_by() {
@@ -91,6 +101,19 @@ fn the_storage_of_the_engine_is_open_but_not_what_it_is_governed_by() {
     let elsewhere = ProtectedRoots::default().with_engine_data(&dir("/xdg/opencode"));
     let policy = "/xdg/opencode/codepuppy-tool-policy/x.json";
     assert_eq!(elsewhere.standing(policy, &[dir("/xdg")]), WriteStanding::Protected);
+}
+
+/// The system keeps what the pages of the wallet store in the user's home.
+#[test]
+fn credentials_outside_of_the_data_root_stay_closed_in_a_home_that_was_opened() {
+    let storage = "/Users/a/Library/WebKit/app";
+    let protected = listed().with_credentials(&dir(storage));
+    assert!(protected.credentials().contains(&ProtectedLocation::Subtree(storage.to_owned())));
+    assert!(!protected.configuration().contains(&ProtectedLocation::Subtree(storage.to_owned())));
+    let home = [dir("/Users/a")];
+    let standing = |path: &str| protected.standing(path, &home);
+    assert_eq!(standing("/Users/a/Library/WebKit/app/WebsiteDataStore/1/Cookies"), WriteStanding::Protected);
+    assert_eq!(standing("/Users/a/Library/WebKit/another/x"), WriteStanding::Writable);
 }
 
 #[test]

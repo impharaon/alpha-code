@@ -15,10 +15,11 @@
 // 两次的失效,不防蓄意。行为判据由 platform-error-code.test.ts 与 codepuppy-cloud-jobs.cases.ts
 // 的真实调用链承担。
 import { describe, expect, test } from "bun:test"
-import { readFileSync, readdirSync } from "node:fs"
+import { existsSync, readFileSync, readdirSync } from "node:fs"
 import { join } from "node:path"
 
-const MAIN_DIR = join(import.meta.dir)
+/** main 进程的源,与它和引擎宿主共用、住在 ext 的那一半。 */
+const MAIN_DIRS = [import.meta.dir, join(import.meta.dir, "../../../ext/host/main")]
 
 /** 轴①的指纹:反引号模板铸造 `http-${…}`。负向排除唯一的类型位写法 `http-${number}`。 */
 const MINT_PATTERN = /`http-\$\{(?!number\})/
@@ -53,15 +54,16 @@ function productionSources(dir: string, prefix = ""): string[] {
 const mintsRawHttpStatus = (source: string): boolean => MINT_PATTERN.test(source)
 
 describe("platform error code throat — enumeration gate (#940)", () => {
-  const files = productionSources(MAIN_DIR)
+  const files = MAIN_DIRS.flatMap((dir) => productionSources(dir))
+  const sourceOf = (file: string) => readFileSync(MAIN_DIRS.map((dir) => join(dir, file)).find((path) => existsSync(path))!, "utf8")
 
   test("轴①:http-<status> 只在咽喉模块铸造 —— 新的压平出口即红", () => {
-    const minters = files.filter((f) => mintsRawHttpStatus(readFileSync(join(MAIN_DIR, f), "utf8")))
+    const minters = files.filter((f) => mintsRawHttpStatus(sourceOf(f)))
     expect(minters.sort()).toEqual([THROAT_FILE])
   })
 
   test("轴②:咽喉消费者恰好是枚举清单 —— 成员摘咽喉或新出口静默接入都红", () => {
-    const importers = files.filter((f) => THROAT_IMPORT.test(readFileSync(join(MAIN_DIR, f), "utf8")))
+    const importers = files.filter((f) => THROAT_IMPORT.test(sourceOf(f)))
     expect(importers.sort()).toEqual(ENUMERATED_MEMBERS)
   })
 

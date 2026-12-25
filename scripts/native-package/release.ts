@@ -1,13 +1,14 @@
 // The release documents of a native candidate: the signed `ReleaseManifestV1` and the feed that `electron-updater` reads. Their
-// rules are the shipping desktop's own (`packages/ui-mac/src/main/release-manifest.ts`), so a consumer of today reads both.
+// rules are the shipping desktop's own (`scripts/native-package/release-manifest.ts`), so a consumer of today reads both.
 import { createHash } from "node:crypto"
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { basename, join } from "node:path"
-import { parse, serialize } from "../../packages/ui-mac/scripts/latest-yml"
-import { DEFAULT_RELEASE_REPO, MANIFEST_ASSET } from "../../packages/ui-mac/scripts/release-verify"
+import { parse, serialize } from "./latest-yml"
 import {
   APPLE_TEAM_ID,
+  DEFAULT_RELEASE_REPO,
   FEED_PREFIX,
+  MANIFEST_ASSET,
   RELEASE_TRUST_SCHEMA,
   WINDOWS_PUBLISHER_ALLOWLIST,
   buildReleaseManifest,
@@ -24,13 +25,15 @@ import {
   type MacSigningFacts,
   type ReleaseTrustDoc,
   type WindowsSigningFactsDoc,
-} from "../../packages/ui-mac/src/main/release-manifest"
+} from "./release-manifest"
 import { SBOM_FILE, type Channel } from "./candidate"
 
 export const MANIFEST_FILE = MANIFEST_ASSET
 export const TRUST_FILE = "test-trust.json"
 /** Where the evidence of a verified candidate lies in its folder, and the documents it speaks of. */
 export const EVIDENCE_FILE = "g10-evidence.json"
+/** What became of a released client that updated itself to the candidate (`verify-upgrade.ts`). */
+export const UPGRADE_FILE = "upgrade-evidence.json"
 export const SAMPLES = "release"
 
 export const feedName = (channel: Channel, platform: ArtifactPlatform) => `${FEED_PREFIX[channel]}${platform === "darwin" ? "-mac" : ""}.yml`
@@ -48,12 +51,10 @@ export function updaterFeed(input: { version: string; releaseDate: string; artif
   return serialize({ version: input.version, releaseDate: input.releaseDate, files: files.map(({ filename: url, sha512, size }) => ({ url, sha512, size })) })
 }
 
-const numbers = (version: string) => version.split("-")[0]!.split(".").map(Number)
-const isNewer = (offered: string, installed: string) => {
-  const [a, b] = [numbers(offered), numbers(installed)]
-  const at = a.findIndex((part, index) => part !== b[index])
-  return at >= 0 ? a[at]! > b[at]! : installed.includes("-") && !offered.includes("-")
-}
+/** The last release of the client the native one takes the place of. Nothing that is not newer reaches whoever has it. */
+export const RELEASED_VERSION = "0.3.10"
+/** As the updater orders versions: a word after a hyphen comes before the plain one, and its numbers count as numbers. */
+const isNewer = (offered: string, installed: string) => Bun.semver.order(offered, installed) === 1
 
 /**
  * Why a client that reads feeds with `electron-updater` could not update itself with this one. `installed` is the version such a
@@ -63,6 +64,7 @@ export function feedBridgeProblems(input: { feed: string; platform: ArtifactPlat
   const { version, files, releaseDate } = parse(input.feed)
   const problems: string[] = []
   if (!/^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/.test(version)) problems.push(`the feed version is "${version}"`)
+  else if (input.installed && !isNewer(version, input.installed)) problems.push(`${version} is not newer than the installed ${input.installed}`)
   if (!Number.isFinite(Date.parse(releaseDate))) problems.push("the feed has no release date")
   // Squirrel.Mac installs from the archive only, and picks the one of its architecture by name.
   const installs = files.filter(({ url }) => (input.platform === "darwin" ? /arm64.*\.zip$/ : /\.exe$/).test(url))
@@ -72,7 +74,6 @@ export function feedBridgeProblems(input: { feed: string; platform: ArtifactPlat
     if (!known) problems.push(`${file.url} is no artifact of this release`)
     else if (known.sha512 !== file.sha512 || known.size !== file.size) problems.push(`${file.url} is not the file the feed describes`)
   }
-  if (input.installed && !isNewer(version, input.installed)) problems.push(`${version} is not newer than the installed ${input.installed}`)
   return problems
 }
 
@@ -90,8 +91,16 @@ export interface ReleaseInput {
   privateKey: string
 }
 
-/** Writes feeds, SBOM, manifest and signature into `out`, or throws the reasons why this is no release. */
-export function writeRelease(input: ReleaseInput) {
+/** The trust the clients out there take. No candidate is signed with a key of it. */
+export const publishedTrust = () => JSON.parse(readFileSync(join(import.meta.dirname, "../../docs/contracts/desktop-release-manifest.trust.json"), "utf8")) as ReleaseTrustDoc
+
+/**
+ * Writes feeds, SBOM, manifest and signature into `out`, or throws the reasons why this is no release. What is signed with a key of
+ * `published` reaches users, so Apple has to know the application. Any other key makes a candidate, and its manifest says that nobody
+ * signed the application.
+ */
+export function writeRelease(input: ReleaseInput, published = publishedTrust()) {
+  const keyId = keyIdOfSpkiDerB64(publicKeySpkiDerB64FromPem(input.privateKey))
   mkdirSync(input.out, { recursive: true })
   const write = (file: string, text: string | Buffer) => {
     writeFileSync(join(input.out, file), text)
@@ -101,7 +110,7 @@ export function writeRelease(input: ReleaseInput) {
   const feeds = platforms.map((platform) => {
     const artifacts = input.artifacts.filter((entry) => entry.platform === platform)
     const feed = updaterFeed({ version: input.version, releaseDate: input.publishedAt, artifacts })
-    const problems = feedBridgeProblems({ feed, platform, artifacts })
+    const problems = feedBridgeProblems({ feed, platform, artifacts, installed: RELEASED_VERSION })
     if (problems.length > 0) throw new Error(problems.join("\n"))
     return { ...write(feedName(input.channel, platform), feed), doc: parseUpdaterFeed(feed) }
   })
@@ -117,8 +126,11 @@ export function writeRelease(input: ReleaseInput) {
     macSigning: input.macSigning,
     windowsFacts: input.windowsFacts ?? null,
     sbom: { ...write(SBOM_FILE, input.sbom), format: "CycloneDX-1.6", componentCount: components.length },
-    keyId: keyIdOfSpkiDerB64(publicKeySpkiDerB64FromPem(input.privateKey)),
-    policy: { appleTeamId: APPLE_TEAM_ID, windowsPublisherAllowlist: WINDOWS_PUBLISHER_ALLOWLIST, allowUnsignedWindowsManualDownload: false },
+    keyId,
+    policy: {
+      appleTeamId: APPLE_TEAM_ID, windowsPublisherAllowlist: WINDOWS_PUBLISHER_ALLOWLIST, allowUnsignedWindowsManualDownload: false,
+      unsignedMacCandidate: !published.keys.some((key) => key.keyId === keyId),
+    },
   })
   if (!built.ok) throw new Error(built.errors.join("\n"))
   const bytes = serializeManifest(built.manifest)
@@ -146,7 +158,7 @@ export function releaseProblems(out: string, trust: unknown, now = new Date()): 
   })
   for (const feed of updater.feeds) {
     const platform = feed.filename.endsWith("-mac.yml") ? "darwin" : "win32"
-    problems.push(...feedBridgeProblems({ feed: read(feed.filename).toString("utf8"), platform, artifacts }))
+    problems.push(...feedBridgeProblems({ feed: read(feed.filename).toString("utf8"), platform, artifacts, installed: RELEASED_VERSION }))
   }
   return problems
 }

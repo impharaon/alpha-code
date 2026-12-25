@@ -1,6 +1,6 @@
 import { sha256Hex } from "@codepuppy/kernel"
-import { EXTENSIONS_CONSENT_VERSION } from "./codepuppy-ext-trust"
-import { projectTrustIdentity, type ProjectTrustIdentity } from "./project-trust-truth"
+import { EXTENSIONS_CONSENT_VERSION } from "../../../ext/host/main/codepuppy-ext-trust"
+import { projectTrustIdentity, type ProjectTrustIdentity } from "../../../ext/host/main/project-trust-truth"
 import { PackagesStoreError } from "./packages-store"
 import { packagesStore } from "./packages-store/service"
 

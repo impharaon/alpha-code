@@ -4,24 +4,30 @@
 import { dlopen, FFIType, ptr, suffix } from "bun:ffi"
 import { execFileSync } from "node:child_process"
 import { createHash } from "node:crypto"
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, statSync } from "node:fs"
-import { cpus, homedir, loadavg, release, tmpdir, totalmem } from "node:os"
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync } from "node:fs"
+import { cpus, loadavg, release, tmpdir, totalmem } from "node:os"
 import { dirname, join, resolve } from "node:path"
-import { bundleFiles, machineFolders, runtimeManifest } from "./build-candidate"
-import { APP_BUNDLE, RUNTIME_MANIFEST, SBOM_FILE, bundleDigest, engineDirectory, type Channel } from "./candidate"
+import { homeVariables } from "../test-isolation/home"
+import { bundleFiles, machineFolders, ownFolders, runtimeManifest } from "./build-candidate"
+import { manifestProblems, type BuildId, type SdkMode } from "./builds"
+import { BILL_NAME, RUNTIME_MANIFEST, SBOM_FILE, appBundle, bundleDigest, engineDirectory, forbiddenContents, identityProblems, missingContents, processorProblems, tellingProblems, versionProblems, type Channel } from "./candidate"
 import { repository } from "./engine-runtime"
-import { MANIFEST_FILE, TRUST_FILE, releaseProblems } from "./release"
-import { checkSbom, type RuntimeManifest } from "./sbom"
+import { changedInputs, inputsAt } from "./inputs"
+import { MANIFEST_FILE, TRUST_FILE, publishedTrust, releaseProblems } from "./release"
+import { billedLocks, checkSbom, type RuntimeManifest } from "./sbom"
 
 const run = (command: string, args: string[], cwd = "/") => execFileSync(command, args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 1 << 28 })
 
-const PUBLISHED_TRUST = join(repository, "docs/contracts/desktop-release-manifest.trust.json")
-/** What the product is made of. The test programs lie beside it and may be newer. */
+/** What the product is made of. The test programs lie beside it and may be newer, which the record of a run says (`changedInputs`). */
 const PRODUCT = ["codepuppy-desktop", ":(exclude)codepuppy-desktop/tests", "packages"]
 
 export interface Candidate {
+  platform: string
   channel: Channel
   version: string
+  /** The build that was asked for, and how it asks models. */
+  buildId: BuildId
+  sdkMode: SdkMode
   sourceCommit: string
   modified: string[]
   node: string
@@ -47,28 +53,57 @@ export function openCandidate(path: string) {
   }
   // Nothing below may be believed before this: what the manifest says counts because it is signed.
   refuse(releaseProblems(published, read(join(published, TRUST_FILE))))
-  const byPublishedTrust = releaseProblems(published, read(PUBLISHED_TRUST))
+  const byPublishedTrust = releaseProblems(published, publishedTrust())
   refuse(byPublishedTrust.length > 0 ? [] : ["a test key is trusted like the published one"])
 
   const manifest = read(join(published, MANIFEST_FILE))
-  const candidate = read(join(dirname(bundle), "candidate.json")) as Candidate
+  /** The small documents of the release, as they were when it was opened. */
+  const documents = Object.fromEntries([MANIFEST_FILE, `${MANIFEST_FILE}.sig`, TRUST_FILE, ...manifest.updater.feeds.map((feed: { filename: string }) => feed.filename)]
+    .map((name: string) => [name, readFileSync(join(published, name))])) as Record<string, Buffer>
+  const noted = readFileSync(join(dirname(bundle), "candidate.json"), "utf8")
+  const candidate = JSON.parse(noted) as Candidate
   const files = bundleFiles(bundle)
+  const folders = machineFolders(dirname(bundle))
+  // First whether it is all there and nothing else: what is read below may be missing.
+  refuse([
+    ...missingContents(new Set(files.map((file) => file.path)), manifest.channel),
+    ...forbiddenContents(files, folders),
+    ...processorProblems(files),
+    ...tellingProblems("candidate.json", noted, folders),
+    ...tellingProblems(MANIFEST_FILE, documents[MANIFEST_FILE]!.toString("utf8"), folders),
+    ...(candidate.platform === "macOS-arm64" ? [] : [`candidate.json speaks of a package for ${candidate.platform}`]),
+  ])
   const runtime = read(join(engineDirectory(bundle), RUNTIME_MANIFEST)) as RuntimeManifest
   const sbom = readFileSync(join(bundle, "Contents/Resources", SBOM_FILE), "utf8")
-  const { name, version } = JSON.parse(readFileSync(join(published, SBOM_FILE), "utf8")).metadata.component
-  const cargoLock = run("git", ["show", `${runtime.sourceCommit}:codepuppy-desktop/Cargo.lock`], repository)
+  // Before anything is read by it: an engine that does not say which build it is belongs to no candidate.
+  refuse(manifestProblems(runtime))
+  const { version }: { version: string } = manifest
+  const said = {
+    plist: readFileSync(join(bundle, "Contents/Info.plist"), "utf8"),
+    runtimeManifest: runtime.version,
+    bill: JSON.parse(readFileSync(join(published, SBOM_FILE), "utf8")).metadata.component.version as string,
+    candidate: candidate.version,
+  }
+  const locks = billedLocks(runtime, (path) => run("git", ["show", `${runtime.sourceCommit}:${path}`], repository))
+  const { cargoLock } = locks
   const archive = manifest.artifacts.find((file: { kind: string; platform: string; arch: string }) => file.kind === "updater-archive" && file.platform === "darwin" && file.arch === "arm64")
   refuse([
     ...(archive ? [] : ["the release has no archive for macOS arm64"]),
     ...(readFileSync(join(published, SBOM_FILE), "utf8") === sbom ? [] : ["the release and the application carry different bills"]),
-    ...checkSbom(readFileSync(join(published, SBOM_FILE), "utf8"), { name, version, channel: manifest.channel, timestamp: manifest.publishedAt, cargoLock, runtime }),
+    ...checkSbom(readFileSync(join(published, SBOM_FILE), "utf8"), { name: BILL_NAME, version, channel: manifest.channel, timestamp: manifest.publishedAt, ...locks, runtime }),
     ...(Bun.deepEquals(runtime, runtimeManifest(engineDirectory(bundle), runtime)) ? [] : ["the runtime manifest does not name the files that are there"]),
     ...(bundleDigest(files) === candidate.bundleSha256 ? [] : ["the bundle is not the one that was built"]),
-    ...(candidate.version === manifest.version && candidate.channel === manifest.channel && candidate.sourceCommit === runtime.sourceCommit
-      ? [] : ["candidate.json speaks of another version, channel or commit than the release"]),
+    ...identityProblems(manifest.channel, bundle, said.plist),
+    ...versionProblems(version, said),
+    ...(candidate.buildId === runtime.buildId && candidate.sdkMode === runtime.sdkMode
+      ? [] : [`${candidate.buildId} (${candidate.sdkMode}) was asked for, and the engine is that of ${runtime.buildId} (${runtime.sdkMode})`]),
+    ...(candidate.node === runtime.node && candidate.engine === runtime.engine
+      ? [] : [`candidate.json speaks of Node ${candidate.node} and OpenCode ${candidate.engine}, and the engine is of Node ${runtime.node} and OpenCode ${runtime.engine}`]),
+    ...(candidate.channel === manifest.channel && candidate.sourceCommit === runtime.sourceCommit
+      ? [] : ["candidate.json speaks of another channel or commit than the release"]),
   ])
   return {
-    bundle, candidate, files, runtime, manifest, published,
+    bundle, candidate, files, runtime, manifest, documents,
     archive: join(published, archive.filename),
     cargoLock,
     cargoLockSha256: createHash("sha256").update(cargoLock).digest("hex"),
@@ -77,22 +112,26 @@ export function openCandidate(path: string) {
   }
 }
 
+export type Opened = ReturnType<typeof openCandidate>
+
 /**
  * Why a test program built from this tree would not run the code the candidate was built from. The desktop side of a run is the
  * candidate's library linked into that program, so another source would prove nothing about the candidate.
  */
 export function sourceProblems(candidate: Candidate) {
-  const git = (...args: string[]) => run("git", args, repository).split("\n").filter(Boolean)
-  const changed = [...git("diff", "--name-only", candidate.sourceCommit, "--", ...PRODUCT), ...git("ls-files", "--others", "--exclude-standard", "--", ...PRODUCT)]
   return [
-    ...candidate.modified.map((file) => `the candidate was built with an uncommitted ${file}`),
-    ...changed.map((file) => `${file} is not what the candidate was built from`),
+    ...candidate.modified.map((file) => `the candidate was built with changes in no commit: ${file}`),
+    ...changedInputs(repository, candidate.sourceCommit, PRODUCT).map((file) => `${file} is not what the candidate was built from`),
   ]
 }
 
+/** What the record of a run names beside the package: the content of all it was made from, and what of it was another when it ran. */
+export const madeFrom = ({ sourceCommit }: Pick<Candidate, "sourceCommit">) =>
+  ({ productTrees: inputsAt(repository, sourceCommit), changedInputs: changedInputs(repository, sourceCommit) })
+
 /** The folders of whoever built this, as the file system names them. */
 export const developerFolders = () =>
-  [...new Set([repository, homedir(), ...machineFolders()].map((folder) => (existsSync(folder) ? realpathSync(folder) : folder)))]
+  [...new Set(ownFolders().map((folder) => (existsSync(folder) ? realpathSync(folder) : folder)))]
 
 /** An empty folder outside of every developer's folder. */
 export function detachedFolder(name: string) {
@@ -102,17 +141,27 @@ export function detachedFolder(name: string) {
 }
 
 /**
- * Takes the application of the candidate at `path` out of its archive into `folder`. The candidate is opened again right before,
- * because an archive is only as good as its last check. It is refused when it holds another application than the bundle.
+ * Takes the application of the `opened` candidate out of its archive into `folder`. The candidate is opened again right before,
+ * because an archive is only as good as its last check, and has to be the one it was: what a run says is said of one package. The
+ * archive is refused when it holds another application than the bundle or anything beside it.
  */
-export function unpack(path: string, folder: string) {
-  const { archive, files } = openCandidate(path)
+export function unpack(opened: Opened, folder: string) {
+  const { archive, files, candidate, documents } = openCandidate(opened.bundle)
+  if (!Bun.deepEquals([candidate, documents], [opened.candidate, opened.documents])) throw new Error("another candidate was put in the place of the one that was opened")
+  const name = appBundle(candidate.channel)
   mkdirSync(folder, { recursive: true })
-  run("ditto", ["-x", "-k", archive, folder])
-  const app = join(folder, APP_BUNDLE)
-  if (!Bun.deepEquals(bundleFiles(app), files)) throw new Error("the archive holds another application than the bundle")
-  run("codesign", ["--verify", "--deep", "--strict", app])
-  return app
+  const aside = mkdtempSync(join(folder, ".unpacking-"))
+  try {
+    run("ditto", ["-x", "-k", archive, aside])
+    const others = readdirSync(aside).filter((entry) => entry !== name)
+    if (others.length > 0) throw new Error(`the archive holds ${others.join(", ")} beside the application`)
+    if (!Bun.deepEquals(bundleFiles(join(aside, name)), files)) throw new Error("the archive holds another application than the bundle")
+    run("codesign", ["--verify", "--deep", "--strict", join(aside, name)])
+    renameSync(join(aside, name), join(folder, name))
+  } finally {
+    rmSync(aside, { recursive: true, force: true })
+  }
+  return join(folder, name)
 }
 
 /** Copies a test program to `path`, so it runs from there. */
@@ -128,7 +177,7 @@ export function detachedEnvironment(folder: string) {
     mkdirSync(join(folder, name), { recursive: true })
     return join(folder, name)
   }
-  return { HOME: at("home"), PATH: "/usr/bin:/bin:/usr/sbin:/sbin", TMPDIR: at("tmp") }
+  return { ...homeVariables(at("home")), PATH: "/usr/bin:/bin:/usr/sbin:/sbin", TMPDIR: at("tmp") }
 }
 
 /** The computer of a run. Its name and its user are nobody's business. */

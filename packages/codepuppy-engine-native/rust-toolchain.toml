@@ -1,0 +1,5 @@
+# The toolchain of packages/ai-rs, whose crate this one is built from.
+[toolchain]
+channel = "1.99.1"
+profile = "minimal"
+components = ["rustfmt", "clippy"]

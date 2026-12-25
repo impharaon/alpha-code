@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, 
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { projectIpcHandler, withProjectIpcEntryIdentity } from "./ext-project-entry"
-import { PROJECT_HIDDEN_DIR } from "../shared/project-hidden-dir"
+import { PROJECT_HIDDEN_DIR } from "../../../ext/host/shared/project-hidden-dir"
 
 describe("main project IPC identity boundary", () => {
   test("real home、home alias、unknown、retired `.codepuppy` link 均在 adoption/read/write body 前拒绝", async () => {

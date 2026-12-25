@@ -1,6 +1,6 @@
-import { layoutPaths } from "./user-data-layout"
-import { configFenceLocations, processFenceWriteRules } from "./process-fence-profile"
-import { writeLayerFile } from "./layer-file"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
+import { configFenceLocations, processFenceWriteRules } from "../../../ext/host/main/process-fence-profile"
+import { writeLayerFile } from "../../../ext/host/main/layer-file"
 // `#1391` —— 自定义节点真源(读端)的判据。
 //   ① I2:真源路径不在可写集任何**固定行**之下 —— 对着生产渲染器渲染的 profile(受保护集 CF 按空渲染:本文件只判别的行),枚举 `(allow file-write*` 块里每条规则的 W-id
 //      (13 个固定 id 手写登记 —— 基线 18 条去掉 W10/W19(D15)与 W2/W6(SPEC-engine-config-fence D2);W1 是运行时成员,由 `#1390` 规则 5b 兜,本条不含),默认 base 与 dev 覆盖 base、XDG_STATE_HOME
@@ -15,10 +15,10 @@ import * as fs from "node:fs"
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { isAbsolute, join, relative } from "node:path"
-import { environmentMutableRoot } from "./codepuppy-environment"
-import { customProviderTruthPath, readCustomProviderTruth, type CustomProviderRecord } from "./custom-provider-truth"
+import { environmentMutableRoot } from "../../../ext/host/main/codepuppy-environment"
+import { customProviderTruthPath, readCustomProviderTruth, type CustomProviderRecord } from "../../../ext/host/main/custom-provider-truth"
 import { writeCustomProviderTruth } from "./custom-provider-truth-write"
-import { WRITABLE_ROOT_IDS, renderProcessFenceProfile, type ProcessFenceProfileInput } from "./process-fence-profile"
+import { WRITABLE_ROOT_IDS, renderProcessFenceProfile, type ProcessFenceProfileInput } from "../../../ext/host/main/process-fence-profile"
 
 const HOME = "/Users/alpha"
 /** 默认 base:codepuppy-environment.ts defaultCodePuppyBaseRoot(<appData>/codepuppy-state)。 */

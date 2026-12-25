@@ -1,9 +1,9 @@
-import { writeLayerFile } from "./layer-file"
-import { readRuntimeSnapshot, runtimeSnapshotPath, skillProjectionLeaf } from "../shared/extension-runtime-snapshot-read"
+import { writeLayerFile } from "../../../ext/host/main/layer-file"
+import { readRuntimeSnapshot, runtimeSnapshotPath, skillProjectionLeaf } from "../../../ext/host/shared/extension-runtime-snapshot-read"
 import { pluginText } from "@codepuppy/kernel"
-import { layoutPaths } from "./user-data-layout"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
 import { normalizeEngineConfigDocument } from "@opencode/core/config/codepuppy-document-check"
-import { readCredentialTable, credentialLayout } from "./codepuppy-secret-files"
+import { readCredentialTable, credentialLayout } from "../../../ext/host/main/codepuppy-secret-files"
 // REQ-157 `#1305` —— ui-mac 交给引擎的**整份** config 的一道咽喉(父票 `#1284` AC1 的收口)。
 //
 // 前三张票在 ui-mac 侧留下的是两道**按键**的判据(`#1296` 只看 cfg.instructions,`#1299` 只看 cfg.agent.*):各自只看
@@ -71,15 +71,15 @@ import {
   uiMacAgentFragmentId,
   uiMacAgentFragmentIds,
 } from "../../../ext/src/context-injection"
-import { CODEPUPPY_AGENT_TEXT } from "./codepuppy-agents"
-import { CODEPUPPY_BEHAVIOR_MD, RICH_BLOCK_PROMPT_SUMMARY } from "./codepuppy-behavior"
+import { CODEPUPPY_AGENT_TEXT } from "../../../ext/host/main/codepuppy-agents"
+import { CODEPUPPY_BEHAVIOR_MD, RICH_BLOCK_PROMPT_SUMMARY } from "../../../ext/host/main/codepuppy-behavior"
 import { renderRichBlockPromptSummary } from "../shared/rich-block-manifest"
-import { UPSTREAM_ONLY_PLUGINS, injectCodePuppyConfig } from "./codepuppy-config-injection"
+import { UPSTREAM_ONLY_PLUGINS, injectCodePuppyConfig } from "../../../ext/host/main/codepuppy-config-injection"
 import { writeEngineConfigForFork } from "./engine-explicit-config"
-import { secretFilePath } from "./codepuppy-secret-files"
-import { CLOUD_WEB_SEARCH_TOOL_ID, LOCAL_WEB_SEARCH_TOOL_ID } from "./cloud-web-search"
-import { NEUTRALIZED_MCP_SERVER } from "./mcp-default-deny"
-import type { CloudAccessStateV1 } from "../shared/cloud-native-bridge"
+import { secretFilePath } from "../../../ext/host/main/codepuppy-secret-files"
+import { CLOUD_WEB_SEARCH_TOOL_ID, LOCAL_WEB_SEARCH_TOOL_ID } from "../../../ext/host/main/cloud-web-search"
+import { NEUTRALIZED_MCP_SERVER } from "../../../ext/host/main/mcp-default-deny"
+import type { CloudAccessStateV1 } from "../../../ext/host/shared/cloud-native-bridge"
 import { publishMainBootstrap, unpublishTestBootstrap } from "../../test-component/codepuppy-bootstrap-fixture"
 import { writeComputerUseRuntimeSnapshot } from "./fixtures/cua-mcp/runtime"
 import { tryCodePuppyBootstrap, codepuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"

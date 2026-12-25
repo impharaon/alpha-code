@@ -1,8 +1,8 @@
-import { layoutPaths } from "./user-data-layout"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
 // User-level remembered sites. Reading and validation have no filesystem writes; only main imports the writer.
 import { resolve } from "node:path"
-import type { AppEnvironment } from "./codepuppy-environment"
-import { hasEgressKeys, parseSiteKey, type RememberedSite } from "../shared/network-egress-wire"
+import type { AppEnvironment } from "../../../ext/host/main/codepuppy-environment"
+import { hasEgressKeys, parseSiteKey, type RememberedSite } from "../../../ext/host/shared/network-egress-wire"
 import { isEgressHostShape } from "./network-egress-registry"
 
 export const EGRESS_GRANTS_DIRNAME = "egress-grants"

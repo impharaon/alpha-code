@@ -24,13 +24,15 @@ import { existsSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSyn
 import { createRequire } from "node:module"
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
-import { bundleFiles } from "./build-candidate"
-import { APP_BUNDLE, BUNDLE_IDS, EXECUTABLE, engineDirectory, executable } from "./candidate"
+import { receiptOf } from "../native-architecture/records"
+import { homeVariables } from "../test-isolation/home"
+import { filesBelow } from "./build-candidate"
+import { APP_IDS, DATA_ROOTS, DESKTOP_CRATE, appBundle, engineDirectory, executable } from "./candidate"
 import { detachedFolder, developerFolders, machineFacts, place } from "./detached"
 import { buildEngineRuntime, repository } from "./engine-runtime"
 import { expect, problems, watch } from "./verify-candidate"
 
-const EVIDENCE = join(repository, "docs/verification/2026-12-23-t09-clean-root-coexistence/t09-evidence.json")
+const EVIDENCE = join(repository, receiptOf("t09-evidence.json"))
 const NATIVE_TEST = "candidate_packaging_and_backup"
 const NATIVE_CASE = "an_older_client_and_the_native_desktop_share_no_state_and_run_each_task_once"
 const TRACE = "T09-TRACE "
@@ -38,7 +40,7 @@ const TRACE = "T09-TRACE "
 const SANDBOX_MARK = ".codepuppy-coexistence-sandbox"
 /** The Electron copy of a run has an identity of its own: macOS keeps preferences by it, whatever the home is. */
 const COPY_ID = "com.tide.codepuppy.coexistence-check"
-const OLDER_ID = BUNDLE_IDS.dev.replace(".native", "")
+const OLDER_ID = APP_IDS.dev
 /** What each client leaves in its data and the other must not have: the names it saves, its prompt, its account and its store. */
 const OLDER_MARK = "electron-side-"
 const OLDER_PROMPT = "旧端的晨报"
@@ -208,7 +210,7 @@ function stagedClient(packages: string) {
 /** The compiled desktop and the test program over the same library. */
 async function nativePrograms() {
   const gate = Bun.which("gate") ? ["gate", "slot", "--"] : []
-  const command = ["cargo", "test", "--no-run", "--locked", "--offline", "--manifest-path", join(repository, "codepuppy-desktop/Cargo.toml"), "-p", EXECUTABLE, "--test", NATIVE_TEST]
+  const command = ["cargo", "test", "--no-run", "--locked", "--offline", "--manifest-path", join(repository, "codepuppy-desktop/Cargo.toml"), "-p", DESKTOP_CRATE, "--test", NATIVE_TEST]
   const child = Bun.spawn([...gate, ...command, "--message-format=json"], { cwd: repository, stdout: "pipe", stderr: "ignore" })
   const [printed, code] = await Promise.all([new Response(child.stdout).text(), child.exited])
   if (code !== 0) throw new Error(`cargo did not build the desktop:\n${command.join(" ")}`)
@@ -218,7 +220,7 @@ async function nativePrograms() {
     if (!made) throw new Error(`cargo built no ${name}`)
     return made.executable as string
   }
-  return { desktop: program(EXECUTABLE), worker: program(NATIVE_TEST) }
+  return { desktop: program(DESKTOP_CRATE), worker: program(NATIVE_TEST) }
 }
 
 /** What of the owner's a run could touch by mistake: the state of the installed client, and new names of ours in their library. */
@@ -263,10 +265,10 @@ function lookout(folder: string) {
 }
 
 /** One digest of every file below `root`. */
-const digestOf = (root: string) => sha256(bundleFiles(root).map((file) => `${file.path}\0${sha256(file.bytes)}`).sort().join("\n"))
+const digestOf = (root: string) => sha256(filesBelow(root).map((file) => `${file.path}\0${sha256(file.bytes)}`).sort().join("\n"))
 
 /** The files below `root` that hold one of `marks`. */
-const holding = (root: string, marks: readonly string[]) => bundleFiles(root).filter((file) => marks.some((mark) => file.bytes.includes(mark))).map((file) => file.path)
+const holding = (root: string, marks: readonly string[]) => filesBelow(root).filter((file) => marks.some((mark) => file.bytes.includes(mark))).map((file) => file.path)
 
 function ledgerOf<T>(root: string, query: string) {
   const ledger = new Database(join(root, "state/packages.db"))
@@ -291,7 +293,7 @@ async function main() {
   const [home, olderFolder, nativeFolder] = [at("home"), at("older"), at("native")]
   writeFileSync(join(home, SANDBOX_MARK), "")
   const support = at("home", "Library/Application Support")
-  const nativeRoot = join(support, BUNDLE_IDS.dev)
+  const nativeRoot = join(support, DATA_ROOTS.dev)
   const [log, due, stop, output] = ["changes.log", "due", "stop", "output.log"].map((name) => join(folder, name)) as [string, string, string, string]
   const copy = join(olderFolder, "Electron.app")
   const started: number[] = []
@@ -299,10 +301,10 @@ async function main() {
   const changes = () => lines<OlderChange>().filter((line) => line.change)
 
   try {
-    const app = join(nativeFolder, "Applications", APP_BUNDLE)
+    const app = join(nativeFolder, "Applications", appBundle("dev"))
     const [olderBuild, programs] = [await olderClientBuild(), await nativePrograms()]
     // After the older client, whose build uses the same folders.
-    const engine = await buildEngineRuntime({ out: engineDirectory(app), node: Bun.which("node")!, buildId: "coexistence" })
+    const engine = await buildEngineRuntime({ out: engineDirectory(app), buildId: "native267", marker: "coexistence" })
     const desktop = place(programs.desktop, executable(app))
     const worker = place(programs.worker, join(nativeFolder, "runner", NATIVE_TEST))
     const built = performance.now()
@@ -315,8 +317,7 @@ async function main() {
     const client = stagedClient(join(olderFolder, "packages"))
     writeFileSync(join(olderFolder, "hidden.cjs"), hiddenClient({ folder, log, due, stop, project: at("home", "project"), prompt: OLDER_PROMPT, mark: OLDER_MARK }))
 
-    // Without CFFIXED_USER_HOME macOS answers with the library of whoever is logged in, whatever HOME says.
-    const common = { HOME: home, CFFIXED_USER_HOME: home, PATH: "/usr/bin:/bin:/usr/sbin:/sbin", USER: "coexistence", LOGNAME: "coexistence", LANG: "zh_CN.UTF-8" }
+    const common = { ...homeVariables(home), PATH: "/usr/bin:/bin:/usr/sbin:/sbin", USER: "coexistence", LOGNAME: "coexistence", LANG: "zh_CN.UTF-8" }
     const nowhere = "http://127.0.0.1:1"
     const xdg = Object.fromEntries(["DATA", "CONFIG", "CACHE", "STATE"].map((name) => [`XDG_${name}_HOME`, at("older", "xdg", name.toLowerCase())]))
     const services = Object.fromEntries(["WEB", "PLATFORM", "ACCOUNT", "CLOUD", "MCP"].map((name) => [`CODEPUPPY_${name}_URL`, nowhere]))
@@ -434,7 +435,7 @@ async function main() {
     expect(nativeMade.every((one) => one.runs === 1), "the native task ran more than once")
     const adopted = holding(nativeRoot, [OLDER_MARK, OLDER_PROMPT])
     const leaked = holding(olderRoot, NATIVE_MARKS)
-    const stores = bundleFiles(nativeRoot).map((file) => file.path).filter((path) => path.endsWith("default.dat"))
+    const stores = filesBelow(nativeRoot).map((file) => file.path).filter((path) => path.endsWith("default.dat"))
     expect(adopted.length === 0 && stores.length === 0, `the native data root holds the older client's ${[...adopted, ...stores].join(", ")}`)
     expect(leaked.length === 0, `the older client's data root holds the native desktop's ${leaked.join(", ")}`)
 

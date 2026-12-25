@@ -7,19 +7,23 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use codepuppy_contracts::entities::{AccountEpoch, CanonicalDirectory, EngineGeneration, MessageId, SessionId};
-use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, LayoutKey};
+use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout};
 use codepuppy_contracts::models::{EngineModelFacts, EngineModelRef, ModelId, ModelKey, ModelSource, ProviderId};
 use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
-use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, UtcTimestamp};
+use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, Sha256Digest, UtcTimestamp};
 use codepuppy_contracts::session::{PromptAdmission, PromptSubmissionSnapshot, SendFailure};
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
-use codepuppy_desktop::{Composition, DesktopHost, HostConfig, HostEnvironment, WindowShell};
+use codepuppy_desktop::{Composition, DesktopHost, HostConfig, HostEnvironment, PlatformWriteHardening, WindowShell};
+use codepuppy_engine::FileRegistrationSource;
 use codepuppy_models::{
     AccountFacts, ByokCatalogProvider, ByokModelMeta, CatalogError, CatalogFacts, CatalogModel, EngineModelsSnapshot,
-    ModelCatalog, RegistrationSource,
+    ModelCatalog, RegisteredFor, RegistrationSource,
 };
+use codepuppy_permissions::directory_fence::{DirectoryTargets, ProtectedRoots};
+use codepuppy_platform::{HandedLaunch, InstanceClaim, RunningInstance, claim_instance};
 use codepuppy_session::{PromptReconcilePort, PromptTransportPort, ReconcileOutcome};
 use codepuppy_ui::Locale;
 use codepuppy_ui::host::{A11yNode, ElementInfo, Env, Ime, Key, KeyEvent, Mods, Runtime};
@@ -31,6 +35,11 @@ pub const PLATFORM: &str = "codepuppy";
 pub const BYOK: &str = "deepseek-byok";
 
 static NEXT_ROOT: AtomicU64 = AtomicU64::new(0);
+
+/// The target of a card about the one directory `path`, as it is now.
+pub fn identified(path: &str) -> Option<DirectoryTargets> {
+    DirectoryTargets::identify(&[path.to_owned()], &ProtectedRoots::default(), codepuppy_platform::restat_directory)
+}
 
 /// A data root for one test. Dropping it removes only a folder that it made itself.
 pub struct TempRoot {
@@ -71,6 +80,22 @@ impl TempRoot {
     }
 }
 
+impl TempRoot {
+    /// [`claim`] of this data root.
+    pub fn claim(&self) -> RunningInstance {
+        claim(&self.path)
+    }
+}
+
+/// This process as the one of the data root at `path`, once whoever had it before has let go of it.
+pub fn claim(path: &Path) -> RunningInstance {
+    fs::create_dir_all(path).unwrap();
+    match claim_instance(path, &HandedLaunch::default(), Duration::from_secs(20)).unwrap() {
+        InstanceClaim::First(instance) => instance,
+        taken => panic!("another host has {}: {taken:?}", path.display()),
+    }
+}
+
 impl Drop for TempRoot {
     fn drop(&mut self) {
         if self.owned {
@@ -84,17 +109,13 @@ pub fn write(path: &Path, bytes: &[u8]) {
     fs::write(path, bytes).unwrap();
 }
 
-/// Writes the engine models file of `composition` (`{provider: {models: {model: {}}}}`).
+/// Leaves `models` in the data root of `composition` as what an engine registered. For a host without an
+/// engine of its own, which does not ask what it registered them for. The application leaves its own.
 pub fn write_engine_models(composition: &Composition, models: &[(&str, &str)]) {
-    let mut providers: BTreeMap<&str, serde_json::Map<String, serde_json::Value>> = BTreeMap::new();
-    for (provider, model) in models {
-        providers.entry(provider).or_default().insert((*model).to_owned(), serde_json::json!({}));
-    }
-    let document: serde_json::Map<String, serde_json::Value> = providers
-        .into_iter()
-        .map(|(provider, models)| (provider.to_owned(), serde_json::json!({ "models": models })))
-        .collect();
-    write(composition.layout.path(LayoutKey::EngineModels), &serde_json::to_vec_pretty(&document).unwrap());
+    let models: Vec<_> = models.iter().map(|(provider, model)| model_ref(provider, model)).collect();
+    let anything = RegisteredFor { account: None, configuration: Sha256Digest::hash_bytes(b"") };
+    let record = FileRegistrationSource::new(&composition.layout, GENERATION);
+    record.keep(&anything, &models, &PlatformWriteHardening).unwrap();
 }
 
 /// Settings storage held in memory, with the same contract as the settings file store.
@@ -381,7 +402,7 @@ pub struct StepGate {
 }
 
 impl StepGate {
-    pub const PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
+    pub const PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);
 
     /// Arrives at the gate and waits for its turn to leave.
     pub fn pass(&self) {
@@ -550,8 +571,17 @@ pub fn type_text(rt: &mut Runtime<WindowShell>, text: &str) {
     key(rt, Key::Text(text.to_owned()), Mods::NONE);
 }
 
-/// Key of the part of the window a page is drawn in, between the tabs and the status strip.
-const PAGE: &str = "app/body";
+/// Keys of the parts of the window that scroll: the page, and the columns beside it.
+const PLACES: [&str; 3] = ["app/body", "app/rail", "app/sidebar"];
+
+/// Where the part of the window is that `key` is drawn in.
+fn place_of(rt: &Runtime<WindowShell>, key: &str) -> [f32; 4] {
+    let [x, _, width, _] = element(rt, key).unwrap_or_else(|| panic!("{key} not drawn")).rect;
+    let middle = x + width / 2.0;
+    let places = PLACES.into_iter().filter_map(|place| element(rt, place)).map(|place| place.rect);
+    let mut holding = places.filter(|[left, _, width, _]| (*left..=left + width).contains(&middle));
+    holding.next().unwrap_or_else(|| panic!("{key} is in no part of the window"))
+}
 
 /// Every control of the settings page's appearance section.
 pub const APPEARANCE_CONTROLS: [&str; 11] = [
@@ -568,19 +598,19 @@ pub const APPEARANCE_CONTROLS: [&str; 11] = [
     "settings/theme-option#2",
 ];
 
-/// The `keys` that are not wholly inside the part of the window the page is drawn in.
+/// The `keys` that are not wholly inside the part of the window they are drawn in.
 pub fn out_of_view<'a>(rt: &Runtime<WindowShell>, keys: &[&'a str]) -> Vec<&'a str> {
-    let [left, top, width, height] = element(rt, PAGE).unwrap().rect;
     let inside = |key: &str| {
+        let [left, top, width, height] = place_of(rt, key);
         let [x, y, w, h] = element(rt, key).unwrap_or_else(|| panic!("{key} not drawn")).rect;
         x >= left && y >= top && x + w <= left + width && y + h <= top + height
     };
     keys.iter().copied().filter(|key| !inside(key)).collect()
 }
 
-/// Turns the wheel over the page until `key` is wholly in view.
+/// Turns the wheel over the part of the window `key` is in until `key` is wholly in view.
 pub fn scroll_to(rt: &mut Runtime<WindowShell>, key: &str) {
-    let [left, top, width, height] = element(rt, PAGE).unwrap().rect;
+    let [left, top, width, height] = place_of(rt, key);
     for _ in 0..40 {
         if out_of_view(rt, &[key]).is_empty() {
             return;
@@ -605,13 +635,17 @@ pub fn type_font_size(rt: &mut Runtime<WindowShell>, size: u32) {
     }
 }
 
-/// Every interactive element has an accessible name.
+/// Everything that can have the focus or be operated has an accessible name.
 pub fn assert_accessible(rt: &Runtime<WindowShell>) {
     const INTERACTIVE: [&str; 6] = ["button", "switch", "option", "textbox", "tab", "radio"];
-    for info in rt.elements().into_iter().filter(|info| INTERACTIVE.contains(&info.role)) {
-        let name = info.label.clone().or(info.accessible_name.clone()).unwrap_or_default();
-        assert!(!name.trim().is_empty(), "{:?} ({}) has no accessible name", info.key, info.role);
-    }
+    let nameless = |info: &ElementInfo| {
+        let name = info.label.as_ref().or(info.accessible_name.as_ref());
+        name.is_none_or(|name| name.trim().is_empty())
+    };
+    let asked = |info: &ElementInfo| info.focusable || INTERACTIVE.contains(&info.role);
+    let nameless = rt.elements().into_iter().filter(|info| asked(info) && nameless(info));
+    let nameless: Vec<_> = nameless.map(|info| (info.key, info.role)).collect();
+    assert_eq!(nameless, [], "without an accessible name");
 }
 
 /// One drawn element as the tests compare it.

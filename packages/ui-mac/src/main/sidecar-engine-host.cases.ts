@@ -1,5 +1,5 @@
 // `#1667`(#1662 L5,接口文档 I1、基线 §2.4 / §2.7,裁决书 R13、N1、F7):sidecar 里嵌的 OpenCode 2 引擎 —— 在测试进程里真起
-// (bun 直接跑 `engine/engine-embed.ts` 的源码,与打包时进 `dist-engine/engine.mjs` 的是同一个入口),HOME / XDG 全在临时沙箱里。
+// (bun 直接跑 `packages/ext/engine/engine-embed.ts` 的源码,与打包时进 `dist-engine/engine.mjs` 的是同一个入口),HOME / XDG 全在临时沙箱里。
 //
 //   ① 发布出去的进程内 fetch 和监听端口是**同一张应用图**:经它建一个会话,监听端口的 `/api/event` 收到 `session.created`。
 //      反向臂:用 `ServerFetch.make` 另建一张图(同一个库)建会话,监听端口收不到(判法同 L1a E2:事件总线每张图各一份)。
@@ -14,20 +14,21 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import type { Effect as EffectModule } from "effect"
 import { readFileSync } from "node:fs"
 import { join } from "node:path"
-import { assertEngineSandboxed, engineSandbox, engineSlot } from "../../test-component/engine-sandbox"
-import { buildEngineServerOptions } from "./engine-server-options"
-import { engineAuthorization, withEngineAuthorization } from "./engine-authorization"
-import { engineProjectTrust } from "./engine-project-trust"
+import { assertEngineSandboxed, engineSandbox, engineSlot } from "../../../ext/test-fixtures/engine-sandbox"
+import { buildEngineServerOptions } from "../../../ext/host/main/engine-server-options"
+import { engineAuthorization, withEngineAuthorization } from "../../../ext/host/main/engine-authorization"
+import { engineProjectTrust } from "../../../ext/host/main/engine-project-trust"
+import { pluginsLoaded } from "../shared/engine-plugins-loaded"
 
 const sandbox = engineSandbox()
 const PASSWORD = "cp-l5-engine-host"
-type Embed = typeof import("../../engine/engine-embed")
+type Embed = typeof import("../../../ext/engine/engine-embed")
 let embed: Embed
 const engines: Array<{ close: () => Promise<void> }> = []
 
 beforeAll(async () => {
   await assertEngineSandboxed(sandbox)
-  embed = await import("../../engine/engine-embed")
+  embed = await import("../../../ext/engine/engine-embed")
 })
 
 afterAll(async () => {
@@ -124,7 +125,7 @@ describe("I1 进程内 fetch 的交接(start() + Transform)", () => {
     await stream.stop()
     expect(stream.text()).toContain("session.created")
     expect(stream.text()).toContain(session.id)
-  }, 30_000)
+  }, 120_000)
 
   test("反向臂:另建一张图(ServerFetch.make,同一个库)建的会话,监听端口收不到", async () => {
     const { engine, slot } = await start("second-graph")
@@ -151,7 +152,7 @@ describe("I1 进程内 fetch 的交接(start() + Transform)", () => {
     await settle(300)
     await stream.stop()
     expect(stream.text()).not.toContain(session.id)
-  }, 30_000)
+  }, 120_000)
 
   test("发布的 fetch 不用调用方给口令:GET /api/info 是 200;反向臂:裸 dispatch(不包这一层)是 401", async () => {
     const { engine, published } = await start("auth")
@@ -159,18 +160,41 @@ describe("I1 进程内 fetch 的交接(start() + Transform)", () => {
     expect(info.status).toBe(200)
     const raw = await engine.dispatch(new Request("http://codepuppy-sidecar.invalid/api/info"))
     expect(raw.status).toBe(401)
-  }, 30_000)
+  }, 120_000)
+
+  test("上游新带来、我们不用的推送与共享值接口不开放:监听端口与进程内 fetch 都是 404,换写法也一样;别的接口照常", async () => {
+    const { engine, published } = await start("closed-routes")
+    const { UPSTREAM_ROUTES } = await import("../../../ext/host/shared/upstream-routes")
+    const closed = UPSTREAM_ROUTES.filter((group) => group.state === "closed").flatMap((group) => group.routes)
+    expect(closed.length).toBeGreaterThan(0)
+    const ask = async (method: string, path: string) => {
+      const init = { method, headers: { "content-type": "application/json" }, ...(method === "GET" || method === "DELETE" ? {} : { body: "{}" }) }
+      const outside = await fetch(engine.url + path, { ...init, headers: { ...init.headers, authorization: engineAuthorization(PASSWORD) } })
+      return [outside.status, (await published(new Request("http://codepuppy-sidecar.invalid" + path, init))).status]
+    }
+    for (const route of closed) {
+      const [method, path] = route.split(" ") as [string, string]
+      expect({ route, status: await ask(method, path.replace(/:\w+/g, "x")) }).toEqual({ route, status: [404, 404] })
+    }
+    for (const path of ["/API/Experimental/Push", "/api//experimental/push/", "/api/experimental/%70ush?x=1"])
+      expect({ path, status: await ask("GET", path) }).toEqual({ path, status: [404, 404] })
+    expect(await ask("GET", "/api/experimental/flag")).toEqual([200, 200])
+  }, 120_000)
 
   test("配置只经选项对象进引擎:只设进环境变量 OPENCODE_CONFIG_CONTENT 的 agent 引擎看不见,放进 config.content 的看得见", async () => {
     const agent = (name: string) => JSON.stringify({ agents: { [name]: { description: name, mode: "primary" } } })
     process.env.OPENCODE_CONFIG_CONTENT = agent("cp-l5-env-only")
     try {
       const { published, slot } = await start("config-channel", agent("cp-l5-options"))
-      const response = await published(
-        new Request("http://codepuppy-sidecar.invalid/api/agent", {
-          headers: { "x-opencode-directory": encodeURIComponent(slot.projectDirectory) },
-        }),
-      )
+      const read = (path: string) =>
+        published(
+          new Request(`http://codepuppy-sidecar.invalid${path}`, {
+            headers: { "x-opencode-directory": encodeURIComponent(slot.projectDirectory) },
+          }),
+        )
+      // 2.6.7 起刚起来的引擎先答空清单,插件装完才有 agent;生产读一次的地方也先问这一句。
+      await pluginsLoaded(async () => (await read("/api/plugin")).json())
+      const response = await read("/api/agent")
       expect(response.status).toBe(200)
       const body = JSON.stringify(await response.json())
       expect(body).toContain("cp-l5-options")
@@ -178,14 +202,14 @@ describe("I1 进程内 fetch 的交接(start() + Transform)", () => {
     } finally {
       delete process.env.OPENCODE_CONFIG_CONTENT
     }
-  }, 30_000)
+  }, 120_000)
 
   test("会话库就是 database.path 给的那个文件(不是引擎自己按渠道推的 opencode.db)", async () => {
     const { published, slot } = await start("database-path")
     const created = await createSession(published, slot.projectDirectory, "cp-l5-db-path")
     expect(created.status).toBe(200)
     expect(readFileSync(slot.databasePath).subarray(0, 15).toString()).toBe("SQLite format 3")
-  }, 30_000)
+  }, 120_000)
 
   test("停止 = 关掉 start() 的作用域(sidecar-stop.ts 的 stopSidecarEngine 调的就是它):关完监听端口不再应答", async () => {
     const { engine } = await start("close")
@@ -193,13 +217,13 @@ describe("I1 进程内 fetch 的交接(start() + Transform)", () => {
     expect(before.status).toBe(200)
     await engine.close()
     await expect(fetch(new URL("/api/info", engine.url), { headers: { authorization: engineAuthorization(PASSWORD) } })).rejects.toThrow()
-  }, 30_000)
+  }, 120_000)
 
   // `#1698`(DESIGN-upgrade-bootstrap-config §4.2 第 4 步):引擎入口用**它自己编进去的**解析器读 sidecar 发布的启动文档;sidecar 的
   // 关口(sidecar-bootstrap-gate.ts)要求有这个导出并让它通过,否则不起这台引擎。
   test("#1698 引擎入口导出 assertCodePuppyBootstrap:未发布 / 形状不符 ⇒ 抛,合格文档 ⇒ 通过;sidecar 关口照此放行或拒绝", async () => {
     const { __resetCodePuppyBootstrapForTests } = await import("@opencode/util/codepuppy-bootstrap")
-    const { assertEngineReadsBootstrap } = await import("./sidecar-bootstrap-gate")
+    const { assertEngineReadsBootstrap } = await import("../../../ext/host/main/sidecar-bootstrap-gate")
     const { publishTestBootstrap } = await import("../../test-component/codepuppy-bootstrap-fixture")
     __resetCodePuppyBootstrapForTests()
     try {

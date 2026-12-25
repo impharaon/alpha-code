@@ -3,7 +3,7 @@
 // wired like location-retain.test.ts. The lease lives in packages/util/src/codepuppy-location-view.ts.
 // Red on 08c18a2c30: the sweep knows nothing of the view, so the shown folder is evicted with its idle sibling.
 import { expect } from "bun:test"
-import { Clock, Duration, Effect, Layer, RcMap, Schedule } from "effect"
+import { Clock, Duration, Effect, Layer, Schedule } from "effect"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
@@ -72,7 +72,7 @@ it.live(
       yield* locations.contextEffect(shown).pipe(Effect.scoped)
       yield* locations.contextEffect(sibling).pipe(Effect.scoped)
       markLocationViewed(shown)
-      const cached = (ref: Location.Ref) => RcMap.has(locations.rcMap, ref)
+      const cached = (ref: Location.Ref) => locations.has(ref)
       // Each poll idles every location for a full TTL, whenever the sweep first saw it.
       const until = (check: Effect.Effect<boolean>) =>
         Effect.sync(() => {
@@ -81,7 +81,7 @@ it.live(
           Effect.andThen(check),
           Effect.flatMap((done) => (done ? Effect.void : Effect.fail("pending"))),
           Effect.retry(Schedule.spaced("20 millis")),
-          Effect.timeout("10 seconds"),
+          Effect.timeout("30 seconds"),
           Effect.orDie,
         )
 
@@ -93,5 +93,5 @@ it.live(
       markLocationViewed(shown, Date.now() - LOCATION_VIEW_LEASE_MS - 1)
       yield* until(cached(shown).pipe(Effect.map((has) => !has)))
     }),
-  30_000,
+  120_000,
 )

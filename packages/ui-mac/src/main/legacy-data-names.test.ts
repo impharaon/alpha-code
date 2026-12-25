@@ -1,7 +1,7 @@
 // legacy-data-names.ts 的会话库快照改写(ADR-053 engine-data-migration 在复制出的快照上执行同一份 SQL)。
 import { Database } from "bun:sqlite"
 import { expect, test } from "bun:test"
-import { buildSessionRewriteCheckSql, buildSessionRewriteSql } from "./legacy-data-names"
+import { buildSessionRewriteCheckSql, buildSessionRewriteSql } from "../../../ext/host/main/legacy-data-names"
 
 const AUTH = { bindingId: "bind-1", evidenceDigest: `sha256:${"a1".repeat(32)}` }
 const display = (source: string, origin: string, name: string, kind: string) => ({

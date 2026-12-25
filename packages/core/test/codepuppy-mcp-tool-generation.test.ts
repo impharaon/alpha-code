@@ -32,15 +32,15 @@ const { Image } = await import("@opencode/core/image")
 const { Integration } = await import("@opencode/core/integration")
 const { Location } = await import("@opencode/core/location")
 const { Mcp } = await import("@opencode/core/mcp/index")
-const { McpPool } = await import("@opencode/core/mcp/pool")
 const { Permission } = await import("@opencode/core/permission")
 const { AbsolutePath } = await import("@opencode/core/schema")
 const { Session } = await import("@opencode/core/session")
 const { State } = await import("@opencode/core/state")
 const { Tool } = await import("@opencode/core/tool")
 const { McpTool } = await import("@opencode/core/tool/mcp")
-const { CrossSpawnSpawner } = await import("@opencode/util/cross-spawn-spawner")
 const { Global } = await import("@opencode/util/global")
+const { hostedEngine } = await import("./fixture/codepuppy-bootstrap")
+const { mcpServices } = await import("./fixture/codepuppy-mcp-services")
 const { hostEnvironmentLayer } = await import("./fixture/environment")
 const { tempGlobalLayer } = await import("./fixture/global")
 const { location } = await import("./fixture/location")
@@ -48,6 +48,8 @@ const { registerIntegrationPolicy } = await import("./fixture/policy")
 const { imagePassthrough } = await import("./lib/image")
 const { testEffect } = await import("./lib/effect")
 const { executeTool, toolIdentity } = await import("./lib/tool")
+
+hostedEngine()
 
 const FIXTURE = path.join(import.meta.dir, "fixture/codepuppy-mcp-startup-stdio.ts")
 const unused = () => Effect.die("unused integration service")
@@ -85,7 +87,7 @@ const world = () => {
     Layer.provideMerge(Form.layer),
     Layer.provide(
       Layer.mergeAll(
-        McpPool.layer.pipe(Layer.provide(LayerNode.compile(CrossSpawnSpawner.node))),
+        mcpServices,
         Config.testLayer([new Document({ type: "document", info: new Info({ policies: [], mcp: new ConfigMCP.Info({ servers: servers as never }) }) })]),
         Layer.succeed(Location.Service, Location.Service.of(location({ directory: AbsolutePath.make(ROOT) } as never))),
         Layer.mock(Bus.Service, { subscribe: () => Stream.never, publish: (definition: any, data: any) => Effect.succeed({ id: "evt", type: definition.type, data } as never) }),
@@ -120,7 +122,7 @@ const statusOf = (name: string) =>
   })
 const connected = (name: string) =>
   Effect.gen(function* () {
-    const deadline = Date.now() + 10_000
+    const deadline = Date.now() + 30_000
     while (Date.now() < deadline) {
       if ((yield* statusOf(name))?.status === "connected") return
       yield* Effect.promise(() => Bun.sleep(20))

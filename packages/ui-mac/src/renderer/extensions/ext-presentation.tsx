@@ -9,7 +9,7 @@ import type { InstallReceiptType } from "../../preload/types"
 import { t } from "../i18n"
 import { packageCopy } from "./package-copy"
 import { isNetFailureLayer, parseFailureCode, PLUGIN_MCP_SERVICE_UNAVAILABLE } from "@opencode/schema/codepuppy-net-failure"
-import type { ConnectorAttemptV1 } from "../../shared/extension-status-projection"
+import type { ConnectorAttemptV1 } from "../../../../ext/host/shared/extension-status-projection"
 import { netFailureCopy } from "../codepuppy-ui/net-failure-copy"
 
 // Presentational only — the catalog carries no icon glyph/color. Keyed by id, falling back to the

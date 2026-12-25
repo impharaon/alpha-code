@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import type { CreatedPluginDraftV1 } from "../shared/plugin-install"
+import type { CreatedPluginDraftV1 } from "../../../ext/host/shared/plugin-install"
 
 const draft: CreatedPluginDraftV1 = {
   searchId: "search_owned", name: "own-report", description: "My report format",

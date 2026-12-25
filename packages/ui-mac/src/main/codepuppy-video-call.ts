@@ -3,7 +3,7 @@ import { realpath } from "node:fs/promises"
 import { parseToolDisplaySnapshot } from "@opencode/schema/tool-identity"
 import { digest, readJson, cachePath } from "../../resources/video-mcp/cache"
 import type { EngineClient } from "./engine-client"
-import type { VideoBridgeRequest } from "../shared/video-understanding"
+import type { VideoBridgeRequest } from "../../../ext/host/shared/video-understanding"
 
 /** The main boundary reads the engine's minted running call, not authority claimed in a bridge message. */
 export async function verifyVideoCall(

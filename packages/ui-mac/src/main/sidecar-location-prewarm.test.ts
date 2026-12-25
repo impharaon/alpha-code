@@ -1,10 +1,10 @@
-import { describe, expect, test } from "bun:test"
+import { describe, expect, spyOn, test } from "bun:test"
 import {
   INITIAL_LOCATION_PREWARM_TIMEOUT_MS,
   initialLocationPrewarmRequest,
   initialModelPrewarmRequest,
   prewarmInitialLocation,
-} from "./sidecar-location-prewarm"
+} from "../../../ext/host/main/sidecar-location-prewarm"
 
 describe("sidecar initial location prewarm", () => {
   const pathOf = (input: string | URL | Request) => new URL(input instanceof Request ? input.url : String(input)).pathname
@@ -228,6 +228,8 @@ describe("sidecar initial location prewarm", () => {
     // 假红;原下界只证得了「不是写死 0」)。夹具在请求里推进时钟 ⇒ 写死 0 / 写死大常量 / 量错区间都红。
     let clock = 0
     const now = () => clock
+    // 墙钟停住:硬顶只由它自己的定时器到期。否则机器卡住 20ms,请求还没发出预算就算用完,量到的是 0。
+    const wall = spyOn(Date, "now").mockReturnValue(Date.now())
     // ① 是**我们自己的硬顶**把它掐了。旧实现把这一格折进 `{outcome:"failed", error:"…timed out"}`
     //    的自由文本 ⇒ 打包证据里「ready 是等满硬顶照发的」不可判,而那是归因要问的第一个问题。
     const timedOut = await prewarmInitialLocation(
@@ -248,7 +250,7 @@ describe("sidecar initial location prewarm", () => {
       },
       "/Users/example/Alpha",
       { password: "synthetic-password", timeoutMs: 20, now },
-    )
+    ).finally(() => wall.mockRestore())
     expect(timedOut.outcome).toBe("timed-out")
     // 折回 failed 的实现在这里红两次:outcome 变了,而且它会带上自由文本 error。
     expect("error" in timedOut).toBe(false)

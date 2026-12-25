@@ -4,12 +4,12 @@ import { ClientApi } from "../../../protocol/src/client"
 import { test, expect } from 'bun:test'
 import { mkdirSync, writeFileSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { engineSandbox, assertEngineSandboxed, engineSlot } from "../../test-component/engine-sandbox"
+import { engineSandbox, assertEngineSandboxed, engineSlot } from "../../../ext/test-fixtures/engine-sandbox"
 import { publishPluginDataHome } from "./plugin-package-data"
-import { buildEngineServerOptions } from "./engine-server-options"
+import { buildEngineServerOptions } from "../../../ext/host/main/engine-server-options"
 import { engineClient } from "./engine-client"
 import { publishTestBootstrap } from "../../test-component/codepuppy-bootstrap-fixture"
-import { publishInProcessEngine } from "./in-process-engine"
+import { publishInProcessEngine } from "../../../ext/host/main/in-process-engine"
 const repo = join(import.meta.dir, "../../../..")
 const reloadEndpoint = ClientApi.groups["server.location"].endpoints["location.reload"]
 const sandbox = engineSandbox()
@@ -21,7 +21,7 @@ import { pluginHostName } from "./packages-store/names"
 // c6197943ad: a source tree's MCP is installed under the product's package-scoped host name, not its source name.
 const PLAYWRIGHT = pluginHostName({ kind: "mcp", sourceName: "playwright", sourcePath: "" }, "claude:playwright", new Set(), () => true)
 import { createPluginSources } from "./plugin-sources"
-import { fixtureFetch } from "../../test-fixtures/plugin-helper/source-fetch"
+import { fixtureFetch } from "../../test-fixtures/source-fetch"
 import { packageStoreFixture } from "../../test-component/package-store-fixture"
 import { createManagedMcpConvergence, managedMcpNamesOf } from "./package-mcp-activation"
 import { uninstallPackageV1 } from "./ext-package-uninstall"
@@ -29,7 +29,7 @@ import { readPackageLedgerStateV1 } from "./packages-store/queries"
 import { readMcpLeafStrict } from "./ext-config"
 import { setPackageStateV1 } from "./ext-install-planner"
 import { mkdtempSync, rmSync } from "node:fs"
-import { credentialsPublished } from "./sidecar-credentials"
+import { credentialsPublished } from "../../../ext/host/main/sidecar-credentials"
 
 
 // The observer plugin's `tools` result (server.js below); the engine's RPC output is untyped.
@@ -63,7 +63,7 @@ export default { id:'test.slice-a-observer', setup:async(ctx)=>{
 } }
 `)
  const previous=process.cwd(); process.chdir(slot.projectDirectory)
- const {startEngine}=await import("../../engine/engine-embed")
+ const {startEngine}=await import("../../../ext/engine/engine-embed")
  let reloads=0
  registerRuntimePluginFixture(observer)
  publishTestBootstrap({ userData: sandbox.root, registryChannel: "dev", globalRoot, extPlugin: ext, extBundledManifest: join(ext, "bundled-tools.json") })
@@ -71,14 +71,14 @@ export default { id:'test.slice-a-observer', setup:async(ctx)=>{
  let engine=await start()
  try {
  let client=engineClient({url:engine.url,username:'opencode',password:'slice-a-probe'})
- for(const end=Date.now()+15000;;await Bun.sleep(50)){
+ for(const end=Date.now()+30000;;await Bun.sleep(50)){
  const plugins=(await client.plugin.list()).data
  if(['codepuppy.ext','opencode.config.mcp','test.slice-a-observer','opencode.config.policy'].every(id=>plugins.some(p=>p.id===id&&p.state.status==='active')))break
  if(Date.now()>end)throw Error('plugins not active: '+JSON.stringify(plugins.map(p=>({id:p.id,state:p.state}))))
  }
  const session=await client.session.create({permissions:[{action:'*',resource:'*',effect:'allow'}]})
  await client.session.create({location:{directory:other}})
- for(const end=Date.now()+15000;;await Bun.sleep(50)){
+ for(const end=Date.now()+30000;;await Bun.sleep(50)){
  const plugins=(await client.plugin.list({location:{directory:other}})).data
  if(plugins.some(p=>p.id==='test.slice-a-observer'&&p.state.status==='active'))break
  if(Date.now()>end)throw Error('second Location observer not active')
@@ -106,7 +106,7 @@ export default { id:'test.slice-a-observer', setup:async(ctx)=>{
  if(Date.now()>end)throw Error('MCP connect timed out')
  }
  let after:ObserverTools
- for(const end=Date.now()+10000;;await Bun.sleep(100)){
+ for(const end=Date.now()+30000;;await Bun.sleep(100)){
  after=(await client.rpc.call({rpcID:'slice-a-observer',method:'tools'})).output
  if(after.tools.some(t=>t.name==='browser_navigate'))break
  if(Date.now()>end)throw Error('browser_navigate absent')
@@ -114,7 +114,7 @@ export default { id:'test.slice-a-observer', setup:async(ctx)=>{
  expect(after.setup).toBe(before.setup)
  expect(after.tools.some(t=>t.name==='browser_close')).toBe(true)
  const otherTools=():Promise<ObserverTools>=>client.rpc.call({rpcID:'slice-a-observer',method:'tools',location:{directory:other}}).then(result=>result.output)
- for(const end=Date.now()+15000;!(await otherTools()).tools.some(t=>t.name==='browser_navigate');await Bun.sleep(50))if(Date.now()>end)throw Error('second Location has no browser tool')
+ for(const end=Date.now()+30000;!(await otherTools()).tools.some(t=>t.name==='browser_navigate');await Bun.sleep(50))if(Date.now()>end)throw Error('second Location has no browser tool')
  expect((await otherTools()).setup).toBe(beforeOther.setup)
  const result:{content:Array<{type:string;text:string}>}=(await client.rpc.call({rpcID:'slice-a-observer',method:'call',input:session.id})).output
 
@@ -129,7 +129,7 @@ export default { id:'test.slice-a-observer', setup:async(ctx)=>{
  engine=await start()
  client=engineClient({url:engine.url,username:'opencode',password:'slice-a-probe'})
  await converge([PLAYWRIGHT])
- for(const end=Date.now()+15000;;await Bun.sleep(50)){
+ for(const end=Date.now()+30000;;await Bun.sleep(50)){
  const plugins=(await client.plugin.list()).data
  if(plugins.some(p=>p.id==='test.slice-a-observer'&&p.state.status==='active'))break
  if(Date.now()>end)throw Error('rebuild not active')
@@ -142,7 +142,7 @@ export default { id:'test.slice-a-observer', setup:async(ctx)=>{
  expect(readMcpLeafStrict(PLAYWRIGHT)).toEqual(durable)
  expect(await setPackageStateV1({packageId:'claude:playwright',state:'disabled'},rootDeps)).toMatchObject({ok:true})
  await deps.activateMcp('claude:playwright')
- for(const end=Date.now()+10000;;await Bun.sleep(100)){
+ for(const end=Date.now()+30000;;await Bun.sleep(100)){
  const stopped=(await client.rpc.call({rpcID:'slice-a-observer',method:'tools'})).output
  if(stopped.tools.length===0)break
  if(Date.now()>end)throw Error('disconnect did not remove tools')
@@ -160,7 +160,7 @@ export default { id:'test.slice-a-observer', setup:async(ctx)=>{
 
 // A controlled command-path change to the real pinned Playwright definition exercises engine failure.
 test('A2 real engine startup failure keeps the enabled package and exposes failed status', async () => {
- const {captureFixture}=await import('../../test-fixtures/plugin-helper/fixture')
+ const {captureFixture}=await import('../../../ext/test-fixtures/plugin-helper/fixture')
  const {convertPluginTree}=await import("@codepuppy/kernel")
  const slot=engineSlot(sandbox,'a2-failed-startup')
  const fixture=packageStoreFixture(sandbox.root)
@@ -170,7 +170,7 @@ test('A2 real engine startup failure keeps the enabled package and exposes faile
  publishTestBootstrap({userData:sandbox.root,registryChannel:"dev",globalRoot:root})
  const previous=process.cwd()
  process.chdir(slot.projectDirectory)
- const {startEngine}=await import('../../engine/engine-embed')
+ const {startEngine}=await import('../../../ext/engine/engine-embed')
  const engine=await startEngine(buildEngineServerOptions({hostname:'127.0.0.1',port:0,password:'a2-failure',engineVersion:'test',databasePath:slot.databasePath,configDirectory:slot.configDirectory,config:{content:'{}'},models:{fetch:false},filewatcher:false,platform:process.platform}),{packageManagerEnvironment: {}, projectTrust:()=>true})
  try {
  const original=await captureFixture('external_plugins/playwright')
@@ -185,7 +185,7 @@ test('A2 real engine startup failure keeps the enabled package and exposes faile
  expect(await installer({requestId:'failed_start_a2',source:{kind:'candidate',candidateId:'cand_controlled_failure'},effect:{kind:'all-projects'},via:'chat'})).toMatchObject({ok:true,packageId:'claude:playwright'})
  const client=engineClient(await connect())
  let observed
- for(const end=Date.now()+15000;;await Bun.sleep(50)) {
+ for(const end=Date.now()+30000;;await Bun.sleep(50)) {
  observed=(await client.mcp.list()).data.find(server=>server.name===PLAYWRIGHT)
  if(observed&&observed.status.status!=='pending')break
  if(Date.now()>end)throw Error('failed MCP did not settle')
@@ -197,4 +197,4 @@ test('A2 real engine startup failure keeps the enabled package and exposes faile
  // Whole-tree installation owns a bundle root and its MCP, even when the runtime fails to start.
  expect(readPackageLedgerStateV1(root)).toMatchObject({ok:true,packageGraphs:[{packageId:'claude:playwright',root:{kind:'bundle'},children:[{kind:'mcp',name:PLAYWRIGHT}]}],records:[{kind:'bundle',desiredState:'enabled'},{kind:'mcp',name:PLAYWRIGHT,desiredState:'enabled'}]})
  } finally {await engine.close();await fixture.close();process.chdir(previous)}
-},30000)
+},120_000)

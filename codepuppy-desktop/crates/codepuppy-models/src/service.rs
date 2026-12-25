@@ -14,8 +14,8 @@ use std::collections::BTreeSet;
 
 use codepuppy_contracts::entities::AccountEpoch;
 use codepuppy_contracts::models::{
-    DefaultResolution, EngineModelFacts, EngineModelRef, ModelKey, PreflightBlockReason, ProviderId,
-    ReasoningVariantId, SelectedInvalidReason,
+    DefaultResolution, EngineModelFacts, EngineModelRef, ModelId, ModelKey, PreflightBlockReason, ProviderId,
+    SelectedInvalidReason, SendBlockReason,
 };
 use codepuppy_contracts::primitives::LeaseGeneration;
 
@@ -25,11 +25,14 @@ use crate::catalog_wire::{
 };
 use crate::custom_providers::{CustomProviderError, CustomProvidersV1, PLATFORM_PROVIDER_ID};
 use crate::resolve::{
-    ModelCatalog, ModelResolveCtx, PreflightCtx, keyed_byok_providers, missing_byok_key, model_choices, model_variants,
-    preflight_block_reason, resolve_default_model, selection_verdict, send_verdict,
+    ModelCatalog, ModelResolveCtx, PreflightCtx, keyed_byok_providers, missing_byok_key, model_choices, model_source,
+    model_variants, preflight_block_reason, resolve_default_model, selection_verdict, send_verdict,
 };
 use crate::variants::resolve_active_variant;
-use crate::{Command, DomainError, EngineModelsSnapshot, RegistrationSource, Snapshot};
+use crate::{
+    ChatChoice, ChoiceSource, Command, DomainError, EngineModelsSnapshot, RegistrationSource, SavedDefault,
+    SessionBinding, Snapshot,
+};
 
 /// Account facts of one epoch, as the account domain publishes them.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,7 +64,21 @@ pub struct CatalogFacts {
     pub local_keyed_byok_providers: Vec<ProviderId>,
 }
 
+/// The platform model a new chat runs on while the user saved no default: what the shipped desktop declares
+/// as `defaultPlatformModel`. No catalog of the platform names one (#679), and one that does not list it
+/// leaves no platform default.
+pub const DEFAULT_PLATFORM_MODEL: &str = "deepseek-v4-flash";
+
 impl CatalogFacts {
+    /// What this build knows before it read or fetched any catalog.
+    pub fn shipped() -> CatalogFacts {
+        let default_platform_model = ModelId::new(DEFAULT_PLATFORM_MODEL).ok();
+        CatalogFacts {
+            catalog: Some(ModelCatalog { default_platform_model, ..ModelCatalog::default() }),
+            ..CatalogFacts::default()
+        }
+    }
+
     /// These facts with `platform` as the platform catalog, whether it was just fetched or read back.
     /// Everything else stays: a platform catalog names neither the default model (its pricing basis is
     /// not one, #679) nor a direct provider or its key.
@@ -111,10 +128,11 @@ pub struct ModelsService {
     catalog: CatalogFacts,
     /// The providers the key table holds a key of; `None` until somebody read it.
     configured_byok: Option<BTreeSet<ProviderId>>,
-    preferred: Option<EngineModelRef>,
+    preferred: SavedDefault,
     traits: ModelTraitsIndex,
     custom: Option<CustomProvidersV1>,
-    requested_variant: Option<ReasoningVariantId>,
+    /// The model an earlier run used last: history that orders the list and never decides.
+    last_used: Option<ModelKey>,
     /// The engine that had read the endpoint list before the user last changed what an endpoint is.
     outdated_engine: Option<LeaseGeneration>,
     snapshot: Snapshot,
@@ -130,12 +148,13 @@ impl ModelsService {
             preferred: None,
             traits: ModelTraitsIndex::default(),
             custom: None,
-            requested_variant: None,
+            last_used: None,
             outdated_engine: None,
             snapshot: Snapshot::initial(account_epoch),
         }
     }
 
+    /// The facts resolved for a new chat nobody picked a model for.
     pub const fn snapshot(&self) -> &Snapshot {
         &self.snapshot
     }
@@ -151,31 +170,34 @@ impl ModelsService {
         self.outdated_engine
     }
 
-    /// The current facts resolved for one explicit choice and requested variant, read-only. Windows
-    /// keep their own choice, so each reads its own resolution; `None` is the default model.
-    pub fn snapshot_for(
-        &self,
-        selected: Option<&ModelKey>,
-        requested_variant: Option<&ReasoningVariantId>,
-    ) -> Snapshot {
+    /// The current facts resolved for the chat that `choice` describes, read-only. The page of a chat and
+    /// its sends both take their model from here and nowhere else.
+    pub fn snapshot_for(&self, choice: &ChatChoice) -> Snapshot {
         let account = self.account.as_ref();
-        let ctx = self.resolve_ctx(account);
-        let reference = selected.map(ModelKey::engine_ref);
+        let saved = choice.saved.as_ref().unwrap_or(&self.preferred);
+        let ctx = self.resolve_ctx(account, saved);
         let platform = self.catalog.platform_provider_id.as_ref();
         let custom = self.custom.as_ref();
+        let (selected, bound) = match (&choice.explicit, &choice.session) {
+            (Some(picked), _) => (Some(picked.clone()), Some(ChoiceSource::Explicit)),
+            (None, Some(SessionBinding::Model(model))) => (Some(self.key_of(model)), Some(ChoiceSource::Session)),
+            (None, Some(SessionBinding::Unknown)) => (None, Some(ChoiceSource::Session)),
+            (None, None) => (None, None),
+        };
+        let reference = selected.as_ref().map(ModelKey::engine_ref);
         let missing_key = reference.as_ref().and_then(|reference| self.missing_key(&reference.provider_id));
         let selected_invalid = match &missing_key {
             Some(_) => Some(SelectedInvalidReason::ProviderGone),
             None => reference.as_ref().and_then(|reference| selection_verdict(reference, &ctx).err()),
         };
-        let (default, preflight) = match account {
-            // Nothing account-dependent is decided before the facts of this epoch arrive.
-            None => (DefaultResolution::Wait, Some(PreflightBlockReason::NotReady)),
-            Some(account) => {
-                let default = resolve_default_model(&ctx);
-                let target = reference.clone().or_else(|| default_ref(&default));
-                let preflight = preflight_block_reason(target.as_ref(), &self.preflight_ctx(account));
-                let preflight = preflight.map(|reason| match reason {
+        // Nothing account-dependent is decided before the facts of this epoch arrive.
+        let default = account.map_or(DefaultResolution::Wait, |_| resolve_default_model(&ctx));
+        // The default is a new chat's alone.
+        let target = reference.or_else(|| default_ref(&default).filter(|_| bound.is_none()));
+        let preflight = match account {
+            None => Some(PreflightBlockReason::NotReady),
+            Some(account) => preflight_block_reason(target.as_ref(), &self.preflight_ctx(account)).map(|reason| {
+                match reason {
                     // Nobody is asked to sign in while the stored sign-in is still being read.
                     PreflightBlockReason::PlatformNeedsLogin | PreflightBlockReason::NothingUsable
                         if !account.sign_in_known() =>
@@ -183,32 +205,43 @@ impl ModelsService {
                         PreflightBlockReason::NotReady
                     }
                     reason => reason,
-                });
-                (default, preflight)
-            }
+                }
+            }),
         };
-        let (executable_target, send_block) =
-            match send_verdict(selected, selected_invalid, preflight, &default, platform, custom) {
-                Ok(target) => (Some(target), None),
-                Err(block) => (None, Some(block)),
-            };
-        let variant_choices =
-            reference.or_else(|| default_ref(&default)).map(|target| model_variants(&target, &ctx)).unwrap_or_default();
+        let verdict = if bound == Some(ChoiceSource::Session) && selected.is_none() {
+            preflight.map_or(Ok(None), |reason| Err(SendBlockReason::Preflight(reason)))
+        } else {
+            send_verdict(selected.as_ref(), selected_invalid, preflight, &default, platform, custom).map(Some)
+        };
+        let (executable_target, send_block) = verdict.map_or_else(|block| (None, Some(block)), |target| (target, None));
+        let variant_choices = target.as_ref().map(|target| model_variants(target, &ctx)).unwrap_or_default();
+        let mut choices = model_choices(&ctx, &self.traits);
+        choices.sort_by_key(|choice| Some(&choice.key) != self.last_used.as_ref());
         Snapshot {
             account_epoch: self.snapshot.account_epoch,
             engine: self.snapshot.engine.clone(),
-            choices: model_choices(&ctx, &self.traits),
-            selected: selected.cloned(),
+            choices,
+            source: bound.or_else(|| default_source(&default, saved)),
+            selected,
             selected_invalid,
             missing_key,
             default,
             preflight,
             executable_target,
             send_block,
-            variant: resolve_active_variant(requested_variant, &variant_choices),
+            variant: resolve_active_variant(choice.variant.as_ref(), &variant_choices),
             variant_choices,
             custom_projection: custom.map(CustomProvidersV1::projection_trigger),
             custom_providers: self.custom.clone(),
+        }
+    }
+
+    /// The model of a session with the source it has for the user.
+    fn key_of(&self, model: &EngineModelRef) -> ModelKey {
+        ModelKey {
+            source: model_source(&model.provider_id, self.catalog.platform_provider_id.as_ref(), self.custom.as_ref()),
+            provider_id: model.provider_id.clone(),
+            model_id: model.model_id.clone(),
         }
     }
 
@@ -235,14 +268,6 @@ impl ModelsService {
 
     pub fn apply(&mut self, command: Command) -> Result<&Snapshot, DomainError> {
         match command {
-            Command::Select(key) => {
-                // Switching models drops a requested variant the new model does not list.
-                if self.snapshot.selected.as_ref() != Some(&key) {
-                    let available = model_variants(&key.engine_ref(), &self.resolve_ctx(self.account.as_ref()));
-                    self.requested_variant = resolve_active_variant(self.requested_variant.as_ref(), &available);
-                }
-                self.snapshot.selected = Some(key);
-            }
             Command::EngineFactsArrived(engine) => return self.accept_engine(engine),
             Command::AccountChanged(epoch) => self.advance_epoch(epoch)?,
             Command::AccountFactsArrived(facts) => {
@@ -254,7 +279,7 @@ impl ModelsService {
             Command::PlatformCatalogArrived(platform) => self.take_platform_catalog(&platform),
             Command::StoredModelsArrived(stored) => self.take_stored(stored),
             Command::PreferenceChanged(preferred) => self.preferred = preferred,
-            Command::SelectVariant(variant) => self.requested_variant = variant,
+            Command::LastUsed(model) => self.last_used = Some(model),
             Command::ModelTraitsChanged(traits) => self.traits = traits,
             Command::CustomProvidersChanged(custom) => self.custom = Some(custom),
             Command::EditCustomProviders(edit) => {
@@ -356,7 +381,7 @@ impl ModelsService {
 
     /// Resolution inputs. Without account facts of the current epoch the account is treated
     /// as unverified and signed out; only account-independent verdicts are read from it.
-    fn resolve_ctx(&self, account: Option<&AccountFacts>) -> ModelResolveCtx {
+    fn resolve_ctx(&self, account: Option<&AccountFacts>, saved: &SavedDefault) -> ModelResolveCtx {
         ModelResolveCtx {
             logged_in: account.is_some_and(|account| account.logged_in),
             account_usable: account.is_some_and(|account| account.account_usable),
@@ -365,7 +390,7 @@ impl ModelsService {
             engine_models: self.engine_models(),
             configured_providers: self.registered_keyed_providers(),
             local_keyed_byok_providers: self.keyed_providers(),
-            preferred: self.preferred.clone(),
+            preferred: saved.clone(),
             catalog: self.catalog.catalog.clone(),
             custom_providers: self.custom.clone(),
         }
@@ -389,8 +414,14 @@ impl ModelsService {
     }
 
     fn recompute(&mut self) {
-        self.snapshot = self.snapshot_for(self.snapshot.selected.as_ref(), self.requested_variant.as_ref());
+        self.snapshot = self.snapshot_for(&ChatChoice::default());
     }
+}
+
+/// Whether a resolved default is the one the user `saved`.
+fn default_source(default: &DefaultResolution, saved: &SavedDefault) -> Option<ChoiceSource> {
+    let resolved = default_ref(default)?;
+    Some(if saved.as_ref() == Some(&resolved) { ChoiceSource::SavedDefault } else { ChoiceSource::PlatformDefault })
 }
 
 /// The engine reference of a resolved default, if there is one.

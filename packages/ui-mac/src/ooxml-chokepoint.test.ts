@@ -1,6 +1,6 @@
 // REQ-123 (#1174) 的咽喉闸,两条不变量(baseline ③ M3):
 //
-//  1. 整棵 src 生产树里,**只有** `shared/ooxml.ts` 允许够到解压面
+//  1. 整棵 src 生产树与 ext 的 `host/` 里,**只有** `host/shared/ooxml.ts` 允许够到解压面
 //     (`ZipReader` / `DecompressionStream`)。一切不可信 zip 字节都必须走它的
 //     preflight + 有界 inflate + 双帽;第二条解压路径就是把那些帽全部作废。
 //  2. **只有** `renderers/ooxml-content.ts` 允许调 `DOMParser`。字节 → Document 的唯一
@@ -22,7 +22,7 @@ import { join, relative, resolve, sep } from "node:path"
 const SRC_ROOT = resolve(import.meta.dir)
 
 /** 唯一允许够到解压面的文件(相对 src)。 */
-const INFLATE_CHOKEPOINT = "shared/ooxml.ts"
+const INFLATE_CHOKEPOINT = "../../ext/host/shared/ooxml.ts"
 /** 唯一允许调 DOMParser 的文件(相对 src)。 */
 const DOM_PARSER_CHOKEPOINT = "renderer/codepuppy-ui/artifact-workbench/renderers/ooxml-content.ts"
 /** @zip.js 写侧的既有消费者(只允许 writer 符号,由规则 3 看住)。 */
@@ -50,6 +50,7 @@ function productionSources(): string[] {
     }
   }
   walk(SRC_ROOT)
+  walk(resolve(SRC_ROOT, "../../ext/host"))
   return found.sort()
 }
 
@@ -68,7 +69,7 @@ describe("REQ-123 #1174 OOXML 咽喉(import 图/文本闸)", () => {
     expect(DOM_PARSER.test(read(DOM_PARSER_CHOKEPOINT))).toBe(true)
   })
 
-  test("规则 1:只有 shared/ooxml.ts 够得到解压面(ZipReader / DecompressionStream)", () => {
+  test("规则 1:只有 host/shared/ooxml.ts 够得到解压面(ZipReader / DecompressionStream)", () => {
     const offenders = productionSources().filter(
       (path) => path !== INFLATE_CHOKEPOINT && INFLATE_SURFACE.test(read(path)),
     )

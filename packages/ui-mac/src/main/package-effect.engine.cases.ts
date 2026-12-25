@@ -3,18 +3,18 @@ import { normalizeEngineConfigDocument, publishTestBootstrap } from "../../test-
 import { registerRuntimePluginFixture } from "../../../plugin/test/runtime-plugin-fixture"
 import { parse } from "jsonc-parser"
 import { existsSync } from "node:fs"
-import { EXTENSIONS_CONSENT_VERSION } from "./codepuppy-ext-trust"
-import { readRuntimeSnapshot } from "../shared/extension-runtime-snapshot-read"
+import { EXTENSIONS_CONSENT_VERSION } from "../../../ext/host/main/codepuppy-ext-trust"
+import { readRuntimeSnapshot } from "../../../ext/host/shared/extension-runtime-snapshot-read"
 import { expect, test } from "bun:test"
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { engineSandbox, assertEngineSandboxed, engineSlot } from "../../test-component/engine-sandbox"
+import { engineSandbox, assertEngineSandboxed, engineSlot } from "../../../ext/test-fixtures/engine-sandbox"
 
-import { fixtureFetch } from "../../test-fixtures/plugin-helper/source-fetch"
+import { fixtureFetch } from "../../test-fixtures/source-fetch"
 import { skillGenerationLiveDirs } from "../../../ext/src/gen-skill-paths"
 import { createPluginSources } from "./plugin-sources"
 import { createSourceInstaller, installCatalogFromSource } from "./install-from-source"
-import { buildEngineServerOptions } from "./engine-server-options"
+import { buildEngineServerOptions } from "../../../ext/host/main/engine-server-options"
 import type { JsonValue } from "@opencode/client"
 import { engineClient } from "./engine-client"
 
@@ -28,11 +28,11 @@ import { packageAfterCommit, packageScope } from "./packages-store/packages"
 
 import { createManagedMcpConvergence, managedMcpNamesOf } from "./package-mcp-activation"
 import { uninstallPackageV1 } from "./ext-package-uninstall"
-import { NEUTRALIZED_MCP_SERVER } from "./mcp-default-deny"
+import { NEUTRALIZED_MCP_SERVER } from "../../../ext/host/main/mcp-default-deny"
 import { resolveVerifiedPackageV1 } from "./package-installability"
-import type { EngineConnection } from "./engine-authorization"
+import type { EngineConnection } from "../../../ext/host/main/engine-authorization"
 import { writeFactoryConfig, writeUserEngineConfig, watchExplicitSources } from "./engine-explicit-config"
-import { credentialsPublished } from "./sidecar-credentials"
+import { credentialsPublished } from "../../../ext/host/main/sidecar-credentials"
 
 const sandbox = engineSandbox()
 const repo = join(import.meta.dir, "../../../..")
@@ -124,13 +124,14 @@ export default {id:"test.package-effect",setup:async(ctx)=>{
   writeUserEngineConfig(file, user, normalizeEngineConfigDocument, root)
   const previous = process.cwd()
   process.chdir(slot.projectDirectory)
-  const { startEngine } = await import("../../engine/engine-embed")
+  const { startEngine } = await import("../../../ext/engine/engine-embed")
   const engine = await startEngine(buildEngineServerOptions({ hostname: "127.0.0.1", port: 0, password, engineVersion: "test", databasePath: slot.databasePath, configDirectory: slot.configDirectory, config: { file, content: "{}" }, models: { fetch: false }, filewatcher: false, platform: process.platform }), { packageManagerEnvironment: {}, projectTrust: () => true })
   connection = { url: engine.url, username: "opencode", password }
   const client = engineClient(connection)
   const session = await client.session.create({ permissions: [{ action: "*", resource: "*", effect: "allow" }] })
   await client.session.create({ location: { directory: other } })
-  for (const directory of [slot.projectDirectory, other]) await until(() => client.plugin.list({ location: { directory } }), (result) => ["codepuppy.ext", "opencode.config.policy", "test.package-effect"].every((id) => result.data.some((plugin) => plugin.id === id && plugin.state.status === "active")))
+  const loaded = (directory: string) => until(() => client.plugin.list({ location: { directory } }), (result) => ["codepuppy.ext", "opencode.config.policy", "test.package-effect"].every((id) => result.data.some((plugin) => plugin.id === id && plugin.state.status === "active")))
+  for (const directory of [slot.projectDirectory, other]) await loaded(directory)
   const rpc = async <M extends keyof FixtureRpc>(method: M, directory = slot.projectDirectory, input?: JsonValue): Promise<FixtureRpc[M]> => (await client.rpc.call({ rpcID: "package-effect", method, input, location: { directory } })).output
   let refreshes = 0
   const watch = () => watchExplicitSources({ file: join(slot.configDirectory, "opencode.jsonc"), userFile: file, normalize: normalizeEngineConfigDocument, userConfig: user, root, layer, skills: () => { refreshes++; return skillGenerationLiveDirs(root) }, log: (line) => { throw Error(line) } })
@@ -151,7 +152,7 @@ export default {id:"test.package-effect",setup:async(ctx)=>{
     })
   }
   const skillName = installedPackages().find(pkg => pkg.manifest.id === installed.packageId)!.entries.find(item => item.entry.kind === "skill")!.hostName
-  return { skillName, move, userData, root, other, slot, planner, installed, apply, converge, rpc, session, file, snapshots, sources, install, awaitServer, client, pauseWatcher, resumeWatcher, refreshes: () => refreshes, close: async () => { stop(); await engine.close(); await ledger.close(); process.chdir(previous) } }
+  return { loaded, skillName, move, userData, root, other, slot, planner, installed, apply, converge, rpc, session, file, snapshots, sources, install, awaitServer, client, pauseWatcher, resumeWatcher, refreshes: () => refreshes, close: async () => { stop(); await engine.close(); await ledger.close(); process.chdir(previous) } }
 }
 
 // The observer plugin's RPC results (server.js in harness()); the engine's RPC output is untyped.
@@ -249,6 +250,8 @@ test("project MCP activates only in matching Locations and scope narrowing revok
     expect(parse(readFileSync(join(h.slot.projectDirectory, ".codepuppy", "codepuppy.jsonc"), "utf8")).mcp.servers[mcpName]).toEqual(NEUTRALIZED_MCP_SERVER)
     await h.client.location.reload()
     await h.apply("claude:playwright")
+    // OpenCode 2.6.7 answers a plugin's RPC before the rebuilt folder has loaded its plugins; the caller waits (root AGENTS.md).
+    for (const directory of [h.slot.projectDirectory, h.other]) await h.loaded(directory)
     await until(() => h.rpc("tools"), (items) => items.includes("browser_close"))
     expect(await h.rpc("tools", h.other)).not.toContain("browser_close")
     const later = join(h.root, "later-project")
@@ -295,7 +298,7 @@ test("catalog item is usable only in project A and leaves both projects' config 
   const sockets = (await import("node:fs")).mkdtempSync("/tmp/catalog-pw-")
   process.env.PWTEST_SOCKETS_DIR = sockets
   const unexpected = (): never => { throw Error("unexpected adapter: the real pinned catalog fixture needs neither credentials nor non-MCP installers") }
-  const entry = await Bun.file(join(import.meta.dir, "../../test-fixtures/plugin-helper/catalog-scope/playwright.json")).json() as CatalogEntry
+  const entry = await Bun.file(join(import.meta.dir, "../../../ext/test-fixtures/plugin-helper/catalog-scope/playwright.json")).json() as CatalogEntry
   const native: PlannerDeps = {
     ...h.planner,
     resolveEntry: async (id) => id === entry.id ? { entry, channel: "bundled", catalogVersion: entry.version! } : null,

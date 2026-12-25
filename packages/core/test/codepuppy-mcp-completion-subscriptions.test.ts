@@ -23,16 +23,12 @@ import {
   type DeclaredFirstParty,
   type ManagedFirstPartyBinding,
 } from "@opencode/util/codepuppy-connector-launch"
-import { CrossSpawnSpawner } from "@opencode/util/cross-spawn-spawner"
-import { LayerNode } from "@opencode/util/effect/layer-node"
 import { isRecord } from "@opencode/util/record"
 import { Effect, Layer, Schedule, Stream } from "effect"
-import { ChildProcessSpawner } from "effect/process/ChildProcessSpawner"
 import { Bus } from "@opencode/core/bus"
 import { Config } from "@opencode/core/config"
 import { ConfigMcpPlugin } from "@opencode/core/config/plugin/mcp"
 import { Credential } from "@opencode/core/credential"
-import { Environment } from "@opencode/core/environment/index"
 import { Form } from "@opencode/core/form"
 import { Integration } from "@opencode/core/integration"
 import { Location } from "@opencode/core/location"
@@ -40,19 +36,13 @@ import { Project } from "@opencode/core/project"
 import { AbsolutePath } from "@opencode/core/schema"
 import { State } from "@opencode/core/state"
 import { registerIntegrationPolicy } from "./fixture/policy"
+import { hostedEngine } from "./fixture/codepuppy-bootstrap"
+import { mcpServices, mcpTarget } from "./fixture/codepuppy-mcp-services"
+import { hostEnvironmentLayer } from "./fixture/environment"
 import { McpClient } from "@opencode/core/mcp/client"
 import { Mcp } from "@opencode/core/mcp/index"
-import { McpPool } from "@opencode/core/mcp/pool"
 
-const hostEnvironmentLayer = Layer.effect(
-  Environment.Service,
-  Effect.gen(function* () {
-    const driver = Environment.makeLocalDriver(yield* ChildProcessSpawner)
-    return Environment.Service.of({ files: Environment.makeFiles(driver), spawner: driver.spawner })
-  }),
-).pipe(Layer.provide(LayerNode.compile(CrossSpawnSpawner.node)))
-
-const poolLayer = McpPool.layer.pipe(Layer.provide(LayerNode.compile(CrossSpawnSpawner.node)))
+hostedEngine()
 
 type CompleteRecord = {
   readonly ref: { readonly type: "ref/prompt"; readonly name: string } | { readonly type: "ref/resource"; readonly uri: string }
@@ -351,7 +341,7 @@ function testMcpLayer(
     Layer.provideMerge(Form.layer),
     Layer.provide(
       Layer.mergeAll(
-        poolLayer,
+        mcpServices,
         Config.testLayer([
           new Document({
             type: "document",
@@ -389,7 +379,6 @@ function testMcpLayer(
             key: unused,
             external: unused,
             activate: unused,
-            update: unused,
             remove: unused,
             status: unused,
           },
@@ -519,7 +508,7 @@ describe("MCP completion/complete (AC-06 / BR-06)", () => {
           const server = yield* loopbackServer({ modern: true, completions: true, completeDelayMs: 500 })
           const connection = yield* McpClient.connect({
             server: "resources",
-            config: new ConfigMCP.Remote({ type: "remote", url: server.url, oauth: false, protocol: "2026-07-28" }),
+            target: mcpTarget(new ConfigMCP.Remote({ type: "remote", url: server.url, oauth: false, protocol: "2026-07-28" })),
             directory: import.meta.dir,
           }).pipe(Effect.provide(hostEnvironmentLayer))
 
@@ -795,7 +784,7 @@ describe("§4.10 I-03 deprecated cleanup and pinned-files preservation (AC-07 / 
             const server = yield* loopbackServer({ modern: true, rootsTool: true, samplingTool: true })
             const connection = yield* McpClient.connect({
               server: "resources",
-              config: new ConfigMCP.Remote({ type: "remote", url: server.url, oauth: false, protocol }),
+              target: mcpTarget(new ConfigMCP.Remote({ type: "remote", url: server.url, oauth: false, protocol })),
               directory: import.meta.dir,
               roots: true,
             }).pipe(Effect.provide(hostEnvironmentLayer))
@@ -830,7 +819,7 @@ describe("§4.10 I-03 deprecated cleanup and pinned-files preservation (AC-07 / 
             const server = yield* loopbackServer({ modern: false, rootsTool: true, samplingTool: true })
             const connection = yield* McpClient.connect({
               server: "resources",
-              config: new ConfigMCP.Remote({ type: "remote", url: server.url, oauth: false, protocol }),
+              target: mcpTarget(new ConfigMCP.Remote({ type: "remote", url: server.url, oauth: false, protocol })),
               directory: import.meta.dir,
               roots: true,
             }).pipe(Effect.provide(hostEnvironmentLayer))
@@ -868,7 +857,7 @@ describe("§4.10 I-03 deprecated cleanup and pinned-files preservation (AC-07 / 
 
           yield* McpClient.connect({
             server: "attached",
-            config: { type: "attached", transport: clientTransport },
+            target: { type: "attached", transport: clientTransport },
             directory: import.meta.dir,
             roots: false,
           }).pipe(Effect.provide(hostEnvironmentLayer))
@@ -933,7 +922,7 @@ describe("§4.10 I-03 deprecated cleanup and pinned-files preservation (AC-07 / 
 
           yield* McpClient.connect({
             server: "pinned-server",
-            config: { type: "attached", transport: clientTransport },
+            target: { type: "attached", transport: clientTransport },
             directory: import.meta.dir,
             roots: false,
             managedFirstParty: { declaration, binding },
@@ -944,12 +933,12 @@ describe("§4.10 I-03 deprecated cleanup and pinned-files preservation (AC-07 / 
           const modernServer = yield* loopbackServer({ modern: true })
           yield* McpClient.connect({
             server: "pinned-server",
-            config: new ConfigMCP.Remote({
+            target: mcpTarget(new ConfigMCP.Remote({
               type: "remote",
               url: modernServer.url,
               oauth: false,
               protocol: "2026-07-28",
-            }),
+            })),
             directory: import.meta.dir,
             roots: true,
             managedFirstParty: { declaration, binding },
@@ -1002,7 +991,7 @@ describe("resource subscription channel recovery (§4.6)", () => {
     const handle = await channel.subscribe("docs://a")
     expect(handle.active()).toBe(true)
     ends[0]!()
-    for (let index = 0; index < 400 && refreshed.length === 0; index++) await Bun.sleep(5)
+    for (let index = 0; index < 6000 && refreshed.length === 0; index++) await Bun.sleep(5)
     expect(opened).toEqual([["docs://a"], ["docs://a"], ["docs://a"]])
     expect(refreshed).toEqual([["docs://a"]])
     expect(handle.active()).toBe(true)

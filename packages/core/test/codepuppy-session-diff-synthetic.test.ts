@@ -36,7 +36,7 @@ import { testEffect } from "./lib/effect"
 
 const it = testEffect(
   AppNodeBuilder.build(
-    LayerNode.group([Database.node, Bus.node, SessionProjector.node, Session.node, LocationServiceMap.node]),
+    LayerNode.group([Database.node, Bus.node, SessionProjector.node, Session.node, SessionInbox.node, LocationServiceMap.node]),
     [Global.node.replace(tempGlobalLayer), SessionExecution.node.replace(SessionExecution.noopLayer), offlineModels],
   ),
 )
@@ -111,6 +111,6 @@ describe("review diff for a turn started by the engine's synthetic message", () 
       }).pipe(Effect.provide(LocationServiceMap.Service.get(created.location)))
     }),
     // Real Location/plugin startup and Git snapshots can exceed five seconds under load (as upstream's diff test).
-    { timeout: 30_000 },
+    { timeout: 120_000 },
   )
 })

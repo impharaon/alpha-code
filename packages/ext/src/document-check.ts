@@ -11,7 +11,8 @@ import {
   documentReceipt,
   requireDocumentCoverage,
   writeDocumentRecord,
-} from "../../ui-mac/src/shared/document-check-records"
+} from "../host/shared/document-check-records"
+import { sessionNotFound } from "./session-not-found"
 
 type PageView = { path: string; sha256: string; inspected: boolean; reason?: string }
 export function createDocumentInspection() {
@@ -79,7 +80,7 @@ export function subscribeDocumentChecks(context: Pick<Plugin.Context, "location"
           return { status: "conflict", checkId: check.id }
         return { status: "admitted", checkId: check.id, notificationID: check.notificationID }
       } catch (error) {
-        if (error && typeof error === "object" && "_tag" in error && error._tag === "Session.NotFoundError")
+        if (sessionNotFound(error))
           return { status: "session-missing", checkId: check.id }
         throw error
       }

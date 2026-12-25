@@ -33,7 +33,7 @@ use codepuppy_contracts::primitives::{AmbiguousCause, LeaseGeneration, LeaseOwne
 use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason, RuntimeState};
 use codepuppy_engine::UnattendedDelivery;
 use codepuppy_engine::sidecar_wire::UnattendedSession;
-use codepuppy_platform::WakeDetector;
+use codepuppy_platform::{RootOwnership, WakeDetector};
 use feature_automation::TaskField;
 
 use crate::composition::engine::{DirectoryOpened, EngineDemand, EngineRuntimePorts, HeldEngine, LazyEngine};
@@ -262,10 +262,18 @@ fn open_projects(ports: &EngineRuntimePorts, runs: &[UnattendedRun]) -> bool {
 }
 
 impl UnattendedRunsPort for UnattendedList<'_> {
+    fn takes_runs(&self) -> bool {
+        self.on_demand.is_none_or(|engine| !engine.has_a_folder_taken_back(self.demand.purpose))
+    }
+
     fn confirm(&self, runs: &[UnattendedRun]) -> Option<Box<dyn AutomationEnginePort + '_>> {
         self.keep_from_windows(runs);
         if let Some(on_demand) = self.on_demand {
             self.on_confirmed(on_demand, runs, |_| ())?;
+        }
+        // It may have been taken back just now, or from the engine a run was sent to and has not begun on.
+        if !self.takes_runs() {
+            return None;
         }
         Some(Box::new(ConfirmedEngine { list: self, runs: runs.to_vec() }))
     }
@@ -296,6 +304,7 @@ impl AutomationEnginePort for ConfirmedEngine<'_> {
     fn stage(&self, request: &StageRequest) -> Result<(), MutationFailure<EngineRefusal>> {
         let Some(engine) = self.list.on_demand else { return self.list.engine.stage(request) };
         let staged = self.list.on_confirmed(engine, &self.runs, |ports| {
+            engine.prepare(ports, request.workspace_directory.as_ref());
             let staged = ports.automation.stage(request);
             if !matches!(staged, Err(MutationFailure::Definite { .. })) {
                 // The run keeps the engine until it is settled.
@@ -617,13 +626,14 @@ impl AutomationHost {
     /// stands in the way, then starts every due slot. A cloud job in `abandoned` is not waited for.
     pub(crate) fn run_schedule(
         &mut self,
+        owner: &RootOwnership,
         abandoned: &BTreeSet<CloudJobId>,
         ids: &dyn IdMintPort,
         clock: &dyn ClockPort,
     ) -> Result<(), AutomationError> {
         self.with(true, ids, clock, |service, ctx| Ok(service.follow(abandoned, ctx)))?;
         self.watch.watched().followed = Some(clock.monotonic());
-        self.tick(ids, clock).map(|_| ())
+        self.tick(owner, ids, clock).map(|_| ())
     }
 
     /// Records what the cloud reported about a job the run of `session` started.
@@ -667,20 +677,30 @@ impl AutomationHost {
         .ok();
     }
 
+    /// A run whose turn has not begun does not keep an engine it is not to run on either.
     fn release_ended(&self) {
         let (Some(on_demand), Ok(service)) = (&self.on_demand, &self.service) else { return };
         let held = on_demand.running_turns();
         if held.is_empty() {
             return;
         }
-        let ended = service.snapshot().runs.into_iter().filter(|run| run.phase.is_terminal());
-        for run in ended.filter(|run| held.contains(&run.staged.session_id)) {
+        let leaves = on_demand.has_a_folder_taken_back(SCHEDULED.purpose);
+        let is_over = |run: &RunRecord| run.phase.is_terminal() || (leaves && run.phase == RunPhase::Staged);
+        for run in
+            service.snapshot().runs.into_iter().filter(is_over).filter(|run| held.contains(&run.staged.session_id))
+        {
             on_demand.work_settled(&run.staged.session_id);
         }
     }
 
-    /// Starts every due slot.
-    pub fn tick(&mut self, ids: &dyn IdMintPort, clock: &dyn ClockPort) -> Result<usize, AutomationError> {
+    /// Starts every due slot. Two processes that read one ledger would both find it due, so only the one
+    /// process of the data root does, which `_owner` proves.
+    pub fn tick(
+        &mut self,
+        _owner: &RootOwnership,
+        ids: &dyn IdMintPort,
+        clock: &dyn ClockPort,
+    ) -> Result<usize, AutomationError> {
         let started = self.with(true, ids, clock, |service, ctx| service.tick(ctx).map(|report| report.started.len()));
         self.close_ended(ids, clock);
         started
@@ -797,14 +817,15 @@ impl AutomationView {
             return None;
         }
         let due = service.due_at(clock.now_utc());
-        // A slot that finds a run active needs to know whether that run has ended meanwhile.
-        let look_up =
-            service.has_unfinished() && (due != DueWork::Nothing || rested(now, watched.followed, FOLLOW_EVERY));
+        let looks_again = rested(now, watched.followed, FOLLOW_EVERY);
         let need = match due {
             DueWork::Start => ScheduleNeed::Start,
-            _ if look_up => ScheduleNeed::LookUp,
+            DueWork::Waits if looks_again => ScheduleNeed::Start,
+            // A slot that finds a run active needs to know whether that run has ended meanwhile.
+            DueWork::Passed if service.has_unfinished() => ScheduleNeed::LookUp,
             DueWork::Passed => ScheduleNeed::Ledger,
-            DueWork::Nothing => return None,
+            DueWork::Nothing if looks_again && service.has_unfinished() => ScheduleNeed::LookUp,
+            DueWork::Waits | DueWork::Nothing => return None,
         };
         watched.under_way = true;
         Some((ScheduleTurn(Arc::clone(&self.watch)), need))

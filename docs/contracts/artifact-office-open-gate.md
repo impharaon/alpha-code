@@ -53,7 +53,7 @@ sliding window。
 
 ## 2. Office 格式纳入准则
 
-单一权威表是 `packages/ui-mac/src/shared/ooxml.ts` 的 `OFFICE_OPEN_GATE_FORMATS`；renderer
+单一权威表是 `packages/ext/host/shared/ooxml.ts` 的 `OFFICE_OPEN_GATE_FORMATS`；renderer
 与 main 只从它派生扩展名/MIME set，不得各持副本。
 
 本准则只适用于 **OOXML（ZIP/OPC 容器）Office 格式**。域内不能可靠排除主动内容时必须

@@ -4,6 +4,7 @@
 // fixed spec built here from the installed entry (pinned image, its arguments as Cmd, its variables as Env, no mounts, no
 // privileges, no published ports) on this attempt's internal network, reaching the internet only through a per-attempt relay
 // to the policy proxy. Every resource carries labels; release, stop and quit force-remove by label.
+import type { DockerStateV1 } from "../../../ext/host/shared/plugin-source-wire"
 import { execFile } from "node:child_process"
 import { createHash, randomUUID } from "node:crypto"
 import { lstatSync, readlinkSync, realpathSync } from "node:fs"
@@ -39,7 +40,7 @@ const MANIFEST_ACCEPT = [
   "application/vnd.docker.distribution.manifest.v2+json",
 ].join(", ")
 
-export type DockerStateV1 = "ready" | "not-installed" | "not-running"
+export type { DockerStateV1 }
 export type PinErrorCode = "image-not-found" | "image-needs-login" | "registry-unreachable" | "digest-mismatch"
 export type PinError = Error & { code: PinErrorCode }
 const pinError = (code: PinErrorCode, detail: string = code): PinError => Object.assign(new Error(detail), { code })

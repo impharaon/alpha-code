@@ -8,6 +8,7 @@
 //! * [`navigation`]: pages and where a deep link lands;
 //! * [`commands`]: each closed command mapped to its typed action;
 //! * [`shell`]: Rune events and view assembly;
+//! * [`waiting`]: the window of a launch the running application does not answer;
 //! * [`bindings`]: per-feature read-only projections and action forwarding.
 //!
 //! It makes no business decision itself: domains decide and own their facts.
@@ -20,6 +21,7 @@ pub mod composition;
 pub mod navigation;
 pub mod runtime;
 pub mod shell;
+pub mod waiting;
 pub mod windows;
 
 /// Per-feature read-only projections and action forwarding.
@@ -30,10 +32,12 @@ pub mod bindings {
     pub mod customization;
     pub mod models;
     pub mod settings;
+    pub mod sidebar;
     pub mod status;
     pub mod workspace;
 }
 
+pub use application::pages::Place;
 pub use application::{
     BackgroundPlan, BackgroundResume, CustomListState, DesktopHost, EpochPropagation, HostError, LinkOutcome,
 };
@@ -56,4 +60,5 @@ pub use composition::{
 pub use navigation::Surface;
 pub use runtime::TaskSubmitError;
 pub use shell::WindowShell;
+pub use waiting::WaitingWindow;
 pub use windows::{ChatSlot, Presented, WINDOW_SIZE, WindowSummary};

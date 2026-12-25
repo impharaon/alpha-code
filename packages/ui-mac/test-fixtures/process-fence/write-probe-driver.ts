@@ -5,8 +5,8 @@
 //
 //   argv: <mode bare|fenced> <addonPath> <profileFile> <insideDir> <outsideDir> <missingDir>
 import { readFileSync } from "node:fs"
-import { applyProcessFence } from "../../src/main/process-fence-apply"
-import { runWorkspaceWriteProbe } from "../../src/main/workspace-write-probe"
+import { applyProcessFence } from "../../../ext/host/main/process-fence-apply"
+import { runWorkspaceWriteProbe } from "../../../ext/host/main/workspace-write-probe"
 
 const [mode, addonPath, profileFile, insideDir, outsideDir, missingDir] = process.argv.slice(2)
 try {

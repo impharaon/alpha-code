@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { parseNetworkInbound, parseNetworkOutbound, parseSessionRef, parseSiteKey } from "./network-egress-wire"
+import { parseNetworkInbound, parseNetworkOutbound, parseSessionRef, parseSiteKey } from "../../../ext/host/shared/network-egress-wire"
 
 test("network wire 严格解码身份、代次与消息方向，不接受自报档位", () => {
   const session = { generation: 1, sessionID: "ses_test", directory: "/tmp/project" }

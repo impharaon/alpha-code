@@ -1,12 +1,11 @@
 // REQ-236 `#1553` AC3 —— 暂存附件的读取指令:工具 id 由 mcpEffectiveName 推导、路径是 attachmentAbsolutePath 算出的绝对路径;
-// 读取工具不可用时改为如实告知;指令每个字都由登记簿解释;renderer 用同一个函数判「已读取」。
+// 读取工具不可用时改为如实告知;指令每个字都由登记簿解释。旧端窗口对「已读取」的判法在它的 timeline-attachments.test.ts。
 import { describe, expect, test } from "bun:test"
 import {
   ATTACHMENT_METADATA_KEY,
   attachmentAbsolutePath,
   type StagedAttachmentMeta,
-} from "../../ui-mac/src/shared/attachment-path"
-import { attachmentReadOf } from "../../ui-mac/src/renderer/codepuppy-ui/session-timeline/timeline-attachments"
+} from "../host/shared/attachment-path"
 import { createAttachmentReaderHooks, createSessionStagedAttachments, mediaAttachmentOfText, mediaInstruction, attachmentInstruction } from "./attachment-reader-hooks"
 import { mcpEffectiveName } from "./policy/identity"
 import { explainAttachmentBlock } from "./context-injection"
@@ -60,19 +59,6 @@ describe("attachmentInstruction", () => {
       expect(text).not.toContain("read_docx")
       expect(text).toContain("如实告诉用户")
     }
-  })
-  test("ext 写进指令的路径与 renderer 判「已读取」用的是同一个函数:模型照抄指令里的路径(哪怕多了 // 或 ./)即判已读", () => {
-    const path = attachmentAbsolutePath(DIR, meta().path)
-    expect(attachmentInstruction(meta(), DIR, connected)).toContain(path)
-    const call = (input: string) => ({
-      type: "tool",
-      display: { identity: { source: "mcp", origin: "codepuppy-word", name: "read_docx" } },
-      state: { status: "completed", input: { path: input }, output: "{}" },
-    })
-    const read = (input: string) => attachmentReadOf(meta(), { directory: DIR, tools: [call(input) as never], turnActive: false }).kind
-    expect(read(path)).toBe("read")
-    expect(read(path.replace("/attachments/", "//attachments/./"))).toBe("read")
-    expect(read(path.replace("季度复盘", "别的"))).toBe("not-read")
   })
 })
 

@@ -24,23 +24,8 @@ export const FILE_VIEWER_MAX_READS = 4
 
 // ---- 拒绝码(fail-closed 的枚举;renderer 据此选状态与文案,不解析散文)----
 
-export type FileViewerRefusal =
-  /** 路径不是安全的 workspace 相对路径(绝对、穿越、空段、NUL…)。 */
-  | "invalid-path"
-  | "not-found"
-  /** 目录输入(AC4:目录一律拒)。 */
-  | "not-a-file"
-  /** 叶子是 symlink(AC4:不跟随、不读取、不转交)。 */
-  | "symlink"
-  /** realpath 解析落在 workspace 之外(含父目录 symlink 逃逸)。 */
-  | "escapes-workspace"
-  /** 校验与 open 之间文件身份变化(替换竞态,AC4)。 */
-  | "identity-changed"
-  /** 超出该载体的预算(叠放载体 / 保存副本等整文件动作)。 */
-  | "too-large"
-  /** 并发会话上限。 */
-  | "busy"
-  | "read-failed"
+import type { FileViewerRefusal } from "../../../ext/host/shared/workspace-file"
+export type { FileViewerRefusal }
 
 // ---- 读取会话(有界 range 读,AC5)----
 

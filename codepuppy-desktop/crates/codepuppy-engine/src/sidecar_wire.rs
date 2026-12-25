@@ -8,7 +8,7 @@
 //!
 //! - Family 1 (`SidecarControlMessage`, host ⇄ sidecar lifecycle). The start, stop and
 //!   credential commands carry the TypeScript `SidecarControlMessage` body verbatim, `type`
-//!   included, so `parseSidecarCommand` (`packages/ui-mac/src/main/sidecar-protocol.ts`) accepts
+//!   included, so `parseSidecarCommand` (`packages/ext/host/main/sidecar-protocol.ts`) accepts
 //!   it; the envelope kind stays the native routing name. The other family-1 messages still
 //!   carry native bodies. The envelope `requestId` is the correlation id of requests such as the
 //!   write probe.
@@ -31,6 +31,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::path::PathBuf;
 
 use codepuppy_contracts::entities::{
     CanonicalDirectory, EngineGeneration, HostCodeAttemptId, IdError, PackageId, ServerEndpoint,
@@ -91,6 +92,8 @@ pub mod kind {
     pub const CREDENTIALS_PUBLISHED: &str = "credentials.published";
     pub const READY: &str = "ready";
     pub const HEARTBEAT: &str = "engine.heartbeat";
+    /// Only from an engine that has it, and only because `assets/pipe-parent-port.mjs` names it.
+    pub const PERMISSION_STEP: &str = "engine.permission.v1";
     pub const WRITE_PROBE: &str = "write-probe";
     pub const PROJECT_CONFIG_VIEW: &str = "project-config-view";
     pub const FATAL_STARTUP_ERROR: &str = "fatal-startup-error";
@@ -496,32 +499,33 @@ pub struct CredentialsSnapshot {
     pub credentials: CredentialsTable,
 }
 
-/// The proxy environment of an engine that leaves through the desktop's own policy proxy: a port of this
-/// computer that decides, connection by connection, where the engine may go, and that serves only those
-/// who present the credential minted for that engine. The profile of a fenced engine opens that port and
-/// no other.
-///
-/// This is never the proxy the user has set up, and carries neither its address nor its list of
-/// exceptions; those would lead a fenced engine to a port that is shut. Only macOS has such a fence.
-/// Anywhere else no engine is given one of these, and the user's own proxy settings stay in force.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+/// The proxy the user has set up, for what leaves the fence (`originalProxyEnvironment` of
+/// `execution-host.ts`). The fenced engine and everything else in its fence never hear of it: they leave
+/// through the desktop's own policy proxy, and the port of this one is shut for them. Without a fence no
+/// engine is given one of these, and the user's own proxy settings stay in force.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EgressProxyEnv {
-    proxy_url: String,
+    /// `None` for a user without one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proxy_url: Option<Redacted<String>>,
     bypass: Vec<String>,
 }
 
 impl EgressProxyEnv {
-    pub fn new(proxy_url: impl Into<String>, bypass: Vec<String>) -> Result<Self, WireError> {
-        let proxy_url = proxy_url.into();
-        let scheme = proxy_url.starts_with("http://") || proxy_url.starts_with("https://");
-        if !scheme || proxy_url.chars().any(char::is_whitespace) {
+    pub fn new(proxy_url: Redacted<String>, bypass: Vec<String>) -> Result<Self, WireError> {
+        let url = proxy_url.expose_secret();
+        if url.is_empty() || url.chars().any(char::is_whitespace) {
             return Err(WireError::InvalidField("proxy url"));
         }
         if bypass.iter().any(|host| host.is_empty() || host.chars().any(char::is_whitespace)) {
             return Err(WireError::InvalidField("proxy bypass"));
         }
-        Ok(Self { proxy_url, bypass })
+        Ok(Self { proxy_url: Some(proxy_url), bypass })
+    }
+
+    pub(crate) fn secrets(&self) -> impl Iterator<Item = &Redacted<String>> {
+        self.proxy_url.iter()
     }
 }
 
@@ -667,6 +671,7 @@ pub enum HostNotice {
     FenceRevision(FenceRevision),
     /// A credential table pushed after a renewal; the revision must be positive.
     Credentials(CredentialsSnapshot),
+    /// Holds for what leaves the fence from here on.
     EgressProxy(EgressProxyEnv),
     /// The host knows this engine from here on, under the generation of the pipe.
     NetworkAttached,
@@ -712,6 +717,27 @@ impl HostNotice {
 pub struct SidecarReady {
     pub listen_url: ServerEndpoint,
     pub engine_version: String,
+    pub runtime: EngineRuntime,
+}
+
+/// What a running engine says it runs in and is, from the inside.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineRuntime {
+    /// The version of its Node.
+    pub node: String,
+    /// The program of its process.
+    pub program: PathBuf,
+    /// Which build of a packaged engine it is.
+    pub build: Option<EngineBuild>,
+}
+
+/// One build of the packaged engine, and through what it asks models.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineBuild {
+    pub build_id: String,
+    pub sdk_mode: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -719,6 +745,61 @@ pub struct SidecarReady {
 pub struct EngineHeartbeat {
     pub monotonic_ms: u64,
     pub active_turns: u32,
+}
+
+/// Whether what a step's tools rest on still held from an earlier step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PermissionCache {
+    Hit,
+    /// Something had changed, and it was put together again.
+    Miss,
+    /// The policy's rules were not in place; the tools were judged for this step alone.
+    Bypass,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PermissionOutcome {
+    Ok,
+    Cancelled,
+    Failed,
+}
+
+/// `engine.permission.v1` (`packages/util/src/codepuppy-permission-timing.ts`): how long the engine took, by
+/// its own clock, to put together which tools the model may see and use in one model step.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PermissionStep {
+    /// The envelope's.
+    pub request_id: u64,
+    pub step_id: String,
+    pub duration_us: u64,
+    pub cache: PermissionCache,
+    pub outcome: PermissionOutcome,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PermissionStepBody {
+    step_id: String,
+    duration_us: u64,
+    cache_result: PermissionCache,
+    outcome: PermissionOutcome,
+}
+
+/// Longest name of a step that is taken; the engine's are message ids.
+const MAX_STEP_ID: usize = 128;
+
+impl PermissionStepBody {
+    /// A step id is a bare name: no text, path or anything else someone wrote.
+    fn check(self, request_id: u64) -> Result<PermissionStep, WireError> {
+        let Self { step_id, duration_us, cache_result: cache, outcome } = self;
+        let bare = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-');
+        if step_id.is_empty() || step_id.len() > MAX_STEP_ID || !step_id.bytes().all(bare) {
+            return Err(WireError::InvalidField("stepId"));
+        }
+        Ok(PermissionStep { request_id, step_id, duration_us, cache, outcome })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -2093,6 +2174,12 @@ pub fn decode_inbound(control: &InboundControl) -> Result<DecodedInbound, WireEr
         other => return Err(WireError::UnknownKind(other.to_owned())),
     };
     Ok(DecodedInbound { generation: control.generation, request_id: control.request_id, message })
+}
+
+/// Decodes the one diagnostic an engine may send, [`kind::PERMISSION_STEP`]. It is no message of the three
+/// families: nothing the engine does or asks for depends on it.
+pub fn decode_permission_step(control: &InboundControl) -> Result<PermissionStep, WireError> {
+    family2::<PermissionStepBody>(control)?.check(control.request_id)
 }
 
 #[derive(Deserialize)]

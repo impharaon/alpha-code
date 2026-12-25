@@ -1,7 +1,7 @@
 // REQ-062 T1 — 品牌转写纯函数(验收⑦:子串清单 × 上游底座真实样本 + 反例集)。
 // drift 锁:逐条断言 rule.from 仍逐字节存在于上游 .txt —— 上游 sync 改写这些句子时本测试变红,
 // 即 ADR-015 合并验证的机械化(与 sync tripwire 呼应,清单复核不再靠人肉记得)。
-// `#1665`:底座在 OpenCode 2 的 `packages/core/src/plugin/system-prompt/`(六份,由 `opencode.prompt.*` 插件按模型选)。
+// `#1665`:底座在 OpenCode 2 的 `packages/core/src/plugin/system-prompt/`(由 `opencode.prompt.*` 插件按模型选)。
 
 import { describe, expect, test } from "bun:test"
 import { readFileSync, readdirSync } from "node:fs"
@@ -22,8 +22,8 @@ describe("drift 锁 — 每条 from 子串仍存在于上游底座原文", () =>
 
 describe("rebrandSystem — 上游底座真实样本零残留", () => {
   // 这些底座不含任何「真实事物名」形态的 opencode(无 opencode.json / .opencode / @opencode)
-  // → 转写后应当一个 opencode 都不剩(大小写不敏感)。anthropic.txt 不自指,单列在下一条。
-  const BASES = ["session/runner/prompt/system.txt", ...["gpt.txt", "gpt-astra.txt", "trinity.txt", "kimi.txt", "meta.txt"].map((f) => `plugin/system-prompt/${f}`)]
+  // → 转写后应当一个 opencode 都不剩(大小写不敏感)。只追加一段、不自指的(anthropic / kimi / meta / meta-ember)单列在下一条。
+  const BASES = ["session/runner/prompt/system.txt", ...["gpt.txt", "gpt-6.2.txt", "gpt-astra.txt", "gpt-astra-6.3.txt", "trinity.txt"].map((f) => `plugin/system-prompt/${f}`)]
   for (const f of BASES) {
     test(`${f} 转写后零 opencode 痕迹 + 自称 Code Puppy`, () => {
       const src = read(f)
@@ -34,7 +34,7 @@ describe("rebrandSystem — 上游底座真实样本零残留", () => {
       expect(r.warnings).toEqual([]) // 全部命中,无残留告警
     })
   }
-  test("默认底座与全部六份按模型选的底座转写后都不含上游仓 / 文档指引,也不自称 OpenCode(anthropic.txt 原样即如此)", () => {
+  test("默认底座与全部按模型选的底座转写后都不含上游仓 / 文档指引,也不自称 OpenCode(只追加一段的几份原样即如此)", () => {
     for (const f of ["session/runner/prompt/system.txt", ...readdirSync(join(CORE_SRC, "plugin/system-prompt")).filter((name) => name.endsWith(".txt")).map((name) => `plugin/system-prompt/${name}`)]) {
       const out = rebrandSystem([read(f)]).system[0]!
       expect([f, out.includes("github.com/anomalyco"), out.includes("opencode.ai"), /opencode/i.test(out)]).toEqual([f, false, false, false])
@@ -64,8 +64,8 @@ describe("反例集 — 真实事物名与用户文本绝不误转", () => {
     expect(r.warnings.some((w) => w.includes("identity-line"))).toBe(true)
   })
   test("入参不被修改(纯函数)", () => {
-    const arr = ["You are OpenCode, an interactive general AI agent running on a user's computer."]
+    const arr = ["You are opencode, an interactive CLI tool that helps users with software engineering tasks."]
     rebrandSystem(arr)
-    expect(arr[0]).toContain("OpenCode")
+    expect(arr[0]).toContain("opencode")
   })
 })

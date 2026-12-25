@@ -1,8 +1,8 @@
 //! The door of a data root on systems with sockets in the file system.
 
-use std::fs::{DirBuilder, File};
+use std::fs::{DirBuilder, File, OpenOptions};
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -17,6 +17,9 @@ const SHARED: &str = "/tmp";
 pub(super) struct UnixSocketDoor {
     /// The data root. The lock is on the directory itself, so no copy of its name can miss it.
     root: PathBuf,
+    /// Whose it is.
+    user: u32,
+    folder: PathBuf,
     socket: PathBuf,
 }
 
@@ -25,17 +28,22 @@ impl UnixSocketDoor {
     pub(super) fn of(root: &Path, name: &str) -> io::Result<Self> {
         let user = std::fs::metadata(root)?.uid();
         let folder = Path::new(SHARED).join(format!("codepuppy-{user}"));
-        match DirBuilder::new().mode(0o700).create(&folder) {
+        let socket = folder.join(format!("{name}.sock"));
+        Ok(Self { root: root.to_owned(), user, folder, socket })
+    }
+
+    /// Makes sure that the folder is there and nobody else's: anyone may make one under its name.
+    pub(super) fn ready(&self) -> io::Result<()> {
+        match DirBuilder::new().mode(0o700).create(&self.folder) {
             Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
             _ => {}
         }
-        // Anyone may make a folder there under this name. One that is a link or somebody else's is not used.
-        let made = std::fs::symlink_metadata(&folder)?;
-        if !made.is_dir() || made.uid() != user {
+        // One that is a link or somebody else's is not used.
+        let made = std::fs::symlink_metadata(&self.folder)?;
+        if !made.is_dir() || made.uid() != self.user {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        restrict_directory_to_owner(&folder)?;
-        Ok(Self { root: root.to_owned(), socket: folder.join(format!("{name}.sock")) })
+        restrict_directory_to_owner(&self.folder)
     }
 
     #[cfg(test)]
@@ -48,12 +56,21 @@ impl Door for UnixSocketDoor {
     type Listener = UnixListener;
     type Stream = UnixStream;
 
-    fn lock_target(&self) -> io::Result<File> {
-        File::open(&self.root)
+    fn lock_target(&self) -> io::Result<Option<File>> {
+        File::open(&self.root).map(Some)
+    }
+
+    /// It stays there: whoever took it away would let two processes lock one of their own each.
+    fn stand_in(&self) -> Option<File> {
+        self.ready().ok()?;
+        let mut kept = OpenOptions::new();
+        kept.read(true).write(true).create(true).truncate(false).mode(0o600);
+        kept.open(self.socket.with_extension("lock")).ok()
     }
 
     fn open(&self) -> io::Result<(UnixListener, Vec<u8>)> {
-        // The lock is held: whoever bound this socket is gone.
+        self.ready()?;
+        // The place is this process's: whoever bound this socket is gone.
         self.remove();
         Ok((UnixListener::bind(&self.socket)?, Vec::new()))
     }
@@ -63,6 +80,7 @@ impl Door for UnixSocketDoor {
     }
 
     fn knock(&self) -> io::Result<(UnixStream, Vec<u8>)> {
+        self.ready()?;
         // The folder lets nobody else in, so there is nothing to know.
         Ok((UnixStream::connect(&self.socket)?, Vec::new()))
     }
@@ -72,7 +90,16 @@ impl Door for UnixSocketDoor {
         stream.set_write_timeout(Some(within))
     }
 
+    fn never_wait(stream: &UnixStream) -> io::Result<()> {
+        stream.set_nonblocking(true)
+    }
+
     fn remove(&self) {
         std::fs::remove_file(&self.socket).ok();
+    }
+
+    fn notes(&self) -> io::Result<PathBuf> {
+        self.ready()?;
+        Ok(self.socket.with_extension("children"))
     }
 }

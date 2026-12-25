@@ -32,7 +32,6 @@ use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
 
 use codepuppy_account::PlatformPurposeScope;
 use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, RunPhase, ScheduleSpec};
@@ -43,7 +42,7 @@ use codepuppy_contracts::entities::{
 use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::models::{ModelSource, SelectedInvalidReason, SendBlockReason};
 use codepuppy_contracts::ports::ClockPort;
-use codepuppy_contracts::primitives::{EpochFence, ResourceLease, Sha256Digest};
+use codepuppy_contracts::primitives::{EpochFence, Sha256Digest};
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_desktop::application::approval_desk::EngineControl;
 use codepuppy_desktop::application::extensions_host::{
@@ -63,7 +62,6 @@ use codepuppy_engine::sidecar_wire::{
 use codepuppy_engine::{HostReply, ManagedLimits, ManagedNodeRuntime, ProjectionOutcome, SidecarInbound};
 use codepuppy_extensions::governance::PackageRuntimeState;
 use codepuppy_extensions::supervisor::TripReason;
-use codepuppy_platform::{PtyError, PtyOutputChunk, PtySessionHandle, PtySessionSpec, PtySize, PtySupervisor};
 use codepuppy_storage::packages_db::{ComponentRecord, LedgerComponentKind, PackageInstall};
 use codepuppy_ui::host::{A11yRole, Env, Ime, Key, Mods, Runtime};
 use codepuppy_ui::{Message, Node, ThemeChoice, action_list_key};
@@ -199,7 +197,7 @@ fn the_account_entry_signs_in_renews_once_and_hands_over_to_another_account() {
 /// say the same. The picker stays open.
 fn assert_blocked(rt: &mut Runtime<WindowShell>, reason: SelectedInvalidReason, draft: &str) {
     let blocked = SendBlockReason::Selected(reason);
-    assert_eq!(host_of(rt).models_snapshot().send_block, Some(blocked));
+    assert_eq!(host_of(rt).window_models(id_of(rt)).send_block, Some(blocked));
     assert_eq!(says(rt, "models/selected-invalid"), Some(Message::selected_invalid(reason).key()));
     if !draft.is_empty() {
         fill(rt, "models/draft", draft);
@@ -230,7 +228,7 @@ fn the_models_entry_keeps_a_custom_endpoint_and_an_explicit_choice() {
     until(&mut rt, "the model of the endpoint", |rt| element(rt, "models/picker-option-custom").is_some());
     choose(&mut rt, "models/picker-option-custom", "lab-large");
     let lab = model_key(ModelSource::Custom, "my-lab", "lab-large");
-    assert_eq!(host.models_snapshot().selected, Some(lab.clone()));
+    assert_eq!(host.window_models(id_of(&rt)).selected, Some(lab.clone()));
     host.shutdown(PATIENCE);
     drop(rt);
     drop(host);
@@ -249,7 +247,7 @@ fn the_models_entry_keeps_a_custom_endpoint_and_an_explicit_choice() {
     assert!(!stored.contains("sk-g8-own-key"), "the key is not in the document");
     until(&mut rt, "the model of the endpoint", |rt| element(rt, "models/picker-option-custom").is_some());
     choose(&mut rt, "models/picker-option-custom", "lab-large");
-    assert_eq!(host.models_snapshot().send_block, None, "it can be used");
+    assert_eq!(host.window_models(id_of(&rt)).send_block, None, "it can be used");
 
     // The user signs in, picks a platform model, also for new chats, and the platform takes it back.
     go(&mut rt, Surface::Account);
@@ -258,8 +256,9 @@ fn the_models_entry_keeps_a_custom_endpoint_and_an_explicit_choice() {
     press(&mut rt, "models/picker");
     choose(&mut rt, "models/picker-option-platform", "DeepSeek V4 Pro");
     let pro = model_key(ModelSource::Platform, PLATFORM, "deepseek-v4-pro");
-    assert_eq!(host.models_snapshot().selected, Some(pro.clone()));
-    assert_eq!(host.models_snapshot().send_block, None);
+    assert_eq!(host.window_models(id_of(&rt)).selected, Some(pro.clone()));
+    // Another account has another engine, which the open picker has just started.
+    until(&mut rt, "the models of its engine", |rt| host_of(rt).window_models(id_of(rt)).send_block.is_none());
     go(&mut rt, Surface::Settings);
     press(&mut rt, "settings/tab-models");
     choose(&mut rt, "settings/new-chat-option", "DeepSeek V4 Pro");
@@ -269,8 +268,8 @@ fn the_models_entry_keeps_a_custom_endpoint_and_an_explicit_choice() {
     press(&mut rt, "account/refresh");
     let gone = SelectedInvalidReason::ProviderGone;
     go(&mut rt, Surface::Models);
-    assert_eq!(host.models_snapshot().selected, Some(pro), "the choice is the user's");
-    assert_eq!(host.models_snapshot().executable_target, None, "nothing takes its place");
+    assert_eq!(host.window_models(id_of(&rt)).selected, Some(pro), "the choice is the user's");
+    assert_eq!(host.window_models(id_of(&rt)).executable_target, None, "nothing takes its place");
     assert_eq!(text_of(&rt, "models/selected").as_deref(), Some("codepuppy/deepseek-v4-pro"));
     assert_blocked(&mut rt, gone, "say hello");
     go(&mut rt, Surface::Settings);
@@ -281,7 +280,7 @@ fn the_models_entry_keeps_a_custom_endpoint_and_an_explicit_choice() {
     choose(&mut rt, "settings/new-chat-option", "DeepSeek V4 Flash");
     go(&mut rt, Surface::Models);
     choose(&mut rt, "models/picker-option-platform", "DeepSeek V4 Flash");
-    assert_eq!(host.models_snapshot().send_block, None);
+    assert_eq!(host.window_models(id_of(&rt)).send_block, None);
     world.platform.state().without_credit.insert("acct_m".into());
     go(&mut rt, Surface::Account);
     press(&mut rt, "account/refresh");
@@ -432,36 +431,6 @@ fn the_conversation_entry_settles_one_answer_and_never_sends_twice() {
 
 // ── 4. workspace and preview ────────────────────────────────────────────────────────────────
 
-/// The terminals of Production with a plain shell: the user's own would read and write their files.
-struct PlainShells(Arc<dyn PtySupervisor>);
-
-impl PtySupervisor for PlainShells {
-    fn open(&self, lease: &ResourceLease, spec: &PtySessionSpec) -> Result<PtySessionHandle, PtyError> {
-        let env = vec![("PATH".into(), "/usr/bin:/bin".into())];
-        self.0.open(lease, &PtySessionSpec { program: "/bin/sh".into(), args: Vec::new(), env, ..spec.clone() })
-    }
-
-    fn write(&self, session: PtySessionHandle, input: &[u8]) -> Result<(), PtyError> {
-        self.0.write(session, input)
-    }
-
-    fn resize(&self, session: PtySessionHandle, size: PtySize) -> Result<(), PtyError> {
-        self.0.resize(session, size)
-    }
-
-    fn take_output(&self, session: PtySessionHandle) -> Result<Vec<PtyOutputChunk>, PtyError> {
-        self.0.take_output(session)
-    }
-
-    fn release(&self, session: PtySessionHandle, grace: Duration) -> Result<(), PtyError> {
-        self.0.release(session, grace)
-    }
-
-    fn shutdown(&self, deadline: Instant) -> usize {
-        self.0.shutdown(deadline)
-    }
-}
-
 /// Opens a terminal in the window and returns the process of its shell.
 fn terminal(rt: &mut Runtime<WindowShell>) -> u32 {
     press(rt, "workspace/terminal-new");
@@ -475,6 +444,8 @@ fn told(rt: &mut Runtime<WindowShell>, line: &str, answers: impl Fn(&str) -> boo
     fill(rt, "workspace/folder-input", line);
     press(rt, "workspace/terminal-send");
     let answer = |rt: &Runtime<WindowShell>| {
+        // The page draws the output from the first thing the shell wrote on.
+        node(rt, "workspace/terminal-output")?;
         let output = value(rt, "workspace/terminal-output");
         output.lines().map(str::trim).find(|line| answers(line)).map(str::to_owned)
     };
@@ -1125,6 +1096,19 @@ fn chinese_is_composed_chosen_given_up_and_sent_as_it_was_written() {
     world.nothing_left_this_computer();
 }
 
+/// Goes to `surface` with the keyboard alone: Tab to what leads there, and the space bar.
+fn go_by_keyboard(rt: &mut Runtime<WindowShell>, surface: Surface) {
+    let mode = match surface {
+        Surface::Workspace => Some(Surface::Conversation),
+        Surface::Account | Surface::Models => Some(Surface::Settings),
+        _ => None,
+    };
+    for way in mode.into_iter().chain([surface]) {
+        tab_to(rt, way.tab_key());
+        type_text(rt, " ");
+    }
+}
+
 /// AC-04, AC-05: every page is reached with the keyboard alone, in a light and in a dark system, and a
 /// screen reader hears a role and a name for everything it can operate.
 #[test]
@@ -1138,20 +1122,13 @@ fn every_page_is_operated_by_keyboard_and_named_for_a_screen_reader() {
         assert_eq!(host.presented(id_of(&rt)).unwrap().system_dark, dark);
         let mut pages = Vec::new();
         for surface in Surface::ALL {
-            // The arrows move among the pages and open none; the space bar does.
-            let selected = host.window(id_of(&rt)).unwrap().surface.tab_key();
-            tab_to(&mut rt, selected);
-            for _ in Surface::ALL {
-                if focused(&rt).as_deref() == Some(surface.tab_key()) {
-                    break;
-                }
-                key(&mut rt, Key::Right, Mods::NONE);
-            }
-            type_text(&mut rt, " ");
-            assert_eq!(host.window(id_of(&rt)).unwrap().surface, surface, "the arrows lead to it");
-            let tab = a11y_node(&rt, surface.tab_key()).unwrap();
-            assert_eq!((tab.role(), tab.is_selected()), (A11yRole::Tab, Some(true)), "{surface:?}");
-            assert!(tab.label().is_some_and(|label| !label.trim().is_empty()), "{surface:?} has no label");
+            go_by_keyboard(&mut rt, surface);
+            assert!(host.shows(id_of(&rt), surface), "Tab leads to it");
+            let way = a11y_node(&rt, surface.tab_key()).unwrap();
+            assert!(way.label().is_some_and(|label| !label.trim().is_empty()), "{surface:?} has no label");
+            // What leads to a page says that it is shown; the toggle of the rail, that it is open.
+            let is_shown = if surface == Surface::Workspace { way.is_expanded() } else { way.is_selected() };
+            assert_eq!((way.role(), is_shown), (A11yRole::Button, Some(true)), "{surface:?}");
             assert_accessible(&rt);
             pages.push(rendered(&rt));
         }
@@ -1163,9 +1140,14 @@ fn every_page_is_operated_by_keyboard_and_named_for_a_screen_reader() {
         assert_eq!((field.label(), field.value()), (Some("Font size"), Some("14")));
         assert_eq!(element(&rt, "settings/font-size").unwrap().role, "textbox");
         tab_to(&mut rt, "settings/theme-option#0");
-        key(&mut rt, Key::Down, Mods::NONE);
-        key(&mut rt, Key::Enter, Mods::NONE);
-        assert_eq!(host.window(id_of(&rt)).unwrap().theme, ThemeChoice::Light);
+        // It is saved for every window, so the last pick gives the next one the system's look back.
+        for (arrow, scheme) in [(Key::Down, ThemeChoice::Light), (Key::Up, ThemeChoice::System)] {
+            key(&mut rt, arrow, Mods::NONE);
+            key(&mut rt, Key::Enter, Mods::NONE);
+            host.flush_background();
+            refresh(&mut rt);
+            assert_eq!(host.presented(id_of(&rt)).unwrap().theme.choice, scheme);
+        }
         host.close_window(id_of(&rt));
         drawn_as.push(pages);
     }
@@ -1201,7 +1183,12 @@ fn two_windows_share_the_account_and_keep_everything_else_apart() {
     drop(rt);
     refresh(&mut other);
     assert_eq!(value(&other, COMPOSER), "from the second");
-    // It chose no model yet, which the chat says instead of doing nothing.
+    // It chose no model, and the platform took back the one new chats run on: the chat says so instead of
+    // doing nothing.
+    world.platform.state().models.retain(|model| model != "deepseek-v4-flash");
+    go(&mut other, Surface::Account);
+    press(&mut other, "account/refresh");
+    go(&mut other, Surface::Conversation);
     press(&mut other, "conversation/send");
     assert!(element(&other, WINDOW_ERROR_KEY).is_some());
     assert_eq!(world.engine.prompts_of("from the second"), 0);
@@ -1263,7 +1250,6 @@ fn an_engine_process_that_asks_for_one_kind_of_item_gets_no_other() {
     let node = std::env::split_paths(&path).map(|folder| folder.join("node")).find(|file| file.is_file());
     let node = node.expect("the live test needs `node` on PATH");
     let world = World::new("g8-kinds");
-    write_engine_models(&world.root.compose(), &[(BYOK, "deepseek-chat")]);
     let folder = std::fs::canonicalize(&world.folder.path).unwrap();
     let guard = host_code("guard");
     let ask = |id: u32, kind: &str| json!({ "type": "codepuppy.hub.status.request", "id": id, "directory": folder, "kind": kind });
@@ -1301,19 +1287,14 @@ fn an_engine_process_that_asks_for_one_kind_of_item_gets_no_other() {
         memory_inject_disabled: false,
     };
     let roots = EngineStorageRoots::IsolatedUnderDataRoot;
-    let activator = Arc::new(ManagedEngineActivator::new(&world.root.layout(), &roots, config).unwrap());
-    let host = world.compose_with(activator.clone()).desktop_host(world.config(Some(world.directory())));
+    let instance = world.root.claim();
+    let activator =
+        Arc::new(ManagedEngineActivator::new(&world.root.layout(), &roots, config, instance.ownership()).unwrap());
+    let host = world.compose_on(activator.clone(), instance).desktop_host(world.config(Some(world.directory())));
     let mut rt = window(&host, Surface::Models);
     install_plugin(&world, &host, &guard);
+    // Nobody knows yet which models there are: the engine is asked.
     press(&mut rt, "models/picker");
-    // The user's own key of the provider, which is the first one listed.
-    press(&mut rt, "models/byok-missing#0:edit");
-    fill(&mut rt, "models/custom-key", "sk-own");
-    press(&mut rt, "models/byok-save");
-    until(&mut rt, "the key", |rt| rt.find("models/byok-configured#0:edit").is_some());
-    press(&mut rt, "models/picker-option-byok");
-    fill(&mut rt, "models/draft", "hello engine");
-    press(&mut rt, "models/send");
     until(&mut rt, "the engine", |_| activator.process(EnginePurpose::Interactive).is_some());
     let told = || -> Vec<Value> {
         let output = activator.process(EnginePurpose::Interactive).unwrap().output();

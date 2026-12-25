@@ -14,7 +14,7 @@ import {
 import { dirname, isAbsolute, join, relative, sep } from "node:path"
 import { fileURLToPath } from "node:url"
 import type { PackageInstall } from "./packages-store/packages"
-import type { HostCodeError } from "../shared/host-code"
+import type { HostCodeError } from "../../../ext/host/shared/host-code"
 
 export class HostCodeFailure extends Error {
   constructor(readonly code: HostCodeError) {

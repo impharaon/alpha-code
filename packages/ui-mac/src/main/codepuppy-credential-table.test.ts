@@ -1,4 +1,4 @@
-import { layoutPaths } from "./user-data-layout"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
 import { resolveEngineStoragePaths } from "./engine-paths"
 // SPEC-stored-credentials-fence §4.3 / §4.5(实现期修订 2,片 ③ 审查 Minor 1 / 3):main 的存放点清单 mainCredentialLayout 与读表
 // buildCredentialTable —— 测的就是这两个生产函数,不是另拼的一份清单。官方连接器运行期目录的路径恒按纯计算列入:工作区真源里有一个项目的文件夹包含系统临时
@@ -9,12 +9,12 @@ import { createHash } from "node:crypto"
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
-import { __resetCodePuppyEnvironmentForTests, initCodePuppyEnvironment, tryGetCodePuppyEnvironment } from "./codepuppy-environment"
+import { __resetCodePuppyEnvironmentForTests, initCodePuppyEnvironment, tryGetCodePuppyEnvironment } from "../../../ext/host/main/codepuppy-environment"
 import { buildCredentialTable, mainCredentialLayout } from "./codepuppy-credential-table"
-import { codepuppyGlobalRoot } from "./engine-config-truth"
+import { codepuppyGlobalRoot } from "../../../ext/host/main/engine-config-truth"
 import { officialRuntimeParent } from "./official-connector-recipes"
 import { planProcessFence } from "./process-fence-plan"
-import { processFenceWriteRules } from "./process-fence-profile"
+import { processFenceWriteRules } from "../../../ext/host/main/process-fence-profile"
 
 const tmp = realpathSync.native(mkdtempSync(join(tmpdir(), "cp-credential-table-")))
 const userData = join(tmp, "userdata")

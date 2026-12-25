@@ -18,11 +18,11 @@
 // 本文件由同名 `.test.ts` 宿主起独立 `bun test` 子进程跑。HOME / XDG 全在临时沙箱里,绝不碰 owner 的数据目录。
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import fs from "node:fs"
-import { assertEngineSandboxed, engineSandbox } from "../../test-component/engine-sandbox"
+import { assertEngineSandboxed, engineSandbox } from "../../../ext/test-fixtures/engine-sandbox"
 import { codepuppyEngine, type Running } from "../../test-component/codepuppy-engine"
 import { handOverCredentials } from "../../test-component/credential-table"
-import { PLATFORM_API_KEY_PLACEHOLDER } from "./codepuppy-models"
-import { applyPlatformCredentialsHot, secretFilePath, syncSecretFiles } from "./codepuppy-secret-files"
+import { PLATFORM_API_KEY_PLACEHOLDER } from "../../../ext/host/main/codepuppy-models"
+import { applyPlatformCredentialsHot, secretFilePath, syncSecretFiles } from "../../../ext/host/main/codepuppy-secret-files"
 
 const sandbox = engineSandbox()
 const TOKEN_A = `SENTINEL-HOT-APPLY-A-${crypto.randomUUID()}`

@@ -12,7 +12,7 @@ const handlers = new Map<string, (...args: unknown[]) => unknown>()
 const dialogCalls: unknown[] = []
 const appEvents = new EventEmitter()
 // A real repository PNG; Electron itself is the native boundary in this IPC integration test.
-const imageBytes = readFileSync(join(import.meta.dir, "../../icons/dev/32x32.png"))
+const imageBytes = readFileSync(join(import.meta.dir, "../../../../codepuppy-desktop/apps/desktop/icons/dev/32x32.png"))
 const copiedImages: unknown[] = []
 let savePath: string | undefined
 

@@ -16,9 +16,10 @@ use codepuppy_contracts::entities::WindowId;
 use codepuppy_contracts::primitives::RevisionToken;
 use codepuppy_workspace::{MemoryEntryId, MemoryError, MemoryProjection, MemoryScope};
 
+use super::HostError;
 use super::background::TICK_EVERY;
 use crate::composition::local::{DesktopMemory, MemoryContext};
-use crate::runtime::{DrainOutcome, LaneOutcome, SerialLane};
+use crate::runtime::{LaneGauge, LaneOutcome, LeftWork, SerialLane, TaskSubmitError, WriteGate};
 
 /// Memory jobs that can wait for the worker at once; a full queue refuses instead of blocking.
 pub const QUEUE_CAPACITY: usize = 64;
@@ -65,24 +66,23 @@ pub struct MemoryDone {
     /// The text an edit wrote, so the window can tell whether it typed more meanwhile.
     pub saved_text: Option<String>,
     /// The projection after the job, at the revision it names.
-    pub result: Result<MemoryProjection, MemoryError>,
+    pub result: Result<MemoryProjection, HostError>,
 }
 
 impl MemoryDone {
-    /// A job that was not accepted, or that the worker ended before: a write of it is guarded by
-    /// the revision it named, so making it again never overwrites one that did land.
-    fn refused(seq: u64, job: MemoryJob) -> MemoryDone {
-        let error = match job.request {
-            MemoryRequest::Read => MemoryError::ReadFailed,
-            MemoryRequest::Edit { .. } | MemoryRequest::Confirm { .. } | MemoryRequest::Dismiss { .. } => {
-                MemoryError::WriteFailed
-            }
-        };
+    /// A job the worker ended on: nobody can say what became of it. A write is guarded by the revision it
+    /// named, so making it again never overwrites one that did land.
+    fn interrupted(seq: u64, job: MemoryJob) -> MemoryDone {
         let saved_text = match job.request {
             MemoryRequest::Edit { text, .. } => Some(text),
-            _ => None,
+            MemoryRequest::Read | MemoryRequest::Confirm { .. } | MemoryRequest::Dismiss { .. } => None,
         };
-        MemoryDone { purpose: job.purpose, seq, scope: job.scope, saved_text, result: Err(error) }
+        MemoryDone { purpose: job.purpose, seq, scope: job.scope, saved_text, result: Err(HostError::Interrupted) }
+    }
+
+    /// The same job, which never began.
+    fn not_begun(self, reason: TaskSubmitError) -> MemoryDone {
+        MemoryDone { result: Err(reason.into()), ..self }
     }
 }
 
@@ -101,23 +101,26 @@ fn run(memory: &DesktopMemory, seq: u64, job: MemoryJob) -> MemoryDone {
             (None, memory.delete(&scope, &expected, &[id]).map(|outcome| outcome.projection))
         }
     };
-    MemoryDone { purpose, seq, scope, saved_text, result }
+    MemoryDone { purpose, seq, scope, saved_text, result: result.map_err(HostError::Memory) }
 }
 
 /// [`run`], and what engines read of the memory follows it. A write they would not hear of did not
 /// work for the user: a memory that was removed would still be told. A read shows what is stored.
 fn run_and_carry(memory: &DesktopMemory, context: Option<&MemoryContext>, seq: u64, job: MemoryJob) -> MemoryDone {
     let mut done = run(memory, seq, job);
-    let told = context.is_none_or(|context| context.refresh().is_ok());
-    if !told && matches!(done.purpose, MemoryPurpose::Write(_)) && done.result.is_ok() {
-        done.result = Err(MemoryError::WriteFailed);
+    let untold = context.and_then(|context| context.refresh().err());
+    if let Some(failure) = untold
+        && matches!(done.purpose, MemoryPurpose::Write(_))
+        && done.result.is_ok()
+    {
+        done.result = Err(MemoryError::WriteFailed(Some(failure)).into());
     }
     done
 }
 
 /// The host's handle on the background memory worker.
 pub struct MemoryWorker {
-    /// Each accepted job is kept as the refusal it becomes if the worker ends before it. Bringing the
+    /// Each accepted job is kept as what it becomes if the worker ends before it. Bringing the
     /// files of the engines up to date is nobody's job and ends in nothing.
     lane: SerialLane<Option<MemoryDone>, Option<MemoryDone>>,
     memory: Arc<DesktopMemory>,
@@ -132,8 +135,9 @@ pub struct MemoryWorker {
 }
 
 impl MemoryWorker {
-    pub fn start(memory: Arc<DesktopMemory>) -> MemoryWorker {
-        let lane = SerialLane::start("codepuppy-memory-worker", QUEUE_CAPACITY);
+    /// Starts the worker on the memory that lies behind `writes`.
+    pub fn start(memory: Arc<DesktopMemory>, writes: Arc<WriteGate>) -> MemoryWorker {
+        let lane = SerialLane::start_behind("codepuppy-memory-worker", QUEUE_CAPACITY, Some(writes));
         MemoryWorker { lane, memory, context: None, looked: None, local: Vec::new(), seq: 0 }
     }
 
@@ -148,8 +152,9 @@ impl MemoryWorker {
 
     /// Queues a refresh of what engines read when the settings or the open projects changed, and a look
     /// at the memory files themselves every [`TICK_EVERY`]. A lane that is full or busy has jobs before
-    /// it that refresh as well. Nothing is read or written here.
-    fn follow(&mut self) {
+    /// it that refresh as well. Nothing is read or written here. The host asks for it whenever it takes the
+    /// results, but not while a clear removes what this would write.
+    pub fn follow(&mut self) {
         let Some(context) = self.context.clone() else { return };
         let due = context.take_due();
         let rested = self.lane.pending() == 0 && self.looked.is_none_or(|looked| looked.elapsed() >= TICK_EVERY);
@@ -169,10 +174,11 @@ impl MemoryWorker {
     pub fn submit(&mut self, job: MemoryJob) {
         self.seq += 1;
         let (memory, context, seq) = (Arc::clone(&self.memory), self.context.clone(), self.seq);
-        let refused = MemoryDone::refused(seq, job.clone());
+        let interrupted = MemoryDone::interrupted(seq, job.clone());
         let run = move || Some(run_and_carry(&memory, context.as_deref(), seq, job));
-        if self.lane.submit(Some(refused.clone()), run).is_err() {
-            self.local.push(refused);
+        if let Err(refused) = self.lane.submit(Some(interrupted), run) {
+            let (meta, reason) = (refused.meta, refused.reason);
+            self.local.extend(meta.map(|done| done.not_begun(reason)));
         }
     }
 
@@ -180,7 +186,8 @@ impl MemoryWorker {
         let mut ready = std::mem::take(&mut self.local);
         ready.extend(ended.into_iter().filter_map(|outcome| match outcome {
             LaneOutcome::Completed { result, .. } => result,
-            LaneOutcome::Aborted { meta: refused } => refused,
+            LaneOutcome::Aborted { meta: interrupted } => interrupted,
+            LaneOutcome::NotBegun { meta } => meta.map(|done| done.not_begun(TaskSubmitError::WorkerStopped)),
         }));
         ready.sort_by_key(|done| done.seq);
         ready
@@ -188,7 +195,6 @@ impl MemoryWorker {
 
     /// Results that are ready now, in submission order. Never waits.
     pub fn drain(&mut self) -> Vec<MemoryDone> {
-        self.follow();
         let ended = self.lane.drain();
         self.settled(ended)
     }
@@ -196,16 +202,21 @@ impl MemoryWorker {
     /// Waits for every queued job and returns all results. Off the frame path only: tests, the
     /// headless smoke run, a data clear and shutdown.
     pub fn finish(&mut self) -> Vec<MemoryDone> {
-        self.follow();
         let ended = self.lane.finish();
         self.settled(ended)
     }
 
-    /// [`Self::finish`] for as long as `deadline` allows; the jobs left are counted. For the end of
-    /// the application.
-    pub fn finish_until(&mut self, deadline: Instant) -> DrainOutcome<MemoryDone> {
-        let DrainOutcome { ended, unconfirmed } = self.lane.finish_until(deadline);
-        DrainOutcome { ended: self.settled(ended), unconfirmed }
+    /// [`Self::finish`] for as long as `deadline` allows. For the end of the application.
+    pub fn finish_until(&mut self, deadline: Instant) -> Vec<MemoryDone> {
+        let ended = self.lane.finish_until(deadline);
+        self.settled(ended)
+    }
+
+    /// How every job ended that is left once the worker was stopped, counted in `left`.
+    pub fn end(&mut self, left: &mut LeftWork) -> Vec<MemoryDone> {
+        let ended = self.lane.end();
+        left.count(&ended);
+        self.settled(ended)
     }
 
     /// Accepts nothing more; what was accepted still runs.
@@ -216,6 +227,11 @@ impl MemoryWorker {
     /// Waits until `deadline` for the worker to end and leaves it behind if it does not.
     pub fn stop_until(&mut self, deadline: Instant) -> bool {
         self.lane.stop_until(deadline)
+    }
+
+    /// Where the worker's jobs are, for the diagnostics.
+    pub fn gauge(&self) -> Arc<LaneGauge> {
+        self.lane.gauge()
     }
 
     /// Jobs queued and not yet drained.
@@ -275,7 +291,7 @@ mod tests {
         let store = ThreadNotingStore::default();
         let memory =
             DesktopMemory::new(MemoryPortsBox(Box::new(store.clone())), SharedClock(Arc::new(SystemClock::new())));
-        let mut worker = MemoryWorker::start(Arc::new(memory));
+        let mut worker = MemoryWorker::start(Arc::new(memory), Arc::default());
         let window = WindowId::new(1);
         let read = MemoryJob {
             purpose: MemoryPurpose::Observe(None),
@@ -339,7 +355,7 @@ mod tests {
         let files = Files::default();
         let memory =
             DesktopMemory::new(MemoryPortsBox(Box::new(files.clone())), SharedClock(Arc::new(SystemClock::new())));
-        let mut worker = MemoryWorker::start(Arc::new(memory));
+        let mut worker = MemoryWorker::start(Arc::new(memory), Arc::default());
         let project = |id| MemoryScope::Project(ProjectId::new(id).unwrap());
         let scopes = [MemoryScope::UserPrivate, project("one"), project("two")];
         for (scope, text) in scopes.iter().zip(["- [x] mine", "- [x] of one", "- [x] of two"]) {

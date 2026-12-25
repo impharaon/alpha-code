@@ -113,13 +113,13 @@ pub fn plan_instructions(capabilities: SessionCapabilities) -> Result<Perception
 mod tests {
     use super::*;
 
-    /// What `script` prints, run with Bun from `packages/ui-mac` on the published sources. Bun is found
+    /// What `script` prints, run with Bun from `packages/ext` on the published sources. Bun is found
     /// through `BUN`, else on the `PATH`.
     fn published(script: &str) -> serde_json::Value {
         let bun = std::env::var_os("BUN").unwrap_or_else(|| "bun".into());
         let output = std::process::Command::new(bun)
             .args(["-e", script])
-            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../packages/ui-mac"))
+            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../packages/ext"))
             .output()
             .expect("the published sources need Bun");
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
@@ -130,8 +130,8 @@ mod tests {
     fn every_engine_is_told_what_the_published_sources_say() {
         let published = published(
             "import { CLOUD_NATIVE_TOOLS } from '../schema/src/codepuppy-cloud-tools'
-             import { CODEPUPPY_BEHAVIOR_MD } from './src/main/codepuppy-behavior'
-             import { buildCodePuppyCapabilities, buildCodePuppyIdentity } from './src/main/codepuppy-identity'
+             import { CODEPUPPY_BEHAVIOR_MD } from './host/main/codepuppy-behavior'
+             import { buildCodePuppyCapabilities, buildCodePuppyIdentity } from './host/main/codepuppy-identity'
              const bits = [false, true]
              const identities = bits.flatMap((killed) => bits.flatMap((ready) => bits.map((computerUse) =>
                buildCodePuppyIdentity(

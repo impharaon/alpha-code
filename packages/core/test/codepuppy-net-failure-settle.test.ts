@@ -7,16 +7,17 @@
 //   · refused — the real @opencode/ai RequestExecutor over fetch, sent to a local port that was just closed;
 //   · dns     — the same executor's mapping, fed Node's undici shape (`TypeError: fetch failed` caused by the
 //               getaddrinfo error), the runtime the engine has in Electron's utilityProcess;
-//   · timeout — the AI package's own TransportError class with the fields route/transport/http.ts:99 sets when no
-//               response headers arrive in time (code "Timeout", no cause).
+//   · timeout — the AI package's own Timeout class with the fields packages/ai/src/route/executor.ts `timeoutError` sets
+//               when no response headers arrive in time (scope "headers", no cause).
 // Red if the Transport branch stops calling the classifier or stops prefixing (the first three read nothing back), or
 // prefixes what the classifier does not attribute (the last one).
 import { describe, expect, test } from "bun:test"
 import { createServer, type AddressInfo } from "node:net"
-import { Effect } from "effect"
+import { Effect, Layer } from "effect"
 import { HttpClientRequest } from "effect/http"
-import { AIError, TransportError } from "@opencode/ai/effect"
-import { RequestExecutor } from "@opencode/ai/route"
+import { AIError } from "@opencode/ai/effect"
+import { RequestExecutor } from "../../ai/src/route/executor"
+import { BodyTimeoutError } from "../../ai/src/route/executor-service"
 import { parseFailureCode } from "@opencode/schema/codepuppy-net-failure"
 import { toSessionError } from "@opencode/core/session/to-session-error"
 import { __resetCodePuppyBootstrapForTests, publishCodePuppyBootstrap } from "@opencode/util/codepuppy-bootstrap"
@@ -37,13 +38,13 @@ const send = (url: string, fetch?: typeof globalThis.fetch) =>
     Effect.gen(function* () {
       const executor = yield* RequestExecutor.Service
       return yield* executor.execute(HttpClientRequest.post(url), RequestExecutor.withFetch(fetch)).pipe(Effect.flip)
-    }).pipe(Effect.provide(RequestExecutor.fetchLayer)),
+    }).pipe(Effect.provide(RequestExecutor.layer.pipe(Layer.provide(RequestExecutor.fetchHttp)))),
   )
 
 describe("#1572 settle: a model request's network failure carries Code Puppy's layer", () => {
   test("a refused request settles as provider.transport with tcp ahead of upstream's text", async () => {
     const failure = await send(`http://127.0.0.1:${await closedPort()}/v1/chat/completions`)
-    expect(failure.reason._tag).toBe("Transport")
+    expect(failure.reason._tag).toBe("Network")
     const error = toSessionError(failure)
     expect(error.type).toBe("provider.transport")
     // DESIGN-v033-plugins-preview-office §4.3:请求的主机名随层一起写进前缀。
@@ -68,11 +69,10 @@ describe("#1572 settle: a model request's network failure carries Code Puppy's l
 
   test("the request's own header timer settles as timeout", () => {
     const failure = new AIError({
-      reason: new TransportError({
+      reason: new AIError.Timeout({
         message: "Timed out waiting for response headers",
-        transport: "http",
         operation: "request",
-        code: "Timeout",
+        scope: "headers",
         url: "https://api.example.test/v1/chat/completions",
       }),
     })
@@ -81,9 +81,18 @@ describe("#1572 settle: a model request's network failure carries Code Puppy's l
     expect(parseFailureCode(error.message)).toEqual({ code: "timeout", host: "api.example.test", text: "Timed out waiting for response headers" })
   })
 
+  // The real body limit: headers arrive, then the stream stalls. Red if a stalled reply settles without its cause.
+  test("a reply that stalls after its headers settles as timeout", () => {
+    const cause = new BodyTimeoutError("chunk", 100)
+    const failure = new AIError({
+      reason: new AIError.Timeout({ message: cause.message, cause, operation: "read", scope: "chunk", timeoutMs: 100, url: "https://api.example.test/v1/chat/completions" }),
+    })
+    expect(parseFailureCode(toSessionError(failure).message)).toEqual({ code: "timeout", host: "api.example.test", text: cause.message })
+  })
+
   test("a transport failure the classifier does not attribute keeps upstream's text, with no code", () => {
     const error = toSessionError(
-      new AIError({ reason: new TransportError({ message: "Provider unavailable", transport: "http", operation: "request" }) }),
+      new AIError({ reason: new AIError.Network({ message: "Provider unavailable", transport: "http", operation: "request" }) }),
     )
     expect(error).toEqual({ type: "provider.transport", message: "Provider unavailable" })
     expect(parseFailureCode(error.message)).toBeUndefined()
@@ -91,11 +100,10 @@ describe("#1572 settle: a model request's network failure carries Code Puppy's l
 
   test("a URL the request cannot parse carries the layer without a host", () => {
     const failure = new AIError({
-      reason: new TransportError({
+      reason: new AIError.Timeout({
         message: "Timed out waiting for response headers",
-        transport: "http",
         operation: "request",
-        code: "Timeout",
+        scope: "headers",
         url: "not a url",
       }),
     })

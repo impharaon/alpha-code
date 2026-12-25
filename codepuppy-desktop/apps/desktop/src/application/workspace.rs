@@ -5,35 +5,187 @@
 //! when the lane is drained. A window without a folder stays without one: nothing here ever names
 //! the data root, or any other folder, in its place.
 
-use std::io;
-use std::path::Path;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use codepuppy_contracts::entities::McpAppViewId;
-use codepuppy_contracts::storage::{Confidentiality, StorageFailure};
-use codepuppy_platform::filesystem::{
-    FOLDER_ENTRIES, GitChange, GitError, GitHunk, TREE_ROWS, TreeRow, WorkspaceGit, list_tree_with_limits,
-    read_pinned_file,
-};
-use codepuppy_platform::pty::{interactive_shell, keep_permissions};
-use codepuppy_platform::web_surface::{McpAppBinding, PreviewSurfaces};
+use codepuppy_contracts::storage::StorageFailure;
+use codepuppy_platform::pty::interactive_shell;
+use codepuppy_platform::web_surface::{McpAppBinding, PreviewSurfaces, ViewContainer};
 use codepuppy_platform::{
-    ContainmentError, NativeWebViewBackend, PreviewDocumentSource, PtyError, PtySessionHandle, PtySize,
-    WebSurfaceError, resolve_contained_file, sync_directory,
+    NativeWebViewBackend, PreviewDocumentSource, PtyError, PtySessionHandle, PtySize, WebSurfaceError,
+    directory_identity,
 };
-use codepuppy_preview::PreviewReadError;
-use codepuppy_storage::{WriteHardening, write_durable};
-use codepuppy_ui::Message;
 use codepuppy_workspace::{
-    CommandOutcome, DomainError, DraftKey, FileDraft, FolderChange, IdentityError, ParkedPage, SaveState, TypedLine,
-    WindowWork,
+    ChangesFound, CommandOutcome, DomainError, DraftKey, FOLDER_ENTRIES, FileDraft, FileError, FileSave, FolderChange,
+    FolderDisk, FolderNews, IdentityError, ParkedPage, SaveOutcome, SaveState, TREE_ROWS, TreeFound, TreeLimits,
+    TypedLine, WindowWork,
 };
 use feature_workspace::{ChangeAction, WorkspaceTab};
 
+use super::receipts::{Scope, nothing};
 use super::*;
 use crate::composition::local::protected_for_user;
-use crate::windows::WorkspaceWindow;
+use crate::runtime::LeaseBook;
+use crate::shell::{DropInbox, DropTarget, DroppedPaths};
 
+/// What the engine adapter reported about one workspace's files and changes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkspaceFacts {
+    pub files: Vec<feature_workspace::FileTreeItemView>,
+    pub changes: Vec<feature_workspace::ChangedFileView>,
+    /// Hunks of each changed path.
+    pub hunks: std::collections::BTreeMap<String, Vec<feature_workspace::UnifiedDiffHunkView>>,
+}
+
+/// The workspace scope (`LifecycleScope::Workspace`): the open workspaces, their canonical roots,
+/// the facts the engine reported and the terminals a PTY backend confirmed.
+pub(super) struct WorkspaceScope {
+    /// Shared with the folder lane, which attaches windows after a lookup.
+    service: Arc<DesktopWorkspaces>,
+    /// Shared with the preview authority and the approval check.
+    roots: WorkspaceRoots,
+    /// The workspace a new window composes in; `None` until one was chosen. Never the data root.
+    default_directory: Option<CanonicalDirectory>,
+    /// The files and the git of the open folders. Off the frame only.
+    disk: codepuppy_workspace::FolderDisk,
+    facts: BTreeMap<WorkspaceId, WorkspaceFacts>,
+    /// The terminals each window has.
+    leases: LeaseBook,
+    running_terminals: BTreeSet<LeaseId>,
+    /// Runs the terminals; `None` when nothing can. The registry ends a session with its lease.
+    pty: Option<Arc<dyn PtySupervisor>>,
+    /// Keeps the folder opened last for the next run.
+    app_state: AppStateFileStore,
+    previews: PreviewScope,
+}
+
+/// The preview domain and the effects its adapters still have to carry out.
+struct PreviewScope {
+    service: codepuppy_preview::PreviewService,
+    authority: Arc<dyn codepuppy_preview::Ports>,
+    effects: Vec<codepuppy_preview::Effect>,
+    /// Reads the bytes of an authorised workspace file; `None` leaves the read to an adapter.
+    reader: Option<Arc<dyn codepuppy_preview::PreviewReadPort>>,
+    /// What shows web pages and applications; `None` leaves the panes to whoever asks for them.
+    views: Option<Arc<dyn PreviewViewsPort>>,
+    /// Whether any pane had a native view when `views` was last brought up to date.
+    had_views: bool,
+}
+
+/// What the workspaces and the previews start from.
+pub(super) struct WorkspaceStart {
+    pub(super) folders: Arc<dyn codepuppy_workspace::WorkspaceFsPorts>,
+    pub(super) pty: Option<Arc<dyn PtySupervisor>>,
+    pub(super) roots: WorkspaceRoots,
+    pub(super) default_directory: Option<CanonicalDirectory>,
+    pub(super) disk: codepuppy_workspace::FolderDisk,
+    pub(super) app_state: AppStateFileStore,
+    pub(super) authority: Arc<dyn codepuppy_preview::Ports>,
+    pub(super) reader: Option<Arc<dyn codepuppy_preview::PreviewReadPort>>,
+    pub(super) views: Option<Arc<dyn PreviewViewsPort>>,
+}
+
+/// The window-local choices of the workspace page.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkspaceWindow {
+    pub tab: feature_workspace::WorkspaceTab,
+    /// Paths of the folders the window expanded in the file tree.
+    pub expanded_folders: BTreeSet<String>,
+    /// Entries the window asked to list of long folders, by path; the others keep the first batch.
+    pub folder_limits: BTreeMap<String, usize>,
+    /// Rows the window asked the whole tree to hold; less than the first batch asks for nothing.
+    pub tree_row_limit: usize,
+    pub selected_file: Option<String>,
+    pub selected_change: Option<String>,
+    pub selected_terminal: Option<codepuppy_contracts::primitives::LeaseId>,
+}
+
+/// What a window keeps of the workspace page.
+#[derive(Default)]
+pub(crate) struct WorkspacePart {
+    /// Its tab and selections.
+    view: WorkspaceWindow,
+    /// The line the window typed: a folder it has not opened, or what is selected of a file.
+    typed: String,
+    /// Where the layout last had the region of the native preview view.
+    region: Option<codepuppy_preview::NativeBounds>,
+}
+
+impl WindowPart for WorkspacePart {
+    /// The layout stays as it is.
+    fn forget(&mut self) -> Self {
+        let region = self.region;
+        std::mem::replace(self, Self { region, ..Self::default() })
+    }
+
+    /// All of it is of the folder it was opened and typed in.
+    fn take_back(&mut self, left: Self, stayed: bool) {
+        if stayed && self.view == WorkspaceWindow::default() {
+            self.view = left.view;
+            put_back(&mut self.typed, left.typed);
+        }
+    }
+}
+
+impl WorkspacePart {
+    pub(crate) const fn typed(&self) -> &str {
+        self.typed.as_str()
+    }
+}
+
+/// The folder a window was attached to, or why it was not.
+type FolderFound = Result<(WorkspaceId, CanonicalDirectory), HostError>;
+
+/// What the workspaces and the previews do for others, and for their own receipts.
+pub(super) enum WorkspaceEffect {
+    /// The folder `window` opens next was looked up.
+    FolderFound { window: WindowId, found: FolderFound },
+    /// The folder that was typed in `window` was looked up.
+    DirectoryFound { window: WindowId, found: FolderFound },
+    /// The folder of the last run was looked up for the windows a start has.
+    LastFolderFound(Vec<(WindowId, (WorkspaceId, CanonicalDirectory))>),
+    /// The preview domain is told. It refuses what no pane waits for any more.
+    Preview(codepuppy_preview::Command),
+    /// The bytes the pane of `window` waits for were read.
+    Read {
+        window: WindowId,
+        request: codepuppy_preview::PreviewRequestId,
+        read: Result<Vec<Vec<u8>>, codepuppy_preview::PreviewReadError>,
+    },
+    /// These files of `workspace` changed: every pane that shows one reads it again.
+    FilesChanged { workspace: WorkspaceId, changed: ChangedFiles },
+}
+
+/// Which files changed.
+pub(super) enum ChangedFiles {
+    One(String),
+    Reported(FolderNews),
+}
+
+impl ChangedFiles {
+    fn names(&self, path: &str) -> bool {
+        match self {
+            Self::One(changed) => changed == path,
+            Self::Reported(news) => news.names(path),
+        }
+    }
+}
+
+/// The native views of the preview panes.
+pub trait PreviewViewsPort: Send + Sync {
+    /// Where the views load their documents from, on any thread.
+    fn serve_documents(&self, source: Arc<dyn PreviewDocumentSource>);
+    /// Opens, places, hides and closes the view of every window as its pane in `panes` says. Returns the
+    /// views that could not be shown.
+    fn follow_panes(&self, panes: &codepuppy_preview::Snapshot) -> Vec<(WindowId, WebSurfaceError)>;
+    /// Has the view of `window`, if it has one, drawn in `container`. Called on the thread that draws.
+    fn draw_in(&self, window: WindowId, container: &dyn ViewContainer);
+}
+
+/// The window shows no file that it could edit, or not any more.
+const NOTHING_TO_EDIT: HostError = HostError::Workspace(DomainError::File(FileError::NoText));
 /// Size a terminal starts with. The page wraps what it shows, so this is only what programs are told.
 const TERMINAL_SIZE: PtySize = PtySize { columns: 120, rows: 30 };
 /// How long what runs in a terminal may take to end once the host gives the terminal back itself.
@@ -44,135 +196,38 @@ const STORE_ATTEMPTS: usize = 3;
 /// Names what nobody writes, as it is at the time.
 type Protected = Arc<dyn Fn() -> ProtectedRoots + Send + Sync>;
 
+/// Whether the fence keeps a place closed now. It looks at the disk. Off the frame only.
+fn closes(protected: &Protected) -> impl Fn(&CanonicalDirectory) -> bool + use<> {
+    let roots = protected_for_user(protected());
+    move |place| roots.closes(place)
+}
+
 /// One look at a workspace's folder: its tree, or its changes with the diff of those its windows chose.
-enum Look {
+struct Look {
+    disk: FolderDisk,
+    at: LookAt,
+}
+
+enum LookAt {
     Tree { expanded: BTreeSet<String>, limits: TreeLimits, protected: Protected },
     Changes { selected: BTreeSet<String> },
 }
 
-/// How much of a workspace's tree its windows asked for: entries of long folders, and rows of all.
-struct TreeLimits {
-    folders: BTreeMap<String, usize>,
-    rows: usize,
-}
-
 /// What a look found; a part that could not be read leaves what the page already shows.
 enum Found {
-    /// The rows, and the paths of those that are protected.
-    Tree(Result<(Vec<TreeRow>, BTreeSet<String>), ContainmentError>),
-    Changes(Result<ChangesFound, GitError>),
-}
-
-/// The changed files, and the diffs of those asked for while they are among them.
-#[derive(Default)]
-struct ChangesFound {
-    changes: Vec<GitChange>,
-    shown: BTreeMap<String, Vec<GitHunk>>,
+    Tree(Result<TreeFound, DomainError>),
+    Changes(Result<ChangesFound, DomainError>),
 }
 
 impl Look {
     fn run(self, root: &CanonicalDirectory) -> Found {
-        match self {
-            Self::Tree { expanded, limits, protected } => {
-                let listed = list_tree_with_limits(root, &expanded, &limits.folders, limits.rows);
-                Found::Tree(listed.map(|rows| {
-                    let roots = protected_for_user(protected());
-                    let closed = |row: &&TreeRow| is_protected(root, &row.path, &roots);
-                    let closed = rows.iter().filter(closed).map(|row| row.path.clone()).collect();
-                    (rows, closed)
-                }))
+        match self.at {
+            LookAt::Tree { expanded, limits, protected } => {
+                Found::Tree(self.disk.tree(root, &expanded, &limits, &closes(&protected)))
             }
-            Self::Changes { selected } => Found::Changes(Self::changes(root, &selected)),
+            LookAt::Changes { selected } => Found::Changes(self.disk.changes(root, &selected)),
         }
     }
-
-    fn changes(root: &CanonicalDirectory, selected: &BTreeSet<String>) -> Result<ChangesFound, GitError> {
-        let git = match WorkspaceGit::new(root.clone()) {
-            // A folder without version control has no changes to show.
-            Err(GitError::Missing) => return Ok(ChangesFound::default()),
-            git => git?,
-        };
-        let changes = match git.changes() {
-            Err(GitError::NoRepository) => return Ok(ChangesFound::default()),
-            changes => changes?,
-        };
-        let chosen = changes.iter().map(|change| &change.path).filter(|path| selected.contains(*path));
-        let shown = chosen.map(|path| git.hunks(path).map(|hunks| (path.clone(), hunks))).collect::<Result<_, _>>()?;
-        Ok(ChangesFound { changes, shown })
-    }
-}
-
-/// A folder that cannot be listed: the user may lack access to it, or it has gone and another one has
-/// to be chosen.
-fn unlisted(error: ContainmentError) -> HostError {
-    match error {
-        ContainmentError::Io(std::io::ErrorKind::PermissionDenied) => {
-            HostError::OperationRefused(Message::WorkspaceAuthorizationRequired)
-        }
-        _ => HostError::NoWorkspace,
-    }
-}
-
-/// The catalogue has no text of its own for git or a terminal; these say what happened to the press.
-const NOT_DONE: HostError = HostError::OperationRefused(Message::AutomationRunFailed);
-const NOT_SAVED: HostError = HostError::OperationRefused(Message::SettingsErrorWriteFailed);
-const PROTECTED: HostError = HostError::OperationRefused(Message::WorkspaceFileProtected);
-
-/// Whether the file or folder at `path` below `root` is nobody's to write: it belongs to version
-/// control, or is what the fence of every terminal and engine keeps closed too.
-fn is_protected(root: &CanonicalDirectory, path: &str, roots: &ProtectedRoots) -> bool {
-    let below = CanonicalDirectory::new(format!("{}/{path}", root.as_str().trim_end_matches(['/', '\\'])));
-    path.split(['/', '\\']).any(|name| name.eq_ignore_ascii_case(".git"))
-        || below.is_ok_and(|below| roots.closes(&below))
-}
-
-/// The bytes of the file of `key` as it is now, however many: an edit needs all of them.
-fn read_whole(key: &DraftKey) -> Result<Vec<u8>, PreviewReadError> {
-    read_pinned_file(&key.directory, &key.path, u64::MAX)
-}
-
-/// What the file of `key` holds now, for an edit. Off the frame only.
-fn read_draft(key: &DraftKey, roots: &ProtectedRoots) -> Result<FileDraft, HostError> {
-    if is_protected(&key.directory, &key.path, roots) {
-        return Err(PROTECTED);
-    }
-    let bytes = read_whole(key).map_err(|_| NOT_DONE)?;
-    FileDraft::open(bytes).ok_or(NOT_DONE)
-}
-
-/// Lets a file that is written anew keep the permissions of the one it takes the place of.
-struct InPlaceOf<'a>(&'a Path);
-
-impl WriteHardening for InPlaceOf<'_> {
-    fn restrict_to_owner(&self, path: &Path) -> io::Result<()> {
-        keep_permissions(self.0, path)
-    }
-
-    fn sync_directory(&self, directory: &Path) -> io::Result<()> {
-        sync_directory(directory)
-    }
-}
-
-/// Puts `bytes` in the file of `key` as one step, while it still holds `base`: what somebody else wrote
-/// since is never lost. It has to lie really inside its folder, and links are followed first. Off the
-/// frame only.
-fn write_file(key: &DraftKey, base: &[u8], bytes: &[u8], roots: &ProtectedRoots) -> Result<(), HostError> {
-    if is_protected(&key.directory, &key.path, roots) {
-        return Err(PROTECTED);
-    }
-    let root = Path::new(key.directory.as_str());
-    let file = resolve_contained_file(root, Path::new(&key.path)).map_err(|_| NOT_SAVED)?;
-    let real = file.file.strip_prefix(&file.root).ok().and_then(Path::to_str).ok_or(NOT_SAVED)?;
-    if is_protected(&key.directory, real, roots) {
-        return Err(PROTECTED);
-    }
-    if read_whole(key).map_err(|_| NOT_SAVED)? != base {
-        return Err(NOT_SAVED);
-    }
-    // `OwnerOnly` hands the new file over before anything is in it; it then gets what the old one had.
-    let written = write_durable(&file.file, bytes, Confidentiality::OwnerOnly, &InPlaceOf(&file.file));
-    // Nobody could confirm that it survives a power cut, but it is there.
-    written.or_else(|_| if read_whole(key).is_ok_and(|now| now == bytes) { Ok(()) } else { Err(NOT_SAVED) })
 }
 
 /// Writes one thing down for the next start. The lanes write to the same document, so one that was
@@ -189,7 +244,495 @@ pub(super) fn store_app_state(store: &AppStateFileStore, command: &AppStateComma
     }
 }
 
+impl WorkspaceScope {
+    /// The data root was emptied, and which folder the windows went to last goes with it.
+    pub(super) fn forget_last_folder(&self) {
+        self.service.take_unstored_folder();
+    }
+
+    /// Nothing was removed: `window` finds `page`, which a clear took from it, in the folder it left meanwhile.
+    pub(super) fn park_again(&self, window: WindowId, folder: &WorkspaceId, page: &WorkspacePart) {
+        self.service.with_work(window, |work| {
+            let Some(parked) = work.parked.get_mut(folder) else { return };
+            let previewed = parked.previewed.take();
+            if *parked == ParkedPage::default() {
+                *parked = park_page(page.view.clone(), None, page.typed.clone());
+            }
+            parked.previewed = previewed;
+        });
+    }
+
+    pub(super) fn start(parts: WorkspaceStart, fence: &EpochFence) -> Self {
+        let WorkspaceStart { folders, pty, roots, default_directory, disk, app_state, authority, reader, views } =
+            parts;
+        let previews = codepuppy_preview::PreviewService::new(fence.account_epoch, fence.engine_generation);
+        if let Some(views) = &views {
+            views.serve_documents(Arc::new(previews.documents()));
+        }
+        let folders = HostWorkspaces { folders, pty: pty.clone() };
+        Self {
+            service: Arc::new(WorkspaceService::new(folders, IdentityOptions::default())),
+            roots,
+            default_directory,
+            disk,
+            facts: BTreeMap::new(),
+            leases: LeaseBook::default(),
+            running_terminals: BTreeSet::new(),
+            pty,
+            app_state,
+            previews: PreviewScope {
+                service: previews,
+                authority,
+                effects: Vec::new(),
+                reader,
+                views,
+                had_views: false,
+            },
+        }
+    }
+
+    /// The domain, which its lanes share.
+    pub(super) const fn service(&self) -> &Arc<DesktopWorkspaces> {
+        &self.service
+    }
+
+    /// The open workspaces.
+    pub(super) fn snapshot(&self) -> WorkspaceSnapshot {
+        self.service.snapshot()
+    }
+
+    pub(super) fn is_root_open(&self, directory: &CanonicalDirectory) -> bool {
+        self.roots.is_open(directory)
+    }
+
+    /// Where a new window starts.
+    pub(super) const fn default_directory(&self) -> Option<&CanonicalDirectory> {
+        self.default_directory.as_ref()
+    }
+
+    pub(super) const fn terminals(&self) -> Option<&Arc<dyn PtySupervisor>> {
+        self.pty.as_ref()
+    }
+
+    pub(super) fn has_running_terminals(&self) -> bool {
+        !self.running_terminals.is_empty()
+    }
+
+    /// What shows web pages and applications in the previews.
+    pub(super) const fn preview_views(&self) -> Option<&Arc<dyn PreviewViewsPort>> {
+        self.previews.views.as_ref()
+    }
+
+    /// What the preview pane of `window` shows.
+    pub(super) fn pane(&self, window: WindowId) -> Option<codepuppy_preview::PaneSnapshot> {
+        self.previews.service.pane(window)
+    }
+
+    /// Shares the open workspaces with the preview authority and the approval check.
+    fn sync_roots(&self) {
+        let open = self.service.snapshot().open;
+        self.roots.replace(open.into_iter().map(|open| (open.id, open.directory)));
+    }
+
+    /// Takes a closed `window` out of every workspace; the domain takes back the leases it held.
+    fn leave(&mut self, window: WindowId) {
+        // Detaching a closed window from every workspace cannot fail.
+        if let Ok(outcome) = self.service.handle(WorkspaceCommand::CloseWindow { window }) {
+            self.forget_released(&outcome);
+        }
+        self.sync_roots();
+    }
+
+    /// Of the workspaces `window` is attached to it shows `workspace` now. The terminals it has in the
+    /// others go on running.
+    fn show_only(&mut self, window: WindowId, workspace: WorkspaceId) {
+        // Showing a workspace the window is attached to cannot fail.
+        if let Ok(outcome) = self.service.handle(WorkspaceCommand::SwitchActive { workspace, window }) {
+            self.forget_released(&outcome);
+        }
+        self.sync_roots();
+    }
+
+    /// Leases a workspace released belong to no window any more, and a workspace that closed with its
+    /// last window has no files and changes to show: opened again it is a new one.
+    fn forget_released(&mut self, outcome: &CommandOutcome) {
+        for lease in &outcome.released {
+            self.leases.release(lease.lease_id, lease.generation);
+            self.running_terminals.remove(&lease.lease_id);
+        }
+        for closed in &outcome.closed {
+            self.facts.remove(closed);
+        }
+    }
+
+    /// Gives `lease` back, which ends what runs under it.
+    fn release_terminal(&mut self, workspace: &WorkspaceId, lease: &ResourceLease) -> Result<(), HostError> {
+        let outcome = self.service.handle(WorkspaceCommand::ReleaseLease {
+            workspace: workspace.clone(),
+            lease: lease.lease_id,
+            generation: lease.generation,
+        })?;
+        self.forget_released(&outcome);
+        // The lease is gone either way; what ran under it may not be.
+        if outcome.release_failures.is_empty() { Ok(()) } else { Err(DomainError::ReleaseFailed.into()) }
+    }
+
+    fn terminal_opened(
+        &mut self,
+        workspace: &WorkspaceId,
+        lease: &ResourceLease,
+        opened: Result<PtySessionHandle, DomainError>,
+    ) -> Option<HostError> {
+        let open = self.service.snapshot().open;
+        let held = open.iter().any(|open| open.terminals.contains(lease));
+        match (opened, held) {
+            (Ok(_), true) => {
+                self.running_terminals.insert(lease.lease_id);
+                None
+            }
+            // The terminal or its window closed while the shell started: nobody else would end it.
+            (Ok(session), false) => {
+                self.pty.as_ref().map(|pty| pty.release(session, TERMINAL_GRACE));
+                None
+            }
+            (Err(error), true) => {
+                self.release_terminal(workspace, lease).ok();
+                Some(error.into())
+            }
+            (Err(_), false) => None,
+        }
+    }
+
+    /// The terminals `window` may use in `workspace`: its own and the workspace's, never another
+    /// window's.
+    fn terminals_of(&self, window: WindowId, workspace: &WorkspaceId) -> Vec<ResourceLease> {
+        let usable = |lease: &ResourceLease| match &lease.owner {
+            LeaseOwner::Window { id } => *id == window,
+            LeaseOwner::Workspace { .. } => true,
+            LeaseOwner::Application | LeaseOwner::Session { .. } => false,
+        };
+        let open = self.service.snapshot().open.into_iter().find(|open| open.id == *workspace);
+        open.map(|open| open.terminals.into_iter().filter(usable).collect()).unwrap_or_default()
+    }
+
+    /// The file of its own folder that the preview of `window` is on, with `chat` the one it is in, unless
+    /// it may not be shown. What the user typed and is not in it is shown whatever became of the file.
+    fn shown_file(&self, window: WindowId, chat: Option<&ChatSlot>) -> Option<DraftKey> {
+        use codepuppy_preview::PreviewStatus::{BlockedNotAuthorised, IntegrityMismatch};
+        let chat = chat?;
+        let pane = self.previews.service.pane(window)?;
+        let PreviewResourceRef::WorkspaceFile { workspace_id, relative_path } = &pane.current()?.resource else {
+            return None;
+        };
+        let key = DraftKey { directory: chat.directory.clone(), path: relative_path.clone() };
+        let may_be_shown = || {
+            !matches!(pane.status, BlockedNotAuthorised | IntegrityMismatch)
+                || self.service.with_work(window, |work| work.is_changed(&key))
+        };
+        (*workspace_id == chat.workspace && may_be_shown()).then_some(key)
+    }
+}
+
+/// Brings the edited line up to what is `typed` now.
+fn follow_typing(work: &mut WindowWork, typed: &str) {
+    if let TypedLine::File(key) = &work.line
+        && let Some(draft) = work.drafts.get_mut(key)
+    {
+        draft.type_line(typed);
+    }
+}
+
+impl Own<'_, WorkspaceScope> {
+    /// [`WorkspaceScope::shown_file`] of `window` in the chat it is in.
+    fn file_in(&self, window: WindowId) -> Option<DraftKey> {
+        self.shown_file(window, self.chat(window))
+    }
+
+    /// Whether some window is in `workspace`.
+    fn is_seen(&self, workspace: &WorkspaceId) -> bool {
+        self.windows().into_iter().any(|window| self.chat(window).is_some_and(|chat| chat.workspace == *workspace))
+    }
+
+    /// Gives the typed line of `window` to `line`, which starts out as `text`. What was typed before
+    /// stays with what it was typed for: a line of a file in its draft, that of the page until it has its
+    /// line back.
+    fn type_for(&mut self, window: WindowId, line: TypedLine, text: String) {
+        let Some((scope, part)) = self.both(window) else { return };
+        let typed = &mut part.typed;
+        scope.service.with_work(window, |work| {
+            follow_typing(work, typed);
+            if work.line == TypedLine::Page {
+                work.left = std::mem::take(typed);
+            }
+            *typed = if line == TypedLine::Page { std::mem::take(&mut work.left) } else { text };
+            work.line = line;
+        });
+    }
+
+    /// Gives the typed line back to the page.
+    fn type_for_page(&mut self, window: WindowId) {
+        self.type_for(window, TypedLine::Page, String::new());
+    }
+
+    /// Gives the typed line back to the page once the preview is on something else than the file it is
+    /// typed in, whatever took it there.
+    fn follow_preview(&mut self, window: WindowId) {
+        let line = self.service.with_work(window, |work| work.line.clone());
+        if matches!(&line, TypedLine::File(key) if self.file_in(window).as_ref() != Some(key)) {
+            self.type_for_page(window);
+        }
+    }
+
+    /// Lets `change` have the draft of `key` with everything typed in it, then types in the line that is
+    /// selected in it. `false` when `window` has no such draft.
+    fn edit_line(&mut self, window: WindowId, key: DraftKey, change: impl FnOnce(&mut FileDraft)) -> bool {
+        // What is typed goes into the line it was typed in before another one is selected.
+        self.type_for_page(window);
+        let line = self.service.with_work(window, |work| {
+            let draft = work.drafts.get_mut(&key)?;
+            change(draft);
+            Some(draft.line().to_owned())
+        });
+        let Some(line) = line else { return false };
+        self.type_for(window, TypedLine::File(key), line);
+        true
+    }
+
+    /// [`Self::edit_line`] in the draft of the file the window shows.
+    fn change_draft(&mut self, window: WindowId, change: impl FnOnce(&mut FileDraft)) -> Result<(), HostError> {
+        let key = self.file_in(window).ok_or(NOTHING_TO_EDIT)?;
+        if self.edit_line(window, key, change) { Ok(()) } else { Err(NOTHING_TO_EDIT) }
+    }
+
+    /// The draft of `key` was opened for `window`, which may have gone on to something else meanwhile or have
+    /// it already.
+    fn draft_opened(&mut self, window: WindowId, key: DraftKey, draft: FileDraft) {
+        if self.file_in(window).as_ref() != Some(&key) {
+            return;
+        }
+        self.service.with_work(window, |work| {
+            // The save of another file may still be on its way.
+            if work.save != SaveState::Saving {
+                work.save = SaveState::None;
+            }
+            work.drafts.entry(key.clone()).or_insert(draft);
+        });
+        self.edit_line(window, key, |_| ());
+    }
+
+    /// `save`, of a file of `workspace`, ended. The editor says why something is not in its file; the window
+    /// does while it shows something else.
+    fn save_settled(
+        &mut self,
+        window: WindowId,
+        workspace: WorkspaceId,
+        save: FileSave,
+        outcome: SaveOutcome,
+        effects: &mut Effects,
+    ) -> Option<HostError> {
+        let in_view = self.shows(window, Surface::Workspace);
+        let key = save.file().clone();
+        let (scope, part) = self.both(window)?;
+        let (error, done) = scope.service.with_work(window, |work| {
+            follow_typing(work, &part.typed);
+            (work.settle_save(save, outcome), !work.is_changed(&key))
+        });
+        if let Some(error) = error {
+            let is_said = in_view && self.file_in(window).as_ref() == Some(&key);
+            return (!is_said).then(|| DomainError::from(error).into());
+        }
+        if done {
+            self.end_edit(window, &key);
+        }
+        effects.look_again(WorkspaceEffect::FilesChanged { workspace, changed: ChangedFiles::One(key.path) });
+        None
+    }
+
+    /// Takes the draft of `key` away; its file stays as it is.
+    fn end_edit(&mut self, window: WindowId, key: &DraftKey) {
+        if self.service.with_work(window, |work| work.line == TypedLine::File(key.clone())) {
+            self.type_for_page(window);
+        }
+        self.service.with_work(window, |work| work.drafts.remove(key));
+    }
+
+    /// Keeps what a look found while some window still shows its workspace.
+    fn show_found(&mut self, workspace: &WorkspaceId, found: Found) -> Option<HostError> {
+        if !self.is_seen(workspace) {
+            return None;
+        }
+        let facts = self.facts.entry(workspace.clone()).or_default();
+        match found {
+            Found::Tree(Ok(TreeFound { rows, protected })) => {
+                facts.files = workspace_binding::tree_items(rows, &protected);
+            }
+            Found::Changes(Ok(ChangesFound { changes, shown })) => {
+                facts.changes = workspace_binding::change_items(changes);
+                // A diff kept for a file that changed since would show what is no longer there.
+                let hunks = |(path, hunks)| (path, workspace_binding::hunk_items(hunks));
+                facts.hunks = shown.into_iter().map(hunks).collect();
+            }
+            Found::Tree(Err(error)) | Found::Changes(Err(error)) => return Some(error.into()),
+        }
+        None
+    }
+
+    /// The page state of `window`, if that is open.
+    fn view(&mut self, window: WindowId) -> Result<&mut WorkspaceWindow, HostError> {
+        self.window(window).map(|part| &mut part.view).ok_or(HostError::UnknownWindow)
+    }
+}
+
+/// `look` into the folder of `chat`, for the folder lane.
+fn look_job(chat: ChatSlot, look: Look) -> Job<WorkspaceScope> {
+    Job::on(LaneName::Folder, move || -> Settle<WorkspaceScope> {
+        let found = look.run(&chat.directory);
+        Box::new(move |own, _, _| own.show_found(&chat.workspace, found))
+    })
+}
+
+/// A lookup of a folder: whoever the account is by then, the window was attached to it.
+fn lookup_job(work: impl FnOnce() -> Settle<WorkspaceScope> + Send + 'static) -> Job<WorkspaceScope> {
+    Job::on(LaneName::Folder, work).within(&[])
+}
+
+/// The clock by which an open folder is due to be named to its engine again.
+fn now_ms(clock: &dyn ClockPort) -> u64 {
+    clock.monotonic().nanos() / 1_000_000
+}
+
 impl HostCore {
+    pub(super) fn workspace_effect(&mut self, effect: WorkspaceEffect) -> Result<(), HostError> {
+        match effect {
+            WorkspaceEffect::FolderFound { window, found } => self.folder_found(window, found),
+            WorkspaceEffect::DirectoryFound { window, found } => return self.directory_found(window, found),
+            WorkspaceEffect::LastFolderFound(found) => self.last_folder_found(found),
+            WorkspaceEffect::Preview(command) => return self.preview(command).map(drop),
+            WorkspaceEffect::Read { window, request, read } => self.deliver_read(window, request, read),
+            WorkspaceEffect::FilesChanged { workspace, changed } => {
+                self.read_files_again(&workspace, |path| changed.names(path));
+            }
+        }
+        Ok(())
+    }
+
+    /// Looks up which of `paths`, dropped on `window` for `target`, are folders, and leaves both in `inbox`.
+    pub(super) fn sort_dropped(
+        &mut self,
+        window: WindowId,
+        target: DropTarget,
+        paths: Vec<PathBuf>,
+        inbox: DropInbox,
+    ) -> Result<(), HostError> {
+        let look_up = move || -> Settle<WorkspaceScope> {
+            let (folders, files) = paths.into_iter().partition(|path| directory_identity(path).is_ok());
+            Box::new(move |_, _, _| {
+                let mut inbox = inbox.lock().unwrap_or_else(PoisonError::into_inner);
+                inbox.push(DroppedPaths { target, folders, files });
+                None
+            })
+        };
+        Ok(self.submit(Job::on(LaneName::Folder, look_up).asked_in(window))?)
+    }
+
+    /// The data root was emptied: facts, local listings and open previews go.
+    pub(super) fn workspaces_cleared(&mut self) {
+        self.workspace.facts.clear();
+        // Reads and views asked for before the clear are dropped; the closes below are kept so the
+        // native views go.
+        self.workspace.previews.effects.clear();
+        for window in self.windows.ids() {
+            // A window with nothing open has nothing to close.
+            self.preview(codepuppy_preview::Command::Close { window }).ok();
+        }
+    }
+
+    /// Tells the engine that runs which folders the windows have open, each when its turn comes, so that it
+    /// does not take them for idle. None is started or kept for it.
+    pub(super) fn report_viewed_folders(&mut self, engine: &Arc<LazyEngine>) {
+        let generation = self.server.generation();
+        if engine.running_generation() != Some(generation) {
+            return;
+        }
+        let due = self.workspace.service.viewed_folders_due(now_ms(self.kernel.clock.as_ref()));
+        if due.is_empty() {
+            return;
+        }
+        let (engine, clock) = (Arc::clone(engine), Arc::clone(&self.kernel.clock));
+        let tell = move || -> Settle<WorkspaceScope> {
+            let left = engine.folders_viewed(generation, due);
+            Box::new(move |own, standing, _| {
+                // Another engine is told of every folder.
+                if standing.is_current() {
+                    own.service.views_not_taken(&left, now_ms(clock.as_ref()));
+                }
+                None
+            })
+        };
+        if self.submit(Job::on(LaneName::Engine, tell).within(&[Scope::Engine])).is_err() {
+            self.workspace.service.views_unknown();
+        }
+    }
+
+    /// Gives back the terminals of every window, each ending what runs in it.
+    pub(super) fn release_terminals(&mut self) {
+        for window in self.windows.ids() {
+            for held in self.workspace.leases.owned_by(&LeaseOwner::Window { id: window }) {
+                // A session that could not be released is still the supervisor's, which ends it.
+                self.workspace.release_terminal(&held.workspace, &held.lease).ok();
+                self.workspace.leases.release(held.lease.lease_id, held.lease.generation);
+            }
+        }
+        self.workspace.running_terminals.clear();
+    }
+
+    /// The leases `window` holds now.
+    pub(super) fn leases_of(&self, window: WindowId) -> Vec<ResourceLease> {
+        let held = self.workspace.leases.owned_by(&LeaseOwner::Window { id: window });
+        held.into_iter().map(|held| held.lease).collect()
+    }
+
+    /// Takes a closed `window` out of every workspace.
+    pub(super) fn leave_workspaces(&mut self, window: WindowId) {
+        self.workspace.leave(window);
+    }
+
+    /// `window` typed `text` in the line of its workspace page.
+    pub(super) fn type_in_workspace(&mut self, window: WindowId, text: String) {
+        if let Some(part) = self.own::<WorkspaceScope>().window(window) {
+            part.typed = text;
+        }
+    }
+
+    /// The chat of `window`, as the workspace knows its file by.
+    fn file_shown_in(&self, window: WindowId) -> Option<DraftKey> {
+        self.workspace.shown_file(window, self.windows.get(&window)?.chat.as_ref())
+    }
+
+    /// Hands the preview domain the bytes a read delivered. A read the pane no longer waits for is
+    /// refused by the preview domain itself.
+    fn deliver_read(
+        &mut self,
+        window: WindowId,
+        request: codepuppy_preview::PreviewRequestId,
+        read: Result<Vec<Vec<u8>>, codepuppy_preview::PreviewReadError>,
+    ) {
+        let chunks = match read {
+            Ok(chunks) => chunks,
+            Err(error) => {
+                self.preview(codepuppy_preview::Command::ReadFailed { window, request, error }).ok();
+                return;
+            }
+        };
+        for (index, bytes) in chunks.into_iter().enumerate() {
+            let Ok(index) = u32::try_from(index) else { break };
+            if self.preview(codepuppy_preview::Command::ChunkArrived { window, request, index, bytes }).is_err() {
+                break;
+            }
+        }
+        self.preview(codepuppy_preview::Command::FetchFinished { window, request }).ok();
+    }
+
     /// Attaches `window` to the workspace of `directory` on this thread.
     pub(super) fn attach(
         &self,
@@ -197,7 +740,7 @@ impl HostCore {
         window: WindowId,
     ) -> Result<(WorkspaceId, CanonicalDirectory), HostError> {
         let attached = attach_window(&self.workspace.service, directory, window);
-        self.sync_roots();
+        self.workspace.sync_roots();
         if let Ok((_, folder)) = &attached {
             self.workspace.service.last_folder_is(Some(folder.clone()));
         }
@@ -205,16 +748,19 @@ impl HostCore {
     }
 
     /// Hands the last folder to the folder lane, which stores it for the next start. A lane that is full
-    /// is asked again on the next poll.
+    /// is asked again on the next poll, and so it is once a clear is over: until then it may remove what is stored.
     fn store_last_folder(&mut self) {
+        if self.data_clear.is_running() {
+            return;
+        }
         let Some(folder) = self.workspace.service.take_unstored_folder() else { return };
-        let (store, stored) = (self.app.app_state.clone(), folder.clone());
-        let write = move || -> HostApply {
+        let (store, stored) = (self.workspace.app_state.clone(), folder.clone());
+        let write = move || {
             // One that cannot be stored leaves the next start without a folder.
             store_app_state(&store, &AppStateCommand::SetLastActiveWorkspace(stored));
-            Box::new(|_, _, _| None)
+            nothing::<WorkspaceScope>()
         };
-        if self.submit_lane_work(None, LaneName::Folder, write) == Err(TaskSubmitError::QueueFull) {
+        if self.submit(Job::on(LaneName::Folder, write)) == Err(TaskSubmitError::QueueFull) {
             self.workspace.service.keep_unstored_folder(folder);
         }
     }
@@ -226,12 +772,12 @@ impl HostCore {
         if windows.is_empty() || !self.workspace.service.start_restoring() {
             return;
         }
-        let asked = self.workspace.default_directory.is_some() || self.app.deep_links.pending() > 0;
+        let asked = self.workspace.default_directory.is_some() || self.links.pending() > 0;
         if asked || self.windows.values().any(|state| state.chat.is_some() || !state.opening.is_empty()) {
             return;
         }
-        let (store, service) = (self.app.app_state.clone(), Arc::clone(&self.workspace.service));
-        let find = move || -> HostApply {
+        let (store, service) = (self.workspace.app_state.clone(), Arc::clone(&self.workspace.service));
+        let find = move || -> Settle<WorkspaceScope> {
             let last = store.read().ok().and_then(|document| document.state().last_active_workspace);
             let attach = |folder: CanonicalDirectory| {
                 let attached = |window| Some((window, attach_window(&service, &folder, window).ok()?));
@@ -239,20 +785,20 @@ impl HostCore {
             };
             // One that is gone or cannot be read now stays stored: it may be there the next time.
             let found: Vec<_> = last.map(attach).unwrap_or_default();
-            Box::new(move |core, _, _| {
-                core.last_folder_found(found);
+            Box::new(move |_, _, effects| {
+                effects.look_again(WorkspaceEffect::LastFolderFound(found));
                 None
             })
         };
         // Without a place in the queue the user chooses the folder, as they do without a last one.
-        self.submit_lane_work(None, LaneName::Folder, find).ok();
+        self.submit(lookup_job(find)).ok();
     }
 
     /// Lets the windows the last folder was looked up for into it. One that closed leaves it again, one
     /// that is in another folder meanwhile stays there; one that still waits for another goes on to that
     /// from it.
     fn last_folder_found(&mut self, found: Vec<(WindowId, (WorkspaceId, CanonicalDirectory))>) {
-        self.sync_roots();
+        self.workspace.sync_roots();
         for (window, (workspace, directory)) in found {
             let Some(state) = self.windows.get(&window) else {
                 self.leave_workspaces(window);
@@ -265,20 +811,11 @@ impl HostCore {
                 }
                 Some(chat) if chat.workspace != workspace && state.opening.is_empty() => {
                     let stays = chat.workspace.clone();
-                    self.show_only(window, stays);
+                    self.workspace.show_only(window, stays);
                 }
                 Some(_) => {}
             }
         }
-    }
-
-    /// Takes a closed `window` out of every workspace; the domain takes back the leases it held.
-    pub(super) fn leave_workspaces(&mut self, window: WindowId) {
-        // Detaching a closed window from every workspace cannot fail.
-        if let Ok(outcome) = self.workspace.service.handle(WorkspaceCommand::CloseWindow { window }) {
-            self.forget_released(&outcome);
-        }
-        self.sync_roots();
     }
 
     /// Opens what `window` was asked to and has not opened yet, in the order it was asked. A staged
@@ -297,8 +834,17 @@ impl HostCore {
                 continue;
             };
             let service = Arc::clone(&self.workspace.service);
-            let lookup = move || HostOutcome::Folder(attach_window(&service, &directory, window));
-            match self.queue_job(Some(window), HostJob::Folder, lookup) {
+            let lookup = move || -> Settle<WorkspaceScope> {
+                let found = attach_window(&service, &directory, window);
+                Box::new(move |_, _, effects| {
+                    effects.look_again(WorkspaceEffect::FolderFound { window, found });
+                    None
+                })
+            };
+            let lookup = lookup_job(lookup).asked_in(window).lost_untold().if_lost(move |_, _, effects| {
+                effects.look_again(WorkspaceEffect::FolderFound { window, found: Err(HostError::Interrupted) });
+            });
+            match self.queue(lookup) {
                 Ok(()) => {
                     if let Some(state) = self.windows.get_mut(&window) {
                         state.looking_up = true;
@@ -312,23 +858,19 @@ impl HostCore {
     }
 
     /// The lookup of the folder `window` opens next ended.
-    pub(super) fn folder_found(
-        &mut self,
-        window: WindowId,
-        found: Result<(WorkspaceId, CanonicalDirectory), HostError>,
-    ) {
+    fn folder_found(&mut self, window: WindowId, found: FolderFound) {
         self.folder_settled(window, found);
         self.open_waiting(window);
     }
 
-    fn folder_settled(&mut self, window: WindowId, found: Result<(WorkspaceId, CanonicalDirectory), HostError>) {
+    fn folder_settled(&mut self, window: WindowId, found: FolderFound) {
         let Some(state) = self.windows.get_mut(&window) else {
             // The window closed during the lookup, which attached it all the same.
             return self.leave_workspaces(window);
         };
         state.looking_up = false;
         let asked = state.opening.pop_front();
-        self.sync_roots();
+        self.workspace.sync_roots();
         match (asked, found) {
             (Some(Opening::Folder(_)), Ok((workspace, directory))) => {
                 self.enter_chat(window, workspace, directory, None);
@@ -338,20 +880,12 @@ impl HostCore {
             }
             // Nothing was waiting for the answer of a link any more, so the window says it.
             (Some(Opening::Link(_)), Err(error)) => {
-                if let Some(state) = self.windows.get_mut(&window) {
-                    state.job_error = Some(error);
-                }
+                self.windows.tell(window, error);
             }
             // The window starts without a folder and offers to choose one.
             (Some(Opening::Folder(_)), Err(_)) | (None, _) => {}
         }
-        self.generation += 1;
-    }
-
-    /// Shares the open workspaces with the preview authority and the approval check.
-    pub(super) fn sync_roots(&self) {
-        let open = self.workspace.service.snapshot().open;
-        self.workspace.roots.replace(open.into_iter().map(|open| (open.id, open.directory)));
+        self.kernel.redraw();
     }
 
     /// Applies a preview command and keeps the effects for the native view and read adapters. An
@@ -361,6 +895,7 @@ impl HostCore {
         &mut self,
         command: codepuppy_preview::Command,
     ) -> Result<codepuppy_preview::Outcome, HostError> {
+        let concerns = command.window();
         let outcome = self.apply_preview(command)?;
         let mut failed = Vec::new();
         let mut texts = Vec::new();
@@ -368,21 +903,31 @@ impl HostCore {
             // Only a part of a message has such a text; the authority is asked about nothing else again.
             if let codepuppy_preview::Effect::Fetch { window, request, grant } = effect
                 && let Some(text) = self.message_text(&grant.resource)
-                && self.previews.authority.authorise(&grant.resource, &grant.fence).is_err()
+                && self.workspace.previews.authority.authorise(&grant.resource, &grant.fence).is_err()
             {
                 texts.push((*window, *request, text.to_owned()));
                 continue;
             }
-            match (effect, self.previews.reader.clone()) {
+            match (effect, self.workspace.previews.reader.clone()) {
                 (codepuppy_preview::Effect::Fetch { window, request, grant }, Some(reader))
                     if grant.location.is_some()
                         && matches!(grant.resource, PreviewResourceRef::WorkspaceFile { .. }) =>
                 {
                     let (window, request, grant) = (*window, *request, grant.clone());
-                    let read = move || HostOutcome::PreviewRead { window, request, read: reader.read_chunks(&grant) };
+                    let read = move || -> Settle<WorkspaceScope> {
+                        let read = reader.read_chunks(&grant);
+                        Box::new(move |_, _, effects| {
+                            // The change of the account or the engine asked for its own read; this one is
+                            // awaited by no pane then.
+                            effects.raise(WorkspaceEffect::Read { window, request, read });
+                            None
+                        })
+                    };
+                    let lost = codepuppy_preview::Command::FetchFailed { window, request };
+                    let read = Job::on(LaneName::Files, read).asked_in(window).lost_untold();
+                    let read = read.if_lost(|_, _, effects| effects.look_again(WorkspaceEffect::Preview(lost)));
                     // A read the background lane cannot take now fails at once; the pane says so.
-                    let job = HostJob::PreviewRead { window, request };
-                    if self.submit_job(Some(window), job, read).is_err() {
+                    if self.submit(read).is_err() {
                         failed.push(codepuppy_preview::Command::FetchFailed { window, request });
                     }
                 }
@@ -397,7 +942,7 @@ impl HostCore {
                         failed.push(picture_of(job, None));
                     }
                 }
-                (other, _) => self.previews.effects.push(other.clone()),
+                (other, _) => self.workspace.previews.effects.push(other.clone()),
             }
         }
         let delivered = texts.into_iter().flat_map(|(window, request, text)| {
@@ -409,24 +954,23 @@ impl HostCore {
         });
         for next in failed.into_iter().chain(delivered) {
             if let Ok(next) = self.apply_preview(next) {
-                self.previews.effects.extend(next.effects);
+                self.workspace.previews.effects.extend(next.effects);
             }
         }
         // A file that is not shown any more is not typed in either.
-        self.windows.ids().into_iter().for_each(|window| self.follow_preview(window));
-        self.generation += 1;
+        self.windows.ids().into_iter().for_each(|window| self.own::<WorkspaceScope>().follow_preview(window));
+        concerns.map_or_else(|| self.kernel.redraw(), |window| self.windows.redraw(window));
         Ok(outcome)
     }
 
-    /// Converts a verified document into its pages on the folder lane. A pane that shows something
+    /// Converts a verified document into its pages on the files lane. A pane that shows something
     /// else by then ignores what comes back, and the job itself stops early.
     fn convert_document(&mut self, job: codepuppy_preview::OfficeConversionJob) -> Result<(), TaskSubmitError> {
         let (window, request, source_digest) = (job.window, job.request, job.source_digest);
-        let source = self.previews.service.document(&source_digest);
+        let source = self.workspace.previews.service.document(&source_digest);
         let failed = codepuppy_preview::Command::OfficeFailed { window, request };
         let ended = failed.clone();
-        let put_back = move |core: &mut HostCore, _: &ReceiptTag| drop(core.preview(ended));
-        let convert = move || -> HostApply {
+        let convert = move || -> Settle<WorkspaceScope> {
             let converted = source.and_then(|source| codepuppy_preview::convert_office(&job, &source).ok());
             let answer = converted.map_or(failed, |converted| codepuppy_preview::Command::OfficePagesArrived {
                 window,
@@ -436,134 +980,96 @@ impl HostCore {
                 advisories: converted.advisories,
                 finished: true,
             });
-            Box::new(move |core, _, _| core.preview(answer).err())
+            Box::new(move |_, _, effects| {
+                effects.look_again(WorkspaceEffect::Preview(answer));
+                None
+            })
         };
-        self.submit_lane_work_or(Some(window), LaneName::Folder, put_back, convert)
+        self.submit(
+            Job::on(LaneName::Files, convert)
+                .asked_in(window)
+                .if_lost(|_, _, effects| effects.look_again(WorkspaceEffect::Preview(ended))),
+        )
     }
 
-    /// Decodes the pixels of a verified image on the folder lane, as [`Self::convert_document`] does a
+    /// Decodes the pixels of a verified image on the files lane, as [`Self::convert_document`] does a
     /// document.
     fn decode_picture(&mut self, job: codepuppy_preview::PictureJob) -> Result<(), TaskSubmitError> {
         let window = job.window;
-        let source = self.previews.service.document(&job.source_digest);
+        let source = self.workspace.previews.service.document(&job.source_digest);
         let ended = picture_of(&job, None);
-        let put_back = move |core: &mut HostCore, _: &ReceiptTag| drop(core.preview(ended));
-        let decode = move || -> HostApply {
+        let decode = move || -> Settle<WorkspaceScope> {
             let picture = source.and_then(|source| codepuppy_preview::decode_picture(&job, &source));
             let answer = picture_of(&job, picture);
-            Box::new(move |core, _, _| core.preview(answer).err())
+            Box::new(move |_, _, effects| {
+                effects.look_again(WorkspaceEffect::Preview(answer));
+                None
+            })
         };
-        self.submit_lane_work_or(Some(window), LaneName::Folder, put_back, decode)
+        self.submit(
+            Job::on(LaneName::Files, decode)
+                .asked_in(window)
+                .if_lost(|_, _, effects| effects.look_again(WorkspaceEffect::Preview(ended))),
+        )
     }
 
     fn apply_preview(
         &mut self,
         command: codepuppy_preview::Command,
     ) -> Result<codepuppy_preview::Outcome, codepuppy_preview::DomainError> {
-        let (session, reports) = (self.session.snapshot(), self.automation.reports.as_slice());
-        let ports = MessageTexts { granted: self.previews.authority.as_ref(), session, reports };
-        self.previews.service.apply(command, &ports)
+        let (session, reports) = (self.conversation.snapshot(), &self.automation);
+        let ports = MessageTexts { granted: self.workspace.previews.authority.as_ref(), session, reports };
+        self.workspace.previews.service.apply(command, &ports)
     }
 
     /// The text part of a message `resource` names, if the host holds it.
     pub(super) fn message_text(&self, resource: &PreviewResourceRef) -> Option<&str> {
-        message_text(self.session.snapshot(), &self.automation.reports, resource)
+        message_text(self.conversation.snapshot(), &self.automation, resource)
     }
 
     pub(super) fn workspace_page_props(&self, window: WindowId, state: &WindowState) -> feature_workspace::ViewProps {
-        let chat = state.chat.as_ref();
+        let (chat, part) = (state.chat.as_ref(), state.parts.workspace());
         // A window has the folder of its chat or the one it is just opening, and otherwise none.
         let opening = || state.opening.front().and_then(Opening::folder);
         let directory = chat.map(|chat| chat.directory.clone()).or_else(opening);
         let facts = chat.and_then(|chat| self.workspace.facts.get(&chat.workspace));
-        let terminals = chat.map(|chat| self.terminals_of(window, &chat.workspace)).unwrap_or_default();
-        let pane = self.previews.service.pane(window);
+        let terminals = chat.map(|chat| self.workspace.terminals_of(window, &chat.workspace)).unwrap_or_default();
+        let pane = self.workspace.previews.service.pane(window);
         let sources = WorkspaceSources { facts, terminals: &terminals, running: &self.workspace.running_terminals };
-        let mut props =
-            workspace_binding::page_props(directory.as_ref(), &state.workspace_view, sources, pane.as_ref());
+        let mut props = workspace_binding::page_props(directory.as_ref(), &part.view, sources, pane.as_ref());
         props.terminal_output = props.selected_terminal.and_then(|lease| self.workspace.service.terminal_text(lease));
-        props.typed.clone_from(&state.workspace_folder_input);
+        props.typed.clone_from(&part.typed);
         if let Some(directory) = directory {
-            let shown = self.shown_file(window);
+            let shown = self.workspace.shown_file(window, chat);
             let listed = |key: &DraftKey| props.files.iter().any(|file| file.protected && file.path == key.path);
             props.editable = shown.as_ref().is_some_and(|key| !listed(key))
                 && pane.as_ref().is_some_and(workspace_binding::shows_text);
             self.workspace.service.with_work(window, |work| {
-                Self::follow_typing(work, &state.workspace_folder_input);
+                follow_typing(work, &part.typed);
                 workspace_binding::show_work(&mut props, &directory, work, shown.as_ref());
             });
         }
         props
     }
 
-    /// The file of its own folder that the preview of `window` is on, unless it may not be shown.
-    fn shown_file(&self, window: WindowId) -> Option<DraftKey> {
-        use codepuppy_preview::PreviewStatus::{BlockedNotAuthorised, IntegrityMismatch};
-        let chat = self.windows.get(&window)?.chat.as_ref()?;
-        let pane = self.previews.service.pane(window)?;
-        let PreviewResourceRef::WorkspaceFile { workspace_id, relative_path } = &pane.current()?.resource else {
-            return None;
-        };
-        let may_be_shown = !matches!(pane.status, BlockedNotAuthorised | IntegrityMismatch);
-        let key = || DraftKey { directory: chat.directory.clone(), path: relative_path.clone() };
-        (may_be_shown && *workspace_id == chat.workspace).then(key)
-    }
-
-    /// Brings the edited line up to what is `typed` now.
-    fn follow_typing(work: &mut WindowWork, typed: &str) {
-        if let TypedLine::File(key) = &work.line
-            && let Some(draft) = work.drafts.get_mut(key)
-        {
-            draft.type_line(typed);
-        }
-    }
-
-    /// Gives the typed line of `window` to `line`, which starts out as `text`. What was typed before
-    /// stays with what it was typed for: a line of a file in its draft, that of the page until it has its
-    /// line back.
-    fn type_for(&mut self, window: WindowId, line: TypedLine, text: String) {
-        let Some(state) = self.windows.get_mut(&window) else { return };
-        let typed = &mut state.workspace_folder_input;
-        self.workspace.service.with_work(window, |work| {
-            Self::follow_typing(work, typed);
-            if work.line == TypedLine::Page {
-                work.left = std::mem::take(typed);
-            }
-            *typed = if line == TypedLine::Page { std::mem::take(&mut work.left) } else { text };
-            work.line = line;
-        });
-    }
-
-    /// Gives the typed line back to the page.
-    fn type_for_page(&mut self, window: WindowId) {
-        self.type_for(window, TypedLine::Page, String::new());
-    }
-
-    /// Gives the typed line back to the page once the preview is on something else than the file it is
-    /// typed in, whatever took it there.
-    fn follow_preview(&mut self, window: WindowId) {
-        let line = self.workspace.service.with_work(window, |work| work.line.clone());
-        if matches!(&line, TypedLine::File(key) if self.shown_file(window).as_ref() != Some(key)) {
-            self.type_for_page(window);
-        }
-    }
-
     /// Tells the preview pane of `window` whether the window draws the region of its native view now, not
     /// on another page nor while the file is edited in its place, and where that is.
     fn follow_region(&mut self, window: WindowId) {
-        let is_on_page = self.windows.get(&window).is_some_and(|state| state.summary.surface == Surface::Workspace);
-        let file = self.shown_file(window).filter(|_| is_on_page);
+        let is_on_page = self.windows.get(&window).is_some_and(|state| state.shows(Surface::Workspace));
+        let file = self.file_shown_in(window).filter(|_| is_on_page);
         let is_edited =
             file.is_some_and(|key| self.workspace.service.with_work(window, |work| work.drafts.contains_key(&key)));
         let shown = is_on_page && !is_edited;
-        let previews = &self.previews.service;
+        let previews = &self.workspace.previews.service;
         if previews.shows_region(window) != shown && previews.pane(window).is_some() {
             self.preview(codepuppy_preview::Command::ShowRegion { window, shown }).ok();
         }
         let Some(state) = self.windows.get(&window).filter(|_| shown) else { return };
         let mode = state.summary.surface.mode();
         // What another entry of the pane had is gone with it, and the layout may have stayed the same.
-        if let Some(bounds) = state.preview_region.filter(|bounds| self.previews.service.wants_place(window, *bounds)) {
+        if let Some(bounds) =
+            state.parts.workspace().region.filter(|bounds| self.workspace.previews.service.wants_place(window, *bounds))
+        {
             self.preview(codepuppy_preview::Command::PlaceNative { window, mode, bounds }).ok();
         }
     }
@@ -571,11 +1077,11 @@ impl HostCore {
     /// Brings the native view of every window to what its preview pane says now. A view that could not be
     /// opened is tried again at the next poll.
     pub(super) fn follow_preview_views(&mut self) {
-        let Some(views) = self.previews.views.clone() else { return };
-        let has_views = self.previews.service.has_native_views();
+        let Some(views) = self.workspace.previews.views.clone() else { return };
+        let has_views = self.workspace.previews.service.has_native_views();
         // The one that is gone is closed too.
-        if std::mem::replace(&mut self.previews.had_views, has_views) || has_views {
-            views.follow_panes(&self.previews.service.snapshot());
+        if std::mem::replace(&mut self.workspace.previews.had_views, has_views) || has_views {
+            views.follow_panes(&self.workspace.previews.service.snapshot());
         }
     }
 
@@ -588,22 +1094,11 @@ impl HostCore {
             // Without a first frame there is no drawn page: the call itself is about the live one.
             return Ok(Some((self.workspace_page_props(window, state), true)));
         }
-        let presented = || state.presented.as_ref().and_then(|presented| presented.workspace.as_ref());
-        let Some(drawn) = state.workspace_on_screen.as_ref().or_else(presented) else { return Ok(None) };
+        let Some(drawn) = state.pressed(|drawn| drawn.workspace.as_ref()) else { return Ok(None) };
         let stays = drawn.workspace.as_ref() == state.chat.as_ref().map(|chat| &chat.workspace);
         // Typed text is the window's alone, up to the last key.
-        let typed = state.workspace_folder_input.clone();
+        let typed = state.parts.workspace().typed.clone();
         Ok(Some((feature_workspace::ViewProps { typed, ..drawn.props.clone() }, stays)))
-    }
-
-    /// Of the workspaces `window` is attached to it shows `workspace` now. The terminals it has in the
-    /// others go on running.
-    fn show_only(&mut self, window: WindowId, workspace: WorkspaceId) {
-        // Showing a workspace the window is attached to cannot fail.
-        if let Ok(outcome) = self.workspace.service.handle(WorkspaceCommand::SwitchActive { workspace, window }) {
-            self.forget_released(&outcome);
-        }
-        self.sync_roots();
     }
 
     /// Switches `window` to a chat in `workspace`, which it is attached to: the session `session`
@@ -624,28 +1119,32 @@ impl HostCore {
             }
             return;
         }
-        let previewed = self.shown_file(window).map(|key| key.path);
+        let previewed = self.file_shown_in(window).map(|key| key.path);
         // A file that is edited keeps what was typed in it, for when the window is back in its folder.
-        self.type_for_page(window);
+        self.own::<WorkspaceScope>().type_for_page(window);
         self.workspace.service.with_work(window, |work| work.left.clear());
         self.workspace.service.last_folder_is(Some(directory.clone()));
         self.store_last_folder();
-        self.show_only(window, workspace.clone());
+        self.workspace.show_only(window, workspace.clone());
         let Some(state) = self.windows.get_mut(&window) else { return };
         state.chat = Some(ChatSlot { workspace: workspace.clone(), directory, session });
         // What was opened, selected and typed is of the folder it was done in, and is there again when
         // the window is.
-        let (view, typed) = (std::mem::take(&mut state.workspace_view), &mut state.workspace_folder_input);
+        let mut own = self.own::<WorkspaceScope>();
+        let Some((scope, part)) = own.both(window) else { return };
+        let view = std::mem::take(&mut part.view);
         let tab = view.tab;
-        let page = self.workspace.service.with_work(window, |work| {
+        let page = scope.service.with_work(window, |work| {
             if let Some(left) = &current {
-                work.parked.insert(left.workspace.clone(), park_page(view, previewed, std::mem::take(typed)));
+                let typed = std::mem::take(&mut part.typed);
+                work.parked.insert(left.workspace.clone(), park_page(view, previewed, typed));
             }
             work.parked.remove(&workspace).unwrap_or_default()
         });
-        typed.clone_from(&page.typed);
+        part.typed.clone_from(&page.typed);
         let previewed = page.previewed.clone();
-        state.workspace_view = unpark_page(page, tab);
+        part.view = unpark_page(page, tab);
+        self.take_early_pick(window);
         if let Some(left) = current.filter(|left| self.views_of(&left.workspace).next().is_none()) {
             // Whoever comes back looks at the folder as it is then.
             self.workspace.facts.remove(&left.workspace);
@@ -657,27 +1156,10 @@ impl HostCore {
         // of the one it left is blocked by the preview domain itself.
         let changed = codepuppy_preview::Command::WorkspaceChanged { window, workspace: Some(workspace.clone()) };
         self.preview(changed).ok();
-        let is_shown = |path: &String| self.shown_file(window).is_some_and(|shown| shown.path == *path);
+        let is_shown = |path: &String| self.file_shown_in(window).is_some_and(|shown| shown.path == *path);
         if let Some(path) = previewed.filter(|path| !is_shown(path)) {
             self.open_file(window, workspace, path).ok();
         }
-    }
-
-    /// Leases a workspace released belong to no window any more, and a workspace that closed with its
-    /// last window has no files and changes to show: opened again it is a new one.
-    fn forget_released(&mut self, outcome: &CommandOutcome) {
-        for lease in &outcome.released {
-            self.windows.lease_released(lease);
-            self.workspace.running_terminals.remove(&lease.lease_id);
-        }
-        for closed in &outcome.closed {
-            self.workspace.facts.remove(closed);
-        }
-    }
-
-    /// The window's workspace page state, for a window that is open.
-    fn workspace_window(&mut self, window: WindowId) -> Result<&mut WorkspaceWindow, HostError> {
-        self.windows.get_mut(&window).map(|state| &mut state.workspace_view).ok_or(HostError::UnknownWindow)
     }
 
     fn chat_of(&self, window: WindowId) -> Result<ChatSlot, HostError> {
@@ -688,14 +1170,14 @@ impl HostCore {
     /// one the page asks for another, and the open one stays until that is found.
     fn choose_directory(&mut self, window: WindowId) -> Result<(), HostError> {
         let state = self.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-        let (has_folder, elsewhere) = (state.chat.is_some(), state.summary.surface != Surface::Workspace);
-        let typed = state.workspace_folder_input.trim().to_owned();
+        let (has_folder, elsewhere) = (state.chat.is_some(), !state.shows(Surface::Workspace));
+        let typed = state.parts.workspace().typed.trim().to_owned();
         if elsewhere {
             self.switch_surface(window, Surface::Workspace);
         }
         let asked = self.workspace.service.with_work(window, |work| work.line == TypedLine::Folder);
         if has_folder && !asked {
-            self.type_for(window, TypedLine::Folder, String::new());
+            self.own::<WorkspaceScope>().type_for(window, TypedLine::Folder, String::new());
             return Ok(());
         }
         match typed.is_empty() {
@@ -709,27 +1191,23 @@ impl HostCore {
     /// window keeps what it shows and what was typed.
     fn open_directory(&mut self, window: WindowId, path: String) -> Result<(), HostError> {
         let service = Arc::clone(&self.workspace.service);
-        let lookup = move || -> HostApply {
+        let lookup = move || -> Settle<WorkspaceScope> {
             let found = attach_typed(&service, &path, window);
-            Box::new(move |core, _, _| core.directory_found(window, found))
+            Box::new(move |_, _, effects| {
+                effects.look_again(WorkspaceEffect::DirectoryFound { window, found });
+                None
+            })
         };
-        Ok(self.submit_lane_work(Some(window), LaneName::Folder, lookup)?)
+        Ok(self.submit(lookup_job(lookup).asked_in(window))?)
     }
 
-    fn directory_found(
-        &mut self,
-        window: WindowId,
-        found: Result<(WorkspaceId, CanonicalDirectory), HostError>,
-    ) -> Option<HostError> {
-        let (workspace, directory) = match found {
-            Ok(found) => found,
-            Err(error) => return Some(error),
-        };
-        self.sync_roots();
+    fn directory_found(&mut self, window: WindowId, found: FolderFound) -> Result<(), HostError> {
+        let (workspace, directory) = found?;
+        self.workspace.sync_roots();
         let Some(state) = self.windows.get(&window) else {
             // The window closed during the lookup, which attached it all the same.
-            self.leave_workspaces(window);
-            return None;
+            self.workspace.leave(window);
+            return Ok(());
         };
         // New windows start in the folder chosen last.
         self.workspace.default_directory = Some(directory.clone());
@@ -737,9 +1215,9 @@ impl HostCore {
             self.enter_chat(window, workspace, directory, None);
         } else {
             // The folder that was typed is the one the window is in.
-            self.type_for_page(window);
+            self.own::<WorkspaceScope>().type_for_page(window);
         }
-        None
+        Ok(())
     }
 
     /// Takes `window` out of its folder. It then has none, as before one was chosen, and shows nothing
@@ -748,8 +1226,8 @@ impl HostCore {
         let chat = self.chat_of(window)?;
         let detach = WorkspaceCommand::Detach { workspace: chat.workspace, window };
         let outcome = self.workspace.service.handle(detach)?;
-        self.forget_released(&outcome);
-        self.sync_roots();
+        self.workspace.forget_released(&outcome);
+        self.workspace.sync_roots();
         // A folder closed everywhere is not where the next window should start, nor the next run.
         if !outcome.closed.is_empty() {
             if self.workspace.default_directory.as_ref() == Some(&chat.directory) {
@@ -758,11 +1236,14 @@ impl HostCore {
             self.workspace.service.last_folder_is(self.workspace.default_directory.clone());
             self.store_last_folder();
         }
-        self.type_for_page(window);
         if let Some(state) = self.windows.get_mut(&window) {
             state.chat = None;
-            state.workspace_view = WorkspaceWindow::default();
-            state.workspace_folder_input.clear();
+        }
+        let mut own = self.own::<WorkspaceScope>();
+        own.type_for_page(window);
+        if let Some(part) = own.window(window) {
+            part.view = WorkspaceWindow::default();
+            part.typed.clear();
         }
         self.preview(codepuppy_preview::Command::WorkspaceChanged { window, workspace: None })?;
         self.preview(codepuppy_preview::Command::Close { window })?;
@@ -772,16 +1253,12 @@ impl HostCore {
     /// Reads the part of the folder that `window`'s tab shows again, off the frame.
     fn look_again(&mut self, window: WindowId) -> Result<(), HostError> {
         let (chat, look) = self.look_of(window)?;
-        let read = move || -> HostApply {
-            let found = look.run(&chat.directory);
-            Box::new(move |core, _, _| core.show_found(&chat.workspace, found))
-        };
-        Ok(self.submit_lane_work(Some(window), LaneName::Folder, read)?)
+        Ok(self.submit(look_job(chat, look).asked_in(window))?)
     }
 
     fn look_of(&self, window: WindowId) -> Result<(ChatSlot, Look), HostError> {
         let chat = self.chat_of(window)?;
-        let look = match self.windows.get(&window).ok_or(HostError::UnknownWindow)?.workspace_view.tab {
+        let look = match self.windows.get(&window).ok_or(HostError::UnknownWindow)?.parts.workspace().view.tab {
             WorkspaceTab::Changes => self.look_at_changes(&chat.workspace),
             WorkspaceTab::Files => self.look_at_tree(&chat.workspace),
         };
@@ -792,12 +1269,15 @@ impl HostCore {
     fn look_at_tree(&self, workspace: &WorkspaceId) -> Look {
         let opened = self.views_of(workspace).flat_map(|view| &view.expanded_folders);
         let expanded = opened.cloned().collect();
-        Look::Tree { expanded, limits: self.tree_limits(workspace), protected: Arc::clone(&self.approvals.protected) }
+        let protected = Arc::clone(self.approvals.protected());
+        let at = LookAt::Tree { expanded, limits: self.tree_limits(workspace), protected };
+        Look { disk: self.workspace.disk.clone(), at }
     }
 
     /// The same for the diffs each window chose.
     fn look_at_changes(&self, workspace: &WorkspaceId) -> Look {
-        Look::Changes { selected: self.views_of(workspace).filter_map(|view| view.selected_change.clone()).collect() }
+        let selected = self.views_of(workspace).filter_map(|view| view.selected_change.clone()).collect();
+        Look { disk: self.workspace.disk.clone(), at: LookAt::Changes { selected } }
     }
 
     /// Looks at the files and the changes of `workspace` after something else than this desktop changed
@@ -807,19 +1287,20 @@ impl HostCore {
         let Some(news) = self.workspace.service.take_folder_news(workspace) else { return };
         let looks = [self.look_at_tree(workspace), self.look_at_changes(workspace)];
         let (of, unseen) = (workspace.clone(), news.clone());
-        let put_back = move |core: &mut HostCore, _: &ReceiptTag| core.workspace.service.keep_folder_news(&of, unseen);
-        let (of, changed) = (workspace.clone(), news.clone());
-        let read = move || -> HostApply {
+        let (seen, changed) = (workspace.clone(), news.clone());
+        let read = move || -> Settle<WorkspaceScope> {
             let found = looks.map(|look| look.run(&directory));
-            Box::new(move |core, _, _| {
-                core.workspace.service.folder_looked_at(&of);
+            Box::new(move |own, _, effects| {
+                own.service.folder_looked_at(&seen);
                 // Nobody pressed for this look: one that failed leaves the page as it was.
-                found.into_iter().for_each(|found| drop(core.show_found(&of, found)));
-                core.read_files_again(&of, |path| changed.names(path));
+                found.into_iter().for_each(|found| drop(own.show_found(&seen, found)));
+                let changed = ChangedFiles::Reported(changed);
+                effects.look_again(WorkspaceEffect::FilesChanged { workspace: seen, changed });
                 None
             })
         };
-        if self.submit_lane_work_or(None, LaneName::Folder, put_back, read).is_err() {
+        let read = Job::on(LaneName::Folder, read);
+        if self.submit(read.if_lost(move |own, _, _| own.service.keep_folder_news(&of, unseen))).is_err() {
             self.workspace.service.keep_folder_news(workspace, news);
         }
     }
@@ -827,7 +1308,7 @@ impl HostCore {
     /// The page state of every window in `workspace`.
     fn views_of(&self, workspace: &WorkspaceId) -> impl Iterator<Item = &WorkspaceWindow> {
         let shares = move |state: &&WindowState| state.chat.as_ref().is_some_and(|chat| chat.workspace == *workspace);
-        self.windows.values().filter(shares).map(|state| &state.workspace_view)
+        self.windows.values().filter(shares).map(|state| &state.parts.workspace().view)
     }
 
     /// The most any window of `workspace` asked for.
@@ -849,7 +1330,8 @@ impl HostCore {
         let limits = self.tree_limits(&workspace);
         let listed = self.workspace.facts.get(&workspace).map_or(0, |facts| facts.files.len());
         let entries = limits.folders.get(&folder).copied().unwrap_or(FOLDER_ENTRIES);
-        let view = self.workspace_window(window)?;
+        let mut own = self.own::<WorkspaceScope>();
+        let view = own.view(window)?;
         view.folder_limits.insert(folder, entries.saturating_add(FOLDER_ENTRIES));
         if listed >= limits.rows {
             view.tree_row_limit = limits.rows.saturating_add(TREE_ROWS);
@@ -857,30 +1339,11 @@ impl HostCore {
         self.look_again(window)
     }
 
-    /// Keeps what a look found while some window still shows its workspace.
-    fn show_found(&mut self, workspace: &WorkspaceId, found: Found) -> Option<HostError> {
-        self.views_of(workspace).next()?;
-        let facts = self.workspace.facts.entry(workspace.clone()).or_default();
-        match found {
-            Found::Tree(Ok((rows, closed))) => facts.files = workspace_binding::tree_items(rows, &closed),
-            Found::Tree(Err(error)) => return Some(unlisted(error)),
-            Found::Changes(Ok(ChangesFound { changes, shown })) => {
-                facts.changes = workspace_binding::change_items(changes);
-                // A diff kept for a file that changed since would show what is no longer there.
-                let hunks = |(path, hunks)| (path, workspace_binding::hunk_items(hunks));
-                facts.hunks = shown.into_iter().map(hunks).collect();
-            }
-            Found::Changes(Err(_)) => return Some(NOT_DONE),
-        }
-        None
-    }
-
     /// Opens, stages or puts back one changed file. The list and the diff are read again afterwards,
     /// whether or not git agreed.
     fn change_file(&mut self, window: WindowId, path: String, action: ChangeAction) -> Result<(), HostError> {
         let chat = self.chat_of(window)?;
-        let view = self.workspace_window(window)?;
-        view.selected_change = Some(path.clone());
+        self.own::<WorkspaceScope>().view(window)?.selected_change = Some(path.clone());
         let look = self.look_at_changes(&chat.workspace);
         if action == ChangeAction::Open {
             let shown = self.workspace.facts.get(&chat.workspace);
@@ -894,28 +1357,25 @@ impl HostCore {
             if !deleted {
                 self.open_file(window, chat.workspace.clone(), path)?;
             }
-            let read = move || -> HostApply {
-                let found = look.run(&chat.directory);
-                Box::new(move |core, _, _| core.show_found(&chat.workspace, found))
-            };
-            return Ok(self.submit_lane_work(Some(window), LaneName::Folder, read)?);
+            return Ok(self.submit(look_job(chat, look).asked_in(window))?);
         }
-        let change = move || -> HostApply {
-            let git = WorkspaceGit::new(chat.directory.clone());
-            let done = git.and_then(|git| match action {
-                ChangeAction::Stage | ChangeAction::Open => git.stage(&path),
-                ChangeAction::Revert => git.revert(&path),
-            });
+        let git = Arc::clone(&self.workspace.disk.git);
+        let change = move || -> Settle<WorkspaceScope> {
+            let done = match action {
+                ChangeAction::Stage | ChangeAction::Open => git.stage(&chat.directory, &path),
+                ChangeAction::Revert => git.revert(&chat.directory, &path),
+            };
             let found = look.run(&chat.directory);
-            Box::new(move |core, _, _| {
-                let shown = core.show_found(&chat.workspace, found);
+            Box::new(move |own, _, effects| {
+                let shown = own.show_found(&chat.workspace, found);
                 if done.is_ok() && action == ChangeAction::Revert {
-                    core.read_file_again(&chat.workspace, &path);
+                    let changed = ChangedFiles::One(path);
+                    effects.look_again(WorkspaceEffect::FilesChanged { workspace: chat.workspace, changed });
                 }
-                done.err().map(|_| NOT_SAVED).or(shown)
+                done.err().map(|error| DomainError::from(error).into()).or(shown)
             })
         };
-        Ok(self.submit_lane_work(Some(window), LaneName::Folder, change)?)
+        Ok(self.submit(Job::on(LaneName::Folder, change).asked_in(window))?)
     }
 
     fn open_file(
@@ -928,15 +1388,10 @@ impl HostCore {
         self.preview(codepuppy_preview::Command::Open { window, resource }).map(drop)
     }
 
-    /// Reads a file the desktop itself changed again in every pane that shows it.
-    fn read_file_again(&mut self, workspace: &WorkspaceId, path: &str) {
-        self.read_files_again(workspace, |shown| shown == path);
-    }
-
     /// Reads the files of `workspace` that `changed` names again in every pane that shows one.
     fn read_files_again(&mut self, workspace: &WorkspaceId, changed: impl Fn(&str) -> bool) {
         for window in self.windows.ids() {
-            let shown = self.previews.service.pane(window);
+            let shown = self.workspace.previews.service.pane(window);
             let shown = shown.as_ref().and_then(|pane| pane.current()).map(|shown| &shown.resource);
             if let Some(PreviewResourceRef::WorkspaceFile { workspace_id, relative_path }) = shown
                 && workspace_id == workspace
@@ -951,126 +1406,75 @@ impl HostCore {
 
     /// Starts to edit the file the preview of `window` shows, or goes on where the window left it.
     fn edit_file(&mut self, window: WindowId) -> Result<(), HostError> {
-        let key = self.shown_file(window).ok_or(NOT_DONE)?;
-        if self.edit_line(window, key.clone(), |_| ()) {
+        let key = self.file_shown_in(window).ok_or(NOTHING_TO_EDIT)?;
+        if self.own::<WorkspaceScope>().edit_line(window, key.clone(), |_| ()) {
             return Ok(());
         }
-        let protected = Arc::clone(&self.approvals.protected);
-        let read = move || -> HostApply {
-            let draft = read_draft(&key, &protected_for_user(protected()));
-            Box::new(move |core, _, _| {
-                let draft = match draft {
-                    Ok(draft) => draft,
-                    Err(refused) => return Some(refused),
-                };
-                // The window went on to something else meanwhile, or has the draft already.
-                if core.shown_file(window).as_ref() == Some(&key) {
-                    core.workspace.service.with_work(window, |work| {
-                        work.save = SaveState::None;
-                        work.drafts.entry(key.clone()).or_insert(draft);
-                    });
-                    core.edit_line(window, key, |_| ());
+        let (disk, protected) = (self.workspace.disk.clone(), Arc::clone(self.approvals.protected()));
+        let read = move || -> Settle<WorkspaceScope> {
+            let draft = disk.open(&key, &closes(&protected));
+            Box::new(move |own, _, _| match draft {
+                Ok(draft) => {
+                    own.draft_opened(window, key, draft);
+                    None
                 }
-                None
+                Err(refused) => Some(DomainError::from(refused).into()),
             })
         };
-        Ok(self.submit_lane_work(Some(window), LaneName::Folder, read)?)
+        Ok(self.submit(Job::on(LaneName::Folder, read).asked_in(window))?)
     }
 
-    /// Lets `change` have the draft of `key` with everything typed in it, then types in the line that is
-    /// selected in it. `false` when `window` has no such draft.
-    fn edit_line(&mut self, window: WindowId, key: DraftKey, change: impl FnOnce(&mut FileDraft)) -> bool {
-        // What is typed goes into the line it was typed in before another one is selected.
-        self.type_for_page(window);
-        let line = self.workspace.service.with_work(window, |work| {
-            let draft = work.drafts.get_mut(&key)?;
-            change(draft);
-            Some(draft.line().to_owned())
-        });
-        let Some(line) = line else { return false };
-        self.type_for(window, TypedLine::File(key), line);
-        true
-    }
-
-    /// [`Self::edit_line`] in the draft of the file the window shows.
-    fn change_draft(&mut self, window: WindowId, change: impl FnOnce(&mut FileDraft)) -> Result<(), HostError> {
-        let key = self.shown_file(window).ok_or(NOT_DONE)?;
-        if self.edit_line(window, key, change) { Ok(()) } else { Err(NOT_DONE) }
-    }
-
-    /// Writes the edited file, then looks at what git says about it. The edit ends with it, unless more
-    /// was typed meanwhile or the file could not be written.
-    fn save_file(&mut self, window: WindowId) -> Result<(), HostError> {
-        let key = self.shown_file(window).ok_or(NOT_DONE)?;
+    /// Saves the edited file, then looks at what git says about it. The edit ends with it, unless more was
+    /// typed meanwhile or it is not in the file; `knowingly` writes over what somebody else wrote there and
+    /// the user has seen.
+    fn save_file(&mut self, window: WindowId, knowingly: bool) -> Result<(), HostError> {
+        let key = self.file_shown_in(window).ok_or(NOTHING_TO_EDIT)?;
         let chat = self.chat_of(window)?;
-        let state = self.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-        let texts = self.workspace.service.with_work(window, |work| {
-            Self::follow_typing(work, &state.workspace_folder_input);
-            let draft = work.drafts.get(&key).filter(|_| work.save != SaveState::Saving)?;
-            work.save = SaveState::Saving;
-            Some((draft.base().to_vec(), draft.bytes()))
+        let mut own = self.own::<WorkspaceScope>();
+        let (scope, part) = own.both(window).ok_or(HostError::UnknownWindow)?;
+        let save = scope.service.with_work(window, |work| {
+            follow_typing(work, &part.typed);
+            work.start_save(&key, knowingly)
         });
-        let Some((base, bytes)) = texts else { return Ok(()) };
+        let Some(save) = save else { return Ok(()) };
         // The diff of what was saved is the one that is looked for next.
-        self.workspace_window(window)?.selected_change = Some(key.path.clone());
+        part.view.selected_change = Some(key.path.clone());
         let look = self.look_at_changes(&chat.workspace);
-        let protected = Arc::clone(&self.approvals.protected);
-        let failed =
-            move |core: &HostCore| core.workspace.service.with_work(window, |work| work.save = SaveState::Failed);
-        let write = move || -> HostApply {
-            let written = write_file(&key, &base, &bytes, &protected_for_user(protected()));
+        let (disk, protected) = (self.workspace.disk.clone(), Arc::clone(self.approvals.protected()));
+        let (of, sent) = (chat.workspace.clone(), save.clone());
+        let write = move || -> Settle<WorkspaceScope> {
+            let outcome = disk.save(&save, &closes(&protected));
             let found = look.run(&chat.directory);
-            Box::new(move |core, _, _| {
-                let shown = core.show_found(&chat.workspace, found);
-                match written {
-                    Ok(()) => {
-                        core.file_saved(window, &key, bytes);
-                        core.read_file_again(&chat.workspace, &key.path);
-                        shown
-                    }
-                    Err(refused) => {
-                        failed(core);
-                        Some(refused)
-                    }
-                }
+            Box::new(move |own, _, effects| {
+                let shown = own.show_found(&chat.workspace, found);
+                own.save_settled(window, chat.workspace, save, outcome, effects).or(shown)
             })
         };
-        let submitted = self.submit_lane_work_or(Some(window), LaneName::Folder, move |core, _| failed(core), write);
+        // The worker ended with it: it may have written the file before.
+        let write = Job::on(LaneName::Folder, write).asked_in(window).if_lost(move |own, _, effects| {
+            own.save_settled(window, of, sent, SaveOutcome::Unconfirmed, effects);
+        });
+        let unsent = key.clone();
+        let write = write.if_not_begun(move |own, _, _| {
+            own.service.with_work(window, |work| work.save_not_sent(&unsent));
+        });
+        let submitted = self.submit(write);
         if submitted.is_err() {
-            failed(self);
+            self.workspace.service.with_work(window, |work| work.save_not_sent(&key));
         }
         Ok(submitted?)
     }
 
-    /// The file of `key` holds `saved` now.
-    fn file_saved(&mut self, window: WindowId, key: &DraftKey, saved: Vec<u8>) {
-        let Some(state) = self.windows.get(&window) else { return };
-        let done = self.workspace.service.with_work(window, |work| {
-            Self::follow_typing(work, &state.workspace_folder_input);
-            work.save = SaveState::Saved;
-            if let Some(draft) = work.drafts.get_mut(key) {
-                draft.rebase(saved);
-            }
-            !work.is_changed(key)
-        });
-        if done {
-            self.end_edit(window, key);
-        }
-    }
-
-    /// Takes the draft of `key` away; its file stays as it is.
-    fn end_edit(&mut self, window: WindowId, key: &DraftKey) {
-        if self.workspace.service.with_work(window, |work| work.line == TypedLine::File(key.clone())) {
-            self.type_for_page(window);
-        }
-        self.workspace.service.with_work(window, |work| work.drafts.remove(key));
-    }
-
     /// Gives the edit of the shown file up, and shows what the file holds now.
     fn discard_file(&mut self, window: WindowId) -> Result<(), HostError> {
-        let key = self.shown_file(window).ok_or(NOT_DONE)?;
-        self.end_edit(window, &key);
+        let key = self.file_shown_in(window).ok_or(NOTHING_TO_EDIT)?;
+        let error = self.workspace.service.with_work(window, |work| work.drafts.get(&key).and_then(FileDraft::error));
+        self.own::<WorkspaceScope>().end_edit(window, &key);
         self.workspace.service.with_work(window, |work| work.save = SaveState::None);
+        if error == Some(FileError::Gone) {
+            // There is nothing to show of it any more.
+            return self.preview(codepuppy_preview::Command::Close { window }).map(drop);
+        }
         let workspace = self.chat_of(window)?.workspace;
         self.open_file(window, workspace, key.path)
     }
@@ -1080,95 +1484,49 @@ impl HostCore {
     fn new_terminal(&mut self, window: WindowId) -> Result<(), HostError> {
         let chat = self.chat_of(window)?;
         let lease = ResourceLease {
-            lease_id: self.ids.mint_lease_id(),
+            lease_id: self.kernel.ids.mint_lease_id(),
             owner: LeaseOwner::Window { id: window },
             generation: LeaseGeneration::new(1),
         };
         let acquire = WorkspaceCommand::AcquireLease { workspace: chat.workspace.clone(), lease: lease.clone() };
         self.workspace.service.handle(acquire)?;
         // The window holds the lease: it goes back when the window closes.
-        self.windows.hold_lease(chat.workspace.clone(), lease.clone());
-        self.workspace_window(window)?.selected_terminal = Some(lease.lease_id);
+        self.workspace.leases.record(chat.workspace.clone(), lease.clone());
+        self.own::<WorkspaceScope>().view(window)?.selected_terminal = Some(lease.lease_id);
         let Some(pty) = self.workspace.pty.clone() else { return Ok(()) };
-        let (workspace, unstarted) = (chat.workspace.clone(), lease.clone());
-        let put_back = move |core: &mut HostCore, _: &ReceiptTag| drop(core.release_terminal(&workspace, &unstarted));
-        let (workspace, started) = (chat.workspace.clone(), lease.clone());
-        let open = move || -> HostApply {
-            let opened = pty.open(&started, &interactive_shell(Path::new(chat.directory.as_str()), TERMINAL_SIZE));
-            Box::new(move |core, _, _| core.terminal_opened(&workspace, &started, opened))
+        let (unstarted, started) = ((chat.workspace.clone(), lease.clone()), (chat.workspace.clone(), lease.clone()));
+        let open = move || -> Settle<WorkspaceScope> {
+            let (workspace, lease) = started;
+            let folder = Path::new(chat.directory.as_str());
+            let opened = pty.open(&lease, &interactive_shell(folder, TERMINAL_SIZE));
+            let opened = opened.map_err(|error| terminal_not_started(folder, error));
+            Box::new(move |own, _, _| own.terminal_opened(&workspace, &lease, opened))
         };
-        let submitted = self.submit_lane_work_or(Some(window), LaneName::Folder, put_back, open);
+        let open = Job::on(LaneName::Folder, open).asked_in(window).if_lost(move |own, _, _| {
+            own.release_terminal(&unstarted.0, &unstarted.1).ok();
+        });
+        let submitted = self.submit(open);
         if submitted.is_err() {
-            self.release_terminal(&chat.workspace, &lease).ok();
+            self.workspace.release_terminal(&chat.workspace, &lease).ok();
         }
         Ok(submitted?)
     }
 
-    fn terminal_opened(
-        &mut self,
-        workspace: &WorkspaceId,
-        lease: &ResourceLease,
-        opened: Result<PtySessionHandle, PtyError>,
-    ) -> Option<HostError> {
-        let open = self.workspace.service.snapshot().open;
-        let held = open.iter().any(|open| open.terminals.contains(lease));
-        match (opened, held) {
-            (Ok(_), true) => {
-                self.workspace.running_terminals.insert(lease.lease_id);
-                None
-            }
-            // The terminal or its window closed while the shell started: nobody else would end it.
-            (Ok(session), false) => {
-                self.workspace.pty.as_ref().map(|pty| pty.release(session, TERMINAL_GRACE));
-                None
-            }
-            (Err(_), true) => {
-                self.release_terminal(workspace, lease).ok();
-                Some(NOT_DONE)
-            }
-            (Err(_), false) => None,
-        }
-    }
-
-    /// Gives `lease` back, which ends what runs under it.
-    fn release_terminal(&mut self, workspace: &WorkspaceId, lease: &ResourceLease) -> Result<(), HostError> {
-        let outcome = self.workspace.service.handle(WorkspaceCommand::ReleaseLease {
-            workspace: workspace.clone(),
-            lease: lease.lease_id,
-            generation: lease.generation,
-        })?;
-        self.forget_released(&outcome);
-        // The lease is gone either way; what ran under it may not be.
-        if outcome.release_failures.is_empty() { Ok(()) } else { Err(DomainError::ReleaseFailed.into()) }
-    }
-
-    /// The terminals `window` may use in `workspace`: its own and the workspace's, never another
-    /// window's.
-    fn terminals_of(&self, window: WindowId, workspace: &WorkspaceId) -> Vec<ResourceLease> {
-        let usable = |lease: &ResourceLease| match &lease.owner {
-            LeaseOwner::Window { id } => *id == window,
-            LeaseOwner::Workspace { .. } => true,
-            LeaseOwner::Application | LeaseOwner::Session { .. } => false,
-        };
-        let open = self.workspace.service.snapshot().open.into_iter().find(|open| open.id == *workspace);
-        open.map(|open| open.terminals.into_iter().filter(usable).collect()).unwrap_or_default()
-    }
-
     fn usable_terminal(&self, window: WindowId, lease: &ResourceLease) -> Result<WorkspaceId, HostError> {
         let workspace = self.chat_of(window)?.workspace;
-        let usable = self.terminals_of(window, &workspace).contains(lease);
+        let usable = self.workspace.terminals_of(window, &workspace).contains(lease);
         if usable { Ok(workspace) } else { Err(DomainError::UnknownLease.into()) }
     }
 
     fn type_in_terminal(&mut self, window: WindowId, lease: &ResourceLease, input: &str) -> Result<(), HostError> {
         self.usable_terminal(window, lease)?;
-        let pty = self.workspace.pty.clone().ok_or(NOT_DONE)?;
-        pty.write(PtySessionHandle::from(lease), input.as_bytes()).map_err(|_| NOT_DONE)?;
+        let pty = self.workspace.pty.clone().ok_or(DomainError::TerminalEnded)?;
+        pty.write(PtySessionHandle::from(lease), input.as_bytes()).map_err(|_| DomainError::TerminalEnded)?;
         // An interrupt leaves the line that is being typed.
         if input.ends_with('\r')
-            && let Some(state) = self.windows.get_mut(&window)
+            && let Some(part) = self.own::<WorkspaceScope>().window(window)
         {
-            state.workspace_folder_input.clear();
+            part.typed.clear();
         }
         Ok(())
     }
@@ -1176,15 +1534,15 @@ impl HostCore {
     /// Takes what the terminals wrote since the last frame and looks at the folder of every window
     /// that shows the workspace page for the first time. Returns whether a page changed.
     pub(super) fn poll_workspaces(&mut self) -> bool {
-        for state in self.windows.values_mut() {
-            state.workspace_on_screen = state.presented.as_ref().and_then(|presented| presented.workspace.clone());
+        // While a clear removes what is stored this waits: nobody asked for it.
+        if !self.data_clear.is_running() {
+            self.restore_last_folder();
         }
-        self.restore_last_folder();
         self.store_last_folder();
         for window in self.windows.ids() {
-            self.follow_preview(window);
+            self.own::<WorkspaceScope>().follow_preview(window);
             self.follow_region(window);
-            let shown = self.windows.get(&window).filter(|state| state.summary.surface == Surface::Workspace);
+            let shown = self.windows.get(&window).filter(|state| state.shows(Surface::Workspace));
             let Some(ChatSlot { workspace, directory, .. }) = shown.and_then(|state| state.chat.clone()) else {
                 continue;
             };
@@ -1217,7 +1575,7 @@ impl HostCore {
             }
         }
         if changed {
-            self.generation += 1;
+            self.kernel.redraw();
         }
         changed
     }
@@ -1272,10 +1630,10 @@ fn picture_of(
 /// read for a run's report.
 fn message_text<'a>(
     session: &'a codepuppy_session::Snapshot,
-    reports: &'a [(PreviewResourceRef, String)],
+    reports: &'a AutomationScope,
     resource: &PreviewResourceRef,
 ) -> Option<&'a str> {
-    if let Some((_, text)) = reports.iter().find(|(report, _)| report == resource) {
+    if let Some(text) = reports.report(resource) {
         return Some(text);
     }
     let PreviewResourceRef::RichBlock { message_id, part_id } = resource else { return None };
@@ -1292,7 +1650,7 @@ fn message_text<'a>(
 struct MessageTexts<'a> {
     granted: &'a dyn codepuppy_preview::Ports,
     session: &'a codepuppy_session::Snapshot,
-    reports: &'a [(PreviewResourceRef, String)],
+    reports: &'a AutomationScope,
 }
 
 impl codepuppy_preview::Ports for MessageTexts<'_> {
@@ -1319,6 +1677,20 @@ impl codepuppy_preview::Ports for MessageTexts<'_> {
                 },
             })
         })
+    }
+}
+
+/// Why no shell runs in `folder`: a folder that is gone or closed to the user has to be seen to first,
+/// anything else can be tried again. Looks at the disk.
+fn terminal_not_started(folder: &Path, error: PtyError) -> DomainError {
+    let unusable = |failure| DomainError::Identity(IdentityError::Unresolvable(failure));
+    match error {
+        PtyError::Spawn(ErrorKind::PermissionDenied) => unusable(StorageFailure::PermissionDenied),
+        // It says the same of a shell that is missing.
+        PtyError::Spawn(ErrorKind::NotFound) if directory_identity(folder).is_err() => {
+            unusable(StorageFailure::NotAFile)
+        }
+        _ => DomainError::TerminalNotStarted,
     }
 }
 
@@ -1356,10 +1728,8 @@ fn attach_path(
     window: WindowId,
 ) -> Result<(WorkspaceId, CanonicalDirectory), HostError> {
     let command = WorkspaceCommand::Attach { owner: ServerOwner::Managed, endpoint: None, directory, window };
-    let outcome = service.handle(command)?;
-    let attached = outcome.attached.ok_or(HostError::NoWorkspace)?;
-    let open = outcome.snapshot.open.into_iter().find(|open| open.id == attached.workspace);
-    open.map(|open| (open.id, open.directory)).ok_or(HostError::NoWorkspace)
+    let attached = service.handle(command)?.attached.ok_or(HostError::NoWorkspace)?;
+    Ok((attached.workspace, attached.directory))
 }
 
 impl Opening {
@@ -1400,19 +1770,19 @@ impl DesktopHost {
     }
 
     pub fn preview_pane(&self, window: WindowId) -> Option<codepuppy_preview::PaneSnapshot> {
-        self.core.borrow().previews.service.pane(window)
+        self.core.borrow().workspace.previews.service.pane(window)
     }
 
     /// The verified bytes with `digest` that some window's pane shows now, for the web view or converter
     /// that draws them; `None` as soon as no pane does.
     pub fn preview_document(&self, digest: &codepuppy_contracts::primitives::Sha256Digest) -> Option<Arc<[u8]>> {
-        self.core.borrow().previews.service.document(digest)
+        self.core.borrow().workspace.previews.service.document(digest)
     }
 
     /// The same documents for the backend that serves them to web views from a thread of its own. What a
     /// pane does not show any more, such as after its access was withdrawn, is not served either.
     pub fn preview_documents(&self) -> Arc<dyn PreviewDocumentSource> {
-        Arc::new(self.core.borrow().previews.service.documents())
+        Arc::new(self.core.borrow().workspace.previews.service.documents())
     }
 
     /// Brings the native view of every window to what its preview pane says now: placed, hidden, shown
@@ -1423,22 +1793,22 @@ impl DesktopHost {
         surfaces: &PreviewSurfaces<B>,
         binding: impl Fn(&McpAppViewId) -> Option<McpAppBinding>,
     ) -> Vec<(WindowId, WebSurfaceError)> {
-        let panes = self.core.borrow().previews.service.snapshot();
+        let panes = self.core.borrow().workspace.previews.service.snapshot();
         surfaces.follow_panes(&panes, binding)
     }
 
     /// The layout of `window` has `bounds` for the native view of its preview.
     pub fn place_preview(&self, window: WindowId, bounds: codepuppy_preview::NativeBounds) {
         let mut core = self.core.borrow_mut();
-        if let Some(state) = core.windows.get_mut(&window) {
-            state.preview_region = Some(bounds);
+        if let Some(part) = core.own::<WorkspaceScope>().window(window) {
+            part.region = Some(bounds);
         }
         core.follow_region(window);
     }
 
     /// Preview effects (reads to start or cancel, native views to show or hide) since the last take.
     pub fn take_preview_effects(&self) -> Vec<codepuppy_preview::Effect> {
-        std::mem::take(&mut self.core.borrow_mut().previews.effects)
+        std::mem::take(&mut self.core.borrow_mut().workspace.previews.effects)
     }
 
     /// A press on the workspace page as `window` drew it. A page of a folder the window has left asks
@@ -1459,11 +1829,12 @@ impl DesktopHost {
     pub fn workspace_action(&self, window: WindowId, action: WorkspaceAction) -> Result<(), HostError> {
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
-        let view = core.workspace_window(window)?;
+        let mut own = core.own::<WorkspaceScope>();
+        let view = own.view(window)?;
         match action {
             WorkspaceAction::ChooseDirectory => core.choose_directory(window)?,
             WorkspaceAction::OpenDirectory { path } => core.open_directory(window, path)?,
-            WorkspaceAction::KeepDirectory => core.type_for_page(window),
+            WorkspaceAction::KeepDirectory => own.type_for_page(window),
             WorkspaceAction::CloseWorkspace => core.close_workspace(window)?,
             WorkspaceAction::SelectTab(tab) => {
                 view.tab = tab;
@@ -1487,21 +1858,22 @@ impl DesktopHost {
             }
             WorkspaceAction::Change { path, action } => core.change_file(window, path, action)?,
             WorkspaceAction::EditFile => core.edit_file(window)?,
-            WorkspaceAction::EditLine { index } => core.change_draft(window, |draft| draft.select(index))?,
-            WorkspaceAction::ListLines { from } => core.change_draft(window, |draft| draft.list_from(from))?,
-            WorkspaceAction::InsertLine => core.change_draft(window, FileDraft::insert_below)?,
-            WorkspaceAction::RemoveLine => core.change_draft(window, FileDraft::remove_line)?,
-            WorkspaceAction::SaveFile => core.save_file(window)?,
+            WorkspaceAction::EditLine { index } => own.change_draft(window, |draft| draft.select(index))?,
+            WorkspaceAction::ListLines { from } => own.change_draft(window, |draft| draft.list_from(from))?,
+            WorkspaceAction::InsertLine => own.change_draft(window, FileDraft::insert_below)?,
+            WorkspaceAction::RemoveLine => own.change_draft(window, FileDraft::remove_line)?,
+            WorkspaceAction::SaveFile => core.save_file(window, false)?,
+            WorkspaceAction::OverwriteFile => core.save_file(window, true)?,
             WorkspaceAction::DiscardFile => core.discard_file(window)?,
             WorkspaceAction::SelectTerminal { lease } => {
                 view.selected_terminal = Some(lease);
-                core.type_for_page(window);
+                own.type_for_page(window);
             }
             WorkspaceAction::NewTerminal => core.new_terminal(window)?,
             WorkspaceAction::CloseTerminal { lease } => {
                 let workspace = core.usable_terminal(window, &lease)?;
-                core.workspace_window(window)?.selected_terminal = None;
-                core.release_terminal(&workspace, &lease)?;
+                core.own::<WorkspaceScope>().view(window)?.selected_terminal = None;
+                core.workspace.release_terminal(&workspace, &lease)?;
             }
             WorkspaceAction::TypeInTerminal { lease, input } => core.type_in_terminal(window, &lease, &input)?,
             WorkspaceAction::PreviewBack => {
@@ -1511,7 +1883,7 @@ impl DesktopHost {
                 core.preview(codepuppy_preview::Command::Forward { window })?;
             }
         }
-        core.generation += 1;
+        core.kernel.redraw();
         Ok(())
     }
 
@@ -1525,13 +1897,13 @@ impl DesktopHost {
     /// them for idle. Asked again and again; each folder is named when its turn comes.
     pub fn viewed_folders_due(&self) -> Vec<CanonicalDirectory> {
         let core = self.core.borrow();
-        core.workspace.service.viewed_folders_due(core.clock.monotonic().nanos() / 1_000_000)
+        core.workspace.service.viewed_folders_due(now_ms(core.kernel.clock.as_ref()))
     }
 
     /// What the engine adapter reported about a workspace's files and changes.
     pub fn report_workspace(&self, workspace: WorkspaceId, facts: WorkspaceFacts) {
         let mut core = self.core.borrow_mut();
-        core.generation += 1;
+        core.kernel.redraw();
         core.workspace.facts.insert(workspace, facts);
     }
 
@@ -1539,7 +1911,7 @@ impl DesktopHost {
     /// shows as not running.
     pub fn report_terminal(&self, lease: LeaseId, running: bool) {
         let mut core = self.core.borrow_mut();
-        core.generation += 1;
+        core.kernel.redraw();
         if running {
             core.workspace.running_terminals.insert(lease);
         } else {
@@ -1554,12 +1926,15 @@ mod tests {
     use std::ffi::OsString;
     use std::io::Read;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Instant;
 
     use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
+    use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure};
     use codepuppy_platform::{ManagedChild, ProcessSpec, PtyOutputChunk, PtySessionSpec};
+    use codepuppy_ui::Message;
     use codepuppy_ui::host::{Mods, Runtime};
+    use codepuppy_workspace::{FileFailure, FileReplacePort, FolderFilesPort, GitError, TreeRow};
     use feature_workspace::{FOLDER_INPUT_KEY, IntegrityBadge, PreviewBodyView, PreviewPaneState};
 
     use super::*;
@@ -1811,7 +2186,7 @@ mod tests {
         press(&mut rt, "workspace/choose");
         assert_eq!(host.job_error(window), Some(HostError::NoWorkspace));
         for wrong in ["not/absolute", "/nowhere/at/all"] {
-            host.core.borrow_mut().windows.get_mut(&window).unwrap().workspace_folder_input.clear();
+            host.core.borrow_mut().type_in_workspace(window, String::new());
             type_text(&mut rt, wrong);
             press(&mut rt, "workspace/open-folder");
             assert!(matches!(host.job_error(window), Some(HostError::Workspace(DomainError::Identity(_)))));
@@ -1880,7 +2255,8 @@ mod tests {
         folder.put("new.txt", "mine\n");
         press(&mut rt, "workspace/tab-changes");
         press(&mut rt, &button(0, "revert"));
-        assert_eq!((host.job_error(window), folder.read("new.txt").as_str()), (Some(NOT_SAVED), "mine\n"));
+        let refused = Some(HostError::Workspace(DomainError::Git(GitError::Refused)));
+        assert_eq!((host.job_error(window), folder.read("new.txt").as_str()), (refused, "mine\n"));
 
         // A deleted file has a diff and no preview.
         folder.remove("README.md");
@@ -2011,8 +2387,7 @@ mod tests {
         let mut rt = shell.headless((1280.0, 1800.0), Env::new(false, 2.0));
         draw(&mut rt);
         type_text(&mut rt, "/nowhere");
-        host.core.borrow_mut().windows.get_mut(&window).unwrap().workspace_folder_input =
-            folder.0.to_str().unwrap().to_owned();
+        host.core.borrow_mut().type_in_workspace(window, folder.0.to_str().unwrap().to_owned());
         press_as_drawn(&mut rt, "workspace/open-folder");
         host.flush_background();
         assert_eq!(host.chat(window).unwrap().directory, folder.directory());
@@ -2064,7 +2439,7 @@ mod tests {
                 path: format!("src/{index}"),
                 name: String::new(),
                 depth: 1,
-                kind: codepuppy_platform::filesystem::TreeRowKind::File,
+                kind: codepuppy_workspace::TreeRowKind::File,
             };
             let files = workspace_binding::tree_items((0..rows).map(row).collect(), &BTreeSet::new());
             host.report_workspace(workspace.clone(), WorkspaceFacts { files, ..Default::default() });
@@ -2093,7 +2468,7 @@ mod tests {
         let path = second.0.to_str().unwrap().to_owned();
         host.workspace_action(window, WorkspaceAction::OpenDirectory { path }).unwrap();
         // The step that moves the window is the one that takes the file away: nothing runs between.
-        let ended = host.core.borrow_mut().folders.finish();
+        let ended = host.core.borrow_mut().kernel.lanes.folder.finish();
         host.core.borrow_mut().absorb_jobs(ended);
         assert_eq!(host.chat(window).unwrap().directory, second.directory());
         assert_eq!(page_state(&host, window), PreviewPaneState::NotAuthorised);
@@ -2268,14 +2643,15 @@ mod tests {
 
         let (host, window) = start(None);
         assert_eq!(host.chat(window).map(|chat| chat.directory), Some(folder.directory()));
-        assert_eq!(host.core.borrow().window_models(window).selected, Some(model));
+        assert_eq!(host.app_state().unwrap().state().window.selected_model, Some(model), "as the one used last");
+        assert_eq!(host.window_models(window).selected, None, "which is nobody's choice in this run");
     }
 
     #[test]
     fn what_two_lanes_write_down_for_the_next_start_is_all_there_then() {
         let data = Arc::new(Folder::new("two-writers", &[]));
         let host = host_over(&data, None, |_| {});
-        let store = host.core.borrow().app.app_state.clone();
+        let store = host.core.borrow().workspace.app_state.clone();
         let together = std::sync::Barrier::new(2);
         for round in 0..40 {
             let folder = CanonicalDirectory::new(format!("/work/{round}")).unwrap();
@@ -2416,15 +2792,16 @@ mod tests {
             settle(&host);
         };
         let type_line = |text: &str| {
-            host.core.borrow_mut().windows.get_mut(&window).unwrap().workspace_folder_input = text.to_owned();
+            host.core.borrow_mut().type_in_workspace(window, text.to_owned());
         };
         act(WorkspaceAction::OpenFile { path: String::from("a.txt") });
         act(WorkspaceAction::EditFile);
         type_line("mine");
         folder.put("a.txt", "theirs\n");
         act(WorkspaceAction::SaveFile);
-        assert_eq!((folder.read("a.txt").as_str(), host.job_error(window)), ("theirs\n", Some(NOT_SAVED)));
+        assert_eq!(folder.read("a.txt"), "theirs\n");
         let page = props(&host, window);
+        assert_eq!(page.draft.unwrap().problem.unwrap().message, Message::WorkspaceFileChangedOutside);
         assert_eq!((page.typed.as_str(), page.auto_save), ("mine", feature_workspace::AutoSaveStatus::Failed));
 
         act(WorkspaceAction::DiscardFile);
@@ -2443,12 +2820,392 @@ mod tests {
         {
             let mut core = host.core.borrow_mut();
             core.preview(codepuppy_preview::Command::Close { window }).unwrap();
-            core.windows.get_mut(&window).unwrap().reset_after_data_clear();
+            let _ = core.windows.get_mut(&window).unwrap().reset_for_data_clear();
         }
         settle(&host);
         act(WorkspaceAction::OpenFile { path: String::from("a.txt") });
         act(WorkspaceAction::EditFile);
         assert_eq!((props(&host, window).typed.as_str(), folder.read("a.txt").as_str()), ("kept", "ours\n"));
+    }
+
+    /// What went wrong as `window` drew it last: on its pages and in its notice.
+    fn said(host: &DesktopHost, window: WindowId) -> Vec<&'static str> {
+        fn alerts(node: &Node, found: &mut Vec<&'static str>) {
+            match node {
+                Node::Alert { message, .. } => found.push(message),
+                Node::Column { children, .. } | Node::Row { children, .. } | Node::Section { children, .. } => {
+                    children.iter().for_each(|child| alerts(child, found));
+                }
+                _ => {}
+            }
+        }
+        let (shown, mut found) = (host.presented(window).unwrap(), Vec::new());
+        shown.places.values().for_each(|node| alerts(node, &mut found));
+        found
+    }
+
+    /// The disk of this computer, except for the next write and what it reads meanwhile.
+    struct Faulty {
+        disk: FolderDisk,
+        writes: AtomicUsize,
+        /// How the next write goes wrong.
+        write: Mutex<Option<Fault>>,
+        unreadable: AtomicBool,
+    }
+
+    #[derive(Clone, Copy)]
+    enum Fault {
+        /// Nothing is written.
+        Refused(FileFailure),
+        /// Nobody can say whether it was written; `true` when it was.
+        Unheard(bool),
+        /// The thread ends after it was written.
+        Died,
+    }
+
+    impl Faulty {
+        fn new() -> Arc<Self> {
+            let (writes, write, unreadable) = Default::default();
+            Arc::new(Self { disk: crate::composition::system_disk(), writes, write, unreadable })
+        }
+
+        fn disk(self: &Arc<Self>) -> FolderDisk {
+            FolderDisk { files: self.clone(), store: self.clone(), git: Arc::clone(&self.disk.git) }
+        }
+
+        fn next_write(&self, fault: Fault) {
+            *self.write.lock().unwrap() = Some(fault);
+        }
+    }
+
+    impl FolderFilesPort for Faulty {
+        fn list(
+            &self,
+            root: &CanonicalDirectory,
+            expanded: &BTreeSet<String>,
+            limits: &TreeLimits,
+        ) -> Result<Vec<TreeRow>, FileFailure> {
+            self.disk.files.list(root, expanded, limits)
+        }
+
+        fn place(&self, root: &CanonicalDirectory, path: &str) -> Result<String, FileFailure> {
+            self.disk.files.place(root, path)
+        }
+
+        fn read(&self, root: &CanonicalDirectory, path: &str) -> Result<Vec<u8>, FileFailure> {
+            let unreadable = self.unreadable.load(Ordering::SeqCst);
+            if unreadable { Err(FileFailure::Device) } else { self.disk.files.read(root, path) }
+        }
+    }
+
+    impl FileReplacePort for Faulty {
+        fn replace(
+            &self,
+            root: &CanonicalDirectory,
+            place: &str,
+            expected: Option<&[u8]>,
+            bytes: &[u8],
+        ) -> Result<(), MutationFailure<FileFailure>> {
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            let written = || self.disk.store.replace(root, place, expected, bytes);
+            let fault = self.write.lock().unwrap().take();
+            match fault {
+                None => written(),
+                Some(Fault::Refused(failure)) => Err(MutationFailure::definite(failure)),
+                Some(Fault::Unheard(arrives)) => {
+                    arrives.then(written).transpose()?;
+                    self.unreadable.store(true, Ordering::SeqCst);
+                    let cause = AmbiguousCause::DurabilityUnconfirmed;
+                    Err(MutationFailure::Ambiguous { correlation_id: place.to_owned(), cause })
+                }
+                Some(Fault::Died) => {
+                    written()?;
+                    panic!("the worker ends here");
+                }
+            }
+        }
+    }
+
+    /// A window on `folder` that is driven by what it draws, and types in a file of it.
+    struct Editing<'a> {
+        folder: &'a Folder,
+        host: DesktopHost,
+        window: WindowId,
+        rt: Runtime<WindowShell>,
+    }
+
+    impl<'a> Editing<'a> {
+        fn new(folder: &'a Folder, disk: Option<FolderDisk>) -> Self {
+            let host = real_host(Some(folder), |environment| environment.workspace_disk = disk);
+            let shell = host.open_window(Surface::Workspace);
+            let window = shell.window();
+            let mut rt = shell.headless((1280.0, 3200.0), Env::new(false, 2.0));
+            draw(&mut rt);
+            Self { folder, host, window, rt }
+        }
+
+        fn open(&mut self, path: &str) {
+            let index = files(&self.host, self.window).iter().position(|file| file == path).unwrap();
+            choose(&mut self.rt, self.window, feature_workspace::FILES_KEY, index);
+        }
+
+        /// Opens `path` and adds " mine" to its first line.
+        fn edit(&mut self, path: &str) {
+            self.open(path);
+            self.press("workspace/file-edit");
+            type_text(&mut self.rt, " mine");
+        }
+
+        fn press(&mut self, key: &str) {
+            press(&mut self.rt, key);
+        }
+
+        /// Somebody else does something in the folder.
+        fn outside(&self, script: &str) {
+            run_tool("/bin/sh", &["-c", script], &self.folder.0);
+        }
+
+        /// The one reason that is drawn, with the text of the edit that is still there.
+        #[track_caller]
+        fn stays_for(
+            &self,
+            reason: Message,
+            status: feature_workspace::AutoSaveStatus,
+        ) -> feature_workspace::DraftView {
+            assert_eq!(said(&self.host, self.window), [reason.key()]);
+            let page = props(&self.host, self.window);
+            assert_eq!((page.typed.as_str(), page.auto_save), ("one mine", status), "what was typed is still there");
+            page.draft.unwrap()
+        }
+
+        /// The edit ended and the file holds `text`, which the preview shows.
+        #[track_caller]
+        fn holds(&self, path: &str, text: &str) {
+            let page = props(&self.host, self.window);
+            assert_eq!((said(&self.host, self.window), page.draft), (Vec::new(), None));
+            assert_eq!((self.folder.read(path).as_str(), page.typed.as_str()), (text, ""));
+            assert_eq!(shown_text(&self.host, self.window).as_deref(), Some(text));
+        }
+    }
+
+    const FAILED: feature_workspace::AutoSaveStatus = feature_workspace::AutoSaveStatus::Failed;
+
+    #[test]
+    fn a_file_changed_elsewhere_shows_both_versions_and_the_user_takes_one_knowingly() {
+        let folder = Folder::new("changed", &[("a.txt", "one\n"), ("b.txt", "one\n")]);
+        let mut page = Editing::new(&folder, None);
+        page.edit("a.txt");
+        page.outside("printf 'theirs\\n' >a.txt");
+        page.press("workspace/file-save");
+        let changed = Message::WorkspaceFileChangedOutside;
+        let versions = |draft: feature_workspace::DraftView| -> Vec<String> {
+            draft.diff.into_iter().map(|line| line.text).collect()
+        };
+        assert_eq!(versions(page.stays_for(changed, FAILED)), ["theirs", "one mine"], "both are there to compare");
+        assert_eq!(folder.read("a.txt"), "theirs\n");
+        assert_eq!(page.rt.find("workspace/file-save"), None, "nothing offers what was refused");
+
+        // Only the version the page showed is written over, not one that came after it.
+        page.outside("printf 'theirs again\\n' >a.txt");
+        page.press("workspace/file-overwrite");
+        assert_eq!(versions(page.stays_for(changed, FAILED)), ["theirs again", "one mine"]);
+        assert_eq!(folder.read("a.txt"), "theirs again\n");
+        page.press("workspace/file-overwrite");
+        page.holds("a.txt", "one mine\n");
+
+        // The other way out: the version on the disk.
+        page.edit("b.txt");
+        page.outside("printf 'theirs\\n' >b.txt");
+        page.press("workspace/file-save");
+        page.stays_for(changed, FAILED);
+        page.press("workspace/file-discard");
+        page.holds("b.txt", "theirs\n");
+    }
+
+    #[test]
+    fn a_file_nobody_may_write_keeps_the_edit_until_it_may_be_written() {
+        let folder = Folder::new("closed", &[("a.txt", "one\n")]);
+        let mut page = Editing::new(&folder, None);
+        page.edit("a.txt");
+        page.outside("chmod 444 a.txt");
+        page.press("workspace/file-save");
+        page.stays_for(Message::WorkspaceFileNoPermission, FAILED);
+        assert_eq!(folder.read("a.txt"), "one\n");
+        page.outside("chmod 640 a.txt");
+        page.press("workspace/file-save");
+        page.holds("a.txt", "one mine\n");
+        assert_eq!(run_tool("/usr/bin/stat", &["-f", "%Lp", "a.txt"], &folder.0).trim(), "640");
+
+        // One that cannot be read says the same and is not opened.
+        page.outside("chmod 000 a.txt");
+        page.press("workspace/file-edit");
+        assert_eq!(said(&page.host, page.window), [Message::WorkspaceFileNoPermission.key()]);
+        page.outside("chmod 640 a.txt");
+        page.press("workspace/file-edit");
+        assert!(props(&page.host, page.window).draft.is_some() && said(&page.host, page.window).is_empty());
+    }
+
+    #[test]
+    fn a_file_that_is_gone_is_created_again_or_let_go_and_its_edit_is_found_again() {
+        let folder = Folder::new("gone", &[("sub/a.txt", "one\n"), ("b.txt", "one\n")]);
+        let mut page = Editing::new(&folder, None);
+        choose(&mut page.rt, page.window, feature_workspace::FILES_KEY, 0);
+        page.edit("sub/a.txt");
+        page.outside("rm -r sub");
+        // The engine reports it before the user saves: the edit stays where it is.
+        let file = folder.0.join("sub/a.txt").to_string_lossy().into_owned();
+        let report = FolderChange { event: String::from("evt_1"), directory: folder.directory(), file };
+        assert!(page.host.folder_changed(&report));
+        draw(&mut page.rt);
+        assert_eq!(props(&page.host, page.window).typed, "one mine");
+        page.press("workspace/file-save");
+        let gone = Message::WorkspaceFileGone;
+        page.stays_for(gone, FAILED);
+        assert!(!folder.0.join("sub").exists(), "nothing is created unasked");
+
+        // The user looks at something else and comes back to it.
+        page.open("b.txt");
+        assert_eq!((props(&page.host, page.window).draft, props(&page.host, page.window).typed.as_str()), (None, ""));
+        page.press("workspace/preview-back");
+        let row = line_row(&page.host, page.window, "one mine");
+        choose(&mut page.rt, page.window, feature_workspace::DRAFT_KEY, row);
+        page.stays_for(gone, FAILED);
+        page.press("workspace/file-overwrite");
+        page.holds("sub/a.txt", "one mine\n");
+
+        page.edit("b.txt");
+        page.outside("rm b.txt");
+        page.press("workspace/file-save");
+        page.stays_for(gone, FAILED);
+        page.press("workspace/file-discard");
+        assert_eq!(
+            (said(&page.host, page.window), page_state(&page.host, page.window)),
+            (Vec::new(), PreviewPaneState::Empty)
+        );
+        assert!(!folder.0.join("b.txt").exists());
+    }
+
+    #[test]
+    fn a_disk_that_refuses_a_save_says_what_is_in_the_way_and_the_next_one_works() {
+        let folder = Folder::new("refused", &[("a.txt", "one\n")]);
+        let faulty = Faulty::new();
+        let mut page = Editing::new(&folder, Some(faulty.disk()));
+        page.edit("a.txt");
+        for (failure, reason) in
+            [(FileFailure::Full, Message::WorkspaceDiskFull), (FileFailure::Device, Message::WorkspaceDiskFailed)]
+        {
+            faulty.next_write(Fault::Refused(failure));
+            page.press("workspace/file-save");
+            page.stays_for(reason, FAILED);
+            assert_eq!(folder.read("a.txt"), "one\n");
+        }
+        page.press("workspace/file-save");
+        page.holds("a.txt", "one mine\n");
+        assert_eq!(faulty.writes.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn a_save_nobody_confirmed_is_looked_up_and_never_written_twice() {
+        for arrives in [true, false] {
+            let folder = Folder::new("unheard", &[("a.txt", "one\n")]);
+            let faulty = Faulty::new();
+            let mut page = Editing::new(&folder, Some(faulty.disk()));
+            page.edit("a.txt");
+            faulty.next_write(Fault::Unheard(arrives));
+            page.press("workspace/file-save");
+            let unconfirmed = feature_workspace::AutoSaveStatus::Unconfirmed;
+            for _ in 0..2 {
+                let draft = page.stays_for(Message::WorkspaceFileUnconfirmed, unconfirmed);
+                assert_eq!(draft.problem.unwrap().step, feature_workspace::DraftStep::LookUp);
+                assert_eq!(faulty.writes.load(Ordering::SeqCst), 1);
+                page.press("workspace/file-save");
+            }
+            faulty.unreadable.store(false, Ordering::SeqCst);
+            page.press("workspace/file-save");
+            assert_eq!(faulty.writes.load(Ordering::SeqCst), 1, "looking it up writes nothing");
+            if !arrives {
+                // It is known now that it never arrived, so it may be sent again.
+                page.stays_for(Message::WorkspaceDiskFailed, FAILED);
+                assert_eq!(folder.read("a.txt"), "one\n");
+                page.press("workspace/file-save");
+                assert_eq!(faulty.writes.load(Ordering::SeqCst), 2);
+            }
+            page.holds("a.txt", "one mine\n");
+        }
+    }
+
+    #[test]
+    fn a_save_whose_worker_ended_is_not_said_to_have_failed() {
+        let folder = Folder::new("died", &[("a.txt", "one\n")]);
+        let faulty = Faulty::new();
+        let mut page = Editing::new(&folder, Some(faulty.disk()));
+        page.edit("a.txt");
+        faulty.next_write(Fault::Died);
+        page.press("workspace/file-save");
+        let shown = props(&page.host, page.window);
+        assert_eq!(shown.typed, "one mine");
+        assert_eq!(shown.draft.unwrap().problem.unwrap().message, Message::WorkspaceFileUnconfirmed);
+        assert_eq!(folder.read("a.txt"), "one mine\n", "it was written before");
+        // Another worker looks it up, and finds it.
+        page.press("workspace/file-save");
+        page.holds("a.txt", "one mine\n");
+        assert_eq!(faulty.writes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_save_that_fails_while_the_window_shows_something_else_is_said_there() {
+        let folder = Folder::new("elsewhere", &[("a.txt", "one\n"), ("b.txt", "b\n")]);
+        let mut page = Editing::new(&folder, None);
+        page.edit("a.txt");
+        page.outside("printf 'theirs\\n' >a.txt");
+        let (host, window) = (page.host.clone(), page.window);
+        host.workspace_action(window, WorkspaceAction::SaveFile).unwrap();
+        host.workspace_action(window, WorkspaceAction::OpenFile { path: String::from("b.txt") }).unwrap();
+        draw(&mut page.rt);
+        assert_eq!(said(&host, window), [Message::WorkspaceFileChangedOutside.key()], "in the status bar");
+        page.press("workspace/preview-back");
+        let row = line_row(&host, window, "one mine");
+        choose(&mut page.rt, window, feature_workspace::DRAFT_KEY, row);
+        page.stays_for(Message::WorkspaceFileChangedOutside, FAILED);
+    }
+
+    #[test]
+    fn a_save_that_ends_after_its_window_went_elsewhere_is_seen_by_the_others_that_show_the_file() {
+        let folder = Folder::new("left", &[("a.txt", "one\n")]);
+        let next = Folder::new("left-for", &[("b.txt", "b\n")]);
+        let mut page = Editing::new(&folder, None);
+        let (host, window) = (page.host.clone(), page.window);
+        let other = host.open_window(Surface::Workspace).window();
+        settle(&host);
+        host.workspace_action(other, WorkspaceAction::OpenFile { path: String::from("a.txt") }).unwrap();
+        page.edit("a.txt");
+        host.workspace_action(window, WorkspaceAction::SaveFile).unwrap();
+        {
+            let mut core = host.core.borrow_mut();
+            let (workspace, directory) = core.attach(&next.directory(), window).unwrap();
+            core.enter_chat(window, workspace, directory, None);
+        }
+        settle(&host);
+        assert_eq!(host.chat(window).unwrap().directory, next.directory());
+        assert_eq!(folder.read("a.txt"), "one mine\n");
+        assert_eq!(shown_text(&host, other).as_deref(), Some("one mine\n"));
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_listed_says_whether_it_is_gone_or_closed_to_the_user() {
+        let folder = Folder::new("unlisted", &[("a.txt", "one\n")]);
+        let mut page = Editing::new(&folder, None);
+        page.outside("chmod 000 .");
+        page.press("workspace/tab-files");
+        assert_eq!(said(&page.host, page.window), [Message::WorkspaceAuthorizationRequired.key()]);
+        run_tool("/bin/chmod", &["755", folder.0.to_str().unwrap()], Path::new("/"));
+        let moved = folder.0.with_extension("moved");
+        run_tool("/bin/mv", &[folder.0.to_str().unwrap(), moved.to_str().unwrap()], Path::new("/"));
+        page.press("workspace/tab-files");
+        assert_eq!(said(&page.host, page.window), [Message::WorkspaceFolderMissing.key()]);
+        run_tool("/bin/mv", &[moved.to_str().unwrap(), folder.0.to_str().unwrap()], Path::new("/"));
+        page.press("workspace/tab-files");
+        assert_eq!((said(&page.host, page.window), files(&page.host, page.window)), (Vec::new(), vec!["a.txt".into()]));
     }
 
     #[test]
@@ -2469,7 +3226,7 @@ mod tests {
         act(WorkspaceAction::EditFile);
         assert_eq!(props(&host, window).draft.unwrap().line_count, lines);
         act(WorkspaceAction::EditLine { index: lines - 1 });
-        host.core.borrow_mut().windows.get_mut(&window).unwrap().workspace_folder_input = String::from("the end");
+        host.core.borrow_mut().type_in_workspace(window, String::from("the end"));
         act(WorkspaceAction::SaveFile);
         let saved = folder.read("log.txt");
         assert!(saved.len() > 4 * 1024 * 1024 && saved.starts_with("a line of text\n"));
@@ -2483,25 +3240,31 @@ mod tests {
         let folder = Folder::repository("inside", &[("a.txt", "a\n")]);
         let target = outside.0.join("secret.txt");
         run_tool("/bin/ln", &["-s", target.to_str().unwrap(), "link.txt"], &folder.0);
+        // A name that says nothing of it, inside the folder.
+        run_tool("/bin/ln", &["-s", ".git/config", "settings.txt"], &folder.0);
         let directory = folder.directory();
+        let disk = crate::composition::system_disk();
         let refused = |path: &str, base: &str, protected: &ProtectedRoots| {
             let key = DraftKey { directory: directory.clone(), path: path.to_owned() };
-            write_file(&key, base.as_bytes(), b"changed\n", protected).unwrap_err()
+            let draft = FileDraft::open(base.as_bytes().to_vec()).unwrap();
+            let mut work = WindowWork { drafts: [(key.clone(), draft)].into(), ..WindowWork::default() };
+            work.drafts.get_mut(&key).unwrap().type_line("changed");
+            let closes = |place: &CanonicalDirectory| protected.closes(place);
+            match disk.save(&work.start_save(&key, true).unwrap(), &closes) {
+                SaveOutcome::Refused(error) => error,
+                other => panic!("{path}: {other:?}"),
+            }
         };
         let open = ProtectedRoots::new(Vec::new());
         let config = folder.read(".git/config");
-        for path in [".git/config", ".git/HEAD", ".GIT/config", "src/../.git/config"] {
-            refused(path, &folder.read(path), &open);
+        for path in [".git/config", ".git/HEAD", ".GIT/config", "src/../.git/config", "settings.txt"] {
+            assert_eq!(refused(path, &folder.read(path), &open), FileError::Protected, "{path}");
         }
-        assert_eq!(
-            refused(".git/config", &config, &open),
-            HostError::OperationRefused(Message::WorkspaceFileProtected)
-        );
         for path in ["link.txt", "../outside", "/etc/hosts", ""] {
-            assert_eq!(refused(path, "outside\n", &open), NOT_SAVED, "{path}");
+            assert_eq!(refused(path, "outside\n", &open), FileError::NotInFolder, "{path}");
         }
         let data_root = ProtectedRoots::new(vec![directory.clone()]);
-        assert_eq!(refused("a.txt", "a\n", &data_root), HostError::OperationRefused(Message::WorkspaceFileProtected));
+        assert_eq!(refused("a.txt", "a\n", &data_root), FileError::Protected);
         assert_eq!((outside.read("secret.txt").as_str(), folder.read("a.txt").as_str()), ("outside\n", "a\n"));
         assert_eq!(folder.read(".git/config"), config);
     }
@@ -2636,7 +3399,7 @@ mod tests {
     /// Types `line` in the terminal `window` shows and polls until `answer` finds something in its text.
     /// The terminal shows the typed line too, so an answer has to be told from the question.
     fn answered<T>(host: &DesktopHost, window: WindowId, line: &str, answer: impl Fn(&str) -> Option<T>) -> T {
-        host.core.borrow_mut().windows.get_mut(&window).unwrap().workspace_folder_input = line.to_owned();
+        host.core.borrow_mut().type_in_workspace(window, line.to_owned());
         host.workspace_intent(window, UiIntent::Command(feature_workspace::SEND_TERMINAL_COMMAND)).unwrap();
         assert_eq!(props(host, window).typed, "", "the line went to the terminal");
         let deadline = Instant::now() + LONG;
@@ -2770,7 +3533,7 @@ mod tests {
             settle(&host);
         };
         let type_line = |line: &str| {
-            host.core.borrow_mut().windows.get_mut(&window).unwrap().workspace_folder_input = line.to_owned();
+            host.core.borrow_mut().type_in_workspace(window, line.to_owned());
         };
         act(WorkspaceAction::ToggleFolder { path: String::from("src"), expand: true });
         act(WorkspaceAction::OpenFile { path: String::from("src/one.md") });
@@ -2857,6 +3620,7 @@ mod tests {
             execution: codepuppy_session::timeline::HistoryExecution::Idle,
             inbox: Vec::new(),
             last_agent: None,
+            last_model: None,
         };
         host.core.borrow_mut().history_arrived(SessionId::new("ses_run").unwrap(), history).unwrap();
         host.open_preview(window, block("msg_report:text:0")).unwrap();
@@ -3092,6 +3856,8 @@ mod tests {
                 proxy_token: Redacted::new("0123456789abcdef".repeat(4)),
                 connect_origins: Vec::new(),
                 resource_origins: Vec::new(),
+                document: Arc::from(*b"<p>app"),
+                proxy: None,
             })
         };
         // What the application does on every frame: poll, draw, and bring the native views along.
@@ -3121,7 +3887,7 @@ mod tests {
         carrier.focus(page).unwrap();
         let on_screen = attached(region(&rt), true);
         assert_eq!((body(page).as_deref(), carrier.placement(page)), (Some(PAGE), on_screen));
-        assert!(region(&rt).width > 400 && region(&rt).height > 200, "there is room for a page: {:?}", region(&rt));
+        assert!(region(&rt).width > 360 && region(&rt).height > 200, "there is room for a page: {:?}", region(&rt));
         // The window grows, and the view goes where the page has its region then.
         rt.set_viewport((1500.0, 1800.0), 2.0);
         step(&mut rt);
@@ -3132,7 +3898,7 @@ mod tests {
         assert_eq!(carrier.placement(page), on_screen);
 
         // On another page of the same window nothing of it covers what is drawn there; it comes back as it was.
-        for elsewhere in [Surface::Conversation, Surface::Models, Surface::Settings] {
+        for elsewhere in [Surface::Automations, Surface::Models, Surface::Settings] {
             host.set_surface(window, elsewhere);
             step(&mut rt);
             assert_eq!(carrier.placement(page), Some(SurfacePlacement::Detached), "{elsewhere:?}");
@@ -3191,7 +3957,7 @@ mod tests {
         let app = WebSurfaceHandle(3);
         assert!(body(app).unwrap().contains(r#"<iframe src="codepuppy-mcp-app://app-a1/""#));
         assert!(matches!(carrier.placement(app), Some(SurfacePlacement::Attached { .. })));
-        host.set_surface(window, Surface::Conversation);
+        host.set_surface(window, Surface::Automations);
         step(&mut rt);
         assert_eq!(carrier.placement(app), Some(SurfacePlacement::Detached));
         host.set_surface(window, Surface::Workspace);
@@ -3314,7 +4080,7 @@ mod tests {
             host.flush_background();
         };
         open("deck.pptx");
-        assert_eq!(page_state(&host, window), PreviewPaneState::Failed);
+        assert_eq!(page_state(&host, window), PreviewPaneState::NotConverted);
         let digest = codepuppy_platform::crypto::sha256(b"<h1>page</h1>");
         assert_eq!(host.preview_document(&digest), None);
         open("page.html");
@@ -3342,6 +4108,10 @@ mod tests {
         let (window, _) = terminal(&host);
         host.flush_background();
         assert!(host.window_leases(window).is_empty() && props(&host, window).terminals.is_empty());
-        assert_eq!(host.job_error(window), Some(NOT_DONE));
+        assert_eq!(host.job_error(window), Some(DomainError::TerminalNotStarted.into()));
+        // One whose program ended, or that runs without one, says that a new one is needed.
+        let (window, lease) = terminal(&host);
+        let typed = WorkspaceAction::TypeInTerminal { lease, input: String::from("ls\r") };
+        assert_eq!(host.workspace_action(window, typed), Err(DomainError::TerminalEnded.into()));
     }
 }

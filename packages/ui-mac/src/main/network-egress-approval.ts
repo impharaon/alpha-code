@@ -1,11 +1,11 @@
 import { randomUUID } from "node:crypto"
-import { activitySession, sessionRefKey, networkActivityKey, networkOperationKey, type Destination, type EgressPass, type EgressApproval, type EgressChange, type EgressDecisionReceipt, type EgressNoticeDetail, type EgressViewer, type NetworkActivity, type NetworkEgressApi, type NetworkLease, type NetworkOperationRef, type RememberedSite, type SessionRef } from "../shared/network-egress-wire"
+import { activitySession, sessionRefKey, networkActivityKey, networkOperationKey, type Destination, type EgressPass, type EgressApproval, type EgressChange, type EgressDecisionReceipt, type EgressNoticeDetail, type EgressViewer, type NetworkActivity, type NetworkEgressApi, type NetworkLease, type NetworkOperationRef, type RememberedSite, type SessionRef } from "../../../ext/host/shared/network-egress-wire"
 import type { LaunchIdentity } from "../../../util/src/codepuppy-connector-launch"
 import { isConnectorAttemptLive } from "./connector-egress-attribution"
 import { admitUserEgressGrant, EGRESS_GRANT_PROMPT_TIMEOUT_MS, type EgressGrantOutcome, type EgressPassBasis } from "./network-egress-grants"
 import type { createEgressPassLog } from "./network-egress-passes"
 import { siteContains, siteForHost } from "./network-egress-sites"
-import type { createNetworkEgressActivity } from "./network-egress-activity"
+import type { createNetworkEgressActivity } from "../../../ext/host/main/network-egress-activity"
 import { canonicalEgressGrantRecord, type EgressGrantTruthRead } from "./egress-grant-truth"
 
 type ApprovalGroup = {

@@ -16,7 +16,7 @@ if (MUTATE)
   Bun.plugin({
     name: "codepuppy:sidecar-env-otel-mutation (test)",
     setup(build) {
-      build.onLoad({ filter: /[\\/]src[\\/]main[\\/]sidecar-env\.ts$/ }, async (args) => {
+      build.onLoad({ filter: /[\\/]ext[\\/]host[\\/]main[\\/]sidecar-env\.ts$/ }, async (args) => {
         const original = await Bun.file(args.path).text()
         if (original.split(PREFIXES_LINE).length !== 2) throw new Error("PREFIXES line moved — update the mutation")
         mutated++
@@ -24,7 +24,7 @@ if (MUTATE)
       })
     },
   })
-const { createSidecarEnv } = await import("./sidecar-env")
+const { createSidecarEnv } = await import("../../../ext/host/main/sidecar-env")
 
 const LAUNCH_SHELL = {
   PATH: "/usr/bin",

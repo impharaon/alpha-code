@@ -8,7 +8,7 @@ import { SessionMessage } from "../../../schema/src/session-message"
 import { sourceOf } from "../../resources/video-mcp/source"
 import { engineClient } from "./engine-client"
 import { verifyVideoCall } from "./codepuppy-video-call"
-import type { VideoBridgeRequest } from "../shared/video-understanding"
+import type { VideoBridgeRequest } from "../../../ext/host/shared/video-understanding"
 
 test("main verifies the engine minted running video call and original admitted source instead of bridge authority", async () => {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "video-call-")))

@@ -1,4 +1,4 @@
-import { writeLayerFile } from "./layer-file"
+import { writeLayerFile } from "../../../ext/host/main/layer-file"
 import { normalizeEngineConfigDocument, checkEngineConfigDocument } from "../../test-component/codepuppy-bootstrap-fixture"
 import { resolveEngineStoragePaths } from "./engine-paths"
 // SPEC child-process-write-fence v7 AC-13 (design v6 §6 evidence 1–4, 7) on the real chain: a scripted model sends a real
@@ -15,17 +15,17 @@ import { EventEmitter } from "node:events"
 import { randomUUID } from "node:crypto"
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { buildFenceAddon } from "../../scripts/build-fence-addon"
+import { buildFenceAddon } from "../../../ext/scripts/build-fence-addon"
 import { mockElectron } from "../../test-component/electron-mock"
 import { scriptedModel, textOf } from "../../test-component/codepuppy-engine"
-import { LOCAL_SIDECAR_SERVER_KEY, renderProcessFenceProfile, resolveEngineRoots } from "./process-fence-profile"
+import { LOCAL_SIDECAR_SERVER_KEY, renderProcessFenceProfile, resolveEngineRoots } from "../../../ext/host/main/process-fence-profile"
 import { planConfigFence, planCredentialStores, planProcessFence, planProtectedLocations } from "./process-fence-plan"
 import { documentRuntimeLocations } from "./document-runtime"
 import { trialCompileProfile } from "./process-fence-compile"
-import { credentialLayout } from "./codepuppy-secret-files"
+import { credentialLayout } from "../../../ext/host/main/codepuppy-secret-files"
 import { toPermissionRequest } from "../shared/engine-types"
 import { requestFingerprint } from "../shared/permission-fingerprint"
-import type { WriteApprovalKind } from "../shared/directory-write-approval"
+import type { WriteApprovalKind } from "../../../ext/host/shared/directory-write-approval"
 import { WRITE_APPROVED_RETRY_NOTE, WRITE_REFUSED_NOTE } from "../../../ext/src/context-injection"
 
 const run = process.env.CODEPUPPY_APPROVAL_TEST_ROOT!
@@ -320,7 +320,7 @@ test("a background command asks nothing while it runs; its result asks when it r
   const approved = await approveFolder(sessionID, card!)
   expect(approved.approval).toEqual({ outcome: "granted" })
   let read: string | undefined
-  for (let i = 0; i < 600 && !read; i++) { read = model.requests.flatMap((request) => request.messages).map((message) => textOf(message.content)).find((text) => text.startsWith("<shell id=") && text.includes(WRITE_APPROVED_RETRY_NOTE)); if (!read) await Bun.sleep(50) }
+  for (let i = 0; i < 600 && !read; i++) { read = model.requests.flatMap((request) => request.messages).map((message) => textOf(message.content)).find((text) => text.startsWith(`<background-result kind="shell"`) && text.includes(WRITE_APPROVED_RETRY_NOTE)); if (!read) await Bun.sleep(50) }
   expect(read).toContain("Operation not permitted")
   await api("POST", `/api/experimental/session/${sessionID}/wait`)
 }, 120_000)

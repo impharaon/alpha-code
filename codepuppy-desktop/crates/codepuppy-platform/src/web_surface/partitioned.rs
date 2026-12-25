@@ -1,7 +1,8 @@
 //! The production backend of the web surface carrier: real storage partitions below the data root,
-//! the surface policy enforced a second time, and the documents of the two registered schemes.
+//! the surface policy enforced a second time, the documents of the two registered schemes, and the
+//! orders that have the system's web view (`WKWebView`) draw them.
 //!
-//! What it does itself, on every target and without `unsafe`:
+//! What it does itself, on every target:
 //! - a wallet session owns the directory of its partition below `Partitions/`, readable by its owner
 //!   only, and a wipe removes that directory from the disk; every other profile leaves nothing there;
 //! - the cookie a wallet is signed in with is kept in that directory, sealed with a key that only this
@@ -10,30 +11,31 @@
 //! - a load is answered from the bytes registered for it, with the response headers its policy
 //!   demands, and is refused outside the policy's scope whatever the caller checked before;
 //! - each on-screen surface has a [`NativeSlotToken`] and its placement, and an offscreen capture has
-//!   the exact frame it will be captured in.
+//!   the exact frame it is captured in.
 //!
-//! What it does not do: it draws no page. The operating system's web view (`WKWebView`, `WebView2`)
-//! is a child of the native container the shell reserves for a slot, and creating one needs the
-//! system's own foreign interface, which this `#![forbid(unsafe_code)]` crate cannot call. That
-//! adapter attaches to the slot, reads [`WebSurfaceState`] and gives its cookie store what
-//! [`PlatformWebSurfaceBackend::session_cookie`] answers. Until it exists a wallet page is an
-//! admitted address and not a drawn page, and a [`CaptureFrame`] is a layout without pixels. No
-//! browser process is started in its place.
+//! The web views live on the main thread and this answers on any, so what it knows here is what they
+//! are told: every change of a surface is an order for [`native`], in the order the changes were made,
+//! and nobody waits for it. Two callers wait, and never from a frame: who wipes a partition, because
+//! the web view's own storage of it goes too, and who asks for the pixels of a capture. Without a web
+//! view for the system, or in a process that runs no application, the surfaces are only known here.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
+use std::time::{Duration, Instant};
 use std::{fmt, fs, io};
 
 use codepuppy_account::{CredentialSealer, SealError};
 use codepuppy_contracts::entities::WebSurfaceProfile;
 use codepuppy_contracts::primitives::{Redacted, Sha256Digest, UtcTimestamp};
 
+use super::page::{Answer, Order, Page, StoreId, store_family, store_id};
 use super::{
-    BackendFailure, HTML_PREVIEW_CSP, MCP_APP_SCHEME, NativeWebViewBackend, NavigationScope, NetworkAccess,
-    OffscreenCaptureSpec, PartitionSpec, SessionCookie, SurfacePlacement, SurfacePolicy, WebOrigin, WebSurfaceHandle,
-    preview_document_digest,
+    BackendFailure, CapturedImage, HTML_PREVIEW_CSP, MCP_APP_SCHEME, NativeWebViewBackend, NavigationScope,
+    NetworkAccess, OffscreenCaptureSpec, PageEvents, PartitionSpec, SessionCookie, SurfacePlacement, SurfacePolicy,
+    ViewContainer, WebOrigin, WebSurfaceHandle, native, preview_document_digest,
 };
 use crate::credentials::{InMemoryMasterKeyStore, KeyStoreLabel, PlatformCredentialSealer};
 use crate::crypto::{OsSecretSource, sha256};
@@ -70,12 +72,13 @@ pub struct LoadedDocument {
     pub body: Option<Arc<[u8]>>,
     /// Response headers of the document.
     pub headers: Vec<(&'static str, String)>,
-    /// Response headers of the framed MCP App document; empty for every other profile.
+    /// The framed MCP App document, and its response headers; nothing for every other profile.
+    pub frame: Option<Arc<[u8]>>,
     pub frame_headers: Vec<(&'static str, String)>,
 }
 
 /// The frame an offscreen capture of one document is taken in: the same document and bounds always
-/// give the same frame. It holds the layout and no pixels.
+/// give the same frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CaptureFrame {
     pub document: Sha256Digest,
@@ -101,7 +104,7 @@ impl CaptureFrame {
     }
 }
 
-/// One open surface, for the shell that attaches its native view.
+/// One open surface.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WebSurfaceState {
     pub policy: SurfacePolicy,
@@ -120,6 +123,8 @@ struct Open {
     surfaces: BTreeMap<WebSurfaceHandle, WebSurfaceState>,
     /// The partitions being removed from the disk now: no surface may open one.
     wiping: BTreeSet<String>,
+    /// Where the pixels of the last document of a capture arrive, and until when. They are taken once.
+    captures: BTreeMap<WebSurfaceHandle, (Instant, mpsc::Receiver<CapturedImage>)>,
 }
 
 /// Hears of every use of the disk, on the thread that is about to make it.
@@ -130,6 +135,7 @@ pub struct PlatformWebSurfaceBackend {
     partitions: PathBuf,
     disk: Mutex<Option<DiskWatch>>,
     documents: Mutex<Option<Arc<dyn PreviewDocumentSource>>>,
+    events: Mutex<Option<Arc<dyn PageEvents>>>,
     /// Its key was made in this process and is written nowhere. What an earlier run sealed stays sealed:
     /// its wallet is signed in anew.
     sealer: Option<PlatformCredentialSealer>,
@@ -152,7 +158,27 @@ impl PlatformWebSurfaceBackend {
         let label = KeyStoreLabel::new("com.tide.codepuppy.desktop.wallet", "session").ok();
         let keys = Arc::new(InMemoryMasterKeyStore::new());
         let sealer = label.map(|label| PlatformCredentialSealer::new(keys, label, Arc::new(OsSecretSource)));
-        Self { partitions, disk: Mutex::default(), documents: Mutex::default(), sealer, open: Mutex::default() }
+        Self {
+            partitions,
+            disk: Mutex::default(),
+            documents: Mutex::default(),
+            events: Mutex::default(),
+            sealer,
+            open: Mutex::default(),
+        }
+    }
+
+    /// Has the pages opened from now on ask `events`.
+    pub fn report_to(&self, events: Arc<dyn PageEvents>) {
+        *self.events.lock().unwrap_or_else(PoisonError::into_inner) = Some(events);
+    }
+
+    /// The pixels of the document the capture `handle` loaded last, in its [`CaptureFrame`]. Waits for
+    /// them as long as the capture may take, so never from a frame; they are handed out once. A document
+    /// that could not be drawn, or whose surface closed meanwhile, has none.
+    pub fn captured(&self, handle: WebSurfaceHandle) -> Result<CapturedImage, BackendFailure> {
+        let (deadline, pixels) = self.open().captures.remove(&handle).ok_or(BackendFailure)?;
+        pixels.recv_timeout(deadline.saturating_duration_since(Instant::now())).map_err(|_| BackendFailure)
     }
 
     /// Has `watch` called before every use of the disk, on the thread that makes it.
@@ -193,11 +219,12 @@ impl PlatformWebSurfaceBackend {
     }
 
     /// The cookie the open wallet `handle` is signed in with, for the web view that shows it and for no
-    /// page; `None` without one, for a surface of another profile and once it closed. Reads a file.
+    /// script; `None` without one, for a surface of another profile and once it closed. Reads a file.
     pub fn session_cookie(&self, handle: WebSurfaceHandle) -> Option<SessionCookie> {
         let state = self.surface(handle)?;
+        let storage = state.storage?;
         self.note_disk();
-        let sealed = fs::read(state.storage?.join(SESSION_FILE)).ok()?;
+        let sealed = fs::read(storage.join(SESSION_FILE)).ok()?;
         let opened = Redacted::new(String::from_utf8(self.sealer.as_ref()?.open(&sealed).ok()?).ok()?);
         let mut parts = opened.expose_secret().splitn(3, '\n');
         let origin = WebOrigin::parse(parts.next()?).ok()?;
@@ -226,6 +253,11 @@ impl PlatformWebSurfaceBackend {
         source.document(digest)
     }
 
+    /// What the web view knows the storage of the partition `name` by.
+    fn store_of(&self, name: &str) -> StoreId {
+        store_id(&self.partitions, name)
+    }
+
     /// The directory of the partition `name`. A name is one plain path segment, so no name leaves
     /// `Partitions/`.
     fn storage_of(&self, name: &str) -> io::Result<PathBuf> {
@@ -235,7 +267,7 @@ impl PlatformWebSurfaceBackend {
     }
 
     /// Creates the directory of the partition `name`, or takes the one an earlier run left.
-    fn create_storage(&self, name: &str) -> io::Result<PathBuf> {
+    fn create_storage(&self, name: &str) -> io::Result<()> {
         let directory = self.storage_of(name)?;
         self.note_disk();
         if let Some(root) = self.partitions.parent().filter(|root| !root.exists()) {
@@ -244,8 +276,7 @@ impl PlatformWebSurfaceBackend {
         }
         own_directory(&self.partitions)?;
         own_directory(&directory)?;
-        sync_directory(&self.partitions)?;
-        Ok(directory)
+        sync_directory(&self.partitions)
     }
 
     /// Removes the directory of the partition `name` from the disk. One that is not there is wiped.
@@ -264,6 +295,13 @@ impl PlatformWebSurfaceBackend {
         }
         sync_directory(&self.partitions)
     }
+}
+
+/// The storages the system's web view has on the disk for the partitions in the folder `partitions`, whether
+/// their directories are still there or not.
+pub(super) fn stores(partitions: &Path) -> io::Result<Vec<(StoreId, PathBuf)>> {
+    let family = store_family(partitions);
+    Ok(native::stores()?.into_iter().filter(|(store, _)| store.starts_with(&family)).collect())
 }
 
 /// What is at `path`, without following a link there.
@@ -316,6 +354,7 @@ fn is_closed_profile(policy: &SurfacePolicy) -> bool {
             matches!(policy.network, NetworkAccess::LoopbackProxy { .. })
                 && app_origin_of(policy).is_some()
                 && policy.document_csp.is_some()
+                && policy.frame.is_some()
                 && policy.frame_csp.is_some()
         }
         WebSurfaceProfile::HtmlPreviewSandbox | WebSurfaceProfile::OffscreenHtmlCapture => {
@@ -332,7 +371,7 @@ fn is_closed_profile(policy: &SurfacePolicy) -> bool {
 }
 
 /// The origin of the application framed by the MCP App shell of `policy`.
-fn app_origin_of(policy: &SurfacePolicy) -> Option<String> {
+pub(super) fn app_origin_of(policy: &SurfacePolicy) -> Option<String> {
     let NavigationScope::Scheme { scheme: MCP_APP_SCHEME, host: Some(shell) } = &policy.navigation else { return None };
     Some(format!("{MCP_APP_SCHEME}://app-{}", shell.strip_prefix("shell-")?))
 }
@@ -363,31 +402,67 @@ fn is_origin_root(url: &str) -> bool {
     path.split_once('/').is_none_or(|(_, path)| path.is_empty())
 }
 
+/// What the web view of `policy` loads for `document`, and what its scheme answers meanwhile.
+fn page(policy: &SurfacePolicy, document: &LoadedDocument, cookie: Option<SessionCookie>) -> Page {
+    let answer = |url: &str, headers: &[(&'static str, String)], body: &Option<Arc<[u8]>>| {
+        let body = body.clone()?;
+        Some(Answer { url: url.to_owned(), headers: headers.to_vec(), body })
+    };
+    let app = app_origin_of(policy).unwrap_or_default();
+    let answers = [
+        answer(&document.url, &document.headers, &document.body),
+        answer(&app, &document.frame_headers, &document.frame),
+    ];
+    let answers = answers.into_iter().flatten().collect();
+    Page { url: document.url.clone(), answers, cookie, capture: Cell::default() }
+}
+
 impl NativeWebViewBackend for PlatformWebSurfaceBackend {
+    fn draws(&self, profile: WebSurfaceProfile) -> bool {
+        native::draws(profile)
+    }
+
+    fn host(&self, handle: WebSurfaceHandle, container: &dyn ViewContainer) {
+        native::host(handle, container);
+    }
+
+    fn tell_app(&self, handle: WebSurfaceHandle, message: Option<&str>, credit: bool) {
+        native::give(Order::Tell { handle, message: message.map(str::to_owned), credit });
+    }
+
     fn create(&self, handle: WebSurfaceHandle, policy: &SurfacePolicy) -> Result<(), BackendFailure> {
-        let mut open = self.open();
-        let taken = open.surfaces.contains_key(&handle) || open.wiping.contains(&policy.partition.name);
-        if taken || !is_closed_profile(policy) {
+        let name = &policy.partition.name;
+        let persistent = policy.partition.persistent;
+        let storage = persistent.then(|| self.storage_of(name)).transpose().map_err(|_| BackendFailure)?;
+        {
+            let mut open = self.open();
+            let taken = open.surfaces.contains_key(&handle) || open.wiping.contains(name);
+            if taken || !is_closed_profile(policy) {
+                return Err(BackendFailure);
+            }
+            let slot = policy.on_screen.then(|| {
+                open.slots += 1;
+                NativeSlotToken(open.slots)
+            });
+            let state = WebSurfaceState {
+                policy: policy.clone(),
+                slot,
+                placement: SurfacePlacement::Detached,
+                storage,
+                document: None,
+                capture: None,
+            };
+            open.surfaces.insert(handle, state);
+        }
+        // The surface has its partition by now, so no wipe takes that away; the other surfaces do not wait
+        // for the disk.
+        if persistent && self.create_storage(name).is_err() {
+            self.open().surfaces.remove(&handle);
             return Err(BackendFailure);
         }
-        let storage = if policy.partition.persistent {
-            Some(self.create_storage(&policy.partition.name).map_err(|_| BackendFailure)?)
-        } else {
-            None
-        };
-        let slot = policy.on_screen.then(|| {
-            open.slots += 1;
-            NativeSlotToken(open.slots)
-        });
-        let state = WebSurfaceState {
-            policy: policy.clone(),
-            slot,
-            placement: SurfacePlacement::Detached,
-            storage,
-            document: None,
-            capture: None,
-        };
-        open.surfaces.insert(handle, state);
+        let events = self.events.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let store = persistent.then(|| self.store_of(name));
+        native::give(Order::Create { handle, policy: Box::new(policy.clone()), store, events });
         Ok(())
     }
 
@@ -414,13 +489,22 @@ impl NativeWebViewBackend for PlatformWebSurfaceBackend {
             url: url.to_owned(),
             body,
             headers: html_headers(policy.document_csp.as_ref()),
+            frame: policy.frame.clone(),
             frame_headers: html_headers(policy.frame_csp.as_ref()),
         };
+        let page = page(&policy, &document, self.session_cookie(handle));
         // Closed while its document was read: there is nothing left to load it into.
         let mut open = self.open();
         let state = open.surfaces.get_mut(&handle).ok_or(BackendFailure)?;
         state.document = Some(document);
         state.capture = capture;
+        if let Some(frame) = capture {
+            let (taken, pixels) = mpsc::channel();
+            page.capture.set(Some((frame, taken)));
+            let deadline = Instant::now() + Duration::from_millis(frame.timeout_ms.into());
+            open.captures.insert(handle, (deadline, pixels));
+        }
+        native::give(Order::Load { handle, page });
         Ok(())
     }
 
@@ -431,11 +515,16 @@ impl NativeWebViewBackend for PlatformWebSurfaceBackend {
             return Err(BackendFailure);
         }
         state.placement = placement;
+        native::give(Order::Place { handle, placement });
         Ok(())
     }
 
     fn destroy(&self, handle: WebSurfaceHandle) -> Result<(), BackendFailure> {
-        self.open().surfaces.remove(&handle).map(drop).ok_or(BackendFailure)
+        let mut open = self.open();
+        open.captures.remove(&handle);
+        open.surfaces.remove(&handle).ok_or(BackendFailure)?;
+        native::give(Order::Destroy { handle });
+        Ok(())
     }
 
     fn wipe_partition(&self, partition: &PartitionSpec) -> Result<(), BackendFailure> {
@@ -450,10 +539,23 @@ impl NativeWebViewBackend for PlatformWebSurfaceBackend {
                 return Err(BackendFailure);
             }
         }
-        // The disk may take its time: no other surface waits for it.
-        let removed = self.remove_storage(&partition.name);
+        // The disk may take its time: no other surface waits for it. The directory goes last: as long as
+        // it is there, the next wipe knows that the web view may still have storage of the partition.
+        let released = native::remove_store(self.store_of(&partition.name));
+        let removed = released && self.remove_storage(&partition.name).is_ok();
         self.open().wiping.remove(&partition.name);
-        removed.map_err(|_| BackendFailure)
+        removed.then_some(()).ok_or(BackendFailure)
+    }
+
+    fn wipe_unnamed(&self) -> Result<(), BackendFailure> {
+        self.note_disk();
+        // The storages first: a partition has its directory before the web view has anything of it.
+        let stored = stores(&self.partitions).map_err(|_| BackendFailure)?;
+        let named: BTreeSet<_> = self.stored_partitions()?.iter().map(|found| self.store_of(&found.name)).collect();
+        let unnamed = stored.into_iter().filter(|(store, _)| !named.contains(store));
+        // Each is tried, whatever became of the one before.
+        let left = unnamed.filter(|(store, _)| !native::remove_store(*store)).count();
+        if left == 0 { Ok(()) } else { Err(BackendFailure) }
     }
 
     fn store_cookie(&self, handle: WebSurfaceHandle, cookie: &SessionCookie) -> Result<(), BackendFailure> {

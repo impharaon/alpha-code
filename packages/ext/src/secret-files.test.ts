@@ -301,7 +301,7 @@ console.log(JSON.stringify({touched:audit.touched,chain:has('fixture-chain-token
 // source root, and in production the stores live under it, so a link into a store must never count as inside a source.
 test("links into the app's credential stores under HOME are never followed", async () => {
   const { root, roots } = await setup()
-  const { credentialLayout } = await import("../../ui-mac/src/main/codepuppy-secret-files")
+  const { credentialLayout } = await import("../host/main/codepuppy-secret-files")
   const userData = path.join(roots.home, "Library", "Application Support", "Code Puppy")
   const stores = credentialLayout({ userDataPath: userData }).fence
   await mkdir(userData, { recursive: true })
@@ -355,6 +355,35 @@ const files=createSecretFiles(roots);const first=files.refresh();await audit.blo
 const target=roots.pathVariables.GOOGLE_APPLICATION_CREDENTIALS;const document=JSON.parse(await fs.readFile(target,'utf8'));document.refresh_token='fixture-after-refresh';await fs.writeFile(target,JSON.stringify(document));const second=files.refresh();audit.resume();await Promise.all([first,second]);
 console.log(JSON.stringify({fresh:files.values().some(v=>Buffer.from(v).toString()==='fixture-after-refresh')}));files.dispose();
 `)).toEqual({ fresh: true })
+})
+
+// Someone who opens HOME as a project has the folders of the web views below it: what a page keeps is no secret of theirs to look for.
+test("what the web views keep is not walked when HOME is the project", async () => {
+  const { roots } = await setup()
+  const { storesBesideMask } = await import("../host/main/codepuppy-secret-files")
+  const own = randomUUID()
+  const kept = new Map<string, string>()
+  const put = async (file: string, value: string) => {
+    await mkdir(path.dirname(file), { recursive: true })
+    await writeFile(file, await env(value))
+  }
+  await put(path.join(roots.home, "work", ".env"), own)
+  for (const [data, application] of [
+    ["com.tide.codepuppy.native", "com.tide.codepuppy"],
+    ["com.tide.codepuppy.native.beta", "com.tide.codepuppy.beta"],
+    ["com.tide.codepuppy", "com.tide.codepuppy"],
+  ]) {
+    const userData = path.join(roots.appData, data)
+    const partition = path.join(userData, "Partitions", "wallet-epoch-1", ".env")
+    const storage = path.join(roots.localAppData, "WebKit", application, "WebsiteDataStore", ".env")
+    const other = path.join(roots.localAppData, "WebKit", "com.example.other", ".env")
+    for (const file of [partition, storage, other]) await put(file, kept.get(file) ?? kept.set(file, randomUUID()).get(file)!)
+    const files = createSecretFiles({ ...roots, project: roots.home, directory: roots.home }, storesBesideMask(userData))
+    await files.refresh()
+    expect([own, kept.get(other)!].map((value) => contains(files, value))).toEqual([true, true])
+    expect([partition, storage].map((file) => contains(files, kept.get(file)!)), data).toEqual([false, false])
+    files.dispose()
+  }
 })
 
 test("encrypted stores retain only the latest bytes at each path", async () => {
@@ -468,11 +497,12 @@ const writer = new DatabaseSync(database);
 writer.exec(readFileSync(process.argv[3], 'utf8'));
 writer.prepare('INSERT INTO access_tokens(account_id,access_token,token_expiry) VALUES (?,?,?)').run('fixture-account', 'fixture-early-sql-token', 'metadata-expiry');
 writer.close();
+// Held for ms, or until release() when no time is given: then the reads that have to meet the lock decide how long it lasts.
 const lock = async (ms, write = true) => {
-  const child = spawn(process.execPath, ['--no-warnings', '-e', "const {DatabaseSync}=require('node:sqlite');const d=new DatabaseSync(process.argv[1]);const w=process.argv[3]==='1';d.exec('BEGIN EXCLUSIVE');if(w)d.exec(\\"UPDATE access_tokens SET access_token='fixture-locked-sql-token'\\");console.log('locked');setTimeout(()=>{d.exec(w?'COMMIT':'ROLLBACK');d.close();process.exit(0)},Number(process.argv[2]))", database, String(ms), write ? '1' : '0'], { stdio: ['ignore', 'pipe', 'inherit'] });
+  const child = spawn(process.execPath, ['--no-warnings', '-e', "const {DatabaseSync}=require('node:sqlite');const d=new DatabaseSync(process.argv[1]);const w=process.argv[3]==='1';d.exec('BEGIN EXCLUSIVE');if(w)d.exec(\\"UPDATE access_tokens SET access_token='fixture-locked-sql-token'\\");console.log('locked');const end=()=>{d.exec(w?'COMMIT':'ROLLBACK');d.close();process.exit(0)};if(process.argv[2])setTimeout(end,Number(process.argv[2]));else process.stdin.on('end',end).resume()", database, ms === undefined ? '' : String(ms), write ? '1' : '0'], { stdio: ['pipe', 'pipe', 'inherit'] });
   const exited = new Promise((resolve) => child.on('exit', resolve));
   await new Promise((resolve) => child.stdout.once('data', resolve));
-  return { exited };
+  return { exited, release: () => child.stdin.end() };
 };
 const diagnostics = [];
 const files = createSecretFiles(roots, [], (diagnostic) => diagnostics.push(diagnostic));
@@ -483,10 +513,10 @@ const brief = values().includes('fixture-locked-sql-token');
 // A committed change first, so the next refresh sees a new store version and really opens the database again.
 const changed = new DatabaseSync(database); changed.exec("UPDATE access_tokens SET access_token='fixture-second-sql-token'"); changed.close();
 // A writer that holds the store without changing it: the stat stays the same before, during and after.
-held = await lock(1500, false);
+held = await lock(undefined, false);
 const during = [await files.refresh(), await files.refresh()];
 const kept = values().includes('fixture-locked-sql-token') && !values().includes('fixture-second-sql-token');
-await held.exited;
+held.release(); await held.exited;
 const after = await files.refresh();
 console.log(JSON.stringify({ brief, during, kept, diagnostics, after, second: values().includes('fixture-second-sql-token') }));
 files.dispose();
@@ -506,7 +536,7 @@ files.dispose();
     after: { deferred: false },
     second: true,
   })
-}, 20_000)
+}, 120_000)
 
 // #1994 (DESIGN-desktop-sole-authority-and-ux §4.4.2): one protected file's failure is that file's, never the whole scan's.
 // Red today: the execution host's typed failure reaches `unreadableCode` wrapped in a FiberFailure (UNKNOWN), a `.DS_Store`

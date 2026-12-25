@@ -2,6 +2,8 @@
 //! the engine keeps of earlier, each with the folder it is in. A chat is named by what the user said first
 //! in it, and by the name the engine gave it as long as that is not known here.
 
+use std::collections::BTreeMap;
+
 use codepuppy_contracts::entities::{CanonicalDirectory, SessionId};
 
 use crate::Snapshot;
@@ -66,8 +68,7 @@ impl Snapshot {
             .iter()
             .filter(|(_, chat)| &chat.directory == directory)
             .filter_map(|(session, chat)| {
-                let named = || chat.listed.as_ref().and_then(|listed| title(listed.title.as_deref()?));
-                let title = self.chat_title(session).or_else(|| chat.sent.clone()).or_else(named);
+                let title = self.name_of(session, chat);
                 if title.is_none() && chat.listed.is_none() {
                     return None;
                 }
@@ -81,10 +82,20 @@ impl Snapshot {
         chats.into_iter().map(|(_, entry)| entry).collect()
     }
 
+    /// The name of the chat `session`; `None` for one that has none or that this host does not know.
+    pub fn chat_name(&self, session: &SessionId) -> Option<String> {
+        self.name_of(session, self.chats.get(session)?)
+    }
+
+    fn name_of(&self, session: &SessionId, chat: &KnownChat) -> Option<String> {
+        let named = || chat.listed.as_ref().and_then(|listed| title(listed.title.as_deref()?));
+        self.first_said(session).or_else(|| chat.sent.clone()).or_else(named)
+    }
+
     /// What the user said first in `session`, or the first file sent there without a word.
-    fn chat_title(&self, session: &SessionId) -> Option<String> {
-        let messages = self.timeline(session).map_or(&[][..], |timeline| timeline.messages());
-        let said = messages.iter().filter(|message| message.role == MessageRole::User).flat_map(|user| &user.parts);
+    fn first_said(&self, session: &SessionId) -> Option<String> {
+        let messages = self.timeline(session)?.from_the_first();
+        let said = messages.filter(|message| message.role == MessageRole::User).flat_map(|user| &user.parts);
         let of_part = |content: &PartContent| match content {
             PartContent::Text(text) => title(&text.text),
             PartContent::Attachment(file) => file.filename.as_deref().and_then(title),
@@ -99,6 +110,15 @@ impl Snapshot {
         let (before, listed) = self.chats.remove(&session).map_or((None, None), |chat| (chat.sent, chat.listed));
         let sent = before.or_else(|| text.and_then(title));
         self.chats.insert(session, KnownChat { directory, sent, used: Some(used), listed });
+    }
+
+    /// The chats of `since` that were used are, in that order, the ones used last.
+    pub(crate) fn chats_used_since(&mut self, since: BTreeMap<SessionId, KnownChat>) {
+        let mut used: Vec<_> = since.into_iter().filter(|(_, chat)| chat.was_used()).collect();
+        used.sort_by_key(|(_, chat)| chat.used);
+        for (session, chat) in used {
+            self.chat_used(session, chat.directory, chat.sent.as_deref());
+        }
     }
 
     /// `listed` are all the chats the engine keeps in `directory`. One it no longer has stays only when it

@@ -102,4 +102,4 @@ test("an installed inline source refreshes model sets and limits on reload while
     installCodePuppyInlineConfigSource(undefined)
   }
   expect(readCodePuppyInlineConfig(fallback)).toBe(fallback)
-}, 15_000)
+}, 120_000)

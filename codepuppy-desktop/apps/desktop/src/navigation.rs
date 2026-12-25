@@ -7,7 +7,7 @@ use codepuppy_workspace::{DeepLinkRoute, ExtensionDeepLinkTab, SettingsSectionId
 use feature_customization::CustomizationChannel;
 use feature_settings::SettingsSectionTab;
 
-/// The page a window shows.
+/// A page of a window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Surface {
     Conversation,
@@ -30,7 +30,8 @@ impl Surface {
         Surface::Settings,
     ];
 
-    /// Accessibility key of the surface's navigation tab.
+    /// Accessibility key of what leads to the page: a mode, an entry of the settings, or the toggle of the
+    /// rail.
     pub const fn tab_key(self) -> &'static str {
         match self {
             Self::Conversation => "nav/conversation",
@@ -43,13 +44,14 @@ impl Surface {
         }
     }
 
-    /// The window mode a preview's native view belongs to.
+    /// The mode of the window the page belongs to. The account and the models are pages of the settings, and
+    /// the workspace stands beside the chat.
     pub const fn mode(self) -> SurfaceMode {
         match self {
-            Self::Conversation | Self::Models | Self::Workspace => SurfaceMode::Chat,
+            Self::Conversation | Self::Workspace => SurfaceMode::Chat,
             Self::Customization => SurfaceMode::Extensions,
             Self::Automations => SurfaceMode::Automations,
-            Self::Account | Self::Settings => SurfaceMode::Settings,
+            Self::Account | Self::Models | Self::Settings => SurfaceMode::Settings,
         }
     }
 
@@ -57,7 +59,7 @@ impl Surface {
         Self::ALL.into_iter().find(|surface| surface.tab_key() == key)
     }
 
-    /// The navigation tab's label.
+    /// The name of the page.
     pub const fn label(self) -> Message {
         match self {
             Self::Conversation => Message::NavConversation,

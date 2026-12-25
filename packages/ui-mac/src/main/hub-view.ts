@@ -1,12 +1,12 @@
-import { buildPackageManagerControlReply, buildWriteScopeReply, type PackageManagerControlHandler, type WriteScopeRequest, type WriteScopeReply } from "./codepuppy-sidecar-messages"
-import type { VideoBridgeRequest, VideoBridgeReply } from "../shared/video-understanding"
-import type { CloudAccessStateV1, CloudCallReply, CloudCallRequest, CloudRunReady } from "../shared/cloud-native-bridge"
+import { buildPackageManagerControlReply, buildWriteScopeReply, type PackageManagerControlHandler, type WriteScopeRequest, type WriteScopeReply } from "../../../ext/host/main/codepuppy-sidecar-messages"
+import type { VideoBridgeRequest, VideoBridgeReply } from "../../../ext/host/shared/video-understanding"
+import type { CloudAccessStateV1, CloudCallReply, CloudCallRequest, CloudRunReady } from "../../../ext/host/shared/cloud-native-bridge"
 import { linkedPluginSourceGap } from "./plugin-package-config"
-import { networkEgressActivity, type NetworkInspection } from "./network-egress-activity"
+import { networkEgressActivity, type NetworkInspection } from "../../../ext/host/main/network-egress-activity"
 import { accountSignInNeeded, type PackageAuthorizationResultV1 } from "../shared/package-admission"
-import type { InstallOutcomeV1 } from "../shared/plugin-install"
+import type { InstallOutcomeV1 } from "../../../ext/host/shared/plugin-install"
 import type { InstallSubjectV1, SourceSearchResultV1 } from "./plugin-sources"
-import { unattendedRuns } from "./codepuppy-unattended"
+import { unattendedRuns } from "../../../ext/host/main/codepuppy-unattended"
 // REQ-234 `#1529`(基线 §2.2 / §2.5,不变量 I4)—— 「已安装 / 待重载 / 可用」的**唯一权威**。
 //
 // 定制中心(经 IPC `ext-hub-view`)与 agent 工具(经 parentPort `codepuppy.hub.view.request`)读的都是本模块对同一个
@@ -39,7 +39,8 @@ import { pluginInstructionDefinition, entrySecretNeeds, type DeclaredToolV2 } fr
 import { realpathSync } from "node:fs"
 import { isAbsolute, join, relative } from "node:path"
 import { engineClient, type EngineClient } from "./engine-client"
-import type { EngineConnection } from "./engine-authorization"
+import { pluginsLoaded } from "../shared/engine-plugins-loaded"
+import type { EngineConnection } from "../../../ext/host/main/engine-authorization"
 import type { CatalogEntry } from "../renderer/extensions/catalog-types"
 import { installableCatalogEntries, installableCatalogPackages } from "../renderer/extensions/catalog-installable-view"
 import type { CatalogPackageViewV1 } from "../shared/catalog-package-view"
@@ -48,7 +49,7 @@ import type { NativeFileState } from "../../../schema/src/codepuppy-project-conf
 import { packageAppliesAt } from "./package-mcp-activation"
 import type { PackageGraphV1 } from "../shared/installed-package-view"
 import { installedPackages, packageNodeRecord } from "./packages-store/queries"
-import { buildPackageAuthorizationReply, buildPackageLanguageOpen, type PackageLanguageStatusMessage, AGENT_NOTE_DENIED, AGENT_NOTE_UNVERIFIED, buildHubRequestReply, buildSourcesSearchReply, buildHubInstallReply, type HubInstallRequest, buildHubViewReply, buildNativeFileSyncReply, type NativeFileSync, isCodePuppySidecarMessage, isHubRequestId, parseCodePuppySidecarInbound, type CodePuppySidecarOutbound, type HubRequestRecord, type HubStateReason, type HubView, type HubViewRow, buildHubStatusReply, buildHubDiagnosticsReply, buildHubInstallSubjectReply, type HubStatusItem, type HubDiagnosticEntry, type HubInstallSubjectRequestMessage, type InstallSubjectCall } from "./codepuppy-sidecar-messages"
+import { buildPackageAuthorizationReply, buildPackageLanguageOpen, type PackageLanguageStatusMessage, AGENT_NOTE_DENIED, AGENT_NOTE_UNVERIFIED, buildHubRequestReply, buildSourcesSearchReply, buildHubInstallReply, type HubInstallRequest, buildHubViewReply, buildNativeFileSyncReply, type NativeFileSync, isCodePuppySidecarMessage, isHubRequestId, parseCodePuppySidecarInbound, type CodePuppySidecarOutbound, type HubRequestRecord, type HubStateReason, type HubView, type HubViewRow, buildHubStatusReply, buildHubDiagnosticsReply, buildHubInstallSubjectReply, type HubStatusItem, type HubDiagnosticEntry, type HubInstallSubjectRequestMessage, type InstallSubjectCall } from "../../../ext/host/main/codepuppy-sidecar-messages"
 import { CLOUD_SERVICE_ORIGIN } from "../../../schema/src/codepuppy-cloud-tools"
 import { parseFailureCode } from "../../../schema/src/codepuppy-net-failure"
 import { collectInventory, type InventoryCatalogInput, type InventoryRow } from "./ext-inventory"
@@ -57,8 +58,8 @@ import { type McpVerification, verifyInstalledMcp } from "./ext-mcp-activation"
 
 import type { ReloadCoordinator } from "./reload-coordinator"
 import { createToolPolicyClient } from "./tool-policy-client"
-import type { ToolPolicyInventoryToolV1 } from "../shared/tool-policy-wire"
-import type { HostCodeRuntimeView } from "../shared/host-code"
+import type { ToolPolicyInventoryToolV1 } from "../../../ext/host/shared/tool-policy-wire"
+import type { HostCodeRuntimeView } from "../../../ext/host/shared/host-code"
 import {
   aggregateReadiness,
   decodeDiagnosticsReport,
@@ -74,7 +75,7 @@ import {
   type PackageOperation,
   type PackageOperationKind,
   type PackageScopeKey,
-} from "../shared/extension-status-projection"
+} from "../../../ext/host/shared/extension-status-projection"
 
 /** Display-only metadata: declarations never become executable schemas or permission authority. */
 export function connectorToolPresentation(declared: readonly DeclaredToolV2[] | undefined, live: readonly ToolPolicyInventoryToolV1[] | undefined, descriptions?: Readonly<Record<string, string>>): ExtensionComponentStatus["tools"] {
@@ -343,9 +344,11 @@ export function createHubViewService(deps: HubViewDeps): HubViewService {
   function engineReads(directory: string) {
     let client: Promise<EngineClient> | undefined
     const getClient = () =>
-      (client ??= withTimeout(deps.awaitServer(), timeoutMs, "timed out waiting for the engine").then((server) =>
-        engineClient(server, fetchImpl),
-      ))
+      (client ??= withTimeout(deps.awaitServer(), timeoutMs, "timed out waiting for the engine").then(async (server) => {
+        const connected = engineClient(server, fetchImpl)
+        await pluginsLoaded(() => connected.plugin.list({ location })) // 2.6.7: a cold folder's lists answer empty
+        return connected
+      }))
     const location = { directory }
     const list = (label: string, call: (c: EngineClient) => Promise<{ data: readonly unknown[] }>) => {
       let memo: Promise<Read> | undefined

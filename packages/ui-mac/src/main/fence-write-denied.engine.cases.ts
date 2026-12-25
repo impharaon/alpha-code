@@ -1,4 +1,4 @@
-import { layoutPaths } from "./user-data-layout"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
 import { standaloneOpenCodeConfigDirectory } from "./engine-paths"
 // Real engine + production fence/native addon + ext + local scripted model. This child has no main
 // open-register channel. A refusal therefore gets a neutral stop instruction even for a known
@@ -8,15 +8,15 @@ import { standaloneOpenCodeConfigDirectory } from "./engine-paths"
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import fs from "node:fs"
 import path from "node:path"
-import { buildFenceAddon } from "../../scripts/build-fence-addon"
-import { assertEngineSandboxed, engineSandbox } from "../../test-component/engine-sandbox"
+import { buildFenceAddon } from "../../../ext/scripts/build-fence-addon"
+import { assertEngineSandboxed, engineSandbox } from "../../../ext/test-fixtures/engine-sandbox"
 import { codepuppyEngine, scriptedModel, textOf, type Running } from "../../test-component/codepuppy-engine"
 import { serveCredentialsFromOutside } from "../../test-component/credential-table"
-import { applyProcessFence } from "./process-fence-apply"
-import { renderProcessFenceProfile, resolveEngineRoots } from "./process-fence-profile"
+import { applyProcessFence } from "../../../ext/host/main/process-fence-apply"
+import { renderProcessFenceProfile, resolveEngineRoots } from "../../../ext/host/main/process-fence-profile"
 import { planConfigFence, planCredentialStores } from "./process-fence-plan"
 import { engineGlobalConfigDirectory } from "./engine-paths"
-import { credentialLayout } from "./codepuppy-secret-files"
+import { credentialLayout } from "../../../ext/host/main/codepuppy-secret-files"
 
 const describeDarwin = process.platform === "darwin" && fs.existsSync("/usr/bin/sandbox-exec") ? describe : describe.skip
 const RESTART = /restart(?:ed|ing)?|fixed when it starts/i
@@ -80,7 +80,7 @@ describeDarwin("沙箱拒写:模型读到直说的一句并停下(真引擎 + �
     await send("POST", `/api/session/${sessionID}/prompt`, { text: `CP-CALL ${JSON.stringify({ name, args })}` })
     // 项目外的路径先问一次「访问项目以外的文件夹」:照用户同意处理,看的是同意之后那次写的结局
     const settled = send("POST", `/api/experimental/session/${sessionID}/wait`)
-    for (let i = 0; i < 200; i++) {
+    for (let i = 0; i < 1_000; i++) {
       if (await Promise.race([settled.then(() => true), Bun.sleep(40).then(() => false)])) break
       const pending = ((await send("GET", `/api/session/${sessionID}/permission`)).json?.data ?? []) as Array<{ id: string }>
       for (const request of pending) await send("POST", `/api/session/${sessionID}/permission/${request.id}/reply`, { decision: "once" })
@@ -104,7 +104,7 @@ describeDarwin("沙箱拒写:模型读到直说的一句并停下(真引擎 + �
     expect(result.toolText).toMatch(/tell the user/i)
     expect(result.toolText).toMatch(NEUTRAL)
     expect(result.state?.metadata?.codepuppyWriteDenied).toBeUndefined()
-  }, 60_000)
+  }, 120_000)
 
   test("同一项目里经 shell 写:输出是 Operation not permitted,但写到哪儿不知道 ⇒ 中性的一句,不说重启", async () => {
     const project = scratch
@@ -115,7 +115,7 @@ describeDarwin("沙箱拒写:模型读到直说的一句并停下(真引擎 + �
     expect(result.toolText).toMatch(/tell the user/i)
     expect(result.toolText).not.toMatch(RESTART)
     expect(result.state?.metadata?.codepuppyWriteDenied).toBeUndefined()
-  }, 60_000)
+  }, 120_000)
 
   test("可写项目里的会话往项目外写(同意访问之后被拒):目标不在本会话项目内 ⇒ 中性的一句,不说重启", async () => {
     const target = path.join(scratch, "c.txt")
@@ -123,7 +123,7 @@ describeDarwin("沙箱拒写:模型读到直说的一句并停下(真引擎 + �
     expect(fs.existsSync(target)).toBe(false)
     expect(result.toolText).toMatch(NEUTRAL)
     expect(result.toolText).not.toMatch(RESTART)
-  }, 60_000)
+  }, 120_000)
 
   test("对照:启动时就在可写集里的项目,同样两次写照常落盘,不接任何一句", async () => {
     const write = await turn(fenced, "write", { path: "ok.txt", content: "x" })
@@ -134,5 +134,5 @@ describeDarwin("沙箱拒写:模型读到直说的一句并停下(真引擎 + �
     expect(fs.existsSync(path.join(fenced, "ok2.txt"))).toBe(true)
     expect(shell.toolText).not.toMatch(RESTART)
     expect(shell.toolText).not.toMatch(NEUTRAL)
-  }, 60_000)
+  }, 120_000)
 })

@@ -5,8 +5,8 @@
 // 接线锚见 codepuppy-config-injection.test.ts),这里对生产函数的输出做**整体深比较 + 属性存在性**
 // 双断言:任何让 injectionFailure 变成 undefined / 缺失 / 改名 / 内容截断的等义改写都当场转红。
 import { describe, expect, test } from "bun:test"
-import type { LocationPrewarmResult } from "./sidecar-location-prewarm"
-import { buildReadyMessage, phaseTimelineFields, startupPhaseClock } from "./sidecar-ready-message"
+import type { LocationPrewarmResult } from "../../../ext/host/main/sidecar-location-prewarm"
+import { buildReadyMessage, phaseTimelineFields, startupPhaseClock } from "../../../ext/host/main/sidecar-ready-message"
 import { createStartupTimeline } from "./startup-timeline"
 
 /** 夹具用**独立字面量**,不从生产模块读回来(自指等价链一起改错就一起自洽)。 */

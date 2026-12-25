@@ -21,9 +21,9 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { createRequire } from "node:module"
 import { homedir, tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
-import { assertFenceAddonSlices, buildFenceAddon } from "../../scripts/build-fence-addon"
-import { OUTSIDE_PROBE_DIR } from "./process-fence-apply"
-import { renderProcessFenceProfile, resolveEngineRoots } from "./process-fence-profile"
+import { assertFenceAddonSlices, buildFenceAddon } from "../../../ext/scripts/build-fence-addon"
+import { OUTSIDE_PROBE_DIR } from "../../../ext/host/main/process-fence-apply"
+import { renderProcessFenceProfile, resolveEngineRoots } from "../../../ext/host/main/process-fence-profile"
 
 const describeDarwin = process.platform === "darwin" && existsSync("/usr/bin/sandbox-exec") ? describe : describe.skip
 const require = createRequire(import.meta.url)

@@ -2,12 +2,12 @@
 // build-ripgrep — DESIGN-domestic-cloud-connectivity §4.8:搜索工具(grep / glob)随包带 ripgrep,装好的应用在没有 `rg` 的机器上
 // 第一次搜索不再向 GitHub 下载(国内不开代理时那次下载基本下不完,设计 §2.5.2 E1)。
 //
-// 版本与 sha256 的唯一权威是引擎的 packages/core/src/ripgrep/binary.ts(`RipgrepBinary` 的 VERSION 与 PLATFORM 表):这里只读那份文件,
+// 版本与 sha256 的唯一权威是引擎的 packages/core/src/ripgrep/release.ts(`RipgrepBinary` 的 VERSION 与 PLATFORM 表):这里只读那份文件,
 // 不另抄一份 —— 引擎升级 ripgrep 时随包的跟着变。产物落 native/ripgrep/build/<arch>/(rg + 发行包自带的三份许可文件),
 // electron-builder 的 darwin extraResources 把它装成 <Resources>/ripgrep/,随应用一起签名;afterPack 用 target-arch.ts 的
 // checkBundledRipgrep 核对。运行期 server.ts 把 <资源根>/ripgrep 追加到引擎 PATH 末尾,引擎的 `which` 先找到它。
 //
-// 步骤:下载(统一构建缓存 build-download.ts;命中仍校验)→ sha256 与 binary.ts 不符即拒 → 解出 rg 与许可文件到 staging → 含目标架构片
+// 步骤:下载(统一构建缓存 build-download.ts;命中仍校验)→ sha256 与 release.ts 不符即拒 → 解出 rg 与许可文件到 staging → 含目标架构片
 // → 换上。任何一步失败都删掉半成品再抛。只在 darwin 构建(与随包 Office 运行时同一范围);别的平台打印一行并 no-op。
 import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
@@ -21,13 +21,13 @@ import { RIPGREP_BUILD_DIR, machOArchs, resolveTargetArch, type TargetArch } fro
 
 const packageDir = resolve(dirname(fileURLToPath(import.meta.url)), "..")
 /** 引擎钉住 ripgrep 版本与各平台 sha256 的那份文件(唯一权威)。 */
-export const RIPGREP_PIN_SOURCE = resolve(packageDir, "..", "core", "src", "ripgrep", "binary.ts")
+export const RIPGREP_PIN_SOURCE = resolve(packageDir, "..", "core", "src", "ripgrep", "release.ts")
 /** ripgrep 发行包随带的许可文件(MIT / Unlicense 双许可,COPYING 说明二者关系),随 rg 一起进包。 */
 export const RIPGREP_LICENSE_FILES = ["COPYING", "LICENSE-MIT", "UNLICENSE"] as const
 
 export type RipgrepPin = { version: string; platform: string; sha256: string; url: string }
 
-/** 从 binary.ts 的文本读出目标架构(darwin)的钉住值;读不到就抛,不猜。下载地址与引擎拼法相同。 */
+/** 从 release.ts 的文本读出目标架构(darwin)的钉住值;读不到就抛,不猜。下载地址与引擎拼法相同。 */
 export function readRipgrepPin(arch: TargetArch, source: string = readFileSync(RIPGREP_PIN_SOURCE, "utf8")): RipgrepPin {
   const version = /const VERSION = "([0-9][^"]*)"/.exec(source)?.[1]
   if (!version) throw new Error(`${RIPGREP_PIN_SOURCE}: no ripgrep VERSION constant`)

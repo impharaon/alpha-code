@@ -34,16 +34,16 @@ import { ProtectedFiles } from "../../../schema/src/codepuppy-protected-files"
 import { TEST_ROOT_KEY, isInside } from "../../../../scripts/test-isolation/env"
 import type { Part } from "../shared/engine-types"
 import { createProjector } from "../renderer/services/engine-events"
-import { createShellRunState, shellRunProps, transitionShellRun, viewShellRun } from "../../../session-ui/src/tools/run-machine"
-import { assertEngineSandboxed, engineSandbox } from "../../test-component/engine-sandbox"
+import { stripAnsi } from "../../../ext/src/ansi"
+import { assertEngineSandboxed, engineSandbox } from "../../../ext/test-fixtures/engine-sandbox"
 import { allowProject, codepuppyEngine, fakeMainReceived, policyStore, probe, scriptedModel, textOf, type Running } from "../../test-component/codepuppy-engine"
-import { layoutPaths } from "./user-data-layout"
+import { layoutPaths } from "../../../ext/host/main/user-data-layout"
 import { watchExplicitSources } from "./engine-explicit-config"
 import { handOverCredentials, mainCredentialTable } from "../../test-component/credential-table"
 import { writeMcpSecretVersioned } from "./codepuppy-mcp-secrets"
-import { attachCredentialPublication, credentialsPublished, publishAcknowledged, type CredentialsMessage } from "./sidecar-credentials"
-import { customProviderSecretName, secretFilePath, writeSecretFileAtomic } from "./codepuppy-secret-files"
-import { BYOK_ADAPTERS } from "./byok-adapters"
+import { attachCredentialPublication, credentialsPublished, publishAcknowledged, type CredentialsMessage } from "../../../ext/host/main/sidecar-credentials"
+import { customProviderSecretName, secretFilePath, writeSecretFileAtomic } from "../../../ext/host/main/codepuppy-secret-files"
+import { BYOK_ADAPTERS } from "../../../ext/host/main/byok-adapters"
 
 const sandbox = engineSandbox()
 // Exhaustive input on the published domain axis; never inherit a host credential location.
@@ -548,21 +548,16 @@ describe("ext 造出的每一种待批请求都能经引擎路由列出,且 JSON
     expect(await probe().ctx.permission.list({ sessionID: owner.id })).toEqual([])
   }, 60_000)
 
-  test("已知的坏:同一条路由上,metadata 里藏一层 undefined 的请求列不出来(判据看得见这一类)", async () => {
+  test("metadata 里藏一层 undefined:判据看得见它;OpenCode 2.6.7 起路由照常列出这个请求,只丢掉那一项", async () => {
     const owner = await session(ASK)
     const settled = Promise.resolve(
       probe().ctx.permission.assert({ sessionID: owner.id, agent: ASK, action: "shell", resources: ["ls"], save: ["ls"], metadata: { policy: { canonical: "x", bindingDigest: undefined } } }),
     ).catch(() => undefined)
-    // 请求确实建了(引擎的待批表里有它),但两条读法都过同一个编码器,都在 metadata.policy 上失败:
-    // 插件上下文的 list 拒绝,HTTP 路由回 5xx。拒不掉它也无妨 —— 引擎关闭时待批请求一律以拒绝收尾。
-    let refused = ""
-    for (const until = Date.now() + 8000; Date.now() < until && !refused; await Bun.sleep(25))
-      await Promise.resolve(probe().ctx.permission.list({ sessionID: owner.id })).then(
-        (held: unknown[]) => void (held.length && (refused = "listed")),
-        (error: unknown) => void (refused = String((error as { message?: string })?.message ?? error)),
-      )
-    expect(refused).toContain("Expected JSON value")
-    expect((await send("GET", `/api/session/${owner.id}/permission`)).status).toBeGreaterThanOrEqual(500)
+    expect(undefinedPaths({ metadata: { policy: { canonical: "x", bindingDigest: undefined } } })).not.toEqual([])
+    // 2.2.5 的编码器在这一项上让整份待批清单失败(路由 5xx);2.6.7 丢掉它。拒不掉这个请求也无妨 —— 引擎关闭时待批请求一律以拒绝收尾。
+    const { route } = await listed(owner.id)
+    expect(route.status).toBe(200)
+    expect(route.json.data.map((item: { metadata?: unknown }) => item.metadata)).toEqual([{ policy: { canonical: "x" } }])
     void settled
   }, 30_000)
 })
@@ -654,8 +649,8 @@ async function observeProtected(directory: string, agent: Tier) {
     const part = parts.filter((part) => part.tool === "shell").at(-1)
     if (!part || part.state.status === "pending") return undefined
     const state = part.state
-    const props = shellRunProps({ status: state.status, input: state.input, metadata: state.metadata ?? {}, output: "output" in state ? state.output : typeof state.metadata?.output === "string" ? state.metadata.output : undefined }, () => state.status === "running")
-    return viewShellRun(transitionShellRun(createShellRunState(props), { type: "sync", props }))
+    const output = "output" in state ? state.output : state.metadata?.output
+    return { pending: state.status === "running", output: stripAnsi(typeof output === "string" ? output : "") }
   }
   return {
     id, directory, api, context, captures, parts, events, request, call, start, snapshot, card,

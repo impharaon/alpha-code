@@ -5,8 +5,9 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::primitives::RevisionToken;
+use crate::primitives::{MutationFailure, RevisionToken};
 use crate::session::PromptDelivery;
+use crate::storage::StorageFailure;
 
 const fn yes() -> bool {
     true
@@ -45,6 +46,34 @@ pub struct GeneralSettings {
     pub should_display_tabs_toast: bool,
 }
 
+/// Light or dark, as the user picked it; `System` follows the operating system.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ColorScheme {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ColorScheme {
+    pub const ALL: [ColorScheme; 3] = [ColorScheme::System, ColorScheme::Light, ColorScheme::Dark];
+
+    /// Whether it is dark now: `System` follows `system_dark`, the others ignore it.
+    pub const fn is_dark(self, system_dark: bool) -> bool {
+        match self {
+            Self::System => system_dark,
+            Self::Light => false,
+            Self::Dark => true,
+        }
+    }
+
+    /// The explicit scheme opposite to the one in effect, as a "toggle theme" command picks it.
+    pub const fn toggled(self, system_dark: bool) -> ColorScheme {
+        if self.is_dark(system_dark) { Self::Light } else { Self::Dark }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppearanceSettings {
@@ -52,6 +81,8 @@ pub struct AppearanceSettings {
     pub mono: String,
     pub sans: String,
     pub terminal: String,
+    #[serde(default)]
+    pub color_scheme: ColorScheme,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,6 +164,7 @@ impl Default for CodePuppySettings {
                 mono: String::new(),
                 sans: String::new(),
                 terminal: String::new(),
+                color_scheme: ColorScheme::System,
             },
             keybinds: BTreeMap::new(),
             permissions: PermissionSettings { auto_approve: false },
@@ -275,6 +307,10 @@ pub struct SettingsWriteRejection {
     pub authoritative: Option<SettingsAuthority>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<RevisionToken>,
+    /// What the disk said, when it was the disk. It stays in this process: a submission from anywhere else
+    /// hears one of the closed codes.
+    #[serde(skip)]
+    pub failure: Option<MutationFailure<StorageFailure>>,
 }
 
 /// Outcome of a settings submission.

@@ -1,582 +1,587 @@
-//! Settings use cases: settings writes, the memory editor, the capability document, app-shell state and
-//! the data clear.
-//!
-//! A clear a window presses for never holds up a frame: engines and terminals are ended, credentials
-//! forgotten and the data root emptied on a background lane, step by step, and the host moves on when a
-//! step ended. [`DesktopHost::begin_clear`], [`DesktopHost::report_clear`] and
-//! [`DesktopHost::complete_clear`] are the same clear for callers off the frame, which may wait.
+//! Settings use cases: settings writes, the memory editor, the capability document and app-shell state.
+//! A clear that is pressed for on the settings page is its own use case ([`super::data_clear`]).
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use codepuppy_contracts::entities::EnginePurpose;
-use codepuppy_settings::CapabilityDocument;
-use codepuppy_workspace::WipeAuthorization;
+use codepuppy_contracts::settings::SettingsWriteError;
+use codepuppy_settings::{CapabilityDocument, CapabilityEditError};
+use codepuppy_workspace::{MemoryError, MemoryProjection};
 
-use super::settings_writer::DesktopCapabilities;
-use super::sidecar_answers::ShutAnswers;
+use super::memory_worker::{MemoryDone, MemoryJob, MemoryPurpose, MemoryRequest, MemoryWorker};
+use super::settings_writer::{DesktopCapabilities, SettingsWriter, WriteDone, WriteJob};
 use super::*;
-use crate::composition::PackagesLedger;
+use crate::bindings::settings::SettingsEffect as WriteEffect;
 use crate::composition::local::MemoryContext;
-use crate::runtime::ResourceKind;
+use crate::runtime::LastRefusal;
 
-/// How long a pressed clear waits for what still writes before it gives up with nothing removed, and
-/// again for what was started while it removed.
-const CLEAR_WITHIN: Duration = Duration::from_secs(20);
-/// The pause between two looks at whether everything has come to rest.
-const CLEAR_RECHECK: Duration = Duration::from_millis(20);
-/// How long terminals may take to end once a data clear closed them.
-const TERMINALS_WITHIN: Duration = Duration::from_secs(3);
-/// What a window shows when the clear it pressed for did not finish; [`DesktopHost::clear_phase`] says
-/// what it stopped at.
-const CLEAR_FAILED: HostError = HostError::OperationRefused(codepuppy_ui::Message::AutomationRunFailed);
-
-/// A clear a window pressed for, and what has to end before anything is removed.
-#[derive(Clone)]
-struct PressedClear {
-    window: WindowId,
-    generation: ClearGeneration,
-    level: ClearLevel,
-    /// When the step under way gives up.
-    until: Instant,
-    engine: Option<Arc<LazyEngine>>,
-    /// Only a data clear ends the terminals; signing out leaves the user's shells alone.
-    pty: Option<Arc<dyn PtySupervisor>>,
-    /// Keeps the questions of engines out until a data clear ended, whichever way. What an engine asked
-    /// before that is still answered, and the answer may write.
-    answers: Option<Arc<ShutAnswers>>,
-    /// Whether the credentials are gone; `None` until they were asked to go.
-    credentials: Option<bool>,
+/// The settings of the data root, the memory and the app-shell state.
+pub(super) struct SettingsScope {
+    store: Arc<DesktopSettings>,
+    /// Settings actions run on this lane, off the frame and input path.
+    writer: SettingsWriter,
+    app_state: AppStateFileStore,
+    /// Memory reads and writes run on this lane, off the frame and input path.
+    memory: MemoryWorker,
+    memory_scope: MemoryScope,
+    /// What a test has happen right behind each read of the settings.
+    #[cfg(test)]
+    after_read: std::cell::RefCell<Option<Box<dyn FnMut()>>>,
 }
 
-impl PressedClear {
-    /// Ends the engines and terminals and waits for their end, and for the last answer an engine was
-    /// given, until the step gives up. Returns whether none is left. Off the frame only.
-    fn quiesce(&self) -> bool {
-        let engines = self.engine.as_ref().is_none_or(|engine| engine_ended(engine, self.until));
-        let terminals = self.pty.as_ref().is_none_or(|pty| pty.shutdown(self.until) == 0);
-        let answers = self.answers.as_ref().is_none_or(|answers| answers.drained(self.until));
-        engines && terminals && answers
+/// What a window keeps of the settings page.
+#[derive(Default)]
+pub(crate) struct SettingsWindow {
+    section: SettingsSectionTab,
+    memory: WindowMemory,
+    /// The edit that picks a scheme in this window and ends its switch once saved: its number and the
+    /// scheme.
+    scheme_edit: Option<(u64, ThemeChoice)>,
+    /// The scheme picked in this window while the settings could not be read. It holds, for this window
+    /// only, as long as they cannot.
+    unsaved_scheme: Option<ThemeChoice>,
+    /// What the window typed into text fields and has not applied.
+    text_drafts: BTreeMap<SettingsTextField, String>,
+    /// The input method's open composition in a text field.
+    composing: Option<(SettingsTextField, String)>,
+    /// Why the window's last edit was refused, until a later edit commits.
+    refused: LastRefusal<HostError>,
+}
+
+impl WindowPart for SettingsWindow {
+    /// The page stays at its section, and an edit that is on its way still ends the switch of the scheme.
+    fn forget(&mut self) -> Self {
+        let (section, scheme_edit) = (self.section, self.scheme_edit);
+        std::mem::replace(self, Self { section, scheme_edit, ..Self::default() })
+    }
+
+    fn take_back(&mut self, left: Self, _: bool) {
+        if self.memory.draft.is_none() && self.memory.writing == 0 {
+            self.memory = left.memory;
+        }
+        self.unsaved_scheme = self.unsaved_scheme.or(left.unsaved_scheme);
+        for (field, typed) in left.text_drafts {
+            self.text_drafts.entry(field).or_insert(typed);
+        }
+        if self.refused.error().is_none() {
+            self.refused = left.refused;
+        }
     }
 }
 
-/// Stops the engine of this host, whatever holds it, and waits for its end until `until`. Its key
-/// stays, so the next request starts a new one. Off the frame only.
-fn engine_ended(engine: &LazyEngine, until: Instant) -> bool {
-    let registry = engine.registry();
-    loop {
-        registry.tick();
-        if let Ok(key) = engine.key(EnginePurpose::Interactive)
-            && let Some(running) = registry.view(&key)
-        {
-            registry.retire(&key, running.generation);
-        }
-        if registry.is_dormant(ResourceKind::Engine) {
-            return true;
-        }
-        if Instant::now() >= until {
-            return false;
-        }
-        std::thread::sleep(CLEAR_RECHECK);
+impl SettingsWindow {
+    pub(crate) const fn section(&self) -> SettingsSectionTab {
+        self.section
+    }
+
+    pub(crate) const fn unsaved_scheme(&self) -> Option<ThemeChoice> {
+        self.unsaved_scheme
     }
 }
 
-/// The one authorization of a wipe: held where the step that wipes and the one that settles both reach
-/// it, also when the worker ended in between.
-type HeldWipe = Arc<Mutex<Option<WipeAuthorization>>>;
+/// What one window shows of the memory projection.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WindowMemory {
+    /// The projection the window's draft is based on; `None` while it cannot be read.
+    pub base: Option<MemoryProjection>,
+    /// Why it cannot be.
+    pub unread: Option<HostError>,
+    /// The window's unsaved text; `None` shows the base text.
+    pub draft: Option<String>,
+    /// The memory changed elsewhere while the window held a draft (or a save was refused for it).
+    pub conflict: bool,
+    /// The window's own writes still with the memory worker.
+    pub writing: usize,
+    /// The last write of this window refused for a reason other than a conflict.
+    pub refused: LastRefusal<HostError>,
+}
+
+impl WindowMemory {
+    /// Adopts a fresh read: a window without a draft simply shows it; a window with a draft keeps
+    /// its text and is told the memory changed underneath it.
+    pub fn observe(&mut self, current: Result<MemoryProjection, HostError>) {
+        match current {
+            Ok(projection) => {
+                let moved = self.base.as_ref().is_some_and(|base| base.revision != projection.revision);
+                if self.draft.is_some() && moved {
+                    self.conflict = true;
+                } else if self.draft.is_none() {
+                    self.base = Some(projection);
+                    self.conflict = false;
+                }
+            }
+            Err(HostError::Memory(MemoryError::RevisionConflict { current })) => {
+                self.conflict = true;
+                if self.draft.is_none() {
+                    self.base = Some(*current);
+                }
+            }
+            Err(unread) => {
+                if self.draft.is_none() {
+                    self.base = None;
+                    self.unread = Some(unread);
+                }
+            }
+        }
+    }
+
+    /// Throws the draft away and shows `current`.
+    pub fn reload(&mut self, current: Result<MemoryProjection, HostError>) {
+        self.draft = None;
+        self.conflict = false;
+        self.refused.clear();
+        (self.base, self.unread) = match current {
+            Ok(projection) => (Some(projection), None),
+            Err(unread) => (None, Some(unread)),
+        };
+    }
+
+    /// The result of this window's own write `seq`. A text typed while the write was in flight stays.
+    pub fn written(&mut self, seq: u64, saved_text: Option<&str>, result: Result<MemoryProjection, HostError>) {
+        self.writing = self.writing.saturating_sub(1);
+        match result {
+            Ok(projection) => {
+                if self.draft.as_deref() == saved_text {
+                    self.draft = None;
+                }
+                self.base = Some(projection);
+                self.conflict = false;
+                self.refused.committed(seq);
+            }
+            Err(conflict @ HostError::Memory(MemoryError::RevisionConflict { .. })) => self.observe(Err(conflict)),
+            Err(error) => self.refused.refused(seq, error),
+        }
+    }
+}
+
+/// What the settings do for others, and for their own receipts.
+pub(super) enum SettingsEffect {
+    /// Read the capability document again.
+    ReadCapability,
+}
+
+impl SettingsScope {
+    pub(super) fn start(
+        store: Arc<DesktopSettings>,
+        app_state: AppStateFileStore,
+        memory: Arc<DesktopMemory>,
+        diagnostics: &RuntimeDiagnostics,
+        writes: &Arc<WriteGate>,
+    ) -> Self {
+        let writer = SettingsWriter::start(Arc::clone(&store), Arc::clone(writes));
+        let memory = MemoryWorker::start(memory, Arc::clone(writes));
+        diagnostics.watch_lane("settings", writer.gauge());
+        diagnostics.watch_lane("memory", memory.gauge());
+        Self {
+            store,
+            writer,
+            app_state,
+            memory,
+            memory_scope: MemoryScope::UserPrivate,
+            #[cfg(test)]
+            after_read: std::cell::RefCell::default(),
+        }
+    }
+
+    pub(super) fn store(&self) -> Arc<DesktopSettings> {
+        Arc::clone(&self.store)
+    }
+
+    pub(super) fn snapshot(&self) -> SettingsSnapshot {
+        self.store.snapshot()
+    }
+
+    pub(super) fn shared_snapshot(&self) -> Arc<SettingsSnapshot> {
+        let read = self.store.shared_snapshot();
+        #[cfg(test)]
+        if let Some(after) = self.after_read.borrow_mut().as_mut() {
+            after();
+        }
+        read
+    }
+
+    /// Has `after` happen right behind each read of the settings.
+    #[cfg(test)]
+    pub(super) fn after_each_read(&self, after: impl FnMut() + 'static) {
+        *self.after_read.borrow_mut() = Some(Box::new(after));
+    }
+
+    /// The writes and memory jobs whose end nobody took back.
+    pub(super) fn pending(&self) -> usize {
+        self.writer.pending() + self.memory.pending()
+    }
+
+    /// Accepts nothing more; what was accepted is still written.
+    pub(super) fn close(&mut self) {
+        self.writer.close();
+        self.memory.close();
+    }
+
+    pub(super) fn stop_until(&mut self, deadline: Instant) {
+        self.writer.stop_until(deadline);
+        self.memory.stop_until(deadline);
+    }
+}
+
+impl Own<'_, SettingsScope> {
+    /// The capability document as it is stored now. `settled` is the window whose own save was just
+    /// answered: its text is an edit of this document from now on.
+    fn capability_read(&mut self, found: Result<CapabilityDocument, CapabilityEditError>, settled: Option<WindowId>) {
+        let mut typing = self.windows();
+        typing.retain(|window| {
+            let part = self.window(*window);
+            Some(*window) != settled
+                && part.is_some_and(|part| part.text_drafts.contains_key(&SettingsTextField::Capability))
+        });
+        self.writer.capability.read(found, typing);
+    }
+
+    /// Takes over the end of the save `seq` of the capability document that `window` asked for.
+    fn capability_saved(&mut self, window: WindowId, seq: u64, text: &str, saved: Result<(), CapabilityEditError>) {
+        self.writer.capability.save_ended(window);
+        let Some(part) = self.window(window) else { return };
+        match saved {
+            Ok(()) => {
+                part.refused.committed(seq);
+                // What was typed since stays, as an edit of the document that was saved.
+                if part.text_drafts.get(&SettingsTextField::Capability).is_some_and(|typed| typed == text) {
+                    part.text_drafts.remove(&SettingsTextField::Capability);
+                }
+            }
+            Err(error) => part.refused.refused(seq, error.into()),
+        }
+    }
+}
 
 impl HostCore {
+    pub(super) fn settings_effect(&mut self, effect: SettingsEffect) -> Result<(), HostError> {
+        match effect {
+            SettingsEffect::ReadCapability => self.observe_capability(),
+        }
+        Ok(())
+    }
+
     pub(super) fn settings_props(
         &self,
         state: &WindowState,
         settings: &SettingsSnapshot,
+        models: &ModelsSnapshot,
     ) -> feature_settings::ViewProps {
+        let part = state.parts.settings();
         let window = WindowSettings {
-            section: state.section,
-            theme: state.summary.theme,
-            last_error: state.settings_error.error().copied(),
-            memory: settings_binding::memory_view(&state.memory),
-            capability: self.settings_writer.capability.view(state.text_drafts.get(&SettingsTextField::Capability)),
+            section: part.section,
+            refused: part.refused.error().cloned(),
+            unsaved_scheme: part.unsaved_scheme,
+            memory: settings_binding::memory_view(&part.memory),
+            capability: self.settings.writer.capability.view(part.text_drafts.get(&SettingsTextField::Capability)),
             saved_rules: self.saved_rules_of(state),
             os_sandbox: codepuppy_platform::host_target() == codepuppy_platform::HostTarget::MacOs,
-            clearing: self.is_clearing(),
-            text_drafts: state.text_drafts.clone(),
-            composing: state.composing.clone(),
+            keychain: codepuppy_platform::host_target() == codepuppy_platform::HostTarget::MacOs,
+            clearing: self.data_clear.is_running(),
+            text_drafts: part.text_drafts.clone(),
+            composing: part.composing.clone(),
         };
-        let models = self.models.snapshot_for(state.selected_model.as_ref(), state.selected_variant.as_ref());
-        settings_binding::props(settings, &models, window)
+        settings_binding::props(settings, models, window)
+    }
+
+    /// `window` typed `text` into `field`.
+    pub(super) fn type_setting(&mut self, window: WindowId, field: SettingsTextField, text: String) {
+        if let Some(part) = self.own::<SettingsScope>().window(window) {
+            part.text_drafts.insert(field, text);
+        }
+        self.windows.redraw(window);
+    }
+
+    /// The input method has `composing` open in a field of the settings page of `window`.
+    pub(super) fn compose_setting(&mut self, window: WindowId, composing: Option<(SettingsTextField, String)>) {
+        if let Some(part) = self.own::<SettingsScope>().window(window) {
+            part.composing = composing;
+        }
+        self.windows.redraw(window);
+    }
+
+    /// The settings page of `window` is at `section` the next time it is shown.
+    pub(super) fn go_to_section(&mut self, window: WindowId, section: SettingsSectionTab) {
+        if let Some(part) = self.own::<SettingsScope>().window(window) {
+            part.section = section;
+        }
+    }
+
+    /// Switches `window` to the other of light and dark for now. A scheme picked here before and still on
+    /// its way to the disk does not end this later switch.
+    pub(super) fn switch_scheme(&mut self, window: WindowId) -> Result<(), HostError> {
+        let saved = self.settings.shared_snapshot().ui.as_ref().map(|ui| ui.value.appearance.color_scheme);
+        let state = self.windows.get_mut(&window).ok_or(HostError::UnknownWindow)?;
+        state.switch_scheme(saved);
+        if let Some(part) = self.own::<SettingsScope>().window(window) {
+            part.scheme_edit = None;
+        }
+        self.windows.redraw(window);
+        Ok(())
+    }
+
+    /// `opened` has the scheme that could not be saved in `window` too.
+    pub(super) fn keep_unsaved_scheme(&mut self, window: WindowId, opened: WindowId) {
+        let mut own = self.own::<SettingsScope>();
+        let unsaved = own.window(window).and_then(|part| part.unsaved_scheme);
+        if let Some(part) = own.window(opened) {
+            part.unsaved_scheme = unsaved;
+        }
+    }
+
+    // ── the writer and the memory ────────────────────────────────────────────────────────────
+
+    /// Queues a memory job of this host's scope.
+    fn submit_memory(&mut self, purpose: MemoryPurpose, request: MemoryRequest) {
+        let job = MemoryJob { purpose, scope: self.settings.memory_scope.clone(), request };
+        self.kernel.count_work();
+        self.settings.memory.submit(job);
+    }
+
+    /// Applies finished memory jobs to the windows they are for. Results of another scope are not
+    /// this host's and are dropped.
+    fn absorb_memory(&mut self, ready: Vec<MemoryDone>) -> bool {
+        if ready.is_empty() {
+            return false;
+        }
+        for MemoryDone { purpose, seq, scope, saved_text, result } in ready {
+            if scope != self.settings.memory_scope {
+                continue;
+            }
+            let mut own = self.own::<SettingsScope>();
+            match purpose {
+                MemoryPurpose::Observe(only) => {
+                    for window in own.windows() {
+                        if only.is_none_or(|only| only == window)
+                            && let Some(part) = own.window(window)
+                        {
+                            part.memory.observe(result.clone());
+                        }
+                    }
+                }
+                MemoryPurpose::Reload(window) => {
+                    if let Some(part) = own.window(window) {
+                        part.memory.reload(result);
+                    }
+                }
+                MemoryPurpose::Write(window) => {
+                    // Every other window adopts what the write left, whatever the outcome.
+                    let stored = match &result {
+                        Ok(projection) => Some(projection.clone()),
+                        Err(HostError::Memory(MemoryError::RevisionConflict { current })) => Some((**current).clone()),
+                        Err(_) => None,
+                    };
+                    for other in own.windows() {
+                        let Some(part) = own.window(other) else { continue };
+                        if other == window {
+                            part.memory.written(seq, saved_text.as_deref(), result.clone());
+                        } else if let Some(stored) = &stored {
+                            part.memory.observe(Ok(stored.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        self.kernel.redraw();
+        true
+    }
+
+    /// Applies finished settings writes to the windows that asked for them.
+    fn absorb(&mut self, ready: Vec<WriteDone>) -> bool {
+        if ready.is_empty() {
+            return false;
+        }
+        let published = self.settings.shared_snapshot();
+        for WriteDone { window, seq, effect } in ready {
+            let mut own = self.own::<SettingsScope>();
+            let Some(part) = own.window(window) else { continue };
+            // The edit that picked the scheme, if this was it.
+            let picked = part.scheme_edit.take_if(|(edit, _)| *edit == seq).map(|(_, picked)| picked);
+            let mut is_saved = false;
+            match effect {
+                WriteEffect::Committed { .. } => {
+                    // An older edit landing after a newer one was refused does not answer for it.
+                    part.refused.committed(seq);
+                    // A typed value that is now the committed one is no longer a draft.
+                    let ui = published.ui.as_ref().map(|authority| &authority.value);
+                    let endpoints = published.endpoints.as_ref();
+                    part.text_drafts.retain(|field, draft| {
+                        field.committed(ui, endpoints).is_none_or(|committed| !field.settled(draft, &committed))
+                    });
+                    is_saved = picked.is_some();
+                    // The window now shows its own commit; its next edit is based on it.
+                    self.windows.settings_shown(window, &published.ui);
+                }
+                // The page says it beside the control, once: the scheme holds for this window, unsaved.
+                WriteEffect::Refused(_) if published.ui.is_none() && picked.is_some() => {
+                    part.unsaved_scheme = picked;
+                }
+                WriteEffect::Refused(reason) => {
+                    part.scheme_edit = picked.map(|picked| (seq, picked));
+                    part.refused.refused(seq, reason);
+                    continue;
+                }
+            }
+            if is_saved {
+                // One that was not saved is over for every window: they all follow this one.
+                let mut own = self.own::<SettingsScope>();
+                for other in own.windows() {
+                    if let Some(part) = own.window(other) {
+                        part.unsaved_scheme = None;
+                    }
+                }
+            }
+            if picked.is_some() {
+                // The window follows the settings from now on, or its own unsaved pick.
+                self.windows.follow_scheme(window);
+            }
+        }
+        self.sync_preference(&published);
+        self.kernel.redraw();
+        true
+    }
+
+    /// Asks for a fresh read of the memory for every window (or only `only`); the windows take it
+    /// when it arrives.
+    pub(super) fn observe_memory(&mut self, only: Option<WindowId>) {
+        self.submit_memory(MemoryPurpose::Observe(only), MemoryRequest::Read);
+    }
+
+    /// What engines read of the memory follows the settings, the open projects and the files. While a clear
+    /// removes what is stored that waits for its end.
+    fn follow_memory(&mut self) {
+        if !self.data_clear.is_running() {
+            self.settings.memory.follow();
+        }
+    }
+
+    /// Takes back the settings writes and memory jobs that ended, without waiting. Returns whether any did.
+    pub(super) fn absorb_settings(&mut self) -> bool {
+        let writes = self.settings.writer.drain();
+        let written = self.absorb(writes);
+        self.follow_memory();
+        let jobs = self.settings.memory.drain();
+        self.absorb_memory(jobs) | written
+    }
+
+    /// [`Self::absorb_settings`], waiting for all of them. Off the frame only.
+    pub(super) fn finish_settings(&mut self) {
+        let writes = self.settings.writer.finish();
+        self.absorb(writes);
+        self.follow_memory();
+        let jobs = self.settings.memory.finish();
+        self.absorb_memory(jobs);
+    }
+
+    /// [`Self::finish_settings`] until `deadline`.
+    pub(super) fn finish_settings_until(&mut self, deadline: Instant) {
+        let writes = self.settings.writer.finish_until(deadline);
+        self.absorb(writes);
+        let jobs = self.settings.memory.finish_until(deadline);
+        self.absorb_memory(jobs);
+    }
+
+    /// Ends what the stopped writers have left, counted in `left`.
+    pub(super) fn end_settings(&mut self, left: &mut LeftWork) {
+        let writes = self.settings.writer.end(left);
+        self.absorb(writes);
+        let jobs = self.settings.memory.end(left);
+        self.absorb_memory(jobs);
+    }
+
+    /// The data root was emptied: every window reads the memory again, and the capability document when it
+    /// shows it.
+    pub(super) fn settings_cleared(&mut self) {
+        self.observe_memory(None);
+        self.settings.writer.capability.reset();
+        if self.windows.values().any(|state| state.parts.settings().section == SettingsSectionTab::Permissions) {
+            self.observe_capability();
+        }
     }
 
     // ── the capability document ──────────────────────────────────────────────────────────────
 
     /// Reads the capability document in the background; every window takes it when it arrives. A lane
     /// that is full leaves what is shown, and opening the section again asks again.
-    fn observe_capability(&mut self) {
-        let Some(service) = self.settings_writer.capability.service() else { return };
-        let read = move || -> HostApply {
-            let found = service.read_document().map_err(|error| error.code());
-            Box::new(move |core, _, _| {
-                core.capability_read(found, None);
+    pub(super) fn observe_capability(&mut self) {
+        let Some(service) = self.settings.writer.capability.service() else { return };
+        let read = move || -> Settle<SettingsScope> {
+            let found = service.read_document();
+            Box::new(move |own, _, _| {
+                own.capability_read(found, None);
                 None
             })
         };
-        self.submit_lane_work(None, LaneName::Host, read).ok();
-    }
-
-    /// The document as it is stored now. `settled` is the window whose own save was just answered: its
-    /// text is an edit of this document from now on.
-    fn capability_read(
-        &mut self,
-        found: Result<CapabilityDocument, codepuppy_contracts::settings::SettingsWriteError>,
-        settled: Option<WindowId>,
-    ) {
-        let mut typing = self.windows.ids();
-        typing.retain(|window| {
-            let state = self.windows.get(window);
-            Some(*window) != settled
-                && state.is_some_and(|state| state.text_drafts.contains_key(&SettingsTextField::Capability))
-        });
-        self.settings_writer.capability.read(found, typing);
-        self.generation += 1;
+        self.submit(Job::on(LaneName::Host, read).within(&[])).ok();
     }
 
     /// Stores `text` as the capability document, on behalf of `window`. The window keeps its text until
     /// the save lands; a refused one stays as typed and the page says why.
     fn save_capability(&mut self, window: WindowId, text: String) -> Result<(), HostError> {
-        let unread =
-            HostError::Settings(SettingsError::Write(codepuppy_contracts::settings::SettingsWriteError::ReadFailed));
-        let desk = &mut self.settings_writer.capability;
+        let unread = HostError::Settings(SettingsError::Write(SettingsWriteError::ReadFailed));
+        let desk = &mut self.settings.writer.capability;
         if desk.is_saving(window) {
             // One text at a time: the window keeps what it typed since and saves it after.
             return Err(TaskSubmitError::QueueFull.into());
         }
         let Some(service) = desk.service() else { return Err(unread) };
-        let Some(base) = desk.begin_save(window, &text) else { return Err(unread) };
-        let seq = self.settings_writer.number_edit();
-        if let Some(state) = self.windows.get_mut(&window) {
-            state.text_drafts.insert(SettingsTextField::Capability, text.clone());
-        }
-        let save = move || -> HostApply {
-            let saved = service.replace(&base, &text).map(|_| ()).map_err(|error| error.code());
-            let found = service.read_document().map_err(|error| error.code());
-            Box::new(move |core, _, _| {
-                core.settings_writer.capability.save_ended(window);
-                if let Some(state) = core.windows.get_mut(&window) {
-                    match saved {
-                        Ok(()) => {
-                            state.settings_error.committed(seq);
-                            // What was typed since stays, as an edit of the document that was saved.
-                            if state.text_drafts.get(&SettingsTextField::Capability) == Some(&text) {
-                                state.text_drafts.remove(&SettingsTextField::Capability);
-                            }
-                        }
-                        Err(code) => state.settings_error.refused(seq, code),
-                    }
-                }
-                core.capability_read(found, Some(window));
+        let base = desk.begin_save(window, &text)?;
+        let seq = self.settings.writer.number_edit();
+        self.type_setting(window, SettingsTextField::Capability, text.clone());
+        let save = move || -> Settle<SettingsScope> {
+            let saved = service.replace(&base, &text).map(|_| ());
+            let found = service.read_document();
+            Box::new(move |own, _, _| {
+                own.capability_saved(window, seq, &text, saved);
+                own.capability_read(found, Some(window));
                 None
             })
         };
         // Whether it landed is not known when the worker ended first: the document is read again.
-        let ended = move |core: &mut HostCore, _: &ReceiptTag| {
-            core.settings_writer.capability.save_ended(window);
-            core.observe_capability();
-        };
-        let queued = self.submit_lane_work_or(Some(window), LaneName::Host, ended, save);
+        let save = Job::on(LaneName::Host, save).asked_in(window).within(&[]).if_lost(move |own, _, effects| {
+            own.writer.capability.save_ended(window);
+            effects.look_again(SettingsEffect::ReadCapability);
+        });
+        let queued = self.submit(save);
         if queued.is_err() {
-            self.settings_writer.capability.save_ended(window);
+            self.settings.writer.capability.save_ended(window);
         }
-        self.generation += 1;
         queued.map_err(HostError::from)
-    }
-
-    // ── the pressed clear ────────────────────────────────────────────────────────────────────
-
-    fn is_clearing(&self) -> bool {
-        matches!(
-            self.app.clear.phase(),
-            ClearPhase::Quiescing { .. } | ClearPhase::ReadyToWipe { .. } | ClearPhase::Wiping { .. }
-        )
-    }
-
-    /// Starts the clear `window` pressed for and returns at once.
-    fn press_clear(&mut self, window: WindowId, level: ClearLevel) -> Result<(), HostError> {
-        let within = u64::try_from(CLEAR_WITHIN.as_millis()).unwrap_or(u64::MAX);
-        let generation = self.app.clear.begin(level, self.clock.monotonic(), within)?;
-        // A prompt that waits for an engine is not sent: its draft stays, and no engine is held for it.
-        self.server.starting.clear();
-        let clear = PressedClear {
-            window,
-            generation,
-            level,
-            until: Instant::now() + CLEAR_WITHIN,
-            engine: self.server.engine.clone(),
-            pty: self.workspace.pty.clone().filter(|_| level == ClearLevel::Data),
-            answers: (level == ClearLevel::Data).then(|| Arc::new(self.answering.shut())),
-            credentials: None,
-        };
-        self.generation += 1;
-        self.quiesce_for(clear, Duration::ZERO).map_err(HostError::from)
-    }
-
-    /// Ends what `clear` waits for, after `pause`, on the engine lane: a poll drains that one last, so
-    /// everything the other lanes had finished by then is applied when the step is.
-    fn quiesce_for(&mut self, clear: PressedClear, pause: Duration) -> Result<(), TaskSubmitError> {
-        let (window, generation) = (clear.window, clear.generation);
-        let step = move || -> HostApply {
-            std::thread::sleep(pause);
-            let quiet = clear.quiesce();
-            Box::new(move |core, _, _| core.clear_quiesced(clear, quiet))
-        };
-        let ended = move |core: &mut HostCore, _: &ReceiptTag| {
-            core.app.clear.report_failed(generation, ClearSubsystem::EngineSidecars).ok();
-        };
-        let queued = self.submit_lane_work_or(Some(window), LaneName::Engine, ended, step);
-        if queued.is_err() {
-            self.app.clear.cancel(generation).ok();
-        }
-        queued
-    }
-
-    /// Whether anything of this host still runs that could write to the data root.
-    fn is_writing(&mut self) -> bool {
-        let ready = self.settings_writer.drain();
-        self.absorb(ready);
-        let ready = self.app.memory.drain();
-        self.absorb_memory(ready);
-        self.settings_writer.pending() + self.app.memory.pending() > 0
-            || !self.server.starting.is_empty()
-            || LaneName::ALL.into_iter().any(|lane| self.lane(lane).pending() > 0)
-            || self.server.engine.as_ref().is_some_and(|engine| !engine.registry().is_dormant(ResourceKind::Engine))
-    }
-
-    /// The engines and terminals of `clear` ended, or did not. The writes queued before land first; once
-    /// nothing is left the coordinator hands out the wipe.
-    fn clear_quiesced(&mut self, clear: PressedClear, quiet: bool) -> Option<HostError> {
-        let writing = self.is_writing();
-        if quiet && writing && Instant::now() < clear.until {
-            return self.quiesce_for(clear, CLEAR_RECHECK).err().map(|_| CLEAR_FAILED);
-        }
-        self.generation += 1;
-        let (generation, now) = (clear.generation, self.clock.monotonic());
-        for (subsystem, drained) in [
-            (ClearSubsystem::EngineSidecars, quiet),
-            (ClearSubsystem::PackageStore, !writing),
-            (ClearSubsystem::BackgroundWriters, !writing),
-        ] {
-            if !drained {
-                self.app.clear.report_failed(generation, subsystem).ok();
-                return Some(CLEAR_FAILED);
-            }
-            // Refused when the deadline of the clear passed meanwhile: then nothing is authorized below.
-            self.app.clear.report_drained(generation, subsystem, now).ok();
-        }
-        let Ok(authorization) = self.app.clear.authorize_wipe(generation) else { return Some(CLEAR_FAILED) };
-        if let Some(engine) = &self.server.engine {
-            // The turns ended with their engines and hold nothing any more.
-            engine.running_turns().iter().for_each(|session| engine.work_settled(session));
-        }
-        if let Some(answers) = &clear.answers {
-            answers.data_root_emptied();
-        }
-        let clear = PressedClear { until: Instant::now() + CLEAR_WITHIN, ..clear };
-        self.wipe_for(clear, Arc::new(Mutex::new(Some(authorization))), Duration::ZERO)
-    }
-
-    /// Forgets the credentials and, for a data clear, empties the data root and reads every domain again,
-    /// off the frame.
-    fn wipe_for(&mut self, mut clear: PressedClear, held: HeldWipe, pause: Duration) -> Option<HostError> {
-        let mut alone = true;
-        if clear.level == ClearLevel::Data {
-            // The terminals have ended: one that runs after this was opened since.
-            self.release_terminals();
-            alone = !self.is_writing();
-        }
-        let account = self.account.host.as_ref().map(|account| Arc::clone(&account.service));
-        let (root, window) = (self.cleared_root(), clear.window);
-        let (wiping, ending) = (Arc::clone(&held), Arc::clone(&held));
-        let answers = clear.answers.clone();
-        let step = move || -> HostApply {
-            std::thread::sleep(pause);
-            let quiet = clear.quiesce();
-            if clear.credentials.is_none() {
-                let gone = |account: Arc<AccountService>| account.forget_all_credentials().persisted.is_ok();
-                clear.credentials = Some(account.is_some_and(gone));
-            }
-            let emptied = match wiping.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
-                Some(authorization) if authorization.level() == ClearLevel::Data => {
-                    // The ledger is a database this host holds open; nothing of it may be written back.
-                    root.reopen_ledger(root.packages.unopened());
-                    Some(root.empty(authorization))
-                }
-                _ => None,
-            };
-            Box::new(move |core, _, _| core.clear_wiped(clear, wiping, quiet, emptied))
-        };
-        let ended = move |core: &mut HostCore, _: &ReceiptTag| {
-            core.clear_without_worker(&ending);
-            drop(answers);
-        };
-        let queued = self.submit_lane_work_or(Some(window), LaneName::Engine, ended, step);
-        self.app.wiped_at = alone.then_some(self.submitted);
-        queued.is_err().then(|| self.clear_without_worker(&held)).flatten()
-    }
-
-    /// The step that wipes ended. Whatever a window started beside it lands first and is wiped too: only
-    /// contents that were read with nothing else running are the first-run state the windows show.
-    fn clear_wiped(
-        &mut self,
-        clear: PressedClear,
-        held: HeldWipe,
-        quiet: bool,
-        emptied: Option<Emptied>,
-    ) -> Option<HostError> {
-        let Some(Emptied { removed, domains }) = emptied else {
-            return self.settle_clear(&held, clear.credentials == Some(true), None);
-        };
-        let alone = !self.is_writing()
-            && self.workspace.running_terminals.is_empty()
-            && self.app.wiped_at == Some(self.submitted);
-        if quiet && !alone && Instant::now() < clear.until {
-            return self.wipe_for(clear, held, CLEAR_RECHECK);
-        }
-        self.settle_clear(&held, removed && quiet && alone, Some(domains))
-    }
-
-    /// Ends the clear whose authorization is `held`. Returns why, when it did not do all of it.
-    fn settle_clear(&mut self, held: &HeldWipe, done: bool, domains: Option<ClearedDomainBundle>) -> Option<HostError> {
-        let authorization = held.lock().unwrap_or_else(PoisonError::into_inner).take()?;
-        let ended = self.publish_cleared(authorization, done, domains);
-        (!matches!(ended, Ok(ClearPhase::Completed { .. }))).then_some(CLEAR_FAILED)
-    }
-
-    /// The worker of the clear whose authorization is `held` ended before the step that wipes did, and
-    /// the lane takes no other: what is left of the data root is emptied here, and the clear says that
-    /// it did not finish.
-    fn clear_without_worker(&mut self, held: &HeldWipe) -> Option<HostError> {
-        let authorization = held.lock().unwrap_or_else(PoisonError::into_inner).take()?;
-        self.clear_here(authorization, false, false).ok();
-        Some(CLEAR_FAILED)
-    }
-
-    /// Does on this thread what `authorization` allows. `credentials_gone` is whether the credentials
-    /// went, `quiet` whether nothing could write any more; only then are terminals waited for. Off the
-    /// frame only, or without a worker to do it.
-    fn clear_here(
-        &mut self,
-        authorization: WipeAuthorization,
-        credentials_gone: bool,
-        quiet: bool,
-    ) -> Result<ClearPhase, HostError> {
-        if authorization.level() == ClearLevel::Credentials {
-            return self.publish_cleared(authorization, credentials_gone, None);
-        }
-        let until = Instant::now() + if quiet { TERMINALS_WITHIN } else { Duration::ZERO };
-        let terminals_ended = self.workspace.pty.as_ref().is_none_or(|pty| pty.shutdown(until) == 0);
-        self.reopen_extensions(self.extensions.source.unopened());
-        let Emptied { removed, domains } = self.cleared_root().empty(&authorization);
-        self.publish_cleared(authorization, removed && terminals_ended && quiet, Some(domains))
-    }
-
-    /// Ends the clear of `authorization`: shows every window what is left and tells every subscriber of
-    /// the account. `done` is whether all of it went and nothing could write any more. Reads and writes
-    /// no file.
-    fn publish_cleared(
-        &mut self,
-        authorization: WipeAuthorization,
-        done: bool,
-        domains: Option<ClearedDomainBundle>,
-    ) -> Result<ClearPhase, HostError> {
-        if let Some(account) = self.account.host.as_mut() {
-            account.pending_nonce = None;
-        }
-        if let Some(domains) = domains {
-            self.show_cleared(domains);
-        }
-        self.generation += 1;
-        let phase = self.app.clear.finish(authorization, done)?.clone();
-        self.publish_account();
-        self.answer_after_clear();
-        Ok(phase)
-    }
-
-    /// Lets engines ask again once no clear of [`DesktopHost::begin_clear`] runs any more.
-    fn answer_after_clear(&mut self) {
-        if !self.is_clearing() {
-            self.app.answers_shut = None;
-        }
-    }
-
-    /// Gives back the terminals of every window, each ending what runs in it.
-    fn release_terminals(&mut self) {
-        for window in self.windows.ids() {
-            for held in self.windows.leases_of(window) {
-                let release = WorkspaceCommand::ReleaseLease {
-                    workspace: held.workspace,
-                    lease: held.lease.lease_id,
-                    generation: held.lease.generation,
-                };
-                // A session that could not be released is still the supervisor's, which ends it.
-                self.workspace.service.handle(release).ok();
-                self.windows.lease_released(&held.lease);
-            }
-        }
-        self.workspace.running_terminals.clear();
-    }
-
-    fn cleared_root(&self) -> ClearedRoot {
-        ClearedRoot {
-            wiper: self.app.wiper.clone(),
-            settings: Arc::clone(&self.settings),
-            registration: Arc::clone(&self.registration),
-            custom: self.custom.store.clone(),
-            fence: self.fence(),
-            journal: self.approvals.journal.clone(),
-            egress: self.account.egress.clone(),
-            extensions: Arc::clone(&self.extensions.host),
-            packages: self.extensions.source.clone(),
-            runtime_snapshot: self.extensions.runtime_snapshot.clone(),
-            automations: Arc::clone(&self.automation.host),
-            cloud: Arc::clone(&self.cloud),
-            clock: Arc::clone(&self.clock),
-            diagnostics: Arc::clone(&self.diagnostics),
-        }
-    }
-
-    /// Takes the domains of the emptied data root into use: settings, models, account (by the caller's
-    /// publish), cloud, session, permissions, extensions, workspace, preview and automation. Nothing held
-    /// from before the clear is written back.
-    fn show_cleared(&mut self, domains: ClearedDomainBundle) {
-        let ClearedDomainBundle { engine, custom, approvals, extensions, automation } = domains;
-        self.release_terminals();
-        // Models: a fresh domain over the same registrations; the custom endpoint file is gone.
-        let epoch = self.account.published_epoch;
-        let mut models = ModelsService::new(Box::new(SharedRegistration(Arc::clone(&self.registration))), epoch);
-        // Facts of an earlier epoch are refused; the publish after the clear brings the current ones.
-        models.apply(ModelsCommand::AccountFactsArrived(self.start_account.clone())).ok();
-        models.apply(ModelsCommand::CatalogChanged(self.catalog.clone())).ok();
-        self.models = models;
-        self.published_preference = None;
-        let settings = self.settings.shared_snapshot();
-        self.sync_preference(&settings);
-        self.custom.pending = None;
-        self.custom.error = None;
-        // Missing engine facts are reported by the snapshot itself.
-        self.models_restored(engine, custom);
-        // Session: drafts, timelines, submissions and scroll positions all go.
-        self.session = SessionService::new();
-        if let Some(bindings) = self.trusted.clone() {
-            self.session.apply(codepuppy_session::Command::SetTrustedToolBindings { bindings }).ok();
-        }
-        // Permissions: no pending request or receipt survives.
-        self.approvals.view = ApprovalsView::of(&approvals);
-        self.approvals.desk = Arc::new(Mutex::new(approvals));
-        self.approvals.fence_due = None;
-        self.show_extensions(extensions);
-        self.automation.view = automation;
-        self.automation.reports.clear();
-        // Workspace and preview: facts, local listings and open previews go.
-        self.workspace.facts.clear();
-        // Reads and views asked for before the clear are dropped; the closes below are kept so the
-        // native views go.
-        self.previews.effects.clear();
-        let windows: Vec<WindowId> = self.windows.ids();
-        for window in &windows {
-            // A window with nothing open has nothing to close.
-            self.preview(codepuppy_preview::Command::Close { window: *window }).ok();
-        }
-        for state in self.windows.values_mut() {
-            state.reset_after_data_clear();
-        }
-        self.observe_memory(None);
-        self.settings_writer.capability.reset();
-        if self.windows.values().any(|state| state.section == SettingsSectionTab::Permissions) {
-            self.observe_capability();
-        }
-        self.generation += 1;
-    }
-}
-
-/// Every domain of an emptied data root as it was read right after, for the host to take into use
-/// without reading anything itself. What windows and lanes share (the settings, the cloud runs, the
-/// ledgers) was read again in place.
-struct ClearedDomainBundle {
-    engine: Result<EngineModelsSnapshot, CatalogError>,
-    custom: StoredCustomProviders,
-    approvals: ApprovalDesk,
-    extensions: ExtensionsView,
-    automation: AutomationView,
-}
-
-/// What became of the data root a clear emptied.
-struct Emptied {
-    /// Whether nothing is left in it.
-    removed: bool,
-    domains: ClearedDomainBundle,
-}
-
-/// The data root as a clear empties it and reads it again, on any thread but the one that draws.
-struct ClearedRoot {
-    wiper: DataRootWiper,
-    settings: Arc<DesktopSettings>,
-    registration: Arc<dyn RegistrationSource>,
-    custom: codepuppy_storage::CustomProvidersFileStore,
-    /// The identity the new approval desk starts under.
-    fence: EpochFence,
-    journal: ApprovalDecisionJournalStore,
-    egress: Option<Arc<EngineEgress>>,
-    extensions: Arc<Mutex<ExtensionsHost>>,
-    packages: PackagesLedgerSource,
-    runtime_snapshot: ExtensionRuntimeSnapshotStore,
-    automations: Arc<Mutex<AutomationHost>>,
-    cloud: Arc<CloudHost>,
-    clock: Arc<dyn ClockPort>,
-    diagnostics: Arc<RuntimeDiagnostics>,
-}
-
-impl ClearedRoot {
-    /// Opens the extensions host over `ledger` in place of the one in use, whose ledger closes.
-    fn reopen_ledger(&self, ledger: PackagesLedger) -> ExtensionsView {
-        self.diagnostics.frame().note_blocking();
-        let (snapshot, generation) = (self.runtime_snapshot.clone(), self.fence.engine_generation);
-        let mut opened = ExtensionsHost::open(ledger, snapshot, generation, self.clock.as_ref());
-        let mut host = self.extensions.lock().unwrap_or_else(PoisonError::into_inner);
-        opened.take_over(&mut host);
-        *host = opened;
-        host.view()
-    }
-
-    /// Removes everything `authorization` allows and reads every domain from what is there then. The
-    /// extensions ledger was closed before.
-    fn empty(&self, authorization: &WipeAuthorization) -> Emptied {
-        self.diagnostics.frame().note_blocking();
-        if let Some(egress) = &self.egress {
-            egress.reset();
-        }
-        let removed = self.wiper.wipe(authorization).is_ok();
-        // A missing document reads as the defaults; a read failure leaves it unread and says so.
-        self.settings.reload().ok();
-        let mut approvals = ApprovalDesk::new(self.fence.clone(), Some(self.journal.clone()));
-        if let Some(desk) = self.egress.as_ref().and_then(|egress| egress.desk()) {
-            approvals.serve_egress(desk);
-        }
-        let automation = {
-            let mut host = self.automations.lock().unwrap_or_else(PoisonError::into_inner);
-            host.reload();
-            host.view()
-        };
-        self.cloud.reset();
-        let domains = ClearedDomainBundle {
-            engine: self.registration.snapshot(),
-            custom: self.custom.read_document(),
-            approvals,
-            extensions: self.reopen_ledger(self.packages.open()),
-            automation,
-        };
-        Emptied { removed, domains }
     }
 }
 
 impl DesktopHost {
+    /// Absorbs settings writes that have finished, without waiting. Returns whether any did.
+    pub fn poll_settings(&self) -> bool {
+        let mut core = self.core.borrow_mut();
+        let ready = core.settings.writer.drain();
+        core.absorb(ready)
+    }
+
+    /// Waits for every queued settings write and absorbs the results. Never called from a frame:
+    /// tests, the headless smoke run and shutdown use it.
+    pub fn flush_settings(&self) {
+        let mut core = self.core.borrow_mut();
+        let ready = core.settings.writer.finish();
+        core.absorb(ready);
+    }
+
+    /// Settings writes queued and not yet absorbed.
+    pub fn pending_settings_writes(&self) -> usize {
+        self.core.borrow().settings.writer.pending()
+    }
+
+    /// Waits for every queued memory job and absorbs the results. Never called from a frame.
+    pub fn flush_memory(&self) {
+        let mut core = self.core.borrow_mut();
+        let ready = core.settings.memory.finish();
+        core.absorb_memory(ready);
+    }
+
+    /// Memory jobs queued and not yet absorbed.
+    pub fn pending_memory_jobs(&self) -> usize {
+        self.core.borrow().settings.memory.pending()
+    }
+
     /// Connects what the settings page edits that running engines read from this data root's files: the
     /// capability document (`config.jsonc`) through `service`, the one
     /// [`crate::Composition::capability_service`] builds, and the memory. Until then the page offers no
@@ -585,35 +590,36 @@ impl DesktopHost {
     pub fn connect_capability_editor(&self, service: DesktopCapabilities) {
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
-        core.settings_writer.capability.connect(service);
+        core.settings.writer.capability.connect(service);
         let context = Arc::new(MemoryContext::new(
-            core.app.wiper.root(),
-            Arc::clone(&core.settings),
-            core.app.memory.service(),
-            Arc::clone(&core.workspace.service),
+            core.data_clear.root(),
+            Arc::clone(&core.settings.store),
+            core.settings.memory.service(),
+            Arc::clone(core.workspace.service()),
         ));
-        core.settings_writer.connect_memory(Arc::clone(&context));
-        core.app.memory.connect(context);
+        core.settings.writer.connect_memory(Arc::clone(&context));
+        core.settings.memory.connect(context);
     }
 
     /// Re-reads the settings document (after a background requester committed) and republishes.
     pub fn reload_settings(&self) -> Result<SettingsSnapshot, SettingsError> {
         let mut core = self.core.borrow_mut();
-        let snapshot = core.settings.reload()?;
+        let snapshot = core.settings.store.reload()?;
         core.sync_preference(&snapshot);
-        core.generation += 1;
+        core.kernel.redraw();
         Ok(snapshot)
     }
 
     /// The window's unsaved memory text, typed by the user.
     pub fn set_memory_draft(&self, window: WindowId, text: &str) -> Result<(), HostError> {
         let mut core = self.core.borrow_mut();
-        let state = core.windows.get_mut(&window).ok_or(HostError::UnknownWindow)?;
-        if state.memory.base.is_none() {
+        let mut own = core.own::<SettingsScope>();
+        let part = own.window(window).ok_or(HostError::UnknownWindow)?;
+        if part.memory.base.is_none() {
             return Err(HostError::MemoryUnavailable);
         }
-        state.memory.draft = Some(text.to_owned());
-        core.generation += 1;
+        part.memory.draft = Some(text.to_owned());
+        core.windows.redraw(window);
         Ok(())
     }
 
@@ -629,159 +635,78 @@ impl DesktopHost {
         window: WindowId,
         request: impl FnOnce(RevisionToken) -> MemoryRequest,
     ) -> Result<(), HostError> {
-        let mut guard = self.core.borrow_mut();
-        let core = &mut *guard;
-        let state = core.windows.get_mut(&window).ok_or(HostError::UnknownWindow)?;
+        let mut core = self.core.borrow_mut();
+        let mut own = core.own::<SettingsScope>();
+        let part = own.window(window).ok_or(HostError::UnknownWindow)?;
         let revision =
-            state.memory.base.as_ref().map(|base| base.revision.clone()).ok_or(HostError::MemoryUnavailable)?;
+            part.memory.base.as_ref().map(|base| base.revision.clone()).ok_or(HostError::MemoryUnavailable)?;
         let request = request(revision);
         if let MemoryRequest::Edit { text, .. } = &request {
             // The window keeps showing what it saves until the write lands.
-            state.memory.draft = Some(text.clone());
+            part.memory.draft = Some(text.clone());
         }
-        state.memory.writing += 1;
-        state.memory.refused.clear();
+        part.memory.writing += 1;
+        part.memory.refused.clear();
         core.submit_memory(MemoryPurpose::Write(window), request);
-        core.generation += 1;
+        core.kernel.redraw();
         Ok(())
-    }
-
-    /// The last memory write of `window` refused for a reason other than a conflict.
-    pub fn memory_refusal(&self, window: WindowId) -> Option<codepuppy_workspace::MemoryError> {
-        self.core.borrow().windows.get(&window).and_then(|state| state.memory.refused.error().cloned())
     }
 
     /// The app-shell state as stored.
     pub fn app_state(&self) -> Result<AppStateDocument, codepuppy_contracts::storage::StorageFailure> {
-        self.core.borrow().app.app_state.read()
+        self.core.borrow().settings.app_state.read()
     }
 
     /// Applies an app-shell state change against what is stored now.
     pub fn apply_app_state(&self, command: AppStateCommand) -> Result<(), HostError> {
         let core = self.core.borrow();
-        let store = &core.app.app_state;
+        let store = &core.settings.app_state;
         let document = store.read().map_err(|failure| HostError::AppState(AppStateWriteError::Read(failure)))?;
         store.apply(app_state_revision(&document), command)?;
         Ok(())
     }
 
-    /// Where the data clear is.
-    pub fn clear_phase(&self) -> ClearPhase {
-        self.core.borrow().app.clear.phase().clone()
-    }
-
-    /// Starts a clear of `level`. The host's own background writers (settings and memory) are
-    /// drained here; the engine and the package store report for themselves before `deadline_ms`. What
-    /// an engine asked before a data clear is answered first: an answer that is not given before
-    /// `deadline_ms` may still write, so the clear ends there with nothing removed.
-    pub fn begin_clear(&self, level: ClearLevel, deadline_ms: u64) -> Result<ClearGeneration, HostError> {
-        let until = Instant::now() + Duration::from_millis(deadline_ms);
-        let mut guard = self.core.borrow_mut();
-        let core = &mut *guard;
-        let generation = core.app.clear.begin(level, core.clock.monotonic(), deadline_ms)?;
-        if level == ClearLevel::Data {
-            let shut = core.answering.shut();
-            if !shut.drained(until) {
-                core.app.clear.report_failed(generation, ClearSubsystem::EngineSidecars)?;
-                core.generation += 1;
-                return Err(CLEAR_FAILED);
-            }
-            core.app.answers_shut = Some(shut);
-        }
-        // Every queued settings, memory, policy, approval, automation, extensions and endpoint
-        // write lands before the writers count as drained, and every accepted prompt has been
-        // handed to the engine, which reports for itself.
-        let ready = core.settings_writer.finish();
-        core.absorb(ready);
-        let ready = core.app.memory.finish();
-        core.absorb_memory(ready);
-        core.finish_all();
-        let now = core.clock.monotonic();
-        let reported = core.app.clear.report_drained(generation, ClearSubsystem::BackgroundWriters, now).map(|_| ());
-        core.answer_after_clear();
-        core.generation += 1;
-        reported?;
-        Ok(generation)
-    }
-
-    /// A subsystem's quiesce report for `generation`.
-    pub fn report_clear(
-        &self,
-        generation: ClearGeneration,
-        subsystem: ClearSubsystem,
-        drained: bool,
-    ) -> Result<ClearPhase, HostError> {
-        let mut guard = self.core.borrow_mut();
-        let core = &mut *guard;
-        let now = core.clock.monotonic();
-        let reported = if drained {
-            core.app.clear.report_drained(generation, subsystem, now)
-        } else {
-            core.app.clear.report_failed(generation, subsystem)
-        };
-        let reported = reported.cloned();
-        core.answer_after_clear();
-        core.generation += 1;
-        Ok(reported?)
-    }
-
-    /// Wipes once every writer drained: the clear refuses before that. A credentials clear drops
-    /// every credential in memory and on disk and starts a new account epoch. A data clear also
-    /// removes everything inside the data root, and nothing outside it, then shows every window
-    /// the first-run state: default settings, no memory, no typed drafts.
-    pub fn complete_clear(&self, generation: ClearGeneration) -> Result<ClearPhase, HostError> {
-        let mut guard = self.core.borrow_mut();
-        let core = &mut *guard;
-        let now = core.clock.monotonic();
-        core.app.clear.check_deadline(now);
-        let authorized = core.app.clear.authorize_wipe(generation);
-        core.answer_after_clear();
-        let authorization = authorized?;
-        let credentials_gone = match &core.account.host {
-            Some(account) => account.service.forget_all_credentials().persisted.is_ok(),
-            None => false,
-        };
-        if authorization.level() == ClearLevel::Data {
-            // Nothing the windows queued since the clear began may land after the wipe.
-            let ready = core.settings_writer.finish();
-            core.absorb(ready);
-            let ready = core.app.memory.finish();
-            core.absorb_memory(ready);
-            core.finish_all();
-            if let Some(shut) = &core.app.answers_shut {
-                shut.data_root_emptied();
-            }
-        }
-        core.clear_here(authorization, credentials_gone, true)
-    }
-
     /// A press on the settings page.
     pub fn settings_intent(&self, window: WindowId, intent: UiIntent) -> Result<(), HostError> {
-        let action = {
+        let (action, listed) = {
             let core = self.core.borrow();
             let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
             let settings = core.settings.shared_snapshot();
-            feature_settings::intent_action(&core.settings_props(state, &settings), intent)
+            let mut props = core.settings_props(state, &settings, &core.window_models(window, &settings));
+            let drawn = state.pressed(|drawn| drawn.page.as_ref()?.settings());
+            let drawn = drawn.filter(|drawn| drawn.props.section == props.section);
+            let waiting = props.memory.candidates.clone();
+            if let Some(drawn) = drawn {
+                // The press was made on the lists as they were drawn.
+                props.saved_rules.clone_from(&drawn.props.saved_rules);
+                props.memory.candidates.clone_from(&drawn.props.memory.candidates);
+                props.new_chat_options.clone_from(&drawn.props.new_chat_options);
+            }
+            let action = feature_settings::intent_action(&props, intent);
+            let action = action.filter(|action| match action {
+                // One that was kept or dropped since does not wait any more.
+                SettingsAction::ConfirmMemoryCandidate(id) | SettingsAction::DismissMemoryCandidate(id) => {
+                    waiting.iter().any(|candidate| candidate.id == *id)
+                }
+                _ => true,
+            });
+            (action, drawn.and_then(|drawn| drawn.rules.clone()))
         };
         match action {
+            Some(SettingsAction::RevokeRule(rule)) => self.core.borrow_mut().revoke_rule(window, rule, listed),
             Some(action) => self.settings_action(window, action),
             None => Ok(()),
         }
     }
 
-    /// Runs `act` for an open window.
-    fn with_window(
-        &self,
-        window: WindowId,
-        act: impl FnOnce(&mut HostCore) -> Result<(), HostError>,
-    ) -> Result<(), HostError> {
-        let mut core = self.core.borrow_mut();
-        if core.windows.contains_key(&window) { act(&mut core) } else { Err(HostError::UnknownWindow) }
+    fn is_open(&self, window: WindowId) -> Result<(), HostError> {
+        let is_open = self.core.borrow().windows.contains_key(&window);
+        is_open.then_some(()).ok_or(HostError::UnknownWindow)
     }
 
-    /// Forwards a settings page action: the theme and the section stay in the window, the memory
+    /// Forwards a settings page action: the section stays in the window, the memory
     /// text and the memory candidates go to the memory worker, the capability document to its own
-    /// editor, a clear to the clear coordinator, everything else to the settings writer.
+    /// editor, a clear to its own use case, everything else to the settings writer.
     pub fn settings_action(&self, window: WindowId, action: SettingsAction) -> Result<(), HostError> {
         let action = match action {
             SettingsAction::SaveMemory(text) => {
@@ -796,22 +721,25 @@ impl DesktopHost {
                 return self.write_memory(window, |expected| MemoryRequest::Dismiss { expected, id });
             }
             SettingsAction::SaveCapability(text) => {
-                return self.with_window(window, |core| core.save_capability(window, text));
+                self.is_open(window)?;
+                return self.core.borrow_mut().save_capability(window, text);
             }
             SettingsAction::RevokeRule(rule) => {
-                return self.with_window(window, |core| core.revoke_rule(window, rule));
+                self.is_open(window)?;
+                return self.core.borrow_mut().revoke_rule(window, rule, None);
             }
             SettingsAction::OpenAccount => {
-                return self.with_window(window, |core| {
-                    core.open_account(window);
-                    Ok(())
-                });
+                self.is_open(window)?;
+                self.core.borrow_mut().open_account(window);
+                return Ok(());
             }
             SettingsAction::ClearCredentials => {
-                return self.with_window(window, |core| core.press_clear(window, ClearLevel::Credentials));
+                self.is_open(window)?;
+                return self.core.borrow_mut().press_clear(window, ClearLevel::Credentials);
             }
             SettingsAction::ClearData => {
-                return self.with_window(window, |core| core.press_clear(window, ClearLevel::Data));
+                self.is_open(window)?;
+                return self.core.borrow_mut().press_clear(window, ClearLevel::Data);
             }
             other => other,
         };
@@ -819,16 +747,12 @@ impl DesktopHost {
         let core = &mut *guard;
         core.mark(StartupMilestone::InputReady);
         let current = core.settings.shared_snapshot();
-        let state = core.windows.get_mut(&window).ok_or(HostError::UnknownWindow)?;
+        let shown = core.windows.get(&window).ok_or(HostError::UnknownWindow)?.presented.as_ref();
+        // The window edits what it showed; one that showed none yet edits the current value.
+        let base = shown.and_then(|presented| presented.settings.clone()).or_else(|| current.ui.clone());
         match action {
-            // The theme is the window's own choice; nothing is written.
-            SettingsAction::SetTheme(choice) => {
-                state.summary.theme = choice;
-                core.generation += 1;
-                return Ok(());
-            }
             SettingsAction::SelectSection(section) => {
-                state.section = section;
+                core.go_to_section(window, section);
                 match section {
                     SettingsSectionTab::Memory => core.observe_memory(Some(window)),
                     SettingsSectionTab::Permissions => {
@@ -837,31 +761,33 @@ impl DesktopHost {
                     }
                     _ => {}
                 }
-                core.generation += 1;
+                core.windows.redraw(window);
                 return Ok(());
             }
             SettingsAction::ReloadMemory => {
                 core.submit_memory(MemoryPurpose::Reload(window), MemoryRequest::Read);
-                core.generation += 1;
+                core.kernel.redraw();
                 return Ok(());
             }
             // The size field shows the size at once and until it lands, so the next step goes on
             // from it.
             SettingsAction::SetFontSize(size) => {
-                state.text_drafts.insert(SettingsTextField::FontSize, size.to_string());
-                core.generation += 1;
+                core.type_setting(window, SettingsTextField::FontSize, size.to_string());
             }
             _ => {}
         }
-        // The window edits what it showed; before its first frame that is the current value.
-        let base = match &state.presented {
-            Some(presented) => presented.settings.clone(),
-            None => current.ui.clone(),
-        };
         // The commit runs on the writer; the window shows its result once the host absorbs it.
-        core.submitted += 1;
-        core.settings_writer.submit(WriteJob { window, base, action });
-        let ready = core.settings_writer.drain();
+        core.kernel.count_work();
+        let scheme = match action {
+            SettingsAction::SetTheme(scheme) => Some(scheme),
+            _ => None,
+        };
+        let mut own = core.own::<SettingsScope>();
+        let edit = own.writer.submit(WriteJob { window, base, action });
+        if let (Some(scheme), Some(part)) = (scheme, own.window(window)) {
+            part.scheme_edit = Some((edit, scheme));
+        }
+        let ready = core.settings.writer.drain();
         core.absorb(ready);
         Ok(())
     }
@@ -872,11 +798,16 @@ impl DesktopHost {
 mod tests {
     use std::path::Path;
     use std::sync::mpsc::{Receiver, Sender, channel};
+    use std::time::{Duration, Instant};
 
-    use codepuppy_automation::{EngineRefusal, StageRequest, StagedProbe};
-    use codepuppy_contracts::entities::{AccountEpoch, ApprovalRequestId, MessageId, ServerOwner, StagedPromptRef};
+    use codepuppy_automation::{
+        AutomationTask, CatchUpPolicy, EngineRefusal, OverlapPolicy, ScheduleSpec, StageRequest, StagedProbe,
+    };
+    use codepuppy_contracts::entities::{
+        AccountEpoch, ApprovalRequestId, AutomationId, EnginePurpose, MessageId, ServerOwner, StagedPromptRef,
+    };
     use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
-    use codepuppy_contracts::primitives::{AmbiguousCause, EpochFence, MutationFailure, Sha256Digest};
+    use codepuppy_contracts::primitives::{AmbiguousCause, EpochFence, MutationFailure, Sha256Digest, UtcTimestamp};
     use codepuppy_contracts::session::{PromptAdmission, PromptSubmissionSnapshot};
     use codepuppy_contracts::settings::SettingsWriteError;
     use codepuppy_contracts::storage::RawReadOutcome;
@@ -895,14 +826,14 @@ mod tests {
         EngineStart,
     };
     use crate::runtime::resource_registry::DataRootKey;
-    use crate::runtime::{StartFailure, StopReport};
+    use crate::runtime::{ResourceKind, StartFailure, StopReport};
 
-    /// Terminals that run nothing. `left` is what a shutdown leaves; one that finds `until_told` waits
-    /// for the test, and ends its worker when the test went away instead.
+    /// Terminals that run nothing. `left` is what a shutdown leaves; each one waits for the next of
+    /// `until_told`, and ends its worker when the test went away instead.
     #[derive(Default)]
     struct Terminals {
         left: usize,
-        until_told: Mutex<Option<Receiver<()>>>,
+        until_told: Mutex<VecDeque<Receiver<()>>>,
         shutdowns: Mutex<Vec<std::thread::ThreadId>>,
         released: Mutex<Vec<PtySessionHandle>>,
     }
@@ -931,7 +862,8 @@ mod tests {
 
         fn shutdown(&self, _: Instant) -> usize {
             self.shutdowns.lock().unwrap().push(std::thread::current().id());
-            if let Some(told) = self.until_told.lock().unwrap().take() {
+            let told = self.until_told.lock().unwrap().pop_front();
+            if let Some(told) = told {
                 told.recv().expect("the test tells the terminals to end");
             }
             self.left
@@ -1144,7 +1076,7 @@ mod tests {
     fn a_pressed_data_clear_ends_engines_and_terminals_and_empties_the_data_root_without_holding_the_caller() {
         let root = Root::new("data-clear");
         let (tell, told): (Sender<()>, _) = channel();
-        let terminals = Arc::new(Terminals { until_told: Mutex::new(Some(told)), ..Terminals::default() });
+        let terminals = Arc::new(Terminals { until_told: Mutex::new([told].into()), ..Terminals::default() });
         let engine = Idle::default();
         let (host, lazy) = clearing_host(&root, &terminals, &engine);
         let (window, other) =
@@ -1198,7 +1130,9 @@ mod tests {
             host.poll_background();
         }
         // The step that empties it is on its way; its end is only heard of once the host looks again.
-        std::thread::sleep(Duration::from_millis(50));
+        while host.runtime_diagnostics().lane_loads()["engine"].unread == 0 {
+            std::thread::yield_now();
+        }
         host.settings_action(other, SettingsAction::SetFontSize(19)).unwrap();
         host.flush_settings();
         assert_eq!(host.settings_snapshot().ui.map(|ui| ui.value.appearance.font_size), Some(19));
@@ -1233,16 +1167,95 @@ mod tests {
         // A terminal that stays, and one whose end is never heard of because the worker went first.
         for stays in [true, false] {
             let root = Root::new(if stays { "clear-stays" } else { "clear-aborted" });
-            let until_told = Mutex::new((!stays).then(|| channel().1));
+            let until_told = Mutex::new((!stays).then(|| channel().1).into_iter().collect());
             let terminals = Arc::new(Terminals { left: usize::from(stays), until_told, ..Terminals::default() });
             let (host, _) = clearing_host(&root, &terminals, &Idle::default());
             let window = host.open_window(Surface::Settings).window();
             host.settings_action(window, SettingsAction::ClearData).unwrap();
             host.flush_background();
             assert!(matches!(host.clear_phase(), ClearPhase::Aborted { .. }), "{:?}", host.clear_phase());
-            assert_eq!(host.job_error(window), Some(if stays { CLEAR_FAILED } else { HostError::Interrupted }));
+            let not_started = HostError::OperationRefused(codepuppy_ui::Message::SettingsClearNotStarted);
+            assert_eq!(host.job_error(window), Some(if stays { not_started } else { HostError::Interrupted }));
             assert_eq!(root.is_filled(), Some(true), "nothing goes while something may still write");
             assert!(!is_off(&host, window, "settings/clear-data"), "it can be tried again");
+            if !stays {
+                host.settings_action(window, SettingsAction::ClearData).unwrap();
+                host.flush_background();
+                assert!(matches!(host.clear_phase(), ClearPhase::Completed { .. }), "{:?}", host.clear_phase());
+                assert_eq!(root.is_filled(), Some(false), "without starting the application again");
+            }
+        }
+    }
+
+    /// The worker of a clear ends while it wipes, and the files go without it, unless something still runs that
+    /// may write beside that. What another lane had done for the user until then is heard of only after that, and
+    /// is not shown again.
+    #[test]
+    fn what_was_done_before_a_clear_lost_its_worker_does_not_come_back_with_its_receipt() {
+        for (lane, stays) in [(LaneName::Files, false), (LaneName::Automation, true)] {
+            loses_its_worker_beside(lane, stays);
+        }
+    }
+
+    fn loses_its_worker_beside(lane: LaneName, stays: bool) {
+        let root = Root::new("clear-late");
+        let ((mut tell, told), (hear, heard), (begin, begun)) = (channel(), channel::<()>(), channel());
+        let terminals = Arc::new(Terminals { until_told: Mutex::new([told].into()), ..Terminals::default() });
+        let (host, _) = clearing_host(&root, &terminals, &Idle::default());
+        let window = host.open_window(Surface::Settings).window();
+        let clock = host.core.borrow().kernel.clock.clone();
+        host.upsert_automation(hourly(clock.now_utc())).unwrap();
+        let tasks = || host.automation_snapshot().map(|automations| automations.tasks.len());
+        assert_eq!(tasks(), Some(1));
+        let until = |there: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !there() {
+                assert!(Instant::now() < deadline, "the clear stands at {:?}", host.clear_phase());
+                host.poll_background();
+            }
+        };
+        host.settings_action(window, SettingsAction::ClearData).unwrap();
+        // The clear may look at the terminals more than once before it wipes, and does as it begins to.
+        for looks in 1.. {
+            until(&|| terminals.shutdowns.lock().unwrap().len() == looks);
+            if matches!(host.clear_phase(), ClearPhase::Wiping { .. }) {
+                break;
+            }
+            let (next, told) = channel();
+            terminals.until_told.lock().unwrap().push_back(told);
+            tell.send(()).unwrap();
+            tell = next;
+        }
+        let late = Job::<SettingsScope>::on(lane, move || {
+            begin.send(()).ok();
+            heard.recv().ok();
+            super::super::receipts::nothing()
+        });
+        host.core.borrow_mut().submit(late.asked_in(window)).unwrap();
+        drop(tell);
+        // The gate opens as the worker goes, and nobody has heard of that yet: what begins now can still write.
+        begun.recv_timeout(Duration::from_secs(10)).unwrap();
+        until(&|| matches!(host.clear_phase(), ClearPhase::Aborted { .. }));
+        assert_eq!((host.job_error(window), root.is_filled()), (Some(HostError::Interrupted), Some(stays)));
+        let left = Some(usize::from(stays));
+        assert!(tasks() == left && host.pending_background_jobs() > 0);
+        drop(hear);
+        host.flush_background();
+        assert_eq!((tasks(), host.pending_background_jobs()), (left, 0), "it ended, and brought nothing back");
+    }
+
+    fn hourly(anchor: UtcTimestamp) -> AutomationTask {
+        AutomationTask {
+            id: AutomationId::new("daily").unwrap(),
+            name: String::from("daily"),
+            prompt: String::from("brief"),
+            enabled: true,
+            schedule: ScheduleSpec::Interval { every_minutes: 60 },
+            overlap: OverlapPolicy::Skip,
+            catch_up: CatchUpPolicy::SkipMissed,
+            anchor,
+            next_due: None,
+            queued: None,
         }
     }
 
@@ -1259,9 +1272,7 @@ mod tests {
 
     /// Types `text` over the capability document `window` shows.
     fn typed(host: &DesktopHost, window: WindowId, text: &str) {
-        let mut core = host.core.borrow_mut();
-        let state = core.windows.get_mut(&window).unwrap();
-        state.text_drafts.insert(SettingsTextField::Capability, text.to_owned());
+        host.core.borrow_mut().type_setting(window, SettingsTextField::Capability, text.to_owned());
     }
 
     fn capability_text(host: &DesktopHost, window: WindowId) -> Option<String> {
@@ -1271,11 +1282,18 @@ mod tests {
         }
     }
 
-    fn save(host: &DesktopHost, window: WindowId, text: &str) -> Option<SettingsWriteError> {
+    /// What the page says of the last edit that `window` did not get made.
+    fn refusal(host: &DesktopHost, window: WindowId) -> Option<codepuppy_ui::Message> {
+        let core = host.core.borrow();
+        let refused = core.windows.get(&window).unwrap().parts.settings().refused.error();
+        refused.map(crate::bindings::status::window_error)
+    }
+
+    fn save(host: &DesktopHost, window: WindowId, text: &str) -> Option<codepuppy_ui::Message> {
         typed(host, window, text);
         host.settings_action(window, SettingsAction::SaveCapability(text.to_owned())).unwrap();
         host.flush_background();
-        host.core.borrow().windows.get(&window).unwrap().settings_error.error().copied()
+        refusal(host, window)
     }
 
     #[test]
@@ -1290,7 +1308,7 @@ mod tests {
         assert_eq!(save(&host, window, FIRST), None);
         assert_eq!(root.config_text(), FIRST, "every byte as typed, the comment too");
         assert_eq!(capability_text(&host, window).as_deref(), Some(FIRST));
-        assert_eq!(save(&host, other, SECOND), Some(SettingsWriteError::RevisionConflict));
+        assert_eq!(save(&host, other, SECOND), Some(codepuppy_ui::Message::SettingsErrorRevisionConflict));
         assert_eq!((root.config_text().as_str(), capability_text(&host, other).as_deref()), (FIRST, Some(SECOND)));
         // It has been told: saving again is its decision over the document as it is now.
         assert_eq!(save(&host, other, SECOND), None);
@@ -1329,7 +1347,7 @@ mod tests {
         assert!(start().unwrap().contains("b/two"));
 
         // An edit that is no document never reaches the disk, so the engine loses nothing.
-        assert_eq!(save(&host, window, "{ broken"), Some(SettingsWriteError::InvalidInput));
+        assert_eq!(save(&host, window, "{ broken"), Some(codepuppy_ui::Message::SettingsCapabilityInvalid));
         assert!(start().unwrap().contains("b/two"));
     }
 
@@ -1359,11 +1377,12 @@ mod tests {
         let Ok(found) = codepuppy_platform::directory_identity(&folder) else { return BTreeMap::new() };
         let real = CanonicalDirectory::new(found.canonical.to_string_lossy()).unwrap();
         let files = codepuppy_platform::filesystem::list_tree(&real, &BTreeSet::new()).unwrap();
+        // What is gone since it was listed was the temporary file of a write.
         let text = |name: &str| match codepuppy_storage::read_raw(&folder.join(name)).unwrap() {
-            RawReadOutcome::Bytes(bytes) => String::from_utf8(bytes).unwrap(),
-            RawReadOutcome::Missing => panic!("{name} was just listed"),
+            RawReadOutcome::Bytes(bytes) => Some(String::from_utf8(bytes).unwrap()),
+            RawReadOutcome::Missing => None,
         };
-        files.into_iter().map(|file| (file.name.clone(), text(&file.name))).collect()
+        files.into_iter().filter_map(|file| Some((file.name.clone(), text(&file.name)?))).collect()
     }
 
     #[test]
@@ -1433,7 +1452,7 @@ mod tests {
             directory: directory.to_owned(),
             window,
         };
-        let open = host.core.borrow().workspace.service.handle(attach).unwrap().snapshot.open;
+        let open = host.core.borrow().workspace.service().handle(attach).unwrap().snapshot.open;
         let open = open.iter().find(|open| open.directory.as_str() == directory).unwrap();
         root.0.memory.commit_memory(&MemoryScope::Project(open.project.clone()), None, text.as_bytes()).unwrap();
         // Written outside the desktop, so it is told.
@@ -1449,7 +1468,7 @@ mod tests {
         open_with_memory(&host, &root, WindowId::new(900), "/work/closed", "- [x] of a chat still running\n");
         host.flush_background();
         let close = WorkspaceCommand::CloseWindow { window: WindowId::new(900) };
-        host.core.borrow().workspace.service.handle(close).unwrap();
+        host.core.borrow().workspace.service().handle(close).unwrap();
         host.flush_background();
 
         let item = |text: &str| Some(format!("<!-- codepuppy-memory item -->\n{text}\n"));
@@ -1480,7 +1499,7 @@ mod tests {
         let item = |text: &str| Some(format!("<!-- codepuppy-memory item -->\n{text}\n"));
         let nothing = || Some(String::new());
         let follows = |expected: (Option<String>, Option<String>)| {
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + Duration::from_secs(30);
             while both() != expected {
                 assert!(Instant::now() < deadline, "{:?} did not become {expected:?}", both());
                 std::thread::sleep(Duration::from_millis(5));
@@ -1550,16 +1569,50 @@ mod tests {
         let choose = |action| {
             host.settings_action(window, action).unwrap();
             host.flush_background();
-            host.core.borrow().windows.get(&window).unwrap().settings_error.error().copied()
+            refusal(&host, window)
         };
-        assert_eq!(choose(SettingsAction::SetMemoryInject(false)), Some(SettingsWriteError::WriteFailed));
+        assert_eq!(choose(SettingsAction::SetMemoryInject(false)), Some(codepuppy_ui::Message::AppDataBlocked));
         assert_eq!(choose(SettingsAction::SetFontSize(19)), None, "another setting has nothing to do with it");
         choose(SettingsAction::SaveMemory(String::from("- of the user\n")));
-        assert_eq!(host.memory_refusal(window), Some(codepuppy_workspace::MemoryError::WriteFailed));
+        let said = node(&host, window, "settings/memory-status");
+        let blocked = codepuppy_ui::Message::AppDataBlocked.key();
+        assert!(matches!(said, Some(Node::Alert { message, .. }) if message == blocked), "{said:?}");
         // The same choice is not taken for one that was made already.
-        assert_eq!(choose(SettingsAction::SetMemoryInject(false)), Some(SettingsWriteError::WriteFailed));
+        assert_eq!(choose(SettingsAction::SetMemoryInject(false)), Some(codepuppy_ui::Message::AppDataBlocked));
         root.empty();
         assert_eq!(choose(SettingsAction::SetMemoryInject(false)), None);
+    }
+
+    #[test]
+    fn a_saved_scheme_ends_the_switch_it_was_picked_over_and_not_a_later_one() {
+        let root = Root::new("scheme");
+        let host = crate::desktop_host(&root.0, None).unwrap();
+        let window = host.open_window(Surface::Settings).window();
+        let mut core = host.core.borrow_mut();
+        let switched = |core: &HostCore| core.windows.get(&window).unwrap().summary.theme;
+        let picked = |core: &mut HostCore, edit, scheme| {
+            core.own::<SettingsScope>().window(window).unwrap().scheme_edit = Some((edit, scheme));
+        };
+        let saved = |core: &mut HostCore, seq| {
+            core.absorb(vec![WriteDone { window, seq, effect: WriteEffect::Committed { changed: true } }]);
+        };
+        core.windows.get_mut(&window).unwrap().switch_scheme(Some(ThemeChoice::Dark));
+        assert_eq!(switched(&core), Some(ThemeChoice::Light));
+        picked(&mut core, 7, ThemeChoice::Dark);
+        saved(&mut core, 6);
+        assert_eq!(switched(&core), Some(ThemeChoice::Light), "an earlier edit was not the pick");
+        saved(&mut core, 7);
+        assert_eq!(switched(&core), None);
+
+        // Switched again while the next pick was on its way to the disk: the last thing done holds.
+        core.switch_scheme(window).unwrap();
+        let first = switched(&core);
+        picked(&mut core, 8, ThemeChoice::Light);
+        core.switch_scheme(window).unwrap();
+        let last = switched(&core);
+        assert_ne!(last, first);
+        saved(&mut core, 8);
+        assert_eq!(switched(&core), last);
     }
 
     #[test]

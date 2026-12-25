@@ -16,7 +16,7 @@
 import { readFileSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { describe, expect, test } from "bun:test"
-import { CODEPUPPY_ENDPOINTS } from "../shared/codepuppy-config"
+import { CODEPUPPY_ENDPOINTS } from "../../../ext/host/shared/codepuppy-config"
 import { EGRESS_REGISTRY, loadEgressStatic, egressKey, isEgressAuthorized } from "./network-egress-registry"
 
 /** 勘破 §2.2 的清单,按今日代码坐标校正(见注册表抬头逐条说明)。独立锚,不 import 被测对象。 */

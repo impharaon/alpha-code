@@ -9,9 +9,9 @@ import type { AddressInfo } from "node:net"
 import { join } from "node:path"
 import type { LauncherEnvironment } from "../../../util/src/codepuppy-connector-launch"
 import { handlePackageManagerProcess, openPackageManagerGeneration } from "../../src/main/package-manager-execution"
-import { renderProcessFenceProfile, resolveEngineRoots } from "../../src/main/process-fence-profile"
-import { declaredAddonCommands } from "../../src/shared/extension-runtime-snapshot"
-import { readRuntimeSnapshot } from "../../src/shared/extension-runtime-snapshot-read"
+import { renderProcessFenceProfile, resolveEngineRoots } from "../../../ext/host/main/process-fence-profile"
+import { declaredAddonCommands } from "../../../ext/host/shared/extension-runtime-snapshot"
+import { readRuntimeSnapshot } from "../../../ext/host/shared/extension-runtime-snapshot-read"
 
 const input = JSON.parse(readFileSync(0, "utf8")) as {
   scratch: string; addon: string; shell: string; globalRoot: string; userData: string; engineStateHome: string; home: string; cwd: string; pathEnv: string

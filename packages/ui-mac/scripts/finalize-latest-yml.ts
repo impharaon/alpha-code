@@ -3,7 +3,7 @@
 import { $ } from "bun"
 import path from "path"
 
-import { parse, serialize, type LatestYml } from "./latest-yml"
+import { parse, serialize, type LatestYml } from "../../../scripts/native-package/latest-yml"
 
 const dir = process.env.LATEST_YML_DIR!
 if (!dir) throw new Error("LATEST_YML_DIR is required")

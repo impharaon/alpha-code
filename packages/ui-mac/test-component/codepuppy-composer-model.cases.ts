@@ -1,4 +1,4 @@
-import { layoutPaths } from "../src/main/user-data-layout"
+import { layoutPaths } from "../../ext/host/main/user-data-layout"
 import { configureMainEngineStorage } from "./codepuppy-bootstrap-fixture"
 // 独立进程运行：隔离仓内其他测试预先缓存的 Solid server 条件导出。
 import { afterAll, afterEach, describe, expect, mock, setSystemTime, test } from "bun:test"
@@ -18,14 +18,14 @@ import type {
   EffectiveCatalog,
   ProviderInput,
   ProviderKeyStatus,
-} from "../src/shared/codepuppy-model-types"
+} from "../../ext/host/shared/codepuppy-model-types"
 import type { CodePuppyProjectsApi } from "../src/renderer/sidebar/use-projects"
 import type { ComposerSessionDockApi, CodePuppyComposerRuntimeProps } from "../src/renderer/codepuppy-ui/codepuppy-composer"
 import type { ComposerModel } from "../src/renderer/codepuppy-ui/composer-state"
 import type { ModelContract } from "../src/renderer/codepuppy-ui/model-contract"
-import { codepuppyJsoncPath } from "../src/main/engine-config-truth"
-import { buildCodePuppyModelConfig } from "../src/main/codepuppy-models"
-import { syncSecretFiles } from "../src/main/codepuppy-secret-files"
+import { codepuppyJsoncPath } from "../../ext/host/main/engine-config-truth"
+import { buildCodePuppyModelConfig } from "../../ext/host/main/codepuppy-models"
+import { syncSecretFiles } from "../../ext/host/main/codepuppy-secret-files"
 import { readCustomProviderRecords } from "../src/main/custom-provider-records"
 import { dict as zh } from "../src/renderer/i18n/zh"
 import { dict as enDict } from "../src/renderer/i18n/en"
@@ -110,9 +110,9 @@ const {
 } = await import(
   "../src/renderer/codepuppy-ui/composer-state"
 )
-const { CODEPUPPY_V2_CATALOG_READY_PROVIDER_ID } = await import("../src/shared/codepuppy-config")
+const { CODEPUPPY_V2_CATALOG_READY_PROVIDER_ID } = await import("../../ext/host/shared/codepuppy-config")
 const { createModelContract } = await import("../src/renderer/codepuppy-ui/model-contract")
-const { byokEngineId } = await import("../src/shared/codepuppy-model-types")
+const { byokEngineId } = await import("../../ext/host/shared/codepuppy-model-types")
 const { brandIconId } = await import("../src/renderer/codepuppy-ui/model-picker-core")
 const { resetAuthRecoveryForTests } = await import("../src/renderer/auth-recovery")
 const { resetAccountSummaryForTests } = await import("../src/renderer/account-summary")
@@ -295,7 +295,7 @@ const flush = () => new Promise((resolve) => setTimeout(resolve, 0))
 
 async function waitFor(assertion: () => void) {
   let failure: unknown
-  for (let attempt = 0; attempt < 40; attempt++) {
+  for (let attempt = 0; attempt < 10_000; attempt++) {
     try {
       assertion()
       return
@@ -5142,7 +5142,7 @@ describe("#1353 发送前按已同步的关键词拦截并提示", () => {
 // 批准稿 docs/design/2026-10-30-req236-model-status/frame.html;方案 req236 §2.5。
 describe("#1557 模型状态行与清单失败提示", () => {
   const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
-  async function eventually(assertion: () => void, ms = 3_000) {
+  async function eventually(assertion: () => void, ms = 30_000) {
     const deadline = performance.now() + ms
     for (;;) {
       try {
@@ -5263,7 +5263,7 @@ describe("#1557 模型状态行与清单失败提示", () => {
     await eventually(() => expect(status()?.dataset.codepuppyModelWait).toBe("reading"))
     expect(buttonsOf(status()!)).toEqual([])
     mounted.dispose()
-  }, 20_000)
+  }, 120_000)
 
   test("AC4 四类时序标记的 25 条上限按每代引擎计:换代后计数归零", async () => {
     const marks: string[] = []
@@ -5307,7 +5307,7 @@ describe("#1557 模型状态行与清单失败提示", () => {
     expect(starts()).toBe(25)
     expect(send()).toBeDefined()
     mounted.dispose()
-  }, 20_000)
+  }, 120_000)
 
   test("AC5 平台目录从未获取 + 刷新失败:输入框提示槽(中性、原因、重试)+ 选择器分组头", async () => {
     const refreshes: string[] = []

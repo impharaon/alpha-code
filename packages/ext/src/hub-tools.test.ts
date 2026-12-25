@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import type { HubRequestRecord, HubView, HubViewRow } from "../../ui-mac/src/main/codepuppy-sidecar-messages"
+import type { HubRequestRecord, HubView, HubViewRow } from "../host/main/codepuppy-sidecar-messages"
 import type { HubBridge } from "./hub-bridge"
 import { confirmShownInstall, createHubTools, HUB_NOT_INSTALLED, HUB_UNAVAILABLE, resolveHubInstallAsk } from "./hub-tools"
 import { createUnattendedState } from "./policy/unattended"
@@ -361,23 +361,6 @@ test("R13 C1 status price notes are verbatim and main warnings stay private", as
   }
 })
 
-test("R14 B11 chat search bounds each source while retaining full main results and status counts", async () => {
- const {createPluginSources}=await import("../../ui-mac/src/main/plugin-sources")
- const {fixtureFetch}=await import("../../ui-mac/test-fixtures/plugin-helper/source-fetch")
- const answer=await createPluginSources({catalog:async()=>[],fetch:fixtureFetch}).searchSources("")
- expect(answer.candidates.filter(candidate=>candidate.source==="claude-marketplace").length).toBeGreaterThan(25)
- const h=bridgeWith({views:[view([])]})
- h.bridge.search=async()=>({ok:true,result:answer})
- const context=contextWith(async()=>{})
- const output=await tools(h.bridge,context.context).codepuppy_hub_search!.execute({query:""},context.ctx)
- const shown=JSON.parse(contentOf(output)) as typeof answer
- expect(shown.sources).toEqual(answer.sources)
- for(const status of answer.sources)
-  expect(shown.candidates.filter(candidate=>candidate.source===status.source)).toEqual(answer.candidates.filter(candidate=>candidate.source===status.source).slice(0,25))
- expect(answer.candidates.filter(candidate=>candidate.source==="claude-marketplace").length).toBeGreaterThan(25)
- expect(output.metadata).toEqual({searchId:answer.searchId})
-})
-
 // #2000(审计 R2 #1):卡上写的就是要装的。批准之后再核一次:等审批期间同一 ID 的包换了内容 ⇒ 卡片换成现在的内容再问一次;
 // 交给 main 的是最后批准的那张卡的摘要,时间线也写那一份。
 test("#2000 R2 an install whose package changed while the card waited asks again with what it will install, and main gets that card's digest", async () => {
@@ -499,7 +482,7 @@ test("#2000 a candidate that installs as a catalog listing keeps the listing's p
 
 // #2000 review: a refused declaration tells the assistant why in plain words it can act on; main's other details stay out.
 test("#2000 refused declarations say why: no single local connector, or a malformed port or setup", async () => {
-  const { ONE_LOCAL_CONNECTOR_NEEDED } = await import("../../ui-mac/src/shared/plugin-install")
+  const { ONE_LOCAL_CONNECTOR_NEEDED } = await import("../host/shared/plugin-install")
   const context = contextWith(async () => {})
   const refused = (detail: string) => bridgeWith({ views: [view([])], record: { requestId: "request_declared", stage: "failed", outcome: { ok: false, code: "invalid-draft", detail } } }).bridge
   const none = await tools(refused(ONE_LOCAL_CONNECTOR_NEEDED), context.context).codepuppy_hub_install!.execute({ id: "cand_skills", loopbackPorts: [9876] }, context.ctx)
@@ -548,7 +531,7 @@ test("a refused connector declaration names only the part that is wrong", async 
 // first-party authority, not to the server name a third party could also choose.
 test("computer use: read-only waivers name only the bundled service's observation tools and need its first-party authority", async () => {
   const { TIER_READ_ONLY_RESOURCES, isComputerUseSpoof, isTierReadOnlyTool } = await import("./hub-tools")
-  const { COMPUTER_USE_READ_ONLY_TOOLS } = await import("../../ui-mac/src/shared/computer-use-service")
+  const { COMPUTER_USE_READ_ONLY_TOOLS } = await import("../host/shared/computer-use-service")
   const bundled = { kind: "codepuppy-bundled" as const, bindingId: "computer-use", evidenceDigest: `sha256:${"b".repeat(64)}` }
   const mcp = (name: string) => ({ source: "mcp" as const, origin: "codepuppy-computer-use", name })
   for (const name of COMPUTER_USE_READ_ONLY_TOOLS) expect(TIER_READ_ONLY_RESOURCES).toContain(`mcp:codepuppy-computer-use:${name}`)

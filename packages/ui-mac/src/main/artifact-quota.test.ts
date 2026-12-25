@@ -25,7 +25,7 @@ import {
   type ArtifactQuotaFinalizeOptions,
   type ArtifactQuotaLimits,
 } from "./artifact-service"
-import { PROJECT_HIDDEN_DIR } from "../shared/project-hidden-dir"
+import { PROJECT_HIDDEN_DIR } from "../../../ext/host/shared/project-hidden-dir"
 
 const RUN = "job-quota"
 const OTHER_RUN = "job-other"
@@ -166,7 +166,7 @@ async function waitForBarrier(
 async function runConcurrentFinalizers(names: string[], quota: ArtifactQuotaLimits, scenario: "race" | "ordered") {
   const barrierDir = mkdtempSync(join(projectDir, "artifact-quota-barrier-"))
   const helper = join(import.meta.dir, "artifact-quota-child.ts")
-  const deadline = Date.now() + 10_000
+  const deadline = Date.now() + 30_000
   const children = names.map((name, index) =>
     Bun.spawn(
       [
@@ -237,7 +237,7 @@ async function runConcurrentFinalizers(names: string[], quota: ArtifactQuotaLimi
 async function runLateLowerKeyFinalizers(names: [string, string], quota: ArtifactQuotaLimits) {
   const barrierDir = mkdtempSync(join(projectDir, "artifact-quota-late-lower-"))
   const helper = join(import.meta.dir, "artifact-quota-child.ts")
-  const deadline = Date.now() + 10_000
+  const deadline = Date.now() + 30_000
   const spawn = (name: string, index: number) =>
     Bun.spawn(
       [
@@ -613,7 +613,8 @@ describe("finalizeArtifactWithQuota", () => {
       limits: limits({ runMaxBytes: 1, projectMaxBytes: 1 }),
       now: () => new Date(RACE_STARTED_AT),
       pidAlive: () => true,
-      testHooks: { waitPolicy: { deadlineMs: 100, maxRounds: 3, intervalMs: 5 } },
+      // The rounds end it, not the clock: a deadline of 100 ms came first on a busy machine.
+      testHooks: { waitPolicy: { deadlineMs: 60_000, maxRounds: 3, intervalMs: 5 } },
     })
 
     expect(result).toEqual({

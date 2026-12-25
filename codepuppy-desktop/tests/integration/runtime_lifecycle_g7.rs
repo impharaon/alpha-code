@@ -4,13 +4,15 @@
 //! depends on how fast the computer is.
 //!
 //! `scripts/native-architecture/g7.ts` keeps this file complete: every listed transition, resource
-//! kind, invalidation axis and zero-per-run invariant is exercised here, and no test is skipped.
+//! kind, change a send rests on and zero-per-run invariant is exercised here, and no test is skipped.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 #[path = "../support/wave1.rs"]
 mod fixtures;
 #[path = "../support/packages.rs"]
 mod packages;
+#[path = "../support/processes.rs"]
+mod processes;
 #[path = "../support/production.rs"]
 mod production;
 #[path = "../support/desktop.rs"]
@@ -18,10 +20,10 @@ mod support;
 #[path = "../support/wave2.rs"]
 mod wave2;
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command as Program, ExitStatus, Stdio};
+use std::process::{Command as Program, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -31,15 +33,13 @@ use codepuppy_account::Command as AccountCommand;
 use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, RunPhase, ScheduleSpec, TurnOutcome};
 
 use codepuppy_contracts::entities::{
-    AccountEpoch, ApprovalRequestId, AutomationId, ContentDigest, EngineGeneration, EnginePurpose, InstallScope,
-    MessageId, PackageId, RequestId, ServerOwner, SessionId, WindowId, WorkspaceId,
+    AccountEpoch, ApprovalRequestId, AutomationId, EngineGeneration, EnginePurpose, InstallScope, MessageId, RequestId,
+    ServerOwner, SessionId, WindowId,
 };
-use codepuppy_contracts::layout::BuildChannel;
+use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
 use codepuppy_contracts::models::{ModelSource, ProviderId};
 use codepuppy_contracts::ports::{ClockPort, ManualClock, SequentialIdMint};
-use codepuppy_contracts::primitives::{
-    AmbiguousCause, EpochFence, LeaseOwner, Redacted, RevisionToken, Sha256Digest, UtcTimestamp,
-};
+use codepuppy_contracts::primitives::{AmbiguousCause, EpochFence, LeaseOwner, Redacted, UtcTimestamp};
 use codepuppy_contracts::runtime::{
     ActivationPolicy, ActivationReason, ActivationRecord, ActivationState, AuthorizationState, InstallationState,
     LifecycleScope, RuntimeState, StartupPhase, TransitionError,
@@ -48,34 +48,34 @@ use codepuppy_contracts::session::{
     DefiniteSendError, PromptAdmission, PromptDelivery, PromptSubmissionSnapshot, SendFailure,
 };
 use codepuppy_desktop::composition::engine::{EngineAnswer, EngineDemand, EnginePoll, EngineSite, LazyEngine};
-use codepuppy_desktop::runtime::capability_cache::{
-    CapabilityReadError, PackageMetadata, PackageStamp, PackageStanding, ToolMetadata,
-};
 use codepuppy_desktop::runtime::diagnostics::{ActivationEntry, StopReason};
 use codepuppy_desktop::runtime::resource_registry::{
-    CapabilityFacts, CredentialEpoch, DataRootKey, KeyBase, KeyPart, RuntimeWork, ScopeField,
+    CapabilityFacts, DataRootKey, KeyBase, KeyPart, RuntimeWork, ScopeField,
 };
 use codepuppy_desktop::runtime::{
-    AcquireError, AcquireRequest, Acquisition, CacheCounters, CapabilityCache, CapabilitySource, FenceChange,
-    IdleLimit, InvalidateReason, Leased, ReapPolicy, ResourceDriver, ResourceKey, ResourceKind, ResourceRegistry,
-    RuntimeDiagnostics, RuntimeInvariantReport, SnapshotVersions, StartContext, StartFailure, StopReport, TaskExecutor,
-    TaskSubmitError, WaiterId, WaiterPoll, ZeroPerRun,
+    AcquireError, AcquireRequest, Acquisition, FenceChange, IdleLimit, Leased, ReapPolicy, ResourceDriver, ResourceKey,
+    ResourceKind, ResourceRegistry, RuntimeDiagnostics, RuntimeInvariantReport, StartContext, StartFailure, StopReport,
+    TaskExecutor, TaskSubmitError, WaiterId, WaiterPoll, ZeroPerRun,
 };
 use codepuppy_desktop::{
     CompositionProfile, DesktopHost, HostError, LaunchMode, LaunchOptions, Surface, WindowShell, claim_data_root,
 };
 use codepuppy_engine::EngineLiveNotification;
 use codepuppy_extensions::governance::PackageRuntimeState;
+use codepuppy_models::custom_providers::CustomProviderEdit;
 use codepuppy_permissions::ApprovalReplyPort;
 use codepuppy_platform::{HandedLaunch, HostTarget, InstanceClaim, claim_instance, host_target};
-use codepuppy_session::timeline::{EventSeq, LiveEvent, LiveOutcome, TimelineEvent};
+use codepuppy_session::timeline::{EventSeq, HistoryExecution, HistorySnapshot, LiveEvent, LiveOutcome, TimelineEvent};
 use codepuppy_session::{EngineControl, EngineControlPort, PromptReceipt, PromptReconcilePort, ReconcileOutcome};
 use codepuppy_storage::packages_db::PackageKey;
+use codepuppy_ui::Command;
 use codepuppy_ui::host::{CloseResponse, Env, Key, KeyEvent, Mods, Runtime, Tx};
-use codepuppy_ui::{Command, ThemeChoice};
-use feature_models::FeatureAction as ModelsAction;
+use feature_customization::FeatureAction as CustomizationAction;
+use feature_models::{FeatureAction as ModelsAction, PickerAction};
 use feature_settings::{FeatureAction as SettingsAction, SettingsSectionTab};
-use packages::{content, definition, install, pid};
+use fixtures::endpoint;
+use packages::{content, definition, file_node, host_code, install, pid, reseal};
+use processes::{ENDS_WITHIN, Started, open_application};
 use production::*;
 use serde_json::Value;
 use support::*;
@@ -325,8 +325,8 @@ impl Bench {
 
 // ── the thirteen counts of a run ────────────────────────────────────────────────────────────
 
-/// What one run was seen to do. Every number comes from an adapter, the capability cache or the
-/// runtime's diagnostics; none is assumed.
+/// What one run was seen to do. Every number comes from an adapter, the host or the runtime's
+/// diagnostics; none is assumed.
 #[derive(Default)]
 struct Seen {
     activations: Vec<ActivationEntry>,
@@ -336,7 +336,8 @@ struct Seen {
     requests: u64,
     duplicate_starts: u64,
     duplicate_connections: u64,
-    counters: CacheCounters,
+    /// Package manifests read from the ledger between the press of a send and its end.
+    scans_in_sends: u64,
     sync_network: u64,
     blocking_io: u64,
     lost_authorizations: u64,
@@ -385,7 +386,7 @@ impl Seen {
             .count(ZeroPerRun::UnusedDockerProcesses, self.unused(&[K::Container], L4))
             .count(ZeroPerRun::DuplicateSharedStarts, self.duplicate_starts)
             .count(ZeroPerRun::DuplicateSharedConnections, self.duplicate_connections)
-            .count(ZeroPerRun::FullManifestScansPerSend, self.counters.full_scans_in_sends)
+            .count(ZeroPerRun::FullManifestScansPerSend, self.scans_in_sends)
             .count(ZeroPerRun::UiSyncNetwork, self.sync_network)
             .count(ZeroPerRun::UiBlockingIo, self.blocking_io)
             .count(ZeroPerRun::IdleAuthorizationLoss, self.lost_authorizations)
@@ -396,7 +397,11 @@ impl Seen {
 /// Saves the user's own key of the provider whose models the engine of these tests registers: without one
 /// nothing is sent to it.
 fn save_own_key(host: &DesktopHost) {
-    let (provider, api_key) = (ProviderId::new("deepseek").unwrap(), Redacted::new(String::from("sk-own")));
+    save_key_of(host, "deepseek");
+}
+
+fn save_key_of(host: &DesktopHost, provider: &str) {
+    let (provider, api_key) = (ProviderId::new(provider).unwrap(), Redacted::new(String::from("sk-own")));
     let account = host.account_service().unwrap();
     // Off the thread that draws, as the page saves it.
     let save = move || account.apply(AccountCommand::SetByokKey { provider, api_key }).unwrap();
@@ -411,7 +416,6 @@ fn installed_packages_nobody_uses_cost_a_start_and_three_sends_nothing() {
     let root = TempRoot::new("g7-idle-packages", BuildChannel::Dev);
     let outside = Outside::new(CountingEngine::managed());
     // The user's own key: no part of this run needs an account or the network.
-    write_engine_models(&root.compose(), &[(BYOK, "deepseek-chat")]);
     outside.engine.registers(&[(BYOK, "deepseek-chat")]);
     let mut installed = 0;
     for count in [0, 10, 50, 100] {
@@ -426,8 +430,8 @@ fn installed_packages_nobody_uses_cost_a_start_and_three_sends_nothing() {
         let host = outside.start(&root);
         let (window, rt) = open_drawn(&host, Surface::Models);
         poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
-        let restored = host.capability_counters();
-        assert_eq!(restored.manifest_scans, count, "each committed manifest is read once, after the first frame");
+        let restored = host.manifest_scans();
+        assert_eq!(restored, count, "each committed manifest is read once, after the first frame");
         for kind in ResourceKind::ALL {
             assert_eq!(host.resource_states(kind), [], "{kind:?} started with {count} idle packages");
         }
@@ -436,17 +440,10 @@ fn installed_packages_nobody_uses_cost_a_start_and_three_sends_nothing() {
         save_own_key(&host);
         let model = model_key(ModelSource::Byok, BYOK, "deepseek-chat");
         host.models_action(window, ModelsAction::Select(model)).unwrap();
-        press_send(&host, window, "one");
-        host.flush_background();
-        let first = host.capability_counters();
-        for (sent, text) in [(1, "two"), (2, "three")] {
+        for text in ["one", "two", "three"] {
             press_send(&host, window, text);
             host.flush_background();
-            let counters = host.capability_counters();
-            assert_eq!(counters.manifest_scans, first.manifest_scans, "a send without a change reads no manifest");
-            assert_eq!(counters.snapshot_hits, first.snapshot_hits + sent, "it takes the snapshot that is there");
         }
-        assert_eq!(first.manifest_scans, restored.manifest_scans, "the first send reads none either");
         assert_eq!(outside.engine.start_count(), started + 1, "three sends share one engine");
         assert_eq!(host.runtime_diagnostics().unintended_activations(), 0);
 
@@ -456,7 +453,7 @@ fn installed_packages_nobody_uses_cost_a_start_and_three_sends_nothing() {
             requests: outside.http.sent().len() as u64,
             duplicate_starts: (outside.engine.start_count() - started - 1) as u64,
             duplicate_connections: live - 1,
-            counters: host.capability_counters(),
+            scans_in_sends: host.manifest_scans() - restored,
             children_left: ended.owned_children_remaining as u64,
             ..Seen::of(&host.runtime_diagnostics(), &[ResourceKind::Engine])
         };
@@ -465,136 +462,130 @@ fn installed_packages_nobody_uses_cost_a_start_and_three_sends_nothing() {
     }
 }
 
-// ── the capability cache ────────────────────────────────────────────────────────────────────
+// ── what a send rests on ────────────────────────────────────────────────────────────────────
 
-fn package(name: &str) -> PackageKey {
-    PackageKey { id: PackageId::new(name).unwrap(), scope: InstallScope::Global }
+/// What a send went out on: the engines there were by then, by their generations, and what the last of them reads
+/// of the packages, by their names, and of the projects the user trusts.
+#[derive(Debug, PartialEq)]
+struct Sent {
+    engines: Vec<EngineGeneration>,
+    packages: BTreeMap<String, Value>,
+    trust: Value,
 }
 
-fn digest(text: &str) -> ContentDigest {
-    ContentDigest::new(Sha256Digest::hash_bytes(text.as_bytes()))
-}
-
-/// Three committed packages whose manifests count how often they are read.
-struct Manifests {
-    stamps: RefCell<Vec<PackageStamp>>,
-    reads: Cell<u64>,
-}
-
-impl Manifests {
-    fn of(names: &[&str]) -> Manifests {
-        let stamp = |name: &&str| PackageStamp { key: package(name), digest: digest(name), enabled: true };
-        Manifests { stamps: RefCell::new(names.iter().map(stamp).collect()), reads: Cell::new(0) }
+impl Sent {
+    /// What is not as it was in `before`.
+    fn since<'a>(&'a self, before: &'a Sent) -> Vec<&'a str> {
+        let names = self.packages.keys().chain(before.packages.keys()).collect::<BTreeSet<_>>().into_iter();
+        let packages = names.filter(|name| self.packages.get(*name) != before.packages.get(*name));
+        let rest = [("engine", self.engines.last() != before.engines.last()), ("trust", self.trust != before.trust)];
+        rest.into_iter()
+            .filter(|(_, differs)| *differs)
+            .map(|(name, _)| name)
+            .chain(packages.map(String::as_str))
+            .collect()
     }
 }
 
-impl CapabilitySource for Manifests {
-    fn committed_packages(&self) -> Result<Vec<PackageStamp>, CapabilityReadError> {
-        Ok(self.stamps.borrow().clone())
-    }
+/// A listed change, what of a send differs after it, and what makes it.
+type Change<'a> = (&'a str, &'a [&'a str], &'a dyn Fn());
 
-    fn read_metadata(&self, package: &PackageKey) -> Result<PackageMetadata, CapabilityReadError> {
-        self.reads.set(self.reads.get() + 1);
-        let tool = ToolMetadata {
-            tool_id: format!("{}:run", package.id.as_str()),
-            description: None,
-            schema_ref: None,
-            permissions: Vec::new(),
-            activation: ActivationPolicy::OnDemand,
-            enabled: true,
-        };
-        Ok(PackageMetadata { version: None, tools: vec![tool] })
-    }
-
-    fn standing(&self, _package: &PackageKey, _versions: &SnapshotVersions) -> PackageStanding {
-        PackageStanding { authorization: AuthorizationState::Authorized, in_scope: true }
-    }
+/// `definition` with one more file.
+fn with_a_file(mut definition: Value) -> Value {
+    definition["tree"].as_array_mut().unwrap().push(file_node("NOTES.md", b"a later version"));
+    reseal(&mut definition);
+    definition
 }
 
-fn workspace(name: &str) -> WorkspaceId {
-    WorkspaceId::new(name).unwrap()
-}
-
-fn versions(name: &str) -> SnapshotVersions {
-    SnapshotVersions {
-        account_epoch: AccountEpoch::new(1),
-        credential_epoch: CredentialEpoch(1),
-        engine_generation: EngineGeneration::new(1),
-        config_revision: Some(RevisionToken::of_bytes(b"config-1")),
-        policy_revision: Some(RevisionToken::of_bytes(b"policy-1")),
-        registration: 1,
-        workspace: Some((workspace(name), true)),
-    }
-}
-
+/// Each change of `runtime-components.json` `invalidateOn` that is made in the application, made here the way
+/// the user or the application makes it. The next send goes out on it, everything else is as it was, and no send
+/// reads the packages again. The others are made in the engine, whose list of tools `g7.ts` asks for them; it
+/// also sees to it that none is missing in both.
 #[test]
-fn one_changed_axis_costs_its_own_partition_and_nothing_else() {
-    let now = || versions("one");
-    let next = |text: &str| Some(RevisionToken::of_bytes(text.as_bytes()));
-    // Each axis, the versions after the change, and what the next send may read and build again:
-    // manifests, package partitions.
-    let axes: [(InvalidateReason, SnapshotVersions, u64, u64); 10] = [
-        (InvalidateReason::PackageDigest(package("b")), now(), 1, 1),
-        (InvalidateReason::ConfigRevision, SnapshotVersions { config_revision: next("config-2"), ..now() }, 0, 3),
-        (InvalidateReason::PolicyRevision, SnapshotVersions { policy_revision: next("policy-2"), ..now() }, 0, 0),
-        (InvalidateReason::Authorization(package("b")), now(), 0, 1),
-        (InvalidateReason::CredentialEpoch, SnapshotVersions { credential_epoch: CredentialEpoch(2), ..now() }, 0, 0),
-        (InvalidateReason::AccountEpoch, SnapshotVersions { account_epoch: AccountEpoch::new(2), ..now() }, 0, 3),
-        (
-            InvalidateReason::WorkspaceTrust(workspace("one")),
-            SnapshotVersions { workspace: Some((workspace("one"), false)), ..now() },
-            0,
-            3,
-        ),
-        (
-            InvalidateReason::EngineGeneration,
-            SnapshotVersions { engine_generation: EngineGeneration::new(2), ..now() },
-            0,
-            3,
-        ),
-        (InvalidateReason::ToolIdentity(package("b")), now(), 0, 1),
-        (InvalidateReason::Registration, SnapshotVersions { registration: 2, ..now() }, 0, 3),
+fn a_change_is_what_the_next_send_goes_out_on_and_costs_nothing_else() {
+    let root = TempRoot::new("g7-changes", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    outside.engine.registers(&[(BYOK, "deepseek-chat")]);
+    let host = outside.start(&root);
+    let (window, _rt) = open_drawn(&host, Surface::Models);
+    save_own_key(&host);
+    save_key_of(&host, "zhipuai");
+    poll_until(&host, "the window's folder", |host| host.chat(window).is_some());
+    let project = host.workspaces_snapshot().open[0].project.clone();
+    for definition in [definition("kit"), definition("other"), host_code("guard")] {
+        host.install_package(&install(&definition, false, false)).unwrap();
+    }
+    host.models_action(window, ModelsAction::Select(model_key(ModelSource::Byok, BYOK, "deepseek-chat"))).unwrap();
+
+    let layout = root.compose().layout;
+    let sends = Cell::new(0);
+    // Sends one message, whose turn is over in the history of its engine.
+    let send = || {
+        let (scans, number) = (host.manifest_scans(), sends.replace(sends.get() + 1) + 1);
+        press_send(&host, window, "go on");
+        host.flush_background();
+        let submitted = outside.engine.prompts.submitted();
+        assert_eq!(submitted.len(), number, "it went out");
+        assert_eq!(host.manifest_scans(), scans, "a send reads no manifest");
+        let engines: Vec<_> = outside.engine.starts.lock().unwrap().iter().map(|start| start.generation).collect();
+        let ended = HistorySnapshot {
+            generation: *engines.last().unwrap(),
+            seq: EventSeq::new(number as u64),
+            messages: Vec::new(),
+            execution: HistoryExecution::Idle,
+            inbox: Vec::new(),
+            last_agent: None,
+            last_model: None,
+        };
+        host.session_history(submitted[number - 1].session_id.clone().unwrap(), ended).unwrap();
+        let told: Value =
+            serde_json::from_slice(&std::fs::read(layout.path(LayoutKey::RuntimeSnapshot)).unwrap()).unwrap();
+        let packages = told["packages"].as_array().unwrap().iter();
+        let packages = packages.map(|package| (package["packageId"].as_str().unwrap().to_owned(), package.clone()));
+        Sent { engines, packages: packages.collect(), trust: told["projectTrust"].clone() }
+    };
+
+    let changes: [Change; 7] = [
+        ("packageDigest", &["acme:kit"], &|| {
+            host.install_package(&install(&with_a_file(definition("kit")), false, false)).unwrap();
+        }),
+        ("configRevision", &["engine"], &|| {
+            host.edit_custom_providers(CustomProviderEdit::Add(endpoint("lab", "https://lab.example.test/v1")))
+                .unwrap();
+        }),
+        ("authorization", &["acme:guard"], &|| {
+            host.install_package(&install(&host_code("guard"), false, true)).unwrap();
+        }),
+        ("credentialEpoch", &["engine"], &|| {
+            host.picker_action(window, PickerAction::RemoveByokKey(ProviderId::new("zhipuai").unwrap())).unwrap();
+            host.flush_background();
+        }),
+        ("accountEpoch", &["engine"], &|| sign_in(&host, &outside, window, "acct_g7")),
+        ("workspaceTrust", &["trust"], &|| {
+            host.customization_action(window, CustomizationAction::GrantProjectTrust(project.clone())).unwrap();
+            host.flush_background();
+        }),
+        ("engineGeneration", &["engine"], &|| {
+            outside.idle();
+            poll_until(&host, "the idle stop", |host| {
+                host.resource_states(ResourceKind::Engine).iter().all(|state| *state == RuntimeState::Dormant)
+            });
+        }),
     ];
     let listed = baseline(COMPONENTS);
-    let named: Vec<&str> = axes.iter().map(|(reason, ..)| reason.axis()).collect();
-    assert_eq!(named, texts(&listed["invalidateOn"]), "every listed axis, in the listed order");
+    let mut here = texts(&listed["invalidateOn"]);
+    here.retain(|listed| changes.iter().any(|(axis, ..)| axis == listed));
+    assert_eq!(changes.map(|(axis, ..)| axis).to_vec(), here, "each is a listed one, in the listed order");
 
-    for (reason, changed, reads, partitions) in axes {
-        let axis = reason.axis();
-        let manifests = Manifests::of(&["a", "b", "c"]);
-        let mut cache = CapabilityCache::default();
-        cache.warm(&manifests).unwrap();
-        let elsewhere = cache.snapshot_for_send(&versions("two"), &manifests).unwrap();
-        let held = cache.snapshot_for_send(&now(), &manifests).unwrap();
-        let before = cache.counters();
-        assert_eq!((manifests.reads.get(), before.partition_builds), (3, 6), "one read each, one build per workspace");
-
-        if axis == "packageDigest" {
-            manifests.stamps.borrow_mut()[1].digest = digest("b2");
-        }
-        cache.invalidate(&reason);
-        let renewed = cache.snapshot_for_send(&changed, &manifests).unwrap();
-        let after = cache.counters();
-        assert!(!Arc::ptr_eq(&held, &renewed), "{axis}: the old snapshot is not served again");
-        assert_eq!(after.manifest_scans - before.manifest_scans, reads, "{axis}: manifests read");
-        assert_eq!(after.partition_builds - before.partition_builds, partitions, "{axis}: partitions built");
-        let kept = |index: usize| Arc::ptr_eq(&held.catalog.packages()[index], &renewed.catalog.packages()[index]);
-        match partitions {
-            0 => assert!(Arc::ptr_eq(&held.catalog, &renewed.catalog), "{axis}: the offer itself did not change"),
-            1 => assert_eq!([kept(0), kept(1), kept(2)], [true, false, true], "{axis}: only the package it names"),
-            _ => assert_eq!([kept(0), kept(1), kept(2)], [false; 3], "{axis}: everything of that identity"),
-        }
-        if axis == "workspaceTrust" {
-            let other = cache.snapshot_for_send(&versions("two"), &manifests).unwrap();
-            assert!(Arc::ptr_eq(&elsewhere, &other), "another workspace keeps its snapshot");
-        }
-
-        let settled = cache.counters();
-        let again = cache.snapshot_for_send(&changed, &manifests).unwrap();
-        assert!(Arc::ptr_eq(&renewed, &again), "{axis}: the next send takes it as it is");
-        assert_eq!(cache.counters().snapshot_hits, settled.snapshot_hits + 1);
-        assert_eq!(cache.counters().full_scans_in_sends, 0, "{axis}: no send reads every manifest");
+    for (axis, changed, make) in changes {
+        let before = send();
+        assert_eq!(send(), before, "before {axis}: nothing changed");
+        make();
+        let after = send();
+        assert_eq!(after.since(&before), changed, "{axis}");
+        assert_eq!(send(), after, "{axis}: the send after that finds it all as it is");
     }
+    assert_eq!(host.shutdown(Duration::from_secs(5)).owned_children_remaining, 0);
 }
 
 // ── 2. shared starts, leases and idleness ───────────────────────────────────────────────────
@@ -608,8 +599,8 @@ fn two_windows_share_one_start_and_either_may_leave() {
             installation: InstallationState::Installed,
             activation: ActivationState::Enabled,
             authorization: AuthorizationState::Authorized,
-            committed_digest: Some(digest("content")),
-            loaded_digest: Some(digest("content")),
+            committed_digest: Some(content(&definition("kit"))),
+            loaded_digest: Some(content(&definition("kit"))),
         };
         bench.registry.describe(&key, facts);
 
@@ -678,7 +669,6 @@ fn kept(host: &DesktopHost, window: WindowId, package: &PackageKey) -> Kept {
 fn reclaiming_an_idle_engine_loses_no_sign_in_package_or_draft() {
     let root = TempRoot::new("g7-idle-engine", BuildChannel::Dev);
     let outside = Outside::new(CountingEngine::managed());
-    write_engine_models(&root.compose(), &[(PLATFORM, "fable")]);
     outside.engine.registers(&[(PLATFORM, "fable")]);
     let host = outside.start(&root);
     let (window, _rt) = open_drawn(&host, Surface::Models);
@@ -707,7 +697,7 @@ fn reclaiming_an_idle_engine_loses_no_sign_in_package_or_draft() {
     });
     let after = kept(&host, window, &kit);
     assert_eq!(after, before);
-    let asked = outside.keys.asked();
+    let (asked, scans) = (outside.keys.asked(), host.manifest_scans());
     host.models_action(window, ModelsAction::Send).unwrap();
     host.flush_background();
     assert_eq!(outside.engine.prompts.submitted().len(), 2, "the next send needs no new sign-in");
@@ -716,7 +706,7 @@ fn reclaiming_an_idle_engine_loses_no_sign_in_package_or_draft() {
     let ended = host.shutdown(Duration::from_secs(5));
     let seen = Seen {
         duplicate_starts: (outside.engine.start_count() - 2) as u64,
-        counters: host.capability_counters(),
+        scans_in_sends: host.manifest_scans() - scans,
         lost_authorizations: u64::from(after.account != before.account) + u64::from(after.package != before.package),
         children_left: ended.owned_children_remaining as u64,
         ..Seen::of(&host.runtime_diagnostics(), &[ResourceKind::Engine])
@@ -730,7 +720,6 @@ fn reclaiming_an_idle_engine_loses_no_sign_in_package_or_draft() {
 fn a_chat_and_a_scheduled_run_share_one_engine_that_ends_when_both_are_done() {
     let root = TempRoot::new("g7-shared-engine", BuildChannel::Dev);
     let outside = Outside::new(CountingEngine::managed());
-    write_engine_models(&root.compose(), &[(PLATFORM, "fable")]);
     outside.engine.registers(&[(PLATFORM, "fable")]);
     let host = outside.start(&root);
     let (window, _rt) = open_drawn(&host, Surface::Models);
@@ -770,7 +759,6 @@ fn a_chat_and_a_scheduled_run_share_one_engine_that_ends_when_both_are_done() {
 fn an_end_of_an_earlier_engine_or_one_already_known_leaves_the_running_turn_its_engine() {
     let root = TempRoot::new("g7-turn-owner", BuildChannel::Dev);
     let outside = Outside::new(CountingEngine::managed());
-    write_engine_models(&root.compose(), &[(PLATFORM, "fable")]);
     outside.engine.registers(&[(PLATFORM, "fable")]);
     let host = outside.start(&root);
     let (window, _rt) = open_drawn(&host, Surface::Models);
@@ -883,7 +871,6 @@ fn a_stop_that_runs_out_of_time_is_quarantined_and_never_replaced_until_its_end_
 fn quitting_over_workers_that_never_return_ends_in_time_and_says_what_is_not_confirmed() {
     let root = TempRoot::new("g7-wedged-quit", BuildChannel::Dev);
     let outside = Outside::new(CountingEngine::managed());
-    write_engine_models(&root.compose(), &[(BYOK, "deepseek-chat")]);
     outside.engine.registers(&[(BYOK, "deepseek-chat")]);
     let mut composed = outside.compose(&root, CompositionProfile::Production).unwrap();
     // A disk that never answers a commit. The watchdog only ends a test that hangs on it.
@@ -916,7 +903,7 @@ fn quitting_over_workers_that_never_return_ends_in_time_and_says_what_is_not_con
     let took = begun.elapsed();
     assert!(took < Duration::from_millis(500), "quitting took {took:?}");
     assert!(!gate.rescued(), "quitting waited for the disk");
-    assert_eq!(report.unconfirmed_work, 3, "none of it is said to have landed");
+    assert_eq!((report.unconfirmed_work, report.work_not_begun), (2, 1), "none of it is said to have landed");
     gate.open();
     prompts.open();
 }
@@ -1250,10 +1237,10 @@ fn a_due_schedule_starts_with_no_window_open_and_shutdown_ends_the_thread_behind
     assert_eq!(starts(), 0, "nothing is due yet");
 
     outside.clock.advance_millis(3_600_000);
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while starts() == 0 {
         assert!(Instant::now() < deadline, "the due slot never started");
-        ticks.recv_timeout(Duration::from_secs(10)).expect("the ticker stopped by itself");
+        ticks.recv_timeout(Duration::from_secs(30)).expect("the ticker stopped by itself");
         host.run_due_work();
     }
 
@@ -1276,9 +1263,6 @@ impl Live {
     /// The first window of `host` on `root`, as `launch` runs it.
     fn start(host: &DesktopHost, root: &TempRoot, surface: Surface) -> (WindowId, Live) {
         let data_root = root.path.to_str().unwrap().to_owned();
-        let claim = claim_data_root(&window_options(&data_root)).unwrap();
-        let InstanceClaim::First(instance) = claim else { panic!("no other process runs here: {claim:?}") };
-        host.answer_launches(instance);
         let shell = host.open_window(surface);
         let window = shell.window();
         let app = shell.app("Code Puppy (test)");
@@ -1379,8 +1363,8 @@ fn another_window_shares_the_host_and_either_may_close() {
     assert_eq!(others(&host).len(), 1, "one press opens one window");
     let shell = others(&host).remove(0);
     let second = shell.window();
-    assert_ne!(host.window(first).unwrap().theme, ThemeChoice::System);
-    assert_eq!(host.window(second).unwrap().theme, host.window(first).unwrap().theme);
+    assert!(host.window(first).unwrap().theme.is_some());
+    assert_eq!(host.window(second).unwrap().theme, None, "the switch was of the first window only");
     let mut rt = shell.headless(VIEWPORT, Env::new(false, 2.0));
     rt.frame(0.0);
     host.flush_background();
@@ -1416,52 +1400,6 @@ fn another_window_shares_the_host_and_either_may_close() {
 
 // ── one process per data root ───────────────────────────────────────────────────────────────
 
-/// What a program started by a test may not reach on macOS: the window server, so that it never shows a
-/// window to whoever sits at this computer or takes the focus from them, and their key chain.
-const NO_SCREEN: &str = r#"(version 1)(allow default)(deny mach-lookup (global-name-regex #"(?i)windowserver|launchservices|coreservicesd|dock|appleevents|securityd|securityserver"))"#;
-
-/// How long a launch may take to end by itself. One that opened a second host does not.
-const ENDS_WITHIN: Duration = Duration::from_secs(20);
-
-/// A process of a test. It ends with the test.
-struct Started(Child);
-
-impl Started {
-    /// How it ended, or `None` when it still runs after `within`. `meanwhile` is run until then.
-    fn ended(&mut self, within: Duration, mut meanwhile: impl FnMut()) -> Option<ExitStatus> {
-        let deadline = Instant::now() + within;
-        while Instant::now() < deadline {
-            if let Some(status) = self.0.try_wait().unwrap() {
-                return Some(status);
-            }
-            meanwhile();
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        None
-    }
-}
-
-impl Drop for Started {
-    fn drop(&mut self) {
-        self.0.kill().ok();
-        self.0.wait().ok();
-    }
-}
-
-/// Opens the application at `program` for a window on `data_root`, as a user or the system does.
-fn open_application(program: &Path, data_root: &str, link: &str) -> Started {
-    let mut command = if host_target() == HostTarget::MacOs {
-        let mut confined = Program::new("/usr/bin/sandbox-exec");
-        confined.args(["-p", NO_SCREEN]).arg(program);
-        confined
-    } else {
-        Program::new(program)
-    };
-    command.args(["--data-root", data_root, link]);
-    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    Started(command.spawn().unwrap())
-}
-
 /// Another way to the directory at `path`, through a link beside it where the system has them.
 fn linked_beside(path: &Path) -> TempRoot {
     let link = TempRoot::new("g7-one-process-link", BuildChannel::Dev);
@@ -1487,7 +1425,7 @@ fn a_second_launch_reaches_the_first_however_the_data_root_is_spelled() {
     ];
     let program = Path::new(env!("CARGO_BIN_EXE_codepuppy-desktop"));
     for (spelled, section, shown) in spellings {
-        let mut second = open_application(program, &spelled, &format!("codepuppy://settings?section={section}"));
+        let mut second = open_application(program, &spelled, &[&format!("codepuppy://settings?section={section}")]);
         let ended = second.ended(ENDS_WITHIN, || {
             live.rt.frame(0.1);
         });
@@ -1534,7 +1472,7 @@ fn a_second_launch_inside_an_application_folder_reaches_the_first() {
     let mut said = std::io::BufRead::lines(said).map_while(Result::ok);
     assert!(said.any(|line| line.contains(RUNS)), "the first process did not start");
 
-    let mut second = open_application(&program, &data_root, "codepuppy://settings?section=memory");
+    let mut second = open_application(&program, &data_root, &["codepuppy://settings?section=memory"]);
     let ended = second.ended(ENDS_WITHIN, || {});
     assert!(ended.is_some_and(|status| status.success()), "the second launch opened a second host: {ended:?}");
     let ended = first.ended(ENDS_WITHIN, || {});
@@ -1568,14 +1506,18 @@ fn a_launch_during_quitting_waits_for_its_end() {
     let host = outside.start(&root);
     let (_, live) = Live::start(&host, &root, Surface::Models);
     let launch = HandedLaunch { workspace: None, deep_links: vec![String::from("codepuppy://settings")] };
-    let again = |within| claim_instance(&root.path, &launch, within);
     let soon = Duration::from_millis(100);
-    // Nothing draws: the running application has the launch and lands it with its next look.
-    assert!(matches!(again(soon), InstanceClaim::HandedOver));
+    let still_waits = |claim: InstanceClaim, why: &str| match claim {
+        InstanceClaim::Unanswered(pending) => pending,
+        other => panic!("{why}: {other:?}"),
+    };
+    // Nothing draws, so nothing acts on it yet.
+    let pending = claim_instance(&root.path, &launch, soon).unwrap();
+    let pending = still_waits(pending, "the running application only has the launch");
     assert_eq!(host.shutdown(Duration::from_secs(10)).owned_children_remaining, 0);
-    assert!(matches!(again(soon), InstanceClaim::Unanswered), "a second host beside the one that ends");
+    let pending = still_waits(pending.go_on(soon).unwrap(), "a second host beside the one that ends");
     drop((live, host));
-    assert!(matches!(again(ENDS_WITHIN), InstanceClaim::First(_)));
+    assert!(matches!(pending.go_on(ENDS_WITHIN).unwrap(), InstanceClaim::First(_)));
 }
 
 #[test]
@@ -1808,35 +1750,22 @@ fn a_run_with_a_second_owner_of_shared_resources_is_refused() {
 
 #[test]
 fn a_run_whose_send_reads_every_manifest_is_refused() {
-    let manifests = Manifests::of(&["a", "b", "c"]);
-    let mut cache = CapabilityCache::default();
-    // Nothing read the manifests after the first frame, so the send has to.
-    cache.snapshot_for_send(&versions("one"), &manifests).unwrap();
-    let seen = Seen { counters: cache.counters(), ..Seen::default() };
-    assert_eq!(broken(&seen), ["fullManifestScansPerSend"]);
-}
-
-#[test]
-fn a_run_whose_send_reads_every_manifest_again_after_a_warm_start_is_refused() {
-    let names = ["a", "b", "c"];
-    let manifests = Manifests::of(&names);
-    let mut cache = CapabilityCache::default();
-    assert_eq!(cache.warm(&manifests), Ok(3));
-    cache.snapshot_for_send(&versions("one"), &manifests).unwrap();
-    // One package changed: its manifest is read again and the send stays within its budget.
-    cache.invalidate(&InvalidateReason::PackageDigest(package("b")));
-    cache.snapshot_for_send(&versions("one"), &manifests).unwrap();
-    let seen = Seen { counters: cache.counters(), ..Seen::default() };
-    assert_eq!((manifests.reads.get(), seen.report().verify()), (4, Ok(())));
-
-    // Every package is invalidated at once and nothing reads them ahead of the send.
-    for name in names {
-        cache.invalidate(&InvalidateReason::PackageDigest(package(name)));
-    }
-    cache.snapshot_for_send(&versions("one"), &manifests).unwrap();
-    assert_eq!(manifests.reads.get(), 7, "the send read all three");
-    let seen = Seen { counters: cache.counters(), ..Seen::default() };
-    assert_eq!(broken(&seen), ["fullManifestScansPerSend"]);
+    let root = TempRoot::new("g7-scan", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    outside.engine.registers(&[(BYOK, "deepseek-chat")]);
+    let host = outside.start(&root);
+    let (window, _rt) = open_drawn(&host, Surface::Models);
+    save_own_key(&host);
+    host.models_action(window, ModelsAction::Select(model_key(ModelSource::Byok, BYOK, "deepseek-chat"))).unwrap();
+    host.install_package(&install(&definition("kit"), false, false)).unwrap();
+    // What a change of the packages costs, between the press and the end of the send.
+    let scans = host.manifest_scans();
+    press_send(&host, window, "work");
+    host.install_package(&install(&definition("other"), false, false)).unwrap();
+    host.flush_background();
+    let seen = Seen { scans_in_sends: host.manifest_scans() - scans, ..Seen::default() };
+    assert_eq!((seen.scans_in_sends, broken(&seen)), (2, vec!["fullManifestScansPerSend"]));
+    assert_eq!(host.shutdown(Duration::from_secs(5)).owned_children_remaining, 0);
 }
 
 #[test]

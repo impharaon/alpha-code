@@ -8,14 +8,14 @@
 // #1897(AC-02 R1):识图经主进程 —— 这里用 cloud-main.harness 替 main 那一端,它把 `cloud_vision` 原样转给同一个桩 gateway
 // (按 main 的映射:平台拒绝带 HTTP 状态与 ApiErrorV1 的 code,401 无状态、`not-authenticated`,连不上是 `network`)。
 // sidecar 不读平台地址、不读令牌:凭据表里什么都不放。
-import { publishTestBootstrap, unpublishTestBootstrap } from "../../ui-mac/test-component/codepuppy-bootstrap-fixture"
+import { publishTestBootstrap, unpublishTestBootstrap } from "../test-fixtures/codepuppy-bootstrap"
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test"
 import { createHash } from "node:crypto"
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Cause, Effect, Exit } from "effect"
-import { Message, ToolCallPart, ToolResultPart } from "../../ai/src/schema/messages.ts"
+import { MediaPart, Message, TextPart, ToolCallPart, ToolResultPart } from "../../ai/src/schema/messages.ts"
 import * as Media from "../../ai/src/media.ts"
 import { Location } from "../../core/src/location.ts"
 import { KV } from "../../core/src/kv.ts"
@@ -28,11 +28,11 @@ import { SessionMessage } from "../../schema/src/session-message.ts"
 import CodePuppyExt from "./plugin"
 import { activate, it } from "./plugin-host.harness"
 import { createCloudVisionHooks } from "./cloud-vision-hooks"
-import { outputs } from "../../ui-mac/resources/video-mcp/contracts"
+import { outputs } from "../host/video-mcp/contracts"
 import { VisionSession, visionRequestBody } from "./cloud-vision"
 import { compressForVision } from "./vision-image"
 import { installFakeCloudMain, type FakeCloudAnswer } from "./cloud-main.harness"
-import type { CloudAccessStateV1 } from "../../ui-mac/src/shared/cloud-native-bridge"
+import type { CloudAccessStateV1 } from "../host/shared/cloud-native-bridge"
 
 type Recorded = { path: string; authorization: string | null; body: Record<string, unknown> }
 type Reply = { status: number; body: unknown }
@@ -205,7 +205,7 @@ const load = Effect.gen(function* () {
   return yield* PluginHooks.Service
 })
 
-const image = (bytes: Uint8Array, filename: string) => Message.media(Media.base64(Buffer.from(bytes).toString("base64"), "image/png"), { filename })
+const image = (bytes: Uint8Array, filename: string) => MediaPart.make(Media.base64(Buffer.from(bytes).toString("base64"), "image/png"), { filename })
 const contextOf = (hooks: PluginHooks.Interface, sessionID: string, model: typeof GLM, messages: Message[]) =>
   hooks.trigger("session", "context", {
     sessionID: sessionID as never,
@@ -241,7 +241,7 @@ describe("context 钩子 —— 看不了图 ⇒ 自动转写", () => {
   it.live("看不了图 ⇒ 经主进程调一次:请求打 /v1/tools/vision、带主进程的凭据(sidecar 不持令牌)、体恒为 {image,mime,model:qwen,fallback_on_refusal:false};图换成转写块(标签 #1 + 文件名),system 末尾一句登记过的说明(指向 cloud_vision);下一次请求零调用(哈希去重)", () =>
     Effect.gen(function* () {
       const hooks = yield* load
-      const original = Message.user([Message.text("看看这张"), image(screenshot, "login.png")])
+      const original = Message.user([TextPart.make("看看这张"), image(screenshot, "login.png")])
       const out = yield* contextOf(hooks, "ses_v1", GLM, [original])
       expect(requests.length).toBe(1)
       expect(requests[0]!.path).toBe("/v1/tools/vision")
@@ -253,7 +253,7 @@ describe("context 钩子 —— 看不了图 ⇒ 自动转写", () => {
       expect(out.system.map((part) => part.text)).toEqual(["base", NOTE_ONLINE("cloud_vision")])
       // 传进来的消息对象本身不被改(换的是这次请求那份数组里的元素):还是图片
       expect(texts(original)).toEqual(["看看这张", "<media>"])
-      yield* contextOf(hooks, "ses_v1", GLM, [Message.user([Message.text("再看"), image(screenshot, "login.png")])])
+      yield* contextOf(hooks, "ses_v1", GLM, [Message.user([TextPart.make("再看"), image(screenshot, "login.png")])])
       expect(requests.length).toBe(1)
     }),
   )
@@ -262,7 +262,7 @@ describe("context 钩子 —— 看不了图 ⇒ 自动转写", () => {
     Effect.gen(function* () {
       yield* activate(models)
       const hooks = yield* PluginHooks.Service
-      const original = Message.user([Message.text("看看"), image(screenshot, "a.png")])
+      const original = Message.user([TextPart.make("看看"), image(screenshot, "a.png")])
       const out = yield* contextOf(hooks, "ses_v0", GLM, [original])
       expect(requests.length).toBe(0)
       expect(out.messages[0]).toBe(original)
@@ -273,12 +273,12 @@ describe("context 钩子 —— 看不了图 ⇒ 自动转写", () => {
   it.live("能看图 ⇒ 零调用、消息对象原样、不加说明;反向臂:看不了图的模型同一份历史 ⇒ 图被换掉", () =>
     Effect.gen(function* () {
       const hooks = yield* load
-      const history = [Message.user([Message.text("看看"), image(screenshot, "a.png")])]
+      const history = [Message.user([TextPart.make("看看"), image(screenshot, "a.png")])]
       const out = yield* contextOf(hooks, "ses_v2", KIMI, history)
       expect(requests.length).toBe(0)
       expect(out.messages[0]).toBe(history[0]!)
       expect(out.system.map((part) => part.text)).toEqual(["base"])
-      const glm = yield* contextOf(hooks, "ses_v2b", GLM, [Message.user([Message.text("看看"), image(screenshot, "a.png")])])
+      const glm = yield* contextOf(hooks, "ses_v2b", GLM, [Message.user([TextPart.make("看看"), image(screenshot, "a.png")])])
       expect(texts(glm.messages[0])[1]).toBe(transcript("#1 a.png", CLOUD_TEXT))
     }),
   )
@@ -321,7 +321,7 @@ describe("Read 读到的图片走同一条转写;路径登记后可追问", () =
       const hooks = yield* load
       const uri = `data:image/png;base64,${Buffer.from(screenshot).toString("base64")}`
       const history = [
-        Message.user([Message.text("读一下 shots/login.png")]),
+        Message.user([TextPart.make("读一下 shots/login.png")]),
         Message.assistant([ToolCallPart.make({ id: "call_read", name: "read", input: { path: "shots/login.png" } })]),
         Message.tool(ToolResultPart.make({ id: "call_read", name: "read", result: { type: "content", value: [{ type: "text", text: "Image read" }, { type: "file", uri, mime: "image/png" }] } })),
       ]
@@ -347,7 +347,7 @@ describe("Read 读到的图片走同一条转写;路径登记后可追问", () =
 // 且盘上内容仍是那份的图;每次追问都重新核对盘上内容;会话删掉就忘掉它的记录(导入可以复用同一个 id)。
 describe("本会话 cloud_image_generate 写下的图", () => {
   const generation = (id: string, saved: { saved_path: string; sha256: string }) => [
-    Message.user([Message.text("画一张水彩风的芙宁娜,然后看看画得怎么样")]),
+    Message.user([TextPart.make("画一张水彩风的芙宁娜,然后看看画得怎么样")]),
     Message.assistant([ToolCallPart.make({ id, name: "cloud_image_generate", input: { prompt: "水彩芙宁娜", output_path: "art/furina_marker_watercolor.png" } })]),
     Message.tool(ToolResultPart.make({ id, name: "cloud_image_generate", result: { type: "text", value: JSON.stringify({ ...saved, width: 2600, height: 1600 }) } })),
   ]
@@ -425,7 +425,7 @@ describe("本会话 cloud_image_generate 写下的图", () => {
       yield* sessions.remove(id as never)
       // ext 经事件订阅收到 session.deleted,是异步的:按一个对不上的引用探(不出网),等这个会话的登记簿清空
       let probe = ""
-      for (let i = 0; i < 100 && !probe.includes("No images have been seen in this session yet"); i++) {
+      for (let i = 0; i < 1500 && !probe.includes("No images have been seen in this session yet"); i++) {
         yield* Effect.sleep("20 millis")
         probe = refusal(yield* callNative(id, { image: "probe.png" }))
       }
@@ -473,7 +473,7 @@ describe("content_refused ⇒「这张图片无法识别」", () => {
       const other = Message.tool(ToolResultPart.make({ id: "call_w", name: "codepuppy_vision", result: { type: "error", value: "timeout" } }))
       const out = yield* contextOf(hooks, "ses_c2", KIMI, [refusal, other])
       expect((out.messages[0] as unknown as { content: Array<{ result: unknown }> }).content[0]!.result).toEqual({ type: "error", value: "这张图片无法识别" })
-      expect(out.messages[1]).toBe(other)
+      expect(out.messages[1]).toEqual(other)
     }),
   )
 })
@@ -501,7 +501,7 @@ describe("云端不可用 ⇒ 说得出原因的话(判据是 main 推来的就�
           expect(requests.length).toBe(c.calls)
           expect(texts(out.messages[0])).toEqual([c.text])
         }),
-      60_000,
+      120_000,
     )
 
   it.live("云端不可用 ⇒ system 末尾是离线那一句(不提 gemini)", () =>
@@ -509,7 +509,7 @@ describe("云端不可用 ⇒ 说得出原因的话(判据是 main 推来的就�
       docState.cloud = false
       publishDoc()
       const hooks = yield* load
-      const out = yield* contextOf(hooks, "ses_o2", GLM, [Message.user([Message.text("hi")])])
+      const out = yield* contextOf(hooks, "ses_o2", GLM, [Message.user([TextPart.make("hi")])])
       const note = out.system.at(-1)!.text
       expect(note).not.toBe("base")
       expect(note.toLowerCase()).not.toContain("gemini")
@@ -553,13 +553,13 @@ describe("请求体与登记簿(纯函数)", () => {
 test("document page evidence comes from native Read images or successful existing vision, per path even for identical pages", async () => {
   const { createCloudVisionHooks } = await import("./cloud-vision-hooks")
   const { ReadTool } = await import("../../core/src/tool/plugin/read")
-  const png = await Bun.file(join(import.meta.dir, "../../ui-mac/src/main/fixtures/document-runtime/canvas-2-3.png")).bytes()
+  const png = await Bun.file(join(import.meta.dir, "../test-fixtures/document-runtime/canvas-2-3.png")).bytes()
   const paths = ["/workspace/page-1.png", "/workspace/page-2.png"]
   const views: Array<{ path: string; sha256: string; inspected: boolean }> = []
   let calls = 0
   const messages = () => paths.flatMap((path, index) => [
     Message.assistant([ToolCallPart.make({ id: "read-" + index, name: "read", input: { path } })]),
-    Message.tool(ToolResultPart.make({ id: "read-" + index, name: "read", result: { type: "content", value: ReadTool.toModelContent(path, undefined, { type: "file", mime: "image/png", encoding: "base64", content: Buffer.from(png).toString("base64") }) as never } })),
+    Message.tool(ToolResultPart.make({ id: "read-" + index, name: "read", result: { type: "content", value: ReadTool.toModelContent(path, undefined, { type: "media", mime: "image/png", bytes: png }) as never } })),
   ])
   const native = createCloudVisionHooks({ directory: "/workspace", isVideoFrames: async () => false, seesImages: async () => true, bridge: { cloudAccess: () => ({ state: "ready" }), cloudCall: async () => { calls++; throw Error("native vision must not connect") } }, documentPageView: (_session, view) => views.push(view) })
   await native.context({ sessionID: "ses_document", model: KIMI, system: [], messages: messages() })

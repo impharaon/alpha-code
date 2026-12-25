@@ -10,9 +10,9 @@ import {
   rmSync,
 } from "node:fs"
 import { dirname, join } from "node:path"
-import { layoutPaths, USER_DATA_LAYOUT } from "./user-data-layout"
-import { writeLayerFile } from "./layer-file"
-import type { AppEnvironment } from "./codepuppy-environment"
+import { layoutPaths, USER_DATA_LAYOUT } from "../../../ext/host/main/user-data-layout"
+import { writeLayerFile } from "../../../ext/host/main/layer-file"
+import type { AppEnvironment } from "../../../ext/host/main/codepuppy-environment"
 
 /** Runs only in the new desktop root, after S14's copy and before any layer consumer/recovery. */
 export function cleanupLegacyLayout(input: {

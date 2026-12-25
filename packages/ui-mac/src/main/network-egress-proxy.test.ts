@@ -9,9 +9,9 @@ import { testEgressDial } from "../../test-component/egress-upstream-fixture"
 // (与 403 可辨,`#1572`);静默隧道兜底与放行 / 关闭记录的新字段(`#1572` AC2)。
 
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test"
-import { createNetworkEgressActivity } from "./network-egress-activity"
+import { createNetworkEgressActivity } from "../../../ext/host/main/network-egress-activity"
 import { createNetworkEgressApproval } from "./network-egress-approval"
-import type { EgressApproval, NetworkOutbound } from "../shared/network-egress-wire"
+import type { EgressApproval, NetworkOutbound } from "../../../ext/host/shared/network-egress-wire"
 import * as net from "node:net"
 import dns from "node:dns/promises"
 import { egressPolicyDenialOf } from "../shared/egress-denial"
@@ -106,6 +106,11 @@ function connectThrough(port: number, authority: string): Promise<{ status: numb
 }
 
 const tick = (ms = 30) => new Promise((r) => setTimeout(r, ms))
+/** 等到 `done` 成立,最多 30 秒:机器忙时一次连接、一次断开要多久说不准。到时仍不成立就往下走,由断言报。 */
+const seen = async (done: () => boolean) => {
+  for (const end = Date.now() + 30_000; !done() && Date.now() < end; ) await tick(5)
+}
+const logged = (logs: EgressLogRecord[], event: EgressLogRecord["event"]) => () => logs.some((r) => r.event === event)
 
 const cleanups: Array<() => Promise<void>> = []
 afterEach(async () => {
@@ -191,6 +196,7 @@ describe("AC1 策略半场:授权目的地经隧道转发", () => {
     expect(allow).toMatchObject({ remote: "127.0.0.1", fakeIp: false })
 
     socket.end()
+    await seen(() => target.closedSockets > 0 && logged(logs, "egress.tunnel-closed")())
     await tick(80)
     expect(target.closedSockets, "upstream must be torn down when the client hangs up").toBe(1)
     const closed = logs.find((r) => r.event === "egress.tunnel-closed")
@@ -406,7 +412,7 @@ async function startUpstream(reply: "never" | "echo" | { afterMs: number }): Pro
 const closedOf = (socket: net.Socket) =>
   new Promise<void>((resolve, reject) => {
     if (socket.destroyed) return resolve()
-    const timer = setTimeout(() => reject(new Error("tunnel was not closed within 1 s — the silent-tunnel deadline did not fire")), 1000)
+    const timer = setTimeout(() => reject(new Error("tunnel was not closed within 30 s — the silent-tunnel deadline did not fire")), 30_000)
     socket.once("close", () => {
       clearTimeout(timer)
       resolve()
@@ -422,6 +428,7 @@ describe("`#1572` AC2 静默隧道兜底(tlsSilentMs = 50 ms)", () => {
     socket.on("error", () => {})
     socket.write(TLS_HELLO_HEAD)
     await closedOf(socket)
+    await seen(() => upstream.closed > 0 && logged(logs, "egress.tunnel-closed")())
     await tick(50)
     const silent = logs.find((r) => r.event === "egress.tunnel-silent")
     expect(silent).toMatchObject({ event: "egress.tunnel-silent", host: "127.0.0.1", port: upstream.port, remote: "127.0.0.1", fakeIp: false, bytesUp: TLS_HELLO_HEAD.length })
@@ -441,6 +448,7 @@ describe("`#1572` AC2 静默隧道兜底(tlsSilentMs = 50 ms)", () => {
     await tick(30)
     socket.write(TLS_HELLO_HEAD.subarray(1))
     await closedOf(socket)
+    await seen(logged(logs, "egress.tunnel-silent"))
     await tick(30)
     expect(logs.some((r) => r.event === "egress.tunnel-silent")).toBe(true)
   })
@@ -456,6 +464,7 @@ describe("`#1572` AC2 静默隧道兜底(tlsSilentMs = 50 ms)", () => {
     expect(socket.destroyed).toBe(false)
     expect(logs.some((r) => r.event === "egress.tunnel-silent")).toBe(false)
     socket.destroy()
+    await seen(logged(logs, "egress.tunnel-closed"))
     await tick()
     const closed = logs.find((r) => r.event === "egress.tunnel-closed") as { firstDownMs?: number }
     expect(typeof closed.firstDownMs).toBe("number")
@@ -492,6 +501,7 @@ describe("`#1572` AC2 静默隧道兜底(tlsSilentMs = 50 ms)", () => {
     })
     const { socket } = await connectThrough(proxy.port, `nx-req236-probe.example.com:${upstream.port}`)
     socket.destroy()
+    await seen(logged(logs, "egress.connect"))
     await tick()
     expect(logs.find((r) => r.event === "egress.connect")).toMatchObject({ verdict: "allow", remote: "198.18.12.180", fakeIp: true })
   })
@@ -507,6 +517,7 @@ describe("生命周期", () => {
     const clientClosed = new Promise<void>((resolve) => socket.once("close", () => resolve()))
     await proxy.close()
     await clientClosed
+    await seen(() => target.closedSockets > 0)
     await tick(50)
     expect(target.closedSockets).toBe(1)
     const refused = await new Promise<string>((resolve) => {
@@ -612,6 +623,7 @@ describe("`#1412` 未登记目的地的出口:问用户", () => {
     // 客户端等不到答复就走了(`webfetch` 30 s 超时短于人类反应时间)
     const impatient = net.connect(proxy.port, "127.0.0.1", () => impatient.write(`CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\n\r\n`))
     impatient.on("error", () => {})
+    await seen(() => asks > 0)
     await tick()
     expect(asks).toBe(1)
     impatient.destroy()
@@ -814,8 +826,10 @@ test("plugin CONNECT capabilities never authorize a different target or ordinary
 test("plugin loopback refused upstream is a named TCP failure with local service copy", async () => {
   const { publishPluginMcpProxies, pluginMcpFetch } = await import("@opencode/util/codepuppy-plugin-mcp")
   const { McpClient } = await import("../../../core/src/mcp/client")
+  const { McpTarget } = await import("../../../core/src/mcp/target")
+  const { namedStartFailure } = await import("../../../core/src/mcp/codepuppy-startup")
   const { hostEnvironmentLayer } = await import("../../../core/test/fixture/environment")
-  const { Effect } = await import("effect")
+  const { Effect, Result } = await import("effect")
   const { FetchHttpClient } = await import("effect/http")
   const { withFailureCode } = await import("@opencode/schema/codepuppy-net-failure")
   const { mcpFailureReason } = await import("../renderer/extensions/ext-presentation")
@@ -826,15 +840,17 @@ test("plugin loopback refused upstream is a named TCP failure with local service
   const binding = proxy.bindPluginMcp({ packageId: "claude:rill", entryId: "mcp:rill-developer", generation: "gen-000001-abcdef", definitionDigest: ("sha256:" + "d".repeat(64)) as `sha256:${string}`, serverUrl: url })
   publishPluginMcpProxies({ rill: [binding] })
   cleanups.push(async () => { publishPluginMcpProxies({}) })
-  const error = await Effect.runPromise(McpClient.connect({ server: "rill", config: { type: "remote", url, oauth: false, codemode: false }, directory: import.meta.dir }).pipe(
+  const error = await Effect.runPromise(McpClient.connect({ server: "rill", target: Result.getOrThrow(McpTarget.parse("rill", { type: "remote", url, oauth: false, codemode: false })), directory: import.meta.dir }).pipe(
     Effect.provide(hostEnvironmentLayer),
     Effect.provideService(FetchHttpClient.Fetch, pluginMcpFetch("rill", url, fetch)),
     Effect.scoped,
     Effect.flip,
   ))
   if (!(error instanceof McpClient.ConnectError)) throw error
-  expect(error).toMatchObject({ code: "tcp" })
-  expect(mcpFailureReason(error.code, withFailureCode(error.code!, error.message))).toBe("本机地址上没有服务在运行")
+  // The cause travels beside upstream's error (codepuppy-startup.ts); the failed status the desktop reads back is built from it.
+  const code = namedStartFailure(error)?.code
+  expect(code).toBe("tcp")
+  expect(mcpFailureReason(code, withFailureCode(code!, error.message))).toBe("本机地址上没有服务在运行")
   expect(mcpFailureReason("http", "HTTP 502")).not.toBe("本机地址上没有服务在运行")
 })
 

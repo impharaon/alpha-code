@@ -12,10 +12,10 @@
 import { expect } from "bun:test"
 import type { Context } from "@opencode/plugin/promise/plugin"
 import { type UnattendedProfile } from "../../../schema/src/codepuppy-unattended"
-import { buildUnattendedLive } from "../../../ui-mac/src/main/codepuppy-sidecar-messages"
+import { buildUnattendedLive } from "../../host/main/codepuppy-sidecar-messages"
 import { registerPolicy } from "./index"
 import { createUnattendedState } from "./unattended"
-import { E, isolate, it, Location, Plugin, PluginHooks, promisePlugin, publishPolicyAccount, seedProject, Session, SessionContext, Tool, mcpToolMark } from "./policy-host.cases"
+import { E, isolate, it, Location, PermissionPolicy, Plugin, PluginHooks, promisePlugin, publishPolicyAccount, seedProject, Session, SessionContext, Tool, mcpToolMark } from "./policy-host.cases"
 
 const { Effect, Exit, Cause } = E
 isolate()
@@ -72,7 +72,7 @@ const call = (profile: UnattendedProfile | undefined, agentRules: Rule[], row: R
     const hooks = yield* PluginHooks.Service
     yield* hooks.trigger("session", "prompt", { sessionID: session.id, messageID: "msg_owned", prompt: { text: "go" }, delivery: "queue" } as never)
     const registry = yield* Tool.Service
-    const snapshot = yield* registry.snapshot([allow])
+    const snapshot = yield* registry.snapshot(PermissionPolicy.fromRules([allow]))
     const exit = yield* snapshot
       .execute({ sessionID: session.id, agent, messageID: "msg_owned", call: { type: "tool-call", id: `call_${crypto.randomUUID()}`, name: "unattended_write", input: {} } })
       .pipe(Effect.raceFirst(Effect.sleep("5 seconds").pipe(Effect.as("waiting" as const))), Effect.exit)

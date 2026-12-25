@@ -7,7 +7,7 @@
 import { afterAll, beforeAll, expect, spyOn, test } from "bun:test"
 import fs from "node:fs"
 import path from "node:path"
-import { assertEngineSandboxed, engineSandbox } from "./engine-sandbox"
+import { assertEngineSandboxed, engineSandbox } from "../../ext/test-fixtures/engine-sandbox"
 import { codepuppyEngine, MCP_FIXTURE, probeSetups, scriptedModel, type Running } from "./codepuppy-engine"
 import { echoMcpHandler } from "../../core/test/fixture/mcp-echo"
 import { findRecordV2 } from "../src/main/packages-store/queries"
@@ -16,9 +16,9 @@ import { setInstallStateByKey } from "../src/main/ext-install-planner"
 
 import { createManagedMcpConvergence } from "../src/main/package-mcp-activation"
 
-import { WORKSPACE_MARKER } from "../src/shared/office-advisories"
-import type { EngineConnection } from "../src/main/engine-authorization"
-import { credentialsPublished } from "../src/main/sidecar-credentials"
+import { WORKSPACE_MARKER } from "../../ext/host/shared/office-advisories"
+import type { EngineConnection } from "../../ext/host/main/engine-authorization"
+import { credentialsPublished } from "../../ext/host/main/sidecar-credentials"
 
 let closeProxy: (() => Promise<void>) | undefined
 const sandbox = engineSandbox()

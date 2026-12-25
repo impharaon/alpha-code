@@ -527,7 +527,7 @@ const GOLDEN_DIGEST: &str = "f041d46f724cbb380f7ecec893dcdafb541a0c8b6b665efc11f
 
 /// The preinstalled seed packages the desktop ships, each with the `treeDigest` the kernel
 /// computed for its tree.
-const PREINSTALL_SEED: &str = include_str!("../../../../../packages/ui-mac/resources/catalog-v2/preinstall-seed.json");
+const PREINSTALL_SEED: &str = include_str!("../../../../tests/samples/catalog-v2/preinstall-seed.json");
 
 fn archive_of(tree: &serde_json::Value) -> Vec<ArchiveEntry> {
     let text = |node: &serde_json::Value, key: &str| node[key].as_str().unwrap().to_owned();

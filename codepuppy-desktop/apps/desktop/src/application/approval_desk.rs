@@ -43,6 +43,7 @@ use codepuppy_permissions::egress_documents::{
     append_passes,
 };
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, canonical_permission_fingerprint};
+use codepuppy_permissions::partitions::partitions_of;
 use codepuppy_permissions::rules::{ExecutionContext, RuleEffect, SavedAt, persistable_rules_for_call};
 use codepuppy_permissions::{
     Command as PermissionsCommand, DecisionState, DomainError as PermissionsError, PermissionsService, RequestKind,
@@ -60,7 +61,6 @@ pub use codepuppy_permissions::{ApprovalReplyPort, can_remember};
 pub use codepuppy_session::{ControlFailure, EngineControl, EngineControlPort, controls_of};
 
 use crate::composition::egress::{EgressListener, KnownDestinations, NotListening};
-use crate::composition::local::{is_remembered, partitions_of, persist_rules_in};
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -83,6 +83,9 @@ pub struct ApprovalOrigin {
     pub project: ProjectId,
     pub workspace: WorkspaceId,
     pub directory: CanonicalDirectory,
+    /// What the engine calls the project, looked up before the desk had the request; `None` where it has none
+    /// of its own.
+    pub engines: Option<ProjectId>,
 }
 
 /// One approval request the engine asked for, with the facts the card shows.
@@ -274,6 +277,8 @@ pub enum ApprovalError {
     Unknown,
     #[error("a decision id could not be minted")]
     NoDecisionId,
+    #[error("the call is not allowed for good any more")]
+    RuleGone,
     #[error(transparent)]
     Permissions(#[from] PermissionsError),
     #[error(transparent)]
@@ -422,10 +427,10 @@ impl ApprovalDesk {
         cards(&self.pending) != before
     }
 
-    /// A request the user answered before, and how: computer use in a chat it was allowed for the
-    /// session in, or a call that was allowed for good. It is answered without asking again.
-    pub fn answered_before(&self, clock: &dyn ClockPort) -> Option<(PresentedApproval, ApprovalChoice)> {
-        self.pending.iter().find_map(|pending| {
+    /// The requests the user answered before, and how: computer use in a chat it was allowed for the
+    /// session in, or a call that was allowed for good. They are answered without asking again.
+    pub fn answered_before(&self, clock: &dyn ClockPort) -> impl Iterator<Item = (PresentedApproval, ApprovalChoice)> {
+        self.pending.iter().filter_map(|pending| {
             let choice = match pending.facts.action {
                 _ if pending.remembered => ApprovalChoice::UnderRule,
                 ApprovalAction::ComputerUse { .. } if self.computer_use.session_allowed(&pending.session, clock) => {
@@ -449,8 +454,8 @@ impl ApprovalDesk {
         }
     }
 
-    /// Looks up whether `account` allowed the pending `request` for good in the project it came from.
-    /// Reads the disk.
+    /// Looks up whether `account` allowed the pending `request` for good in the project it came from. A
+    /// document that cannot be read allows nothing: the user is asked. Reads that document and nothing else.
     pub fn look_up_rule(
         &mut self,
         request: &ApprovalRequestId,
@@ -461,10 +466,8 @@ impl ApprovalDesk {
         let Some(origin) = &pending.origin else { return };
         let workspace_key = origin.workspace.as_str().to_owned();
         let scope = ApprovalScope::Project { project_id: origin.project.clone(), workspace_key };
-        // Under both names of the project, or it was taken back under one of them.
-        let partitions = partitions_of(&scope, account, Some(&origin.directory));
-        pending.remembered = !partitions.is_empty()
-            && partitions.iter().all(|partition| is_remembered(policy, partition, &pending.facts));
+        let partitions = partitions_of(&scope, account, origin.engines.clone());
+        pending.remembered = policy.rules().is_ok_and(|rules| rules.remembers_in(&partitions, &pending.facts));
     }
 
     fn mint_decision(ids: &dyn IdMintPort) -> Result<DecisionId, ApprovalError> {
@@ -504,12 +507,19 @@ impl ApprovalDesk {
         if &target.fence != self.service.fence() {
             return Err(PermissionsError::StaleFence.into());
         }
+        if choice == ApprovalChoice::UnderRule {
+            // The rule may have been taken back since it was looked up. The card then waits for the user.
+            self.look_up_rule(&pending.request, context.account.as_ref(), stores.policy);
+            if !self.get(&pending.request).is_some_and(|pending| pending.remembered) {
+                return Err(ApprovalError::RuleGone);
+            }
+        }
         let fence = target.fence.clone();
         let unresolved = self.journal().unresolved(&pending.request, &fence).cloned();
         let ports = DeskPorts {
             stores: stores.policy,
             facts: pending.facts.clone(),
-            directory: pending.origin.as_ref().map(|origin| origin.directory.clone()),
+            engines: pending.origin.as_ref().and_then(|origin| origin.engines.clone()),
             fingerprint: pending.fingerprint,
             account: context.account.clone(),
             saved_at: SavedAt::from_utc(clock.now_utc()),
@@ -618,8 +628,8 @@ pub(super) const CLOUD_DISPATCH: &str = "plugin:codepuppy-cloud:cloud_dispatch";
 struct DeskPorts<'a> {
     stores: &'a PolicyJsonStores,
     facts: ApprovalFacts,
-    /// The open workspace the call came from.
-    directory: Option<CanonicalDirectory>,
+    /// What the engine calls the project the call came from.
+    engines: Option<ProjectId>,
     fingerprint: PermissionFingerprint,
     account: Option<AccountId>,
     saved_at: SavedAt,
@@ -643,7 +653,7 @@ impl codepuppy_permissions::Ports for DeskPorts<'_> {
         if let (Some(egress), ApprovalAction::NetworkTunnel { destination }) = (&self.egress, &self.facts.action) {
             return egress.remember(destination, self.saved_at.clone());
         }
-        let partitions = partitions_of(scope, self.account.as_ref(), self.directory.as_ref());
+        let partitions = partitions_of(scope, self.account.as_ref(), self.engines.clone());
         if partitions.is_empty() {
             return Ok(());
         }
@@ -651,7 +661,7 @@ impl codepuppy_permissions::Ports for DeskPorts<'_> {
         // document cannot hold is refused rather than widened to the whole tool.
         let rules = persistable_rules_for_call(&self.facts, self.saved_at.clone())
             .map_err(|_| MutationFailure::definite(StorageFailure::Other))?;
-        persist_rules_in(self.stores, &partitions, rules)
+        self.stores.save_rules(&partitions, &rules)
     }
 
     fn reply_once(
@@ -1159,7 +1169,9 @@ impl EgressDesk {
         }
         let sites = match self.documents.read(PolicyDocument::EgressSites)? {
             RawReadOutcome::Missing => EgressSitesDocument::default(),
-            RawReadOutcome::Bytes(bytes) => EgressSitesDocument::decode(&bytes).map_err(|_| StorageFailure::Other)?,
+            RawReadOutcome::Bytes(bytes) => {
+                EgressSitesDocument::decode(&bytes).map_err(|_| StorageFailure::Unreadable)?
+            }
         };
         lock(&self.state).adopt(sites.clone());
         Ok(sites)
@@ -1690,13 +1702,13 @@ mod tests {
         assert_eq!(answer(&mut desk, &card, ApprovalChoice::Session).unwrap().unwrap().scope, ApprovalScope::Session);
         assert_eq!((driver.authorize(&own, &clock), driver.authorize(&own, &clock)), (Ok(()), Ok(())));
         let next = ask(&mut desk, "per_next");
-        assert_eq!(desk.answered_before(&clock), Some((next.clone(), ApprovalChoice::UnderSession)));
+        assert_eq!(desk.answered_before(&clock).next(), Some((next.clone(), ApprovalChoice::UnderSession)));
         answer(&mut desk, &next, ApprovalChoice::UnderSession).unwrap();
 
         // Stopped: the next call is refused, and so is an answer on its way in the user's name.
         let next = ask(&mut desk, "per_after");
         assert_eq!(driver.stop(), 1, "answering under the session gave nothing of its own");
-        assert_eq!((driver.authorize(&own, &clock), desk.answered_before(&clock)), (NO_GRANT, None));
+        assert_eq!((driver.authorize(&own, &clock), desk.answered_before(&clock).next()), (NO_GRANT, None));
         let sent = lock(&replies.sent).len();
         assert_eq!(answer(&mut desk, &next, ApprovalChoice::UnderSession), Err(ComputerUseError::NoGrant.into()));
         assert_eq!((lock(&replies.sent).len(), desk.pending().len()), (sent, 1), "the user is asked");
@@ -1713,5 +1725,65 @@ mod tests {
         answer(&mut desk, &card, ApprovalChoice::Session).unwrap();
         desk.fence_advanced(identity(T2), &clock);
         assert_eq!(driver.authorize(&own, &clock), NO_GRANT);
+    }
+
+    /// A folder of its own for the documents `name` writes.
+    fn written(name: &str) -> PolicyJsonStores {
+        let started = codepuppy_platform::SystemClock::new().now_utc().epoch_millis();
+        let root = DataRoot::new(std::env::temp_dir().join(format!("cp-desk-{started}-{name}"))).unwrap();
+        let layout = DataRootLayout { channel: BuildChannel::Dev, root };
+        crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap().policy
+    }
+
+    #[test]
+    fn a_call_is_not_answered_under_a_rule_that_was_taken_back_after_it_was_looked_up() {
+        let policy = written("late");
+        let clock = ManualClock::starting_at(UtcTimestamp::from_epoch_millis(1_765_000_000_000));
+        let replies = Arc::new(Replies::default());
+        let port: Arc<dyn ApprovalReplyPort> = replies.clone();
+        let mut desk = ApprovalDesk::new(host_fence(), None);
+        let origin = ApprovalOrigin {
+            project: ProjectId::new("prj_1").unwrap(),
+            workspace: WorkspaceId::new("wsp_1").unwrap(),
+            directory: CanonicalDirectory::new("/nowhere/at/all").unwrap(),
+            engines: Some(ProjectId::new("engine-1").unwrap()),
+        };
+        let ask = |desk: &mut ApprovalDesk, name: &str| {
+            let facts = ApprovalFacts {
+                canonical_tool_id: CanonicalToolId::new("builtin::shell").unwrap(),
+                origin: ToolOrigin::Builtin,
+                namespace: None,
+                action: ApprovalAction::Shell { program: "cargo".to_owned() },
+                normalized_resources: vec!["cargo test".to_owned()],
+                binding_evidence_digest: None,
+                workspace_directory: None,
+                target_identity: None,
+            };
+            let request = ApprovalRequestId::new(name).unwrap();
+            desk.ask(request.clone(), session("ses_a"), facts, name.to_owned(), host_fence(), &clock).unwrap();
+            desk.bind_origin(&request, Some(origin.clone()));
+            desk.look_up_rule(&request, None, &policy);
+            desk.pending().last().unwrap().presented()
+        };
+        let card = ask(&mut desk, "per_1");
+        assert_eq!(desk.answered_before(&clock).next(), None);
+        let always = ApprovalChoice::Always { project: origin.project.clone(), workspace_key: "wsp_1".to_owned() };
+        decide(&mut desk, &card, always, &policy, Some(&port), &clock).unwrap();
+        let card = ask(&mut desk, "per_2");
+        assert_eq!(desk.answered_before(&clock).next(), Some((card.clone(), ApprovalChoice::UnderRule)));
+        decide(&mut desk, &card, ApprovalChoice::UnderRule, &policy, Some(&port), &clock).unwrap();
+        assert_eq!(lock(&replies.sent).len(), 2);
+
+        // The user takes the rule back while the answer is on its way.
+        let card = ask(&mut desk, "per_3");
+        assert_eq!(desk.answered_before(&clock).next(), Some((card.clone(), ApprovalChoice::UnderRule)));
+        let scope = ApprovalScope::Project { project_id: origin.project, workspace_key: "wsp_1".to_owned() };
+        let partitions = partitions_of(&scope, None, origin.engines);
+        policy.take_back_rule(&partitions, "shell", "cargo test").unwrap();
+        let late = decide(&mut desk, &card, ApprovalChoice::UnderRule, &policy, Some(&port), &clock);
+        assert_eq!((late, lock(&replies.sent).len()), (Err(ApprovalError::RuleGone), 2), "nothing is allowed");
+        assert_eq!((desk.answered_before(&clock).next(), desk.pending().len()), (None, 1), "the user is asked");
+        decide(&mut desk, &card, ApprovalChoice::Deny, &policy, Some(&port), &clock).unwrap();
+        assert_eq!(lock(&replies.sent).last(), Some(&"reject"));
     }
 }

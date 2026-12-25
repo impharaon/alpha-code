@@ -1,0 +1,29 @@
+{
+  "schema": "codepuppy.catalog.trust.v1",
+  "sequence": 3,
+  "publishedAt": "2026-07-13T00:00:00.000Z",
+  "expires": "2036-01-01T00:00:00.000Z",
+  "keyId": "dbb0c64c65385d8483d51a63e7c2019d11c2bf616d255c27c0f80daffb036f36",
+  "keys": [
+    {
+      "keyId": "dbb0c64c65385d8483d51a63e7c2019d11c2bf616d255c27c0f80daffb036f36",
+      "publicKey": "MCowBQYDK2VwAyEAMkhLbgMookx2ezQeQCZPjKW3ltC8gS5l10TvroZRnd4=",
+      "status": "active",
+      "notBefore": "2026-07-13T00:00:00.000Z"
+    },
+    {
+      "keyId": "9999999999999999999999999999999999999999999999999999999999999999",
+      "publicKey": "MCowBQYDK2VwAyEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+      "status": "revoked",
+      "notBefore": "2026-01-01T00:00:00.000Z",
+      "notAfter": "2026-07-13T00:00:00.000Z"
+    }
+  ],
+  "revokedTargets": [
+    {
+      "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "reason": "test vector: compromised payload",
+      "revokedAt": "2026-07-13T00:00:00.000Z"
+    }
+  ]
+}

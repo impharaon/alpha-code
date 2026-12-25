@@ -7,14 +7,14 @@ use codepuppy_contracts::models::{
 };
 use serde_json::{Value, json};
 
-use super::{PLATFORM, mid, mref, pid, var};
+use super::{Chat, PLATFORM, mid, mref, pid, var};
 use crate::catalog_wire::{
     BYOK_ADAPTERS, CatalogWireError, MinPlan, Modality, ModelLimits, applied_platform_catalog, assemble_model_catalog,
     byok_adapter, decode_byok_catalog_v2, decode_model_catalog_v4, model_traits_index, project_byok_providers,
 };
-use crate::service::{AccountFacts, CatalogFacts, ModelsService};
+use crate::service::{AccountFacts, CatalogFacts};
 use crate::variants::{ReasoningScalar, VariantError};
-use crate::{CatalogError, Command, EngineModelsSnapshot, RegistrationSource};
+use crate::{CatalogError, ChoiceSource, Command, EngineModelsSnapshot, RegistrationSource};
 
 pub(super) const V4_PRODUCER: &str = include_str!(
     "../../../../../packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v4/fixtures/producer/model-catalog.json"
@@ -286,7 +286,7 @@ fn snapshot_for(doc: &Value) -> crate::Snapshot {
     let platform = decode_v4(doc).unwrap();
     let byok = decode_byok(&byok()).unwrap();
     let registered = platform.models.iter().map(|model| mref(PLATFORM, model.id.as_str())).collect();
-    let mut models = ModelsService::new(Box::new(Fixed(registered)), AccountEpoch::new(1));
+    let mut models = Chat::new(Box::new(Fixed(registered)), AccountEpoch::new(1));
     models.refresh().unwrap();
     let facts = CatalogFacts {
         platform_provider_id: Some(pid(PLATFORM)),
@@ -329,13 +329,13 @@ fn choices_carry_catalog_traits_for_badges() {
 
 /// A signed-in host with the V4 catalog, the BYOK catalog and one keyed BYOK provider, all models
 /// registered by the engine.
-fn refreshed_service() -> ModelsService {
+fn refreshed_service() -> Chat {
     let platform = decode_v4(&v4()).unwrap();
     let byok = decode_byok(&byok()).unwrap();
     let mut registered: Vec<EngineModelRef> =
         platform.models.iter().map(|model| mref(PLATFORM, model.id.as_str())).collect();
     registered.push(mref("deepseek-byok", "deepseek-v4-pro"));
-    let mut models = ModelsService::new(Box::new(Fixed(registered)), AccountEpoch::new(1));
+    let mut models = Chat::new(Box::new(Fixed(registered)), AccountEpoch::new(1));
     models.refresh().unwrap();
     let start = CatalogFacts {
         platform_provider_id: None,
@@ -383,11 +383,31 @@ fn an_arriving_platform_catalog_replaces_the_platform_models_and_nothing_else() 
     assert_eq!(bare.catalog.unwrap().default_platform_model, None, "no default is made up");
 }
 
+/// The producer: the desktop that is shipped today declares the platform model of new chats in its bundle.
+#[test]
+fn a_new_chat_without_a_saved_default_runs_on_the_model_the_desktop_ships_as_the_default() {
+    const BUNDLE: &str = include_str!("../../../../../packages/ext/host/main/codepuppy-models.json");
+    let bundle: Value = serde_json::from_str(BUNDLE).unwrap();
+    assert_eq!(bundle["defaultPlatformModel"], crate::DEFAULT_PLATFORM_MODEL);
+
+    let mut models = refreshed_service();
+    models.apply(Command::CatalogChanged(CatalogFacts::shipped())).unwrap();
+    assert_eq!(models.snapshot().executable_target, None, "nothing is offered before the platform's catalog is here");
+    let snapshot = models.apply(Command::PlatformCatalogArrived(decode_v4(&v4()).unwrap())).unwrap();
+    assert_eq!(snapshot.source, Some(ChoiceSource::PlatformDefault));
+    assert_eq!(
+        snapshot.executable_target.as_ref().unwrap().engine_ref(),
+        mref(PLATFORM, crate::DEFAULT_PLATFORM_MODEL)
+    );
+    let snapshot = models.apply(Command::PlatformCatalogArrived(v4_without(crate::DEFAULT_PLATFORM_MODEL))).unwrap();
+    assert_eq!(snapshot.executable_target, None, "another one is never put in its place");
+}
+
 #[test]
 fn ac07_a_refresh_that_drops_the_chosen_platform_model_keeps_the_choice_and_never_sends_on_another() {
     let mut models = refreshed_service();
     let chosen = ModelKey { source: ModelSource::Platform, provider_id: pid(PLATFORM), model_id: mid("glm-5.3") };
-    let ready = models.apply(Command::Select(chosen.clone())).unwrap();
+    let ready = models.pick(chosen.clone());
     assert_eq!((ready.executable_target.as_ref(), ready.send_block), (Some(&chosen), None));
 
     let gone = models.apply(Command::PlatformCatalogArrived(v4_without("glm-5.3"))).unwrap().clone();
@@ -420,7 +440,7 @@ fn ac07_a_platform_refresh_never_revokes_a_direct_providers_model() {
     let mut models = refreshed_service();
     let own =
         ModelKey { source: ModelSource::Byok, provider_id: pid("deepseek-byok"), model_id: mid("deepseek-v4-pro") };
-    models.apply(Command::Select(own.clone())).unwrap();
+    models.pick(own.clone());
     let snapshot = models.apply(Command::PlatformCatalogArrived(v4_without("deepseek-v4-pro"))).unwrap();
     assert_eq!((snapshot.executable_target.as_ref(), snapshot.send_block), (Some(&own), None));
 }

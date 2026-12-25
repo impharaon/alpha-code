@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import type { McpViewOwner } from "../shared/mcp-app"
-import type { McpRuntimeRequest } from "./mcp-runtime-message"
+import type { McpRuntimeRequest } from "../../../ext/host/main/mcp-runtime-message"
 import { createMcpAppServices, mcpAppBindingKey, mcpToolIconsOf } from "./mcp-app-services"
 
 // #1886 r6 Major 2: every App call goes to the Location of the view's own project. Red if a second project that uses the

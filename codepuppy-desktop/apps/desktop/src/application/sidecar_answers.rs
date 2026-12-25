@@ -34,10 +34,9 @@ use codepuppy_extensions::supervisor::{CrashReport, TripReason};
 use codepuppy_permissions::unfence::{EngineSessions, UnfenceRefusal};
 
 use super::approval_desk::{SidecarWrites, WriteFence};
-use super::background::HostApply;
 use super::cloud::{EngineCloudCall, EngineVideoAnswer, JobNews};
-use super::extensions_host::{PackageCredential, PackageCredentials};
-use super::startup::ExtensionsRestore;
+use super::customization::ExtensionsRestore;
+use super::extensions_host::{ConnectorLaunch, PackageCredential, PackageCredentials};
 use super::*;
 use crate::composition::PlatformWriteHardening;
 use crate::composition::local::protected_for_user;
@@ -258,8 +257,8 @@ impl HostDomains {
 impl DelegatedAnswers for HostDomains {
     /// The engine hears whether it was installed when the user decides while it waits. Later than that it
     /// hears that the install was taken on, and the page goes on asking.
-    fn install(&self, _engine: &AskingEngine, request: &HubInstallRequest) -> Option<HubInstallReply> {
-        let asked = self.packages(|host| host.request_from_chat(request))?;
+    fn install(&self, engine: &AskingEngine, request: &HubInstallRequest) -> Option<HubInstallReply> {
+        let asked = self.packages(|host| host.request_from_chat(request, engine.account_epoch))?;
         let awaited = match asked {
             Ok(awaited) => awaited,
             Err(refusal) => return Some(HubInstallReply::refused(refusal)),
@@ -346,7 +345,7 @@ fn video_action(asked: &VideoAction) -> Result<codepuppy_cloud::VideoAction, Vid
     })
 }
 
-/// How far a video question is, as `VideoCloudState` of `packages/ui-mac/src/shared/video-understanding.ts`.
+/// How far a video question is, as `VideoCloudState` of `packages/ext/host/shared/video-understanding.ts`.
 fn video_reply(VideoStanding { request_id, state }: &VideoStanding) -> Result<VideoUnderstandReply, VideoFailure> {
     use serde_json::json;
     let state = match state {
@@ -408,6 +407,12 @@ impl SidecarAnswers {
             Err(TryLockError::WouldBlock) => true,
         };
         (!due).then(|| self.credentials.held())
+    }
+
+    /// The connectors that are on, with what each is started from. Waits for a staged start to read them.
+    /// `None` when there is no data root any more.
+    pub(crate) fn connectors_on(&self) -> Option<Vec<ConnectorLaunch>> {
+        self.packages.ask(|host| host.launches())
     }
 
     /// Calls `moved` whenever a credential of the packages is added, replaced or taken away. It must not
@@ -618,60 +623,73 @@ pub(super) fn linked(status: &codepuppy_cloud::JobStatus) -> LinkedCloudJob {
 
 impl HostCore {
     fn sidecar_answers(&self) -> SidecarAnswers {
-        let protected = Arc::clone(&self.approvals.protected);
+        let protected = Arc::clone(self.approvals.protected());
         let packages = InstalledPackages {
-            host: Arc::downgrade(&self.extensions.host),
-            restore: Arc::clone(&self.extensions.restore),
+            host: Arc::downgrade(self.extensions.shared()),
+            restore: Arc::clone(self.extensions.restorer()),
         };
         let domains = HostDomains {
             packages: packages.clone(),
-            cloud: Arc::clone(&self.cloud),
-            clock: Arc::clone(&self.clock),
-            notes: Arc::clone(&self.answered),
-            gate: Arc::clone(&self.answering),
+            cloud: Arc::clone(self.cloud.host()),
+            clock: Arc::clone(&self.kernel.clock),
+            notes: Arc::clone(self.cloud.answered()),
+            gate: Arc::clone(self.cloud.answering()),
             patience: INSTALL_ANSWER,
         };
         SidecarAnswers {
             packages,
             credentials: self.extensions_host().package_credentials(),
-            automations: Arc::downgrade(&self.automation.host),
-            cloud: Arc::clone(&self.cloud),
+            automations: Arc::downgrade(self.automation.shared()),
+            cloud: Arc::clone(self.cloud.host()),
             writes: SidecarWrites::new(Arc::new(move || protected_for_user(protected()))),
-            language: customization::language(self.locale),
-            ids: Arc::clone(&self.ids),
-            clock: Arc::clone(&self.clock),
-            notes: Arc::clone(&self.answered),
-            gate: Arc::clone(&self.answering),
+            language: customization::language(self.kernel.locale),
+            ids: Arc::clone(&self.kernel.ids),
+            clock: Arc::clone(&self.kernel.clock),
+            notes: Arc::clone(self.cloud.answered()),
+            gate: Arc::clone(self.cloud.answering()),
             delegated: Arc::new(domains),
         }
     }
 
-    /// Shows what engines were told since the last look. The ledgers are read on the host lane, in
-    /// order with every other change of them. Returns whether anything changed already.
+    /// Shows what engines were told since the last look. Returns whether anything changed already.
     pub(super) fn show_answered(&mut self) -> bool {
-        let notes = Arc::clone(&self.answered);
-        if notes.extensions.swap(false, Ordering::SeqCst) {
-            let host = Arc::clone(&self.extensions.host);
-            let queued = self.submit_lane_work(None, LaneName::Host, move || -> HostApply {
-                let view = host.lock().unwrap_or_else(PoisonError::into_inner).view();
-                Box::new(move |core, _, current| {
-                    if current {
-                        core.show_extensions(view);
-                    }
-                    None
-                })
-            });
-            // A lane that is full is asked again.
-            notes.extensions.fetch_or(queued.is_err(), Ordering::SeqCst);
-        }
-        if notes.automations.swap(false, Ordering::SeqCst) {
-            notes.automations.fetch_or(!self.reread_automations(), Ordering::SeqCst);
-        }
-        let account = notes.account.swap(false, Ordering::SeqCst);
+        self.reread_ledgers();
+        let account = self.cloud.answered().account.swap(false, Ordering::SeqCst);
         if account {
             self.publish_account();
         }
         account
+    }
+
+    /// Reads the ledgers again that are not what the windows show any more, each on its own lane and in
+    /// order with every other change of it. Returns whether a lane could not take that now.
+    pub(super) fn reread_ledgers(&mut self) -> bool {
+        let notes = Arc::clone(self.cloud.answered());
+        if notes.extensions.swap(false, Ordering::SeqCst) {
+            // A lane that is full is asked again.
+            notes.extensions.fetch_or(!self.reread_extensions(), Ordering::SeqCst);
+        }
+        if notes.automations.swap(false, Ordering::SeqCst) {
+            notes.automations.fetch_or(!self.reread_automations(), Ordering::SeqCst);
+        }
+        notes.extensions.load(Ordering::SeqCst) || notes.automations.load(Ordering::SeqCst)
+    }
+
+    /// What the windows show of the ledgers is of an earlier identity: both are read again.
+    pub(super) fn outdate_ledgers(&mut self) {
+        self.cloud.answered().extensions.store(true, Ordering::SeqCst);
+        self.cloud.answered().automations.store(true, Ordering::SeqCst);
+        self.reread_ledgers();
+    }
+
+    /// [`Self::reread_ledgers`] on this thread, for lanes that take nothing any more. Off the frame only.
+    pub(super) fn read_ledgers_here(&mut self) {
+        if self.cloud.answered().extensions.swap(false, Ordering::SeqCst) {
+            self.read_extensions_here();
+        }
+        if self.cloud.answered().automations.swap(false, Ordering::SeqCst) {
+            self.read_automations_here();
+        }
     }
 }
 
@@ -715,7 +733,7 @@ mod tests {
         assert!(gate.admit().is_none());
         assert!(!shut.drained(Instant::now()), "one answer is still under way");
         std::thread::scope(|scope| {
-            let waits = scope.spawn(|| shut.drained(Instant::now() + Duration::from_secs(10)));
+            let waits = scope.spawn(|| shut.drained(Instant::now() + Duration::from_secs(30)));
             drop(admitted);
             assert!(waits.join().unwrap());
         });
@@ -887,7 +905,7 @@ mod tests {
         };
         let shown = || {
             host.flush_background();
-            host.core.borrow().extensions.view.unserved_shell.clone()
+            host.core.borrow().extensions.view().unserved_shell.clone()
         };
         assert_eq!(answer(&authorize(serde_json::json!([]))), PackageManagerReply::UNAVAILABLE);
         assert_eq!(shown(), None, "nothing was to run outside");

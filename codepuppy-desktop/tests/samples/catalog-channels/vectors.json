@@ -1,0 +1,77 @@
+{
+  "_note": "机器可读索引:A 侧合同测试按 expected 断言。签名 = ed25519 over exact file bytes。由 scripts/gen-channel-testvectors.mjs 生成,勿手工编辑。",
+  "signingPublicKeySpkiDerB64": "MCowBQYDK2VwAyEAMkhLbgMookx2ezQeQCZPjKW3ltC8gS5l10TvroZRnd4=",
+  "keyId": "dbb0c64c65385d8483d51a63e7c2019d11c2bf616d255c27c0f80daffb036f36",
+  "payload": {
+    "file": "payload.catalog.json",
+    "sha256": "3231f8313148f04dc1c67835a521bff9e5acc743c59ad0011b981b34cd7a4cf7",
+    "bytes": 3221,
+    "sigFile": "payload.catalog.json.sig",
+    "expected": "verify=true"
+  },
+  "cases": [
+    {
+      "file": "stable.json",
+      "expected": "verify=true, schema=pass, accept as stable (before 2036-01-01)"
+    },
+    {
+      "file": "stable.tampered.json",
+      "expected": "verify=false — MUST reject"
+    },
+    {
+      "file": "stable.expired.json",
+      "expected": "verify=true, schema=pass, but expired — MUST reject"
+    },
+    {
+      "file": "mixmatch.dev-as-stable.json",
+      "expected": "verify=true, schema=pass, but doc.channel=dev — MUST reject when requested as stable"
+    },
+    {
+      "file": "trust.json",
+      "expected": "verify=true (self key); key 99999999… is revoked; revokedTargets contains dddddddd…"
+    },
+    {
+      "file": "snapshot.json",
+      "expected": "verify=true, schema=pass; entries pin trust.json/stable.json exact bytes+sequence (R13 positive)"
+    },
+    {
+      "file": "snapshot.member-mismatch.json",
+      "expected": "verify=true, schema=pass, but entries.stable.sha256 != actual stable.json bytes — MUST reject stable (R13)"
+    },
+    {
+      "file": "snapshot.entry-missing.json",
+      "expected": "verify=true, schema=pass, but stable.json exists with no snapshot entry — MUST reject stable (R13)"
+    },
+    {
+      "file": "snapshot.sequence-mismatch.json",
+      "expected": "verify=true, schema=pass, hash pins bytes but entries.stable.sequence=999 != doc sequence — MUST reject stable (R13)"
+    },
+    {
+      "file": "advisories.json",
+      "expected": "verify=true, schema=pass, internally consistent; adv-vector-active blocks skill:vector-demo activation; adv-vector-withdrawn does NOT block (rationale retained)"
+    },
+    {
+      "file": "advisories.duplicate-id.json",
+      "expected": "verify=true, schema=pass, but duplicate advisoryId — MUST reject whole doc (R14)"
+    },
+    {
+      "file": "advisories.active-with-withdrawnAt.json",
+      "expected": "verify=true, schema=pass, but active record has withdrawnAt — MUST reject whole doc (R14)"
+    },
+    {
+      "file": "advisories.withdrawn-without-withdrawnAt.json",
+      "expected": "verify=true, schema=pass, but withdrawn record lacks withdrawnAt — MUST reject whole doc (R14)"
+    },
+    {
+      "file": "advisories.dangling-supersededby.json",
+      "expected": "verify=true, schema=pass, but supersededBy points at unknown advisoryId — MUST reject whole doc (R14)"
+    },
+    {
+      "file": "advisories.sha-without-domain.json",
+      "expected": "verify=true, schema=pass, but sha256 without digestDomain — MUST reject whole doc (R14)"
+    },
+    {
+      "_matching": "consumer matching semantics (A-side #315): catalogId exact-match authorizes block; adv-vector-digest-scoped blocks ONLY when aggregate-files digest equals aaaa…; withdrawn records never block; name is display-only (never an authorization key); when multiple records match, ANY active one blocks"
+    }
+  ]
+}

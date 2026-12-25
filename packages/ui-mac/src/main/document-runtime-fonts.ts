@@ -1,1 +1,1 @@
-export { prepareDocumentFonts, prepareDocumentProfile } from "../shared/document-runtime-fonts"
+export { prepareDocumentFonts, prepareDocumentProfile } from "../../../ext/host/shared/document-runtime-fonts"

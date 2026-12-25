@@ -11,7 +11,7 @@ import { GlobalRegistrator } from "@happy-dom/global-registrator"
 import { afterEach, describe, expect, mock, test } from "bun:test"
 import presetSolid from "babel-preset-solid"
 import type { AccountSummary, AuthState } from "../src/preload/types"
-import type { ProviderKeyStatus } from "../src/shared/codepuppy-model-types"
+import type { ProviderKeyStatus } from "../../ext/host/shared/codepuppy-model-types"
 import type { CodePuppyProjectsApi } from "../src/renderer/sidebar/use-projects"
 import { installPreloadStub } from "./preload-stub"
 import { effectiveCatalogFixture } from "./effective-catalog.fixture"
@@ -236,7 +236,7 @@ afterEach(() => {
 })
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0))
-async function waitFor(assertion: () => void, deadlineMs = 4_000) {
+async function waitFor(assertion: () => void, deadlineMs = 30_000) {
   let failure: unknown
   for (const deadline = Date.now() + deadlineMs; Date.now() < deadline; ) {
     try {

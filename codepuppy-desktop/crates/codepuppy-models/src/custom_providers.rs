@@ -104,6 +104,11 @@ pub enum CustomProviderError {
     UnknownProvider(String),
     #[error("custom providers are not loaded yet")]
     NotLoaded,
+    #[error("the stored custom providers cannot be read now")]
+    Unreadable,
+    /// Reading them again changes nothing; they have to be set aside first.
+    #[error("the stored custom providers are damaged")]
+    Damaged,
 }
 
 /// The digest of everything the engine projection reads from custom providers. Equal digests mean

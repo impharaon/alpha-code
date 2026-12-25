@@ -56,6 +56,7 @@ fn history(
         execution,
         inbox: Vec::new(),
         last_agent: None,
+        last_model: None,
     }
 }
 

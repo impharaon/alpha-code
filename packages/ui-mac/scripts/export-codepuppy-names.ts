@@ -19,10 +19,10 @@ import { effectiveName, normalizedName } from "../../core/src/tool/runtime"
 import { ToolClass } from "../../schema/src/codepuppy-tool-policy"
 import { ToolAuthority } from "../../schema/src/tool-identity"
 import { CLOUD_NATIVE_TOOLS, isCloudNativeTool } from "../../schema/src/codepuppy-cloud-tools"
-import { CODEPUPPY_AGENT_TEXT } from "../src/main/codepuppy-agents"
-import catalog from "../src/main/codepuppy-models.json"
+import { CODEPUPPY_AGENT_TEXT } from "../../ext/host/main/codepuppy-agents"
+import catalog from "../../ext/host/main/codepuppy-models.json"
 import { CLOUD_MCP_TOOLS } from "../src/main/fixtures/cloud-mcp-tools"
-import { CODEPUPPY_OFFICE_CONNECTORS } from "../src/shared/office-advisories"
+import { CODEPUPPY_OFFICE_CONNECTORS } from "../../ext/host/shared/office-advisories"
 
 export type CodepuppyNames = {
   serverKeys: string[]
@@ -44,7 +44,7 @@ const MODEL_FUNCTION_NAME = /^[a-z0-9_-]{1,64}$/
 
 type OfficeManifest = { formats: Record<string, { tools: Array<{ name: string }> }> }
 // #1882: the real tools_for() sample (product instance is generated only); see its PROVENANCE.txt.
-const OFFICE_TOOLS = join(import.meta.dir, "../src/main/fixtures/office-mcp/tools.json")
+const OFFICE_TOOLS = join(import.meta.dir, "../../ext/test-fixtures/office-mcp/tools.json")
 
 /** 引擎给 MCP 工具起的模型函数名(packages/core/src/tool/mcp.ts 的 `name(server, tool)` 同式)。 */
 const mcpToolName = (server: string, tool: string) => effectiveName({ name: tool, options: { namespace: normalizedName({ name: server }) } })

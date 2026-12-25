@@ -253,8 +253,12 @@ fn an_open_wallet_says_where_it_is_and_only_while_its_account_is_shown() {
     let open = ViewProps { wallet: Some(address.to_owned()), ..props(signed_in(None, false)) };
     let drawn = runtime(&open, Locale::ZhCn);
     assert_eq!(element(&drawn, "account/wallet-address").text.as_deref(), Some(address));
-    assert!(drawn.find("account/wallet-not-drawn").is_some());
+    assert!(drawn.find(WALLET_VIEW_KEY).is_some(), "its page has a place");
+    let close = UiIntent::Command(CLOSE_WALLET_COMMAND);
+    assert_eq!(intent_action(&open, close), Some(FeatureAction::CloseWallet));
     let gone = ViewProps { state: AccountViewState::SignedOut, ..open };
     assert!(runtime(&gone, Locale::ZhCn).find("account/wallet-address").is_none());
-    assert!(runtime(&props(signed_in(None, false)), Locale::ZhCn).find("account/wallet-address").is_none());
+    let closed = props(signed_in(None, false));
+    assert!(runtime(&closed, Locale::ZhCn).find("account/wallet-address").is_none());
+    assert_eq!(intent_action(&closed, close), None);
 }

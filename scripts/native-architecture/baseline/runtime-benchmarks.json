@@ -2,7 +2,7 @@
   "version": 1,
   "status": "draft",
   "platforms": ["macOS-arm64","Windows-x64"],
-  "builds": ["optimizedLegacy","legacy267","native267","native267RustAi"],
+  "builds": ["native267","native267RustAi"],
   "startup": ["cold","warm"],
   "pluginCounts": [0,10,50,100],
   "combined": {"plugins":100,"connectors":30,"providers":20,"message":"你好"},
@@ -20,6 +20,7 @@
     "repeatToolAcquire":["ToolRequested","LeaseAcquired"],
     "repeatTool":["ToolRequested","ToolCompleted"]
   },
+  "engineDurationsMs":{"enginePermission":["engine.permission.v1","durationUs"]},
   "metrics": ["treeMemoryBytes","cpuTimeMs","processCount","connectionCount","snapshotHits","manifestScans","releases","failures","timeouts"],
   "minimumRuns": 3,
   "percentileMinSamples": {"p50":3,"p95":20},

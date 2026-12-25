@@ -3,8 +3,8 @@
 
 use std::sync::Arc;
 
-use codepuppy_ui::components::{IconButton, Menu, MenuItem, RailEmpty, RailPage};
-use codepuppy_ui::{ActionListButton, DiffLine, DiffLineTint, DiffRow, IconName, Message, Node, nodes};
+use codepuppy_ui::components::{IconButton, InlineNotice, Menu, MenuItem, RailEmpty, RailPage};
+use codepuppy_ui::{ActionListButton, DiffLine, DiffLineTint, DiffRow, IconName, Message, Node, Tone, nodes};
 
 use crate::{
     CHANGES_KEY, ChangeAction, ChangedFileView, DiffLineKind, FeatureAction, HUNKS_KEY, REVIEW_MENU_KEY,
@@ -101,9 +101,18 @@ fn changes(props: &ViewProps) -> Vec<Node> {
     }];
     let shows_selected =
         props.selected_change.as_ref().is_some_and(|path| changes.iter().any(|change| &change.path == path));
-    if shows_selected && !props.hunks.is_empty() {
-        let label_message = Message::WorkspaceDiffLabel.key();
-        nodes.push(Node::Diff { key: HUNKS_KEY, label_message, rows: rows(&props.hunks), notes: None });
+    if shows_selected && (!props.hunks.is_empty() || props.omitted_diff_lines > 0) {
+        if !props.hunks.is_empty() {
+            let label_message = Message::WorkspaceDiffLabel.key();
+            nodes.push(Node::Diff { key: HUNKS_KEY, label_message, rows: rows(&props.hunks), notes: None });
+        }
+        if props.omitted_diff_lines > 0 {
+            nodes.push(
+                InlineNotice::new("workspace/hunks-omitted", Tone::Warning, format!("… +{}", props.omitted_diff_lines))
+                    .title(Message::WorkspaceDiffOmitted)
+                    .into(),
+            );
+        }
     }
     nodes
 }

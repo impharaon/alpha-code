@@ -401,7 +401,11 @@ fn ready(props: &ViewProps, format: PreviewFormat, integrity: Option<IntegrityBa
         PreviewBodyView::Text { text, more, laid } => {
             let note = match laid {
                 _ if *more => Some(Message::WorkspacePreviewExcerpt),
-                TextLaid::Table { more: true, .. } => Some(Message::WorkspacePreviewRowsCut),
+                TextLaid::Table { more: true, more_columns: true, .. } => {
+                    Some(Message::WorkspacePreviewRowsAndColumnsCut)
+                }
+                TextLaid::Table { more: true, more_columns: false, .. } => Some(Message::WorkspacePreviewRowsCut),
+                TextLaid::Table { more: false, more_columns: true, .. } => Some(Message::WorkspacePreviewColumnsCut),
                 TextLaid::Tree { more: true, .. } => Some(Message::WorkspacePreviewPartShown),
                 TextLaid::NoJson => Some(Message::WorkspacePreviewNoJson),
                 TextLaid::Lines | TextLaid::Page(_) | TextLaid::Table { .. } | TextLaid::Tree { .. } => None,

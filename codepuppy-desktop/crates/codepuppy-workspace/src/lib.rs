@@ -27,7 +27,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 pub use work::{
-    ChangedPart, DRAFT_ROWS, DraftKey, FileDraft, LineChange, ParkedPage, SaveState, TypedLine, WindowWork,
+    ChangedPart, DRAFT_ROWS, DraftKey, FileDraft, FileRevision, LineChange, ParkedPage, SaveRecord, SaveState,
+    TypedLine, WindowWork, missing_unsaved_entries,
 };
 
 pub use app_state::{
@@ -67,7 +68,8 @@ pub use review::{
 pub use review_lines::{ReviewNote, TurnPatches, TurnReview, line_row};
 pub use terminal::{TERMINAL_COLORS, TERMINAL_LINES, TerminalScreen, TerminalSelect, TerminalShown};
 pub use terminal_input::{
-    MouseAct, MouseButton, MouseEncoding, MouseReports, TerminalKey, TerminalModes, TerminalMods,
+    MouseAct, MouseButton, MouseEncoding, MouseReports, TERMINAL_INPUT_CHUNK, TerminalInput, TerminalKey,
+    TerminalModes, TerminalMods,
 };
 pub use unsaved::UnsavedFiles;
 
@@ -235,7 +237,7 @@ impl<P> std::fmt::Debug for WorkspaceService<P> {
 /// still runs.
 fn keep_unsaved(all: &mut BTreeMap<WindowId, WindowWork>, window: WindowId) {
     let Some(WindowWork { mut drafts, save, .. }) = all.remove(&window) else { return };
-    if save != SaveState::Saving {
+    if save.state != SaveState::Saving {
         drafts.retain(|_, draft| draft.is_changed());
     }
     if !drafts.is_empty() {
@@ -326,7 +328,7 @@ impl<P: Ports + WorkspaceFsPorts> WorkspaceService<P> {
         if all.get(&window).is_some_and(|work| work.drafts.contains_key(key)) {
             return false;
         }
-        let settled = all.values_mut().filter(|work| work.closed && work.save != SaveState::Saving);
+        let settled = all.values_mut().filter(|work| work.closed && !work.is_saving());
         let of_earlier = || Some(earlier.remove(earlier.iter().rposition(|(of, _)| of == key)?).1);
         let Some(draft) = settled.rev().find_map(|work| work.drafts.remove(key)).or_else(of_earlier) else {
             return false;
@@ -465,10 +467,10 @@ impl<P: Ports + WorkspaceFsPorts> WorkspaceService<P> {
 /// What a window is in the middle of on its workspace page: what its one typed line is for, the files
 /// it changed and has not saved, and the pages of the workspaces it left and may come back to.
 mod work {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use codepuppy_contracts::entities::{CanonicalDirectory, WorkspaceId};
-    use codepuppy_contracts::primitives::LeaseId;
+    use codepuppy_contracts::primitives::{LeaseId, Sha256Digest};
 
     use crate::files::{FileError, FileRecoveryAction, FileSave, SaveOutcome};
     use crate::line_diff::changed;
@@ -509,6 +511,58 @@ mod work {
         Unconfirmed,
     }
 
+    /// Whole-file revision used to match a save record against a shown preview.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum FileRevision {
+        /// SHA-256 of the whole file's bytes (when the preview read the entire file).
+        Content(Sha256Digest),
+        /// Whole-file filesystem revision stamp (when the preview only read a 4 MiB excerpt).
+        Disk(Sha256Digest),
+    }
+
+    /// What the last save of a window belongs to: one file, its state, and (when saved) the whole-file revision.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct SaveRecord {
+        pub file: Option<DraftKey>,
+        pub state: SaveState,
+        /// Whole-file content digest of the bytes written when `state == SaveState::Saved`.
+        pub revision: Option<Sha256Digest>,
+        /// Whole-file disk stamp observed when `state == SaveState::Saved`, for truncated previews.
+        pub disk_revision: Option<Sha256Digest>,
+    }
+
+    /// Unsaved file paths under `folder` that are absent from the listed filesystem entries, together with
+    /// existing child folders in `folder` that contain an unsaved descendant.
+    ///
+    /// Each returned missing entry is `(workspace_relative_path, display_name_relative_to_folder)`.
+    pub fn missing_unsaved_entries(
+        folder: &str,
+        listed_files: &BTreeSet<&str>,
+        listed_folders: &BTreeSet<&str>,
+        changed: &BTreeSet<String>,
+    ) -> (BTreeSet<String>, Vec<(String, String)>) {
+        let prefix = if folder.is_empty() { String::new() } else { format!("{folder}/") };
+        let mut dirty_folders = BTreeSet::new();
+        let mut missing = Vec::new();
+        for path in changed {
+            let Some(relative) = path.strip_prefix(&prefix) else { continue };
+            if relative.is_empty() {
+                continue;
+            }
+            if let Some((child_dir, _)) = relative.split_once('/') {
+                let child_folder = format!("{prefix}{child_dir}");
+                if listed_folders.contains(child_folder.as_str()) {
+                    dirty_folders.insert(child_folder);
+                    continue;
+                }
+            }
+            if !listed_files.contains(path.as_str()) {
+                missing.push((path.clone(), relative.to_owned()));
+            }
+        }
+        (dirty_folders, missing)
+    }
+
     /// The page of a workspace as the window left it for another one.
     #[derive(Clone, Debug, Default, PartialEq, Eq)]
     pub struct ParkedPage {
@@ -530,7 +584,7 @@ mod work {
         /// What was typed for the page before the line went elsewhere; it is there again afterwards.
         pub left: String,
         pub drafts: BTreeMap<DraftKey, FileDraft>,
-        pub save: SaveState,
+        pub save: SaveRecord,
         /// It goes with the window's attachment to the workspace.
         pub parked: BTreeMap<WorkspaceId, ParkedPage>,
         /// The window is gone.
@@ -538,6 +592,66 @@ mod work {
     }
 
     impl WindowWork {
+        /// Whether any save is currently in flight in this window.
+        pub fn is_saving(&self) -> bool {
+            self.save.state == SaveState::Saving
+        }
+
+        /// Whether a save of `key` is currently in flight.
+        pub fn is_saving_file(&self, key: &DraftKey) -> bool {
+            self.save.state == SaveState::Saving && self.save.file.as_ref() == Some(key)
+        }
+
+        /// Clears a finished save record belonging to `key`; leaves an in-flight save or another file's
+        /// record untouched.
+        pub fn clear_save_of(&mut self, key: &DraftKey) {
+            if !self.is_saving() && self.save.file.as_ref() == Some(key) {
+                self.save = SaveRecord::default();
+            }
+        }
+
+        /// Save status to show for `shown` (whose whole-file revision is `shown_revision` when ready).
+        /// Status belongs strictly to one file and, for `Saved`, strictly to the saved whole-file revision.
+        pub fn save_for(&self, shown: Option<&DraftKey>, shown_revision: Option<FileRevision>) -> SaveState {
+            let Some(key) = shown else { return SaveState::None };
+            if self.is_saving_file(key) {
+                return SaveState::Saving;
+            }
+            if let Some(draft) = self.drafts.get(key) {
+                return match draft.error() {
+                    Some(FileError::Unconfirmed) => SaveState::Unconfirmed,
+                    Some(_) => SaveState::Failed,
+                    None if draft.is_changed() => {
+                        if self.save.file.as_ref() == Some(key) && self.save.state == SaveState::Failed {
+                            SaveState::Failed
+                        } else {
+                            SaveState::None
+                        }
+                    }
+                    None if self.save.file.as_ref() == Some(key) => match self.save.state {
+                        SaveState::Saved if self.save.revision == Some(Sha256Digest::hash_bytes(&draft.bytes())) => {
+                            SaveState::Saved
+                        }
+                        SaveState::Failed => SaveState::Failed,
+                        SaveState::Unconfirmed => SaveState::Unconfirmed,
+                        _ => SaveState::None,
+                    },
+                    None => SaveState::None,
+                };
+            }
+            if self.save.state == SaveState::Saved && self.save.file.as_ref() == Some(key) {
+                let matches = match shown_revision {
+                    Some(FileRevision::Content(digest)) => self.save.revision == Some(digest),
+                    Some(FileRevision::Disk(stamp)) => self.save.disk_revision == Some(stamp),
+                    None => false,
+                };
+                if matches {
+                    return SaveState::Saved;
+                }
+            }
+            SaveState::None
+        }
+
         /// Whether the window still holds something of `key` that is not in the file.
         pub fn is_changed(&self, key: &DraftKey) -> bool {
             self.drafts.get(key).is_some_and(FileDraft::is_changed)
@@ -552,7 +666,8 @@ mod work {
         /// `knowingly` writes over the version the draft was shown to conflict with, and over no later one.
         /// A save whose outcome is not known is looked up, whatever was typed or asked for since.
         pub fn start_save(&mut self, key: &DraftKey, knowingly: bool) -> Option<FileSave> {
-            let draft = self.drafts.get_mut(key).filter(|_| self.save != SaveState::Saving)?;
+            let saving = self.is_saving();
+            let draft = self.drafts.get_mut(key).filter(|_| !saving)?;
             let save = match &draft.problem {
                 Some(SaveProblem::Unconfirmed(save)) => FileSave { sent: true, ..save.clone() },
                 problem => {
@@ -563,18 +678,30 @@ mod work {
                     FileSave { file: key.clone(), expected: draft.base.clone(), bytes: draft.bytes(), sent: false }
                 }
             };
-            self.save = SaveState::Saving;
+            self.save = SaveRecord { file: Some(key.clone()), state: SaveState::Saving, ..SaveRecord::default() };
             Some(save)
         }
 
         /// The save that was begun never left the window: everything is as before it.
         pub fn save_not_sent(&mut self, key: &DraftKey) {
             let unknown = self.drafts.get(key).is_some_and(|draft| draft.error() == Some(FileError::Unconfirmed));
-            self.save = if unknown { SaveState::Unconfirmed } else { SaveState::Failed };
+            let state = if unknown { SaveState::Unconfirmed } else { SaveState::Failed };
+            self.save = SaveRecord { file: Some(key.clone()), state, ..SaveRecord::default() };
         }
 
         /// Keeps how `save` ended. Whatever was typed stays, and so does why it is not in the file.
         pub fn settle_save(&mut self, save: FileSave, outcome: SaveOutcome) -> Option<FileError> {
+            self.settle_save_at(save, outcome, None)
+        }
+
+        /// Like [`Self::settle_save`], also recording the whole-file `disk_revision` observed after a
+        /// successful save so truncated (>4 MiB) previews still recognize the saved revision.
+        pub fn settle_save_at(
+            &mut self,
+            save: FileSave,
+            outcome: SaveOutcome,
+            disk_revision: Option<Sha256Digest>,
+        ) -> Option<FileError> {
             let problem = match outcome {
                 SaveOutcome::Saved => None,
                 SaveOutcome::Conflict { now } => Some(SaveProblem::Conflict { now }),
@@ -582,11 +709,14 @@ mod work {
                 SaveOutcome::Unconfirmed => Some(SaveProblem::Unconfirmed(FileSave { sent: true, ..save.clone() })),
             };
             let error = problem.as_ref().map(SaveProblem::error);
-            self.save = match error {
+            let state = match error {
                 None => SaveState::Saved,
                 Some(FileError::Unconfirmed) => SaveState::Unconfirmed,
                 Some(_) => SaveState::Failed,
             };
+            let revision = error.is_none().then(|| Sha256Digest::hash_bytes(&save.bytes));
+            let disk_revision = if error.is_none() { disk_revision } else { None };
+            self.save = SaveRecord { file: Some(save.file.clone()), state, revision, disk_revision };
             if let Some(draft) = self.drafts.get_mut(&save.file) {
                 draft.problem = problem;
                 if error.is_none() {
@@ -1009,13 +1139,35 @@ mod work {
         #[test]
         fn what_was_typed_after_a_save_began_is_still_a_change() {
             let (mut work, key) = working("one\n", "two");
+            let other = DraftKey { path: String::from("b.txt"), ..key.clone() };
             let save = work.start_save(&key, false).unwrap();
-            assert_eq!((work.save, work.start_save(&key, true)), (SaveState::Saving, None), "one at a time");
+            assert_eq!(
+                (work.save_for(Some(&key), None), work.start_save(&key, true)),
+                (SaveState::Saving, None),
+                "one at a time"
+            );
+            assert_eq!(work.save_for(Some(&other), None), SaveState::None, "saving status belongs to one file");
             work.drafts.get_mut(&key).unwrap().type_line("three");
             assert_eq!(work.settle_save(save, SaveOutcome::Saved), None);
             let edited = &work.drafts[&key];
-            assert_eq!((edited.is_changed(), work.save), (true, SaveState::Saved));
+            assert_eq!((edited.is_changed(), work.save.state), (true, SaveState::Saved));
+            assert_eq!(work.save_for(Some(&key), None), SaveState::None, "newer unsaved text is not saved");
             assert_eq!(changed_lines(edited), (vec!["two".to_owned()], vec!["three".to_owned()]));
+
+            let next = work.start_save(&key, false).unwrap();
+            let disk_stamp = Sha256Digest::hash_bytes(b"disk-v1");
+            let other_stamp = Sha256Digest::hash_bytes(b"disk-v2");
+            assert_eq!(work.settle_save_at(next, SaveOutcome::Saved, Some(disk_stamp)), None);
+            let saved_rev = FileRevision::Content(Sha256Digest::hash_bytes(b"three\n"));
+            let other_rev = FileRevision::Content(Sha256Digest::hash_bytes(b"outside\n"));
+            assert_eq!(work.save_for(Some(&key), Some(saved_rev)), SaveState::Saved);
+            work.drafts.remove(&key);
+            assert_eq!(work.save_for(Some(&key), Some(saved_rev)), SaveState::Saved);
+            assert_eq!(work.save_for(Some(&key), Some(other_rev)), SaveState::None);
+            assert_eq!(work.save_for(Some(&other), Some(saved_rev)), SaveState::None);
+            assert_eq!(work.save_for(Some(&key), Some(FileRevision::Disk(disk_stamp))), SaveState::Saved);
+            assert_eq!(work.save_for(Some(&key), Some(FileRevision::Disk(other_stamp))), SaveState::None);
+            assert_eq!(work.save_for(Some(&other), Some(FileRevision::Disk(disk_stamp))), SaveState::None);
         }
 
         /// A window that opened `file` and typed `typed` in its first line.
@@ -1032,7 +1184,7 @@ mod work {
             let theirs = |text: &str| SaveOutcome::Conflict { now: Some(text.as_bytes().to_vec()) };
             let save = work.start_save(&key, false).unwrap();
             assert_eq!(work.settle_save(save, theirs("theirs\n")), Some(FileError::ChangedOutside));
-            assert_eq!(work.save, SaveState::Failed);
+            assert_eq!(work.save_for(Some(&key), None), SaveState::Failed);
             let shown = changed_lines(&work.drafts[&key]);
             assert_eq!(shown, (vec!["theirs".to_owned()], vec!["mine".to_owned()]), "the two versions");
 
@@ -1061,17 +1213,38 @@ mod work {
             let (mut work, key) = working("one\n", "two");
             let sent = work.start_save(&key, false).unwrap();
             assert_eq!(work.settle_save(sent.clone(), SaveOutcome::Unconfirmed), Some(FileError::Unconfirmed));
-            assert_eq!(work.save, SaveState::Unconfirmed);
+            assert_eq!(work.save_for(Some(&key), None), SaveState::Unconfirmed);
             work.drafts.get_mut(&key).unwrap().type_line("three");
             for knowingly in [false, true] {
                 let look = work.start_save(&key, knowingly).unwrap();
                 assert_eq!((look.sent, &look.bytes, &look.expected), (true, &sent.bytes, &sent.expected));
                 work.save_not_sent(&key);
-                assert_eq!(work.save, SaveState::Unconfirmed, "it is still not known");
+                assert_eq!(work.save_for(Some(&key), None), SaveState::Unconfirmed, "it is still not known");
             }
             let look = work.start_save(&key, false).unwrap();
             assert_eq!(work.settle_save(look, SaveOutcome::Saved), None);
             assert_eq!(changed_lines(&work.drafts[&key]), (vec!["two".to_owned()], vec!["three".to_owned()]));
+        }
+
+        #[test]
+        fn missing_unsaved_entries_surface_deleted_files_and_mark_existing_parent_folders() {
+            let changed: BTreeSet<String> =
+                ["a.txt", "kept/x.txt", "gone/y.txt", "present.txt"].into_iter().map(str::to_owned).collect();
+            let listed_files = BTreeSet::from(["present.txt"]);
+            let listed_folders = BTreeSet::from(["kept"]);
+            let (dirty_folders, missing) = missing_unsaved_entries("", &listed_files, &listed_folders, &changed);
+            assert_eq!(dirty_folders, BTreeSet::from([String::from("kept")]));
+            assert_eq!(
+                missing,
+                vec![
+                    (String::from("a.txt"), String::from("a.txt")),
+                    (String::from("gone/y.txt"), String::from("gone/y.txt"))
+                ]
+            );
+            let (sub_dirty, sub_missing) =
+                missing_unsaved_entries("kept", &BTreeSet::new(), &BTreeSet::new(), &changed);
+            assert!(sub_dirty.is_empty());
+            assert_eq!(sub_missing, vec![(String::from("kept/x.txt"), String::from("x.txt"))]);
         }
 
         /// The same text would be refused again. Another one may meet a file that is one of the folder by then.

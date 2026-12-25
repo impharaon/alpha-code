@@ -51,7 +51,7 @@ pub use placement::{
     ActiveNativePlacement, NativeBounds, NativePlacementCoordinator, NativeTarget, NativeView, OcclusionChange,
     OverlayKind, PageZoom,
 };
-pub use read::{CheckedRead, MAX_TEXT_PREVIEW_BYTES, ReadCheck, TextLayout};
+pub use read::{CheckedRead, MAX_TEXT_PREVIEW_BYTES, ReadCheck, ReadLimit, ReadPart, TextLayout};
 pub use service::{PreviewDocuments, PreviewService};
 pub use sheet::{JsonLine, JsonTree, JsonValue, TextTable};
 
@@ -461,6 +461,62 @@ pub enum PreviewReadError {
 /// integrity. Proposed name in the module standards, pending its platform implementation.
 pub trait PreviewReadPort: Send + Sync {
     fn read_chunks(&self, grant: &ReadGrant) -> Result<Vec<Vec<u8>>, PreviewReadError>;
+
+    /// Reads granted bytes in chunks, stopping when `cancel` is triggered (`Ok(None)`) or after
+    /// `limit` bytes (`ReadPart::more == true` when more bytes follow).
+    fn read_bounded(
+        &self,
+        grant: &ReadGrant,
+        limit: ReadLimit,
+        cancel: &CancellationToken,
+    ) -> Result<Option<ReadPart>, PreviewReadError> {
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
+        let max = match limit {
+            ReadLimit::Whole => None,
+            ReadLimit::AtMost(max) => Some(max),
+            ReadLimit::ByResolvedName { text_excerpt } => match &grant.resource {
+                PreviewResourceRef::WorkspaceFile { relative_path, .. } => match kind_of_extension(relative_path) {
+                    None => return Ok(Some(ReadPart::default())),
+                    Some(kind) if kind.is_text() => text_excerpt,
+                    Some(_) => None,
+                },
+                _ => None,
+            },
+        };
+        let chunks = self.read_chunks(grant)?;
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
+        let Some(limit) = max else {
+            return Ok(Some(ReadPart { chunks, more: false, ..ReadPart::default() }));
+        };
+        let mut kept = Vec::new();
+        let mut total = 0_u64;
+        let mut more = false;
+        for mut chunk in chunks {
+            let remaining = limit.saturating_sub(total);
+            if remaining == 0 {
+                if !chunk.is_empty() {
+                    more = true;
+                    break;
+                }
+                continue;
+            }
+            let take = usize::try_from(remaining).unwrap_or(usize::MAX).min(chunk.len());
+            if take < chunk.len() {
+                more = true;
+                chunk.truncate(take);
+            }
+            total = total.saturating_add(chunk.len() as u64);
+            kept.push(chunk);
+            if more {
+                break;
+            }
+        }
+        Ok(Some(ReadPart { chunks: kept, more, ..ReadPart::default() }))
+    }
 }
 
 #[cfg(test)]

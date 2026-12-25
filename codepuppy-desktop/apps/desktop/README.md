@@ -8,9 +8,11 @@ in and needs no change of the shell. The look and the measures are those of the 
 | --- | --- | --- |
 | `Page` | the middle | the page of the window (`Surface`): chat, extensions, automations, and the pages of the settings |
 | `Sidebar` | left of the page | where the mode leads: chats, the parts of the center with its packages, automations, or the sections of the settings (`bindings/sidebar.rs` and its folder) |
+| `Account` | foot of the narrow bar | the picture of the account with its menu |
 | `Rail` | right of the chat | files, changes, terminal and preview: the page `Surface::Workspace` |
 | `Tools` | right end of the title bar | what needs a look or offers an action: an update, open problems |
 | `Notices` | lower right corner | why a press, or the work it started, failed |
+| `Approval` | bottom centre, over every page but the chat, which has it above its composer | the one request the project of the window waits for the user for (`ApprovalsView::shown_in`) |
 | `Dialog` | above everything | one question that has to be answered first |
 | `Palette` | above that | the search over chats, files, settings, extensions and commands |
 | `Toasts` | above everything, for a moment | that something went well |

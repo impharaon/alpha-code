@@ -5,6 +5,7 @@
 import catalogJson from "../../../ext/host/main/codepuppy-models.json"
 import { BYOK_ADAPTERS } from "../../../ext/host/main/byok-adapters"
 import { CODEPUPPY_SETTINGS_DEFAULTS } from "../../src/shared/settings-adapters"
+import { installedExtensions } from "./extensions"
 import * as rail from "./rail"
 
 export type Released = { page: string; look: "light" | "dark" }
@@ -30,15 +31,6 @@ const nine = (days: number) => new Date(NOW).setHours(9, 0, 0, 0) + minutes(60 *
 
 // ── main ────────────────────────────────────────────────────────────────────────────────────
 
-/** 「extensions-installed」一页里已安装的包,最后一个是关着的。 */
-const packages = page === "extensions-installed"
-  ? [
-      { id: "package:video", name: "音视频", isOn: true },
-      { id: "package:github", name: "GitHub", isOn: true },
-      { id: "package:dev-kit", name: "开发工具包", isOn: false },
-    ]
-  : []
-
 /** `given` 里没有的能力照样能调用(订阅回退订函数,别的回 `undefined`),并记下名字,好知道画面缺的是哪份数据。 */
 function surface(path: string, given: object): unknown {
   return new Proxy(given as Record<string, unknown>, {
@@ -59,6 +51,7 @@ function surface(path: string, given: object): unknown {
 }
 
 const listen = () => () => {}
+const extensions = installedExtensions(page, NOW)
 const catalog = {
   defaultModel: catalogJson.defaultModel,
   defaultPlatformModel: "deepseek-v4-flash",
@@ -234,15 +227,7 @@ const api = {
     connection: async () => ({ serverKey: "automation", url: "http://127.0.0.1:1" }),
   },
   // 定制中心
-  extensions: {
-    status: async () => packages.map(({ id, name, isOn }) => ({
-      packageId: id, scopeKey: "", v: 1, revision: 1, observedAt: NOW, installed: true, enabled: isOn,
-      operation: { kind: "idle" }, components: [], observation: "current", displayName: name, surface: "package",
-      readiness: { auth: { kind: "not_required" }, connection: { kind: "not_applicable" }, loaded: "loaded" },
-      display: { state: isOn ? "enabled" : "disabled", actions: [] },
-    })),
-    onStatusChanged: listen, discoverExternalCandidates: async () => [],
-  },
+  extensions: { status: async () => extensions.status, onStatusChanged: listen, discoverExternalCandidates: async () => [] },
   ext: {
     hostCode: { view: async () => ({ ok: true, value: [] }) },
     listInstalls: async () => ({ global: [], project: [], warnings: [] }),
@@ -250,16 +235,13 @@ const api = {
     onSessionGrantsEnded: listen,
     factorySkillIds: async () => [],
     inventoryView: async () => ({ catalogVersion: null, catalogChannel: null, rows: [], warnings: [] }),
-    installedPackages: async () => ({
-      ok: true,
-      packages: packages.map(({ id, name, isOn }) => ({
-        packageId: id, desiredState: isOn ? "enabled" : "disabled", installedGraphDigest: `sha256:${"0".repeat(64)}`,
-        displayName: name, rootComponentName: name, version: "1.0.0", origin: null, components: [],
-      })),
-    }),
+    installedPackages: async () => ({ ok: true, packages: extensions.installed }),
+    entityDetail: extensions.detail,
+    packageAuthorization: async () => ({ ok: true, items: [] }),
     nativeSources: async () => ({ ok: true, rows: [] }),
     advisoryActive: async () => ({ ids: [], fresh: true }),
-    remoteCatalog: async () => ({ source: "none", error: "" }),
+    remoteCatalog: async () => extensions.catalog,
+    packageDetail: extensions.packageDetail,
     configHealth: async () => ({ broken: false }),
     checkRuntime: async () => ({ ok: true }),
     officeRuntime: async () => ({ ready: true }),
@@ -267,8 +249,8 @@ const api = {
     onHubViewChanged: listen,
     onSourcesSearchProgress: listen,
     trustCheck: async () => ({ prompted: false, granted: true }),
-    builtinRead: async () => ({ gov: { version: 1, mode: "denylist", agents: { hide: [], disable: [], allow: [], override: {} }, skills: { deny: [], allowFactory: [] }, commands: { override: {} } }, protection: { hard: [], codepuppyInjected: [], confirm: [] }, factoryDenied: [] }),
-    checkPackageUpdates: async () => [],
+    builtinRead: async () => ({ gov: { version: 1, mode: "denylist", skills: { deny: [], allowFactory: [] }, ...extensions.builtin }, protection: { hard: [], codepuppyInjected: [], confirm: ["build"] }, factoryDenied: [] }),
+    checkPackageUpdates: async () => extensions.updates,
   },
 }
 Object.defineProperty(window, "api", { configurable: true, value: surface("", api) })
@@ -331,6 +313,15 @@ const listed = catalog.platformModels.map((item) => ({
   time: { released: NOW },
 }))
 
+/** 引擎自带的助手与它们自己的说明(packages/core/src/plugin/{agent,plan}.ts),和自动化用的内部助手。 */
+const AGENTS = {
+  build: "The default agent. Executes tools based on configured permissions.",
+  explore: "Read-only search agent for broad searches, when an answer means looking across many files, directories, or naming conventions and you only need the conclusion, not the file contents. It works from excerpts rather than whole files, so it finds code but doesn't review or audit it.",
+  general: "General-purpose agent for researching complex questions and executing multi-step tasks. Use this agent to execute multiple units of work in parallel.",
+  plan: "Read-only agent for exploring the codebase and planning work before implementation.",
+  "codepuppy-ask": undefined,
+}
+
 const routes: Array<[string, RegExp, (url: URL, match: RegExpMatchArray) => unknown]> = [
   ["GET", /^\/api\/info$/, () => ({ version: "2.2.5" })],
   ["GET", /^\/api\/location$/, (url) => ({ directory: directoryOf(url), project: project(directoryOf(url)) })],
@@ -350,7 +341,7 @@ const routes: Array<[string, RegExp, (url: URL, match: RegExpMatchArray) => unkn
   ["GET", /^\/api\/form$/, () => ({ data: [] })],
   ["GET", /^\/api\/mcp$/, () => ({ data: [] })],
   ["GET", /^\/api\/mcp\/resource$/, () => ({ data: { resources: [], templates: [] } })],
-  ["GET", /^\/api\/agent$/, () => ({ data: ["build", "codepuppy-ask"].map((id) => ({ id, name: id, mode: "primary", hidden: false, request: { settings: {} }, permissions: [] })) })],
+  ["GET", /^\/api\/agent$/, () => ({ data: Object.entries(AGENTS).map(([id, description]) => ({ id, name: id, description, mode: "primary", hidden: false, request: { settings: {} }, permissions: [] })) })],
   ["GET", /^\/api\/(command|skill)$/, () => ({ data: [] })],
   ["GET", /^\/api\/provider\/([^/]+)$/, (_, m) => ({ data: { id: m[1], name: "Code Puppy", settings: {} } })],
   ["GET", /^\/api\/provider$/, () => ({ data: [{ id: model.providerID, name: "Code Puppy", settings: {} }] })],

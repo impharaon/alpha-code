@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use codepuppy_contracts::entities::{InstallScope, PackageId, ProjectId};
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_extensions::definition::PackageTexts;
@@ -208,6 +210,8 @@ fn package(id: &str, name: Option<&str>, scope: InstallScope, state: PackageRunt
         enabled: true,
         preinstalled: false,
         texts: name.and_then(named),
+        facts: Arc::default(),
+        is_from_catalog: false,
         components: Vec::new(),
     };
     PackageView {
@@ -218,6 +222,9 @@ fn package(id: &str, name: Option<&str>, scope: InstallScope, state: PackageRunt
         quarantined: false,
         awaits_project_trust: false,
         options: Vec::new(),
+        needs_key: false,
+        update: None,
+        is_withdrawn: false,
     }
 }
 

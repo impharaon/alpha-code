@@ -11,6 +11,6 @@
     "jsxImportSource": "solid-js",
     "types": ["bun"]
   },
-  "include": ["src"],
+  "include": ["src", "host/virtual-modules.d.ts"],
   "exclude": ["src/**/*.test.ts", "src/**/*.cases.ts", "src/**/*.harness.ts"]
 }

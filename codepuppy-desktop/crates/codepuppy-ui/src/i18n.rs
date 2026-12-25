@@ -971,22 +971,16 @@ messages! {
         zh: "这个版本读不懂云服务的回答，请更新应用",
         en: "This version doesn’t understand the cloud’s answer. Update the app."
     }
-    CustomizationEmpty = "customization.empty" { zh: "还没有安装扩展", en: "No extensions installed yet" }
-    CustomizationPackagesLabel = "customization.packages.label" { zh: "已安装的扩展", en: "Installed extensions" }
-    CustomizationChannelsLabel = "customization.channels.label" { zh: "扩展类型", en: "Extension types" }
     CustomizationSkills = "customization.skills" { zh: "技能", en: "Skills" }
     CustomizationAgents = "customization.agents" { zh: "助手", en: "Agents" }
     CustomizationConnectors = "customization.connectors" { zh: "连接器", en: "Connectors" }
     CustomizationPackages = "customization.packages" { zh: "扩展包", en: "Packages" }
-    CustomizationSearchLabel = "customization.search.label" { zh: "搜索扩展", en: "Search extensions" }
-    CustomizationSearchPlaceholder = "customization.search.placeholder" { zh: "输入名称或描述", en: "Name or description" }
     CustomizationInstall = "customization.install" { zh: "安装", en: "Install" }
     CustomizationEnable = "customization.enable" { zh: "启用", en: "Enable" }
     CustomizationDisable = "customization.disable" { zh: "停用", en: "Disable" }
-    CustomizationUninstall = "customization.uninstall" { zh: "卸载", en: "Uninstall" }
     CustomizationNeedsAuth = "customization.needs-auth" { zh: "需要授权后才能使用", en: "Needs authorization before use" }
     CustomizationNeedsConsent = "customization.needs-consent" { zh: "需要确认权限后才能使用", en: "Needs permission confirmation before use" }
-    CustomizationAuthorize = "customization.authorize" { zh: "去授权", en: "Authorize" }
+    CustomizationAuthorize = "customization.authorize" { zh: "登录", en: "Sign in" }
     CustomizationProjectTrust = "customization.project-trust" {
         zh: "这个项目自带扩展，你允许后才会加载",
         en: "This project includes its own extensions. They load only after you allow them."
@@ -1001,11 +995,243 @@ messages! {
     }
     CustomizationQuarantineReset = "customization.quarantine.reset" { zh: "重新启用", en: "Turn it back on" }
     CustomizationRefresh = "customization.refresh" { zh: "刷新", en: "Refresh" }
-    CustomizationScopeGlobal = "customization.scope.global" { zh: "全局", en: "Global" }
     CustomizationScopeProject = "customization.scope.project" { zh: "当前项目", en: "This project" }
     CustomizationStatusEnabled = "customization.status.enabled" { zh: "已启用", en: "Enabled" }
     CustomizationStatusDisabled = "customization.status.disabled" { zh: "已停用", en: "Disabled" }
-    CustomizationStatusPendingReload = "customization.status.pending-reload" { zh: "待生效", en: "Takes effect after reload" }
+    CustomizationSearchConnectors = "customization.search.connectors" { zh: "搜索连接器", en: "Search connectors" }
+    CustomizationSearchSkills = "customization.search.skills" { zh: "搜索技能", en: "Search skills" }
+    CustomizationSearchAgents = "customization.search.agents" { zh: "搜索助手", en: "Search agents" }
+    CustomizationSearchPackages = "customization.search.packages" { zh: "搜索扩展包", en: "Search packages" }
+    CustomizationNoMatch = "customization.no-match" {
+        zh: "没有找到匹配的扩展，请换个关键词试试。",
+        en: "No matching extensions found. Try another search term."
+    }
+    CustomizationCheck = "customization.check" { zh: "检查更新", en: "Check for updates" }
+    CustomizationChecking = "customization.checking" { zh: "检查中…", en: "Checking…" }
+    CustomizationUpdateAll = "customization.update-all" { zh: "全部更新", en: "Update all" }
+    CustomizationAdd = "customization.add" { zh: "添加", en: "Add" }
+    CustomizationInstalled = "customization.installed" { zh: "已安装", en: "Installed" }
+    CustomizationOfProject = "customization.of-project" { zh: "本项目 · {}", en: "This project · {}" }
+    CustomizationNone = "customization.none" { zh: "你还没有安装扩展", en: "You have not installed any extensions yet" }
+    CustomizationShelfDev = "customization.shelf.dev" { zh: "研发", en: "Development" }
+    CustomizationShelfOffice = "customization.shelf.office" { zh: "办公文档", en: "Office" }
+    CustomizationShelfResearch = "customization.shelf.research" { zh: "研究", en: "Research" }
+    CustomizationShelfChinaOffice = "customization.shelf.china-office" { zh: "中国办公", en: "China Office" }
+    CustomizationShelfDesign = "customization.shelf.design" { zh: "设计", en: "Design" }
+    CustomizationShelfOther = "customization.shelf.other" { zh: "其它", en: "Other" }
+    CustomizationShelfCloud = "customization.shelf.cloud" { zh: "Code Puppy 云", en: "Code Puppy Cloud" }
+    CustomizationCloudNeedsAccount = "customization.cloud.needs-account" {
+        zh: "需要 Code Puppy 账户",
+        en: "Requires a Code Puppy account"
+    }
+    CustomizationCloudReview = "customization.cloud.review" { zh: "云端代码审查", en: "Cloud code review" }
+    CustomizationCloudReviewDetail = "customization.cloud.review.detail" {
+        zh: "将 Git 代码改动交给云端检查正确性、安全、性能和风格；必要时会联网查证依赖库行为和已知漏洞（CVE）。只发送代码改动，不上传整个仓库。",
+        en: "Sends Git changes to the cloud to be checked for correctness, security, performance and style. It may look up how a dependency behaves and known vulnerabilities (CVE). Only the changes are sent, never the whole repository."
+    }
+    CustomizationCloudResearch = "customization.cloud.research" { zh: "云端深度调研", en: "Cloud deep research" }
+    CustomizationCloudResearchDetail = "customization.cloud.research.detail" {
+        zh: "提供调研问题，云端会分解问题、联网检索，并整理带来源的回答。",
+        en: "Give it a question. The cloud breaks it down, searches the web and puts together an answer with its sources."
+    }
+    CustomizationCloudDocs = "customization.cloud.docs" { zh: "云端开发文档生成", en: "Cloud developer docs" }
+    CustomizationCloudDocsDetail = "customization.cloud.docs.detail" {
+        zh: "提供代码片段，让云端先拟大纲，再生成 README、API 说明等文档。",
+        en: "Give it code. The cloud drafts an outline and then writes a README, API notes and other documents."
+    }
+    CustomizationCloudSends = "customization.cloud.sends" { zh: "发送到云端的内容", en: "What is sent to the cloud" }
+    CustomizationForSkills = "customization.for-skills" { zh: "推荐技能", en: "Recommended skills" }
+    CustomizationForAgents = "customization.for-agents" { zh: "推荐助手", en: "Recommended agents" }
+    CustomizationForPackages = "customization.for-packages" { zh: "推荐扩展包", en: "Recommended packages" }
+    CustomizationInstallNamed = "customization.install.named" { zh: "安装 {}", en: "Install {}" }
+    CustomizationEnableNamed = "customization.enable.named" { zh: "启用 {}", en: "Enable {}" }
+    CustomizationManageNamed = "customization.manage.named" { zh: "管理 {}", en: "Manage {}" }
+    CustomizationViewNamed = "customization.view.named" { zh: "查看 {}", en: "Show {}" }
+    CustomizationInstalling = "customization.installing" { zh: "正在安装", en: "Installing" }
+    CustomizationUpdateTo = "customization.update-to" { zh: "更新到 {}", en: "Update to {}" }
+    CustomizationTurnOn = "customization.turn-on" { zh: "开启", en: "Turn on" }
+    CustomizationManage = "customization.manage" { zh: "管理", en: "Manage" }
+    CustomizationRemove = "customization.remove" { zh: "移除", en: "Remove" }
+    CustomizationDetails = "customization.details" { zh: "查看详情", en: "Show details" }
+    CustomizationShowPackage = "customization.show-package" { zh: "查看所属扩展包", en: "Show its package" }
+    CustomizationFrom = "customization.from" { zh: "来自 {}", en: "From {}" }
+    CustomizationGone = "customization.gone" { zh: "目录里已没有这个包的说明", en: "The catalog no longer describes this package" }
+    CustomizationAdded = "customization.added" { zh: "已添加『{}』", en: "Added “{}”" }
+    CustomizationUpdated = "customization.updated" { zh: "已更新 {}", en: "Updated {}" }
+    CustomizationRemoved = "customization.removed" { zh: "已移除『{}』", en: "Removed “{}”" }
+    CustomizationUpdatesFound = "customization.updates.found" { zh: "发现 {} 个可更新", en: "Updates available: {}" }
+    CustomizationUpToDate = "customization.updates.none" { zh: "已是最新", en: "Everything is up to date" }
+    CustomizationNotListed = "customization.updates.not-listed" {
+        zh: "有 {} 个扩展包目录里已下架，没有新版本可装",
+        en: "No longer in the catalog, so nothing newer to install: {}"
+    }
+    CustomizationCatalogFailed = "customization.catalog.failed" {
+        zh: "暂时读不到扩展目录",
+        en: "The catalog can’t be read right now"
+    }
+    CustomizationListFailed = "customization.list.failed" {
+        zh: "暂时无法读取已安装列表，请重试。",
+        en: "The installed list could not be loaded. Try again."
+    }
+    CustomizationVersion = "customization.version" { zh: "版本", en: "Version" }
+    CustomizationDeveloper = "customization.developer" { zh: "开发者", en: "Developer" }
+    CustomizationCategory = "customization.category" { zh: "分类", en: "Category" }
+    CustomizationAbout = "customization.about" { zh: "简介", en: "About" }
+    CustomizationLicence = "customization.licence" { zh: "许可证", en: "License" }
+    CustomizationPrograms = "customization.programs" { zh: "运行环境", en: "Needs" }
+    CustomizationTools = "customization.tools" { zh: "工具", en: "Tools" }
+    CustomizationKeys = "customization.keys" { zh: "所需密钥", en: "Keys" }
+    CustomizationTransport = "customization.transport" { zh: "传输方式", en: "Transport" }
+    CustomizationTransportProgram = "customization.transport.program" { zh: "本机程序（stdio）", en: "Local program (stdio)" }
+    CustomizationTransportRemote = "customization.transport.remote" { zh: "远程（HTTP）", en: "Remote (HTTP)" }
+    CustomizationCommand = "customization.command" { zh: "启动命令", en: "Command" }
+    CustomizationAddress = "customization.address" { zh: "远程端点", en: "Endpoint" }
+    CustomizationBoundary = "customization.boundary" { zh: "数据边界", en: "Your data" }
+    CustomizationBoundaryProgram = "customization.boundary.program" {
+        zh: "程序在你的电脑上运行。是否发送数据到网络，取决于此连接器使用的服务。",
+        en: "The program runs on your computer. Whether it sends data over the network depends on the service it uses."
+    }
+    CustomizationBoundaryRemote = "customization.boundary.remote" {
+        zh: "此功能连接远程服务，数据会发送到 {}。",
+        en: "It uses a remote service: data is sent to {}."
+    }
+    CustomizationCloudLongest = "customization.cloud.longest" { zh: "最长运行", en: "Runs for" }
+    CustomizationMinutes = "customization.minutes" { zh: "约 {} 分钟", en: "up to about {} minutes" }
+    CustomizationCloudResult = "customization.cloud.result" { zh: "结果", en: "Result" }
+    CustomizationCloudResultPlace = "customization.cloud.result.place" { zh: "存到所选文件夹", en: "Saved to the folder you choose" }
+    CustomizationCloudCost = "customization.cloud.cost" { zh: "费用", en: "Cost" }
+    CustomizationCloudCostByUse = "customization.cloud.cost.by-use" { zh: "按用量结算", en: "Charged by use" }
+    CustomizationParts = "customization.parts" { zh: "包含", en: "Includes" }
+    CustomizationSupport = "customization.support" { zh: "来源", en: "Source" }
+    CustomizationFirstParty = "customization.support.first-party" { zh: "官方内置", en: "Built in" }
+    CustomizationCurated = "customization.support.curated" { zh: "官方精选", en: "Curated" }
+    CustomizationCommunity = "customization.support.community" { zh: "社区维护", en: "Community-maintained" }
+    CustomizationReviewed = "customization.support.reviewed" {
+        zh: "Code Puppy 精选目录收录",
+        en: "In the Code Puppy curated catalog"
+    }
+    CustomizationForAll = "customization.scope.for-all" { zh: "生效范围：我的所有项目", en: "Applies to all my projects" }
+    CustomizationForThis = "customization.scope.for-this" { zh: "生效范围：仅当前项目", en: "Applies to this project only" }
+    CustomizationOptionsOpen = "customization.options.open" { zh: "包选项与密钥", en: "Options and keys" }
+    CustomizationInstructions = "customization.part.instructions" { zh: "指令说明", en: "Instructions" }
+    CustomizationRole = "customization.part.role" { zh: "角色设定", en: "Role" }
+    CustomizationRules = "customization.part.rules" { zh: "工具与权限", en: "Tools and permissions" }
+    CustomizationNeeds = "customization.part.needs" { zh: "工具与依赖", en: "Tools it needs" }
+    CustomizationEveryTool = "customization.part.every-tool" { zh: "全部工具", en: "Every tool" }
+    CustomizationPreloaded = "customization.part.preloaded" { zh: "预载技能", en: "Preloaded skills" }
+    CustomizationSize = "customization.part.size" { zh: "大小", en: "Size" }
+    CustomizationOfPackage = "customization.part.of-package" { zh: "来自扩展包：", en: "From the package" }
+    CustomizationModel = "customization.part.model" { zh: "模型：{}", en: "Model: {}" }
+    CustomizationModelOfChat = "customization.part.model.of-chat" { zh: "模型：跟随当前对话", en: "Model: that of the chat" }
+    CustomizationEffort = "customization.part.effort" { zh: "推理：{}", en: "Reasoning: {}" }
+    CustomizationEffortMinimal = "customization.part.effort.minimal" { zh: "很低", en: "minimal" }
+    CustomizationEffortLow = "customization.part.effort.low" { zh: "低", en: "low" }
+    CustomizationEffortMedium = "customization.part.effort.medium" { zh: "中", en: "medium" }
+    CustomizationEffortHigh = "customization.part.effort.high" { zh: "高", en: "high" }
+    CustomizationEffortXhigh = "customization.part.effort.xhigh" { zh: "很高", en: "very high" }
+    CustomizationEffortMax = "customization.part.effort.max" { zh: "最高", en: "highest" }
+    CustomizationMemoryUser = "customization.part.memory.user" { zh: "记忆：跨项目共享记忆", en: "Memory: shared by all projects" }
+    CustomizationMemoryProject = "customization.part.memory.project" { zh: "记忆：项目级独立记忆", en: "Memory: one for each project" }
+    CustomizationMemoryLocal = "customization.part.memory.local" { zh: "记忆：仅本机记忆", en: "Memory: on this computer only" }
+    CustomizationTurns = "customization.part.turns" { zh: "最多 {} 轮", en: "At most {} turns" }
+    CustomizationToolRead = "customization.tool.read" { zh: "读取文件", en: "Read files" }
+    CustomizationToolWrite = "customization.tool.write" { zh: "写入文件", en: "Write files" }
+    CustomizationToolEdit = "customization.tool.edit" { zh: "编辑文件", en: "Edit files" }
+    CustomizationToolPatch = "customization.tool.patch" { zh: "应用补丁", en: "Apply patches" }
+    CustomizationToolGlob = "customization.tool.glob" { zh: "查找文件", en: "Find files" }
+    CustomizationToolGrep = "customization.tool.grep" { zh: "搜索文件内容", en: "Search in files" }
+    CustomizationToolList = "customization.tool.list" { zh: "列出目录", en: "List folders" }
+    CustomizationToolShell = "customization.tool.shell" { zh: "运行命令", en: "Run commands" }
+    CustomizationToolFetch = "customization.tool.fetch" { zh: "读取网页", en: "Read web pages" }
+    CustomizationToolSearch = "customization.tool.search" { zh: "联网搜索", en: "Search the web" }
+    CustomizationToolTodo = "customization.tool.todo" { zh: "管理待办", en: "Keep a to-do list" }
+    CustomizationToolQuestion = "customization.tool.question" { zh: "向你提问", en: "Ask you questions" }
+    CustomizationToolAgent = "customization.tool.agent" { zh: "调用子助手", en: "Use other agents" }
+    CustomizationToolSkill = "customization.tool.skill" { zh: "使用技能", en: "Use skills" }
+    CustomizationFiles = "customization.part.files" { zh: "附带文件", en: "Files" }
+    CustomizationFile = "customization.part.file" { zh: "文件", en: "File" }
+    CustomizationTool = "customization.part.tool" { zh: "工具", en: "Tool" }
+    CustomizationPermission = "customization.part.permission" { zh: "权限", en: "Permission" }
+    CustomizationAsked = "customization.part.asked" { zh: "每次询问", en: "Ask each time" }
+    CustomizationDenied = "customization.part.denied" { zh: "禁止", en: "Not allowed" }
+    CustomizationNoInstructions = "customization.part.no-instructions" {
+        zh: "这个技能没有写指令说明",
+        en: "This skill has no instructions"
+    }
+    CustomizationNoRole = "customization.part.no-role" { zh: "这个助手没有写角色设定", en: "This agent has no role" }
+    CustomizationCalledBy = "customization.part.called-by" { zh: "调用方式：/{} 或自动调用", en: "Runs with /{} or by itself" }
+    CustomizationWordKey = "customization.word.key" { zh: "待配置", en: "Needs setup" }
+    CustomizationFillKey = "customization.fill-key" { zh: "填写密钥", en: "Enter key" }
+    CustomizationGoneShort = "customization.gone.short" { zh: "已下架", en: "No longer offered" }
+    CustomizationRunsCode = "customization.runs-code" {
+        zh: "它会在这台电脑上运行自己的代码",
+        en: "It runs its own code on this computer"
+    }
+    CustomizationBuiltin = "customization.builtin" { zh: "系统内置", en: "Built in" }
+    CustomizationCommandKind = "customization.builtin.command" { zh: "命令", en: "Command" }
+    CustomizationAgentBuild = "customization.builtin.agent.build" {
+        zh: "默认助手，按你选的权限使用工具",
+        en: "The default agent. It uses tools within the permissions you choose"
+    }
+    CustomizationAgentExplore = "customization.builtin.agent.explore" {
+        zh: "快速查找文件、搜索代码并回答相关问题",
+        en: "Finds files, searches the code and answers questions about it"
+    }
+    CustomizationAgentGeneral = "customization.builtin.agent.general" {
+        zh: "研究复杂问题，完成有多个步骤的任务",
+        en: "Researches complex questions and carries out tasks of several steps"
+    }
+    CustomizationAgentPlan = "customization.builtin.agent.plan" {
+        zh: "先看代码、定计划，不改文件",
+        en: "Reads the code and plans the work. It changes no files"
+    }
+    CustomizationHide = "customization.builtin.hide" { zh: "隐藏", en: "Hide" }
+    CustomizationUnhide = "customization.builtin.unhide" { zh: "取消隐藏", en: "Unhide" }
+    CustomizationBan = "customization.builtin.disable" { zh: "禁用", en: "Disable" }
+    CustomizationRewrite = "customization.builtin.rewrite" { zh: "自定义", en: "Customize" }
+    CustomizationRewriteAgain = "customization.builtin.rewrite.again" { zh: "编辑自定义内容", en: "Edit custom content" }
+    CustomizationRewriteNamed = "customization.builtin.rewrite.named" { zh: "自定义 {}", en: "Customize {}" }
+    CustomizationDefaults = "customization.builtin.defaults" { zh: "恢复默认设置", en: "Restore default settings" }
+    CustomizationIsHidden = "customization.builtin.is-hidden" { zh: "已隐藏", en: "Hidden" }
+    CustomizationIsBanned = "customization.builtin.is-disabled" { zh: "已禁用", en: "Disabled" }
+    CustomizationIsRewritten = "customization.builtin.is-rewritten" { zh: "已自定义", en: "Customized" }
+    CustomizationTemplate = "customization.builtin.template" {
+        zh: "命令模板（留空恢复默认）",
+        en: "Command template (leave empty to restore the default)"
+    }
+    CustomizationTemplateHint = "customization.builtin.template.hint" {
+        zh: "输入你的模板，将完整替换此斜杠命令的行为…",
+        en: "Enter your template to fully replace this slash command’s behavior…"
+    }
+    CustomizationAgentText = "customization.builtin.agent-text" {
+        zh: "助手指令（留空恢复默认）",
+        en: "Agent instructions (leave empty to restore the default)"
+    }
+    CustomizationAgentTextHint = "customization.builtin.agent-text.hint" {
+        zh: "输入新的助手指令，仅替换指令，其它设置不变…",
+        en: "Enter new agent instructions. Only the instructions change; other settings stay the same…"
+    }
+    CustomizationRewriteSave = "customization.builtin.save" { zh: "保存并生效", en: "Save & apply" }
+    CustomizationBanDefault = "customization.builtin.disable-default" { zh: "禁用 build？", en: "Disable build?" }
+    CustomizationBanDefaultDetail = "customization.builtin.disable-default.detail" {
+        zh: "build 是默认助手。禁用后会改用 plan，或导致报错。",
+        en: "build is the default agent. Without it the app falls back to plan or reports an error."
+    }
+    CustomizationDefaultsAsk = "customization.builtin.defaults.ask" {
+        zh: "恢复全部内置功能的默认设置？",
+        en: "Restore the default settings for all built-in features?"
+    }
+    CustomizationDefaultsDetail = "customization.builtin.defaults.detail" {
+        zh: "Code Puppy 保存的自定义设置会被清除，你自己创建的内容不会受影响。",
+        en: "Custom settings saved by Code Puppy will be cleared. Content you created will not be affected."
+    }
+    CustomizationBuiltinSaved = "customization.builtin.saved" {
+        zh: "设置已保存，当前会话的下一条消息起生效。",
+        en: "Settings saved. They take effect from the next message in this conversation."
+    }
+    CustomizationBuiltinRestored = "customization.builtin.restored" { zh: "已恢复默认设置", en: "Default settings restored" }
+    CustomizationWordReady = "customization.word.ready" { zh: "已就绪", en: "Ready" }
+    CustomizationFromFolder = "customization.from-folder" { zh: "本地文件夹", en: "A folder on this computer" }
     CustomizationWordOff = "customization.word.off" { zh: "已关闭", en: "Off" }
     CustomizationWordApplies = "customization.word.applies" { zh: "正在生效", en: "Applying" }
     CustomizationWordSignIn = "customization.word.sign-in" { zh: "需要登录", en: "Sign in needed" }
@@ -1015,7 +1241,6 @@ messages! {
     CustomizationTestConnection = "customization.connector.test" { zh: "连接测试", en: "Test connection" }
     CustomizationConnectorHealthy = "customization.connector.healthy" { zh: "连接正常", en: "Connection healthy" }
     CustomizationConnectorFailed = "customization.connector.failed" { zh: "连接失败", en: "Connection failed" }
-    CustomizationCatalogLabel = "customization.catalog.label" { zh: "可安装的扩展", en: "Extensions you can install" }
     CustomizationImport = "customization.import" { zh: "导入外部配置", en: "Import external configuration" }
     CustomizationImportPath = "customization.import.path" {
         zh: "MCP 配置、SKILL.md 或助手 Markdown 文件的路径",
@@ -1057,7 +1282,6 @@ messages! {
         zh: "这个连接器不能在这里测试",
         en: "This connector can’t be tested here."
     }
-    CustomizationOptionsLabel = "customization.options.label" { zh: "扩展选项", en: "Extension options" }
     CustomizationOptionsSave = "customization.options.save" { zh: "保存选项", en: "Save options" }
     CustomizationInstallConfirm = "customization.install.confirm" { zh: "确认安装", en: "Confirm install" }
     CustomizationInstallDecline = "customization.install.decline" { zh: "拒绝安装", en: "Decline install" }
@@ -2281,7 +2505,6 @@ mod tests {
             (Message::WorkspaceFileSave, "保存文件", "Save file"),
             (Message::WorkspaceFileDiscard, "放弃修改", "Discard changes"),
             (Message::CustomizationImport, "导入外部配置", "Import external configuration"),
-            (Message::CustomizationOptionsLabel, "扩展选项", "Extension options"),
             (Message::CustomizationOptionsSave, "保存选项", "Save options"),
             (Message::CustomizationInstallConfirm, "确认安装", "Confirm install"),
             (Message::CustomizationInstallDecline, "拒绝安装", "Decline install"),
@@ -2373,11 +2596,9 @@ mod tests {
         let en = I18nCatalog::new(Locale::EnUs);
         for (message, key, chinese) in [
             (Message::ModelsCustomAdd, "models.custom.add", "添加自定义节点"),
-            (Message::CustomizationScopeGlobal, "customization.scope.global", "全局"),
             (Message::CustomizationScopeProject, "customization.scope.project", "当前项目"),
             (Message::CustomizationStatusEnabled, "customization.status.enabled", "已启用"),
             (Message::CustomizationStatusDisabled, "customization.status.disabled", "已停用"),
-            (Message::CustomizationStatusPendingReload, "customization.status.pending-reload", "待生效"),
             (Message::CustomizationNeedsConsent, "customization.needs-consent", "需要确认权限后才能使用"),
             (Message::CustomizationTestConnection, "customization.connector.test", "连接测试"),
             (Message::AutomationRunBlocked, "automation.run.blocked", "未通过审核"),
@@ -2460,8 +2681,7 @@ mod tests {
             "settings.error.read-failed",
             "settings.error.revision-conflict",
             "settings.error.write-failed",
-            "customization.empty",
-            "customization.packages.label",
+            "customization.none",
             "workspace.choose",
             "account.sign-in",
             "conversation.composer.label",

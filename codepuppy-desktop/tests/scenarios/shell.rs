@@ -298,12 +298,14 @@ fn a_press_on_a_notice_closes_that_of_the_chat_it_was_drawn_in() {
     assert_eq!(said(&rt), None);
 }
 
-/// The refresh of the catalog fails without a network; the window is back at the chat then.
+/// An install fails without a network; the window is back at the chat then.
 fn a_press_fails(world: &World, rt: &mut Runtime<WindowShell>) {
     world.platform.state().offline = true;
     press(rt, Surface::Customization.tab_key());
-    press(rt, "customization/tab-connectors");
-    press(rt, "customization/refresh");
+    show_catalog(rt);
+    let install = install_key(rt, "Audio and video");
+    scroll_to(rt, &install);
+    press(rt, &install);
     press(rt, Surface::Conversation.tab_key());
     assert!(element(rt, NOTICES_KEY).is_some(), "it says so in the corner");
 }

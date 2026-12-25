@@ -162,12 +162,12 @@
       "requiredSymbols": ["CustomizationChannel", "extension_channel"],
       "verificationTests": [
         "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_customization_entry_installs_signs_in_quarantines_and_removes",
-        "codepuppy-desktop/features/customization/src/tests.rs::the_four_channel_tabs_are_a_tab_list_and_pick_their_channel"
+        "codepuppy-desktop/apps/desktop/src/bindings/sidebar/tests.rs::the_center_lists_its_parts_and_the_packages_of_the_project_by_their_names"
       ],
       "provenBy": "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_customization_entry_installs_signs_in_quarantines_and_removes",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "定制中心是一个页面，四个频道都在。缺来源搜索、组件级详情、内置能力开关、运行时安装和回滚，逐项见 `ipc.extensions` 等条目。"
+      "gap": "定制中心是一个页面，四个频道都在。缺来源搜索、运行时安装和回滚，逐项见 `ipc.extensions` 等条目。"
     },
     {
       "id": "overlay.automations",
@@ -1445,9 +1445,6 @@
         "extension-storage-inspect",
         "extension-storage-collect",
         "ext-check-runtime",
-        "builtin-read",
-        "builtin-apply",
-        "builtin-reset",
         "ext-native-sources",
         "ext-set-native-source-state",
         "ext-read-builtin-skill",
@@ -1469,35 +1466,40 @@
       ],
       "nativeOwnerCrate": "codepuppy-extensions",
       "nativeSourceFiles": [
+        "codepuppy-desktop/crates/codepuppy-extensions/src/builtin.rs",
         "codepuppy-desktop/crates/codepuppy-extensions/src/governance.rs",
         "codepuppy-desktop/crates/codepuppy-extensions/src/supervisor.rs",
         "codepuppy-desktop/crates/codepuppy-storage/src/packages_db.rs",
         "codepuppy-desktop/apps/desktop/src/application/extensions_host.rs",
-        "codepuppy-desktop/features/customization/src/lib.rs"
+        "codepuppy-desktop/features/customization/src/lib.rs",
+        "codepuppy-desktop/crates/codepuppy-platform/src/package_managers.rs"
       ],
       "requiredSymbols": [
         "PackageView",
         "ExtensionsView",
         "grant_project_trust",
         "reset_quarantine",
-        "UNINSTALL_COMMAND",
+        "InstalledPackage",
+        "BuiltinPolicy",
         "PackagesDb",
         "HostCodeSupervisor",
         "PackageRuntimeState",
-        "unserved_shell",
-        "PackageManagerReply::UNAVAILABLE"
+        "EnginePackageManagers",
+        "PackageLease"
       ],
       "verificationTests": [
         "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_customization_entry_installs_signs_in_quarantines_and_removes",
         "codepuppy-desktop/apps/desktop/src/application/customization.rs::an_imported_plugin_waits_for_consent_and_one_that_keeps_crashing_stays_out_until_let_back_in",
         "codepuppy-desktop/apps/desktop/src/application/customization.rs::a_project_package_and_the_projects_own_settings_wait_for_the_users_trust",
+        "codepuppy-desktop/apps/desktop/src/application/customization.rs::the_abilities_of_the_engine_are_changed_on_the_page_and_stay_so",
+        "codepuppy-desktop/tests/scenarios/conversation_engine.rs::what_is_changed_about_the_extensions_counts_without_a_new_start",
         "codepuppy-desktop/tests/scenarios/wave2_extensions_automation_cloud.rs::the_packages_ledger_admits_installs_enables_tombstones_and_recovers",
-        "codepuppy-desktop/apps/desktop/src/application/sidecar_answers.rs::a_shell_command_keeps_its_fence_and_one_the_user_approved_for_outside_is_named"
+        "codepuppy-desktop/crates/codepuppy-platform/src/package_managers/tests.rs::what_was_planned_runs_once_outside_with_its_words_its_input_and_its_exit_code"
       ],
       "provenBy": "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_customization_entry_installs_signs_in_quarantines_and_removes",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "安装状态、开关、卸载、选项、信任、宿主代码授权和隔离可用。不能只开关包里的一个组件，也不显示组件清单、版本和发布者。没有内置能力开关、代次回滚、残留清理、占用查看、运行时安装和诊断导出。撤下的包如果已安装，页面不会提示。项目信任给出后不能在页面上收回。模型要在围栏外运行包管理器命令时，`package_manager` 的 `Authorize` 总是回答 `UNAVAILABLE`：命令留在围栏里运行，页面用 `unserved_shell` 提示写出没有照批准执行的命令。",
+      "gap": "安装状态、包和单个组件的开关、更新、卸载、选项、信任、宿主代码授权、隔离和内置能力的开关可用。没有代次回滚、残留清理、占用查看、运行时安装和诊断导出。项目信任给出后不能在页面上收回。扩展声明的 `uvx`、`npx` 安装命令留在围栏里运行，因为应用不带这两个程序。",
       "justification": "改动会自动排到下一代引擎，中断的安装在启动时就处理完，都不用用户操作。`ext-factory-skill-ids` 在旧端一直返回空列表。",
       "absentInNative": ["residuals_check", "list_generations"]
     },
@@ -1518,7 +1520,7 @@
         "ext-check-package-updates",
         "ext-package-detail"
       ],
-      "unservedChannels": ["ext-seed-browse", "ext-curation-blob", "ext-check-package-updates", "ext-package-detail"],
+      "unservedChannels": ["ext-curation-blob"],
       "inProcessChannels": ["ext-hub-view-changed"],
       "nativeOwnerCrate": "codepuppy-extensions",
       "nativeSourceFiles": [
@@ -1545,7 +1547,7 @@
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "目录验签、安装和对话里发起的安装可用。页面只能装到全部项目，装到单个项目要从对话里发起。每次启动后要按一次才取目录。没有包详情、预置浏览和更新提示。候选包上走过对话里发起的安装，没有走过从目录页安装。装好以后，引擎用 `codepuppy.hub.request.request` 问结果，桌面不应答，模型要等 20 秒，只得到「已提交」。",
+      "gap": "目录验签、浏览、包详情、更新提示、安装和对话里发起的安装可用。页面只能装到全部项目，装到单个项目要从对话里发起。不显示包的来源证明和组成清单。候选包上走过对话里发起的安装，没有走过从目录页安装。装好以后，引擎用 `codepuppy.hub.request.request` 问结果，桌面不应答，模型要等 20 秒，只得到「已提交」。",
       "justification": "宿主、页面和领域在同一个进程里，没有渲染进程要通知或要桥接，状态直接从领域快照取。"
     },
     {
@@ -1636,7 +1638,7 @@
         "codepuppy-desktop/features/customization/src/lib.rs"
       ],
       "requiredSymbols": [
-        "ConnectorRowView",
+        "ConnectorTransport",
         "TestConnection",
         "authorize_in_turn",
         "ConnectorState",

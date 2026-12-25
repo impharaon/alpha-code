@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 use codepuppy_account::{PlatformPurposeScope, ProcessEndpointOverrides, base64url};
 use codepuppy_automation::{RunPhase, RunRecord};
 use codepuppy_contracts::entities::{
-    AccountEpoch, CanonicalDirectory, EngineGeneration, PackageId, ServerConnectionKey, ServerEndpoint, ServerOwner,
-    SessionId, WindowId,
+    AccountEpoch, CanonicalDirectory, EngineGeneration, InstallScope, PackageId, ServerConnectionKey, ServerEndpoint,
+    ServerOwner, SessionId, WindowId,
 };
 use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
@@ -48,10 +48,11 @@ use codepuppy_platform::{
 };
 use codepuppy_session::HistorySnapshot;
 use codepuppy_storage::{PackagesDb, RuntimeSnapshotInputs};
-use codepuppy_ui::components::Component;
+use codepuppy_ui::components::{Component, DirectoryRow, Menu, MenuEntry, StatusMark, Toasts, menu_item_key, open_key};
 use codepuppy_ui::host::{A11yRole, ElementInfo, Ime, Key, Mods, Runtime};
-use codepuppy_ui::{ChoiceLabel, I18nCatalog, Locale, Message, Node, action_list_key, approval_part_key};
+use codepuppy_ui::{ChoiceLabel, I18nCatalog, Locale, Message, Node, approval_part_key};
 use feature_conversation::COMPOSER;
+use feature_customization::{ADD_KEY, IMPORT_INPUT_KEY, IMPORT_KEY, ItemRef, installed_key};
 use feature_workspace::TERMINAL_SCREEN_KEY;
 use serde_json::{Map, Value, json};
 
@@ -1789,16 +1790,6 @@ pub fn show_automation(rt: &mut Runtime<WindowShell>, name: &str) {
     press(rt, &row);
 }
 
-/// Opens the select `key` and presses the option that shows `text`.
-pub fn choose_in(rt: &mut Runtime<WindowShell>, key: &str, text: &str) {
-    press(rt, key);
-    let of_it = |info: &ElementInfo| info.key.as_deref().is_some_and(|own| own.starts_with(&format!("{key}#")));
-    let option = rt.elements().into_iter().find(|info| of_it(info) && info.label.as_deref() == Some(text));
-    let option =
-        option.and_then(|info| info.key).unwrap_or_else(|| panic!("{key} does not offer {text}: {:?}", drawn(rt)));
-    press(rt, &option);
-}
-
 /// Signs `subject` in through `button`: the press opens the browser, the operating system hands the
 /// callback link back, and the page shows the account.
 pub fn sign_in(world: &World, rt: &mut Runtime<WindowShell>, button: &str, subject: &str) {
@@ -2065,20 +2056,115 @@ pub fn publish_catalog_from(platform: &Platform, snapshot: &[u8], read: impl Fn(
     payload
 }
 
+/// What stands before the id of a package in the key of its card: in that of an installed one, and of one the
+/// catalog offers.
+pub const INSTALLED: &str = "customization/installed/";
+pub const OFFERS: &str = "customization/offer/";
+/// 「⋯」 on the page of a package.
+pub const DETAIL_MENU: &str = "customization/detail:menu";
+
+/// `words` as they are kept: the key of a message, or the text itself.
+pub fn words_of(words: &ChoiceLabel) -> String {
+    match words {
+        ChoiceLabel::Message(message) => (*message).to_owned(),
+        ChoiceLabel::Text(text) => text.clone(),
+    }
+}
+
+/// The cards on screen whose key begins with `kind`, each with its name.
+pub fn cards(rt: &Runtime<WindowShell>, kind: &str) -> Vec<(String, String)> {
+    fn all(node: &Node) -> Vec<&Node> {
+        std::iter::once(node).chain(node.children().iter().flat_map(all)).collect()
+    }
+    let page = host_of(rt).page(id_of(rt)).unwrap();
+    let rows = all(&page).into_iter().filter_map(|node| <&DirectoryRow>::try_from(node).ok());
+    rows.filter(|row| row.key.starts_with(kind)).map(|row| (row.key.to_string(), words_of(&row.name))).collect()
+}
+
+/// What the catalog on screen offers.
+pub fn offered(rt: &Runtime<WindowShell>) -> Vec<String> {
+    cards(rt, OFFERS).into_iter().map(|(_, name)| name).collect()
+}
+
+#[track_caller]
+pub fn show_packages(rt: &mut Runtime<WindowShell>) {
+    press(rt, "app/customize-packages");
+}
+
+/// Shows the packages with what the catalog has. The page asks for it by itself as it opens.
+#[track_caller]
+pub fn show_catalog(rt: &mut Runtime<WindowShell>) {
+    show_packages(rt);
+    until(rt, "the catalog", |rt| !offered(rt).is_empty());
+}
+
+/// The button that installs what the catalog on screen offers as `name`.
+#[track_caller]
+pub fn install_key(rt: &Runtime<WindowShell>, name: &str) -> String {
+    let card = cards(rt, OFFERS).into_iter().find(|(_, offer)| offer == name);
+    format!("{}:install", card.unwrap_or_else(|| panic!("{name}: {:?}", offered(rt))).0)
+}
+
+/// Shows the page of the package `id`, which is installed for every project.
+#[track_caller]
+pub fn open_installed(rt: &mut Runtime<WindowShell>, id: &PackageId) {
+    show_packages(rt);
+    let item = ItemRef { id: id.clone(), scope: InstallScope::Global };
+    press(rt, &open_key(&installed_key(&item)));
+}
+
+/// Installs the package the catalog on screen offers as `name`, and shows its page.
+#[track_caller]
+pub fn install_offered(rt: &mut Runtime<WindowShell>, name: &str, id: &PackageId) {
+    let install = install_key(rt, name);
+    press(rt, &install);
+    open_installed(rt, id);
+}
+
+/// Opens the menu of `key` and presses the entry that says `message`.
+#[track_caller]
+pub fn choose_in(rt: &mut Runtime<WindowShell>, key: &str, message: Message) {
+    choose_only(rt, key, message);
+    settle_writes(rt);
+}
+
+/// [`choose_in`] without waiting for what the press asks for.
+#[track_caller]
+pub fn choose_only(rt: &mut Runtime<WindowShell>, key: &str, message: Message) {
+    let node = node(rt, key).unwrap_or_else(|| panic!("{key} is not there: {:?}", drawn(rt)));
+    let entries = &<&Menu>::try_from(&node).unwrap().entries;
+    let is_it = |entry: &MenuEntry| matches!(entry, MenuEntry::Item(item) if item.label == ChoiceLabel::from(message));
+    let at = entries.iter().position(is_it).unwrap_or_else(|| panic!("{key} has no {message:?}"));
+    press_only(rt, key);
+    press_only(rt, &menu_item_key(key, at));
+}
+
+/// The word beside the name of the package whose page is shown.
+pub fn package_status(rt: &Runtime<WindowShell>) -> Option<String> {
+    let page = host_of(rt).page(id_of(rt)).unwrap();
+    page.component::<StatusMark>("customization/detail-status")?.label.as_ref().map(words_of)
+}
+
+/// What the page of the extensions answers a press with.
+pub fn page_says(rt: &Runtime<WindowShell>) -> Option<String> {
+    let page = host_of(rt).page(id_of(rt)).unwrap();
+    page.component::<Toasts>("customization/notices")?.toasts.first().map(|toast| words_of(&toast.title))
+}
+
+/// Names the file at `path` to import from, and starts it.
+#[track_caller]
+pub fn import_from(rt: &mut Runtime<WindowShell>, path: &str) {
+    choose_in(rt, ADD_KEY, Message::CustomizationImport);
+    fill(rt, IMPORT_INPUT_KEY, path);
+    press(rt, IMPORT_KEY);
+}
+
 /// The entries of the action list `key` on screen.
 pub fn entries(rt: &Runtime<WindowShell>, key: &str) -> Vec<String> {
     match node(rt, key) {
         Some(Node::ActionList { entries, .. }) => entries,
         _ => Vec::new(),
     }
-}
-
-/// Installs the package the catalog on screen offers as `name`, and selects it.
-pub fn install_offered(rt: &mut Runtime<WindowShell>, name: &str, id: &PackageId) {
-    let offered = entries(rt, "customization/catalog");
-    let at = offered.iter().position(|offer| offer == name).unwrap_or_else(|| panic!("{name}: {offered:?}"));
-    press(rt, &action_list_key("customization/catalog", at, "install"));
-    choose(rt, "customization/installed-item", id.as_str());
 }
 
 // ── 6. automation ───────────────────────────────────────────────────────────────────────────

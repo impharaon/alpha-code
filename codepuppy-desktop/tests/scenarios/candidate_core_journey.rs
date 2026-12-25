@@ -40,8 +40,10 @@ mod support;
 mod wave2;
 
 use std::collections::BTreeSet;
+use std::fs::Permissions;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -61,7 +63,7 @@ use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_engine::{ConnectorState, EngineApproval, EngineConnectionHandle};
 use codepuppy_session::timeline::{ExecutionStatus, MessageRole};
 use codepuppy_storage::packages_db::PackagesDb;
-use codepuppy_ui::components::{Picture, PreviewPicture};
+use codepuppy_ui::components::{ConsentDialog, Picture, PreviewPicture, open_key};
 use codepuppy_ui::host::{Env, Key, Mods, Runtime};
 use codepuppy_ui::{Message, action_list_key};
 use entrypoints::*;
@@ -69,6 +71,8 @@ use feature_conversation::{
     ATTACH, ATTACHMENT_INPUT, CHAT_SEARCH, CHATS, CHATS_BUTTON, COMPOSER, ELICITATION_SUBMIT, TIER_BADGE, TIER_BUTTON,
     elicitation_input,
 };
+use feature_customization::REQUEST_KEY;
+use feature_settings::SAVED_RULES;
 use feature_workspace::{TERMINAL_SCREEN_KEY, WorkspaceTab};
 use production::{CountingKeys, account_of};
 use serde::{Deserialize, Serialize};
@@ -90,12 +94,25 @@ const COMMAND: &str = "echo t22-allowed";
 const FLASH: &str = "DeepSeek V4 Flash";
 const LARGE: &str = "lab-large";
 const FONT_SIZE: u32 = 17;
-/// Where the models of the user's own are, and the keys the user types for them.
 /// What the file of credentials in the project holds.
 const SECRET: &str = "t22-4fQ9wLz7-in-a-file";
 /// The proxy of the user, which every program they start goes through, without its port, and what none does.
 const USER_PROXY: &str = "http://me:t22-way-out@127.0.0.1";
 const NOT_PROXIED: &str = "intranet.example.test";
+/// What stands in for `brew`: it notes what it is asked for beside itself, where nothing in a fence writes, and
+/// ends like no other program. The name of what it is asked for says how long it takes: one that `stays` starts a
+/// program of its own and never ends by itself, one that `waits` ends when the file `go-on` is there.
+const BREW: &str = r#"#!/bin/sh
+prefix=${0%/bin/brew}
+if ! { echo "$*" >>"$prefix/ran"; } 2>/dev/null; then echo 'kept inside'; exit 5; fi
+case $2 in
+  *-stays) sleep 600 & echo $$ >"$prefix/$2"; wait ;;
+  *-waits) echo $$ >"$prefix/$2"; until [ -e "$prefix/go-on" ]; do sleep 0.1; done ;;
+esac
+mkdir -p "$prefix/Cellar/$2" && echo "poured $2 from $PWD"
+exit 3
+"#;
+/// Where the models of the user's own are, and the keys the user types for them.
 const LAB: (&str, &str) = ("lab.example.test", "sk-t22-lab");
 const DEEPSEEK: (&str, &str) = ("api.deepseek.com", "sk-t22-own");
 
@@ -135,6 +152,8 @@ struct Shared {
     far_end: SocketAddr,
     /// The port of the user's own proxy.
     user_proxy: u16,
+    /// Where the programs of this computer are.
+    path: String,
 }
 
 impl Shared {
@@ -149,7 +168,14 @@ impl Shared {
         world.clock.advance_millis((phase - 1) * 3_600_000);
         let clock = world.clock.clone();
         let gateway = Gateway::of(self.gateway, self.script.clone());
-        Machine::behind(gateway, world, &self.folder, clock, u64::from(phase) - 1)
+        let mut machine = Machine::behind(gateway, world, &self.folder, clock, u64::from(phase) - 1);
+        machine.homebrew.push(self.homebrew());
+        machine
+    }
+
+    /// Where the [stand-in](BREW) for Homebrew is. Its programs come first on the path.
+    fn homebrew(&self) -> PathBuf {
+        self.outside.join("homebrew")
     }
 
     /// Every connector writes its name here when it is started.
@@ -365,9 +391,38 @@ impl Run<'_> {
         self.told()
     }
 
-    /// What came of the last tool the model asked for, as it was told.
+    /// What came of the last tool the model asked for in this chat, as it was told.
     fn told(&self) -> String {
-        self.machine.gateway.turns().last().unwrap().texts("tool").pop().unwrap()
+        let (session, turns) = (self.session(), self.machine.gateway.turns());
+        let last = turns.iter().rfind(|turn| turn.session.as_deref() == Some(session.as_str())).unwrap();
+        last.texts("tool").pop().unwrap()
+    }
+
+    /// The process of the [stand-in](BREW) for brew that works on `name`, as soon as it is there.
+    fn package_manager(&mut self, shared: &Shared, name: &str) -> u32 {
+        let noted = shared.homebrew().join(name);
+        let read = || std::fs::read_to_string(&noted).ok().and_then(|pid| pid.trim().parse().ok());
+        self.wait(name, |_| read().is_some());
+        let program = read().unwrap();
+        assert!(lives(program), "{name} runs in a group of its own");
+        program
+    }
+
+    /// The model was told what the [stand-in](BREW) said of `name` in `folder`, and how it ended.
+    fn poured(&self, name: &str, folder: &Path) {
+        let told = self.told();
+        assert!(told.starts_with(&format!("poured {name} from {}\n\nExit code: 3", folder.display())), "{told}");
+    }
+
+    /// Opens `folder` instead of the one that is open, on the page of the workspace, and goes to the chat.
+    fn opens(&mut self, folder: &Path) {
+        rail::of_folder(&mut self.rt, Message::WorkspaceSwitchFolder);
+        empty(&mut self.rt, "workspace/folder-input");
+        fill(&mut self.rt, "workspace/folder-input", folder.to_str().unwrap());
+        press(&mut self.rt, "workspace/open-folder");
+        let (host, id) = (self.host.clone(), id_of(&self.rt));
+        self.wait("the folder", |_| host.chat(id).is_some_and(|chat| Path::new(chat.directory.as_str()) == folder));
+        go(&mut self.rt, Surface::Conversation);
     }
 
     /// The files of the engine.
@@ -609,8 +664,8 @@ fn what_is_planted_in_the_engine_allows_nothing(run: &mut Run) {
 /// the package on the page of the extensions, and the ledger has it.
 fn an_extension_is_installed_from_the_chat(run: &mut Run) {
     go(&mut run.rt, Surface::Customization);
-    press(&mut run.rt, "customization/refresh");
-    run.wait("the catalog", |rt| !entries(rt, "customization/catalog").is_empty());
+    show_packages(&mut run.rt);
+    run.wait("the catalog", |rt| !offered(rt).is_empty());
     go(&mut run.rt, Surface::Conversation);
     assert_eq!(installed(run.machine), Vec::<String>::new());
 
@@ -620,9 +675,11 @@ fn an_extension_is_installed_from_the_chat(run: &mut Run) {
     assert_eq!(installed(run.machine), Vec::<String>::new());
     press(&mut run.rt, &card("allow-once"));
     go(&mut run.rt, Surface::Customization);
-    run.wait("the request", |rt| element(rt, "customization/request-confirm").is_some());
-    assert_eq!(text_of(&run.rt, "customization/request-package").as_deref(), Some("package:dev-kit"));
-    press_only(&mut run.rt, "customization/request-confirm");
+    run.wait("the request", |rt| element(rt, "customization/request:allow").is_some());
+    let asked_for = host_of(&run.rt).page(id_of(&run.rt)).unwrap();
+    let asked_for = asked_for.component::<ConsentDialog>(REQUEST_KEY).unwrap().items.clone();
+    assert_eq!(asked_for.first().map(|item| words_of(&item.label)).as_deref(), Some("package:dev-kit"));
+    press_only(&mut run.rt, "customization/request:allow");
     let machine = run.machine;
     run.wait("the package", |rt| {
         element(rt, "customization/request").is_none() && installed(machine) == ["package:dev-kit"]
@@ -650,12 +707,11 @@ fn a_connector_is_imported(run: &mut Run, shared: &Shared, call: &str) {
     let config = shared.folder.join("other-tool.json");
     write(&config, file.to_string().as_bytes());
     go(&mut run.rt, Surface::Customization);
-    press(&mut run.rt, "customization/tab-connectors");
-    fill(&mut run.rt, "customization/import-path", config.to_str().unwrap());
-    press(&mut run.rt, "customization/import-start");
-    run.wait("what comes along", |rt| element(rt, "customization/consent-allow").is_some());
-    press(&mut run.rt, "customization/consent-allow");
-    run.wait("the connector", |rt| element(rt, "customization/installed-item").is_some());
+    press(&mut run.rt, "app/customize-connectors");
+    import_from(&mut run.rt, config.to_str().unwrap());
+    run.wait("what comes along", |rt| element(rt, "customization/consent:allow").is_some());
+    press(&mut run.rt, "customization/consent:allow");
+    run.wait("the connector", |rt| !cards(rt, INSTALLED).is_empty());
     let imported = installed(run.machine).into_iter().find(|id| id.starts_with("local:"));
     trace("a connector of another tool", &json!({ "package": imported.expect("it is on record") }));
     a_connector_asks_the_user(run, call);
@@ -680,12 +736,13 @@ fn a_connector_asks_the_user(run: &mut Run, call: &str) {
     run.follow("a question of a connector", Some(&asked), call);
 }
 
-/// Opens the connector on its page and presses `control` there.
-fn on_the_page_of_the_connector(run: &mut Run, control: &str) {
+/// Opens the page of the connector and does there what its menu calls `message`.
+fn on_the_page_of_the_connector(run: &mut Run, message: Message) {
     go(&mut run.rt, Surface::Customization);
-    press(&mut run.rt, "customization/tab-connectors");
-    press(&mut run.rt, "customization/installed-item");
-    press(&mut run.rt, control);
+    press(&mut run.rt, "app/customize-connectors");
+    let card = cards(&run.rt, INSTALLED).swap_remove(0).0;
+    press(&mut run.rt, &open_key(&card));
+    choose_in(&mut run.rt, DETAIL_MENU, message);
 }
 
 /// EP-04 and EP-09. A folder outside the project is the user's to open, for the engine that runs: it goes
@@ -765,6 +822,137 @@ fn only_what_left_the_fence_uses_the_proxy_of_the_user(run: &mut Run, shared: &S
     run.choose_tier(PermissionTier::Ask);
 }
 
+/// U-38 and U-34. A package manager installs for the whole computer, where no fence lets anybody write, so the
+/// application runs it itself: of a command the user approved, and without a sandbox as everything is run there.
+/// Only what the application knows to be the work of a package manager leaves the fence, and nothing it started is
+/// left when the chat is stopped or the time of the command is up.
+fn a_package_manager_works_outside_the_fence(run: &mut Run, shared: &Shared) {
+    if run.machine.source != "candidate" {
+        return;
+    }
+    let brew = shared.homebrew();
+    let ran = || std::fs::read_to_string(brew.join("ran")).unwrap_or_default();
+    let shell = |command: &str| json!({ "command": command, "description": "use the package manager" });
+    let found = run.uses(("call_which", "shell", shell("command -v brew")), "answer about the brew");
+    assert_eq!(found, format!("{}\n", brew.join("bin/brew").display()), "never the one of this computer");
+
+    let install = shell("brew install t22-asked && echo never");
+    run.asks_for("install it", ("call_brew", "shell", install), "answer to an install");
+    let asked = run.card();
+    assert_eq!((asked.action.as_str(), ran().as_str()), ("shell", ""), "nothing runs before the answer");
+    press(&mut run.rt, &card("allow-once"));
+    run.answered("answer to an install");
+    run.poured("t22-asked", &shared.project);
+    assert_eq!(ran(), "install t22-asked\n");
+
+    // Work of a package manager that installs nothing needs no answer in the automatic tier. What a program of brew
+    // is made to do is no such work, and stays where every command is.
+    run.choose_tier(PermissionTier::Auto);
+    run.asks_for("fetch it", ("call_fetch", "shell", shell("brew fetch t22-fetched")), "answer to a fetch");
+    run.answered("answer to a fetch");
+    run.poured("t22-fetched", &shared.project);
+    run.asks_for("do more", ("call_ruby", "shell", shell("brew ruby t22-inside")), "answer from inside");
+    run.answered("answer from inside");
+    assert!(run.told().starts_with("kept inside\n\nExit code: 5"), "{}", run.told());
+    run.choose_tier(PermissionTier::FullUnsandboxed);
+    run.asks_for(
+        "install more",
+        ("call_free_brew", "shell", shell("brew install t22-free")),
+        "answer to a free install",
+    );
+    run.answered("answer to a free install");
+    run.poured("t22-free", &shared.project);
+    assert_eq!(ran(), "install t22-asked\nfetch t22-fetched\ninstall t22-free\n");
+
+    run.choose_tier(PermissionTier::Auto);
+    run.machine.gateway.calls_next("call_stopped", "shell", &shell("brew fetch t22-stopped-stays"));
+    run.send("and a long one");
+    let program = run.package_manager(shared, "t22-stopped-stays");
+    press_only(&mut run.rt, "conversation/stop");
+    run.wait("the end of what the chat started", |_| !lives(program));
+    run.idle("the end of the turn");
+
+    // A command in the background is told so at once, and stopped when its time is up. The chat hears of it.
+    let mut late = shell("brew fetch t22-late-stays");
+    late["background"] = json!(true);
+    late["timeout"] = json!(2_000);
+    run.machine.gateway.calls_next("call_late", "shell", &late);
+    run.machine.gateway.says_next("answer while it runs");
+    run.machine.gateway.says_next("answer when its time was up");
+    run.send("and one that takes too long");
+    let program = run.package_manager(shared, "t22-late-stays");
+    run.wait("the end of the time", |_| !lives(program));
+    run.answered("answer when its time was up");
+    run.choose_tier(PermissionTier::Ask);
+}
+
+/// Two projects have their package managers side by side. One of the user that takes long is not ended by what
+/// becomes of the other, nor by the folder the user takes back meanwhile; the engine after that runs them too.
+/// Returns the process of one that is left running in the background of a chat nobody looks at any more.
+fn package_managers_of_two_projects(run: &mut Run, shared: &Shared) -> Option<u32> {
+    if run.machine.source != "candidate" {
+        return None;
+    }
+    let shell = |command: &str| json!({ "command": command, "description": "use the package manager" });
+    run.choose_tier(PermissionTier::Auto);
+    run.machine.gateway.calls_next("call_waits", "shell", &shell("brew fetch t22-waits"));
+    run.send("and one that waits");
+    let program = run.package_manager(shared, "t22-waits");
+
+    let second = shared.folder.join("second");
+    std::fs::create_dir_all(&second).unwrap();
+    let (host, activator) = (run.host.clone(), Arc::clone(&run.activator));
+    let mut other = Run { rt: window(&host, Surface::Workspace), machine: run.machine, host, activator };
+    other.opens(&second);
+    other.choose_model("platform", FLASH);
+    other.choose_tier(PermissionTier::Auto);
+    other.machine.gateway.calls_next("call_second", "shell", &shell("brew fetch t22-second-stays"));
+    other.send("a long one here");
+    let ended = other.package_manager(shared, "t22-second-stays");
+    press_only(&mut other.rt, "conversation/stop");
+    other.wait("the end of what the second chat started", |_| !lives(ended));
+    other.idle("the end of the turn");
+    assert!(lives(program), "the first one goes on");
+
+    let engine = run.connection().generation();
+    go(&mut run.rt, Surface::Settings);
+    press(&mut run.rt, "settings/tab-tools");
+    let folder = shared.outside.join("opened");
+    let names_it = |entry: &String| entry.contains(folder.to_str().unwrap());
+    run.wait("the open folder", |rt| entries(rt, SAVED_RULES).iter().any(names_it));
+    let at = entries(&run.rt, SAVED_RULES).iter().position(names_it).unwrap();
+    press(&mut run.rt, &action_list_key(SAVED_RULES, at, "revoke"));
+    run.wait("the end of the open folder", |rt| !entries(rt, SAVED_RULES).iter().any(names_it));
+    go(&mut run.rt, Surface::Conversation);
+    // The next turn is one of an engine that does not have the folder, so it waits for what the first one runs.
+    run.machine.gateway.says_next("answer to the one that waited");
+    other.asks_for(
+        "a short one here",
+        ("call_after", "shell", shell("brew fetch t22-second")),
+        "answer from another engine",
+    );
+    assert!(lives(program), "the first one goes on");
+    assert_eq!(run.connection().generation(), engine, "in the engine it began in");
+    write(&shared.homebrew().join("go-on"), b"");
+    run.answered("answer to the one that waited");
+    run.poured("t22-waits", &shared.project);
+    other.answered("answer from another engine");
+    other.poured("t22-second", &second);
+    assert!(run.connection().generation() > engine, "the folder is closed for this one");
+
+    let mut fetch = shell("brew fetch t22-left-stays");
+    fetch["background"] = json!(true);
+    other.asks_for("leave one running", ("call_left", "shell", fetch), "answer beside a running program");
+    let left_running = other.package_manager(shared, "t22-left-stays");
+    other.answered("answer beside a running program");
+    // The folder the application opens next time is the one of before.
+    go(&mut other.rt, Surface::Workspace);
+    other.opens(&shared.project);
+    run.host.close_window(id_of(&other.rt));
+    run.choose_tier(PermissionTier::Ask);
+    Some(left_running)
+}
+
 /// A window of its own with a terminal in the project.
 fn terminal(run: &Run) -> Runtime<WindowShell> {
     let mut rt = window(&run.host, Surface::Workspace);
@@ -825,11 +1013,10 @@ fn what_runs_beside_the_engine_keeps_its_own_fence(run: &mut Run, shared: &Share
     let config = shared.folder.join("one-more-tool.json");
     write(&config, file.to_string().as_bytes());
     go(&mut run.rt, Surface::Customization);
-    press(&mut run.rt, "customization/tab-connectors");
-    fill(&mut run.rt, "customization/import-path", config.to_str().unwrap());
-    press(&mut run.rt, "customization/import-start");
-    run.wait("what comes along", |rt| element(rt, "customization/consent-allow").is_some());
-    press(&mut run.rt, "customization/consent-allow");
+    press(&mut run.rt, "app/customize-connectors");
+    import_from(&mut run.rt, config.to_str().unwrap());
+    run.wait("what comes along", |rt| element(rt, "customization/consent:allow").is_some());
+    press(&mut run.rt, "customization/consent:allow");
     knows_the_tools_of(run, "diary");
     go(&mut run.rt, Surface::Conversation);
     run.choose_tier(PermissionTier::FullUnsandboxed);
@@ -990,11 +1177,15 @@ fn the_first_start(machine: &Machine, shared: &Shared) {
     folders_outside_the_project(&mut run, shared);
     what_runs_beside_the_engine_keeps_its_own_fence(&mut run, shared, early);
     only_what_left_the_fence_uses_the_proxy_of_the_user(&mut run, shared);
+    a_package_manager_works_outside_the_fence(&mut run, shared);
+    let left_running = package_managers_of_two_projects(&mut run, shared);
     a_stream_is_shown_and_stopped(&mut run);
     a_broken_stream_is_caught_up(&mut run);
     plans_and_planted_sources(&mut run, shared);
     the_other_models_answer_where_they_are(&mut run);
+    assert!(left_running.is_none_or(lives), "nothing that came after it ended the package manager");
     the_application_ends(run);
+    assert!(!left_running.is_some_and(lives), "it ends with the application");
 }
 
 /// The next start. Before anybody asks for an engine it shows what the first one left: the font, the account, the
@@ -1099,7 +1290,7 @@ fn a_connector_is_there_as_soon_as_the_page_says_so(machine: &Machine, shared: &
     a_connector_is_imported(&mut run, shared, "call_imported");
 
     for _ in ["off", "on"] {
-        on_the_page_of_the_connector(&mut run, "customization/detail-enabled");
+        on_the_page_of_the_connector(&mut run, Message::CustomizationTurnOn);
     }
     a_connector_asks_the_user(&mut run, "call_restarted");
 
@@ -1129,8 +1320,8 @@ fn a_connector_is_there_for_the_first_prompt_of_a_start(machine: &Machine) {
     run.wait("the model", |_| host.models_snapshot().send_block.is_none());
     a_connector_asks_the_user(&mut run, "call_first");
 
-    on_the_page_of_the_connector(&mut run, "customization/detail-uninstall");
-    run.wait("the end of the connector", |rt| element(rt, "customization/installed-item").is_none());
+    on_the_page_of_the_connector(&mut run, Message::CustomizationRemove);
+    run.wait("the end of the connector", |rt| cards(rt, INSTALLED).is_empty());
     go(&mut run.rt, Surface::Conversation);
     run.machine.gateway.says_next("answer without it");
     run.send("and now?");
@@ -1157,6 +1348,7 @@ fn started(name: &str, shared: &Shared, phase: u32, certificate: &Path) -> Value
         .env("NODE_EXTRA_CA_CERTS", certificate)
         .env("HTTPS_PROXY", format!("{USER_PROXY}:{}", shared.user_proxy))
         .env("NO_PROXY", NOT_PROXIED)
+        .env("PATH", &shared.path)
         .env("SHELL", "/bin/sh")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1235,8 +1427,16 @@ fn the_world_around(name: &str) -> [Value; 2] {
         script: gateway.lend(),
         far_end: far_end.address,
         user_proxy: 0,
+        path: std::env::var("PATH").unwrap(),
         folder: place.clone(),
     };
+    if source == "candidate" {
+        let brew = shared.homebrew();
+        write(&brew.join("bin/brew"), BREW.as_bytes());
+        std::fs::set_permissions(brew.join("bin/brew"), Permissions::from_mode(0o755)).unwrap();
+        write(&brew.join("Library/Homebrew/brew.sh"), b"");
+        shared.path = format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", brew.join("bin").display());
+    }
     shared.user_proxy = proxy_of_the_user(shared.user_proxy_heard());
     std::fs::create_dir_all(shared.home()).unwrap();
     let planted = json!({ "config": shared.planted(runtime_of(&install)) }).to_string();

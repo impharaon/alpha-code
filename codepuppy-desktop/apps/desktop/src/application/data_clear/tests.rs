@@ -233,7 +233,7 @@ fn a_clear_of_the_credentials_names_what_stays() {
         let effects = clearing.settle(ticket, StepEnded::Quiesced { quiet: true });
         assert!(matches!(&effects[..], [ClearEffect::Wipe(_)]), "no window forgets anything it shows");
         let forgotten = Forgotten { account, connectors, extensions: ExtensionsLook::default() };
-        let effects = clearing.settle(ticket, StepEnded::Forgotten(forgotten));
+        let effects = clearing.settle(ticket, StepEnded::Forgotten(Box::new(forgotten)));
         assert!(matches!(&effects[..2], [ClearEffect::ShowExtensions(_), ClearEffect::Show { domains: None, .. }]));
         match stays.map(HostError::OperationRefused) {
             Some(stays) => assert!(effects.len() == 3 && is_told(&effects, Some(&stays))),

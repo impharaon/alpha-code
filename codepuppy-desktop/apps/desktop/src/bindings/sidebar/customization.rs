@@ -101,7 +101,7 @@ fn row(sidebar: &mut Sidebar, name: &str, view: &PackageView) -> SideRow {
     let item = ItemRef { id: key.id.clone(), scope: key.scope.clone() };
     let brand = BrandName::of(name).or_else(|| BrandName::of(key.id.as_str()));
     let mark = brand.map_or(SideMark::Icon(IconName::Package), SideMark::Brand);
-    let (word, state) = status(view.state, view.awaits_project_trust).word();
+    let (word, state) = status(view.state, view.awaits_project_trust).word(view.needs_key);
     let state = match state {
         // Nothing to say but that it works.
         Status::Success => SideMark::Dot(state, says(word)),

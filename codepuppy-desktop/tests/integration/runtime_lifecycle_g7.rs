@@ -683,10 +683,8 @@ fn reclaiming_an_idle_engine_loses_no_sign_in_package_or_draft() {
     press_send(&host, window, "work");
     host.flush_background();
 
-    // The engine loaded the package's committed content.
     let kit = PackageKey { id: pid("acme:kit"), scope: InstallScope::Global };
     host.install_package(&install(&definition("kit"), false, false)).unwrap();
-    host.extensions_loaded(HashMap::from([(kit.clone(), content(&definition("kit")))]));
     let session = outside.engine.prompts.submitted()[0].session_id.clone().unwrap();
     let generation = outside.engine.started()[0].generation;
     let ended = LiveEvent { generation, seq: EventSeq::new(1), event: TimelineEvent::ExecutionIdle };

@@ -28,14 +28,13 @@ mod support;
 #[path = "../support/wave2.rs"]
 mod wave2;
 
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use candidate::*;
 use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, ScheduleSpec};
-use codepuppy_contracts::entities::{AutomationId, InstallScope};
+use codepuppy_contracts::entities::AutomationId;
 use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
 use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::system::SystemFailure;
@@ -44,23 +43,24 @@ use codepuppy_desktop::bindings::gone::GONE_KEY;
 use codepuppy_desktop::bindings::palette::PALETTE;
 use codepuppy_desktop::bindings::sidebar::NEW_KEY;
 use codepuppy_desktop::{DesktopHost, Surface, WALLET_SIZE, WindowShell};
-use codepuppy_storage::packages_db::{DesiredState, PackageKey};
-use codepuppy_ui::components::{menu_item_key, palette_row_key};
+use codepuppy_storage::packages_db::DesiredState;
+use codepuppy_ui::components::{menu_item_key, open_key, palette_row_key};
 use codepuppy_ui::frame::ACCOUNT_KEY;
 use codepuppy_ui::host::{ElementInfo, Env, Key, Mods, Runtime, write_png};
 use codepuppy_ui::system::{LoginItemPort, LoginItemState};
-use codepuppy_ui::{Command, DiffPress, Locale, diff_part_key};
+use codepuppy_ui::{Command, DiffPress, Locale, Message, diff_part_key};
 use entrypoints::*;
 use feature_automation::{FeatureAction as AutomationAction, TextInput};
 use feature_conversation::{COMPOSER, TIER_BUTTON};
+use feature_customization::{BUILTIN_SAVE_KEY, BUILTIN_TEXT_KEY, SEARCH_KEY};
 use feature_workspace::{TURN_KEY, WorkspaceTab};
 use production::CountingKeys;
-use serde_json::json;
+use serde_json::{Value, json};
 use support::*;
 
 /// `clear-credentials`, `clear-data` and `tooltip` are not among those of `shot.ts`: the released client asks the
 /// first two in a box of the system, which no page has.
-const PAGES: [&str; 45] = [
+const PAGES: [&str; 66] = [
     "home",
     "chat",
     "composer",
@@ -86,7 +86,28 @@ const PAGES: [&str; 45] = [
     "models-key",
     "models-failed",
     "extensions",
-    "extensions-installed",
+    "ext-skills",
+    "ext-agents",
+    "ext-packages",
+    "ext-search",
+    "ext-no-match",
+    "ext-offer",
+    "ext-offer-package",
+    "ext-cloud",
+    "ext-reached",
+    "ext-installed",
+    "ext-packages-installed",
+    "ext-skills-installed",
+    "ext-agents-installed",
+    "ext-menu",
+    "ext-package",
+    "ext-package-connector",
+    "ext-skill",
+    "ext-agent",
+    "ext-builtin-menu",
+    "ext-builtin-text",
+    "ext-builtin-ask",
+    "ext-builtin-changed",
     "automations",
     "automations-new",
     "automations-content",
@@ -108,6 +129,16 @@ const PAGES: [&str; 45] = [
     "tooltip",
 ];
 
+/// The packages of the catalog that are installed in the pictures that say so, as on the released side
+/// (`packages/ui-mac/test-visual/released/extensions.ts`): the version when it is not the newest, and whether it is on.
+const HAS: [(&str, Option<&str>, bool); 5] = [
+    ("package:dev-kit", None, true),
+    ("package:github", None, true),
+    ("mcp:git", Some("1.0.0"), true),
+    ("package:video", None, false),
+    ("package:supabase", None, true),
+];
+
 /// The pages of the rail, beside a chat whose model changed two files.
 const RAIL_PAGES: [&str; 5] = ["files", "changes", "terminal", "preview", "code"];
 
@@ -121,6 +152,8 @@ const COMMAND: &str = "ls -la";
 const ANSWER: &str = "文件夹里只有一份 **notes.txt**。这份周报说明了三件事：\n\n1. 原生窗口已经画出来\n2. 输入法可以组字\n3. 明暗两种外观都看过\n\n```bash\ncat notes.txt\n```";
 const WRITTEN: [&str; 2] = ["把三件事改成一段话，语气平实一点，", "最后补一句下周要做什么。"];
 const DAILY: &str = "每天汇总周报";
+/// The menu of an agent of the engine.
+const PLAN: &str = "customization/builtin/agent:plan:menu";
 /// What `account-used-up` and `account-bills` paid for: how many days ago, the kind, the action and the amount.
 const SPENT: [(i64, &str, Option<&str>, i64); 12] = [
     (0, "usage_settled", Some("model.invoke.chat"), -1250),
@@ -228,12 +261,12 @@ fn main() {
     world.clock.move_to_offset(480);
     has_the_account_of_the_released_side(&world, page);
     has_the_providers_of_the_released_side(&world, page);
-    publish_catalog(&world.platform);
+    let catalog = publish_catalog(&world.platform);
     let clock = world.clock.clone();
     let machine = Machine::behind(Gateway::start(&world.platform), world, &folder, clock, 0);
     let (host, _) = machine.start_in(Locale::ZhCn);
     let shell = host.open_window_with(Surface::Workspace, Locale::ZhCn, None);
-    let mut app = App { rt: opened(shell.headless(SIZE, Env::new(false, SCALE))), machine: &machine };
+    let mut app = App { rt: opened(shell.headless(SIZE, Env::new(false, SCALE))), machine: &machine, catalog };
 
     app.begins(look == "dark", page);
     app.shows(page);
@@ -368,6 +401,7 @@ impl LoginItemPort for NotAtLogin {
 struct App<'a> {
     rt: Runtime<WindowShell>,
     machine: &'a Machine,
+    catalog: Value,
 }
 
 impl App<'_> {
@@ -451,16 +485,50 @@ impl App<'_> {
                 self.press("account/top-up");
                 self.until("its answer", |rt| host_of(rt).pending_background_jobs() == 0);
             }
-            "extensions" => {
-                go(&mut self.rt, Surface::Customization);
-                self.press("customization/tab-connectors");
-                self.press("customization/refresh");
-                self.until("the catalog", |rt| !entries(rt, "customization/catalog").is_empty());
+            // The released client has two pictures here: with and without its remote catalog.
+            "extensions" | "ext-reached" => self.shows_extensions("connectors"),
+            "ext-skills" => self.shows_extensions("skills"),
+            "ext-agents" => self.shows_extensions("agents"),
+            "ext-packages" => self.shows_extensions("packages"),
+            "ext-search" | "ext-no-match" => {
+                self.shows_extensions("connectors");
+                fill(&mut self.rt, SEARCH_KEY, if page == "ext-search" { "git" } else { "没有这样的" });
             }
-            "extensions-installed" => {
+            "ext-offer" => self.opens("connectors", OFFERS, "音视频理解"),
+            "ext-offer-package" => self.opens("packages", OFFERS, "开发工具包"),
+            "ext-cloud" => {
+                self.shows_extensions("connectors");
+                self.press(&open_key(&format!("{OFFERS}package:cloud-tasks/cloud:code-review")));
+            }
+            "ext-builtin-menu" => {
+                self.shows_extensions("agents");
+                self.press(PLAN);
+            }
+            "ext-builtin-text" => {
+                self.shows_extensions("skills");
+                choose_in(&mut self.rt, "customization/builtin/command:init:menu", Message::CustomizationRewrite);
+            }
+            "ext-builtin-ask" => {
+                self.shows_extensions("agents");
+                choose_in(&mut self.rt, "customization/builtin/agent:build:menu", Message::CustomizationBan);
+            }
+            _ if page.starts_with("ext-") => {
                 self.installs();
-                go(&mut self.rt, Surface::Customization);
-                self.until("the packages", |rt| says(rt, "开发工具包") && !says(rt, "正在生效"));
+                match page {
+                    "ext-installed" => self.shows_extensions("connectors"),
+                    "ext-packages-installed" => self.shows_extensions("packages"),
+                    "ext-skills-installed" => self.shows_extensions("skills"),
+                    "ext-agents-installed" => self.shows_extensions("agents"),
+                    "ext-package" => self.opens("packages", INSTALLED, "开发工具包"),
+                    "ext-package-connector" => self.opens("connectors", INSTALLED, "GitHub（官方，完整）"),
+                    "ext-skill" => self.opens("skills", INSTALLED, "conventional-commits"),
+                    "ext-agent" => self.opens("agents", INSTALLED, "code-reviewer"),
+                    "ext-builtin-changed" => self.changes_the_agents(),
+                    _ => {
+                        self.shows_extensions("connectors");
+                        self.press(&format!("{INSTALLED}all/mcp:git:menu"));
+                    }
+                }
             }
             "automations" => self.automates(),
             "automations-new" => {
@@ -679,24 +747,45 @@ impl App<'_> {
         self.until("the answer", |rt| host_of(rt).pending_background_jobs() == 0);
     }
 
-    /// Three packages, one of them switched off.
+    /// The list `channel` of the extensions, with what the catalog has.
+    fn shows_extensions(&mut self, channel: &str) {
+        go(&mut self.rt, Surface::Customization);
+        self.press(&format!("app/customize-{channel}"));
+        self.until("the catalog", |rt| !offered(rt).is_empty());
+    }
+
+    /// The page behind the card `name` of the list `channel`, one of the `kind` [`INSTALLED`] or [`OFFERS`].
+    fn opens(&mut self, channel: &str, kind: &str, name: &str) {
+        self.shows_extensions(channel);
+        let (key, _) = cards(&self.rt, kind).into_iter().find(|(_, own)| own == name).unwrap();
+        self.press(&open_key(&key));
+    }
+
+    /// The agents of the engine after the user hid one, switched one off and rewrote one.
+    fn changes_the_agents(&mut self) {
+        self.shows_extensions("agents");
+        choose_in(&mut self.rt, PLAN, Message::CustomizationHide);
+        choose_in(&mut self.rt, "customization/builtin/agent:explore:menu", Message::CustomizationBan);
+        choose_in(&mut self.rt, "customization/builtin/agent:general:menu", Message::CustomizationRewrite);
+        fill(&mut self.rt, BUILTIN_TEXT_KEY, "先列出步骤，再动手。");
+        self.press(BUILTIN_SAVE_KEY);
+    }
+
+    /// The packages of [`HAS`], as they are after they were installed from the catalog.
     fn installs(&mut self) {
-        let mut loaded = HashMap::new();
-        for (id, name, is_on) in
-            [("video", "音视频", true), ("github", "GitHub", true), ("dev-kit", "开发工具包", false)]
-        {
-            let mut package = packages::definition(id);
-            package["id"] = json!(format!("package:{id}"));
-            package["presentation"]["locales"]["zh"]["displayName"] = json!(name);
-            let mut install = packages::install(&package, false, false);
+        for (id, version, is_on) in HAS {
+            let published = self.catalog["packages"].as_array().unwrap().iter().find(|package| package["id"] == id);
+            let mut manifest = published.unwrap()["manifest"].clone();
+            if let Some(version) = version {
+                manifest["version"] = json!(version);
+            }
+            let mut install = packages::install(&manifest, false, false);
+            install.install_metadata_json = Some(json!({ "installChannel": { "kind": "catalog" } }).to_string());
             if !is_on {
                 install.desired_state = DesiredState::Disabled;
             }
             self.host().install_package(&install).unwrap();
-            let key = PackageKey { id: install.package_id, scope: InstallScope::Global };
-            loaded.insert(key, packages::content(&package));
         }
-        self.host().extensions_loaded(loaded);
     }
 
     /// Two automations, one of them paused, and a run of the other that has ended. The program is one the system

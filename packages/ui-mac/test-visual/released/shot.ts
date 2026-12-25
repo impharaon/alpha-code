@@ -41,6 +41,23 @@ const section = (name: string) => async (view: Page) => {
   await view.getByRole("button", { name, exact: true }).first().click()
 }
 
+/** 定制中心的一个频道,再点 `then` 里的一张卡。 */
+const hub = (channel: string, then?: string) => async (view: Page) => {
+  await button("定制中心")(view)
+  await button(channel)(view)
+  if (then) await view.locator("main, [role=region]").getByText(then, { exact: true }).first().click()
+}
+/** 内置能力 `name` 的「⋯」,再点 `then` 里的一项。 */
+const builtin = (channel: string, name: string, then?: string) => async (view: Page) => {
+  await hub(channel)(view)
+  await view.getByRole("button", { name: `系统内置 ${name} 更多` }).click()
+  if (then) await view.getByRole("menuitem", { name: then, exact: true }).click()
+}
+const searchHub = (text: string) => async (view: Page) => {
+  await hub("连接器")(view)
+  await view.getByPlaceholder("搜索连接器").fill(text)
+}
+
 /** 自动化里那条任务的一个标签页。 */
 const taskTab = (name: string) => async (view: Page) => {
   await button("自动化")(view)
@@ -115,7 +132,28 @@ const PAGES: Record<string, { go?: (view: Page) => Promise<unknown>; sees: strin
   "models-key": { go: typesKey, sees: ["DeepSeek 密钥", "连通,12 毫秒"] },
   "models-failed": { go: models(), sees: ["暂时拿不到平台价格"] },
   extensions: { go: button("定制中心"), sees: ["搜索连接器"] },
-  "extensions-installed": { go: button("定制中心"), sees: ["搜索连接器", "开发工具包"] },
+  "ext-reached": { go: hub("连接器"), sees: ["搜索连接器", "云端任务"] },
+  "ext-skills": { go: hub("技能"), sees: ["搜索技能", "MCP 服务开发指南"] },
+  "ext-agents": { go: hub("助手"), sees: ["搜索助手"] },
+  "ext-packages": { go: hub("扩展包"), sees: ["搜索扩展包", "开发工具包"] },
+  "ext-search": { go: searchHub("git"), sees: ["Git 版本管理"] },
+  "ext-no-match": { go: searchHub("没有这样的"), sees: [] },
+  "ext-offer": { go: hub("连接器", "音视频理解"), sees: ["音视频理解"] },
+  "ext-offer-package": { go: hub("扩展包", "开发工具包"), sees: ["conventional-commits"] },
+  "ext-cloud": { go: hub("连接器", "云端代码审查"), sees: ["代码审查"] },
+  "ext-installed": { go: hub("连接器"), sees: ["Git 版本管理"] },
+  "ext-packages-installed": { go: hub("扩展包"), sees: ["开发工具包"] },
+  "ext-skills-installed": { go: hub("技能"), sees: ["conventional-commits"] },
+  "ext-agents-installed": { go: hub("助手"), sees: ["code-reviewer"] },
+  "ext-menu": { go: async (view) => (await hub("连接器")(view), await view.getByRole("button", { name: /管理.*Git 版本管理|Git 版本管理.*(更多|操作)/ }).first().click()), sees: ["移除"] },
+  "ext-package": { go: hub("扩展包", "开发工具包"), sees: ["safe-refactor"] },
+  "ext-package-connector": { go: hub("连接器", "GitHub（官方，完整）"), sees: ["部分就绪"] },
+  "ext-skill": { go: hub("技能", "conventional-commits"), sees: ["指令说明"] },
+  "ext-agent": { go: hub("助手", "code-reviewer"), sees: ["角色设定"] },
+  "ext-builtin-menu": { go: builtin("助手", "plan"), sees: ["恢复默认设置"] },
+  "ext-builtin-text": { go: builtin("技能", "/init", "自定义"), sees: ["保存并生效"] },
+  "ext-builtin-ask": { go: builtin("助手", "build", "禁用"), sees: ["禁用 build？"] },
+  "ext-builtin-changed": { go: hub("助手"), sees: ["已隐藏"] },
   automations: { go: button("自动化"), sees: ["每天汇总周报"] },
   "automations-new": {
     go: async (view) => {

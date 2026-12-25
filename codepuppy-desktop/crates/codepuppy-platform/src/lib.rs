@@ -16,6 +16,7 @@ pub mod filesystem;
 pub mod fs_identity;
 pub mod hardening;
 pub mod network;
+pub mod package_managers;
 pub mod packaging;
 pub mod process;
 pub mod proxy;
@@ -63,6 +64,10 @@ pub use network::{
     LoopbackHttpClient, ModelApi, PlatformAccountGateway, PlatformCloudTransport, PlatformModelCatalog, ProbeFailure,
     ProbeTarget, ReconcileEndpoint, RequestError, ServiceProbe, SignInClient, SystemBrowserOpener, SystemHttpClient,
     TransportFailure, UploadSourcePort, user_proxy,
+};
+pub use package_managers::{
+    EnginePackageManagers, HomebrewInstallation, PackageLease, PackageManagerSetup, PackageManagers, PackageStop,
+    PlannedCommand, PlannedKind,
 };
 pub use packaging::{
     LauncherDescriptorError, WINDOWS_LAUNCHER_DESCRIPTOR, WindowsLauncherDescriptor, installed_program, own_executable,

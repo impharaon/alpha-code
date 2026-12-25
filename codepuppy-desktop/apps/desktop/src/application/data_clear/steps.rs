@@ -122,7 +122,8 @@ impl Wipe {
         };
         if let Some(subsystem) = runs {
             let ended = if signed_out.is_some() {
-                StepEnded::Forgotten(Forgotten { account: false, connectors: false, extensions: root.look() })
+                let extensions = root.look();
+                StepEnded::Forgotten(Box::new(Forgotten { account: false, connectors: false, extensions }))
             } else {
                 StepEnded::Kept { subsystem, domains: self.again.then(|| root.read()) }
             };
@@ -135,11 +136,11 @@ impl Wipe {
                 root.reopen_ledger(root.packages.unopened());
                 StepEnded::Wiped { credentials_gone, emptied: root.empty(leave) }
             }
-            leave => StepEnded::Forgotten(Forgotten {
+            leave => StepEnded::Forgotten(Box::new(Forgotten {
                 account: credentials_gone,
                 connectors: leave.is_some_and(|leave| root.forget_keys(leave)) && signed_out.unwrap_or(true),
                 extensions: root.look(),
-            }),
+            })),
         };
         ClearReceipt { ticket: self.ticket, ended }
     }

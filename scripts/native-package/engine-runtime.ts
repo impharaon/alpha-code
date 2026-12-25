@@ -157,6 +157,8 @@ export async function buildEngineRuntime(input: EngineRuntimeInput) {
     buildFenceAddon({ out: at(ENGINE_FILES.fence), buildId: input.marker })
     // The linker signs the half for Apple silicon only.
     await run(["codesign", "--force", "--sign", "-", at(ENGINE_FILES.fence)])
+    const { buildPackageManagerHelper } = await import("../../packages/ext/scripts/build-package-manager-helper")
+    buildPackageManagerHelper(at(ENGINE_FILES.packages))
     await Promise.all([
       bundle(sidecar, input.out, "sidecar", node),
       bundle(join(ext, "host/main/execution-file-worker.ts"), input.out, "execution-file-worker", node),

@@ -478,6 +478,10 @@ impl PackageManagerEnvironment {
             .collect::<Result<BTreeMap<_, _>, _>>()
             .map(Self)
     }
+
+    pub fn entries(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.0.iter().map(|(name, path)| (name.as_str(), path.0.as_str()))
+    }
 }
 
 /// What a Seatbelt-fenced sidecar needs to apply its fence: the native fence addon and the

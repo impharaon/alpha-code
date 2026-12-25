@@ -169,12 +169,16 @@ pub(crate) enum PageTextField {
     Elicitation(usize),
     /// The path of a file to import into the extensions.
     Import,
+    /// The search of the Customization Center.
+    PackageSearch,
     /// The option at this index of the entry the Customization Center shows; `secret` for one whose value
     /// is never shown.
     Option {
         field: usize,
         secret: bool,
     },
+    /// The words the user puts in place of those of an ability of the engine.
+    Builtin,
     /// What the chat is to be called that the dialog asks about.
     ChatName,
     /// The search over everything.
@@ -193,7 +197,9 @@ impl PageTextField {
             Self::ChatSearch => feature_conversation::CHAT_SEARCH,
             Self::Elicitation(field) => feature_conversation::elicitation_input(field),
             Self::Import => feature_customization::IMPORT_INPUT_KEY,
+            Self::PackageSearch => feature_customization::SEARCH_KEY,
             Self::Option { field, .. } => feature_customization::option_input(field),
+            Self::Builtin => feature_customization::BUILTIN_TEXT_KEY,
             Self::ChatName => dialog::NAME_KEY,
             Self::Palette => palette::PALETTE,
         }
@@ -201,7 +207,11 @@ impl PageTextField {
 
     /// Whether Return begins another line in it.
     pub(crate) const fn is_multiline(self) -> bool {
-        matches!(self, Self::Automation(input) if input.is_multiline())
+        match self {
+            Self::Automation(input) => input.is_multiline(),
+            Self::Builtin => true,
+            _ => false,
+        }
     }
 
     /// Whether what is typed into the field is shown as dots and never kept beside it.
@@ -339,8 +349,18 @@ impl WindowState {
             }
             Surface::Conversation => (key == feature_conversation::ATTACHMENT_INPUT)
                 .then_some((PageTextField::Attachment, self.parts.conversation().attachment_input())),
-            Surface::Customization => (key == feature_customization::IMPORT_INPUT_KEY)
-                .then_some((PageTextField::Import, self.parts.extensions().import_input())),
+            Surface::Customization => match key {
+                feature_customization::IMPORT_INPUT_KEY => {
+                    Some((PageTextField::Import, self.parts.extensions().import_input()))
+                }
+                feature_customization::SEARCH_KEY => {
+                    Some((PageTextField::PackageSearch, self.parts.extensions().search()))
+                }
+                feature_customization::BUILTIN_TEXT_KEY => {
+                    Some((PageTextField::Builtin, self.parts.extensions().builtin_text()))
+                }
+                _ => None,
+            },
             Surface::Automations | Surface::Settings | Surface::Account => None,
         }
     }

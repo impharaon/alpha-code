@@ -149,7 +149,7 @@ enum StepEnded {
     /// what the data root holds if an earlier wipe of this clear had emptied it.
     Kept { subsystem: ClearSubsystem, domains: Option<Box<ClearedDomains>> },
     /// The credentials were to go and nothing else.
-    Forgotten(Forgotten),
+    Forgotten(Box<Forgotten>),
     /// The credentials went, or did not; `emptied` is what became of the data root.
     Wiped { credentials_gone: bool, emptied: Emptied },
     /// The step was not done, for this reason if it is not that of the clear, or nobody heard its end.

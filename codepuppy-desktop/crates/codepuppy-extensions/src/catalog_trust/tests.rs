@@ -844,4 +844,17 @@ fn the_bundled_production_set_verifies_under_the_built_in_key() {
     let set = CatalogTrustState::new(vec![root]).verify(&candidate, &clock, &verifier).unwrap();
     let payload: Value = serde_json::from_slice(&set.payload.body).unwrap();
     assert_eq!(payload["version"].as_str(), Some(set.metadata.target.catalog_version.as_str()));
+
+    // Kept, it is still there long after it expired; it is never taken for a fresh one, and a broken one is none.
+    let root = TrustRoot::from_spki_base64(BUILTIN_CATALOG_KEY).unwrap();
+    let late = UtcTimestamp::from_epoch_millis(metadata.expires_at.epoch_millis() + 10 * 365 * 86_400_000);
+    let mut state = CatalogTrustState::new(vec![root]);
+    let expired = state.verify(&candidate, &ManualClock::starting_at(late), &verifier);
+    assert!(matches!(expired, Err(CatalogTrustError::DocumentExpired { .. })), "{expired:?}");
+    let mut broken = candidate.clone();
+    broken.payload.body.push(b' ');
+    assert!(state.restore(&broken, late, &verifier).is_err());
+    assert!(state.committed_trust().is_none() && state.committed_channel(ReleaseChannel::Stable).is_none());
+    assert_eq!(state.restore(&candidate, late, &verifier).as_ref(), Ok(&set));
+    assert!(state.last_known_good(ReleaseChannel::Stable, &ManualClock::starting_at(late), &verifier).is_ok());
 }

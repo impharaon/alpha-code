@@ -26,6 +26,7 @@ use codepuppy_contracts::entities::{AccountEpoch, EngineGeneration, PackageId};
 use codepuppy_contracts::primitives::{LeaseId, Redacted, Sha256Digest};
 
 use crate::crypto::{SecretSource, constant_time_eq, decode_base64, mint_token};
+use crate::package_managers::{PROCESS_REQUEST, PackageManagers};
 pub use upstream::UserProxyDialer;
 
 /// Largest accepted request head, including the terminating blank line.
@@ -858,6 +859,8 @@ fn lock(state: &Mutex<HostState>) -> MutexGuard<'_, HostState> {
 pub struct EgressProxyHost {
     secrets: Box<dyn SecretSource>,
     state: Mutex<HostState>,
+    /// Its port is the only one a fence leaves open, so the package managers of the engines are reached there too.
+    package_managers: PackageManagers,
 }
 
 impl std::fmt::Debug for EgressProxyHost {
@@ -882,7 +885,13 @@ impl EgressProxyHost {
                 leases: BTreeMap::new(),
                 tunnels: BTreeMap::new(),
             }),
+            package_managers: PackageManagers::default(),
         }
+    }
+
+    /// The package managers the shells of the engines may have run outside their fence.
+    pub const fn package_managers(&self) -> &PackageManagers {
+        &self.package_managers
     }
 
     pub fn current_fence(&self) -> ProxyFence {
@@ -1485,6 +1494,9 @@ impl ServerState {
         if received.is_empty() {
             return;
         }
+        if received.starts_with(PROCESS_REQUEST) {
+            return self.proxy.package_managers.serve(client, &received);
+        }
         let head = match parse_request_head(&received) {
             Ok(head) => head,
             Err(error) => return refuse(client, "the request", GateRefusal::Malformed(error)),
@@ -1606,7 +1618,7 @@ enum DialRefusal {
     Revoked,
 }
 
-fn read_some(mut stream: &TcpStream, buffer: &mut [u8]) -> io::Result<usize> {
+pub(crate) fn read_some(mut stream: &TcpStream, buffer: &mut [u8]) -> io::Result<usize> {
     loop {
         match stream.read(buffer) {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
@@ -1615,7 +1627,7 @@ fn read_some(mut stream: &TcpStream, buffer: &mut [u8]) -> io::Result<usize> {
     }
 }
 
-fn write_all(mut stream: &TcpStream, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_all(mut stream: &TcpStream, bytes: &[u8]) -> io::Result<()> {
     stream.write_all(bytes)
 }
 
@@ -1630,7 +1642,7 @@ fn copy(from: &TcpStream, to: &TcpStream) -> io::Result<()> {
     }
 }
 
-fn head_end(received: &[u8]) -> Option<usize> {
+pub(crate) fn head_end(received: &[u8]) -> Option<usize> {
     received.windows(4).position(|quad| quad == b"\r\n\r\n").map(|at| at + 4)
 }
 
@@ -1688,8 +1700,13 @@ fn answer(client: &TcpStream, status: u16, body: &str) {
         "HTTP/1.1 {status} {text}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\nProxy-Agent: {PROXY_AGENT}\r\n{extra}\r\n{body}",
         body.len()
     );
+    close_with(client, response.as_bytes());
+}
+
+/// Sends `response` as the last bytes of the connection.
+pub(crate) fn close_with(client: &TcpStream, response: &[u8]) {
     let deadline = Instant::now() + FAREWELL;
-    let sent = client.set_write_timeout(Some(FAREWELL)).and_then(|()| write_all(client, response.as_bytes()));
+    let sent = client.set_write_timeout(Some(FAREWELL)).and_then(|()| write_all(client, response));
     if sent.and_then(|()| client.shutdown(Shutdown::Write)).is_err() {
         return;
     }
@@ -1867,7 +1884,7 @@ enum RequestBody {
 
 /// Where a chunked body is (RFC 9112 §7.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Chunk {
+pub(crate) enum Chunk {
     Size { value: u64, digits: u8 },
     Extension { value: u64 },
     SizeEnd { value: u64 },
@@ -1909,7 +1926,7 @@ impl RequestBody {
 }
 
 impl Chunk {
-    fn next(self, byte: u8) -> Option<Self> {
+    pub(crate) fn next(self, byte: u8) -> Option<Self> {
         Some(match (self, byte) {
             (Self::Size { value, digits }, _) if byte.is_ascii_hexdigit() && digits < 16 => {
                 let digit = char::from(byte).to_digit(16)?;

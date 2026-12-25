@@ -194,6 +194,14 @@ impl Snapshot {
         messages
     }
 
+    /// The last submission of `key` for as long as it is what the composer is about. What is written while one is on
+    /// its way is the next message, which can be sent as well.
+    pub fn composed_submission(&self, key: &DraftKey) -> Option<&SubmissionRecord> {
+        let is_next = |draft: &Draft| !draft.text.trim().is_empty() || !draft.attachments.is_empty();
+        let is_begun = self.drafts.get(key).is_some_and(is_next);
+        self.latest_submission(key).filter(|sent| !(sent.is_on_its_way() && is_begun))
+    }
+
     /// The drafts sent from that of `key` that did not arrive yet.
     pub(crate) fn sent_from<'a>(&'a self, key: &'a DraftKey) -> impl Iterator<Item = &'a Draft> {
         let waiting = self.waiting.values().filter(move |sent| &sent.key == key).map(|sent| &sent.draft);

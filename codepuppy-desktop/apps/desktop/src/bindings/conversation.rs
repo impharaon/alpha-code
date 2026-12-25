@@ -355,7 +355,7 @@ pub fn props(
             })
             .collect();
     }
-    props.submission = match key.and_then(|key| session.latest_submission(key)).map(|record| record.state) {
+    props.submission = match key.and_then(|key| session.composed_submission(key)).map(|record| record.state) {
         Some(SessionSubmission::Sending) => SubmissionState::Sending,
         Some(SessionSubmission::Unconfirmed { .. }) => SubmissionState::Reconciling,
         Some(SessionSubmission::Rejected { .. }) => SubmissionState::Refused,
@@ -388,15 +388,9 @@ pub fn props(
     // after it.
     if let Some(key) = key
         && let Some(call) = session.session_of(key).and_then(|id| session.call_in(&id))
+        && !matches!(props.execution, ExecutionView::Running | ExecutionView::Stopping)
     {
-        if !matches!(props.execution, ExecutionView::Running | ExecutionView::Stopping) {
-            props.execution = if call.is_stopped { ExecutionView::Stopping } else { ExecutionView::Running };
-        }
-    }
-    // What is written while a message is on its way is the next one, which can be sent as well.
-    if props.submission == SubmissionState::Sending && !(props.draft.trim().is_empty() && props.attachments.is_empty())
-    {
-        props.submission = SubmissionState::Idle;
+        props.execution = if call.is_stopped { ExecutionView::Stopping } else { ExecutionView::Running };
     }
     props.approval = approval.map(|pending| InlineApprovalView {
         title: pending.title.clone(),

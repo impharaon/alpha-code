@@ -67,6 +67,8 @@ fn what_is_typed_after_the_press_is_the_next_message() {
             types(&mut sessions, &chat, "next");
             attach(&mut sessions, &chat, "b");
             waits.into_iter().for_each(|sent| sessions.begin_prompt_submission(sent));
+            assert_eq!(sessions.snapshot().composed_submission(&bound), None, "the composer is about the next one");
+            assert_eq!(sessions.snapshot().on_its_way(&bound).len(), 1);
             sessions.settle_prompt_submission(&submission.message_id, PromptAdmission::Admitted.into()).unwrap();
             assert_eq!((submission.text.as_str(), submission.parts.len()), ("said", 1));
             assert_eq!(shown(&sessions, &bound), "next", "{chat:?}, handed over: {is_handed_over}");

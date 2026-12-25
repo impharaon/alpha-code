@@ -126,7 +126,7 @@ fn hourly(name: &str) -> AutomationTask {
 }
 
 #[test]
-fn the_first_prompt_starts_the_engine_once_and_leaves_the_draft_until_it_is_admitted() {
+fn the_first_prompt_starts_the_engine_once_and_is_on_its_way_until_it_is_admitted() {
     let root = TempRoot::new("c4-first-send", BuildChannel::Dev);
     let outside = Outside::new(CountingEngine::managed());
     let (host, window, _rt) = signed_in_host(&root, &outside);
@@ -135,17 +135,22 @@ fn the_first_prompt_starts_the_engine_once_and_leaves_the_draft_until_it_is_admi
     press_send(&host, window, "hello");
     gate.wait_entered(1);
     host.poll_background();
-    assert_eq!(host.draft(window), "hello", "the draft stays while the engine starts");
+    let key = host.draft_key(window).unwrap();
+    let on_its_way = || {
+        let session = host.session_snapshot();
+        session.on_its_way(&key).into_iter().map(|(_, sent)| sent.text.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!((host.draft(window).as_str(), on_its_way()), ("", vec![String::from("hello")]));
     assert!(host.session_snapshot().submissions.is_empty(), "nothing is recorded as sent before there is an engine");
     assert!(outside.engine.prompts.submitted().is_empty());
-    // An impatient second press of the same draft adds nothing.
+    // An impatient second press adds nothing.
     host.models_action(window, ModelsAction::Send).unwrap();
 
     gate.open();
     poll_until(&host, "the prompt", |_| !outside.engine.prompts.submitted().is_empty());
     host.flush_background();
     assert_eq!(outside.engine.prompts.submitted().len(), 1, "one press, one prompt");
-    assert_eq!(host.draft(window), "", "an admitted prompt leaves the composer");
+    assert_eq!((host.draft(window).as_str(), on_its_way()), ("", Vec::new()));
     assert_eq!(engine_states(&host), [RuntimeState::Ready]);
 
     press_send(&host, window, "and again");

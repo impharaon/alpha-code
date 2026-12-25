@@ -26,6 +26,8 @@ use codepuppy_contracts::storage::RawReadOutcome;
 use serde::{Deserialize, Serialize};
 
 use crate::activity::{JobPhase, JobStatus, RunActivity, RunPhase};
+use crate::delivery::{DueRun, Tries};
+use crate::tasks::TaskOrder;
 use crate::tools::{CloudRequestPlanner, CloudToolCall, DirectCloudHttpRequest, FirstPartyCloudTool, IdempotencyKey};
 use crate::video_archive::request::{Question, failure_code};
 use crate::video_archive::{
@@ -141,6 +143,9 @@ pub struct PendingRun {
     /// Who waits for the answer to a video question.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub asked_by: Vec<VideoAsk>,
+    /// Where what it makes belongs; none for a call whose answer is all there is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<TaskOrder>,
 }
 
 impl PendingRun {
@@ -165,11 +170,14 @@ pub struct PendingRunsDocument {
     /// request id finds it however many came after it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ended: Vec<EndedVideo>,
+    /// The jobs that ended and whose files are not saved yet, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub due: Vec<DueRun>,
 }
 
 impl Default for PendingRunsDocument {
     fn default() -> Self {
-        Self { schema_version: PENDING_RUNS_SCHEMA_VERSION, runs: Vec::new(), ended: Vec::new() }
+        Self { schema_version: PENDING_RUNS_SCHEMA_VERSION, runs: Vec::new(), ended: Vec::new(), due: Vec::new() }
     }
 }
 
@@ -249,11 +257,20 @@ pub(crate) struct Ledger {
     pub(crate) phases: BTreeMap<CloudJobId, JobPhase>,
     /// When a call that waits for a video job last asked about it.
     pub(crate) asked: BTreeMap<CloudJobId, MonotonicInstant>,
+    /// The attempts at the files of jobs that ended.
+    pub(crate) tries: BTreeMap<CloudJobId, Tries>,
     /// Runs of the current account that left the ledger in this process.
     recent: VecDeque<RunActivity>,
 }
 
 impl Ledger {
+    pub(crate) fn keep_recent(&mut self, run: RunActivity) {
+        self.recent.push_back(run);
+        while self.recent.len() > RECENT_RUNS {
+            self.recent.pop_front();
+        }
+    }
+
     fn position(&self, request_id: &RequestId) -> Option<usize> {
         self.document.runs.iter().position(|run| &run.request_id == request_id)
     }
@@ -448,8 +465,10 @@ impl CloudJobService {
             };
             RunActivity::of(run, phase)
         });
+        let due = ledger.document.due.iter().filter(|due| due.epoch == epoch);
+        let due = due.map(|due| due.activity(due.delivery(&ledger.tries)));
         let mut activity: Vec<RunActivity> =
-            ledger.recent.iter().filter(|run| run.epoch == epoch).cloned().chain(running).collect();
+            ledger.recent.iter().filter(|run| run.epoch == epoch).cloned().chain(due).chain(running).collect();
         activity.sort_by_key(|run| std::cmp::Reverse(run.created_at));
         activity
     }
@@ -527,6 +546,7 @@ impl CloudJobService {
                     state: PendingState::PreCommitted,
                     video: call.video,
                     asked_by: call.video.iter().map(|_| VideoAsk::of(caller)).collect(),
+                    order: call.order.clone(),
                 });
             }
             (request, claim)
@@ -665,14 +685,18 @@ impl CloudJobService {
             _ => None,
         };
         let failed = run.video.is_some() && status.phase != JobPhase::Completed;
-        self.settle(&status.job, failed.then(|| failure_code(status.phase, status.result.as_deref())), ctx)?;
+        let failure = failed.then(|| failure_code(status.phase, status.result.as_deref()));
+        self.settle(&status.job, Some(&status), failure, ctx)?;
         if let Some((source, transcript)) = transcript {
             self.video().keep(run.epoch, source, run.body_digest, transcript);
         }
-        let mut ledger = self.ledger();
-        ledger.recent.push_back(RunActivity::of(&run, RunPhase::Job(status.phase)));
-        while ledger.recent.len() > RECENT_RUNS {
-            ledger.recent.pop_front();
+        if run.order.is_none() {
+            let ended = RunActivity {
+                failure: status.failure.clone(),
+                ended_at: Some(ctx.clock.now_utc()),
+                ..RunActivity::of(&run, RunPhase::Job(status.phase))
+            };
+            self.ledger().keep_recent(ended);
         }
         Ok(status)
     }
@@ -775,13 +799,15 @@ impl CloudJobService {
     /// Removes the run of a job that reached a terminal state. A run of another epoch stays
     /// frozen and is not settled into the current account.
     pub fn settle_job(&self, job: &CloudJobId, ctx: &CloudContext<'_>) -> Result<SettledRun, DomainError> {
-        self.settle(job, None, ctx)
+        self.settle(job, None, None, ctx)
     }
 
-    /// [`Self::settle_job`] of a job that has no answer to its video question because of `failure`.
+    /// [`Self::settle_job`] of a job that has no answer to its video question because of `failure`. One that
+    /// ended as `status` says and was ordered stays on record until its files are saved.
     fn settle(
         &self,
         job: &CloudJobId,
+        status: Option<&JobStatus>,
         failure: Option<String>,
         ctx: &CloudContext<'_>,
     ) -> Result<SettledRun, DomainError> {
@@ -797,6 +823,9 @@ impl CloudJobService {
             ledger.asked.remove(job);
             let run = ledger.document.runs.remove(index);
             ledger.remember(&run, job, failure);
+            let due = |status: &JobStatus| DueRun::of(&run, status.phase, status.failure.clone(), ctx.clock.now_utc());
+            let due = status.and_then(due);
+            ledger.document.due.extend(due);
             run
         };
         self.persist_best_effort(ctx.storage);

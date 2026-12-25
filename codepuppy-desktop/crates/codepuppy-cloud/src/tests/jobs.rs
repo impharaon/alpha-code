@@ -408,6 +408,7 @@ fn a_lookup_naming_another_job_for_a_bound_request_is_flagged_not_written_over()
         state,
         video: None,
         asked_by: Vec::new(),
+        order: None,
     };
     let accepted = PendingState::Accepted { job: job("job_7"), accepted_at: UtcTimestamp::from_epoch_millis(2) };
     let document = PendingRunsDocument {

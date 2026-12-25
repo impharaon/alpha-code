@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::envelope;
 use crate::limits::CheckedLimits;
+use crate::tasks::TaskOrder;
 use crate::video_archive::{ClipRequest, VideoSource};
 use crate::{DomainError, limits::PayloadRejection};
 
@@ -353,6 +354,8 @@ pub struct CloudToolCall {
     /// Where in the session's project the caller wants the generated image. It is not sent: the host
     /// checks it before the call leaves, and writes the file.
     pub save_to: Option<String>,
+    /// Where what a dispatched task makes belongs. It is not sent: the ledger keeps it with the run.
+    pub order: Option<TaskOrder>,
 }
 
 impl CloudToolCall {
@@ -369,6 +372,7 @@ impl CloudToolCall {
             project: None,
             task: None,
             save_to: None,
+            order: None,
         }
     }
 
@@ -383,7 +387,7 @@ impl CloudToolCall {
             (None, _) => true,
         };
         let dispatches = self.tool == FirstPartyCloudTool::Dispatch;
-        let dispatch_ok = dispatches || (self.wall_clock_s.is_none() && self.project.is_none());
+        let dispatch_ok = dispatches || (self.wall_clock_s.is_none() && self.project.is_none() && self.order.is_none());
         let task_ok = self.task.is_none() || self.tool == FirstPartyCloudTool::AccountStatus;
         let save_ok = self.save_to.is_none() || self.tool == FirstPartyCloudTool::ImageGenerate;
         job_ok && video_ok && dispatch_ok && task_ok && save_ok

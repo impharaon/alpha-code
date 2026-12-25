@@ -3,14 +3,16 @@
 
 use codepuppy_contracts::entities::{AccountEpoch, CloudJobId, RequestId};
 use codepuppy_contracts::primitives::UtcTimestamp;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::DomainError;
+use crate::delivery::Delivery;
 use crate::jobs::PendingRun;
+use crate::tasks::TaskOrder;
 use crate::tools::FirstPartyCloudTool;
 
 /// `CloudJobStatusV1.status`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum JobPhase {
     Queued,
@@ -36,6 +38,15 @@ pub struct JobStatus {
     pub phase: JobPhase,
     /// The job's result document, as the cloud sent it.
     pub result: Option<Vec<u8>>,
+    /// Why it failed (`result.failure_code`), when that is a code of the platform.
+    pub failure: Option<String>,
+}
+
+/// What a code of the platform looks like (`^[a-z][a-z0-9_]{2,63}$`). Anything else may be a text.
+fn is_code(code: &str) -> bool {
+    (3..=64).contains(&code.len())
+        && code.starts_with(|first: char| first.is_ascii_lowercase())
+        && code.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
 }
 
 /// The members of `CloudJobStatusV1` this build uses (POSTEL_READ).
@@ -55,8 +66,10 @@ impl JobStatus {
         if wire.schema_version != 1 {
             return Err(DomainError::ContractIncompatible);
         }
+        let failure = wire.result.as_ref().and_then(|result| result.get("failure_code")?.as_str());
+        let failure = failure.filter(|code| is_code(code)).map(str::to_owned);
         let result = wire.result.map(|value| serde_json::to_vec(&value)).transpose().map_err(incompatible)?;
-        Ok(Self { job: CloudJobId::new(wire.job_id)?, phase: wire.status, result })
+        Ok(Self { job: CloudJobId::new(wire.job_id)?, phase: wire.status, result, failure })
     }
 }
 
@@ -82,6 +95,13 @@ pub struct RunActivity {
     pub job: Option<CloudJobId>,
     pub phase: RunPhase,
     pub created_at: UtcTimestamp,
+    /// Where what it makes belongs; none for a call whose answer is all there is.
+    pub order: Option<TaskOrder>,
+    /// Why it made nothing, as the cloud says.
+    pub failure: Option<String>,
+    pub ended_at: Option<UtcTimestamp>,
+    /// How far its files are, once it ended.
+    pub delivery: Option<Delivery>,
 }
 
 impl RunActivity {
@@ -93,6 +113,10 @@ impl RunActivity {
             job: run.job().cloned(),
             phase,
             created_at: run.created_at,
+            order: run.order.clone(),
+            failure: None,
+            ended_at: None,
+            delivery: None,
         }
     }
 }

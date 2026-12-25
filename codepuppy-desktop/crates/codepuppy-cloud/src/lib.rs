@@ -10,6 +10,9 @@
 //! - [`envelope`]: the last check of a dispatched task before it leaves the machine (ADR-021#data).
 //! - [`native_call`]: a model's tool call as the request document the cloud takes.
 //! - [`schedules`]: what the cloud starts by itself, and the jobs that ran since.
+//! - [`tasks`]: the form of a cloud ability and the task it becomes, and [`preflight`], whether the account
+//!   may send it now.
+//! - [`delivery`]: how what a task made gets to this computer.
 //! - [`activity`]: what the cloud reports about a job, and how a run is shown.
 //! - [`video_archive`]: video job recovery and the video questions of engines, the chat archive
 //!   cursor, moderation keywords and the wallet session ticket.
@@ -21,16 +24,20 @@
 
 pub mod activity;
 pub mod artifact;
+pub mod delivery;
 pub mod envelope;
 pub mod jobs;
 pub mod limits;
 pub mod native_call;
+pub mod preflight;
 pub mod schedules;
+pub mod tasks;
 pub mod tools;
 pub mod video_archive;
 
 pub use activity::{JobPhase, JobStatus, RunActivity, RunPhase};
 pub use artifact::{ArtifactRef, ArtifactRefusal, GeneratedImage};
+pub use delivery::{Attempt, Delivery, DueRun, MadeFile};
 pub use envelope::{EnvelopeRefusal, SecretHit};
 pub use jobs::{
     CloudAnswer, CloudContext, CloudFailure, CloudJobService, DispatchOutcome, Fenced, PendingRun, PendingRunsDocument,
@@ -38,7 +45,9 @@ pub use jobs::{
 };
 pub use limits::{CheckedLimits, LimitRelation, LimitsTable, LimitsViolation, PayloadRejection};
 pub use native_call::InputRefusal;
+pub use preflight::{TaskAdmission, Verdict};
 pub use schedules::{FiredJob, JobFile, KeptSchedule, ScheduleForm};
+pub use tasks::{Lacks, TaskControl, TaskField, TaskForm, TaskOrder};
 pub use tools::{
     CloudRequestPlanner, CloudRoute, CloudToolCall, DirectCloudHttpRequest, FirstPartyCloudTool, HttpMethod,
     IdempotencyKey, PayloadClass, UploadConsentLedger, UploadIntent,

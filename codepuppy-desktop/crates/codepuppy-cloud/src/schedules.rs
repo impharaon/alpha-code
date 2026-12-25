@@ -91,7 +91,7 @@ struct FiredJobWire {
     fired_at: i64,
 }
 
-fn read<'a, T: Deserialize<'a>>(body: &'a [u8]) -> Result<T, DomainError> {
+pub(crate) fn read<'a, T: Deserialize<'a>>(body: &'a [u8]) -> Result<T, DomainError> {
     serde_json::from_slice(body).map_err(|_| DomainError::ContractIncompatible)
 }
 
@@ -109,16 +109,16 @@ fn document(form: &ScheduleForm, key: &IdempotencyKey) -> Value {
 
 /// What one request about schedules is about.
 #[derive(Default)]
-struct About<'a> {
-    schedule: Option<&'a CloudScheduleId>,
-    job: Option<&'a CloudJobId>,
-    query: Vec<(&'static str, String)>,
-    body: Option<Value>,
+pub(crate) struct About<'a> {
+    pub(crate) schedule: Option<&'a CloudScheduleId>,
+    pub(crate) job: Option<&'a CloudJobId>,
+    pub(crate) query: Vec<(&'static str, String)>,
+    pub(crate) body: Option<Value>,
 }
 
 impl CloudJobService {
     /// Sends one request that charges nothing and returns the answer to it.
-    fn ask_free(
+    pub(crate) fn ask_free(
         &self,
         route: CloudRoute,
         about: About<'_>,

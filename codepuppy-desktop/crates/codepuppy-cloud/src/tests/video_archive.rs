@@ -200,6 +200,7 @@ fn a_video_request_ledgered_before_a_crash_is_looked_up_not_dispatched() {
             state: PendingState::PreCommitted,
             video: Some(clip()),
             asked_by: Vec::new(),
+            order: None,
         }],
         ..PendingRunsDocument::default()
     };

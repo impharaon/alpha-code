@@ -1,5 +1,5 @@
-//! Deep links: a `codepuppy://` link from the operating system lands in the newest ready window, and one to a chat
-//! where that chat is. The way from a page to the account page is a link inside the desktop.
+//! Deep links: a `codepuppy://` link from the operating system lands in the newest ready window. The
+//! way from a page to the account page is a link inside the desktop.
 
 use super::*;
 
@@ -111,16 +111,26 @@ impl DesktopHost {
     /// Hands a `codepuppy://` link from the operating system (a cold-start argument, a second
     /// instance or open-url) to the host. The sign-in callback goes straight to the account flow
     /// (in the background of a staged start);
-    /// a chat opens in the window that has it, and every other link goes to the newest ready window, or waits for
-    /// the first one.
+    /// every other link goes to the newest ready window, or waits for the first one.
     pub fn ingest_deep_link(&self, link: &str) -> Result<LinkOutcome, HostError> {
+        self.ingest_link(link, false)
+    }
+
+    /// The link a notice stands for, which was clicked. The notice of a chat leads to the window that has it.
+    pub(crate) fn follow_notice(&self, link: &str) -> Result<LinkOutcome, HostError> {
+        self.ingest_link(link, true)
+    }
+
+    fn ingest_link(&self, link: &str, is_clicked: bool) -> Result<LinkOutcome, HostError> {
         let ingested = self.core.borrow_mut().links.ingest(link)?;
         match ingested {
             Ingested::Queued => Ok(LinkOutcome::Queued),
             Ingested::Deliver { window, route } => {
                 let mut core = self.core.borrow_mut();
                 let has_it = match &route {
-                    DeepLinkRoute::OpenChat { session_id: Some(session), .. } => core.windows_with(session).pop(),
+                    DeepLinkRoute::OpenChat { session_id: Some(session), .. } if is_clicked => {
+                        core.windows_with(session).pop()
+                    }
                     _ => None,
                 };
                 Ok(core.deliver(has_it.unwrap_or(window), route))

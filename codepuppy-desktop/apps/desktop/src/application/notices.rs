@@ -87,7 +87,7 @@ impl NoticeClicks {
             NotificationTarget::Page(page) => link_to(*page).to_owned(),
         };
         let mut clicked = self.lock();
-        clicked.launches.push(LaterLaunch { links: vec![link], ..LaterLaunch::default() });
+        clicked.launches.push(LaterLaunch { links: vec![link], is_click: true, ..LaterLaunch::default() });
         let wake = clicked.wake.clone();
         drop(clicked);
         if let Some(wake) = wake {

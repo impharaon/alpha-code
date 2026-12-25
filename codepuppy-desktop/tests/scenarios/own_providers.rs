@@ -24,7 +24,10 @@ use std::sync::atomic::Ordering;
 
 use codepuppy_contracts::layout::LayoutKey;
 use codepuppy_contracts::models::ProviderId;
-use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
+use codepuppy_contracts::primitives::MutationFailure;
+use codepuppy_contracts::storage::StorageFailure;
+use codepuppy_desktop::{DesktopHost, HostError, Surface, WindowShell};
+use codepuppy_storage::AppStateWriteError;
 use codepuppy_ui::components::menu_item_key;
 use codepuppy_ui::host::{ClipboardContent, Env, Key, KeyEvent, Mods, Runtime};
 use codepuppy_ui::{Command, I18nCatalog, Locale, Message};
@@ -339,6 +342,47 @@ fn an_endpoint_is_added_by_its_name_switched_off_changed_and_removed() {
     until(&mut rt, "its key to go", |rt| service_keys(host_of(rt), "company-llm").is_empty());
     assert_eq!(stored(&world)["providers"], json!([]));
     world.nothing_left_this_computer();
+}
+
+/// The switch of a service shows what is stored: where nothing can be written it goes back, the window says why,
+/// and the next run finds what this one shows.
+#[test]
+fn a_switch_that_could_not_be_stored_goes_back_and_says_why() {
+    let world = World::new("providers-switch");
+    let host = world.start();
+    let mut rt = window(&host);
+    add_gateway(&mut rt);
+    saves(&mut rt);
+    let off = text(Message::CustomizationStatusDisabled);
+    let folder = world.root.path.join(codepuppy_storage::relative_path(LayoutKey::State));
+    let switches = |rt: &mut Runtime<WindowShell>| {
+        more(rt, "company-llm", 1);
+        refresh(rt);
+    };
+    let refused = Some(HostError::AppState(AppStateWriteError::Write(MutationFailure::Definite {
+        error: StorageFailure::PermissionDenied,
+    })));
+    allow(&folder, 0o500);
+    switches(&mut rt);
+    let failure = host.job_error(id_of(&rt));
+    allow(&folder, 0o700);
+    assert_eq!(failure, refused);
+    assert!(!says_now(&rt, off), "{}", page(&rt));
+    host.shutdown(PATIENCE);
+    drop((rt, host));
+
+    let host = world.start();
+    let mut rt = window(&host);
+    assert!(says_now(&rt, "Company LLM") && !says_now(&rt, off), "{}", page(&rt));
+    // The same press works once it can be stored, and the way back is refused alike.
+    switches(&mut rt);
+    assert!(says_now(&rt, off) && host.job_error(id_of(&rt)).is_none(), "{}", page(&rt));
+    allow(&folder, 0o500);
+    switches(&mut rt);
+    let failure = host.job_error(id_of(&rt));
+    allow(&folder, 0o700);
+    assert_eq!(failure, refused);
+    assert!(says_now(&rt, off), "{}", page(&rt));
 }
 
 /// An address no key is sent to, a service that is not there, and a name whose id is taken.

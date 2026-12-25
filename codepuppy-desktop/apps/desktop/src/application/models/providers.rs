@@ -425,7 +425,7 @@ impl DesktopHost {
                 core.open_dialog(window, CustomProviderForm::for_key_of(provider));
             }
             ProvidersAction::Edit(provider) => core.edit_custom_form(window, &provider)?,
-            ProvidersAction::Switch { id, is_on } => core.toggle_custom(id, is_on)?,
+            ProvidersAction::Switch { id, is_on } => core.toggle_custom(Some(window), id, is_on)?,
             ProvidersAction::RemoveKey(provider) => core.remove_provider_key(window, provider)?,
             ProvidersAction::Remove(provider) => {
                 core.submit_custom_edit(Some(window), CustomProviderEdit::Remove(provider))?;

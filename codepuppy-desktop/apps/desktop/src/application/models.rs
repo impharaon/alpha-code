@@ -81,6 +81,8 @@ struct CustomEndpoints {
     pending: Option<CustomProvidersV1>,
     /// Those the user switched off, which the document does not say.
     switched_off: BTreeSet<ProviderId>,
+    /// How many changes of that are on their way to the disk.
+    switching: usize,
     /// Counts accepted saves; only the latest one clears `pending`.
     seq: u64,
     /// The endpoints that are being saved with a key, by the save of a form, with its window.
@@ -206,6 +208,8 @@ pub(super) enum ModelsEffect {
     LooseKeysGone,
     /// A change of the key of a built-in provider is over.
     KeyEdited { edit: KeyEdit, stored: Result<(), HostError> },
+    /// A switch was written down, or not: these are off by what is stored. Nobody may have heard.
+    SwitchStored(Option<BTreeSet<ProviderId>>),
     /// The endpoint document was read.
     Restored { custom: StoredCustomProviders },
     /// The endpoint document was read for the save of the form of `window`.
@@ -331,6 +335,7 @@ impl ModelsScope {
                 list: CustomListState::NotRead,
                 pending: None,
                 switched_off: BTreeSet::new(),
+                switching: 0,
                 seq: 0,
                 keyed_saves: BTreeMap::new(),
                 registers: None,
@@ -449,6 +454,18 @@ impl ModelsScope {
         Err(HostError::Models(ModelsError::CustomProvider(refusal)))
     }
 
+    /// Shows the endpoints in `off` as switched off, and no other.
+    fn show_switches(&mut self, off: BTreeSet<ProviderId>) {
+        self.custom.pending = self.custom.pending.take().map(|list| list.switched(&off));
+        if let Some(list) = self.service.snapshot().custom_providers.clone() {
+            let shown = list.clone().switched(&off);
+            if shown != list {
+                self.service.apply(ModelsCommand::CustomProvidersChanged(shown)).ok();
+            }
+        }
+        self.custom.switched_off = off;
+    }
+
     /// Whether no engine ever said which models it offers.
     pub(super) fn is_unknown(&self) -> bool {
         matches!(self.service.snapshot().engine.facts, EngineModelFacts::NotReady)
@@ -495,6 +512,14 @@ impl HostCore {
             ModelsEffect::LooseKeys => self.forget_loose_keys(),
             ModelsEffect::LooseKeysGone => self.register_when_due(),
             ModelsEffect::KeyEdited { edit, stored } => return self.provider_key_edited(&edit, stored),
+            ModelsEffect::SwitchStored(off) => {
+                let switching = &mut self.models.custom.switching;
+                *switching = switching.saturating_sub(1);
+                // Only the last one knows what became of all of them.
+                if let (0, Some(off)) = (*switching, off) {
+                    self.models.show_switches(off);
+                }
+            }
             ModelsEffect::Restored { custom } => self.endpoints_restored(custom),
             ModelsEffect::ReadToSave { window, custom } => {
                 self.endpoints_restored(custom);
@@ -742,7 +767,7 @@ impl HostCore {
     fn keep_last_used(&mut self, model: ModelKey) {
         let store = self.models.app_state.clone();
         let keep = Job::on(LaneName::Host, move || {
-            store_app_state(&store, &AppStateCommand::SetSelectedModel(Some(model)));
+            store_app_state(&store, &AppStateCommand::SetSelectedModel(Some(model))).ok();
             nothing::<ModelsScope>()
         });
         self.submit(keep).ok();
@@ -1126,7 +1151,7 @@ impl HostCore {
     /// Forgets the switch and the tests of every endpoint of `before` that `now` no longer has.
     fn forget_removed(&mut self, before: &CustomProvidersV1, now: &CustomProvidersV1) {
         for entry in before.entries().iter().filter(|entry| !now.contains(&entry.provider_id)) {
-            self.keep_switch(entry.provider_id.clone(), true);
+            self.keep_switch(None, entry.provider_id.clone(), true).ok();
             self.forget_tests(&entry.provider_id);
         }
     }
@@ -1213,7 +1238,12 @@ impl HostCore {
 
     /// Switches a custom endpoint on or off. The endpoint document has no switch, so the state of the
     /// application keeps which are off; an endpoint starts switched on.
-    pub(super) fn toggle_custom(&mut self, provider_id: ProviderId, enabled: bool) -> Result<(), HostError> {
+    pub(super) fn toggle_custom(
+        &mut self,
+        window: Option<WindowId>,
+        provider_id: ProviderId,
+        enabled: bool,
+    ) -> Result<(), HostError> {
         let refused = |error| HostError::Models(ModelsError::CustomProvider(error));
         let in_models =
             self.models.service.snapshot().custom_providers.as_ref().is_some_and(|list| list.contains(&provider_id));
@@ -1227,24 +1257,35 @@ impl HostCore {
         if in_models || !is_pending {
             self.models.service.apply(ModelsCommand::EditCustomProviders(edit))?;
         }
-        self.keep_switch(provider_id, enabled);
-        Ok(())
+        self.keep_switch(window, provider_id, enabled)
     }
 
-    /// Writes down on the host lane whether `service` is switched off. A disk that refuses it changes nothing
-    /// in this run.
-    fn keep_switch(&mut self, service: ProviderId, enabled: bool) {
+    /// Writes down on the host lane whether `service` is switched off. Where that is refused the switch goes
+    /// back to what is stored, which is what the next run finds, and `window` hears why.
+    fn keep_switch(&mut self, window: Option<WindowId>, service: ProviderId, enabled: bool) -> Result<(), HostError> {
+        let before = self.models.custom.switched_off.clone();
         let off = &mut self.models.custom.switched_off;
         let is_changed = if enabled { off.remove(&service) } else { off.insert(service.clone()) };
         if !is_changed {
-            return;
+            return Ok(());
         }
         let store = self.models.app_state.clone();
-        let keep = Job::on(LaneName::Host, move || {
-            store_app_state(&store, &AppStateCommand::SetServiceOff { service, is_off: !enabled });
-            nothing::<ModelsScope>()
-        });
-        self.submit(keep).ok();
+        let keep = move || -> Settle<ModelsScope> {
+            let kept = store_app_state(&store, &AppStateCommand::SetServiceOff { service, is_off: !enabled });
+            let off = switched_off(&store);
+            Box::new(move |_, _, effects| {
+                effects.settle(ModelsEffect::SwitchStored(Some(off)));
+                kept.err().map(HostError::AppState)
+            })
+        };
+        let keep = Job::on(LaneName::Host, keep).asked_in(window);
+        let keep = keep.if_lost(|_, _, effects| effects.settle(ModelsEffect::SwitchStored(None)));
+        if let Err(refused) = self.submit(keep) {
+            self.models.show_switches(before);
+            return Err(refused.into());
+        }
+        self.models.custom.switching += 1;
+        Ok(())
     }
 
     /// A custom endpoint save finished: what is on disk is the models domain's list. An unconfirmed
@@ -1557,7 +1598,9 @@ impl DesktopHost {
             PickerAction::SetSearchQuery(query) => part.picker_query = query,
             PickerAction::Select(model) => core.choose_model(window, model),
             PickerAction::SelectVariant(variant) => core.choose_variant(window, variant),
-            PickerAction::ToggleCustomProvider { provider_id, enabled } => core.toggle_custom(provider_id, enabled)?,
+            PickerAction::ToggleCustomProvider { provider_id, enabled } => {
+                core.toggle_custom(Some(window), provider_id, enabled)?;
+            }
             // The removal is saved on the background worker; the models list follows the saved file.
             PickerAction::RemoveCustomProvider(provider_id) => {
                 core.submit_custom_edit(Some(window), CustomProviderEdit::Remove(provider_id))?;
@@ -1595,7 +1638,9 @@ impl DesktopHost {
         // The edit changes the stored list, so that is read first.
         core.finish_endpoints()?;
         match edit {
-            CustomProviderEdit::SetEnabled { provider_id, enabled } => core.toggle_custom(provider_id, enabled)?,
+            CustomProviderEdit::SetEnabled { provider_id, enabled } => {
+                core.toggle_custom(None, provider_id, enabled)?
+            }
             CustomProviderEdit::SetCredential { .. } => {
                 // A key flag follows the BYOK key table; it is never edited by hand.
                 return Err(HostError::Models(ModelsError::CustomProvider(CustomProviderError::NotLoaded)));

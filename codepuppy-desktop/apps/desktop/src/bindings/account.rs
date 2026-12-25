@@ -17,7 +17,7 @@ use codepuppy_contracts::models::ProviderId;
 use codepuppy_contracts::primitives::{Redacted, UtcTimestamp};
 use codepuppy_models::{AccountFacts, BYOK_ADAPTERS, ByokAdapter};
 use codepuppy_platform::{HostTarget, host_target};
-use codepuppy_ui::{ChoiceLabel, Locale, Message, format_change, format_money, grouped, yuan};
+use codepuppy_ui::{ChoiceLabel, I18nCatalog, Locale, Message, format_change, format_money, grouped, yuan};
 use feature_account::menu::{MenuSummary, TrendView};
 use feature_account::{
     AccountEditionChoice, AccountViewState, AmountView, BillView, Loaded, OverviewView, PlanView, QuotaView,
@@ -79,8 +79,10 @@ pub(crate) fn state(
             name: account_name(snapshot),
             reauth_required: snapshot.auth_state == AuthState::ReauthRequired,
             overview: loaded(&reads.overview, locale, |said| overview(said, locale)),
+            overview_old: not_refreshed(&reads.overview, locale),
             spend: loaded(&reads.ledger, locale, spend),
             bills: loaded(&reads.ledger, locale, |said| bills(said, locale)),
+            ledger_old: not_refreshed(&reads.ledger, locale),
         })),
         Some(snapshot) if snapshot.sign_in_pending => AccountViewState::SigningInPkce {
             state_hint: state_hint.map(|nonce| nonce.chars().take(STATE_HINT_CHARS).collect()).unwrap_or_default(),
@@ -93,13 +95,29 @@ fn loaded<T, V>(reading: &Reading<T>, locale: Locale, view: impl FnOnce(&Said<T>
     match (&reading.said, &reading.failed) {
         (Some(said), _) => Loaded::Ready(view(said)),
         (None, None) => Loaded::Loading,
-        (None, Some(ReadFailure::SignInOver)) => Loaded::Failed(Message::AccountReauthRequired.into()),
-        (None, Some(ReadFailure::NoAnswer)) => Loaded::Failed(Message::AccountServiceUnreachable.into()),
-        (None, Some(ReadFailure::Refused(name))) => Loaded::Failed(ChoiceLabel::Text(match locale {
-            Locale::ZhCn => format!("账户服务返回了错误({name})"),
-            Locale::EnUs => format!("The account service answered with an error ({name})"),
-        })),
+        (None, Some(failure)) => Loaded::Failed(ChoiceLabel::Text(why(failure, locale))),
     }
+}
+
+/// Why the account service did not say what it was asked.
+fn why(failure: &ReadFailure, locale: Locale) -> String {
+    let words = |message| I18nCatalog::new(locale).text(message).to_owned();
+    match (failure, locale) {
+        (ReadFailure::SignInOver, _) => words(Message::AccountReauthRequired),
+        (ReadFailure::NoAnswer, _) => words(Message::AccountServiceUnreachable),
+        (ReadFailure::Refused(name), Locale::ZhCn) => format!("账户服务返回了错误({name})"),
+        (ReadFailure::Refused(name), Locale::EnUs) => format!("The account service answered with an error ({name})"),
+    }
+}
+
+/// What is said beside an answer that is there while the last question got none.
+fn not_refreshed<T>(reading: &Reading<T>, locale: Locale) -> Option<ChoiceLabel> {
+    let failure = reading.failed.as_ref().filter(|_| reading.said.is_some())?;
+    let why = why(failure, locale);
+    Some(ChoiceLabel::Text(match locale {
+        Locale::ZhCn => format!("刷新失败：{why}"),
+        Locale::EnUs => format!("Not refreshed: {why}"),
+    }))
 }
 
 fn overview(said: &Said<AccountOverview>, locale: Locale) -> OverviewView {

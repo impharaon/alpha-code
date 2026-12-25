@@ -55,9 +55,9 @@ use production::CountingKeys;
 use serde_json::json;
 use support::*;
 
-/// `clear-credentials`, `clear-data` and `tooltip` are not among those of `shot.ts`: the released client asks the
-/// first two in a box of the system, which no page has.
-const PAGES: [&str; 42] = [
+/// `clear-credentials`, `clear-data`, `tooltip` and `account-old` are not among those of `shot.ts`: the released
+/// client asks the first two in a box of the system, which no page has, and drops what it could not refresh.
+const PAGES: [&str; 43] = [
     "home",
     "chat",
     "composer",
@@ -70,6 +70,7 @@ const PAGES: [&str; 42] = [
     "account-bills",
     "account-loading",
     "account-failed",
+    "account-old",
     "account-menu",
     "wallet-loading",
     "wallet-failed",
@@ -263,7 +264,7 @@ fn draw<S: 'static>(rt: &mut Runtime<S>, size: (f32, f32), out: &Path) {
 /// What the account service of `world` says of the account `page` is about.
 fn has_the_account_of_the_released_side(world: &World, page: &str) {
     let mut state = world.platform.state();
-    let is_used_up = ["account-used-up", "account-bills"].contains(&page);
+    let is_used_up = ["account-used-up", "account-bills", "account-old"].contains(&page);
     let (used, resets_in) = if is_used_up { (100, 300) } else { (38, 5000) };
     state.summary["plan"]["name"] = json!("专业版");
     state.summary["plan"]["window7d"] = json!({ "usedCredits": used, "limitCredits": 100, "resetsInMin": resets_in });
@@ -400,6 +401,12 @@ impl App<'_> {
             }
             "settings" => go(&mut self.rt, Surface::Settings),
             "account" | "account-used-up" => go(&mut self.rt, Surface::Account),
+            "account-old" => {
+                go(&mut self.rt, Surface::Account);
+                let lost = ["GET /v1/account/summary", "GET /v1/billing/transactions"].map(|line| (line.to_owned(), 0));
+                self.machine.world.platform.state().account_errors.extend(lost);
+                look_at_account_again(&mut self.rt);
+            }
             "account-bills" => {
                 go(&mut self.rt, Surface::Account);
                 self.rt.wheel(800.0, 500.0, -4000.0);

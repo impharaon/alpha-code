@@ -220,7 +220,13 @@ fn what_is_not_answered_is_said_where_it_belongs_and_can_be_asked_for_again() {
     refresh(&mut rt);
     assert_eq!(balance(&rt), "¥1,000.00");
 
-    // What was read stays when a later question is not answered.
+    // What was read stays when a later question is not answered. A line says that it is not new, where it
+    // stands, and its button asks once more.
+    let old = |rt: &Runtime<WindowShell>| {
+        ["account/overview-old:retry", "account/ledger-old:retry"].map(|again| element(rt, again).is_some())
+    };
+    let not_new = "Not refreshed: The account service answered with an error (http-5xx)";
+    assert_eq!(old(&rt), [false, false]);
     refuse(SUMMARY, 503);
     refuse(LEDGER, 503);
     let before = world.platform.count(SUMMARY);
@@ -228,6 +234,24 @@ fn what_is_not_answered_is_said_where_it_belongs_and_can_be_asked_for_again() {
     assert!(world.platform.count(SUMMARY) > before);
     assert_eq!(balance(&rt), "¥1,000.00");
     assert!(element(&rt, "account/bills-export").is_some() && error(&rt).is_none());
+    assert_eq!(old(&rt), [true, true], "{:?}", drawn(&rt));
+    assert!(says(&rt, not_new), "{:?}", drawn(&rt));
+    world.platform.state().wallets.insert("acct_a".into(), 90_000);
+    world.platform.state().account_errors.remove(SUMMARY);
+    press(&mut rt, "account/overview-old:retry");
+    refresh(&mut rt);
+    assert_eq!((balance(&rt).as_str(), old(&rt)), ("¥900.00", [false, true]), "the bills are still the old ones");
+    press(&mut rt, "account/ledger-old:retry");
+    refresh(&mut rt);
+    assert!(says(&rt, not_new) && old(&rt)[1], "it still does not answer");
+    world.platform.state().account_errors.insert(LEDGER.to_owned(), 0);
+    press(&mut rt, "account/ledger-old:retry");
+    refresh(&mut rt);
+    assert!(says(&rt, "Not refreshed: The account service can’t be reached right now"), "{:?}", drawn(&rt));
+    world.platform.state().account_errors.clear();
+    press(&mut rt, "account/ledger-old:retry");
+    refresh(&mut rt);
+    assert_eq!(old(&rt), [false, false], "{:?}", drawn(&rt));
 }
 
 #[test]

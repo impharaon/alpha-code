@@ -136,8 +136,12 @@ pub struct SignedInView {
     /// The sign-in has expired and must be renewed in the browser.
     pub reauth_required: bool,
     pub overview: Loaded<OverviewView>,
+    /// Why what `overview` shows is not from the last time it was asked for.
+    pub overview_old: Option<ChoiceLabel>,
     pub spend: Loaded<SpendView>,
     pub bills: Loaded<Vec<BillView>>,
+    /// The same of `spend` and `bills`.
+    pub ledger_old: Option<ChoiceLabel>,
 }
 
 /// What the account domain reports about the sign-in.
@@ -359,6 +363,13 @@ fn sign_in_over(key: &'static str) -> Node {
         .into()
 }
 
+/// Says that what stands below is not new, and why, with a way to ask for it again. A sign-in that is over says
+/// so itself.
+fn not_new(key: &'static str, view: &SignedInView, why: Option<&ChoiceLabel>, again: &'static str) -> Option<Node> {
+    let why = why.filter(|_| !view.reauth_required)?;
+    Some(async_boundary(key, Phase::Failed(why.clone(), Some(again.into())), Vec::new))
+}
+
 fn signed_in(view: &SignedInView) -> Vec<Node> {
     let expired = view.reauth_required.then(|| sign_in_over("account/reauth"));
     // A sign-in that is over gets nothing more: what is not there is no failure of its own.
@@ -378,7 +389,9 @@ fn signed_in(view: &SignedInView) -> Vec<Node> {
     let ledger: Vec<Node> = spend.into_iter().chain(bills).collect();
     let ledger = (!ledger.is_empty())
         .then(|| Stack::column("account/ledger").gap(if has_bills { 24 } else { 0 }).children(ledger).into());
-    expired.into_iter().chain(overview).chain(ledger).collect()
+    let overview_old = not_new("account/overview-old", view, view.overview_old.as_ref(), READ_OVERVIEW_COMMAND);
+    let ledger_old = not_new("account/ledger-old", view, view.ledger_old.as_ref(), READ_LEDGER_COMMAND);
+    expired.into_iter().chain(overview_old).chain(overview).chain(ledger_old).chain(ledger).collect()
 }
 
 pub fn view(props: &ViewProps) -> Node {

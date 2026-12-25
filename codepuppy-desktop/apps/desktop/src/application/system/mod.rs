@@ -20,6 +20,7 @@ pub(crate) mod broken;
 pub mod chats;
 pub mod diagnosis;
 mod news;
+mod papers;
 pub mod updates;
 
 use self::chats::Chats;
@@ -40,12 +41,14 @@ pub struct SystemPorts {
     pub logs: Option<Logs>,
     pub chats: Option<Chats>,
     pub relaunch: Option<Arc<dyn RelaunchPort>>,
+    /// The licences of what is in the application, where it carries them.
+    pub licences: Option<PathBuf>,
 }
 
 impl Default for SystemPorts {
     fn default() -> Self {
         let version = env!("CARGO_PKG_VERSION").to_owned();
-        Self { version, changelog: "", updates: None, logs: None, chats: None, relaunch: None }
+        Self { version, changelog: "", updates: None, logs: None, chats: None, relaunch: None, licences: None }
     }
 }
 
@@ -56,6 +59,7 @@ pub(super) struct SystemScope {
     diagnosis: Diagnosis,
     chats: Option<Chats>,
     relaunch: Option<Arc<dyn RelaunchPort>>,
+    licences: Option<PathBuf>,
     /// Opens and shows files.
     files: Option<Arc<dyn SystemFilesPort>>,
 }
@@ -79,6 +83,8 @@ pub(crate) struct SystemWindow {
     listens: bool,
     /// What is new in this release is open to read.
     reads_news: bool,
+    /// So is what this application is.
+    reads_about: bool,
     /// The pages that failed, by their place and the page the window showed.
     broken: Vec<(Place, Surface)>,
 }
@@ -91,6 +97,10 @@ impl SystemWindow {
 
     pub(crate) const fn reads_news(&self) -> bool {
         self.reads_news
+    }
+
+    pub(crate) const fn reads_about(&self) -> bool {
+        self.reads_about
     }
 }
 
@@ -117,13 +127,14 @@ impl SystemScope {
         files: Option<Arc<dyn SystemFilesPort>>,
         app_state: AppStateFileStore,
     ) -> Self {
-        let SystemPorts { version, changelog, updates, logs, chats, relaunch } = ports;
+        let SystemPorts { version, changelog, updates, logs, chats, relaunch, licences } = ports;
         Self {
             updates: Updates::new(updates),
             news: News::new(version, changelog, app_state),
             diagnosis: Diagnosis::new(logs),
             chats,
             relaunch,
+            licences,
             files,
         }
     }

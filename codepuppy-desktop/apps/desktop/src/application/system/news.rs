@@ -32,7 +32,7 @@ impl News {
         Self { version, changelog, app_state, is_read: false, is_offered: false }
     }
 
-    pub(super) fn version(&self) -> &str {
+    pub(in crate::application) fn version(&self) -> &str {
         &self.version
     }
 

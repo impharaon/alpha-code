@@ -19,7 +19,8 @@ use codepuppy_platform::system::log_files::{LogFiles, LogPort};
 use codepuppy_platform::system::logs::{ExportedLogs, LogArchivePort, SystemLogArchive};
 use codepuppy_platform::system::relaunch::SystemRelaunch;
 use codepuppy_platform::{
-    Ed25519Verifier, HttpUrl, ReleaseTrustRootV1, SystemClock, own_executable, updates_dir, user_home,
+    Ed25519Verifier, HttpUrl, ReleaseTrustRootV1, SystemClock, own_executable, packaged_resources, updates_dir,
+    user_home,
 };
 use codepuppy_storage::chats::ChatsDatabase;
 use codepuppy_storage::resolve_data_layout;
@@ -44,9 +45,10 @@ impl SystemPorts {
     pub(super) fn of_this_computer(layout: &ResolvedDataLayout, clock: &Arc<dyn ClockPort>) -> Self {
         let changelog = include_str!("../../../../../CHANGELOG.md");
         let (updates, logs) = (updates(layout.layout().channel, clock), logs(layout, clock));
-        let relaunch =
-            own_executable().map(|program| Arc::new(SystemRelaunch::new(&program, started_with())) as Arc<_>);
-        Self { updates, changelog, logs, relaunch, ..Self::default() }
+        let program = own_executable();
+        let licences = program.as_deref().and_then(packaged_resources).map(|files| files.join(LICENCES));
+        let relaunch = program.map(|program| Arc::new(SystemRelaunch::new(&program, started_with())) as Arc<_>);
+        Self { updates, changelog, logs, relaunch, licences, ..Self::default() }
     }
 
     /// The same with the logs of the engines that work on `storage` and the chats they write to `chats`, and with
@@ -90,6 +92,10 @@ fn logs(layout: &ResolvedDataLayout, clock: &Arc<dyn ClockPort>) -> Option<Logs>
         folders: vec![("desktop", folder)],
     })
 }
+
+/// The file with the licences of what is in the application, which the package has beside its other resources
+/// (`scripts/native-package/candidate.ts`).
+const LICENCES: &str = "NOTICE.txt";
 
 /// What this process was started with, for the next one. A link was followed and is not again.
 fn started_with() -> Vec<OsString> {

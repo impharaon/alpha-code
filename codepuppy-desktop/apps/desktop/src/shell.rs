@@ -652,7 +652,7 @@ fn about_panel() -> AboutPanel {
         .name("Code Puppy")
         .version(env!("CARGO_PKG_VERSION"))
         .build("")
-        .copyright("© 2025 opencode (MIT). Code Puppy fork build.")
+        .copyright(crate::bindings::about::COPYRIGHT)
         .credits("Built on OpenCode (MIT) — https://github.com/anomalyco/opencode")
 }
 

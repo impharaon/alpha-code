@@ -55,11 +55,14 @@ pub enum Command {
     ExportChats,
     OpenBackups,
     ClearData,
+    UninstallHelp,
+    Licences,
+    About,
 }
 
 impl Command {
     /// Every command; earlier entries win when two share a chord.
-    pub const ALL: [Command; 42] = [
+    pub const ALL: [Command; 45] = [
         Command::SurfaceConversation,
         Command::SurfaceModels,
         Command::SurfaceSettings,
@@ -102,6 +105,9 @@ impl Command {
         Command::ExportChats,
         Command::OpenBackups,
         Command::ClearData,
+        Command::UninstallHelp,
+        Command::Licences,
+        Command::About,
     ];
 
     /// Wire id (`CommandId` text) used in view trees and as the `keybinds` settings key.
@@ -149,6 +155,9 @@ impl Command {
             Self::ExportChats => "chats.export",
             Self::OpenBackups => "chats.backups.open",
             Self::ClearData => "data.clear",
+            Self::UninstallHelp => "help.uninstall",
+            Self::Licences => "help.licences",
+            Self::About => "app.about",
         }
     }
 
@@ -212,7 +221,10 @@ impl Command {
             | Self::BackUpChats
             | Self::ExportChats
             | Self::OpenBackups
-            | Self::ClearData => "",
+            | Self::ClearData
+            | Self::UninstallHelp
+            | Self::Licences
+            | Self::About => "",
         }
     }
 
@@ -261,6 +273,9 @@ impl Command {
             Self::ExportChats => Message::CommandChatsExport,
             Self::OpenBackups => Message::CommandBackupsOpen,
             Self::ClearData => Message::CommandDataClear,
+            Self::UninstallHelp => Message::CommandUninstallHelp,
+            Self::Licences => Message::CommandLicences,
+            Self::About => Message::MenuAbout,
         }
     }
 }
@@ -438,7 +453,7 @@ pub enum DesktopMenu {
     View,
     /// What this computer keeps of the chats.
     Data,
-    /// macOS has what is in it in the menu of the application.
+    /// macOS has the rest of what is in it in the menu of the application.
     Help,
 }
 
@@ -452,9 +467,18 @@ impl DesktopMenu {
             (Self::Application, KeyPlatform::Mac) => {
                 &[Command::CheckForUpdates, Command::SurfaceSettings, Command::Relaunch, Command::ExportLogs]
             }
-            (Self::Application, KeyPlatform::Windows | KeyPlatform::Linux) | (Self::Help, KeyPlatform::Mac) => &[],
-            (Self::Help, KeyPlatform::Windows | KeyPlatform::Linux) => &[Command::CheckForUpdates, Command::ExportLogs],
-            (Self::Data, _) => &[Command::BackUpChats, Command::ExportChats, Command::OpenBackups, Command::ClearData],
+            (Self::Application, KeyPlatform::Windows | KeyPlatform::Linux) => &[],
+            (Self::Help, KeyPlatform::Mac) => &[Command::Licences],
+            (Self::Help, KeyPlatform::Windows | KeyPlatform::Linux) => {
+                &[Command::CheckForUpdates, Command::ExportLogs, Command::About, Command::Licences]
+            }
+            (Self::Data, _) => &[
+                Command::BackUpChats,
+                Command::ExportChats,
+                Command::OpenBackups,
+                Command::ClearData,
+                Command::UninstallHelp,
+            ],
             (Self::File, _) => &[Command::SessionNew, Command::WorkspaceChoose, Command::WindowNew],
             (Self::View, KeyPlatform::Mac) => &[
                 Command::SurfaceConversation,
@@ -821,6 +845,8 @@ mod tests {
                 Command::ExportChats,
                 Command::OpenBackups,
                 Command::ClearData,
+                Command::UninstallHelp,
+                Command::Licences,
             ] {
                 assert!(unique.contains(&command), "{command:?} is missing on {platform:?}");
             }

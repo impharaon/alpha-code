@@ -1221,6 +1221,9 @@ const fn shortcut_row_key(command: Command) -> &'static str {
         Command::ExportChats => "settings/keybind-chats-export",
         Command::OpenBackups => "settings/keybind-chats-backups",
         Command::ClearData => "settings/keybind-data-clear",
+        Command::UninstallHelp => "settings/keybind-help-uninstall",
+        Command::Licences => "settings/keybind-help-licences",
+        Command::About => "settings/keybind-about",
     }
 }
 

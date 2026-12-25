@@ -983,10 +983,17 @@ export const COMMANDS: Record<string, Binding> = {
     published: /^label:清除数据/,
   },
   "help.static": {
-    action: "menu_label",
-    proof: { says: ['assert_eq!(named(Label::Menu("History")), None,'] },
-    absent: ["NOTICE"],
+    action: "Licences",
+    proof: {
+      says: [
+        "desktop.runs(Command::Licences);",
+        "(vec![notice.clone()], None)",
+        "assert_eq!(desktop.says(), refused(Message::LicencesMissing));",
+      ],
+    },
+    seen: ["UninstallHelp", "ABOUT_DIALOG", "menu_label"],
     says: { gap: "开源声明" },
+    native: /^(help\.(uninstall|licences)|app\.about)$/,
     published: /^label:(卸载|关于|开源声明)/,
   },
   "native.pages": {

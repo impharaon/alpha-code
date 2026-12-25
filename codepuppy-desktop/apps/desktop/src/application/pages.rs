@@ -7,7 +7,7 @@ use feature_conversation::SubmissionState;
 
 use crate::bindings::dialog::{self as dialog_binding, DialogPress};
 use crate::bindings::updates::{self as updates_binding, UpdatePress};
-use crate::bindings::{broken, gone};
+use crate::bindings::{about as about_binding, broken, gone};
 use crate::windows::PresentedWorkspace;
 
 /// A place of the window frame.
@@ -87,7 +87,8 @@ impl HostCore {
                     text.filter(|_| parts.system().reads_news()).map(updates_binding::news_dialog)
                 };
                 let chat = parts.shell().dialog().map(|asked| dialog_binding::view(asked, &catalog));
-                chat.or_else(clear).or_else(news)
+                let about = || parts.system().reads_about().then(|| about_binding::view(self.system.news().version()));
+                chat.or_else(clear).or_else(news).or_else(about)
             }
             Place::Palette => drawing.state.parts.palette().view(),
             Place::Tools => {
@@ -178,6 +179,7 @@ impl DesktopHost {
             Place::Account => self.account_menu_intent(window, intent),
             Place::Tools => self.update_intent(window, intent),
             Place::Dialog if updates_binding::press(intent).is_some() => self.update_intent(window, intent),
+            Place::Dialog if about_binding::leaves(intent) => self.core.borrow_mut().show_about(window, false),
             Place::Dialog => match dialog_binding::press(intent) {
                 Some(DialogPress::Confirm) => self.core.borrow_mut().answer_dialog(window),
                 Some(DialogPress::Cancel) => self.core.borrow_mut().leave_dialog(window),

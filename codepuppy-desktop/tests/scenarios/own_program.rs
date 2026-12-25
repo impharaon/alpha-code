@@ -1,4 +1,5 @@
-//! Scenario (`app.relaunch`): the application opens itself again. The host is the production one on a data root of
+//! Scenario (`app.relaunch`, `help.static`): the application opens itself again and says what it is, what is in it
+//! and how it is removed. The host is the production one on a data root of
 //! its own, and whatever would start or open something only takes a note.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -13,19 +14,22 @@ mod support;
 #[path = "../support/wave2.rs"]
 mod wave2;
 
-use std::sync::Arc;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use codepuppy_contracts::entities::WindowId;
 use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_contracts::system::SystemFailure;
 use codepuppy_desktop::application::system::SystemPorts;
-use codepuppy_desktop::{CompositionProfile, DesktopHost, HostConfig, HostError, Surface, WindowShell};
+use codepuppy_desktop::bindings::about::{ABOUT_DIALOG, VERSION_KEY};
+use codepuppy_desktop::{CompositionProfile, DesktopHost, HostConfig, HostError, Surface, UserFiles, WindowShell};
+use codepuppy_platform::system::files::{CopyPlace, Handed, SystemFilesPort};
 use codepuppy_platform::system::relaunch::RelaunchPort;
 use codepuppy_ui::host::Runtime;
 use codepuppy_ui::{Command, Locale, Message};
 use production::{CountingEngine, Outside, open_drawn, poll_until};
-use support::TempRoot;
+use support::{TempRoot, element, press_only, text_of};
 
 /// Starts nothing, and counts how often it was to.
 #[derive(Default)]
@@ -44,10 +48,38 @@ impl RelaunchPort for Again {
     }
 }
 
+/// Opens nothing, and notes what it was to. A file that is not there cannot be opened.
+#[derive(Default)]
+struct Opened(Mutex<Vec<PathBuf>>);
+
+impl SystemFilesPort for Opened {
+    fn open(&self, handed: Handed<'_>, with: Option<&str>) -> Result<(), SystemFailure> {
+        let (Handed::Own(file), None) = (handed, with) else { panic!("{handed:?} with {with:?}") };
+        if !file.is_file() {
+            return Err(SystemFailure::Gone);
+        }
+        self.0.lock().unwrap().push(file.to_owned());
+        Ok(())
+    }
+
+    fn look(&self, _: Handed<'_>) -> Result<(), SystemFailure> {
+        panic!("nothing looks at a file here")
+    }
+
+    fn reveal(&self, _: Handed<'_>) -> Result<(), SystemFailure> {
+        panic!("nothing shows a file here")
+    }
+
+    fn save_copy(&self, _: Handed<'_>, _: &CopyPlace) -> Result<(), SystemFailure> {
+        panic!("nothing copies a file here")
+    }
+}
+
 struct Desktop {
     host: DesktopHost,
     window: WindowId,
     rt: Runtime<WindowShell>,
+    opened: Arc<Opened>,
     _outside: Outside,
     _root: TempRoot,
 }
@@ -56,10 +88,12 @@ impl Desktop {
     fn new(name: &str, system: SystemPorts) -> Self {
         let (root, mut outside) = (TempRoot::new(name, BuildChannel::Dev), Outside::new(CountingEngine::managed()));
         outside.system = system;
-        let composed = outside.compose(&root, CompositionProfile::Production).unwrap();
+        let mut composed = outside.compose(&root, CompositionProfile::Production).unwrap();
+        let opened = Arc::<Opened>::default();
+        composed.environment.user_files = UserFiles { system: Some(opened.clone()), default_folder: None };
         let host = composed.desktop_host(HostConfig { locale: Locale::ZhCn, ..outside.config() });
         let (window, rt) = open_drawn(&host, Surface::Conversation);
-        Self { host, window, rt, _outside: outside, _root: root }
+        Self { host, window, rt, opened, _outside: outside, _root: root }
     }
 
     /// The menu runs `command`, and what it began has ended.
@@ -110,4 +144,41 @@ fn a_computer_without_one_says_so_and_nothing_quits() {
     let mut desktop = Desktop::new("relaunch-none", SystemPorts::default());
     assert_eq!(desktop.host.run_command(desktop.window, Command::Relaunch).err(), refused(Message::RelaunchFailed));
     assert!(!desktop.quits());
+}
+
+#[test]
+fn the_licences_are_the_ones_the_application_carries() {
+    let folder = TempRoot::new("licences", BuildChannel::Dev);
+    let notice = folder.path.join("NOTICE.txt");
+    let ports = SystemPorts { licences: Some(notice.clone()), ..SystemPorts::default() };
+    let mut desktop = Desktop::new("licences-open", ports);
+    std::fs::create_dir_all(&folder.path).unwrap();
+    std::fs::write(&notice, "MIT").unwrap();
+    desktop.runs(Command::Licences);
+    assert_eq!((desktop.opened.0.lock().unwrap().clone(), desktop.says()), (vec![notice.clone()], None));
+
+    std::fs::remove_file(&notice).unwrap();
+    desktop.runs(Command::Licences);
+    assert_eq!(desktop.says(), refused(Message::LicencesMissing));
+}
+
+#[test]
+fn how_it_is_removed_is_read_on_the_web() {
+    let mut desktop = Desktop::new("uninstall-help", SystemPorts::default());
+    desktop.runs(Command::UninstallHelp);
+    let page = "https://github.com/impharaon/alpha-code/blob/alpha/docs/runbooks/uninstall.md";
+    assert_eq!(desktop.rt.take_url_requests(), [page]);
+}
+
+/// The panel of macOS says it there; the other systems have none.
+#[test]
+fn a_window_says_what_the_application_is() {
+    let mut desktop = Desktop::new("about", SystemPorts { version: String::from("0.4.0"), ..SystemPorts::default() });
+    assert!(element(&desktop.rt, ABOUT_DIALOG).is_none());
+    desktop.runs(Command::About);
+    assert!(element(&desktop.rt, ABOUT_DIALOG).is_some());
+    assert_eq!(text_of(&desktop.rt, VERSION_KEY).as_deref(), Some("Code Puppy 0.4.0"));
+    press_only(&mut desktop.rt, "app/about:leave");
+    desktop.redraw();
+    assert!(element(&desktop.rt, ABOUT_DIALOG).is_none());
 }

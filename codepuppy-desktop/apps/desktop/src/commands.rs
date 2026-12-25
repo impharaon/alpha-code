@@ -58,6 +58,11 @@ pub enum CommandRoute {
     OpenBackups,
     /// Go to where the user clears what this computer keeps.
     ClearData,
+    /// Read how the application is removed.
+    UninstallHelp,
+    /// Read the licences of what is in the application.
+    Licences,
+    About,
 }
 
 /// The route of `command`.
@@ -109,6 +114,9 @@ pub const fn route(command: Command) -> CommandRoute {
         Command::ExportChats => CommandRoute::ExportChats,
         Command::OpenBackups => CommandRoute::OpenBackups,
         Command::ClearData => CommandRoute::ClearData,
+        Command::UninstallHelp => CommandRoute::UninstallHelp,
+        Command::Licences => CommandRoute::Licences,
+        Command::About => CommandRoute::About,
     }
 }
 

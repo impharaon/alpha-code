@@ -1454,6 +1454,8 @@ messages! {
     CommandChatsExport = "command.chats.export" { zh: "导出会话数据库…", en: "Export Chats…" }
     CommandBackupsOpen = "command.chats.backups" { zh: "打开备份文件夹", en: "Open Backups Folder" }
     CommandDataClear = "command.data.clear" { zh: "清除数据…", en: "Clear Data…" }
+    CommandUninstallHelp = "command.help.uninstall" { zh: "卸载与数据残留说明", en: "Uninstalling and What Stays" }
+    CommandLicences = "command.help.licences" { zh: "开源声明(NOTICE)", en: "Open Source Notices" }
     CommandZoomReset = "command.zoom.reset" { zh: "实际大小", en: "Actual Size" }
     CommandZoomIn = "command.zoom.in" { zh: "放大", en: "Zoom In" }
     CommandZoomOut = "command.zoom.out" { zh: "缩小", en: "Zoom Out" }
@@ -1493,6 +1495,14 @@ messages! {
     UpdateReady = "update.ready" { zh: "更新 {} 已就绪", en: "Update {} is ready" }
     UpdateInstall = "update.install" { zh: "重启安装", en: "Restart to install" }
     UpdateLatest = "update.latest" { zh: "已是最新版本", en: "You're on the latest version" }
+    AboutLicences = "app.about.licences" {
+        zh: "完整许可与归属见「帮助 → 开源声明(NOTICE)」。",
+        en: "The full licences are in Help → Open Source Notices."
+    }
+    LicencesMissing = "app.licences-missing" {
+        zh: "这个版本没有附带开源声明",
+        en: "This build doesn't carry its open source notices"
+    }
     RelaunchFailed = "app.relaunch-failed" {
         zh: "没有重启成功，请退出后再打开",
         en: "Couldn't restart. Quit the app and open it again"

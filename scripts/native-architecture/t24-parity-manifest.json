@@ -2451,21 +2451,25 @@
     {
       "id": "help.static",
       "legacyIds": ["label:卸载与数据残留说明", "label:关于 Code Puppy", "label:开源声明(NOTICE)"],
-      "nativeCommands": [],
+      "nativeCommands": ["UninstallHelp", "Licences", "About"],
       "nativeOwnerCrate": "codepuppy-ui",
       "nativeSourceFiles": [
-        "codepuppy-desktop/apps/desktop/src/shell.rs",
-        "codepuppy-desktop/crates/codepuppy-ui/src/commands.rs"
+        "codepuppy-desktop/crates/codepuppy-ui/src/commands.rs",
+        "codepuppy-desktop/apps/desktop/src/application/system/papers.rs",
+        "codepuppy-desktop/apps/desktop/src/bindings/about.rs",
+        "codepuppy-desktop/apps/desktop/src/shell.rs"
       ],
-      "requiredSymbols": ["standard_menus", "name_menus", "menu_label"],
+      "requiredSymbols": ["Licences", "open_licences", "open_uninstall_help", "ABOUT_DIALOG", "about_panel"],
       "verificationTests": [
+        "codepuppy-desktop/tests/scenarios/own_program.rs::the_licences_are_the_ones_the_application_carries",
+        "codepuppy-desktop/tests/scenarios/own_program.rs::how_it_is_removed_is_read_on_the_web",
+        "codepuppy-desktop/tests/scenarios/own_program.rs::a_window_says_what_the_application_is",
         "codepuppy-desktop/crates/codepuppy-ui/src/commands.rs::the_menus_and_their_standard_entries_are_named_in_chinese"
       ],
-      "provenBy": "codepuppy-desktop/crates/codepuppy-ui/src/commands.rs::the_menus_and_their_standard_entries_are_named_in_chinese",
-      "evidenceLevel": "②",
+      "provenBy": "codepuppy-desktop/tests/scenarios/own_program.rs::the_licences_are_the_ones_the_application_carries",
+      "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "没有卸载说明和开源声明的入口，Windows 上也没有「关于」。候选包只带了 Node 的许可证文件。",
-      "absentInNative": ["NOTICE"]
+      "gap": "三项都能打开：macOS 的「关于」是系统面板，其他系统是窗口里的对话框。开源声明读安装包里的 NOTICE.txt，这个分支打的包还没有这份文件；Rust 依赖的许可只列在 SBOM 里，声明里没有。"
     },
     {
       "id": "native.pages",

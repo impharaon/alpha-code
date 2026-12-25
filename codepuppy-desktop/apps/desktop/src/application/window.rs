@@ -307,6 +307,9 @@ impl DesktopHost {
             CommandRoute::BackUpChats => return self.core.borrow_mut().back_up_chats(window),
             CommandRoute::ExportChats => return self.core.borrow_mut().export_chats(window),
             CommandRoute::OpenBackups => return self.core.borrow_mut().open_backups(window),
+            CommandRoute::UninstallHelp => self.core.borrow_mut().open_uninstall_help(window),
+            CommandRoute::Licences => return self.core.borrow_mut().open_licences(window),
+            CommandRoute::About => return self.core.borrow_mut().show_about(window, true),
             CommandRoute::ClearData => {
                 self.set_surface(window, Surface::Settings);
                 self.settings_action(window, SettingsAction::SelectSection(CLEARS_DATA))?;

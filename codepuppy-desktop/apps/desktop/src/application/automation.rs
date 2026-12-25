@@ -981,7 +981,7 @@ mod tests {
     };
     use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
     use codepuppy_contracts::system::SystemFailure;
-    use codepuppy_engine::sidecar_wire::{PluginRefusal, UnattendedSession};
+    use codepuppy_engine::sidecar_wire::UnattendedSession;
     use codepuppy_engine::{
         EngineApproval, EngineElicitation, EngineLiveNotification, EngineReadError, UnattendedDelivery,
     };
@@ -1544,8 +1544,8 @@ mod tests {
 
         fn disconnect_engine(&self, _: EngineInstanceId) {}
 
-        fn signs_of_life(&self, _: EngineInstanceId) -> Option<(u64, Vec<PluginRefusal>)> {
-            self.state.lock().unwrap().signs.map(|signs| (signs, Vec::new()))
+        fn signs_of_life(&self, _: EngineInstanceId) -> Option<u64> {
+            self.state.lock().unwrap().signs
         }
 
         fn watch_losses(&self, watcher: Arc<dyn EngineLossWatcher>) {

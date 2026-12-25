@@ -973,6 +973,16 @@ fn an_agent_of_a_package_goes_without_the_others_of_its_name() {
         choose_in(&mut run.rt, "customization/detail:menu", Message::CustomizationTurnOn);
     };
     is_offered(&mut run, "@marker", true);
+    // Nobody asks an engine to load an agent: it says itself which list of the packages it goes by.
+    packages(&mut run);
+    press(&mut run.rt, &rows[4]);
+    let is_ready = |rt: &Runtime<WindowShell>| {
+        let status = node(rt, "customization/detail-status");
+        let status =
+            status.and_then(|status| Some(words_of(<&StatusMark>::try_from(&status).unwrap().label.as_ref()?)));
+        status.as_deref() == Some(Message::CustomizationWordReady.key())
+    };
+    run.wait("the engine has read it", is_ready);
     for package in [0, 1, 3, 4] {
         switches(&mut run, package);
     }

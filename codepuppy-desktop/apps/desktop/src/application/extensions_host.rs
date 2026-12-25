@@ -1552,8 +1552,8 @@ impl ExtensionsHost {
         let committed = self.read_committed(db)?;
         let before = std::mem::replace(&mut self.committed, committed);
         let is_decided = before.trusted_projects() != self.committed.trusted_projects();
-        let present = self.present();
-        self.loads.changed(&before.rows(), &self.committed.rows(), is_decided, present);
+        let list = self.committed.snapshot.as_ref().map_or(0, |list| list.revision);
+        self.loads.changed(&before.rows(), &self.committed.rows(), is_decided, list);
         self.note_turned();
         Ok(())
     }
@@ -2170,6 +2170,11 @@ impl ExtensionsHost {
     /// An engine that runs could not load the packages as they were with `change`. Returns whether that is news.
     pub fn engine_failed(&mut self, change: u64) -> bool {
         self.configuration.not_loaded(change) | self.loads.could_not(change)
+    }
+
+    /// The engine of `generation` goes by the published `list`. Returns whether that is news.
+    pub fn list_read(&mut self, generation: EngineGeneration, list: Option<u64>) -> bool {
+        self.loads.list_read(generation, list)
     }
 
     /// What the user changed about the abilities the engine brings itself.

@@ -82,8 +82,8 @@ pub fn asks(before: &[Row], now: &[Row], decided: bool) -> Option<Asks> {
 /// What an engine that runs may not have of a package as it is installed now.
 #[derive(Clone, Copy, Debug)]
 struct Behind {
-    /// The newest engine that ran as it changed. One that was started later read it as it is.
-    engine: Option<EngineGeneration>,
+    /// The published list it is on as it is now. `None` where nothing changed but what comes with it.
+    list: Option<u64>,
     /// The change the engines were asked to load.
     asked: Option<u64>,
     /// It changed once more since they were, in a way nobody asks them for.
@@ -98,16 +98,18 @@ pub struct Loads {
     failed: Option<u64>,
     /// What they were not asked for yet: the change is not published.
     noted: Option<Asks>,
+    /// The published list the last engine that said so goes by, `None` for none it could read.
+    read: Option<(EngineGeneration, Option<u64>)>,
 }
 
 impl Loads {
-    /// The packages were `before` and are `now`, with the engine `present` running.
-    pub fn changed(&mut self, before: &[Row], now: &[Row], decided: bool, present: Option<EngineGeneration>) {
+    /// The packages were `before` and are `now`, as the published `list` of this number says it.
+    pub fn changed(&mut self, before: &[Row], now: &[Row], decided: bool, list: u64) {
         self.behind.retain(|key, _| find(now, key).is_some());
         let reads = |row: &Row| (row.reads, row.is_allowed);
         for is in now.iter().filter(|is| find(before, &is.key).map(reads) != Some(reads(is))) {
             let earlier = self.behind.get(&is.key).and_then(|behind| behind.asked);
-            let behind = Behind { engine: present, asked: earlier, is_more: earlier.is_some() };
+            let behind = Behind { list: Some(list), asked: earlier, is_more: earlier.is_some() };
             self.behind.insert(is.key.clone(), behind);
         }
         if let Some(Asks { packages, is_code }) = asks(before, now, decided) {
@@ -135,8 +137,8 @@ impl Loads {
             return;
         };
         for package in packages {
-            let engine = self.behind.get(&package).and_then(|behind| behind.engine);
-            self.behind.insert(package, Behind { engine, asked: Some(change), is_more: false });
+            let list = self.behind.get(&package).and_then(|behind| behind.list);
+            self.behind.insert(package, Behind { list, asked: Some(change), is_more: false });
         }
     }
 
@@ -156,6 +158,12 @@ impl Loads {
         is_news
     }
 
+    /// `engine` says which of the published lists it goes by. Returns whether that is news.
+    pub fn list_read(&mut self, engine: EngineGeneration, list: Option<u64>) -> bool {
+        let is_late = self.read.is_some_and(|(last, _)| last > engine);
+        !is_late && self.read.replace((engine, list)) != Some((engine, list))
+    }
+
     /// Whether an engine works by what was there before a change it could not load.
     pub const fn is_behind(&self) -> bool {
         self.failed.is_some()
@@ -167,7 +175,12 @@ impl Loads {
             (Some(Behind { asked: Some(change), .. }), _) if Some(*change) <= self.failed => Works::NotLoaded,
             (Some(Behind { asked: Some(_), .. }), _) => Works::Loading,
             (_, None) => Works::Unseen,
-            (Some(Behind { engine: Some(before), .. }), Some(present)) if present <= *before => Works::Unseen,
+            // It says so itself: one that was started since may have read the list before.
+            (Some(Behind { list: Some(list), .. }), Some(present))
+                if !self.read.is_some_and(|(engine, read)| engine == present && read >= Some(*list)) =>
+            {
+                Works::Unseen
+            }
             _ => Works::Yes,
         }
     }
@@ -314,17 +327,18 @@ mod tests {
     }
 
     #[test]
-    fn a_package_is_read_by_the_engine_that_said_so_and_by_any_that_started_later() {
+    fn a_package_is_read_by_the_engine_that_says_so() {
         let engine = |number| Some(EngineGeneration::new(number));
+        let says = |loads: &mut Loads, number, list| loads.list_read(EngineGeneration::new(number), list);
         let mut loads = Loads::default();
         let (skill, agent) = (row("skill", "1", LedgerEntryKind::Skill), row("agent", "1", LedgerEntryKind::Agent));
         let read = |loads: &Loads, present| [loads.read(&skill.key, present), loads.read(&agent.key, present)];
-        assert_eq!(read(&loads, engine(1)), [Works::Yes; 2], "it started after both were installed");
         assert_eq!(read(&loads, None), [Works::Unseen; 2]);
 
-        loads.changed(&[], &[skill.clone(), agent.clone()], false, engine(1));
+        loads.changed(&[], &[skill.clone(), agent.clone()], false, 2);
         let Asks { packages, is_code } = loads.to_ask().unwrap();
         assert_eq!((&packages, is_code, loads.to_ask()), (&HashSet::from([skill.key.clone()]), false, None));
+        assert!(says(&mut loads, 1, Some(1)) && !says(&mut loads, 1, Some(1)));
         loads.asked(packages.clone(), Some(7));
         assert_eq!(read(&loads, engine(1)), [Works::Loading, Works::Unseen], "nobody says that it has the agent");
         assert!(loads.could_not(7) && !loads.could_not(7) && loads.is_behind());
@@ -332,20 +346,39 @@ mod tests {
         assert!(!loads.loaded(6), "that was before");
         assert!(loads.loaded(7) && !loads.loaded(7) && !loads.is_behind());
         assert_eq!(read(&loads, engine(1)), [Works::Yes, Works::Unseen]);
-        assert_eq!(read(&loads, engine(2)), [Works::Yes; 2], "another in its place read them as it started");
+        assert!(says(&mut loads, 1, Some(2)));
+        assert_eq!(read(&loads, engine(1)), [Works::Yes; 2], "it follows the agent by itself");
+        assert_eq!(read(&loads, engine(2)), [Works::Yes, Works::Unseen], "the next one said nothing yet");
+        assert!(says(&mut loads, 2, Some(3)) && !says(&mut loads, 1, Some(4)), "that one is gone");
+        assert_eq!(read(&loads, engine(2)), [Works::Yes; 2], "it read them as it started");
+        assert!(says(&mut loads, 2, None));
+        assert_eq!(read(&loads, engine(2)), [Works::Yes, Works::Unseen], "it can read no list any more");
 
         // It changes in a way nobody asks for while the engine still loads what it was before.
         let (set, both) = (Row { reads: digest("set"), ..skill.clone() }, [skill.clone(), agent.clone()]);
         loads.asked(packages, Some(8));
-        loads.changed(&both, &[set.clone(), agent.clone()], false, engine(2));
+        says(&mut loads, 2, Some(3));
+        loads.changed(&both, &[set.clone(), agent.clone()], false, 4);
         assert_eq!(loads.read(&skill.key, engine(2)), Works::Loading);
         assert!(loads.loaded(8));
         assert_eq!(loads.read(&skill.key, engine(2)), Works::Unseen, "what it loaded is not what is there now");
 
-        loads.changed(&[set.clone(), agent.clone()], from_ref(&agent), false, engine(2));
+        loads.changed(&[set.clone(), agent.clone()], from_ref(&agent), false, 5);
         assert!(loads.to_ask().is_some(), "a skill went");
         loads.asked(HashSet::new(), None);
         assert_eq!(loads.read(&skill.key, None), Works::Unseen);
+    }
+
+    /// It changed while an engine started, which had read the list before by then and runs only since.
+    #[test]
+    fn an_engine_that_read_the_list_before_a_change_has_not_read_the_package_however_late_it_runs() {
+        let (agent, engine) = (row("agent", "1", LedgerEntryKind::Agent), EngineGeneration::new(1));
+        let mut loads = Loads::default();
+        loads.changed(&[], from_ref(&agent), false, 2);
+        loads.list_read(engine, Some(1));
+        assert_eq!(loads.read(&agent.key, Some(engine)), Works::Unseen);
+        loads.list_read(engine, Some(2));
+        assert_eq!(loads.read(&agent.key, Some(engine)), Works::Yes);
     }
 
     #[test]

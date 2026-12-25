@@ -9,8 +9,6 @@ use std::time::Duration;
 use codepuppy_contracts::entities::EngineGeneration;
 use codepuppy_contracts::ports::MonotonicInstant;
 
-use crate::sidecar_wire::PluginRefusal;
-
 /// How long after each loss in a row the next start is, as in the released client (`sidecar-self-heal.ts`).
 const PAUSES: [Duration; 5] = [
     Duration::from_secs(1),
@@ -90,8 +88,8 @@ pub enum Fact {
     /// It took up what it can of a change about the packages, which it does while nothing runs in it. The rest only
     /// another one has.
     Waits(EngineGeneration),
-    /// It gave a sign of life, and says which plugins it would not load. One that never gives any is not judged by it.
-    Heard(EngineGeneration, Vec<PluginRefusal>),
+    /// It gave a sign of life. One that never gives any is not judged by it.
+    Heard(EngineGeneration),
     /// The host looks after it, as every few seconds, and says whether it `runs_code` of a plugin, unless that cannot
     /// be told at this moment.
     Looked { engine: EngineGeneration, runs_code: Option<bool> },
@@ -166,7 +164,6 @@ struct Engine {
     /// Its last sign of life, or the later moment from which on its silence counts.
     heard: Option<MonotonicInstant>,
     looked: Option<MonotonicInstant>,
-    refused: Vec<PluginRefusal>,
 }
 
 impl Engine {
@@ -180,7 +177,6 @@ impl Engine {
             runs_code: false,
             heard: None,
             looked: None,
-            refused: Vec::new(),
         }
     }
 
@@ -247,10 +243,9 @@ impl Life {
                     engine.waits = true;
                 }
             }
-            Fact::Heard(generation, refused) => {
+            Fact::Heard(generation) => {
                 if let Some(engine) = self.present(generation) {
                     engine.heard = engine.heard.max(Some(now));
-                    engine.refused = refused;
                 }
             }
             Fact::Looked { engine: generation, runs_code } => {
@@ -302,11 +297,6 @@ impl Life {
             let Stage::Ended(end) = engine.stage else { return (engine.generation, None) };
             (engine.generation, Some(end))
         })
-    }
-
-    /// The plugins the engine that was started last would not load, as it said last.
-    pub fn refused(&self) -> &[PluginRefusal] {
-        self.engine.as_ref().map_or(&[], |engine| &engine.refused)
     }
 
     fn present(&mut self, generation: EngineGeneration) -> Option<&mut Engine> {
@@ -383,8 +373,6 @@ fn has_passed(from: MonotonicInstant, pause: Duration, now: MonotonicInstant) ->
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use codepuppy_contracts::entities::PackageId;
-
     use super::Aspect::{Account, Files, Folders, Packages, Projects};
     use super::Fact::{
         Behind, Ended, Hangs, Heard, LetGo, Looked, Missed, NotBroughtBack, NotMissed, NotStarted, Replaced, Slept,
@@ -393,7 +381,6 @@ mod tests {
     use super::Need::{InTheFence, Look, Nobody, Turn};
     use super::Next::{BringBack, GiveUp, Keep, Now, UntilUsed, WhenIdle};
     use super::*;
-    use crate::sidecar_wire::HostCodeError;
 
     const NEEDS: [Need; 4] = [Nobody, Look, InTheFence, Turn];
     const NOTHING_BEGINS: Next = WhenIdle { takes_work: false, is_awaited: false };
@@ -417,7 +404,7 @@ mod tests {
 
     /// The first engine runs since second 0, and `facts` happened then.
     fn while_one_runs(facts: impl IntoIterator<Item = (u64, Fact)>) -> Life {
-        after([(0, Starts(ONE)), (0, Heard(ONE, vec![])), (0, Started(ONE))].into_iter().chain(facts))
+        after([(0, Starts(ONE)), (0, Heard(ONE)), (0, Started(ONE))].into_iter().chain(facts))
     }
 
     fn behind(aspects: impl IntoIterator<Item = Aspect>) -> Fact {
@@ -467,7 +454,7 @@ mod tests {
     fn an_engine_that_says_nothing_any_more_ends_and_sooner_where_a_plugin_may_stand_in_it() {
         let look = |second, runs_code| (second, Looked { engine: ONE, runs_code: Some(runs_code) });
         let no_word_of_plugins = |second| (second, Looked { engine: ONE, runs_code: None });
-        let heard = |second| (second, Heard(ONE, vec![]));
+        let heard = |second| (second, Heard(ONE));
         let table = [
             ("in a plugin, a moment too soon", vec![look(5, true)], 29, Keep),
             ("in a plugin", vec![look(5, true)], 30, Now),
@@ -587,7 +574,7 @@ mod tests {
     fn what_becomes_of_an_earlier_engine_changes_nothing_any_more() {
         let of_the_first = [
             Starts(ONE),
-            Heard(ONE, vec![refusal()]),
+            Heard(ONE),
             Started(ONE),
             NotStarted(ONE),
             behind([Account]),
@@ -606,26 +593,6 @@ mod tests {
                 life.take(fact.clone(), at(99));
                 assert_eq!(life, before, "{fact:?}");
             }
-        }
-    }
-
-    #[test]
-    fn what_an_engine_would_not_load_is_known_until_another_one_starts() {
-        let mut life = while_one_runs([(5, Heard(ONE, vec![refusal()]))]);
-        assert_eq!((life.refused(), life.next(Turn, at(5))), ([refusal()].as_slice(), Keep));
-        life.take(Ended(ONE), at(6));
-        assert_eq!(life.refused(), [refusal()], "its page still says why");
-        life.take(Starts(TWO), at(7));
-        assert_eq!(life.refused(), []);
-    }
-
-    fn refusal() -> PluginRefusal {
-        PluginRefusal {
-            package_id: PackageId::new("com.example.notes").unwrap(),
-            scope_key: "user".to_owned(),
-            entry_id: "main".to_owned(),
-            directory: "/projects/one".to_owned(),
-            code: HostCodeError::PolicyDenied,
         }
     }
 

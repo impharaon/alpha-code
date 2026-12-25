@@ -39,7 +39,7 @@ use codepuppy_engine::configuration::HandOver;
 pub use codepuppy_engine::life::Aspect;
 use codepuppy_engine::life::{End, Fact, Life, Need, Next};
 use codepuppy_engine::managed::RevisionDelivery;
-use codepuppy_engine::sidecar_wire::{CredentialRefEntry, PackageLanguageOpen, PluginRefusal, UnattendedSession};
+use codepuppy_engine::sidecar_wire::{CredentialRefEntry, PackageLanguageOpen, UnattendedSession};
 use codepuppy_engine::{
     EngineApproval, EngineConnectionHandle, EngineElicitation, EngineLiveNotification, EngineReadError,
     LiveModelsFileAdapter, RegistersFor, SessionLine, UnattendedDelivery,
@@ -276,9 +276,9 @@ pub trait EngineActivatorPort: Send + Sync {
     fn deactivate_engine(&self, instance: EngineInstanceId, within_ms: u32) -> StopReport;
     /// Closes the connection to an engine someone else runs. It must not stop it.
     fn disconnect_engine(&self, instance: EngineInstanceId);
-    /// How often an engine that runs gave a sign of life so far, which it does every few seconds while it can, and
-    /// the plugins it would not load as it did so last. `None` for one that gives none, whose silence means nothing.
-    fn signs_of_life(&self, _instance: EngineInstanceId) -> Option<(u64, Vec<PluginRefusal>)> {
+    /// How often an engine that runs gave a sign of life so far, which it does every few seconds while it can.
+    /// `None` for one that gives none, whose silence means nothing.
+    fn signs_of_life(&self, _instance: EngineInstanceId) -> Option<u64> {
         None
     }
     /// Gives up an engine nothing comes from any more: [ending it](Self::deactivate_engine), which follows, waits for
@@ -668,10 +668,10 @@ impl Generations {
         generation: EngineGeneration,
         instance: EngineInstanceId,
     ) {
-        if let Some((signs, refused)) = activator.signs_of_life(instance) {
+        if let Some(signs) = activator.signs_of_life(instance) {
             let before = self.instances().get_mut(&generation).and_then(|engine| engine.signs.replace(signs));
             if before != Some(signs) {
-                self.note(Fact::Heard(generation, refused));
+                self.note(Fact::Heard(generation));
             }
         }
         let runs_code = self.answers.get().and_then(|answers| answers.runs_code(generation));

@@ -24,9 +24,9 @@ use codepuppy_contracts::layout::CloudStateFile;
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 use codepuppy_engine::managed::write_tool_policy;
 use codepuppy_engine::sidecar_wire::{
-    CloudCallReply, CloudCallRequest, HubInstallRefusal, HubInstallReply, HubInstallRequest, JsonDocument,
-    SkillConsentFailure, SkillConsentReply, SkillConsentRequest, ToolPolicyWriteReply, ToolPolicyWriteRequest,
-    UnfenceReply, UnfenceRequest, VideoAction, VideoUnderstandReply, VideoUnderstandRequest,
+    CloudCallReply, CloudCallRequest, EngineHeartbeat, HubInstallRefusal, HubInstallReply, HubInstallRequest,
+    JsonDocument, SkillConsentFailure, SkillConsentReply, SkillConsentRequest, ToolPolicyWriteReply,
+    ToolPolicyWriteRequest, UnfenceReply, UnfenceRequest, VideoAction, VideoUnderstandReply, VideoUnderstandRequest,
 };
 use codepuppy_engine::{HostReply, SidecarInbound};
 use codepuppy_extensions::supervisor::{CrashReport, TripReason};
@@ -446,16 +446,12 @@ impl SidecarAnswers {
 
     /// Every engine that runs works by the packages as they were with `change`, or none runs.
     pub fn packages_loaded(&self, admitted: &AdmittedAnswer, change: u64) {
-        if self.extensions(admitted, |host| host.engine_loaded(change)) == Some(true) {
-            self.notes.extensions.store(true, Ordering::SeqCst);
-        }
+        self.take_in(admitted, |host| host.engine_loaded(change));
     }
 
     /// An engine that runs could not load the packages as they were with `change`.
     pub fn packages_not_loaded(&self, admitted: &AdmittedAnswer, change: u64) {
-        if self.extensions(admitted, |host| host.engine_failed(change)) == Some(true) {
-            self.notes.extensions.store(true, Ordering::SeqCst);
-        }
+        self.take_in(admitted, |host| host.engine_failed(change));
     }
 
     /// The leave to answer a question that arrives now; `None` while the data root is cleared.
@@ -602,6 +598,27 @@ impl SidecarAnswers {
         if self.extensions(&admitted, |host| host.host_code_crashed(&report, self.clock.as_ref())).is_some() {
             self.notes.extensions.store(true, Ordering::SeqCst);
         }
+    }
+
+    /// `engine` says with a sign of life which published list of the packages it goes by and which plugins it did not
+    /// run. Returns whether the host could take it in.
+    pub fn engine_says(&self, admitted: &AdmittedAnswer, engine: EngineGeneration, beat: &EngineHeartbeat) -> bool {
+        self.take_in(admitted, |host| {
+            beat.refusals.iter().fold(host.list_read(engine, beat.revision), |is_news, one| {
+                let code = (&one.package_id, one.scope_key.as_str(), one.entry_id.as_str());
+                host.code_refused(engine, code, one.code) || is_news
+            })
+        })
+    }
+
+    /// Has the packages `take` in what an engine says of them. The pages hear of it when it is news. Returns whether
+    /// they could.
+    fn take_in(&self, admitted: &AdmittedAnswer, take: impl FnOnce(&mut ExtensionsHost) -> bool) -> bool {
+        let is_news = self.extensions(admitted, take);
+        if is_news == Some(true) {
+            self.notes.extensions.store(true, Ordering::SeqCst);
+        }
+        is_news.is_some()
     }
 
     fn extensions<T>(&self, admitted: &AdmittedAnswer, ask: impl FnOnce(&mut ExtensionsHost) -> T) -> Option<T> {

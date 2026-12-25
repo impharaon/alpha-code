@@ -33,10 +33,11 @@ use crate::ports::LiveEngineRegistrationSource;
 use crate::sidecar_wire::tests::{bootstrap_input, storage};
 use crate::sidecar_wire::{
     CloudAccessReply, CloudAccessState, CredentialRefEntry, CredentialUse, CredentialsReply, CredentialsSnapshot,
-    EgressProxyEnv, EngineReload, ExtPluginPaths, HostCodeBeginReply, HostCodeError, HostReply, HubInstallReply,
-    HubView, HubViewReply, NativeFileSyncFailure, NativeFileSyncReply, NetworkActivityReply, PackageManagerReply,
-    PermissionCache, PermissionOutcome, ReloadOutcome, ReloadReport, SidecarInbound, SkillConsentCommand,
-    SkillConsentFailure, SkillConsentReply, UnattendedSession, UnfenceReply, VideoUnderstandReply, kind,
+    EgressProxyEnv, EngineHeartbeat, EngineReload, ExtPluginPaths, HostCodeBeginReply, HostCodeError, HostReply,
+    HubInstallReply, HubView, HubViewReply, NativeFileSyncFailure, NativeFileSyncReply, NetworkActivityReply,
+    PackageManagerReply, PermissionCache, PermissionOutcome, ReloadOutcome, ReloadReport, SidecarInbound,
+    SkillConsentCommand, SkillConsentFailure, SkillConsentReply, UnattendedSession, UnfenceReply, VideoUnderstandReply,
+    kind,
 };
 use crate::sse::EngineLiveNotification;
 use crate::test_support::{LoopbackServer, Reply, eventually};
@@ -96,6 +97,7 @@ struct Host {
     holds: AtomicBool,
     held: Mutex<Vec<SidecarReply>>,
     received: Mutex<Vec<SidecarInbound>>,
+    beats: Mutex<Vec<EngineHeartbeat>>,
     streams: Mutex<Vec<EngineStreamChannel>>,
     steps: Mutex<Vec<(EngineGeneration, PermissionStep)>>,
     lost: Mutex<Vec<EngineLost>>,
@@ -110,7 +112,12 @@ impl SidecarHost for Host {
     }
 
     fn receive(&self, call: SidecarCall) {
-        let Some(reply) = call.reply else { return lock(&self.received).push(call.message) };
+        let Some(reply) = call.reply else {
+            return match call.message {
+                SidecarInbound::Heartbeat(beat) => lock(&self.beats).push(beat),
+                message => lock(&self.received).push(message),
+            };
+        };
         let answer = match &call.message {
             SidecarInbound::Credentials => HostReply::Credentials(
                 lock(&self.table).clone().map_or(CredentialsReply::Unavailable, CredentialsReply::Current),
@@ -309,7 +316,7 @@ fn an_engine_is_ready_once_it_answers_its_password_and_streams_its_events() {
     assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some() && !inherited("CARGO_MANIFEST_DIR"), "{log}");
     assert!(inherited("PATH") && !inherited("ELECTRON_RUN_AS_NODE"), "{log}");
 
-    eventually("a heartbeat", || started.process.heartbeat().is_some());
+    eventually("a heartbeat", || started.process.heartbeats() == 1);
     assert_eq!(started.process.bridge_checks(), 2, "one before it was ready, one for the heartbeat");
     // All were printed to stdout, which is the pipe.
     let output = started.process.output();
@@ -1404,29 +1411,37 @@ fn an_engine_tells_of_each_model_step_once_and_only_a_host_that_reads_it() {
 
 /// The entry says it with every beat (`packages/ext/host/main/sidecar.ts`), and nobody else knows it.
 #[test]
-fn a_beat_says_which_plugins_the_engine_would_not_run() {
+fn a_beat_says_which_plugins_the_engine_would_not_run_and_which_list_of_the_packages_it_goes_by() {
     let bench = Bench::new("refusals");
     let process = start_with(
         &bench,
         &bench.supervisor,
         "const refused = { packageId: 'com.example.notes', scopeKey: 'global', entryId: 'main', directory: '/work/repo' }
-         const beat = (refusals) => port.postMessage({ type: 'engine.heartbeat', refusals })
-         told('refused', () => beat([{ ...refused, code: 'policy-denied' }]))
+         const beat = (refusals, revision) => port.postMessage({ type: 'engine.heartbeat', refusals, revision })
+         told('refused', () => beat([{ ...refused, code: 'policy-denied' }], 7))
          told('runs again', () => beat([]))",
     );
     let says = |what: &str| {
         let beats = process.heartbeats();
         tell(&process, what, None);
         eventually(what, || process.heartbeats() > beats);
-        process.heartbeat().unwrap().refusals
+        said_with_life(&bench, &process)
     };
     eventually("a heartbeat", || process.heartbeats() == 1);
     let refused = says("refused");
     assert_eq!(
-        refused.iter().map(|one| (one.package_id.as_str(), one.code)).collect::<Vec<_>>(),
+        refused.refusals.iter().map(|one| (one.package_id.as_str(), one.code)).collect::<Vec<_>>(),
         [("com.example.notes", HostCodeError::PolicyDenied)]
     );
-    assert_eq!(says("runs again"), []);
+    assert_eq!(refused.revision, Some(7));
+    let runs_again = says("runs again");
+    assert_eq!((runs_again.refusals, runs_again.revision), (vec![], None));
+}
+
+/// What the host was told with the last sign of life of `process`, the only engine of `bench`.
+fn said_with_life(bench: &Bench, process: &ManagedEngineProcess) -> EngineHeartbeat {
+    eventually("the host is told", || lock(&bench.host.beats).len() as u64 == process.heartbeats());
+    lock(&bench.host.beats).last().cloned().unwrap()
 }
 
 /// How often the engine printed `line`.
@@ -1708,7 +1723,8 @@ fn the_engine_of_this_repository_works_through_every_port() {
     let selected =
         EngineModelRef { provider_id: ProviderId::new("codepuppy").unwrap(), model_id: ModelId::new("m").unwrap() };
     assert_eq!(registered.generation, spec.generation);
-    eventually("a heartbeat", || process.heartbeat().is_some_and(|beat| beat.active_turns == 0));
+    eventually("a heartbeat", || process.heartbeats() > 0);
+    assert_eq!(said_with_life(&bench, &process).active_turns, 0);
     assert!(
         matches!(&registered.facts, EngineModelFacts::Ready(models) if models.contains(&selected)),
         "{registered:?}"

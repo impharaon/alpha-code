@@ -200,9 +200,9 @@ let beating = false
 
 /**
  * The entry beats before the engine listens, too: a beat the engine cannot answer is not one. `refusals` are the plugins
- * it would not run.
+ * it would not run, and `revision` is the published list of packages it goes by.
  */
-async function beat(refusals) {
+async function beat({ refusals, revision }) {
   if (beating) return
   beating = true
   try {
@@ -211,6 +211,7 @@ async function beat(refusals) {
       monotonicMs: Math.floor(performance.now()),
       activeTurns: Object.keys(active.data).length,
       refusals,
+      revision,
     })
   } catch {
     // Said by the missing beat.
@@ -285,7 +286,7 @@ port.postMessage = (message) => {
     case "error":
       return fail("engine-start-failed", message.error?.message)
     case "engine.heartbeat":
-      return void beat(message.refusals)
+      return void beat(message)
     case "stopped":
       return // The exit that follows says so.
   }

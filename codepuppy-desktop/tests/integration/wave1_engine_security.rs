@@ -431,7 +431,7 @@ fn host_code_that_keeps_crashing_is_quarantined_and_a_sleep_is_never_judged_as_a
     // Sleep: an engine with such code in it that gives no sign of life for longer than it may is fine.
     let mut life = Life::default();
     let looked = Fact::Looked { engine: G1, runs_code: Some(true) };
-    for fact in [Fact::Starts(G1), Fact::Heard(G1, Vec::new()), Fact::Started(G1), looked, Fact::Slept] {
+    for fact in [Fact::Starts(G1), Fact::Heard(G1), Fact::Started(G1), looked, Fact::Slept] {
         life.take(fact, clock.monotonic());
     }
     clock.advance_millis(10 * 60_000);

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
-use codepuppy_contracts::primitives::{MutationFailure, RevisionToken};
+use codepuppy_contracts::primitives::MutationFailure;
 use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome, StorageFailure};
 use codepuppy_workspace::{
     AppStateCommand, AppStateDocument, AppStateV1, LayoutChange, decode_app_state, encode_app_state,
@@ -57,14 +57,6 @@ pub struct AppStateFileStore {
 impl std::fmt::Debug for AppStateFileStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AppStateFileStore").field("path", &self.path).finish_non_exhaustive()
-    }
-}
-
-/// The revision of the state a change was based on: `None` for a first run without a file.
-pub fn app_state_revision(document: &AppStateDocument) -> Option<&RevisionToken> {
-    match document {
-        AppStateDocument::Missing { .. } => None,
-        AppStateDocument::Valid { revision, .. } | AppStateDocument::Corrupt { revision } => Some(revision),
     }
 }
 
@@ -191,45 +183,6 @@ impl AppStateFileStore {
         Err(AppStateWriteError::Conflict)
     }
 
-    /// Applies `command` to the state read under `expected` and commits it. Another writer's
-    /// change in between is a conflict, and a corrupt file is never overwritten implicitly.
-    pub fn apply(
-        &self,
-        expected: Option<&RevisionToken>,
-        command: AppStateCommand,
-    ) -> Result<AppStateV1, AppStateWriteError> {
-        let _serial = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-        let current = read_raw(&self.path).map_err(AppStateWriteError::Read)?;
-        let document = decode_app_state(&current);
-        if app_state_revision(&document) != expected {
-            return Err(AppStateWriteError::Conflict);
-        }
-        let state = match document {
-            AppStateDocument::Corrupt { .. } => return Err(AppStateWriteError::Corrupt),
-            AppStateDocument::Missing { state } | AppStateDocument::Valid { state, .. } => state,
-        };
-        let next = state.apply(command);
-        if matches!(current, RawReadOutcome::Bytes(_)) && next == state {
-            return Ok(next);
-        }
-        let bytes = encode_app_state(&next)
-            .map_err(|_| AppStateWriteError::Write(MutationFailure::definite(StorageFailure::Other)))?;
-        let expected_bytes = match &current {
-            RawReadOutcome::Missing => None,
-            RawReadOutcome::Bytes(bytes) => Some(bytes.as_slice()),
-        };
-        match self.replace(&bytes, expected_bytes) {
-            Ok(()) => Ok(next),
-            Err(MutationFailure::Definite { error: PutError::Changed }) => Err(AppStateWriteError::Conflict),
-            Err(MutationFailure::Definite { error: PutError::Storage(failure) }) => {
-                Err(AppStateWriteError::Write(MutationFailure::definite(failure)))
-            }
-            Err(MutationFailure::Ambiguous { correlation_id, cause }) => {
-                Err(AppStateWriteError::Write(MutationFailure::Ambiguous { correlation_id, cause }))
-            }
-        }
-    }
-
     fn replace(&self, bytes: &[u8], expected: Option<&[u8]>) -> Result<(), MutationFailure<PutError>> {
         write_durable_by(&self.path, bytes, Confidentiality::Ordinary, self.hardening.as_ref(), |new| {
             self.put(new, expected)
@@ -305,38 +258,60 @@ mod tests {
     }
 
     #[test]
-    fn a_first_run_reads_missing_and_the_first_change_needs_no_revision() {
+    fn a_first_run_reads_missing_and_updates_keep_earlier_changes() {
         let (root, layout, hardening) = root("app-first");
         let store = AppStateFileStore::new(&layout, hardening);
         assert!(matches!(store.read().unwrap(), AppStateDocument::Missing { .. }));
         assert!(!root.0.join("state").exists(), "a read creates nothing");
-        let next = store.apply(None, AppStateCommand::CompleteOnboarding).unwrap();
+        let next = store.update(AppStateCommand::CompleteOnboarding).unwrap();
         assert!(next.onboarding_completed);
         let document = store.read().unwrap();
         assert_eq!(document.state(), next);
         let directory = CanonicalDirectory::new("/Users/a/project").unwrap();
-        let revision = app_state_revision(&document).cloned();
-        let after =
-            store.apply(revision.as_ref(), AppStateCommand::SetLastActiveWorkspace(Some(directory.clone()))).unwrap();
+        let after = store.update(AppStateCommand::SetLastActiveWorkspace(Some(directory.clone()))).unwrap();
         assert_eq!(after.last_active_workspace, Some(directory));
         assert!(after.onboarding_completed, "the earlier change is kept");
     }
 
     #[test]
-    fn a_stale_revision_conflicts_and_a_corrupt_file_is_never_overwritten() {
+    fn unending_external_contention_reports_conflict_and_a_corrupt_file_is_never_overwritten() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct AlwaysReplaced(AtomicUsize);
+
+        impl WriteHardening for AlwaysReplaced {
+            fn restrict_to_owner(&self, _path: &Path) -> io::Result<()> {
+                Ok(())
+            }
+
+            fn sync_directory(&self, _directory: &Path) -> io::Result<()> {
+                Ok(())
+            }
+
+            fn exchange(&self, one: &Path, other: &Path) -> io::Result<()> {
+                let n = self.0.fetch_add(1, Ordering::SeqCst);
+                let state = AppStateV1::default().apply(AppStateCommand::SetLastVersion(format!("ext-{n}")));
+                let external = other.with_extension("other-process");
+                fs::write(&external, encode_app_state(&state).unwrap())?;
+                fs::rename(&external, other)?;
+                let aside = other.with_extension("aside");
+                fs::rename(other, &aside)?;
+                fs::rename(one, other)?;
+                fs::rename(aside, one)
+            }
+        }
+
         let (root, layout, hardening) = root("app-guard");
         let store = AppStateFileStore::new(&layout, hardening);
-        store.apply(None, AppStateCommand::CompleteOnboarding).unwrap();
-        assert_eq!(store.apply(None, AppStateCommand::SetSurfaceDiagnostics(true)), Err(AppStateWriteError::Conflict));
+        store.update(AppStateCommand::CompleteOnboarding).unwrap();
+        let contending = AppStateFileStore::new(&layout, Arc::new(AlwaysReplaced(AtomicUsize::new(0))));
+        assert_eq!(contending.update(AppStateCommand::SetSurfaceDiagnostics(true)), Err(AppStateWriteError::Conflict));
+
         let path = root.0.join("state").join("app.json");
         fs::write(&path, b"{\"v\":1,\"pendingRuns\":[]}").unwrap();
         let document = store.read().unwrap();
         assert!(matches!(document, AppStateDocument::Corrupt { .. }));
-        let revision = app_state_revision(&document).cloned();
-        assert_eq!(
-            store.apply(revision.as_ref(), AppStateCommand::CompleteOnboarding),
-            Err(AppStateWriteError::Corrupt)
-        );
+        assert_eq!(store.update(AppStateCommand::CompleteOnboarding), Err(AppStateWriteError::Corrupt));
         assert_eq!(fs::read(&path).unwrap(), b"{\"v\":1,\"pendingRuns\":[]}");
     }
 

@@ -875,13 +875,6 @@ impl DesktopHost {
         self.core.borrow().settings.app_state.read()
     }
 
-    /// Applies an app-shell state change against what is stored now.
-    pub fn apply_app_state(&self, command: AppStateCommand) -> Result<(), HostError> {
-        let store = self.core.borrow().settings.app_state.clone();
-        store.update(command)?;
-        Ok(())
-    }
-
     /// A press on the settings page.
     pub fn settings_intent(&self, window: WindowId, intent: UiIntent) -> Result<(), HostError> {
         let (action, listed) = {

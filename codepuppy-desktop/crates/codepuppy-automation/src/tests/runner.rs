@@ -1216,6 +1216,11 @@ fn a_change_that_is_no_task_or_cannot_be_written_leaves_it_as_it_was() {
     assert!(service.update_task(&id, edit("n", "p", 30), &harness.ctx()).is_err());
     harness.storage.fail_next_write(denied());
     assert!(service.delete_task(&id, &harness.ctx()).is_err());
+    harness.storage.fail_next_write(denied());
+    assert!(service.set_enabled(&id, false, &harness.ctx()).is_err());
+    harness.storage.fail_next_write(denied());
+    let another = AutomationTask { id: automation("auto_another"), ..brief() };
+    assert!(service.upsert_task(another, &harness.ctx()).is_err());
     assert_eq!(service.snapshot().tasks, before);
 }
 

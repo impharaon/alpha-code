@@ -582,7 +582,7 @@ impl AutomationService {
     }
 
     /// The same for a task whose runs work in `project`, `None` for the engine's own folder, and are
-    /// handled as `options` say.
+    /// handled as `options` say. One that cannot be written is not there.
     pub fn upsert_task_in(
         &mut self,
         task: AutomationTask,
@@ -595,11 +595,12 @@ impl AutomationService {
         let mut entry = TaskEntry { task, agent: None, workspace_directory: project, options, cloud };
         entry.task.next_due = entry.next_from(ctx.clock.now_utc(), ctx.zone, self.document.paused);
         entry.task.queued = None;
+        let before = self.document.clone();
         match self.document.tasks.iter_mut().find(|existing| existing.task.id == entry.task.id) {
             Some(existing) => *existing = entry,
             None => self.document.tasks.push(entry),
         }
-        self.persist(ctx)
+        self.persist_or_restore(before, ctx)
     }
 
     /// Changes a task. A run it already has goes on with what it was told. A new schedule counts from
@@ -647,11 +648,7 @@ impl AutomationService {
         self.document.tasks.retain(|entry| &entry.task.id != id);
         self.document.runs.retain(|run| &run.automation != id || run.phase.is_sent());
         self.document.cloud_runs.retain(|run| &run.automation != id);
-        let written = self.persist(ctx);
-        if written.is_err() {
-            self.document = before;
-        }
-        written
+        self.persist_or_restore(before, ctx)
     }
 
     /// Lets go of the runs of removed tasks that have ended.
@@ -667,7 +664,7 @@ impl AutomationService {
     }
 
     /// Turns a task on or off. Slots that passed while it was off are not caught up, and what waited for its
-    /// turn as it was switched off does not begin.
+    /// turn as it was switched off does not begin. When it cannot be written the task stays as it was.
     pub fn set_enabled(
         &mut self,
         id: &AutomationId,
@@ -675,6 +672,7 @@ impl AutomationService {
         ctx: &AutomationContext<'_>,
     ) -> Result<(), DomainError> {
         let (now, paused) = (ctx.clock.now_utc(), self.document.paused);
+        let before = self.document.clone();
         let entry = self.entry_mut(id).ok_or(DomainError::UnknownAutomation)?;
         entry.task.enabled = enabled;
         entry.task.next_due = entry.next_from(now, ctx.zone, paused);
@@ -682,7 +680,7 @@ impl AutomationService {
         if !enabled {
             self.cancel_waiting(now, |automation| automation == id);
         }
-        self.persist(ctx)
+        self.persist_or_restore(before, ctx)
     }
 
     /// The runs of the tasks `of` that wait for their turn do not begin.
@@ -709,11 +707,7 @@ impl AutomationService {
         if paused {
             self.cancel_waiting(now, |_| true);
         }
-        let written = self.persist(ctx);
-        if written.is_err() {
-            self.document = before;
-        }
-        written
+        self.persist_or_restore(before, ctx)
     }
 
     /// The clock on the wall is in another time zone now: what still has to come at a time of the day comes
@@ -1339,6 +1333,19 @@ impl AutomationService {
                 true
             }
         });
+    }
+
+    /// Writes what was changed since `before`. What cannot be written has not happened.
+    fn persist_or_restore(
+        &mut self,
+        before: AutomationsDocument,
+        ctx: &AutomationContext<'_>,
+    ) -> Result<(), DomainError> {
+        let written = self.persist(ctx);
+        if written.is_err() {
+            self.document = before;
+        }
+        written
     }
 
     fn persist(&mut self, ctx: &AutomationContext<'_>) -> Result<(), DomainError> {

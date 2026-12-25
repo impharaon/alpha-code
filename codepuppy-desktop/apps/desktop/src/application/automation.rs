@@ -3857,6 +3857,34 @@ mod tests {
         assert_eq!(sentence(), None, "what was given up does not come back with its last letters");
     }
 
+    /// What was not written is not there: it runs neither now nor later, and the page keeps what was typed.
+    #[test]
+    fn a_new_automation_that_cannot_be_written_is_not_there_and_its_page_says_why() {
+        let world = World::new("made-in-vain");
+        let host = world.start();
+        let (window, mut rt) = open(&host);
+        type_into(&mut rt, SENTENCE, "每小时看一次邮件");
+        world.disk.is_full.store(true, Ordering::SeqCst);
+        press(&mut rt, "automation/new-create");
+        rest(&host);
+        assert_eq!(tasks(&host), []);
+        assert!(has(&mut rt, "automation/new-failure"));
+        assert_eq!(host.core.borrow().automation_text(window, SENTENCE).unwrap().1, "每小时看一次邮件");
+        world.clock.advance_millis(2 * HOUR);
+        rest(&host);
+        assert_eq!((runs(&host), world.inbox().counts()), (Vec::new(), (0, 0, 0)));
+
+        world.disk.is_full.store(false, Ordering::SeqCst);
+        press(&mut rt, "automation/new-create");
+        rest(&host);
+        assert_eq!(tasks(&host).len(), 1);
+        // A switch the disk did not take is where it was, on the page and for the schedule.
+        world.disk.is_full.store(true, Ordering::SeqCst);
+        press(&mut rt, "automation/enabled");
+        rest(&host);
+        assert!(tasks(&host)[0].enabled && host.job_error(window).is_some());
+    }
+
     #[test]
     fn a_change_that_cannot_be_saved_stays_on_the_page_and_is_saved_again_from_there() {
         const NAME: &str = feature_automation::TextInput::Name.key();

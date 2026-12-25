@@ -420,7 +420,6 @@ impl Own<'_, AutomationScope> {
         id: AutomationId,
         result: Result<(), HostError>,
     ) -> Option<HostError> {
-        // One that could not be written is part of the state all the same, and written with the next change.
         let service = self.view.service();
         let is_made = service.is_some_and(|service| service.task(&id).is_some());
         let in_cloud = service.is_some_and(|service| service.cloud_place(&id).is_some());

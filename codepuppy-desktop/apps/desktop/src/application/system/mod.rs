@@ -135,6 +135,8 @@ impl WindowPart for SystemWindow {
 pub(super) enum SystemEffect {
     /// What waits for the end of the application goes on then: a release that is ready, or a new start.
     Quit,
+    /// The user of the window wants the newest release put in place, which is not on the disk.
+    InstallNewest(WindowId),
     /// The window asks the user something with a dialog of the system.
     Ask(WindowId, SystemAsk),
     /// The window says that this went well.
@@ -169,6 +171,7 @@ impl HostCore {
     pub(super) fn system_effect(&mut self, effect: SystemEffect) -> Result<(), HostError> {
         match effect {
             SystemEffect::Quit => self.quit(),
+            SystemEffect::InstallNewest(window) => self.look_and_install(window),
             SystemEffect::Ask(window, ask) => self.windows.ask_system(window, ask),
             SystemEffect::Done(window, what) => self.say_done(window, what),
             SystemEffect::BackedUp(copy) => self.chats_backed_up(&copy),

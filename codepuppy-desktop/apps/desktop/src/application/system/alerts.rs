@@ -118,7 +118,7 @@ impl HostCore {
     /// is none of those the user knows: whoever it works for has something to tell.
     pub(in crate::application) fn turn_over(&mut self, session: &SessionId) {
         let chats = self.conversation.snapshot();
-        let Some(folder) = chats.chat_folder(session).cloned() else { return };
+        let Some(folder) = chats.own_chat_folder(session).cloned() else { return };
         let last = chats.timeline(session).and_then(|timeline| timeline.messages().last());
         let failure = last.and_then(|message| {
             message.parts.iter().find_map(|part| match &part.content {

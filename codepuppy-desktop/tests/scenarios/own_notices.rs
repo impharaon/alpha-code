@@ -219,8 +219,19 @@ fn what_the_user_sees_or_did_themselves_is_not_told() {
     let session = chat.session.as_str().to_owned();
     chat.says(&session, TimelineEvent::ExecutionStarted { turn_id: None });
     chat.says(&session, TimelineEvent::ExecutionInterrupted);
-    chat.says("ses_of_a_subagent", TimelineEvent::ExecutionStarted { turn_id: None });
-    chat.says("ses_of_a_subagent", TimelineEvent::ExecutionIdle);
+    let of_a_run = SessionId::new("ses_of_a_run").unwrap();
+    chat.says(of_a_run.as_str(), TimelineEvent::ExecutionStarted { turn_id: None });
+    chat.says(of_a_run.as_str(), TimelineEvent::ExecutionIdle);
+    assert_eq!(chat.hears(), (vec![], vec![]));
+
+    // Nor once they looked into it: whoever it works for tells how it ended.
+    let folder = chat.outside.config().workspace;
+    chat.clicks.on(&NotificationTarget::Chat { session: of_a_run.clone(), folder });
+    chat.redraw();
+    chat.settles();
+    assert_eq!(chat.host.chat(chat.window).unwrap().session, Some(of_a_run.clone()));
+    chat.says(of_a_run.as_str(), TimelineEvent::ExecutionStarted { turn_id: None });
+    chat.says(of_a_run.as_str(), TimelineEvent::ExecutionIdle);
     assert_eq!(chat.hears(), (vec![], vec![]));
 }
 

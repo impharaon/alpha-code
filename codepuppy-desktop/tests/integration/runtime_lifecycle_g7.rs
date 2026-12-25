@@ -1260,6 +1260,7 @@ fn a_due_schedule_starts_with_no_window_open_and_shutdown_ends_the_thread_behind
     let outside = Outside::new(CountingEngine::managed());
     let host = outside.start(&root);
     let (window, rt) = open_drawn(&host, Surface::Automations);
+    after_the_warm_up(&host, &outside);
     host.upsert_automation(hourly_brief(&outside)).unwrap();
     host.flush_background();
     drop(rt);

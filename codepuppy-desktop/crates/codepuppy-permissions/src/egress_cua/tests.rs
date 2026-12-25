@@ -68,7 +68,7 @@ fn site_rules_decide_with_a_deny_ceiling_and_port_specificity() {
     assert_eq!(policy.admit(lease(1), &to("example.com", 443), &fence(1), &clock), Err(EgressError::LeaseInUse));
     assert_eq!(policy.admit(lease(6), &to("example.com", 443), &fence(0), &clock), Err(EgressError::StaleFence));
     assert_eq!(
-        policy.approve_once(lease(7), &to("locked.test", 80), decision("dec_1"), &fence(1), &clock),
+        policy.approve_once(lease(7), &to("locked.test", 80), (decision("dec_1"), false), &fence(1), &clock),
         Err(EgressError::DeniedByRule)
     );
     assert_eq!(policy.passes().count(), 1, "only the admitted tunnel holds a pass");
@@ -80,8 +80,8 @@ fn changing_or_revoking_a_rule_returns_exactly_the_leases_to_tear_down() {
     let mut policy = EgressPolicy::new(fence(1), [site("example.com", None, RuleEffect::Allow)], PASS_MILLIS).unwrap();
     admitted(&mut policy, 1, &to("example.com", 443), &clock);
     admitted(&mut policy, 2, &to("example.com", 8443), &clock);
-    policy.approve_once(lease(3), &to("other.test", 443), decision("dec_3"), &fence(1), &clock).unwrap();
-    policy.approve_once(lease(4), &to("example.com", 9000), decision("dec_4"), &fence(1), &clock).unwrap();
+    policy.approve_once(lease(3), &to("other.test", 443), (decision("dec_3"), false), &fence(1), &clock).unwrap();
+    policy.approve_once(lease(4), &to("example.com", 9000), (decision("dec_4"), false), &fence(1), &clock).unwrap();
 
     // A port-specific ask ends only the rule-based tunnel on that port.
     assert_eq!(policy.set_rule(site("example.com", Some(8443), RuleEffect::Ask)), [lease(2)]);
@@ -103,8 +103,8 @@ fn an_approval_covers_its_destination_until_its_site_is_withdrawn() {
     let mut policy = EgressPolicy::new(fence(1), [example.clone()], PASS_MILLIS).unwrap();
     admitted(&mut policy, 1, &to("www.example.com", 443), &clock);
     assert!(!policy.is_approved(&to("www.example.com", 443)), "a remembered site is a rule, not an approval");
-    policy.approve_once(lease(2), &to("once.test", 443), decision("dec_2"), &fence(1), &clock).unwrap();
-    policy.approve_once(lease(3), &to("example.com", 9000), decision("dec_3"), &fence(1), &clock).unwrap();
+    policy.approve_once(lease(2), &to("once.test", 443), (decision("dec_2"), false), &fence(1), &clock).unwrap();
+    policy.approve_once(lease(3), &to("example.com", 9000), (decision("dec_3"), false), &fence(1), &clock).unwrap();
     assert!(policy.is_approved(&to("once.test", 443)));
     assert!(!policy.is_approved(&to("once.test", 80)), "another port was never shown");
 

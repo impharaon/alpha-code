@@ -21,7 +21,7 @@ pub trait ApprovalReplyPort: Send + Sync {
 /// line, a directory write saved as its folder, or a held connection saved as its site. Anything else
 /// is never widened to a whole tool, so the card does not offer it.
 pub fn can_remember(facts: &ApprovalFacts) -> bool {
-    if let ApprovalAction::NetworkTunnel { destination } = &facts.action {
+    if let ApprovalAction::NetworkTunnel { destination, .. } = &facts.action {
         return EgressSite::of(destination.host()).is_ok();
     }
     facts.target_identity.is_some()
@@ -46,7 +46,7 @@ mod tests {
         assert!(!can_remember(&empty), "no command line, nothing to save");
         let tunnel = |host| {
             let destination = crate::egress_cua::EgressDestination::new(host, 443).unwrap();
-            facts(ApprovalAction::NetworkTunnel { destination }, &[])
+            facts(ApprovalAction::NetworkTunnel { destination, in_local_network: false }, &[])
         };
         assert!(can_remember(&tunnel("example.com")), "saved as its site");
         assert!(!can_remember(&tunnel("2606:4700::1111")), "the sites document has no spelling for it");

@@ -724,7 +724,7 @@ mod conversation {
 /// Approvals as windows answer them, and the connections of the engine that wait for them.
 mod approvals {
     use std::io::{Read, Write};
-    use std::net::{TcpListener, TcpStream};
+    use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -752,7 +752,7 @@ mod approvals {
     use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
     use codepuppy_permissions::free_writes::OpenPlace;
     use codepuppy_platform::proxy::{
-        DialFailure, DialScope, EgressDialer, EgressProxyHost, EgressTarget, MintedLease, ProxyFence,
+        DialFailure, DialScope, DirectDialer, EgressDialer, EgressProxyHost, EgressTarget, MintedLease, ProxyFence,
     };
     use codepuppy_storage::PolicyDocument;
     use codepuppy_ui::components::Text;
@@ -953,10 +953,19 @@ mod approvals {
 
     impl Engine {
         fn new(composition: &Composition, clock: Arc<ManualClock>) -> Self {
+            Self::dialling(composition, clock, |server| server)
+        }
+
+        /// The same, dialling with what `dial` makes of the one that reaches the server of the test.
+        fn dialling(
+            composition: &Composition,
+            clock: Arc<ManualClock>,
+            dial: impl FnOnce(Arc<ToTestServer>) -> Arc<dyn EgressDialer>,
+        ) -> Self {
             let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
             let port = upstream.local_addr().unwrap().port();
             let dialer = Arc::new(ToTestServer { port, dialled: Mutex::default() });
-            let (ids, dial) = (Arc::new(SequentialIdMint::default()), Arc::clone(&dialer));
+            let (ids, dial) = (Arc::new(SequentialIdMint::default()), dial(Arc::clone(&dialer)));
             let desk = EgressDesk::new(composition.policy.clone(), clock, ids, dial, [1; 16]);
             let proxy = Arc::new(EgressProxyHost::new(Box::new(CountingSecrets::default()), NOW));
             let port = desk.listen(&proxy, NOW).unwrap();
@@ -1082,6 +1091,100 @@ mod approvals {
         assert!(!refusal(waiting).contains(" 200 "));
         assert!(pending(&host).is_empty() && engine.desk.sites().unwrap().is_empty());
         assert_eq!(engine.dialled(), [SITE, SITE]);
+    }
+
+    /// Whoever owns a name says where it leads, also after the user allowed it.
+    #[test]
+    fn a_site_the_user_allowed_leads_to_no_server_of_this_computer() {
+        fn rebound(_name: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+            Ok(vec![(Ipv4Addr::LOCALHOST, port).into()])
+        }
+        let root = TempRoot::new("c5-rebound", BuildChannel::Dev);
+        let composition = sealed_composition(&root);
+        let world = World::new(clock());
+        let host = start_host(&composition, config(Locale::ZhCn), &world);
+        let dial = |_| Arc::new(DirectDialer { names: rebound }) as Arc<dyn EgressDialer>;
+        let engine = Engine::dialling(&composition, world.clock.clone(), dial);
+        host.serve_egress(Arc::clone(&engine.desk));
+        let mut rt = chat(&host, "ses_rebound");
+        let own = engine.upstream.local_addr().unwrap().port();
+        engine.upstream.set_nonblocking(true).unwrap();
+        for (site, button) in [("docs.example.com", "allow-once"), ("docs.example.org", "allow-always")] {
+            let site = format!("{site}:{own}");
+            let first = engine.connect(&site);
+            poll_until(&host, "the card", |host| !pending(host).is_empty());
+            refresh(&mut rt);
+            press(&mut rt, &card(button));
+            for client in [first, engine.connect(&site)] {
+                let refused = refusal(client);
+                assert!(refused.starts_with("HTTP/1.1 403 ") && refused.contains("not a public address"), "{refused}");
+            }
+            assert!(engine.desk.held().is_empty(), "nobody can allow that");
+        }
+        assert_eq!(names(&engine), ["example.org"], "it is the site that is allowed, and wherever else it leads");
+        let came = engine.upstream.accept().unwrap_err();
+        assert_eq!(came.kind(), std::io::ErrorKind::WouldBlock, "no connection came to the server here");
+    }
+
+    /// `example.com` as a company has it behind a VPN: it leads into the local network.
+    struct InTheOffice(Arc<ToTestServer>);
+
+    impl EgressDialer for InTheOffice {
+        fn dial(&self, target: &EgressTarget, scope: DialScope, within: Duration) -> Result<TcpStream, DialFailure> {
+            match scope {
+                DialScope::Approved { in_local_network: false } => Err(DialFailure::LocalNetwork),
+                _ => self.0.dial(target, scope, within),
+            }
+        }
+    }
+
+    #[test]
+    fn a_site_in_the_local_network_is_reached_once_the_user_was_told_that_it_is_there() {
+        const THERE: &str = "这个地址在你的本地网络里\nexample.com 含子域";
+        let root = TempRoot::new("c5-office", BuildChannel::Dev);
+        let composition = sealed_composition(&root);
+        let world = World::new(clock());
+        let host = start_host(&composition, config(Locale::ZhCn), &world);
+        let engine = || {
+            let engine = Engine::dialling(&composition, world.clock.clone(), |server| Arc::new(InTheOffice(server)));
+            host.serve_egress(Arc::clone(&engine.desk));
+            engine
+        };
+        let mut rt = chat(&host, "ses_office");
+        let mut answer = |button: &str| {
+            poll_until(&host, "the card", |host| !pending(host).is_empty());
+            refresh(&mut rt);
+            let detail = text_of(&rt, &card("detail"));
+            press(&mut rt, &card(button));
+            detail.unwrap_or_default()
+        };
+        let first = engine();
+        let mut client = first.connect(SITE);
+        assert_eq!(answer("allow-once"), "example.com 含子域");
+        assert_eq!(answer("allow-once"), THERE);
+        first.tunnelled(&mut client);
+        first.tunnelled(&mut first.connect(SITE));
+        assert!(first.desk.held().is_empty(), "asked about it once");
+        drop(first);
+
+        // A site that is remembered as one of the internet does not lead there either, until the user said so.
+        let second = engine();
+        let mut client = second.connect(SITE);
+        assert_eq!(answer("allow-always"), "example.com 含子域");
+        assert_eq!(answer("deny"), THERE);
+        assert!(refusal(client).starts_with("HTTP/1.1 403 "));
+        client = second.connect(SITE);
+        assert_eq!(answer("allow-always"), THERE);
+        second.tunnelled(&mut client);
+        let saved = std::fs::read_to_string(composition.policy.path(PolicyDocument::EgressSites)).unwrap();
+        assert!(saved.contains(r#""inLocalNetwork":true"#), "{saved}");
+
+        let restarted = engine();
+        restarted.tunnelled(&mut restarted.connect("www.example.com:443"));
+        assert!(restarted.desk.held().is_empty());
+        let site = restarted.desk.sites().unwrap()[0].site.clone();
+        restarted.desk.forget_site(&site).unwrap();
+        assert!(names(&restarted).is_empty(), "and it is taken back as any other");
     }
 
     #[test]

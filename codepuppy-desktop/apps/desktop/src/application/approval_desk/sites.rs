@@ -15,6 +15,7 @@ use super::*;
 pub(crate) struct RunGrant {
     pub(crate) lease: LeaseId,
     pub(crate) destination: EgressDestination,
+    pub(crate) in_local_network: bool,
     pub(crate) at: UtcTimestamp,
 }
 
@@ -81,12 +82,18 @@ impl EgressDesk {
         }
         let current = |served: &'_ ServedProxy| served.policy.fence() == &identity(served.proxy.current_fence());
         let granted = state.served.iter().filter(|served| current(served)).flat_map(|served| served.policy.passes());
-        let granted = granted.filter(|pass| matches!(pass.basis, PassBasis::Approval { .. }));
+        let granted = granted.filter_map(|pass| match pass.basis {
+            PassBasis::Approval { in_local_network, .. } => Some(RunGrant {
+                lease: pass.lease,
+                destination: pass.destination.clone(),
+                in_local_network,
+                at: pass.issued_at,
+            }),
+            PassBasis::SiteRule { .. } => None,
+        });
         EgressListing {
             sites: sites.map(|sites| sites.sites().to_vec()).unwrap_or_default(),
-            this_run: granted
-                .map(|pass| RunGrant { lease: pass.lease, destination: pass.destination.clone(), at: pass.issued_at })
-                .collect(),
+            this_run: granted.collect(),
             passes: passes.into_values().collect(),
             is_unsaved,
         }

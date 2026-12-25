@@ -68,17 +68,19 @@ impl SiteId {
 
 /// `listing` as the page shows it, the newest first; those of `going` are being taken back.
 pub(crate) fn sites(listing: &EgressListing, going: &BTreeSet<String>, offset: i16) -> SitesView {
-    let row = |what: SiteId, site: String, term, allowed| {
+    let row = |what: SiteId, (site, in_local_network): (String, bool), term, allowed| {
         let id = what.id();
         let is_domain = matches!(&what, SiteId::Site(site) if site.kind() == EgressSiteKind::Domain);
-        SiteRow { is_going: going.contains(&id), id, site, is_domain, term, allowed }
+        SiteRow { is_going: going.contains(&id), id, site, is_domain, in_local_network, term, allowed }
     };
     let always = listing.sites.iter().map(|record| {
         let allowed = saved(&record.at, |at| moment(at, offset));
-        row(SiteId::Site(record.site.clone()), record.site.value().to_owned(), SiteTerm::Always, allowed)
+        let site = (record.site.value().to_owned(), record.in_local_network);
+        row(SiteId::Site(record.site.clone()), site, SiteTerm::Always, allowed)
     });
     let this_run = listing.this_run.iter().map(|grant| {
         let site = place(grant.destination.host(), grant.destination.port());
+        let site = (site, grant.in_local_network);
         row(SiteId::ThisRun(grant.lease), site, SiteTerm::ThisRun, moment(grant.at, offset))
     });
     let mut sites: Vec<SiteRow> = always.chain(this_run).collect();

@@ -89,8 +89,7 @@ impl EgressSite {
         &self.value
     }
 
-    /// The rule this site admits connections by, on every port.
-    pub fn rule(&self) -> Result<EgressSiteRule, EgressDocumentError> {
+    fn rule(&self) -> Result<EgressSiteRule, EgressDocumentError> {
         let rule = match self.kind {
             EgressSiteKind::Domain => EgressSiteRule::whole_site(&self.value),
             EgressSiteKind::Host => EgressSiteRule::new(&self.value, None, RuleEffect::Allow),
@@ -105,6 +104,16 @@ impl EgressSite {
 pub struct EgressGrantRecord {
     pub site: EgressSite,
     pub at: SavedAt,
+    /// The user was asked about it as one that leads into their local network.
+    #[serde(default, rename = "inLocalNetwork", skip_serializing_if = "std::ops::Not::not")]
+    pub in_local_network: bool,
+}
+
+impl EgressGrantRecord {
+    /// The rule it admits connections by, on every port.
+    pub fn rule(&self) -> Result<EgressSiteRule, EgressDocumentError> {
+        self.site.rule().map(|rule| rule.in_local_network(self.in_local_network))
+    }
 }
 
 /// `YYYY-MM-DDTHH:MM:SS[.mmm]Z`, the only time these documents hold.
@@ -149,10 +158,12 @@ impl EgressSitesDocument {
         &self.sites
     }
 
-    /// Remembers `site`; allowing it again only renews its time.
-    pub fn remember(&mut self, site: EgressSite, at: SavedAt) {
+    /// Remembers `site`, and that it was allowed `in_local_network` too. Allowing it again renews its time and
+    /// takes nothing back.
+    pub fn remember(&mut self, site: EgressSite, at: SavedAt, in_local_network: bool) {
+        let known = self.sites.iter().any(|record| record.site == site && record.in_local_network);
         self.forget(&site);
-        self.sites.push(EgressGrantRecord { site, at });
+        self.sites.push(EgressGrantRecord { site, at, in_local_network: in_local_network || known });
     }
 
     /// Whether `site` was remembered.
@@ -377,8 +388,8 @@ mod tests {
         );
         let mut document = EgressSitesDocument::decode(v1.as_bytes()).unwrap();
         assert_eq!(document.encode().unwrap(), v1.as_bytes());
-        document.remember(host("api.example.org"), at(AT));
-        document.remember(host("203.0.113.9"), at(AT));
+        document.remember(host("api.example.org"), at(AT), false);
+        document.remember(host("203.0.113.9"), at(AT), false);
         let order: Vec<&str> = document.sites().iter().map(|record| record.site.value()).collect();
         assert_eq!(order, ["example.com", "api.example.org", "203.0.113.9"], "allowed again, saved once");
         assert!(document.forget(&host("api.example.org")) && !document.forget(&host("api.example.org")));

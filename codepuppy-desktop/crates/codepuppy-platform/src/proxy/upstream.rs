@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::{
-    DialFailure, DialScope, DirectDialer, EgressDialer, EgressHost, EgressTarget, MAX_REQUEST_HEAD_BYTES, addresses_of,
-    connect_any, is_fake_ip, is_own_port, resolve, timed_out,
+    DialFailure, DialScope, DirectDialer, EgressDialer, EgressHost, EgressTarget, MAX_REQUEST_HEAD_BYTES, connect_any,
+    is_fake_ip, is_own_port, names_of_the_system, resolve, timed_out,
 };
 use crate::crypto::encode_base64;
 use crate::network::user_proxy::{ProxyKind, ProxyLogin, ProxyServer, Route, UserRoutes};
@@ -17,18 +17,19 @@ use crate::network::user_proxy::{ProxyKind, ProxyLogin, ProxyServer, Route, User
 /// answer is not gone around.
 pub struct UserProxyDialer {
     routes: Arc<UserRoutes>,
+    direct: DirectDialer,
 }
 
 impl Default for UserProxyDialer {
     fn default() -> Self {
-        Self { routes: UserRoutes::of_this_computer() }
+        Self { routes: UserRoutes::of_this_computer(), direct: DirectDialer::default() }
     }
 }
 
 impl EgressDialer for UserProxyDialer {
     fn dial(&self, target: &EgressTarget, scope: DialScope, within: Duration) -> Result<TcpStream, DialFailure> {
         if scope == DialScope::OwnLoopback {
-            return DirectDialer.dial(target, scope, within);
+            return self.direct.dial(target, scope, within);
         }
         if target.host.is_this_computer() {
             return Err(DialFailure::NonPublic);
@@ -37,18 +38,34 @@ impl EgressDialer for UserProxyDialer {
         let left = || deadline.saturating_duration_since(Instant::now());
         // Whoever owns the name chooses its addresses: the proxy gets those that were looked at.
         let looked_at = match scope {
-            DialScope::PublicOnly => Some(addresses_of(target, scope, left())?),
+            DialScope::PublicOnly => Some(self.direct.addresses_of(target, scope, left())?),
+            DialScope::Approved { .. } => match self.direct.addresses_of(target, scope, left() / 3) {
+                Ok(addresses) => Some(addresses),
+                // Only a proxy may know it.
+                Err(DialFailure::Unresolved | DialFailure::TimedOut) => None,
+                Err(failure) => return Err(failure),
+            },
             DialScope::OwnLoopback | DialScope::Authorized => None,
         };
+        // The user allowed the name itself, and a proxy of theirs may be there because it is not found here, or
+        // found wrong.
+        let is_by_name = matches!(scope, DialScope::Approved { .. });
         let routes = self.routes.to(target, left());
         let mut failure = DialFailure::ProxyUnreachable;
         for (index, route) in routes.iter().enumerate() {
             let share = left() / u32::try_from(routes.len() - index).unwrap_or(u32::MAX);
             let until = Instant::now() + share;
             let reached = match (route, &looked_at) {
-                (Route::Direct, None) => DirectDialer.dial(target, scope, share),
+                (Route::Direct, None) => self.direct.dial(target, scope, share),
                 (Route::Direct, Some(addresses)) => connect_any(addresses, until),
-                (Route::Through(server), _) => through(server, target, looked_at.as_deref(), until),
+                (Route::Through(server), None) if is_by_name && server.kind == ProxyKind::Socks4 => {
+                    // That one is told addresses alone.
+                    Err(DialFailure::Unresolved)
+                }
+                (Route::Through(server), _) => {
+                    let pinned = looked_at.as_deref().filter(|_| !is_by_name || server.kind == ProxyKind::Socks4);
+                    through(server, target, pinned, until)
+                }
             };
             match reached {
                 Ok(stream) => return Ok(stream),
@@ -100,7 +117,7 @@ fn reach(server: &ProxyServer, until: Instant) -> Result<TcpStream, DialFailure>
         DialFailure::TimedOut => DialFailure::TimedOut,
         _ => DialFailure::ProxyUnreachable,
     };
-    let addresses = resolve(&server.host, server.port, left).map_err(unreachable)?;
+    let addresses = resolve(names_of_the_system, &server.host, server.port, left).map_err(unreachable)?;
     if is_own_port(server.port) && addresses.iter().any(|address| address.ip().is_loopback()) {
         return Err(DialFailure::ProxyLoop);
     }
@@ -142,7 +159,7 @@ fn ask_socks4(link: &Link<'_>, login: Option<&ProxyLogin>, target: &EgressTarget
         EgressHost::Ipv4(address) => *address,
         EgressHost::Ipv6(_) => return Err(DialFailure::ProxyRefused),
         EgressHost::Name(name) => {
-            let found = resolve(name, target.port, link.left()?)?;
+            let found = resolve(names_of_the_system, name, target.port, link.left()?)?;
             let v4 = |address: &SocketAddr| match address.ip() {
                 IpAddr::V4(address) => Some(address),
                 IpAddr::V6(_) => None,
@@ -273,7 +290,12 @@ fn said(error: io::Error) -> DialFailure {
 impl UserProxyDialer {
     /// With the settings `scutil --proxy` prints as `printed`, whatever is set up on this computer.
     pub(super) fn fixed(printed: &str) -> Self {
-        Self { routes: UserRoutes::fixed(printed.to_owned()) }
+        Self::finding(printed, names_of_the_system)
+    }
+
+    /// The same, where `names` says what addresses a name has.
+    pub(super) fn finding(printed: &str, names: super::Names) -> Self {
+        Self { routes: UserRoutes::fixed(printed.to_owned()), direct: DirectDialer { names } }
     }
 }
 
@@ -486,6 +508,52 @@ mod tests {
         let own = EgressTarget { host: parse_host("127.0.0.1").unwrap(), port: own_port };
         assert!(dialer.dial(&own, DialScope::OwnLoopback, LONG).is_ok());
         assert!(proxy.asked.try_recv().is_err());
+    }
+
+    #[test]
+    fn what_the_user_allowed_reaches_a_proxy_by_name_unless_it_leads_where_nobody_was_asked() {
+        fn names(name: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+            let address = match name {
+                "site.invalid" => Ipv4Addr::new(8, 8, 8, 8),
+                "office.invalid" => Ipv4Addr::new(10, 0, 0, 8),
+                "rebound.invalid" => Ipv4Addr::LOCALHOST,
+                _ => return Err(io::ErrorKind::NotFound.into()),
+            };
+            Ok(vec![(address, port).into()])
+        }
+        let [once, there] = [false, true].map(|in_local_network| DialScope::Approved { in_local_network });
+        let proxy = UserProxyServer::start(ProxyKind::Http, LET_THROUGH);
+        let dialer = UserProxyDialer::finding(&proxy.settings(), names);
+        for (host, scope) in [("site.invalid", once), ("known-to-the-proxy.invalid", once), ("office.invalid", there)] {
+            assert!(carries(&dialer.dial(&target(host), scope, LONG).unwrap()));
+            let asked = proxy.asked.recv_timeout(LONG).unwrap();
+            assert!(asked.starts_with(&format!("CONNECT {host}:443 ")), "{asked}");
+        }
+        for (host, scope, failure) in [
+            ("office.invalid", once, DialFailure::LocalNetwork),
+            ("rebound.invalid", once, DialFailure::NonPublic),
+            ("rebound.invalid", there, DialFailure::NonPublic),
+        ] {
+            assert_eq!(dialer.dial(&target(host), scope, LONG).unwrap_err(), failure, "{host}");
+        }
+        assert!(proxy.asked.try_recv().is_err());
+
+        // SOCKS 4 is told addresses alone.
+        let proxy = UserProxyServer::start(ProxyKind::Socks4, SOCKS4_THROUGH);
+        let script = format!("function FindProxyForURL() {{ return 'SOCKS 127.0.0.1:{}' }}", proxy.port);
+        let served = TestServer::start(vec![Reply::Status(200, script.leak())]);
+        let settings = format!(
+            "<dictionary> {{
+  ProxyAutoConfigEnable : 1
+  ProxyAutoConfigURLString : {}/x.pac
+}}
+",
+            served.base()
+        );
+        let dialer = UserProxyDialer::finding(&settings, names);
+        assert!(carries(&dialer.dial(&target("site.invalid"), once, LONG).unwrap()));
+        assert_eq!(proxy.asked.recv_timeout(LONG).unwrap(), "8.8.8.8:443");
+        assert_eq!(dialer.dial(&target("elsewhere.invalid"), once, LONG).unwrap_err(), DialFailure::Unresolved);
     }
 
     #[test]

@@ -104,9 +104,8 @@ impl PolicySelector {
             }
             Self::EgressHost { host, port } => {
                 let destination = match &facts.action {
-                    ApprovalAction::Outbound { destination, .. } | ApprovalAction::NetworkTunnel { destination } => {
-                        destination
-                    }
+                    ApprovalAction::Outbound { destination, .. }
+                    | ApprovalAction::NetworkTunnel { destination, .. } => destination,
                     _ => return false,
                 };
                 normalize_egress_host(host).is_ok_and(|normal| normal == destination.host())

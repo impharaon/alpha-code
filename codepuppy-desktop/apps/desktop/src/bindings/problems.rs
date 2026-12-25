@@ -4,6 +4,7 @@
 //! finds them. Nothing takes one off the list but that it works again.
 
 use codepuppy_contracts::entities::ProjectId;
+use codepuppy_extensions::standing::PackageTrouble;
 use codepuppy_models::ListFailure;
 use codepuppy_ui::components::{
     Align, Badge, Button, Divider, Ink, Place as PopupPlace, Popover, Pressable, Stack, Text, TextSize,
@@ -13,9 +14,9 @@ use codepuppy_ui::{I18nCatalog, IconName, Message, Node, UiIntent, nodes};
 use feature_customization::ItemRef;
 use feature_settings::ProblemView;
 
-use super::customization::{is_here, name_of};
+use super::customization::name_of;
 use super::sidebar::package_key;
-use crate::application::extensions_host::{PackageTrouble, PackageView};
+use crate::application::extensions_host::PackageView;
 
 /// Key of what the title bar says of them.
 pub const PROBLEMS_KEY: &str = "app/problems";
@@ -79,9 +80,9 @@ pub fn problems(
     let of_package = |view: &PackageView| {
         let key = &view.package.key;
         let item = ItemRef { id: key.id.clone(), scope: key.scope.clone() };
-        Some(Problem::Package { item, name: name_of(&view.package, language), trouble: view.trouble? })
+        Some(Problem::Package { item, name: name_of(&view.package, language), trouble: view.standing.trouble()? })
     };
-    let packages = packages.iter().filter(|view| is_here(&view.package, project)).filter_map(of_package);
+    let packages = packages.iter().filter(|view| view.package.key.counts_with(project)).filter_map(of_package);
     models.map(Problem::Models).into_iter().chain(packages).collect()
 }
 

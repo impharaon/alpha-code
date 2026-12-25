@@ -1,7 +1,8 @@
 //! What does not work where a window is, and what the button beside it does. Nothing is kept of it: it is read
 //! off the extensions and the models whenever it is shown, and is gone as soon as they work again.
 
-use super::extensions_host::PackageTrouble;
+use codepuppy_extensions::standing::PackageTrouble;
+
 use super::*;
 use crate::bindings::problems::{self as problems_binding, Problem};
 

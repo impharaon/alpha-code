@@ -11,9 +11,13 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use codepuppy_contracts::primitives::Sha256Digest;
+use codepuppy_contracts::storage::RawReadOutcome;
+use codepuppy_extensions::key::engine_project_key;
+use codepuppy_extensions::published::{NoList, PublishedList};
 use serde::{Serialize, Serializer};
 use serde_json::{Map, Value};
 
+use crate::io::read_raw;
 use crate::packages_db::TrustDecision;
 
 /// `v` of every snapshot this build writes.
@@ -73,20 +77,13 @@ pub enum RuntimeScope {
     Project { scope_key: String, project_path: String },
 }
 
-/// The key the engine knows the project at `project_path` by, and compares with that of the folder it runs in
-/// (`directoryKey` of `codepuppy-runtime-plugins.ts`, `readProjectTrustEntry` of `project-trust-truth.ts`). The
-/// ledger's own key for a project is another one, and means nothing to it.
-pub fn engine_project_key(project_path: &str) -> String {
-    Sha256Digest::hash_bytes(project_path.as_bytes()).to_hex()
-}
-
 impl RuntimeScope {
-    /// What the engine calls it (`scopeKey` of `packages/plugin/src/codepuppy-runtime-plugins.ts`): nothing where it
-    /// is global, else [`engine_project_key`] of the project's folder.
-    pub fn engine_key(&self) -> String {
+    /// What the engine calls its project (`scopeKey` of `packages/plugin/src/codepuppy-runtime-plugins.ts`); `None`
+    /// where it is global.
+    pub fn engine_key(&self) -> Option<String> {
         match self {
-            Self::Global => String::new(),
-            Self::Project { project_path, .. } => engine_project_key(project_path),
+            Self::Global => None,
+            Self::Project { project_path, .. } => Some(engine_project_key(project_path)),
         }
     }
 }
@@ -96,7 +93,7 @@ impl Serialize for RuntimeScope {
         match self {
             Self::Global => serializer.serialize_str("global"),
             Self::Project { project_path, .. } => {
-                let key = self.engine_key();
+                let key = engine_project_key(project_path);
                 let mut scope = BTreeMap::new();
                 scope.insert("projectPath", project_path);
                 scope.insert("scopeKey", &key);
@@ -251,6 +248,15 @@ impl ExtensionRuntimeSnapshotV1 {
         let mut bytes = serde_json::to_vec(&value)?;
         bytes.push(b'\n');
         Ok(bytes)
+    }
+}
+
+/// The installed packages as the engine is told of them in the file at `path`, or why nobody can tell.
+pub fn read_published(path: &Path) -> Result<PublishedList, NoList> {
+    match read_raw(path) {
+        Ok(RawReadOutcome::Bytes(bytes)) => PublishedList::read(&bytes),
+        Ok(RawReadOutcome::Missing) => Err(NoList::Missing),
+        Err(_) => Err(NoList::Unreadable),
     }
 }
 

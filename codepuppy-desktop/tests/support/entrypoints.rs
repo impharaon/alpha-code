@@ -932,6 +932,8 @@ pub struct EngineState {
     pub compares_nothing: bool,
     /// The answer to the next prompt is lost on its way, after the engine took it.
     pub lose_next_answer: bool,
+    /// The folders it says it has open.
+    pub folders: Vec<CanonicalDirectory>,
     /// Its connectors by name, with the state each is in.
     pub connectors: BTreeMap<String, &'static str>,
     /// Those of them that are a process on this computer: there is no service to sign in with.
@@ -1159,7 +1161,10 @@ impl Engine {
                 kept.sort_by_key(|chat| std::cmp::Reverse(chat["time"]["updated"].as_u64()));
                 Reply::Json(200, json!({ "data": kept, "cursor": {} }))
             }
-            ("GET", ["debug", "location"]) => Reply::Json(200, json!([])),
+            ("GET", ["debug", "location"]) => {
+                let row = |folder: &CanonicalDirectory| json!({ "directory": folder.as_str() });
+                Reply::Json(200, state.folders.iter().map(row).collect())
+            }
             ("GET", ["plugin"]) => data(json!([{ "id": "codepuppy.ext" }])),
             ("GET", ["mcp"]) => {
                 let row = |(name, status): (&String, &&str)| {

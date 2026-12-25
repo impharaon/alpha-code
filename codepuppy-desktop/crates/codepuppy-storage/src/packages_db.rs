@@ -28,6 +28,7 @@ use codepuppy_contracts::primitives::{MutationFailure, Sha256Digest, UtcTimestam
 use codepuppy_contracts::storage::{Confidentiality, StorageFailure};
 use codepuppy_extensions::definition::PackageTexts;
 use codepuppy_extensions::facts::PackageFacts;
+use codepuppy_extensions::key::package_folder;
 use rusqlite::backup::{Backup, Progress};
 use rusqlite::{
     Connection, DatabaseName, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
@@ -760,8 +761,7 @@ impl PackagesDb {
         at: UtcTimestamp,
     ) -> Result<CommittedTx, PackagesDbError> {
         let tx = prepared.tx_id.as_str();
-        let (scope, scope_key) = scope_columns(&package.scope);
-        let own = self.package_secrets.join(snapshot::package_key(scope, scope_key, package.id.as_str())).join(tx);
+        let own = self.package_secrets.join(package_folder(package.project(), package.id.as_str())).join(tx);
         if !config.secrets.is_empty() {
             let dirs = serde_json::to_string(&[path_text(&own)?]).map_err(|_| PackagesDbError::InvalidInput)?;
             self.immediate(|transaction| {
@@ -1124,7 +1124,7 @@ impl PackagesDb {
         &self,
         quarantine: &HostCodeQuarantine,
     ) -> Result<CommittedTx, PackagesDbError> {
-        let host_plugin = LedgerComponentKind::HostPlugin.column();
+        let host_plugin = LedgerComponentKind::HostPlugin.word();
         self.commit_with_projection(
             TxOp::HostCodeQuarantine,
             AfterCommit::SNAPSHOT_ONLY,
@@ -1163,7 +1163,7 @@ impl PackagesDb {
         package: &PackageKey,
         at: UtcTimestamp,
     ) -> Result<CommittedTx, PackagesDbError> {
-        let host_plugin = LedgerComponentKind::HostPlugin.column();
+        let host_plugin = LedgerComponentKind::HostPlugin.word();
         self.commit_with_projection(TxOp::HostCodeRetry, AfterCommit::SNAPSHOT_ONLY, at, |transaction| {
             let pkg = require_package(transaction, package)?;
             transaction.execute(
@@ -1191,7 +1191,7 @@ impl PackagesDb {
         )?;
         type Row = (String, String, String, String, String, i64);
         let rows: Vec<Row> = statement
-            .query_map(params![LedgerComponentKind::HostPlugin.column()], |row| {
+            .query_map(params![LedgerComponentKind::HostPlugin.word()], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?))
             })?
             .collect::<Result<_, _>>()?;
@@ -1653,7 +1653,7 @@ fn write_components(
                 pkg,
                 scope.kind(),
                 scope.key(),
-                component.kind.column(),
+                component.kind.word(),
                 component.name,
                 component.entry_id,
                 digest_text(&component.component_digest),
@@ -1739,7 +1739,7 @@ fn read_packages(connection: &Connection) -> Result<Vec<LedgerPackage>, Packages
                     .into_iter()
                     .map(|(kind, name, entry_id, enabled)| {
                         Ok(LedgerComponent {
-                            kind: LedgerComponentKind::from_column(&kind).ok_or(PackagesDbError::Integrity)?,
+                            kind: LedgerComponentKind::of_word(&kind).ok_or(PackagesDbError::Integrity)?,
                             name,
                             entry_id,
                             enabled: enabled == 1,

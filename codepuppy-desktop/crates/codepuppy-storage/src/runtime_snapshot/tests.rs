@@ -341,7 +341,7 @@ console.log(JSON.stringify({
     assert_eq!((&read["trusted"], &read["skills"]), (&json!(true), &json!(true)), "{read}");
     assert_eq!((&read["here"]["kind"], &read["elsewhere"]["kind"]), (&json!("admitted"), &json!("refused")), "{read}");
     // It names the package by that key again when it asks to run it.
-    assert_eq!(read["here"]["scopeKey"], snapshot.packages[0].scope.engine_key());
+    assert_eq!(read["here"]["scopeKey"], snapshot.packages[0].scope.engine_key().unwrap());
 }
 
 #[test]

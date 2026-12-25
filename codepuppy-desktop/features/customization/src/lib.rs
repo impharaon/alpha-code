@@ -110,12 +110,19 @@ impl CustomizationChannel {
 /// The one effective state the extensions domain projected for an entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RuntimeStatus {
+    /// On, and nothing is known against it.
     Enabled,
+    /// The engine that runs works with it.
+    Ready,
+    /// A connector of it does not work.
+    Failed,
     Disabled,
     /// Committed, waiting for the engine to load it.
     PendingReload,
     /// Committed, and the engine could not load it.
     NotLoaded,
+    /// It waits for what the user types, not for a sign-in.
+    NeedsKey,
     NeedsAuth,
     /// The package asks to run something the user has not agreed to yet (ADR-040#host-code).
     NeedsConsent,
@@ -126,14 +133,16 @@ pub enum RuntimeStatus {
 
 impl RuntimeStatus {
     /// The word beside the name of a package, as the released client has it (`extension-status-word.ts`),
-    /// with how it goes. One that `needs_key` waits for what the user types, not for a sign-in.
-    pub const fn word(self, needs_key: bool) -> (Message, Status) {
+    /// with how it goes.
+    pub const fn word(self) -> (Message, Status) {
         match self {
             Self::Enabled => (Message::CustomizationStatusEnabled, Status::Success),
+            Self::Ready => (Message::CustomizationWordReady, Status::Success),
+            Self::Failed => (Message::CustomizationConnectorFailed, Status::Error),
             Self::Disabled => (Message::CustomizationWordOff, Status::Idle),
             Self::PendingReload => (Message::CustomizationWordApplies, Status::Running),
             Self::NotLoaded => (Message::CustomizationWordNotLoaded, Status::Warning),
-            Self::NeedsAuth if needs_key => (Message::CustomizationWordKey, Status::Warning),
+            Self::NeedsKey => (Message::CustomizationWordKey, Status::Warning),
             Self::NeedsAuth => (Message::CustomizationWordSignIn, Status::Warning),
             Self::NeedsConsent | Self::NeedsProjectTrust => (Message::CustomizationWordConfirm, Status::Warning),
             Self::Quarantined => (Message::CustomizationWordCrashed, Status::Error),
@@ -197,8 +206,6 @@ impl PartKind {
     }
 }
 
-const CONNECTOR_FAILED: (Message, Status) = (Message::CustomizationConnectorFailed, Status::Error);
-
 /// One part of a package.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PartView {
@@ -226,25 +233,18 @@ pub struct PartView {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConnectorView {
     pub transport: ConnectorTransport,
-    pub standing: Standing,
+    pub status: RuntimeStatus,
+    /// What gets it going.
+    pub needs: Option<ConnectorNeed>,
+    /// What it failed at, where that is known.
+    pub failed_at: Option<Message>,
 }
 
-/// How a connector is by itself, apart from its package.
+/// What the user has to do before a connector can start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Standing {
-    /// Nothing is known against it.
-    Fine,
-    NeedsKey,
-    NeedsSignIn,
-    /// Its last test failed, at this where that is known.
-    Failed(Option<Message>),
-}
-
-impl PartView {
-    /// Whether it is on and its last test failed.
-    fn is_broken(&self) -> bool {
-        self.is_on && self.connector.is_some_and(|connector| matches!(connector.standing, Standing::Failed(_)))
-    }
+pub enum ConnectorNeed {
+    Key,
+    SignIn,
 }
 
 /// How a connector is reached.
@@ -305,8 +305,6 @@ pub struct InstalledPackage {
     pub item: ItemRef,
     pub about: AboutPackage,
     pub status: RuntimeStatus,
-    /// What it waits for is a key and not a sign-in.
-    pub needs_key: bool,
     /// Whether it lets the user set something.
     pub has_options: bool,
     /// The newer version the catalog has.
@@ -326,27 +324,6 @@ pub struct InstalledPackage {
 impl InstalledPackage {
     const fn is_of_project(&self) -> bool {
         matches!(self.item.scope, InstallScope::Project { .. })
-    }
-
-    /// The word beside its name on its own page, with how it goes: there one that works is ready.
-    fn word(&self) -> (Message, Status) {
-        match self.status {
-            RuntimeStatus::Enabled if self.about.parts.iter().any(PartView::is_broken) => CONNECTOR_FAILED,
-            RuntimeStatus::Enabled => (Message::CustomizationWordReady, Status::Success),
-            status => status.word(self.needs_key),
-        }
-    }
-
-    /// The word beside its connector `part`, which is on: how that one is, unless something is up with all of them.
-    fn word_of(&self, part: &PartView) -> (Message, Status) {
-        let is_by_itself = matches!(self.status, RuntimeStatus::Enabled | RuntimeStatus::NeedsAuth);
-        match part.connector.filter(|_| is_by_itself).map(|connector| connector.standing) {
-            Some(Standing::Fine) => (Message::CustomizationWordReady, Status::Success),
-            Some(Standing::NeedsKey) => RuntimeStatus::NeedsAuth.word(true),
-            Some(Standing::NeedsSignIn) => RuntimeStatus::NeedsAuth.word(false),
-            Some(Standing::Failed(_)) => CONNECTOR_FAILED,
-            None => self.word(),
-        }
     }
 
     fn has_connector(&self) -> bool {

@@ -6,6 +6,8 @@
 //! * [`package_validator`]: what this host requires of a package beside it (T08).
 //! * [`admission`]: the ledger row an install may commit, derived from its validated definition.
 //! * [`catalog_trust`]: TUF-lite signed catalog verification with anti-rollback.
+//! * [`key`]: what an installed package is known by, for the ledger, the engine and whoever reads either.
+//! * [`published`]: the list of the installed packages as the engine is given it.
 //! * [`definition`], [`catalog`], [`archive`]: what an installer reads of a package, of the
 //!   published catalog and of a package's ZIP payload.
 //! * [`builtin`]: what the user changed about the abilities the engine brings itself.
@@ -13,7 +15,7 @@
 //! * [`facts`]: what a page tells of a package and its parts.
 //! * [`connection`]: a connector's authorization record, apart from whether an instance runs.
 //! * [`connector_failure`]: what the engine says a connector failed at.
-//! * [`connector_verdict`]: what a connector that was tested says of itself and of its package.
+//! * [`connector_verdict`]: what a connector that was tested says of itself.
 //! * [`conversion`]: an external file made a package, and what must hold of any converted one (T08).
 //! * [`foreign`]: reading and translating existing Claude Code and Codex setups (MCP servers,
 //!   agents, commands) with immediate secret separation (U-37).
@@ -27,7 +29,9 @@
 //! * [`host_code`]: the source a host-code consent is bound to and the runtime tree it loads from.
 //! * [`skill_consent`]: the user's consent to the exact content of a connector's skill.
 //! * [`supervisor`]: host-code crash quarantine and the sleep/wake grace window.
-//! * [`governance`]: the one projection of each package's runtime state (AC-14).
+//! * [`governance`]: what becomes of an install that is asked for.
+//! * [`standing`]: whether an installed package is on, allowed and works (AC-14).
+//! * [`change`]: what a change of the installed packages asks of the engines that run.
 //!
 //! [`apply_command`] is the only way a [`Command`] changes the installed packages: it checks the
 //! command against the [`Snapshot`], commits through [`Ports`] and shows what was committed.
@@ -38,6 +42,7 @@ pub mod archive;
 pub mod builtin;
 pub mod catalog;
 pub mod catalog_trust;
+pub mod change;
 pub mod connection;
 pub mod connector_failure;
 pub mod connector_verdict;
@@ -51,15 +56,18 @@ pub mod foreign;
 pub mod governance;
 pub mod host_code;
 pub mod kept_catalog;
+pub mod key;
 pub mod local_app;
 pub mod package_validator;
 pub mod process;
 pub mod project_extensions;
 pub mod project_plugin;
+pub mod published;
 pub mod reach;
 pub mod settings;
 mod sha256;
 pub mod skill_consent;
+pub mod standing;
 pub mod supervisor;
 
 use codepuppy_contracts::entities::{ContentDigest, HostCodeAttemptId, InstallScope, PackageId};

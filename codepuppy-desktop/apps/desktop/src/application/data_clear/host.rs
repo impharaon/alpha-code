@@ -155,7 +155,7 @@ impl HostCore {
                     }
                     drop(running);
                 }
-                ClearEffect::ShowExtensions(look) => self.extensions_cleared(look),
+                ClearEffect::ShowExtensions(look) => self.extensions_cleared(*look),
                 ClearEffect::Show { domains, running } => {
                     self.show_what_is_left(domains);
                     drop(running);

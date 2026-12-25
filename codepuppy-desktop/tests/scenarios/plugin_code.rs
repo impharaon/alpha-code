@@ -26,7 +26,7 @@ use codepuppy_contracts::entities::{InstallScope, PackageId};
 use codepuppy_contracts::layout::LayoutKey;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_engine::sidecar_wire::{HostCodeBeginReply, HostCodeError};
-use codepuppy_extensions::governance::PackageRuntimeState;
+use codepuppy_extensions::standing::PackageRuntimeState;
 use codepuppy_ui::host::{Env, Runtime};
 use codepuppy_ui::{I18nCatalog, Locale, Message};
 use entrypoints::*;

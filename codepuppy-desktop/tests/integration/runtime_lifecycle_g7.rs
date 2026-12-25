@@ -61,7 +61,7 @@ use codepuppy_desktop::{
     CompositionProfile, DesktopHost, HostError, LaunchMode, LaunchOptions, Surface, WindowShell, claim_data_root,
 };
 use codepuppy_engine::EngineLiveNotification;
-use codepuppy_extensions::governance::PackageRuntimeState;
+use codepuppy_extensions::standing::PackageRuntimeState;
 use codepuppy_models::custom_providers::CustomProviderEdit;
 use codepuppy_permissions::ApprovalReplyPort;
 use codepuppy_platform::{HandedLaunch, HostTarget, InstanceClaim, claim_instance, host_target};

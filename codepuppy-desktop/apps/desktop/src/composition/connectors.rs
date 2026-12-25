@@ -24,7 +24,6 @@ use std::time::{Duration, Instant};
 use codepuppy_contracts::entities::{AccountEpoch, CanonicalDirectory, EngineGeneration};
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason};
-use codepuppy_contracts::storage::RawReadOutcome;
 use codepuppy_engine::configuration::HandOver;
 use codepuppy_engine::sidecar_wire::{CredentialRefEntry, CredentialUse};
 use codepuppy_engine::{
@@ -36,12 +35,12 @@ use codepuppy_extensions::connection::{
 };
 use codepuppy_extensions::connector_failure::ConnectorFailure;
 use codepuppy_extensions::definition::ConnectorEndpoint;
+use codepuppy_extensions::key::counts_in;
 use codepuppy_extensions::local_app::NeededApp;
 use codepuppy_extensions::process::{AppPlaces, LocalProcess, ProcessPackage, Surroundings, local_process};
 use codepuppy_extensions::reach::{ConnectorReach, ConnectorService};
+use codepuppy_extensions::standing::Works;
 use codepuppy_platform::{BrowserOpener, HttpUrl};
-use codepuppy_storage::ExtensionRuntimeSnapshotStore;
-use serde_json::Value;
 
 use super::engine::{ConnectorCredentials, ConnectorCredentialsUnavailable, EngineDemand, LazyEngine};
 use super::launches::ConnectorPrograms;
@@ -49,7 +48,7 @@ use crate::application::SidecarAnswers;
 use crate::application::approval_desk::EgressDesk;
 use crate::application::extensions_host::{
     CONNECTOR_NEEDS_SIGN_IN, CONNECTOR_OUT_OF_REACH, ConnectorInstance, ConnectorLaunch, ConnectorLauncher,
-    ConnectorSignIns, ConnectorTurn, applies,
+    ConnectorSignIns, ConnectorTurn,
 };
 use crate::runtime::{StartContext, StartFailure, StopReport};
 
@@ -90,8 +89,6 @@ const NOWHERE: &str = "http://127.0.0.1:1/codepuppy-mcp-disabled";
 pub struct EngineConnectors {
     engine: Arc<LazyEngine>,
     browser: Arc<dyn BrowserOpener>,
-    /// The packages as the engine is given them: it knows a connector by the name in there.
-    packages: ExtensionRuntimeSnapshotStore,
     /// The turn of the sign-in the user asked for last.
     turn: AtomicU64,
     /// The connectors this process switched on, each once for every instance that uses it.
@@ -156,16 +153,12 @@ fn name_of(launch: &ConnectorLaunch) -> Option<&str> {
     launch.entry()?.host_name.as_deref()
 }
 
-/// Whether the connector of `launch` is the one of `on` that counts in `folder`: of several under one name
-/// that is the one of the innermost project.
+/// Whether the connector of `launch` is the one of `on` that counts in `folder`: of two under one name that is the
+/// one the folder has for itself.
 fn counts(launch: &ConnectorLaunch, folder: &CanonicalDirectory, on: &[ConnectorLaunch]) -> bool {
-    let depth = |project: Option<CanonicalDirectory>| project.map_or(0, |project| project.as_str().len());
     let own = launch.project();
-    let is_inner = |other: &ConnectorLaunch| {
-        let project = other.project();
-        applies(project.as_ref(), folder) && depth(project) > depth(own.clone())
-    };
-    applies(own.as_ref(), folder) && !on.iter().any(|other| name_of(other) == name_of(launch) && is_inner(other))
+    let is_nearer = |other: &ConnectorLaunch| own.is_none() && other.project().as_ref() == Some(folder);
+    counts_in(own.as_ref(), folder) && !on.iter().any(|other| name_of(other) == name_of(launch) && is_nearer(other))
 }
 
 /// What the package of the connector the engine calls `name` in `folder` says of it. `None` when none that is on
@@ -233,7 +226,7 @@ fn plain_address(launch: &ConnectorLaunch) -> Option<&str> {
         return None;
     };
     let entry = &launch.entry()?.entry;
-    let sends = entry.get("headers").and_then(Value::as_object).is_some_and(|headers| !headers.is_empty());
+    let sends = entry.get("headers").and_then(serde_json::Value::as_object).is_some_and(|headers| !headers.is_empty());
     (!sends && entry.pointer("/oauth/oauth").is_none()).then_some(url)
 }
 
@@ -252,32 +245,11 @@ struct Listing {
     project: Option<CanonicalDirectory>,
 }
 
-/// How the engine knows the connector `entry` of `package` in the published `snapshot`.
-fn listing(snapshot: &[u8], package: &str, entry: &str) -> Option<Listing> {
-    let snapshot: Value = serde_json::from_slice(snapshot).ok()?;
-    let packages = snapshot.get("packages")?.as_array()?;
-    packages.iter().filter(|held| held.get("packageId").and_then(Value::as_str) == Some(package)).find_map(|held| {
-        let entries = held.get("entries")?.as_array()?;
-        let found = entries.iter().find(|held| held.pointer("/entry/id").and_then(Value::as_str) == Some(entry))?;
-        let project = held.pointer("/scope/projectPath").and_then(Value::as_str);
-        Some(Listing {
-            name: found.get("hostName")?.as_str()?.to_owned(),
-            project: project.and_then(|path| CanonicalDirectory::new(path).ok()),
-        })
-    })
-}
-
 impl EngineConnectors {
-    pub fn new(
-        engine: Arc<LazyEngine>,
-        browser: Arc<dyn BrowserOpener>,
-        packages: ExtensionRuntimeSnapshotStore,
-        egress: Option<Arc<EgressDesk>>,
-    ) -> Self {
+    pub fn new(engine: Arc<LazyEngine>, browser: Arc<dyn BrowserOpener>, egress: Option<Arc<EgressDesk>>) -> Self {
         Self {
             engine,
             browser,
-            packages,
             turn: AtomicU64::new(0),
             switched_on: Mutex::default(),
             held: Mutex::default(),
@@ -549,6 +521,42 @@ impl EngineConnectors {
         refused
     }
 
+    /// What `engine` says of each of `on` as it is set now, by the folders it was told of it in.
+    fn listed(&self, engine: &EngineConnectionHandle, on: &[ConnectorLaunch]) -> Vec<Works> {
+        let mut said = vec![Vec::new(); on.len()];
+        for folder in self.folders(engine).unwrap_or_default() {
+            let is_told = |launch: &ConnectorLaunch| {
+                let held = name_of(launch).and_then(|name| self.held_at(&Place::new(engine, name, &folder)));
+                let setup = launch.turned_on().map(|turn| turn.setup);
+                held.is_some_and(|held| !held.is_off && held.project == launch.project() && held.setup == setup)
+            };
+            let here = on.iter().zip(&mut said).filter(|(launch, _)| counts(launch, &folder, on) && is_told(launch));
+            let mut here = here.peekable();
+            // One request for all of them, and none where there is nothing to hear of.
+            let Some(Ok(listed)) = here.peek().map(|_| engine.connectors(&folder)) else { continue };
+            for (launch, said) in here {
+                let found = name_of(launch).and_then(|name| listed.get(name));
+                said.extend(found.map(|found| self.works(engine.generation(), launch, found)));
+            }
+        }
+        said.into_iter().map(Works::of_folders).collect()
+    }
+
+    /// How the connector of `launch` is that the engine of `generation` lists as `found`. A program that waits for its
+    /// first use it lists as connected: what it offers is there, and it starts with that use
+    /// (`packages/core/src/mcp/codepuppy-first-use.ts`).
+    fn works(&self, generation: EngineGeneration, launch: &ConnectorLaunch, found: &EngineConnector) -> Works {
+        match found.state {
+            // It answers without the application it works in, too, which the user may open any time.
+            ConnectorState::Connected if self.missed_app(generation, launch).is_some() => Works::Unseen,
+            ConnectorState::Connected => Works::Yes,
+            ConnectorState::Pending => Works::Loading,
+            ConnectorState::NeedsAuth => Works::NeedsSignIn,
+            ConnectorState::Failed => Works::Failed(found.why().and_then(ConnectorFailure::in_words)),
+            ConnectorState::Disabled => Works::Unseen,
+        }
+    }
+
     /// Runs `call` on the engine that runs now, if any does.
     fn on_running<T>(&self, call: impl FnOnce(&EngineConnectionHandle) -> T) -> Option<T> {
         let generation = self.engine.running_generation()?;
@@ -644,7 +652,7 @@ impl EngineConnectors {
             let runs = held.is_some_and(|held| held.project == launch.project() && !held.is_off);
             // One that went off may have stood in the way of another package's of the same name.
             turned.iter().any(|turn| {
-                let is_there = turn.name == name && applies(turn.project.as_ref(), folder);
+                let is_there = turn.name == name && counts_in(turn.project.as_ref(), folder);
                 is_there && (!runs || turn.is_on && is_of(turn, launch))
             })
         });
@@ -674,26 +682,27 @@ impl EngineConnectors {
     fn to_sign_in(
         &self,
         engine: &EngineConnectionHandle,
-        listing: &Listing,
-        url: &str,
+        request: &AuthorizationRequest,
     ) -> Result<(EngineConnector, Option<Place>), EngineReadError> {
-        let find = || engine.connector(&listing.name, listing.project.as_ref());
-        let held = Held { project: listing.project.clone(), setup: None, address: Some(url.to_owned()), is_off: false };
+        let AuthorizationRequest { name, project, login, .. } = request;
+        let url = login.server_url.as_str();
+        let find = || engine.connector(name, project.as_ref());
+        let held = Held { project: project.clone(), setup: None, address: Some(url.to_owned()), is_off: false };
         for folder in self.folders(engine).unwrap_or_default() {
-            let place = Place::new(engine, &listing.name, &folder);
-            if self.held_at(&place).is_some_and(|before| before.is_off && before.project == listing.project) {
-                engine.add_remote_connector(&listing.name, url, Some(&folder))?;
+            let place = Place::new(engine, name, &folder);
+            if self.held_at(&place).is_some_and(|before| before.is_off && before.project == *project) {
+                engine.add_remote_connector(name, url, Some(&folder))?;
                 self.hold(place.clone(), held);
-                let found = engine.connector(&listing.name, Some(&folder))?;
+                let found = engine.connector(name, Some(&folder))?;
                 return Ok((found.ok_or(EngineReadError::Refused)?, Some(place)));
             }
         }
         if let Some(found) = find()?.filter(EngineConnector::signs_in) {
             return Ok((found, None));
         }
-        engine.add_remote_connector(&listing.name, url, listing.project.as_ref())?;
-        if let Some(folder) = listing.project.as_ref().or(engine.default_directory()) {
-            self.hold(Place::new(engine, &listing.name, folder), held);
+        engine.add_remote_connector(name, url, project.as_ref())?;
+        if let Some(folder) = project.as_ref().or(engine.default_directory()) {
+            self.hold(Place::new(engine, name, folder), held);
         }
         Ok((find()?.ok_or(EngineReadError::Refused)?, None))
     }
@@ -753,13 +762,8 @@ impl ConnectorSignIns for EngineConnectors {
         if !self.is_turn(turn) {
             return Err(AuthorizationFailure::Cancelled);
         }
-        let Ok(RawReadOutcome::Bytes(snapshot)) = self.packages.read() else {
-            return Err(AuthorizationFailure::Unreachable);
-        };
-        let listing = listing(&snapshot, request.package.as_str(), &request.entry_id);
-        let listing = listing.ok_or(AuthorizationFailure::Unreachable)?;
         self.on_engine(|engine| {
-            let found = self.to_sign_in(engine, &listing, &request.login.server_url).map_err(unanswered)?;
+            let found = self.to_sign_in(engine, request).map_err(unanswered)?;
             let (connector, was_off_at) = found;
             let sign_in = engine.start_sign_in(&connector).map_err(|refused| match refused {
                 SignInRefusal::Read(error) => unanswered(error),
@@ -854,6 +858,16 @@ impl ConnectorLauncher for EngineConnectorLauncher {
                 Err(StartFailure::clean(first.map_or("connector-not-connected", ConnectorFailure::code)))
             }
         }
+    }
+
+    fn present(&self) -> Option<EngineGeneration> {
+        self.0.engine.running_generation()
+    }
+
+    fn listed(&self, on: &[ConnectorLaunch]) -> Option<(EngineGeneration, Vec<Works>)> {
+        let generation = self.present()?;
+        let works = self.0.engine.glance(generation, |engine| self.0.listed(engine, on))?;
+        Some((generation, works))
     }
 
     /// An engine that starts later is told in every folder it opens ([`Self::opened`]).

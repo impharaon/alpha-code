@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use codepuppy_contracts::primitives::Redacted;
+use codepuppy_contracts::primitives::{LeaseId, Redacted};
 use codepuppy_engine::sidecar_wire::{
     AppEndpoints, ConnectorLaunchReply, ConnectorLaunchRequest, ConnectorWayOut, EgressEvidence, LaunchHolding,
     LaunchIdentity, LaunchSnapshot, LauncherEnvironment, PinnedFileDelivery, PinnedFileProgress, PinnedFileRequest,
@@ -62,9 +62,12 @@ pub(super) struct AskingLaunch<'a> {
 
 /// The way out of one start.
 struct Leaving {
+    lease: LeaseId,
     credential: Redacted<String>,
     /// Its connections are reported while it stands.
     is_reported: Arc<AtomicBool>,
+    /// It is that of a container.
+    is_contained: bool,
 }
 
 /// The starts of the connectors of one engine, from before the engine runs until it is gone.
@@ -155,8 +158,9 @@ impl Launches {
     pub fn ended(&self, holding: LaunchHolding, identity: &LaunchIdentity) {
         match holding {
             LaunchHolding::Egress => {
-                if let Some(leaving) = lock(&self.leaving).remove(identity) {
-                    leaving.is_reported.store(false, Ordering::SeqCst);
+                let left = lock(&self.leaving).remove(identity);
+                if let Some(leaving) = left {
+                    self.leaves_no_more(&leaving);
                 }
             }
             LaunchHolding::ComputerHost => {
@@ -172,11 +176,23 @@ impl Launches {
         }
     }
 
+    /// The connections of a start are nobody's any more. One in a container gives its way out back when
+    /// it ends, so nothing leaves by it from here on, and what it holds open is closed.
+    fn leaves_no_more(&self, leaving: &Leaving) {
+        leaving.is_reported.store(false, Ordering::SeqCst);
+        if let Some(Proxied { proxy, .. }) = self.proxied.as_ref().filter(|_| leaving.is_contained) {
+            proxy.revoke_lease(leaving.lease);
+        }
+    }
+
     /// The engine waits for the container of `identity` from here on, and may give it back.
     pub fn awaits_container(&self, identity: &LaunchIdentity) {
         let mut contained = lock(&self.contained);
         contained.retain(|known| self.reach.containers.holds(|of| of == known));
         contained.insert(identity.clone());
+        if let Some(leaving) = lock(&self.leaving).get_mut(identity) {
+            leaving.is_contained = true;
+        }
         self.reach.containers.awaits(identity);
     }
 
@@ -185,6 +201,11 @@ impl Launches {
         let contained = lock(&self.contained);
         let is_it = |of: &LaunchIdentity| of.directory == folder && of.server == name && contained.contains(of);
         self.reach.containers.holds(is_it)
+    }
+
+    /// Takes away what a run of this app that crashed left in Docker, if a Docker answers.
+    pub fn clean_up(&self, may_write: &dyn Fn(&Path) -> bool) {
+        self.reach.containers.clean_up(may_write);
     }
 
     /// How it is with the application a connector works in.
@@ -209,8 +230,8 @@ impl Launches {
         for flag in lock(&self.wanted).drain().map(|(_, flag)| flag) {
             flag.store(false, Ordering::SeqCst);
         }
-        for leaving in lock(&self.leaving).drain().map(|(_, leaving)| leaving) {
-            leaving.is_reported.store(false, Ordering::SeqCst);
+        for (_, leaving) in lock(&self.leaving).drain() {
+            self.leaves_no_more(&leaving);
         }
         // Also those that were given back and are not gone yet.
         let contained = std::mem::take(&mut *lock(&self.contained));
@@ -253,10 +274,11 @@ impl Launches {
                     unix_sockets: sockets.into_iter().collect(),
                 })
             }
-            ConnectorLaunchRequest::ContainerStart { identity, start } => {
+            ConnectorLaunchRequest::ContainerStart { identity, start, asked } => {
                 let leaving = lock(&self.leaving).get(identity).map(|leaving| leaving.credential.clone());
                 let leaves_by = self.proxied.as_ref().map(|proxied| proxied.port).zip(leaving);
-                let around = ContainerSurroundings { may_write: by.may_write, leaves_by, opens: by.opens };
+                let around =
+                    ContainerSurroundings { is_asked_for: *asked, may_write: by.may_write, leaves_by, opens: by.opens };
                 match self.reach.containers.start(identity, start, &around) {
                     Ok((started, channel_id)) => ConnectorLaunchReply::Container { started, channel_id },
                     Err(why) => ConnectorLaunchReply::Failed(serde_json::to_string(&why).unwrap_or_default()),
@@ -299,7 +321,10 @@ impl Launches {
         match minted {
             Ok(minted) => {
                 let way_out = ConnectorWayOut::through(*port, &minted.token);
-                lock(&self.leaving).insert(identity.clone(), Leaving { credential: minted.token, is_reported });
+                lock(&self.leaving).insert(
+                    identity.clone(),
+                    Leaving { lease: minted.lease, credential: minted.token, is_reported, is_contained: false },
+                );
                 ConnectorLaunchReply::WayOut(way_out)
             }
             Err(error) => ConnectorLaunchReply::Failed(error.to_string()),

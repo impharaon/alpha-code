@@ -22,7 +22,7 @@ use codepuppy_engine::sidecar_wire::{
 };
 use codepuppy_extensions::container::{
     ContainerOwner, ContainerRun, ContainerWords, DOCKER_APP, DOCKER_NAME, DockerCall, DockerState, Made, PinnedImage,
-    RELAY_HOST, RELAY_PORT, exit_code, left_behind, made, made_id, refused, relay_image, remove,
+    RELAY_HOST, RELAY_PORT, exit_code, left_behind, made, made_id, may_open, refused, relay_image, remove,
 };
 use codepuppy_platform::applications::Applications;
 use codepuppy_platform::crypto::{OsSecretSource, mint_token};
@@ -102,6 +102,8 @@ impl LinePipe for EngineStreamChannel {
 
 /// What a start of a container needs of the engine that asks for it.
 pub(super) struct ContainerSurroundings<'a> {
+    /// Whether somebody waits for it.
+    pub is_asked_for: bool,
     /// Whether what runs in its fence may put something at a place.
     pub may_write: &'a dyn Fn(&Path) -> bool,
     /// The port of the proxy it leaves by and the credential of this start. `None` when it does not leave.
@@ -167,6 +169,8 @@ pub(super) struct Containers {
     owner: ContainerOwner,
     /// Until when Docker may take that somebody is waiting for to open.
     opening: Mutex<Option<Instant>>,
+    /// Docker was open at some time in the life of this process.
+    has_answered: AtomicBool,
     /// What is left of earlier processes was looked for, or is being looked for.
     is_swept: AtomicBool,
     /// What a Docker that was gone could not take away any more.
@@ -187,6 +191,7 @@ impl Containers {
             plan,
             owner: ContainerOwner { process, born: born.unwrap_or_default() },
             opening: Mutex::default(),
+            has_answered: AtomicBool::new(false),
             // Where no process can be told from a later one of its number, one that runs would lose its own.
             is_swept: AtomicBool::new(born.is_none()),
             left: Mutex::default(),
@@ -259,7 +264,7 @@ impl Containers {
         let attempt = mint_token(&OsSecretSource).map_err(|error| NotMade::unknown(error.to_string()))?;
         let attempt: String = attempt.expose_secret().chars().take(32).collect();
         let run = ContainerRun { attempt, owner: self.owner };
-        let docker = self.ready(held, around.may_write)?;
+        let docker = self.ready(held, around)?;
         let ended = Making { docker: &docker, held, run: &run }.connector(&image, asked, around).and_then(|running| {
             let pipe = (around.opens)().ok_or_else(|| NotMade::unknown("the engine takes no container"))?;
             Ok((running, pipe))
@@ -282,9 +287,10 @@ impl Containers {
         Ok((started, channel))
     }
 
-    /// Docker, once it answers. One that is installed and not open is opened behind what the user looks at.
-    fn ready(self: &Arc<Self>, held: &Held, may_write: &dyn Fn(&Path) -> bool) -> Result<DockerEngine, NotMade> {
-        let (state, docker) = self.look(may_write)?;
+    /// Docker, once it answers. One that is installed and not open is opened behind what the user looks at, unless
+    /// they closed it and nobody asks for this start.
+    fn ready(self: &Arc<Self>, held: &Held, around: &ContainerSurroundings<'_>) -> Result<DockerEngine, NotMade> {
+        let (state, docker) = self.look(around.may_write)?;
         if let Some(docker) = docker {
             return Ok(docker);
         }
@@ -296,7 +302,9 @@ impl Containers {
             match *opening {
                 // Somebody is waiting for the same.
                 Some(until) if until > Instant::now() => until,
-                _ if (self.plan.opens)() => *opening.insert(Instant::now() + OPENS_WITHIN),
+                _ if may_open(around.is_asked_for, self.has_answered.load(Ordering::SeqCst)) && (self.plan.opens)() => {
+                    *opening.insert(Instant::now() + OPENS_WITHIN)
+                }
                 _ => return Err(NotMade::docker(DockerFault::NotRunning)),
             }
         };
@@ -308,14 +316,21 @@ impl Containers {
                 }
                 thread::sleep(HEARS_WITHIN);
             }
-            if let (_, Some(docker)) = self.look(may_write)? {
-                // Closed again, it is opened again.
+            if let (_, Some(docker)) = self.look(around.may_write)? {
+                // Closed again, it is opened anew.
                 *lock(&self.opening) = None;
                 return Ok(docker);
             }
             if Instant::now() >= until {
                 return Err(NotMade::docker(DockerFault::NotRunning));
             }
+        }
+    }
+
+    /// Has what earlier processes left behind taken away, if a Docker answers. None is opened for that.
+    pub fn clean_up(self: &Arc<Self>, may_write: &dyn Fn(&Path) -> bool) {
+        if !self.is_swept.load(Ordering::SeqCst) {
+            self.look(may_write).ok();
         }
     }
 
@@ -338,6 +353,7 @@ impl Containers {
         };
         let docker = own.iter().map(|(_, socket)| DockerEngine::at(socket.clone())).find(answers);
         if let Some(docker) = &docker {
+            self.has_answered.store(true, Ordering::SeqCst);
             self.sweep(docker);
         } else if let ([], Some((place, _))) = (&*own, reached.first()) {
             // Whoever answers there may be anybody, and would be handed the secrets of the connector.

@@ -33,11 +33,12 @@ mod wave2;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use candidate::*;
-use codepuppy_contracts::entities::{CanonicalDirectory, EnginePurpose};
+use codepuppy_contracts::entities::{CanonicalDirectory, EnginePurpose, PackageId};
 use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_desktop::composition::managed_engine::ManagedEngineActivator;
@@ -47,9 +48,10 @@ use codepuppy_platform::addon_runners::{AddonLaunch, AddonRunners};
 use codepuppy_platform::crypto::encode_base64;
 use codepuppy_session::timeline::ExecutionStatus;
 use codepuppy_settings::runtimes::RuntimeState;
+use codepuppy_ui::Message;
 use codepuppy_ui::host::{Env, Runtime};
 use codepuppy_ui::system::ScreenAccess;
-use docker::{PlayedDocker, calendar};
+use docker::{Container, PlayedDocker, calendar};
 use entrypoints::*;
 use feature_conversation::COMPOSER;
 use local_app::LocalApps;
@@ -454,14 +456,13 @@ def main():
 
 impl Run<'_> {
     /// Presses the test of the connector the package `id` brings, and gives back what the page says then.
-    fn tests(&mut self, id: &str) -> &'static str {
+    fn tests(&mut self, id: &str) -> String {
         go(&mut self.rt, Surface::Customization);
-        press(&mut self.rt, "customization/tab-connectors");
-        choose(&mut self.rt, "customization/installed-item", id);
-        press_only(&mut self.rt, "customization/detail-test");
+        open_installed(&mut self.rt, &PackageId::new(id).unwrap());
+        choose_only(&mut self.rt, DETAIL_MENU, Message::CustomizationTestConnection);
         let host = self.host.clone();
         self.wait("the end of the test", |_| host.pending_background_jobs() == 0);
-        let said = says(&self.rt, "customization/notice").unwrap();
+        let said = page_says(&self.rt).unwrap();
         go(&mut self.rt, Surface::Conversation);
         said
     }
@@ -469,10 +470,26 @@ impl Run<'_> {
     /// Switches the package `id` on or off.
     fn switches(&mut self, id: &str) {
         go(&mut self.rt, Surface::Customization);
-        press(&mut self.rt, "customization/tab-connectors");
-        choose(&mut self.rt, "customization/installed-item", id);
-        press(&mut self.rt, "customization/detail-enabled");
+        open_installed(&mut self.rt, &PackageId::new(id).unwrap());
+        choose_in(&mut self.rt, DETAIL_MENU, Message::CustomizationTurnOn);
         go(&mut self.rt, Surface::Conversation);
+    }
+
+    /// Waits until the engine says `why` the connector `name` does not run. It starts one that ended anew after 30
+    /// seconds of its own clock (`reconnectDelay` of `packages/core/src/mcp/codepuppy-startup.ts`).
+    fn is_told_of(&mut self, name: &str, why: &str) {
+        let engine = self.activator.process(EnginePurpose::Interactive).unwrap().connection().unwrap().clone();
+        let folder = self.machine.world.directory();
+        self.wait(why, |_| {
+            let found = engine.connector(name, Some(&folder)).unwrap();
+            found.is_some_and(|found| found.why().is_some_and(|said| said.contains(why)))
+        });
+    }
+
+    /// The engine dies as a program that crashed does.
+    fn kills_the_engine(&self) {
+        let engine = self.activator.process(EnginePurpose::Interactive).unwrap().pid();
+        done(Command::new("/bin/kill").args(["-KILL", &engine.to_string()]));
     }
 
     /// Says something, by which the engine looks once more for what a connector missed, and waits for `name`.
@@ -494,7 +511,7 @@ const BESIDE: &str = "/Users/Shared";
 
 /// AC-18 and AC-19 of a connector that is an image: its container is made outside the fence by a Docker that is
 /// there, and one that comes later needs no new start of the application. Docker is played on a socket of its own;
-/// the real one of this computer is not looked at.
+/// the real one of this computer is not looked at. Of the permission scene `container` it holds the reconnect.
 #[test]
 #[ignore = "needs a packaged application and the files it pins"]
 fn a_connector_in_a_container_is_used_whenever_docker_is_there() {
@@ -502,7 +519,21 @@ fn a_connector_in_a_container_is_used_whenever_docker_is_there() {
     let beside = TempRoot::under(Path::new(BESIDE), "docker", BuildChannel::Dev);
     std::fs::create_dir_all(&beside.path).unwrap();
     let socket = beside.path.join("d.sock");
-    let around = Around { docker: socket.clone(), opens: Arc::new(|| false), applications: beside.path.clone() };
+    // The Docker that is played, and what the one before it had when it was quit. It can be opened once there is that.
+    let (playing, kept) = (Arc::new(Mutex::new(None::<PlayedDocker>)), Arc::new(Mutex::new(None)));
+    let times = Arc::new(AtomicUsize::new(0));
+    let opens = {
+        let (socket, playing, kept, times) = (socket.clone(), playing.clone(), kept.clone(), times.clone());
+        move || {
+            let Some(had) = kept.lock().unwrap().take() else { return false };
+            let docker = PlayedDocker::at(&socket, calendar);
+            docker.change(|state| *state = had);
+            *playing.lock().unwrap() = Some(docker);
+            times.fetch_add(1, Ordering::SeqCst);
+            true
+        }
+    };
+    let around = Around { docker: socket.clone(), opens: Arc::new(opens), applications: beside.path.clone() };
     bench.machine.around.set(around).ok().unwrap();
     let image = format!("someone/calendar@sha256:{}", "a".repeat(64));
     let mut definition = packages::bare("calendar");
@@ -544,15 +575,31 @@ fn a_connector_in_a_container_is_used_whenever_docker_is_there() {
     assert_eq!(run.tests(&id), HEALTHY);
 
     // The user quits Docker and opens it again later.
-    let kept = docker.quits();
+    let had = docker.quits();
     let gone = run.calls("calendar", "ask_day", &json!({}));
     assert!(!gone.contains("Thursday"), "{gone}");
     assert_ne!(run.tests(&id), HEALTHY);
     let docker = PlayedDocker::at(&socket, calendar);
-    docker.change(|state| *state = kept);
+    docker.change(|state| *state = had);
     run.finds_again("calendar");
     assert!(run.calls("calendar", "ask_day", &json!({})).contains("Thursday"));
     docker.until("what it had when it was quit is gone", |state| state.containers.len() == 2);
+
+    // Closed by the user, it stays closed when the engine starts the connector anew by itself, half a minute later.
+    // The next use opens it.
+    docker::installed_in(&beside.path);
+    *kept.lock().unwrap() = Some(docker.quits());
+    run.is_told_of("calendar", "docker_stopped");
+    assert_eq!(times.load(Ordering::SeqCst), 0, "nobody used it");
+    assert!(run.calls("calendar", "ask_day", &json!({})).contains("Thursday"));
+    assert_eq!(times.load(Ordering::SeqCst), 1);
+    let docker = playing.lock().unwrap().take().unwrap();
+
+    // Nor does an engine that dies leave its containers behind.
+    docker.until("what it had when it was closed is gone", |state| state.containers.len() == 2);
+    run.kills_the_engine();
+    docker.until("its engine died", |state| state.containers.is_empty() && state.networks.is_empty());
+    assert!(run.calls("calendar", "ask_day", &json!({})).contains("Thursday"));
 
     run.switches(&id);
     docker
@@ -562,6 +609,19 @@ fn a_connector_in_a_container_is_used_whenever_docker_is_there() {
     assert!(run.calls("calendar", "ask_day", &json!({})).contains("Thursday"));
     run.quits();
     assert!(docker.is_empty(), "nor when the application ends");
+
+    // One that died left them. They go as the next one starts, whether the connector is used or not.
+    let labels = json!({ "codepuppy.connector.owner": "999999.5", "codepuppy.connector.role": "relay" });
+    docker.change(|state| {
+        let body = json!({ "Labels": labels });
+        state.containers.insert("left".to_owned(), Container { body, is_running: true, code: None });
+    });
+    let (host, activator) = bench.machine.start();
+    let mut rt = opened(host.open_window(Surface::Models).headless(VIEWPORT, Env::new(false, 2.0)));
+    // The list of the models starts the engine.
+    press(&mut rt, "models/picker");
+    until_within(&mut rt, Duration::from_secs(60), "nothing is left of a run that died", |_| docker.is_empty());
+    Run { machine: &bench.machine, host, activator, rt, calls: 0 }.quits();
 }
 
 /// The same of a connector that works in an application of this computer: it is let to where that application
@@ -605,6 +665,24 @@ fn a_connector_of_an_application_reaches_it_wherever_it_listens() {
     assert_ne!(second.port, first.port);
     assert_eq!(connects(&mut run, second.port), "done", "nothing had to be started anew by the user");
     assert_eq!(run.tests(&id), HEALTHY);
+
+    // Off, or with an engine that died, nothing of it is left that could go on in the application.
+    let runs = |run: &mut Run<'_>| {
+        let told = run.calls("drawing", "reach", &json!({ "writes": [], "read": "/etc/hosts", "port": second.port }));
+        serde_json::from_str::<Value>(&told).unwrap()["pid"].as_u64().unwrap()
+    };
+    let is_gone = |run: &mut Run<'_>, process: u64| {
+        let looks = || Command::new("/bin/ps").args(["-p", &process.to_string()]).output().unwrap().status;
+        run.wait("its process is gone", |_| !looks().success());
+    };
+    let used = runs(&mut run);
+    run.switches(&id);
+    is_gone(&mut run, used);
+    run.switches(&id);
+    let used = runs(&mut run);
+    run.kills_the_engine();
+    is_gone(&mut run, used);
+    assert_eq!(connects(&mut run, second.port), "done");
     run.quits();
 }
 

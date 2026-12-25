@@ -116,6 +116,15 @@ impl PlayedDocker {
     }
 }
 
+/// Puts Docker into the folder of `applications`. It is there then, whether it runs or not.
+pub fn installed_in(applications: &Path) {
+    let contents = applications.join("Docker.app/Contents");
+    std::fs::create_dir_all(&contents).unwrap();
+    let entry = "<key>CFBundleIdentifier</key><string>com.docker.docker</string>";
+    let plist = format!("<?xml version=\"1.0\"?><plist version=\"1.0\"><dict>{entry}</dict></plist>");
+    std::fs::write(contents.join("Info.plist"), plist).unwrap();
+}
+
 impl Drop for PlayedDocker {
     fn drop(&mut self) {
         self.change(|state| state.ended = true);

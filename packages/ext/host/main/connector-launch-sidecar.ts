@@ -289,7 +289,7 @@ export function createConnectorLaunchSidecarHost(input: {
             return sameEndpoints(recorded.endpoints, await appEndpoints(recorded.identity, recorded.bundleId))
           },
           /** §4.4: main runs the installed container entry; this side only checks the launch and wraps main's channel. */
-          async container(identity, requested, signal) {
+          async container(identity, requested, { signal, asked } = { asked: false }) {
             if (requested.command[0] !== "docker") return undefined
             const entry = installedLocalEntry(snapshot(), identity)?.entry
             if (!entry?.container) return undefined
@@ -307,7 +307,7 @@ export function createConnectorLaunchSidecarHost(input: {
             // An image takes minutes; one nobody waits for any more is given back while main still makes it.
             signal?.addEventListener("abort", giveBack, { once: true })
             if (signal?.aborted) giveBack()
-            const [started, ports] = await requestWithPorts({ operation: "container-start", identity, start: { image: entry.container.image, ...checked } }).catch(async (error: unknown) => {
+            const [started, ports] = await requestWithPorts({ operation: "container-start", identity, start: { image: entry.container.image, ...checked }, asked }).catch(async (error: unknown) => {
               signal?.removeEventListener("abort", giveBack)
               if (!released) host.endEgress(identity)
               const failure = containerFailure(error)

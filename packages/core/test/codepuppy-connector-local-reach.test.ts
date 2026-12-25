@@ -42,6 +42,7 @@ const { __resetCodePuppyBootstrapForTests, parseCodePuppyBootstrap, publishCodeP
 const { AbsolutePath } = await import("@opencode/core/schema")
 const { State } = await import("@opencode/core/state")
 const { KeyedMutex } = await import("@opencode/core/effect/keyed-mutex")
+const { TestClock } = await import("effect/testing")
 const { hostEnvironmentLayer } = await import("./fixture/environment")
 const { mcpServices, mcpTarget } = await import("./fixture/codepuppy-mcp-services")
 const { location } = await import("./fixture/location")
@@ -306,8 +307,8 @@ describe("what became of a container is told as of any other connector", () => {
     const host: ConnectorLaunchHost = {
       ...published,
       changed: (snapshot) => { phases.push(snapshot.state.phase === "preparing" && "detail" in snapshot.state.progress ? snapshot.state.progress.detail! : snapshot.state.phase) },
-      container: (_identity, _requested, signal) => {
-        waiting = signal
+      container: (_identity, _requested, by) => {
+        waiting = by?.signal
         asked.resolve()
         return new Promise(() => {}) // an image of a gigabyte
       },
@@ -366,6 +367,89 @@ describe("an app bridge that changed restarts its connector in place", () => {
       expect(yield* echo("late", "works")).toBe("works")
       expect(launchesOf("late")).toHaveLength(learned + 1)
       expect(launchOf(lateLaunch).grant).toBe(launchesOf("late").at(-1)!.grant)
+    }),
+  )
+})
+
+// The host opens Docker for a start somebody waits for, and for no other once the user closed it. Red if a start the
+// engine makes by itself is told as one of the user, if the connector leaves the chat with Docker, or if its next use
+// does not say that it is one.
+describe("Docker that the user closed", () => {
+  const image = "example/closed@sha256:" + "b".repeat(64)
+  const docker = { isOpen: true, opened: 0, asked: [] as (boolean | undefined)[], running: undefined as ReturnType<typeof spawn> | undefined }
+  const [listed, called] = [file("closed-tools.json"), file("closed-calls")]
+  const inputSchema = { type: "object" }
+  fs.writeFileSync(listed, JSON.stringify(["echo", "slow"].map((name) => ({ name, description: name, inputSchema }))))
+  published.container = async (_identity, _requested, by) => {
+    docker.asked.push(by?.asked)
+    if (!docker.isOpen && !by?.asked) throw { kind: "docker", state: "not-running" }
+    if (!docker.isOpen) docker.opened++
+    docker.isOpen = true
+    const child = spawn(process.execPath, [FIXTURE], { stdio: ["pipe", "pipe", "ignore"], env: { ...process.env, CODEPUPPY_MCP_TOOLS_FILE: listed, CODEPUPPY_MCP_CALL_LOG: called } })
+    docker.running = child
+    child.stdin!.on("error", () => {}) // it may have ended
+    const lines = createInterface({ input: child.stdout! })
+    const channel: ConnectorChannel = {
+      send: (message) => void child.stdin!.write(message + "\n"),
+      close: () => void child.stdin!.end(),
+      onMessage: (listener) => void lines.on("line", listener),
+      onEnd: (listener) => void child.on("close", (code) => listener({ exitCode: code ?? undefined, stderrTail: "" })),
+    }
+    return { launch: { runner: "container", key: "container", command: ["docker", image], channel }, release: () => void child.kill() }
+  }
+  const starts = (count: number) => until(Effect.sync(() => (docker.asked.length >= count ? true : undefined)), `start ${count}`)
+  const failed = until(statusOf("closed").pipe(Effect.map((status: any) => (status?.status === "failed" ? status : undefined))), "failed")
+  const quits = Effect.sync(() => {
+    docker.isOpen = false
+    docker.running!.kill("SIGKILL")
+  })
+
+  testEffect(mcpLayer({ closed: new ConfigMCP.Local({ type: "local", command: ["docker", image] } as never) })).effect("stays closed until its connector is used or tested", () =>
+    Effect.gen(function* () {
+      yield* starts(1)
+      yield* until(toolNames.pipe(Effect.map((names) => (names.includes("closed/echo") ? true : undefined))), "its tools")
+      expect(yield* echo("closed", "first")).toBe("first")
+      expect(docker.asked[0]).toBe(false) // it was made to learn its tools
+      const used = docker.asked.length
+
+      yield* quits
+      yield* failed
+      yield* TestClock.adjust("30 seconds")
+      yield* starts(used + 1)
+      const stopped: any = yield* until(statusOf("closed").pipe(Effect.map((status: any) => (status?.error?.startsWith("[codepuppy:docker_stopped]") ? status : undefined))), "named")
+      expect(stopped.status).toBe("failed")
+      yield* TestClock.adjust("15 minutes")
+      yield* Effect.promise(() => Bun.sleep(300))
+      expect({ asked: docker.asked.slice(used), opened: docker.opened }).toEqual({ asked: [false], opened: 0 })
+
+      // The chat still has it, and its next use is what opens Docker.
+      expect(yield* toolNames).toContain("closed/echo")
+      expect(yield* echo("closed", "again")).toBe("again")
+      expect({ asked: docker.asked.slice(used), opened: docker.opened }).toEqual({ asked: [false, true], opened: 1 })
+
+      yield* quits
+      yield* failed
+      yield* (yield* Mcp.Service).connect("closed") // the user tests it
+      expect({ asked: docker.asked.slice(used), opened: docker.opened }).toEqual({ asked: [false, true, true], opened: 2 })
+      expect((yield* statusOf("closed"))?.status).toBe("connected")
+    }),
+  )
+
+  testEffect(mcpLayer({ off: new ConfigMCP.Local({ type: "local", command: ["docker", image] } as never) })).live("switched off in the middle of a call, the call ends with its container and nothing of it is offered", () =>
+    Effect.gen(function* () {
+      const mcp = yield* Mcp.Service
+      yield* until(toolNames.pipe(Effect.map((names) => (names.includes("off/slow") ? true : undefined))), "its tools")
+      const underWay = yield* Effect.forkChild(mcp.callTool({ server: "off", name: "slow", args: { ms: 600_000 } }).pipe(Effect.exit))
+      yield* until(Effect.sync(() => (fs.existsSync(called) && fs.readFileSync(called, "utf8").includes("slow") ? true : undefined)), "the call")
+      const container = docker.running!
+      yield* mcp.disconnect("off")
+      const ended = yield* Fiber.join(underWay).pipe(Effect.timeout("20 seconds"))
+      expect(ended._tag).toBe("Failure")
+      yield* until(Effect.sync(() => (container.exitCode !== null || container.signalCode !== null ? true : undefined)), "its container is gone")
+      expect(yield* toolNames).not.toContain("off/slow")
+      const made = docker.asked.length
+      expect((yield* mcp.callTool({ server: "off", name: "echo", args: { text: "x" } }).pipe(Effect.exit))._tag).toBe("Failure")
+      expect(docker.asked).toHaveLength(made)
     }),
   )
 })

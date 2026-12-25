@@ -118,7 +118,7 @@ fn what_a_starting_connector_says_is_taken_and_nothing_of_another_engine() {
     let app = ConnectorApp { bundle_id: "com.figma.Desktop".into() };
     assert_eq!(asked("app-endpoints"), ConnectorLaunchRequest::AppEndpoints { identity: identity(), app });
     let container = asked("container-start");
-    let ConnectorLaunchRequest::ContainerStart { start, .. } = &container else { panic!() };
+    let ConnectorLaunchRequest::ContainerStart { start, asked: true, .. } = &container else { panic!() };
     assert_eq!((start.args.as_slice(), start.environment.len()), (&["--local-timezone".to_owned()][..], 1));
     assert!(!format!("{container:?}").contains("secret-value"));
 

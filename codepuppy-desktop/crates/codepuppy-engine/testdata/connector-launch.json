@@ -112,7 +112,8 @@
           "environment": {
             "TOKEN": "secret-value"
           }
-        }
+        },
+        "asked": true
       }
     },
     "cua-host-grant": {

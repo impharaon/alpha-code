@@ -21,6 +21,7 @@ import {
   type PreparedLaunch,
   type RuntimeDependencyFacts,
 } from "@opencode/util/codepuppy-connector-launch"
+import { StartAsked } from "./codepuppy-first-use.js"
 import { launchFailureCode, startPermits, namedStartFailure, type StartFailure } from "./codepuppy-startup.js" // codepuppy(#1563)
 import { McpError } from "./errors.js"
 import type { McpTarget } from "./target.js"
@@ -205,12 +206,13 @@ const prepareLocal = Effect.fnUntraced(function* (input: Input, attempt: LaunchA
   // codepuppy(DESIGN-connector-local-reach §4.4): an installed container entry is run by main; its channel is the transport.
   // It needs no docker program, no package preparation and no local reach grant. Released with the attempt.
   // It is said before it is fetched or Docker is opened, and a connector nobody waits for any more gives it back at once.
+  const asked = yield* StartAsked
   const contain = Effect.suspend(() => {
     attempt.preparing("packages", { unit: "activity", detail: "Preparing container" })
     return Effect.acquireRelease(
       Effect.tryPromise({
         try: (signal) =>
-          launch.host.container!(attempt.identity, { command: config.command, environment: config.environment ?? {} }, signal),
+          launch.host.container!(attempt.identity, { command: config.command, environment: config.environment ?? {} }, { signal, asked }),
         catch: (error): ConnectorLaunchFailure =>
           isConnectorLaunchFailure(error) ? error : { kind: "unknown", detail: String(error) },
       }),

@@ -1716,6 +1716,13 @@ impl ExtensionsHost {
         self.connectors_on().map(|(package, connector)| self.launch_of(package, connector, None)).collect()
     }
 
+    /// Whether a connector of an installed package runs in a container, whether that package is on or not.
+    pub fn has_a_contained_connector(&self) -> bool {
+        let packages = self.committed.snapshot.iter().flat_map(|snapshot| &snapshot.packages);
+        let mut connectors = packages.flat_map(connectors_of);
+        connectors.any(|connector| matches!(connector.endpoint, ConnectorEndpoint::Container { .. }))
+    }
+
     /// The programs of the user the installed `package` says it needs.
     pub fn programs_needed_by(&self, package: &RuntimePackage) -> Vec<String> {
         let read = |key| self.existing().ok()??.programs_needed_by(&key).ok();

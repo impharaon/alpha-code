@@ -32,6 +32,7 @@ use codepuppy_platform::{
 };
 use codepuppy_preview::PreviewReadPort;
 use codepuppy_settings::CapabilityEditService;
+use codepuppy_settings::runtimes::RuntimesPort;
 use codepuppy_storage::{
     AppStateFileStore, ApprovalDecisionJournalStore, AutomationsFileStore, CapabilityConfigFileStore,
     CloudStateFileStore, CredentialFileStore, CredentialSealer, CustomProvidersFileStore, DataRootWiper,
@@ -53,10 +54,13 @@ use crate::bindings::account::{AccountGateway, GatewayError, UnavailableAccountG
 
 pub mod account_link;
 pub mod chats;
+mod computer;
 pub mod connectors;
+mod documents;
 pub mod egress;
 pub mod engine;
 mod free_places;
+mod launches;
 pub mod local;
 mod login_shell;
 pub mod managed_engine;
@@ -64,6 +68,8 @@ mod package_commands;
 mod pinned_files;
 pub mod production;
 pub mod profiles;
+mod runtimes;
+mod services;
 pub(crate) mod system;
 mod terminals;
 pub mod uploads;
@@ -230,6 +236,11 @@ pub fn compose_with_sealer(
 }
 
 impl Composition {
+    /// Where the extensions ledger of this data root opens from.
+    pub(crate) fn packages_source(&self) -> PackagesLedgerSource {
+        PackagesLedgerSource { layout: self.layout.clone(), hardening: self.hardening.clone() }
+    }
+
     /// Projects the user capability config into the last-good input of the engine, which a broken
     /// config leaves as it was.
     pub fn project_engine_config(&self) -> ProjectionReport {
@@ -261,7 +272,7 @@ impl Composition {
     /// changing them. The binary and every test build their host here: there is no second way to
     /// assemble one.
     pub fn desktop_host(&self, config: HostConfig, environment: HostEnvironment) -> DesktopHost {
-        let packages_source = PackagesLedgerSource { layout: self.layout.clone(), hardening: self.hardening.clone() };
+        let packages_source = self.packages_source();
         // Only an existing extensions ledger is opened (and recovered) at startup; a fresh data root
         // gets its ledger from the first install.
         let (report, packages) = match environment.start {
@@ -300,6 +311,7 @@ impl Composition {
             preview_reader,
             preview_views,
             account_link,
+            runtimes,
             diagnostics,
             start,
         } = environment;
@@ -350,6 +362,7 @@ impl Composition {
             system,
             pty,
             account_link,
+            runtimes,
             diagnostics,
             start,
             runtime_snapshot: self.runtime_snapshot.clone(),
@@ -521,6 +534,8 @@ pub struct HostEnvironment {
     pub preview_views: Option<Arc<dyn PreviewViewsPort>>,
     /// Where the network adapters ask the account domain, bound when the host is assembled.
     pub account_link: Option<Arc<AccountLink>>,
+    /// The large parts of the application that are fetched; `None` where nothing fetches them.
+    pub runtimes: Option<Arc<dyn RuntimesPort>>,
     pub diagnostics: Arc<RuntimeDiagnostics>,
     pub start: StartOrder,
 }
@@ -562,6 +577,7 @@ impl HostEnvironment {
             preview_reader: None,
             preview_views: None,
             account_link: None,
+            runtimes: None,
             diagnostics: Arc::new(RuntimeDiagnostics::default()),
             start: StartOrder::BeforeFirstFrame,
         }
@@ -632,6 +648,7 @@ pub(crate) struct HostParts {
     pub system: SystemPorts,
     pub pty: Option<Arc<dyn PtySupervisor>>,
     pub account_link: Option<Arc<AccountLink>>,
+    pub runtimes: Option<Arc<dyn RuntimesPort>>,
     pub diagnostics: Arc<RuntimeDiagnostics>,
     pub start: StartOrder,
     pub runtime_snapshot: ExtensionRuntimeSnapshotStore,

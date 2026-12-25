@@ -7,12 +7,15 @@
 //! user's own is broken.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "../support/runtimes.rs"]
+mod runtimes;
 #[path = "../support/desktop.rs"]
 mod support;
 
 use std::fs;
 use std::sync::Arc;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
 use codepuppy_contracts::models::ModelSource;
@@ -20,11 +23,13 @@ use codepuppy_contracts::session::{PromptAdmission, PromptDelivery};
 use codepuppy_contracts::settings::{DesktopSettingsSection, UpdaterPersistentStateV1, UpdaterReadyRecord};
 use codepuppy_desktop::{Place, Surface};
 use codepuppy_engine::{KeepCause, LastGoodState, ProjectionOutcome};
+use codepuppy_settings::runtimes::{RuntimeId, RuntimeState};
 use codepuppy_settings::{Command as SettingsCommand, DocumentState};
 use codepuppy_ui::components::Component;
 use codepuppy_ui::host::Env;
 use codepuppy_ui::{Locale, Node, ThemeChoice};
 use feature_models::DRAFT_KEY;
+use runtimes::{DOCUMENTS_BYTES, PlayedRuntimes};
 use support::*;
 
 const PLATFORM_PIN: &str = "https://platform.pinned.test";
@@ -414,4 +419,48 @@ fn every_control_of_the_settings_is_within_reach_in_the_window_a_user_gets() {
         press(&mut rt, "settings/font-size:less");
         assert_eq!(host.settings_snapshot().ui.unwrap().value.appearance.font_size, 71);
     }
+}
+
+/// What the page 运行环境 shows of the parts the application fetches: every window has the same, a look and a fetch
+/// hold nobody up, and quitting gives up what is on its way.
+#[test]
+fn the_large_parts_are_looked_at_and_fetched_while_the_windows_go_on() {
+    let root = TempRoot::new("large-parts", BuildChannel::Dev);
+    let played = PlayedRuntimes::new();
+    let mut outside = environment(None);
+    outside.runtimes = Some(Arc::new(played.clone()));
+    let host = host_in(&root, config(Locale::ZhCn), outside);
+    let _window = host.open_window(Surface::Settings);
+    let states = || host.runtimes().into_iter().map(|status| status.state).collect::<Vec<_>>();
+    // A frame hears of what changed since the last one, and of nothing else.
+    let waits_for = |wanted: [RuntimeState; 2]| {
+        let until = Instant::now() + Duration::from_secs(10);
+        while !(host.poll_background() && states() == wanted) {
+            assert!(Instant::now() < until, "{:?} is not {wanted:?}", states());
+            thread::sleep(Duration::from_millis(2));
+        }
+        while host.poll_background() {
+            assert!(Instant::now() < until, "every frame draws again, and nothing changed");
+        }
+    };
+    assert_eq!(states(), [], "nobody looked");
+    assert!(!host.fetch_runtime(RuntimeId::Documents));
+    host.look_at_runtimes().unwrap();
+    waits_for([RuntimeState::Missing, RuntimeState::Missing]);
+
+    played.hold();
+    assert!(host.fetch_runtime(RuntimeId::Documents));
+    waits_for([RuntimeState::Fetching(DOCUMENTS_BYTES / 2), RuntimeState::Missing]);
+    assert!(host.stop_runtime(RuntimeId::Documents));
+    waits_for([RuntimeState::Missing, RuntimeState::Missing]);
+    played.go_on();
+    assert!(host.fetch_runtime(RuntimeId::Speech));
+    waits_for([RuntimeState::Missing, RuntimeState::Ready]);
+
+    played.hold();
+    assert!(host.fetch_runtime(RuntimeId::Documents));
+    waits_for([RuntimeState::Fetching(DOCUMENTS_BYTES / 2), RuntimeState::Ready]);
+    let report = host.shutdown(Duration::from_secs(5));
+    assert_eq!((report.unconfirmed_work, report.work_not_begun), (0, 0));
+    waits_for([RuntimeState::Missing, RuntimeState::Ready]);
 }

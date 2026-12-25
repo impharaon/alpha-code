@@ -210,6 +210,7 @@ impl DesktopHost {
         core.tell_of_approvals();
         core.tell_of_jobs();
         core.forget_outcomes();
+        changed |= core.follow_runtimes();
         core.follow_palette();
         core.follow_preview_views();
         core.store_unsent();

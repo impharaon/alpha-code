@@ -127,10 +127,12 @@ use crate::runtime::{
     StartContext, StartFailure, StopReport, ThreadExecutor,
 };
 
+mod preinstalled;
+
 /// Version of the project trust prompt this host asks; older answers are not carried.
 const TRUST_PROMPT_VERSION: u32 = 1;
 
-/// The global packages this app seeds (`packages/ui-mac/resources/catalog-v2/preinstall-seed.json`).
+/// The global packages this app seeds (`packages/ext/resources/catalog-v2/preinstall-seed.json`).
 /// Installing one marks its row as the seed does, so removing it leaves the tombstone.
 const PREINSTALL_SEED: [&str; 5] =
     ["package:computer-use", "package:core-skills", "package:dev-kit", "package:office", "package:video"];
@@ -537,12 +539,20 @@ pub struct CustomizationServices {
     pub catalog: Option<CatalogSource>,
     pub authorizer: Option<Arc<dyn ConnectorSignIns>>,
     pub launcher: Option<Arc<dyn ConnectorLauncher>>,
+    /// The folder of the packages this app comes with.
+    pub preinstalled: Option<PathBuf>,
 }
 
 impl Default for CustomizationServices {
     /// Connectors on this computer's loopback can be tested; nothing else is connected.
     fn default() -> Self {
-        Self { http: Arc::new(LoopbackHttpClient::default()), catalog: None, authorizer: None, launcher: None }
+        Self {
+            http: Arc::new(LoopbackHttpClient::default()),
+            catalog: None,
+            authorizer: None,
+            launcher: None,
+            preinstalled: None,
+        }
     }
 }
 
@@ -1310,6 +1320,8 @@ pub struct ExtensionsHost {
     /// Pages and projections read this copy, so drawing a frame never queries the database (R5).
     committed: Committed,
     recovery: LedgerRecovery,
+    /// The packages of this app that could not be installed, each with the reason.
+    not_preinstalled: Vec<(String, CustomizationError)>,
     /// How many manifests [`Self::read_committed`] read so far.
     manifest_scans: Cell<u64>,
     /// How often [`Self::look`] was asked.
@@ -1619,6 +1631,7 @@ impl ExtensionsHost {
             attempts: HashMap::new(),
             committed: Committed::default(),
             recovery: LedgerRecovery::default(),
+            not_preinstalled: Vec::new(),
         };
         host.recover(now, true);
         host
@@ -1775,6 +1788,12 @@ impl ExtensionsHost {
     /// The connectors that are on, with what each is started from.
     pub fn launches(&self) -> Vec<ConnectorLaunch> {
         self.connectors_on().map(|(package, connector)| self.launch_of(package, connector, None)).collect()
+    }
+
+    /// The programs of the user the installed `package` says it needs.
+    pub fn programs_needed_by(&self, package: &RuntimePackage) -> Vec<String> {
+        let read = |key| self.existing().ok()??.programs_needed_by(&key).ok();
+        key_of(package).and_then(read).unwrap_or_default()
     }
 
     fn launch_of(

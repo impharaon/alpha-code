@@ -1,0 +1,438 @@
+{
+  "about": "What the start of a connector says on the pipe, in the words of packages/util/src/codepuppy-connector-launch.ts. The sidecar_wire tests of this crate and packages/ext/src/connector-launch-wire.test.ts read the same file.",
+  "launchers": {
+    "platform": "darwin-arm64",
+    "pinSet": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "uv": "/app/engine/connector-launchers/uv/uv",
+    "uvx": "/app/engine/connector-launchers/uv/uvx",
+    "node": "/app/engine/node/bin/node",
+    "npmCli": "/app/engine/connector-launchers/node/lib/node_modules/npm/bin/npm-cli.js",
+    "npxCli": "/app/engine/connector-launchers/node/lib/node_modules/npm/bin/npx-cli.js",
+    "runtimeRoot": "/u/U/runtimes/connector-runtime",
+    "pythonFileId": "python/darwin-arm64/3.12.16-20261124",
+    "packageManagerEnv": {
+      "UV_CACHE_DIR": "/u/U/cache/uv"
+    },
+    "environment": {
+      "UV_PYTHON": "3.12.16",
+      "XDG_STATE_HOME": "/u/.local/state"
+    },
+    "firstPartyCacheRoots": {
+      "video": "/u/U/runtimes/connector-runtime/first-party-cache/video"
+    }
+  },
+  "documents": {
+    "python": "/app/engine/office-runtime/bin/python3",
+    "assets": "/app/engine/document-assets",
+    "templates": "/app/engine/document-assets/templates",
+    "documentRuntimeRoot": "/u/U/runtimes/document-runtime",
+    "verify": "/app/engine/document-runtime/verify_runtime.py",
+    "render": "/app/engine/document-runtime/render_document.py",
+    "recalculate": "/app/engine/document-runtime/recalculate_document.py",
+    "libreoffice": [
+      {
+        "id": "libreoffice/darwin-arm64/26.8.3",
+        "family": "libreoffice",
+        "target": "darwin-arm64",
+        "version": "26.8.3",
+        "originUrl": "https://download.example.test/LibreOffice.dmg",
+        "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "bytes": 299927705,
+        "provenanceUrl": "https://download.example.test/"
+      }
+    ]
+  },
+  "toHost": {
+    "resolve-assets": {
+      "type": "codepuppy.connector-launch.request",
+      "id": 1,
+      "sidecarGeneration": "1",
+      "request": {
+        "operation": "resolve-assets"
+      }
+    },
+    "runtime-dependencies": {
+      "type": "codepuppy.connector-launch.request",
+      "id": 2,
+      "sidecarGeneration": "1",
+      "request": {
+        "operation": "runtime-dependencies",
+        "identity": {
+          "directory": "/work/repo",
+          "server": "codepuppy-video",
+          "attempt": "attempt.1"
+        }
+      }
+    },
+    "begin-egress": {
+      "type": "codepuppy.connector-launch.request",
+      "id": 3,
+      "sidecarGeneration": "1",
+      "request": {
+        "operation": "begin-egress",
+        "identity": {
+          "directory": "/work/repo",
+          "server": "codepuppy-video",
+          "attempt": "attempt.1"
+        }
+      }
+    },
+    "app-endpoints": {
+      "type": "codepuppy.connector-launch.request",
+      "id": 4,
+      "sidecarGeneration": "1",
+      "request": {
+        "operation": "app-endpoints",
+        "identity": {
+          "directory": "/work/repo",
+          "server": "codepuppy-video",
+          "attempt": "attempt.1"
+        },
+        "app": {
+          "bundleId": "com.figma.Desktop"
+        }
+      }
+    },
+    "container-start": {
+      "type": "codepuppy.connector-launch.request",
+      "id": 5,
+      "sidecarGeneration": "1",
+      "request": {
+        "operation": "container-start",
+        "identity": {
+          "directory": "/work/repo",
+          "server": "codepuppy-video",
+          "attempt": "attempt.1"
+        },
+        "start": {
+          "image": "docker.io/mcp/time@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          "args": [
+            "--local-timezone"
+          ],
+          "environment": {
+            "TOKEN": "secret-value"
+          }
+        }
+      }
+    },
+    "cua-host-grant": {
+      "type": "codepuppy.connector-launch.request",
+      "id": 6,
+      "sidecarGeneration": "1",
+      "request": {
+        "operation": "cua-host-grant",
+        "identity": {
+          "directory": "/work/repo",
+          "server": "codepuppy-video",
+          "attempt": "attempt.1"
+        }
+      }
+    },
+    "end-egress": {
+      "type": "codepuppy.connector-launch.end-egress",
+      "sidecarGeneration": "1",
+      "identity": {
+        "directory": "/work/repo",
+        "server": "codepuppy-video",
+        "attempt": "attempt.1"
+      }
+    },
+    "container-release": {
+      "type": "codepuppy.connector-launch.container-release",
+      "sidecarGeneration": "1",
+      "identity": {
+        "directory": "/work/repo",
+        "server": "codepuppy-video",
+        "attempt": "attempt.1"
+      }
+    },
+    "cua-host-revoke": {
+      "type": "codepuppy.connector-launch.cua-host-revoke",
+      "sidecarGeneration": "1",
+      "identity": {
+        "directory": "/work/repo",
+        "server": "codepuppy-video",
+        "attempt": "attempt.1"
+      }
+    },
+    "preparing": {
+      "type": "codepuppy.connector-launch.changed",
+      "snapshot": {
+        "identity": {
+          "directory": "/work/repo",
+          "server": "codepuppy-video",
+          "attempt": "attempt.1"
+        },
+        "sidecarGeneration": "1",
+        "sequence": 1,
+        "state": {
+          "phase": "preparing",
+          "stage": "python",
+          "progress": {
+            "unit": "bytes",
+            "completed": 5,
+            "total": 10
+          }
+        }
+      }
+    },
+    "connected": {
+      "type": "codepuppy.connector-launch.changed",
+      "snapshot": {
+        "identity": {
+          "directory": "/work/repo",
+          "server": "codepuppy-video",
+          "attempt": "attempt.1"
+        },
+        "sidecarGeneration": "1",
+        "sequence": 2,
+        "state": {
+          "phase": "connected"
+        }
+      }
+    },
+    "failed": {
+      "type": "codepuppy.connector-launch.changed",
+      "snapshot": {
+        "identity": {
+          "directory": "/work/repo",
+          "server": "codepuppy-video",
+          "attempt": "attempt.1"
+        },
+        "sidecarGeneration": "1",
+        "sequence": 3,
+        "state": {
+          "phase": "failed",
+          "failure": {
+            "kind": "egress",
+            "host": "registry.npmjs.org",
+            "port": 443
+          },
+          "diagnostic": "/u/U/runtimes/connector-runtime/diagnostics/attempt%2E1/transcript.json"
+        }
+      }
+    },
+    "ensure-file": {
+      "type": "codepuppy.pinned-file.ensure",
+      "id": 7,
+      "sidecarGeneration": "1",
+      "fileId": "speech-model/any/silero-vad"
+    },
+    "ensure-entry": {
+      "type": "codepuppy.pinned-file.ensure",
+      "id": 8,
+      "sidecarGeneration": "1",
+      "fileId": "speech-model/any/silero-vad",
+      "entryFor": {
+        "identity": {
+          "directory": "/work/repo",
+          "server": "codepuppy-video",
+          "attempt": "attempt.1"
+        },
+        "sidecarGeneration": "1",
+        "entry": {
+          "type": "local",
+          "command": [
+            "/app/engine/node/bin/node",
+            "/app/engine/video-mcp/server.js"
+          ],
+          "environment": {}
+        },
+        "declarationSha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "recipeSha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+      }
+    },
+    "cancel-file": {
+      "type": "codepuppy.pinned-file.cancel",
+      "id": 7,
+      "sidecarGeneration": "1"
+    }
+  },
+  "toEngine": {
+    "assets": {
+      "type": "codepuppy.connector-launch.reply",
+      "id": 1,
+      "sidecarGeneration": "1",
+      "ok": true,
+      "value": {
+        "platform": "darwin-arm64",
+        "pinSet": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "uv": "/app/engine/connector-launchers/uv/uv",
+        "uvx": "/app/engine/connector-launchers/uv/uvx",
+        "node": "/app/engine/node/bin/node",
+        "npmCli": "/app/engine/connector-launchers/node/lib/node_modules/npm/bin/npm-cli.js",
+        "npxCli": "/app/engine/connector-launchers/node/lib/node_modules/npm/bin/npx-cli.js",
+        "runtimeRoot": "/u/U/runtimes/connector-runtime",
+        "pythonFileId": "python/darwin-arm64/3.12.16-20261124",
+        "packageManagerEnv": {
+          "UV_CACHE_DIR": "/u/U/cache/uv"
+        },
+        "environment": {
+          "UV_PYTHON": "3.12.16",
+          "XDG_STATE_HOME": "/u/.local/state"
+        },
+        "firstPartyCacheRoots": {
+          "video": "/u/U/runtimes/connector-runtime/first-party-cache/video"
+        }
+      }
+    },
+    "dependencies": {
+      "type": "codepuppy.connector-launch.reply",
+      "id": 2,
+      "sidecarGeneration": "1",
+      "ok": true,
+      "value": {
+        "runtimeDep": [
+          "git",
+          "jq"
+        ],
+        "executables": {
+          "git": "/usr/bin/git"
+        },
+        "missing": [
+          "jq"
+        ]
+      }
+    },
+    "way-out": {
+      "type": "codepuppy.connector-launch.reply",
+      "id": 3,
+      "sidecarGeneration": "1",
+      "ok": true,
+      "value": {
+        "proxyEnvironment": {
+          "HTTP_PROXY": "http://cp:tttttttt@127.0.0.1:47011",
+          "HTTPS_PROXY": "http://cp:tttttttt@127.0.0.1:47011",
+          "ALL_PROXY": "http://cp:tttttttt@127.0.0.1:47011",
+          "http_proxy": "http://cp:tttttttt@127.0.0.1:47011",
+          "https_proxy": "http://cp:tttttttt@127.0.0.1:47011",
+          "all_proxy": "http://cp:tttttttt@127.0.0.1:47011",
+          "NO_PROXY": "127.0.0.1,localhost,::1",
+          "no_proxy": "127.0.0.1,localhost,::1"
+        }
+      }
+    },
+    "endpoints": {
+      "type": "codepuppy.connector-launch.reply",
+      "id": 4,
+      "sidecarGeneration": "1",
+      "ok": true,
+      "value": {
+        "loopbackPorts": [
+          3845
+        ],
+        "unixSockets": [
+          "/tmp/figma.sock"
+        ]
+      }
+    },
+    "container": {
+      "type": "codepuppy.connector-launch.reply",
+      "id": 5,
+      "sidecarGeneration": "1",
+      "ok": true,
+      "value": {
+        "key": "docker.io/mcp/time"
+      },
+      "stream": {
+        "channelId": 3
+      }
+    },
+    "computer-host": {
+      "type": "codepuppy.connector-launch.reply",
+      "id": 6,
+      "sidecarGeneration": "1",
+      "ok": true,
+      "value": {
+        "endpoint": "unix:///tmp/cp-cua-1/h.sock",
+        "token": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "unixSockets": [
+          "/tmp/cp-cua-1/h.sock"
+        ]
+      }
+    },
+    "refused": {
+      "type": "codepuppy.connector-launch.reply",
+      "id": 6,
+      "sidecarGeneration": "1",
+      "ok": false,
+      "detail": "computer use is unavailable"
+    },
+    "evidence": {
+      "type": "codepuppy.connector-launch.egress-evidence",
+      "sidecarGeneration": "1",
+      "evidence": {
+        "identity": {
+          "directory": "/work/repo",
+          "server": "codepuppy-video",
+          "attempt": "attempt.1"
+        },
+        "host": "registry.npmjs.org",
+        "port": 443,
+        "outcome": "not-asked"
+      }
+    },
+    "file": {
+      "type": "codepuppy.pinned-file.result",
+      "id": 7,
+      "sidecarGeneration": "1",
+      "delivery": {
+        "result": {
+          "ok": true,
+          "path": "/u/U/runtimes/pinned-files/speech-model/any/silero-vad/silero_vad.onnx",
+          "via": "origin"
+        }
+      }
+    },
+    "file-failed": {
+      "type": "codepuppy.pinned-file.result",
+      "id": 7,
+      "sidecarGeneration": "1",
+      "delivery": {
+        "result": {
+          "ok": false,
+          "error": "network"
+        },
+        "failure": {
+          "kind": "http",
+          "status": 503,
+          "detail": "the server answered 503"
+        }
+      }
+    },
+    "file-progress": {
+      "type": "codepuppy.pinned-file.progress",
+      "id": 7,
+      "sidecarGeneration": "1",
+      "received": 5,
+      "total": 10
+    },
+    "entry-download": {
+      "type": "codepuppy.pinned-file.progress",
+      "id": 8,
+      "sidecarGeneration": "1",
+      "preparation": {
+        "id": "speech-model/any/silero-vad",
+        "phase": "download",
+        "sequence": 1,
+        "receivedBytes": 5,
+        "totalBytes": 10
+      }
+    },
+    "entry-failed": {
+      "type": "codepuppy.pinned-file.progress",
+      "id": 8,
+      "sidecarGeneration": "1",
+      "preparation": {
+        "id": "speech-model/any/silero-vad",
+        "phase": "failed",
+        "sequence": 2,
+        "error": "integrity",
+        "failure": {
+          "kind": "integrity",
+          "detail": "another file"
+        }
+      }
+    }
+  }
+}

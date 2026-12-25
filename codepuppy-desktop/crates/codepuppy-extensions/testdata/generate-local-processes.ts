@@ -18,6 +18,8 @@ type Case = {
   version?: string
   credentials?: Record<string, string>
   variables?: Record<string, string>
+  /** What this app has itself: its Node, its resources, and where the connector keeps what it caches. */
+  app?: { node: string; resources: string; cacheRoot: string }
 }
 const PACKAGE = { id: "local:0123", root: "/packages/one", dataHome: "/data", project: "/work/site" }
 const cases: Record<string, unknown> = {}
@@ -29,13 +31,15 @@ const launchedByRunner = (config: Record<string, unknown>) =>
   config.type === "local" && Array.isArray(config.command) && RUNNERS.includes(basename(String(config.command[0])))
 
 function record(name: string, given: Case) {
-  const { entry, provider = "claude-code", executables, optionDefs, options = {}, secrets = [], version, credentials = {}, variables = {} } = given
+  const { entry, provider = "claude-code", executables, optionDefs, options = {}, secrets = [], version, credentials = {}, variables = {}, app } = given
   const ids = secrets.map(need => (need as { id: string }).id)
   let told: Record<string, unknown>
   try {
     const bound = bindPluginMcp({
       description: { options: optionDefs, secrets, provider } as never, provider: provider as never, entry: entry as never,
       settings: { packageId: PACKAGE.id, dataHome: PACKAGE.dataHome, values: options as never, secretRefs: Object.fromEntries(ids.filter(id => id in credentials).map(id => [id, "{file:" + id + "}"])), versions: {}, mcpVersions: version ? { [entry.id as string]: version } : {} },
+      sourceName: entry.sourceName as string,
+      ...(app && { bootstrap: { paths: { officeMcpManifest: join(app.resources, "office-mcp/tools.json") }, launchers: { node: app.node, firstPartyCacheRoots: { video: app.cacheRoot } } } as never }),
       pluginRoot: PACKAGE.root, executables, projectDir: PACKAGE.project,
       resolveEnvironment: name => variables[name], resolveOptionSecret: reference => credentials[reference.slice(6, -1)], resolveSecret: id => credentials[id],
     })
@@ -70,6 +74,12 @@ record("an option of another kind", { ...all, options: { folder: "/tmp/a", quiet
 record("a credential that is no number", { ...all, credentials: { key: "FAKE-key", limit: "many" } })
 record("no executable for this computer", { ...all, executables: {} })
 record("a package of the app", { ...all, provider: "bundled" })
+// A folder every computer has, since the host looks where it really is.
+const app = { node: "/app/node/bin/node", resources: "/usr/lib", cacheRoot: "/data/caches/video" }
+const of_the_app = stdio({ sourceName: "codepuppy-video", command: [[{ binding: "bundledNode" }], [{ binding: "appResources" }, "/video/server.js"], [{ binding: "projectDir" }], ["--cache-root"], [{ binding: "firstPartyCacheRoot" }]] })
+record("a connector of the app", { entry: of_the_app, provider: "bundled", app })
+record("what the app has, for a package of its own", { entry: stdio({ command: [[{ binding: "bundledOfficePython" }], [{ binding: "bundledNode" }]] }), app })
+for (const binding of ["appResources", "firstPartyCacheRoot"]) record("what only a package of the app is told: " + binding, { entry: stdio({ sourceName: "codepuppy-video", command: [[{ binding }]] }), app })
 for (const binding of ["bundledNode", "bundledOfficePython", "appResources", "firstPartyCacheRoot", "skillDir"]) record("what only the app has: " + binding, { entry: stdio({ command: [[{ binding }]] }), provider: "bundled" })
 
 const optional = [need("maybe", { optional: true }), need("must")]

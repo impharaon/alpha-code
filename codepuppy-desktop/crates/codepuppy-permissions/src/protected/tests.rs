@@ -2,7 +2,7 @@ use super::*;
 use crate::tests::support::{dir, target};
 
 const DATA: &str = "/Users/a/Library/Application Support/U";
-const CREDENTIALS: [&str; 3] = ["credentials", "runtimes/connector-runtime", "Crashpad"];
+const CREDENTIALS: [&str; 3] = ["credentials", "Crashpad", "Partitions"];
 
 fn listed() -> ProtectedRoots {
     let configuration = ["state/engine/engine-global", "opencode/data/opencode/codepuppy-tool-policy"];

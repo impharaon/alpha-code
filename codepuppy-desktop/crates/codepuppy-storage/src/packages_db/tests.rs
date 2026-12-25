@@ -353,6 +353,26 @@ fn an_installed_package_has_the_names_of_its_definition() {
 }
 
 #[test]
+fn an_installed_package_says_which_programs_of_the_user_it_needs() {
+    let (_root, _layout, _hardening, db) = open("db-programs");
+    let (id, scope) = ("pkg.one", LedgerScope::Global);
+    let needing = |named: &str| format!(r#"{{"name":"one","presentation":{{"runtimeDep":"{named}"}}}}"#);
+    for (definition, needed) in [
+        (needing("git, jq  node"), &["git", "jq", "node"][..]),
+        (needing(""), &[]),
+        (String::from(r#"{"name":"one"}"#), &[]),
+    ] {
+        let named = PackageInstall { manifest_json: definition, ..install(id, scope.clone(), 10) };
+        let prepared = db.begin(TxOp::Install, AT).unwrap();
+        db.finish(db.install_package_tx(&prepared, &named, AT).unwrap(), AT).unwrap();
+        assert_eq!(db.programs_needed_by(&key(id, &scope)).unwrap(), needed);
+    }
+    assert_eq!(db.installed_version(&key(id, &scope)).unwrap().as_deref(), Some(""));
+    let nobody = key("pkg.nobody", &scope);
+    assert!(db.programs_needed_by(&nobody).unwrap().is_empty() && db.installed_version(&nobody).unwrap().is_none());
+}
+
+#[test]
 fn a_removed_preinstalled_package_stays_removed_across_reopen() {
     let (_root, layout, hardening, db) = open("db-tombstone");
     let mut seed = install("pkg.seed", LedgerScope::Global, 30);

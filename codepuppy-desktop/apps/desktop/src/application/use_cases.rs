@@ -202,4 +202,5 @@ use_cases! {
     Palette(PaletteScope, PaletteWindow, PaletteEffect): palette, palette_effect;
     DataClear(ClearScope, ClearWindow, ClearDone): data_clear, clear_effect;
     System(SystemScope, SystemWindow, SystemEffect): system, system_effect;
+    Runtimes(RuntimesScope, (), RuntimesEffect): runtimes, runtimes_effect;
 }

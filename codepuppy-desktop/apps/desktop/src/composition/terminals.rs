@@ -136,6 +136,7 @@ pub(super) mod tests {
             credential_stores: Vec::new(),
             loopback_egress_proxy_port: None,
             unix_sockets: Vec::new(),
+            office_sockets: None,
         };
         let given = terms(HostTarget::MacOs, None, Path::new("/project"), Some(&way_out), |_| Some(spec)).unwrap();
         assert!(given.fence.is_some());
@@ -242,6 +243,13 @@ pub(super) mod tests {
         let line = "echo \"to=$npm_config_cache.\"; mkdir -p \"$npm_config_cache/x\" && echo made=$((0+1)).";
         let caches = ask(&terminals, first, line, "made=1.");
         assert!(caches.replace(['\r', '\n'], "").contains(&format!("to={}.", npm.display())), "{caches}");
+        // An office program that is started here finds the socket it does not start without, as in an engine.
+        let listen =
+            "socket(S, AF_UNIX, SOCK_STREAM, 0) && bind(S, sockaddr_un($ARGV[0])) && unlink($ARGV[0]) or exit 1";
+        let at = "/private/tmp/OSL_PIPE_$(id -u)_SingleOfficeIPC_$(printf %x $$)";
+        let line = format!("perl -MSocket -e '{listen}' \"{at}\" && echo listens=$((0+1)).; echo asked=$((0+1)).");
+        let told = ask(&terminals, first, &line, "asked=1.");
+        assert!(told.contains("listens=1."), "{told}");
 
         let grant = LocalDirectoryApprovals { stores: &policy, account: None };
         let rule = folder_rule(&real(&granted).unwrap(), SavedAt::parse("2026-12-24").unwrap());

@@ -871,7 +871,7 @@ mod tests {
 
     use super::*;
     use crate::encoding::decode_base64;
-    use crate::process::{ProcessPackage, Surroundings, local_process};
+    use crate::process::{AppPlaces, ProcessPackage, Surroundings, local_process};
 
     fn golden() -> Value {
         serde_json::from_str(include_str!("../../testdata/local-imports.json")).unwrap()
@@ -1015,8 +1015,13 @@ mod tests {
                 options: &BTreeMap::new(),
                 needs: &needs,
             };
-            let around =
-                Surroundings { project: "/work", version: None, credentials: &credentials, variable: &|_| None };
+            let around = Surroundings {
+                project: "/work",
+                version: None,
+                credentials: &credentials,
+                variable: &|_| None,
+                app: &AppPlaces::default(),
+            };
             let started = local_process(&entry, package, &around).unwrap().command;
             let spelled = args.iter().map(|arg| arg.replace("${NOTES_TOKEN:-TEST_KEY}", "TEST_KEY"));
             assert_eq!(started, std::iter::once("node".to_owned()).chain(spelled).collect::<Vec<_>>());

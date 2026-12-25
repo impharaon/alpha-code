@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_contracts::system::SystemFailure;
 use rune::login_item::{self, LoginItemError, LoginItemStatus};
+use rune::privacy::{self, Permission};
 use rune::{
     ClipboardContent, ClipboardImage, CopyError, FileDialogError, FileDialogOptions, LocalTime, PowerEvent, ShareError,
     Tx,
@@ -84,6 +85,30 @@ pub fn choose_place<S: 'static>(
 pub fn open_page(tx: &mut Tx, address: &str) -> bool {
     let begins = |scheme: &&str| address.get(..scheme.len()).is_some_and(|begin| begin.eq_ignore_ascii_case(scheme));
     ["https://", "http://", "mailto:"].iter().any(begins) && tx.open_url(address).is_ok()
+}
+
+/// What a program does with the screen only once the user switched it on for this application in the settings of the
+/// system.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ScreenAccess {
+    /// Reads the windows of others and acts in them.
+    Accessibility,
+    Recording,
+}
+
+/// Opens the page of the settings where the user switches `access` on. For the first of them the application is put on
+/// the list of that page as well, by which the system asks the user itself. Does nothing in a window that is not
+/// drawn on the screen.
+pub fn show_screen_access(access: ScreenAccess) {
+    let permission = match access {
+        ScreenAccess::Accessibility => Permission::Accessibility,
+        ScreenAccess::Recording => Permission::ScreenRecording,
+    };
+    if access == ScreenAccess::Accessibility {
+        privacy::request(permission, drop);
+    }
+    // Without the page the answer of the driver still says where it is.
+    privacy::open_privacy_settings(permission).ok();
 }
 
 /// The date and time the clock of the user showed at `at`. The system is asked for its time zone: never on the

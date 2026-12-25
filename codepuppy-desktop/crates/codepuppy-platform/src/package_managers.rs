@@ -36,6 +36,7 @@ use std::time::{Duration, Instant};
 use codepuppy_contracts::primitives::{Redacted, Sha256Digest};
 use serde::{Deserialize, Serialize};
 
+use crate::addon_runners::{AddonLaunch, AddonRunners};
 use crate::crypto::{OsSecretSource, constant_time_eq, mint_token, sha256};
 use crate::fs_identity::canonical_path;
 use crate::network::UserProxy;
@@ -116,6 +117,8 @@ pub struct PackageManagerSetup {
     pub own_variables: Variables,
     /// The proxy the user leaves through, asked for each time.
     pub user_proxy: fn() -> Option<UserProxy>,
+    /// The programs of the application that run an add-on, asked for each time: `None` when it has none.
+    pub addons: Arc<dyn Fn() -> Option<AddonRunners> + Send + Sync>,
 }
 
 /// What the engine writes the shell command with (`PackageManagerHelperLease`).
@@ -445,7 +448,7 @@ impl Engine {
         if command.kind != PlannedKind::Addon {
             return self.can_start(&command).then_some(command);
         }
-        let is_named_alone = !Path::new(&command.program).is_absolute() && !["uvx", "npx"].contains(&&*command.program);
+        let is_named_alone = !Path::new(&command.program).is_absolute() && !AddonRunners::are_for(&command.program);
         if is_named_alone {
             // What the shell finds first may have been put there by anybody in the fence.
             let variables = self.variables(&command, None);
@@ -471,8 +474,11 @@ impl Engine {
         let executable = match command.kind {
             PlannedKind::Install => return installer::installer(program, argv, cwd, &variables, installations),
             PlannedKind::Homebrew => homebrew::brew(program, cwd, &variables, installations)?,
-            // The runners of the application would run these two, and there are none.
-            PlannedKind::Addon if program == "uvx" || program == "npx" => return None,
+            PlannedKind::Addon if AddonRunners::are_for(program) => {
+                let AddonLaunch { executable, args, variables } =
+                    (self.setup.addons)()?.launch(program, argv, variables)?;
+                return Some(Launch { executable, args, variables });
+            }
             PlannedKind::Addon => PathBuf::from(program),
         };
         Some(Launch { executable, args: argv.iter().map(OsString::from).collect(), variables })

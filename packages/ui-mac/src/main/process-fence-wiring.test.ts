@@ -30,7 +30,7 @@ import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { mockElectron } from "../../test-component/electron-mock"
 import { CODEPUPPY_OFFICE_CONNECTORS, codepuppyOfficeInstallCommand, type CodePuppyOfficeFormat } from "../../../ext/host/shared/office-advisories"
-import { buildOfficeRuntime, OFFICE_READER_SAMPLE_SCRIPT } from "../../scripts/build-office-runtime"
+import { buildOfficeRuntime, OFFICE_READER_SAMPLE_SCRIPT } from "../../../ext/scripts/build-office-runtime"
 import { startEgressPolicyProxy, type EgressLogRecord, type EgressProxyHandle } from "./network-egress-proxy"
 import { PACKAGE_MANAGERS_DIRNAME, renderProcessFenceProfile, resolveEngineRoots } from "../../../ext/host/main/process-fence-profile"
 import { packageStoreFixture, seedInstalledPackage } from "../../test-component/package-store-fixture"
@@ -220,7 +220,7 @@ describe.skipIf(!darwin)("#1504 Office cache under the unchanged process fence",
     for (const connector of CODEPUPPY_OFFICE_CONNECTORS) {
       commands.set(connector.format, [
         "uv", "run", "--no-project", ...LEGACY_UV_PINS[connector.format].flatMap((pin) => ["--with", pin]),
-        resolve(import.meta.dir, "../../resources/office-mcp/server.py"), connector.format, "{workspace}",
+        resolve(import.meta.dir, "../../../ext/resources/office-mcp/server.py"), connector.format, "{workspace}",
       ])
       await seedInstalledPackage({ id: connector.catalogId, name: connector.name, kind: "mcp", origin: "catalog", version: "1.0.0", leaf: { type: "local", command: commands.get(connector.format)!, timeout: 5000 } }, isolated.XDG_STATE_HOME)
     }
@@ -349,7 +349,7 @@ describe.skipIf(!darwin)("#1504 Office cache under the unchanged process fence",
     const withoutUv = { ...env, PATH: "/usr/bin:/bin" }
     for (const connector of CODEPUPPY_OFFICE_CONNECTORS) {
       const template = codepuppyOfficeInstallCommand(connector.format).map((argument) =>
-        argument.replace("{codepuppyResources}/office-runtime", runtime).replace("{codepuppyResources}", resolve(import.meta.dir, "../../resources")),
+        argument.replace("{codepuppyResources}/office-runtime", runtime).replace("{codepuppyResources}", resolve(import.meta.dir, "../../../ext/resources")),
       )
       expect(template.slice(0, 3)).toEqual([join(runtime, "bin", "python3"), "-I", "-B"])
       const creation = Bun.spawn(["/usr/bin/sandbox-exec", "-p", profile, template[0]!, "-I", "-B", "-c", OFFICE_READER_SAMPLE_SCRIPT, workspace, JSON.stringify([connector.format])], { cwd: workspace, env: withoutUv, stdout: "pipe", stderr: "pipe" })

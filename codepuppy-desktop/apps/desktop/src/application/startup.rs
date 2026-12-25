@@ -626,6 +626,7 @@ impl DesktopHost {
         // Nothing due starts any more.
         core.kernel.ticker = None;
         core.system.updates().stop();
+        core.runtimes.stop();
         core.take_back_sends(|_| true);
         core.store_unsent();
         // Engines go first: a lane may be waiting for one. The lanes keep working meanwhile.

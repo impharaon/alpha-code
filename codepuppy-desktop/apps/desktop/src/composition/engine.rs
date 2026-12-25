@@ -10,6 +10,7 @@
 //! [`CommandEngineActivator`] is enough, through [`EngineLauncher`].
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
@@ -40,6 +41,7 @@ use codepuppy_engine::{
     EngineApproval, EngineConnectionHandle, EngineElicitation, EngineLiveNotification, EngineReadError,
     LiveModelsFileAdapter, RegistersFor, UnattendedDelivery,
 };
+use codepuppy_extensions::process::AppPlaces;
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegisteredFor, RegistrationSource, StoredModels};
 use codepuppy_permissions::ApprovalReplyPort;
 use codepuppy_platform::{ProcessSpec, ProcessSupervisor, ReleaseOutcome, StopOutcome, SupervisedId};
@@ -48,6 +50,7 @@ use codepuppy_session::{
     CallKind, CallsUnread, ChatListing, ControlFailure, ElicitationReply, EngineControl, EngineControlPort,
     PromptReceipt, PromptReconcilePort, PromptTransportPort, ReconcileOutcome, SentCommand, SlashCall, send_prepared,
 };
+use codepuppy_settings::runtimes::RuntimesPort;
 use codepuppy_workspace::{ToolWrite, TurnPatches};
 
 use super::PlatformWriteHardening;
@@ -299,6 +302,20 @@ pub trait EngineActivatorPort: Send + Sync {
     /// (`publishPluginEnvironment` of `packages/ui-mac/src/main/plugin-package-data.ts`).
     fn variable(&self, _instance: EngineInstanceId, _name: &str) -> Option<String> {
         None
+    }
+    /// The folder of the packages the installation of the engine comes with.
+    fn preinstalled_packages(&self) -> Option<PathBuf> {
+        None
+    }
+    /// The large parts the installation of the engine fetches. An activator that runs no installation of its own
+    /// has none.
+    fn runtimes(&self) -> Option<Arc<dyn RuntimesPort>> {
+        None
+    }
+    /// What the installation of the engine has for `connector`. An activator that runs no installation of its
+    /// own has nothing.
+    fn app_places(&self, _instance: EngineInstanceId, _connector: &str) -> AppPlaces {
+        AppPlaces::default()
     }
 }
 
@@ -1036,6 +1053,22 @@ impl LazyEngine {
     pub(crate) fn variable_of(&self, generation: EngineGeneration, name: &str) -> Option<String> {
         let engine = self.generations.instances().get(&generation).and_then(|instance| instance.engine);
         engine.and_then(|engine| self.activator.variable(engine, name))
+    }
+
+    /// The folder of the packages the installation comes with.
+    pub(crate) fn preinstalled_packages(&self) -> Option<PathBuf> {
+        self.activator.preinstalled_packages()
+    }
+
+    /// The large parts the installation fetches.
+    pub(crate) fn runtimes(&self) -> Option<Arc<dyn RuntimesPort>> {
+        self.activator.runtimes()
+    }
+
+    /// What the installation the engine of `generation` runs from has for `connector`.
+    pub(crate) fn app_places_in(&self, generation: EngineGeneration, connector: &str) -> AppPlaces {
+        let engine = self.generations.instances().get(&generation).and_then(|instance| instance.engine);
+        engine.map(|engine| self.activator.app_places(engine, connector)).unwrap_or_default()
     }
 
     /// Stops the engine of `key` if it would call models the way the account did before, write where the user no

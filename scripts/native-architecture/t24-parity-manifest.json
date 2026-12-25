@@ -1038,7 +1038,7 @@
       "provenBy": "codepuppy-desktop/tests/scenarios/hc05_full_journey.rs::one_user_goes_from_the_first_start_to_a_scheduled_run",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "单次与本次会话的授权和立即停止可用。候选包没有随带电脑操作驱动，所以没有真的操作过屏幕。锁屏不会结束授权。"
+      "gap": "单次与本次会话的授权和立即停止可用。候选包随带电脑操作驱动，用到时才启动；在没有「辅助功能」和「屏幕录制」权限的电脑上，它说明缺哪一项，系统不会弹框。没有在给了权限的电脑上操作过屏幕。锁屏不会结束授权。"
     },
     {
       "id": "ipc.workspace",
@@ -1368,7 +1368,7 @@
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "macOS 上 Word、Excel、PowerPoint 和 PDF 按原来的版式画出，画不出时改为提取出来的文字。没有用 LibreOffice 的高保真预览。还原版式的页面已列入候选包的文件，还没有用带着它的候选包走过。候选包没有随带 Office 连接器和文档运行时。"
+      "gap": "macOS 上 Word、Excel、PowerPoint 和 PDF 按原来的版式画出，画不出时改为提取出来的文字。没有用 LibreOffice 的高保真预览。还原版式的页面已列入候选包的文件，还没有用带着它的候选包走过。Office 连接器和文档运行时已经随带：对话里能读写 Word 和 Excel，用 LibreOffice 画出页面来检查、重算表格。网页和 HTML 设计稿不能这样画成图片。"
     },
     {
       "id": "ipc.raster",
@@ -1550,12 +1550,13 @@
         "codepuppy-desktop/apps/desktop/src/application/customization.rs::the_abilities_of_the_engine_are_changed_on_the_page_and_stay_so",
         "codepuppy-desktop/tests/scenarios/conversation_engine.rs::what_is_changed_about_the_extensions_counts_without_a_new_start",
         "codepuppy-desktop/tests/scenarios/wave2_extensions_automation_cloud.rs::the_packages_ledger_admits_installs_enables_tombstones_and_recovers",
-        "codepuppy-desktop/crates/codepuppy-platform/src/package_managers/tests.rs::what_was_planned_runs_once_outside_with_its_words_its_input_and_its_exit_code"
+        "codepuppy-desktop/crates/codepuppy-platform/src/package_managers/tests.rs::what_was_planned_runs_once_outside_with_its_words_its_input_and_its_exit_code",
+        "codepuppy-desktop/crates/codepuppy-platform/src/package_managers/tests.rs::the_installation_an_extension_declares_runs_on_the_programs_of_the_application"
       ],
       "provenBy": "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_customization_entry_installs_signs_in_quarantines_and_removes",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "安装状态、包和单个组件的开关、更新、卸载、选项、信任、宿主代码授权、隔离和内置能力的开关可用。没有代次回滚、残留清理、占用查看、运行时安装和诊断导出。项目信任给出后不能在页面上收回。扩展声明的 `uvx`、`npx` 安装命令留在围栏里运行，因为应用不带这两个程序。",
+      "gap": "安装状态、包和单个组件的开关、更新、卸载、选项、信任、宿主代码授权、隔离和内置能力的开关可用。没有代次回滚、残留清理、占用查看和诊断导出。文档转换组件和本地语音识别模型的状态、下载和停止已经接好，设置的“运行环境”页还没有显示这两行。项目信任给出后不能在页面上收回。",
       "justification": "改动会自动排到下一代引擎，中断的安装在启动时就处理完，都不用用户操作。`ext-factory-skill-ids` 在旧端一直返回空列表。",
       "absentInNative": ["residuals_check", "list_generations"]
     },
@@ -1711,7 +1712,7 @@
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "登录、测试、凭据和跟随包的开关可用。登录只连过测试服务，没有真实的 OAuth 服务。没有 MCP 任务的查看与取消、工具图标、启动诊断和重置 OAuth 客户端。单独添加或删除连接器只能改配置原文，等待中的登录没有取消按钮。候选包上只走过本机进程连接器，没有走过登录、测试和停用。",
+      "gap": "登录、测试、凭据和跟随包的开关可用。登录只连过测试服务，没有真实的 OAuth 服务。没有 MCP 任务的查看与取消、工具图标、启动诊断和重置 OAuth 客户端。单独添加或删除连接器只能改配置原文，等待中的登录没有取消按钮。目录里用 `npx` 和 `uvx` 启动的连接器只用应用自带的 Node 和 Python 就能启动，用容器启动的不能。候选包上只走过本机进程连接器，没有走过登录、测试和停用。",
       "justification": "登录由宿主自己发起并等待，没有页面要回报结果。",
       "absentInNative": ["McpTask", "mcp_task"]
     },
@@ -2537,7 +2538,7 @@
       "provenBy": "codepuppy-desktop/tests/scenarios/own_program.rs::the_licences_are_the_ones_the_application_carries",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "三项都能打开：macOS 的「关于」是系统面板，其他系统是窗口里的对话框。开源声明读安装包里的 NOTICE.txt，这个分支打的包还没有这份文件；Rust 依赖的许可只列在 SBOM 里，声明里没有。"
+      "gap": "三项都能打开：macOS 的「关于」是系统面板，其他系统是窗口里的对话框。开源声明读安装包里的 NOTICE.txt；Rust 依赖的许可只列在 SBOM 里，声明里没有。"
     },
     {
       "id": "native.pages",
@@ -4176,8 +4177,8 @@
       "class": "previously-gapped",
       "proofSide": "engine-ts",
       "evidenceLevel": "②",
-      "closure": "没有关闭。候选包写入空的 `office-mcp/tools.json`，没有随带 Office 连接器，所以没有工具可以提前列出。",
-      "gap": "要先决定是否随包提供 Office 连接器，才能在原生上验证。"
+      "closure": "候选包随带的连接器按 `office-mcp/tools.json` 列出工具，不用先启动。候选包用例 `the_connectors_of_the_application_run_once_they_are_used` 核对过：六个都可以选用时一个也没有运行，调用 Excel 只启动 Excel。",
+      "gap": "这条用例要有候选包才能运行，由 `verify-services.ts` 执行，本清单还没有引用它的记录。Office 连接器启动后列出的工具与清单不同时怎样处理，只有引擎侧用例。"
     },
     {
       "id": "mcp-generation-changed-call",

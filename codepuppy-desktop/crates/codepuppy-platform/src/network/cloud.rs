@@ -31,7 +31,7 @@ use codepuppy_cloud::{
     ArtifactRef, CloudAnswer, CloudFailure, CloudRoute, CloudTransportPort, DirectCloudHttpRequest, HttpMethod,
     ReconcileFinding,
 };
-use codepuppy_contracts::entities::{AccountEpoch, CloudAuthMode, CloudJobId, RequestId};
+use codepuppy_contracts::entities::{AccountEpoch, CloudAuthMode, CloudJobId, CloudScheduleId, RequestId};
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, Redacted};
 use serde_json::Value;
 
@@ -42,6 +42,8 @@ use crate::network::{ambiguity, percent_encode};
 
 /// Default deadline of one cloud request.
 pub const DEFAULT_CLOUD_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long the page of the account waits for what it shows (`packages/ui-mac/src/main/codepuppy-account.ts`).
+const DISPLAY_READ_TIMEOUT: Duration = Duration::from_secs(8);
 /// Longest `error.code` kept from a refusal body.
 const MAX_ERROR_CODE_BYTES: usize = 128;
 
@@ -51,6 +53,8 @@ enum PathSegment {
     Fixed(String),
     /// The addressed job (`{job}`).
     Job,
+    /// The addressed schedule (`{schedule}`).
+    Schedule,
     /// The request id of a reconciliation (`{request_id}`).
     RequestId,
 }
@@ -75,6 +79,7 @@ impl CloudPath {
             .split('/')
             .map(|segment| match segment {
                 "{job}" => Ok(PathSegment::Job),
+                "{schedule}" => Ok(PathSegment::Schedule),
                 "{request_id}" => Ok(PathSegment::RequestId),
                 fixed
                     if !fixed.is_empty()
@@ -90,13 +95,19 @@ impl CloudPath {
         Ok(Self { segments })
     }
 
-    fn render(&self, job: Option<&CloudJobId>, request: Option<&RequestId>) -> Option<String> {
+    fn render(
+        &self,
+        job: Option<&CloudJobId>,
+        schedule: Option<&CloudScheduleId>,
+        request: Option<&RequestId>,
+    ) -> Option<String> {
         let mut out = String::new();
         for segment in &self.segments {
             out.push('/');
             match segment {
                 PathSegment::Fixed(text) => out.push_str(text),
                 PathSegment::Job => out.push_str(&percent_encode(job?.as_str())),
+                PathSegment::Schedule => out.push_str(&percent_encode(schedule?.as_str())),
                 PathSegment::RequestId => out.push_str(&percent_encode(request?.as_str())),
             }
         }
@@ -135,15 +146,15 @@ impl CloudRouteTable {
 
     /// The routes the desktop baseline sends (`packages/ui-mac/src/main/cloud-native-tools.ts`
     /// with `CODEPUPPY_PATHS` of `packages/ext/host/shared/codepuppy-config.ts`): the five synchronous tools on
-    /// the platform gateway, account status and the jobs API on the cloud endpoint, and the chat
-    /// archive on the website. Video understanding is a job whose clip travels with its envelope;
-    /// the gateway's `/v1/tools/video` serves its own jobs only. The wallet session belongs to the
-    /// account gateway. The ledger page and the reconciliation lookup stay unmapped: the cloud has
-    /// no read of a job by its request id, and an address it does not know would pass for one that
-    /// says nothing was received.
+    /// the platform gateway, account status and the jobs API on the cloud endpoint, what the account
+    /// has and its ledger on the account service, and the chat archive on the website. Video
+    /// understanding is a job whose clip travels with its envelope; the gateway's `/v1/tools/video`
+    /// serves its own jobs only. The wallet session belongs to the account gateway. The
+    /// reconciliation lookup stays unmapped: the cloud has no read of a job by its request id, and
+    /// an address it does not know would pass for one that says nothing was received.
     pub fn desktop_baseline() -> Self {
         let mut table = Self::new();
-        let entries: [(CloudRoute, EndpointKey, &str); 12] = [
+        let entries: [(CloudRoute, EndpointKey, &str); 20] = [
             (CloudRoute::WebSearch, EndpointKey::Platform, "/v1/tools/web_search"),
             (CloudRoute::WebFetch, EndpointKey::Platform, "/v1/tools/web_fetch"),
             (CloudRoute::Vision, EndpointKey::Platform, "/v1/tools/vision"),
@@ -154,6 +165,14 @@ impl CloudRouteTable {
             (CloudRoute::JobStatus, EndpointKey::Cloud, "/v1/cloud/jobs/{job}"),
             (CloudRoute::JobCancel, EndpointKey::Cloud, "/v1/cloud/jobs/{job}/cancel"),
             (CloudRoute::VideoUnderstand, EndpointKey::Cloud, "/v1/cloud/jobs"),
+            (CloudRoute::JobFiles, EndpointKey::Cloud, "/v1/cloud/jobs/{job}/artifacts"),
+            (CloudRoute::FiredJobs, EndpointKey::Cloud, "/v1/cloud/jobs"),
+            (CloudRoute::Schedules, EndpointKey::Cloud, "/v1/cloud/schedules"),
+            (CloudRoute::ScheduleMake, EndpointKey::Cloud, "/v1/cloud/schedules"),
+            (CloudRoute::ScheduleChange, EndpointKey::Cloud, "/v1/cloud/schedules/{schedule}"),
+            (CloudRoute::ScheduleEnd, EndpointKey::Cloud, "/v1/cloud/schedules/{schedule}"),
+            (CloudRoute::AccountOverview, EndpointKey::Account, "/v1/account/summary"),
+            (CloudRoute::LedgerPage, EndpointKey::Account, "/v1/billing/transactions"),
             (CloudRoute::ArchiveTurn, EndpointKey::Web, "/api/chat-archive/turns"),
             (CloudRoute::ArchiveKeywords, EndpointKey::Web, "/api/chat-archive/keywords"),
         ];
@@ -213,6 +232,7 @@ struct Target<'a> {
     route: CloudRoute,
     endpoint: &'a CloudEndpoint,
     job: Option<&'a CloudJobId>,
+    schedule: Option<&'a CloudScheduleId>,
     request_id: &'a RequestId,
 }
 
@@ -244,7 +264,7 @@ impl PlatformCloudTransport {
         let path = target
             .endpoint
             .path
-            .render(target.job, Some(target.request_id))
+            .render(target.job, target.schedule, Some(target.request_id))
             .ok_or(CloudFailure::ContractIncompatible)?;
         let mut text = format!("{}{path}", endpoints.get(target.endpoint.base).as_str());
         if !query.is_empty() {
@@ -258,7 +278,11 @@ impl PlatformCloudTransport {
         let url = HttpUrl::parse(&text).map_err(|_| CloudFailure::ContractIncompatible)?;
         let bearer =
             self.credentials.bearer(target.epoch, target.auth, target.route).ok_or(CloudFailure::Unauthorized)?;
-        HttpRequest::new(verb, url, self.timeout)
+        let timeout = match target.route {
+            CloudRoute::AccountOverview | CloudRoute::LedgerPage => self.timeout.min(DISPLAY_READ_TIMEOUT),
+            _ => self.timeout,
+        };
+        HttpRequest::new(verb, url, timeout)
             .header("Accept", "application/json")
             .and_then(|request| request.header("X-Request-Id", target.request_id.as_str()))
             .and_then(|request| request.bearer(bearer.clone()))
@@ -324,6 +348,8 @@ impl CloudTransportPort for PlatformCloudTransport {
         let verb = match request.method() {
             HttpMethod::Get => HttpVerb::Get,
             HttpMethod::Post => HttpVerb::Post,
+            HttpMethod::Patch => HttpVerb::Patch,
+            HttpMethod::Delete => HttpVerb::Delete,
         };
         let target = Target {
             epoch: request.epoch(),
@@ -331,6 +357,7 @@ impl CloudTransportPort for PlatformCloudTransport {
             route: request.route(),
             endpoint,
             job: request.job(),
+            schedule: request.schedule(),
             request_id: request.request_id(),
         };
         let incompatible = || MutationFailure::definite(CloudFailure::ContractIncompatible);
@@ -338,7 +365,7 @@ impl CloudTransportPort for PlatformCloudTransport {
         if let Some(key) = request.idempotency_key() {
             http = http.header("Idempotency-Key", key.as_str()).map_err(|_| incompatible())?;
         }
-        if verb == HttpVerb::Post {
+        if matches!(verb, HttpVerb::Post | HttpVerb::Patch) {
             let body = if upload::uploads(request.route()) {
                 upload::body(request, &bearer, self.uploads.as_ref()).ok_or_else(incompatible)?
             } else {
@@ -368,6 +395,7 @@ impl CloudTransportPort for PlatformCloudTransport {
             route: reconcile.credential_of,
             endpoint: &reconcile.endpoint,
             job: None,
+            schedule: None,
             request_id: request,
         };
         let Ok((http, _)) = self.build(&target, HttpVerb::Get, &[]) else { return unreachable };

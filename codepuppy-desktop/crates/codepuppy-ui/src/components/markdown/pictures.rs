@@ -117,7 +117,7 @@ impl Page<'_> {
         let palette = self.draw.palette();
         let all = 0..image.words.len();
         let looks = image.looks.iter().map(|look| (all.clone(), *look)).collect();
-        let (spans, _) = self.looks(&Words { looks, ..Words::default() });
+        let (spans, _) = self.looks(&Words { looks, ..Words::default() }, style.size);
         let mark = InlineBox::new(BROKEN, BROKEN).align(InlineAlign::TextCenter);
         let (width, height) = measure_inline(&image.words, &spans, &[(0, mark)], style, room);
         let words = rich(&*image.words, spans).font(style).wrap_anywhere().a11y_hidden();

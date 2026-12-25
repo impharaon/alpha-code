@@ -1,10 +1,10 @@
-//! Default channel data root and XDG bases from the user's environment (ADR-053).
+//! Default channel data root and the folders of the user from their environment (ADR-053).
 //! This is the only place that reads the home directory and XDG variables.
 
 use std::io;
 use std::path::{Path, PathBuf};
 
-use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, LayoutError, XdgEnvironment};
+use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, LayoutError};
 
 use crate::hardening::{owner_only_effective, restrict_directory_to_owner};
 
@@ -34,13 +34,14 @@ fn absolute_var(name: &str) -> Option<PathBuf> {
     std::env::var_os(name).map(PathBuf::from).filter(|path| path.is_absolute())
 }
 
-fn home() -> Result<PathBuf, PlatformError> {
+/// The home of the user who runs this process, as it was given to it: everything of the application lies below
+/// it.
+pub fn user_home() -> Result<PathBuf, PlatformError> {
     absolute_var("HOME").or_else(|| absolute_var("USERPROFILE")).ok_or(PlatformError::HomeUnknown)
 }
 
 /// Where Windows keeps what is this user's on this computer only: the same directory in every shell of
 /// theirs, which the temporary one is not.
-#[cfg(any(not(unix), test))]
 pub(crate) fn local_data_dir() -> Option<PathBuf> {
     absolute_var("LOCALAPPDATA").or_else(|| Some(absolute_var("USERPROFILE")?.join("AppData").join("Local")))
 }
@@ -48,14 +49,27 @@ pub(crate) fn local_data_dir() -> Option<PathBuf> {
 /// Per-channel application data directory of this operating system.
 pub fn default_data_root(channel: BuildChannel) -> Result<DataRootLayout, PlatformError> {
     let base = if cfg!(target_os = "macos") {
-        home()?.join("Library").join("Application Support")
+        user_home()?.join("Library").join("Application Support")
     } else if cfg!(target_os = "windows") {
-        absolute_var("APPDATA").map_or_else(|| home().map(|home| home.join("AppData").join("Roaming")), Ok)?
+        absolute_var("APPDATA").map_or_else(|| user_home().map(|home| home.join("AppData").join("Roaming")), Ok)?
     } else {
-        absolute_var("XDG_CONFIG_HOME").map_or_else(|| home().map(|home| home.join(".config")), Ok)?
+        absolute_var("XDG_CONFIG_HOME").map_or_else(|| user_home().map(|home| home.join(".config")), Ok)?
     };
     let root = DataRoot::new(base.join(native_data_dir(channel)))?;
     Ok(DataRootLayout { channel, root })
+}
+
+/// Where a newer release of the application waits until it is put in place. It is outside the data root: a
+/// clear takes nothing of it, and what the system removes there is fetched again.
+pub fn updates_dir(channel: BuildChannel) -> Result<PathBuf, PlatformError> {
+    let caches = if cfg!(target_os = "macos") {
+        user_home()?.join("Library").join("Caches")
+    } else if cfg!(target_os = "windows") {
+        local_data_dir().ok_or(PlatformError::HomeUnknown)?
+    } else {
+        absolute_var("XDG_CACHE_HOME").map_or_else(|| user_home().map(|home| home.join(".cache")), Ok)?
+    };
+    Ok(caches.join(native_data_dir(channel)).join("updates"))
 }
 
 /// Failure to prepare a channel data root.
@@ -97,14 +111,20 @@ pub fn prepare_channel_root(layout: &DataRootLayout) -> Result<(), RootPreparati
     }
 }
 
-/// The user's XDG base directory variables, as reported; fallbacks belong to the storage layout.
-pub fn xdg_environment() -> Result<XdgEnvironment, PlatformError> {
-    Ok(XdgEnvironment {
-        home: home()?,
-        data_home: absolute_var("XDG_DATA_HOME"),
-        cache_home: absolute_var("XDG_CACHE_HOME"),
-        state_home: absolute_var("XDG_STATE_HOME"),
-    })
+/// Where the user told their tools to keep what is theirs; each `None` is the usual place in the home.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UserFolders {
+    pub config: Option<PathBuf>,
+    pub cache: Option<PathBuf>,
+    pub bun: Option<PathBuf>,
+}
+
+pub fn user_folders() -> UserFolders {
+    UserFolders {
+        config: absolute_var("XDG_CONFIG_HOME"),
+        cache: absolute_var("XDG_CACHE_HOME"),
+        bun: absolute_var("BUN_INSTALL"),
+    }
 }
 
 #[cfg(test)]

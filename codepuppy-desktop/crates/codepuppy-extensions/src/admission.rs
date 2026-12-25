@@ -58,6 +58,8 @@ pub enum InstallRefusal {
     Contradicts(&'static str),
     /// A grant the validated definition does not ask for.
     UndeclaredGrant(String),
+    /// An entry has the name of what the application brings itself.
+    NameIsOurs(String),
 }
 
 /// How the materializer says the package's files are present.

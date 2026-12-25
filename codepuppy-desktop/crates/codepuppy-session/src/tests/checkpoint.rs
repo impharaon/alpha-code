@@ -101,6 +101,43 @@ fn the_text_of_an_edited_message_is_in_the_composer_once_the_engine_took_the_cha
     assert_eq!(sessions.edit_message(&first, &mid("msg_3")), Some(revert));
 }
 
+/// The answer to an edit counts for the composer as it was when the edit was asked for. What was typed or
+/// attached since stays, and the old message can be asked for again.
+#[test]
+fn an_answer_that_comes_late_takes_nothing_that_was_written_since() {
+    type Write = fn(&mut SessionService, &DraftKey);
+    let since: [(&str, Write); 3] = [
+        ("half a thought and more", |sessions, key| {
+            let text = String::from("half a thought and more");
+            sessions.apply(Command::EditDraft { key: key.clone(), text }).unwrap();
+        }),
+        ("half a thought", |sessions, key| {
+            let file = AttachmentRef { mime: String::new(), url: String::from("file:///b.md"), filename: None };
+            sessions.apply(Command::AttachToDraft { key: key.clone(), attachment: file, content: None }).unwrap();
+        }),
+        ("", |sessions, key| {
+            sessions.apply(Command::EditDraft { key: key.clone(), text: String::new() }).unwrap();
+        }),
+    ];
+    for (text, write) in since {
+        let mut sessions = begin(None);
+        let key = key(1, Some("ses_1"));
+        compose(&mut sessions, &key);
+        let asked = sessions.edit_message(&key, &mid("msg_3"));
+        write(&mut sessions, &key);
+        let written = draft(&sessions, &key);
+        assert_eq!(written.0, text);
+        sessions.apply(Command::CheckpointAnswered { session: session("ses_1"), result: Ok(()) }).unwrap();
+        assert_eq!(draft(&sessions, &key), written);
+
+        // The chat is at the old message now. Asked for again, it is what the user wants in the composer.
+        event(&mut sessions, 11, moved(Some("msg_3")));
+        assert_eq!(sessions.edit_message(&key, &mid("msg_3")), asked);
+        sessions.apply(Command::CheckpointAnswered { session: session("ses_1"), result: Ok(()) }).unwrap();
+        assert_eq!(draft(&sessions, &key), (String::from("第二个问题"), 0));
+    }
+}
+
 #[test]
 fn an_edit_the_engine_did_not_do_leaves_the_composer_as_it_is() {
     for failure in [ControlFailure::Refused, ControlFailure::Unconfirmed, ControlFailure::EngineOffline] {

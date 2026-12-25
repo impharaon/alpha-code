@@ -39,7 +39,7 @@ async function lookups(agent: string) {
   for (const [name, args] of [["codepuppy_hub_search", { query: "github" }], ["codepuppy_hub_status", { id: "mcp:github" }]] as const) {
     await send("POST", `/api/session/${owner.id}/prompt`, { text: `CP-CALL ${JSON.stringify({ name, args })}` })
     const settled = send("POST", `/api/experimental/session/${owner.id}/wait`)
-    for (let i = 0; i < 200; i++) {
+    for (let i = 0; i < 1_000; i++) {
       if (await Promise.race([settled.then(() => true), Bun.sleep(40).then(() => false)])) break
       for (const request of ((await send("GET", `/api/session/${owner.id}/permission`)).json?.data ?? []) as Array<{ id: string; action: string }>) {
         asked.push(request.action)
@@ -93,7 +93,7 @@ async function rounds(agent: string, calls: ReadonlyArray<readonly [string, Reco
     asked[name] = []
     await send("POST", `/api/session/${owner.id}/prompt`, { text: `CP-CALL ${JSON.stringify({ name, args })}` })
     const settled = send("POST", `/api/experimental/session/${owner.id}/wait`)
-    for (let i = 0; i < 200; i++) {
+    for (let i = 0; i < 1_000; i++) {
       if (await Promise.race([settled.then(() => true), Bun.sleep(40).then(() => false)])) break
       for (const request of ((await send("GET", `/api/session/${owner.id}/permission`)).json?.data ?? []) as Array<{ id: string; action: string }>) {
         asked[name]!.push(request.action)

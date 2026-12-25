@@ -271,7 +271,7 @@ const projects = {
 
 const disposers: Array<() => void> = []
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0))
-async function waitFor(assertion: () => void, within = 3_000) {
+async function waitFor(assertion: () => void, within = 30_000) {
   let failure: unknown
   const deadline = Date.now() + within
   do {

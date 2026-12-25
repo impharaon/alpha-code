@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use codepuppy_contracts::layout::ResolvedDataLayout;
+use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
 use codepuppy_workspace::{ClearLevel, WipeAuthorization};
 
 use crate::io::WriteHardening;
@@ -30,6 +30,8 @@ pub enum DataWipeError {
 #[derive(Clone)]
 pub struct DataRootWiper {
     root: PathBuf,
+    /// Where the keys of the installed packages are.
+    package_keys: PathBuf,
     hardening: Arc<dyn WriteHardening>,
 }
 
@@ -41,11 +43,39 @@ impl std::fmt::Debug for DataRootWiper {
 
 impl DataRootWiper {
     pub fn new(layout: &ResolvedDataLayout, hardening: Arc<dyn WriteHardening>) -> Self {
-        Self { root: layout.root().to_path_buf(), hardening }
+        let package_keys = layout.path(LayoutKey::PackageSecrets).to_path_buf();
+        Self { root: layout.root().to_path_buf(), package_keys, hardening }
     }
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// How many bytes [`Self::wipe`] would remove now. A link counts for nothing, like what cannot be read.
+    pub fn bytes(&self) -> u64 {
+        bytes_in(&self.root)
+    }
+
+    /// Removes the keys of the installed packages and their connectors, with whatever else is in their folder.
+    /// They are credentials, so a clear of either level may do it.
+    pub fn wipe_package_keys(&self, _: &WipeAuthorization) -> Result<(), DataWipeError> {
+        // The folder may be a link: it goes, and what it leads to stays.
+        let gone = match fs::symlink_metadata(&self.package_keys) {
+            Ok(found) if found.is_dir() => fs::remove_dir_all(&self.package_keys),
+            Ok(_) => fs::remove_file(&self.package_keys),
+            Err(error) => Err(error),
+        };
+        match gone {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                Err(DataWipeError::Incomplete { remaining: vec![self.package_keys.clone()] })
+            }
+            _ => {
+                if let Some(folder) = self.package_keys.parent() {
+                    let _ = self.hardening.sync_directory(folder);
+                }
+                Ok(())
+            }
+        }
     }
 
     /// Removes every entry directly inside the root (directories with all they hold, files and
@@ -87,6 +117,17 @@ impl DataRootWiper {
     }
 }
 
+fn bytes_in(folder: &Path) -> u64 {
+    let entries = fs::read_dir(folder).into_iter().flatten().flatten();
+    entries
+        .map(|entry| match entry.file_type() {
+            Ok(kind) if kind.is_dir() => bytes_in(&entry.path()),
+            Ok(kind) if kind.is_file() => entry.metadata().map_or(0, |file| file.len()),
+            _ => 0,
+        })
+        .sum()
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -116,10 +157,18 @@ mod tests {
         fs::create_dir_all(root.0.join("state/memory")).unwrap();
         fs::write(root.0.join("state/memory/user-private.md"), b"- [x] one").unwrap();
         fs::write(root.0.join("settings.json"), b"{}").unwrap();
+        let key = layout.path(LayoutKey::PackageSecrets).join("package/tx-1/TOKEN");
+        fs::create_dir_all(key.parent().unwrap()).unwrap();
+        fs::write(&key, b"").unwrap();
         let wiper = DataRootWiper::new(&layout, hardening);
+        assert_eq!(wiper.bytes(), 11);
         assert_eq!(wiper.wipe(&authorize(ClearLevel::Credentials)), Err(DataWipeError::NotAuthorized));
+        for _ in 0..2 {
+            assert_eq!(wiper.wipe_package_keys(&authorize(ClearLevel::Credentials)), Ok(()));
+            assert!(!layout.path(LayoutKey::PackageSecrets).exists(), "also when there is none");
+        }
         assert!(root.0.join("settings.json").exists(), "a credentials clear does not reach the data root");
-        assert_eq!(wiper.wipe(&authorize(ClearLevel::Data)), Ok(2));
+        assert_eq!((wiper.wipe(&authorize(ClearLevel::Data)), wiper.bytes()), (Ok(3), 0));
         assert!(root.0.is_dir(), "the root itself stays");
         assert_eq!(fs::read_dir(&root.0).unwrap().count(), 0);
         assert_eq!(fs::read(neighbour.join("keep.txt")).unwrap(), b"keep");

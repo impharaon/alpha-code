@@ -4,10 +4,10 @@
 use std::collections::BTreeMap;
 
 use super::json::{Fault, Json};
-use crate::components::status::grouped;
-use crate::components::table::{CsvCell, DataCell, DataColumn, DataTable, SortBy, csv_file, order_of};
+use crate::components::table::{DataCell, DataColumn, DataTable, SortBy, order_of};
 use crate::components::{IconButton, Node};
-use crate::i18n::{I18nCatalog, Message};
+use crate::csv::{CsvField, csv_file};
+use crate::i18n::{I18nCatalog, Message, grouped_digits};
 use crate::icons::IconName;
 use crate::render::UiIntent;
 
@@ -118,19 +118,23 @@ impl Data {
         Ok(Data { columns, rows })
     }
 
-    /// The table, keyed `key`, with a button that sends `export`.
-    pub fn table(&self, key: &str, export: Option<UiIntent>) -> DataTable {
+    /// The table, keyed `key`, with the buttons that open it by itself and that save it, for as far as something
+    /// is sent for them.
+    pub fn table(&self, key: &str, open: Option<UiIntent>, export: Option<UiIntent>) -> DataTable {
         let columns = self.columns.iter().map(|column| {
             let head = DataColumn::new(column.label.clone());
             let head = if column.is_end { head.end() } else { head };
             if column.is_sortable { head.sortable() } else { head }
         });
-        let button = export.map(|export| {
-            let button = IconButton::new(format!("{key}:export"), IconName::Download, Message::AnswerTableExport);
-            Node::from(button.sm().press(export))
+        let buttons = [
+            (open, "open", IconName::Maximize, Message::AnswerOpenBlock),
+            (export, "export", IconName::Download, Message::AnswerTableExport),
+        ];
+        let buttons = buttons.into_iter().filter_map(|(press, part, icon, name)| {
+            Some(Node::from(IconButton::new(format!("{key}:{part}"), icon, name).sm().press(press?)))
         });
         let table = DataTable::new(key.to_owned(), Message::AnswerTable, columns).dense().selectable();
-        let table = table.actions(button.into_iter().collect());
+        let table = table.actions(buttons.collect());
         self.rows.iter().fold(table, |table, row| table.row(row.iter().map(Cell::drawn)))
     }
 
@@ -144,9 +148,8 @@ impl Data {
             }
             _ => (0..self.rows.len()).collect(),
         };
-        let heads = self.columns.iter().map(|column| CsvCell::from(&*column.label)).collect();
         let rows = order.into_iter().map(|row| self.rows[row].iter().map(Cell::written).collect());
-        csv_file(std::iter::once(heads).chain(rows).collect::<Vec<Vec<_>>>())
+        csv_file(self.columns.iter().map(|column| column.label.clone()), rows)
     }
 }
 
@@ -174,12 +177,12 @@ impl Cell {
         }
     }
 
-    fn written(&self) -> CsvCell {
+    fn written(&self) -> CsvField {
         match self {
-            Self::Empty => CsvCell::Empty,
-            Self::Is(is) => is.to_string().into(),
+            Self::Empty => CsvField::Words(String::new()),
+            Self::Is(is) => CsvField::Words(is.to_string()),
             Self::Number(number) => (*number).into(),
-            Self::Words(words) => (&**words).into(),
+            Self::Words(words) => CsvField::Words(words.clone()),
         }
     }
 }
@@ -206,7 +209,7 @@ fn shown(number: f64) -> String {
     let digits = String::from_utf8_lossy(&digits);
     let (whole, places) = digits.split_at(digits.len() - 3);
     let places = places.trim_end_matches('0');
-    format!("{sign}{}{}{places}", grouped(whole), if places.is_empty() { "" } else { "." })
+    format!("{sign}{}{}{places}", grouped_digits(whole), if places.is_empty() { "" } else { "." })
 }
 
 #[cfg(test)]

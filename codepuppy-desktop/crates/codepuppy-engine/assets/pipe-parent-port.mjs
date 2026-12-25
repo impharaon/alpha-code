@@ -42,6 +42,10 @@ const entry = process.argv.at(-1)
 
 // How this process was started is no setting for the shells and servers the engine starts.
 delete process.env.ELECTRON_RUN_AS_NODE
+// Nor are the options the user has for their own programs one of this process, which some would keep from
+// starting: those it starts get them back.
+if (process.env.CODEPUPPY_NODE_OPTIONS !== undefined) process.env.NODE_OPTIONS = process.env.CODEPUPPY_NODE_OPTIONS
+delete process.env.CODEPUPPY_NODE_OPTIONS
 
 // Everything printed goes to stderr: one stray byte on stdout would break the frame stream.
 Object.defineProperty(process, "stdout", { configurable: true, get: () => process.stderr })
@@ -196,6 +200,7 @@ const WHOLE = new Set([
   "codepuppy.hub.install.request",
   "codepuppy.network.attached",
   "codepuppy.network.snapshot",
+  "codepuppy.reload.report",
   "codepuppy.reload.request",
   "codepuppy.video.understand",
   "codepuppy.video.understand.reply",
@@ -235,7 +240,7 @@ port.postMessage = (message) => {
   if (ANSWERS_THE_HOST.has(type)) return control(type, Number(message.id), message)
   // Its string stays in the message, and the answer brings it back.
   if (typeof message.id === "string") return control(type, pipeId("named", ++namedRequests), message)
-  if (!Number.isSafeInteger(message.id)) return notice(type, message)
+  if (!Number.isSafeInteger(message.id)) return notice(type, WHOLE.has(type) ? { message } : message)
   const id = pipeId(type.split(".", 2).join("."), message.id)
   if (WHOLE.has(type)) return control(type, id, { message: { ...message, id } })
   if (type === "codepuppy.skill-consent.request") return control(type, id, { ...hexSkill(message), id })
@@ -566,8 +571,10 @@ function receiveControl(payload) {
       return deliver(body.message)
     case "egress-proxy": {
       const direct = [...new Set([...LOOPBACK, ...body.bypass])].join(",")
-      const environment = { HTTPS_PROXY: body.proxyUrl, HTTP_PROXY: body.proxyUrl, NO_PROXY: direct, no_proxy: direct }
-      return deliver({ type: kind, environment })
+      // curl reads the proxy of an unencrypted address from the small name only.
+      const names = body.proxyUrl ? ["HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"] : []
+      const proxied = Object.fromEntries(names.map((name) => [name, body.proxyUrl]))
+      return deliver({ type: kind, environment: { ...proxied, NO_PROXY: direct, no_proxy: direct } })
     }
     case "write-probe":
       return deliver({ type: kind, id: requestId, directory: body.directory })

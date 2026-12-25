@@ -7,8 +7,9 @@ import http from "node:http"
 import net from "node:net"
 import { isAbsolute, join, relative } from "node:path"
 import { fileURLToPath } from "node:url"
-import { BUILD_MARK, senderOf, runningProblems, turnProblems, type RunningEngine, type SeenRequest } from "./builds"
-import { ENGINE_FILES, RUNTIME_MANIFEST } from "./candidate"
+import { homeVariables } from "../test-isolation/home"
+import { BUILD_MARK, runningProblems, turnProblems, type RunningEngine, type SeenRequest } from "./builds"
+import { ENGINE_FILES, RUNTIME_MANIFEST, RUST_SDK } from "./candidate"
 import { repository } from "./engine-runtime"
 import type { RuntimeManifest } from "./sbom"
 
@@ -32,7 +33,7 @@ async function modelServer(note: string) {
     let body = ""
     request.on("data", (part) => (body += part))
     request.on("end", () => {
-      requests.push({ request: `${request.method} ${request.url}`, userAgent: String(request.headers["user-agent"]), sentBy: senderOf(request.headers), body })
+      requests.push({ request: `${request.method} ${request.url}`, userAgent: String(request.headers["user-agent"]), body })
       if (!request.url?.endsWith("/v1/chat/completions")) return void response.writeHead(404).end()
       response.writeHead(200, { "content-type": "text/event-stream" })
       const last = (JSON.parse(body) as { messages: { role: string; content: unknown }[] }).messages.at(-1)
@@ -95,13 +96,17 @@ const childProfile = (sandbox: string, denied: readonly string[], proxy: number)
  */
 const selfReport = (file: string) => `
 import { renameSync, writeFileSync } from "node:fs"
+import { createRequire } from "node:module"
 process.on("SIGUSR2", () => {
   process.report.excludeNetwork = true
   const { sharedObjects } = process.report.getReport()
   const { node, electron } = process.versions
   const mark = globalThis[Symbol.for(${JSON.stringify(BUILD_MARK)})]
+  // The module the engine loaded, and not one of its own: only what is loaded already is asked.
+  const rust = sharedObjects.find((name) => ${RUST_SDK}.test(name))
+  const asked = rust ? createRequire(rust)(rust).opened() : null
   const file = ${JSON.stringify(file)}
-  writeFileSync(file + ".part", JSON.stringify({ program: process.execPath, node, electron: electron ?? null, entry: process.argv.at(-1), mark: mark ?? null, libraries: sharedObjects }))
+  writeFileSync(file + ".part", JSON.stringify({ program: process.execPath, node, electron: electron ?? null, entry: process.argv.at(-1), mark: mark ?? null, libraries: sharedObjects, asked }))
   renameSync(file + ".part", file)
 })
 `
@@ -222,7 +227,7 @@ export async function driveEngine(input: DriveInput) {
 
   const bridge = readFileSync(join(repository, "codepuppy-desktop/crates/codepuppy-engine/assets/pipe-parent-port.mjs"), "utf8")
   const loopback = "127.0.0.1,localhost,::1"
-  const env = { HOME: home, PATH: "/usr/bin:/bin:/usr/sbin:/sbin", TMPDIR: at("tmp"), NODE_PATH: "", HTTP_PROXY: proxyUrl, HTTPS_PROXY: proxyUrl, NO_PROXY: loopback, no_proxy: loopback }
+  const env = { ...homeVariables(home), PATH: "/usr/bin:/bin:/usr/sbin:/sbin", TMPDIR: at("tmp"), NODE_PATH: "", HTTP_PROXY: proxyUrl, HTTPS_PROXY: proxyUrl, NO_PROXY: loopback, no_proxy: loopback }
   mkdirSync(env.TMPDIR)
   const report = join(env.TMPDIR, "running.json")
   const probe = `data:text/javascript,${encodeURIComponent(selfReport(report))}`

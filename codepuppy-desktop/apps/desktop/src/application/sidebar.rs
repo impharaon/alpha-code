@@ -1,20 +1,38 @@
 //! The sidebar of a window: what it lists, and what a press in it does.
 
-use codepuppy_ui::I18nCatalog;
+use codepuppy_ui::host::KeyPlatform;
+use codepuppy_ui::{CommandRegistry, I18nCatalog};
 
 use super::*;
+use crate::bindings::gone;
 use crate::bindings::sidebar::{CHATS_SHOWN, ChatList, Projects};
+use crate::navigation::TrailStep;
+use crate::shell::SystemAsk;
 
 impl HostCore {
-    /// What stands left of the page of `state`.
-    pub(super) fn sidebar(&self, state: &WindowState) -> Sidebar {
+    /// What stands left of the page of `window`, which is in `state`, under `settings`.
+    pub(super) fn sidebar(&self, window: WindowId, state: &WindowState, settings: &SettingsSnapshot) -> Sidebar {
         let surface = state.summary.surface;
-        match surface.mode() {
+        let keybinds = settings.ui.as_ref().map(|ui| ui.value.keybinds.clone()).unwrap_or_default();
+        let keys = CommandRegistry::from_overrides(&keybinds).spec(Command::ChatSearch, KeyPlatform::current());
+        let sidebar = match surface.mode() {
             SurfaceMode::Chat => sidebar_binding::chats(self.chat_list(state), &I18nCatalog::new(state.summary.locale)),
-            SurfaceMode::Extensions => Sidebar::named(Message::NavCustomization),
-            SurfaceMode::Automations => Sidebar::named(Message::NavAutomations),
-            SurfaceMode::Settings => sidebar_binding::settings(surface, state.parts.settings().section()),
-        }
+            SurfaceMode::Extensions => {
+                let project = self.chat_project(window).map(|(project, ..)| project);
+                let shown = state.parts.extensions().channel();
+                let language = customization::language(state.summary.locale);
+                sidebar_binding::customization(shown, self.extensions.listed(), project.as_ref(), language)
+            }
+            SurfaceMode::Automations => {
+                sidebar_binding::automations(&self.automation_side(state), self.kernel.clock.now_utc())
+            }
+            SurfaceMode::Settings => {
+                let (section, problems) = (state.parts.settings().section(), self.problems(state).len());
+                let catalog = I18nCatalog::new(state.summary.locale);
+                sidebar_binding::settings(surface, section, problems, &catalog)
+            }
+        };
+        sidebar.with_search(keys)
     }
 
     /// The projects with their chats as `state` shows them. A host without an engine knows no others than
@@ -33,16 +51,15 @@ impl HostCore {
                 false => CHATS_SHOWN,
             }
         };
-        let archived = &layout.archived_projects;
+        let (archived, now) = (&layout.archived_projects, self.kernel.clock.now_utc());
         ChatList::Known(Projects {
             listed: chats.projects(archived, shown),
             folded: &layout.folded_projects,
             expanded: part.expanded(),
             archived: archived.iter().cloned().zip(chats.folder_names(archived)).collect(),
-            shows_archived: part.shows_archived(),
             shown: state.chat.as_ref().and_then(|chat| chat.session.as_ref()),
-            now: self.kernel.clock.now_utc(),
-            offset_minutes: self.shell.offset_minutes(),
+            now,
+            offset_minutes: self.shell.offset_at(now),
         })
     }
 
@@ -64,11 +81,15 @@ impl DesktopHost {
         let target = {
             let core = self.core.borrow();
             let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-            state.presented.as_ref().and_then(|presented| presented.sidebar.target(intent)).cloned()
+            state.pressed(|drawn| drawn.sidebar.target(intent)).cloned()
         };
-        let Some(target) = target else { return Ok(()) };
+        target.map_or(Ok(()), |target| self.go_to_target(window, target))
+    }
+
+    /// Does what `target` names.
+    pub(super) fn go_to_target(&self, window: WindowId, target: SidebarTarget) -> Result<(), HostError> {
         match target {
-            SidebarTarget::Page(surface) => self.set_surface(window, surface),
+            SidebarTarget::Page(surface) => self.core.borrow_mut().enter_page(window, surface),
             SidebarTarget::Section(section) => {
                 self.set_surface(window, Surface::Settings);
                 return self.settings_intent(window, section.intent());
@@ -77,21 +98,73 @@ impl DesktopHost {
                 let before = self.core.borrow().before_settings(window);
                 self.set_surface(window, before);
             }
+            SidebarTarget::NewChat(None) => return self.go_home(window),
             SidebarTarget::NewChat(folder) => return self.go_to_chat_in(window, folder, None),
             SidebarTarget::Chat(session) => {
                 let folder = self.core.borrow().conversation.snapshot().chat_folder(&session).cloned();
                 return self.go_to_chat_in(window, folder, Some(session));
             }
+            SidebarTarget::Search => return self.core.borrow_mut().open_palette(window),
             SidebarTarget::AddProject => return self.run_command(window, Command::WorkspaceChoose),
             SidebarTarget::Rename(session) => return self.core.borrow_mut().ask_for_name(window, session),
             SidebarTarget::Copy(session) => return self.core.borrow_mut().copy_chat(window, session),
             SidebarTarget::Delete(session) => return self.core.borrow_mut().ask_to_delete(window, session),
             SidebarTarget::ShowAll(folder) => return self.core.borrow_mut().show_all_chats(window, folder),
             SidebarTarget::Arrange(change) => self.core.borrow_mut().arrange(change),
-            SidebarTarget::ToggleArchived => return self.core.borrow_mut().toggle_archived(window),
             SidebarTarget::Retry => return self.core.borrow_mut().retry_chats(window),
+            SidebarTarget::Channel(channel) => {
+                return self.customization_action(window, CustomizationAction::SelectChannel(channel));
+            }
+            SidebarTarget::Package(package) => self.core.borrow_mut().open_package(window, package),
+            SidebarTarget::RereadPackages => return self.core.borrow_mut().retry_extensions(),
+            SidebarTarget::Automation(id) => self.core.borrow_mut().select_automation(window, Some(id)),
+            SidebarTarget::NewAutomation => {
+                self.automation_action(window, AutomationAction::StartNew)?;
+                let ask = SystemAsk::Focus(feature_automation::TextInput::Sentence.key());
+                self.core.borrow_mut().windows.ask_system(window, ask);
+            }
+            SidebarTarget::Automations(filter) => {
+                return self.automation_action(window, AutomationAction::Filter(filter));
+            }
+            SidebarTarget::PauseAutomations(rest) => {
+                return self.core.borrow_mut().pause_automations(window, rest);
+            }
+            SidebarTarget::StartAtLogin(starts) => return self.core.borrow_mut().start_at_login(window, starts),
+            SidebarTarget::AllowLogin => return self.core.borrow_mut().allow_start_at_login(window),
         }
         Ok(())
+    }
+
+    /// Shows a new chat in `window` that is of no project: in the default folder, where there is one.
+    pub(super) fn go_home(&self, window: WindowId) -> Result<(), HostError> {
+        let folder = self.core.borrow().workspace.default_folder().cloned();
+        self.set_surface(window, Surface::Conversation);
+        self.go_to_chat_in(window, folder, None)
+    }
+
+    /// Shows a new chat in `window`, in the folder it is in.
+    pub(super) fn go_to_new_chat(&self, window: WindowId) -> Result<(), HostError> {
+        if self.chat(window).is_none() {
+            return self.go_home(window);
+        }
+        self.set_surface(window, Surface::Conversation);
+        self.go_to_chat_in(window, None, None)
+    }
+
+    /// Shows the chat `window` was in before the one it is in, or after it. Without any it stays.
+    pub(super) fn go_along(&self, window: WindowId, step: TrailStep) -> Result<(), HostError> {
+        let Some((folder, session)) = self.core.borrow_mut().stop_beside(window, step) else { return Ok(()) };
+        self.set_surface(window, Surface::Conversation);
+        self.go_to_chat_in(window, Some(folder), session)
+    }
+
+    /// Takes a press on the page that stands for a chat that is gone.
+    pub(super) fn gone_intent(&self, window: WindowId, intent: UiIntent) -> Result<(), HostError> {
+        match intent {
+            UiIntent::Command(gone::HOME) => self.go_home(window),
+            UiIntent::Command(gone::NEW_CHAT) => self.go_to_new_chat(window),
+            _ => Ok(()),
+        }
     }
 
     /// Shows the chat `session` in `window`, or a new one, in `folder`: the one the window is in without any.

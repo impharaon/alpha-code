@@ -10,6 +10,7 @@ use codepuppy_contracts::entities::CanonicalDirectory;
 
 use crate::directory_fence::DirectoryTargetIdentity;
 use crate::fingerprint::path_within;
+use crate::free_writes::OpenPlace;
 
 /// One protected location, by its absolute path.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -49,16 +50,22 @@ impl ProtectedLocation {
 type Kind = fn(String) -> ProtectedLocation;
 
 /// What a home keeps that runs, or is read as configuration, outside the fence: an OpenCode the user
-/// installed themselves (CF-8 to CF-10 of `process-fence-profile.ts`), and what zsh runs as it starts
-/// (W10 and W19). The history file of zsh is not among them: a terminal writes it.
-const CONFIGURATION_IN_HOME: [(Kind, &str); 6] = [
+/// installed themselves (CF-8 to CF-10 of `process-fence-profile.ts`), what zsh runs as it starts
+/// (W10 and W19) and the command of this application, installed or not. The history file of zsh is not
+/// among them: a terminal writes it.
+const CONFIGURATION_IN_HOME: [(Kind, &str); 7] = [
     (ProtectedLocation::Subtree, ".config/opencode"),
     (ProtectedLocation::Subtree, ".opencode"),
     (ProtectedLocation::Entry, "opencode.json"),
     (ProtectedLocation::Entry, "opencode.jsonc"),
     (ProtectedLocation::Subtree, ".zsh_sessions"),
     (ProtectedLocation::NamePrefix, ".zcompdump"),
+    (ProtectedLocation::Entry, ".local/bin/codepuppy"),
 ];
+
+/// The folder in a home the command that opens this application from a terminal is installed in, beside the
+/// programs of the user.
+pub const COMMAND_FOLDER_IN_HOME: &str = ".local/bin";
 
 /// The folder of an engine's data the extension reads the tool policy from (`defaultPolicyBaseDir`).
 pub const TOOL_POLICY_FOLDER: &str = "codepuppy-tool-policy";
@@ -103,10 +110,41 @@ impl ProtectedRoots {
         self
     }
 
+    /// The same with the files of this application in the user's `home` whose paths below it begin like one of
+    /// `own`, where their folder `is_there`: the jobs by which the system starts it outside of every fence. A
+    /// fence keeps the folders above what it protects from being made as well, and others keep theirs in it.
+    #[must_use]
+    pub fn with_own_files(
+        mut self,
+        home: &CanonicalDirectory,
+        own: &[String],
+        is_there: impl Fn(&str) -> bool,
+    ) -> Self {
+        let files = own.iter().map(|name| below(home, name));
+        let kept = files.filter(|file| file.rsplit_once('/').is_some_and(|(folder, _)| is_there(folder)));
+        self.configuration.extend(kept.map(ProtectedLocation::NamePrefix));
+        self
+    }
+
     /// The same with `folder`, which keeps credentials outside of every data root.
     #[must_use]
     pub fn with_credentials(mut self, folder: &CanonicalDirectory) -> Self {
         self.credentials.push(ProtectedLocation::Subtree(folder.as_str().to_owned()));
+        self
+    }
+
+    /// The same with what the user runs outside of every fence of the Homebrew in `prefix`, where there is one
+    /// (`is_there`) and its command really is `launcher`: that command, its library and the programs it
+    /// installed (#2000). Others install theirs beside them.
+    #[must_use]
+    pub fn with_homebrew(mut self, prefix: &str, launcher: &str, is_there: impl Fn(&str) -> bool) -> Self {
+        let library = format!("{}/Library/Homebrew", launcher.strip_suffix("/bin/brew").unwrap_or(prefix));
+        if is_there(&format!("{library}/brew.sh")) {
+            self.configuration.push(ProtectedLocation::Entry(format!("{prefix}/bin/brew")));
+            let folders = [library, format!("{prefix}/Cellar"), format!("{prefix}/opt")];
+            let folders = folders.into_iter().filter(|folder| is_there(folder));
+            self.configuration.extend(folders.map(ProtectedLocation::Subtree));
+        }
         self
     }
 
@@ -189,6 +227,13 @@ impl ProtectedRoots {
     /// Whether an approval may open the folder `dir` at all.
     pub fn may_open(&self, dir: &str) -> bool {
         self.standing(dir, &[]) != WriteStanding::Protected && !is_file_system(dir)
+    }
+
+    /// Whether `place`, a real place of the tools of the user whose real home is `home`, may be open without a
+    /// question: one that a link led to the home, to a data root or to what is protected is not.
+    pub fn may_be_free(&self, place: &OpenPlace, home: &str) -> bool {
+        let holds_data = self.data_roots.iter().any(|root| path_within(root.as_str(), place.path()));
+        self.may_open(place.path()) && !path_within(home, place.path()) && !holds_data
     }
 
     /// Whether `directory` is a protected location or lies in one.

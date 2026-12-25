@@ -7,7 +7,7 @@ use rune::{Beat, El, LoopSpec, Sequence, col, el, row};
 use super::draw::{Draw, pulse};
 use super::layout::{TextSize, Weight};
 use super::{ChoiceLabel, Fact, NodeKey, OptionalLabel, Part, Role, Width};
-use crate::i18n::Message;
+use crate::i18n::{Message, grouped};
 use crate::icons::{IconName, icon};
 use crate::theme::{Palette, Swatch};
 use crate::tokens::radius;
@@ -338,6 +338,8 @@ pub enum MeterLook {
     Bar,
     /// The bar alone, where the numbers are beside it already; the name and the share are read.
     Track,
+    /// Such a bar of 108 by 4 points: in a panel, under its numbers.
+    Slim,
     /// A small ring, where there is little room.
     Ring,
 }
@@ -381,6 +383,8 @@ impl Meter {
     with! {
         /// The bar alone, where the numbers are beside it already.
         fn track() => look = MeterLook::Track;
+        /// Such a bar of 108 by 4 points: in a panel, under its numbers.
+        fn slim() => look = MeterLook::Slim;
         /// A small ring, where there is little room.
         fn ring() => look = MeterLook::Ring;
         /// What the end of the first line says instead of the two numbers: `86 MB`, `16%`.
@@ -421,18 +425,6 @@ impl Meter {
             rest
         }
     }
-}
-
-/// The `digits` of a number with a comma between thousands.
-pub(super) fn grouped(digits: &str) -> String {
-    let mut shown = String::with_capacity(digits.len() + digits.len() / 3);
-    for (at, digit) in digits.chars().enumerate() {
-        if at > 0 && (digits.len() - at).is_multiple_of(3) {
-            shown.push(',');
-        }
-        shown.push(digit);
-    }
-    shown
 }
 
 /// A ring of `side` points and `stroke` width with `ratio` of it in `ink`, from the top on.
@@ -481,7 +473,7 @@ impl Part for Meter {
     }
 
     fn width(&self) -> Width {
-        if self.look == MeterLook::Ring { Width::Own } else { Width::Full }
+        if matches!(self.look, MeterLook::Ring | MeterLook::Slim) { Width::Own } else { Width::Full }
     }
 
     fn draw(&self, draw: &Draw<'_>) -> El {
@@ -490,11 +482,12 @@ impl Part for Meter {
         let value = self.value.as_ref().map(|words| draw.say(words));
         let note = self.note.as_ref().map(|words| draw.say(words));
         let (value, note) = match (value, note) {
-            (None, None) => (grouped(&self.used.to_string()), format!("/ {}", grouped(&self.total.to_string()))),
+            (None, None) => (grouped(self.used), format!("/ {}", grouped(self.total))),
             (value, note) => (value.unwrap_or_else(|| percent.clone()), note.unwrap_or_default()),
         };
         // Beside a track the numbers stand already.
-        let read = if self.look == MeterLook::Track { percent } else { format!("{value} {note}({percent})") };
+        let is_beside = matches!(self.look, MeterLook::Track | MeterLook::Slim);
+        let read = if is_beside { percent } else { format!("{value} {note}({percent})") };
         let meter = |el: El| {
             el.key(&*self.key)
                 .role(Role::Meter.aria())
@@ -507,15 +500,19 @@ impl Part for Meter {
             return meter(drawn_ring(18.0, 18.0 / 8.0, self.ratio(), palette.inset_background, ink));
         }
         let ink = self.ink(draw, palette.primary);
-        let used = el().absolute(0.0, 0.0).h_full().w_frac(self.ratio()).radius(3.0).fill(ink.color());
-        let bar = el().w_full().h(6.0).clip_rounded(3.0).fill(palette.inset_background.color()).child(used);
-        let mut lines = col().w_full().gap(6.0);
+        let is_slim = self.look == MeterLook::Slim;
+        let height = if is_slim { 4.0 } else { 6.0 };
+        let used = el().absolute(0.0, 0.0).h_full().w_frac(self.ratio()).radius(height / 2.0).fill(ink.color());
+        let bar = el().w_full().h(height).clip_rounded(height / 2.0).fill(palette.inset_background.color()).child(used);
+        let lines = col().gap(6.0);
+        let mut lines = if is_slim { lines.w(108.0) } else { lines.w_full() };
         if self.look == MeterLook::Bar {
-            let name = draw.label(draw.say(&self.label), TextSize::Label, Weight::Medium, palette.text_primary);
-            let value = draw.line(value, TextSize::Label, Weight::Medium, palette.text_primary);
-            let value = row().items_baseline().gap(4.0).child(value.font_features([(*b"tnum", 1)]));
+            let said = |words, size, weight, ink| draw.words(words, size, weight, ink).a11y_hidden();
+            let name = said(draw.say(&self.label), TextSize::Label, Weight::Medium, palette.text_primary);
+            let value = said(value, TextSize::Label, Weight::Medium, palette.text_primary);
+            let value = row().shrink().items_baseline().gap(4.0).child(value.font_features([(*b"tnum", 1)]));
             let note = (!note.is_empty()).then(|| {
-                let note = draw.line(note, TextSize::Caption, Weight::Regular, palette.text_muted);
+                let note = said(note, TextSize::Caption, Weight::Regular, palette.text_muted);
                 note.font_features([(*b"tnum", 1)])
             });
             let head = row().w_full().items_baseline().justify_between().gap(8.0);
@@ -525,7 +522,7 @@ impl Part for Meter {
         if self.foot.iter().any(Option::is_some) {
             let words = |words: &Option<ChoiceLabel>| {
                 let words = words.as_ref().map(|words| draw.say(words)).unwrap_or_default();
-                draw.label(words, TextSize::Caption, Weight::Regular, palette.text_muted)
+                draw.words(words, TextSize::Caption, Weight::Regular, palette.text_muted).a11y_hidden()
             };
             let foot = row().w_full().justify_between().gap(8.0);
             lines = lines.child(foot.child(words(&self.foot[0])).child(words(&self.foot[1])));
@@ -535,7 +532,7 @@ impl Part for Meter {
 }
 
 /// The colour of the series at `index` of a chart.
-fn series(palette: &Palette, index: usize) -> Swatch {
+pub(crate) fn series(palette: &Palette, index: usize) -> Swatch {
     let colors = palette.chart();
     colors[index % colors.len()]
 }
@@ -772,7 +769,9 @@ impl Part for Figure {
             .label(draw.say(&self.label))
             .max_w_full()
             .gap(2.0)
-            .child(draw.label(draw.say(&self.label), TextSize::Caption, Weight::Regular, palette.text_muted))
+            .child(
+                draw.words(draw.say(&self.label), TextSize::Caption, Weight::Regular, palette.text_muted).a11y_hidden(),
+            )
             .child(rune::text(draw.say(&self.value)).font(number).color(palette.text_primary.color()).shrink().wrap())
             .children(change)
     }

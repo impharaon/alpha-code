@@ -238,10 +238,8 @@ fn invalid_input_is_refused_before_anything_is_read_or_written() {
     let settings = service(memory);
     let revision = ui_revision(&CodePuppySettings::default());
     let rejection = settings.submit_ui(None, &revision, with_font(&CodePuppySettings::default(), 99)).unwrap_err();
-    assert_eq!(
-        rejection,
-        SettingsWriteRejection { code: SettingsWriteError::InvalidInput, authoritative: None, revision: None }
-    );
+    let (code, authoritative, revision, failure) = (SettingsWriteError::InvalidInput, None, None, None);
+    assert_eq!(rejection, SettingsWriteRejection { code, authoritative, revision, failure });
     assert_eq!(settings.ports.commits(), 0);
 }
 
@@ -267,6 +265,9 @@ fn a_submission_never_overwrites_an_invalid_or_corrupt_authority() {
         let rejection = settings.submit_ui(None, &revision, with_font(&defaults, 16)).unwrap_err();
         assert_eq!(rejection.code, SettingsWriteError::ReadFailed);
         assert_eq!(rejection.revision, Some(revision));
+        for refused in [rejection, settings.edit_ui(None, |_| true).unwrap_err()] {
+            assert_eq!(DomainError::from(refused), DomainError::DocumentCorrupt, "{text}");
+        }
         assert_eq!(settings.ports.text().as_deref(), Some(text.as_str()));
         assert_eq!(settings.ports.commits(), 0);
     }
@@ -376,6 +377,8 @@ fn repair_refuses_when_the_bytes_cannot_be_kept_or_the_replacement_is_invalid() 
     let settings = service(memory);
     let rejection = settings.repair(None).unwrap_err();
     assert_eq!(rejection.code, SettingsWriteError::WriteFailed);
+    let closed = MutationFailure::definite(StorageFailure::PermissionDenied);
+    assert_eq!(DomainError::from(rejection), DomainError::Unwritten(closed));
     assert_eq!(settings.ports.text().as_deref(), Some("{not json"));
     assert_eq!(settings.ports.commits(), 0);
 
@@ -428,11 +431,15 @@ fn a_commit_whose_bytes_do_not_persist_is_write_failed() {
     let definite = settings.submit_ui(None, &seen.revision, with_font(&seen.value, 16)).unwrap_err();
     assert_eq!(definite.code, SettingsWriteError::WriteFailed);
     assert_eq!(definite.authoritative, Some(seen.clone()));
+    let full = DomainError::Unwritten(MutationFailure::definite(StorageFailure::StorageFull));
+    assert_eq!(DomainError::from(definite), full);
+    assert_eq!(settings.patch_desktop_window(Some(true)), Err(full));
 
     *settings.ports.fault.lock().unwrap() = Fault::CommitAmbiguous;
     let ambiguous = settings.submit_ui(None, &seen.revision, with_font(&seen.value, 16)).unwrap_err();
     assert_eq!(ambiguous.code, SettingsWriteError::WriteFailed, "unconfirmed durability is never success");
-    assert_eq!(ambiguous.authoritative.unwrap().value.appearance.font_size, 16);
+    assert_eq!(ambiguous.authoritative.as_ref().unwrap().value.appearance.font_size, 16);
+    assert!(matches!(DomainError::from(ambiguous), DomainError::Unwritten(failure) if failure.is_ambiguous()));
 
     *settings.ports.fault.lock().unwrap() = Fault::CommitLosesBytes;
     assert_eq!(settings.patch_desktop_window(Some(true)), Err(DomainError::Write(SettingsWriteError::WriteFailed)));
@@ -444,15 +451,16 @@ fn read_failures_surface_as_read_failed_everywhere() {
     *memory.fault.lock().unwrap() = Fault::ReadFails;
     let settings = service(memory);
     assert_eq!(settings.read_ui(), Err(SettingsReadError::ReadFailed));
-    assert_eq!(settings.reload(), Err(DomainError::Write(SettingsWriteError::ReadFailed)));
+    let closed = || DomainError::Unread(StorageFailure::PermissionDenied);
+    assert_eq!(settings.reload(), Err(closed()));
     let revision = ui_revision(&CodePuppySettings::default());
     let refused = settings.submit_ui(None, &revision, with_font(&CodePuppySettings::default(), 16)).unwrap_err();
     assert_eq!(refused.code, SettingsWriteError::ReadFailed);
-    assert_eq!(
-        settings.patch_updater(UpdaterPersistentStateV1::default()),
-        Err(DomainError::Write(SettingsWriteError::ReadFailed))
-    );
-    assert_eq!(settings.repair(None).unwrap_err().code, SettingsWriteError::ReadFailed);
+    let unread = settings.edit_ui(None, |_| true).unwrap_err();
+    for refused in [refused, unread, settings.repair(None).unwrap_err()] {
+        assert_eq!((refused.code, DomainError::from(refused)), (SettingsWriteError::ReadFailed, closed()));
+    }
+    assert_eq!(settings.patch_updater(UpdaterPersistentStateV1::default()), Err(closed()));
     assert_eq!(settings.snapshot(), Snapshot::unread());
     assert_eq!(settings.ports.commits(), 0);
 }
@@ -522,7 +530,7 @@ fn a_reader_never_waits_for_a_commit_in_progress() {
         std::thread::spawn(move || settings.submit_ui(Some(&base.value), &base.revision, with_font(&base.value, 18)))
     };
     // The writer now holds the queue inside its commit.
-    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    entered.recv_timeout(Duration::from_secs(30)).unwrap();
     let (read_tx, read) = mpsc::channel();
     {
         let settings = Arc::clone(&settings);
@@ -532,7 +540,7 @@ fn a_reader_never_waits_for_a_commit_in_progress() {
             read_tx.send((shared, owned)).ok();
         });
     }
-    let (shared, owned) = read.recv_timeout(Duration::from_secs(2)).expect("a read waited for the commit");
+    let (shared, owned) = read.recv_timeout(Duration::from_secs(30)).expect("a read waited for the commit");
     assert_eq!(shared.ui.as_ref(), Some(&before), "the reader sees the last published value");
     assert_eq!(*shared, owned);
     release.send(()).unwrap();

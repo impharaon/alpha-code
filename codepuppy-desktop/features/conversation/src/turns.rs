@@ -12,7 +12,7 @@ use codepuppy_ui::{ChoiceLabel, I18nCatalog, Message, Node};
 use crate::composer::{look, name};
 use crate::steps::{self, Course, Going};
 use crate::{
-    AgentView, AttachmentChipView, ChipStatus, EDIT, ExecutionView, FILES, LINKS, SendingView, TimeView,
+    AgentView, AttachmentChipView, ChipStatus, EDIT, ExecutionView, FIGURES, FILES, LINKS, SendingView, TimeView,
     TimelineItemView, TimelineRowView, ToolCardView, ToolStatusView, TurnView, ViewProps,
 };
 
@@ -83,7 +83,7 @@ pub(crate) fn nodes(props: &ViewProps, catalog: &I18nCatalog) -> Vec<Node> {
         turn(rows, facts, going, props.moving, is_first(*start), catalog)
     });
     let turns: Vec<Node> = turns.collect();
-    let sending = props.sending.as_ref().map(|sending| begun(sending, props.total_rows == 0, catalog));
+    let sending = props.sending.as_ref().map(|sending| begun(sending, at(props), props.total_rows == 0, catalog));
     turns.into_iter().chain(sending).collect()
 }
 
@@ -133,22 +133,27 @@ fn going(props: &ViewProps, rows: &[TimelineRowView]) -> Option<Going> {
         ExecutionView::Disconnected { .. } => rows.iter().any(is_unfinished),
         ExecutionView::Idle => false,
     };
-    goes_on.then_some(match &props.elicitation {
+    goes_on.then(|| at(props))
+}
+
+/// What a turn that goes on is at.
+fn at(props: &ViewProps) -> Going {
+    match &props.elicitation {
         _ if props.approval.is_some() => Going::WaitsForDecision,
         Some(asked) if asked.is_open() => Going::WaitsForAnswer,
         _ => Going::On,
-    })
+    }
 }
 
 /// The turn of a message that is on its way: it looks like one that has just begun.
-fn begun(sending: &SendingView, is_first: bool, catalog: &I18nCatalog) -> Node {
+fn begun(sending: &SendingView, going: Going, is_first: bool, catalog: &I18nCatalog) -> Node {
     let key = turn_key(&sending.message);
     // The engine calls the text of a message like this, so the bubble stays when it arrives.
     let text = keyed("item", &format!("{}:text:0", sending.message));
     let files = sending.attachments.iter().enumerate();
     let files = files.map(|(index, file)| chip(format!("{text}:file-{index}"), file).sent().into());
     let question = QuestionBubble::new(text.clone(), sending.text.clone()).files(files.collect());
-    let course = Course { going: Some(Going::On), is_answering: false, has_failed: false, time: TimeView::default() };
+    let course = Course { going: Some(going), is_answering: false, has_failed: false, time: TimeView::default() };
     let steps = steps::node(format!("{key}:steps"), &[], course, catalog);
     let nodes = again(&key, is_first, None, catalog).into_iter().chain([question.into()]).chain(steps).collect();
     Stack::column(key).gap(16).children(nodes).into()
@@ -280,9 +285,10 @@ fn turn(
     Stack::column(key).gap(16).children(nodes).into()
 }
 
-/// `text` as it is written in `row`. Its links arrive with the number of the part.
-fn written(row: &TimelineRowView, text: &str) -> Markdown {
-    Markdown::new(LINKS, text).among(format!("{}:body", item_key(&row.part)), mark(&row.part))
+/// `text` as it is written in `row`. Its links and the blocks that open by themselves arrive with the number of
+/// the part.
+pub(crate) fn written(row: &TimelineRowView, text: &str) -> Markdown {
+    Markdown::new(LINKS, text).among(format!("{}:body", item_key(&row.part)), mark(&row.part)).opens(FIGURES)
 }
 
 fn compacted(row: &TimelineRowView, summary: &str) -> Node {

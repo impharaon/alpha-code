@@ -21,12 +21,15 @@ mod fixtures;
 mod packages;
 #[path = "../support/production.rs"]
 mod production;
+#[path = "../support/rail.rs"]
+mod rail;
 #[path = "../support/desktop.rs"]
 mod support;
 #[path = "../support/wave2.rs"]
 mod wave2;
 
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::mpsc::channel;
@@ -35,7 +38,7 @@ use std::thread;
 
 use codepuppy_account::PlatformPurposeScope;
 use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, RunPhase, ScheduleSpec};
-use codepuppy_cloud::{CloudToolCall, DispatchOutcome, FirstPartyCloudTool};
+use codepuppy_cloud::{CloudToolCall, DispatchOutcome, FirstPartyCloudTool, ModerationVerdict};
 use codepuppy_contracts::entities::{
     AutomationId, CanonicalDirectory, EngineGeneration, EnginePurpose, InstallScope, PackageId, PreviewResourceRef,
 };
@@ -55,7 +58,7 @@ use codepuppy_desktop::composition::engine::EngineStart;
 use codepuppy_desktop::composition::managed_engine::{EngineInstall, ManagedEngineActivator, ManagedEngineConfig};
 use codepuppy_desktop::runtime::resource_registry::CancelFlag;
 use codepuppy_desktop::runtime::{StartContext, StartFailure, StopReport};
-use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
+use codepuppy_desktop::{DesktopHost, HostError, Surface, WindowShell};
 use codepuppy_engine::sidecar_wire::{
     CloudCallReply, CloudCallTool, HostCodeBeginReply, HostCodeBeginRequest, HostCodeDigest, HostCodeError,
     HostCodeRequestId,
@@ -66,10 +69,11 @@ use codepuppy_extensions::supervisor::TripReason;
 use codepuppy_storage::packages_db::{ComponentRecord, LedgerComponentKind, PackageInstall};
 use codepuppy_ui::components::Component;
 use codepuppy_ui::host::{A11yRole, Env, Ime, Key, Mods, Runtime};
-use codepuppy_ui::{Message, Node, ThemeChoice, action_list_key};
-use codepuppy_workspace::ClearPhase;
+use codepuppy_ui::{I18nCatalog, Locale, Message, Node, ThemeChoice, action_list_key, list_item_key};
+use codepuppy_workspace::{ClearAbortReason, ClearPhase};
 use entrypoints::*;
 use feature_conversation::COMPOSER;
+use feature_customization::{OPTIONS_SAVE, option_input};
 use packages::{PLUGIN_ENTRY, host_code, install, pid};
 use production::account_of;
 use serde_json::{Value, json};
@@ -93,14 +97,13 @@ fn the_account_entry_signs_in_renews_once_and_hands_over_to_another_account() {
     let egress = composed.environment.egress.clone().unwrap();
     let host = composed.desktop_host(world.config(Some(world.directory())));
     let mut rt = window(&host, Surface::Account);
-    assert_eq!(world.platform.state().asked, [], "nobody is asked before the user signs in");
+    assert_eq!(world.platform.asked_on_purpose(), [], "nobody is asked before the user signs in");
 
     sign_in(&world, &mut rt, "account/sign-in", "acct_a");
     let opened = world.browser.opened().pop().unwrap();
     assert!(opened.contains("code_challenge_method=S256"), "{opened}");
-    assert_eq!(value(&rt, "account/balance"), yuan(100_000));
-    assert_text_fields(&rt, "account/balance");
-    assert_eq!(badge(&rt, "account/membership"), Some(Message::AccountMembershipActive.key()));
+    assert_eq!(balance(&rt), yuan(100_000));
+    assert_eq!(label_of(&rt, "account/picture").as_deref(), Some("acct_a@example.test"));
     let offered = host.models_snapshot().choices;
     assert!(offered.iter().any(|model| model.key.model_id.as_str() == "deepseek-v4-flash"), "{offered:?}");
     assert_eq!(world.platform.askers("GET /v1/models"), ["acct_a"]);
@@ -109,11 +112,13 @@ fn the_account_entry_signs_in_renews_once_and_hands_over_to_another_account() {
     // The browser, which may be signed in as somebody else, is not asked for anything.
     let kept = || std::fs::read_dir(&partitions).into_iter().flatten().count();
     let pages = world.browser.opened();
-    assert_eq!((kept(), text_of(&rt, "account/wallet-address")), (0, None));
-    press(&mut rt, "account/wallet");
+    let wallet = || host.epoch_log().pop().unwrap().wiped.wallet;
+    assert_eq!((kept(), wallet()), (0, None));
+    press(&mut rt, "account/top-up");
     assert_eq!(world.platform.count("POST /api/auth/desktop-session"), 1);
     assert_eq!(world.browser.opened(), pages, "no page but the one of the sign-in");
-    assert_eq!(text_of(&rt, "account/wallet-address"), Some(format!("{}/wallet", world.platform.url)));
+    assert_eq!(wallet(), Some(format!("{}/wallet?tab=recharge", world.platform.url)));
+    assert!(host.open_wallet().is_some(), "it has a window of its own");
     assert_eq!(kept(), 1);
 
     // The user's dispatch and three tools of an engine are refused at the same moment. One renewal
@@ -167,7 +172,7 @@ fn the_account_entry_signs_in_renews_once_and_hands_over_to_another_account() {
 
     // The user switches; the browser signs account b in while that answer is still on its way.
     world.platform.state().signing_in = "acct_b".into();
-    press_only(&mut rt, "account/switch");
+    start_sign_in(&mut rt, OTHER_ACCOUNT);
     until(&mut rt, "the authorize page", |_| world.browser.opened().last().unwrap().contains("/auth/authorize"));
     let link = format!("codepuppy://auth/callback?state={}&code=code-b", world.browser.last_state());
     host.ingest_deep_link(&link).unwrap();
@@ -180,15 +185,17 @@ fn the_account_entry_signs_in_renews_once_and_hands_over_to_another_account() {
     assert_eq!(change.wiped.closed.len(), 1, "the wallet of account a is closed: {change:?}");
     assert_eq!(change.wiped.wiped.len(), 1, "the wallet's partition is gone: {change:?}");
     assert_eq!(change.wiped.failures, []);
-    assert_eq!((kept(), text_of(&rt, "account/wallet-address")), (0, None), "account b has opened none");
+    assert_eq!((kept(), wallet()), (0, None), "account b has opened none");
+    assert!(host.open_wallet().is_none(), "and the window of account a is gone with it");
     assert_eq!(change.revoked_tunnels, 1);
     assert_eq!(change.frozen_cloud_runs, 2, "the task it had and the one it asked for");
     assert!(!carries(&mut tunnel), "the tunnel of account a is closed");
     assert_eq!(proxy_status(&mut connect(&out, "registry.npmjs.org:443")), "HTTP/1.1 407");
     let late = late.recv().unwrap();
     assert!(matches!(late, Ok(DispatchOutcome::DiscardedStaleEpoch { .. })), "{late:?}");
-    assert_eq!(value(&rt, "account/balance"), yuan(700), "account b sees its own balance");
-    assert!(element(&rt, "account/cloud-empty").is_some(), "and none of the tasks of account a");
+    assert_eq!(balance(&rt), yuan(700), "account b sees its own balance");
+    let of_b = |run: &&codepuppy_cloud::PendingRun| run.epoch == change.epoch;
+    assert_eq!(host.cloud_snapshot().unwrap().pending.iter().filter(of_b).count(), 0, "and no task of account a");
     assert_eq!(host.job_error(id_of(&rt)), None);
     world.nothing_left_this_computer();
 }
@@ -259,36 +266,37 @@ fn the_models_entry_keeps_a_custom_endpoint_and_an_explicit_choice() {
     choose(&mut rt, "models/picker-option-platform", "DeepSeek V4 Pro");
     let pro = model_key(ModelSource::Platform, PLATFORM, "deepseek-v4-pro");
     assert_eq!(host.window_models(id_of(&rt)).selected, Some(pro.clone()));
-    assert_eq!(host.window_models(id_of(&rt)).send_block, None);
-    go(&mut rt, Surface::Settings);
-    press(&mut rt, "settings/tab-models");
-    choose(&mut rt, "settings/new-chat-option", "DeepSeek V4 Pro");
+    // Another account has another engine, which the open picker has just started.
+    until(&mut rt, "the models of its engine", |rt| host_of(rt).window_models(id_of(rt)).send_block.is_none());
+    show_providers(&mut rt);
+    pick_option(&mut rt, NEW_CHAT_MODEL, "DeepSeek V4 Pro");
     world.platform.state().models.retain(|model| model != "deepseek-v4-pro");
     world.engine.state().platform.retain(|(_, model)| model != "deepseek-v4-pro");
+    // To look at the account has it asked what it may use.
     go(&mut rt, Surface::Account);
-    press(&mut rt, "account/refresh");
     let gone = SelectedInvalidReason::ProviderGone;
     go(&mut rt, Surface::Models);
     assert_eq!(host.window_models(id_of(&rt)).selected, Some(pro), "the choice is the user's");
     assert_eq!(host.window_models(id_of(&rt)).executable_target, None, "nothing takes its place");
     assert_eq!(text_of(&rt, "models/selected").as_deref(), Some("codepuppy/deepseek-v4-pro"));
     assert_blocked(&mut rt, gone, "say hello");
-    go(&mut rt, Surface::Settings);
-    let kept = rt.elements().into_iter().any(|info| info.text.as_deref() == Some("codepuppy/deepseek-v4-pro"));
+    show_providers(&mut rt);
+    let kept = rt.elements().into_iter().any(|info| info.text.as_deref() == Some("deepseek-v4-pro"));
     assert!(kept, "the settings keep it for new chats too");
 
     // The same for a model whose account ran out of credit, and here there is a way out.
-    choose(&mut rt, "settings/new-chat-option", "DeepSeek V4 Flash");
+    pick_option(&mut rt, NEW_CHAT_MODEL, "DeepSeek V4 Flash");
     go(&mut rt, Surface::Models);
     choose(&mut rt, "models/picker-option-platform", "DeepSeek V4 Flash");
     assert_eq!(host.window_models(id_of(&rt)).send_block, None);
     world.platform.state().without_credit.insert("acct_m".into());
+    // To look at the account has it asked what it may use.
     go(&mut rt, Surface::Account);
-    press(&mut rt, "account/refresh");
     let credit = SelectedInvalidReason::NeedsCredit;
-    go(&mut rt, Surface::Settings);
-    assert_eq!(says(&rt, "settings/models-needs-credit"), Some(Message::selected_invalid(credit).key()));
-    assert_eq!(badge(&rt, "settings/new-chat-unavailable"), Some(Message::selected_invalid(credit).key()));
+    show_providers(&mut rt);
+    let reason = I18nCatalog::new(Locale::EnUs).text(Message::selected_invalid(credit));
+    let said = rt.elements().into_iter().filter(|info| info.text.as_deref() == Some(reason)).count();
+    assert_eq!(said, 2, "over the page, and at the model that is saved for new chats");
     go(&mut rt, Surface::Models);
     assert_blocked(&mut rt, credit, "");
     assert_eq!(badge(&rt, "models/badge-unavailable"), Some(Message::selected_invalid(credit).key()));
@@ -455,34 +463,38 @@ fn the_workspace_entry_opens_only_what_was_chosen_and_keeps_windows_apart() {
     let data_root = world.root.path.to_str().unwrap();
     assert_eq!(host.chat(id), None, "no folder was chosen");
     assert!(host.workspaces_snapshot().open.is_empty());
-    assert!(element(&rt, "workspace/directory").is_none() && element(&rt, "workspace/terminal-new").is_none());
+    assert!(element(&rt, feature_workspace::WAY_KEY).is_none() && element(&rt, "workspace/tab-terminal").is_none());
     assert!(!drawn(&rt).iter().any(|(_, text)| text.contains(data_root)), "the data root is never offered");
 
     assert_text_fields(&rt, "workspace/folder-input");
     fill(&mut rt, "workspace/folder-input", &folder);
     press(&mut rt, "workspace/open-folder");
-    until(&mut rt, "the folder", |rt| offers(rt, "workspace/file", "▸ src").is_some());
-    assert_eq!(text_of(&rt, "workspace/directory").as_deref(), Some(folder.as_str()));
-    choose(&mut rt, "workspace/file", "▸ src");
-    until(&mut rt, "the folder below", |rt| offers(rt, "workspace/file", "  ▸ inner").is_some());
-    choose(&mut rt, "workspace/file", "  ▸ inner");
-    until(&mut rt, "the file below", |rt| offers(rt, "workspace/file", "    main.rs").is_some());
+    until(&mut rt, "the folder", |rt| rail::lists(rt, "src"));
+    let name = world.folder.path.file_name().unwrap().to_str().unwrap();
+    let way = |rt: &Runtime<WindowShell>, at| label_of(rt, &list_item_key(feature_workspace::WAY_KEY, at));
+    let is_in =
+        |rt: &Runtime<WindowShell>, folder| rt.elements().iter().any(|info| info.text.as_deref() == Some(folder));
+    assert!(is_in(&rt, name), "the open folder has its name");
+    rail::enter(&mut rt, "src");
+    rail::enter(&mut rt, "inner");
+    rail::finds(&mut rt, "main.rs");
+    assert_eq!([way(&rt, 0), way(&rt, 1)].map(Option::unwrap), [name, "src"]);
+    assert!(is_in(&rt, "inner"));
 
     // What git says: seen line by line, put back, staged.
     std::fs::write(world.folder.path.join("src/inner/main.rs"), "two\n").unwrap();
     std::fs::write(world.folder.path.join("src/lib.rs"), "library\n").unwrap();
-    press(&mut rt, "workspace/tab-changes");
+    rail::of_folder(&mut rt, Message::WorkspaceReviewAll);
     let change = |entry, part| action_list_key("workspace/changes", entry, part);
     until(&mut rt, "both changes", |rt| element(rt, &change(1, "open")).is_some());
     press(&mut rt, &change(0, "open"));
     until(&mut rt, "the diff", |rt| element(rt, "workspace/hunks").is_some());
-    let line = |rt: &Runtime<WindowShell>, at| text_of(rt, &action_list_key("workspace/hunks", at, "text"));
-    assert_eq!([line(&rt, 1), line(&rt, 2)].map(Option::unwrap), ["-one", "+two"]);
+    assert!(is_in(&rt, "one") && is_in(&rt, "two"), "what went and what came");
     press(&mut rt, &change(0, "revert"));
     until(&mut rt, "the change to go", |rt| element(rt, &change(1, "open")).is_none());
     assert_eq!(std::fs::read_to_string(world.folder.path.join("src/inner/main.rs")).unwrap(), "one\n");
     press(&mut rt, &change(0, "stage"));
-    until(&mut rt, "nothing left to stage", |rt| element(rt, "workspace/changes").is_none());
+    until(&mut rt, "nothing left to stage", |rt| element(rt, "workspace/changes-none").is_some());
     let staged = Command::new("git").args(["diff", "--name-only"]).current_dir(&world.folder.path).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&staged.stdout), "", "git has it staged");
     assert_eq!(std::fs::read_to_string(world.folder.path.join("src/lib.rs")).unwrap(), "library\n");
@@ -498,17 +510,17 @@ fn the_workspace_entry_opens_only_what_was_chosen_and_keeps_windows_apart() {
     let mut rt = other;
 
     // A preview belongs to its folder: opening another one takes it away.
-    choose(&mut rt, "workspace/file", "README.md");
-    until(&mut rt, "the preview", |rt| node(rt, "workspace/preview-text").is_some());
-    assert_eq!(value(&rt, "workspace/preview-text"), "# read me\n");
+    rail::enter(&mut rt, "README.md");
+    until(&mut rt, "the preview", |rt| rail::reads(rt).is_some());
+    assert_eq!(rail::reads(&rt).as_deref(), Some("# read me\n"));
     let second = TempRoot::new("g8-workspace-second", BuildChannel::Dev);
     std::fs::create_dir_all(&second.path).unwrap();
-    press(&mut rt, "workspace/close");
+    rail::of_folder(&mut rt, Message::WorkspaceClose);
     until(&mut rt, "the closed folder", |rt| element(rt, "workspace/choose").is_some());
     until(&mut rt, "the end of the shell", |_| !runs(theirs));
     fill(&mut rt, "workspace/folder-input", second.path.to_str().unwrap());
     press(&mut rt, "workspace/open-folder");
-    until(&mut rt, "the second folder", |rt| element(rt, "workspace/directory").is_some());
+    until(&mut rt, "the second folder", |rt| element(rt, feature_workspace::WAY_KEY).is_some());
     let page = format!("{:?}", host.page(id_of(&rt)).unwrap());
     assert!(!page.contains("read me") && !page.contains(&folder), "nothing of the first folder is left: {page}");
     assert_eq!(host.job_error(id_of(&rt)), None);
@@ -561,14 +573,13 @@ fn the_preview_refuses_a_file_that_is_not_the_recorded_one() {
     composed.environment.preview_authority = Some(Arc::new(recorded));
     let host = composed.desktop_host(world.config(Some(world.directory())));
     let mut rt = window(&host, Surface::Workspace);
-    until(&mut rt, "the file", |rt| offers(rt, "workspace/file", "report.md").is_some());
-    choose(&mut rt, "workspace/file", "report.md");
-    until(&mut rt, "the preview", |rt| node(rt, "workspace/preview-text").is_some());
-    assert_eq!(value(&rt, "workspace/preview-text"), "the report");
+    rail::enter(&mut rt, "report.md");
+    until(&mut rt, "the preview", |rt| rail::reads(rt).is_some());
+    assert_eq!(rail::reads(&rt).as_deref(), Some("the report"));
 
     // The same length, one byte changed.
     std::fs::write(&report, "the rep0rt").unwrap();
-    choose(&mut rt, "workspace/file", "report.md");
+    rail::enter(&mut rt, "report.md");
     until(&mut rt, "the refusal", |rt| element(rt, "workspace/preview-blocked").is_some());
     assert_eq!(says(&rt, "workspace/preview-blocked"), Some(Message::WorkspaceIntegrityMismatch.key()));
     assert!(!format!("{:?}", host.page(id_of(&rt)).unwrap()).contains("rep0rt"));
@@ -591,13 +602,18 @@ fn the_customization_entry_installs_signs_in_quarantines_and_removes() {
         Some(CustomizationServices { launcher: Some(watched.clone() as Arc<dyn ConnectorLauncher>), ..services });
     let host = composed.desktop_host(world.config(Some(world.directory())));
     let mut rt = window(&host, Surface::Customization);
-    press(&mut rt, "customization/tab-connectors");
-    assert_eq!(world.platform.state().asked, [], "the catalog is asked for by the user");
-    press(&mut rt, "customization/refresh");
-    let offered = entries(&rt, "customization/catalog");
-    assert!(offered.len() > 10, "{offered:?}");
+    show_catalog(&mut rt);
+    assert!(offered(&rt).len() > 10, "nobody pressed anything for it: {:?}", offered(&rt));
+
+    // The signed package with a connector: installed from its own ZIP.
+    let video = pid("package:video");
+    let state_of = |host: &DesktopHost, id: &PackageId| host.package_state(id, &InstallScope::Global);
+    install_offered(&mut rt, "Audio and video", &video);
+    assert_eq!(state_of(&host, &video), Some(PackageRuntimeState::Active));
 
     // A catalog whose signature does not fit is refused, and the last good one stays.
+    show_packages(&mut rt);
+    let known = offered(&rt);
     let sequence = "v2/channels/stable.json";
     let good = world.platform.state().catalog[sequence].clone();
     let changed = String::from_utf8(good.clone()).unwrap().replace("\"sequence\": 10", "\"sequence\": 11");
@@ -605,22 +621,19 @@ fn the_customization_entry_installs_signs_in_quarantines_and_removes() {
     press(&mut rt, "customization/refresh");
     assert!(host.job_error(id_of(&rt)).is_some(), "the page says that the refresh failed");
     assert!(element(&rt, WINDOW_ERROR_KEY).is_some());
-    assert_eq!(entries(&rt, "customization/catalog"), offered);
+    assert_eq!(offered(&rt), known);
     world.platform.state().catalog.insert(sequence.into(), good);
     press(&mut rt, "customization/refresh");
     assert_eq!(host.job_error(id_of(&rt)), None);
 
-    // The signed package with a connector: installed from its own ZIP, tried on the engine, switched
-    // off and taken away.
-    let video = pid("package:video");
-    let state_of = |host: &DesktopHost, id: &PackageId| host.package_state(id, &InstallScope::Global);
-    let status = |rt: &Runtime<WindowShell>| badge(rt, "customization/detail-status").unwrap();
-    install_offered(&mut rt, "Audio and video", &video);
-    assert_eq!(state_of(&host, &video), Some(PackageRuntimeState::PendingReload));
+    // It is tried on the engine, switched off and taken away.
+    let status = |rt: &Runtime<WindowShell>| package_status(rt).unwrap();
+    open_installed(&mut rt, &video);
     world.engine.offers_local("codepuppy-video");
-    press(&mut rt, "customization/detail-test");
-    let healthy = Some(Message::CustomizationConnectorHealthy.key());
-    assert_eq!((host.job_error(id_of(&rt)), says(&rt, "customization/notice")), (None, healthy));
+    let try_it = |rt: &mut Runtime<WindowShell>| choose_in(rt, DETAIL_MENU, Message::CustomizationTestConnection);
+    try_it(&mut rt);
+    let healthy = Some(Message::CustomizationConnectorHealthy.key().to_owned());
+    assert_eq!((host.job_error(id_of(&rt)), page_says(&rt)), (None, healthy.clone()));
 
     // Nobody uses it for longer than an idle connector is kept: the engine ends its transport, what
     // the user agreed to stays in the ledger, and the next use connects it anew.
@@ -638,12 +651,12 @@ fn the_customization_entry_installs_signs_in_quarantines_and_removes() {
     assert!(!watched.last().answers());
     assert_eq!((asked("connect"), world.agreed()), (1, agreed));
     until(&mut rt, "the connector to be let go of", |_| stopped() == 1);
-    press(&mut rt, "customization/detail-test");
-    assert_eq!((host.job_error(id_of(&rt)), says(&rt, "customization/notice")), (None, healthy));
+    try_it(&mut rt);
+    assert_eq!((host.job_error(id_of(&rt)), page_says(&rt)), (None, healthy.clone()));
     assert_eq!((asked("connect"), started()), (2, 2), "the next use connected it once more");
-    press(&mut rt, "customization/detail-enabled");
-    assert_eq!(status(&rt), Message::CustomizationStatusDisabled.key());
-    press(&mut rt, "customization/detail-uninstall");
+    choose_in(&mut rt, DETAIL_MENU, Message::CustomizationTurnOn);
+    assert_eq!(status(&rt), Message::CustomizationWordOff.key());
+    choose_in(&mut rt, DETAIL_MENU, Message::CustomizationRemove);
     assert_eq!((host.job_error(id_of(&rt)), state_of(&host, &video)), (None, None));
 
     // The one signed connector that wants a sign-in is published without a copy in this build, so its
@@ -651,14 +664,14 @@ fn the_customization_entry_installs_signs_in_quarantines_and_removes() {
     let supabase = pid("package:supabase");
     host.install_package(&connector_of(&payload, &supabase)).unwrap();
     refresh(&mut rt);
-    choose(&mut rt, "customization/installed-item", supabase.as_str());
-    assert_eq!(status(&rt), Message::CustomizationNeedsAuth.key());
-    press(&mut rt, "customization/detail-authorize");
+    open_installed(&mut rt, &supabase);
+    assert_eq!(status(&rt), Message::CustomizationWordSignIn.key());
+    press(&mut rt, "customization/detail:authorize");
     assert_eq!(host.job_error(id_of(&rt)), None);
     assert_eq!(world.browser.opened(), ["https://supabase.example.test/authorize?state=s"]);
-    assert_eq!(status(&rt), Message::CustomizationStatusPendingReload.key());
-    press(&mut rt, "customization/detail-test");
-    assert_eq!((host.job_error(id_of(&rt)), says(&rt, "customization/notice")), (None, healthy));
+    assert_eq!(status(&rt), Message::CustomizationWordReady.key());
+    try_it(&mut rt);
+    assert_eq!((host.job_error(id_of(&rt)), page_says(&rt)), (None, healthy.clone()));
 
     // Nobody uses it for longer than an idle connector is kept: it goes, the sign-in stays, and the
     // next test starts it again without one.
@@ -671,10 +684,10 @@ fn the_customization_entry_installs_signs_in_quarantines_and_removes() {
         stopped() == 3
     });
     assert_eq!(world.engine.asked("POST /api/experimental/mcp/supabase/disconnect"), 0, "that would sign it out");
-    assert_eq!(status(&rt), Message::CustomizationStatusPendingReload.key(), "never back to the sign-in");
-    assert!(element(&rt, "customization/detail-authorize").is_none());
-    press(&mut rt, "customization/detail-test");
-    assert_eq!((host.job_error(id_of(&rt)), says(&rt, "customization/notice")), (None, healthy));
+    assert_eq!(status(&rt), Message::CustomizationWordReady.key(), "never back to the sign-in");
+    assert!(element(&rt, "customization/detail:authorize").is_none());
+    try_it(&mut rt);
+    assert_eq!((host.job_error(id_of(&rt)), page_says(&rt)), (None, healthy));
     assert_eq!(started(), 4, "the next use started it once more");
     assert_eq!(world.browser.opened().len(), 1, "nobody had to sign in again");
 
@@ -713,16 +726,105 @@ fn the_customization_entry_installs_signs_in_quarantines_and_removes() {
     let mut rt = window(&host, Surface::Customization);
     assert!(host.package_tombstoned(&video).unwrap(), "what the user removed is not brought back");
     assert_eq!(state_of(&host, &video), None);
-    assert_eq!(state_of(&host, &supabase), Some(PackageRuntimeState::PendingReload), "still signed in");
-    assert!(element(&rt, "customization/quarantined").is_some());
-    press(&mut rt, "customization/tab-packages");
-    choose(&mut rt, "customization/installed-item", guard_id.as_str());
-    assert_eq!(status(&rt), Message::CustomizationQuarantined.key());
-    press(&mut rt, "customization/detail-reset");
-    assert_eq!(state_of(&host, &guard_id), Some(PackageRuntimeState::PendingReload));
-    assert!(element(&rt, "customization/quarantined").is_none());
+    assert_eq!(state_of(&host, &supabase), Some(PackageRuntimeState::Active), "still signed in");
+    open_installed(&mut rt, &guard_id);
+    assert_eq!(status(&rt), Message::CustomizationWordCrashed.key());
+    assert!(element(&rt, "customization/detail-crashed").is_some());
+    press(&mut rt, "customization/detail:reset");
+    assert_eq!(state_of(&host, &guard_id), Some(PackageRuntimeState::Active));
+    assert!(element(&rt, "customization/detail-crashed").is_none());
     assert_eq!(host.job_error(id_of(&rt)), None);
     world.nothing_left_this_computer();
+}
+
+/// A clear of the credentials takes what the user gave the connectors too: the keys they typed, and the
+/// sign-ins the engine keeps, which only an engine removes. What stays is said to stay, and the clear can be
+/// asked for again. The next start knows of none of it, and the packages and chats are as they were.
+#[test]
+fn a_clear_of_the_credentials_takes_the_keys_and_the_sign_ins_of_connectors() {
+    const KEY: &str = "FAKE-typed-key";
+    let world = World::new("g8-clear-credentials");
+    let payload = publish_catalog(&world.platform);
+    let host = world.start();
+    let mut rt = window(&host, Surface::Customization);
+    let (keyed, signed) = (pid("package:github"), pid("package:supabase"));
+    for connector in [&keyed, &signed] {
+        host.install_package(&connector_of(&payload, connector)).unwrap();
+    }
+    world.engine.keeps("ses_kept", world.directory().as_str(), "Pricing", 5);
+    let state_of = |host: &DesktopHost, id: &PackageId| host.package_state(id, &InstallScope::Global);
+    let waits = |host: &DesktopHost| {
+        [&keyed, &signed].map(|id| matches!(state_of(host, id), Some(PackageRuntimeState::NeedsAuth)))
+    };
+    assert_eq!(waits(&host), [true, true]);
+
+    open_installed(&mut rt, &keyed);
+    press(&mut rt, "customization/detail:fill");
+    fill(&mut rt, option_input(0), KEY);
+    press(&mut rt, OPTIONS_SAVE);
+    open_installed(&mut rt, &signed);
+    press(&mut rt, "customization/detail:authorize");
+    assert_eq!((host.job_error(id_of(&rt)), waits(&host)), (None, [false, false]));
+    // Every file below the data root, with what is in it.
+    let holds = |what: &str| files(&world.root.path).into_values().any(|bytes| contains(&bytes, what.as_bytes()));
+    let sign_ins = || world.engine.state().sign_ins.len();
+    // The ledger has a note of every sign-in, behind the packages.
+    let is_noted = || !world.agreed().ends_with(" []");
+    assert!(holds(KEY) && sign_ins() == 1 && is_noted(), "{}", world.agreed());
+
+    go(&mut rt, Surface::Settings);
+    press(&mut rt, "settings/tab-diagnostics");
+    let clear = |rt: &mut Runtime<WindowShell>| {
+        scroll_to(rt, "settings/clear-credentials");
+        press_only(rt, "settings/clear-credentials");
+        until(rt, "the question", |rt| element(rt, "app/clear-dialog:confirm").is_some());
+        press_only(rt, "app/clear-dialog:confirm");
+        until(rt, "the end of the clear", |rt| {
+            let phase = host_of(rt).clear_phase();
+            matches!(phase, ClearPhase::Completed { .. } | ClearPhase::Aborted { .. })
+        });
+    };
+    // The engine does not let go of what it keeps, or there is none to ask: the rest goes, and the window says
+    // what did not.
+    let stays = Some(HostError::OperationRefused(Message::SettingsClearConnectorsStay));
+    let refusals: [fn(&mut EngineState); 2] = [|engine| engine.clings = true, |engine| engine.broken = true];
+    for refuses in refusals {
+        refuses(&mut world.engine.state());
+        clear(&mut rt);
+        assert_eq!((host.job_error(id_of(&rt)), sign_ins(), holds(KEY)), (stays.clone(), 1, false));
+        assert!(matches!(host.clear_phase(), ClearPhase::Aborted { reason: ClearAbortReason::WipeFailed, .. }));
+        let mut engine = world.engine.state();
+        (engine.clings, engine.broken) = (false, false);
+    }
+    clear(&mut rt);
+    assert_eq!((host.job_error(id_of(&rt)), sign_ins(), holds(KEY), is_noted()), (None, 0, false, false));
+    assert!(matches!(host.clear_phase(), ClearPhase::Completed { .. }));
+    assert_eq!(waits(&host), [true, true], "and the page says so");
+    assert!(world.engine.state().chats.contains_key("ses_kept"));
+    assert_eq!(host.shutdown(PATIENCE).owned_children_remaining, 0);
+    drop((rt, host));
+
+    let host = world.start();
+    let _rt = window(&host, Surface::Customization);
+    assert_eq!((waits(&host), sign_ins(), holds(KEY)), ([true, true], 0, false), "nor after the next start");
+    world.nothing_left_this_computer();
+}
+
+/// Every file below `folder` with what is in it.
+fn files(folder: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut found = BTreeMap::new();
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let path = entry.path();
+        match std::fs::read_dir(&path) {
+            Ok(_) => found.extend(files(&path)),
+            Err(_) => drop(found.insert(path.clone(), std::fs::read(&path).unwrap_or_default())),
+        }
+    }
+    found
+}
+
+fn contains(bytes: &[u8], what: &[u8]) -> bool {
+    bytes.windows(what.len()).any(|found| found == what)
 }
 
 /// Installs `plugin` with the user's consent, and its runtime where the published snapshot has an
@@ -795,6 +897,7 @@ fn connector_of(payload: &Value, id: &PackageId) -> PackageInstall {
     connector["sourcePath"] = json!("README.md");
     let mut definition = packages::bare("supabase");
     definition["id"] = json!(id.as_str());
+    definition["secrets"] = published["manifest"]["secrets"].clone();
     definition["tree"].as_array_mut().unwrap().push(packages::file_node("README.md", b"supabase"));
     packages::reseal(&mut definition);
     let mut installed = install(&definition, false, false);
@@ -867,23 +970,25 @@ fn the_automation_entry_runs_each_slot_once_with_and_without_a_window() {
 
     // A window comes up and shows its report. The engine is only read for it, and only once.
     let mut rt = window(&host, Surface::Automations);
-    assert_text_fields(&rt, "automation/new-instructions");
-    choose(&mut rt, "automation/task", "brief");
-    let last_run = |rt: &Runtime<WindowShell>| badge(rt, "automation/last-run");
-    assert_eq!(last_run(&rt), Some(Message::AutomationRunSucceeded.key()));
+    press(&mut rt, "app/new-automation");
+    assert_text_fields(&rt, "automation/sentence");
+    show_automation(&mut rt, "brief");
+    let last_run = |rt: &Runtime<WindowShell>| text_of(rt, "automation/run-0-status");
+    let succeeded = Some(said(&rt, Message::AutomationRunSucceeded));
+    assert_eq!(last_run(&rt), succeeded);
     let served = || world.engine.state().served.clone();
     let before = served().len();
-    press(&mut rt, "automation/view-report");
+    press(&mut rt, "automation/result#0");
     until(&mut rt, "the report", |rt| host_of(rt).preview_pane(id_of(rt)).is_some());
     go(&mut rt, Surface::Workspace);
-    assert_eq!(value(&rt, "workspace/preview-text"), "今天有三件事");
+    assert_eq!(rail::reads(&rt).as_deref(), Some("今天有三件事"));
     let read = served().split_off(before);
     assert!(read.iter().all(|line| line.starts_with("GET ")), "a report is only read: {read:?}");
     let before = served().len();
     go(&mut rt, Surface::Automations);
-    press(&mut rt, "automation/view-report");
+    press(&mut rt, "automation/result#0");
     go(&mut rt, Surface::Workspace);
-    assert_eq!(value(&rt, "workspace/preview-text"), "今天有三件事");
+    assert_eq!(rail::reads(&rt).as_deref(), Some("今天有三件事"));
     assert_eq!(served().split_off(before), Vec::<String>::new(), "opening it again asks the engine nothing");
 
     // The user runs it now, its engine starts a cloud task, and the window closes in the middle. The
@@ -899,8 +1004,8 @@ fn the_automation_entry_runs_each_slot_once_with_and_without_a_window() {
     assert!(matches!(reply, CloudCallReply::Succeeded { ok: true, .. }), "{reply:?}");
     let job = "job_acct_r_1";
     host.on_system_wake();
-    until(&mut rt, "the cloud task", |rt| text_of(rt, "automation/cloud-0-job").is_some());
-    assert!(text_of(&rt, "automation/cloud-0-job").unwrap().starts_with(job));
+    until(&mut rt, "the cloud task", |rt| text_of(rt, "automation/run-0-cloud-0").is_some());
+    assert!(text_of(&rt, "automation/run-0-cloud-0").unwrap().starts_with(job));
     let closed = id_of(&rt);
     host.close_window(closed);
     drop(rt);
@@ -915,8 +1020,8 @@ fn the_automation_entry_runs_each_slot_once_with_and_without_a_window() {
     world.platform.state().jobs.insert(job.to_owned(), json!("completed"));
     keep_going(&world, &host, "the end of the run", |host| has_ended(host, 1));
     let mut rt = window(&host, Surface::Automations);
-    choose(&mut rt, "automation/task", "brief");
-    assert_eq!(badge(&rt, "automation/cloud-0-status"), Some(Message::AutomationRunSucceeded.key()));
+    show_automation(&mut rt, "brief");
+    assert_eq!(text_of(&rt, "automation/run-0-cloud-0-status"), succeeded);
     assert_eq!(world.platform.state().dispatched.len(), 1);
 
     // The engine takes the next one, and its answer is lost before the application ends. The next
@@ -936,9 +1041,54 @@ fn the_automation_entry_runs_each_slot_once_with_and_without_a_window() {
     let runs = runs_of(&host);
     assert_eq!((runs.len(), sent()), (3, 3), "every run was sent once: {runs:?}");
     assert_eq!((&runs[2].run_id, &runs[2].staged), (&lost.run_id, &lost.staged));
-    choose(&mut rt, "automation/task", "brief");
-    assert_eq!(last_run(&rt), Some(Message::AutomationRunSucceeded.key()));
+    show_automation(&mut rt, "brief");
+    assert_eq!(last_run(&rt), succeeded);
     world.nothing_left_this_computer();
+}
+
+/// REQ-024: a model reads a sentence no phrase fits, when the user asks for it. What the keywords of the account
+/// stop goes to none, and the question is no conversation: its session is gone with the answer.
+#[test]
+fn the_automation_entry_has_a_model_read_what_no_phrase_fits() {
+    let world = World::new("g8-automation-model");
+    let host = world.start();
+    let mut rt = window(&host, Surface::Account);
+    sign_in(&world, &mut rt, "account/sign-in", "acct_m");
+    let sentence = feature_automation::TextInput::Sentence.key();
+    let reads = |rt: &Runtime<WindowShell>, words: &str| {
+        rt.elements().iter().any(|element| element.text.as_deref().is_some_and(|text| text.contains(words)))
+    };
+    until(&mut rt, "the keywords", |rt| host_of(rt).moderate_text("合成词", None) != ModerationVerdict::Clear);
+    go(&mut rt, Surface::Automations);
+    fill(&mut rt, sentence, "饭点前把合成词发出去");
+    until(&mut rt, "the engine every window starts", |_| world.engine.start_count() == 1);
+    press(&mut rt, "automation/ask-model");
+    let blocked = said(&rt, Message::AutomationModelBlocked);
+    until(&mut rt, "the refusal", |rt| reads(rt, &blocked));
+    assert!(world.engine.state().prompts.is_empty(), "it went to a model");
+    assert_eq!(world.engine.start_count(), 1, "nor did an engine start for it");
+
+    empty(&mut rt, sentence);
+    fill(&mut rt, sentence, "饭点前检查部署");
+    assert!(!reads(&rt, &blocked), "that was the sentence before");
+    press(&mut rt, "automation/ask-model");
+    until(&mut rt, "the question", |_| !world.engine.state().prompts.is_empty());
+    let (session, _, asked) = world.engine.state().prompts[0].clone();
+    assert!(asked.ends_with("饭点前检查部署"), "{asked}");
+    let answer = r#"{"name":"检查部署","schedule":{"kind":"cron","expr":"30 11 * * 1-5"},"prompt":"检查部署是否正常"}"#;
+    world.engine.say(&session, answer);
+    world.engine.end_turn(&session);
+    until(&mut rt, "the answer", |rt| {
+        world.clock.advance_millis(100);
+        reads(rt, "11:30")
+    });
+    until(&mut rt, "the end of its session", |_| !world.engine.state().chats.contains_key(&session));
+    press(&mut rt, "automation/new-create");
+    until(&mut rt, "the automation", |_| !host.automation_snapshot().unwrap().tasks.is_empty());
+    let made = host.automation_snapshot().unwrap().tasks.remove(0);
+    assert_eq!((made.name.as_str(), made.prompt.as_str()), ("检查部署", "检查部署是否正常"));
+    assert_eq!(made.schedule, ScheduleSpec::cron("30 11 * * 1-5").unwrap());
+    assert_eq!((world.engine.state().prompts.len(), runs_of(&host).len()), (1, 0));
 }
 
 // ── 7. settings, and what every page owes its user ──────────────────────────────────────────
@@ -955,27 +1105,24 @@ fn the_settings_entry_keeps_every_windows_edit_and_a_reset_leaves_nothing_runnin
     let composition = composed.composition.clone();
     let host = composed.desktop_host(world.config(Some(world.directory())));
     let (mut rt, mut other) = (window(&host, Surface::Settings), window(&host, Surface::Settings));
-    for rt in [&mut rt, &mut other] {
-        press(rt, "settings/tab-appearance");
-        assert_text_fields(rt, "settings/font-sans");
-    }
+    let size = a11y_node(&other, "settings/font-size").unwrap();
+    assert_eq!((size.role(), size.numeric_value()), (A11yRole::SpinButton, Some(14.0)));
+    press(&mut rt, "settings/tab-appearance");
 
     // Both edit the same group while neither has seen the other's change.
-    empty(&mut rt, "settings/font-sans");
-    compose(&mut rt, "settings/font-sans", "song ti", "宋体");
-    press_only(&mut rt, "settings/fonts-apply");
+    press_only(&mut rt, "settings/theme#1");
     type_font_size(&mut other, 17);
     press_only(&mut rt, "settings/tab-general");
-    press_only(&mut rt, "settings/followup-steer");
+    press_only(&mut rt, "settings/followup#1");
     for rt in [&mut rt, &mut other] {
         refresh(rt);
         assert_eq!(host.presented(id_of(rt)).unwrap().font_size, 17);
     }
     let saved = |host: &DesktopHost| {
         let ui = host.settings_snapshot().ui.unwrap().value;
-        (ui.appearance.sans, ui.appearance.font_size, ui.general.followup)
+        (ui.appearance.color_scheme, ui.appearance.font_size, ui.general.followup)
     };
-    let expected = (String::from("宋体"), 17, PromptDelivery::Steer);
+    let expected = (ThemeChoice::Dark, 17, PromptDelivery::Steer);
     assert_eq!(saved(&host), expected);
     host.shutdown(PATIENCE);
     drop((rt, other, host));
@@ -987,8 +1134,7 @@ fn the_settings_entry_keeps_every_windows_edit_and_a_reset_leaves_nothing_runnin
     let host = composed.desktop_host(world.config(Some(world.directory())));
     let (mut rt, mut other) = (window(&host, Surface::Settings), window(&host, Surface::Workspace));
     assert_eq!(saved(&host), expected);
-    press(&mut rt, "settings/tab-appearance");
-    assert_eq!(value(&rt, "settings/font-sans"), "宋体");
+    assert_eq!(value(&rt, "settings/font-size"), "17");
 
     // The capability document, typed on the page. The one engine takes a copy when it starts, for the
     // conversations and the automation runs alike.
@@ -1001,7 +1147,7 @@ fn the_settings_entry_keeps_every_windows_edit_and_a_reset_leaves_nothing_runnin
         let servers = json!({ name: { "type": "remote", "url": format!("https://{name}.example.test") } });
         json!({ "mcp": { "servers": servers } }).to_string()
     };
-    press(&mut rt, "settings/tab-permissions");
+    press(&mut rt, "settings/tab-tools");
     let write = |rt: &mut Runtime<WindowShell>, text: &str| {
         empty(rt, "settings/capability-text");
         type_text(rt, text);
@@ -1026,8 +1172,10 @@ fn the_settings_entry_keeps_every_windows_edit_and_a_reset_leaves_nothing_runnin
     let first = terminal(&mut rt);
     assert!(runs(first) && runs(second));
     go(&mut rt, Surface::Settings);
-    press(&mut rt, "settings/tab-general");
+    press(&mut rt, "settings/tab-diagnostics");
     press_only(&mut rt, "settings/clear-data");
+    until(&mut rt, "the question", |rt| element(rt, "app/clear-dialog:confirm").is_some());
+    press_only(&mut rt, "app/clear-dialog:confirm");
     until(&mut rt, "the reset", |rt| matches!(host_of(rt).clear_phase(), ClearPhase::Completed { .. }));
     assert!(!runs(first) && !runs(second), "no terminal is left");
     refresh(&mut other);
@@ -1078,7 +1226,7 @@ fn chinese_is_composed_chosen_given_up_and_sent_as_it_was_written() {
 fn go_by_keyboard(rt: &mut Runtime<WindowShell>, surface: Surface) {
     let mode = match surface {
         Surface::Workspace => Some(Surface::Conversation),
-        Surface::Account | Surface::Models => Some(Surface::Settings),
+        Surface::Account => Some(Surface::Settings),
         _ => None,
     };
     for way in mode.into_iter().chain([surface]) {
@@ -1099,7 +1247,8 @@ fn every_page_is_operated_by_keyboard_and_named_for_a_screen_reader() {
         rt.frame(0.0);
         assert_eq!(host.presented(id_of(&rt)).unwrap().system_dark, dark);
         let mut pages = Vec::new();
-        for surface in Surface::ALL {
+        // The picker page has no entry: its command leads there.
+        for surface in Surface::ALL.into_iter().filter(|surface| *surface != Surface::Models) {
             go_by_keyboard(&mut rt, surface);
             assert!(host.shows(id_of(&rt), surface), "Tab leads to it");
             let way = a11y_node(&rt, surface.tab_key()).unwrap();
@@ -1112,12 +1261,12 @@ fn every_page_is_operated_by_keyboard_and_named_for_a_screen_reader() {
         }
         // A switch and a field of a page, by the keyboard.
         go(&mut rt, Surface::Settings);
-        press(&mut rt, "settings/tab-appearance");
         tab_to(&mut rt, "settings/font-size");
         let field = a11y_node(&rt, "settings/font-size").unwrap();
-        assert_eq!((field.label(), field.value()), (Some("Font size"), Some("14")));
-        assert_eq!(element(&rt, "settings/font-size").unwrap().role, "textbox");
-        tab_to(&mut rt, "settings/theme-option#0");
+        assert_eq!((field.label(), field.numeric_value()), (Some("Font size"), Some(14.0)));
+        assert_eq!(field.role(), A11yRole::SpinButton);
+        press(&mut rt, "settings/tab-appearance");
+        tab_to(&mut rt, "settings/theme#2");
         // It is saved for every window, so the last pick gives the next one the system's look back.
         for (arrow, scheme) in [(Key::Down, ThemeChoice::Light), (Key::Up, ThemeChoice::System)] {
             key(&mut rt, arrow, Mods::NONE);
@@ -1146,7 +1295,7 @@ fn two_windows_share_the_account_and_keep_everything_else_apart() {
     }
     ready_to_chat(&world, &mut rt, "acct_w");
     go(&mut other, Surface::Account);
-    assert_eq!(value(&other, "account/balance"), yuan(100_000), "one sign-in serves both");
+    assert_eq!(balance(&other), yuan(100_000), "one sign-in serves both");
     go(&mut other, Surface::Conversation);
     fill(&mut rt, COMPOSER, "from the first");
     fill(&mut other, COMPOSER, "from the second");
@@ -1165,7 +1314,6 @@ fn two_windows_share_the_account_and_keep_everything_else_apart() {
     // doing nothing.
     world.platform.state().models.retain(|model| model != "deepseek-v4-flash");
     go(&mut other, Surface::Account);
-    press(&mut other, "account/refresh");
     go(&mut other, Surface::Conversation);
     press(&mut other, "conversation/send");
     assert!(element(&other, WINDOW_ERROR_KEY).is_some());
@@ -1187,20 +1335,30 @@ fn two_windows_share_the_account_and_keep_everything_else_apart() {
 fn every_failure_is_said_in_its_window_and_the_next_press_can_succeed() {
     let world = World::new("g8-faults");
     publish_catalog(&world.platform);
+    world.platform.state().offline = true;
     let host = world.start();
     let mut rt = window(&host, Surface::Customization);
     let other = window(&host, Surface::Customization);
     let alert = |rt: &Runtime<WindowShell>| element(rt, WINDOW_ERROR_KEY).is_some();
 
-    world.platform.state().offline = true;
-    press(&mut rt, "customization/tab-connectors");
-    press(&mut rt, "customization/refresh");
-    assert!(alert(&rt) && host.job_error(id_of(&rt)).is_some(), "no catalog could be had");
+    // The page has what the app came with, and does not complain of its own refresh.
+    show_catalog(&mut rt);
+    until(&mut rt, "the page's own refresh", |rt| host_of(rt).pending_background_jobs() == 0);
+    assert!(!alert(&rt), "nobody asked for anything yet");
+    let install = install_key(&rt, "Audio and video");
+    press(&mut rt, &install);
+    assert!(alert(&rt) && host.job_error(id_of(&rt)).is_some(), "no package could be had");
     assert_eq!(host.job_error(id_of(&other)), None, "the window that did not ask hears nothing");
     world.platform.state().offline = false;
-    press(&mut rt, "customization/refresh");
+    press(&mut rt, &install);
     assert_eq!(host.job_error(id_of(&rt)), None);
-    assert!(!alert(&rt) && !entries(&rt, "customization/catalog").is_empty());
+    assert!(!alert(&rt) && !offered(&rt).iter().any(|name| name == "Audio and video"), "it is installed");
+    world.platform.state().offline = true;
+    press(&mut rt, "customization/refresh");
+    assert!(alert(&rt), "nor could it be looked for what is new");
+    world.platform.state().offline = false;
+    press(&mut rt, "customization/refresh");
+    assert_eq!((host.job_error(id_of(&rt)), alert(&rt)), (None, false));
 
     // The engine does not come up. The prompt stays typed, and goes out once with the next press.
     ready_to_chat(&world, &mut rt, "acct_f");

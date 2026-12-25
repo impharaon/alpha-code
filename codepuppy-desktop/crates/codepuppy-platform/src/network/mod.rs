@@ -1,17 +1,21 @@
 //! External networking: one HTTP exchange ([`http`]), the browser launcher ([`browser`]), and the
 //! domain gateways built on them: the account domain's browser sign-in ([`account`]) and the
 //! cloud domain's direct HTTP transport ([`cloud`]) with its file uploads ([`upload`]), and
-//! the platform's model catalog ([`catalog`]). URLs and
-//! paths are this layer's; the domains name routes and editions only.
+//! the platform's lists of models ([`catalog`]). [`probe`] asks a model service whether it answers. URLs
+//! and paths are this layer's; the domains name routes and editions only. [`user_proxy`] is the proxy the
+//! user has set up.
 
 pub mod account;
 pub mod browser;
 pub mod catalog;
 pub mod cloud;
 pub mod http;
+pub mod probe;
+mod proxy_script;
 #[cfg(test)]
 pub(crate) mod test_server;
 pub mod upload;
+pub mod user_proxy;
 
 use codepuppy_contracts::primitives::AmbiguousCause;
 
@@ -28,7 +32,9 @@ pub use http::{
     CurlHttpsClient, DEFAULT_RESPONSE_CAP, HttpExchangePort, HttpRequest, HttpResponse, HttpUrl, HttpVerb,
     LoopbackHttpClient, RequestError, SystemHttpClient, TransportFailure,
 };
+pub use probe::{ModelApi, ProbeFailure, ProbeTarget, ServiceProbe};
 pub use upload::UploadSourcePort;
+pub use user_proxy::{UserProxy, user_proxy};
 
 /// Why the outcome of a request that may have reached the server is not known.
 pub(crate) const fn ambiguity(failure: TransportFailure) -> AmbiguousCause {
@@ -57,6 +63,24 @@ pub(crate) fn percent_encode(text: &str) -> String {
         }
     }
     out
+}
+
+/// What [`percent_encode`] was given; `None` for a text it never returns.
+pub(crate) fn percent_decode(text: &str) -> Option<String> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut rest = text.as_bytes();
+    while let [byte, after @ ..] = rest {
+        rest = after;
+        if *byte != b'%' {
+            out.push(*byte);
+            continue;
+        }
+        let [high, low, after @ ..] = rest else { return None };
+        let digit = |byte: u8| char::from(byte).to_digit(16);
+        out.push(u8::try_from(digit(*high)? * 16 + digit(*low)?).ok()?);
+        rest = after;
+    }
+    String::from_utf8(out).ok()
 }
 
 #[cfg(test)]

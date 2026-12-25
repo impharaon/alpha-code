@@ -2,6 +2,7 @@
 //! manual clock and sequential ids.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod cloud;
 mod runner;
 mod schedule;
 
@@ -9,12 +10,15 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use codepuppy_contracts::entities::{AutomationId, CanonicalDirectory, MessageId, StagedPromptRef, TurnId};
+use codepuppy_contracts::entities::{
+    AutomationId, CanonicalDirectory, MessageId, PreviewResourceRef, StagedPromptRef, TurnId,
+};
 use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, UtcTimestamp};
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 
+use crate::local_time::LocalZone;
 use crate::{
     AutomationContext, AutomationEnginePort, AutomationStoragePort, EngineRefusal, StageRequest, StagedProbe,
     TurnOutcome, UnattendedRun, UnattendedRunsPort,
@@ -37,6 +41,11 @@ pub(crate) struct MemoryStorage {
 impl MemoryStorage {
     pub fn fail_next_write(&self, failure: MutationFailure<StorageFailure>) {
         *self.fail_next_write.lock().unwrap() = Some(failure);
+    }
+
+    /// Whether the failure of the next write is still to come. It does not any more.
+    pub fn was_left_alone(&self) -> bool {
+        self.fail_next_write.lock().unwrap().take().is_some()
     }
 
     pub fn put(&self, bytes: &[u8]) {
@@ -84,6 +93,8 @@ enum Item {
 #[derive(Default)]
 pub(crate) struct ModelEngine {
     items: Mutex<HashMap<MessageId, Item>>,
+    /// What it answers every run.
+    pub answer: Mutex<Option<String>>,
     stage_script: Mutex<VecDeque<StageScript>>,
     pub stages: Mutex<Vec<StageRequest>>,
     pub steers: AtomicUsize,
@@ -104,6 +115,8 @@ pub(crate) struct ModelEngine {
     unconfirmed_lists: AtomicUsize,
     /// It ends before the next switch, and the one after it does not confirm that many lists.
     ends_before_steer: Mutex<Option<usize>>,
+    /// It has a permission the user took back.
+    pub has_taken_back: AtomicBool,
 }
 
 impl ModelEngine {
@@ -140,6 +153,7 @@ impl ModelEngine {
     /// Another engine takes its place: the inbox outlives it, what it was told does not.
     pub fn restart(&self) {
         self.known.lock().unwrap().clear();
+        self.has_taken_back.store(false, Ordering::SeqCst);
         self.ended.fetch_add(1, Ordering::SeqCst);
     }
 
@@ -178,6 +192,10 @@ impl ModelEngine {
 }
 
 impl UnattendedRunsPort for ModelEngine {
+    fn takes_runs(&self) -> bool {
+        !self.has_taken_back.load(Ordering::SeqCst)
+    }
+
     fn confirm(&self, runs: &[UnattendedRun]) -> Option<Box<dyn AutomationEnginePort + '_>> {
         let by = self.take_in(runs)?;
         Some(Box::new(Confirmed { engine: self, runs: runs.to_vec(), by: AtomicUsize::new(by) }))
@@ -191,6 +209,9 @@ impl UnattendedRunsPort for ModelEngine {
 impl ModelEngine {
     /// Takes `runs` in and confirms them, unless it is not to. Returns which engine did.
     fn take_in(&self, runs: &[UnattendedRun]) -> Option<usize> {
+        if !self.takes_runs() {
+            return None;
+        }
         if self.unconfirmed_lists.load(Ordering::SeqCst) > 0 {
             self.unconfirmed_lists.fetch_sub(1, Ordering::SeqCst);
             return None;
@@ -321,6 +342,10 @@ impl AutomationEnginePort for ModelEngine {
             },
         }
     }
+
+    fn report_text(&self, _: &StagedPromptRef, _: &PreviewResourceRef) -> Option<String> {
+        self.answer.lock().unwrap().clone()
+    }
 }
 
 /// Every port of one test.
@@ -329,6 +354,7 @@ pub(crate) struct Harness {
     pub engine: ModelEngine,
     pub clock: ManualClock,
     pub ids: SequentialIdMint,
+    pub zone: LocalZone,
 }
 
 impl Harness {
@@ -338,12 +364,13 @@ impl Harness {
             engine: ModelEngine::default(),
             clock: ManualClock::starting_at(UtcTimestamp::from_epoch_millis(millis)),
             ids: SequentialIdMint::default(),
+            zone: LocalZone::fixed(480),
         }
     }
 
     pub fn ctx(&self) -> AutomationContext<'_> {
         let (engine, storage) = (&self.engine, &self.storage);
-        AutomationContext { engine, unattended: engine, storage, ids: &self.ids, clock: &self.clock }
+        AutomationContext { engine, unattended: engine, storage, ids: &self.ids, clock: &self.clock, zone: &self.zone }
     }
 }
 

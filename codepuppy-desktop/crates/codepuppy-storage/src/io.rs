@@ -3,8 +3,9 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
-use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure};
+use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, UtcTimestamp};
 use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome, StorageFailure};
 
 /// Operating-system hardening the writer needs but may not implement itself: owner-only
@@ -21,10 +22,12 @@ pub trait WriteHardening: Send + Sync {
 /// Maximum number of exclusive temporary names tried before giving up.
 const TEMP_ATTEMPTS: u32 = 64;
 
-pub(crate) fn classify(error: &io::Error) -> StorageFailure {
+/// The kind of `error`, which decides what gets the user out of it.
+pub fn classify(error: &io::Error) -> StorageFailure {
     match error.kind() {
         ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => StorageFailure::PermissionDenied,
-        ErrorKind::IsADirectory | ErrorKind::NotADirectory => StorageFailure::NotAFile,
+        // A file where a folder belongs is there already when the folder is made.
+        ErrorKind::IsADirectory | ErrorKind::NotADirectory | ErrorKind::AlreadyExists => StorageFailure::NotAFile,
         ErrorKind::StorageFull | ErrorKind::QuotaExceeded => StorageFailure::StorageFull,
         ErrorKind::Interrupted => StorageFailure::Interrupted,
         _ => StorageFailure::Other,
@@ -48,6 +51,12 @@ pub fn read_raw(path: &Path) -> Result<RawReadOutcome, StorageFailure> {
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).map_err(|error| classify(&error))?;
     Ok(RawReadOutcome::Bytes(bytes))
+}
+
+/// When `path` was written last; `None` for one that is not there or does not say.
+pub fn written_at(path: &Path) -> Option<UtcTimestamp> {
+    let since = fs::metadata(path).ok()?.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    i64::try_from(since.as_millis()).ok().map(UtcTimestamp::from_epoch_millis)
 }
 
 fn temp_name(target: &Path, attempt: u32) -> Option<PathBuf> {

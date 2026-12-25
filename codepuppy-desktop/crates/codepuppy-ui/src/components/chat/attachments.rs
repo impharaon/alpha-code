@@ -1,11 +1,11 @@
-//! The files that go with a message, as they stand over its text.
+//! The files that go with a message, and what was written on lines of the changes, as they stand over its text.
 
 use rune::{El, Icon, col, el, row};
 
-use super::super::draw::Draw;
+use super::super::draw::{Draw, ringed};
 use super::super::layout::{TextSize, Weight};
 use super::super::{ChoiceLabel, Fact, NodeKey, OptionalLabel, Part, Role, UiIntent, Width};
-use crate::icons::stroked;
+use crate::icons::{IconName, icon, stroked};
 use crate::tokens::{focus, radius};
 
 /// How far a file that goes with a message is.
@@ -26,7 +26,7 @@ static SHEET: Icon = Icon {
 };
 static CROSS: Icon = stroked!("attachment-remove", "2.4", r#"<path d="M7 7l10 10M17 7L7 17"/>"#);
 
-/// A file that goes with a message, with the button that takes it away.
+/// A file that goes with a message, with the button that takes it away; or something small that goes along.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct AttachmentChip {
@@ -35,6 +35,10 @@ pub struct AttachmentChip {
     pub state: AttachmentState,
     pub detail: Option<ChoiceLabel>,
     pub is_sent: bool,
+    /// The icon of something small, which is no file.
+    pub small: Option<IconName>,
+    /// The key of the button it is, and what a press on it sends.
+    pub press: Option<(NodeKey, UiIntent)>,
     /// The key of the button that takes it away, its name and what it sends.
     pub remove: Option<(NodeKey, ChoiceLabel, UiIntent)>,
 }
@@ -47,6 +51,8 @@ impl AttachmentChip {
             state: AttachmentState::default(),
             detail: None,
             is_sent: false,
+            small: None,
+            press: None,
             remove: None,
         }
     }
@@ -57,6 +63,15 @@ impl AttachmentChip {
         fn detail(words: impl Into<OptionalLabel>) => detail = words.into().0;
         /// It went with a message of the chat.
         fn sent() => is_sent = true;
+        /// It is no file but something small on one line, with this icon.
+        fn small(icon: IconName) => small = Some(icon);
+    }
+
+    /// A press on it sends this. The button has a key of its own.
+    #[must_use]
+    pub fn press(mut self, key: impl Into<NodeKey>, press: impl Into<UiIntent>) -> AttachmentChip {
+        self.press = Some((key.into(), press.into()));
+        self
     }
 
     /// The button that takes it away.
@@ -69,6 +84,39 @@ impl AttachmentChip {
     ) -> AttachmentChip {
         self.remove = Some((key.into(), words.into(), press.into()));
         self
+    }
+
+    /// `body`, which is a button if a press on it sends something.
+    fn pressed(&self, draw: &Draw<'_>, body: El) -> El {
+        let Some((key, press)) = &self.press else { return body };
+        let body = body.key(&**key).role(Role::Button.aria()).label(self.name.clone()).focusable(true);
+        ringed(body, draw.palette()).press_on_return().on_press(draw.press(*press))
+    }
+
+    /// The small form, with `mark` before the name.
+    fn line(&self, draw: &Draw<'_>, mark: IconName) -> El {
+        let palette = draw.palette();
+        let name = draw.line(self.name.clone(), TextSize::Small, Weight::Regular, palette.text_primary);
+        let detail = self.detail.as_ref().map(|words| {
+            draw.line(draw.say(words), TextSize::Caption, Weight::Regular, palette.text_muted).shrink_by(0.0)
+        });
+        let body = row().h_full().items_center().gap(6.0).shrink().min_w(0.0).radius(radius::XS);
+        let body = body.child(icon(mark, 14.0, palette.text_primary)).child(name).children(detail);
+        let remove = self.remove.as_ref().map(|(key, words, press)| {
+            let button =
+                row().key(&**key).role(Role::Button.aria()).label(format!("{} {}", draw.say(words), self.name));
+            let button = button.help(draw.say(words)).focusable(true).padding(2.0).shrink_by(0.0).radius(radius::XS);
+            let cross = icon(IconName::X, 12.0, palette.text_muted).group_color(palette.text_primary.color());
+            let button = button.hover_group().hover_fill(palette.overlay_hover.color()).child(cross);
+            ringed(button, palette).press_on_return().on_press(draw.press(*press))
+        });
+        let line = row().key(&*self.key).role(Role::ListItem.aria()).label(self.name.clone()).help(self.name.clone());
+        let line = line.h(28.0).max_w(220.0).items_center().gap(6.0).pl(6.0).pr(4.0).radius(radius::MD);
+        let line = line.fill(palette.muted_background.color()).child(self.pressed(draw, body)).children(remove);
+        match self.detail.as_ref().map(|words| draw.say(words)) {
+            Some(said) => line.description(said),
+            None => line,
+        }
     }
 }
 
@@ -92,6 +140,7 @@ impl Part for AttachmentChip {
 
     fn facts(&self, tell: &mut dyn FnMut(Fact<'_>)) {
         tell(Fact::Words(self.detail.as_ref()));
+        tell(Fact::Sends(self.press.as_ref().map(|(_, press)| *press)));
         if let Some((_, words, press)) = &self.remove {
             tell(Fact::Words(Some(words)));
             tell(Fact::Sends(Some(*press)));
@@ -103,6 +152,9 @@ impl Part for AttachmentChip {
     }
 
     fn draw(&self, draw: &Draw<'_>) -> El {
+        if let Some(mark) = self.small {
+            return self.line(draw, mark);
+        }
         let palette = draw.palette();
         let is_failed = self.state == AttachmentState::Failed;
         let kind = draw.theme.typography.as_code(draw.theme.typography.strong(8.5));
@@ -157,7 +209,7 @@ impl Part for AttachmentChip {
         let said = self.detail.as_ref().map(|words| draw.say(words));
         let item = el().key(&*self.key).role(Role::ListItem.aria()).label(self.name.clone()).shrink_by(0.0);
         let item = if self.is_sent { item } else { item.pt(6.0).pr(6.0) };
-        let item = item.help(self.name.clone()).child(card).children(remove);
+        let item = item.help(self.name.clone()).child(self.pressed(draw, card)).children(remove);
         let item = if self.state == AttachmentState::Busy { item.busy(true) } else { item };
         match said {
             Some(said) => item.description(said),

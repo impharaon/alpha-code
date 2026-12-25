@@ -2,6 +2,8 @@
 //! the engine keeps of earlier, each with the folder it is in. A chat has the name the engine keeps, which is
 //! what the user called it, and until it has one it is named by what the user said first in it.
 
+use std::collections::BTreeMap;
+
 use codepuppy_contracts::entities::{CanonicalDirectory, SessionId};
 use codepuppy_contracts::primitives::UtcTimestamp;
 
@@ -142,6 +144,26 @@ impl Snapshot {
         self.projects.arrange(&self.chats);
     }
 
+    /// The first message of the new chat `session` did not go out, and no other of it did.
+    pub(crate) fn chat_not_begun(&mut self, session: &SessionId) {
+        let is_sent = self.submissions.values().any(|sent| sent.submission.session_id.as_ref() == Some(session));
+        if !is_sent && self.chats.get(session).is_some_and(|chat| chat.listed.is_none()) {
+            self.chats.remove(session);
+            self.last_agents.remove(session);
+            self.last_models.remove(session);
+            self.projects.arrange(&self.chats);
+        }
+    }
+
+    /// The chats of `since` that were used are, in that order, the ones used last.
+    pub(crate) fn chats_used_since(&mut self, since: BTreeMap<SessionId, KnownChat>) {
+        let mut used: Vec<_> = since.into_iter().filter(|(_, chat)| chat.was_used()).collect();
+        used.sort_by_key(|(_, chat)| chat.used);
+        for (session, chat) in used {
+            self.chat_used(session, chat.directory, chat.sent.as_deref());
+        }
+    }
+
     /// Whether the chat `session` was here and is not any more: it was deleted or put away.
     pub fn is_gone(&self, session: &SessionId) -> bool {
         self.gone.contains(session)
@@ -179,6 +201,7 @@ impl Snapshot {
     /// The engine does not have the chat `session` any more, or the user put it away.
     pub(crate) fn chat_gone(&mut self, session: &SessionId) {
         self.gone.insert(session.clone());
+        self.commands.retain(|_, (chat, _)| chat != session);
         if self.chats.remove(session).is_some() {
             self.projects.arrange(&self.chats);
         }

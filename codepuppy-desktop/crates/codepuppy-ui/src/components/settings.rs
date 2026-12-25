@@ -83,7 +83,8 @@ impl Part for SettingGroup {
         let children = self.places.at(0);
         let title = self.title.as_ref().map(|title| {
             let words = draw.beside_buttons(col()).child(draw.heading(title, TextSize::Label, 3));
-            let actions = row().items_center().gap(8.0).children(draw.nodes(self.places.at(1)));
+            let actions =
+                row().items_center().gap(8.0).flex_wrap().max_w_full().children(draw.nodes(self.places.at(1)));
             wrapping_row().gap(8.0).pl(4.0).pb(8.0).child(words).child(actions)
         });
         let card = |card: El| raised_clipped(card, palette, draw.theme.shadows.xs);
@@ -129,6 +130,7 @@ pub struct SettingRow {
     pub key: NodeKey,
     pub title: ChoiceLabel,
     pub description: Option<ChoiceLabel>,
+    pub is_code: bool,
     pub icon: Option<IconName>,
     pub value: Option<ChoiceLabel>,
     pub status: SaveStatus,
@@ -148,6 +150,7 @@ impl SettingRow {
             key,
             title: title.into(),
             description: None,
+            is_code: false,
             icon: None,
             value: None,
             status: SaveStatus::default(),
@@ -176,6 +179,8 @@ impl SettingRow {
     with! {
         /// What it does, under the title.
         fn description(words: impl Into<OptionalLabel>) => description = words.into().0;
+        /// The description is in the font of code: a key.
+        fn code() => is_code = true;
         /// A small quiet icon before the title.
         fn icon(name: IconName) => icon = Some(name);
         /// What it is now, for a setting that is only read here.
@@ -276,6 +281,7 @@ impl Part for SettingRow {
         let title = row().items_center().gap(8.0).flex_wrap().child(title).children(draw.nodes(self.places.at(1)));
         let description = self.description.as_ref().map(|words| {
             let style = draw.style(TextSize::Caption, Weight::Regular);
+            let style = if self.is_code { draw.theme.typography.as_code(style) } else { style };
             let words = draw.words(draw.say(words), TextSize::Caption, Weight::Regular, palette.text_muted);
             words.font(style.lh(style.size * leading::SNUG)).mt(2.0)
         });

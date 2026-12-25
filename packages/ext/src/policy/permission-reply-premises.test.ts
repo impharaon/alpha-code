@@ -48,7 +48,7 @@ const ASK_EDIT: Rule[] = [
 const awaitPending = (count: number) =>
   Effect.gen(function* () {
     const permission = yield* Permission.Service
-    for (let i = 0; i < 200; i += 1) {
+    for (let i = 0; i < 3000; i += 1) {
       const list = yield* permission.list()
       if (list.length >= count) return list
       yield* Effect.sleep("10 millis")

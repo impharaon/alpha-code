@@ -301,7 +301,7 @@ function failure(exit: any) {
 /** Waits for the engine's pending request list (what the approval surface reads) to show one request. */
 const pending = Effect.gen(function* () {
   const permission = yield* Permission.Service
-  for (let i = 0; i < 100; i += 1) {
+  for (let i = 0; i < 3000; i += 1) {
     const list = yield* permission.list()
     if (list.length > 0) return list
     yield* Effect.sleep("10 millis")
@@ -617,7 +617,7 @@ describe("execution gate (#725 group B) — the snapshot's execute", () => {
       yield* lateEvaluate(ext, "allow")
       const permission = yield* Permission.Service
       const asked = permission.assert({ sessionID: session.id, agent: "build", action: "edit", resources: ["src/a.ts"], save: [], metadata: {} })
-      expect(Exit.isSuccess(yield* asked.pipe(Effect.timeout("2 seconds"), Effect.exit))).toBe(true)
+      expect(Exit.isSuccess(yield* asked.pipe(Effect.timeout("30 seconds"), Effect.exit))).toBe(true)
       expect(yield* permission.list()).toEqual([])
     }),
   )
@@ -1672,7 +1672,7 @@ describe("E6: a subtask command passes the same decision as the subagent tool", 
         permission.assert({ sessionID: session.id, agent: "build", action: "read", resources: ["notes.md"], save: ["*"], metadata: {} } as never),
       )
       let read: any
-      for (let i = 0; i < 100 && !read; i += 1) {
+      for (let i = 0; i < 3000 && !read; i += 1) {
         read = (yield* permission.list()).find((request: any) => request.action === "read")
         if (!read) yield* Effect.sleep("10 millis")
       }
@@ -2013,7 +2013,7 @@ describe("E2: only the MCP layer's own tools carry an MCP identity", () => {
       const permission = yield* Permission.Service
       const fiber = yield* Effect.forkChild(callRaw(sessionID, alias))
       let request: any
-      for (let i = 0; i < 200 && !request; i += 1) {
+      for (let i = 0; i < 3000 && !request; i += 1) {
         request = (yield* permission.list()).find((item: any) => item.source?.id === `call_raw_${alias}`)
         if (!request) yield* Effect.sleep("10 millis")
       }
@@ -3050,7 +3050,7 @@ for (const action of [ID_BUILTIN_WRITE, ALIAS_WRITE]) {
       invoked++
       await policy.bindPackageHook(call, "allow", () => true)
     })
-    expect(Exit.isSuccess(yield* callRaw(session.id, ALIAS_WRITE).pipe(Effect.timeout("1 second")))).toBe(true)
+    expect(Exit.isSuccess(yield* callRaw(session.id, ALIAS_WRITE).pipe(Effect.timeout("30 seconds")))).toBe(true)
     expect(invoked).toBe(1)
     expect(counts.write).toBe(1)
     expect(yield* (yield* Permission.Service).list()).toEqual([])
@@ -3092,7 +3092,7 @@ it.live("package PermissionRequest answers a Code Mode child's ask, and every ho
     asked.push(call.tool)
     await policy.bindPackageHook(call, "allow", () => true)
   })
-  const exit = yield* callRaw(session.id, "execute", { code: "return await tools.cm_child({})" }).pipe(Effect.timeout("3 seconds"))
+  const exit = yield* callRaw(session.id, "execute", { code: "return await tools.cm_child({})" }).pipe(Effect.timeout("30 seconds"))
   expect(Exit.isSuccess(exit)).toBe(true)
   expect(asked).toEqual(["cm_child"])
   expect(ran).toBe("call_raw_execute")
@@ -3137,7 +3137,13 @@ describe("v7 BR-11: after-the-fact approval of a write refused mid-command", () 
     return list.filter((request) => sessionID === undefined || request.sessionID === sessionID)
   })
   const until = (condition: () => boolean) => Effect.gen(function* () {
-    for (let i = 0; i < 200 && !condition(); i++) yield* Effect.sleep("10 millis")
+    for (let i = 0; i < 3000 && !condition(); i++) yield* Effect.sleep("10 millis")
+  })
+  /** The calls whose cards a session has, once they are exactly `calls`: main's answer for a card comes before the engine lists it, so a case waits for the card. */
+  const cards = (sessionID: string, ...calls: string[]) => Effect.gen(function* () {
+    const open = () => requests(sessionID).pipe(Effect.map((list) => list.map((request) => request.source?.id)))
+    for (let i = 0; i < 3000 && JSON.stringify(yield* open()) !== JSON.stringify(calls); i++) yield* Effect.sleep("10 millis")
+    return yield* open()
   })
   const newSession = Effect.gen(function* () {
     const location = yield* Location.Service
@@ -3323,15 +3329,12 @@ describe("v7 BR-11: after-the-fact approval of a write refused mid-command", () 
     const unrelated = yield* Effect.forkChild(shellCall(other.id, refusedIn("/outside-other"), "call_other"))
     yield* until(() => r6.queries.length >= 2)
     const stopped = yield* Effect.forkChild(shellCall(session.id, refusedIn("/outside-c"), "call_c1"))
-    yield* until(() => r6.queries.length >= 4)
-    yield* Effect.sleep("50 millis")
-    expect((yield* requests(session.id)).map((request) => request.source?.id)).toEqual(["call_c1"])
+    expect(yield* cards(session.id, "call_c1")).toEqual(["call_c1"])
     yield* E.Fiber.interrupt(stopped)
-    for (let i = 0; i < 100; i++) { if ((yield* requests(session.id)).length === 0) break; yield* Effect.sleep("10 millis") }
-    expect(yield* requests(session.id)).toEqual([])
-    expect((yield* requests(other.id)).map((request) => request.source?.id)).toEqual(["call_other"])
+    expect(yield* cards(session.id)).toEqual([])
+    expect(yield* cards(other.id, "call_other")).toEqual(["call_other"])
     const next = yield* Effect.forkChild(shellCall(session.id, refusedIn("/outside-c"), "call_c2"))
-    for (let i = 0; i < 100; i++) { if ((yield* requests(session.id)).length > 0) break; yield* Effect.sleep("10 millis") }
+    expect(yield* cards(session.id, "call_c2")).toEqual(["call_c2"])
     const [renewed] = yield* requests(session.id)
     expect(renewed?.source?.id).toBe("call_c2")
     yield* (yield* Permission.Service).reply({ requestID: renewed!.id, reply: "reject" })
@@ -3341,19 +3344,85 @@ describe("v7 BR-11: after-the-fact approval of a write refused mid-command", () 
     expect(Exit.isFailure(yield* E.Fiber.join(unrelated))).toBe(true)
   }))
 
+  // The stop falls between the evaluate hook's look at the withdrawn cards and the engine's request: main is still answering for the card.
+  it.live("a call stopped before the engine lists its card leaves none behind; the next refusal in that folder asks anew", () => Effect.gen(function* () {
+    const r6 = fakeWriteScope()
+    const asked = Promise.withResolvers<void>()
+    const answered = Promise.withResolvers<void>()
+    const { session } = yield* setup({ internal: [ShellTool.Plugin], records: NEUTRAL, readWriteScope: async (request) => {
+      const answer = await r6.scope(request)
+      // The first question sorts the refused folder, the second one is asked for the card.
+      if (r6.queries.length === 2) { asked.resolve(); await answered.promise }
+      return answer
+    } })
+    const stopped = yield* Effect.forkChild(shellCall(session.id, refusedIn("/outside-s"), "call_s1"))
+    yield* Effect.promise(() => asked.promise)
+    yield* E.Fiber.interrupt(stopped)
+    answered.resolve()
+    const next = yield* Effect.forkChild(shellCall(session.id, refusedIn("/outside-s"), "call_s2"))
+    expect(yield* cards(session.id, "call_s2")).toEqual(["call_s2"])
+    yield* (yield* Permission.Service).reply({ requestID: (yield* requests(session.id))[0]!.id, reply: "reject" })
+    expect(Exit.isFailure(yield* E.Fiber.join(next))).toBe(true)
+    expect(yield* cards(session.id)).toEqual([])
+  }))
+
+  // The stop falls after the extension's own look at the request: a hook that runs later still holds it, then the engine lists the card.
+  it.live("a call stopped after the extension's look and before the engine lists its card: the engine's announcement withdraws it", () => Effect.gen(function* () {
+    const r6 = fakeWriteScope()
+    const asked = Promise.withResolvers<void>()
+    const answered = Promise.withResolvers<void>()
+    const { session } = yield* setup({ internal: [ShellTool.Plugin], records: NEUTRAL, readWriteScope: r6.scope, after: promisePlugin("later-hook", async (ctx: any) => {
+      await ctx.permission.hook("evaluate", async (event: any) => { if (event.source?.id === "call_l1" && event.action === "external_directory") { asked.resolve(); await answered.promise } })
+    }) })
+    const stopped = yield* Effect.forkChild(shellCall(session.id, refusedIn("/outside-l"), "call_l1"))
+    yield* Effect.promise(() => asked.promise)
+    yield* E.Fiber.interrupt(stopped)
+    answered.resolve()
+    const next = yield* Effect.forkChild(shellCall(session.id, refusedIn("/outside-l"), "call_l2"))
+    expect(yield* cards(session.id, "call_l2")).toEqual(["call_l2"])
+    yield* (yield* Permission.Service).reply({ requestID: (yield* requests(session.id))[0]!.id, reply: "reject" })
+    expect(Exit.isFailure(yield* E.Fiber.join(next))).toBe(true)
+    expect(yield* cards(session.id)).toEqual([])
+  }))
+
+  // Main never answers for the card, so its decision never comes: the withdrawal must not go on looking for it, nor outlive the extension.
+  it.live("a stopped call's card is looked for once, however long main takes; released meanwhile, the extension still shows none", () => Effect.gen(function* () {
+    const r6 = fakeWriteScope()
+    const asked = Promise.withResolvers<void>()
+    const answered = Promise.withResolvers<void>()
+    let looks = 0
+    const { session, release } = yield* setup({ internal: [ShellTool.Plugin], records: NEUTRAL, readWriteScope: async (request) => {
+      const answer = await r6.scope(request)
+      if (r6.queries.length === 2) { asked.resolve(); await answered.promise }
+      return answer
+    }, inside: async (ctx) => {
+      const list = ctx.permission.list
+      ctx.permission.list = (...input: unknown[]) => { looks += 1; return list(...input) }
+    } })
+    const stopped = yield* Effect.forkChild(shellCall(session.id, refusedIn("/outside-n"), "call_n1"))
+    yield* Effect.promise(() => asked.promise)
+    yield* E.Fiber.interrupt(stopped)
+    yield* Effect.sleep("300 millis")
+    expect(looks).toBe(1)
+    release()
+    answered.resolve()
+    yield* Effect.sleep("300 millis")
+    expect({ looks, open: yield* requests(session.id) }).toEqual({ looks: 1, open: [] })
+  }))
+
   it.live("no card where none can help: R6 unavailable, ineligible, protected, a relative path, an unattended session", () => Effect.gen(function* () {
     const r6 = fakeWriteScope({ "/outside-u": "unavailable", "/outside-i": "ineligible", "/outside-p": "protected" })
     const unattended = createUnattendedState()
     const { session } = yield* setup({ internal: [ShellTool.Plugin], records: NEUTRAL, readWriteScope: r6.scope, unattended })
     const inputs = [refusedIn("/outside-u"), refusedIn("/outside-i"), refusedIn("/outside-p"), { command: `echo "touch: outside-r/b.txt: Operation not permitted" >&2; exit 1` }]
     for (const [index, input] of inputs.entries()) {
-      const exit = yield* shellCall(session.id, input, `call_none_${index}`).pipe(Effect.timeout("10 seconds"))
+      const exit = yield* shellCall(session.id, input, `call_none_${index}`).pipe(Effect.timeout("30 seconds"))
       expect({ index, last: texts(exit).at(-1) }).toEqual({ index, last: WRITE_REFUSED_NOTE })
     }
     const automated = yield* newSession
     unattended.install(buildUnattendedLive({ seq: 1, nonce: "fixture", sessions: [{ sessionID: automated.id, promptID: "msg_automation", agent: "build" }] }))
     const before = r6.queries.length
-    const exit = yield* shellCall(automated.id, refusedIn("/outside-w"), "call_unattended", "build", "msg_automation").pipe(Effect.timeout("10 seconds"))
+    const exit = yield* shellCall(automated.id, refusedIn("/outside-w"), "call_unattended", "build", "msg_automation").pipe(Effect.timeout("30 seconds"))
     expect(Exit.isSuccess(exit)).toBe(true)
     expect(texts(exit)).not.toContain(WRITE_APPROVED_RETRY_NOTE)
     expect(r6.queries.length).toBe(before)

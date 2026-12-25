@@ -1,9 +1,19 @@
 //! The kernel of the host: its lanes, clock, ids and what counts for every use case alike. A use case
 //! keeps its own state in its own file; nothing here knows any of them.
 
+use super::look_ups::LookUps;
 use super::receipts::Ticket;
 use super::use_cases::HostReceipt;
 use super::*;
+use crate::bootstrap::LaterLaunch;
+
+/// How many folders are looked at beside each other for the requests of the engine. As many may never answer
+/// before another one has to wait for them.
+pub(super) const LOOK_UPS: usize = 4;
+
+/// How many commands are on their way beside each other. As many may wait for the user, each in a chat of its
+/// own, before another one has to wait for them.
+const COMMANDS: usize = 4;
 
 /// The background lanes. Work of one lane runs in order; no lane waits for another. What writes one
 /// document, or moves one generation on, stays in one lane.
@@ -11,11 +21,17 @@ use super::*;
 pub(super) enum LaneName {
     /// Short commits to the stores of this computer.
     Host,
+    /// What a request of the engine is about is looked up here, before the desk has it or decides it
+    /// ([`super::look_ups`]): one of [`LaneName::REQUESTS`].
+    Request(u8),
     /// Approvals, the generation the desk decides under and the rules that are kept for good.
     Decision,
     /// The automations ledger. A run that starts may wait here for its engine.
     Automation,
     Prompt,
+    /// A message that calls something goes out here: the engine answers a command when it is done, however long
+    /// that takes. One of [`LaneName::COMMANDS`], each of which is given one at a time.
+    Command(u8),
     /// What is asked of a turn that runs: it never waits for a prompt on its way.
     Control,
     Account,
@@ -33,16 +49,26 @@ pub(super) enum LaneName {
     /// Packages are fetched, checked and unpacked here, however long that takes. While none is, what else
     /// a plugin needs of the outside is done here. Its ledger is written on the host lane, afterwards.
     ExtensionIo,
+    /// The list of the providers a user can bring a key of is fetched here, and a provider is asked whether it
+    /// answers: neither waits for the platform, nor keeps an engine from starting.
+    Models,
+    /// A newer release of the application is looked for, fetched and laid out here, which takes minutes. It
+    /// lies outside the data root, and quitting does not wait for it: the next start goes on with it.
+    Update,
 }
 
 impl LaneName {
     /// In the order the end of the host waits for them: a finished sign-in hands the cloud lane
-    /// work.
-    pub(super) const ALL: [LaneName; 13] = [
+    /// work. The time that is left goes last to those a folder may keep for ever.
+    pub(super) const ALL: [LaneName; 15 + COMMANDS + LOOK_UPS] = [
         Self::Host,
         Self::Decision,
         Self::Automation,
         Self::Prompt,
+        Self::Command(0),
+        Self::Command(1),
+        Self::Command(2),
+        Self::Command(3),
         Self::Control,
         Self::Account,
         Self::Cloud,
@@ -52,15 +78,46 @@ impl LaneName {
         Self::Engine,
         Self::ConnectorSignIn,
         Self::ExtensionIo,
+        Self::Models,
+        Self::Update,
+        Self::Request(0),
+        Self::Request(1),
+        Self::Request(2),
+        Self::Request(3),
     ];
+
+    pub(super) const COMMANDS: [LaneName; COMMANDS] =
+        [Self::Command(0), Self::Command(1), Self::Command(2), Self::Command(3)];
+
+    pub(super) const REQUESTS: [LaneName; LOOK_UPS] =
+        [Self::Request(0), Self::Request(1), Self::Request(2), Self::Request(3)];
+
+    /// Whether what runs on it may write to the data root, or start an engine that does. What reads for a page,
+    /// asks a provider or draws a screen does not, nor does a look-up, which a drive that is gone may keep for
+    /// ever: no clear waits for that. On the engine lane a clear itself is done, so nothing else is there
+    /// meanwhile.
+    const fn may_write(self) -> bool {
+        !matches!(
+            self,
+            Self::Files | Self::Folder | Self::Terminal | Self::Engine | Self::Models | Self::Request(_) | Self::Update
+        )
+    }
 
     /// What the lane is called where its load is reported.
     const fn name(self) -> &'static str {
         match self {
             Self::Host => "host",
+            Self::Request(0) => "request",
+            Self::Request(1) => "request-2",
+            Self::Request(2) => "request-3",
+            Self::Request(_) => "request-4",
             Self::Decision => "decision",
             Self::Automation => "automation",
             Self::Prompt => "prompt",
+            Self::Command(0) => "command",
+            Self::Command(1) => "command-2",
+            Self::Command(2) => "command-3",
+            Self::Command(_) => "command-4",
             Self::Control => "control",
             Self::Account => "account",
             Self::Cloud => "cloud",
@@ -70,12 +127,15 @@ impl LaneName {
             Self::Engine => "engine",
             Self::ConnectorSignIn => "connector-sign-in",
             Self::ExtensionIo => "extension-io",
+            Self::Models => "models",
+            Self::Update => "update",
         }
     }
 
     /// Starts the lane, counted in `diagnostics` from now on. What ends on it wakes `waker`.
-    fn start(self, diagnostics: &RuntimeDiagnostics, waker: &Waker) -> HostLane {
-        let lane = SerialLane::start_waking(&format!("codepuppy-{}-worker", self.name()), DEFAULT_CAPACITY, waker);
+    fn start(self, diagnostics: &RuntimeDiagnostics, writes: &Arc<WriteGate>, waker: &Waker) -> HostLane {
+        let (name, gate) = (format!("codepuppy-{}-worker", self.name()), self.may_write().then(|| Arc::clone(writes)));
+        let lane = SerialLane::start_waking(&name, DEFAULT_CAPACITY, gate, waker);
         // A turn can always be stopped, however much else is asked of the engine.
         let lane = if self == Self::Control { lane.keeping(CONTROL_RESERVE) } else { lane };
         diagnostics.watch_lane(self.name(), lane.gauge());
@@ -91,6 +151,8 @@ pub(super) struct Lanes {
     /// Custom endpoint saves and extensions ledger changes run on this lane, off the frame and input
     /// path.
     pub(super) host: HostLane,
+    /// What the requests of the engine are about is looked up on these lanes.
+    pub(super) request: [HostLane; LOOK_UPS],
     /// Approval decisions, the fence advances of the desk and the changes of its saved rules.
     pub(super) decision: HostLane,
     /// Automation ledger changes, the start of a run among them.
@@ -98,6 +160,8 @@ pub(super) struct Lanes {
     /// Prompt sends and their read-only checks run on this lane: an engine that answers slowly holds
     /// up neither the frame nor the jobs above, which engine events wait for.
     pub(super) prompt: HostLane,
+    /// The messages that call something: a command that waits for the user holds up no other message.
+    pub(super) command: [HostLane; COMMANDS],
     /// Stop, steer and the withdrawal of a queued follow-up run on this lane: a prompt that takes
     /// long to be sent never holds up the stop of the turn that runs.
     pub(super) control: HostLane,
@@ -119,27 +183,35 @@ pub(super) struct Lanes {
     pub(super) connector_sign_in: HostLane,
     /// The files of the packages that are being installed, and what else a plugin needs of the outside.
     pub(super) extension_io: HostLane,
+    /// The questions to the providers of models.
+    pub(super) models: HostLane,
+    /// The updates of the application.
+    pub(super) update: HostLane,
 }
 
 /// Work a lane did not begin, because its account had gone, comes back without a receipt.
 pub(super) type HostLane = SerialLane<Option<HostReceipt>, Ticket>;
 
 impl Lanes {
-    fn start(diagnostics: &RuntimeDiagnostics, waker: &Waker) -> Self {
+    fn start(diagnostics: &RuntimeDiagnostics, writes: &Arc<WriteGate>, waker: &Waker) -> Self {
         Self {
-            host: LaneName::Host.start(diagnostics, waker),
-            decision: LaneName::Decision.start(diagnostics, waker),
-            automation: LaneName::Automation.start(diagnostics, waker),
-            prompt: LaneName::Prompt.start(diagnostics, waker),
-            control: LaneName::Control.start(diagnostics, waker),
-            account: LaneName::Account.start(diagnostics, waker),
-            cloud: LaneName::Cloud.start(diagnostics, waker),
-            files: LaneName::Files.start(diagnostics, waker),
-            folder: LaneName::Folder.start(diagnostics, waker),
-            terminal: LaneName::Terminal.start(diagnostics, waker),
-            engine: LaneName::Engine.start(diagnostics, waker),
-            connector_sign_in: LaneName::ConnectorSignIn.start(diagnostics, waker),
-            extension_io: LaneName::ExtensionIo.start(diagnostics, waker),
+            host: LaneName::Host.start(diagnostics, writes, waker),
+            request: LaneName::REQUESTS.map(|lane| lane.start(diagnostics, writes, waker)),
+            decision: LaneName::Decision.start(diagnostics, writes, waker),
+            automation: LaneName::Automation.start(diagnostics, writes, waker),
+            prompt: LaneName::Prompt.start(diagnostics, writes, waker),
+            command: LaneName::COMMANDS.map(|lane| lane.start(diagnostics, writes, waker)),
+            control: LaneName::Control.start(diagnostics, writes, waker),
+            account: LaneName::Account.start(diagnostics, writes, waker),
+            cloud: LaneName::Cloud.start(diagnostics, writes, waker),
+            files: LaneName::Files.start(diagnostics, writes, waker),
+            folder: LaneName::Folder.start(diagnostics, writes, waker),
+            terminal: LaneName::Terminal.start(diagnostics, writes, waker),
+            engine: LaneName::Engine.start(diagnostics, writes, waker),
+            connector_sign_in: LaneName::ConnectorSignIn.start(diagnostics, writes, waker),
+            extension_io: LaneName::ExtensionIo.start(diagnostics, writes, waker),
+            models: LaneName::Models.start(diagnostics, writes, waker),
+            update: LaneName::Update.start(diagnostics, writes, waker),
         }
     }
 }
@@ -150,6 +222,9 @@ pub(super) struct Kernel {
     /// Has the windows look for what a lane or a terminal has for them. Without a window on a screen
     /// nobody is woken.
     pub(super) waker: Waker,
+    pub(super) look_ups: LookUps,
+    /// What writes to the data root passes it, on whichever thread; a data clear shuts it while it removes.
+    pub(super) writes: Arc<WriteGate>,
     /// How much work the lanes were ever given; a data clear tells by it whether anything ran beside
     /// its last wipe.
     pub(super) submitted: u64,
@@ -157,6 +232,8 @@ pub(super) struct Kernel {
     pub(super) ticker: Option<ScheduleTicker>,
     /// This process as the one of its data root: where later launches arrive.
     pub(super) instance: Option<RunningInstance>,
+    /// Later launches that arrived while there was no window to take them.
+    pub(super) kept_launches: Vec<LaterLaunch>,
     pub(super) diagnostics: Arc<RuntimeDiagnostics>,
     pub(super) clock: Arc<dyn ClockPort>,
     pub(super) ids: Arc<dyn IdMintPort>,
@@ -179,6 +256,7 @@ pub(super) struct Kernel {
 impl Kernel {
     pub(super) fn start(
         diagnostics: Arc<RuntimeDiagnostics>,
+        writes: Arc<WriteGate>,
         clock: Arc<dyn ClockPort>,
         ids: Arc<dyn IdMintPort>,
         locale: Locale,
@@ -186,11 +264,14 @@ impl Kernel {
     ) -> Self {
         let waker = Waker::default();
         Self {
-            lanes: Lanes::start(&diagnostics, &waker),
+            lanes: Lanes::start(&diagnostics, &writes, &waker),
             waker,
+            look_ups: LookUps::default(),
+            writes,
             submitted: 0,
             ticker: None,
             instance: None,
+            kept_launches: Vec::new(),
             diagnostics,
             clock,
             ids,

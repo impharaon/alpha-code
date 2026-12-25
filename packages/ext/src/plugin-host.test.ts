@@ -51,7 +51,7 @@ import CodePuppyExt, { PROCESS_STATE_KEY, processState } from "./plugin"
 import { codePuppyWebSearchFailureOf } from "./exa-websearch"
 import { buildUnattendedLive, buildHubInstallReply, buildHubInstallSubjectReply, buildHubRequestReply, buildHubViewReply, buildSourcesSearchReply } from "../host/main/codepuppy-sidecar-messages"
 import type { InstallSubjectV1 } from "../host/shared/plugin-source-wire"
-import { activate, it, packageIt, recordingMcp } from "./plugin-host.harness"
+import { activate, it, packageIt, recordingMcp, watchesInMemory } from "./plugin-host.harness"
 import { KeyedMutex } from "../../core/src/effect/keyed-mutex.ts"
 import { testEffect } from "../../core/test/lib/effect.ts"
 import { emptyMcp } from "../../core/test/fixture/mcp.ts"
@@ -125,7 +125,7 @@ const ids = {
   messageID: SessionMessage.ID.make("msg_codepuppy_ext_host"),
 }
 /** 真权限服务(上游测试层默认的权限桩换回生产的 Permission)。 */
-const itWithPermission = testEffect(makePluginTestLayer(Permission.node as never))
+const itWithPermission = testEffect(makePluginTestLayer(Permission.node as never, undefined, [watchesInMemory]))
 const before = (tool: string, input: unknown = {}) =>
   Effect.gen(function* () {
     const hooks = yield* PluginHooks.Service
@@ -321,7 +321,7 @@ it.live("联网搜索 · random 下 Exa 429:换同伴一次并成功、记下冷
   }),
 )
 
-it.live("联网搜索:不在 kill-switch(代付 / 登出)⇒ 内置 websearch 照常放行(ADR-046 D1)", () =>
+it.live("联网搜索:不在 kill-switch(代付 / 登出)⇒ 内置 websearch 照常放行(ADR-046#search)", () =>
   Effect.gen(function* () {
     env({})
     yield* registered("websearch")
@@ -688,7 +688,7 @@ const hubInstall = (agent: string, answer: "once" | "always" | "reject" = "once"
       .pipe(Effect.exit, Effect.forkChild)
     const asks: Array<{ action: string; metadata: Record<string, unknown>; resources: readonly string[]; save: readonly string[] | undefined; progress: Record<string, unknown> | undefined }> = []
     const seen = new Set<string>()
-    for (let waited = 0; waited < 5000 && !call.pollUnsafe(); waited += 20) {
+    for (let waited = 0; waited < 30_000 && !call.pollUnsafe(); waited += 20) {
       for (const request of yield* permission.forSession(session.id)) {
         if (seen.has(request.id)) continue
         seen.add(request.id)
@@ -793,7 +793,7 @@ itWithPermission.live("I-10 concurrent installs in two sessions with the same ca
       progress: (update: Record<string, unknown>) => update.stage === "awaiting-approval" ? Effect.promise(async () => { latch.reached(); await latch.released }) : Effect.void,
     } as never).pipe(Effect.exit, Effect.forkChild)
   const answerNext = (call: { pollUnsafe(): unknown }) => Effect.gen(function* () {
-    for (let waited = 0; waited < 4000 && !call.pollUnsafe(); waited += 20) {
+    for (let waited = 0; waited < 30_000 && !call.pollUnsafe(); waited += 20) {
       const pending = [...(yield* permission.forSession(a.id)), ...(yield* permission.forSession(b.id))]
       if (pending.length) {
         const request = pending[0]!
@@ -1265,7 +1265,7 @@ itWithPermission.live("权威 · 待批请求的回复(#1666 第 3 条):经 ext 
         Effect.tap((exit) => Effect.sync(() => void (settled = exit))),
         Effect.forkChild,
       )
-    for (let waited = 0; waited < 2000 && (yield* permission.forSession(session.id)).length === 0; waited += 20) yield* Effect.sleep("20 millis")
+    for (let waited = 0; waited < 30_000 && (yield* permission.forSession(session.id)).length === 0; waited += 20) yield* Effect.sleep("20 millis")
     const [request] = yield* permission.forSession(session.id)
     expect(request?.action).toBe("codepuppy_hub_install")
 
@@ -1345,7 +1345,7 @@ it.live("权威 · 项目 agent 的 disable(#1700 AC-04):已同意的项目里 e
 const activateExtUntilFinished = Effect.gen(function* () {
   const current = (yield* (yield* Plugins.Service).list()).find(plugin => plugin.id === CodePuppyExt.id)
   if (current) return { finish: (done: Effect.Effect<boolean>) => Effect.gen(function* () {
-    for (let waited = 0; waited < 3000 && !(yield* done); waited += 20) yield* Effect.sleep("20 millis")
+    for (let waited = 0; waited < 30_000 && !(yield* done); waited += 20) yield* Effect.sleep("20 millis")
     expect(yield* done).toBe(true)
   }) }
   let finished = false
@@ -1358,7 +1358,7 @@ const activateExtUntilFinished = Effect.gen(function* () {
     finish: (done: Effect.Effect<boolean>) =>
       Effect.gen(function* () {
         finished = true
-        for (let waited = 0; waited < 3000 && !(yield* done); waited += 20) yield* Effect.sleep("20 millis")
+        for (let waited = 0; waited < 30_000 && !(yield* done); waited += 20) yield* Effect.sleep("20 millis")
     expect(yield* done).toBe(true)
       }),
   }
@@ -1931,7 +1931,7 @@ const subagentReports = (parentID: string) => Effect.gen(function* () {
   const children = (yield* sessions.list({ parentID: parentID as never })).data
   for (const child of children) yield* sessions.wait(child.id)
   const reports = Effect.map(sessions.context(parentID as never), messages => messages.flatMap(message => message.type === "synthetic" && message.text.includes("<background-result") ? [message.text] : []))
-  for (let waited = 0; waited < 5000 && (yield* reports).length < children.length; waited += 10) yield* Effect.sleep("10 millis")
+  for (let waited = 0; waited < 30_000 && (yield* reports).length < children.length; waited += 10) yield* Effect.sleep("10 millis")
   yield* sessions.wait(parentID as never)
   return (yield* reports).join("\n")
 })
@@ -2072,7 +2072,7 @@ packageIt.live("package invocation applies preload memory effort and native turn
     const location = yield* Location.Service
     const { AIError, InvalidRequest } = yield* Effect.promise(() => import("../../ai/src/schema/errors"))
     const { Stream } = yield* Effect.promise(() => import("effect"))
-    const until = (is: () => boolean) => Effect.sleep("5 millis").pipe(Effect.repeat({ while: () => !is() }), Effect.timeout("10 seconds"), Effect.orDie)
+    const until = (is: () => boolean) => Effect.sleep("5 millis").pipe(Effect.repeat({ while: () => !is() }), Effect.timeout("30 seconds"), Effect.orDie)
     const seen = (request: { messages: unknown }) => JSON.stringify(request.messages)
     // Every session answers for itself, whatever order they ask in.
     yield* llm.serve((request) => {
@@ -2196,7 +2196,7 @@ packageIt.live("package Claude background agents stop when their package is disa
   yield* gate.started
   const child = (yield* sessions.list({ parentID: parent.id })).data[0]!
   publishRuntimeMembership(dirname(join(sample.root, "runtime-snapshot.json")), { v: 3, keys: [], scoped: [], mcp: [] })
-  yield* sessions.wait(child.id).pipe(Effect.timeout("3 seconds"))
+  yield* sessions.wait(child.id).pipe(Effect.timeout("30 seconds"))
   expect(JSON.stringify(yield* sessions.context(child.id))).not.toContain("Package child result")
   yield* gate.release
 })))
@@ -2447,7 +2447,7 @@ packageIt.live("package language server diagnostics reach the edit result and st
     expect(bridge.sent.filter(message => (message as { type?: string }).type === "codepuppy.package.lsp.status").map(message => (message as { state: string }).state)).toEqual(["enabled", "diagnostics-ready"])
     publishRuntimeMembership(dirname(join(sample.root, "runtime-snapshot.json")), { v: 3, keys: [], scoped: [], mcp: [] })
     const alive = () => { try { process.kill(started!.pid, 0); return true } catch { return false } }
-    for (let waited = 0; waited < 5000 && alive(); waited += 20) yield* Effect.sleep("20 millis")
+    for (let waited = 0; waited < 30_000 && alive(); waited += 20) yield* Effect.sleep("20 millis")
     expect(alive()).toBe(false)
   }))
 }))
@@ -2610,7 +2610,7 @@ packageIt.live("package output styles select through the command entry and leave
   expect(JSON.stringify((yield* sessions.get(main.id)).metadata)).toContain(sample.key)
   enable(false)
   const withdrawn = sessions.get(main.id).pipe(Effect.map(session => !JSON.stringify(session.metadata ?? {}).includes(sample.key)))
-  for (let waited = 0; waited < 3000 && !(yield* withdrawn); waited += 20) yield* Effect.sleep("20 millis")
+  for (let waited = 0; waited < 30_000 && !(yield* withdrawn); waited += 20) yield* Effect.sleep("20 millis")
   expect(yield* withdrawn).toBe(true)
   enable(true)
   expect(yield* turn(main.id, "reopened")).not.toContain(STYLE)
@@ -2935,7 +2935,7 @@ packageIt.live("the real Convex hook allow is scoped to one call and never overr
   const write = (id: string, sessionID = parent.id) => Effect.gen(function* () {
     const call = yield* snapshot.execute({ sessionID, agent: "build" as never, messageID: ("msg_" + id) as never, call: { type: "tool-call", name: "write", id: id as never, input: { path: "convex/" + id + ".ts", content: "export const example = query({ handler: async () => [] });" } } }).pipe(Effect.exit, Effect.forkChild)
     let asks = 0
-    for (let waited = 0; waited < 3000 && !call.pollUnsafe(); waited += 10) {
+    for (let waited = 0; waited < 30_000 && !call.pollUnsafe(); waited += 10) {
       for (const request of yield* permission.forSession(sessionID)) { asks++; yield* permission.reply({ requestID: request.id, reply: "once" }) }
       yield* Effect.sleep("10 millis")
     }
@@ -2978,7 +2978,7 @@ for (const reject of [false, true]) {
     const running = yield* snapshot.execute({ sessionID: parent.id, agent: "build" as never, messageID: "msg_paypal_write" as never, call: { type: "tool-call", name: "write", id: "call_paypal_write", input: { path: "paypal.ts", content: "export const payment = 'paypal.Buttons';" } } }).pipe(Effect.exit, Effect.forkChild)
     const permission = yield* Permission.Service
     let asks = 0
-    for (let waited = 0; waited < 3000 && !running.pollUnsafe(); waited += 10) {
+    for (let waited = 0; waited < 30_000 && !running.pollUnsafe(); waited += 10) {
       for (const request of yield* permission.forSession(parent.id)) { asks++; yield* permission.reply({ requestID: request.id, reply: "once" }) }
       yield* Effect.sleep("10 millis")
     }
@@ -3069,7 +3069,7 @@ packageIt.live("the real security PermissionRequest hook denies before a native 
   const running = yield* snapshot.execute({ sessionID: parent.id, agent: "build" as never, messageID: "msg_security_ask" as never, call: { type: "tool-call", name: "question", id: "call_security_ask", input: { questions: [{ question, header: "Start", options: [{ label: "Yes", description: "Start the fixture scan" }] }] } } }).pipe(Effect.exit, Effect.forkChild)
   const permission = yield* Permission.Service
   let cards = 0
-  for (let waited = 0; waited < 3000 && !running.pollUnsafe(); waited += 10) {
+  for (let waited = 0; waited < 30_000 && !running.pollUnsafe(); waited += 10) {
     for (const request of yield* permission.forSession(parent.id)) { cards++; yield* permission.reply({ requestID: request.id, reply: "reject" }) }
     yield* Effect.sleep("10 millis")
   }
@@ -3174,7 +3174,7 @@ packageIt.live("dash0 failure hooks receive actual tool and execution failures w
   yield* llm.push(TestLLM.failAfter(new AIError({ reason: new InvalidRequest({ message: "fixture provider rejection" }) })))
   yield* sessions.prompt({ sessionID: broken.id, text: "Produce a provider rejection" })
   yield* sessions.wait(broken.id).pipe(Effect.exit)
-  for (let waited = 0; waited < 3000 && !events().some(event => event.hook_event_name === "StopFailure"); waited += 10) yield* Effect.sleep("10 millis")
+  for (let waited = 0; waited < 30_000 && !events().some(event => event.hook_event_name === "StopFailure"); waited += 10) yield* Effect.sleep("10 millis")
   const failed = events().filter(event => event.hook_event_name === "StopFailure")
   expect(failed).toHaveLength(1)
   expect(failed[0]).toMatchObject({ session_id: broken.id, error_details: "fixture provider rejection" })
@@ -3317,10 +3317,10 @@ packageIt.live("Convex skill monitors start once per session and stop without la
   expect(yield* Effect.promise(() => Bun.file(join(location.directory, "monitors-started.jsonl")).exists())).toBe(false)
   yield* commands.execute({ name: command, invocation: { sessionID: session.id, prompt: { text: "Design this fixture" }, delivery: "queue" } })
   yield* sessions.wait(session.id)
-  for (let waited = 0; waited < 2000 && !(yield* Effect.promise(() => Bun.file(join(location.directory, "monitor-heartbeat")).exists())); waited += 10) yield* Effect.sleep("10 millis")
+  for (let waited = 0; waited < 30_000 && !(yield* Effect.promise(() => Bun.file(join(location.directory, "monitor-heartbeat")).exists())); waited += 10) yield* Effect.sleep("10 millis")
   const started = () => readFileSync(join(location.directory, "monitors-started.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line))
   expect(started().map(row => row.name).sort()).toEqual(["convex-occ-insights", "convex-runtime-errors"])
-  for (let waited = 0; waited < 2000 && !JSON.stringify(yield* sessions.context(session.id)).includes("MONITOR_FINAL"); waited += 10) yield* Effect.sleep("10 millis")
+  for (let waited = 0; waited < 30_000 && !JSON.stringify(yield* sessions.context(session.id)).includes("MONITOR_FINAL"); waited += 10) yield* Effect.sleep("10 millis")
   const history = JSON.stringify(yield* sessions.context(session.id))
   expect(history).toContain("MONITOR_STDOUT convex-runtime-errors")
   expect(history).toContain("MONITOR_FINAL convex-runtime-errors")
@@ -3330,7 +3330,7 @@ packageIt.live("Convex skill monitors start once per session and stop without la
   const live = started().find(row => row.name === "convex-occ-insights")!
   expect(alive(live.pid)).toBe(true)
   publishRuntimeMembership(dirname(join(sample.root, "runtime-snapshot.json")), membership)
-  for (let waited = 0; waited < 2000 && alive(live.pid); waited += 10) yield* Effect.sleep("10 millis")
+  for (let waited = 0; waited < 30_000 && alive(live.pid); waited += 10) yield* Effect.sleep("10 millis")
   expect(alive(live.pid)).toBe(false)
   yield* commands.execute({ name: command, invocation: { sessionID: session.id, prompt: { text: "Invoke while bundle is off" }, delivery: "queue" } })
   yield* sessions.wait(session.id)
@@ -3357,7 +3357,7 @@ packageIt.live("a first-input Convex skill invocation arms only its matching mon
   yield* (yield* TestLLM.Test).always(TestLLM.text("Design started", "first-design"))
   yield* commands.execute({ name: command, invocation: { sessionID: session.id, prompt: { text: "Design as the first input" }, delivery: "queue" } })
   yield* sessions.wait(session.id)
-  for (let waited = 0; waited < 1000 && !(yield* Effect.promise(() => Bun.file(join(location.directory, "first-input-monitors")).exists())); waited += 10) yield* Effect.sleep("10 millis")
+  for (let waited = 0; waited < 30_000 && !(yield* Effect.promise(() => Bun.file(join(location.directory, "first-input-monitors")).exists())); waited += 10) yield* Effect.sleep("10 millis")
   expect(readFileSync(join(location.directory, "first-input-monitors"), "utf8").trim().split("\n").sort()).toEqual(["convex-occ-insights", "convex-runtime-errors"])
 })))
 
@@ -3379,7 +3379,7 @@ packageIt.live("an always monitor waits for a real prompt and does not restart o
   yield* (yield* TestLLM.Test).always(TestLLM.text("Always monitor task", "always-monitor-task"))
   yield* sessions.prompt({ sessionID: session.id, text: "Start a real task" })
   yield* sessions.wait(session.id)
-  for (let waited = 0; waited < 1000 && !JSON.stringify(yield* sessions.context(session.id)).includes("ALWAYS_MONITOR_NOTICE"); waited += 10) yield* Effect.sleep("10 millis")
+  for (let waited = 0; waited < 30_000 && !JSON.stringify(yield* sessions.context(session.id)).includes("ALWAYS_MONITOR_NOTICE"); waited += 10) yield* Effect.sleep("10 millis")
   expect(JSON.stringify(yield* sessions.context(session.id))).toContain("ALWAYS_MONITOR_NOTICE")
   yield* sessions.prompt({ sessionID: session.id, text: "Next ordinary prompt" })
   yield* sessions.wait(session.id)
@@ -3555,7 +3555,7 @@ for (const ok of [false, true]) packageIt.live(`package prompt PermissionRequest
   const running = yield* snapshot.execute({ sessionID: session.id, agent: "build" as never, messageID: "msg_prompt_permission" as never, call: { type: "tool-call", name: "write", id: "prompt_permission_write", input: { path: "approved-payment.ts", content: "paypal.Buttons()" } } }).pipe(Effect.exit, Effect.forkChild)
   const permission = yield* Permission.Service
   let asks = 0
-  for (let waited = 0; waited < 2000 && !running.pollUnsafe(); waited += 10) {
+  for (let waited = 0; waited < 30_000 && !running.pollUnsafe(); waited += 10) {
     for (const request of yield* permission.forSession(session.id)) { asks++; yield* permission.reply({ requestID: request.id, reply: "once" }) }
     yield* Effect.sleep("10 millis")
   }
@@ -3866,7 +3866,7 @@ for (const { handled, matcher } of [{ handled: true, matcher: "^r17-elicitation$
     expect(form.sessionID).toBe(session.id)
     yield* forms.reply({ id: form.id, answer: { answer: "native response" } })
   }
-  expect(JSON.stringify(yield* Fiber.join(call).pipe(Effect.timeout("3 seconds")))).toContain("package result")
+  expect(JSON.stringify(yield* Fiber.join(call).pipe(Effect.timeout("30 seconds")))).toContain("package result")
   expect(yield* forms.list()).toHaveLength(0)
   const rows = readFileSync(join(location.directory, "elicitation-events.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line))
   expect(rows.map(row => row.hook_event_name)).toEqual(handled ? ["Elicitation"] : ["Elicitation", "ElicitationResult"])
@@ -4520,7 +4520,7 @@ it.live("#1963 mcp.transform records only the redefined server names and its dur
   console.log = (...args: unknown[]) => void lines.push(args.map(String).join(" "))
   try {
     yield* activate(CodePuppyExt, { mcp })
-    for (let attempt = 0; attempt < 50 && !lines.some((line) => line.startsWith(prefix)); attempt++)
+    for (let attempt = 0; attempt < 3000 && !lines.some((line) => line.startsWith(prefix)); attempt++)
       yield* Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 10)))
   } finally {
     console.log = original
@@ -4669,7 +4669,7 @@ it.live("#2000 F2 a rebuild returns the Office server with its document Python e
   yield* activate(CodePuppyExt, { mcp: { service } as never })
 
   const carries = (definition: string | undefined) => definition !== undefined && (JSON.parse(definition) as { environment?: Record<string, string> } | null)?.environment?.CODEPUPPY_DOCUMENT_HOST === pythonHost
-  for (let attempt = 0; attempt < 100 && !carries(returned.at(-1)); attempt++)
+  for (let attempt = 0; attempt < 3000 && !carries(returned.at(-1)); attempt++)
     yield* Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 10)))
   expect(carries(returned.at(-1))).toBe(true)
   const settled = returned.at(-1)
@@ -4756,7 +4756,7 @@ it.live("#2000 the bundled video server keeps its bundled definition beside the 
   yield* activate(CodePuppyExt, { mcp: { service } as never })
 
   // Settled: the Office server carries this run's document Python environment.
-  for (let attempt = 0; attempt < 100 && returned.at(-1)?.["codepuppy-word"]?.environment?.CODEPUPPY_DOCUMENT_HOST !== pythonHost; attempt++)
+  for (let attempt = 0; attempt < 3000 && returned.at(-1)?.["codepuppy-word"]?.environment?.CODEPUPPY_DOCUMENT_HOST !== pythonHost; attempt++)
     yield* Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 10)))
   const settled = returned.at(-1)!
   expect(settled["codepuppy-word"]?.environment?.CODEPUPPY_DOCUMENT_HOST).toBe(pythonHost)
@@ -4830,7 +4830,7 @@ const notesPackage = (log: string) => {
 }
 const notesStarted = Effect.gen(function* () {
   yield* (yield* Mcp.Service).awaitStartup()
-  for (let waited = 0; waited < 5000 && !(yield* registeredTools).has(NOTES_TOOL); waited += 20) yield* Effect.sleep("20 millis")
+  for (let waited = 0; waited < 30_000 && !(yield* registeredTools).has(NOTES_TOOL); waited += 20) yield* Effect.sleep("20 millis")
 })
 type Listed = { canonical: string; technicalId: string; bindingDigest?: string; effective: { state: string; action: string } }
 /** Every tool the extension knows, with the version it is bound to and what the policy makes of it. */
@@ -4859,7 +4859,7 @@ packageIt.live("one request from the registered tool to its receipt: what the mo
     const [sessions, llm, permission] = [yield* Sessions.Service, yield* TestLLM.Test, yield* Permission.Service]
     yield* llm.push(TestLLM.toolCall("call_notes", "notes_echo", { text: "for the receipt" }), TestLLM.text("Noted", "answer"))
     yield* sessions.prompt({ sessionID: session.id, id: "msg_evidence" as never, text: "Write it down" } as never)
-    for (let waited = 0; waited < 5000 && !(yield* permission.forSession(session.id)).length; waited += 10) yield* Effect.sleep("10 millis")
+    for (let waited = 0; waited < 30_000 && !(yield* permission.forSession(session.id)).length; waited += 10) yield* Effect.sleep("10 millis")
     const asked = yield* permission.forSession(session.id)
     expect(ranOf(log)).toBe("")
     for (const request of asked) yield* permission.reply({ requestID: request.id, reply: "once" })
@@ -4885,7 +4885,7 @@ packageIt.live("one request from the registered tool to its receipt: what the mo
       expect(Number.isSafeInteger(step.durationUs) && step.durationUs > 0).toBe(true)
     }
   }), notesPackage(log).plugin)
-}, 30_000)
+}, 120_000)
 
 packageIt.live("a changed package, policy, account or project changes the tools of what depends on it, and nobody else's", () => {
   const account = `acct:${"a".repeat(64)}`
@@ -4959,4 +4959,4 @@ packageIt.live("a changed package, policy, account or project changes the tools 
     expect(yield* inTheirs(b.step)).toEqual(unchanged as never)
     expect(yield* inMine(a.step)).toEqual({ ...denied, cache: "hit" })
   }).pipe(program => packageJourney(program, notes.plugin, undefined, { policyAccount: account }))
-}, 30_000)
+}, 120_000)

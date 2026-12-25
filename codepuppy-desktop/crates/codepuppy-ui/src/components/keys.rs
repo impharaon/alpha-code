@@ -19,7 +19,7 @@ const MODIFIERS: [(&[&str], &str, &str); 4] = [
 ];
 
 /// Keys whose cap is not their name.
-const NAMED: [(&[&str], &str); 15] = [
+const NAMED: [(&[&str], &str); 16] = [
     (&["enter", "return"], "↵"),
     (&["escape", "esc"], "Esc"),
     (&["backspace"], "⌫"),
@@ -31,6 +31,7 @@ const NAMED: [(&[&str], &str); 15] = [
     (&["arrowright", "right"], "→"),
     (&["space", " "], "Space"),
     (&["comma"], ","),
+    (&["plus"], "+"),
     (&["period"], "."),
     (&["slash"], "/"),
     (&["minus"], "-"),
@@ -82,8 +83,14 @@ fn cap(key: &str) -> String {
     }
 }
 
+/// `combo` as one word, its keys in the order they stand in on their caps: `"⌘⇧S"`.
+pub fn shortcut_word(combo: &str) -> String {
+    let caps = caps(combo);
+    caps.join(if KeyPlatform::current() == KeyPlatform::Mac { "" } else { "+" })
+}
+
 /// One cap.
-fn drawn_cap(draw: &Draw<'_>, cap: String) -> El {
+pub(super) fn drawn_cap(draw: &Draw<'_>, cap: String) -> El {
     let palette = draw.palette();
     let ground = row()
         .min_w(20.0)
@@ -265,6 +272,7 @@ mod tests {
         assert_eq!(mac("cmd+comma"), ["⌘", ","]);
         assert_eq!(mac("⌘⇧N"), ["⌘", "⇧", "N"]);
         assert_eq!(mac("Mod++"), ["⌘", "+"]);
+        assert_eq!(mac("mod+plus"), ["⌘", "+"]);
         assert_eq!(mac("Mod+Enter"), ["⌘", "↵"]);
         assert_eq!(mac("Escape"), ["Esc"]);
         assert_eq!(mac("F2"), ["F2"]);

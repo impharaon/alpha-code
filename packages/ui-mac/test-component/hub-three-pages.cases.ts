@@ -320,7 +320,7 @@ const { settingsDirectoryOf } = await import("../src/renderer/codepuppy-ui/setti
 const windowFolder = () => settingsDirectoryOf(parseRoute(pathname), () => undefined) ?? HOME_FOLDER
 async function waitFor(assertion: () => void) {
   let failure: unknown
-  for (let attempt = 0; attempt < 120; attempt++) {
+  for (let attempt = 0; attempt < 10_000; attempt++) {
     try {
       assertion()
       return

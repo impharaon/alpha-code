@@ -80,12 +80,16 @@ pub(crate) mod keys;
 pub(crate) mod memory;
 
 mod approval;
+mod avatar;
 mod badge;
 mod button;
 mod catalog;
 mod changes;
+mod chart;
 mod chat;
 mod code;
+mod comment;
+mod data;
 mod dialog;
 mod field;
 mod form;
@@ -95,6 +99,7 @@ mod markdown;
 mod menu;
 mod notice;
 mod page;
+mod palette;
 mod popup;
 mod preview;
 mod process;
@@ -102,6 +107,7 @@ mod range;
 mod select;
 mod settings;
 mod status;
+mod tabbed;
 mod table;
 mod tabs;
 mod toast;
@@ -109,10 +115,12 @@ mod toggle;
 mod tree;
 
 pub use approval::{ApprovalDecision, ApprovalDockCard, ApprovalProvenance, ApprovalTarget, Decision, Pending};
+pub use avatar::Avatar;
 pub use badge::{Badge, BadgeLook, Risk, RiskTag};
 pub use button::{Button, ButtonLook, IconButton, Pressable, Size};
 pub use catalog::{CatalogCard, DirectoryRow, EntityDetailHeader, KeyValueCard, KeyValueList, KeyValues, open_key};
 pub use changes::{ChangesHead, all_files_key};
+pub use chart::{BarChart, BarSeries, Sparkline};
 use chat::ChatScroll;
 pub use chat::{
     AnswerFoot, AttachmentChip, AttachmentState, ChatNotice, ChatPage, ChoiceEntry, ChoiceMark, ChoiceMenu, ChoiceRow,
@@ -123,17 +131,21 @@ pub use chat::{
     offer_row_key, queued_menu_key,
 };
 pub use code::CodeView;
+pub use comment::LineComment;
+pub use data::{JsonRow, JsonView, JsonWords, TableView, json_row_key};
 pub use dialog::{AlertDialog, ConsentDialog, ConsentItem, Dialog, DialogSize, Sheet};
 pub use draw::{Mark, Picture, overlay_layer};
 pub use field::{InlineEdit, SearchField, TextArea, TextField, clear_key};
 pub use form::{Fieldset, Form, FormField};
 pub use item::{Chosen, Item, ListKey};
-pub use keys::{KeyHints, ShortcutField};
+pub use keys::{KeyHints, ShortcutField, shortcut_word};
 pub use layout::{Align, Divider, Glyph, Ink, Justify, LogoSize, Spacer, Stack, Text, TextSize, Weight};
-pub use markdown::{Markdown, markdown_link, markdown_pictures, markdown_table};
+pub use markdown::{Markdown, MarkdownFile, markdown_block, markdown_link, markdown_pictures, markdown_table};
 pub use menu::{ContextMenu, Menu, MenuEntry, MenuItem, menu_item_key};
 pub use notice::{Banner, EmptyState, FilterBar, FilterChip, InlineNotice, Phase, async_boundary};
 pub use page::{Breadcrumb, Crumb, PageScaffold};
+pub use palette::rank::{PaletteGroup, PaletteItem, moved, ranked};
+pub use palette::{CommandPalette, PaletteSends, PaletteState, palette_row_key};
 pub use popup::{Place, Popover, Tooltip, Trigger, popup_key};
 pub use preview::{
     FileAction, PreviewCard, PreviewFrame, PreviewLoading, PreviewPicture, RailEmpty, RailPage, cancel_key, file_menu,
@@ -146,7 +158,8 @@ pub use status::{
     ChatStatus, Figure, Loader, Meter, MeterLook, MeterPart, Skeleton, StackedMeter, Status, StatusLook, StatusMark,
     UploadRing,
 };
-pub use table::{CsvCell, DataCell, DataColumn, DataTable, SortBy, csv_file};
+pub use tabbed::{TabbedPage, TerminalTabs, panel_key};
+pub use table::{DataCell, DataColumn, DataTable, SortBy};
 pub use tabs::{Segmented, Tabs, close_key};
 pub use toast::{Toast, ToastLook, Toasts};
 pub use toggle::{Checkbox, Checked, RadioGroup, RadioLook, Switch};
@@ -157,6 +170,7 @@ pub(crate) use draw::{Draw, Host, measured};
 pub(crate) use field::field_frame;
 pub(crate) use memory::Memory;
 pub(crate) use select::listbox_option;
+pub(crate) use tabbed::run_dot;
 
 /// The key of a component: written in the page, or put together for one of many.
 pub type NodeKey = Cow<'static, str>;
@@ -356,7 +370,18 @@ macro_rules! components {
 pub struct OtherNode;
 
 components! {
-    AlertDialog, AnswerFoot, ApprovalDockCard, ApprovalProvenance, ApprovalTarget, AttachmentChip, Badge, Banner, Breadcrumb, Button, CatalogCard, ChangesHead, ChatNotice, ChatPage, ChatStatus, Checkbox, ChoiceMenu, CodeView, CollapsibleGroup, CompactionNote, ComposerChip, ComposerFold, ComposerNotice, ComposerPanel, ComposerSurface, ComposerTray, ConsentDialog, ContextMenu, DataTable, Dialog, DirectoryRow, Divider, DockLine, EmptyState, EntityDetailHeader, Fieldset, Figure, FilterBar, FilterChip, Form, FormField, Glyph, IconButton, InlineEdit, InlineNotice, KeyHints, KeyValueCard, KeyValueList, Loader, Markdown, Menu, Meter, NumberStepper, OfferList, OptionPills, PageScaffold, Popover, Pressable, PreviewCard, PreviewFrame, PreviewLoading, PreviewPicture, ProducedFile, QuestionBubble, QuestionCard, QuestionPart, QueuedInputsBar, RadioGroup, RailEmpty, RiskTag, SearchField, Segmented, Select, SendButton, SettingGroup, SettingRow, Sheet, ShortcutField, Skeleton, Slider, Spacer, Stack, StackedMeter, StatusMark, StepProcessRow, Switch, Tabs, Text, TextArea, TextField, Toasts, Tooltip, Tree, TurnNotice, TurnStep, TurnSteps, UploadRing,
+    AlertDialog, AnswerFoot, ApprovalDockCard, ApprovalProvenance, ApprovalTarget, AttachmentChip, Avatar, Badge,
+    Banner, BarChart, Breadcrumb, Button, CatalogCard, ChangesHead, ChatNotice, ChatPage, ChatStatus, Checkbox,
+    ChoiceMenu, CodeView, CollapsibleGroup, CommandPalette, CompactionNote, ComposerChip, ComposerFold, ComposerNotice,
+    ComposerPanel, ComposerSurface, ComposerTray, ConsentDialog, ContextMenu, DataTable, Dialog, DirectoryRow, Divider,
+    DockLine, EmptyState, EntityDetailHeader, Fieldset, Figure, FilterBar, FilterChip, Form, FormField, Glyph,
+    IconButton, InlineEdit, InlineNotice, JsonView, KeyHints, KeyValueCard, KeyValueList, LineComment, Loader,
+    Markdown, Menu, Meter, NumberStepper, OfferList, OptionPills, PageScaffold, Popover, Pressable, PreviewCard,
+    PreviewFrame, PreviewLoading, PreviewPicture, ProducedFile, QuestionBubble, QuestionCard, QuestionPart,
+    QueuedInputsBar, RadioGroup, RailEmpty, RiskTag, SearchField, Segmented, Select, SendButton, SettingGroup,
+    SettingRow, Sheet, ShortcutField, Skeleton, Slider, Spacer, Sparkline, Stack, StackedMeter, StatusMark,
+    StepProcessRow, Switch, TabbedPage, TableView, Tabs, TerminalTabs, Text, TextArea, TextField, Toasts, Tooltip,
+    Tree, TurnNotice, TurnStep, TurnSteps, UploadRing,
 }
 
 /// Nodes of a page from components and nodes alike: `nodes![Text::new(..), Button::new(..)]`.

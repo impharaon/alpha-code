@@ -5,8 +5,8 @@
 use codepuppy_ui::components::{Markdown, StepDetail, StepIcon, StepsNow, TurnStep, TurnStepState, TurnSteps};
 use codepuppy_ui::{ChoiceLabel, I18nCatalog, Message, Node};
 
-use crate::turns::{item_key, mark};
-use crate::{LINKS, STEPS, TimeView, TimelineItemView, TimelineRowView, ToolCardView, ToolSourceView, ToolStatusView};
+use crate::turns::{item_key, mark, written};
+use crate::{STEPS, TimeView, TimelineItemView, TimelineRowView, ToolCardView, ToolSourceView, ToolStatusView};
 
 /// How many calls stand behind one line at most.
 const MOST_TOGETHER: usize = 24;
@@ -317,7 +317,7 @@ fn said(words: &ChoiceLabel, catalog: &I18nCatalog) -> String {
 
 /// What is said in passing: it stands back behind the answer.
 fn aside(row: &TimelineRowView, text: &str) -> Markdown {
-    Markdown::new(LINKS, text).among(format!("{}:body", item_key(&row.part)), mark(&row.part)).quiet()
+    written(row, text).quiet()
 }
 
 /// What the turn does now.

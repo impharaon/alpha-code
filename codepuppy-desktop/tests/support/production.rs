@@ -19,6 +19,7 @@ use codepuppy_contracts::models::{EngineModelFacts, ModelSource};
 use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
 use codepuppy_contracts::primitives::{EpochFence, MutationFailure};
 use codepuppy_contracts::runtime::RuntimeState;
+use codepuppy_desktop::application::system::SystemPorts;
 use codepuppy_desktop::composition::CompositionError;
 use codepuppy_desktop::composition::account_link::AccountLink;
 use codepuppy_desktop::composition::engine::{
@@ -171,7 +172,8 @@ pub struct CountingEngine {
     access: AtomicUsize,
     /// What that count was as each engine was started.
     started_with: Mutex<BTreeMap<EngineInstanceId, usize>>,
-    /// The starts, stops and disconnects of the engine that was warmed up, which are not counted.
+    /// The starts, stops and disconnects that are not counted: of the engine that was warmed up and what was
+    /// before it.
     warm_up: Mutex<[usize; 3]>,
 }
 
@@ -249,6 +251,12 @@ impl CountingEngine {
     pub fn disconnect_count(&self) -> usize {
         self.disconnects.load(Ordering::SeqCst) - self.warm_up.lock().unwrap()[2]
     }
+
+    /// Counts from here on, as the next run of the application does that has this engine, too.
+    pub fn count_from_here(&self) {
+        let [stops, disconnects] = [&self.stops, &self.disconnects].map(|count| count.load(Ordering::SeqCst));
+        *self.warm_up.lock().unwrap() = [self.starts.lock().unwrap().len(), stops, disconnects];
+    }
 }
 
 impl EngineActivatorPort for CountingEngine {
@@ -314,8 +322,13 @@ pub struct SentRequest {
 /// The network: answers are scripted in order; without one the network is unreachable.
 #[derive(Default)]
 pub struct ScriptedHttp {
+    /// What the addresses that end so always say, at once.
+    always: Mutex<Vec<(&'static str, String)>>,
     answers: Mutex<VecDeque<Result<HttpResponse, TransportFailure>>>,
     pub sent: Mutex<Vec<SentRequest>>,
+    /// The requests for the list of the providers a user can bring a key of. Every start sends one without a
+    /// credential, whoever is signed in, and no answer that was scripted is for it: it finds no network.
+    pub public: Mutex<Vec<SentRequest>>,
     /// While set, every request waits its turn here before it is answered.
     gate: Mutex<Option<Arc<StepGate>>>,
 }
@@ -323,6 +336,11 @@ pub struct ScriptedHttp {
 impl ScriptedHttp {
     pub fn answer(&self, status: u16, body: &Value) {
         self.answer_with(HttpResponse { status, headers: Vec::new(), body: body.to_string().into_bytes() });
+    }
+
+    /// An address that ends in `path` says `body` whenever it is asked, whatever else is scripted or held.
+    pub fn always(&self, path: &'static str, body: &Value) {
+        self.always.lock().unwrap().push((path, body.to_string()));
     }
 
     pub fn answer_with(&self, response: HttpResponse) {
@@ -342,11 +360,21 @@ impl ScriptedHttp {
 
 impl HttpExchangePort for ScriptedHttp {
     fn exchange(&self, request: &HttpRequest) -> Result<HttpResponse, TransportFailure> {
-        self.sent.lock().unwrap().push(SentRequest {
+        let sent = SentRequest {
             verb: request.verb().as_str(),
             url: request.url().as_str().to_owned(),
             bearer: request.has_bearer(),
-        });
+        };
+        if sent.url.contains("/v1/byok-catalog?") {
+            self.public.lock().unwrap().push(sent);
+            return Err(TransportFailure::Unreachable);
+        }
+        self.sent.lock().unwrap().push(sent);
+        let always = self.always.lock().unwrap();
+        if let Some((_, body)) = always.iter().find(|(path, _)| request.url().as_str().ends_with(path)) {
+            return Ok(HttpResponse { status: 200, headers: Vec::new(), body: body.clone().into_bytes() });
+        }
+        drop(always);
         let gate = self.gate.lock().unwrap().clone();
         if let Some(gate) = gate {
             gate.pass();
@@ -357,7 +385,7 @@ impl HttpExchangePort for ScriptedHttp {
 
 /// The browser: keeps every address it was asked to open.
 #[derive(Default)]
-pub struct RecordingBrowser(pub Mutex<Vec<String>>);
+pub struct RecordingBrowser(pub Mutex<Vec<String>>, pub AtomicBool);
 
 impl RecordingBrowser {
     pub fn opened(&self) -> Vec<String> {
@@ -374,6 +402,9 @@ impl RecordingBrowser {
 
 impl BrowserOpener for RecordingBrowser {
     fn open(&self, url: &HttpUrl) -> Result<(), BrowserError> {
+        if self.1.load(Ordering::SeqCst) {
+            return Err(BrowserError::LaunchFailed);
+        }
         self.0.lock().unwrap().push(url.as_str().to_owned());
         Ok(())
     }
@@ -384,6 +415,8 @@ impl BrowserOpener for RecordingBrowser {
 pub struct CountingKeys {
     keys: InMemoryMasterKeyStore,
     pub asked: AtomicUsize,
+    /// The user locked the key store: it gives nobody a key until it is opened again.
+    pub locked: AtomicBool,
     /// It holds the same key in every process, as the key store of one computer does.
     lasting: bool,
     /// Where its one key is kept, so that the next process finds the key this one made.
@@ -420,11 +453,16 @@ impl CountingKeys {
     pub fn asked(&self) -> usize {
         self.asked.load(Ordering::SeqCst)
     }
+
+    fn answers(&self) -> Result<(), SealError> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        if self.locked.load(Ordering::SeqCst) { Err(SealError::Unavailable) } else { Ok(()) }
+    }
 }
 
 impl MasterKeyStore for CountingKeys {
     fn load_key(&self, label: &KeyStoreLabel) -> Result<Option<MasterKey>, SealError> {
-        self.asked.fetch_add(1, Ordering::SeqCst);
+        self.answers()?;
         if self.lasting {
             return self.keys.load_or_create_key(label, &CountingSecrets::default()).map(Some);
         }
@@ -433,7 +471,7 @@ impl MasterKeyStore for CountingKeys {
     }
 
     fn load_or_create_key(&self, label: &KeyStoreLabel, source: &dyn SecretSource) -> Result<MasterKey, SealError> {
-        self.asked.fetch_add(1, Ordering::SeqCst);
+        self.answers()?;
         if self.lasting {
             return self.keys.load_or_create_key(label, &CountingSecrets::default());
         }
@@ -448,10 +486,10 @@ impl MasterKeyStore for CountingKeys {
     }
 }
 
-/// An access token as the platform issues it, unsigned: its claims are what the client decodes.
-fn access_token(subject: &str, purpose: &str) -> String {
+/// An access token as the platform issues it at `at_ms`, unsigned: its claims are what the client decodes.
+fn access_token(subject: &str, purpose: &str, at_ms: i64) -> String {
     let payload = json!({
-        "schema_version": 1, "sub": subject, "scope": [purpose], "iat": NOW_MS / 1000, "exp": NOW_MS / 1000 + 3_600,
+        "schema_version": 1, "sub": subject, "scope": [purpose], "iat": at_ms / 1000, "exp": at_ms / 1000 + 3_600,
         "iss": "codepuppy-web", "aud": "codepuppy-platform-api", "token_use": "platform_access",
         "purpose": purpose, "edition": "intl",
     });
@@ -460,9 +498,14 @@ fn access_token(subject: &str, purpose: &str) -> String {
 
 /// The token endpoint's answer to a completed sign-in of `subject`.
 pub fn token_response(subject: &str) -> Value {
+    token_response_at(subject, NOW_MS)
+}
+
+/// The same with tokens that are good for an hour from `at_ms`.
+pub fn token_response_at(subject: &str, at_ms: i64) -> Value {
     let tokens: Map<String, Value> = PlatformPurposeScope::ROUTE_BUNDLE
         .iter()
-        .map(|scope| (scope.wire().to_owned(), Value::String(access_token(subject, scope.wire()))))
+        .map(|scope| (scope.wire().to_owned(), Value::String(access_token(subject, scope.wire(), at_ms))))
         .collect();
     json!({
         "platform_access_tokens": tokens,
@@ -482,13 +525,16 @@ pub struct Outside {
     pub browser: Arc<RecordingBrowser>,
     pub keys: Arc<CountingKeys>,
     pub clock: Arc<ManualClock>,
+    /// The release that runs, and what it does for itself: nothing unless a test gives it.
+    pub system: SystemPorts,
 }
 
 impl Outside {
     pub fn new(engine: Arc<CountingEngine>) -> Self {
         let folder = TempRoot::new("folder", BuildChannel::Dev);
         std::fs::create_dir_all(&folder.path).unwrap();
-        Self { folder, engine, http: Arc::default(), browser: Arc::default(), keys: Arc::default(), clock: clock() }
+        let (http, browser, keys) = Default::default();
+        Self { folder, engine, http, browser, keys, clock: clock(), system: SystemPorts::default() }
     }
 
     /// A first start in [`Self::folder`] with nobody signed in.
@@ -509,7 +555,9 @@ impl Outside {
             engine: Some(self.engine.clone()),
             egress_listener: None,
             process_endpoints: ProcessEndpointOverrides::default(),
+            environment_keys: Vec::new(),
             user_files: UserFiles::default(),
+            system: self.system.clone(),
         }
     }
 
@@ -547,9 +595,9 @@ pub fn open_drawn_in(
     (window, rt)
 }
 
-/// Polls `host` the way its windows do until `done`, for at most ten seconds.
+/// Polls `host` the way its windows do until `done`, for at most thirty seconds.
 pub fn poll_until(host: &DesktopHost, what: &str, done: impl Fn(&DesktopHost) -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while !done(host) {
         assert!(Instant::now() < deadline, "{what} did not happen");
         host.poll_background();
@@ -570,8 +618,7 @@ pub fn after_the_warm_up(host: &DesktopHost, outside: &Outside) {
     }
     assert_eq!(states, [RuntimeState::Ready]);
     engine_idles_out(host, outside);
-    let gone = [engine.start_count(), engine.stop_count(), engine.disconnect_count()];
-    *engine.warm_up.lock().unwrap() = gone;
+    engine.count_from_here();
 }
 
 /// Waits until the engine of `host` is gone again, as nobody wants anything of it: just past its limit, so

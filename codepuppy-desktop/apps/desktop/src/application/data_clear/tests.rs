@@ -3,7 +3,6 @@ use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 use codepuppy_workspace::ClearAbortReason;
 
 use super::*;
-use crate::application::extensions_host::ExtensionsLook;
 
 const PRESSED_IN: WindowId = WindowId::new(1);
 
@@ -38,8 +37,12 @@ impl Clearing {
     }
 
     fn press(&mut self) -> ClearTicket {
+        self.press_for(ClearLevel::Data)
+    }
+
+    fn press_for(&mut self, level: ClearLevel) -> ClearTicket {
         let now = (self.around.now, self.around.at);
-        match self.clear.press(PRESSED_IN, ClearLevel::Data, Running::default(), now).unwrap() {
+        match self.clear.press(PRESSED_IN, level, Running::default(), now).unwrap() {
             ClearEffect::Quiesce(step) => step.ticket,
             _ => panic!("what runs is ended first"),
         }
@@ -94,7 +97,7 @@ fn first_run() -> Box<ClearedDomains> {
 }
 
 fn wiped() -> StepEnded {
-    StepEnded::Wiped { credentials_gone: true, emptied: Some(Emptied { removed: true, domains: first_run() }) }
+    StepEnded::Wiped { credentials_gone: true, emptied: Emptied { removed: Ok(()), domains: first_run() } }
 }
 
 /// Whether the last of `effects` tells the window that pressed: `error`, or what the clear stopped at.
@@ -171,7 +174,7 @@ fn a_lost_step_ends_the_clear_and_wipes_only_with_a_leave() {
     let mut effects = clearing.settle(ticket, StepEnded::Lost(Some(HostError::Interrupted)));
     assert!(effects.len() == 2 && is_told(&effects, Some(&HostError::Interrupted)));
     let ClearEffect::WipeHere { leave, .. } = effects.remove(0) else { panic!("part of it may be gone already") };
-    clearing.clear.finish(leave, false).unwrap();
+    clearing.clear.finish(leave, Err(ClearAbortReason::WipeFailed)).unwrap();
     assert_eq!(clearing.aborted(), Some(&ClearAbortReason::WipeFailed));
     clearing.press();
 }
@@ -204,6 +207,42 @@ fn a_clear_gives_up_on_what_never_comes_to_rest() {
     assert_eq!(clearing.aborted(), Some(&ClearAbortReason::WipeFailed));
 }
 
+/// The data root is empty and the account could not say that a credential went: whoever asked hears of it.
+#[test]
+fn a_credential_that_may_be_left_behind_is_told_with_the_data_root_emptied() {
+    let mut clearing = Clearing::new();
+    let ticket = clearing.press();
+    clearing.begin_wipe(ticket);
+    let emptied = Emptied { removed: Ok(()), domains: first_run() };
+    let effects = clearing.settle(ticket, StepEnded::Wiped { credentials_gone: false, emptied });
+    assert!(matches!(&effects[..], [ClearEffect::Show { domains: Some(_), .. }, ClearEffect::Tell(..)]));
+    assert_eq!((clearing.aborted(), clearing.clear.failure()), (Some(&ClearAbortReason::WipeFailed), INCOMPLETE));
+}
+
+/// What is left of the credentials is named, those of the connectors apart from those of the account; the
+/// packages are shown as they are now either way.
+#[test]
+fn a_clear_of_the_credentials_names_what_stays() {
+    let mut clearing = Clearing::new();
+    let of_connectors = codepuppy_ui::Message::SettingsClearConnectorsStay;
+    let any = codepuppy_ui::Message::SettingsClearIncomplete;
+    for (account, connectors, stays) in
+        [(true, false, Some(of_connectors)), (false, true, Some(any)), (false, false, Some(any)), (true, true, None)]
+    {
+        let ticket = clearing.press_for(ClearLevel::Credentials);
+        let effects = clearing.settle(ticket, StepEnded::Quiesced { quiet: true });
+        assert!(matches!(&effects[..], [ClearEffect::Wipe(_)]), "no window forgets anything it shows");
+        let forgotten = Forgotten { account, connectors, extensions: ExtensionsLook::default() };
+        let effects = clearing.settle(ticket, StepEnded::Forgotten(Box::new(forgotten)));
+        assert!(matches!(&effects[..2], [ClearEffect::ShowExtensions(_), ClearEffect::Show { domains: None, .. }]));
+        match stays.map(HostError::OperationRefused) {
+            Some(stays) => assert!(effects.len() == 3 && is_told(&effects, Some(&stays))),
+            None => assert_eq!(effects.len(), 2),
+        }
+        assert_eq!(clearing.aborted(), stays.map(|_| &ClearAbortReason::WipeFailed));
+    }
+}
+
 /// Something runs again as the wipe begins. The first time nothing was removed, and the windows go on with what
 /// they had; once the data root was emptied they show what is left.
 #[test]
@@ -211,7 +250,7 @@ fn a_wipe_that_finds_something_running_removes_nothing_and_can_be_repeated() {
     let mut clearing = Clearing::new();
     let ticket = clearing.press();
     clearing.begin_wipe(ticket);
-    let effects = clearing.settle(ticket, StepEnded::Kept { domains: None });
+    let effects = clearing.settle(ticket, StepEnded::Kept { subsystem: ClearSubsystem::EngineSidecars, domains: None });
     assert!(matches!(&effects[..], [ClearEffect::Return, ClearEffect::Tell(..)]) && is_told(&effects, None));
     let stopped_at = ClearAbortReason::SubsystemFailedToQuiesce(ClearSubsystem::EngineSidecars);
     assert_eq!((clearing.aborted(), clearing.clear.failure()), (Some(&stopped_at), NOT_STARTED));
@@ -221,7 +260,8 @@ fn a_wipe_that_finds_something_running_removes_nothing_and_can_be_repeated() {
     clearing.around.submitted += 1;
     let effects = clearing.settle(ticket, wiped());
     assert!(matches!(&effects[..], [ClearEffect::Leave { again: true }, ClearEffect::Wipe(step)] if step.again));
-    let effects = clearing.settle(ticket, StepEnded::Kept { domains: Some(first_run()) });
+    let effects = clearing
+        .settle(ticket, StepEnded::Kept { subsystem: ClearSubsystem::BackgroundWriters, domains: Some(first_run()) });
     assert!(matches!(&effects[..], [ClearEffect::Show { domains: Some(_), .. }, ClearEffect::Tell(..)]));
     assert_eq!((clearing.aborted(), clearing.clear.failure()), (Some(&ClearAbortReason::WipeFailed), INCOMPLETE));
 
@@ -249,10 +289,10 @@ fn a_data_clear_forgets_every_page_draft_and_selection_of_a_window() {
     core.type_in_workspace(window, String::from("/project"));
     core.type_attachment(window, String::from("/project/a.png"));
     core.type_chat_search(window, String::from("定价"));
-    core.type_automation(window, String::from("summarise"));
     core.type_import(window, String::from("/project/plugin.zip"));
     let id = codepuppy_contracts::entities::AutomationId::new("daily").unwrap();
     core.select_automation(window, Some(id));
+    core.type_automation(window, feature_automation::TextInput::Sentence, String::from("summarise"));
     let summary = core.windows.get(&window).unwrap().summary;
 
     let state = core.windows.get_mut(&window).unwrap();
@@ -261,14 +301,15 @@ fn a_data_clear_forgets_every_page_draft_and_selection_of_a_window() {
     let parts = &state.parts;
     assert!(parts.models().form().is_none() && parts.extensions().import_input().is_empty());
     assert_eq!((parts.workspace().typed(), parts.conversation().attachment_input()), ("", ""));
-    assert_eq!((parts.conversation().chat_search(), parts.automation().instructions()), (None, ""));
+    assert!(parts.conversation().chat_search().is_none() && parts.automation().new_automation().is_none());
     assert_eq!(parts.automation().selected(), None);
     assert_eq!(state.summary, summary, "the page and theme stay");
 
     // Nothing is removed after all.
-    state.return_after_data_clear(left);
+    state.return_after_data_clear(left, false);
     let parts = &state.parts;
     assert!(parts.models().form().is_some() && !parts.extensions().import_input().is_empty());
     assert_eq!((parts.workspace().typed(), parts.conversation().attachment_input()), ("/project", "/project/a.png"));
-    assert_eq!((parts.conversation().chat_search(), parts.automation().instructions()), (Some("定价"), "summarise"));
+    let written = parts.automation().new_automation().map(|new| new.sentence.as_str());
+    assert_eq!((parts.conversation().chat_search(), written), (Some("定价"), Some("summarise")));
 }

@@ -22,6 +22,7 @@
 pub mod columns;
 pub mod commands;
 pub mod components;
+pub mod csv;
 mod diff;
 pub mod frame;
 pub mod i18n;
@@ -42,8 +43,8 @@ pub mod widgets;
 pub mod host {
     pub use rune::rune_a11y::{Node as A11yNode, Role as A11yRole};
     pub use rune::{
-        App, AppSpec, Cx, El, ElementInfo, Env, Ime, Key, KeyEvent, KeyPlatform, Mods, PhysicalInput, Runtime, Tx,
-        WheelEvent,
+        App, AppSpec, Cx, El, ElementInfo, Env, Ime, Key, KeyEvent, KeyPlatform, Mods, PhysicalInput, PhysicalKeyCode,
+        Runtime, Tx, WheelEvent,
     };
     // Windows, links, later launches and menus of the operating system.
     /// The first statement of a `main` that may run a window: the helper of an update that opened this
@@ -51,27 +52,30 @@ pub mod host {
     pub use rune::handoff::init as announce_start;
     pub use rune::{
         AppHandle, CloseResponse, LaunchArgs, MenuItem, MenuItemAction, MenuLocation, NativeView, StandardEditAction,
-        WindowHandle, WindowSpec, open_window, run_windows, single_instance, url_schemes,
+        WindowHandle, WindowSpec, open_window, run_windows, single_instance, system_languages, url_schemes,
     };
     // Draws a runtime without a window into a picture, for the tools that compare pages.
     pub use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer, write_png};
     // The clipboard, dialogs, the share sheet and the events `system` puts into words.
     pub use rune::{
-        ClipboardContent, ClipboardImage, CopyError, FileDialogError, FileDialogKind, FileDialogOptions, PowerEvent,
-        Share,
+        AboutPanel, ClipboardContent, ClipboardImage, CopyError, FileDialogError, FileDialogKind, FileDialogOptions,
+        PasteContentHandler, PowerEvent, Share,
     };
     // What the frame of a window is put together from.
-    pub use rune::{Titlebar, col};
+    pub use rune::{Chrome, Titlebar, col};
 }
 
 pub use columns::{Column, Columns};
 pub use commands::{
-    Command, CommandRegistry, DesktopMenu, EditChord, InvalidKeybind, KeybindConflict, ShortcutReport, ShortcutRow,
-    name_menus,
+    Command, CommandRegistry, DesktopMenu, EditChord, ShortcutReport, ShortcutRow, held_modifiers, key_in_place,
+    name_menus, recorded_chord, same_chord,
 };
-pub use diff::{DiffFile, DiffLine, DiffLineTint, DiffPress, DiffRow, diff_count, diff_part_key};
-pub use frame::{FrameIntent, ModeButton, PageSlot, RailToggle, WindowFrame, window_frame};
-pub use i18n::{I18nCatalog, Locale, Message, format_money};
+pub use diff::{DiffFile, DiffLine, DiffLineTint, DiffPress, DiffRow, diff_count, diff_line_path, diff_part_key};
+pub use frame::{
+    ColumnSlot, FrameIntent, ModeButton, NoticeSlot, PageRoom, PageSlot, RailToggle, WindowFrame, page_window,
+    window_frame,
+};
+pub use i18n::{I18nCatalog, Locale, Message, format_change, format_money, grouped, yuan};
 pub use icons::{BrandName, IconName, ProviderMark};
 pub use native_slot::{NativeSlot, NativeSlots};
 pub use render::{
@@ -79,7 +83,9 @@ pub use render::{
     render_node, render_node_in, section_title_key,
 };
 pub use sidebar::{ContextualSidebar, SideButton, SideLevel, SideMark, SidePart, SideRow, SideSearch, SideSection};
-pub use terminal::{HeldKeys, TerminalAct, TerminalPlace, stage_key, terminal_cursor_key, terminal_foot_key};
+pub use terminal::{
+    HeldKeys, TerminalAct, TerminalFoot, TerminalPlace, stage_key, terminal_cursor_key, terminal_foot_key,
+};
 pub use theme::{ColorMode, DesktopTheme, Palette, Shadows, Swatch, ThemeChoice, Tone, ToneColors, Typography};
 pub use theme::{dress_app, risk_tone};
 pub use timeline::{DiagnosticLabel, StartupTimeline, TimelineEntry, TimelineError, validate_records};
@@ -352,6 +358,9 @@ pub enum Node {
         key: &'static str,
         label_message: &'static str,
         rows: std::sync::Arc<[DiffRow]>,
+        /// What the rows say is written under the lines. With it, though it is empty, every line can be
+        /// commented on.
+        notes: Option<Vec<Node>>,
     },
     /// A picture (`role="img"`) read as `alt`: straight-alpha sRGB RGBA8 pixels, rows top first. It is
     /// drawn a point per pixel, or as wide as there is room, in its own shape. Pass the same `Arc`
@@ -376,12 +385,15 @@ pub enum Node {
         preedit: Option<String>,
         /// Whether it has the keyboard.
         has_focus: bool,
-        /// What the line under the screen says.
-        foot: Vec<ChoiceLabel>,
+        foot: TerminalFoot,
     },
     /// The place of a view the operating system draws: as wide as there is room, and empty here. Where the
     /// layout has it arrives as [`UiIntent::Placed`], again whenever it moved.
     NativeRegion {
+        key: &'static str,
+    },
+    /// A [`Self::NativeRegion`] that is all there is: as high as there is room as well.
+    NativePage {
         key: &'static str,
     },
     /// A component of the design system: `Button::new(..).into()`.
@@ -433,7 +445,8 @@ impl Node {
             | Self::Diff { key, .. }
             | Self::RasterImage { key, .. }
             | Self::Terminal { key, .. }
-            | Self::NativeRegion { key } => key,
+            | Self::NativeRegion { key }
+            | Self::NativePage { key } => key,
             Self::Sidebar(sidebar) => sidebar.key,
             Self::Component(component) => component.part().key(),
         }
@@ -451,7 +464,11 @@ impl Node {
             Self::Switch { .. } => Role::Switch,
             Self::Listbox { .. } => Role::Listbox,
             Self::Textbox { .. } | Self::TextInput { .. } => Role::Textbox,
-            Self::Row { .. } | Self::Section { .. } | Self::Sidebar(_) | Self::NativeRegion { .. } => Role::Group,
+            Self::Row { .. }
+            | Self::Section { .. }
+            | Self::Sidebar(_)
+            | Self::NativeRegion { .. }
+            | Self::NativePage { .. } => Role::Group,
             Self::Tabs { .. } => Role::TabList,
             Self::Badge { .. } => Role::Status,
             Self::VirtualList { .. } | Self::ActionList { .. } | Self::Diff { .. } => Role::List,
@@ -466,6 +483,7 @@ impl Node {
         match self {
             Self::Column { children, .. } | Self::Row { children, .. } | Self::Section { children, .. } => children,
             Self::VirtualList { items, .. } => items,
+            Self::Diff { notes, .. } => notes.as_deref().unwrap_or_default(),
             Self::Component(component) => component.part().nodes(),
             _ => &[],
         }
@@ -476,6 +494,7 @@ impl Node {
         match self {
             Self::Column { children, .. } | Self::Row { children, .. } | Self::Section { children, .. } => children,
             Self::VirtualList { items, .. } => items,
+            Self::Diff { notes, .. } => notes.as_deref_mut().unwrap_or_default(),
             Self::Component(component) => component.part_mut().nodes_mut(),
             _ => &mut [],
         }
@@ -599,13 +618,14 @@ impl Node {
             }
             Self::Diff { label_message, rows, .. } => {
                 check_message(label_message)?;
-                rows.iter().filter_map(DiffRow::message_key).try_for_each(check_message)
+                rows.iter().filter_map(DiffRow::message_key).try_for_each(check_message)?;
+                check_children(self.children(), seen)
             }
             Self::RasterImage { width, height, rgba, .. } => {
                 let fits = rgba_bytes(*width, *height) == Some(rgba.len());
                 if fits { Ok(()) } else { Err(invalid(key, IdError::Malformed)) }
             }
-            Self::NativeRegion { .. } | Self::Terminal { .. } => Ok(()),
+            Self::NativeRegion { .. } | Self::NativePage { .. } | Self::Terminal { .. } => Ok(()),
             Self::Component(component) => {
                 let mut checked = Ok(());
                 component.part().facts(&mut |fact| {

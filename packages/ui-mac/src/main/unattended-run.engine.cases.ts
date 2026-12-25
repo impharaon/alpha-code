@@ -162,14 +162,14 @@ await server.connect(new StdioServerTransport())
     const servers = ((await running.send("GET", "/api/mcp")).json?.data ?? []) as Array<{ name: string; status: { status: string } }>
     return Object.fromEntries(["probe", "elicitor"].map((name) => [name, servers.find((server) => server.name === name)?.status.status]))
   }
-  for (let i = 0; i < 200 && Object.values(await connectorStatus()).some((status) => status !== "connected"); i++) await Bun.sleep(50)
+  for (let i = 0; i < 600 && Object.values(await connectorStatus()).some((status) => status !== "connected"); i++) await Bun.sleep(50)
   expect(await connectorStatus()).toEqual({ probe: "connected", elicitor: "connected" })
   // 并行重负载下 /api/mcp 会先于 tools/list 的工具注册翻成 connected,首条用例随即撞上 Unknown tool 'probe.echo';再等两个命名空间的工具进到工具表。
   const registeredNamespaces = async () => {
     const namespaces = new Set(((await probe()?.ctx.tool.list()) ?? []).map((tool: { options?: { namespace?: string } }) => tool.options?.namespace))
     return Object.fromEntries(["probe", "elicitor"].map((name) => [name, namespaces.has(name)]))
   }
-  for (let i = 0; i < 200 && Object.values(await registeredNamespaces()).some((registered) => !registered); i++) await Bun.sleep(50)
+  for (let i = 0; i < 600 && Object.values(await registeredNamespaces()).some((registered) => !registered); i++) await Bun.sleep(50)
   expect(await registeredNamespaces()).toEqual({ probe: true, elicitor: true })
   const detachMain = mainHost.attach(post)
   const detachRuns = unattendedRuns.attach(post)

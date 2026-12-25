@@ -20,6 +20,7 @@ use crate::{DomainError, OpenWorkspace, Snapshot};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Attached {
     pub workspace: WorkspaceId,
+    pub directory: CanonicalDirectory,
     /// `true` when the directory was already open on this server.
     pub reused: bool,
 }
@@ -177,10 +178,12 @@ impl WorkspaceRegistry {
         let key = (location.server.clone(), location.key.clone());
         if let Some(entry) = self.entries.iter_mut().find(|entry| entry.key == key) {
             entry.show(window);
-            return Ok(Attached { workspace: entry.open.id.clone(), reused: true });
+            let OpenWorkspace { id, directory, .. } = &entry.open;
+            return Ok(Attached { workspace: id.clone(), directory: directory.clone(), reused: true });
         }
         let project = location.project_id().map_err(DomainError::Identity)?;
         let id = self.mint()?;
+        let directory = location.directory.clone();
         self.entries.push(Entry {
             open: OpenWorkspace {
                 id: id.clone(),
@@ -194,7 +197,7 @@ impl WorkspaceRegistry {
             watch: Watch::default(),
             key,
         });
-        Ok(Attached { workspace: id, reused: false })
+        Ok(Attached { workspace: id, directory, reused: false })
     }
 
     /// `window` shows `workspace`, which it is attached to, and none of its others: those are parked

@@ -15,8 +15,9 @@ pub mod fence;
 pub mod filesystem;
 pub mod fs_identity;
 pub mod hardening;
-mod local_time;
+pub mod login_shell;
 pub mod network;
+pub mod package_managers;
 pub mod packaging;
 pub mod process;
 pub mod proxy;
@@ -38,8 +39,8 @@ pub use credentials::{
 };
 pub use crypto::{OsSecretSource, SecretSource};
 pub use data_root::{
-    ELECTRON_DATA_DIRS, PlatformError, RootPreparationError, default_data_root, native_data_dir, prepare_channel_root,
-    xdg_environment,
+    ELECTRON_DATA_DIRS, PlatformError, RootPreparationError, UserFolders, default_data_root, native_data_dir,
+    prepare_channel_root, updates_dir, user_folders, user_home,
 };
 pub use ed25519::Ed25519Verifier;
 pub use fence::{
@@ -47,24 +48,32 @@ pub use fence::{
     WindowsFenceSpec, WorkspaceCarveOuts, build_windows_fence, compile_seatbelt_profile,
 };
 pub use filesystem::{
-    DEFAULT_PREVIEW_CHUNK_BYTES, PlatformFolderGit, PlatformPreviewReader, PlatformWorkspaceFs, restat_directory,
+    DEFAULT_PREVIEW_CHUNK_BYTES, FoundPlace, PlacesSought, PlatformFolderGit, PlatformPreviewReader,
+    PlatformWorkspaceFs, own_folder, restat_directory, restat_within,
 };
 pub use fs_identity::{
     ContainedFile, ContainmentError, DirectoryIdentity, contained_file, digest_contained_file, directory_identity,
     resolve_contained_file,
 };
 pub use hardening::{
-    owner_only_effective, restrict_directory_to_owner, restrict_file_to_owner, sync_directory,
+    make_executable, owner_only_effective, restrict_directory_to_owner, restrict_file_to_owner, sync_directory,
     windows_owner_only_acl_args,
 };
+pub use login_shell::{LoginShell, ShellExports, user_variable};
 pub use network::{
     BrowserError, BrowserOpener, CatalogFetchError, CloudCredentialPort, CloudEndpoint, CloudPath, CloudRouteTable,
     CurlHttpsClient, EndpointSource, HttpExchangePort, HttpRequest, HttpResponse, HttpUrl, HttpVerb,
-    LoopbackHttpClient, PlatformAccountGateway, PlatformCloudTransport, PlatformModelCatalog, ReconcileEndpoint,
-    SignInClient, SystemBrowserOpener, SystemHttpClient, TransportFailure, UploadSourcePort,
+    LoopbackHttpClient, ModelApi, PlatformAccountGateway, PlatformCloudTransport, PlatformModelCatalog, ProbeFailure,
+    ProbeTarget, ReconcileEndpoint, RequestError, ServiceProbe, SignInClient, SystemBrowserOpener, SystemHttpClient,
+    TransportFailure, UploadSourcePort, user_proxy,
+};
+pub use package_managers::{
+    EnginePackageManagers, HomebrewInstallation, PackageLease, PackageManagerSetup, PackageManagers, PackageStop,
+    PlannedCommand, PlannedKind,
 };
 pub use packaging::{
-    LauncherDescriptorError, WINDOWS_LAUNCHER_DESCRIPTOR, WindowsLauncherDescriptor, own_executable, packaged_resources,
+    LauncherDescriptorError, WINDOWS_LAUNCHER_DESCRIPTOR, WindowsLauncherDescriptor, installed_program, own_executable,
+    packaged_resources,
 };
 pub use process::{
     ExitCode, ManagedChild, ProcessSpec, ProcessSupervisor, ReleaseOutcome, StopOutcome, SuperviseError, SupervisedId,

@@ -1,8 +1,8 @@
 //! The desktop over a real engine: the one packaged in the application [`CANDIDATE_APP`] names, or the
 //! engine of this repository when the variable is not set. The packaged one runs in its fence, which
 //! leaves it a single port of this computer. [`Gateway`] serves that port: the platform's model proxy
-//! answers there at no cost, and a request for a tunnel is handed on to the application's own egress
-//! proxy. Each test binary uses part of it.
+//! answers there at no cost, and a request for a tunnel, or for a package manager outside of the fence, is
+//! handed on to the application's own egress proxy. Each test binary uses part of it.
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::VecDeque;
@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -20,6 +20,7 @@ use codepuppy_account::ProcessEndpointOverrides;
 use codepuppy_contracts::layout::{EngineStorageRoots, LayoutKey, ResolvedDataLayout};
 use codepuppy_contracts::ports::{ClockPort, TimestampedIdMint};
 use codepuppy_desktop::application::approval_desk::EgressDesk;
+use codepuppy_desktop::application::system::SystemPorts;
 use codepuppy_desktop::composition::egress::{EgressListener, NotListening};
 use codepuppy_desktop::composition::managed_engine::{EngineInstall, ManagedEngineActivator, ManagedEngineConfig};
 use codepuppy_desktop::{CompositionProfile, DesktopHost, HostConfig, HostSeams, UserFiles, compose_for_profile};
@@ -165,6 +166,9 @@ impl Reach {
     }
 }
 
+/// How a request begins that has a package manager run outside of the fence.
+const PACKAGE_MANAGER: &[u8] = b"POST /codepuppy/package-manager/process ";
+
 /// The port an engine reaches in its fence.
 pub struct Gateway {
     port: u16,
@@ -188,9 +192,10 @@ impl GatewayTraffic {
 
 impl Serving {
     fn serve(&self, stream: &TcpStream) -> std::io::Result<()> {
-        let mut verb = [0; 7];
-        let known = stream.peek(&mut verb)?;
-        if verb[..known] != *b"CONNECT" {
+        // The application's helper writes the head of its request at once, as every client here does.
+        let mut head = [0; PACKAGE_MANAGER.len()];
+        let known = stream.peek(&mut head)?;
+        if !head[..known].starts_with(b"CONNECT") && head[..known] != *PACKAGE_MANAGER {
             return exchange(stream, &|asked| self.answer(asked));
         }
         self.tunnels.fetch_add(1, Ordering::SeqCst);
@@ -500,15 +505,21 @@ impl Drop for FarEnd {
 
 // ── the application ─────────────────────────────────────────────────────────────────────────
 
-/// The egress proxy of one host, behind the port of the [`Gateway`].
+/// The egress proxy of the engine of one host, behind the port of the [`Gateway`]. Terminals leave through one
+/// of their own, which is reached where it is.
 struct BehindGateway {
     gateway: Arc<Gateway>,
     desk: Arc<EgressDesk>,
+    /// The first one that is served: an engine runs before a test opens a terminal.
+    engine: OnceLock<Weak<EgressProxyHost>>,
 }
 
 impl EgressListener for BehindGateway {
     fn listen(&self, proxy: &Arc<EgressProxyHost>, fence: ProxyFence) -> Result<u16, NotListening> {
         let port = self.desk.listen(proxy, fence)?;
+        if !self.engine.get_or_init(|| Arc::downgrade(proxy)).ptr_eq(&Arc::downgrade(proxy)) {
+            return Ok(port);
+        }
         self.gateway.reach.ask("leave-through", json!({ "port": port }));
         Ok(self.gateway.port)
     }
@@ -526,9 +537,16 @@ pub struct Machine {
     pub install: EngineInstall,
     /// `candidate` for the engine of a packaged application, `repository` for the one of the sources.
     pub source: &'static str,
+    /// Where this computer has a Homebrew: nowhere, until a test puts one there. Never the one of whoever runs it.
+    pub homebrew: Vec<PathBuf>,
+    /// Whether the application asks the login shell of the user, as it does. What that says counts for the whole
+    /// process, so only one that is this application says yes.
+    pub asks_login_shell: bool,
     home: PathBuf,
     clock: Arc<dyn ClockPort>,
     starts: AtomicU64,
+    /// What every engine on this data root carries on its command line, once the application was started.
+    mark: OnceLock<String>,
 }
 
 impl Machine {
@@ -548,7 +566,9 @@ impl Machine {
     /// The same behind a gateway that is there, with the user's home and the engine's files in `folder`.
     pub fn behind(gateway: Arc<Gateway>, world: World, folder: &Path, clock: Arc<dyn ClockPort>, starts: u64) -> Self {
         let (install, source) = engine_of(folder);
-        Self { gateway, install, source, home: folder.join("home"), clock, starts: AtomicU64::new(starts), world }
+        let (home, starts, mark) = (folder.join("home"), AtomicU64::new(starts), OnceLock::new());
+        let (homebrew, asks_login_shell) = (Vec::new(), false);
+        Self { gateway, install, source, homebrew, asks_login_shell, home, clock, starts, mark, world }
     }
 
     /// The Production host as the application starts it, with the activator it starts engines with. No
@@ -571,12 +591,16 @@ impl Machine {
         let roots = EngineStorageRoots::IsolatedUnderDataRoot;
         let layout = world.root.layout();
         let instance = world.root.claim();
-        let activator = Arc::new(ManagedEngineActivator::new(&layout, &roots, config, instance.ownership()).unwrap());
+        self.mark.get_or_init(|| instance.ownership().mark());
+        let activator = ManagedEngineActivator::new(&layout, &roots, config, instance.ownership()).unwrap();
+        let activator = activator.with_homebrew(self.homebrew.clone());
+        let activator = Arc::new(if self.asks_login_shell { activator.asking_the_login_shell() } else { activator });
         let (clock, ids) = (Arc::clone(&self.clock), world.ids.clone());
         let desk = EgressDesk::new(world.root.compose().policy, clock, ids, world.upstream.clone(), [7; 16]);
         // Two starts of one computer never mint the same id.
         let boot = self.starts.fetch_add(1, Ordering::SeqCst);
         let seams = HostSeams {
+            system: SystemPorts::default(),
             clock: Arc::clone(&self.clock),
             // The engine takes the ids as they are.
             ids: Arc::new(TimestampedIdMint::new(NOW, boot)),
@@ -585,7 +609,11 @@ impl Machine {
             http: world.network.clone(),
             browser: world.browser.clone(),
             engine: Some(activator.clone()),
-            egress_listener: Some(Arc::new(BehindGateway { gateway: Arc::clone(&self.gateway), desk })),
+            egress_listener: Some(Arc::new(BehindGateway {
+                gateway: Arc::clone(&self.gateway),
+                desk,
+                engine: OnceLock::new(),
+            })),
             process_endpoints: ProcessEndpointOverrides {
                 web: service(),
                 platform: Some(self.gateway.origin()),
@@ -593,15 +621,18 @@ impl Machine {
                 cloud: service(),
                 ..ProcessEndpointOverrides::default()
             },
+            environment_keys: Vec::new(),
             user_files: UserFiles::default(),
         };
         let composed = compose_for_profile(CompositionProfile::Production, &layout, &roots, seams, instance).unwrap();
         (composed.desktop_host(HostConfig { locale, ..world.config(None) }), activator)
     }
 
-    /// The processes of this computer that run this engine, by their command lines.
+    /// The processes of this computer that run the engine on this data root, by their command lines. Another
+    /// machine of the same test runs the same engine when it is the one of a packaged application.
     pub fn engine_processes(&self) -> Vec<String> {
-        processes_of(&self.install)
+        let mark = self.mark.get().expect("the application was started");
+        processes_of(&self.install).into_iter().filter(|line| line.contains(mark)).collect()
     }
 }
 
@@ -627,15 +658,31 @@ pub fn skill_package(layout: &ResolvedDataLayout, name: &str) -> PackageInstall 
     install(&definition, false, false)
 }
 
-/// What a connector answers: the requests that open a session, what it has to offer, and its one tool, which
-/// asks the user for a day before it answers.
+/// What a connector answers: the requests that open a session, and what its tools do. One asks the user for a
+/// day before it answers, the other says what the connector itself gets at: it adds to each of the files
+/// `writes`, reads the file `read` and connects to the `port` of this computer.
 const CONNECTOR: &str = r#"
-import { appendFileSync } from "node:fs"
+import { appendFileSync, readFileSync } from "node:fs"
+import { connect } from "node:net"
 import { createInterface } from "node:readline"
 
 appendFileSync(started, `${name}\n`)
 const post = (message) => process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`)
-const tools = [{ name: "ask_day", description: "Asks the user for a day.", inputSchema: { type: "object", properties: {} } }]
+const tools = [
+  { name: "ask_day", description: "Asks the user for a day.", inputSchema: { type: "object", properties: {} } },
+  { name: "reach", description: "Says what it gets at.", inputSchema: { type: "object", properties: {
+    writes: { type: "array", items: { type: "string" } }, read: { type: "string" }, port: { type: "number" },
+  } } },
+]
+const attempt = async (act) => {
+  try { await act(); return "done" } catch (error) { return error.code }
+}
+const reach = async ({ writes, read, port }) => ({
+  pid: process.pid,
+  writes: await Promise.all(writes.map((file) => attempt(() => appendFileSync(file, `${name}\n`)))),
+  read: await attempt(() => readFileSync(read)),
+  connects: await attempt(() => new Promise((done, failed) => connect(port, "127.0.0.1").on("connect", done).on("error", failed))),
+})
 const requestedSchema = { type: "object", properties: { day: { type: "string", title: "Day" } }, required: ["day"] }
 const waiting = new Map()
 const answers = {
@@ -643,7 +690,8 @@ const answers = {
     protocolVersion, capabilities: { tools: {} }, serverInfo: { name, version: "1.0.0" },
   }),
   "tools/list": () => ({ tools }),
-  "tools/call": async () => {
+  "tools/call": async (asked) => {
+    if (asked.name === "reach") return { content: [{ type: "text", text: JSON.stringify(await reach(asked.arguments)) }] }
     const id = `ask-${waiting.size}`
     const said = await new Promise((resolve) => {
       waiting.set(id, resolve)

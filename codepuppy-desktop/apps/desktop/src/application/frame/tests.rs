@@ -2,39 +2,50 @@
 //! frame reads.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
 use codepuppy_contracts::entities::{
     CanonicalToolId, PartId, RiskClassification, ToolAuthority, ToolLocation, ToolOrigin,
 };
 use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
-use codepuppy_contracts::ports::ManualClock;
+use codepuppy_contracts::ports::{ClockPort, ManualClock, MonotonicInstant};
 use codepuppy_contracts::primitives::UtcTimestamp;
+use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_session::timeline::{
     EventSeq, HistoryExecution, HistoryMessage, HistoryPart, MessageFacts, MessageRole, PartPayload, ReasoningPart,
     Span, TextPart, TimelineEvent, TurnPhase,
 };
 use codepuppy_session::tool_display::{CallFacts, ReportedToolCall, ToolCallStatus};
+use codepuppy_session::{ChatListing, ListedChat};
 use codepuppy_ui::components::{ComposerSurface, Markdown, QuestionBubble, StepDetail, TurnStep};
 use codepuppy_ui::frame::{NARROW_WINDOW, TITLE_KEY, TITLE_STATUS_KEY, TITLE_WITHIN_KEY};
 use codepuppy_ui::host::Runtime;
 use feature_conversation::{ATTACHMENT_INPUT, COMPOSER, VIEWPORT_ROWS};
-use feature_settings::{FontSlot, GeneralToggle};
+use feature_settings::GeneralToggle;
 
 use super::*;
+use crate::composition::HostEnvironment;
 
 const GENERATION: EngineGeneration = EngineGeneration::new(1);
+
+/// The first moment of a minute.
+const NOW: i64 = 1_800_000_000_000;
 
 /// A host without an engine, on a data root of its own. Its clock stands still: the ages of the chats are drawn
 /// in every window as a minute passes.
 fn host(name: &str) -> DesktopHost {
-    let started = codepuppy_platform::SystemClock::new().now_utc();
-    let root = std::env::temp_dir().join(format!("cp-frame-{name}-{}", started.epoch_millis()));
+    host_at(name, &Arc::new(ManualClock::starting_at(UtcTimestamp::from_epoch_millis(NOW))))
+}
+
+fn host_at<C: ClockPort + 'static>(name: &str, clock: &Arc<C>) -> DesktopHost {
+    let started = codepuppy_platform::SystemClock::new().now_utc().epoch_millis();
+    let root = std::env::temp_dir().join(format!("cp-frame-{name}-{started}"));
     let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(root).unwrap() };
     let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
-    let mut environment = crate::HostEnvironment::system(|_| None);
-    environment.clock = Arc::new(ManualClock::starting_at(started));
-    composition.desktop_host(crate::launch_config(None).unwrap(), environment)
+    let mut environment = HostEnvironment::system(|_| None);
+    environment.clock = Arc::<C>::clone(clock);
+    composition.desktop_host(crate::bootstrap::launch_config(None).unwrap(), environment)
 }
 
 fn session(id: &str) -> SessionId {
@@ -43,8 +54,12 @@ fn session(id: &str) -> SessionId {
 
 /// A window whose conversation page shows the chat `id`.
 fn window_on(host: &DesktopHost, id: &str) -> WindowId {
-    let folder = CanonicalDirectory::new(std::env::temp_dir().to_string_lossy().trim_end_matches('/')).unwrap();
-    let window = host.open_window_in(folder).window();
+    window_in(host, std::env::temp_dir().to_string_lossy().trim_end_matches('/'), id)
+}
+
+/// [`window_on`] of a chat that works in `folder`.
+fn window_in(host: &DesktopHost, folder: &str, id: &str) -> WindowId {
+    let window = host.open_window_in(CanonicalDirectory::new(folder).unwrap()).window();
     host.set_surface(window, Surface::Conversation);
     host.open_chat_session(window, Some(session(id))).unwrap();
     window
@@ -144,28 +159,6 @@ fn copied(host: &DesktopHost, window: WindowId) -> usize {
     core.conversation_props(window, core.windows.get(&window).unwrap()).timeline.len()
 }
 
-#[test]
-fn a_window_is_drawn_in_the_fonts_of_the_settings_and_remembers_that_it_was() {
-    let host = host("fonts");
-    let window = host.open_window(Surface::Settings).window();
-    let env = Env::new(false, 1.0);
-    for (slot, family) in [(FontSlot::Sans, "Georgia"), (FontSlot::Mono, "Menlo"), (FontSlot::Terminal, "Monaco")] {
-        host.settings_action(window, SettingsAction::SetFont(slot, family.to_owned())).unwrap();
-        host.flush_background();
-    }
-    let chosen = host.settings_snapshot().ui.unwrap().value.appearance;
-    let plain = DesktopTheme::for_env(ThemeChoice::System, env, chosen.font_size);
-    assert_ne!(plain.with_fonts(&chosen), plain);
-
-    let Frame::Open(frame) = host.present(window, env, 1280.0) else { panic!("the window is open") };
-    assert_eq!(frame.theme, plain.with_fonts(&chosen));
-    let shown = host.core.borrow().windows.get(&window).unwrap().presented.as_ref().unwrap().theme;
-    assert_eq!(shown, frame.theme);
-    host.close_window(window);
-    let Frame::Closed { theme, .. } = host.present(window, env, 1280.0) else { panic!("the window was closed") };
-    assert_eq!(theme, plain.with_fonts(&chosen));
-}
-
 // ── which windows a change reaches ──────────────────────────────────────────────────────────────
 
 /// Something done in one window, by what it is.
@@ -179,7 +172,7 @@ fn composing(typed: &str) -> Ime {
 /// same chat is not drawn for it, and nothing is read for it.
 #[test]
 fn what_one_window_alone_shows_is_drawn_in_no_other() {
-    let acts: [Act; 16] = [
+    let acts: [Act; 18] = [
         ("look", |host, window| host.run_command(window, Command::ThemeToggle).unwrap()),
         ("scroll", |host, window| host.scroll_conversation(window, TimelineScroll::Around(0)).unwrap()),
         ("scroll back", |host, window| host.scroll_conversation(window, TimelineScroll::Latest).unwrap()),
@@ -206,6 +199,8 @@ fn what_one_window_alone_shows_is_drawn_in_no_other() {
         ("past chats", |host, window| host.conversation_action(window, ConversationAction::ToggleChats).unwrap()),
         ("a refused press", |host, window| host.record_intent_result(window, Err(HostError::NoWorkspace))),
         ("another page", |host, window| host.set_surface(window, Surface::Models)),
+        ("the models", |host, window| host.models_action(window, ModelsAction::TogglePicker).unwrap()),
+        ("no more of them", |host, window| host.models_action(window, ModelsAction::TogglePicker).unwrap()),
         ("the settings", |host, window| host.set_surface(window, Surface::Settings)),
         ("the chat again", |host, window| host.set_surface(window, Surface::Conversation)),
     ];
@@ -219,14 +214,31 @@ fn what_one_window_alone_shows_is_drawn_in_no_other() {
         act(&host, mine);
         assert_eq!(stale(&host, &[mine, other]), [true, false], "{what}");
         let read = visits(&host, "ses_1");
-        // As each window does with every poll.
+        // As each window does with every poll, and when what it handed on is done.
         host.run_due_work();
+        host.flush_background();
         assert!(!host.is_stale(other), "{what}: a poll changes nothing of that");
         assert_eq!(visits(&host, "ses_1"), read, "{what}: a window that is not drawn reads nothing");
         assert_eq!(draw(&host, other), before, "{what}: it shows what it showed");
         draw(&host, mine);
         assert_eq!(stale(&host, &[mine, other]), [false, false], "{what}");
     }
+}
+
+/// The sidebar says how long ago each chat was: a poll in the next minute draws every window again, and none
+/// before that does.
+#[test]
+fn the_next_minute_is_drawn_in_every_window_and_no_moment_before_it() {
+    let clock = Arc::new(ManualClock::starting_at(UtcTimestamp::from_epoch_millis(NOW)));
+    let host = host_at("minute", &clock);
+    let all = [window_on(&host, "ses_1"), window_on(&host, "ses_2")];
+    settle(&host, &all);
+    clock.advance_millis(59_999);
+    host.run_due_work();
+    assert_eq!(stale(&host, &all), [false, false]);
+    clock.advance_millis(1);
+    host.run_due_work();
+    assert_eq!(stale(&host, &all), [true, true]);
 }
 
 /// The settings are every window's, and a chat is that of the windows that show it, whatever page they are on.
@@ -264,7 +276,6 @@ fn a_shared_change_is_drawn_in_every_window_that_shows_it() {
     assert!(format!("{:?}", draw(&host, elsewhere)).contains("接着说接着说"));
     settle(&host, &all);
 
-    let reasoning = SettingsAction::SetGeneral(GeneralToggle::ShowReasoningSummaries, true);
     let shared: [Act; 3] = [
         ("a scheme", |host, window| {
             host.settings_action(window, SettingsAction::SetTheme(ThemeChoice::Dark)).unwrap();
@@ -273,7 +284,7 @@ fn a_shared_change_is_drawn_in_every_window_that_shows_it() {
         ("the stream breaks", |host, _| host.session_stream_disconnected()),
         ("it is back", |host, _| host.session_stream_reconnected(GENERATION)),
     ];
-    host.settings_action(one, reasoning).unwrap();
+    host.settings_action(one, SettingsAction::SetGeneral(GeneralToggle::ReleaseNotes, false)).unwrap();
     host.flush_background();
     assert_eq!(stale(&host, &all), [true; 4], "a preference");
     settle(&host, &all);
@@ -282,6 +293,125 @@ fn a_shared_change_is_drawn_in_every_window_that_shows_it() {
         assert_eq!(stale(&host, &all), [true; 4], "{what}");
         settle(&host, &all);
     }
+}
+
+/// The sidebar of every window names the chats of all folders. It is drawn again when one of them gets its name, by
+/// the stream or by its history, and not for every word that is said in it.
+#[test]
+fn a_chat_that_gets_its_name_is_named_in_every_window_that_lists_it() {
+    let host = host("named");
+    let (chat, beside) = (window_on(&host, "ses_1"), window_in(&host, "/usr", "ses_2"));
+    // The engine keeps both, and has no name for either.
+    let kept = |window, id| ListedChat {
+        session: session(id),
+        title: None,
+        updated_ms: 1,
+        directory: host.chat(window).unwrap().directory,
+        project: None,
+    };
+    let listing = ChatListing { chats: vec![kept(chat, "ses_1"), kept(beside, "ses_2")], ..ChatListing::default() };
+    host.core.borrow_mut().chats_heard(listing);
+    host.session_history(session("ses_2"), history(1, (0..2).map(message).collect())).unwrap();
+    host.session_history(session("ses_1"), history(1, Vec::new())).unwrap();
+    settle(&host, &[chat, beside]);
+    let lists = |name: &str| {
+        let Frame::Open(frame) = host.present(beside, Env::new(false, 1.0), 1280.0) else { panic!("it is open") };
+        format!("{:?}", frame.places[&Place::Sidebar]).contains(name)
+    };
+
+    let asked = |text: &str| TimelineEvent::PartUpserted {
+        message_id: MessageId::new("msg_000000").unwrap(),
+        part_id: PartId::new("prt_000000").unwrap(),
+        part: PartPayload::Text(TextPart { text: text.to_owned() }),
+    };
+    let user = TimelineEvent::MessageStarted {
+        message_id: MessageId::new("msg_000000").unwrap(),
+        role: MessageRole::User,
+        turn_id: None,
+    };
+    live(&host, "ses_1", 2, user);
+    live(&host, "ses_1", 3, asked("周报怎么写"));
+    assert_eq!(stale(&host, &[chat, beside]), [true, true], "it has a name now");
+    assert!(lists("周报怎么写"));
+    settle(&host, &[chat, beside]);
+
+    host.session_history(session("ses_1"), history(9, vec![message(0), message(1)])).unwrap();
+    assert_eq!(stale(&host, &[chat, beside]), [true, true], "the history has another first word");
+    assert!(lists(&said(0)[..40]));
+    settle(&host, &[chat, beside]);
+    live(&host, "ses_1", 10, grows(1));
+    assert_eq!(stale(&host, &[chat, beside]), [true, false], "its answer goes on where it is shown");
+}
+
+/// What a frame draws and what the window remembers of it are of one revision of the settings, however soon the
+/// next one is saved: a press is taken for what was drawn. Every page is drawn by the one read of the frame.
+#[test]
+fn a_frame_reads_the_settings_once_whatever_page_it_draws() {
+    let host = host("one-read");
+    let window = window_on(&host, "ses_1");
+    host.session_history(session("ses_1"), history(1, (0..4).map(message).collect())).unwrap();
+    host.show_column(window, codepuppy_ui::Column::Rail, true);
+    settle(&host, &[window]);
+    let followup = |page: &Node| format!("{:?}", page.find("settings/followup").unwrap());
+    host.set_surface(window, Surface::Settings);
+    let queued = followup(&draw(&host, window));
+
+    for surface in Surface::ALL {
+        host.set_surface(window, surface);
+        let (reads, store) = (Arc::new(AtomicUsize::new(0)), host.settings_service());
+        let counted = Arc::clone(&reads);
+        host.core.borrow().settings.after_each_read(move || {
+            // Somebody saves right behind it.
+            let read = counted.fetch_add(1, Ordering::SeqCst);
+            let next = if read.is_multiple_of(2) { PromptDelivery::Steer } else { PromptDelivery::Queue };
+            settings_binding::apply(&store, None, &SettingsAction::SetFollowup(next));
+        });
+        let page = draw(&host, window);
+        host.core.borrow().settings.after_each_read(|| {});
+        let remembered = host.presented(window).unwrap();
+        if surface == Surface::Settings {
+            assert_eq!(followup(&page) == queued, remembered.followup == PromptDelivery::Queue, "drawn as remembered");
+        }
+        assert_eq!(reads.load(Ordering::SeqCst), 1, "{surface:?}: read by the frame and by nothing it draws");
+        settings_binding::apply(&host.settings_service(), None, &SettingsAction::SetFollowup(PromptDelivery::Queue));
+    }
+}
+
+/// A clock on a wall in Berlin, which was put back an hour on the 25th of October 2026.
+struct Berlin(ManualClock);
+
+impl ClockPort for Berlin {
+    fn now_utc(&self) -> UtcTimestamp {
+        self.0.now_utc()
+    }
+
+    fn monotonic(&self) -> MonotonicInstant {
+        self.0.monotonic()
+    }
+
+    fn local_offset_seconds(&self, at: UtcTimestamp) -> i32 {
+        if at.epoch_millis() < 1_792_890_000_000 { 7200 } else { 3600 }
+    }
+}
+
+/// A question of the summer is looked at in winter: both were asked at 08:00 UTC, and the clock on the wall did not
+/// show the same then.
+#[test]
+fn a_turn_says_the_time_the_clock_on_the_wall_showed_on_its_day() {
+    const JULY: i64 = 1_784_102_400_000;
+    let winter = UtcTimestamp::from_epoch_millis(NOW);
+    let host = host_at("berlin", &Arc::new(Berlin(ManualClock::starting_at(winter))));
+    let window = window_on(&host, "ses_1");
+    let asked = |number: usize, at: i64| {
+        let facts = MessageFacts { time: Span::begun(UtcTimestamp::from_epoch_millis(at)), ..MessageFacts::default() };
+        HistoryMessage { facts, ..message(number) }
+    };
+    host.session_history(session("ses_1"), history(1, vec![asked(0, JULY), asked(2, NOW)])).unwrap();
+    settle(&host, &[window]);
+    let drawn = host.presented(window).unwrap();
+    let page = drawn.page.as_ref().and_then(PresentedPage::conversation).unwrap();
+    let hours: Vec<Option<&str>> = page.turns.values().map(|turn| turn.hour.as_deref()).collect();
+    assert_eq!(hours, [Some("10:00"), Some("09:00")]);
 }
 
 // ── what goes on by the second ──────────────────────────────────────────────────────────────────
@@ -313,7 +443,7 @@ fn wakes(rt: &Runtime<WindowShell>) -> Option<f64> {
 
 const STATUS_CLOCK: &str = "app/title-status:clock";
 /// A moment that is not the beginning of a second.
-const NOW: i64 = 1_768_435_200_400;
+const HALFWAY: i64 = 1_768_435_200_400;
 
 /// Finding ⑦ of 2026-12-24: every window was drawn again when a thing changed in one. The seconds of a turn that
 /// runs pass in the two windows that show it: neither is drawn for them, nothing of the chat is read, and a window
@@ -321,7 +451,7 @@ const NOW: i64 = 1_768_435_200_400;
 #[test]
 fn the_seconds_of_a_turn_pass_without_a_window_being_drawn_for_them() {
     let host = host("seconds");
-    let now = UtcTimestamp::from_epoch_millis(NOW);
+    let now = UtcTimestamp::from_epoch_millis(HALFWAY);
     host.session_history(session("ses_1"), history(1, vec![message(0)])).unwrap();
     host.session_history(session("ses_2"), history(1, vec![message(0), message(1)])).unwrap();
     live(&host, "ses_1", 2, TimelineEvent::ExecutionStarted { turn_id: None });
@@ -402,7 +532,7 @@ fn title(rt: &Runtime<WindowShell>) -> [Option<String>; 3] {
 #[test]
 fn the_title_bar_says_where_a_chat_is_and_what_it_is_at() {
     let host = host("title");
-    let now = UtcTimestamp::from_epoch_millis(NOW);
+    let now = UtcTimestamp::from_epoch_millis(HALFWAY);
     let mut asked = message(0);
     asked.parts = vec![text("prt_000000", "看看周报文件夹")];
     host.session_history(session("ses_1"), history(1, vec![asked])).unwrap();
@@ -542,37 +672,31 @@ fn thinking(messages: std::ops::Range<usize>) -> Vec<HistoryMessage> {
     messages.map(with_thoughts).collect()
 }
 
-/// Reasoning has rows only where the settings show it. Turning it on or off keeps the turn in view.
+/// What the model thinks has a row beside what it says, in every chat: no setting takes it away, as in the
+/// released client.
 #[test]
-fn reasoning_comes_and_goes_with_the_settings_around_the_row_in_view() {
+fn what_the_model_thinks_is_a_row_of_the_chat_whatever_is_stored() {
     let host = host("reasoning");
     let window = window_on(&host, "ses_1");
     host.session_history(session("ses_1"), history(1, thinking(1..201))).unwrap();
-    let show = |shown| {
-        let toggle = SettingsAction::SetGeneral(GeneralToggle::ShowReasoningSummaries, shown);
-        host.settings_action(window, toggle).unwrap();
-        host.flush_background();
-    };
-    let page = || (place(&host, window), turns(&draw(&host, window)));
-    let scroll = || host.scroll_conversation(window, TimelineScroll::Around(0)).unwrap();
-    show(false);
-    assert_eq!(page(), ((135, 200), (136..=200).map(said).collect()));
-    scroll();
-    assert_eq!(page(), ((111, 200), (112..=175).map(said).collect()), "around message 136");
-    show(true);
+    let general = host.settings_snapshot().ui.unwrap().value.general;
+    assert!(!general.show_reasoning_summaries, "as it is stored on a new computer");
     let with_thoughts = |number: usize| {
         let thought = (!number.is_multiple_of(2)).then(|| format!("想 {number}"));
         thought.into_iter().chain([said(number)])
     };
-    assert_eq!(page(), ((179, 300), (120..=163).flat_map(with_thoughts).collect()), "still around it");
-    // The first row of the chat is a thought. Without them the message it belongs to is first.
+    let page = || (place(&host, window), turns(&draw(&host, window)));
+    // Of three rows for two messages the one that is 64 from the end is a question.
+    assert_eq!(page(), ((236, 300), (158..=200).flat_map(with_thoughts).collect()));
+    let scroll = || host.scroll_conversation(window, TimelineScroll::Around(0)).unwrap();
+    scroll();
+    assert_eq!(page(), ((212, 300), (142..=185).flat_map(with_thoughts).collect()), "around message 158");
+    // The first row of the chat is a thought.
     while place(&host, window).0 > 0 {
         scroll();
     }
     scroll();
-    assert_eq!(page().1[0], "想 1");
-    show(false);
-    assert_eq!(page(), ((0, 200), (1..=65).map(said).collect()));
+    assert_eq!(page(), ((0, 300), (1..=43).flat_map(with_thoughts).collect()));
 }
 
 // ── what a frame reads of a history ─────────────────────────────────────────────────────────────

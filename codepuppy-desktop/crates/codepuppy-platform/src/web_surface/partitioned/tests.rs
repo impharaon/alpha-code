@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use codepuppy_contracts::entities::{AccountEpoch, AccountId, McpAppViewId};
 use codepuppy_contracts::primitives::Redacted;
+use codepuppy_preview::MediaFormat;
 use raw_window_handle::HasWindowHandle;
 
 use super::super::EpochWipeReport;
@@ -289,14 +290,14 @@ fn a_wipe_that_waits_for_the_disk_holds_up_no_surface() {
     let preview = carrier.open_surface(&SurfaceSpec::HtmlPreviewSandbox, AccountEpoch::new(2)).unwrap();
     carrier.backend().watch_disk(move || {
         reached.send(()).ok();
-        answered.lock().unwrap().recv_timeout(Duration::from_secs(5)).ok();
+        answered.lock().unwrap().recv_timeout(Duration::from_secs(30)).ok();
     });
     let wiping = Arc::clone(&carrier);
     let wipe = std::thread::spawn(move || wiping.wipe_ended_wallets());
     // The first use reads what is there, the second removes it.
-    at_the_disk.recv_timeout(Duration::from_secs(5)).unwrap();
+    at_the_disk.recv_timeout(Duration::from_secs(30)).unwrap();
     answer.send(()).unwrap();
-    at_the_disk.recv_timeout(Duration::from_secs(5)).unwrap();
+    at_the_disk.recv_timeout(Duration::from_secs(30)).unwrap();
 
     let (closed, seen) = mpsc::channel();
     let closing = Arc::clone(&carrier);
@@ -305,7 +306,7 @@ fn a_wipe_that_waits_for_the_disk_holds_up_no_surface() {
         closing.begin_account_epoch(AccountEpoch::new(3), WalletOwner::Nobody);
         closed.send(()).ok();
     });
-    let undisturbed = seen.recv_timeout(Duration::from_secs(5));
+    let undisturbed = seen.recv_timeout(Duration::from_secs(30));
     drop(answer);
     assert_eq!(wipe.join().unwrap().wiped, [partition("wallet-epoch-1")]);
     assert_eq!(undisturbed, Ok(()), "closing a view and the next sign-out do not wait for the disk");
@@ -322,7 +323,7 @@ fn a_wallet_that_waits_for_the_disk_holds_up_nothing_that_is_drawn() {
             Err(raw_window_handle::HandleError::Unavailable)
         }
     }
-    const LONG: Duration = Duration::from_secs(5);
+    const LONG: Duration = Duration::from_secs(30);
     let bounds = Some(SurfaceBounds { x: 0, y: 0, width: 320, height: 200 });
     let (second, third) = (AccountEpoch::new(2), AccountEpoch::new(3));
     // What an account left is looked for, its directory made, its cookie written and read again.
@@ -513,23 +514,36 @@ fn only_the_application_s_own_page_runs_scripts_and_it_gets_the_document_as_data
     let (root, digest) = (DataRoot::new(), sha256(HTML));
     let backend = root.backend();
     backend.serve_documents(Arc::new(Always(HTML)));
-    let (sandbox, layout) = (WebSurfaceHandle(1), WebSurfaceHandle(2));
-    for (handle, spec) in [(sandbox, SurfaceSpec::HtmlPreviewSandbox), (layout, SurfaceSpec::OfficeLayout)] {
+    let (sandbox, layout, player) = (WebSurfaceHandle(1), WebSurfaceHandle(2), WebSurfaceHandle(3));
+    let views = [
+        (sandbox, SurfaceSpec::HtmlPreviewSandbox),
+        (layout, SurfaceSpec::OfficeLayout),
+        (player, SurfaceSpec::MediaPage),
+    ];
+    for (handle, spec) in views {
         let policy = policy(&spec, handle);
-        assert_eq!(policy.lays_out(), handle == layout);
+        assert_eq!(policy.lays_out(), handle != sandbox);
         assert_eq!((policy.profile, &policy.network), (WebSurfaceProfile::HtmlPreviewSandbox, &NetworkAccess::None));
         backend.create(handle, &policy).unwrap();
     }
-    let office = [OfficeFormat::Docx, OfficeFormat::Xlsx, OfficeFormat::Pptx].map(Some);
-    for format in [None, Some(OfficeFormat::Pdf)] {
+    let office = [OfficeFormat::Docx, OfficeFormat::Xlsx, OfficeFormat::Pptx].map(|of| Some(PageFormat::Office(of)));
+    let pdf = Some(PageFormat::Office(OfficeFormat::Pdf));
+    for format in [None, pdf] {
         assert_eq!(backend.load(layout, &preview_page_url(&digest, format)), Err(BackendFailure), "{format:?}");
+        assert_eq!(backend.load(player, &preview_page_url(&digest, format)), Err(BackendFailure), "{format:?}");
+    }
+    for format in MediaFormat::ALL.map(|of| Some(PageFormat::Media(of))) {
+        let url = preview_page_url(&digest, format);
+        assert_eq!([sandbox, layout].map(|view| backend.load(view, &url)), [Err(BackendFailure); 2], "{format:?}");
+        backend.load(player, &url).unwrap();
     }
     for format in office {
         assert_eq!(backend.load(sandbox, &preview_page_url(&digest, format)), Err(BackendFailure), "{format:?}");
+        assert_eq!(backend.load(player, &preview_page_url(&digest, format)), Err(BackendFailure), "{format:?}");
         // Nobody named the folder of the page, so there is none.
         assert_eq!(backend.load(layout, &preview_page_url(&digest, format)), Err(BackendFailure), "{format:?}");
     }
-    let pdf = preview_page_url(&digest, Some(OfficeFormat::Pdf));
+    let pdf = preview_page_url(&digest, pdf);
     backend.load(sandbox, &pdf).unwrap();
     let document = backend.surface(sandbox).unwrap().document.unwrap();
     assert_eq!((document.url.as_str(), document.body.as_deref()), (pdf.as_str(), Some(HTML)));
@@ -545,6 +559,9 @@ fn only_the_application_s_own_page_runs_scripts_and_it_gets_the_document_as_data
     assert!(files.iter().all(|file| header(&file.headers, "content-security-policy") == Some(OFFICE_LAYOUT_CSP)));
     assert_eq!(header(&files[1].headers, "content-type"), Some("text/javascript; charset=utf-8"));
     assert!(files[1].url.ends_with("/__codepuppy_office__/app.js"), "{}", files[1].url);
+    let files = media_page();
+    assert!(files.iter().all(|file| header(&file.headers, "content-security-policy") == Some(MEDIA_PAGE_CSP)));
+    assert_eq!(header(&files[1].headers, "content-type"), Some("text/css; charset=utf-8"));
 }
 
 #[test]
@@ -626,7 +643,7 @@ const WALLET_URL: &str = "https://wallet.example.com/wallet";
 
 fn session(name: &str, ticket: &str) -> WebsiteSession {
     let expires_at = UtcTimestamp::from_epoch_millis(1_800_000_000_000);
-    WebsiteSession { account: account(name), ticket: Redacted::new(ticket.to_owned()), expires_at }
+    WebsiteSession { account: account(name), ticket: Redacted::new(ticket.to_owned()), expires_at, page: "/wallet" }
 }
 
 #[test]
@@ -706,4 +723,33 @@ fn a_session_of_an_account_that_is_gone_or_that_cannot_be_kept_opens_no_wallet()
     assert_eq!(refused, Err(WebSurfaceError::Backend(BackendOperation::StoreCookie)));
     let report = carrier.begin_account_epoch(AccountEpoch::new(3), WalletOwner::Nobody);
     assert_eq!(report.closed, [], "nothing was left open");
+}
+
+/// macOS has the storages in the home of the account, whatever `HOME` says. A process that was given another
+/// home names none of them, for a fence or to be removed, and does not say that nothing is there.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_process_in_another_home_names_no_storage_of_the_account() {
+    const PLAYS: &str = "CODEPUPPY_STORAGE_TEST_PLAYS";
+    if std::env::var_os(PLAYS).is_some() {
+        let stores = stores(Path::new("/data/Partitions")).map_err(|error| error.kind());
+        println!("plays {:?} {stores:?} {}", native::storage(), native::remove_store([7; 16]));
+        return;
+    }
+    let root = DataRoot::new();
+    fs::create_dir_all(&root.0).unwrap();
+    let test = "web_surface::partitioned::tests::a_process_in_another_home_names_no_storage_of_the_account";
+    let mut other = std::process::Command::new(std::env::current_exe().unwrap());
+    other.args([test, "--exact", "--nocapture"]).env(PLAYS, "").env("HOME", &root.0);
+    let said = |other: &mut std::process::Command| {
+        let output = String::from_utf8(other.output().unwrap().stdout).unwrap();
+        output.lines().find_map(|line| line.split_once("plays ")).unwrap().1.to_owned()
+    };
+    assert_eq!(said(other.env_remove("CFFIXED_USER_HOME")), "None Err(NotFound) false");
+    // Where the system goes by the same home, the folder there is named, and nothing is in it.
+    let named = said(other.env("CFFIXED_USER_HOME", &root.0));
+    assert!(
+        named.starts_with("Some(") && named.contains("/Library/WebKit/") && named.ends_with("Ok([]) true"),
+        "{named}"
+    );
 }

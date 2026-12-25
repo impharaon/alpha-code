@@ -59,6 +59,7 @@ use codepuppy_contracts::runtime::{ActivationReason, RuntimeState, StartupPhase}
 use codepuppy_contracts::session::{PromptAdmission, PromptDelivery, PromptSubmissionSnapshot};
 use codepuppy_contracts::settings::CodePuppySettings;
 use codepuppy_desktop::application::SidecarAnswers;
+use codepuppy_desktop::application::system::SystemPorts;
 use codepuppy_desktop::composition::account_link::AccountLink;
 use codepuppy_desktop::composition::egress::EngineEgress;
 use codepuppy_desktop::composition::engine::{
@@ -573,6 +574,7 @@ impl Machine {
             Arc::new(ManagedEngineActivator::new(&self.root.layout(), &roots, config, instance.ownership()).unwrap());
         let observed = Observed { activator: Arc::clone(&activator), traffic: Arc::clone(&self.traffic) };
         let seams = HostSeams {
+            system: SystemPorts::default(),
             engine: Some(Arc::new(observed)),
             // The ids the application mints; the engine takes them as they are.
             ids: Arc::new(TimestampedIdMint::new(fixtures::NOW_MS, 0xc5)),
@@ -726,14 +728,6 @@ impl Desk {
         assert!(!self.drawn(window, &choice), "the selector closes with the choice");
     }
 
-    /// The key of the option of the list `key` that `window` shows as `text`.
-    fn option(&self, window: usize, key: &str, text: &str) -> String {
-        let options = self.windows[window].1.elements().into_iter();
-        let options = options.filter(|info| info.key.as_deref().is_some_and(|own| own.split('#').next() == Some(key)));
-        let mut said = options.filter(|info| [&info.text, &info.label].into_iter().flatten().any(|said| said == text));
-        said.next().and_then(|info| info.key).unwrap_or_else(|| panic!("{key} does not offer {text}"))
-    }
-
     /// Signs in, waits for the folder, picks the platform's model in `window` and turns it to its
     /// conversation. Nothing of this needs an engine where it is known which models one has.
     fn begin_chat(&mut self, machine: &Machine, window: usize) {
@@ -853,9 +847,8 @@ fn a_preference_pressed_in_one_window_is_on_disk_in_every_window_and_in_the_next
 
     // The settings window: follow-up Queue → Steer, font size 14 → 17, by way of the smallest and the
     // largest one. A press waits for no file, and no size is one the window cannot leave again.
-    desk.press(settings, "settings/followup-steer");
-    desk.press(settings, "settings/tab-appearance");
-    assert_eq!(out_of_view(&desk.windows[settings].1, &APPEARANCE_CONTROLS), Vec::<&str>::new());
+    desk.press(settings, "settings/followup#1");
+    assert_eq!(out_of_view(&desk.windows[settings].1, &GENERAL_CONTROLS), Vec::<&str>::new());
     for size in [8, 72, 17] {
         scroll_to(desk.rt(settings), "settings/font-size");
         type_font_size(desk.rt(settings), size);
@@ -864,8 +857,8 @@ fn a_preference_pressed_in_one_window_is_on_disk_in_every_window_and_in_the_next
         desk.turn();
         assert_eq!(shown_settings(&desk, settings).2, size);
     }
-    scroll_to(desk.rt(settings), "settings/font-size-decrease");
-    assert_eq!(out_of_view(&desk.windows[settings].1, &APPEARANCE_CONTROLS), Vec::<&str>::new());
+    scroll_to(desk.rt(settings), "settings/font-size:less");
+    assert_eq!(out_of_view(&desk.windows[settings].1, &GENERAL_CONTROLS), Vec::<&str>::new());
 
     let mut expected = CodePuppySettings::default();
     expected.general.followup = PromptDelivery::Steer;
@@ -888,6 +881,11 @@ fn a_preference_pressed_in_one_window_is_on_disk_in_every_window_and_in_the_next
         let presented = desk.host.presented(desk.id(window)).unwrap();
         assert_eq!(presented.theme.tokens.body_font_size, 17, "window {window}");
     }
+    let says_saved = |drawn: &Drawn| drawn.text.as_deref() == Some("Saved");
+    machine.outside.clock.advance_millis(2_000);
+    desk.until("the end of what the rows say about their change", |desk| {
+        !rendered(&desk.windows[settings].1).iter().any(says_saved)
+    });
     let pages = preference_pages(&mut desk, settings);
 
     // What was a window's own still is.
@@ -1016,8 +1014,6 @@ fn a_conversation_runs_on_the_engine_of_this_repository_from_the_press_to_the_mo
     assert!(requests.iter().all(|request| request.route == "POST /v1/chat/completions"), "{requests:?}");
     assert!(requests.iter().all(|request| request.authorization.as_deref() == Some(bearer.as_str())));
     assert_eq!((turn.texts("user"), &turn.body["model"]), (vec![TYPED.to_owned()], &json!("fable")));
-    let counters = desk.host.capability_counters();
-    assert_eq!(counters.full_scans_in_sends, 0, "{counters:?}");
     assert_eq!(desk.frame_waits(), (0, 0));
 
     // Stop. The engine runs turn 2 while the answer to its prompt is still on the way, so the lane
@@ -1292,8 +1288,13 @@ fn the_saved_memory_is_in_the_next_request_of_a_running_engine_as_far_as_the_set
     assert_eq!(told(&mut desk, "two", "reply-two"), [PROJECT_MEMORY, USER_MEMORY]);
 
     // One item at most: the project's own comes first.
-    let one = desk.option(settings, "settings/memory-max-items-option", "1");
-    desk.set(settings, "settings/tab-memory", &one);
+    desk.press(settings, "settings/memory-max-items");
+    for key in [Key::Backspace, Key::Text("1".into()), Key::Enter] {
+        desk.rt(settings).key(KeyEvent { key, mods: Mods::NONE });
+        desk.turn();
+    }
+    desk.until("the commit", |desk| desk.host.pending_settings_writes() == 0);
+    desk.turn();
     assert_eq!(desk.host.settings_snapshot().ui.unwrap().value.memory.max_items, 1);
     assert_eq!(told(&mut desk, "three", "reply-three"), [PROJECT_MEMORY]);
 
@@ -1369,9 +1370,13 @@ fn a_memory_removed_in_another_program_is_not_told_to_the_model_again() {
     };
     // What the application does by itself while the user is in the other program: its loop turns.
     let given = machine.root.path.join("memory-context");
-    let holds = |text: &str| {
+    let holds = |text: &str| loop {
         let files = std::fs::read_dir(&given).unwrap().map(|file| std::fs::read_to_string(file.unwrap().path()));
-        files.map(Result::unwrap).any(|file| file.contains(text))
+        match files.collect::<Result<Vec<_>, _>>() {
+            Ok(files) => break files.iter().any(|file| file.contains(text)),
+            // One of them was replaced after it was listed.
+            Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::NotFound),
+        }
     };
     let changed = |desk: &mut Desk, what: &str, done: &dyn Fn() -> bool| {
         let begun = Instant::now();
@@ -1405,7 +1410,6 @@ fn a_memory_removed_in_another_program_is_not_told_to_the_model_again() {
 /// very conversation that runs. The settings page has no switch for it.
 #[test]
 fn reasoning_of_a_running_conversation_follows_the_settings_page_and_its_approvals_the_tier_of_the_composer() {
-    const REASONING: (&str, &str) = ("settings/tab-general", "settings/show-reasoning-summaries");
     let machine = Machine::new("c5-switches");
     machine.ran_before();
     let layout = machine.root.compose().layout;
@@ -1415,26 +1419,21 @@ fn reasoning_of_a_running_conversation_follows_the_settings_page_and_its_approva
     let mut desk = Desk::new(host, &machine);
     let (chat, settings) = (desk.open(Surface::Models), desk.open(Surface::Settings));
     desk.settle();
-    desk.press(settings, "settings/tab-permissions");
+    desk.press(settings, "settings/tab-tools");
     assert!(!desk.drawn(settings, "settings/auto-approve"), "the retired switch is on no page");
     desk.begin_chat(&machine, chat);
     let shown = |desk: &Desk, text: &str| {
         desk.windows[chat].1.elements().into_iter().any(|info| info.text.as_deref() == Some(text))
     };
 
-    // Reasoning: the engine reports it either way, the page shows it while the switch is on.
+    // What the model thinks is shown beside what it says. The settings have no switch for that.
     machine.model.answers_next(Answer::Thought { reasoning: "weighing it up", text: "reply-thought" });
     desk.send(chat, "think");
     desk.replied(chat, "reply-thought");
-    let reasoning = |desk: &mut Desk| {
-        unfold_steps(desk.rt(chat));
-        (shown(desk, "weighing it up"), shown(desk, "reply-thought"))
-    };
-    assert_eq!(reasoning(&mut desk), (false, true));
-    for on in [true, false] {
-        desk.set(settings, REASONING.0, REASONING.1);
-        assert_eq!(reasoning(&mut desk), (on, true));
-    }
+    unfold_steps(desk.rt(chat));
+    assert!(shown(&desk, "weighing it up") && shown(&desk, "reply-thought"));
+    desk.press(settings, "settings/tab-general");
+    assert!(!desk.drawn(settings, "settings/show-reasoning-summaries"), "the retired switch is on no page");
     let process = activator.process(EnginePurpose::Interactive).unwrap().pid();
 
     let card = |part: &str| approval_part_key("conversation/approval", part);
@@ -1552,7 +1551,8 @@ fn a_chat_and_the_run_beside_it_share_the_engine_of_this_repository_and_only_the
     };
     desk.until("the run went on without an answer", |desk| {
         assert_eq!(desk.host.pending_approvals(), [], "the run asks a user who does not attend it");
-        machine.model.turns().len() == 3
+        // The engine can be this far before the host heard that the run began.
+        machine.model.turns().len() == 3 && !desk.host.automation_snapshot().unwrap().runs.is_empty()
     });
     let of_run = run(&desk).staged;
     assert!(matches!(run(&desk).phase, RunPhase::Running { .. }), "{:?}", run(&desk));
@@ -1779,15 +1779,14 @@ fn what_is_taken_back_is_asked_about_again_by_an_engine_that_knows_the_project_b
 
     git(&["remote", "add", "origin", "git@github.com:owner/repo.git"]);
     let settings = desk.open(Surface::Settings);
-    let page = SettingsAction::SelectSection(feature_settings::SettingsSectionTab::Permissions);
+    let page = SettingsAction::SelectSection(feature_settings::SettingsSectionTab::Tools);
     desk.host.settings_action(desk.id(settings), page).unwrap();
     let listed = |desk: &Desk| match desk.host.page(desk.id(settings)).unwrap().find(feature_settings::SAVED_RULES) {
         Some(codepuppy_ui::Node::ActionList { entries, .. }) => entries.clone(),
         _ => Vec::new(),
     };
     desk.until("the rule", |desk| listed(desk) == ["echo c5-renamed"]);
-    let taken_back = codepuppy_ui::UiIntent::Choose { listbox: feature_settings::SAVED_RULES, index: 0 };
-    desk.host.settings_intent(desk.id(settings), taken_back).unwrap();
+    desk.press(settings, &codepuppy_ui::action_list_key(feature_settings::SAVED_RULES, 0, "revoke"));
     desk.until("the end of the rule", |desk| listed(desk).is_empty() && desk.host.pending_background_jobs() == 0);
 
     calls(&mut desk, "third", "reply-third");

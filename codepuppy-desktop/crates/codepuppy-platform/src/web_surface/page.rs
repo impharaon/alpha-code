@@ -3,10 +3,11 @@
 
 use std::cell::Cell;
 use std::fmt;
+use std::path::Path;
 use std::sync::{Arc, mpsc};
 
 use codepuppy_contracts::entities::WebSurfaceProfile;
-use codepuppy_preview::{OfficeFormat, PageZoom};
+use codepuppy_preview::{PageFormat, PageZoom};
 
 use super::partitioned::app_origin_of;
 use super::{CaptureFrame, SessionCookie, SurfacePlacement, SurfacePolicy, WebSurfaceHandle, url_parts};
@@ -22,6 +23,8 @@ pub trait PageEvents: Send + Sync {
     /// The document of the preview `handle` could not be laid out, and nothing of it is shown. May come
     /// from any thread.
     fn not_laid_out(&self, _handle: WebSurfaceHandle) {}
+    /// The page the wallet `handle` shows is called `title` now.
+    fn titled(&self, _handle: WebSurfaceHandle, _title: &str) {}
     /// The wallet `handle` was to go to `url`, another website's page: that one is for the user's browser.
     fn leaves(&self, _handle: WebSurfaceHandle, _url: &str) {}
     /// The MCP App of `handle` sent `message`, as JSON.
@@ -48,6 +51,8 @@ pub(super) enum Order {
     Create {
         handle: WebSurfaceHandle,
         policy: Box<SurfacePolicy>,
+        /// The storage of a persistent partition.
+        store: Option<StoreId>,
         events: Option<Arc<dyn PageEvents>>,
     },
     Load {
@@ -82,11 +87,19 @@ pub(super) enum Order {
 /// The name the system's web view knows the storage of a persistent partition by.
 pub(super) type StoreId = [u8; 16];
 
-/// The storage of the partition `name`: a UUID of its own (RFC 9562, version 8), the same in every run.
-pub(super) fn store_id(name: &str) -> StoreId {
+/// What the storages of all partitions in the folder `partitions` begin with, and no other's: the system
+/// keeps those of every data root of this application side by side.
+pub(super) fn store_family(partitions: &Path) -> [u8; 6] {
+    let digest = sha256(&[b"codepuppy web storages\n", partitions.as_os_str().as_encoded_bytes()].concat());
+    std::array::from_fn(|at| digest.as_bytes()[at])
+}
+
+/// The storage of the partition `name` in the folder `partitions`: a UUID of its own (RFC 9562, version 8),
+/// the same in every run.
+pub(super) fn store_id(partitions: &Path, name: &str) -> StoreId {
     let digest = sha256(format!("codepuppy web storage\n{name}").as_bytes());
-    let mut id = [0; 16];
-    id.iter_mut().zip(digest.as_bytes()).for_each(|(into, from)| *into = *from);
+    let mut id = std::array::from_fn(|at| digest.as_bytes()[at]);
+    id[..6].copy_from_slice(&store_family(partitions));
     id[6] = id[6] & 0x0f | 0x80;
     id[8] = id[8] & 0x3f | 0x80;
     id
@@ -96,8 +109,8 @@ pub(super) fn store_id(name: &str) -> StoreId {
 pub(super) struct Page {
     pub(super) url: String,
     pub(super) answers: Vec<Answer>,
-    /// The format of a document that is laid out. Its view is seen once that is done.
-    pub(super) format: Option<OfficeFormat>,
+    /// The format of a document that is laid out or played. Its view is seen once that is done.
+    pub(super) format: Option<PageFormat>,
     /// What a wallet is signed in with before it is loaded.
     pub(super) cookie: Option<SessionCookie>,
     /// Where the pixels go once the page is loaded. Dropped without them, there are none.
@@ -113,9 +126,12 @@ pub(super) struct Answer {
 }
 
 impl Page {
-    /// The document at `url`. A page has its own documents and no other file beside them.
+    /// The document at `url`. A page has its own documents and no other file beside them. What a page of the
+    /// application is asked to show is in the query of its own address.
     pub(super) fn answer(&self, url: &str) -> Option<Answer> {
         let asked = without_fragment(url).trim_end_matches('/');
+        let asked =
+            if self.format.is_some() && url == self.url { asked.split('?').next().unwrap_or(asked) } else { asked };
         self.answers.iter().find(|answer| answer.url.trim_end_matches('/') == asked).cloned()
     }
 }

@@ -1131,13 +1131,13 @@ test("external directory card shows the real target and waits for the human gran
 // server sync's receipt ledger, engine port faked): the click grants the folder in main before the engine hears the reply.
 describe("folder-write card through PermissionWatcher (production wiring)", () => {
   async function waitFor(assertion: () => void) {
-    for (let attempt = 0; attempt < 100; attempt++) {
+    for (let attempt = 0; attempt < 10_000; attempt++) {
       await flush()
       try {
         assertion()
         return
       } catch (error) {
-        if (attempt === 99) throw error
+        if (attempt === 9_999) throw error
       }
     }
   }

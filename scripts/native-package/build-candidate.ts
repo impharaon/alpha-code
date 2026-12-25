@@ -45,7 +45,7 @@ import {
 import { buildEngineRuntime, repository } from "./engine-runtime"
 import { exchange, holding, strangers } from "./place"
 import { MANIFEST_FILE, TRUST_FILE, artifact, releaseProblems, testTrust, writeRelease } from "./release"
-import { buildSbom, checkSbom, type RuntimeManifest } from "./sbom"
+import { billedLocks, buildSbom, checkSbom, type RuntimeManifest } from "./sbom"
 
 const workspace = join(repository, "codepuppy-desktop")
 const readJson = (path: string) => JSON.parse(readFileSync(join(repository, path), "utf8"))
@@ -89,9 +89,9 @@ const COMMON = ["/", "/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp"]
 /** The folders of whoever works here: the sources, the home and the tools. */
 export const ownFolders = () =>
   [repository, homedir(), process.env.CARGO_HOME, process.env.RUSTUP_HOME, process.env.CARGO_TARGET_DIR].filter((folder): folder is string => !!folder)
-/** The folders of this machine that a candidate must not name, and `more` of them, in every spelling. */
+/** The folders of this machine that a candidate must not name, and `more` of them, in every spelling. The longest first: it says most. */
 export const machineFolders = (...more: string[]) =>
-  [...new Set([...ownFolders(), tmpdir(), ...more].flatMap(spellings))].filter((folder) => !COMMON.includes(folder))
+  [...new Set([...ownFolders(), tmpdir(), ...more].flatMap(spellings))].filter((folder) => !COMMON.includes(folder)).sort((a, b) => b.length - a.length)
 
 /** What differed from the commit: its own files by name. Of the others only how many: what else lies around is nobody's business. */
 export function changedFiles(status: string) {
@@ -140,23 +140,34 @@ export const infoPlist = (channel: Channel, version: string) => `<?xml version="
 const run = (command: string, args: string[], cwd = "/") => execFileSync(command, args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 1 << 28 })
 const git = (...args: string[]) => run("git", args, repository).trim()
 
-/**
- * Runs `cargo <command>` as the desktop of `channel` is released, with the folders of this machine left out of what it makes, and
- * returns what it printed.
- */
-async function cargoRelease(command: string[], channel: Channel, target: string) {
+/** What cargo is told so that what it makes in `target` names no folder of this machine and runs on every macOS we name. */
+function cargoEnvironment(target: string) {
   const [cargoHome, rustupHome] = [process.env.CARGO_HOME ?? join(homedir(), ".cargo"), process.env.RUSTUP_HOME ?? join(homedir(), ".rustup")]
   // The last matching prefix counts, so the widest comes first.
   const folders = ([[homedir(), "/home"], [tmpdir(), "/temporary"], [rustupHome, "/rustup"], [cargoHome, "/cargo"], [target, "/target"], [repository, "/source"]] as const)
     .flatMap(([folder, name]) => spellings(folder).map((spelled) => [spelled, name] as const))
-  const env = {
-    ...process.env,
-    CODEPUPPY_NATIVE_CHANNEL: channel,
+  return {
     CARGO_TARGET_DIR: target,
     CARGO_ENCODED_RUSTFLAGS: folders.map(([from, to]) => `--remap-path-prefix=${from}=${to}`).join("\x1f"),
     CFLAGS: folders.map(([from, to]) => `-ffile-prefix-map=${from}=${to}`).join(" "),
     MACOSX_DEPLOYMENT_TARGET: "13.5",
   }
+}
+
+/** Whether this is the run that signs a release, by the marks the released client goes by. Every other build says it is a local one. */
+const signsRelease = (channel: Channel) => channel !== "dev" && (process.env.GITHUB_ACTIONS === "true" || process.env.CODEPUPPY_SIGN === "1")
+
+/** What the desktop says of its own build (`bindings/build_identity.rs`): the facts the released client is stamped with. */
+const buildFacts = (channel: Channel) => ({
+  CODEPUPPY_NATIVE_CHANNEL: channel,
+  CODEPUPPY_NATIVE_COMMIT: git("rev-parse", "--short=7", "HEAD"),
+  CODEPUPPY_NATIVE_DATE: new Date().toISOString().slice(0, 10),
+  CODEPUPPY_NATIVE_ORIGIN: signsRelease(channel) ? "release" : "local",
+})
+
+/** Runs `cargo <command>` as the desktop of `channel` is released and returns what it printed. */
+async function cargoRelease(command: string[], channel: Channel, target: string) {
+  const env = { ...process.env, ...cargoEnvironment(target), ...buildFacts(channel) }
   // One machine-wide build at a time, where the machine has a gate for that.
   const gate = Bun.which("gate") ? ["gate", "slot", "--"] : []
   const build = ["cargo", ...command, "--release", "--locked", "--manifest-path", join(workspace, "Cargo.toml"), "-p", DESKTOP_CRATE]
@@ -247,13 +258,18 @@ async function build(out: string, channel: Channel, buildId: BuildId) {
     const [desktop, facts] = await Promise.all([
       // Taken away at once: the next build of this channel writes to the same place.
       buildDesktop(channel, target).then((program) => (cpSync(program, join(staging, DESKTOP_CRATE)), join(staging, DESKTOP_CRATE))),
-      buildEngineRuntime({ out: engineDirectory(bundle), buildId, marker: `candidate-${sourceCommit.slice(0, 12)}` }),
+      buildEngineRuntime({
+        out: engineDirectory(bundle), buildId, marker: `candidate-${sourceCommit.slice(0, 12)}`,
+        // The Rust AI SDK is a workspace with a compiler of its own: a folder of its own lets both be built at once.
+        cargo: cargoEnvironment(join(target, "engine")),
+      }),
     ])
     assembleApplication(bundle, desktop, channel, version)
 
     const runtime = runtimeManifest(engineDirectory(bundle), { version, buildId, sourceCommit, node: facts.nodeVersion, engine: facts.engineVersion })
     writeFileSync(join(engineDirectory(bundle), RUNTIME_MANIFEST), `${JSON.stringify(runtime, null, 2)}\n`)
-    const billed = { name: BILL_NAME, version, channel, timestamp, cargoLock: readFileSync(join(workspace, "Cargo.lock"), "utf8"), runtime }
+    const locks = billedLocks(runtime, (path) => readFileSync(join(repository, path), "utf8"))
+    const billed = { name: BILL_NAME, version, channel, timestamp, ...locks, runtime }
     const sbom = buildSbom(billed)
     writeFileSync(join(bundle, "Contents/Resources", SBOM_FILE), sbom)
     run("codesign", ["--force", "--sign", "-", "--identifier", APP_IDS[channel], bundle])

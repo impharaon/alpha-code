@@ -13,9 +13,22 @@ pub(super) trait WindowPart: Default + 'static {
     fn forget(&mut self) -> Self {
         std::mem::take(self)
     }
+
+    /// The data root was not emptied after all: what [`Self::forget`] returned is there again, except where the
+    /// window typed or chose something since. `stayed` is whether it is still in the folder it was in then.
+    fn take_back(&mut self, left: Self, stayed: bool);
 }
 
-impl WindowPart for () {}
+impl WindowPart for () {
+    fn take_back(&mut self, (): Self, _: bool) {}
+}
+
+/// Puts `left` back into a field of a window that has nothing in it now.
+pub(super) fn put_back(now: &mut String, left: String) {
+    if now.is_empty() {
+        *now = left;
+    }
+}
 
 /// The state of a use case.
 pub(super) trait UseCase: Sized + 'static {
@@ -74,11 +87,6 @@ impl<S: UseCase> Own<'_, S> {
         self.windows.contains_key(&window)
     }
 
-    /// Whether `window` says why something it asked for failed.
-    pub(super) fn is_told(&self, window: WindowId) -> bool {
-        self.windows.get(&window).is_some_and(|state| state.job_error.is_some())
-    }
-
     /// Whether `window` shows the page `surface` now.
     pub(super) fn shows(&self, window: WindowId, surface: Surface) -> bool {
         self.windows.get(&window).is_some_and(|state| state.shows(surface))
@@ -86,6 +94,11 @@ impl<S: UseCase> Own<'_, S> {
 
     pub(super) fn chat(&self, window: WindowId) -> Option<&ChatSlot> {
         self.windows.get(&window)?.chat.as_ref()
+    }
+
+    /// Something of the chat `session` is new: the windows that are in it are drawn again.
+    pub(super) fn redraw_chat(&mut self, session: &SessionId) {
+        self.windows.redraw_chat(session);
     }
 }
 
@@ -119,6 +132,11 @@ macro_rules! use_cases {
             /// The data root is emptied. Returns what was there.
             #[must_use]
             pub(crate) fn forget(&mut self) -> Self { Self { $($state: self.$state.forget(),)+ } }
+
+            /// It was not emptied after all: `left` is what was there.
+            pub(crate) fn take_back(&mut self, left: Self, stayed: bool) {
+                $(self.$state.take_back(left.$state, stayed);)+
+            }
         }
 
         $(
@@ -170,7 +188,7 @@ macro_rules! use_cases {
 
 use_cases! {
     Settings(SettingsScope, SettingsWindow, SettingsEffect): settings, settings_effect;
-    Account(AccountScope, (), AccountEffect): account, account_effect;
+    Account(AccountScope, AccountWindow, AccountEffect): account, account_effect;
     Engine(ServerScope, (), EngineEffect): server, engine_effect;
     Models(ModelsScope, ModelsWindow, ModelsEffect): models, models_effect;
     Conversation(ConversationScope, ConversationWindow, ConversationEffect): conversation, conversation_effect;
@@ -181,5 +199,7 @@ use_cases! {
     Workspace(WorkspaceScope, WorkspacePart, WorkspaceEffect): workspace, workspace_effect;
     /// Changes a chat of the sidebar, or takes in how the windows were arranged.
     Shell(ShellScope, ShellWindow, ShellEffect): shell, shell_effect;
-    DataClear(ClearScope, (), ClearDone): data_clear, clear_effect;
+    Palette(PaletteScope, PaletteWindow, PaletteEffect): palette, palette_effect;
+    DataClear(ClearScope, ClearWindow, ClearDone): data_clear, clear_effect;
+    System(SystemScope, SystemWindow, SystemEffect): system, system_effect;
 }

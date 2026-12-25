@@ -19,6 +19,7 @@ pub mod directory_fence;
 pub mod egress_cua;
 pub mod egress_documents;
 pub mod fingerprint;
+pub mod free_writes;
 pub mod partitions;
 pub mod protected;
 pub mod rules;

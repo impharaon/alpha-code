@@ -55,9 +55,11 @@ impl HostCore {
     pub(super) const fn lane(&mut self, name: LaneName) -> &mut HostLane {
         match name {
             LaneName::Host => &mut self.kernel.lanes.host,
+            LaneName::Request(at) => &mut self.kernel.lanes.request[at as usize],
             LaneName::Decision => &mut self.kernel.lanes.decision,
             LaneName::Automation => &mut self.kernel.lanes.automation,
             LaneName::Prompt => &mut self.kernel.lanes.prompt,
+            LaneName::Command(at) => &mut self.kernel.lanes.command[at as usize],
             LaneName::Control => &mut self.kernel.lanes.control,
             LaneName::Account => &mut self.kernel.lanes.account,
             LaneName::Cloud => &mut self.kernel.lanes.cloud,
@@ -67,12 +69,9 @@ impl HostCore {
             LaneName::Engine => &mut self.kernel.lanes.engine,
             LaneName::ConnectorSignIn => &mut self.kernel.lanes.connector_sign_in,
             LaneName::ExtensionIo => &mut self.kernel.lanes.extension_io,
+            LaneName::Models => &mut self.kernel.lanes.models,
+            LaneName::Update => &mut self.kernel.lanes.update,
         }
-    }
-
-    /// Whether a lane has work that did not end.
-    pub(super) fn has_work(&mut self) -> bool {
-        LaneName::ALL.into_iter().any(|lane| self.lane(lane).pending() > 0)
     }
 
     /// Whether anything of the account is on its way, or what came of it is not kept yet.
@@ -81,16 +80,32 @@ impl HostCore {
         [&lanes.account, &lanes.cloud, &lanes.host].into_iter().any(|lane| lane.pending() > 0)
     }
 
+    /// Whether a lane has work that may write something. A look-up does not, however long it takes, nor does
+    /// what draws the screens of the terminals or asks a provider of models, and an update writes nowhere near the
+    /// data root.
+    pub(super) fn has_writes(&mut self) -> bool {
+        let writes = |lane: &LaneName| {
+            !matches!(lane, LaneName::Request(_) | LaneName::Terminal | LaneName::Models | LaneName::Update)
+        };
+        LaneName::ALL.into_iter().filter(writes).any(|lane| self.lane(lane).pending() > 0)
+    }
+
     /// Waits for every prompt on its way, then for every other queued job and for what the start
     /// still restores. For a data clear, tests and shutdown: engine events use
     /// [`Self::finish_jobs`], so a slow prompt never holds them up.
     pub(super) fn finish_all(&mut self) {
+        self.finish_awaited(|_| true);
+    }
+
+    /// [`Self::finish_all`] for the lanes that are `awaited`.
+    fn finish_awaited(&mut self, awaited: fn(&LaneName) -> bool) {
         self.finish_folders();
         // Sends that wait for the stored models go out before the ones on their way are waited for.
         self.finish_models().ok();
         self.finish_waiting_sends();
         self.finish_warm_up();
-        for lane in [LaneName::Prompt, LaneName::Control] {
+        let sends = [LaneName::Prompt].into_iter().chain(LaneName::COMMANDS).chain([LaneName::Control]);
+        for lane in sends.filter(awaited) {
             let ended = self.lane(lane).finish();
             self.absorb_jobs(ended);
         }
@@ -102,9 +117,12 @@ impl HostCore {
         // What an account change handed to the lanes above.
         self.finish_jobs();
         self.show_answered();
+        self.unsent_is_due();
         // The cloud lane, what a job that ended handed to another lane, and what a message waited for.
-        while self.finish_waiting_sends() || self.store_unsent() || self.has_work() {
-            for lane in LaneName::ALL {
+        let awaited = || LaneName::ALL.into_iter().filter(awaited);
+        while self.finish_waiting_sends() || self.store_unsent() || awaited().any(|lane| self.lane(lane).pending() > 0)
+        {
+            for lane in awaited() {
                 let ended = self.lane(lane).finish();
                 self.absorb_jobs(ended);
             }
@@ -161,12 +179,15 @@ impl DesktopHost {
     /// finished. A window's poll calls it every frame.
     pub fn poll_background(&self) -> bool {
         let mut core = self.core.borrow_mut();
+        core.windows.values_mut().for_each(WindowState::frame_begins);
         // What nobody asks for just now waits while a clear removes what is stored: it may write there.
         if !core.data_clear.is_running() {
             core.restore_after_frame();
             // What a lane refused earlier is offered again first: a fence advance and the wipe of ended epochs.
             core.submit_due_fence();
             core.wipe_ended_epochs();
+            core.follow_lists();
+            core.follow_renewal();
             for window in core.windows.ids() {
                 if core.windows.get(&window).is_some_and(|state| state.links_ready) {
                     core.open_waiting(window);
@@ -178,14 +199,27 @@ impl DesktopHost {
             let ended = core.lane(lane).drain();
             changed |= core.absorb_jobs(ended);
         }
+        core.begin_look_ups();
         core.poll_workspaces();
         changed |= !core.data_clear.is_running() && core.sweep_connectors();
         changed |= core.show_answered();
+        changed |= core.forget_copied();
         changed |= core.follow_engine();
         changed |= core.follow_shell();
+        changed |= core.follow_updates();
+        core.tell_of_approvals();
+        core.tell_of_jobs();
+        core.forget_outcomes();
+        core.follow_palette();
         core.follow_preview_views();
         core.store_unsent();
         changed
+    }
+
+    /// What `window` has the system do now.
+    pub(crate) fn take_asks(&self, window: WindowId) -> Vec<SystemAsk> {
+        let mut core = self.core.borrow_mut();
+        core.windows.get_mut(&window).map(|state| std::mem::take(&mut state.asks)).unwrap_or_default()
     }
 
     /// Keeps the host going without a window: every `every`, until [`Self::shutdown`], `wake` is called
@@ -221,12 +255,12 @@ impl DesktopHost {
         self.poll_automation_schedule() | self.poll_background()
     }
 
-    /// Waits for every queued settings write, memory job, host job and prompt. Never called from a
-    /// frame: tests, the headless smoke run and shutdown use it.
+    /// Waits for every queued settings write, memory job, host job and prompt, and for no command: one may be at
+    /// work until the user answers it. Never called from a frame: tests, the headless smoke run and shutdown use it.
     pub fn flush_background(&self) {
         self.flush_settings();
         self.flush_memory();
-        self.core.borrow_mut().finish_all();
+        self.core.borrow_mut().finish_awaited(|lane| !matches!(lane, LaneName::Command(_)));
     }
 
     /// Jobs of every host lane accepted and not yet absorbed, prompts waiting for the engine and
@@ -247,29 +281,19 @@ impl DesktopHost {
             &core.kernel.lanes.terminal,
             &core.kernel.lanes.connector_sign_in,
             &core.kernel.lanes.extension_io,
+            &core.kernel.lanes.models,
+            &core.kernel.lanes.update,
         ];
-        let queued: usize = kept.into_iter().chain(engine).chain(outside).map(SerialLane::pending).sum();
+        let several = core.kernel.lanes.command.iter().chain(&core.kernel.lanes.request);
+        let queued: usize = kept.into_iter().chain(engine).chain(outside).chain(several).map(SerialLane::pending).sum();
         let starting = core.conversation.waiting() + usize::from(core.start.is_warming_up());
-        queued + starting + core.server.waiting()
-    }
-
-    /// What `window` has the system do now.
-    pub(crate) fn take_asks(&self, window: WindowId) -> Vec<SystemAsk> {
-        let mut core = self.core.borrow_mut();
-        core.windows.get_mut(&window).map(|state| std::mem::take(&mut state.asks)).unwrap_or_default()
+        queued + core.kernel.look_ups.waiting() + starting + core.server.waiting()
     }
 
     /// Keeps how a press of `window` was taken: a refused one is shown in the window that made it
     /// until a later press is accepted. The press itself changed nothing.
     pub(crate) fn record_intent_result(&self, window: WindowId, result: Result<(), HostError>) {
-        let mut guard = self.core.borrow_mut();
-        let core = &mut *guard;
-        let Some(state) = core.windows.get_mut(&window) else { return };
-        let error = result.err();
-        if state.job_error != error {
-            state.job_error = error;
-            core.windows.redraw(window);
-        }
+        self.core.borrow_mut().windows.answer(window, result);
     }
 
     /// Why the last press of `window`, or the background work it queued, failed; `None` once a later

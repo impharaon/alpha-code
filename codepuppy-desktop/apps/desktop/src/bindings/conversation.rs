@@ -3,7 +3,6 @@
 //! nothing; the approval card it shows is the approval desk's.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::io::ErrorKind;
 use std::path::Path;
 
 use codepuppy_contracts::entities::{
@@ -16,7 +15,6 @@ use codepuppy_contracts::session::{ElicitationField, ElicitationFieldKind, Elici
 use codepuppy_models::{ModelChoice, Snapshot as ModelsSnapshot};
 use codepuppy_permissions::can_remember;
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, classify_risk};
-use codepuppy_platform::ContainmentError;
 use codepuppy_session::SubmissionState as SessionSubmission;
 use codepuppy_session::composer::{
     AGENTS_COMMAND, CommandOrigin, ENGINE_AGENT, Offer, OfferGroup, OfferSection, PLAN_AGENT,
@@ -110,16 +108,6 @@ fn file_url(path: &str) -> String {
         }
     }
     url
-}
-
-/// Why the file whose path was typed or dropped is not attached, in words that name what to do next.
-pub const fn not_attached(error: ContainmentError) -> Message {
-    match error {
-        ContainmentError::Missing | ContainmentError::Io(ErrorKind::NotADirectory) => Message::WorkspaceFileGone,
-        ContainmentError::Io(ErrorKind::PermissionDenied) => Message::WorkspaceFileNoPermission,
-        ContainmentError::Outside | ContainmentError::NotAFile => Message::ConversationAttachmentUnusable,
-        ContainmentError::Io(_) => Message::WorkspaceDiskFailed,
-    }
 }
 
 /// The attachment that names the file at the absolute `path`. What kind of file it is follows from
@@ -280,38 +268,22 @@ pub fn offers_view(
     OffersView { are_mentions, groups: groups.iter().map(group).collect(), marked }
 }
 
-/// Which tool cards of a window are open: what the settings say of commands and file edits, but for the
-/// cards the window turned over.
-#[derive(Clone, Copy, Debug)]
-pub struct ToolCardFolds<'a> {
-    pub shell_expanded: bool,
-    pub edit_expanded: bool,
-    pub turned: &'a BTreeSet<PartId>,
+/// Whether a tool's cards fold: those of commands and of file edits do.
+fn folds(tool: &ToolDisplaySnapshotV1) -> bool {
+    let foldable = ["shell", "bash", "edit", "write", "patch", "apply_patch", "multiedit"];
+    let name = tool.canonical_id.as_str().rsplit(':').next();
+    tool.origin == ToolOrigin::Builtin && name.is_some_and(|name| foldable.contains(&name))
 }
 
-impl ToolCardFolds<'_> {
-    /// Whether the card of the call `id` is open; `None` for a tool whose cards do not fold.
-    fn expanded(&self, id: &PartId, tool: &ToolDisplaySnapshotV1) -> Option<bool> {
-        if tool.origin != ToolOrigin::Builtin {
-            return None;
-        }
-        let by_default = match tool.canonical_id.as_str().rsplit(':').next()? {
-            "shell" | "bash" => self.shell_expanded,
-            "edit" | "write" | "patch" | "apply_patch" | "multiedit" => self.edit_expanded,
-            _ => return None,
-        };
-        Some(by_default != self.turned.contains(id))
-    }
-}
-
-/// What a page shows of `row`, which the turn that runs still writes if `is_writing`.
-fn timeline_row(row: TimelineRow<'_>, folds: ToolCardFolds<'_>, is_writing: bool) -> TimelineRowView {
+/// What a page shows of `row`, which the turn that runs still writes if `is_writing`. A card that folds is open
+/// in a window that is among those that `opened` it.
+fn timeline_row(row: TimelineRow<'_>, opened: &BTreeSet<PartId>, is_writing: bool) -> TimelineRowView {
     TimelineRowView {
         part: row.part.id.clone(),
         message: row.message.id.clone(),
         is_users: row.message.role == MessageRole::User,
         begins_turn: row.begins_turn(),
-        item: timeline_item(row, folds, is_writing),
+        item: timeline_item(row, opened, is_writing),
     }
 }
 
@@ -319,7 +291,7 @@ const fn time(span: Span) -> TimeView {
     TimeView { began: span.began, took: span.millis() }
 }
 
-fn tool_card(id: &PartId, tool: &ToolDisplaySnapshotV1, folds: ToolCardFolds<'_>) -> ToolCardView {
+fn tool_card(id: &PartId, tool: &ToolDisplaySnapshotV1, opened: &BTreeSet<PartId>) -> ToolCardView {
     let [_, owner, name] = segments(tool.canonical_id.as_str());
     ToolCardView {
         // What a tool calls itself is not its name.
@@ -331,11 +303,11 @@ fn tool_card(id: &PartId, tool: &ToolDisplaySnapshotV1, folds: ToolCardFolds<'_>
         is_remote: matches!(tool.location, ToolLocation::Remote { .. }),
         status: tool_status(tool.status),
         time: time(tool.facts.time),
-        expanded: folds.expanded(id, tool),
+        expanded: folds(tool).then(|| opened.contains(id)),
     }
 }
 
-fn timeline_item(row: TimelineRow<'_>, folds: ToolCardFolds<'_>, is_writing: bool) -> TimelineItemView {
+fn timeline_item(row: TimelineRow<'_>, opened: &BTreeSet<PartId>, is_writing: bool) -> TimelineItemView {
     match &row.part.content {
         PartContent::Text(text) => match row.message.role {
             MessageRole::User => TimelineItemView::UserText { text: text.text.clone() },
@@ -348,7 +320,7 @@ fn timeline_item(row: TimelineRow<'_>, folds: ToolCardFolds<'_>, is_writing: boo
             time: time(reasoning.time),
             is_streaming: is_writing,
         },
-        PartContent::ToolCall(call) => TimelineItemView::ToolCard(tool_card(&row.part.id, &call.display, folds)),
+        PartContent::ToolCall(call) => TimelineItemView::ToolCard(tool_card(&row.part.id, &call.display, opened)),
         PartContent::Attachment(attachment) => TimelineItemView::Attachment(AttachmentChipView {
             name: attachment.filename.clone().unwrap_or_else(|| attachment.url.clone()),
             status: ChipStatus::Plain,
@@ -372,18 +344,13 @@ const MOST_ROWS: usize = 4096;
 
 /// The rows of `timeline` a page has whose window is at `anchor`, with the place of the first. They are whole
 /// turns: the steps of one stand behind one line, which tells how many there are.
-fn rows_around(
-    timeline: &SessionTimeline,
-    total: usize,
-    anchor: TimelineAnchor,
-    reasoning: bool,
-) -> (usize, Vec<TimelineRow<'_>>) {
+fn rows_around(timeline: &SessionTimeline, total: usize, anchor: TimelineAnchor) -> (usize, Vec<TimelineRow<'_>>) {
     let least = feature_conversation::viewport(total, anchor);
     let (place, above, below) = match anchor {
         TimelineAnchor::FollowTail => (total, TURNS_ABOVE + TURNS_BELOW, 0),
         TimelineAnchor::Pinned { item } => (item, TURNS_ABOVE, TURNS_BELOW),
     };
-    let mut rows = VecDeque::from(timeline.rows(least.clone(), reasoning));
+    let mut rows = VecDeque::from(timeline.rows(least.clone()));
     let (mut start, mut end) = (least.start, least.end);
     // Where the turns begin that the page has, first those over the place, then those from there on.
     let begins = |rows: &VecDeque<TimelineRow<'_>>, start: usize| -> Vec<usize> {
@@ -403,13 +370,13 @@ fn rows_around(
     let mut chunk = 4;
     while start > 0 && rows.len() < MOST_ROWS && first(&begins(&rows, start)).is_none() {
         let from = start.saturating_sub(chunk);
-        timeline.rows(from..start, reasoning).into_iter().rev().for_each(|row| rows.push_front(row));
+        timeline.rows(from..start).into_iter().rev().for_each(|row| rows.push_front(row));
         (start, chunk) = (from, chunk * 2);
     }
     chunk = 4;
     while end < total && rows.len() < MOST_ROWS && after(&begins(&rows, start)).is_none() {
         let to = end.saturating_add(chunk).min(total);
-        rows.extend(timeline.rows(end..to, reasoning));
+        rows.extend(timeline.rows(end..to));
         (end, chunk) = (to, chunk * 2);
     }
     let begun = begins(&rows, start);
@@ -419,14 +386,14 @@ fn rows_around(
     (first, rows.into_iter().skip(first - start).collect())
 }
 
-/// Puts the turns around the place `viewport` scrolled to in its chat on `page`.
-pub fn show_rows(page: &mut ViewProps, session: &SessionSnapshot, viewport: &ViewportKey, folds: ToolCardFolds<'_>) {
+/// Puts the turns around the place `viewport` scrolled to in its chat on `page`. `opened` are the tool cards its
+/// window opened.
+pub fn show_rows(page: &mut ViewProps, session: &SessionSnapshot, viewport: &ViewportKey, opened: &BTreeSet<PartId>) {
     let Some(timeline) = session.timeline(&viewport.session) else { return };
-    let reasoning = page.show_reasoning_summaries;
-    let first = timeline.first_row(&session.scroll_anchor(viewport), reasoning);
+    let first = timeline.first_row(&session.scroll_anchor(viewport));
     page.anchor = first.map_or(TimelineAnchor::FollowTail, |item| TimelineAnchor::Pinned { item });
-    page.total_rows = timeline.row_count(reasoning);
-    let (first_row, rows) = rows_around(timeline, page.total_rows, page.anchor, reasoning);
+    page.total_rows = timeline.row_count();
+    let (first_row, rows) = rows_around(timeline, page.total_rows, page.anchor);
     let running = match timeline.status() {
         ExecutionStatus::Running { turn_id } => Some(turn_id),
         _ => None,
@@ -435,7 +402,7 @@ pub fn show_rows(page: &mut ViewProps, session: &SessionSnapshot, viewport: &Vie
     let shown = rows.into_iter().enumerate().map(|(index, row)| {
         // A turn writes at the end. Before its first word the last row is one of the turn before.
         let is_writing = Some(first_row + index) == last && running == Some(&row.message.turn_id);
-        timeline_row(row, folds, is_writing)
+        timeline_row(row, opened, is_writing)
     });
     (page.first_row, page.timeline) = (first_row, shown.collect());
 }
@@ -496,10 +463,14 @@ pub enum WaitsFor {
     Answer,
 }
 
-/// What the chat of `timeline` is at, for the title bar; `None` while it rests.
-pub fn chat_status(timeline: &SessionTimeline, waits: Option<WaitsFor>) -> Option<ChatStatus> {
-    let phase = timeline.phase();
-    if phase.is_none() && !matches!(timeline.status(), ExecutionStatus::Running { .. } | ExecutionStatus::Stopping) {
+/// What the chat of `timeline` is at, for the title bar; `None` while it rests. The engine says nothing of what a
+/// message calls before that is done: `is_called` says that one is at work.
+pub fn chat_status(timeline: Option<&SessionTimeline>, is_called: bool, waits: Option<WaitsFor>) -> Option<ChatStatus> {
+    let phase = timeline.and_then(SessionTimeline::phase);
+    let runs = timeline.is_some_and(|timeline| {
+        matches!(timeline.status(), ExecutionStatus::Running { .. } | ExecutionStatus::Stopping)
+    });
+    if phase.is_none() && !runs && !is_called {
         return None;
     }
     let waiting = waits.map(|waits| match waits {
@@ -510,7 +481,8 @@ pub fn chat_status(timeline: &SessionTimeline, waits: Option<WaitsFor>) -> Optio
         return Some(ChatStatus::new(TITLE_STATUS_KEY, words).waiting());
     }
     let (words, since) = match phase {
-        None => (Message::ConversationTurnRunning, None),
+        None if runs => (Message::ConversationTurnRunning, None),
+        None => (Message::ConversationPrepares, None),
         Some((TurnPhase::Retries { .. }, _)) => (Message::ConversationRetries, None),
         Some((TurnPhase::Admitted, since)) => (Message::ConversationPrepares, Some(since)),
         Some((TurnPhase::AwaitsReply, since)) => (Message::ConversationAwaitsReply, Some(since)),
@@ -528,7 +500,7 @@ pub fn anchor_after(
     scroll: TimelineScroll,
 ) -> ScrollAnchor {
     match (page.scrolled(scroll), session.timeline(id)) {
-        (TimelineAnchor::Pinned { item }, Some(timeline)) => timeline.anchor_at(item, page.show_reasoning_summaries),
+        (TimelineAnchor::Pinned { item }, Some(timeline)) => timeline.anchor_at(item),
         _ => ScrollAnchor::FollowTail,
     }
 }
@@ -626,13 +598,11 @@ pub fn props(
     key: Option<&DraftKey>,
     approval: Option<&PendingApproval>,
     preedit: Option<String>,
-    show_reasoning: bool,
 ) -> ViewProps {
     let id = key.and_then(|key| key.session.clone());
     let timeline = id.as_ref().and_then(|id| session.timeline(id));
     let mut props = ViewProps::new(id.clone());
     props.title = id.as_ref().and_then(|id| session.chat_name(id));
-    props.show_reasoning_summaries = show_reasoning;
     props.preedit = preedit;
     props.tier = key.map_or(Some(PermissionTier::default()), |key| session.tier(key));
     props.elicitation = session.elicitation_in(id.as_ref()).map(elicitation);
@@ -684,7 +654,20 @@ pub fn props(
         {
             // Nothing runs that it could wait for: a chat begins with it. A message keeps the id it waits with.
             let QueuedPromptView { text, .. } = props.queued.remove(0);
-            props.sending.get_or_insert(SendingView { message, text, attachments: Vec::new(), is_draft: false });
+            props.sending.get_or_insert(SendingView { message, text, attachments: Vec::new() });
+        }
+    }
+    // What a message calls is at work before the engine says anything of a turn. What was written since goes out
+    // after it.
+    if let Some(key) = key
+        && let Some(call) = session.session_of(key).and_then(|id| session.call_in(&id))
+    {
+        if !matches!(props.execution, ExecutionView::Running | ExecutionView::Stopping) {
+            props.execution = if call.is_stopped { ExecutionView::Stopping } else { ExecutionView::Running };
+        }
+        let is_shown = session.drafts.get(key).is_none_or(|draft| *draft == call.confirmed);
+        if props.submission == SubmissionState::Sending && !is_shown {
+            props.submission = SubmissionState::Idle;
         }
     }
     props.approval = approval.map(|pending| InlineApprovalView {
@@ -721,7 +704,6 @@ fn on_its_way(session: &SessionSnapshot, key: &DraftKey, timeline: Option<&Sessi
         message: message.clone(),
         text: sent.confirmed.text.clone(),
         attachments: files_of(&sent.confirmed, |_| ChipStatus::Plain),
-        is_draft: session.drafts.get(key) == Some(&sent.confirmed),
     })
 }
 
@@ -730,8 +712,8 @@ const LAST_ROWS: usize = 64;
 
 /// The part of the application `tool` is, where one of the last calls of `timeline` proves it.
 fn own_part(timeline: &SessionTimeline, tool: &CanonicalToolId) -> Option<Message> {
-    let end = timeline.row_count(false);
-    let last = timeline.rows(end.saturating_sub(LAST_ROWS)..end, false);
+    let end = timeline.row_count();
+    let last = timeline.rows(end.saturating_sub(LAST_ROWS)..end);
     last.iter().rev().find_map(|row| match &row.part.content {
         PartContent::ToolCall(call) if call.display.canonical_id == *tool => match call.display.provenance() {
             ToolProvenance::CodepuppyCloud => Some(Message::StepFromCloud),
@@ -1062,9 +1044,8 @@ mod tests {
             traits: None,
         };
         let models = ModelsSnapshot { choices: vec![listed], ..ModelsSnapshot::initial(AccountEpoch::new(1)) };
-        let folds = ToolCardFolds { shell_expanded: false, edit_expanded: false, turned: &BTreeSet::new() };
         let told = |rows: std::ops::Range<usize>| {
-            let rows = chat.rows(rows, false).into_iter().map(|row| timeline_row(row, folds, false));
+            let rows = chat.rows(rows).into_iter().map(|row| timeline_row(row, &BTreeSet::new(), false));
             let page = ViewProps { timeline: rows.collect(), ..ViewProps::new(Some(chat.session_id().clone())) };
             turns(&page, &chat, &models, |at| format!("hour of {}", at.epoch_millis()))
         };
@@ -1113,7 +1094,7 @@ mod tests {
 
     /// What the title bar says of `chat`: the words, whether they wait for the user, and since when they hold.
     fn says(chat: &SessionTimeline, waits: Option<WaitsFor>) -> Option<(Message, bool, Option<i64>)> {
-        let ChatStatus { words, is_waiting, since, .. } = chat_status(chat, waits)?;
+        let ChatStatus { words, is_waiting, since, .. } = chat_status(Some(chat), false, waits)?;
         let ChoiceLabel::Message(key) = words else { panic!("{words:?}") };
         Some((Message::from_key(key).unwrap(), is_waiting, since))
     }
@@ -1145,6 +1126,11 @@ mod tests {
             assert_eq!(now(phase.clone(), Some(WaitsFor::Approval)), asks, "{phase:?}");
             assert_eq!(now(phase, Some(WaitsFor::Answer)), Some((Message::ConversationWaitsAnswer, true, None)));
         }
+
+        // What a message calls is at work before the chat has anything of it.
+        let called = |waits| chat_status(None, true, waits).map(|status| (status.words, status.is_waiting));
+        assert_eq!(called(None), Some((Message::ConversationPrepares.into(), false)));
+        assert_eq!(called(Some(WaitsFor::Approval)), Some((Message::ConversationWaitsApproval.into(), true)));
 
         // A message that was just taken in: the engine did not begin with it.
         let mut chat = quiet();
@@ -1298,20 +1284,6 @@ mod tests {
         let proven = AskerView::Own(Message::StepFromBuiltin);
         assert_eq!(asked(Some(Message::StepFromBuiltin)), uses("click", proven));
         assert_eq!(asked(None), uses("click", of("codepuppy-computer-use")));
-    }
-
-    #[test]
-    fn a_file_that_is_not_attached_is_told_by_what_helps() {
-        let refusals = [
-            ContainmentError::Missing,
-            ContainmentError::Io(ErrorKind::PermissionDenied),
-            ContainmentError::NotAFile,
-            ContainmentError::Io(ErrorKind::Other),
-        ];
-        let words: BTreeSet<&str> = refusals.into_iter().map(|refusal| not_attached(refusal).key()).collect();
-        assert_eq!(words.len(), refusals.len(), "{words:?}");
-        let below_a_file = ContainmentError::Io(ErrorKind::NotADirectory);
-        assert_eq!(not_attached(below_a_file), not_attached(ContainmentError::Missing));
     }
 
     #[test]

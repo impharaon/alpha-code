@@ -26,6 +26,7 @@ use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
 use codepuppy_desktop::{Composition, DesktopHost, HostError, LinkOutcome, Surface};
 use codepuppy_engine::{KeepCause, LastGoodState, ProjectionOutcome};
 use codepuppy_settings::{CapabilityEdit, CapabilityEditError, CapabilityKey};
+use codepuppy_ui::components::Component;
 use codepuppy_ui::host::{Ime, Key, Mods};
 use codepuppy_ui::{ChoiceLabel, Node};
 use codepuppy_workspace::{
@@ -60,7 +61,7 @@ fn two_windows_edit_disjoint_groups_on_every_section_and_every_edit_lands_once()
     // A shortcut override of a listed command and one of a command this build does not list.
     let seeded = json!({
         "v": 1,
-        "ui": { "keybinds": { "mode.models": "mod+9", "plugin.custom": "mod+8" } },
+        "ui": { "keybinds": { "mode.chat": "mod+9", "plugin.custom": "mod+8" } },
         "desktop": {},
         "updater": {},
         "endpoints": {},
@@ -78,20 +79,10 @@ fn two_windows_edit_disjoint_groups_on_every_section_and_every_edit_lands_once()
     // Each round both windows show their section at the same revision; window 1 commits first,
     // so window 2 edits from a revision that is already gone and its edit is merged, not lost.
     let rounds: [(&str, &str, &str, &str); 4] = [
-        ("settings/tab-general", "settings/followup-steer", "settings/tab-memory", "settings/memory-inject"),
-        (
-            "settings/tab-appearance",
-            "settings/font-size-increase",
-            "settings/tab-memory",
-            "settings/memory-max-items-option#2",
-        ),
-        ("settings/tab-keybinds", "settings/keybinds-reset", "settings/tab-models", "settings/new-chat-option#2"),
-        (
-            "settings/tab-general",
-            "settings/show-reasoning-summaries",
-            "settings/tab-notifications",
-            "settings/notify-errors",
-        ),
+        ("settings/tab-general", "settings/followup#1", "settings/tab-memory", "settings/memory-inject"),
+        ("settings/tab-general", "settings/font-size:more", "settings/tab-memory", "settings/memory-max-items:more"),
+        ("settings/tab-keybinds", "settings/keybinds-reset", "settings/tab-notifications", "settings/notify-agent"),
+        ("settings/tab-general", "settings/release-notes", "settings/tab-notifications", "settings/notify-errors"),
     ];
     for (tab1, edit1, tab2, edit2) in rounds {
         press_only(&mut rt1, tab1);
@@ -101,8 +92,7 @@ fn two_windows_edit_disjoint_groups_on_every_section_and_every_edit_lands_once()
         assert_ne!(host.settings_snapshot().ui.unwrap().revision, shown, "window 2 now shows an earlier revision");
         press(&mut rt2, edit2);
     }
-    press_only(&mut rt2, "settings/tab-sounds");
-    press_only(&mut rt1, "settings/tab-endpoints");
+    press_only(&mut rt1, "settings/tab-diagnostics");
     host.settings_action(
         id1,
         SettingsAction::SetEndpoint(EndpointKind::Cloud, Some("https://manual-cloud.test".into())),
@@ -120,18 +110,18 @@ fn two_windows_edit_disjoint_groups_on_every_section_and_every_edit_lands_once()
         [(String::from("plugin.custom"), String::from("mod+8"))],
         "the reset drops listed commands only"
     );
-    assert_eq!(ui.general.show_reasoning_summaries, !before.general.show_reasoning_summaries);
+    assert_eq!(ui.general.release_notes, !before.general.release_notes);
     assert_eq!(ui.permissions, before.permissions, "no control of any page edits them (U-27)");
     assert_eq!(ui.memory.inject, !before.memory.inject);
-    assert_eq!(ui.memory.max_items, 3);
-    assert_ne!(ui.models.new_chat, before.models.new_chat);
+    assert_eq!(ui.memory.max_items, before.memory.max_items + 1);
+    assert_eq!(ui.notifications.agent, !before.notifications.agent);
     assert_eq!(ui.notifications.errors, !before.notifications.errors);
     assert_eq!(ui.sounds.agent_enabled, !before.sounds.agent_enabled);
     assert_eq!(after.endpoints.clone().unwrap().cloud.as_deref(), Some("https://manual-cloud.test"));
     // The section a window shows is that window's own.
     assert_eq!(
         (host.settings_section(id1), host.settings_section(id2)),
-        (Some(SettingsSectionTab::Endpoints), Some(SettingsSectionTab::Sounds))
+        (Some(SettingsSectionTab::Diagnostics), Some(SettingsSectionTab::Notifications))
     );
     for (rt, id) in [(&mut rt1, id1), (&mut rt2, id2)] {
         refresh(rt);
@@ -398,15 +388,16 @@ fn every_built_in_sound_is_offered_and_choosing_one_saves_it() {
     let window = host.open_window(Surface::Settings);
     let id = window.window();
     let mut rt = runtime(window, false);
-    press_only(&mut rt, "settings/tab-sounds");
+    press_only(&mut rt, "settings/tab-notifications");
 
-    let Node::Listbox { choices, .. } = node(&host, id, "settings/sound-agent") else {
+    let Node::Component(Component::Select(list)) = node(&host, id, "settings/sound-agent") else {
         panic!("the agent sound is a list")
     };
-    let offered: Vec<String> = choices
+    let offered: Vec<String> = list
+        .items
         .iter()
-        .filter(|choice| choice.enabled)
-        .map(|choice| match &choice.label {
+        .filter(|sound| sound.is_usable())
+        .map(|sound| match &sound.label {
             ChoiceLabel::Text(text) => text.clone(),
             ChoiceLabel::Message(message) => panic!("a sound is named by its id, not {message}"),
         })
@@ -418,7 +409,10 @@ fn every_built_in_sound_is_offered_and_choosing_one_saves_it() {
     }
 
     let index = offered.iter().position(|offer| offer == "yup-02").unwrap();
-    press(&mut rt, &format!("settings/sound-agent-option#{index}"));
+    press(&mut rt, "settings/sound-agent");
+    let option = format!("settings/sound-agent#{index}");
+    scroll_to(&mut rt, &option);
+    press(&mut rt, &option);
     host.flush_settings();
     assert_eq!(host.settings_snapshot().ui.unwrap().value.sounds.agent, "yup-02");
 }
@@ -433,54 +427,56 @@ fn text_typed_into_settings_fields_with_keys_and_the_input_method_stays_the_wind
     let (id1, id2) = (w1.window(), w2.window());
     let mut rt1 = runtime(w1, false);
     let mut rt2 = runtime(w2, false);
-    press(&mut rt1, "settings/tab-appearance");
-    press(&mut rt2, "settings/tab-appearance");
-    let committed = host.settings_snapshot().ui.unwrap().value.appearance.sans;
+    const ADDRESS: &str = "settings/endpoint-web";
+    press(&mut rt1, "settings/tab-diagnostics");
+    press(&mut rt2, "settings/tab-diagnostics");
+    let stored = || host.settings_snapshot().endpoints.unwrap().web;
+    let committed = field(&host, id1, ADDRESS).0;
 
-    // Window 1 clears the sans font field with Backspace and types a new name, part of it through
-    // the input method.
-    press(&mut rt1, "settings/font-sans");
-    assert_eq!(focused(&rt1).as_deref(), Some("settings/font-sans"), "a press focuses the field");
+    // Window 1 clears the field with Backspace and types an address, part of it through the input method.
+    press(&mut rt1, ADDRESS);
+    assert_eq!(focused(&rt1).as_deref(), Some(ADDRESS), "a press focuses the field");
     for _ in committed.chars() {
         key(&mut rt1, Key::Backspace, Mods::NONE);
     }
-    type_text(&mut rt1, "Noto ");
+    type_text(&mut rt1, "https://a.test/");
     ime(&mut rt1, Ime::Preedit(String::from("song ti"), Some((7, 7)), Vec::new()));
-    assert_eq!(field(&host, id1, "settings/font-sans"), (String::from("Noto "), Some(String::from("song ti"))));
-    assert_eq!(focused(&rt1).as_deref(), Some("settings/font-sans"), "the composition keeps the focus");
+    assert_eq!(field(&host, id1, ADDRESS), (String::from("https://a.test/"), Some(String::from("song ti"))));
+    assert_eq!(focused(&rt1).as_deref(), Some(ADDRESS), "the composition keeps the focus");
     ime(&mut rt1, Ime::Commit(String::from("宋体")));
-    assert_eq!(field(&host, id1, "settings/font-sans"), (String::from("Noto 宋体"), None));
+    assert_eq!(field(&host, id1, ADDRESS), (String::from("https://a.test/宋体"), None));
     // Typing is the window's own: nothing is written and window 2 shows the committed value.
-    assert_eq!(host.settings_snapshot().ui.unwrap().value.appearance.sans, committed);
+    assert_eq!(stored(), None);
     refresh(&mut rt2);
-    assert_eq!(field(&host, id2, "settings/font-sans"), (committed.clone(), None));
-    assert!(matches!(node(&host, id1, "settings/fonts-apply"), Node::Button { enabled: true, .. }));
-    assert!(matches!(node(&host, id2, "settings/fonts-apply"), Node::Button { enabled: false, .. }));
+    assert_eq!(field(&host, id2, ADDRESS), (committed.clone(), None));
+    assert!(!element(&rt1, "settings/endpoints-apply").unwrap().disabled);
+    assert!(element(&rt2, "settings/endpoints-apply").unwrap().disabled);
 
     // Return applies the field; every window then shows the committed value.
     key(&mut rt1, Key::Enter, Mods::NONE);
-    assert_eq!(host.settings_snapshot().ui.unwrap().value.appearance.sans, "Noto 宋体");
+    assert_eq!(stored().as_deref(), Some("https://a.test/宋体"));
     refresh(&mut rt2);
-    assert_eq!(field(&host, id1, "settings/font-sans"), (String::from("Noto 宋体"), None));
-    assert_eq!(field(&host, id2, "settings/font-sans"), (String::from("Noto 宋体"), None));
-    assert!(matches!(node(&host, id1, "settings/fonts-apply"), Node::Button { enabled: false, .. }));
+    assert_eq!(field(&host, id1, ADDRESS), (String::from("https://a.test/宋体"), None));
+    assert_eq!(field(&host, id2, ADDRESS), (String::from("https://a.test/宋体"), None));
+    assert!(element(&rt1, "settings/endpoints-apply").unwrap().disabled);
 
-    // The editor field takes its text the same way and the Apply button submits it. A value the
+    // Another field takes its text the same way and the Apply button submits it. A value the
     // settings domain refuses is shown as refused and stays typed, so it can be corrected.
-    press(&mut rt2, "settings/tab-general");
-    press(&mut rt2, "settings/open-files-with");
+    const PLATFORM: &str = "settings/endpoint-platform";
+    let platform = || host.settings_snapshot().endpoints.unwrap().platform;
+    press(&mut rt2, PLATFORM);
     type_text(&mut rt2, "zed");
-    press(&mut rt2, "settings/open-files-with-apply");
-    assert!(matches!(node(&host, id2, "settings/error"), Node::Alert { .. }));
-    assert_eq!(field(&host, id2, "settings/open-files-with"), (String::from("zed"), None));
-    assert_eq!(host.settings_snapshot().ui.unwrap().value.general.open_files_with, "");
-    press(&mut rt2, "settings/open-files-with");
+    press(&mut rt2, "settings/endpoints-apply");
+    assert!(matches!(node(&host, id2, "settings/error"), Node::Component(Component::InlineNotice(_))));
+    assert_eq!(field(&host, id2, PLATFORM), (String::from("zed"), None));
+    assert_eq!(platform(), None);
+    press(&mut rt2, PLATFORM);
     for _ in "zed".chars() {
         key(&mut rt2, Key::Backspace, Mods::NONE);
     }
-    type_text(&mut rt2, "dev.zed.Zed");
-    press(&mut rt2, "settings/open-files-with-apply");
-    assert_eq!(host.settings_snapshot().ui.unwrap().value.general.open_files_with, "dev.zed.Zed");
+    type_text(&mut rt2, "https://b.test");
+    press(&mut rt2, "settings/endpoints-apply");
+    assert_eq!(platform().as_deref(), Some("https://b.test"));
     assert!(host.page(id2).unwrap().find("settings/error").is_none());
 
     // In the memory editor Return starts a new line, and Save writes the text.
@@ -524,6 +520,13 @@ fn each_memory_candidate_is_confirmed_or_dismissed_with_its_own_button() {
     let stored = fs::read_to_string(&file).unwrap();
     assert!(stored.contains("- [x] use two-space indents"), "{stored}");
     assert!(stored.contains("- [ ] run the gate before pushing"), "{stored}");
+
+    // Window 2 still shows both. A press on the first is about that one, and the other keeps waiting.
+    let (x, y) = rt2.find(&codepuppy_ui::action_list_key("settings/memory-candidates", 0, "dismiss")).unwrap();
+    rt2.pointer_down(x, y);
+    rt2.pointer_up(x, y);
+    refresh(&mut rt2);
+    assert_eq!(fs::read_to_string(&file).unwrap(), stored, "the row it was pressed in has another one by now");
 
     // Window 2 sees it and dismisses the other: it is deleted from the file.
     refresh(&mut rt2);
@@ -617,8 +620,11 @@ fn a_data_clear_empties_the_data_root_and_nothing_outside_it() {
     write(&outside.path.join("keep.txt"), b"not the desktop's");
     let composition = sealed_composition(&root);
     write(&memory_file(&composition), b"- answer in English\n");
+    let bytes = composition.wiper.bytes();
+    assert!(bytes > 0);
     #[cfg(unix)]
     std::os::unix::fs::symlink(&outside.path, root.path.join("linked-elsewhere")).unwrap();
+    assert_eq!(composition.wiper.bytes(), bytes, "what a link leads to does not go and does not count");
     let gateway = Arc::new(ScriptedGateway::default());
     let clock = clock();
     let host = start(&composition, &gateway, Extras { clock: Arc::clone(&clock), ..Extras::none() });

@@ -4,6 +4,9 @@
 //! What is kept: counters, the closed names of the runtime contract, request ids and labels reduced
 //! by [`DiagnosticLabel`]. What never enters: message text, credentials, absolute paths, endpoints
 //! and attachment content. An event that did not happen stays `None`; it is never reported as zero.
+//!
+//! What is worth reading after the run is written into the log of this application besides
+//! ([`RuntimeDiagnostics::write_to`]).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,6 +20,7 @@ use codepuppy_contracts::runtime::{
 };
 use codepuppy_contracts::telemetry::StartupMilestone;
 use codepuppy_engine::sidecar_wire::PermissionStep;
+use codepuppy_platform::system::log_files::LogPort;
 use codepuppy_ui::{DiagnosticLabel, StartupTimeline};
 
 use super::resource_registry::{AcquireError, ResourceKind};
@@ -154,7 +158,6 @@ struct Entries {
     transitions: BTreeSet<TransitionName>,
     stops: BTreeMap<StopReason, u64>,
     milestones: BTreeMap<StartupMilestone, MonotonicInstant>,
-    permission_contexts: VecDeque<u64>,
     lanes: BTreeMap<&'static str, Arc<LaneGauge>>,
     engine_permissions: VecDeque<EnginePermission>,
 }
@@ -167,11 +170,17 @@ struct EnginePermission {
     contested: bool,
 }
 
-/// The runtime's diagnostics. Shared by the registry, the capability cache and the host.
+/// The part of the log this application writes itself.
+pub const APPLICATION_LOG: &str = "main";
+/// The part with what an engine prints.
+pub const ENGINE_LOG: &str = "server";
+
+/// The runtime's diagnostics. Shared by the registry and the host.
 #[derive(Default)]
 pub struct RuntimeDiagnostics {
     entries: Mutex<Entries>,
     frame: FrameThreadWatch,
+    log: OnceLock<Arc<dyn LogPort>>,
 }
 
 fn keep<T>(entries: &mut VecDeque<T>, entry: T) {
@@ -186,10 +195,55 @@ impl RuntimeDiagnostics {
         self.entries.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// What happens from now on is written into `log`, too, which begins with the first window. There is one for
+    /// the whole run.
+    pub fn write_to(&self, log: Arc<dyn LogPort>) {
+        self.log.set(log).ok();
+    }
+
+    /// The log of this run, if there is one.
+    pub fn log(&self) -> Option<&Arc<dyn LogPort>> {
+        self.log.get()
+    }
+
+    /// Writes what `text` gives into the log of this application. It names what happened and never what the user
+    /// wrote.
+    pub fn note(&self, text: impl FnOnce() -> String) {
+        if let Some(log) = self.log.get() {
+            log.write(APPLICATION_LOG, &text());
+        }
+    }
+
+    /// An engine printed `line`.
+    pub fn engine_printed(&self, generation: EngineGeneration, line: &str) {
+        if let Some(log) = self.log.get() {
+            log.write(ENGINE_LOG, &format!("g{} {line}", generation.get()));
+        }
+    }
+
+    /// Does `work`, which empties the folder of the log, while nothing is written there.
+    pub fn while_nothing_is_written<T>(&self, work: impl FnOnce() -> T) -> T {
+        let log = self.log.get();
+        log.inspect(|log| log.hold());
+        let done = work();
+        log.inspect(|log| log.go_on());
+        done
+    }
+
     /// The process reached `phase`. Phases only advance.
     pub fn enter_phase(&self, phase: StartupPhase) {
-        let mut entries = self.lock();
-        entries.phase = entries.phase.max(Some(phase));
+        let is_later = {
+            let mut entries = self.lock();
+            let is_later = Some(phase) > entries.phase;
+            entries.phase = entries.phase.max(Some(phase));
+            is_later
+        };
+        if is_later {
+            self.note(|| format!("start: {phase:?}"));
+            if phase > StartupPhase::L0 {
+                self.log.get().inspect(|log| log.begin());
+            }
+        }
     }
 
     /// The latest phase reached; [`StartupPhase::L0`] until something says otherwise.
@@ -205,17 +259,6 @@ impl RuntimeDiagnostics {
     /// The milestones reached away from the frame, each with its first instant.
     pub fn milestones(&self) -> BTreeMap<StartupMilestone, MonotonicInstant> {
         self.lock().milestones.clone()
-    }
-
-    /// A send looked its permission context up at one instant and had it at the other.
-    pub fn record_permission_context(&self, lookup: MonotonicInstant, ready: MonotonicInstant) {
-        keep(&mut self.lock().permission_contexts, ready.saturating_elapsed_since(lookup));
-    }
-
-    /// How long the host's own lookup took for each send, in nanoseconds, oldest first (`permissionContext`
-    /// in `runtime-benchmarks.json`). What the engine took is in [`Self::engine_permissions`].
-    pub fn permission_contexts(&self) -> Vec<u64> {
-        self.lock().permission_contexts.iter().copied().collect()
     }
 
     /// Counts the background lane called `name` from now on.
@@ -264,6 +307,11 @@ impl RuntimeDiagnostics {
     }
 
     fn push_activation(&self, kind: Option<ResourceKind>, record: ActivationRecord) {
+        self.note(|| {
+            let what = kind.map_or_else(|| String::from("service"), |kind| format!("{kind:?}"));
+            let ActivationRecord { reason, subject, trigger_id, .. } = &record;
+            format!("{what} starts for {subject}: {reason:?} ({})", trigger_id.as_str())
+        });
         let mut entries = self.lock();
         let phase = entries.phase.unwrap_or(StartupPhase::L0);
         let entry = ActivationEntry { phase, kind, record };
@@ -292,6 +340,9 @@ impl RuntimeDiagnostics {
     }
 
     pub fn record_span(&self, span: CorrelationSpan) {
+        if let Some(error) = &span.error_code {
+            self.note(|| format!("{:?} refused: {} ({})", span.kind, error.as_str(), span.request_id.as_str()));
+        }
         keep(&mut self.lock().spans, span);
     }
 
@@ -321,6 +372,7 @@ impl RuntimeDiagnostics {
     }
 
     pub(super) fn record_stop(&self, reason: StopReason) {
+        self.note(|| format!("a resource stops: {reason:?}"));
         let mut entries = self.lock();
         let count = entries.stops.entry(reason).or_insert(0);
         *count = count.saturating_add(1);
@@ -579,9 +631,6 @@ mod tests {
             outcome: PermissionOutcome::Ok,
         };
         let [first, second] = [1, 2].map(EngineGeneration::new);
-        diagnostics.record_permission_context(MonotonicInstant::from_nanos(1), MonotonicInstant::from_nanos(9));
-        assert_eq!(diagnostics.engine_permissions(), [], "the host's own lookup is no word of the engine");
-
         for _ in 0..2 {
             diagnostics.record_engine_permission(first, step(1, "msg_one", 700));
         }
@@ -589,7 +638,6 @@ mod tests {
         let sound = [(first, step(1, "msg_one", 700)), (second, step(1, "msg_one", 900))];
         assert_eq!(diagnostics.engine_permissions(), sound, "another engine counts from the start again");
         assert_eq!(diagnostics.contested_engine_permissions(), 0);
-        assert_eq!(diagnostics.permission_contexts(), [8], "and the engine's word is no lookup of the host");
 
         let contradictions = [step(1, "msg_one", 701), step(1, "msg_two", 700), step(3, "msg_one", 700)];
         for contradiction in contradictions {

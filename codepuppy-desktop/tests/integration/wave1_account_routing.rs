@@ -37,6 +37,7 @@ use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Barrier, Condvar, Mutex, OnceLock};
+use std::time::Duration;
 
 use codepuppy_account::{
     AuthState, ByokKeyStatus, CredentialSealer, DomainError, Edition, EndpointInputs, EndpointSource, EnvironmentTier,
@@ -81,10 +82,13 @@ use codepuppy_models::{Command as ModelsCommand, ModelsService, byok_adapter};
 use codepuppy_platform::proxy::parse_authority;
 use codepuppy_platform::web_surface::PartitionSpec;
 use codepuppy_platform::{
-    CatalogFetchError, EgressProxyHost, ManagedWebSurfaceCarrier, ProxyFence, SurfaceSpec, WebOrigin, WebSurfaceError,
+    CatalogFetchError, EgressProxyHost, ManagedWebSurfaceCarrier, ProbeFailure, ProbeTarget, ProxyFence, SurfaceSpec,
+    WebOrigin, WebSurfaceError,
 };
-use codepuppy_ui::host::Runtime;
-use codepuppy_ui::{ChoiceLabel, Message, Node, format_money};
+use codepuppy_ui::frame::ACCOUNT_KEY;
+use codepuppy_ui::host::{Env, Runtime};
+use codepuppy_ui::{I18nCatalog, Message, format_money};
+use codepuppy_workspace::ClearPhase;
 use entrypoints::{Platform, Reply, World, access_token};
 use feature_automation::FeatureAction as AutomationAction;
 use feature_settings::{EndpointKind, FeatureAction as SettingsAction};
@@ -134,7 +138,7 @@ fn a_browser_sign_in_completes_from_the_callback_link_and_routes_follow_the_four
     let snapshot = host.account_snapshot().unwrap();
     assert_eq!(snapshot.auth_state, AuthState::SignedIn);
     assert_eq!(snapshot.account, Some(AccountId::new(String::from("acct_a")).unwrap()));
-    assert_eq!(text_of(&rt, "account/display-name").as_deref(), Some("User a"));
+    assert_eq!(text_of(&rt, "account/picture"), None, "nothing says yet what the account has");
     let signed_in_epoch = snapshot.epoch;
     assert_eq!(host.models_snapshot().account_epoch, signed_in_epoch);
     assert_eq!(host.epoch_log().last().map(|change| change.epoch), Some(signed_in_epoch));
@@ -166,7 +170,7 @@ fn a_browser_sign_in_completes_from_the_callback_link_and_routes_follow_the_four
     assert_eq!(host.resolve_endpoints().unwrap().source, EndpointSource::Discovery);
 
     // Sign-out ends the account but keeps the discovery, like the desktop baseline.
-    press(&mut rt, "account/sign-out");
+    sign_out_by_menu(&mut rt);
     let host = host_of(&rt);
     assert_eq!(host.account_snapshot().unwrap().auth_state, AuthState::SignedOut);
     assert!(host.account_snapshot().unwrap().epoch > signed_in_epoch);
@@ -276,7 +280,7 @@ fn five_concurrent_401s_renew_once_and_an_account_switch_mid_renewal_discards_it
     // Five 401s again; while that renewal is in flight the user switches account.
     let (stale_ticket, _) = single_flight(&concurrent_401s(next));
     gateway.will_grant(grant("b", Edition::Intl, None));
-    browser_sign_in(&mut rt, &gateway, "account/switch", "code-b");
+    browser_sign_in(&mut rt, &gateway, OTHER_ACCOUNT, "code-b");
     let host = host_of(&rt);
     let epoch_b = service.snapshot().epoch;
     assert!(epoch_b > epoch_a);
@@ -327,23 +331,21 @@ fn a_press_in_a_window_still_showing_an_earlier_account_changes_nothing() {
     refresh(&mut stale);
     let shown = host_of(&stale).presented(stale_id).unwrap().account_epoch;
     assert_eq!(shown, host_of(&current).account_snapshot().unwrap().epoch, "both windows show account a");
+    press(&mut stale, ACCOUNT_KEY);
 
     // The other window switches to account b; this one is not redrawn and still shows account a.
     gateway.will_grant(grant("b", Edition::Cn, None));
-    browser_sign_in(&mut current, &gateway, "account/switch", "code-b");
+    browser_sign_in(&mut current, &gateway, OTHER_ACCOUNT, "code-b");
     let host = host_of(&current);
     let switched = host.account_snapshot().unwrap();
     assert!(switched.epoch > shown);
     assert_eq!(host.presented(stale_id).unwrap().account_epoch, shown);
 
-    // Its presses belong to account a: a sign-out from its page or its keybind, or a switch, all
-    // carry the epoch it showed and change nothing.
+    // Its presses belong to account a: a sign-out from its menu or its keybind carries the epoch it
+    // showed and changes nothing.
     let opened = gateway.authorized.lock().unwrap().len();
-    let sign_out = codepuppy_ui::UiIntent::Command(codepuppy_ui::Command::AccountSignOut.id_str());
-    host.account_intent(stale_id, sign_out).unwrap();
     host.run_command(stale_id, codepuppy_ui::Command::AccountSignOut).unwrap();
-    host.account_intent(stale_id, codepuppy_ui::UiIntent::Command(feature_account::SWITCH_ACCOUNT_COMMAND)).unwrap();
-    // A click on its drawn sign-out button is drawn under account a's epoch: Rune re-runs the view
+    // A click on the sign-out in its open menu is drawn under account a's epoch: Rune re-runs the view
     // before delivering it, and the press no longer reaches any control.
     press_only(&mut stale, "account/sign-out");
     let host = host_of(&current);
@@ -354,7 +356,7 @@ fn a_press_in_a_window_still_showing_an_earlier_account_changes_nothing() {
     );
     assert_eq!(token(host), "b-model.invoke");
     assert!(composition.layout.path(LayoutKey::Auth).exists());
-    assert_eq!(gateway.authorized.lock().unwrap().len(), opened, "no authorize page for a stale switch");
+    assert_eq!(gateway.authorized.lock().unwrap().len(), opened, "no authorize page either");
 
     // Once redrawn, the window shows account b and its sign-out works.
     refresh(&mut stale);
@@ -394,6 +396,11 @@ fn status_with(available_fen: i64) -> Sent {
     sample(ACCOUNT_STATUS, |status| status["account"]["wallet"]["available_fen"] = available_fen.into())
 }
 
+/// What the account service says of an account with this balance.
+fn overview_with(balance_fen: i64) -> Sent {
+    sample(entrypoints::ACCOUNT_SUMMARY, |summary| summary["balanceFen"] = balance_fen.into())
+}
+
 fn job(id: &str) -> CloudJobId {
     CloudJobId::new(id).unwrap()
 }
@@ -409,6 +416,8 @@ fn no_answer() -> Sent {
 #[derive(Default)]
 struct CloudState {
     answers: Vec<(CloudRoute, Sent)>,
+    /// What a route answers whenever nothing else is scripted for it.
+    standing: Vec<(CloudRoute, Sent)>,
     findings: VecDeque<ReconcileFinding>,
     sent: Vec<DirectCloudHttpRequest>,
     lookups: Vec<(AccountEpoch, RequestId)>,
@@ -428,6 +437,11 @@ struct Cloud {
 impl Cloud {
     fn answer(&self, route: CloudRoute, answer: Sent) {
         self.state.lock().unwrap().answers.push((route, answer));
+    }
+
+    /// From now on `route` gives this answer whenever nothing is scripted for it.
+    fn always(&self, route: CloudRoute, answer: Sent) {
+        self.state.lock().unwrap().standing.push((route, answer));
     }
 
     fn find(&self, finding: ReconcileFinding) {
@@ -479,7 +493,11 @@ impl CloudTransportPort for Cloud {
         }
         let mut state = self.state.lock().unwrap();
         let next = state.answers.iter().position(|(route, _)| *route == request.route());
-        next.map_or_else(no_answer, |index| state.answers.remove(index).1)
+        if let Some(index) = next {
+            return state.answers.remove(index).1;
+        }
+        let standing = state.standing.iter().rfind(|(route, _)| *route == request.route());
+        standing.map_or_else(no_answer, |(_, answer)| answer.clone())
     }
 
     fn reconcile_by_request_id(&self, epoch: AccountEpoch, request: &RequestId) -> ReconcileFinding {
@@ -488,6 +506,9 @@ impl CloudTransportPort for Cloud {
         state.findings.pop_front().unwrap_or(ReconcileFinding::Unreachable { cause: AmbiguousCause::Transport })
     }
 }
+
+/// What the page of the wallet is called.
+const WALLET_TITLE: &str = "Wallet · Code Puppy";
 
 /// The browser sign-in, the issuer that renews it and the website that opens a wallet session.
 #[derive(Default)]
@@ -515,6 +536,10 @@ impl WalletPagePort for Website {
         *pages = Some(pages.ok_or(GatewayError::Unreachable)? + 1);
         Ok(())
     }
+
+    fn take_title_in(&self, _: WindowId) -> Option<String> {
+        self.pages.lock().unwrap().filter(|opened| *opened > 0).map(|_| WALLET_TITLE.to_owned())
+    }
 }
 
 impl CatalogFeedPort for Website {
@@ -526,6 +551,14 @@ impl CatalogFeedPort for Website {
             gate.pass();
         }
         answer
+    }
+
+    fn fetch_providers(&self) -> Result<Vec<u8>, CatalogFetchError> {
+        Err(CatalogFetchError::Unavailable)
+    }
+
+    fn ask_service(&self, _: ProbeTarget) -> Result<Duration, ProbeFailure> {
+        Err(ProbeFailure::Unreachable)
     }
 }
 
@@ -580,28 +613,11 @@ fn signed_in_at(host: &DesktopHost, website: &Arc<Website>) -> Runtime<WindowShe
     let mut rt = runtime(host.open_window(Surface::Account), false);
     website.browser.will_grant(grant("a", Edition::Cn, None));
     website.cloud.answer(CloudRoute::AccountStatus, status_with(100_000));
+    website.cloud.always(CloudRoute::AccountOverview, overview_with(100_000));
+    website.cloud.always(CloudRoute::LedgerPage, sample(entrypoints::LEDGER_PAGE, |_| ()));
     website.cloud.answer(CloudRoute::ArchiveKeywords, sample(KEYWORDS, |_| ()));
     browser_sign_in(&mut rt, &website.browser, "account/sign-in", "code-a");
     rt
-}
-
-fn node(rt: &Runtime<WindowShell>, key: &str) -> Option<Node> {
-    host_of(rt).page(rt.state.window()).unwrap().find(key).cloned()
-}
-
-fn badge(rt: &Runtime<WindowShell>, key: &str) -> Option<&'static str> {
-    match node(rt, key)? {
-        Node::Badge { label: ChoiceLabel::Message(message), .. } => Some(message),
-        _ => None,
-    }
-}
-
-/// The balance the page shows; empty while it is unknown.
-fn balance(rt: &Runtime<WindowShell>) -> String {
-    match node(rt, "account/balance") {
-        Some(Node::TextInput { value, .. }) => value,
-        other => panic!("{other:?}"),
-    }
 }
 
 fn yuan(fen: i64) -> String {
@@ -636,43 +652,45 @@ fn submit(host: &DesktopHost, call: CloudToolCall) -> Receiver<Result<DispatchOu
 }
 
 #[test]
-fn the_account_page_shows_live_status_and_tasks_and_reads_them_again_on_a_press() {
+fn a_sign_in_reads_the_account_and_opening_its_page_reads_it_again() {
     let root = TempRoot::new("w1-status", BuildChannel::Dev);
     let composition = sealed_composition(&root);
     let website = Arc::new(Website::default());
     let mut rt = signed_in(&composition, &website, false);
     let cloud = Arc::clone(&website.cloud);
 
-    // Nobody pressed anything: the sign-in itself read the status, and models can be used.
+    // Nobody pressed anything: the sign-in itself read the account, and models can be used.
     assert_eq!(balance(&rt), yuan(100_000));
-    assert_eq!(badge(&rt, "account/membership"), Some(Message::AccountMembershipActive.key()));
+    assert_eq!(label_of(&rt, "account/picture").as_deref(), Some("138****1234"));
     assert_eq!(host_of(&rt).window_models(entrypoints::id_of(&rt)).send_block, None);
-    assert!(element(&rt, "account/cloud-empty").is_some());
+    let runs = |rt: &Runtime<WindowShell>| host_of(rt).cloud_snapshot().unwrap().pending;
+    assert_eq!(runs(&rt), []);
     let blocked = ModerationVerdict::BlockedByModeration {
         source: ContentBlockSource::LocalKeywords,
         category_code: Some(String::from("prohibited_gambling")),
     };
     assert_eq!(host_of(&rt).moderate_text("一个合成词", None), blocked, "the keywords were read too");
 
-    // A task shows as soon as the cloud took it, and a press follows it to its end.
+    // A task is kept as soon as the cloud took it, and whoever looks at the account has it followed to its end.
     cloud.answer(CloudRoute::JobDispatch, accepted("job_fixture1"));
     let answered = submit(host_of(&rt), dispatch_call());
     refresh(&mut rt);
     assert!(matches!(answered.recv().unwrap(), Ok(DispatchOutcome::Accepted { .. })));
-    assert_eq!(text_of(&rt, "account/cloud-run-0-reference").as_deref(), Some("job_fixture1"));
-    assert_eq!(badge(&rt, "account/cloud-run-0-status"), Some(Message::AutomationRunPending.key()));
+    let kept: Vec<_> = runs(&rt).iter().map(|run| run.state.job().cloned()).collect();
+    assert_eq!(kept, [Some(job("job_fixture1"))]);
     cloud.answer(CloudRoute::AccountStatus, status_with(0));
+    cloud.answer(CloudRoute::AccountOverview, overview_with(0));
     cloud.answer(CloudRoute::JobStatus, sample(JOB_STATUS, |_| ()));
-    press(&mut rt, "account/refresh");
+    look_at_account_again(&mut rt);
     assert_eq!(balance(&rt), yuan(0));
-    assert_eq!(badge(&rt, "account/cloud-run-0-status"), Some(Message::AutomationRunSucceeded.key()));
+    assert_eq!(runs(&rt), [], "it has ended");
     assert_eq!(notice(&rt), None);
-    assert!(element(&rt, "account/wallet").is_some(), "an empty wallet can still be opened");
+    assert!(element(&rt, "account/top-up").is_some(), "an empty wallet can still be opened");
 
-    // Without an answer the page says so and keeps what it knew.
-    press(&mut rt, "account/refresh");
-    assert_eq!(notice(&rt), Some(HostNotice::Says(Message::AccountBalanceUnknown)));
-    assert_eq!(balance(&rt), yuan(0));
+    // Without an answer the page keeps what it knew.
+    cloud.answer(CloudRoute::AccountOverview, no_answer());
+    look_at_account_again(&mut rt);
+    assert_eq!((notice(&rt), balance(&rt)), (None, yuan(0)));
 }
 
 #[test]
@@ -684,20 +702,21 @@ fn what_account_a_asked_for_never_reaches_account_b() {
     let cloud = Arc::clone(&website.cloud);
     let epoch_a = host_of(&rt).account_snapshot().unwrap().epoch;
 
-    // A dispatch of account a is with the cloud, and another one and a refresh wait behind it, while
+    // A dispatch of account a is with the cloud, and another one and a look at the page wait behind it, while
     // the user switches to account b.
     let gate = cloud.hold(CloudRoute::JobDispatch);
     let late = submit(host_of(&rt), dispatch_call());
     gate.wait_entered(1);
     let queued = submit(host_of(&rt), dispatch_call());
-    press_only(&mut rt, "account/refresh");
+    reopen_account(&mut rt);
     website.browser.will_grant(grant("b", Edition::Cn, None));
-    press_only(&mut rt, "account/switch");
+    start_sign_in(&mut rt, OTHER_ACCOUNT);
     let (_, nonce, _) = website.browser.last_authorized();
     let link = format!("codepuppy://auth/callback?state={nonce}&code=code-b");
     assert_eq!(host_of(&rt).ingest_deep_link(&link).unwrap(), LinkOutcome::SignedIn { stored: true });
     cloud.answer(CloudRoute::JobDispatch, accepted("job_of_a"));
     cloud.answer(CloudRoute::AccountStatus, status_with(700));
+    cloud.answer(CloudRoute::AccountOverview, overview_with(700));
     gate.open();
     refresh(&mut rt);
 
@@ -709,9 +728,8 @@ fn what_account_a_asked_for_never_reaches_account_b() {
     let epoch_b = host_of(&rt).account_snapshot().unwrap().epoch;
     assert!(epoch_b > epoch_a);
     let asked: Vec<_> = cloud.sent(CloudRoute::AccountStatus).iter().map(DirectCloudHttpRequest::epoch).collect();
-    assert_eq!(asked, vec![epoch_a, epoch_b], "the refresh of account a was never sent");
+    assert_eq!(asked, vec![epoch_a, epoch_b], "the look of account a was never sent");
     assert_eq!(balance(&rt), yuan(700), "account b shows its own balance");
-    assert!(element(&rt, "account/cloud-empty").is_some(), "the task of account a is not account b's");
     let runs = host_of(&rt).cloud_snapshot().unwrap().pending;
     assert!(runs.iter().all(codepuppy_cloud::PendingRun::is_frozen) && runs.len() == 1, "{runs:?}");
     assert_eq!(notice(&rt), None, "nobody waits for account a's answers any more");
@@ -769,6 +787,7 @@ fn a_video_job_that_ran_when_the_application_ended_is_followed_after_the_next_st
 
     // The next start restores the account in the background and asks about the job by itself.
     cloud.answer(CloudRoute::AccountStatus, status_with(5_000));
+    cloud.always(CloudRoute::AccountOverview, overview_with(5_000));
     cloud.answer(
         CloudRoute::JobStatus,
         sample(JOB_STATUS, |status| {
@@ -779,8 +798,8 @@ fn a_video_job_that_ran_when_the_application_ended_is_followed_after_the_next_st
     let host = connected(&composition, &website, StartOrder::AfterFirstFrame, false);
     let mut rt = runtime(host.open_window(Surface::Account), false);
     refresh(&mut rt);
-    assert_eq!(balance(&rt), yuan(5_000), "a restored sign-in reads its status too");
-    assert_eq!(badge(&rt, "account/cloud-run-0-status"), Some(Message::AutomationRunSucceeded.key()));
+    assert_eq!(balance(&rt), yuan(5_000), "a restored sign-in is read too");
+    assert_eq!(host_of(&rt).cloud_snapshot().unwrap().pending, [], "the job has ended");
     let VideoAnswer::Transcript(transcript) = ask(host_of(&rt)).unwrap() else { panic!("the answer is known") };
     assert_eq!(transcript.text, "仅用于平台 wire 序列化校验");
     assert_eq!(cloud.sent(CloudRoute::VideoUnderstand).len(), 1, "the footage was paid for once");
@@ -839,9 +858,11 @@ fn an_engine_call_is_answered_for_the_account_and_an_unknown_outcome_is_never_se
     assert_eq!(unknown.request_id.as_deref(), Some(sent[0].request_id().as_str()));
     let looked_up = cloud.lookups();
     cloud.find(ReconcileFinding::Received { job: Some(job("job_found")) });
-    press(&mut rt, "account/refresh");
+    cloud.answer(CloudRoute::AccountStatus, status_with(1));
+    look_at_account_again(&mut rt);
     assert_eq!(cloud.lookups(), looked_up + 1);
-    assert_eq!(text_of(&rt, "account/cloud-run-0-reference").as_deref(), Some("job_found"));
+    let runs = host_of(&rt).cloud_snapshot().unwrap().pending;
+    assert_eq!(runs.iter().map(|run| run.state.job().cloned()).collect::<Vec<_>>(), [Some(job("job_found"))]);
     assert_eq!(cloud.sent(CloudRoute::JobDispatch).len(), 1, "one charge, no second send");
 }
 
@@ -972,24 +993,38 @@ fn a_job_an_engine_starts_belongs_to_the_run_whose_session_asked_for_it() {
 
 #[test]
 fn the_wallet_opens_for_the_account_and_says_when_it_cannot_be_shown() {
-    let unavailable = Some(Message::AccountWalletUnavailable);
+    let (unavailable, unreachable) = (Message::AccountWalletUnavailable, Message::AccountUnreachable);
     let cases = [
-        // Nothing to show a page with: nothing is exchanged for a page that cannot open.
-        ("no page", false, false, Some(0), 0, Some(0), unavailable),
-        ("the website is offline", true, true, Some(0), 1, Some(0), unavailable),
-        ("the browser does not open", true, false, None, 1, None, unavailable),
-        ("opened", true, false, Some(0), 1, Some(1), None),
+        ("the website is offline", true, Some(0), Some(0), Some(unreachable)),
+        ("there is nothing to draw it", false, None, None, Some(unavailable)),
+        ("opened", false, Some(0), Some(1), None),
     ];
-    for (case, wallet, offline, browser, exchanged, opened, said) in cases {
+    let start = |website: Website, wallet: bool| {
         let root = TempRoot::new("w1-wallet", BuildChannel::Dev);
         let composition = sealed_composition(&root);
-        let website = Arc::new(Website { offline, pages: Mutex::new(browser), ..Website::default() });
+        let website = Arc::new(website);
         let mut rt = signed_in(&composition, &website, wallet);
-        press(&mut rt, "account/wallet");
-        assert_eq!(notice(&rt), said.map(HostNotice::Says), "{case}");
-        assert_eq!(*website.wallets.lock().unwrap(), vec![String::from("a-refresh"); exchanged], "{case}");
+        press(&mut rt, "account/top-up");
+        (root, website, rt)
+    };
+    for (case, offline, pages, opened, said) in cases {
+        let (_root, website, rt) = start(Website { offline, pages: Mutex::new(pages), ..Website::default() }, true);
+        assert_eq!(*website.wallets.lock().unwrap(), ["a-refresh"], "{case}");
         assert_eq!(*website.pages.lock().unwrap(), opened, "{case}");
+        assert_eq!(notice(&rt), None, "{case}: it is said in the window of the wallet");
+        let mut wallet = host_of(&rt).open_wallet().unwrap().headless(Env::new(false, 2.0));
+        wallet.frame(0.0);
+        let words = said.map(|said| I18nCatalog::new(codepuppy_ui::Locale::EnUs).text(said).to_owned());
+        let drawn = wallet.elements().into_iter().find_map(|info| info.text);
+        assert_eq!(drawn, words, "{case}");
+        // What its page is called is the name of the window.
+        let title = wallet.host.window_title.current();
+        assert_eq!(title == Some(WALLET_TITLE), said.is_none(), "{case}: {title:?}");
     }
+    // Where no page can be shown at all none is asked for, and no window opens for it.
+    let (_root, website, rt) = start(Website { pages: Mutex::new(Some(0)), ..Website::default() }, false);
+    assert_eq!(notice(&rt), Some(HostNotice::Says(unavailable)));
+    assert_eq!((website.wallets.lock().unwrap().len(), host_of(&rt).open_wallet().is_none()), (0, true));
 }
 
 /// The platform's catalog sample cut to `models`, as `GET /v1/models` answers it.
@@ -1030,7 +1065,7 @@ fn a_sign_in_brings_the_platform_catalog_of_that_account_and_a_refused_read_is_r
         .extend([Err(CatalogFetchError::Unauthorized), Ok(platform_catalog(&[flash, pro]))]);
     website.cloud.state.lock().unwrap().refused = 2;
     website.cloud.answer(CloudRoute::AccountStatus, status_with(1));
-    press(&mut rt, "account/refresh");
+    look_at_account_again(&mut rt);
     assert_eq!(offered(host_of(&rt)), [flash, pro]);
     assert_eq!(*website.renewed.lock().unwrap(), vec![String::from("a-refresh")]);
     assert_eq!(kept(), platform_catalog(&[flash, pro]));
@@ -1039,7 +1074,7 @@ fn a_sign_in_brings_the_platform_catalog_of_that_account_and_a_refused_read_is_r
     for answer in [Err(CatalogFetchError::Unavailable), Ok(b"{}".to_vec())] {
         website.catalogs.lock().unwrap().push_back(answer);
         website.cloud.answer(CloudRoute::AccountStatus, status_with(1));
-        press(&mut rt, "account/refresh");
+        look_at_account_again(&mut rt);
         assert_eq!(offered(host_of(&rt)), [flash, pro]);
         assert_eq!(notice(&rt), None);
         assert_eq!(kept(), platform_catalog(&[flash, pro]), "only a catalog this build reads replaces the kept one");
@@ -1050,7 +1085,7 @@ fn a_sign_in_brings_the_platform_catalog_of_that_account_and_a_refused_read_is_r
     *website.held_catalog.lock().unwrap() = Some(Arc::clone(&gate));
     website.catalogs.lock().unwrap().push_back(Ok(platform_catalog(&[flash])));
     website.cloud.answer(CloudRoute::AccountStatus, status_with(1));
-    press_only(&mut rt, "account/refresh");
+    reopen_account(&mut rt);
     let deadline = std::time::Instant::now() + StepGate::PATIENCE;
     while gate.entered() == 0 {
         assert!(std::time::Instant::now() < deadline, "the catalog was not asked for");
@@ -1059,7 +1094,7 @@ fn a_sign_in_brings_the_platform_catalog_of_that_account_and_a_refused_read_is_r
     }
     let epoch_a = host_of(&rt).account_snapshot().unwrap().epoch;
     website.browser.will_grant(grant("b", Edition::Cn, None));
-    press_only(&mut rt, "account/switch");
+    start_sign_in(&mut rt, OTHER_ACCOUNT);
     let (_, nonce, _) = website.browser.last_authorized();
     let link = format!("codepuppy://auth/callback?state={nonce}&code=code-b");
     assert_eq!(host_of(&rt).ingest_deep_link(&link).unwrap(), LinkOutcome::SignedIn { stored: true });
@@ -1069,6 +1104,46 @@ fn a_sign_in_brings_the_platform_catalog_of_that_account_and_a_refused_read_is_r
     assert_eq!(offered(host_of(&rt)), [flash, pro]);
     assert_eq!(kept(), platform_catalog(&[flash, pro]), "nor is it kept");
     assert_eq!(website.catalogs_for.lock().unwrap().last(), Some(&epoch_a), "a dead network is not asked again");
+}
+
+/// Once the data root was emptied nothing says any more who was signed in: neither where the services of that
+/// account were found nor which models it was offered. A credentials clear leaves both, as a sign-out does.
+#[test]
+fn a_data_clear_forgets_where_the_account_was_served_and_what_it_was_offered() {
+    for (action, is_data) in [(SettingsAction::ClearCredentials, false), (SettingsAction::ClearData, true)] {
+        let root = TempRoot::new("w1-traces", BuildChannel::Dev);
+        let composition = sealed_composition(&root);
+        let website = Arc::new(Website::default());
+        website.catalogs.lock().unwrap().push_back(Ok(platform_catalog(&["deepseek-v4-flash"])));
+        let host = connected(&composition, &website, StartOrder::BeforeFirstFrame, false);
+        let known = |host: &DesktopHost| {
+            let models = host.models_snapshot().choices.into_iter();
+            let platform = models.filter(|choice| choice.key.source == ModelSource::Platform);
+            let names: Vec<_> = platform.map(|choice| choice.key.model_id.as_str().to_owned()).collect();
+            (host.resolve_endpoints().unwrap(), names)
+        };
+        let first = known(&host);
+        let mut rt = runtime(host.open_window(Surface::Account), false);
+        website.browser.will_grant(grant("a", Edition::Cn, Some(found())));
+        website.cloud.answer(CloudRoute::AccountStatus, status_with(100_000));
+        website.cloud.answer(CloudRoute::ArchiveKeywords, sample(KEYWORDS, |_| ()));
+        browser_sign_in(&mut rt, &website.browser, "account/sign-in", "code-a");
+        let of_account = known(host_of(&rt));
+        assert_eq!(of_account.0.source, EndpointSource::Discovery);
+        assert!(first.0 != of_account.0 && first.1 != of_account.1, "{first:?} {of_account:?}");
+
+        host.settings_action(rt.state.window(), action).unwrap();
+        let deadline = std::time::Instant::now() + StepGate::PATIENCE;
+        while !matches!(host.clear_phase(), ClearPhase::Completed { .. } | ClearPhase::Aborted { .. }) {
+            assert!(std::time::Instant::now() < deadline, "{:?}", host.clear_phase());
+            host.poll_background();
+            std::thread::yield_now();
+        }
+        host.flush_background();
+        assert!(matches!(host.clear_phase(), ClearPhase::Completed { .. }), "{:?}", host.clear_phase());
+        assert_eq!(host.account_snapshot().unwrap().auth_state, AuthState::SignedOut);
+        assert_eq!(known(&host), if is_data { first } else { of_account });
+    }
 }
 
 #[test]
@@ -1086,7 +1161,7 @@ fn a_sign_in_that_could_not_be_stored_says_so() {
     let link = format!("codepuppy://auth/callback?state={nonce}&code=code-a");
     assert_eq!(host_of(&rt).ingest_deep_link(&link).unwrap(), LinkOutcome::SignedIn { stored: false });
     refresh(&mut rt);
-    assert_eq!(notice(&rt), Some(HostNotice::Says(Message::SettingsErrorWriteFailed)));
+    assert_eq!(notice(&rt), Some(HostNotice::Says(Message::AccountNotKeptKeychain)));
     assert!(!composition.layout.path(LayoutKey::Auth).exists());
 }
 
@@ -1536,7 +1611,9 @@ fn credential_of(line: &str, subject: &str, serial: usize) -> Option<String> {
     let purpose = match line {
         "GET /v1/models" | "POST /v1/tools/web_search" => PlatformPurposeScope::ModelInvoke,
         "POST /v1/cloud/jobs" => PlatformPurposeScope::CloudDispatch,
-        "GET /v1/cloud/account-status" => PlatformPurposeScope::AccountRead,
+        "GET /v1/cloud/account-status" | "GET /v1/account/summary" | "GET /v1/billing/transactions" => {
+            PlatformPurposeScope::AccountRead
+        }
         line if line.starts_with("GET /v1/cloud/jobs/") => PlatformPurposeScope::CloudRead,
         "GET /api/chat-archive/keywords" => return Some(format!("archive.sig:{subject}:{serial}")),
         // The code or the refresh credential is what these are about.
@@ -1595,12 +1672,14 @@ fn l1r_telemetry_credential_a_managed_request_carries_its_purpose_and_account_an
     let dispatched = submit(host_of(&rt), dispatch_call());
     entrypoints::until(&mut rt, "the dispatch", |rt| settled(rt));
     let Ok(DispatchOutcome::Accepted { .. }) = dispatched.recv().unwrap() else { panic!("the cloud takes it") };
-    press(&mut rt, "account/refresh");
+    look_at_account_again(&mut rt);
     entrypoints::until(&mut rt, "the look at the task", |rt| settled(rt));
     let asked = every_request_is_of("acct_a", 1);
     for line in [
         "GET /v1/models",
         "GET /v1/cloud/account-status",
+        "GET /v1/account/summary",
+        "GET /v1/billing/transactions",
         "GET /v1/cloud/jobs/job_acct_a_1",
         "GET /api/chat-archive/keywords",
         "POST /v1/cloud/jobs",
@@ -1617,7 +1696,7 @@ fn l1r_telemetry_credential_a_managed_request_carries_its_purpose_and_account_an
     gate.wait_entered(1);
     assert_eq!(every_request_is_of("acct_a", 1), [String::from("POST /v1/cloud/jobs")].into());
     world.platform.state().signing_in = String::from("acct_b");
-    press_only(&mut rt, "account/switch");
+    start_sign_in(&mut rt, OTHER_ACCOUNT);
     let link = format!("codepuppy://auth/callback?state={}&code=code-b", world.browser.last_state());
     assert_eq!(host_of(&rt).ingest_deep_link(&link).unwrap(), LinkOutcome::SigningIn);
     entrypoints::until(&mut rt, "the switch", |rt| production::account_of(host_of(rt)).as_deref() == Some("acct_b"));
@@ -1626,14 +1705,16 @@ fn l1r_telemetry_credential_a_managed_request_carries_its_purpose_and_account_an
     entrypoints::until(&mut rt, "account b's own facts", |rt| settled(rt));
     assert!(matches!(late.recv().unwrap(), Ok(DispatchOutcome::DiscardedStaleEpoch { .. })));
     refresh(&mut rt);
-    assert!(element(&rt, "account/cloud-empty").is_some(), "the task of account a is not account b's");
+    let epoch_b = host_of(&rt).account_snapshot().unwrap().epoch;
+    let of_b = host_of(&rt).cloud_snapshot().unwrap().pending.into_iter().filter(|run| run.epoch == epoch_b).count();
+    assert_eq!(of_b, 0, "the task of account a is not account b's");
     assert!(host_of(&rt).cloud_dispatch(&search()).is_ok());
     let asked = every_request_is_of("acct_b", 2);
     assert!(asked.contains("GET /v1/cloud/account-status") && asked.contains("POST /v1/tools/web_search"), "{asked:?}");
 
     // The platform ends account b's sign-in: the renewal it refuses is the last thing sent for it.
     *carried.revoked.lock().unwrap() = Some(String::from("acct_b"));
-    press(&mut rt, "account/refresh");
+    look_at_account_again(&mut rt);
     entrypoints::until(&mut rt, "the end of the sign-in", |rt| {
         settled(rt) && host_of(rt).account_snapshot().unwrap().auth_state != AuthState::SignedIn
     });
@@ -1643,10 +1724,10 @@ fn l1r_telemetry_credential_a_managed_request_carries_its_purpose_and_account_an
     without_account(host_of(&rt));
 
     // The same when the user signs out: nothing goes out without an account.
-    let button = if element(&rt, "account/sign-in").is_some() { "account/sign-in" } else { "account/switch" };
+    let button = if element(&rt, "account/sign-in").is_some() { "account/sign-in" } else { OTHER_ACCOUNT };
     entrypoints::sign_in(&world, &mut rt, button, "acct_c");
     every_request_is_of("acct_c", 3);
-    press(&mut rt, "account/sign-out");
+    sign_out_by_menu(&mut rt);
     entrypoints::until(&mut rt, "the sign-out", |rt| settled(rt));
     carried.taken();
     without_account(host_of(&rt));
@@ -1658,13 +1739,15 @@ fn l1r_telemetry_credential_a_managed_request_carries_its_purpose_and_account_an
 fn l1r_telemetry_credential_the_link_gives_a_request_only_the_credential_of_its_own_account_and_purpose() {
     use codepuppy_contracts::entities::CloudAuthMode;
     use codepuppy_platform::CloudCredentialPort;
-    const PURPOSES: [(CloudRoute, Option<&str>); 14] = [
+    const PURPOSES: [(CloudRoute, Option<&str>); 15] = [
         (CloudRoute::WebSearch, Some("model.invoke")),
         (CloudRoute::WebFetch, Some("model.invoke")),
         (CloudRoute::Vision, Some("model.invoke")),
         (CloudRoute::ImageGenerate, Some("model.invoke")),
         (CloudRoute::Decide, Some("model.invoke")),
         (CloudRoute::AccountStatus, Some("account.read")),
+        (CloudRoute::AccountOverview, Some("account.read")),
+        (CloudRoute::LedgerPage, Some("account.read")),
         (CloudRoute::JobDispatch, Some("cloud.dispatch")),
         (CloudRoute::JobCancel, Some("cloud.dispatch")),
         (CloudRoute::VideoUnderstand, Some("cloud.dispatch")),
@@ -1673,7 +1756,6 @@ fn l1r_telemetry_credential_the_link_gives_a_request_only_the_credential_of_its_
         (CloudRoute::ArchiveTurn, None),
         (CloudRoute::ArchiveKeywords, None),
         (CloudRoute::WalletTicket, None),
-        (CloudRoute::LedgerPage, None),
     ];
     let root = TempRoot::new("w1-link", BuildChannel::Dev);
     let composition = sealed_composition(&root);
@@ -1694,11 +1776,11 @@ fn l1r_telemetry_credential_the_link_gives_a_request_only_the_credential_of_its_
     let epoch_a = epoch_of(&rt);
     holds(epoch_a, Some("a"));
     website.browser.will_grant(grant("b", Edition::Cn, None));
-    browser_sign_in(&mut rt, &website.browser, "account/switch", "code-b");
+    browser_sign_in(&mut rt, &website.browser, OTHER_ACCOUNT, "code-b");
     let epoch_b = epoch_of(&rt);
     holds(epoch_a, None);
     holds(epoch_b, Some("b"));
-    press(&mut rt, "account/sign-out");
+    sign_out_by_menu(&mut rt);
     for epoch in [epoch_a, epoch_b, epoch_of(&rt)] {
         holds(epoch, None);
     }

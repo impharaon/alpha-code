@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
-use codepuppy_account::{EnvironmentTier, GatewayError, ProcessEndpointOverrides};
+use codepuppy_account::{EnvironmentKey, EnvironmentTier, GatewayError, ProcessEndpointOverrides};
 use codepuppy_automation::AutomationEnginePort;
 use codepuppy_cloud::CloudTransportPort;
 use codepuppy_contracts::entities::{AccountEpoch, CanonicalDirectory, EngineGeneration, WindowId};
@@ -21,12 +21,13 @@ use codepuppy_contracts::ports::{ClockPort, IdMintPort};
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason, StartupPhase};
 use codepuppy_contracts::storage::StorageFailure;
-use codepuppy_engine::FileRegistrationSource;
+use codepuppy_engine::{FileRegistrationSource, resolve_engine_storage};
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
 use codepuppy_permissions::ApprovalReplyPort;
-use codepuppy_platform::proxy::DirectDialer;
+use codepuppy_platform::proxy::UserProxyDialer;
 use codepuppy_platform::system::SystemFailure;
-use codepuppy_platform::system::files::{Handed, SystemFiles, SystemFilesPort};
+use codepuppy_platform::system::editors::InstalledEditor;
+use codepuppy_platform::system::files::{CopyPlace, Handed, SystemFiles, SystemFilesPort};
 use codepuppy_platform::web_surface::{
     BackendOperation, EpochWipeReport, PageEvents, PreviewSurfaces, SurfaceBounds, ViewContainer, WebsiteSession,
 };
@@ -35,11 +36,11 @@ use codepuppy_platform::{
     EndpointSource, HttpExchangePort, HttpRequest, HttpResponse, HttpUrl, KeyStoreLabel, ManagedWebSurfaceCarrier,
     MasterKey, MasterKeyStore, OsMasterKeyStore, OsSecretSource, PlatformAccountGateway, PlatformCloudTransport,
     PlatformCredentialSealer, PlatformModelCatalog, PlatformWebSurfaceBackend, PlatformWorkspaceFs,
-    PreviewDocumentSource, ProxyFence, PtySupervisor, RunningInstance, SecretSource, SignInClient, SystemBrowserOpener,
-    SystemClock, SystemHttpClient, TransportFailure, WalletOwner, WebOrigin, WebSurfaceCarrier, WebSurfaceError,
-    WebSurfaceHandle, own_executable, packaged_resources,
+    PreviewDocumentSource, ProxyFence, PtySupervisor, RunningInstance, SecretSource, ServiceProbe, SignInClient,
+    SystemBrowserOpener, SystemClock, SystemHttpClient, TransportFailure, WalletOwner, WebOrigin, WebSurfaceCarrier,
+    WebSurfaceError, WebSurfaceHandle, own_executable, packaged_resources,
 };
-use codepuppy_preview::{OfficeFormat, PreviewReadPort, Snapshot};
+use codepuppy_preview::{PageFormat, PreviewReadPort, Snapshot};
 use codepuppy_session::EngineControlPort;
 use codepuppy_storage::{
     CredentialSealer, PolicyJsonStores, SealError, SettingsFileStore, relative_path, resolve_data_layout,
@@ -47,6 +48,7 @@ use codepuppy_storage::{
 use codepuppy_workspace::WorkspaceFsPorts;
 
 use super::account_link::{AccountCatalog, AccountLink, CatalogFeedPort, SignInEndpoints};
+use super::chats::database_of;
 use super::connectors::{EngineConnectorLauncher, EngineConnectors};
 use super::egress::{EgressListener, EngineDestinations, EngineEgress};
 use super::engine::{EngineActivatorPort, EngineSite, LazyEngine, LazyRegistration};
@@ -60,14 +62,17 @@ use super::{
 };
 use crate::application::approval_desk::EgressDesk;
 use crate::application::extensions_host::{CatalogSource, ConnectorLauncher, ConnectorSignIns, CustomizationServices};
+use crate::application::system::SystemPorts;
 use crate::application::{PreviewViewsPort, UserFiles};
-use crate::bindings::account::{AccountGateway, process_endpoints};
+use crate::bindings::account::{AccountGateway, environment_keys, process_endpoints};
 use crate::runtime::RuntimeDiagnostics;
 use crate::runtime::resource_registry::DataRootKey;
 
 /// The engine generation and account epoch a host starts at; a restored sign-in moves the epoch on.
 const FIRST_GENERATION: EngineGeneration = EngineGeneration::new(1);
 const FIRST_EPOCH: AccountEpoch = AccountEpoch::new(1);
+/// The publication of the plugin catalog this version comes with, as `sync-catalog-snapshot.mjs` took it.
+const SHIPPED_CATALOG: &[u8] = include_bytes!("../../assets/catalog.json");
 
 // ── what lies outside ────────────────────────────────────────────────────────────────────────
 
@@ -87,8 +92,12 @@ pub struct HostSeams {
     /// without a network.
     pub egress_listener: Option<Arc<dyn EgressListener>>,
     pub process_endpoints: ProcessEndpointOverrides,
+    /// The names the keys of providers have in the environment, with what this process found there.
+    pub environment_keys: Vec<EnvironmentKey>,
     /// The user's folders and the applications that open their files.
     pub user_files: UserFiles,
+    /// The release that runs, and what the application does for itself.
+    pub system: SystemPorts,
 }
 
 impl HostSeams {
@@ -100,7 +109,8 @@ impl HostSeams {
         engine: Arc<dyn EngineActivatorPort>,
         read_variable: impl Fn(&str) -> Option<String>,
     ) -> Result<HostSeams, CompositionError> {
-        let clock: Arc<dyn ClockPort> = Arc::new(SystemClock::new());
+        let clock: Arc<dyn ClockPort> =
+            Arc::new(SystemClock::new().on_a_wall(codepuppy_ui::system::local_offset_seconds));
         let ids: Arc<dyn IdMintPort> = Arc::new(boot_id_mint(clock.as_ref()));
         let resolved = resolve_data_layout(layout)?;
         let sealed_key = resolved.path(LayoutKey::Credentials).to_path_buf();
@@ -109,7 +119,9 @@ impl HostSeams {
         let mut run = [0_u8; 16];
         OsSecretSource.fill(&mut run).ok();
         let documents = PolicyJsonStores::new(&resolved, Arc::new(PlatformWriteHardening));
-        let egress = EgressDesk::new(documents, Arc::clone(&clock), Arc::clone(&ids), Arc::new(DirectDialer), run);
+        let egress =
+            EgressDesk::new(documents, Arc::clone(&clock), Arc::clone(&ids), Arc::new(UserProxyDialer::default()), run);
+        let system = SystemPorts::of_this_computer(&resolved, &clock);
         Ok(HostSeams {
             ids,
             clock,
@@ -119,8 +131,10 @@ impl HostSeams {
             browser: Arc::new(SystemBrowserOpener::default()),
             engine: Some(engine),
             egress_listener: Some(egress),
-            process_endpoints: process_endpoints(read_variable),
+            process_endpoints: process_endpoints(&read_variable),
+            environment_keys: environment_keys(&read_variable),
             user_files: UserFiles { system: Some(Arc::new(SystemFiles::default())), default_folder: None },
+            system,
         })
     }
 
@@ -146,9 +160,9 @@ impl BrowserOpener for NoNetwork {
 }
 
 /// Counts a seam's use on the UI thread, where none of these may run (ADR-059, zero per run).
-struct Watched<S: ?Sized> {
-    seam: Arc<S>,
-    diagnostics: Arc<RuntimeDiagnostics>,
+pub(super) struct Watched<S: ?Sized> {
+    pub(super) seam: Arc<S>,
+    pub(super) diagnostics: Arc<RuntimeDiagnostics>,
 }
 
 impl HttpExchangePort for Watched<dyn HttpExchangePort> {
@@ -181,9 +195,14 @@ impl SystemFilesPort for Watched<dyn SystemFilesPort> {
         self.seam.reveal(handed)
     }
 
-    fn save_copy(&self, from: Handed<'_>, to: &Path) -> Result<(), SystemFailure> {
+    fn save_copy(&self, from: Handed<'_>, to: &CopyPlace) -> Result<(), SystemFailure> {
         self.diagnostics.frame().note_blocking();
         self.seam.save_copy(from, to)
+    }
+
+    fn editors(&self) -> Vec<InstalledEditor> {
+        self.diagnostics.frame().note_blocking();
+        self.seam.editors()
     }
 }
 
@@ -277,6 +296,7 @@ pub struct ProductionPorts {
     /// Runs the terminals of every window.
     pub pty: Arc<dyn PtySupervisor>,
     pub user_files: UserFiles,
+    pub system: SystemPorts,
     /// The published catalog, and the engine that runs connectors and signs in to them.
     pub customization: CustomizationServices,
     pub settings: SettingsFileStore,
@@ -385,6 +405,7 @@ impl HostEnvironment {
             awaited: Mutex::default(),
             changed: false.into(),
             failed: Mutex::default(),
+            titled: Mutex::default(),
         });
         let news = PageNews { wallet: pages.clone(), laid_out: laid_out.clone() };
         ports.web_surfaces.backend().report_to(Arc::new(news));
@@ -420,6 +441,7 @@ impl HostEnvironment {
             }),
             workspace_disk: None,
             user_files: ports.user_files,
+            system: ports.system,
             pty: Some(ports.pty),
             customization: Some(ports.customization),
             preview_reader: ports.preview_reader.map(Wired::into_port),
@@ -474,6 +496,10 @@ impl PageEvents for PageNews {
         self.wallet.failed(handle);
     }
 
+    fn titled(&self, handle: WebSurfaceHandle, title: &str) {
+        self.wallet.titled(handle, title);
+    }
+
     fn leaves(&self, handle: WebSurfaceHandle, url: &str) {
         self.wallet.leaves(handle, url);
     }
@@ -484,8 +510,8 @@ impl PreviewViewsPort for PaneViews {
         self.carrier.backend().serve_documents(source);
     }
 
-    fn laid_out_formats(&self) -> Vec<OfficeFormat> {
-        OfficeFormat::ALL.into_iter().filter(|format| self.carrier.backend().lays_out(*format)).collect()
+    fn laid_out_formats(&self) -> Vec<PageFormat> {
+        PageFormat::all().filter(|format| self.carrier.backend().lays_out(*format)).collect()
     }
 
     fn layouts_ended(&self) -> Vec<(WindowId, Sha256Digest, bool)> {
@@ -509,14 +535,12 @@ impl PreviewViewsPort for PaneViews {
 /// The page that lays out Office documents, which is packaged with the application around `executable`. A
 /// package without it shows their text.
 fn office_page(executable: &Path) -> Option<PathBuf> {
-    let page = packaged_resources(executable)?.join(relative_path(LayoutKey::Runtimes)).join("office-preview");
+    let runtimes = packaged_resources(executable)?.join(relative_path(LayoutKey::Runtimes));
+    let page = runtimes.join("engine").join("office-page");
     page.join("host.html").is_file().then_some(page)
 }
 
 // ── the wallet ───────────────────────────────────────────────────────────────────────────────
-
-/// Path of the wallet page below the website.
-const WALLET_PATH: &str = "/wallet";
 
 /// The wallet of the account that is signed in: an isolated surface with a partition of its own, signed
 /// in with the session the website answered with for that very account. The user's browser takes no part
@@ -533,13 +557,15 @@ struct WalletPages {
     browser: Arc<dyn BrowserOpener>,
     /// The surface that was opened last. The carrier closes it when its account goes.
     open: Mutex<Option<OpenWallet>>,
-    /// The windows that asked for the wallet and closed neither it nor themselves since. The answer of the
-    /// website comes later, and only these get one.
+    /// The windows that asked for the wallet and did not close since. The answer of the website comes later,
+    /// and only these get one.
     awaited: Mutex<BTreeSet<WindowId>>,
-    /// Whether a page of the wallet was loaded, or the wallet closed, since a window last asked.
+    /// Whether a page of the wallet was loaded since a window last asked.
     changed: AtomicBool,
     /// The surface whose page could not be loaded last, until its window asks.
     failed: Mutex<Option<WebSurfaceHandle>>,
+    /// The surface whose page is called something new, and what, until its window asks.
+    titled: Mutex<Option<(WebSurfaceHandle, String)>>,
 }
 
 #[derive(Clone, Copy)]
@@ -561,10 +587,21 @@ impl WalletPages {
     fn failed_last(&self) -> MutexGuard<'_, Option<WebSurfaceHandle>> {
         self.failed.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    fn titled_last(&self) -> MutexGuard<'_, Option<(WebSurfaceHandle, String)>> {
+        self.titled.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The surface `window` shows.
+    fn shown_in(&self, window: WindowId) -> Option<WebSurfaceHandle> {
+        self.open().filter(|open| open.window == Some(window)).map(|open| open.surface)
+    }
 }
 
 impl PageEvents for WalletPages {
+    /// Whatever did not come before, this page did.
     fn loaded(&self, handle: WebSurfaceHandle) {
+        self.failed_last().take_if(|failed| *failed == handle);
         if self.open().is_some_and(|open| open.surface == handle) {
             self.changed.store(true, Ordering::Release);
         }
@@ -573,6 +610,11 @@ impl PageEvents for WalletPages {
     /// It may come before the wallet is known here.
     fn failed(&self, handle: WebSurfaceHandle) {
         *self.failed_last() = Some(handle);
+    }
+
+    /// It may come before the wallet is known here, too.
+    fn titled(&self, handle: WebSurfaceHandle, title: &str) {
+        *self.titled_last() = Some((handle, title.to_owned()));
     }
 
     /// Another website's page opens in the user's browser. The launcher may take its time, and this is the
@@ -588,11 +630,11 @@ impl PageEvents for WalletPages {
 }
 
 impl WalletSurface {
-    /// Opens the wallet of `epoch` with `session`. One that comes after its account is gone opens nothing
+    /// Opens the page `session` asks for in the wallet of `epoch`. One that comes after its account is gone opens nothing
     /// and is no failure.
     fn open_with(&self, epoch: AccountEpoch, session: WebsiteSession) -> EpochWipeReport {
         let website = self.website.endpoints(None).map(|endpoints| endpoints.web.to_string());
-        let url = website.map(|web| format!("{}{WALLET_PATH}", web.trim_end_matches('/'))).unwrap_or_default();
+        let url = website.map(|web| format!("{}{}", web.trim_end_matches('/'), session.page)).unwrap_or_default();
         // What became of the page before is no news of this one.
         self.pages.failed_last().take();
         let opened = self.carrier.open_wallet(epoch, &url, session);
@@ -651,14 +693,9 @@ impl WalletPagePort for WalletSurface {
         Ok(())
     }
 
-    fn is_shown_in(&self, window: WindowId) -> bool {
-        self.pages.open().is_some_and(|open| open.window == Some(window))
-    }
-
     fn draw_in(&self, window: WindowId, place: Option<(&dyn ViewContainer, SurfaceBounds)>) -> bool {
         // Not held for the carrier: it asks the web view, which may say at once that a page was loaded.
-        let open = *self.pages.open();
-        if let Some(OpenWallet { surface, .. }) = open.filter(|open| open.window == Some(window)) {
+        if let Some(surface) = self.pages.shown_in(window) {
             // An account that went took its wallet along, and nothing is drawn any more.
             self.carrier.set_bounds(surface, place.map(|(_, bounds)| bounds)).ok();
             if let Some((container, _)) = place {
@@ -669,8 +706,13 @@ impl WalletPagePort for WalletSurface {
     }
 
     fn take_failure_in(&self, window: WindowId) -> bool {
-        let shown = self.pages.open().filter(|open| open.window == Some(window));
-        shown.is_some_and(|open| self.pages.failed_last().take_if(|failed| *failed == open.surface).is_some())
+        let shown = self.pages.shown_in(window);
+        shown.is_some_and(|shown| self.pages.failed_last().take_if(|failed| *failed == shown).is_some())
+    }
+
+    fn take_title_in(&self, window: WindowId) -> Option<String> {
+        let shown = self.pages.shown_in(window)?;
+        self.pages.titled_last().take_if(|(titled, _)| *titled == shown).map(|(_, title)| title)
     }
 
     fn close_wallet_page(&self, window: WindowId) {
@@ -678,12 +720,15 @@ impl WalletPagePort for WalletSurface {
         let closed = self.pages.open().take_if(|open| open.window == Some(window));
         if let Some(OpenWallet { surface, .. }) = closed {
             self.carrier.close(surface).ok();
-            self.pages.changed.store(true, Ordering::Release);
         }
     }
 }
 
 // ── construction ─────────────────────────────────────────────────────────────────────────────
+
+/// The name of the entries of this application in the system's key store. A clear leaves them, which the settings
+/// page says with this name ([`codepuppy_ui::Message::SettingsClearKeepsKey`]).
+pub const KEY_SERVICE: &str = "com.tide.codepuppy.desktop";
 
 /// The key store entry of the data root of `layout`: neither channels nor data roots share a key. The root a
 /// channel has by itself is named after the channel, any other also after its own path.
@@ -702,7 +747,7 @@ fn key_label(layout: &DataRootLayout) -> Result<KeyStoreLabel, CompositionError>
         let digest = codepuppy_platform::crypto::sha256(root.as_os_str().as_encoded_bytes()).to_hex();
         format!("{channel}.{}", digest.get(..16).unwrap_or_default())
     };
-    KeyStoreLabel::new("com.tide.codepuppy.desktop", account)
+    KeyStoreLabel::new(KEY_SERVICE, account)
         .map_err(|_| CompositionError::MissingProvider { capability: "account.sign-in", port: "CredentialSealer" })
 }
 
@@ -744,18 +789,22 @@ pub fn production_ports(
         engine,
         egress_listener,
         process_endpoints,
+        environment_keys,
         user_files,
+        system,
     } = seams;
     let watch = |seam| Arc::new(Watched { seam, diagnostics: Arc::clone(&diagnostics) }) as Arc<dyn SystemFilesPort>;
     let user_files = UserFiles { system: user_files.system.map(watch), ..user_files };
+    let system = system.watched(&diagnostics);
     let http: Arc<dyn HttpExchangePort> = Arc::new(Watched { seam: http, diagnostics: Arc::clone(&diagnostics) });
     let browser: Arc<dyn BrowserOpener> = Arc::new(Watched { seam: browser, diagnostics: Arc::clone(&diagnostics) });
-    let link = Arc::new(AccountLink::default());
+    let link = Arc::new(AccountLink::with_keys_in(environment_keys));
     let sign_in = Arc::new(SignInEndpoints(Arc::clone(&link)));
     let gateway = PlatformAccountGateway::new(Arc::clone(&http), Arc::clone(&browser), sign_in, sign_in_client());
     let routes = CloudRouteTable::desktop_baseline();
     let uploads = Arc::new(UploadShelf::default());
     let catalog = PlatformModelCatalog::new(Arc::clone(&http), link.clone());
+    let services = ServiceProbe::new(Arc::clone(&http));
     let cloud = PlatformCloudTransport::new(Arc::clone(&http), link.clone(), link.clone(), routes, uploads.clone());
     // The one engine there is, for conversations and automation runs alike, leaves through one proxy.
     let fence = ProxyFence { account_epoch: FIRST_EPOCH, engine_generation: FIRST_GENERATION };
@@ -803,7 +852,8 @@ pub fn production_ports(
     let customization = CustomizationServices {
         http,
         catalog: web.and_then(|origin| {
-            CatalogSource::published(&origin, Arc::new(CatalogSignatureVerifier::new(Arc::new(Ed25519Verifier))))
+            let verifier = Arc::new(CatalogSignatureVerifier::new(Arc::new(Ed25519Verifier)));
+            Some(CatalogSource::published(&origin, verifier)?.shipping(SHIPPED_CATALOG))
         }),
         authorizer: connectors.clone().map(|connectors| connectors as Arc<dyn ConnectorSignIns>),
         launcher: connectors
@@ -825,7 +875,7 @@ pub fn production_ports(
         diagnostics,
         web_surfaces: Arc::new(web_surfaces),
         browser,
-        catalog_feed: Arc::new(AccountCatalog { catalog, account: Arc::clone(&link) }),
+        catalog_feed: Arc::new(AccountCatalog { catalog, account: Arc::clone(&link), services }),
         uploads,
         pty: Arc::new(terminals(
             composition.layout.clone(),
@@ -835,6 +885,7 @@ pub fn production_ports(
         )),
         account_link: link,
         user_files,
+        system,
         egress,
         customization,
         settings: composition.settings.clone(),
@@ -856,10 +907,13 @@ pub fn production_ports(
 pub(super) fn compose_production(
     layout: &DataRootLayout,
     engine_roots: &EngineStorageRoots,
-    seams: HostSeams,
+    mut seams: HostSeams,
     instance: RunningInstance,
 ) -> Result<ComposedHost, CompositionError> {
     let diagnostics = Arc::new(RuntimeDiagnostics::default());
+    let resolved = resolve_data_layout(layout)?;
+    let storage = resolve_engine_storage(&resolved, engine_roots, None)?;
+    seams.system = seams.system.kept_by(&diagnostics, &storage, database_of(&resolved, engine_roots)?);
     diagnostics.enter_phase(StartupPhase::L0);
     // The thread that composes the application is the one that draws it.
     diagnostics.frame().watch_current_thread();
@@ -892,6 +946,14 @@ mod tests {
     fn account(channel: BuildChannel, root: &Path) -> String {
         let root = codepuppy_contracts::layout::DataRoot::new(root).unwrap();
         key_label(&DataRootLayout { channel, root }).unwrap().account().to_owned()
+    }
+
+    #[test]
+    fn the_page_that_clears_names_the_entry_that_stays() {
+        for locale in [codepuppy_ui::Locale::ZhCn, codepuppy_ui::Locale::EnUs] {
+            let said = codepuppy_ui::I18nCatalog::new(locale).text(codepuppy_ui::Message::SettingsClearKeepsKey);
+            assert!(said.contains(KEY_SERVICE), "{said}");
+        }
     }
 
     #[test]

@@ -17,8 +17,8 @@ mod support;
 mod wave2;
 
 use codepuppy_contracts::layout::LayoutKey;
-use codepuppy_contracts::settings::SettingsWriteError;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
+use codepuppy_ui::components::Component;
 use codepuppy_ui::host::{Env, Key, KeyEvent, Mods, Runtime};
 use codepuppy_ui::{ColorMode, Command, Message, Node};
 use entrypoints::*;
@@ -26,12 +26,12 @@ use serde_json::{Value, json};
 use support::*;
 
 /// The options of the control, in the order the page lists them.
-const SYSTEM: &str = "settings/theme-option#0";
-const LIGHT: &str = "settings/theme-option#1";
-const DARK: &str = "settings/theme-option#2";
-/// Says that what was picked is not saved, and offers the repair, in the line of the control.
-const UNSAVED: &str = "settings/theme-unsaved";
-const REPAIR: &str = "settings/theme-repair";
+const SYSTEM: &str = "settings/theme#2";
+const LIGHT: &str = "settings/theme#0";
+const DARK: &str = "settings/theme#1";
+/// The line of the control, which says that what was picked is not saved. The repair is over it.
+const LINE: &str = "settings/theme:row";
+const REPAIR: &str = "settings/repair";
 
 /// A window on the appearance settings, on a computer that is light.
 fn window(host: &DesktopHost) -> Runtime<WindowShell> {
@@ -49,14 +49,14 @@ fn looks(rt: &mut Runtime<WindowShell>) -> ColorMode {
 /// The option the page says is chosen.
 fn chosen(rt: &Runtime<WindowShell>) -> Option<usize> {
     match node(rt, "settings/theme")? {
-        Node::Listbox { choices, .. } => choices.iter().position(|choice| choice.selected),
+        Node::Component(Component::Segmented(segments)) => segments.chosen,
         other => panic!("{other:?}"),
     }
 }
 
 /// Whether the page says that the scheme picked here is not saved.
 fn is_unsaved(rt: &Runtime<WindowShell>) -> bool {
-    matches!(node(rt, UNSAVED), Some(Node::Badge { .. }))
+    says(rt, LINE) == Some(Message::SettingsThemeUnsaved.key())
 }
 
 fn toggle(rt: &mut Runtime<WindowShell>) {
@@ -86,13 +86,15 @@ fn a_scheme_picked_in_the_settings_is_saved_and_the_shortcut_switches_one_window
 
     // Two windows save at once: the scheme of one and the font size of the other.
     press_only(&mut first, DARK);
-    press_only(&mut second, "settings/font-size-increase");
+    press_only(&mut second, "settings/tab-general");
+    press_only(&mut second, "settings/font-size:more");
     host.flush_background();
+    press_only(&mut second, "settings/tab-appearance");
     assert_eq!(looks(&mut first), ColorMode::Dark);
     let saved = stored(&world).unwrap();
     assert_eq!((&saved["colorScheme"], &saved["fontSize"]), (&json!("dark"), &json!(15)));
     // The second window was switched for now, and stays so until something is picked in it.
-    assert_eq!((chosen(&second), looks(&mut second)), (Some(2), ColorMode::Light));
+    assert_eq!((chosen(&second), looks(&mut second)), (Some(1), ColorMode::Light));
     let mut third = window(&host);
     assert_eq!(looks(&mut third), ColorMode::Dark, "a new window follows what is saved");
     toggle(&mut first);
@@ -159,11 +161,11 @@ fn a_scheme_that_could_not_be_saved_changes_no_window_and_can_be_picked_again() 
     let allow = |mode| std::fs::set_permissions(&world.root.path, std::fs::Permissions::from_mode(mode)).unwrap();
     allow(0o500);
     press(&mut first, SYSTEM);
-    let refused = Some(Message::settings_error(SettingsWriteError::WriteFailed).key());
+    let refused = Some(Message::AppDataNoPermission.key());
     until(&mut first, "the refusal", |rt| says(rt, "settings/error") == refused);
     allow(0o700);
     assert_eq!((looks(&mut first), looks(&mut second)), (ColorMode::Light, ColorMode::Dark));
-    assert_eq!((stored(&world), chosen(&first)), (before, Some(2)));
+    assert_eq!((stored(&world), chosen(&first)), (before, Some(1)));
     assert_eq!(says(&second, "settings/error"), None, "it was not this window that asked");
 
     press(&mut first, SYSTEM);
@@ -197,16 +199,11 @@ fn a_scheme_picked_while_the_settings_cannot_be_read_holds_for_its_window_until_
 
         press(&mut picked, DARK);
         assert_eq!(looks(&mut picked), ColorMode::Dark);
-        assert_eq!((chosen(&picked), looks(&mut other)), (Some(2), ColorMode::Light));
+        assert_eq!((chosen(&picked), looks(&mut other)), (Some(1), ColorMode::Light));
         assert!(host.settings_snapshot().ui.is_none(), "it is no valid document");
         assert!(is_unsaved(&picked) && !is_unsaved(&other));
         assert_eq!(says(&picked, "settings/error"), None, "said once");
-        let [control, unsaved, repair] =
-            ["settings/theme", UNSAVED, REPAIR].map(|key| element(&picked, key).unwrap().rect);
-        assert!(control[1] + control[3] <= unsaved[1], "under the options: {control:?} {unsaved:?}");
-        let middle = |rect: [f32; 4]| rect[1] + rect[3] / 2.0;
-        assert!((middle(unsaved) - middle(repair)).abs() < 1.0, "in one line: {unsaved:?} {repair:?}");
-        assert_eq!(out_of_view(&picked, &["settings/theme", UNSAVED, REPAIR]), [""; 0]);
+        assert_eq!(out_of_view(&picked, &["settings/theme", LINE, REPAIR]), [""; 0]);
         // A window opened from this one looks like it.
         host.run_command(id_of(&picked), Command::WindowNew).unwrap();
         let mut opened = opened(host.open_windows().pop().unwrap().headless(VIEWPORT, Env::new(false, 2.0)));
@@ -227,7 +224,7 @@ fn a_scheme_picked_while_the_settings_cannot_be_read_holds_for_its_window_until_
         until(&mut picked, "the repair", |rt| host_of(rt).settings_snapshot().ui.is_some());
         for rt in [&mut picked, &mut other] {
             assert_eq!(looks(rt), ColorMode::Light);
-            assert_eq!((chosen(rt), is_unsaved(rt)), (Some(0), false));
+            assert_eq!((chosen(rt), is_unsaved(rt)), (Some(2), false));
         }
         press(&mut picked, DARK);
         assert_eq!(looks(&mut picked), ColorMode::Dark);
@@ -256,7 +253,9 @@ fn a_scheme_that_was_not_saved_does_not_come_back_after_one_that_was() {
     until(&mut rt, "the save", |_| stored(&world).is_some_and(|look| look["colorScheme"] == "light"));
 
     write(&path, foreign);
-    press(&mut rt, "settings/font-size-increase");
+    press(&mut rt, "settings/tab-general");
+    press(&mut rt, "settings/font-size:more");
     until(&mut rt, "the settings that cannot be read", |rt| host_of(rt).settings_snapshot().ui.is_none());
+    press(&mut rt, "settings/tab-appearance");
     assert_eq!((looks(&mut rt), is_unsaved(&rt)), (ColorMode::Light, false), "nobody picked anything since");
 }

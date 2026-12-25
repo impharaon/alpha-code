@@ -22,9 +22,16 @@ pub(super) struct ChatUsages {
 }
 
 impl ChatUsages {
-    /// The chats are gone.
-    pub(super) fn forget(&mut self) {
-        self.known.clear();
+    /// The chats are gone. Returns how full they were.
+    pub(super) fn forget(&mut self) -> Self {
+        Self { known: std::mem::take(&mut self.known), reading: BTreeMap::new() }
+    }
+
+    /// The chats are there after all, as full as the engine said since or else as they were in `left`.
+    pub(super) fn take_back(&mut self, left: Self) {
+        for (session, usage) in left.known {
+            self.known.entry(session).or_insert(usage);
+        }
     }
 }
 
@@ -55,6 +62,14 @@ pub(super) struct ChatInfo {
     is_exporting: bool,
     /// Where the last one is now.
     exported_to: Option<PathBuf>,
+}
+
+impl ChatInfo {
+    /// The figures as a window shows them that was without them for a while, if they were read. What was on its
+    /// way meanwhile did not find them.
+    pub(super) fn again(self) -> Option<Self> {
+        self.figures.is_some().then_some(Self { is_exporting: false, ..self })
+    }
 }
 
 /// A chat that is written out as soon as the user said where to.

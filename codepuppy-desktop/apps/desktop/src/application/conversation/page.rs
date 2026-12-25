@@ -10,111 +10,117 @@ use crate::application::frame::WindowTitle;
 use crate::bindings::conversation::WaitsFor;
 use crate::shell::SystemAsk;
 
+impl ConversationScope {
+    /// The session of the chat `key`: a new one is a chat as soon as its first message is on its way.
+    fn chat_of(&self, key: DraftKey) -> Option<SessionId> {
+        let is_on_its_way = |sent: &&SubmissionRecord| sent.state == codepuppy_session::SubmissionState::Sending;
+        let sent = self.snapshot().latest_submission(&key).filter(is_on_its_way);
+        key.session.or_else(|| sent?.submission.session_id.clone())
+    }
+
+    /// Whether the chat `key` plans before it works, and why that cannot be changed now.
+    fn plan(&self, key: &DraftKey, catalog: &I18nCatalog) -> PlanView {
+        let tier = self.snapshot().tier(key).unwrap_or_default();
+        // A tier with an agent of its own goes before what was picked, which holds again behind it.
+        let picked = self.snapshot().drafts.get(key).and_then(|draft| draft.agent.as_deref());
+        PlanView {
+            is_on: picked == Some(PLAN_AGENT) || self.session.works_as(key) == PLAN_AGENT,
+            locked: tier.agent_name().map(|_| catalog.tier_has_its_agent(tier)),
+        }
+    }
+
+    /// The folder `current` is in with its name, and those a new chat can begin in. `default` is the one of
+    /// whoever is in no project; the folders of `archived` projects are left out.
+    fn folders(
+        &self,
+        current: Option<&CanonicalDirectory>,
+        default: Option<&CanonicalDirectory>,
+        archived: &[CanonicalDirectory],
+    ) -> (String, Vec<FolderView>) {
+        let snapshot = self.snapshot();
+        let projects = snapshot.projects(archived, |_| 0);
+        let name = |folder: &CanonicalDirectory| {
+            let known = projects.iter().find(|project| project.folder == *folder).map(|project| project.name.clone());
+            known.or_else(|| snapshot.folder_names(std::slice::from_ref(folder)).pop()).unwrap_or_default()
+        };
+        let current = current.map(name).unwrap_or_default();
+        // Whoever has no chat in it yet can still begin one there.
+        let unused = default.filter(|default| projects.iter().all(|project| project.folder != **default));
+        let unused = unused.map(|folder| FolderView { folder: folder.clone(), name: name(folder), is_default: true });
+        let named = projects.iter().map(|project| FolderView {
+            is_default: Some(&project.folder) == default,
+            folder: project.folder.clone(),
+            name: project.name.clone(),
+        });
+        (current, unused.into_iter().chain(named).collect())
+    }
+}
+
+impl Own<'_, ConversationScope> {
+    /// The form `window` shows says from now on what it lacks.
+    fn name_missing(&mut self, window: WindowId) {
+        let session = self.chat(window).and_then(|chat| chat.session.clone());
+        let asked = self.snapshot().elicitation_in(session.as_ref()).map(|asked| asked.prompt.id.clone());
+        if let Some(part) = self.window(window) {
+            part.unfilled = asked;
+        }
+    }
+}
+
 impl HostCore {
-    /// What the page of the chat in `state` shows.
+    /// What the page of the chat in `state` shows: the chat with the models, the folders and the account around it.
     pub(in crate::application) fn chat_page(
         &self,
         window: WindowId,
         state: &WindowState,
         models: &ModelsSnapshot,
     ) -> ViewProps {
+        let (snapshot, catalog) = (self.conversation.snapshot(), I18nCatalog::new(state.summary.locale));
         let mut props = self.conversation_props(window, state);
-        let session = props.session.as_ref();
-        if let Some(timeline) = session.and_then(|session| self.conversation.snapshot().timeline(session)) {
-            let (catalog, ahead) = (I18nCatalog::new(state.summary.locale), self.shell.offset_minutes());
-            let hour = |at| conversation_binding::hour(at, ahead, &catalog);
+        props.locale = state.summary.locale;
+        props.is_unconfigured = self.is_configuration_broken();
+        if let Some(timeline) = props.session.as_ref().and_then(|session| snapshot.timeline(session)) {
+            let hour = |at| conversation_binding::hour(at, self.shell.offset_at(at), &catalog);
             props.turns = conversation_binding::turns(&props, timeline, models, hour);
         }
-        self.show_surroundings(&mut props, window, state, models);
         if let (Some(shown), Some(asked)) = (props.elicitation.as_mut(), self.elicitation_in(window)) {
             shown.is_unfilled = state.parts.conversation().unfilled.as_ref() == Some(&asked.prompt.id);
+        }
+        let list = state.summary.composer_picker_open.then(|| {
+            let (query, keyed) = (state.parts.models().picker_query(), self.start.account_known());
+            conversation_binding::models_list(models, &self.models.byok_rows(keyed), query, &catalog)
+        });
+        props.models = conversation_binding::models_view(models, list);
+        if let Some(key) = self.draft_key(window) {
+            props.plan = self.conversation.plan(&key, &catalog);
+        }
+        props.folder = state.chat.as_ref().map(|chat| chat.directory.clone());
+        let default = self.workspace.default_folder().or(snapshot.projects.default_folder());
+        let archived = &self.shell.layout().archived_projects;
+        (props.folder_name, props.folders) = self.conversation.folders(props.folder.as_ref(), default, archived);
+        if let Some(session) = props.session.as_ref().filter(|session| self.server.is_awaited(session)) {
+            let is_due = self.server.is_history_due(session);
+            props.history = if is_due { HistoryView::Reading } else { HistoryView::Unread };
         }
         props
     }
 
-    /// What the title bar says of the chat `state` is in: the folder it is in, its name and what it is at. `None`
+    /// What the title bar says of the chat `window` is in: the folder it is in, its name and what it is at. `None`
     /// for a new one.
-    pub(in crate::application) fn chat_title(&self, state: &WindowState) -> Option<WindowTitle> {
+    pub(in crate::application) fn chat_title(&self, window: WindowId, state: &WindowState) -> Option<WindowTitle> {
         let (snapshot, catalog) = (self.conversation.snapshot(), I18nCatalog::new(state.summary.locale));
         let chat = state.chat.as_ref()?;
-        let session = chat.session.as_ref()?;
+        let session = &self.conversation.chat_of(self.draft_key(window)?)?;
         let asks = self.approvals.view().pending.iter().any(|pending| pending.session == *session);
         let is_asked = || snapshot.elicitation_in(Some(session)).is_some_and(|asked| asked.is_open());
         let waits = if asks { Some(WaitsFor::Approval) } else { is_asked().then_some(WaitsFor::Answer) };
-        let timeline = snapshot.timeline(session);
-        let status = timeline.and_then(|timeline| conversation_binding::chat_status(timeline, waits));
+        let is_called = snapshot.call_in(session).is_some();
+        let status = conversation_binding::chat_status(snapshot.timeline(session), is_called, waits);
         Some(WindowTitle {
             within: snapshot.folder_names(std::slice::from_ref(&chat.directory)).pop(),
             name: snapshot.chat_name(session).unwrap_or_else(|| catalog.text(Message::NavConversation).to_owned()),
             status: status.map(Node::from),
         })
-    }
-
-    /// The form `window` shows says from now on what it lacks.
-    fn name_missing(&mut self, window: WindowId) {
-        let Some(id) = self.elicitation_in(window).map(|asked| asked.prompt.id.clone()) else { return };
-        if let Some(part) = self.own::<ConversationScope>().window(window) {
-            part.unfilled = Some(id);
-        }
-        self.windows.redraw(window);
-    }
-
-    /// The page a press in `window` is judged against.
-    pub(super) fn pressed_chat(&self, window: WindowId, state: &WindowState) -> ViewProps {
-        self.chat_page(window, state, &self.window_models(window, &self.settings.shared_snapshot()))
-    }
-
-    /// What the title bar has for the chat of `window`.
-    pub(in crate::application) fn chat_tools(&self, window: WindowId, state: &WindowState) -> Option<Node> {
-        let session = state.chat.as_ref().and_then(|chat| chat.session.clone())?;
-        let mut props = ViewProps::new(Some(session));
-        self.show_record(window, &mut props);
-        feature_conversation::tools(&props)
-    }
-
-    /// Puts what `window` has around its chat on `props`.
-    fn show_surroundings(&self, props: &mut ViewProps, window: WindowId, state: &WindowState, models: &ModelsSnapshot) {
-        let (snapshot, catalog) = (self.conversation.snapshot(), I18nCatalog::new(state.summary.locale));
-        props.locale = state.summary.locale;
-        let list = state.summary.picker_open.then(|| {
-            let query = state.parts.models().picker_query();
-            conversation_binding::models_list(models, &self.byok_rows(), query, &catalog)
-        });
-        props.models = conversation_binding::models_view(models, list);
-        if let Some(key) = self.draft_key(window) {
-            let tier = snapshot.tier(&key).unwrap_or_default();
-            // A tier with an agent of its own goes before what was picked, which holds again behind it.
-            let picked = snapshot.drafts.get(&key).and_then(|draft| draft.agent.as_deref());
-            props.plan = PlanView {
-                is_on: picked == Some(PLAN_AGENT) || self.conversation.session.works_as(&key) == PLAN_AGENT,
-                locked: tier.agent_name().map(|_| catalog.tier_has_its_agent(tier)),
-            };
-        }
-        let projects = snapshot.projects(&self.shell.layout().archived_projects, |_| 0);
-        props.folder = state.chat.as_ref().map(|chat| chat.directory.clone());
-        if let Some(folder) = &props.folder {
-            let known = projects.iter().find(|project| project.folder == *folder).map(|project| project.name.clone());
-            let own = || snapshot.folder_names(std::slice::from_ref(folder)).pop();
-            props.folder_name = known.or_else(own).unwrap_or_default();
-        }
-        let default = self.workspace.default_folder().or(snapshot.projects.default_folder());
-        let is_default = |folder: &CanonicalDirectory| Some(folder) == default;
-        // Whoever has no chat in it yet can still begin one there.
-        let unused = default.filter(|default| projects.iter().all(|project| project.folder != **default));
-        let unused = unused.and_then(|folder| {
-            let name = snapshot.folder_names(std::slice::from_ref(folder)).pop()?;
-            Some(FolderView { folder: folder.clone(), name, is_default: true })
-        });
-        let named = projects.into_iter().map(|project| FolderView {
-            is_default: is_default(&project.folder),
-            folder: project.folder,
-            name: project.name,
-        });
-        props.folders = unused.into_iter().chain(named).collect();
-        if let Some(session) = props.session.as_ref().filter(|session| self.server.is_awaited(session)) {
-            let is_due = self.server.is_history_due(session);
-            props.history = if is_due { HistoryView::Reading } else { HistoryView::Unread };
-        }
     }
 }
 
@@ -123,9 +129,12 @@ impl DesktopHost {
     pub(super) fn chat_page_action(&self, window: WindowId, action: PageAction) -> Result<(), HostError> {
         match action {
             PageAction::NameMissing => {
-                self.core.borrow_mut().name_missing(window);
+                let mut core = self.core.borrow_mut();
+                core.own::<ConversationScope>().name_missing(window);
+                core.windows.redraw(window);
                 Ok(())
             }
+            PageAction::OpenConfiguration => self.core.borrow_mut().open_configuration(window),
             PageAction::ToggleModels => {
                 // The list opens with all of them.
                 self.picker_action(window, PickerAction::SetSearchQuery(String::new()))?;
@@ -135,9 +144,9 @@ impl DesktopHost {
             PageAction::SelectEffort(level) => self.picker_action(window, PickerAction::SelectVariant(level)),
             PageAction::AddProvider => self.picker_action(window, PickerAction::AddCustomProvider),
             PageAction::EnterKey(provider) => {
-                self.picker_action(window, PickerAction::EditByokKey(provider))?;
                 self.set_surface(window, Surface::Models);
-                Ok(())
+                self.core.borrow_mut().windows.show_picker(window, true);
+                self.picker_action(window, PickerAction::EditByokKey(provider))
             }
             PageAction::SignIn => self.run_command(window, Command::AccountSignIn),
             PageAction::OpenAccount => self.run_command(window, Command::SurfaceAccount),

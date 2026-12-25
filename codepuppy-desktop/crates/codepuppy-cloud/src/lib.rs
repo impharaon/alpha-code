@@ -9,6 +9,7 @@
 //!   so a billable request is charged at most once (AC-13).
 //! - [`envelope`]: the last check of a dispatched task before it leaves the machine (ADR-021#data).
 //! - [`native_call`]: a model's tool call as the request document the cloud takes.
+//! - [`schedules`]: what the cloud starts by itself, and the jobs that ran since.
 //! - [`activity`]: what the cloud reports about a job, and how a run is shown.
 //! - [`video_archive`]: video job recovery and the video questions of engines, the chat archive
 //!   cursor, moderation keywords and the wallet session ticket.
@@ -24,6 +25,7 @@ pub mod envelope;
 pub mod jobs;
 pub mod limits;
 pub mod native_call;
+pub mod schedules;
 pub mod tools;
 pub mod video_archive;
 
@@ -36,16 +38,18 @@ pub use jobs::{
 };
 pub use limits::{CheckedLimits, LimitRelation, LimitsTable, LimitsViolation, PayloadRejection};
 pub use native_call::InputRefusal;
+pub use schedules::{FiredJob, JobFile, KeptSchedule, ScheduleForm};
 pub use tools::{
     CloudRequestPlanner, CloudRoute, CloudToolCall, DirectCloudHttpRequest, FirstPartyCloudTool, HttpMethod,
     IdempotencyKey, PayloadClass, UploadConsentLedger, UploadIntent,
 };
 pub use video_archive::{
     ArchiveResponseClass, ArchiveTurnOutcome, ChatArchiveCoordinator, ChatArchiveCursor, ChatArchiveTurn,
-    ContentBlockSource, CutClip, EndedVideo, KeywordHit, LedgerAmount, LedgerCursor, LedgerPage, LedgerTransaction,
-    ModerationKeyword, ModerationKeywordStore, ModerationKeywordsSnapshot, ModerationRefresh, ModerationVerdict,
-    SourceRange, VideoAction, VideoAnswer, VideoAsk, VideoCloudRecovery, VideoFailure, VideoPlan, VideoSource,
-    VideoStanding, VideoState, VideoTranscript, WalletSessionGrant, WalletTicketExchange,
+    ContentBlockSource, CutClip, DaySpend, EndedVideo, KeywordHit, LedgerAmount, LedgerCursor, LedgerKind, LedgerPage,
+    LedgerTransaction, ModerationKeyword, ModerationKeywordStore, ModerationKeywordsSnapshot, ModerationRefresh,
+    ModerationVerdict, SourceRange, SpendSource, VideoAction, VideoAnswer, VideoAsk, VideoCloudRecovery, VideoFailure,
+    VideoPlan, VideoSource, VideoStanding, VideoState, VideoTranscript, WalletSessionGrant, WalletTicketExchange,
+    daily_spend, decode_ledger_page, spend_sources,
 };
 
 use codepuppy_contracts::entities::{AccountEpoch, CloudAuthMode, CloudJobId, IdError, RequestId};

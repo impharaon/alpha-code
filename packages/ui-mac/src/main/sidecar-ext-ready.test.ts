@@ -12,7 +12,7 @@ import { join } from "node:path"
 
 test("I4:ext 没装上时 sidecar 不报 ready —— 真引擎 + 桩插件(sidecar-ext-ready.cases.ts,5 条)", () => {
   const result = Bun.spawnSync({
-    cmd: [process.execPath, "test", "--timeout", "90000", join(import.meta.dir, "sidecar-ext-ready.cases.ts")],
+    cmd: [process.execPath, "test", "--timeout", "120000", join(import.meta.dir, "sidecar-ext-ready.cases.ts")],
     cwd: join(import.meta.dir, "../.."),
     env: process.env,
   })

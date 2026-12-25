@@ -55,6 +55,9 @@ pub(crate) trait Host {
     /// A box the application types in. Rune asks it for the type of the window's state, which only the
     /// page knows.
     fn text_box(&self, text_box: &TextBox<'_>) -> El;
+
+    /// This page, for what is made of it when it is not drawn any more.
+    fn later(&self) -> Rc<dyn Host>;
 }
 
 /// A picture in the page: straight-alpha sRGB RGBA8 pixels, rows top first. Pass the same `Arc` while it
@@ -78,6 +81,11 @@ pub enum Mark {
     /// The first letter of a name that has no picture.
     Letters(String),
     Picture(Picture),
+}
+
+/// What stands for `name` where it has no picture.
+pub(crate) fn first_letter(name: &str) -> String {
+    name.trim().chars().next().into_iter().flat_map(char::to_uppercase).collect()
 }
 
 impl From<IconName> for Mark {
@@ -147,30 +155,15 @@ pub(crate) struct Draw<'a> {
 }
 
 /// What rows are drawn with that are made as they come into view: the page as it was when their list was
-/// drawn. Of its nodes it draws the components.
+/// drawn.
 #[derive(Clone)]
 pub(crate) struct Later {
     catalog: I18nCatalog,
     theme: DesktopTheme,
+    selected: Option<Rc<str>>,
     memory: Memory,
     send: Send,
-}
-
-impl Host for Later {
-    fn node(&self, node: &Node) -> El {
-        match node {
-            Node::Component(component) => self.draw(|draw| component.part().draw(draw)),
-            _ => el(),
-        }
-    }
-
-    fn node_in_popup(&self, node: &Node, _: &str) -> El {
-        self.node(node)
-    }
-
-    fn text_box(&self, _: &TextBox<'_>) -> El {
-        el()
-    }
+    host: Rc<dyn Host>,
 }
 
 impl Later {
@@ -178,24 +171,53 @@ impl Later {
         drawn(&Draw {
             catalog: &self.catalog,
             theme: &self.theme,
-            selected: None,
+            selected: self.selected.as_deref(),
             memory: self.memory.clone(),
             send: Rc::clone(&self.send),
-            host: self,
+            host: &*self.host,
         })
+    }
+}
+
+/// The page of [`Draw::lasting`]: the components on it send as it does.
+struct Lasting(Later);
+
+impl Host for Lasting {
+    fn node(&self, node: &Node) -> El {
+        match node {
+            Node::Component(component) => {
+                let page = Later { host: self.later(), ..self.0.clone() };
+                page.draw(|draw| component.part().draw(draw))
+            }
+            _ => self.0.host.node(node),
+        }
+    }
+
+    fn node_in_popup(&self, node: &Node, popup: &str) -> El {
+        self.0.host.node_in_popup(node, popup)
+    }
+
+    fn text_box(&self, text_box: &TextBox<'_>) -> El {
+        self.0.host.text_box(text_box)
+    }
+
+    fn later(&self) -> Rc<dyn Host> {
+        Rc::new(Lasting(self.0.clone()))
     }
 }
 
 impl Draw<'_> {
     pub fn later(&self) -> Later {
         let (memory, send) = (self.memory.clone(), Rc::clone(&self.send));
-        Later { catalog: *self.catalog, theme: *self.theme, memory, send }
+        let selected = self.selected.map(Rc::from);
+        Later { catalog: *self.catalog, theme: *self.theme, selected, memory, send, host: self.host.later() }
     }
 
     /// For what stays in the component `key` while the page is made again: a press on it leaves as the page
     /// sends one then.
     pub fn lasting(&self, key: &str) -> Later {
-        Later { send: self.memory.sender(key, &self.send), ..self.later() }
+        let page = Later { send: self.memory.sender(key, &self.send), ..self.later() };
+        Later { host: Rc::new(Lasting(page.clone())), ..page }
     }
 
     pub fn palette(&self) -> &'static Palette {
@@ -338,8 +360,10 @@ impl Draw<'_> {
         let style = self.style(size, Weight::Strong);
         let style = if size.is_large() {
             style.lh(style.size * leading::TIGHT).tracking(style.size * tracking::TIGHT)
-        } else {
+        } else if size == TextSize::Title {
             style.lh(style.size * leading::SNUG)
+        } else {
+            style.lh(style.size * leading::NORMAL)
         };
         let words = text(self.say(words)).font(style).color(self.palette().text_primary.color()).shrink().wrap();
         words.role(Role::Heading.aria()).level(level)
@@ -355,8 +379,7 @@ impl Draw<'_> {
             Mark::Provider(id) => provider_mark(id, size, ink),
             Mark::Letters(name) => {
                 let palette = self.palette();
-                let first: String = name.trim().chars().next().into_iter().flat_map(char::to_uppercase).collect();
-                let letter = text(first).font(self.theme.typography.strong(size * 0.55));
+                let letter = text(first_letter(name)).font(self.theme.typography.strong(size * 0.55));
                 row()
                     .size(size, size)
                     .items_center()
@@ -422,13 +445,12 @@ pub(crate) fn raised(control: El, layers: &[ShadowLayer]) -> El {
     layers.iter().rev().fold(control, |control, layer| control.box_shadow(layer.shadow()))
 }
 
-/// `card`, which cuts off what is in it at its round corners, over the shadow made of `layers`. Rune cuts off the
-/// shadow of such an element as well: the shadow is that of a ground under it.
-pub(crate) fn raised_clipped(card: El, palette: &Palette, layers: &[ShadowLayer]) -> El {
-    let at = Some(0.0);
-    let ground = el().pin(at, at, at, at).radius(radius::LG).fill(palette.panel_background.color()).a11y_hidden();
-    let card = card.radius(radius::LG).clip_rounded(radius::LG).fill(palette.panel_background.color());
-    col().child(raised(ground, layers)).child(outlined(card, palette.border))
+/// A card over the shadow made of `layers`, with `inside` in it. Its line has a place of its own around what is in
+/// it, and what cuts that off at the corners would cut the shadow off as well.
+pub(crate) fn raised_clipped(inside: El, palette: &Palette, layers: &[ShadowLayer]) -> El {
+    let inside = inside.radius(radius::LG - 1.0).clip_rounded(radius::LG - 1.0);
+    let card = col().padding(1.0).radius(radius::LG).fill(palette.panel_background.color()).child(inside);
+    outlined(raised(card, layers), palette.border)
 }
 
 /// The ring around `control` while the keyboard is on it.

@@ -289,6 +289,7 @@ pub enum EngineLiveNotification {
     /// The conversation `session` was deleted or put away.
     ChatGone {
         session: SessionId,
+        is_deleted: bool,
     },
     /// Nothing follows.
     Closed {

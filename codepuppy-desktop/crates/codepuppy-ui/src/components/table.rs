@@ -9,10 +9,8 @@ use super::{ChoiceLabel, Fact, Node, NodeKey, OptionalLabel, Part, Role, Stack};
 use crate::icons::{IconName, icon};
 use crate::tokens::radius;
 
-mod csv;
 mod order;
 
-pub use csv::{CsvCell, csv_file};
 pub use order::SortBy;
 pub(super) use order::order_of;
 
@@ -24,21 +22,29 @@ pub struct DataColumn {
     pub is_end: bool,
     pub is_sortable: bool,
     pub is_muted: bool,
+    pub is_tabular: bool,
+    pub width: Option<u16>,
 }
 
 impl DataColumn {
     /// The column of the buttons has no head: `String::new()`.
     pub fn new(label: impl Into<ChoiceLabel>) -> DataColumn {
-        DataColumn { label: label.into(), is_end: false, is_sortable: false, is_muted: false }
+        let label = label.into();
+        DataColumn { label, is_end: false, is_sortable: false, is_muted: false, is_tabular: false, width: None }
     }
 
     with! {
         /// Numbers and buttons: at the right end, each digit as wide as the others.
         fn end() => is_end = true;
+        /// Dates and times: each digit as wide as the others.
+        fn digits() => is_tabular = true;
         /// A press on its head sorts the rows by it: up, down, and as the page gave them.
         fn sortable() => is_sortable = true;
         /// What is seldom read: its words are quiet.
         fn muted() => is_muted = true;
+        /// This wide with its sides, and wider only where its widest cell needs that. The columns without a width
+        /// then share what is left of the page, and words that are longer than their column are cut off.
+        fn wide(points: u16) => width = Some(points);
     }
 }
 
@@ -83,7 +89,8 @@ struct DataRow {
 }
 
 /// Rows of facts under the heads of their columns. A column is as wide as its widest cell and gets its share
-/// of what is left; a table wider than its page scrolls sideways.
+/// of what is left, unless the page says how wide the columns are ([`DataColumn::wide`]); a table wider than its
+/// page scrolls sideways.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DataTable {
@@ -158,7 +165,10 @@ impl DataTable {
             let cell = cells.next().unwrap_or_default();
             let ink = if column.is_muted { Ink::Muted } else { Ink::Primary };
             let words = cell.words.filter(|words| !matches!(words, ChoiceLabel::Text(words) if words.is_empty()));
-            let words = words.map(|words| Text::new(format!("{line}:words{at}"), words).ink(ink).one_line().into());
+            let words = words.map(|words| {
+                let words = Text::new(format!("{line}:words{at}"), words).ink(ink).one_line();
+                if column.is_tabular { words.digits().into() } else { words.into() }
+            });
             let nodes = words.into_iter().chain(cell.nodes).collect();
             self.places.push(Stack::row(format!("{line}:cell{at}")).children(nodes).into());
             values.push(cell.sort_by);
@@ -213,28 +223,37 @@ impl DataTable {
         }
     }
 
-    /// How wide a column is without its sides: as its widest cell. What was laid out is known; words that
-    /// were not yet are measured, so that they stand at their place in the first frame.
-    fn natural_width(&self, draw: &Draw<'_>, column: usize) -> f32 {
+    /// Whether the page says how wide the columns are.
+    fn is_set(&self) -> bool {
+        self.columns.iter().any(|column| column.width.is_some())
+    }
+
+    /// Whether a column takes what the others leave, however long its words are.
+    fn takes_the_rest(&self, column: usize) -> bool {
+        self.is_set() && self.columns[column].width.is_none()
+    }
+
+    /// How wide a column is without its sides: as its widest cell, and not less than the page says. What was laid
+    /// out is known; words that were not yet are measured, so that they stand at their place in the first frame.
+    fn width(&self, draw: &Draw<'_>, column: usize) -> f32 {
         let known = |key: &str, words: String, size, weight, mark| match draw.memory.width_of(key) {
             width if width > 0.0 => width,
             _ => rune::text::measure(&words, &[], draw.style(size, weight), None).0 + mark,
         };
-        let head = &self.columns[column];
-        let mark = if head.is_sortable { MARK + MARK_GAP } else { 0.0 };
-        let head = known(&self.head_key(column), draw.say(&head.label), TextSize::Caption, Weight::Medium, mark);
-        let cells = (0..self.rows.len()).map(|row| {
+        let facts = &self.columns[column];
+        let mark = if facts.is_sortable { MARK + MARK_GAP } else { 0.0 };
+        let head = known(&self.head_key(column), draw.say(&facts.label), TextSize::Caption, Weight::Medium, mark);
+        let rows = if self.takes_the_rest(column) { 0 } else { self.rows.len() };
+        let cells = (0..rows).map(|row| {
             let cell = self.cell(row, column);
             let words = cell.children().first().and_then(|node| <&Text>::try_from(node).ok());
-            known(
-                cell.key(),
-                words.map(|text| draw.say(&text.words)).unwrap_or_default(),
-                TextSize::Label,
-                Weight::Regular,
-                0.0,
-            )
+            let said = words.map(|text| draw.say(&text.words)).unwrap_or_default();
+            // Digits that are all as wide as one another are as wide as a zero.
+            let said = if facts.is_tabular { said.replace(|letter: char| letter.is_ascii_digit(), "0") } else { said };
+            known(cell.key(), said, TextSize::Label, Weight::Regular, 0.0)
         });
-        cells.fold(head, f32::max).ceil() + 1.0
+        let least = self.columns[column].width.map_or(0.0, |points| f32::from(points) - 2.0 * SIDE);
+        (cells.fold(head, f32::max).ceil() + 1.0).max(least)
     }
 
     fn head_key(&self, column: usize) -> String {
@@ -283,7 +302,7 @@ impl DataTable {
             let nodes = nodes.map(|node| if facts.is_end { node.font_features([(*b"tnum", 1)]) } else { node });
             let nodes = nodes.map(|node| if self.is_selectable { node.selectable(true) } else { node });
             let inner = row().items_center().gap(6.0).children(nodes);
-            placed(draw, cell.key(), inner, column, facts, widths).key(cell.key()).role("cell")
+            self.placed(draw, cell.key(), inner, column, widths).key(cell.key()).role("cell")
         });
         let line = row().key(item_key(&self.key, index)).role("row").w_full().items_center().children(cells);
         let line = line.min_h(if self.is_dense { 34.0 } else { 40.0 });
@@ -293,15 +312,23 @@ impl DataTable {
             soft(line).hover_fill(palette.overlay_hover.color())
         }
     }
-}
 
-/// `inner` in its column, as wide as the cells above and under it. How wide it is by itself is remembered.
-fn placed(draw: &Draw<'_>, key: &str, inner: El, column: usize, facts: &DataColumn, widths: &[f32]) -> El {
-    let inner = draw.measured(key, inner);
-    let width = widths[column];
-    let cell = row().column_index(column + 1).flex_basis(width + 2.0 * SIDE).grow(width).px(SIDE).py(3.0);
-    let cell = cell.items_center().child(inner);
-    if facts.is_end { cell.justify_end() } else { cell }
+    /// `inner` in its column, as wide as the cells above and under it. How wide it is by itself is remembered.
+    fn placed(&self, draw: &Draw<'_>, key: &str, inner: El, column: usize, widths: &[f32]) -> El {
+        let facts = &self.columns[column];
+        let width = widths[column] + 2.0 * SIDE;
+        let cell = row().column_index(column + 1).flex_basis(width).px(SIDE).py(3.0).items_center();
+        let cell = if facts.is_end { cell.justify_end() } else { cell };
+        if self.takes_the_rest(column) {
+            // It is as wide as its column and asks for nothing itself, or long words would widen the table.
+            let inner = inner.w(0.0).grow(1.0).min_w(0.0);
+            return cell.grow(1.0).child(if facts.is_end { inner.justify_end() } else { inner });
+        }
+        let inner = draw.measured(key, inner);
+        // What is left is shared out by how wide the columns are with their sides, as a browser does.
+        let cell = if self.is_set() { cell } else { cell.grow(width) };
+        cell.child(inner)
+    }
 }
 
 impl Part for DataTable {
@@ -331,12 +358,12 @@ impl Part for DataTable {
         let palette = draw.palette();
         let faint = palette.border_faint.color();
         let sorted = draw.memory.sorted(&self.key);
-        let widths: Vec<f32> = (0..self.columns.len()).map(|column| self.natural_width(draw, column)).collect();
-        let least = widths.iter().map(|width| width + 2.0 * SIDE).sum();
+        let widths: Vec<f32> = (0..self.columns.len()).map(|column| self.width(draw, column)).collect();
+        let least: f32 = widths.iter().map(|width| width + 2.0 * SIDE).sum();
 
         let heads = self.columns.iter().enumerate().map(|(column, facts)| {
             let head = self.head(draw, column, sorted);
-            let head = placed(draw, &self.head_key(column), head, column, facts, &widths);
+            let head = self.placed(draw, &self.head_key(column), head, column, &widths);
             let way = sorted.filter(|(sorted, _)| *sorted == column).map(|(_, is_down)| !is_down);
             head.role("columnheader").label(draw.say(&facts.label)).sorted(way)
         });
@@ -370,7 +397,8 @@ impl Part for DataTable {
                 .child(draw.beside_buttons(row()).children(words))
                 .children(buttons(FOOTER))
         });
-        let card = col().key(&*self.key).w_full().radius(radius::LG).clip_rounded(radius::LG);
+        // The line has a place of its own around the rows.
+        let card = col().key(&*self.key).w_full().px(1.0).py(1.0).radius(radius::LG).clip_rounded(radius::LG);
         let card = outlined(card.fill(palette.panel_background.color()), palette.border);
         // What scrolls sideways is at least as wide as its place unless it says how wide it is itself.
         let rows = col().key(format!("{}:rows", self.key)).w_full().scroll_x().child(col().child(table));

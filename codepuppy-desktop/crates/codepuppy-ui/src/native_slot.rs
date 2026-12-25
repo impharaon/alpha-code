@@ -6,7 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use rune::{NativeView, Tx};
+use rune::{NativeView, PasteContentHandler, Tx};
 
 use crate::components::Memory;
 use crate::render::UiIntent;
@@ -64,6 +64,17 @@ impl NativeSlots {
     /// window is seen.
     pub fn go_on(&self, tx: &mut Tx) {
         self.memory.go_on(tx);
+    }
+
+    /// What is pasted while a dialog is open goes to `handler`: only the dialog hears of it then, not the window.
+    pub fn hear_paste(&self, handler: PasteContentHandler) {
+        self.memory.hear_paste(handler);
+    }
+
+    /// Whether a menu or another popup is open in the window. It is drawn under the views in the places, so
+    /// they give way meanwhile.
+    pub fn has_popup(&self) -> bool {
+        self.memory.has_popup()
     }
 
     pub(crate) fn memory(&self) -> Memory {

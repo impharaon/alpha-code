@@ -7,17 +7,22 @@
 //! says why, and its text is in the draft.
 //!
 //! What was sent is settled by its message id, under the account it was sent for, whichever engine runs by
-//! then. A prompt nobody heard of is looked for and never sent again.
+//! then. A prompt nobody heard of is looked for and never sent again by itself. Sent again by the user it is the
+//! same message to the engine; a command, which is none, is looked for first.
+
+use std::sync::mpsc::{self, Receiver, Sender};
 
 use codepuppy_contracts::models::{PreflightBlockReason, SendBlockReason};
-use codepuppy_contracts::session::PromptSubmissionSnapshot;
+use codepuppy_contracts::session::{CommentedLine, PromptPartSnapshotV1, PromptSubmissionSnapshot};
 use codepuppy_models::{ChatChoice, SessionBinding};
-use codepuppy_session::{PreparedPrompt, StartedChat};
+use codepuppy_session::{HeldBack, PreparedPrompt, SentCommand, StartedChat};
 
 use super::*;
+use crate::application::engine_events::EngineEffect;
 use crate::application::models::DISCOVERY;
+use crate::application::receipts::nothing;
 use crate::composition::engine::{EngineAnswer, EnginePoll, StartingEngine};
-use crate::composition::managed_engine::MissingEngine;
+use crate::composition::managed_engine::{MissingEngine, chats_were_not_copied, predecessor_may_run};
 use crate::runtime::AcquireError;
 
 /// A message that waits. It goes out as it was when send was pressed, whatever the window shows by then.
@@ -26,12 +31,16 @@ pub(super) struct WaitingSend {
     /// Whose message it is: it goes out for nobody else.
     epoch: AccountEpoch,
     prepared: PreparedPrompt,
-    /// What its chat brought to the choice of the model; `None` once the model is decided.
-    asked: Option<ChatChoice>,
+    /// What its chat brought to the choice of the model.
+    asked: ChatChoice,
+    /// Whether it has the model it goes out on, by what was known of the models then.
+    is_decided: bool,
     /// The start of the engine it waits for. Without one it waits for something else to be known.
     starting: Option<StartingEngine>,
     /// An engine answered it already, so another one would know no better which models there are.
     is_answered: bool,
+    /// It waits for the end of a command.
+    follows: bool,
 }
 
 impl WaitingSend {
@@ -42,6 +51,27 @@ impl WaitingSend {
     pub(super) const fn waits_for_engine(&self) -> bool {
         self.starting.is_some()
     }
+
+    pub(super) const fn waits_for_command(&self) -> bool {
+        self.follows
+    }
+}
+
+/// Whether the message `submission` may be a command: the engine says what it is once it is asked.
+fn may_call(submission: &PromptSubmissionSnapshot) -> bool {
+    codepuppy_session::slash_call(&submission.text).is_some()
+}
+
+/// What `submission` says: its text, or without any the comments that went along.
+fn said(submission: &PromptSubmissionSnapshot) -> &str {
+    if !submission.text.trim().is_empty() {
+        return &submission.text;
+    }
+    let text = submission.parts.iter().rev().find_map(|part| match part {
+        PromptPartSnapshotV1::Text { text } => Some(text.as_str()),
+        _ => None,
+    });
+    text.unwrap_or_default()
 }
 
 /// Whether an engine started now could offer what stops a send. One that runs may have started before the
@@ -67,16 +97,45 @@ impl Own<'_, ConversationScope> {
         standing: Standing,
         effects: &mut Effects,
     ) {
+        let sent_in = self.session.snapshot().submissions.get(message_id).map(|record| record.key.clone());
+        let called = self.session.snapshot().submissions.get(message_id).filter(|record| may_call(&record.submission));
+        let called = called.and_then(|record| record.submission.session_id.clone());
+        if self.session.settle_stopped(message_id, &receipt) {
+            called.into_iter().for_each(|session| effects.raise(EngineEffect::CallStopped(session)));
+            return;
+        }
+        if let Some(why) = receipt.held_back {
+            self.session.prompt_not_sent(message_id);
+            if let Some(key) = sent_in {
+                match why {
+                    HeldBack::CommandUnread => {
+                        self.say_unsent(key, Some(Unsent::Stopped(SendNotice::CommandUnread)));
+                    }
+                    HeldBack::File(file) => {
+                        effects.raise(ConversationEffect::Refused { key, error: HostError::FileRefused(file) });
+                    }
+                }
+            }
+            return;
+        }
         let taken = standing.is_current() || receipt.definitely_refused();
-        let receipt = if taken { receipt } else { PromptReceipt::unanswered() };
+        let command = receipt.command.clone();
+        let receipt = if taken { receipt } else { PromptReceipt { command, ..PromptReceipt::unanswered() } };
         // A submission the session domain no longer holds went with a data clear.
         let Ok(outcome) = self.session.settle_prompt_submission(message_id, receipt) else { return };
+        if let (Some(session), SubmitOutcome::Rejected { .. } | SubmitOutcome::Unconfirmed { .. }) = (called, &outcome)
+        {
+            // What it asked may be over, and the message it made may be there.
+            effects.raise(EngineEffect::ReadAgain(session));
+        }
         match outcome {
             SubmitOutcome::Admitted { .. } => effects.look_again(ConversationEffect::Admitted),
             SubmitOutcome::Rejected { error, .. } => {
                 // The draft it left from has been replaced, so no page still holds this refusal.
-                if !self.session.snapshot().submissions.contains_key(message_id) {
-                    effects.raise(HostEffect::Tell { window, error: HostError::PromptRefused(error) });
+                if let Some(key) = sent_in
+                    && !self.session.snapshot().submissions.contains_key(message_id)
+                {
+                    effects.raise(ConversationEffect::Refused { key, error: HostError::PromptRefused(error) });
                 }
             }
             SubmitOutcome::Unconfirmed { .. } => {
@@ -88,9 +147,10 @@ impl Own<'_, ConversationScope> {
     }
 }
 
-/// The send of the prompt `message_id` from `window`, for the prompt lane. One whose worker ended may have
+/// The send of the prompt `message_id` from `window`, for `lane`. One whose worker ended may have
 /// reached the engine: the composer offers the read-only check.
 fn send_job(
+    lane: LaneName,
     window: WindowId,
     message_id: MessageId,
     send: impl FnOnce() -> PromptReceipt + Send + 'static,
@@ -103,7 +163,7 @@ fn send_job(
             None
         })
     };
-    let send = Job::on(LaneName::Prompt, send).asked_in(window).within(&[Scope::Account]).lost_untold();
+    let send = Job::on(lane, send).asked_in(window).within(&[Scope::Account]).lost_untold();
     let unsent = message_id.clone();
     let send = send.if_lost(move |own, standing, effects| {
         own.prompt_ended(window, &message_id, PromptReceipt::unanswered(), standing, effects);
@@ -120,10 +180,9 @@ impl HostCore {
             self.kernel.redraw();
             self.conversation.waiting.iter_mut().for_each(|send| send.prepared.follow(&started));
             let StartedChat { slot, session } = started;
-            if self.draft_key(slot.window).as_ref() == Some(&slot)
-                && let Some(chat) = self.windows.get_mut(&slot.window).and_then(|state| state.chat.as_mut())
-            {
-                chat.session = Some(session);
+            self.own::<ConversationScope>().chat_became(slot.clone(), session.clone());
+            if self.draft_key(slot.window).as_ref() == Some(&slot) {
+                self.chat_becomes(slot.window, Some(session));
             }
         }
     }
@@ -134,11 +193,21 @@ impl HostCore {
         let slot = DraftKey { window, workspace, session: None };
         let ConversationScope { session, waiting, .. } = &mut self.conversation;
         // They go on waiting as the prompts of the session they start.
-        waiting
-            .iter_mut()
-            .filter(|send| send.key() == &slot)
-            .for_each(|send| session.leave_unsent_chat(&mut send.prepared));
-        self.conversation.session.leave_unanswered_chat(&slot);
+        let waiting = waiting.iter_mut().filter(|send| send.key() == &slot);
+        let unsent = waiting.filter_map(|send| session.leave_unsent_chat(&mut send.prepared)).last();
+        if let Some(session) = self.conversation.session.leave_unanswered_chat(&slot).or(unsent) {
+            self.own::<ConversationScope>().chat_became(slot, session);
+        }
+    }
+
+    /// The window of the chat `key` says why a message of it was refused: at once while it is in that chat, and
+    /// otherwise when it is back there.
+    pub(in crate::application) fn tell_of_send(&mut self, key: DraftKey, error: HostError) {
+        if self.draft_key(key.window).as_ref() == Some(&key) {
+            self.windows.tell(key.window, error);
+        } else {
+            self.own::<ConversationScope>().say_unsent(key, Some(Unsent::Refused(error)));
+        }
     }
 
     /// The new chat of `window` goes on in the folder of `workspace`, unless its message is on its way or waits.
@@ -168,30 +237,36 @@ impl HostCore {
         // What waits goes first, and what is known of its model by now is what this one is compared with.
         self.follow_waiting_sends();
         let asked = self.chat_choice(&key, settings);
-        let (model, variant, asked) = match self.checked(&key, &asked, self.message_written(&key)) {
+        let (model, variant, is_decided) = match self.checked(&key, &asked, &self.draft_words(&key)) {
             Some(SendCheck::Nothing) => return Ok(()),
-            Some(SendCheck::Ready { model, variant }) => (model, variant, None),
+            Some(SendCheck::Ready { model, variant }) => (model, variant, true),
             Some(SendCheck::Blocked(reason)) if !(an_engine_may_help(reason) && self.server.engine().is_some()) => {
-                self.own::<ConversationScope>().say_unsent(window, Some(SendNotice::Blocked(reason)));
+                let why = Unsent::Stopped(SendNotice::Blocked(reason));
+                self.own::<ConversationScope>().say_unsent(key, Some(why));
                 return Ok(());
             }
             None | Some(SendCheck::Blocked(_)) => {
-                (asked.explicit.as_ref().map(ModelKey::engine_ref), asked.variant.clone(), Some(asked))
+                (asked.explicit.as_ref().map(ModelKey::engine_ref), asked.variant.clone(), false)
             }
         };
-        self.own::<ConversationScope>().say_unsent(window, None);
+        self.conversation.unsent.remove(&key);
+        let outdated = self.outdated_lines(&key);
         let ConversationScope { session, waiting, .. } = &mut self.conversation;
         session.apply(codepuppy_session::Command::SetDraftModel { key: key.clone(), model, variant })?;
         let before = waiting.iter().rfind(|send| send.key() == &key).map(|send| &send.prepared);
         let origin = PromptOrigin::for_followup(delivery);
-        let prepared = match session.prepare_after(before, &key, directory, origin, self.kernel.ids.as_ref()) {
+        let is_outdated = |line: &CommentedLine| outdated.contains(line);
+        let ids = self.kernel.ids.as_ref();
+        let prepared = match session.prepare_after(before, &key, directory, origin, ids, &is_outdated) {
             Ok(prepared) => prepared,
             // Pressed again while this very prompt waits or is on its way.
             Err(SessionError::SubmissionInFlight) => return Ok(()),
             Err(error) => return Err(error.into()),
         };
         let epoch = self.account.epoch();
-        self.go_on_with(WaitingSend { window, epoch, prepared, asked, starting: None, is_answered: false }, None)
+        let (starting, is_answered, follows) = (None, false, false);
+        let send = WaitingSend { window, epoch, prepared, asked, is_decided, starting, is_answered, follows };
+        self.go_on_with(send, None)
     }
 
     /// Whether the message `text` of the chat `key`, which brought `asked` to the choice of its model, can go out
@@ -217,6 +292,21 @@ impl HostCore {
         (!is_open).then_some(checked)
     }
 
+    /// [`Self::checked`] for `send`. The model it was decided for stays as long as there is one: what a chat
+    /// nobody picked a model in would go on with may be another one by now, and is asked for only without it.
+    fn checked_send(&self, send: &WaitingSend) -> Option<SendCheck> {
+        let submission = send.prepared.submission();
+        if let Some(model) = submission.model.clone().filter(|_| send.is_decided) {
+            let (session, variant) = (Some(SessionBinding::Model(model)), submission.variant.clone());
+            let decided = ChatChoice { session, variant, ..ChatChoice::default() };
+            let checked = self.checked(send.key(), &decided, said(submission));
+            if !matches!(checked, Some(SendCheck::Blocked(_))) {
+                return checked;
+            }
+        }
+        self.checked(send.key(), &send.asked, said(submission))
+    }
+
     /// Checks the last submission of `key` read-only, on the prompt lane. Never resends.
     pub(in crate::application) fn submit_reconcile(
         &mut self,
@@ -225,12 +315,12 @@ impl HostCore {
     ) -> Result<(), HostError> {
         let Some(prompts) = self.server.prompts().cloned() else { return Ok(()) };
         let Some(record) = self.conversation.snapshot().latest_submission(&key) else { return Ok(()) };
-        let submission = record.submission.clone();
+        let (submission, command) = (record.submission.clone(), record.command.clone());
         let message_id = submission.message_id.clone();
         // A check whose worker ended first leaves the prompt as unconfirmed as before; it can be
         // checked again.
         let check = move || -> Settle<ConversationScope> {
-            let outcome = codepuppy_session::probe_submission(prompts.as_ref(), &submission);
+            let outcome = codepuppy_session::probe_submission(prompts.as_ref(), &submission, command.as_ref());
             Box::new(move |own, standing, effects| {
                 // What another account finds there says nothing about it.
                 if standing.is_current()
@@ -266,10 +356,15 @@ impl HostCore {
     }
 
     /// Goes on with `send` as far as it gets now; `heard` is what the engine it waits for answered. Until its
-    /// model is known and an engine runs it waits, and returns at once.
+    /// model is known and an engine runs it waits, and returns at once. What was known before an engine ran is
+    /// what the one before registered, so the engine that takes it is asked whether it has the model.
     fn go_on_with(&mut self, mut send: WaitingSend, heard: Option<EnginePoll>) -> Result<(), HostError> {
         let engine = self.server.engine().cloned();
         let mut hold = None;
+        if heard.is_none() && self.has_to_follow(&mut send) {
+            self.conversation.waiting.push(send);
+            return Ok(());
+        }
         match (heard, &engine) {
             (Some(EnginePoll::Starting), _) => {
                 self.conversation.waiting.push(send);
@@ -278,7 +373,6 @@ impl HostCore {
             (Some(EnginePoll::Ready(held)), Some(engine)) => {
                 hold = Some(EngineHold::new(Arc::clone(engine), held));
                 (send.starting, send.is_answered) = (None, true);
-                // What it registered decides which model the message goes out on.
                 self.take_over_engine();
             }
             (Some(EnginePoll::Failed(error)), _) => {
@@ -296,41 +390,54 @@ impl HostCore {
             return Ok(());
         }
         loop {
-            if let Some(asked) = &send.asked {
-                match self.checked(send.key(), asked, &send.prepared.submission().text) {
+            if !send.is_decided || hold.is_some() {
+                let checked = self.checked_send(&send);
+                let is_silent = matches!(
+                    checked,
+                    None | Some(
+                        SendCheck::Nothing
+                            | SendCheck::Blocked(SendBlockReason::Preflight(PreflightBlockReason::NotReady))
+                    )
+                );
+                match checked {
+                    Some(SendCheck::Ready { model, variant }) => {
+                        self.conversation.session.decide_model(&mut send.prepared, model, variant);
+                        send.is_decided = true;
+                    }
+                    // Nothing is said against what was decided.
+                    _ if send.is_decided && is_silent => {}
                     None | Some(SendCheck::Nothing) => {
                         self.conversation.waiting.push(send);
                         return Ok(());
                     }
-                    Some(SendCheck::Ready { model, variant }) => {
-                        self.conversation.session.decide_model(&mut send.prepared, model, variant);
-                        send.asked = None;
-                    }
                     Some(SendCheck::Blocked(reason)) => {
-                        if send.is_answered || engine.is_none() || !an_engine_may_help(reason) {
+                        if send.is_decided || send.is_answered || engine.is_none() || !an_engine_may_help(reason) {
                             self.come_back(send, SendNotice::Blocked(reason));
                             return Ok(());
                         }
                     }
                 }
             }
-            let is_blocked = send.asked.is_some();
-            if let (Some(hold), false) = (hold.take(), is_blocked) {
-                self.take_over_engine();
-                return self.hand_over(send, move |submission| hold.send(submission));
+            if let (Some(hold), true) = (hold.take(), send.is_decided) {
+                if self.has_to_follow(&mut send) {
+                    self.conversation.waiting.push(send);
+                    return Ok(());
+                }
+                return self.hand_over(send, move |submission, earlier| hold.send(submission, earlier));
             }
             let Some(engine) = &engine else {
                 let Some(prompts) = self.server.prompts().cloned() else {
                     self.come_back(send, SendNotice::EngineOffline);
                     return Ok(());
                 };
-                return self
-                    .hand_over(send, move |submission| codepuppy_session::send_prepared(prompts.as_ref(), submission));
+                return self.hand_over(send, move |submission, earlier| {
+                    codepuppy_session::send_prepared(prompts.as_ref(), submission, earlier)
+                });
             };
             self.retire_outdated_engine();
             let demand = EngineDemand::user("conversation.send");
             // Before it is known what the message goes out on, the engine is asked for that first.
-            let demand = if is_blocked { EngineDemand { subject: demand.subject, ..DISCOVERY } } else { demand };
+            let demand = if send.is_decided { demand } else { EngineDemand { subject: demand.subject, ..DISCOVERY } };
             match engine.request(LeaseOwner::Window { id: send.window }, demand) {
                 Ok(EngineAnswer::Ready(held)) => {
                     hold = Some(EngineHold::new(Arc::clone(engine), held));
@@ -350,32 +457,79 @@ impl HostCore {
         }
     }
 
-    /// Hands the message of `send` to the prompt lane, which has `call` send it. The turn's capability snapshot
-    /// is taken here, under the generation of the engine it goes to and not of the one before it. What the lane
-    /// refuses is in the draft as it was.
+    /// Whether `send` waits for a command to end: one that is on its way in its chat, whose message comes first, or
+    /// any at all while there is no lane left for the one it may be.
+    fn has_to_follow(&self, send: &mut WaitingSend) -> bool {
+        let submission = send.prepared.submission();
+        let before = submission.session_id.as_ref().and_then(|chat| self.conversation.snapshot().call_in(chat));
+        send.follows = before.is_some() || may_call(submission) && self.free_command_lane().is_none();
+        send.follows
+    }
+
+    fn free_command_lane(&self) -> Option<LaneName> {
+        let lanes = LaneName::COMMANDS.into_iter().zip(&self.kernel.lanes.command);
+        lanes.into_iter().find(|(_, lane)| lane.pending() == 0).map(|(name, _)| name)
+    }
+
+    /// The lane `submission` goes out on, and what one that may be a command waits for there: what the prompt lane
+    /// was given before it, for its chat may be of that.
+    fn way_out(
+        &mut self,
+        submission: &PromptSubmissionSnapshot,
+    ) -> Result<(LaneName, Option<Receiver<()>>), HostError> {
+        let Some(lane) = self.free_command_lane().filter(|_| may_call(submission)) else {
+            return Ok((LaneName::Prompt, None));
+        };
+        let (passed, turn) = mpsc::channel();
+        let pass = move || -> Settle<ConversationScope> {
+            drop::<Sender<()>>(passed);
+            nothing()
+        };
+        self.submit(Job::on(LaneName::Prompt, pass).within(&[Scope::Account]).lost_untold())?;
+        Ok((lane, Some(turn)))
+    }
+
+    /// Hands the message of `send` to its lane, which looks at its files and has `call` send it. What the
+    /// lane refuses is in the draft as it was.
     fn hand_over(
         &mut self,
         send: WaitingSend,
-        call: impl FnOnce(&PromptSubmissionSnapshot) -> PromptReceipt + Send + 'static,
+        call: impl FnOnce(&PromptSubmissionSnapshot, Option<&SentCommand>) -> PromptReceipt + Send + 'static,
     ) -> Result<(), HostError> {
         let WaitingSend { window, prepared, .. } = send;
         self.kernel.redraw();
-        self.capabilities_for_send(window);
-        let submission = prepared.submission().clone();
-        let job = send_job(window, submission.message_id.clone(), move || call(&submission));
-        let queued = self.submit(job);
+        let (submission, earlier) = (prepared.submission().clone(), prepared.command().cloned());
+        let message = submission.message_id.clone();
+        let check = self.file_check();
+        let queued = self.way_out(&submission).and_then(|(lane, turn)| {
+            let job = send_job(lane, window, message.clone(), move || {
+                // Its turn is there once the lane let go of the other end.
+                if let Some(turn) = turn {
+                    turn.recv().ok();
+                }
+                match check.holds_back(&submission) {
+                    Some(why) => PromptReceipt::held_back(why),
+                    None => call(&submission, earlier.as_ref()),
+                }
+            });
+            Ok(self.submit(job)?)
+        });
         match queued {
-            Ok(()) => self.conversation.session.begin_prompt_submission(prepared),
+            Ok(()) => {
+                self.conversation.session.begin_prompt_submission(prepared);
+                // The engine may have it before the host looks again.
+                self.note_send(&message);
+            }
             Err(_) => self.give_back(window, prepared),
         }
-        Ok(queued?)
+        queued
     }
 
-    /// The message of `send` does not go out: the window says `why`, and nothing of it is lost.
+    /// The message of `send` does not go out: its chat says `why`, and nothing of it is lost.
     fn come_back(&mut self, send: WaitingSend, why: SendNotice) {
         self.kernel.redraw();
+        self.own::<ConversationScope>().say_unsent(send.key().clone(), Some(Unsent::Stopped(why)));
         self.give_back(send.window, send.prepared);
-        self.own::<ConversationScope>().say_unsent(send.window, Some(why));
     }
 
     /// What `window` wrote in `prepared` is in the draft of its chat again. A closed window threw its drafts away.
@@ -431,23 +585,25 @@ impl HostCore {
         self.conversation.waiting.len() < before
     }
 
-    /// Goes on with `send`, whose press was long ago: what stops it now is told to its window.
+    /// Goes on with `send`, whose press was long ago: what stops it now is told in its chat.
     fn followed(&mut self, send: WaitingSend, heard: Option<EnginePoll>) {
-        let window = send.window;
+        let key = send.key().clone();
         if let Err(error) = self.go_on_with(send, heard) {
-            self.windows.tell(window, error);
+            self.tell_of_send(key, error);
         }
     }
 }
 
 /// What the window says when no engine came up. Asking again would not help where a part of the application is
-/// gone, nor where one of before is not known to have ended: that lets no other start in this process.
+/// gone, nor where one of this process is not known to have ended: that lets no other start in it.
 fn engine_notice(error: &AcquireError) -> SendNotice {
     match (MissingEngine::of(error), error) {
         (Some(MissingEngine::Node), _) => SendNotice::NodeMissing,
         (Some(MissingEngine::Files | MissingEngine::Whole), _) => SendNotice::EngineIncomplete,
         (None, AcquireError::Quarantined | AcquireError::StopTimedOut) => SendNotice::EngineStuck,
         (None, AcquireError::StartFailed(failure)) if !failure.cleaned_up => SendNotice::EngineStuck,
+        (None, _) if predecessor_may_run(error) => SendNotice::EngineUnconfirmed,
+        (None, _) if chats_were_not_copied(error) => SendNotice::ChatsNotCopied,
         (None, _) => SendNotice::EngineOffline,
     }
 }
@@ -469,7 +625,7 @@ impl HostCore {
             let message = sent.submission().message_id.clone();
             own.session.begin_prompt_submission(sent);
             let admission = codepuppy_contracts::session::PromptAdmission::Admitted;
-            let receipt = PromptReceipt { admission, probed: None };
+            let receipt = PromptReceipt::from(admission);
             own.prompt_ended(window, &message, receipt, Standing::Current, effects);
         });
         done.unwrap_or_else(|failed| unreachable!("{failed}"));
@@ -487,6 +643,7 @@ mod tests {
             (AcquireError::Quarantined, SendNotice::EngineStuck),
             (AcquireError::StopTimedOut, SendNotice::EngineStuck),
             (StartFailure::with_leftovers("engine-not-answering").into(), SendNotice::EngineStuck),
+            (StartFailure::clean("engine-predecessor-running").into(), SendNotice::EngineUnconfirmed),
             (StartFailure::clean("engine-exited").into(), SendNotice::EngineOffline),
             (AcquireError::TimedOut, SendNotice::EngineOffline),
             (AcquireError::Invalidated, SendNotice::EngineOffline),

@@ -60,6 +60,11 @@ fn extension_of(name: &str) -> Option<String> {
     file.rsplit_once('.').map(|(_, extension)| extension.to_ascii_lowercase())
 }
 
+/// The largest file that goes along whole. The engine refuses the message with a larger one
+/// (`packages/core/src/session/prompt.ts`), and the released client took none
+/// (`packages/ext/host/shared/attachment-path.ts`). A clip is read where it is, however long.
+pub const MAX_ATTACHMENT_BYTES: u64 = 20 * 1024 * 1024;
+
 /// Classifies an attachment by its file name, then its MIME type (`mediaKindOf`). A `.ts` file is
 /// TypeScript even when labelled `video/mp2t`.
 pub fn classify_attachment(name: &str, mime: &str) -> AttachmentClass {
@@ -314,6 +319,30 @@ impl MediaPrefetchCoordinator {
             }
             !orphan
         });
+        cancelled
+    }
+
+    /// Goes on with what `since` holds beside what is here. A transcript that was finished here stays, and one that
+    /// a file with other content now has instead lets go of the one before.
+    #[must_use]
+    pub(crate) fn go_on_after(&mut self, since: Self) -> Vec<PrefetchEffect> {
+        let is_held_since = |before: &PrefetchKey, holder: &PrefetchHolder| {
+            since.entries.iter().any(|(key, entry)| key != before && entry.holders.contains(holder))
+        };
+        let cancelled = self.release_where(is_held_since);
+        for (key, entry) in since.entries {
+            match self.entries.get_mut(&key) {
+                Some(had) => {
+                    had.holders.extend(entry.holders);
+                    had.sent_with.extend(entry.sent_with);
+                    if !had.state.is_finished() {
+                        had.state = entry.state;
+                    }
+                }
+                None => drop(self.entries.insert(key, entry)),
+            }
+        }
+        self.reading.extend(since.reading);
         cancelled
     }
 

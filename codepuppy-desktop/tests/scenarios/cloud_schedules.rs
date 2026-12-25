@@ -1,0 +1,383 @@
+//! Automations the cloud starts (T11, EP-09): the Production composition behind a real headless window, against a
+//! platform of the test that keeps schedules as alpha-platform does ([`entrypoints::Schedules`]). What counts is
+//! what the cloud has afterwards, what the ledger says and that this computer starts none of them itself.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+#[path = "../support/entrypoints.rs"]
+mod entrypoints;
+#[path = "../support/wave1.rs"]
+mod fixtures;
+#[path = "../support/packages.rs"]
+mod packages;
+#[path = "../support/production.rs"]
+mod production;
+#[path = "../support/desktop.rs"]
+mod support;
+#[path = "../support/wave2.rs"]
+mod wave2;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use codepuppy_automation::AutomationTask;
+use codepuppy_desktop::bindings::sidebar::{NEW_KEY, PAUSE_KEY, task_key};
+use codepuppy_desktop::{DesktopHost, PlatformWriteHardening, Surface, WindowShell};
+use codepuppy_storage::{AutomationsFileStore, resolve_data_layout};
+use codepuppy_ui::Message;
+use codepuppy_ui::components::menu_item_key;
+use codepuppy_ui::host::{Env, Runtime};
+use feature_automation::TextInput;
+use serde_json::{Value, json};
+
+use entrypoints::*;
+use support::*;
+
+/// High enough that the page of a new automation fits.
+const WINDOW: (f32, f32) = (1280.0, 2000.0);
+const DAY: u32 = 86_400_000;
+const DAILY: &str = "每天 9 点总结昨天的新闻";
+const PLACE_CLOUD: &str = "automation/place#1";
+const PLACE_HERE: &str = "automation/place#0";
+/// What tries to move it again when that did not work.
+const AGAIN_PLACE: &str = "automation/place-row:retry";
+
+/// The desktop of somebody signed in, on the automations page.
+fn opened_on(world: &World) -> (DesktopHost, Runtime<WindowShell>) {
+    let host = world.start();
+    let mut rt = opened(host.open_window(Surface::Account).headless(WINDOW, Env::new(false, 2.0)));
+    settled(&mut rt);
+    if host.account_snapshot().is_none_or(|account| account.account.is_none()) {
+        sign_in(world, &mut rt, "account/sign-in", "acct_a");
+    }
+    go(&mut rt, Surface::Automations);
+    (host, rt)
+}
+
+/// Every key of the page with what it says, for a failure.
+fn page(rt: &Runtime<WindowShell>) -> Vec<(String, String)> {
+    drawn(rt).into_iter().filter(|(key, _)| key.starts_with("automation/")).collect()
+}
+
+/// Whether the page says `words` anywhere.
+fn reads(rt: &Runtime<WindowShell>, words: &str) -> bool {
+    rt.elements().iter().any(|element| element.text.as_deref() == Some(words))
+}
+
+/// Writes `sentence` on the page of a new automation and makes it, in the cloud or here.
+fn make(rt: &mut Runtime<WindowShell>, sentence: &str, in_cloud: bool) {
+    if element(rt, TextInput::Sentence.key()).is_none() {
+        press(rt, NEW_KEY);
+    }
+    if value(rt, TextInput::Sentence.key()).is_empty() {
+        fill(rt, TextInput::Sentence.key(), sentence);
+    }
+    press(rt, if in_cloud { PLACE_CLOUD } else { PLACE_HERE });
+    press(rt, "automation/new-create");
+    settled(rt);
+}
+
+/// What the page asked for came to its end.
+fn settled(rt: &mut Runtime<WindowShell>) {
+    until(rt, "the end of the presses", |rt| host_of(rt).pending_background_jobs() == 0);
+    until(rt, "the end of what followed", |rt| host_of(rt).pending_background_jobs() == 0);
+}
+
+fn tasks(host: &DesktopHost) -> Vec<AutomationTask> {
+    host.automation_snapshot().unwrap().tasks
+}
+
+/// Where the automations are on the disk.
+fn ledger(world: &World) -> PathBuf {
+    let layout = resolve_data_layout(&world.root.layout()).unwrap();
+    AutomationsFileStore::new(&layout, Arc::new(PlatformWriteHardening)).ledger_path()
+}
+
+fn written(world: &World) -> Value {
+    serde_json::from_slice(&std::fs::read(ledger(world)).unwrap()).unwrap()
+}
+
+/// The schedule the ledger names for the first automation; `None` for one this computer starts.
+fn place(world: &World) -> Option<String> {
+    written(world)["tasks"][0]["cloud"]["schedule"].as_str().map(str::to_owned)
+}
+
+fn kept(world: &World) -> Vec<Value> {
+    world.platform.state().schedules.kept.clone()
+}
+
+/// The lines of the changes that arrived since this was asked last.
+fn changes(world: &World) -> Vec<String> {
+    std::mem::take(&mut world.platform.state().schedules.changes).into_iter().map(|(line, _)| line).collect()
+}
+
+fn fates(world: &World, fates: &[Fate]) {
+    world.platform.state().schedules.fates.extend(fates);
+}
+
+/// Time passes with the application open.
+fn pass(world: &World, rt: &mut Runtime<WindowShell>, millis: u32) {
+    world.clock.advance_millis(millis);
+    host_of(rt).on_system_wake();
+    settled(rt);
+}
+
+#[test]
+fn an_automation_in_the_cloud_starts_there_and_never_here() {
+    let world = World::new("cloud-made");
+    let (host, mut rt) = opened_on(&world);
+    make(&mut rt, DAILY, true);
+    let there = kept(&world);
+    assert_eq!(there.len(), 1, "{:?}", page(&rt));
+    assert_eq!((&there[0]["cron"], &there[0]["enabled"]), (&json!("0 9 * * *"), &json!(true)));
+    assert_eq!(there[0]["envelope"]["input"], json!({ "question": tasks(&host)[0].prompt }));
+    assert_eq!(place(&world).as_deref(), Some("sch_1"));
+    // Whatever is due, today and when the computer comes back after days.
+    for _ in 0..3 {
+        pass(&world, &mut rt, DAY);
+    }
+    host.shutdown(PATIENCE);
+    drop((rt, host));
+    let (host, mut rt) = opened_on(&world);
+    pass(&world, &mut rt, DAY);
+    assert_eq!(runs_of(&host), []);
+    assert_eq!(world.engine.state().posted, Vec::<Value>::new(), "no engine was told to run it");
+    assert_eq!(changes(&world), ["POST /v1/cloud/schedules"]);
+    world.nothing_left_this_computer();
+}
+
+#[test]
+fn a_lost_answer_makes_no_second_schedule_and_a_lost_request_none() {
+    let world = World::new("cloud-lost");
+    let (host, mut rt) = opened_on(&world);
+    fates(&world, &[Fate::Lost, Fate::AnswerLost]);
+    make(&mut rt, DAILY, true);
+    assert_eq!((kept(&world).len(), tasks(&host).len()), (0, 0));
+    let no_answer = said(&rt, Message::AutomationCloudNoAnswer);
+    assert!(reads(&rt, &no_answer), "{:?}", page(&rt));
+    assert_eq!(value(&rt, TextInput::Sentence.key()), DAILY, "what was written stays");
+    make(&mut rt, DAILY, true);
+    assert_eq!((kept(&world).len(), tasks(&host).len()), (1, 1), "{:?}", page(&rt));
+    assert_eq!(place(&world).as_deref(), Some("sch_1"));
+    assert_eq!(changes(&world), ["POST /v1/cloud/schedules"]);
+}
+
+/// The same for whatever changes one: when nobody heard the answer, the cloud is asked how it has it now.
+#[test]
+fn a_change_whose_answer_got_lost_is_looked_up_and_stands_on_both_sides() {
+    let world = World::new("cloud-unheard");
+    let (host, mut rt) = opened_on(&world);
+    for sentence in [DAILY, "每周一 10 点整理周报"] {
+        make(&mut rt, sentence, true);
+    }
+    press(&mut rt, &task_key(&tasks(&host)[0].id));
+    press(&mut rt, "automation/tab#1");
+    fates(&world, &[Fate::AnswerLost]);
+    fill(&mut rt, TextInput::Prompt.key(), "，每条一句");
+    press(&mut rt, "automation/tab#2");
+    settled(&mut rt);
+    let told = kept(&world)[0]["envelope"]["input"]["question"].clone();
+    assert!(told.as_str().unwrap().ends_with("，每条一句"), "{told}");
+    assert_eq!(told, json!(tasks(&host)[0].prompt), "{:?}", page(&rt));
+
+    fates(&world, &[Fate::Done, Fate::AnswerLost]);
+    press(&mut rt, PAUSE_KEY);
+    settled(&mut rt);
+    let on = kept(&world).iter().filter(|kept| kept["enabled"] == true).count();
+    assert_eq!((on, host.automation_snapshot().unwrap().paused), (0, true), "{:?}", drawn(&rt));
+
+    fates(&world, &[Fate::AnswerLost]);
+    press(&mut rt, "automation/more");
+    press(&mut rt, &menu_item_key("automation/more", 0));
+    settled(&mut rt);
+    assert_eq!((kept(&world).len(), tasks(&host).len()), (1, 1), "{:?}", drawn(&rt));
+}
+
+/// Nobody would know of a schedule whose automation could not be written.
+#[test]
+fn a_schedule_whose_automation_cannot_be_written_is_ended_again() {
+    let world = World::new("cloud-unwritten");
+    let (host, mut rt) = opened_on(&world);
+    // A folder in its place takes no ledger.
+    std::fs::create_dir_all(ledger(&world).join("in the way")).unwrap();
+    make(&mut rt, DAILY, true);
+    assert_eq!(changes(&world), ["POST /v1/cloud/schedules", "DELETE /v1/cloud/schedules/sch_1"]);
+    assert_eq!((kept(&world).len(), tasks(&host).len()), (0, 0), "{:?}", page(&rt));
+    assert!(element(&rt, "automation/new-failure").is_some(), "{:?}", page(&rt));
+}
+
+#[test]
+fn a_change_the_cloud_refuses_changes_nothing_here_and_can_be_tried_again() {
+    let world = World::new("cloud-changed");
+    let (host, mut rt) = opened_on(&world);
+    make(&mut rt, DAILY, true);
+    changes(&world);
+    press(&mut rt, "automation/tab#1");
+    let before = tasks(&host)[0].prompt.clone();
+    fates(&world, &[Fate::Refused(413, "control_envelope_too_large")]);
+    fill(&mut rt, TextInput::Prompt.key(), "，每条一句");
+    press(&mut rt, "automation/tab#2");
+    settled(&mut rt);
+    press(&mut rt, "automation/tab#1");
+    assert_eq!(tasks(&host)[0].prompt, before);
+    assert_eq!(kept(&world)[0]["envelope"]["input"]["question"], json!(before));
+    let too_long = said(&rt, Message::AutomationCloudTooLong);
+    assert!(reads(&rt, &too_long), "{:?}", page(&rt));
+    // Leaving the field once more tries it again.
+    press(&mut rt, TextInput::Prompt.key());
+    press(&mut rt, "automation/tab#2");
+    settled(&mut rt);
+    let after = tasks(&host)[0].prompt.clone();
+    assert!(after != before && after.ends_with("，每条一句"), "{after}: {:?}", page(&rt));
+    assert_eq!(kept(&world)[0]["envelope"]["input"]["question"], json!(after));
+    assert_eq!(changes(&world), ["PATCH /v1/cloud/schedules/sch_1"; 2]);
+}
+
+#[test]
+fn pausing_all_turns_every_schedule_or_none() {
+    let world = World::new("cloud-paused");
+    let (host, mut rt) = opened_on(&world);
+    for sentence in [DAILY, "每周一 10 点整理周报", "每天 20 点检查备份"] {
+        make(&mut rt, sentence, true);
+    }
+    make(&mut rt, "每小时看一次邮件", false);
+    assert_eq!((kept(&world).len(), tasks(&host).len()), (3, 4), "{:?}", page(&rt));
+    // The cloud stopped the third by itself, and this computer has read that.
+    world.platform.state().schedules.kept[2]["enabled"] = json!(false);
+    world.platform.state().schedules.kept[2]["disabled_reason"] = json!("consecutive_failures");
+    pass(&world, &mut rt, 61_000);
+    changes(&world);
+    let on = || kept(&world).iter().map(|kept| kept["enabled"] == true).collect::<Vec<_>>();
+    let paused = || host.automation_snapshot().unwrap().paused;
+
+    fates(&world, &[Fate::Done, Fate::Refused(429, "rate_limited")]);
+    press(&mut rt, PAUSE_KEY);
+    settled(&mut rt);
+    assert_eq!((on(), paused()), (vec![true, true, false], false), "the first is switched back on");
+    let refused = said(&rt, Message::AutomationCloudRateLimited);
+    assert!(reads(&rt, &refused), "{:?}", drawn(&rt));
+
+    press(&mut rt, PAUSE_KEY);
+    settled(&mut rt);
+    assert_eq!((on(), paused()), (vec![false, false, false], true));
+    pass(&world, &mut rt, 2 * 3_600_000);
+    assert_eq!(runs_of(&host), []);
+    press(&mut rt, PAUSE_KEY);
+    settled(&mut rt);
+    assert_eq!((on(), paused()), (vec![true, true, false], false), "whoever has to look at one does so");
+}
+
+#[test]
+fn an_automation_moves_there_and_back_and_is_due_in_one_place() {
+    let world = World::new("cloud-moved");
+    let (host, mut rt) = opened_on(&world);
+    make(&mut rt, DAILY, false);
+    let due_here = |host: &DesktopHost| tasks(host)[0].next_due.is_some();
+    assert!(due_here(&host) && place(&world).is_none());
+    press(&mut rt, "automation/tab#2");
+    fates(&world, &[Fate::Refused(400, "schedule_limit_reached")]);
+    press(&mut rt, PLACE_CLOUD);
+    settled(&mut rt);
+    assert!(due_here(&host) && place(&world).is_none(), "it stays where it was");
+    assert!(reads(&rt, &said(&rt, Message::AutomationCloudLimit)), "{:?}", page(&rt));
+    press(&mut rt, AGAIN_PLACE);
+    settled(&mut rt);
+    assert!(!due_here(&host) && place(&world).is_some(), "{:?}", page(&rt));
+    fates(&world, &[Fate::Lost]);
+    press(&mut rt, PLACE_HERE);
+    settled(&mut rt);
+    assert!(!due_here(&host) && place(&world).is_some(), "it may still run there");
+    press(&mut rt, AGAIN_PLACE);
+    settled(&mut rt);
+    assert!(due_here(&host) && place(&world).is_none() && kept(&world).is_empty());
+
+    // Removed, it is gone there as well, or it is still here.
+    press(&mut rt, PLACE_CLOUD);
+    settled(&mut rt);
+    fates(&world, &[Fate::Lost]);
+    for left in [1, 0] {
+        press(&mut rt, "automation/more");
+        press(&mut rt, &menu_item_key("automation/more", 0));
+        settled(&mut rt);
+        assert_eq!((tasks(&host).len(), kept(&world).len()), (left, left), "{:?}", page(&rt));
+    }
+}
+
+const REPORT: &[u8] = "# 今天\n三件事".as_bytes();
+const ANOTHER: &[u8] = b"another of that name";
+const ESCAPED: &[u8] = b"below the project all the same";
+
+/// What ran in the cloud while nobody looked, with its files, once and only once.
+#[test]
+fn what_the_cloud_ran_is_on_the_page_once_with_its_files_in_the_project() {
+    let world = World::new("cloud-ran");
+    let (host, mut rt) = opened_on(&world);
+    make(&mut rt, DAILY, true);
+    let files: Vec<MadeFile> = vec![
+        ("art_report", "out/report.md", REPORT),
+        ("art_report_2", "report.md", ANOTHER),
+        ("art_escape", "../../../../outside.md", ESCAPED),
+    ];
+    {
+        let mut state = world.platform.state();
+        state.schedules.fired.push((String::from("sch_1"), String::from("job_1"), NOW + 60_000));
+        // One of a schedule nobody here knows.
+        state.schedules.fired.push((String::from("sch_elsewhere"), String::from("job_2"), NOW + 60_000));
+        state.schedules.files.insert(String::from("job_1"), files);
+        state.jobs.insert(String::from("job_1"), json!("running"));
+    }
+    let ran = || written(&world)["cloudRuns"].as_array().cloned().unwrap_or_default();
+    pass(&world, &mut rt, 120_000);
+    assert_eq!((ran().len(), text_of(&rt, "automation/run-0-result")), (1, Some(String::from("Running now"))));
+    world.platform.state().jobs.insert(String::from("job_1"), json!("completed"));
+    pass(&world, &mut rt, 61_000);
+    let folder = std::fs::canonicalize(&world.folder.path).unwrap();
+    let below = folder.join(".codepuppy/runs/job_1/artifacts");
+    let read = |name: &str| std::fs::read(below.join(name)).unwrap_or_default();
+    assert_eq!(read("report.md"), REPORT, "{:?} {:?}", ran(), page(&rt));
+    assert_eq!((read("2-report.md"), read("outside.md")), (ANOTHER.to_vec(), ESCAPED.to_vec()));
+    assert_eq!(std::fs::read_dir(&below).unwrap().count(), 3);
+    let known = ran();
+    assert_eq!((known.len(), known[0]["files"].as_array().unwrap().len()), (1, 3), "{known:?}");
+
+    // The user finds the first of them, and looking again brings nothing twice.
+    press(&mut rt, "automation/result#0");
+    until(&mut rt, "the file", |rt| host_of(rt).preview_pane(id_of(rt)).is_some_and(|pane| pane.current().is_some()));
+    let read_once = world.platform.count("GET /v1/cloud/artifacts/art_report/content");
+    host.shutdown(PATIENCE);
+    drop((rt, host));
+    let (_host, mut rt) = opened_on(&world);
+    pass(&world, &mut rt, 61_000);
+    assert_eq!(ran(), known);
+    assert_eq!((read_once, world.platform.count("GET /v1/cloud/artifacts/art_report/content")), (1, 1));
+    world.nothing_left_this_computer();
+}
+
+/// One that was ended elsewhere says so, and is made again when the user switches it on.
+#[test]
+fn a_schedule_the_cloud_does_not_have_any_more_says_so_and_is_made_again_on_request() {
+    let world = World::new("cloud-gone");
+    let (host, mut rt) = opened_on(&world);
+    make(&mut rt, DAILY, true);
+    world.platform.state().schedules.kept.clear();
+    pass(&world, &mut rt, 61_000);
+    assert!(reads(&rt, &said(&rt, Message::AutomationCloudGone)), "{:?}", drawn(&rt));
+    assert_eq!(tasks(&host)[0].next_due, None, "it does not come home by itself");
+    changes(&world);
+    press(&mut rt, "automation/enabled");
+    settled(&mut rt);
+    press(&mut rt, "automation/enabled");
+    settled(&mut rt);
+    assert_eq!((kept(&world).len(), place(&world).unwrap()), (1, String::from("sch_2")));
+    assert_eq!(changes(&world), ["POST /v1/cloud/schedules"]);
+    assert!(!reads(&rt, &said(&rt, Message::AutomationCloudGone)));
+
+    // Of whoever signs in next the cloud has none of them, which says nothing about these.
+    sign_out_by_menu(&mut rt);
+    settled(&mut rt);
+    let asked = || world.platform.count("GET /v1/cloud/schedules");
+    let before = asked();
+    go(&mut rt, Surface::Automations);
+    pass(&world, &mut rt, 61_000);
+    assert_eq!(asked(), before, "nobody is signed in to ask for");
+    assert!(place(&world).is_some() && !reads(&rt, &said(&rt, Message::AutomationCloudGone)));
+}

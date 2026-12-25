@@ -727,7 +727,8 @@ pub struct ComposerSurface {
     pub placeholder: Option<ChoiceLabel>,
     pub is_first: bool,
     pub active: Option<String>,
-    pub places: Places<7>,
+    pub comments: Option<ChoiceLabel>,
+    pub places: Places<8>,
 }
 
 impl ComposerSurface {
@@ -743,8 +744,18 @@ impl ComposerSurface {
             placeholder: None,
             is_first: false,
             active: None,
+            comments: None,
             places,
         }
+    }
+
+    /// What was written on lines of the changes, over the text: small [`super::AttachmentChip`]s, which `label`
+    /// names together.
+    #[must_use]
+    pub fn comments(mut self, label: impl Into<ChoiceLabel>, chips: Vec<Node>) -> ComposerSurface {
+        self.comments = Some(label.into());
+        self.places.put(7, chips);
+        self
     }
 
     with! {
@@ -798,6 +809,7 @@ impl Part for ComposerSurface {
     fn facts(&self, tell: &mut dyn FnMut(Fact<'_>)) {
         tell(Fact::Words(Some(&self.label)));
         tell(Fact::Words(self.placeholder.as_ref()));
+        tell(Fact::Words(self.comments.as_ref()));
     }
 
     fn width(&self) -> Width {
@@ -853,6 +865,11 @@ impl Part for ComposerSurface {
             let files = row().key(format!("{key}:files")).role(Role::List.aria()).w_full().scroll_x();
             files.clip_fade_x_edges(0.0, 40.0).child(line)
         });
+        let comments = self.comments.as_ref().filter(|_| !self.places.at(7).is_empty()).map(|label| {
+            let above = if files.is_some() { 8.0 } else { 12.0 };
+            let line = row().key(format!("{key}:comments")).role(Role::List.aria()).label(draw.say(label));
+            line.w_full().flex_wrap().gap(8.0).pt(above).px(14.0).pb(2.0).children(draw.nodes(self.places.at(7)))
+        });
 
         let has_focus = format!("{key}:focus");
         let is_focused = draw.memory.is_unfolded(&has_focus, false);
@@ -867,6 +884,7 @@ impl Part for ComposerSurface {
             .radius(radius::X2L)
             .fill(palette.panel_background.color())
             .children(files)
+            .children(comments)
             .child(text.scroll(ScrollSpec::stick_bottom()))
             .children(draw.nodes(self.places.at(2)))
             .child(bar)

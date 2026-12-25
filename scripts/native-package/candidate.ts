@@ -37,9 +37,17 @@ export const ENGINE_FILES = {
   engine: "engine.mjs",
   fileWorker: "execution-file-worker.js",
   fence: "codepuppy-fence/codepuppy_fence.node",
+  packages: "codepuppy-fence/codepuppy-package-manager",
   ext: "codepuppy-ext/server.js",
   extManifest: "codepuppy-ext/bundled-tools.json",
   office: "office-mcp/tools.json",
+  // The page that lays out Office documents (`composition/production.rs`), which `packages/ext/scripts/build-office-page.ts` builds.
+  officePage: "office-page/host.html",
+  officePageScript: "office-page/app.js",
+  officePageSlides: "office-page/pptx.worker.js",
+  officePageSheets: "office-page/sheet.worker.js",
+  /** Which migrations it runs on the chats: the host copies them before, and tells those of a newer application. */
+  migrations: "migrations.json",
 } as const
 
 /** The one native module the Rust AI SDK comes in, by its place in a packaged engine: its loader opens it beside `engine.mjs`. */
@@ -68,7 +76,7 @@ export function bundleDigest(files: readonly BundleFile[]) {
 
 const PROGRAM = new RegExp(`^Contents/MacOS/(${Object.values(PRODUCT_NAMES).join("|")})$`)
 /** What macOS has to run or load of a candidate. The rest is read by these. */
-const RUNS = [PROGRAM, new RegExp(`^${ENGINE_DIRECTORY}/(${[ENGINE_FILES.node, ENGINE_FILES.fence, RUST_SDK_MODULE].join("|").replaceAll(".", "\\.")})$`)]
+const RUNS = [PROGRAM, new RegExp(`^${ENGINE_DIRECTORY}/(${[ENGINE_FILES.node, ENGINE_FILES.fence, ENGINE_FILES.packages, RUST_SDK_MODULE].join("|").replaceAll(".", "\\.")})$`)]
 
 const ARM64 = 0x0100000c
 const PROCESSORS: Readonly<Record<number, string>> = { [ARM64]: "arm64", 0x01000007: "x86_64", 7: "i386" }

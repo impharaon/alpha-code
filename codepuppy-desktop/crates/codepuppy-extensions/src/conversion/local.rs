@@ -10,7 +10,7 @@
 
 mod arguments;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use codepuppy_contracts::primitives::Sha256Digest;
 use serde_json::{Map, Value, json};
@@ -28,7 +28,11 @@ pub enum LocalFile {
     /// A configuration with MCP servers, as its JSON or JSONC reads.
     Servers(Value),
     /// The files of a skill's folder by their path in it, `SKILL.md` among them.
-    Skill(BTreeMap<String, Vec<u8>>),
+    Skill {
+        files: BTreeMap<String, Vec<u8>>,
+        /// Those of them that can be run.
+        programs: BTreeSet<String>,
+    },
     /// The Markdown of one agent.
     Agent(Vec<u8>),
 }
@@ -64,9 +68,13 @@ pub fn convert(path: &str, file: LocalFile) -> Result<ConvertedPlugin, LocalFile
     let stem = if stem.is_empty() { file_name.trim_start_matches('.') } else { stem };
     let folder = parts.next().unwrap_or_default();
     let mut made = Made::default();
+    let mut runs = BTreeSet::new();
     let (provider, name) = match file {
         LocalFile::Servers(document) => (made.servers(document)?, stem.to_owned()),
-        LocalFile::Skill(files) => (Provider::Skill, made.skill(files, folder)?),
+        LocalFile::Skill { files, programs } => {
+            runs = programs;
+            (Provider::Skill, made.skill(files, folder)?)
+        }
         LocalFile::Agent(content) => {
             made.agent(stem, content)?;
             (Provider::ClaudeCode, stem.to_owned())
@@ -80,7 +88,8 @@ pub fn convert(path: &str, file: LocalFile) -> Result<ConvertedPlugin, LocalFile
         .iter()
         .map(|(path, content)| {
             let digest = Sha256Digest::hash_bytes(content).to_hex();
-            json!({ "kind": "file", "path": path, "mode": 0o644, "bytes": content.len(), "digest": format!("sha256:{digest}") })
+            let mode = if runs.contains(path) { 0o755 } else { 0o644 };
+            json!({ "kind": "file", "path": path, "mode": mode, "bytes": content.len(), "digest": format!("sha256:{digest}") })
         })
         .collect();
     let digest = package_content_digest(&archive_tree(&tree).map_err(|_| LocalFileRefusal::Unreadable)?);
@@ -876,6 +885,10 @@ mod tests {
         value.as_object().unwrap().iter().map(|(path, content)| (path.clone(), bytes(content))).collect()
     }
 
+    fn skill_of(files: BTreeMap<String, Vec<u8>>) -> LocalFile {
+        LocalFile::Skill { files, programs: BTreeSet::new() }
+    }
+
     fn notes(plugin: ConvertedPlugin) -> Vec<(String, String)> {
         let notices = plugin.accept().unwrap().notices;
         notices.into_iter().map(|notice| (notice.path, notice.message)).collect()
@@ -888,7 +901,7 @@ mod tests {
             let file = match (sample.get("servers"), sample.get("agent")) {
                 (Some(servers), _) => LocalFile::Servers(servers.clone()),
                 (_, Some(agent)) => LocalFile::Agent(bytes(agent)),
-                _ => LocalFile::Skill(files(&sample["skill"])),
+                _ => LocalFile::Skill { files: files(&sample["skill"]), programs: BTreeSet::new() },
             };
             let mut plugin = convert(sample["path"].as_str().unwrap(), file).unwrap();
             // The kernel has no word for what it leaves in a configuration.
@@ -1047,7 +1060,7 @@ mod tests {
     fn the_hooks_of_a_definition_are_named_and_never_run() {
         let content =
             b"---\nname: a\nhooks:\n  Stop:\n    - hooks:\n        - type: command\n          command: ./a.sh\n---\n";
-        let skill = LocalFile::Skill(BTreeMap::from([(SKILL.to_owned(), content.to_vec())]));
+        let skill = skill_of(BTreeMap::from([(SKILL.to_owned(), content.to_vec())]));
         for (file, path) in [(skill, SKILL), (LocalFile::Agent(content.to_vec()), "agents/a.md")] {
             let plugin = convert("/home/me/a.md", file).unwrap();
             assert_eq!(plugin.definition["entries"].as_array().unwrap().len(), 1);
@@ -1073,6 +1086,6 @@ mod tests {
             let refused = convert("/home/me/a.md", LocalFile::Agent(content.to_vec()));
             assert_eq!(refused, Err(LocalFileRefusal::Unreadable));
         }
-        assert_eq!(convert("/a/SKILL.md", LocalFile::Skill(BTreeMap::new())), Err(LocalFileRefusal::Unreadable));
+        assert_eq!(convert("/a/SKILL.md", skill_of(BTreeMap::new())), Err(LocalFileRefusal::Unreadable));
     }
 }

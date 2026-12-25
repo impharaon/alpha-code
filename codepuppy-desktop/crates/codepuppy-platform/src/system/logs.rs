@@ -8,11 +8,13 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use codepuppy_contracts::ports::ClockPort;
 use serde::Serialize;
 
+use super::files::CopyPlace;
 use super::new_file::{own_names, with_own_name};
 use super::{SystemFailure, files};
 use crate::redaction::SharedText;
@@ -54,16 +56,15 @@ struct Manifest<'a> {
 }
 
 /// Packs with the archiver of this system. The Windows side has not run yet.
-#[derive(Debug)]
-pub struct SystemLogArchive<C> {
+pub struct SystemLogArchive {
     scratch: PathBuf,
-    clock: C,
+    clock: Arc<dyn ClockPort>,
 }
 
-impl<C: ClockPort> SystemLogArchive<C> {
+impl SystemLogArchive {
     /// `scratch` is a folder of the application alone, in which every export has one of its own. What is
     /// written there has been gone through already, and does not stay.
-    pub fn new(scratch: PathBuf, clock: C) -> Self {
+    pub fn new(scratch: PathBuf, clock: Arc<dyn ClockPort>) -> Self {
         Self { scratch, clock }
     }
 
@@ -104,12 +105,12 @@ impl<C: ClockPort> SystemLogArchive<C> {
         fs::write(staged.join("manifest.json"), manifest.map_err(|_| SystemFailure::Unknown)?)?;
         let archive = own.join("packed.zip");
         archive_folder(&staged, &archive)?;
-        files::copy_to(&archive, to)?;
+        files::copy_to(&archive, &CopyPlace::chosen_now(to.to_path_buf()))?;
         Ok(logs)
     }
 }
 
-impl<C: ClockPort> LogArchivePort for SystemLogArchive<C> {
+impl LogArchivePort for SystemLogArchive {
     fn export(
         &self,
         folders: &[(&str, &Path)],
@@ -126,7 +127,7 @@ impl<C: ClockPort> LogArchivePort for SystemLogArchive<C> {
     }
 }
 
-impl<C> SystemLogArchive<C> {
+impl SystemLogArchive {
     /// Exports that were broken off, which ended with their process.
     fn clear_what_others_left(&self) -> io::Result<()> {
         for left in fs::read_dir(&self.scratch)? {
@@ -268,7 +269,7 @@ mod tests {
         fn export(&self, to: &Path) -> Result<ExportedLogs, SystemFailure> {
             let (host, none) = (self.0.join("host"), self.0.join("none"));
             let about = BTreeMap::from([("version", String::from("0.4.0")), ("user", String::from("13800138000"))]);
-            let archive = SystemLogArchive::new(self.0.join("scratch"), SystemClock::new());
+            let archive = SystemLogArchive::new(self.0.join("scratch"), Arc::new(SystemClock::new()));
             let exported = archive.export(&[("host", &host), ("engine", &none)], &about, to);
             assert_eq!(fs::read_dir(self.0.join("scratch")).unwrap().count(), 0, "nothing is left behind");
             exported
@@ -340,7 +341,7 @@ mod tests {
         let scratch = roots[0].0.join("scratch");
         let exported: Vec<ExportedLogs> = std::thread::scope(|scope| {
             let started = roots.each_ref().map(|root| {
-                let archive = SystemLogArchive::new(scratch.clone(), SystemClock::new());
+                let archive = SystemLogArchive::new(scratch.clone(), Arc::new(SystemClock::new()));
                 let (host, to) = (root.0.join("host"), root.0.join("logs.zip"));
                 scope.spawn(move || archive.export(&[("host", host.as_path())], &BTreeMap::new(), &to).unwrap())
             });
@@ -387,7 +388,7 @@ mod tests {
         let key = "seen:\n-----BEGIN PRIVATE KEY-----\nMIIEvgIBADAN\n-----END PRIVATE KEY-----\nend";
         let about = BTreeMap::from([("diagnosis", key.to_owned())]);
         let to = root.0.join("logs.zip");
-        SystemLogArchive::new(root.0.join("scratch"), SystemClock::new()).export(&[], &about, &to).unwrap();
+        SystemLogArchive::new(root.0.join("scratch"), Arc::new(SystemClock::new())).export(&[], &about, &to).unwrap();
         let opened = root.0.join("opened");
         let ditto = Command::new("/usr/bin/ditto").args(["-x", "-k"]).args([&to, &opened]).status();
         assert!(ditto.unwrap().success());

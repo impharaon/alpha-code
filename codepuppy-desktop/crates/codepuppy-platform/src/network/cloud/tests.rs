@@ -3,10 +3,14 @@ use std::sync::Mutex;
 use codepuppy_account::{Edition, EndpointUrl};
 use codepuppy_cloud::video_archive::{ArchiveAttachment, ArchiveAttachmentKind, ArchiveMessage, ArchiveMime};
 use codepuppy_cloud::{
-    ChatArchiveCoordinator, ChatArchiveTurn, CheckedLimits, CloudRequestPlanner, CloudToolCall, FirstPartyCloudTool,
-    IdempotencyKey, SourceRange, UploadConsentLedger, UploadIntent, VideoSource,
+    ChatArchiveCoordinator, ChatArchiveTurn, CheckedLimits, CloudContext, CloudJobService, CloudRequestPlanner,
+    CloudToolCall, FirstPartyCloudTool, IdempotencyKey, LedgerCursor, ScheduleForm, SourceRange, UploadConsentLedger,
+    UploadIntent, VideoSource,
 };
-use codepuppy_contracts::primitives::Sha256Digest;
+use codepuppy_contracts::layout::CloudStateFile;
+use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
+use codepuppy_contracts::primitives::{Sha256Digest, UtcTimestamp};
+use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 
 use super::*;
 use crate::network::test_server::{Reply, TestServer, closed_port};
@@ -25,6 +29,17 @@ impl EndpointSource for Endpoints {
             cloud: url.clone(),
             mcp: url,
         })
+    }
+}
+
+/// Notes how long each request may take and answers none.
+#[derive(Default)]
+struct Patience(Mutex<Vec<(String, Duration)>>);
+
+impl HttpExchangePort for Patience {
+    fn exchange(&self, request: &HttpRequest) -> Result<HttpResponse, TransportFailure> {
+        self.0.lock().unwrap().push((request.url().as_str().to_owned(), request.timeout()));
+        Err(TransportFailure::Timeout)
     }
 }
 
@@ -118,6 +133,32 @@ fn a_dispatch_is_sent_once_with_its_credential_correlation_and_idempotency_key()
         credentials.asked.lock().unwrap().as_slice(),
         [(AccountEpoch::new(1), CloudAuthMode::PlatformAccess, CloudRoute::JobDispatch)]
     );
+}
+
+/// The page of the account waits as long as the released client's, not as long as a tool may take.
+#[test]
+fn what_the_account_page_shows_is_waited_for_eight_seconds() {
+    let http = Arc::new(Patience::default());
+    let transport = PlatformCloudTransport::new(
+        http.clone(),
+        Arc::new(Endpoints(String::from("http://127.0.0.1:9"))),
+        Arc::new(Credentials { token: TOKEN.to_owned(), asked: Mutex::default() }),
+        CloudRouteTable::desktop_baseline(),
+        Arc::new(Files::default()),
+    );
+    let (limits, consents) = (CheckedLimits::locked().unwrap(), UploadConsentLedger::new());
+    let planner = CloudRequestPlanner::new(&limits, &consents);
+    let page = LedgerCursor::first(AccountEpoch::new(1)).plan(&planner, RequestId::new("req_page").unwrap(), 200);
+    for request in [page.unwrap(), search("req_search")] {
+        assert_eq!(
+            transport.send(&request).unwrap_err(),
+            ambiguous(request.request_id().as_str(), AmbiguousCause::Timeout)
+        );
+    }
+    let asked = http.0.lock().unwrap();
+    let page = "http://127.0.0.1:9/v1/billing/transactions?view=statement&limit=200";
+    assert_eq!(asked[0], (page.to_owned(), Duration::from_secs(8)));
+    assert_eq!(asked[1].1, DEFAULT_CLOUD_TIMEOUT);
 }
 
 #[test]
@@ -271,14 +312,18 @@ fn route_paths_accept_unreserved_segments_and_placeholders_only() {
         assert_eq!(CloudPath::parse(bad), Err(RouteError::MalformedPath), "{bad:?}");
     }
     let path = CloudPath::parse("/v1/cloud/jobs/{job}").unwrap();
-    assert_eq!(path.render(Some(&CloudJobId::new("job a/b").unwrap()), None).unwrap(), "/v1/cloud/jobs/job%20a%2Fb");
-    assert_eq!(path.render(None, None), None);
+    assert_eq!(
+        path.render(Some(&CloudJobId::new("job a/b").unwrap()), None, None).unwrap(),
+        "/v1/cloud/jobs/job%20a%2Fb"
+    );
+    assert_eq!(path.render(None, None, None), None);
     let baseline = CloudRouteTable::desktop_baseline();
     assert_eq!(baseline.endpoint(CloudRoute::Vision).unwrap().base, EndpointKey::Platform);
     assert_eq!(baseline.endpoint(CloudRoute::ArchiveTurn).unwrap().base, EndpointKey::Web);
-    for unmapped in [CloudRoute::WalletTicket, CloudRoute::LedgerPage] {
-        assert!(baseline.endpoint(unmapped).is_none());
+    for of_account in [CloudRoute::AccountOverview, CloudRoute::LedgerPage] {
+        assert_eq!(baseline.endpoint(of_account).unwrap().base, EndpointKey::Account);
     }
+    assert!(baseline.endpoint(CloudRoute::WalletTicket).is_none());
 }
 
 const CLIP: &[u8] = b"\0\0\0\x18ftypmp42\0\xff\xfe--not a boundary\r\n";
@@ -483,4 +528,72 @@ fn every_shape_of_refusal_names_its_code() {
     ] {
         assert_eq!(error_code(body.as_bytes()).as_deref(), code, "{body}");
     }
+}
+
+/// Cloud state that is not kept.
+struct Forgets;
+
+impl codepuppy_cloud::CloudStoragePorts for Forgets {
+    fn read(&self, _: CloudStateFile) -> Result<RawReadOutcome, StorageFailure> {
+        Ok(RawReadOutcome::Missing)
+    }
+
+    fn write(&self, _: CloudStateFile, _: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
+        Ok(())
+    }
+}
+
+struct First;
+
+impl codepuppy_cloud::AccountEpochPort for First {
+    fn current_epoch(&self) -> AccountEpoch {
+        AccountEpoch::new(1)
+    }
+}
+
+#[test]
+fn a_schedule_is_made_changed_listed_and_ended_at_its_addresses() {
+    let view = r#"{"id":"sch_1","enabled":true,"next_fire_at":1784700000000,"disabled_reason":null,"envelope":{}}"#;
+    let server = TestServer::start(vec![
+        Reply::json(201, view),
+        Reply::json(200, view),
+        Reply::json(200, r#"{"schedules":[{"id":"sch_1","enabled":false}]}"#),
+        Reply::json(200, r#"{"jobs":[{"schedule_id":"sch_1","job_id":"job_1","fired_at":7}]}"#),
+        Reply::json(200, r#"{"artifacts":[]}"#),
+        Reply::json(200, r#"{"deleted":"sch_1"}"#),
+    ]);
+    let (transport, credentials) = transport(&server.base(), CloudRouteTable::desktop_baseline());
+    let (limits, consents) = (CheckedLimits::locked().unwrap(), UploadConsentLedger::new());
+    let planner = CloudRequestPlanner::new(&limits, &consents);
+    let (ids, clock) = (SequentialIdMint::default(), ManualClock::starting_at(UtcTimestamp::from_epoch_millis(9)));
+    let ctx = CloudContext { transport: &transport, storage: &Forgets, ids: &ids, clock: &clock, account: &First };
+    let jobs = CloudJobService::default();
+    let form =
+        ScheduleForm {
+            name: String::from("周报"), cron: String::from("0 9 * * 1"), question: String::from("写周报")
+        };
+    let id = jobs.make_schedule(&form, true, &planner, &ctx).unwrap().id;
+    jobs.turn_schedule(&id, false, &planner, &ctx).unwrap();
+    assert_eq!(jobs.schedules(&planner, &ctx).unwrap().len(), 1);
+    let fired = jobs.fired_jobs(UtcTimestamp::from_epoch_millis(5), &planner, &ctx).unwrap();
+    assert!(jobs.job_files(&fired[0].job, &planner, &ctx).unwrap().is_empty());
+    jobs.end_schedule(&id, &planner, &ctx).unwrap();
+
+    let received: Vec<_> = std::iter::repeat_with(|| server.next_request()).take(6).collect();
+    let lines: Vec<_> = received.iter().map(|request| request.request_line().to_owned()).collect();
+    assert_eq!(
+        lines,
+        [
+            "POST /v1/cloud/schedules HTTP/1.1",
+            "PATCH /v1/cloud/schedules/sch_1 HTTP/1.1",
+            "GET /v1/cloud/schedules HTTP/1.1",
+            "GET /v1/cloud/jobs?since=5&origin=schedule HTTP/1.1",
+            "GET /v1/cloud/jobs/job_1/artifacts HTTP/1.1",
+            "DELETE /v1/cloud/schedules/sch_1 HTTP/1.1",
+        ]
+    );
+    assert_eq!(received[1].body, br#"{"enabled":false}"#);
+    assert_eq!(received[1].header("content-type").unwrap(), "application/json");
+    assert!(received.iter().all(|request| request.header("authorization").is_some()));
+    assert_eq!(credentials.asked.lock().unwrap().len(), 6);
 }

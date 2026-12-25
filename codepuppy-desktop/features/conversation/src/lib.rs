@@ -6,6 +6,7 @@
 //! over the composer and never traps focus (#1478): the chat, the tabs and the composer stay usable.
 #![forbid(unsafe_code)]
 
+mod comments;
 mod composer;
 mod elicitation;
 mod models;
@@ -22,13 +23,15 @@ use codepuppy_contracts::entities::{
 use codepuppy_contracts::models::{ModelKey, ProviderId, ReasoningVariantId};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::primitives::UtcTimestamp;
-use codepuppy_contracts::session::PromptDelivery;
+use codepuppy_contracts::session::{CommentId, PromptDelivery};
 use codepuppy_ui::components::{
-    ApprovalDockCard, ApprovalProvenance, ApprovalTarget, Button, ChatNotice, ChatPage, DockLine, OfferIcon, OfferLook,
-    Text, markdown_link,
+    ApprovalDockCard, ApprovalProvenance, ApprovalTarget, Banner, Button, ChatNotice, ChatPage, DockLine, OfferIcon,
+    OfferLook, Text, markdown_block, markdown_link,
 };
+use codepuppy_ui::theme::Tone;
 use codepuppy_ui::{ChoiceLabel, Command, I18nCatalog, IconName, Locale, Message, Node, UiIntent, nodes};
 
+pub use comments::{COMMENTS, CommentChipView};
 pub use elicitation::{
     ELICITATION_CANCEL, ELICITATION_REFUSED, ELICITATION_SUBMIT, ELICITATION_TIMED_OUT, ElicitationControl,
     ElicitationFieldView, ElicitationOptionView, ElicitationStatus, ElicitationView, elicitation_field,
@@ -49,6 +52,9 @@ const ROWS_BEFORE: usize = 24;
 const ROOT: &str = "conversation/root";
 /// What the first page greets with.
 pub const GREETING: &str = "conversation/root:greeting";
+/// Says on the first page that the configuration of the user has no effect.
+pub const CONFIGURATION: &str = "home/configuration";
+const CONFIGURATION_COMMAND: &str = "home.configuration.open";
 /// A page tells with it which turn is the first in view.
 const TURNS: &str = "conversation/turns";
 const LATEST_COMMAND: &str = "conversation.latest";
@@ -56,6 +62,8 @@ const LATEST_COMMAND: &str = "conversation.latest";
 const EDIT: &str = "conversation/edit";
 const STEPS: &str = "conversation/steps";
 const LINKS: &str = "conversation/links";
+/// The blocks of an answer that open by themselves.
+const FIGURES: &str = "conversation/figures";
 const FILES: &str = "conversation/files";
 /// The messages that wait for the running answer.
 pub const QUEUE: &str = "conversation/queue";
@@ -75,7 +83,7 @@ pub const ADD_ROWS: &str = "conversation/add-rows";
 const CHOOSE_FILES_COMMAND: &str = "conversation.attachment.choose";
 /// The list the composer opened for a `/` or an `@`.
 pub const OFFERS: &str = "conversation/offers";
-/// Says that the message waits for the engine and goes out by itself.
+/// Says that the message waits, for the engine or for a command, and goes out by itself.
 pub const HELD: &str = "conversation/held";
 /// Says that it is not known whether the last message arrived.
 pub const RECONCILING: &str = "conversation/reconciling";
@@ -150,6 +158,9 @@ pub enum SubmissionState {
     /// The message waits for the engine, or for the models it offers, and goes out by itself. Until
     /// then it can be taken back like a running answer; the draft stays editable and may be sent too.
     Held,
+    /// The message waits for the end of a command, and goes out by itself. It is taken back and followed like one
+    /// that is held.
+    Follows,
     Sending,
     /// The outcome is unknown: it is checked read-only and never resent automatically, so sending
     /// waits; the draft stays editable.
@@ -360,8 +371,6 @@ pub struct SendingView {
     pub message: MessageId,
     pub text: String,
     pub attachments: Vec<AttachmentChipView>,
-    /// Whether the draft still is this message, which the composer does not show again.
-    pub is_draft: bool,
 }
 
 /// The chat was taken back to one of its messages.
@@ -540,8 +549,6 @@ pub struct ViewProps {
     pub turns: BTreeMap<MessageId, TurnView>,
     /// The last thing the user said. Another one takes the page to its end.
     pub newest: Option<String>,
-    /// Whether reasoning is among the rows.
-    pub show_reasoning_summaries: bool,
     pub execution: ExecutionView,
     pub sending: Option<SendingView>,
     pub queued: Vec<QueuedPromptView>,
@@ -556,6 +563,8 @@ pub struct ViewProps {
     /// The input method's open composition, shown after the draft and not part of it.
     pub preedit: Option<String>,
     pub attachments: Vec<AttachmentChipView>,
+    /// What goes along about lines of the changes.
+    pub comments: Vec<CommentChipView>,
     /// The list over the composer; `None` while it is closed.
     pub offers: Option<OffersView>,
     /// `None` while it is not known.
@@ -586,6 +595,8 @@ pub struct ViewProps {
     pub chat_query: String,
     /// The question that waits for the user, or waited too long.
     pub elicitation: Option<ElicitationView>,
+    /// What the user configured has no effect.
+    pub is_unconfigured: bool,
 }
 
 impl ViewProps {
@@ -602,7 +613,6 @@ impl ViewProps {
             first_row: 0,
             turns: BTreeMap::new(),
             newest: None,
-            show_reasoning_summaries: false,
             execution: ExecutionView::Idle,
             sending: None,
             queued: Vec::new(),
@@ -613,6 +623,7 @@ impl ViewProps {
             draft: String::new(),
             preedit: None,
             attachments: Vec::new(),
+            comments: Vec::new(),
             offers: None,
             context: None,
             info: None,
@@ -630,18 +641,24 @@ impl ViewProps {
             chats_loading: false,
             chat_query: String::new(),
             elicitation: None,
+            is_unconfigured: false,
         }
     }
 
     /// A definite refusal sent nothing, so the draft may be sent again; an unconfirmed send may not.
     fn can_send(&self) -> bool {
-        matches!(self.submission, SubmissionState::Idle | SubmissionState::Held | SubmissionState::Refused)
-            && !self.draft.trim().is_empty()
+        let is_free = matches!(self.submission, SubmissionState::Idle | SubmissionState::Refused);
+        (is_free || self.waits()) && (!self.draft.trim().is_empty() || !self.comments.is_empty())
     }
 
     /// Whether there is a running answer to end, or a message that waits to take back.
     fn can_stop(&self) -> bool {
-        self.running() || self.submission == SubmissionState::Held
+        self.running() || self.waits()
+    }
+
+    /// Whether a message waits to be sent.
+    const fn waits(&self) -> bool {
+        matches!(self.submission, SubmissionState::Held | SubmissionState::Follows)
     }
 
     const fn running(&self) -> bool {
@@ -718,6 +735,11 @@ pub enum FeatureAction {
     /// Leave the chat as it was before it was taken back.
     UndoEdit,
     OpenPreview(PreviewResourceRef),
+    /// Open a block of an answer by itself in the preview: its text, and the words after its fence.
+    OpenBlock {
+        info: String,
+        source: String,
+    },
     /// Open what a link of an answer names.
     OpenLink(String),
     AnswerApproval(ApprovalAnswer),
@@ -737,6 +759,9 @@ pub enum FeatureAction {
     ExportJson,
     /// Take the attachment at this index of [`ViewProps::attachments`] off the draft.
     RemoveAttachment(usize),
+    /// Go to the line this one of [`ViewProps::comments`] is about.
+    ShowComment(CommentId),
+    RemoveComment(CommentId),
     /// Open the tier selector, or close it again.
     ToggleTiers,
     /// Send the next messages of this chat in this tier.
@@ -796,6 +821,8 @@ pub enum PageAction {
     ClearQueue,
     /// Say what the form still lacks.
     NameMissing,
+    /// Open the file of the configuration that has no effect.
+    OpenConfiguration,
 }
 
 /// Whether `card` is what is drawn for `approval` when that says itself what it is about.
@@ -877,6 +904,11 @@ fn notice(props: &ViewProps) -> Option<ChatNotice> {
     })
 }
 
+fn unconfigured() -> Banner {
+    let open = Button::new("home/configuration-open", Message::ConfigurationOpen).sm().press(CONFIGURATION_COMMAND);
+    Banner::new(CONFIGURATION, Tone::Warning, Message::ConfigurationNotInEffect).actions(nodes![open])
+}
+
 pub fn view(props: &ViewProps) -> Node {
     let catalog = I18nCatalog::new(props.locale);
     let composer = nodes![composer::node(props, &catalog)];
@@ -886,7 +918,8 @@ pub fn view(props: &ViewProps) -> Node {
     let checkpoint = props.checkpoint.as_ref().map(|checkpoint| checkpoint_line(checkpoint, props.moving).into());
     let cards: Vec<Node> = [approval, question, checkpoint].into_iter().flatten().collect();
     if props.is_first() {
-        return ChatPage::first(ROOT, Message::HomeGreeting).cards(cards).composer(composer).into();
+        let page = ChatPage::first(ROOT, Message::HomeGreeting).cards(cards).composer(composer);
+        return if props.is_unconfigured { page.notice(nodes![unconfigured()]).into() } else { page.into() };
     }
     let rows = props.rows();
     let id = props.session.as_ref().map(ToString::to_string).unwrap_or_default();
@@ -969,6 +1002,7 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
         UiIntent::Choose { listbox: ATTACHED_FILES, index } => {
             (index < props.attachments.len()).then_some(FeatureAction::RemoveAttachment(index))
         }
+        UiIntent::Choose { listbox: COMMENTS, .. } => comments::intent_action(&props.comments, intent),
         UiIntent::Choose { listbox: TIERS, index } => {
             PermissionTier::ALL.get(index).copied().map(FeatureAction::SelectTier)
         }
@@ -984,14 +1018,17 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
             }
             _ => None,
         },
-        UiIntent::Choose { listbox: LINKS, index } => {
+        UiIntent::Choose { listbox: listbox @ (LINKS | FIGURES), index } => {
             let (row, number) = props.pressed(index)?;
             let text = match &row.item {
                 TimelineItemView::AssistantText { text, .. } => text,
                 TimelineItemView::CompactionSummary { summary } => summary,
                 _ => return None,
             };
-            markdown_link(text, number).map(FeatureAction::OpenLink)
+            if listbox == LINKS {
+                return markdown_link(text, number).map(FeatureAction::OpenLink);
+            }
+            markdown_block(text, number).map(|(info, source)| FeatureAction::OpenBlock { info, source })
         }
         UiIntent::Choose { listbox: FILES, index } => match &props.pressed(index)?.0.item {
             TimelineItemView::Artifact { preview, .. } => Some(FeatureAction::OpenPreview(preview.clone())),
@@ -1016,6 +1053,7 @@ fn page_action(props: &ViewProps, intent: UiIntent) -> Option<PageAction> {
         UiIntent::Command(PLUGINS_COMMAND) => Some(PageAction::OpenPlugins),
         UiIntent::Command(READ_AGAIN_COMMAND) => Some(PageAction::ReadAgain),
         UiIntent::Command(CLEAR_QUEUE_COMMAND) => Some(PageAction::ClearQueue),
+        UiIntent::Command(CONFIGURATION_COMMAND) => props.is_unconfigured.then_some(PageAction::OpenConfiguration),
         // A chat stays in its folder.
         UiIntent::Choose { listbox: FOLDERS, index } if props.is_first() => {
             props.folders.get(index).map(|entry| PageAction::OpenFolder(entry.folder.clone()))

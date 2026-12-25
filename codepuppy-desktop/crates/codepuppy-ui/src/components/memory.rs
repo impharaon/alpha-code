@@ -7,10 +7,10 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
-use rune::{LiveText, StateAccess, Tx};
+use rune::{LiveText, PasteContentHandler, StateAccess, Tx};
 
 use super::ChatScroll;
-use super::changes::Changes;
+use super::changes::{Changes, Notes, Written};
 use super::clock::{Clock, Says};
 use super::code::Document;
 use crate::DiffRow;
@@ -32,6 +32,8 @@ struct Held {
     unfolded: BTreeMap<String, bool>,
     /// The number a knob is dragged to while the page still has the old one.
     dragged: BTreeMap<String, i32>,
+    /// The bar of a chart the pointer is over.
+    pointed: BTreeMap<String, usize>,
     /// What is typed into a number and not yet given to the page.
     typed: BTreeMap<String, String>,
     /// How wide things were laid out: a control whose list is as wide as it is, the cells of a table.
@@ -43,13 +45,15 @@ struct Held {
     /// The files that are shown, made ready line by line.
     documents: BTreeMap<String, Rc<Document>>,
     /// The changed files that are shown, made ready row by row.
-    changes: BTreeMap<String, Rc<Changes>>,
+    changes: BTreeMap<String, (Rc<Changes>, Rc<Written>)>,
     /// How the chats are scrolled, by the page they stand on.
     chats: BTreeMap<String, Rc<RefCell<ChatScroll>>>,
     clock: Clock,
     /// The way a press leaves the page, for what stays while the page is made again. What stays holds it: the
     /// way out of a popup holds this memory.
     senders: BTreeMap<String, Weak<RefCell<Send>>>,
+    /// What the window does with what is pasted.
+    paste: Option<PasteContentHandler>,
 }
 
 thread_local! {
@@ -63,8 +67,22 @@ impl Memory {
         LOOSE.with(Memory::clone)
     }
 
+    pub fn hear_paste(&self, handler: PasteContentHandler) {
+        self.0.borrow_mut().paste = Some(handler);
+    }
+
+    /// What the window does with what is pasted.
+    pub fn paste(&self) -> Option<PasteContentHandler> {
+        self.0.borrow().paste.clone()
+    }
+
     pub fn is_open(&self, key: &str) -> bool {
         self.0.borrow().open.contains_key(key)
+    }
+
+    /// Whether any popup is open.
+    pub fn has_popup(&self) -> bool {
+        !self.0.borrow().open.is_empty()
     }
 
     /// Where the pointer was when the popup of `key` opened, if it opened at the pointer.
@@ -156,19 +174,19 @@ impl Memory {
         self.0.borrow_mut().documents.remove(key);
     }
 
-    /// The changes `key` shows, made ready once for as long as they are the same.
-    pub fn changes(&self, key: &str, rows: &Arc<[DiffRow]>) -> Rc<Changes> {
+    /// The changes `key` shows and what is written in them, made ready once for as long as they are the same.
+    pub fn changes(&self, key: &str, rows: &Arc<[DiffRow]>, notes: Notes<'_>) -> (Rc<Changes>, Rc<Written>) {
         let mut held = self.0.borrow_mut();
-        let before = held.changes.get(key);
-        match before {
-            Some(changes) if changes.is_of(rows) => Rc::clone(changes),
-            _ => {
-                let version = before.map_or(0, |changes| changes.version() + 1);
-                let changes = Rc::new(Changes::new(rows, version));
-                held.changes.insert(key.to_owned(), Rc::clone(&changes));
-                changes
+        let (changes, written) = match held.changes.remove(key) {
+            Some((changes, written)) => {
+                let changes = if changes.is_of(rows) { changes } else { Rc::new(changes.next(rows)) };
+                let written = if written.is_of(notes) { written } else { Rc::new(written.next(notes)) };
+                (changes, written)
             }
-        }
+            None => (Rc::new(Changes::new(rows, 0)), Rc::new(Written::new(notes, 0))),
+        };
+        held.changes.insert(key.to_owned(), (Rc::clone(&changes), Rc::clone(&written)));
+        (changes, written)
     }
 
     pub fn forget_changes(&self, key: &str) {
@@ -218,6 +236,20 @@ impl Memory {
             Some(number) => held.dragged.insert(key.to_owned(), number),
             None => held.dragged.remove(key),
         };
+    }
+
+    pub fn pointed(&self, key: &str) -> Option<usize> {
+        self.0.borrow().pointed.get(key).copied()
+    }
+
+    /// The pointer comes over the bar at `index` of the chart `key`, or leaves it.
+    pub fn point_at(&self, key: &str, index: usize, is_over: bool) {
+        let mut held = self.0.borrow_mut();
+        if is_over {
+            held.pointed.insert(key.to_owned(), index);
+        } else if held.pointed.get(key) == Some(&index) {
+            held.pointed.remove(key);
+        }
     }
 
     pub fn typed(&self, key: &str) -> Option<String> {

@@ -15,7 +15,7 @@ use crate::{
     ADD, ADD_ROWS, ATTACHED_FILES, CHOOSE_FILES_COMMAND, CHOOSE_FOLDER_COMMAND, CLEAR_QUEUE_COMMAND, COMPOSER,
     ExecutionView, FOLDER, FOLDERS, HELD, NAME_FILES, NAME_FILES_COMMAND, NO_OS_SANDBOX, OFFERS, OffersView, PLAN,
     PLAN_COMMAND, PLUGINS, PLUGINS_COMMAND, QUEUE, RECONCILING, REJECTED, SEND, STOP, SubmissionState, TIER_ASK,
-    TIER_BUTTON, TIER_COMMAND, TIERS, ViewProps, models, record, turns,
+    TIER_BUTTON, TIER_COMMAND, TIERS, ViewProps, comments, models, record, turns,
 };
 
 /// The place of the tier that asks nothing any more in [`PermissionTier::ALL`].
@@ -195,6 +195,7 @@ fn notice(props: &ViewProps) -> Option<ComposerNotice> {
             ComposerNotice::new(REJECTED, Message::ConversationRejected).look(NoticeLook::Failed)
         }
         SubmissionState::Held => waits(HELD, Message::ConversationHeld),
+        SubmissionState::Follows => waits(HELD, Message::ConversationFollows),
         SubmissionState::Idle | SubmissionState::Sending => match props.execution {
             ExecutionView::Disconnected { pending_reconcile: true } => {
                 waits("conversation/syncing", Message::CommonLoading)
@@ -209,7 +210,7 @@ fn send(props: &ViewProps) -> SendButton {
     let stops = |state, words| SendButton::new(STOP, words, state).press(Command::ConversationStop);
     match (props.execution, props.submission) {
         (ExecutionView::Stopping, _) => stops(SendState::Stopping, Message::ComposerStopping),
-        (ExecutionView::Running, _) | (_, SubmissionState::Held) => stops(SendState::Running, Message::ComposerStop),
+        _ if props.can_stop() => stops(SendState::Running, Message::ComposerStop),
         (_, SubmissionState::Reconciling) => SendButton::new(SEND, Message::ComposerVerifying, SendState::Checking),
         _ => {
             let state = if props.can_send() { SendState::Ready } else { SendState::Empty };
@@ -260,16 +261,13 @@ fn offers(offers: &OffersView, is_first: bool) -> OfferList {
 
 pub(crate) fn node(props: &ViewProps, catalog: &I18nCatalog) -> Node {
     let is_first = props.is_first();
-    // What was sent is a message of the chat already, and not in the composer any more.
-    let is_sent = props.sending.as_ref().is_some_and(|sending| sending.is_draft);
-    let draft = if is_sent { "" } else { props.draft.as_str() };
     let placeholder = match props.execution {
         _ if props.approval.is_some() => Message::ComposerPlaceholderDecision,
         ExecutionView::Running | ExecutionView::Stopping => Message::ComposerPlaceholderContinue,
         _ if props.plan.is_on => Message::ComposerPlaceholderPlan,
         _ => Message::ConversationComposerPlaceholder,
     };
-    let files = props.attachments.iter().enumerate().filter(|_| !is_sent).map(|(index, file)| {
+    let files = props.attachments.iter().enumerate().map(|(index, file)| {
         let key = format!("{ATTACHED_FILES}#{index}");
         let chip = turns::chip(key.clone(), file);
         chip.remove(format!("{key}:remove"), Message::ConversationRemoveAttachment, (ATTACHED_FILES, index)).into()
@@ -288,7 +286,7 @@ pub(crate) fn node(props: &ViewProps, catalog: &I18nCatalog) -> Node {
     ]);
     let list = props.offers.as_ref().map(|shown| offers(shown, is_first));
     let marked = props.offers.as_ref().map(|shown| offer_row_key(OFFERS, shown.marked));
-    let composer = ComposerSurface::new(COMPOSER, placeholder, draft)
+    let composer = ComposerSurface::new(COMPOSER, placeholder, props.draft.clone())
         .preedit(props.preedit.clone())
         .placeholder(placeholder)
         .active(marked)
@@ -299,5 +297,12 @@ pub(crate) fn node(props: &ViewProps, catalog: &I18nCatalog) -> Node {
         .tools_end(end.collect())
         .tray(nodes![tray(props, is_first)])
         .list(list.into_iter().map(Node::from).chain([tier_ask()]).collect());
+    let composer = match props.comments.len() {
+        0 => composer,
+        count => {
+            let label = catalog.filled(Message::ConversationComments, &count.to_string());
+            composer.comments(label, comments::chips(&props.comments))
+        }
+    };
     if is_first { composer.first().into() } else { composer.into() }
 }

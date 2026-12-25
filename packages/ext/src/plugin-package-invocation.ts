@@ -458,10 +458,8 @@ export async function registerPackageInvocations(
     const lead = leadAgent()
     for (const item of instructions()) {
       if (item.entry.kind !== "agent") continue
-      if (!allowed(item)) {
-        editor.remove(item.name)
-        continue
-      }
+      // Its package is for another project: an agent of that name is the engine's own here, or the user's.
+      if (!allowed(item)) continue
       input.policy.bindPackageAgent(item.name, invocationRules(item), bindings(item))
       editor.update(item.name, (agent) => {
         // A package default must be selectable as a primary agent; delegation still reaches it.

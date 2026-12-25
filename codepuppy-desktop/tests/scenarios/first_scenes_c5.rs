@@ -8,8 +8,9 @@
 //! starts is the world around them ([`scene`]): the models, the platform, the key store and the folder. A start
 //! knows of the one before it what lies on the disk, and which sessions to expect there.
 //!
-//! The engine is the one of this repository. In front of its port stands a [door](DOOR), which writes down what the
-//! engine is asked and can be told to break the network: nothing in the host is replaced for that.
+//! The engine is the one of this repository, or that of a candidate (`tests/support/candidate.rs`). In front of its
+//! port stands a [door](DOOR), which writes down what the engine is asked and can be told to break the network:
+//! nothing in the host is replaced for that.
 #![cfg(target_os = "macos")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -19,6 +20,8 @@ mod candidate;
 mod entrypoints;
 #[path = "../support/wave1.rs"]
 mod fixtures;
+#[path = "../support/home.rs"]
+mod home;
 #[path = "../support/packages.rs"]
 mod packages;
 #[path = "../support/production.rs"]
@@ -61,7 +64,7 @@ const END: Duration = Duration::from_secs(20);
 
 const FLASH: (&str, &str) = ("DeepSeek V4 Flash", "deepseek-v4-flash");
 const PRO: (&str, &str) = ("DeepSeek V4 Pro", "deepseek-v4-pro");
-const DARK: &str = "settings/theme-option#2";
+const DARK: &str = "settings/theme#1";
 
 // ── the way to the engine ───────────────────────────────────────────────────────────────────
 
@@ -181,10 +184,9 @@ impl Shared {
         Door { log: self.folder.join("asked-of-the-engine"), away: self.folder.join("away") }
     }
 
-    /// The engine of this repository behind its door.
+    /// The engine behind its door.
     fn engine(&self) -> EngineInstall {
-        let (engine, source) = engine_of(&self.folder);
-        assert_eq!(source, "repository", "these scenes are about the engine of the sources");
+        let (engine, _) = engine_of(&self.folder);
         let Door { log, away } = self.door();
         let entry = self.folder.join("app/door.ts");
         let names = json!([engine.entry, log, away]);
@@ -235,7 +237,7 @@ fn scene(name: &str, starts: &[fn(Run, &Shared)]) {
     let mut processes = vec![std::process::id()];
     for phase in 1..=starts.len() {
         let mut program = Command::new(std::env::current_exe().unwrap());
-        program
+        home::live_in(&mut program, &shared.folder.join("home"))
             .args([name, "--exact", "--nocapture", "--test-threads=1"])
             .env(PHASE, phase.to_string())
             .env(SHARED, serde_json::to_string(&shared).unwrap())
@@ -353,15 +355,14 @@ impl<'a> Run<'a> {
         go(&mut self.rt, Surface::Workspace);
         fill(&mut self.rt, "workspace/folder-input", self.machine.world.directory().as_str());
         press(&mut self.rt, "workspace/open-folder");
-        self.wait("the folder", |rt| offers(rt, "workspace/file", "notes.txt").is_some());
+        self.wait("the folder", |rt| element(rt, "workspace/files#notes.txt").is_some());
         go_to_chat_alone(&mut self.rt);
     }
 
-    /// Saves `name` as the model of new chats on the settings page.
+    /// Saves `name` as the model of new chats.
     fn saves_model(&mut self, name: &str) {
-        go(&mut self.rt, Surface::Settings);
-        press(&mut self.rt, "settings/tab-models");
-        choose(&mut self.rt, "settings/new-chat-option", name);
+        show_providers(&mut self.rt);
+        pick_option(&mut self.rt, NEW_CHAT_MODEL, name);
     }
 
     /// Opens `session` from the list of the past chats, where it is number `at` from the latest one.

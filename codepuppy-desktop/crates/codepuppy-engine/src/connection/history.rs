@@ -14,7 +14,7 @@ use codepuppy_contracts::entities::{CanonicalDirectory, MessageId, SessionId};
 use codepuppy_contracts::models::{EngineModelRef, ModelId, ProviderId, ReasoningVariantId};
 use codepuppy_session::timeline::{HistoryExecution, HistoryMessage};
 use codepuppy_session::{ChatListing, HistorySnapshot, LastAgent, LastModel, ListedChat, ListedProject};
-use codepuppy_workspace::{GitChangeKind, ToolWrite, TurnPatch};
+use codepuppy_workspace::{GitChangeKind, ToolWrite, TurnPatch, TurnPatches};
 use serde_json::Value;
 
 use super::EngineConnectionHandle;
@@ -26,6 +26,10 @@ use crate::sse::{EngineApproval, EngineElicitation};
 
 /// Entries read per request; the engine allows no more messages.
 const PAGE: &str = "200";
+/// The messages of a turn are read in smaller ones: the one that opened it is mostly near.
+const TURN_PAGE: &str = "20";
+/// Messages read per request where only the latest count: those of the user carry their pictures.
+const FEW: &str = "10";
 /// What the shipped application begins the name of a session with that nobody attends
 /// (`packages/ui-mac/src/main/automation-scheduler.ts`); its list leaves them out by it.
 const UNATTENDED_TITLE: &str = "⏱ 自动化";
@@ -124,6 +128,27 @@ pub(crate) fn read_messages(
     cursor: Option<&str>,
 ) -> Result<(Vec<Value>, Option<String>), EngineReadError> {
     let request = EngineRequest::get(&["api", "session", session.as_str(), "message"]).query("limit", limit);
+    message_page(connection, request, cursor)
+}
+
+/// The same with the messages of the type `kind` alone.
+pub(super) fn read_messages_of(
+    connection: &EngineConnectionHandle,
+    session: &SessionId,
+    kind: &str,
+    limit: &str,
+    cursor: Option<&str>,
+) -> Result<(Vec<Value>, Option<String>), EngineReadError> {
+    let request = EngineRequest::get(&["api", "session", session.as_str(), "message"]);
+    message_page(connection, request.query("type", kind).query("limit", limit), cursor)
+}
+
+/// The page of `request` for messages, newest first, that begins at `cursor`.
+fn message_page(
+    connection: &EngineConnectionHandle,
+    request: EngineRequest,
+    cursor: Option<&str>,
+) -> Result<(Vec<Value>, Option<String>), EngineReadError> {
     // The cursor carries the order it was made with.
     let request = match cursor {
         Some(cursor) => request.query("cursor", cursor),
@@ -135,6 +160,38 @@ pub(crate) fn read_messages(
         Some(Value::Array(messages)) => Ok((messages, next)),
         _ => Err(EngineReadError::Malformed),
     }
+}
+
+/// The messages of the type `kind` that came to `session` since one of `known`, newest first. Without any known
+/// one it is the latest few.
+pub(crate) fn read_since(
+    connection: &EngineConnectionHandle,
+    session: &SessionId,
+    kind: &str,
+    known: &BTreeSet<String>,
+) -> Result<Vec<Value>, EngineReadError> {
+    let (mut since, mut cursor) = (Vec::new(), None::<String>);
+    for _ in 0..MAX_PAGES {
+        let request = EngineRequest::get(&["api", "session", session.as_str(), "message"]);
+        let request = request.query("type", kind).query("limit", FEW);
+        let (page, next) = message_page(connection, request, cursor.as_deref())?;
+        let end = page.iter().position(|message| text(message, "id").is_some_and(|id| known.contains(id)));
+        since.extend(page.into_iter().take(end.unwrap_or(usize::MAX)));
+        cursor = next;
+        if known.is_empty() || end.is_some() || cursor.is_none() {
+            return Ok(since);
+        }
+    }
+    Err(EngineReadError::Malformed)
+}
+
+/// The latest chats that work for `session`.
+pub(crate) fn read_helpers(
+    connection: &EngineConnectionHandle,
+    session: &SessionId,
+) -> Result<Vec<Value>, EngineReadError> {
+    let children = EngineRequest::get(&["api", "session"]).query("parentID", session.as_str());
+    read_list(connection, &children.query("order", "desc").query("limit", PAGE))
 }
 
 pub(crate) fn read_inbox(
@@ -315,14 +372,45 @@ pub(super) fn fetch_elicitations(
     Ok(forms.iter().filter_map(|form| projector.adopt_elicitation(form, Some(&directory))).collect())
 }
 
-/// The files the last turn of `session` changed, each with the diff of the whole file. The engine compared
+/// The message that opened the last turn of `session`: what the user wrote, or what the engine wrote itself once
+/// the turn before had ended, as when a subagent comes back that went on in the background. What it writes
+/// within a turn opens none. The rule is the released client's (`turnAnchor`,
+/// `packages/ui-mac/src/renderer/services/engine-shapes.ts`); the engine left alone takes the last prompt.
+fn turn_opened(connection: &EngineConnectionHandle, session: &SessionId) -> Result<Option<String>, EngineReadError> {
+    let mut written: Option<String> = None;
+    let mut cursor = None;
+    for _ in 0..MAX_PAGES {
+        let (page, next) = read_messages(connection, session, TURN_PAGE, cursor.as_deref())?;
+        for message in &page {
+            match text(message, "type") {
+                Some("user") => return Ok(text(message, "id").map(str::to_owned)),
+                Some("idle") if written.is_some() => return Ok(written),
+                Some("shell") if written.is_none() => return Ok(None),
+                Some("synthetic") if written.is_none() => {
+                    let is_shown = text(message, "description").is_some_and(|said| !said.trim().is_empty());
+                    written = text(message, "id").filter(|_| is_shown).map(str::to_owned);
+                }
+                _ => {}
+            }
+        }
+        if next.is_none() {
+            return Ok(None);
+        }
+        cursor = next;
+    }
+    Err(EngineReadError::Malformed)
+}
+
+/// The message that opened the last turn of `session` and the files it changed, each with the diff of the whole file. The engine compared
 /// the folder before and after it. A file without a path is none, and one it does not say what became of
 /// was modified.
 pub(super) fn turn_changes(
     connection: &EngineConnectionHandle,
     session: &SessionId,
-) -> Result<Vec<TurnPatch>, EngineReadError> {
-    let changed = read_list(connection, &EngineRequest::get(&["api", "session", session.as_str(), "diff"]))?;
+) -> Result<TurnPatches, EngineReadError> {
+    let Some(opened) = turn_opened(connection, session)? else { return Ok(TurnPatches::default()) };
+    let request = EngineRequest::get(&["api", "session", session.as_str(), "diff"]).query("from", &opened);
+    let changed = read_list(connection, &request)?;
     let count = |file: &Value, name| {
         file.get(name).and_then(Value::as_u64).and_then(|count| u32::try_from(count).ok()).unwrap_or_default()
     };
@@ -340,7 +428,8 @@ pub(super) fn turn_changes(
             patch: text(file, "patch").unwrap_or_default().to_owned(),
         })
     };
-    Ok(changed.iter().filter_map(patch).collect())
+    let files = changed.iter().filter_map(patch).collect();
+    Ok(TurnPatches { opened: Some(MessageId::new(opened).map_err(|_| EngineReadError::Malformed)?), files })
 }
 
 /// What the tools of `session` wrote, and those of the subagents it sent out, and of theirs. One session

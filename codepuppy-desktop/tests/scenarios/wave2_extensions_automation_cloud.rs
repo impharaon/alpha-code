@@ -45,8 +45,10 @@ mod packages;
 
 #[path = "../support/production.rs"]
 mod production;
+#[path = "../support/rail.rs"]
+mod rail;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
 use std::process::Command;
 use std::sync::Arc;
@@ -59,6 +61,8 @@ use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::primitives::AmbiguousCause;
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_desktop::application::extensions_host::{CustomizationError, InstallRefusal, LedgerRecovery};
+use codepuppy_desktop::bindings::problems::PROBLEMS_KEY;
+use codepuppy_desktop::bindings::sidebar::task_key;
 use codepuppy_desktop::{Composition, DesktopHost, HostConfig, HostError, PlatformWriteHardening, Surface};
 use codepuppy_extensions::governance::PackageRuntimeState;
 use codepuppy_extensions::package_validator::{AdmissionDiagnosticCode, PathViolation};
@@ -66,8 +70,8 @@ use codepuppy_extensions::supervisor::{BeginAttempt, CrashReport, SupervisorErro
 use codepuppy_preview::Effect;
 use codepuppy_storage::packages_db::{GrantRecord, PackageKey};
 use codepuppy_storage::{PackagesDb, PackagesDbError, RuntimeSnapshotInputs, TxOp};
-use codepuppy_ui::{Locale, Message, Node};
-use feature_automation::FeatureAction as AutomationAction;
+use codepuppy_ui::{Locale, Message};
+use entrypoints::{DETAIL_MENU, INSTALLED, cards, choose_in, choose_only, open_installed, package_status, words_of};
 use fixtures::*;
 use packages::*;
 use serde_json::{Value, json};
@@ -159,13 +163,6 @@ fn raw_ledger(composition: &Composition) -> PackagesDb {
     db
 }
 
-fn badge(page: &Node, key: &str) -> Option<String> {
-    match page.find(key)? {
-        Node::Badge { label: codepuppy_ui::ChoiceLabel::Message(message), .. } => Some((*message).to_owned()),
-        _ => None,
-    }
-}
-
 fn refused(error: &HostError) -> Option<&InstallRefusal> {
     match error {
         HostError::Customization(CustomizationError::Refused(refusal)) => Some(refusal),
@@ -223,11 +220,9 @@ fn the_packages_ledger_admits_installs_enables_tombstones_and_recovers() {
     assert!(ledger.exists());
     assert_eq!(
         host_of(&rt).package_state(&office.id, &office.scope),
-        Some(PackageRuntimeState::PendingReload),
-        "committed, not yet loaded by the engine"
+        Some(PackageRuntimeState::Active),
+        "no engine runs that has loaded another"
     );
-    host_of(&rt).extensions_loaded(HashMap::from([(office.clone(), content(&definition("office")))]));
-    assert_eq!(host_of(&rt).package_state(&office.id, &office.scope), Some(PackageRuntimeState::Active));
     let all = vec![
         String::from("skill:skills/conventional-commits/SKILL.md"),
         String::from("skill:skills/safe-refactor/SKILL.md"),
@@ -240,32 +235,26 @@ fn the_packages_ledger_admits_installs_enables_tombstones_and_recovers() {
     assert_eq!(snapshot["enabledSkillDirs"].as_array().unwrap().len(), 2, "{snapshot}");
     assert_eq!(real_reader(&composition)["live"]["acme:office"], json!(all));
     refresh(&mut rt);
-    press(&mut rt, "customization/installed-item");
-    let page = host_of(&rt).page(rt.state.window()).unwrap();
-    assert_eq!(badge(&page, "customization/detail-status").as_deref(), Some(Message::CustomizationStatusEnabled.key()));
+    open_installed(&mut rt, &office.id);
+    assert_eq!(package_status(&rt).as_deref(), Some(Message::CustomizationWordReady.key()));
 
     // Disable from the Customization Center: committed and republished with nothing of it live.
-    press(&mut rt, "customization/detail-enabled");
+    choose_in(&mut rt, DETAIL_MENU, Message::CustomizationTurnOn);
     assert_eq!(host_of(&rt).package_state(&office.id, &office.scope), Some(PackageRuntimeState::Disabled));
     let snapshot = published(&composition);
     assert_eq!(live_entries(&snapshot, "acme:office"), Some(Vec::new()), "a disabled package runs nothing");
     assert_eq!(snapshot["enabledSkillDirs"], json!([]));
     assert_eq!(real_reader(&composition)["live"]["acme:office"], json!([]));
     assert_typed_snapshot(&composition);
-    let page = host_of(&rt).page(rt.state.window()).unwrap();
-    assert_eq!(
-        badge(&page, "customization/detail-status").as_deref(),
-        Some(Message::CustomizationStatusDisabled.key())
-    );
-    press(&mut rt, "customization/detail-enabled");
+    assert_eq!(package_status(&rt).as_deref(), Some(Message::CustomizationWordOff.key()));
+    choose_in(&mut rt, DETAIL_MENU, Message::CustomizationTurnOn);
     assert_eq!(live_entries(&published(&composition), "acme:office"), Some(all.clone()));
 
     // A preinstalled package removed by the user stays removed: it leaves a tombstone.
     host_of(&rt).install_package(&install(&definition("seed"), true, false)).unwrap();
     refresh(&mut rt);
-    press(&mut rt, "customization/installed-item#1");
-    assert_eq!(text_of(&rt, "customization/detail-name").as_deref(), Some("acme:seed"));
-    press(&mut rt, "customization/detail-uninstall");
+    open_installed(&mut rt, &pid("acme:seed"));
+    choose_in(&mut rt, DETAIL_MENU, Message::CustomizationRemove);
     assert!(host_of(&rt).package_tombstoned(&pid("acme:seed")).unwrap());
     assert_eq!(host_of(&rt).package_state(&pid("acme:seed"), &InstallScope::Global), None);
     assert_eq!(live_entries(&published(&composition), "acme:seed"), None);
@@ -278,7 +267,7 @@ fn the_packages_ledger_admits_installs_enables_tombstones_and_recovers() {
     assert_eq!(host_of(&rt).package_state(&guard_key.id, &guard_key.scope), Some(PackageRuntimeState::NeedsConsent));
     assert_eq!(live_entries(&published(&composition), "acme:guard"), None, "ungranted host code is not published");
     host_of(&rt).install_package(&install(&guard, false, true)).unwrap();
-    assert_eq!(host_of(&rt).package_state(&guard_key.id, &guard_key.scope), Some(PackageRuntimeState::PendingReload));
+    assert_eq!(host_of(&rt).package_state(&guard_key.id, &guard_key.scope), Some(PackageRuntimeState::Active));
     let snapshot = published(&composition);
     let published_guard =
         snapshot["packages"].as_array().unwrap().iter().find(|package| package["packageId"] == "acme:guard").unwrap();
@@ -304,8 +293,8 @@ fn the_packages_ledger_admits_installs_enables_tombstones_and_recovers() {
     }
     let host = start_host(&composition, config(), &world);
     assert_eq!(host.ledger_recovery(), LedgerRecovery { aborted: 1, republished: 0 });
-    // The committed package is still there; the new engine generation has not loaded it yet.
-    assert_eq!(host.package_state(&office.id, &office.scope), Some(PackageRuntimeState::PendingReload));
+    // The committed package is still there.
+    assert_eq!(host.package_state(&office.id, &office.scope), Some(PackageRuntimeState::Active));
     assert_eq!(host.package_state(&pid("acme:never"), &InstallScope::Global), None);
     drop(host);
     {
@@ -323,10 +312,7 @@ fn the_packages_ledger_admits_installs_enables_tombstones_and_recovers() {
     );
     let host = start_host(&composition, config(), &world);
     assert_eq!(host.ledger_recovery(), LedgerRecovery { aborted: 0, republished: 1 });
-    assert_eq!(
-        host.package_state(&pid("acme:sheets"), &InstallScope::Global),
-        Some(PackageRuntimeState::PendingReload)
-    );
+    assert_eq!(host.package_state(&pid("acme:sheets"), &InstallScope::Global), Some(PackageRuntimeState::Active));
     assert_eq!(live_entries(&published(&composition), "acme:sheets"), Some(Vec::new()), "the start republished it");
     assert_typed_snapshot(&composition);
     assert!(host.package_tombstoned(&pid("acme:seed")).unwrap(), "the tombstone survived every restart");
@@ -339,55 +325,38 @@ fn the_packages_ledger_admits_installs_enables_tombstones_and_recovers() {
     assert_eq!(live_entries(&published(&composition), "acme:sheets"), Some(Vec::new()));
 }
 
-/// A press in the Customization Center never waits for the ledger: the change is made behind the
-/// work queued before it, the page keeps the committed rows until it lands, and a programmatic
-/// change never overtakes it.
+/// What is pressed in the Customization Center reaches the ledger and the engine's snapshot in the order it was
+/// asked for: a programmatic change never overtakes it. That a press only queues its change is shown beside the
+/// page (`application/customization.rs`), where the lane of the ledger can be kept busy.
 #[test]
-fn a_customization_press_changes_the_ledger_off_the_frame_and_in_order() {
+fn a_customization_press_and_a_programmatic_change_land_in_the_order_they_were_asked_for() {
     let root = TempRoot::new("w2-ext-lane", BuildChannel::Dev);
     let composition = sealed_composition(&root);
-    let mut world = World::new(clock());
-    let inbox = Arc::new(ModelInbox::default());
-    world.inbox = Some(Arc::clone(&inbox));
+    let world = World::new(clock());
     let office = PackageKey { id: pid("acme:office"), scope: InstallScope::Global };
     let host = start_host(&composition, config(), &world);
     host.install_package(&install(&definition("office"), false, false)).unwrap();
-    host.extensions_loaded(HashMap::from([(office.clone(), content(&definition("office")))]));
     let mut rt = runtime(host.open_window(Surface::Customization), false);
-    press(&mut rt, "customization/installed-item");
+    open_installed(&mut rt, &office.id);
     let state = |host: &DesktopHost| host.package_state(&office.id, &office.scope);
-    let enabled = |rt: &codepuppy_ui::host::Runtime<codepuppy_desktop::WindowShell>| {
-        let page = host_of(rt).page(rt.state.window()).unwrap();
-        badge(&page, "customization/detail-status")
-    };
+    let enabled = package_status;
 
-    // An automation's prompt is on its way to the engine: the change waits behind it.
-    let gate = inbox.hold();
-    host.upsert_automation(hourly("auto-ahead")).unwrap();
+    // Nobody waits for the press before the next change is asked for.
     let window = rt.state.window();
-    host.automation_action(window, AutomationAction::RunNow(AutomationId::new("auto-ahead").unwrap())).unwrap();
-    gate.wait_entered(1);
-    press_only(&mut rt, "customization/detail-enabled");
-    assert_eq!(host.pending_background_jobs(), 2, "the press only queued the change");
-    assert_eq!(state(&host), Some(PackageRuntimeState::Active), "the committed row is shown until it changes");
-    assert_eq!(enabled(&rt).as_deref(), Some(Message::CustomizationStatusEnabled.key()));
-    assert_ne!(live_entries(&published(&composition), "acme:office"), Some(Vec::new()));
-
-    // A programmatic install waits for it, so the ledger sees both in the order they were asked.
-    gate.open();
+    choose_only(&mut rt, DETAIL_MENU, Message::CustomizationTurnOn);
     host.install_package(&install(&definition("sheets"), false, false)).unwrap();
     assert_eq!(state(&host), Some(PackageRuntimeState::Disabled));
     let snapshot = published(&composition);
     assert_eq!(live_entries(&snapshot, "acme:office"), Some(Vec::new()), "the change was published as it landed");
     assert!(live_entries(&snapshot, "acme:sheets").is_some_and(|live| !live.is_empty()));
     refresh(&mut rt);
-    assert_eq!(enabled(&rt).as_deref(), Some(Message::CustomizationStatusDisabled.key()));
+    assert_eq!(enabled(&rt).as_deref(), Some(Message::CustomizationWordOff.key()));
 
     // An uninstall takes the entry off the page once it landed; pressing for one that is gone is
     // refused by name.
-    press(&mut rt, "customization/detail-uninstall");
+    choose_in(&mut rt, DETAIL_MENU, Message::CustomizationRemove);
     assert_eq!(state(&host), None);
-    assert!(element(&rt, "customization/detail-name").is_none(), "nothing is selected any more");
+    assert_eq!(enabled(&rt), None, "its page is not shown any more");
     let item = feature_customization::ItemRef { id: office.id.clone(), scope: office.scope.clone() };
     let gone = feature_customization::FeatureAction::ToggleEnabled { item, enabled: true };
     host.customization_action(window, gone).unwrap();
@@ -414,7 +383,6 @@ fn crashing_host_code_stays_quarantined_and_out_of_the_snapshot_across_restarts_
 
     let host = start_host(&composition, config(), &world);
     host.install_package(&install(&guard, false, true)).unwrap();
-    host.extensions_loaded(HashMap::from([(key.clone(), content(&guard))]));
     assert_eq!(host.package_state(&key.id, &key.scope), Some(PackageRuntimeState::Active));
     let mut rt = runtime(host.open_window(Surface::Customization), false);
 
@@ -448,7 +416,8 @@ fn crashing_host_code_stays_quarantined_and_out_of_the_snapshot_across_restarts_
     assert_eq!(real_reader(&composition)["live"]["acme:guard"], json!([]));
     assert_typed_snapshot(&composition);
     refresh(&mut rt);
-    assert!(element(&rt, "customization/quarantined").is_some(), "the quarantine banner is drawn");
+    open_installed(&mut rt, &key.id);
+    assert!(element(&rt, "customization/detail-crashed").is_some(), "the page says that it crashed");
     drop((rt, host));
 
     // After a restart the ledger's quarantine is restored before anything is republished: the
@@ -468,24 +437,40 @@ fn crashing_host_code_stays_quarantined_and_out_of_the_snapshot_across_restarts_
         Err(HostError::Customization(CustomizationError::Supervisor(SupervisorError::Quarantined)))
     );
     let mut rt = runtime(host.open_window(Surface::Customization), false);
-    assert!(element(&rt, "customization/quarantined").is_some(), "the banner survives the restart");
-    // A package of engine plugin code alone is listed under Packages.
-    press(&mut rt, "customization/tab-packages");
-    press(&mut rt, "customization/installed-item");
-    let page = host_of(&rt).page(rt.state.window()).unwrap();
-    assert_eq!(badge(&page, "customization/detail-status").as_deref(), Some(Message::CustomizationQuarantined.key()));
+    open_installed(&mut rt, &key.id);
+    assert!(element(&rt, "customization/detail-crashed").is_some(), "that survives the restart");
+    assert_eq!(package_status(&rt).as_deref(), Some(Message::CustomizationWordCrashed.key()));
 
     // Let back in: the ledger clears the trip and the plugin is live in the snapshot again.
-    press(&mut rt, "customization/detail-reset");
-    assert_eq!(host_of(&rt).package_state(&key.id, &key.scope), Some(PackageRuntimeState::PendingReload));
-    assert!(element(&rt, "customization/quarantined").is_none());
+    press(&mut rt, "customization/detail:reset");
+    assert_eq!(host_of(&rt).package_state(&key.id, &key.scope), Some(PackageRuntimeState::Active));
+    assert!(element(&rt, "customization/detail-crashed").is_none());
     assert_eq!(live_entries(&published(&composition), "acme:guard"), Some(vec![PLUGIN_ENTRY.to_owned()]));
     assert_eq!(real_reader(&composition)["live"]["acme:guard"], json!([PLUGIN_ENTRY]));
     drop((rt, host));
 
     let host = start_host(&composition, config(), &world);
-    assert_eq!(host.package_state(&key.id, &key.scope), Some(PackageRuntimeState::PendingReload));
+    assert_eq!(host.package_state(&key.id, &key.scope), Some(PackageRuntimeState::Active));
     assert_eq!(live_entries(&published(&composition), "acme:guard"), Some(vec![PLUGIN_ENTRY.to_owned()]));
+
+    // It breaks again. The title bar of every page says so, and lets it back in where the user is.
+    let mut rt = runtime(host.open_window(Surface::Conversation), false);
+    assert!(element(&rt, PROBLEMS_KEY).is_none());
+    let attempt_id = HostCodeAttemptId::new("hca_3").unwrap();
+    let (generation, reason) = (GENERATION, TripReason::UncaughtException);
+    let begun = BeginAttempt {
+        attempt_id: attempt_id.clone(),
+        package_id: key.id.clone(),
+        generation,
+        started_at: world.clock.now_utc(),
+    };
+    host.begin_host_code(begun).unwrap();
+    host.report_host_code_crash(&CrashReport { generation, attempt: Some(attempt_id), reason });
+    refresh(&mut rt);
+    press(&mut rt, PROBLEMS_KEY);
+    press(&mut rt, "app/problems-list/app/package/all/acme:guard-solve");
+    assert_eq!(host.package_state(&key.id, &key.scope), Some(PackageRuntimeState::Active));
+    assert!(host.shows(rt.state.window(), Surface::Conversation) && element(&rt, PROBLEMS_KEY).is_none());
 }
 
 #[test]
@@ -497,7 +482,6 @@ fn a_ledger_that_cannot_be_read_after_a_commit_keeps_the_last_good_snapshot_and_
 
     let host = start_host(&composition, config(), &world);
     host.install_package(&install(&definition("office"), false, false)).unwrap();
-    host.extensions_loaded(HashMap::from([(office.clone(), content(&definition("office")))]));
     let last_good = fs::read(composition.runtime_snapshot.path()).unwrap();
 
     // Another writer leaves a row whose definition no snapshot can be derived from.
@@ -524,8 +508,9 @@ fn a_ledger_that_cannot_be_read_after_a_commit_keeps_the_last_good_snapshot_and_
         Some(PackageRuntimeState::Active),
         "the rows read before stay"
     );
-    let rt = runtime(host.open_window(Surface::Customization), false);
-    assert!(element(&rt, "customization/installed-item").is_some(), "the page is not shown empty");
+    let mut rt = runtime(host.open_window(Surface::Customization), false);
+    press(&mut rt, "app/customize-packages");
+    assert_eq!(cards(&rt, INSTALLED).len(), 1, "the page is not shown empty");
 }
 
 fn hourly(id: &str) -> AutomationTask {
@@ -594,10 +579,10 @@ fn an_automation_whose_steer_receipt_was_lost_runs_once_across_a_restart_and_its
         host_of(&rt).settle_automation(&run.run_id, TurnOutcome::Completed { report: report.clone() }).unwrap();
     assert!(matches!(settled, RunPhase::Succeeded { .. }), "{settled:?}");
     refresh(&mut rt);
-    press(&mut rt, "automation/task");
-    assert!(element(&rt, "automation/run-0").is_some(), "the run is in the history");
+    press(&mut rt, &task_key(&run.automation));
+    assert!(element(&rt, "automation/run-0-status").is_some(), "the run is in the history");
     let mutations = inbox.mutations();
-    press(&mut rt, "automation/run-0-report");
+    press(&mut rt, "automation/result#0");
     assert!(previews.take_asked().contains(&report), "the report is re-authorised before it is read");
     assert!(
         host_of(&rt).take_preview_effects().iter().any(|effect| matches!(effect, Effect::Fetch { .. })),
@@ -606,11 +591,10 @@ fn an_automation_whose_steer_receipt_was_lost_runs_once_across_a_restart_and_its
     // The window went to the page with the preview pane; the report is reopened from the automations.
     assert!(host_of(&rt).shows(rt.state.window(), Surface::Workspace));
     press(&mut rt, Surface::Automations.tab_key());
-    press(&mut rt, "automation/run-0-report");
+    press(&mut rt, "automation/result#0");
     press(&mut rt, Surface::Automations.tab_key());
     assert_eq!(inbox.mutations(), mutations, "reopening a report dispatches nothing");
     assert_eq!(inbox.execution_count(), 1);
-    assert!(element(&rt, "automation/report-note").is_some());
 }
 
 #[test]
@@ -655,18 +639,12 @@ fn of_two_consecutive_runs_the_automations_page_shows_the_latest() {
 
     // The page reports the latest run, and its report is the one reopened.
     refresh(&mut rt);
-    press(&mut rt, "automation/task");
-    let page = host_of(&rt).page(rt.state.window()).unwrap();
-    assert_eq!(badge(&page, "automation/last-run").as_deref(), Some(Message::AutomationRunSucceeded.key()));
-    let mut statuses: Vec<String> =
-        ["automation/run-0-status", "automation/run-1-status"].iter().filter_map(|key| badge(&page, key)).collect();
-    statuses.sort();
-    let mut expected =
-        vec![Message::AutomationRunSucceeded.key().to_owned(), Message::AutomationRunFailed.key().to_owned()];
-    expected.sort();
-    assert_eq!(statuses, expected, "both runs are in the history");
-    assert!(element(&rt, "automation/run-2").is_none());
-    press(&mut rt, "automation/view-report");
+    press(&mut rt, &task_key(&second.automation));
+    let statuses = [0, 1, 2].map(|run| text_of(&rt, &format!("automation/run-{run}-status")));
+    let said = |message| Some(codepuppy_ui::I18nCatalog::new(codepuppy_ui::Locale::ZhCn).text(message).to_owned());
+    let expected = [said(Message::AutomationRunSucceeded), said(Message::AutomationRunFailed), None];
+    assert_eq!(statuses, expected, "both runs are in the history, the latest first");
+    press(&mut rt, "automation/result#0");
     assert_eq!(previews.take_asked(), vec![report], "the latest run's report is reopened");
 }
 
@@ -751,7 +729,7 @@ fn an_unconfirmed_approval_replays_its_original_decision_after_a_restart_and_a_c
     use codepuppy_desktop::application::approval_desk::{
         ApprovalChoice, ApprovalDesk, ApprovalError, ApprovalReplyPort, DecisionContext, DecisionStores,
     };
-    use codepuppy_desktop::composition::local::{EngineProjects, LocalDirectoryApprovals};
+    use codepuppy_desktop::composition::local::LocalDirectoryApprovals;
     use codepuppy_permissions::DomainError;
     use codepuppy_permissions::directory_fence::ProtectedRoots;
     use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
@@ -762,13 +740,12 @@ fn an_unconfirmed_approval_replays_its_original_decision_after_a_restart_and_a_c
     let replies = RecordingReplies::new(&composition);
     let port: Arc<dyn ApprovalReplyPort> = replies.clone();
     let directory = LocalDirectoryApprovals { stores: &composition.policy, account: None };
-    let (protected, projects) = (ProtectedRoots::default(), EngineProjects::default());
+    let protected = ProtectedRoots::default();
     let stores = DecisionStores {
         policy: &composition.policy,
         replies: Some(&port),
         directory: &directory,
         protected: &protected,
-        projects: &projects,
     };
     let fence = EpochFence {
         account_epoch: codepuppy_contracts::entities::AccountEpoch::new(1),
@@ -867,7 +844,6 @@ mod on_a_managed_engine {
     use codepuppy_platform::RunningInstance;
     use codepuppy_preview::PreviewStatus;
     use codepuppy_storage::packages_db::{ComponentRecord, LedgerComponentKind, PackageInstall};
-    use feature_customization::CustomizationChannel;
     use feature_workspace::FeatureAction as WorkspaceAction;
 
     use super::*;
@@ -1109,6 +1085,7 @@ mod on_a_managed_engine {
     /// the user types is saved for the engine to read, and what is sensitive is never shown or published.
     #[test]
     fn the_page_shows_what_the_options_of_a_package_are_set_to_and_never_a_sensitive_one() {
+        use codepuppy_ui::components::TextField;
         use feature_customization::{FeatureAction as Press, option_input};
         let (bench, outside) = (Bench::new("w2-options"), Outside::new(CountingEngine::managed()));
         let host = bench.host(&outside);
@@ -1124,19 +1101,17 @@ mod on_a_managed_engine {
         notes["options"] = json!({ "address": option("string", "Address", true, false), "key": key, "rows": rows });
         host.install_package(&install(&notes, false, false)).unwrap();
         let item = feature_customization::ItemRef { id: pid("acme:notes"), scope: InstallScope::Global };
-        host.customization_action(window, Press::SelectChannel(CustomizationChannel::Packages)).unwrap();
-        host.customization_action(window, Press::Select(item.clone())).unwrap();
-        // Each option by its name and what its field holds.
+        // Each option by its name and what its field holds. Their dialog closes once all of it is saved.
         let shown = || {
             host.flush_background();
+            host.customization_action(window, Press::OpenOptions(item.clone())).unwrap();
             let page = host.page(window).unwrap();
-            let titles =
-                ["customization/option-00:title", "customization/option-01:title", "customization/option-02:title"];
-            let row = |(index, title): (usize, &str)| match (page.find(title), page.find(option_input(index))) {
-                (Some(Node::Text { text, .. }), Some(Node::TextInput { value, .. })) => format!("{text}: {value}"),
-                other => panic!("{other:?}"),
+            let row = |index: usize| {
+                let field = page.component::<TextField>(option_input(index)).unwrap();
+                let mark = if field.is_required { " *" } else { "" };
+                format!("{}{mark}: {}", words_of(&field.label), field.value)
             };
-            titles.into_iter().enumerate().map(row).collect::<Vec<_>>()
+            (0..3).map(row).collect::<Vec<_>>()
         };
         assert_eq!(shown(), ["Address *: ", "Key *: ", "Rows: 20"]);
 
@@ -1147,7 +1122,7 @@ mod on_a_managed_engine {
         types(1, "FAKE-one");
         types(2, "0");
         assert_eq!(shown(), ["Address *: ", "Key *: ••••••••", "Rows: 200"]);
-        host.customization_action(window, Press::SaveOptions(item)).unwrap();
+        host.customization_action(window, Press::SaveOptions(item.clone())).unwrap();
         assert_eq!(shown(), ["Address *: ", "Key *: ••••••", "Rows: 200"]);
         let published = published(&bench.root.compose());
         let package = published["packages"].as_array().unwrap().iter().find(|row| row["packageId"] == "acme:notes");
@@ -1460,15 +1435,19 @@ mod with_the_engine_of_this_repository {
     use std::time::Duration;
 
     use codepuppy_contracts::entities::{CanonicalDirectory, EnginePurpose};
-    use codepuppy_desktop::{Surface, WindowShell};
+    use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
     use codepuppy_engine::{ConnectorState, ManagedNodeRuntime};
+    use codepuppy_ui::Message;
+    use codepuppy_ui::components::open_key;
     use codepuppy_ui::host::{Env, Runtime};
+    use codepuppy_workspace::ClearPhase;
     use feature_conversation::COMPOSER;
-    use feature_customization::{IMPORT_INPUT_KEY, IMPORT_KEY, OPTIONS_SAVE, option_input};
+    use feature_customization::{OPTIONS_SAVE, option_input};
     use serde_json::json;
 
-    use crate::candidate::Machine;
+    use crate::candidate::{ENGINE_PATIENCE, Machine};
     use crate::entrypoints::*;
+    use crate::production::account_of;
     use crate::support::*;
 
     /// Says that it runs, and answers with what it was started with. It says that it was told to end, and
@@ -1548,14 +1527,15 @@ mod with_the_engine_of_this_repository {
 
         // The user names the file, agrees to what it becomes, and enters the key it does not take over.
         go(&mut rt, Surface::Customization);
-        press(&mut rt, "customization/tab-connectors");
-        fill(&mut rt, IMPORT_INPUT_KEY, "other-tool/mcp.json");
-        press(&mut rt, IMPORT_KEY);
-        wait(&mut rt, "the question", |rt| node(rt, "customization/consent-allow").is_some());
-        press(&mut rt, "customization/consent-allow");
-        wait(&mut rt, "the import", |rt| element(rt, "customization/installed-item").is_some());
-        press(&mut rt, "customization/installed-item");
+        press(&mut rt, "app/customize-connectors");
+        import_from(&mut rt, "other-tool/mcp.json");
+        wait(&mut rt, "the question", |rt| element(rt, "customization/consent:allow").is_some());
+        press(&mut rt, "customization/consent:allow");
+        wait(&mut rt, "the import", |rt| !cards(rt, INSTALLED).is_empty());
+        let card = cards(&rt, INSTALLED).swap_remove(0).0;
+        press(&mut rt, &open_key(&card));
         assert_eq!(programs(), (0, 0), "it needs its key first");
+        press(&mut rt, "customization/detail:fill");
         fill(&mut rt, option_input(0), "FAKE-key");
         press(&mut rt, OPTIONS_SAVE);
         let engine = activator.process(EnginePurpose::Interactive).unwrap().connection().unwrap().clone();
@@ -1583,7 +1563,7 @@ mod with_the_engine_of_this_repository {
         std::fs::create_dir(&other).unwrap();
         let other = CanonicalDirectory::new(other.to_str().unwrap()).unwrap();
         go(&mut rt, Surface::Workspace);
-        press(&mut rt, "workspace/switch");
+        crate::rail::of_folder(&mut rt, codepuppy_ui::Message::WorkspaceSwitchFolder);
         fill(&mut rt, "workspace/folder-input", other.as_str());
         press(&mut rt, "workspace/open-folder");
         wait(&mut rt, "the other folder", |rt| host_of(rt).chat(id_of(rt)).is_some_and(|chat| chat.directory == other));
@@ -1601,7 +1581,7 @@ mod with_the_engine_of_this_repository {
         // Switched off, its processes end and the tool is gone. The engine closes its folders for that. One it has opened
         // again since knows the name of the installed package, switched off (`is_free` of `composition/connectors.rs`).
         go(&mut rt, Surface::Customization);
-        press(&mut rt, "customization/detail-enabled");
+        choose_in(&mut rt, DETAIL_MENU, Message::CustomizationTurnOn);
         wait(&mut rt, "the end of the programs", |_| {
             let is_off = |folder| {
                 let listed = engine.connector("notes", Some(folder)).unwrap();
@@ -1615,6 +1595,79 @@ mod with_the_engine_of_this_repository {
         asks(&mut rt, "and now?", "it is gone");
         assert!(!heard().contains("friday"), "{}", heard());
         assert_eq!(programs(), before, "nothing starts it again");
+        machine.world.nothing_left_this_computer();
+    }
+
+    /// A clear of the credentials has the engine take back the sign-ins it keeps, also when none runs yet, and
+    /// leaves the chats alone.
+    #[test]
+    fn a_clear_of_the_credentials_reaches_the_sign_ins_the_engine_keeps() {
+        let machine = Machine::new("sign-ins");
+        let database = machine.world.root.compose().engine_storage.database;
+        let sql = |statement: &str| {
+            let done = Command::new("/usr/bin/sqlite3")
+                .args(["-cmd", ".timeout 5000"])
+                .arg(&database)
+                .arg(statement)
+                .output()
+                .unwrap();
+            assert!(done.status.success(), "{statement}: {}", String::from_utf8_lossy(&done.stderr));
+            String::from_utf8(done.stdout).unwrap().trim_end().to_owned()
+        };
+        let sign_ins = || sql("select count(*) from credential");
+        let start = || {
+            let (host, _) = machine.start();
+            let rt = opened(host.open_window(Surface::Account).headless(VIEWPORT, Env::new(false, 2.0)));
+            (host, rt)
+        };
+        let ends = |(host, rt): (DesktopHost, Runtime<WindowShell>)| {
+            let report = host.shutdown(PATIENCE);
+            drop((rt, host));
+            assert_eq!((report.owned_children_remaining, report.unconfirmed_work), (0, 0), "{report:?}");
+            assert_eq!(machine.engine_processes(), Vec::<String>::new());
+        };
+
+        let (host, mut rt) = start();
+        sign_in(&machine.world, &mut rt, "account/sign-in", "acct_local");
+        go(&mut rt, Surface::Models);
+        press(&mut rt, "models/picker");
+        wait(&mut rt, "the platform's models", |rt| {
+            offers(rt, "models/picker-option-platform", "DeepSeek V4 Flash").is_some()
+        });
+        ends((host, rt));
+        assert_eq!(sign_ins(), "0");
+        // What a finished sign-in leaves (`packages/core/src/mcp/index.ts`), and a key of another service.
+        for (id, service, value) in [
+            (
+                "cred_notes",
+                "mcp_notes",
+                json!({ "type": "oauth", "methodID": "mcp", "access": "FAKE", "refresh": "FAKE", "expires": 0 }),
+            ),
+            ("cred_other", "other", json!({ "type": "key", "key": "FAKE" })),
+        ] {
+            sql(&format!(
+                "insert into credential(id, integration_id, label, value, active, time_created, time_updated) values('{id}', '{service}', 'Notes', '{value}', 1, 1, 1)"
+            ));
+        }
+
+        let (host, mut rt) = start();
+        go(&mut rt, Surface::Settings);
+        press(&mut rt, "settings/tab-diagnostics");
+        assert_eq!(sign_ins(), "2");
+        scroll_to(&mut rt, "settings/clear-credentials");
+        press_only(&mut rt, "settings/clear-credentials");
+        until(&mut rt, "the question", |rt| element(rt, "app/clear-dialog:confirm").is_some());
+        press_only(&mut rt, "app/clear-dialog:confirm");
+        until_within(&mut rt, ENGINE_PATIENCE, "the end of the clear", |rt| {
+            matches!(host_of(rt).clear_phase(), ClearPhase::Completed { .. } | ClearPhase::Aborted { .. })
+        });
+        assert_eq!((host.job_error(id_of(&rt)), sign_ins().as_str()), (None, "0"), "{:?}", host.clear_phase());
+        ends((host, rt));
+
+        let (host, rt) = start();
+        assert_eq!(account_of(&host), None);
+        ends((host, rt));
+        assert_eq!(sign_ins(), "0", "nor after the next start");
         machine.world.nothing_left_this_computer();
     }
 }

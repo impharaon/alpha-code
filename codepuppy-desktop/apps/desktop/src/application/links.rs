@@ -1,15 +1,8 @@
-//! Deep links: a `codepuppy://` link from the operating system lands in the newest ready window. The
-//! way from a page to the account page is a link inside the desktop.
+//! Deep links: a `codepuppy://` link from the operating system lands in the newest ready window.
 
 use super::*;
 
 impl HostCore {
-    /// Shows the Code Puppy account page in `window`: where a membership or a wallet balance is topped
-    /// up, whichever page said that one is missing. Nothing outside the desktop is opened.
-    pub(super) fn open_account(&mut self, window: WindowId) {
-        self.switch_surface(window, Surface::Account);
-    }
-
     /// Opens the page a delivered link asks for in `window`. The folder of a chat link is looked up
     /// on this thread; one that is not a canonical absolute path changes nothing.
     pub(super) fn land(&mut self, window: WindowId, route: &DeepLinkRoute) -> LinkOutcome {
@@ -75,16 +68,14 @@ impl HostCore {
                 });
                 self.show_package(window, tab.map(navigation::extension_channel), selected);
             }
-            DeepLinkRoute::OpenAutomations { automation_id } => self.select_automation(window, automation_id.clone()),
+            DeepLinkRoute::OpenAutomations { automation_id, run_id } => {
+                self.show_automation(window, automation_id.clone(), run_id.clone());
+            }
             DeepLinkRoute::OpenSettings { .. } | DeepLinkRoute::AuthCallback { .. } => {}
         }
-        self.switch_surface(window, surface);
+        self.enter_page(window, surface);
         if let Some(section) = section {
-            self.go_to_section(window, section);
-        }
-        // A link to the memory section shows the memory as it is now, like a press on its tab.
-        if section == Some(SettingsSectionTab::Memory) {
-            self.observe_memory(Some(window));
+            self.open_section(window, section);
         }
         self.kernel.redraw();
         LinkOutcome::Delivered(window)

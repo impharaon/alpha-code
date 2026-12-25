@@ -17,7 +17,7 @@ struct Saving {
 }
 
 fn page(saving: &Saving) -> Node {
-    let row = SettingRow::switch("settings/save", Message::SettingsAutoSaveLabel, saving.is_on, "settings.save-toggle");
+    let row = SettingRow::switch("settings/save", Message::SettingsReleaseNotes, saving.is_on, "settings.save-toggle");
     let mut children = nodes![SettingGroup::new("settings/chat", None::<Message>).children(nodes![row.status(saving.status)])];
     if let Some(why) = &saving.failure {
         children.insert(0, InlineNotice::new("settings/failure", Tone::Danger, why.clone()).into());
@@ -59,8 +59,8 @@ A page does not do hover, pressed, the ring of the keyboard, folding, the arrow 
 | Component | Use |
 | --- | --- |
 | `Stack::row(key)`, `Stack::column(key)` | Children beside or under one another: `.children(..) .gap(8) .padding([top, right, bottom, left]) .align(..) .justify(Justify::Between) .grow() .one_line() .max_width(..) .scrolls_at(..)`. A row wraps unless it is `.one_line()`. |
-| `Text::new(key, words)` | Words, 13 points: `.size(TextSize::Caption) .medium() .strong() .secondary() .muted() .ink(Ink::Tone(..)) .code() .one_line() .heading(2)`. |
-| `Glyph::new(key, mark)` | An icon, or the mark of a product or a vendor, alone or in a frame: `.size(16) .ink(..) .framed(LogoSize::Medium) .quiet()`. |
+| `Text::new(key, words)` | Words, 13 points: `.size(TextSize::Caption) .medium() .strong() .secondary() .muted() .ink(Ink::Tone(..)) .code() .digits() .one_line() .heading(2)`. |
+| `Glyph::new(key, mark)` | An icon, or the mark of a product or a vendor, alone or in a frame: `.size(16) .ink(..) .framed(LogoSize::Medium) .quiet()`. `.quiet()` is the frame of the customize centre: grey, without a line, 34 and 44 points. |
 | `Divider::new(key)`, `Spacer::new(key)` | A line between two parts, with `.label(..)` a few small words in its middle; the empty room between two groups of a row. |
 
 A mark is an `IconName`, a `BrandName` (GitHub, Notion, …), `Mark::Provider(id)` for the vendor of a model, `Mark::Letters(name)` for what has no picture, or a `Picture`.
@@ -69,7 +69,7 @@ A mark is an `IconName`, a `BrandName` (GitHub, Notion, …), `Mark::Provider(id
 
 | Component | Use |
 | --- | --- |
-| `Button::new(key, label)` | The secondary button. `Button::primary`, `::ghost`, `::danger`; `.look(ButtonLook::DangerGhost)`. `.sm() .xs() .size(Size::Lg) .icon(..) .trailing(..) .pill() .busy(..)`. |
+| `Button::new(key, label)` | The secondary button. `Button::primary`, `::ghost`, `::danger`; `.look(ButtonLook::DangerGhost)`. `.sm() .xs() .size(Size::Lg) .wide() .icon(..) .trailing(..) .pill() .busy(..)`. |
 | `IconButton::new(key, icon, label)` | A button that is an icon; the label is its tooltip. `.sm() .bordered() .on(..) .busy(..) .keys("Mod+B")`. |
 | `Pressable::new(key, label, children)` | Nodes of the page pressed as one: the picture and the name of an account. |
 
@@ -92,7 +92,9 @@ A mark is an `IconName`, a `BrandName` (GitHub, Notion, …), `Mark::Provider(id
 | `Checkbox::new(key, label, is_ticked)` | One of several that can be ticked; `Checked::Mixed` for some of them. `.bare()` in a table. |
 | `RadioGroup::new(key, label, items).chosen(index)` | One of a few, all in sight: `.cards()` with a line of detail, `.horizontal()`. |
 | `Segmented::new(key, label, items, chosen)` (`SegmentedControl`) | How the same things are shown: two to four words in one frame. `.sm() .wide()`. |
-| `Tabs::new(key, label, items, chosen)` | The panels of a page; the page puts the chosen panel under them. `.actions(..)`. |
+| `Tabs::new(key, label, items, chosen)` | The panels of a page; the page puts the chosen panel under them. `.actions(..)`, `.gap(8)`. `Item::keyed(..)` gives a tab a key that stays while others come and go. |
+| `TabbedPage::new(key, label, tabs)` | `Tabs` with the panel of the chosen one, which fills the rest of the page and scrolls with `.scrolls()`. `panel_key(key)`. |
+| `TerminalTabs::new(key, label, items, chosen, add)` | One tab for each terminal and the button for another. `Item::closes(..)` gives a tab its ×; `.leaves_to(key)` names what has the keyboard once the last one is closed. |
 | `Slider::new(key, label, value, 0..=100)`, `NumberStepper::new(..)` | A number found by trying; a number between minus and plus that can be typed. `.by(5) .unit(..)`. |
 
 `items` are words, or `Item::new(words)` with `.detail(..) .icon(..) .mark(..) .count(..) .running(..) .closes(..) .enabled(..) .blocked(..)`.
@@ -103,7 +105,7 @@ A mark is an `IconName`, a `BrandName` (GitHub, Notion, …), `Mark::Provider(id
 | --- | --- |
 | `Menu::new(button)` (`DropdownMenu`) | What can be done, behind a button: `.item(MenuItem::new("改名").icon(..).keys("Mod+R").press(..)) .separator() .label(..)`; `MenuItem` also has `.danger() .on(..) .blocked(..)`, and `.asks(dialog)` for an `AlertDialog` of the page that asks first. |
 | `ContextMenu::new(key, label, child)` | The same on a right click on `child`. |
-| `Popover::new(button)` | A panel beside its control: `.title(..) .children(..) .width(300) .place(..) .closes_on_press()`. |
+| `Popover::new(button)` | A panel beside its control: `.title(..) .children(..) .width(300) .padding(0) .place(..) .closes_on_press()`; a page that holds it open itself says `.open(is_open, toggle)`. |
 | `Tooltip::new(child, words)` | A few words about what has none. An `IconButton` and a blocked control have theirs already. |
 | `Dialog::new(key, title)` | Something to fill in or to read: `.size(DialogSize::Large) .description(..) .children(..) .footer(nodes![ghost, primary]) .close(..)`. |
 | `AlertDialog::new(key, title, description)` | Asks before what cannot be undone: `.danger() .confirm(label, intent) .cancel(intent) .busy(..) .error(..)`. |
@@ -122,9 +124,12 @@ A mark is an `IconName`, a `BrandName` (GitHub, Notion, …), `Mark::Provider(id
 | `Loader::new(key, words)` (`Spinner`) | Something is going on. |
 | `Skeleton::new(key)` | The outline of what is being loaded: `.lines(3)`. |
 | `async_boundary(key, phase, ready)` (`AsyncBoundary`) | `Phase::Loading`, `Failed(why, again)`, `Empty(EmptyState)` or `Ready`, in one place of a page. |
-| `Meter::new(key, label, used, total)` (`QuotaMeter`) | How much is used, as a bar or a `.ring()`; it warns from 80 percent and is red from 95. `.value(..) .note(..) .foot(..)`. |
+| `Meter::new(key, label, used, total)` (`QuotaMeter`) | How much is used, as a bar or a `.ring()`; it warns from 80 percent and is red from 95. `.value(..) .note(..) .foot(..)`, or as a thin bar without words `.slim()`. |
 | `StackedMeter::new(key, label, total)` | What it is used for: `.part(label, value, shown) .rest(label, shown)`. |
+| `BarChart::new(key, label, bars)` (`Chart`) | Amounts of money day by day, one bar a day, in as many parts as it has `.series(name, fen)`: `.height(170) .total(label)`. The bar under the pointer says its sum. |
+| `Sparkline::new(key, label, values)` | How a number went, as a small line beside it. |
 | `UploadRing::new(key, label, percent)` | How far a file is. |
+| `Avatar::new(key, letter, name)` | Who somebody is, as the first letter of the name in a circle: `.large()`. |
 | `Figure::new(key, label, value)` | A number of a page: `.up(..) .down(..)`. |
 | `KeyHints::new(key, "Mod+Shift+K")` (`KbdCombo`) | The keys of a shortcut. |
 
@@ -142,13 +147,12 @@ A mark is an `IconName`, a `BrandName` (GitHub, Notion, …), `Mark::Provider(id
 | `Banner::new(key, tone, words)` | The state of the whole page in one line at its top: `.icon(..) .actions(..)`. |
 | `EmptyState::new(key, title)` | Nothing is here yet: `.icon(..) .description(..) .actions(..)`. |
 | `FilterBar::new(key, label, children)`, `FilterChip::new(key, label, is_on)` | The conditions of a list. A chip `.value(..)` opens a `Menu` or a `Popover`; `.dashed()` adds a condition. |
-| `CatalogCard::new(key, label, rows)`, `DirectoryRow::new(key, name)` | Things to pick from, in two columns: `.lead(..) .description(..) .badge(..) .meta(..) .actions(..) .open(..)`. |
+| `CatalogCard::new(key, label, rows)`, `DirectoryRow::new(key, name)` | Things to pick from, in two columns: `.lead(..) .description(..) .badge(..) .meta(..) .actions(..) .open(..)`, `.dimmed(..)` for one that is out of use. |
 | `EntityDetailHeader::new(key, title)` | The head of the page of one thing: `.lead(..) .badge(..) .meta(..) .actions(..)`. |
-| `KeyValueCard::new(key)`, `KeyValueList::new(key)` | Three or four numbers side by side; names with their values one under another: `.item(label, words) .item_with(label, words, nodes)`. |
-| `DataTable::new(key, label, columns)` | Rows under heads that sort them: `DataColumn::new(head).sortable().end().muted()`, `.row([DataCell::new(words).sort_by(1200), DataCell::nodes(..)]) .group(..) .dense() .title(..) .actions(..) .footer(..)`. Words are sorted as they are read, Chinese by pinyin; numbers among words are words. |
-| `csv_file([[CsvCell::from("说明"), CsvCell::from("金额")], ..])` | The content of a CSV file, the heads first: a spreadsheet knows its letters and takes nothing in it for a formula. |
+| `KeyValueCard::new(key)`, `KeyValueList::new(key)` | Three or four numbers side by side; names with their values one under another: `.item(label, words) .item_with(label, words, nodes)`; a list in a frame of its own is `.framed()`. |
+| `DataTable::new(key, label, columns)` | Rows under heads that sort them: `DataColumn::new(head).sortable().end().muted().digits()`, `.row([DataCell::new(words).sort_by(1200), DataCell::nodes(..)]) .group(..) .dense() .title(..) .actions(..) .footer(..)`. Words are sorted as they are read, Chinese by pinyin; numbers among words are words. `csv_file(heads, rows)` makes the same a file a spreadsheet opens. |
 | `StepProcessRow::new(key, summary, steps)` | What was done, folded to one line: `ProcessStep::new(words, StepState::Done).code(..).time(..)`. |
-| `CollapsibleGroup::new(key, title)` | Anything folded under one line: `.detail(..) .meta(..) .children(..) .open_at_first()`. |
+| `CollapsibleGroup::new(key, title)` | Anything folded under one line: `.detail(..) .meta(..) .children(..) .open_at_first()`; `.section()` for a part of a page. |
 | `ApprovalDockCard::new(key, title)` | What the engine asks: `.risk(..) .children(nodes![ApprovalTarget::new(key, target)]) .deny(..) .allow_once(..) .allow_always(..) .pending(..) .provenance(nodes![ApprovalProvenance::new(..)])`. |
 
 ### Answers
@@ -182,6 +186,8 @@ assert_eq!(link(text, &pressed).as_deref(), Some("src/theme.rs"));
 - While `.streaming(true)` the page hands over the longer text and only the last block is made again; the blocks before it keep their place. An answer that did not change is not made again, so a page may hand over all it shows on every run. It is still laid out with the page: a page of many long answers hands over those in sight.
 - The page decides where a link leads: an address of the web, a `mailto:`, a file of the project (`docs/plan.md`, `src/main.rs:12`) or a place in the answer (`#..`).
 - It is at most 760 points wide, brings its room above and below, and is cut at 60 000 letters.
+- `.opens(FIGURES)` gives the blocks `mermaid`, `chart` and `datatable` a button that opens them by themselves. A press arrives as `UiIntent::Choose { listbox: FIGURES, index }`, and `markdown_block(text, index)` tells the language and the text of the block. One that is still being written has none.
+- `Markdown::of_file(key, file)` sets a file as a page to read, 656 points wide, with its notes (`> [!TIP]`), the language over its code, and its HTML as it is written; a picture is a link to its file. `MarkdownFile::read(text)` takes the longer the more there is to read and belongs on another thread; `file.link(number)` tells an address.
 - A block of code in the language `datatable` is a table written as data, in the form of the released client (`packages/ui-mac/src/shared/rich-block-manifest.ts`). It is a `DataTable` as soon as its end is there. One with a mistake stays as it was written, and under it stands what is wrong.
 - `.export(TABLES)` gives each of these tables a button that saves it. A press arrives as `UiIntent::Choose { listbox: TABLES, index }`, and `markdown_table(text, index)` is the content of the file, its rows as they are sorted on the screen. The released client asks where to save it and proposes `数据表.csv` (`Message::AnswerTable`). Without `.export(..)` there is no button.
 - Pictures are loaded by the page, as soon as they are written and without asking, as the released client does: `markdown_pictures(text)` tells their addresses, each once. `https:` is loaded from the web, and every step of a redirect has to be `https:` too; `data:` is the picture itself. `.pictures(SAVED, known)` hands over what came: `(address, Some(Picture))`, or `(address, None)` for one that cannot be shown. Nothing stands in the place of one that is on its way. One that cannot be shown is a mark and its words, and so is one with any other address (`http:`, the path of a file), which is never loaded.
@@ -195,7 +201,7 @@ One block with the text, what goes along with it, and its controls. The page giv
 
 | Component | Use |
 | --- | --- |
-| `ComposerSurface::new(key, label, text)` | The text and what stands around it: `.placeholder(..) .preedit(..) .queue(..) .attachments(..) .notice(..) .tools(..) .tools_end(..) .tray(..) .list(..)`. `.active(offer_row_key(LIST, 2))` names the row the keys are on while the keyboard stays in the text. `.first()` on the first page. |
+| `ComposerSurface::new(key, label, text)` | The text and what stands around it: `.placeholder(..) .preedit(..) .queue(..) .attachments(..) .comments(label, chips) .notice(..) .tools(..) .tools_end(..) .tray(..) .list(..)`. `.active(offer_row_key(LIST, 2))` names the row the keys are on while the keyboard stays in the text. `.first()` on the first page. |
 | `ComposerTray::new(key, children)` | The strip under it: `ComposerChip`s `.in_tray()`. |
 | `ComposerChip::new(key, label)` | A control of the bar: `.icon(ComposerIcon::Folder) .vendor(mark) .name(..) .tip(..) .arrow() .muted(..) .press(..)`; `ComposerChip::tier(key, TierLook::Ask, label)` for the permission, `::icon_only(..)` for the plus, `::ring(key, 40, label)` for how full something is. |
 | `SendButton::new(key, label, SendState::Ready)` | The round button that sends, or stops while an answer is written. |
@@ -203,7 +209,7 @@ One block with the text, what goes along with it, and its controls. The page giv
 | `ComposerPanel::new(chip, composer)` | What a chip opens: `.head(..) .children(..) .foot(..) .side(PanelSide::End) .under(is_first_page)`, as wide as `.least(360)` or more, or `.wide(340)` whatever is in it. `.marks_first()` when Return is to take the first row at once, `.open(is_open, toggle)` when the page keeps that itself. |
 | `ChoiceMenu::new(key, label, entries, chosen)` | Rows of which one is chosen, in a panel: `ChoiceRow::new(label).mark(..).detail(..).note(..).aside(..)`, `ChoiceEntry::Title(..)`, `::Separator`, `::Note(..)`. A row `.asks(dialog)` opens an `AlertDialog` first. One that cannot be chosen yet is `.muted(true)`, and its `.press(..)` helps to get it. |
 | `OfferList::new(key, label, composer, groups, marked)` | What a `/` or an `@` offers: `OfferGroup::new(title, rows)`, `OfferRow::new(OfferIcon::File, name, OfferLook::Path).detail(..).tag(..)`. |
-| `AttachmentChip::new(key, name)` | A file that goes along: `.state(AttachmentState::Busy) .detail(..) .remove(key, label, press)`; `.sent()` in a message. |
+| `AttachmentChip::new(key, name)` | A file that goes along: `.state(AttachmentState::Busy) .detail(..) .remove(key, label, press)`; `.press(key, intent)` when it opens something, `.sent()` in a message. `.small(icon)` is the low one of a comment on a line. |
 | `QueuedInputsBar::new(key, label, rows)` | What waits for its turn: `QueuedInput::new(text).steering(..).items(menu).removes(item)`. `.clear(press)` takes all of it back, once there are two. |
 | `ComposerNotice::new(key, words)` | What became of a message: `.look(NoticeLook::Failed) .detail(..) .busy() .action(key, label, press)`. |
 | `QuestionCard::new(key, label, questions)` | What the assistant asks, over the composer: `QuestionPart::new(key, words, answers).kicker(..).help(..)` for each question. Its buttons `.submit(button)` and `.dismiss(button)` stay in view while a long one scrolls. `.error(key, words)` when the answer did not arrive. |
@@ -288,7 +294,7 @@ What the application does once for each window:
 
 The title says the folder of a chat, its name and its `ChatStatus` under `TITLE_WITHIN_KEY`, `TITLE_KEY` and `TITLE_STATUS_KEY`. A window of `NARROW_WINDOW` points or less has no room for the last one.
 
-The frame gives a page its width (at most 1040 points), its room at the sides and its scrolling.
+The frame gives a page its width (at most 1040 points), its room at the sides and its scrolling: `PageRoom::Column`. With `Width` it only scrolls it, and with `Whole` the page has the place to itself.
 
 ## Pictures
 
@@ -297,23 +303,20 @@ cargo build -p codepuppy-ui --example gallery --features rune/tooling --locked -
 "$CARGO_TARGET_DIR/debug/examples/gallery" --snap out.png --scene settings --settle --size 760x1000 --scale 2 --theme dark
 ```
 
-No window opens. Build it anew after `cargo test`, which leaves one without the feature `rune/tooling`: that one says so and ends. The scenes are the pages of `examples/gallery/scenes.rs`: `buttons`, `status`, `choices`, `fields`, `popups`, `ranges`, `dialog`, `alert`, `consent`, `sheet`, `notices`, `settings`, `form`, `catalog`, `process`, `approval`, `page`, `table`, `answer`, `edges`, `written`, `data`, `pictures`, `nodes`, `changes`, `split`, `tree`, `code`, `excerpt`, `cards`, `picture`, `empty`, `composer`, `add`, `tiers`, `models`, `offers`, `first`, `chat`, `running`, `waiting`, `begins`.
+No window opens. Build it anew after `cargo test`, which leaves one without the feature `rune/tooling`: that one says so and ends. The scenes are the pages of `examples/gallery/scenes.rs`: `buttons`, `status`, `choices`, `fields`, `popups`, `ranges`, `dialog`, `alert`, `consent`, `sheet`, `notices`, `settings`, `form`, `catalog`, `process`, `approval`, `page`, `table`, `answer`, `edges`, `written`, `data`, `pictures`, `nodes`, `changes`, `split`, `tree`, `code`, `excerpt`, `cards`, `picture`, `empty`, `palette`, `composer`, `add`, `tiers`, `models`, `offers`, `first`, `chat`, `running`, `waiting`, `begins`.
 
 ## Not here
 
 | In the design system | State |
 | --- | --- |
-| `CodeBlock` with a head, `Prose`, `Callout` | Missing. The preview of a Markdown file uses them, a page for reading 720 points wide. |
-| Comments on the lines of a change | Missing in `Node::Diff`: the released client writes them beside a line and sends them with the next message. |
 | Of an answer: drawn formulas, diagrams, charts, callouts, places in a recording | Missing. A formula and a block of `mermaid`, `chart` or `callout` is shown as it was written. |
-| Of pictures in an answer: moving ones, dragging one out of the window | Missing. A `Picture` is one frame. |
-| Of a table written as data: the button that opens it in the preview | Missing. |
+| Of pictures: moving ones, dragging one out of the window, and those of a Markdown file | Missing. A `Picture` is one frame. In a file the words of a picture are a link to it. |
 | Of an answer: lines of a paragraph evened out (`text-wrap: pretty`) | Missing. Rune evens out all texts of a window or none. |
 | The letters of `codepuppy-ui/base.css`: digits of one width, straight sixes and nines, PingFang's slanted comma | Only in answers. The released client has them on all its older pages: chat, home, composer, extensions. |
 | `ToolCallCard`, `TerminalView`, `ProvenanceBadge` | Missing. A chat of the released client says it in `TurnStep`s. |
-| `AppShell`, `Avatar`, `ContextualSidebar`, `ResizableRail`, `SplitPane`, `StartupScreen` | The frame of the window. |
+| `AppShell`, `ContextualSidebar`, `ResizableRail`, `SplitPane`, `StartupScreen` | The frame of the window. |
 | `MediaPlayer` | Missing. The preview of sound and film uses it. |
-| `Chart`, `Sparkline`, `DiagramFrame` | Missing. The account's usage page, the menu of the rail and rich blocks of the chat use them. |
+| `Chart`: lines and side by side bars, `DiagramFrame` | Missing. Rich blocks of the chat use them. |
 | `SchemaForm` | `Form` and the fields draw it. Reading a schema and checking what was typed belongs to the feature that asks. |
 | `Combobox`, `HoverCard`, `DropZone`, `DiffViewer`, `Timestamp` | Missing. No page of the released client uses them; what a turn changed is `Node::Diff`. |
 | `DataTable`: rows that unfold | Missing. No page unfolds rows. |

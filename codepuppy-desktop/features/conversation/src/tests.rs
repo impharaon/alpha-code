@@ -297,6 +297,7 @@ fn every_state_is_well_formed_and_has_its_words_in_both_languages() {
         ViewProps { submission: SubmissionState::Reconciling, ..typed("hi") },
         ViewProps { submission: SubmissionState::Refused, ..typed("hi") },
         ViewProps { submission: SubmissionState::Held, ..typed("hi") },
+        ViewProps { submission: SubmissionState::Follows, ..typed("hi") },
         ViewProps { choosing_tier: true, os_sandbox: false, ..typed("hi") },
         ViewProps { plan: PlanView { is_on: true, locked: Some(text("现在不行")) }, tier: None, ..typed("hi") },
         ViewProps { elicitation: Some(question()), ..chat(Vec::new()) },
@@ -376,12 +377,10 @@ fn a_chat_without_a_message_says_so_or_that_it_is_read_or_could_not_be() {
 #[test]
 fn a_message_on_its_way_is_a_message_of_the_chat_at_once() {
     let attachments = vec![AttachmentChipView { name: text("报价.csv"), status: ChipStatus::Plain }];
-    let sending = SendingView {
-        message: message("msg_new"),
-        text: text("改成从配置读取"),
-        attachments: attachments.clone(),
-        is_draft: true,
-    };
+    let sending =
+        SendingView {
+            message: message("msg_new"), text: text("改成从配置读取"), attachments: attachments.clone()
+        };
     let draft = ViewProps {
         draft: text("改成从配置读取"),
         attachments,
@@ -394,22 +393,30 @@ fn a_message_on_its_way_is_a_message_of_the_chat_at_once() {
     assert!(find(&rt, GREETING).is_none(), "it is no first page any more");
     let bubble = item_key(&PartId::new("msg_new:text:0").unwrap());
     assert_eq!(element(&rt, &format!("{bubble}:body")).text.as_deref(), Some("改成从配置读取"));
-    assert_eq!(rt.elements().iter().filter(|info| info.label.as_deref() == Some("报价.csv")).count(), 1);
     assert_eq!(label(&rt, "conversation/turn-msg_new:steps"), "正在思考");
-    assert!(!shows(&rt, "再改一处"));
-    let composer = view(&draft).component::<codepuppy_ui::components::ComposerSurface>(COMPOSER).cloned().unwrap();
-    assert_eq!(composer.value, "", "it is not in the composer any more");
+    let composer = |page: &ViewProps| {
+        view(page).component::<codepuppy_ui::components::ComposerSurface>(COMPOSER).unwrap().value.clone()
+    };
+    assert_eq!(composer(&draft), "改成从配置读取", "nobody knows yet whether the engine takes it");
+    let files =
+        |rt: &Runtime<Window>| rt.elements().iter().filter(|info| info.label.as_deref() == Some("报价.csv")).count();
+    assert_eq!(files(&rt), 2, "in the chat and in the composer");
+    // What it calls asks the user before the chat has anything of it.
+    let approval = InlineApprovalView {
+        title: text("运行 rm -rf build/"),
+        scope_detail: String::new(),
+        risk: RiskClassification::Mid,
+        allow_always: true,
+    };
+    let asks = ViewProps { approval: Some(approval), execution: ExecutionView::Running, ..draft.clone() };
+    let line = label(&runtime(&asks), "conversation/turn-msg_new:steps");
+    assert!(line.starts_with("等待你的决定"), "{line}");
 
     // Its bubble has the same key when the engine has it.
     let sent = ViewProps { execution: ExecutionView::Running, ..chat(vec![asked("msg_new", "改成从配置读取")]) };
     let rt = runtime(&sent);
     assert_eq!(element(&rt, &format!("{bubble}:body")).text.as_deref(), Some("改成从配置读取"));
     assert_eq!(label(&rt, "conversation/turn-msg_new:steps"), "正在思考");
-
-    // A message that waits for the engine leaves what is typed after it in the composer.
-    let held = SendingView { is_draft: false, ..draft.sending.clone().unwrap() };
-    let held = ViewProps { sending: Some(held), draft: text("再改一处"), ..draft };
-    assert!(shows(&runtime(&held), "再改一处"));
 }
 
 // ── the turns ───────────────────────────────────────────────────────────────────────────────
@@ -595,8 +602,7 @@ fn every_question_but_the_first_of_a_chat_begins_under_a_line() {
     // What is before the turns on the page counts too.
     let part = ViewProps { first_row: 2, timeline: whole.timeline[2..].to_vec(), ..whole.clone() };
     assert!(find(&runtime(&part), &begins(1)).is_some());
-    let sending =
-        SendingView { message: message("msg_3"), text: text("再来"), attachments: Vec::new(), is_draft: true };
+    let sending = SendingView { message: message("msg_3"), text: text("再来"), attachments: Vec::new() };
     let next = ViewProps { sending: Some(sending.clone()), ..whole };
     assert_eq!(label(&runtime(&next), &begins(3)), "新一轮");
     let first = ViewProps { sending: Some(sending), ..chat(Vec::new()) };
@@ -722,6 +728,20 @@ fn a_press_in_a_message_means_what_it_was_drawn_for() {
     let moving = ViewProps { moving: true, ..props };
     assert_eq!(intent_action(&moving, edit), None, "one way back at a time");
     assert!(find(&runtime(&moving), "conversation/item-msg_1:text:0:edit").is_none());
+}
+
+/// Also from what was only said between two steps.
+#[test]
+fn a_block_that_is_a_drawing_opens_by_itself() {
+    let words = |source: &str| format!("看图：\n\n```mermaid 流程\n{source}\n```");
+    let rows = vec![asked("msg_1", "画出来"), said("aside", &words("graph LR")), used("call", "read", "notes.txt")];
+    let props = chat(rows.into_iter().chain([said("answer", &words("graph TD"))]).collect());
+    let mut rt = runtime(&props);
+    press(&mut rt, "conversation/turn-msg_1:steps");
+    for (part, source) in [("aside", "graph LR"), ("answer", "graph TD")] {
+        let open = does(&mut rt, &props, &format!("conversation/item-{part}:body:block1:open"));
+        assert_eq!(open, Some(FeatureAction::OpenBlock { info: text("mermaid"), source: text(source) }), "{part}");
+    }
 }
 
 #[test]
@@ -985,18 +1005,23 @@ fn the_round_button_sends_and_ends_the_answer_while_one_is_written() {
 }
 
 #[test]
-fn a_message_that_waits_for_the_engine_says_so_and_can_be_taken_back() {
-    let idle = typed("hi");
-    assert!(find(&runtime(&idle), HELD).is_none());
-    let held = ViewProps { submission: SubmissionState::Held, ..idle };
-    let mut rt = runtime(&held);
-    assert!(element(&rt, HELD).role == "status" && shows(&rt, "引擎正在启动，就绪后自动发送"));
-    assert_eq!(does(&mut rt, &held, STOP), Some(FeatureAction::Stop));
-    // What was typed since is sent like any other message.
-    assert_eq!(intent_action(&held, ENTER), Some(FeatureAction::Send));
-    let emptied = ViewProps { draft: String::new(), ..held };
-    assert_eq!(intent_action(&emptied, ENTER), None);
-    assert_eq!(intent_action(&emptied, HALT), Some(FeatureAction::Stop), "also with nothing left in the composer");
+fn a_message_that_waits_says_for_what_and_can_be_taken_back() {
+    assert!(find(&runtime(&typed("hi")), HELD).is_none());
+    let catalog = I18nCatalog::new(Locale::ZhCn);
+    let follows = catalog.text(Message::ConversationFollows);
+    for (submission, why) in
+        [(SubmissionState::Held, "引擎正在启动，就绪后自动发送"), (SubmissionState::Follows, follows)]
+    {
+        let held = ViewProps { submission, ..typed("hi") };
+        let mut rt = runtime(&held);
+        assert!(element(&rt, HELD).role == "status" && shows(&rt, why), "{submission:?}");
+        assert_eq!(does(&mut rt, &held, STOP), Some(FeatureAction::Stop));
+        // What was typed since is sent like any other message.
+        assert_eq!(intent_action(&held, ENTER), Some(FeatureAction::Send));
+        let emptied = ViewProps { draft: String::new(), ..held };
+        assert_eq!(intent_action(&emptied, ENTER), None);
+        assert_eq!(intent_action(&emptied, HALT), Some(FeatureAction::Stop), "also with nothing left in the composer");
+    }
 }
 
 #[test]
@@ -1063,6 +1088,25 @@ fn every_attached_file_stands_in_the_composer_and_can_be_taken_away() {
     assert!(find(&rt, &format!("{}:remove", file(11))).is_some());
     assert!(shows(&rt, I18nCatalog::new(Locale::ZhCn).text(Message::ConversationTranscriptFailed)));
     assert_eq!(intent_action(&many, choose(ATTACHED_FILES, 11)), Some(FeatureAction::RemoveAttachment(11)));
+
+    // What was written on lines of the changes stands under them, and leads there.
+    let comment = |id, name: &str, is_outdated| CommentChipView { id: CommentId(id), name: text(name), is_outdated };
+    let comments = vec![comment(4, "a.rs:1 · \"少了一句\"", false), comment(7, "b.rs:2 · \"改掉\"", true)];
+    let noted = ViewProps { comments, ..props };
+    let mut rt = runtime(&noted);
+    let list = element(&rt, "conversation/composer:comments");
+    assert_eq!((list.role, list.label.as_deref()), ("list", Some("2 条审查评论")));
+    let [above, under] = [element(&rt, &file(0)), element(&rt, COMPOSER)].map(|info| info.rect);
+    assert!(above[1] + above[3] < list.rect[1] && list.rect[1] + list.rect[3] <= under[1], "{:?}", list.rect);
+    assert!(shows(&rt, "旧版本"), "of the second one");
+    assert_eq!(label(&rt, &format!("{COMMENTS}-1:remove")), "删除评论 b.rs:2 · \"改掉\"");
+    let asked = [
+        ("0:open", FeatureAction::ShowComment(CommentId(4))),
+        ("1:remove", FeatureAction::RemoveComment(CommentId(7))),
+    ];
+    for (part, asked) in asked {
+        assert_eq!(does(&mut rt, &noted, &format!("{COMMENTS}-{part}")), Some(asked));
+    }
 
     let mut rt = runtime(&chat(answered()));
     press(&mut rt, ADD);

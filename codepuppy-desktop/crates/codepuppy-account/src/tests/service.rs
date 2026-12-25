@@ -12,7 +12,7 @@ use codepuppy_contracts::storage::{Confidentiality, StorageFailure};
 
 use super::{StoreEvent, VERIFIER, at, harness, identity, issued, secret};
 use crate::claims::{AccountStatusV1, MembershipState};
-use crate::credentials::{AllowedEnvSecrets, ByokKeyTable};
+use crate::credentials::{AllowedEnvSecrets, ByokKeyTable, EnvironmentKey, KeySource};
 use crate::credentials::{CredentialError, CredentialGeneration, EnvSecretName, PlatformPurposeScope, TokenPurpose};
 use crate::environments::{DiscoveredEndpoints, Edition, EndpointSource, ProcessEndpointOverrides, RouteMode};
 use crate::service::{
@@ -672,6 +672,54 @@ fn the_credential_revision_moves_with_everything_models_are_called_with_and_noth
     assert!(h.service.byok_status().configured.is_empty());
 }
 
+#[test]
+fn a_key_of_the_environment_is_used_until_one_is_saved_and_only_its_end_is_told() {
+    let h = harness();
+    let provider = |id: &str| ProviderId::new(id).unwrap();
+    let named = |id: &str, name: &str, exported: Option<&str>| EnvironmentKey {
+        provider: provider(id),
+        name: EnvSecretName::parse(name).unwrap(),
+        exported: exported.map(secret),
+    };
+    h.service.look_for_keys_in(vec![
+        named("deepseek", "DEEPSEEK_API_KEY", None),
+        named("moonshot", "MOONSHOT_API_KEY", Some("sk-exported-7777")),
+        named("minimax", "MINIMAX_API_KEY", Some("  ")),
+    ]);
+    let marks = || -> Vec<(String, KeySource, String)> {
+        let marks = h.service.byok_status().marks.into_iter();
+        marks.map(|(id, mark)| (id.as_str().to_owned(), mark.source, mark.end)).collect()
+    };
+    let mark = |id: &str, source, end: &str| (id.to_owned(), source, end.to_owned());
+    let exported = mark("moonshot", KeySource::Environment, "7777");
+    assert_eq!(marks(), std::slice::from_ref(&exported));
+
+    // The file names it too: what the process was started with goes before it.
+    let mut env_secrets = AllowedEnvSecrets::default();
+    env_secrets.set(EnvSecretName::parse("DEEPSEEK_API_KEY").unwrap(), secret("sk-file-8888"));
+    env_secrets.set(EnvSecretName::parse("MOONSHOT_API_KEY").unwrap(), secret("sk-file-9999"));
+    let before = h.service.byok_status().revision;
+    h.service.restore_signed_in(RestoredAccount { env_secrets, ..RestoredAccount::default() });
+    assert!(h.service.byok_status().revision > before);
+    assert_eq!(marks(), [mark("deepseek", KeySource::Environment, "8888"), exported.clone()]);
+    assert_eq!(h.service.byok_key(&provider("deepseek")).unwrap().expose_secret(), "sk-file-8888");
+
+    // A saved key takes its place, and taking that away brings it back.
+    let api_key = secret("sk-saved-1234");
+    h.service.apply(Command::SetByokKey { provider: provider("deepseek"), api_key }).unwrap();
+    assert_eq!(marks(), [mark("deepseek", KeySource::Saved, "1234"), exported]);
+    let (process, manual) = (ProcessEndpointOverrides::default(), EndpointOverridesV1::default());
+    let access = h.service.model_access(h.service.current_epoch(), &process, &manual).unwrap();
+    let given: Vec<&str> = access.provider_keys.iter().map(|(_, key)| key.expose_secret().as_str()).collect();
+    assert_eq!(given, ["sk-saved-1234", "sk-exported-7777"]);
+    h.service.apply(Command::RemoveByokKey { provider: provider("deepseek") }).unwrap();
+    assert_eq!(h.service.byok_key(&provider("deepseek")).unwrap().expose_secret(), "sk-file-8888");
+
+    // One that is no longer than what is told of it is not told.
+    h.service.apply(Command::SetByokKey { provider: provider("own"), api_key: secret("abcd") }).unwrap();
+    assert_eq!(h.service.byok_status().marks[&provider("own")].end, "••");
+}
+
 /// The start reads the stored keys on another thread, so what it read can be older than an edit.
 #[test]
 fn ep06_a_restore_that_comes_after_an_edit_brings_back_no_key_the_edit_or_a_clear_took() {
@@ -981,4 +1029,64 @@ fn a_wallet_session_belongs_to_the_account_that_asked_or_is_dropped() {
     let switching = Website { meanwhile: &switch };
     assert_eq!(h.service.wallet_session(&switching, epoch_a), Err(DomainError::StaleEpoch));
     assert_eq!(h.service.wallet_session(&website, epoch_a), Err(DomainError::StaleEpoch), "nor asked for afterwards");
+}
+
+/// A website that takes the credentials `takes` and no others, and an issuer that answers as `issuer` does.
+struct Particular<'a> {
+    takes: &'a str,
+    issuer: Issuer,
+    shown: std::sync::Mutex<Vec<String>>,
+}
+
+impl crate::AccountGateway for Particular<'_> {
+    fn open_authorize(&self, _: Edition, _: &str, _: &str) -> Result<(), crate::GatewayError> {
+        Err(crate::GatewayError::Unavailable)
+    }
+
+    fn exchange(&self, _: &crate::PkceExchange) -> Result<crate::SignInGrant, crate::GatewayError> {
+        Err(crate::GatewayError::Unavailable)
+    }
+
+    fn refresh(
+        &self,
+        refresh_token: &codepuppy_contracts::primitives::Redacted<String>,
+    ) -> Result<RenewalOutcome, crate::GatewayError> {
+        self.issuer.refresh(refresh_token)
+    }
+
+    fn wallet_session(
+        &self,
+        refresh_token: &codepuppy_contracts::primitives::Redacted<String>,
+    ) -> Result<crate::WalletSession, crate::GatewayError> {
+        self.shown.lock().unwrap().push(refresh_token.expose_secret().clone());
+        if refresh_token.expose_secret() != self.takes {
+            return Err(crate::GatewayError::Refused);
+        }
+        Website { meanwhile: &|| {} }.wallet_session(refresh_token)
+    }
+}
+
+/// The released client exchanges its tokens once when the website refuses them, and asks once more.
+#[test]
+fn a_website_that_refuses_the_credentials_is_asked_once_more_with_renewed_ones() {
+    let invalid = || RenewalOutcome::Failed(MutationFailure::definite(RefreshFailure::InvalidGrant));
+    let refused = DomainError::Gateway(crate::GatewayError::Refused);
+    /// What the website takes, what the issuer answers, what comes of it and what the website was shown.
+    type Case = (&'static str, RenewalOutcome, Result<&'static str, DomainError>, &'static [&'static str]);
+    let cases: [Case; 3] = [
+        ("b-refresh", renewed("b"), Ok("b-refresh-session"), &["a-refresh", "b-refresh"]),
+        ("nobody", renewed("b"), Err(refused), &["a-refresh", "b-refresh"]),
+        ("b-refresh", invalid(), Err(DomainError::ReauthRequired), &["a-refresh"]),
+    ];
+    for (takes, outcome, expected, shown) in cases {
+        let h = harness();
+        let epoch = h.sign_in("a", None);
+        let (issuer, _entered, answer) = issuer();
+        answer.send(Ok(outcome)).unwrap();
+        let website = Particular { takes, issuer, shown: std::sync::Mutex::default() };
+        let session = h.service.wallet_session(&website, epoch);
+        assert_eq!(session.map(|session| session.ticket.expose_secret().clone()), expected.map(str::to_owned));
+        assert_eq!(*website.shown.lock().unwrap(), shown);
+        assert_eq!(website.issuer.asked(), 1);
+    }
 }

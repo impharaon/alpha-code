@@ -4,8 +4,11 @@
 use rune::{Cx, ElementInfo, Env, Runtime};
 
 use super::*;
+use crate::components::{Avatar, Pressable};
+use crate::render::{RenderContext, render_node};
 use crate::theme::ThemeChoice;
 use crate::widgets::action_button;
+use crate::{I18nCatalog, Locale, nodes};
 
 const WINDOW: (f32, f32) = (1280.0, 800.0);
 const MODES: [(&str, &str, IconName); 4] = [
@@ -26,9 +29,7 @@ struct Window {
     sidebar: Option<f32>,
     rail: Option<f32>,
     has_notice: bool,
-    has_dialog: bool,
-    /// The page fills its place and scrolls by itself.
-    fills: bool,
+    room: PageRoom,
     intents: Vec<FrameIntent>,
 }
 
@@ -43,8 +44,7 @@ impl Window {
             sidebar: Some(248.0),
             rail: None,
             has_notice: false,
-            has_dialog: false,
-            fills: false,
+            room: PageRoom::Column,
             intents: Vec::new(),
         }
     }
@@ -56,21 +56,29 @@ fn view(window: &Window, _: &mut Cx<Window>) -> El {
         let row = |row| action_button(&format!("{place}/row-{row}"), "row", true, false, &theme, |_: &mut Window| {});
         col().w_full().children((0..ROWS).map(row).collect::<Vec<_>>())
     };
-    let sidebar = |rows: El| col().key("sidebar/list").w_full().h_full().scroll(ScrollSpec::default()).child(rows);
+    // The sidebar and the rail fill their place and scroll by themselves, under what stays at their top.
+    let filling = |place: &str| {
+        col().key(format!("{place}/list")).w_full().h_full().scroll(ScrollSpec::default()).child(rows(place))
+    };
     let modes = MODES.map(|(key, label, icon)| ModeButton {
         key,
         icon,
         label,
         shortcut: Some(String::from("⌘1")),
-        count: usize::from(key == "nav/automations") * 3,
+        attention: (key == "nav/automations").then(|| (3, String::from("3 failed"))),
         is_selected: key == window.mode,
         is_last: key == "nav/settings",
     });
-    let answer = action_button("dialog/yes", "Yes", true, true, &theme, |_: &mut Window| {});
+    let column =
+        |body, width, label, edge_label| ColumnSlot { body, width, most: 480.0, label, edge_label, focus_return: None };
+    let picture = Avatar::new("account/picture", String::from("U"), String::from("user"));
+    let picture = Pressable::new(ACCOUNT_KEY, String::from("user"), nodes![picture]).corner(8).padding([3; 4]).into();
+    let catalog = I18nCatalog::new(Locale::EnUs);
+    let context = RenderContext { catalog: &catalog, theme: &theme };
     let frame = WindowFrame {
         modes_label: "Modes",
         modes: &modes,
-        account: ("U", "user"),
+        account: Some(render_node(&picture, context, |_: &mut Window, _| {})),
         controls_end: 72.0,
         title_within: window.title.0,
         title: window.title.1,
@@ -79,11 +87,15 @@ fn view(window: &Window, _: &mut Cx<Window>) -> El {
         tools: None,
         rail_toggle: Some(RailToggle { key: "nav/workspace", label: "Rail", is_open: window.rail.is_some() }),
         // A sidebar scrolls by itself, between its head and its foot.
-        sidebar: window.sidebar.map(|width| (sidebar(rows("sidebar")), width)),
-        page: PageSlot { key: window.mode, body: rows("page"), is_subtle: false, fills: window.fills },
-        rail: window.rail.map(|width| (rows("rail"), width)),
-        notice: window.has_notice.then(|| (text("It failed").key("notice/text"), "Close")),
-        dialog: window.has_dialog.then_some(answer),
+        sidebar: window.sidebar.map(|width| column(filling("sidebar"), width, "Left", "Resize left")),
+        page: PageSlot { key: window.mode, body: rows("page"), is_subtle: false, room: window.room },
+        rail: window.rail.map(|width| column(filling("rail"), width, "Right", "Resize right")),
+        notice: window.has_notice.then(|| NoticeSlot {
+            body: text("It failed").key("notice/text"),
+            close_label: "Close",
+            focus_return: None,
+        }),
+        over: Vec::new(),
     };
     window_frame(frame, &theme, |window: &mut Window, intent| {
         if let FrameIntent::Pressed(key) = intent
@@ -139,6 +151,33 @@ fn tab_to(rt: &mut Runtime<Window>, target: &str) {
         type_key(rt, Key::Tab);
     }
     panic!("{target} is not reachable with Tab");
+}
+
+/// What a button of the narrow bar is called stands right of it with its shortcut, as in the released client:
+/// over the first one macOS has the buttons that close, minimise and zoom the window. The picture says nothing.
+#[test]
+fn what_a_button_of_the_narrow_bar_is_called_stands_right_of_it() {
+    let mut rt = runtime(Window::new());
+    for (key, name) in MODES.map(|(key, name, _)| (key, Some(name))).into_iter().chain([(ACCOUNT_KEY, None)]) {
+        rt.pointer_move(900.0, 400.0);
+        settle(&mut rt);
+        let (x, y) = rt.find(key).unwrap();
+        rt.pointer_move(x, y);
+        for _ in 0..90 {
+            rt.frame(1.0 / 60.0);
+        }
+        let said = rt.help_tooltip();
+        let Some(name) = name else {
+            assert!(said.is_none(), "{key}: {said:?}");
+            continue;
+        };
+        let (words, place) = said.unwrap_or_else(|| panic!("{key} is not named"));
+        let failed = if key == "nav/automations" { " · 3 failed" } else { "" };
+        let says = std::iter::once(format!("{name}{failed}")).chain(caps("⌘1"));
+        assert_eq!(words, says.collect::<Vec<_>>().join(" "));
+        let button = rect(&rt, key);
+        assert!(place[0] >= button[0] + button[2], "{key}: {place:?} is not right of {button:?}");
+    }
 }
 
 /// The measures of the released client: the title bar, the narrow bar, the sidebar, the page and the rail.
@@ -238,7 +277,9 @@ fn every_mode_and_the_page_keep_their_room_at_every_font_size() {
         for (key, label, _) in MODES {
             let [x, y, width, height] = rect(&rt, key);
             assert!(x >= 0.0 && y >= 44.0 && x + width <= 48.0 && y + height <= WINDOW.1, "{font_size}: {key}");
-            assert_eq!(shown(&rt, key).unwrap().label.as_deref(), Some(label));
+            let asks_for_something = key == "nav/automations";
+            let name = if asks_for_something { "Automations · 3 failed" } else { label };
+            assert_eq!(shown(&rt, key).unwrap().label.as_deref(), Some(name));
             press(&mut rt, key);
             assert_eq!(rt.state.mode, key, "{font_size}");
         }
@@ -271,7 +312,7 @@ fn the_edges_of_the_columns_are_dragged_and_moved_with_the_arrow_keys() {
 }
 
 #[test]
-fn a_notice_stands_in_the_corner_until_it_is_closed_and_a_dialog_holds_the_window() {
+fn a_notice_stands_in_the_corner_until_it_is_closed() {
     let mut window = Window::new();
     window.has_notice = true;
     let mut rt = runtime(window);
@@ -280,30 +321,28 @@ fn a_notice_stands_in_the_corner_until_it_is_closed_and_a_dialog_holds_the_windo
     assert!(shown(&rt, "notice/text").is_some());
     press(&mut rt, NOTICE_CLOSE_KEY);
     assert_eq!(rt.state.intents, [FrameIntent::NoticeClosed]);
+}
 
-    rt.state.has_dialog = true;
-    rt.invalidate();
-    settle(&mut rt);
-    assert_eq!(shown(&rt, DIALOG_KEY).unwrap().role, "dialog");
-    rt.state.intents.clear();
-    // Nothing behind it takes a press; one there leaves the dialog, as Escape does.
-    press(&mut rt, "nav/settings");
-    assert_eq!((rt.state.mode, &rt.state.intents[..]), ("nav/conversation", &[FrameIntent::DialogLeft][..]));
-    type_key(&mut rt, Key::Escape);
-    assert_eq!(rt.state.intents.len(), 2);
+/// A page stands within the margins of all pages; one that has the whole place begins where that does.
+#[test]
+fn a_page_has_the_margins_of_all_pages_or_its_own() {
+    let first_row = |room| {
+        let rt = runtime(Window { room, ..Window::new() });
+        let ([left, top, ..], [x, y, ..]) = (rect(&rt, BODY_KEY), rect(&rt, "page/row-0"));
+        (x - left, y - top)
+    };
+    assert_eq!([PageRoom::Width, PageRoom::Whole].map(first_row), [(0.0, 0.0); 2]);
+    let (left, top) = first_row(PageRoom::Column);
+    assert!(left >= 40.0 && top == 32.0, "{left} {top}");
 }
 
 #[test]
-fn a_page_that_fills_its_place_has_no_margins_and_is_not_scrolled() {
-    let mut rt = runtime(Window { fills: true, ..Window::new() });
-    let body = rect(&rt, BODY_KEY);
-    let first = rect(&rt, "page/row-0");
-    assert_eq!([first[0], first[1]], [body[0], body[1]], "it begins where its place begins");
-    rt.wheel(first[0] + 200.0, first[1] + 200.0, -300.0);
-    settle(&mut rt);
-    assert_eq!(rect(&rt, "page/row-0"), first);
-    let mut rt = runtime(Window::new());
-    rt.wheel(first[0] + 200.0, first[1] + 200.0, -300.0);
-    settle(&mut rt);
-    assert!(rect(&rt, "page/row-0")[1] < 0.0, "any other scrolls under its margins");
+fn a_page_that_has_the_whole_place_is_not_scrolled() {
+    for (room, is_scrolled) in [(PageRoom::Whole, false), (PageRoom::Width, true), (PageRoom::Column, true)] {
+        let mut rt = runtime(Window { room, ..Window::new() });
+        let first = rect(&rt, "page/row-0");
+        rt.wheel(first[0] + 200.0, first[1] + 200.0, -300.0);
+        settle(&mut rt);
+        assert_eq!(rect(&rt, "page/row-0")[1] < 0.0, is_scrolled, "{room:?}");
+    }
 }

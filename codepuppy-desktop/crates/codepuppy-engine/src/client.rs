@@ -121,7 +121,8 @@ pub struct ClientTimeouts {
     pub connect: Duration,
     /// Until the whole request is written.
     pub write: Duration,
-    /// From the written request until the whole answer is read.
+    /// From the written request until the whole answer is read. One that [lasts](EngineRequest::lasting) is waited
+    /// for without a limit.
     pub answer: Duration,
     /// How long the event stream may stay silent. The engine sends a heartbeat every 15 seconds.
     pub stream_idle: Duration,
@@ -151,6 +152,8 @@ pub enum NotSentReason {
     Unencodable,
     #[error("the connection is closed or closing")]
     Closed,
+    #[error("the request was ended before it was written")]
+    Ended,
 }
 
 /// Why an exchange has no answer.
@@ -181,6 +184,8 @@ pub(crate) struct EngineRequest {
     target: String,
     body: Option<Vec<u8>>,
     last_event_id: Option<EventCursor>,
+    /// What [`EngineHttpClient::end`] ends it by, when nobody knows how long its answer takes.
+    lasting: Option<String>,
 }
 
 impl fmt::Debug for EngineRequest {
@@ -193,7 +198,7 @@ impl fmt::Debug for EngineRequest {
 impl EngineRequest {
     fn new(method: &'static str, segments: &[&str]) -> Self {
         let target = segments.iter().map(|segment| format!("/{}", percent_encode(segment))).collect();
-        Self { method, target, body: None, last_event_id: None }
+        Self { method, target, body: None, last_event_id: None, lasting: None }
     }
 
     pub fn get(segments: &[&str]) -> Self {
@@ -214,6 +219,12 @@ impl EngineRequest {
 
     pub fn patch(segments: &[&str], body: &serde_json::Value) -> Self {
         Self { body: Some(body.to_string().into_bytes()), ..Self::new("PATCH", segments) }
+    }
+
+    /// The engine answers it once everything it asks for is done, and may wait for the user in it. The answer is
+    /// waited for until it comes, the connection ends or somebody ends the request by `name`.
+    pub fn lasting(self, name: &str) -> Self {
+        Self { lasting: Some(name.to_owned()), ..self }
     }
 
     pub fn query(mut self, name: &str, value: &str) -> Self {
@@ -395,9 +406,13 @@ impl EngineHttpClient {
 
     /// Sends `request` once and reads its answer. Never repeated, whatever happens.
     pub(crate) fn send(&self, request: &EngineRequest) -> Result<EngineResponse, ExchangeFailure> {
-        let ticket = self.inner.exchanges.begin().ok_or(ExchangeFailure::NotSent(NotSentReason::Closed))?;
+        let lasting = request.lasting.as_deref();
+        let ticket = self.inner.exchanges.begin_named(lasting).map_err(ExchangeFailure::NotSent)?;
         if let Some(curl) = &self.inner.curl {
-            let limit = RunLimit::Total(self.inner.timeouts.write + self.inner.timeouts.answer);
+            let limit = match lasting {
+                Some(_) => RunLimit::Unlimited,
+                None => RunLimit::Total(self.inner.timeouts.write + self.inner.timeouts.answer),
+            };
             let exchange: CurlExchange = curl::open(self, curl, request, limit, &ticket)?;
             let status = exchange.reader.status;
             return exchange.read_body(MAX_BODY_BYTES).map(|body| EngineResponse { status, body });
@@ -435,7 +450,8 @@ impl EngineHttpClient {
         bytes.extend_from_slice(body.unwrap_or_default());
 
         let limit = match write_by(&socket, &bytes, Instant::now() + self.inner.timeouts.write) {
-            Ok(()) => self.inner.timeouts.answer,
+            Ok(()) if request.lasting.is_some() => ReadLimit::Unlimited,
+            Ok(()) => ReadLimit::Until(Instant::now() + self.inner.timeouts.answer),
             Err((false, _)) => return Err(unreachable),
             // A server may answer and close before it read everything, as for a body it refuses.
             Err((true, error)) => {
@@ -443,7 +459,6 @@ impl EngineHttpClient {
                 return ResponseReader::open(Source::Socket { socket, limit }).map_err(|_| failure_after_send(&error));
             }
         };
-        let limit = ReadLimit::Until(Instant::now() + limit);
         ResponseReader::open(Source::Socket { socket, limit }).map_err(|error| failure_after_send(&error))
     }
 
@@ -505,6 +520,12 @@ impl EngineHttpClient {
     /// How many requests were sent so far, answered or not. Each has a socket of its own.
     pub(crate) fn requests_begun(&self) -> u64 {
         self.inner.exchanges.begun()
+    }
+
+    /// Ends the request that [lasts](EngineRequest::lasting) as `name`: its caller sees it as unconfirmed, and one
+    /// that was not sent yet is not sent.
+    pub(crate) fn end(&self, name: &str) {
+        self.inner.exchanges.end(name);
     }
 
     /// Refuses new requests from now on.

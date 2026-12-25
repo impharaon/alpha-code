@@ -1,25 +1,38 @@
-//! Account binding: projects the account domain's snapshot into the account page and the models
-//! domain's facts, and carries the browser sign-in through its network seam. It decides nothing:
-//! the epoch fence, the PKCE checks and the renewal coalescing belong to the account domain, which
-//! also owns the sign-in network need ([`AccountGateway`]) re-exported here for its callers.
+//! Account binding: projects the account domain's snapshot and what the account service said into the account
+//! page, the menu of its picture and the models domain's facts, and carries the browser sign-in through its
+//! network seam. It decides nothing: the epoch fence, the PKCE checks and the renewal coalescing belong to
+//! the account domain, which also owns the sign-in network need ([`AccountGateway`]) re-exported here for its
+//! callers. Every word with a number in it is made here.
 
 pub use codepuppy_account::{
     AccountGateway, GatewayError, NONCE_BYTES, UnavailableAccountGateway, VERIFIER_BYTES, base64url, code_challenge,
 };
 use codepuppy_account::{
-    AuthState, Edition, EndpointKey, MembershipState, ProcessEndpointOverrides, RouteMode, Snapshot as AccountSnapshot,
+    AccountOverview, ActivePlan, AuthState, Edition, EndpointKey, EnvSecretName, EnvironmentKey, MembershipState,
+    ProcessEndpointOverrides, Snapshot as AccountSnapshot,
 };
-use codepuppy_cloud::{JobPhase, RunActivity, RunPhase};
-use codepuppy_contracts::settings::EndpointOverridesV1;
-use codepuppy_models::AccountFacts;
-use codepuppy_ui::{I18nCatalog, Message};
+use codepuppy_cloud::{LedgerAmount, LedgerKind, LedgerTransaction, SpendSource, daily_spend, spend_sources};
+use codepuppy_contracts::models::ProviderId;
+use codepuppy_contracts::primitives::{Redacted, UtcTimestamp};
+use codepuppy_models::{AccountFacts, BYOK_ADAPTERS, ByokAdapter};
+use codepuppy_ui::{ChoiceLabel, Locale, Message, format_change, format_money, grouped, yuan};
+use feature_account::menu::{MenuSummary, TrendView};
 use feature_account::{
-    AccountEditionChoice, AccountMembershipBadge, AccountRouteChoice, AccountViewState, CloudRunBadge, CloudRunSummary,
-    ViewProps as AccountProps,
+    AccountEditionChoice, AccountViewState, AmountView, BillView, Loaded, OverviewView, PlanView, QuotaView,
+    SignedInView, SpendView, WebPage,
 };
+
+use super::wall_time::WallTime;
+use crate::application::account::overview::{AccountReads, ReadFailure, Reading, Said};
 
 /// Characters of the nonce the account page shows so the user recognises their sign-in.
 const STATE_HINT_CHARS: usize = 6;
+/// How many days the chart of the costs has.
+const SPEND_DAYS: u16 = 7;
+/// How many lines of the ledger the bills are.
+const BILL_LINES: usize = 50;
+/// How many days the line of the tokens in the menu has at most.
+const TREND_DAYS: usize = 14;
 
 pub const fn edition_of(choice: AccountEditionChoice) -> Edition {
     match choice {
@@ -35,90 +48,213 @@ pub const fn choice_of(edition: Edition) -> AccountEditionChoice {
     }
 }
 
-const fn route_choice(mode: RouteMode) -> AccountRouteChoice {
-    match mode {
-        RouteMode::Relay => AccountRouteChoice::PlatformRelay,
-        RouteMode::Direct => AccountRouteChoice::Direct,
+/// Where `page` is below the website.
+pub const fn web_path(page: WebPage) -> &'static str {
+    match page {
+        WebPage::Account => "/account",
+        WebPage::Plans => "/wallet?tab=subscription",
+        WebPage::TopUp => "/wallet?tab=recharge",
     }
 }
 
-const fn badge(status: MembershipState) -> AccountMembershipBadge {
-    match status {
-        MembershipState::Active => AccountMembershipBadge::Active,
-        MembershipState::Suspended => AccountMembershipBadge::Suspended,
-        MembershipState::NoPlan | MembershipState::Unverified | MembershipState::SignedOut => {
-            AccountMembershipBadge::None
-        }
-    }
+/// The mail address or the masked phone number of the account; one may have neither.
+pub fn account_name(snapshot: &AccountSnapshot) -> Option<String> {
+    let contact = snapshot.summary.as_ref().map(|summary| summary.masked_phone_or_email.trim());
+    contact.filter(|contact| !contact.is_empty()).map(str::to_owned)
 }
 
-/// Whether any endpoint is pinned by hand in the settings document.
-pub fn manual_endpoints(overrides: Option<&EndpointOverridesV1>) -> bool {
-    overrides.is_some_and(|overrides| {
-        [&overrides.web, &overrides.platform, &overrides.account, &overrides.cloud, &overrides.mcp]
-            .into_iter()
-            .any(Option::is_some)
-    })
-}
-
-/// The account's cloud runs as the page lists them. A run the cloud has no job for is named by the
-/// request it was sent as.
-pub fn cloud_runs(activity: &[RunActivity]) -> Vec<CloudRunSummary> {
-    let badge = |phase| match phase {
-        RunPhase::Unconfirmed | RunPhase::Accepted | RunPhase::Job(JobPhase::Queued | JobPhase::Blocked) => {
-            CloudRunBadge::Pending
-        }
-        RunPhase::Job(JobPhase::Running | JobPhase::Cancelling) => CloudRunBadge::Running,
-        RunPhase::Job(JobPhase::Completed) => CloudRunBadge::Succeeded,
-        RunPhase::Job(JobPhase::Failed) | RunPhase::NotReceived => CloudRunBadge::Failed,
-        RunPhase::Job(JobPhase::Cancelled) => CloudRunBadge::Cancelled,
-    };
-    let reference = |run: &RunActivity| match &run.job {
-        Some(job) => job.as_str().to_owned(),
-        None => run.request_id.as_str().to_owned(),
-    };
-    activity.iter().map(|run| CloudRunSummary { reference: reference(run), badge: badge(run.phase) }).collect()
-}
-
-/// Account page props from the published snapshot, the region the next sign-in uses, the route
-/// the resolver selected and the short code of a pending sign-in. The caller adds the cloud runs and
-/// the open wallet.
-pub fn props(
-    snapshot: &AccountSnapshot,
-    edition: AccountEditionChoice,
-    route: Option<RouteMode>,
+/// What the account page shows of the published snapshot, the short code of a pending sign-in and what the
+/// account service said. Without a snapshot nobody is signed in.
+pub(crate) fn state(
+    snapshot: Option<&AccountSnapshot>,
     state_hint: Option<&str>,
-    manual: bool,
-) -> AccountProps {
-    let state = match (&snapshot.summary, snapshot.sign_in_pending) {
-        (Some(summary), _) => AccountViewState::SignedIn {
-            account_id: summary.account_id.clone(),
+    reads: &AccountReads,
+    locale: Locale,
+) -> AccountViewState {
+    match snapshot {
+        Some(snapshot) if snapshot.summary.is_some() => AccountViewState::SignedIn(Box::new(SignedInView {
             epoch: snapshot.epoch,
-            display_name: summary.display_name.clone(),
-            masked_contact: summary.masked_phone_or_email.clone(),
-            edition_label: choice_of(summary.edition),
-            route_mode: route_choice(route.unwrap_or(RouteMode::Direct)),
-            membership: badge(summary.status),
-            balance: summary.credit_balance,
+            name: account_name(snapshot),
             reauth_required: snapshot.auth_state == AuthState::ReauthRequired,
-        },
-        (None, true) => AccountViewState::SigningInPkce {
+            overview: loaded(&reads.overview, locale, |said| overview(said, locale)),
+            spend: loaded(&reads.ledger, locale, spend),
+            bills: loaded(&reads.ledger, locale, |said| bills(said, locale)),
+        })),
+        Some(snapshot) if snapshot.sign_in_pending => AccountViewState::SigningInPkce {
             state_hint: state_hint.map(|nonce| nonce.chars().take(STATE_HINT_CHARS).collect()).unwrap_or_default(),
         },
-        (None, false) => AccountViewState::SignedOut,
-    };
-    AccountProps { state, cloud_runs: Vec::new(), wallet: None, edition, manual_endpoints: manual }
+        _ => AccountViewState::SignedOut,
+    }
 }
 
-/// What the avatar of the frame shows and is read as: the first letter of the account and its name.
-pub fn avatar(snapshot: Option<&AccountSnapshot>, catalog: &I18nCatalog) -> (String, String) {
-    let summary = snapshot.and_then(|snapshot| snapshot.summary.as_ref());
-    let name = summary.map(|summary| [&summary.display_name, &summary.masked_phone_or_email]);
-    match name.and_then(|names| names.into_iter().find(|name| !name.trim().is_empty())) {
-        Some(name) => (name.trim().chars().take(1).flat_map(char::to_uppercase).collect(), name.clone()),
-        None => {
-            (catalog.text(Message::FrameAvatarSignedOut).to_owned(), catalog.text(Message::AccountSignedOut).to_owned())
+fn loaded<T, V>(reading: &Reading<T>, locale: Locale, view: impl FnOnce(&Said<T>) -> V) -> Loaded<V> {
+    match (&reading.said, &reading.failed) {
+        (Some(said), _) => Loaded::Ready(view(said)),
+        (None, None) => Loaded::Loading,
+        (None, Some(ReadFailure::SignInOver)) => Loaded::Failed(Message::AccountReauthRequired.into()),
+        (None, Some(ReadFailure::NoAnswer)) => Loaded::Failed(Message::AccountServiceUnreachable.into()),
+        (None, Some(ReadFailure::Refused(name))) => Loaded::Failed(ChoiceLabel::Text(match locale {
+            Locale::ZhCn => format!("账户服务返回了错误({name})"),
+            Locale::EnUs => format!("The account service answered with an error ({name})"),
+        })),
+    }
+}
+
+fn overview(said: &Said<AccountOverview>, locale: Locale) -> OverviewView {
+    let plan = said.what.plan.as_ref();
+    OverviewView { balance: format_money(&said.what.balance), plan: plan.map(|plan| plan_view(plan, said, locale)) }
+}
+
+fn plan_view(plan: &ActivePlan, said: &Said<AccountOverview>, locale: Locale) -> PlanView {
+    let week = &plan.week;
+    let left = grouped(week.left());
+    let resets_at = said.at.epoch_millis().saturating_add_unsigned(week.resets_in_min.saturating_mul(60_000));
+    let WallTime { month, day, hour, minute, .. } =
+        WallTime::at(UtcTimestamp::from_epoch_millis(resets_at), said.offset);
+    let is_within_a_day = week.resets_in_min < 24 * 60;
+    let (left, reset) = match locale {
+        Locale::ZhCn if is_within_a_day => (format!("剩余 {left} 额度"), format!("{hour:02}:{minute:02} 重置")),
+        Locale::ZhCn => (format!("剩余 {left} 额度"), format!("{month} 月 {day} 日重置")),
+        Locale::EnUs if is_within_a_day => (format!("{left} left"), format!("resets at {hour:02}:{minute:02}")),
+        Locale::EnUs => (format!("{left} left"), format!("resets on {month:02}-{day:02}")),
+    };
+    PlanView { name: plan.name.clone(), week: QuotaView { used: week.used, limit: week.limit, left, reset } }
+}
+
+const fn source_name(source: SpendSource) -> Message {
+    match source {
+        SpendSource::Chat => Message::AccountSpendChat,
+        SpendSource::Web => Message::AccountSpendWeb,
+        SpendSource::Vision => Message::AccountSpendVision,
+        SpendSource::Generate => Message::AccountSpendGenerate,
+        SpendSource::Decide => Message::AccountSpendDecide,
+        SpendSource::Other => Message::AccountSpendOther,
+    }
+}
+
+/// What the last days cost. The platform counts in days of UTC.
+fn spend(said: &Said<Vec<LedgerTransaction>>) -> SpendView {
+    let days = daily_spend(&said.what, SPEND_DAYS, said.at);
+    let sources: std::collections::BTreeSet<SpendSource> =
+        days.iter().flat_map(|day| day.by_source.keys().copied()).collect();
+    let of = |source| days.iter().map(|day| day.by_source.get(&source).copied().unwrap_or_default()).collect();
+    let name = |(at, day): (usize, &codepuppy_cloud::DaySpend)| {
+        if at + 1 == days.len() {
+            return Message::AccountToday.into();
         }
+        let WallTime { month, day, .. } = WallTime::at(day.day, 0);
+        ChoiceLabel::Text(format!("{month:02}-{day:02}"))
+    };
+    SpendView {
+        days: days.iter().enumerate().map(name).collect(),
+        sources: sources.into_iter().map(|source| (source_name(source), of(source))).collect(),
+    }
+}
+
+const fn kind_name(kind: LedgerKind) -> Message {
+    match kind {
+        LedgerKind::PaymentCredited => Message::LedgerPayment,
+        LedgerKind::BonusCredited => Message::LedgerBonus,
+        LedgerKind::SubscriptionActivated => Message::LedgerSubscription,
+        LedgerKind::ReservationCreated => Message::LedgerHeld,
+        LedgerKind::ReservationSettled => Message::LedgerSettled,
+        LedgerKind::ReservationExpired => Message::LedgerReleased,
+        LedgerKind::UsageSettled => Message::LedgerUsage,
+        LedgerKind::AllowanceConsumed => Message::LedgerAllowanceUsed,
+        LedgerKind::AllowanceWindowRolled => Message::LedgerAllowanceReset,
+        LedgerKind::AllowanceExpired => Message::LedgerAllowanceExpired,
+        LedgerKind::DebtIncurred => Message::LedgerDebt,
+        LedgerKind::RefundApplied => Message::LedgerRefund,
+        LedgerKind::Correction => Message::LedgerCorrection,
+        LedgerKind::Other => Message::AccountSpendOther,
+    }
+}
+
+fn bills(said: &Said<Vec<LedgerTransaction>>, locale: Locale) -> Vec<BillView> {
+    let lines = said.what.iter().zip(spend_sources(&said.what)).take(BILL_LINES);
+    let bill = |(entry, source): (&LedgerTransaction, Option<SpendSource>)| {
+        let WallTime { year, month, day, hour, minute, second } = WallTime::at(entry.created_at, said.offset);
+        let kind = kind_name(entry.kind);
+        BillView {
+            at: entry.created_at.epoch_millis(),
+            time: format!("{month:02}-{day:02} {hour:02}:{minute:02}"),
+            full_time: format!("{year}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}"),
+            content: source.map_or(kind, source_name),
+            kind: source.map(|_| kind),
+            amount: amount(entry, locale),
+        }
+    };
+    lines.map(bill).collect()
+}
+
+/// Money and allowance are two units; what is only held moves neither.
+fn amount(entry: &LedgerTransaction, locale: Locale) -> AmountView {
+    let is_held = entry.kind == LedgerKind::ReservationCreated;
+    let (shown, hundredths, moved) = match entry.amount {
+        LedgerAmount::Wallet(money) => {
+            let shown = if is_held { yuan(money.amount_minor.unsigned_abs()) } else { format_change(&money) };
+            (shown, money.amount_minor, money.amount_minor)
+        }
+        LedgerAmount::Allowance(points) => {
+            let sign = match points {
+                _ if is_held => "",
+                1.. => "+",
+                0 => "",
+                _ => "−",
+            };
+            let points_shown = grouped(points.unsigned_abs());
+            let shown = match locale {
+                Locale::ZhCn => format!("{sign}{points_shown} 额度"),
+                Locale::EnUs => format!("{sign}{points_shown} allowance"),
+            };
+            (shown, points.saturating_mul(100), points)
+        }
+    };
+    AmountView { shown, hundredths, is_gain: !is_held && moved > 0 }
+}
+
+/// What the menu of the picture shows of what the account service said last.
+pub(crate) fn menu_summary(said: &Said<AccountOverview>, locale: Locale) -> MenuSummary {
+    let days = &said.what.daily_tokens;
+    let tokens = days.get(days.len().saturating_sub(TREND_DAYS)..).unwrap_or_default().to_vec();
+    // One day alone is no trend.
+    let trend = (tokens.len() > 1).then(|| {
+        let each = tokens.iter().map(|day| compact(*day, locale)).collect::<Vec<_>>();
+        let (label, read) = match locale {
+            Locale::ZhCn => (format!("近 {} 天", tokens.len()), each.join("、")),
+            Locale::EnUs => (format!("Last {} days", tokens.len()), each.join(", ")),
+        };
+        let read = match locale {
+            Locale::ZhCn => format!("{label}用量:{read}"),
+            Locale::EnUs => format!("Tokens, {}: {read}", label.to_lowercase()),
+        };
+        TrendView { label, read, tokens }
+    });
+    MenuSummary { overview: overview(said, locale), today: compact(said.what.today_tokens, locale), trend }
+}
+
+/// A number of tokens in as many letters as it needs to be told apart.
+fn compact(tokens: u64, locale: Locale) -> String {
+    let units: [(u64, &str); 2] = match locale {
+        Locale::ZhCn => [(100_000_000, " 亿"), (10_000, " 万")],
+        Locale::EnUs => [(1_000_000, "M"), (1_000, "K")],
+    };
+    match units.into_iter().find(|(unit, _)| tokens >= *unit) {
+        // To one decimal, the half of it up.
+        Some((unit, name)) => {
+            let tenths = (tokens.saturating_mul(10).saturating_add(unit / 2)) / unit;
+            format!("{}.{}{name}", tenths / 10, tenths % 10)
+        }
+        None => grouped(tokens),
+    }
+}
+
+/// The version of this build, as the menu says it.
+pub fn version_label(locale: Locale) -> String {
+    let version = env!("CARGO_PKG_VERSION");
+    match locale {
+        Locale::ZhCn => format!("版本 {version}"),
+        Locale::EnUs => format!("Version {version}"),
     }
 }
 
@@ -147,6 +283,15 @@ pub fn process_endpoints(read: impl Fn(&str) -> Option<String>) -> ProcessEndpoi
         cloud: pin(EndpointKey::Cloud),
         mcp: pin(EndpointKey::Mcp),
     }
+}
+
+/// The names the keys of the built-in providers have in the environment, with what `read` finds under them.
+pub fn environment_keys(read: impl Fn(&str) -> Option<String>) -> Vec<EnvironmentKey> {
+    let named = |adapter: &ByokAdapter| {
+        let (provider, name) = (ProviderId::new(adapter.id).ok()?, EnvSecretName::parse(adapter.key_env).ok()?);
+        Some(EnvironmentKey { provider, name, exported: read(adapter.key_env).map(Redacted::new) })
+    };
+    BYOK_ADAPTERS.iter().filter_map(named).collect()
 }
 
 #[cfg(test)]

@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use codepuppy_contracts::entities::CanonicalDirectory;
 use serde::{Deserialize, Serialize};
 
-/// The sidebar as the user left it.
+/// The sidebar and the size of the windows as the user left them.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct SidebarLayoutV1 {
@@ -20,17 +20,38 @@ pub struct SidebarLayoutV1 {
     /// In points; `None` until the user drags its edge.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub width: Option<u16>,
+    /// How large every window is drawn, in percent; `None` is as it was made.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub zoom: Option<u16>,
 }
+
+/// One step of the size everything is drawn in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ZoomStep {
+    Reset,
+    In,
+    Out,
+}
+
+const FULL_SIZE: u16 = 100;
+const ZOOM_STEP: u16 = 20;
+/// The least and the most of it, in percent.
+const ZOOM_BOUNDS: (u16, u16) = (20, 1000);
 
 /// One change of it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LayoutChange {
-    FoldProject { folder: CanonicalDirectory, is_folded: bool },
+    FoldProject {
+        folder: CanonicalDirectory,
+        is_folded: bool,
+    },
     ArchiveProject(CanonicalDirectory),
     RestoreProject(CanonicalDirectory),
     RestoreEveryProject,
     CloseSidebar(bool),
     ResizeSidebar(u16),
+    /// In percent.
+    Zoom(u16),
 }
 
 impl SidebarLayoutV1 {
@@ -58,6 +79,24 @@ impl SidebarLayoutV1 {
             LayoutChange::RestoreEveryProject => self.archived_projects.clear(),
             LayoutChange::CloseSidebar(is_closed) => self.is_closed = is_closed,
             LayoutChange::ResizeSidebar(width) => self.width = Some(width),
+            LayoutChange::Zoom(percent) => self.zoom = (percent != FULL_SIZE).then_some(percent),
+        }
+    }
+
+    /// How large every window is drawn, in percent.
+    pub fn zoom_percent(&self) -> u16 {
+        let (least, most) = ZOOM_BOUNDS;
+        self.zoom.unwrap_or(FULL_SIZE).clamp(least, most)
+    }
+
+    /// How large it is after `step`, in percent.
+    pub fn zoomed(&self, step: ZoomStep) -> u16 {
+        let (least, most) = ZOOM_BOUNDS;
+        let now = self.zoom_percent();
+        match step {
+            ZoomStep::Reset => FULL_SIZE,
+            ZoomStep::In => (now + ZOOM_STEP).min(most),
+            ZoomStep::Out => now.saturating_sub(ZOOM_STEP).max(least),
         }
     }
 }
@@ -91,5 +130,26 @@ mod tests {
         layout.change(LayoutChange::RestoreEveryProject);
         layout.change(LayoutChange::FoldProject { folder: folder("/work/a"), is_folded: false });
         assert_eq!((layout.archived_projects.len(), layout.folded_projects.len()), (0, 0));
+    }
+
+    #[test]
+    fn the_size_goes_in_steps_between_its_bounds_and_is_kept() {
+        let mut layout = SidebarLayoutV1::default();
+        let mut go = |step| {
+            layout.change(LayoutChange::Zoom(layout.zoomed(step)));
+            layout.zoom_percent()
+        };
+        assert_eq!([ZoomStep::In, ZoomStep::In, ZoomStep::Out].map(&mut go), [120, 140, 120]);
+        assert_eq!((0..60).map(|_| go(ZoomStep::In)).max(), Some(1000));
+        assert_eq!((0..60).map(|_| go(ZoomStep::Out)).min(), Some(20));
+        assert_eq!(go(ZoomStep::In), 40);
+        let stored = serde_json::to_string(&layout).unwrap();
+        assert_eq!(stored, r#"{"isClosed":false,"zoom":40}"#);
+        assert_eq!(serde_json::from_str::<SidebarLayoutV1>(&stored).unwrap(), layout);
+        layout.change(LayoutChange::Zoom(layout.zoomed(ZoomStep::Reset)));
+        assert_eq!(layout, SidebarLayoutV1::default());
+        // A number nobody could have chosen is the nearest one.
+        layout.zoom = Some(5);
+        assert_eq!(layout.zoom_percent(), 20);
     }
 }

@@ -2,7 +2,7 @@
 //! and the files again for every search. What is listed, and what a pick does, `codepuppy_session::composer`
 //! decides.
 
-use codepuppy_session::composer::{Asked, FolderOffers, MentioningChat, Offer, OfferGroup, Picked, Then};
+use codepuppy_session::composer::{Asked, FolderOffers, MentioningChat, Offer, OfferGroup, Then};
 use codepuppy_session::composer::{ENGINE_AGENT, PLAN_AGENT};
 use codepuppy_session::composer::{commands_for, mentions_for, pick};
 use codepuppy_ui::I18nCatalog;
@@ -19,6 +19,15 @@ pub(super) struct ComposerList {
     /// The folder that was asked what it has since the list opened.
     asked_in: Option<CanonicalDirectory>,
     files: FileSearch,
+}
+
+impl ComposerList {
+    /// Where the keys were and at which text it was closed in `left`, unless it was closed at one since.
+    pub(super) fn take_back(&mut self, left: Self) {
+        if self.closed_at.is_none() {
+            (self.closed_at, self.marked) = (left.closed_at, left.marked);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -50,7 +59,7 @@ impl OpenOffers {
 
 impl HostCore {
     /// The folder of the chat in `window`.
-    fn chat_folder(&self, window: WindowId) -> Option<&CanonicalDirectory> {
+    pub(in crate::application) fn chat_folder(&self, window: WindowId) -> Option<&CanonicalDirectory> {
         self.windows.get(&window)?.chat.as_ref().map(|chat| &chat.directory)
     }
 
@@ -240,9 +249,11 @@ impl DesktopHost {
             let folder = core.chat_folder(window).cloned().ok_or(HostError::NoWorkspace)?;
             let address = |path: &str| conversation_binding::address_in(&folder, path);
             let Some(picked) = pick(core.message_written(&key), offer, address) else { return Ok(()) };
-            let Picked { then, .. } = &picked;
-            let then = then.clone();
+            let then = picked.then.clone();
             core.conversation.session.apply(codepuppy_session::Command::PickOffer { key, picked })?;
+            if let Offer::File { path } = offer {
+                core.look_at_named_file(window, Path::new(folder.as_str()).join(path));
+            }
             core.composer_typed(window);
             core.windows.redraw(window);
             then

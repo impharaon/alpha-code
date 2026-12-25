@@ -5,6 +5,8 @@
 //!
 //! Typing goes on at the end of the text, so what is asked for is always the last word of it.
 
+use std::collections::BTreeSet;
+
 use codepuppy_contracts::session::PromptPartSnapshotV1;
 
 /// Files listed for one search.
@@ -444,6 +446,17 @@ pub struct SlashCall<'a> {
     pub kind: CallKind,
     pub name: &'a str,
     pub said: &'a str,
+}
+
+/// A command that goes to its chat. The engine takes no id for one and says nothing of the message it makes, so
+/// what one did is seen by what its chat has now and did not have before it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SentCommand {
+    pub name: String,
+    /// The messages its chat had, those that waited included, by their ids.
+    pub messages: BTreeSet<String>,
+    /// The chats that worked for its chat, by theirs.
+    pub helpers: BTreeSet<String>,
 }
 
 /// What `text` would call and what it says to it, when its folder has something of that name.

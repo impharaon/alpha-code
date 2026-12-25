@@ -1,4 +1,8 @@
 //! What a window says of a press, or of the work it queued, that failed.
+//!
+//! Every kind is named: one that is new has no sentence until somebody gives it the one that is true for it.
+//! "Try again" is for what is over with the next press, and says nothing to anybody else.
+#![deny(clippy::wildcard_enum_match_arm)]
 
 use codepuppy_account::{CredentialError, DomainError as AccountError, GatewayError};
 use codepuppy_automation::DomainError as AutomationDomainError;
@@ -17,10 +21,14 @@ use codepuppy_models::custom_providers::CustomProviderError;
 use codepuppy_permissions::DomainError as PermissionsError;
 use codepuppy_permissions::egress_cua::ComputerUseError;
 use codepuppy_preview::{DomainError as PreviewError, PreviewReadError};
+use codepuppy_session::FileRefusal;
+use codepuppy_settings::CapabilityEditError;
 use codepuppy_storage::packages_db::PackagesDbError;
 use codepuppy_storage::{AppStateWriteError, CustomProvidersDocumentError};
-use codepuppy_ui::{Message, Node};
-use codepuppy_workspace::{ClearAbortReason, ClearError, DeepLinkError};
+use codepuppy_ui::components::{InlineNotice, Toast, ToastLook, Toasts};
+use codepuppy_ui::theme::Tone;
+use codepuppy_ui::{I18nCatalog, Message, Node};
+use codepuppy_workspace::{ClearAbortReason, ClearError, DeepLinkError, MemoryError};
 
 use crate::application::HostError;
 use crate::application::approval_desk::ApprovalError;
@@ -33,23 +41,47 @@ use crate::runtime::TaskSubmitError;
 pub const WINDOW_ERROR_KEY: &str = "app/window-error";
 
 /// What a window says of `failure`.
-pub fn view(failure: &HostError) -> Node {
-    Node::Alert { key: WINDOW_ERROR_KEY, message: window_error(failure).key() }
+pub fn view(failure: &HostError, catalog: &I18nCatalog) -> Node {
+    let message = window_error(failure);
+    if let HostError::FileRefused(file) = failure {
+        return InlineNotice::new(WINDOW_ERROR_KEY, Tone::Danger, catalog.filled(message, &file.name)).into();
+    }
+    Node::Alert { key: WINDOW_ERROR_KEY, message: message.key() }
 }
 
+/// Why a file does not go along with a message, in words around its name.
+const fn file_refused(why: FileRefusal) -> Message {
+    match why {
+        FileRefusal::Gone => Message::ConversationFileGone,
+        FileRefusal::NoPermission => Message::ConversationFileNoPermission,
+        FileRefusal::TooLarge => Message::ConversationFileTooLarge,
+        FileRefusal::Credentials => Message::ConversationFileCredentials,
+        FileRefusal::Unusable => Message::ConversationAttachmentUnusable,
+        FileRefusal::Unread => Message::ConversationFileUnread,
+    }
+}
+
+/// Key of what a window says of something that went well.
+pub const TOAST_KEY: &str = "app/toast";
+
 /// What a window says of something that went well and shows nowhere else.
-// LOOK: `Toast`, which leaves by itself.
-pub fn done(message: Message) -> Node {
-    Node::Notice { key: "app/window-notice", message: message.key() }
+pub fn done(message: Message) -> Toast {
+    Toast::new(TOAST_KEY, ToastLook::Success, message)
+}
+
+/// [`done`] in the corner of the window.
+pub fn toasts(message: Message) -> Node {
+    Toasts::new("app/toasts", vec![done(message)]).into()
 }
 
 /// Why a window's press failed, in words that name what to do next. Failures the user gets out of in the
 /// same way share theirs.
-fn window_error(error: &HostError) -> Message {
+pub(crate) fn window_error(error: &HostError) -> Message {
     use codepuppy_session::{ControlFailure, DomainError as SessionError};
     use codepuppy_settings::DomainError as SettingsError;
     match error {
         HostError::OperationRefused(message) => *message,
+        HostError::FileRefused(file) => file_refused(file.why),
         HostError::Control(ControlFailure::EngineOffline) | HostError::Automation(AutomationError::EngineOffline) => {
             Message::ConversationEngineOffline
         }
@@ -77,15 +109,19 @@ fn window_error(error: &HostError) -> Message {
         HostError::Models(error) => models_error(error),
         HostError::Settings(SettingsError::Write(code)) => Message::settings_error(*code),
         HostError::Settings(SettingsError::DocumentCorrupt) => Message::SettingsErrorNeedsRepair,
+        HostError::Settings(SettingsError::Unread(failure)) => read_error(*failure),
+        HostError::Settings(SettingsError::Unwritten(failure)) => write_error(failure),
+        HostError::Capability(error) => capability_error(error),
         HostError::NoWorkspace => Message::WorkspaceChoose,
         HostError::Workspace(error) => workspace::error_message(error),
         HostError::NoChatSession => Message::ConversationNoChat,
         HostError::PromptRefused(error) => Message::send_rejected(*error),
         HostError::MemoryUnavailable => Message::SettingsMemoryUnavailable,
+        HostError::Memory(error) => memory_error(error),
         HostError::Preview(error) => preview_error(error),
         HostError::Account(error) => account_error(error),
         HostError::Gateway(error) => gateway_error(*error),
-        HostError::AccountUnavailable => Message::AccountUnreachable,
+        HostError::AccountUnavailable | HostError::CloudNotConnected => Message::AppServiceMissing,
         HostError::Cloud(error) => cloud_error(error),
         HostError::CloudOffline => Message::CloudUnreachable,
         HostError::Automation(AutomationError::LedgerUnreadable(_)) => Message::AppRecordUnreadable,
@@ -98,13 +134,46 @@ fn window_error(error: &HostError) -> Message {
             | SessionError::UnknownSession
             | SessionError::StaleSnapshot
             | SessionError::Dock(_),
-        ) => Message::AppItemChanged,
-        HostError::Control(ControlFailure::Refused)
-        | HostError::Session(SessionError::IdMint(_))
+        )
+        | HostError::UnknownWindow => Message::AppItemChanged,
+        HostError::Control(ControlFailure::Refused) => Message::ConversationControlRefused,
+        // The next press asks for the same anew.
+        HostError::Session(SessionError::IdMint(_))
         | HostError::AppState(AppStateWriteError::Conflict)
-        | HostError::UnknownWindow
         | HostError::RandomSource
         | HostError::Clear(ClearError::StaleGeneration | ClearError::WrongPhase) => Message::AppOperationFailed,
+    }
+}
+
+/// What keeps the capability configuration of the user, or an edit of it, from being used.
+pub(super) const fn capability_error(error: &CapabilityEditError) -> Message {
+    match error {
+        CapabilityEditError::ReadFailed(failure) => read_error(*failure),
+        CapabilityEditError::NotText { .. } => Message::SettingsCapabilityNoText,
+        CapabilityEditError::Malformed { .. } | CapabilityEditError::NotAnObject { .. } => {
+            Message::SettingsCapabilityBroken
+        }
+        CapabilityEditError::InvalidText
+        | CapabilityEditError::InvalidValue { .. }
+        | CapabilityEditError::AmbiguousKey { .. } => Message::SettingsCapabilityInvalid,
+        CapabilityEditError::PluginAdditionRefused { .. } => Message::SettingsCapabilityNoPlugins,
+        CapabilityEditError::RevisionConflict { .. } => Message::SettingsErrorRevisionConflict,
+        CapabilityEditError::WriteFailed { failure: Some(failure), .. } => write_error(failure),
+        CapabilityEditError::WriteFailed { failure: None, .. } => Message::SettingsErrorWriteFailed,
+    }
+}
+
+const fn memory_error(error: &MemoryError) -> Message {
+    match error {
+        MemoryError::ReadFailed(StorageFailure::PermissionDenied) => Message::WorkspaceFileNoPermission,
+        MemoryError::ReadFailed(StorageFailure::NotAFile | StorageFailure::OutsideDataRoot) => Message::AppDataBlocked,
+        MemoryError::ReadFailed(_) => Message::SettingsMemoryUnavailable,
+        MemoryError::Unreadable { .. } => Message::SettingsMemoryNoText,
+        MemoryError::RevisionConflict { .. } => Message::SettingsMemoryConflict,
+        MemoryError::InvalidInput => Message::SettingsErrorInvalidInput,
+        MemoryError::NotFound | MemoryError::NotACandidate => Message::AppItemChanged,
+        MemoryError::WriteFailed(Some(failure)) => write_error(failure),
+        MemoryError::WriteFailed(None) => Message::SettingsErrorWriteFailed,
     }
 }
 
@@ -170,20 +239,22 @@ const fn approval_error(error: &ApprovalError) -> Message {
         ApprovalError::Permissions(PermissionsError::ProtectedTarget) => Message::ApprovalProtected,
         ApprovalError::Permissions(PermissionsError::TargetUnavailable) => Message::WorkspaceFolderMissing,
         ApprovalError::ComputerUse(ComputerUseError::ScreenUnavailable) => Message::ApprovalScreenUnavailable,
-        ApprovalError::NoDecisionId
-        | ApprovalError::RuleGone
-        | ApprovalError::Permissions(
+        // The list the rule was taken from is of another account or folder.
+        ApprovalError::RuleGone => Message::AppItemChanged,
+        ApprovalError::Permissions(
             PermissionsError::NotADirectoryTarget
             | PermissionsError::DirectoryWriteNeedsIdentityCheck
             | PermissionsError::NoFence,
-        )
-        | ApprovalError::ComputerUse(
+        ) => Message::ApprovalFolderClosed,
+        ApprovalError::ComputerUse(
             ComputerUseError::Unattended
             | ComputerUseError::InvalidLifetime
             | ComputerUseError::LeaseInUse
             | ComputerUseError::NoGrant
             | ComputerUseError::Expired,
-        ) => Message::AppOperationFailed,
+        ) => Message::ApprovalNotTaken,
+        // The next answer gets a decision of its own.
+        ApprovalError::NoDecisionId => Message::AppOperationFailed,
     }
 }
 
@@ -193,12 +264,13 @@ const fn ledger_error(error: &PackagesDbError) -> Message {
         PackagesDbError::Integrity | PackagesDbError::UnsupportedVersion => Message::AppRecordUnreadable,
         PackagesDbError::NotRecovered => Message::CustomizationReopen,
         PackagesDbError::ComponentConflict => Message::CustomizationNameConflict,
-        PackagesDbError::NotInstalled | PackagesDbError::TransactionState => Message::AppItemChanged,
+        // One that was removed for good is installed like any other: from the list, by the user.
+        PackagesDbError::NotInstalled | PackagesDbError::TransactionState | PackagesDbError::Tombstoned => {
+            Message::AppItemChanged
+        }
         PackagesDbError::ChannelRollback => Message::CustomizationCatalogUntrusted,
         PackagesDbError::Storage(failure) => storage_error(*failure),
-        PackagesDbError::Tombstoned | PackagesDbError::InvalidInput | PackagesDbError::Constraint => {
-            Message::AppOperationFailed
-        }
+        PackagesDbError::InvalidInput | PackagesDbError::Constraint => Message::AppRecordRefused,
     }
 }
 
@@ -259,9 +331,10 @@ const fn customization_error(error: &CustomizationError) -> Message {
             Message::CustomizationImportFailed
         }
         CustomizationError::Untestable => Message::CustomizationCannotTest,
-        CustomizationError::NotConnected(_)
-        | CustomizationError::ConnectionRecord(_)
-        | CustomizationError::Domain(ExtensionsError::HostCodeSupervised) => Message::AppOperationFailed,
+        CustomizationError::NotConnected(_) => Message::AppServiceMissing,
+        CustomizationError::ConnectionRecord(_) | CustomizationError::Domain(ExtensionsError::HostCodeSupervised) => {
+            Message::AppRecordRefused
+        }
     }
 }
 
@@ -272,22 +345,51 @@ pub const fn clear_error(reason: &ClearAbortReason) -> Message {
         | ClearAbortReason::QuiesceTimedOut { .. }
         | ClearAbortReason::Cancelled => Message::SettingsClearNotStarted,
         ClearAbortReason::WipeFailed => Message::SettingsClearIncomplete,
+        ClearAbortReason::WakesLeft => Message::SettingsClearWakesLeft,
     }
 }
 
 /// Nothing was stored.
-const fn storage_error(failure: StorageFailure) -> Message {
+pub(crate) const fn storage_error(failure: StorageFailure) -> Message {
     match failure {
         StorageFailure::StorageFull => Message::WorkspaceDiskFull,
-        StorageFailure::PermissionDenied => Message::WorkspaceFileNoPermission,
-        StorageFailure::NotAFile
-        | StorageFailure::OutsideDataRoot
-        | StorageFailure::Interrupted
-        | StorageFailure::Other => Message::SettingsErrorWriteFailed,
+        StorageFailure::PermissionDenied => Message::AppDataNoPermission,
+        StorageFailure::NotAFile | StorageFailure::OutsideDataRoot => Message::AppDataBlocked,
+        StorageFailure::Unreadable => Message::AppRecordUnreadable,
+        StorageFailure::KeyStoreUnavailable => Message::AppKeychainUnavailable,
+        StorageFailure::Interrupted | StorageFailure::Other => Message::SettingsErrorWriteFailed,
     }
 }
 
-const fn write_error(failure: &MutationFailure<StorageFailure>) -> Message {
+/// What a window says of a sign-in that holds and was not stored: until when, and what stood in the way.
+pub const fn sign_in_not_kept(failure: &MutationFailure<StorageFailure>) -> Message {
+    let MutationFailure::Definite { error } = failure else { return Message::AccountNotKept };
+    match error {
+        StorageFailure::KeyStoreUnavailable => Message::AccountNotKeptKeychain,
+        StorageFailure::StorageFull => Message::AccountNotKeptFull,
+        StorageFailure::PermissionDenied => Message::AccountNotKeptNoPermission,
+        StorageFailure::NotAFile
+        | StorageFailure::OutsideDataRoot
+        | StorageFailure::Unreadable
+        | StorageFailure::Interrupted
+        | StorageFailure::Other => Message::AccountNotKept,
+    }
+}
+
+/// What is stored was not given, so there is nothing to change either.
+const fn read_error(failure: StorageFailure) -> Message {
+    match failure {
+        StorageFailure::PermissionDenied => Message::SettingsErrorNoReadPermission,
+        StorageFailure::NotAFile | StorageFailure::OutsideDataRoot => Message::AppDataBlocked,
+        StorageFailure::Unreadable => Message::AppRecordUnreadable,
+        StorageFailure::KeyStoreUnavailable => Message::AppKeychainUnavailable,
+        StorageFailure::StorageFull | StorageFailure::Interrupted | StorageFailure::Other => {
+            Message::SettingsErrorReadFailed
+        }
+    }
+}
+
+pub const fn write_error(failure: &MutationFailure<StorageFailure>) -> Message {
     match failure {
         MutationFailure::Definite { error } => storage_error(*error),
         MutationFailure::Ambiguous { .. } => Message::AppOperationUnconfirmed,
@@ -298,7 +400,8 @@ const fn gateway_error(error: GatewayError) -> Message {
     match error {
         GatewayError::BrowserFailed => Message::AccountBrowserFailed,
         GatewayError::Refused => Message::AccountSignInIncomplete,
-        GatewayError::Unavailable | GatewayError::Unreachable => Message::AccountUnreachable,
+        GatewayError::Unavailable => Message::AppServiceMissing,
+        GatewayError::Unreachable => Message::AccountUnreachable,
     }
 }
 
@@ -328,7 +431,9 @@ const fn cloud_error(error: &CloudError) -> Message {
         CloudError::Refused(CloudFailure::Unauthorized) => Message::AccountReauthRequired,
         CloudError::Refused(CloudFailure::PaymentRequired) => Message::ModelsSelectedNeedsCredit,
         CloudError::Refused(CloudFailure::RateLimited) => Message::CloudRateLimited,
-        CloudError::Limits(_) | CloudError::Payload(_) => Message::CloudOverLimit,
+        CloudError::Payload(_) => Message::CloudOverLimit,
+        // The limits this build was made with contradict each other.
+        CloudError::Limits(_) => Message::AppServiceMissing,
         CloudError::StaleEpoch => Message::AccountChanged,
         CloudError::Storage(failure) => storage_error(*failure),
         CloudError::StorageUnconfirmed => Message::AppOperationUnconfirmed,
@@ -339,7 +444,18 @@ const fn cloud_error(error: &CloudError) -> Message {
         | CloudError::Refused(CloudFailure::NotFound | CloudFailure::Conflict)
         | CloudError::InvalidState
         | CloudError::TicketExpired => Message::AppItemChanged,
-        _ => Message::CloudRefused,
+        CloudError::Refused(CloudFailure::ContractIncompatible)
+        | CloudError::ContractIncompatible
+        | CloudError::JobConflict { .. }
+        | CloudError::ResultInArtifact { .. } => Message::CloudAnswerUnreadable,
+        CloudError::Refused(CloudFailure::Forbidden | CloudFailure::InvalidRequest { .. })
+        | CloudError::UploadConsentMissing
+        | CloudError::ProjectConsentMissing
+        | CloudError::Envelope(_)
+        | CloudError::AuthModeMismatch { .. }
+        | CloudError::InvalidCall
+        | CloudError::InvalidIdentifier(_)
+        | CloudError::DuplicateRequestId(_) => Message::CloudRefused,
     }
 }
 
@@ -365,6 +481,7 @@ const fn automation_error(error: &AutomationDomainError) -> Message {
 mod tests {
     use codepuppy_contracts::primitives::AmbiguousCause;
     use codepuppy_contracts::settings::SettingsWriteError;
+    use codepuppy_session::RefusedFile;
     use codepuppy_settings::DomainError as SettingsError;
 
     use super::*;
@@ -378,6 +495,35 @@ mod tests {
         assert_eq!(window_error(&SettingsError::DocumentCorrupt.into()), Message::SettingsErrorNeedsRepair);
     }
 
+    /// Both files of the user fail for the same kinds of reasons, each with its way out.
+    #[test]
+    fn a_settings_document_says_what_the_disk_said_of_it() {
+        let read = |failure| {
+            let (settings, config) = (SettingsError::Unread(failure), CapabilityEditError::ReadFailed(failure));
+            [HostError::from(settings), config.into()]
+        };
+        let written = |failure: MutationFailure<StorageFailure>| {
+            let config = CapabilityEditError::WriteFailed { persisted: None, failure: Some(failure.clone()) };
+            [HostError::from(SettingsError::Unwritten(failure)), config.into()]
+        };
+        let unconfirmed =
+            MutationFailure::Ambiguous { correlation_id: String::new(), cause: AmbiguousCause::DurabilityUnconfirmed };
+        for (errors, said) in [
+            (read(StorageFailure::PermissionDenied), Message::SettingsErrorNoReadPermission),
+            (read(StorageFailure::NotAFile), Message::AppDataBlocked),
+            (read(StorageFailure::Other), Message::SettingsErrorReadFailed),
+            (written(MutationFailure::definite(StorageFailure::PermissionDenied)), Message::AppDataNoPermission),
+            (written(MutationFailure::definite(StorageFailure::NotAFile)), Message::AppDataBlocked),
+            (written(MutationFailure::definite(StorageFailure::StorageFull)), Message::WorkspaceDiskFull),
+            (written(MutationFailure::definite(StorageFailure::Other)), Message::SettingsErrorWriteFailed),
+            (written(unconfirmed), Message::AppOperationUnconfirmed),
+        ] {
+            for error in errors {
+                assert_eq!(window_error(&error), said, "{error:?}");
+            }
+        }
+    }
+
     /// Per domain, failures the user gets out of in different ways: each line has words of its own.
     #[test]
     fn failures_with_another_next_step_have_other_words_and_none_only_says_failed() {
@@ -389,7 +535,7 @@ mod tests {
         };
         let file = |error: FileError| HostError::Workspace(error.into());
         let git = |error: GitError| HostError::Workspace(error.into());
-        let domains: [Vec<HostError>; 12] = [
+        let domains: [Vec<HostError>; 13] = [
             vec![
                 file(FileError::Protected),
                 file(FileError::NotInFolder),
@@ -406,6 +552,7 @@ mod tests {
                 git(GitError::Refused),
                 git(GitError::TimedOut),
                 git(GitError::TooLarge),
+                git(GitError::Changed),
                 WorkspaceError::TerminalNotStarted.into(),
                 WorkspaceError::UnknownLease.into(),
                 WorkspaceError::ReleaseFailed.into(),
@@ -471,6 +618,7 @@ mod tests {
             vec![
                 HostError::OperationRefused(clear_error(&ClearAbortReason::Cancelled)),
                 HostError::OperationRefused(clear_error(&ClearAbortReason::WipeFailed)),
+                HostError::OperationRefused(clear_error(&ClearAbortReason::WakesLeft)),
                 ClearError::AlreadyRunning.into(),
             ],
             vec![DeepLinkError::QueueFull.into(), DeepLinkError::UnknownRoute.into()],
@@ -507,6 +655,16 @@ mod tests {
                 AutomationDomainError::CorruptState.into_host(),
                 AutomationDomainError::UnknownAutomation.into_host(),
             ],
+            [
+                FileRefusal::Gone,
+                FileRefusal::NoPermission,
+                FileRefusal::TooLarge,
+                FileRefusal::Credentials,
+                FileRefusal::Unusable,
+                FileRefusal::Unread,
+            ]
+            .map(|why| HostError::FileRefused(RefusedFile { name: String::from("a.txt"), why }))
+            .to_vec(),
             vec![
                 HostError::Busy(TaskSubmitError::QueueFull),
                 HostError::Busy(TaskSubmitError::WorkerStopped),
@@ -526,6 +684,64 @@ mod tests {
                 failures.iter().map(|failure| window_error(failure).key()).collect();
             assert_eq!(words.len(), failures.len(), "{failures:?}: {words:?}");
             assert!(!words.contains(Message::AutomationRunFailed.key()), "{failures:?}");
+        }
+    }
+
+    /// What trying again does not mend never says so, and each of it has the sentence that is true for it.
+    #[test]
+    fn only_what_is_over_with_the_next_press_is_to_be_tried_again() {
+        use codepuppy_session::ControlFailure;
+        use codepuppy_workspace::MemoryError;
+        let definite = MutationFailure::<StorageFailure>::definite;
+        let mended: Vec<(HostError, Message)> = vec![
+            (ApprovalError::RuleGone.into(), Message::AppItemChanged),
+            (PermissionsError::NoFence.into_host(), Message::ApprovalFolderClosed),
+            (PermissionsError::NotADirectoryTarget.into_host(), Message::ApprovalFolderClosed),
+            (PermissionsError::DirectoryWriteNeedsIdentityCheck.into_host(), Message::ApprovalFolderClosed),
+            (ApprovalError::ComputerUse(ComputerUseError::Unattended).into(), Message::ApprovalNotTaken),
+            (ApprovalError::ComputerUse(ComputerUseError::InvalidLifetime).into(), Message::ApprovalNotTaken),
+            (ApprovalError::ComputerUse(ComputerUseError::LeaseInUse).into(), Message::ApprovalNotTaken),
+            (ApprovalError::ComputerUse(ComputerUseError::NoGrant).into(), Message::ApprovalNotTaken),
+            (ApprovalError::ComputerUse(ComputerUseError::Expired).into(), Message::ApprovalNotTaken),
+            (CustomizationError::Ledger(PackagesDbError::Tombstoned).into(), Message::AppItemChanged),
+            (CustomizationError::Ledger(PackagesDbError::InvalidInput).into(), Message::AppRecordRefused),
+            (CustomizationError::Ledger(PackagesDbError::Constraint).into(), Message::AppRecordRefused),
+            (CustomizationError::Domain(ExtensionsError::HostCodeSupervised).into(), Message::AppRecordRefused),
+            (CustomizationError::NotConnected("connector sign-in").into(), Message::AppServiceMissing),
+            (HostError::AccountUnavailable, Message::AppServiceMissing),
+            (HostError::CloudNotConnected, Message::AppServiceMissing),
+            (GatewayError::Unavailable.into(), Message::AppServiceMissing),
+            (ControlFailure::Refused.into(), Message::ConversationControlRefused),
+            (HostError::UnknownWindow, Message::AppItemChanged),
+            (CloudError::ContractIncompatible.into(), Message::CloudAnswerUnreadable),
+            (CloudError::Refused(CloudFailure::ContractIncompatible).into(), Message::CloudAnswerUnreadable),
+            (
+                AccountError::CredentialStore(definite(StorageFailure::KeyStoreUnavailable)).into(),
+                Message::AppKeychainUnavailable,
+            ),
+            (AccountError::CredentialStore(definite(StorageFailure::NotAFile)).into(), Message::AppDataBlocked),
+            (
+                AccountError::CredentialStore(definite(StorageFailure::PermissionDenied)).into(),
+                Message::AppDataNoPermission,
+            ),
+            (CloudError::Storage(StorageFailure::Unreadable).into(), Message::AppRecordUnreadable),
+            (MemoryError::ReadFailed(StorageFailure::PermissionDenied).into(), Message::WorkspaceFileNoPermission),
+            (MemoryError::ReadFailed(StorageFailure::NotAFile).into(), Message::AppDataBlocked),
+            (MemoryError::NotACandidate.into(), Message::AppItemChanged),
+            (MemoryError::WriteFailed(Some(definite(StorageFailure::StorageFull))).into(), Message::WorkspaceDiskFull),
+        ];
+        for (failure, said) in mended {
+            assert_eq!(window_error(&failure), said, "{failure:?}");
+        }
+        let over: Vec<HostError> = vec![
+            HostError::RandomSource,
+            ApprovalError::NoDecisionId.into(),
+            HostError::AppState(AppStateWriteError::Conflict),
+            ClearError::StaleGeneration.into(),
+            ClearError::WrongPhase.into(),
+        ];
+        for failure in over {
+            assert_eq!(window_error(&failure), Message::AppOperationFailed, "{failure:?}");
         }
     }
 

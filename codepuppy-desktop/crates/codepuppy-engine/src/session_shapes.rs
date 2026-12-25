@@ -168,7 +168,7 @@ fn file_parts(message_id: &str, message: &Value) -> Vec<HistoryPart> {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ToolDisplay {
-    identity: ToolIdentity,
+    pub identity: ToolIdentity,
     technical_id: String,
     authority: ToolAuthority,
     #[serde(default)]
@@ -178,10 +178,10 @@ pub(crate) struct ToolDisplay {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-struct ToolIdentity {
-    source: ToolOrigin,
-    origin: String,
-    name: String,
+pub(crate) struct ToolIdentity {
+    pub source: ToolOrigin,
+    pub origin: String,
+    pub name: String,
 }
 
 /// One segment of a canonical tool id, with the characters permission patterns use escaped.

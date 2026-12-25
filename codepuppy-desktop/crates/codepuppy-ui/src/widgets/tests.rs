@@ -9,7 +9,7 @@ use rune::{Cx, El, ElementInfo, Env, Key, KeyEvent, KeyPlatform, Mods, Runtime, 
 use super::*;
 use crate::commands::{Command, CommandRegistry};
 use crate::frame::{
-    BODY_KEY, FRAME_KEY, FrameIntent, ModeButton, NAV_KEY, PageSlot, SURFACE_KEY, WindowFrame, window_frame,
+    BODY_KEY, FRAME_KEY, FrameIntent, ModeButton, NAV_KEY, PageRoom, PageSlot, SURFACE_KEY, WindowFrame, window_frame,
 };
 use crate::i18n::{I18nCatalog, Locale, Message};
 use crate::icons::IconName;
@@ -100,7 +100,7 @@ fn shell_view(shell: &Shell, cx: &mut Cx<Shell>) -> El {
         icon,
         label: catalog.text(label),
         shortcut: None,
-        count: 0,
+        attention: None,
         is_selected: shell.surface == surface,
         is_last: false,
     });
@@ -128,7 +128,7 @@ fn shell_view(shell: &Shell, cx: &mut Cx<Shell>) -> El {
         .child(status)
         .child(switch_control(
             "settings/auto-save",
-            catalog.text(Message::SettingsAutoSaveLabel),
+            catalog.text(Message::SettingsReleaseNotes),
             shell.auto_save,
             &theme,
             |s: &mut Shell| s.auto_save = !s.auto_save,
@@ -163,7 +163,7 @@ fn shell_view(shell: &Shell, cx: &mut Cx<Shell>) -> El {
     let frame = WindowFrame {
         modes_label: catalog.text(Message::NavLabel),
         modes: &modes,
-        account: ("U", "u"),
+        account: Some(action_button("app/account", "u", true, false, &theme, |_: &mut Shell| {})),
         controls_end: 0.0,
         title_within: None,
         title: "",
@@ -172,10 +172,10 @@ fn shell_view(shell: &Shell, cx: &mut Cx<Shell>) -> El {
         tools: None,
         rail_toggle: None,
         sidebar: None,
-        page: PageSlot { key: shell.surface.key(), body, is_subtle: false, fills: false },
+        page: PageSlot { key: shell.surface.key(), body, is_subtle: false, room: PageRoom::Column },
         rail: None,
         notice: None,
-        dialog: None,
+        over: Vec::new(),
     };
     window_frame(frame, &theme, |s: &mut Shell, intent| {
         if let FrameIntent::Pressed(key) = intent
@@ -236,7 +236,7 @@ fn assert_accessible(rt: &Runtime<Shell>) -> Vec<String> {
 fn switch_toggles_from_a_pointer_press_and_paints_its_state() {
     let mut rt = runtime(Shell::new(), true);
     let switch = element(&rt, "settings/auto-save");
-    assert_eq!((switch.role, switch.label.as_deref(), switch.focusable), ("switch", Some("自动保存"), true));
+    assert_eq!((switch.role, switch.label.as_deref(), switch.focusable), ("switch", Some("更新后显示版本说明"), true));
     press_at(&mut rt, "settings/auto-save");
     assert!(rt.state.auto_save);
     let palette = Palette::DARK;
@@ -305,7 +305,7 @@ fn the_modes_switch_surfaces_and_the_status_banner_is_announced() {
     assert_eq!(element(&rt, NAV_KEY).role, "navigation");
     assert_eq!(element(&rt, BODY_KEY).role, "main");
     let mode = element(&rt, "nav/models");
-    assert_eq!((mode.role, mode.label.as_deref()), ("button", Some("模型与服务商")));
+    assert_eq!((mode.role, mode.label.as_deref()), ("button", Some("模型")));
     press_at(&mut rt, "nav/models");
     assert_eq!(rt.state.surface, Surface::Models);
     press_at(&mut rt, "nav/settings");
@@ -350,9 +350,9 @@ fn keyboard_reaches_every_control_and_shortcuts_run_commands() {
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.surface, Surface::Settings);
     assert_eq!(rt.state.commands.last(), Some(&Command::SurfaceSettings));
-    rt.key(KeyEvent { key: Key::Command('2'), mods: Mods::CMD });
+    rt.key(KeyEvent { key: Key::Command('1'), mods: Mods::CMD });
     rt.frame(1.0 / 60.0);
-    assert_eq!(rt.state.surface, Surface::Models);
+    assert_eq!(rt.state.surface, Surface::Conversation);
 }
 
 #[test]
@@ -417,7 +417,7 @@ fn settings_page(followup: PromptDelivery, auto_save: bool) -> Node {
             },
             Node::Switch {
                 key: "settings/auto-save",
-                message: "settings.auto-save.label",
+                message: "settings.release-notes",
                 on: auto_save,
                 command: "theme.toggle",
             },

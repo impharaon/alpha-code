@@ -2,7 +2,9 @@
 
 use std::ops::Range;
 
-use rune_markdown::{CodeBlockKind, Event, LinkType, OffsetIter, Options, Parser, Tag};
+use rune_markdown::{Alignment, CodeBlockKind, Event, LinkType, OffsetIter, Options, Parser, Tag};
+
+use crate::theme::Tone;
 
 /// The dialect of the released client: GitHub's, with formulas. An address without brackets is found here,
 /// for the parser knows none that follows a Chinese word.
@@ -20,6 +22,8 @@ pub(super) enum Block {
     /// A heading of a level from 1 to 6.
     Heading(u8, Words),
     Quote(Vec<Block>),
+    /// A quote that says what kind of note it is, in a file.
+    Note(Tone, Vec<Block>),
     List {
         /// The number of the first item, if they have numbers.
         start: Option<u64>,
@@ -34,17 +38,24 @@ pub(super) enum Block {
     Table {
         head: Vec<Words>,
         rows: Vec<Vec<Words>>,
+        /// At which side the words of each column stand.
+        sides: Vec<Alignment>,
     },
     Rule,
 }
 
 impl Block {
+    /// The language and the text of a drawing, a chart or a table written as data. The released client has a
+    /// button on those that opens them by themselves.
+    pub fn figure(&self) -> Option<(&str, &str)> {
+        let Block::Code { language, code, .. } = self else { return None };
+        let is_figure = ["mermaid", "chart", "datatable"].iter().any(|name| language.eq_ignore_ascii_case(name));
+        is_figure.then_some((language, code))
+    }
+
     /// The source of a table written as data.
     pub fn data(&self) -> Option<&str> {
-        match self {
-            Block::Code { language, code, .. } if language == "datatable" => Some(code),
-            _ => None,
-        }
+        self.figure().filter(|(language, _)| language.eq_ignore_ascii_case("datatable")).map(|(_, source)| source)
     }
 
     /// Code whose end is not there yet.
@@ -112,6 +123,22 @@ impl Words {
         self.text.is_empty() && self.images.is_empty()
     }
 
+    /// These words without the first `length` bytes and what stands there.
+    pub fn after(&self, length: usize) -> Words {
+        let moved = |place: &Range<usize>| place.start.saturating_sub(length)..place.end.saturating_sub(length);
+        let looks = self.looks.iter().map(|(place, look)| (moved(place), *look));
+        let links = self.links.iter().map(|link| Link { place: moved(&link.place), ..link.clone() });
+        let images = self.images.iter().filter(|image| image.at >= length);
+        let images: Vec<_> = images.map(|image| Image { at: image.at - length, ..image.clone() }).collect();
+        let has_image = |link: &Link| images.iter().any(|image| image.link == Some(link.number));
+        Words {
+            text: self.text[length..].to_owned(),
+            looks: looks.filter(|(place, _)| !place.is_empty()).collect(),
+            links: links.filter(|link| !link.place.is_empty() || has_image(link)).collect(),
+            images,
+        }
+    }
+
     /// Where the last picture stands: the text up to there stays as it is.
     fn last_image(&self) -> Option<usize> {
         self.images.last().map(|image| image.at)
@@ -137,17 +164,31 @@ pub(super) fn blocks(text: &str) -> Vec<Block> {
     Reader::new(text).blocks()
 }
 
+/// The first `most` [`blocks`] of a file with this `text`, and whether there are more. The HTML is as it is
+/// written, for the released client shows that of a file so, and a picture is a link to it.
+pub(super) fn first_blocks(text: &str, most: usize) -> (Vec<Block>, bool) {
+    let mut reader = Reader { is_file: true, ..Reader::new(text) };
+    let blocks = reader.blocks_up_to(most);
+    (blocks, reader.events.next().is_some())
+}
+
 /// The words of `blocks` and of all blocks in them, in order.
 pub(super) fn each_words<'a>(blocks: &'a [Block], tell: &mut dyn FnMut(&'a Words)) {
     for block in blocks {
         match block {
             Block::Line(words) | Block::Paragraph(words) | Block::Heading(_, words) => tell(words),
-            Block::Quote(blocks) => each_words(blocks, tell),
+            Block::Quote(blocks) | Block::Note(_, blocks) => each_words(blocks, tell),
             Block::List { items, .. } => items.iter().for_each(|item| each_words(item, tell)),
-            Block::Table { head, rows } => head.iter().chain(rows.iter().flatten()).for_each(&mut *tell),
+            Block::Table { head, rows, .. } => head.iter().chain(rows.iter().flatten()).for_each(&mut *tell),
             Block::Code { .. } | Block::Rule => {}
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many blocks this thread made.
+    pub(super) static MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 struct Reader<'a> {
@@ -158,6 +199,7 @@ struct Reader<'a> {
     images: usize,
     /// The mark of a footnote, before the first words of what it says.
     footnote: Option<String>,
+    is_file: bool,
 }
 
 /// The words of one line or paragraph while they are read.
@@ -171,21 +213,27 @@ struct Line {
 impl<'a> Reader<'a> {
     fn new(source: &'a str) -> Reader<'a> {
         let events = Parser::new_ext(source, DIALECT).into_offset_iter();
-        Reader { source, events, links: 0, images: 0, footnote: None }
+        Reader { source, events, links: 0, images: 0, footnote: None, is_file: false }
     }
 
     /// The blocks up to the end of what holds them.
     fn blocks(&mut self) -> Vec<Block> {
+        self.blocks_up_to(usize::MAX)
+    }
+
+    fn blocks_up_to(&mut self, most: usize) -> Vec<Block> {
         let mut blocks = Vec::new();
         let mut line = Line::default();
-        while let Some((event, place)) = self.events.next() {
+        while blocks.len() < most
+            && let Some((event, place)) = self.events.next()
+        {
             let block = match event {
                 Event::Start(Tag::Paragraph) => Block::Paragraph(self.words()),
                 Event::Start(Tag::Heading { level, .. }) => Block::Heading(level as u8, self.words()),
                 Event::Start(Tag::BlockQuote(_)) => Block::Quote(self.blocks()),
                 Event::Start(Tag::List(start)) => Block::List { start, items: self.items() },
                 Event::Start(Tag::CodeBlock(kind)) => self.code(&kind, place),
-                Event::Start(Tag::Table(_)) => self.table(),
+                Event::Start(Tag::Table(sides)) => self.table(sides),
                 Event::Start(Tag::HtmlBlock) => self.html_block(),
                 Event::Start(Tag::FootnoteDefinition(label)) => {
                     self.footnote = Some(format!("[^{label}] "));
@@ -202,6 +250,8 @@ impl<'a> Reader<'a> {
             };
             blocks.extend(self.take_line(&mut line));
             blocks.push(block);
+            #[cfg(test)]
+            MADE.set(MADE.get() + 1);
         }
         blocks.extend(self.take_line(&mut line));
         blocks.retain(|block| match block {
@@ -244,7 +294,7 @@ impl<'a> Reader<'a> {
         if raw.contains('\r') { raw.replace("\r\n", "\n").replace('\r', "\n") } else { raw }
     }
 
-    fn table(&mut self) -> Block {
+    fn table(&mut self, sides: Vec<Alignment>) -> Block {
         let mut rows = Vec::new();
         while let Some((Event::Start(_), _)) = self.events.next() {
             let mut cells = Vec::new();
@@ -254,14 +304,19 @@ impl<'a> Reader<'a> {
             rows.push(cells);
         }
         let head = if rows.is_empty() { Vec::new() } else { rows.remove(0) };
-        Block::Table { head, rows }
+        Block::Table { head, rows, sides }
     }
 
     /// The words of a block of HTML, each line of it on a line.
     fn html_block(&mut self) -> Block {
         let mut line = Line::default();
-        line.html(&self.raw(), true);
+        let raw = self.raw();
+        line.html(&raw, true);
         let mut words = self.finish(line);
+        if self.is_file {
+            let code = raw.trim_end_matches('\n').to_owned();
+            return Block::Code { language: String::from("HTML"), code, is_open: false };
+        }
         let length = words.text.trim_end().len().max(words.last_image().unwrap_or_default());
         words.text.truncate(length);
         words.looks.iter_mut().for_each(|(place, _)| place.end = place.end.min(length));
@@ -312,6 +367,7 @@ impl<'a> Reader<'a> {
             }
             Event::DisplayMath(formula) => line.words.text.extend(["$$", &*formula, "$$"]),
             Event::FootnoteReference(label) => line.words.text.extend(["[^", &*label, "]"]),
+            Event::InlineHtml(tag) if self.is_file => line.words.text.push_str(&tag),
             Event::InlineHtml(tag) => line.html(&tag, false),
             Event::SoftBreak => line.words.text.push(' '),
             Event::HardBreak => line.words.text.push('\n'),
@@ -321,20 +377,34 @@ impl<'a> Reader<'a> {
     }
 
     fn read_tag(&mut self, tag: &Tag<'a>, line: &mut Line) {
-        if let Tag::Image { dest_url, title, .. } = tag {
+        if let Tag::Image { dest_url, title, .. } = tag
+            && !self.is_file
+        {
             let mut inner = Line::default();
             self.read_all(&mut inner);
             let (address, title) = (dest_url.to_string(), title.to_string());
             line.image(Image { address, words: inner.words.text, title, ..Image::default() });
             return;
         }
-        let start = line.words.end();
+        let (start, links) = (line.words.end(), self.links);
         self.read_all(line);
         match tag {
             Tag::Strong => line.words.look(start, Look::Strong),
             Tag::Emphasis => line.words.look(start, Look::Slanted),
             Tag::Strikethrough => line.words.look(start, Look::Struck),
+            Tag::Image { dest_url, .. } => {
+                if line.words.text.len() == start.0 {
+                    line.words.text.push_str(dest_url);
+                }
+                let place = start.0..line.words.text.len();
+                if !place.is_empty() {
+                    self.link(&mut line.words, place, dest_url.to_string());
+                }
+            }
             Tag::Link { link_type, dest_url, .. } => {
+                // A picture in a link is part of its words.
+                line.words.links.retain(|link| link.number < links);
+                self.links = links;
                 let scheme = if *link_type == LinkType::Email { "mailto:" } else { "" };
                 let images = &mut line.words.images[start.1..];
                 images.iter_mut().for_each(|image| image.link = Some(self.links));
@@ -355,6 +425,7 @@ impl<'a> Reader<'a> {
             links: self.links,
             images: self.images,
             footnote: None,
+            is_file: self.is_file,
         };
         while let Some((event, place)) = inner.events.next() {
             inner.read(event, place, line);
@@ -669,7 +740,7 @@ mod tests {
     #[test]
     fn a_table_may_follow_a_line_of_text_and_every_row_has_all_cells() {
         let text = "合计如下：\n| 名称 | 数量 |\n| --- | ---: |\n| **梨** | 7 |\n| 苹果 |";
-        let [Block::Paragraph(words), Block::Table { head, rows }] = &blocks(text)[..] else {
+        let [Block::Paragraph(words), Block::Table { head, rows, .. }] = &blocks(text)[..] else {
             panic!("{:?}", blocks(text));
         };
         assert_eq!(words.text, "合计如下：");

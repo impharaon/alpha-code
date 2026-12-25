@@ -29,6 +29,48 @@ pub struct PackageText {
     pub description: String,
 }
 
+/// The texts of a package in every language it has them in.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PackageTexts {
+    own: PackageText,
+    localized: BTreeMap<String, PackageText>,
+}
+
+impl PackageTexts {
+    /// Those of the definition `value`; `None` for one without a name.
+    pub fn of(value: &Value) -> Option<Self> {
+        let name = string(value, "name")?;
+        let presentation = value.get("presentation");
+        let own = PackageText {
+            name: presentation.and_then(|shown| string(shown, "displayName")).unwrap_or(name),
+            description: string(value, "description").unwrap_or_default(),
+        };
+        let localized = presentation
+            .and_then(|shown| shown.get("locales"))
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .map(|(language, shown)| {
+                let text = PackageText {
+                    name: string(shown, "displayName").unwrap_or_else(|| own.name.clone()),
+                    description: string(shown, "description").unwrap_or_else(|| own.description.clone()),
+                };
+                (language.clone(), text)
+            })
+            .collect();
+        Some(Self { own, localized })
+    }
+
+    /// The texts in `language` (`zh`, `en`), or the package's own when it has no translation.
+    pub fn text(&self, language: &str) -> &PackageText {
+        self.localized.get(language).unwrap_or(&self.own)
+    }
+}
+
+/// The commands no published package may have in place of the application's own (`acceptedCatalogPackage` of
+/// `packages/ui-mac/src/main/packages-store/catalog.ts`).
+const OWN_COMMANDS: [&str; 3] = ["init", "review", "customize-opencode"];
+
 /// A package definition as an installer reads it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PackageDefinition {
@@ -44,8 +86,7 @@ pub struct PackageDefinition {
     pub connectors: Vec<ConnectorDefinition>,
     /// Whether installing it lets its code run inside the engine (ADR-040#host-code).
     pub host_code: bool,
-    text: PackageText,
-    localized: BTreeMap<String, PackageText>,
+    texts: PackageTexts,
 }
 
 fn string(value: &Value, field: &str) -> Option<String> {
@@ -68,7 +109,7 @@ impl PackageDefinition {
             return Err(unreadable("materialization"));
         }
         let id = string(value, "id").and_then(|id| PackageId::new(id).ok()).ok_or(unreadable("id"))?;
-        let name = string(value, "name").ok_or(unreadable("name"))?;
+        let texts = PackageTexts::of(value).ok_or(unreadable("name"))?;
         let entries = array(value, "entries")
             .iter()
             .map(|entry| {
@@ -83,24 +124,6 @@ impl PackageDefinition {
         let digest = string(value, "treeDigest")
             .and_then(|digest| Sha256Digest::parse_prefixed(&digest).ok())
             .ok_or(unreadable("treeDigest"))?;
-        let presentation = value.get("presentation");
-        let text = PackageText {
-            name: presentation.and_then(|shown| string(shown, "displayName")).unwrap_or(name),
-            description: string(value, "description").unwrap_or_default(),
-        };
-        let localized = presentation
-            .and_then(|shown| shown.get("locales"))
-            .and_then(Value::as_object)
-            .into_iter()
-            .flatten()
-            .map(|(language, shown)| {
-                let text = PackageText {
-                    name: string(shown, "displayName").unwrap_or_else(|| text.name.clone()),
-                    description: string(shown, "description").unwrap_or_else(|| text.description.clone()),
-                };
-                (language.clone(), text)
-            })
-            .collect();
         Ok(Self {
             id,
             version: string(value, "version").unwrap_or_default(),
@@ -111,14 +134,22 @@ impl PackageDefinition {
             entries,
             connectors: connector_definitions(array(value, "entries"), array(value, "secrets")),
             host_code: value.pointer("/risk/hostCode").and_then(Value::as_bool).ok_or(unreadable("risk"))?,
-            text,
-            localized,
+            texts,
         })
+    }
+
+    /// [`InstallRefusal::NameIsOurs`] for a published package with a command the application brings itself.
+    pub fn check_names(&self) -> Result<(), InstallRefusal> {
+        let is_ours = |entry: &&DefinitionEntry| {
+            entry.kind == LedgerEntryKind::Command && OWN_COMMANDS.contains(&entry.name.as_str())
+        };
+        let taken = self.entries.iter().find(is_ours);
+        taken.map_or(Ok(()), |entry| Err(InstallRefusal::NameIsOurs(entry.name.clone())))
     }
 
     /// The texts in `language` (`zh`, `en`), or the definition's own when it has no translation.
     pub fn text(&self, language: &str) -> &PackageText {
-        self.localized.get(language).unwrap_or(&self.text)
+        self.texts.text(language)
     }
 
     /// Digests of the files the package installs, which advisories may name.

@@ -86,6 +86,7 @@ mod tests {
     use super::super::{SurfaceSpec, WebSurfaceHandle, policy_for};
     use super::*;
     use crate::crypto::encode_base64;
+    use crate::network::test_server::until_closed;
     use crate::proxy::{DialFailure, DialScope, PROXY_USER};
 
     /// Reaches a server of this test instead of the destination, and notes both.
@@ -152,8 +153,9 @@ mod tests {
         let policy =
             policy_for(&SurfaceSpec::McpAppSandbox(first), AccountEpoch::new(1), WebSurfaceHandle(1), None).unwrap();
         assert!(TcpStream::connect(("127.0.0.1", port)).is_ok());
+        // The proxy ends with the view.
         drop(policy);
-        assert!(TcpStream::connect(("127.0.0.1", port)).is_err(), "it ends with the view");
+        until_closed(port);
         assert_eq!(tunnel(second.proxy_port, "api.example.com:443", second.proxy_token.expose_secret()), "200");
     }
 }

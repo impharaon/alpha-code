@@ -5,7 +5,7 @@
 //! [`PreviewResourceRef`]; history never holds content or a transient view handle. Opening,
 //! going back or forward, and every account, engine or workspace change re-authorise the entry
 //! through [`Ports::authorise`] before anything is shown, and a refusal clears what was shown.
-//! Bytes are read only through a read-only [`Effect::Fetch`] and verified chunk by chunk; nothing
+//! Bytes are read only through a read-only [`Effect::Fetch`] and verified by its [`ReadCheck`]; nothing
 //! here can run a tool or a cloud job again. Office documents are converted by the bundled port
 //! under bounds and cached by their verified digest ([`convert_office`]). One native web view per window is
 //! coordinated by [`NativePlacementCoordinator`], hidden whenever window UI covers it.
@@ -16,9 +16,11 @@
 //!
 //! An Office document or PDF is laid out in the native view where the host has one that does
 //! ([`PreviewService::lay_out_documents`]), and shown as pages of its text everywhere else, after a
-//! layout that failed too.
+//! layout that failed too. Recordings, films and pictures that move are shown there likewise; nothing else shows
+//! a recording.
 #![forbid(unsafe_code)]
 
+mod answer;
 mod content;
 mod convert;
 mod image;
@@ -26,14 +28,17 @@ mod integrity;
 mod office;
 mod path;
 mod placement;
+mod read;
 mod service;
+mod sheet;
 
+pub use answer::{answer_block, answer_language};
 pub use content::{
-    Carrier, ContentFacts, ContentKind, OfficeFormat, RichBlockKind, classify, is_document, kind_of_extension,
-    kind_of_media_type, opens_in_editor,
+    Carrier, ContentFacts, ContentKind, MediaFormat, OfficeFormat, PageFormat, RichBlockKind, classify, is_document,
+    kind_of_extension, kind_of_media_type, opens_in_editor,
 };
 pub use convert::{ConversionError, ConvertedDocument, convert_office};
-pub use image::{ImageSummary, Picture, PictureJob, PictureState, decode_picture};
+pub use image::{ImageSummary, Picture, PictureJob, PictureState, decode_icon, decode_picture};
 pub use integrity::{
     ChunkProgress, ExpectedIntegrity, IntegrityStatus, IntegrityVerifier, MAX_PREVIEW_BYTES, VerifiedContent,
 };
@@ -46,7 +51,11 @@ pub use placement::{
     ActiveNativePlacement, NativeBounds, NativePlacementCoordinator, NativeTarget, NativeView, OcclusionChange,
     OverlayKind, PageZoom,
 };
-pub use service::{MAX_TEXT_PREVIEW_BYTES, PreviewDocuments, PreviewService};
+pub use read::{CheckedRead, MAX_TEXT_PREVIEW_BYTES, ReadCheck, TextLayout};
+pub use service::{PreviewDocuments, PreviewService};
+pub use sheet::{JsonLine, JsonTree, JsonValue, TextTable};
+
+use std::sync::Arc;
 
 use codepuppy_contracts::entities::{
     A11yNodeKey, AccountEpoch, CanonicalDirectory, EngineGeneration, McpAppViewId, PreviewResourceRef, SurfaceMode,
@@ -95,7 +104,7 @@ pub enum PreviewFailure {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PreviewBody {
     /// Verified text; `truncated` when only its first [`MAX_TEXT_PREVIEW_BYTES`] are shown.
-    Text { text: String, truncated: bool },
+    Text { text: Arc<str>, truncated: bool, laid: TextLayout },
     /// A verified image: what its bytes say of it, and its pixels once they are decoded.
     Image { summary: ImageSummary, picture: PictureState },
     /// Pages converted by the bundled Office port.
@@ -194,26 +203,21 @@ pub enum Command {
     Cancel {
         window: WindowId,
     },
-    /// Chunk `index` of the read `request`.
-    ChunkArrived {
+    /// How far the read `request` is, from a reader that takes its time.
+    ReadGoesOn {
         window: WindowId,
         request: PreviewRequestId,
-        index: u32,
-        bytes: Vec<u8>,
+        progress: ChunkProgress,
     },
-    FetchFinished {
+    /// The read `request` ended: its bytes passed their [`ReadCheck`], or this is why there are none to show.
+    ReadEnded {
         window: WindowId,
         request: PreviewRequestId,
+        read: Result<CheckedRead, DomainError>,
     },
     FetchFailed {
         window: WindowId,
         request: PreviewRequestId,
-    },
-    /// The read `request` delivered nothing, for the reason its reader gave.
-    ReadFailed {
-        window: WindowId,
-        request: PreviewRequestId,
-        error: PreviewReadError,
     },
     /// Pages of the conversion `request`, rendered from `source_digest`.
     OfficePagesArrived {
@@ -287,6 +291,13 @@ pub enum Command {
         window: WindowId,
         shown: bool,
     },
+    /// Whether `window` is on the page of its preview now. When it goes to another page or chat, what is played
+    /// there ends and nothing is held of it; it is read again on the way back. Something over the page is
+    /// [`Command::ShowRegion`] alone.
+    ShowPage {
+        window: WindowId,
+        shown: bool,
+    },
     SetMinimized {
         window: WindowId,
         minimized: bool,
@@ -306,10 +317,9 @@ impl Command {
             | Self::Forward { window }
             | Self::Close { window }
             | Self::Cancel { window }
-            | Self::ChunkArrived { window, .. }
-            | Self::FetchFinished { window, .. }
+            | Self::ReadGoesOn { window, .. }
+            | Self::ReadEnded { window, .. }
             | Self::FetchFailed { window, .. }
-            | Self::ReadFailed { window, .. }
             | Self::OfficePagesArrived { window, .. }
             | Self::OfficeFailed { window, .. }
             | Self::LayoutEnded { window, .. }
@@ -321,6 +331,7 @@ impl Command {
             | Self::CloseOverlay { window, .. }
             | Self::SetMode { window, .. }
             | Self::ShowRegion { window, .. }
+            | Self::ShowPage { window, .. }
             | Self::SetMinimized { window, .. }
             | Self::CloseWindow { window } => Some(*window),
         }
@@ -339,11 +350,13 @@ pub struct ReadGrant {
 /// Work the adapters carry out for the domain.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Effect {
-    /// Read the authorised bytes, chunk by chunk, without running anything.
+    /// Read the authorised bytes, without running anything, and put them through `check`: both take their
+    /// time, and neither is done where windows are drawn.
     Fetch {
         window: WindowId,
         request: PreviewRequestId,
         grant: ReadGrant,
+        check: ReadCheck,
     },
     CancelFetch {
         window: WindowId,
@@ -443,8 +456,8 @@ pub enum PreviewReadError {
 }
 
 /// The preview domain's need to read the bytes of a resource it granted ([`Effect::Fetch`]).
-/// `codepuppy-platform` implements it; the domain still verifies every chunk against the record
-/// it authorised before anything is shown, so a reader is trusted with access, never with
+/// `codepuppy-platform` implements it; the [`ReadCheck`] of the domain still verifies every chunk against
+/// the record it authorised before anything is shown, so a reader is trusted with access, never with
 /// integrity. Proposed name in the module standards, pending its platform implementation.
 pub trait PreviewReadPort: Send + Sync {
     fn read_chunks(&self, grant: &ReadGrant) -> Result<Vec<Vec<u8>>, PreviewReadError>;

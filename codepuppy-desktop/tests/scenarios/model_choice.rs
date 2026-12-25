@@ -22,7 +22,6 @@ use std::time::{Duration, Instant};
 use codepuppy_contracts::entities::SessionId;
 use codepuppy_contracts::layout::LayoutKey;
 use codepuppy_contracts::models::{SelectedInvalidReason, SendBlockReason};
-use codepuppy_contracts::settings::SettingsWriteError;
 use codepuppy_desktop::bindings::sidebar::NEW_CHAT_KEY;
 use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
@@ -32,7 +31,7 @@ use codepuppy_ui::{I18nCatalog, Locale, Message};
 use entrypoints::*;
 use feature_conversation::{COMPOSER, FeatureAction as ConversationAction, MODEL_BUTTON, MODELS};
 use feature_models::FeatureAction as ModelsAction;
-use feature_settings::FeatureAction as SettingsAction;
+use feature_models::providers::ProvidersAction;
 use production::account_of;
 use support::*;
 
@@ -55,11 +54,10 @@ fn sent_on(world: &World, rt: &mut Runtime<WindowShell>, text: &str) -> (String,
     (session, model)
 }
 
-/// Saves `name` as the model of new chats on the settings page and goes back to the chat.
+/// Saves `name` as the model of new chats and goes back to the chat.
 fn save_default(rt: &mut Runtime<WindowShell>, name: &str) {
-    go(rt, Surface::Settings);
-    press(rt, "settings/tab-models");
-    choose(rt, "settings/new-chat-option", name);
+    show_providers(rt);
+    pick_option(rt, NEW_CHAT_MODEL, name);
     go(rt, Surface::Conversation);
 }
 
@@ -185,7 +183,7 @@ fn a_pick_that_cannot_run_any_more_keeps_its_reason_and_an_account_change_moves_
     let (old, _) = sent_on(&world, &mut rt, "on flash");
 
     go(&mut rt, Surface::Account);
-    press(&mut rt, "account/sign-out");
+    sign_out_by_menu(&mut rt);
     until(&mut rt, "the end of the session", |rt| {
         account_of(host_of(rt)).is_none() && host_of(rt).pending_background_jobs() == 0
     });
@@ -203,7 +201,6 @@ fn a_pick_that_cannot_run_any_more_keeps_its_reason_and_an_account_change_moves_
     world.platform.state().models.retain(|model| model != FLASH);
     world.engine.state().platform.retain(|(_, model)| model != FLASH);
     go(&mut rt, Surface::Account);
-    press(&mut rt, "account/refresh");
     go(&mut rt, Surface::Conversation);
     fill(&mut rt, COMPOSER, "never on another model");
     press(&mut rt, "conversation/send");
@@ -259,7 +256,7 @@ fn the_composer_offers_the_models_and_the_providers_that_need_a_key() {
     assert!(listed(&rt).is_empty(), "the list is closed on the way back");
 
     go(&mut rt, Surface::Account);
-    press(&mut rt, "account/sign-out");
+    sign_out_by_menu(&mut rt);
     until(&mut rt, "the end of the session", |rt| account_of(host_of(rt)).is_none());
     go(&mut rt, Surface::Conversation);
     press(&mut rt, NEW_CHAT_KEY);
@@ -284,8 +281,8 @@ fn a_message_sent_as_soon_as_a_default_is_saved_runs_on_it() {
     assert_eq!(shown(&host, &mut second), FLASH_NAME);
 
     let saved = || host.settings_snapshot().ui.map(|ui| ui.value.models.new_chat);
-    let pro = SettingsAction::SetNewChatModel(format!("{PLATFORM}/{PRO}"));
-    host.settings_action(id_of(&first), pro).unwrap();
+    let pro = ProvidersAction::SetNewChatModel(format!("{PLATFORM}/{PRO}"));
+    host.providers_action(id_of(&first), pro).unwrap();
     // The writer thread has saved it. No window looked again, so its receipt is still to be read.
     let deadline = Instant::now() + PATIENCE;
     while saved() != Some(format!("{PLATFORM}/{PRO}")) {
@@ -319,9 +316,9 @@ fn a_default_that_could_not_be_saved_changes_no_chat() {
     let allow = |mode| std::fs::set_permissions(&world.root.path, std::fs::Permissions::from_mode(mode)).unwrap();
     allow(0o500);
     save_default(&mut rt, FLASH_NAME);
-    go(&mut rt, Surface::Settings);
-    let refused = Some(Message::settings_error(SettingsWriteError::WriteFailed).key());
-    until(&mut rt, "the refusal", |rt| says(rt, "settings/error") == refused);
+    show_providers(&mut rt);
+    let refused = I18nCatalog::new(Locale::EnUs).text(Message::AppDataNoPermission);
+    until(&mut rt, "the refusal", |rt| rt.elements().iter().any(|info| info.text.as_deref() == Some(refused)));
     allow(0o700);
     go(&mut rt, Surface::Conversation);
     press(&mut rt, NEW_CHAT_KEY);
@@ -432,8 +429,8 @@ fn a_key_that_was_not_stored_says_why_and_one_nobody_confirmed_is_not_called_los
         allow(&credentials, 0o700);
         (failure(&rt).unwrap(), says(&rt, "models/custom-problem").unwrap())
     };
-    let (closed, not_saved) = (Message::WorkspaceFileNoPermission.key(), Message::SettingsErrorWriteFailed.key());
-    assert_eq!(save(0o500), (closed, not_saved));
+    let closed = Message::AppDataNoPermission.key();
+    assert_eq!(save(0o500), (closed, closed));
     let unconfirmed = Message::AppOperationUnconfirmed.key();
     assert_eq!(save(0o300), (unconfirmed, unconfirmed));
 }
@@ -455,6 +452,6 @@ fn a_key_that_could_not_go_with_its_endpoint_says_why() {
     press(&mut rt, "models/custom-enabled#0:remove");
     until(&mut rt, "the reason", |rt| failure(rt).is_some());
     allow(&credentials, 0o700);
-    assert_eq!(failure(&rt), Some(Message::WorkspaceFileNoPermission.key()));
+    assert_eq!(failure(&rt), Some(Message::AppDataNoPermission.key()));
     assert_eq!(entries(&rt, "models/custom-enabled"), [""; 0]);
 }

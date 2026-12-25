@@ -328,6 +328,8 @@ export const HostLayer = AppNodeBuilder.build(
     nodes.Config.node.replace(configLayer),
     Mcp.node.replace(configuredMcpLayer),
     nodes.Generate.node.replace(generateLayer),
+    // Watches in memory: no policy case is about watching, and the native module can end the process (plugin-host.harness.ts).
+    nodes.Watcher.node.replace(nodes.Watcher.testLayer),
     offlineModels,
   ],
 ).pipe(Layer.provideMerge(configLayer))

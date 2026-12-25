@@ -19,7 +19,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use codepuppy_account::Command as AccountCommand;
+use codepuppy_account::{Command as AccountCommand, PlatformPurposeScope, TokenPurpose};
 use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, RunPhase, ScheduleSpec, TurnOutcome};
 use codepuppy_contracts::entities::{
     AccountEpoch, ApprovalRequestId, AutomationId, CanonicalDirectory, EngineGeneration, EnginePurpose, InboxItemId,
@@ -30,6 +30,8 @@ use codepuppy_contracts::models::{EngineModelFacts, ModelSource, ProviderId};
 use codepuppy_contracts::ports::{ClockPort, SequentialIdMint};
 use codepuppy_contracts::primitives::{AmbiguousCause, EpochFence, LeaseOwner, Redacted};
 use codepuppy_contracts::runtime::{ActivationReason, RuntimeState, StartupPhase};
+use codepuppy_contracts::session::{DefiniteSendError, PromptAdmission, SendFailure};
+use codepuppy_desktop::bindings::gone::GONE_KEY;
 use codepuppy_desktop::composition::engine::{
     EngineAnswer, EngineChild, EngineDemand, EngineHold, EngineInstanceId, EngineSite, EngineStart,
 };
@@ -45,6 +47,7 @@ use codepuppy_permissions::directory_fence::folder_rule;
 use codepuppy_permissions::egress_cua::EgressDestination;
 use codepuppy_permissions::fingerprint::{ApprovalAction, OutboundTransport};
 use codepuppy_permissions::rules::{AccountPartition, PolicyPartition, SavedAt, WorkspacePartition};
+use codepuppy_platform::system::log_files::LogFiles;
 use codepuppy_platform::{HostTarget, ProcessSpec, RunningInstance, host_target};
 use codepuppy_session::SessionTimeline;
 use codepuppy_session::timeline::{
@@ -52,7 +55,7 @@ use codepuppy_session::timeline::{
     TimelineMessage,
 };
 use codepuppy_session::{ControlFailure, EngineControl, EngineControlPort};
-use codepuppy_ui::host::Runtime;
+use codepuppy_ui::host::{Env, PowerEvent, Runtime};
 use codepuppy_ui::{Message, Node};
 use feature_automation::FeatureAction as AutomationAction;
 use feature_conversation::{ApprovalAnswer, FeatureAction as ConversationAction};
@@ -192,6 +195,7 @@ fn a_part_of_the_application_that_is_gone_is_named_in_the_window() {
         ("engine-node-missing", Message::ConversationNodeMissing),
         ("engine-files-missing", Message::ConversationEngineIncomplete),
         ("engine-not-installed", Message::ConversationEngineIncomplete),
+        ("engine-chats-not-copied", Message::ConversationChatsNotCopied),
     ];
     // The engine was whole before, so it is known which models it has.
     host.models_action(window, ModelsAction::TogglePicker).unwrap();
@@ -269,6 +273,61 @@ fn a_running_turn_keeps_the_engine_and_idleness_reclaims_it_without_forgetting_a
     let starts = outside.engine.started();
     assert_eq!(starts.len(), 2);
     assert!(starts[1].generation > starts[0].generation, "every engine has a generation of its own");
+}
+
+/// The platform takes no credential that has ended, and an automation at night has nobody who signs in again.
+#[test]
+fn credentials_are_renewed_before_they_end_and_at_once_after_a_sleep_past_their_end() {
+    const MINUTE: u32 = 60_000;
+    const MODEL_CATALOG: &str = include_str!(
+        "../../../packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v4/fixtures/producer/model-catalog.json"
+    );
+    let root = TempRoot::new("renewed-ahead", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let (host, _window, _rt) = signed_in_host(&root, &outside);
+    // The list of the models is asked for meanwhile, too. What it is answered is not what the issuer says.
+    let models: serde_json::Value = serde_json::from_str(MODEL_CATALOG).unwrap();
+    outside.http.always("/v1/models", &models["value"]);
+    let asked = || outside.http.sent().iter().filter(|sent| sent.url.ends_with("/auth/token")).count();
+    let calls_models = TokenPurpose::platform(PlatformPurposeScope::ModelInvoke);
+    let are_good = || host.account_service().unwrap().credential_for(calls_models).is_ok();
+    let renews = || outside.http.answer(200, &token_response_at(SUBJECT, outside.clock.now_utc().epoch_millis()));
+    let rests = || {
+        for _ in 0..3 {
+            host.poll_background();
+            host.flush_background();
+        }
+    };
+    // Nobody does anything. These are good for the first hour of the test.
+    let until = i64::from(54 * MINUTE) - (outside.clock.now_utc().epoch_millis() - clock().now_utc().epoch_millis());
+    outside.clock.advance_millis(until.try_into().unwrap());
+    rests();
+    assert_eq!(asked(), 1, "the sign-in");
+    outside.clock.advance_millis(MINUTE);
+    renews();
+    rests();
+    assert_eq!(asked(), 2, "once, five minutes ahead");
+    outside.clock.advance_millis(6 * MINUTE);
+    assert!(are_good(), "the first ones ended a minute ago");
+
+    let app = host.open_window(Surface::Conversation).app("Code Puppy (test)");
+    let hears = app.on_power.unwrap();
+    let mut rt = app.headless_runtime((1200.0, 800.0), Env::new(false, 2.0));
+    rests();
+    rt.update(|shell, tx| hears(shell, PowerEvent::WillSleep, tx));
+    outside.clock.advance_millis(8 * 60 * MINUTE);
+    assert!(!are_good());
+    renews();
+    rt.update(|shell, tx| hears(shell, PowerEvent::DidWake { user: true }, tx));
+    // The host does not look at its clock here.
+    let until = Instant::now() + Duration::from_secs(20);
+    while asked() < 3 {
+        assert!(Instant::now() < until, "nobody renews them");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    rests();
+    assert!(are_good());
+    assert_eq!((asked(), account_of(&host).as_deref()), (3, Some(SUBJECT)));
 }
 
 /// ADR-059#runtime: the engine hears every few minutes that a window has a folder open, which keeps the
@@ -373,6 +432,47 @@ fn a_late_answer_finds_the_chat_it_is_for_and_not_the_new_chat_begun_meanwhile()
         // The first chat is there to be gone back to, on the model it was started with.
         host.open_chat_session(window, sent[0].session_id.clone()).unwrap();
         assert_eq!((host.draft(window), host.window_models(window).selected), (String::new(), Some(picked)), "{name}");
+    }
+}
+
+/// The engine gets a chat with its first message. A window that goes back there before it did, or after it
+/// refused that message, finds what was typed there: this is no chat that was deleted.
+#[test]
+fn a_chat_the_engine_did_not_get_yet_is_not_taken_for_a_deleted_one() {
+    for name in ["back-start", "back-answer", "back-refused"] {
+        let root = TempRoot::new(name, BuildChannel::Dev);
+        let outside = Outside::new(CountingEngine::managed());
+        let (host, window, mut rt) = signed_in_host(&root, &outside);
+        host.set_surface(window, Surface::Conversation);
+        let gate = if name == "back-start" { outside.engine.hold_starts() } else { outside.engine.prompts.hold() };
+        let is_refused = name == "back-refused";
+        if is_refused {
+            let failure = SendFailure::definite(DefiniteSendError::SelectionFailed);
+            outside.engine.prompts.admissions.lock().unwrap().push_back(PromptAdmission::Rejected { failure });
+        }
+        press_send(&host, window, "the first chat");
+        poll_until(&host, "the wait", |_| gate.entered() == 1);
+        host.conversation_action(window, ConversationAction::NewChat).unwrap();
+        if is_refused {
+            gate.open();
+            host.flush_background();
+        }
+
+        let directory = host.chat(window).unwrap().directory;
+        let listed = host.session_snapshot().chats_in(&directory, "the first chat");
+        let [first] = listed.as_slice() else { panic!("{name}: {listed:?}") };
+        host.conversation_action(window, ConversationAction::OpenChat(first.session.clone())).unwrap();
+        gate.open();
+        poll_until(&host, "the first prompt", |host| {
+            outside.engine.prompts.submitted().len() == 1 && host.pending_background_jobs() == 0
+        });
+        rt.frame(0.0);
+        assert!(element(&rt, GONE_KEY).is_none(), "{name}: it is there");
+        let left = is_refused.then_some("the first chat");
+        assert_eq!(host.draft(window), left.unwrap_or_default(), "{name}");
+        let snapshot = host.session_snapshot();
+        assert_eq!(snapshot.unsent.of(Some(&first.session)), left, "{name}: and it outlives the application");
+        assert_eq!(snapshot.chats_in(&directory, "the first chat"), listed, "{name}: it is still in the list");
     }
 }
 
@@ -761,11 +861,12 @@ fn reports_about_approvals_and_models_reach_the_host_also_when_the_stream_missed
         directory: Ok(outside.config().workspace.unwrap()),
         event: LiveEvent { generation: start.generation, seq: EventSeq::new(1), event: TimelineEvent::ExecutionIdle },
     });
+    let waits = asked("per_2", "edit", "notes.md");
     *live.approvals.lock().unwrap() =
-        vec![asked("per_1", "webfetch", "https://example.com/a"), asked("per_3", "read", ".env")];
-    let history = HistorySnapshot {
+        vec![asked("per_1", "webfetch", "https://example.com/a"), waits, asked("per_3", "read", ".env")];
+    let history = |seq| HistorySnapshot {
         generation: start.generation,
-        seq: EventSeq::new(9),
+        seq: EventSeq::new(seq),
         messages: Vec::new(),
         execution: HistoryExecution::Idle,
         inbox: Vec::new(),
@@ -773,12 +874,18 @@ fn reports_about_approvals_and_models_reach_the_host_also_when_the_stream_missed
         last_agent: None,
         last_model: None,
     };
-    live.histories.lock().unwrap().insert(session.clone(), history);
+    live.histories.lock().unwrap().insert(session.clone(), history(9));
     live.report(EngineLiveNotification::GapDetected { cursor: None });
     poll_until(&host, "the missed card", |host| host.pending_background_jobs() == 0 && cards(host).len() == 2);
     assert_eq!(cards(&host), ["per_2", "per_3"], "an answered request does not come back from an older read");
     assert_eq!(*live.read.lock().unwrap(), std::slice::from_ref(&session), "one read for one gap");
     assert_eq!(shown(&host, &session).1, Some(ExecutionStatus::Idle));
+
+    // One that the engine does not name any more is over, although nobody said so.
+    *live.approvals.lock().unwrap() = vec![asked("per_3", "read", ".env")];
+    live.histories.lock().unwrap().insert(session.clone(), history(10));
+    live.report(EngineLiveNotification::GapDetected { cursor: None });
+    poll_until(&host, "the end of the other", |host| host.pending_background_jobs() == 0 && cards(host) == ["per_3"]);
 
     // The engine offers another model now.
     let offered = |host: &DesktopHost| match host.models_snapshot().engine.facts {
@@ -825,9 +932,18 @@ fn a_stop_waits_for_no_prompt_and_for_no_full_lane_and_what_a_full_lane_refuses_
     slow.wait_entered(1);
     host.conversation_action(window, ConversationAction::Stop).unwrap();
     let stop = EngineControl::Interrupt { session: session.clone(), turn: None };
+    // The engine took it before the host looks again. That look is also the first one since this engine
+    // started, so it tells the engine which folders are open: work of its own, which the stop waits for as little.
+    let load = |lane| host.runtime_diagnostics().lane_loads()[lane];
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while load("control").unread == 0 {
+        assert!(Instant::now() < deadline, "the stop never ended: {:?}", host.runtime_diagnostics().lane_loads());
+        std::thread::yield_now();
+    }
     poll_until(&host, "the stop", |host| engine.controls.sent() == [stop.clone()] && host.engine_controls().len() == 1);
     assert_eq!(host.engine_controls(), [(stop.clone(), Ok(()))]);
-    assert_eq!((slow.entered(), host.pending_background_jobs()), (1, 1), "the prompt is still being sent");
+    let (prompt, control) = (load("prompt"), load("control"));
+    assert_eq!((slow.entered(), prompt.running, control.held()), (1, 1, 0), "the prompt is still being sent");
     slow.open();
     host.flush_background();
 
@@ -904,6 +1020,46 @@ fn an_engine_process_that_dies_is_replaced_when_something_needs_it_and_not_befor
     let report = engine.registry().shutdown_and_drain(Duration::from_secs(10));
     assert_eq!(report.owned_children_remaining, 0);
     assert!(activator.process(EnginePurpose::Interactive).is_none());
+}
+
+/// The user has it started anew: it ends with the turn it works on, which no idleness would do, and what it
+/// printed is in the log. A log of its own that has become large makes way for a new one.
+#[test]
+fn an_engine_the_user_starts_anew_ends_with_its_turn_and_leaves_what_it_printed_in_the_log() {
+    let (root, folder) = (TempRoot::new("c4-anew", BuildChannel::Dev), TempRoot::new("c4-anew-app", BuildChannel::Dev));
+    let script = protocol_engine() + "\nconsole.error('a word of the engine, token=abcdef')\n";
+    let (activator, _instance) = managed(&root, &folder, &script);
+    let (engine, clock) = lazy(activator.clone());
+    let logs = folder.path.join("logs");
+    engine.registry().diagnostics().write_to(Arc::new(LogFiles::start(&logs, clock).unwrap()));
+    let own_logs = root.path.join("opencode/data/opencode/log");
+    std::fs::create_dir_all(&own_logs).unwrap();
+    std::fs::File::create(own_logs.join("opencode.log")).unwrap().set_len(26 * 1024 * 1024).unwrap();
+
+    let demand = EngineDemand::user("engine.restart");
+    engine.end_running(demand);
+    let first = engine.request_blocking(LeaseOwner::Application, demand).unwrap();
+    let kept: Vec<_> = std::fs::read_dir(&own_logs).unwrap().map(|file| file.unwrap().file_name()).collect();
+    assert!(kept.len() == 1 && kept[0] != "opencode.log", "{kept:?}");
+    let session = SessionId::new("ses_1").unwrap();
+    assert!(engine.turn_started_in(&session, first.ports().generation));
+    let process = activator.process(EnginePurpose::Interactive).unwrap();
+
+    engine.end_running(demand);
+    assert!(engine.running_turns().is_empty(), "the turn ends with its engine");
+    let second = engine.request_blocking(LeaseOwner::Application, demand).unwrap();
+    assert!(second.ports().generation > first.ports().generation, "{second:?}");
+    assert_ne!(activator.process(EnginePurpose::Interactive).unwrap().pid(), process.pid());
+    let left = Command::new("/bin/kill").args(["-0", &process.pid().to_string()]).output().unwrap();
+    assert!(!left.status.success(), "the first one is gone");
+    engine.give_back(second);
+    assert_eq!(engine.registry().shutdown_and_drain(Duration::from_secs(10)).owned_children_remaining, 0);
+
+    engine.registry().diagnostics().log().unwrap().settle(Duration::from_secs(10));
+    let run = std::fs::read_dir(&logs).unwrap().next().unwrap().unwrap().path();
+    let printed = std::fs::read_to_string(run.join("server.log")).unwrap();
+    let words = printed.lines().filter(|line| line.ends_with("a word of the engine, token=[REDACTED]")).count();
+    assert_eq!(words, 2, "{printed}");
 }
 
 #[test]

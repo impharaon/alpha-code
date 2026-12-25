@@ -8,7 +8,7 @@
 //! the data root.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use codepuppy_account::{EnvironmentTier, EnvironmentsV1, ProcessEndpointOverrides, RestoredAccount};
@@ -17,7 +17,7 @@ use codepuppy_contracts::layout::{
     DataRootLayout, EngineStoragePaths, EngineStorageRoots, LayoutError, LayoutKey, ResolvedDataLayout,
 };
 use codepuppy_contracts::ports::{ClockPort, IdMintPort, TimestampedIdMint};
-use codepuppy_contracts::primitives::{MutationFailure, RevisionToken};
+use codepuppy_contracts::primitives::MutationFailure;
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 use codepuppy_engine::{
     EngineConfigFiles, EngineConfigPathError, FileRegistrationSource, PerceptionFiles, ProjectionReport,
@@ -47,18 +47,24 @@ use codepuppy_permissions::directory_fence::ProtectedRoots;
 use codepuppy_session::EngineControlPort;
 
 use crate::application::extensions_host::CustomizationServices;
+use crate::application::system::SystemPorts;
 use crate::application::{DesktopHost, PreviewViewsPort, UserFiles};
 use crate::bindings::account::{AccountGateway, GatewayError, UnavailableAccountGateway, process_endpoints};
 
 pub mod account_link;
+pub mod chats;
 pub mod connectors;
 pub mod egress;
 pub mod engine;
+mod free_places;
 pub mod local;
+mod login_shell;
 pub mod managed_engine;
+mod package_commands;
 mod pinned_files;
 pub mod production;
 pub mod profiles;
+pub(crate) mod system;
 mod terminals;
 pub mod uploads;
 
@@ -288,6 +294,7 @@ impl Composition {
             workspace_fs,
             workspace_disk,
             user_files,
+            system,
             pty,
             customization,
             preview_reader,
@@ -320,6 +327,7 @@ impl Composition {
             memory: Box::new(self.memory.clone()),
             app_state: self.app_state.clone(),
             wiper: self.wiper.clone(),
+            engine_database: self.engine_storage.database.clone(),
             web_surfaces,
             wallet_page,
             catalog_feed,
@@ -339,6 +347,7 @@ impl Composition {
             workspace_fs: workspace_fs.unwrap_or_else(|| Arc::new(LexicalWorkspaces)),
             workspace_disk: workspace_disk.unwrap_or_else(system_disk),
             user_files,
+            system,
             pty,
             account_link,
             diagnostics,
@@ -356,7 +365,17 @@ impl Composition {
         let host = DesktopHost::assemble(parts, config);
         host.connect_capability_editor(self.capability_service());
         if let Some(engines) = engines {
-            engines.answer_with(host.sidecar_answers());
+            let answers = host.sidecar_answers();
+            // Weakly: what runs the connectors holds the engines.
+            let launcher = customization.as_ref().and_then(|services| services.launcher.as_ref()).map(Arc::downgrade);
+            if let Some(launcher) = launcher {
+                let answers = answers.clone();
+                engines.prepare_folders_with(move |folder| {
+                    let (Some(launcher), Some(on)) = (launcher.upgrade(), answers.connectors_on()) else { return };
+                    launcher.prepare(folder, &on);
+                });
+            }
+            engines.answer_with(answers);
         }
         if let Some(desk) = egress_desk {
             host.serve_egress(desk);
@@ -389,9 +408,9 @@ impl<B: NativeWebViewBackend> AccountEpochSink for ManagedWebSurfaceCarrier<B> {
     }
 }
 
-/// Shows the wallet page of the signed-in account's website.
+/// Shows the pages of the signed-in account's website in the window there is for them, the wallet above all.
 pub trait WalletPagePort: Send + Sync {
-    /// `window` asks for it, and waits until it closes its wallet or itself. The website is asked first.
+    /// `window` asks for one, and waits until it closes. The website is asked first.
     fn await_wallet_page(&self, _window: WindowId) {}
     /// Whether `window` still waits for it. Without one that does there is nothing to open.
     fn is_awaited_in(&self, _window: WindowId) -> bool {
@@ -399,19 +418,19 @@ pub trait WalletPagePort: Send + Sync {
     }
     /// Opens it for `window`, if that still waits for it. Never called from a frame.
     fn open_wallet_page(&self, window: WindowId) -> Result<(), GatewayError>;
-    /// Whether the open page is one `window` shows.
-    fn is_shown_in(&self, _window: WindowId) -> bool {
-        true
-    }
     /// Draws the page of `window` in `place`, or nowhere while the window shows no place for it. Called on
-    /// the thread that draws. Returns whether a page of it was loaded or closed since: the account may have
-    /// changed there.
+    /// the thread that draws. Returns whether a page of it was loaded since: the account may have changed
+    /// there.
     fn draw_in(&self, _window: WindowId, _place: Option<(&dyn ViewContainer, SurfaceBounds)>) -> bool {
         false
     }
-    /// Whether a page of the wallet `window` shows could not be loaded. Said once.
+    /// Whether the page `window` was to show could not be loaded, and no other was since. Said once.
     fn take_failure_in(&self, _window: WindowId) -> bool {
         false
+    }
+    /// What the page of `window` is called, if that is new.
+    fn take_title_in(&self, _window: WindowId) -> Option<String> {
+        None
     }
     /// Closes the page of `window`, if it has one.
     fn close_wallet_page(&self, _window: WindowId) {}
@@ -488,6 +507,8 @@ pub struct HostEnvironment {
     pub workspace_disk: Option<FolderDisk>,
     /// What opens the user's files and where they work without a project; nothing unless given.
     pub user_files: UserFiles,
+    /// The release that runs, and what the application does for itself; nothing of it unless given.
+    pub system: SystemPorts,
     /// What runs terminals; `None` leaves every terminal not running.
     pub pty: Option<Arc<dyn PtySupervisor>>,
     /// What the Customization Center needs from outside this process; `None` refuses what needs it
@@ -508,7 +529,8 @@ impl HostEnvironment {
     /// The environment of this build: the system clock and random source, no engine and no
     /// sign-in network connection yet. Process endpoint pins come from `read_variable`.
     pub fn system(read_variable: impl Fn(&str) -> Option<String>) -> HostEnvironment {
-        let clock: Arc<dyn ClockPort> = Arc::new(SystemClock::new());
+        let clock: Arc<dyn ClockPort> =
+            Arc::new(SystemClock::new().on_a_wall(codepuppy_ui::system::local_offset_seconds));
         HostEnvironment {
             clock: Arc::clone(&clock),
             ids: Arc::new(boot_id_mint(clock.as_ref())),
@@ -534,6 +556,7 @@ impl HostEnvironment {
             workspace_fs: None,
             workspace_disk: None,
             user_files: UserFiles::default(),
+            system: SystemPorts::default(),
             pty: None,
             customization: None,
             preview_reader: None,
@@ -581,6 +604,8 @@ pub(crate) struct HostParts {
     pub memory: Box<dyn MemoryPorts>,
     pub app_state: AppStateFileStore,
     pub wiper: DataRootWiper,
+    /// What engines keep, once one ran on the data root.
+    pub engine_database: PathBuf,
     pub web_surfaces: Option<Arc<dyn AccountEpochSink>>,
     pub wallet_page: Option<Arc<dyn WalletPagePort>>,
     pub catalog_feed: Option<Arc<dyn CatalogFeedPort>>,
@@ -604,6 +629,7 @@ pub(crate) struct HostParts {
     pub workspace_fs: Arc<dyn WorkspaceFsPorts>,
     pub workspace_disk: FolderDisk,
     pub user_files: UserFiles,
+    pub system: SystemPorts,
     pub pty: Option<Arc<dyn PtySupervisor>>,
     pub account_link: Option<Arc<AccountLink>>,
     pub diagnostics: Arc<RuntimeDiagnostics>,
@@ -692,6 +718,7 @@ pub struct HostConfig {
     /// Account facts of the current epoch, as the account domain will publish them.
     pub account: AccountFacts,
     pub catalog: CatalogFacts,
+    /// The language while the user picked none.
     pub locale: Locale,
 }
 
@@ -717,11 +744,4 @@ impl codepuppy_settings::Ports for SettingsPortsBox {
     fn quarantine_corrupt(&self, raw: &[u8]) -> Result<(), StorageFailure> {
         self.0.quarantine_corrupt(raw)
     }
-}
-
-/// Short, display-only form of a revision token.
-pub fn short_revision(revision: &RevisionToken) -> String {
-    let text = revision.encode();
-    let digest = text.rsplit(':').next().unwrap_or(&text);
-    digest.chars().take(12).collect()
 }

@@ -32,39 +32,6 @@ impl TimelineRow<'_> {
     }
 }
 
-/// How many rows some messages have.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct RowCount {
-    all: usize,
-    /// Those of them that show reasoning.
-    reasoning: usize,
-}
-
-impl RowCount {
-    fn of(parts: &[TimelinePart]) -> Self {
-        let reasoning = parts.iter().filter(|part| !is_shown(part, false)).count();
-        Self { all: parts.len(), reasoning }
-    }
-
-    const fn plus(self, other: Self) -> Self {
-        Self { all: self.all + other.all, reasoning: self.reasoning + other.reasoning }
-    }
-
-    /// `self`, which includes `other`, without it.
-    const fn minus(self, other: Self) -> Self {
-        Self { all: self.all - other.all, reasoning: self.reasoning - other.reasoning }
-    }
-
-    const fn shown(self, reasoning: bool) -> usize {
-        if reasoning { self.all } else { self.all - self.reasoning }
-    }
-}
-
-/// Whether `part` is a row of a page that shows reasoning or, without `reasoning`, does not.
-const fn is_shown(part: &TimelinePart, reasoning: bool) -> bool {
-    reasoning || !matches!(part.content, PartContent::Reasoning(_))
-}
-
 /// How much was looked at. It is no part of what a timeline says, so timelines are equal without it.
 #[derive(Debug, Default)]
 struct Visits(AtomicU64);
@@ -102,7 +69,7 @@ pub(super) struct Messages {
     /// Where each message is in `list`.
     places: BTreeMap<MessageId, usize>,
     /// Entry `i` sums the rows of the messages from `i & (i + 1)` to `i`.
-    sums: Vec<RowCount>,
+    sums: Vec<usize>,
     visits: Visits,
 }
 
@@ -131,11 +98,11 @@ impl Messages {
     /// Puts `message` after the others and returns its place. There is none of its id yet.
     pub(super) fn push(&mut self, message: TimelineMessage) -> usize {
         let place = self.list.len();
-        let mut sum = RowCount::of(&message.parts);
+        let mut sum = message.parts.len();
         let (first, mut end) = (place & (place + 1), place);
         while end > first {
             self.visits.count(1);
-            sum = sum.plus(self.sums[end - 1]);
+            sum += self.sums[end - 1];
             end &= end - 1;
         }
         self.visits.count(1 + message.parts.len());
@@ -148,15 +115,15 @@ impl Messages {
     /// Has `change` change the message at `place`, but for its id, and counts its rows again.
     pub(super) fn edit<T>(&mut self, place: usize, change: impl FnOnce(&mut TimelineMessage) -> T) -> Option<T> {
         let message = self.list.get_mut(place)?;
-        let before = RowCount::of(&message.parts);
+        let before = message.parts.len();
         let changed = change(message);
-        let after = RowCount::of(&message.parts);
-        self.visits.count(1 + after.all);
+        let after = message.parts.len();
+        self.visits.count(1 + after);
         if before != after {
             let mut entry = place;
             while let Some(sum) = self.sums.get_mut(entry) {
                 self.visits.count(1);
-                *sum = sum.minus(before).plus(after);
+                *sum = *sum - before + after;
                 entry |= entry + 1;
             }
         }
@@ -182,23 +149,23 @@ impl Messages {
     }
 
     /// The rows of the messages before `place`.
-    fn before(&self, place: usize) -> RowCount {
-        let (mut sum, mut end) = (RowCount::default(), place.min(self.sums.len()));
+    fn before(&self, place: usize) -> usize {
+        let (mut sum, mut end) = (0, place.min(self.sums.len()));
         while end > 0 {
             self.visits.count(1);
-            sum = sum.plus(self.sums[end - 1]);
+            sum += self.sums[end - 1];
             end &= end - 1;
         }
         sum
     }
 
-    /// The message that has row `row` and which of its shown rows that is; the end of the list when there
+    /// The message that has row `row` and which of its rows that is; the end of the list when there
     /// are not as many.
-    fn at(&self, row: usize, reasoning: bool) -> (usize, usize) {
+    fn at(&self, row: usize) -> (usize, usize) {
         let (mut place, mut left) = (0, row);
         let mut step = self.sums.len().checked_ilog2().map_or(0, |depth| 1 << depth);
         while step > 0 {
-            if let Some(sum) = self.sums.get(place + step - 1).map(|sum| sum.shown(reasoning)) {
+            if let Some(sum) = self.sums.get(place + step - 1).copied() {
                 self.visits.count(1);
                 if sum <= left {
                     left -= sum;
@@ -211,7 +178,7 @@ impl Messages {
     }
 }
 
-/// What a page shows. Reasoning has rows only for a page with `reasoning`.
+/// What a page shows: each part is a row.
 impl SessionTimeline {
     /// The messages, the first one first. Only those that are taken are looked at.
     pub fn from_the_first(&self) -> impl Iterator<Item = &TimelineMessage> {
@@ -226,38 +193,33 @@ impl SessionTimeline {
         of_turn.map(|(_, message)| message)
     }
 
-    pub fn row_count(&self, reasoning: bool) -> usize {
-        self.messages.before(self.messages.list.len()).shown(reasoning)
+    pub fn row_count(&self) -> usize {
+        self.messages.before(self.messages.list.len())
     }
 
     /// The rows `wanted`, in order: no other part is read but those beside them in their messages.
-    pub fn rows(&self, wanted: Range<usize>, reasoning: bool) -> Vec<TimelineRow<'_>> {
-        let (place, skipped) = self.messages.at(wanted.start, reasoning);
+    pub fn rows(&self, wanted: Range<usize>) -> Vec<TimelineRow<'_>> {
+        let (place, skipped) = self.messages.at(wanted.start);
         let visits = &self.messages.visits;
         let messages = self.messages.list.iter().skip(place).inspect(|_| visits.count(1));
         let parts = messages.flat_map(|message| message.parts.iter().map(move |part| TimelineRow { message, part }));
-        let shown = parts.inspect(|_| visits.count(1)).filter(|row| is_shown(row.part, reasoning));
-        shown.skip(skipped).take(wanted.len()).collect()
+        parts.inspect(|_| visits.count(1)).skip(skipped).take(wanted.len()).collect()
     }
 
     /// The first row in view for `anchor`. `None` keeps the newest rows in view, as does a pinned message
     /// that left the timeline.
-    pub fn first_row(&self, anchor: &ScrollAnchor, reasoning: bool) -> Option<usize> {
+    pub fn first_row(&self, anchor: &ScrollAnchor) -> Option<usize> {
         let ResolvedAnchor::Message { index, offset_px } = self.resolve_anchor(anchor) else { return None };
         let parts = &self.messages.list.get(index)?.parts;
         let above = usize::try_from(offset_px.saturating_neg() / ROW_PX).unwrap_or(0);
-        let above = &parts[..above.min(parts.len().saturating_sub(1))];
-        self.messages.visits.count(above.len());
-        Some(self.messages.before(index).plus(RowCount::of(above)).shown(reasoning))
+        Some(self.messages.before(index) + above.min(parts.len().saturating_sub(1)))
     }
 
     /// The anchor that keeps `row` first in view.
-    pub fn anchor_at(&self, row: usize, reasoning: bool) -> ScrollAnchor {
-        let (place, row) = self.messages.at(row, reasoning);
+    pub fn anchor_at(&self, row: usize) -> ScrollAnchor {
+        let (place, row) = self.messages.at(row);
         let Some(message) = self.messages.list.get(place) else { return ScrollAnchor::FollowTail };
-        self.messages.visits.count(message.parts.len());
-        let mut shown = message.parts.iter().enumerate().filter(|(_, part)| is_shown(part, reasoning));
-        let above = shown.nth(row).map_or(0, |(part, _)| i32::try_from(part).unwrap_or(i32::MAX));
+        let above = i32::try_from(row).unwrap_or(i32::MAX);
         let offset_px = above.saturating_mul(ROW_PX).saturating_neg();
         ScrollAnchor::PinnedMessage { message_id: message.id.clone(), offset_px }
     }

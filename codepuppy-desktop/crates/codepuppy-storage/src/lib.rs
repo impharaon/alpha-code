@@ -6,6 +6,7 @@ pub mod account_store;
 pub mod app_store;
 pub mod approval_journal;
 pub mod capability_store;
+pub mod chats;
 pub mod custom_providers_document;
 pub mod data_wipe;
 pub mod domain_stores;
@@ -42,8 +43,8 @@ pub use domain_stores::{
     CustomProvidersFileStore, ExtensionRuntimeSnapshotStore, PolicyDocument, PolicyJsonStores, UnsentTextsFileStore,
 };
 pub use engine_inputs::{EngineInputFiles, PublishedRoute};
-pub use engine_paths::{EngineStorageError, EngineStorageInput, engine_xdg_roots, resolve_engine_storage_paths};
-pub use io::{WriteHardening, read_raw, write_durable};
+pub use engine_paths::{EngineStorageError, EngineStorageInput, resolve_engine_storage_paths};
+pub use io::{WriteHardening, classify, read_raw, write_durable, written_at};
 pub use layout::{cloud_state_path, is_retired_in_native, relative_path, resolve_data_layout, writable_path};
 pub use memory_store::{MemoryFileStore, data_root_memory_dir, user_memory_dir};
 pub use packages_db::{

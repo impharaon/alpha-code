@@ -98,6 +98,14 @@ impl EngineConnectionHandle {
         Ok(paths.filter(|path| !matches!(*path, "" | "/")).map(str::to_owned).collect())
     }
 
+    /// What the chat of a subagent is called that the command `name` of `folder` starts: as the command is
+    /// described, or else by its name.
+    pub(crate) fn command_title(&self, folder: &str, name: &str) -> Result<Option<String>, EngineReadError> {
+        let commands = self.listed_in(folder, &["api", "command"])?;
+        let command = commands.iter().find(|command| text(command, "name") == Some(name));
+        Ok(command.map(|command| text(command, "description").unwrap_or(name).to_owned()))
+    }
+
     /// What a message in `folder` calls by `name`. Nothing found is an answer only once the folder has its
     /// plugins, which bring some of them.
     pub(crate) fn called_in(&self, folder: &str, name: &str) -> Result<Option<CallKind>, EngineReadError> {

@@ -645,6 +645,49 @@ pub fn decode_byok_catalog_v2(text: &str) -> Result<ByokCatalogV2, CatalogWireEr
     Ok(ByokCatalogV2 { catalog_version: wire.catalog_version, published_at: wire.published_at, providers })
 }
 
+/// The list of direct providers this build comes with, for the time before a newer one was fetched.
+pub fn packaged_byok_catalog() -> Option<ByokCatalogV2> {
+    decode_byok_catalog_v2(include_str!("../assets/byok-catalog.json")).ok().map(ByokCatalogV2::with_adapters_only)
+}
+
+impl PlatformCatalogV4 {
+    /// The model that is called `id`.
+    pub fn model(&self, id: &str) -> Option<&PlatformModelV4> {
+        self.models.iter().find(|model| model.id.as_str() == id)
+    }
+}
+
+impl ByokCatalogEntryV2 {
+    /// The model that is called `id`.
+    pub fn model(&self, id: &str) -> Option<&ByokModelV2> {
+        self.models.iter().find(|model| model.id.as_str() == id)
+    }
+
+    /// The one a test of the provider asks.
+    pub fn tested(&self) -> Option<&ModelId> {
+        self.models.first().map(|model| &model.id)
+    }
+}
+
+impl ByokCatalogV2 {
+    /// The provider that is called `id`.
+    pub fn provider(&self, id: &str) -> Option<&ByokCatalogEntryV2> {
+        self.providers.iter().find(|provider| provider.id.as_str() == id)
+    }
+
+    /// Without the providers this build has no adapter for: no key of theirs could go anywhere.
+    fn with_adapters_only(mut self) -> Self {
+        self.providers.retain(|provider| byok_adapter(provider.id.as_str()).is_some());
+        self
+    }
+
+    /// This list as it is taken in the place of `current`; `None` when it is not newer than that one.
+    pub fn in_place_of(self, current: Option<&Self>) -> Option<Self> {
+        let is_newer = current.is_none_or(|current| self.catalog_version > current.catalog_version);
+        is_newer.then(|| self.with_adapters_only())
+    }
+}
+
 // ── projection onto the resolution inputs ───────────────────────────────────────────────────
 
 /// BYOK catalog providers that have a built-in adapter, with their per-model variant names.

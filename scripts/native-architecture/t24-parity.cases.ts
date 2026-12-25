@@ -3,7 +3,7 @@
 // suite prove the same ones.
 import { describe, expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
-import { dirname, join } from "node:path"
+import { basename, dirname, join } from "node:path"
 import {
   IPC_FAMILIES,
   NEEDED,
@@ -22,16 +22,64 @@ import {
   nativeCommands,
   packageErrors,
   READINESS,
+  type Records,
+  REGISTRY,
   RUNTIME,
+  UNPROVEN,
+  UPGRADE,
+  citedCases,
+  runsHere,
   says,
-  shownOnCandidate,
   verifyT24Parity,
 } from "./verify-t24-parity"
+import { INPUTS, inputsAt } from "../native-package/inputs"
 import { registeredTests } from "./ts-tests"
 import { AUTHORITIES, type Binding, CALLBACKS, COMMANDS, IPC, SURFACES, UPSTREAM } from "./t24-bindings"
 import { FRONTEND_SURFACE_MANIFEST } from "../../packages/ui-mac/src/shared/frontend-surface-manifest"
 
-const readiness = JSON.parse(readFileSync(join(import.meta.dir, "../..", READINESS), "utf8"))
+const ROOT = join(import.meta.dir, "../..")
+const readiness = JSON.parse(readFileSync(join(ROOT, READINESS), "utf8"))
+
+const SCENARIOS = "codepuppy-desktop/tests/scenarios"
+const JOURNEY = `${SCENARIOS}/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one`
+/** What is done to a record, by the end of its path; `*` is done to the candidate every one of them names. */
+type Changes = Record<string, (facts: any) => void>
+const every = (change: (candidate: any) => void): Changes => ({ "*": change })
+/** The ids a candidate had whose inputs have gone on since, and what one names that knew of two folders only. */
+const OLD = Object.fromEntries(Object.keys(inputsAt(ROOT, "HEAD")).map((path) => [path, "1".repeat(40)]))
+const PAIR = ({ productTrees }: any) => ({ "codepuppy-desktop": productTrees["codepuppy-desktop"], packages: productTrees.packages })
+/** The records as the command leaves them that proves a candidate built from this commit: every case is in them, and it ran. */
+function provenHere() {
+  const here = inputsAt(ROOT, "HEAD")
+  const sourceCommit = Bun.spawnSync(["git", "rev-parse", "HEAD"], { cwd: ROOT }).stdout.toString().trim()
+  const made = { sourceCommit, productTrees: here, changedInputs: [] }
+  const said = { ...readiness.candidate, ...made }
+  const run = (name: string) => ({ [`${SCENARIOS}/${name}`]: "ok" })
+  const cases: Record<string, Record<string, string>> = {
+    "t22-evidence.json": { [JOURNEY]: "ok" },
+    "t25-benchmarks.json": run("candidate_runtime_benchmarks.rs::a_run_measures_every_duration_and_counts_every_invariant_as_zero"),
+    "t24-cases.json": Object.fromEntries(citedCases().map((test) => [test, "ok"])),
+  }
+  const records = (changes: Changes = {}, lies: Records["here"] = here): Records => {
+    const read = new Map<string, any>()
+    return {
+      here: lies,
+      read: (file) => {
+        if (read.has(file)) return read.get(file)
+        const name = basename(file)
+        const facts = name === "t24-cases.json" ? { candidate: { ...said } } : JSON.parse(readFileSync(join(ROOT, file), "utf8"))
+        if (cases[name]) facts.cases = { ...cases[name] }
+        const candidate = facts.platforms?.["macOS-arm64"]?.candidate ?? facts.candidate ?? facts
+        Object.assign(candidate, made)
+        changes["*"]?.(candidate)
+        changes[name]?.(facts)
+        read.set(file, facts)
+        return facts
+      },
+    }
+  }
+  return { here, said, records }
+}
 
 const names = T24_MUTATIONS.map((mutation) => mutation.name)
 
@@ -51,7 +99,6 @@ describe("the manifest on this checkout", () => {
       activeAuthorities: 88,
       previouslyGapped20: { total: 20 },
       previouslyStatic59: { total: 59 },
-      ep14CorrectionsVerified: true,
     })
     expect(summary.entrypoints).toBe(summary.ipcCapabilities + summary.commands + summary.systemCallbacks)
   })
@@ -96,8 +143,8 @@ describe("the manifest on this checkout", () => {
     expect(gap(T24_MANIFEST.ipc, "ipc.wallet")).toContain("WalletSession")
     expect(gap(T24_MANIFEST.ipc, "ipc.web-surface")).toMatch(/HtmlPreviewSandbox.*McpAppSandbox.*WebView2/)
     expect(gap(T24_MANIFEST.ipc, "ipc.runner")).toContain("launchd")
-    expect(gap(T24_MANIFEST.ipc, "ipc.egress")).toContain("originalProxyEnvironment")
-    expect(gap(T24_MANIFEST.ipc, "ipc.extensions")).toContain("unserved_shell")
+    expect(gap(T24_MANIFEST.ipc, "ipc.egress")).toContain("`https://` 代理")
+    expect(gap(T24_MANIFEST.ipc, "ipc.extensions")).toContain("`uvx`")
     // Compared by value: `toMatchObject` of Bun writes a matcher into the object it is given, which is everybody's manifest.
     const onboarding = T24_MANIFEST.surfaces.find((entry) => entry.id === "overlay.onboarding")
     expect(onboarding?.status).toBe("justified-not-applicable")
@@ -276,41 +323,110 @@ describe("the negative checks", () => {
   })
 
   test("a run counts for the candidate it passed on and for no other", () => {
-    const scenarios = "codepuppy-desktop/tests/scenarios"
-    const journey = `${scenarios}/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one`
+    const { said, records } = provenHere()
     const program = "scripts/native-package/verify-candidate.ts::codepuppy-identity.md"
-    const one = { sourceCommit: "a", bundleSha256: "b0078087", platform: "macOS-arm64", engine: "2.2.5" }
-    const rebuilt = { ...one, bundleSha256: "3086249b" }
-    const ran = (status: string) => () => ({
-      status,
-      candidate: one,
-      platforms: { "macOS-arm64": { status, candidate: one } },
-    })
-    expect(shownOnCandidate(journey, one, ran("passed"))).toBe("⑥")
-    expect(shownOnCandidate(journey, one, ran("failed"))).toBeNull()
-    expect(shownOnCandidate(journey, { ...one, sourceCommit: "b" }, ran("passed"))).toBeNull()
-    expect(shownOnCandidate(program, one, ran("verified-detached-candidate"))).toBe("⑦")
-    expect(shownOnCandidate(program, one, ran("unverified"))).toBeNull()
+    expect(runsHere(said, records())(JOURNEY)).toBe("ok")
+    expect(runsHere(said, records())(program)).toBe("ok")
+    expect(runsHere({ ...said, sourceCommit: "b" }, records())(JOURNEY)).toBeNull()
+    expect(runsHere(said, records({ "g10-evidence.json": ({ platforms }) => (platforms["macOS-arm64"].status = "unverified") }))(program)).toBe("FAILED")
     // The same source, built again, is another package, and so is one for another system or with another engine or build of it.
-    for (const other of [
-      rebuilt,
-      { ...one, platform: "windows-x64" },
-      { ...one, engine: "2.6.7" },
-      { ...one, buildId: "native267" },
-      { ...one, sdkMode: "rust-ai" },
-    ]) {
-      expect(shownOnCandidate(journey, other, ran("passed"))).toBeNull()
-      expect(shownOnCandidate(program, other, ran("verified-detached-candidate"))).toBeNull()
-    }
+    for (const other of [{ bundleSha256: "3086249b" }, { platform: "windows-x64" }, { engine: "2.2.5" }, { buildId: "native267RustAi" }, { sdkMode: "rust" }])
+      for (const test of [JOURNEY, program]) expect(runsHere({ ...said, ...other }, records())(test)).toBeNull()
     // Nor does it count for what stands beside it in the same file.
     for (const other of [
-      `${scenarios}/candidate_core_journey.rs`,
-      `${scenarios}/candidate_core_journey.rs::another_test`,
-      `${scenarios}/candidate_runtime_benchmarks.rs::a_failed_look_at_the_sockets_is_an_error_and_not_zero`,
-      `${scenarios}/hc05_full_journey.rs::one_user_goes_from_the_first_start_to_a_scheduled_run`,
+      JOURNEY.split("::")[0]!,
+      `${JOURNEY.split("::")[0]}::another_test`,
+      `${SCENARIOS}/candidate_runtime_benchmarks.rs::a_failed_look_at_the_sockets_is_an_error_and_not_zero`,
       "scripts/native-package/verify-candidate.ts::another",
     ])
-      expect(shownOnCandidate(other, one, () => ({ ...ran("passed")(), raw: [{}] }))).toBeNull()
+      expect(runsHere(said, records())(other)).toBe("never ran")
+  })
+
+  test("everything that ran on a candidate made from what lies here counts for what it claims", () => {
+    const { said, records } = provenHere()
+    const { errors, summary } = verifyT24Parity(undefined, said, records())
+    expect(errors).toEqual([])
+    expect(summary.candidate).toMatchObject({ current: true, unproven: 0, entries: 194 })
+    const claimed = [...T24_MANIFEST.surfaces, ...T24_MANIFEST.ipc, ...T24_MANIFEST.commands, ...T24_MANIFEST.systemCallbacks]
+    expect(Object.values(summary.levels)).toHaveLength(new Set(claimed.map((entry) => entry.evidenceLevel)).size)
+    for (const counted of [summary.levels, summary.status, summary.upstreamLevels, summary.authorityLevels]) expect(counted).not.toHaveProperty(UNPROVEN)
+    expect(summary.ep14Corrections).toEqual({ verified: 4 })
+  })
+
+  // The product goes on, or another candidate is looked at: what a record says stays true of its own package, and nothing here counts by it.
+  test.each<[string, (made: ReturnType<typeof provenHere>) => { said?: object; change?: Changes; here?: Record<string, string> | null }]>([
+    ["an old record, whose inputs are not those that lie here", ({ said }) => ({ said: { ...said, productTrees: OLD }, change: every((one) => (one.productTrees = OLD)) })],
+    ["a record that does not name its inputs", ({ said }) => ({ said: { ...said, productTrees: PAIR(said) }, change: every((one) => (one.productTrees = PAIR(said))) })],
+    ["a record of the other variant of the same source", ({ said }) => {
+      const variant = { buildId: "native267RustAi", sdkMode: "rust" }
+      const ran = { "t25-benchmarks.json": ({ raw }: any) => raw.forEach((run: any) => Object.assign(run.ran, variant)) }
+      return { said: { ...said, ...variant }, change: { ...every((one) => Object.assign(one, variant)), ...ran } }
+    }],
+    ["one input that is another since, at the same commit", ({ here }) => ({ here: { ...here, "bun.lock": "0".repeat(40) } })],
+    ["a change that is in no commit", () => ({ here: null })],
+    ["a run with a test program that is not the one of the candidate", () => ({ change: every((one) => (one.changedInputs = [JOURNEY.split("::")[0]])) })],
+  ])("%s: every entry reads that it is not proven, and none is an error", (_, change) => {
+    const made = provenHere()
+    const { said = made.said, change: changes, here = made.here } = change(made)
+    const { errors, summary } = verifyT24Parity(undefined, said, made.records(changes, here))
+    expect(errors.filter((error) => !error.startsWith("candidate."))).toEqual([])
+    const rows = [...T24_MANIFEST.surfaces, ...T24_MANIFEST.ipc, ...T24_MANIFEST.commands, ...T24_MANIFEST.systemCallbacks, ...T24_MANIFEST.upstreamGroups]
+    const without = rows.filter((entry) => !entry.provenBy).length
+    expect(summary.candidate.unproven).toBe(rows.length - without + T24_MANIFEST.authorities.length)
+    expect(Object.keys(summary.levels).toSorted()).toEqual(["②", UNPROVEN].toSorted())
+    expect(summary.levels[UNPROVEN]).toBeGreaterThan(80)
+    expect(summary.upstreamLevels).toEqual({ [UNPROVEN]: 11 })
+    expect(summary.authorityLevels).toEqual({ [UNPROVEN]: 88 })
+    expect(summary.ep14Corrections).toEqual({ [UNPROVEN]: 4 })
+  })
+
+  test("what carries out a decision is among the inputs, wherever it lies", () => {
+    const { entries } = JSON.parse(readFileSync(join(ROOT, REGISTRY), "utf8"))
+    const files = entries.filter((entry: any) => !entry.retired).map((entry: any) => entry.mechanism.file)
+    expect(files.filter((file: string) => !INPUTS.some((path) => file === path || file.startsWith(`${path}/`)))).toEqual([])
+  })
+
+  test("the content of the inputs says whether a record is of here, and the commit does not", () => {
+    const { said, records } = provenHere()
+    // Squashed: another commit with the same content.
+    const squashed = { ...said, sourceCommit: "0".repeat(40) }
+    const { summary } = verifyT24Parity(undefined, squashed, records(every((one) => (one.sourceCommit = squashed.sourceCommit))))
+    expect(summary.candidate).toMatchObject({ current: true, unproven: 0 })
+  })
+
+  test("a case that was renamed, left out or never ran proves nothing, and is named", () => {
+    const { said, records } = provenHere()
+    const { provenBy } = T24_MANIFEST.surfaces.find((entry) => entry.id === "route.directory")!
+    const judged = (change: Changes, manifest?: T24Manifest) => verifyT24Parity(manifest, said, records(change))
+    const cases = (change: (cases: Record<string, string>) => void): Changes => ({ "t24-cases.json": (facts) => change(facts.cases) })
+    for (const [change, became] of [
+      [cases((all) => (all[provenBy!] = "ignored")), "ignored"],
+      [cases((all) => (all[provenBy!] = "FAILED")), "FAILED"],
+      [cases((all) => delete all[provenBy!]), "never ran"],
+      // The record has it under the name it had.
+      [cases((all) => ((all[`${provenBy}_as_it_was_called`] = "ok"), delete all[provenBy!])), "never ran"],
+      [{ "t24-cases.json": (facts) => delete facts.cases }, "never ran"],
+    ] as const) {
+      const { errors, summary } = judged(change)
+      expect(errors).toContain(`surface route.directory rests on ${provenBy}, and the record of this candidate has it as ${became}`)
+      expect(summary.levels[UNPROVEN]).toBeGreaterThan(0)
+    }
+    // The run on the candidate is held to its name like the others.
+    const { errors, summary } = judged({ "t22-evidence.json": (facts) => (facts.cases = { [`${JOURNEY}_of_old`]: "ok" }) })
+    expect(errors).toContain(`surface overlay.settings rests on ${JOURNEY}, and the record of this candidate has it as never ran`)
+    expect(summary.levels).not.toHaveProperty("⑥")
+    // A decision rests on every proof that is registered for it.
+    const proof = citedCases().find((test) => test.endsWith("::capture publishes live bytes and replaces terminal output"))!
+    const decision = judged(cases((all) => (all[proof] = "skipped")))
+    expect(decision.errors).toEqual([`authority secrets-output-capture rests on ${proof}, and the record of this candidate has it as skipped`])
+    expect(decision.summary.authorityLevels[UNPROVEN]).toBe(1)
+  })
+
+  test("a correction of EP-14 counts as long as what it is about does", () => {
+    const { said, records } = provenHere()
+    const proof = citedCases().find((test) => T24_MANIFEST.authorities.some((row) => row.id === "tool-policy-partitions" && row.provenBy === test))
+    const { summary } = verifyT24Parity(undefined, said, records({ "t24-cases.json": ({ cases }) => (cases[proof!] = "FAILED") }))
+    expect(summary.ep14Corrections).toEqual({ verified: 3, [UNPROVEN]: 1 })
   })
 
   test("a full clone without a commit the comparison needs is an error, and a shallow one is held to the files", () => {
@@ -327,15 +443,15 @@ describe("the negative checks", () => {
   })
 
   test("a candidate without its commit or its trees is an error, and so are trees that are not those of the commit", () => {
-    const { sourceCommit, productTrees, bundleSha256, platform, engine } = readiness.candidate
+    const { sourceCommit, productTrees, bundleSha256, platform, engine, buildId, sdkMode } = readiness.candidate
     // What it is no candidate of is said first; the rows that rest on it fall with it.
     const errors = (said: object | null) =>
       verifyT24Parity(undefined, said && { platform, engine, ...said }).errors.filter((error) =>
         error.startsWith("candidate."),
       )
-    expect(verifyT24Parity(undefined, { sourceCommit, productTrees, bundleSha256, platform, engine }).errors).toEqual(
-      [],
-    )
+    expect(
+      verifyT24Parity(undefined, { sourceCommit, productTrees, bundleSha256, platform, engine, buildId, sdkMode }).errors,
+    ).toEqual([])
     for (const bad of [
       undefined,
       null,
@@ -387,15 +503,15 @@ describe("the negative checks", () => {
   test("a package built again from the same source keeps nothing that ran on the first one", () => {
     const rebuilt = "3086249b".padEnd(64, "0")
     const { errors } = verifyT24Parity(undefined, { ...readiness.candidate, bundleSha256: rebuilt })
-    for (const file of ["t22-evidence.json", "t25-benchmarks.json", "g10-evidence.json"])
+    for (const file of ["t22-evidence.json", "t25-benchmarks.json", "g10-evidence.json", "upgrade-evidence.json"])
       expect(errors).toContainEqual(
-        expect.stringMatching(new RegExp(`${file} is of the bundleSha256 b0078087\\w+, and .* speaks of ${rebuilt}`)),
+        expect.stringMatching(new RegExp(`${file} is of the bundleSha256 ${readiness.candidate.bundleSha256}, and .* speaks of ${rebuilt}`)),
       )
   })
 
   test("the candidate of another system has none of the runs", () => {
     const { errors } = verifyT24Parity(undefined, { ...readiness.candidate, platform: "windows-x64" })
-    for (const file of ["t22-evidence.json", "t25-benchmarks.json", "g10-evidence.json"])
+    for (const file of ["t22-evidence.json", "t25-benchmarks.json", "g10-evidence.json", "upgrade-evidence.json"])
       expect(errors).toContainEqual(
         expect.stringMatching(new RegExp(`${file} is of the platform macOS-arm64, and .* speaks of windows-x64`)),
       )
@@ -413,7 +529,11 @@ describe("the negative checks", () => {
     // One of the three is replaced, and the report about them is not.
     expect(errors("t25-benchmarks.json", ({ candidate }) => (candidate.bundleSha256 = "3".repeat(64)))).toEqual([
       expect.stringContaining(`${folder}/t25-benchmarks.json is of the bundleSha256 3333`),
+      expect.stringContaining("t25-benchmarks.json 30 runs were of the package"),
     ])
+    expect(errors("upgrade-evidence.json", (facts) => delete facts.candidate)).toContainEqual(
+      expect.stringMatching(/upgrade-evidence\.json is of the bundleSha256 undefined, and /),
+    )
     expect(errors("t22-evidence.json", ({ candidate }) => (candidate.sourceCommit = "3".repeat(40)))).toEqual([
       expect.stringContaining(`${folder}/t22-evidence.json is of the sourceCommit 3333`),
     ])
@@ -421,8 +541,8 @@ describe("the negative checks", () => {
       expect.stringMatching(/t22-evidence\.json is of the platform windows-x64, and .* speaks of macOS-arm64$/),
     ])
     // The engine is what most of the numbers are about, and the manifest inside of the package says which one it is.
-    for (const file of [`${folder}/t25-benchmarks.json`, `${folder}/t22-evidence.json`, RUNTIME])
-      for (const [name, value] of Object.entries({ engine: "2.6.7", buildId: "native267RustAi", sdkMode: "rust-ai" }))
+    for (const file of [`${folder}/t25-benchmarks.json`, `${folder}/t22-evidence.json`, RUNTIME, UPGRADE])
+      for (const [name, value] of Object.entries({ engine: "2.2.5", buildId: "native267RustAi", sdkMode: "rust" }))
         expect(errors(file, (facts) => ((facts.candidate ?? facts)[name] = value))).toContainEqual(
           expect.stringMatching(
             new RegExp(`${file} is of the ${name} ${value}, and .*readiness-report.json speaks of`),

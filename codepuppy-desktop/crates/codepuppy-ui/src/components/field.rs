@@ -413,7 +413,7 @@ impl Part for TextArea {
             font: font.lh(line),
             ink: if self.is_enabled { palette.text_primary } else { palette.text_disabled },
             padding: [8.0, 10.0, 8.0, 10.0],
-            least: (line * f32::from(self.rows) + 16.0).max(if self.rows >= 3 { 72.0 } else { 0.0 }),
+            least: (line * f32::from(self.rows) + 16.0).max(72.0),
         });
         let frame = Frame::new(palette, self.is_enabled, self.error.is_some());
         let count = self.most.map(|most| {
@@ -438,6 +438,7 @@ pub struct SearchField {
     pub preedit: Option<String>,
     pub placeholder: Option<ChoiceLabel>,
     pub keys: Option<String>,
+    pub width: Option<u16>,
     pub is_pill: bool,
     pub is_in_panel: bool,
     pub clear: Option<UiIntent>,
@@ -455,6 +456,7 @@ impl SearchField {
             preedit: None,
             placeholder: None,
             keys: None,
+            width: None,
             is_pill: false,
             is_in_panel: false,
             clear: None,
@@ -466,6 +468,8 @@ impl SearchField {
     with! {
         /// Shown while there is no text.
         fn placeholder(words: impl Into<OptionalLabel>) => placeholder = words.into().0;
+        /// How wide it is; without it, what its neighbours leave.
+        fn width(points: u16) => width = Some(points);
         /// The shortcut that brings the keyboard here (`"Mod+K"`), shown while there is no text.
         fn keys(combo: impl Into<String>) => keys = Some(combo.into());
         /// Round at both ends.
@@ -501,7 +505,7 @@ impl Part for SearchField {
     }
 
     fn width(&self) -> Width {
-        Width::Rest
+        if self.width.is_some() { Width::Own } else { Width::Rest }
     }
 
     fn draw(&self, draw: &Draw<'_>) -> El {
@@ -561,7 +565,11 @@ impl Part for SearchField {
             is_invalid: false,
         };
         let lead = row().pl(10.0).child(icon(IconName::Search, 14.0, palette.text_muted));
-        frame.drawn(palette, &self.key, [lead, text.grow(1.0).shrink()].into_iter().chain(end).collect())
+        let field = frame.drawn(palette, &self.key, [lead, text.grow(1.0).shrink()].into_iter().chain(end).collect());
+        match self.width {
+            Some(width) => field.w(f32::from(width)),
+            None => field,
+        }
     }
 }
 

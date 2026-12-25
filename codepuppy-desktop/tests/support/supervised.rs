@@ -3,6 +3,9 @@
 //! view knows of the disk, ends that run if it hangs and removes the home afterwards.
 #![allow(dead_code)]
 
+#[path = "home.rs"]
+mod home;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, exit};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -16,10 +19,15 @@ const PATIENCE: Duration = Duration::from_secs(150);
 /// The cases among `names` this run was asked for, and its home. The supervisor never returns from here,
 /// nor does a run that was asked for none of them or only for their names.
 pub fn begin(names: &[&'static str]) -> (Vec<&'static str>, PathBuf) {
+    begin_as(names, |_| Command::new(std::env::current_exe().unwrap()))
+}
+
+/// The same where `program` says how the run starts, with the home it gets.
+pub fn begin_as(names: &[&'static str], program: impl Fn(&Path) -> Command) -> (Vec<&'static str>, PathBuf) {
     let (chosen, words) = chosen(names);
     match std::env::var_os(HOME) {
         Some(home) => (chosen, PathBuf::from(home)),
-        None => exit(supervise(&words, |_| Command::new(std::env::current_exe().unwrap()))),
+        None => exit(supervise(&words, program)),
     }
 }
 
@@ -92,7 +100,7 @@ fn chosen(names: &[&'static str]) -> (Vec<&'static str>, Vec<String>) {
 
 /// Has `run` start in `home`, which is all the system's web view knows of the disk.
 pub fn at_home<'a>(run: &'a mut Command, home: &Path) -> &'a mut Command {
-    run.envs([(HOME, home), ("CFFIXED_USER_HOME", home)])
+    home::live_in(run.env(HOME, home), home)
 }
 
 fn supervise(words: &[String], program: impl Fn(&Path) -> Command) -> i32 {

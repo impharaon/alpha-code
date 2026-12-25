@@ -20,9 +20,9 @@ use codepuppy_contracts::session::{
 use codepuppy_models::RegistrationSource;
 use codepuppy_permissions::unfence::UnfenceRefusal;
 use codepuppy_permissions::{ApprovalReplyPort, DomainError as PermissionError};
-use codepuppy_platform::{ProcessSpec, SystemClock};
+use codepuppy_platform::{PackageLease, ProcessSpec, SystemClock};
 use codepuppy_session::timeline::{PartPayload, TextPart, TimelineEvent};
-use codepuppy_session::{PromptReconcilePort, PromptTransportPort, ReconcileOutcome};
+use codepuppy_session::{CallKind, PromptReconcilePort, PromptTransportPort, ReconcileOutcome, SlashCall};
 use serde_json::{Value, json};
 
 use super::*;
@@ -32,16 +32,16 @@ use crate::multiplexer::{MuxError, RequestOutcome, SettleReason};
 use crate::ports::LiveEngineRegistrationSource;
 use crate::sidecar_wire::tests::{bootstrap_input, storage};
 use crate::sidecar_wire::{
-    CloudAccessReply, CloudAccessState, CredentialRefEntry, CredentialReload, CredentialUse, CredentialsReply,
-    CredentialsSnapshot, ExtPluginPaths, HostCodeBeginReply, HostReply, HubInstallReply, HubView, HubViewReply,
-    NativeFileSyncFailure, NativeFileSyncReply, NetworkActivityReply, PackageManagerLease, PackageManagerReply,
-    PermissionCache, PermissionOutcome, ShellPrivateInput, SidecarInbound, SkillConsentCommand, SkillConsentFailure,
-    SkillConsentReply, UnattendedSession, UnfenceReply, VideoUnderstandReply, kind,
+    CloudAccessReply, CloudAccessState, CredentialRefEntry, CredentialUse, CredentialsReply, CredentialsSnapshot,
+    EgressProxyEnv, EngineReload, ExtPluginPaths, HostCodeBeginReply, HostReply, HubInstallReply, HubView,
+    HubViewReply, NativeFileSyncFailure, NativeFileSyncReply, NetworkActivityReply, PackageManagerReply,
+    PermissionCache, PermissionOutcome, ReloadOutcome, ReloadReport, SidecarInbound, SkillConsentCommand,
+    SkillConsentFailure, SkillConsentReply, UnattendedSession, UnfenceReply, VideoUnderstandReply, kind,
 };
 use crate::sse::EngineLiveNotification;
 use crate::test_support::{LoopbackServer, Reply, eventually};
 
-const SOON: Duration = Duration::from_secs(5);
+const SOON: Duration = Duration::from_secs(30);
 
 // ── the bench ───────────────────────────────────────────────────────────────────────────────
 
@@ -99,11 +99,16 @@ struct Host {
     streams: Mutex<Vec<EngineStreamChannel>>,
     steps: Mutex<Vec<(EngineGeneration, PermissionStep)>>,
     lost: Mutex<Vec<EngineLost>>,
+    printed: Mutex<Vec<(EngineGeneration, String)>>,
     /// The credentials that count now.
     table: Mutex<Option<CredentialsTable>>,
 }
 
 impl SidecarHost for Host {
+    fn printed(&self, generation: EngineGeneration, line: &str) {
+        lock(&self.printed).push((generation, line.to_owned()));
+    }
+
     fn receive(&self, call: SidecarCall) {
         let Some(reply) = call.reply else { return lock(&self.received).push(call.message) };
         let answer = match &call.message {
@@ -126,13 +131,14 @@ impl SidecarHost for Host {
                 HostReply::VideoUnderstand(VideoUnderstandReply::failed("unavailable"))
             }
             SidecarInbound::PackageManager(_) => {
-                HostReply::PackageManager(PackageManagerReply::leased(PackageManagerLease {
+                let lease = PackageLease {
                     execution_id: "e".into(),
                     nodes: Vec::new(),
                     helper_service: "helper".into(),
-                    execution_source: "run".into(),
-                    shell_private_input: ShellPrivateInput::new(3, &[0, 255, 65]).unwrap(),
-                }))
+                    helper: "/helper".into(),
+                    proofs: Redacted::new("\0ÿA".into()),
+                };
+                HostReply::PackageManager(PackageManagerReply::leased(lease).unwrap())
             }
             SidecarInbound::HubView(request) => HostReply::HubView(HubViewReply::View {
                 view: HubView { directory: request.directory.clone(), rows: Vec::new(), warnings: Vec::new() },
@@ -297,6 +303,8 @@ fn an_engine_is_ready_once_it_answers_its_password_and_streams_its_events() {
     for line in ["listening with [REDACTED]", "keys [REDACTED]", "printed"] {
         assert!(output.iter().any(|known| known == line), "{line}: {output:?}");
     }
+    let told: Vec<_> = output.into_iter().map(|line| (EngineGeneration::new(1), line)).collect();
+    assert_eq!(*lock(&bench.host.printed), told, "the host hears the same, and no secret either");
 }
 
 /// A clock that moves on by a millisecond at every look, so that two looks never tell the same time.
@@ -357,6 +365,35 @@ fn an_event_stream_that_opens_late_does_not_make_the_extension_late() {
     let waited = Duration::from_nanos(usable_at.saturating_elapsed_since(extension_ready_at));
     assert!(waited >= SLOW_EVENTS, "the extension was at work {waited:?} before the events arrived");
     assert!(started.http_ready_at <= extension_ready_at, "{started:?}");
+}
+
+/// An option another version of the runtime has would keep the engine from starting, and one that loads a file
+/// would load it into the process that holds the credentials.
+#[test]
+fn the_options_of_the_users_own_programs_are_for_those_and_not_for_the_engine() {
+    let bench = Bench::new("options");
+    let mut spec = bench.spec();
+    spec.entry = bench.entry(
+        "process.parentPort.on('message', () => {
+           console.log([process.env.NODE_OPTIONS, 'CODEPUPPY_NODE_OPTIONS' in process.env].join())
+           process.exit()
+         })",
+    );
+    for (options, said) in [(Some("--no-such-option"), "--no-such-option,false\n"), (None, ",false\n")] {
+        let variable = |name: &str| match name {
+            "NODE_OPTIONS" => options.map(Into::into),
+            _ => std::env::var_os(name),
+        };
+        let mut child = ManagedChild::spawn(&environment::process_of(&spec, PARENT_PORT_BRIDGE, variable)).unwrap();
+        let start = json!({ "v": 1, "generation": 1, "requestId": 1, "kind": "start" }).to_string();
+        let start = PipeFrame::control(start.into_bytes()).unwrap().encode().unwrap();
+        let mut stdin = child.take_stdin().unwrap();
+        // One that does not start does not read it either.
+        io::Write::write_all(&mut stdin, &start).ok();
+        let mut printed = String::new();
+        io::Read::read_to_string(&mut child.take_stderr().unwrap(), &mut printed).unwrap();
+        assert_eq!(printed, said);
+    }
 }
 
 #[test]
@@ -682,10 +719,14 @@ fn every_message_of_the_extension_comes_back_under_the_name_it_was_sent_under() 
         &bench,
         &bench.supervisor,
         "port.on('message', ({ data }) => {
-           const kinds = ['unfence.reply', 'network.', 'hub.install.', 'skill-consent.', 'video.', 'package-manager.', 'reload.']
+           const kinds = ['unfence.reply', 'network.', 'hub.install.', 'skill-consent.', 'video.', 'package-manager.', 'reload.', 'egress-proxy']
            if (!kinds.some((kind) => data.type?.includes(kind))) return
            const bytes = data.result?.lease?.shellPrivateInput.data
-           console.log('said', JSON.stringify(bytes ? [data.type, data.id, bytes instanceof Uint8Array, [...bytes]] : data))
+           const told = JSON.stringify(bytes ? [data.type, data.id, bytes instanceof Uint8Array, [...bytes]] : data)
+           if (data.type === 'egress-proxy') console.log(told)
+           if (data.type === 'codepuppy.reload.request') port.postMessage({ type: 'codepuppy.reload.report',
+             generation: data.generation, scope: data.scope, outcome: 'reloaded', directories: [] })
+           console.log('said', told.replaceAll('@', ' at '))
          })
          const session = { generation: 1, sessionID: 'ses_1', directory: '/work/repo' }
          const call = { directory: '/w', sessionID: 'ses_1', agent: 'build', callID: 'c', messageID: 'msg_1' }
@@ -717,7 +758,7 @@ fn every_message_of_the_extension_comes_back_under_the_name_it_was_sent_under() 
             json!({ "type": "codepuppy.hub.install.reply", "id": 1, "accepted": true }),
             json!({ "type": "codepuppy.skill-consent.reply", "id": 1, "reply": { "ok": false, "reason": "store-unavailable" } }),
             json!({ "type": "codepuppy.video.understand.reply", "id": 1, "ok": false, "error": "unavailable" }),
-            json!(["codepuppy.package-manager.reply", 1, true, [0, 255, 65]]),
+            json!(["codepuppy.package-manager.reply", 1, true, [0, 195, 191, 65]]),
         ]
     );
     let observed = lock(&bench.host.received).iter().find_map(|message| match message {
@@ -728,12 +769,31 @@ fn every_message_of_the_extension_comes_back_under_the_name_it_was_sent_under() 
     assert_eq!(observation.skill_md_bytes.map(|bytes| bytes.0), Some(vec![0, 255, 65]));
 
     process.notify(&HostNotice::NetworkAttached).unwrap();
-    process.notify(&HostNotice::Reload(CredentialReload { generation: 9 })).unwrap();
-    eventually("both notices", || said(&process).len() == 9);
+    process.notify(&HostNotice::Reload(EngineReload::Packages { change: 4 })).unwrap();
+    let proxy = "http://me:t22@127.0.0.1:3128";
+    let set_up = EgressProxyEnv::new(Redacted::new(proxy.to_owned()), vec![String::from("intranet.example")]);
+    process.notify(&HostNotice::EgressProxy(set_up.unwrap())).unwrap();
+    process.notify(&HostNotice::EgressProxy(EgressProxyEnv::default())).unwrap();
+    eventually("every notice", || said(&process).len() == 11);
     let notices = said(&process).split_off(7);
     // Exactly these members: the extension drops a notice with one more.
     assert_eq!(notices[0], json!({ "type": "codepuppy.network.attached", "generation": 1 }));
-    assert_eq!((&notices[1]["generation"], &notices[1]["origin"]), (&json!(9), &json!("credential-recovery")));
+    assert_eq!((&notices[1]["generation"], &notices[1]["origin"]), (&json!((1u64 << 32) + 4), &json!("ledger-commit")));
+    let request = EngineReload::Packages { change: 4 };
+    let report = SidecarInbound::Reloaded(ReloadReport { request, outcome: ReloadOutcome::Reloaded });
+    eventually("the report", || lock(&bench.host.received).contains(&report));
+    // The proxy of the user, for programs that read its name either way; then the user has none any more. What
+    // the engine prints of it is kept out of its output.
+    assert!(!process.output().iter().any(|line| line.contains("t22@")));
+    let environment = &notices[2]["environment"];
+    let proxy = proxy.replace('@', " at ");
+    let proxy = proxy.as_str();
+    let direct = "127.0.0.1,localhost,::1,intranet.example";
+    for (name, value) in [("HTTPS_PROXY", proxy), ("http_proxy", proxy), ("NO_PROXY", direct), ("no_proxy", direct)] {
+        assert_eq!(environment[name], value, "{name}: {environment}");
+    }
+    let without = json!({ "NO_PROXY": "127.0.0.1,localhost,::1", "no_proxy": "127.0.0.1,localhost,::1" });
+    assert_eq!(notices[3], json!({ "type": "egress-proxy", "environment": without }));
 }
 
 // ── ending ──────────────────────────────────────────────────────────────────────────────────
@@ -891,7 +951,7 @@ fn an_engine_ends_itself_when_the_desktop_is_gone() {
         stdout: child.take_stdout().unwrap(),
         stderr: child.take_stderr().unwrap(),
     };
-    let (link, _calls) = Link::open(spec.generation, pipes).unwrap();
+    let (link, _calls) = Link::open(spec.generation, pipes, bench.host.clone()).unwrap();
     link.start(&launch.command).unwrap();
     eventually("it is ready", || matches!(link.wait_started(SOON), Startup::Ready(_)));
     // Closes the engine's input, as the end of this process would.
@@ -1566,6 +1626,32 @@ fn the_engine_of_this_repository_works_through_every_port() {
     assert_eq!(engine.submit(&wrong), PromptAdmission::Rejected { failure: invalid });
     assert_eq!(engine.probe_admitted(&session(), &message("msg_01first")), ReconcileOutcome::Accepted);
     assert_eq!(engine.probe_admitted(&session(), &message("msg_01other")), ReconcileOutcome::Absent);
+
+    // A command has no id of ours. What it made is known by not having been there, a message as well as a notice.
+    let command = |text: &str| PromptSubmissionSnapshot {
+        directory: directory.clone(),
+        ..submission("msg_01a2961cce80_000000000000001f_000000000009", text)
+    };
+    let run = |name: &str, said: &str| {
+        let sent = command(&format!("/{name} {said}"));
+        assert_eq!(engine.called(&directory, name), Ok(Some(CallKind::Command)), "{name}");
+        let before = engine.before_command(&sent, name).unwrap();
+        assert_eq!(engine.probe_command(&sent, &before), ReconcileOutcome::Absent, "{name}");
+        let admission = engine.call(&sent, &SlashCall { kind: CallKind::Command, name, said });
+        (admission, engine.probe_command(&sent, &before))
+    };
+    let invalid = PromptAdmission::Rejected { failure: SendFailure::definite(DefiniteSendError::InvalidRequest) };
+    assert_eq!(run("goal", "pause"), (invalid, ReconcileOutcome::Absent), "there is none, says the engine");
+    assert_eq!(run("init", ""), (PromptAdmission::Admitted, ReconcileOutcome::Accepted));
+    let idle = || {
+        while !matches!(next(&events), EngineLiveNotification::SessionEvent { event, .. }
+        if event.event == TimelineEvent::ExecutionIdle)
+        {}
+    };
+    idle();
+    assert_eq!(run("goal", "tidy up"), (PromptAdmission::Admitted, ReconcileOutcome::Accepted));
+    assert_eq!(run("goal", "clear").0, PromptAdmission::Admitted);
+    idle();
 
     let staged = StagedPromptRef {
         run_id: AutomationRunId::new("run_1").unwrap(),

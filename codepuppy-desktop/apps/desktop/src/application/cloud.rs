@@ -322,7 +322,7 @@ pub(super) struct CloudDesk {
     limits: codepuppy_cloud::CheckedLimits,
     consents: codepuppy_cloud::UploadConsentLedger,
     ids: Arc<dyn IdMintPort>,
-    clock: Arc<dyn ClockPort>,
+    pub(super) clock: Arc<dyn ClockPort>,
     live: LiveEpoch,
     /// The credentials held when the desk was taken.
     credentials: Option<CredentialGeneration>,
@@ -330,7 +330,7 @@ pub(super) struct CloudDesk {
 
 impl CloudDesk {
     /// Runs `work` for the account the desk was taken under, unless that one is gone.
-    fn run<T>(
+    pub(super) fn run<T>(
         &self,
         work: impl FnOnce(&CloudJobService, &CloudRequestPlanner<'_>, &CloudContext<'_>) -> Result<T, CloudError>,
     ) -> Result<T, CloudError> {
@@ -438,6 +438,24 @@ impl CloudDesk {
                 held.due.pop_front();
             }
         }
+    }
+
+    /// The bytes of `file`, once they are what the cloud said they would be.
+    pub(super) fn file(&self, file: &ArtifactRef) -> Result<Vec<u8>, CloudError> {
+        let lost = |_| CloudError::ContractIncompatible;
+        file.check_size().map_err(lost)?;
+        let read = self.line.read(file).map_err(|failure| match failure {
+            MutationFailure::Definite { error } => CloudError::Refused(error),
+            MutationFailure::Ambiguous { .. } => CloudError::Unreachable,
+        });
+        let bytes = read?;
+        file.verify(&bytes).map_err(lost)?;
+        Ok(bytes)
+    }
+
+    /// The credentials held when the desk was taken.
+    pub(super) const fn credentials(&self) -> Option<CredentialGeneration> {
+        self.credentials
     }
 
     /// Whether the credentials the desk was taken with are not the account's any more.
@@ -622,12 +640,12 @@ impl CloudHost {
         Ok(CloudDesk {
             jobs,
             line: AccountLine {
-                transport: self.transport.clone().ok_or(HostError::CloudOffline)?,
+                transport: self.transport.clone().ok_or(HostError::CloudNotConnected)?,
                 account: self.account.clone(),
                 epoch,
             },
             storage: Arc::clone(&self.storage),
-            limits: self.limits.map_err(|_| HostError::CloudOffline)?,
+            limits: self.limits.map_err(CloudError::from)?,
             consents: self.held().consents.clone(),
             ids: Arc::clone(&self.ids),
             clock: Arc::clone(&self.clock),
@@ -991,6 +1009,23 @@ impl codepuppy_cloud::CloudTransportPort for NoCloud {
     }
 }
 
+/// `work` for the cloud lane, after which the use case that asked settles what it found.
+pub(super) fn cloud_job<S: UseCase, T: Send + 'static>(
+    window: Option<WindowId>,
+    desk: CloudDesk,
+    work: impl FnOnce(&CloudDesk) -> T + Send + 'static,
+    settle: impl FnOnce(&mut Own<'_, S>, &mut Effects, T) -> Option<HostError> + Send + 'static,
+) -> Job<S> {
+    let work = move || -> Settle<S> {
+        let found = work(&desk);
+        Box::new(move |own, _, effects| {
+            effects.look_again(AccountEffect::CredentialsUsed(desk.credentials));
+            settle(own, effects, found)
+        })
+    };
+    Job::on(LaneName::Cloud, work).asked_in(window)
+}
+
 impl HostCore {
     pub(super) fn cloud_frozen(&self) -> usize {
         self.cloud.host.read().map_or(0, |service| service.runs().iter().filter(|run| run.is_frozen()).count())
@@ -1025,7 +1060,7 @@ impl HostCore {
     pub(super) fn cloud_effect(&mut self, effect: CloudEffect) -> Result<(), HostError> {
         match effect {
             CloudEffect::FollowAccount => {
-                self.follow_account_cloud(None).ok();
+                self.follow_account_cloud().ok();
             }
             CloudEffect::TranscriptRead { key, call } => self.transcript_file_read(&key, call),
             CloudEffect::TranscriptHeard { key, news } => self.transcript_heard(&key, news),
@@ -1054,13 +1089,13 @@ impl HostCore {
         }))
     }
 
-    /// What the current account runs or ran in the cloud, for its page.
-    pub(super) fn cloud_activity(&self) -> Vec<codepuppy_cloud::RunActivity> {
-        self.cloud.host.read().map(|jobs| jobs.activity(self.account.epoch())).unwrap_or_default()
-    }
-
     pub(super) fn cloud_desk(&self) -> Result<CloudDesk, HostError> {
         self.cloud.host.desk(self.account.epoch())
+    }
+
+    /// The desk for what is only asked and not ledgered: it is there even when the runs are not.
+    pub(super) fn free_cloud_desk(&self) -> Result<CloudDesk, HostError> {
+        self.cloud.host.desk_with(self.cloud.host.read().unwrap_or_default(), self.account.epoch())
     }
 
     /// Runs `work` on the cloud lane, and has the use case that asked settle what it found.
@@ -1071,67 +1106,45 @@ impl HostCore {
         work: impl FnOnce(&CloudDesk) -> T + Send + 'static,
         settle: impl FnOnce(&mut Own<'_, S>, &mut Effects, T) -> Option<HostError> + Send + 'static,
     ) -> Result<(), HostError> {
-        let work = move || -> Settle<S> {
-            let found = work(&desk);
-            Box::new(move |own, _, effects| {
-                effects.look_again(AccountEffect::CredentialsUsed(desk.credentials));
-                settle(own, effects, found)
-            })
-        };
-        Ok(self.submit(Job::on(LaneName::Cloud, work).asked_in(window))?)
+        Ok(self.submit(cloud_job(window, desk, work, settle))?)
     }
 
-    /// Reads membership and balance of the signed-in account. Asked for by a press of `window`, a
-    /// failure shows there; read by itself after a sign-in or a restore, it leaves the balance
-    /// unknown, which the page says.
-    pub(super) fn read_account_status(&mut self, window: Option<WindowId>) -> Result<(), HostError> {
+    /// Reads what the signed-in account may use, then follows its runs. No failure of that shows: the page
+    /// says of the balance and the plan itself what it could not get.
+    pub(super) fn read_account_status(&mut self) -> Result<(), HostError> {
         let epoch = self.account.epoch();
-        // The status is free and not ledgered, so it is read even when the runs are not.
-        let desk = self.cloud.host.desk_with(self.cloud.host.read().unwrap_or_default(), epoch)?;
-        self.submit_cloud(
-            window,
-            desk,
-            CloudDesk::account_status,
-            move |_: &mut Own<'_, CloudScope>, effects, found| {
-                let reached = found != Err(CloudError::Unreachable);
-                effects.settle(AccountEffect::StatusFound { epoch, found, is_asked: window.is_some() });
-                if window.is_none() {
-                    // The runs were read before this on the same lane.
-                    effects.look_again(CloudEffect::FollowAccount);
-                }
-                if reached {
-                    // A network that just gave no answer is not asked for more; the next status asks again.
-                    effects.look_again(ModelsEffect::FetchCatalog);
-                }
-                None
-            },
-        )
+        let desk = self.free_cloud_desk()?;
+        self.submit_cloud(None, desk, CloudDesk::account_status, move |_: &mut Own<'_, CloudScope>, effects, found| {
+            let reached = found != Err(CloudError::Unreachable);
+            effects.settle(AccountEffect::StatusFound { epoch, found });
+            // The runs were read before this on the same lane.
+            effects.look_again(CloudEffect::FollowAccount);
+            // A network that just gave no answer is not asked for more now, but in a moment.
+            effects.look_again(if reached { ModelsEffect::FetchCatalog } else { ModelsEffect::Unreached });
+            None
+        })
     }
 
-    /// Whether the keywords read for the current account let the draft of `key` be sent; without a
-    /// list they let everything. A refused draft stays as it is, so it can be changed and sent.
+    /// Whether the keywords read for the current account let the draft of `key` be sent, with the comments that
+    /// go along; without a list they let everything. A refused draft stays as it is, so it can be changed and sent.
     pub(super) fn draft_passes(&self, key: &DraftKey) -> Result<(), HostError> {
-        let text = models_binding::draft_text(self.conversation.snapshot(), key);
-        let verdict = self.cloud.host.read().unwrap_or_default().moderate(self.account.epoch(), text, None);
-        match verdict {
-            ModerationVerdict::Clear => Ok(()),
-            ModerationVerdict::BlockedByModeration { .. } => {
-                Err(HostError::OperationRefused(codepuppy_ui::Message::AutomationRunBlocked))
-            }
-        }
+        let refused = HostError::OperationRefused(codepuppy_ui::Message::AutomationRunBlocked);
+        if self.text_passes(&self.draft_words(key)) { Ok(()) } else { Err(refused) }
     }
 
-    /// Keeps the model of every prompt that is on its way: once the engine has it, nothing else here
-    /// knows which model answers it. One that the engine refused is forgotten with its submission.
-    pub(super) fn note_sends(&self) {
+    /// Whether the keywords read for the current account let `text` go to a model.
+    pub(super) fn text_passes(&self, text: &str) -> bool {
+        let jobs = self.cloud.host.read().unwrap_or_default();
+        jobs.moderate(self.account.epoch(), text, None) == ModerationVerdict::Clear
+    }
+
+    /// Keeps who sent the prompt `message`, which was just handed over, and its model: once the engine has it,
+    /// nothing else here knows. One that the engine refused is forgotten with its submission.
+    pub(super) fn note_send(&self, message: &MessageId) {
         let (snapshot, epoch) = (self.conversation.snapshot(), self.account.epoch());
         let mut held = self.cloud.host.held();
-        for (message, record) in &snapshot.submissions {
-            if let Some(model) = &record.submission.model
-                && !held.sent.contains_key(message)
-            {
-                held.sent.insert(message.clone(), (epoch, model.clone()));
-            }
+        if let Some(model) = snapshot.submissions.get(message).and_then(|record| record.submission.model.as_ref()) {
+            held.sent.insert(message.clone(), (epoch, model.clone()));
         }
         held.sent.retain(|message, _| snapshot.submissions.contains_key(message) || snapshot.is_admitted(message));
     }
@@ -1143,7 +1156,8 @@ impl HostCore {
         let epoch = self.account.epoch();
         let desk = self.cloud.host.desk_with(self.cloud.host.read().unwrap_or_default(), epoch);
         let Some(desk) = desk.ok().filter(|desk| desk.line.archive_account().is_some()) else { return };
-        let Some(timeline) = self.conversation.snapshot().timeline(session) else { return };
+        let snapshot = self.conversation.snapshot();
+        let Some(timeline) = snapshot.timeline(session) else { return };
         let completed_at = self.cloud.host.clock.now_utc();
         let mut held = self.cloud.host.held();
         let mut ended = false;
@@ -1152,7 +1166,7 @@ impl HostCore {
             if (user.role, assistant.role) != (MessageRole::User, MessageRole::Assistant) {
                 continue;
             }
-            if let Some(sent) = held.sent.remove(&user.id)
+            if let Some(sent) = snapshot.sent_as(session, &user.id).and_then(|message| held.sent.remove(message))
                 && let Some(turn) = FinishedTurn::of(session, [user, assistant], sent, completed_at)
             {
                 held.due.push_back(turn);
@@ -1383,13 +1397,14 @@ impl HostCore {
     }
 
     /// Follows the account's unfinished runs and reads its moderation keywords.
-    pub(super) fn follow_account_cloud(&mut self, window: Option<WindowId>) -> Result<(), HostError> {
+    pub(super) fn follow_account_cloud(&mut self) -> Result<(), HostError> {
         let desk = self.cloud_desk()?;
         self.submit_cloud(
-            window,
+            None,
             desk,
             |desk| {
-                let followed = desk.follow_runs();
+                // A run nobody could ask about is asked about again with the next look.
+                let (_, heard) = desk.follow_runs();
                 // Without a list nothing is blocked, and the next sync asks again (fail-open).
                 desk.run(CloudJobService::sync_keywords).ok();
                 if let Some(account) = desk.line.archive_account() {
@@ -1397,20 +1412,12 @@ impl HostCore {
                     // the first turn ends.
                     ChatArchiveCoordinator::open(desk.storage.as_ref(), Some(&account), desk.clock.as_ref()).ok();
                 }
-                followed
+                heard
             },
-            move |own: &mut Own<'_, CloudScope>, effects, (followed, heard)| {
+            |_: &mut Own<'_, CloudScope>, effects, heard| {
                 // A job that ended leaves the pending runs; a run that waits for it learns of it here.
                 effects.look_again(AutomationEffect::JobsHeard(heard));
-                match followed {
-                    // A failure to read the balance, asked for by the same press, says more.
-                    Err(error)
-                        if error != CloudError::StaleEpoch && !window.is_some_and(|window| own.is_told(window)) =>
-                    {
-                        Some(HostError::Cloud(error))
-                    }
-                    _ => None,
-                }
+                None
             },
         )
     }
@@ -1765,7 +1772,7 @@ fn sidecar_reply(
         Err(HostError::Cloud(error @ (CloudError::Payload(_) | CloudError::InvalidCall))) => {
             failed("invalid-input", error.to_string(), CloudFailureNext::None)
         }
-        Err(HostError::CloudOffline) => {
+        Err(HostError::CloudOffline | HostError::CloudNotConnected) => {
             failed("no-cloud-endpoint", "no cloud connection is available", CloudFailureNext::None)
         }
         Err(error) => failed("cloud_failed", error.to_string(), CloudFailureNext::None),
@@ -1786,7 +1793,7 @@ impl CloudScope {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use codepuppy_account::{
         AccessToken, AccountIdentity, CredentialRecord, CredentialSlot, DiscoveredEndpoints, EndpointSet, EndpointUrl,
@@ -1802,6 +1809,7 @@ mod tests {
     use codepuppy_engine::sidecar_wire::CloudCallContext;
     use codepuppy_models::{CatalogModel, EngineModelsSnapshot, ModelCatalog};
     use codepuppy_platform::filesystem::list_tree;
+    use codepuppy_platform::system::notifications::NotificationPermission;
     use codepuppy_platform::{
         CloudCredentialPort, CloudRouteTable, EndpointSource, HttpExchangePort, HttpRequest, HttpResponse,
         PlatformCloudTransport, TransportFailure,
@@ -1815,6 +1823,7 @@ mod tests {
 
     use super::*;
     use crate::PlatformWriteHardening;
+    use crate::application::notices::tests::Center;
 
     const PNG: &[u8] = b"png-bytes-for-test";
     const ARTIFACT: &str = "art_tool_image_generate_00000000000000000000000000000000";
@@ -2363,6 +2372,52 @@ mod tests {
         let asked: Vec<String> = cloud.asked().into_iter().map(|(line, _)| line).collect();
         assert_eq!(asked, [DISPATCH, "GET /v1/cloud/jobs/job_1"]);
         assert_eq!(host.0.read().unwrap().runs().len(), 1, "a status that did not arrive changes nothing");
+    }
+
+    /// Whoever waits for a job hears once how it ended, after they allowed notices. One that was stopped is no news.
+    #[test]
+    fn the_end_of_a_job_is_told_once_and_a_click_leads_to_where_the_cloud_is() {
+        let made = Arc::new(AtomicUsize::new(0));
+        let cloud = Cloud::start(move |line| {
+            let status = |job: &str, status: &str| {
+                format!(r#"{{"schema_version":1,"job_id":"{job}","status":"{status}"}}"#).into_bytes()
+            };
+            match line {
+                DISPATCH => (202, status(&format!("job_{}", made.fetch_add(1, Ordering::SeqCst)), "queued")),
+                "GET /v1/cloud/jobs/job_0" => (200, status("job_0", "completed")),
+                "GET /v1/cloud/jobs/job_1" => (200, status("job_1", "failed")),
+                "GET /v1/cloud/jobs/job_2" => (200, status("job_2", "cancelled")),
+                "GET /v1/cloud/jobs/job_3" => (200, status("job_3", "running")),
+                _ => (404, Vec::new()),
+            }
+        });
+        let (connected, project) = (connected(&cloud), Folder::new("told"));
+        for _ in 0..4 {
+            let reply = called(&connected, &project.0, CloudCallTool::CloudDispatch, r#"{"kind":"code-review"}"#);
+            assert!(matches!(reply, CloudCallReply::Succeeded { .. }), "{reply:?}");
+        }
+        let (host, _engine) = application("jobs-told", connected);
+        let center = Center::with(NotificationPermission::NotAsked);
+        host.notify_by(center.notices());
+        let look = || {
+            host.core.borrow_mut().follow_account_cloud().unwrap();
+            host.flush_background();
+            host.poll_background();
+            host.flush_background();
+        };
+        look();
+        assert_eq!((center.shown(), center.asked()), (Vec::new(), 2), "the user is asked first");
+        center.answer(NotificationPermission::Allowed);
+        let told = center.shown();
+        let mut said: Vec<_> = told.iter().map(|notice| (notice.title.as_str(), notice.body.as_str())).collect();
+        said.sort_unstable_by_key(|(_, job)| *job);
+        assert_eq!(said, [("云任务已完成", "job_0"), ("云任务失败", "job_1")]);
+        look();
+        assert_eq!(center.shown().len(), 2, "once");
+
+        center.click(&told[0]);
+        let links: Vec<_> = host.later_launches().into_iter().flat_map(|launch| launch.links).collect();
+        assert_eq!(links, ["codepuppy://extensions"]);
     }
 
     #[test]
@@ -3077,7 +3132,7 @@ mod tests {
         send(&host, window, "前一个合成词后").unwrap();
         assert_eq!(sent(), ["前一个合成词后"]);
 
-        host.core.borrow_mut().follow_account_cloud(None).unwrap();
+        host.core.borrow_mut().follow_account_cloud().unwrap();
         host.flush_background();
         let blocked = Err(HostError::OperationRefused(Message::AutomationRunBlocked));
         assert_eq!(send(&host, window, "前一个合成词后"), blocked);
@@ -3091,7 +3146,8 @@ mod tests {
         for (surface, composer) in pages {
             host.set_surface(window, surface);
             host.record_intent_result(window, Ok(()));
-            assert!(host.handle_key(window, &keys, Some(composer)));
+            let is_text = host.handle_key(window, &keys, Some(composer));
+            assert!(!is_text && host.run_key(window, &keys));
             host.poll_background();
             host.flush_background();
             assert_eq!(sent().len(), 1, "{surface:?} sent the blocked message");
@@ -3150,7 +3206,7 @@ mod tests {
         let connected = connected_with(&cloud, Arc::new(Files::default()), Arc::clone(&clock));
         let (host, engine) = application("archived", connected);
         let window = host.open_window(Surface::Conversation).window();
-        host.core.borrow_mut().follow_account_cloud(None).unwrap();
+        host.core.borrow_mut().follow_account_cloud().unwrap();
         host.flush_background();
         clock.advance_millis(1_000);
 
@@ -3203,6 +3259,36 @@ mod tests {
         assert_eq!(sent, ["look", "again", "again", "more"], "each turn until it was taken, in order");
     }
 
+    /// One look of the host may hand over a message that waited and hear that the engine has it.
+    #[test]
+    fn a_turn_whose_prompt_the_engine_had_before_the_host_looked_again_is_archived() {
+        let cloud = Cloud::start(|line| match line {
+            KEYWORDS => (200, br#"{"keywords":[]}"#.to_vec()),
+            _ => (200, b"{}".to_vec()),
+        });
+        let clock = clock();
+        let connected = connected_with(&cloud, Arc::new(Files::default()), Arc::clone(&clock));
+        let (host, engine) = application("archived-at-once", connected);
+        let window = host.open_window(Surface::Conversation).window();
+        host.core.borrow_mut().follow_account_cloud().unwrap();
+        host.flush_background();
+        clock.advance_millis(1_000);
+
+        host.conversation_action(window, ConversationAction::EditDraft("look".to_owned())).unwrap();
+        host.conversation_action(window, ConversationAction::Send).unwrap();
+        {
+            let mut core = host.core.borrow_mut();
+            let ended = core.lane(LaneName::Prompt).finish();
+            assert!(core.absorb_jobs(ended));
+        }
+        let prompt = engine.0.lock().unwrap()[0].clone();
+        assert!(host.core.borrow().conversation.snapshot().is_admitted(&prompt.message_id));
+        said(&host, &prompt, "msg_z1", 1, &[]);
+        let kept: Vec<_> = cloud.bodies(TURNS).iter().map(|body| turn_of(body)["messages"][0].clone()).collect();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!((&kept[0]["text"], &kept[0]["model_id"]), (&"look".into(), &"fable".into()));
+    }
+
     #[test]
     fn only_turns_of_this_account_that_were_sent_from_here_are_archived() {
         let cloud = Cloud::start(|line| match line {
@@ -3213,7 +3299,7 @@ mod tests {
         let connected = connected_with(&cloud, Arc::new(Files::default()), Arc::clone(&clock));
         let (host, engine) = application("not-archived", connected);
         let window = host.open_window(Surface::Conversation).window();
-        host.core.borrow_mut().follow_account_cloud(None).unwrap();
+        host.core.borrow_mut().follow_account_cloud().unwrap();
         host.flush_background();
         clock.advance_millis(1_000);
 
@@ -3249,5 +3335,15 @@ mod tests {
         host.core.borrow().cloud.host.retain_consents(later);
         said(&host, &prompt, "msg_z1", 1, &[]);
         assert_eq!(cloud.bodies(TURNS), Vec::<String>::new());
+
+        // Nor is one that is still on its way as the account changes.
+        host.conversation_action(window, ConversationAction::EditDraft("again".to_owned())).unwrap();
+        host.conversation_action(window, ConversationAction::Send).unwrap();
+        let next = later.next();
+        host.core.borrow_mut().account.set_unconnected(next);
+        host.core.borrow().cloud.host.retain_consents(next);
+        host.poll_background();
+        let kept = host.core.borrow().cloud.host.held().sent.len();
+        assert_eq!(kept, 0, "it is no prompt of the next account");
     }
 }

@@ -19,11 +19,13 @@ mod data;
 mod dock;
 mod fields;
 mod markdown;
+mod markdown_file;
 mod overlays;
 mod patterns;
 mod pictures;
 mod preview;
 mod ranges;
+mod tabbed;
 mod tables;
 mod trees;
 

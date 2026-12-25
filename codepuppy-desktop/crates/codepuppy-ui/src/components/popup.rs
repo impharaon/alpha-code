@@ -207,6 +207,7 @@ pub struct Popover {
     pub children: Vec<Node>,
     pub place: Place,
     pub width: u16,
+    pub padding: u16,
     pub is_open: Option<bool>,
     pub toggle: Option<UiIntent>,
     pub on_open: Option<UiIntent>,
@@ -221,6 +222,7 @@ impl Popover {
             children: Vec::new(),
             place: Place::BottomStart,
             width: 300,
+            padding: 12,
             is_open: None,
             toggle: None,
             on_open: None,
@@ -235,6 +237,8 @@ impl Popover {
         fn place(place: Place) => place = place;
         /// How wide the panel is: 300 points unless given.
         fn width(points: u16) => width = points;
+        /// The room inside it: 12 points unless given.
+        fn padding(points: u16) => padding = points;
         /// What opening it sends: the page gets what it shows.
         fn on_open(intent: impl Into<UiIntent>) => on_open = Some(intent.into());
         /// A press on something in it closes it too.
@@ -294,7 +298,7 @@ impl Part for Popover {
         let name = draw.say(self.title.as_ref().unwrap_or(self.trigger.label()));
         let title = self.title.as_ref().map(|title| {
             let words = draw.label(draw.say(title), TextSize::Caption, Weight::Medium, palette.text_muted);
-            row().pt(6.0).pr(8.0).pb(4.0).pl(8.0).child(words)
+            row().my(10.0).pt(6.0).pr(8.0).pb(4.0).pl(8.0).child(words)
         });
         let children = if self.closes_on_press && self.is_open.is_none() {
             crate::render::in_column(&self.children, |node| draw.host.node_in_popup(node, key)).collect()
@@ -307,7 +311,7 @@ impl Part for Popover {
             .label(name)
             .w(f32::from(self.width))
             .max_w_full()
-            .padding(12.0)
+            .padding(f32::from(self.padding))
             .child(body);
         let hung = Hung { is_modal: false, ..Hung::beside(self.place, 6.0) };
         hung.hang(control, key, draw.forgets(key, surface), close)

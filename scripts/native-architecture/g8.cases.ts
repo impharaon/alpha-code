@@ -295,6 +295,10 @@ impl DesktopHost {
         }
         false
     }
+
+    pub fn run_key(&self, window: u64, event: &KeyEvent) -> bool {
+        event.mods.cmd && self.windows.get(window).preedit.is_none()
+    }
 }
 `
 /** Each page on its own surface: what is drawn, and where a press goes. */
@@ -312,7 +316,7 @@ const shell = `impl WindowShell {
     pub fn app(self) -> App<WindowShell> {
         let mut spec = AppSpec::new(window_view);
         spec.on_key = Some(window_key);
-        spec.with_state(self).on_ime(window_ime)
+        spec.with_state(self).on_key_capture(typed_key).on_ime(window_ime)
     }
 }
 
@@ -321,17 +325,19 @@ pub fn window_view(shell: &WindowShell) -> El {
     let body = match shell.surface {
 ${Object.entries(PRODUCT_ENTRIES).map(([area, surface]) => `        Surface::${surface} => render_node(&page, |shell, intent| shell.host.${area}_intent(shell.window, intent)),`).join("\n")}
     };
-    frame(body).on_key(|shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx| {
-        shell.host.handle_key(shell.window, event, tx.focused())
-    })
+    frame(body)
 }
 
 fn window_ime(shell: &mut WindowShell, event: &Ime, tx: &mut Tx) -> bool {
     shell.host.handle_ime(shell.window, event, tx.focused())
 }
 
-fn window_key(shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx) -> bool {
+fn typed_key(shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx) -> bool {
     shell.host.handle_key(shell.window, event, tx.focused())
+}
+
+fn window_key(shell: &mut WindowShell, event: &KeyEvent, _: &mut Tx) -> bool {
+    shell.host.run_key(shell.window, event)
 }
 `
 const entryTest = (area: string, surface: string) => `#[test]
@@ -533,6 +539,28 @@ test("a page of unkeyed or foreign nodes fails", () => {
     [edit(file, "pub fn view(props: &ViewProps) -> Node", "pub fn view(props: &ViewProps) -> String"), "accessible-view: feature-models has no view that answers a codepuppy-ui Node"],
   ]
   for (const [apply, expected] of cases) expect(messagesOf(apply(complete())), expected).toContainEqual(expect.stringContaining(expected))
+  // A page of components only: what makes one is given its key first.
+  const component = append(UI + "/lib.rs", `
+pub struct Stack;
+
+impl Stack {
+    pub fn of(key: impl Into<NodeKey>) -> Stack {
+        Stack
+    }
+
+    pub fn spaced(gap: u8) -> Stack {
+        Stack
+    }
+}
+`)
+  const built = (made: string, from = "use codepuppy_ui::Stack;") => messagesOf(chain(component,
+    edit(file, "    column(props)", "    " + made + ".into()"), edit(file, "use crate::*;", "use crate::*;\n" + from))(complete()))
+  const none = expect.stringContaining("accessible-view: the view of feature-models builds no keyed Node")
+  expect(built('Stack::of("models/root")')).toEqual([])
+  expect(built("Stack::of(ROOT_KEY)")).toEqual([])
+  expect(built('Stack::of("")')).toEqual([expect.stringContaining("page.rs:12: accessible-view: Stack::of of feature-models has no key"), none])
+  expect(built("Stack::spaced(4)")).toEqual([none])
+  expect(built('Stack::of("models/root")', "use elsewhere::Stack;")).toEqual([none])
   const matched = append(file, "\npub fn is_open(node: &Node) -> bool {\n    matches!(node, Node::Column { children, .. } if children.is_empty())\n}\n")
   expect(messagesOf(matched(complete()))).toEqual([])
 })
@@ -569,7 +597,7 @@ test("a component is known by the key it is made with, and a text box among them
   )
   expect(messagesOf(made(complete()))).toEqual([])
   const cases: Array<[Mutation, string]> = [
-    [edit(file, 'Card::new("models/root"', 'Card::new(""'), "accessible-view: Card of feature-models has no key"],
+    [edit(file, 'Card::new("models/root"', 'Card::new(""'), "accessible-view: Card::new of feature-models has no key"],
     [edit(file, "Field::new(DRAFT_KEY", "Field::new(LIST_KEY"), "input-route: the text box LIST_KEY of feature-models takes no typing"],
     [edit("features/models/src/lib.rs", "props.open.then_some(FeatureAction::Pick { choice: Choice::Open })", "None"), "the page of feature-models draws a control for PICK_COMMAND"],
   ]
@@ -592,7 +620,9 @@ test("keys and compositions have to reach the page in front, without waiting for
   const cases: Array<[Mutation, string]> = [
     [edit(APP + "/src/shell.rs", ".on_ime(window_ime)", ""), "shell.rs: input-route: the window registers no on_ime"],
     [edit(APP + "/src/shell.rs", "    shell.host.handle_ime(shell.window, event, tx.focused())", "    false"), "the on_ime of the window does not hand the event to handle_ime"],
-    [edit(APP + "/src/shell.rs", "Some(window_key)", "Some(ignored)"), "the on_key of the window does not hand the event to handle_key"],
+    [edit(APP + "/src/shell.rs", ".on_key_capture(typed_key)", ""), "shell.rs: input-route: the window registers no on_key_capture"],
+    [edit(APP + "/src/shell.rs", "on_key_capture(typed_key)", "on_key_capture(ignored)"), "the on_key_capture of the window does not hand the event to handle_key"],
+    [edit(APP + "/src/shell.rs", "Some(window_key)", "Some(ignored)"), "the on_key of the window does not hand the event to run_key"],
     [append(HOST + "/input.rs", "\nfn remember(text: &str) {\n    std::fs::write(\"draft\", text).ok();\n}\n"), "input-route: std::fs would hold up the window"],
     [append(HOST + "/input.rs", "\nuse std::{net, time};\n"), "input-route: std::net would hold up the window"],
     [append(APP + "/src/bindings/settings.rs", "\nuse std as system;\nfn load() {\n    system::fs::read(\"x\").ok();\n}\n"), "bindings/settings.rs:13: input-route: std::fs would hold up the window"],
@@ -634,6 +664,88 @@ test("each control a page draws is taken by its intent_action, and each action i
   expect(messagesOf(left(complete()))).toEqual([])
   const again = edit("features/conversation/src/lib.rs", "UiIntent::Choose { .. } => None,", "UiIntent::Choose { .. } => Some(FeatureAction::EditDraft),")
   expect(messagesOf(chain(left, again)(complete()))).toEqual([expect.stringContaining("FeatureAction::EditDraft of feature-conversation is asked for again: take it from UNOFFERED")])
+})
+
+test("a control is one of the place of a page that draws it, whatever another place calls by the same name", () => {
+  const beside = `use codepuppy_ui::{Node, UiIntent, nodes};
+
+use crate::FeatureAction;
+
+pub const CLOSE_COMMAND: &str = "models.close";
+
+pub struct ViewProps {
+    pub open: bool,
+}
+
+impl ViewProps {
+    fn column(&self) -> Node {
+        Node::Column { key: "models/beside", children: nodes![Node::Button { key: "models/close", command: CLOSE_COMMAND }] }
+    }
+}
+
+pub fn view(props: &ViewProps) -> Node {
+    props.column()
+}
+
+pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureAction> {
+    match intent {
+        UiIntent::Command(CLOSE_COMMAND) => props.open.then_some(FeatureAction::Press),
+        _ => None,
+    }
+}
+`
+  const file = "features/models/src/beside.rs"
+  const placed = chain(
+    edit("features/models/src/lib.rs", "mod page;", "pub mod beside;\nmod page;"),
+    tree => new Map(tree).set(file, beside),
+    append(HOST + "/models.rs", `
+impl DesktopHost {
+    pub fn models_beside_intent(&self, window: u64, intent: UiIntent) -> Result<(), HostError> {
+        if let Some(action) = feature_models::beside::intent_action(&self.beside(window), intent) {
+            return self.models_action(window, action);
+        }
+        Ok(())
+    }
+}
+`),
+  )
+  expect(messagesOf(placed(complete()))).toEqual([])
+  const deaf = edit(file, "UiIntent::Command(CLOSE_COMMAND) =>", 'UiIntent::Command("models.other") =>')
+  expect(messagesOf(chain(placed, deaf)(complete()))).toEqual([
+    expect.stringContaining(file + ":13: feature-action: the page of feature-models draws a control for CLOSE_COMMAND"),
+  ])
+})
+
+test("a row of the sidebar asks for an action of a page, and only what a press there comes to does", () => {
+  const file = HOST + "/sidebar.rs"
+  const sidebar = `use super::*;
+use feature_account::FeatureAction as AccountAction;
+
+impl DesktopHost {
+    pub fn sidebar_intent(&self, window: u64, intent: UiIntent) -> Result<(), HostError> {
+        self.pressed(window, intent).map_or(Ok(()), |target| self.go_to(window, target))
+    }
+
+    fn go_to(&self, window: u64, target: Target) -> Result<(), HostError> {
+        match target {
+            Target::Renew => self.account_action(window, AccountAction::Renew),
+        }
+    }
+}
+`
+  const beside = chain(
+    edit("features/account/src/lib.rs", "    Press,", "    Press,\n    Renew,"),
+    edit(HOST + "/account.rs", "Action::Press => self.start(window),", "Action::Press | Action::Renew => self.start(window),"),
+    edit(HOST + "/mod.rs", "mod input;", "mod input;\nmod sidebar;"),
+    tree => new Map(tree).set(file, sidebar))
+  expect(messagesOf(beside(complete()))).toEqual([])
+  const unasked = [expect.stringMatching(/account\/src\/lib\.rs:\d+: feature-action: no control and no key asks for FeatureAction::Renew of feature-account$/)]
+  const cases: Array<[string, Mutation]> = [
+    ["the row does nothing", edit(file, "self.account_action(window, AccountAction::Renew)", "Ok(())")],
+    ["no press comes to it", edit(file, "self.go_to(window, target)", "Ok(())")],
+    ["it is no use case of the sidebar", edit(file, "pub fn sidebar_intent", "pub fn renew_at_midnight")],
+  ]
+  for (const [name, apply] of cases) expect(messagesOf(chain(beside, apply)(complete())), name).toEqual(unasked)
 })
 
 test("an arm that does nothing acts on nothing, whatever stands around it", () => {

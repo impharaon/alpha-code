@@ -4,7 +4,7 @@
 //! the system runs on the folder lane.
 
 use codepuppy_contracts::system::SystemFailure;
-use codepuppy_platform::system::files::{Handed, SystemFilesPort, make_folder};
+use codepuppy_platform::system::files::{CopyPlace, Handed, SystemFilesPort, make_folder};
 use codepuppy_preview::opens_in_editor;
 use codepuppy_workspace::{LinkTarget, link_target};
 use feature_workspace::FolderChoiceView;
@@ -37,7 +37,7 @@ enum HandOn {
     Open { editor: Option<String> },
     Look,
     Reveal,
-    CopyTo(PathBuf),
+    CopyTo(CopyPlace),
 }
 
 impl HandOn {
@@ -60,6 +60,7 @@ impl HandOn {
             (Self::CopyTo(_), SystemFailure::NotPermitted | SystemFailure::Gone | SystemFailure::Device) => {
                 Message::WorkspaceFileCopyRefused
             }
+            (Self::CopyTo(_), SystemFailure::Taken) => Message::WorkspaceFileCopyTaken,
             (Self::CopyTo(_), _) => Message::WorkspaceFileCopyFailed,
             (Self::Open { .. } | Self::Look | Self::Reveal, SystemFailure::NotPermitted) => {
                 Message::WorkspaceFileNoPermission
@@ -77,6 +78,11 @@ impl UserFolders {
         let named = files.default_folder.as_deref().and_then(Path::to_str);
         let default_folder = named.and_then(|path| CanonicalDirectory::new(path).ok());
         Self { files, default_folder, recent: None }
+    }
+
+    /// What opens and shows their files.
+    pub(super) fn system(&self) -> Option<Arc<dyn SystemFilesPort>> {
+        self.files.system.clone()
     }
 
     /// The folder of whoever is in no project.
@@ -200,6 +206,26 @@ impl HostCore {
         self.hand_on(self.file_in(window, path)?, window, HandOn::Open { editor })
     }
 
+    /// Opens a text file of the application itself with the user's editor, or with what the system has for it.
+    /// Where nothing opens it the user sees it in its folder.
+    pub(in crate::application) fn open_own_file(&mut self, window: WindowId, path: PathBuf) -> Result<(), HostError> {
+        let editor = ui_value(&self.settings.shared_snapshot()).general.open_files_with;
+        let open = HandOn::Open { editor: Some(editor).filter(|editor| !editor.is_empty()) };
+        let system = self.workspace.folders.files.system.clone();
+        let hand = move || -> Settle<WorkspaceScope> {
+            let done = system.map_or(Err(SystemFailure::Unsupported), |system| {
+                let file = Handed::Own(&path);
+                match open.run(system.as_ref(), file) {
+                    Err(SystemFailure::Unsupported) => system.reveal(file),
+                    done => done,
+                }
+            });
+            let done = done.map_err(|failure| HostError::OperationRefused(open.refusal(failure)));
+            Box::new(move |_, _, _| done.err())
+        };
+        Ok(self.submit(Job::on(LaneName::Folder, hand).asked_in(window))?)
+    }
+
     pub(super) fn look_at_file(&mut self, window: WindowId, path: String) -> Result<(), HostError> {
         self.hand_on(self.file_in(window, path)?, window, HandOn::Look)
     }
@@ -227,15 +253,29 @@ impl HostCore {
 
     /// Opens what the link in a chat of `window` names: the browser, the preview or nothing.
     pub(in crate::application) fn follow_link(&mut self, window: WindowId, link: &str) -> Result<(), HostError> {
+        self.follow_link_from(window, link, "")
+    }
+
+    /// [`Self::follow_link`] in the file the preview of `window` shows.
+    pub(super) fn follow_link_of_file(&mut self, window: WindowId, link: &str) -> Result<(), HostError> {
+        let shown = self.shown_resource(window);
+        let folder = match &shown {
+            Some(PreviewResourceRef::WorkspaceFile { relative_path, .. }) => relative_path.rsplit_once('/'),
+            _ => None,
+        };
+        self.follow_link_from(window, link, folder.map_or("", |(folder, _)| folder))
+    }
+
+    /// Opens what a link names that is relative to `folder` of the open one.
+    fn follow_link_from(&mut self, window: WindowId, link: &str, folder: &str) -> Result<(), HostError> {
         let chat = self.windows.get(&window).ok_or(HostError::UnknownWindow)?.chat.clone();
-        match link_target(link, chat.as_ref().map(|chat| &chat.directory)) {
+        match link_target(link, chat.as_ref().map(|chat| &chat.directory), folder) {
             LinkTarget::Address(address) => self.windows.ask_system(window, SystemAsk::OpenLink(address)),
             LinkTarget::Place => {}
             LinkTarget::File(path) => {
                 let workspace = chat.ok_or(HostError::NoWorkspace)?.workspace;
                 self.switch_surface(window, Surface::Workspace);
-                self.own::<WorkspaceScope>().view(window)?.selected_file = Some(path.clone());
-                self.open_file(window, workspace, path)?;
+                self.show_file(window, workspace, path)?;
             }
             LinkTarget::Outside => {
                 return Err(HostError::OperationRefused(codepuppy_ui::Message::WorkspaceLinkOutside));
@@ -285,7 +325,7 @@ impl DesktopHost {
         let mut core = self.core.borrow_mut();
         let done = match place {
             Ok(None) => return,
-            Ok(Some(place)) => core.hand_on(file, window, HandOn::CopyTo(place)),
+            Ok(Some(place)) => core.hand_on(file, window, HandOn::CopyTo(CopyPlace::chosen_now(place))),
             Err(_) => Err(HostError::OperationRefused(codepuppy_ui::Message::WorkspaceFileCopyFailed)),
         };
         if let Err(error) = done {

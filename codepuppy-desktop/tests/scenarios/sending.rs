@@ -13,6 +13,7 @@ mod support;
 #[path = "../support/wave2.rs"]
 mod wave2;
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,7 +29,7 @@ use codepuppy_contracts::primitives::{LeaseOwner, Redacted};
 use codepuppy_contracts::runtime::ActivationReason;
 use codepuppy_contracts::session::PromptPartSnapshotV1;
 use codepuppy_desktop::composition::engine::EngineDemand;
-use codepuppy_desktop::{ComposedHost, CompositionProfile, DesktopHost, HostConfig, Surface, WindowShell};
+use codepuppy_desktop::{ComposedHost, CompositionProfile, DesktopHost, HostConfig, Place, Surface, WindowShell};
 use codepuppy_models::custom_providers::CustomProviderEdit;
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
 use codepuppy_session::timeline::{EventSeq, HistoryExecution, HistorySnapshot};
@@ -119,9 +120,12 @@ impl Run {
         self.host.conversation_action(self.window, action).unwrap();
     }
 
-    fn attach(&self, file: &str) {
-        let attachment =
-            AttachmentRef { mime: String::new(), url: format!("file:///{file}"), filename: Some(file.to_owned()) };
+    /// Attaches the file `file` of `folder`, which is there from now on.
+    fn attach(&self, folder: &Path, file: &str) {
+        let path = folder.join(file);
+        std::fs::write(&path, file).unwrap();
+        let url = format!("file://{}", path.display());
+        let attachment = AttachmentRef { mime: String::new(), url, filename: Some(file.to_owned()) };
         self.host.attach_to_draft(self.window, attachment, None).unwrap();
     }
 
@@ -131,6 +135,12 @@ impl Run {
 
     fn draft(&self) -> String {
         self.host.draft(self.window)
+    }
+
+    /// Whether the window says `message` beside its page.
+    fn tells(&self, message: Message) -> bool {
+        let told = self.host.place(self.window, Place::Notices);
+        told.is_some_and(|told| format!("{told:?}").contains(message.key()))
     }
 
     /// Waits until the engine was given `texts` in all and nothing else is on its way.
@@ -376,6 +386,85 @@ fn a_message_that_cannot_go_out_comes_back_with_its_reason_and_the_text_it_had()
     run.has_sent(&outside, &["kept as it is"]);
 }
 
+/// What the last run registered lets a message go before an engine is up. What counts is what the engine it goes to
+/// registered: one without the model gets nothing, and the message is the draft it was.
+#[test]
+fn a_message_goes_to_no_engine_that_came_up_without_its_model() {
+    let root = TempRoot::new("send-gone", BuildChannel::Dev);
+    let outside = computer(&[CHAT]);
+    run_with_a_key(&outside, &root);
+    let run = begin(&outside, &root, Surface::Conversation);
+    run.pick(CHAT);
+    press_send(&run.host, run.window, "with the engine that has it");
+    run.has_sent(&outside, &["with the engine that has it"]);
+    run.ends();
+
+    // The press comes before the engine that is warmed up runs, here and in the run after this one.
+    outside.engine.registers(&[(BYOK, REASONER)]);
+    let (before, starts) = (outside.engine.start_count(), outside.engine.hold_starts());
+    let run = begin_held(&outside, &root, Surface::Conversation);
+    run.pick(CHAT);
+    assert_eq!(run.host.window_models(run.window).send_block, None, "it may go by what the last engine had");
+    press_send(&run.host, run.window, "kept as it is");
+    starts.open();
+    run.stops_waiting();
+    assert_eq!(outside.engine.start_count(), before + 1);
+    assert_eq!(outside.engine.prompts.submitted().len(), 1, "the engine that runs has no such model");
+    let blocked = run.host.window_models(run.window).send_block.expect("the page knows by now");
+    assert_eq!((run.draft().as_str(), run.tells(Message::send_block(blocked))), ("kept as it is", true));
+
+    // A chat nobody picked a model for goes on with what new chats run on by now.
+    run.converse(ConversationAction::EditDraft(String::new()));
+    run.ends();
+    outside.engine.registers(&[(BYOK, CHAT)]);
+    let starts = outside.engine.hold_starts();
+    let run = begin_held(&outside, &root, Surface::Conversation);
+    assert_eq!(
+        run.host.window_models(run.window).executable_target,
+        Some(model_key(ModelSource::Byok, BYOK, REASONER))
+    );
+    press_send(&run.host, run.window, "on the default");
+    starts.open();
+    run.has_sent(&outside, &["with the engine that has it", "on the default"]);
+    let sent = outside.engine.prompts.submitted().pop().unwrap();
+    assert_eq!(sent.model, Some(model_ref(BYOK, CHAT)));
+    run.ends();
+}
+
+/// Why a message did not go out is said in the chat it is of, wherever the window is by then.
+#[test]
+fn a_message_that_cannot_go_out_is_told_of_in_its_own_chat_only() {
+    let root = TempRoot::new("send-told", BuildChannel::Dev);
+    let outside = computer(&[CHAT, REASONER]);
+    let (run, gate) = begin_with_slow_models(&outside, &root);
+    // The engine does not come up, neither for the message nor to be warmed up.
+    let before = outside.engine.start_count();
+    outside.engine.fail_next_start("no-engine");
+    outside.engine.fail_next_start("no-engine");
+    press_send(&run.host, run.window, "early");
+    poll_until(&run.host, "the read of the models", |_| gate.entered() == 1);
+    run.converse(ConversationAction::NewChat);
+    run.converse(ConversationAction::EditDraft(String::from("private")));
+    let early = run.host.session_snapshot().chats_in(&run.host.chat(run.window).unwrap().directory, "early").remove(0);
+
+    gate.open();
+    poll_until(&run.host, "the failed start", |host| {
+        outside.engine.start_count() > before && host.pending_background_jobs() == 0
+    });
+    let offline = Message::ConversationEngineOffline;
+    assert_eq!((run.draft().as_str(), run.tells(offline)), ("private", false), "nobody pressed here");
+    assert_eq!(run.host.job_error(run.window), None);
+    run.host.open_chat_session(run.window, Some(early.session)).unwrap();
+    assert_eq!((run.draft().as_str(), run.tells(offline)), ("early", true));
+
+    // It is there until it is read or the next press of that chat, also after a look at another one.
+    run.converse(ConversationAction::NewChat);
+    assert!(!run.tells(offline));
+    run.host.open_chat_session(run.window, None).unwrap();
+    assert_eq!(run.draft(), "private");
+    run.ends();
+}
+
 #[test]
 fn a_draft_typed_in_a_new_chat_is_not_sent_for_the_message_that_waits() {
     let root = TempRoot::new("send-private", BuildChannel::Dev);
@@ -397,13 +486,13 @@ fn a_message_that_waits_goes_out_with_what_it_was_pressed_with() {
     let outside = computer(&[CHAT, REASONER]);
     let (run, gate) = begin_with_slow_models(&outside, &root);
     poll_until(&run.host, "the window's folder", |host| host.chat(run.window).is_some());
-    run.attach("before.md");
+    run.attach(&root.path, "before.md");
     run.converse(ConversationAction::SelectTier(PermissionTier::ReadOnly));
     press_send(&run.host, run.window, "as it was pressed");
     poll_until(&run.host, "the read of the models", |_| gate.entered() == 1);
 
     run.pick(REASONER);
-    run.attach("after.md");
+    run.attach(&root.path, "after.md");
     run.converse(ConversationAction::SelectTier(PermissionTier::FullUnsandboxed));
     run.converse(ConversationAction::EditDraft(String::from("as it was pressed, and more")));
     gate.open();

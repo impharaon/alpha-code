@@ -28,7 +28,7 @@ use codepuppy_account::{AuthState, Edition};
 use codepuppy_contracts::entities::{
     A11yNodeKey, ApprovalRequestId, ApprovalScope, ArtifactId, CanonicalDirectory, CanonicalToolId, CloudJobId,
     MessageId, PartId, PreviewResourceRef, RiskClassification, ToolAuthority, ToolLocation, ToolOrigin, TurnId,
-    WebSurfaceProfile,
+    WebSurfaceProfile, WindowId,
 };
 use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_contracts::models::ModelSource;
@@ -40,7 +40,10 @@ use codepuppy_desktop::application::approval_desk::EngineControl;
 use codepuppy_desktop::{DesktopHost, HostConfig, Surface};
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
 use codepuppy_permissions::partitions::account_partition;
-use codepuppy_preview::{Command as PreviewCommand, Effect, NativeBounds, OverlayKind, PreviewBody, PreviewStatus};
+use codepuppy_preview::{
+    Command as PreviewCommand, Effect, NativeBounds, OverlayKind, PreviewBody, PreviewRequestId, PreviewStatus,
+    ReadCheck,
+};
 use codepuppy_session::timeline::{
     EventSeq, ExecutionStatus, HistoryExecution, HistoryMessage, HistoryPart, LiveEvent, LiveOutcome, MessageFacts,
     MessageRole, PartPayload, TextPart, TimelineEvent,
@@ -142,24 +145,20 @@ fn write_facts(workspace: codepuppy_contracts::entities::CanonicalDirectory, tar
     }
 }
 
-fn fetch_of(effects: &[Effect]) -> (codepuppy_preview::PreviewRequestId, codepuppy_contracts::entities::WindowId) {
+fn fetch_of(effects: Vec<Effect>) -> (PreviewRequestId, WindowId, ReadCheck) {
     effects
-        .iter()
+        .into_iter()
         .find_map(|effect| match effect {
-            Effect::Fetch { request, window, .. } => Some((*request, *window)),
+            Effect::Fetch { request, window, check, .. } => Some((request, window, check)),
             _ => None,
         })
-        .unwrap_or_else(|| panic!("no fetch in {effects:?}"))
+        .expect("a read is asked for")
 }
 
-/// Delivers a read the preview domain asked for, chunk by chunk, as the read adapter would.
+/// Delivers a read the preview domain asked for, as the read adapter would.
 fn deliver(host: &DesktopHost, chunks: &[Vec<u8>]) {
-    let (request, window) = fetch_of(&host.take_preview_effects());
-    for (index, bytes) in chunks.iter().enumerate() {
-        let index = u32::try_from(index).unwrap();
-        host.preview_command(PreviewCommand::ChunkArrived { window, request, index, bytes: bytes.clone() }).unwrap();
-    }
-    host.preview_command(PreviewCommand::FetchFinished { window, request }).unwrap();
+    let (request, window, check) = fetch_of(host.take_preview_effects());
+    host.preview_command(PreviewCommand::ReadEnded { window, request, read: check.check(chunks) }).unwrap();
 }
 
 struct Journey {
@@ -235,9 +234,11 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
 
     // AC-07 / #233: a video starts its transcript at once and the ready transcript is bound into
     // the send right after the file.
+    let clip = root.path.join("meeting.mp4");
+    std::fs::write(&clip, b"a clip").unwrap();
     let video = AttachmentRef {
         mime: String::new(),
-        url: String::from("file:///tmp/cp-t05-workspace/会议.mp4"),
+        url: format!("file://{}", clip.display()),
         filename: Some(String::from("会议.mp4")),
     };
     host_of(&rt).attach_to_draft(window, video.clone(), Some(digest(0x33))).unwrap();
@@ -591,13 +592,14 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
     // AC-20: the workspace diff, a file preview read chunk by chunk and verified.
     let host = host_of(&rt);
     let diff = WorkspaceFacts {
-        files: Vec::new(),
-        changes: vec![ChangedFileView {
+        changes: Some(vec![ChangedFileView {
             path: String::from("src/report.rs"),
             kind: ChangeKind::Modified,
             additions: 1,
             deletions: 1,
-        }],
+            seen: None,
+        }]),
+        is_git_asked: true,
         hunks: [(
             String::from("src/report.rs"),
             vec![UnifiedDiffHunkView {
@@ -609,17 +611,20 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
             }],
         )]
         .into(),
+        ..WorkspaceFacts::default()
     };
     host.report_workspace(chat.workspace.clone(), diff);
     let file_chunks =
         previews.serve_file(&chat.workspace, &chat.directory, "src/report.rs", b"fn report() -> Csv {}\n");
     host.set_surface(window, Surface::Workspace);
     refresh(&mut rt);
-    press(&mut rt, "workspace/tab-changes");
+    let all = feature_workspace::FeatureAction::ShowReview(feature_workspace::ReviewShown::All);
+    host_of(&rt).workspace_action(window, all).unwrap();
+    refresh(&mut rt);
     press(&mut rt, &codepuppy_ui::action_list_key("workspace/changes", 0, "open"));
     assert!(element(&rt, "workspace/hunks").is_some(), "the selected change's hunks are drawn");
-    let hunks = text_of(&rt, &codepuppy_ui::action_list_key("workspace/hunks", 2, "text"));
-    assert_eq!(hunks.as_deref(), Some("+fn report() -> Csv {}"));
+    let is_drawn = |line| rt.elements().iter().any(|info| info.text.as_deref() == Some(line));
+    assert!(is_drawn("fn report() {}") && is_drawn("fn report() -> Csv {}"), "what went and what came");
     deliver(host_of(&rt), &file_chunks);
     let pane = host_of(&rt).preview_pane(window).unwrap();
     assert!(
@@ -669,7 +674,7 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
     refresh(&mut rt);
     assert_eq!(host_of(&rt).take_preview_effects(), [Effect::HideNative { window }], "leaving chat mode hides it");
     world.gateway.will_grant(grant("b", Edition::Cn, None));
-    browser_sign_in(&mut rt, &world.gateway, "account/switch", "code-b");
+    browser_sign_in(&mut rt, &world.gateway, OTHER_ACCOUNT, "code-b");
     let host = host_of(&rt);
     let second_epoch = host.account_snapshot().unwrap().epoch;
     assert!(second_epoch > first_epoch);
@@ -862,7 +867,7 @@ fn a_workspace_file_is_read_from_the_workspace_itself_off_the_frame_and_never_on
     host.flush_background();
     let pane = host.preview_pane(window).unwrap();
     assert!(
-        matches!(&pane.status, PreviewStatus::Ready(ready) if matches!(&ready.body, PreviewBody::Text { text: shown, .. } if shown == &text)),
+        matches!(&pane.status, PreviewStatus::Ready(ready) if matches!(&ready.body, PreviewBody::Text { text: shown, .. } if **shown == *text)),
         "{:?}",
         pane.status
     );

@@ -16,6 +16,9 @@ use rune::{
     grid, row, text,
 };
 
+use crate::components::run_dot;
+use crate::icons::{IconName, icon};
+use crate::tokens::radius;
 use crate::{DesktopTheme, Swatch, UiIntent};
 
 /// The 16 colours of the palette; the published terminal keeps those of its emulator.
@@ -29,10 +32,10 @@ const FOOT: u32 = 0x71_727a;
 const SELECTED: Swatch = Swatch::rgba(0xd4d4_d840);
 const EDGE: Swatch = Swatch::rgba(0xffff_ff14);
 
-/// Rows of a terminal while nothing around it says how high it may be.
-const ROWS_AT_LEAST: f32 = 24.0;
-/// Room around the cells.
-const PADDING: f32 = 12.0;
+/// What runs, in the line under the screen.
+const RUNS: Swatch = Swatch::opaque(0x4a_de80);
+/// Under this width of the cells the line has only room for the short words about the fence.
+const NARROW: f32 = 338.0;
 /// Near this edge of the cells a selection goes on beyond them.
 const SCROLL_EDGE: f32 = 30.0;
 const SCROLL_EVERY: Duration = Duration::from_millis(50);
@@ -223,12 +226,16 @@ fn drawn_rows(view: &TerminalView, style: TextStyle) -> Vec<Rc<GridRow>> {
     })
 }
 
-/// Width and height of one cell in `style`.
-pub(crate) fn cell_size(style: TextStyle) -> [f32; 2] {
+/// How high a line is for the size of its letters: the released client makes it 33 pixels for 28.
+const LINE: f32 = 33.0 / 28.0;
+
+/// `style` with the height of its lines, and the width and height of one cell in it.
+fn cell_of(style: TextStyle) -> (TextStyle, [f32; 2]) {
     const SAMPLE: &str = "MMMMMMMMMMMMMMMM";
     let width = rune::text::advance(SAMPLE, style) / SAMPLE.len() as f32;
-    let (_, height) = rune::text::measure("Mg", &[], style, None);
-    [width.max(1.0), height.round().max(1.0)]
+    // Whole pixels where a point has two of them.
+    let height = ((style.size * LINE * 2.0).round() / 2.0).max(1.0);
+    (style.lh(height), [width.max(1.0), height])
 }
 
 /// The place of the pointer at `x` and `y` of the cells.
@@ -253,6 +260,26 @@ pub fn terminal_foot_key(key: &str) -> String {
     format!("{key}:foot")
 }
 
+/// What the line under a terminal says of it, with its size at the end.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TerminalFoot {
+    pub is_running: bool,
+    /// The program it was opened with.
+    pub shell: Option<String>,
+    /// That program runs behind the fence of the application, which closes some of the user's own
+    /// configuration to it.
+    pub is_fenced: bool,
+}
+
+/// The words of a [`TerminalFoot`] in the language of the window.
+pub(crate) struct FootWords<'a> {
+    pub(crate) state: &'a str,
+    pub(crate) is_running: bool,
+    pub(crate) shell: Option<&'a str>,
+    /// All of it, only that there is a fence, and what that means.
+    pub(crate) fence: Option<[&'a str; 3]>,
+}
+
 /// What the page knows of a terminal beside what is on its screen.
 pub(crate) struct TerminalParts<'a> {
     pub(crate) label: &'a str,
@@ -260,7 +287,7 @@ pub(crate) struct TerminalParts<'a> {
     pub(crate) preedit: Option<&'a str>,
     /// It has the keyboard.
     pub(crate) has_focus: bool,
-    pub(crate) foot: String,
+    pub(crate) foot: FootWords<'a>,
 }
 
 /// The terminal keyed `key`, whose acts call `dispatch`.
@@ -275,8 +302,7 @@ where
     S: 'static,
     F: Fn(&mut S, UiIntent) + 'static,
 {
-    let style = theme.typography.terminal(theme.typography.body);
-    let cell = cell_size(style);
+    let (style, cell) = cell_of(theme.typography.terminal(theme.typography.body));
     let act = {
         let dispatch = Rc::clone(dispatch);
         move |state: &mut S, act: TerminalAct| dispatch(state, UiIntent::Terminal { terminal: key, act })
@@ -349,31 +375,59 @@ where
             }
         });
     }
-    let room = el().w_full().grow(1.0).clip_rounded(0.0).child(cells).on_layout(
+    // Beside the layout: how much room there is must not follow from how many rows there are now.
+    let room = el().w_full().grow(1.0).clip_rounded(0.0).child(cells.absolute(0.0, 0.0)).on_layout(
         move |state: &mut S, [_, _, room_width, room_height]: [f32; 4]| {
             let count = |room: f32, size: f32| (room / size).floor().clamp(1.0, 1000.0) as u16;
             act(state, TerminalAct::Fits { columns: count(room_width, width), rows: count(room_height, height) });
         },
     );
+    // While it has the keyboard, the frame of the stage says so: the cursor blinks either way.
+    let line = if parts.has_focus { theme.palette.focus_ring } else { theme.palette.border };
     col()
         .key(stage_key(key))
         .role("none")
         .w_full()
         .grow(1.0)
-        .min_h(ROWS_AT_LEAST * height + 2.0 * PADDING)
-        .padding(PADDING)
-        .radius(theme.radius())
-        .border(1.0, EDGE.color())
+        .min_h(0.0)
+        .radius(radius::LG)
+        .clip_rounded(radius::LG)
+        .border(1.0, line.color())
         .fill(swatch(STAGE))
-        .gap(theme.space(2))
-        .child(room)
-        .child(
-            text(parts.foot.clone())
-                .key(terminal_foot_key(key))
-                .font(theme.typography.regular(theme.typography.caption))
-                .color(swatch(FOOT))
-                .wrap(),
-        )
+        .child(room.min_h(0.0))
+        .child(foot_of(key, view, &parts.foot, f32::from(view.columns) * width < NARROW, theme))
+}
+
+/// The line under the screen: whether something runs, what, behind which fence and how large it is.
+fn foot_of(key: &str, view: &TerminalView, words: &FootWords<'_>, is_narrow: bool, theme: &DesktopTheme) -> El {
+    let style = theme.typography.code(theme.typography.caption - 1.0);
+    let ink = if words.is_running { RUNS } else { Swatch::opaque(FOOT) };
+    let said = |words: &str, ink: Swatch| text(words.to_owned()).font(style).color(ink.color());
+    let between = || said("·", Swatch::opaque(FOOT)).a11y_hidden();
+    let state = row().items_center().gap(5.0).shrink_by(0.0).child(run_dot(ink, words.is_running));
+    let mut line = row().w_full().items_center().gap(8.0).px(10.0).py(6.0).child(state.child(said(words.state, ink)));
+    let mut read = vec![words.state.to_owned()];
+    if let Some(shell) = words.shell {
+        line = line.child(between()).child(said(shell, Swatch::opaque(FOOT)));
+        read.push(shell.to_owned());
+    }
+    if let Some([whole, short, detail]) = words.fence {
+        let shown = said(if is_narrow { short } else { whole }, Swatch::opaque(FOOT)).truncate().min_w(0.0).shrink();
+        let mark = icon(IconName::Shield, 10.0, Swatch::opaque(FOOT));
+        let pill = row().h(18.0).items_center().gap(5.0).px(7.0).min_w(0.0).shrink().radius(radius::FULL);
+        let pill = pill.border(1.0, EDGE.color()).help(format!("{short}\n{detail}")).child(mark).child(shown);
+        line = line.child(between()).child(pill);
+        read.push(whole.to_owned());
+    }
+    let size = format!("{}×{}", view.columns, view.rows);
+    line = line.child(el().grow(1.0)).child(said(&size, Swatch::opaque(FOOT)).shrink_by(0.0));
+    read.push(size);
+    // It is read as one line.
+    line.key(terminal_foot_key(key))
+        .role("text")
+        .label(read.join(" · "))
+        .border_sides([1.0, 0.0, 0.0, 0.0], EDGE.color())
+        .shrink_by(0.0)
 }
 
 /// The cursor, and at it what the input method composes.

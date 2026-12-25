@@ -22,7 +22,7 @@ fn main() {
 #[cfg(target_os = "macos")]
 mod macos {
     use std::collections::{BTreeMap, BTreeSet};
-    use std::ffi::{CStr, c_char, c_int, c_void};
+    use std::ffi::{CStr, CString, c_char, c_int, c_void};
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::path::{Path, PathBuf};
@@ -38,14 +38,14 @@ mod macos {
     use codepuppy_platform::crypto::sha256;
     use codepuppy_platform::proxy::{DialFailure, DialScope, EgressDialer, EgressTarget};
     use codepuppy_platform::web_surface::{
-        McpAppBinding, NetworkAccess, OffscreenCaptureSpec, PageEvents, SurfaceBounds, WebsiteSession,
-        preview_document_url, preview_page_url, web_view_storage,
+        BackendOperation, McpAppBinding, NetworkAccess, OffscreenCaptureSpec, PageEvents, SurfaceBounds,
+        WebsiteSession, application_draws, preview_document_url, preview_page_url, web_view_storage, web_view_stores,
     };
     use codepuppy_platform::{
         ManagedWebSurfaceCarrier, PlatformWebSurfaceBackend, PreviewDocumentSource, SurfaceSpec, WalletOwner,
         WebOrigin, WebSurfaceCarrier, WebSurfaceHandle,
     };
-    use codepuppy_preview::{OfficeFormat, PageZoom};
+    use codepuppy_preview::{MediaFormat, OfficeFormat, PageFormat, PageZoom};
     use raw_window_handle::{AppKitWindowHandle, HandleError, HasWindowHandle, RawWindowHandle, WindowHandle};
     use rune_objc::runtime::objc_getClass;
     use rune_objc::{AnyObject, NIL, NO, NSPoint, NSRect, NSSize, autoreleasepool, msg_send};
@@ -55,12 +55,17 @@ mod macos {
 
     type Case = (&'static str, fn(&Desk));
 
-    const CASES: [Case; 11] = [
+    const CASES: [Case; 16] = [
         ("a_wallet_is_signed_in_stays_at_its_origin_and_leaves_nothing", wallet),
         ("a_storage_nobody_could_remove_is_not_taken_for_removed", not_removed),
+        ("a_storage_is_gone_once_nobody_writes_to_it_any_more", written_late),
+        ("a_storage_nothing_names_any_more_is_found_and_removed", unnamed),
+        ("an_application_removes_a_storage_before_it_drew_any_page", never_drawn),
+        ("an_application_in_another_home_leaves_that_of_the_account_alone", another_home),
         ("a_preview_is_drawn_without_script_or_network", preview),
         ("documents_are_drawn_as_they_are_laid_out_and_at_any_size", documents),
         ("the_page_that_lays_out_documents_reaches_nothing", layout_page),
+        ("recordings_films_and_moving_pictures_are_shown", recordings),
         ("an_mcp_app_has_its_origins_its_bridge_and_no_storage", mcp_app),
         ("a_capture_has_the_pixels_it_was_asked_for", capture),
         ("a_page_that_cannot_be_loaded_is_told_and_loads_when_it_is_asked_for_again", unreachable),
@@ -71,14 +76,18 @@ mod macos {
     const TICKET: &str = "ticket-nobody-may-read";
     const KEPT: &str = "kept-by-the-page";
 
-    /// Has this program wipe the partitions in the folder it names, and be no application.
+    /// Has this program wipe the partitions in the folder it names, and be no application or one.
     const WIPES: &str = "CODEPUPPY_WEB_VIEW_TEST_WIPES";
+    const WIPES_AS_APPLICATION: &str = "CODEPUPPY_WEB_VIEW_TEST_WIPES_AS_APPLICATION";
 
     // ── the process ──────────────────────────────────────────────────────────────────────────
 
     pub fn main() {
         if let Some(partitions) = std::env::var_os(WIPES) {
-            wipe_without_an_application(partitions.into());
+            wipe(partitions.into());
+        }
+        if std::env::var_os(WIPES_AS_APPLICATION).is_some() {
+            return run(PathBuf::new(), vec![("wipes", wipe_as_application)]);
         }
         let (chosen, home) = supervised::begin(&CASES.map(|(name, _)| name));
         run(home, CASES.into_iter().filter(|(name, _)| chosen.contains(name)).collect());
@@ -286,6 +295,30 @@ mod macos {
             })
         }
 
+        /// Has the page in it run `script`, as if the user had done that. A page of this test says what became of
+        /// it in its title.
+        fn runs(self, script: &str) {
+            let script = CString::new(script).unwrap();
+            on_main(move || unsafe {
+                let views: *mut AnyObject = msg_send![self.0 as *mut AnyObject, subviews];
+                let view: *mut AnyObject = msg_send![views, firstObject];
+                let text: *mut AnyObject =
+                    msg_send![objc_getClass(c"NSString".as_ptr()), stringWithUTF8String: script.as_ptr()];
+                let nothing: *mut AnyObject = std::ptr::null_mut();
+                let (): () = msg_send![view, evaluateJavaScript: text, completionHandler: nothing];
+            });
+        }
+
+        fn title(self) -> String {
+            on_main(move || unsafe {
+                let views: *mut AnyObject = msg_send![self.0 as *mut AnyObject, subviews];
+                let view: *mut AnyObject = msg_send![views, firstObject];
+                let title: *mut AnyObject = msg_send![view, title];
+                let title: *const c_char = msg_send![title, UTF8String];
+                CStr::from_ptr(title).to_string_lossy().into_owned()
+            })
+        }
+
         /// Gives the page in it the keyboard, as a click on one of its fields does.
         fn is_clicked(self) {
             on_main(move || unsafe {
@@ -330,10 +363,45 @@ mod macos {
                 Some(process).filter(|process| *process > 0)
             })
         }
+
+        /// The process that keeps the storage and the cache of the page in it.
+        fn writer(self) -> c_int {
+            let writer = move || {
+                on_main(move || unsafe {
+                    let views: *mut AnyObject = msg_send![self.0 as *mut AnyObject, subviews];
+                    let view: *mut AnyObject = msg_send![views, firstObject];
+                    let configuration: *mut AnyObject = msg_send![view, configuration];
+                    let store: *mut AnyObject = msg_send![configuration, websiteDataStore];
+                    let process: c_int = msg_send![store, _networkProcessIdentifier];
+                    process
+                })
+            };
+            until(|| writer() > 0).expect("the page has a process for the network");
+            writer()
+        }
+    }
+
+    /// A process that gets no turn, like one on a machine with much to do, until this is dropped.
+    struct Held(c_int);
+
+    impl Held {
+        fn new(process: c_int) -> Self {
+            const STOP: c_int = 17;
+            // Zero would be this program and all it was started with.
+            assert!(process > 1 && unsafe { kill(process, STOP) } == 0);
+            Self(process)
+        }
+    }
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            const CONTINUE: c_int = 19;
+            unsafe { kill(self.0, CONTINUE) };
+        }
     }
 
     fn until(mut holds: impl FnMut() -> bool) -> Option<()> {
-        let end = Instant::now() + Duration::from_secs(10);
+        let end = Instant::now() + Duration::from_secs(30);
         while !holds() {
             if Instant::now() > end {
                 return None;
@@ -440,6 +508,7 @@ mod macos {
         left: Mutex<Vec<String>>,
         said: Mutex<Vec<String>>,
         not_laid_out: Mutex<Vec<WebSurfaceHandle>>,
+        titled: Mutex<Vec<(WebSurfaceHandle, String)>>,
     }
 
     impl PageEvents for Heard {
@@ -449,6 +518,10 @@ mod macos {
 
         fn failed(&self, handle: WebSurfaceHandle) {
             self.failed.lock().unwrap().push(handle);
+        }
+
+        fn titled(&self, handle: WebSurfaceHandle, title: &str) {
+            self.titled.lock().unwrap().push((handle, title.to_owned()));
         }
 
         fn not_laid_out(&self, handle: WebSurfaceHandle) {
@@ -539,6 +612,7 @@ mod macos {
                 account: AccountId::new(account).unwrap(),
                 ticket: Redacted::new(format!("{TICKET}-{account}")),
                 expires_at: UtcTimestamp::from_epoch_millis(4_000_000_000_000),
+                page: "/wallet",
             };
             self.carrier.open_wallet(epoch, url, session).unwrap()
         }
@@ -552,10 +626,12 @@ mod macos {
 
         /// Opens a document that is laid out, as the pane of a window does.
         fn open_document(&self, format: OfficeFormat, bytes: &[u8]) -> WebSurfaceHandle {
+            self.open_page(PageFormat::Office(format), bytes)
+        }
+
+        fn open_page(&self, format: PageFormat, bytes: &[u8]) -> WebSurfaceHandle {
             let url = preview_page_url(&self.documents.keep(bytes), Some(format));
-            let spec =
-                if format == OfficeFormat::Pdf { SurfaceSpec::HtmlPreviewSandbox } else { SurfaceSpec::OfficeLayout };
-            let handle = self.carrier.open_surface(&spec, FIRST).unwrap();
+            let handle = self.carrier.open_surface(&SurfaceSpec::of_document(Some(format)), FIRST).unwrap();
             self.carrier.navigate(handle, &url).unwrap();
             handle
         }
@@ -678,8 +754,85 @@ mod macos {
         assert_eq!(storages(&desk.home), Vec::<PathBuf>::new());
     }
 
-    /// The run of a program on the data root that never becomes an application. It says what it wiped.
-    fn wipe_without_an_application(partitions: PathBuf) -> ! {
+    /// The process of the network writes to the cache a second after a page came, whether its view is still
+    /// open or not, and ends when it has time for that. Its storage is gone after it, and not before.
+    fn written_late(desk: &Desk) {
+        let site = Site::start(|_| filled(GREEN));
+        let host = Host::new(desk, "written-late", Some(&site));
+        let records = || fs::read_dir(&host.partitions).unwrap().count();
+        let opened = |epoch| {
+            let wallet = host.open_wallet(epoch, "anna", &site.url("/wallet"));
+            host.show(wallet);
+            host.heard.is_loaded(wallet, 1);
+            let writer = host.container.writer();
+            (wallet, writer, Held::new(writer))
+        };
+        host.sign_in(FIRST, "anna");
+        let (wallet, writer, held) = opened(FIRST);
+        host.carrier.close(wallet).unwrap();
+        // The account signs out long after that.
+        thread::sleep(Duration::from_millis(1_600));
+        host.sign_in(SECOND, "anna");
+        let store = storages(&desk.home).remove(0);
+        // What the process has not come to yet is written in its place, as it does it, once all was removed.
+        let late = thread::spawn(move || {
+            until(|| !store.exists()).expect("what is there goes at once");
+            let record = store.join("NetworkCache/Version 17/Records/0/Resource");
+            fs::create_dir_all(&record).unwrap();
+            fs::write(record.join("late"), KEPT).unwrap();
+            drop(held);
+        });
+        let wiped = host.carrier.wipe_ended_wallets();
+        late.join().unwrap();
+        assert_eq!((wiped.wiped.len(), wiped.failures), (1, Vec::new()));
+        assert_eq!(storages(&desk.home), Vec::<PathBuf>::new(), "it was said to be gone");
+        assert!(!is_running(writer), "and who could write it again has ended");
+        assert_eq!(records(), 0);
+
+        // One that does not end may still write: nobody says that all is gone, and the next wipe knows of it.
+        let (_, writer, held) = opened(SECOND);
+        host.sign_in(AccountEpoch::new(3), "anna");
+        let wiped = host.carrier.wipe_ended_wallets();
+        assert_eq!((wiped.wiped.len(), wiped.failures), (0, vec![BackendOperation::WipePartition]));
+        assert_eq!(records(), 1);
+        drop(held);
+        until(|| !is_running(writer)).expect("the process ends once it has its turn");
+        assert_eq!(host.carrier.wipe_ended_wallets().failures, Vec::new());
+        assert_eq!((storages(&desk.home), records()), (Vec::new(), 0));
+    }
+
+    /// A run that crashed or a cleared data root leaves a storage without the directory it is known by. The
+    /// next start finds it on the disk, and leaves alone what another data root has there.
+    fn unnamed(desk: &Desk) {
+        let site = Site::start(|_| filled(GREEN));
+        let start = |name| {
+            let host = Host::new(desk, name, Some(&site));
+            host.sign_in(FIRST, "anna");
+            host
+        };
+        let (other, cleared) = (left_by(desk, "another-root", &site), left_by(desk, "cleared-root", &site));
+        let stores = |partitions: &Path| web_view_stores(partitions).unwrap();
+        let (others, left) = (stores(&other), stores(&cleared));
+        assert_eq!((others.len(), left.len(), storages(&desk.home).len()), (1, 1, 2));
+        fs::remove_dir_all(&cleared).unwrap();
+        assert_eq!(stores(&cleared), left, "it is named without the directory");
+
+        assert_eq!(start("cleared-root").carrier.wipe_ended_wallets().failures, Vec::new());
+        assert_eq!((stores(&cleared), storages(&desk.home)), (Vec::new(), others));
+        // That one goes with its own account.
+        let host = start("another-root");
+        host.sign_in(SECOND, "berta");
+        assert_eq!(host.carrier.wipe_ended_wallets().failures, Vec::new());
+        assert_eq!(storages(&desk.home), Vec::<PathBuf>::new());
+    }
+
+    fn wipe_as_application(_: &Desk) {
+        assert!(on_main(application_draws));
+        wipe(std::env::var_os(WIPES_AS_APPLICATION).unwrap().into());
+    }
+
+    /// The run of a program on the data root. It says what it wiped.
+    fn wipe(partitions: PathBuf) -> ! {
         let backend = PlatformWebSurfaceBackend::new(partitions);
         let wiped = ManagedWebSurfaceCarrier::new(backend, None, FIRST).wipe_ended_wallets();
         println!("{} wiped, {:?}", wiped.wiped.len(), wiped.failures);
@@ -710,6 +863,54 @@ mod macos {
         fs::create_dir(host.partitions.join("wallet-epoch-9-left")).unwrap();
         let said = other.output().unwrap();
         assert_eq!(String::from_utf8_lossy(&said.stdout), "1 wiped, []\n");
+    }
+
+    /// An application on `partitions` that wipes them and never drew a page; what it says of that. It lives in
+    /// `home`, and the system has the storages in `account`.
+    fn wipes_in(home: &Path, account: &Path, partitions: &Path) -> String {
+        let mut other = Command::new(std::env::current_exe().unwrap());
+        supervised::at_home(&mut other, home).env("CFFIXED_USER_HOME", account);
+        let said = other.env(WIPES_AS_APPLICATION, partitions).output().unwrap();
+        assert!(said.status.success(), "{said:?}");
+        String::from_utf8(said.stdout).unwrap()
+    }
+
+    /// The wallet was open in the run before, and this one has shown no page yet when the account signs out.
+    fn never_drawn(desk: &Desk) {
+        let site = Site::start(|_| filled(GREEN));
+        let left = left_by(desk, "never-drawn", &site);
+        assert_eq!(wipes_in(&desk.home, &desk.home, &left), "1 wiped, []\n");
+        assert_eq!((storages(&desk.home), fs::read_dir(&left).unwrap().count()), (Vec::new(), 0));
+    }
+
+    /// The system has the storages in the home of the account. An application that was given another one, as a
+    /// harness does, is none of that home: it leaves alone what it finds there and does not say that it is gone.
+    fn another_home(desk: &Desk) {
+        let site = Site::start(|_| filled(GREEN));
+        let left = left_by(desk, "another-home", &site);
+        let before = storages(&desk.home);
+        assert_eq!(before.len(), 1);
+        let elsewhere = desk.home.join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        // Neither the partition it knows nor what may lie there without a name.
+        assert_eq!(wipes_in(&elsewhere, &desk.home, &left), "0 wiped, [WipePartition, WipePartition]\n");
+        assert_eq!((storages(&desk.home), fs::read_dir(&left).unwrap().count()), (before, 1));
+        assert_eq!(wipes_in(&desk.home, &desk.home, &left), "1 wiped, []\n");
+    }
+
+    /// The partitions of a run called `name` whose wallet was open.
+    fn left_by(desk: &Desk, name: &str, site: &Site) -> PathBuf {
+        let host = Host::new(desk, name, Some(site));
+        host.sign_in(FIRST, "anna");
+        let wallet = host.open_wallet(FIRST, "anna", &site.url("/wallet"));
+        host.show(wallet);
+        host.heard.is_loaded(wallet, 1);
+        let writer = host.container.writer();
+        host.carrier.close(wallet).unwrap();
+        // The process of the network goes with a run. This program goes on, and its process would write the
+        // cache where another program has removed the storage meanwhile.
+        until(|| !is_running(writer)).expect("the process ends when it has written");
+        host.partitions.clone()
     }
 
     fn preview(desk: &Desk) {
@@ -751,7 +952,7 @@ mod macos {
     fn documents(desk: &Desk) {
         const RED: [u8; 3] = [200, 0, 0];
         let host = Host::new(desk, "documents", None);
-        let laid_out = || OfficeFormat::ALL.map(|format| host.carrier.backend().lays_out(format));
+        let laid_out = || OfficeFormat::ALL.map(|format| host.carrier.backend().lays_out(PageFormat::Office(format)));
         assert_eq!(laid_out(), [false, false, false, true], "without the page the system has a PDF");
         host.carrier.backend().lay_out_with(office_page());
         assert_eq!(laid_out(), [true; 4]);
@@ -868,6 +1069,77 @@ mod macos {
         assert_eq!(host.heard.left.lock().unwrap().len(), 0, "nor does it send the user there");
         assert_eq!(storages(&desk.home), Vec::<PathBuf>::new(), "and it keeps nothing");
         host.carrier.close(shown).unwrap();
+    }
+
+    /// What the application makes no pixels of itself is shown by its own page: a drawing whose script never
+    /// runs, a picture that moves, a film and a recording. One the system cannot play is said.
+    /// Presses the button of the player and says so once its time goes on.
+    const PLAYS: &str = "(() => {
+        const media = document.querySelector('audio, video');
+        document.title = 'it stands';
+        media.addEventListener('timeupdate', () => { if (media.currentTime > 0) document.title = 'it plays' });
+        document.querySelector('.bar button').click();
+    })()";
+
+    fn recordings(desk: &Desk) {
+        let site = Site::start(|_| String::new());
+        let host = Host::new(desk, "recordings", None);
+        assert!(
+            PageFormat::all()
+                .filter(|of| matches!(of, PageFormat::Media(_)))
+                .all(|of| { host.carrier.backend().lays_out(of) })
+        );
+        let [red, green, blue] = GREEN;
+        let away = site.url("/leave");
+        let drawing = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='300' height='200'>\
+             <rect width='300' height='200' fill='rgb({red},{green},{blue})'/><image href='{away}'/>\
+             <script>document.documentElement.remove(); fetch('{away}')</script></svg>"
+        );
+        // One pixel of a table of two colours.
+        let mut picture = b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff".to_vec();
+        picture.extend(b"\x2c\0\0\0\0\x01\0\x01\0\0\x02\x02\x44\x01\0\x3b");
+        let mut sound =
+            b"RIFF\xa4\x1f\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x40\x1f\0\0\x01\0\x08\0data\x80\x1f\0\0"
+                .to_vec();
+        sound.extend([128; 8064]);
+        let film: &[u8] = include_bytes!("../samples/platform-sample.mp4");
+        let shown: [(MediaFormat, &[u8]); 4] = [
+            (MediaFormat::Svg, drawing.as_bytes()),
+            (MediaFormat::Gif, &picture),
+            (MediaFormat::Mp4, film),
+            (MediaFormat::Wav, &sound),
+        ];
+        for (format, bytes) in shown {
+            let view = host.open_page(PageFormat::Media(format), bytes);
+            host.show(view);
+            host.heard.is_loaded(view, 1);
+            if format == MediaFormat::Svg && !supervised::is_out_of_sight() {
+                until(|| desk.width_of(GREEN) > 100).expect("the drawing is there");
+            }
+            assert_eq!(host.heard.not_laid_out.lock().unwrap().len(), 0, "{format:?}");
+            if matches!(format, MediaFormat::Mp4 | MediaFormat::Wav) {
+                host.container.runs(PLAYS);
+                let title = || host.container.title();
+                until(|| title() == "it plays").unwrap_or_else(|| panic!("{format:?} is {:?}", title()));
+            }
+            let processes = BTreeSet::from_iter(host.container.process());
+            host.carrier.close(view).unwrap();
+            host.is_closed(&processes);
+        }
+        for (format, bytes) in
+            [(MediaFormat::Mp4, &film[..64]), (MediaFormat::Mp3, b"no sound"), (MediaFormat::Svg, b"<svg")]
+        {
+            let view = host.open_page(PageFormat::Media(format), bytes);
+            host.show(view);
+            let said = || host.heard.not_laid_out.lock().unwrap().contains(&view);
+            until(said).unwrap_or_else(|| panic!("{format:?} was shown"));
+            assert!(!host.heard.loaded.lock().unwrap().contains_key(&view));
+            host.carrier.close(view).unwrap();
+        }
+        assert_eq!(site.connections(), 0, "it reaches no network: {:?}", site.requests("/"));
+        assert_eq!(host.heard.left.lock().unwrap().len(), 0);
+        assert_eq!(storages(&desk.home), Vec::<PathBuf>::new(), "and nothing is kept");
     }
 
     /// Connects every destination to a server of this test and notes which one was asked for.
@@ -1008,7 +1280,10 @@ mod macos {
     fn unreachable(desk: &Desk) {
         let hangs_up = Arc::new(AtomicBool::new(true));
         let hung = Arc::clone(&hangs_up);
-        let site = Site::start(move |_| if hung.load(Relaxed) { HANGS_UP.to_owned() } else { filled(GREEN) });
+        // The page is called something, and something else a moment later.
+        let called = "<title>Wallet</title><script>setTimeout(() => { document.title = 'Paid' }, 50)</script>";
+        let page = move || format!("{}{called}", filled(GREEN));
+        let site = Site::start(move |_| if hung.load(Relaxed) { HANGS_UP.to_owned() } else { page() });
         let host = Host::new(desk, "unreachable", Some(&site));
         host.sign_in(FIRST, "anna");
         let wallet = host.open_wallet(FIRST, "anna", &site.url("/wallet"));
@@ -1019,6 +1294,9 @@ mod macos {
         hangs_up.store(false, Relaxed);
         assert_eq!(host.open_wallet(FIRST, "anna", &site.url("/wallet")), wallet, "it is the same wallet");
         host.heard.is_loaded(wallet, 1);
+        let titled = || host.heard.titled.lock().unwrap().clone();
+        let called = ["Wallet", "Paid"].map(|title| (wallet, title.to_owned()));
+        until(|| titled() == called).unwrap_or_else(|| panic!("the page is called {:?}", titled()));
 
         // Another page of it does not come: the one it shows stays.
         hangs_up.store(true, Relaxed);

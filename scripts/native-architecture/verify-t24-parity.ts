@@ -6,6 +6,10 @@
 // ranks above what the one test shows that it is proven by. `check.ts` runs it in the gate. A shallow clone has nothing to compare an
 // old commit with: there the manifest is held to the files alone. A full one that lacks such a commit fails.
 //
+// What a test shows is one thing, that it ran another. That is said by the records of the candidate, which `prove-candidates.ts --records`
+// makes in one go: an entry counts for what it claims only while they are of the product as it lies here. The product goes on after
+// a candidate, which is no error; until the next one is proven, the entries read `not proven on this candidate`.
+//
 //   bun scripts/native-architecture/verify-t24-parity.ts [--json]
 import { execFileSync } from "node:child_process"
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs"
@@ -15,7 +19,10 @@ import { isDeepStrictEqual } from "node:util"
 import { SHORTCUTS } from "../../packages/ui-mac/src/renderer/features/settings/keybinds"
 import { codepuppyDesktopMenu } from "../../packages/ui-mac/src/shared/desktop-menu-policy"
 import { FRONTEND_SURFACE_MANIFEST } from "../../packages/ui-mac/src/shared/frontend-surface-manifest"
-import { type Engine, otherPackage, reportProblems, type Subject } from "../native-package/benchmarks"
+import { type Engine, otherPackage, type Population, reportProblems, type Subject } from "../native-package/benchmarks"
+import { SHIPPED } from "../native-package/builds"
+import { inputsHere } from "../native-package/inputs"
+import { UPGRADE_FILE } from "../native-package/release"
 import { G10_BENCHMARKS, G10_EVIDENCE } from "./g10"
 import { isOfReplaced, receiptOf, RECORDS } from "./records"
 import {
@@ -38,12 +45,16 @@ import { hasCommit as commitIn } from "./upstream-inventory"
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..")
 const NATIVE = "codepuppy-desktop"
-const REGISTRY = "docs/architecture/codepuppy-authority-registry.json"
+export const REGISTRY = "docs/architecture/codepuppy-authority-registry.json"
 const BASELINE = "scripts/native-architecture/baseline/architecture.json"
 export const READINESS = receiptOf("readiness-report.json")
 const READINESS_FOLDER = dirname(READINESS)
 /** The manifest inside the candidate, as G10 keeps it beside its release: it says which engine that package has. */
 export const RUNTIME = `${G10_EVIDENCE}/release/runtime-manifest.json`
+/** What became of a released client that updated itself to the candidate. G10 judges it, and here is asked which candidate that was. */
+export const UPGRADE = `${G10_EVIDENCE}/${UPGRADE_FILE}`
+/** What became of every case that is cited here and runs on no candidate, on the sources the candidate was built from. */
+export const CASES = `${READINESS_FOLDER}/t24-cases.json`
 /** The commit whose readiness report split the authorities and said what EP-14 corrects. Later reports replace it. */
 const REPORTED_AT = "939bd1ecc0d04e5f42c2b8a9c4b4ed92c54cbe9f"
 const COMMANDS = `${NATIVE}/crates/codepuppy-ui/src/commands.rs`
@@ -55,35 +66,30 @@ const STATUSES = ["verified", "partial-with-gap", "justified-not-applicable"] as
 const REPOSITORY_ENGINE = "Machine::new"
 /** One built package. Another platform, engine or build is another one, and what one showed or measured says nothing of the other. */
 type Package = { [name in keyof Subject]?: unknown }
+/** What a record holds: the package it is of, and what became of each case it ran, by the name of the case (`file::name`). */
+type Recorded = { on: Package | undefined; cases: Record<string, string> | undefined }
+const recorded = (facts: any): Recorded => ({ on: facts.candidate, cases: facts.cases })
 /**
  * What runs against a built candidate, by the very test (`file::name`): the level that shows (`evidenceLevels` of the report), and the
  * evidence it leaves. A claim of ⑥ or ⑦ has to cite one of them. Another test beside it runs on no candidate.
  */
-const CANDIDATE_RUNS: Record<
-  string,
-  { level: Level; evidence: string; of: (facts: any) => { passed: boolean; on: Package | undefined } }
-> = {
+const CANDIDATE_RUNS: Record<string, { level: Level; evidence: string; of: (facts: any) => Recorded }> = {
   [`${NATIVE}/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one`]:
-    {
-      level: "⑥",
-      evidence: receiptOf("t22-evidence.json"),
-      of: (facts) => ({ passed: facts.status === "passed", on: facts.candidate }),
-    },
+    { level: "⑥", evidence: receiptOf("t22-evidence.json"), of: recorded },
   // G10 judges every run of the report.
   [`${NATIVE}/tests/scenarios/candidate_runtime_benchmarks.rs::a_run_measures_every_duration_and_counts_every_invariant_as_zero`]:
-    {
-      level: "⑥",
-      evidence: G10_BENCHMARKS,
-      of: (facts) => ({ passed: facts.raw?.length > 0, on: facts.candidate }),
-    },
+    { level: "⑥", evidence: G10_BENCHMARKS, of: recorded },
   // The program asks the detached candidate for this file and is one run as a whole (`PROGRAMS`).
   "scripts/native-package/verify-candidate.ts::codepuppy-identity.md": {
     level: "⑦",
     evidence: `${G10_EVIDENCE}/g10-evidence.json`,
-    of: ({ platforms }) => ({
-      passed: /^verified-/.test(platforms?.["macOS-arm64"]?.status ?? ""),
-      on: platforms?.["macOS-arm64"]?.candidate,
-    }),
+    of: ({ platforms }) => {
+      const { status, candidate, execution } = platforms?.["macOS-arm64"] ?? {}
+      const { files, identity, behavior } = execution?.dataRoot?.instructions ?? {}
+      const became = /^verified-/.test(status ?? "") && identity && behavior ? "ok" : "FAILED"
+      const asked = list(files).map((name) => [`scripts/native-package/verify-candidate.ts::${name}`, became])
+      return { on: candidate, cases: Object.fromEntries(asked) }
+    },
   },
 }
 
@@ -578,7 +584,7 @@ const git = (...args: string[]) =>
 const hasCommit = once((revision: string) => commitIn(ROOT, revision))
 const isShallow = once((_: "clone") => git("rev-parse", "--is-shallow-repository").trim() === "true")
 
-/** The folders a candidate is built from. */
+/** The two folders every candidate names. What else it is made from is in `INPUTS`. */
 const PRODUCT = [NATIVE, "packages"] as const
 /** The id of the tree at `path` of a commit, or null where that commit has no such folder. */
 const treeOf = once((object: string) => {
@@ -592,25 +598,45 @@ const measured = once((_: "report"): any => json(READINESS).candidate)
 /** What is wrong with a measured report. The rows and their mutations read the same one again and again. */
 const measuredProblems = once((report: any): string[] => reportProblems(report))
 
+/** Where the records are read, and what the product is made from as it lies here, or null while a file of it is in no commit. */
+export type Records = { read: (file: string) => any; here: Record<string, string> | null }
+const inputs = once((_: "here") => inputsHere(ROOT))
+const KEPT: Records = {
+  read: (file) => (isFile(file) ? json(file) : {}),
+  get here() {
+    return inputs("here")
+  },
+}
+
+/** What an entry reads that no record of the product as it lies here bears out. */
+export const UNPROVEN = "not proven on this candidate"
+
 /**
- * The candidate the readiness report measured, and whether its product sources are still those of this commit. The ids of the two trees
- * say so in every clone: a pull request is squashed, which leaves the commit of the candidate behind and its trees as they are. The
- * product goes on after a candidate, which is no error: the claims stay those of that candidate, and whoever reads the summary sees
- * that it is not the product of today.
+ * Whether `on` is the build that is shipped, made from the product as it lies here and tried with nothing else. The content of all it
+ * was made from says so and not its commit: a pull request is squashed, which leaves that commit behind and the content as it is.
  */
-const candidate = once((_: "report") => {
-  const current = PRODUCT.every((path) => measured("report")?.productTrees?.[path] === treeOf(`HEAD:${path}`))
-  return {
-    sourceCommit: String(measured("report")?.sourceCommit),
-    bundleSha256: String(measured("report")?.bundleSha256),
-    current,
-    /** What the runs of the package say of the code of this checkout. Of a package built from it they say nothing. */
-    codeEvidence: current ? "reused: the product trees are equal" : "none: the product trees differ",
+const isOfHere = (on: Package | undefined, here: Records["here"]) =>
+  here !== null &&
+  on?.buildId === SHIPPED &&
+  isDeepStrictEqual(on.productTrees, here) &&
+  isDeepStrictEqual(on.changedInputs, [])
+
+/**
+ * What became of a case on the candidate `said`, as the record of its run has it, or null where no record of that candidate speaks of the
+ * product as it lies here.
+ */
+export function runsHere(said: Package, { read, here }: Records = KEPT): (test: string) => string | null {
+  const casesOf = ({ on, cases }: Recorded) => (otherPackage(on, said).length === 0 && isOfHere(on, here) ? (cases ?? {}) : null)
+  const runs = new Map(Object.entries(CANDIDATE_RUNS).map(([test, { evidence, of }]) => [test, casesOf(of(read(evidence)))]))
+  const cited = casesOf(recorded(read(CASES)))
+  return (test) => {
+    const cases = runs.has(test) ? runs.get(test)! : cited
+    return cases && (cases[test] ?? "never ran")
   }
-})
+}
 
 /** What is wrong with the candidate the report names. Where its commit is at hand, the trees are held to it. */
-function candidateErrors(said: any): string[] {
+function candidateErrors(said: any, read: Records["read"]): string[] {
   const { sourceCommit, productTrees, bundleSha256 } = said ?? {}
   const malformed = [
     ["sourceCommit", sourceCommit],
@@ -623,14 +649,51 @@ function candidateErrors(said: any): string[] {
     errors.push(`candidate.bundleSha256 of ${READINESS} is ${bundleSha256}, which is no digest of a package`)
   if (errors.length) return errors
   return [
-    ...packageErrors(said),
-    ...(hasCommit(sourceCommit) ? PRODUCT : [])
+    ...packageErrors(said, read),
+    ...(hasCommit(sourceCommit) ? Object.keys(productTrees) : [])
       .filter((path) => productTrees[path] !== treeOf(`${sourceCommit}:${path}`))
       .map(
         (path) =>
           `candidate.productTrees["${path}"] is ${productTrees[path]}, and that of ${sourceCommit} is ${treeOf(`${sourceCommit}:${path}`)}`,
       ),
   ]
+}
+
+/** One population and one way to start, by the medians of its runs. */
+type Cell = {
+  population: Population
+  start: string
+  runs: number
+  failures: number
+  timeouts: number
+  p50Ms: Record<string, number | string>
+  loopbackObservedP50Ms: Record<string, number | string>
+  invariantsAllZero: boolean
+}
+/** What the readiness report repeats of the measured report `matrix`: the medians of each cell, and that nothing was broken in it. */
+export function numbersOf(matrix: any): { runs: number; cells: Cell[] } {
+  const p50 = (times: Record<string, any>) =>
+    Object.fromEntries(
+      Object.entries(times).map(([name, time]) => [
+        name,
+        typeof time === "string" ? time : Math.round(time.p50 * 10) / 10,
+      ]),
+    )
+  return {
+    runs: matrix.raw.length,
+    cells: matrix.cells.map((cell: any) => ({
+      population: cell.population,
+      start: cell.start,
+      runs: cell.runs,
+      failures: cell.failures,
+      timeouts: cell.timeouts,
+      p50Ms: p50(cell.durationsMs),
+      loopbackObservedP50Ms: p50(cell.loopbackObservedMs),
+      invariantsAllZero: Object.values(cell.zeroPerRun)
+        .flat()
+        .every((count) => count === 0),
+    })),
+  }
 }
 
 /**
@@ -644,6 +707,7 @@ export function packageErrors(said: Package, read: (file: string) => any = json)
   for (const [evidence, on] of [
     ...Object.values(CANDIDATE_RUNS).map(({ evidence, of }) => [evidence, of(read(evidence)).on] as const),
     [RUNTIME, inside(read(RUNTIME))] as const,
+    [UPGRADE, read(UPGRADE).candidate] as const,
   ])
     for (const { name, is, not } of otherPackage(on, said))
       errors.push(`${evidence} is of the ${name} ${is}, and ${READINESS} speaks of ${not}`)
@@ -653,26 +717,8 @@ export function packageErrors(said: Package, read: (file: string) => any = json)
     errors.push(`${READINESS} takes its numbers from ${benchmarks.file}, and the measured report is ${G10_BENCHMARKS}`)
   const matrix = read(G10_BENCHMARKS)
   for (const problem of measuredProblems(matrix)) errors.push(`${G10_BENCHMARKS} ${problem}`)
-  const p50 = (times: Record<string, any>) =>
-    Object.fromEntries(
-      Object.entries(times).map(([name, time]) => [
-        name,
-        typeof time === "string" ? time : Math.round(time.p50 * 10) / 10,
-      ]),
-    )
-  const repeated: unknown[] = matrix.cells.map((cell: any) => ({
-    population: cell.population,
-    start: cell.start,
-    runs: cell.runs,
-    failures: cell.failures,
-    timeouts: cell.timeouts,
-    p50Ms: p50(cell.durationsMs),
-    loopbackObservedP50Ms: p50(cell.loopbackObservedMs),
-    invariantsAllZero: Object.values(cell.zeroPerRun)
-      .flat()
-      .every((count) => count === 0),
-  }))
-  if (benchmarks.cells.length !== repeated.length || benchmarks.runs !== matrix.raw.length)
+  const { runs, cells: repeated } = numbersOf(matrix)
+  if (benchmarks.cells.length !== repeated.length || benchmarks.runs !== runs)
     errors.push(`${READINESS} has other cells or runs than ${G10_BENCHMARKS}`)
   for (const [at, cell] of repeated.entries())
     if (!isDeepStrictEqual(cell, benchmarks.cells[at]))
@@ -699,14 +745,6 @@ export function missingHistory(
       ? []
       : ["the commit of #2058, which the credits of a batch are checked on, is not in this full repository"]),
   ]
-}
-
-/** The level `test` showed on the package `said`, or null: it runs on none, it failed, or it ran on another one. */
-export function shownOnCandidate(test: string, said: Package, read: (file: string) => any = json): Level | null {
-  const run = CANDIDATE_RUNS[test]
-  if (!run || !isFile(run.evidence)) return null
-  const { passed, on } = run.of(read(run.evidence))
-  return passed && on && otherPackage(on, said).length === 0 ? run.level : null
 }
 
 const jsonAt = once((object: string): any => JSON.parse(git("show", object)))
@@ -929,7 +967,7 @@ function checkNative(proof: Claim, shows: Shows | undefined, report: Report): vo
   if ("error" in result) return
   const missing = shows ? unshown(by, shows) : "what its binding does not state"
   if (missing) report(`is proven by ${by}, which does not have ${missing}`)
-  const shown = shownOnCandidate(by, measured("report")) ?? result.ceiling
+  const shown = CANDIDATE_RUNS[by]?.level ?? result.ceiling
   if (rank(proof.evidenceLevel) > rank(shown))
     report(`claims ${proof.evidenceLevel}, and ${by} shows no more than ${shown}`)
 }
@@ -1331,15 +1369,36 @@ const count = (values: string[]) =>
     [...new Set(values)].sort().map((value) => [value, values.filter((other) => other === value).length]),
   )
 
+/** The proofs the registry itself names for each decision in force. */
+const registered = once(
+  (_: "live") => new Map(activeAuthorities("live").map(({ id, tests }) => [id, tests.map(({ file, name }: any) => `${file}::${name}`)])),
+)
+/** Every entry of `manifest` by what it is called in an error, with the cases it rests on: it needs them all. */
+function restsOn(manifest: T24Manifest): { kind: string; entry: Entry | Authority; cases: string[] }[] {
+  const of = (kind: string, entries: (Entry | Authority)[], more: (id: string) => string[] = () => []) =>
+    entries.map((entry) => ({ kind, entry, cases: [...more(entry.id), ...(blank(entry.provenBy) ? [] : [entry.provenBy!])] }))
+  return [
+    ...of("surface", manifest.surfaces),
+    ...of("IPC capability", manifest.ipc),
+    ...of("command", manifest.commands),
+    ...of("system callback", manifest.systemCallbacks),
+    ...of("upstream group", manifest.upstreamGroups),
+    ...of("authority", manifest.authorities, (id) => registered("live").get(id) ?? []),
+  ]
+}
+/** The cases the manifest rests on that run on no candidate. Whoever proves a candidate runs them on its sources (`CASES`). */
+export const citedCases = (manifest = T24_MANIFEST) =>
+  [...new Set(restsOn(manifest).flatMap(({ cases }) => cases))].filter((test) => !CANDIDATE_RUNS[test]).sort()
+
 /**
- * Checks `manifest`, and the candidate `said` to have shown its highest levels, against this checkout. `errors` names every surface,
- * entry point, component or authority that is missing, broken or claimed too high; it is empty exactly when both hold.
+ * Checks `manifest`, and the candidate `said` to have shown its highest levels, against this checkout and its `records`. `errors` names
+ * every surface, entry point, component or authority that is missing, broken or claimed too high; it is empty exactly when both hold.
  */
-export function verifyT24Parity(manifestOverride?: T24Manifest, said: unknown = measured("report")) {
+export function verifyT24Parity(manifestOverride?: T24Manifest, said: any = measured("report"), records: Records = KEPT) {
   const manifest = manifestOverride ?? T24_MANIFEST
   const errors: string[] = []
   if (manifest.schemaVersion !== 1) errors.push(`manifest has schema version ${manifest.schemaVersion}`)
-  errors.push(...missingHistory(), ...candidateErrors(said))
+  errors.push(...missingHistory(), ...candidateErrors(said, records.read))
 
   checkCover(
     "surface",
@@ -1447,6 +1506,24 @@ export function verifyT24Parity(manifestOverride?: T24Manifest, said: unknown = 
   )
   checkCorrections(manifest.ep14Corrections, manifest.authorities, errors)
 
+  const ranHere = runsHere(said, records)
+  const unproven = new Set<object>()
+  for (const { kind, entry, cases } of restsOn(manifest))
+    for (const test of cases) {
+      const became = ranHere(test)
+      if (became === "ok") continue
+      unproven.add(entry)
+      if (became !== null) errors.push(`${kind} ${entry.id} rests on ${test}, and the record of this candidate has it as ${became}`)
+    }
+  /** What an entry counts for: `value` as long as all it rests on ran here. */
+  const reads = (entry: object, value: string) => (unproven.has(entry) ? UNPROVEN : value)
+  const levels = (entries: (Entry | Authority)[]) => count(entries.map((entry) => reads(entry, entry.evidenceLevel)))
+  const corrected = ({ id, authorities }: Correction) => {
+    if (errors.some((error) => error.startsWith(`EP-14 correction ${id} `))) return "broken"
+    const about = manifest.authorities.filter((row) => list(authorities).includes(row.id))
+    return about.some((row) => unproven.has(row)) ? UNPROVEN : "verified"
+  }
+
   const entryPoints = [...manifest.ipc, ...manifest.commands, ...manifest.systemCallbacks]
   const byClass = (name: Authority["class"]) => manifest.authorities.filter((row) => row.class === name)
   const open = (rows: Authority[]) => rows.filter((row) => !blank(row.gap)).map((row) => row.id)
@@ -1462,12 +1539,13 @@ export function verifyT24Parity(manifestOverride?: T24Manifest, said: unknown = 
       ipcChannelsInProcess: manifest.ipc.flatMap((entry) => list(entry.inProcessChannels)).length,
       commands: manifest.commands.length,
       systemCallbacks: manifest.systemCallbacks.length,
-      status: count([...manifest.surfaces, ...entryPoints].map((entry) => entry.status)),
-      levels: count([...manifest.surfaces, ...entryPoints].map((entry) => entry.evidenceLevel)),
+      status: count([...manifest.surfaces, ...entryPoints].map((entry) => reads(entry, entry.status))),
+      levels: levels([...manifest.surfaces, ...entryPoints]),
       withoutNativeCounterpart: entryPoints
         .filter((entry) => entry.nativeCounterpart === "none")
         .map((entry) => entry.id),
       upstreamGroups: manifest.upstreamGroups.length,
+      upstreamLevels: levels(manifest.upstreamGroups),
       activeAuthorities: manifest.authorities.length,
       previouslyGapped20: { total: byClass("previously-gapped").length, stillOpen: open(byClass("previously-gapped")) },
       previouslyStatic59: {
@@ -1476,10 +1554,16 @@ export function verifyT24Parity(manifestOverride?: T24Manifest, said: unknown = 
           .filter((row) => row.proofSide === "native")
           .map((row) => row.id),
       },
-      authorityLevels: count(manifest.authorities.map((row) => row.evidenceLevel)),
-      ep14CorrectionsVerified:
-        manifest.ep14Corrections.length > 0 && !errors.some((error) => error.startsWith("EP-14")),
-      candidate: candidate("report"),
+      authorityLevels: levels(manifest.authorities),
+      ep14Corrections: count(manifest.ep14Corrections.map(corrected)),
+      /** The candidate all of this is said of, whether it was built from what lies here, and how many entries it leaves open. */
+      candidate: {
+        sourceCommit: String(said?.sourceCommit),
+        bundleSha256: String(said?.bundleSha256),
+        current: isOfHere(said, records.here),
+        entries: restsOn(manifest).length,
+        unproven: unproven.size,
+      },
     },
   }
 }
@@ -1730,16 +1814,16 @@ export const T24_MUTATIONS: Mutation[] = [
   {
     name: "a missing feature is given a native level",
     change: (manifest) => {
-      entryOf(manifest.systemCallbacks, "cli-installer").evidenceLevel = "④"
+      entryOf(manifest.systemCallbacks, "feedback-report").evidenceLevel = "④"
     },
-    expects: "system callback cli-installer has no native counterpart and claims more than a gap at ②",
+    expects: "system callback feedback-report has no native counterpart and claims more than a gap at ②",
   },
   {
     name: "a missing feature is there after all",
     change: (manifest) => {
-      entryOf(manifest.systemCallbacks, "cli-installer").absentInNative!.push("launch_config")
+      entryOf(manifest.systemCallbacks, "feedback-report").absentInNative!.push("launch_config")
     },
-    expects: "system callback cli-installer says the native desktop has no `launch_config`, and",
+    expects: "system callback feedback-report says the native desktop has no `launch_config`, and",
   },
   ...UPSTREAM_GROUPS.map((id) => ({
     name: `upstream group ${id} is deleted`,

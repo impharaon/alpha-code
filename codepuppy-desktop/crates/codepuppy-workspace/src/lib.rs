@@ -15,6 +15,7 @@ mod memory;
 mod produced;
 mod registry;
 mod review;
+mod review_lines;
 mod sha256;
 mod terminal;
 mod terminal_input;
@@ -26,12 +27,12 @@ pub use work::{DRAFT_ROWS, DraftKey, FileDraft, ParkedPage, SaveState, TypedLine
 
 pub use app_state::{
     AppStateCommand, AppStateDocument, AppStateV1, AppStateVersion, ClearAbortReason, ClearError, ClearGeneration,
-    ClearLevel, ClearPhase, ClearSubsystem, DataClearCoordinator, UnsupportedAppStateVersion, WipeAuthorization,
-    decode_app_state, encode_app_state,
+    ClearLevel, ClearPhase, ClearSubsystem, DataClearCoordinator, InterfaceLanguage, UnsupportedAppStateVersion,
+    WipeAuthorization, decode_app_state, encode_app_state,
 };
 pub use deeplink::{
     DEEP_LINK_QUEUE_CAPACITY, DeepLinkError, DeepLinkQueue, DeepLinkRoute, ExtensionDeepLinkTab, Ingested,
-    MAX_DEEP_LINK_BYTES, SettingsSectionId, parse_deep_link,
+    MAX_DEEP_LINK_BYTES, SettingsSectionId, link_to_chat, link_to_run, parse_deep_link,
 };
 pub use files::{
     ChangesFound, Closes, FOLDER_ENTRIES, FileError, FileFailure, FileRecoveryAction, FileReplacePort, FileSave,
@@ -42,7 +43,7 @@ pub use identity::{
     DirectoryKey, DirectoryRequest, IdentityError, IdentityOptions, MAX_DISTRO_BYTES, PathNamespace, ServerTarget,
     WorkspaceFsPorts, WorkspaceLocation, WslLocation, parse_wsl_unc, resolve_location, wsl_unc_path,
 };
-pub use layout::{LayoutChange, SidebarLayoutV1};
+pub use layout::{LayoutChange, SidebarLayoutV1, ZoomStep};
 pub use links::{LinkTarget, link_target};
 pub use memory::{
     DecodedMemory, InjectedMemory, MAX_MEMORY_ENTRIES, MAX_MEMORY_ENTRY_BYTES, MAX_MEMORY_TEXT_BYTES,
@@ -57,6 +58,7 @@ pub use review::{
     REVIEW_SPLIT_WIDTH, ReviewBody, ReviewFile, ReviewLine, ReviewRow, ReviewSegment, ReviewShown, ReviewView,
     TurnPatch, block_row,
 };
+pub use review_lines::{ReviewNote, TurnPatches, TurnReview, line_row};
 pub use terminal::{TERMINAL_COLORS, TERMINAL_LINES, TerminalScreen, TerminalSelect, TerminalShown};
 pub use terminal_input::{
     MouseAct, MouseButton, MouseEncoding, MouseReports, TerminalKey, TerminalModes, TerminalMods,
@@ -372,7 +374,7 @@ impl<P: Ports + WorkspaceFsPorts> WorkspaceService<P> {
 /// What a window is in the middle of on its workspace page: what its one typed line is for, the files
 /// it changed and has not saved, and the pages of the workspaces it left and may come back to.
 mod work {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
 
     use codepuppy_contracts::entities::{CanonicalDirectory, WorkspaceId};
     use codepuppy_contracts::primitives::LeaseId;
@@ -418,10 +420,10 @@ mod work {
     /// The page of a workspace as the window left it for another one.
     #[derive(Clone, Debug, Default, PartialEq, Eq)]
     pub struct ParkedPage {
-        pub expanded_folders: BTreeSet<String>,
+        /// The folder whose files it listed, by its path; empty for the open one.
+        pub folder: String,
         pub folder_limits: BTreeMap<String, usize>,
         pub tree_row_limit: usize,
-        pub selected_file: Option<String>,
         pub selected_change: Option<String>,
         pub selected_terminal: Option<LeaseId>,
         /// The file its preview was on.
@@ -991,6 +993,37 @@ mod tests {
         assert_eq!((changed(one), changed(two)), (true, false));
         service.handle(Command::CloseWindow { window: one }).unwrap();
         assert!(!changed(one));
+    }
+
+    /// The folder an attach landed in is told by the attach. A window may be shown its other folder right behind it,
+    /// which parks this one, and the picture the outcome ends with names only what is open.
+    #[test]
+    fn an_attach_names_its_folder_though_the_window_is_shown_another_by_then() {
+        let service = WorkspaceService::new(Adapter::default(), IdentityOptions::default());
+        let window = WindowId::new(1);
+        let first = attach(&service, "/repo", 1);
+        // An attach goes past the terminals between the registry and that picture.
+        let terminals = service.terminals();
+        let outcome = std::thread::scope(|scope| {
+            let command = Command::Attach {
+                owner: ServerOwner::Managed,
+                endpoint: None,
+                directory: String::from("/next"),
+                window,
+            };
+            let next = scope.spawn(|| service.handle(command));
+            while service.snapshot().open.len() < 2 {
+                std::thread::yield_now();
+            }
+            service.registry().switch_active(&first, window).unwrap();
+            drop(terminals);
+            next.join().unwrap().unwrap()
+        });
+        let attached = outcome.attached.unwrap();
+        assert!(outcome.snapshot.open.iter().all(|open| open.id != attached.workspace));
+        assert_eq!(attached.directory.as_str(), "/next");
+        service.handle(Command::SwitchActive { workspace: attached.workspace, window }).unwrap();
+        assert_eq!(service.snapshot().open.len(), 1);
     }
 
     #[test]

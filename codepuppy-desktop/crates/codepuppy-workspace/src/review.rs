@@ -4,7 +4,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use codepuppy_contracts::primitives::Sha256Digest;
+use codepuppy_contracts::session::ChangeSide;
+
 use crate::files::{GitChangeKind, GitLineKind};
+use crate::review_lines::{NotesOf, ReviewNote};
+use crate::sha256::sha256;
 
 /// One file a turn changed, as the engine says it. The path begins at the top of the repository.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,6 +31,8 @@ pub struct ReviewFile {
     pub kind: GitChangeKind,
     pub additions: u32,
     pub deletions: u32,
+    /// The digest of its patch: another one says that the file changed again.
+    pub patch: Sha256Digest,
     pub body: ReviewBody,
 }
 
@@ -66,7 +73,7 @@ impl ReviewFile {
         let TurnPatch { path, kind, additions, deletions, patch } = changed;
         let inside = path.strip_prefix(prefix).map(str::to_owned);
         let (outside, path) = (inside.is_none(), inside.unwrap_or(path));
-        ReviewFile { path, outside, kind, additions, deletions, body: body_of(&patch) }
+        ReviewFile { path, outside, kind, additions, deletions, patch: sha256(patch.as_bytes()), body: body_of(&patch) }
     }
 
     /// How many blocks of changed lines there are.
@@ -109,10 +116,6 @@ impl ReviewView {
         }
     }
 
-    pub fn open(&mut self, file: &ReviewFile) {
-        self.open.insert(file.path.clone());
-    }
-
     /// Opens every one of `files`, or closes them once all are open.
     pub fn toggle_all(&mut self, files: &[ReviewFile]) {
         if self.is_all_open(files) {
@@ -133,6 +136,19 @@ impl ReviewView {
         *self.unfolded.entry((file.path.clone(), segment)).or_default() += 1;
     }
 
+    pub fn open(&mut self, file: &ReviewFile) {
+        self.open.insert(file.path.clone());
+    }
+
+    /// Opens `file` as far as the line that has the number `line` on `side`. Whether there is one.
+    pub fn show(&mut self, file: &ReviewFile, side: ChangeSide, line: u32) -> bool {
+        self.open(file);
+        let Some((segment, place)) = file.place_of(side, line) else { return false };
+        let presses = self.unfolded.entry((file.path.clone(), segment)).or_default();
+        *presses = (*presses).max(place / RUN_LINES + 1);
+        true
+    }
+
     /// Goes to the next changed block of `file`, or to the one before. It stays at the first and the last.
     pub fn go(&mut self, file: &ReviewFile, onwards: bool) {
         let at = self.block(file);
@@ -145,8 +161,9 @@ impl ReviewView {
         self.at.get(&file.path).copied().unwrap_or_default().min(file.blocks().saturating_sub(1))
     }
 
-    /// `files` row by row, on two sides when the window asked for them and there is `room`.
-    pub fn rows<'a>(&self, files: &'a [ReviewFile], room: bool) -> Vec<ReviewRow<'a>> {
+    /// `files` row by row, with `notes` under their lines, on two sides when the window asked for them and there
+    /// is `room`.
+    pub fn rows<'a>(&self, files: &'a [ReviewFile], notes: &[ReviewNote], room: bool) -> Vec<ReviewRow<'a>> {
         let mut rows = Vec::new();
         for (at, file) in files.iter().enumerate() {
             let mut add = |segment, shown| rows.push(ReviewRow { file: at, segment, shown });
@@ -169,8 +186,13 @@ impl ReviewView {
                 add(None, ReviewShown::Blocks { at: self.block(file), count: file.blocks() });
             }
             let two_sides = self.split && room;
+            let notes = NotesOf::new(&file.path, notes);
             for (segment, found) in segments.iter().enumerate() {
-                let mut add = |shown| add(Some(segment), shown);
+                let mut add = |shown| {
+                    let under = notes.under(&shown);
+                    add(Some(segment), shown);
+                    under.into_iter().for_each(|under| add(Some(segment), under));
+                };
                 match found {
                     ReviewSegment::Same { count, lines } => {
                         let presses = self.unfolded.get(&(file.path.clone(), segment)).copied().unwrap_or_default();
@@ -229,6 +251,10 @@ pub enum ReviewShown<'a> {
     Line(&'a ReviewLine),
     /// The same place before and after the turn.
     Pair(Option<&'a ReviewLine>, Option<&'a ReviewLine>),
+    /// What is written about the line above, by the places among the notes.
+    Notes(Vec<usize>),
+    /// The same under a pair, before and after the turn.
+    PairNotes([Vec<usize>; 2]),
     /// Unchanged lines that are not shown. The patch may not say what they are; it `opens` when it does.
     Fold {
         count: usize,
@@ -423,10 +449,11 @@ mod tests {
             ReviewShown::Line(one) => line(Some(one)),
             ReviewShown::Pair(old, new) => format!("{}|{}", line(old), line(new)),
             ReviewShown::Fold { count, opens } => format!("{count} {opens}"),
+            ReviewShown::Notes(_) | ReviewShown::PairNotes(_) => String::from("notes"),
             ReviewShown::TooLarge => String::from("too large"),
             ReviewShown::NoText => String::from("no text"),
         };
-        view.rows(files, room).into_iter().map(shown).collect()
+        view.rows(files, &[], room).into_iter().map(shown).collect()
     }
 
     #[test]
@@ -451,7 +478,7 @@ mod tests {
         view.unfold(&files[0], 1);
         assert_eq!(read(&view, &files, true).len(), 508);
         // It goes no further than the last block and no further back than the first.
-        let place = |view: &ReviewView| block_row(&files, &view.rows(&files, true), 0, view.block(&files[0]));
+        let place = |view: &ReviewView| block_row(&files, &view.rows(&files, &[], true), 0, view.block(&files[0]));
         assert_eq!(place(&view), Some(2));
         view.go(&files[0], true);
         view.go(&files[0], true);

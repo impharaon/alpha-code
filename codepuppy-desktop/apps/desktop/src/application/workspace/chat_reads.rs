@@ -80,29 +80,65 @@ impl<T: PartialEq> ChatReads<T> {
         }
     }
 
-    /// A read of `session` ended; `None` when its engine is gone.
-    fn ended(&mut self, session: SessionId, found: Option<ChatFound<T>>) {
+    /// A read of `session` ended; `None` when its engine is gone. Whether that is another answer than before.
+    fn ended(&mut self, session: SessionId, found: Option<ChatFound<T>>) -> bool {
         let read = self.0.entry(session).or_default();
         read.is_on_its_way = false;
-        match found {
-            // The same one stays as it is drawn.
-            Some(found) if found != read.found => read.found = found,
-            Some(_) => {}
+        let found = match found {
+            Some(found) => found,
             // What the engine said before still holds.
-            None if read.found == ChatFound::Reading => read.found = ChatFound::Failed,
-            None => {}
+            None if read.found == ChatFound::Reading => ChatFound::Failed,
+            None => return false,
+        };
+        // The same one stays as it is drawn.
+        let is_new = found != read.found;
+        if is_new {
+            read.found = found;
         }
+        is_new
     }
 
     /// The engine that was started to be asked about `session` runs, or does not.
     pub(super) fn engine_started(&mut self, session: SessionId, runs: bool) {
         if !runs {
-            return self.ended(session, None);
+            self.ended(session, None);
+            return;
         }
         if let Some(read) = self.0.get_mut(&session) {
             read.is_on_its_way = false;
         }
     }
+}
+
+/// The job that has `read` say what is `kept` of `session`. The windows that are in it are drawn for that, and
+/// no other one.
+fn chat_read<T: PartialEq + Send + 'static>(
+    kept: fn(&mut WorkspaceScope) -> &mut ChatReads<T>,
+    session: SessionId,
+    read: impl FnOnce(&SessionId) -> Option<ChatFound<T>> + Send + 'static,
+) -> Job<WorkspaceScope> {
+    let unread = session.clone();
+    let read = move || -> Settle<WorkspaceScope> {
+        let found = read(&session);
+        Box::new(move |own, standing, _| {
+            let is_new = if standing.is_current() {
+                kept(own).ended(session.clone(), found)
+            } else {
+                kept(own).start_over(&session);
+                true
+            };
+            if is_new {
+                own.redraw_chat(&session);
+            }
+            None
+        })
+    };
+    let lost = move |own: &mut Own<'_, WorkspaceScope>, _, _: &mut Effects| {
+        if kept(own).ended(unread.clone(), None) {
+            own.redraw_chat(&unread);
+        }
+    };
+    Job::on(LaneName::Files, read).lost_untold().if_lost(lost).draws_what_it_says()
 }
 
 impl HostCore {
@@ -126,23 +162,12 @@ impl HostCore {
         let Some(engine) = engine else {
             known.asked = Some(mark);
             known.found = ChatFound::Failed;
-            return self.kernel.redraw();
+            return self.windows.redraw_chat(&session);
         };
         let submitted = if engine.running_generation() == Some(mark.generation) {
-            let (asked, unread, generation) = (session.clone(), session.clone(), mark.generation);
-            let read = move || -> Settle<WorkspaceScope> {
-                let found = read(&engine, &asked, generation);
-                Box::new(move |own, standing, _| {
-                    if standing.is_current() {
-                        kept(own).ended(asked, found);
-                    } else {
-                        kept(own).start_over(&asked);
-                    }
-                    None
-                })
-            };
-            let read = Job::on(LaneName::Files, read).lost_untold();
-            self.submit(read.if_lost(move |own, _, _| kept(own).ended(unread, None))).map(|()| Some(mark)).map_err(drop)
+            let generation = mark.generation;
+            let read = chat_read(kept, session.clone(), move |session| read(&engine, session, generation));
+            self.submit(read).map(|()| Some(mark)).map_err(drop)
         } else if is_awaited && known.found == ChatFound::Reading {
             // Nothing was read yet, and the user waits for it.
             let (owner, wanted) = (LeaseOwner::Window { id: window }, (reader.wanted)(session.clone()));
@@ -169,8 +194,9 @@ impl HostCore {
         }
     }
 
-    /// Reads what the workspace pages on screen show of their chats, or mark files with, and that has gone
-    /// on since.
+    /// Reads what the workspace pages on screen show of their chats and that has gone on since. The changes of a
+    /// chat whose next message has comments on them are read also while the rail is closed: the message says
+    /// which comments are about an older turn.
     pub(super) fn poll_chat_reads(&mut self) {
         let chats = self.windows.values().filter_map(|state| state.chat.as_ref()?.session.clone());
         let chats: BTreeSet<SessionId> = chats.collect();
@@ -179,18 +205,70 @@ impl HostCore {
         for window in self.windows.ids() {
             let Some(state) = self.windows.get(&window) else { continue };
             let view = &state.parts.workspace().view;
-            let (tab, files) = (view.tab, view.files_shown);
-            let Some(chat) = state.chat.clone().filter(|_| state.shows(Surface::Workspace)) else {
-                continue;
-            };
+            let (reviewed, files) = (view.review_shown, view.files_shown);
+            let page = self.rail_page(window);
+            let has_comments =
+                || self.draft_key(window).is_some_and(|key| !self.conversation.snapshot().comments_of(&key).is_empty());
+            let Some(chat) = state.chat.clone().filter(|_| page.is_some() || has_comments()) else { continue };
             let Some(session) = chat.session else { continue };
-            if tab != WorkspaceTab::Changes {
-                // A mark in the list of files is not worth the start of an engine.
-                self.review_turn(window, session.clone(), chat.directory.clone(), tab == WorkspaceTab::Turn);
-            }
-            if tab == WorkspaceTab::Files && files == FilesShown::Produced {
+            // How many files it changed stands on the tab whatever page is seen. That alone is not worth the
+            // start of an engine.
+            let is_read = page == Some(WorkspaceTab::Review) && reviewed == ReviewShown::Turn;
+            self.review_turn(window, session.clone(), chat.directory.clone(), is_read);
+            if page == Some(WorkspaceTab::Files) && files == FilesShown::Produced {
                 self.read_produced(window, session, chat.directory);
             }
         }
+        self.follow_jumps();
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
+    use codepuppy_ui::host::Env;
+
+    use super::*;
+
+    /// What a chat changed is news of that chat: it is drawn where the chat is, once.
+    #[test]
+    fn what_was_read_of_a_chat_is_drawn_in_its_windows_alone() {
+        let started = codepuppy_platform::SystemClock::new().now_utc().epoch_millis();
+        let root = std::env::temp_dir().join(format!("cp-chat-reads-{started}"));
+        let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(root).unwrap() };
+        let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+        let config = crate::launch_config(None).unwrap();
+        let host = composition.desktop_host(config, crate::HostEnvironment::system(|_| None));
+        let session = |id: &str| SessionId::new(id).unwrap();
+        let window_on = |id| {
+            let folder = std::env::temp_dir().to_string_lossy().trim_end_matches('/').to_owned();
+            let window = host.open_window_in(CanonicalDirectory::new(folder).unwrap()).window();
+            host.open_chat_session(window, Some(session(id))).unwrap();
+            window
+        };
+        let all = [window_on("ses_1"), window_on("ses_1"), window_on("ses_2")];
+        let draw = || all.iter().for_each(|window| drop(host.present(*window, Env::new(false, 1.0), 1280.0)));
+        let stale = || all.map(|window| host.is_stale(window));
+        for _ in 0..3 {
+            host.poll_background();
+            host.flush_background();
+            draw();
+        }
+        assert_eq!(stale(), [false; 3]);
+        let hears = |found: Option<ChatFound<_>>| {
+            let read = chat_read(|own| &mut own.reviews, session("ses_1"), move |_| found);
+            host.core.borrow_mut().submit(read).unwrap();
+            host.flush_background();
+            host.poll_background();
+            let seen = stale();
+            draw();
+            seen
+        };
+        let shown = [true, true, false];
+        assert_eq!(hears(Some(ChatFound::Is(None))), shown);
+        assert_eq!(hears(Some(ChatFound::Is(None))), [false; 3], "it is what it was");
+        assert_eq!(hears(None), [false; 3], "what the engine said before still holds");
+        assert_eq!(hears(Some(ChatFound::Failed)), shown);
     }
 }

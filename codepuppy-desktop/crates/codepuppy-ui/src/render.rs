@@ -14,9 +14,9 @@ use crate::components::{
     Button, Draw, Host, Item, Memory, Part, Switch, Tabs, TextSize, Weight, Width, diff_rows, listbox_option, measured,
 };
 use crate::diff::DiffPress;
-use crate::i18n::I18nCatalog;
+use crate::i18n::{I18nCatalog, Message};
 use crate::native_slot::NativeSlots;
-use crate::terminal::{TerminalAct, TerminalParts, terminal_screen};
+use crate::terminal::{FootWords, TerminalAct, TerminalParts, terminal_screen};
 use crate::theme::{DesktopTheme, Tone};
 use crate::widgets::{
     BannerRole, Dispatch, TextBox, composer_box, info_banner, status_badge, text_box, text_preview_box,
@@ -45,7 +45,7 @@ pub fn action_list_key(key: &str, entry: usize, part: &str) -> String {
     format!("{}:{part}", list_item_key(key, entry))
 }
 
-/// How high a [`Node::NativeRegion`] is, in logical pixels.
+/// How high a [`Node::NativeRegion`] is on a page that scrolls, in logical pixels.
 const NATIVE_REGION_HEIGHT: f32 = 480.0;
 
 /// What a press on a rendered node asks the application to do.
@@ -233,6 +233,57 @@ where
         // Its width is asked for while the input method composes in it.
         if shown.preedit.is_some() { measured(memory, key, drawn) } else { drawn }
     }
+
+    fn later(&self) -> Rc<dyn Host> {
+        Rc::new(LaterPage {
+            catalog: *self.context.catalog,
+            theme: *self.context.theme,
+            selected: self.parts.selected.map(str::to_owned),
+            slots: self.parts.slots.cloned(),
+            dispatch: Rc::clone(self.dispatch),
+            state: PhantomData,
+        })
+    }
+}
+
+/// A [`Page`] as it was, for what is made of it as it comes into view.
+struct LaterPage<S, F> {
+    catalog: I18nCatalog,
+    theme: DesktopTheme,
+    selected: Option<String>,
+    slots: Option<NativeSlots>,
+    dispatch: Rc<F>,
+    state: PhantomData<fn(&mut S)>,
+}
+
+impl<S, F> LaterPage<S, F> {
+    fn page<T>(&self, asked: impl FnOnce(&Page<'_, S, F>) -> T) -> T {
+        let context = RenderContext { catalog: &self.catalog, theme: &self.theme };
+        let parts = WindowParts { selected: self.selected.as_deref(), slots: self.slots.as_ref() };
+        asked(&Page { context: &context, parts, dispatch: &self.dispatch, state: PhantomData })
+    }
+}
+
+impl<S, F> Host for LaterPage<S, F>
+where
+    S: 'static,
+    F: Fn(&mut S, UiIntent) + 'static,
+{
+    fn node(&self, node: &Node) -> El {
+        self.page(|page| page.node(node))
+    }
+
+    fn node_in_popup(&self, node: &Node, popup: &str) -> El {
+        self.page(|page| page.node_in_popup(node, popup))
+    }
+
+    fn text_box(&self, shown: &TextBox<'_>) -> El {
+        self.page(|page| page.text_box(shown))
+    }
+
+    fn later(&self) -> Rc<dyn Host> {
+        self.page(|page| page.later())
+    }
 }
 
 /// What `drawn` makes of the page: its words, its colours, what a press sends.
@@ -297,8 +348,8 @@ where
             })
             .color(palette.text_primary.color())
             .wrap(),
-        Node::Diff { key, label_message, rows } => {
-            on_page(context, parts, dispatch, |draw| diff_rows(draw, key, say(label_message), rows))
+        Node::Diff { key, label_message, rows, notes } => {
+            on_page(context, parts, dispatch, |draw| diff_rows(draw, key, say(label_message), rows, notes.as_deref()))
         }
         Node::RasterImage { key, alt, width, height, rgba, open } => {
             let picture = el()
@@ -313,20 +364,35 @@ where
             picture.on_double_press(move |state: &mut S| dispatch(state, UiIntent::Command(command)))
         }
         Node::Terminal { key, label, view, preedit, has_focus, foot } => {
-            let foot: Vec<&str> = foot
-                .iter()
-                .map(|part| match part {
-                    ChoiceLabel::Message(message) => say(message),
-                    ChoiceLabel::Text(text) => text,
-                })
-                .collect();
-            let shown =
-                TerminalParts { label, preedit: preedit.as_deref(), has_focus: *has_focus, foot: foot.join(" · ") };
+            let word = |message: Message| say(message.key());
+            let foot = FootWords {
+                state: word(if foot.is_running {
+                    Message::WorkspaceTerminalRunning
+                } else {
+                    Message::WorkspaceTerminalIdle
+                }),
+                is_running: foot.is_running,
+                shell: foot.shell.as_deref(),
+                fence: foot.is_fenced.then(|| {
+                    [
+                        Message::WorkspaceTerminalFenced,
+                        Message::WorkspaceTerminalFencedShort,
+                        Message::WorkspaceTerminalFencedDetail,
+                    ]
+                    .map(word)
+                }),
+            };
+            let shown = TerminalParts { label, preedit: preedit.as_deref(), has_focus: *has_focus, foot };
             terminal_screen(key, view, &shown, theme, dispatch)
         }
-        Node::NativeRegion { key } => {
+        Node::NativeRegion { key } | Node::NativePage { key } => {
             let (dispatch, region, slots) = (Rc::clone(dispatch), *key, parts.slots.cloned());
-            let place = el().key(region).role(Role::Group.aria()).w_full().h(NATIVE_REGION_HEIGHT);
+            let place = el().key(region).role(Role::Group.aria()).w_full().grow(1.0).min_h(0.0);
+            let place = match node {
+                Node::NativePage { .. } => place,
+                // It has the height its place leaves; where that has none to give, one of its own.
+                _ => place.flex_basis(NATIVE_REGION_HEIGHT).shrink(),
+            };
             let place = match &slots {
                 Some(slots) => place.native_view(&slots.container(region)),
                 None => place,

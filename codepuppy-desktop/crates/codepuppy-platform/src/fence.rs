@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 use codepuppy_contracts::entities::CanonicalDirectory;
 use codepuppy_contracts::primitives::Sha256Digest;
+use codepuppy_permissions::free_writes::OpenPlace;
 use codepuppy_permissions::protected::ProtectedLocation;
 
 use crate::crypto::sha256;
@@ -58,6 +59,11 @@ pub fn real_path(path: &str) -> Option<String> {
     real.to_str().map(str::to_owned)
 }
 
+/// Whether anything goes by the name `path` now, a link that leads nowhere included.
+pub fn is_there(path: &str) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
 /// Write carve-outs inside a writable workspace. Every flag is the policy owner's choice;
 /// the default protects nothing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -95,6 +101,8 @@ impl WorkspaceCarveOuts {
 pub struct FencePolicySpec {
     /// Granted project and folder roots.
     pub writable_roots: Vec<CanonicalDirectory>,
+    /// What the tools of the user write outside of every project without a question, by real paths.
+    pub free_places: Vec<OpenPlace>,
     /// Engine storage directories (data, cache, state) the fenced process writes.
     pub engine_storage: Vec<CanonicalDirectory>,
     /// The designated temporary scratch directory.
@@ -116,6 +124,7 @@ pub struct FencePolicySpec {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FenceField {
     WritableRoot,
+    FreePlace,
     EngineStorage,
     Scratch,
     Protected,
@@ -204,6 +213,15 @@ fn target_rule(target: &FenceTarget) -> String {
     }
 }
 
+fn place_rule(place: &OpenPlace) -> String {
+    match place {
+        OpenPlace::Folder(path) => format!("(subpath \"{path}\")"),
+        OpenPlace::File(path) => format!("(literal \"{path}\")"),
+        OpenPlace::Entries(path) => format!("(regex #\"^{}/[^/]+$\")", regex_literal(path)),
+        OpenPlace::NamePrefix(path) => format!("(regex #\"^{}[^/]\")", regex_literal(path)),
+    }
+}
+
 /// `path` as an expression that matches itself only. A path has no backslash of its own
 /// ([`seatbelt_path`]), so every one in the result is an escape.
 fn regex_literal(path: &str) -> String {
@@ -245,6 +263,10 @@ fn ancestor_block(paths: &BTreeSet<&str>) -> Option<String> {
 /// credential read/write deny. No allowance follows a deny block.
 pub fn compile_seatbelt_profile(spec: &FencePolicySpec) -> Result<CompiledSeatbeltProfile, FenceCompileError> {
     let roots = directories(&spec.writable_roots, FenceField::WritableRoot)?;
+    for (index, place) in spec.free_places.iter().enumerate() {
+        rooted_seatbelt_path(place.path(), FenceField::FreePlace, index)?;
+    }
+    let free: BTreeSet<&OpenPlace> = spec.free_places.iter().collect();
     let storage = directories(&spec.engine_storage, FenceField::EngineStorage)?;
     let scratch = rooted_seatbelt_path(spec.scratch.as_str(), FenceField::Scratch, 0)?;
     let protected = targets(&spec.protected, FenceField::Protected)?;
@@ -271,6 +293,7 @@ pub fn compile_seatbelt_profile(spec: &FencePolicySpec) -> Result<CompiledSeatbe
         String::from("(allow file-write*"),
     ];
     lines.extend(roots.iter().map(|root| format!("  (subpath \"{root}\")")));
+    lines.extend(free.iter().map(|place| format!("  {}", place_rule(place))));
     lines.extend(storage.iter().map(|directory| format!("  (subpath \"{directory}\")")));
     lines.push(format!("  (subpath \"{scratch}\")"));
     lines.push(String::from("  (literal \"/dev/null\") (literal \"/dev/stdout\") (literal \"/dev/stderr\")"));
@@ -491,6 +514,7 @@ mod tests {
     fn spec() -> FencePolicySpec {
         FencePolicySpec {
             writable_roots: vec![dir("/Users/a/work/repo")],
+            free_places: Vec::new(),
             engine_storage: vec![dir("/Users/a/Library/Application Support/U/engine-data")],
             scratch: dir("/private/tmp/cp-scratch"),
             protected: WorkspaceCarveOuts { git_hooks: true, git_config: true, untrusted_config: true }
@@ -812,6 +836,7 @@ mod seatbelt_integration {
         std::fs::write(creds.join("token"), "secret").unwrap();
         let spec = FencePolicySpec {
             writable_roots: vec![canonical(&repo)],
+            free_places: Vec::new(),
             engine_storage: vec![canonical(&engine)],
             scratch: canonical(&tmp),
             protected: WorkspaceCarveOuts { git_hooks: true, ..WorkspaceCarveOuts::default() }
@@ -878,6 +903,7 @@ mod seatbelt_integration {
         };
         let spec = |protected: Vec<FenceTarget>, credential_stores: Vec<FenceTarget>, data_root| FencePolicySpec {
             writable_roots: vec![canonical(&home)],
+            free_places: Vec::new(),
             engine_storage: vec![canonical(&storage)],
             scratch: canonical(&base.0.join("tmp")),
             protected,
@@ -952,6 +978,7 @@ mod seatbelt_integration {
         let other_port = other.local_addr().unwrap().port();
         let spec = FencePolicySpec {
             writable_roots: vec![],
+            free_places: Vec::new(),
             engine_storage: vec![],
             scratch: canonical(&base.0),
             protected: vec![],

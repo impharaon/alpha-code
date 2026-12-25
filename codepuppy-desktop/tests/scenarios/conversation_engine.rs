@@ -20,28 +20,39 @@ mod support;
 #[path = "../support/wave2.rs"]
 mod wave2;
 
+use std::os::unix::fs::PermissionsExt;
+use std::time::Instant;
+
 use candidate::*;
-use codepuppy_contracts::entities::SessionId;
+use codepuppy_contracts::entities::{InstallScope, SessionId};
+use codepuppy_contracts::layout::LayoutKey;
+use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
+use codepuppy_extensions::conversion::ConvertedPlugin;
+use codepuppy_extensions::conversion::local::{LocalFile, convert};
+use codepuppy_extensions::encoding::decode_base64;
 use codepuppy_session::timeline::ExecutionStatus;
-use codepuppy_ui::components::{menu_item_key, queued_menu_key};
+use codepuppy_ui::components::{ApprovalTarget, StatusMark, menu_item_key, queued_menu_key};
 use codepuppy_ui::frame::{TITLE_KEY, TITLE_STATUS_KEY, TITLE_WITHIN_KEY};
 use codepuppy_ui::host::{Env, Key, Mods, Runtime};
 use codepuppy_ui::{I18nCatalog, Locale, Message};
 use entrypoints::*;
 use feature_conversation::{
-    COMPACT, COMPOSER, CONTEXT_BUTTON, CONTEXT_GROUPS, CONTEXT_SOURCES, EXPORT_MARKDOWN, EXPORTED, INFO_BUTTON,
+    COMPACT, COMPOSER, CONTEXT_BUTTON, CONTEXT_GROUPS, CONTEXT_SOURCES, EXPORT_MARKDOWN, EXPORTED, HELD, INFO_BUTTON,
     INFO_FIGURES, QUEUE, REVERTED, SEND, STOP, UNDO_EDIT,
 };
+use feature_customization::{BUILTIN_SAVE_KEY, BUILTIN_TEXT_KEY};
+use feature_workspace::FeatureAction as WorkspaceAction;
 use production::poll_until;
-use serde_json::json;
+use serde_json::{Value, json};
 use support::*;
 
 /// Where the menu of a message that waits has it go out at once, and where it is taken back.
 const AT_ONCE: usize = 0;
 const REMOVE: usize = 2;
+const RECONCILE: &str = "conversation/reconcile";
 
 /// The user's messages the model was told, for every turn it was asked for.
 fn told(machine: &Machine) -> Vec<Vec<String>> {
@@ -73,7 +84,7 @@ impl<'a> Run<'a> {
         go(&mut self.rt, Surface::Workspace);
         fill(&mut self.rt, "workspace/folder-input", self.machine.world.directory().as_str());
         press(&mut self.rt, "workspace/open-folder");
-        self.wait("the folder", |rt| offers(rt, "workspace/file", "notes.txt").is_some());
+        self.wait("the folder", |rt| element(rt, "workspace/files#notes.txt").is_some());
         go(&mut self.rt, Surface::Conversation);
     }
 
@@ -136,8 +147,20 @@ impl<'a> Run<'a> {
         press(&mut self.rt, &menu_item_key(&menu, item));
     }
 
+    /// Has the message `text`, the only one that waits, told within the answer that is on its way.
+    fn steers(&mut self, text: &str) {
+        self.asks_of(text, AT_ONCE);
+        let session = self.session();
+        self.wait("the engine lets it steer", |rt| {
+            let snapshot = host_of(rt).session_snapshot();
+            let queue = snapshot.timeline(&session).map(|timeline| timeline.dock().queue());
+            queue.is_some_and(|queue| queue.iter().all(|queued| queued.delivery == PromptDelivery::Steer))
+        });
+    }
+
     /// Ends the application and with it its engine.
     fn quits(self) {
+        assert_eq!(self.machine.engine_processes().len(), 1);
         let report = self.host.shutdown(PATIENCE);
         assert_eq!((report.owned_children_remaining, report.unconfirmed_work), (0, 0), "{report:?}");
         assert_eq!(self.machine.engine_processes(), Vec::<String>::new());
@@ -183,13 +206,7 @@ fn a_message_waits_for_the_answer_or_steers_it() {
 
     let held = run.is_answered("again", "fourth");
     run.queues("in between", &[]);
-    run.asks_of("in between", AT_ONCE);
-    let session = run.session();
-    run.wait("the engine lets it steer", |rt| {
-        let snapshot = host_of(rt).session_snapshot();
-        let queue = snapshot.timeline(&session).map(|timeline| timeline.dock().queue());
-        queue.is_some_and(|queue| queue.iter().all(|queued| queued.delivery == PromptDelivery::Steer))
-    });
+    run.steers("in between");
     machine.gateway.says_next("fifth");
     held.end();
     run.ends_with("fifth");
@@ -282,6 +299,121 @@ fn a_stopped_answer_ends_and_the_chat_goes_on() {
     run.quits();
 }
 
+/// The engine answers a command when it is done with it, however long its lines run: until then the chat is at
+/// work. Stopped it ends, nothing is told and its text is back. Sent again it runs once, and what is written
+/// behind it goes out after it.
+#[test]
+fn a_command_is_at_work_until_it_is_done_and_can_be_stopped() {
+    let machine = machine("chat-command");
+    let folder = std::path::PathBuf::from(machine.world.directory().as_str());
+    let commands = machine.world.root.compose().layout.path(LayoutKey::EngineGlobal).join("commands");
+    let line = "echo run >> began; while [ ! -e go ]; do sleep 0.1; done; cat notes.txt";
+    write(&commands.join("deploy.md"), format!("Deploy $ARGUMENTS by !`{line}`\n").as_bytes());
+    let began = || std::fs::read_to_string(folder.join("began")).unwrap_or_default().lines().count();
+    let mut run = Run::start(&machine);
+    run.begins();
+    run.send("/deploy to staging", SEND);
+    run.wait("the lines of the command", |_| began() == 1);
+    assert!(is_at_work(&run.rt), "{:?}", drawn(&run.rt));
+    press(&mut run.rt, STOP);
+    run.wait("the end of the command", |rt| node(rt, STOP).is_none());
+    assert_eq!((value(&run.rt, COMPOSER).as_str(), told(&machine).len()), ("/deploy to staging", 0));
+    assert!(element(&run.rt, RECONCILE).is_none() && element(&run.rt, WINDOW_ERROR_KEY).is_none());
+
+    press(&mut run.rt, SEND);
+    run.wait("the lines of the command", |_| began() == 2);
+    empty(&mut run.rt, COMPOSER);
+    fill(&mut run.rt, COMPOSER, "and tell me");
+    key(&mut run.rt, Key::Enter, Mods::NONE);
+    run.wait("that it waits", |rt| node(rt, HELD).is_some());
+    assert!(is_at_work(&run.rt) && told(&machine).is_empty());
+    machine.gateway.says_next("deployed");
+    machine.gateway.says_next("told");
+    write(&folder.join("go"), b"");
+    run.ends_with("told");
+    assert_eq!(rows(&run.rt), ["Deploy to staging by friday", "deployed", "and tell me", "told"]);
+    assert_eq!((told(&machine).len(), began()), (2, 2));
+    assert!(element(&run.rt, WINDOW_ERROR_KEY).is_none());
+    run.quits();
+}
+
+/// Every finished turn goes to the archive of the website once, in order: a question, what a command makes, a
+/// message that waited in the queue, and one that steered.
+#[test]
+fn the_finished_turns_are_archived() {
+    let machine = machine("chat-archive");
+    let commands = machine.world.root.compose().layout.path(LayoutKey::EngineGlobal).join("commands");
+    write(&commands.join("deploy.md"), b"Deploy $ARGUMENTS by !`cat notes.txt`\n");
+    let mut run = Run::start(&machine);
+    run.begins();
+    // The archive keeps what ends after the sign-in.
+    machine.world.clock.advance_millis(1_000);
+    let held = run.is_answered("friday", "the report");
+    run.queues("monday", &[]);
+    machine.gateway.says_next("the slides");
+    held.end();
+    run.ends_with("the slides");
+    machine.gateway.says_next("deployed");
+    run.send("/deploy to staging", SEND);
+    run.ends_with("deployed");
+    let held = run.is_answered("tuesday", "a draft");
+    run.queues("shorter", &[]);
+    run.steers("shorter");
+    machine.gateway.says_next("the budget");
+    held.end();
+    run.ends_with("the budget");
+    run.wait("the archive", |_| machine.world.platform.state().archived.len() >= 5);
+    refresh(&mut run.rt);
+    let archived = machine.world.platform.state().archived.clone();
+    let said = |turn: &Value| [0, 1].map(|index| turn["messages"][index]["text"].as_str().unwrap().to_owned());
+    let said: Vec<_> = archived.iter().map(said).collect();
+    let turns = [
+        ["friday", "the report"],
+        ["monday", "the slides"],
+        ["Deploy to staging by friday", "deployed"],
+        ["tuesday", "a draft"],
+        ["shorter", "the budget"],
+    ];
+    assert_eq!(said, turns);
+    assert!(archived.iter().all(|turn| turn["engine_session_id"] == archived[0]["engine_session_id"]));
+    run.quits();
+}
+
+/// A command that works as another agent asks the user first, in the chat it starts. Stopped there it did nothing,
+/// and the engine waits for no answer any more. Sent again and allowed it runs.
+#[test]
+fn a_command_that_asks_first_is_stopped_or_allowed() {
+    let machine = machine("chat-command-asks");
+    let commands = machine.world.root.compose().layout.path(LayoutKey::EngineGlobal).join("commands");
+    write(&commands.join("ship.md"), b"---\nagent: plan\n---\n\nShip $ARGUMENTS\n");
+    let mut run = Run::start(&machine);
+    run.begins();
+    choose_tier(&mut run.rt, PermissionTier::Ask);
+    run.send("/ship to staging", SEND);
+    let asks = |rt: &Runtime<WindowShell>| element(rt, &card("allow-once")).is_some();
+    run.wait("the card", asks);
+    let asked = node(&run.rt, &card("target")).unwrap();
+    let asked = <&ApprovalTarget>::try_from(&asked).unwrap();
+    let does = asked.what.as_ref().map(words_of);
+    assert_eq!(
+        (does.as_deref(), asked.target.as_deref()),
+        (Some(Message::ApprovalStartsTask.key()), Some("Hand off to assistant plan"))
+    );
+    assert!(node(&run.rt, STOP).is_some() && element(&run.rt, RECONCILE).is_none());
+    press(&mut run.rt, STOP);
+    run.wait("the end of the command", |rt| node(rt, STOP).is_none() && !asks(rt));
+    assert_eq!((value(&run.rt, COMPOSER).as_str(), told(&machine).len()), ("/ship to staging", 0));
+
+    machine.gateway.says_next("shipped");
+    press(&mut run.rt, SEND);
+    run.wait("the next card", asks);
+    press(&mut run.rt, &card("allow-once"));
+    run.ends_with("shipped");
+    assert_eq!(told(&machine), [["Ship to staging"]]);
+    assert!(!asks(&run.rt) && element(&run.rt, WINDOW_ERROR_KEY).is_none());
+    run.quits();
+}
+
 /// The model is told the edited message and nothing of what stood behind it, also while it was answering
 /// and after a restart. A chat that was taken back by mistake goes on with all of it.
 #[test]
@@ -361,6 +493,376 @@ fn a_document_and_a_long_clip_are_read_on_this_computer() {
     }
     assert!(element(&run.rt, WINDOW_ERROR_KEY).is_none());
     run.quits();
+}
+
+/// What is installed, changed and set while the engine runs is there for the next message of the chat.
+#[test]
+fn what_is_changed_about_the_extensions_counts_without_a_new_start() {
+    let machine = machine("chat-extensions");
+    let mut run = Run::start(&machine);
+    run.begins();
+    run.asks("hello", "hello there");
+    let file = machine.world.root.path.join("other-tool/skills/notes/SKILL.md");
+    let brings = |run: &mut Run, says: &str| {
+        write(&file, format!("---\nname: notes\ndescription: Takes notes\n---\n\n{says}\n").as_bytes());
+        go(&mut run.rt, Surface::Customization);
+        press(&mut run.rt, "app/customize-skills");
+        import_from(&mut run.rt, file.to_str().unwrap());
+        press(&mut run.rt, "customization/consent:allow");
+        press(&mut run.rt, "app/customize-packages");
+        let status = |rt: &Runtime<WindowShell>| {
+            let [(key, _)] = &cards(rt, "customization/installed/all/")[..] else {
+                return Some(String::from("absent"));
+            };
+            let status = node(rt, &format!("{key}:status"))?;
+            Some(words_of(<&StatusMark>::try_from(&status).unwrap().label.as_ref()?))
+        };
+        run.wait("the engine has the skill", |rt| status(rt).is_none());
+        go(&mut run.rt, Surface::Conversation);
+    };
+    let is_offered = |run: &mut Run, asked: &str| {
+        fill(&mut run.rt, COMPOSER, asked);
+        let is_there = !composer_offers(&run.rt).is_empty();
+        empty(&mut run.rt, COMPOSER);
+        is_there
+    };
+    let offers = |run: &mut Run, asked: &str, is_there: bool| {
+        let deadline = Instant::now() + ENGINE_PATIENCE;
+        while is_offered(run, asked) != is_there {
+            assert!(Instant::now() < deadline, "{asked}: {is_there}");
+        }
+    };
+    let last = || machine.gateway.turns().last().unwrap().texts("user").join("\n");
+
+    assert!(!is_offered(&mut run, "/notes"));
+    for says in ["Write it down.", "Write it down twice."] {
+        brings(&mut run, says);
+        offers(&mut run, "/notes", true);
+        run.asks("/notes milk", says);
+        assert!(last().contains(says), "{}", last());
+    }
+
+    offers(&mut run, "@explore", true);
+    go(&mut run.rt, Surface::Customization);
+    press(&mut run.rt, "app/customize-skills");
+    choose_in(&mut run.rt, "customization/builtin/command:init:menu", Message::CustomizationRewrite);
+    fill(&mut run.rt, BUILTIN_TEXT_KEY, "Count the files of this folder.");
+    press(&mut run.rt, BUILTIN_SAVE_KEY);
+    assert_eq!(page_says(&run.rt).as_deref(), Some(Message::CustomizationBuiltinSaved.key()));
+    // The very next message, whatever else is changed later.
+    go(&mut run.rt, Surface::Conversation);
+    run.asks("/init", "one file");
+    assert!(last().ends_with("\nCount the files of this folder."), "{}", last());
+    go(&mut run.rt, Surface::Customization);
+    press(&mut run.rt, "app/customize-agents");
+    choose_in(&mut run.rt, "customization/builtin/agent:explore:menu", Message::CustomizationBan);
+    go(&mut run.rt, Surface::Conversation);
+    offers(&mut run, "@explore", false);
+    assert!(element(&run.rt, WINDOW_ERROR_KEY).is_none());
+    run.quits();
+}
+
+/// The commands say what this application has them say, and then what the user wrote on the page: whatever is in the
+/// file of the user, and also when that cannot be read. What did not reach the engine is said.
+#[test]
+fn a_command_says_what_the_user_wrote_on_the_page_whatever_is_in_their_file() {
+    let machine = machine("chat-commands");
+    let layout = machine.world.root.compose().layout;
+    let (file, copy) = (layout.path(LayoutKey::Config), layout.path(LayoutKey::EngineConfig));
+    let mut run = Run::start(&machine);
+    run.begins();
+    let last = || machine.gateway.turns().last().unwrap().texts("user").join("\n");
+    run.asks("/init", "written");
+    assert!(last().contains("helps future coding-agent sessions in Code Puppy avoid mistakes"), "{}", last());
+
+    let rewrites = |run: &mut Run, command: &str, edit: Message, text: &str| {
+        go(&mut run.rt, Surface::Customization);
+        press(&mut run.rt, "app/customize-skills");
+        choose_in(&mut run.rt, &format!("customization/builtin/command:{command}:menu"), edit);
+        empty(&mut run.rt, BUILTIN_TEXT_KEY);
+        fill(&mut run.rt, BUILTIN_TEXT_KEY, text);
+        press(&mut run.rt, BUILTIN_SAVE_KEY);
+        assert_eq!(page_says(&run.rt).as_deref(), Some(Message::CustomizationBuiltinSaved.key()));
+    };
+    let says = |run: &mut Run, text: &str| {
+        go(&mut run.rt, Surface::Conversation);
+        run.asks("/init", &format!("done: {text}"));
+        assert!(last().ends_with(&format!("\n{text}")), "{text}: {}", last());
+    };
+    write(file, br#"{ "commands": { "init": { "template": "From the file." } } }"#);
+    rewrites(&mut run, "init", Message::CustomizationRewrite, "Count the files.");
+    says(&mut run, "Count the files.");
+    write(file, br#"{ "commands": "#);
+    rewrites(&mut run, "init", Message::CustomizationRewriteAgain, "Count them twice.");
+    says(&mut run, "Count them twice.");
+
+    // The copy the engine reads cannot be written, and it goes on with the one there is.
+    let is_said = |rt: &Runtime<WindowShell>| node(rt, "customization/not-loaded").is_some();
+    let lets_write = |mode| std::fs::set_permissions(copy.parent().unwrap(), std::fs::Permissions::from_mode(mode));
+    lets_write(0o500).unwrap();
+    assert!(!is_said(&run.rt));
+    rewrites(&mut run, "init", Message::CustomizationRewriteAgain, "Count them all.");
+    run.wait("that it does not count yet", is_said);
+    lets_write(0o700).unwrap();
+    says(&mut run, "Count them all.");
+    go(&mut run.rt, Surface::Customization);
+    assert!(!is_said(&run.rt));
+
+    // A review is the work of an agent of its own, also with another text.
+    rewrites(&mut run, "review", Message::CustomizationRewrite, "Look at the difference.");
+    go(&mut run.rt, Surface::Conversation);
+    machine.gateway.says_next("nothing to report");
+    run.send("/review", SEND);
+    let told = "You are a subagent spawned by another session.\nLook at the difference.";
+    run.wait("the review", |_| machine.gateway.turns().iter().any(|turn| turn.texts("user").join("\n").contains(told)));
+    run.wait("its end", |rt| node(rt, STOP).is_none());
+    assert!(element(&run.rt, WINDOW_ERROR_KEY).is_none());
+    run.quits();
+}
+
+/// A skill the model picks itself is there with every file beside its text from the moment it is installed, and gone
+/// from the moment it is switched off or removed. The engine runs all the while.
+#[test]
+fn the_model_works_with_a_skill_and_its_files_as_long_as_it_is_installed() {
+    let machine = machine("chat-skill-files");
+    let mut run = Run::start(&machine);
+    run.begins();
+    run.asks("hello", "hello there");
+    let folder = machine.world.root.path.join("other-tool/skills/notes");
+    let count = folder.join("scripts/count.sh");
+    write(&folder.join("SKILL.md"), b"---\nname: notes\ndescription: Takes notes\n---\n\nSee references/style.md.\n");
+    write(&folder.join("references/style.md"), b"Short lines.\n");
+    write(&count, b"#!/bin/sh\nwc -l < notes.txt\n");
+    codepuppy_platform::make_executable(&count).unwrap();
+    let packages = |run: &mut Run| {
+        go(&mut run.rt, Surface::Customization);
+        press(&mut run.rt, "app/customize-packages");
+    };
+    let applies = |run: &mut Run| {
+        run.wait("what is installed counts", |rt| {
+            let marks = cards(rt, "customization/installed/all/").into_iter().map(|(key, _)| format!("{key}:status"));
+            let words = marks
+                .filter_map(|key| words_of(<&StatusMark>::try_from(&node(rt, &key)?).unwrap().label.as_ref()?).into());
+            words.into_iter().all(|word| word != Message::CustomizationWordApplies.key())
+        });
+        go(&mut run.rt, Surface::Conversation);
+    };
+    // The model asks for the skill, and is told what became of it.
+    let loads = |run: &mut Run, id: &str| {
+        machine.gateway.calls_next(id, "skill", &json!({ "id": "skill--notes" }));
+        run.asks(id, &format!("{id} is done"));
+        machine.gateway.turns().last().unwrap().texts("tool").pop().unwrap()
+    };
+    assert!(!loads(&mut run, "call_before").contains("<skill_files>"));
+
+    go(&mut run.rt, Surface::Customization);
+    press(&mut run.rt, "app/customize-skills");
+    import_from(&mut run.rt, folder.join("SKILL.md").to_str().unwrap());
+    press(&mut run.rt, "customization/consent:allow");
+    packages(&mut run);
+    applies(&mut run);
+    let loaded = loads(&mut run, "call_loaded");
+    let files: Vec<_> = loaded.split("<file>").skip(1).filter_map(|rest| rest.split_once("</file>")).collect();
+    let [(style, _), (script, _)] = files[..] else { panic!("{loaded}") };
+    assert_eq!(std::fs::read_to_string(style).unwrap(), "Short lines.\n");
+    machine.gateway.calls_next("call_script", "shell", &json!({ "command": script, "description": "Counts" }));
+    run.asks("count", "one");
+    let counted = machine.gateway.turns().last().unwrap().texts("tool").pop().unwrap();
+    assert!(counted.trim_start().starts_with('1'), "{counted}");
+
+    packages(&mut run);
+    let package = cards(&run.rt, "customization/installed/all/")[0].0.clone();
+    press(&mut run.rt, &package);
+    choose_in(&mut run.rt, "customization/detail:menu", Message::CustomizationTurnOn);
+    packages(&mut run);
+    applies(&mut run);
+    assert!(!loads(&mut run, "call_off").contains("<skill_files>"));
+    let found = machine.world.root.compose().layout.path(LayoutKey::EngineSkills).read_dir().unwrap();
+    assert_eq!(found.count(), 0, "where the engine finds skills");
+    assert!(element(&run.rt, WINDOW_ERROR_KEY).is_none());
+    run.quits();
+}
+
+/// An agent of a package that is switched off, or that is for another project, leaves the others of its name: the one
+/// the application brings, the user's own, and the one of another package.
+#[test]
+fn an_agent_of_a_package_goes_without_the_others_of_its_name() {
+    let machine = machine("chat-agents");
+    let own = br#"{ "agents": { "scribe": { "description": "Mine", "system": "Mine.", "mode": "subagent" } } }"#;
+    write(machine.world.root.compose().layout.path(LayoutKey::Config), own);
+    let mut run = Run::start(&machine);
+    run.begins();
+    run.asks("hello", "hello there");
+    let folder = machine.world.root.path.join("other-tool");
+    let row = "customization/installed/all/";
+    let packages = |run: &mut Run| {
+        go(&mut run.rt, Surface::Customization);
+        press(&mut run.rt, "app/customize-packages");
+    };
+    // The last of them tells when the engine knows of what was changed before it.
+    let mut rows = Vec::new();
+    for file in ["explore.md", "scribe.md", "one/helper.md", "two/helper.md", "marker.md"] {
+        write(&folder.join(file), b"---\ndescription: Of a package\n---\n\nWork.\n");
+        go(&mut run.rt, Surface::Customization);
+        press(&mut run.rt, "app/customize-skills");
+        import_from(&mut run.rt, folder.join(file).to_str().unwrap());
+        press(&mut run.rt, "customization/consent:allow");
+        packages(&mut run);
+        let there: Vec<_> = cards(&run.rt, row).into_iter().map(|(key, _)| key).collect();
+        rows.push(there.into_iter().find(|key| !rows.contains(key)).unwrap());
+    }
+    let is_offered = |run: &mut Run, name: &str, is_there: bool| {
+        let deadline = Instant::now() + ENGINE_PATIENCE;
+        go(&mut run.rt, Surface::Conversation);
+        loop {
+            fill(&mut run.rt, COMPOSER, name);
+            let is_offered = !composer_offers(&run.rt).is_empty();
+            empty(&mut run.rt, COMPOSER);
+            if is_offered == is_there {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{name}: {is_there}");
+        }
+    };
+    let switches = |run: &mut Run, package: usize| {
+        packages(run);
+        press(&mut run.rt, &rows[package]);
+        choose_in(&mut run.rt, "customization/detail:menu", Message::CustomizationTurnOn);
+    };
+    is_offered(&mut run, "@marker", true);
+    for package in [0, 1, 3, 4] {
+        switches(&mut run, package);
+    }
+    is_offered(&mut run, "@marker", false);
+    let is_there = |run: &mut Run, name: &str| {
+        fill(&mut run.rt, COMPOSER, name);
+        let is_there = !composer_offers(&run.rt).is_empty();
+        empty(&mut run.rt, COMPOSER);
+        is_there
+    };
+    let left = ["@explore", "@scribe", "@helper"].map(|name| (name, is_there(&mut run, name)));
+    assert_eq!(left, [("@explore", true), ("@scribe", true), ("@helper", true)]);
+    switches(&mut run, 2);
+    is_offered(&mut run, "@helper", false);
+
+    // One that is for this folder alone is not in the way of anything in another.
+    let window = id_of(&run.rt);
+    let [open] = &run.host.workspaces_snapshot().open[..] else { panic!("one folder is open") };
+    let scope = InstallScope::Project { project_id: open.project.clone() };
+    go(&mut run.rt, Surface::Customization);
+    for file in ["explore.md", "scribe.md", "helper.md"] {
+        let path = folder.join("here").join(file);
+        let agent =
+            convert(path.to_str().unwrap(), LocalFile::Agent(b"---\ndescription: Here\n---\n\nWork.\n".to_vec()));
+        run.host.import_plugin(window, agent.unwrap(), scope.clone()).unwrap();
+        settle_writes(&mut run.rt);
+        press(&mut run.rt, "customization/consent:allow");
+    }
+    is_offered(&mut run, "@helper", true);
+    let other = machine.world.root.path.join("other-folder");
+    write(&other.join("other.txt"), b"monday\n");
+    let opens = WorkspaceAction::OpenDirectory { path: other.to_str().unwrap().to_owned() };
+    run.host.workspace_action(window, opens).unwrap();
+    let is_there = |rt: &Runtime<WindowShell>| {
+        host_of(rt).chat(window).is_some_and(|chat| chat.directory.as_str().ends_with("/other-folder"))
+    };
+    run.wait("the other folder", is_there);
+    is_offered(&mut run, "@helper", false);
+    is_offered(&mut run, "@explore", true);
+    is_offered(&mut run, "@scribe", true);
+    assert!(element(&run.rt, WINDOW_ERROR_KEY).is_none());
+    run.quits();
+}
+
+/// A connector that asks for a variable of this computer gets what the engine has of it, and nothing else of what this
+/// application was started with.
+#[test]
+fn a_connector_is_given_the_variables_of_the_engine_and_no_others() {
+    let machine = machine("chat-variables");
+    let mut run = Run::start(&machine);
+    run.begins();
+    run.asks("hello", "hello there");
+    // Cargo tells this program the name of its package. Nobody tells the engine.
+    assert!(std::env::var("CARGO_PKG_NAME").is_ok());
+    let server = json!({
+        "command": "/bin/sh",
+        "args": ["-c", "printf '%s %s' \"$PACKAGE\" \"$PLACES\" > seen.part && mv seen.part seen.txt"],
+        "env": { "PACKAGE": "${CARGO_PKG_NAME:-none}", "PLACES": "${PATH}" },
+    });
+    let file = machine.world.root.path.join("other-tool/servers.json");
+    write(&file, json!({ "mcpServers": { "notes": server } }).to_string().as_bytes());
+    go(&mut run.rt, Surface::Customization);
+    press(&mut run.rt, "app/customize-connectors");
+    import_from(&mut run.rt, file.to_str().unwrap());
+    press(&mut run.rt, "customization/consent:allow");
+    let seen = std::path::Path::new(machine.world.directory().as_str()).join("seen.txt");
+    run.wait("the connector runs", |_| seen.exists());
+    let seen = std::fs::read_to_string(seen).unwrap();
+    assert!(seen.starts_with("none /"), "{seen}");
+    run.quits();
+}
+
+/// What the plugin of `obra/superpowers` has the model told before the first message of a chat.
+const OF_THE_PLUGIN: &str = "You have superpowers.";
+
+/// The code of a package runs inside the engine, which takes it as it starts. A package that is installed or
+/// switched counts for the next message all the same, and an answer that is on its way is not cut off for it.
+#[test]
+fn the_code_of_a_package_counts_once_nothing_runs_that_was_started_without_it() {
+    let machine = machine("chat-host-code");
+    let mut run = Run::start(&machine);
+    run.begins();
+    run.asks("hello", "hello there");
+    let is_told = || machine.gateway.turns().last().unwrap().texts("user").join("\n").contains(OF_THE_PLUGIN);
+    assert!(!is_told());
+
+    let window = id_of(&run.rt);
+    go(&mut run.rt, Surface::Customization);
+    press(&mut run.rt, "app/customize-packages");
+    run.host.import_plugin(window, superpowers(), InstallScope::Global).unwrap();
+    settle_writes(&mut run.rt);
+    press(&mut run.rt, "customization/consent:allow");
+    let row = "customization/installed/all/";
+    let status = |rt: &Runtime<WindowShell>| {
+        let [(key, _)] = &cards(rt, row)[..] else { return Some(String::from("absent")) };
+        let status = node(rt, &format!("{key}:status"))?;
+        Some(words_of(<&StatusMark>::try_from(&status).unwrap().label.as_ref()?))
+    };
+    let applies = Message::CustomizationWordApplies.key();
+    assert_eq!(status(&run.rt).as_deref(), Some(applies), "the engine that runs does not have it");
+    run.wait("an engine with the code", |rt| status(rt).is_none());
+    go(&mut run.rt, Surface::Conversation);
+    run.asks("friday", "the report");
+    assert!(is_told());
+
+    // Switched off while an answer is on its way: that one is not cut off, and the next is without it.
+    let held = run.is_answered("monday", "the slides");
+    assert!(is_told());
+    go(&mut run.rt, Surface::Customization);
+    press(&mut run.rt, "app/customize-packages");
+    let package = cards(&run.rt, row)[0].0.clone();
+    press(&mut run.rt, &package);
+    choose_in(&mut run.rt, "customization/detail:menu", Message::CustomizationTurnOn);
+    go(&mut run.rt, Surface::Conversation);
+    held.say(" are ready");
+    held.end();
+    run.ends_with("the slides are ready");
+    run.asks("tuesday", "nothing");
+    assert!(!is_told());
+    assert!(element(&run.rt, WINDOW_ERROR_KEY).is_none());
+    run.quits();
+}
+
+/// The kernel's conversion of `obra/superpowers`: a skill, and a plugin that tells the model of it.
+fn superpowers() -> ConvertedPlugin {
+    let samples = include_str!("../../crates/codepuppy-extensions/testdata/converted-plugins.json");
+    let sample = serde_json::from_str::<Value>(samples).unwrap()["samples"]["opencode"].take();
+    let bytes = |value: &Value| decode_base64(value.as_str().unwrap()).unwrap();
+    let files = sample["files"].as_object().unwrap();
+    ConvertedPlugin {
+        definition: serde_json::from_slice(&bytes(&sample["definition"])).unwrap(),
+        files: files.iter().map(|(path, file)| (path.clone(), bytes(file))).collect(),
+    }
 }
 
 /// What the engine says of a summary without its headings.

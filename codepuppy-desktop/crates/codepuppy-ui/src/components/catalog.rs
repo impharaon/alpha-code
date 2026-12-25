@@ -77,6 +77,7 @@ pub struct DirectoryRow {
     pub name: ChoiceLabel,
     pub description: Option<ChoiceLabel>,
     pub open: Option<UiIntent>,
+    pub is_dimmed: bool,
     pub places: Places<4>,
 }
 
@@ -84,7 +85,7 @@ impl DirectoryRow {
     pub fn new(key: impl Into<NodeKey>, name: impl Into<ChoiceLabel>) -> DirectoryRow {
         let key = key.into();
         let places = Places::new(&key);
-        DirectoryRow { key, name: name.into(), description: None, open: None, places }
+        DirectoryRow { key, name: name.into(), description: None, open: None, is_dimmed: false, places }
     }
 
     with! {
@@ -92,6 +93,8 @@ impl DirectoryRow {
         fn description(words: impl Into<OptionalLabel>) => description = words.into().0;
         /// What a press on the row sends.
         fn open(intent: impl Into<UiIntent>) => open = Some(intent.into());
+        /// It is out of use: its name steps back.
+        fn dimmed(is_dimmed: bool) => is_dimmed = is_dimmed;
     }
     places! {
         /// The picture before the name, mostly a framed [`Glyph`](super::Glyph).
@@ -131,7 +134,10 @@ impl Part for DirectoryRow {
     fn draw(&self, draw: &Draw<'_>) -> El {
         let palette = draw.palette();
         let name = draw.say(&self.name);
-        let title = draw.label(name.clone(), TextSize::Label, Weight::Medium, palette.text_primary);
+        let color = if self.is_dimmed { palette.text_muted } else { palette.text_primary };
+        let title = draw.label(name.clone(), TextSize::Label, Weight::Medium, color);
+        // Full-width brackets take half their place, as in the released client (`extension-hub.css`).
+        let title = title.font_features([(*b"halt", 1)]);
         let title = row().items_center().gap(6.0).child(title).children(draw.nodes(self.places.at(1)));
         let description = self.description.as_ref().map(|words| draw.say(words));
         let line = description.clone().map(|words| {
@@ -223,7 +229,7 @@ impl Part for EntityDetailHeader {
     fn draw(&self, draw: &Draw<'_>) -> El {
         let title = draw.heading(&self.title, TextSize::Heading, 2);
         let badges = draw.nodes(self.places.at(1));
-        let title = row().items_center().gap(10.0).flex_wrap().child(title).children(badges);
+        let title = row().min_h(31.0).items_center().gap(10.0).flex_wrap().child(title).children(badges);
         let meta = self.places.at(2);
         let meta = (!meta.is_empty())
             .then(|| row().mt(4.0).items_center().gaps(4.0, 12.0).flex_wrap().children(draw.nodes(meta)));
@@ -358,14 +364,19 @@ impl Part for KeyValueCard {
 pub struct KeyValueList {
     pub key: NodeKey,
     pub items: KeyValues,
+    pub is_framed: bool,
 }
 
 impl KeyValueList {
     pub fn new(key: impl Into<NodeKey>) -> KeyValueList {
-        KeyValueList { key: key.into(), items: KeyValues::default() }
+        KeyValueList { key: key.into(), items: KeyValues::default(), is_framed: false }
     }
 
     key_values!();
+    with! {
+        /// In a frame of its own with the values at the right: in a panel.
+        fn framed() => is_framed = true;
+    }
 }
 
 impl Part for KeyValueList {
@@ -391,21 +402,31 @@ impl Part for KeyValueList {
 
     fn draw(&self, draw: &Draw<'_>) -> El {
         let palette = draw.palette();
-        let words = |words: String, ink: Swatch| {
-            let style = draw.style(TextSize::Label, Weight::Regular);
-            draw.words(words, TextSize::Label, Weight::Regular, ink).font(style.lh(style.size * leading::NORMAL))
+        let (size, strong) =
+            if self.is_framed { (TextSize::Small, Weight::Medium) } else { (TextSize::Label, Weight::Regular) };
+        let words = |words: String, weight: Weight, ink: Swatch| {
+            let style = draw.style(size, weight);
+            draw.words(words, size, weight, ink).font(style.lh(style.size * leading::NORMAL))
         };
-        let items = self.items.drawn(draw, |value| words(value, palette.text_primary));
+        let items = self.items.drawn(draw, |value| words(value, strong, palette.text_primary));
         let cells = items.into_iter().flat_map(|(label, value)| {
             let value = row().items_center().gap(6.0).flex_wrap().children(value);
-            [words(label, palette.text_muted), value]
+            let value = if self.is_framed { value.justify_end() } else { value };
+            [words(label, Weight::Regular, palette.text_muted), value]
         });
         let list = col().key(&*self.key);
+        let list = if self.is_framed {
+            let list = list.w_full().px(12.0).py(10.0).radius(radius::MD).fill(palette.panel_background.color());
+            outlined(list, palette.border).items_center()
+        } else {
+            list
+        };
         if !draw.has_room_for_columns() {
             return list.gap(8.0).children(cells);
         }
         // The names are as wide as the longest of them, up to a third of a page.
         let names = GridTrack::fit_content(draw.theme.typography.body * 20.0);
-        list.grid_columns(&[names, GridTrack::new(0.0, 1.0)]).gaps(8.0, 24.0).children(cells)
+        let between = if self.is_framed { 12.0 } else { 24.0 };
+        list.grid_columns(&[names, GridTrack::new(0.0, 1.0)]).gaps(8.0, between).children(cells)
     }
 }

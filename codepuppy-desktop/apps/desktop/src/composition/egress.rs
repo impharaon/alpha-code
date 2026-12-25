@@ -20,7 +20,7 @@ use codepuppy_extensions::definition::{ConnectorEndpoint, connector_definitions}
 use codepuppy_models::classify_base_url;
 use codepuppy_permissions::egress_cua::EgressDestination;
 use codepuppy_platform::proxy::{EgressProxyHost, ProxyBindError, ProxyFence};
-use codepuppy_platform::{HostTarget, OsSecretSource, host_target};
+use codepuppy_platform::{HostTarget, OsSecretSource, PackageManagers, host_target};
 use codepuppy_storage::{CustomProvidersFileStore, ExtensionRuntimeSnapshotStore};
 use serde_json::Value;
 
@@ -117,6 +117,11 @@ impl EngineEgress {
     /// What asks the user about the connections of the engine.
     pub fn desk(&self) -> Option<Arc<EgressDesk>> {
         self.listener.as_ref()?.desk()
+    }
+
+    /// What the shells of the engines may have run outside their fence, reached over the proxy they leave through.
+    pub fn package_managers(&self) -> &PackageManagers {
+        self.engine.package_managers()
     }
 
     /// How the engine of `start` leaves: its proxy accepts connections, under the identity of that
@@ -268,6 +273,7 @@ mod tests {
         let at = |host, port| Some(EgressDestination::new(host, port).unwrap());
         assert_eq!(destination("https://API.deepseek.com/v1"), at("api.deepseek.com", 443));
         assert_eq!(destination("https://models.example:8443?x=1"), at("models.example", 8443));
+        assert_eq!(destination("https://192.168.1.50:8443/v1"), at("192.168.1.50", 8443));
         for refused in ["http://models.example/v1", "https://localhost:8443", "https://[::1]/v1", "models.example", ""]
         {
             assert_eq!(destination(refused), None, "{refused}");

@@ -37,8 +37,10 @@ use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_desktop::composition::managed_engine::ManagedEngineActivator;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_engine::ConnectorState;
+use codepuppy_platform::addon_runners::{AddonLaunch, AddonRunners};
 use codepuppy_platform::crypto::encode_base64;
 use codepuppy_session::timeline::ExecutionStatus;
+use codepuppy_settings::runtimes::RuntimeState;
 use codepuppy_ui::host::{Env, Runtime};
 use codepuppy_ui::system::ScreenAccess;
 use entrypoints::*;
@@ -228,16 +230,22 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 })
 "#;
 
-/// Publishes `name`@`version` on the registry of npm, as `files` and with `manifest` besides its name.
-fn publish_npm(bench: &Bench, name: &str, version: &str, mut manifest: Value, files: &[(&str, &str)]) {
-    let folder = bench.project().join("../published").join(name.replace('/', "-"));
-    (manifest["name"], manifest["version"]) = (json!(name), json!(version));
+/// The package of npm with `manifest` and `files`, packed in `folder`.
+fn npm_package(folder: &Path, manifest: &Value, files: &[(&str, &str)]) -> PathBuf {
     write(&folder.join("package/package.json"), manifest.to_string().as_bytes());
     for (file, content) in files {
         write(&folder.join("package").join(file), content.as_bytes());
     }
     let archive = folder.join("package.tgz");
-    done(Command::new("/usr/bin/tar").arg("-czf").arg(&archive).arg("-C").arg(&folder).arg("package"));
+    done(Command::new("/usr/bin/tar").arg("-czf").arg(&archive).arg("-C").arg(folder).arg("package"));
+    archive
+}
+
+/// Publishes `name`@`version` on the registry of npm, as `files` and with `manifest` besides its name.
+fn publish_npm(bench: &Bench, name: &str, version: &str, mut manifest: Value, files: &[(&str, &str)]) {
+    let folder = bench.project().join("../published").join(name.replace('/', "-"));
+    (manifest["name"], manifest["version"]) = (json!(name), json!(version));
+    let archive = npm_package(&folder, &manifest, files);
     let digest = done(Command::new("/usr/bin/openssl").args(["dgst", "-sha512", "-binary"]).arg(&archive));
     let file = format!("{name}/-/{}-{version}.tgz", name.rsplit('/').next().unwrap());
     manifest["dist"] = json!({
@@ -273,17 +281,15 @@ def main():
         print(json.dumps({"jsonrpc": "2.0", "id": asked["id"], "result": said}), flush=True)
 "#;
 
-/// Publishes the module `module` as `name`==`version`, with `program` as a command when it has one.
-fn publish_python(
-    bench: &Bench,
-    name: &str,
-    version: &str,
-    module: &str,
-    content: &str,
+/// The module `module` as the wheel of `name`==`version`, packed in `folder`, with `program` as a command when it
+/// has one.
+fn wheel(
+    folder: &Path,
+    [name, version]: [&str; 2],
+    [module, content]: [&str; 2],
     needs: &[&str],
     program: bool,
-) {
-    let folder = bench.project().join("../published").join(format!("python-{name}"));
+) -> PathBuf {
     let place = format!("{}-{version}.dist-info", name.replace('-', "_"));
     let needs: String = needs.iter().map(|need| format!("Requires-Dist: {need}\n")).collect();
     write(&folder.join(module).join("__init__.py"), content.as_bytes());
@@ -306,8 +312,16 @@ fn publish_python(
     record += &format!("{place}/RECORD,,\n");
     write(&folder.join(&place).join("RECORD"), record.as_bytes());
     let file = format!("{}-{version}-py3-none-any.whl", name.replace('-', "_"));
-    done(Command::new("/usr/bin/zip").current_dir(&folder).args(["-qr", &file, module, &place]));
-    let bytes = std::fs::read(folder.join(&file)).unwrap();
+    done(Command::new("/usr/bin/zip").current_dir(folder).args(["-qr", &file, module, &place]));
+    folder.join(file)
+}
+
+/// Publishes such a wheel on the index.
+fn publish_python(bench: &Bench, of: [&str; 2], module: [&str; 2], needs: &[&str], program: bool) {
+    let [name, version] = of;
+    let folder = bench.project().join("../published").join(format!("python-{name}"));
+    let wheel = wheel(&folder, of, module, needs, program);
+    let (file, bytes) = (wheel.file_name().unwrap().to_str().unwrap(), std::fs::read(&wheel).unwrap());
     let listed = json!({ "meta": { "api-version": "1.1" }, "name": name, "versions": [version], "files": [{
         "filename": file, "url": format!("https://{WHEELS}/{file}"), "size": bytes.len(),
         "hashes": { "sha256": Sha256Digest::hash_bytes(&bytes).to_hex() }, "upload-time": "2026-01-01T00:00:00Z",
@@ -328,10 +342,10 @@ fn a_connector_of_the_catalogue_starts_without_any_tool_of_the_computer() {
     let server = json!({ "bin": { "mcp-server-filesystem": "index.js" }, "dependencies": { "left-word": "^1.0.0" } });
     let name = "@modelcontextprotocol/server-filesystem";
     publish_npm(&bench, name, "2026.1.14", server, &[("index.js", NPM_PROGRAM)]);
-    publish_python(&bench, "left-word", "1.0.0", "left_word", "WORD = 'of the index'\n", &[], false);
-    publish_python(&bench, "mcp", "1.29.0", "mcp", "", &[], false);
-    let needs = ["left-word>=1", "mcp>=1"];
-    publish_python(&bench, "mcp-server-fetch", "2026.6.4", "mcp_server_fetch", PYTHON_PROGRAM, &needs, true);
+    publish_python(&bench, ["left-word", "1.0.0"], ["left_word", "WORD = 'of the index'\n"], &[], false);
+    publish_python(&bench, ["mcp", "1.29.0"], ["mcp", ""], &[], false);
+    let (needs, server) = (["left-word>=1", "mcp>=1"], ["mcp_server_fetch", PYTHON_PROGRAM]);
+    publish_python(&bench, ["mcp-server-fetch", "2026.6.4"], server, &needs, true);
 
     let mut run = Run::start(&bench.machine);
     let [mut files, mut pages] = ["mcp:filesystem", "mcp:fetch"].map(of_the_catalogue);
@@ -354,6 +368,77 @@ fn a_connector_of_the_catalogue_starts_without_any_tool_of_the_computer() {
         assert!(told.contains(below.to_str().unwrap()), "it runs on the program of the application: {told}");
     }
     run.quits();
+}
+
+/// What an extension declares as its installation begins with `npx` or `uvx`, and runs on the programs of the
+/// application: outside the fence, as the user, on a computer without either.
+#[test]
+#[ignore = "needs a packaged application and the files it pins"]
+fn an_installation_an_extension_declares_runs_on_the_programs_of_the_application() {
+    const OF_NODE: &str = r#"#!/usr/bin/env node
+require("node:fs").writeFileSync(process.argv[3], [process.argv[2], process.execPath].join("\n"))
+"#;
+    const OF_PYTHON: &str = r#"
+import sys
+
+def main():
+    with open(sys.argv[2], "w") as said:
+        said.write("\n".join([sys.argv[1], sys.base_prefix]))
+"#;
+    let folder = TempRoot::new("addon-runners", BuildChannel::Dev);
+    std::fs::create_dir_all(&folder.path).unwrap();
+    let place = folder.path.canonicalize().unwrap();
+    let (install, source) = engine_of(&place);
+    assert_eq!(source, "candidate", "{CANDIDATE_APP} has to name a packaged application");
+    let app = install.entry.parent().unwrap();
+    let launchers = app.join("connector-launchers");
+    let node = runtime_of(&install).to_path_buf();
+    let pinned = PathBuf::from(std::env::var_os(PINNED).expect(PINNED)).join("python/darwin-arm64");
+    let [python] =
+        std::fs::read_dir(pinned).unwrap().map(|entry| entry.unwrap()).collect::<Vec<_>>().try_into().unwrap();
+    let id = python.file_name().into_string().unwrap();
+    let (version, build) = id.split_once('-').unwrap();
+    copy(&python.path(), &place.join("mirror").join(build));
+    let runners = AddonRunners {
+        uvx: launchers.join("uv/uvx"),
+        npx_cli: launchers.join("node/lib/node_modules/npm/bin/npx-cli.js"),
+        node: node.clone(),
+        python: Some(version.to_owned()),
+        pythons: place.join("addon-python"),
+    };
+    let manifest = json!({ "name": "sketchpad-addon", "version": "1.0.0", "bin": "index.js" });
+    let package = npm_package(&place.join("npm"), &manifest, &[("index.js", OF_NODE)]);
+    let wheel = wheel(&place.join("python"), ["sketchpad-mcp", "1.0.0"], ["sketchpad_mcp", OF_PYTHON], &[], true);
+    let addons = place.join("home/Sketchpad/My Add-ons");
+    std::fs::create_dir_all(&addons).unwrap();
+    let [package, wheel] = [package, wheel].map(|path| path.into_os_string().into_string().unwrap());
+    let declared = [
+        ("npx", vec!["-y", "--package", &package, "sketchpad-addon"], node.as_path()),
+        ("uvx", vec!["--from", &wheel, "sketchpad-mcp"], &runners.pythons),
+    ];
+    for (program, mut argv, below) in declared {
+        let said = addons.join(program);
+        argv.extend(["install", said.to_str().unwrap()]);
+        let argv: Vec<_> = argv.into_iter().map(str::to_owned).collect();
+        // No registry is asked: the packages lie on this computer, and so does the Python uv fetches.
+        let variables = [
+            ("HOME", place.join("home")),
+            ("PATH", "/usr/bin:/bin".into()),
+            ("npm_config_cache", place.join("npm-cache")),
+            ("npm_config_offline", "true".into()),
+            ("UV_CACHE_DIR", place.join("uv-cache")),
+            ("UV_NO_INDEX", "1".into()),
+            ("UV_PYTHON_INSTALL_MIRROR", format!("file://{}", place.join("mirror").display()).into()),
+        ];
+        let variables = variables.map(|(name, value)| (name.into(), value.into_os_string())).into();
+        let AddonLaunch { executable, args, variables } = runners.launch(program, &argv, variables).unwrap();
+        done(Command::new(executable).args(args).env_clear().envs(variables).current_dir(&place));
+        let told = std::fs::read_to_string(&said).unwrap();
+        let (word, runs_on) = told.split_once('\n').unwrap();
+        assert_eq!(word, "install");
+        let runs_on = Path::new(runs_on).canonicalize().unwrap();
+        assert!(runs_on.starts_with(below.canonicalize().unwrap()), "{program} ran it on {}", runs_on.display());
+    }
 }
 
 // ── the services of the application ─────────────────────────────────────────────────────────
@@ -444,6 +529,13 @@ fn a_document_is_made_drawn_and_looked_at_in_a_chat() {
     let read = "import sys, openpyxl\nprint(openpyxl.load_workbook(sys.argv[1], data_only=True).active['A1'].value)\n";
     let value = done(Command::new(python).args(["-I", "-c", read]).arg(&book));
     assert_eq!(String::from_utf8(value).unwrap().trim(), "42");
+    // What the page 运行环境 says of the two large parts: both are there, and the program takes more than its archive.
+    run.host.look_at_runtimes().unwrap();
+    run.host.flush_background();
+    let parts = run.host.runtimes();
+    println!("the large parts: {parts:?}");
+    assert!(parts.len() == 2 && parts.iter().all(|part| part.state == RuntimeState::Ready), "{parts:?}");
+    assert!(parts[0].bytes > 2 * 299_927_705, "{parts:?}");
     run.quits();
     let programs = bench.machine.world.root.compose().layout.path(LayoutKey::Libreoffice).to_path_buf();
     let left: Vec<_> = std::fs::read_dir(programs).unwrap().map(|entry| entry.unwrap().file_name()).collect();

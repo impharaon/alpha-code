@@ -25,6 +25,7 @@ const SCENES = "packaged_services"
 /** The scenes, by the name of their test, and what each shows. */
 const SHOWN = {
   a_connector_of_the_catalogue_starts_without_any_tool_of_the_computer: "npx and uvx each fetch a connector of the catalogue and start it with the Node of the application and the Python it brings",
+  an_installation_an_extension_declares_runs_on_the_programs_of_the_application: "an installation that an extension declares with npx or uvx runs outside the fence, on the same Node and a Python of its own",
   documents_are_read_and_changed_in_a_chat: "a Word document is read, and a workbook is changed and read again",
   a_document_is_made_drawn_and_looked_at_in_a_chat: "a Word document is made with what the application brings, drawn by LibreOffice inside the fence and checked in the same chat once that is ready; a workbook is calculated",
   a_video_is_understood_on_this_computer: "what two people say in a video is written down, and what one of its pictures says is read",

@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use codepuppy_platform::EgressOutcome;
+use codepuppy_platform::addon_runners::AddonRunners;
 
 use super::*;
 
@@ -89,6 +90,19 @@ fn an_engine_is_told_where_its_launchers_and_document_tools_are() {
     let told = serde_json::to_value(CodePuppyBootstrap::new(input).unwrap()).unwrap();
     assert_eq!(told["launchers"], samples()["launchers"]);
     assert_eq!(told["documents"], samples()["documents"]);
+}
+
+#[test]
+fn the_installation_an_extension_declares_gets_the_programs_of_the_connectors_and_a_python_of_its_own() {
+    let own = "/app/engine/connector-launchers";
+    let expected = AddonRunners {
+        uvx: format!("{own}/uv/uvx").into(),
+        node: "/app/engine/node/bin/node".into(),
+        npx_cli: format!("{own}/node/lib/node_modules/npm/bin/npx-cli.js").into(),
+        python: Some("3.12.16".into()),
+        pythons: "/u/U/runtimes/connector-runtime/addon-python".into(),
+    };
+    assert_eq!(launchers().for_addons(), expected);
 }
 
 #[test]

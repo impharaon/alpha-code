@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 use codepuppy_contracts::entities::AccountEpoch;
 
+pub mod addon_runners;
 pub mod assets;
 pub mod clock;
 pub mod credentials;

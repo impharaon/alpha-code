@@ -17,6 +17,7 @@ use std::path::Path;
 use codepuppy_contracts::entities::{EngineGeneration, EnginePurpose, ReleaseChannel};
 use codepuppy_contracts::layout::EngineStoragePaths;
 use codepuppy_contracts::primitives::Redacted;
+use codepuppy_platform::addon_runners::AddonRunners;
 use serde::Serialize;
 
 use super::{PinnedFileKey, WireError};
@@ -276,6 +277,17 @@ impl LauncherEnvironment {
     /// The variables every program of a connector gets.
     pub const fn environment(&self) -> &BTreeMap<String, String> {
         &self.environment
+    }
+
+    /// The same programs for the installation an extension declares, which runs outside the fence.
+    pub fn for_addons(&self) -> AddonRunners {
+        AddonRunners {
+            uvx: Path::new(&self.uvx.0).to_path_buf(),
+            node: Path::new(&self.node.0).to_path_buf(),
+            npx_cli: Path::new(&self.npx_cli.0).to_path_buf(),
+            python: self.environment.get("UV_PYTHON").cloned(),
+            pythons: self.runtime_root().join("addon-python"),
+        }
     }
 
     /// The folder the connector called `name` keeps its files in.

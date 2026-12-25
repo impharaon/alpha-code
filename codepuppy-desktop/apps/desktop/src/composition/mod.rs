@@ -51,6 +51,7 @@ use crate::application::{DesktopHost, PreviewViewsPort, UserFiles};
 use crate::bindings::account::{AccountGateway, GatewayError, UnavailableAccountGateway, process_endpoints};
 
 pub mod account_link;
+mod computer;
 pub mod connectors;
 pub mod egress;
 pub mod engine;

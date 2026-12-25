@@ -26,6 +26,21 @@ pub fn packaged_resources(executable: &Path) -> Option<PathBuf> {
     }
 }
 
+/// The identifier the operating system knows the application by that `file` lies in, by which it keeps what the user
+/// allowed it. `None` for a file of no application, and where applications have none.
+pub fn application_identifier(file: &Path) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let bundle = file.ancestors().find(|folder| folder.extension().is_some_and(|kind| kind == "app"))?;
+        rune_update::macos::bundle::bundle_info(bundle).ok().map(|info| info.id).filter(|id| !id.is_empty())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = file;
+        None
+    }
+}
+
 /// The program that runs now, as the operating system names it.
 pub fn own_executable() -> Option<PathBuf> {
     std::env::current_exe().ok()

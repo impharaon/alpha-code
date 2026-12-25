@@ -16,6 +16,7 @@ pub mod fence;
 pub mod filesystem;
 pub mod fs_identity;
 pub mod hardening;
+pub mod line_server;
 mod local_time;
 pub mod network;
 pub mod packaging;
@@ -26,6 +27,7 @@ pub mod pty;
 pub mod redaction;
 pub mod release_manifest;
 pub mod repository;
+pub mod rpc_child;
 pub mod signature;
 pub mod single_instance;
 mod subprocess;
@@ -68,7 +70,8 @@ pub use network::{
     UploadSourcePort, user_proxy,
 };
 pub use packaging::{
-    LauncherDescriptorError, WINDOWS_LAUNCHER_DESCRIPTOR, WindowsLauncherDescriptor, own_executable, packaged_resources,
+    LauncherDescriptorError, WINDOWS_LAUNCHER_DESCRIPTOR, WindowsLauncherDescriptor, application_identifier,
+    own_executable, packaged_resources,
 };
 pub use process::{
     ExitCode, ManagedChild, ProcessSpec, ProcessSupervisor, ReleaseOutcome, StopOutcome, SuperviseError, SupervisedId,

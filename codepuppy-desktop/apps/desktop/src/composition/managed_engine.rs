@@ -69,10 +69,12 @@ use codepuppy_platform::{
 use codepuppy_session::timeline::HistorySnapshot;
 use codepuppy_session::{CallKind, PromptReconcilePort, PromptTransportPort, ReconcileOutcome, SlashCall};
 use codepuppy_storage::{PolicyJsonStores, read_raw, relative_path, resolve_data_layout, write_durable};
+use codepuppy_ui::system::show_screen_access;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use super::account_link::AccountLink;
+use super::computer::{ComputerDriver, DriverPlan, ShowsAccess};
 use super::connectors::{PackagedCredentials, programs_of};
 use super::egress::EngineEgress;
 use super::engine::{
@@ -657,6 +659,9 @@ fn aside<T: Send + 'static>(given: T, work: impl FnOnce(T) + Send + 'static) -> 
     }
 }
 
+/// Among the runtimes of a data root: what the computer driver keeps.
+const COMPUTER_DRIVER: &str = "computer-use";
+
 /// The folder of the packages an installation comes with, beside its entry.
 const PREINSTALLED_PACKAGES: &str = "catalog-v2";
 
@@ -851,6 +856,8 @@ pub struct ManagedEngineActivator {
     config: ManagedEngineConfig,
     /// The files the installation pins, for all of its engines.
     files: Arc<PinnedFiles>,
+    /// The one computer driver of every engine.
+    computer: Arc<ComputerDriver>,
     /// The proxies its engines leave through, once the composition handed them over.
     egress: OnceLock<Arc<EngineEgress>>,
     /// The one its supervisor tells the time by.
@@ -1047,6 +1054,14 @@ impl LivePackages {
 const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 
 /// The text at `at`; nothing of a package that [`is_whole`] is read as empty when it is not.
+/// What the installed packages mean now. Without a readable snapshot there are none, as for the extension.
+fn live_packages(layout: &ResolvedDataLayout) -> LivePackages {
+    let Ok(RawReadOutcome::Bytes(bytes)) = read_raw(layout.path(LayoutKey::RuntimeSnapshot)) else {
+        return LivePackages::default();
+    };
+    serde_json::from_slice(&bytes).map_or_else(|_| LivePackages::default(), |snapshot| LivePackages::of(&snapshot))
+}
+
 fn string_at<'a>(of: &'a Value, at: &str) -> &'a str {
     of.pointer(at).and_then(Value::as_str).unwrap_or_default()
 }
@@ -1201,7 +1216,31 @@ impl ManagedEngineActivator {
         if let Some(own) = own_executable().and_then(|program| EngineInstall::packaged(&program)) {
             config.install = own;
         }
-        Ok(Self::new(layout, roots, config, ownership)?.fetching_with(Arc::new(CurlFileFetcher::default())))
+        let own = Self::new(layout, roots, config, ownership)?;
+        Ok(own.fetching_with(Arc::new(CurlFileFetcher::default())).driving_with(None, Arc::new(show_screen_access)))
+    }
+
+    /// The same, which shows the user by `shows` what its computer driver may do only once they switched it on.
+    /// `program` takes the place of the driver of the installation. Without this the user is shown nothing.
+    #[must_use]
+    pub fn driving_with(self, program: Option<PathBuf>, shows: ShowsAccess) -> Self {
+        let computer = Self::computer(&self.config, &self.layout, program, Some(shows));
+        Self { computer, ..self }
+    }
+
+    fn computer(
+        config: &ManagedEngineConfig,
+        layout: &ResolvedDataLayout,
+        program: Option<PathBuf>,
+        shows: Option<ShowsAccess>,
+    ) -> Arc<ComputerDriver> {
+        // Beside what the engine and its connectors keep, which run in the fence.
+        let keeps = layout.path(LayoutKey::Runtimes).join(COMPUTER_DRIVER);
+        let resources = config.install.services().map(|own| own.resources.to_owned());
+        let mut plan = DriverPlan::of(resources.unwrap_or_default(), keeps, config.home.clone());
+        plan.program = program.unwrap_or(plan.program);
+        let layout = layout.clone();
+        ComputerDriver::new(plan, move || live_packages(&layout).computer_use, shows)
     }
 
     /// The same, which has the pinned files its connectors need fetched by `fetcher`. Without one only those that
@@ -1257,6 +1296,7 @@ impl ManagedEngineActivator {
             user_config: EngineConfigFiles::new(&layout, Arc::new(PlatformWriteHardening))?,
             instructions: PerceptionFiles::new(&layout, Arc::new(PlatformWriteHardening))?,
             files: Self::files(&config.install, &layout, None),
+            computer: Self::computer(&config, &layout, None, None),
             layout,
             config,
             egress: OnceLock::new(),
@@ -1306,15 +1346,6 @@ impl ManagedEngineActivator {
             workspace: directory(&home.join(USER_WORKSPACE))?,
             home,
         })
-    }
-
-    /// What the installed packages mean for an engine started now. Without a readable snapshot there are
-    /// none, as for the extension.
-    fn live_packages(&self) -> LivePackages {
-        let Ok(RawReadOutcome::Bytes(bytes)) = read_raw(self.layout.path(LayoutKey::RuntimeSnapshot)) else {
-            return LivePackages::default();
-        };
-        serde_json::from_slice(&bytes).map_or_else(|_| LivePackages::default(), |snapshot| LivePackages::of(&snapshot))
     }
 
     /// Writes the instruction files an engine reads first. It cannot write them itself, so one without
@@ -1471,7 +1502,13 @@ impl ManagedEngineActivator {
             port,
             fence: fence_of,
         });
-        let launches = Launches::new(Arc::clone(&self.files), services, prepared.home.clone(), proxied);
+        let launches = Launches::new(
+            Arc::clone(&self.files),
+            services,
+            prepared.home.clone(),
+            proxied,
+            Arc::clone(&self.computer),
+        );
         bootstrap.launchers = launches.launchers().cloned();
         // Without those of the connectors it starts all the same: a chat needs none of them, and they
         // follow as soon as they can be told.
@@ -1676,7 +1713,7 @@ impl EngineActivatorPort for ManagedEngineActivator {
             return Err(StartFailure::clean(failure_code(&StartError::PredecessorRunning)));
         }
         let Plan { spec, known, fence } = self.plan(start)?;
-        let LivePackages { skills, computer_use } = self.live_packages();
+        let LivePackages { skills, computer_use } = live_packages(&self.layout);
         let factory = spec.bootstrap.factory_skill_dirs.iter().cloned();
         let skills = factory.chain(skills).chain([PROJECT_SKILLS.to_owned()]).collect();
         self.hand_over_user_config(skills)?;
@@ -1957,12 +1994,14 @@ mod tests {
         let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(root.as_str()).unwrap() };
         let layout = resolve_data_layout(&layout).unwrap();
         let files = Arc::new(PinnedFiles::new(PathBuf::new(), &layout, None));
+        let plan = DriverPlan::of(PathBuf::new(), PathBuf::new(), None);
+        let computer = ComputerDriver::new(plan, || false, None);
         let engine = KnownEngine {
             generation: known,
             account_epoch: AccountEpoch::new(0),
             policy_account: AccountPartition::Anonymous,
             taken_back: 0,
-            launches: Launches::new(files, None, PathBuf::new(), None),
+            launches: Launches::new(files, None, PathBuf::new(), None, computer),
             tool_policy: PathBuf::new(),
             fence: Mutex::default(),
             sessions: Mutex::default(),

@@ -2,7 +2,7 @@
 //! installation, the programs of the user a package says it needs, a way out of the fence whose connections are
 //! told apart from every other's, and the pinned files. The engine does the rest itself, inside its fence.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -16,6 +16,7 @@ use codepuppy_extensions::process::AppPlaces;
 use codepuppy_platform::programs::locate_program;
 use codepuppy_platform::proxy::{EgressHost, EgressProxyHost, ProxyFence};
 
+use super::computer::ComputerDriver;
 use super::pinned_files::{NotThere, PinnedFiles};
 use super::services::{Declared, Services};
 
@@ -47,6 +48,9 @@ pub(super) struct Launches {
     home: PathBuf,
     /// `None` where connectors leave as the user set up.
     proxied: Option<Proxied>,
+    computer: Arc<ComputerDriver>,
+    /// The starts that may call the computer driver.
+    drives: Mutex<HashSet<LaunchIdentity>>,
     /// Where the last start of each connector stands, by its folder and its name.
     rows: Mutex<BTreeMap<(String, String), LaunchSnapshot>>,
     /// The starts whose connections are reported, each until its flag falls.
@@ -60,12 +64,20 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Launches {
-    pub fn new(files: Arc<PinnedFiles>, services: Option<Services>, home: PathBuf, proxied: Option<Proxied>) -> Self {
+    pub fn new(
+        files: Arc<PinnedFiles>,
+        services: Option<Services>,
+        home: PathBuf,
+        proxied: Option<Proxied>,
+        computer: Arc<ComputerDriver>,
+    ) -> Self {
         Self {
             files,
             services,
             home,
             proxied,
+            computer,
+            drives: Mutex::default(),
             rows: Mutex::default(),
             reported: Mutex::default(),
             wanted: Mutex::default(),
@@ -109,7 +121,12 @@ impl Launches {
                     reported.store(false, Ordering::SeqCst);
                 }
             }
-            LaunchHolding::Container | LaunchHolding::ComputerHost => {}
+            LaunchHolding::ComputerHost => {
+                if lock(&self.drives).remove(identity) {
+                    self.computer.take_back([identity]).aside();
+                }
+            }
+            LaunchHolding::Container => {}
         }
     }
 
@@ -133,6 +150,8 @@ impl Launches {
         for flag in lock(&self.reported).drain().map(|(_, flag)| flag) {
             flag.store(false, Ordering::SeqCst);
         }
+        let drives = std::mem::take(&mut *lock(&self.drives));
+        self.computer.take_back(&drives).wait();
     }
 
     /// Answers what the start of a connector asks. `programs` tells what its package says of it; `report` is told
@@ -157,7 +176,13 @@ impl Launches {
             ConnectorLaunchRequest::BeginEgress { identity } => self.begin_egress(identity, report),
             ConnectorLaunchRequest::AppEndpoints { .. } => unavailable("app endpoints are"),
             ConnectorLaunchRequest::ContainerStart { .. } => unavailable("containers are"),
-            ConnectorLaunchRequest::CuaHostGrant { .. } => unavailable("computer use is"),
+            ConnectorLaunchRequest::CuaHostGrant { identity } => match self.computer.grant(identity) {
+                Ok(grant) => {
+                    lock(&self.drives).insert(identity.clone());
+                    ConnectorLaunchReply::ComputerHost(grant)
+                }
+                Err(why) => ConnectorLaunchReply::Failed(why),
+            },
         }
     }
 

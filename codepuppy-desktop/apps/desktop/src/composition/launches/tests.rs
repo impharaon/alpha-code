@@ -20,6 +20,7 @@ use codepuppy_platform::{FileFetch, FileFetchFailure, FileFetchPort, OsSecretSou
 use codepuppy_storage::resolve_data_layout;
 use serde_json::{Value, json};
 
+use super::super::computer::{ComputerDriver, DriverPlan};
 use super::super::egress::EgressListener;
 use super::super::services::Installed;
 use super::*;
@@ -153,7 +154,9 @@ impl Bench {
         let data_root = CanonicalDirectory::new(self.layout.root().to_str().unwrap()).unwrap();
         let tools = PackageManagerEnvironment::default();
         let services = Services::of(installed, &files, &data_root, Path::new("/home/user"), tools).unwrap();
-        Launches::new(files, Some(services), PathBuf::from("/home/user"), proxied)
+        let plan = DriverPlan::of(engine, self.folder.join("driver"), None);
+        let computer = ComputerDriver::new(plan, || true, None);
+        Launches::new(files, Some(services), PathBuf::from("/home/user"), proxied, computer)
     }
 
     fn runtime(&self) -> PathBuf {
@@ -484,4 +487,26 @@ fn a_start_hears_of_its_own_connections_until_it_gives_its_way_out_back() {
     launches.ended(LaunchHolding::Egress, &identity("one"));
     assert_eq!(connect(), "403");
     assert!(hears.recv_timeout(Duration::from_millis(50)).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_start_may_call_the_computer_driver_until_it_ends_or_its_engine_does() {
+    let bench = Bench::new("driver", |_| unreachable!());
+    let launches = bench.launches(None);
+    let granted = |attempt: &str| {
+        let asked = ConnectorLaunchRequest::CuaHostGrant { identity: identity(attempt) };
+        let ConnectorLaunchReply::ComputerHost(grant) = launches.answer(&asked, |_| None, |_| {}) else { panic!() };
+        let grant = serde_json::to_value(grant).unwrap();
+        PathBuf::from(grant["unixSockets"][0].as_str().unwrap())
+    };
+    let (first, second) = (granted("1"), granted("2"));
+    assert_eq!(first, second);
+    launches.ended(LaunchHolding::ComputerHost, &identity("1"));
+    assert!(first.exists(), "the other one still calls it");
+    launches.ended(LaunchHolding::ComputerHost, &identity("2"));
+    assert!(!first.exists());
+    let last = granted("3");
+    launches.close();
+    assert!(!last.exists());
 }

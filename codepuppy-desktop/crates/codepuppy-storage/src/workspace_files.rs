@@ -1,6 +1,7 @@
 //! Writes the files the user edits in an open folder: whole, as one step and made durable, with the
 //! permissions the file had. What may be written, and over what, the workspace domain decided before.
 
+use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::Path;
 use std::sync::Arc;
@@ -10,7 +11,7 @@ use codepuppy_contracts::primitives::MutationFailure;
 use codepuppy_contracts::storage::Confidentiality;
 use codepuppy_workspace::{FileFailure, FileReplacePort};
 
-use crate::io::{WriteHardening, classify, write_durable_if};
+use crate::io::{WriteHardening, classify, write_durable_by};
 
 /// Gives the second file the permissions of the first, and refuses when nobody may write that one.
 pub type KeepPermissions = fn(&Path, &Path) -> io::Result<()>;
@@ -47,6 +48,42 @@ impl WriteHardening for InPlaceOf<'_> {
     fn sync_directory(&self, directory: &Path) -> io::Result<()> {
         self.store.hardening.sync_directory(directory)
     }
+
+    fn exchange(&self, one: &Path, other: &Path) -> io::Result<()> {
+        self.store.hardening.exchange(one, other)
+    }
+}
+
+impl WorkspaceFileStore {
+    /// Gives `new` the place of `file`, which is as `expected`. What another program saves while it is compared goes
+    /// back to its place.
+    fn put(&self, new: &Path, file: &Path, expected: Option<&[u8]>) -> Result<(), FileFailure> {
+        let failed = |error: io::Error| FileFailure::from(classify(&error));
+        let now = match fs::read(file) {
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            read => Some(read.map_err(failed)?),
+        };
+        if now.as_deref() != expected {
+            return Err(FileFailure::Changed);
+        }
+        // Unlike a rename, neither of these ends a file nobody has looked at.
+        let placed = if expected.is_some() { self.hardening.exchange(new, file) } else { fs::hard_link(new, file) };
+        match (placed, expected) {
+            (Ok(()), Some(expected)) if !fs::read(new).is_ok_and(|was| was == expected) => {
+                fs::rename(new, file).map_err(failed)?;
+                Err(FileFailure::Changed)
+            }
+            (Ok(()), _) => {
+                fs::remove_file(new).ok();
+                Ok(())
+            }
+            (Err(error), _) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::AlreadyExists) => {
+                Err(FileFailure::Changed)
+            }
+            // Here only a rename does it in one step.
+            (Err(_), _) => fs::rename(new, file).map_err(failed),
+        }
+    }
 }
 
 impl FileReplacePort for WorkspaceFileStore {
@@ -60,14 +97,8 @@ impl FileReplacePort for WorkspaceFileStore {
         let file = Path::new(root.as_str()).join(place);
         // `OwnerOnly` hands the new file over before anything is in it; it then gets what the old one had.
         let permissions = if file.exists() { Confidentiality::OwnerOnly } else { Confidentiality::Ordinary };
-        let as_expected = || {
-            let now = match std::fs::read(&file) {
-                Err(error) if error.kind() == ErrorKind::NotFound => None,
-                read => Some(read.map_err(|error| classify(&error))?),
-            };
-            if now.as_deref() == expected { Ok(()) } else { Err(FileFailure::Changed) }
-        };
-        write_durable_if(&file, bytes, permissions, &InPlaceOf { original: &file, store: self }, as_expected)
+        let put = |new: &Path| self.put(new, &file, expected);
+        write_durable_by(&file, bytes, permissions, &InPlaceOf { original: &file, store: self }, put)
     }
 }
 
@@ -127,5 +158,40 @@ mod tests {
         fs::remove_file(&file).unwrap();
         assert_eq!(store.replace(&folder, "a.txt", Some(b"theirs"), b"two"), changed);
         assert!(!file.exists());
+    }
+
+    /// Another program saves the file at the moment the new one takes its place.
+    struct SavedMeanwhile;
+
+    impl WriteHardening for SavedMeanwhile {
+        fn restrict_to_owner(&self, _path: &Path) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn sync_directory(&self, _directory: &Path) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn exchange(&self, one: &Path, other: &Path) -> io::Result<()> {
+            fs::write(other.with_extension("theirs"), "theirs")?;
+            fs::rename(other.with_extension("theirs"), other)?;
+            let aside = other.with_extension("aside");
+            fs::rename(other, &aside)?;
+            fs::rename(one, other)?;
+            fs::rename(aside, one)
+        }
+    }
+
+    #[test]
+    fn what_is_saved_as_the_new_file_takes_its_place_is_put_back() {
+        let (scratch, _, _) = root("workspace-files-at-once");
+        fs::create_dir_all(&scratch.0).unwrap();
+        let folder = CanonicalDirectory::new(scratch.0.to_str().unwrap()).unwrap();
+        fs::write(scratch.0.join("a.txt"), "one").unwrap();
+        let store = WorkspaceFileStore::new(Arc::new(SavedMeanwhile), |_, _| Ok(()));
+        let changed = Err(MutationFailure::definite(FileFailure::Changed));
+        assert_eq!(store.replace(&folder, "a.txt", Some(b"one"), b"two"), changed);
+        assert_eq!(fs::read_to_string(scratch.0.join("a.txt")).unwrap(), "theirs");
+        assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 1, "nothing is left of what was prepared");
     }
 }

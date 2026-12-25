@@ -31,7 +31,7 @@ import os from "node:os"
 import path from "node:path"
 import type { Plugin } from "@opencode/plugin"
 import { createCatalog } from "./catalog"
-import { attachDirectoryDisplay, attachFailureGrounding, attachUnattendedDenial, attachNetFailure, attachTerminal, displaySnapshot, groundRefusal, refusedWriteNote, refusedWriteTargets, withDisplay, wrapForDisplay } from "./display"
+import { attachDirectoryDisplay, attachFailureGrounding, attachInstallOutcome, attachUnattendedDenial, attachNetFailure, attachTerminal, displaySnapshot, groundRefusal, refusedWriteNote, refusedWriteTargets, shellSucceeded, withDisplay, wrapForDisplay } from "./display"
 import { PACKAGE_INVOCATION_ALLOW, PACKAGE_HOOK_DECISION, packageCallAllows, confirm, decide, effectiveFor, gateWithoutToolCall, holdAsk, holdUnattendedDeny, isInstallAsk, deepFreeze, pin, type GateCall, type GateDecision, type GateDeps } from "./gate"
 import {
   codeModeFacts,
@@ -46,8 +46,8 @@ import {
 import type { PermissionRule } from "./managed"
 import { createToolPolicyStore, defaultPolicyBaseDir, type McpEntry, type ToolPolicySnapshot, type ToolPolicyWriter } from "./resolver"
 import { classifyPermissionRequest, RISK_METADATA_KEY } from "./risk"
-import { approvedInstallCommands, declaredAddonResources, isSoftwareInstall } from "./software-install"
-import { recordInstallApproval } from "./install-approval"
+import { approvedInstallCommands, declaredAddonResources, installsHere, isSoftwareInstall, sameInstall } from "./software-install"
+import { approvedBefore, recordInstallApproval, settleInstall } from "./install-approval"
 import type { PermissionEvaluationSave } from "@opencode/plugin/codepuppy-permission"
 import { readRuntimeSnapshot } from "../../host/shared/extension-runtime-snapshot-read"
 import { declaredAddonCommands } from "../../host/shared/extension-runtime-snapshot"
@@ -539,7 +539,9 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
     await requestPackagePermission(event)
     // #2000 (owner 2026-12-08): in 自动 a software install onto this Mac (software-install.ts) asks on the ordinary card, and a saved
     // 「始终允许」 answers it just below like any other command grant. 全部批准 never asks; 请求审批 already asks; 只读 denies the shell.
-    if (event.action === "shell" && event.effect === "allow" && tier !== UNSANDBOXED_AGENT && isSoftwareInstall(event.resources)) event.effect = "ask"
+    // What asks is the install: the tier allows the other commands of the line by itself, so a saved grant need not name them.
+    const tierAllows = event.action === "shell" && event.effect === "allow"
+    if (tierAllows && tier !== UNSANDBOXED_AGENT && isSoftwareInstall(event.resources)) event.effect = "ask"
     // #2000 U-53 (owner: 「放开，和装软件一样弹卡」): an installed connector's declared add-on install command runs outside the fence
     // (main, package-manager-plan.ts). It asks in every fenced tier on the ordinary card, which shows the command; 「始终允许」 saves
     // that literal command and only that literal command answers it again.
@@ -557,15 +559,21 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
     // the fence still has to grant (`directoryAsked`), and the engine database never holds the grant (I-13).
     if (event.effect === "ask" && directoryAsked !== "ask") {
       const saved = loadCapabilityRules(capabilityRulesFile, policyAccount(), ...capabilityRuleWorkspaces(approvalScope))
+      const covers = (resource: string) => capabilityRulesAllow(saved, event.action, [resource])
+        || (event.action === "shell" && saved.some((rule) => rule.action === event.action && sameInstall(rule.resource, resource)))
+      // A line whose install is only told by its commands together (a download, then its script) asks as a whole.
+      const installs = tierAllows ? event.resources.filter((resource) => installsHere(resource, addons)) : []
+      const asking = installs.length ? installs : event.resources
       const answered = addons.size
-        ? event.resources.every((resource) => addons.has(resource) ? saved.some((rule) => rule.action === event.action && rule.resource === addons.get(resource)) : capabilityRulesAllow(saved, event.action, [resource]))
-        : capabilityRulesAllow(saved, event.action, event.resources)
-      if (answered) event.effect = "allow"
+        ? asking.every((resource) => addons.has(resource) ? saved.some((rule) => rule.action === event.action && rule.resource === addons.get(resource)) : covers(resource))
+        : asking.length ? asking.every(covers) : capabilityRulesAllow(saved, event.action, event.resources)
+      // An install the user allowed in this chat and that failed is tried again without another card.
+      if (answered || (event.action === "shell" && approvedBefore(event.sessionID, asking))) event.effect = "allow"
     }
     // #2000 C1 review: a fenced shell call that is asked about (it runs only once the user approves) or that a saved grant answered
     // carries its global installs and add-on commands to main, which runs only those outside the fence (install-approval.ts).
     if (event.action === "shell" && event.source?.type === "tool" && tier !== UNSANDBOXED_AGENT)
-      recordInstallApproval({ sessionID: event.sessionID, messageID: event.source.messageID, callID: event.source.id }, event.effect === "ask" || event.effect === "allow" ? approvedInstallCommands(event.resources, addons) : [])
+      recordInstallApproval({ sessionID: event.sessionID, messageID: event.source.messageID, callID: event.source.id }, event.effect === "ask" || event.effect === "allow" ? approvedInstallCommands(event.resources, addons) : [], event.resources, event.resources.filter((resource) => installsHere(resource, addons)))
     // The engine puts the asserting code's own metadata object on the request. An assert without one (reading a file outside the
     // workspace) has no object to write into, so its card takes the scope from the session's project instead (`approvalScopeOfProject`).
     if (selected !== undefined)
@@ -741,9 +749,12 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
           }
           if (!networkNotice) attachNetFailure(event as never)
           const facts = await factsFor(event.tool)
+          // A tool of the engine asks by itself. What the user says no to there is their stop, as at an ask of the extension.
+          if (event.status === "error" && facts && facts.identity.source !== "plugin") secrets.engineDecline(event.error.error)
           // Design §4.12: one grounding sentence for a call that did not finish; the masking fallback keeps it (S6).
           const grounding = attachFailureGrounding(event as never, approvedRefusedWrites.delete(toolCallKey(event)), facts)
           const notes = grounding === undefined ? [] : [grounding]
+          if (event.tool === "shell") attachInstallOutcome(event as never, settleInstall({ sessionID: event.sessionID, messageID: event.messageID, callID: event.id }, facts && shellSucceeded(event as never, facts)))
           attachDirectoryDisplay(event as never)
           attachTerminal(event as never, displays.get(event.id))
           if (event.status === "completed" && event.tool === "read" && externalRead.file(event)) event.result = await secrets.read({ call: event, file: externalRead.file(event)!, result: event.result })

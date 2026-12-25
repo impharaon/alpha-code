@@ -9,14 +9,14 @@ use codepuppy_ui::components::{
 };
 use codepuppy_ui::{BrandName, Choice, ChoiceLabel, CodeFace, IconName, Message, Node, Tone, UiIntent, nodes};
 
+use crate::review::rows;
 use crate::{
-    AutoSaveStatus, CLOSE_PREVIEW_COMMAND, COPY_IMAGE_COMMAND, DISCARD_FILE_COMMAND, DRAFT_KEY, DRAFT_OPTION_KEY,
-    DiffLineKind, DiffLineView, DocumentPageView, DraftRow, DraftStep, DraftView, EDIT_FILE_COMMAND, FILE_MENU_KEY,
-    FileEdit, ImageView, IntegrityBadge, MARKDOWN_KEY, OPEN_WITH_COMMAND, OfficeKindView, PICTURE_KEY,
-    PREVIEW_BACK_COMMAND, PREVIEW_FORWARD_COMMAND, PREVIEW_RELOAD_COMMAND, PREVIEW_SURFACE_KEY, PictureView,
-    PreviewBodyView, PreviewFormat, PreviewPaneState, PreviewPaneView, QUICK_LOOK_COMMAND, READ_AS_KEY,
-    REVEAL_FILE_COMMAND, SAVE_COPY_COMMAND, TextLaid, ViewProps, ZOOM_ACTUAL_COMMAND, ZOOM_FIT_COMMAND,
-    ZOOM_IN_COMMAND, ZOOM_OUT_COMMAND, typed_line,
+    AutoSaveStatus, CLOSE_PREVIEW_COMMAND, COPY_IMAGE_COMMAND, DISCARD_FILE_COMMAND, DRAFT_DIFF_KEY, DRAFT_KEY,
+    DRAFT_OPTION_KEY, DocumentPageView, DraftRow, DraftStep, DraftView, EDIT_FILE_COMMAND, FILE_MENU_KEY, FileEdit,
+    ImageView, IntegrityBadge, MARKDOWN_KEY, OPEN_WITH_COMMAND, OfficeKindView, PICTURE_KEY, PREVIEW_BACK_COMMAND,
+    PREVIEW_FORWARD_COMMAND, PREVIEW_RELOAD_COMMAND, PREVIEW_SURFACE_KEY, PictureView, PreviewBodyView, PreviewFormat,
+    PreviewPaneState, PreviewPaneView, QUICK_LOOK_COMMAND, READ_AS_KEY, REVEAL_FILE_COMMAND, SAVE_COPY_COMMAND,
+    TextLaid, ViewProps, ZOOM_ACTUAL_COMMAND, ZOOM_FIT_COMMAND, ZOOM_IN_COMMAND, ZOOM_OUT_COMMAND, typed_line,
 };
 
 /// Its tab: the mark of its kind, its name and the button that closes it.
@@ -198,17 +198,13 @@ fn editor(props: &ViewProps, draft: &DraftView) -> Node {
     if let Some(problem) = &draft.problem {
         children.push(Node::Alert { key: "workspace/draft-problem", message: problem.message.key() });
     }
+    if draft.incomparable {
+        let message = Message::WorkspaceFileIncomparable.key();
+        children.push(Node::Notice { key: "workspace/draft-incomparable", message });
+    }
     if !draft.diff.is_empty() {
-        let line = |line: &DiffLineView| {
-            let mark = match line.kind {
-                DiffLineKind::Context => ' ',
-                DiffLineKind::Added => '+',
-                DiffLineKind::Removed => '-',
-            };
-            format!("{mark}{}", line.text)
-        };
-        let diff: Vec<String> = draft.diff.iter().map(line).collect();
-        children.push(Node::Code { key: "workspace/draft-diff", face: CodeFace::Code, text: diff.join("\n") });
+        let label_message = Message::WorkspaceDiffLabel.key();
+        children.push(Node::Diff { key: DRAFT_DIFF_KEY, label_message, rows: rows(&draft.diff), notes: None });
     }
     let discard = match draft.step() {
         DraftStep::Overwrite => Message::WorkspaceFileTakeDisk,

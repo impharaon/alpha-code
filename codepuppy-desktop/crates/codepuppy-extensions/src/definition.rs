@@ -12,6 +12,7 @@ use codepuppy_contracts::primitives::Sha256Digest;
 use serde_json::Value;
 
 use crate::admission::{self, InstallRefusal, LedgerEntryKind};
+use crate::local_app::NeededApp;
 use crate::package_validator::{ArchiveEntry, ArchiveNode};
 
 /// One component a definition declares.
@@ -84,6 +85,8 @@ pub struct PackageDefinition {
     pub tree: Vec<ArchiveEntry>,
     pub entries: Vec<DefinitionEntry>,
     pub connectors: Vec<ConnectorDefinition>,
+    /// The entries that run in the cloud, whole: what each asks for is the cloud's to read.
+    pub cloud: Vec<Value>,
     /// Whether installing it lets its code run inside the engine (ADR-040#host-code).
     pub host_code: bool,
     texts: PackageTexts,
@@ -133,6 +136,7 @@ impl PackageDefinition {
             tree: admission::archive_tree(array(value, "tree"))?,
             entries,
             connectors: connector_definitions(array(value, "entries"), array(value, "secrets")),
+            cloud: cloud_entries(array(value, "entries")).cloned().collect(),
             host_code: value.pointer("/risk/hostCode").and_then(Value::as_bool).ok_or(unreadable("risk"))?,
             texts,
         })
@@ -175,7 +179,7 @@ pub enum ConnectorEndpoint {
     /// A local process.
     Stdio { command: Vec<Option<String>> },
     /// A local process that works inside an app installed on this computer.
-    LocalApp { bundle_id: String },
+    LocalApp { bundle_id: String, command: Vec<Option<String>> },
     /// One container image, run through the Docker Engine API.
     Container { image: String },
 }
@@ -224,13 +228,11 @@ fn endpoint(entry: &Value) -> ConnectorEndpoint {
     if let Some(image) = entry.pointer("/container/image").and_then(Value::as_str) {
         return ConnectorEndpoint::Container { image: image.to_owned() };
     }
-    let app = ["/appEndpoints/bundleId", "/localApp/bundleId"]
-        .into_iter()
-        .find_map(|pointer| entry.pointer(pointer).and_then(Value::as_str));
-    if let Some(bundle_id) = app {
-        return ConnectorEndpoint::LocalApp { bundle_id: bundle_id.to_owned() };
+    let command = array(entry, "command").iter().map(literal).collect();
+    match NeededApp::of(entry) {
+        Some(app) => ConnectorEndpoint::LocalApp { bundle_id: app.identifier.to_owned(), command },
+        None => ConnectorEndpoint::Stdio { command },
     }
-    ConnectorEndpoint::Stdio { command: array(entry, "command").iter().map(literal).collect() }
 }
 
 fn login(entry: &Value) -> Option<LoginNeed> {
@@ -239,6 +241,11 @@ fn login(entry: &Value) -> Option<LoginNeed> {
         service_id: string(need, "serviceId").unwrap_or_default(),
         server_url: string(need, "serverUrl").unwrap_or_default(),
     })
+}
+
+/// Those of `entries` that run in the cloud.
+pub fn cloud_entries<'a>(entries: impl IntoIterator<Item = &'a Value>) -> impl Iterator<Item = &'a Value> {
+    entries.into_iter().filter(|entry| entry.get("kind").and_then(Value::as_str) == Some("cloud"))
 }
 
 /// The connectors among a definition's (or a runtime snapshot's) `entries`, with the `secrets` of

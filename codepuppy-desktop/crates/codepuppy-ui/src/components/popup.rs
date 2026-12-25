@@ -9,8 +9,8 @@ use super::draw::{Draw, OVERLAYS, popup_surface};
 use super::keys::caps;
 use super::layout::{TextSize, Weight};
 use super::{
-    Button, ChoiceLabel, Fact, FilterChip, Gate, IconButton, Node, NodeKey, OptionalLabel, Part, Pressable, Role,
-    UiIntent, Width,
+    Button, ChoiceLabel, ComposerChip, Fact, FilterChip, Gate, IconButton, Node, NodeKey, OptionalLabel, Part,
+    Pressable, Role, UiIntent, Width,
 };
 use crate::render::width_of;
 
@@ -61,11 +61,28 @@ pub(crate) struct Hung {
     pub at: Option<[f32; 2]>,
     /// Nothing but the popup takes the pointer and the keyboard while it is open: a list, a menu.
     pub is_modal: bool,
+    /// The key of what it stands at, if not the control. It never goes to the other side of that.
+    pub anchor: Option<String>,
 }
 
 impl Hung {
     pub const fn beside(place: Place, gap: f32) -> Hung {
-        Hung { place, gap, at: None, is_modal: true }
+        Hung { place, gap, at: None, is_modal: true, anchor: None }
+    }
+
+    /// A panel or a list over what is keyed `anchor`, or under it. The page goes on around it.
+    pub fn over(anchor: String, place: Place) -> Hung {
+        Hung { is_modal: false, anchor: Some(anchor), ..Hung::beside(place, 6.0) }
+    }
+
+    /// `surface`, the popup of the control `key`, at its place in the window.
+    pub fn placed(&self, surface: El, key: &str) -> El {
+        let placement = FloatingPlacement::new(self.place.placement()).gap(self.gap);
+        match (&self.anchor, self.at) {
+            (Some(anchor), _) => placement.flip(false).apply(surface, anchor),
+            (None, Some([x, y])) => placement.scope(key).apply_rect(surface, [x, y, 0.0, 0.0]),
+            (None, None) => placement.apply(surface, key),
+        }
     }
 
     /// `control`, keyed `key`, with the popup `surface` beside it. A press outside, the wheel outside and
@@ -77,11 +94,7 @@ impl Hung {
         let mut layer = Vec::new();
         let surface = surface.key(popup_key(key)).focus_return(key);
         let surface = dismiss.modal_wheel_outside(true).mount_anchored(surface, key, &mut layer);
-        let placement = FloatingPlacement::new(self.place.placement()).gap(self.gap);
-        layer.push(match self.at {
-            Some([x, y]) => placement.scope(key).apply_rect(surface, [x, y, 0.0, 0.0]),
-            None => placement.apply(surface, key),
-        });
+        layer.push(self.placed(surface, key));
         layer.into_iter().fold(control, |control, el| control.portal(OVERLAYS, el))
     }
 }
@@ -119,8 +132,8 @@ impl Draw<'_> {
 
 macro_rules! triggers {
     ($($name:ident),+) => {
-        /// The control that opens a menu or a popover: a [`Button`], an [`IconButton`], a [`Pressable`] or a
-        /// [`FilterChip`], made like any other but without a press.
+        /// The control that opens a menu or a popover: a [`Button`], an [`IconButton`], a [`Pressable`], a
+        /// [`FilterChip`] or a [`ComposerChip`], made like any other but without a press.
         #[derive(Clone, Debug, PartialEq, Eq)]
         pub enum Trigger {
             $($name($name)),+
@@ -161,7 +174,7 @@ macro_rules! triggers {
         }
     };
 }
-triggers!(Button, IconButton, Pressable, FilterChip);
+triggers!(Button, IconButton, Pressable, FilterChip, ComposerChip);
 
 impl Trigger {
     pub fn key(&self) -> &str {
@@ -279,7 +292,7 @@ impl Part for Popover {
         };
         let control = self.trigger.drawn(draw, HasPopup::Dialog, is_open, open);
         if !is_open {
-            return draw.gated(gate, control);
+            return draw.gated(key, gate, control);
         }
         let palette = draw.palette();
         let name = draw.say(self.title.as_ref().unwrap_or(self.trigger.label()));

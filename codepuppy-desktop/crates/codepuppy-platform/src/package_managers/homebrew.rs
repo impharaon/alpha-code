@@ -61,6 +61,11 @@ impl HomebrewInstallation {
         read().ok().flatten()
     }
 
+    /// The folder everything it installs is in.
+    pub(super) fn prefix(&self) -> &Path {
+        &self.prefix.path
+    }
+
     /// Where the programs it installed are found, brew among them.
     pub(super) fn programs(&self) -> PathBuf {
         self.prefix.path.join("bin")
@@ -109,15 +114,25 @@ fn is_executable(_file: &Metadata) -> bool {
     false
 }
 
-/// The brew that `program` names, when it is one of `installations`.
+/// The one of `installations` whose brew `program` names, as it is now.
+pub(super) fn installation_of(
+    program: &str,
+    cwd: &Path,
+    variables: &Variables,
+    installations: &[HomebrewInstallation],
+) -> Option<HomebrewInstallation> {
+    // `PATH` picks the first program, also when that is a shadow of the one that counts.
+    let found = Anchor::read(first_executable(program, cwd, variables)?).ok()?;
+    let of = |installation: &HomebrewInstallation| installation.unchanged().filter(|now| now.launcher.is(&found));
+    installations.iter().find_map(of)
+}
+
+/// The brew that `program` names, when it is that of one of `installations`.
 pub(super) fn brew(
     program: &str,
     cwd: &Path,
     variables: &Variables,
     installations: &[HomebrewInstallation],
 ) -> Option<PathBuf> {
-    // `PATH` picks the first program, also when that is a shadow of the one that counts.
-    let found = Anchor::read(first_executable(program, cwd, variables)?).ok()?;
-    let of = |installation: &HomebrewInstallation| installation.unchanged().filter(|now| now.launcher.is(&found));
-    installations.iter().find_map(of).map(|now| now.launcher.real)
+    installation_of(program, cwd, variables, installations).map(|now| now.launcher.real)
 }

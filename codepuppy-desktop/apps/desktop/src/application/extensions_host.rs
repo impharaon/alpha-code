@@ -81,7 +81,8 @@ use codepuppy_extensions::connector_verdict::{Verdict, health_of_package};
 use codepuppy_extensions::conversion::local::LocalFileRefusal;
 use codepuppy_extensions::conversion::{ConversionNotice, ConversionRefusal, ConvertedPlugin, verify_files};
 use codepuppy_extensions::definition::{
-    ConnectorDefinition, ConnectorEndpoint, ConnectorNeeds, LoginNeed, PackageDefinition, connector_definitions,
+    ConnectorDefinition, ConnectorEndpoint, ConnectorNeeds, LoginNeed, PackageDefinition, cloud_entries,
+    connector_definitions,
 };
 use codepuppy_extensions::governance::{
     ConnectorHealth, ExtensionRuntimeProjection, HeldPackage, InstallConsent, InstallDecision, InstallInputs,
@@ -272,6 +273,8 @@ pub struct PackageView {
     pub connector: Option<ConnectorHealth>,
     /// Its connectors, those that are switched off among them.
     pub connectors: Vec<HeldConnector>,
+    /// Its entries that run in the cloud, as its definition has them.
+    pub cloud: Vec<Value>,
     /// The engine that runs could not load it as it is now.
     pub failed_to_load: bool,
     /// Whether the supervisor holds the package's host code in quarantine.
@@ -1304,6 +1307,10 @@ fn connectors_of(package: &RuntimePackage) -> Vec<ConnectorDefinition> {
     connector_definitions(&entries, &package.secrets)
 }
 
+fn cloud_of(package: &RuntimePackage) -> Vec<Value> {
+    cloud_entries(package.entries.iter().map(|entry| &entry.entry)).cloned().collect()
+}
+
 /// The connector of `package` as whoever runs it is told of a change.
 fn turned_on(package: &RuntimePackage, connector: &ConnectorDefinition) -> Option<ConnectorTurn> {
     let entry = entry_of(package, connector)?;
@@ -1727,6 +1734,13 @@ impl ExtensionsHost {
         self.connectors_on().map(|(package, connector)| self.launch_of(package, connector, None)).collect()
     }
 
+    /// Whether a connector of an installed package runs in a container, whether that package is on or not.
+    pub fn has_a_contained_connector(&self) -> bool {
+        let packages = self.committed.snapshot.iter().flat_map(|snapshot| &snapshot.packages);
+        let mut connectors = packages.flat_map(connectors_of);
+        connectors.any(|connector| matches!(connector.endpoint, ConnectorEndpoint::Container { .. }))
+    }
+
     /// The programs of the user the installed `package` says it needs.
     pub fn programs_needed_by(&self, package: &RuntimePackage) -> Vec<String> {
         let read = |key| self.existing().ok()??.programs_needed_by(&key).ok();
@@ -1981,6 +1995,7 @@ impl ExtensionsHost {
                 trouble: self.trouble(&package.key, state, connector),
                 connector,
                 connectors: self.held_connectors(&package.key),
+                cloud: self.runtime_package(&package.key).map(cloud_of).unwrap_or_default(),
                 failed_to_load: self.failed_to_load(&package.key),
                 quarantined: matches!(quarantine, QuarantineState::Tripped { .. }),
                 awaits_project_trust: self.trust_of(package) == ProjectTrustState::Undecided,
@@ -2244,10 +2259,14 @@ impl ExtensionsHost {
         self.supervisor.notify_system_wake(clock);
     }
 
-    /// What the supervisor makes of the attempts now.
-    #[cfg(test)]
-    pub(super) fn judge_attempts(&mut self, clock: &dyn ClockPort) -> Vec<SupervisorEvent> {
-        self.supervisor.tick(clock)
+    /// What the supervisor makes of the code of the packages in `engines`, those that run, each with how often it
+    /// gave a sign of life so far. It is for [`Self::record`] to keep, which needs the disk.
+    pub(super) fn look_at_code(
+        &mut self,
+        engines: &BTreeMap<EngineGeneration, u64>,
+        clock: &dyn ClockPort,
+    ) -> Vec<SupervisorEvent> {
+        self.supervisor.look(engines, clock)
     }
 
     /// [`Self::host_code_crashed`], recorded as `reason` when the engine named it itself.
@@ -2257,15 +2276,31 @@ impl ExtensionsHost {
         clock: &dyn ClockPort,
         reason_given: Option<HostCodeTripReason>,
     ) -> Vec<SupervisorEvent> {
-        let at = clock.now_utc();
-        self.observe(at);
         let events = self.supervisor.report_crash(report, clock);
-        for event in &events {
-            if let SupervisorEvent::AttemptFailed { attempt, .. } = event {
-                self.record_phase(attempt, HostCodePhase::Failed).ok();
+        self.record(&events, clock.now_utc(), reason_given);
+        events
+    }
+
+    /// Records what the supervisor found `at` that time.
+    pub(super) fn record(
+        &mut self,
+        events: &[SupervisorEvent],
+        at: UtcTimestamp,
+        reason_given: Option<HostCodeTripReason>,
+    ) {
+        self.observe(at);
+        for event in events {
+            match event {
+                SupervisorEvent::AttemptFailed { attempt, .. } => {
+                    self.record_phase(attempt, HostCodePhase::Failed).ok();
+                }
+                SupervisorEvent::AttemptHealthy { attempt } => {
+                    self.record_phase(attempt, HostCodePhase::Healthy).ok();
+                }
+                _ => {}
             }
         }
-        for event in &events {
+        for event in events {
             let SupervisorEvent::PackageQuarantined {
                 package,
                 state: QuarantineState::Tripped { reason, tripped_at, .. },
@@ -2296,7 +2331,6 @@ impl ExtensionsHost {
         // all the same.
         self.save_quarantines(at).ok();
         self.note_turned();
-        events
     }
 
     /// Lets a quarantined package load again: the ledger clears the trip and the engine reads the

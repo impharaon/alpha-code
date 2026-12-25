@@ -42,9 +42,11 @@ use codepuppy_engine::{
     EngineApproval, EngineConnectionHandle, EngineElicitation, EngineLiveNotification, EngineReadError,
     LiveModelsFileAdapter, RegistersFor, UnattendedDelivery,
 };
+use codepuppy_extensions::local_app::{AppState, NeededApp};
 use codepuppy_extensions::process::AppPlaces;
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegisteredFor, RegistrationSource, StoredModels};
 use codepuppy_permissions::ApprovalReplyPort;
+use codepuppy_platform::package_managers::Destination;
 use codepuppy_platform::{ProcessSpec, ProcessSupervisor, ReleaseOutcome, StopOutcome, SupervisedId};
 use codepuppy_session::timeline::HistorySnapshot;
 use codepuppy_session::{
@@ -71,6 +73,8 @@ use crate::runtime::{
 pub const ENGINE_START_WAIT_MS: u32 = 60_000;
 /// What an automation run asks for the engine as.
 const AUTOMATION_RUN: &str = "automation.run";
+/// A message of the user needs the engine.
+pub const CONVERSATION_SEND: &str = "conversation.send";
 /// How long a thread that waits for the work of an engine sleeps between two looks at it.
 const WORK_POLL: Duration = Duration::from_millis(10);
 
@@ -182,6 +186,11 @@ pub trait EngineLivePort: Send + Sync {
     fn open_project(&self, project: &CanonicalDirectory, limit: Duration) {
         self.open_directory(project, limit);
     }
+    /// Where what `asked` installs from the project `_cwd` goes, as the package manager says it, for the card that asks
+    /// the user. The approval opens that folder for this one command. Never on the UI thread.
+    fn destinations(&self, _asked: &EngineApproval, _cwd: &CanonicalDirectory) -> Vec<Destination> {
+        Vec::new()
+    }
     /// Gives the engine the credentials that count now and waits up to `limit` until its extension works
     /// by them, which whoever saved one of them may need to know. Never on the UI thread.
     fn push_credentials(&self, _limit: Duration) -> RevisionDelivery {
@@ -256,6 +265,14 @@ pub trait EngineActivatorPort: Send + Sync {
     fn deactivate_engine(&self, instance: EngineInstanceId, within_ms: u32) -> StopReport;
     /// Closes the connection to an engine someone else runs. It must not stop it.
     fn disconnect_engine(&self, instance: EngineInstanceId);
+    /// How often an engine that runs gave a sign of life so far, which it does every few seconds while it can.
+    /// `None` for one that gives none, whose silence means nothing.
+    fn signs_of_life(&self, _instance: EngineInstanceId) -> Option<u64> {
+        None
+    }
+    /// Ends an engine that gives no sign of life any more. Nobody asked it to end, and whoever
+    /// [watches](Self::watch_losses) hears of it as of any other that ends by itself.
+    fn end_hung(&self, _instance: EngineInstanceId) {}
     /// Tells `watcher` from now on about every engine that ends without being asked to. An
     /// activator that cannot notice one has nothing to tell.
     fn watch_losses(&self, _watcher: Arc<dyn EngineLossWatcher>) {}
@@ -278,6 +295,11 @@ pub trait EngineActivatorPort: Send + Sync {
     /// work by it once they loaded it, which [`Self::load_packages`] asks them to.
     fn hand_over_configuration(&self, _builtin: serde_json::Map<String, serde_json::Value>) -> HandOver {
         HandOver::NoneRuns
+    }
+    /// Whether the user's own configuration was written since it was handed over last, so that the engine works by
+    /// an earlier one. Asked before a turn begins, on whichever thread that is: it waits for nothing.
+    fn has_earlier_configuration(&self, _instance: EngineInstanceId) -> bool {
+        false
     }
     /// Brings a running engine up to date with what its account calls models with now, as far as it
     /// takes that while it runs, and without waiting for it. `false` when only an engine started anew
@@ -330,6 +352,15 @@ pub trait EngineActivatorPort: Send + Sync {
     /// own has nothing.
     fn app_places(&self, _instance: EngineInstanceId, _connector: &str) -> AppPlaces {
         AppPlaces::default()
+    }
+    /// How it is with the application on this computer a connector of the engine works in. `None` when nobody
+    /// can tell.
+    fn app_state(&self, _instance: EngineInstanceId, _app: &NeededApp<'_>) -> Option<AppState> {
+        None
+    }
+    /// Whether a container is made or runs for `connector` in `folder`.
+    fn contains(&self, _instance: EngineInstanceId, _folder: &str, _connector: &str) -> bool {
+        false
     }
 }
 
@@ -814,6 +845,11 @@ impl EngineDemand {
     fn waits_for_earlier_work(&self) -> bool {
         self.subject != AUTOMATION_RUN
     }
+
+    /// Whether a turn begins with it, of the user or of an automation.
+    fn begins_a_turn(&self) -> bool {
+        [CONVERSATION_SEND, AUTOMATION_RUN].contains(&self.subject)
+    }
 }
 
 /// Where the engine runs and for whom, before its first start.
@@ -1039,6 +1075,25 @@ impl LazyEngine {
         }
     }
 
+    /// How often each engine that runs gave a sign of life so far, of those that give any.
+    pub(crate) fn signs_of_life(&self) -> BTreeMap<EngineGeneration, u64> {
+        let running: Vec<_> = {
+            let instances = self.generations.instances();
+            let running = instances.iter().filter(|(_, instance)| !instance.lost);
+            running.filter_map(|(generation, instance)| Some((*generation, instance.engine?))).collect()
+        };
+        let given = |(generation, engine)| Some((generation, self.activator.signs_of_life(engine)?));
+        running.into_iter().filter_map(given).collect()
+    }
+
+    /// Ends the engine of `generation`, which gives no sign of life any more. Never on the UI thread.
+    pub(crate) fn end_hung(&self, generation: EngineGeneration) {
+        let engine = self.generations.instances().get(&generation).and_then(|instance| instance.engine);
+        if let Some(engine) = engine {
+            self.activator.end_hung(engine);
+        }
+    }
+
     /// Has every engine that runs take up what changed about the packages
     /// ([`EngineActivatorPort::load_packages`]).
     pub fn load_packages(&self, builtin: serde_json::Map<String, serde_json::Value>, is_new: bool) -> Option<u64> {
@@ -1083,9 +1138,15 @@ impl LazyEngine {
         }
     }
 
-    /// Whether the engine that runs for `purpose` still has a folder open the user took back. Work nobody
-    /// attends does not begin on it.
-    pub(crate) fn has_a_folder_taken_back(&self, purpose: EnginePurpose) -> bool {
+    /// Whether the engine that runs for `demand` is still at work without what the user changed since: it calls
+    /// models with a key or at an address they replaced or removed, or has a folder open they took back. Work
+    /// nobody attends does not begin on it. One without work is stopped here.
+    pub(crate) fn is_outdated_at_work(&self, demand: EngineDemand) -> bool {
+        self.key(demand.purpose).is_ok_and(|key| self.outdated_at_work(&key, demand))
+    }
+
+    /// Whether the engine that runs for `purpose` still has a folder open the user took back.
+    fn has_a_folder_taken_back(&self, purpose: EnginePurpose) -> bool {
         let running = self.key(purpose).ok().and_then(|key| self.generations.of_key(&key));
         running.is_some_and(|(.., instance)| self.activator.has_a_folder_taken_back(instance))
     }
@@ -1118,14 +1179,31 @@ impl LazyEngine {
         engine.map(|engine| self.activator.app_places(engine, connector)).unwrap_or_default()
     }
 
+    /// How it is with the application a connector of the engine of `generation` works in.
+    pub(crate) fn app_state_in(&self, generation: EngineGeneration, app: &NeededApp<'_>) -> Option<AppState> {
+        let engine = self.generations.instances().get(&generation).and_then(|instance| instance.engine)?;
+        self.activator.app_state(engine, app)
+    }
+
+    /// Whether a container is made or runs for `connector` of the engine of `generation` in `folder`.
+    pub(crate) fn contains_in(&self, generation: EngineGeneration, folder: &str, connector: &str) -> bool {
+        let engine = self.generations.instances().get(&generation).and_then(|instance| instance.engine);
+        engine.is_some_and(|engine| self.activator.contains(engine, folder, connector))
+    }
+
     /// Stops the engine of `key` if it would call models the way the account did before, write where the user no
-    /// longer lets it or run earlier code of a package, so that the request at hand gets one that does not. An
-    /// engine that still has work keeps running, whoever asks: `true` then. For its code alone it takes the request
-    /// all the same, as the released client has it.
-    fn outdated_at_work(&self, key: &ResourceKey) -> bool {
+    /// longer lets it or run earlier code of a package, so that the request at hand gets one that does not, and
+    /// before a turn begins also if it works by an earlier configuration of the user. An engine that still has work
+    /// keeps running, whoever asks: `true` then. For its code or its configuration alone it takes the request all
+    /// the same, as the released client has it.
+    fn outdated_at_work(&self, key: &ResourceKey, demand: EngineDemand) -> bool {
         let Some((_, generation, instance)) = self.generations.of_key(key) else { return false };
         let is_up_to_date = self.activator.refresh_models(instance);
-        if is_up_to_date && !self.activator.has_earlier_code(instance) {
+        let has_earlier_files = || {
+            self.activator.has_earlier_code(instance)
+                || demand.begins_a_turn() && self.activator.has_earlier_configuration(instance)
+        };
+        if is_up_to_date && !has_earlier_files() {
             return false;
         }
         // Whether anything holds it is decided as it is stopped, so no work gets in between.
@@ -1154,7 +1232,7 @@ impl LazyEngine {
         demand: EngineDemand,
     ) -> Result<Option<Acquisition<EngineRuntimePorts>>, AcquireError> {
         self.settle_losses();
-        if self.outdated_at_work(key) && demand.waits_for_earlier_work() {
+        if self.outdated_at_work(key, demand) && demand.waits_for_earlier_work() {
             return Ok(None);
         }
         self.acquire(key, owner, demand).map(Some)
@@ -1264,7 +1342,7 @@ impl LazyEngine {
         self.enter_on_demand();
         self.settle_losses();
         let key = Arc::new(self.key(demand.purpose)?);
-        self.outdated_at_work(&key);
+        self.outdated_at_work(&key, demand);
         let leased = match self.acquire(&key, owner, demand)? {
             Acquisition::Ready(leased) => leased,
             Acquisition::Waiting(waiter) => self.registry.wait(waiter)?,
@@ -1685,6 +1763,12 @@ impl LazyEngine {
         self.open_directories(generation, std::slice::from_ref(directory), limit)
     }
 
+    /// Where what `asked` installs goes. See [`EngineLivePort::destinations`].
+    pub fn destinations(&self, asked: &EngineApproval, cwd: &CanonicalDirectory) -> Vec<Destination> {
+        self.on_live_of(asked.fence.engine_generation, "permissions.install", |live| live.destinations(asked, cwd))
+            .unwrap_or_default()
+    }
+
     /// Gives the running engine of `purpose` the credentials that count now. See
     /// [`EngineLivePort::push_credentials`]. One started later gets them as it starts.
     pub fn push_credentials(&self, purpose: EnginePurpose, limit: Duration) -> RevisionDelivery {
@@ -1853,9 +1937,14 @@ impl PromptTransportPort for LazyEngine {
         self.with_engine(demand, submit).unwrap_or_else(|_| PromptAdmission::Rejected { failure: unanswered() })
     }
 
-    fn called(&self, directory: &CanonicalDirectory, name: &str) -> Result<Option<CallKind>, CallsUnread> {
+    fn called(
+        &self,
+        directory: &CanonicalDirectory,
+        name: &str,
+        picked: Option<CallKind>,
+    ) -> Result<Option<CallKind>, CallsUnread> {
         let demand = EngineDemand::user("conversation.send");
-        self.with_engine(demand, |engine| engine.prompts.called(directory, name)).unwrap_or(Err(CallsUnread))
+        self.with_engine(demand, |engine| engine.prompts.called(directory, name, picked)).unwrap_or(Err(CallsUnread))
     }
 
     fn call(&self, submission: &PromptSubmissionSnapshot, call: &SlashCall<'_>) -> PromptAdmission {
@@ -1917,7 +2006,7 @@ impl EngineControlPort for LazyEngine {
             EngineControl::Compact { .. } => self.with_engine(EngineDemand::user("conversation.compact"), ask).ok(),
             EngineControl::Interrupt { .. }
             | EngineControl::StopCommand { .. }
-            | EngineControl::SetDelivery { .. }
+            | EngineControl::SendNow(_)
             | EngineControl::CancelQueued { .. }
             | EngineControl::CancelTranscript { .. } => {
                 let demand = EngineDemand::user("conversation.control");

@@ -27,6 +27,16 @@ pub enum ConnectorFailure {
     FolderMissing,
     FolderNoRepository,
     ProgramMissing,
+    DockerMissing,
+    DockerStopped,
+    /// What it is started from did not come.
+    NotDownloaded,
+    /// The application of this computer it works in is not there, or not open, or lets nobody in.
+    AppMissing,
+    AppClosed,
+    AppSilent,
+    /// Another program listens where the application does.
+    AppDisplaced,
     NotStarted,
     StartTimeout,
     /// The service wants somebody to sign in again.
@@ -42,8 +52,9 @@ pub enum ConnectorFailure {
     Cancelled,
 }
 
-/// Each with the code of the engine; the first is a case of its `tcp` that only its words tell.
-const CODES: [(&str, ConnectorFailure); 23] = [
+/// Each with the code of the engine; the first is a case of its `tcp` that only its words tell, and those of an
+/// application only the host finds out (`local_app.rs`).
+const CODES: [(&str, ConnectorFailure); 30] = [
     ("service-unavailable", ConnectorFailure::NothingServes),
     ("policy", ConnectorFailure::Net(NetLayer::Policy)),
     ("dns", ConnectorFailure::Net(NetLayer::Dns)),
@@ -57,6 +68,13 @@ const CODES: [(&str, ConnectorFailure); 23] = [
     ("workspace_missing", ConnectorFailure::FolderMissing),
     ("workspace_not_git", ConnectorFailure::FolderNoRepository),
     ("dependency_missing", ConnectorFailure::ProgramMissing),
+    ("docker_missing", ConnectorFailure::DockerMissing),
+    ("docker_stopped", ConnectorFailure::DockerStopped),
+    ("download_failed", ConnectorFailure::NotDownloaded),
+    ("app_missing", ConnectorFailure::AppMissing),
+    ("app_closed", ConnectorFailure::AppClosed),
+    ("app_silent", ConnectorFailure::AppSilent),
+    ("app_displaced", ConnectorFailure::AppDisplaced),
     ("spawn_failed", ConnectorFailure::NotStarted),
     ("handshake_timeout", ConnectorFailure::StartTimeout),
     ("auth", ConnectorFailure::SignIn),
@@ -122,7 +140,7 @@ mod tests {
         let schema = include_str!("../../../../packages/schema/src/codepuppy-net-failure.ts");
         let codes = schema.lines().filter_map(|line| line.trim().strip_suffix(": true,"));
         let codes: Vec<_> = codes.map(|code| code.trim_matches('"')).collect();
-        assert_eq!(codes.len(), 22, "{codes:?}");
+        assert_eq!(codes.len(), 25, "{codes:?}");
         for code in codes {
             assert!(ConnectorFailure::of_code(code).is_some_and(|failure| failure.code() == code), "{code}");
         }

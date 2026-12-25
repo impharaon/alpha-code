@@ -9,6 +9,14 @@ pub enum CsvField {
     Number(String),
 }
 
+impl From<f64> for CsvField {
+    /// The fewest digits that say it. What is no number is left out.
+    fn from(number: f64) -> CsvField {
+        // There is one zero.
+        CsvField::Number(if number.is_finite() { (number + 0.0).to_string() } else { String::new() })
+    }
+}
+
 impl CsvField {
     fn written(&self) -> String {
         let words = match self {
@@ -45,5 +53,24 @@ mod tests {
         ];
         let file = csv_file(["名字", "数"].map(str::to_owned), rows);
         assert_eq!(file, "\u{feff}名字,数\r\n\"a,b\",-1.5\r\n\"说\"\"好\"\"\",'=1+1\r\n\"第一行\n第二行\",'-3");
+        for (written, field) in [
+            ("够用", "够用"),
+            ("\"含逗号, 和 \"\"引号\"\"\"", "含逗号, 和 \"引号\""),
+            ("'@某人", "@某人"),
+            ("\"'+86, 400\"", "+86, 400"),
+            ("'\t=1", "\t=1"),
+            ("5-3", "5-3"),
+            ("", ""),
+        ] {
+            assert_eq!(words(field).written(), written);
+        }
+    }
+
+    /// A number stays one, also below zero.
+    #[test]
+    fn a_number_is_written_with_the_digits_that_say_it() {
+        let numbers = [-3.0, 12500.5678, 1000.0, -0.0, 0.1 + 0.2, f64::INFINITY];
+        let written = ["-3", "12500.5678", "1000", "0", "0.30000000000000004", ""];
+        assert_eq!(numbers.map(|number| CsvField::from(number).written()), written);
     }
 }

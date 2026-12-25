@@ -199,7 +199,7 @@ impl Part for CodeView {
         let key = &*self.key;
         let document = draw.memory.document(key, &self.code, self.language.as_deref());
         let label = draw.say(&self.label);
-        let version = (document.digest, self.language.as_deref(), &label, look(draw), draw.memory.copied_in(key));
+        let version = (document.digest, self.language.as_deref(), &label, look(draw), draw.memory.digest_in(key));
         memo(key.to_owned(), version, || drawn(draw, key, &label, &document, &self.code))
     }
 }

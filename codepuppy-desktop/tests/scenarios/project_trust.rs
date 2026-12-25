@@ -27,12 +27,12 @@ use std::path::{Path, PathBuf};
 use codepuppy_contracts::entities::SessionId;
 use codepuppy_desktop::application::extensions_host::CustomizationError;
 use codepuppy_desktop::bindings::project_trust::{PROJECT_PLUGINS, PROJECT_TRUST};
+use codepuppy_desktop::bindings::sidebar::NEW_CHAT_KEY;
 use codepuppy_desktop::{DesktopHost, HostError, Place, Surface, WindowShell};
 use codepuppy_ui::Message;
 use codepuppy_ui::components::{ConsentDialog, Toasts};
 use codepuppy_ui::host::{Env, Runtime};
 use entrypoints::*;
-use feature_conversation::NEW_CHAT;
 use feature_workspace::FeatureAction as WorkspaceAction;
 use serde_json::Value;
 use support::*;
@@ -190,7 +190,7 @@ fn a_project_with_programs_of_its_own_is_asked_about_once_and_works_after_yes() 
     // unless it is another plugin.
     write(&project.join(".codepuppy/plugins/later.js"), b"export default {}\n");
     write(&project.join(".codepuppy/plugins/sync.js"), b"export default { id: \"sync\", setup: async () => 1 }\n");
-    press(&mut rt, NEW_CHAT);
+    press(&mut rt, NEW_CHAT_KEY);
     sent(&world, &mut rt, "and another thing");
     looks(&mut rt);
     assert_eq!(asked(&rt), None);
@@ -274,7 +274,7 @@ fn no_is_kept_and_each_project_has_its_own_answer() {
     press(&mut rt, TEXT_ONLY);
     until(&mut rt, "the answer", |rt| asked(rt).is_none());
     assert_eq!((decisions(&world), toast(&rt)), (decided(&world.folder.path, "denied"), None));
-    press(&mut rt, NEW_CHAT);
+    press(&mut rt, NEW_CHAT_KEY);
     sent(&world, &mut rt, "and another thing");
     looks(&mut rt);
     assert_eq!(asked(&rt), None);

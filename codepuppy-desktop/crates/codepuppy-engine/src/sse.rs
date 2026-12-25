@@ -22,6 +22,7 @@ use crate::client::wire::lock;
 use crate::client::{EngineHttpClient, EventCursor, Exchanges, StreamRefusal};
 use crate::connection::DirectoryRefusal;
 
+mod phase;
 pub(crate) mod projector;
 
 use self::projector::EventProjector;
@@ -157,6 +158,13 @@ impl EngineApproval {
             Some("install") => AskedBy::Install,
             _ => AskedBy::Unknown,
         })
+    }
+
+    /// Whether a shell is to run what this names: the engine asks for its own action, the gate of the extension
+    /// by the name of the tool.
+    pub fn is_of_a_shell(&self) -> bool {
+        self.action == "shell"
+            || matches!(self.tool(), Some((ToolOrigin::Builtin, tool)) if tool.as_str().ends_with(":shell"))
     }
 
     fn gate(&self, field: &str) -> Option<&str> {

@@ -492,6 +492,64 @@ fn what_was_saved_since_a_change_was_listed_is_neither_put_back_nor_staged() {
     assert_eq!(read("large.bin"), "large\n");
 }
 
+/// Git may be at work on a file for long, as the filters of a repository do what they like. Here they have another
+/// program save it at that moment: that text is still there, and nothing says it was put back or staged.
+#[test]
+fn what_is_saved_while_git_works_on_a_file_stays() {
+    let files = [("a.txt", "a\n"), ("gone.txt", "gone\n"), (".gitattributes", "*.txt filter=slow\n")];
+    let (scratch, git) = repository("meanwhile", &files);
+    let place = |path: &str| scratch.path().join(path);
+    let read = |path: &str| std::fs::read_to_string(place(path)).unwrap();
+    let seen = |path: &str| git.changes().unwrap().into_iter().find(|change| change.path == path).unwrap().seen;
+    let saves = |kind: &str, path: &str| {
+        let filter = format!("cat; echo theirs > {path}.new; mv {path}.new {path}");
+        assert!(git.run(&["config", &format!("filter.slow.{kind}"), &filter], GIT_READ_TIMEOUT).unwrap().0.success());
+    };
+    put(&scratch, "a.txt", "mine\n");
+    let drawn = seen("a.txt");
+    saves("smudge", "a.txt");
+    assert_eq!(git.revert("a.txt", drawn.as_ref()), Err(GitError::Changed));
+    assert_eq!(read("a.txt"), "theirs\n");
+    std::fs::remove_file(place("gone.txt")).unwrap();
+    saves("smudge", "gone.txt");
+    assert_eq!(git.revert("gone.txt", None), Err(GitError::Changed));
+    assert_eq!(read("gone.txt"), "theirs\n");
+    put(&scratch, "a.txt", "mine\n");
+    saves("clean", "a.txt");
+    assert_eq!(git.stage("a.txt", drawn.as_ref()), Err(GitError::Changed));
+    assert_eq!(read("a.txt"), "theirs\n");
+    let left: Vec<_> = std::fs::read_dir(scratch.path()).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+    assert!(!left.iter().any(|name| name.to_string_lossy().starts_with(".codepuppy")), "{left:?}");
+}
+
+/// What is put back is the file as git has it, and not only its text.
+#[cfg(unix)]
+#[test]
+fn a_file_that_is_put_back_is_as_git_has_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let files =
+        [("run.sh", "one\n"), ("deep/er/gone.txt", "gone\n"), ("a.txt", "a\n"), (".gitattributes", "a.txt eol=crlf\n")];
+    let (scratch, git) = repository("as-git-has-it", &files);
+    let place = |path: &str| scratch.path().join(path);
+    let runs = |path: &str, may: bool| {
+        std::fs::set_permissions(place(path), PermissionsExt::from_mode(if may { 0o755 } else { 0o644 })).unwrap();
+    };
+    let is_run = |path: &str| std::fs::metadata(place(path)).unwrap().permissions().mode() & 0o111 != 0;
+    runs("run.sh", true);
+    act(&git, WorkspaceGit::stage, "run.sh").unwrap();
+    runs("run.sh", false);
+    runs("a.txt", true);
+    put(&scratch, "a.txt", "mine\n");
+    std::fs::remove_dir_all(place("deep")).unwrap();
+    for path in ["run.sh", "a.txt", "deep/er/gone.txt"] {
+        act(&git, WorkspaceGit::revert, path).unwrap();
+    }
+    assert_eq!((is_run("run.sh"), is_run("a.txt")), (true, false));
+    assert_eq!(std::fs::read(place("a.txt")).unwrap(), b"a\r\n");
+    assert_eq!(std::fs::read(place("deep/er/gone.txt")).unwrap(), b"gone\n");
+    assert_eq!(listed(&git), []);
+}
+
 #[test]
 fn git_never_reaches_outside_the_workspace_or_into_its_own_storage() {
     let (scratch, git) = repository("contained", &[("inner/a.txt", "a\n"), ("b.txt", "b\n")]);

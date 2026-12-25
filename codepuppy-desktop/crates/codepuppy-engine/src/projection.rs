@@ -9,7 +9,8 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, TryLockError};
+use std::time::SystemTime;
 
 use codepuppy_contracts::layout::{LayoutError, LayoutKey, ResolvedDataLayout};
 use codepuppy_contracts::primitives::MutationFailure;
@@ -377,9 +378,13 @@ pub struct EngineConfigFiles {
     user_config: PathBuf,
     last_good: PathBuf,
     hardening: Arc<dyn WriteHardening>,
-    /// Shared by every clone.
-    projecting: Arc<Mutex<()>>,
+    /// How the user config was marked as it was projected last, whatever came of that. Shared by every clone, and
+    /// held through one projection.
+    projected: Arc<Mutex<Option<FileMark>>>,
 }
+
+/// What changes about a file whenever it is written: when that was and how long it is, or that it is not there.
+type FileMark = Option<(SystemTime, u64)>;
 
 /// Why the engine config files could not be located.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -397,13 +402,28 @@ impl EngineConfigFiles {
             user_config,
             last_good: layout.path(LayoutKey::EngineConfig).to_path_buf(),
             hardening,
-            projecting: Arc::default(),
+            projected: Arc::default(),
         })
     }
 
     /// The last-good input of the engine.
     pub fn last_good_path(&self) -> &Path {
         &self.last_good
+    }
+
+    /// Whether the user config was written since it was projected last. Looks at the file without reading it, and
+    /// waits for no projection: one that is being made has what is there now.
+    pub fn is_written_since(&self) -> bool {
+        match self.projected.try_lock() {
+            Ok(projected) => *projected != Some(self.mark()),
+            Err(TryLockError::Poisoned(projected)) => *projected.into_inner() != Some(self.mark()),
+            Err(TryLockError::WouldBlock) => false,
+        }
+    }
+
+    fn mark(&self) -> FileMark {
+        let file = self.user_config.metadata().ok()?;
+        Some((file.modified().ok()?, file.len()))
     }
 }
 
@@ -435,8 +455,10 @@ impl EngineConfigStore for EngineConfigFiles {
     }
 
     fn with_projection_lock(&self, critical: &mut dyn FnMut() -> ProjectionReport) -> ProjectionReport {
-        // The lock guards no data, so a poisoned one is taken over rather than refused.
-        let _held = self.projecting.lock().unwrap_or_else(PoisonError::into_inner);
+        // What it guards is written whole, so a poisoned one is taken over rather than refused.
+        let mut projected = self.projected.lock().unwrap_or_else(PoisonError::into_inner);
+        // Before it is read: what is written meanwhile is marked otherwise.
+        *projected = Some(self.mark());
         critical()
     }
 }

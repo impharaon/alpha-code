@@ -116,8 +116,7 @@ impl AccountLink {
         self.account.get().map(|account| account.service.byok_status()).unwrap_or_default()
     }
 
-    /// Seals `api_key` as the key of `provider` (a built-in one by display id, or a custom endpoint) and
-    /// returns what has a key then. [`Self::model_access`] gives it out from here on; when it could not
+    /// Seals `api_key` as the key of `provider`, a built-in one by display id, and returns what has a key then. [`Self::model_access`] gives it out from here on; when it could not
     /// be stored, the key before stays in force. Writes a file, so it is never called from a frame.
     pub fn save_byok_key(&self, provider: ProviderId, api_key: Redacted<String>) -> Result<ByokKeyStatus, HostError> {
         self.edit_byok(AccountCommand::SetByokKey { provider, api_key })
@@ -144,8 +143,8 @@ impl AccountLink {
             Ok(RawReadOutcome::Missing) | Err(_) => None,
         };
         let (platform, byok) = (bytes(LayoutKey::LiveModels), bytes(LayoutKey::ByokCatalog));
-        let configured = self.byok_status().configured;
-        let keyed: Vec<ProviderId> = configured.iter().cloned().collect();
+        let ByokKeyStatus { configured, services, .. } = self.byok_status();
+        let keyed = services.into_keys().collect();
         let endpoints = CustomProvidersFileStore::new(layout, Arc::new(PlatformWriteHardening)).read_document();
         StoredModels {
             custom: endpoints.ok().flatten().and_then(|document| custom_list_of(&document, &keyed).ok()),
@@ -179,7 +178,11 @@ impl AccountLink {
             bytes(LayoutKey::CustomProviders),
             bytes(LayoutKey::Config),
         ];
-        parts.extend(self.byok_status().configured.iter().map(|provider| provider.as_str().as_bytes().to_vec()));
+        let keyed = self.byok_status();
+        parts.extend(keyed.configured.iter().map(|provider| provider.as_str().as_bytes().to_vec()));
+        for service in keyed.services.keys() {
+            parts.extend([service.provider.as_str(), &service.address].map(|part| part.as_bytes().to_vec()));
+        }
         let mut configuration = Sha256Hasher::new();
         for part in parts {
             // Of equal length each, so that no two configurations read the same.
@@ -244,7 +247,9 @@ const fn platform_purpose(route: CloudRoute) -> Option<PlatformPurposeScope> {
         | CloudRoute::ScheduleMake
         | CloudRoute::ScheduleChange
         | CloudRoute::ScheduleEnd => Some(PlatformPurposeScope::CloudDispatch),
-        CloudRoute::JobStatus | CloudRoute::Schedules | CloudRoute::FiredJobs => Some(PlatformPurposeScope::CloudRead),
+        CloudRoute::JobStatus | CloudRoute::Schedules | CloudRoute::FiredJobs | CloudRoute::ScheduleRuns => {
+            Some(PlatformPurposeScope::CloudRead)
+        }
         CloudRoute::JobFiles => Some(PlatformPurposeScope::ArtifactRead),
         CloudRoute::AccountStatus | CloudRoute::AccountOverview | CloudRoute::LedgerPage => {
             Some(PlatformPurposeScope::AccountRead)

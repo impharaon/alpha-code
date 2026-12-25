@@ -170,7 +170,7 @@ pub struct CompiledSeatbeltProfile {
     pub profile_digest: Sha256Digest,
 }
 
-fn unsafe_character(character: char) -> bool {
+pub(crate) fn unsafe_character(character: char) -> bool {
     character == '"' || character == '\\' || character.is_control()
 }
 

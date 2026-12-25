@@ -16,7 +16,7 @@ use feature_account::AccountRead;
 
 use super::*;
 use crate::application::cloud::{CloudDesk, cloud_job};
-use crate::bindings::wall_time::offset_at;
+use crate::bindings::wall_time::WallClock;
 
 /// How many lines of the ledger are asked for. What the last days cost is read off them.
 const LEDGER_LINES: usize = 200;
@@ -45,7 +45,7 @@ impl ReadFailure {
                 CloudFailure::Unauthorized => return Self::SignInOver,
                 CloudFailure::InvalidRequest { code: Some(code) } => return Self::Refused(code),
                 CloudFailure::InvalidRequest { code: None } => "http-4xx",
-                CloudFailure::PaymentRequired => "http-402",
+                CloudFailure::PaymentRequired { .. } => "http-402",
                 CloudFailure::Forbidden => "http-403",
                 CloudFailure::NotFound => "http-404",
                 CloudFailure::Conflict => "http-409",
@@ -61,13 +61,12 @@ impl ReadFailure {
     }
 }
 
-/// What the account service said, when it was asked, and how many minutes the clock of the user was ahead of
-/// UTC then.
+/// What the account service said, when it did, and what the clock of the user shows at the moments it told.
 #[derive(Clone, Debug)]
 pub(crate) struct Said<T> {
     pub(crate) what: T,
     pub(crate) at: UtcTimestamp,
-    pub(crate) offset: i16,
+    pub(crate) clock: WallClock,
 }
 
 /// One thing the account service is asked for.
@@ -142,6 +141,7 @@ impl AccountAnswer {
                 desk,
                 |planner, epoch, request_id| planner.plan_account_overview(epoch, request_id),
                 |body, _| AccountOverview::decode(body).ok(),
+                account_binding::moments_of_overview,
             )),
             AccountRead::Ledger => Self::Ledger(ask(
                 desk,
@@ -153,18 +153,20 @@ impl AccountAnswer {
                         .ok()
                         .map(|page| page.transactions)
                 },
+                |ledger, _| account_binding::moments_of_bills(ledger),
             )),
         }
     }
 }
 
-/// Sends the request `plan` makes and takes from the answer what `read` finds in it.
+/// Sends the request `plan` makes and takes from the answer what `read` finds in it, with the moments of it that
+/// are `told`.
 fn ask<T>(
     desk: &CloudDesk,
     plan: impl FnOnce(&CloudRequestPlanner<'_>, AccountEpoch, RequestId) -> Result<DirectCloudHttpRequest, CloudError>,
     read: impl FnOnce(&[u8], &dyn AccountEpochPort) -> Option<T>,
+    told: impl FnOnce(&T, UtcTimestamp) -> Vec<UtcTimestamp>,
 ) -> Result<Said<T>, ReadFailure> {
-    let at = desk.clock.now_utc();
     let answer = desk.run(|_, planner, ctx| {
         let request = plan(planner, ctx.account.current_epoch(), ctx.ids.mint_request_id()?)?;
         Ok(match ctx.transport.send(&request) {
@@ -175,7 +177,10 @@ fn ask<T>(
     });
     // Nothing was sent for an account that is gone.
     let what = answer.unwrap_or(Err(ReadFailure::NoAnswer))?;
-    Ok(Said { what, at, offset: offset_at(desk.clock.as_ref(), at) })
+    // It may tell of something that happened after the question, on another day too.
+    let at = desk.clock.now_utc();
+    let clock = WallClock::read(desk.clock.as_ref(), told(&what, at));
+    Ok(Said { what, at, clock })
 }
 
 impl HostCore {

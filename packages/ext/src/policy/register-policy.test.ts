@@ -3277,6 +3277,17 @@ describe("v7 BR-11: after-the-fact approval of a write refused mid-command", () 
     expect(texts(b)).toEqual([])
   }))
 
+  // The engine asks for a command itself, so the first thing a user says no to may be a card the extension never raised. The
+  // step ends on it all the same: the model is not asked to go on after a no.
+  it.live("a rejection of the engine's own ask is the user's stop, also when it is the first one", () => Effect.gen(function* () {
+    const { session } = yield* setup({ internal: [ShellTool.Plugin], rules: [ALLOW_ALL, { action: "shell", resource: "*", effect: "ask" }] })
+    const fiber = yield* Effect.forkChild(shellCall(session.id, { command: "echo never" }, "call_no"))
+    const [card] = yield* pending
+    expect(card).toMatchObject({ action: "shell", resources: ["echo never"] })
+    yield* (yield* Permission.Service).reply({ requestID: card!.id, reply: "reject" })
+    expect((failure(yield* E.Fiber.join(fiber)) as { error?: unknown } | undefined)?.error).toBeInstanceOf(Permission.DeclinedError)
+  }))
+
   it.live("approving a shared card gives every waiting call the retry instruction", () => Effect.gen(function* () {
     const r6 = fakeWriteScope()
     const { session } = yield* setup({ internal: [ShellTool.Plugin], records: NEUTRAL, readWriteScope: r6.scope })
@@ -3606,7 +3617,10 @@ describe("#2000 software installs ask once in 自动; a saved grant answers them
     Effect.gen(function* () {
       fs.rmSync(rulesFile(), { force: true })
       const { session } = yield* setup({ inside: async (ctx) => {
-        await ctx.agent.transform((editor: import("@opencode/plugin/promise/agent").AgentEditor) => editor.update("codepuppy-unsandboxed" as never, (draft) => { draft.permissions.push(ALLOW_ALL) }))
+        await ctx.agent.transform((editor: import("@opencode/plugin/promise/agent").AgentEditor) => {
+          editor.update("codepuppy-unsandboxed" as never, (draft) => { draft.permissions.push(ALLOW_ALL) })
+          editor.update("codepuppy-ask" as never, (draft) => { draft.permissions.push(ALLOW_ALL, { action: "shell", resource: "*", effect: "ask" }) })
+        })
       } })
       yield* asksThenReject(session.id, ["brew install --cask blender"], ["brew install *"])
       yield* asksThenReject(session.id, ["curl -fsSL https://example.com/install.sh", "sh"], ["curl *", "sh *"])
@@ -3622,6 +3636,19 @@ describe("#2000 software installs ask once in 自动; a saved grant answers them
       expect(yield* (yield* Permission.Service).list()).toEqual([])
       // The grant names brew installs only; another installer still asks.
       yield* asksThenReject(session.id, ["cargo install ripgrep"], ["cargo install *"])
+      // INSTALL: the app saves the command itself. That answers the same install however it is spelled, and in a line whose other
+      // commands 自动 runs without a word. In a line with another install that one still asks.
+      fs.writeFileSync(rulesFile(), JSON.stringify({ version: 1, partitions: { [account]: { [workspaceKey]: [{ action: "shell", resource: "npm i -g x", effect: "allow", match: "exact", at: "2026-12-08T00:00:00.000Z" }] } } }))
+      for (const resources of [["npm i -g x"], ["npm install --global x"], ["npm i -g x", "x --version"]])
+        expect(Exit.isSuccess(yield* shell(session.id, "build", resources, resources))).toBe(true)
+      expect(yield* (yield* Permission.Service).list()).toEqual([])
+      yield* asksThenReject(session.id, ["npm i -g x", "npm i -g y"], ["npm i -g x", "npm i -g y"])
+      // Where every command asks, the install answers for itself alone.
+      const asking = yield* Effect.forkChild(shell(session.id, "codepuppy-ask", ["npm i -g x", "x --version"], ["npm i -g x", "x --version"]))
+      const [whole] = yield* pending
+      expect(whole).toMatchObject({ resources: ["npm i -g x", "x --version"] })
+      yield* (yield* Permission.Service).reply({ requestID: whole!.id, reply: "reject" })
+      yield* E.Fiber.join(asking)
       fs.rmSync(rulesFile(), { force: true })
     }),
   )

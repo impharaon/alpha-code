@@ -8,8 +8,8 @@ use super::{dir, key, session};
 use crate::prompt::PromptOrigin;
 use crate::service::SessionService;
 use crate::timeline::{
-    AttachmentPart, EventSeq, HistoryExecution, HistoryMessage, HistoryPart, HistorySnapshot, MessageRole, PartPayload,
-    TextPart,
+    AttachmentPart, EventSeq, HistoryExecution, HistoryMessage, HistoryPart, HistorySnapshot, MessageFacts,
+    MessageRole, PartPayload, TextPart,
 };
 use crate::{ChatListing, Command, DraftKey, ListedChat, QueuedPrompt};
 
@@ -31,6 +31,7 @@ fn open(sessions: &mut SessionService, id: &str, directory: CanonicalDirectory, 
             id: MessageId::new(format!("msg_{id}")).unwrap(),
             role: MessageRole::User,
             turn_id: None,
+            facts: MessageFacts::default(),
             parts,
         }],
         execution: HistoryExecution::Idle,
@@ -180,7 +181,8 @@ fn a_chat_is_copied_as_what_each_side_said_with_what_still_waits() {
             .into_iter()
             .enumerate()
             .map(|(at, payload)| HistoryPart { id: PartId::new(format!("prt_{id}_{at}")).unwrap(), payload });
-        HistoryMessage { id: MessageId::new(id).unwrap(), role, turn_id: None, parts: parts.collect() }
+        let facts = MessageFacts::default();
+        HistoryMessage { id: MessageId::new(id).unwrap(), role, turn_id: None, facts, parts: parts.collect() }
     };
     let file = AttachmentPart { mime: String::new(), url: "file:///a".into(), filename: None };
     let mut history = HistorySnapshot {

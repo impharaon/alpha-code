@@ -145,6 +145,8 @@ struct Serving {
     answers: Mutex<VecDeque<Answer>>,
     /// The other ends of the answers given piece by piece, until they are complete.
     held: Mutex<Vec<Option<Sender<String>>>>,
+    /// What a session is called when the engine asks for its name.
+    title: Mutex<String>,
     /// Where the application's proxy of the engine started last listens.
     proxy: Mutex<Option<u16>>,
     platform: Arc<Mutex<PlatformState>>,
@@ -251,7 +253,8 @@ impl Serving {
         let title = call.names_the_session();
         self.calls.lock().unwrap().push(call);
         let answer = if title {
-            Some(Answer::Events([says(TITLE)].into_iter().chain(ends("stop")).collect()))
+            let title = says(&self.title.lock().unwrap());
+            Some(Answer::Events([title].into_iter().chain(ends("stop")).collect()))
         } else {
             self.answers.lock().unwrap().pop_front()
         };
@@ -293,6 +296,10 @@ impl Serving {
                 self.held.lock().unwrap()[held()] = None;
                 Value::Null
             }
+            "name" => {
+                *self.title.lock().unwrap() = with.as_str().unwrap().to_owned();
+                Value::Null
+            }
             "calls" => {
                 let calls = self.calls.lock().unwrap();
                 let said = calls.iter().map(|call| {
@@ -313,7 +320,7 @@ impl Serving {
     }
 }
 
-/// How the model calls every session it is asked to name.
+/// How the model calls every session it is asked to name, unless a test has [another](Gateway::names_sessions) name.
 pub const TITLE: &str = "Candidate journey";
 
 impl Gateway {
@@ -325,6 +332,7 @@ impl Gateway {
             calls: Mutex::default(),
             answers: Mutex::default(),
             held: Mutex::default(),
+            title: Mutex::new(TITLE.to_owned()),
             proxy: Mutex::default(),
             platform: Arc::clone(&platform.state),
             stock: Mutex::default(),
@@ -367,6 +375,10 @@ impl Gateway {
         self.port
     }
 
+    pub fn names_sessions(&self, title: &str) {
+        self.reach.ask("name", json!(title));
+    }
+
     pub fn says_next(&self, text: &str) {
         let events: Vec<_> = [says(text)].into_iter().chain(ends("stop")).collect();
         self.reach.ask("answer", json!({ "events": events }));
@@ -394,7 +406,13 @@ impl Gateway {
 
     /// The model asks for `tool` under the call id `id`.
     pub fn calls_next(&self, id: &str, tool: &str, input: &Value) {
-        let events: Vec<_> = [calls(id, tool, input)].into_iter().chain(ends("tool_calls")).collect();
+        self.says_and_calls_next("", id, tool, input);
+    }
+
+    /// The model says `text` first, when there is any.
+    pub fn says_and_calls_next(&self, text: &str, id: &str, tool: &str, input: &Value) {
+        let said = (!text.is_empty()).then(|| says(text));
+        let events: Vec<_> = said.into_iter().chain([calls(id, tool, input)]).chain(ends("tool_calls")).collect();
         self.reach.ask("answer", json!({ "events": events }));
     }
 
@@ -562,6 +580,16 @@ pub struct Machine {
     /// What takes the place of the installation's computer driver, and who hears what the user has to switch on
     /// for it. Unset: its own driver, and nobody.
     pub driver: OnceLock<(PathBuf, HearsAccess)>,
+    /// The Docker and the applications of this computer. Unset: neither.
+    pub around: OnceLock<Around>,
+}
+
+/// What the connectors of the application find on a computer beside it.
+pub struct Around {
+    pub docker: PathBuf,
+    /// Opens Docker, and says whether that began.
+    pub opens: Arc<dyn Fn() -> bool + Send + Sync>,
+    pub applications: PathBuf,
 }
 
 impl Machine {
@@ -582,8 +610,21 @@ impl Machine {
     pub fn behind(gateway: Arc<Gateway>, world: World, folder: &Path, clock: Arc<dyn ClockPort>, starts: u64) -> Self {
         let (install, source) = engine_of(folder);
         let (home, starts, mark) = (folder.join("home"), AtomicU64::new(starts), OnceLock::new());
-        let (homebrew, asks_login_shell, driver) = (Vec::new(), false, OnceLock::new());
-        Self { gateway, install, source, homebrew, asks_login_shell, home, clock, starts, mark, world, driver }
+        let (homebrew, asks_login_shell) = (Vec::new(), false);
+        Self {
+            gateway,
+            install,
+            source,
+            homebrew,
+            asks_login_shell,
+            home,
+            clock,
+            starts,
+            mark,
+            world,
+            driver: OnceLock::new(),
+            around: OnceLock::new(),
+        }
     }
 
     /// The Production host as the application starts it, with the activator it starts engines with. No
@@ -610,8 +651,15 @@ impl Machine {
         let activator = ManagedEngineActivator::new(&layout, &roots, config, instance.ownership()).unwrap();
         let activator = activator.with_homebrew(self.homebrew.clone());
         let activator = if self.asks_login_shell { activator.asking_the_login_shell() } else { activator };
-        let activator = Arc::new(match self.driver.get() {
+        let activator = match self.driver.get() {
             Some((program, shows)) => activator.driving_with(Some(program.clone()), Arc::clone(shows)),
+            None => activator,
+        };
+        let activator = Arc::new(match self.around.get() {
+            Some(Around { docker, opens, applications }) => {
+                let opens = Arc::clone(opens);
+                activator.containing_with(vec![docker.clone()], Box::new(move || opens()), applications.clone())
+            }
             None => activator,
         });
         let (clock, ids) = (Arc::clone(&self.clock), world.ids.clone());
@@ -743,12 +791,25 @@ pub fn runtime_of(install: &EngineInstall) -> &Path {
 /// appends its name to the file `started` as soon as it runs. Only the packages of this application may
 /// name its own runtime (`bundledNode`), so this one is started by the path.
 pub fn connector_package(layout: &ResolvedDataLayout, runtime: &Path, name: &str, started: &Path) -> PackageInstall {
+    connector_package_with(layout, runtime, name, started, json!({}))
+}
+
+/// The same, whose connector has the entries of `more` as well.
+pub fn connector_package_with(
+    layout: &ResolvedDataLayout,
+    runtime: &Path,
+    name: &str,
+    started: &Path,
+    more: Value,
+) -> PackageInstall {
     let program = connector_program(name, started);
     let mut definition = bare(name);
     definition["entries"] = json!([{
         "kind": "mcp", "id": format!("mcp:{name}"), "sourcePath": "server.mjs", "sourceName": name,
         "transport": "stdio", "command": [[runtime], [{ "binding": "pluginRoot" }, "/server.mjs"]], "environment": {},
     }]);
+    let entry = definition["entries"][0].as_object_mut().unwrap();
+    entry.extend(more.as_object().unwrap().clone());
     definition["tree"] = json!([file_node("server.mjs", program.as_bytes())]);
     reseal(&mut definition);
     let content = layout.path(LayoutKey::Packages).join(unprefixed(&definition["treeDigest"]).to_hex());

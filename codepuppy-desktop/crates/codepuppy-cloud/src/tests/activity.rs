@@ -7,7 +7,7 @@ use codepuppy_contracts::layout::CloudStateFile;
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure};
 
 use super::{Harness, epoch, job};
-use crate::activity::{JobPhase, JobStatus, RunPhase};
+use crate::activity::{JobPhase, JobStatus, RunPhase, Stopping};
 use crate::jobs::{CloudAnswer, CloudFailure, CloudJobService, DispatchOutcome, PendingState, ReconcileFinding};
 use crate::limits::CheckedLimits;
 use crate::tools::{
@@ -43,6 +43,58 @@ fn a_status_answer_is_decoded_from_the_contract_sample() {
     let unknown_phase = JobStatus::decode(&status("job_fixture1", "dreaming"));
     assert_eq!(unknown_phase, Err(DomainError::ContractIncompatible));
     assert_eq!(JobStatus::decode(b"{}"), Err(DomainError::ContractIncompatible));
+}
+
+/// What a job says in words is its last answer, the document it wrote, or the result when that is a text.
+#[test]
+fn the_words_of_a_result_are_its_answer_with_the_sources_it_goes_back_to() {
+    let status = |result: serde_json::Value| {
+        let value =
+            serde_json::json!({ "schema_version": 1, "job_id": "job_1", "status": "completed", "result": result });
+        JobStatus::decode(value.to_string().as_bytes()).unwrap()
+    };
+    let said = |result| status(result).answer();
+    assert_eq!(said(serde_json::json!({ "finalAnswer": "# 结论", "docs": "x" })).as_deref(), Some("# 结论"));
+    assert_eq!(said(serde_json::json!({ "docs": "# 文档" })).as_deref(), Some("# 文档"));
+    assert_eq!(said(serde_json::json!("只有一句话")).as_deref(), Some("只有一句话"));
+    for silent in [serde_json::json!({ "summary": "ok" }), serde_json::json!({ "docs": "" }), serde_json::Value::Null] {
+        assert_eq!(said(silent), None);
+    }
+    for (kind, answer) in [("code-review", "findings"), ("bugfix", "patch"), ("migration", "result")] {
+        assert_eq!(said(serde_json::json!({ "kind": kind, (answer): "words" })).as_deref(), Some("words"));
+    }
+    let sources = serde_json::json!(["https://a.test/1", "https://a.test/2"]);
+    let found = |answer: &str| serde_json::json!({ "finalAnswer": answer, "citations": sources });
+    let document = status(found("See https://a.test/1.\n")).document();
+    assert_eq!(document.as_deref(), Some("See https://a.test/1.\n\n---\n\n- <https://a.test/2>\n"));
+    let named = "https://a.test/1 https://a.test/2";
+    assert_eq!(status(found(named)).document().as_deref(), Some(named));
+}
+
+/// The answers of the producer to `POST /v1/jobs/:id/cancel` (`fixtures/producer/cloud-job-cancel-result.json`), and
+/// what is known without one.
+#[test]
+fn a_request_to_stop_is_accepted_too_late_or_unknown() {
+    let sample = include_str!(
+        "../../../../../packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v1/fixtures/producer/cloud-job-cancel-result.json"
+    );
+    let sample: serde_json::Value = serde_json::from_str(sample).unwrap();
+    let request_id = codepuppy_contracts::entities::RequestId::new("req_stop").unwrap();
+    let answered = |body: serde_json::Value| {
+        Stopping::of(&DispatchOutcome::Answered { request_id: request_id.clone(), body: body.to_string().into_bytes() })
+    };
+    assert_eq!(answered(sample["value"].clone()), Stopping::Accepted);
+    let mut late = sample["value"].clone();
+    late["accepted"] = serde_json::json!(false);
+    for (phase, said) in
+        [("completed", Stopping::Ended), ("failed", Stopping::Ended), ("cancelled", Stopping::Accepted)]
+    {
+        late["status"] = serde_json::json!(phase);
+        assert_eq!(answered(late.clone()), said, "{phase}");
+    }
+    assert_eq!(answered(serde_json::json!({ "other": 1 })), Stopping::Unknown);
+    let refused = DispatchOutcome::Refused { request_id, failure: CloudFailure::NotFound };
+    assert_eq!(Stopping::of(&refused), Stopping::Refused(CloudFailure::NotFound));
 }
 
 #[test]

@@ -12,6 +12,7 @@
 //   CODEPUPPY_MCP_LIST_DELAY_MS   wait this long before answering tools/list
 //   CODEPUPPY_MCP_CLIENT_INFO_FILE  write the client's `initialize` clientInfo when answering tools/list
 //   CODEPUPPY_MCP_EXIT_STDERR     write this to stderr and exit with code 3 before the handshake
+//   CODEPUPPY_MCP_EXIT_ON_PROBE=1 exit with code 1 at the version probe, as a server built on the Python SDK 1.3 does
 //   a tools/call named `slow`     answers after `ms` milliseconds (list it through CODEPUPPY_MCP_TOOLS_FILE)
 //   a tools/call named `link`     answers with one `resource_link` content block carrying every optional field
 //   CODEPUPPY_MCP_LINGER_FILE     when stdin closes, write this file and keep running until killed (a stop then waits out its grace)
@@ -72,6 +73,11 @@ if (env.CODEPUPPY_MCP_HANG || (env.CODEPUPPY_MCP_HANG_FILE && existsSync(env.COD
 }
 if (env.CODEPUPPY_MCP_GATE_FILE) while (existsSync(env.CODEPUPPY_MCP_GATE_FILE)) await Bun.sleep(20)
 if (env.CODEPUPPY_MCP_INIT_DELAY_MS) await Bun.sleep(Number(env.CODEPUPPY_MCP_INIT_DELAY_MS))
+
+if (env.CODEPUPPY_MCP_EXIT_ON_PROBE)
+  process.stdin.on("data", (chunk) => {
+    if (String(chunk).includes('"server/discover"')) process.exit(1)
+  })
 
 const extras = env.CODEPUPPY_MCP_SERVES_EXTRAS === "1"
 const server = new Server({ name: "codepuppy-mcp-startup", version: "1.0.0" }, { capabilities: { tools: {}, ...(extras ? { prompts: {}, resources: {} } : {}) } })

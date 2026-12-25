@@ -17,6 +17,8 @@
 //! * [`conversion`]: an external file made a package, and what must hold of any converted one (T08).
 //! * [`settings`]: what a package lets the user set, and what of the typed fits it.
 //! * [`process`]: what a connector is started as on this computer.
+//! * [`container`]: a connector that is a container image, as Docker is asked for it.
+//! * [`local_app`]: what a connector that works in an application of this computer finds of it.
 //! * [`project_extensions`]: what a project brings along that waits for the user, and when they are asked.
 //! * [`project_plugin`]: a plugin of a project as the package the ledger has of it.
 //! * [`reach`]: which services a connector that is on opens the way to.
@@ -37,6 +39,7 @@ pub mod catalog_trust;
 pub mod connection;
 pub mod connector_failure;
 pub mod connector_verdict;
+pub mod container;
 pub mod conversion;
 pub mod decoder;
 pub mod definition;
@@ -45,6 +48,7 @@ pub mod facts;
 pub mod governance;
 pub mod host_code;
 pub mod kept_catalog;
+pub mod local_app;
 pub mod package_validator;
 pub mod process;
 pub mod project_extensions;

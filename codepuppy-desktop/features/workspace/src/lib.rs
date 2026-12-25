@@ -54,6 +54,8 @@ pub const FILES_KEY: &str = "workspace/files";
 pub const CHANGES_KEY: &str = "workspace/changes";
 /// Key of the unified diff lines of the selected change.
 pub const HUNKS_KEY: &str = "workspace/hunks";
+/// Key of the lines a save of the file that is edited changes.
+pub const DRAFT_DIFF_KEY: &str = "workspace/draft-diff";
 /// Key of the tabs of the terminals.
 pub const TERMINALS_KEY: &str = "workspace/terminals";
 /// Which terminal the button of its tab closes.
@@ -678,8 +680,10 @@ pub struct DraftView {
     pub saving: bool,
     /// Why the last save did not work.
     pub problem: Option<DraftProblemView>,
-    /// What a save changes in the file as it is known now: the lines that go, then those that come instead.
-    pub diff: Vec<DiffLineView>,
+    /// Everything a save changes in the file as it is known now.
+    pub diff: Vec<UnifiedDiffHunkView>,
+    /// The file holds no text any more, so nobody can say what a save changes.
+    pub incomparable: bool,
 }
 
 /// One row of [`DRAFT_KEY`].

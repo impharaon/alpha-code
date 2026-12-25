@@ -16,6 +16,7 @@ use codepuppy_extensions::admission::InstallRefusal;
 use codepuppy_extensions::connector_verdict::Verdict;
 use codepuppy_extensions::conversion::{ConversionRefusal, ConvertedPlugin};
 use codepuppy_extensions::definition::PackageTexts;
+use codepuppy_extensions::supervisor::SupervisorEvent;
 use codepuppy_preview::PreviewReadError;
 use codepuppy_storage::packages_db::{LedgerScope, PackageKey};
 use codepuppy_ui::components::{Toast, ToastLook};
@@ -67,6 +68,8 @@ pub(super) struct ExtensionsScope {
     shown: BTreeSet<CanonicalDirectory>,
     /// Connections may still be open to the service of a connector that went with one of those folders.
     leaves_open: bool,
+    /// When the engines were last looked at for code that does not return.
+    looked: Option<MonotonicInstant>,
     /// The packages whose files are on their way.
     fetching: usize,
     /// The presses that wait for an install another one began.
@@ -372,6 +375,10 @@ enum Step {
 /// The least time between two looks at the idle connectors.
 const SWEEP_NANOS: u64 = 1_000_000_000;
 
+/// The least time between two looks at the engines: as often as one gives a sign of life
+/// (`HOST_CODE_TIMING` of `packages/schema/src/codepuppy-runtime-plugins.ts`).
+const LOOK_NANOS: u64 = 5_000_000_000;
+
 pub(crate) const fn language(locale: Locale) -> &'static str {
     match locale {
         Locale::ZhCn => "zh",
@@ -417,6 +424,7 @@ impl ExtensionsScope {
             swept: None,
             shown: BTreeSet::new(),
             leaves_open: false,
+            looked: None,
             fetching: 0,
             joined: Vec::new(),
             presses: 0,
@@ -1105,6 +1113,41 @@ impl HostCore {
         self.queue(Job::on(LaneName::Host, tell).within(&[]).lost_untold().in_a_kept_place()).ok();
     }
 
+    /// Looks once in a while whether the engines that run still give a sign of life: code of a package that does
+    /// not return holds up every chat, and no engine ends by itself for that. Such an engine is ended, and what
+    /// comes after that is as after any other loss of it.
+    pub(super) fn follow_plugin_code(&mut self) {
+        let now = self.kernel.clock.monotonic();
+        if self.extensions.looked.is_some_and(|last| now.saturating_elapsed_since(last) < LOOK_NANOS) {
+            return;
+        }
+        let Some(engine) = self.server.engine().cloned() else { return };
+        let (host, clock) = (Arc::clone(&self.extensions.host), Arc::clone(&self.kernel.clock));
+        let found = {
+            // Whoever holds it is done soon.
+            let Ok(mut host) = host.try_lock() else { return };
+            host.look_at_code(&engine.signs_of_life(), clock.as_ref())
+        };
+        self.extensions.looked = Some(now);
+        if found.is_empty() {
+            return;
+        }
+        let record = move || -> Settle<ExtensionsScope> {
+            let ((), look) = act_and_look(&host, |host| host.record(&found, clock.now_utc(), None));
+            // Only now: the next engine finds held back what is not to be loaded any more.
+            for event in found {
+                if let SupervisorEvent::GenerationFailed { generation, .. } = event {
+                    engine.end_hung(generation);
+                }
+            }
+            Box::new(move |own, _, _| {
+                own.show(look);
+                None
+            })
+        };
+        self.queue(Job::on(LaneName::Host, record).within(&[]).lost_untold().in_a_kept_place()).ok();
+    }
+
     /// Queues a ledger change of `window`'s press on the background lane; a lane that cannot take
     /// it refuses the press by name. `removing` is the entry the change takes off the page, with what is told
     /// then.
@@ -1429,7 +1472,9 @@ impl HostCore {
             is_checking: self.is_checking(),
             locale: self.kernel.locale,
         };
-        customization_binding::props(&facts, state.parts.extensions())
+        let mut props = customization_binding::props(&facts, state.parts.extensions());
+        props.cloud_tasks = self.cloud_task_views(window);
+        props
     }
 }
 
@@ -1489,6 +1534,10 @@ impl DesktopHost {
     /// background worker, so the press never waits for the disk; the page shows the committed rows
     /// until it lands, and its failure is named in the window.
     pub fn customization_action(&self, window: WindowId, action: CustomizationAction) -> Result<(), HostError> {
+        let action = match action {
+            CustomizationAction::Task(action) => return self.cloud_task_action(window, action),
+            other => other,
+        };
         let key = |item: ItemRef| PackageKey { id: item.id, scope: item.scope };
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
@@ -1647,6 +1696,7 @@ impl DesktopHost {
                 let test = core.test_connection(press, key(item), part);
                 core.begin_press(press, Awaited::Other, test)?;
             }
+            CustomizationAction::Task(_) => {}
         }
         Ok(())
     }
@@ -2873,20 +2923,27 @@ mod tests {
             started_at: desk.clock.now_utc(),
         })
         .unwrap();
-        let judged = || {
+        // The engine lives; what it loads does not come to an end.
+        let beats = std::cell::Cell::new(0);
+        let judged = |after: u32| {
+            desk.clock.advance_millis(after);
             host.flush_background();
-            host.core.borrow_mut().extensions_inline(|host, clock| host.judge_attempts(clock))
+            beats.set(beats.get() + 1);
+            let engines = BTreeMap::from([(GENERATION, beats.get())]);
+            host.core.borrow_mut().extensions_inline(|host, clock| host.look_at_code(&engines, clock))
         };
+        assert_eq!(judged(0), []);
         host.power_changed(PowerChange::WillSleep);
-        desk.clock.advance_millis(3_600_000);
-        assert_eq!(judged(), [], "nothing is judged while the computer sleeps");
+        assert_eq!(judged(20_000), [], "nothing is judged while the computer sleeps");
+        assert_eq!(judged(20_000), []);
+        assert_eq!(judged(20_000), []);
         host.power_changed(PowerChange::Woke { for_user: true });
-        assert_eq!(judged(), [], "nor by the hour that went by");
-        desk.clock.advance_millis(59_000);
-        assert_eq!(judged(), []);
-        desk.clock.advance_millis(1_000);
+        assert_eq!(judged(0), [], "nor by the time that went by");
+        for _ in 0..11 {
+            assert_eq!(judged(5_000), []);
+        }
         let failed = SupervisorEvent::GenerationFailed { generation: GENERATION, reason: TripReason::HandshakeTimeout };
-        assert!(judged().contains(&failed), "it has the time it is given at any other start");
+        assert!(judged(5_000).contains(&failed), "it has the time it is given at any other start");
     }
 
     /// The connector `notes` of a file of another tool: a process that is given a key.

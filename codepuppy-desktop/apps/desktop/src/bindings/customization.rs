@@ -184,6 +184,13 @@ pub const fn failure_words(failure: ConnectorFailure) -> Option<Message> {
         ConnectorFailure::FolderMissing => Message::CustomizationFailureFolder,
         ConnectorFailure::FolderNoRepository => Message::CustomizationFailureRepository,
         ConnectorFailure::ProgramMissing => Message::CustomizationFailureProgram,
+        ConnectorFailure::DockerMissing => Message::CustomizationFailureDockerMissing,
+        ConnectorFailure::DockerStopped => Message::CustomizationFailureDockerStopped,
+        ConnectorFailure::NotDownloaded => Message::CustomizationFailureDownload,
+        ConnectorFailure::AppMissing => Message::CustomizationFailureAppMissing,
+        ConnectorFailure::AppClosed => Message::CustomizationFailureAppClosed,
+        ConnectorFailure::AppSilent => Message::CustomizationFailureAppSilent,
+        ConnectorFailure::AppDisplaced => Message::CustomizationFailureAppDisplaced,
         ConnectorFailure::NotStarted => Message::CustomizationFailureStart,
         ConnectorFailure::StartTimeout => Message::CustomizationFailureStartTimeout,
         ConnectorFailure::SignIn
@@ -419,6 +426,7 @@ pub fn props(known: &Known<'_>, window: &CustomizationWindow) -> ViewProps {
         consent,
         requested,
         skills: view.skills.iter().filter_map(prompt).collect(),
+        cloud_tasks: Vec::new(),
     }
 }
 

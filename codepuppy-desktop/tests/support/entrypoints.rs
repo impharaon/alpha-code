@@ -22,7 +22,8 @@ use codepuppy_contracts::entities::{
     ServerOwner, SessionId, WindowId,
 };
 use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
-use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
+use codepuppy_contracts::permissions::PermissionTier;
+use codepuppy_contracts::ports::{ClockPort, ManualClock, SequentialIdMint};
 use codepuppy_contracts::primitives::{ResourceLease, UtcTimestamp};
 use codepuppy_desktop::application::approval_desk::EgressDesk;
 use codepuppy_desktop::application::system::SystemPorts;
@@ -50,11 +51,15 @@ use codepuppy_platform::{
 };
 use codepuppy_session::HistorySnapshot;
 use codepuppy_storage::{PackagesDb, RuntimeSnapshotInputs};
-use codepuppy_ui::components::{Component, DirectoryRow, Menu, MenuEntry, StatusMark, Toasts, menu_item_key, open_key};
+use codepuppy_ui::components::{
+    AttachmentChip, Component, DirectoryRow, Menu, MenuEntry, OfferList, SendState, StatusMark, TierLook, Toasts,
+    menu_item_key, open_key,
+};
+use codepuppy_ui::frame::TITLE_STATUS_KEY;
 use codepuppy_ui::host::{A11yRole, ElementInfo, Ime, Key, Mods, Runtime};
 use codepuppy_ui::{ChoiceLabel, I18nCatalog, Locale, Message, Node, approval_part_key};
 use codepuppy_workspace::ClearLevel;
-use feature_conversation::COMPOSER;
+use feature_conversation::{ATTACHED_FILES, COMPOSER, QUEUE, RECONCILING, STOP, TIER_ASK, TIER_BUTTON, TIERS};
 use feature_customization::{ADD_KEY, IMPORT_INPUT_KEY, IMPORT_KEY, ItemRef, installed_key};
 use feature_workspace::TERMINAL_SCREEN_KEY;
 use serde_json::{Map, Value, json};
@@ -71,6 +76,10 @@ pub const PATIENCE: Duration = Duration::from_secs(30);
 
 pub const ACCOUNT_STATUS: &str = include_str!(
     "../../../packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v1/fixtures/producer/account-status.json"
+);
+
+pub const JOB_CANCELLED: &str = include_str!(
+    "../../../packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v1/fixtures/producer/cloud-job-cancel-result.json"
 );
 
 pub const JOB_STATUS: &str = include_str!(
@@ -230,6 +239,8 @@ pub struct PlatformState {
     pub signing_in: String,
     /// Tokens issued so far; the last token of a subject is the one in force.
     pub issued: usize,
+    /// When the tokens end that are issued now, in seconds; a day after [`NOW`] unless a test says so.
+    pub tokens_end: Option<i64>,
     /// Tokens the platform does not take any more, although they have not expired.
     pub expired: BTreeSet<String>,
     /// How many refused requests have to be in flight before the first one is told.
@@ -260,8 +271,13 @@ pub struct PlatformState {
     pub service_answers: Option<Arc<StepGate>>,
     /// The state of each job by its name, or the result of one that has ended with it.
     pub jobs: BTreeMap<String, Value>,
+    /// The job each dispatch got by the key it came with: it gets the same one again (alpha-platform
+    /// `packages/gateway/src/lib/cloud-core.ts`).
+    pub taken: BTreeMap<String, String>,
     /// What the cloud does by itself, and what becomes of the next changes of that.
     pub schedules: Schedules,
+    /// What becomes of the next requests with a line; the ones after them are answered.
+    pub next: BTreeMap<String, VecDeque<Fate>>,
     /// Files of the published catalog by their path below `/catalog/`.
     pub catalog: BTreeMap<String, Vec<u8>>,
     /// The page of the wallet, as HTML. Empty: there is none. [`LOST_PAGE`]: its connection ends.
@@ -289,21 +305,58 @@ pub type MadeFile = (&'static str, &'static str, &'static [u8]);
 /// `routes/cloud-schedules.ts` keep them (revision 1bb0924).
 #[derive(Default)]
 pub struct Schedules {
-    /// Each as `ScheduleView` shows it.
+    /// Each as `ScheduleView` shows it, with whose it is ([`OWNER`]).
     pub kept: Vec<Value>,
     /// What becomes of the next changes; the ones after them are done.
     pub fates: VecDeque<Fate>,
+    /// While set, a change waits here before it arrives.
+    pub gate: Option<Arc<StepGate>>,
     /// Every change that arrived: its line and what it said.
     pub changes: Vec<(String, Value)>,
     /// What they started: the schedule, the job and when.
     pub fired: Vec<(String, String, i64)>,
+    /// The times they started nothing: the schedule, when and what `schedule_runs.outcome` says of it.
+    pub passed_over: Vec<(String, i64, &'static str)>,
     /// The files of the jobs.
     pub files: BTreeMap<String, Vec<MadeFile>>,
     made: usize,
 }
 
+/// Whose a schedule is. The platform finds one only for that account, and never shows this.
+pub const OWNER: &str = "tenant";
+
 impl Schedules {
-    pub fn change(&mut self, asked: &Asked) -> Reply {
+    fn is_of(kept: &Value, subject: &str) -> bool {
+        kept[OWNER] == json!(subject)
+    }
+
+    fn view(kept: &Value) -> Value {
+        let mut view = kept.clone();
+        view.as_object_mut().unwrap().remove(OWNER);
+        view
+    }
+
+    /// Those of `subject`.
+    fn of(&self, subject: &str) -> Value {
+        json!({ "schedules": self.kept.iter().filter(|kept| Self::is_of(kept, subject)).map(Self::view).collect::<Vec<_>>() })
+    }
+
+    /// Every time the schedule at `path` came, the last one first.
+    fn runs(&self, path: &str, subject: &str) -> Reply {
+        let id = path.rsplit('/').nth(1).unwrap();
+        if !self.kept.iter().any(|kept| kept["id"] == json!(id) && Self::is_of(kept, subject)) {
+            return Reply::Json(404, json!({ "error": "schedule not found" }));
+        }
+        let fired = self.fired.iter().filter(|(of, ..)| of == id);
+        let fired = fired.map(|(_, job, at)| (*at, json!(job), "dispatched"));
+        let passed = self.passed_over.iter().filter(|(of, ..)| of == id);
+        let mut runs: Vec<_> = fired.chain(passed.map(|(_, at, outcome)| (*at, Value::Null, *outcome))).collect();
+        runs.sort_by_key(|(at, ..)| std::cmp::Reverse(*at));
+        let row = |(at, job, outcome)| json!({ "schedule_id": id, "job_id": job, "fired_at": at, "outcome": outcome });
+        Reply::Json(200, json!({ "runs": runs.into_iter().take(50).map(row).collect::<Vec<_>>() }))
+    }
+
+    pub fn change(&mut self, asked: &Asked, subject: &str) -> Reply {
         let fate = self.fates.pop_front().unwrap_or(Fate::Done);
         if fate == Fate::Lost {
             return Reply::Lost;
@@ -314,18 +367,19 @@ impl Schedules {
         }
         let (verb, path) = asked.line.split_once(' ').unwrap();
         let id = path.strip_prefix("/v1/cloud/schedules/");
-        let at = self.kept.iter().position(|kept| Some(kept["id"].as_str().unwrap()) == id);
+        let is_it = |kept: &Value| Some(kept["id"].as_str().unwrap()) == id && Self::is_of(kept, subject);
+        let at = self.kept.iter().position(is_it);
         let answer = match (verb, at) {
             ("POST", _) => {
                 self.made += 1;
                 self.kept.push(json!({
                     "id": format!("sch_{}", self.made), "name": asked.body["name"], "cron": asked.body["cron"],
-                    "tz": "Asia/Shanghai", "envelope": asked.body["envelope"],
+                    "tz": asked.body.get("tz").unwrap_or(&json!("Asia/Shanghai")), "envelope": asked.body["envelope"],
                     "enabled": asked.body.get("enabled").unwrap_or(&json!(true)), "next_fire_at": NOW + 3_600_000,
                     "last_job_id": null, "consecutive_failures": 0, "disabled_reason": null, "created_at": NOW,
-                    "updated_at": NOW,
+                    "updated_at": NOW, OWNER: subject,
                 }));
-                Reply::Json(201, self.kept.last().unwrap().clone())
+                Reply::Json(201, Self::view(self.kept.last().unwrap()))
             }
             (_, None) => Reply::Json(404, json!({ "error": "schedule not found" })),
             ("DELETE", Some(at)) => {
@@ -341,18 +395,20 @@ impl Schedules {
                     kept["consecutive_failures"] = json!(0);
                     kept["disabled_reason"] = Value::Null;
                 }
-                Reply::Json(200, self.kept[at].clone())
+                Reply::Json(200, Self::view(&self.kept[at]))
             }
         };
         if fate == Fate::AnswerLost { Reply::Lost } else { answer }
     }
 
-    /// The jobs since the time the query names.
-    fn since(&self, query: &str) -> Value {
+    /// The jobs of `subject` since the time the query names.
+    fn since(&self, query: &str, subject: &str) -> Value {
         let named = |name: &str| query.split('&').find_map(|part| part.strip_prefix(name)?.strip_prefix('='));
         assert_eq!(named("origin"), Some("schedule"));
         let since: i64 = named("since").unwrap().parse().unwrap();
-        let jobs = self.fired.iter().filter(|(.., at)| *at >= since);
+        let is_anothers =
+            |id: &String| self.kept.iter().any(|kept| kept["id"] == json!(id) && !Self::is_of(kept, subject));
+        let jobs = self.fired.iter().filter(|(of, _, at)| *at >= since && !is_anothers(of));
         let jobs = jobs.map(|(schedule, job, at)| json!({ "schedule_id": schedule, "job_id": job, "fired_at": at }));
         json!({ "jobs": jobs.collect::<Vec<_>>() })
     }
@@ -398,8 +454,12 @@ pub fn subject_of(token: &str) -> String {
 
 /// An access token as the platform issues it, unsigned: its claims are what the client decodes.
 pub fn access_token(subject: &str, purpose: &str, serial: usize) -> String {
+    access_token_until(subject, purpose, serial, NOW / 1000 + 86_400)
+}
+
+fn access_token_until(subject: &str, purpose: &str, serial: usize, end: i64) -> String {
     let payload = json!({
-        "schema_version": 1, "sub": subject, "scope": [purpose], "iat": NOW / 1000, "exp": NOW / 1000 + 86_400,
+        "schema_version": 1, "sub": subject, "scope": [purpose], "iat": NOW / 1000, "exp": end,
         "iss": "codepuppy-web", "aud": "codepuppy-platform-api", "token_use": "platform_access",
         "purpose": purpose, "edition": "intl",
     });
@@ -411,8 +471,9 @@ impl PlatformState {
     pub fn grant(&mut self, subject: &str) -> Value {
         self.issued += 1;
         let serial = self.issued;
+        let end = self.tokens_end.unwrap_or(NOW / 1000 + 86_400);
         let token = |scope: &PlatformPurposeScope| {
-            (scope.wire().to_owned(), Value::String(access_token(subject, scope.wire(), serial)))
+            (scope.wire().to_owned(), Value::String(access_token_until(subject, scope.wire(), serial, end)))
         };
         let tokens: Map<String, Value> = PlatformPurposeScope::ROUTE_BUNDLE.iter().map(token).collect();
         json!({
@@ -463,7 +524,10 @@ impl Platform {
             Some(keys) if keys.contains(&key) => {
                 Reply::Json(200, json!({ "choices": [{ "message": { "role": "assistant", "content": "pong" } }] }))
             }
-            Some(_) => Reply::Json(401, json!({ "error": { "message": "Incorrect API key provided" } })),
+            // Some repeat what they were sent.
+            Some(_) => {
+                Reply::Json(401, json!({ "error": { "message": format!("Incorrect API key provided: {key}") } }))
+            }
         }
     }
 
@@ -493,22 +557,50 @@ impl Platform {
             let file = state.lock().unwrap().catalog.get(file).cloned();
             return file.map_or(Reply::Json(404, Value::Null), |bytes| Reply::Raw(200, Vec::new(), bytes));
         }
+        let (gate, fate) = {
+            let mut state = state.lock().unwrap();
+            let is_change = path.starts_with("/v1/cloud/schedules") && !asked.line.starts_with("GET ");
+            let fate = state.next.get_mut(&asked.line).and_then(VecDeque::pop_front);
+            (state.schedules.gate.clone().filter(|_| is_change), fate)
+        };
+        if let Some(gate) = gate {
+            gate.pass();
+        }
+        let is_dispatch = asked.line == "POST /v1/cloud/jobs";
+        match fate {
+            Some(Fate::AnswerLost) if is_dispatch => {}
+            Some(Fate::Lost | Fate::AnswerLost) => return Reply::Lost,
+            Some(Fate::Refused(status, code)) => {
+                return Reply::Json(status, json!({ "error": "refused", "code": code }));
+            }
+            Some(Fate::Done) | None => {}
+        }
         if path.starts_with("/connector/") {
             // It serves who signed in, and only the engine holds that credential.
             return Reply::Json(401, Value::Null);
         }
-        if asked.line == "POST /v1/cloud/jobs" {
+        if is_dispatch {
             // Decided before the wait: it is the account that asked, whoever is signed in by then.
             let job = {
                 let mut state = state.lock().unwrap();
-                state.dispatched.push(asked.body.clone());
-                if asked.body.is_null() {
-                    state.uploaded.push(asked.bytes.clone());
+                let key = asked.headers.get("idempotency-key").map(|key| format!("{subject} {key}"));
+                match key.as_ref().and_then(|key| state.taken.get(key)).cloned() {
+                    Some(job) => job,
+                    None => {
+                        state.dispatched.push(asked.body.clone());
+                        if asked.body.is_null() {
+                            state.uploaded.push(asked.bytes.clone());
+                        }
+                        let job = format!("job_{}_{}", subject, state.dispatched.len());
+                        state.jobs.insert(job.clone(), json!("queued"));
+                        state.taken.extend(key.map(|key| (key, job.clone())));
+                        job
+                    }
                 }
-                let job = format!("job_{}_{}", subject, state.dispatched.len());
-                state.jobs.insert(job.clone(), json!("queued"));
-                job
             };
+            if fate == Some(Fate::AnswerLost) {
+                return Reply::Lost;
+            }
             if let Some(gate) = dispatches {
                 gate.pass();
             }
@@ -586,11 +678,19 @@ impl Platform {
                 state.archive_forms.push(asked.bytes.clone());
                 Reply::Json(200, json!({}))
             }
-            "GET /v1/cloud/schedules" => Reply::Json(200, json!({ "schedules": state.schedules.kept })),
-            _ if path.starts_with("/v1/cloud/schedules") => state.schedules.change(asked),
-            "GET /v1/cloud/jobs" => Reply::Json(200, state.schedules.since(&asked.query)),
+            "GET /v1/cloud/schedules" => Reply::Json(200, state.schedules.of(&subject)),
+            line if line.starts_with("GET /v1/cloud/schedules/") => state.schedules.runs(path, &subject),
+            _ if path.starts_with("/v1/cloud/schedules") => state.schedules.change(asked, &subject),
+            "GET /v1/cloud/jobs" => Reply::Json(200, state.schedules.since(&asked.query, &subject)),
             _ if path.starts_with("/v1/cloud/jobs/") && path.ends_with("/artifacts") => {
                 Reply::Json(200, state.schedules.files_of(path.rsplit('/').nth(1).unwrap()))
+            }
+            _ if asked.line.starts_with("POST /v1/cloud/jobs/") && path.ends_with("/cancel") => {
+                let job = path.rsplit('/').nth(1).unwrap();
+                state.jobs.insert(job.to_owned(), json!("cancelling"));
+                let mut said = sample(JOB_CANCELLED);
+                said["job_id"] = json!(job);
+                Reply::Json(202, said)
             }
             _ if path.starts_with("/v1/cloud/artifacts/") => state.schedules.content(path.rsplit('/').nth(1).unwrap()),
             line if line.starts_with("GET /v1/cloud/jobs/") => {
@@ -645,12 +745,13 @@ pub const PROVIDER_LIST_LINE: &str = "GET /v1/byok-catalog";
 
 /// Fixed addresses elsewhere, and where the platform of the test answers for them: the published
 /// catalog, the server of the published connector, and the services of models.
-pub const ELSEWHERE: [(&str, &str); 5] = [
+pub const ELSEWHERE: [(&str, &str); 6] = [
     ("https://codepuppy.cn/catalog/", "/catalog/"),
     ("https://mcp.supabase.com/", "/connector/"),
     ("https://api.deepseek.com/", "/service/api.deepseek.com/"),
     ("https://api.minimaxi.com/", "/service/api.minimaxi.com/"),
     ("https://llm.example.com/", "/service/llm.example.com/"),
+    ("https://next.example.com/", "/service/next.example.com/"),
 ];
 
 /// The network of Production: its own client, except that this computer is all there is.
@@ -799,6 +900,10 @@ pub struct EngineState {
     /// The next command is not answered once its message is there. The answer stays with the test.
     pub holds_answer: bool,
     pub held: Vec<Sender<Reply>>,
+    /// It does not say what became of the next change of a queued prompt, and changes nothing.
+    pub keeps_next_queued: bool,
+    /// It does not take the next model a chat is given.
+    pub refuses_next_model: bool,
     /// It cannot say what a turn changed.
     pub compares_nothing: bool,
     /// The answer to the next prompt is lost on its way, after the engine took it.
@@ -821,6 +926,12 @@ pub struct EngineState {
     pub agrees_late: bool,
     /// The engine does not come up.
     pub broken: bool,
+    /// Something in the engine does not return: it answers nobody and gives no sign of life until it is ended.
+    pub hung: bool,
+    /// How often it gave one.
+    pub beats: u64,
+    /// The engines the host ended because they gave none any more.
+    pub ended_hung: Vec<EngineGeneration>,
     /// The repositories it knows, as it lists them.
     pub projects: Vec<Value>,
     /// It does not say which chats it keeps.
@@ -850,7 +961,10 @@ pub struct Engine {
 fn taken_in(file: &Value) -> Value {
     let inline = file["uri"].as_str().and_then(|uri| uri.strip_prefix("data:")?.split_once(";base64,"));
     inline.map_or_else(
-        || file.clone(),
+        || {
+            let source = json!({ "type": "uri", "uri": file["uri"] });
+            json!({ "data": "", "mime": "text/plain", "source": source, "name": file["name"] })
+        },
         |(mime, data)| json!({ "data": data, "mime": mime, "source": { "type": "inline" }, "name": file["name"] }),
     )
 }
@@ -948,6 +1062,11 @@ impl Engine {
         let held = Arc::clone(&state);
         let url = serve(move |asked| {
             let mut state = held.lock().unwrap();
+            while state.hung {
+                drop(state);
+                thread::sleep(Duration::from_millis(5));
+                state = held.lock().unwrap();
+            }
             let renames = state.renames.clone().filter(|_| asked.line.starts_with("PATCH "));
             let gate = renames.or_else(|| state.lists.clone().filter(|_| asked.line == "GET /api/credential"));
             let reply = Self::answer(&mut state, asked);
@@ -998,6 +1117,7 @@ impl Engine {
                 let chat = state.chats.entry(id.to_owned()).or_default();
                 if chat.location.is_null() {
                     chat.location = asked.body["location"].clone();
+                    chat.model = asked.body["model"].clone();
                 }
                 data(json!({ "id": id, "location": chat.location }))
             }
@@ -1114,8 +1234,10 @@ impl Engine {
         match (method, rest) {
             ("GET", []) => {
                 let mut info = json!({ "id": id, "location": chat.location });
-                if !chat.model.is_null() {
-                    info["model"] = chat.model.clone();
+                for (name, value) in [("model", &chat.model), ("agent", &chat.agent)] {
+                    if !value.is_null() {
+                        info[name] = value.clone();
+                    }
                 }
                 if !chat.revert.is_null() {
                     info["revert"] = chat.revert.clone();
@@ -1150,6 +1272,7 @@ impl Engine {
                 state.compacted.push(id.to_owned());
                 data(json!({ "id": state.mint("msg"), "sessionID": id, "type": "compaction" }))
             }
+            ("POST", ["model"]) if std::mem::take(&mut state.refuses_next_model) => refused(500, "UnknownError"),
             ("POST", ["model"]) => {
                 chat.model = asked.body["model"].clone();
                 done()
@@ -1230,17 +1353,26 @@ impl Engine {
                 if chat.running {
                     state.end_turn(id, "interrupted");
                 }
+                // It goes on with what steers, and leaves the rest waiting.
+                let steers = |queued: &Value| queued["delivery"] == "steer" && asked.query == "resume=true";
+                let waiting = state.chats[id].inbox.clone();
+                for queued in waiting.iter().filter(|queued| steers(queued)) {
+                    state.deliver(id, queued);
+                }
                 done()
             }
             ("GET", ["inbox"]) => data(chat.inbox.clone().into()),
+            ("PATCH", ["inbox", _]) if std::mem::take(&mut state.keeps_next_queued) => refused(500, "UnknownError"),
             ("PATCH", ["inbox", item]) => {
-                let Some(queued) = chat.inbox.iter_mut().find(|queued| queued["id"] == *item) else {
-                    return refused(409, "ConflictError");
-                };
-                queued["delivery"] = asked.body["delivery"].clone();
-                if asked.body["delivery"] == "steer" {
-                    let queued = queued.clone();
-                    state.deliver(id, &queued);
+                let delivery = &asked.body["delivery"];
+                let changes = |queued: &&mut Value| queued["id"] == *item && queued["delivery"] != *delivery;
+                let Some(queued) = chat.inbox.iter_mut().find(changes) else { return refused(409, "ConflictError") };
+                queued["delivery"] = delivery.clone();
+                let changed = json!({ "sessionID": id, "inboxID": item, "delivery": delivery });
+                let begins = (*delivery == "steer" && !chat.running).then(|| queued.clone());
+                state.publish("session.inbox.delivery.changed", &changed, id);
+                if let Some(item) = begins {
+                    state.deliver(id, &item);
                 }
                 done()
             }
@@ -1389,7 +1521,9 @@ impl Engine {
             state.asking.clear();
             state.chats.values_mut().for_each(|chat| chat.running = false);
             let (at, start) = state.starts.iter().enumerate().next_back().unwrap();
-            (EngineInstanceId(at as u64 + 1), start.generation)
+            let ended = (EngineInstanceId(at as u64 + 1), start.generation);
+            state.hung = false;
+            ended
         };
         self.disconnect_engine(instance);
         let watcher = self.watcher.lock().unwrap().clone();
@@ -1485,6 +1619,23 @@ impl EngineActivatorPort for Engine {
         drop(connections);
     }
 
+    fn signs_of_life(&self, _: EngineInstanceId) -> Option<u64> {
+        let mut state = self.state();
+        state.beats += u64::from(!state.hung);
+        Some(state.beats)
+    }
+
+    fn end_hung(&self, instance: EngineInstanceId) {
+        let hung = {
+            let mut state = self.state();
+            let generation = state.starts[instance.0 as usize - 1].generation;
+            state.ended_hung.push(generation);
+            state.starts.len() as u64 == instance.0
+        };
+        assert!(hung, "only the last one can hang");
+        self.crash();
+    }
+
     fn watch_losses(&self, watcher: Arc<dyn EngineLossWatcher>) {
         *self.watcher.lock().unwrap() = Some(watcher);
     }
@@ -1509,6 +1660,8 @@ pub struct World {
     pub keys: Arc<CountingKeys>,
     pub clock: Arc<ManualClock>,
     pub ids: Arc<SequentialIdMint>,
+    /// What opens the user's files; nothing does unless a test says so.
+    pub user_files: UserFiles,
 }
 
 impl World {
@@ -1547,6 +1700,7 @@ impl World {
             keys: Arc::new(keys),
             clock: Arc::new(ManualClock::starting_at(UtcTimestamp::from_epoch_millis(NOW))),
             ids: Arc::default(),
+            user_files: UserFiles::default(),
         }
     }
 
@@ -1573,8 +1727,18 @@ impl World {
 
     /// The same for the claim the engine was made for.
     pub fn compose_on(&self, engine: Arc<dyn EngineActivatorPort>, instance: RunningInstance) -> ComposedHost {
+        self.compose_by(self.clock.clone(), engine, instance)
+    }
+
+    /// The same by another clock.
+    pub fn compose_by(
+        &self,
+        clock: Arc<dyn ClockPort>,
+        engine: Arc<dyn EngineActivatorPort>,
+        instance: RunningInstance,
+    ) -> ComposedHost {
         let service = || Some(self.platform.url.clone());
-        let (clock, ids) = (self.clock.clone(), self.ids.clone());
+        let ids = self.ids.clone();
         let desk =
             EgressDesk::new(self.root.compose().policy, clock.clone(), ids.clone(), self.upstream.clone(), [7; 16]);
         let seams = HostSeams {
@@ -1595,7 +1759,7 @@ impl World {
                 ..ProcessEndpointOverrides::default()
             },
             environment_keys: Vec::new(),
-            user_files: UserFiles::default(),
+            user_files: self.user_files.clone(),
         };
         let roots = EngineStorageRoots::IsolatedUnderDataRoot;
         compose_for_profile(CompositionProfile::Production, &self.root.layout(), &roots, seams, instance).unwrap()
@@ -1697,6 +1861,8 @@ pub fn said(rt: &Runtime<WindowShell>, message: Message) -> String {
 pub fn value(rt: &Runtime<WindowShell>, key: &str) -> String {
     match node(rt, key) {
         Some(Node::TextInput { value, .. } | Node::Textbox { value, .. }) => value,
+        Some(Node::Component(Component::ComposerSurface(field))) => field.value,
+        Some(Node::Component(Component::SearchField(field))) => field.value,
         Some(Node::Component(Component::TextArea(area))) => area.value,
         Some(Node::Component(Component::TextField(field))) => field.value,
         Some(Node::Component(Component::NumberStepper(number))) => number.value.to_string(),
@@ -1736,6 +1902,16 @@ pub fn go(rt: &mut Runtime<WindowShell>, surface: Surface) {
         press(rt, surface.tab_key());
     }
     assert!(shown(rt), "{surface:?}");
+}
+
+/// Goes to the chat and closes the rail beside it, which leaves no room for the sidebar in a small window.
+pub fn go_to_chat_alone(rt: &mut Runtime<WindowShell>) {
+    let has_rail = |rt: &Runtime<WindowShell>| host_of(rt).shows(id_of(rt), Surface::Workspace);
+    go(rt, Surface::Conversation);
+    if has_rail(rt) {
+        press(rt, Surface::Workspace.tab_key());
+    }
+    assert!(!has_rail(rt));
 }
 
 /// Shows the page 「模型与服务商」, whose entry is in the sidebar of the settings.
@@ -1785,6 +1961,9 @@ pub fn assert_text_fields(rt: &Runtime<WindowShell>, field: &str) {
 pub fn says(rt: &Runtime<WindowShell>, key: &str) -> Option<&'static str> {
     match node(rt, key)? {
         Node::Alert { message, .. } | Node::Notice { message, .. } => Some(message),
+        Node::Component(Component::ComposerNotice(notice)) => word(&notice.words),
+        Node::Component(Component::ChatNotice(notice)) => word(&notice.words),
+        Node::Component(Component::DockLine(line)) => word(&line.words),
         Node::Component(Component::PreviewCard(card)) => word(&card.title),
         Node::Component(Component::RailEmpty(empty)) => word(&empty.title),
         Node::Component(Component::InlineNotice(notice)) => word(&notice.words),
@@ -1797,6 +1976,37 @@ pub fn says(rt: &Runtime<WindowShell>, key: &str) -> Option<&'static str> {
 /// Every key on screen with its text.
 pub fn drawn(rt: &Runtime<WindowShell>) -> Vec<(String, String)> {
     rt.elements().into_iter().filter_map(|info| Some((info.key?, info.text?))).collect()
+}
+
+/// What is written in the part of the window keyed `key`, line by line as it is read.
+pub fn reads(rt: &Runtime<WindowShell>, key: &str) -> Option<String> {
+    let mut drawn = rt.elements().into_iter().filter(|info| !info.exiting);
+    let [left, top, width, height] = drawn.find(|info| info.key.as_deref() == Some(key))?.rect;
+    let mut words: Vec<(f32, f32, String)> = Vec::new();
+    // What it lies over was drawn before it.
+    for info in drawn {
+        let ([x, y, w, h], Some(text)) = (info.rect, info.text) else { continue };
+        let (middle, line) = (x + w / 2.0, y + h / 2.0);
+        if (left..=left + width).contains(&middle) && (top..=top + height).contains(&line) {
+            words.push((line, x, text));
+        }
+    }
+    words.sort_by(|one, other| {
+        let is_same_line = (one.0 - other.0).abs() < 4.0;
+        if is_same_line { one.1.total_cmp(&other.1) } else { one.0.total_cmp(&other.0) }
+    });
+    let mut read = String::new();
+    let mut before = None;
+    for (line, _, text) in words {
+        read.push_str(match before {
+            None => "",
+            Some(before) if line - before < 4.0 => "  ",
+            Some(_) => "\n",
+        });
+        read.push_str(&text);
+        before = Some(line);
+    }
+    Some(read)
 }
 
 /// The option of the list `key` that shows `text`.
@@ -1937,6 +2147,86 @@ pub fn shows(rt: &Runtime<WindowShell>, text: &str) -> bool {
     })
 }
 
+/// The names of the files that go with the message in the composer.
+pub fn attached(rt: &Runtime<WindowShell>) -> Vec<String> {
+    let page = host_of(rt).page(id_of(rt)).unwrap();
+    let chip = |index: usize| page.component::<AttachmentChip>(&format!("{ATTACHED_FILES}#{index}"));
+    (0..).map_while(chip).map(|chip| chip.name.clone()).collect()
+}
+
+/// Drops the file at `path` on the window and waits until it is one of those that go with the message.
+pub fn attach(rt: &mut Runtime<WindowShell>, path: &Path) {
+    let before = attached(rt).len();
+    rt.drop_files(vec![path.to_path_buf()], None);
+    until(rt, "the file", |rt| attached(rt).len() == before + 1);
+}
+
+/// What is said of the file at `index` of those that go with the message.
+pub fn said_of_file(rt: &Runtime<WindowShell>, index: usize) -> Option<&'static str> {
+    match node(rt, &format!("{ATTACHED_FILES}#{index}"))? {
+        Node::Component(Component::AttachmentChip(chip)) => match chip.detail? {
+            ChoiceLabel::Message(message) => Some(message),
+            ChoiceLabel::Text(_) => None,
+        },
+        _ => None,
+    }
+}
+
+/// The tier the next message goes out in, as the composer says it.
+pub fn tier(rt: &Runtime<WindowShell>) -> Option<PermissionTier> {
+    let Some(Node::Component(Component::ComposerPanel(panel))) = node(rt, TIER_BUTTON) else { return None };
+    let looks = [TierLook::ReadOnly, TierLook::Ask, TierLook::Auto, TierLook::Unsandboxed];
+    looks.iter().position(|look| Some(*look) == panel.trigger.tier).map(|at| PermissionTier::ALL[at])
+}
+
+/// Picks `chosen` at the composer. The next message goes out in it.
+pub fn choose_tier(rt: &mut Runtime<WindowShell>, chosen: PermissionTier) {
+    // A narrow composer, or one in larger letters, has the tiers in the menu of what there is no room for: they
+    // stand there under a line of their own.
+    let more = "conversation/more";
+    let is_narrow = element(rt, TIER_BUTTON).is_none();
+    let at = PermissionTier::ALL.iter().position(|offered| *offered == chosen).unwrap();
+    let row = if is_narrow { menu_item_key(more, at + 1) } else { format!("{TIERS}#{at}") };
+    press(rt, if is_narrow { more } else { TIER_BUTTON });
+    press(rt, &row);
+    if chosen == PermissionTier::FullUnsandboxed {
+        press(rt, &format!("{TIER_ASK}:confirm"));
+    }
+    assert_eq!(tier(rt), Some(chosen));
+    assert!(element(rt, &row).is_none(), "the list closes with the choice");
+}
+
+/// The past chats the sidebar lists, the one used last first: the name of each and the key of its row.
+pub fn chats(rt: &Runtime<WindowShell>) -> Vec<(String, String)> {
+    let is_row = |key: &str| key.strip_prefix("app/chat/").is_some_and(|chat| !chat.contains(':'));
+    let rows = rt.elements().into_iter().filter(|info| !info.exiting);
+    rows.filter_map(|info| {
+        let key = info.key.filter(|key| is_row(key))?;
+        Some((info.label.or(info.accessible_name)?, key))
+    })
+    .collect()
+}
+
+/// The texts of the messages that wait for the running answer.
+pub fn waiting(rt: &Runtime<WindowShell>) -> Vec<String> {
+    match node(rt, QUEUE) {
+        Some(Node::Component(Component::QueuedInputsBar(queue))) => {
+            queue.rows.into_iter().map(|row| row.text).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The window of `rt` shows a chat that is at work and can be stopped, and says nothing of a message nobody
+/// confirmed.
+pub fn is_at_work(rt: &Runtime<WindowShell>) -> bool {
+    let stops = match node(rt, STOP) {
+        Some(Node::Component(Component::SendButton(button))) => button.state == SendState::Running,
+        _ => false,
+    };
+    stops && element(rt, TITLE_STATUS_KEY).is_some() && element(rt, RECONCILING).is_none()
+}
+
 /// Types `text` in the chat, sends it and waits until its turn runs. Returns its session.
 pub fn send(world: &World, rt: &mut Runtime<WindowShell>, text: &str) -> String {
     fill(rt, COMPOSER, text);
@@ -1969,6 +2259,25 @@ pub fn follows_the_new_stream(world: &World, rt: &mut Runtime<WindowShell>) {
 /// The key of `part` of the approval card.
 pub fn card(part: &str) -> String {
     approval_part_key("conversation/approval", part)
+}
+
+/// The list of commands, or of what can be mentioned, that the composer has open.
+pub fn composer_list(rt: &Runtime<WindowShell>) -> Option<OfferList> {
+    match node(rt, feature_conversation::OFFERS)? {
+        Node::Component(Component::OfferList(list)) => Some(*list),
+        other => panic!("not a list: {other:?}"),
+    }
+}
+
+/// The lines it shows, from the first to the last.
+pub fn composer_offers(rt: &Runtime<WindowShell>) -> Vec<String> {
+    let groups = composer_list(rt).into_iter().flat_map(|list| list.groups);
+    groups.flat_map(|group| group.rows).map(|line| line.name).collect()
+}
+
+/// The line of it Return picks.
+pub fn marked_offer(rt: &Runtime<WindowShell>) -> Option<String> {
+    composer_offers(rt).into_iter().nth(composer_list(rt)?.marked)
 }
 
 // ── 4. workspace and preview ────────────────────────────────────────────────────────────────

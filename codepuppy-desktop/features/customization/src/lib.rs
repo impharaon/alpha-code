@@ -12,6 +12,7 @@ use codepuppy_ui::{ChoiceLabel, Command, Locale, Message, Node, UiIntent, nodes}
 
 mod builtin;
 mod card;
+pub mod cloud_task;
 mod detail;
 mod list;
 mod options;
@@ -524,6 +525,8 @@ pub struct ViewProps {
     pub import_path: String,
     /// The options of the package that is shown.
     pub options: Vec<OptionRow>,
+    /// The forms of the abilities on the page that run in the cloud.
+    pub cloud_tasks: Vec<cloud_task::CloudTaskView>,
     /// The open project whose own extensions wait for the user's trust.
     pub project_trust: Option<ProjectId>,
     /// The engine could not load what changed last, and works by what was there before.
@@ -620,6 +623,8 @@ pub enum FeatureAction {
     AllowSkill(SkillRef),
     /// Not now: asked again when something changes about the skill.
     PutOffSkill(SkillRef),
+    /// A press on the form of a task in the cloud.
+    Task(cloud_task::CloudTaskAction),
 }
 
 pub fn view(props: &ViewProps) -> Node {
@@ -645,7 +650,9 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
         UiIntent::Command(id) => pressed(props, id),
         UiIntent::Placed { .. } | UiIntent::Terminal { .. } | UiIntent::Diff { .. } => None,
     };
-    own.or_else(|| options::intent_action(props, intent)).or_else(|| builtin::intent_action(props, intent))
+    own.or_else(|| options::intent_action(props, intent))
+        .or_else(|| builtin::intent_action(props, intent))
+        .or_else(|| cloud_task::action(&props.cloud_tasks, intent).map(FeatureAction::Task))
 }
 
 fn chosen(props: &ViewProps, listbox: &str, index: usize) -> Option<FeatureAction> {

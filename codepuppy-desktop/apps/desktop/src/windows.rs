@@ -42,7 +42,17 @@ pub struct WindowSummary {
     /// What the window was switched to for now; without it the window follows the settings.
     pub theme: Option<ThemeChoice>,
     pub locale: Locale,
+    /// The list of the models is open on their page, which keeps it while the window is elsewhere.
     pub picker_open: bool,
+    /// The same list is open over the composer, until the window leaves the chat.
+    pub composer_picker_open: bool,
+}
+
+impl WindowSummary {
+    /// Whether the list of the models is open on the page the window shows.
+    pub fn picks_model(&self) -> bool {
+        if self.surface == Surface::Conversation { self.composer_picker_open } else { self.picker_open }
+    }
 }
 
 /// The workspace page a window drew. A press on it means the rows and terminals drawn here, whatever
@@ -58,6 +68,8 @@ pub struct PresentedWorkspace {
 /// shown in detail. It means the entry drawn there, whatever another window changed since.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PresentedPage {
+    /// The page of a chat, or the first one.
+    Conversation(Box<feature_conversation::ViewProps>),
     Settings(Box<PresentedSettings>),
     /// The page of the models with the picker.
     Models(Box<feature_models::ViewProps>),
@@ -68,6 +80,10 @@ pub enum PresentedPage {
 }
 
 impl PresentedPage {
+    pub(crate) fn conversation(&self) -> Option<&feature_conversation::ViewProps> {
+        if let Self::Conversation(page) = self { Some(page) } else { None }
+    }
+
     pub(crate) fn settings(&self) -> Option<&PresentedSettings> {
         if let Self::Settings(page) = self { Some(page) } else { None }
     }
@@ -112,8 +128,6 @@ pub struct Presented {
     pub approval: Option<PresentedApproval>,
     /// The question the window drew, if any: its card settles exactly this one.
     pub elicitation: Option<ElicitationRequestId>,
-    /// The past chats the window listed: a press finds its chat by position.
-    pub chats: Option<Vec<feature_conversation::ChatView>>,
     /// The draft of the chat the window was in: a notice about a message that went nowhere was of that chat.
     pub draft: Option<DraftKey>,
     /// Where the entries of the sidebar led.
@@ -151,6 +165,8 @@ pub(crate) enum Opening {
     Folder { directory: CanonicalDirectory, by_user: bool },
     /// The page a link names. A chat of another folder the user goes to themselves (`by_user`) is one too.
     Link { route: DeepLinkRoute, by_user: bool },
+    /// The file at `path` of `folder`, which the user has the window go to work in.
+    File { folder: CanonicalDirectory, path: String },
 }
 
 /// What is shown of `typed` in a field for a key: a dot for each character.
@@ -185,6 +201,11 @@ pub(crate) enum PageTextField {
         field: usize,
         secret: bool,
     },
+    /// The field at this index of the forms the Customization Center shows for tasks in the cloud.
+    CloudTask {
+        field: usize,
+        is_long: bool,
+    },
     /// The words the user puts in place of those of an ability of the engine.
     Builtin,
     /// What the chat is to be called that the dialog asks about.
@@ -208,6 +229,7 @@ impl PageTextField {
             Self::Import => feature_customization::IMPORT_INPUT_KEY,
             Self::PackageSearch => feature_customization::SEARCH_KEY,
             Self::Option { field, .. } => feature_customization::option_input(field),
+            Self::CloudTask { field, .. } => feature_customization::cloud_task::cloud_task_input(field),
             Self::Builtin => feature_customization::BUILTIN_TEXT_KEY,
             Self::ChatName => dialog::NAME_KEY,
             Self::Palette => palette::PALETTE,
@@ -218,6 +240,7 @@ impl PageTextField {
     pub(crate) const fn is_multiline(self) -> bool {
         match self {
             Self::Automation(input) => input.is_multiline(),
+            Self::CloudTask { is_long, .. } => is_long,
             Self::Builtin | Self::LineComment => true,
             _ => false,
         }
@@ -548,10 +571,13 @@ impl WindowManager {
         }
     }
 
-    /// The model picker of `window` is open, or not.
+    /// The list of the models is open on the page `window` shows, or not.
     pub(crate) fn show_picker(&mut self, window: WindowId, is_open: bool) {
-        if let Some(state) = self.windows.get_mut(&window) {
-            state.summary.picker_open = is_open;
+        let Some(summary) = self.windows.get_mut(&window).map(|state| &mut state.summary) else { return };
+        if summary.surface == Surface::Conversation {
+            summary.composer_picker_open = is_open;
+        } else {
+            summary.picker_open = is_open;
         }
     }
 

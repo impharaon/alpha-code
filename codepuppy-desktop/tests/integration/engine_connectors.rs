@@ -48,6 +48,7 @@ use codepuppy_desktop::runtime::{
 };
 use codepuppy_engine::{EngineConnectionHandle, EngineReadError};
 use codepuppy_extensions::connection::{AuthorizationFailure, AuthorizationRequest, ConnectorAuthorizerPort};
+use codepuppy_extensions::local_app::{AppPlacesNow, AppState, NeededApp};
 use codepuppy_extensions::reach::ConnectorService;
 use codepuppy_permissions::egress_cua::EgressDestination;
 use codepuppy_platform::proxy::{DialFailure, DialScope, EgressDialer, EgressProxyHost, EgressTarget, ProxyFence};
@@ -245,6 +246,8 @@ struct Engine {
     stale: AtomicU64,
     /// How often somebody who can wait for a later one asked for it.
     looks: AtomicU64,
+    /// How it is with every application of this computer.
+    app: Mutex<Option<AppState>>,
 }
 
 impl Engine {
@@ -259,6 +262,7 @@ impl Engine {
             starts: AtomicU64::new(0),
             stale: AtomicU64::new(0),
             looks: AtomicU64::new(0),
+            app: Mutex::default(),
         });
         let served = Arc::downgrade(&engine);
         thread::spawn(move || {
@@ -363,6 +367,10 @@ impl EngineActivatorPort for Engine {
     fn refresh_models(&self, instance: EngineInstanceId) -> bool {
         self.looks.fetch_add(1, Ordering::SeqCst);
         !self.has_a_folder_taken_back(instance)
+    }
+
+    fn app_state(&self, _: EngineInstanceId, _: &NeededApp<'_>) -> Option<AppState> {
+        self.app.lock().unwrap().clone()
     }
 
     fn folder_taken_back(&self) {
@@ -596,6 +604,40 @@ fn a_connector_that_was_switched_on_to_be_used_is_switched_off_when_nobody_uses_
     engine.said.lock().unwrap().keeps = true;
     assert_eq!(third.stop(STOP_WITHIN_MS), StopReport::Unconfirmed);
     assert!(engine.runs_one("notes"));
+}
+
+/// It answers without the application it works in, too: only its tools fail then, once somebody uses them.
+#[test]
+fn a_connector_works_only_when_the_application_it_works_in_can_be_reached() {
+    let engine = Engine::start(Said { state: "disabled", connects_to: "connected", local: true, ..Said::default() });
+    let desk = desk("application", &engine);
+    let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+    let (mut launch, context) = launch_of(&desk);
+    launch.package.entries[0].entry = json!({ "kind": "mcp", "id": "mcp:notes", "sourceName": "Notes",
+        "transport": "stdio", "command": [["uvx"], ["notes"]], "appEndpoints": { "bundleId": "org.example.notes" } });
+    let refused = || launcher.launch(&launch, &context).err().map(|failure| failure.code.as_str().to_owned());
+    let is_now = |state| *engine.app.lock().unwrap() = Some(state);
+    for (state, code) in [
+        (AppState::Missing, "app_missing"),
+        (AppState::Closed, "app_closed"),
+        (AppState::Silent, "app_silent"),
+        (AppState::Displaced { port: 9876 }, "app_displaced"),
+    ] {
+        is_now(state);
+        assert_eq!(refused().as_deref(), Some(code));
+        assert_eq!(engine.done(), [CONNECT, DISCONNECT], "it is as it was before");
+    }
+    // What the engine says of one that did not start is no help while the application is not open.
+    is_now(AppState::Closed);
+    engine.said.lock().unwrap().connects_to = "failed";
+    assert_eq!(refused().as_deref(), Some("app_closed"));
+    // The user opens it: nothing else has to be started anew.
+    is_now(AppState::Listens(AppPlacesNow { ports: [9876].into(), ..AppPlacesNow::default() }));
+    *engine.said.lock().unwrap() = Said { state: "disabled", connects_to: "connected", local: true, ..Said::default() };
+    launcher.launch(&launch, &context).unwrap();
+    assert!(engine.runs_one("notes"));
+    is_now(AppState::Closed);
+    assert_eq!(refused().as_deref(), Some("app_closed"), "it was closed since");
 }
 
 #[test]

@@ -24,6 +24,7 @@ const EXTENSIONS = [
   "ext-reached", "ext-skills", "ext-agents", "ext-packages", "ext-search", "ext-no-match", "ext-offer", "ext-offer-package", "ext-cloud",
   "ext-installed", "ext-packages-installed", "ext-skills-installed", "ext-agents-installed", "ext-menu",
   "ext-package", "ext-package-connector", "ext-skill", "ext-agent",
+  "ext-builtin-menu", "ext-builtin-text", "ext-builtin-ask", "ext-builtin-changed",
 ]
 const PAGES = ["home", "chat", "composer", "model-picker", "approval", "settings", "account", "extensions", ...EXTENSIONS, "automations"]
 const LOOKS = ["light", "dark"]

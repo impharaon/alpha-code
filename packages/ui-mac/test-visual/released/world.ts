@@ -207,7 +207,7 @@ const api = {
     onHubViewChanged: listen,
     onSourcesSearchProgress: listen,
     trustCheck: async () => ({ prompted: false, granted: true }),
-    builtinRead: async () => ({ gov: { version: 1, mode: "denylist", agents: { hide: [], disable: [], allow: [], override: {} }, skills: { deny: [], allowFactory: [] }, commands: { override: {} } }, protection: { hard: [], codepuppyInjected: [], confirm: [] }, factoryDenied: [] }),
+    builtinRead: async () => ({ gov: { version: 1, mode: "denylist", skills: { deny: [], allowFactory: [] }, ...extensions.builtin }, protection: { hard: [], codepuppyInjected: [], confirm: ["build"] }, factoryDenied: [] }),
     checkPackageUpdates: async () => extensions.updates,
   },
 }
@@ -269,6 +269,15 @@ const listed = catalog.platformModels.map((item) => ({
   time: { released: NOW },
 }))
 
+/** 引擎自带的助手与它们自己的说明(packages/core/src/plugin/{agent,plan}.ts),和自动化用的内部助手。 */
+const AGENTS = {
+  build: "The default agent. Executes tools based on configured permissions.",
+  explore: "Read-only search agent for broad searches, when an answer means looking across many files, directories, or naming conventions and you only need the conclusion, not the file contents. It works from excerpts rather than whole files, so it finds code but doesn't review or audit it.",
+  general: "General-purpose agent for researching complex questions and executing multi-step tasks. Use this agent to execute multiple units of work in parallel.",
+  plan: "Read-only agent for exploring the codebase and planning work before implementation.",
+  "codepuppy-ask": undefined,
+}
+
 const routes: Array<[string, RegExp, (url: URL, match: RegExpMatchArray) => unknown]> = [
   ["GET", /^\/api\/info$/, () => ({ version: "2.2.5" })],
   ["GET", /^\/api\/location$/, (url) => ({ directory: directoryOf(url), project: project(directoryOf(url)) })],
@@ -288,7 +297,7 @@ const routes: Array<[string, RegExp, (url: URL, match: RegExpMatchArray) => unkn
   ["GET", /^\/api\/form$/, () => ({ data: [] })],
   ["GET", /^\/api\/mcp$/, () => ({ data: [] })],
   ["GET", /^\/api\/mcp\/resource$/, () => ({ data: { resources: [], templates: [] } })],
-  ["GET", /^\/api\/agent$/, () => ({ data: ["build", "codepuppy-ask"].map((id) => ({ id, name: id, mode: "primary", hidden: false, request: { settings: {} }, permissions: [] })) })],
+  ["GET", /^\/api\/agent$/, () => ({ data: Object.entries(AGENTS).map(([id, description]) => ({ id, name: id, description, mode: "primary", hidden: false, request: { settings: {} }, permissions: [] })) })],
   ["GET", /^\/api\/(command|skill)$/, () => ({ data: [] })],
   ["GET", /^\/api\/provider\/([^/]+)$/, (_, m) => ({ data: { id: m[1], name: "Code Puppy", settings: {} } })],
   ["GET", /^\/api\/provider$/, () => ({ data: [{ id: model.providerID, name: "Code Puppy", settings: {} }] })],

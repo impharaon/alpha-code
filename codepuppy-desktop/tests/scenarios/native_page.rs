@@ -31,23 +31,24 @@ use std::time::Duration;
 
 use candidate::*;
 use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, ScheduleSpec};
-use codepuppy_contracts::entities::{AutomationId, InstallScope};
+use codepuppy_contracts::entities::AutomationId;
 use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_contracts::ports::ClockPort;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_storage::packages_db::DesiredState;
 use codepuppy_ui::Locale;
+use codepuppy_ui::Message;
 use codepuppy_ui::components::open_key;
 use codepuppy_ui::host::{ElementInfo, Env, Runtime, write_png};
 use entrypoints::*;
 use feature_automation::FeatureAction as AutomationAction;
 use feature_conversation::{COMPOSER, TIER_BUTTON};
-use feature_customization::SEARCH_KEY;
+use feature_customization::{BUILTIN_SAVE_KEY, BUILTIN_TEXT_KEY, SEARCH_KEY};
 use production::CountingKeys;
 use serde_json::{Value, json};
 use support::*;
 
-const PAGES: [&str; 27] = [
+const PAGES: [&str; 31] = [
     "home",
     "chat",
     "composer",
@@ -74,6 +75,10 @@ const PAGES: [&str; 27] = [
     "ext-package-connector",
     "ext-skill",
     "ext-agent",
+    "ext-builtin-menu",
+    "ext-builtin-text",
+    "ext-builtin-ask",
+    "ext-builtin-changed",
     "automations",
 ];
 
@@ -97,6 +102,8 @@ const COMMAND: &str = "ls -la";
 const ANSWER: &str = "文件夹里只有一份 **notes.txt**。这份周报说明了三件事：\n\n1. 原生窗口已经画出来\n2. 输入法可以组字\n3. 明暗两种外观都看过\n\n```bash\ncat notes.txt\n```";
 const WRITTEN: [&str; 2] = ["把三件事改成一段话，语气平实一点，", "最后补一句下周要做什么。"];
 const DAILY: &str = "每天汇总周报";
+/// The menu of an agent of the engine.
+const PLAN: &str = "customization/builtin/agent:plan:menu";
 
 fn main() {
     let words: Vec<String> = std::env::args().skip(1).collect();
@@ -230,6 +237,18 @@ impl App<'_> {
                 self.shows_extensions("connectors");
                 self.press(&open_key(&format!("{OFFERS}package:cloud-tasks/cloud:code-review")));
             }
+            "ext-builtin-menu" => {
+                self.shows_extensions("agents");
+                self.press(PLAN);
+            }
+            "ext-builtin-text" => {
+                self.shows_extensions("skills");
+                choose_in(&mut self.rt, "customization/builtin/command:init:menu", Message::CustomizationRewrite);
+            }
+            "ext-builtin-ask" => {
+                self.shows_extensions("agents");
+                choose_in(&mut self.rt, "customization/builtin/agent:build:menu", Message::CustomizationBan);
+            }
             _ if page.starts_with("ext-") => {
                 self.installs();
                 match page {
@@ -241,6 +260,7 @@ impl App<'_> {
                     "ext-package-connector" => self.opens("connectors", INSTALLED, "GitHub（官方，完整）"),
                     "ext-skill" => self.opens("skills", INSTALLED, "conventional-commits"),
                     "ext-agent" => self.opens("agents", INSTALLED, "code-reviewer"),
+                    "ext-builtin-changed" => self.changes_the_agents(),
                     _ => {
                         self.shows_extensions("connectors");
                         self.press(&format!("{INSTALLED}all/mcp:git:menu"));
@@ -279,6 +299,16 @@ impl App<'_> {
         self.press(&open_key(&key));
     }
 
+    /// The agents of the engine after the user hid one, switched one off and rewrote one.
+    fn changes_the_agents(&mut self) {
+        self.shows_extensions("agents");
+        choose_in(&mut self.rt, PLAN, Message::CustomizationHide);
+        choose_in(&mut self.rt, "customization/builtin/agent:explore:menu", Message::CustomizationBan);
+        choose_in(&mut self.rt, "customization/builtin/agent:general:menu", Message::CustomizationRewrite);
+        fill(&mut self.rt, BUILTIN_TEXT_KEY, "先列出步骤，再动手。");
+        self.press(BUILTIN_SAVE_KEY);
+    }
+
     /// The packages of [`HAS`], as they are after they were installed from the catalog.
     fn installs(&mut self) {
         for (id, version, is_on) in HAS {
@@ -288,6 +318,7 @@ impl App<'_> {
                 manifest["version"] = json!(version);
             }
             let mut install = packages::install(&manifest, false, false);
+            install.install_metadata_json = Some(json!({ "installChannel": { "kind": "catalog" } }).to_string());
             if !is_on {
                 install.desired_state = DesiredState::Disabled;
             }

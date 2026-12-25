@@ -122,9 +122,9 @@ export const SURFACES: Record<string, Binding> = {
     action: "CustomizationChannel",
     proof: {
       says: [
-        'press(&mut rt, "customization/tab-connectors");',
-        'press(&mut rt, "customization/refresh");',
-        'assert!(offered.len() > 10, "{offered:?}");',
+        "show_catalog(&mut rt);",
+        'assert!(offered(&rt).len() > 10, "nobody pressed anything for it:',
+        'install_offered(&mut rt, "Audio and video", &video);',
       ],
     },
     seen: ["customization/"],
@@ -243,7 +243,7 @@ export const SURFACES: Record<string, Binding> = {
       says: [
         "world.platform.state().offline = true;",
         "assert!(alert(&rt) && host.job_error(id_of(&rt)).is_some(),",
-        'assert!(!alert(&rt) && !entries(&rt, "customization/catalog").is_empty());',
+        "assert_eq!((host.job_error(id_of(&rt)), alert(&rt)), (None, false));",
       ],
     },
     seen: ["LazyEngine"],
@@ -594,13 +594,13 @@ export const IPC: Record<string, Binding> = {
   },
   "ipc.extensions": {
     action: "HostCodeSupervisor",
-    unserved: 19,
+    unserved: 16,
     proof: {
       says: [
         "answers.engine_broke(EngineGeneration::new(11), TripReason::SidecarUnexpectedExit);",
         "Some(PackageRuntimeState::Quarantined(_))",
-        'press(&mut rt, "customization/detail-reset");',
-        "assert_eq!(state_of(&host, &guard_id), Some(PackageRuntimeState::PendingReload));",
+        'press(&mut rt, "customization/detail:reset");',
+        "assert_eq!(state_of(&host, &guard_id), Some(PackageRuntimeState::Active));",
       ],
     },
     seen: ["customization/", "PackagesDb", "authorize(vec![command])", "lease.nodes"],
@@ -611,12 +611,12 @@ export const IPC: Record<string, Binding> = {
   },
   "ipc.hub-install": {
     action: "CatalogTrustV1",
-    unserved: 4,
+    unserved: 1,
     proof: {
       in: "an_extension_is_installed_from_the_chat",
       says: [
-        'press(&mut run.rt, "customization/refresh");',
-        'run.wait("the catalog", |rt| !entries(rt, "customization/catalog").is_empty());',
+        "show_packages(&mut run.rt);",
+        'run.wait("the catalog", |rt| !offered(rt).is_empty());',
         'installed(machine) == ["package:dev-kit"]',
       ],
     },
@@ -631,9 +631,9 @@ export const IPC: Record<string, Binding> = {
     proof: {
       in: "a_connector_is_imported",
       says: [
-        'fill(&mut run.rt, "customization/import-path", config.to_str().unwrap());',
-        'press(&mut run.rt, "customization/import-start");',
-        'run.wait("the connector", |rt| element(rt, "customization/installed-item").is_some());',
+        "import_from(&mut run.rt, config.to_str().unwrap());",
+        'press(&mut run.rt, "customization/consent:allow");',
+        'run.wait("the connector", |rt| !cards(rt, INSTALLED).is_empty());',
       ],
     },
     seen: ["import_file", "IMPORT_KEY"],
@@ -674,12 +674,12 @@ export const IPC: Record<string, Binding> = {
     action: "SkillConsents",
     proof: {
       says: [
-        'press(&mut rt, &action_list_key("customization/skill-consents", 0, "allow"));',
+        'press(&mut rt, "customization/skill0:allow");',
         'assert_eq!(consent(&rt, read()), "approved");',
         'assert_eq!(consent(&rt, observe(b"three")), "changed");',
       ],
     },
-    seen: ["SkillPrompt"],
+    seen: ["AllowSkill"],
     says: { justification: "状态直接从领域快照取" },
     published: /^mcp-skill-consent/,
   },
@@ -1350,7 +1350,7 @@ export const UPSTREAM: Record<Group, UpstreamBinding> = {
         "assert_eq!(begin(12), HostCodeBeginReply::Refused(HostCodeError::Quarantined));",
       ],
     },
-    seen: ["allow_consent", "begin_host_code", "customization/quarantined", "SupervisorEvent"],
+    seen: ["allow_consent", "begin_host_code", "customization/detail-crashed", "SupervisorEvent"],
     says: { hold: "host-code-supervisor", gap: "第三方插件" },
     component: "插件接口",
     consumers: [
@@ -1672,7 +1672,7 @@ export const AUTHORITIES: Record<string, Binding & { crate?: string }> = {
       in: "an_extension_is_installed_from_the_chat",
       says: [
         '("call_install", "codepuppy_hub_install", install)',
-        'press_only(&mut run.rt, "customization/request-confirm");',
+        'press_only(&mut run.rt, "customization/request:allow");',
         'installed(machine) == ["package:dev-kit"]',
       ],
     },
@@ -1738,7 +1738,7 @@ export const AUTHORITIES: Record<string, Binding & { crate?: string }> = {
     action: "set_enabled",
     proof: {
       says: [
-        'press(&mut rt, "customization/detail-enabled");',
+        "choose(&mut rt, Message::CustomizationTurnOn);",
         'assert_eq!(denied(), ["apr_1", "apr_2"]);',
         '"each is settled once"',
       ],
@@ -1753,7 +1753,7 @@ export const AUTHORITIES: Record<string, Binding & { crate?: string }> = {
       in: "a_connector_is_imported",
       says: [
         'let file = json!({ "mcpServers": { "calendar": { "command": runtime, "args": [program] } } });',
-        'run.wait("the connector", |rt| element(rt, "customization/installed-item").is_some());',
+        'run.wait("the connector", |rt| !cards(rt, INSTALLED).is_empty());',
         'assert!(run.told().contains("the user said friday"),',
       ],
     },
@@ -1826,7 +1826,7 @@ export const AUTHORITIES: Record<string, Binding & { crate?: string }> = {
     action: "prepare_runtime",
     proof: {
       says: [
-        'press(&mut rt, "customization/consent-allow");',
+        'press(&mut rt, "customization/consent:allow");',
         "HostCodeBeginReply::Refused(HostCodeError::IntegrityMismatch)",
         "HostCodeBeginReply::Refused(HostCodeError::Quarantined)",
       ],

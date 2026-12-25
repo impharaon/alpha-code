@@ -56,10 +56,16 @@ const INSTALLED: { id: string; state: ExtensionDisplayState; version?: string }[
   { id: "package:video", state: "disabled" },
   { id: "package:supabase", state: "needs_auth" },
 ]
-const PAGES = ["ext-installed", "ext-packages-installed", "ext-skills-installed", "ext-agents-installed", "ext-menu", "ext-package", "ext-package-connector", "ext-skill", "ext-agent"]
+const PAGES = ["ext-installed", "ext-packages-installed", "ext-skills-installed", "ext-agents-installed", "ext-menu", "ext-package", "ext-package-connector", "ext-skill", "ext-agent", "ext-builtin-changed"]
 
 /** 这几页画的是还没取到远端目录时的样子:用随应用带的那份,按类分组。取到之后是另一种排法,见 `ext-reached`。 */
 const UNREACHED = ["extensions", "ext-search", "ext-no-match", "ext-installed", "ext-menu", "ext-cloud"]
+
+/** 用户对内置能力改过什么。 */
+const builtinOf = (page: string) =>
+  page === "ext-builtin-changed"
+    ? { agents: { hide: ["plan"], disable: ["explore"], allow: [], override: { general: { prompt: "先列出步骤，再动手。" } } }, commands: { override: {} } }
+    : { agents: { hide: [], disable: [], allow: [], override: {} }, commands: { override: {} } }
 
 /** 指令去掉文件头之后的正文。 */
 const bodyOf = (entry: Entry) => (entry.instruction ?? []).join("").replace(/^---\n[\s\S]*?\n---\n/, "").trim()
@@ -128,5 +134,5 @@ export function installedExtensions(page: string, now: number) {
     fetchedAt: new Date(now).toISOString(), via: "direct", channel: "stable" as const,
   }
   const packageDetail = async (id: string) => views.find((view) => view.catalogId === id) ?? null
-  return { status, installed, updates, detail, catalog, packageDetail }
+  return { status, installed, updates, detail, catalog, packageDetail, builtin: builtinOf(page) }
 }

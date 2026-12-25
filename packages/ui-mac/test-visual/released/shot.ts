@@ -37,6 +37,12 @@ const hub = (channel: string, then?: string) => async (view: Page) => {
   await button(channel)(view)
   if (then) await view.locator("main, [role=region]").getByText(then, { exact: true }).first().click()
 }
+/** 内置能力 `name` 的「⋯」,再点 `then` 里的一项。 */
+const builtin = (channel: string, name: string, then?: string) => async (view: Page) => {
+  await hub(channel)(view)
+  await view.getByRole("button", { name: `系统内置 ${name} 更多` }).click()
+  if (then) await view.getByRole("menuitem", { name: then, exact: true }).click()
+}
 const searchHub = (text: string) => async (view: Page) => {
   await hub("连接器")(view)
   await view.getByPlaceholder("搜索连接器").fill(text)
@@ -70,6 +76,10 @@ const PAGES: Record<string, { go?: (view: Page) => Promise<unknown>; sees: strin
   "ext-package-connector": { go: hub("连接器", "GitHub（官方，完整）"), sees: ["部分就绪"] },
   "ext-skill": { go: hub("技能", "conventional-commits"), sees: ["指令说明"] },
   "ext-agent": { go: hub("助手", "code-reviewer"), sees: ["角色设定"] },
+  "ext-builtin-menu": { go: builtin("助手", "plan"), sees: ["恢复默认设置"] },
+  "ext-builtin-text": { go: builtin("技能", "/init", "自定义"), sees: ["保存并生效"] },
+  "ext-builtin-ask": { go: builtin("助手", "build", "禁用"), sees: ["禁用 build？"] },
+  "ext-builtin-changed": { go: hub("助手"), sees: ["已隐藏"] },
   automations: { go: button("自动化"), sees: ["每天汇总周报"] },
 }
 

@@ -275,7 +275,8 @@ fn the_file_of_the_released_client_is_read_and_a_save_leaves_what_nobody_knows_o
     members(&settings.ports.json(), "", &mut stored);
     members(&serde_json::from_str(EXAMPLE).unwrap(), "", &mut known);
     stored.retain(|path| path != "/ui/keybinds/session.new");
-    (stored.sort(), known.sort());
+    stored.sort();
+    known.sort();
     assert_eq!(stored, known);
     let reopened = service(Memory::with(&settings.ports.text().unwrap()));
     assert_eq!(reopened.read_ui().unwrap().value, next);

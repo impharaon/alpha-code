@@ -9,15 +9,18 @@ spec_version: 1
 coverage:
   - {spec_version: 2, clauses: [BR-04], evidence: "§4.8 主进程拒绝自动化解除沙盒"}
   - {spec_version: 2, clauses: [BR-04], by: DESIGN-unattended-run-permissions, evidence: "自动化一律按自动档"}
+  - {spec_version: 3, clauses: [BR-07, AC-10, AC-11, AC-12], evidence: "§4.15 步骤与许可分离，原生执行与权限 §4.1"}
 review:
-  rounds: 2
-  reviewed_sha: "d8423525ec"   # R2 审的是 d8423525ec 上的 R1 修订稿（只审改动段落）
-  verdict: "revise; R1 (agy gemini-4-neon xhigh) on d9945eb250 REVISE: 4 Blocker + 5 Major + 5 Minor, all dispositioned; R2 (agy gemini-4-neon) on d8423525ec confirmed R1 decisions and AC-05 framing, REVISE on 2 Blocker + 2 Major + 1 Minor introduced by R1, all adopted in §10; historical verdict retained; owner has authorized L3 and AC-05(a); draft spec and bounded S0 recorded 2026-11-30; freeze awaits spec + UX approval and remaining evidence"
+  rounds: 3
+  reviewed_sha: "d9022f96febc30ed39d8adb6b2fe56d7bf39fa28"
+  verdict: pass-with-notes
 owners: [owner]
-last_reviewed: 2026-11-30
+last_reviewed: 2026-12-25
 ---
 
 # DESIGN-safety-4tier-scheme-b｜四档权限与方案 B 技术设计
+
+> **当前增量（2026-12-25）**　按 v1 冻结，v2 保留。v3 的生命周期按 §4.15 解释 §4.3、§4.7、§4.8。下文“已登记”只证明通道与来源，不能单独证明本次调用仍有权解除围栏。
 
 > **规格 v1 → v2 差量（2026-12-23 登记）**　差量：只改 BR-04 括注，存着只读档的自动化任务也按自动档执行。承接：[无人值守规格](../specs/unattended-run-permissions/spec.md)及其设计。实现：随 #2000。旧端场景：`unattended-run.engine.cases.ts`。其余条款不变。§1、§2、§10 的「草稿」「待批准」「不提前冻结」是 2026-11-30 当日状态，规格 v1、v2 已先后获批。本次只登记对应关系，没有重跑场景。
 >
@@ -190,7 +193,7 @@ export type FenceDecision =
    | 子会话自己的 `session.execution.succeeded` / `failed` / `interrupted`（P-25，与 `plugin.ts:589` 同一订阅方式，按 `event.data.sessionID` 找） | 删除该子会话的绑定。覆盖后台子代理跑完、以及前台子代理被打断而跳过 `execute.after` 两种情形 |
    | 某个 Location 的 `dispose` | 不删绑定（后台子会话可能跨过一次重载，P-24）；只注销该 Location 的判定函数（§4.5） |
 
-   漏删（终止事件恰好落在某次重载的订阅空档里）的后果是该子会话之后的调用仍按驱动它的那次调用的档位判定 —— 不会高于那次调用本身，且第 3 步仍要主进程确认根会话在本代里被用户选过无沙盒（§4.8）。
+   v3 按 §4.15 处理订阅空档。重载后核对原驱动调用与子会话是否仍在执行，保留确实在途的绑定。漏收终止事件时，残留绑定不能给后续独立步骤提供档位，不能确认时不解围。
 3. 宿主向主进程请求解除（§4.8）；主进程不确认 ⇒ `fenced: not-authorized`。
 4. 否则 `fenced: false`。
 
@@ -314,11 +317,13 @@ type FenceRevisionAck = { type: "fence-revision-ack"; revision: number } | { typ
 
 ### 4.8 解除围栏的授权（渲染进程 → 主进程 → 引擎进程；既有权威：`networkEgressActivity`）
 
+> **v3 有效边界见 §4.15。** 以下是旧端消息和历史判据。仅登记过无沙盒、只增不减的集合、仅把调用标识用于日志均不能作为现行授权方案。保存原步骤的在途事实和向后续步骤继续授权是两件事。
+
 主进程的档位真源只有一份：`network-egress-activity.ts` 的 `networkEgressActivity`（P-20）。演进：
 
 ```ts
 // network-egress-activity.ts（同一个 connection 对象，按引擎代次清空）
-tiers: Map<string, RuntimeTier>            // 既有：最近一次登记，出网审批继续用它
+tiers: Map<string, RuntimeTier>            // 既有：历史值。v3 依来源步骤绑定，见联网设计 §4.10
 declaredUnsandboxed: Set<string>           // 新增：本代里登记过 unsandboxed 的会话（sessionRefKey）；只增不减，换代清空
 setTier(session, tier)                     // 既有入口；tier === "unsandboxed" 时同时加入 declaredUnsandboxed
 authorizeUnfence(session: SessionRef): Promise<{ granted: true; root: string } | { granted: false; reason: "automation" | "undeclared" | "unknown-session" }>
@@ -336,7 +341,7 @@ type UnfenceReply = { type: "codepuppy.execution.unfence.reply"; id: string; gra
 - **三个提交点都已在发给引擎之前 await 登记**（`codepuppy-composer.tsx:1968`、`use-projects.ts:485`、`session-timeline.tsx:284`），本设计只让它们也能登记 `unsandboxed`，不新增提交点。登记失败今天只告警（`network-egress.ts:25-27`）；对解除围栏而言，失败 = 根会话不在 `declaredUnsandboxed` = 本次受围栏（fail-closed），命令若因此写不进，走既有「被围栏拦下」说明。
 - **绑定到调用、不撤销（M2）**：请求带 `messageID` / `callID` 只为日志与宿主侧按调用缓存；在途的判断由 §4.3 第 2 步在引擎侧按「步骤开始时的 agent」与「子会话冻结的档位」做。用户在一轮运行中排队提交别的档位，不会把运行中的步骤或它驱动的子会话提权，也不会把在途的无沙盒步骤收回 —— 主进程这边因此不再有 `unfence-revoke`。
 - **主进程这一道守的是什么**：方案 B 下引擎进程内代码（含 I-06 进程内插件）都能直接调宿主、也能伪称自己的步骤是 unsandboxed；主进程这一道把它们能拿到无围栏执行的范围限制在**用户在本代里亲手对这个会话选过无沙盒**的会话，且自动化会话恒拒。步骤级的精度靠引擎侧判定，不靠主进程。
-- **出网审批判据（`network-egress-approval.ts:110-111`）**：`tiers.some((tier) => tier !== "allow" && tier !== "unsandboxed")` 才不自动放行；记录的 `tier` 为实际值。无沙盒会话里受代理约束的只剩进程内 webfetch / websearch（R10），它们与 allow 档同样自动放行。`network-egress-passes.ts:16` 与 `network-egress-wire.ts:40` 接受 `"allow" | "unsandboxed"`；既有记录都是 `"allow"`，无迁移。
+- **出网审批判据（当前输入取每个活动步骤快照，见联网设计 §4.10。历史位置 `network-egress-approval.ts:110-111`）**：`tiers.some((tier) => tier !== "allow" && tier !== "unsandboxed")` 才不自动放行；记录的 `tier` 为实际值。无沙盒会话里受代理约束的只剩进程内 webfetch / websearch（R10），它们与 allow 档同样自动放行。`network-egress-passes.ts:16` 与 `network-egress-wire.ts:40` 接受 `"allow" | "unsandboxed"`；既有记录都是 `"allow"`，无迁移。
 
 ### 4.9 Environment 驱动分派与文件工作进程（新 L3：`packages/core/src/environment/environment.ts`）
 
@@ -437,6 +442,15 @@ type UnfenceReply = { type: "codepuppy.execution.unfence.reply"; id: string; gra
 | 代理原值 | `server.ts:724` `originalProxies` | 已映射 |
 | 无沙盒 agent 注入与四处白名单 | `codepuppy-config-injection.ts:362,410`；P-21 四处 | 已映射 |
 
+### 4.15 档位快照与授权寿命
+
+按 [ADR-051](../decisions/ADR-051-scheme-b-subprocess-sandbox.md) 与 [四档规格 v3](../specs/safety-4tier-scheme-b/spec.md) 执行。把**当前选择**、**步骤开始时的有效档**、**一次调用的许可**分别观察，不能把会话曾经无沙盒当作永久能力。
+
+1. 在同一根会话内按有效提交顺序取值，界面草稿和迟到回显无权覆盖已提交值。新步骤（含先排队后启动）取当时最新档，绑定不可由工具自报的执行来源。改档不改写在途步骤及其驱动的子代理。独立命令子任务不属于此例外。
+2. 仅 §4.8 的七个内置交互工具可按次解围。桌面逐次核对引擎代次、根会话、来源步骤有效档、工具、调用身份和非自动化身份。要能区分同根一旧一新两个并发步骤。缺证、拒绝或超时维持原围栏，不能借旧登记、全局布尔值或另一个调用的回包解围。结束时清理对应许可，不清掉其它活动调用。
+3. 审批按请求身份一次结算。取消、撤销、账号变化和代次切换在所属范围内使待决许可失效，旧应答不得重新发布、重复执行或误清新请求。已撤销的独立授权不因步骤仍在途而复活。已经启动的进程沿用 BR-03。已持久化规则按原范围、期限、版本重核，恢复档位读取该会话已确认的用户提交。未知执行结果先对账。
+4. 原生端按[共享设计](https://github.com/impharaon/alpha-work/blob/main/docs/specs/codepuppy-native-upgrade/execution-permissions.md#41-权限生命周期)分工。复用现行协议，若现有消息无法区分两个步骤，先证明缺口，再由原协议属主成对更新生产者、消费者与契约反例。不得退化为给整台引擎或整场会话持续解围。
+
 ## 5. 数据与失败
 
 不涉及持久数据迁移：档位不落盘（P-03），`"allow"` 的值不变；出网放行记录多出 `"unsandboxed"` 一个新值，旧记录原样有效；主进程登记只在内存，profile 修订只在内存（不写任何文件，B1）。现有用户升级后，旧消息的 agent 为空 ⇒ 恢复为「自动」，行为与今天的「全部批准」逐字节相同。
@@ -455,7 +469,7 @@ type UnfenceReply = { type: "codepuppy.execution.unfence.reply"; id: string; gra
 | F10 | 引擎进程退出时还有无围栏子进程 | 沿用今天的作用域终结与进程组清理（`shell.ts` `detached` + `forceKillAfter`） |
 | F11 | ext 未装载 / 调用所在目录没有登记的判定函数（该 Location 未 `setup` 或已 `dispose`） | 一律 `fenced: no-decider`；无沙盒档的命令受围栏，按 F4 的说明路径呈现 |
 | F12 | 参数 + 环境超过 `ARG_MAX` | `spawn` 以 `E2BIG` 失败，作为派生失败上报，不降级为不包装 |
-| F13 | 子会话的终止事件落在重载的订阅空档里，绑定没删 | 该子会话之后的调用沿用驱动它那次调用的档位，不会更高；第 3 步主进程确认照做（§4.3 末段）。同一子会话再被子代理续跑时覆盖 |
+| F13 | 子会话终止事件落在重载订阅空档 | 按 §4.15 对账。当前在途调用可保留原档，结束后的残留绑定不再生效。提交降档后新步骤不得解围，测试需同时保留真正未结束的子代理正例 |
 | F14 | 子代理调用失败或前台完成 / 转入后台 / 被打断 | 失败或前台完成：`execute.after` 删；转入后台：保留到子会话终止事件；被打断（跳过 `execute.after`）：子会话的 `interrupted` 事件删（§4.3 表） |
 
 **落地原子性（决定，不是顺序计划）：**
@@ -485,7 +499,7 @@ type UnfenceReply = { type: "codepuppy.execution.unfence.reply"; id: string; gra
 
 - **上游接管（ADR-029 / ADR-048）**：`environment.ts` 是新的 L3 —— Environment 是唯一同时握着「文件实现」与「派生器」、又被所有内置文件工具使用的点（P-05），插件钩子到不了它；不接管它就只能在每个内置文件工具里加判定（多份接管，且必然写路径替身）。`tool.ts`、`shell.ts`、`adapter.ts` 是既有接管内扩展（`adapter.ts` 已在 `UPSTREAM_EXCLUDES`，`north-star-guard.sh:126`）。FSUtil 适配器是 L1 构建期替换（磁盘上的 `util/src/fs-util.ts` 一字不动），不进 `UPSTREAM_EXCLUDES`。同一变更里登记 `north-star-guard.sh` 的 `UPSTREAM_EXCLUDES`（仅 `environment.ts` 一行）与权威登记册（新条目 `execution-fence-scope`：机制 = 本设计 §4.4/§4.6/§4.9/§4.10，证明 = U-3 的原语覆盖测试 + 文件工作进程拒读 C1 + §4.10 软链用例 + 撤掉地板 / 适配器的反向臂）。接管授权与威胁边界已登记于 [ADR-051](../../docs/decisions/ADR-051-scheme-b-subprocess-sandbox.md)；守卫与权威册随实现提交。
 - **威胁边界的移动（方案 B 的本质代价，如实写进 ADR）**：今天内核边界是「引擎进程」；方案 B 后内核边界是「由模型或仓库驱动的执行单元」—— 子进程、受围栏文件工作进程，以及经 FSUtil 适配器的引擎读写盘。引擎进程内直接调用 `node:fs` 与网络的代码（上游引擎里登记在清单上的固定位置访问、ext、进程内第三方 JS）不再受内核约束：凭据存放点与受保护配置对这部分代码只靠清单守卫与「它不去读写」，出网对进程内代码只靠全局代理约定。由模型驱动的路径（shell、文件工具、MCP、扩展子进程、按模型或仓库给出的路径读写盘）在自动 / 请求审批 / 只读三档仍由内核判定。这正是 U-50 选定的「引擎主进程本身不全局套 Seatbelt」。
-- **安全面不变量**：①除 `session-tool` 外没有任何来源能被判为不受围栏（类型保证）；②作用域只在白名单内置工具体里存在，其它工具与内部钩子里恒为空（§4.4 显式清空）；③地板对没有有效凭证的派生恒包围栏，profile 只走参数、不在任何可写盘上（运行期保证，U-3 证明）；④不受围栏需要主进程确认「用户在本代里对这个会话亲手选过无沙盒」，自动化会话恒被拒；⑤受围栏三档的内置文件操作与引擎按路径的读写盘由内核判定；⑥输出遮盖与凭据保管不依赖派生方式。
+- **安全面不变量**：①除 `session-tool` 外没有任何来源能被判为不受围栏（类型保证）；②作用域只在白名单内置工具体里存在，其它工具与内部钩子里恒为空（§4.4 显式清空）；③地板对没有有效凭证的派生恒包围栏，profile 只走参数、不在任何可写盘上（运行期保证，U-3 证明）；④不受围栏需要主进程按 §4.15 确认本次调用仍有有效的无沙盒步骤依据，自动化会话恒被拒；⑤受围栏三档的内置文件操作与引擎按路径的读写盘由内核判定；⑥输出遮盖与凭据保管不依赖派生方式。
 - **Scope 14 Phase 2 的关系**：`ExecutionLifecycleHost` 就是 Phase 2 的同名 SPI 的第一个实现；Phase 2 合包时它的实现从 ui-mac sidecar 模块搬进 `@codepuppy/engine-host`，`util` 的槽位与契约不变。本设计不等 Phase 2。
 - **架构约束**：不新增 `experimental.*` 依赖；前后端只走 SDK（档位登记是 renderer→main IPC，不是引擎接口）；平台差异只在 §4.13 的平台实现里（ADR-026）。
 - **被否决的替代**：
@@ -500,6 +514,7 @@ type UnfenceReply = { type: "codepuppy.execution.unfence.reply"; id: string; gra
   - *执行来源类型放 schema、文件类型从 core 引*（R1 稿）：util 在依赖图最底层（P-23），引 core 成环；镜像类型放 util，core 的 `Files` 结构上可赋给它。
   - *进程内只登记一个判定函数、重复登记抛错*（R1 稿）：每个 Location 都跑一次 `setup`（P-24），第二个项目即崩；按目录登记、可替换、随 `dispose` 注销。
   - *PTY 在 `package-manager-pty.ts` 里包、钩子按调用方文件名排除*（R1 稿）：打包后同在一个 chunk（P-26），文件名判据失配即二次包装；只在 `Module._load` 包一次。
+  - **v3 修订**　以下否决仍适用于仅信任引擎自报的纪元。原先把核对粒度止于根会话的取舍由 §4.15 接替。桌面用已确认的提交与活动调用关联复核，引擎仍负责可信来源和产品策略，不声称能隔离进程内任意代码。
   - *主进程按「每次提交的纪元」核对调用属于哪一轮*：引擎进程内代码能伪称任何纪元，主进程核对纪元不比「会话是否登记过无沙盒」多挡任何东西；步骤精度放在引擎侧判定。
 
 ## 8. 拆分决定
@@ -512,6 +527,8 @@ type UnfenceReply = { type: "codepuppy.execution.unfence.reply"; id: string; gra
 
 ## 10. 裁决与审查结论
 
+§4.15 取代 §4.3、§4.8、旧 F13、§6 和下方历史记录里允许只靠残留绑定或本代曾登记来解围的部分。按调用保留在途语义，结束后不沿用。单独自报步骤号仍不足以证明授权。
+
 | 送审前裁决 | 依据与适用版本 |
 | --- | --- |
 | R1 按字面实现方案 B：引擎进程不再自套围栏，围栏下沉到每个子进程 | U-50 owner 原话「方案 B：沙盒下沉到子进程（会话级零重启切换）选择方案b」；P-02 |
@@ -519,7 +536,7 @@ type UnfenceReply = { type: "codepuppy.execution.unfence.reply"; id: string; gra
 | R3 受围栏三档的内置文件操作交给受围栏文件工作进程，不写路径判定 | P-05、`process-fence-profile.ts:37-45`、SPEC-stored-credentials-fence 的变体用例 |
 | R4（R1 取代）档位载体：渲染端仍是每条消息的 agent；引擎端按「调用所在步骤开始时的 agent」与「子会话被子代理调用驱动时冻结的档位」判定，不读会话当前 agent；新增 `codepuppy-unsandboxed` | P-03（2.x 会话级 `switchAgent` + 忙时并入本轮）、P-22；R0 的「只看每条消息的 agent」与 2.x 不符 |
 | R5（R1 修订）子会话继承驱动它的那次子代理调用的档位，在调用期间冻结；不经子代理工具建的子会话受围栏 | P-22；避免排队改档把在途子会话提权 |
-| R6（R1 修订）解除围栏需主进程确认「本代里用户对该根会话亲手登记过无沙盒」，自动化会话恒拒；主进程档位真源 = `networkEgressActivity`，不另建 | P-12、P-20 |
+| R6（v3 更新）解围按 §4.15 复核当前调用，原有根会话登记只是必要条件，自动化恒拒。复用主进程档位真源 | P-12、P-20，补 AC-10～12 |
 | R7 运行期放行从「给引擎进程签扩展」改为「推送 profile 修订」，ack 在新工作进程就绪之后，裁后逐条校验存活 | P-10；已在跑的子进程不随之放宽，AC-05 末句按 owner 2026-11-30 选 (a)，见 v10 |
 | R8 第三方扩展与 Location 共享进程在类型上只能受围栏 | I-09 原文「强制第三方扩展子进程在任意会话档位下始终运行在沙盒内」 |
 | R9 无沙盒 agent 去掉 `external_directory` 与 `*.env` 询问，保留 `doom_loop`；四处既有白名单认它 | O2；P-21；doom_loop 归 I-70（pending） |
@@ -575,3 +592,11 @@ type UnfenceReply = { type: "codepuppy.execution.unfence.reply"; id: string; gra
 | 同上 | 同上 | **R2-M1** 后台、嵌套、被打断的子代理绑定：采纳 | §4.3 绑定表生命周期表与递归 `tierOf`；F13、F14；P-25；R18 | 订阅空档漏删的后果登记为 F13（不高于驱动调用的档位，仍过主进程确认） |
 | 同上 | 同上 | **R2-M2** 打包态 PTY 二次包装：采纳 | §4.6 PTY 只在 `Module._load` 包一次、`WeakMap` 去重，`package-manager-pty.ts` 不改；U-3 加「`sandbox-exec` 恰好一次」；P-26；R19 | — |
 | 同上 | 同上 | **R2-m1** `tool.ts` 内置判据不实：采纳（选「判据写实 + 顶替归 F9」，不在 `add` 里拒同名） | §4.4 判据；F9 扩写；P-27；R20 | `add` 拒同名不做：内置与第三方插件装载先后未核实，且挡不住 `update` 顶替 |
+
+### 2026-12-25 权限增量审查
+
+输入为 alpha-work 7e5b465 和 alpha-code d9022f96fe，沿用原规格冻结点。Claude Opus 指出有效映射但终点不可见时可能误拦、残留子会话绑定可能继续解围。AGY 超时且恢复未返回报告，同轮由独立 Codex 会话补审，发现联网活动可能被同根会话新档覆盖。三项在原稿均可复现。已明确适用条件与不可见边界，按步骤、工具与调用核对，并补齐三个矩阵反例。七项观察留在 INT-safety I-96～102。仅核对文档，真实结果归 #366。
+
+上轮冻结审查 d8423525ec 的原记录保留如下。
+
+> revise; R1 (agy gemini-4-neon xhigh) on d9945eb250 REVISE: 4 Blocker + 5 Major + 5 Minor, all dispositioned; R2 (agy gemini-4-neon) on d8423525ec confirmed R1 decisions and AC-05 framing, REVISE on 2 Blocker + 2 Major + 1 Minor introduced by R1, all adopted in §10; historical verdict retained; owner has authorized L3 and AC-05(a); draft spec and bounded S0 recorded 2026-11-30; freeze awaits spec + UX approval and remaining evidence

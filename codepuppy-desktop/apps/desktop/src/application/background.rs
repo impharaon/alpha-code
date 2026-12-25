@@ -6,12 +6,14 @@
 //! identity each ledger is looked at once more, on its own lane behind every older job, and that publishes
 //! what those were not allowed to: the desk by the fence advance itself, the automations and the extensions
 //! by [`HostCore::reread_ledgers`].
+//!
+//! A lane by itself is the kernel's ([`Kernel::lane`]). What waits here for all of them is the host's: what a use case
+//! hands on once its job ended is work for another lane.
 
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use super::kernel::HostLane;
 use super::*;
 use crate::shell::SystemAsk;
 
@@ -52,44 +54,6 @@ impl Drop for ScheduleTicker {
 }
 
 impl HostCore {
-    pub(super) const fn lane(&mut self, name: LaneName) -> &mut HostLane {
-        match name {
-            LaneName::Host => &mut self.kernel.lanes.host,
-            LaneName::Request(at) => &mut self.kernel.lanes.request[at as usize],
-            LaneName::Decision => &mut self.kernel.lanes.decision,
-            LaneName::Automation => &mut self.kernel.lanes.automation,
-            LaneName::Prompt => &mut self.kernel.lanes.prompt,
-            LaneName::Command(at) => &mut self.kernel.lanes.command[at as usize],
-            LaneName::Control => &mut self.kernel.lanes.control,
-            LaneName::Account => &mut self.kernel.lanes.account,
-            LaneName::Cloud => &mut self.kernel.lanes.cloud,
-            LaneName::Files => &mut self.kernel.lanes.files,
-            LaneName::Folder => &mut self.kernel.lanes.folder,
-            LaneName::Terminal => &mut self.kernel.lanes.terminal,
-            LaneName::Engine => &mut self.kernel.lanes.engine,
-            LaneName::ConnectorSignIn => &mut self.kernel.lanes.connector_sign_in,
-            LaneName::ExtensionIo => &mut self.kernel.lanes.extension_io,
-            LaneName::Models => &mut self.kernel.lanes.models,
-            LaneName::Update => &mut self.kernel.lanes.update,
-        }
-    }
-
-    /// Whether anything of the account is on its way, or what came of it is not kept yet.
-    pub(super) fn is_fetching(&self) -> bool {
-        let lanes = &self.kernel.lanes;
-        [&lanes.account, &lanes.cloud, &lanes.host].into_iter().any(|lane| lane.pending() > 0)
-    }
-
-    /// Whether a lane has work that may write something. A look-up does not, however long it takes, nor does
-    /// what draws the screens of the terminals or asks a provider of models, and an update writes nowhere near the
-    /// data root.
-    pub(super) fn has_writes(&mut self) -> bool {
-        let writes = |lane: &LaneName| {
-            !matches!(lane, LaneName::Request(_) | LaneName::Terminal | LaneName::Models | LaneName::Update)
-        };
-        LaneName::ALL.into_iter().filter(writes).any(|lane| self.lane(lane).pending() > 0)
-    }
-
     /// Waits for every prompt on its way, then for every other queued job and for what the start
     /// still restores. For a data clear, tests and shutdown: engine events use
     /// [`Self::finish_jobs`], so a slow prompt never holds them up.
@@ -106,7 +70,7 @@ impl HostCore {
         self.finish_warm_up();
         let sends = [LaneName::Prompt].into_iter().chain(LaneName::COMMANDS).chain([LaneName::Control]);
         for lane in sends.filter(awaited) {
-            let ended = self.lane(lane).finish();
+            let ended = self.kernel.lane(lane).finish();
             self.absorb_jobs(ended);
         }
         self.finish_engine_reads();
@@ -120,10 +84,12 @@ impl HostCore {
         self.unsent_is_due();
         // The cloud lane, what a job that ended handed to another lane, and what a message waited for.
         let awaited = || LaneName::ALL.into_iter().filter(awaited);
-        while self.finish_waiting_sends() || self.store_unsent() || awaited().any(|lane| self.lane(lane).pending() > 0)
+        while self.finish_waiting_sends()
+            || self.store_unsent()
+            || awaited().any(|lane| self.kernel.lane(lane).pending() > 0)
         {
             for lane in awaited() {
-                let ended = self.lane(lane).finish();
+                let ended = self.kernel.lane(lane).finish();
                 self.absorb_jobs(ended);
             }
             self.finish_jobs();
@@ -153,7 +119,7 @@ impl HostCore {
         for _ in 0..2 {
             let owed = self.reread_ledgers();
             for lane in [LaneName::Automation, LaneName::Host] {
-                let ended = self.lane(lane).finish();
+                let ended = self.kernel.lane(lane).finish();
                 self.absorb_jobs(ended);
             }
             if !owed {
@@ -195,7 +161,7 @@ impl DesktopHost {
         }
         let mut changed = core.absorb_settings();
         for lane in LaneName::ALL {
-            let ended = core.lane(lane).drain();
+            let ended = core.kernel.lane(lane).drain();
             changed |= core.absorb_jobs(ended);
         }
         core.begin_look_ups();

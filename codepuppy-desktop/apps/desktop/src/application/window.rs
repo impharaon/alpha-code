@@ -281,7 +281,7 @@ impl DesktopHost {
                 return self.automation_action(window, AutomationAction::RunNow(id));
             }
             CommandRoute::ToggleTheme => {
-                self.core.borrow_mut().switch_scheme(window)?;
+                self.core.borrow_mut().own::<SettingsScope>().switch_scheme(window)?;
             }
             CommandRoute::SignIn => {
                 let edition = self.core.borrow().account.edition();
@@ -305,7 +305,7 @@ impl DesktopHost {
                 let WindowSummary { locale, .. } = self.window(window).ok_or(HostError::UnknownWindow)?;
                 // It looks like what is saved; the switch of the window it was opened from is of that one only.
                 let opened = self.open_window_with(FIRST_PAGE, locale, None).window();
-                self.core.borrow_mut().keep_unsaved_scheme(window, opened);
+                self.core.borrow_mut().own::<SettingsScope>().keep_unsaved_scheme(window, opened);
             }
             CommandRoute::NewChat => return self.go_to_new_chat(window),
             CommandRoute::Trail(step) => return self.go_along(window, step),
@@ -313,7 +313,7 @@ impl DesktopHost {
             CommandRoute::FullScreen => self.core.borrow_mut().windows.ask_system(window, SystemAsk::FullScreen),
             CommandRoute::CheckForUpdates => return self.core.borrow_mut().ask_for_updates(window),
             CommandRoute::ExportLogs => return self.core.borrow_mut().export_logs(window),
-            CommandRoute::ClearData => return self.core.borrow_mut().ask_what_to_clear(window),
+            CommandRoute::ClearData => return self.core.borrow_mut().own::<ClearScope>().ask_what_to_clear(window),
         }
         Ok(())
     }

@@ -124,7 +124,7 @@ impl HostCore {
                     return Some(page);
                 }
                 let page = status_binding::greeted(page);
-                if self.is_configuration_broken() { status_binding::unconfigured(page) } else { page }
+                if self.settings.is_configuration_broken() { status_binding::unconfigured(page) } else { page }
             }
             Surface::Models => match page? {
                 PresentedPage::Providers(props) => feature_models::providers::view(props),
@@ -203,7 +203,7 @@ impl DesktopHost {
                 Some(DialogPress::Cancel) => self.core.borrow_mut().leave_dialog(window),
                 Some(DialogPress::AskToClear(level)) => self.core.borrow_mut().ask_to_clear(window, level),
                 Some(DialogPress::Clear(level)) => self.clear_as_asked(window, level),
-                Some(DialogPress::ClearNothing) => self.core.borrow_mut().clear_nothing(window),
+                Some(DialogPress::ClearNothing) => self.core.borrow_mut().own::<ClearScope>().clear_nothing(window),
                 None => Ok(()),
             },
             Place::Palette => self.palette_intent(window, intent),

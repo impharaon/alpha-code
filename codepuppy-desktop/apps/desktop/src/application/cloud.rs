@@ -2084,6 +2084,7 @@ mod tests {
         let expires = UtcTimestamp::from_epoch_millis(now.epoch_millis() + 3_600_000);
         let token = |name: &str| AccessToken::new(Redacted::new(name.to_owned()), expires).unwrap();
         let credentials = IssuedCredentials {
+            issued_at: now,
             platform: PlatformPurposeScope::ROUTE_BUNDLE
                 .into_iter()
                 .map(|scope| (scope, token(scope.wire())))

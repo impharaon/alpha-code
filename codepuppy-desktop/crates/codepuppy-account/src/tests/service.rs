@@ -345,7 +345,7 @@ fn a_cold_start_restores_the_stored_identity_tokens_keys_and_discovery() {
         epoch,
         identity: identity("a"),
         edition: Some(Edition::Cn),
-        table: CredentialTable::from_issued(issued("a", at(900_000), true)).unwrap(),
+        table: CredentialTable::from_issued(issued("a", at(900_000), true), at(0)).unwrap(),
     };
     let mut byok = ByokKeyTable::default();
     byok.set(ProviderId::new("deepseek").unwrap(), secret("sk-restored")).unwrap();
@@ -1103,7 +1103,7 @@ fn a_website_that_refuses_the_credentials_is_asked_once_more_with_renewed_ones()
 
 /// What a run that ended under `epoch` left of the sign-in of `tag`.
 fn left_of(tag: &str, epoch: AccountEpoch, over_before: Option<AccountEpoch>) -> RestoredAccount {
-    let table = CredentialTable::from_issued(issued(tag, at(900_000), true)).unwrap();
+    let table = CredentialTable::from_issued(issued(tag, at(900_000), true), at(0)).unwrap();
     let auth = StoredAuth { epoch, identity: identity(tag), edition: None, table };
     RestoredAccount { auth: Some(auth), over_before, ..RestoredAccount::default() }
 }

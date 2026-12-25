@@ -148,7 +148,8 @@ impl CredentialRevision {
     }
 }
 
-/// One access token and the instant it stops being usable.
+/// One access token and the instant it stops being usable: by the clock of its issuer as it is issued, and by that
+/// of this machine once it is held.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AccessToken {
     pub access_token: Redacted<String>,
@@ -172,6 +173,9 @@ impl AccessToken {
 /// Credentials issued at sign-in or renewal. Raw tokens only ever exist inside `Redacted`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IssuedCredentials {
+    /// When they were issued. This and the ends of the tokens are told by the clock of the issuer, and the clock of
+    /// this machine may show another time.
+    pub issued_at: UtcTimestamp,
     /// The platform bundle: exactly [`PlatformPurposeScope::ROUTE_BUNDLE`].
     pub platform: BTreeMap<PlatformPurposeScope, AccessToken>,
     /// The archive credential, when the issuer granted one; absent means none is held.
@@ -184,11 +188,18 @@ pub struct IssuedCredentials {
 pub struct CredentialTable {
     tokens: BTreeMap<TokenPurpose, AccessToken>,
     refresh_token: Option<Redacted<String>>,
+    /// When they were received, by the clock of this machine at that time.
+    received_at: Option<UtcTimestamp>,
 }
 
 impl CredentialTable {
-    /// Validates an issued bundle as a whole; on any error nothing is accepted.
-    pub fn from_issued(issued: IssuedCredentials) -> Result<Self, CredentialError> {
+    /// Validates an issued bundle as a whole; on any error nothing is accepted. Each token is good for as long as
+    /// the issuer gave it, counted from `received_at` on the clock of this machine.
+    pub fn from_issued(issued: IssuedCredentials, received_at: UtcTimestamp) -> Result<Self, CredentialError> {
+        let ends_at = |told: UtcTimestamp| {
+            let lifetime_ms = told.epoch_millis().saturating_sub(issued.issued_at.epoch_millis());
+            UtcTimestamp::from_epoch_millis(received_at.epoch_millis().saturating_add(lifetime_ms))
+        };
         if issued.refresh_token.expose_secret().trim().is_empty() {
             return Err(CredentialError::EmptyRefreshToken);
         }
@@ -202,12 +213,18 @@ impl CredentialTable {
         }
         let mut tokens = BTreeMap::new();
         for (scope, token) in issued.platform {
-            tokens.insert(TokenPurpose::platform(scope), AccessToken::new(token.access_token, token.expires_at)?);
+            tokens.insert(
+                TokenPurpose::platform(scope),
+                AccessToken::new(token.access_token, ends_at(token.expires_at))?,
+            );
         }
         if let Some(archive) = issued.archive {
-            tokens.insert(TokenPurpose::ArchiveAccess, AccessToken::new(archive.access_token, archive.expires_at)?);
+            tokens.insert(
+                TokenPurpose::ArchiveAccess,
+                AccessToken::new(archive.access_token, ends_at(archive.expires_at))?,
+            );
         }
-        Ok(Self { tokens, refresh_token: Some(issued.refresh_token) })
+        Ok(Self { tokens, refresh_token: Some(issued.refresh_token), received_at: Some(received_at) })
     }
 
     /// The token for exactly `purpose`, refused when absent or expired at `now`.
@@ -237,6 +254,10 @@ impl CredentialTable {
         platform.map(|(_, token)| token.expires_at).min()
     }
 
+    pub const fn received_at(&self) -> Option<UtcTimestamp> {
+        self.received_at
+    }
+
     pub fn is_empty(&self) -> bool {
         self.tokens.is_empty() && self.refresh_token.is_none()
     }
@@ -252,6 +273,7 @@ impl CredentialTable {
     pub fn from_stored(
         tokens: BTreeMap<TokenPurpose, AccessToken>,
         refresh_token: Redacted<String>,
+        received_at: Option<UtcTimestamp>,
     ) -> Result<Self, CredentialError> {
         if refresh_token.expose_secret().trim().is_empty() {
             return Err(CredentialError::EmptyRefreshToken);
@@ -260,7 +282,7 @@ impl CredentialTable {
         for (purpose, token) in tokens {
             checked.insert(purpose, AccessToken::new(token.access_token, token.expires_at)?);
         }
-        Ok(Self { tokens: checked, refresh_token: Some(refresh_token) })
+        Ok(Self { tokens: checked, refresh_token: Some(refresh_token), received_at })
     }
 }
 

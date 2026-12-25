@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use codepuppy_contracts::entities::{AccountEpoch, CloudAuthMode};
 use codepuppy_contracts::models::ProviderId;
-use codepuppy_contracts::ports::ClockPort;
+use codepuppy_contracts::ports::{ClockPort, MonotonicInstant};
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, Redacted, UtcTimestamp};
 use codepuppy_contracts::settings::EndpointOverridesV1;
 
@@ -212,6 +212,8 @@ struct State {
     next_ticket: u64,
     /// When the credentials are renewed although nobody was refused.
     plan: RenewalPlan,
+    /// Since when the credentials are held, on both clocks.
+    held_since: (UtcTimestamp, MonotonicInstant),
 }
 
 impl State {
@@ -227,9 +229,10 @@ impl State {
         self.plan = RenewalPlan::default();
     }
 
-    /// Holds the credentials of `table`, issued at `now`.
-    fn hold(&mut self, table: CredentialTable, now: UtcTimestamp) {
-        self.plan.issued(now, table.platform_ends_at());
+    /// Holds the credentials of `table`, received at `now`.
+    fn hold(&mut self, table: CredentialTable, now: (UtcTimestamp, MonotonicInstant)) {
+        self.held_since = now;
+        self.plan.issued(now.0, table.platform_ends_at());
         self.credentials = table;
         self.generation = self.generation.next();
     }
@@ -382,6 +385,7 @@ impl AccountService {
                 renewal: None,
                 next_ticket: 0,
                 plan: RenewalPlan::default(),
+                held_since: (UtcTimestamp::from_epoch_millis(0), MonotonicInstant::from_nanos(0)),
             }),
             settled: Condvar::new(),
         }
@@ -389,6 +393,19 @@ impl AccountService {
 
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn both_clocks(&self) -> (UtcTimestamp, MonotonicInstant) {
+        (self.clock.now_utc(), self.clock.monotonic())
+    }
+
+    /// The time the ends of the credentials that are held are compared with. The clock of the machine can be set
+    /// back while they are held, and the other one stands still while it sleeps: whichever says that more time has
+    /// passed since their receipt counts.
+    fn time_for(&self, state: &State) -> UtcTimestamp {
+        let ((now, instant), (since, held)) = (self.both_clocks(), state.held_since);
+        let passed_ms = i64::try_from(instant.saturating_elapsed_since(held) / 1_000_000).unwrap_or(i64::MAX);
+        now.max(UtcTimestamp::from_epoch_millis(since.epoch_millis().saturating_add(passed_ms)))
     }
 
     fn applied(&self, state: &State, persisted: Persisted) -> Applied {
@@ -446,6 +463,9 @@ impl AccountService {
                     state.identity = Some(stored.identity);
                     state.edition = stored.edition;
                     state.credentials = stored.table;
+                    state.held_since = self.both_clocks();
+                    let (now, received_at) = (state.held_since.0, state.credentials.received_at());
+                    state.plan.resumed(now, received_at);
                     state.generation = state.generation.next();
                     state.revision = state.revision.next();
                     state.auth = AuthState::SignedIn;
@@ -554,7 +574,8 @@ impl AccountService {
     /// Commits a sign-in (or an account switch) whose exchange was issued under `expected_epoch`.
     /// A new epoch begins and the previous identity's tokens, discovery and renewals go with it.
     pub fn complete_sign_in(&self, expected_epoch: AccountEpoch, grant: SignInGrant) -> Result<Applied, DomainError> {
-        let table = CredentialTable::from_issued(grant.credentials)?;
+        let received = self.both_clocks();
+        let table = CredentialTable::from_issued(grant.credentials, received.0)?;
         let mut state = self.state();
         if state.epoch != expected_epoch {
             return Err(DomainError::StaleEpoch);
@@ -564,7 +585,7 @@ impl AccountService {
         state.identity = Some(grant.identity);
         state.auth = AuthState::SignedIn;
         state.edition = grant.edition;
-        state.hold(table, self.clock.now_utc());
+        state.hold(table, received);
         self.accept_discovery(&mut state, grant.discovery);
         let persisted = self.store_auth(&mut state);
         Ok(self.applied(&state, persisted))
@@ -624,9 +645,8 @@ impl AccountService {
 
     /// The credential for exactly `purpose`, refused when absent or expired.
     pub fn credential_for(&self, purpose: TokenPurpose) -> Result<CredentialLease, DomainError> {
-        let now = self.clock.now_utc();
         let state = self.state();
-        let token = state.credentials.token_for(purpose, now)?.clone();
+        let token = state.credentials.token_for(purpose, self.time_for(&state))?.clone();
         Ok(CredentialLease { epoch: state.epoch, generation: state.generation, purpose, token })
     }
 
@@ -656,7 +676,8 @@ impl AccountService {
         state.next_ticket = state.next_ticket.saturating_add(1);
         let ticket_id = RenewalTicketId(state.next_ticket);
         state.renewal = Some(ticket_id);
-        state.plan.asked(self.clock.now_utc());
+        let now = self.time_for(&state);
+        state.plan.asked(now);
         Ok(RenewalAction::Initiate { ticket_id, refresh_token })
     }
 
@@ -677,8 +698,10 @@ impl AccountService {
         state.renewal.take_if(|open| *open == ticket_id).ok_or(DomainError::UnknownRenewalTicket)?;
         match outcome {
             RenewalOutcome::Renewed { credentials, discovery } => {
-                let table = CredentialTable::from_issued(credentials).inspect_err(|_| state.plan.was_useless())?;
-                state.hold(table, self.clock.now_utc());
+                let received = self.both_clocks();
+                let table =
+                    CredentialTable::from_issued(credentials, received.0).inspect_err(|_| state.plan.was_useless())?;
+                state.hold(table, received);
                 state.revision = state.revision.next();
                 self.accept_discovery(&mut state, discovery);
                 let persisted = self.store_auth(&mut state);
@@ -726,11 +749,10 @@ impl AccountService {
     /// What [`Self::renew`] is asked with as soon as the credentials that are held are to be renewed ahead of
     /// their end; `None` until then, and while somebody renews them already.
     pub fn renewal_due(&self) -> Option<(AccountEpoch, CredentialGeneration)> {
-        let now = self.clock.now_utc();
         let state = self.state();
         let ends_at = state.credentials.platform_ends_at()?;
         let can_renew = state.auth == AuthState::SignedIn && state.credentials.refresh_token().is_some();
-        let is_due = can_renew && state.renewal.is_none() && state.plan.is_due(now, ends_at);
+        let is_due = can_renew && state.renewal.is_none() && state.plan.is_due(self.time_for(&state), ends_at);
         is_due.then_some((state.epoch, state.generation))
     }
 
@@ -912,12 +934,11 @@ impl AccountService {
         manual: &EndpointOverridesV1,
     ) -> Result<ModelAccess, DomainError> {
         let purpose = TokenPurpose::platform(PlatformPurposeScope::ModelInvoke);
-        let now = self.clock.now_utc();
         let state = self.state();
         if state.epoch != epoch {
             return Err(DomainError::StaleEpoch);
         }
-        let token = state.credentials.token_for(purpose, now).ok();
+        let token = state.credentials.token_for(purpose, self.time_for(&state)).ok();
         let platform = token.zip(self.route(&state, process, manual).ok()).map(|(token, route)| PlatformModels {
             base_url: route.model_route().base_url,
             credential: token.access_token.clone(),

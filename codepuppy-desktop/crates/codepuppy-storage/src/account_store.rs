@@ -293,6 +293,7 @@ fn encode_auth(
         })),
         "edition": edition.map(edition_wire),
         "refresh_token": table.refresh_token().map(|token| token.expose_secret().clone()),
+        "received_at_ms": table.received_at().map(|at| at.epoch_millis()),
         "tokens": tokens,
     })
 }
@@ -316,7 +317,8 @@ fn decode_auth(value: &Value) -> Option<StoredAuth> {
         tokens.insert(purpose, AccessToken::new(access, expires_at).ok()?);
     }
     let refresh = Redacted::new(value.get("refresh_token")?.as_str()?.to_owned());
-    let table = CredentialTable::from_stored(tokens, refresh).ok()?;
+    let received_at = value.get("received_at_ms").and_then(Value::as_i64).map(UtcTimestamp::from_epoch_millis);
+    let table = CredentialTable::from_stored(tokens, refresh, received_at).ok()?;
     Some(StoredAuth { epoch: AccountEpoch::new(value.get("epoch")?.as_u64()?), identity, edition, table })
 }
 

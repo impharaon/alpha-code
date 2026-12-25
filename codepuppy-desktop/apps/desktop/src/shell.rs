@@ -34,6 +34,7 @@ use codepuppy_ui::{
 use feature_settings::SettingsTextField;
 
 use crate::application::background::TICK_EVERY;
+use crate::application::cloud::tasks::TaskKey;
 use crate::application::pages::Place;
 use crate::application::system::broken::{Step, holds_a_page, instead_of, unless_it_fails};
 use crate::application::{DesktopHost, Frame, LinkOutcome, OpenFrame};
@@ -69,6 +70,8 @@ pub(crate) enum SystemAsk {
     CopyPicture(Vec<u8>),
     /// The user chooses a folder, beginning in `start`.
     ChooseFolder { start: Option<PathBuf> },
+    /// The user chooses the folder for what this task in the cloud makes.
+    TaskFolder(TaskKey),
     /// The user says where a copy of `file` goes, which is called `name` to begin with.
     SaveCopy { file: codepuppy_workspace::DraftKey, name: String },
     /// The user says where a file called `name` goes, and it holds `text`.
@@ -952,6 +955,19 @@ impl WindowShell {
             }
             SystemAsk::Reveal(key) => tx.scroll_into_view(key),
             SystemAsk::FullScreen => tx.toggle_full_screen(),
+            // The form it is for goes on as if none was chosen.
+            SystemAsk::TaskFolder(task) if self.has_dialog => {
+                self.host.task_folder_chosen(self.window, task, Ok(None));
+            }
+            SystemAsk::TaskFolder(task) => {
+                let title = I18nCatalog::new(locale).text(Message::CloudTaskFolder).to_owned();
+                self.has_dialog = true;
+                let options = FileDialogOptions { title, ..FileDialogOptions::default() };
+                tx.open_folder(options, move |shell: &mut Self, chosen, _| {
+                    shell.has_dialog = false;
+                    shell.host.task_folder_chosen(shell.window, task, chosen.map_err(|error| error.kind()));
+                });
+            }
             SystemAsk::Quit => tx.quit(),
             SystemAsk::ChooseFolder { .. }
             | SystemAsk::SaveCopy { .. }

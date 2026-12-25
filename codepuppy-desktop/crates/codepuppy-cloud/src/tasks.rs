@@ -1,0 +1,212 @@
+//! What a cloud ability of the catalog asks for before it runs, and the task it becomes. The signed
+//! definition decides both: a described form (`fields`, `packages/codepuppy-kernel/src/plugin-package.ts`)
+//! names every field with its bounds, the older one (`inputContract`) only which texts the ability takes.
+
+use std::collections::BTreeMap;
+
+use codepuppy_contracts::entities::{CanonicalDirectory, SessionId};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+/// The ability that checks changes of code; it takes them from a project and not from a field.
+pub const CODE_REVIEW: &str = "code-review";
+/// The ability that writes an Office document. Which one is what the entry is called.
+const OFFICE: &str = "office-report";
+
+/// How a field is filled in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TaskControl {
+    Text {
+        /// It takes several lines.
+        is_long: bool,
+        /// How many letters it takes at least and at the most.
+        least: usize,
+        most: Option<usize>,
+    },
+    /// One of these values, each with what it is called.
+    Choice { options: Vec<(String, String)>, default: Option<String> },
+}
+
+/// One thing the user fills in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskField {
+    /// What the cloud calls it.
+    pub name: String,
+    /// What the publisher calls it; the older form does not say.
+    pub label: Option<String>,
+    pub help: Option<String>,
+    pub is_required: bool,
+    pub control: TaskControl,
+}
+
+impl TaskField {
+    /// What `values` have for it, as it is sent: the cloud counts a text without the room around it.
+    fn value<'a>(&'a self, values: &'a BTreeMap<String, String>) -> &'a str {
+        let value = values.get(&self.name).map(String::as_str);
+        match &self.control {
+            TaskControl::Text { .. } => value.unwrap_or_default().trim(),
+            TaskControl::Choice { default, .. } => value.or(default.as_deref()).unwrap_or_default(),
+        }
+    }
+
+    fn is_filled(&self, values: &BTreeMap<String, String>) -> bool {
+        let value = self.value(values);
+        if value.is_empty() {
+            return !self.is_required;
+        }
+        match &self.control {
+            TaskControl::Text { least, most, .. } => {
+                // The registry counts as the browser does.
+                let letters = value.encode_utf16().count();
+                letters >= *least && most.is_none_or(|most| letters <= most)
+            }
+            TaskControl::Choice { options, .. } => options.iter().any(|(known, _)| known == value),
+        }
+    }
+}
+
+/// What keeps a task from being sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lacks<'a> {
+    /// Nothing was filled in there.
+    Empty(&'a TaskField),
+    /// What was filled in is not taken.
+    Unfit(&'a TaskField),
+}
+
+/// The form of one cloud ability.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskForm {
+    /// The kind of work the cloud knows it as.
+    pub kind: String,
+    pub fields: Vec<TaskField>,
+    /// What goes to the cloud, one line each, where the form itself says it.
+    pub sends: Vec<String>,
+    /// What the publisher set and nobody changes.
+    fixed: Map<String, Value>,
+    budget: Option<Value>,
+}
+
+fn text(value: Option<&Value>) -> Option<String> {
+    value.and_then(Value::as_str).map(str::to_owned)
+}
+
+fn list(value: Option<&Value>) -> impl Iterator<Item = &Value> {
+    value.and_then(Value::as_array).into_iter().flatten()
+}
+
+fn count(value: Option<&Value>) -> Option<usize> {
+    value.and_then(Value::as_u64).and_then(|count| usize::try_from(count).ok())
+}
+
+impl TaskForm {
+    /// The form of the `entry` of a package; `None` when it is no cloud ability.
+    pub fn of(entry: &Value) -> Option<Self> {
+        let behavior = entry.get("behavior").filter(|_| entry.get("kind").and_then(Value::as_str) == Some("cloud"))?;
+        let kind = text(behavior.get("pipelineKind"))?;
+        if behavior.get("fields").is_some() {
+            return Self::described(kind, behavior);
+        }
+        let mut fixed = Map::new();
+        if kind == OFFICE {
+            let format = match entry.get("id").and_then(Value::as_str)? {
+                "cloud:word" => "docx",
+                "cloud:excel" => "xlsx",
+                "cloud:powerpoint" => "pptx",
+                _ => return None,
+            };
+            fixed.insert(String::from("format"), json!(format));
+        }
+        let field = |own: &Value| {
+            let field = own.get("field")?.as_str()?;
+            let name = field.strip_prefix("input.").unwrap_or(field).to_owned();
+            let is_required = own.get("required").and_then(Value::as_bool) == Some(true);
+            let control = TaskControl::Text { is_long: true, least: 0, most: None };
+            Some(TaskField { name, label: None, help: text(own.get("description")), is_required, control })
+        };
+        let fields = list(behavior.get("inputContract")).filter_map(field);
+        let fields = fields.filter(|field| !fixed.contains_key(&field.name)).collect();
+        Some(Self { kind, fields, sends: Vec::new(), fixed, budget: behavior.get("budgetDefaults").cloned() })
+    }
+
+    fn described(kind: String, behavior: &Value) -> Option<Self> {
+        let field = |own: &Value| {
+            let control = match own.get("control")?.as_str()? {
+                "select" => {
+                    let option = |option: &Value| Some((text(option.get("value"))?, text(option.get("label"))?));
+                    let options = list(own.get("options")).map(option).collect::<Option<_>>()?;
+                    TaskControl::Choice { options, default: text(own.get("default")) }
+                }
+                control @ ("text" | "textarea") => TaskControl::Text {
+                    is_long: control == "textarea",
+                    least: count(own.get("minChars")).unwrap_or_default(),
+                    most: count(own.get("maxChars")),
+                },
+                _ => return None,
+            };
+            Some(TaskField {
+                name: text(own.get("name"))?,
+                label: text(own.get("label")),
+                help: text(own.get("help")),
+                is_required: own.get("required").and_then(Value::as_bool).unwrap_or_default(),
+                control,
+            })
+        };
+        Some(Self {
+            fields: list(behavior.get("fields")).map(field).collect::<Option<_>>()?,
+            sends: list(behavior.get("upstreamData")).filter_map(|line| text(Some(line))).collect(),
+            fixed: list(behavior.get("fixed"))
+                .map(|own| Some((text(own.get("name"))?, own.get("value")?.clone())))
+                .collect::<Option<_>>()?,
+            // The cloud sets the budget of such a task itself.
+            budget: None,
+            kind,
+        })
+    }
+
+    /// What `values` still lack.
+    pub fn lacks(&self, values: &BTreeMap<String, String>) -> Option<Lacks<'_>> {
+        let field = self.fields.iter().find(|field| !field.is_filled(values))?;
+        Some(if field.value(values).is_empty() { Lacks::Empty(field) } else { Lacks::Unfit(field) })
+    }
+
+    /// The task `values` ask for, as `cloud_dispatch` takes it. What was left empty is not sent.
+    pub fn compose(&self, values: &BTreeMap<String, String>) -> Option<Vec<u8>> {
+        if self.lacks(values).is_some() {
+            return None;
+        }
+        let mut input = self.fixed.clone();
+        for field in &self.fields {
+            let value = field.value(values);
+            if !value.is_empty() {
+                input.insert(field.name.clone(), json!(value));
+            }
+        }
+        self.with_input(input)
+    }
+
+    /// The task with this `input`.
+    pub fn with_input(&self, input: Map<String, Value>) -> Option<Vec<u8>> {
+        let mut task = json!({
+            "autonomy": "pipeline", "kind": self.kind, "input": input, "constraints": { "network": "restricted" },
+        });
+        if let Some(budget) = &self.budget {
+            task["budget"] = budget.clone();
+        }
+        serde_json::to_vec(&task).ok()
+    }
+}
+
+/// Where what a task makes belongs on this computer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TaskOrder {
+    /// The kind of work, as far as the one who ordered it said so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// The folder its files are saved in.
+    pub folder: CanonicalDirectory,
+    /// The chat that ordered it; none for a form.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<SessionId>,
+}

@@ -425,6 +425,7 @@ pub fn props(known: &Known<'_>, window: &CustomizationWindow) -> ViewProps {
         consent,
         requested,
         skills: view.skills.iter().filter_map(prompt).collect(),
+        cloud_tasks: Vec::new(),
     }
 }
 

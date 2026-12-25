@@ -197,14 +197,18 @@ pub(crate) fn package(props: &ViewProps) -> Option<Vec<Node>> {
     }
     if about.is_cloud() {
         children.push(listed_parts(props, about));
-        children.extend(sent(about.parts.iter()));
+        // A form says itself what it sends.
+        let has_forms = props.cloud_tasks.len() >= about.parts.len();
+        children.extend(sent(about.parts.iter()).filter(|_| !has_forms));
+        children.extend(cloud_task::forms(&props.cloud_tasks));
         return Some(children);
     }
     let count = |channel| about.parts.iter().filter(|part| part.kind.channel() == channel).count();
     let mut labels = Vec::new();
     let connectors = count(CustomizationChannel::Connectors);
     if connectors > 0 {
-        let rows = connector_rows(props, at, package);
+        let mut rows = connector_rows(props, at, package);
+        rows.extend(cloud_task::forms(&props.cloud_tasks));
         labels.push((Message::CustomizationConnectors, Some(connectors), rows));
     }
     for (channel, kind) in
@@ -453,6 +457,10 @@ pub(crate) fn offer(props: &ViewProps, package: &PackageId, task: Option<&str>) 
     }
     if let Some(sent) = sent(parts.iter()) {
         children.extend(nodes![line("sends"), sent]);
+    }
+    if !props.cloud_tasks.is_empty() {
+        children.push(line("tasks").into());
+        children.extend(cloud_task::forms(&props.cloud_tasks));
     }
     Some(children)
 }

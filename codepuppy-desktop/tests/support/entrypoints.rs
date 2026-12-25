@@ -73,6 +73,10 @@ pub const ACCOUNT_STATUS: &str = include_str!(
     "../../../packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v1/fixtures/producer/account-status.json"
 );
 
+pub const JOB_CANCELLED: &str = include_str!(
+    "../../../packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v1/fixtures/producer/cloud-job-cancel-result.json"
+);
+
 pub const JOB_STATUS: &str = include_str!(
     "../../../packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v1/fixtures/producer/cloud-job-status.json"
 );
@@ -260,8 +264,13 @@ pub struct PlatformState {
     pub service_answers: Option<Arc<StepGate>>,
     /// The state of each job by its name, or the result of one that has ended with it.
     pub jobs: BTreeMap<String, Value>,
+    /// The job each dispatch got by the key it came with: it gets the same one again (alpha-platform
+    /// `packages/gateway/src/lib/cloud-core.ts`).
+    pub taken: BTreeMap<String, String>,
     /// What the cloud does by itself, and what becomes of the next changes of that.
     pub schedules: Schedules,
+    /// What becomes of the next requests with a line; the ones after them are answered.
+    pub next: BTreeMap<String, VecDeque<Fate>>,
     /// Files of the published catalog by their path below `/catalog/`.
     pub catalog: BTreeMap<String, Vec<u8>>,
     /// The page of the wallet, as HTML. Empty: there is none. [`LOST_PAGE`]: its connection ends.
@@ -289,21 +298,58 @@ pub type MadeFile = (&'static str, &'static str, &'static [u8]);
 /// `routes/cloud-schedules.ts` keep them (revision 1bb0924).
 #[derive(Default)]
 pub struct Schedules {
-    /// Each as `ScheduleView` shows it.
+    /// Each as `ScheduleView` shows it, with whose it is ([`OWNER`]).
     pub kept: Vec<Value>,
     /// What becomes of the next changes; the ones after them are done.
     pub fates: VecDeque<Fate>,
+    /// While set, a change waits here before it arrives.
+    pub gate: Option<Arc<StepGate>>,
     /// Every change that arrived: its line and what it said.
     pub changes: Vec<(String, Value)>,
     /// What they started: the schedule, the job and when.
     pub fired: Vec<(String, String, i64)>,
+    /// The times they started nothing: the schedule, when and what `schedule_runs.outcome` says of it.
+    pub passed_over: Vec<(String, i64, &'static str)>,
     /// The files of the jobs.
     pub files: BTreeMap<String, Vec<MadeFile>>,
     made: usize,
 }
 
+/// Whose a schedule is. The platform finds one only for that account, and never shows this.
+pub const OWNER: &str = "tenant";
+
 impl Schedules {
-    pub fn change(&mut self, asked: &Asked) -> Reply {
+    fn is_of(kept: &Value, subject: &str) -> bool {
+        kept[OWNER] == json!(subject)
+    }
+
+    fn view(kept: &Value) -> Value {
+        let mut view = kept.clone();
+        view.as_object_mut().unwrap().remove(OWNER);
+        view
+    }
+
+    /// Those of `subject`.
+    fn of(&self, subject: &str) -> Value {
+        json!({ "schedules": self.kept.iter().filter(|kept| Self::is_of(kept, subject)).map(Self::view).collect::<Vec<_>>() })
+    }
+
+    /// Every time the schedule at `path` came, the last one first.
+    fn runs(&self, path: &str, subject: &str) -> Reply {
+        let id = path.rsplit('/').nth(1).unwrap();
+        if !self.kept.iter().any(|kept| kept["id"] == json!(id) && Self::is_of(kept, subject)) {
+            return Reply::Json(404, json!({ "error": "schedule not found" }));
+        }
+        let fired = self.fired.iter().filter(|(of, ..)| of == id);
+        let fired = fired.map(|(_, job, at)| (*at, json!(job), "dispatched"));
+        let passed = self.passed_over.iter().filter(|(of, ..)| of == id);
+        let mut runs: Vec<_> = fired.chain(passed.map(|(_, at, outcome)| (*at, Value::Null, *outcome))).collect();
+        runs.sort_by_key(|(at, ..)| std::cmp::Reverse(*at));
+        let row = |(at, job, outcome)| json!({ "schedule_id": id, "job_id": job, "fired_at": at, "outcome": outcome });
+        Reply::Json(200, json!({ "runs": runs.into_iter().take(50).map(row).collect::<Vec<_>>() }))
+    }
+
+    pub fn change(&mut self, asked: &Asked, subject: &str) -> Reply {
         let fate = self.fates.pop_front().unwrap_or(Fate::Done);
         if fate == Fate::Lost {
             return Reply::Lost;
@@ -314,18 +360,19 @@ impl Schedules {
         }
         let (verb, path) = asked.line.split_once(' ').unwrap();
         let id = path.strip_prefix("/v1/cloud/schedules/");
-        let at = self.kept.iter().position(|kept| Some(kept["id"].as_str().unwrap()) == id);
+        let is_it = |kept: &Value| Some(kept["id"].as_str().unwrap()) == id && Self::is_of(kept, subject);
+        let at = self.kept.iter().position(is_it);
         let answer = match (verb, at) {
             ("POST", _) => {
                 self.made += 1;
                 self.kept.push(json!({
                     "id": format!("sch_{}", self.made), "name": asked.body["name"], "cron": asked.body["cron"],
-                    "tz": "Asia/Shanghai", "envelope": asked.body["envelope"],
+                    "tz": asked.body.get("tz").unwrap_or(&json!("Asia/Shanghai")), "envelope": asked.body["envelope"],
                     "enabled": asked.body.get("enabled").unwrap_or(&json!(true)), "next_fire_at": NOW + 3_600_000,
                     "last_job_id": null, "consecutive_failures": 0, "disabled_reason": null, "created_at": NOW,
-                    "updated_at": NOW,
+                    "updated_at": NOW, OWNER: subject,
                 }));
-                Reply::Json(201, self.kept.last().unwrap().clone())
+                Reply::Json(201, Self::view(self.kept.last().unwrap()))
             }
             (_, None) => Reply::Json(404, json!({ "error": "schedule not found" })),
             ("DELETE", Some(at)) => {
@@ -341,18 +388,20 @@ impl Schedules {
                     kept["consecutive_failures"] = json!(0);
                     kept["disabled_reason"] = Value::Null;
                 }
-                Reply::Json(200, self.kept[at].clone())
+                Reply::Json(200, Self::view(&self.kept[at]))
             }
         };
         if fate == Fate::AnswerLost { Reply::Lost } else { answer }
     }
 
-    /// The jobs since the time the query names.
-    fn since(&self, query: &str) -> Value {
+    /// The jobs of `subject` since the time the query names.
+    fn since(&self, query: &str, subject: &str) -> Value {
         let named = |name: &str| query.split('&').find_map(|part| part.strip_prefix(name)?.strip_prefix('='));
         assert_eq!(named("origin"), Some("schedule"));
         let since: i64 = named("since").unwrap().parse().unwrap();
-        let jobs = self.fired.iter().filter(|(.., at)| *at >= since);
+        let is_anothers =
+            |id: &String| self.kept.iter().any(|kept| kept["id"] == json!(id) && !Self::is_of(kept, subject));
+        let jobs = self.fired.iter().filter(|(of, _, at)| *at >= since && !is_anothers(of));
         let jobs = jobs.map(|(schedule, job, at)| json!({ "schedule_id": schedule, "job_id": job, "fired_at": at }));
         json!({ "jobs": jobs.collect::<Vec<_>>() })
     }
@@ -493,22 +542,50 @@ impl Platform {
             let file = state.lock().unwrap().catalog.get(file).cloned();
             return file.map_or(Reply::Json(404, Value::Null), |bytes| Reply::Raw(200, Vec::new(), bytes));
         }
+        let (gate, fate) = {
+            let mut state = state.lock().unwrap();
+            let is_change = path.starts_with("/v1/cloud/schedules") && !asked.line.starts_with("GET ");
+            let fate = state.next.get_mut(&asked.line).and_then(VecDeque::pop_front);
+            (state.schedules.gate.clone().filter(|_| is_change), fate)
+        };
+        if let Some(gate) = gate {
+            gate.pass();
+        }
+        let is_dispatch = asked.line == "POST /v1/cloud/jobs";
+        match fate {
+            Some(Fate::AnswerLost) if is_dispatch => {}
+            Some(Fate::Lost | Fate::AnswerLost) => return Reply::Lost,
+            Some(Fate::Refused(status, code)) => {
+                return Reply::Json(status, json!({ "error": "refused", "code": code }));
+            }
+            Some(Fate::Done) | None => {}
+        }
         if path.starts_with("/connector/") {
             // It serves who signed in, and only the engine holds that credential.
             return Reply::Json(401, Value::Null);
         }
-        if asked.line == "POST /v1/cloud/jobs" {
+        if is_dispatch {
             // Decided before the wait: it is the account that asked, whoever is signed in by then.
             let job = {
                 let mut state = state.lock().unwrap();
-                state.dispatched.push(asked.body.clone());
-                if asked.body.is_null() {
-                    state.uploaded.push(asked.bytes.clone());
+                let key = asked.headers.get("idempotency-key").map(|key| format!("{subject} {key}"));
+                match key.as_ref().and_then(|key| state.taken.get(key)).cloned() {
+                    Some(job) => job,
+                    None => {
+                        state.dispatched.push(asked.body.clone());
+                        if asked.body.is_null() {
+                            state.uploaded.push(asked.bytes.clone());
+                        }
+                        let job = format!("job_{}_{}", subject, state.dispatched.len());
+                        state.jobs.insert(job.clone(), json!("queued"));
+                        state.taken.extend(key.map(|key| (key, job.clone())));
+                        job
+                    }
                 }
-                let job = format!("job_{}_{}", subject, state.dispatched.len());
-                state.jobs.insert(job.clone(), json!("queued"));
-                job
             };
+            if fate == Some(Fate::AnswerLost) {
+                return Reply::Lost;
+            }
             if let Some(gate) = dispatches {
                 gate.pass();
             }
@@ -586,11 +663,19 @@ impl Platform {
                 state.archive_forms.push(asked.bytes.clone());
                 Reply::Json(200, json!({}))
             }
-            "GET /v1/cloud/schedules" => Reply::Json(200, json!({ "schedules": state.schedules.kept })),
-            _ if path.starts_with("/v1/cloud/schedules") => state.schedules.change(asked),
-            "GET /v1/cloud/jobs" => Reply::Json(200, state.schedules.since(&asked.query)),
+            "GET /v1/cloud/schedules" => Reply::Json(200, state.schedules.of(&subject)),
+            line if line.starts_with("GET /v1/cloud/schedules/") => state.schedules.runs(path, &subject),
+            _ if path.starts_with("/v1/cloud/schedules") => state.schedules.change(asked, &subject),
+            "GET /v1/cloud/jobs" => Reply::Json(200, state.schedules.since(&asked.query, &subject)),
             _ if path.starts_with("/v1/cloud/jobs/") && path.ends_with("/artifacts") => {
                 Reply::Json(200, state.schedules.files_of(path.rsplit('/').nth(1).unwrap()))
+            }
+            _ if asked.line.starts_with("POST /v1/cloud/jobs/") && path.ends_with("/cancel") => {
+                let job = path.rsplit('/').nth(1).unwrap();
+                state.jobs.insert(job.to_owned(), json!("cancelling"));
+                let mut said = sample(JOB_CANCELLED);
+                said["job_id"] = json!(job);
+                Reply::Json(202, said)
             }
             _ if path.starts_with("/v1/cloud/artifacts/") => state.schedules.content(path.rsplit('/').nth(1).unwrap()),
             line if line.starts_with("GET /v1/cloud/jobs/") => {
@@ -1000,6 +1085,7 @@ impl Engine {
                 let chat = state.chats.entry(id.to_owned()).or_default();
                 if chat.location.is_null() {
                     chat.location = asked.body["location"].clone();
+                    chat.model = asked.body["model"].clone();
                 }
                 data(json!({ "id": id, "location": chat.location }))
             }
@@ -1514,6 +1600,8 @@ pub struct World {
     pub keys: Arc<CountingKeys>,
     pub clock: Arc<ManualClock>,
     pub ids: Arc<SequentialIdMint>,
+    /// What opens the user's files; nothing does unless a test says so.
+    pub user_files: UserFiles,
 }
 
 impl World {
@@ -1552,6 +1640,7 @@ impl World {
             keys: Arc::new(keys),
             clock: Arc::new(ManualClock::starting_at(UtcTimestamp::from_epoch_millis(NOW))),
             ids: Arc::default(),
+            user_files: UserFiles::default(),
         }
     }
 
@@ -1600,7 +1689,7 @@ impl World {
                 ..ProcessEndpointOverrides::default()
             },
             environment_keys: Vec::new(),
-            user_files: UserFiles::default(),
+            user_files: self.user_files.clone(),
         };
         let roots = EngineStorageRoots::IsolatedUnderDataRoot;
         compose_for_profile(CompositionProfile::Production, &self.root.layout(), &roots, seams, instance).unwrap()

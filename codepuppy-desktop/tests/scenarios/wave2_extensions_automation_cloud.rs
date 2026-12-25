@@ -53,7 +53,7 @@ use std::fs;
 use std::process::Command;
 use std::sync::Arc;
 
-use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, RunPhase, ScheduleSpec, TurnOutcome};
+use codepuppy_automation::{AutomationTask, CatchUpPolicy, RunPhase, ScheduleSpec, TurnOutcome};
 use codepuppy_cloud::{CloudAnswer, CloudToolCall, DispatchOutcome, FirstPartyCloudTool, ReconcileFinding};
 use codepuppy_contracts::entities::{AutomationId, CloudJobId, HostCodeAttemptId, InstallScope, PreviewResourceRef};
 use codepuppy_contracts::layout::{BuildChannel, CloudStateFile, LayoutKey};
@@ -520,11 +520,9 @@ fn hourly(id: &str) -> AutomationTask {
         prompt: String::from("整理今天的提交并写一份简报"),
         enabled: true,
         schedule: ScheduleSpec::Interval { every_minutes: 60 },
-        overlap: OverlapPolicy::Skip,
         catch_up: CatchUpPolicy::SkipMissed,
         anchor: clock().now_utc(),
         next_due: None,
-        queued: None,
     }
 }
 

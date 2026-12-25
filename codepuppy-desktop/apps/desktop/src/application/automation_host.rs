@@ -341,6 +341,8 @@ struct Watched {
     looking: bool,
     /// When it was last asked, and for which account.
     looked: Option<(AccountEpoch, MonotonicInstant)>,
+    /// Nobody is signed in, because what is stored of the sign-in cannot be read.
+    is_sign_in_unreadable: bool,
 }
 
 impl ScheduleWatch {
@@ -622,9 +624,21 @@ impl AutomationHost {
         let (told, questions) = (&self.told, self.questions.as_slice());
         let unattended = UnattendedList { engine, on_demand, demand: SCHEDULED, told, questions };
         let zone = LocalZone::read(clock);
-        self.watch.watched().zone_read = Some(clock.monotonic());
+        let is_sign_in_unreadable = {
+            let mut watched = self.watch.watched();
+            watched.zone_read = Some(clock.monotonic());
+            watched.is_sign_in_unreadable
+        };
         let storage = self.storage.as_ref();
-        let ctx = AutomationContext { engine, unattended: &unattended, storage, ids, clock, zone: &zone };
+        let ctx = AutomationContext {
+            engine,
+            unattended: &unattended,
+            storage,
+            ids,
+            clock,
+            zone: &zone,
+            is_sign_in_unreadable,
+        };
         if zone != self.zone {
             service.moved_to_zone(&ctx);
         }
@@ -914,15 +928,17 @@ impl AutomationHost {
         phase
     }
 
-    pub fn cancel(
+    pub fn stop(
         &mut self,
         run: &AutomationRunId,
         ids: &dyn IdMintPort,
         clock: &dyn ClockPort,
     ) -> Result<RunPhase, AutomationError> {
-        let phase = self.with(true, ids, clock, |service, ctx| service.cancel(run, ctx));
-        self.close_ended(ids, clock);
-        phase
+        let phase = self.with(false, ids, clock, |service, ctx| service.stop(run, ctx))?;
+        let mut watched = self.watch.watched();
+        // Whoever has it is asked at once, also when nobody answered a moment ago.
+        (watched.followed, watched.failed) = (None, None);
+        Ok(phase)
     }
 
     /// The report of a finished run, to open read-only; reopening never runs anything again.
@@ -960,6 +976,12 @@ impl AutomationView {
     /// Whether the ledger was read, so that what is not in it is not there.
     pub(crate) const fn is_read(&self) -> bool {
         self.is_read
+    }
+
+    /// Whether nobody is signed in because what is stored of the sign-in cannot be read. A run that fails
+    /// meanwhile says so.
+    pub(crate) fn sign_in_is_unreadable(&self, is_unreadable: bool) {
+        self.watch.watched().is_sign_in_unreadable = is_unreadable;
     }
 
     /// Why the system does not start the application when something is due, if it does not.
@@ -1058,6 +1080,15 @@ impl AutomationView {
         }
         (watched.looking, watched.looked) = (true, Some((epoch, now)));
         Some(ScheduleLook(Arc::clone(&self.watch)))
+    }
+
+    /// The next look does not wait for a pause.
+    pub(crate) fn look_at_schedules_now(&self) {
+        self.watch.watched().looked = None;
+    }
+
+    pub(crate) fn is_looking_at_schedules(&self) -> bool {
+        self.watch.watched().looking
     }
 
     /// The next question to the cloud about them, unless one is on its way or was asked a moment ago.

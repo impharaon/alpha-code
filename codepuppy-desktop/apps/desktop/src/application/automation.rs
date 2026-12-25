@@ -12,7 +12,9 @@ use std::time::Duration;
 
 use codepuppy_automation::{DomainError as LedgerError, LinkedCloudJob, RunFailureReason, RunPhase};
 use codepuppy_cloud::JobStatus;
-use codepuppy_contracts::entities::{AutomationId, CloudJobId, CloudScheduleId, EnginePurpose, StagedPromptRef};
+use codepuppy_contracts::entities::{
+    AccountId, AutomationId, CloudJobId, CloudScheduleId, EnginePurpose, StagedPromptRef,
+};
 use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason};
 use codepuppy_session::timeline::PartPayload;
@@ -20,6 +22,7 @@ use feature_automation::{Row, RunRef, SideView, TaskFilter};
 
 use self::automation_host::ScheduleNeed;
 use self::automation_wakes::ScheduledWakes;
+use self::changes::Changes;
 use self::cloud::CloudDesk;
 use self::login::LoginSwitch;
 use self::page::{NewTask, Press, TaskPage};
@@ -29,6 +32,7 @@ use super::use_cases::HostEffect;
 use super::*;
 use crate::composition::engine::{EngineAnswer, EngineDemand, EngineHold, EnginePoll, StartingEngine};
 
+mod changes;
 mod in_cloud;
 mod login;
 mod model;
@@ -176,6 +180,11 @@ pub(super) struct AutomationScope {
     login: Option<LoginSwitch>,
     /// Questions to a model that are being ended.
     ending: Vec<StagedPromptRef>,
+    /// What the user changes of them, one at a time for each.
+    changes: Changes,
+    /// Those the cloud was asked to start for an account, without an answer: it may do so by now, and nobody knows of
+    /// that.
+    unheard: Vec<(AccountId, AutomationId)>,
     ids: Arc<dyn IdMintPort>,
     clock: Arc<dyn ClockPort>,
 }
@@ -187,8 +196,6 @@ pub(crate) struct AutomationWindow {
     selected: Option<AutomationId>,
     /// The run it was asked to show before the automations were read.
     awaited_run: Option<AutomationRunId>,
-    /// The file it opens as soon as it is in its folder.
-    awaited_file: Option<String>,
     filter: TaskFilter,
     new: Option<NewTask>,
     page: TaskPage,
@@ -204,7 +211,6 @@ impl WindowPart for AutomationWindow {
     fn take_back(&mut self, left: Self, _: bool) {
         self.selected = self.selected.take().or(left.selected);
         self.awaited_run = self.awaited_run.take().or(left.awaited_run);
-        self.awaited_file = self.awaited_file.take().or(left.awaited_file);
         if self.filter == TaskFilter::default() {
             self.filter = left.filter;
         }
@@ -231,8 +237,9 @@ pub(super) enum AutomationEffect {
     ShowReport { window: WindowId, report: PreviewResourceRef },
     /// Show what became of a run in a window that was asked for it.
     ShowRun { window: WindowId, run: AutomationRunId },
-    /// End a schedule of the cloud that no automation has: it was made for one that could not be written.
-    EndSchedule(CloudScheduleId),
+    /// End a schedule of the cloud that no automation has, at the desk it was made at: that of one that could
+    /// not be written, or whose account has left.
+    EndSchedule(Arc<CloudDesk>, CloudScheduleId),
     /// Put on record that what was due then got no engine, and why.
     NotStarted(UtcTimestamp, RunFailureReason),
 }
@@ -247,6 +254,8 @@ impl AutomationScope {
             wakes: None,
             login: None,
             ending: Vec::new(),
+            changes: Changes::default(),
+            unheard: Vec::new(),
             ids,
             clock,
         }
@@ -388,7 +397,7 @@ impl HostCore {
             AutomationEffect::JobsHeard(heard) => self.cloud_jobs_heard(heard),
             AutomationEffect::ReadBack => self.automation.read_back(),
             AutomationEffect::ShowReport { window, report } => self.show_report(window, report)?,
-            AutomationEffect::EndSchedule(schedule) => self.end_schedule(schedule),
+            AutomationEffect::EndSchedule(desk, schedule) => self.end_schedule(desk, schedule),
             AutomationEffect::NotStarted(at, reason) => self.record_unstarted(at, reason),
             // One without a report is on the page as it ended.
             AutomationEffect::ShowRun { window, run } => {
@@ -567,6 +576,7 @@ impl HostCore {
     /// What the automations have to do by themselves. While a clear removes what is stored it stays due.
     fn poll_automations(&mut self, woke: bool) -> bool {
         self.keep_automations_current();
+        self.automation.view.sign_in_is_unreadable(self.account.is_sign_in_unreadable());
         !self.data_clear.is_running()
             && (self.poll_schedule(woke)
                 | self.follow_awaited_jobs()
@@ -745,7 +755,7 @@ impl HostCore {
             part: state.parts.automation(),
             folder: state.chat.as_ref().map(|chat| &chat.directory),
             followed: &|job| self.cloud_job_followed(job),
-            is_signed_in: self.account.signed_in().is_some(),
+            account: self.account.signed_in(),
             login: self.automation.login.as_ref().and_then(LoginSwitch::shown),
             now: self.kernel.clock.now_utc(),
             instant: self.kernel.clock.monotonic(),
@@ -829,14 +839,13 @@ impl DesktopHost {
             }
             AutomationAction::CancelRun(run) => {
                 let press = Press::Stop(run.clone());
-                let cancel = AutomationJob::pressed(window, press, move |host, ids, clock| {
-                    host.cancel(&run, ids, clock).map(|_| ())
-                });
-                let ask = EngineAsk::AtWork(ActivationPolicy::OnDemand, ActivationReason::UserAction);
-                begun = core.automation_engine_job(cancel, ask);
+                begun = core.automation_job(AutomationJob::pressed(window, press, move |host, ids, clock| {
+                    host.stop(&run, ids, clock).map(|_| ())
+                }));
             }
             AutomationAction::ShowResult(RunRef::Here(run)) => begun = core.open_run_report(window, &run),
             AutomationAction::ShowResult(RunRef::InCloud(job)) => begun = core.open_cloud_files(window, &job),
+            AutomationAction::FetchFiles => begun = core.fetch_cloud_files(),
             AutomationAction::OpenRunChat(run) => begun = core.open_run_chat(window, &run),
             AutomationAction::Delete(id) => {
                 begun = core.remove_automation(window, id);
@@ -931,8 +940,8 @@ mod tests {
 
     use codepuppy_automation::{
         AutomationEnginePort, AutomationStoragePort, AutomationTask, CatchUpPolicy, CloudJobState, CloudJobSteps,
-        EndedRun, EngineRefusal, LocalZone, OverlapPolicy, Question, RunPhase, RunRecord, ScheduleSpec, StageRequest,
-        StagedProbe, TaskEdit, TurnOutcome,
+        EndedRun, EngineRefusal, LocalZone, Question, RunPhase, RunRecord, ScheduleSpec, StageRequest, StagedProbe,
+        TaskEdit, TurnOutcome,
     };
     use codepuppy_cloud::{
         CloudAnswer, CloudFailure, CloudRoute, CloudStoragePorts, CloudToolCall, CloudTransportPort,
@@ -941,7 +950,9 @@ mod tests {
     use codepuppy_contracts::entities::{
         ApprovalRequestId, AutomationId, MessageId, PreviewResourceRef, ServerOwner, TurnId, WorkspaceId,
     };
-    use codepuppy_contracts::layout::{BuildChannel, CloudStateFile, DataRoot, DataRootLayout, EngineStorageRoots};
+    use codepuppy_contracts::layout::{
+        BuildChannel, CloudStateFile, DataRoot, DataRootLayout, EngineStorageRoots, LayoutKey,
+    };
     use codepuppy_contracts::models::EngineModelFacts;
     use codepuppy_contracts::ports::{ManualClock, MonotonicInstant, SequentialIdMint};
     use codepuppy_contracts::primitives::AmbiguousCause;
@@ -1219,6 +1230,9 @@ mod tests {
         }
 
         fn cancel(&self, staged: &StagedPromptRef) -> Result<(), MutationFailure<EngineRefusal>> {
+            if self.unreachable.load(Ordering::SeqCst) > 0 {
+                return Err(unanswered());
+            }
             self.items.lock().unwrap().insert(staged.message_id.clone(), Item::Finished(TurnOutcome::Cancelled));
             self.cancelled.lock().unwrap().push(staged.clone());
             Ok(())
@@ -1748,11 +1762,9 @@ mod tests {
                 prompt: String::from("write the brief"),
                 enabled: true,
                 schedule: ScheduleSpec::Interval { every_minutes: 60 },
-                overlap: OverlapPolicy::Skip,
                 catch_up: CatchUpPolicy::SkipMissed,
                 anchor: self.clock.now_utc(),
                 next_due: None,
-                queued: None,
             }
         }
 
@@ -2341,6 +2353,10 @@ mod tests {
 
     /// Beside a process that waits for a run: the engine ends every turn that runs.
     fn ends_every_turn(world: &World) -> impl Drop + use<> {
+        ends_every_turn_as(world, completed())
+    }
+
+    fn ends_every_turn_as(world: &World, outcome: TurnOutcome) -> impl Drop + use<> {
         struct Ends(Arc<AtomicBool>, Option<std::thread::JoinHandle<()>>);
         impl Drop for Ends {
             fn drop(&mut self) {
@@ -2354,7 +2370,7 @@ mod tests {
             while !stop.load(Ordering::SeqCst) {
                 let mut items = engines.inbox.items.lock().unwrap();
                 for item in items.values_mut().filter(|item| matches!(item, Item::Running)) {
-                    *item = Item::Finished(completed());
+                    *item = Item::Finished(outcome.clone());
                 }
                 drop(items);
                 clock.advance_millis(200);
@@ -2466,6 +2482,41 @@ mod tests {
         let_go.send(()).unwrap();
         drive(&host, "the run", runs_now);
         assert_eq!(world.inbox().counts(), (1, 1, 1));
+    }
+
+    /// A sign-in that cannot be read is no sign-in, and the run that fails for it says so, in the message of the
+    /// system as well.
+    #[test]
+    fn a_run_that_fails_without_a_readable_sign_in_says_so() {
+        let ways = [(&b"{ torn"[..], "没能完成：保存的登录信息读不出来，请重新登录"), (&b""[..], "没能完成")];
+        for (at, (stored, words)) in ways.into_iter().enumerate() {
+            let world = World::new(&format!("woken-signed-out-{at}")).with_hourly();
+            let center = Center::with(NotificationPermission::Allowed);
+            world.clock.advance_millis(HOUR);
+            let host = world.start();
+            if !stored.is_empty() {
+                let root = DataRoot::new(std::env::temp_dir().join(&world.name)).unwrap();
+                let layout = DataRootLayout { channel: BuildChannel::Dev, root };
+                let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+                let auth = composition.layout.path(LayoutKey::Auth);
+                let secret = codepuppy_contracts::storage::Confidentiality::OwnerOnly;
+                codepuppy_storage::write_durable(auth, stored, secret, &crate::PlatformWriteHardening).unwrap();
+            }
+            host.notify_by(center.notices());
+            let ends = ends_every_turn_as(&world, TurnOutcome::Failed);
+            assert_eq!(woken(&world, &host), Woken::Done);
+            drop(ends);
+            assert_eq!(center.shown().iter().map(|told| told.body.as_str()).collect::<Vec<_>>(), [words]);
+            host.shutdown(PATIENCE);
+            drop(host);
+
+            let host = world.start();
+            let (_, mut rt) = open(&host);
+            rest(&host);
+            redraw(&mut rt);
+            assert_eq!(drawn(&mut rt, "automation/run-0-result").as_deref(), Some(words));
+            host.shutdown(PATIENCE);
+        }
     }
 
     const NOT_STARTED: &str = "到点时引擎没有启动，这次没有运行";
@@ -2675,6 +2726,40 @@ mod tests {
         let task = tasks(&host).remove(0);
         assert_eq!((task.name.as_str(), task.prompt.as_str()), ("检查部署", "检查部署是否正常"));
         assert_eq!(task.schedule, ScheduleSpec::cron("30 11 * * *").unwrap());
+    }
+
+    /// The answer comes late. What the user chose while the model read stays, and it fills in the rest; what they
+    /// had chosen before they asked is what they asked about.
+    #[test]
+    fn what_is_chosen_while_a_model_reads_stays_and_the_answer_fills_in_the_rest() {
+        for (at, (before, meanwhile, plan)) in
+            [(None, Some((15, 0)), "0 15 * * 1"), (Some((18, 0)), None, "30 11 * * 1")].into_iter().enumerate()
+        {
+            let world = World::new(&format!("model-late-{at}"));
+            let host = world.start();
+            let (window, mut rt) = unclear(&host);
+            let new = || host.core.borrow().windows.get(&window).unwrap().parts.automation().new.clone().unwrap();
+            let choose_clock = |rt: &mut Runtime<crate::WindowShell>, clock: Option<(u8, u8)>| {
+                if let Some(at) = clock.and_then(|chosen| new().plan.clocks().iter().position(|clock| *clock == chosen))
+                {
+                    select(rt, "automation/clock", at);
+                }
+            };
+            choose_clock(&mut rt, before);
+            press(&mut rt, ASK);
+            rest(&host);
+            choose_clock(&mut rt, meanwhile);
+            world.engines.inbox.say(
+                "{\"name\":\"检查部署\",\"schedule\":{\"kind\":\"cron\",\"expr\":\"30 11 * * 1\"},\"prompt\":\"检查部署是否正常\"}",
+            );
+            answers(&world, &host, done());
+            assert_eq!(new().plan.schedule(), Some(ScheduleSpec::cron(plan).unwrap()), "{at}");
+            press(&mut rt, "automation/new-create");
+            rest(&host);
+            let task = tasks(&host).remove(0);
+            assert_eq!((task.name.as_str(), task.schedule), ("检查部署", ScheduleSpec::cron(plan).unwrap()));
+            host.shutdown(PATIENCE);
+        }
     }
 
     /// Whatever goes wrong is said where the user asked, and they can ask again or choose by hand.
@@ -3259,6 +3344,80 @@ mod tests {
         let feature_automation::PageView::Task(shown) = page else { panic!("{page:?}") };
         let run = &shown.runs.rows[0];
         assert_eq!((run.has_chat, run.time.as_str(), shown.remark.as_ref()), (false, "", None));
+    }
+
+    /// The engine has the prompt, and nobody answers for it as the user stops the run. What was wanted last counts
+    /// as soon as somebody does, also after a restart: it is withdrawn and never begins.
+    #[test]
+    fn a_run_that_is_stopped_while_nobody_answers_for_it_never_begins() {
+        for restarts in [false, true] {
+            let world = World::new(&format!("stopped-unheard-{restarts}")).with_hourly();
+            let mut host = world.start();
+            let (window, mut rt) = open(&host);
+            world.inbox().lose(Loss::StageReceipt);
+            world.clock.advance_millis(HOUR);
+            drive(&host, "the run on record", |host| !runs(host).is_empty());
+            rest(&host);
+            press(&mut rt, "automation/stop-run");
+            rest(&host);
+            assert!(!has_ended(&host), "nobody said that it ended");
+            assert!(reads(&mut rt, "正在停止，等待原运行确认结束"), "{:?}", host.job_error(window));
+            if restarts {
+                host.shutdown(PATIENCE);
+                drop((rt, host));
+                host = world.start_for_schedule();
+            }
+            world.inbox().unreachable.store(0, Ordering::SeqCst);
+            world.pass(FOLLOW_EVERY);
+            drive(&host, "the end", |host| has_ended(host) || runs_now(host));
+            assert_eq!((only_run(&host).phase, world.inbox().counts()), (RunPhase::Cancelled, (1, 0, 0)));
+        }
+    }
+
+    /// One after the other in the order they came, also those started by hand: each finds what the one before it
+    /// left. One that waits already is not put in line again, and an end of the application changes nothing of it.
+    #[test]
+    fn automations_run_one_after_the_other() {
+        let world = World::new("in-line").with_hourly();
+        let named = |name: &str| AutomationTask {
+            id: AutomationId::new(name).unwrap(),
+            name: name.to_owned(),
+            prompt: format!("write the {name}"),
+            ..world.hourly()
+        };
+        let host = world.start();
+        let (window, mut rt) = open(&host);
+        world.clock.advance_millis(60_000);
+        host.upsert_automation(named("digest")).unwrap();
+        host.upsert_automation(AutomationTask { enabled: false, ..named("letter") }).unwrap();
+        world.clock.advance_millis(HOUR - 60_000);
+        drive(&host, "the first", runs_now);
+        world.clock.advance_millis(60_000);
+        drive(&host, "the second in line", |host| runs(host).len() == 2);
+        for name in ["letter", "digest"] {
+            host.automation_action(window, AutomationAction::RunNow(named(name).id)).unwrap();
+            rest(&host);
+        }
+        assert_eq!((runs(&host).len(), world.inbox().counts()), (3, (1, 1, 1)), "{:?}", runs(&host));
+        assert_eq!(host.job_error(window), None);
+        host.core.borrow_mut().select_automation(window, Some(named("digest").id));
+        redraw(&mut rt);
+        assert_eq!(drawn(&mut rt, "automation/run-0-status"), Some(said(Message::AutomationRunPending)));
+        assert_eq!(drawn(&mut rt, "automation/run-0-result").as_deref(), Some("等前面的任务结束"));
+        host.shutdown(PATIENCE);
+        drop((rt, host));
+
+        let host = world.start_for_schedule();
+        for done in 1..=3 {
+            drive(&host, "the next run", |_| world.inbox().counts() == (done, done, done));
+            rest(&host);
+            assert_eq!(world.inbox().counts(), (done, done, done), "one at a time: {:?}", runs(&host));
+            let run = runs(&host).into_iter().find(|run| matches!(run.phase, RunPhase::Running { .. })).unwrap();
+            world.inbox().finish(&run, completed());
+            world.pass(FOLLOW_EVERY);
+        }
+        let told = world.inbox().prompts.lock().unwrap().clone();
+        assert_eq!(told, ["write the brief", "write the digest", "write the letter"]);
     }
 
     /// The user takes the folder back while the engine is asked about the run. That is on record at once, and the
@@ -3888,6 +4047,34 @@ mod tests {
         assert_eq!(sentence(), None, "what was given up does not come back with its last letters");
     }
 
+    /// What was not written is not there: it runs neither now nor later, and the page keeps what was typed.
+    #[test]
+    fn a_new_automation_that_cannot_be_written_is_not_there_and_its_page_says_why() {
+        let world = World::new("made-in-vain");
+        let host = world.start();
+        let (window, mut rt) = open(&host);
+        type_into(&mut rt, SENTENCE, "每小时看一次邮件");
+        world.disk.is_full.store(true, Ordering::SeqCst);
+        press(&mut rt, "automation/new-create");
+        rest(&host);
+        assert_eq!(tasks(&host), []);
+        assert!(has(&mut rt, "automation/new-failure"));
+        assert_eq!(host.core.borrow().automation_text(window, SENTENCE).unwrap().1, "每小时看一次邮件");
+        world.clock.advance_millis(2 * HOUR);
+        rest(&host);
+        assert_eq!((runs(&host), world.inbox().counts()), (Vec::new(), (0, 0, 0)));
+
+        world.disk.is_full.store(false, Ordering::SeqCst);
+        press(&mut rt, "automation/new-create");
+        rest(&host);
+        assert_eq!(tasks(&host).len(), 1);
+        // A switch the disk did not take is where it was, on the page and for the schedule.
+        world.disk.is_full.store(true, Ordering::SeqCst);
+        press(&mut rt, "automation/enabled");
+        rest(&host);
+        assert!(tasks(&host)[0].enabled && host.job_error(window).is_some());
+    }
+
     #[test]
     fn a_change_that_cannot_be_saved_stays_on_the_page_and_is_saved_again_from_there() {
         const NAME: &str = feature_automation::TextInput::Name.key();
@@ -3908,7 +4095,7 @@ mod tests {
         });
         press(&mut rt, "automation/tab#1");
         rest(&host);
-        let blank = page::Saving::Failed(Message::AutomationNameBlank.into());
+        let blank = page::Saving::Failed(HostError::OperationRefused(Message::AutomationNameBlank));
         assert_eq!(row(Row::Name).map(|edit| edit.saving), Some(blank));
         assert_eq!(tasks(&host)[0].name, "brief");
         type_into(&mut rt, NAME, "n");

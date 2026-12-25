@@ -170,6 +170,7 @@ impl DesktopHost {
         changed |= !core.data_clear.is_running() && core.sweep_connectors();
         changed |= core.show_answered();
         changed |= core.forget_copied();
+        changed |= core.follow_cloud_tasks();
         changed |= core.follow_engine();
         changed |= core.follow_shell();
         changed |= core.follow_updates();

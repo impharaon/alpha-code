@@ -2210,7 +2210,7 @@ mod launch_inputs {
         };
         #[cfg(target_os = "macos")]
         use {
-            codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, RunPhase, ScheduleSpec},
+            codepuppy_automation::{AutomationTask, CatchUpPolicy, RunPhase, ScheduleSpec},
             codepuppy_contracts::entities::{ApprovalRequestId, AutomationId, CanonicalToolId, ToolOrigin, WindowId},
             codepuppy_contracts::runtime::RuntimeState,
             codepuppy_desktop::{WindowShell, runtime::ResourceKind},
@@ -3004,11 +3004,9 @@ mod launch_inputs {
                 prompt: String::from("write the brief"),
                 enabled: true,
                 schedule: ScheduleSpec::Interval { every_minutes: 60 },
-                overlap: OverlapPolicy::Skip,
                 catch_up: CatchUpPolicy::SkipMissed,
                 anchor: outside.clock.now_utc(),
                 next_due: None,
-                queued: None,
             }
         }
 

@@ -1,0 +1,382 @@
+//! The form that starts a task in the cloud: what an ability asks for, what the platform says before the task
+//! is sent, how far it is and what it made. It is a component of its own: the page of an ability hangs
+//! [`view`] in and gives a press on it to [`action`]. What is typed goes to the field that
+//! [`cloud_task_field`] names.
+
+use codepuppy_ui::components::{
+    Align, Button, Ink, InlineNotice, Justify, KeyValueList, Select, SettingGroup, Stack, Text, TextArea, TextField,
+    TextSize,
+};
+use codepuppy_ui::{ChoiceLabel, Message, Node, Tone, UiIntent, nodes};
+
+#[cfg(test)]
+mod tests;
+
+macro_rules! fields {
+    ($($field:literal)+) => { [$(concat!("cloud-task/field-", $field),)+] };
+}
+
+/// The keys of the fields: those of all the forms of one page, one after another. No published package comes
+/// near so many.
+const FIELDS: [&str; 48] = fields!(
+    "00" "01" "02" "03" "04" "05" "06" "07" "08" "09" "10" "11" "12" "13" "14" "15"
+    "16" "17" "18" "19" "20" "21" "22" "23" "24" "25" "26" "27" "28" "29" "30" "31"
+    "32" "33" "34" "35" "36" "37" "38" "39" "40" "41" "42" "43" "44" "45" "46" "47"
+);
+
+/// The presses of the forms of a page. The index is that of the form.
+const START: &str = "cloud-task/start";
+const CANCEL: &str = "cloud-task/cancel";
+const WAY_ON: &str = "cloud-task/way-on";
+const COPY: &str = "cloud-task/copy";
+/// Here it is that of the form times [`FILES`] and that of the file.
+const FILE: &str = "cloud-task/file";
+const FILES: usize = 1_000;
+
+/// The key of the field at `index` of a page.
+pub const fn cloud_task_input(index: usize) -> &'static str {
+    FIELDS[index % FIELDS.len()]
+}
+
+/// The index of the field keyed `key`.
+pub fn cloud_task_field(key: &str) -> Option<usize> {
+    FIELDS.iter().position(|own| *own == key)
+}
+
+/// The key of the button that starts the task of the form at `index`.
+pub fn cloud_task_start(index: usize) -> String {
+    format!("{START}#{index}")
+}
+
+/// How a field is filled in, with what is in it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CloudTaskControl {
+    Line(String),
+    Text {
+        value: String,
+        rows: u8,
+    },
+    /// One of `options`; `may_be_none` lets go of it again.
+    Choice {
+        options: Vec<String>,
+        chosen: Option<usize>,
+        may_be_none: bool,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloudTaskField {
+    pub label: ChoiceLabel,
+    /// More about it.
+    pub help: Option<String>,
+    pub is_required: bool,
+    pub control: CloudTaskControl,
+}
+
+/// Whether the account may send a task.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CloudTaskGate {
+    #[default]
+    Ready,
+    /// Its sign-in is being renewed.
+    Recovering,
+    SignedOut,
+}
+
+/// Where a user gets on when a task is not taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloudTaskWay {
+    SignIn,
+    TopUp,
+    /// Lets the wallet pay once the plan is used up.
+    PayOver,
+}
+
+impl CloudTaskWay {
+    const fn message(self) -> Message {
+        match self {
+            Self::SignIn => Message::CloudTaskSignIn,
+            Self::TopUp => Message::CloudTaskTopUp,
+            Self::PayOver => Message::CloudTaskOverflow,
+        }
+    }
+}
+
+/// Why something came to nothing, and where one gets on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloudTaskFailure {
+    pub words: ChoiceLabel,
+    pub way: Option<CloudTaskWay>,
+}
+
+/// What the platform says before the task is sent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloudTaskVerdict {
+    /// Why it is not taken; `None` when it is.
+    pub refused: Option<CloudTaskFailure>,
+    /// What is set aside for it.
+    pub hold: Option<String>,
+}
+
+/// How far a request to stop the task is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CloudTaskCancel {
+    #[default]
+    No,
+    Asked,
+    /// The cloud stops it.
+    Accepted,
+    /// It ended, and what it made is on its way: there is nothing to stop.
+    Over,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum CloudTaskStep {
+    #[default]
+    Open,
+    /// The folder is being chosen, or the task is on its way.
+    Sending,
+    /// It runs, with how far the cloud says it is.
+    Running { said: Message, cancel: CloudTaskCancel },
+    /// It is done, and what it made is in `folder`.
+    Done {
+        folder: String,
+        /// What it says in words.
+        answer: Option<String>,
+        files: Vec<String>,
+        is_copied: bool,
+    },
+}
+
+/// The form of one ability.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CloudTaskView {
+    /// What the ability is called, on a page that has more than one.
+    pub name: Option<ChoiceLabel>,
+    /// What goes to the cloud, where the form itself says it.
+    pub sends: Vec<String>,
+    pub fields: Vec<CloudTaskField>,
+    pub gate: CloudTaskGate,
+    /// What the account has, each with its value once that is known.
+    pub account: Vec<(Message, Option<ChoiceLabel>)>,
+    pub verdict: Option<CloudTaskVerdict>,
+    /// The platform said nothing of the cost, so the form says how it is charged.
+    pub tells_cost: bool,
+    /// What still has to be filled in.
+    pub waits_for: Option<String>,
+    pub step: CloudTaskStep,
+    pub failure: Option<CloudTaskFailure>,
+}
+
+impl CloudTaskView {
+    const fn is_busy(&self) -> bool {
+        matches!(self.step, CloudTaskStep::Sending | CloudTaskStep::Running { .. })
+    }
+
+    /// Whether what is in the fields can be changed.
+    fn is_open(&self) -> bool {
+        self.gate == CloudTaskGate::Ready && !self.is_busy()
+    }
+}
+
+/// What a press on a form asks for. `task` is the index of the form on its page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloudTaskAction {
+    /// In the field at `field` of the page; `None` lets go of what was chosen.
+    Choose {
+        field: usize,
+        option: Option<usize>,
+    },
+    Start(usize),
+    Cancel(usize),
+    GoOn {
+        task: usize,
+        way: CloudTaskWay,
+    },
+    CopyAnswer(usize),
+    OpenFile {
+        task: usize,
+        file: usize,
+    },
+}
+
+fn field(key: &'static str, field: &CloudTaskField, is_open: bool) -> Vec<Node> {
+    let CloudTaskField { label, help, is_required, control } = field;
+    let help = help.clone().map(ChoiceLabel::Text);
+    let node = match control {
+        CloudTaskControl::Line(value) => {
+            let line = TextField::new(key, label.clone(), value.clone()).hint(help).enabled(is_open);
+            if *is_required { line.required().into() } else { line.into() }
+        }
+        CloudTaskControl::Text { value, rows } => {
+            let text = TextArea::new(key, label.clone(), value.clone()).rows(*rows).hint(help).enabled(is_open);
+            if *is_required { text.required().into() } else { text.into() }
+        }
+        CloudTaskControl::Choice { options, chosen, may_be_none } => {
+            let none = may_be_none.then(|| String::from("—"));
+            let first = usize::from(*may_be_none);
+            let chosen = chosen.map(|chosen| chosen + first);
+            let select = Select::new(key, label.clone(), none.into_iter().chain(options.iter().cloned()), chosen);
+            let select = select.hint(help).enabled(is_open);
+            if *is_required { select.required().into() } else { select.into() }
+        }
+    };
+    vec![node]
+}
+
+fn way_on(key: String, index: usize, failure: &CloudTaskFailure) -> Vec<Node> {
+    let button = |way: CloudTaskWay| Button::new(key, way.message()).sm().press((WAY_ON, index)).into();
+    failure.way.map(button).into_iter().collect()
+}
+
+fn verdict(index: usize, verdict: &CloudTaskVerdict) -> Node {
+    let key = format!("cloud-task/{index}:verdict");
+    let hold = verdict.hold.clone().map(ChoiceLabel::Text);
+    let Some(refused) = &verdict.refused else {
+        return match hold {
+            Some(hold) => InlineNotice::new(key, Tone::Success, hold).title(Message::CloudTaskReady).into(),
+            None => InlineNotice::new(key, Tone::Success, Message::CloudTaskReady).into(),
+        };
+    };
+    let more = hold.map(|hold| Text::new(format!("{key}-hold"), hold).size(TextSize::Small).secondary().into());
+    InlineNotice::new(key.clone(), Tone::Warning, refused.words.clone())
+        .title(Message::CloudTaskBlocked)
+        .children(more.into_iter().collect())
+        .actions(way_on(format!("{key}-way"), index, refused))
+        .into()
+}
+
+fn account(index: usize, rows: &[(Message, Option<ChoiceLabel>)]) -> Node {
+    let list = KeyValueList::new(format!("cloud-task/{index}:account-rows")).framed();
+    let list = rows.iter().fold(list, |list, (label, value)| {
+        list.item(*label, value.clone().unwrap_or_else(|| ChoiceLabel::Text(String::from("…"))))
+    });
+    SettingGroup::new(format!("cloud-task/{index}:account"), Message::CloudTaskAccount)
+        .bare()
+        .children(nodes![list])
+        .into()
+}
+
+/// What the form says beside its button, and the way to stop the task.
+fn beside(index: usize, task: &CloudTaskView) -> Vec<Node> {
+    let words =
+        |words: Message| Text::new(format!("cloud-task/{index}:state"), words).size(TextSize::Small).secondary().into();
+    match (&task.step, task.gate) {
+        (CloudTaskStep::Running { said, cancel }, _) => {
+            match cancel {
+                CloudTaskCancel::Accepted => return vec![words(Message::CloudTaskCancelling)],
+                CloudTaskCancel::Over => return vec![words(*said)],
+                CloudTaskCancel::No | CloudTaskCancel::Asked => {}
+            }
+            let stop = Button::new(format!("{CANCEL}#{index}"), Message::CloudTaskCancel);
+            let stop = stop.busy(*cancel == CloudTaskCancel::Asked).press((CANCEL, index));
+            vec![words(*said), stop.into()]
+        }
+        (_, CloudTaskGate::SignedOut) => vec![words(Message::CloudTaskNeedsAccount)],
+        (_, CloudTaskGate::Recovering) => vec![words(Message::CloudTaskRecovering)],
+        (_, CloudTaskGate::Ready) => Vec::new(),
+    }
+}
+
+/// What the task made.
+fn made(index: usize, step: &CloudTaskStep) -> Vec<Node> {
+    let CloudTaskStep::Done { folder, answer, files, is_copied } = step else { return Vec::new() };
+    let of = |what: &str| format!("cloud-task/{index}:{what}");
+    let done = Stack::row(of("done")).gap(6).children(nodes![
+        Text::new(of("done-word"), Message::CloudTaskDone).size(TextSize::Small).ink(Ink::Tone(Tone::Success)),
+        Text::new(of("done-folder"), folder.clone()).size(TextSize::Small).code(),
+    ]);
+    let mut children = nodes![done];
+    if let Some(answer) = answer {
+        let text = Text::new(of("answer"), answer.clone()).size(TextSize::Small).code();
+        children.push(Stack::column(of("answer-box")).scrolls_at(320).children(nodes![text]).into());
+        let label = if *is_copied { Message::CommonCopied } else { Message::CommonCopy };
+        let copy = Button::new(format!("{COPY}#{index}"), label).sm().press((COPY, index));
+        children.push(Stack::row(of("answer-ways")).children(nodes![copy]).into());
+    }
+    let file = |(at, name): (usize, &String)| {
+        let at = index * FILES + at;
+        Button::new(format!("{FILE}#{at}"), name.clone()).sm().press((FILE, at)).into()
+    };
+    if !files.is_empty() {
+        let files = files.iter().take(FILES).enumerate().map(file).collect();
+        children.push(Stack::row(of("files")).children(files).into());
+    }
+    children
+}
+
+/// The form `task`, the one at `index` of its page. `first` is the index of its first field there.
+pub fn view(index: usize, first: usize, task: &CloudTaskView) -> Node {
+    let of = |what: &str| format!("cloud-task/{index}:{what}");
+    let mut children = Vec::new();
+    if !task.sends.is_empty() {
+        let lines = task.sends.iter().enumerate();
+        let lines = lines.map(|(at, line)| Text::new(of(&format!("sends{at}")), line.clone()).into()).collect();
+        children.push(SettingGroup::new(of("sends"), Message::CloudTaskSends).bare().children(lines).into());
+    }
+    if task.tells_cost {
+        children.push(Text::new(of("cost"), Message::CloudTaskCost).size(TextSize::Small).muted().into());
+    }
+    for (at, own) in task.fields.iter().enumerate().take_while(|(at, _)| first + at < FIELDS.len()) {
+        children.extend(field(FIELDS[first + at], own, task.is_open()));
+    }
+    if !task.account.is_empty() {
+        children.push(account(index, &task.account));
+    }
+    children.extend(task.verdict.as_ref().filter(|_| !task.is_busy()).map(|own| verdict(index, own)));
+    let label = match task.step {
+        CloudTaskStep::Sending => Message::CloudTaskSending,
+        CloudTaskStep::Running { .. } => Message::CloudTaskRunning,
+        CloudTaskStep::Open | CloudTaskStep::Done { .. } => Message::CloudTaskStart,
+    };
+    let start = Button::primary(cloud_task_start(index), label).enabled(task.is_open());
+    let start = start.blocked(task.waits_for.clone().filter(|_| task.is_open()).map(ChoiceLabel::Text));
+    let mut ways = beside(index, task);
+    ways.push(start.press((START, index)).into());
+    children.push(Stack::row(of("ways")).justify(Justify::End).align(Align::Center).children(ways).into());
+    children.extend(made(index, &task.step));
+    if let Some(failure) = &task.failure {
+        let notice = InlineNotice::new(of("failure"), Tone::Danger, failure.words.clone());
+        children.push(notice.actions(way_on(of("failure-way"), index, failure)).into());
+    }
+    let form = Stack::column(of("form")).gap(12).children(children);
+    let title = task.name.clone().unwrap_or_else(|| Message::CloudTaskTitle.into());
+    SettingGroup::new(of("group"), title).bare().children(nodes![form]).into()
+}
+
+/// The forms `tasks`, one after another.
+pub fn forms(tasks: &[CloudTaskView]) -> Vec<Node> {
+    let mut first = 0;
+    let form = |(index, task): (usize, &CloudTaskView)| {
+        let form = view(index, first, task);
+        first += task.fields.len();
+        form
+    };
+    tasks.iter().enumerate().map(form).collect()
+}
+
+/// What `intent` asks of `tasks`, the forms of the page.
+pub fn action(tasks: &[CloudTaskView], intent: UiIntent) -> Option<CloudTaskAction> {
+    let UiIntent::Choose { listbox, index } = intent else { return None };
+    let is_shown = |task: usize| task < tasks.len();
+    Some(match listbox {
+        START if is_shown(index) => CloudTaskAction::Start(index),
+        CANCEL if is_shown(index) => CloudTaskAction::Cancel(index),
+        COPY if is_shown(index) => CloudTaskAction::CopyAnswer(index),
+        FILE if is_shown(index / FILES) => CloudTaskAction::OpenFile { task: index / FILES, file: index % FILES },
+        WAY_ON => {
+            let task = tasks.get(index)?;
+            let refused = task.verdict.as_ref().and_then(|verdict| verdict.refused.as_ref());
+            // The refusal of the task itself stands in the place of what was said before it.
+            let way = task.failure.as_ref().or(refused).and_then(|failure| failure.way)?;
+            CloudTaskAction::GoOn { task: index, way }
+        }
+        key => {
+            let field = cloud_task_field(key)?;
+            let shown = tasks.iter().flat_map(|task| &task.fields).nth(field)?;
+            let CloudTaskControl::Choice { may_be_none, .. } = shown.control else { return None };
+            let option = if may_be_none { index.checked_sub(1) } else { Some(index) };
+            CloudTaskAction::Choose { field, option }
+        }
+    })
+}

@@ -951,6 +951,7 @@ fn staging_queues_the_prompt_once_without_resuming_the_session() {
         automation: AutomationId::new("daily").unwrap(),
         workspace_directory: None,
         prompt: String::from("summarise"),
+        model: None,
         delivery: PromptDelivery::Queue,
         resume: false,
     };
@@ -971,12 +972,18 @@ fn staging_queues_the_prompt_once_without_resuming_the_session() {
 
     // One that was made in a project works there, wherever the engine starts its own sessions.
     let project = CanonicalDirectory::new("/work/project-b").unwrap();
-    let in_project = StageRequest { workspace_directory: Some(project), ..request.clone() };
+    let model =
+        EngineModelRef { provider_id: ProviderId::new("codepuppy").unwrap(), model_id: ModelId::new("pro").unwrap() };
+    let in_project = StageRequest { workspace_directory: Some(project), model: Some(model), ..request.clone() };
     assert_eq!(connect(spec).stage(&in_project), Ok(()));
     let created = server.requests()[2].json();
     assert_eq!(
-        (&created["location"], &created["agent"]),
-        (&json!({ "directory": "/work/project-b" }), &json!("build"))
+        (&created["location"], &created["agent"], &created["model"]),
+        (
+            &json!({ "directory": "/work/project-b" }),
+            &json!("build"),
+            &json!({ "id": "pro", "providerID": "codepuppy" })
+        )
     );
 
     let dropping = LoopbackServer::start(|request| match request.line().as_str() {
@@ -994,8 +1001,8 @@ fn staging_queues_the_prompt_once_without_resuming_the_session() {
     assert_eq!(refusing.lines(), ["POST /api/session"]);
 }
 
-/// What the desktop asks a model itself: a session with a name, so that no model gives it one, which works
-/// alone, is no conversation and is taken away again.
+/// What the desktop asks a model itself: a session with a name, so that no model gives it one, which can do
+/// nothing, is no conversation and is taken away again.
 #[test]
 fn a_question_has_a_session_of_its_own_that_goes_with_the_answer() {
     let server = LoopbackServer::start(|request| match request.line().as_str() {
@@ -1017,7 +1024,7 @@ fn a_question_has_a_session_of_its_own_that_goes_with_the_answer() {
         json!({
             "id": "ses_1", "location": { "directory": "/work/project-b" }, "metadata": run, "agent": "build",
             "title": "自动化解析（临时）",
-            "permissions": [{ "action": "subagent", "resource": "*", "effect": "deny" }],
+            "permissions": [{ "action": "*", "resource": "*", "effect": "deny" }],
         })
     );
     // It starts at once, as what a person sends does.

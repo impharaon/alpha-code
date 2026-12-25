@@ -325,7 +325,8 @@ impl DesktopHost {
     fn focused_page_text(&self, window: WindowId, focused: Option<&str>) -> Option<(PageTextField, String)> {
         let core = self.core.borrow();
         let asked = core.elicitation_text(window, focused?).or_else(|| core.option_text(window, focused?));
-        if let Some(asked) = asked.or_else(|| core.automation_text(window, focused?)) {
+        let asked = asked.or_else(|| core.automation_text(window, focused?));
+        if let Some(asked) = asked.or_else(|| core.cloud_task_text(window, focused?)) {
             return Some(asked);
         }
         let (field, text) = core.windows.get(&window)?.page_text(focused?)?;
@@ -350,6 +351,7 @@ impl DesktopHost {
             PageTextField::Builtin => core.type_builtin(window, text),
             PageTextField::PackageSearch => core.type_package_search(window, text),
             PageTextField::Option { field, .. } => core.type_option(window, field, text),
+            PageTextField::CloudTask { field, .. } => core.type_in_task(window, field, text),
             PageTextField::ChatName => core.type_chat_name(window, text),
             PageTextField::Palette => core.type_palette(window, text),
         }

@@ -37,7 +37,7 @@ use std::sync::mpsc::channel;
 use std::thread;
 
 use codepuppy_account::PlatformPurposeScope;
-use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, RunPhase, ScheduleSpec};
+use codepuppy_automation::{AutomationTask, CatchUpPolicy, RunPhase, ScheduleSpec};
 use codepuppy_cloud::{CloudToolCall, DispatchOutcome, FirstPartyCloudTool, ModerationVerdict};
 use codepuppy_contracts::entities::{
     AccountEpoch, AutomationId, CanonicalDirectory, EngineGeneration, EnginePurpose, InstallScope, PackageId,
@@ -1026,11 +1026,9 @@ fn hourly(world: &World, id: &str, prompt: &str) -> AutomationTask {
         prompt: prompt.to_owned(),
         enabled: true,
         schedule: ScheduleSpec::Interval { every_minutes: 60 },
-        overlap: OverlapPolicy::Skip,
         catch_up: CatchUpPolicy::SkipMissed,
         anchor: world.clock.now_utc(),
         next_due: None,
-        queued: None,
     }
 }
 

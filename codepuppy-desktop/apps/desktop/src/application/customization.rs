@@ -1410,7 +1410,9 @@ impl HostCore {
             is_checking: self.is_checking(),
             locale: self.kernel.locale,
         };
-        customization_binding::props(&facts, state.parts.extensions())
+        let mut props = customization_binding::props(&facts, state.parts.extensions());
+        props.cloud_tasks = self.cloud_task_views(window);
+        props
     }
 }
 
@@ -1470,6 +1472,10 @@ impl DesktopHost {
     /// background worker, so the press never waits for the disk; the page shows the committed rows
     /// until it lands, and its failure is named in the window.
     pub fn customization_action(&self, window: WindowId, action: CustomizationAction) -> Result<(), HostError> {
+        let action = match action {
+            CustomizationAction::Task(action) => return self.cloud_task_action(window, action),
+            other => other,
+        };
         let key = |item: ItemRef| PackageKey { id: item.id, scope: item.scope };
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
@@ -1625,6 +1631,7 @@ impl DesktopHost {
                 let test = core.test_connection(press, key(item), part);
                 core.begin_press(press, Awaited::Other, test)?;
             }
+            CustomizationAction::Task(_) => {}
         }
         Ok(())
     }

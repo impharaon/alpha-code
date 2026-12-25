@@ -390,6 +390,7 @@ impl HostCore {
         if draws_all {
             self.kernel.redraw();
         }
+        self.begin_waiting_changes();
         self.begin_look_ups();
         true
     }

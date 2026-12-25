@@ -220,6 +220,7 @@ fn package(id: &str, name: Option<&str>, scope: InstallScope, state: PackageRunt
         state,
         connector: None,
         connectors: Vec::new(),
+        cloud: Vec::new(),
         failed_to_load: false,
         quarantined: false,
         awaits_project_trust: false,

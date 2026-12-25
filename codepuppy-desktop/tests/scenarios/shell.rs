@@ -23,7 +23,7 @@ mod support;
 #[path = "../support/wave2.rs"]
 mod wave2;
 
-use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, ScheduleSpec, TurnOutcome};
+use codepuppy_automation::{AutomationTask, CatchUpPolicy, ScheduleSpec, TurnOutcome};
 use codepuppy_contracts::entities::{AutomationId, CanonicalDirectory, InstallScope, SessionId};
 use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_contracts::ports::ClockPort;
@@ -1346,11 +1346,9 @@ fn the_sidebar_lists_the_automations_with_what_is_next_for_each() {
             prompt: name.into(),
             enabled: true,
             schedule: ScheduleSpec::Interval { every_minutes },
-            overlap: OverlapPolicy::Skip,
             catch_up: CatchUpPolicy::SkipMissed,
             anchor: world.clock.now_utc(),
             next_due: None,
-            queued: None,
         })
         .unwrap();
     }

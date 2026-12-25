@@ -117,6 +117,11 @@ fn names(entry: &Value, session: &SessionId, message: &MessageId) -> bool {
     text(entry, "id") == Some(message.as_str()) && of_session("sessionID") && of_session("sessionId")
 }
 
+/// `model` as the engine takes it for a session.
+fn model_body(model: &EngineModelRef) -> Value {
+    json!({ "id": model.model_id.as_str(), "providerID": model.provider_id.as_str() })
+}
+
 impl EngineConnectionHandle {
     /// Sends a request with an effect, once.
     fn effect(&self, request: &EngineRequest) -> Effect {
@@ -285,7 +290,7 @@ impl EngineConnectionHandle {
             _ => Err(DefiniteSendError::SelectionFailed),
         };
         if let Some(model) = &submission.model {
-            let mut wanted = json!({ "id": model.model_id.as_str(), "providerID": model.provider_id.as_str() });
+            let mut wanted = model_body(model);
             if let Some(variant) = &submission.variant {
                 wanted["variant"] = json!(variant.as_str());
             }

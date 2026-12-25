@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 use codepuppy_account::{
     Command as AccountCommand, DiscoveredEndpoints, Edition, EnvironmentTier, ProcessEndpointOverrides,
 };
-use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, RunPhase, ScheduleSpec, TurnOutcome};
+use codepuppy_automation::{AutomationTask, CatchUpPolicy, RunPhase, ScheduleSpec, TurnOutcome};
 use codepuppy_cloud::{CloudFailure, CloudToolCall, DispatchOutcome, FirstPartyCloudTool};
 
 use codepuppy_contracts::entities::{
@@ -421,11 +421,9 @@ fn automation_run(run: &Run) -> Acquired {
         prompt: String::from("brief me"),
         enabled: true,
         schedule: ScheduleSpec::Interval { every_minutes: 60 },
-        overlap: OverlapPolicy::Skip,
         catch_up: CatchUpPolicy::SkipMissed,
         anchor: run.outside.clock.now_utc(),
         next_due: None,
-        queued: None,
     };
     run.host.upsert_automation(task).map_err(failed("the automation was not saved"))?;
     let running = || {

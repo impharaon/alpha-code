@@ -165,18 +165,17 @@ mod tests {
     /// The agents and the commands are those of the engine in this repository.
     #[test]
     fn the_abilities_are_the_ones_the_engine_brings() {
-        let read = |file: &str| {
-            let core = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../packages/core/src/plugin");
-            std::fs::read_to_string(format!("{core}/{file}")).unwrap()
-        };
-        let agents = read("agent.ts") + &read("plan.ts");
+        let agents = concat!(
+            include_str!("../../../../packages/core/src/plugin/agent.ts"),
+            include_str!("../../../../packages/core/src/plugin/plan.ts")
+        );
         let named = |name: &str| agents.contains(&format!("Agent.ID.make(\"{name}\")"));
         for name in AGENTS.into_iter().filter(|name| *name != DEFAULT_AGENT).chain(["compaction", "title", "summary"]) {
             assert!(named(name), "{name}");
         }
         assert_eq!(agents.matches("Agent.ID.make(\"").count(), AGENTS.len() - 1 + 3, "another agent");
         assert!(agents.contains("editor.update(Agent.defaultID"));
-        let commands = read("command.ts");
+        let commands = include_str!("../../../../packages/core/src/plugin/command.ts");
         for name in COMMANDS {
             assert!(commands.contains(&format!("\"{name}\"")), "{name}");
         }

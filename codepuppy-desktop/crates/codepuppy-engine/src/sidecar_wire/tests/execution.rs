@@ -143,7 +143,7 @@ fn the_extension_reads_the_generation_and_the_reload_it_is_sent() {
             "type": "codepuppy.reload.report", "generation": sent["message"]["generation"], "scope": "global",
             "outcome": "reloaded", "directories": ["/work/repo"],
         });
-        assert_eq!(parsed_by(&[("parseCodePuppySidecarInbound", report.clone())]), [report.clone()]);
+        assert_eq!(parsed_by(&[("parseCodePuppySidecarInbound", report.clone())]), std::slice::from_ref(&report));
         let heard = SidecarInbound::Reloaded(ReloadReport { request: asked, outcome: ReloadOutcome::Reloaded });
         assert_eq!(taken("codepuppy.reload.report", json!({ "message": report })), Ok(heard.clone()));
         assert!(heard.method().is_none(), "a report asks for nothing");

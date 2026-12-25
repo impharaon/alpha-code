@@ -68,8 +68,8 @@ use crate::runtime::resource_registry::DataRootKey;
 /// The engine generation and account epoch a host starts at; a restored sign-in moves the epoch on.
 const FIRST_GENERATION: EngineGeneration = EngineGeneration::new(1);
 const FIRST_EPOCH: AccountEpoch = AccountEpoch::new(1);
-/// The publication of the plugin catalog this version comes with, as `release-prep.ts` took it.
-const SHIPPED_CATALOG: &[u8] = include_bytes!("../../../../../packages/ui-mac/resources/catalog-v2/snapshot.json");
+/// The publication of the plugin catalog this version comes with, as `sync-catalog-snapshot.mjs` took it.
+const SHIPPED_CATALOG: &[u8] = include_bytes!("../../assets/catalog.json");
 
 // ── what lies outside ────────────────────────────────────────────────────────────────────────
 

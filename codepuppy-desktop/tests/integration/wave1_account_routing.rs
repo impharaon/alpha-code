@@ -42,7 +42,7 @@ use std::time::Duration;
 use codepuppy_account::{
     AuthState, ByokKeyStatus, CredentialSealer, DomainError, Edition, EndpointInputs, EndpointSource, EnvironmentTier,
     EnvironmentsV1, PkceExchange, PlatformPurposeScope, ProcessEndpointOverrides, RenewalAction, RenewalOutcome,
-    RenewalSettlement, RouteMode, SealError, SignInGrant, WalletSession,
+    RenewalSettlement, RouteMode, SealError, ServiceAt, SignInGrant, WalletSession,
 };
 use codepuppy_automation::{
     AutomationTask, CatchUpPolicy, CloudJobState, LinkedCloudJob, OverlapPolicy, RunPhase, ScheduleSpec, TurnOutcome,
@@ -1462,6 +1462,13 @@ const OWN_ENDPOINTS: &str = r#"{"v":1,"providers":[{"id":"my-openai","name":"My 
 "#;
 const OWN_ADDRESS: &str = "https://api.openai.com/v1";
 
+/// Saves `key` as the key of the endpoint of [`OWN_ENDPOINTS`].
+fn save_own_key(host: &DesktopHost, key: &str) {
+    let service = ServiceAt { provider: provider("my-openai"), address: OWN_ADDRESS.to_owned() };
+    let save = codepuppy_account::Command::SetServiceKey { service, api_key: secret(key) };
+    host.account_service().unwrap().apply(save).unwrap();
+}
+
 /// An engine nobody may start: whoever reads its registration fails the test.
 struct Asleep;
 
@@ -1491,9 +1498,8 @@ fn rt01_a_cold_start_has_the_stored_models_and_says_what_each_lacks_without_an_e
     let mut environment = outside(&website, StartOrder::BeforeFirstFrame, false);
     environment.account_link = Some(Arc::clone(&first));
     let rt = signed_in_at(&composition.desktop_host(signed_out_config(), environment), &website);
-    for own in ["deepseek", "my-openai"] {
-        first.save_byok_key(provider(own), secret("sk-w1-cold")).unwrap();
-    }
+    first.save_byok_key(provider("deepseek"), secret("sk-w1-cold")).unwrap();
+    save_own_key(host_of(&rt), "sk-w1-cold");
     drop(rt);
     let direct = serde_json::from_str::<Value>(BYOK_CATALOG).unwrap()["value"].take().to_string().into_bytes();
     write(layout.path(LayoutKey::ByokCatalog), &direct);
@@ -1845,8 +1851,14 @@ impl CallingEngine {
             return Some((platform.base_url.to_string(), platform.credential.expose_secret().clone()));
         }
         let display = provider.strip_suffix("-byok").unwrap_or(provider);
-        let (_, key) = access.provider_keys.into_iter().find(|(keyed, _)| keyed.as_str() == display)?;
-        let address = byok_adapter(display).map_or(OWN_ADDRESS, |adapter| adapter.base_url);
+        let (address, key) = if let Some(adapter) = byok_adapter(display) {
+            let (_, key) = access.provider_keys.into_iter().find(|(keyed, _)| keyed.as_str() == display)?;
+            (adapter.base_url.to_owned(), key)
+        } else {
+            let (service, key) =
+                access.service_keys.into_iter().find(|(keyed, _)| keyed.provider.as_str() == display)?;
+            (service.address, key)
+        };
         let (_, here) = self.elsewhere.iter().find(|(there, _)| *there == address)?;
         Some((here.clone(), key.expose_secret().clone()))
     }
@@ -2012,7 +2024,7 @@ fn p0_03_each_of_the_three_routes_streams_a_whole_answer_and_a_missing_key_never
     // The keys are saved, and an engine that has them registers the provider.
     let link = engine.account.get().unwrap();
     link.save_byok_key(provider("deepseek"), secret("sk-w1-direct")).unwrap();
-    link.save_byok_key(provider("my-openai"), secret("sk-w1-own")).unwrap();
+    save_own_key(host_of(&rt), "sk-w1-own");
     world.engine.state().platform.push((BYOK.to_owned(), String::from("deepseek-v4-pro")));
     drop((engine, rt));
     let (engine, mut rt) = life();

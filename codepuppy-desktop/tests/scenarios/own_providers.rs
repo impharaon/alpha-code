@@ -20,6 +20,7 @@ mod support;
 mod wave2;
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use codepuppy_contracts::layout::LayoutKey;
 use codepuppy_contracts::models::ProviderId;
@@ -33,11 +34,15 @@ use support::*;
 
 const DEEPSEEK: &str = "api.deepseek.com";
 const GATEWAY: &str = "llm.example.com";
+/// Where the gateway moves to.
+const MOVED: &str = "next.example.com";
 const KEY: &str = "sk-first-0001";
 const NEW_KEY: &str = "sk-second-0002";
 
 const ADD: &str = "models/providers-add";
 const PROVIDER: &str = "models/provider-choice";
+const NAME: &str = "models/custom-name";
+const ADDRESS: &str = "models/custom-url";
 const TYPED_KEY: &str = "models/custom-key";
 const TEST_TYPED: &str = "models/provider-test";
 const SAVE: &str = "models/provider-save";
@@ -99,6 +104,47 @@ fn saves(rt: &mut Runtime<WindowShell>) {
     until(rt, "the save", |rt| element(rt, DIALOG).is_none());
 }
 
+/// Puts `text` in the place of what `field` has.
+fn retype(rt: &mut Runtime<WindowShell>, field: &str, text: &str) {
+    empty(rt, field);
+    fill(rt, field, text);
+}
+
+#[cfg(unix)]
+fn allow(path: &std::path::Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// The address of the service at `host`.
+fn address(host: &str) -> String {
+    format!("https://{host}/v1")
+}
+
+/// Adds the service `company-llm` at [`GATEWAY`] with [`KEY`].
+fn add_gateway(rt: &mut Runtime<WindowShell>) {
+    opens_dialog(rt, ADD);
+    pick_option(rt, PROVIDER, text(Message::ProvidersOther));
+    for (field, typed) in
+        [(NAME, "Company LLM"), (ADDRESS, &address(GATEWAY)), ("models/custom-model", "gpt-5-mini"), (TYPED_KEY, KEY)]
+    {
+        fill(rt, field, typed);
+    }
+}
+
+/// Opens the dialog that changes `company-llm`.
+fn edits_gateway(rt: &mut Runtime<WindowShell>) {
+    more(rt, "company-llm", 0);
+    assert!(says_now(rt, "Edit Company LLM"));
+}
+
+/// Presses `button` and waits until everything it asked for is there.
+fn presses(rt: &mut Runtime<WindowShell>, button: &str) {
+    press(rt, button);
+    until(rt, "the end of it", |rt| host_of(rt).pending_background_jobs() == 0);
+    refresh(rt);
+}
+
 /// What the model services were asked: where, with which key, for which model.
 fn questions(world: &World) -> Vec<(String, String, String)> {
     let asked = std::mem::take(&mut world.platform.state().service_asked);
@@ -108,6 +154,11 @@ fn questions(world: &World) -> Vec<(String, String, String)> {
 
 fn asked(place: &str, key: &str, model: &str) -> (String, String, String) {
     (place.to_owned(), key.to_owned(), model.to_owned())
+}
+
+/// The gateway at `host` was asked with `key`.
+fn gateway_asked(host: &str, key: &str) -> (String, String, String) {
+    asked(&format!("{host}/v1/chat/completions"), key, "gpt-5-mini")
 }
 
 /// The references a new chat can start on.
@@ -122,6 +173,14 @@ fn offered(host: &DesktopHost, rt: &Runtime<WindowShell>) -> Vec<String> {
 fn key_of(host: &DesktopHost, provider: &str) -> Option<String> {
     let service = host.account_service().unwrap();
     service.byok_key(&ProviderId::new(provider).unwrap()).map(|key| key.expose_secret().clone())
+}
+
+/// The keys of the service `id` of the user, each with the address it is for.
+fn service_keys(host: &DesktopHost, id: &str) -> Vec<(String, String)> {
+    let account = host.account_service().unwrap();
+    let services = account.byok_status().services.into_keys().filter(|service| service.provider.as_str() == id);
+    let key = |service| account.service_key(&service).map(|key| (service.address, key.expose_secret().clone()));
+    services.filter_map(key).collect()
 }
 
 /// The stored endpoints, as the released client reads and writes them.
@@ -267,11 +326,12 @@ fn an_endpoint_is_added_by_its_name_switched_off_changed_and_removed() {
     let document = stored(&world);
     assert_eq!(document["providers"][0]["models"], json!(["qwen-vl"]));
     assert_eq!(document["providers"][0]["imageInput"], json!(["qwen-vl"]));
-    assert_eq!(key_of(&host, "company-llm").as_deref(), Some(KEY));
+    let address = document["providers"][0]["baseURL"].as_str().unwrap().to_owned();
+    assert_eq!(service_keys(&host, "company-llm"), [(address, KEY.to_owned())]);
 
     more(&mut rt, "company-llm", 2);
     until_says(&mut rt, text(Message::ProvidersEmpty));
-    until(&mut rt, "its key to go", |rt| key_of(host_of(rt), "company-llm").is_none());
+    until(&mut rt, "its key to go", |rt| service_keys(host_of(rt), "company-llm").is_empty());
     assert_eq!(stored(&world)["providers"], json!([]));
     world.nothing_left_this_computer();
 }
@@ -304,6 +364,83 @@ fn an_endpoint_that_does_not_work_says_why_and_what_was_typed_stays() {
     until_says(&mut rt, "Can’t connect: The connection failed");
     saves(&mut rt);
     assert_eq!(stored(&world)["providers"][0]["id"], json!("deepseek-2"), "the other id is a provider's own");
+    world.nothing_left_this_computer();
+}
+
+/// The key of a service or the list of the services cannot be written while its address and its key are changed. The
+/// service stays where it was with the key it had, also in the next run, and the same press moves both later.
+#[cfg(unix)]
+#[test]
+fn a_service_moves_with_its_key_or_not_at_all() {
+    let world = World::new("providers-moves");
+    let services = [(GATEWAY, KEY), (MOVED, NEW_KEY)].map(|(host, key)| (host.to_owned(), vec![key.to_owned()]));
+    world.platform.state().services = services.into();
+    let list = world.root.path.join(codepuppy_storage::relative_path(LayoutKey::CustomProviders));
+    let locked = |is_so| world.keys.locked.store(is_so, Ordering::SeqCst);
+    let closed = |is_so| allow(list.parent().unwrap(), if is_so { 0o500 } else { 0o700 });
+    let ways: [(Message, &dyn Fn(bool)); 2] =
+        [(Message::AppKeychainUnavailable, &locked), (Message::AppDataNoPermission, &closed)];
+    let mut host = world.start();
+    let mut rt = window(&host);
+    add_gateway(&mut rt);
+    saves(&mut rt);
+    for (reason, happens) in ways {
+        let mut other = window(&host);
+        edits_gateway(&mut rt);
+        retype(&mut rt, ADDRESS, &address(MOVED));
+        fill(&mut rt, TYPED_KEY, NEW_KEY);
+        happens(true);
+        press(&mut rt, SAVE);
+        until_says(&mut rt, text(reason));
+        assert_eq!(stored(&world)["providers"][0]["baseURL"], json!(address(GATEWAY)), "{reason:?}");
+        refresh(&mut other);
+        presses(&mut other, &row("company-llm", "test"));
+        assert_eq!(questions(&world), [gateway_asked(GATEWAY, KEY)], "{reason:?}");
+        happens(false);
+        assert_eq!((value(&rt, ADDRESS), value(&rt, TYPED_KEY).len()), (address(MOVED), "•".len() * NEW_KEY.len()));
+        host.shutdown(PATIENCE);
+        drop((rt, other, host));
+
+        host = world.start();
+        rt = window(&host);
+        presses(&mut rt, &row("company-llm", "test"));
+        assert_eq!(questions(&world), [gateway_asked(GATEWAY, KEY)], "{reason:?}, in the next run");
+    }
+    edits_gateway(&mut rt);
+    retype(&mut rt, ADDRESS, &address(MOVED));
+    fill(&mut rt, TYPED_KEY, NEW_KEY);
+    locked(true);
+    press(&mut rt, SAVE);
+    until_says(&mut rt, text(Message::AppKeychainUnavailable));
+    locked(false);
+    saves(&mut rt);
+    host.shutdown(PATIENCE);
+    drop((rt, host));
+    let host = world.start();
+    let mut rt = window(&host);
+    presses(&mut rt, &row("company-llm", "test"));
+    assert_eq!(questions(&world), [gateway_asked(MOVED, NEW_KEY)]);
+    world.nothing_left_this_computer();
+}
+
+/// The key of a new service could not be stored. Pressing again adds that service, and not another one beside it.
+#[test]
+fn a_new_service_whose_key_was_not_stored_is_added_by_the_next_press() {
+    let world = World::new("providers-again");
+    world.platform.state().services = [(GATEWAY.to_owned(), vec![KEY.to_owned()])].into();
+    let host = world.start();
+    let mut rt = window(&host);
+    add_gateway(&mut rt);
+    world.keys.locked.store(true, Ordering::SeqCst);
+    press(&mut rt, SAVE);
+    until_says(&mut rt, text(Message::AppKeychainUnavailable));
+    world.keys.locked.store(false, Ordering::SeqCst);
+    saves(&mut rt);
+    let services = stored(&world)["providers"].clone();
+    let ids: Vec<&Value> = services.as_array().unwrap().iter().map(|entry| &entry["id"]).collect();
+    assert_eq!(ids, [&json!("company-llm")]);
+    presses(&mut rt, &row("company-llm", "test"));
+    assert_eq!(questions(&world), [gateway_asked(GATEWAY, KEY)]);
     world.nothing_left_this_computer();
 }
 

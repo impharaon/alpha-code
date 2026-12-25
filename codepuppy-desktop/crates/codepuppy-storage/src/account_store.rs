@@ -21,7 +21,7 @@ use std::sync::Arc;
 use codepuppy_account::{
     AccessToken, AccountIdentity, AllowedEnvSecrets, ByokKeyTable, CredentialRecord, CredentialSealer, CredentialSlot,
     CredentialTable, DiscoveredEndpoints, Edition, EndpointKey, EnvSecretName, Persisted, PkceChallengeState,
-    PlatformPurposeScope, Ports, RestoredAccount, StoredAuth, TokenPurpose,
+    PlatformPurposeScope, Ports, RestoredAccount, ServiceAt, StoredAuth, TokenPurpose,
 };
 #[cfg(test)]
 use codepuppy_account::{SealError, UnavailableSealer};
@@ -298,13 +298,21 @@ fn encode_byok(keys: &ByokKeyTable) -> Value {
             map.insert(provider.as_str().to_owned(), Value::String(key.expose_secret().clone()));
         }
     }
-    json!({ "keys": Value::Object(map) })
+    let services = keys.services().map(|(service, key)| {
+        json!({ "id": service.provider.as_str(), "address": service.address, "key": key.expose_secret() })
+    });
+    json!({ "keys": Value::Object(map), "services": services.collect::<Vec<_>>() })
 }
 
 fn decode_byok(value: &Value) -> Option<ByokKeyTable> {
     let mut keys = ByokKeyTable::default();
     for (provider, key) in value.get("keys")?.as_object()? {
         keys.set(ProviderId::new(provider.as_str()).ok()?, Redacted::new(key.as_str()?.to_owned())).ok()?;
+    }
+    for service in value.get("services")?.as_array()? {
+        let text = |name: &str| Some(service.get(name)?.as_str()?.to_owned());
+        let at = ServiceAt { provider: ProviderId::new(text("id")?).ok()?, address: text("address")? };
+        keys.set_service(at, Redacted::new(text("key")?)).ok()?;
     }
     Some(keys)
 }

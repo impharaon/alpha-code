@@ -528,12 +528,13 @@ pub const PROVIDER_LIST_LINE: &str = "GET /v1/byok-catalog";
 
 /// Fixed addresses elsewhere, and where the platform of the test answers for them: the published
 /// catalog, the server of the published connector, and the services of models.
-pub const ELSEWHERE: [(&str, &str); 5] = [
+pub const ELSEWHERE: [(&str, &str); 6] = [
     ("https://codepuppy.cn/catalog/", "/catalog/"),
     ("https://mcp.supabase.com/", "/connector/"),
     ("https://api.deepseek.com/", "/service/api.deepseek.com/"),
     ("https://api.minimaxi.com/", "/service/api.minimaxi.com/"),
     ("https://llm.example.com/", "/service/llm.example.com/"),
+    ("https://next.example.com/", "/service/next.example.com/"),
 ];
 
 /// The network of Production: its own client, except that this computer is all there is.

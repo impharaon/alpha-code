@@ -13,7 +13,7 @@
 //! committed one is told the renewal already happened. [`AccountService::renew`] runs the whole
 //! exchange for a caller that can wait: it asks the issuer or waits for the one who does.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -27,7 +27,7 @@ use crate::claims::{AccountIdentity, AccountStatusV1, AccountSummaryV1};
 use crate::credentials::{
     AccessToken, AllowedEnvSecrets, ByokKeyStatus, ByokKeyTable, CredentialGeneration, CredentialRevision,
     CredentialTable, EnvSecretName, EnvironmentKey, IssuedCredentials, KeyMark, KeySource, PkceChallengeState,
-    PlatformPurposeScope, TokenPurpose,
+    PlatformPurposeScope, ServiceAt, TokenPurpose,
 };
 use crate::environments::{
     DiscoveredEndpoints, Edition, EndpointInputs, EndpointUrl, EnvironmentTier, EnvironmentsV1,
@@ -115,8 +115,10 @@ pub struct PlatformModels {
 pub struct ModelAccess {
     /// `None` while the account holds no valid credential for models.
     pub platform: Option<PlatformModels>,
-    /// The user's own key of each provider that has one.
+    /// The user's own key of each provider the application knows that has one.
     pub provider_keys: Vec<(ProviderId, Redacted<String>)>,
+    /// The key of each service the user added, with the address it is for.
+    pub service_keys: Vec<(ServiceAt, Redacted<String>)>,
 }
 
 /// Identifier of one open renewal.
@@ -226,7 +228,7 @@ impl State {
     /// this run, which then stands, also when it left no key.
     fn take_stored_keys(&mut self, stored: ByokKeyTable) {
         // Finding none decides nothing: a staged start restores nothing first and reads the files later.
-        if !self.byok_known && !stored.configured_providers().is_empty() {
+        if !self.byok_known && stored != ByokKeyTable::default() {
             self.byok = stored;
             self.byok_known = true;
             self.revision = self.revision.next();
@@ -258,6 +260,12 @@ impl State {
         keys
     }
 
+    /// Whom the user has a key of: of the providers the application knows, and of the services they added.
+    fn keyed(&self) -> Vec<ProviderId> {
+        let services = self.byok.services().map(|(service, _)| service.provider.clone());
+        self.provider_keys().into_keys().chain(services).collect::<BTreeSet<_>>().into_iter().collect()
+    }
+
     fn snapshot(&self, other_edition: Edition) -> Snapshot {
         let auth_mode = if self.auth == AuthState::SignedIn && self.credentials.holds_platform_access() {
             CloudAuthMode::PlatformAccess
@@ -273,7 +281,7 @@ impl State {
             edition: self.edition,
             credential_generation: self.generation,
             configured_purposes: self.credentials.purposes(),
-            byok_providers: self.provider_keys().into_keys().collect(),
+            byok_providers: self.keyed(),
             env_variable_names: self.env_secrets.names(),
             summary: self
                 .identity
@@ -755,6 +763,15 @@ impl AccountService {
                 keys.remove(&provider);
                 Ok(())
             }),
+            Command::SetServiceKey { service, api_key } => self.edit_byok(|keys| keys.set_service(service, api_key)),
+            Command::UndoServiceKey { service, stored, before } => self.edit_byok(|keys| {
+                keys.undo_service(service, &stored, before);
+                Ok(())
+            }),
+            Command::KeepServiceKeys(kept) => self.edit_byok(|keys| {
+                keys.keep_services(&kept);
+                Ok(())
+            }),
             Command::SetEnvSecret { name, value } => self.edit_env(|secrets| secrets.set(name, value)),
             Command::RemoveEnvSecret { name } => self.edit_env(|secrets| {
                 secrets.remove(&name);
@@ -807,12 +824,24 @@ impl AccountService {
         let keys = state.provider_keys().into_iter();
         let marks: BTreeMap<_, _> =
             keys.map(|(provider, (source, key))| (provider, KeyMark::of(source, key))).collect();
-        ByokKeyStatus { revision: state.revision, configured: marks.keys().cloned().collect(), marks }
+        let services =
+            state.byok.services().map(|(service, key)| (service.clone(), KeyMark::of(KeySource::Saved, key)));
+        ByokKeyStatus {
+            revision: state.revision,
+            configured: marks.keys().cloned().collect(),
+            marks,
+            services: services.collect(),
+        }
     }
 
     /// The configured key of a BYOK provider, for the adapter that sends it.
     pub fn byok_key(&self, provider: &ProviderId) -> Option<Redacted<String>> {
         self.state().provider_keys().get(provider).map(|(_, key)| (*key).clone())
+    }
+
+    /// The key that was given for `service` at its address, for the adapter that sends it there.
+    pub fn service_key(&self, service: &ServiceAt) -> Option<Redacted<String>> {
+        self.state().byok.service_key(service).cloned()
     }
 
     /// The value of an allowlisted environment secret, for the adapter that injects it.
@@ -867,6 +896,10 @@ impl AccountService {
             credential: token.access_token.clone(),
         });
         let keyed = state.provider_keys().into_iter();
-        Ok(ModelAccess { platform, provider_keys: keyed.map(|(provider, (_, key))| (provider, key.clone())).collect() })
+        Ok(ModelAccess {
+            platform,
+            provider_keys: keyed.map(|(provider, (_, key))| (provider, key.clone())).collect(),
+            service_keys: state.byok.services().map(|(service, key)| (service.clone(), key.clone())).collect(),
+        })
     }
 }

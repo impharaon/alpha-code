@@ -278,61 +278,57 @@ impl HostCore {
         }
     }
 
-    /// Whom a test of `provider` asks: its address, its interface and its first model.
-    fn service_of(&self, provider: &ProviderId) -> Option<ProbeTarget> {
-        let key = Redacted::default();
+    /// Whom a test of `provider` asks: its address, its interface and its first model, as they are in force, with the
+    /// key that is stored for that address.
+    fn service_of(&self, provider: &ProviderId) -> Option<(ProbeTarget, Option<Redacted<String>>)> {
+        let (key, account) = (Redacted::default(), self.account.service());
         if let Some(adapter) = byok_adapter(provider.as_str()) {
             let list = self.models.service.catalog_facts().byok_list.as_deref()?;
             let model = list.provider(provider.as_str())?.tested()?.as_str().to_owned();
             let api = providers_binding::api_of(adapter.protocol);
-            return Some(ProbeTarget { api, base_url: adapter.base_url.to_owned(), model, key });
+            let target = ProbeTarget { api, base_url: adapter.base_url.to_owned(), model, key };
+            return Some((target, account.and_then(|account| account.byok_key(provider))));
         }
-        let list = self.models.latest_custom_list().ok()?;
-        let entry = list.get(provider)?;
+        let entry = self.models.service.snapshot().custom_providers.as_ref()?.get(provider)?;
         let model = entry.tested()?.as_str().to_owned();
         let api = providers_binding::api_of(entry.protocol);
-        Some(ProbeTarget { api, base_url: entry.base_url.clone(), model, key })
+        let target = ProbeTarget { api, base_url: entry.base_url.clone(), model, key };
+        Some((target, account.and_then(|account| account.service_key(&models_binding::place_of(entry)))))
     }
 
     /// Asks `provider` whether it answers to its stored key.
     fn test_stored(&mut self, window: WindowId, provider: ProviderId) -> Result<(), HostError> {
         // Removed since the row was drawn.
-        let Some(target) = self.service_of(&provider) else { return Ok(()) };
-        self.ask_service(window, Asked::Stored(provider.clone()), target, Some(provider))
+        let Some((target, key)) = self.service_of(&provider) else { return Ok(()) };
+        self.ask_service(window, Asked::Stored(provider), target, key)
     }
 
     /// Asks the provider of the dialog whether it answers to what is typed. Where no key is, it is asked with
     /// the one that is stored.
     fn test_typed(&mut self, window: WindowId) -> Result<(), HostError> {
         let Some(form) = self.own::<ModelsScope>().form(window).cloned() else { return Ok(()) };
-        let target = match &form.built_in {
+        let asked = match &form.built_in {
             Some(provider) => self.service_of(provider),
-            None => Some(providers_binding::typed_service(&form)),
+            None => Some((providers_binding::typed_service(&form), self.stored_key(&form).and_then(|(_, key)| key))),
         };
-        let Some(target) = target else { return Ok(()) };
-        let key = models_binding::typed_key(&form);
-        let stored = if key.is_none() { form.editing } else { None };
-        self.ask_service(window, Asked::Typed, ProbeTarget { key: key.unwrap_or_default(), ..target }, stored)
+        let Some((target, stored)) = asked else { return Ok(()) };
+        self.ask_service(window, Asked::Typed, target, models_binding::typed_key(&form).or(stored))
     }
 
-    /// Asks `target` for `window`, with the stored key of `stored` in place of the one it has.
+    /// Asks `target` for `window` with `key`. Both are taken as they are now, so what is stored meanwhile goes to
+    /// nobody it was not stored for.
     fn ask_service(
         &mut self,
         window: WindowId,
         asked: Asked,
         target: ProbeTarget,
-        stored: Option<ProviderId>,
+        key: Option<Redacted<String>>,
     ) -> Result<(), HostError> {
         let feed = self.models.catalog_feed.clone().ok_or(HostError::AccountUnavailable)?;
-        let service = self.account.service().cloned().ok_or(HostError::AccountUnavailable)?;
         // Every job counts, so no other question has this number.
         let seq = self.kernel.submitted;
         let (of, lost) = (asked.clone(), asked.clone());
         let ask = move || -> Settle<ModelsScope> {
-            let key = match &stored {
-                Some(provider) => service.byok_key(provider),
-                None => Some(target.key.clone()),
-            };
             let answer = match key {
                 Some(key) => feed.ask_service(ProbeTarget { key, ..target }).map_err(ServiceTrouble::Probe),
                 None => Err(ServiceTrouble::NoKey),
@@ -371,7 +367,7 @@ impl HostCore {
         let facts = ProvidersFacts {
             models,
             lists: self.models.service.catalog_facts(),
-            marks: &self.models.marks,
+            keys: &self.models.keys,
             tests: &part.providers.tests,
             platform_trouble: self.models.lists.platform.trouble(),
             platform_at: self.models.lists.platform_at,

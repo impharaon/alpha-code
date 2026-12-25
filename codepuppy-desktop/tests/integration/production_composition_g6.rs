@@ -31,7 +31,7 @@ use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
 use codepuppy_account::{
-    Command as AccountCommand, DiscoveredEndpoints, Edition, EnvironmentTier, ProcessEndpointOverrides,
+    Command as AccountCommand, DiscoveredEndpoints, Edition, EnvironmentTier, ProcessEndpointOverrides, ServiceAt,
 };
 use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, RunPhase, ScheduleSpec, TurnOutcome};
 use codepuppy_cloud::{CloudFailure, CloudToolCall, DispatchOutcome, FirstPartyCloudTool};
@@ -2211,13 +2211,16 @@ fn an_engine_is_started_with_the_model_route_and_credentials_of_its_account() {
     assert_eq!(given(epoch()), (None, BTreeMap::new()), "nobody is signed in: no route without a credential");
 
     let account = host.account_service().unwrap();
-    for (provider, key) in [("deepseek", "sk-direct"), ("relay", "sk-relay")] {
-        let (provider, api_key) = (ProviderId::new(provider).unwrap(), Redacted::new(key.to_owned()));
-        account.apply(AccountCommand::SetByokKey { provider, api_key }).unwrap();
-    }
+    let provider = |id: &str| ProviderId::new(id).unwrap();
+    let key = |key: &str| Redacted::new(key.to_owned());
+    account.apply(AccountCommand::SetByokKey { provider: provider("deepseek"), api_key: key("sk-direct") }).unwrap();
+    let service = ServiceAt { provider: provider("relay"), address: "https://relay.example.com/v1".to_owned() };
+    account.apply(AccountCommand::SetServiceKey { service, api_key: key("sk-relay") }).unwrap();
+    // The key of a service goes by its address, too (`customProviderSecretName`).
+    let relay = "custom-provider--relay@3aa5cfb6a8890ef63315e017a3b59973a210c04d810917426ca73dc4714b3618";
     let own = BTreeMap::from([
         ("DEEPSEEK_API_KEY".to_owned(), "sk-direct".to_owned()),
-        ("custom-provider--relay".to_owned(), "sk-relay".to_owned()),
+        (relay.to_owned(), "sk-relay".to_owned()),
     ]);
     assert_eq!(given(epoch()), (None, own.clone()));
 

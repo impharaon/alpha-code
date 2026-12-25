@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use codepuppy_account::{KeyMark, KeySource};
+use codepuppy_account::{ByokKeyStatus, KeyMark, KeySource};
 use codepuppy_contracts::models::{ModelSource, ProviderId};
 use codepuppy_contracts::primitives::{Redacted, UtcTimestamp};
 use codepuppy_models::{
@@ -19,7 +19,7 @@ use feature_models::providers::{
 };
 use feature_models::{CustomProviderForm, EndpointProtocol};
 
-use super::models::typed_models;
+use super::models::{place_of, typed_models};
 use super::wall_time::WallTime;
 use crate::application::ServiceTest;
 
@@ -44,7 +44,7 @@ pub struct ProvidersFacts<'a> {
     /// The models as the window resolves them.
     pub models: &'a ModelsSnapshot,
     pub lists: &'a CatalogFacts,
-    pub marks: &'a BTreeMap<ProviderId, KeyMark>,
+    pub keys: &'a ByokKeyStatus,
     pub tests: &'a BTreeMap<ProviderId, ServiceTest>,
     /// Why the last list of the platform did not come, and whether it is being asked for again.
     pub platform_trouble: Option<(ListFailure, bool)>,
@@ -111,26 +111,27 @@ impl ProvidersFacts<'_> {
     }
 
     fn rows(&self, catalog: &I18nCatalog) -> Vec<ProviderRow> {
-        let key = |provider: &ProviderId| match self.marks.get(provider) {
+        let key = |mark: Option<&KeyMark>| match mark {
             None => KeyView::Missing,
             Some(KeyMark { source: KeySource::Environment, .. }) => KeyView::Environment,
             Some(KeyMark { source: KeySource::Saved, end }) => KeyView::Saved(end.clone()),
         };
-        let row = |id: &ProviderId, name: &str, kind| ProviderRow {
+        let row = |id: &ProviderId, name: &str, kind, mark| ProviderRow {
             id: id.clone(),
             name: name.to_owned(),
             kind,
-            key: key(id),
+            key: key(mark),
             test: self.test(id, catalog),
             more: catalog.filled(Message::ProvidersMore, name),
         };
         let keyed = self.byok().into_iter().flat_map(|list| &list.providers);
-        let keyed = keyed.filter(|listed| self.marks.contains_key(&listed.id));
-        let direct =
-            keyed.map(|listed| row(&listed.id, &listed.name, ProviderKind::Direct { brand: listed.brand.clone() }));
+        let direct = keyed.filter_map(|listed| {
+            let mark = self.keys.marks.get(&listed.id)?;
+            Some(row(&listed.id, &listed.name, ProviderKind::Direct { brand: listed.brand.clone() }, Some(mark)))
+        });
         let own = self.own().into_iter().flat_map(CustomProvidersV1::entries).map(|entry| {
             let kind = ProviderKind::Own { host: entry.host().to_owned(), is_on: entry.enabled };
-            row(&entry.provider_id, &entry.display_name, kind)
+            row(&entry.provider_id, &entry.display_name, kind, self.keys.services.get(&place_of(entry)))
         });
         direct.chain(own).collect()
     }
@@ -301,7 +302,7 @@ mod tests {
     struct Sample {
         models: ModelsSnapshot,
         lists: CatalogFacts,
-        marks: BTreeMap<ProviderId, KeyMark>,
+        keys: ByokKeyStatus,
         tests: BTreeMap<ProviderId, ServiceTest>,
     }
 
@@ -316,7 +317,7 @@ mod tests {
             Self {
                 models: ModelsSnapshot::initial(AccountEpoch::new(1)),
                 lists: CatalogFacts { platform_list, ..CatalogFacts::shipped() },
-                marks: BTreeMap::new(),
+                keys: ByokKeyStatus::default(),
                 tests: BTreeMap::new(),
             }
         }
@@ -325,7 +326,7 @@ mod tests {
             ProvidersFacts {
                 models: &self.models,
                 lists: &self.lists,
-                marks: &self.marks,
+                keys: &self.keys,
                 tests: &self.tests,
                 platform_trouble: None,
                 platform_at: None,
@@ -375,7 +376,8 @@ mod tests {
             |said: &str| Err(ServiceTrouble::Probe(ProbeFailure::Refused { status: 403, said: said.to_owned() }));
         let answer = |answer: ServiceAnswer| {
             let tests = [(id("zhipuai"), ServiceTest::Answered(answer))].into();
-            let sample = Sample { tests, marks: marks.clone().into(), ..Sample::new() };
+            let keys = ByokKeyStatus { marks: marks.clone().into(), ..ByokKeyStatus::default() };
+            let sample = Sample { tests, keys, ..Sample::new() };
             sample.facts().rows(&catalog())
         };
         let rows = answer(Ok(Duration::from_millis(320)));

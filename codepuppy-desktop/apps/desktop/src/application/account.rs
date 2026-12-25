@@ -16,7 +16,7 @@
 
 use std::time::Instant;
 
-use codepuppy_account::{AccountStatusV1, AuthState, CredentialGeneration};
+use codepuppy_account::{AccountStatusV1, AuthState, CredentialGeneration, ServiceAt};
 use codepuppy_cloud::DomainError as CloudError;
 use codepuppy_contracts::entities::AccountId;
 use codepuppy_contracts::primitives::MutationFailure;
@@ -596,9 +596,9 @@ impl HostCore {
         self.account.wipe != EpochWipe::Settled
     }
 
-    /// Provider ids the BYOK key table holds a key for.
-    pub(super) fn keyed_providers(&self) -> Vec<codepuppy_contracts::models::ProviderId> {
-        self.account.host.as_ref().map(|account| account.service.snapshot().byok_providers).unwrap_or_default()
+    /// The services the user added that have a key, each at the address it is for.
+    pub(super) fn keyed_services(&self) -> BTreeSet<ServiceAt> {
+        self.account.service().map(|service| service.byok_status().services.into_keys().collect()).unwrap_or_default()
     }
 }
 

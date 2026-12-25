@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use codepuppy_account::{EndpointUrl, ModelAccess};
+use codepuppy_account::{EndpointUrl, ModelAccess, ServiceAt};
 use codepuppy_contracts::entities::{
     AccountEpoch, CanonicalDirectory, EngineGeneration, EnginePurpose, MessageId, ServerOwner, SessionId,
 };
@@ -101,7 +101,7 @@ const USER_WORKSPACE: &str = "code-puppy";
 const STANDALONE_CONFIG: &str = ".config/opencode";
 
 /// The credential file names the engine asks for (`codepuppy-secret-files.ts`): the platform's, and
-/// what stands before the id of a custom endpoint. A built-in provider has its own name.
+/// what stands before the id and the address of a custom endpoint. A built-in provider has its own name.
 const PLATFORM_CREDENTIAL: &str = "CODEPUPPY_API_KEY";
 const CUSTOM_PROVIDER_CREDENTIAL: &str = "custom-provider--";
 
@@ -278,13 +278,21 @@ struct Given {
 /// Tells the keys the user has for providers of their own from any others.
 fn told_apart(models: &ModelAccess) -> Sha256Digest {
     let mut keys = Sha256Hasher::new();
-    for (provider, key) in &models.provider_keys {
+    let known = models.provider_keys.iter().map(|(provider, key)| [provider.as_str(), "", key.expose_secret()]);
+    let services = models.service_keys.iter();
+    let services = services.map(|(at, key)| [at.provider.as_str(), at.address.as_str(), key.expose_secret()]);
+    for part in known.chain(services).flatten() {
         // Of equal length each, so that no two lists read the same.
-        for part in [provider.as_str(), key.expose_secret()] {
-            keys.update(Sha256Digest::hash_bytes(part.as_bytes()).as_bytes());
-        }
+        keys.update(Sha256Digest::hash_bytes(part.as_bytes()).as_bytes());
     }
     keys.finalize()
+}
+
+/// The name the engine looks up the key of a service the user added by: of the service and the address the key was
+/// given for (`customProviderSecretName`). An engine that has read another address finds none.
+fn service_credential(service: &ServiceAt) -> String {
+    let address = Sha256Digest::hash_bytes(service.address.as_bytes());
+    format!("{CUSTOM_PROVIDER_CREDENTIAL}{}@{address}", service.provider.as_str())
 }
 
 /// Where the one table of credentials an engine gets comes from. Neither owner of a part of it knows of
@@ -337,10 +345,12 @@ impl CredentialSources {
             Some(())
         };
         for (provider, key) in models.provider_keys {
-            match byok_adapter(provider.as_str()) {
-                Some(adapter) => add(adapter.key_env, key)?,
-                None => add(&format!("{CUSTOM_PROVIDER_CREDENTIAL}{}", provider.as_str()), key)?,
+            if let Some(adapter) = byok_adapter(provider.as_str()) {
+                add(adapter.key_env, key)?;
             }
+        }
+        for (service, key) in models.service_keys {
+            add(&service_credential(&service), key)?;
         }
         let mut platform = None;
         if let Some(access) = models.platform {
@@ -1810,6 +1820,52 @@ mod tests {
         let layout = resolve_data_layout(&layout).unwrap();
         let inputs = FenceInputs { layout, folders: Vec::new(), prepared, proxy_port: None };
         LiveFence { inputs, opened: Mutex::default() }
+    }
+
+    /// The engine reads by itself where a service of the user is, and asks for the key by that address: of the keys
+    /// a service has while it moves it takes the one of the address it read, and without that one none.
+    #[test]
+    fn the_engine_asks_for_the_key_of_the_address_it_has_read() {
+        use std::io::Write;
+        let root = own_executable().unwrap().with_extension("key-names");
+        let root = root.to_str().unwrap();
+        let service = |address: &str| ServiceAt {
+            provider: codepuppy_contracts::models::ProviderId::new("relay").unwrap(),
+            address: format!("https://{address}.example.com/v1"),
+        };
+        let asks = |read: &str, keyed: &[&str]| -> Option<String> {
+            let names: Vec<String> = keyed.iter().map(|address| service_credential(&service(address))).collect();
+            let input = serde_json::json!({
+                "root": root, "names": names, "document": { "v": 1, "providers": [
+                    { "id": "relay", "name": "Relay", "compat": "openai", "baseURL": service(read).address, "models": ["m"] }
+                ] },
+            });
+            let script = "import { mkdirSync, writeFileSync } from 'node:fs'\n\
+                import { basename, dirname } from 'node:path'\n\
+                import { buildCodePuppyModelConfig } from './host/main/codepuppy-models'\n\
+                import { customProviderTruthPath } from './host/main/custom-provider-truth'\n\
+                const { root, names, document } = await Bun.stdin.json()\n\
+                const path = customProviderTruthPath(root)\n\
+                mkdirSync(dirname(path), { recursive: true })\n\
+                writeFileSync(path, JSON.stringify(document) + '\\n')\n\
+                const credential = (file) => (names.includes(basename(file)) ? 'sk-some' : undefined)\n\
+                const { provider } = buildCodePuppyModelConfig(root, { credential })\n\
+                const key = provider.relay?.options.apiKey\n\
+                console.log(JSON.stringify(key ? basename(key.slice(0, -1)) : null))";
+            let mut child = std::process::Command::new(std::env::var_os("BUN").unwrap_or_else(|| "bun".into()))
+                .args(["-e", script])
+                .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../packages/ext"))
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(input.to_string().as_bytes()).unwrap();
+            serde_json::from_slice(&child.wait_with_output().unwrap().stdout).unwrap()
+        };
+        assert_eq!(asks("a", &["a", "b"]), Some(service_credential(&service("a"))), "it has not moved yet");
+        assert_eq!(asks("b", &["a", "b"]), Some(service_credential(&service("b"))));
+        assert_eq!(asks("a", &["b"]), None, "an engine that read the address before gets no key of the new one");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// AC-09: the engine hears of all the folders of one request in one revision, or of none.

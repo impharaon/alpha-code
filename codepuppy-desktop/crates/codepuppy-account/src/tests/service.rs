@@ -1,6 +1,7 @@
 //! The account state machine: PKCE sign-in, the account-epoch fence and single-flight renewal
 //! (AC-13), plus credential storage semantics.
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, Barrier};
 
 use codepuppy_contracts::entities::{AccountEpoch, CloudAuthMode};
@@ -12,7 +13,7 @@ use codepuppy_contracts::storage::{Confidentiality, StorageFailure};
 
 use super::{StoreEvent, VERIFIER, at, harness, identity, issued, secret};
 use crate::claims::{AccountStatusV1, MembershipState};
-use crate::credentials::{AllowedEnvSecrets, ByokKeyTable, EnvironmentKey, KeySource};
+use crate::credentials::{AllowedEnvSecrets, ByokKeyTable, EnvironmentKey, KeySource, ServiceAt};
 use crate::credentials::{CredentialError, CredentialGeneration, EnvSecretName, PlatformPurposeScope, TokenPurpose};
 use crate::environments::{DiscoveredEndpoints, Edition, EndpointSource, ProcessEndpointOverrides, RouteMode};
 use crate::service::{
@@ -635,6 +636,60 @@ fn ep06_a_saved_or_removed_provider_key_is_in_force_at_once_and_only_its_provide
     h.service.apply(save("minimax", "sk-raw-4")).unwrap_err();
     h.service.apply(Command::RemoveByokKey { provider: provider("zhipuai") }).unwrap_err();
     assert_eq!(h.service.byok_status(), removed);
+}
+
+/// A service the user added keeps a key for each address it was given one for. Nobody gets one for an address it
+/// was not given for, and a move that is taken back leaves the keys as they were.
+#[test]
+fn the_key_of_a_service_is_for_its_address_until_it_has_moved() {
+    let h = harness();
+    let (process, manual) = (ProcessEndpointOverrides::default(), EndpointOverridesV1::default());
+    let at = |address: &str| ServiceAt { provider: ProviderId::new("relay").unwrap(), address: address.to_owned() };
+    let set = |address: &str, key: &str| {
+        h.service.apply(Command::SetServiceKey { service: at(address), api_key: secret(key) }).map(|_| ())
+    };
+    let undo = |address: &str, stored: &str, before: Option<&str>| {
+        let (service, stored, before) = (at(address), secret(stored), before.map(secret));
+        h.service.apply(Command::UndoServiceKey { service, stored, before }).unwrap();
+    };
+    let given = || -> Vec<(String, String)> {
+        let access = h.service.model_access(h.service.current_epoch(), &process, &manual).unwrap();
+        assert!(access.provider_keys.is_empty(), "no provider the application knows");
+        let keys = access.service_keys.into_iter();
+        keys.map(|(service, key)| (service.address, key.expose_secret().clone())).collect()
+    };
+    let pair = |address: &str, key: &str| (address.to_owned(), key.to_owned());
+    set("https://a.test/v1", " sk-raw-a ").unwrap();
+    set("https://b.test/v1", "sk-raw-b").unwrap();
+    let both = [pair("https://a.test/v1", "sk-raw-a"), pair("https://b.test/v1", "sk-raw-b")];
+    assert_eq!(given(), both);
+    assert_eq!(h.service.service_key(&at("https://b.test/v1")).unwrap().expose_secret(), "sk-raw-b");
+    assert_eq!(h.service.service_key(&at("https://c.test/v1")), None);
+    let status = h.service.byok_status();
+    assert_eq!((status.configured.len(), status.services.len()), (0, 2));
+    assert_eq!(status.services[&at("https://a.test/v1")].end, "aw-a");
+    assert!(!format!("{status:?}").contains("sk-raw"));
+    assert_eq!(h.service.snapshot().byok_providers, [ProviderId::new("relay").unwrap()], "it is one service");
+
+    // It did not move, or got another key and was not stored with it.
+    undo("https://b.test/v1", "sk-raw-b", None);
+    set("https://a.test/v1", "sk-raw-c").unwrap();
+    undo("https://a.test/v1", "sk-raw-c", Some("sk-raw-a"));
+    assert_eq!(given(), both[..1]);
+    // A key that was stored since is no part of what is taken back.
+    set("https://a.test/v1", "sk-raw-d").unwrap();
+    undo("https://a.test/v1", "sk-raw-c", Some("sk-raw-a"));
+    assert_eq!(given(), [pair("https://a.test/v1", "sk-raw-d")]);
+
+    // It has moved.
+    set("https://b.test/v1", "sk-raw-b").unwrap();
+    h.service.apply(Command::KeepServiceKeys([at("https://b.test/v1")].into())).unwrap();
+    assert_eq!(given(), both[1..]);
+    set("https://b.test/v1", " ").unwrap_err();
+    h.store.fail_with(Some(MutationFailure::definite(StorageFailure::Other)));
+    set("https://c.test/v1", "sk-raw-e").unwrap_err();
+    h.service.apply(Command::KeepServiceKeys(BTreeSet::new())).unwrap_err();
+    assert_eq!(given(), both[1..], "what could not be stored is not in force");
 }
 
 #[test]

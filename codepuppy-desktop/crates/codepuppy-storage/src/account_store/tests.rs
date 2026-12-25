@@ -142,6 +142,11 @@ fn byok_keys_pkce_env_and_discovery_round_trip() {
     let (store, _, root) = store("round-trip", Arc::new(FlipSealer));
     let mut keys = ByokKeyTable::default();
     keys.set(ProviderId::new("deepseek").unwrap(), Redacted::new(String::from("sk-byok"))).unwrap();
+    // A service that is about to move has a key at each of its addresses.
+    for (address, key) in [("https://a.test/v1", "sk-a"), ("https://b.test/v1", "sk-b")] {
+        let service = ServiceAt { provider: ProviderId::new("relay").unwrap(), address: address.to_owned() };
+        keys.set_service(service, Redacted::new(key.to_owned())).unwrap();
+    }
     store.store(CredentialRecord::ByokKeys(&keys)).unwrap();
     let pending = PkceChallengeState::new(
         String::from("nonce-1"),

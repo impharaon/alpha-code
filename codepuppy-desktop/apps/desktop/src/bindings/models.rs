@@ -3,6 +3,9 @@
 //! chat; what blocks it is the domain's reason. Only a send with a target
 //! reaches the session domain, which submits once and never resends on its own.
 
+use std::collections::BTreeSet;
+
+use codepuppy_account::ServiceAt;
 use codepuppy_contracts::entities::IdError;
 use codepuppy_contracts::models::{
     EngineModelFacts, EngineModelRef, ModelId, ModelKey, ProviderId, ReasoningVariantId, SendBlockReason,
@@ -210,6 +213,11 @@ pub fn form_of(entry: &CustomProviderEntryV1) -> CustomProviderForm {
     }
 }
 
+/// `entry` as its key knows it.
+pub fn place_of(entry: &CustomProviderEntryV1) -> ServiceAt {
+    ServiceAt { provider: entry.provider_id.clone(), address: entry.base_url.clone() }
+}
+
 /// The key typed into `form`, if there is one.
 pub fn typed_key(form: &CustomProviderForm) -> Option<Redacted<String>> {
     let typed = form.api_key.expose_secret().trim();
@@ -238,15 +246,18 @@ pub fn typed_models(form: &CustomProviderForm) -> impl Iterator<Item = &str> {
 }
 
 /// `list` with what `form` holds, and the endpoint it is about; or the field that is not admitted. A new
-/// endpoint without an id gets one from its name. What the form does not change stays as it is stored: the
-/// switch, the key and, while only some of the models take images, which of them do.
+/// endpoint without an id gets one from its name that is none of `taken`, and keeps it. What the form does not
+/// change stays as it is stored: the switch, the key and, while only some of the models take images, which of
+/// them do.
 pub fn list_with(
     list: &CustomProvidersV1,
     form: &CustomProviderForm,
+    taken: &BTreeSet<ProviderId>,
 ) -> Result<(ProviderId, CustomProvidersV1), CustomProviderField> {
-    let provider_id = match form.id.trim() {
-        "" => ProviderId::new(list.new_id(&form.name)),
-        id => ProviderId::new(id),
+    let provider_id = match (&form.editing, form.id.trim()) {
+        (Some(editing), _) => Ok(editing.clone()),
+        (None, "") => ProviderId::new(list.new_id(&form.name, taken)),
+        (None, id) => ProviderId::new(id),
     };
     let provider_id = provider_id.map_err(|_| CustomProviderField::Id)?;
     let stored = form.editing.as_ref().and_then(|editing| list.get(editing));
@@ -300,11 +311,11 @@ const fn compat_of(protocol: ProviderProtocol) -> CustomProviderCompat {
 }
 
 /// The models domain's list of the stored document. Every stored endpoint starts enabled (the
-/// document has no switch for it) and has a key exactly when the BYOK key table holds one for its
-/// id. An endpoint the domain does not admit refuses the whole list: it is never silently dropped.
+/// document has no switch for it) and has a key exactly when `keyed` names it with its address. An
+/// endpoint the domain does not admit refuses the whole list: it is never silently dropped.
 pub fn custom_list_of(
     document: &CustomProvidersDocumentV1,
-    keyed: &[ProviderId],
+    keyed: &BTreeSet<ServiceAt>,
 ) -> Result<CustomProvidersV1, CustomListRefusal> {
     let mut entries = Vec::with_capacity(document.providers.len());
     for record in &document.providers {
@@ -316,15 +327,17 @@ pub fn custom_list_of(
                 image_input: record.image_input.contains(model),
             });
         }
-        entries.push(CustomProviderEntryV1 {
-            has_credential: keyed.contains(&provider_id),
+        let mut entry = CustomProviderEntryV1 {
             provider_id,
             display_name: record.name.clone(),
             protocol: protocol_of(record.compat),
             base_url: record.base_url.clone(),
             models,
             enabled: true,
-        });
+            has_credential: false,
+        };
+        entry.has_credential = keyed.contains(&place_of(&entry));
+        entries.push(entry);
     }
     Ok(CustomProvidersV1::new(entries)?)
 }
@@ -372,30 +385,46 @@ mod tests {
         }
     }
 
+    /// The list of [`stored`] without any key.
+    fn unkeyed() -> CustomProvidersV1 {
+        custom_list_of(&stored(), &BTreeSet::new()).unwrap()
+    }
+
+    /// What `form` makes of `list` while nobody else adds an endpoint.
+    fn list_with(
+        list: &CustomProvidersV1,
+        form: &CustomProviderForm,
+    ) -> Result<(ProviderId, CustomProvidersV1), CustomProviderField> {
+        super::list_with(list, form, &BTreeSet::new())
+    }
+
     #[test]
     fn a_stored_document_round_trips_through_the_models_list_with_its_keys_from_the_key_table() {
-        let keyed = [ProviderId::new("relay").unwrap()];
+        let mut elsewhere = place_of(&unkeyed().entries()[0]);
+        let keyed = [elsewhere.clone()].into();
         let list = custom_list_of(&stored(), &keyed).unwrap();
         let entry = &list.entries()[0];
         assert!(entry.enabled && entry.has_credential && entry.usable());
         assert_eq!(entry.protocol, ProviderProtocol::AnthropicCompatible);
         assert_eq!(entry.models.iter().filter(|model| model.image_input).count(), 1);
         assert_eq!(document_of(&list), stored(), "writing the list back stores the same document");
-        let unkeyed = custom_list_of(&stored(), &[]).unwrap();
-        assert!(!unkeyed.entries()[0].has_credential, "no key in the table, no key on the endpoint");
+        assert!(!unkeyed().entries()[0].has_credential, "no key in the table, no key on the endpoint");
+        elsewhere.address = String::from("https://moved.example.com/v1");
+        let moved = custom_list_of(&stored(), &[elsewhere].into()).unwrap();
+        assert!(!moved.entries()[0].has_credential, "a key for another address is none for this one");
     }
 
     #[test]
     fn an_endpoint_the_models_domain_does_not_admit_refuses_the_whole_list() {
         let mut document = stored();
         document.providers[0].base_url = String::from("http://localhost:11434/v1");
-        assert!(matches!(custom_list_of(&document, &[]), Err(CustomListRefusal::Endpoint(_))));
+        assert!(matches!(custom_list_of(&document, &BTreeSet::new()), Err(CustomListRefusal::Endpoint(_))));
     }
 
     #[test]
     fn a_form_changes_what_it_shows_and_nothing_else_of_a_stored_endpoint() {
         let relay = ProviderId::new("relay").unwrap();
-        let list = custom_list_of(&stored(), std::slice::from_ref(&relay)).unwrap();
+        let list = custom_list_of(&stored(), &[place_of(&unkeyed().entries()[0])].into()).unwrap();
         let list = list.apply(CustomProviderEdit::SetEnabled { provider_id: relay.clone(), enabled: false }).unwrap();
         let mut form = form_of(&list.entries()[0]);
         assert_eq!(list_with(&list, &form), Ok((relay.clone(), list.clone())), "an untouched form changes nothing");
@@ -416,7 +445,7 @@ mod tests {
 
     #[test]
     fn what_the_models_of_an_endpoint_can_do_is_said_of_all_of_them_or_left_as_it_is() {
-        let list = custom_list_of(&stored(), &[]).unwrap();
+        let list = unkeyed();
         let mut form = form_of(&list.entries()[0]);
         assert_eq!(form.images, Checked::Mixed, "one of the two reads images");
         let seeing = |form: &CustomProviderForm| -> Vec<bool> {
@@ -431,19 +460,25 @@ mod tests {
 
     #[test]
     fn a_new_endpoint_without_an_id_gets_one_from_its_name() {
-        let list = custom_list_of(&stored(), &[]).unwrap();
+        let list = unkeyed();
         let mut form = CustomProviderForm { name: String::from("Relay"), ..form_of(&list.entries()[0]) };
         (form.editing, form.id) = (None, String::new());
         let (provider, next) = list_with(&list, &form).unwrap();
         assert_eq!((provider.as_str(), next.entries().len()), ("relay-2", 2));
         form.id = String::from("mine");
         assert_eq!(list_with(&list, &form).unwrap().0.as_str(), "mine", "one that was typed is the user's");
+        form.id = String::new();
+        let taken = [ProviderId::new("relay-2").unwrap()].into();
+        let given = super::list_with(&list, &form, &taken).unwrap().0;
+        assert_eq!(given.as_str(), "relay-3", "another window is adding relay-2");
+        form.editing = Some(given.clone());
+        assert_eq!(list_with(&list, &form).unwrap().0, given, "it keeps the one it was given");
     }
 
     #[test]
     fn a_refused_form_names_the_field_that_has_to_change() {
         use CustomProviderField::{BaseUrl, Id, Model, Name};
-        let list = custom_list_of(&stored(), &[]).unwrap();
+        let list = unkeyed();
         let mut form = CustomProviderForm::default();
         for (field, text) in
             [(Id, "lab"), (Name, "Lab"), (BaseUrl, "https://lab.example.com/v1"), (Model, "large, small")]

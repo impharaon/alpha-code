@@ -252,8 +252,10 @@ impl Draw<'_> {
         let style = self.style(size, Weight::Strong);
         let style = if size.is_large() {
             style.lh(style.size * leading::TIGHT).tracking(style.size * tracking::TIGHT)
-        } else {
+        } else if size == TextSize::Title {
             style.lh(style.size * leading::SNUG)
+        } else {
+            style.lh(style.size * leading::NORMAL)
         };
         let words = text(self.say(words)).font(style).color(self.palette().text_primary.color()).shrink().wrap();
         words.role(Role::Heading.aria()).level(level)

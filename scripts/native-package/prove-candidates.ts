@@ -2,18 +2,21 @@
 // Makes the candidates of this commit and proves them, all of it in one command:
 //
 //   bun scripts/native-package/prove-candidates.ts --out <folder outside the repository> --released <codepuppy-mac-arm64.zip>
-//       [--channel prod] [--build native267|native267RustAi] [--journeys 10] [--benchmarks] [--slot <lock file>] [--records]
+//       [--channel prod] [--build native267|native267RustAi] [--journeys 10] [--benchmarks] [--slot <lock file>]… [--records]
 //
 // Without `--build` it goes through both, one after the other. Each step is a script of its own that says what it proves; here is only
 // their order, and what became of each. A step that fails is not tried again and does not keep the others from their turn: only what is
 // left of a build is left out when there is no candidate of it. `--journeys` is how often the journey of the user is walked, and every
-// time counts. With `--slot` each step waits for that file, so that other work of this computer gets in between.
+// time counts. With `--slot` each step waits for that file, so that other work of this computer gets in between. With one for each build
+// they go beside each other: each has folders of its own, but the numbers are then those of a computer with more to do.
 //
 // What the steps found lies in `<out>/evidence/<build>/`, what they printed in `<out>/logs/<build>/`. With `--records`, and only when
-// everything held, the findings of the build that is shipped take the place of the ones in `docs/verification`. That takes two steps
-// more for this build, its numbers and the cases the T24 list rests on, and T24 has to count every entry on what was found. The readiness
+// everything held, the findings of the build that is shipped take the place of the ones in `docs/verification`. That takes three steps
+// more for this build: its numbers, what `bun install` leaves out (`scripts/native-prepare.sh`, Electron among it), and the cases the T24
+// list rests on, some of which need that. T24 has to count every entry on what was found. The readiness
 // report and the pages there are written from it as well: `readiness.ts` says what. What the report concludes stays with whoever wrote
 // it. The sources stay as they are until the command is done, for a record of a run on others proves nothing.
+import { execFileSync } from "node:child_process"
 import { closeSync, cpSync, existsSync, mkdirSync, openSync, readFileSync, statSync, writeFileSync } from "node:fs"
 import { dirname, join, relative, resolve } from "node:path"
 import { parseArgs } from "node:util"
@@ -93,7 +96,7 @@ export function filled(page: string, block: string, text: string) {
  */
 export function keepRecords(evidence: string, summary: Summary) {
   const found = (name: string) => JSON.parse(readFileSync(join(evidence, name), "utf8"))
-  const [matrix, journey, { cases }] = [found(REPORT_FILE), found(JOURNEY_FILE), found(CASES_FILE)]
+  const [matrix, journey, { cases, byDesign, repeated }] = [found(REPORT_FILE), found(JOURNEY_FILE), found(CASES_FILE)]
   const readiness = join(repository, READINESS)
   const report = JSON.parse(readFileSync(readiness, "utf8"))
   const { sourceCommit, productTrees, changedInputs, bundleSha256, platform, version, channel, buildId, sdkMode, engine, node } = matrix.candidate
@@ -125,7 +128,7 @@ export function keepRecords(evidence: string, summary: Summary) {
   const [milestones, observed] = numbersTables(numbers.cells)
   const blocks = {
     journey: journeyText(journey), milestones: milestones!, observed: observed!, parity: parityText(T24_MANIFEST, T24_MUTATIONS.length),
-    criteria: criteriaText(report.acceptance), capabilities: capabilitiesText(report.capabilities), decisions: decisionsText(report.authorities, cases),
+    criteria: criteriaText(report.acceptance), capabilities: capabilitiesText(report.capabilities), decisions: decisionsText(report.authorities, cases, { byDesign, repeated }),
   }
   const measured = join(dirname(readiness), "README.md")
   writeFileSync(measured, Object.entries(blocks).reduce((text, [block, inside]) => filled(text, block, inside), readFileSync(measured, "utf8")))
@@ -143,7 +146,7 @@ async function main() {
   const { values } = parseArgs({
     options: {
       out: { type: "string" }, released: { type: "string" }, channel: { type: "string", default: "prod" }, build: { type: "string", multiple: true },
-      journeys: { type: "string", default: "1" }, benchmarks: { type: "boolean", default: false }, slot: { type: "string" }, records: { type: "boolean", default: false },
+      journeys: { type: "string", default: "1" }, benchmarks: { type: "boolean", default: false }, slot: { type: "string", multiple: true }, records: { type: "boolean", default: false },
     },
   })
   if (!values.out || !values.released) throw new Error("--out names the folder to build into, and --released the archive of a released client")
@@ -156,18 +159,19 @@ async function main() {
   const builds = (values.build ?? Object.keys(BUILDS)) as BuildId[]
   if (values.records && !builds.includes(SHIPPED)) throw new Error(`the records are those of ${SHIPPED}`)
 
-  const steps: Step[] = []
-  for (const build of builds) {
+  /** Every step of `build`, one after the other, each behind `slot`. */
+  const prove = async (build: BuildId, slot?: string) => {
+    const steps: Step[] = []
     const [evidence, logs] = [join(out, "evidence", build), join(out, "logs", build)]
     for (const folder of [evidence, logs]) mkdirSync(folder, { recursive: true })
     // What is known of the other platforms stays beside what is found here.
     cpSync(join(placeOf(EVIDENCE_FILE), EVIDENCE_FILE), join(evidence, EVIDENCE_FILE))
-    const step = async (name: string, script: string, ...args: string[]) => {
+    const run = async (name: string, ...asked: string[]) => {
       const log = join(logs, `${name}.log`)
       const file = openSync(log, "w")
       // The time spent waiting for the slot is none of the step's, so the log begins with when its turn came.
-      const command = ["/bin/sh", "-c", `echo "began $(date +%s)"; exec "$@"`, "sh", process.execPath, join(import.meta.dirname, script), ...args]
-      const child = Bun.spawn([...(values.slot ? ["lockf", "-k", resolve(values.slot)] : []), ...command], { cwd: repository, stdin: "ignore", stdout: file, stderr: file })
+      const command = ["/bin/sh", "-c", `echo "began $(date +%s)"; exec "$@"`, "sh", ...asked]
+      const child = Bun.spawn([...(slot ? ["lockf", "-k", resolve(slot)] : []), ...command], { cwd: repository, stdin: "ignore", stdout: file, stderr: file })
       const held = (await child.exited) === 0
       closeSync(file)
       const began = Number(readFileSync(log, "utf8").match(/^began (\d+)$/m)?.[1])
@@ -175,15 +179,26 @@ async function main() {
       console.error(`${build} ${name}: ${held ? "holds" : `FAILED, ${log}`}`)
       return held
     }
+    const step = (name: string, script: string, ...args: string[]) => run(name, process.execPath, join(import.meta.dirname, script), ...args)
 
-    if (!(await step("build", "build-candidate.ts", "--out", out, "--channel", values.channel, "--build", build))) continue
+    if (!(await step("build", "build-candidate.ts", "--out", out, "--channel", values.channel, "--build", build))) return steps
     const bundle = join(out, build, appBundle(values.channel as Channel))
     await step("verify", "verify-candidate.ts", "--bundle", bundle, "--evidence", evidence)
     await step("upgrade", "verify-upgrade.ts", "--released", released, "--bundle", bundle, "--evidence", join(evidence, UPGRADE_FILE))
-    if (values.records && build === SHIPPED) await step("cases", "verify-cases.ts", "--bundle", bundle, "--evidence", evidence)
+    if (values.records && build === SHIPPED) {
+      // What other checkouts have is copied from the main one, as `bin/setup` does it.
+      const main = dirname(execFileSync("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd: repository, encoding: "utf8" }).trim())
+      await run("prepare", "bash", join(repository, "scripts/native-prepare.sh"), repository, main)
+      await step("cases", "verify-cases.ts", "--bundle", bundle, "--evidence", evidence)
+    }
     const numbers = measured(build) && (await step("benchmarks", "run-benchmarks.ts", "--bundle", bundle, "--evidence", evidence)) ? ["--benchmarks", join(evidence, REPORT_FILE)] : []
     for (let journey = 1; journey <= journeys; journey++) await step(`journey-${journey}`, "verify-t22-t25.ts", "--bundle", bundle, "--evidence", evidence, ...numbers)
+    return steps
   }
+  const steps: Step[] = []
+  const slots = values.slot ?? []
+  if (slots.length > 1) steps.push(...(await Promise.all(builds.map((build, at) => prove(build, slots[at % slots.length])))).flat())
+  else for (const build of builds) steps.push(...(await prove(build, slots[0])))
 
   const sizes = builds.filter((build) => steps.some((one) => one.build === build && one.step === "build" && one.held)).map((build) => {
     const { bundleBytes, desktopBytes, files, sourceCommit, modified, bundleSha256 } = JSON.parse(readFileSync(join(out, build, "candidate.json"), "utf8"))

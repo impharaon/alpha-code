@@ -68,8 +68,11 @@ describe("P12 an agent's temperature / top_p on the wire", () => {
       ((await engine.call("GET", "/api/agent", undefined, directory)).body.data as any[] | undefined)?.find((item) => item.id === "sampler"),
     )
     expect(agent.request.body).toEqual(sampling)
-    const model = ((await engine.call("GET", "/api/model", undefined, directory)).body.data as any[]).find((item) => item.providerID === "mock" && item.id === "m")
-    expect(model?.capabilities.temperature).toBe(true)
+    // Since 2.6.7 the agents of a Location are listed some 20 ms before its configured models.
+    const model = await until("the configured model to be listed", async () =>
+      ((await engine.call("GET", "/api/model", undefined, directory)).body.data as any[] | undefined)?.find((item) => item.providerID === "mock" && item.id === "m"),
+    )
+    expect(model.capabilities.temperature).toBe(true)
     const bodies = await turnBodies("sampler")
     expect(bodies.length).toBeGreaterThan(0)
     for (const body of bodies) expect(sent(body)).toEqual({ temperature: undefined, top_p: undefined })

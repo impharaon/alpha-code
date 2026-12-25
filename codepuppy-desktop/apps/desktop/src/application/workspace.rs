@@ -70,7 +70,8 @@ pub(super) struct WorkspaceScope {
     service: Arc<DesktopWorkspaces>,
     /// Shared with the preview authority and the approval check.
     roots: WorkspaceRoots,
-    /// The workspace a new window composes in; `None` until one was chosen. Never the data root.
+    /// The workspace a new window composes in: the one the start named, or without a default folder the one
+    /// chosen last. `None` until there is one. Never the data root.
     default_directory: Option<CanonicalDirectory>,
     /// The files and the git of the open folders. Off the frame only.
     disk: codepuppy_workspace::FolderDisk,
@@ -152,6 +153,8 @@ pub(crate) struct WorkspacePart {
     is_covered: bool,
     /// How far it has opened what the last turn changed.
     review: review::ReviewPart,
+    /// It was brought into the default folder by itself and has been in none since.
+    was_begun: bool,
 }
 
 impl WindowPart for WorkspacePart {
@@ -376,6 +379,11 @@ impl WorkspaceScope {
 
     pub(super) fn is_root_open(&self, directory: &CanonicalDirectory) -> bool {
         self.roots.is_open(directory)
+    }
+
+    /// Where whoever is in no project is.
+    pub(super) const fn default_folder(&self) -> Option<&CanonicalDirectory> {
+        self.folders.default_folder()
     }
 
     /// Where a new window starts.
@@ -771,7 +779,8 @@ impl HostCore {
         directory: &CanonicalDirectory,
         window: WindowId,
     ) -> Result<(WorkspaceId, CanonicalDirectory), HostError> {
-        let attached = attach_window(&self.workspace.service, directory, window);
+        let make = self.workspace.folders.maker(directory.as_str());
+        let attached = make().and_then(|()| attach_window(&self.workspace.service, directory, window));
         self.workspace.sync_roots();
         if let Ok((_, folder)) = &attached {
             self.workspace.service.last_folder_is(Some(folder.clone()));
@@ -799,6 +808,46 @@ impl HostCore {
         };
         if self.submit(Job::on(LaneName::Folder, write)) == Err(TaskSubmitError::QueueFull) {
             self.workspace.service.keep_unstored_folder(folder);
+        }
+    }
+
+    /// Brings every window that shows the chats and is in no folder into the default one, so that nobody has to
+    /// choose one before they write. Where there is none, or it cannot be made, that of the last run stands in.
+    fn begin_in_a_folder(&mut self) {
+        let Some(default) = self.workspace.folders.default_folder().cloned() else {
+            return self.restore_last_folder();
+        };
+        if self.links.pending() > 0 {
+            return;
+        }
+        let is_nowhere = |state: &WindowState| state.is_in_chat() && state.chat.is_none() && state.opening.is_empty();
+        for window in self.windows.ids() {
+            if !self.windows.get(&window).is_some_and(is_nowhere) {
+                continue;
+            }
+            let mut own = self.own::<WorkspaceScope>();
+            let Some(part) = own.window(window) else { continue };
+            if std::mem::replace(&mut part.was_begun, true) {
+                self.restore_last_folder();
+            } else if self.start.is_staged() {
+                if let Some(state) = self.windows.get_mut(&window) {
+                    state.opening.push_back(Opening::Folder(default.clone()));
+                }
+                self.open_waiting(window);
+            } else {
+                let found = self.attach(&default, window);
+                self.begun(window, &default, found);
+            }
+        }
+    }
+
+    /// The folder `asked` a window begins in was looked up.
+    fn begun(&mut self, window: WindowId, asked: &CanonicalDirectory, found: FolderFound) {
+        match found {
+            Ok((workspace, directory)) => self.take_folder(window, workspace, directory),
+            Err(error) if self.workspace.folders.default_folder() == Some(asked) => self.windows.tell(window, error),
+            // The one the start named is not there: the window begins like one nobody named a folder for.
+            Err(_) => {}
         }
     }
 
@@ -871,8 +920,9 @@ impl HostCore {
                 continue;
             };
             let service = Arc::clone(&self.workspace.service);
+            let make = self.workspace.folders.maker(directory.as_str());
             let lookup = move || -> Settle<WorkspaceScope> {
-                let found = attach_window(&service, &directory, window);
+                let found = make().and_then(|()| attach_window(&service, &directory, window));
                 Box::new(move |_, _, effects| {
                     effects.look_again(WorkspaceEffect::FolderFound { window, found });
                     None
@@ -909,9 +959,7 @@ impl HostCore {
         let asked = state.opening.pop_front();
         self.workspace.sync_roots();
         match (asked, found) {
-            (Some(Opening::Folder(_)), Ok((workspace, directory))) => {
-                self.take_folder(window, workspace, directory);
-            }
+            (Some(Opening::Folder(asked)), found) => self.begun(window, &asked, found),
             (Some(Opening::Link(route)), Ok(folder)) => {
                 self.arrive(window, &route, Some(folder));
             }
@@ -919,8 +967,7 @@ impl HostCore {
             (Some(Opening::Link(_)), Err(error)) => {
                 self.windows.tell(window, error);
             }
-            // The window starts without a folder and offers to choose one.
-            (Some(Opening::Folder(_)), Err(_)) | (None, _) => {}
+            (None, _) => {}
         }
         self.kernel.redraw();
     }
@@ -1087,9 +1134,7 @@ impl HostCore {
         let facts = chat.and_then(|chat| self.workspace.facts.get(&chat.workspace));
         let terminals = chat.map(|chat| self.workspace.terminals_of(window, &chat.workspace)).unwrap_or_default();
         let pane = self.workspace.previews.service.pane(window);
-        let name =
-            codepuppy_ui::I18nCatalog::new(state.summary.locale).text(codepuppy_ui::Message::WorkspaceTerminalTab);
-        let sources = WorkspaceSources { facts, terminals: self.workspace.terminal_tabs(terminals, name) };
+        let sources = WorkspaceSources { facts, terminals: self.workspace.terminal_tabs(terminals) };
         let mut props = workspace_binding::page_props(directory.as_ref(), &part.view, sources, pane.as_ref());
         let shown = props.selected_terminal;
         props.terminal = shown.and_then(|lease| self.workspace.terminal_pane(lease, part.has_terminal_focus));
@@ -1143,8 +1188,10 @@ impl HostCore {
     /// Something hangs over the page of `window`, or does not any more: a native view would cover it.
     pub(super) fn cover_page(&mut self, window: WindowId, is_covered: bool) {
         let Some(state) = self.windows.get(&window) else { return };
-        let is_covered = is_covered || state.parts.shell().dialog().is_some();
-        if state.parts.workspace().is_covered == is_covered {
+        let parts = &state.parts;
+        let is_asked = parts.shell().dialog().is_some() || parts.data_clear().question().is_some();
+        let is_covered = is_covered || is_asked || parts.palette().query().is_some();
+        if parts.workspace().is_covered == is_covered {
             return;
         }
         if let Some(part) = self.own::<WorkspaceScope>().window(window) {
@@ -1273,6 +1320,7 @@ impl HostCore {
             }
             work.parked.remove(&workspace).unwrap_or_default()
         });
+        part.was_begun = false;
         part.typed.clone_from(&page.typed);
         let previewed = page.previewed.clone();
         part.view = unpark_page(page, &was);
@@ -1360,8 +1408,10 @@ impl HostCore {
             self.workspace.leave(window);
             return Ok(());
         };
-        // New windows start in the folder chosen last.
-        self.workspace.default_directory = Some(directory.clone());
+        // New windows start in the folder chosen last where there is no default one.
+        if self.workspace.folders.default_folder().is_none() {
+            self.workspace.default_directory = Some(directory.clone());
+        }
         if then.is_some() || state.chat.as_ref().is_none_or(|chat| chat.workspace != workspace) {
             self.take_folder(window, workspace, directory);
         } else {
@@ -1714,7 +1764,7 @@ impl HostCore {
         // While a clear removes what is stored this waits: nobody asked for it.
         if !self.data_clear.is_running() {
             self.read_recent_folders();
-            self.restore_last_folder();
+            self.begin_in_a_folder();
         }
         self.store_last_folder();
         for window in self.windows.ids() {
@@ -1870,7 +1920,7 @@ fn attach_typed(
 ) -> Result<(WorkspaceId, CanonicalDirectory), HostError> {
     let below_home = typed.strip_prefix('~').filter(|rest| rest.is_empty() || rest.starts_with(['/', '\\']));
     let home = below_home.and_then(|rest| {
-        let home = codepuppy_platform::xdg_environment().ok()?.home;
+        let home = codepuppy_platform::user_home().ok()?;
         Some(home.join(rest.trim_start_matches(['/', '\\'])).to_string_lossy().into_owned())
     });
     let path = home.unwrap_or_else(|| typed.to_owned());
@@ -2315,7 +2365,7 @@ mod tests {
         draw(rt);
     }
 
-    fn props(host: &DesktopHost, window: WindowId) -> feature_workspace::ViewProps {
+    pub(super) fn props(host: &DesktopHost, window: WindowId) -> feature_workspace::ViewProps {
         let core = host.core.borrow();
         core.workspace_page_props(window, core.windows.get(&window).unwrap())
     }

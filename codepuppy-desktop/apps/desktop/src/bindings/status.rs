@@ -21,11 +21,13 @@ use codepuppy_models::custom_providers::CustomProviderError;
 use codepuppy_permissions::DomainError as PermissionsError;
 use codepuppy_permissions::egress_cua::ComputerUseError;
 use codepuppy_preview::{DomainError as PreviewError, PreviewReadError};
+use codepuppy_session::FileRefusal;
 use codepuppy_settings::CapabilityEditError;
 use codepuppy_storage::packages_db::PackagesDbError;
 use codepuppy_storage::{AppStateWriteError, CustomProvidersDocumentError};
-use codepuppy_ui::components::{Banner, Button};
-use codepuppy_ui::{Message, Node, Tone};
+use codepuppy_ui::components::{Banner, Button, InlineNotice, Toast, ToastLook, Toasts};
+use codepuppy_ui::theme::Tone;
+use codepuppy_ui::{I18nCatalog, Message, Node};
 use codepuppy_workspace::{ClearAbortReason, ClearError, DeepLinkError, MemoryError};
 
 use crate::application::HostError;
@@ -39,14 +41,37 @@ use crate::runtime::TaskSubmitError;
 pub const WINDOW_ERROR_KEY: &str = "app/window-error";
 
 /// What a window says of `failure`.
-pub fn view(failure: &HostError) -> Node {
-    Node::Alert { key: WINDOW_ERROR_KEY, message: window_error(failure).key() }
+pub fn view(failure: &HostError, catalog: &I18nCatalog) -> Node {
+    let message = window_error(failure);
+    if let HostError::FileRefused(file) = failure {
+        return InlineNotice::new(WINDOW_ERROR_KEY, Tone::Danger, catalog.filled(message, &file.name)).into();
+    }
+    Node::Alert { key: WINDOW_ERROR_KEY, message: message.key() }
 }
 
+/// Why a file does not go along with a message, in words around its name.
+const fn file_refused(why: FileRefusal) -> Message {
+    match why {
+        FileRefusal::Gone => Message::ConversationFileGone,
+        FileRefusal::NoPermission => Message::ConversationFileNoPermission,
+        FileRefusal::TooLarge => Message::ConversationFileTooLarge,
+        FileRefusal::Credentials => Message::ConversationFileCredentials,
+        FileRefusal::Unusable => Message::ConversationAttachmentUnusable,
+        FileRefusal::Unread => Message::ConversationFileUnread,
+    }
+}
+
+/// Key of what a window says of something that went well.
+pub const TOAST_KEY: &str = "app/toast";
+
 /// What a window says of something that went well and shows nowhere else.
-// LOOK: `Toast`, which leaves by itself.
-pub fn done(message: Message) -> Node {
-    Node::Notice { key: "app/window-notice", message: message.key() }
+pub fn done(message: Message) -> Toast {
+    Toast::new(TOAST_KEY, ToastLook::Success, message)
+}
+
+/// [`done`] in the corner of the window.
+pub fn toasts(message: Message) -> Node {
+    Toasts::new("app/toasts", vec![done(message)]).into()
 }
 
 /// Says on home that the configuration of the user has no effect.
@@ -83,6 +108,7 @@ pub(crate) fn window_error(error: &HostError) -> Message {
     use codepuppy_settings::DomainError as SettingsError;
     match error {
         HostError::OperationRefused(message) => *message,
+        HostError::FileRefused(file) => file_refused(file.why),
         HostError::Control(ControlFailure::EngineOffline) | HostError::Automation(AutomationError::EngineOffline) => {
             Message::ConversationEngineOffline
         }
@@ -481,6 +507,7 @@ const fn automation_error(error: &AutomationDomainError) -> Message {
 mod tests {
     use codepuppy_contracts::primitives::AmbiguousCause;
     use codepuppy_contracts::settings::SettingsWriteError;
+    use codepuppy_session::RefusedFile;
     use codepuppy_settings::DomainError as SettingsError;
 
     use super::*;
@@ -534,7 +561,7 @@ mod tests {
         };
         let file = |error: FileError| HostError::Workspace(error.into());
         let git = |error: GitError| HostError::Workspace(error.into());
-        let domains: [Vec<HostError>; 12] = [
+        let domains: [Vec<HostError>; 13] = [
             vec![
                 file(FileError::Protected),
                 file(FileError::NotInFolder),
@@ -652,6 +679,16 @@ mod tests {
                 AutomationDomainError::CorruptState.into_host(),
                 AutomationDomainError::UnknownAutomation.into_host(),
             ],
+            [
+                FileRefusal::Gone,
+                FileRefusal::NoPermission,
+                FileRefusal::TooLarge,
+                FileRefusal::Credentials,
+                FileRefusal::Unusable,
+                FileRefusal::Unread,
+            ]
+            .map(|why| HostError::FileRefused(RefusedFile { name: String::from("a.txt"), why }))
+            .to_vec(),
             vec![
                 HostError::Busy(TaskSubmitError::QueueFull),
                 HostError::Busy(TaskSubmitError::WorkerStopped),

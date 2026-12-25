@@ -3,9 +3,10 @@
 // 本文件没有副作用:守卫与子进程用例 import 它,不会再触发一次隔离。
 import path from "node:path"
 
-/** 预载改写的键。XDG 列全:四个 *_HOME、运行时目录、两条搜索路径。 */
+/** 预载改写的键。家目录两个都要(./home.ts 说为什么);XDG 列全:四个 *_HOME、运行时目录、两条搜索路径。 */
 export const ISOLATED_KEYS = [
   "HOME",
+  "CFFIXED_USER_HOME",
   "XDG_DATA_HOME",
   "XDG_CONFIG_HOME",
   "XDG_STATE_HOME",

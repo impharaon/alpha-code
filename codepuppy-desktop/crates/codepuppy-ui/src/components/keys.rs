@@ -82,8 +82,14 @@ fn cap(key: &str) -> String {
     }
 }
 
+/// `combo` as one word, its keys in the order they stand in on their caps: `"⌘⇧S"`.
+pub fn shortcut_word(combo: &str) -> String {
+    let caps = caps(combo);
+    caps.join(if KeyPlatform::current() == KeyPlatform::Mac { "" } else { "+" })
+}
+
 /// One cap.
-fn drawn_cap(draw: &Draw<'_>, cap: String) -> El {
+pub(super) fn drawn_cap(draw: &Draw<'_>, cap: String) -> El {
     let palette = draw.palette();
     let ground = row()
         .min_w(20.0)

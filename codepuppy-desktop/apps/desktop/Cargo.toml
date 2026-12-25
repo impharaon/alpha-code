@@ -106,6 +106,14 @@ name = "failure_reasons"
 path = "../../tests/scenarios/failure_reasons.rs"
 
 [[test]]
+name = "account_usage"
+path = "../../tests/scenarios/account_usage.rs"
+
+[[test]]
+name = "wallet_window"
+path = "../../tests/scenarios/wallet_window.rs"
+
+[[test]]
 name = "model_choice"
 path = "../../tests/scenarios/model_choice.rs"
 

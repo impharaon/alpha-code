@@ -100,7 +100,7 @@ fn shell_view(shell: &Shell, cx: &mut Cx<Shell>) -> El {
         icon,
         label: catalog.text(label),
         shortcut: None,
-        count: 0,
+        attention: None,
         is_selected: shell.surface == surface,
         is_last: false,
     });
@@ -163,16 +163,16 @@ fn shell_view(shell: &Shell, cx: &mut Cx<Shell>) -> El {
     let frame = WindowFrame {
         modes_label: catalog.text(Message::NavLabel),
         modes: &modes,
-        account: ("U", "u"),
+        account: Some(action_button("app/account", "u", true, false, &theme, |_: &mut Shell| {})),
         controls_end: 0.0,
         title: "",
         tools: None,
         rail_toggle: None,
         sidebar: None,
-        page: PageSlot { key: shell.surface.key(), body, is_subtle: false },
+        page: PageSlot { key: shell.surface.key(), body, is_subtle: false, is_whole: false },
         rail: None,
         notice: None,
-        dialog: None,
+        over: Vec::new(),
     };
     window_frame(frame, &theme, |s: &mut Shell, intent| {
         if let FrameIntent::Pressed(key) = intent

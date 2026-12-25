@@ -76,6 +76,73 @@ impl Surface {
     }
 }
 
+/// One step along a [`Trail`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrailStep {
+    Back,
+    Forward,
+}
+
+/// The places a window was in, in the order it went to them, and which of them it is in.
+#[derive(Debug)]
+pub struct Trail<T> {
+    stops: Vec<T>,
+    at: usize,
+    /// The one it is on its way to: a folder is opened in the background.
+    going: Option<usize>,
+}
+
+impl<T> Default for Trail<T> {
+    fn default() -> Self {
+        Self { stops: Vec::new(), at: 0, going: None }
+    }
+}
+
+impl<T: PartialEq + Clone> Trail<T> {
+    /// The window is in `here`. Going anywhere but along the trail ends what was ahead.
+    pub fn follow(&mut self, here: T) {
+        if let Some(to) = self.going.filter(|to| self.stops.get(*to) == Some(&here)) {
+            (self.at, self.going) = (to, None);
+        }
+        if self.stops.get(self.at) == Some(&here) {
+            return;
+        }
+        self.going = None;
+        self.stops.truncate(self.at + 1);
+        self.stops.push(here);
+        self.at = self.stops.len() - 1;
+    }
+
+    /// The place the window is in became `here` without anybody going there.
+    pub fn stay(&mut self, here: T) {
+        match self.stops.get_mut(self.at) {
+            Some(stop) => *stop = here,
+            None => self.stops.push(here),
+        }
+        // A step never leads to where the window is already.
+        for beside in [Some(self.at + 1), self.at.checked_sub(1)].into_iter().flatten() {
+            if self.stops.get(beside).is_some_and(|stop| Some(stop) == self.stops.get(self.at)) {
+                self.stops.remove(beside);
+                if beside < self.at {
+                    self.at -= 1;
+                }
+            }
+        }
+    }
+
+    /// The place one `step` away, for the window to go to; `None` at the end of the trail.
+    pub fn step(&mut self, step: TrailStep) -> Option<T> {
+        let from = self.going.unwrap_or(self.at);
+        let to = match step {
+            TrailStep::Back => from.checked_sub(1)?,
+            TrailStep::Forward => from + 1,
+        };
+        let stop = self.stops.get(to)?.clone();
+        self.going = Some(to);
+        Some(stop)
+    }
+}
+
 /// Settings tab a deep-link section opens. Sections the page does not have land on the tab
 /// whose content they belong to.
 pub const fn settings_tab(section: SettingsSectionId) -> SettingsSectionTab {
@@ -121,6 +188,58 @@ pub const fn extension_channel(tab: ExtensionDeepLinkTab) -> CustomizationChanne
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    /// Goes one `step` along `trail`, and arrives.
+    fn go(trail: &mut Trail<char>, step: TrailStep) -> Option<char> {
+        let to = trail.step(step)?;
+        trail.follow(to);
+        Some(to)
+    }
+
+    #[test]
+    fn a_trail_leads_back_and_forward_until_the_window_goes_elsewhere() {
+        use TrailStep::{Back, Forward};
+        let mut trail = Trail::default();
+        assert_eq!([Back, Forward].map(|step| go(&mut trail, step)), [None, None]);
+        for here in ['a', 'b', 'b', 'c'] {
+            trail.follow(here);
+        }
+        assert_eq!([Back, Back, Back].map(|step| go(&mut trail, step)), [Some('b'), Some('a'), None]);
+        assert_eq!([Forward, Forward, Forward].map(|step| go(&mut trail, step)), [Some('b'), Some('c'), None]);
+        go(&mut trail, Back);
+        trail.follow('d');
+        assert_eq!([Forward, Back, Back].map(|step| go(&mut trail, step)), [None, Some('b'), Some('a')]);
+    }
+
+    #[test]
+    fn a_window_that_has_not_arrived_yet_is_where_it_was() {
+        let mut trail = Trail::default();
+        for here in ['a', 'b', 'c'] {
+            trail.follow(here);
+        }
+        // Two presses before the first folder is open lead two steps back.
+        assert_eq!([TrailStep::Back; 2].map(|step| trail.step(step)), [Some('b'), Some('a')]);
+        trail.follow('c');
+        trail.follow('a');
+        assert_eq!(go(&mut trail, TrailStep::Forward), Some('b'));
+        // It went elsewhere before it arrived.
+        assert_eq!(trail.step(TrailStep::Forward), Some('c'));
+        trail.follow('d');
+        assert_eq!([TrailStep::Forward, TrailStep::Back].map(|step| go(&mut trail, step)), [None, Some('b')]);
+    }
+
+    #[test]
+    fn a_place_that_became_another_is_no_step() {
+        let mut trail = Trail::default();
+        for here in ['a', 'n'] {
+            trail.follow(here);
+        }
+        trail.stay('s');
+        assert_eq!([TrailStep::Back, TrailStep::Forward].map(|step| go(&mut trail, step)), [Some('a'), Some('s')]);
+        // It became the one before it: there is one of them.
+        trail.stay('a');
+        assert_eq!([TrailStep::Back, TrailStep::Forward].map(|step| go(&mut trail, step)), [None, None]);
+    }
 
     #[test]
     fn every_surface_round_trips_through_its_tab_key() {

@@ -32,6 +32,7 @@ use crate::sse::{EngineApproval, EngineElicitation, EngineEventStream, EngineSub
 
 pub(crate) mod connectors;
 pub(crate) mod directories;
+mod files;
 pub(crate) mod history;
 mod offers;
 mod records;
@@ -231,6 +232,11 @@ impl EngineConnectionHandle {
     /// Sends one request once. The client refuses it when this connection is ending.
     pub(crate) fn send(&self, request: &EngineRequest) -> Result<EngineResponse, ExchangeFailure> {
         self.inner.client.send(request)
+    }
+
+    /// Ends the request that lasts as `name`, or keeps it from being sent.
+    pub(crate) fn end(&self, name: &str) {
+        self.inner.client.end(name);
     }
 
     /// Proves the address, the protocol and the credential.

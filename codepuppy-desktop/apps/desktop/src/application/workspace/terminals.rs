@@ -218,13 +218,13 @@ impl WorkspaceScope {
         open.map(|open| open.terminals.into_iter().filter(usable).collect()).unwrap_or_default()
     }
 
-    /// How the page shows `leases`, called `name`. One nothing runs under, or not any more, is never shown
-    /// as a live shell.
-    pub(super) fn terminal_tabs(&self, leases: Vec<ResourceLease>, name: &str) -> Vec<TerminalTabView> {
+    /// How the page shows `leases`. One nothing runs under, or not any more, is never shown as a live shell.
+    /// The released client gives them this name in every language.
+    pub(super) fn terminal_tabs(&self, leases: Vec<ResourceLease>) -> Vec<TerminalTabView> {
         let tab = |lease: ResourceLease| {
             let known = self.terminals.get(&lease.lease_id);
             let is = |program| known.is_some_and(|terminal| terminal.program == program);
-            let title = known.map_or_else(|| name.to_owned(), |known| format!("{name} {}", known.number));
+            let title = known.map_or_else(|| "Terminal".to_owned(), |known| format!("Terminal {}", known.number));
             TerminalTabView { title, running: is(Program::Running), ended: is(Program::Ended), lease }
         };
         leases.into_iter().map(tab).collect()
@@ -620,7 +620,7 @@ impl HostCore {
     }
 
     /// The terminal that hears what is typed in `window` while `focused` has the keyboard.
-    fn typed_terminal(&self, window: WindowId, focused: Option<&str>) -> Option<LeaseId> {
+    pub(in crate::application) fn typed_terminal(&self, window: WindowId, focused: Option<&str>) -> Option<LeaseId> {
         let is_there = focused == Some(TERMINAL_SCREEN_KEY) && self.rail_page(window) == Some(WorkspaceTab::Terminal);
         let lease = self.shown_terminal(window).filter(|_| is_there)?;
         (self.workspace.terminals.get(&lease)?.program != Program::Ended).then_some(lease)

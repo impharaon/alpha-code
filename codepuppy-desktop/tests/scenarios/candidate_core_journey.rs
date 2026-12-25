@@ -24,6 +24,8 @@ mod candidate;
 mod entrypoints;
 #[path = "../support/wave1.rs"]
 mod fixtures;
+#[path = "../support/home.rs"]
+mod home;
 #[path = "../support/packages.rs"]
 mod packages;
 #[path = "../support/production.rs"]
@@ -1148,14 +1150,13 @@ fn lives(id: u32) -> bool {
 /// end. Its last step comes back.
 fn started(name: &str, shared: &Shared, phase: u32, certificate: &Path) -> Value {
     let mut program = Command::new(std::env::current_exe().unwrap());
-    program
+    home::live_in(&mut program, &shared.home())
         .args([name, "--exact", "--nocapture", "--test-threads=1"])
         .env(CHILD_PHASE, phase.to_string())
         .env(SHARED, serde_json::to_string(shared).unwrap())
         .env("NODE_EXTRA_CA_CERTS", certificate)
         .env("HTTPS_PROXY", format!("{USER_PROXY}:{}", shared.user_proxy))
         .env("NO_PROXY", NOT_PROXIED)
-        .env("HOME", shared.home())
         .env("SHELL", "/bin/sh")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

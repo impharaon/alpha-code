@@ -115,6 +115,37 @@ impl SettingsSectionTab {
         }
     }
 
+    /// What can be set in it, for a search to find it by.
+    pub fn contents(self) -> Vec<Message> {
+        match self {
+            Self::General => {
+                let toggles = GeneralToggle::ALL.into_iter().map(GeneralToggle::message);
+                [Message::SettingsFollowupLabel]
+                    .into_iter()
+                    .chain(toggles)
+                    .chain([Message::SettingsOpenFilesWith])
+                    .collect()
+            }
+            Self::Appearance => {
+                let fonts = FontSlot::ALL.into_iter().map(FontSlot::message);
+                [Message::SettingsThemeLabel, Message::SettingsFontSizeLabel].into_iter().chain(fonts).collect()
+            }
+            Self::Keybinds => vec![Message::SettingsKeybindsLabel],
+            Self::Permissions => vec![Message::ApprovalAllowAlways, Message::SettingsCapabilityLabel],
+            Self::Memory => {
+                vec![Message::SettingsMemoryInject, Message::SettingsMemoryMaxItems, Message::SettingsMemoryText]
+            }
+            Self::Models => vec![Message::SettingsNewChatModelLabel],
+            Self::Notifications => {
+                vec![Message::SettingsNotifyAgent, Message::SettingsNotifyPermissions, Message::SettingsNotifyErrors]
+            }
+            Self::Sounds => {
+                vec![Message::SettingsSoundAgent, Message::SettingsSoundPermissions, Message::SettingsSoundErrors]
+            }
+            Self::Endpoints => EndpointKind::ALL.into_iter().map(EndpointKind::message).collect(),
+        }
+    }
+
     /// What a press on the entry of this section asks for. The sidebar of the window has the entries.
     pub fn intent(self) -> UiIntent {
         let index = Self::ALL.iter().position(|section| *section == self).unwrap_or_default();
@@ -1181,6 +1212,12 @@ const fn shortcut_row_key(command: Command) -> &'static str {
         Command::ModelsCustomAdd => "settings/keybind-models-custom-add",
         Command::WindowNew => "settings/keybind-window-new",
         Command::SessionNew => "settings/keybind-session-new",
+        Command::GoBack => "settings/keybind-go-back",
+        Command::GoForward => "settings/keybind-go-forward",
+        Command::ZoomReset => "settings/keybind-zoom-reset",
+        Command::ZoomIn => "settings/keybind-zoom-in",
+        Command::ZoomOut => "settings/keybind-zoom-out",
+        Command::FullScreen => "settings/keybind-full-screen",
     }
 }
 

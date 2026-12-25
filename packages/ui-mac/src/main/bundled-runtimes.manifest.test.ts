@@ -249,7 +249,16 @@ test("a node entry is unpacked as a single file and may import Node builtins onl
   await expect(verifyBundledRuntimes({ manifest, target: mac, stage: "afterPack", packageDir: dir, resourcesDir })).rejects.toThrow(
     "imports outside Node builtins at afterPack: effect, ./chunks/protocol-x.js, tldts",
   )
-  write(unpacked, 'import __cjs_mod__ from "node:module";\nimport path, { join } from "path";\nimport { spawn } from "child_process"\n')
+  write(unpacked, 'export { x } from "tldts"\nexport * from "./chunks/y.js"\n')
+  await expect(verifyBundledRuntimes({ manifest, target: mac, stage: "afterPack", packageDir: dir, resourcesDir })).rejects.toThrow(
+    "imports outside Node builtins at afterPack: tldts, ./chunks/y.js",
+  )
+  // The last line is from effect's Schema as it is in the built worker: source code in a string imports nothing.
+  write(
+    unpacked,
+    'import __cjs_mod__ from "node:module";\nimport path, { join } from "path";\nimport { spawn } from "child_process"\nconst from = "x", quote = /["\']/;\n' +
+      'const generation = { importDeclarations: [`import * as DateTime from "effect/DateTime"`] };\n',
+  )
   await verifyBundledRuntimes({ manifest, target: mac, stage: "afterPack", packageDir: dir, resourcesDir })
 })
 

@@ -182,7 +182,7 @@ fn a_pick_that_cannot_run_any_more_keeps_its_reason_and_an_account_change_moves_
     let (old, _) = sent_on(&world, &mut rt, "on flash");
 
     go(&mut rt, Surface::Account);
-    press(&mut rt, "account/sign-out");
+    sign_out_by_menu(&mut rt);
     until(&mut rt, "the end of the session", |rt| {
         account_of(host_of(rt)).is_none() && host_of(rt).pending_background_jobs() == 0
     });
@@ -200,7 +200,6 @@ fn a_pick_that_cannot_run_any_more_keeps_its_reason_and_an_account_change_moves_
     world.platform.state().models.retain(|model| model != FLASH);
     world.engine.state().platform.retain(|(_, model)| model != FLASH);
     go(&mut rt, Surface::Account);
-    press(&mut rt, "account/refresh");
     go(&mut rt, Surface::Conversation);
     fill(&mut rt, COMPOSER, "never on another model");
     press(&mut rt, "conversation/send");

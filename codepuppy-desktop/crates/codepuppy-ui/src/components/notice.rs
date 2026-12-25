@@ -294,7 +294,10 @@ pub enum Phase {
 /// The place `key` of a page in each [`Phase`]: `ready` gives its nodes once they are there.
 pub fn async_boundary(key: &str, phase: Phase, ready: impl FnOnce() -> Vec<Node>) -> Node {
     match phase {
-        Phase::Loading => Skeleton::new(format!("{key}:loading")).lines(3).into(),
+        Phase::Loading => {
+            let lines = Skeleton::new(format!("{key}:loading")).lines(3);
+            Stack::column(key.to_owned()).padding([4, 0, 4, 0]).child(lines).into()
+        }
         Phase::Failed(reason, retry) => {
             let again = retry.map(|retry| {
                 let button = Button::new(format!("{key}:retry"), Message::CommonRetry);

@@ -11,9 +11,11 @@ pub fn office_page() -> PathBuf {
         let ext = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../packages/ext").canonicalize().unwrap();
         let page = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("office-page-{}", std::process::id()));
         let bun = std::env::var_os("BUN").unwrap_or_else(|| "bun".into());
-        let built =
-            Command::new(bun).args(["scripts/build-office-page.ts", "--out"]).arg(&page).current_dir(ext).output();
-        let built = built.expect("bun builds the page");
+        let mut build = Command::new(bun);
+        // It would keep a cache in the home of the test, whose files a test may look at.
+        build.env("BUN_RUNTIME_TRANSPILER_CACHE_PATH", "0");
+        build.args(["scripts/build-office-page.ts", "--out"]).arg(&page).current_dir(ext);
+        let built = build.output().expect("bun builds the page");
         assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
         page
     };

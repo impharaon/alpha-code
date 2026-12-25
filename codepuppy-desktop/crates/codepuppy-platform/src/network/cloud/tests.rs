@@ -4,7 +4,7 @@ use codepuppy_account::{Edition, EndpointUrl};
 use codepuppy_cloud::video_archive::{ArchiveAttachment, ArchiveAttachmentKind, ArchiveMessage, ArchiveMime};
 use codepuppy_cloud::{
     ChatArchiveCoordinator, ChatArchiveTurn, CheckedLimits, CloudRequestPlanner, CloudToolCall, FirstPartyCloudTool,
-    IdempotencyKey, SourceRange, UploadConsentLedger, UploadIntent, VideoSource,
+    IdempotencyKey, LedgerCursor, SourceRange, UploadConsentLedger, UploadIntent, VideoSource,
 };
 use codepuppy_contracts::primitives::Sha256Digest;
 
@@ -25,6 +25,17 @@ impl EndpointSource for Endpoints {
             cloud: url.clone(),
             mcp: url,
         })
+    }
+}
+
+/// Notes how long each request may take and answers none.
+#[derive(Default)]
+struct Patience(Mutex<Vec<(String, Duration)>>);
+
+impl HttpExchangePort for Patience {
+    fn exchange(&self, request: &HttpRequest) -> Result<HttpResponse, TransportFailure> {
+        self.0.lock().unwrap().push((request.url().as_str().to_owned(), request.timeout()));
+        Err(TransportFailure::Timeout)
     }
 }
 
@@ -118,6 +129,32 @@ fn a_dispatch_is_sent_once_with_its_credential_correlation_and_idempotency_key()
         credentials.asked.lock().unwrap().as_slice(),
         [(AccountEpoch::new(1), CloudAuthMode::PlatformAccess, CloudRoute::JobDispatch)]
     );
+}
+
+/// The page of the account waits as long as the released client's, not as long as a tool may take.
+#[test]
+fn what_the_account_page_shows_is_waited_for_eight_seconds() {
+    let http = Arc::new(Patience::default());
+    let transport = PlatformCloudTransport::new(
+        http.clone(),
+        Arc::new(Endpoints(String::from("http://127.0.0.1:9"))),
+        Arc::new(Credentials { token: TOKEN.to_owned(), asked: Mutex::default() }),
+        CloudRouteTable::desktop_baseline(),
+        Arc::new(Files::default()),
+    );
+    let (limits, consents) = (CheckedLimits::locked().unwrap(), UploadConsentLedger::new());
+    let planner = CloudRequestPlanner::new(&limits, &consents);
+    let page = LedgerCursor::first(AccountEpoch::new(1)).plan(&planner, RequestId::new("req_page").unwrap(), 200);
+    for request in [page.unwrap(), search("req_search")] {
+        assert_eq!(
+            transport.send(&request).unwrap_err(),
+            ambiguous(request.request_id().as_str(), AmbiguousCause::Timeout)
+        );
+    }
+    let asked = http.0.lock().unwrap();
+    let page = "http://127.0.0.1:9/v1/billing/transactions?view=statement&limit=200";
+    assert_eq!(asked[0], (page.to_owned(), Duration::from_secs(8)));
+    assert_eq!(asked[1].1, DEFAULT_CLOUD_TIMEOUT);
 }
 
 #[test]
@@ -276,9 +313,10 @@ fn route_paths_accept_unreserved_segments_and_placeholders_only() {
     let baseline = CloudRouteTable::desktop_baseline();
     assert_eq!(baseline.endpoint(CloudRoute::Vision).unwrap().base, EndpointKey::Platform);
     assert_eq!(baseline.endpoint(CloudRoute::ArchiveTurn).unwrap().base, EndpointKey::Web);
-    for unmapped in [CloudRoute::WalletTicket, CloudRoute::LedgerPage] {
-        assert!(baseline.endpoint(unmapped).is_none());
+    for of_account in [CloudRoute::AccountOverview, CloudRoute::LedgerPage] {
+        assert_eq!(baseline.endpoint(of_account).unwrap().base, EndpointKey::Account);
     }
+    assert!(baseline.endpoint(CloudRoute::WalletTicket).is_none());
 }
 
 const CLIP: &[u8] = b"\0\0\0\x18ftypmp42\0\xff\xfe--not a boundary\r\n";

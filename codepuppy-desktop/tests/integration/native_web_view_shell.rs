@@ -1,4 +1,4 @@
-//! The wallet, an HTML preview and a document in a real window of the application: from the button or the file to a
+//! The wallet, an HTML preview and a document in real windows of the application: from the button or the file to a
 //! page the system draws in the place the layout has for it, and back to nothing.
 //!
 //! The Production composition runs here with the servers of [`entrypoints`], and Rune runs a window that
@@ -41,7 +41,7 @@ use codepuppy_contracts::layout::{EngineStorageRoots, LayoutKey};
 use codepuppy_desktop::composition::engine::EngineStart;
 use codepuppy_desktop::composition::managed_engine::{EngineInstall, ManagedEngineActivator, ManagedEngineConfig};
 use codepuppy_desktop::runtime::resource_registry::CancelFlag;
-use codepuppy_desktop::{HostError, Surface, WindowShell};
+use codepuppy_desktop::{HostError, Surface, WALLET_SIZE, WindowShell};
 use codepuppy_engine::{ManagedLimits, ManagedNodeRuntime};
 use codepuppy_platform::web_surface::web_view_stores;
 use codepuppy_platform::{HostTarget, RootOwnership, host_target};
@@ -50,28 +50,31 @@ use codepuppy_ui::host::{App, AppHandle, Env};
 use codepuppy_ui::{Message, UiIntent};
 use codepuppy_workspace::ClearPhase;
 use entrypoints::{LOST_PAGE, PATIENCE, World, opened, sign_in};
-use feature_account::{CLOSE_WALLET_COMMAND, FeatureAction, OPEN_WALLET_COMMAND};
+use feature_account::wallet::{AGAIN_COMMAND, WALLET_VIEW_KEY};
+use feature_account::{FeatureAction, WebPage};
 use feature_settings::FeatureAction as SettingsAction;
 use supervised::is_screen_locked;
 use support::VIEWPORT;
 
 const PREVIEW: &str = "a_preview_is_drawn_in_its_place_while_its_page_is_shown";
 const DOCUMENT: &str = "a_document_is_laid_out_in_its_place_at_the_size_the_user_wants";
-const WALLET: &str = "the_wallet_is_drawn_in_its_place_and_goes_with_its_window_and_its_account";
+const WALLET: &str = "the_wallet_is_drawn_in_a_window_of_its_own_and_goes_with_that_and_its_account";
 const QUITS: &str = "quitting_right_after_the_sign_out_leaves_nothing_of_the_wallet";
-const FAILS: &str = "a_wallet_that_does_not_load_says_so_and_loads_when_it_is_opened_again";
+const FAILS: &str = "a_wallet_that_does_not_load_says_so_and_loads_when_it_is_asked_for_again";
 const CLEARS: &str = "a_clear_leaves_nothing_the_system_keeps_of_the_wallet_or_says_that_it_does";
+/// The button of the window of the wallet that asks for its page again.
+const AGAIN: &str = "wallet/page:retry";
 /// Names the case an application of its own is for, which ends itself. These need no window anybody sees.
 const ALONE: &str = "CODEPUPPY_WEB_VIEW_TEST_ALONE";
 
 /// What the wallet is proven to do on a locked screen: all but that it is drawn, and where.
-const UNSEEN_WALLET: &str = "its page loads, opens other websites in the browser and has the balance read again, no \
-    command reads or changes what it keeps, and it goes with its window and its account";
+const UNSEEN_WALLET: &str = "it has a window of its own, its page loads, opens other websites in the browser and \
+    has the balance read again, no command reads or changes what it keeps, and it goes with its window and its account";
 
 /// What the page keeps. Its text does not have it in one piece, so that no copy of the page is taken for it.
 const KEPT: &str = "kept-by-the-wallet";
 /// Keeps something and reports itself about every frame's length of time.
-const PAGE: &str = "<!doctype html><script>
+const PAGE: &str = "<!doctype html><title>Wallet</title><script>
     const kept = 'kept-by-' + 'the-wallet';
     document.cookie = `page=${kept}; max-age=86400`;
     localStorage.setItem('page', kept);
@@ -198,7 +201,7 @@ fn signs_out_and_quits(home: &Path) {
     let Started { world, app, window, .. } = Started::now();
     let home = home.to_path_buf();
     run_while(app, move || {
-        window.press(OPEN_WALLET_COMMAND);
+        window.press(WebPage::TopUp.command());
         until("the page was loaded", || !beats(&world).is_empty());
         until("and keeps something on the disk", || files_with(&home.join("Library"), KEPT) > 0);
         window.0.update(|shell, tx| {
@@ -212,22 +215,45 @@ fn signs_out_and_quits(home: &Path) {
     });
 }
 
-/// The connection ends before the page is there; the user reads that and presses the button again.
+/// The connection ends before the page is there; the user reads that and has it asked for again.
 fn opens_a_wallet_twice() {
     let Started { world, app, window, .. } = Started::now();
     run_while(app, move || {
-        let said = || window.ask(|shell| shell.host().job_error(shell.window()));
         world.platform.state().wallet_page = LOST_PAGE.to_owned();
-        window.press(OPEN_WALLET_COMMAND);
-        until("the window says that the page did not come", || {
-            said() == Some(HostError::OperationRefused(Message::AccountUnreachable))
-        });
-        assert!(window.page_has("account/wallet"), "the button is still there");
+        window.press(WebPage::TopUp.command());
+        until("its window says that the page did not come", || window.wallet_has(AGAIN));
         world.platform.state().wallet_page = PAGE.to_owned();
-        window.press(OPEN_WALLET_COMMAND);
+        window.ask(|shell| {
+            let wallet = shell.host().open_wallet().unwrap().window();
+            shell.host().wallet_intent(wallet, UiIntent::Command(AGAIN_COMMAND));
+        });
+        assert!(!window.wallet_has(AGAIN), "it is on its way");
         until("the page is there", || !beats(&world).is_empty());
+
+        // Another page of it does not come: the one that is there stays, below what is said of it.
+        world.platform.state().wallet_page = LOST_PAGE.to_owned();
+        until("its window has the page", || window.wallet_has(WALLET_VIEW_KEY));
+        window.press(WebPage::Plans.command());
+        until("its window says that this page did not come", || window.wallet_has(AGAIN));
+        assert!(window.wallet_has(WALLET_VIEW_KEY));
+        let before = beats(&world).len();
+        until("the page before goes on", || beats(&world).len() > before + 2);
         std::process::exit(0);
     });
+}
+
+/// How large each window is that this program shows for the pages of the website, with its title bar. The
+/// system counts them on a locked screen as well.
+fn wallet_windows() -> Vec<(u32, u32)> {
+    const SIZES: &str = "ObjC.import('CoreGraphics'); function run([pid]) {
+        const all = ObjC.deepUnwrap(ObjC.castRefToObject($.CGWindowListCopyWindowInfo(0, 0)));
+        const shown = all.filter(w => w.kCGWindowOwnerPID == pid && w.kCGWindowIsOnscreen && w.kCGWindowAlpha == 1);
+        return JSON.stringify(shown.map(w => [w.kCGWindowBounds.Width, w.kCGWindowBounds.Height]));
+    }";
+    let pid = std::process::id().to_string();
+    let listed = Command::new("/usr/bin/osascript").args(["-l", "JavaScript", "-e", SIZES, &pid]).output().unwrap();
+    let sizes: Vec<(u32, u32)> = serde_json::from_slice(&listed.stdout).unwrap();
+    sizes.into_iter().filter(|(width, _)| *width == WALLET_SIZE.0 as u32).collect()
 }
 
 /// The user clears all data with the wallet open, first while the system cannot remove what it keeps of it.
@@ -235,7 +261,7 @@ fn clears_the_data(home: &Path) {
     let Started { world, app, window, partitions, .. } = Started::now();
     let library = home.join("Library");
     run_while(app, move || {
-        window.press(OPEN_WALLET_COMMAND);
+        window.press(WebPage::TopUp.command());
         until("the page was loaded", || !beats(&world).is_empty());
         until("and keeps something on the disk", || files_with(&library, KEPT) > 0);
         let stores = web_view_stores(&partitions).unwrap();
@@ -320,6 +346,15 @@ impl Window {
 
     fn page_has(&self, key: &'static str) -> bool {
         self.ask(move |shell| shell.host().page(shell.window()).unwrap().find(key).is_some())
+    }
+
+    /// Whether the window of the wallet is open and shows `key`.
+    fn wallet_has(&self, key: &'static str) -> bool {
+        self.ask(move |shell| {
+            let wallet = shell.host().open_wallet().map(|wallet| wallet.window());
+            let page = wallet.and_then(|wallet| shell.host().wallet_page(wallet));
+            page.is_some_and(|page| page.find(key).is_some())
+        })
     }
 }
 
@@ -519,41 +554,47 @@ fn the_wallet(
     let last = || beats(world).pop().unwrap_or_default();
     let status = || world.platform.count("GET /v1/cloud/account-status");
     let read_before = status();
-    window.press(OPEN_WALLET_COMMAND);
-    let mut seen = shows("the page is as large as its place", || last().size.1 == 480 && last().size.0 != 800);
-    if seen {
-        assert!((600..984).contains(&last().size.0), "it is as wide as the page of the window: {:?}", last());
-    }
+    window.press(WebPage::TopUp.command());
+    let place = (WALLET_SIZE.0 as u32, WALLET_SIZE.1 as u32);
+    let mut seen = shows("the page has its whole window", || last().size == place);
     until("the balance is read again after a page of the wallet", || status() > read_before);
     until("another website opens in the browser", || {
         world.browser.opened().last().is_some_and(|url| url == "https://elsewhere.example.com/pay")
     });
+    // As large as that of the released client: its page begins below the title bar.
+    until("it has a window of its own", || wallet_windows() == [(440, 760)]);
 
     is_closed_to_commands(world, home, ownership);
 
     let before = last().drawn;
     seen = seen && shows("it is drawn", || last().visible && last().drawn > before + 5);
-    if seen {
-        window.go(Surface::Conversation);
-        seen = shows("another page of the window hides it", || !last().visible);
-        window.go(Surface::Account);
-        seen = seen && shows("and it is there again as it was", || last().visible);
-        assert_eq!(world.platform.count("GET /wallet"), 1, "without being loaded again");
-    }
+    window.go(Surface::Conversation);
+    let before = beats(world).len();
+    until("what the other windows show is nothing to it", || beats(world).len() > before + 2);
+    window.go(Surface::Account);
+    assert_eq!(world.platform.count("GET /wallet"), 1, "it was not loaded again");
+    window.press(WebPage::Plans.command());
+    until("the next page comes in the same window", || world.platform.count("GET /wallet") == 2);
+    assert_eq!(wallet_windows().len(), 1);
 
-    assert!(window.page_has("account/wallet-address"));
     let read_before = status();
-    window.press(CLOSE_WALLET_COMMAND);
-    assert!(!window.page_has("account/wallet-address"));
+    let close = |shell: &mut WindowShell| {
+        let wallet = shell.host().open_wallet().unwrap().window();
+        shell.host().close_wallet_window(wallet);
+    };
+    window.ask(close);
     until("the balance is read again after the wallet", || status() > read_before);
+    until("its window is gone", || wallet_windows().is_empty());
     is_silent(world);
 
-    window.press(OPEN_WALLET_COMMAND);
-    until("it opens again", || world.platform.count("GET /wallet") == 2);
+    window.press(WebPage::TopUp.command());
+    until("it opens again", || world.platform.count("GET /wallet") == 3 && wallet_windows().len() == 1);
+    // The window that asked for it closes. It goes on without.
     window.ask(|shell| shell.host().close_window(shell.window()));
-    is_silent(world);
+    let before = beats(world).len();
+    until("the page goes on", || beats(world).len() > before + 2);
 
-    // Signed out, from whichever window, nothing of the account is left on the disk.
+    // Signed out, from whichever window, it is gone, and nothing of the account is left on the disk.
     assert_eq!((storages(home).len(), std::fs::read_dir(partitions).unwrap().count()), (1, 1));
     window
         .ask(move |shell| {
@@ -563,5 +604,7 @@ fn the_wallet(
         .unwrap();
     until("its partition is gone", || std::fs::read_dir(partitions).unwrap().count() == 0);
     assert_eq!(storages(home), Vec::<PathBuf>::new());
+    until("its window is gone with it", || wallet_windows().is_empty());
+    is_silent(world);
     seen
 }

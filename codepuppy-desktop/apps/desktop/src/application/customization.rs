@@ -22,11 +22,12 @@ use feature_customization::{
 
 use super::extensions_host::{
     AskedSkill, AwaitedInstall, ConnectorRuntime, ConnectorTurn, CustomizationServices, ExtensionsLook, InstallEnd,
-    InstallStep, PackageFetch, ShownFile, Verdict,
+    InstallStep, PackageFetch, PackageView, ShownFile, Verdict,
 };
 use super::local_import::read_import;
 use super::receipts::nothing;
 use super::*;
+use crate::bindings::sidebar::PackageList;
 use crate::windows::PageTextField;
 
 /// The extensions ledger and where it opens from; page presses change it on the background lane.
@@ -36,6 +37,8 @@ pub(super) struct ExtensionsScope {
     view: ExtensionsView,
     /// Which look at the host that is.
     seen: u64,
+    /// The ledger was opened: what is not in the view is not installed.
+    is_read: bool,
     /// Opens the ledger of a staged start, for the host or for an engine that asks first.
     restore: Arc<ExtensionsRestore>,
     /// Opens the ledger again after a data clear.
@@ -148,12 +151,24 @@ impl ExtensionsRestore {
         if !std::mem::replace(&mut *due, false) {
             return;
         }
-        let ledger = self.source.open();
-        let mut opened = ExtensionsHost::open(ledger, self.snapshot.clone(), self.generation, self.clock.as_ref());
-        let mut held = host.lock().unwrap_or_else(PoisonError::into_inner);
-        opened.take_over(&mut held);
-        *held = opened;
+        put_ledger(host, self.source.open(), self.snapshot.clone(), self.generation, self.clock.as_ref());
     }
+}
+
+/// Opens an extensions host over `ledger` in the place of `host`, whose ledger closes with it, and looks at
+/// what it holds. What is connected to it stays.
+fn put_ledger(
+    host: &Mutex<ExtensionsHost>,
+    ledger: crate::composition::PackagesLedger,
+    snapshot: ExtensionRuntimeSnapshotStore,
+    generation: EngineGeneration,
+    clock: &dyn ClockPort,
+) -> ExtensionsLook {
+    let mut opened = ExtensionsHost::open(ledger, snapshot, generation, clock);
+    let mut held = host.lock().unwrap_or_else(PoisonError::into_inner);
+    opened.take_over(&mut held);
+    *held = opened;
+    held.look()
 }
 
 /// How far one step of a press got it.
@@ -201,6 +216,7 @@ impl ExtensionsScope {
         Self {
             view: host.view(),
             seen: 0,
+            is_read: !is_staged,
             host: Arc::new(Mutex::new(host)),
             restore: Arc::new(restore),
             source,
@@ -244,6 +260,15 @@ impl ExtensionsScope {
     fn look_again(&mut self) {
         let look = self.lock().look();
         self.show(look);
+    }
+
+    /// The installed packages for a sidebar.
+    pub(super) fn listed(&self) -> PackageList<'_> {
+        match &self.view {
+            _ if !self.is_read => PackageList::Loading,
+            view if view.is_unreadable => PackageList::Failed,
+            view => PackageList::Known(&view.packages),
+        }
     }
 
     /// Shows what a look at the host found, unless a later one is shown already.
@@ -460,17 +485,22 @@ impl HostCore {
             restore.run(&host);
             let look = host.lock().unwrap_or_else(PoisonError::into_inner).look();
             let settle: Settle<ExtensionsScope> = Box::new(move |own, _, _| {
+                own.is_read = true;
                 own.show(look);
                 None
             });
             settle
         });
-        self.queue(open.if_lost(|_, _, effects| effects.look_again(ExtensionsEffect::LookAgain)))
+        self.queue(open.if_lost(|own, _, effects| {
+            own.is_read = true;
+            effects.look_again(ExtensionsEffect::LookAgain);
+        }))
     }
 
     /// [`Self::open_stored_extensions`] on this thread. Off the frame only.
     pub(super) fn open_extensions_here(&mut self) {
         self.extensions.restore.run(&self.extensions.host);
+        self.extensions.is_read = true;
         self.read_extensions_here();
     }
 
@@ -510,20 +540,49 @@ impl HostCore {
         }
     }
 
+    /// Shows the installed package `item` in `window`, on the page that is open if it lists it, or else on the
+    /// one that lists them all.
+    pub(super) fn open_package(&mut self, window: WindowId, item: ItemRef) {
+        let is_it = |row: &&PackageView| row.package.key.id == item.id && row.package.key.scope == item.scope;
+        let package = self.extensions.view.packages.iter().find(is_it).map(|row| &row.package);
+        let shown = self.windows.get(&window).map(|state| state.parts.extensions().channel());
+        let lists_it = package.zip(shown).is_some_and(|(package, shown)| customization_binding::lists(shown, package));
+        self.show_package(window, (!lists_it).then_some(CustomizationChannel::Packages), Some(item));
+        self.windows.redraw(window);
+    }
+
     /// Opens the extensions host over `ledger` in place of the one held (whose ledger closes with
     /// it) and shows what it holds. The worker is idle whenever this runs: a data clear finished
     /// every queued job first.
     pub(super) fn reopen_extensions(&mut self, ledger: crate::composition::PackagesLedger) {
         let generation = self.server.generation();
         let snapshot = self.extensions.runtime_snapshot.clone();
-        let mut host = ExtensionsHost::open(ledger, snapshot, generation, self.kernel.clock.as_ref());
-        let look = {
-            let mut held = self.extensions_host();
-            host.take_over(&mut held);
-            *held = host;
-            held.look()
-        };
+        let look = put_ledger(&self.extensions.host, ledger, snapshot, generation, self.kernel.clock.as_ref());
         self.extensions.show(look);
+    }
+
+    /// Opens the ledger once more that could not be read, behind every change that is queued.
+    pub(super) fn retry_extensions(&mut self) -> Result<(), HostError> {
+        let scope = &self.extensions;
+        let (host, source) = (Arc::clone(&scope.host), scope.source.clone());
+        let (snapshot, clock) = (scope.runtime_snapshot.clone(), Arc::clone(&scope.clock));
+        let generation = self.server.generation();
+        let open = Job::on(LaneName::Host, move || {
+            let look = put_ledger(&host, source.open(), snapshot, generation, clock.as_ref());
+            let settle: Settle<ExtensionsScope> = Box::new(move |own, _, _| {
+                own.is_read = true;
+                own.show(look);
+                None
+            });
+            settle
+        });
+        self.queue(open.if_lost(|own, _, effects| {
+            own.is_read = true;
+            effects.look_again(ExtensionsEffect::LookAgain);
+        }))?;
+        self.own::<ExtensionsScope>().is_read = false;
+        self.kernel.redraw();
+        Ok(())
     }
 
     fn reclaim_idle_connectors(&mut self) -> bool {

@@ -20,6 +20,8 @@ mod candidate;
 mod entrypoints;
 #[path = "../support/wave1.rs"]
 mod fixtures;
+#[path = "../support/home.rs"]
+mod home;
 #[path = "../support/packages.rs"]
 mod packages;
 #[path = "../support/production.rs"]
@@ -234,7 +236,7 @@ fn scene(name: &str, starts: &[fn(Run, &Shared)]) {
     let mut processes = vec![std::process::id()];
     for phase in 1..=starts.len() {
         let mut program = Command::new(std::env::current_exe().unwrap());
-        program
+        home::live_in(&mut program, &shared.folder.join("home"))
             .args([name, "--exact", "--nocapture", "--test-threads=1"])
             .env(PHASE, phase.to_string())
             .env(SHARED, serde_json::to_string(&shared).unwrap())

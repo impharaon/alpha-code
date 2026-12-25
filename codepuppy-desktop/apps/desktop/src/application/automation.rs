@@ -15,13 +15,14 @@ use codepuppy_cloud::JobStatus;
 use codepuppy_contracts::entities::{AutomationId, CloudJobId, EnginePurpose};
 use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason};
 use codepuppy_session::timeline::PartPayload;
-use feature_automation::TaskField;
+use feature_automation::{SideView, TaskField, TaskFilter};
 
 use self::automation_host::{NEW_SCHEDULES, NewAutomation, ScheduleNeed, TaskDraft};
 use self::cloud::CloudDesk;
 use self::sidecar_answers::linked;
 use super::use_cases::HostEffect;
 use super::*;
+use crate::bindings::automation::Wall;
 use crate::composition::engine::{EngineAnswer, EngineDemand, EngineHold, EnginePoll, StartingEngine};
 
 /// Characters of its instructions a new automation is named after.
@@ -171,11 +172,16 @@ pub(crate) struct AutomationWindow {
     selected: Option<AutomationId>,
     /// The instructions the window typed for an automation it has not made.
     instructions: String,
+    /// Which of them the sidebar lists.
+    filter: TaskFilter,
 }
 
 impl WindowPart for AutomationWindow {
     fn take_back(&mut self, left: Self, _: bool) {
         self.selected = self.selected.take().or(left.selected);
+        if self.filter == TaskFilter::default() {
+            self.filter = left.filter;
+        }
         put_back(&mut self.instructions, left.instructions);
     }
 }
@@ -739,6 +745,22 @@ impl HostCore {
         )
     }
 
+    /// The automations as the sidebar of `state` lists them.
+    pub(super) fn automation_side(&self, state: &WindowState) -> SideView {
+        let part = state.parts.automation();
+        let wall = Wall { now: self.kernel.clock.now_utc(), offset_minutes: self.shell.offset_minutes() };
+        let (filter, selected) = (part.filter, part.selected());
+        automation_binding::side(&self.automation.view, filter, selected, wall, state.summary.locale)
+    }
+
+    /// `window` lists these automations from now on.
+    pub(super) fn filter_automations(&mut self, window: WindowId, filter: TaskFilter) {
+        if let Some(part) = self.own::<AutomationScope>().window(window) {
+            part.filter = filter;
+        }
+        self.windows.redraw(window);
+    }
+
     fn window_of(&self, state: &WindowState) -> Option<WindowId> {
         let is_shown = |window: &WindowId| self.windows.get(window).is_some_and(|held| std::ptr::eq(held, state));
         self.windows.ids().into_iter().find(is_shown)
@@ -756,6 +778,11 @@ impl HostCore {
 }
 
 impl DesktopHost {
+    /// How many automations failed when they last ran, for the narrow bar.
+    pub(crate) fn failed_automations(&self) -> usize {
+        automation_binding::failed(&self.core.borrow().automation.view)
+    }
+
     /// A press on the automations page.
     pub fn automation_intent(&self, window: WindowId, intent: UiIntent) -> Result<(), HostError> {
         let action = {

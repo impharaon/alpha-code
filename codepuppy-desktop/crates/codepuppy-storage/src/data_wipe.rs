@@ -48,6 +48,11 @@ impl DataRootWiper {
         &self.root
     }
 
+    /// How many bytes [`Self::wipe`] would remove now. A link counts for nothing, like what cannot be read.
+    pub fn bytes(&self) -> u64 {
+        bytes_in(&self.root)
+    }
+
     /// Removes every entry directly inside the root (directories with all they hold, files and
     /// links as themselves). Returns how many entries went. A missing root is already clear.
     pub fn wipe(&self, authorization: &WipeAuthorization) -> Result<usize, DataWipeError> {
@@ -87,6 +92,17 @@ impl DataRootWiper {
     }
 }
 
+fn bytes_in(folder: &Path) -> u64 {
+    let entries = fs::read_dir(folder).into_iter().flatten().flatten();
+    entries
+        .map(|entry| match entry.file_type() {
+            Ok(kind) if kind.is_dir() => bytes_in(&entry.path()),
+            Ok(kind) if kind.is_file() => entry.metadata().map_or(0, |file| file.len()),
+            _ => 0,
+        })
+        .sum()
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -117,9 +133,10 @@ mod tests {
         fs::write(root.0.join("state/memory/user-private.md"), b"- [x] one").unwrap();
         fs::write(root.0.join("settings.json"), b"{}").unwrap();
         let wiper = DataRootWiper::new(&layout, hardening);
+        assert_eq!(wiper.bytes(), 11);
         assert_eq!(wiper.wipe(&authorize(ClearLevel::Credentials)), Err(DataWipeError::NotAuthorized));
         assert!(root.0.join("settings.json").exists(), "a credentials clear does not reach the data root");
-        assert_eq!(wiper.wipe(&authorize(ClearLevel::Data)), Ok(2));
+        assert_eq!((wiper.wipe(&authorize(ClearLevel::Data)), wiper.bytes()), (Ok(2), 0));
         assert!(root.0.is_dir(), "the root itself stays");
         assert_eq!(fs::read_dir(&root.0).unwrap().count(), 0);
         assert_eq!(fs::read(neighbour.join("keep.txt")).unwrap(), b"keep");

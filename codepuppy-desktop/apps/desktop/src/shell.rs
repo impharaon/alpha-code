@@ -19,10 +19,10 @@ use codepuppy_contracts::entities::{AccountEpoch, SurfaceMode, WindowId};
 use codepuppy_contracts::system::SystemFailure;
 use codepuppy_platform::{HostTarget, host_target};
 use codepuppy_session::DraftKey;
-use codepuppy_ui::frame::{DIALOG_KEY, TITLE_BAR_HEIGHT, TRAFFIC_LIGHTS};
+use codepuppy_ui::frame::{TITLE_BAR_HEIGHT, TRAFFIC_LIGHTS};
 use codepuppy_ui::host::{
-    App, AppHandle, AppSpec, ClipboardContent, CloseResponse, Cx, El, Env, FileDialogOptions, Ime, Key, KeyEvent,
-    KeyPlatform, MenuItem, Mods, Runtime, Titlebar, Tx, WindowSpec, col, open_window,
+    AboutPanel, App, AppHandle, AppSpec, ClipboardContent, CloseResponse, Cx, El, Env, FileDialogOptions, Ime, Key,
+    KeyEvent, KeyPlatform, MenuItem, Mods, Runtime, Titlebar, Tx, WindowSpec, col, open_window,
 };
 use codepuppy_ui::system::{FailureKind, choose_files, choose_place, copy_png, open_page};
 use codepuppy_ui::{
@@ -39,23 +39,33 @@ use crate::bootstrap::LaterLaunch;
 use crate::navigation::Surface;
 use crate::windows::{PageTextField, WINDOW_SIZE};
 
+mod wallet;
+
+pub use self::wallet::{WALLET_SIZE, WalletShell};
+
 /// What only the window itself can have the system do. The application leaves it for its next poll.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SystemAsk {
     /// This text goes to the clipboard. Of what was said in a chat the window says what became of it.
     Copy { text: String, is_chat: bool },
+    /// The version of this build goes to the clipboard; the menu of the account says so.
+    CopyVersion(String),
     /// The browser opens this address.
     OpenLink(String),
     /// What is keyed so gets the keyboard, as soon as it is shown.
     Focus(&'static str),
     /// What is keyed so is scrolled into view.
     Reveal(String),
+    /// The window goes full screen, or comes back.
+    FullScreen,
     /// The picture goes on the clipboard, as the PNG it is.
     CopyPicture(Vec<u8>),
     /// The user chooses a folder, beginning in `start`.
     ChooseFolder { start: Option<PathBuf> },
     /// The user says where a copy of `file` goes, which is called `name` to begin with.
     SaveCopy { file: codepuppy_workspace::DraftKey, name: String },
+    /// The user says where a file called `name` goes, and it holds `text`.
+    SaveText { name: String, text: String },
 }
 
 /// How long quitting waits for the host's background work and the engines it started.
@@ -71,6 +81,9 @@ const HEADLESS_TITLE: &str = "Code Puppy (headless)";
 /// leaves that space behind, black and empty.
 const LEAVES_FULL_SCREEN_WITHIN: Duration = Duration::from_secs(1);
 
+/// The window of the website's pages that is on the screen.
+type ShownWallet = (WindowId, AppHandle<WalletShell>);
+
 /// The windows of a live application as the operating system has them, by the window of the host each
 /// one shows. All of them share it. A headless window has none and reaches no operating system.
 #[derive(Clone)]
@@ -79,13 +92,17 @@ struct Screen {
     windows: Arc<Mutex<BTreeMap<WindowId, AppHandle<WindowShell>>>>,
     /// Closed windows that still leave full screen, and when each is hidden.
     leaving: Arc<Mutex<BTreeMap<WindowId, Instant>>>,
+    /// The window of the website's pages about the account. It is beside the others: the last of them is
+    /// closed as if it were not there.
+    wallet: Arc<Mutex<Option<ShownWallet>>>,
     /// A window that quit has shut the host down.
     ended: Arc<AtomicBool>,
 }
 
 impl Screen {
     fn new(title: &'static str) -> Self {
-        Self { title, windows: Arc::default(), leaving: Arc::default(), ended: Arc::default() }
+        let (windows, leaving, wallet, ended) = Default::default();
+        Self { title, windows, leaving, wallet, ended }
     }
 
     fn windows(&self) -> MutexGuard<'_, BTreeMap<WindowId, AppHandle<WindowShell>>> {
@@ -95,6 +112,40 @@ impl Screen {
     /// Runs the poll of every window, a hidden one's too. Any thread may call it; it waits for none.
     fn wake(&self) {
         self.windows().values().for_each(AppHandle::wake);
+        if let Some((_, wallet)) = &*self.wallet() {
+            wallet.wake();
+        }
+    }
+
+    fn wallet(&self) -> MutexGuard<'_, Option<ShownWallet>> {
+        self.wallet.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Has the window of the website's pages on the screen for as long as `host` has it, and in front of the
+    /// others whenever somebody asked for a page.
+    fn follow_wallet(&self, host: &DesktopHost) {
+        let wanted = host.wallet_window();
+        let mut shown = self.wallet();
+        if let Some((_, gone)) = shown.take_if(|(window, _)| Some(*window) != wanted) {
+            gone.close();
+        }
+        let Some(window) = wanted else { return };
+        let comes_forward = host.take_wallet_forward(window);
+        match &*shown {
+            Some((_, wallet)) if comes_forward => wallet.open(),
+            Some((_, wallet)) if host.is_wallet_stale(window) => wallet.wake(),
+            Some(_) => {}
+            None => {
+                let app = WalletShell::new(host.clone(), window).on_screen(self.clone());
+                *shown = Some((window, app.handle()));
+                open_window(WindowSpec::from_app(format!("wallet-{}", window.get()), app));
+            }
+        }
+    }
+
+    /// The user closed the window of the website's pages, or it was closed here.
+    fn wallet_gone(&self, window: WindowId) {
+        self.wallet().take_if(|(shown, _)| *shown == window);
     }
 
     fn leaving(&self) -> MutexGuard<'_, BTreeMap<WindowId, Instant>> {
@@ -145,6 +196,13 @@ impl Screen {
     /// Whether another window than `window` is shown.
     fn shows_another(&self, window: WindowId) -> bool {
         self.windows().iter().any(|(other, handle)| *other != window && handle.is_visible())
+    }
+}
+
+/// The application quits. Every window of `screen` hears it; the `host` they share ends once.
+fn quits(host: &DesktopHost, screen: Option<&Screen>, finished: impl FnOnce() + 'static) {
+    if screen.is_none_or(|screen| !screen.ended.swap(true, Ordering::AcqRel)) {
+        host.end(QUIT_WITHIN, finished);
     }
 }
 
@@ -444,12 +502,10 @@ impl WindowShell {
         let (x, y) = TRAFFIC_LIGHTS;
         dress_app(spec.with_state(self))
             .titlebar(Titlebar::new(TITLE_BAR_HEIGHT).traffic_lights(x, y))
+            .on_key_capture(typed_key)
             .on_ime(window_ime)
             .on_quit_cleanup(QUIT_WITHIN + Duration::from_secs(2), |shell, finished, _| {
-                // Every window hears that the application quits; the host they share ends once.
-                if shell.screen.as_ref().is_none_or(|screen| !screen.ended.swap(true, Ordering::AcqRel)) {
-                    shell.host.end(QUIT_WITHIN, || finished.finish());
-                }
+                quits(&shell.host, shell.screen.as_ref(), || finished.finish());
             })
             .args(Vec::new())
     }
@@ -465,12 +521,13 @@ impl WindowShell {
     fn menu(&self) -> Vec<MenuItem<WindowShell>> {
         let locale = self.host.window(self.window).map(|summary| summary.locale).unwrap_or_default();
         let registry = CommandRegistry::from_overrides(&self.menu_keybinds);
-        DesktopMenu::items(&registry, KeyPlatform::current(), &I18nCatalog::new(locale), window_menu)
+        DesktopMenu::items(&registry, KeyPlatform::current(), &I18nCatalog::new(locale), window_menu, window_about)
     }
 
     /// The buttons of the narrow bar while the window shows `surface`.
     fn modes<'a>(&self, surface: Surface, catalog: &'a I18nCatalog) -> Vec<ModeButton<'a>> {
         let registry = CommandRegistry::from_overrides(&self.host.keybinds());
+        let failed = self.host.failed_automations();
         let button =
             |(mode, page, command, icon, label): (SurfaceMode, Surface, Command, IconName, Message)| ModeButton {
                 key: page.tab_key(),
@@ -478,7 +535,8 @@ impl WindowShell {
                 label: catalog.text(label),
                 shortcut: Some(registry.shortcut_label(command, KeyPlatform::current()))
                     .filter(|keys| !keys.is_empty()),
-                count: 0,
+                attention: (mode == SurfaceMode::Automations && failed > 0)
+                    .then(|| (failed, catalog.filled(Message::ShellAutomationsFailed, &failed.to_string()))),
                 is_selected: surface.mode() == mode,
                 is_last: mode == SurfaceMode::Settings,
             };
@@ -502,6 +560,7 @@ impl WindowShell {
     /// Puts every window the host opened since on the screen.
     fn show_new_windows(&self) {
         let Some(screen) = &self.screen else { return };
+        screen.follow_wallet(&self.host);
         for shell in self.host.open_windows() {
             let window = shell.window;
             if !screen.windows().contains_key(&window) {
@@ -574,6 +633,21 @@ fn window_menu(shell: &mut WindowShell, command: Command, _tx: &mut Tx) {
     shell.take_menu(command);
 }
 
+/// What this application is, in the panel of the operating system.
+fn about_panel() -> AboutPanel {
+    AboutPanel::new()
+        .name("Code Puppy")
+        .version(env!("CARGO_PKG_VERSION"))
+        .build("")
+        .copyright("© 2025 opencode (MIT). Code Puppy fork build.")
+        .credits("Built on OpenCode (MIT) — https://github.com/anomalyco/opencode")
+}
+
+fn window_about(_: &mut WindowShell, _: &mut Tx) {
+    // Only a platform that has no such panel, and there is no such entry, refuses.
+    about_panel().show().ok();
+}
+
 /// The Dock icon was clicked, or the application opened again. Rune brings the window forward itself; one
 /// that is on its way out stays.
 fn window_reopen(shell: &mut WindowShell, _shows_a_window: bool, _tx: &mut Tx) -> bool {
@@ -639,6 +713,7 @@ const MODES: [(SurfaceMode, Surface, Command, IconName, Message); 4] = [
 /// The view function every window runs: the frame the application projected, drawn with the
 /// window's own locale and theme.
 pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
+    cx.zoom(shell.host.zoom());
     shell.full_screen.set(cx.is_full_screen());
     shell.drawn.set(true);
     match shell.host.present(shell.window, cx.env(), cx.window_size().0) {
@@ -648,7 +723,7 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
             render_node(&closed, RenderContext { catalog: &catalog, theme: &theme }, ignore)
         }
         Frame::Open(open) => {
-            let OpenFrame { summary, theme, title, account, columns, places, account_epoch } = *open;
+            let OpenFrame { summary, theme, title, is_whole, columns, places, account_epoch } = *open;
             let theme = match shell.host.settings_snapshot().ui {
                 Some(ui) => theme.with_fonts(&ui.value.appearance),
                 None => theme,
@@ -669,13 +744,11 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
                     (place, render_node_in(node, context, parts, take))
                 })
                 .collect();
-            // The account page is drawn under its account epoch: a press on a frame of an earlier account
-            // never reaches the controls of the account that replaced it.
+            // What is about the account is drawn under its account epoch: a press on a frame of an earlier
+            // account never reaches the controls of the account that replaced it.
+            let of_account = |part: El| press_scope(format!("account-epoch-{}", account_epoch.get()), part);
             let page = drawn.remove(&Place::Page).unwrap_or_else(col);
-            let page = match surface {
-                Surface::Account => press_scope(format!("account-epoch-{}", account_epoch.get()), page),
-                _ => page,
-            };
+            let page = if surface == Surface::Account { of_account(page) } else { page };
             let rail_open = columns.shows(Column::Rail, in_chat);
             let toggle = RailToggle {
                 key: Surface::Workspace.tab_key(),
@@ -700,7 +773,7 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
             let frame = WindowFrame {
                 modes_label: catalog.text(Message::NavLabel),
                 modes: &shell.modes(surface, &catalog),
-                account: (&account.0, &account.1),
+                account: drawn.remove(&Place::Account).map(of_account),
                 controls_end: cx.chrome_insets().leading,
                 title: &title,
                 tools: drawn.remove(&Place::Tools),
@@ -710,6 +783,7 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
                     key: surface.tab_key(),
                     body: page,
                     is_subtle: surface.mode() == SurfaceMode::Settings,
+                    is_whole,
                 },
                 rail,
                 notice: drawn.remove(&Place::Notices).map(|body| NoticeSlot {
@@ -717,12 +791,17 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
                     close_label: catalog.text(Message::FrameNoticeClose),
                     focus_return: shell.writes_beside(Place::Notices, &places),
                 }),
-                dialog: drawn.remove(&Place::Dialog),
+                over: [Place::Dialog, Place::Palette, Place::Toasts]
+                    .iter()
+                    .filter_map(|place| drawn.remove(place))
+                    .collect(),
             };
             window_frame(frame, &theme, |shell: &mut WindowShell, intent| {
                 shell.host.frame_intent(shell.window, intent);
             })
-            .on_key(|shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx| shell.handle_key(event, tx))
+            // While an input method has something open, for whichever chat, Rune asks no window but only what has
+            // the focus: what is typed is heard here. A key that was left has changed nothing, and is left again.
+            .on_key_preview(typed_key)
             .on_paste_content(|shell: &mut WindowShell, content: &ClipboardContent, tx: &mut Tx| {
                 if shell.host.paste_files(shell.window, content, tx.focused(), &shell.dropped) {
                     return;
@@ -736,6 +815,11 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
             })
             .on_drop_files(|shell: &mut WindowShell, paths: &[PathBuf], _: &mut Tx| {
                 shell.host.drop_paths(shell.window, paths, &shell.dropped);
+            })
+            .on_window_focus(|shell: &mut WindowShell, is_focused, _: &mut Tx| {
+                if is_focused {
+                    shell.host.window_focused();
+                }
             })
             // Runs before what the press does: a press puts the caret back, whatever it is on.
             .on_any_press(|shell: &mut WindowShell, _, _, _| shell.editing.deselect())
@@ -785,13 +869,18 @@ impl WindowShell {
                     self.host.picture_not_copied(self.window, failure);
                 }
             }
+            SystemAsk::CopyVersion(text) => tx.copy_then(text, |shell: &mut Self, copied, _| {
+                shell.host.version_copied(shell.window, copied.is_ok());
+            }),
             SystemAsk::OpenLink(link) => {
                 open_page(tx, &link);
             }
             // A terminal says by its cursor that it has the keyboard.
             SystemAsk::Focus(key) => tx.focus_when_shown(key, key != feature_workspace::TERMINAL_SCREEN_KEY),
             SystemAsk::Reveal(key) => tx.scroll_into_view(key),
-            SystemAsk::ChooseFolder { .. } | SystemAsk::SaveCopy { .. } if self.has_dialog => {}
+            SystemAsk::FullScreen => tx.toggle_full_screen(),
+            SystemAsk::ChooseFolder { .. } | SystemAsk::SaveCopy { .. } | SystemAsk::SaveText { .. }
+                if self.has_dialog => {}
             SystemAsk::ChooseFolder { start } => {
                 let title = I18nCatalog::new(locale).text(Message::WorkspaceOpenProjectTitle).to_owned();
                 self.has_dialog = true;
@@ -807,6 +896,19 @@ impl WindowShell {
                 tx.save_file(options, move |shell: &mut Self, place, _| {
                     shell.has_dialog = false;
                     shell.host.copy_placed(shell.window, file, place.map_err(|error| error.kind()));
+                });
+            }
+            SystemAsk::SaveText { name, text } => {
+                self.has_dialog = true;
+                let options = FileDialogOptions { file_name: Some(name), ..FileDialogOptions::default() };
+                tx.save_file(options, move |shell: &mut Self, place, _| {
+                    shell.has_dialog = false;
+                    match place {
+                        Ok(Some(place)) => shell.host.save_text(shell.window, place, text),
+                        // Closed without a place.
+                        Ok(None) => {}
+                        Err(_) => shell.host.text_not_saved(shell.window),
+                    }
                 });
             }
         }
@@ -852,6 +954,14 @@ fn window_poll(shell: &mut WindowShell, _seconds: f64, tx: &mut Tx) -> bool {
     for launch in shell.host.later_launches() {
         shell.take_launch(launch);
     }
+    let focused = tx.focused().map(str::to_owned);
+    if shell.host.leave_composition(shell.window, focused.as_deref())
+        && let Some(at) = focused
+    {
+        // Rune has the system end a composition once the keyboard moves, and has no call for it alone. Asked for,
+        // the keyboard goes to the box of a text through what a screen reader finds there.
+        tx.focus(at, tx.focus_visible());
+    }
     shell.host.follow_terminal_focus(shell.window, tx.focused());
     shell.host.settle_composition(shell.window);
     shell.host.run_due_work();
@@ -872,6 +982,10 @@ fn window_poll(shell: &mut WindowShell, _seconds: f64, tx: &mut Tx) -> bool {
 /// Input method events for the text fields the window draws itself.
 fn window_ime(shell: &mut WindowShell, event: &Ime, tx: &mut Tx) -> bool {
     let focused = tx.focused();
+    if shell.host.composed_at(shell.window).is_some_and(|at| focused != Some(at)) {
+        // The system ended it as the keyboard went, which is what it says now.
+        shell.host.leave_composition(shell.window, focused);
+    }
     if shell.host.ime_in_terminal(shell.window, event, focused) {
         return true;
     }
@@ -879,6 +993,12 @@ fn window_ime(shell: &mut WindowShell, event: &Ime, tx: &mut Tx) -> bool {
     let taken = shell.host.handle_ime(shell.window, event, focused);
     shell.host.edit_done(shell.window, focused, EditOrigin::Typed, &mut shell.editing);
     taken
+}
+
+/// The text that has the focus hears a key before anything else, on the page and in a dialog over it: Rune
+/// makes a press of the space bar and Return on what has the focus.
+fn typed_key(shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx) -> bool {
+    shell.handle_key(event, tx)
 }
 
 /// What a key does that no focused control and no text took, or any key while nothing has the focus.
@@ -899,10 +1019,6 @@ fn window_key(shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx) -> bool {
             None if shell.host.close_notice(shell.window) => return true,
             None => {}
         }
-    }
-    // A dialog keeps its keys from the page behind it, where a text would have heard them.
-    if tx.focus_within(DIALOG_KEY) && shell.handle_key(event, tx) {
-        return true;
     }
     let taken = shell.host.run_key(shell.window, event);
     shell.host.edit_done(shell.window, tx.focused(), EditOrigin::Typed, &mut shell.editing);
@@ -989,6 +1105,17 @@ mod tests {
         assert_eq!(gone, [], "a window that was brought back stays");
         let hidden = (host_target() == HostTarget::MacOs).then(|| String::from("Hide"));
         assert_eq!(tick(&mut left_closed), hidden, "one nobody brought back is hidden");
+    }
+
+    /// The panel says which version this is and whose work it is built on, as the released one does.
+    #[test]
+    fn the_about_panel_names_the_version_and_the_engine() {
+        let shown = about_panel();
+        assert_eq!(shown.name.as_deref(), Some("Code Puppy"));
+        assert_eq!(shown.version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+        assert_eq!(shown.build.as_deref(), Some(""), "no second number beside it");
+        assert!(shown.copyright.unwrap().contains("opencode (MIT)"));
+        assert!(shown.credits.unwrap().contains("https://github.com/anomalyco/opencode"));
     }
 
     /// What waits for the first frame holds nobody up: it runs after that, once and on a thread of its own.

@@ -23,6 +23,8 @@ pub trait PageEvents: Send + Sync {
     /// The document of the preview `handle` could not be laid out, and nothing of it is shown. May come
     /// from any thread.
     fn not_laid_out(&self, _handle: WebSurfaceHandle) {}
+    /// The page the wallet `handle` shows is called `title` now.
+    fn titled(&self, _handle: WebSurfaceHandle, _title: &str) {}
     /// The wallet `handle` was to go to `url`, another website's page: that one is for the user's browser.
     fn leaves(&self, _handle: WebSurfaceHandle, _url: &str) {}
     /// The MCP App of `handle` sent `message`, as JSON.

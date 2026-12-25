@@ -533,7 +533,7 @@ mod tests {
             host.core.borrow_mut().submit(Job::on(lane, work).asked_in(window)).unwrap();
             assert_eq!((host.pending_background_jobs(), notes.take()), (1, Vec::new()), "{lane:?}");
 
-            host.flush_background();
+            host.core.borrow_mut().finish_all();
             assert_eq!((host.pending_background_jobs(), notes.take()), (0, vec![String::from("found")]), "{lane:?}");
             assert_eq!((host.job_error(window), host.job_error(other)), (Some(REFUSED), None), "{lane:?}");
         }

@@ -747,3 +747,21 @@ fn a_connector_is_found_in_the_folder_that_has_it_and_signed_in_to_there() {
     assert_eq!(engine.sign_in_state(&sign_in), Ok(SignInState::Complete));
     engine.cancel_sign_in(&sign_in).unwrap();
 }
+
+#[test]
+fn files_are_searched_by_name_in_the_folder_of_the_window() {
+    let server = LoopbackServer::start(|request| {
+        let (path, query) = request.target.split_once('?').unwrap_or((&request.target, ""));
+        assert_eq!(path, "/api/fs/find");
+        for asked in ["query=week%20plan", "type=file", "limit=20", "location%5Bdirectory%5D=%2Fwork%2Fa"] {
+            assert!(query.split('&').any(|part| part == asked), "{asked} in {query}");
+        }
+        let found =
+            [json!({ "path": "docs/week plan.md", "type": "file" }), json!({ "path": "plan.txt", "type": "file" })];
+        Reply::Json(200, json!({ "location": { "directory": "/work/a" }, "data": found }))
+    });
+    let connections = EngineConnections::new();
+    let handle = connections.open(external(&server, 1)).unwrap();
+    let folder = CanonicalDirectory::new("/work/a").unwrap();
+    assert_eq!(handle.files_named(&folder, "week plan").unwrap(), ["docs/week plan.md", "plan.txt"]);
+}

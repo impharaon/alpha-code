@@ -78,7 +78,7 @@ export const SURFACES: Record<string, Binding> = {
         'let session = desk.host.chat(one).unwrap().session.expect("the chat has its session");',
       ],
     },
-    seen: ["NEW_CHAT"],
+    seen: ["NEW_CHAT", "NEW_CHAT_KEY"],
     says: { gap: "新建对话" },
   },
   "route.session": {
@@ -103,7 +103,7 @@ export const SURFACES: Record<string, Binding> = {
         'assert!(element(&rt, &chat("ses_shop0")).is_none(), "it is still folded");',
       ],
     },
-    seen: ["tab_key", "Surface::ALL", "SidebarTarget", "chat_key"],
+    seen: ["tab_key", "Surface::ALL", "SidebarTarget", "chat_key", "package_key", "REREAD_KEY"],
     says: { gap: "每个项目的对话" },
   },
   "overlay.onboarding": {
@@ -191,16 +191,16 @@ export const SURFACES: Record<string, Binding> = {
     says: { gap: "九个分区" },
   },
   "overlay.session-search": {
-    action: "chats_in",
+    action: "open_found",
     proof: {
-      in: "the_next_start",
       says: [
-        'fill(&mut run.rt, CHAT_SEARCH, "journey");',
-        'run.wait("the search", |rt| entries(rt, CHATS) == [TITLE]);',
+        'search(&mut rt, "minutes");',
+        'until(&mut rt, "the chat", |rt| shows(rt, "About Minutes of Monday"));',
+        "assert_eq!(host.chat(id_of(&rt)).unwrap().directory, notes);",
       ],
     },
-    seen: ["CHAT_SEARCH"],
-    says: { gap: "跨项目搜索" },
+    seen: ["search(", "ranked", "files_named"],
+    says: { gap: "未恢复的问题" },
   },
   "inline.permission": {
     action: "InlineApprovalView",
@@ -217,7 +217,7 @@ export const SURFACES: Record<string, Binding> = {
     action: "ChatDialog",
     proof: {
       says: [
-        'press(&mut rt, &part("ses_shop0", "rename"));',
+        'choose(&mut rt, &actions("ses_shop0"), "Rename");',
         'assert!(shows_words(&rt, "The chat was not renamed. Try again."));',
         'assert_eq!(world.engine.state().chats["ses_shop0"].title.as_deref(), Some("Spring sale"));',
       ],
@@ -264,7 +264,7 @@ export const IPC: Record<string, Binding> = {
       in: "an_account_and_models",
       says: ['sign_in(&run.machine.world, &mut run.rt, "account/sign-in", SUBJECT);', "assert!(epoch(run) > before);"],
     },
-    seen: ["account/", "sign_in"],
+    seen: ["account/", "sign_in", "ACCOUNT_KEY"],
     says: { gap: "余额", justification: "auth-set-mode" },
     published: /^(codepuppy-endpoints|auth-.+|account-(refresh|summary)|cloud-account-status)$/,
   },
@@ -285,15 +285,15 @@ export const IPC: Record<string, Binding> = {
   },
   "ipc.wallet": {
     action: "PlatformWebSurfaceBackend",
-    unserved: 2,
     proof: {
       says: [
-        'press(&mut rt, "account/wallet");',
-        'assert_eq!(text_of(&rt, "account/wallet-address"), Some(format!("{}/wallet", world.platform.url)));',
+        'press(&mut rt, "account/top-up");',
+        'assert_eq!(wallet(), Some(format!("{}/wallet?tab=recharge", world.platform.url)));',
+        'assert!(host.open_wallet().is_some(), "it has a window of its own");',
         "assert_eq!(change.wiped.closed.len(), 1,",
       ],
     },
-    seen: ["open_wallet", "account/wallet"],
+    seen: ["open_wallet", "account/top-up", "account/bills-export"],
     absent: ["WebView2"],
     says: { gap: "WalletSession" },
     published: /^(cloud-open-billing-page|account-(transactions|daily-usage))$/,
@@ -393,7 +393,7 @@ export const IPC: Record<string, Binding> = {
         'assert_eq!(kept["messages"][1]["text"], json!("周五交付，已记下"));',
       ],
     },
-    seen: ["ArchiveTurn", "archive_turn", "not-archived"],
+    seen: ["ArchiveTurn", "archive_turn", "not-archived", "platform.state().archived"],
     says: { gap: "归档" },
     published: /\/chat-archive-/,
   },
@@ -715,10 +715,10 @@ export const IPC: Record<string, Binding> = {
   },
   "ipc.settings": {
     action: "SettingsService",
-    unserved: 18,
+    unserved: 15,
     proof: { in: "a_larger_font", says: ["type_font_size(&mut run.rt, FONT_SIZE);", ".font_size == FONT_SIZE);"] },
     seen: ["settings/tab-", "patch_updater", "codepuppy://settings"],
-    absent: ["check_for_updates", "zoom_factor"],
+    absent: ["check_for_updates", "pinch_zoom"],
     says: { gap: "设置读写", justification: "键值桥" },
     published:
       /^(settings-.+|consume-initial-deep-links|deep-link|acknowledge-deep-links|menu-command|popup-app-menu|run-desktop-menu-action|recovery-.+|STARTUP_TIMELINE_CHANNEL|kill-sidecar|sidecar-generation.*|await-initialization|[gs]et-(default-server-url|display-backend|zoom-factor|pinch-zoom-enabled)|store-.+|get-window-.+|set-window-focus|show-window|set-(titlebar|background-color)|relaunch|codepuppy-(environment|surface-failure|recovery-incident|contract-.+)|record-fatal-renderer-error|updater-.+|app-version|build-identity|(pinch-)?zoom-.+-changed|zoom-factor-changed)$/,
@@ -742,7 +742,7 @@ export const IPC: Record<string, Binding> = {
     action: "submit_feedback",
     unserved: 2,
     seen: ["RuntimeInvariantReport"],
-    absent: ["feedback", "submit_feedback", "export_debug_logs"],
+    absent: ["submit_feedback", "export_debug_logs"],
     says: { gap: "反馈入口" },
     published: /^(feedback-submit|export-debug-logs)$|\/feedback-ipc\.ts$/,
   },
@@ -812,23 +812,37 @@ export const COMMANDS: Record<string, Binding> = {
     published: /^edit\./,
   },
   "view.zoom": {
-    action: "font_size_control",
+    action: "ZoomStep",
     proof: {
-      says: ["type_font_size(&mut other, 17);", "assert_eq!(host.presented(id_of(rt)).unwrap().font_size, 17);"],
+      says: [
+        "key(&mut windows[0], Key::Command(pressed), mods);",
+        "assert!(drawn.iter().all(|drawn| (drawn - width).abs() < 0.6)",
+        'until(&mut windows[1], "the size it had"',
+      ],
     },
-    seen: ["font_size"],
-    absent: ["zoom_in", "view.zoomIn"],
-    says: { gap: "缩小" },
+    seen: ["layout.zoomed("],
+    native: /^view\.(resetZoom|zoomIn|zoomOut)$/,
     published: /^view\.(resetZoom|zoomIn|zoomOut)$/,
   },
   "view.toggleFullscreen": {
-    action: "hide_when_due",
-    proof: { says: ["left_closed.close_in_full_screen();", '"one nobody brought back is hidden"'] },
+    action: "SystemAsk",
+    proof: {
+      says: [
+        "key(&mut windows[0], Key::Command('f'), Mods::CMD.union(Mods::CTRL));",
+        'assert_eq!(windows.each_mut().map(asked), [Some(String::from("Toggle")), None]);',
+      ],
+    },
+    seen: ["close_in_full_screen();"],
     says: { gap: "全屏" },
   },
   "window.standard": {
     action: "menu_label",
-    proof: { says: ['[Label::Minimize, Label::Close].map(named), [Some("最小化"), Some("关闭窗口")]'] },
+    proof: {
+      says: [
+        "[Label::Minimize, Label::Zoom, Label::BringAllToFront, Label::Close].map(named);",
+        'assert_eq!(window, [Some("最小化"), Some("最大化"), Some("前置全部窗口"), Some("关闭窗口")]);',
+      ],
+    },
     says: { gap: "最小化" },
     published: /^(window\.(minimize|toggleMaximize)|role:windowMenu)$/,
   },
@@ -841,7 +855,7 @@ export const COMMANDS: Record<string, Binding> = {
         "assert_eq!((report.unconfirmed_work, report.work_not_begun), (2, 1),",
       ],
     },
-    seen: [...MENUS],
+    seen: [...MENUS, "about_panel()"],
     says: { gap: "隐藏" },
     published: /^role:(about|hide|hideOthers|unhide|quit)$/,
   },
@@ -858,16 +872,16 @@ export const COMMANDS: Record<string, Binding> = {
     published: /^(sidebar|rail)\.toggle$/,
   },
   "command.palette": {
-    action: "CHAT_SEARCH",
+    action: "open_palette",
     proof: {
-      in: "go_back",
       says: [
-        "Some(feature_conversation::CHAT_SEARCH)",
-        "host.conversation_intent(window, intent).unwrap();",
-        '"it closes with the choice"',
+        'for (words, page) in [("font size", Surface::Settings), ("go to customize", Surface::Customization)] {',
+        "press(&mut rt, SEARCH_KEY);",
+        'assert!(host.shows(id_of(&rt), page), "{words}");',
       ],
     },
-    says: { gap: "命令面板" },
+    seen: ["search("],
+    native: /^(command\.palette|common\.go(Back|Forward))$/,
   },
   "session.stop": {
     action: "ConversationStop",
@@ -959,7 +973,7 @@ export const COMMANDS: Record<string, Binding> = {
       ],
     },
     seen: ["ClearData", "begin_clear", "settings/clear-data"],
-    says: { gap: "二次确认" },
+    says: { gap: "连接器的密钥和登录" },
     published: /^label:清除数据/,
   },
   "help.static": {
@@ -1013,7 +1027,7 @@ export const COMMANDS: Record<string, Binding> = {
     proof: {
       says: [
         'sign_in(&world, &mut rt, "account/sign-in", "acct_a");',
-        'assert_eq!(value(&rt, "account/balance"), yuan(100_000));',
+        'assert_eq!(balance(&rt), yuan(100_000));',
       ],
     },
     seen: ["CustomizationRefresh"],
@@ -1058,7 +1072,7 @@ export const CALLBACKS: Record<string, Binding> = {
   "feedback-report": {
     action: "submit_feedback",
     seen: ["RuntimeInvariantReport"],
-    absent: ["feedback", "submit_feedback"],
+    absent: ["submit_feedback"],
     says: { gap: "反馈报告" },
     published: /(?!)/,
   },

@@ -29,6 +29,8 @@ struct Held {
     unfolded: BTreeMap<String, bool>,
     /// The number a knob is dragged to while the page still has the old one.
     dragged: BTreeMap<String, i32>,
+    /// The bar of a chart the pointer is over.
+    pointed: BTreeMap<String, usize>,
     /// What is typed into a number and not yet given to the page.
     typed: BTreeMap<String, String>,
     /// How wide things were laid out: a control whose list is as wide as it is, the cells of a table.
@@ -190,6 +192,20 @@ impl Memory {
             Some(number) => held.dragged.insert(key.to_owned(), number),
             None => held.dragged.remove(key),
         };
+    }
+
+    pub fn pointed(&self, key: &str) -> Option<usize> {
+        self.0.borrow().pointed.get(key).copied()
+    }
+
+    /// The pointer comes over the bar at `index` of the chart `key`, or leaves it.
+    pub fn point_at(&self, key: &str, index: usize, is_over: bool) {
+        let mut held = self.0.borrow_mut();
+        if is_over {
+            held.pointed.insert(key.to_owned(), index);
+        } else if held.pointed.get(key) == Some(&index) {
+            held.pointed.remove(key);
+        }
     }
 
     pub fn typed(&self, key: &str) -> Option<String> {

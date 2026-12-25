@@ -8,6 +8,7 @@ use codepuppy_contracts::entities::{
     CanonicalDirectory, ContentDigest, EngineGeneration, HostCodeAttemptId, InstallScope, PackageId, ProjectId,
 };
 use codepuppy_contracts::primitives::{Redacted, Sha256Digest, UtcTimestamp};
+use codepuppy_extensions::definition::PackageTexts;
 
 /// Where a package row lives. A project row carries the project's key and its canonical folder.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -207,6 +208,8 @@ pub struct LedgerPackage {
     pub previous_digest: Option<Sha256Digest>,
     pub enabled: bool,
     pub preinstalled: bool,
+    /// What its definition calls it; `None` for a definition without a name.
+    pub texts: Option<PackageTexts>,
     pub components: Vec<LedgerComponent>,
 }
 

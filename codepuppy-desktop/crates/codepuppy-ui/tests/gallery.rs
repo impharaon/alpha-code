@@ -89,12 +89,22 @@ fn every_control_is_named_and_reached_by_its_key() {
         let roles = "button switch checkbox radio tab textbox slider combobox option menuitem";
         roles.split(' ').any(|control| control == role)
     };
+    // The entries of a list that a text field leads through: the keyboard stays in the field, which names the
+    // one that is chosen.
+    let led_from_a_field = |rt: &Runtime<Window>, key: &str| {
+        let nodes = rt.accessibility_tree().nodes;
+        let list = |key: &str| key.rsplit_once('#').map(|(list, _)| list.to_owned());
+        let chosen = nodes.iter().find_map(|(_, node)| node.active_descendant());
+        let chosen = nodes.iter().find(|(id, _)| Some(*id) == chosen).and_then(|(_, node)| node.author_id());
+        chosen.is_some_and(|chosen| list(chosen).is_some() && list(chosen) == list(key))
+    };
     for scene in SCENES {
         let rt = drawn(scene, Locale::ZhCn, 14);
         for info in rt.elements().into_iter().filter(|info| is_control(info.role)) {
             let name = info.label.clone().unwrap_or_default();
             assert!(info.key.is_some() && !name.is_empty(), "{scene}: {info:?}");
-            assert!(info.focusable || info.disabled || info.role == "button", "{scene}: {info:?}");
+            let is_led = info.role == "option" && led_from_a_field(&rt, info.key.as_deref().unwrap());
+            assert!(info.focusable || info.disabled || info.role == "button" || is_led, "{scene}: {info:?}");
         }
     }
 }

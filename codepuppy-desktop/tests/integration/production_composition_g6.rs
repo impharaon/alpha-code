@@ -22,7 +22,7 @@ mod wave2;
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -83,7 +83,7 @@ use codepuppy_platform::{
 use codepuppy_preview::{PreviewBody, PreviewStatus};
 use codepuppy_session::timeline::{EventSeq, ExecutionStatus, HistoryExecution, HistorySnapshot};
 use codepuppy_storage::{CredentialSealer, UnavailableSealer};
-use codepuppy_ui::host::Runtime;
+use codepuppy_ui::host::{Key, Mods, Runtime};
 use codepuppy_workspace::{ClearLevel, ClearPhase, WorkspaceFsPorts};
 use feature_account::{AccountEditionChoice, FeatureAction as AccountAction};
 use feature_automation::FeatureAction as AutomationAction;
@@ -746,82 +746,102 @@ fn a_web_page_of_the_workspace_is_shown_by_the_carrier_of_production_where_the_w
     host.set_surface(window, Surface::Workspace);
     step(&mut rt);
     assert_eq!(carrier.placement(page), placed);
+    // The system draws it above everything of the window, so the search would lie under it.
+    host.run_command(window, codepuppy_ui::Command::ChatSearch).unwrap();
+    step(&mut rt);
+    assert_eq!(carrier.placement(page), Some(SurfacePlacement::Detached), "it covers no search");
+    support::key(&mut rt, Key::Escape, Mods::NONE);
+    step(&mut rt);
+    assert_eq!(carrier.placement(page), placed);
+    // The question before a clear stays where a shortcut leads to another page.
+    host.set_surface(window, Surface::Settings);
+    step(&mut rt);
+    press(&mut rt, "settings/clear-data");
+    support::key(&mut rt, Key::Command('1'), Mods::CMD);
+    step(&mut rt);
+    let is_asked = |rt: &Runtime<WindowShell>| element(rt, "app/clear-dialog:confirm").is_some();
+    assert!(is_asked(&rt) && host.window(window).unwrap().surface == Surface::Conversation);
+    assert_eq!(carrier.placement(page), Some(SurfacePlacement::Detached), "it covers no question");
+    support::key(&mut rt, Key::Escape, Mods::NONE);
+    step(&mut rt);
+    assert_eq!((is_asked(&rt), carrier.placement(page)), (false, placed));
     host.workspace_action(window, WorkspaceAction::CloseWorkspace).unwrap();
     step(&mut rt);
     assert!(carrier.backend().surface(page).is_none(), "closed with its folder");
     assert_eq!(host.runtime_diagnostics().frame().blocking_io(), used, "nothing of it is the UI thread's");
 }
 
-/// T18: the wallet of an account is drawn in the window that opened it, where the layout has its region,
-/// and in no other window. Its button closes it, and so does the end of that window.
+/// T18: the pages of the website are drawn in the one window there is for them, where the layout has their
+/// place. The window that asked for one may close; the page goes with its own window.
 #[test]
-fn the_wallet_is_where_its_window_draws_it_and_closes_with_its_button_or_its_window() {
+fn the_wallet_is_drawn_in_the_window_it_has_and_closes_with_that() {
     let root = TempRoot::new("g6-wallet-page", BuildChannel::Dev);
     let outside = Outside::new(CountingEngine::managed());
     let (host, carrier, window, mut rt) = restored_host(&root, &outside);
+    has_an_account(&outside);
     sign_in(&host, &outside, window, SUBJECT);
-    let (_, mut other) = open_drawn(&host, Surface::Account);
     poll_until(&host, "what a sign-in reads", |host| host.pending_background_jobs() == 0);
-    let step = |rt: &mut Runtime<WindowShell>| {
+    fn step<S>(host: &DesktopHost, rt: &mut Runtime<S>) {
         for _ in 0..2 {
             host.flush_background();
             rt.invalidate();
             rt.frame(1.0 / 60.0);
             rt.settle_all();
         }
-    };
-    let open = |rt: &mut Runtime<WindowShell>, wallet: WebSurfaceHandle| {
+    }
+    let open = |rt: &mut Runtime<WindowShell>| {
         let cookie = ("Set-Cookie".to_owned(), "alpha_session=ticket; Path=/; HttpOnly".to_owned());
         let expires_at = outside.clock.now_utc().epoch_millis() + 600_000;
         let body = json!({ "expiresAt": expires_at }).to_string().into_bytes();
         outside.http.answer_with(HttpResponse { status: 200, headers: vec![cookie], body });
-        press(rt, "account/wallet");
-        poll_until(&host, "the wallet", |_| carrier.backend().surface(wallet).is_some());
-        step(rt);
+        press(rt, "account/top-up");
+        poll_until(&host, "the wallet", |host| host.pending_background_jobs() == 0);
+        step(&host, rt);
     };
-    let address = |rt: &Runtime<WindowShell>| text_of(rt, "account/wallet-address");
 
-    step(&mut rt);
+    step(&host, &mut rt);
     let used = host.runtime_diagnostics().frame().blocking_io();
     let first = WebSurfaceHandle(1);
-    open(&mut rt, first);
-    step(&mut other);
-    let [x, y, width, height] = element(&rt, feature_account::WALLET_VIEW_KEY).unwrap().rect.map(f32::round);
+    open(&mut rt);
+    assert!(carrier.backend().surface(first).is_some());
+    let mut wallet = host.open_wallet().unwrap().headless(codepuppy_ui::host::Env::new(false, 2.0));
+    wallet.frame(0.0);
+    step(&host, &mut wallet);
+    let [x, y, width, height] =
+        element(&wallet, feature_account::wallet::WALLET_VIEW_KEY).unwrap().rect.map(f32::round);
     let bounds = SurfaceBounds { x: x as i32, y: y as i32, width: width as u32, height: height as u32 };
+    assert_eq!((bounds.width as f32, bounds.height as f32), codepuppy_desktop::WALLET_SIZE);
     let placed = Some(SurfacePlacement::Attached { bounds, focused: false });
     assert_eq!(carrier.placement(first), placed);
-    assert!(address(&rt).is_some_and(|address| address.ends_with("/wallet")));
-    assert_eq!(address(&other), None, "the other window shows no wallet");
 
     host.set_surface(window, Surface::Settings);
-    step(&mut rt);
-    step(&mut other);
-    assert_eq!(carrier.placement(first), Some(SurfacePlacement::Detached), "it covers no other page");
+    step(&host, &mut rt);
+    step(&host, &mut wallet);
+    assert_eq!(carrier.placement(first), placed, "what another window shows is nothing to it");
     host.set_surface(window, Surface::Account);
-    step(&mut rt);
-    assert_eq!(carrier.placement(first), placed);
+    step(&host, &mut rt);
+    open(&mut rt);
+    assert!(carrier.backend().surface(WebSurfaceHandle(2)).is_none(), "the next page comes in the same place");
 
-    press(&mut rt, "account/wallet-close");
-    step(&mut rt);
-    assert!(carrier.backend().surface(first).is_none());
-    assert_eq!(address(&rt), None);
+    host.close_wallet_window(wallet.state.window());
+    assert!(carrier.backend().surface(first).is_none() && host.open_wallet().is_none());
+    step(&host, &mut rt);
     let second = WebSurfaceHandle(2);
-    open(&mut rt, second);
+    open(&mut rt);
     host.close_window(window);
-    assert!(carrier.backend().surface(second).is_none(), "closed with its window");
+    assert!(carrier.backend().surface(second).is_some(), "the window that asked is not needed for it");
     assert_eq!(host.runtime_diagnostics().frame().blocking_io(), used, "nothing of it is the UI thread's");
 }
 
-/// The website answers when it does. A window that closed by then, or that closed the wallet it had, gets
-/// none, and the wallet another window shows is not taken from it.
+/// The website answers when it does. A window that was closed by then gets no page, and one that was opened
+/// since gets its own.
 #[test]
 fn a_wallet_that_comes_after_its_window_closed_is_not_opened_and_takes_none_away() {
     let root = TempRoot::new("g6-wallet-late", BuildChannel::Dev);
     let outside = Outside::new(CountingEngine::managed());
     let (host, carrier, window, mut rt) = restored_host(&root, &outside);
+    has_an_account(&outside);
     sign_in(&host, &outside, window, SUBJECT);
-    let (kept, mut other) = open_drawn(&host, Surface::Account);
-    poll_until(&host, "what a sign-in reads", |host| host.pending_background_jobs() == 0);
     let answers = |ticket: &str| {
         let cookie = ("Set-Cookie".to_owned(), format!("alpha_session={ticket}; Path=/; HttpOnly"));
         let expires_at = outside.clock.now_utc().epoch_millis() + 600_000;
@@ -838,40 +858,31 @@ fn a_wallet_that_comes_after_its_window_closed_is_not_opened_and_takes_none_away
         rt.settle_all();
     };
 
-    // The only window that asked is gone before the answer.
+    // The window is there at once, and closed before the answer.
     rest(&mut rt);
     answers("late");
     let website = outside.http.hold();
-    press_only(&mut rt, "account/wallet");
+    press_only(&mut rt, "account/top-up");
     website.wait_entered(1);
-    host.close_window(window);
+    let first = host.open_wallet().unwrap().window();
+    host.close_wallet_window(first);
     website.open();
-    rest(&mut other);
+    rest(&mut rt);
     assert_eq!(surfaces(), [] as [u64; 0], "a view nobody can close");
+    assert!(host.open_wallet().is_none());
 
-    // Another window asks and gets it.
+    // The next one gets its page, and keeps it whatever closes: nobody has the window of before any more.
     answers("kept");
-    press(&mut other, "account/wallet");
-    rest(&mut other);
+    press(&mut rt, "account/top-up");
+    rest(&mut rt);
     let shown = surfaces();
-    assert_eq!(shown.len(), 1);
-    assert!(text_of(&other, "account/wallet-address").is_some());
-
-    // A third one asks and closes: the wallet stays where it is.
-    let (third, mut asking) = open_drawn(&host, Surface::Account);
-    rest(&mut asking);
-    answers("late again");
-    let again = outside.http.hold();
-    press_only(&mut asking, "account/wallet");
-    again.wait_entered(1);
-    host.close_window(third);
-    again.open();
-    rest(&mut other);
-    assert_eq!(surfaces(), shown);
-    assert!(text_of(&other, "account/wallet-address").is_some(), "the wallet of the other window is gone");
-    host.close_window(kept);
+    let second = host.open_wallet().unwrap().window();
+    assert!(shown.len() == 1 && second != first);
+    host.close_wallet_window(first);
+    assert_eq!((surfaces(), host.open_wallet().map(|shell| shell.window())), (shown, Some(second)));
+    host.close_wallet_window(second);
     assert_eq!(surfaces(), [] as [u64; 0]);
-    assert_eq!((website.overstayed(), again.overstayed()), (0, 0));
+    assert_eq!(website.overstayed(), 0);
 }
 
 /// The directories below `Partitions/` of `root`.
@@ -908,6 +919,15 @@ fn restored_host(
     let (window, rt) = open_drawn(&host, Surface::Account);
     poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
     (host, carrier, window, rt)
+}
+
+/// The account service says what somebody has, so that the page offers to pay more in.
+fn has_an_account(outside: &Outside) {
+    const SUMMARY: &str = include_str!(
+        "../../../packages/codepuppy-contracts-consumer/vendor/alpha-web/contracts/web-account/fixtures/consumers/alpha-code/account-summary.json"
+    );
+    let sample: Value = serde_json::from_str(SUMMARY).unwrap();
+    outside.http.always("/v1/account/summary", &sample["value"]);
 }
 
 /// AC-08, RT-13, R5: signing out ends the wallet session in the frame that says so without using the
@@ -1786,10 +1806,16 @@ fn an_engine_leaves_through_production_with_its_own_credential_and_the_user_is_a
     let custom = json!({ "v": 1, "providers": [
         { "id": "relay", "name": "Relay", "compat": "openai", "baseURL": "https://relay.example.test:8443/v1",
           "models": ["m"] },
+        { "id": "home", "name": "Home", "compat": "openai", "baseURL": "https://192.168.1.50:8443/v1",
+          "models": ["m"] },
     ] });
-    let notes = json!({ "kind": "mcp", "id": "mcp:notes", "sourceName": "notes", "transport": "streamable-http",
-        "url": ["https://notes.example.test/mcp"] });
-    let snapshot = json!({ "v": 1, "packages": [{ "entries": [{ "entry": notes }] }] });
+    let server = |name: &str, url: &str| {
+        let entry = json!({ "kind": "mcp", "id": format!("mcp:{name}"), "sourceName": name,
+            "transport": "streamable-http", "url": [url] });
+        json!({ "entry": entry })
+    };
+    let servers = [server("notes", "https://notes.example.test/mcp"), server("own", "https://100.80.1.2/mcp")];
+    let snapshot = json!({ "v": 1, "packages": [{ "entries": servers }] });
     let write = |path: &Path, document: &Value| {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, document.to_string()).unwrap();
@@ -1810,8 +1836,15 @@ fn an_engine_leaves_through_production_with_its_own_credential_and_the_user_is_a
     };
     let status = |client: &mut TcpStream| proxied(client, &dialer);
     let engine = way_out(host.account_snapshot().unwrap().epoch);
-    let set_up =
-        ["registry.npmjs.org:443", "platform.example.test:443", "relay.example.test:8443", "notes.example.test:443"];
+    // Two of them are in the user's own network.
+    let set_up = [
+        "registry.npmjs.org:443",
+        "platform.example.test:443",
+        "relay.example.test:8443",
+        "192.168.1.50:8443",
+        "notes.example.test:443",
+        "100.80.1.2:443",
+    ];
     for authority in set_up {
         assert_eq!(status(&mut connect(&engine, authority)), "HTTP/1.1 200", "{authority}");
     }
@@ -1819,7 +1852,8 @@ fn an_engine_leaves_through_production_with_its_own_credential_and_the_user_is_a
     host.poll_background();
     assert!(host.pending_approvals().is_empty(), "nobody was asked about what was set up");
 
-    // The same hosts on another port were not set up, nor was anything else.
+    // The same hosts on another port were not set up, nor was anything else. In that network nobody is asked.
+    assert_eq!(status(&mut connect(&engine, "192.168.1.50:443")), "HTTP/1.1 403");
     let mut held = connect(&engine, "relay.example.test:443");
     poll_until(&host, "the card of the held connection", |host| host.pending_approvals().len() == 1);
     assert_eq!(dialer.dialled.lock().unwrap().len(), set_up.len(), "nothing is dialled before the answer");
@@ -1993,6 +2027,91 @@ fn a_terminal_works_in_its_folder_behind_the_policy_proxy_and_opens_again_after_
 
     assert_eq!(pty.shutdown(Instant::now() + Duration::from_secs(10)), 0);
     run(2, "echo done=1.");
+    assert_eq!(pty.shutdown(Instant::now() + Duration::from_secs(10)), 0);
+}
+
+/// What the policy lets through goes on the way the user has set up: with the proxy of theirs, which looks the
+/// names up, for the engine and what it starts as for a terminal. Only a process of its own can have the
+/// variables of one, so the test starts itself again.
+#[test]
+fn an_engine_and_a_terminal_leave_through_the_proxy_of_the_user() {
+    let name = "an_engine_and_a_terminal_leave_through_the_proxy_of_the_user";
+    const INNER: &str = "CODEPUPPY_G6_BEHIND_A_PROXY";
+    if std::env::var_os(INNER).is_none() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let (tell, heard) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for client in listener.incoming().flatten() {
+                let mut first = String::new();
+                let mut head = BufReader::new(&client);
+                head.read_line(&mut first).ok();
+                while head.read_line(&mut String::new()).is_ok_and(|count| count > 2) {}
+                tell.send(first.trim_end().to_owned()).ok();
+                (&client).write_all(b"HTTP/1.1 200 OK\r\n\r\n").ok();
+            }
+        });
+        let mut inner = std::process::Command::new(std::env::current_exe().unwrap());
+        for variable in ["ALL_PROXY", "all_proxy", "https_proxy", "NO_PROXY", "no_proxy"] {
+            inner.env_remove(variable);
+        }
+        let ran = inner.args(["--exact", name, "--nocapture"]).env(INNER, "1").env("HTTPS_PROXY", address).output();
+        let ran = ran.unwrap();
+        let said = [ran.stdout, ran.stderr].map(|said| String::from_utf8_lossy(&said).into_owned()).concat();
+        assert!(ran.status.success() && said.contains("1 passed"), "{said}");
+        let heard: Vec<String> = heard.try_iter().collect();
+        assert_eq!(heard, ["CONNECT relay.invalid:443 HTTP/1.1"; 2], "the engine, then the terminal: {said}");
+        return;
+    }
+    let (root, outside) = (TempRoot::new("g6-user-proxy", BuildChannel::Dev), Outside::new(CountingEngine::managed()));
+    // Only the way out is that of this computer: its key store and its browser are not touched.
+    let way_out = HostSeams::system(&root.layout(), CountingEngine::managed(), |_| None).unwrap().egress_listener;
+    let seams = HostSeams { egress_listener: way_out, ..outside.seams() };
+    let roots = EngineStorageRoots::IsolatedUnderDataRoot;
+    let composed =
+        compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams, root.claim()).unwrap();
+    let relay = json!({ "v": 1, "providers": [
+        { "id": "relay", "name": "Relay", "compat": "openai", "baseURL": "https://relay.invalid/v1", "models": ["m"] },
+    ] });
+    let set_up = composed.composition.custom_providers.path();
+    std::fs::create_dir_all(set_up.parent().unwrap()).unwrap();
+    std::fs::write(set_up, relay.to_string()).unwrap();
+    let egress = composed.environment.egress.clone().unwrap();
+    let fence = egress.proxy().current_fence();
+    let start = EngineStart {
+        purpose: EnginePurpose::Interactive,
+        account_epoch: fence.account_epoch,
+        generation: fence.engine_generation,
+        cancel: CancelFlag::default(),
+    };
+    let mut engine = connect(&egress.way_out(&start).unwrap().unwrap(), "relay.invalid:443");
+    let mut answer = [0; 12];
+    engine.read_exact(&mut answer).unwrap();
+    assert_eq!(String::from_utf8_lossy(&answer), "HTTP/1.1 200");
+
+    let pty = composed.environment.pty.clone().unwrap();
+    let lease = ResourceLease {
+        lease_id: LeaseId::new(1),
+        owner: LeaseOwner::Application,
+        generation: LeaseGeneration::new(1),
+    };
+    let script = "curl -s -m 10 -w 'proxy said %{http_connect}.' https://relay.invalid/; sleep 60";
+    let spec = PtySessionSpec {
+        program: "/bin/sh".into(),
+        args: vec!["-c".into(), script.into()],
+        working_dir: outside.folder.path.clone(),
+        env: vec![("PATH".into(), "/usr/bin:/bin".into())],
+        size: PtySize { columns: 200, rows: 24 },
+    };
+    let session = pty.open(&lease, &spec).unwrap();
+    let (mut text, until) = (String::new(), Instant::now() + Duration::from_secs(20));
+    while !text.contains("proxy said 200.") {
+        assert!(Instant::now() < until, "{text}");
+        for chunk in pty.take_output(session).unwrap() {
+            text.push_str(&String::from_utf8_lossy(&chunk.bytes));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
     assert_eq!(pty.shutdown(Instant::now() + Duration::from_secs(10)), 0);
 }
 

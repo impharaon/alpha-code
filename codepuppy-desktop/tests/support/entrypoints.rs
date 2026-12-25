@@ -9,6 +9,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -77,6 +78,15 @@ pub const CLIP_RESULT: &str = include_str!(
     "../../../packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v1/fixtures/video-understanding/job-inline.json"
 );
 
+/// What the released client reads of the account service: the balance, the plan and the usage.
+pub const ACCOUNT_SUMMARY: &str = include_str!(
+    "../../../packages/codepuppy-contracts-consumer/vendor/alpha-web/contracts/web-account/fixtures/consumers/alpha-code/account-summary.json"
+);
+
+/// The bills as the released client reads them.
+pub const LEDGER_PAGE: &str =
+    include_str!("../../../packages/codepuppy-contracts-consumer/fixtures/consumers/alpha-code-640/ledger-page.json");
+
 pub const KEYWORDS: &str = include_str!(
     "../../../packages/codepuppy-contracts-consumer/vendor/alpha-web/contracts/web-chat-archive/fixtures/consumers/alpha-code/keywords-response.json"
 );
@@ -111,6 +121,8 @@ pub enum Reply {
     Raw(u16, Vec<(&'static str, String)>, Vec<u8>),
     /// The connection ends without an answer.
     Lost,
+    /// The answer comes when it is sent, unless the client is gone before, which is said then.
+    Later(Receiver<Reply>, Arc<AtomicBool>),
     /// Server-sent events until the sender is gone.
     Events(Receiver<String>),
 }
@@ -155,11 +167,26 @@ pub fn exchange(stream: &TcpStream, answer: &dyn Fn(&Asked) -> Reply) -> std::io
     let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     let asked = Asked { line: line.to_owned(), query: query.to_owned(), headers, bearer, body, bytes };
     let mut stream = stream;
-    let (status, headers, body) = match answer(&asked) {
+    let mut reply = answer(&asked);
+    while let Reply::Later(comes, is_gone) = &reply {
+        match comes.recv_timeout(Duration::from_millis(5)) {
+            Ok(answer) => reply = answer,
+            Err(_) => {
+                stream.set_read_timeout(Some(Duration::from_millis(1)))?;
+                if matches!(stream.peek(&mut [0]), Ok(0)) {
+                    // Whoever asks the engine at once still hears of what it was at.
+                    thread::sleep(Duration::from_millis(100));
+                    is_gone.store(true, Ordering::SeqCst);
+                    return Ok(());
+                }
+            }
+        }
+    }
+    let (status, headers, body) = match reply {
         Reply::Json(status, Value::Null) => (status, Vec::new(), Vec::new()),
         Reply::Json(status, body) => (status, Vec::new(), body.to_string().into_bytes()),
         Reply::Raw(status, headers, body) => (status, headers, body),
-        Reply::Lost => return Ok(()),
+        Reply::Lost | Reply::Later(..) => return Ok(()),
         Reply::Events(events) => {
             write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")?;
             for event in events {
@@ -201,6 +228,14 @@ pub struct PlatformState {
     /// While set, a dispatch waits here before it is answered.
     pub dispatches: Option<Arc<StepGate>>,
     pub wallets: BTreeMap<String, i64>,
+    /// What the account service says of a plan and the usage; the balance is the wallet's.
+    pub summary: Value,
+    /// The page of the ledger.
+    pub ledger: Value,
+    /// The status the account service refuses a question with, by the line of it; 0 ends its connection.
+    pub account_errors: BTreeMap<String, u16>,
+    /// While set, a question about the account waits here before it is answered.
+    pub account_reads: Option<Arc<StepGate>>,
     /// Who has neither a plan nor credit.
     pub without_credit: BTreeSet<String>,
     /// The models the platform offers now, by their ids in the recorded catalog.
@@ -217,6 +252,15 @@ pub struct PlatformState {
 
 /// A page the website ends the connection for instead of sending it.
 pub const LOST_PAGE: &str = "(lost)";
+
+/// How the website refuses a sign-in that is used again, if it does: as [`PlatformState::account_errors`] has
+/// it, or a session because its token is [not taken any more](PlatformState::expired).
+fn refused_sign_in(state: &PlatformState, asked: &Asked) -> Option<u16> {
+    let token = asked.body["refresh_token"].as_str()?;
+    let is_renewal = asked.body["grant_type"] == "refresh_token";
+    let refused = (!is_renewal && state.expired.contains(token)).then_some(401);
+    state.account_errors.get(&asked.line).copied().or(refused)
+}
 
 /// The website, the model gateway, the cloud and the published catalog.
 pub struct Platform {
@@ -268,6 +312,8 @@ impl Platform {
     pub fn start() -> Platform {
         let state = PlatformState {
             models: vec!["deepseek-v4-flash".into(), "deepseek-v4-pro".into()],
+            summary: sample(ACCOUNT_SUMMARY),
+            ledger: sample(LEDGER_PAGE),
             ..PlatformState::default()
         };
         let state = Arc::new(Mutex::new(state));
@@ -319,8 +365,23 @@ impl Platform {
             }
             return Reply::Json(202, json!({ "schema_version": 1, "job_id": job, "status": "queued" }));
         }
+        if matches!(asked.line.as_str(), "GET /v1/account/summary" | "GET /v1/billing/transactions") {
+            let held = state.lock().unwrap().account_reads.clone();
+            if let Some(gate) = held {
+                gate.pass();
+            }
+            let status = state.lock().unwrap().account_errors.get(&asked.line).copied();
+            match status {
+                None => {}
+                Some(0) => return Reply::Lost,
+                Some(status) => return Reply::Json(status, json!({ "error": "refused" })),
+            }
+        }
         let mut state = state.lock().unwrap();
         match asked.line.as_str() {
+            "POST /auth/token" | "POST /api/auth/desktop-session" if refused_sign_in(&state, asked).is_some() => {
+                Reply::Json(refused_sign_in(&state, asked).unwrap(), json!({ "error": "invalid_grant" }))
+            }
             "POST /auth/token" if asked.body["grant_type"] == "refresh_token" => {
                 let subject = subject_of(asked.body["refresh_token"].as_str().unwrap());
                 Reply::Json(200, state.grant(&subject))
@@ -346,6 +407,16 @@ impl Platform {
                 }
                 Reply::Json(200, status)
             }
+            "GET /v1/account/summary" => {
+                let mut summary = state.summary.clone();
+                summary["balanceFen"] = json!(state.wallets.get(&subject).copied().unwrap_or(100_000));
+                if state.without_credit.contains(&subject) {
+                    summary["balanceFen"] = json!(-1);
+                    summary["plan"] = json!({ "id": "none", "status": "none" });
+                }
+                Reply::Json(200, summary)
+            }
+            "GET /v1/billing/transactions" => Reply::Json(200, state.ledger.clone()),
             "POST /v1/tools/web_search" => Reply::Json(200, json!({ "results": [] })),
             "GET /wallet" if state.wallet_page == LOST_PAGE => Reply::Lost,
             "GET /wallet" if !state.wallet_page.is_empty() => {
@@ -488,6 +559,16 @@ pub struct Chat {
     pub agent: Value,
 }
 
+/// A command that waits for the answer to `request` before it does anything. Once whoever called it is gone it is
+/// over, and nothing is said of its request.
+pub struct WaitingCommand {
+    pub request: String,
+    pub session: String,
+    pub body: Value,
+    pub answer: Sender<Reply>,
+    pub is_gone: Arc<AtomicBool>,
+}
+
 #[derive(Default)]
 pub struct EngineState {
     pub starts: Vec<EngineStart>,
@@ -529,6 +610,19 @@ pub struct EngineState {
     pub models: Vec<(String, String)>,
     /// It does not read out what was said in a session.
     pub mute: bool,
+    /// The next command that is run falls silent about it: its answer is lost, and it is [`Self::mute`] from then on.
+    pub falls_silent: bool,
+    /// It does not say which commands there are.
+    pub hides_commands: bool,
+    /// The next command is lost on its way: nothing is run.
+    pub lose_next_command: bool,
+    /// The next command asks for this permission before it does anything (`packages/core/src/config/plugin/command.ts`).
+    pub asks_first: Option<&'static str>,
+    /// Those that wait for it.
+    pub waiting: Vec<WaitingCommand>,
+    /// The next command is not answered once its message is there. The answer stays with the test.
+    pub holds_answer: bool,
+    pub held: Vec<Sender<Reply>>,
     /// It cannot say what a turn changed.
     pub compares_nothing: bool,
     /// The answer to the next prompt is lost on its way, after the engine took it.
@@ -543,8 +637,12 @@ pub struct EngineState {
     pub projects: Vec<Value>,
     /// It does not say which chats it keeps.
     pub unlisted: bool,
+    /// It cannot search a folder.
+    pub unsearched: bool,
     /// It neither renames nor deletes a chat.
     pub obstinate: bool,
+    /// Its answers to a new name for a chat wait here, once it took that.
+    pub renames: Option<Arc<StepGate>>,
 }
 
 /// An engine that speaks its own HTTP protocol, as `protocol-engine.mjs` does, and leaves it to the
@@ -599,6 +697,42 @@ impl EngineState {
         self.publish("session.execution.started", &json!({ "sessionID": session }), session);
     }
 
+    pub fn ask(&mut self, session: &str, request: &str, action: &str, resources: &[&str]) {
+        let asked = json!({ "id": request, "sessionID": session, "action": action, "resources": resources });
+        self.asking.push(asked.clone());
+        self.publish("permission.asked", &asked, session);
+    }
+
+    /// Runs the command `body` names in the chat `id`: what it makes is a message.
+    fn run(&mut self, id: &str, body: &Value) -> Reply {
+        self.commanded.push(body.clone());
+        let known = self.has.get("command").and_then(Value::as_array).cloned().unwrap_or_default();
+        let is_there = self.vanishing.take().is_none_or(|gone| body["name"] != gone);
+        let Some(command) = known.iter().find(|known| is_there && known["name"] == body["name"]) else {
+            return Reply::Json(404, json!({ "_tag": "CommandNotFoundError", "message": "said by the engine" }));
+        };
+        let said = body["text"].as_str().unwrap();
+        let text = format!("{} {said}", command["template"].as_str().unwrap());
+        let item = json!({
+            "id": self.mint("msg"), "sessionID": id, "time": { "created": NOW }, "type": "user",
+            "payload": { "text": text }, "delivery": body["delivery"],
+        });
+        let queued = json!({ "sessionID": id, "inboxID": item["id"], "item": item });
+        self.chats.get_mut(id).unwrap().inbox.push(item.clone());
+        self.publish("session.inbox.enqueued", &queued, id);
+        self.deliver(id, &item);
+        self.mute |= self.falls_silent;
+        if std::mem::take(&mut self.lose_next_answer) | std::mem::take(&mut self.falls_silent) {
+            return Reply::Lost;
+        }
+        if std::mem::take(&mut self.holds_answer) {
+            let (answer, comes) = channel();
+            self.held.push(answer);
+            return Reply::Later(comes, Arc::default());
+        }
+        Reply::Json(204, Value::Null)
+    }
+
     pub fn end_turn(&mut self, session: &str, outcome: &str) {
         let idle =
             json!({ "id": self.mint("msg_idle"), "type": "idle", "outcome": outcome, "time": { "created": NOW } });
@@ -618,7 +752,14 @@ impl Engine {
         let state = EngineState { platform: platform.to_vec(), rules, ..EngineState::default() };
         let state = Arc::new(Mutex::new(state));
         let held = Arc::clone(&state);
-        let url = serve(move |asked| Self::answer(&mut held.lock().unwrap(), asked));
+        let url = serve(move |asked| {
+            let mut state = held.lock().unwrap();
+            let gate = state.renames.clone().filter(|_| asked.line.starts_with("PATCH "));
+            let reply = Self::answer(&mut state, asked);
+            drop(state);
+            gate.iter().for_each(|gate| gate.pass());
+            reply
+        });
         let endpoints = document(LayoutKey::CustomProviders);
         Arc::new(Engine { url, endpoints, state, egress: Mutex::default(), watcher: Mutex::default() })
     }
@@ -643,6 +784,8 @@ impl Engine {
                 data(state.models.iter().map(row).collect())
             }
             ("GET", ["experimental", "job"]) => data(json!([])),
+            ("GET", ["fs", "find"]) if state.unsearched => refused(500, "UnknownError"),
+            ("GET", ["command"]) if state.hides_commands => refused(500, "UnknownError"),
             ("GET", ["command" | "skill" | "agent"] | ["mcp", "resource"] | ["vcs", "status"]) => {
                 data(state.has.get(path.join("/").as_str()).cloned().unwrap_or_else(|| json!([])))
             }
@@ -797,25 +940,23 @@ impl Engine {
                 chat.agent = asked.body["agent"].clone();
                 done()
             }
-            ("POST", ["command"]) => {
-                state.commanded.push(asked.body.clone());
-                let known = state.has.get("command").and_then(Value::as_array).cloned().unwrap_or_default();
-                let is_there = state.vanishing.take().is_none_or(|gone| asked.body["name"] != gone);
-                let Some(command) = known.iter().find(|known| is_there && known["name"] == asked.body["name"]) else {
-                    return refused(404, "CommandNotFoundError");
-                };
-                let said = asked.body["text"].as_str().unwrap();
-                let text = format!("{} {said}", command["template"].as_str().unwrap());
-                let item = json!({
-                    "id": state.mint("msg"), "sessionID": id, "time": { "created": NOW }, "type": "user",
-                    "payload": { "text": text }, "delivery": asked.body["delivery"],
-                });
-                let queued = json!({ "sessionID": id, "inboxID": item["id"], "item": item });
-                state.chats.get_mut(id).unwrap().inbox.push(item.clone());
-                state.publish("session.inbox.enqueued", &queued, id);
-                state.deliver(id, &item);
-                done()
-            }
+            ("POST", ["command"]) if std::mem::take(&mut state.lose_next_command) => Reply::Lost,
+            ("POST", ["command"]) => match state.asks_first.take() {
+                Some(request) => {
+                    let (answer, comes) = channel();
+                    let is_gone = Arc::<AtomicBool>::default();
+                    state.waiting.push(WaitingCommand {
+                        request: request.to_owned(),
+                        session: id.to_owned(),
+                        body: asked.body.clone(),
+                        answer,
+                        is_gone: Arc::clone(&is_gone),
+                    });
+                    state.ask(id, request, "bash", &["make deploy"]);
+                    Reply::Later(comes, is_gone)
+                }
+                None => state.run(id, &asked.body),
+            },
             (_, ["revert", ..]) if chat.running => refused(409, "SessionBusyError"),
             ("POST", ["revert", "stage"]) => {
                 let to = asked.body["messageID"].clone();
@@ -898,6 +1039,11 @@ impl Engine {
                 found.map_or_else(|| refused(404, "MessageNotFoundError"), data)
             }
             ("GET", ["permission"]) => {
+                let is_over = |asked: &Value| {
+                    let of = state.waiting.iter().find(|waits| asked["id"] == waits.request);
+                    of.is_some_and(|waits| waits.is_gone.load(Ordering::SeqCst))
+                };
+                state.asking.retain(|asked| !is_over(asked));
                 data(state.asking.iter().filter(|asked| asked["sessionID"] == id).cloned().collect())
             }
             ("POST", ["permission", request, "reply"]) => {
@@ -909,6 +1055,12 @@ impl Engine {
                 let rules = std::fs::read_to_string(&state.rules).unwrap_or_default();
                 state.decided.push(((*request).to_owned(), decision, rules));
                 state.publish("permission.replied", &json!({ "sessionID": id, "requestID": request }), id);
+                let waits = state.waiting.iter().position(|waits| waits.request == *request);
+                if let Some(WaitingCommand { session, body, answer, .. }) = waits.map(|at| state.waiting.remove(at)) {
+                    let is_allowed = asked.body["decision"] == "once";
+                    let failed = || refused(500, "CommandExecutionError");
+                    answer.send(if is_allowed { state.run(&session, &body) } else { failed() }).ok();
+                }
                 done()
             }
             _ => refused(404, "RouteNotFound"),
@@ -965,19 +1117,28 @@ impl Engine {
 
     /// The turn of `session` waits until somebody answers `request`.
     pub fn ask(&self, session: &str, request: &str, action: &str, resources: &[&str]) {
-        let asked = json!({ "id": request, "sessionID": session, "action": action, "resources": resources });
-        let mut state = self.state();
-        state.asking.push(asked.clone());
-        state.publish("permission.asked", &asked, session);
+        self.state().ask(session, request, action, resources);
     }
 
     pub fn end_turn(&self, session: &str) {
         self.state().end_turn(session, "succeeded");
     }
 
+    /// Somebody deletes the chat `session`.
+    pub fn forget(&self, session: &str) {
+        let mut state = self.state();
+        state.publish("session.deleted", &json!({ "sessionID": session }), session);
+        state.chats.remove(session);
+    }
+
     /// Breaks every event stream, as a sleeping computer or a dying connection does.
     pub fn cut_streams(&self) {
         self.state().streams.clear();
+    }
+
+    /// How many prompts came.
+    pub fn prompts(&self) -> usize {
+        self.state().posted.len()
     }
 
     /// Prompts with `text` that were posted, repeats included.
@@ -1402,7 +1563,8 @@ pub fn choose(rt: &mut Runtime<WindowShell>, key: &str, text: &str) {
 pub fn sign_in(world: &World, rt: &mut Runtime<WindowShell>, button: &str, subject: &str) {
     world.platform.state().signing_in = subject.to_owned();
     let opened = world.browser.opened().len();
-    press(rt, button);
+    start_sign_in(rt, button);
+    settle_writes(rt);
     assert_eq!(world.browser.opened().len(), opened + 1, "{button} opens the authorize page");
     let link = format!("codepuppy://auth/callback?state={}&code=code-{subject}", world.browser.last_state());
     assert_eq!(host_of(rt).ingest_deep_link(&link).unwrap(), LinkOutcome::SigningIn);

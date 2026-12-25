@@ -2149,11 +2149,16 @@ test.if(hasRealWorkspace)("G8: a real entry or HC-05 that returns before it asse
 }, 20_000)
 
 test.if(hasRealWorkspace)("G8: a real press, key or text box that is cut off on its way fails", () => {
-  const accountPage = "features/account/src/lib.rs", input = HOST_USE_CASES + "/input.rs"
+  const accountPage = "features/account/src/lib.rs", accountMenu = "features/account/src/menu.rs", input = HOST_USE_CASES + "/input.rs"
   const cases: Array<[string, Mutation, RegExp]> = [
-    ["the wallet button is mapped to nothing", rewrite(accountPage, /^ *OPEN_WALLET_COMMAND => Some\(.*\n/m, ""), /no control and no key asks for FeatureAction::OpenWallet of feature-account/],
-    ["the wallet is opened by doing nothing", rewrite(HOST_USE_CASES + "/account.rs", /AccountAction::OpenWallet \{ \.\. \} => return [^,]*,/, "AccountAction::OpenWallet { .. } => return Ok(()),"),
-      /application\/account\.rs:\d+: feature-action: FeatureAction::OpenWallet of feature-account is answered with Ok and nothing is done/],
+    ["the bills cannot be asked for again", rewrite(accountPage, /^ *READ_OVERVIEW_COMMAND => Some\(.*\n/m, ""), /the page of feature-account draws a control for READ_OVERVIEW_COMMAND, which its intent_action answers with nothing/],
+    ["the way out of the menu is mapped to nothing", rewrite(accountMenu, /MenuAction::Account\(FeatureAction::SignOut \{ epoch \}\)/, "MenuAction::Help"), /no control and no key asks for FeatureAction::SignOut of feature-account/],
+    ["the menu draws what only the page answers", rewrite(accountMenu, /Message::AccountMenuHelp, HELP_COMMAND/, "Message::AccountMenuHelp, crate::READ_OVERVIEW_COMMAND"), /menu\.rs:\d+: feature-action: the page of feature-account draws a control for READ_OVERVIEW_COMMAND, which its intent_action answers with nothing/],
+    ["a part of a page draws what the page does not take", rewrite("features/workspace/src/turn.rs", /command: TURN_READ_COMMAND/, 'command: "workspace.turn.other"'),
+      /turn\.rs:\d+: feature-action: the page of feature-workspace draws a control for workspace\.turn\.other, which its intent_action answers with nothing/],
+    ["the help of the menu does nothing", rewrite(HOST_USE_CASES + "/account/menu.rs", /MenuAction::Help => ask\(.*\),/, "MenuAction::Help => Ok(()),"),
+      /application\/account\/menu\.rs:\d+: feature-action: MenuAction::Help of feature-account is answered with Ok and nothing is done/],
+    ["nobody takes the presses of the menu", rewrite(HOST_USE_CASES + "/account/menu.rs", /feature_account::menu::intent_action\(/, "nothing("), /the application has no use case that takes the presses of menu of feature-account/],
     ["the models surface draws another page", rewrite(HOST_USE_CASES + "/pages.rs", /Surface::Models => feature_models::view/, "Surface::Models => feature_account::view"), /surface-route: Surface::Models is answered with view of feature-account/],
     ["the models surface is pressed into another page", rewrite(HOST_USE_CASES + "/pages.rs", /self\.models_intent\(/, "self.settings_intent("), /surface-route: Surface::Models is answered with settings_intent of feature-settings/],
     ["the composer drops what was chosen", rewrite(input, /Ime::Commit\(text\) => self\.write_composed\(window, text\),/, "Ime::Commit(_) => {}"), /handle_ime does nothing with Ime::Commit in the text draft_focused finds/],

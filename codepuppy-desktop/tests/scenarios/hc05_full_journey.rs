@@ -90,7 +90,7 @@ fn a_setting_outlives_the_first_start(world: &World) {
 fn an_account_and_a_model_of_ones_own(world: &World, rt: &mut Runtime<WindowShell>) {
     go(rt, Surface::Account);
     sign_in(world, rt, "account/sign-in", "acct_h");
-    assert_eq!(value(rt, "account/balance"), yuan(100_000));
+    assert_eq!(balance(rt), yuan(100_000));
     go(rt, Surface::Models);
     press(rt, "models/picker");
     until(rt, "the platform's models", |rt| offers(rt, "models/picker-option-platform", "DeepSeek V4 Flash").is_some());
@@ -361,6 +361,8 @@ fn a_clear_waits_for_the_cloud_and_leaves_a_first_start(
         go(rt, Surface::Settings);
         press(rt, "settings/tab-general");
         press_only(rt, "settings/clear-data");
+        until(rt, "the question", |rt| element(rt, "app/clear-dialog:confirm").is_some());
+        press_only(rt, "app/clear-dialog:confirm");
         // The answer is all it can wait for once the last engine has ended.
         until(rt, "the end of the engines", |_| world.engine.state().open.is_empty());
         let until_then = Instant::now() + Duration::from_millis(300);

@@ -297,6 +297,8 @@ pub struct ExtensionsView {
     pub unserved_shell: Option<String>,
     /// The connectors that went on or off since the engine that runs was told.
     pub turned: Vec<ConnectorTurn>,
+    /// The ledger cannot be read: the packages are those read last, or none.
+    pub is_unreadable: bool,
 }
 
 impl ExtensionsView {
@@ -1884,6 +1886,7 @@ impl ExtensionsHost {
             skills: self.asked_skills.clone(),
             unserved_shell: self.unserved_shell.clone(),
             turned: self.turned.clone(),
+            is_unreadable: matches!(self.ledger, Ledger::Unavailable(_)),
         }
     }
 

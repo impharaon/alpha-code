@@ -2,9 +2,10 @@
 //! `account-epoch`, `credential-use`, `endpoint-routing`). Design §4.5.
 //!
 //! [`environments`] holds the locked `EnvironmentsV1` registry and the four-tier endpoint
-//! resolver; [`claims`] the typed account models; [`credentials`] the purpose-keyed, redacted
-//! credential tables; [`service`] the [`AccountService`] state machine with the account-epoch
-//! fence and the single-flight renewal coalescer; [`gateway`] the sign-in network need
+//! resolver; [`claims`] the typed account models; [`overview`] what the account has, for display;
+//! [`credentials`] the purpose-keyed, redacted credential tables; [`service`] the
+//! [`AccountService`] state machine with the account-epoch fence and the single-flight renewal
+//! coalescer; [`gateway`] the sign-in network need
 //! ([`AccountGateway`]) and the PKCE encoding; [`sealing`] the key-store need
 //! ([`CredentialSealer`]). The domain performs no I/O: time comes from a `ClockPort`, every
 //! durable write goes through [`Ports`], and `codepuppy-platform` implements the two needs.
@@ -14,6 +15,7 @@ pub mod claims;
 pub mod credentials;
 pub mod environments;
 pub mod gateway;
+pub mod overview;
 pub mod sealing;
 pub mod service;
 
@@ -43,6 +45,7 @@ pub use gateway::{
     AccountGateway, GatewayError, NONCE_BYTES, UnavailableAccountGateway, VERIFIER_BYTES, WalletSession, base64url,
     code_challenge,
 };
+pub use overview::{AccountOverview, ActivePlan, QuotaWindow};
 pub use sealing::{CredentialSealer, SealError, UnavailableSealer};
 pub use service::{
     AccountService, Applied, CredentialLease, ModelAccess, PkceCallback, PkceExchange, PlatformModels, RefreshFailure,

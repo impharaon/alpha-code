@@ -80,6 +80,11 @@ impl UserFolders {
         Self { files, default_folder, recent: None }
     }
 
+    /// The folder of whoever is in no project.
+    pub(super) const fn default_folder(&self) -> Option<&CanonicalDirectory> {
+        self.default_folder.as_ref()
+    }
+
     /// The folders of the last look at what is stored.
     pub(super) fn know(&mut self, recent: Vec<CanonicalDirectory>) {
         self.recent = Some(recent);

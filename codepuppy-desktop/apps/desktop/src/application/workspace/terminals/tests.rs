@@ -124,6 +124,22 @@ fn stale(host: &DesktopHost, windows: &[WindowId]) -> Vec<bool> {
     windows.iter().map(|window| host.is_stale(*window)).collect()
 }
 
+/// As in the released client, whose Chinese windows say so too.
+#[test]
+fn a_terminal_has_one_name_in_every_language() {
+    let (host, _) = host("names");
+    let window = host.open_window_with(Surface::Workspace, codepuppy_ui::Locale::ZhCn, None).window();
+    let leases = [(); 2].map(|()| terminal(&host, window));
+    let shown = || crate::application::workspace::tests::props(&host, window).terminals;
+    assert_eq!(shown().iter().map(|tab| &*tab.title).collect::<Vec<_>>(), ["Terminal 1", "Terminal 2"]);
+    let first = host.window_leases(window).into_iter().find(|lease| lease.lease_id == leases[0]).unwrap();
+    host.workspace_action(window, WorkspaceAction::CloseTerminal { lease: first }).unwrap();
+    terminal(&host, window);
+    let mut titles: Vec<_> = shown().into_iter().map(|tab| tab.title).collect();
+    titles.sort();
+    assert_eq!(titles, ["Terminal 1", "Terminal 2"], "a free number is taken again");
+}
+
 /// The page is drawn after the press on a new terminal, and only then says how much room there is. The program
 /// is there from the start in the size of its window; one that could not be told of another, because its
 /// terminal was not set up yet, is told as soon as it writes something.

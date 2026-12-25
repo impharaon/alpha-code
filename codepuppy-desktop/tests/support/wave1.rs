@@ -32,7 +32,8 @@ use codepuppy_ui::Locale;
 use codepuppy_ui::host::Runtime;
 
 use crate::support::{
-    PLATFORM, TempRoot, catalog, environment, host_of, press, refresh, workspace, write_engine_models,
+    PLATFORM, TempRoot, catalog, environment, host_of, refresh, settle_writes, start_sign_in, workspace,
+    write_engine_models,
 };
 
 /// `support::clock()` starts here; issued tokens stay valid for an hour past it.
@@ -227,7 +228,8 @@ pub fn start(composition: &Composition, gateway: &Arc<ScriptedGateway>, extras: 
 /// authorize page received.
 pub fn browser_sign_in(rt: &mut Runtime<WindowShell>, gateway: &ScriptedGateway, button: &str, code: &str) {
     let opened = gateway.authorized.lock().unwrap().len();
-    press(rt, button);
+    start_sign_in(rt, button);
+    settle_writes(rt);
     assert_eq!(gateway.authorized.lock().unwrap().len(), opened + 1, "{button} opened the authorize page");
     let (_, nonce, challenge) = gateway.last_authorized();
     let outcome = host_of(rt).ingest_deep_link(&format!("codepuppy://auth/callback?state={nonce}&code={code}"));

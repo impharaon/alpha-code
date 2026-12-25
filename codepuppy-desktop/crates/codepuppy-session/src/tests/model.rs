@@ -66,7 +66,7 @@ fn begin(sessions: &mut SessionService, prepared: PreparedPrompt) -> PromptSubmi
 }
 
 fn admitted() -> PromptReceipt {
-    PromptReceipt { admission: PromptAdmission::Admitted, probed: None }
+    PromptReceipt::from(PromptAdmission::Admitted)
 }
 
 #[test]
@@ -205,7 +205,7 @@ fn a_late_answer_settles_the_chat_it_is_for_and_not_the_next_new_chat() {
             sessions.apply(Command::EditDraft { key: slot.clone(), text: String::from("another") }).unwrap();
             pick(&mut sessions, &slot, PRO, None);
             let answer = if refused { definite(DefiniteSendError::InvalidRequest) } else { PromptAdmission::Admitted };
-            let receipt = PromptReceipt { admission: answer, probed: None };
+            let receipt = PromptReceipt::from(answer);
             let outcome = sessions.settle_prompt_submission(&sent.message_id, receipt).unwrap();
             assert_eq!(matches!(outcome, SubmitOutcome::Rejected { .. }), refused);
             assert_eq!(sessions.take_started_chats(), [], "no window is taken out of the new chat");
@@ -231,7 +231,7 @@ fn an_unknown_outcome_binds_the_model_and_a_refusal_does_not() {
         let slot = key(1, None);
         let prepared = prepare(&mut sessions, &slot, "one", FLASH, None, &ids);
         let sent = begin(&mut sessions, prepared);
-        sessions.settle_prompt_submission(&sent.message_id, send_prepared(&engine, &sent)).unwrap();
+        sessions.settle_prompt_submission(&sent.message_id, send_prepared(&engine, &sent, None)).unwrap();
         assert_eq!(sessions.snapshot().bound_model(&slot).map(|(model, _)| model.clone()), bound);
         assert_eq!(sessions.snapshot().drafts[&slot].text, "one");
     }

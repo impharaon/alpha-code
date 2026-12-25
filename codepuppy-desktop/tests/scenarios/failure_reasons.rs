@@ -820,8 +820,8 @@ fn a_file_that_could_not_be_attached_says_why_and_keeps_its_path() {
     fill(&mut rt, COMPOSER, "typed before");
     let field = feature_conversation::ATTACHMENT_INPUT;
     let mends: [(&str, Message, &dyn Fn()); 3] = [
-        ("later.txt", Message::WorkspaceFileGone, &|| write(&folder.join("later.txt"), b"here")),
-        ("closed.mp3", Message::WorkspaceFileNoPermission, &|| allow(&folder.join("closed.mp3"), 0o600)),
+        ("later.txt", Message::ConversationFileGone, &|| write(&folder.join("later.txt"), b"here")),
+        ("closed.mp3", Message::ConversationFileNoPermission, &|| allow(&folder.join("closed.mp3"), 0o600)),
         ("pipe.txt", Message::ConversationAttachmentUnusable, &|| {
             std::fs::remove_file(&pipe).unwrap();
             write(&pipe, b"a file now");
@@ -834,8 +834,8 @@ fn a_file_that_could_not_be_attached_says_why_and_keeps_its_path() {
         assert_eq!(chips(&rt), attached);
         fill(&mut rt, field, name);
         press(&mut rt, feature_conversation::ATTACH);
-        until(&mut rt, "a reason", |rt| failure(rt).is_some());
-        assert_eq!(failure(&rt), Some(reason), "{name}");
+        until(&mut rt, "a reason", |rt| label_of(rt, WINDOW_ERROR_KEY).is_some());
+        assert_eq!(label_of(&rt, WINDOW_ERROR_KEY), Some(I18nCatalog::new(Locale::EnUs).filled(reason, name)));
         assert_eq!((value(&rt, field).as_str(), value(&rt, COMPOSER).as_str()), (name, "typed before"));
         mend();
         press(&mut rt, feature_conversation::ATTACH);

@@ -332,11 +332,14 @@ where
             let shown = TerminalParts { label, preedit: preedit.as_deref(), has_focus: *has_focus, foot };
             terminal_screen(key, view, &shown, theme, dispatch)
         }
-        Node::NativeRegion { key } => {
+        Node::NativeRegion { key } | Node::NativePage { key } => {
             let (dispatch, region, slots) = (Rc::clone(dispatch), *key, parts.slots.cloned());
-            let place = el().key(region).role(Role::Group.aria()).w_full();
-            // It has the height its place leaves; where that has none to give, one of its own.
-            let place = place.grow(1.0).flex_basis(NATIVE_REGION_HEIGHT).min_h(0.0).shrink();
+            let place = el().key(region).role(Role::Group.aria()).w_full().grow(1.0).min_h(0.0);
+            let place = match node {
+                Node::NativePage { .. } => place,
+                // It has the height its place leaves; where that has none to give, one of its own.
+                _ => place.flex_basis(NATIVE_REGION_HEIGHT).shrink(),
+            };
             let place = match &slots {
                 Some(slots) => place.native_view(&slots.container(region)),
                 None => place,

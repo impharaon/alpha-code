@@ -19,17 +19,20 @@ pub struct DataColumn {
     pub is_end: bool,
     pub is_sortable: bool,
     pub is_muted: bool,
+    pub is_tabular: bool,
 }
 
 impl DataColumn {
     /// The column of the buttons has no head: `String::new()`.
     pub fn new(label: impl Into<ChoiceLabel>) -> DataColumn {
-        DataColumn { label: label.into(), is_end: false, is_sortable: false, is_muted: false }
+        DataColumn { label: label.into(), is_end: false, is_sortable: false, is_muted: false, is_tabular: false }
     }
 
     with! {
         /// Numbers and buttons: at the right end, each digit as wide as the others.
         fn end() => is_end = true;
+        /// Dates and times: each digit as wide as the others.
+        fn digits() => is_tabular = true;
         /// A press on its head sorts the rows by it: up, down, and as the page gave them.
         fn sortable() => is_sortable = true;
         /// What is seldom read: its words are quiet.
@@ -192,8 +195,10 @@ impl DataTable {
         for (at, column) in self.columns.iter().enumerate() {
             let cell = cells.next().unwrap_or_default();
             let ink = if column.is_muted { Ink::Muted } else { Ink::Primary };
-            let words =
-                cell.words.map(|words| Text::new(format!("{line}:words{at}"), words).ink(ink).one_line().into());
+            let words = cell.words.map(|words| {
+                let words = Text::new(format!("{line}:words{at}"), words).ink(ink).one_line();
+                if column.is_tabular { words.digits().into() } else { words.into() }
+            });
             let nodes = words.into_iter().chain(cell.nodes).collect();
             self.places.push(Stack::row(format!("{line}:cell{at}")).children(nodes).into());
             values.push(cell.sort_by);
@@ -263,12 +268,11 @@ impl DataTable {
         let cells = (0..self.rows.len()).map(|row| {
             let cell = self.cell(row, column);
             let words = cell.children().first().and_then(|node| <&Text>::try_from(node).ok());
-            known(
-                cell.key(),
-                words.map(|text| draw.say(&text.words)).unwrap_or_default(),
-                TextSize::Label,
-                Weight::Regular,
-            )
+            let said = words.map(|text| draw.say(&text.words)).unwrap_or_default();
+            let is_tabular = self.columns[column].is_tabular;
+            // Digits that are all as wide as one another are as wide as a zero.
+            let said = if is_tabular { said.replace(|letter: char| letter.is_ascii_digit(), "0") } else { said };
+            known(cell.key(), said, TextSize::Label, Weight::Regular)
         });
         cells.fold(head, f32::max).ceil() + 1.0
     }
@@ -334,8 +338,9 @@ fn placed(draw: &Draw<'_>, key: &str, inner: El, column: usize, facts: &DataColu
             tx.live_only();
         }
     });
-    let width = widths[column];
-    let cell = row().column_index(column + 1).flex_basis(width + 2.0 * SIDE).grow(width).px(SIDE).py(3.0);
+    // What is left is shared out by how wide the columns are with their sides, as a browser does.
+    let width = widths[column] + 2.0 * SIDE;
+    let cell = row().column_index(column + 1).flex_basis(width).grow(width).px(SIDE).py(3.0);
     let cell = cell.items_center().child(inner);
     if facts.is_end { cell.justify_end() } else { cell }
 }
@@ -405,7 +410,8 @@ impl Part for DataTable {
                 .child(draw.beside_buttons(row()).children(words))
                 .children(buttons(FOOTER))
         });
-        let card = col().key(&*self.key).w_full().radius(radius::LG).clip_rounded(radius::LG);
+        // The line has a place of its own around the rows.
+        let card = col().key(&*self.key).w_full().px(1.0).py(1.0).radius(radius::LG).clip_rounded(radius::LG);
         let card = outlined(card.fill(palette.panel_background.color()), palette.border);
         // What scrolls sideways is at least as wide as its place unless it says how wide it is itself.
         let rows = col().key(format!("{}:rows", self.key)).w_full().scroll_x().child(col().child(table));

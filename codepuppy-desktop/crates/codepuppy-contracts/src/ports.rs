@@ -146,6 +146,13 @@ impl TimestampedIdMint {
         Self { boot: format!("{millis:012x}_{boot_nonce:016x}"), next: AtomicU64::new(0) }
     }
 
+    /// Whether `id` has the form of the ones minted here: no part of an id of the engine's own says which boot
+    /// it is of.
+    pub fn is_formed_here(id: &str) -> bool {
+        let parts: Vec<&str> = id.split('_').skip(1).collect();
+        matches!(parts.as_slice(), [millis, nonce, count] if (millis.len(), nonce.len(), count.len()) == (12, 16, 12))
+    }
+
     fn take(&self) -> u64 {
         self.next.fetch_add(1, Ordering::SeqCst).saturating_add(1)
     }
@@ -231,10 +238,14 @@ mod tests {
         assert!(earlier.mint_session_id().unwrap().as_str().starts_with("ses_"));
         assert!(earlier.mint_message_id().unwrap().as_str().starts_with("msg_"));
         assert!(earlier.mint_part_id().unwrap().as_str().starts_with("prt_"));
+        assert!(TimestampedIdMint::is_formed_here(earlier.mint_message_id().unwrap().as_str()));
+        for of_the_engine in ["msg_01a2961cce80KbNf3c0hQ1w2E3", "msg_1", "msg_01a2961cce80_x_y"] {
+            assert!(!TimestampedIdMint::is_formed_here(of_the_engine), "{of_the_engine}");
+        }
         let third = earlier.mint_request_id().unwrap();
-        assert!(third.as_str().ends_with("_000000000004"));
+        assert!(third.as_str().ends_with("_000000000005"));
         assert!(later.mint_request_id().unwrap().as_str() > third.as_str());
-        assert_eq!(earlier.mint_window_id(), WindowId::new(5));
+        assert_eq!(earlier.mint_window_id(), WindowId::new(6));
         assert_eq!(
             TimestampedIdMint::new(-5, 9).mint_request_id().unwrap().as_str(),
             "req_000000000000_0000000000000009_000000000001"

@@ -80,10 +80,10 @@ fn what_is_typed_before_the_texts_are_read_goes_first() {
 fn only_what_is_not_on_its_way_is_kept() {
     let ids = SequentialIdMint::default();
     let chat = key(1, Some("ses_1"));
-    let refused = PromptReceipt { admission: definite(DefiniteSendError::Conflict), probed: None };
+    let refused = PromptReceipt::from(definite(DefiniteSendError::Conflict));
     let unknown =
-        PromptReceipt { admission: ambiguous(AmbiguousCause::Transport), probed: Some(ReconcileOutcome::StillUnknown) };
-    let admitted = PromptReceipt { admission: PromptAdmission::Admitted, probed: None };
+        PromptReceipt { probed: Some(ReconcileOutcome::StillUnknown), ..ambiguous(AmbiguousCause::Transport).into() };
+    let admitted = PromptReceipt::from(PromptAdmission::Admitted);
     for (receipt, then) in [(refused, Some("said")), (unknown, Some("said")), (admitted, None)] {
         let mut sessions = run_with(UnsentTexts::default());
         write(&mut sessions, &chat, "said");
@@ -109,9 +109,84 @@ fn only_what_is_not_on_its_way_is_kept() {
     let message = sent.submission().message_id.clone();
     sessions.begin_prompt_submission(sent);
     write(&mut sessions, &chat, "said and more");
-    let admitted = PromptReceipt { admission: PromptAdmission::Admitted, probed: None };
+    let admitted = PromptReceipt::from(PromptAdmission::Admitted);
     sessions.settle_prompt_submission(&message, admitted).unwrap();
     assert_eq!(kept(&sessions).of(chat.session.as_ref()), Some("said and more"));
+}
+
+/// Two windows write in the same chat. What becomes of a message of the one is no word about what was typed in the
+/// other since, before it was sent as well as while it was on its way.
+#[test]
+fn what_becomes_of_a_message_ends_no_newer_text() {
+    let ids = SequentialIdMint::default();
+    let (first, second) = (key(1, Some("ses_1")), key(2, Some("ses_1")));
+    let unknown =
+        PromptReceipt { probed: Some(ReconcileOutcome::StillUnknown), ..ambiguous(AmbiguousCause::Transport).into() };
+    let refused = PromptReceipt::from(definite(DefiniteSendError::Conflict));
+    for (receipt, text) in [
+        (PromptReceipt::from(PromptAdmission::Admitted), "newer"),
+        (refused, "newer"),
+        (unknown, "newer"),
+        // The same words, and yet they are not what was sent.
+        (PromptReceipt::from(PromptAdmission::Admitted), "said"),
+    ] {
+        for before_it_is_sent in [true, false] {
+            let mut sessions = run_with(UnsentTexts::default());
+            write(&mut sessions, &first, "said");
+            if before_it_is_sent {
+                write(&mut sessions, &second, text);
+            }
+            let sent = sessions.prepare_prompt_submission(&first, dir(), PromptOrigin::Composer, &ids).unwrap();
+            let message = sent.submission().message_id.clone();
+            sessions.begin_prompt_submission(sent);
+            if !before_it_is_sent {
+                write(&mut sessions, &second, text);
+            }
+            assert_eq!(kept(&sessions).of(first.session.as_ref()), Some(text), "{receipt:?}");
+            sessions.settle_prompt_submission(&message, receipt.clone()).unwrap();
+            assert_eq!(kept(&sessions).of(first.session.as_ref()), Some(text), "{receipt:?}");
+            assert_eq!(sessions.snapshot().drafts[&second].text, text);
+        }
+    }
+
+    // Every window has a new chat of its own, and one of them has the text of it on the disk.
+    let mut sessions = run_with(UnsentTexts::default());
+    write(&mut sessions, &key(1, None), "first");
+    let sent = sessions.prepare_prompt_submission(&key(1, None), dir(), PromptOrigin::Composer, &ids).unwrap();
+    let message = sent.submission().message_id.clone();
+    sessions.begin_prompt_submission(sent);
+    write(&mut sessions, &key(2, None), "another idea");
+    sessions.settle_prompt_submission(&message, PromptAdmission::Admitted.into()).unwrap();
+    assert_eq!(kept(&sessions).of(None), Some("another idea"));
+}
+
+/// A text a window was given is the one that was typed: sent from there it does not come back.
+#[test]
+fn a_text_that_was_given_to_another_window_ends_as_it_is_sent_there() {
+    let engine = ScriptedEngine::new([], ReconcileOutcome::Absent);
+    let ids = SequentialIdMint::default();
+    let mut sessions = run_with(UnsentTexts::default());
+    let (first, second) = (key(1, Some("ses_1")), key(2, Some("ses_1")));
+    write(&mut sessions, &first, "said");
+    assert_eq!(shown(&mut sessions, &second), "said");
+    sessions.submit_prompt(&second, dir(), PromptOrigin::Composer, &engine, &ids).unwrap();
+    assert_eq!(kept(&sessions).of(first.session.as_ref()), None);
+}
+
+/// A deleted chat takes along what was typed in it, and what a window that still has it says later. One that was
+/// put away keeps it.
+#[test]
+fn a_deleted_chat_keeps_no_text() {
+    let mut sessions = run_with(UnsentTexts::default());
+    let (first, second) = (key(1, Some("ses_1")), key(1, Some("ses_2")));
+    write(&mut sessions, &first, "said to nobody");
+    write(&mut sessions, &second, "half a thought");
+    sessions.apply(Command::ChatGone { session: session("ses_1"), is_deleted: true }).unwrap();
+    sessions.apply(Command::ChatGone { session: session("ses_2"), is_deleted: false }).unwrap();
+    assert_eq!(kept(&sessions).of(first.session.as_ref()), None);
+    write(&mut sessions, &first, "too late");
+    let texts = kept(&sessions);
+    assert_eq!((texts.of(first.session.as_ref()), texts.of(second.session.as_ref())), (None, Some("half a thought")));
 }
 
 /// The first message of a new chat takes nothing back into the next new one, and what is typed after it is
@@ -132,7 +207,7 @@ fn a_new_chat_that_starts_takes_its_text_along() {
     sessions.begin_prompt_submission(sent);
     write(&mut sessions, &slot, "and one more thing");
     assert_eq!(kept(&sessions).of(None), Some("and one more thing"));
-    let admitted = PromptReceipt { admission: PromptAdmission::Admitted, probed: None };
+    let admitted = PromptReceipt::from(PromptAdmission::Admitted);
     sessions.settle_prompt_submission(&message, admitted).unwrap();
     let next = kept(&sessions);
     assert_eq!((next.of(None), next.of(started.as_ref())), (None, Some("and one more thing")));

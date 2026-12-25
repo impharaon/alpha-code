@@ -28,17 +28,25 @@ mod support;
 #[path = "../support/wave2.rs"]
 mod wave2;
 
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use candidate::*;
 use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, ScheduleSpec};
-use codepuppy_contracts::entities::AutomationId;
+use codepuppy_contracts::entities::{AutomationId, InstallScope};
 use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_contracts::ports::ClockPort;
-use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
-use codepuppy_ui::host::{ElementInfo, Env, Runtime, write_png};
-use codepuppy_ui::{DiffPress, Locale, diff_part_key};
+use codepuppy_desktop::bindings::dialog::{CLEAR_CONFIRM_KEY, CONFIRM_KEY};
+use codepuppy_desktop::bindings::gone::GONE_KEY;
+use codepuppy_desktop::bindings::palette::PALETTE;
+use codepuppy_desktop::{DesktopHost, Surface, WALLET_SIZE, WindowShell};
+use codepuppy_storage::packages_db::{DesiredState, PackageKey};
+use codepuppy_ui::components::palette_row_key;
+use codepuppy_ui::frame::ACCOUNT_KEY;
+use codepuppy_ui::host::{ElementInfo, Env, Key, Mods, Runtime, write_png};
+use codepuppy_ui::{Command, DiffPress, Locale, diff_part_key};
 use entrypoints::*;
 use feature_automation::FeatureAction as AutomationAction;
 use feature_conversation::{COMPOSER, TIER_BUTTON};
@@ -47,7 +55,9 @@ use production::CountingKeys;
 use serde_json::json;
 use support::*;
 
-const PAGES: [&str; 14] = [
+/// `clear-credentials`, `clear-data` and `tooltip` are not among those of `shot.ts`: the released client asks the
+/// first two in a box of the system, which no page has.
+const PAGES: [&str; 34] = [
     "home",
     "chat",
     "composer",
@@ -55,13 +65,33 @@ const PAGES: [&str; 14] = [
     "approval",
     "settings",
     "account",
+    "account-signed-out",
+    "account-used-up",
+    "account-bills",
+    "account-loading",
+    "account-failed",
+    "account-menu",
+    "wallet-loading",
+    "wallet-failed",
+    "wallet-sign-in",
     "extensions",
+    "extensions-installed",
     "automations",
+    "chat-menu",
+    "rename",
+    "delete",
+    "search",
+    "search-found",
+    "gone",
+    "zoomed",
     "files",
     "changes",
     "terminal",
     "preview",
     "code",
+    "clear-credentials",
+    "clear-data",
+    "tooltip",
 ];
 
 /// The pages of the rail, beside a chat whose model changed two files.
@@ -77,6 +107,21 @@ const COMMAND: &str = "ls -la";
 const ANSWER: &str = "文件夹里只有一份 **notes.txt**。这份周报说明了三件事：\n\n1. 原生窗口已经画出来\n2. 输入法可以组字\n3. 明暗两种外观都看过\n\n```bash\ncat notes.txt\n```";
 const WRITTEN: [&str; 2] = ["把三件事改成一段话，语气平实一点，", "最后补一句下周要做什么。"];
 const DAILY: &str = "每天汇总周报";
+/// What `account-used-up` and `account-bills` paid for: how many days ago, the kind, the action and the amount.
+const SPENT: [(i64, &str, Option<&str>, i64); 12] = [
+    (0, "usage_settled", Some("model.invoke.chat"), -1250),
+    (0, "usage_settled", Some("tool.image_generate"), -320),
+    (0, "allowance_consumed", Some("model.invoke.chat"), -8),
+    (1, "usage_settled", Some("model.invoke.chat"), -460),
+    (1, "usage_settled", Some("tool.web_search"), -30),
+    (2, "usage_settled", Some("model.invoke.chat"), -2100),
+    (3, "usage_settled", Some("tool.vision"), -540),
+    (4, "usage_settled", Some("model.invoke.chat"), -980),
+    (4, "refund_applied", None, 200),
+    (5, "usage_settled", Some("tool.web_fetch"), -75),
+    (6, "usage_settled", Some("model.invoke.chat"), -1310),
+    (6, "payment_credited", None, 10_000),
+];
 
 /// What the model changed in `src/summary.ts`: a line begins with ` `, `-` or `+`. It and the files are those of
 /// `packages/ui-mac/test-visual/released/rail.ts`.
@@ -159,6 +204,9 @@ fn main() {
     }
     let at = |name: &str| TempRoot::borrowed(folder.join(name), BuildChannel::Dev);
     let world = World::over(at("data"), at("weekly-report"), CountingKeys::kept_in(folder.join("key-store")));
+    // The time zone of the released side.
+    world.clock.move_to_offset(480);
+    has_the_account_of_the_released_side(&world, page);
     publish_catalog(&world.platform);
     let clock = world.clock.clone();
     let machine = Machine::behind(Gateway::start(&world.platform), world, &folder, clock, 0);
@@ -168,18 +216,73 @@ fn main() {
 
     app.begins(look == "dark");
     app.shows(page);
-    // The pointer is where the last press was, and what turns there has ended.
-    app.rt.pointer_move(1.0, 1.0);
-    refresh(&mut app.rt);
-    app.rt.settle_all();
-    app.rt.frame(1.0);
-    let (width, height, rgba) = picture::pixels(&mut app.rt, SIZE, SCALE);
-    write_png(Path::new(out), width, height, &rgba).unwrap();
-    let drawn: Vec<String> = app.rt.elements().iter().filter_map(measured).collect();
-    std::fs::write(Path::new(out).with_extension("txt"), drawn.join("\n") + "\n").unwrap();
+    // The pointer goes where nothing answers to it, and what it left has the time to fade.
+    if page != "tooltip" {
+        app.rt.pointer_move(SIZE.0 / 2.0, 2.0);
+    }
+    for _ in 0..30 {
+        app.rt.frame(1.0 / 30.0);
+    }
+    if page == "account-loading" {
+        app.rt.settle_all();
+    } else {
+        refresh(&mut app.rt);
+    }
+    if page.starts_with("wallet-") {
+        // It has a window of its own.
+        let mut wallet = host.open_wallet().unwrap().headless(Env::new(false, SCALE));
+        for _ in 0..30 {
+            wallet.frame(1.0 / 30.0);
+        }
+        wallet.settle_all();
+        draw(&mut wallet, WALLET_SIZE, Path::new(out));
+    } else {
+        draw(&mut app.rt, SIZE, Path::new(out));
+    }
     machine.world.nothing_left_this_computer();
     host.shutdown(Duration::from_secs(20));
     println!("{out}");
+}
+
+/// Writes what `rt` shows, and beside it where everything of it is.
+fn draw<S: 'static>(rt: &mut Runtime<S>, size: (f32, f32), out: &Path) {
+    let (width, height, rgba) = picture::pixels(rt, size, SCALE);
+    write_png(out, width, height, &rgba).unwrap();
+    let drawn: Vec<String> = rt.elements().iter().filter_map(measured).collect();
+    std::fs::write(out.with_extension("txt"), drawn.join("\n") + "\n").unwrap();
+}
+
+/// What the account service of `world` says of the account `page` is about.
+fn has_the_account_of_the_released_side(world: &World, page: &str) {
+    let mut state = world.platform.state();
+    let is_used_up = ["account-used-up", "account-bills"].contains(&page);
+    let (used, resets_in) = if is_used_up { (100, 300) } else { (38, 5000) };
+    state.summary["plan"]["name"] = json!("专业版");
+    state.summary["plan"]["window7d"] = json!({ "usedCredits": used, "limitCredits": 100, "resetsInMin": resets_in });
+    let tokens = if page == "account-menu" { vec![3, 5, 4, 8, 6, 2, 1, 7, 9, 6, 5, 8, 4, 2] } else { Vec::new() };
+    let day =
+        |(at, tokens): (usize, i64)| json!({ "date": format!("2026-12-{:02}", at + 9), "tokens": tokens * 1_000_000 });
+    state.summary["usage"]["todayTokens"] = json!(if tokens.is_empty() { 0 } else { 1_900_000 });
+    state.summary["usageSeries"] = tokens.into_iter().enumerate().map(day).collect();
+    let paid = [(1, "payment_credited", None, 100_000)];
+    let spent: &[(i64, &str, Option<&str>, i64)] = if is_used_up { &SPENT } else { &paid };
+    let lines = spent.iter().enumerate().map(|(at, (ago, kind, action, amount))| {
+        let mut line = sample(LEDGER_PAGE)["transactions"][0].take();
+        line["seq"] = json!(spent.len() - at);
+        line["op_id"] = json!(format!("o{at}"));
+        line["reservation_id"] = json!(format!("r{at}"));
+        line["kind"] = json!(kind);
+        line["domain"] = json!(if *kind == "allowance_consumed" { "allowance" } else { "wallet" });
+        line["amount"] = json!(amount);
+        let minutes = ago * 24 * 60 + if is_used_up { i64::try_from(at).unwrap() } else { 0 };
+        line["created_at"] = json!(NOW - minutes * 60_000);
+        line["action_id"] = json!(action);
+        if action.is_none() {
+            line.as_object_mut().unwrap().remove("action_id");
+        }
+        line
+    });
+    state.ledger["transactions"] = lines.collect();
 }
 
 /// Where an element is that says something or can be used, its role, its key and what it says.
@@ -260,16 +363,129 @@ impl App<'_> {
                 self.until("the models", |rt| offers(rt, "models/picker-option-platform", FLASH).is_some());
             }
             "settings" => go(&mut self.rt, Surface::Settings),
-            "account" => go(&mut self.rt, Surface::Account),
+            "account" | "account-used-up" => go(&mut self.rt, Surface::Account),
+            "account-bills" => {
+                go(&mut self.rt, Surface::Account);
+                self.rt.wheel(800.0, 500.0, -4000.0);
+                self.rt.frame(1.0 / 60.0);
+                self.rt.settle_all();
+            }
+            "account-menu" => press(&mut self.rt, ACCOUNT_KEY),
+            "account-signed-out" | "account-loading" | "account-failed" => self.is_signed_out(page),
+            "wallet-loading" | "wallet-failed" | "wallet-sign-in" => {
+                let (session, renewal) = ("POST /api/auth/desktop-session", "POST /auth/token");
+                let refused: &[(&str, u16)] = match page {
+                    "wallet-failed" => &[(session, 500)],
+                    "wallet-sign-in" => &[(session, 401), (renewal, 400)],
+                    _ => &[],
+                };
+                let refused = refused.iter().map(|(line, status)| ((*line).to_owned(), *status));
+                self.machine.world.platform.state().account_errors.extend(refused);
+                go(&mut self.rt, Surface::Account);
+                self.press("account/top-up");
+                self.until("its answer", |rt| host_of(rt).pending_background_jobs() == 0);
+            }
             "extensions" => {
                 go(&mut self.rt, Surface::Customization);
                 self.press("customization/tab-connectors");
                 self.press("customization/refresh");
                 self.until("the catalog", |rt| !entries(rt, "customization/catalog").is_empty());
             }
+            "extensions-installed" => {
+                self.installs();
+                go(&mut self.rt, Surface::Customization);
+                self.until("the packages", |rt| says(rt, "开发工具包") && !says(rt, "正在生效"));
+            }
             "automations" => self.automates(),
+            "chat-menu" => self.chat_menu(None),
+            "rename" => self.chat_menu(Some("重命名")),
+            "delete" => self.chat_menu(Some("删除")),
+            "gone" => self.goes_back_to_a_deleted_chat(),
+            "clear-credentials" | "clear-data" => {
+                go(&mut self.rt, Surface::Settings);
+                self.press(&format!("settings/{page}"));
+                self.until("the question", |rt| element(rt, CLEAR_CONFIRM_KEY).is_some());
+                self.until("how much it is", |rt| page == "clear-credentials" || says(rt, "将删除约"));
+            }
+            "tooltip" => {
+                let (x, y) = self.rt.find(Surface::Conversation.tab_key()).unwrap();
+                self.rt.pointer_move(x, y);
+                for _ in 0..90 {
+                    self.rt.frame(1.0 / 60.0);
+                }
+            }
+            "zoomed" => {
+                self.chats();
+                key(&mut self.rt, Key::Command('='), Mods::CMD);
+            }
+            "search" | "search-found" => {
+                self.chats();
+                key(&mut self.rt, Key::Command('k'), Mods::CMD);
+                if page == "search-found" {
+                    type_text(&mut self.rt, "notes");
+                    let found = palette_row_key(PALETTE, 0);
+                    self.until("the file", |rt| label_of(rt, &found).is_some_and(|name| name.starts_with("notes.txt")));
+                }
+            }
             _ => self.looks_beside(page),
         }
+    }
+
+    /// The page of the account without one, or right after a sign-in the account service does not answer.
+    fn is_signed_out(&mut self, page: &str) {
+        sign_out_by_menu(&mut self.rt);
+        self.until("the sign-out", |rt| production::account_of(host_of(rt)).is_none());
+        go(&mut self.rt, Surface::Account);
+        let world = &self.machine.world;
+        match page {
+            "account-failed" => {
+                let lost = ["GET /v1/account/summary", "GET /v1/billing/transactions"].map(|line| (line.to_owned(), 0));
+                world.platform.state().account_errors.extend(lost);
+                sign_in(world, &mut self.rt, "account/sign-in", "acct_screen");
+            }
+            "account-loading" => {
+                world.platform.state().account_reads = Some(Arc::new(StepGate::default()));
+                press(&mut self.rt, "account/sign-in");
+                let state = world.browser.last_state();
+                let link = format!("codepuppy://auth/callback?state={state}&code=code-acct_screen");
+                self.host().ingest_deep_link(&link).unwrap();
+                self.until("the page", |rt| element(rt, "account/spend:loading").is_some());
+            }
+            _ => {}
+        }
+    }
+
+    /// Opens the menu of the chat in the sidebar, and presses the entry `words` in it.
+    fn chat_menu(&mut self, words: Option<&str>) {
+        self.chats();
+        self.opens_chat_menu(words);
+    }
+
+    fn opens_chat_menu(&mut self, words: Option<&str>) {
+        let named = |rt: &Runtime<WindowShell>, words: &str| {
+            let named = |info: &ElementInfo| info.accessible_name.as_deref() == Some(words);
+            rt.elements().into_iter().find(named).and_then(|info| info.key)
+        };
+        self.until("the chat in the list", |rt| named(rt, "对话操作").is_some());
+        let menu = named(&self.rt, "对话操作").unwrap();
+        press_only(&mut self.rt, &menu);
+        refresh(&mut self.rt);
+        if let Some(words) = words {
+            let entry = named(&self.rt, words).unwrap();
+            press_only(&mut self.rt, &entry);
+            refresh(&mut self.rt);
+        }
+    }
+
+    /// The chat is deleted from another one, and the window goes back to it.
+    fn goes_back_to_a_deleted_chat(&mut self) {
+        self.chats();
+        key(&mut self.rt, Key::Command('n'), Mods::CMD);
+        self.opens_chat_menu(Some("删除"));
+        self.press(CONFIRM_KEY);
+        self.until("the dialog is gone", |rt| element(rt, CONFIRM_KEY).is_none());
+        self.host().run_command(id_of(&self.rt), Command::GoBack).unwrap();
+        self.until("the page of a chat that is gone", |rt| element(rt, GONE_KEY).is_some());
     }
 
     /// One of [`RAIL_PAGES`].
@@ -320,6 +536,26 @@ impl App<'_> {
     fn chats(&mut self) {
         self.asks();
         self.until("the answer", |rt| says(rt, "输入法可以组字") && element(rt, "conversation/stop").is_none());
+    }
+
+    /// Three packages, one of them switched off.
+    fn installs(&mut self) {
+        let mut loaded = HashMap::new();
+        for (id, name, is_on) in
+            [("video", "音视频", true), ("github", "GitHub", true), ("dev-kit", "开发工具包", false)]
+        {
+            let mut package = packages::definition(id);
+            package["id"] = json!(format!("package:{id}"));
+            package["presentation"]["locales"]["zh"]["displayName"] = json!(name);
+            let mut install = packages::install(&package, false, false);
+            if !is_on {
+                install.desired_state = DesiredState::Disabled;
+            }
+            self.host().install_package(&install).unwrap();
+            let key = PackageKey { id: install.package_id, scope: InstallScope::Global };
+            loaded.insert(key, packages::content(&package));
+        }
+        self.host().extensions_loaded(loaded);
     }
 
     /// Two automations, one of them paused, and a run of the other that has ended.

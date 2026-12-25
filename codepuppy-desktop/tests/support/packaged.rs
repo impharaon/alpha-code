@@ -3,6 +3,7 @@
 //! scene need no order among them.
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
@@ -24,7 +25,6 @@ use codepuppy_session::timeline::ExecutionStatus;
 use codepuppy_ui::host::{Env, Key, Mods, Runtime};
 use codepuppy_ui::{Message, action_list_key};
 use feature_conversation::{CHATS, CHATS_BUTTON, COMPOSER, STOP, TIER_BADGE, TIER_BUTTON};
-use feature_models::SEARCH_KEY;
 use feature_workspace::{TERMINAL_SCREEN_KEY, WorkspaceTab};
 use serde_json::{Value, json};
 
@@ -42,6 +42,7 @@ pub struct Bench {
     pub machine: Machine,
     pub beside: PathBuf,
     pub files: AtomicU32,
+    time: Cell<Instant>,
     _data: TempRoot,
 }
 
@@ -57,7 +58,19 @@ impl Bench {
         with.map_or(0, |turn| turn.texts("user").iter().filter(|said| said.contains(text)).count())
     }
 
+    /// The clock of the computer, which stands still for everything else, goes on by as much time as really passed.
+    /// Whoever follows a run of an automation looks at it again after a while.
+    pub fn time_passes(&self) {
+        let since = self.time.replace(Instant::now()).elapsed();
+        self.machine.world.clock.advance_millis(since.as_millis().try_into().unwrap());
+    }
+
     pub fn new(name: &str) -> Self {
+        Self::among(name, ToUpstream::start())
+    }
+
+    /// The same, where every connection that is let through ends at `upstream`.
+    pub fn among(name: &str, upstream: Arc<ToUpstream>) -> Self {
         let data = TempRoot::new(name, BuildChannel::Dev);
         std::fs::create_dir_all(data.path.join("data")).unwrap();
         let place = data.path.canonicalize().unwrap();
@@ -69,18 +82,20 @@ impl Bench {
             std::fs::create_dir_all(folder).unwrap();
         }
         let platform = Platform::start();
+        platform.state().models.push(String::from("gpt-6-luna"));
         let gateway = Gateway::start(&platform);
         let world = World::among(
             TempRoot::borrowed(place.join("data"), BuildChannel::Dev),
             TempRoot::borrowed(project, BuildChannel::Dev),
             CountingKeys::default(),
             platform,
-            ToUpstream::start(),
+            upstream,
         );
         let clock = world.clock.clone();
         let machine = Machine::behind(gateway, world, &place, clock, 0);
         assert_eq!(machine.source, "candidate", "{CANDIDATE_APP} has to name a packaged application");
-        Self { machine, beside, files: AtomicU32::new(0), _data: data }
+        let time = Cell::new(Instant::now());
+        Self { machine, beside, time, files: AtomicU32::new(0), _data: data }
     }
 }
 
@@ -221,8 +236,6 @@ impl<'a> Run<'a> {
     pub fn asks(&mut self, name: &str) {
         go(&mut self.rt, Surface::Models);
         press(&mut self.rt, "models/picker");
-        self.wait("the platform's models", |rt| node(rt, SEARCH_KEY).is_some());
-        fill(&mut self.rt, SEARCH_KEY, name);
         self.wait("the models", |rt| offers(rt, "models/picker-option-platform", name).is_some());
         choose(&mut self.rt, "models/picker-option-platform", name);
         go(&mut self.rt, Surface::Conversation);

@@ -246,6 +246,7 @@ fn a_run_that_is_cut_off_ends_and_the_next_one_starts() {
     let host = run.chat.host.clone();
     host.upsert_automation(task).unwrap();
     let phases = || {
+        bench.time_passes();
         host.poll_automation_schedule();
         host.automation_snapshot().unwrap().runs.iter().map(|run| run.phase.clone()).collect::<Vec<_>>()
     };

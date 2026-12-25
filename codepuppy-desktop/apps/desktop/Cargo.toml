@@ -294,6 +294,10 @@ name = "packaged_permissions"
 path = "../../tests/scenarios/packaged_permissions.rs"
 
 [[test]]
+name = "packaged_connections"
+path = "../../tests/scenarios/packaged_connections.rs"
+
+[[test]]
 name = "packaged_recovery"
 path = "../../tests/scenarios/packaged_recovery.rs"
 

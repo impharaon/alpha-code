@@ -2455,6 +2455,7 @@ messages! {
     ConversationQueuedSteering = "conversation.queued.steering" { zh: "正在插入", en: "Being inserted" }
     ConversationQueuedNow = "conversation.queued.now" { zh: "立即发送", en: "Send now" }
     ConversationQueuedRemove = "conversation.queued.remove" { zh: "移除", en: "Remove" }
+    ConversationQueuedTier = "conversation.queued.tier" { zh: "按「{}」运行", en: "Runs in {}" }
     ModelsListSearch = "models.list.search" { zh: "搜索模型 / 供应商", en: "Search models / providers" }
     ModelsListNone = "models.list.none" { zh: "无匹配模型", en: "No matching models" }
     ModelsListLoading = "models.list.loading" { zh: "正在加载模型目录…", en: "Loading model catalog…" }
@@ -2584,6 +2585,8 @@ messages! {
     StepFromThirdParty = "step.from.third-party" { zh: "第三方", en: "Third-party" }
     StepRanHere = "step.ran.here" { zh: "本机", en: "This computer" }
     StepRanInCloud = "step.ran.cloud" { zh: "云端", en: "Cloud" }
+    StepPayerUser = "step.payer.user" { zh: "自带密钥", en: "Your own key" }
+    StepModelInsteadOf = "step.model.instead-of" { zh: "未用 {}", en: "not {}" }
 
     ContextUsed = "context.used" { zh: "上下文", en: "Context" }
     ContextFilling = "context.filling" { zh: "上下文占用", en: "What fills the context" }

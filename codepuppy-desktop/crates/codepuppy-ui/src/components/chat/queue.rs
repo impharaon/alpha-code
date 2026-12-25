@@ -6,7 +6,7 @@ use super::super::draw::Draw;
 use super::super::layout::{TextSize, Weight};
 use super::super::menu::{Menu, MenuItem};
 use super::super::status::{Status, StatusMark};
-use super::super::{Button, ChoiceLabel, Fact, IconButton, Node, NodeKey, Part, Role, UiIntent};
+use super::super::{Button, ChoiceLabel, Fact, IconButton, Node, NodeKey, OptionalLabel, Part, Role, UiIntent};
 use crate::i18n::Message;
 use crate::icons::IconName;
 use crate::tokens::radius;
@@ -16,6 +16,7 @@ use crate::tokens::radius;
 #[non_exhaustive]
 pub struct QueuedInput {
     pub text: String,
+    pub note: Option<ChoiceLabel>,
     pub is_steering: bool,
     pub items: Vec<MenuItem>,
     pub last: Option<MenuItem>,
@@ -23,10 +24,12 @@ pub struct QueuedInput {
 
 impl QueuedInput {
     pub fn new(text: impl Into<String>) -> QueuedInput {
-        QueuedInput { text: text.into(), is_steering: false, items: Vec::new(), last: None }
+        QueuedInput { text: text.into(), note: None, is_steering: false, items: Vec::new(), last: None }
     }
 
     with! {
+        /// Short note shown beside the text (e.g. run tier or attached review comments).
+        fn note(words: impl Into<OptionalLabel>) => note = words.into().0;
         /// It goes into the answer that is being written, and does not wait for its end.
         fn steering(is_steering: bool) => is_steering = is_steering;
         /// What can be done with it.
@@ -102,6 +105,9 @@ impl Part for QueuedInputsBar {
 
     fn facts(&self, tell: &mut dyn FnMut(Fact<'_>)) {
         tell(Fact::Words(Some(&self.label)));
+        for row in &self.rows {
+            tell(Fact::Words(row.note.as_ref()));
+        }
     }
 
     fn draw(&self, draw: &Draw<'_>) -> El {
@@ -132,6 +138,14 @@ impl Part for QueuedInputsBar {
             // Its lines are one: what there is of it stands in the chat when it is sent.
             let words = waits.text.split_whitespace().collect::<Vec<_>>().join(" ");
             let words = draw.line(words, TextSize::Small, Weight::Regular, palette.text_primary);
+            let note_text = waits.note.as_ref().map(|note| draw.say(note));
+            let note = note_text.as_ref().map(|note| {
+                draw.line(note.clone(), TextSize::Caption, Weight::Regular, palette.text_muted).shrink_by(0.0)
+            });
+            let row_label = match &note_text {
+                Some(note) => format!("{} · {note}", waits.text),
+                None => waits.text.clone(),
+            };
             let steers = waits.is_steering.then(|| {
                 let key = format!("{}#{index}:steers", self.key);
                 let status = StatusMark::new(key, Status::Running).label(Message::ConversationQueuedSteering);
@@ -140,7 +154,7 @@ impl Part for QueuedInputsBar {
             row()
                 .key(format!("{}#{index}", self.key))
                 .role(Role::ListItem.aria())
-                .label(waits.text.clone())
+                .label(row_label)
                 .w_full()
                 .items_center()
                 .gap(8.0)
@@ -151,6 +165,7 @@ impl Part for QueuedInputsBar {
                 .hover_fill(palette.overlay_hover.color())
                 .child(number.fill(ground.color()).a11y_hidden())
                 .child(words.grow(1.0))
+                .children(note)
                 .children(steers)
                 .child(draw.host.node(menu).shrink_by(0.0))
         });

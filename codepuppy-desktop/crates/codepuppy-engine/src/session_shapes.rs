@@ -10,8 +10,8 @@
 use std::collections::BTreeMap;
 
 use codepuppy_contracts::entities::{
-    CanonicalToolId, InboxItemId, MessageId, PartId, RiskClassification, ToolAuthority, ToolLocation, ToolOrigin,
-    TurnId,
+    CanonicalToolId, InboxItemId, MessageId, PartId, RiskClassification, SessionId, ToolAuthority, ToolLocation,
+    ToolOrigin, TurnId,
 };
 use codepuppy_contracts::models::{EngineModelRef, ModelId, ProviderId};
 use codepuppy_contracts::primitives::UtcTimestamp;
@@ -21,7 +21,9 @@ use codepuppy_session::timeline::{
     AttachmentPart, CompactionSummaryPart, HistoryMessage, HistoryPart, MessageFacts, MessageRole, PartPayload,
     ReasoningPart, Span, TextPart, TokenCount, TurnErrorPart,
 };
-use codepuppy_session::tool_display::{CallFacts, ReportedToolCall, ToolCallStatus, scrub_secrets};
+use codepuppy_session::tool_display::{
+    CallFacts, ReportedToolCall, SubagentFacts, ToolCallStatus, WorkModel, scrub_secrets,
+};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -32,6 +34,8 @@ pub(crate) use writes::writes_of;
 
 /// The member of a tool call's metadata the shipped extension writes its provenance to.
 pub(crate) const DISPLAY_KEY: &str = "codepuppyDisplay";
+/// The member of a subagent call's metadata the extension writes its work model to (`packages/ext/src/work-model.ts`).
+pub(crate) const WORK_MODEL_KEY: &str = "codepuppyWorkModel";
 /// Most tool calls whose provenance is remembered while they run.
 const MAX_REMEMBERED_TOOLS: usize = 4096;
 
@@ -61,12 +65,16 @@ fn token_count(tokens: &Value) -> TokenCount {
     }
 }
 
+fn model_ref(value: &Value) -> Option<EngineModelRef> {
+    Some(EngineModelRef {
+        provider_id: ProviderId::new(text(value, "providerID")?).ok()?,
+        model_id: ModelId::new(text(value, "id")?).ok()?,
+    })
+}
+
 /// What `value`, a stored answer or an event of one, says of who wrote it with how much.
 pub(crate) fn answer_facts(value: &Value, time: Span) -> MessageFacts {
-    let model = value.get("model").and_then(|model| {
-        let provider_id = ProviderId::new(text(model, "providerID")?).ok()?;
-        Some(EngineModelRef { provider_id, model_id: ModelId::new(text(model, "id")?).ok()? })
-    });
+    let model = value.get("model").and_then(model_ref);
     let agent = text(value, "agent").map(str::to_owned);
     MessageFacts { time, agent, model, tokens: value.get("tokens").map(token_count) }
 }
@@ -255,11 +263,25 @@ fn purpose(input: Option<&Value>) -> Option<String> {
     text(input, "description").map(str::to_owned)
 }
 
+/// Which model a subagent worked on and the one asked for that was not used.
+fn work_model(metadata: Option<&Value>) -> Option<WorkModel> {
+    let entry = metadata?.get(WORK_MODEL_KEY)?;
+    let model = model_ref(entry.get("model")?)?;
+    let instead_of = entry.get("insteadOf").and_then(model_ref);
+    Some(WorkModel { model, instead_of })
+}
+
+/// The child session a subagent call started.
+fn child_session(metadata: Option<&Value>) -> Option<SessionId> {
+    SessionId::new(text(metadata?, "sessionID")?).ok()
+}
+
 /// One tool call, as an event or the history has it.
 pub(crate) struct ToolReport<'a> {
     pub name: &'a str,
     pub display: Option<&'a ToolDisplay>,
     pub input: Option<&'a Value>,
+    pub metadata: Option<&'a Value>,
     pub status: ToolCallStatus,
     pub time: Span,
     pub error: Option<&'a Value>,
@@ -278,12 +300,21 @@ pub(crate) fn failed(had_begun: bool, error: Option<&Value>) -> ToolCallStatus {
 /// What the engine reports of one tool call. Without a provenance snapshot nothing vouches for the
 /// tool, so it is reported as third-party code and its card shows metadata only.
 pub(crate) fn tool_payload(report: ToolReport<'_>) -> Option<PartPayload> {
-    let ToolReport { name, display, input, status, time, error } = report;
+    let ToolReport { name, display, input, metadata, status, time, error } = report;
     let error = error.filter(|_| status != ToolCallStatus::Unknown);
     let error = error.and_then(|error| text(error, "message")).map(str::to_owned);
     let (origin, namespace, tool) = display.map_or((ToolOrigin::Plugin, "", name), |display| {
         (display.identity.source, display.identity.origin.as_str(), display.identity.name.as_str())
     });
+    let is_subagent = matches!(origin, ToolOrigin::Builtin | ToolOrigin::BuiltinV2)
+        && namespace.is_empty()
+        && matches!(tool, "subagent" | "task");
+    let subagent = is_subagent
+        .then(|| {
+            let facts = SubagentFacts { work_model: work_model(metadata), child_session: child_session(metadata) };
+            (facts.work_model.is_some() || facts.child_session.is_some()).then(|| Box::new(facts))
+        })
+        .flatten();
     Some(PartPayload::ToolCall(ReportedToolCall {
         canonical_id: canonical_tool_id(origin, namespace, tool)?,
         origin,
@@ -294,7 +325,7 @@ pub(crate) fn tool_payload(report: ToolReport<'_>) -> Option<PartPayload> {
         status,
         title: display.map_or(name, |display| display.readable.as_deref().unwrap_or(&display.technical_id)).to_owned(),
         summary: input_summary(input),
-        facts: CallFacts { time, purpose: purpose(input), error },
+        facts: CallFacts { time, purpose: purpose(input), error, subagent },
     }))
 }
 
@@ -356,8 +387,8 @@ fn tool_part(tool: &Value, displays: &ToolDisplays) -> Option<HistoryPart> {
     // A call waits before it runs: for its input, and for the user.
     let began = moment(&time, "ran").or_else(|| moment(&time, "created"));
     let time = Span { began, ended: moment(&time, "completed") };
-    let (input, error) = (Some(&state.input), state.error.as_ref());
-    part(tool_part_id(&id), tool_payload(ToolReport { name: &name, display, input, status, time, error })?)
+    let (input, metadata, error) = (Some(&state.input), Some(&state.metadata), state.error.as_ref());
+    part(tool_part_id(&id), tool_payload(ToolReport { name: &name, display, input, metadata, status, time, error })?)
 }
 
 /// Nobody works on the calls in `messages` any more. What became of one that had begun is unknown, and one that was

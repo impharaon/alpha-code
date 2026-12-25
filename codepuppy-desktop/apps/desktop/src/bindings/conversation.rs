@@ -14,7 +14,7 @@ use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_contracts::session::{
     ElicitationField, ElicitationFieldKind, ElicitationOwner, ElicitationPrompt, ElicitationTextFormat,
 };
-use codepuppy_models::{ModelChoice, Snapshot as ModelsSnapshot};
+use codepuppy_models::{ModelChoice, Payer, Snapshot as ModelsSnapshot};
 use codepuppy_permissions::can_remember;
 use codepuppy_permissions::egress_documents::{EgressSite, EgressSiteKind};
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, classify_risk};
@@ -41,8 +41,9 @@ use feature_conversation::{
     ContextDetailView, ContextPartView, ContextSourceView, ContextView, ElicitationControl, ElicitationFieldView,
     ElicitationOptionView, ElicitationStatus, ElicitationView, ExecutionView, HelperView, InlineApprovalView,
     ModelListView, ModelRowView, ModelView, ModelsView, OfferGroupView, OfferLineView, OffersView, ParentView,
-    ProviderView, QueuedPromptView, SendingView, SubmissionState, TimeView, TimelineAnchor, TimelineItemView,
-    TimelineRowView, TimelineScroll, ToolCardView, ToolSourceView, ToolStatusView, TurnView, ViewProps, WaitsFor,
+    ProviderView, QueuedPromptView, SendingView, SubagentModelView, SubmissionState, TimeView, TimelineAnchor,
+    TimelineItemView, TimelineRowView, TimelineScroll, ToolCardView, ToolSourceView, ToolStatusView, TurnView,
+    ViewProps, WaitsFor,
 };
 use feature_models::ByokProviderRow;
 
@@ -280,12 +281,25 @@ fn folds(tool: &ToolDisplaySnapshotV1) -> bool {
 }
 
 /// The calls of a chat a window knows something of that the chat does not say.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct Calls<'a> {
     /// The folding cards the window opened.
     pub opened: &'a BTreeSet<PartId>,
     /// Those the user is asked about.
     pub asked: &'a BTreeSet<&'a PartId>,
+    /// The models known here, for naming a subagent's work model.
+    pub models: &'a ModelsSnapshot,
+    /// Whether a child session of this chat currently waits for the user.
+    pub child_waits: &'a dyn Fn(&SessionId) -> bool,
+}
+
+/// Display name of `model` from `models`, falling back to its raw id.
+fn model_name(models: &ModelsSnapshot, model: &EngineModelRef) -> String {
+    let is_it = |choice: &&ModelChoice| {
+        (&choice.key.provider_id, &choice.key.model_id) == (&model.provider_id, &model.model_id)
+    };
+    let known = models.choices.iter().find(is_it).map(|choice| choice.name.clone());
+    known.unwrap_or_else(|| model.model_id.as_str().to_owned())
 }
 
 /// What a page shows of `row`, which the turn that runs still writes if `is_writing`.
@@ -303,8 +317,30 @@ const fn time(span: Span) -> TimeView {
     TimeView { began: span.began, took: span.millis() }
 }
 
-fn tool_card(id: &PartId, tool: &ToolDisplaySnapshotV1, calls: Calls<'_>) -> ToolCardView {
+fn tool_card(
+    id: &PartId,
+    tool: &ToolDisplaySnapshotV1,
+    chat_model: Option<&EngineModelRef>,
+    calls: Calls<'_>,
+) -> ToolCardView {
     let [_, owner, name] = segments(tool.canonical_id.as_str());
+    let subagent = tool.facts.subagent.as_deref();
+    let work_model = subagent.and_then(|facts| facts.work_model.as_ref()).and_then(|work| {
+        let is_same = chat_model
+            .is_some_and(|chat| chat.provider_id == work.model.provider_id && chat.model_id == work.model.model_id);
+        if is_same && work.instead_of.is_none() {
+            return None;
+        }
+        let payer = match Payer::of(&work.model.provider_id) {
+            Payer::Platform => Message::AccountMenuPlatform,
+            Payer::User => Message::StepPayerUser,
+        };
+        Some(Box::new(SubagentModelView {
+            model: model_name(calls.models, &work.model),
+            payer,
+            instead_of: work.instead_of.as_ref().map(|other| model_name(calls.models, other)),
+        }))
+    });
     ToolCardView {
         // What a tool calls itself is not its name.
         name: if name.is_empty() { String::from("?") } else { name },
@@ -312,9 +348,15 @@ fn tool_card(id: &PartId, tool: &ToolDisplaySnapshotV1, calls: Calls<'_>) -> Too
         summary: (!tool.is_metadata_only() && !tool.summary.is_empty()).then(|| tool.summary.clone()),
         purpose: tool.facts.purpose.clone(),
         error: tool.facts.error.clone(),
+        work_model,
         is_remote: matches!(tool.location, ToolLocation::Remote { .. }),
         status: match tool_status(tool.status) {
             ToolStatusView::Running if calls.asked.contains(id) => ToolStatusView::Waiting,
+            ToolStatusView::Running | ToolStatusView::Done
+                if subagent.and_then(|facts| facts.child_session.as_ref()).is_some_and(calls.child_waits) =>
+            {
+                ToolStatusView::Waiting
+            }
             status => status,
         },
         time: time(tool.facts.time),
@@ -325,7 +367,14 @@ fn tool_card(id: &PartId, tool: &ToolDisplaySnapshotV1, calls: Calls<'_>) -> Too
 fn timeline_item(row: TimelineRow<'_>, calls: Calls<'_>, is_writing: bool) -> TimelineItemView {
     match &row.part.content {
         PartContent::Text(text) => match row.message.role {
-            MessageRole::User => TimelineItemView::UserText { text: text.text.clone() },
+            MessageRole::User => {
+                let (said, comments) = codepuppy_session::said(&text.text);
+                if comments.is_empty() {
+                    TimelineItemView::UserText { text: text.text.clone() }
+                } else {
+                    TimelineItemView::Commented { text: said.to_owned(), comments }
+                }
+            }
             MessageRole::Assistant => {
                 TimelineItemView::AssistantText { text: text.text.clone(), is_streaming: is_writing }
             }
@@ -335,7 +384,9 @@ fn timeline_item(row: TimelineRow<'_>, calls: Calls<'_>, is_writing: bool) -> Ti
             time: time(reasoning.time),
             is_streaming: is_writing,
         },
-        PartContent::ToolCall(call) => TimelineItemView::ToolCard(tool_card(&row.part.id, &call.display, calls)),
+        PartContent::ToolCall(call) => {
+            TimelineItemView::ToolCard(tool_card(&row.part.id, &call.display, row.message.facts.model.as_ref(), calls))
+        }
         PartContent::Attachment(attachment) => TimelineItemView::Attachment(AttachmentChipView {
             name: attachment.filename.clone().unwrap_or_else(|| attachment.url.clone()),
             status: ChipStatus::Plain,
@@ -446,13 +497,7 @@ pub fn turns(
     models: &ModelsSnapshot,
     hour: impl Fn(UtcTimestamp) -> String,
 ) -> BTreeMap<MessageId, TurnView> {
-    let name = |model: &EngineModelRef| {
-        let is_it = |choice: &&ModelChoice| {
-            (&choice.key.provider_id, &choice.key.model_id) == (&model.provider_id, &model.model_id)
-        };
-        let known = models.choices.iter().find(is_it).map(|choice| choice.name.clone());
-        known.unwrap_or_else(|| model.model_id.as_str().to_owned())
-    };
+    let name = |model: &EngineModelRef| model_name(models, model);
     let turn = |row: &TimelineRowView| {
         let TurnFacts { time: span, agent, model, tokens } = timeline.turn_facts(&row.message);
         let view = TurnView {
@@ -600,13 +645,32 @@ fn elicitation(asked: &Elicitation) -> ElicitationView {
     }
 }
 
-/// The conversation page of the chat `key` composes in, without the rows of its history ([`show_rows`]).
-pub fn props(
+/// The approval card view and subject for `asked`, shared by the conversation page and cross-page overlay.
+pub fn approval_view(
     session: &SessionSnapshot,
-    key: Option<&DraftKey>,
-    approval: Option<&PendingApproval>,
-    preedit: Option<String>,
-) -> ViewProps {
+    chat: Option<&SessionId>,
+    asked: &PendingApproval,
+    catalog: &I18nCatalog,
+) -> (InlineApprovalView, ApprovalSubjectView) {
+    let source = chat.and_then(|chat| {
+        let helper = session.helper(&asked.session).filter(|_| asked.session != *chat)?;
+        Some(helper_name(helper, catalog))
+    });
+    let card = InlineApprovalView {
+        title: asked.title.clone(),
+        scope_detail: String::new(),
+        source,
+        risk: classify_risk(&asked.facts),
+        // "Always" is offered only where it can be remembered without widening it.
+        allow_always: can_remember(&asked.facts),
+    };
+    let owner = session.timeline(&asked.session);
+    let subject = approval_subject(&asked.facts, owner.and_then(|chat| own_part(chat, &asked.facts.canonical_tool_id)));
+    (card, subject)
+}
+
+/// The conversation page of the chat `key` composes in, without the rows of its history ([`show_rows`]).
+pub fn props(session: &SessionSnapshot, key: Option<&DraftKey>, preedit: Option<String>) -> ViewProps {
     let id = key.and_then(|key| key.session.clone());
     let timeline = id.as_ref().and_then(|id| session.timeline(id));
     let mut props = ViewProps::new(id.clone());
@@ -632,10 +696,21 @@ pub fn props(
     let admitted = id.as_ref().and_then(|id| session.admitted.get(id)?.last());
     let sent = key.and_then(|key| session.latest_submission(key));
     let on_its_way = key.map(|key| session.on_its_way(key)).unwrap_or_default();
-    let newest = on_its_way.last().map(|sent| sent.message);
+    let engine_runs = timeline.is_some_and(SessionTimeline::is_at_work);
+    let newest = (!engine_runs).then(|| on_its_way.last().map(|sent| sent.message)).flatten();
     let newest = newest.or(sent.map(|record| &record.submission.message_id)).or(admitted);
     props.newest = newest.map(ToString::to_string);
-    props.sending = on_its_way.into_iter().map(sending).collect();
+    let runs_in = key.and_then(|key| {
+        session
+            .latest_submission(key)
+            .filter(|record| !matches!(record.state, SessionSubmission::Rejected { .. }))
+            .and_then(|record| record.submission.tier)
+            .or_else(|| session.submitted_tier(key))
+    });
+    let queued_tier = runs_in.filter(|runs| Some(*runs) != props.tier);
+    if !engine_runs {
+        props.sending = on_its_way.into_iter().map(sending).collect();
+    }
     if let Some(timeline) = timeline {
         props.execution = match timeline.status() {
             // A chat that was taken back says itself how it goes on.
@@ -654,10 +729,15 @@ pub fn props(
             .dock()
             .queue()
             .iter()
-            .map(|queued| QueuedPromptView {
-                id: queued.id.clone(),
-                text: queued.text.clone(),
-                delivery: queued.delivery,
+            .map(|queued| {
+                let (said, comments) = codepuppy_session::said(&queued.text);
+                QueuedPromptView {
+                    id: queued.id.clone(),
+                    text: said.to_owned(),
+                    delivery: queued.delivery,
+                    comments: comments.len(),
+                    tier: queued_tier,
+                }
             })
             .collect();
         if timeline.from_the_first().next().is_none()
@@ -679,18 +759,6 @@ pub fn props(
     {
         props.execution = if call.is_stopped { ExecutionView::Stopping } else { ExecutionView::Running };
     }
-    props.approval = approval.map(|pending| InlineApprovalView {
-        title: pending.title.clone(),
-        scope_detail: String::new(),
-        source: None,
-        risk: classify_risk(&pending.facts),
-        // "Always" is offered only where it can be remembered without widening it.
-        allow_always: can_remember(&pending.facts),
-    });
-    props.approval_subject = approval.map(|pending| {
-        let chat = session.timeline(&pending.session);
-        approval_subject(&pending.facts, chat.and_then(|chat| own_part(chat, &pending.facts.canonical_tool_id)))
-    });
     props
 }
 
@@ -703,22 +771,13 @@ fn helper_name(helper: &Helper, catalog: &I18nCatalog) -> String {
     }
 }
 
-/// The subagents at work for the chat of `props`, and on the card of what one of them asks for whose it is.
-/// `approval` is the request the page shows.
-pub fn show_helpers(
-    props: &mut ViewProps,
-    session: &SessionSnapshot,
-    approval: Option<&PendingApproval>,
-    catalog: &I18nCatalog,
-) {
+/// The subagents at work for the chat of `props`, and on the question card whose it is.
+pub fn show_helpers(props: &mut ViewProps, session: &SessionSnapshot, catalog: &I18nCatalog) {
     let Some(chat) = props.session.clone() else { return };
     let source = |asked: &SessionId| {
         let helper = session.helper(asked).filter(|_| *asked != chat);
         helper.map(|helper| helper_name(helper, catalog))
     };
-    if let (Some(card), Some(asked)) = (props.approval.as_mut(), approval) {
-        card.source = source(&asked.session);
-    }
     if let (Some(card), Some(asked)) = (props.elicitation.as_mut(), session.elicitation_in(Some(&chat)))
         && let ElicitationOwner::Session(asked) = &asked.prompt.owner
     {
@@ -751,9 +810,10 @@ fn files_of(draft: &Draft, status: impl Fn(&str) -> ChipStatus) -> Vec<Attachmen
 }
 
 fn sending(OnItsWay { message, said, waits }: OnItsWay<'_>) -> SendingView {
+    let (text, _) = codepuppy_session::said(&said.text);
     SendingView {
         message: message.clone(),
-        text: said.text.clone(),
+        text: text.to_owned(),
         attachments: files_of(said, |_| ChipStatus::Plain),
         waits,
     }
@@ -1107,7 +1167,8 @@ mod tests {
         };
         let models = ModelsSnapshot { choices: vec![listed], ..ModelsSnapshot::initial(AccountEpoch::new(1)) };
         let told = |rows: std::ops::Range<usize>| {
-            let calls = Calls { opened: &BTreeSet::new(), asked: &BTreeSet::new() };
+            let calls =
+                Calls { opened: &BTreeSet::new(), asked: &BTreeSet::new(), models: &models, child_waits: &|_| false };
             let rows = chat.rows(rows).into_iter().map(|row| timeline_row(row, calls, false));
             let page = ViewProps { timeline: rows.collect(), ..ViewProps::new(Some(chat.session_id().clone())) };
             turns(&page, &chat, &models, |at| format!("hour of {}", at.epoch_millis()))

@@ -1163,11 +1163,13 @@ pub(super) mod tests {
         ask(&host, &session, "apr_2");
         assert_eq!(card(&mut rt).as_deref(), Some("apr_1"));
 
-        // Escape first returns to the composer; from there it collapses the card, then the next one.
+        // Escape returns focus to the composer and never collapses the approval card.
         escape(&mut rt);
         assert_eq!(card(&mut rt).as_deref(), Some("apr_1"));
         assert!(rt.elements().iter().any(|info| info.focused && info.key.as_deref() == Some("conversation/composer")));
         escape(&mut rt);
+        assert_eq!(card(&mut rt).as_deref(), Some("apr_1"));
+        collapse().unwrap();
         assert_eq!(card(&mut rt).as_deref(), Some("apr_2"));
         collapse().unwrap();
         assert_eq!(card(&mut rt), None);

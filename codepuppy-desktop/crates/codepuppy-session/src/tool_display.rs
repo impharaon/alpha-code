@@ -14,7 +14,10 @@
 
 use std::collections::BTreeSet;
 
-use codepuppy_contracts::entities::{CanonicalToolId, RiskClassification, ToolAuthority, ToolLocation, ToolOrigin};
+use codepuppy_contracts::entities::{
+    CanonicalToolId, RiskClassification, SessionId, ToolAuthority, ToolLocation, ToolOrigin,
+};
+use codepuppy_contracts::models::EngineModelRef;
 use codepuppy_contracts::primitives::Sha256Digest;
 
 use crate::timeline::Span;
@@ -227,6 +230,20 @@ pub fn verify_authority(
     if verified { claimed } else { ToolAuthority::NotAsserted }
 }
 
+/// Which model a subagent worked on, and the one that was asked for and not used (`codepuppyWorkModel`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkModel {
+    pub model: EngineModelRef,
+    pub instead_of: Option<EngineModelRef>,
+}
+
+/// Subagent-specific facts recorded on an own `subagent`/`task` call (`codepuppyWorkModel`, `sessionID`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SubagentFacts {
+    pub work_model: Option<WorkModel>,
+    pub child_session: Option<SessionId>,
+}
+
 /// What else is known of a call.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CallFacts {
@@ -235,6 +252,8 @@ pub struct CallFacts {
     pub purpose: Option<String>,
     /// Why it did not work, in the words of the tool.
     pub error: Option<String>,
+    /// Subagent facts (`work_model`, `child_session`), boxed so ordinary tool calls stay compact.
+    pub subagent: Option<Box<SubagentFacts>>,
 }
 
 /// What the engine reported about a tool call, before the host checks it.
@@ -302,8 +321,13 @@ impl ToolDisplaySnapshotV1 {
             None => card_text(text, MAX_TOOL_SUMMARY_CHARS),
         };
         let told = |text: Option<String>| text.map(|text| said(&text)).filter(|text| !text.is_empty());
-        let CallFacts { time, purpose, error } = report.facts;
-        let facts = CallFacts { time, purpose: told(purpose), error: told(error) };
+        let CallFacts { time, purpose, error, subagent } = report.facts;
+        let facts = CallFacts {
+            time,
+            purpose: told(purpose),
+            error: told(error),
+            subagent: subagent.filter(|_| redacted_reason.is_none()),
+        };
         let summary = said(&report.summary);
         Self {
             canonical_id: report.canonical_id,
@@ -356,7 +380,17 @@ impl ToolDisplaySnapshotV1 {
         }
         let (summary, facts) = match self.is_metadata_only() {
             true => (String::new(), CallFacts::default()),
-            false => (later.summary, later.facts),
+            false => {
+                let prev = self.facts.subagent.take();
+                let subagent = match (prev, later.facts.subagent) {
+                    (Some(prev), Some(next)) => Some(Box::new(SubagentFacts {
+                        work_model: next.work_model.or(prev.work_model),
+                        child_session: next.child_session.or(prev.child_session),
+                    })),
+                    (prev, next) => next.or(prev),
+                };
+                (later.summary, CallFacts { subagent, ..later.facts })
+            }
         };
         (self.summary, self.facts) = (summary, CallFacts { time, ..facts });
     }

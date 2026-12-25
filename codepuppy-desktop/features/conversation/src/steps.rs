@@ -7,7 +7,8 @@ use codepuppy_ui::{ChoiceLabel, I18nCatalog, Message, Node};
 
 use crate::turns::{item_key, mark, written};
 use crate::{
-    STEPS, TimeView, TimelineItemView, TimelineRowView, ToolCardView, ToolSourceView, ToolStatusView, WaitsFor,
+    STEPS, SubagentModelView, TimeView, TimelineItemView, TimelineRowView, ToolCardView, ToolSourceView,
+    ToolStatusView, WaitsFor,
 };
 
 /// How many calls stand behind one line at most.
@@ -150,6 +151,7 @@ fn object(card: &ToolCardView) -> (&str, bool) {
 fn is_alike(one: &ToolCardView, other: &ToolCardView) -> bool {
     let is_unknown = |card: &ToolCardView| card.status == ToolStatusView::Unknown;
     one.source == other.source
+        && one.work_model == other.work_model
         && is_unknown(one) == is_unknown(other)
         && match (known(one), known(other)) {
             (Some(one), Some(other)) => one == other,
@@ -223,6 +225,18 @@ fn origin(card: &ToolCardView, catalog: &I18nCatalog) -> String {
     format!("{whose} · {}", catalog.text(place))
 }
 
+/// Half-line description of which model a subagent works on, who pays, and any unused suggestion.
+fn work_model_words(work: &SubagentModelView, catalog: &I18nCatalog) -> String {
+    let payer = catalog.text(work.payer);
+    match &work.instead_of {
+        Some(instead_of) => {
+            let not_used = catalog.filled(Message::StepModelInsteadOf, instead_of);
+            format!("{} · {payer} · {not_used}", work.model)
+        }
+        None => format!("{} · {payer}", work.model),
+    }
+}
+
 /// What the line of `card` opens to.
 fn behind(card: &ToolCardView, catalog: &I18nCatalog) -> Vec<StepDetail> {
     let about = card.summary.as_ref().filter(|about| !about.is_empty()).zip(known(card));
@@ -232,7 +246,8 @@ fn behind(card: &ToolCardView, catalog: &I18nCatalog) -> Vec<StepDetail> {
         _ => StepDetail::Output(about.clone()),
     });
     let why = card.error.clone().filter(|why| !why.is_empty()).map(StepDetail::Error);
-    let hidden = (about.is_none() && why.is_none()).then(|| {
+    let model = card.work_model.as_deref().map(|work| StepDetail::Note(work_model_words(work, catalog).into()));
+    let hidden = (about.is_none() && why.is_none() && model.is_none()).then(|| {
         StepDetail::Note(
             match card.source {
                 ToolSourceView::Builtin | ToolSourceView::Bundled | ToolSourceView::Cloud => Message::StepHiddenOwn,
@@ -243,7 +258,7 @@ fn behind(card: &ToolCardView, catalog: &I18nCatalog) -> Vec<StepDetail> {
         )
     });
     let origin = StepDetail::Origin(origin(card, catalog).into());
-    about.into_iter().chain(why).chain(hidden).chain([origin]).collect()
+    about.into_iter().chain(why).chain(model).chain(hidden).chain([origin]).collect()
 }
 
 /// How long the longest of `calls` took, if that is worth a word.
@@ -267,9 +282,10 @@ fn call((row, card): Call<'_>, catalog: &I18nCatalog) -> TurnStep {
         // It is marked like one that failed, and is counted as none.
         ToolStatusView::Unknown => (TurnStepState::Failed, Some(Message::ConversationToolUnknown)),
     };
-    let place = card.is_remote.then_some(Message::StepRanInCloud);
+    let model = card.work_model.as_deref().map(|work| ChoiceLabel::from(work_model_words(work, catalog)));
+    let place = card.is_remote.then_some(Message::StepRanInCloud).map(ChoiceLabel::from);
     let step = TurnStep::new(item_key(&row.part)).icon(icon).verb(words).object(about).code(is_code).state(state);
-    let end = place.into_iter().chain(end).map(ChoiceLabel::from).chain(length(&[(row, card)], catalog));
+    let end = model.into_iter().chain(place).chain(end.map(ChoiceLabel::from)).chain(length(&[(row, card)], catalog));
     let step = step.end(end.collect()).detail(behind(card, catalog));
     match card.expanded {
         Some(is_open) => step.open(is_open, (STEPS, mark(&row.part))),
@@ -382,10 +398,11 @@ pub(crate) fn node(key: String, rows: &[&TimelineRowView], course: Course, catal
     });
     let used = cards.clone().count();
     let failed = cards.filter(|card| card.status == ToolStatusView::Error).count();
-    let words = match (used, goes_on) {
-        (0, true) if steps.is_empty() => Message::ConversationTurnRunning.into(),
-        (0, _) => ChoiceLabel::from(Message::ConversationSteps),
-        (used, _) => catalog.filled(Message::ConversationStepsDone, &used.to_string()).into(),
+    let words = match (used, goes_on, waits_for, held_up_by) {
+        (_, true, None, Some(why)) => why.into(),
+        (0, true, ..) if steps.is_empty() => Message::ConversationTurnRunning.into(),
+        (0, ..) => ChoiceLabel::from(Message::ConversationSteps),
+        (used, ..) => catalog.filled(Message::ConversationStepsDone, &used.to_string()).into(),
     };
     let missed =
         (failed > 0 && !has_failed).then(|| catalog.filled(Message::ConversationStepsFailed, &failed.to_string()));

@@ -75,7 +75,7 @@ impl HostCore {
         models: &ModelsSnapshot,
     ) -> ViewProps {
         let (snapshot, catalog) = (self.conversation.snapshot(), I18nCatalog::new(state.summary.locale));
-        let mut props = self.conversation_props(window, state);
+        let mut props = self.conversation_props_with(window, state, models);
         props.locale = state.summary.locale;
         props.is_unconfigured = self.settings.is_configuration_broken();
         let chat = self.draft_key(window).and_then(|key| self.conversation.chat_of(key));

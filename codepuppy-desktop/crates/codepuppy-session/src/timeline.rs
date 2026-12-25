@@ -501,7 +501,9 @@ impl SessionTimeline {
             PartContent::Text(text) => Some(text.text.as_str()),
             _ => None,
         });
-        Some(texts.collect::<Vec<_>>().join("\n")).filter(|text| !text.trim().is_empty())
+        let joined = texts.collect::<Vec<_>>().join("\n");
+        let (said, comments) = crate::comments::said(&joined);
+        (!said.trim().is_empty() || !comments.is_empty()).then(|| said.to_owned())
     }
 
     /// The files that went along with the message `id`.

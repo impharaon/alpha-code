@@ -603,3 +603,20 @@ fn ac08_snapshots_arriving_out_of_order_keep_the_newer_coverage() {
     assert_eq!(ids_of(&sessions, "ses_1"), ["msg_u0", "msg_a0"]);
     assert_eq!(sessions.snapshot().timeline(&s()).unwrap().last_seq(), Some(EventSeq::new(20)));
 }
+
+#[test]
+fn written_in_strips_attached_review_comments_block() {
+    let mut sessions = SessionService::new();
+    let s = || session("ses_1");
+    let commented =
+        "看下这两处\n<review-comments>\n- src/main.rs:2 (new, add)\n  > zwei\n  note: 改回 two\n</review-comments>";
+    let only_comments = "<review-comments>\n- src/main.rs:2 (new, add)\n  > zwei\n  note: 改回 two\n</review-comments>";
+    let messages = vec![
+        message("msg_u0", MessageRole::User, vec![text("prt_u0", commented)]),
+        message("msg_u1", MessageRole::User, vec![text("prt_u1", only_comments)]),
+    ];
+    sessions.apply_history(s(), history(1, 1, messages, HistoryExecution::Idle)).unwrap();
+    let timeline = sessions.snapshot().timeline(&s()).unwrap();
+    assert_eq!(timeline.written_in(&mid("msg_u0")).as_deref(), Some("看下这两处"));
+    assert_eq!(timeline.written_in(&mid("msg_u1")).as_deref(), Some(""));
+}

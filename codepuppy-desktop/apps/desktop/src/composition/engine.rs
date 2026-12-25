@@ -66,6 +66,8 @@ use crate::runtime::{
 pub const ENGINE_START_WAIT_MS: u32 = 60_000;
 /// What an automation run asks for the engine as.
 const AUTOMATION_RUN: &str = "automation.run";
+/// A message of the user needs the engine.
+pub const CONVERSATION_SEND: &str = "conversation.send";
 /// How long a thread that waits for the work of an engine sleeps between two looks at it.
 const WORK_POLL: Duration = Duration::from_millis(10);
 
@@ -267,6 +269,11 @@ pub trait EngineActivatorPort: Send + Sync {
     /// work by it once they loaded it, which [`Self::load_packages`] asks them to.
     fn hand_over_configuration(&self, _builtin: serde_json::Map<String, serde_json::Value>) -> HandOver {
         HandOver::NoneRuns
+    }
+    /// Whether the user's own configuration was written since it was handed over last, so that the engine works by
+    /// an earlier one. Asked before a turn begins, on whichever thread that is: it waits for nothing.
+    fn has_earlier_configuration(&self, _instance: EngineInstanceId) -> bool {
+        false
     }
     /// Brings a running engine up to date with what its account calls models with now, as far as it
     /// takes that while it runs, and without waiting for it. `false` when only an engine started anew
@@ -771,6 +778,11 @@ impl EngineDemand {
     fn waits_for_earlier_work(&self) -> bool {
         self.subject != AUTOMATION_RUN
     }
+
+    /// Whether a turn begins with it, of the user or of an automation.
+    fn begins_a_turn(&self) -> bool {
+        [CONVERSATION_SEND, AUTOMATION_RUN].contains(&self.subject)
+    }
 }
 
 /// Where the engine runs and for whom, before its first start.
@@ -1016,11 +1028,16 @@ impl LazyEngine {
 
     /// Stops the engine of `key` if it would call models the way the account did before, or write where the
     /// user no longer lets it, so that the request at hand gets one that does not. An engine that still has
-    /// work keeps running, whoever asks: `true` then.
-    fn outdated_at_work(&self, key: &ResourceKey) -> bool {
+    /// work keeps running, whoever asks: `true` then. One that only works by an earlier configuration of the user is
+    /// stopped before a turn begins, and takes that turn all the same while it has work.
+    fn outdated_at_work(&self, key: &ResourceKey, demand: EngineDemand) -> bool {
         let Some((_, generation, instance)) = self.generations.of_key(key) else { return false };
+        let is_up_to_date = self.activator.refresh_models(instance);
+        if is_up_to_date && !(demand.begins_a_turn() && self.activator.has_earlier_configuration(instance)) {
+            return false;
+        }
         // Whether anything holds it is decided as it is stopped, so no work gets in between.
-        if self.activator.refresh_models(instance) || self.registry.expire_idle(key, generation).is_ok() {
+        if self.registry.expire_idle(key, generation).is_ok() || is_up_to_date {
             return false;
         }
         let runs = |slot: SlotView| slot.generation == generation && slot.state() == RuntimeState::Ready;
@@ -1045,7 +1062,7 @@ impl LazyEngine {
         demand: EngineDemand,
     ) -> Result<Option<Acquisition<EngineRuntimePorts>>, AcquireError> {
         self.settle_losses();
-        if self.outdated_at_work(key) && demand.waits_for_earlier_work() {
+        if self.outdated_at_work(key, demand) && demand.waits_for_earlier_work() {
             return Ok(None);
         }
         self.acquire(key, owner, demand).map(Some)
@@ -1155,7 +1172,7 @@ impl LazyEngine {
         self.enter_on_demand();
         self.settle_losses();
         let key = Arc::new(self.key(demand.purpose)?);
-        self.outdated_at_work(&key);
+        self.outdated_at_work(&key, demand);
         let leased = match self.acquire(&key, owner, demand)? {
             Acquisition::Ready(leased) => leased,
             Acquisition::Waiting(waiter) => self.registry.wait(waiter)?,

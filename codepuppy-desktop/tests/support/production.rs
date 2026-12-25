@@ -170,6 +170,8 @@ pub struct CountingEngine {
     account: OnceLock<Arc<AccountLink>>,
     /// How often what models are called with changed in a way only a new engine takes.
     access: AtomicUsize,
+    /// Whether the user's own configuration was written since an engine was started.
+    pub is_configured_anew: AtomicBool,
     /// What that count was as each engine was started.
     started_with: Mutex<BTreeMap<EngineInstanceId, usize>>,
     /// The starts, stops and disconnects that are not counted: of the engine that was warmed up and what was
@@ -204,6 +206,7 @@ impl CountingEngine {
             live: Arc::default(),
             account: OnceLock::new(),
             access: AtomicUsize::new(0),
+            is_configured_anew: AtomicBool::new(false),
             started_with: Mutex::default(),
             warm_up: Mutex::default(),
         })
@@ -302,6 +305,10 @@ impl EngineActivatorPort for CountingEngine {
 
     fn call_models_as(&self, account: Arc<AccountLink>) {
         self.account.set(account).ok();
+    }
+
+    fn has_earlier_configuration(&self, _instance: EngineInstanceId) -> bool {
+        self.is_configured_anew.load(Ordering::SeqCst)
     }
 
     fn refresh_models(&self, instance: EngineInstanceId) -> bool {

@@ -1952,6 +1952,10 @@ impl EngineActivatorPort for ManagedEngineActivator {
         self.hand_over_user_config(self.live_packages().skills, builtin).unwrap_or(HandOver::Failed)
     }
 
+    fn has_earlier_configuration(&self, _: EngineInstanceId) -> bool {
+        self.user_config.is_written_since()
+    }
+
     fn refresh_models(&self, instance: EngineInstanceId) -> bool {
         let Some(engine) = lock(&self.running).get(&instance).map(|engine| Arc::clone(&engine.known)) else {
             return true;

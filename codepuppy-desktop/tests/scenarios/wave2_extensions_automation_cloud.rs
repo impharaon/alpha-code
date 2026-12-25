@@ -1669,9 +1669,11 @@ mod with_the_engine_of_this_repository {
         wait(&mut rt, "the connection", |_| state("search") == Some(ConnectorState::Connected));
         let uses = |rt: &mut Runtime<WindowShell>, name: &str| {
             let read = json!({ "code": format!("return await tools.{name}.read({{}})") });
+            // Words of its own each time, or those of an earlier answer would pass for it.
+            let said = format!("{name} says it, {}", machine.gateway.turns().len());
             machine.gateway.calls_next(&format!("call_{name}"), "execute", &read);
-            machine.gateway.says_next(&format!("{name} says it"));
-            asks(rt, &format!("ask {name}"), &format!("{name} says it"));
+            machine.gateway.says_next(&said);
+            asks(rt, &format!("ask {name}"), &said);
             machine.gateway.turns().last().unwrap().texts("tool").pop().unwrap()
         };
         let heard = uses(&mut rt, "search");
@@ -1684,6 +1686,12 @@ mod with_the_engine_of_this_repository {
         let heard = uses(&mut rt, "docs");
         assert!(heard.contains("the note says docs with 8 letters"), "{heard}");
         assert_eq!(machine.engine_processes(), engines, "all by the same engine");
+
+        // Nobody came back to a window since it was changed: what begins now works by it all the same.
+        rt.window_focus(false);
+        write(&file, document("search").as_bytes());
+        let heard = uses(&mut rt, "search");
+        assert!(heard.contains("the note says search with 8 letters"), "{heard}");
         let report = host.shutdown(PATIENCE);
         drop((rt, host));
         assert_eq!((report.owned_children_remaining, report.unconfirmed_work), (0, 0), "{report:?}");

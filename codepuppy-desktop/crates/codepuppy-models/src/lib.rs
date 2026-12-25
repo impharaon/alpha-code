@@ -9,11 +9,13 @@
 //!   projects them onto the resolution inputs, keeping pricing out of them (#679).
 //! - [`variants`] keeps only the nine reasoning scalars of a variant and decides the active one.
 //! - [`refresh`] says when a list is asked for and when its failure is told.
+//! - [`payer`] says who pays for a model, and that only the user changes it.
 //! - [`custom_providers`] is the user's custom endpoint list and its engine projection digest.
 #![forbid(unsafe_code)]
 
 pub mod catalog_wire;
 pub mod custom_providers;
+pub mod payer;
 pub mod recovery;
 pub mod refresh;
 pub mod resolve;
@@ -39,6 +41,7 @@ pub use custom_providers::{
     BaseUrlRejection, CustomModelEntryV1, CustomProviderEdit, CustomProviderEntryV1, CustomProviderError,
     CustomProviderProtocol, CustomProvidersV1, EngineProjectionTrigger, classify_base_url, is_reserved_provider_id,
 };
+pub use payer::{Payer, suggestion_counts};
 pub use recovery::{ModelRecoveryAction, RecoveryPage, preflight_recovery, selected_recovery, send_recovery};
 pub use refresh::{ListFailure, ListRefresh};
 pub use resolve::{

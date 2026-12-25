@@ -19,7 +19,7 @@ import { SESSION_DEFAULT_AGENT_KEY } from "../host/shared/permission-tier"
 import { allInstalledPluginInstructions, installedPluginPackage } from "./plugin-package-skills"
 import { managedPackageEntryAllowedHere, managedSkillAllowedHere, managedMcpAllowedHere } from "./package-scope"
 import { readPackageAllowSet } from "./gen-skill-paths"
-import { resolvePackageModel, packageEffortVariant } from "./model-facts"
+import { handedOn, packageEffortVariant, resolvePackageModel, suggestedPackageModel, type SuggestionCounts } from "./model-facts"
 import { createHash } from "node:crypto"
 import { existsSync, mkdirSync, realpathSync } from "node:fs"
 import { dirname, isAbsolute, join, relative, resolve } from "node:path"
@@ -60,6 +60,8 @@ export async function registerPackageInvocations(
     projectRoot: () => string | undefined
     policy: PolicyRegistration
     hooks: PackageHookRuntime
+    /** Whether a model an extension names counts in this chat. */
+    counts: SuggestionCounts
     log: (line: string) => void
   },
 ) {
@@ -303,6 +305,11 @@ export async function registerPackageInvocations(
       },
     }
   }
+  /** The model in an agent the user imported on its own, a package with nothing else in it: their choice, unlike one of an extension. */
+  const ownModel = async (item: Instruction) =>
+    item.entry.kind === "agent" && item.installed.description.entries.length === 1 && item.installed.description.id.startsWith("local:")
+      ? resolvePackageModel(context, item.entry.invocation.model, input.log)
+      : undefined
   const delegate = async (
     item: Instruction,
     rawArguments: string,
@@ -338,11 +345,10 @@ export async function registerPackageInvocations(
         metadata: {},
       })
     const sourceModel =
-      typeof incoming.model === "string"
-        ? incoming.model
-        : parent.model
-          ? `${parent.model.providerID}/${parent.model.id}${parent.model.variant && parent.model.variant !== "default" ? "#" + parent.model.variant : ""}`
-          : await resolvePackageModel(context, item.entry.invocation.model, input.log)
+      (typeof incoming.model === "string" ? incoming.model : undefined) ??
+      (await ownModel(item)) ??
+      (parent.model && handedOn(parent.model)) ??
+      (await suggestedPackageModel(context, item.entry.invocation.model, input.counts, input.log))
     const text = [expansion, await prepared(item, rawArguments, toolContext.sessionID, toolContext.signal)].filter(Boolean).join("\n\n")
     const forwarded: Record<string, unknown> = {
       ...incoming,
@@ -528,7 +534,7 @@ export async function registerPackageInvocations(
           }
           const session = await context.session.get({ sessionID: invocation.sessionID })
           const suggestion =
-            !session.model && (await resolvePackageModel(context, item.entry.invocation.model, input.log))
+            !session.model && (await suggestedPackageModel(context, item.entry.invocation.model, input.counts, input.log))
           if (suggestion) {
             const [providerID, ...id] = suggestion.split("/")
             await context.session.switchModel({
@@ -777,6 +783,11 @@ export async function registerPackageInvocations(
   const stopSnapshot = watchRuntimeSnapshot(input.root, changed, input.log)
   return {
     transformAgents,
+    /** {@link ownModel} of the package agent called `name`. */
+    ownModel: async (name: string) => {
+      const item = instructions().find((item) => item.entry.kind === "agent" && item.name === name && allowed(item))
+      return item && ownModel(item)
+    },
     dispose: async () => {
       disposed = true
       events.abort()

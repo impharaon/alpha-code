@@ -36,6 +36,8 @@ import type { PackageManagerCommand, packageManagerExecutionSource } from "../en
 import { mayLeaveFence } from "../host/shared/software-install-command"
 import { recordInstallOutcome, takeInstallApproval } from "./policy/install-approval"
 import {
+  buildModelSuggestionRequest,
+  parseModelSuggestionReply,
   buildPackageManagerControlRequest,
   parsePackageManagerControlReply,
   type PackageManagerControl,
@@ -88,6 +90,8 @@ export type HubPort = {
   on(event: "message", listener: (event: { data: unknown }) => void): void
 }
 
+/** The engine's own adapter answers this at once; a call of a subagent does not wait longer for it. */
+const MODEL_SUGGESTION_MS = 5_000
 /** #1897:向 main 现取云能力就绪态的等待上限。 */
 const CLOUD_ACCESS_REFRESH_MS = 2_000
 export type BridgeFailure = { ok: false; reason: "unavailable" | "timeout" | "error"; detail: string }
@@ -119,6 +123,8 @@ export type HubBridge = {
   readonly network: ReturnType<typeof createNetworkEgress>
   readonly unattended: ReturnType<typeof createUnattendedState>
   onPackageSession(handler: (message: PackageSessionMessage) => Promise<boolean>): () => void
+  /** Whether a model of the provider `named`, which the user did not choose, counts in a chat on `chat`. Without an answer it does not. */
+  suggestionCounts(input: { chat: string; named: string }): Promise<boolean>
   readWriteScope(request: Pick<WriteScopeRequest, "access" | "targets">): Promise<WriteScopeReply["result"]>
   /** main's successful workspace preview opens; every Location decides whether the project root is its own. */
   onLanguageOpen(handler: (message: PackageLanguageOpenMessage) => void): () => void
@@ -432,6 +438,10 @@ export function createHubBridge(
     onPackageSession: handler => {
       packageSessions.add(handler)
       return () => { packageSessions.delete(handler) }
+    },
+    suggestionCounts: async (input) => {
+      const reply = await ask((id) => buildModelSuggestionRequest(id, input), parseModelSuggestionReply, MODEL_SUGGESTION_MS)
+      return "counts" in reply && reply.counts
     },
     readWriteScope: async (request) => {
       const result = await ask((id) => buildWriteScopeRequest(id, request), (message) => parseWriteScopeReply(message)?.result)

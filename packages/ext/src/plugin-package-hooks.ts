@@ -19,7 +19,7 @@ import { readPackageAllowSet } from "./gen-skill-paths"
 import { managedPackageEntryAllowedHere } from "./package-scope"
 import { createPackageProcesses } from "./plugin-package-process"
 import { pluginProcessConfig } from "../host/shared/plugin-mcp-config"
-import { resolvePackageModel } from "./model-facts"
+import { suggestedPackageModel, type SuggestionCounts } from "./model-facts"
 import { ASK_AGENT, READONLY_AGENT } from "../host/shared/permission-tier"
 import { PACKAGE_HOOK_CONTEXT_ID, renderWrapper } from "./context-injection"
 import { mkdtempSync, writeFileSync, chmodSync, rmSync, watch, statSync, existsSync, type FSWatcher, type Stats } from "node:fs"
@@ -84,7 +84,7 @@ const record = (value: unknown): value is Record<string, unknown> =>
 
 export async function registerPackageHooks(
   context: Plugin.Context,
-  input: { root: string; projectRoot(): string | undefined; log(line: string): void; policy: PolicyRegistration; unattended: UnattendedState },
+  input: { root: string; projectRoot(): string | undefined; log(line: string): void; policy: PolicyRegistration; unattended: UnattendedState; counts: SuggestionCounts },
 ) {
   const processes = createPackageProcesses(context.location)
   const instructions = new Map<string, Map<string, InstructionScope>>()
@@ -438,7 +438,7 @@ export async function registerPackageHooks(
                     typeof part === "string" ? part.replaceAll("$ARGUMENTS", () => eventJSON) : renderPluginText([part], promptBindings),
                   )
                   .join("") + (hasArguments ? "" : "\n\n" + eventJSON)
-              const hint = await resolvePackageModel(context, handler.hook.model, input.log)
+              const hint = currentSession.model ? undefined : await suggestedPackageModel(context, handler.hook.model, input.counts, input.log)
               const separator = hint?.indexOf("/") ?? -1
               const selected =
                 currentSession.model ??

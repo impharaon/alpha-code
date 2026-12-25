@@ -4,6 +4,7 @@ import { readRuntimeSnapshot, runtimeSnapshotCache } from "../host/shared/extens
 import { registerExecutionPolicy, type ExecutionBinding } from "./policy/execution"
 import { registerPackageHooks } from "./plugin-package-hooks"
 import { registerPackageInvocations } from "./plugin-package-invocation"
+import { registerWorkModels } from "./work-model"
 import { createPackageLanguageServices, languageResultText, type LanguageFileResult } from "./plugin-package-language"
 import { registerPackageStyles } from "./plugin-package-styles"
 import { aliasPluginMcpTools } from "./plugin-package-tools"
@@ -299,10 +300,12 @@ export const CodePuppyExt: Plugin.Plugin = {
       if (hubBridge.available) void hubBridge.refreshCloudAccess().catch(() => undefined)
       const releaseCloudRuns = subscribeCloudRuns(context, hubBridge)
       cleanups.push(releaseCloudRuns)
-      const packageHooks = await registerPackageHooks(context, { root: bootstrap.paths.globalRoot, projectRoot: () => projectRootFor(directory)?.directory, log: error, policy, unattended: hubBridge.unattended })
+      const packageHooks = await registerPackageHooks(context, { root: bootstrap.paths.globalRoot, projectRoot: () => projectRootFor(directory)?.directory, log: error, policy, unattended: hubBridge.unattended, counts: hubBridge.suggestionCounts })
       const releasePackageSessions = hubBridge.onPackageSession(message => packageHooks.receiveSession(message))
       cleanups.push(async () => { releasePackageSessions(); await packageHooks.dispose() })
-      const packageInvocations = await registerPackageInvocations(context, { root: bootstrap.paths.globalRoot, projectRoot: () => projectRootFor(directory)?.directory, policy, log: error, hooks: packageHooks })
+      const packageInvocations = await registerPackageInvocations(context, { root: bootstrap.paths.globalRoot, projectRoot: () => projectRootFor(directory)?.directory, policy, log: error, hooks: packageHooks, counts: hubBridge.suggestionCounts })
+      // After the package agents, whose calls it sees as well.
+      await registerWorkModels(context, { counts: hubBridge.suggestionCounts, ownPackageModel: packageInvocations.ownModel })
       cleanups.push(() => packageInvocations.dispose())
       // Design §4.11 / S-02: package language servers start lazily from real file tool calls and app preview opens.
       const languages = createPackageLanguageServices({ root: bootstrap.paths.globalRoot, directory, projectRoot: () => projectRootFor(directory)?.directory, report: status => hubBridge.languageStatus(status), log: error })

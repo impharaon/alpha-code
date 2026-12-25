@@ -1015,6 +1015,24 @@ fn a_model_step_the_engine_measured_is_taken_by_its_bare_name_and_nothing_beside
     assert_eq!(decode_inbound(&inbound(1, 7, kind, whole)), unknown);
 }
 
+/// `buildModelSuggestionRequest` of `packages/ext/host/main/codepuppy-sidecar-messages.ts`.
+#[test]
+fn a_suggested_model_is_judged_by_who_pays_for_it() {
+    let asks = |chat: &str, named: &str| {
+        let kind = "codepuppy.model.suggestion.request";
+        inbound(1, 7, kind, json!({ "type": kind, "id": 7, "chat": chat, "named": named }))
+    };
+    for (chat, named, counts) in [("lab", "codepuppy", false), ("codepuppy", "lab", false), ("lab", "openai", true)] {
+        let reply = answer_model_suggestion(&mut mux(), &asks(chat, named)).unwrap();
+        assert_eq!(
+            ts_body(&reply),
+            json!({ "type": "codepuppy.model.suggestion.reply", "id": 7, "counts": counts }),
+            "{chat} {named}"
+        );
+    }
+    assert!(matches!(answer_model_suggestion(&mut mux(), &asks("", "lab")), Err(WireError::MalformedBody { .. })));
+}
+
 /// `buildPackageLocationReady` of `packages/ext/host/main/codepuppy-sidecar-messages.ts`.
 #[test]
 fn a_folder_the_engine_opened_is_said_by_the_engines_name_for_it_and_waits_for_no_answer() {

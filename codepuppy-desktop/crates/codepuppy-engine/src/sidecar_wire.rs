@@ -39,8 +39,10 @@ use std::path::PathBuf;
 use codepuppy_contracts::entities::{
     CanonicalDirectory, EngineGeneration, HostCodeAttemptId, IdError, PackageId, ServerEndpoint,
 };
+use codepuppy_contracts::models::ProviderId;
 use codepuppy_contracts::pipe_frame::{ControlEnvelopeHeader, PipeFrame, PipeFrameError};
 use codepuppy_contracts::primitives::{Redacted, Sha256Digest, Sha256Hasher, sha256_prefixed};
+use codepuppy_models::suggestion_counts;
 use codepuppy_platform::HostTarget;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -138,6 +140,9 @@ pub mod kind {
     pub const CLOUD_ACCESS: &str = "codepuppy.cloud.access";
     pub const CLOUD_CALL: &str = "codepuppy.cloud.call";
     pub const CLOUD_CALL_REPLY: &str = "codepuppy.cloud.call.reply";
+    /// Whether a model somebody else than the user names counts in a chat. Answered by the engine's own adapter.
+    pub const MODEL_SUGGESTION: &str = "codepuppy.model.suggestion.request";
+    pub const MODEL_SUGGESTION_REPLY: &str = "codepuppy.model.suggestion.reply";
     pub const PACKAGE_SOURCE: &str = "codepuppy.package.source";
     /// Envelope-only: the body of this reply has no `type` member.
     pub const PACKAGE_SOURCE_REPLY: &str = "codepuppy.package.source.reply";
@@ -1949,6 +1954,28 @@ pub fn decode_inbound(control: &InboundControl) -> Result<DecodedInbound, WireEr
 /// families: nothing the engine does or asks for depends on it.
 pub fn decode_permission_step(control: &InboundControl) -> Result<PermissionStep, WireError> {
     family2::<PermissionStepBody>(control)?.check(control.request_id)
+}
+
+/// The providers of the model the chat runs on and of the one that was named for it.
+#[derive(Deserialize)]
+struct ModelSuggestionBody {
+    chat: ProviderId,
+    named: ProviderId,
+}
+
+#[derive(Serialize)]
+struct ModelSuggestionReply {
+    counts: bool,
+}
+
+/// Answers a [`kind::MODEL_SUGGESTION`] with the rule of the models domain. The rule knows nothing that changes, so
+/// no host is asked.
+pub fn answer_model_suggestion(mux: &mut PipeMultiplexer, control: &InboundControl) -> Result<PipeFrame, WireError> {
+    let ModelSuggestionBody { chat, named } = family2(control)?;
+    let body = &ModelSuggestionReply { counts: suggestion_counts(&chat, &named) };
+    let message_type = kind::MODEL_SUGGESTION_REPLY;
+    let out = Family2Out { message_type, id: control.request_id, body };
+    Ok(mux.reply(control.generation, control.request_id, message_type, &out)?)
 }
 
 #[derive(Deserialize)]

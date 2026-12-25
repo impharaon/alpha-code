@@ -22,12 +22,14 @@ mod wave2;
 
 use std::collections::BTreeSet;
 use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::Command;
 use std::sync::Arc;
 use std::time::Instant;
 
 use candidate::*;
 use codepuppy_contracts::entities::{InstallScope, SessionId};
-use codepuppy_contracts::layout::LayoutKey;
+use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
 use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
@@ -38,7 +40,7 @@ use codepuppy_extensions::encoding::decode_base64;
 use codepuppy_session::timeline::ExecutionStatus;
 use codepuppy_ui::components::StatusMark;
 use codepuppy_ui::host::{Env, Runtime};
-use codepuppy_ui::{Message, Node, action_list_key};
+use codepuppy_ui::{I18nCatalog, Locale, Message, Node, action_list_key};
 use entrypoints::*;
 use feature_conversation::{
     ATTACH, ATTACHMENT_INPUT, COMPACT, COMPOSER, CONTEXT_BUTTON, CONTEXT_GROUPS, CONTEXT_SOURCES, EXPORT_MARKDOWN,
@@ -46,7 +48,7 @@ use feature_conversation::{
 };
 use feature_customization::{BUILTIN_SAVE_KEY, BUILTIN_TEXT_KEY};
 use feature_workspace::FeatureAction as WorkspaceAction;
-use production::poll_until;
+use production::{CountingKeys, poll_until};
 use serde_json::{Value, json};
 use support::*;
 
@@ -958,4 +960,168 @@ fn a_chat_is_measured_summed_up_and_written_into_a_file() {
     assert!(written.contains(begin) && written.ends_with("## 助手\n\nthe slides\n"), "{written}");
     assert!(element(&run.rt, WINDOW_ERROR_KEY).is_none());
     run.quits();
+}
+
+// ── who pays for the work done for a chat ────────────────────────────────────────────────────
+
+/// Where the service of the user is, which only a program that was told of its certificate trusts.
+const LAB: &str = "lab.example.com";
+/// Names the folder with that certificate to the program that runs a case of this part.
+const TRUSTING: &str = "CODEPUPPY_CASE_TRUSTS";
+const OWN_KEY: &str = "sk-own-0001";
+const OWN_MODEL: &str = "own-large";
+const PLATFORM_MODEL: &str = "deepseek-v4-flash";
+
+/// Runs `case` over a computer with the service at [`LAB`], in a program of its own: an engine passes on which
+/// certificates its application was told to trust as it started.
+fn with_a_service(name: &str, case: impl FnOnce(&Machine)) {
+    let Some(folder) = std::env::var_os(TRUSTING) else {
+        let folder = TempRoot::new(&format!("{name}-trust"), BuildChannel::Dev);
+        std::fs::create_dir_all(&folder.path).unwrap();
+        let mut program = Command::new(std::env::current_exe().unwrap());
+        let ended = program
+            .args([name, "--exact", "--nocapture"])
+            .env(TRUSTING, &folder.path)
+            .env("NODE_EXTRA_CA_CERTS", folder.path.join("certificate.pem"))
+            .status();
+        assert!(ended.unwrap().success(), "{name}");
+        return;
+    };
+    let platform = Platform::start();
+    let gateway = Gateway::start(&platform);
+    let place = TempRoot::new(&format!("{name}-folder"), BuildChannel::Dev);
+    std::fs::create_dir_all(&place.path).unwrap();
+    write(&place.path.join("notes.txt"), b"friday\n");
+    let (install, _) = engine_of(&place.path);
+    let service = FarEnd::start(Path::new(&folder), runtime_of(&install), &gateway, &[LAB]);
+    let upstream = ToUpstream::at(service.address);
+    let world =
+        World::among(TempRoot::new(name, BuildChannel::Dev), place, CountingKeys::default(), platform, upstream);
+    let (folder, clock) = (world.folder.path.clone(), world.clock.clone());
+    case(&Machine::behind(gateway, world, &folder, clock, 0));
+}
+
+/// The user is signed in and has a service of their own, which the chat works with.
+fn begins_on_an_own_key(run: &mut Run<'_>) {
+    run.begins();
+    show_providers(&mut run.rt);
+    press(&mut run.rt, "models/providers-add");
+    let other = I18nCatalog::new(Locale::EnUs).text(Message::ProvidersOther);
+    pick_option(&mut run.rt, "models/provider-choice", other);
+    let address = format!("https://{LAB}/v1");
+    for (field, typed) in [("name", "Lab"), ("url", address.as_str()), ("model", OWN_MODEL), ("key", OWN_KEY)] {
+        fill(&mut run.rt, &format!("models/custom-{field}"), typed);
+    }
+    press(&mut run.rt, "models/provider-save");
+    run.wait("the service", |rt| element(rt, "models/provider-dialog").is_none());
+    picks_the_own_model(run);
+}
+
+/// The chat works with the model of the user's own service.
+fn picks_the_own_model(run: &mut Run<'_>) {
+    go(&mut run.rt, Surface::Models);
+    press(&mut run.rt, "models/picker");
+    run.wait("its model", |rt| offers(rt, "models/picker-option-custom", OWN_MODEL).is_some());
+    choose(&mut run.rt, "models/picker-option-custom", OWN_MODEL);
+    go(&mut run.rt, Surface::Conversation);
+}
+
+/// Has the model of a new chat send out the subagent `input` asks for, and waits until everybody is done. Returns who
+/// paid for the requests of the chat, the one for its title among them, and for those of the subagent, each with
+/// the model.
+fn sends_out(run: &mut Run<'_>, input: &Value) -> [Vec<(&'static str, String)>; 2] {
+    let gateway = &run.machine.gateway;
+    let before = gateway.calls();
+    gateway.calls_next("call_sub", "subagent", input);
+    // The chat, its subagent, and the chat once more if it hears of it later than that: who is first is not said.
+    for _ in 0..3 {
+        gateway.says_next("done");
+    }
+    run.send("have somebody look", SEND);
+    let asked = || gateway.all_calls().into_iter().skip(before);
+    run.wait("the report of the subagent", |rt| {
+        asked().map(|call| call.session).collect::<BTreeSet<_>>().len() == 2
+            && drawn(rt).iter().any(|(key, said)| key.ends_with(":body") && said == "Looks")
+    });
+    run.ends_with("done");
+    let session = run.session();
+    let (chat, others): (Vec<_>, Vec<_>) = asked().partition(|call| call.session.as_deref() == Some(session.as_str()));
+    [chat, others].map(|calls| {
+        let of = |call: ModelCall| {
+            let who = if call.bearer.as_deref() == Some(OWN_KEY) { "user" } else { "platform" };
+            (who, call.body["model"].as_str().unwrap().to_owned())
+        };
+        calls.into_iter().map(of).collect()
+    })
+}
+
+/// The model of the chat fills in a model of the platform for the subagent it sends out. The user pays for the chat
+/// with a key of their own, and nobody asked them: the subagent works with the model of the chat, and the
+/// answer says so.
+#[test]
+fn a_model_that_was_not_named_by_the_user_does_not_change_who_pays() {
+    with_a_service("a_model_that_was_not_named_by_the_user_does_not_change_who_pays", |machine| {
+        let mut run = Run::start(machine);
+        begins_on_an_own_key(&mut run);
+        let named = format!("codepuppy/{PLATFORM_MODEL}");
+        let input = json!({ "agent": "general", "description": "Looks", "prompt": "look", "model": named });
+        let [chat, subagent] = sends_out(&mut run, &input);
+        assert!(chat.iter().all(|paid| *paid == ("user", OWN_MODEL.to_owned())), "{chat:?}");
+        assert_eq!(subagent, [("user", OWN_MODEL.to_owned())]);
+        let answered = machine.gateway.turns().iter().flat_map(|turn| turn.texts("tool")).collect::<Vec<_>>();
+        assert!(answered.iter().any(|said| said.contains(&named) && said.contains("lab/own-large")), "{answered:?}");
+        run.quits();
+    });
+}
+
+/// An agent the user wrote a model of the platform into runs with it, whoever pays for the chat.
+#[test]
+fn an_agent_of_the_user_runs_with_the_model_they_gave_it() {
+    with_a_service("an_agent_of_the_user_runs_with_the_model_they_gave_it", |machine| {
+        let agent = json!({
+            "mode": "subagent", "description": "Looks around", "system": "Look around.",
+            "model": format!("codepuppy/{PLATFORM_MODEL}"),
+        });
+        let config = json!({ "agents": { "scout": agent } });
+        write(machine.world.root.compose().layout.path(LayoutKey::Config), config.to_string().as_bytes());
+        let mut run = Run::start(machine);
+        begins_on_an_own_key(&mut run);
+        let input = json!({ "agent": "scout", "description": "Looks", "prompt": "look" });
+        let [chat, subagent] = sends_out(&mut run, &input);
+        assert!(chat.iter().all(|paid| *paid == ("user", OWN_MODEL.to_owned())), "{chat:?}");
+        assert_eq!(subagent, [("platform", PLATFORM_MODEL.to_owned())]);
+        run.quits();
+    });
+}
+
+/// A project the user allowed names a model of the platform for its agents and for the titles of its chats. Neither
+/// moves a chat of the user's own service to the balance of their account.
+#[test]
+fn what_an_allowed_project_names_does_not_change_who_pays() {
+    with_a_service("what_an_allowed_project_names_does_not_change_who_pays", |machine| {
+        let model = format!("codepuppy/{PLATFORM_MODEL}");
+        let translator = json!({ "mode": "subagent", "model": model, "prompt": "Translate." });
+        let ours = json!({ "agent": { "translator": translator, "title": { "model": model } } });
+        let file = machine.world.folder.path.join(".codepuppy/codepuppy.jsonc");
+        write(&file, ours.to_string().as_bytes());
+
+        let mut run = Run::start(machine);
+        begins_on_an_own_key(&mut run);
+        machine.gateway.says_next("hello");
+        run.send("hi", SEND);
+        run.wait("the question about the project", |rt| element(rt, "app/project-trust:allow").is_some());
+        press(&mut run.rt, "app/project-trust:allow");
+        run.wait("the answer", |rt| element(rt, "app/project-trust:allow").is_none());
+        run.ends_with("hello");
+        run.quits();
+
+        let mut run = Run::start(machine);
+        picks_the_own_model(&mut run);
+        let input = json!({ "agent": "translator", "description": "Looks", "prompt": "look" });
+        let [chat, subagent] = sends_out(&mut run, &input);
+        assert!(chat.iter().all(|paid| *paid == ("user", OWN_MODEL.to_owned())), "{chat:?}");
+        assert!(chat.len() >= 3, "one of them asked for the title: {chat:?}");
+        assert_eq!(subagent, [("user", OWN_MODEL.to_owned())]);
+        run.quits();
+    });
 }

@@ -3,6 +3,7 @@
 
 mod catalog_wire;
 mod custom_providers;
+mod payer;
 mod recovery;
 mod resolve;
 mod service;

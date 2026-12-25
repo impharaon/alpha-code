@@ -1977,6 +1977,28 @@ packageIt.live("package agent delegates with its instructions and tool set", () 
   expect((yield* sessions.list({ parentID: parent.id })).data).toHaveLength(1)
 })))
 
+packageIt.live("an agent file the user imported on its own runs with the model in it", () => packageJourney(Effect.gen(function* () {
+  env({})
+  const sample = yield* invocationSample("claude:feature-dev", { "agents/code-architect.md": null, "agents/code-explorer.md": null, "commands/feature-dev.md": null })
+  expect(sample.description.entries.map((entry) => entry.sourceName)).toEqual(["code-reviewer"])
+  yield* invocationNativeServices
+  const ext = yield* activateExtUntilFinished
+  const target = sample.hostNames["agent:agents/code-reviewer.md"]!
+  yield* ext.finish((yield* Agent.Service).get(target as never).pipe(Effect.map(agent => !!agent)))
+  const sessions = yield* Sessions.Service
+  const location = yield* Location.Service
+  const parent = yield* sessions.create({ location: { directory: location.directory }, title: "Imported agent", agent: "build", model: { providerID: "test", id: "picked" } } as never)
+  const snapshot = yield* (yield* Tool.Service).snapshot()
+  const call = (id: string, input: Record<string, unknown>) =>
+    snapshot.execute({ sessionID: parent.id, agent: "build" as never, messageID: "msg_imported" as never, call: { type: "tool-call", name: "subagent", id, input: { description: "Review", prompt: "review", ...input } } })
+  const result = yield* call("call_imported", { agent: target })
+  expect(result.metadata).toMatchObject({ codepuppyWorkModel: { model: { providerID: "test", id: "source-sonnet" } } })
+  expect((yield* sessions.list({ parentID: parent.id })).data[0]?.model).toMatchObject({ providerID: "test", id: "source-sonnet" })
+  // Nothing is said of a subagent that simply works with the model of the chat.
+  expect((yield* call("call_general", { agent: "general" })).metadata).not.toHaveProperty("codepuppyWorkModel")
+  yield* subagentReports(parent.id)
+})))
+
 packageIt.live("package commands invoke the source renderer only after an explicit call", () => packageJourney(Effect.gen(function* () {
   env({})
   const original = yield* Effect.promise(() => captureStandardFixture("claude:feature-dev"))

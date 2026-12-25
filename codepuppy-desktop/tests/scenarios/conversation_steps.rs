@@ -19,15 +19,21 @@ mod support;
 mod wave2;
 
 use candidate::*;
+use codepuppy_contracts::entities::{CanonicalToolId, ToolOrigin};
+use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_contracts::permissions::PermissionTier;
-use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
+use codepuppy_contracts::primitives::Sha256Digest;
+use codepuppy_desktop::composition::managed_engine::EngineInstall;
+use codepuppy_desktop::{DesktopHost, HostSeams, Surface, WindowShell};
 use codepuppy_session::timeline::ExecutionStatus;
+use codepuppy_session::tool_display::TrustedAuthorityKind;
 use codepuppy_ui::components::{StepDetail, TurnStep, TurnStepState};
 use codepuppy_ui::frame::TITLE_STATUS_KEY;
 use codepuppy_ui::host::{Env, Key, Mods, Runtime};
 use codepuppy_ui::{I18nCatalog, Locale, Message};
 use entrypoints::*;
 use feature_conversation::SEND;
+use production::CountingEngine;
 use serde_json::json;
 use support::*;
 
@@ -159,4 +165,40 @@ fn a_tool_of_the_application_is_shown_as_its_own() {
     let asked = StepDetail::Output("weekly report".to_owned());
     assert_eq!(detail, [asked, from(Message::StepFromCloud, Message::StepRanInCloud)]);
     chat.quits();
+}
+
+/// Whose a tool is comes from the installation the application starts its engines from, and from what its cloud offers.
+/// What is on none of these lists is not its own, whoever vouches for it, and without them only the cloud's are.
+#[test]
+fn the_own_tools_are_those_the_installation_lists_and_those_of_the_cloud() {
+    use TrustedAuthorityKind::{Bundled, Cloud};
+    let root = TempRoot::new("own-tools", BuildChannel::Dev);
+    // Nothing of this computer is opened by asking for it.
+    let shown = || {
+        let own = HostSeams::system(&root.layout(), CountingEngine::managed(), |_| None).unwrap().system.own_tools;
+        let evidence = Sha256Digest::hash_bytes(b"the files of some version");
+        [
+            (ToolOrigin::Plugin, "plugin:%2Fan%2Folder%2Fversion:codepuppy_echo", Bundled, "plugin:codepuppy-ext"),
+            (ToolOrigin::Mcp, "mcp:word:read_docx", Bundled, "mcp:word"),
+            (ToolOrigin::Plugin, "plugin:codepuppy-cloud:cloud_web_search", Cloud, "native:codepuppy-cloud"),
+            (ToolOrigin::Plugin, "plugin:%2Fan%2Folder%2Fversion:tidy", Bundled, "plugin:codepuppy-ext"),
+        ]
+        .map(|(origin, tool, kind, binding)| {
+            own.verifies(origin, &CanonicalToolId::new(tool).unwrap(), kind, binding, &evidence)
+        })
+    };
+    assert_eq!(shown(), [false, false, true, false]);
+
+    let install = EngineInstall::of_this_application(&codepuppy_storage::resolve_data_layout(&root.layout()).unwrap());
+    // As `packages/ext/scripts/build.ts` writes it.
+    let extension = r#"{
+  "moduleSha256": "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d",
+  "tools": ["cloud_web_search", "codepuppy_echo"],
+  "readable": { "cloud_web_search": "Search the web", "codepuppy_echo": "Echo" }
+}
+"#;
+    write(&install.ext_plugin.unwrap().join("bundled-tools.json"), extension.as_bytes());
+    // A real one (`packages/ext/test-fixtures/office-mcp/PROVENANCE.txt`).
+    write(&install.office_manifest, include_bytes!("../../../packages/ext/test-fixtures/office-mcp/tools.json"));
+    assert_eq!(shown(), [true, true, true, false]);
 }

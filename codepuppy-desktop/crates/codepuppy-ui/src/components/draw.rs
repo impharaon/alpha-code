@@ -43,6 +43,9 @@ pub(crate) trait Host {
     /// A box the application types in. Rune asks it for the type of the window's state, which only the
     /// page knows.
     fn text_box(&self, text_box: &TextBox<'_>) -> El;
+
+    /// This page, for what is made of it when it is not drawn any more.
+    fn later(&self) -> Rc<dyn Host>;
 }
 
 /// A picture in the page: straight-alpha sRGB RGBA8 pixels, rows top first. Pass the same `Arc` while it
@@ -66,6 +69,11 @@ pub enum Mark {
     /// The first letter of a name that has no picture.
     Letters(String),
     Picture(Picture),
+}
+
+/// What stands for `name` where it has no picture.
+pub(crate) fn first_letter(name: &str) -> String {
+    name.trim().chars().next().into_iter().flat_map(char::to_uppercase).collect()
 }
 
 impl From<IconName> for Mark {
@@ -105,30 +113,15 @@ pub(crate) struct Draw<'a> {
 }
 
 /// What rows are drawn with that are made as they come into view: the page as it was when their list was
-/// drawn. They hold no nodes of the page.
+/// drawn.
 #[derive(Clone)]
 pub(crate) struct Later {
     catalog: I18nCatalog,
     theme: DesktopTheme,
+    selected: Option<Rc<str>>,
     memory: Memory,
     send: Send,
-}
-
-/// The page of [`Later`].
-struct NoNodes;
-
-impl Host for NoNodes {
-    fn node(&self, _: &Node) -> El {
-        el()
-    }
-
-    fn node_in_popup(&self, _: &Node, _: &str) -> El {
-        el()
-    }
-
-    fn text_box(&self, _: &TextBox<'_>) -> El {
-        el()
-    }
+    host: Rc<dyn Host>,
 }
 
 impl Later {
@@ -136,10 +129,10 @@ impl Later {
         drawn(&Draw {
             catalog: &self.catalog,
             theme: &self.theme,
-            selected: None,
+            selected: self.selected.as_deref(),
             memory: self.memory.clone(),
             send: Rc::clone(&self.send),
-            host: &NoNodes,
+            host: &*self.host,
         })
     }
 }
@@ -147,7 +140,8 @@ impl Later {
 impl Draw<'_> {
     pub fn later(&self) -> Later {
         let (memory, send) = (self.memory.clone(), Rc::clone(&self.send));
-        Later { catalog: *self.catalog, theme: *self.theme, memory, send }
+        let selected = self.selected.map(Rc::from);
+        Later { catalog: *self.catalog, theme: *self.theme, selected, memory, send, host: self.host.later() }
     }
 
     pub fn palette(&self) -> &'static Palette {
@@ -271,8 +265,7 @@ impl Draw<'_> {
             Mark::Provider(id) => provider_mark(id, size, ink),
             Mark::Letters(name) => {
                 let palette = self.palette();
-                let first: String = name.trim().chars().next().into_iter().flat_map(char::to_uppercase).collect();
-                let letter = text(first).font(self.theme.typography.strong(size * 0.55));
+                let letter = text(first_letter(name)).font(self.theme.typography.strong(size * 0.55));
                 row()
                     .size(size, size)
                     .items_center()

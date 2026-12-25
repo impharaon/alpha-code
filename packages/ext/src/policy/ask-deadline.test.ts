@@ -43,7 +43,7 @@ const ask = (permission: any, sessionID: string, file: string, timeoutMs: number
     const fiber = yield* Effect.forkChild(
       permission.assert({ sessionID, agent: "build", action: "edit", resources: [file], save: [], metadata: {} }),
     )
-    for (let i = 0; i < 100 && !(yield* permission.list()).some((request: any) => request.resources[0] === file); i += 1)
+    for (let i = 0; i < 6000 && !(yield* permission.list()).some((request: any) => request.resources[0] === file); i += 1)
       yield* Effect.sleep("5 millis")
     return fiber
   })

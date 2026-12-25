@@ -13,6 +13,7 @@ mod support;
 #[path = "../support/wave2.rs"]
 mod wave2;
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -119,9 +120,12 @@ impl Run {
         self.host.conversation_action(self.window, action).unwrap();
     }
 
-    fn attach(&self, file: &str) {
-        let attachment =
-            AttachmentRef { mime: String::new(), url: format!("file:///{file}"), filename: Some(file.to_owned()) };
+    /// Attaches the file `file` of `folder`, which is there from now on.
+    fn attach(&self, folder: &Path, file: &str) {
+        let path = folder.join(file);
+        std::fs::write(&path, file).unwrap();
+        let url = format!("file://{}", path.display());
+        let attachment = AttachmentRef { mime: String::new(), url, filename: Some(file.to_owned()) };
         self.host.attach_to_draft(self.window, attachment, None).unwrap();
     }
 
@@ -482,13 +486,13 @@ fn a_message_that_waits_goes_out_with_what_it_was_pressed_with() {
     let outside = computer(&[CHAT, REASONER]);
     let (run, gate) = begin_with_slow_models(&outside, &root);
     poll_until(&run.host, "the window's folder", |host| host.chat(run.window).is_some());
-    run.attach("before.md");
+    run.attach(&root.path, "before.md");
     run.converse(ConversationAction::SelectTier(PermissionTier::ReadOnly));
     press_send(&run.host, run.window, "as it was pressed");
     poll_until(&run.host, "the read of the models", |_| gate.entered() == 1);
 
     run.pick(REASONER);
-    run.attach("after.md");
+    run.attach(&root.path, "after.md");
     run.converse(ConversationAction::SelectTier(PermissionTier::FullUnsandboxed));
     run.converse(ConversationAction::EditDraft(String::from("as it was pressed, and more")));
     gate.open();

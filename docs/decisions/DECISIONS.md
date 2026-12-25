@@ -14,7 +14,7 @@ last_reviewed: 2026-12-22
 
 ## 原生升级时如何选用旧决策
 
-- 桌面职责查 ADR-060，生命周期查 ADR-059，Rust 工程与引擎边界查 ADR-061。平台结算、产品权限及上游保护按各自有效条款执行。旧客户端实现细节仅解释旧端，禁止将其用作原生实现前提。
+- 桌面职责和[意图继承与行为验收](ADR-060-native-desktop-boundaries.md#意图继承与行为验收)查 ADR-060，生命周期查 ADR-059，Rust 工程与引擎边界查 ADR-061。平台结算、产品权限及上游保护按各自有效条款执行。旧客户端实现细节仅解释旧端，禁止将其用作原生实现前提。
 - 按适用条款查原文修订、后继、已批准规格和实际入口。只引用 active_clauses，部分生效时使用带条款键的编号，如 `ADR-019#project`。提案、仅供追溯、废弃、撤回及试验记录均不能作为常规开发约束。取代箭头表示前往下一份记录，继续追到有效依据。
 - [引擎换代规格](../specs/opencode-generation-switch/spec.md) 和 ADR-037 分别管既有批准和后续切换纪律。旧 v1 接口不决定现行代次。[交互插件规格](../specs/opencode-js-runtime-plugins/spec.md)及ADR-040#host-code 的签署范围限定受管例外。自动化隔离与磁盘数组封口继续有效。
 - 仅改私有实现无需另立决定。改变决策时在原文记录依据、保留条款、替代范围和证据，运行 `python3 scripts/adr.py --write` 同步两份派生视图。分歧只影响相关条款。按 ADR-063 迁移目录，[旧索引及历史注释](https://github.com/impharaon/alpha-code/blob/792a9ed80aadc7d68ee7e54f91c7ed9f7a17028b/.claude/rules/DECISIONS.md)仅供追溯。
@@ -72,7 +72,7 @@ last_reviewed: 2026-12-22
 | [ADR-048](ADR-048-upstream-updates-never-regress-codepuppy-authority.md) | partially_superseded | shared · `sovereignty` 上游更新不得交回已接管的能力，保留产品权威、回归防护和接管清点。 | frontend-pin → ADR-056 / frontend-patch → ADR-056 |
 | [ADR-049](ADR-049-project-opencode-config-behind-trust.md) | accepted | shared · `project-trust` 仅在信任边界内读取项目配置，按修订排除桌面退役的隐式发现。 | — |
 | [ADR-050](ADR-050-secrets-output-capture.md) | accepted | shared · `redact` 在引擎发布输出前遮盖敏感值，验证实际发布链。 | — |
-| [ADR-051](ADR-051-scheme-b-subprocess-sandbox.md) | accepted | shared · `sandbox` 按会话权限约束实际执行单元，核对各平台执行边界。 | — |
+| [ADR-051](ADR-051-scheme-b-subprocess-sandbox.md) | accepted | shared · `sandbox` 按会话步骤约束实际执行单元，解围限单次，使用时复核授权范围、有效性与实际目标，核对各平台边界。 | — |
 | [ADR-052](ADR-052-plugin-package-v2-and-config-4layer.md) | accepted | shared · `package` 统一插件包、安装账本和四层配置，各数据根独占写入。 | — |
 | [ADR-053](ADR-053-data-sovereignty-independent-roots.md) | accepted | shared · `roots` 桌面、会话与引擎数据按渠道隔离。原生新装采用干净根，旧版本迁移步骤不自动延伸。 | — |
 | [ADR-054](ADR-054-mcp-2026-skills-and-tasks-seams.md) | accepted | shared · `mcp` MCP 技能按需读取并核对摘要同意，任务事件及终态可对账。 | — |

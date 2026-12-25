@@ -205,6 +205,12 @@ impl Snapshot {
         self.chats.get(session).map(|chat| &chat.directory)
     }
 
+    /// The same of a chat of the user's own. One that works for another chat or for an automation is none, also
+    /// once they looked into it, until they write there themselves.
+    pub fn own_chat_folder(&self, session: &SessionId) -> Option<&CanonicalDirectory> {
+        self.chats.get(session).filter(|chat| chat.is_shown()).map(|chat| &chat.directory)
+    }
+
     /// What the projects in `folders` are called, whether or not the engine still lists them.
     pub fn folder_names(&self, folders: &[CanonicalDirectory]) -> Vec<String> {
         let called = |folder: &CanonicalDirectory| {
@@ -217,10 +223,11 @@ impl Snapshot {
     fn project_chat(&self, session: &SessionId) -> Option<ProjectChat> {
         let chat = self.chats.get(session)?;
         let status = self.timeline(session).map(|timeline| timeline.status());
+        let is_in_turn = matches!(status, Some(ExecutionStatus::Running { .. } | ExecutionStatus::Stopping));
         Some(ProjectChat {
             chat: ChatEntry { session: session.clone(), title: self.chat_name(session) },
             updated: chat.updated(),
-            is_running: matches!(status, Some(ExecutionStatus::Running { .. } | ExecutionStatus::Stopping)),
+            is_running: is_in_turn || self.call_in(session).is_some(),
         })
     }
 }

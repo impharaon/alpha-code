@@ -5,7 +5,7 @@ import { createHash } from "node:crypto"
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
-import { join, relative, resolve } from "node:path"
+import { dirname, join, relative, resolve } from "node:path"
 import type { BuildId } from "./builds"
 import { ENGINE_FILES } from "./candidate"
 import { NODE_ARCHIVES, askNode, placeNode, type NodePlatform } from "./node-runtime"
@@ -126,6 +126,12 @@ function installExtension(built: string, out: string) {
   for (const file of new Bun.Glob("*.wasm").scanSync(built)) cpSync(join(built, file), join(out, file))
 }
 
+/** The migrations this engine runs on the database of the chats, under the ids it notes there. */
+export async function engineMigrations() {
+  const { migrations } = await import("../../packages/core/src/database/migration.gen")
+  return migrations.map((migration) => migration.id)
+}
+
 export interface EngineRuntimeInput {
   /** The folder to fill, `…/runtimes/engine`. */
   out: string
@@ -160,10 +166,15 @@ export async function buildEngineRuntime(input: EngineRuntimeInput) {
     installExtension(builtExt, at("codepuppy-ext"))
     const { buildFenceAddon } = await import("../../packages/ext/scripts/build-fence-addon")
     buildFenceAddon({ out: at(ENGINE_FILES.fence), buildId: input.marker })
+    const { buildPackageManagerHelper } = await import("../../packages/ext/scripts/build-package-manager-helper")
+    buildPackageManagerHelper(at(ENGINE_FILES.packages))
     await Promise.all([
       bundle(sidecar, input.out, "sidecar", node),
       bundle(join(ext, "host/main/execution-file-worker.ts"), input.out, "execution-file-worker", node),
     ])
+    const { buildOfficePage } = await import("../../packages/ext/scripts/build-office-page")
+    await buildOfficePage(at(dirname(ENGINE_FILES.officePage)))
+    writeFileSync(at(ENGINE_FILES.migrations), `${JSON.stringify({ ids: await engineMigrations() }, null, 2)}\n`)
     signPrograms(input.out)
     await checkServices(input.out)
     const engineVersion = JSON.parse(readFileSync(join(repository, "packages/core/package.json"), "utf8")).version as string

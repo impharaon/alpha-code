@@ -6,74 +6,41 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use codepuppy_contracts::settings::{CodePuppySettings, EndpointOverridesV1, SettingsAuthority};
-use codepuppy_models::{ModelRecoveryAction, Snapshot as ModelsSnapshot, preferred_model_ref};
+use codepuppy_contracts::settings::{CodePuppySettings, SettingsAuthority};
+use codepuppy_engine::configuration::InEffect;
+use codepuppy_models::preferred_model_ref;
+use codepuppy_platform::system::editors::EDITORS;
+use codepuppy_platform::system::sound_player::SOUNDS;
 use codepuppy_settings::{
-    CapabilityDocument, CapabilityEditError, DocumentState, DomainError as SettingsError, SettingsService,
-    Snapshot as SettingsSnapshot,
+    CapabilityDocument, CapabilityEditError, ClashingPlace, DocumentState, DomainError as SettingsError,
+    SettingsService, Snapshot as SettingsSnapshot,
 };
 use codepuppy_ui::host::KeyPlatform;
-use codepuppy_ui::{Message, ShortcutReport, ThemeChoice};
+use codepuppy_ui::{I18nCatalog, Locale, Message, ShortcutReport, ThemeChoice};
 use feature_settings::{
-    CapabilityDocumentStatus, CapabilityDocumentView, CapabilityProblemView, DocumentHealth, EndpointKind,
-    FeatureAction as SettingsAction, MemoryCandidateView, MemoryProjectionStatus, MemoryProjectionView, ModelOption,
-    SavedRuleView, SettingsSectionTab, SettingsTextField, ViewProps as SettingsProps,
+    CapabilityDocumentStatus, CapabilityDocumentView, CapabilityProblemView, ClashView, DocumentHealth, EditorChoice,
+    FeatureAction as SettingsAction, MemoryCandidateView, MemoryProjectionStatus, MemoryProjectionView, ProblemView,
+    RowSave, SavedRuleView, SettingsSectionTab, SettingsTextField, ShortcutRecording, StartedView, VersionView,
+    ViewProps as SettingsProps,
 };
 
 use super::status;
+use crate::application::system::diagnosis::{EngineRestart, LogsExport};
 use crate::application::{HostError, WindowMemory};
-use crate::composition::{SettingsPortsBox, short_revision};
+use crate::composition::SettingsPortsBox;
 
 /// The notification sounds that ship with the desktop, in the order the page offers them. The
 /// same ids and order as the current desktop's `SOUND_OPTIONS`
 /// (`packages/app/src/shell/notifications/sound.ts`), so a stored choice keeps its meaning.
-pub const BUILT_IN_SOUNDS: [&str; 45] = [
-    "alert-01",
-    "alert-02",
-    "alert-03",
-    "alert-04",
-    "alert-05",
-    "alert-06",
-    "alert-07",
-    "alert-08",
-    "alert-09",
-    "alert-10",
-    "bip-bop-01",
-    "bip-bop-02",
-    "bip-bop-03",
-    "bip-bop-04",
-    "bip-bop-05",
-    "bip-bop-06",
-    "bip-bop-07",
-    "bip-bop-08",
-    "bip-bop-09",
-    "bip-bop-10",
-    "staplebops-01",
-    "staplebops-02",
-    "staplebops-03",
-    "staplebops-04",
-    "staplebops-05",
-    "staplebops-06",
-    "staplebops-07",
-    "nope-01",
-    "nope-02",
-    "nope-03",
-    "nope-04",
-    "nope-05",
-    "nope-06",
-    "nope-07",
-    "nope-08",
-    "nope-09",
-    "nope-10",
-    "nope-11",
-    "nope-12",
-    "yup-01",
-    "yup-02",
-    "yup-03",
-    "yup-04",
-    "yup-05",
-    "yup-06",
-];
+pub const BUILT_IN_SOUNDS: [&str; SOUNDS.len()] = {
+    let mut ids = [""; SOUNDS.len()];
+    let mut at = 0;
+    while at < ids.len() {
+        ids[at] = SOUNDS[at].0;
+        at += 1;
+    }
+    ids
+};
 
 /// The settings serial queue of one channel data root.
 pub type DesktopSettings = SettingsService<SettingsPortsBox>;
@@ -83,29 +50,19 @@ pub type DesktopSettings = SettingsService<SettingsPortsBox>;
 pub enum SettingsEffect {
     /// The domain accepted the request (`changed` is false when the value was already current).
     Committed { changed: bool },
+    /// The document was read again. What is published says what came of it.
+    Read,
     /// It was not made; the page shows the reason.
     Refused(HostError),
 }
 
 pub const fn health(state: DocumentState) -> DocumentHealth {
     match state {
-        DocumentState::Unread => DocumentHealth::Loading,
+        DocumentState::Unread => DocumentHealth::Unread,
         DocumentState::Missing | DocumentState::Valid => DocumentHealth::Healthy,
         DocumentState::UiInvalid => DocumentHealth::UiInvalid,
         DocumentState::Corrupt => DocumentHealth::Corrupt,
     }
-}
-
-fn new_chat_options(models: &ModelsSnapshot) -> Vec<ModelOption> {
-    models
-        .choices
-        .iter()
-        .map(|choice| ModelOption {
-            reference: format!("{}/{}", choice.key.provider_id.as_str(), choice.key.model_id.as_str()),
-            name: choice.name.clone(),
-            unavailable: choice.unavailable,
-        })
-        .collect()
 }
 
 /// What one window shows of the settings page besides the published snapshot.
@@ -114,37 +71,49 @@ pub struct WindowSettings {
     pub section: SettingsSectionTab,
     /// Why the window's last edit was refused.
     pub refused: Option<HostError>,
+    /// What the window changed that is not stored, the oldest first: the rows show it already.
+    pub unstored: Vec<SettingsAction>,
+    /// How the last change of each row went.
+    pub saves: BTreeMap<&'static str, RowSave>,
     /// The scheme picked in the window while the settings could not be read.
     pub unsaved_scheme: Option<ThemeChoice>,
+    pub language: Locale,
+    /// The editors of this computer.
+    pub editors: Vec<EditorChoice>,
+    pub can_try_sounds: bool,
+    pub recording: Option<ShortcutRecording>,
     pub memory: MemoryProjectionView,
     pub capability: Option<CapabilityDocumentView>,
     /// What the user allowed for good where the window works.
     pub saved_rules: Vec<SavedRuleView>,
     /// Whether this system confines what the assistant runs.
     pub os_sandbox: bool,
-    /// Whether what opens the stored credentials is in the keychain of the system, where a clear leaves it.
-    pub keychain: bool,
-    pub clearing: bool,
-    /// What the window typed into text fields and has not applied.
-    pub text_drafts: BTreeMap<SettingsTextField, String>,
+    pub export: StartedView,
+    pub restart: StartedView,
+    pub problems: Vec<ProblemView>,
+    pub version: VersionView,
     /// The input method's open composition and the field it is in.
     pub composing: Option<(SettingsTextField, String)>,
 }
 
 /// The capability document in `file` as one window shows it: `stored` as last read, and the window's own
-/// `typed` text, which may be on its way to the disk.
+/// `typed` text, which may be on its way to the disk or say something else in `clashes`. What is stored counts from
+/// `in_effect` on.
 pub fn capability_view(
     stored: &Result<CapabilityDocument, CapabilityEditError>,
     typed: Option<&String>,
     saving: bool,
+    clashes: &[ClashingPlace],
     file: &Path,
+    in_effect: InEffect,
 ) -> CapabilityDocumentView {
     let problem = |reason| Some(CapabilityProblemView { reason, file: file.display().to_string() });
     let stored = match stored {
         Ok(stored) => stored,
         Err(error) => {
             let (status, text) = (CapabilityDocumentStatus::Unavailable, String::new());
-            return CapabilityDocumentView { status, text, problem: problem(status::capability_error(error)) };
+            let problem = problem(status::capability_error(error));
+            return CapabilityDocumentView { status, text, counts: None, problem, clashes: Vec::new() };
         }
     };
     let text = typed.unwrap_or(&stored.text).clone();
@@ -155,14 +124,53 @@ pub fn capability_view(
     } else {
         CapabilityDocumentStatus::Edited
     };
+    let counts = match in_effect {
+        InEffect::Now => None,
+        InEffect::OnceIdle => Some(Message::SettingsCapabilityCountsOnceIdle),
+        InEffect::NextStart => Some(Message::SettingsCapabilityCountsNextStart),
+    };
+    // Of a text that is not stored, or has no effect at all, that says nothing.
+    let counts = counts.filter(|_| status == CapabilityDocumentStatus::Stored && stored.is_usable);
     // It is the text of this page that mends it.
     let problem = if stored.is_usable { None } else { problem(Message::SettingsCapabilityBroken) };
-    CapabilityDocumentView { status, text, problem }
+    // Taken back to what is stored, the text meets nothing.
+    let clashes = clashes.iter().filter(|_| status == CapabilityDocumentStatus::Edited).map(|place| ClashView {
+        place: place.name.clone(),
+        stored: place.stored.clone(),
+        typed: place.typed.clone(),
+    });
+    CapabilityDocumentView { status, text, counts, problem, clashes: clashes.collect() }
+}
+
+/// What the page says of the export of the logs; `downloads` is the folder the words have a name for.
+pub fn export_view(export: &LogsExport, downloads: Option<&Path>, catalog: &I18nCatalog) -> StartedView {
+    let outcome = match export {
+        LogsExport::Idle | LogsExport::Exporting => None,
+        LogsExport::Failed => Some(Message::LogsNotExported.into()),
+        LogsExport::Done { place } => {
+            let folder = place.parent().filter(|folder| Some(*folder) != downloads).and_then(Path::file_name);
+            let folder = folder.map(|folder| folder.to_string_lossy().into_owned());
+            let folder = folder.unwrap_or_else(|| catalog.text(Message::SettingsDownloads).to_owned());
+            let name = place.file_name().unwrap_or_default().to_string_lossy();
+            Some(format!("{}{name}", catalog.filled(Message::SettingsLogsSavedIn, &folder)).into())
+        }
+    };
+    StartedView { is_running: *export == LogsExport::Exporting, outcome }
+}
+
+/// What the page says of the new start of the engine.
+pub fn restart_view(restart: EngineRestart) -> StartedView {
+    let outcome = match restart {
+        EngineRestart::Idle | EngineRestart::Running => None,
+        EngineRestart::Done => Some(Message::SettingsEngineRestarted.into()),
+        EngineRestart::Failed => Some(Message::SettingsEngineNotRestarted.into()),
+    };
+    StartedView { is_running: restart == EngineRestart::Running, outcome }
 }
 
 /// What the page says of the window's last edit, which `refused` kept from being made. The document it asks
 /// to repair may be whole again by now, repaired in another window: then it is one that changed.
-fn last_error(refused: &HostError, health: DocumentHealth) -> Message {
+pub fn last_error(refused: &HostError, health: DocumentHealth) -> Message {
     let needs_repair = matches!(refused, HostError::Settings(SettingsError::DocumentCorrupt));
     if needs_repair && health == DocumentHealth::Healthy {
         return Message::SettingsErrorRevisionConflict;
@@ -170,59 +178,66 @@ fn last_error(refused: &HostError, health: DocumentHealth) -> Message {
     status::window_error(refused)
 }
 
-/// Full page props from the published snapshots and the window's own state. `models` is the
-/// resolution of the chat the window shows.
-pub fn props(settings: &SettingsSnapshot, models: &ModelsSnapshot, window: WindowSettings) -> SettingsProps {
-    let ui = settings.ui.as_ref().map(|authority| authority.value.clone());
+/// `found`, and after them the one that is `chosen` and not there any more: a file is opened with what the system
+/// has for it then.
+fn editors(mut found: Vec<EditorChoice>, chosen: &str) -> Vec<EditorChoice> {
+    let gone = EDITORS.iter().find(|(id, _)| *id == chosen && !found.iter().any(|editor| editor.id == chosen));
+    found.extend(gone.map(|(id, name)| EditorChoice { id: (*id).to_owned(), name: (*name).to_owned(), icon: None }));
+    found
+}
+
+/// Full page props from the published snapshot and the window's own state. While the settings are damaged the
+/// rows show the defaults, which is what a change makes them anew from.
+pub fn props(settings: &SettingsSnapshot, window: WindowSettings) -> SettingsProps {
+    let health = health(settings.state);
+    let stored = settings.ui.as_ref().map(|authority| authority.value.clone());
+    let mut ui = stored.or_else(|| is_damaged(settings.state).then(CodePuppySettings::default));
+    if let Some(ui) = &mut ui {
+        for change in &window.unstored {
+            change.edit_ui(ui);
+        }
+    }
+    let editors = editors(window.editors, ui.as_ref().map_or("", |ui| &ui.general.open_files_with));
     let shortcuts = ShortcutReport::new(
         ui.as_ref().map(|ui| &ui.keybinds).unwrap_or(&CodePuppySettings::default().keybinds),
         KeyPlatform::current(),
     );
     SettingsProps {
         section: window.section,
-        health: health(settings.state),
+        health,
         settings: ui,
-        endpoints: settings.endpoints.clone(),
+        saves: window.saves,
+        language: window.language,
+        editors,
         memory: window.memory,
         capability: window.capability,
         saved_rules: window.saved_rules,
         os_sandbox: window.os_sandbox,
-        keychain: window.keychain,
-        clearing: window.clearing,
-        needs_credit: models.selected_recovery() == Some(ModelRecoveryAction::ShowExistingBillingEntry),
-        revision: settings.ui.as_ref().map(|authority| short_revision(&authority.revision)),
-        last_error: window.refused.as_ref().map(|refused| last_error(refused, health(settings.state))),
+        export: window.export,
+        restart: window.restart,
+        problems: window.problems,
+        version: window.version,
+        has_wsl: codepuppy_platform::host_target() == codepuppy_platform::HostTarget::Windows,
+        last_error: window.refused.as_ref().map(|refused| last_error(refused, health)),
         unsaved_scheme: window.unsaved_scheme,
-        new_chat_options: new_chat_options(models),
         sound_options: BUILT_IN_SOUNDS.iter().map(|sound| (*sound).to_owned()).collect(),
+        can_try_sounds: window.can_try_sounds,
         shortcuts,
-        text_drafts: window.text_drafts,
+        recording: window.recording,
         composing: window.composing,
     }
 }
 
-/// The endpoint patch that turns `current` into the result of `action`: changed endpoints only,
-/// a cleared pin as a blank value. `None` when the action does not edit endpoints.
-fn endpoint_patch(current: &EndpointOverridesV1, action: &SettingsAction) -> Option<EndpointOverridesV1> {
-    let mut next = current.clone();
-    if !action.edit_endpoints(&mut next) {
-        return None;
-    }
-    let mut patch = EndpointOverridesV1::default();
-    for kind in EndpointKind::ALL {
-        let (before, after) = (kind.get(current), kind.get(&next));
-        if before != after {
-            let value = Some(after.cloned().unwrap_or_default());
-            match kind {
-                EndpointKind::Web => patch.web = value,
-                EndpointKind::Platform => patch.platform = value,
-                EndpointKind::Account => patch.account = value,
-                EndpointKind::Cloud => patch.cloud = value,
-                EndpointKind::Mcp => patch.mcp = value,
-            }
-        }
-    }
-    Some(patch)
+/// Whether there is a document that nothing can be read from.
+const fn is_damaged(state: DocumentState) -> bool {
+    matches!(state, DocumentState::UiInvalid | DocumentState::Corrupt)
+}
+
+/// The defaults with the change of `action`, when that rebuilds a damaged document: a row that is changed does,
+/// after a copy of what was there is kept. A scheme that is picked holds in its window instead.
+fn rebuilt(action: &SettingsAction) -> Option<CodePuppySettings> {
+    let mut anew = CodePuppySettings::default();
+    (action.saving_row().is_some() && action.edit_ui(&mut anew)).then_some(anew)
 }
 
 /// Forwards a written settings action to the serial queue. `base` is the authority the window
@@ -235,26 +250,37 @@ pub fn apply(
 ) -> (SettingsEffect, Option<SettingsAuthority>) {
     match action {
         SettingsAction::Repair => committed(service.repair(None)),
+        SettingsAction::Reload => {
+            // One that cannot be read is published as that.
+            service.reload().ok();
+            (SettingsEffect::Read, None)
+        }
         _ => {
             let published = service.shared_snapshot();
-            let Some(patch) = endpoint_patch(&published.endpoints.clone().unwrap_or_default(), action) else {
-                return committed(service.edit_ui(base, |ui| reads_back(action) && action.edit_ui(ui)));
-            };
-            match service.patch_endpoints(&patch) {
-                Ok(snapshot) => (SettingsEffect::Committed { changed: true }, snapshot.ui),
-                Err(error) => (SettingsEffect::Refused(error.into()), None),
+            if let Some(anew) = rebuilt(action).filter(|_| is_damaged(published.state)) {
+                return committed(service.repair(Some(anew)));
             }
+            // A window that showed the defaults of a document that is whole by now changes what is stored.
+            let base = base.or(published.ui.as_ref());
+            committed(service.edit_ui(base, |ui| action.edit_ui(ui)))
         }
     }
 }
 
-/// Whether what `action` stores can be read back. The new-chat model is, with the models domain's
-/// parser: a reference it cannot read is no edit.
-fn reads_back(action: &SettingsAction) -> bool {
-    match action {
-        SettingsAction::SetNewChatModel(reference) => reference.is_empty() || preferred_model_ref(reference).is_some(),
-        _ => true,
-    }
+/// Like [`apply`] for the model new chats start on: `provider/model`, or empty for the recommendation of the
+/// platform. One the models domain cannot read back is no edit.
+pub fn set_new_chat_model(
+    service: &DesktopSettings,
+    base: Option<&SettingsAuthority>,
+    reference: &str,
+) -> (SettingsEffect, Option<SettingsAuthority>) {
+    committed(service.edit_ui(base, |ui| {
+        let is_read_back = reference.is_empty() || preferred_model_ref(reference).is_some();
+        if is_read_back {
+            reference.clone_into(&mut ui.models.new_chat);
+        }
+        is_read_back
+    }))
 }
 
 fn committed(
@@ -298,19 +324,6 @@ pub fn memory_view(memory: &WindowMemory) -> MemoryProjectionView {
 mod tests {
     use super::*;
 
-    #[test]
-    fn an_endpoint_patch_names_only_what_changed_and_clears_with_a_blank() {
-        let current = EndpointOverridesV1 { platform: Some(String::from("https://p.test")), ..Default::default() };
-        let set = SettingsAction::SetEndpoint(EndpointKind::Account, Some(String::from("https://a.test")));
-        assert_eq!(
-            endpoint_patch(&current, &set),
-            Some(EndpointOverridesV1 { account: Some(String::from("https://a.test")), ..Default::default() })
-        );
-        let reset = endpoint_patch(&current, &SettingsAction::ResetEndpoints).unwrap();
-        assert_eq!(reset, EndpointOverridesV1 { platform: Some(String::new()), ..Default::default() });
-        assert_eq!(endpoint_patch(&current, &SettingsAction::SetFontSize(14)), None);
-    }
-
     /// Trying again never helps a damaged document, and it is no matter of this window alone who repairs it.
     #[test]
     fn a_damaged_document_is_to_be_repaired_until_it_is() {
@@ -319,33 +332,5 @@ mod tests {
             assert_eq!(last_error(&damaged, health), Message::SettingsErrorNeedsRepair, "{health:?}");
         }
         assert_eq!(last_error(&damaged, DocumentHealth::Healthy), Message::SettingsErrorRevisionConflict);
-    }
-
-    #[test]
-    fn only_a_chosen_model_without_credit_is_answered_with_the_account_page() {
-        use codepuppy_contracts::entities::AccountEpoch;
-        use codepuppy_contracts::models::SelectedInvalidReason;
-
-        let needs_credit = |selected_invalid| {
-            let models = ModelsSnapshot { selected_invalid, ..ModelsSnapshot::initial(AccountEpoch::new(1)) };
-            let window = WindowSettings {
-                section: SettingsSectionTab::Models,
-                refused: None,
-                unsaved_scheme: None,
-                memory: memory_view(&WindowMemory::default()),
-                capability: None,
-                saved_rules: Vec::new(),
-                os_sandbox: true,
-                keychain: true,
-                clearing: false,
-                text_drafts: BTreeMap::new(),
-                composing: None,
-            };
-            props(&SettingsSnapshot::unread(), &models, window).needs_credit
-        };
-        assert!(needs_credit(Some(SelectedInvalidReason::NeedsCredit)));
-        for other in [None, Some(SelectedInvalidReason::NeedsLogin), Some(SelectedInvalidReason::ProviderGone)] {
-            assert!(!needs_credit(other), "{other:?}");
-        }
     }
 }

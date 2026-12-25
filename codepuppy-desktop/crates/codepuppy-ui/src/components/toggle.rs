@@ -121,9 +121,10 @@ impl Part for Switch {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Checked {
     On,
+    #[default]
     Off,
     /// Some of what it stands for.
     Mixed,

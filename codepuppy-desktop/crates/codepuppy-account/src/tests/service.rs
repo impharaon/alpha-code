@@ -12,7 +12,7 @@ use codepuppy_contracts::storage::{Confidentiality, StorageFailure};
 
 use super::{StoreEvent, VERIFIER, at, harness, identity, issued, secret};
 use crate::claims::{AccountStatusV1, MembershipState};
-use crate::credentials::{AllowedEnvSecrets, ByokKeyTable};
+use crate::credentials::{AllowedEnvSecrets, ByokKeyTable, EnvironmentKey, KeySource};
 use crate::credentials::{CredentialError, CredentialGeneration, EnvSecretName, PlatformPurposeScope, TokenPurpose};
 use crate::environments::{DiscoveredEndpoints, Edition, EndpointSource, ProcessEndpointOverrides, RouteMode};
 use crate::service::{
@@ -670,6 +670,54 @@ fn the_credential_revision_moves_with_everything_models_are_called_with_and_noth
     h.service.forget_all_credentials();
     moved("a credentials clear", true);
     assert!(h.service.byok_status().configured.is_empty());
+}
+
+#[test]
+fn a_key_of_the_environment_is_used_until_one_is_saved_and_only_its_end_is_told() {
+    let h = harness();
+    let provider = |id: &str| ProviderId::new(id).unwrap();
+    let named = |id: &str, name: &str, exported: Option<&str>| EnvironmentKey {
+        provider: provider(id),
+        name: EnvSecretName::parse(name).unwrap(),
+        exported: exported.map(secret),
+    };
+    h.service.look_for_keys_in(vec![
+        named("deepseek", "DEEPSEEK_API_KEY", None),
+        named("moonshot", "MOONSHOT_API_KEY", Some("sk-exported-7777")),
+        named("minimax", "MINIMAX_API_KEY", Some("  ")),
+    ]);
+    let marks = || -> Vec<(String, KeySource, String)> {
+        let marks = h.service.byok_status().marks.into_iter();
+        marks.map(|(id, mark)| (id.as_str().to_owned(), mark.source, mark.end)).collect()
+    };
+    let mark = |id: &str, source, end: &str| (id.to_owned(), source, end.to_owned());
+    let exported = mark("moonshot", KeySource::Environment, "7777");
+    assert_eq!(marks(), std::slice::from_ref(&exported));
+
+    // The file names it too: what the process was started with goes before it.
+    let mut env_secrets = AllowedEnvSecrets::default();
+    env_secrets.set(EnvSecretName::parse("DEEPSEEK_API_KEY").unwrap(), secret("sk-file-8888"));
+    env_secrets.set(EnvSecretName::parse("MOONSHOT_API_KEY").unwrap(), secret("sk-file-9999"));
+    let before = h.service.byok_status().revision;
+    h.service.restore_signed_in(RestoredAccount { env_secrets, ..RestoredAccount::default() });
+    assert!(h.service.byok_status().revision > before);
+    assert_eq!(marks(), [mark("deepseek", KeySource::Environment, "8888"), exported.clone()]);
+    assert_eq!(h.service.byok_key(&provider("deepseek")).unwrap().expose_secret(), "sk-file-8888");
+
+    // A saved key takes its place, and taking that away brings it back.
+    let api_key = secret("sk-saved-1234");
+    h.service.apply(Command::SetByokKey { provider: provider("deepseek"), api_key }).unwrap();
+    assert_eq!(marks(), [mark("deepseek", KeySource::Saved, "1234"), exported]);
+    let (process, manual) = (ProcessEndpointOverrides::default(), EndpointOverridesV1::default());
+    let access = h.service.model_access(h.service.current_epoch(), &process, &manual).unwrap();
+    let given: Vec<&str> = access.provider_keys.iter().map(|(_, key)| key.expose_secret().as_str()).collect();
+    assert_eq!(given, ["sk-saved-1234", "sk-exported-7777"]);
+    h.service.apply(Command::RemoveByokKey { provider: provider("deepseek") }).unwrap();
+    assert_eq!(h.service.byok_key(&provider("deepseek")).unwrap().expose_secret(), "sk-file-8888");
+
+    // One that is no longer than what is told of it is not told.
+    h.service.apply(Command::SetByokKey { provider: provider("own"), api_key: secret("abcd") }).unwrap();
+    assert_eq!(h.service.byok_status().marks[&provider("own")].end, "••");
 }
 
 /// The start reads the stored keys on another thread, so what it read can be older than an edit.

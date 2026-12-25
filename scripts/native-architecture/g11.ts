@@ -23,8 +23,8 @@ const REGISTRY = "docs/decisions/adr-registry.json"
 const INDEX = "docs/decisions/DECISIONS.md"
 /** What belongs to the native desktop: its workspace, its gates and its scripts. Each text file there is read, of any kind. */
 const SOURCE = /^codepuppy-desktop\/|^scripts\/(?:native-[^/]+\/|[^/]*native[^/]*$)/
-/** Not read: G11's own cases, which cite what is not in force to see it refused, and samples of others, which `samples.ts` holds to their bytes. */
-const NOT_OURS_TO_CITE = /^scripts\/native-architecture\/g11(?:-checkout)?\.cases\.ts$|^codepuppy-desktop\/tests\/samples\//
+/** Not read: G11's own cases, which cite what is not in force to see it refused, samples of others, which `samples.ts` holds to their bytes, and the published catalog, which its signatures hold to them. */
+const NOT_OURS_TO_CITE = /^scripts\/native-architecture\/g11(?:-checkout)?\.cases\.ts$|^codepuppy-desktop\/(?:tests\/samples\/|apps\/desktop\/assets\/catalog\.json$)/
 /** What only a record of the native desktop speaks of: its sources, its scripts and its specification. */
 const NATIVE_MATERIAL = /\bcodepuppy-desktop\b|\bCodePuppyNative\b|\bscripts\/native-|\bcodepuppy-native-(?:architecture|integration|upgrade)\b/
 /** The files that need not say whose they are. The list was closed when the native desktop began: one more is another list. */

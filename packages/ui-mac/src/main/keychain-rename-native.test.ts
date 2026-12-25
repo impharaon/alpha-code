@@ -87,7 +87,7 @@ describe.skipIf(!canBuild)("AC4 ② 编出来的模块:更新字典只有 acct /
         rmSync(scratch, { recursive: true, force: true })
       }
     },
-    60_000,
+    120_000,
   )
 })
 

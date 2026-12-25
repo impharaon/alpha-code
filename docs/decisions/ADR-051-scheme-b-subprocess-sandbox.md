@@ -6,15 +6,15 @@ kind: adr
 status: accepted
 date: 2026-11-30
 owners: [owner]
-last_reviewed: 2026-12-06
+last_reviewed: 2026-12-25
 related: [ADR-029, ADR-048, ADR-050]
-active_clauses: {"sandbox":{"scope":"shared","rule":"按会话权限约束实际执行单元，核对各平台执行边界。"}}
+active_clauses: {"sandbox":{"scope":"shared","rule":"按会话步骤约束实际执行单元，解围限单次，使用时复核授权范围、有效性与实际目标，核对各平台边界。"}}
 retired_clauses: {}
 ---
 
 # 沙盒下沉到执行单元与调用级权限接缝
 
-依据：[DESIGN-safety-4tier-scheme-b](../design/safety-4tier-scheme-b.md) §4、§6、§10；[四档权限规格草稿](../specs/safety-4tier-scheme-b/spec.md)。owner 2026-11-30 原话「全部按照你的推荐。」批准新增 `packages/core/src/environment/environment.ts` L3 接管及 `tool.ts`、`shell.ts`、`adapter.ts` 的扩展范围（设计 §10 第 2 项）。本文的 accepted 只登记该接管授权，不表示规格、UX 或技术设计已经冻结，也不表示实现已完成。
+依据：[DESIGN-safety-4tier-scheme-b](../design/safety-4tier-scheme-b.md) §4、§6、§10；[四档权限规格](../specs/safety-4tier-scheme-b/spec.md)。owner 2026-11-30 原话「全部按照你的推荐。」批准新增 `packages/core/src/environment/environment.ts` L3 接管及 `tool.ts`、`shell.ts`、`adapter.ts` 的扩展范围（设计 §10 第 2 项）。当时的 accepted 只登记该接管授权，不表示规格、UX 或技术设计已经冻结，也不表示实现已完成。
 
 ## 接管边界
 
@@ -66,3 +66,11 @@ retired_clauses: {}
 ## 适用说明（2026-12-23）：原生桌面沿用同一条款
 
 `#sandbox` 不变。原生候选包随带同一个引擎宿主，派生地板、文件工作进程与调用级来源照常生效。围栏内容、修订推送和解除授权的桌面一侧改由 Rust 承接，职责与缺口见[原生执行与权限](https://github.com/impharaon/alpha-work/blob/main/docs/specs/codepuppy-native-upgrade/execution-permissions.md)。上文「规格与 UX 仍待 owner 审批」是 2026-11-30 当日状态，[四档规格](../specs/safety-4tier-scheme-b/spec.md)已于当日及 2026-12-09 获批。
+
+## 2026-12-25 增补 · 生效与失效共用同一权威
+
+沿用 `#sandbox`。根会话曾经获得的高权限不足以证明下一步仍可用，站点曾经获批也不足以证明这次到达了授权对象。把可恢复的用户选择、在途步骤的档位和仅供一次执行的许可分开，能在不打断正常工作的情况下收回后续权限。
+
+- 步骤绑定生效时的档位和来源，调用按次核验。撤销、取消、代次与作用域变化由原属主处理，过期回执不能恢复权限。
+- 受管出口区分申请对象、获批范围、环境证据与执行目标。更换网络不自行改写授权。平台提供事实，授权归既有属主。页面与编排层不得另建判定。
+- 沿用 [ADR-060](./ADR-060-native-desktop-boundaries.md) 的唯一决定权和双重验收。按[四档](../specs/safety-4tier-scheme-b/spec.md)与[联网](../specs/tool-network-egress/spec.md)核对旧能力和独立效果，特定地址、交互和验证样例留在专项规格与设计。新增限制或额外步骤须有明确用户决定。

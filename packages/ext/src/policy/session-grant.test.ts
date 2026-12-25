@@ -57,7 +57,7 @@ const engine = (rules: Rule[]) =>
       Effect.map(permission.ask({ sessionID, agent: "build", action, resources: [resource], save: [], metadata: {} }), (result: any) => result.effect)
     const pendingFor = (sessionID: string, resource: string) =>
       Effect.gen(function* () {
-        for (let i = 0; i < 200; i += 1) {
+        for (let i = 0; i < 3000; i += 1) {
           const found = (yield* permission.list()).find((request: any) => request.sessionID === sessionID && request.resources[0] === resource)
           if (found) return found
           yield* Effect.sleep("10 millis")

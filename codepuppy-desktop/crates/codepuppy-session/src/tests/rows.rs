@@ -6,8 +6,8 @@ use codepuppy_contracts::entities::SessionId;
 use super::session;
 use super::timeline::{generation, live, mid, pid};
 use crate::timeline::{
-    EventSeq, HistoryExecution, HistoryMessage, HistoryPart, HistorySnapshot, LiveOutcome, MessageRole, PartContent,
-    PartPayload, ReasoningPart, ScrollAnchor, SessionTimeline, TextPart, TimelineEvent,
+    EventSeq, HistoryExecution, HistoryMessage, HistoryPart, HistorySnapshot, LiveOutcome, MessageRole, PartPayload,
+    ReasoningPart, ScrollAnchor, SessionTimeline, TextPart, TimelineEvent,
 };
 use crate::tool_display::TrustedBindingSet;
 
@@ -36,15 +36,12 @@ fn history(seq: u64, messages: Vec<HistoryMessage>) -> HistorySnapshot {
     }
 }
 
-/// The parts of the whole history that have a row, by walking it: message, part and the place of the part
-/// in its message.
-fn walked(timeline: &SessionTimeline, reasoning: bool) -> Vec<(String, String, usize)> {
+/// The parts of the whole history, by walking it: message, part and the place of the part in its message.
+fn walked(timeline: &SessionTimeline) -> Vec<(String, String, usize)> {
     let mut rows = Vec::new();
     for message in timeline.messages() {
         for (place, part) in message.parts.iter().enumerate() {
-            if reasoning || !matches!(part.content, PartContent::Reasoning(_)) {
-                rows.push((message.id.as_str().to_owned(), part.id.as_str().to_owned(), place));
-            }
+            rows.push((message.id.as_str().to_owned(), part.id.as_str().to_owned(), place));
         }
     }
     rows
@@ -52,24 +49,22 @@ fn walked(timeline: &SessionTimeline, reasoning: bool) -> Vec<(String, String, u
 
 /// Whatever is asked of the rows of `timeline`, the answer is that of a walk.
 fn check(timeline: &SessionTimeline, after: &str) {
-    for reasoning in [false, true] {
-        let rows = walked(timeline, reasoning);
-        assert_eq!(timeline.row_count(reasoning), rows.len(), "{after}");
-        for start in 0..=rows.len() {
-            let wanted = start..rows.len().min(start + 3);
-            let read: Vec<_> = timeline.rows(wanted.clone(), reasoning);
-            let read = read.iter().map(|row| (row.message.id.as_str(), row.part.id.as_str()));
-            assert!(read.eq(rows[wanted].iter().map(|row| (row.0.as_str(), row.1.as_str()))), "{after}: {start}");
-        }
-        for (row, (message, _, place)) in rows.iter().enumerate() {
-            let anchor = timeline.anchor_at(row, reasoning);
-            let offset_px = -24 * i32::try_from(*place).unwrap();
-            assert_eq!(anchor, ScrollAnchor::PinnedMessage { message_id: mid(message), offset_px }, "{after}");
-            assert_eq!(timeline.first_row(&anchor, reasoning), Some(row), "{after}: back where it was");
-        }
-        assert_eq!(timeline.anchor_at(rows.len(), reasoning), ScrollAnchor::FollowTail);
-        assert_eq!(timeline.first_row(&ScrollAnchor::FollowTail, reasoning), None);
+    let rows = walked(timeline);
+    assert_eq!(timeline.row_count(), rows.len(), "{after}");
+    for start in 0..=rows.len() {
+        let wanted = start..rows.len().min(start + 3);
+        let read: Vec<_> = timeline.rows(wanted.clone());
+        let read = read.iter().map(|row| (row.message.id.as_str(), row.part.id.as_str()));
+        assert!(read.eq(rows[wanted].iter().map(|row| (row.0.as_str(), row.1.as_str()))), "{after}: {start}");
     }
+    for (row, (message, _, place)) in rows.iter().enumerate() {
+        let anchor = timeline.anchor_at(row);
+        let offset_px = -24 * i32::try_from(*place).unwrap();
+        assert_eq!(anchor, ScrollAnchor::PinnedMessage { message_id: mid(message), offset_px }, "{after}");
+        assert_eq!(timeline.first_row(&anchor), Some(row), "{after}: back where it was");
+    }
+    assert_eq!(timeline.anchor_at(rows.len()), ScrollAnchor::FollowTail);
+    assert_eq!(timeline.first_row(&ScrollAnchor::FollowTail), None);
     for message in timeline.messages() {
         assert_eq!(timeline.message(&message.id), Some(message), "{after}");
     }
@@ -146,8 +141,8 @@ fn a_row_is_read_and_changed_without_a_walk_through_the_history() {
                 let event = TimelineEvent::TextDelta { message_id, part_id, delta: String::from("more") };
                 assert_eq!(timeline.apply_live(live(1, seq, event), &trusted), LiveOutcome::Applied);
             }
-            let last = timeline.row_count(false) - 1;
-            assert_eq!(timeline.rows(last..last + 1, false)[0].message.id, mid(&format!("msg_{:06}", count - 1)));
+            let last = timeline.row_count() - 1;
+            assert_eq!(timeline.rows(last..last + 1)[0].message.id, mid(&format!("msg_{:06}", count - 1)));
             timeline.visits() - before
         })
     });

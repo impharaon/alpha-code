@@ -14,8 +14,8 @@ use codepuppy_contracts::entities::{
 };
 use codepuppy_contracts::primitives::{EpochFence, Sha256Digest};
 
-use crate::content::{Carrier, ContentKind, OfficeFormat, classify};
-use crate::image::{PictureJob, PictureState};
+use crate::content::{Carrier, ContentKind, OfficeFormat, PageFormat, TextForm, classify};
+use crate::image::{ImageSummary, PictureJob, PictureState};
 use crate::integrity::{ChunkProgress, MAX_PREVIEW_BYTES, VerifiedContent};
 use crate::office::{
     CancellationToken, OfficeAdvisory, OfficeConversionJob, OfficeLimits, OfficeRendition, OfficeRenditionCache,
@@ -62,11 +62,16 @@ struct Pane {
     zoom: PageZoom,
     /// The document its view has laid out.
     laid_out: Option<Sha256Digest>,
+    /// Its window is on another page.
+    is_left: bool,
 }
 
 impl Pane {
     /// Digest of the bytes a view or a converter may still ask for.
     fn document_digest(&self) -> Option<Sha256Digest> {
+        if self.is_stopped() {
+            return None;
+        }
         match (&self.status, &self.load) {
             (PreviewStatus::Ready(ready), _) => ready.content.map(|content| content.digest),
             (_, Some(Load { stage: Stage::Converting { content, .. }, .. })) => Some(content.digest),
@@ -87,11 +92,21 @@ impl Pane {
         self.cursor.and_then(|cursor| self.history.get(cursor)).map(|entry| &entry.resource)
     }
 
-    /// The document its view lays out, as it stands there or is about to.
-    fn layout(&self) -> Option<(&PreviewResourceRef, OfficeFormat, VerifiedContent)> {
-        let PreviewStatus::Ready(ReadyPreview { content: Some(content), body, .. }) = &self.status else { return None };
-        match body {
-            PreviewBody::Web { target: NativeTarget::Document { resource, format: Some(format), .. }, .. } => {
+    /// Whether what it shows was played until its window left it.
+    fn is_stopped(&self) -> bool {
+        let of_document = |target: &NativeTarget| match target {
+            NativeTarget::Document { format, .. } => *format,
+            NativeTarget::McpApp { .. } => None,
+        };
+        let format = self.web().and_then(|(_, target)| of_document(target));
+        self.is_left && matches!(format, Some(PageFormat::Media(_)))
+    }
+
+    /// The document its view lays out or plays, as it stands there or is about to.
+    fn layout(&self) -> Option<(&PreviewResourceRef, PageFormat, VerifiedContent)> {
+        let PreviewStatus::Ready(ReadyPreview { content: Some(content), .. }) = &self.status else { return None };
+        match self.ready_web() {
+            Some((_, NativeTarget::Document { resource, format: Some(format), .. })) => {
                 Some((resource, *format, *content))
             }
             _ => None,
@@ -99,6 +114,10 @@ impl Pane {
     }
 
     fn ready_web(&self) -> Option<(WebSurfaceProfile, &NativeTarget)> {
+        self.web().filter(|_| !self.is_stopped())
+    }
+
+    fn web(&self) -> Option<(WebSurfaceProfile, &NativeTarget)> {
         match &self.status {
             PreviewStatus::Ready(ReadyPreview { body: PreviewBody::Web { profile, target }, .. }) => {
                 Some((*profile, target))
@@ -151,8 +170,8 @@ pub struct PreviewService {
     placement: NativePlacementCoordinator,
     office_cache: OfficeRenditionCache,
     office_limits: OfficeLimits,
-    /// The documents the native views lay out.
-    laid_out: Vec<OfficeFormat>,
+    /// The documents the native views lay out or play.
+    laid_out: Vec<PageFormat>,
     next_request: u64,
 }
 
@@ -179,8 +198,9 @@ impl PreviewService {
         }
     }
 
-    /// The native views lay out documents of these `formats`. The text is shown of the others.
-    pub fn lay_out_documents(&mut self, formats: Vec<OfficeFormat>) {
+    /// The native views lay out or play documents of these `formats`. Of the others the text is shown, if they
+    /// have any.
+    pub fn lay_out_documents(&mut self, formats: Vec<PageFormat>) {
         self.laid_out = formats;
     }
 
@@ -217,6 +237,11 @@ impl PreviewService {
     /// Whether `window` last said that it draws the region of its native view.
     pub fn shows_region(&self, window: WindowId) -> bool {
         self.placement.is_drawn(window)
+    }
+
+    /// Whether `window` last said that it is on the page of its preview; `None` if it has none.
+    pub fn page_is_shown(&self, window: WindowId) -> Option<bool> {
+        self.panes.get(&window).map(|pane| !pane.is_left)
     }
 
     /// Whether the entry of `window` is shown in a native view that is not at `bounds` yet.
@@ -365,6 +390,15 @@ impl PreviewService {
             Command::ShowRegion { window, shown } => {
                 out.restore_focus = self.placement.set_drawn(window, shown).restore_focus;
             }
+            Command::ShowPage { window, shown } => {
+                let Some(pane) = self.panes.get_mut(&window) else { return Ok(()) };
+                let is_over = pane.is_stopped();
+                pane.is_left = !shown;
+                if shown && is_over {
+                    pane.laid_out = None;
+                    self.reauthorise(window, true, ports, out);
+                }
+            }
             Command::SetMinimized { window, minimized } => {
                 self.placement.set_minimized(window, minimized);
             }
@@ -460,7 +494,7 @@ impl PreviewService {
         out: &mut Outcome,
     ) {
         let read = ReadGrant { resource: resource.clone(), fence, location: grant.location };
-        let (kind, integrity) = match grant.plan {
+        let (kind, form, integrity) = match grant.plan {
             ReadPlan::McpApp { view_id } => {
                 let body = PreviewBody::Web {
                     profile: WebSurfaceProfile::McpAppSandbox,
@@ -470,17 +504,24 @@ impl PreviewService {
                 self.set_status(window, PreviewStatus::Ready(ready));
                 return;
             }
-            ReadPlan::RichBlock { kind, integrity } => (ContentKind::RichBlock { kind }, integrity),
+            ReadPlan::RichBlock { kind, integrity } => (ContentKind::RichBlock { kind }, TextForm::Lines, integrity),
             ReadPlan::Bytes { facts, integrity } => match classify(&facts) {
-                Some(kind) => (kind, integrity),
+                Some(kind) => (kind, TextForm::of(&facts), integrity),
                 None => {
                     self.set_status(window, PreviewStatus::Unsupported);
                     return;
                 }
             },
         };
+        if let ContentKind::Recording { format } = kind
+            && !self.laid_out.contains(&PageFormat::Media(format))
+        {
+            self.set_status(window, PreviewStatus::Unsupported);
+            return;
+        }
         if let ContentKind::OfficeDocument { format } = kind
-            && let Some(digest) = integrity.final_digest.filter(|_| !self.laid_out.contains(&format))
+            && let Some(digest) =
+                integrity.final_digest.filter(|_| !self.laid_out.contains(&PageFormat::Office(format)))
             && let Some(rendition) = self.office_cache.get(&digest, format)
         {
             // The recorded digest of the current bytes already has pages: nothing is read again.
@@ -498,7 +539,7 @@ impl PreviewService {
             _ => MAX_PREVIEW_BYTES,
         };
         let progress = ChunkProgress { total_bytes: integrity.total_bytes, ..ChunkProgress::default() };
-        let check = match ReadCheck::new(kind, integrity, ceiling) {
+        let check = match ReadCheck::new(kind, form, integrity, ceiling) {
             Ok(check) => check,
             Err(_) => {
                 self.set_status(window, PreviewStatus::Failed(PreviewFailure::TooLarge));
@@ -533,8 +574,8 @@ impl PreviewService {
             ready(PreviewBody::Web { profile, target })
         };
         let image = match kept {
-            Kept::Text { text, truncated } => {
-                let text = text.map(|text| ready(PreviewBody::Text { text, truncated }));
+            Kept::Text { text, truncated, laid } => {
+                let text = text.map(|text| ready(PreviewBody::Text { text, truncated, laid }));
                 return self.set_status(window, text.unwrap_or(PreviewStatus::Unsupported));
             }
             Kept::Document { bytes, image } => {
@@ -543,6 +584,11 @@ impl PreviewService {
             }
         };
         let status = match kind.carrier() {
+            Carrier::Native
+                if image.media().is_some_and(|format| self.laid_out.contains(&PageFormat::Media(format))) =>
+            {
+                shown(WebSurfaceProfile::HtmlPreviewSandbox, image.media().map(PageFormat::Media))
+            }
             Carrier::Native => {
                 let picture = if image.is_decoded() {
                     self.decode(window, content.digest, out)
@@ -552,13 +598,20 @@ impl PreviewService {
                 ready(PreviewBody::Image { summary: image, picture })
             }
             Carrier::Web(profile) => shown(profile, None),
+            Carrier::Player => {
+                let ContentKind::Recording { format } = kind else {
+                    self.set_status(window, PreviewStatus::Unsupported);
+                    return;
+                };
+                shown(WebSurfaceProfile::HtmlPreviewSandbox, Some(PageFormat::Media(format)))
+            }
             Carrier::OfficePages => {
                 let ContentKind::OfficeDocument { format } = kind else {
                     self.set_status(window, PreviewStatus::Unsupported);
                     return;
                 };
-                if self.laid_out.contains(&format) {
-                    shown(WebSurfaceProfile::HtmlPreviewSandbox, Some(format))
+                if self.laid_out.contains(&PageFormat::Office(format)) {
+                    shown(WebSurfaceProfile::HtmlPreviewSandbox, Some(PageFormat::Office(format)))
                 } else {
                     self.convert(window, resource, format, content, Vec::new(), out)
                 }
@@ -604,8 +657,8 @@ impl PreviewService {
         PreviewStatus::Converting { request, format, pages_ready: 0 }
     }
 
-    /// The view of `window` has laid out its document, or its text is shown because it could not. News of
-    /// another one than it shows now changes nothing here.
+    /// The view of `window` has laid out its document, or its text is shown because it could not. A recording
+    /// the system does not play has none. News of another one than it shows now changes nothing here.
     fn layout_ended(&mut self, window: WindowId, source_digest: Sha256Digest, is_drawn: bool, out: &mut Outcome) {
         let Some(pane) = self.panes.get_mut(&window) else { return };
         let shown = pane.layout().filter(|(_, _, content)| content.digest == source_digest);
@@ -614,10 +667,20 @@ impl PreviewService {
         };
         if is_drawn {
             pane.laid_out = Some(source_digest);
-        } else {
-            let status = self.convert(window, resource, format, content, vec![OfficeAdvisory::LayoutFailed], out);
-            self.set_status(window, status);
+            return;
         }
+        let status = match format {
+            PageFormat::Office(format) => {
+                self.convert(window, resource, format, content, vec![OfficeAdvisory::LayoutFailed], out)
+            }
+            PageFormat::Media(format) if format.is_picture() => {
+                let bytes = self.documents.document(&source_digest).unwrap_or_default();
+                let body = PreviewBody::Image { summary: ImageSummary::of(&bytes), picture: PictureState::NotDecoded };
+                PreviewStatus::Ready(ReadyPreview { kind: ContentKind::ImageMedia, content: Some(content), body })
+            }
+            PageFormat::Media(_) => PreviewStatus::Unsupported,
+        };
+        self.set_status(window, status);
     }
 
     /// Has the pixels of the image with `source_digest` decoded; its facts are shown meanwhile.
@@ -798,7 +861,7 @@ fn authorise(
             grant.location.as_ref().is_some_and(|location| lies_within(&location.root, &location.real_path))
         }
         // A part of a message is a rich block or, like the report of a run, a text of its own.
-        (PreviewResourceRef::RunArtifact { .. }, ReadPlan::Bytes { .. })
+        (PreviewResourceRef::RunArtifact { .. } | PreviewResourceRef::AnswerBlock { .. }, ReadPlan::Bytes { .. })
         | (PreviewResourceRef::RichBlock { .. }, ReadPlan::RichBlock { .. } | ReadPlan::Bytes { .. }) => true,
         (PreviewResourceRef::McpAppView { view_id }, ReadPlan::McpApp { view_id: granted }) => view_id == granted,
         _ => false,

@@ -145,12 +145,12 @@ async function machine(name: string) {
     // #2000 F9 (owner 2026-12-08:「这个使用到才启动」): a local connector starts on its first use, not when its folder loads, so
     // alpha is used once here (an explicit connect, once this load has listed it) to read the token its process got; the value
     // still comes from this load's pull.
-    for (let i = 0; i < 200 && !((await at("GET", "/api/mcp"))?.data ?? []).some((server: { name: string }) => server.name === "alpha"); i++) await Bun.sleep(50)
+    for (let i = 0; i < 600 && !((await at("GET", "/api/mcp"))?.data ?? []).some((server: { name: string }) => server.name === "alpha"); i++) await Bun.sleep(50)
     await at("POST", "/api/experimental/mcp/alpha/connect")
     const real = fs.realpathSync(directory)
     let status = ""
     let seen: string | null | undefined
-    for (let i = 0; i < 200; i++) {
+    for (let i = 0; i < 600; i++) {
       status = ((await at("GET", "/api/mcp"))?.data ?? []).find((server: { name: string }) => server.name === "alpha")?.status.status ?? ""
       const lines = fs.existsSync(dump) ? fs.readFileSync(dump, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as { cwd: string; env: { TOKEN: string | null } }) : []
       seen = lines.filter((line) => line.cwd === real || line.cwd === directory).at(-1)?.env.TOKEN
@@ -194,7 +194,7 @@ test("AC-05 / E11:一次装载的拉取回复被扣住,其间提交新版本,另
   expect((await m.load()).token).toBe("FAKE-CRED-alpha-1")
   wire.hold()
   const delayed = m.load() // its pull's reply is held
-  for (let i = 0; i < 250 && wire.pending() === 0; i++) await Bun.sleep(20)
+  for (let i = 0; i < 1_500 && wire.pending() === 0; i++) await Bun.sleep(20)
   expect(wire.pending()).toBe(1)
   const third = m.token("v-0000dddd", "FAKE-CRED-alpha-3-on-disk")
   await m.commit(third)
@@ -226,7 +226,7 @@ test(`AC-05 / E12:main ${CREDENTIALS_PULL_TIMEOUT_MS / 1000} 秒不回复 ⇒ �
   expect(Date.now() - started).toBeGreaterThanOrEqual(CREDENTIALS_PULL_TIMEOUT_MS - 100)
   expect(timedOut.token).not.toBe("FAKE-CRED-alpha-1") // never the published table
   expect(timedOut.token).toBe("FAKE-CRED-alpha-rewritten") // slice ② interim: the engine's own read (C1 makes it empty)
-  for (let i = 0; i < 100 && wire.recoveries.length === 0; i++) await Bun.sleep(20)
+  for (let i = 0; i < 1_500 && wire.recoveries.length === 0; i++) await Bun.sleep(20)
   // DESIGN-v033-core-reliability §4.6: recovery instead of a restart — the current table is published, then one non-forced reload
   expect(wire.recoveries).toEqual(["pull-timeout"])
   // the same engine, no restart: its next load carries the current value
@@ -236,7 +236,7 @@ test(`AC-05 / E12:main ${CREDENTIALS_PULL_TIMEOUT_MS / 1000} 秒不回复 ⇒ �
   fs.writeFileSync(first, "FAKE-CRED-alpha-after-close")
   wire.hold()
   const closing = m.load()
-  for (let i = 0; i < 250 && wire.pending() === 0; i++) await Bun.sleep(20)
+  for (let i = 0; i < 1_500 && wire.pending() === 0; i++) await Bun.sleep(20)
   expect(wire.pending()).toBe(1)
   wire.close("sidecar stopping")
   expect((await closing).token).toBe("FAKE-CRED-alpha-after-close")

@@ -6,10 +6,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::subprocess::{ToolRun, run};
-use crate::{HostTarget, host_target};
+use crate::{HostTarget, host_target, user_variable};
 
-/// Where the package managers put programs, and a program that no terminal started has no `PATH` to
-/// (`POSIX_PROBE_DIRS` and `POSIX_PROBE_HOME_DIRS` of the published desktop).
+/// Where the package managers put programs, whether or not a `PATH` leads there (`POSIX_PROBE_DIRS` and
+/// `POSIX_PROBE_HOME_DIRS` of the published desktop).
 const FOLDERS: [&str; 3] = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"];
 const FOLDER_IN_HOME: &str = ".local/bin";
 /// What a file holds that only stands in for a developer tool.
@@ -21,7 +21,7 @@ const TOLD_WITHIN: Duration = Duration::from_secs(10);
 /// The program the user calls `name`, or the one at that path, for the user whose home is `home`. `None` when it
 /// is not there. It reads the disk.
 pub fn locate_program(name: &str, home: &Path) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH").unwrap_or_default();
+    let path = user_variable("PATH").unwrap_or_default();
     let folders = std::env::split_paths(&path).collect::<Vec<_>>().into_iter();
     let folders: Vec<_> = if host_target() == HostTarget::Windows {
         folders.collect()
@@ -96,6 +96,26 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     use super::*;
+    use crate::ShellExports;
+
+    /// An application that was started from the Finder has no `PATH` of its own to what the user installed.
+    #[test]
+    fn a_program_is_looked_for_where_a_terminal_of_the_user_finds_it() {
+        const NAME: &str = "cp-a-tool-of-the-user";
+        let home = std::env::temp_dir().join(format!("cp-programs-of-the-user-{}", std::process::id()));
+        fs::create_dir_all(home.join("go/bin")).unwrap();
+        let home = fs::canonicalize(home).unwrap();
+        let tool = home.join("go/bin").join(NAME);
+        fs::write(&tool, "program").unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(locate_program(NAME, &home), None);
+        let says = serde_json::json!({ "PATH": format!("{}:/usr/bin", home.join("go/bin").display()) });
+        serde_json::from_value::<ShellExports>(says).unwrap().count();
+        let found = locate_program(NAME, &home);
+        ShellExports::default().count();
+        assert_eq!(found, Some(tool));
+        fs::remove_dir_all(&home).ok();
+    }
 
     #[test]
     fn a_program_is_the_file_it_really_is_and_what_stands_in_for_a_tool_is_none() {

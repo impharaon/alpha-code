@@ -8,6 +8,9 @@
 //! * [`catalog_trust`]: TUF-lite signed catalog verification with anti-rollback.
 //! * [`definition`], [`catalog`], [`archive`]: what an installer reads of a package, of the
 //!   published catalog and of a package's ZIP payload.
+//! * [`builtin`]: what the user changed about the abilities the engine brings itself.
+//! * [`kept_catalog`]: the publication that is there without the network.
+//! * [`facts`]: what a page tells of a package and its parts.
 //! * [`connection`]: a connector's authorization record, apart from whether an instance runs.
 //! * [`probe`]: what a connector's answer to an MCP handshake says about its connection.
 //! * [`conversion`]: an external file made a package, and what must hold of any converted one (T08).
@@ -26,6 +29,7 @@
 
 pub mod admission;
 pub mod archive;
+pub mod builtin;
 pub mod catalog;
 pub mod catalog_trust;
 pub mod connection;
@@ -34,8 +38,10 @@ pub mod conversion;
 pub mod decoder;
 pub mod definition;
 pub mod encoding;
+pub mod facts;
 pub mod governance;
 pub mod host_code;
+pub mod kept_catalog;
 pub mod local_app;
 pub mod package_validator;
 pub mod probe;
@@ -64,10 +70,32 @@ pub struct Snapshot {
     pub installed: Vec<InstalledPackage>,
 }
 
+impl Snapshot {
+    fn find(&mut self, id: &PackageId, scope: &InstallScope) -> Result<&mut InstalledPackage, DomainError> {
+        let mut installed = self.installed.iter_mut();
+        installed.find(|package| package.id == *id && package.scope == *scope).ok_or(DomainError::NotInstalled)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
-    SetEnabled { id: PackageId, scope: InstallScope, enabled: bool },
-    HostCodeSettled { attempt: HostCodeAttemptId, crashed: bool },
+    SetEnabled {
+        id: PackageId,
+        scope: InstallScope,
+        enabled: bool,
+    },
+    /// Switches one component of a package, by its id in the definition. One that goes on takes its package
+    /// with it.
+    SetComponentEnabled {
+        id: PackageId,
+        scope: InstallScope,
+        entry: String,
+        enabled: bool,
+    },
+    HostCodeSettled {
+        attempt: HostCodeAttemptId,
+        crashed: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -104,6 +132,16 @@ pub trait Ports: Send + Sync {
         scope: &InstallScope,
         enabled: bool,
     ) -> Result<(), MutationFailure<StorageFailure>>;
+
+    /// Switches the component `entry` of an installed package, and the package as `package_enabled` says.
+    fn commit_component_enabled(
+        &self,
+        id: &PackageId,
+        scope: &InstallScope,
+        entry: &str,
+        enabled: bool,
+        package_enabled: bool,
+    ) -> Result<(), MutationFailure<StorageFailure>>;
 }
 
 /// Carries out `command` on the installed packages of `snapshot`.
@@ -114,13 +152,17 @@ pub trait Ports: Send + Sync {
 pub fn apply_command(snapshot: &mut Snapshot, command: Command, ports: &dyn Ports) -> Result<(), DomainError> {
     match command {
         Command::SetEnabled { id, scope, enabled } => {
-            let package = snapshot
-                .installed
-                .iter_mut()
-                .find(|package| package.id == id && package.scope == scope)
-                .ok_or(DomainError::NotInstalled)?;
+            let package = snapshot.find(&id, &scope)?;
             ports.commit_enabled(&id, &scope, enabled)?;
             package.enabled = enabled;
+            Ok(())
+        }
+        Command::SetComponentEnabled { id, scope, entry, enabled } => {
+            let package = snapshot.find(&id, &scope)?;
+            // A part that is switched on switches its package on.
+            let package_enabled = package.enabled || enabled;
+            ports.commit_component_enabled(&id, &scope, &entry, enabled, package_enabled)?;
+            package.enabled = package_enabled;
             Ok(())
         }
         Command::HostCodeSettled { .. } => Err(DomainError::HostCodeSupervised),
@@ -165,6 +207,18 @@ mod tests {
             self.commits.lock().unwrap().push((id.clone(), scope.clone(), enabled));
             self.result.clone()
         }
+
+        fn commit_component_enabled(
+            &self,
+            id: &PackageId,
+            scope: &InstallScope,
+            entry: &str,
+            _: bool,
+            package_enabled: bool,
+        ) -> Result<(), MutationFailure<StorageFailure>> {
+            assert_eq!(entry, "skill:slides");
+            self.commit_enabled(id, scope, package_enabled)
+        }
     }
 
     fn id(name: &str) -> PackageId {
@@ -208,8 +262,33 @@ mod tests {
     }
 
     #[test]
+    fn a_component_is_switched_in_the_ledger_with_what_becomes_of_its_package() {
+        let ledger = Ledger::answering(Ok(()));
+        let mut snapshot = installed();
+        let scope = project("prj_1");
+        let switch = |enabled| {
+            let (scope, entry) = (scope.clone(), String::from("skill:slides"));
+            Command::SetComponentEnabled { id: id("codepuppy:office"), scope, entry, enabled }
+        };
+        for (package, part, becomes) in [(true, false, true), (false, false, false), (false, true, true)] {
+            snapshot.installed[1].enabled = package;
+            assert_eq!(apply_command(&mut snapshot, switch(part), &ledger), Ok(()));
+            let told = ledger.commits().pop();
+            assert_eq!(told, Some((id("codepuppy:office"), project("prj_1"), becomes)), "{package} {part}");
+            assert_eq!(snapshot.installed[1].enabled, becomes, "one that goes on takes its package with it");
+        }
+        assert_eq!(snapshot, installed());
+    }
+
+    #[test]
     fn a_package_not_installed_in_the_scope_never_reaches_the_ledger() {
         for command in [
+            Command::SetComponentEnabled {
+                id: id("codepuppy:unknown"),
+                scope: InstallScope::Global,
+                entry: String::from("skill:slides"),
+                enabled: false,
+            },
             set_enabled("codepuppy:unknown", InstallScope::Global, false),
             set_enabled("codepuppy:office", project("prj_2"), false),
         ] {

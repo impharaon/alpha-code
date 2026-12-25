@@ -230,9 +230,11 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
 
     // AC-07 / #233: a video starts its transcript at once and the ready transcript is bound into
     // the send right after the file.
+    let clip = root.path.join("meeting.mp4");
+    std::fs::write(&clip, b"a clip").unwrap();
     let video = AttachmentRef {
         mime: String::new(),
-        url: String::from("file:///tmp/cp-t05-workspace/会议.mp4"),
+        url: format!("file://{}", clip.display()),
         filename: Some(String::from("会议.mp4")),
     };
     host_of(&rt).attach_to_draft(window, video.clone(), Some(digest(0x33))).unwrap();
@@ -591,6 +593,7 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
             kind: ChangeKind::Modified,
             additions: 1,
             deletions: 1,
+            seen: None,
         }]),
         is_git_asked: true,
         hunks: [(
@@ -616,8 +619,8 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
     refresh(&mut rt);
     press(&mut rt, &codepuppy_ui::action_list_key("workspace/changes", 0, "open"));
     assert!(element(&rt, "workspace/hunks").is_some(), "the selected change's hunks are drawn");
-    let hunks = text_of(&rt, &codepuppy_ui::action_list_key("workspace/hunks", 2, "text"));
-    assert_eq!(hunks.as_deref(), Some("+fn report() -> Csv {}"));
+    let is_drawn = |line| rt.elements().iter().any(|info| info.text.as_deref() == Some(line));
+    assert!(is_drawn("fn report() {}") && is_drawn("fn report() -> Csv {}"), "what went and what came");
     deliver(host_of(&rt), &file_chunks);
     let pane = host_of(&rt).preview_pane(window).unwrap();
     assert!(
@@ -860,7 +863,7 @@ fn a_workspace_file_is_read_from_the_workspace_itself_off_the_frame_and_never_on
     host.flush_background();
     let pane = host.preview_pane(window).unwrap();
     assert!(
-        matches!(&pane.status, PreviewStatus::Ready(ready) if matches!(&ready.body, PreviewBody::Text { text: shown, .. } if shown == &text)),
+        matches!(&pane.status, PreviewStatus::Ready(ready) if matches!(&ready.body, PreviewBody::Text { text: shown, .. } if **shown == *text)),
         "{:?}",
         pane.status
     );

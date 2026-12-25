@@ -11,6 +11,7 @@ use codepuppy_ui::{Choice, Command, Message, Node, UiIntent};
 
 pub mod form;
 pub mod picker;
+pub mod providers;
 
 pub use form::{CustomProviderField, CustomProviderForm, EndpointProtocol, FormProblem};
 pub use picker::{
@@ -50,6 +51,8 @@ pub struct ModelRow {
 pub enum SendNotice {
     /// It waits to be sent: for the engine, or until it is known which models there are.
     Held,
+    /// It waits for the end of a command.
+    Follows,
     /// The send was stopped before the transport: the models domain has no executable target.
     Blocked(SendBlockReason),
     /// No engine is connected; nothing was sent.
@@ -63,6 +66,10 @@ pub enum SendNotice {
     NodeMissing,
     /// The application lacks its engine or a part of it, which only another installation brings back.
     EngineIncomplete,
+    /// The engine would change the chats of an older one, and they could not be copied before; nothing was sent.
+    ChatsNotCopied,
+    /// The engine did not say whether the message calls a command; nothing was sent.
+    CommandUnread,
     /// The engine definitely refused it; the draft is kept.
     Rejected(DefiniteSendError),
     /// The outcome is unknown and is checked read-only; it is never resent automatically.
@@ -107,6 +114,8 @@ pub enum FeatureAction {
     Reconcile,
     /// What a control of the open searchable picker asks for.
     Picker(PickerAction),
+    /// What a control of the page 「模型与服务商」 asks for.
+    Providers(providers::ProvidersAction),
 }
 
 fn rows_of(props: &ViewProps, source: ModelSource) -> impl Iterator<Item = &ModelRow> {
@@ -121,6 +130,7 @@ fn drawn_picker(props: &ViewProps) -> Option<&PickerProps> {
 fn notice_node(notice: SendNotice) -> Node {
     match notice {
         SendNotice::Held => Node::Notice { key: "models/send-held", message: Message::ConversationHeld.key() },
+        SendNotice::Follows => Node::Notice { key: "models/send-held", message: Message::ConversationFollows.key() },
         SendNotice::Blocked(reason) => {
             Node::Alert { key: "models/send-blocked", message: Message::send_block(reason).key() }
         }
@@ -138,6 +148,12 @@ fn notice_node(notice: SendNotice) -> Node {
         }
         SendNotice::EngineIncomplete => {
             Node::Alert { key: "models/send-blocked", message: Message::ConversationEngineIncomplete.key() }
+        }
+        SendNotice::ChatsNotCopied => {
+            Node::Alert { key: "models/send-blocked", message: Message::ConversationChatsNotCopied.key() }
+        }
+        SendNotice::CommandUnread => {
+            Node::Alert { key: "models/send-blocked", message: Message::ConversationCommandUnread.key() }
         }
         SendNotice::Rejected(error) => {
             Node::Alert { key: "models/send-rejected", message: Message::send_rejected(error).key() }

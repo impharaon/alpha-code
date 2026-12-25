@@ -10,5 +10,5 @@
     "isolatedModules": true,
     "types": ["node", "bun"]
   },
-  "include": ["host", "engine", "scripts", "resources/video-mcp", "resources/cua-mcp"]
+  "include": ["host", "engine", "scripts", "office-page", "resources/video-mcp", "resources/cua-mcp"]
 }

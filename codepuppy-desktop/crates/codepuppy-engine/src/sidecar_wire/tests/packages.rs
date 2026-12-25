@@ -1,5 +1,7 @@
 //! Installations, skills, package managers and videos, against the parsers of the sidecar.
 
+use codepuppy_platform::{PackageLease, PlannedKind};
+
 use super::*;
 
 fn taken(kind: &str, message: Value) -> Result<SidecarInbound, WireError> {
@@ -103,7 +105,10 @@ fn a_package_manager_request_is_read_whole_and_may_be_answered_with_a_lease() {
     let request = |request: Value| json!({ "type": KIND, "id": 7, "request": request });
     let input = json!({
         "shellID": "s", "sessionID": "ses_1", "messageID": "msg_1", "callID": "c", "command": "npm i", "cwd": "/w",
-        "shell": "/bin/zsh", "fenced": true, "approvedCommands": [["npm", "i"]],
+        "shell": "/bin/zsh", "fenced": true, "approvedCommands": [["npm", "i"]], "plan": [{
+            "nodeID": "node-0", "kind": "homebrew", "program": "brew", "argv": ["list"], "cwd": "/w",
+            "assignments": [{ "name": "A", "value": "secret" }], "unset": ["B"],
+        }],
     });
     let authorize = request(json!({ "op": "authorize", "input": input }));
     let Ok(SidecarInbound::PackageManager(PackageManagerControl::Authorize { input: asked })) =
@@ -112,6 +117,9 @@ fn a_package_manager_request_is_read_whole_and_may_be_answered_with_a_lease() {
         panic!()
     };
     assert_eq!((asked.command.as_str(), asked.approved_commands.len()), ("npm i", 1));
+    let [planned] = &asked.plan[..] else { panic!("{asked:?}") };
+    assert_eq!((planned.program.as_str(), planned.kind, planned.unset.len()), ("brew", PlannedKind::Homebrew, 1));
+    assert!(!format!("{asked:?}").contains("secret"));
     let steps = [
         json!({ "op": "bind", "executionID": "e", "pid": 12 }),
         json!({ "op": "finish", "executionID": "e" }),
@@ -120,10 +128,17 @@ fn a_package_manager_request_is_read_whole_and_may_be_answered_with_a_lease() {
     for step in steps {
         assert!(taken(KIND, request(step.clone())).is_ok(), "{step}");
     }
-    let mut unfenced = input.clone();
-    unfenced["fenced"] = json!(false);
+    let but = |change: fn(&mut Value)| {
+        let mut input = input.clone();
+        change(&mut input);
+        json!({ "op": "authorize", "input": input })
+    };
     let refused = [
-        json!({ "op": "authorize", "input": unfenced }),
+        but(|input| input["fenced"] = json!(false)),
+        but(|input| input["plan"][0]["cwd"] = json!("w")),
+        but(|input| input["plan"][0]["program"] = json!("")),
+        but(|input| input["plan"][0]["kind"] = json!("shell")),
+        but(|input| input["plan"][0]["why"] = json!("unknown")),
         json!({ "op": "bind", "executionID": "e", "pid": 0 }),
         json!({ "op": "finish", "executionID": "" }),
         json!({ "op": "cancel", "executionID": "e", "reason": "bored" }),
@@ -133,16 +148,16 @@ fn a_package_manager_request_is_read_whole_and_may_be_answered_with_a_lease() {
         assert!(taken(KIND, request(step.clone())).is_err(), "{step}");
     }
 
-    let lease = PackageManagerLease {
+    let lease = PackageLease {
         execution_id: "e".into(),
-        nodes: vec![PackageManagerNode { node_id: "n".into() }],
+        nodes: vec!["n".into()],
         helper_service: "com.example.helper".into(),
-        execution_source: "exec helper".into(),
-        shell_private_input: ShellPrivateInput::new(3, b"secret").unwrap(),
+        helper: "/app/helper".into(),
+        proofs: Redacted::new("secret".into()),
     };
-    assert!(!format!("{lease:?}").contains("736563726574"), "{lease:?}");
-    assert!(ShellPrivateInput::new(2, b"").is_err() && ShellPrivateInput::new(10, b"").is_err());
-    let replies = [PackageManagerReply::leased(lease), PackageManagerReply::NOTED, PackageManagerReply::UNAVAILABLE];
+    let leased = PackageManagerReply::leased(lease).unwrap();
+    assert!(!format!("{leased:?}").contains("736563726574"), "{leased:?}");
+    let replies = [leased, PackageManagerReply::NOTED, PackageManagerReply::UNAVAILABLE];
     let sent = replies.map(|reply| answered(KIND, authorize.clone(), &HostReply::PackageManager(reply)));
     assert_eq!(sent[0]["result"]["lease"]["shellPrivateInput"], json!({ "fd": 3, "data": "736563726574" }));
     // The bridge hands the extension the bytes themselves, which its parser insists on.

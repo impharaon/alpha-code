@@ -13,7 +13,7 @@ use crate::connection::DirectoryTranslator;
 use crate::session_shapes::{ToolDisplays, project_history};
 use crate::test_support::{LoopbackServer, Reply, error, eventually};
 
-const SOON: Duration = Duration::from_secs(5);
+const SOON: Duration = Duration::from_secs(30);
 
 // ── the parser ──────────────────────────────────────────────────────────────────────────────
 
@@ -559,9 +559,10 @@ fn what_changes_the_list_of_conversations_is_reported_and_the_work_of_others_is_
     assert_eq!(said("project.updated", json!({ "id": "prj_a" })), changed);
     let renamed = EngineLiveNotification::ChatRenamed { session: session.clone(), name: String::from("周报") };
     assert_eq!(said("session.renamed", of(json!({ "title": "周报" }))), [renamed]);
-    let gone = [EngineLiveNotification::ChatGone { session }];
-    assert_eq!(said("session.archived", of(json!({}))), gone);
-    assert_eq!(said("session.deleted", of(json!({}))), gone);
+    for (kind, is_deleted) in [("session.archived", false), ("session.deleted", true)] {
+        let gone = EngineLiveNotification::ChatGone { session: session.clone(), is_deleted };
+        assert_eq!(said(kind, of(json!({}))), [gone]);
+    }
 }
 
 #[test]

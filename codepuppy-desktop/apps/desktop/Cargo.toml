@@ -102,6 +102,10 @@ name = "data_clear"
 path = "../../tests/scenarios/data_clear.rs"
 
 [[test]]
+name = "settings_rows"
+path = "../../tests/scenarios/settings_rows.rs"
+
+[[test]]
 name = "failure_reasons"
 path = "../../tests/scenarios/failure_reasons.rs"
 
@@ -110,8 +114,36 @@ name = "account_usage"
 path = "../../tests/scenarios/account_usage.rs"
 
 [[test]]
+name = "own_updates"
+path = "../../tests/scenarios/own_updates.rs"
+
+[[test]]
+name = "kept_chats"
+path = "../../tests/scenarios/kept_chats.rs"
+
+[[test]]
+name = "own_notices"
+path = "../../tests/scenarios/own_notices.rs"
+
+[[test]]
+name = "own_program"
+path = "../../tests/scenarios/own_program.rs"
+
+[[test]]
+name = "diagnosis"
+path = "../../tests/scenarios/diagnosis.rs"
+
+[[test]]
+name = "recovery_window"
+path = "../../tests/scenarios/recovery_window.rs"
+
+[[test]]
 name = "wallet_window"
 path = "../../tests/scenarios/wallet_window.rs"
+
+[[test]]
+name = "own_providers"
+path = "../../tests/scenarios/own_providers.rs"
 
 [[test]]
 name = "model_choice"
@@ -214,6 +246,10 @@ path = "../../tests/integration/candidate_packaging_and_backup.rs"
 [[test]]
 name = "engine_connectors"
 path = "../../tests/integration/engine_connectors.rs"
+
+[[test]]
+name = "cloud_schedules"
+path = "../../tests/scenarios/cloud_schedules.rs"
 
 [[test]]
 name = "hc05_full_journey"

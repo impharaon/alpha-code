@@ -18,7 +18,7 @@ use codepuppy_platform::{
     FencePolicySpec, HostTarget, PtyError, compile_seatbelt_profile, directory_identity, host_target, restat_within,
     user_home,
 };
-use codepuppy_storage::PolicyJsonStores;
+use codepuppy_storage::{PolicyJsonStores, ProjectsFileStore};
 
 use super::account_link::AccountLink;
 use super::egress::{EngineEgress, WayOut};
@@ -73,11 +73,12 @@ fn terms(
     Ok(SessionTerms { fence: Some(fence), env })
 }
 
-/// The terminals of this data root, each with the folders of the account that is signed in as it opens.
-/// Nothing is looked at before the first one does.
+/// The terminals of this data root, each with the folders of the account that is signed in as it opens and the
+/// projects of the user. Nothing is looked at before the first one does.
 pub(super) fn terminals(
     layout: ResolvedDataLayout,
     policy: PolicyJsonStores,
+    projects: ProjectsFileStore,
     account: Arc<AccountLink>,
     egress: Arc<EngineEgress>,
 ) -> SystemPtySupervisor {
@@ -85,7 +86,7 @@ pub(super) fn terminals(
         let way_out = egress.terminals_way_out().map_err(|_| PtyError::Spawn(io::ErrorKind::NetworkUnreachable))?;
         let home = user_home().ok();
         terms(host_target(), home.as_deref(), folder, way_out.as_ref(), |scratch| {
-            let folders = policy.folders_of(&account.policy_partition());
+            let folders = [policy.folders_of(&account.policy_partition()), projects.folders()].concat();
             data_root_fence(&layout, &folders, real(layout.root()).ok()?, scratch)
         })
     })
@@ -195,6 +196,8 @@ pub(super) mod tests {
         let credentials = layout.path(LayoutKey::Credentials).to_path_buf();
         let npm = layout.path(LayoutKey::PackageManagers).join("npm/cache");
         sh("mkdir -p \"$1\" && printf cp-secret-7f3a >\"$1/token\"", &credentials);
+        let shell_env = layout.path(LayoutKey::ShellEnv).to_path_buf();
+        sh("mkdir -p \"$(dirname \"$1\")\" && printf cp-secret-7f3a >\"$1\"", &shell_env);
         let policy = PolicyJsonStores::new(&layout, Arc::new(PlatformWriteHardening));
 
         let (own, stores) = (home.clone(), policy.clone());
@@ -279,10 +282,27 @@ pub(super) mod tests {
             }
             assert!(writes(session, &home.join(".zsh_history")));
             assert!(!writes(session, &credentials.join("token")));
-            let read = format!("cat '{}/token'; echo read=$((0+1)).", credentials.display());
+            let read = format!("cat '{}/token' '{}'; echo read=$((0+1)).", credentials.display(), shell_env.display());
             let shown = ask(&terminals, session, &read, "read=1.");
             assert!(!shown.contains("cp-secret-7f3a"), "{shown}");
         }
+
+        // What the system starts for the user is open like any folder; what it starts this application by is not.
+        let jobs = home.join("Library/LaunchAgents");
+        sh("mkdir -p \"$1\"", &jobs);
+        let own = jobs.join("com.tide.codepuppy.wake.automations.plist");
+        let rule = folder_rule(&real(&jobs).unwrap(), SavedAt::parse("2026-12-24").unwrap());
+        grant.persist_folder_rule(&ApprovalScope::User, &rule).unwrap();
+        let session = open(4);
+        for another in ["com.example.sync.plist", "com.tide.codepuppy.plist", "com.tide.codepuppy.wake-me.plist"] {
+            assert!(writes(session, &jobs.join(another)), "{another}");
+        }
+        assert!(!writes(session, &own), "a job of ours that is not there yet");
+        sh("printf kept >\"$1\"", &own);
+        assert!(!writes(session, &own));
+        let away = format!("mv '{0}' '{0}.away' 2>/dev/null; echo tried=$((0+1)).", own.display());
+        ask(&terminals, session, &away, "tried=1.");
+        assert_eq!(sh("cat \"$1\"", &own), "kept");
         assert_eq!(terminals.shutdown(Instant::now() + LONG), 0);
         sh("rm -rf \"$1\"", &base);
     }

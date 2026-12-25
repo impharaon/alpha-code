@@ -94,7 +94,7 @@ function candidate(name: string, buildId: BuildId = "native267", other: Other = 
   // As the Python of the Office service names itself.
   rmSync(engine("office-runtime/bin/python3"))
   symlinkSync("python3.11", engine("office-runtime/bin/python3"))
-  for (const file of [ENGINE_FILES.node, ENGINE_FILES.fence, ...Object.values(SERVICE_PROGRAMS), ...(BUILDS[buildId] === "rust" ? [RUST_SDK_MODULE] : [])]) cpSync(program("arm64"), engine(file), { recursive: true })
+  for (const file of [ENGINE_FILES.node, ENGINE_FILES.fence, ENGINE_FILES.packages, ...Object.values(SERVICE_PROGRAMS), ...(BUILDS[buildId] === "rust" ? [RUST_SDK_MODULE] : [])]) cpSync(program("arm64"), engine(file), { recursive: true })
   other.made?.(bundle)
   const sourceCommit = git("rev-parse", "HEAD").trim()
   const source = (path: string) => git("show", `${sourceCommit}:${path}`)

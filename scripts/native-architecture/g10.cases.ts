@@ -144,6 +144,8 @@ test("a candidate holds nothing of Electron, of the TypeScript desktop or of a d
 test("a package keeps the names the native code looks for", () => {
   expect(found(rust("crates/codepuppy-platform/src/data_root.rs", `BuildChannel::Beta => "com.tide.codepuppy.native.beta"`, `BuildChannel::Beta => "com.tide.codepuppy.preview"`))).toEqual(["package-layout: beta"])
   expect(found(rust("apps/desktop/src/composition/managed_engine.rs", `engine.join("sidecar.js")`, `engine.join("main.js")`))).toEqual([`package-layout: ${ENGINE_FILES.entry}`])
+  // Without its page the desktop shows a document as text, and says nothing of it.
+  expect(found(rust("apps/desktop/src/composition/production.rs", `.join("office-page")`, `.join("office-preview")`))).toEqual(["package-layout: office-page"])
 })
 
 test("a package has the identity of the released client and shares nothing else with it", () => {

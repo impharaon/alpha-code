@@ -151,7 +151,7 @@ fn a_chat_has_the_name_the_engine_keeps_and_until_then_what_was_said_first() {
     let renamed = |name: &str| Command::ChatRenamed { session: session("ses_a"), name: name.to_owned() };
     sessions.apply(renamed("周报")).unwrap();
     assert_eq!(name(&sessions).as_deref(), Some("周报"));
-    sessions.apply(Command::ChatGone { session: session("ses_a") }).unwrap();
+    sessions.apply(Command::ChatGone { session: session("ses_a"), is_deleted: true }).unwrap();
     assert_eq!(name(&sessions), None);
     assert_eq!(titles(&sessions, &dir(), ""), Vec::<String>::new());
 }
@@ -162,7 +162,7 @@ fn a_chat_that_was_deleted_is_gone_until_the_engine_lists_it_again() {
     let all = || ["ses_a", "ses_b"].map(|id| kept(id, Some(id), 1, &dir())).to_vec();
     list(&mut sessions, all());
     assert!(!sessions.snapshot().is_gone(&session("ses_a")));
-    sessions.apply(Command::ChatGone { session: session("ses_a") }).unwrap();
+    sessions.apply(Command::ChatGone { session: session("ses_a"), is_deleted: true }).unwrap();
     // Deleted by somebody else, which only the next list says.
     list(&mut sessions, Vec::new());
     for id in ["ses_a", "ses_b"] {

@@ -1,10 +1,10 @@
 //! The search over everything a window can open, above its page. What is on this computer is there at once; the
 //! files of the folder come from the engine, one search at a time.
 
-use codepuppy_session::ExecutionStatus;
 use codepuppy_ui::components::{PaletteState, moved, palette_row_key, ranked};
 use codepuppy_ui::host::KeyPlatform;
 use codepuppy_ui::{Column, CommandRegistry, I18nCatalog};
+use feature_customization::Shown;
 use feature_workspace::FeatureAction as WorkspaceAction;
 
 use super::*;
@@ -142,11 +142,9 @@ impl HostCore {
         let chats = self.conversation.snapshot();
         let projects = chats.projects(&self.shell.layout().archived_projects, |_| usize::MAX);
         let (now, offset) = (self.kernel.clock.now_utc(), self.shell.offset_minutes());
-        let shown = self.chat_session(window).and_then(|chat| chats.timeline(&chat).map(|timeline| timeline.status()));
-        let is_running = matches!(shown, Some(ExecutionStatus::Running { .. }));
         let can_run = |command| match command {
             Command::RailToggle => state.is_in_chat(),
-            Command::ConversationStop => state.is_in_chat() && is_running,
+            Command::ConversationStop => self.has_to_stop(window),
             _ => true,
         };
         let settings = self.settings.shared_snapshot();
@@ -157,6 +155,7 @@ impl HostCore {
         let mut all = palette_binding::settings(catalog);
         all.extend(palette_binding::chats(&projects, now, offset, catalog));
         all.extend(palette_binding::extensions(installed, customization::language(catalog.locale()), catalog));
+        all.extend(palette_binding::problems(self.problem_views(state), catalog));
         all.extend(palette_binding::commands(can_run, shortcut, catalog));
         all
     }
@@ -282,8 +281,9 @@ impl DesktopHost {
             PaletteTarget::Extension(channel, item) => {
                 self.set_surface(window, Surface::Customization);
                 self.customization_action(window, CustomizationAction::SelectChannel(channel))?;
-                self.customization_action(window, CustomizationAction::Select(item))?;
+                self.customization_action(window, CustomizationAction::Show(Shown::Package(item)))?;
             }
+            PaletteTarget::Problem(problem) => self.solve_problem(window, &problem)?,
             PaletteTarget::Command(command) => self.run_command(window, command)?,
         }
         Ok(())

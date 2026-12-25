@@ -281,6 +281,7 @@ struct Shared {
     output: Mutex<DiagnosticRing>,
     /// Everything secret this engine was given, kept out of its output that is retained.
     secrets: Mutex<Vec<Redacted<String>>>,
+    host: Arc<dyn SidecarHost>,
 }
 
 impl std::fmt::Debug for Shared {
@@ -306,6 +307,7 @@ impl Shared {
                 line = line.replace(part, "[REDACTED]");
             }
         }
+        self.host.printed(self.generation, &line);
         lock(&self.output).push(&line);
     }
 
@@ -508,8 +510,12 @@ enum Arrival {
 }
 
 impl Link {
-    /// Starts pumping `pipes` for `generation`.
-    pub fn open(generation: EngineGeneration, pipes: Pipes) -> Result<(Self, Calls), WireError> {
+    /// Starts pumping `pipes` for `generation`. `host` hears what is printed.
+    pub fn open(
+        generation: EngineGeneration,
+        pipes: Pipes,
+        host: Arc<dyn SidecarHost>,
+    ) -> Result<(Self, Calls), WireError> {
         let mut mux = PipeMultiplexer::new(MultiplexerLimits::DEFAULT)?;
         mux.begin_generation(generation)?;
         let mut ledger = InboundRequestLedger::new();
@@ -537,6 +543,7 @@ impl Link {
             changed: Condvar::new(),
             output: Mutex::new(DiagnosticRing::new(DIAGNOSTIC_LINES)),
             secrets: Mutex::default(),
+            host,
         });
         let link = Self { shared };
         let Pipes { mut stdin, stdout, stderr } = pipes;

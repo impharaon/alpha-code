@@ -6,7 +6,7 @@
 //! read where it is.
 
 use std::fs;
-use std::io::{Error, ErrorKind, Result};
+use std::io::{Error, ErrorKind, Result, Write};
 use std::path::Path;
 
 use codepuppy_contracts::entities::MessageId;
@@ -14,7 +14,7 @@ use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_platform::crypto::encode_base64;
 use codepuppy_platform::network::cloud::attachment::attachment_bytes;
 use codepuppy_session::timeline::AttachmentPart;
-use codepuppy_session::{MediaKind, classify_attachment};
+use codepuppy_session::{MAX_ATTACHMENT_BYTES, MediaKind, classify_attachment};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -106,8 +106,12 @@ fn under(name: &str, record: &impl Serialize) -> Result<Value> {
 }
 
 /// Copies `file` to `copy` in the own directory of `folder`, and says how large it is. A repository that has a
-/// link in its place gets no copy anywhere else.
+/// link in its place gets no copy anywhere else, and one with a link in the place of what is written once has
+/// nothing written behind it.
 fn put_copy(file: &Path, folder: &Path, copy: &str) -> Result<u64> {
+    if fs::metadata(file)?.len() > MAX_ATTACHMENT_BYTES {
+        return Err(Error::from(ErrorKind::FileTooLarge));
+    }
     let own = folder.canonicalize()?.join(OWN_DIRECTORY);
     let target = own.join(copy);
     let Some(parent) = target.parent() else { return Err(Error::from(ErrorKind::InvalidInput)) };
@@ -115,16 +119,16 @@ fn put_copy(file: &Path, folder: &Path, copy: &str) -> Result<u64> {
     if own.canonicalize()? != own {
         return Err(Error::from(ErrorKind::NotADirectory));
     }
-    let ignored = own.join(".gitignore");
-    if !ignored.exists() {
-        fs::write(&ignored, "*\n")?;
+    match fs::File::create_new(own.join(".gitignore")) {
+        Ok(mut ignored) => ignored.write_all(b"*\n")?,
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
     }
     fs::create_dir_all(parent)?;
     if parent.canonicalize()? != parent {
         return Err(Error::from(ErrorKind::NotADirectory));
     }
     // Sent again, the copy is there already; one of a file that cannot be written to could not be written over.
-    fs::metadata(file)?;
     fs::remove_file(&target).ok();
     fs::copy(file, &target)
 }
@@ -258,6 +262,22 @@ mod tests {
             assert_eq!(send(name), None, "{name} goes along as it is");
         }
         assert!(record_of(&folder.0.join("gone.pdf"), &work, &message(), 0).is_err());
+    }
+
+    /// As much as the engine takes of any other file, and as the released client took.
+    #[test]
+    fn a_document_above_the_limit_is_not_copied() {
+        let folder = Folder::new("large");
+        let work = folder.0.join("work");
+        let plan = folder.file("plan.pdf");
+        let sized = |bytes: u64| fs::File::options().write(true).open(&plan).unwrap().set_len(bytes).unwrap();
+        let copies = || fs::read_dir(work.join(OWN_DIRECTORY).join("attachments")).map_or(0, Iterator::count);
+        sized(20 * 1024 * 1024 + 1);
+        let sent = record_of(&plan, &work, &message(), 0);
+        assert_eq!((sent.map_err(|error| error.kind()), copies()), (Err(ErrorKind::FileTooLarge), 0));
+        sized(20 * 1024 * 1024);
+        assert!(record_of(&plan, &work, &message(), 0).unwrap().is_some());
+        assert_eq!(copies(), 1);
     }
 
     #[test]

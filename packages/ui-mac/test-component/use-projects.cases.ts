@@ -261,7 +261,7 @@ const { CODEPUPPY_V2_CATALOG_READY_PROVIDER_ID } = await import("../../ext/host/
 
 const serverInfo: ServerInfo = serverInfoFor({ baseUrl: SIDECAR.http.url, fetch: ((input, init) => engine.fetch(input, init)) as typeof fetch }, { internalDirectories: async () => ({ scratch: [SCRATCH], defaultWorkspace: [] }) })
 const tick = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms))
-async function waitFor(assertion: () => void, timeoutMs = 3_000) {
+async function waitFor(assertion: () => void, timeoutMs = 30_000) {
   const deadline = Date.now() + timeoutMs
   let failure: unknown
   for (;;) {

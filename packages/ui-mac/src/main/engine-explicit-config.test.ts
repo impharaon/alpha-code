@@ -144,15 +144,15 @@ test("main watcher updates user last-good and factory skills separately; malform
   let skills=["/gen/one"]
   const logs:string[]=[]
   const stop=watchExplicitSources({file:factory,userFile:files.explicitConfig,normalize:normalizeEngineConfigDocument,root:input.root,userConfig:input.userConfig,layer:LAYER,skills:()=>skills,log:line=>logs.push(line)})
-  const until=async(check:()=>boolean)=>{for(let n=0;n<80;n++){if(check())return true;await Bun.sleep(25)}return false}
+  const until=async(check:()=>boolean,tries=1_200)=>{for(let n=0;n<tries;n++){if(check())return true;await Bun.sleep(25)}return false}
   const atomic=(file:string,text:string)=>{fs.writeFileSync(file+".tmp",text);fs.renameSync(file+".tmp",file)}
   try {
     // fs.watch can return before the OS has finished registering the directory (macOS FSEvents under load), so a write made
     // right after it may produce no event. Re-issue the same write until the first event is observed; later steps need no retry.
     let seen=false
-    for(let attempt=0;attempt<6&&!seen;attempt++){
+    for(let attempt=0;attempt<15&&!seen;attempt++){
       atomic(input.userConfig,'{"commands":{"two":{"template":"2"}}}')
-      seen=await until(()=>fs.readFileSync(files.explicitConfig,"utf8").includes('"two"'))
+      seen=await until(()=>fs.readFileSync(files.explicitConfig,"utf8").includes('"two"'),80)
     }
     expect(seen).toBe(true)
     const good=fs.readFileSync(files.explicitConfig,"utf8")

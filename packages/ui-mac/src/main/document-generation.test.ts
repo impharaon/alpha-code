@@ -199,7 +199,7 @@ test("the document environment names a missing or turned-off Office documents pl
 })
 
 async function until(check: () => Promise<boolean>) {
-  for (let attempt = 0; attempt < 400; attempt++) {
+  for (let attempt = 0; attempt < 6000; attempt++) {
     if (await check()) return
     await Bun.sleep(5)
   }

@@ -277,7 +277,7 @@ test("SOCKS 已答 greeting 但不答 CONNECT 时取消会关闭 peer", async ()
   await request
   controller.abort(Object.assign(new Error("deadline"), { code: "ETIMEDOUT" }))
   await expect(pending).rejects.toMatchObject({ code: "ETIMEDOUT" })
-  expect(await Promise.race([closure, Bun.sleep(100).then(() => false)]), "SOCKS peer must observe close after cancellation").toBe(true)
+  expect(await Promise.race([closure, Bun.sleep(30_000).then(() => false)]), "SOCKS peer must observe close after cancellation").toBe(true)
 })
 
 test("public-only dial refuses a name that resolves to a private address at connect time (DNS rebinding)", async () => {

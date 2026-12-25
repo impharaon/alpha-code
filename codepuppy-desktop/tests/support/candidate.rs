@@ -1,8 +1,8 @@
 //! The desktop over a real engine: the one packaged in the application [`CANDIDATE_APP`] names, or the
 //! engine of this repository when the variable is not set. The packaged one runs in its fence, which
 //! leaves it a single port of this computer. [`Gateway`] serves that port: the platform's model proxy
-//! answers there at no cost, and a request for a tunnel is handed on to the application's own egress
-//! proxy. Each test binary uses part of it.
+//! answers there at no cost, and a request for a tunnel, or for a package manager outside of the fence, is
+//! handed on to the application's own egress proxy. Each test binary uses part of it.
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::{HashMap, VecDeque};
@@ -20,6 +20,7 @@ use codepuppy_account::ProcessEndpointOverrides;
 use codepuppy_contracts::layout::{EngineStorageRoots, LayoutKey, ResolvedDataLayout};
 use codepuppy_contracts::ports::{ClockPort, TimestampedIdMint};
 use codepuppy_desktop::application::approval_desk::EgressDesk;
+use codepuppy_desktop::application::system::SystemPorts;
 use codepuppy_desktop::composition::egress::{EgressListener, NotListening};
 use codepuppy_desktop::composition::managed_engine::{EngineInstall, ManagedEngineActivator, ManagedEngineConfig};
 use codepuppy_desktop::{CompositionProfile, DesktopHost, HostConfig, HostSeams, UserFiles, compose_for_profile};
@@ -166,6 +167,9 @@ impl Reach {
     }
 }
 
+/// How a request begins that has a package manager run outside of the fence.
+const PACKAGE_MANAGER: &[u8] = b"POST /codepuppy/package-manager/process ";
+
 /// The port an engine reaches in its fence.
 pub struct Gateway {
     port: u16,
@@ -189,9 +193,10 @@ impl GatewayTraffic {
 
 impl Serving {
     fn serve(&self, stream: &TcpStream) -> std::io::Result<()> {
-        let mut verb = [0; 7];
-        let known = stream.peek(&mut verb)?;
-        if verb[..known] != *b"CONNECT" {
+        // The application's helper writes the head of its request at once, as every client here does.
+        let mut head = [0; PACKAGE_MANAGER.len()];
+        let known = stream.peek(&mut head)?;
+        if !head[..known].starts_with(b"CONNECT") && head[..known] != *PACKAGE_MANAGER {
             return exchange(stream, &|asked| self.answer(asked));
         }
         self.tunnels.fetch_add(1, Ordering::SeqCst);
@@ -532,6 +537,11 @@ pub struct Machine {
     pub install: EngineInstall,
     /// `candidate` for the engine of a packaged application, `repository` for the one of the sources.
     pub source: &'static str,
+    /// Where this computer has a Homebrew: nowhere, until a test puts one there. Never the one of whoever runs it.
+    pub homebrew: Vec<PathBuf>,
+    /// Whether the application asks the login shell of the user, as it does. What that says counts for the whole
+    /// process, so only one that is this application says yes.
+    pub asks_login_shell: bool,
     home: PathBuf,
     clock: Arc<dyn ClockPort>,
     starts: AtomicU64,
@@ -570,10 +580,13 @@ impl Machine {
     pub fn behind(gateway: Arc<Gateway>, world: World, folder: &Path, clock: Arc<dyn ClockPort>, starts: u64) -> Self {
         let (install, source) = engine_of(folder);
         let (home, starts, mark) = (folder.join("home"), AtomicU64::new(starts), OnceLock::new());
+        let (homebrew, asks_login_shell) = (Vec::new(), false);
         Self {
             gateway,
             install,
             source,
+            homebrew,
+            asks_login_shell,
             home,
             clock,
             starts,
@@ -606,6 +619,8 @@ impl Machine {
         let instance = world.root.claim();
         self.mark.get_or_init(|| instance.ownership().mark());
         let activator = ManagedEngineActivator::new(&layout, &roots, config, instance.ownership()).unwrap();
+        let activator = activator.with_homebrew(self.homebrew.clone());
+        let activator = if self.asks_login_shell { activator.asking_the_login_shell() } else { activator };
         let activator = match self.driver.get() {
             Some((program, shows)) => activator.driving_with(Some(program.clone()), Arc::clone(shows)),
             None => activator,
@@ -622,6 +637,7 @@ impl Machine {
         // Two starts of one computer never mint the same id.
         let boot = self.starts.fetch_add(1, Ordering::SeqCst);
         let seams = HostSeams {
+            system: SystemPorts::default(),
             clock: Arc::clone(&self.clock),
             // The engine takes the ids as they are.
             ids: Arc::new(TimestampedIdMint::new(NOW, boot)),
@@ -642,6 +658,7 @@ impl Machine {
                 cloud: service(),
                 ..ProcessEndpointOverrides::default()
             },
+            environment_keys: Vec::new(),
             user_files: UserFiles::default(),
         };
         let composed = compose_for_profile(CompositionProfile::Production, &layout, &roots, seams, instance).unwrap();

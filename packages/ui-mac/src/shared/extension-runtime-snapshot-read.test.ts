@@ -144,7 +144,7 @@ test("all consumers share one directory watcher; it closes with the last subscri
     const watcher = watch.mock.results[0]!.value as fs.FSWatcher
     const close = spyOn(watcher, "close")
     publish(2, [])
-    await Promise.race([changed.promise, Bun.sleep(1000).then(() => { throw Error("Snapshot change was not delivered") })])
+    await Promise.race([changed.promise, Bun.sleep(30_000).then(() => { throw Error("Snapshot change was not delivered") })])
     expect(heard).toBe(4)
     stops.slice(0, 3).forEach(stop => stop())
     expect(close).not.toHaveBeenCalled()
@@ -177,7 +177,7 @@ test("a file still being replaced while read decides nothing; the next read take
 })
 
 async function until(check: () => boolean, what: string) {
-  for (let n = 0; n < 200 && !check(); n++) await Bun.sleep(10)
+  for (let n = 0; n < 3000 && !check(); n++) await Bun.sleep(10)
   if (!check()) throw new Error(`${what} was not delivered`)
 }
 

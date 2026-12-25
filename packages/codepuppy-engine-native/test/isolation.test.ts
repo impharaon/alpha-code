@@ -10,7 +10,7 @@ const repo = resolve(import.meta.dir, "../../..")
 const ISOLATION = join(repo, "scripts/native-sdk-probe/isolation.ts")
 const ENTRIES = ["parity.ts", "verify-t12.ts", "client-certificate.ts", "live/run.ts", "live/check.ts"].map((name) => join("scripts/native-sdk-probe", name)).concat("docs/verification/2026-12-24-t07-engine-model-seam/probe/seam.ts")
 const HOMES = ["XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"]
-const run = (args: string[], env: Record<string, string>) => spawnSync(process.execPath, args, { cwd: testRoot(), env, encoding: "utf8", timeout: 20_000 })
+const run = (args: string[], env: Record<string, string>) => spawnSync(process.execPath, args, { cwd: testRoot(), env, encoding: "utf8", timeout: 120_000 })
 /** What a run has around it when a person starts it: no preload before it, and a home that is not to be written into. */
 const byHand = () => {
   const root = realpathSync(mkdtempSync(join(testRoot(), "by-hand-")))

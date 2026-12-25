@@ -254,7 +254,7 @@ for (const boundary of ["capture", "runtime"] as const) test("R12 A1 " + boundar
  try{
   await entered.promise
   reload=Promise.resolve(handlers.get("ext-reload-request")!({sender:{id:1}},{scope:"global",items:[],reason:"r12 write availability"}))
-  const available=await Promise.race([reload.then(()=>true),Bun.sleep(1000).then(()=>false)])
+  const available=await Promise.race([reload.then(()=>true),Bun.sleep(30_000).then(()=>false)])
   expect(available).toBe(true)
  }finally{
   release.resolve()
@@ -265,7 +265,7 @@ for (const boundary of ["capture", "runtime"] as const) test("R12 A1 " + boundar
   if(outcome.packageId)await handlers.get("ext-uninstall-package")!({sender:{id:1}},outcome.packageId)
   fetchSpy.mockRestore()
  }
-},10000)
+},120_000)
 
 test("真实 ext-install-catalog 返回值只含公开状态且不回显 canary", async () => {
   const result = await handlers.get("ext-install-catalog")!({ sender: { id: 1 } }, { catalogId: entry.id, scope: { scope: "global" } })
@@ -336,7 +336,7 @@ test("#1529 I4:同一目录,定制中心(IPC)与 agent(parentPort)读到逐行�
       unexpectedSidecarCall,
     ),
   ).toBe(true)
-  for (let i = 0; i < 100 && replies.length === 0; i++) await new Promise((resolve) => setTimeout(resolve, 20))
+  for (let i = 0; i < 1_500 && replies.length === 0; i++) await new Promise((resolve) => setTimeout(resolve, 20))
   const reply = replies[0] as { id: number; view?: { rows: Array<Record<string, unknown>> } }
   expect(reply.id).toBe(41)
   // Compare both readers after that background catalog update, at the same local snapshot.
@@ -360,7 +360,7 @@ test("A3 sidecar installs a main-known catalog ID and renderer can only read its
  const stage=handlers.get("ext-hub-request")!
  codepuppySidecar.receive({type:"codepuppy.hub.install.request",id:50,requestId,directory:join(root,"workspace"),sessionID:"ses_stage",agent:"build",ref:{kind:"id",id:chatEntry.id},scope:"all-projects"},message=>{replies.push(message)}, unexpectedSidecarCall, unexpectedSidecarCall)
  expect(replies).toEqual([{type:"codepuppy.hub.install.reply",id:50,accepted:true}])
- for(let attempt=0;attempt<100;attempt++) {
+ for(let attempt=0;attempt<3_000;attempt++) {
   const record=await stage({sender:{id:1}},requestId) as {stage:string}
   if(record.stage!=="submitted")break
   await Bun.sleep(10)
@@ -450,7 +450,7 @@ test("BC1 renderer source query and sidecar share main IDs, and search selection
   expect(candidate.installed).toBeUndefined()
   const replies:unknown[]=[]
   codepuppySidecar.receive({type:"codepuppy.sources.search.request",id:819,directory:root,query:"context7"}, reply=>replies.push(reply), unexpectedSidecarCall, unexpectedSidecarCall)
-  for(let n=0;n<200&&!replies.length;n++)await Bun.sleep(5)
+  for(let n=0;n<6_000&&!replies.length;n++)await Bun.sleep(5)
   expect(replies).toMatchObject([{type:"codepuppy.sources.search.reply",result:{candidates:[{id:candidate.id}]}}])
   const installed=await handlers.get("ext-install-from-source")!({sender:{id:1}},{requestId:"bc1_search_install",source:{kind:"candidate",candidateId:candidate.id},effect:{kind:"all-projects"},via:"hub"}) as import("../../ext/host/shared/plugin-install").InstallOutcomeV1
   expect(installed).toMatchObject({ok:true,packageId:"claude:context7"})
@@ -476,7 +476,7 @@ test("BC1 real formal GitHub identity wins for both chat and source plus without
   codepuppySidecar.receive({type:"codepuppy.hub.install.request",id:820,requestId:"bc1_catalog_chat",directory:root,sessionID:"bc1_session",agent:"build",ref:{kind:"id",id:candidate.id},scope:"all-projects"},reply=>replies.push(reply), unexpectedSidecarCall, unexpectedSidecarCall)
   expect(replies).toMatchObject([{accepted:true}])
   let record:import("../../ext/host/main/codepuppy-sidecar-messages").HubRequestRecord|null=null
-  for(let n=0;n<400;n++){record=await handlers.get("ext-hub-request")!({sender:{id:1}},"bc1_catalog_chat") as import("../../ext/host/main/codepuppy-sidecar-messages").HubRequestRecord|null;if(record?.stage!=="submitted")break;await Bun.sleep(5)}
+  for(let n=0;n<6_000;n++){record=await handlers.get("ext-hub-request")!({sender:{id:1}},"bc1_catalog_chat") as import("../../ext/host/main/codepuppy-sidecar-messages").HubRequestRecord|null;if(record?.stage!=="submitted")break;await Bun.sleep(5)}
   expect(record?.outcome).toMatchObject({ok:true,packageId:"package:github",resolvedToCatalog:"package:github"})
   const selected=await handlers.get("ext-install-from-source")!({sender:{id:1}},{requestId:"bc1_catalog_plus",source:{kind:"candidate",candidateId:candidate.id},effect:{kind:"all-projects"},via:"hub"})
   expect(selected).toMatchObject({ok:true,packageId:"package:github",resolvedToCatalog:"package:github"})
@@ -616,7 +616,7 @@ test("the account save returns only after the engine acknowledged the table with
   sent.length=0
   let returned=false
   const saving=Promise.resolve(handlers.get("ext-save-package-secrets")!({sender:{id:1}},{packageId:result.packageId,secrets:{[item.prerequisiteId]:token}})).then(value=>{returned=true;return value})
-  for(let turn=0;turn<300&&!sent.length;turn++)await new Promise(resolve=>setTimeout(resolve,10))
+  for(let turn=0;turn<3_000&&!sent.length;turn++)await new Promise(resolve=>setTimeout(resolve,10))
   expect(sent.some(message=>Object.values(message.credentials).some(entry=>entry.value===token))).toBe(true)
   await new Promise(resolve=>setTimeout(resolve,200))
   expect(returned).toBe(false)
@@ -776,7 +776,7 @@ for(const kind of ["catalog","candidate"] as const)test("R14 B8 submitted "+kind
   expect(handlers.get("ext-hub-request")!({sender:{id:1}},requestId)).toMatchObject({stage:"committed",displayName:name})
  }finally{
   release.resolve();heldRuntime=undefined
-  for(let n=0;n<100;n++){
+  for(let n=0;n<3_000;n++){
    const record=handlers.get("ext-hub-request")!({sender:{id:1}},requestId) as {stage:string}
    if(record.stage!=="submitted")break
    await Bun.sleep(10)

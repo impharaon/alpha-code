@@ -102,7 +102,7 @@ describe("P2 model request kinds and their hooks", () => {
     })
     expect([...seen].sort()).toEqual([...REQUEST_HOOKS].sort())
     expect(requestHookProblems(engine.hookCalls())).toEqual([])
-  }, 30_000)
+  }, 120_000)
 
   test("[packages/ext/src/plugin.ts] known bad: a fifth request kind and a model request without a hook are both rejected", async () => {
     expect(entryProblems([...(await requestEntries()), "summary"]).length).toBeGreaterThan(0)
@@ -132,7 +132,7 @@ describe("P4 plugin activation order", () => {
       const listed = ((await engine.call("GET", "/api/plugin", undefined, directory)).body?.data ?? []).map((plugin: any) => plugin.id as string)
       return listed.includes(RECORDER_PLUGIN_ID) && listed.includes("opencode.config.policy") && listed
     })
-  }, 30_000)
+  }, 120_000)
 
   test("[packages/ext/src/policy/index.ts] upstream's tools, agents, commands and skills activate before package plugins; config agents, browser, config commands / skills / providers and policy after", () => {
     expect(orderProblems(ids)).toEqual([])

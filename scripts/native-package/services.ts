@@ -58,6 +58,8 @@ const ALLOWED: Readonly<Record<string, string>> = { [ENGINE_FILES.node]: entitle
  */
 export function signPrograms(engine: string) {
   for (const { path } of programsOf(bundleFiles(engine))) {
+    // The host answers it by the signature it was built with (`buildPackageManagerHelper`), and by no other.
+    if (path === ENGINE_FILES.packages) continue
     const allowed = ALLOWED[path]
     execFileSync("codesign", ["--force", "--sign", "-", ...(allowed ? ["--options", "runtime", "--entitlements", allowed] : []), join(engine, path)], { stdio: ["ignore", "ignore", "pipe"] })
   }

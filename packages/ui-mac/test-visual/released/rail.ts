@@ -1,6 +1,6 @@
 // 右栏四页(审查、文件、终端、预览)的数据:一份周报文件夹、助手改过它的一个回合、一个跑着的终端。
 // 与原生端截图(codepuppy-desktop/tests/scenarios/native_page.rs)同一套文件与同一处改动。
-export const RAIL_PAGES = ["files", "changes", "terminal", "preview", "code"]
+export const RAIL_PAGES = ["files", "changes", "comments", "terminal", "preview", "code", "block"]
 
 /** 一段文本的改动:每行开头的一格是 ` `、`-` 或 `+`。 */
 const lines = (text: string) => text.replace(/\n$/, "").split("\n")
@@ -50,6 +50,12 @@ export const REPORT = `# 本周周报
 import { summary } from "./src/summary"
 \`\`\`
 `
+/** 页面 `block` 的回答:一张数据表。 */
+export const TABLE = `谁在哪天做完：
+
+\`\`\`datatable
+{"columns":[{"key":"what","label":"事情"},{"key":"who","label":"谁"},{"key":"days","label":"天数","align":"right"}],"rows":[{"what":"右栏照正式版改","who":"小王","days":3},{"what":"写验收记录","who":"小李","days":1}]}
+\`\`\``
 const LONG = "2026-12-第四周-产品与研发联合周报-终稿-已核对-请勿修改.md"
 const after = (text: string) => lines(text).filter((line) => !line.startsWith("-")).map((line) => line.slice(1)).join("\n") + "\n"
 export const FILES: Record<string, string> = {

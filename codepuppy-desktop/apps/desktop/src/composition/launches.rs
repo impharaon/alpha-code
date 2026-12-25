@@ -16,6 +16,7 @@ use codepuppy_engine::sidecar_wire::{
 };
 use codepuppy_extensions::local_app::{AppPlacesNow, AppState, NeededApp};
 use codepuppy_extensions::process::AppPlaces;
+use codepuppy_platform::addon_runners::AddonRunners;
 use codepuppy_platform::programs::locate_program;
 use codepuppy_platform::proxy::{EgressHost, EgressProxyHost, ProxyFence};
 
@@ -119,6 +120,11 @@ impl Launches {
     /// The launchers the engine is started with.
     pub fn launchers(&self) -> Option<&LauncherEnvironment> {
         self.services.as_ref().map(Services::launchers)
+    }
+
+    /// The same programs for the installation an extension declares, once they were found to be what was packed.
+    pub fn addon_runners(&self) -> Option<AddonRunners> {
+        self.services.as_ref().and_then(Services::checked).map(LauncherEnvironment::for_addons)
     }
 
     /// What the installation has for the process of `connector`.

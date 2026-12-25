@@ -1,8 +1,8 @@
 //! External networking: one HTTP exchange ([`http`]), the browser launcher ([`browser`]), and the
 //! domain gateways built on them: the account domain's browser sign-in ([`account`]) and the
 //! cloud domain's direct HTTP transport ([`cloud`]) with its file uploads ([`upload`]), and
-//! the platform's model catalog ([`catalog`]). URLs and
-//! paths are this layer's; the domains name routes and editions only. [`user_proxy`] is the proxy the
+//! the platform's lists of models ([`catalog`]). [`probe`] asks a model service whether it answers. URLs
+//! and paths are this layer's; the domains name routes and editions only. [`user_proxy`] is the proxy the
 //! user has set up.
 
 pub mod account;
@@ -11,6 +11,7 @@ pub mod catalog;
 pub mod cloud;
 pub mod files;
 pub mod http;
+pub mod probe;
 mod proxy_script;
 #[cfg(test)]
 pub(crate) mod test_server;
@@ -33,6 +34,7 @@ pub use http::{
     CurlHttpsClient, DEFAULT_RESPONSE_CAP, HttpExchangePort, HttpRequest, HttpResponse, HttpUrl, HttpVerb,
     LoopbackHttpClient, RequestError, SystemHttpClient, TransportFailure,
 };
+pub use probe::{ModelApi, ProbeFailure, ProbeTarget, ServiceProbe};
 pub use upload::UploadSourcePort;
 pub use user_proxy::{UserProxy, user_proxy};
 

@@ -16,10 +16,14 @@ use super::*;
 use crate::application::use_cases::HostEffect;
 use crate::shell::SystemAsk;
 
-/// Size of a terminal until the page says how much it has room for.
+/// Size of a terminal no page says the room of.
 const TERMINAL_SIZE: PtySize = PtySize { columns: 80, rows: 24 };
+/// How long a new terminal waits for the page that says how much room there is. The next frame does.
+const ROOM_WITHIN: Duration = Duration::from_secs(1);
 /// How long one round goes on taking what a program still writes. Then the page shows it.
 const ROUND: Duration = Duration::from_millis(10);
+/// How often a program is told its size again that did not take it, without having written anything.
+const SIZE_REFUSALS: u8 = 3;
 /// Lines a selection goes on by while the pointer is held beyond the screen.
 const LINES_BEYOND: isize = 3;
 /// Lines of one turn of the wheel a program is told of at most.
@@ -40,8 +44,14 @@ pub(super) struct Terminal {
     number: usize,
     shell: Option<String>,
     program: Program,
-    /// What its program was told last.
+    /// What its program has to start with, until the window says how much room there is.
+    start: Option<Start>,
+    /// The size its screen has or is about to have.
     size: PtySize,
+    /// Its program has not been told that yet.
+    is_size_untold: bool,
+    /// How often it did not take it since, although its terminal was set up.
+    size_refusals: u8,
     /// Typed before the program ran.
     early: Vec<u8>,
     /// Still to be done with its screen, in this order.
@@ -50,6 +60,15 @@ pub(super) struct Terminal {
     is_drawn: bool,
     /// The cell the program was told the pointer is on.
     pointer: Option<(u16, u16)>,
+}
+
+/// A shell that waits for the size of its terminal.
+struct Start {
+    window: WindowId,
+    workspace: WorkspaceId,
+    lease: ResourceLease,
+    spec: PtySessionSpec,
+    since: Instant,
 }
 
 /// What the user does with a screen.
@@ -104,38 +123,42 @@ struct Round {
     pty: Arc<dyn PtySupervisor>,
     lease: LeaseId,
     session: PtySessionHandle,
+    /// What the program was not told yet.
+    size: Option<PtySize>,
     acts: Vec<ScreenAct>,
     output: Vec<PtyOutputChunk>,
 }
 
 impl Round {
-    fn run(self) -> Vec<(WindowId, SystemAsk)> {
-        let Self { service, pty, lease, session, acts, mut output } = self;
-        let size = acts.iter().rev().find_map(|act| if let ScreenAct::Size(size) = act { Some(*size) } else { None });
-        if let Some(size) = size {
-            // One that cannot be told of it writes on, and its lines fit all the same.
-            pty.resize(session, size).ok();
-        }
+    /// Beside what it asks: whether the program still does not know its size. A terminal that is being set
+    /// up takes none, and is not any more once the program wrote something: it is told then.
+    fn run(self) -> (Vec<(WindowId, SystemAsk)>, bool) {
+        let Self { service, pty, lease, session, mut size, acts, mut output } = self;
         let (mut asks, mut acts) = (Vec::new(), Some(acts));
         let until = Instant::now() + ROUND;
         loop {
+            size = size.filter(|size| match pty.resize(session, *size) {
+                // One that has no size writes on, and its lines fit all the same.
+                Ok(()) | Err(PtyError::Io(std::io::ErrorKind::Unsupported) | PtyError::UnknownSession) => false,
+                Err(_) => true,
+            });
             let drawn = service.with_terminal(lease, |screen| {
                 asks.extend(acts.take().into_iter().flatten().filter_map(|act| act.run(screen)));
                 output.iter().flat_map(|chunk| screen.feed(&chunk.bytes)).collect::<Vec<u8>>()
             });
             // Closed meanwhile: there is nothing left to draw on.
-            let Some(answers) = drawn else { return asks };
+            let Some(answers) = drawn else { return (asks, false) };
             if !answers.is_empty() {
                 // A program that ended waits for no answer.
                 pty.write(session, &answers).ok();
             }
             if Instant::now() >= until {
-                return asks;
+                return (asks, size.is_some());
             }
             match pty.take_output(session) {
                 Ok(more) if !more.is_empty() => output = more,
                 // The poll after this round finds out about one that ended.
-                Ok(_) | Err(_) => return asks,
+                Ok(_) | Err(_) => return (asks, size.is_some()),
             }
         }
     }
@@ -199,13 +222,13 @@ impl WorkspaceScope {
         open.map(|open| open.terminals.into_iter().filter(usable).collect()).unwrap_or_default()
     }
 
-    /// How the page shows `leases`, called `name`. One nothing runs under, or not any more, is never shown
-    /// as a live shell.
-    pub(super) fn terminal_tabs(&self, leases: Vec<ResourceLease>, name: &str) -> Vec<TerminalTabView> {
+    /// How the page shows `leases`. One nothing runs under, or not any more, is never shown as a live shell.
+    /// The released client gives them this name in every language.
+    pub(super) fn terminal_tabs(&self, leases: Vec<ResourceLease>) -> Vec<TerminalTabView> {
         let tab = |lease: ResourceLease| {
             let known = self.terminals.get(&lease.lease_id);
             let is = |program| known.is_some_and(|terminal| terminal.program == program);
-            let title = known.map_or_else(|| name.to_owned(), |known| format!("{name} {}", known.number));
+            let title = known.map_or_else(|| "Terminal".to_owned(), |known| format!("Terminal {}", known.number));
             TerminalTabView { title, running: is(Program::Running), ended: is(Program::Ended), lease }
         };
         leases.into_iter().map(tab).collect()
@@ -254,9 +277,16 @@ impl Own<'_, WorkspaceScope> {
     }
 
     /// A round of the terminal of `lease` ended.
-    fn round_done(&mut self, lease: LeaseId, asks: Vec<(WindowId, SystemAsk)>, effects: &mut Effects) {
+    fn round_done(
+        &mut self,
+        lease: LeaseId,
+        (asks, is_size_untold): (Vec<(WindowId, SystemAsk)>, bool),
+        effects: &mut Effects,
+    ) {
         if let Some(terminal) = self.terminals.get_mut(&lease) {
             terminal.is_drawn = false;
+            // It is told once its terminal is set up, or else in the round for what it writes next.
+            terminal.is_size_untold |= is_size_untold;
         }
         effects.look_again(WorkspaceEffect::TerminalDrawn(lease));
         for (window, ask) in asks {
@@ -296,8 +326,9 @@ impl HostCore {
         }
     }
 
-    /// Leases a terminal to `window` and starts a shell under it in the workspace's folder. Without a
-    /// backend the lease stands alone and the page says that nothing runs.
+    /// Leases a terminal to `window` and starts a shell under it in the workspace's folder, at once where the
+    /// window has shown one before, and else when its page says how much room there is. Without a backend the
+    /// lease stands alone and the page says that nothing runs.
     pub(super) fn new_terminal(&mut self, window: WindowId) -> Result<(), HostError> {
         let chat = self.chat_of(window)?;
         let lease = ResourceLease {
@@ -315,8 +346,7 @@ impl HostCore {
         let (scope, part) = own.both(window).ok_or(HostError::UnknownWindow)?;
         part.view.selected_terminal = Some(lease.lease_id);
         part.view.tab = WorkspaceTab::Terminal;
-        let size = part.room.unwrap_or(TERMINAL_SIZE);
-        let spec = interactive_shell(&folder, size);
+        let (room, spec) = (part.room, interactive_shell(&folder, TERMINAL_SIZE));
         let taken = |number: &usize| {
             others.iter().filter_map(|lease| scope.terminals.get(&lease.lease_id)).any(|other| other.number == *number)
         };
@@ -325,21 +355,35 @@ impl HostCore {
             number: (1..).find(|number| !taken(number)).unwrap_or(1),
             shell: spec.program.file_stem().map(|name| name.to_string_lossy().into_owned()),
             program: Program::Unstarted,
-            size,
+            start: Some(Start { window, workspace: chat.workspace, lease: lease.clone(), spec, since: Instant::now() }),
+            size: TERMINAL_SIZE,
+            is_size_untold: false,
+            size_refusals: 0,
             early: Vec::new(),
             waiting: Vec::new(),
             is_drawn: false,
             pointer: None,
         };
         scope.terminals.insert(lease.lease_id, terminal);
-        // Nobody else knows of this screen yet.
-        scope.service.with_terminal(lease.lease_id, |screen| screen.resize(size.columns, size.rows));
+        // Its page is drawn before anything runs, and says how much room there is.
+        let PtySize { columns, rows } = TERMINAL_SIZE;
+        scope.service.with_terminal(lease.lease_id, |screen| screen.resize(columns, rows));
         self.windows.ask_system(window, SystemAsk::Focus(TERMINAL_SCREEN_KEY));
+        room.map_or(Ok(()), |room| self.start_terminal(lease.lease_id, room))
+    }
+
+    /// Starts the shell of `lease` in `size`, unless it was before.
+    fn start_terminal(&mut self, lease: LeaseId, size: PtySize) -> Result<(), HostError> {
+        let Some(terminal) = self.workspace.terminals.get_mut(&lease) else { return Ok(()) };
+        let Some(Start { window, workspace, lease, spec, .. }) = terminal.start.take() else { return Ok(()) };
+        terminal.size = size;
+        // Nobody writes on this screen yet.
+        self.workspace.service.with_terminal(lease.lease_id, |screen| screen.resize(size.columns, size.rows));
         let Some(pty) = self.workspace.pty.clone() else { return Ok(()) };
-        let (unstarted, started) = ((chat.workspace.clone(), lease.clone()), (chat.workspace.clone(), lease.clone()));
+        let (unstarted, started) = ((workspace.clone(), lease.clone()), (workspace.clone(), lease.clone()));
         let open = move || -> Settle<WorkspaceScope> {
-            let (workspace, lease) = started;
-            let opened = pty.open(&lease, &spec).map_err(|error| terminal_not_started(&folder, error));
+            let ((workspace, lease), spec) = (started, PtySessionSpec { size, ..spec });
+            let opened = pty.open(&lease, &spec).map_err(|error| terminal_not_started(&spec.working_dir, error));
             Box::new(move |own, _, _| own.terminal_opened(&workspace, &lease, opened))
         };
         let open = Job::on(LaneName::Folder, open).asked_in(window).if_lost(move |own, _, _| {
@@ -347,9 +391,15 @@ impl HostCore {
         });
         let submitted = self.submit(open);
         if submitted.is_err() {
-            self.workspace.release_terminal(&chat.workspace, &lease).ok();
+            self.workspace.release_terminal(&workspace, &lease).ok();
         }
         Ok(submitted?)
+    }
+
+    /// The terminals that wait for the size of their window and are `due`.
+    fn waiting_terminals(&self, due: impl Fn(&Start) -> bool) -> Vec<LeaseId> {
+        let is_due = |terminal: &Terminal| terminal.start.as_ref().is_some_and(&due);
+        self.workspace.terminals.iter().filter(|(_, terminal)| is_due(terminal)).map(|(lease, _)| *lease).collect()
     }
 
     fn usable_terminal(&self, window: WindowId, lease: &ResourceLease) -> Result<WorkspaceId, HostError> {
@@ -435,7 +485,7 @@ impl HostCore {
         let shown = self.workspace.service.terminal(lease).ok_or(DomainError::UnknownLease)?;
         let select = ScreenAct::Select;
         match act {
-            TerminalAct::Fits { columns, rows } => self.fit_terminal(window, PtySize { columns, rows }),
+            TerminalAct::Fits { columns, rows } => self.fit_terminal(window, PtySize { columns, rows })?,
             TerminalAct::Press { at, clicks, held } => {
                 self.point_in_terminal(lease, &shown, MouseAct::Press(MouseButton::Left), at, held);
                 match clicks {
@@ -487,23 +537,32 @@ impl HostCore {
     }
 
     /// The page of `window` has room for a terminal of `size`.
-    fn fit_terminal(&mut self, window: WindowId, size: PtySize) {
+    fn fit_terminal(&mut self, window: WindowId, size: PtySize) -> Result<(), HostError> {
         if let Some(part) = self.own::<WorkspaceScope>().window(window) {
             part.room = Some(size);
         }
+        self.waiting_terminals(|start| start.window == window)
+            .into_iter()
+            .try_for_each(|lease| self.start_terminal(lease, size))
     }
 
     /// Tells the terminal every window shows how much room it has there, and has the lane draw what the
     /// programs wrote since. One that still draws what came before is asked again when that is done. The lane
     /// may have no room for them all, so each time it goes on after the one that had its turn last.
     pub(super) fn poll_terminals(&mut self) {
+        // Nobody sees the page of these. One the lane has no place for waits on.
+        for lease in self.waiting_terminals(|start| start.since.elapsed() > ROOM_WITHIN) {
+            if self.kernel.lanes.folder.has_room().is_ok() {
+                self.start_terminal(lease, TERMINAL_SIZE).ok();
+            }
+        }
         for window in self.windows.ids() {
             let room = self.windows.get(&window).and_then(|state| state.parts.workspace().room);
             let (Some(room), Some(lease)) = (room, self.shown_terminal(window)) else { continue };
             if let Some(terminal) = self.workspace.terminals.get_mut(&lease).filter(|terminal| terminal.size != room)
                 && terminal.program == Program::Running
             {
-                terminal.size = room;
+                (terminal.size, terminal.is_size_untold, terminal.size_refusals) = (room, true, 0);
                 terminal.waiting.push(ScreenAct::Size(room));
             }
         }
@@ -537,22 +596,30 @@ impl HostCore {
             Vec::new()
         });
         let Some(terminal) = self.workspace.terminals.get_mut(&lease) else { return };
-        if output.is_empty() && terminal.waiting.is_empty() {
+        // A program that writes nothing hears of its size as well.
+        let takes_size = pty.takes_size(terminal.session);
+        let hears_size = terminal.is_size_untold && takes_size && terminal.size_refusals < SIZE_REFUSALS;
+        if output.is_empty() && terminal.waiting.is_empty() && !hears_size {
             return;
         }
         terminal.is_drawn = true;
         let acts = std::mem::take(&mut terminal.waiting);
-        let session = terminal.session;
-        let round = Round { service: Arc::clone(&self.workspace.service), pty, lease, session, acts, output };
+        let (session, size) = (terminal.session, terminal.size);
+        let size = std::mem::take(&mut terminal.is_size_untold).then_some(size);
+        if size.is_some() && takes_size {
+            // Whoever takes it is asked no more.
+            terminal.size_refusals = terminal.size_refusals.saturating_add(1);
+        }
+        let round = Round { service: Arc::clone(&self.workspace.service), pty, lease, session, size, acts, output };
         let draw = move || -> Settle<WorkspaceScope> {
-            let asks = round.run();
+            let done = round.run();
             Box::new(move |own, _, effects| {
-                own.round_done(lease, asks, effects);
+                own.round_done(lease, done, effects);
                 None
             })
         };
         let lost = move |own: &mut Own<'_, WorkspaceScope>, _, effects: &mut Effects| {
-            own.round_done(lease, Vec::new(), effects);
+            own.round_done(lease, (Vec::new(), size.is_some()), effects);
         };
         // A terminal is nobody's but its window's, whoever is signed in and whatever engine answers.
         let round = Job::on(LaneName::Terminal, draw).within(&[]).if_lost(lost).draws_what_it_says();
@@ -565,7 +632,7 @@ impl HostCore {
     }
 
     /// The terminal that hears what is typed in `window` while `focused` has the keyboard.
-    fn typed_terminal(&self, window: WindowId, focused: Option<&str>) -> Option<LeaseId> {
+    pub(in crate::application) fn typed_terminal(&self, window: WindowId, focused: Option<&str>) -> Option<LeaseId> {
         let is_there = focused == Some(TERMINAL_SCREEN_KEY) && self.rail_page(window) == Some(WorkspaceTab::Terminal);
         let lease = self.shown_terminal(window).filter(|_| is_there)?;
         (self.workspace.terminals.get(&lease)?.program != Program::Ended).then_some(lease)
@@ -648,7 +715,10 @@ impl DesktopHost {
     pub(crate) fn terminal_act(&self, window: WindowId, intent: UiIntent) {
         // How much room there is does not depend on which terminal the page showed.
         if let UiIntent::Terminal { act: TerminalAct::Fits { columns, rows }, .. } = intent {
-            self.core.borrow_mut().fit_terminal(window, PtySize { columns, rows });
+            let started = self.core.borrow_mut().fit_terminal(window, PtySize { columns, rows });
+            if started.is_err() {
+                self.record_intent_result(window, started);
+            }
             return;
         }
         // One that was closed meanwhile hears nothing.

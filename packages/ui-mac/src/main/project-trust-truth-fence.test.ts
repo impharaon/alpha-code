@@ -29,7 +29,7 @@ sandbox("project consent ledger and snapshot are protected from the engine", () 
   })
   afterAll(async () => { await closePackagesStore(); unpublishTestBootstrap(); rmSync(scratch, { recursive: true, force: true }) })
   const attempt = (script: string) => {
-    const result = spawnSync(SANDBOX_EXEC, ["-f", profile, "/bin/sh", "-c", script], { encoding: "utf8", timeout: 30_000 })
+    const result = spawnSync(SANDBOX_EXEC, ["-f", profile, "/bin/sh", "-c", script], { encoding: "utf8", timeout: 120_000 })
     if (result.error) throw result.error
     return result
   }

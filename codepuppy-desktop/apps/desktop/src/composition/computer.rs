@@ -22,7 +22,7 @@ use codepuppy_engine::sidecar_wire::{ComputerHostGrant, LaunchIdentity};
 use codepuppy_platform::crypto::{OsSecretSource, constant_time_eq, mint_token};
 use codepuppy_platform::line_server::{Asker, LineServer};
 use codepuppy_platform::rpc_child::{RpcChild, let_it_talk};
-use codepuppy_platform::{ManagedChild, ProcessSpec, application_identifier};
+use codepuppy_platform::{ManagedChild, ProcessSpec, bundle_identifier};
 use codepuppy_storage::read_raw;
 use codepuppy_ui::system::ScreenAccess;
 use serde::Deserialize;
@@ -84,7 +84,7 @@ impl DriverPlan {
     /// The driver among `resources`.
     pub fn of(resources: PathBuf, keeps: PathBuf, home: Option<PathBuf>) -> Self {
         let program = resources.join(DRIVER);
-        Self { application: application_identifier(&program), program, offered: resources.join(OFFERED), keeps, home }
+        Self { application: bundle_identifier(&program), program, offered: resources.join(OFFERED), keeps, home }
     }
 
     /// The driver under `arguments`: nothing is measured, nothing looked up on the web, and it keeps everything in

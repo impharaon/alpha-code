@@ -15,7 +15,7 @@ use super::percent_decode;
 use super::proxy_script::ProxyScripts;
 use crate::proxy::{EgressHost, EgressTarget};
 use crate::subprocess::{ToolRun, run};
-use crate::{HostTarget, host_target};
+use crate::{HostTarget, host_target, user_variable};
 
 /// Tells the settings of the network that are in force on macOS.
 const SETTINGS_TOOL: &str = "/usr/sbin/scutil";
@@ -43,7 +43,7 @@ pub struct UserProxy {
     pub bypass: Vec<String>,
 }
 
-/// The proxy the variables of this process name, as a terminal of the user has them; without any, the one
+/// The proxy the variables of the user name, as a terminal of theirs has them; without any, the one
 /// the user set up in macOS, or the one the script of their network names. `None` when there is none, or
 /// SOCKS alone, which programs do not agree about. It may take a moment.
 pub fn user_proxy() -> Option<UserProxy> {
@@ -57,7 +57,7 @@ pub fn user_proxy() -> Option<UserProxy> {
 }
 
 fn variable(name: &str) -> Option<String> {
-    std::env::var(name).ok()
+    user_variable(name)?.into_string().ok()
 }
 
 /// One address serves both kinds of connections: that of the encrypted ones, which nearly all are.
@@ -360,7 +360,7 @@ impl UserRoutes {
     }
 
     /// The ways to `target` as the user has set them up now, in the order they are tried: with the variables
-    /// of this process as with those of a terminal, else with the settings of macOS.
+    /// a terminal of theirs has, else with the settings of macOS.
     pub(crate) fn to(&self, target: &EgressTarget, within: Duration) -> Vec<Route> {
         if is_near(&target.host) {
             return vec![Route::Direct];

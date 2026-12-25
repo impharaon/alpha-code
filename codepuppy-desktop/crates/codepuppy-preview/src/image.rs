@@ -11,6 +11,7 @@ use codepuppy_contracts::entities::WindowId;
 use codepuppy_contracts::primitives::Sha256Digest;
 
 use crate::PreviewRequestId;
+use crate::content::MediaFormat;
 use crate::convert::xml::{Event, Xml};
 use crate::office::CancellationToken;
 
@@ -74,6 +75,12 @@ pub fn decode_picture(job: &PictureJob, source: &[u8]) -> Option<Picture> {
         "image/webp" => webp::decode(source, &job.cancel),
         _ => None,
     }
+}
+
+/// The pixels of `source`, a PNG that came from no document of the user but from an application of this computer.
+/// `None` when it is none.
+pub fn decode_icon(source: &[u8]) -> Option<Picture> {
+    png::decode(source, &CancellationToken::default())
 }
 
 /// The bytes of a buffer of these factors; `None` when it would take more than [`MAX_HELD_BYTES`].
@@ -170,6 +177,11 @@ impl ImageSummary {
     /// Whether [`decode_picture`] takes images of this type.
     pub(crate) fn is_decoded(&self) -> bool {
         matches!(self.media_type, Some("image/png" | "image/jpeg" | "image/webp"))
+    }
+
+    /// What it is for a page that shows it, where its pixels are not decoded.
+    pub(crate) fn media(&self) -> Option<MediaFormat> {
+        MediaFormat::ALL.into_iter().find(|format| format.is_picture() && Some(format.media_type()) == self.media_type)
     }
 
     pub(crate) fn of(bytes: &[u8]) -> Self {

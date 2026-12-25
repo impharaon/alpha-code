@@ -1,9 +1,16 @@
 //! What a clock on the wall shows: the date and the time of day where the user is.
 
+use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::primitives::UtcTimestamp;
 
 const MINUTE_MS: i64 = 60_000;
 const DAY_MS: i64 = 86_400_000;
+
+/// How many minutes the clock on the wall is ahead of UTC at `at`. The system is asked: never on the thread that
+/// draws.
+pub fn offset_at(clock: &dyn ClockPort, at: UtcTimestamp) -> i16 {
+    i16::try_from(clock.local_offset_seconds(at) / 60).unwrap_or_default()
+}
 
 /// A date and a time of day.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

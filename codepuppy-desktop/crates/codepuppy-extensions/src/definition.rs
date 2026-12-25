@@ -68,6 +68,10 @@ impl PackageTexts {
     }
 }
 
+/// The commands no published package may have in place of the application's own (`acceptedCatalogPackage` of
+/// `packages/ui-mac/src/main/packages-store/catalog.ts`).
+const OWN_COMMANDS: [&str; 3] = ["init", "review", "customize-opencode"];
+
 /// A package definition as an installer reads it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PackageDefinition {
@@ -133,6 +137,15 @@ impl PackageDefinition {
             host_code: value.pointer("/risk/hostCode").and_then(Value::as_bool).ok_or(unreadable("risk"))?,
             texts,
         })
+    }
+
+    /// [`InstallRefusal::NameIsOurs`] for a published package with a command the application brings itself.
+    pub fn check_names(&self) -> Result<(), InstallRefusal> {
+        let is_ours = |entry: &&DefinitionEntry| {
+            entry.kind == LedgerEntryKind::Command && OWN_COMMANDS.contains(&entry.name.as_str())
+        };
+        let taken = self.entries.iter().find(is_ours);
+        taken.map_or(Ok(()), |entry| Err(InstallRefusal::NameIsOurs(entry.name.clone())))
     }
 
     /// The texts in `language` (`zh`, `en`), or the definition's own when it has no translation.

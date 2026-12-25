@@ -45,6 +45,7 @@ mod environment;
 mod link;
 mod tool_policy;
 
+pub use self::environment::{OutsideVariables, outside_variables};
 pub use self::link::{
     EngineStreamChannel, PendingReply, PublishedUnattended, PushedRevision, RevisionDelivery, SidecarCall,
     SidecarReply, StreamEnded, UnattendedDelivery,
@@ -207,6 +208,10 @@ pub trait SidecarHost: Send + Sync {
     fn process_started(&self, pid: u32) {
         let _ = pid;
     }
+
+    /// The engine of `generation` printed `line`, or sent what nobody could take. No secret it was given is in it.
+    /// Called from the threads that read its pipes, before anything else it sends is taken: it is only kept here.
+    fn printed(&self, _generation: EngineGeneration, _line: &str) {}
 
     /// The engine opened a stream. A host that takes none cancels it, which dropping it does.
     fn stream_opened(&self, stream: EngineStreamChannel) {
@@ -636,7 +641,7 @@ impl ManagedEngineSupervisor {
             return Err(StartError::Launch(io::ErrorKind::BrokenPipe));
         };
         self.host.process_started(child.pid());
-        let (link, calls) = Link::open(spec.generation, Pipes { stdin, stdout, stderr })?;
+        let (link, calls) = Link::open(spec.generation, Pipes { stdin, stdout, stderr }, Arc::clone(&self.host))?;
         // Before anyone else can see the process, so nothing reaches the engine ahead of its start.
         link.start(command)?;
         let running = Arc::new(Running {

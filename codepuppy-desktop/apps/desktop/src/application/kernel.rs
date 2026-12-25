@@ -5,10 +5,15 @@ use super::look_ups::LookUps;
 use super::receipts::Ticket;
 use super::use_cases::HostReceipt;
 use super::*;
+use crate::bootstrap::LaterLaunch;
 
 /// How many folders are looked at beside each other for the requests of the engine. As many may never answer
 /// before another one has to wait for them.
 pub(super) const LOOK_UPS: usize = 4;
+
+/// How many commands are on their way beside each other. As many may wait for the user, each in a chat of its
+/// own, before another one has to wait for them.
+const COMMANDS: usize = 4;
 
 /// The background lanes. Work of one lane runs in order; no lane waits for another. What writes one
 /// document, or moves one generation on, stays in one lane.
@@ -24,6 +29,9 @@ pub(super) enum LaneName {
     /// The automations ledger. A run that starts may wait here for its engine.
     Automation,
     Prompt,
+    /// A message that calls something goes out here: the engine answers a command when it is done, however long
+    /// that takes. One of [`LaneName::COMMANDS`], each of which is given one at a time.
+    Command(u8),
     /// What is asked of a turn that runs: it never waits for a prompt on its way.
     Control,
     Account,
@@ -41,16 +49,26 @@ pub(super) enum LaneName {
     /// Packages are fetched, checked and unpacked here, however long that takes. While none is, what else
     /// a plugin needs of the outside is done here. Its ledger is written on the host lane, afterwards.
     ExtensionIo,
+    /// The list of the providers a user can bring a key of is fetched here, and a provider is asked whether it
+    /// answers: neither waits for the platform, nor keeps an engine from starting.
+    Models,
+    /// A newer release of the application is looked for, fetched and laid out here, which takes minutes. It
+    /// lies outside the data root, and quitting does not wait for it: the next start goes on with it.
+    Update,
 }
 
 impl LaneName {
     /// In the order the end of the host waits for them: a finished sign-in hands the cloud lane
     /// work. The time that is left goes last to those a folder may keep for ever.
-    pub(super) const ALL: [LaneName; 13 + LOOK_UPS] = [
+    pub(super) const ALL: [LaneName; 15 + COMMANDS + LOOK_UPS] = [
         Self::Host,
         Self::Decision,
         Self::Automation,
         Self::Prompt,
+        Self::Command(0),
+        Self::Command(1),
+        Self::Command(2),
+        Self::Command(3),
         Self::Control,
         Self::Account,
         Self::Cloud,
@@ -60,20 +78,29 @@ impl LaneName {
         Self::Engine,
         Self::ConnectorSignIn,
         Self::ExtensionIo,
+        Self::Models,
+        Self::Update,
         Self::Request(0),
         Self::Request(1),
         Self::Request(2),
         Self::Request(3),
     ];
 
+    pub(super) const COMMANDS: [LaneName; COMMANDS] =
+        [Self::Command(0), Self::Command(1), Self::Command(2), Self::Command(3)];
+
     pub(super) const REQUESTS: [LaneName; LOOK_UPS] =
         [Self::Request(0), Self::Request(1), Self::Request(2), Self::Request(3)];
 
-    /// Whether what runs on it may write to the data root, or start an engine that does. What reads for a page
-    /// or draws a screen does not, nor does a look-up, which a drive that is gone may keep for ever: no clear
-    /// waits for that. On the engine lane a clear itself is done, so nothing else is there meanwhile.
+    /// Whether what runs on it may write to the data root, or start an engine that does. What reads for a page,
+    /// asks a provider or draws a screen does not, nor does a look-up, which a drive that is gone may keep for
+    /// ever: no clear waits for that. On the engine lane a clear itself is done, so nothing else is there
+    /// meanwhile.
     const fn may_write(self) -> bool {
-        !matches!(self, Self::Files | Self::Folder | Self::Terminal | Self::Engine | Self::Request(_))
+        !matches!(
+            self,
+            Self::Files | Self::Folder | Self::Terminal | Self::Engine | Self::Models | Self::Request(_) | Self::Update
+        )
     }
 
     /// What the lane is called where its load is reported.
@@ -87,6 +114,10 @@ impl LaneName {
             Self::Decision => "decision",
             Self::Automation => "automation",
             Self::Prompt => "prompt",
+            Self::Command(0) => "command",
+            Self::Command(1) => "command-2",
+            Self::Command(2) => "command-3",
+            Self::Command(_) => "command-4",
             Self::Control => "control",
             Self::Account => "account",
             Self::Cloud => "cloud",
@@ -96,6 +127,8 @@ impl LaneName {
             Self::Engine => "engine",
             Self::ConnectorSignIn => "connector-sign-in",
             Self::ExtensionIo => "extension-io",
+            Self::Models => "models",
+            Self::Update => "update",
         }
     }
 
@@ -127,6 +160,8 @@ pub(super) struct Lanes {
     /// Prompt sends and their read-only checks run on this lane: an engine that answers slowly holds
     /// up neither the frame nor the jobs above, which engine events wait for.
     pub(super) prompt: HostLane,
+    /// The messages that call something: a command that waits for the user holds up no other message.
+    pub(super) command: [HostLane; COMMANDS],
     /// Stop, steer and the withdrawal of a queued follow-up run on this lane: a prompt that takes
     /// long to be sent never holds up the stop of the turn that runs.
     pub(super) control: HostLane,
@@ -148,6 +183,10 @@ pub(super) struct Lanes {
     pub(super) connector_sign_in: HostLane,
     /// The files of the packages that are being installed, and what else a plugin needs of the outside.
     pub(super) extension_io: HostLane,
+    /// The questions to the providers of models.
+    pub(super) models: HostLane,
+    /// The updates of the application.
+    pub(super) update: HostLane,
 }
 
 /// Work a lane did not begin, because its account had gone, comes back without a receipt.
@@ -161,6 +200,7 @@ impl Lanes {
             decision: LaneName::Decision.start(diagnostics, writes, waker),
             automation: LaneName::Automation.start(diagnostics, writes, waker),
             prompt: LaneName::Prompt.start(diagnostics, writes, waker),
+            command: LaneName::COMMANDS.map(|lane| lane.start(diagnostics, writes, waker)),
             control: LaneName::Control.start(diagnostics, writes, waker),
             account: LaneName::Account.start(diagnostics, writes, waker),
             cloud: LaneName::Cloud.start(diagnostics, writes, waker),
@@ -170,6 +210,8 @@ impl Lanes {
             engine: LaneName::Engine.start(diagnostics, writes, waker),
             connector_sign_in: LaneName::ConnectorSignIn.start(diagnostics, writes, waker),
             extension_io: LaneName::ExtensionIo.start(diagnostics, writes, waker),
+            models: LaneName::Models.start(diagnostics, writes, waker),
+            update: LaneName::Update.start(diagnostics, writes, waker),
         }
     }
 }
@@ -190,6 +232,8 @@ pub(super) struct Kernel {
     pub(super) ticker: Option<ScheduleTicker>,
     /// This process as the one of its data root: where later launches arrive.
     pub(super) instance: Option<RunningInstance>,
+    /// Later launches that arrived while there was no window to take them.
+    pub(super) kept_launches: Vec<LaterLaunch>,
     pub(super) diagnostics: Arc<RuntimeDiagnostics>,
     pub(super) clock: Arc<dyn ClockPort>,
     pub(super) ids: Arc<dyn IdMintPort>,
@@ -227,6 +271,7 @@ impl Kernel {
             submitted: 0,
             ticker: None,
             instance: None,
+            kept_launches: Vec::new(),
             diagnostics,
             clock,
             ids,

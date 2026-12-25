@@ -1,7 +1,7 @@
 //! The web views of macOS (`WKWebView`) behind the backend. It carries out the orders it is given and
 //! decides nothing: what a page may do is in its [`SurfacePolicy`] and in [`judge`].
 //!
-//! This module uses `unsafe`: the system's web view has no other interface.
+//! This module uses `unsafe`, as two others of the crate do: the system's web view has no other interface.
 //! Three rules hold for all of it, and each block says what else it relies on.
 //! - **Main thread.** AppKit and WebKit are used there only. Orders come through the main queue, WebKit
 //!   calls its delegates on the main thread, and [`host`] looks where it is. Only [`draws`], [`storage`],
@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use std::{fs, io, thread};
 
 use codepuppy_contracts::entities::WebSurfaceProfile;
-use codepuppy_preview::{OfficeFormat, PageZoom};
+use codepuppy_preview::{OfficeFormat, PageFormat, PageZoom};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use rune_objc::cf::NSString;
 use rune_objc::foundation::NSData;
@@ -898,8 +898,9 @@ fn size(handle: WebSurfaceHandle) {
         let body = "return String(globalThis.__codepuppyOfficeZoom?.(JSON.parse(zoom)))";
         ask_page(&view, body, Some(("zoom", &zoom)), |_| {});
     }
-    let factor =
-        percent.filter(|_| format != Some(OfficeFormat::Pptx)).map_or(1.0, |percent| f64::from(percent) / 100.0);
+    let factor = percent
+        .filter(|_| format != Some(PageFormat::Office(OfficeFormat::Pptx)))
+        .map_or(1.0, |percent| f64::from(percent) / 100.0);
     // SAFETY: takes a factor above zero.
     unsafe { msg_send![view.as_ptr(), setPageZoom: factor] }
 }
@@ -1196,7 +1197,7 @@ extern "C-unwind" fn finished(_: *mut AnyObject, _: Sel, view: *mut AnyObject, n
     let loaded = open(handle, |open| (open.view.clone(), open.events.clone(), capture_of(open, navigation)));
     let Some((view, events, capture)) = loaded else { return };
     match open(handle, |open| open.page.as_ref().and_then(|page| page.format)).flatten() {
-        Some(OfficeFormat::Pdf) => return laid_out(handle),
+        Some(PageFormat::Office(OfficeFormat::Pdf)) => return laid_out(handle),
         // The page says itself when the document is there, and whether it is.
         Some(_) => {
             let page = open(handle, |open| open.page.clone()).flatten();

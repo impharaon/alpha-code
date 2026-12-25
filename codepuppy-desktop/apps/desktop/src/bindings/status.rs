@@ -21,11 +21,13 @@ use codepuppy_models::custom_providers::CustomProviderError;
 use codepuppy_permissions::DomainError as PermissionsError;
 use codepuppy_permissions::egress_cua::ComputerUseError;
 use codepuppy_preview::{DomainError as PreviewError, PreviewReadError};
+use codepuppy_session::FileRefusal;
 use codepuppy_settings::CapabilityEditError;
 use codepuppy_storage::packages_db::PackagesDbError;
 use codepuppy_storage::{AppStateWriteError, CustomProvidersDocumentError};
-use codepuppy_ui::components::{Toast, ToastLook, Toasts};
-use codepuppy_ui::{Message, Node};
+use codepuppy_ui::components::{Banner, Button, InlineNotice, Toast, ToastLook, Toasts};
+use codepuppy_ui::theme::Tone;
+use codepuppy_ui::{I18nCatalog, Message, Node};
 use codepuppy_workspace::{ClearAbortReason, ClearError, DeepLinkError, MemoryError};
 
 use crate::application::HostError;
@@ -39,8 +41,24 @@ use crate::runtime::TaskSubmitError;
 pub const WINDOW_ERROR_KEY: &str = "app/window-error";
 
 /// What a window says of `failure`.
-pub fn view(failure: &HostError) -> Node {
-    Node::Alert { key: WINDOW_ERROR_KEY, message: window_error(failure).key() }
+pub fn view(failure: &HostError, catalog: &I18nCatalog) -> Node {
+    let message = window_error(failure);
+    if let HostError::FileRefused(file) = failure {
+        return InlineNotice::new(WINDOW_ERROR_KEY, Tone::Danger, catalog.filled(message, &file.name)).into();
+    }
+    Node::Alert { key: WINDOW_ERROR_KEY, message: message.key() }
+}
+
+/// Why a file does not go along with a message, in words around its name.
+const fn file_refused(why: FileRefusal) -> Message {
+    match why {
+        FileRefusal::Gone => Message::ConversationFileGone,
+        FileRefusal::NoPermission => Message::ConversationFileNoPermission,
+        FileRefusal::TooLarge => Message::ConversationFileTooLarge,
+        FileRefusal::Credentials => Message::ConversationFileCredentials,
+        FileRefusal::Unusable => Message::ConversationAttachmentUnusable,
+        FileRefusal::Unread => Message::ConversationFileUnread,
+    }
 }
 
 /// Key of what a window says of something that went well.
@@ -54,6 +72,21 @@ pub fn done(message: Message) -> Toast {
 /// [`done`] in the corner of the window.
 pub fn toasts(message: Message) -> Node {
     Toasts::new("app/toasts", vec![done(message)]).into()
+}
+
+/// Says on home that the configuration of the user has no effect.
+pub const CONFIGURATION_KEY: &str = "home/configuration";
+/// Opens the file of that configuration.
+pub const OPEN_CONFIGURATION: &str = "home.configuration.open";
+
+/// `page` with a line at its top that says so, and the way to the file.
+pub fn unconfigured(mut page: Node) -> Node {
+    if let Node::Column { children, .. } = &mut page {
+        let open = Button::new("home/configuration-open", Message::ConfigurationOpen).sm().press(OPEN_CONFIGURATION);
+        let said = Banner::new(CONFIGURATION_KEY, Tone::Warning, Message::ConfigurationNotInEffect);
+        children.insert(0, said.actions(vec![open.into()]).into());
+    }
+    page
 }
 
 /// What home asks above the chat nothing was said in yet.
@@ -75,6 +108,7 @@ pub(crate) fn window_error(error: &HostError) -> Message {
     use codepuppy_settings::DomainError as SettingsError;
     match error {
         HostError::OperationRefused(message) => *message,
+        HostError::FileRefused(file) => file_refused(file.why),
         HostError::Control(ControlFailure::EngineOffline) | HostError::Automation(AutomationError::EngineOffline) => {
             Message::ConversationEngineOffline
         }
@@ -151,6 +185,7 @@ pub(super) const fn capability_error(error: &CapabilityEditError) -> Message {
         | CapabilityEditError::AmbiguousKey { .. } => Message::SettingsCapabilityInvalid,
         CapabilityEditError::PluginAdditionRefused { .. } => Message::SettingsCapabilityNoPlugins,
         CapabilityEditError::RevisionConflict { .. } => Message::SettingsErrorRevisionConflict,
+        CapabilityEditError::Clash(_) => Message::SettingsCapabilityClash,
         CapabilityEditError::WriteFailed { failure: Some(failure), .. } => write_error(failure),
         CapabilityEditError::WriteFailed { failure: None, .. } => Message::SettingsErrorWriteFailed,
     }
@@ -338,11 +373,12 @@ pub const fn clear_error(reason: &ClearAbortReason) -> Message {
         | ClearAbortReason::QuiesceTimedOut { .. }
         | ClearAbortReason::Cancelled => Message::SettingsClearNotStarted,
         ClearAbortReason::WipeFailed => Message::SettingsClearIncomplete,
+        ClearAbortReason::WakesLeft => Message::SettingsClearWakesLeft,
     }
 }
 
 /// Nothing was stored.
-const fn storage_error(failure: StorageFailure) -> Message {
+pub(crate) const fn storage_error(failure: StorageFailure) -> Message {
     match failure {
         StorageFailure::StorageFull => Message::WorkspaceDiskFull,
         StorageFailure::PermissionDenied => Message::AppDataNoPermission,
@@ -473,6 +509,7 @@ const fn automation_error(error: &AutomationDomainError) -> Message {
 mod tests {
     use codepuppy_contracts::primitives::AmbiguousCause;
     use codepuppy_contracts::settings::SettingsWriteError;
+    use codepuppy_session::RefusedFile;
     use codepuppy_settings::DomainError as SettingsError;
 
     use super::*;
@@ -526,7 +563,7 @@ mod tests {
         };
         let file = |error: FileError| HostError::Workspace(error.into());
         let git = |error: GitError| HostError::Workspace(error.into());
-        let domains: [Vec<HostError>; 12] = [
+        let domains: [Vec<HostError>; 13] = [
             vec![
                 file(FileError::Protected),
                 file(FileError::NotInFolder),
@@ -543,6 +580,7 @@ mod tests {
                 git(GitError::Refused),
                 git(GitError::TimedOut),
                 git(GitError::TooLarge),
+                git(GitError::Changed),
                 WorkspaceError::TerminalNotStarted.into(),
                 WorkspaceError::UnknownLease.into(),
                 WorkspaceError::ReleaseFailed.into(),
@@ -608,6 +646,7 @@ mod tests {
             vec![
                 HostError::OperationRefused(clear_error(&ClearAbortReason::Cancelled)),
                 HostError::OperationRefused(clear_error(&ClearAbortReason::WipeFailed)),
+                HostError::OperationRefused(clear_error(&ClearAbortReason::WakesLeft)),
                 ClearError::AlreadyRunning.into(),
             ],
             vec![DeepLinkError::QueueFull.into(), DeepLinkError::UnknownRoute.into()],
@@ -644,6 +683,16 @@ mod tests {
                 AutomationDomainError::CorruptState.into_host(),
                 AutomationDomainError::UnknownAutomation.into_host(),
             ],
+            [
+                FileRefusal::Gone,
+                FileRefusal::NoPermission,
+                FileRefusal::TooLarge,
+                FileRefusal::Credentials,
+                FileRefusal::Unusable,
+                FileRefusal::Unread,
+            ]
+            .map(|why| HostError::FileRefused(RefusedFile { name: String::from("a.txt"), why }))
+            .to_vec(),
             vec![
                 HostError::Busy(TaskSubmitError::QueueFull),
                 HostError::Busy(TaskSubmitError::WorkerStopped),

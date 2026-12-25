@@ -512,8 +512,14 @@ test("connector diagnostics retain the full crash and mask the bytes production 
             type: "local",
             command: [process.execPath, new URL("./fixture/codepuppy-mcp-startup-stdio.ts", import.meta.url).pathname],
             environment: { CODEPUPPY_MCP_EXIT_STDERR: stderr },
+            timeout: new ConfigMCP.Timeout({ startup: 60_000 }),
           })),
-        }).pipe(Effect.provideService(Environment.Service, stdioEnvironment), Effect.exit)
+        }).pipe(
+          Effect.provideService(Environment.Service, stdioEnvironment),
+          // The probe has to see the process end; a busy machine may take longer than its five seconds to start one.
+          Effect.provideService(McpClient.ProbeTimeout, 60_000),
+          Effect.exit,
+        )
         expect(failure._tag).toBe("Failure")
         return yield* observed.diagnostic
       }),

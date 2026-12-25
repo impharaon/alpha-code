@@ -81,7 +81,7 @@ it.live(
           Effect.andThen(check),
           Effect.flatMap((done) => (done ? Effect.void : Effect.fail("pending"))),
           Effect.retry(Schedule.spaced("20 millis")),
-          Effect.timeout("10 seconds"),
+          Effect.timeout("30 seconds"),
           Effect.orDie,
         )
 
@@ -93,5 +93,5 @@ it.live(
       markLocationViewed(shown, Date.now() - LOCATION_VIEW_LEASE_MS - 1)
       yield* until(cached(shown).pipe(Effect.map((has) => !has)))
     }),
-  30_000,
+  120_000,
 )

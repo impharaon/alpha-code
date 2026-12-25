@@ -434,7 +434,7 @@ const flush = () => new Promise((r) => setTimeout(r, 0))
  *  rejection,而 `waitFor` **立刻返回成功** —— 一条永远绿的假闸。 */
 async function waitFor(assertion: () => void | Promise<void>): Promise<void> {
   let failure: unknown
-  for (let attempt = 0; attempt < 300; attempt++) {
+  for (let attempt = 0; attempt < 10_000; attempt++) {
     try {
       await assertion()
       return

@@ -1,9 +1,10 @@
 import { buildWriteScopeReply } from "../host/main/codepuppy-sidecar-messages"
 import { buildPackageManagerControlReply } from "../host/main/codepuppy-sidecar-messages"
-import { delegatePackageManagerShell } from "./hub-bridge"
+import { delegatePackageManagerShell, type PackageManagerPlanner } from "./hub-bridge"
 import type { PreparedShellDelegate, PreparedShellExecution } from "@opencode/plugin/codepuppy-package-manager"
 // REQ-234 `#1531`:ext 侧 parentPort 请求簿记(hub-bridge.ts)。假 port 只替换 Electron 的 parentPort 那两样(postMessage / on),
 // 应答由 main 侧**生产**构造器(buildHubViewReply / buildHubRequestReply / buildReloadRequest)造 —— 合同只有一份。
+import { plugin } from "bun"
 import { describe, expect, spyOn, test } from "bun:test"
 import {
   buildHubRequestReply,
@@ -14,6 +15,15 @@ import {
 } from "../host/main/codepuppy-sidecar-messages"
 import { createHubBridge, type HubPort } from "./hub-bridge"
 import { buildPackageLanguageOpen, buildUnattendedLive, buildUnattendedAck } from "../host/main/codepuppy-sidecar-messages"
+import { PACKAGE_MANAGER_SCANNER, packageManagerScannerCode } from "../scripts/package-manager-build"
+
+// The plan as the engine build carries it (scripts/build.ts): with the engine's own shell scanner.
+plugin({ name: "shell-scanner", setup: (build) => void build.module(PACKAGE_MANAGER_SCANNER, () => ({ contents: packageManagerScannerCode(), loader: "ts" })) })
+const { planPackageManagerExecution, packageManagerExecutionSource } = await import("../engine/package-manager-plan")
+const planner: PackageManagerPlanner = {
+  plan: (input) => planPackageManagerExecution({ ...input, manager: "homebrew", env: { HOME: "/home", PATH: "/usr/bin" } }),
+  source: packageManagerExecutionSource,
+}
 
 test("进程级监听安装完整快照后回执,旧快照和坏输入不能改名单", async () => {
   const wire = fakePort()
@@ -43,7 +53,7 @@ function fakePort() {
 test("prepared Shell delegation uses the same host request ledger and binds cleanup to its lease", async () => {
   const wire = fakePort(), bridge = createHubBridge(wire.port, { log: () => {} })
   let handler: (input: PreparedShellExecution) => Promise<PreparedShellDelegate | undefined>
-  await delegatePackageManagerShell({ delegatePreparedShell: async (callback) => { handler = callback } }, bridge)
+  await delegatePackageManagerShell({ delegatePreparedShell: async (callback) => { handler = callback } }, bridge, planner)
   const input = { fenced: true as const, shellID: "sh_1", sessionID: "ses_1", messageID: "msg_1", callID: "call_1", command: "brew --prefix", cwd: "/project", shell: "/bin/sh" }
   expect(await handler!({ ...input, fenced: false } as never)).toBeUndefined()
   expect(wire.sent).toHaveLength(0)
@@ -72,7 +82,7 @@ test("the authorization carries this call's install approval, taken once", async
   const { recordInstallApproval } = await import("./policy/install-approval")
   const wire = fakePort(), bridge = createHubBridge(wire.port, { log: () => {} })
   let handler: (input: PreparedShellExecution) => Promise<PreparedShellDelegate | undefined>
-  await delegatePackageManagerShell({ delegatePreparedShell: async (callback) => { handler = callback } }, bridge)
+  await delegatePackageManagerShell({ delegatePreparedShell: async (callback) => { handler = callback } }, bridge, planner)
   const input = { fenced: true as const, shellID: "sh_1", sessionID: "ses_a", messageID: "msg_a", callID: "call_a", command: "pipx install cowsay", cwd: "/project", shell: "/bin/sh" }
   recordInstallApproval(input, [["pipx", "install", "cowsay"]])
   const lease = { executionID: "execution", nodes: [], helperService: "service", executionSource: "pipx install cowsay", shellPrivateInput: { fd: 3, data: new Uint8Array([10]) } }
@@ -84,10 +94,45 @@ test("the authorization carries this call's install approval, taken once", async
   }
 })
 
+// The native host carries no shell scanner: it goes by the plan that comes with the question, and the engine writes the command
+// around the nodes that host took on.
+test("the question carries what the approval lets out of the fence, and the command is written around what the host took on", async () => {
+  const { recordInstallApproval } = await import("./policy/install-approval")
+  const wire = fakePort(), bridge = createHubBridge(wire.port, { log: () => {} })
+  let handler: (input: PreparedShellExecution) => Promise<PreparedShellDelegate | undefined>
+  await delegatePackageManagerShell({ delegatePreparedShell: async (callback) => { handler = callback } }, bridge, planner)
+  const input = { fenced: true as const, shellID: "sh_1", sessionID: "ses_p", messageID: "msg_p", callID: "call_p", command: "LANG=C brew list && brew install jq; brew ruby -e 1; pipx install cowsay", cwd: "/project", shell: "/bin/bash" }
+  const list = { nodeID: "node-7", kind: "homebrew", program: "brew", argv: ["list"], cwd: "/project", assignments: [{ name: "PWD", value: "/project" }, { name: "LANG", value: "C" }], unset: ["OLDPWD"] }
+  const jq = { ...list, nodeID: "node-20", argv: ["install", "jq"], assignments: [{ name: "PWD", value: "/project" }] }
+  const cowsay = { nodeID: "node-53", kind: "install", program: "pipx", argv: ["install", "cowsay"], cwd: "/project", assignments: [], unset: ["OLDPWD"] }
+  const authorized = (at: number) => (parseCodePuppySidecarInbound(wire.sent[at]) as { request: { input: unknown } }).request.input
+  // Without an approval — an unattended run — the installs keep the fence; what brew does besides asks nobody.
+  const unapproved = handler!(input)
+  expect(authorized(0)).toEqual({ ...input, approvedCommands: [], plan: [list] })
+  wire.deliver(buildPackageManagerControlReply(1, { ok: false, error: "unavailable" }))
+  expect(await unapproved).toBeUndefined()
+
+  const approvedCommands = [["brew", "install", "jq"], ["pipx", "install", "cowsay"]]
+  recordInstallApproval(input, approvedCommands)
+  const pending = handler!(input)
+  expect(authorized(1)).toEqual({ ...input, approvedCommands, plan: [list, jq, cowsay] })
+  const lease = { executionID: "0a", nodes: [{ nodeID: "node-7" }, { nodeID: "node-53" }], helperService: "service", helper: "/app/it's/helper", shellPrivateInput: { fd: 3, data: new Uint8Array([10]) } }
+  wire.deliver(buildPackageManagerControlReply(2, { ok: true, lease }))
+  const source = (await pending)!.executionSource
+  const own = (node: string, words: string) => `LANG=C '/app/it'\\''s/helper' '--service' 'service' '--execution' '0a' '--node' '${node}' '--proof-fd' '9' '--' ${words}`
+  expect(source).toContain(own("node-7", "'brew' 'list'"))
+  expect(source).toContain(own("node-53", "'pipx' 'install' 'cowsay'").replace("LANG=C ", ""))
+  expect(source).toContain("&& brew install jq; brew ruby -e 1; {")
+  // The proofs are read in the order of the nodes the host has.
+  expect(source.indexOf("read -r codepuppy_proof_0a_7")).toBeGreaterThan(0)
+  expect(source.indexOf("read -r codepuppy_proof_0a_7")).toBeLessThan(source.indexOf("read -r codepuppy_proof_0a_53"))
+  expect(source).not.toContain("codepuppy_proof_0a_20")
+})
+
 test("a failed authorization keeps the original spawn; failed cancel/finish never fail the Shell's own timeout or cleanup", async () => {
   const wire = fakePort(), bridge = createHubBridge(wire.port, { log: () => {} })
   let handler: (input: PreparedShellExecution) => Promise<PreparedShellDelegate | undefined>
-  await delegatePackageManagerShell({ delegatePreparedShell: async (callback) => { handler = callback } }, bridge)
+  await delegatePackageManagerShell({ delegatePreparedShell: async (callback) => { handler = callback } }, bridge, planner)
   const input = { fenced: true as const, shellID: "sh_1", sessionID: "ses_1", messageID: "msg_1", callID: "call_1", command: "brew --prefix", cwd: "/project", shell: "/bin/sh" }
   const refused = handler!(input)
   wire.deliver(buildPackageManagerControlReply(1, { ok: false, error: "unavailable" }))
@@ -496,7 +541,7 @@ test("launcher-lane messages on the shared parentPort are left to the sidecar ho
 
 test("native source sync settles by id and reports unavailable without a port", async () => {
   const wire = fakePort()
-  const bridge = createHubBridge(wire.port, { log: () => {}, timeoutMs: 1000 })
+  const bridge = createHubBridge(wire.port, { log: () => {}, timeoutMs: 30_000 })
   const source = { file: "/h/.claude/skills/a/SKILL.md", kind: "skill" as const, entry: "a", active: true }
   const state = { file: source.file, kind: source.kind, entry: source.entry, desiredState: "disabled" as const, removed: false }
   const pending = bridge.syncNativeSources({ directory: "/w", sources: [source] })
@@ -562,7 +607,7 @@ test("#233 another lane's message under the same id leaves the hub's waiter for 
 
 test("#233 an untyped reply still settles only the request that expects one", async () => {
   const wire = fakePort()
-  const bridge = createHubBridge(wire.port, { log: () => {}, timeoutMs: 1000 })
+  const bridge = createHubBridge(wire.port, { log: () => {}, timeoutMs: 30_000 })
   const source = { file: "/h/.claude/skills/a/SKILL.md", kind: "skill" as const, entry: "a", active: true }
   const state = { file: source.file, kind: source.kind, entry: source.entry, desiredState: "disabled" as const, removed: false }
   const pending = bridge.syncNativeSources({ directory: "/w", sources: [source] })

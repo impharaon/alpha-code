@@ -176,6 +176,9 @@ pub trait EngineLivePort: Send + Sync {
     fn destinations(&self, _asked: &EngineApproval, _cwd: &CanonicalDirectory) -> Vec<Destination> {
         Vec::new()
     }
+    /// The user allowed `installs` for good, as their card showed them ([`Self::destinations`]). Writes that down, so
+    /// never on the UI thread.
+    fn allowed_for_good(&self, _installs: &[Destination]) {}
     /// Gives the engine the credentials that count now and waits up to `limit` until its extension works
     /// by them, which whoever saved one of them may need to know. Never on the UI thread.
     fn push_credentials(&self, _limit: Duration) -> RevisionDelivery {
@@ -1562,6 +1565,12 @@ impl LazyEngine {
     pub fn destinations(&self, asked: &EngineApproval, cwd: &CanonicalDirectory) -> Vec<Destination> {
         self.on_live_of(asked.fence.engine_generation, "permissions.install", |live| live.destinations(asked, cwd))
             .unwrap_or_default()
+    }
+
+    /// The user allowed `installs` of the engine of `generation` for good. See [`EngineLivePort::allowed_for_good`].
+    pub fn allowed_for_good(&self, generation: EngineGeneration, installs: &[Destination]) {
+        // Where the engine is gone, their folders are asked about again.
+        self.on_live_of(generation, "permissions.install", |live| live.allowed_for_good(installs));
     }
 
     /// Gives the running engine of `purpose` the credentials that count now. See

@@ -137,7 +137,7 @@ test("an install in the fence runs under the fence the host gives it, and what c
   let handler: (input: PreparedShellExecution) => Promise<PreparedShellDelegate | undefined>
   await delegatePackageManagerShell({ delegatePreparedShell: async (callback) => { handler = callback } }, bridge, planner)
   const input = { fenced: true as const, shellID: "sh_1", sessionID: "ses_f", messageID: "msg_f", callID: "call_f", command: "npm i -g x", cwd: "/project", shell: "/bin/sh" }
-  recordInstallApproval(input, [["npm", "i", "-g", "x"]], ["npm i -g x"], ["npm i -g x"])
+  recordInstallApproval(input, [["npm", "i", "-g", "x"]], { cwd: "/project", line: ["npm i -g x"], installs: ["npm i -g x"], isSaved: () => false })
   const pending = handler!(input)
   const lease = { executionID: "0a", nodes: [], helperService: "service", helper: "/app/helper", awaited: true as const, fence: "(version 1)", shellPrivateInput: { fd: 3, data: new Uint8Array([10]) } }
   wire.deliver(buildPackageManagerControlReply(1, { ok: true, lease }))
@@ -147,7 +147,7 @@ test("an install in the fence runs under the fence the host gives it, and what c
   const finish = delegate.finish()
   wire.deliver(buildPackageManagerControlReply(2, { ok: true, installs }))
   await finish
-  expect([settleInstall(input, true), settleInstall(input, true)]).toEqual([installs, []])
+  expect([settleInstall(input, "worked"), settleInstall(input, "worked")]).toEqual([installs, []])
 })
 
 test("a failed authorization keeps the original spawn; failed cancel/finish never fail the Shell's own timeout or cleanup", async () => {

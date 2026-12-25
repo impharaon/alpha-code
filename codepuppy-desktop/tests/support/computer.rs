@@ -13,27 +13,30 @@ use std::time::{Duration, Instant};
 
 use crate::candidate::*;
 use crate::entrypoints::*;
-use crate::production::CountingKeys;
+use crate::production::{CountingKeys, account_of};
 use crate::support::*;
 use crate::{home, rail};
-use codepuppy_contracts::entities::{AccountId, SessionId};
+use codepuppy_contracts::entities::{AccountId, EnginePurpose, SessionId};
 use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::primitives::Sha256Digest;
+use codepuppy_desktop::composition::managed_engine::ManagedEngineActivator;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_permissions::partitions::account_partition;
 use codepuppy_permissions::tool_policy::{ToolPolicyPartition, tool_policy_document};
 use codepuppy_session::timeline::ExecutionStatus;
 use codepuppy_ui::Locale;
 use codepuppy_ui::host::{Env, Key, Mods, Runtime};
-use feature_conversation::{COMPOSER, TIER_BUTTON};
+use feature_conversation::{ApprovalAnswer, COMPOSER, FeatureAction, TIER_BUTTON};
 use feature_workspace::{TERMINAL_SCREEN_KEY, WorkspaceTab};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 /// What the application is started with, which is this program once more.
 const CHILD: &str = "CODEPUPPY_INSTALLS_CHILD";
-const SUBJECT: &str = "acct_installs";
+pub const SUBJECT: &str = "acct_installs";
+/// Somebody else at the same computer.
+pub const ANOTHER: &str = "acct_another";
 const REGISTRY: &str = include_str!("registry.mjs");
 /// What an application has that is opened from its folder. Nothing of whoever runs this is on it.
 pub const SYSTEM_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
@@ -198,10 +201,10 @@ impl Computer {
         true
     }
 
-    /// Whether somebody asked the registry for `package`.
-    pub fn was_fetched(&self, package: &str) -> bool {
+    /// How many times somebody asked the registry for `package`.
+    pub fn was_fetched(&self, package: &str) -> usize {
         let heard = std::fs::read_to_string(self.folder.join("registry/heard")).unwrap_or_default();
-        heard.lines().any(|line| line.contains(&format!("/{package}")))
+        heard.lines().filter(|line| line.contains(&format!("/{package}"))).count()
     }
 
     /// Sources in the project of the user that install one program each, without a registry: a wheel for each of
@@ -409,12 +412,20 @@ impl Registry {
     }
 }
 
+/// Who opens the application, and what they do in it until they quit it.
+pub type Start<'a> = (&'a str, Box<dyn FnOnce(&mut Run<'_>) + 'a>);
+
 /// Has the user of a new computer, which `sets_up` prepares with the Node of the application, do what `uses` says in
 /// the application, started for them as a program of its own.
 pub fn on_a_computer(name: &str, sets_up: impl FnOnce(&Computer, &Path), uses: impl FnOnce(&mut Run<'_>)) {
+    on_a_computer_again_and_again(name, sets_up, vec![(SUBJECT, Box::new(uses))]);
+}
+
+/// The same with the application opened for each of `starts`, one after the other.
+pub fn on_a_computer_again_and_again(name: &str, sets_up: impl FnOnce(&Computer, &Path), starts: Vec<Start<'_>>) {
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
     if let Ok(computer) = std::env::var(CHILD) {
-        return in_the_application(&serde_json::from_str(&computer).unwrap(), uses);
+        return in_the_application(&serde_json::from_str(&computer).unwrap(), starts);
     }
     if std::env::var_os(CANDIDATE_APP).is_none() {
         return println!("{name} did not run: {CANDIDATE_APP} names no application");
@@ -454,21 +465,19 @@ pub fn on_a_computer(name: &str, sets_up: impl FnOnce(&Computer, &Path), uses: i
     assert!(ended.success(), "{ended}");
 }
 
-fn in_the_application(computer: &Computer, uses: impl FnOnce(&mut Run<'_>)) {
-    let machine = computer.machine();
-    let (host, _engines) = machine.start_in(Locale::ZhCn);
-    let mut rt = window(&host, Surface::Settings);
-    ready_to_chat(&machine.world, &mut rt, SUBJECT);
-    let mut run = Run { computer, machine: &machine, host, rt, calls: 0 };
-    go(&mut run.rt, Surface::Workspace);
-    fill(&mut run.rt, "workspace/folder-input", computer.project().to_str().unwrap());
-    press(&mut run.rt, "workspace/open-folder");
-    run.wait("the folder", |rt| rail::lists(rt, "notes.txt"));
-    go(&mut run.rt, Surface::Conversation);
-    run.choose_tier(PermissionTier::Auto);
-    uses(&mut run);
-    let report = run.host.shutdown(Duration::from_secs(20));
-    assert_eq!(report.owned_children_remaining, 0, "{report:?}");
+fn in_the_application(computer: &Computer, starts: Vec<Start<'_>>) {
+    let (machine, mut calls) = (computer.machine(), 0);
+    for (subject, uses) in starts {
+        let (host, engines) = machine.start_in(Locale::ZhCn);
+        let rt = window(&host, Surface::Settings);
+        let mut run = Run { computer, machine: &machine, host, engines, rt, calls };
+        run.is_used_by(subject);
+        run.opens_the_project();
+        uses(&mut run);
+        let report = run.host.shutdown(Duration::from_secs(20));
+        assert_eq!(report.owned_children_remaining, 0, "{report:?}");
+        calls = run.calls;
+    }
 }
 
 fn window(host: &DesktopHost, surface: Surface) -> Runtime<WindowShell> {
@@ -480,6 +489,7 @@ pub struct Run<'a> {
     pub computer: &'a Computer,
     machine: &'a Machine,
     host: DesktopHost,
+    engines: Arc<ManagedEngineActivator>,
     rt: Runtime<WindowShell>,
     calls: usize,
 }
@@ -521,6 +531,47 @@ impl Said {
 }
 
 impl Run<'_> {
+    /// `subject` signs in, unless they are still, after whoever is.
+    fn is_used_by(&mut self, subject: &str) {
+        let host = self.host.clone();
+        self.wait("the start", |_| host.pending_background_jobs() == 0);
+        match account_of(&self.host) {
+            Some(known) if known == subject => return go(&mut self.rt, Surface::Conversation),
+            Some(_) => sign_out_by_menu(&mut self.rt),
+            None => {}
+        }
+        ready_to_chat(&self.machine.world, &mut self.rt, subject);
+    }
+
+    /// The user opens their project, unless it is open since the last start.
+    fn opens_the_project(&mut self) {
+        const FOLDER: &str = "workspace/folder-input";
+        go(&mut self.rt, Surface::Workspace);
+        self.wait("the workspace", |rt| element(rt, FOLDER).is_some() || rail::lists(rt, "notes.txt"));
+        if element(&self.rt, FOLDER).is_some() {
+            fill(&mut self.rt, FOLDER, self.computer.project().to_str().unwrap());
+            press(&mut self.rt, "workspace/open-folder");
+        }
+        self.wait("the folder", |rt| rail::lists(rt, "notes.txt"));
+        go(&mut self.rt, Surface::Conversation);
+        self.choose_tier(PermissionTier::Auto);
+    }
+
+    /// Another account signs in while the application runs on, and goes on in the same chat where it can.
+    pub fn goes_on_with(&mut self, subject: &str) {
+        let session = self.session();
+        self.is_used_by(subject);
+        self.host.open_chat_session(id_of(&self.rt), Some(session)).unwrap();
+        self.rt.invalidate();
+        self.choose_tier(PermissionTier::Auto);
+    }
+
+    /// Ends the process of the engine, as a crash does.
+    pub fn loses_the_engine(&mut self) {
+        let engine = self.engines.process(EnginePurpose::Interactive).unwrap();
+        did(Command::new("/bin/kill").args(["-9", &engine.pid().to_string()]));
+    }
+
     fn wait(&mut self, what: &str, done: impl Fn(&Runtime<WindowShell>) -> bool) {
         until_within(&mut self.rt, Duration::from_secs(120), what, done);
     }
@@ -563,10 +614,19 @@ impl Run<'_> {
         self.choose_tier(PermissionTier::Auto);
     }
 
-    fn told(&self) -> String {
+    /// The results of its calls, as the last request of this chat gave them to the model.
+    fn results(&self) -> Vec<String> {
         let (session, turns) = (self.session(), self.machine.gateway.turns());
-        let last = turns.iter().rfind(|turn| turn.session.as_deref() == Some(session.as_str())).unwrap();
-        last.texts("tool").pop().unwrap_or_default()
+        turns.iter().rfind(|turn| turn.session.as_deref() == Some(session.as_str())).unwrap().texts("tool")
+    }
+
+    fn told(&self) -> String {
+        self.results().pop().unwrap_or_default()
+    }
+
+    /// How many installs the model knows of of which nobody knows how far they came.
+    pub fn were_cut_off(&self) -> usize {
+        self.results().iter().filter(|result| result.contains("was cut off, and how far it came is not known")).count()
     }
 
     /// Has the model call its shell with `command` on the next prompt.
@@ -590,8 +650,7 @@ impl Run<'_> {
             if !asks(&self.rt) {
                 break;
             }
-            let shown = drawn(&self.rt).into_iter().filter(|(key, _)| key.contains("approval"));
-            cards.push(shown.map(|(_, text)| text).collect::<Vec<_>>().join("\n"));
+            cards.push(self.card());
             self.is_about_this_computer(cards.last().unwrap());
             press(&mut self.rt, &card(answer));
             self.wait("the answer to the card", |rt| !asks(rt));
@@ -625,17 +684,55 @@ impl Run<'_> {
         assert!(self.command(&begun, ONCE).cards.iter().all(|card| card.contains("/work/*")));
     }
 
-    /// Runs `command`, which the user allows and stops once the process `until` is there. Nothing of it is left.
-    pub fn stops(&mut self, command: &str, until: &str) {
-        let runs = || Command::new("/usr/bin/pgrep").args(["-f", until]).output().unwrap().status.success();
+    /// Runs `command`, which the user allows, until `goes`, a process of it, is there and `ends` ends it. Nothing of it
+    /// is left.
+    pub fn breaks_off(&mut self, command: &str, goes: &str, ends: impl FnOnce(&mut Self)) {
+        let runs = || Command::new("/usr/bin/pgrep").args(["-f", goes]).output().unwrap().status.success();
         self.asks_for(command);
         press_only(&mut self.rt, "conversation/send");
         self.wait("the card", |rt| element(rt, &card(ONCE)).is_some());
+        self.is_about_this_computer(&self.card());
         press(&mut self.rt, &card(ONCE));
-        self.wait(until, |_| runs());
-        press_only(&mut self.rt, "conversation/stop");
+        self.wait(goes, |_| runs());
+        ends(self);
         self.wait("the end of it", |_| !runs());
+    }
+
+    /// Runs `command`, which the user allows and stops once the process `until` is there.
+    pub fn stops(&mut self, command: &str, until: &str) {
+        self.breaks_off(command, until, |run| press_only(&mut run.rt, "conversation/stop"));
         self.becomes_idle();
+    }
+
+    /// What the card on the screen shows.
+    fn card(&self) -> String {
+        let shown = drawn(&self.rt).into_iter().filter(|(key, _)| key.contains("approval"));
+        shown.map(|(_, text)| text).collect::<Vec<_>>().join("\n")
+    }
+
+    /// Runs `command`, whose card two windows show. The first allows it once, and before that has got through the
+    /// second allows it for good. Returns what the model reads.
+    pub fn is_answered_twice(&mut self, command: &str) -> String {
+        let mut second = window(&self.host, Surface::Conversation);
+        self.asks_for(command);
+        let reply = format!("answer {}", self.calls);
+        self.machine.gateway.says_next(&reply);
+        press_only(&mut self.rt, "conversation/send");
+        self.wait("the card", |rt| element(rt, &card(ONCE)).is_some());
+        self.is_about_this_computer(&self.card());
+        let windows = [id_of(&self.rt), id_of(&second)];
+        self.host.open_chat_session(windows[1], Some(self.session())).unwrap();
+        until(&mut second, "the card in the other window", |rt| element(rt, &card(ALWAYS)).is_some());
+        let answers = |answer| FeatureAction::AnswerApproval(answer);
+        self.host.conversation_action(windows[0], answers(ApprovalAnswer::AllowOnce)).unwrap();
+        let late = self.host.conversation_action(windows[1], answers(ApprovalAnswer::AllowAlways));
+        println!("the second answer: {late:?}");
+        self.wait(&reply, |rt| shows(rt, &reply));
+        self.becomes_idle();
+        self.host.close_window(windows[1]);
+        let told = self.told();
+        println!("{command}\n  two answers, told: {}", told.trim_end().replace('\n', "\n  | "));
+        told
     }
 
     /// Whether `line` works in a new terminal of the application.

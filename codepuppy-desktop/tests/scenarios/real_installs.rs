@@ -92,8 +92,10 @@ fn what_npm_installs_is_where_the_user_keeps_it_and_answers_to_its_name() {
         run.command("npm i -g cp-fourth", DENY);
         assert!(!npm.join("bin/cp-fourth").exists(), "nobody agreed to that one");
 
-        // Stopped in the middle, it leaves nothing that stands in the way.
+        // Stopped in the middle, it leaves nothing that stands in the way, and is asked about again.
         run.stops("npm i -g cp-stays", "sleep 86123");
+        assert_eq!(run.command("npm i -g cp-stays", DENY).cards.len(), 1, "what the user stopped runs again");
+        assert_eq!(run.were_cut_off(), 1);
         run.command("npm i -g cp-fifth cp-sixth", ONCE).is(1, &["cp-fifth: ready", "cp-sixth: ready"]);
     });
 }
@@ -190,6 +192,12 @@ fn a_program_from_homebrew_answers_to_its_name() {
         run.command("brew install cp/lab/cp-broken", ONCE).is(1, &["there is no compiler on this computer"]);
         run.command("brew install cp/lab/cp-broken", DENY).is(0, &["there is no compiler on this computer"]);
         run.stops("brew install cp/lab/cp-stays", "sleep 86123");
+        assert_eq!(
+            run.command("brew install cp/lab/cp-stays", DENY).cards.len(),
+            1,
+            "what the user stopped runs again"
+        );
+        assert_eq!(run.were_cut_off(), 1);
 
         // Written so that nobody but the shell can run it, it cannot install. That is said, with what does.
         let hidden = "if ! command -v cp-fifth; then brew install cp/lab/cp-fifth; fi";
@@ -230,6 +238,10 @@ fn a_user_who_switched_commands_on_is_asked_only_for_a_folder_the_command_names(
         computer.node_in(&tools.join("node"), runtime);
         computer.npm_is_told(&format!("prefix={}/npm", tools.display()));
         computer.shells_start_with(&[tools.join("npm/bin"), tools.join("node/bin")], "");
+        if brought("yarn", &tools.join("node")) {
+            let elsewhere = format!("{YARN}prefix \"{}\"\n", tools.join("elsewhere").display());
+            write(&computer.project().join(".yarnrc"), elsewhere.as_bytes());
+        }
         computer.switches_commands_on();
         write(&computer.home().join(".ssh/config"), b"");
         write(&computer.home().join(".config/opencode/opencode.json"), b"{}");
@@ -251,10 +263,17 @@ fn a_user_who_switched_commands_on_is_asked_only_for_a_folder_the_command_names(
             let said = run.command(&command, DENY);
             said.asked_for(std::slice::from_ref(&folder));
             said.is(1, &["The user declined this tool call"]);
-            assert!(!folder.exists() && !computer.was_fetched(package), "it ran before anybody was asked");
+            assert!(!folder.exists() && computer.was_fetched(package) == 0, "it ran before anybody was asked");
             let said = run.command(&command, ONCE);
             said.asked_for(std::slice::from_ref(&folder));
             said.is(1, &[&folder.join("bin").join(package).display().to_string()]);
+        }
+
+        // Nor is what a file of the project says the word of the user.
+        if computer.project().join(".yarnrc").exists() {
+            let said = run.command("yarn global add cp-yarn", DENY);
+            said.asked_for(&[tools.join("elsewhere/bin")]);
+            assert!(!tools.join("elsewhere").exists(), "{said:#?}");
         }
 
         // Among the keys of the user it is a matter of high risk. What the engine starts from opens for nobody.
@@ -292,6 +311,114 @@ fn the_folder_of_what_is_updated_or_removed_is_asked_for_before_that_runs() {
         assert_eq!(runs, "run\n", "it ran, failed and ran again: {said:#?}");
         run.command("npm uninstall -g cp-tiny", DENY).is(0, &["removed 1 package"]);
         assert_eq!((computer.own("command -v cp-tiny").0, computer.own("cp-other").0), (1, 0));
+    });
+}
+
+/// Scenes `install`, `quit`, `switchAccount`: what the user allowed is that one command. For good it goes on for the
+/// account that said so, and so does the program, whose folder is on no `PATH` of theirs.
+#[test]
+fn what_the_user_allowed_ends_where_they_meant_it_to() {
+    const NAME: &str = "what_the_user_allowed_ends_where_they_meant_it_to";
+    let sets_up = |computer: &Computer, runtime: &Path| {
+        let tools = computer.home().join("tools");
+        computer.node_in(&tools.join("node"), runtime);
+        computer.npm_is_told(&format!("prefix={}/npm", tools.display()));
+        computer.shells_start_with(&[tools.join("node/bin")], "");
+    };
+    let npm = |run: &Run<'_>| [run.computer.home().join("tools/npm")];
+    let first = |run: &mut Run<'_>| {
+        let npm = npm(run);
+        run.command("npm i -g cp-tiny", ONCE).is(1, &["cp-tiny: this folder is not on the user's PATH"]);
+        run.command("npm uninstall -g cp-tiny", DENY).asked_for(&npm);
+        run.command("npm i -g cp-other", ALWAYS).is(1, &["cp-other: this folder is not on the user's PATH"]);
+
+        // Off the network one fails, and is allowed in this chat for as long as the application runs.
+        run.computer.unplug(true);
+        run.command("npm i -g cp-third", ONCE).is(1, &["npm error"]);
+        run.computer.unplug(false);
+        run.goes_on_with(ANOTHER);
+        run.command("npm i -g cp-third", DENY).asked_for(&npm);
+        run.command("npm i -g cp-other", DENY).asked_for(&npm);
+    };
+    let another = |run: &mut Run<'_>| {
+        run.command("cp-other", DENY).is(0, &["cp-other 1.0.0"]);
+        run.command("npm i -g cp-other", DENY).asked_for(&npm(run));
+        run.command("npm uninstall -g cp-other", DENY).asked_for(&npm(run));
+    };
+    let first_again = |run: &mut Run<'_>| {
+        run.command("npm i -g cp-other", DENY).is(0, &["cp-other: "]);
+        run.command("npm uninstall -g cp-other", DENY).asked_for(&npm(run));
+    };
+    on_a_computer_again_and_again(
+        NAME,
+        sets_up,
+        vec![(SUBJECT, Box::new(first)), (ANOTHER, Box::new(another)), (SUBJECT, Box::new(first_again))],
+    );
+}
+
+/// Scenes `once`, `engineRestart`: an installation runs once, whoever answers a second time and whatever becomes of the
+/// engine. Nobody knows how far one came whose engine is gone: it is asked about again, and begins by itself never.
+#[test]
+fn an_installation_runs_once_whoever_answers_and_whatever_ends() {
+    const NAME: &str = "an_installation_runs_once_whoever_answers_and_whatever_ends";
+    let sets_up = |computer: &Computer, runtime: &Path| {
+        let tools = computer.home().join("tools");
+        computer.homebrew();
+        computer.node_in(&tools.join("node"), runtime);
+        computer.npm_is_told(&format!("prefix={}/npm", tools.display()));
+        let path = [tools.join("npm/bin"), tools.join("node/bin"), computer.brew().join("bin")];
+        computer.shells_start_with(&path, "");
+    };
+    on_a_computer(NAME, sets_up, |run| {
+        let computer = run.computer;
+        run.writes_in_the_project();
+        let said = run.is_answered_twice("echo ran >> \"$HOME/work/runs\"; npm i -g cp-tiny");
+        assert!(said.contains("cp-tiny: ready"), "{said}");
+        assert_eq!(std::fs::read_to_string(computer.project().join("runs")).unwrap(), "ran\n");
+        let said = run.command("npm i -g cp-tiny", DENY);
+        assert_eq!(said.cards.len(), 1, "the second answer allowed it for good: {said:#?}");
+
+        // One that runs in the fence, and one that the application runs for the engine.
+        let installs = [("npm i -g cp-stays", "cp-stays"), ("brew install cp/lab/cp-stays", "")];
+        for (install, fetched) in installs {
+            run.breaks_off(install, "sleep 86123", Run::loses_the_engine);
+            let count = computer.was_fetched(fetched);
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            run.begins_a_chat();
+            let said = run.command(install, DENY);
+            assert_eq!(said.cards.len(), 1, "it runs again without a word of the user: {said:#?}");
+            assert_eq!(computer.was_fetched(fetched), count, "it runs again by itself");
+        }
+        run.command("npm i -g cp-other", ONCE).is(1, &["cp-other: ready"]);
+        run.command("brew install cp/lab/cp-fifth", ONCE).is(1, &["cp-fifth: ready"]);
+    });
+}
+
+/// Scene `directory` (AC-14, 4-02 of the review of inherited behaviour): what a command makes right in the home folder is
+/// that one thing, and nothing beside it opens.
+#[test]
+fn what_is_made_right_in_the_home_folder_opens_alone() {
+    const NAME: &str = "what_is_made_right_in_the_home_folder_opens_alone";
+    let sets_up = |computer: &Computer, _: &Path| {
+        write(&computer.home().join("existing.txt"), b"kept\n");
+        computer.shells_start_with(&[], "");
+    };
+    on_a_computer(NAME, sets_up, |run| {
+        let at = |name: &str| run.computer.home().join(name);
+        let (folder, note, sibling, existing) =
+            (at("newfolder"), at("note.txt"), at("sibling.txt"), at("existing.txt"));
+        let read = |file: &Path| std::fs::read_to_string(file).unwrap();
+        run.command("mkdir ~/newfolder", ONCE).asked_for(std::slice::from_ref(&folder));
+        run.command("mkdir -p ~/newfolder/in && echo x > ~/newfolder/in/x", DENY).is(0, &[]);
+        assert_eq!(read(&folder.join("in/x")), "x\n");
+        run.command("echo hi > ~/note.txt", ONCE).asked_for(std::slice::from_ref(&note));
+        run.command("echo hi > ~/note.txt", DENY).is(0, &[]);
+        assert_eq!(read(&note), "hi\n");
+
+        run.command("echo over > ~/existing.txt", ONCE).is(0, &["operation not permitted"]);
+        assert_eq!(read(&existing), "kept\n");
+        run.command("echo no > ~/sibling.txt", DENY).asked_for(std::slice::from_ref(&sibling));
+        assert!(!sibling.exists());
     });
 }
 
@@ -363,8 +490,9 @@ fn managers_in(computer: &Computer, tools: &Path, runtime: &Path) -> Vec<&'stati
     there
 }
 
-/// Installs with each manager that is `there`, uses what came and removes it again. `folder` says where each goes.
-fn installs_with_each(run: &mut Run<'_>, there: &[String], folders: impl Fn(&str) -> Vec<PathBuf>) {
+/// Installs with each manager that is `there`, uses what came and removes it again. `folder` says where each goes; the
+/// approval of the installation opened that for it alone, so one that `is_theirs` is asked for once more to remove it.
+fn installs_with_each(run: &mut Run<'_>, there: &[String], is_theirs: bool, folders: impl Fn(&str) -> Vec<PathBuf>) {
     run.writes_in_the_project();
     let managers = MANAGERS.iter().filter(|installs| there.iter().any(|name| name == installs.manager));
     let managers: Vec<_> = managers.collect();
@@ -379,8 +507,11 @@ fn installs_with_each(run: &mut Run<'_>, there: &[String], folders: impl Fn(&str
     }
     let all: Vec<_> = managers.iter().map(|installs| installs.program).collect();
     assert!(run.works_in_a_terminal(&all.join(" && ")), "the terminal of the application does not find one of them");
-    for Installs { program, removes, .. } in managers.iter().filter(|installs| !installs.removes.is_empty()) {
-        run.command(removes, DENY).is(0, &[]);
+    for Installs { manager, program, removes, .. } in managers.iter().filter(|installs| !installs.removes.is_empty()) {
+        let said = run.command(removes, ONCE);
+        said.is(usize::from(is_theirs), &[]);
+        let names = |card: &String| folders(manager).iter().any(|folder| card.contains(folder.to_str().unwrap()));
+        assert!(said.cards.iter().all(names), "{said:#?}");
         assert_eq!(run.computer.own(&format!("command -v {program}")).0, 1, "{program} is still there");
     }
 }
@@ -426,7 +557,7 @@ fn every_manager_installs_where_its_user_told_it() {
         let there = std::fs::read_to_string(run.computer.folder.join("there")).unwrap();
         let there: Vec<_> = there.split(' ').map(str::to_owned).collect();
         let home = run.computer.home();
-        installs_with_each(run, &there, |manager| {
+        installs_with_each(run, &there, true, |manager| {
             let folders: &[&str] = match manager {
                 "yarn" => &[".config/yarn/global", "tools/yarn/bin"],
                 "bun" => &["tools/bun/install/global", "tools/bun/bin"],
@@ -475,7 +606,7 @@ fn every_manager_installs_where_it_usually_does() {
         let (there, python) = (read("there"), format!("Library/Python/{}", read("python")));
         let there: Vec<_> = there.split(' ').map(str::to_owned).collect();
         let home = run.computer.home();
-        installs_with_each(run, &there, |manager| {
+        installs_with_each(run, &there, false, |manager| {
             let folders: &[&str] = match manager {
                 "yarn" => &[".config/yarn/global", ".yarn/bin"],
                 "bun" => &[".bun/install/global", ".bun/bin"],
@@ -531,7 +662,9 @@ fn pipx_installs(name: &str, told: &[(&str, &str)], folders: [&str; 2]) {
             said.is(1, &[&format!("installed package {program} 1.0.0")]);
             run.everybody_finds(program);
         }
-        run.command("pipx uninstall cp-pipx", DENY).is(0, &["uninstalled cp-pipx"]);
+        let said = run.command("pipx uninstall cp-pipx", ONCE);
+        said.asked_for(&folders[..1]);
+        said.is(1, &["uninstalled cp-pipx"]);
         assert_eq!(computer.own("command -v cp-pipx").0, 1);
     });
 }

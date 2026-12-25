@@ -127,13 +127,16 @@ fn a_package_manager_request_is_read_whole_and_may_be_answered_with_a_lease() {
         input.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
         request(json!({ "op": "folders", "input": input }))
     };
-    let switched_on = question(json!({ "switchedOn": true }));
+    let earlier = json!([{ "messageID": "msg_0", "callID": "b" }]);
+    let switched_on = question(json!({ "switchedOn": true, "allowedForGood": true, "again": earlier }));
     let Ok(SidecarInbound::PackageManager(PackageManagerControl::Folders { input: asked })) =
         taken(KIND, switched_on.clone())
     else {
         panic!()
     };
     assert_eq!((asked.commands.as_slice(), asked.switched_on), (&["npm i -g a".to_owned()][..], true));
+    let [before] = &asked.again[..] else { panic!("{asked:?}") };
+    assert_eq!((asked.allowed_for_good, &*before.message_id, &*before.call_id), (true, "msg_0", "b"));
     assert!(taken(KIND, question(json!({}))).is_ok());
     for more in [json!({ "callID": "" }), json!({ "cwd": "w" }), json!({ "why": "unknown" })] {
         assert!(taken(KIND, question(more.clone())).is_err(), "{more}");

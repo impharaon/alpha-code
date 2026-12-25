@@ -467,6 +467,11 @@ impl ApprovalDesk {
         }
     }
 
+    /// Where what the pending `request` installs goes, as its card shows it.
+    pub fn installs_of(&self, request: &ApprovalRequestId) -> Vec<Destination> {
+        self.get(request).map(|pending| pending.installs.clone()).unwrap_or_default()
+    }
+
     /// Looks up whether `account` allowed the pending `request` for good in the project it came from. A
     /// document that cannot be read allows nothing: the user is asked. Reads that document and nothing else.
     pub fn look_up_rule(

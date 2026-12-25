@@ -3460,6 +3460,26 @@ describe("v7 BR-11: after-the-fact approval of a write refused mid-command", () 
     expect(lastText(later)).toBe(WRITE_APPROVED_RETRY_NOTE)
   }))
 
+  // Scenes `engineRestart` and `cancel` of the permission matrix: a call that was cut off has no `execute.after`, the engine settles it.
+  it.live("an install that was cut off says so to the model until it has looked; nothing else that was cut off does", () => Effect.gen(function* () {
+    const { INSTALL_CUT_OFF_NOTE } = yield* Effect.promise(() => import("../context-injection"))
+    const { Message, ToolCallPart, ToolResultPart } = yield* Effect.promise(() => import("../../../ai/src/schema/messages"))
+    const { session } = yield* setup({ internal: [ShellTool.Plugin], records: NEUTRAL })
+    const hooks = yield* PluginHooks.Service
+    const read = (command: string, message: string) => Effect.gen(function* () {
+      const event = yield* hooks.trigger("session", "context", { sessionID: session.id, agent: "build", model: { providerID: "test", id: "test" }, system: [], options: {}, tools: {}, messages: [
+        Message.make({ role: "assistant", content: [ToolCallPart.make({ id: "call_1", name: "shell", input: { command } })] }),
+        Message.make({ role: "tool", content: [ToolResultPart.make({ id: "call_1", name: "shell", result: { error: { type: "aborted", message }, content: [] }, resultType: "error" })] }),
+      ] } as never) as unknown as { messages: { content: { result: { value: { error: { message: string } } } }[] }[] }
+      return event.messages[1]!.content[0]!.result.value.error.message
+    })
+    for (const cut of ["Tool execution interrupted: shell", "Tool execution interrupted"])
+      for (const command of ["npm i -g cp-tiny", "cd app && brew install jq", "sh -c 'pipx install x'"])
+        expect({ command, read: yield* read(command, cut) }).toEqual({ command, read: `${cut}\n\n${INSTALL_CUT_OFF_NOTE}` })
+    for (const [command, message] of [["npm test", "Tool execution interrupted: shell"], ["npm i -g cp-tiny", "The user declined this tool call"]] as const)
+      expect(yield* read(command, message)).toBe(message)
+  }))
+
   // BR-08 before the write, the AC-08 side (SPEC child-process-write-fence BR-08 / AC-08): a write whose folder main resolves
   // to HOME itself (R6 `ineligible`, the eligibility R4 and BR-11 use) shows no card, so the write meets the fence and the
   // one stop sentence (BR-06). A folder outside the project that is not HOME keeps its card. The request is the one the
@@ -3757,6 +3777,85 @@ describe("#2000 software installs ask once in 自动; a saved grant answers them
         expect(approval(automated.id, "call_unattended", "msg_automation")).toEqual([["pipx", "install", "cowsay==6.1"]])
       } finally {
         fs.rmSync(rulesFile(), { force: true })
+      }
+    }),
+  )
+
+  // Scenes `install`, `directory`, `revoke`: the approval of an install that failed is kept for the same command in the same chat and
+  // folder (`npm i -g ./x` is another program in another one), and what a saved rule let run is asked about once the user takes the
+  // rule back. The host is told by whose word a call without a card runs.
+  it.live("an install that failed runs again without a card only as far as the word of the user went", () =>
+    Effect.gen(function* () {
+      fs.rmSync(rulesFile(), { force: true })
+      const bin = fs.mkdtempSync(path.join(os.tmpdir(), "cp-npm-"))
+      const goesOn = path.join(bin, "goes-on")
+      fs.writeFileSync(path.join(bin, "npm"), `#!/bin/sh\ntest -e "${goesOn}" || exit 1\nrm "${goesOn}"; sleep 60\n`, { mode: 0o755 })
+      const [here, there] = ["here", "there"].map((name) => { fs.mkdirSync(path.join(bin, name)); return fs.realpathSync(path.join(bin, name)) }) as [string, string]
+      const { takeInstallApproval } = yield* Effect.promise(() => import("./install-approval"))
+      let current = { sessionID: "", messageID: "msg_1", callID: "" }
+      // What the prepared-shell delegate does as it starts one, which nothing does here.
+      const begins = () => void takeInstallApproval(current)
+      const told: Record<string, unknown>[] = []
+      const { session } = yield* setup({ internal: [ShellTool.Plugin], records: NEUTRAL, packageFolders: async ({ sessionID: _, messageID: __, callID: ___, commands: ____, ...word }) => { told.push(word); begins(); return [] }, after: promisePlugin("stand-in-npm", async (ctx: any) => {
+        await ctx.shell.hook("create.before", (event: { env: Record<string, string> }) => {
+          event.env.PATH = `${bin}:${event.env.PATH ?? "/usr/bin:/bin"}`
+        })
+      }) })
+      const other = yield* (yield* Session.Service).create({ location: { directory: (yield* Location.Service).directory }, agent: "build" } as never)
+      /** Installs `./x` of `workdir` and answers the card, if there is one, once. Returns whether there was, its call, and what is said. */
+      const run = (sessionID: string, workdir: string, allowed = () => {}, cancel?: any) =>
+        Effect.gen(function* () {
+          current = { sessionID, messageID: "msg_1", callID: `call_${randomUUID()}` }
+          const { callID } = current
+          const snapshot = yield* (yield* Tool.Service).snapshot(PermissionPolicy.fromRules([ALLOW_ALL]))
+          const input = { command: "npm i -g ./x", workdir, description: "install" }
+          const fiber = yield* Effect.forkChild(snapshot.execute({ sessionID, agent: "build", messageID: "msg_1", call: { type: "tool-call", id: callID, name: "shell", input }, cancel } as never).pipe(Effect.exit))
+          let card: { id: string } | undefined
+          while (!card && !fiber.pollUnsafe()) {
+            yield* Effect.sleep("10 millis")
+            card = (yield* (yield* Permission.Service).list())[0] as never
+          }
+          allowed()
+          if (card) {
+            begins()
+            yield* (yield* Permission.Service).reply({ requestID: card.id, reply: "once" } as never)
+          }
+          const exit = yield* E.Fiber.join(fiber)
+          return { asked: card !== undefined, callID, said: Exit.isFailure(exit) ? String((Cause.squash(exit.cause) as Error).message) : "" }
+        })
+      /** The same, which the user stops once it runs. */
+      const stopped = (sessionID: string) => {
+        fs.writeFileSync(goesOn, "")
+        return run(sessionID, here, undefined, Effect.gen(function* () { while (fs.existsSync(goesOn)) yield* Effect.sleep("10 millis") }))
+      }
+      const workspaceKey = policyWorkspace((yield* Location.Service) as never)
+      const save = () => {
+        fs.mkdirSync(path.dirname(rulesFile()), { recursive: true })
+        fs.writeFileSync(rulesFile(), JSON.stringify({ version: 1, partitions: { [account]: { [workspaceKey]: [{ action: "shell", resource: "npm i -g ./x", effect: "allow", match: "exact", at: "2026-12-25T00:00:00.000Z" }] } } }))
+      }
+      try {
+        const first = yield* run(session.id, here)
+        const asked = [first.asked, (yield* run(session.id, here)).asked, (yield* run(session.id, there)).asked]
+        // What a rule let run is asked about once that rule is gone, whether it was there before or came with the card.
+        save()
+        asked.push((yield* run(other.id, here)).asked)
+        fs.rmSync(rulesFile())
+        asked.push((yield* run(other.id, here, save)).asked)
+        fs.rmSync(rulesFile())
+        asked.push((yield* run(other.id, here)).asked)
+        expect(asked).toEqual([true, false, true, false, true, true])
+        expect(told).toEqual([{ cwd: here, again: [{ messageID: "msg_1", callID: first.callID }] }, { cwd: here, allowedForGood: true }])
+        // Scene `cancel`: what the user stops they have to allow again, also the second try of what they allowed before.
+        const third = yield* (yield* Session.Service).create({ location: { directory: (yield* Location.Service).directory }, agent: "build" } as never)
+        const cut = yield* stopped(third.id)
+        const after = [cut.asked, (yield* run(third.id, here)).asked, (yield* stopped(third.id)).asked, (yield* run(third.id, here)).asked]
+        expect(after).toEqual([true, true, false, true])
+        const { INSTALL_CUT_OFF_NOTE } = yield* Effect.promise(() => import("../context-injection"))
+        expect(cut.said).toContain("Command interrupted by the user")
+        expect(cut.said).toContain(INSTALL_CUT_OFF_NOTE)
+      } finally {
+        fs.rmSync(rulesFile(), { force: true })
+        fs.rmSync(bin, { recursive: true, force: true })
       }
     }),
   )

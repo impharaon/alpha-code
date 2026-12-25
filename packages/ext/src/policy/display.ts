@@ -15,8 +15,10 @@ import { Error as ToolError } from "@opencode/plugin/promise/tool"
 import { parseToolDisplaySnapshot, type ToolDisplaySnapshotV1 } from "../../../schema/src/tool-identity"
 import { classifyNetFailure, engineNetFailurePath } from "../../../schema/src/codepuppy-net-failure"
 import type { ToolFacts } from "./identity"
+import type { CommandEnd } from "./install-approval"
+import { installsSoftware } from "./software-install"
 import type { PackageInstallOutcome } from "@opencode/plugin/codepuppy-package-manager"
-import { installOutcomeNote, NOTHING_PRODUCED_NOTE, OPERATION_REFUSED_NOTE, WRITE_APPROVED_RETRY_NOTE, WRITE_REFUSED_NOTE } from "../context-injection"
+import { INSTALL_CUT_OFF_NOTE, installOutcomeNote, NOTHING_PRODUCED_NOTE, OPERATION_REFUSED_NOTE, WRITE_APPROVED_RETRY_NOTE, WRITE_REFUSED_NOTE } from "../context-injection"
 import { ShellResult } from "../../../core/src/shell/result"
 import { CODEPUPPY_OFFICE_CONNECTORS } from "../../host/shared/office-advisories"
 
@@ -284,18 +286,46 @@ function producedNothing(event: GroundingEvent, facts: ToolFacts): boolean {
   return run.killed === true || ShellResult.notice({ exit: run.exit, signal: run.signal, timeout: run.timeout }) !== undefined
 }
 
-/** Whether a shell command did what it was to do; undefined while it goes on in the background. */
-export function shellSucceeded(event: GroundingEvent, facts: ToolFacts): boolean | undefined {
+/** How a shell command ended; undefined while it goes on in the background. */
+export function shellEnd(event: GroundingEvent, facts: ToolFacts): CommandEnd | undefined {
   if (event.status === "completed" && (event.result.metadata as { status?: unknown } | undefined)?.status === "running") return undefined
-  return !producedNothing(event, facts)
+  if (event.status === "error" && event.error.metadata?.interrupted === true) return "stopped"
+  return producedNothing(event, facts) ? "failed" : "worked"
 }
 
-/** After the output of a command that installs programs: where they are, and whether they can be called. */
-export function attachInstallOutcome(event: GroundingEvent, installs: readonly PackageInstallOutcome[]) {
-  for (const install of installs) {
-    const note = installOutcomeNote(install)
+/** After the output of a command that installs programs: where they are, whether they can be called, and that it was stopped in the middle. */
+export function attachInstallOutcome(event: GroundingEvent, end: CommandEnd | undefined, installs: readonly PackageInstallOutcome[]) {
+  const isCutOff = end === "stopped" && installsSoftware(String((event.input as { command?: unknown } | undefined)?.command ?? ""))
+  for (const note of [...(isCutOff ? [INSTALL_CUT_OFF_NOTE] : []), ...installs.map(installOutcomeNote)]) {
     if (event.status === "error") appendErrorNote(event, note)
     else appendResultNote(event, note, String((event.result.output as { output?: unknown } | undefined)?.output ?? ""))
+  }
+}
+
+type RequestPart = { type?: unknown; id?: unknown; name?: unknown; input?: { command?: unknown }; result?: { type?: unknown; value?: { error?: { type?: unknown; message?: unknown } } } }
+type RequestMessage = { content?: unknown; constructor: new (fields: object) => unknown }
+
+/**
+ * A call that ends with its engine has no `execute.after`: the next engine settles it. So what the model has to know of an install
+ * among them goes with each request.
+ */
+export function attachCutOffInstalls(messages: unknown[]) {
+  const partsOf = (message: unknown) => { const { content } = message as RequestMessage; return Array.isArray(content) ? content as RequestPart[] : [] }
+  const errorOf = (part: RequestPart) => (part.type === "tool-result" && part.name === "shell" && part.result?.type === "error" ? part.result.value?.error : undefined)
+  const isCutOff = (part: RequestPart) => { const error = errorOf(part); return error?.type === "aborted" && String(error.message).startsWith("Tool execution interrupted") }
+  const cutOff = new Set(messages.flatMap(partsOf).filter(isCutOff).map((part) => part.id))
+  if (!cutOff.size) return
+  const installs = new Set(messages.flatMap(partsOf).filter((part) => part.type === "tool-call" && cutOff.has(part.id) && installsSoftware(String(part.input?.command ?? ""))).map((part) => part.id))
+  for (const [index, message] of messages.entries()) {
+    const parts = partsOf(message)
+    if (!parts.some((part) => isCutOff(part) && installs.has(part.id))) continue
+    const content = parts.map((part) => {
+      const error = errorOf(part)
+      if (!isCutOff(part) || !installs.has(part.id)) return part
+      return { ...part, result: { ...part.result, value: { ...part.result!.value, error: { ...error, message: `${String(error!.message)}\n\n${INSTALL_CUT_OFF_NOTE}` } } } }
+    })
+    const { constructor } = message as RequestMessage
+    messages[index] = new constructor({ ...(message as object), content })
   }
 }
 

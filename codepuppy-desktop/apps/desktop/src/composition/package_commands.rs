@@ -3,35 +3,38 @@
 //! (`declaredAddonCommands`) and where the fence leaves programs open to change; and which one runs in the fence with
 //! the folder open that the card named.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use codepuppy_contracts::entities::CanonicalDirectory;
+use codepuppy_contracts::layout::ResolvedDataLayout;
 use codepuppy_contracts::storage::RawReadOutcome;
 use codepuppy_engine::EngineApproval;
 use codepuppy_engine::sidecar_wire::{
     PackageFoldersQuestion, PackageManagerAuthorization, PackageManagerControl, PackageManagerReply,
 };
 use codepuppy_permissions::free_writes::OpenPlace;
-use codepuppy_platform::package_managers::{Destination, EnginePackageManagers, PackageStop, ShellCommand};
+use codepuppy_permissions::installs::{AllowedInstall, ShownPlaces, ToolCall};
+use codepuppy_permissions::rules::AccountPartition;
+use codepuppy_platform::package_managers::{Called, Destination, EnginePackageManagers, PackageStop, ShellCommand};
 use codepuppy_storage::ExtensionRuntimeSnapshotStore;
 use serde_json::Value;
 
+use super::free_places::{allow_for_good, find_programs_in, is_allowed_for_good};
 use super::managed_engine::LiveFence;
 use crate::application::approval_desk::WriteFence;
-
-/// Which call of a tool a command is, by the words of the engine.
-type Call = [String; 3];
 
 /// What the shells of one engine install, and what that is judged by.
 pub(super) struct PackageCommands {
     managers: EnginePackageManagers,
     extensions: ExtensionRuntimeSnapshotStore,
     fence: Arc<LiveFence>,
-    /// The places the cards of the last calls named.
-    named: Mutex<VecDeque<(Call, Vec<OpenPlace>)>>,
+    layout: ResolvedDataLayout,
+    /// Whose rules the engine goes by.
+    account: AccountPartition,
+    shown: Mutex<ShownPlaces>,
 }
 
 impl PackageCommands {
@@ -39,8 +42,9 @@ impl PackageCommands {
         managers: EnginePackageManagers,
         extensions: ExtensionRuntimeSnapshotStore,
         fence: Arc<LiveFence>,
+        (layout, account): (ResolvedDataLayout, AccountPartition),
     ) -> Self {
-        Self { managers, extensions, fence, named: Mutex::default() }
+        Self { managers, extensions, fence, layout, account, shown: Mutex::default() }
     }
 
     /// Where the installations and changes `asked` is about go when a shell runs them in `cwd`, for its card. The manager
@@ -49,25 +53,31 @@ impl PackageCommands {
         let Some(source) = asked.source.as_ref().filter(|_| asked.is_of_a_shell()) else { return Vec::new() };
         let found = self.managers.of_commands(&asked.resources, Path::new(cwd.as_str()), || self.fence.profile());
         let places = found.iter().filter_map(|to| self.places_of(to)).flat_map(|(needs, also)| [needs, also].concat());
-        let call = [asked.session.as_str(), source.message.as_str(), source.call.as_str()].map(str::to_owned);
-        self.name(call, places.collect());
+        let (session, message) = (asked.session.as_str().to_owned(), source.message.as_str().to_owned());
+        self.shown().show(ToolCall { session, message, call: source.call.as_str().to_owned() }, places.collect());
         found
+    }
+
+    /// The user allowed `installs` for good, as their card showed them.
+    pub fn allowed_for_good(&self, installs: &[Destination]) {
+        for to in installs {
+            if let Some((needs, also)) = self.places_of(to) {
+                allow_for_good(&self.layout, self.install(to, [needs, also].concat()));
+            }
+        }
+    }
+
+    fn install(&self, to: &Destination, places: Vec<OpenPlace>) -> AllowedInstall {
+        AllowedInstall::new(&self.account, to.manager, &to.packages, places)
+    }
+
+    fn shown(&self) -> MutexGuard<'_, ShownPlaces> {
+        self.shown.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The places `to` needs, and those only some packages do, `None` when one that is needed never opens.
     fn places_of(&self, to: &Destination) -> Option<(Vec<OpenPlace>, Vec<OpenPlace>)> {
         Some((self.fence.places_for(&to.writes)?, self.fence.places_for(&to.also).unwrap_or_default()))
-    }
-
-    /// Notes that the user agrees to `places` when `call` runs.
-    fn name(&self, call: Call, places: Vec<OpenPlace>) {
-        /// Nobody waits for more answers than that.
-        const CALLS: usize = 64;
-        let mut named = self.named.lock().unwrap_or_else(PoisonError::into_inner);
-        named.push_back((call, places));
-        while named.len() > CALLS {
-            named.pop_front();
-        }
     }
 
     /// Answers what the engine asks of a command of a shell, which has `writes` to write under.
@@ -82,7 +92,12 @@ impl PackageCommands {
             }
             PackageManagerControl::Bind { .. } => PackageManagerReply::UNAVAILABLE,
             PackageManagerControl::Finish { execution_id } => {
-                PackageManagerReply::finished(self.managers.finish(execution_id))
+                let landed = self.managers.finish(execution_id);
+                for of in landed.iter().filter(|of| of.programs.iter().any(|(_, called)| *called == Called::ByItsPath))
+                {
+                    of.folder.to_str().into_iter().for_each(|folder| find_programs_in(&self.layout, folder.to_owned()));
+                }
+                PackageManagerReply::finished(landed)
             }
             PackageManagerControl::Cancel { execution_id, reason } => {
                 self.managers.cancel(execution_id, *reason);
@@ -91,10 +106,18 @@ impl PackageCommands {
         }
     }
 
-    /// The folders the commands of `asked`, which nobody sees a card for, write in and nobody agreed to yet. Where the
-    /// user switched the running of commands on, that is their word for what their own settings say.
+    /// The folders the commands of `asked`, which nobody sees a card for, write in and the user has not agreed to: they
+    /// were shown for an earlier try or when the user allowed it for good, or are what their own settings say and the
+    /// user switched the running of commands on.
     fn folders(&self, asked: &PackageFoldersQuestion, writes: Option<&WriteFence>) -> Vec<String> {
         let profile = || self.fence.profile();
+        let of_this_chat = |message: &String, call: &String| ToolCall {
+            session: asked.session_id.clone(),
+            message: message.clone(),
+            call: call.clone(),
+        };
+        let before: Vec<_> = asked.again.iter().map(|call| of_this_chat(&call.message_id, &call.call_id)).collect();
+        let tried = self.shown().of_the_tries(&before);
         let (mut agreed, mut folders) = (Vec::new(), BTreeSet::new());
         for to in self.managers.of_commands(&asked.commands, Path::new(&asked.cwd), profile) {
             let Some((needs, also)) = self.places_of(&to) else { continue };
@@ -103,9 +126,12 @@ impl PackageCommands {
                 continue;
             }
             let places = [needs, also].concat();
-            if asked.switched_on && self.managers.is_their_own(&to, profile) {
+            if places.iter().all(|place| tried.contains(place))
+                || asked.allowed_for_good && is_allowed_for_good(&self.layout, &self.install(&to, places.clone()))
+                || asked.switched_on && self.managers.is_their_own(&to, profile)
+            {
                 agreed.extend(places);
-            } else if !self.fence.is_agreed(&places, &[]) {
+            } else {
                 // Where each really is, without what has to be made on the way there.
                 let all = to.writes.iter().chain(&to.also);
                 let real = all.filter_map(|place| self.fence.places_for(std::slice::from_ref(place))?.pop());
@@ -113,7 +139,7 @@ impl PackageCommands {
             }
         }
         if !agreed.is_empty() {
-            self.name([&asked.session_id, &asked.message_id, &asked.call_id].map(Clone::clone), agreed);
+            self.shown().show(of_this_chat(&asked.message_id, &asked.call_id), agreed);
         }
         outermost(&folders)
     }
@@ -122,7 +148,8 @@ impl PackageCommands {
     /// fence may write that, it stays in there.
     fn leaves(&self, to: &Destination, writes: Option<&WriteFence>) -> bool {
         let is_open = |place: &OpenPlace| {
-            self.fence.agreed().contains(place) || writes.is_none_or(|fence| may_write(fence, Path::new(place.path())))
+            self.fence.were_open().contains(place)
+                || writes.is_none_or(|fence| may_write(fence, Path::new(place.path())))
         };
         let first = to.writes.get(..1).and_then(|first| self.fence.places_for(first)?.pop());
         to.leaves && !first.is_some_and(|first| is_open(&first))
@@ -138,7 +165,7 @@ impl PackageCommands {
         // Nearly every command of a shell plans nothing.
         let (declared, installed) = match asked.plan.is_empty() {
             true => Default::default(),
-            false => (declared_commands(&self.extensions), self.fence.agreed()),
+            false => (declared_commands(&self.extensions), self.fence.were_open()),
         };
         // What an installation brought may have put any program there.
         let was_open = |real: &Path| installed.iter().any(|place| real.to_str().is_none_or(|real| place.holds(real)));
@@ -155,26 +182,19 @@ impl PackageCommands {
         // What the manager says now counts: it may have been told something else since the card was drawn.
         let goes = self.managers.of_a_shell(&asked.command, &asked.approved_commands, cwd, || self.fence.profile());
         taken.retain(|command| goes.iter().find(|to| to.is_of(command)).is_none_or(|to| self.leaves(to, writes)));
-        let named = self.named_for(asked);
+        let (session, message) = (asked.session_id.clone(), asked.message_id.clone());
+        let agreed = self.shown().open_for(&ToolCall { session, message, call: asked.call_id.clone() });
         let is_closed = |place: &OpenPlace| !writes.is_some_and(|fence| fence.opens(place));
         let mut open = Vec::new();
         for to in goes.iter().filter(|to| !taken.iter().any(|command| to.is_of(command))) {
             let Some((needs, also)) = self.places_of(to) else { continue };
             let places = [needs, also].concat();
-            if places.iter().any(is_closed) && self.fence.is_agreed(&places, &named) {
+            if places.iter().any(is_closed) && places.iter().all(|place| agreed.contains(place)) {
                 open.extend(places);
             }
         }
-        let fence = (!open.is_empty()).then(|| self.fence.profile_with(&open)).flatten();
+        let fence = (!open.is_empty()).then(|| self.fence.opened_for(&open)).flatten();
         PackageManagerReply::leased(self.managers.authorize(taken, goes).ok()?, fence).ok()
-    }
-
-    /// The places the card of `asked` named.
-    fn named_for(&self, asked: &PackageManagerAuthorization) -> Vec<OpenPlace> {
-        let call = [&asked.session_id, &asked.message_id, &asked.call_id];
-        let mut named = self.named.lock().unwrap_or_else(PoisonError::into_inner);
-        let at = named.iter().position(|(known, _)| known.iter().eq(call));
-        at.and_then(|at| named.remove(at)).map(|(_, places)| places).unwrap_or_default()
     }
 
     /// Ends what runs outside the fence. Nothing new is started for it.

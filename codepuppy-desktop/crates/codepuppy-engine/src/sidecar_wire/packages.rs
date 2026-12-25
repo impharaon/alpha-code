@@ -356,6 +356,22 @@ pub struct PackageFoldersQuestion {
     /// settings install into.
     #[serde(default)]
     pub switched_on: bool,
+    /// They allowed the installations among the commands for good, and that rule stands.
+    #[serde(default)]
+    pub allowed_for_good: bool,
+    /// The calls of this session that were allowed to do the same, and did not get it done.
+    #[serde(default)]
+    pub again: Vec<EarlierCall>,
+}
+
+/// A call of the session that asks.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EarlierCall {
+    #[serde(rename = "messageID")]
+    pub message_id: String,
+    #[serde(rename = "callID")]
+    pub call_id: String,
 }
 
 /// `PackageManagerControl`: the engine asks before every shell command in its fence whether the host

@@ -628,6 +628,7 @@ function toolFailureFragments(): (TemplateFragment | TextFragment | WrapperFragm
     defineText({ id: OPERATION_REFUSED_ID, sink: "tool-failure", text: OPERATION_REFUSED_NOTE, maxBytes: CAP_DESCRIPTION }),
     defineText({ id: WRITE_APPROVED_RETRY_ID, sink: "tool-failure", text: WRITE_APPROVED_RETRY_NOTE, maxBytes: CAP_DESCRIPTION }),
     defineText({ id: NOTHING_PRODUCED_ID, sink: "tool-failure", text: NOTHING_PRODUCED_NOTE, maxBytes: CAP_DESCRIPTION }),
+    defineText({ id: INSTALL_CUT_OFF_ID, sink: "tool-failure", text: INSTALL_CUT_OFF_NOTE, maxBytes: CAP_DESCRIPTION }),
     // SPEC-computer-use BR-08(ADR-005 第 3 层):main 的桌面操控宿主经桥接交回模型的缺权引导、中途断开与包已关的话(computer-use-service.ts)。
     ...Object.entries(COMPUTER_USE_PERMISSION_NOTES).map(([item, text]) => defineText({ id: `tool-failure.computer-use.permission.${item}`, sink: "tool-failure", text, maxBytes: CAP_DESCRIPTION })),
     defineText({ id: "tool-failure.computer-use.interrupted", sink: "tool-failure", text: COMPUTER_USE_INTERRUPTED_NOTE, maxBytes: CAP_DESCRIPTION }),
@@ -697,6 +698,11 @@ export const WRITE_APPROVED_RETRY_NOTE =
 export const NOTHING_PRODUCED_ID = "tool-failure.nothing-produced"
 export const NOTHING_PRODUCED_NOTE =
   "This call did not complete. Any file it was meant to create or change cannot be treated as produced: do not present it as a result and do not name or link it as one; tell the user it was not generated."
+
+/** After a command that installs software and was cut off, by the user or because the engine broke down. */
+export const INSTALL_CUT_OFF_ID = "install.cut-off"
+export const INSTALL_CUT_OFF_NOTE =
+  "This command was cut off, and how far it came is not known: what it installs may be there, in part, or not at all. Look first, and run it again only if it is missing. Do not say that it is installed before you have seen it."
 
 /**
  * What the app found where an install puts its programs, once its command had ended. A manager only says that it is done: whether

@@ -33,6 +33,10 @@ export type PackageFoldersQuestion = {
   cwd: string
   /** The user set 运行命令 to 启用 themselves: their word also for the folder their own settings install into (U-56). */
   switchedOn?: true
+  /** The user allowed the installs among the commands for good, and that rule stands. */
+  allowedForGood?: true
+  /** The calls of this session whose card allowed the same, and that did not get it done. */
+  again?: readonly { messageID: string; callID: string }[]
 }
 
 export type PackageManagerPlannedNode = {

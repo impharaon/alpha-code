@@ -1,18 +1,20 @@
 import { expect, test } from "bun:test"
-import { approvedBefore, recordInstallApproval, recordInstallOutcome, settleInstall, takeInstallApproval, installedProgramFolders } from "./install-approval"
+import { approvedBefore as tries, type CommandEnd, recordInstallApproval, recordInstallOutcome, settleInstall, takeInstallApproval, installedProgramFolders } from "./install-approval"
 
 const install = "npm i -g x"
 const call = (sessionID: string, callID: string) => ({ sessionID, messageID: "msg_1", callID })
-/** The user allows `line`, whose install is `npm i -g x`, and it ends as `succeeded` says. */
-function ran(sessionID: string, line: string[], succeeded: boolean | undefined) {
+const card = (line: string[], installs = [install]) => ({ cwd: "/p", line, installs, isSaved: () => false })
+const approvedBefore = (sessionID: string, request: string[]) => tries(sessionID, "/p", request).length > 0
+/** The user allows `line`, whose install is `npm i -g x`, and it ends as `end` says. */
+function ran(sessionID: string, line: string[], end: CommandEnd | undefined) {
   const at = call(sessionID, `call_${Math.random()}`)
-  recordInstallApproval(at, [["npm", "i", "-g", "x"]], line, [install])
+  recordInstallApproval(at, [["npm", "i", "-g", "x"]], card(line))
   takeInstallApproval(at)
-  return settleInstall(at, succeeded)
+  return settleInstall(at, end)
 }
 
 test("an approved install that failed is approved for the next try of the same, in that chat, until it has worked", () => {
-  ran("ses_1", [install, "x --version"], false)
+  ran("ses_1", [install, "x --version"], "failed")
   // The same line, and the install alone, which is what is left to do.
   expect(approvedBefore("ses_1", [install, "x --version"])).toBe(true)
   expect(approvedBefore("ses_1", [install])).toBe(true)
@@ -21,30 +23,38 @@ test("an approved install that failed is approved for the next try of the same, 
   expect(approvedBefore("ses_1", [install, "rm -r y"])).toBe(false)
   expect(approvedBefore("ses_1", [])).toBe(false)
   expect(approvedBefore("ses_2", [install])).toBe(false)
-  ran("ses_1", [install, "x --version"], true)
+  expect(tries("ses_1", "/elsewhere", [install])).toEqual([])
+  ran("ses_1", [install, "x --version"], "worked")
   expect(approvedBefore("ses_1", [install])).toBe(false)
   expect(approvedBefore("ses_1", [install, "x --version"])).toBe(false)
 })
 
 test("a declined install, one that was stopped and one in the background approve nothing further", () => {
   // Nobody took the approval: the card was declined, and no command was started.
-  recordInstallApproval(call("ses_3", "call_declined"), [["npm", "i", "-g", "x"]], [install], [install])
-  settleInstall(call("ses_3", "call_declined"), false)
+  recordInstallApproval(call("ses_3", "call_declined"), [["npm", "i", "-g", "x"]], card([install]))
+  settleInstall(call("ses_3", "call_declined"), "failed")
   expect(approvedBefore("ses_3", [install])).toBe(false)
-  // A stopped call never settles.
-  recordInstallApproval(call("ses_3", "call_stopped"), [["npm", "i", "-g", "x"]], [install], [install])
-  takeInstallApproval(call("ses_3", "call_stopped"))
+  ran("ses_3", [install], "stopped")
+  expect(approvedBefore("ses_3", [install])).toBe(false)
+  // Neither does the word that let the first try run, once the second was stopped.
+  ran("ses_3", [install], "failed")
+  ran("ses_3", [install], "stopped")
   expect(approvedBefore("ses_3", [install])).toBe(false)
   ran("ses_3", [install], undefined)
+  expect(approvedBefore("ses_3", [install])).toBe(false)
+  // Nobody saw a card for it: 启用 let it run, and is there or not the next time.
+  recordInstallApproval(call("ses_3", "call_switched_on"), [["npm", "i", "-g", "x"]])
+  takeInstallApproval(call("ses_3", "call_switched_on"))
+  settleInstall(call("ses_3", "call_switched_on"), "failed")
   expect(approvedBefore("ses_3", [install])).toBe(false)
 })
 
 test("an install that stayed in the fence did not work, whatever the shell says of its line", () => {
   const at = call("ses_5", "call_1")
-  recordInstallApproval(at, [["brew", "install", "x"]], ["echo $(brew install x)", "brew install x"], ["brew install x"])
+  recordInstallApproval(at, [["brew", "install", "x"]], card(["echo $(brew install x)", "brew install x"], ["brew install x"]))
   takeInstallApproval(at)
   recordInstallOutcome(at, [{ manager: "brew", folder: "/b/bin", isTheirs: true, found: [], hidden: [], shadowed: [], fenced: true }])
-  expect(settleInstall(at, true)).toHaveLength(1)
+  expect(settleInstall(at, "worked")).toHaveLength(1)
   expect(approvedBefore("ses_5", ["brew install x"])).toBe(true)
 })
 
@@ -53,6 +63,6 @@ test("the folder of a program that answers to no name is looked in by the comman
   const outcome = { manager: "npm", isTheirs: true, found: [], hidden: [], shadowed: [] }
   recordInstallOutcome(at, [{ ...outcome, folder: "/found/bin", found: ["x"] }, { ...outcome, folder: "/hidden/bin", hidden: ["y"] }])
   expect(installedProgramFolders()).toEqual(["/hidden/bin"])
-  expect(settleInstall(at, true).map((install) => install.folder)).toEqual(["/found/bin", "/hidden/bin"])
-  expect(settleInstall(at, true)).toEqual([])
+  expect(settleInstall(at, "worked").map((install) => install.folder)).toEqual(["/found/bin", "/hidden/bin"])
+  expect(settleInstall(at, "worked")).toEqual([])
 })

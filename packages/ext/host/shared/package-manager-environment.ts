@@ -27,13 +27,17 @@ export function packageManagerEnvironment(): PackageManagerEnvironment {
   return environment
 }
 
+/** Tells in which folders more the commands of the engine find programs: installs of earlier runs left them on no PATH of the user. */
+const PROGRAM_FOLDERS = "CODEPUPPY_PROGRAM_FOLDERS"
+
 export function projectPackageManagerEnvironment<T>(source: Readonly<Record<string, T>> | undefined): Record<string, T | string> {
-  const all: Record<string, T | string> = { ...source, ...environment }
+  const { [PROGRAM_FOLDERS]: programs, ...own } = environment
+  const all: Record<string, T | string> = { ...source, ...own }
   const { PATH: path, PNPM_HOME: pnpm } = all
-  if (typeof path !== "string" || typeof pnpm !== "string") return all
+  if (typeof path !== "string") return all
   // pnpm installs nothing for the whole computer unless the folder of its programs is on the PATH: by its version one of these two.
-  const folders = path.split(delimiter)
-  return { ...all, PATH: [...folders, ...[pnpm, join(pnpm, "bin")].filter((folder) => !folders.includes(folder))].join(delimiter) }
+  const folders = new Set([...path.split(delimiter), ...(typeof pnpm === "string" ? [pnpm, join(pnpm, "bin")] : []), ...(programs?.split(delimiter) ?? [])])
+  return { ...all, PATH: [...folders].join(delimiter) }
 }
 
 

@@ -14,6 +14,7 @@ use codepuppy_contracts::entities::CanonicalDirectory;
 use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
 use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome};
 use codepuppy_permissions::free_writes::{FreeWrite, OpenPlace, ToolHomes, configuration_files};
+use codepuppy_permissions::installs::AllowedInstall;
 use codepuppy_permissions::protected::{COMMAND_FOLDER_IN_HOME, ProtectedRoots};
 use codepuppy_platform::fence::real_path;
 use codepuppy_platform::package_managers::{USUAL_DATA, cargo_caches, package_manager_variables, usual_places};
@@ -38,9 +39,15 @@ pub(super) struct FreePlaces {
 #[derive(Default, Serialize, Deserialize)]
 struct Bindings {
     places: Vec<Binding>,
-    /// Where an installation the user agreed to went, by the real places its card stood for.
+    /// Every real place that was ever open to an installation: what lies there may be anybody's. It allows nothing.
     #[serde(default)]
     installs: Vec<OpenPlace>,
+    /// The installations somebody allowed for good.
+    #[serde(default)]
+    allowed: Vec<AllowedInstall>,
+    /// The folders of programs that are on no PATH of the user, where the shells of the engines find them all the same.
+    #[serde(default)]
+    programs: Vec<String>,
 }
 
 /// Two may change them at once, and each binds what it is the first to see.
@@ -77,22 +84,53 @@ pub(super) fn places_for(installs: &[OpenPlace], listed: &ProtectedRoots, home: 
     Some(open)
 }
 
-/// The places a card named for an installation the user agreed to.
-pub(super) fn agreed(layout: &ResolvedDataLayout) -> Vec<OpenPlace> {
+/// Has `change` change what is bound, and keeps it when that says so. Returns whether everything is kept.
+fn rebind(layout: &ResolvedDataLayout, change: impl FnOnce(&mut Bindings) -> bool) -> bool {
+    let _one = BINDING.lock().unwrap_or_else(PoisonError::into_inner);
+    bindings(layout).is_some_and(|mut bound| !change(&mut bound) || bind(layout, &bound))
+}
+
+/// Adds those of `more` to `all` that are not there. Returns whether there were any.
+fn added<T: PartialEq + Clone>(all: &mut Vec<T>, more: &[T]) -> bool {
+    let before = all.len();
+    more.iter().for_each(|one| {
+        if !all.contains(one) {
+            all.push(one.clone());
+        }
+    });
+    all.len() > before
+}
+
+/// The places that were ever open to an installation.
+pub(super) fn were_open(layout: &ResolvedDataLayout) -> Vec<OpenPlace> {
     bindings(layout).map(|bound| bound.installs).unwrap_or_default()
 }
 
-/// Remembers `places`, which a card named and the user agreed to: an installation they allowed for good goes there
-/// again.
-pub(super) fn agree(layout: &ResolvedDataLayout, places: &[OpenPlace]) {
-    let _one = BINDING.lock().unwrap_or_else(PoisonError::into_inner);
-    let Some(mut bound) = bindings(layout) else { return };
-    let new: Vec<_> = places.iter().filter(|place| !bound.installs.contains(place)).cloned().collect();
-    if !new.is_empty() {
-        bound.installs.extend(new);
-        // One that is not kept is named on the next card again.
-        bind(layout, &bound);
-    }
+/// Notes that `places` open for an installation. They may not where that cannot be kept: what is brought there would
+/// be taken for a program nobody could have changed.
+pub(super) fn open(layout: &ResolvedDataLayout, places: &[OpenPlace]) -> bool {
+    rebind(layout, |bound| added(&mut bound.installs, places))
+}
+
+/// Notes that `install` is allowed for good, in place of the same one with other folders. One that cannot be kept has
+/// its folders asked about again.
+pub(super) fn allow_for_good(layout: &ResolvedDataLayout, install: AllowedInstall) {
+    rebind(layout, |bound| {
+        let is_known = bound.allowed.contains(&install);
+        bound.allowed.retain(|known| !known.is_that_of(&install));
+        bound.allowed.push(install);
+        !is_known
+    });
+}
+
+/// Whether what is asked about now is what was allowed for good, and goes where its card said.
+pub(super) fn is_allowed_for_good(layout: &ResolvedDataLayout, now: &AllowedInstall) -> bool {
+    bindings(layout).is_some_and(|bound| bound.allowed.iter().any(|known| known.covers(now)))
+}
+
+/// Notes that the shells of the engines find the programs of `folder`, also of the engines to come.
+pub(super) fn find_programs_in(layout: &ResolvedDataLayout, folder: String) {
+    rebind(layout, |bound| added(&mut bound.programs, &[folder]));
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -208,6 +246,16 @@ pub(super) fn tool_variables(data_root: &CanonicalDirectory, home: &Path) -> Vec
     let caches = format!("{}/{}", data_root.as_str(), relative_path(LayoutKey::PackageManagers));
     let is_told = |name: &str| user_variable(name).is_some_and(|value| !value.is_empty());
     package_manager_variables(&caches, &homes, go_programs(&homes).as_deref(), is_told)
+}
+
+/// The variable that tells the shells of an engine in which folders more they find programs, and is none of theirs.
+const PROGRAM_FOLDERS: &str = "CODEPUPPY_PROGRAM_FOLDERS";
+
+/// [`PROGRAM_FOLDERS`] with those that installations left on no PATH of the user, when there are any.
+pub(super) fn program_folders(layout: &ResolvedDataLayout) -> Option<(String, String)> {
+    let folders = bindings(layout)?.programs;
+    let all = std::env::join_paths(folders).ok()?.into_string().ok()?;
+    (!all.is_empty()).then(|| (PROGRAM_FOLDERS.to_owned(), all))
 }
 
 /// Where Go puts the programs it installs, as `go env` finds it: `None` when the user told it, which it goes by

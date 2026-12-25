@@ -1169,8 +1169,9 @@ export function parsePackageManagerControlRequest(value: unknown): PackageManage
   if (request.op === "folders") {
     const input = request.input
     const keys = ["sessionID", "messageID", "callID", "cwd"] as const
-    if (!closedKeys(request, ["op", "input"]) || !isRecord(input) || !closedKeys(input, [...keys, "commands", ...(input.switchedOn === true ? ["switchedOn"] : [])]) || !keys.every((key) => isText(input[key]))) return
+    if (!closedKeys(request, ["op", "input"]) || !isRecord(input) || !closedKeys(input, [...keys, "commands", ...["switchedOn", "allowedForGood"].filter((word) => input[word] === true), ...(input.again === undefined ? [] : ["again"])]) || !keys.every((key) => isText(input[key]))) return
     if (!Array.isArray(input.commands) || !input.commands.every((command) => typeof command === "string")) return
+    if (input.again !== undefined && !(Array.isArray(input.again) && input.again.every((call) => isRecord(call) && closedKeys(call, ["messageID", "callID"]) && isText(call.messageID) && isText(call.callID)))) return
     return buildPackageManagerControlRequest(value.id, { op: "folders", input: input as PackageFoldersQuestion })
   }
   if (!isText(request.executionID)) return

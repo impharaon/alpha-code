@@ -31,7 +31,7 @@ import os from "node:os"
 import path from "node:path"
 import type { Plugin } from "@opencode/plugin"
 import { createCatalog } from "./catalog"
-import { attachDirectoryDisplay, attachFailureGrounding, attachInstallOutcome, attachUnattendedDenial, attachNetFailure, attachTerminal, displaySnapshot, groundRefusal, refusedWriteNote, refusedWriteTargets, shellSucceeded, withDisplay, wrapForDisplay } from "./display"
+import { attachCutOffInstalls, attachDirectoryDisplay, attachFailureGrounding, attachInstallOutcome, attachUnattendedDenial, attachNetFailure, attachTerminal, displaySnapshot, groundRefusal, refusedWriteNote, refusedWriteTargets, shellEnd, withDisplay, wrapForDisplay } from "./display"
 import { PACKAGE_INVOCATION_ALLOW, PACKAGE_HOOK_DECISION, packageCallAllows, confirm, decide, effectiveFor, gateWithoutToolCall, holdAsk, holdUnattendedDeny, isInstallAsk, deepFreeze, pin, type GateCall, type GateDecision, type GateDeps } from "./gate"
 import {
   codeModeFacts,
@@ -484,6 +484,7 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
 
   await context.session.hook("context", async (event) => {
     await approveBackgroundRefusedWrites(event as never)
+    attachCutOffInstalls(event.messages as unknown[])
     // The policy's part of the model step's `engine.permission.v1`: not what a person was asked above.
     await permissionPolicy(event.sessionID, () => pruneDenied(event))
     const current = invocationScopes.get(event.sessionID)
@@ -559,35 +560,44 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
       const saving: typeof event & PermissionEvaluationSave = event
       saving.save = event.resources.map((resource, index) => addons.get(resource) ?? saving.save?.[index] ?? resource)
     }
+    const shell = event.action === "shell" && event.source?.type === "tool" ? { sessionID: event.sessionID, messageID: event.source.messageID, callID: event.source.id } : undefined
+    const input = shell && calls.get(toolCallKey({ ...shell, id: shell.callID }))?.input as { workdir?: unknown } | undefined
+    const cwd = path.resolve(context.location.directory, typeof input?.workdir === "string" ? input.workdir : "")
+    // A line whose install is only told by its commands together (a download, then its script) asks as a whole.
+    const installs = tierAllows ? event.resources.filter((resource) => installsHere(resource, addons)) : []
+    const asking = installs.length ? installs : event.resources
     // #1994 (DESIGN §4.5.1): a folder / command / capability "always allow" the user saved answers an ask the engine made — in a Git
     // project the project's rules and the user-global ones, elsewhere the user-global ones. It never turns a deny into allow (managed and
     // configured denies stay), never reaches an every-time ask (a Code Puppy policy request, held above), never answers a folder write
     // the fence still has to grant (`directoryAsked`), and the engine database never holds the grant (I-13).
-    if (event.effect === "ask" && directoryAsked !== "ask") {
+    const isSaved = () => {
       const saved = loadCapabilityRules(capabilityRulesFile, policyAccount(), ...capabilityRuleWorkspaces(approvalScope))
       const covers = (resource: string) => capabilityRulesAllow(saved, event.action, [resource])
         || (event.action === "shell" && saved.some((rule) => rule.action === event.action && sameInstall(rule.resource, resource)))
-      // A line whose install is only told by its commands together (a download, then its script) asks as a whole.
-      const installs = tierAllows ? event.resources.filter((resource) => installsHere(resource, addons)) : []
-      const asking = installs.length ? installs : event.resources
-      const answered = addons.size
-        ? asking.every((resource) => addons.has(resource) ? saved.some((rule) => rule.action === event.action && rule.resource === addons.get(resource)) : covers(resource))
-        : asking.length ? asking.every(covers) : capabilityRulesAllow(saved, event.action, event.resources)
-      // An install the user allowed in this chat and that failed is tried again without another card.
-      if (answered || (event.action === "shell" && approvedBefore(event.sessionID, asking))) event.effect = "allow"
+      if (addons.size) return asking.every((resource) => addons.has(resource) ? saved.some((rule) => rule.action === event.action && rule.resource === addons.get(resource)) : covers(resource))
+      return asking.length ? asking.every(covers) : capabilityRulesAllow(saved, event.action, event.resources)
     }
+    const isAsked = (event.effect === "ask" || switchedOn) && directoryAsked !== "ask"
+    const allowedForGood = isAsked && isSaved()
+    // An install the user allowed in this chat and that failed is tried again without another card.
+    const again = isAsked && shell ? approvedBefore(event.sessionID, cwd, asking) : []
+    if (allowedForGood || again.length) event.effect = "allow"
     // #2000 C1 review: a fenced shell call that is asked about (it runs only once the user approves) or that a saved grant answered
     // carries its global installs and add-on commands to main, which runs only those outside the fence (install-approval.ts).
-    if (event.action === "shell" && event.source?.type === "tool" && tier !== UNSANDBOXED_AGENT)
-      recordInstallApproval({ sessionID: event.sessionID, messageID: event.source.messageID, callID: event.source.id }, event.effect === "ask" || event.effect === "allow" ? approvedInstallCommands(event.resources, addons) : [], event.resources, event.resources.filter((resource) => installsHere(resource, addons)))
+    if (shell && tier !== UNSANDBOXED_AGENT) {
+      const card = { cwd, line: event.resources, installs: event.resources.filter((resource) => installsHere(resource, addons)), isSaved }
+      recordInstallApproval(shell, event.effect === "ask" || event.effect === "allow" ? approvedInstallCommands(event.resources, addons) : [], event.effect === "ask" || again.length ? card : undefined)
+    }
     // Nobody sees a card for this command, so where it installs into, updates or removes from a folder nobody agreed to yet, that folder
     // is asked about now and not after the command failed on it (BR-08, BR-09). A decline ends the turn like that of any other card.
-    if (packageFolders && event.action === "shell" && event.effect === "allow" && event.source?.type === "tool" && tier !== UNSANDBOXED_AGENT) {
-      const call = { sessionID: event.sessionID, messageID: event.source.messageID, id: event.source.id, ...(event.agent ? { agent: event.agent } : {}) }
-      const input = calls.get(toolCallKey(call))?.input as { workdir?: unknown } | undefined
-      const cwd = path.resolve(context.location.directory, typeof input?.workdir === "string" ? input.workdir : "")
-      const folders = await packageFolders({ sessionID: call.sessionID, messageID: call.messageID, callID: call.id, commands: [...event.resources], cwd, ...(switchedOn ? { switchedOn } : {}) }).catch(() => [])
-      await approveWrites(call, folders.map((folder) => ({ absolute: folder, directory: folder })), signal)
+    if (packageFolders && shell && event.effect === "allow" && tier !== UNSANDBOXED_AGENT) {
+      const word = {
+        ...(switchedOn ? { switchedOn } : {}),
+        ...(allowedForGood ? { allowedForGood } : {}),
+        ...(again.length ? { again: again.map(({ messageID, callID }) => ({ messageID, callID })) } : {}),
+      }
+      const folders = await packageFolders({ ...shell, commands: [...event.resources], cwd, ...word }).catch(() => [])
+      await approveWrites({ sessionID: shell.sessionID, messageID: shell.messageID, id: shell.callID, ...(event.agent ? { agent: event.agent } : {}) }, folders.map((folder) => ({ absolute: folder, directory: folder })), signal)
     }
     // The engine puts the asserting code's own metadata object on the request. An assert without one (reading a file outside the
     // workspace) has no object to write into, so its card takes the scope from the session's project instead (`approvalScopeOfProject`).
@@ -767,7 +777,10 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
           // Design §4.12: one grounding sentence for a call that did not finish; the masking fallback keeps it (S6).
           const grounding = attachFailureGrounding(event as never, approvedRefusedWrites.delete(toolCallKey(event)), facts)
           const notes = grounding === undefined ? [] : [grounding]
-          if (event.tool === "shell") attachInstallOutcome(event as never, settleInstall({ sessionID: event.sessionID, messageID: event.messageID, callID: event.id }, facts && shellSucceeded(event as never, facts)))
+          if (event.tool === "shell") {
+            const end = facts && shellEnd(event as never, facts)
+            attachInstallOutcome(event as never, end, settleInstall({ sessionID: event.sessionID, messageID: event.messageID, callID: event.id }, end))
+          }
           attachDirectoryDisplay(event as never)
           attachTerminal(event as never, displays.get(event.id))
           if (event.status === "completed" && event.tool === "read" && externalRead.file(event)) event.result = await secrets.read({ call: event, file: externalRead.file(event)!, result: event.result })

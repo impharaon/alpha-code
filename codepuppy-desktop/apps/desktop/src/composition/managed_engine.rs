@@ -84,7 +84,7 @@ use super::engine::{
     ConnectorCredentials, ConnectorCredentialsUnavailable, DirectoryOpened, EngineActivatorPort, EngineInstanceId,
     EngineLivePort, EngineLossWatcher, EngineReadiness, EngineRuntimePorts, EngineStart,
 };
-use super::free_places::{HOMEBREW, agree, agreed, places_for, tool_variables};
+use super::free_places::{self, HOMEBREW, places_for, program_folders, tool_variables};
 use super::local::{data_root_fence_of, protected_in};
 use super::login_shell;
 use super::package_commands::PackageCommands;
@@ -966,7 +966,7 @@ impl LiveFence {
     }
 
     /// The same with `places` open too, for one command. What is protected stays closed in them.
-    pub fn profile_with(&self, places: &[OpenPlace]) -> Option<String> {
+    fn profile_with(&self, places: &[OpenPlace]) -> Option<String> {
         let opened = lock(&self.opened).directories.clone();
         self.inputs.compile_with(&opened, places).map(|(profile, _)| profile)
     }
@@ -982,20 +982,14 @@ impl LiveFence {
         protected_in(&self.inputs.layout, data_root, Some(home), Some(data))
     }
 
-    /// Whether the user agreed to an installation that writes `places`: its card named them, or that of an earlier
-    /// one, which they allowed for good.
-    pub fn is_agreed(&self, places: &[OpenPlace], named: &[OpenPlace]) -> bool {
-        if places.iter().all(|place| named.contains(place)) {
-            agree(&self.inputs.layout, places);
-            return true;
-        }
-        let agreed = self.agreed();
-        places.iter().all(|place| agreed.contains(place))
+    /// The profile of one command that `places` open for. `None` when they do not.
+    pub fn opened_for(&self, places: &[OpenPlace]) -> Option<String> {
+        if free_places::open(&self.inputs.layout, places) { self.profile_with(places) } else { None }
     }
 
     /// The places that were ever open to an installation.
-    pub fn agreed(&self) -> Vec<OpenPlace> {
-        agreed(&self.inputs.layout)
+    pub fn were_open(&self) -> Vec<OpenPlace> {
+        free_places::were_open(&self.inputs.layout)
     }
 
     /// Opens every one of `wanted` by one revision, which `revise` hands to the engine and hears back
@@ -1552,7 +1546,8 @@ impl ManagedEngineActivator {
         let provider_keys = told_apart(&models);
         // Without a fence every tool writes where it always did.
         let tools = fence.as_ref().map(|_| tool_variables(&prepared.data_root, &prepared.home)).unwrap_or_default();
-        let tools = PackageManagerEnvironment::new(tools.into_iter().collect()).map_err(|_| refused())?;
+        let tools = tools.into_iter().chain(program_folders(&self.layout)).collect();
+        let tools = PackageManagerEnvironment::new(tools).map_err(|_| refused())?;
         let bootstrap = self.bootstrap(start, install, &prepared, proxy_port, &models, &account)?;
         // Without those of the connectors it starts all the same: a chat needs none of them, and they
         // follow as soon as they can be told.
@@ -1611,7 +1606,9 @@ impl ManagedEngineActivator {
                 user_proxy,
             });
             let extensions = ExtensionRuntimeSnapshotStore::new(&self.layout, Arc::new(PlatformWriteHardening));
-            known.packages = opened.ok().map(|opened| PackageCommands::new(opened, extensions, Arc::clone(fence)));
+            let whose = (self.layout.clone(), known.policy_account.clone());
+            known.packages =
+                opened.ok().map(|opened| PackageCommands::new(opened, extensions, Arc::clone(fence), whose));
         }
         Ok(Plan { spec, known, fence })
     }
@@ -1715,6 +1712,12 @@ impl EngineLivePort for LiveConnection {
 
     fn destinations(&self, asked: &EngineApproval, cwd: &CanonicalDirectory) -> Vec<Destination> {
         self.known.packages.as_ref().map(|packages| packages.destinations(asked, cwd)).unwrap_or_default()
+    }
+
+    fn allowed_for_good(&self, installs: &[Destination]) {
+        if let Some(packages) = &self.known.packages {
+            packages.allowed_for_good(installs);
+        }
     }
 
     fn push_credentials(&self, limit: Duration) -> RevisionDelivery {

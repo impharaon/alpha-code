@@ -731,6 +731,7 @@ impl HostCore {
         let remembers = matches!(choice, ApprovalChoice::Always { .. } | ApprovalChoice::AlwaysEverywhere);
         let (cloud, epoch) = (Arc::clone(self.cloud.host()), target.fence.account_epoch);
         let engine = self.server.engine().cloned();
+        let asking = engine.clone();
         let decided = Some((target.request.clone(), card));
         let decision = self.approvals.desk_job(window, decided, remembers, move |desk| {
             let protected = protected_for_user(protected());
@@ -747,7 +748,11 @@ impl HostCore {
                 directory: &directory,
                 protected: &protected,
             };
+            let installs = desk.installs_of(&target.request);
             let result = desk.decide(&target, choice, &context, &stores, clock.as_ref(), ids.as_ref());
+            if let (Ok(Some(_)), Some(engine), true) = (&result, asking, remembers && !installs.is_empty()) {
+                engine.allowed_for_good(target.fence.engine_generation, &installs);
+            }
             if let (Ok(_), Some(project)) = (&result, agreed) {
                 cloud.allow_project(epoch, project);
             }

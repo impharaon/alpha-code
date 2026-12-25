@@ -178,6 +178,10 @@ name = "conversation_subagents"
 path = "../../tests/scenarios/conversation_subagents.rs"
 
 [[test]]
+name = "conversation_steps"
+path = "../../tests/scenarios/conversation_steps.rs"
+
+[[test]]
 name = "sending"
 path = "../../tests/scenarios/sending.rs"
 

@@ -1,7 +1,7 @@
-//! What the user wrote on lines of the changes, over the message it goes along with.
+//! What the user wrote on lines of the changes, over the message it goes along with and in the one it went with.
 
-use codepuppy_contracts::session::CommentId;
-use codepuppy_ui::components::AttachmentChip;
+use codepuppy_contracts::session::{CommentId, SentComment};
+use codepuppy_ui::components::{AttachmentChip, CommentCard};
 use codepuppy_ui::{IconName, Message, Node, UiIntent};
 
 use crate::FeatureAction;
@@ -30,6 +30,12 @@ pub(crate) fn chips(comments: &[CommentChipView]) -> Vec<Node> {
             .into()
     });
     chips.collect()
+}
+
+/// The comments that went with the message `key`, all of each.
+pub(crate) fn cards<'a>(key: &str, comments: impl Iterator<Item = &'a SentComment>) -> Vec<Node> {
+    let card = |(at, comment): (usize, &SentComment)| CommentCard::new(format!("{key}:comment-{at}"), comment.clone());
+    comments.enumerate().map(card).map(Node::from).collect()
 }
 
 /// What a press at the comments asks for.

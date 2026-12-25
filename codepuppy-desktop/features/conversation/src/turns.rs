@@ -9,10 +9,11 @@ use codepuppy_ui::components::{
 };
 use codepuppy_ui::{ChoiceLabel, I18nCatalog, Message, Node};
 
+use crate::comments::cards;
 use crate::composer::{look, name};
-use crate::steps::{self, Course, Going};
+use crate::steps::{self, Course};
 use crate::{
-    AgentView, AttachmentChipView, ChipStatus, EDIT, ExecutionView, FIGURES, FILES, LINKS, SendingView, TimeView,
+    AgentView, AttachmentChipView, ChipStatus, EDIT, ExecutionView, FIGURES, FILES, LINKS, SendingView,
     TimelineItemView, TimelineRowView, ToolCardView, ToolStatusView, TurnView, ViewProps,
 };
 
@@ -79,14 +80,15 @@ pub(crate) fn nodes(props: &ViewProps, catalog: &I18nCatalog) -> Vec<Node> {
     let unknown = TurnView::default();
     let turns = starts.iter().zip(ends).map(|(start, end)| {
         let rows = &rows[*start..end];
-        let going = (has_end && end == props.timeline.len()).then(|| going(props, rows)).flatten();
+        let goes_on = has_end && end == props.timeline.len() && goes_on(props, rows);
         let facts = rows.first().and_then(|row| props.turns.get(&row.message)).unwrap_or(&unknown);
-        turn(rows, facts, going, props.moving, is_first(*start), catalog)
+        let course = Course { goes_on, time: facts.time, ..at(props) };
+        turn(rows, facts, course, props.moving, is_first(*start), catalog)
     });
     let turns: Vec<Node> = turns.collect();
     let sending = props.sending.iter().enumerate().map(|(index, sending)| {
-        let going = (!sending.waits).then(|| at(props));
-        begun(sending, going, index == 0 && props.total_rows == 0, catalog)
+        let course = Course { goes_on: !sending.waits, ..at(props) };
+        begun(sending, course, index == 0 && props.total_rows == 0, catalog)
     });
     turns.into_iter().chain(sending).collect()
 }
@@ -126,32 +128,29 @@ fn sent(turn: &TurnView, catalog: &I18nCatalog) -> (Option<String>, Option<ModeD
 }
 
 fn is_unfinished(row: &TimelineRowView) -> bool {
-    matches!(&row.item, TimelineItemView::ToolCard(ToolCardView { status: ToolStatusView::Running, .. }))
+    let TimelineItemView::ToolCard(ToolCardView { status, .. }) = &row.item else { return false };
+    matches!(status, ToolStatusView::Running | ToolStatusView::Waiting)
 }
 
-/// What the last turn is at; `None` when it is over.
-fn going(props: &ViewProps, rows: &[TimelineRowView]) -> Option<Going> {
-    let goes_on = match props.execution {
+/// Whether the last turn goes on.
+fn goes_on(props: &ViewProps, rows: &[TimelineRowView]) -> bool {
+    match props.execution {
         ExecutionView::Running | ExecutionView::Stopping => true,
         // Nothing arrives for a moment. What did not say that it is done goes on.
         ExecutionView::Disconnected { pending_reconcile: true } => rows.iter().any(is_unfinished),
         // Nobody works on it any more, whatever it was at.
         ExecutionView::Disconnected { pending_reconcile: false } | ExecutionView::CutOff | ExecutionView::Idle => false,
-    };
-    goes_on.then(|| at(props))
-}
-
-/// What a turn that goes on is at.
-fn at(props: &ViewProps) -> Going {
-    match &props.elicitation {
-        _ if props.approval.is_some() => Going::WaitsForDecision,
-        Some(asked) if asked.is_open() => Going::WaitsForAnswer,
-        _ => props.held_up_by.filter(|_| props.running()).map_or(Going::On, Going::HeldUp),
     }
 }
 
+/// What a turn that goes on is at.
+fn at(props: &ViewProps) -> Course {
+    let held_up_by = props.held_up_by.filter(|_| props.running());
+    Course { goes_on: true, waits_for: props.waits_for, held_up_by, ..Course::default() }
+}
+
 /// The turn of a message that is on its way: it looks like one that has just begun, or says that it waits.
-fn begun(sending: &SendingView, going: Option<Going>, is_first: bool, catalog: &I18nCatalog) -> Node {
+fn begun(sending: &SendingView, course: Course, is_first: bool, catalog: &I18nCatalog) -> Node {
     let key = turn_key(&sending.message);
     // The engine calls the text of a message like this, so the bubble stays when it arrives.
     let text = keyed("item", &format!("{}:text:0", sending.message));
@@ -159,10 +158,7 @@ fn begun(sending: &SendingView, going: Option<Going>, is_first: bool, catalog: &
     let files = files.map(|(index, file)| chip(format!("{text}:file-{index}"), file).sent().into());
     let waits = sending.waits.then_some(Message::ConversationWaitsToGo);
     let question = QuestionBubble::new(text.clone(), sending.text.clone()).files(files.collect()).meta(waits);
-    let steps = going.and_then(|going| {
-        let course = Course { going: Some(going), is_answering: false, has_failed: false, time: TimeView::default() };
-        steps::node(format!("{key}:steps"), &[], course, catalog)
-    });
+    let steps = steps::node(format!("{key}:steps"), &[], course, catalog);
     let nodes = again(&key, is_first, None, catalog).into_iter().chain([question.into()]).chain(steps).collect();
     Stack::column(key).gap(16).children(nodes).into()
 }
@@ -170,25 +166,32 @@ fn begun(sending: &SendingView, going: Option<Going>, is_first: bool, catalog: &
 /// What the user said, with what went along.
 fn question(rows: &[&TimelineRowView], turn: &TurnView, is_moving: bool, catalog: &I18nCatalog) -> Option<Node> {
     let (sent, dot) = sent(turn, catalog);
-    let texts: Vec<(&TimelineRowView, &str)> = rows
-        .iter()
-        .filter_map(|row| match &row.item {
-            TimelineItemView::UserText { text } if !text.is_empty() => Some((*row, text.as_str())),
-            _ => None,
-        })
-        .collect();
-    let files = rows.iter().filter_map(|row| match &row.item {
-        TimelineItemView::Attachment(file) => Some(chip(item_key(&row.part), file).sent().into()),
-        _ => None,
-    });
-    let files: Vec<Node> = files.collect();
-    let Some((first, _)) = texts.first() else {
+    let (mut first, mut texts, mut comments, mut files) = (None, Vec::new(), Vec::new(), Vec::new());
+    for row in rows {
+        match &row.item {
+            TimelineItemView::UserText { text } if !text.is_empty() => {
+                first.get_or_insert(*row);
+                texts.push(text.as_str());
+            }
+            TimelineItemView::Commented { text, comments: sent } => {
+                first.get_or_insert(*row);
+                texts.extend(Some(text.as_str()).filter(|text| !text.is_empty()));
+                comments.extend(sent);
+            }
+            TimelineItemView::Attachment(file) => files.push(chip(item_key(&row.part), file).sent().into()),
+            _ => {}
+        }
+    }
+    let Some(first) = first else {
         let key = format!("{}:files", item_key(&rows.first()?.part));
         return (!files.is_empty()).then(|| QuestionBubble::new(key, "").files(files).meta(sent).dot(dot).into());
     };
     let key = item_key(&first.part);
-    let text = texts.iter().map(|(_, text)| *text).collect::<Vec<_>>().join("\n");
-    let question = QuestionBubble::new(key.clone(), text).files(files).meta(sent).dot(dot);
+    let mut question = QuestionBubble::new(key.clone(), texts.join("\n")).files(files).meta(sent).dot(dot);
+    if !comments.is_empty() {
+        let label = catalog.filled(Message::ConversationComments, &comments.len().to_string());
+        question = question.comments(label, cards(&key, comments.into_iter()));
+    }
     if is_moving {
         return Some(question.into());
     }
@@ -216,11 +219,11 @@ fn foot(key: &str, texts: &[&str], turn: &TurnView, catalog: &I18nCatalog) -> No
         .into()
 }
 
-/// The turn of `rows`. `going` is what it is at while it goes on; `is_first` whether the chat begins with it.
+/// The turn of `rows`, which is at what `course` says; `is_first` whether the chat begins with it.
 fn turn(
     rows: &[TimelineRowView],
     facts: &TurnView,
-    going: Option<Going>,
+    course: Course,
     is_moving: bool,
     is_first: bool,
     catalog: &I18nCatalog,
@@ -241,7 +244,7 @@ fn turn(
     let last_call = done.iter().rposition(|row| matches!(row.item, TimelineItemView::ToolCard(_)));
     let after = last_call.map_or(0, |call| call + 1);
     let mut answered: Vec<usize> = (after..done.len()).filter(|index| text(done[*index])).collect();
-    if answered.is_empty() && going.is_none() {
+    if answered.is_empty() && !course.goes_on {
         answered.extend((0..after).rev().find(|index| text(done[*index])));
     }
     let is_step = |(index, row): &(usize, &&TimelineRowView)| match &row.item {
@@ -255,7 +258,7 @@ fn turn(
         _ => None,
     });
     let has_failed = failure.is_some();
-    let course = Course { going, is_answering: !answered.is_empty(), has_failed, time: facts.time };
+    let course = Course { is_answering: !answered.is_empty(), has_failed, ..course };
 
     let compacted = done.iter().filter_map(|row| match &row.item {
         TimelineItemView::CompactionSummary { summary } => Some(compacted(row, summary)),
@@ -279,7 +282,7 @@ fn turn(
         _ => None,
     }));
     let is_work = |row: &&TimelineRowView| !matches!(row.item, TimelineItemView::CompactionSummary { .. });
-    if facts.is_whole && done.iter().any(is_work) && going.is_none() && !has_failed {
+    if facts.is_whole && done.iter().any(is_work) && !course.goes_on && !has_failed {
         let texts = done.iter().filter_map(|row| match &row.item {
             TimelineItemView::AssistantText { text, .. } => Some(text.trim()).filter(|text| !text.is_empty()),
             _ => None,

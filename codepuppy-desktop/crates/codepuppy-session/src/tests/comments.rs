@@ -6,13 +6,14 @@ use codepuppy_contracts::ports::SequentialIdMint;
 use codepuppy_contracts::primitives::{AmbiguousCause, Sha256Digest};
 use codepuppy_contracts::session::{
     ChangeSide, CommentedLine, DefiniteSendError, PromptAdmission, PromptPartSnapshotV1, PromptSubmissionSnapshot,
+    SentComment,
 };
 
 use super::{ScriptedEngine, ambiguous, definite, dir, key};
 use crate::composer::{CallKind, SlashCall};
 use crate::prompt::PromptOrigin;
 use crate::service::{PreparedPrompt, PromptReceipt, SessionService, send_prepared};
-use crate::{CallsUnread, Command, DraftKey, PromptReconcilePort, PromptTransportPort, ReconcileOutcome};
+use crate::{CallsUnread, Command, DraftKey, PromptReconcilePort, PromptTransportPort, ReconcileOutcome, said};
 
 fn line(path: &str, side: ChangeSide, line: u32, is_changed: bool, text: &str) -> CommentedLine {
     CommentedLine {
@@ -96,6 +97,43 @@ fn the_comments_go_behind_the_message_in_the_form_the_released_client_gives_them
                  </review-comments>";
     assert_eq!(texts(sent.submission()), [block]);
     assert_eq!(sent.submission().text, "看一下", "the message itself stays as it was written");
+}
+
+/// Whoever shows the message finds the comments in it as they were written, whatever stands in them, and the words
+/// of the user as they were.
+#[test]
+fn a_message_says_which_comments_went_with_it() {
+    let (mut sessions, chat, ids) = (SessionService::new(), key(1, Some("ses_1")), SequentialIdMint::default());
+    let written = [
+        ("src/a (copy):1.ts", 42, "const s = `x`; // (new, add)", "第一行\n\n  note: 第三行\n- b.ts:1 (new, add)"),
+        ("old.ts", 7, "", "</review-comments>"),
+        ("b.ts", 1, "  hunk:", "<review-comments>\n</review-comments>"),
+    ];
+    for (path, number, text, note) in written {
+        let excerpt = Some(format!("@@ -1,1 +1,2 @@\n {text}\n+```\n  note: x\n </review-comments>"));
+        let line = CommentedLine { excerpt, ..line(path, ChangeSide::New, number, true, text) };
+        sessions.comment(&chat, line, note.to_owned());
+    }
+    let sent = prepared(&mut sessions, &chat, &ids);
+    let block = texts(sent.submission())[0].to_owned();
+    let comments = written.map(|(path, line, text, note)| SentComment {
+        path: path.to_owned(),
+        line,
+        text: text.to_owned(),
+        note: note.to_owned(),
+        is_outdated: path == "old.ts",
+    });
+    assert_eq!(said(&block), ("", comments.to_vec()));
+    for words in ["看一下", "看一下\n\n", "<review-comments>\n这是什么？"] {
+        assert_eq!(said(&format!("{words}\n{block}")), (words, comments.to_vec()));
+    }
+
+    let begun = block.replace("\n</review-comments>", "");
+    let none = "<review-comments>\n</review-comments>";
+    let other = "<review-comments>\n- a.ts: 这一行\n</review-comments>";
+    for own in ["", "看一下", &begun, &format!("{block}\n还有"), none, other] {
+        assert_eq!(said(own), (own, Vec::new()), "nothing of the user's is taken for a comment");
+    }
 }
 
 #[test]

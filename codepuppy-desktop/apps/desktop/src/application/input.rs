@@ -208,8 +208,9 @@ impl DesktopHost {
     }
 
     /// The words of the file dialog of `window`.
-    pub(crate) fn choosing_title(&self) -> &'static str {
-        codepuppy_ui::I18nCatalog::new(self.core.borrow().kernel.locale).text(Message::ConversationAttach)
+    pub(crate) fn choosing_title(&self, window: WindowId) -> &'static str {
+        let locale = self.window(window).map(|summary| summary.locale).unwrap_or_default();
+        codepuppy_ui::I18nCatalog::new(locale).text(Message::ConversationAttach)
     }
 
     /// The dialog of `window` closed on `chosen`, for the chat it was opened from.
@@ -235,8 +236,8 @@ impl DesktopHost {
     /// What `window` writes out and wants to know a place for, with the words of the dialog that asks.
     pub(crate) fn take_export(&self, window: WindowId) -> Option<(Export, &'static str)> {
         let mut core = self.core.borrow_mut();
-        let title = codepuppy_ui::I18nCatalog::new(core.kernel.locale).text(Message::ChatExport);
-        Some((core.take_export(window)?, title))
+        let locale = core.windows.get(&window)?.summary.locale;
+        Some((core.take_export(window)?, codepuppy_ui::I18nCatalog::new(locale).text(Message::ChatExport)))
     }
 
     /// The dialog of `window` that asked where `export` goes closed on `place`.

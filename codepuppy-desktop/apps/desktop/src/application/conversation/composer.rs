@@ -75,7 +75,7 @@ impl HostCore {
         let asked = Asked::of(text)?;
         let nothing = FolderOffers::default();
         let offers = self.conversation.offers.get(folder).unwrap_or(&nothing);
-        let catalog = I18nCatalog::new(self.kernel.locale);
+        let catalog = I18nCatalog::new(state.summary.locale);
         let tier = self.conversation.snapshot().tier(&key).unwrap_or_default();
         let says = |offer: &Offer| {
             let (name, detail) = conversation_binding::offer_words(offer, tier, &catalog);

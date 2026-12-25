@@ -4,7 +4,7 @@
 //! folders, and the folders of an answered card are looked at before the desk decides it, so no decision
 //! waits for a disk that does not answer.
 
-use codepuppy_contracts::entities::ApprovalScope;
+use codepuppy_contracts::entities::{ApprovalScope, PartId};
 use codepuppy_contracts::primitives::MutationFailure;
 use codepuppy_contracts::storage::StorageFailure;
 use codepuppy_permissions::directory_fence::{
@@ -18,6 +18,7 @@ use codepuppy_permissions::rules::{
 use codepuppy_platform::plan_directory;
 use codepuppy_session::projects::folder_name;
 use codepuppy_ui::{ApprovalEscapeOutcome, I18nCatalog, handle_approval_escape};
+use feature_conversation::WaitsFor;
 use feature_settings::SavedRuleView;
 use feature_settings::allowed::AllowedView;
 
@@ -57,6 +58,21 @@ impl ApprovalsView {
             // It has a card for every chat on screen.
             ApprovalAsker::Egress => &pending.session == session,
         })
+    }
+
+    /// What the chat `session` or a subagent of it waits for the user for, whether or not a window shows the card.
+    /// `chats` know what is asked there.
+    pub(super) fn waits_for(&self, session: &SessionId, chats: &SessionSnapshot) -> Option<WaitsFor> {
+        if self.of_chat(chats, session).next().is_some() {
+            return Some(WaitsFor::Decision);
+        }
+        chats.elicitation_in(Some(session)).filter(|asked| asked.is_open()).map(|_| WaitsFor::Answer)
+    }
+
+    /// The calls of `session` that wait for the user, whether or not a window shows their cards. One of a subagent is a
+    /// step of that one.
+    pub(super) fn calls_in(&self, session: &SessionId) -> BTreeSet<&PartId> {
+        self.pending.iter().filter(|card| &card.session == session).filter_map(|card| card.call.as_ref()).collect()
     }
 
     /// The card a window shows: the oldest request of its chat that it has not collapsed.

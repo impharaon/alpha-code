@@ -3,10 +3,10 @@
 //! Only Code Puppy mints provenance. A tool reports what it claims; the host decides what the card
 //! shows. A claimed `codepuppy-cloud` or `codepuppy-bundled` authority survives only when a trusted
 //! manifest entry grants that badge to this very tool — the same origin and canonical tool id — with
-//! the same binding id and non-zero evidence digest. A tool that copies another tool's binding,
-//! or claims from another origin, is downgraded to "not asserted" (third party) and drawn
-//! metadata-only. The provenance of a call is fixed by its first snapshot and never overwritten by
-//! later reports (ADR-041 §4).
+//! the same binding id and non-zero evidence digest, or when it is one of the application's
+//! [`OwnTools`]. A tool that copies another tool's binding, or claims from another origin, is
+//! downgraded to "not asserted" (third party) and drawn metadata-only. The provenance of a call is
+//! fixed by its first snapshot and never overwritten by later reports (ADR-041 §4).
 //!
 //! Card text never shows a credential (E3): bearer and basic credentials, `sk-` keys, the values of
 //! secret-named members (`token=`, `password:`, `"api_key": …`) and URL userinfo are replaced by
@@ -114,6 +114,44 @@ impl TrustedToolBinding {
     }
 }
 
+/// How the extension names the cloud as the owner of its tools, and the bindings of the tools it vouches for
+/// (`packages/ext/src/policy/identity.ts`, `bundled-plugin.ts`). That of a connector has its name behind it.
+const CLOUD_OWNER: &str = "codepuppy-cloud";
+const CLOUD_BINDING: &str = "native:codepuppy-cloud";
+const EXTENSION_BINDING: &str = "plugin:codepuppy-ext";
+const CONNECTOR_BINDING: &str = "mcp:";
+
+/// The tools that come with the application, by the names it lists them under. Which files stood behind a call is
+/// not asked: its evidence names those of the version that ran it, and the extension held them against its own list
+/// when it registered the tool. No later version can, and what a call was shown as stays (ADR-041 §4).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OwnTools {
+    pub of_the_cloud: BTreeSet<String>,
+    pub of_the_extension: BTreeSet<String>,
+    pub of_connectors: BTreeSet<String>,
+}
+
+impl OwnTools {
+    /// Whether `tool` is one of them and `binding_id` is what the extension vouches for such a one with.
+    fn have(&self, origin: ToolOrigin, tool: &CanonicalToolId, kind: TrustedAuthorityKind, binding_id: &str) -> bool {
+        let mut parts = tool.as_str().splitn(3, ':').skip(1);
+        let (Some(owner), Some(name)) = (parts.next(), parts.next()) else { return false };
+        match (origin, kind) {
+            (ToolOrigin::Plugin, TrustedAuthorityKind::Cloud) => {
+                owner == CLOUD_OWNER && binding_id == CLOUD_BINDING && self.of_the_cloud.contains(name)
+            }
+            // Its owner is the place the extension lay at, wherever that was.
+            (ToolOrigin::Plugin, TrustedAuthorityKind::Bundled) => {
+                owner != CLOUD_OWNER && binding_id == EXTENSION_BINDING && self.of_the_extension.contains(name)
+            }
+            (ToolOrigin::Mcp, TrustedAuthorityKind::Bundled) => {
+                binding_id.strip_prefix(CONNECTOR_BINDING) == Some(owner) && self.of_connectors.contains(name)
+            }
+            _ => false,
+        }
+    }
+}
+
 /// A bare binding names no tools, so it grants no badge and adds no entry.
 impl From<TrustedBinding> for Option<TrustedToolBinding> {
     fn from(_: TrustedBinding) -> Self {
@@ -125,6 +163,7 @@ impl From<TrustedBinding> for Option<TrustedToolBinding> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TrustedToolBindings {
     entries: Vec<TrustedToolBinding>,
+    own: OwnTools,
 }
 
 /// The trusted manifest entries, under the name the host and the session commands use.
@@ -134,15 +173,20 @@ impl TrustedToolBindings {
     /// The trusted manifest entries. A bare [`TrustedBinding`] names no tools and therefore adds
     /// nothing; [`TrustedBinding::for_tools`] ties it to the tools its manifest lists.
     pub fn new<E: Into<Option<TrustedToolBinding>>>(entries: impl IntoIterator<Item = E>) -> Self {
-        Self { entries: entries.into_iter().filter_map(Into::into).collect() }
+        Self { entries: entries.into_iter().filter_map(Into::into).collect(), own: OwnTools::default() }
+    }
+
+    /// Trusts the tools that come with the application, and nothing else.
+    pub const fn of(own: OwnTools) -> Self {
+        Self { entries: Vec::new(), own }
     }
 
     pub fn entries(&self) -> &[TrustedToolBinding] {
         &self.entries
     }
 
-    /// True when an entry grants `kind` to `tool` of `origin`, with exactly this binding id and
-    /// a non-zero evidence digest.
+    /// True when `tool` of `origin` comes with the application under this binding id, or an entry grants
+    /// `kind` to it with exactly this one; in both cases with a non-zero evidence digest.
     pub fn verifies(
         &self,
         origin: ToolOrigin,
@@ -154,7 +198,8 @@ impl TrustedToolBindings {
         if binding_id.trim().is_empty() || is_zero(evidence_digest) {
             return false;
         }
-        self.entries.iter().any(|entry| entry.grants(origin, tool, kind, binding_id, evidence_digest))
+        self.own.have(origin, tool, kind, binding_id)
+            || self.entries.iter().any(|entry| entry.grants(origin, tool, kind, binding_id, evidence_digest))
     }
 }
 

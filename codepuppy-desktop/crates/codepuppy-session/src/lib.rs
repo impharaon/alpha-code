@@ -39,7 +39,7 @@ use codepuppy_contracts::session::{
 };
 
 pub use chats::{ChatEntry, KnownChat, ListedChat};
-pub use comments::ReviewComment;
+pub use comments::{ReviewComment, said};
 pub use composer::{CallKind, SentCommand, SlashCall, slash_call};
 pub use dock::{CancelQueuedRequest, DockEffect, DockRefusal, InboxEvent, QueuedPrompt, SendNow, SessionDock};
 pub use elicitation::{Elicitation, ElicitationEdit, ElicitationReply, ElicitationState, ElicitationVerdict};
@@ -60,7 +60,7 @@ pub use service::{
 pub use timeline::{
     ExecutionStatus, HistorySnapshot, LiveEvent, LiveOutcome, MergeReport, ScrollAnchor, SessionTimeline, ViewportKey,
 };
-pub use tool_display::{ToolDisplaySnapshotV1, TrustedBindingSet, TrustedToolBinding, TrustedToolBindings};
+pub use tool_display::{OwnTools, ToolDisplaySnapshotV1, TrustedBindingSet, TrustedToolBinding, TrustedToolBindings};
 pub use unsent::UnsentTexts;
 
 /// Draft key: one draft per window, workspace and session (`None` = a new session), so windows

@@ -12,7 +12,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use codepuppy_contracts::entities::{
-    ApprovalRequestId, CanonicalDirectory, CanonicalToolId, ElicitationRequestId, MessageId, SessionId, ToolOrigin,
+    ApprovalRequestId, CanonicalDirectory, CanonicalToolId, ElicitationRequestId, MessageId, PartId, SessionId,
+    ToolOrigin,
 };
 use codepuppy_contracts::primitives::EpochFence;
 use codepuppy_contracts::session::{ElicitationOwner, ElicitationPrompt};
@@ -22,6 +23,7 @@ use codepuppy_session::timeline::LiveEvent;
 use crate::client::wire::lock;
 use crate::client::{EngineHttpClient, EventCursor, Exchanges, StreamRefusal};
 use crate::connection::DirectoryRefusal;
+use crate::session_shapes::tool_part_id;
 
 mod phase;
 pub(crate) mod projector;
@@ -217,6 +219,13 @@ fn canonical_identity(text: &str) -> Option<(ToolOrigin, CanonicalToolId)> {
 pub struct ApprovalSource {
     pub message: MessageId,
     pub call: String,
+}
+
+impl ApprovalSource {
+    /// The part that shows the call in its chat.
+    pub fn part(&self) -> Option<PartId> {
+        PartId::new(tool_part_id(&self.call)).ok()
+    }
 }
 
 /// A question of a connector or a hook that the engine waits for an answer to (`form.*`).

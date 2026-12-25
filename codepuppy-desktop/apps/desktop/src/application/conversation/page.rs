@@ -7,7 +7,6 @@ use feature_conversation::{FolderView, HistoryView, PageAction, PlanView, ViewPr
 
 use super::*;
 use crate::application::frame::WindowTitle;
-use crate::bindings::conversation::WaitsFor;
 use crate::shell::SystemAsk;
 
 impl ConversationScope {
@@ -79,6 +78,8 @@ impl HostCore {
         let mut props = self.conversation_props(window, state);
         props.locale = state.summary.locale;
         props.is_unconfigured = self.settings.is_configuration_broken();
+        let chat = self.draft_key(window).and_then(|key| self.conversation.chat_of(key));
+        props.waits_for = chat.and_then(|chat| self.approvals.view().waits_for(&chat, snapshot));
         if let Some(timeline) = props.session.as_ref().and_then(|session| snapshot.timeline(session)) {
             let hour = |at| conversation_binding::hour(at, self.shell.offset_at(at), &catalog);
             props.turns = conversation_binding::turns(&props, timeline, models, hour);
@@ -111,11 +112,9 @@ impl HostCore {
         let (snapshot, catalog) = (self.conversation.snapshot(), I18nCatalog::new(state.summary.locale));
         let chat = state.chat.as_ref()?;
         let session = &self.conversation.chat_of(self.draft_key(window)?)?;
-        let asks = self.approvals.view().of_chat(snapshot, session).next().is_some();
-        let is_asked = || snapshot.elicitation_in(Some(session)).is_some_and(|asked| asked.is_open());
-        let waits = if asks { Some(WaitsFor::Approval) } else { is_asked().then_some(WaitsFor::Answer) };
+        let waits_for = self.approvals.view().waits_for(session, snapshot);
         let is_called = snapshot.call_in(session).is_some();
-        let status = conversation_binding::chat_status(snapshot.timeline(session), is_called, waits);
+        let status = conversation_binding::chat_status(snapshot.timeline(session), is_called, waits_for);
         Some(WindowTitle {
             within: snapshot.folder_names(std::slice::from_ref(&chat.directory)).pop(),
             name: snapshot.chat_name(session).unwrap_or_else(|| catalog.text(Message::NavConversation).to_owned()),

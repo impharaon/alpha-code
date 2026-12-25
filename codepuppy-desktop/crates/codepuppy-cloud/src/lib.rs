@@ -213,6 +213,10 @@ impl AccountEpochPort for AccountEpoch {
 pub trait CloudTransportPort: Send + Sync {
     /// Sends `request` once. The adapter never retries a mutating request with another key.
     fn send(&self, request: &DirectCloudHttpRequest) -> Result<CloudAnswer, MutationFailure<CloudFailure>>;
+    /// The computer the requests go to, by its name. `None` while there is none to send to.
+    fn host(&self) -> Option<String> {
+        None
+    }
     /// The credential a request on `route` is sent with for the account of `epoch`; `None` once that has left.
     fn credential(&self, _epoch: AccountEpoch, _route: CloudRoute) -> Option<Redacted<String>> {
         None

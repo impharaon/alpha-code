@@ -19,10 +19,12 @@ use std::time::{Duration, Instant};
 use codepuppy_account::ProcessEndpointOverrides;
 use codepuppy_contracts::layout::{EngineStorageRoots, LayoutKey, ResolvedDataLayout};
 use codepuppy_contracts::ports::{ClockPort, TimestampedIdMint};
+use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_desktop::application::approval_desk::EgressDesk;
 use codepuppy_desktop::application::system::SystemPorts;
 use codepuppy_desktop::composition::egress::{EgressListener, NotListening};
 use codepuppy_desktop::composition::managed_engine::{EngineInstall, ManagedEngineActivator, ManagedEngineConfig};
+use codepuppy_desktop::composition::own_tools::own_tools;
 use codepuppy_desktop::{CompositionProfile, DesktopHost, HostConfig, HostSeams, UserFiles, compose_for_profile};
 use codepuppy_engine::{ManagedLimits, ManagedNodeRuntime};
 use codepuppy_platform::proxy::{EgressProxyHost, ProxyFence};
@@ -38,6 +40,8 @@ use crate::support::write;
 
 /// Names the application whose packaged engine a run uses.
 pub const CANDIDATE_APP: &str = "CODEPUPPY_CANDIDATE_APP";
+/// Names the extension's own tools, beside it (`packages/ext/scripts/build.ts`).
+const OWN_TOOLS: &str = "bundled-tools.json";
 /// Longer than an engine needs to start from its sources on a busy computer.
 pub const ENGINE_PATIENCE: Duration = Duration::from_secs(60);
 
@@ -491,6 +495,17 @@ impl Gateway {
         AnswersTo { gateway: self, words }
     }
 
+    /// The model asks for all of `calls` in one message: the call id, the tool and what goes in.
+    pub fn calls_next_together(&self, calls: &[(&str, &str, Value)]) {
+        let calls = calls.iter().enumerate().map(|(index, (id, tool, input))| {
+            let function = json!({ "name": tool, "arguments": input.to_string() });
+            json!({ "index": index, "id": id, "type": "function", "function": function })
+        });
+        let calls = json!({ "tool_calls": calls.collect::<Vec<_>>() });
+        let events: Vec<_> = [chunk(&calls, &Value::Null)].into_iter().chain(ends("tool_calls")).collect();
+        self.reach.ask("answer", json!({ "events": events }));
+    }
+
     pub fn holds_next(&self) -> HeldAnswer {
         let id = usize::try_from(self.reach.ask("hold", Value::Null).as_u64().unwrap()).unwrap();
         HeldAnswer { reach: self.reach.clone(), id }
@@ -729,6 +744,25 @@ impl Machine {
         }
     }
 
+    /// The computer with the list of the tools that are the extension's own, as a build of it writes one. The
+    /// extension vouches only for what that names, and only when it is the very module the list was made for: from
+    /// the sources that is the file that asks. A packaged one has its list.
+    pub fn with_the_own_tools_listed(self) -> Self {
+        if self.source == "repository" {
+            let sources = repo().canonicalize().unwrap().join("packages/ext");
+            let built = self.install.entry.with_file_name("ext-built");
+            let mut build = Command::new(runtime_of(&self.install));
+            build.arg(sources.join("scripts/build.ts")).arg("--out").arg(&built);
+            let ended = build.output().unwrap();
+            assert!(ended.status.success(), "{}", String::from_utf8_lossy(&ended.stderr));
+            let mut list: Value = serde_json::from_slice(&std::fs::read(built.join(OWN_TOOLS)).unwrap()).unwrap();
+            let module = std::fs::read(sources.join("src/policy/index.ts")).unwrap();
+            list["moduleSha256"] = json!(Sha256Digest::hash_bytes(&module).to_hex());
+            write(&self.install.ext_plugin.as_ref().unwrap().join(OWN_TOOLS), list.to_string().as_bytes());
+        }
+        self
+    }
+
     /// The Production host as the application starts it, with the activator it starts engines with. No
     /// window is open yet, and no project chosen.
     pub fn start(&self) -> (DesktopHost, Arc<ManagedEngineActivator>) {
@@ -769,7 +803,7 @@ impl Machine {
         // Two starts of one computer never mint the same id.
         let boot = self.starts.fetch_add(1, Ordering::SeqCst);
         let seams = HostSeams {
-            system: SystemPorts::default(),
+            system: SystemPorts { own_tools: own_tools(&self.install), ..SystemPorts::default() },
             clock: Arc::clone(&self.clock),
             // The engine takes the ids as they are.
             ids: Arc::new(TimestampedIdMint::new(NOW, boot)),

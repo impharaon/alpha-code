@@ -2,6 +2,7 @@
 
 use std::ops::Range;
 
+use codepuppy_contracts::session::SentComment;
 use rune::clipboard;
 
 use super::*;
@@ -426,6 +427,48 @@ fn a_question_is_copied_and_edited_from_the_line_that_shows_under_the_pointer() 
     assert_eq!(clipboard.text().as_deref().map(String::as_str), Some("把计划表\n加上状态"));
     press_at(&mut rt, "test/edit");
     assert_eq!(sent(&mut rt), [GO]);
+}
+
+/// The comments that went with a question are there as they were written, and are copied with it.
+#[test]
+fn a_question_says_what_was_written_on_lines_of_the_changes() {
+    let card = |at: u32, line: &str, note: &str| {
+        let comment = SentComment {
+            path: "src/deep/a.ts".to_owned(),
+            line: at,
+            text: line.to_owned(),
+            note: note.to_owned(),
+            is_outdated: at == 7,
+        };
+        CommentCard::new(format!("test/comment-{at}"), comment)
+    };
+    let cards = || nodes![card(42, "  const s = `x`;", "第一行\n第二行"), card(7, "", "为什么？")];
+    let question = |words: &str| {
+        QuestionBubble::new("test/question", words).comments(text("2 条审查评论"), cards()).meta(text("14:32"))
+    };
+    let mut rt = window(nodes![question("看一下")]);
+    let list = read(&rt, "test/question:comments");
+    assert_eq!((list.role(), list.label()), (A11yRole::List, Some("2 条审查评论")));
+    let [first, second] = ["test/comment-42", "test/comment-7"].map(|key| read(&rt, key));
+    assert_eq!(
+        (first.role(), first.label(), first.description()),
+        (A11yRole::ListItem, Some("src/deep/a.ts:42"), None)
+    );
+    assert_eq!((second.label(), second.description()), (Some("src/deep/a.ts:7"), Some("旧版本")));
+    let shown: Vec<String> = rt.elements().iter().filter_map(|info| info.text.as_deref().map(str::to_owned)).collect();
+    for words in ["a.ts:42", "const s = `x`;", "第一行\n第二行", "a.ts:7", "旧版本", "为什么？", "看一下"]
+    {
+        assert!(shown.iter().any(|text| text == words), "{words}: {shown:?}");
+    }
+
+    let clipboard = clipboard::memory();
+    rt.use_clipboard(&clipboard);
+    let comments = "src/deep/a.ts:42\n第一行\n第二行\n\nsrc/deep/a.ts:7\n为什么？";
+    for (words, copied) in [("看一下", format!("看一下\n\n{comments}")), ("", comments.to_owned())] {
+        show(&mut rt, nodes![question(words)]);
+        press_at(&mut rt, "test/question:copy");
+        assert_eq!(clipboard.text().as_deref(), Some(&copied));
+    }
 }
 
 #[test]

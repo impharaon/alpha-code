@@ -66,6 +66,7 @@ pub mod local;
 mod local_reach;
 mod login_shell;
 pub mod managed_engine;
+pub mod own_tools;
 mod package_commands;
 mod pinned_files;
 pub mod production;
@@ -337,6 +338,7 @@ impl Composition {
         });
         let egress_desk = egress.as_ref().and_then(|egress| egress.desk());
         let engines = engine.clone();
+        let own_tools = system.own_tools.clone();
         let projects = UserProjects::new(self.projects.clone(), self.protected_roots());
         let parts = HostParts {
             settings: settings.unwrap_or_else(|| Box::new(self.settings.clone())),
@@ -394,6 +396,8 @@ impl Composition {
             unsaved_files: self.unsaved_files.clone(),
         };
         let host = DesktopHost::assemble(parts, config);
+        // Before any chat is read: whose a call was is decided when it is first heard of.
+        host.set_trusted_tool_bindings(own_tools);
         host.connect_capability_editor(self.capability_service());
         if let Some(engines) = engines {
             engines.open_projects(projects);

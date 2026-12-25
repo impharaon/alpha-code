@@ -5,7 +5,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use codepuppy_contracts::entities::{ArtifactId, CloudJobId};
 use codepuppy_contracts::models::{ModelId, ModelSource, ProviderId, SelectedInvalidReason};
-use codepuppy_ui::components::{AnswerFoot, fold_key, menu_item_key, overlay_layer, popup_key, queued_menu_key};
+use codepuppy_ui::components::{
+    AnswerFoot, CommentCard, QuestionBubble, fold_key, menu_item_key, overlay_layer, popup_key, queued_menu_key,
+};
 use codepuppy_ui::host::{A11yNode, A11yRole, Cx, El, ElementInfo, Env, Runtime, col};
 use codepuppy_ui::{
     DesktopTheme, NativeSlots, RenderContext, ThemeChoice, WindowParts, approval_part_key, render_node_in,
@@ -95,6 +97,11 @@ fn running(part: &str, name: &str, about: &str) -> TimelineRowView {
     row(part, TimelineItemView::ToolCard(card(name, ToolSourceView::Builtin, Some(about), ToolStatusView::Running)))
 }
 
+/// A call of a tool of ours the user is asked about.
+fn unallowed(part: &str, name: &str, about: &str) -> TimelineRowView {
+    row(part, TimelineItemView::ToolCard(card(name, ToolSourceView::Builtin, Some(about), ToolStatusView::Waiting)))
+}
+
 fn artifact() -> PreviewResourceRef {
     PreviewResourceRef::RunArtifact {
         job_id: CloudJobId::new("job_1").unwrap(),
@@ -149,9 +156,10 @@ fn waiting_for_approval() -> ViewProps {
         from: AskerView::Own(Message::StepRanHere),
     };
     let mut rows = answered();
-    rows.extend([asked("msg_2", "把旧的构建删掉"), running("call", "bash", "rm -rf build/")]);
+    rows.extend([asked("msg_2", "把旧的构建删掉"), unallowed("call", "bash", "rm -rf build/")]);
     ViewProps {
         execution: ExecutionView::Running,
+        waits_for: Some(WaitsFor::Decision),
         queued: vec![
             queued("in_1", "顺便列出待办", PromptDelivery::Queue),
             queued("in_2", "已插入的一条", PromptDelivery::Steer),
@@ -437,14 +445,8 @@ fn a_message_on_its_way_is_a_message_of_the_chat_at_once() {
         |rt: &Runtime<Window>| rt.elements().iter().filter(|info| info.label.as_deref() == Some("报价.csv")).count();
     assert_eq!(files(&rt), 2, "in the chat and in the composer");
     // What it calls asks the user before the chat has anything of it.
-    let approval = InlineApprovalView {
-        title: text("运行 rm -rf build/"),
-        source: None,
-        scope_detail: String::new(),
-        risk: RiskClassification::Mid,
-        allow_always: true,
-    };
-    let asks = ViewProps { approval: Some(approval), execution: ExecutionView::Running, ..draft.clone() };
+    let waits_for = Some(WaitsFor::Decision);
+    let asks = ViewProps { waits_for, execution: ExecutionView::Running, ..draft.clone() };
     let line = label(&runtime(&asks), "conversation/turn-msg_new:steps");
     assert!(line.starts_with("等待你的决定"), "{line}");
 
@@ -597,21 +599,21 @@ fn what_goes_on_says_since_when_and_only_while_its_turn_does() {
     assert!(clock(&runtime(&props), steps).unwrap().starts_with("1:0"), "before the first step");
     let mut rows = props.timeline.clone();
     let runs = card("bash", ToolSourceView::Builtin, Some("bun test"), ToolStatusView::Running);
-    rows.push(row("call", TimelineItemView::ToolCard(ToolCardView { time: since(45_500), ..runs })));
+    rows.push(row("call", TimelineItemView::ToolCard(ToolCardView { time: since(45_500), ..runs.clone() })));
     let props = ViewProps { total_rows: rows.len(), timeline: rows, ..props };
     let rt = runtime(&props);
     assert!(clock(&rt, steps).unwrap().starts_with("第 1 步 · 1:0"), "{:?}", clock(&rt, steps));
     assert!(clock(&rt, call).unwrap().starts_with("已等 0:4"), "{:?}", clock(&rt, call));
-    // The user is waited for, not the call.
-    let asks = InlineApprovalView {
-        title: text("运行 bun test"),
-        source: None,
-        scope_detail: String::new(),
-        risk: RiskClassification::Mid,
-        allow_always: true,
-    };
-    let rt = runtime(&ViewProps { approval: Some(asks), ..props.clone() });
+    // The user is waited for, not the call. One beside it goes on.
+    let mut rows = props.timeline.clone();
+    if let Some(TimelineItemView::ToolCard(call)) = rows.last_mut().map(|row| &mut row.item) {
+        call.status = ToolStatusView::Waiting;
+    }
+    rows.push(row("other", TimelineItemView::ToolCard(ToolCardView { time: since(45_500), ..runs })));
+    let (total_rows, waits_for) = (rows.len(), Some(WaitsFor::Decision));
+    let rt = runtime(&ViewProps { total_rows, timeline: rows, waits_for, ..props.clone() });
     assert_eq!((clock(&rt, steps), clock(&rt, call)), (None, None));
+    assert!(clock(&rt, "conversation/item-other").unwrap().starts_with("已等 0:4"));
     // A call that never said that it ended does not run for ever.
     let given_up = ExecutionView::Disconnected { pending_reconcile: false };
     for execution in [ExecutionView::Idle, ExecutionView::CutOff, given_up] {
@@ -689,6 +691,48 @@ fn a_message_that_waits_stands_in_the_chat_and_says_so() {
     let steps = "conversation/turn-msg_1:steps";
     assert_eq!(label(&runtime(&both), steps), label(&runtime(&runs), steps));
     assert_eq!(bubble(&both, 7), (text("第 7 条"), mark()));
+}
+
+/// The comments that went with a message stand in it, each with its place, its line and all of what was written. A
+/// message that is nothing but comments is one like any other.
+#[test]
+fn the_comments_that_went_with_a_message_stand_in_it() {
+    let comment = |path: &str, line, note: &str| SentComment {
+        path: text(path),
+        line,
+        text: text("let timeout = 3;"),
+        note: text(note),
+        is_outdated: line == 9,
+    };
+    let commented = |id: &str, words: &str, comments: &[SentComment]| {
+        let item = TimelineItemView::Commented { text: text(words), comments: comments.to_vec() };
+        TimelineRowView { item, ..asked(id, "") }
+    };
+    let both = [comment("src/net/a.rs", 42, "太短了\n从配置里读"), comment("b.rs", 9, "为什么？")];
+    let alone = [comment("b.rs", 3, "改名")];
+    let props = chat(vec![
+        commented("msg_1", "看一下", &both),
+        with_file("msg_1", "日志.txt", ChipStatus::Plain),
+        said("answer", "好"),
+        commented("msg_2", "", &alone),
+    ]);
+    let page = view(&props);
+    page.validate().unwrap();
+    for (id, words, comments, label) in
+        [("msg_1", "看一下", &both[..], "2 条审查评论"), ("msg_2", "", &alone[..], "1 条审查评论")]
+    {
+        let key = item_key(&PartId::new(format!("{id}:text:0")).unwrap());
+        let question = page.component::<QuestionBubble>(&key).unwrap();
+        assert_eq!((&*question.text, question.comments.clone()), (words, Some(text(label).into())));
+        for (at, comment) in comments.iter().enumerate() {
+            let card = page.component::<CommentCard>(&format!("{key}:comment-{at}")).unwrap();
+            assert_eq!(&card.comment, comment);
+        }
+        let (_, _, edit) = question.edit.as_ref().unwrap();
+        assert_eq!(intent_action(&props, *edit), Some(FeatureAction::EditMessage(message(id))));
+    }
+    let rt = runtime(&props);
+    assert!(label(&rt, "conversation/item-msg_1:file-0").contains("日志.txt"), "the files are there as before");
 }
 
 #[test]
@@ -798,7 +842,17 @@ fn a_turn_that_waits_for_the_user_says_for_what_and_only_the_last_one_does() {
     assert_eq!(label(&rt, "conversation/item-call"), "运行 rm -rf build/ 等你批准", "the call it is about says so");
     assert_eq!(label(&rt, "conversation/turn-msg_1:steps"), "已处理 4 步 1 步没成功");
 
-    let asks = ViewProps { approval: None, approval_subject: None, elicitation: Some(question()), ..props };
+    // The card may be put aside, and one that is there may be about something else than the turn.
+    let aside = ViewProps { approval: None, approval_subject: None, ..props.clone() };
+    assert_eq!(label(&runtime(&aside), "conversation/turn-msg_2:steps"), format!("等待你的决定 {hint}"));
+    let mut rows = answered();
+    rows.extend([asked("msg_2", "把旧的构建删掉"), running("call", "bash", "rm -rf build/")]);
+    let other = ViewProps { waits_for: None, timeline: rows, ..props.clone() };
+    assert_eq!(label(&runtime(&other), "conversation/turn-msg_2:steps"), "正在运行命令 第 1 步");
+    assert_eq!(label(&runtime(&other), "conversation/item-call"), "运行 rm -rf build/ 运行中");
+
+    let waits_for = Some(WaitsFor::Answer);
+    let asks = ViewProps { waits_for, elicitation: Some(question()), ..aside };
     let hint = catalog.text(Message::ConversationWaitsAnswerHint);
     assert_eq!(label(&runtime(&asks), "conversation/turn-msg_2:steps"), format!("等你回答 {hint}"));
 }

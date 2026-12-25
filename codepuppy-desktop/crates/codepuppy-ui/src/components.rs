@@ -131,7 +131,7 @@ pub use chat::{
     offer_row_key, queued_menu_key,
 };
 pub use code::CodeView;
-pub use comment::LineComment;
+pub use comment::{CommentCard, LineComment};
 pub use data::{JsonRow, JsonView, JsonWords, TableView, json_row_key};
 pub use dialog::{AlertDialog, ConsentDialog, ConsentItem, Dialog, DialogSize, Sheet};
 pub use draw::{Mark, Picture, overlay_layer};
@@ -372,11 +372,11 @@ pub struct OtherNode;
 components! {
     AlertDialog, AnswerFoot, ApprovalDockCard, ApprovalProvenance, ApprovalTarget, AttachmentChip, Avatar, Badge,
     Banner, BarChart, Breadcrumb, Button, CatalogCard, ChangesHead, ChatNotice, ChatPage, ChatStatus, Checkbox,
-    ChoiceMenu, CodeView, CollapsibleGroup, CommandPalette, CompactionNote, ComposerChip, ComposerFold, ComposerNotice,
-    ComposerPanel, ComposerSurface, ComposerTray, ConsentDialog, ContextMenu, DataTable, Dialog, DirectoryRow, Divider,
-    DockLine, EmptyState, EntityDetailHeader, Fieldset, Figure, FilterBar, FilterChip, Form, FormField, Glyph,
-    IconButton, InlineEdit, InlineNotice, JsonView, KeyHints, KeyValueCard, KeyValueList, LineComment, Loader,
-    Markdown, Menu, Meter, NumberStepper, OfferList, OptionPills, PageScaffold, Popover, Pressable, PreviewCard,
+    ChoiceMenu, CodeView, CollapsibleGroup, CommandPalette, CommentCard, CompactionNote, ComposerChip, ComposerFold,
+    ComposerNotice, ComposerPanel, ComposerSurface, ComposerTray, ConsentDialog, ContextMenu, DataTable, Dialog,
+    DirectoryRow, Divider, DockLine, EmptyState, EntityDetailHeader, Fieldset, Figure, FilterBar, FilterChip, Form,
+    FormField, Glyph, IconButton, InlineEdit, InlineNotice, JsonView, KeyHints, KeyValueCard, KeyValueList, LineComment,
+    Loader, Markdown, Menu, Meter, NumberStepper, OfferList, OptionPills, PageScaffold, Popover, Pressable, PreviewCard,
     PreviewFrame, PreviewLoading, PreviewPicture, ProducedFile, QuestionBubble, QuestionCard, QuestionPart,
     QueuedInputsBar, RadioGroup, RailEmpty, RiskTag, SearchField, Segmented, Select, SendButton, SettingGroup,
     SettingRow, Sheet, ShortcutField, Skeleton, Slider, Spacer, Sparkline, Stack, StackedMeter, StatusMark,

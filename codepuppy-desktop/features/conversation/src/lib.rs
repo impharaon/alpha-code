@@ -24,7 +24,7 @@ use codepuppy_contracts::entities::{
 use codepuppy_contracts::models::{ModelKey, ProviderId, ReasoningVariantId};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::primitives::UtcTimestamp;
-use codepuppy_contracts::session::{CommentId, PromptDelivery};
+use codepuppy_contracts::session::{CommentId, PromptDelivery, SentComment};
 use codepuppy_ui::components::{
     ApprovalDockCard, ApprovalProvenance, ApprovalTarget, Banner, Button, ChatNotice, ChatPage, DockLine, OfferIcon,
     OfferLook, Text, markdown_block, markdown_link,
@@ -205,11 +205,21 @@ pub enum ToolSourceView {
     Unknown,
 }
 
+/// What a chat waits for the user for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitsFor {
+    /// Something is to be allowed or not.
+    Decision,
+    Answer,
+}
+
 /// Where a tool call stands, as the session projection reports it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolStatusView {
     /// Not finished yet (waiting to start or running).
     Running,
+    /// The user is asked whether it may run.
+    Waiting,
     Done,
     Error,
     /// The engine ended while it ran, and it may have done its work all the same.
@@ -289,6 +299,11 @@ pub struct TimelineRowView {
 pub enum TimelineItemView {
     UserText {
         text: String,
+    },
+    /// What the user wrote, which may be nothing, and the comments on lines of the changes that went along.
+    Commented {
+        text: String,
+        comments: Vec<SentComment>,
     },
     AssistantText {
         text: String,
@@ -564,6 +579,8 @@ pub struct ViewProps {
     /// The last thing the user said. Another one takes the page to its end.
     pub newest: Option<String>,
     pub execution: ExecutionView,
+    /// What the chat waits for the user for, whether or not the page shows the card of it.
+    pub waits_for: Option<WaitsFor>,
     /// What keeps the answer that runs from going on.
     pub held_up_by: Option<Message>,
     /// In the order they were sent.
@@ -635,6 +652,7 @@ impl ViewProps {
             turns: BTreeMap::new(),
             newest: None,
             execution: ExecutionView::Idle,
+            waits_for: None,
             held_up_by: None,
             sending: Vec::new(),
             queued: Vec::new(),
@@ -1038,9 +1056,14 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
             PermissionTier::ALL.get(index).copied().map(FeatureAction::SelectTier)
         }
         UiIntent::Choose { listbox: EDIT, index } => match props.pressed(index)? {
-            (TimelineRowView { message, item: TimelineItemView::UserText { .. }, .. }, _) if !props.moving => {
-                Some(FeatureAction::EditMessage(message.clone()))
-            }
+            (
+                TimelineRowView {
+                    message,
+                    item: TimelineItemView::UserText { .. } | TimelineItemView::Commented { .. },
+                    ..
+                },
+                _,
+            ) if !props.moving => Some(FeatureAction::EditMessage(message.clone())),
             _ => None,
         },
         UiIntent::Choose { listbox: STEPS, index } => match props.pressed(index)? {

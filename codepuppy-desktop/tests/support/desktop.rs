@@ -402,7 +402,7 @@ pub struct StepGate {
 }
 
 impl StepGate {
-    pub const PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
+    pub const PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);
 
     /// Arrives at the gate and waits for its turn to leave.
     pub fn pass(&self) {

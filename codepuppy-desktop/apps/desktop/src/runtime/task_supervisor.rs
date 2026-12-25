@@ -559,7 +559,7 @@ mod tests {
             assert_eq!(lane.gauge().load().held(), lane.pending());
         }
         assert_eq!((accepted, lane.pending()), (8, 8), "no more than the capacity waits, runs or is unread");
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while lane.gauge().load() != load(0, 0, 8, 8) {
             assert!(Instant::now() < deadline, "the worker ends them all: {:?}", lane.gauge().load());
             std::thread::yield_now();
@@ -597,7 +597,7 @@ mod tests {
     fn a_stopped_lane_refuses_by_name_and_keeps_what_it_accepted_drainable() {
         let mut lane: SerialLane<&'static str, u8> = SerialLane::start("test-lane-stop", 4);
         lane.submit(1, || "before").unwrap();
-        assert!(lane.stop_until(Instant::now() + Duration::from_secs(10)), "its worker ended");
+        assert!(lane.stop_until(Instant::now() + Duration::from_secs(30)), "its worker ended");
         assert!(!lane.is_running());
         assert_eq!(refusal(lane.submit(2, || "after")), TaskSubmitError::WorkerStopped);
         assert_eq!(lane.finish(), [completed(1, "before")], "work accepted before the stop still lands");

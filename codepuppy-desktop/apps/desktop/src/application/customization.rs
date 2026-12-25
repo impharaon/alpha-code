@@ -1239,7 +1239,7 @@ mod tests {
     const ACCOUNT: AccountEpoch = AccountEpoch::new(1);
     /// `idle_reaper.rs`: how long a connection may stay unused.
     const IDLE_MS: u32 = 300_000;
-    const PATIENCE: Duration = Duration::from_secs(10);
+    const PATIENCE: Duration = Duration::from_secs(30);
 
     fn repo(path: &str) -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..").join(path)

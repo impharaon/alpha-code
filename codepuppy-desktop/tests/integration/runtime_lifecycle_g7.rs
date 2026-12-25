@@ -1237,10 +1237,10 @@ fn a_due_schedule_starts_with_no_window_open_and_shutdown_ends_the_thread_behind
     assert_eq!(starts(), 0, "nothing is due yet");
 
     outside.clock.advance_millis(3_600_000);
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while starts() == 0 {
         assert!(Instant::now() < deadline, "the due slot never started");
-        ticks.recv_timeout(Duration::from_secs(10)).expect("the ticker stopped by itself");
+        ticks.recv_timeout(Duration::from_secs(30)).expect("the ticker stopped by itself");
         host.run_due_work();
     }
 

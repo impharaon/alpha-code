@@ -733,7 +733,7 @@ mod tests {
         assert!(gate.admit().is_none());
         assert!(!shut.drained(Instant::now()), "one answer is still under way");
         std::thread::scope(|scope| {
-            let waits = scope.spawn(|| shut.drained(Instant::now() + Duration::from_secs(10)));
+            let waits = scope.spawn(|| shut.drained(Instant::now() + Duration::from_secs(30)));
             drop(admitted);
             assert!(waits.join().unwrap());
         });

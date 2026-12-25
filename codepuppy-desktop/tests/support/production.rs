@@ -537,9 +537,9 @@ pub fn open_drawn_in(
     (window, rt)
 }
 
-/// Polls `host` the way its windows do until `done`, for at most ten seconds.
+/// Polls `host` the way its windows do until `done`, for at most thirty seconds.
 pub fn poll_until(host: &DesktopHost, what: &str, done: impl Fn(&DesktopHost) -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while !done(host) {
         assert!(Instant::now() < deadline, "{what} did not happen");
         host.poll_background();

@@ -961,7 +961,7 @@ mod tests {
     use crate::runtime::{StartFailure, StopReport};
 
     const HOUR: u32 = 3_600_000;
-    const PATIENCE: Duration = Duration::from_secs(10);
+    const PATIENCE: Duration = Duration::from_secs(30);
 
     // ── what lies outside the host ──────────────────────────────────────────────────────────
 

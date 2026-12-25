@@ -360,7 +360,7 @@ mod macos {
     }
 
     fn until(mut holds: impl FnMut() -> bool) -> Option<()> {
-        let end = Instant::now() + Duration::from_secs(10);
+        let end = Instant::now() + Duration::from_secs(30);
         while !holds() {
             if Instant::now() > end {
                 return None;

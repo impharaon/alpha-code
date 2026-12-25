@@ -30,13 +30,14 @@ use std::{fmt, fs, io};
 use codepuppy_account::{CredentialSealer, SealError};
 use codepuppy_contracts::entities::WebSurfaceProfile;
 use codepuppy_contracts::primitives::{Redacted, Sha256Digest, UtcTimestamp};
-use codepuppy_preview::{OfficeFormat, PageZoom};
+use codepuppy_preview::{OfficeFormat, PageFormat, PageZoom};
 
 use super::page::{Answer, Order, Page, StoreId, store_family, store_id};
 use super::{
-    BackendFailure, CapturedImage, HTML_PREVIEW_CSP, MCP_APP_SCHEME, NativeWebViewBackend, NavigationScope,
-    NetworkAccess, OFFICE_LAYOUT_CSP, OffscreenCaptureSpec, PageEvents, PartitionSpec, SessionCookie, SurfacePlacement,
-    SurfacePolicy, ViewContainer, WebOrigin, WebSurfaceHandle, native, previewed_document,
+    BackendFailure, CapturedImage, HTML_PREVIEW_CSP, MCP_APP_SCHEME, MEDIA_PAGE_CSP, NativeWebViewBackend,
+    NavigationScope, NetworkAccess, OFFICE_LAYOUT_CSP, OffscreenCaptureSpec, PageEvents, PartitionSpec, SessionCookie,
+    SurfacePlacement, SurfacePolicy, SurfaceSpec, ViewContainer, WebOrigin, WebSurfaceHandle, native,
+    previewed_document,
 };
 use crate::credentials::{InMemoryMasterKeyStore, KeyStoreLabel, PlatformCredentialSealer};
 use crate::crypto::{OsSecretSource, sha256};
@@ -63,7 +64,7 @@ impl PreviewDocumentSource for codepuppy_preview::PreviewDocuments {
 /// The page of the application that lays out Office documents: its files, as their scheme answers for them.
 type OfficePage = Vec<Answer>;
 
-/// The files of [`OfficePage`] and their types (`packages/ui-mac/src/shared/office-preview.ts`). Nothing
+/// The files of [`OfficePage`] and their types (`packages/ext/office-page/wire.ts`). Nothing
 /// else there is ever served.
 const OFFICE_FILES: [(&str, &str); 4] = [
     ("host.html", "text/html; charset=utf-8"),
@@ -75,18 +76,36 @@ const OFFICE_FILES: [(&str, &str); 4] = [
 /// Reads the page from `folder`; `None` when a file of it is missing.
 fn read_office_page(folder: &Path) -> Option<OfficePage> {
     let of = |(name, media_type): (&str, &str)| {
-        let mut headers = html_headers(Some(&OFFICE_LAYOUT_CSP.to_owned()));
-        headers.retain(|(name, _)| *name != "content-type");
-        headers.push(("content-type", media_type.to_owned()));
         let body = Arc::from(fs::read(folder.join(name)).ok()?);
-        Some(Answer { url: office_url(name), headers, body })
+        Some(own_file_of_page(super::OFFICE_PAGE, name, media_type, OFFICE_LAYOUT_CSP, body))
     };
     OFFICE_FILES.into_iter().map(of).collect()
 }
 
-/// Where that page finds its file `name`.
-fn office_url(name: &str) -> String {
-    format!("{}://{}/{}/{name}", super::HTML_PREVIEW_SCHEME, super::DOCUMENT_HOST, super::OFFICE_PAGE)
+/// The page that plays recordings and shows pictures that move, whose files are in the program.
+fn media_page() -> Vec<Answer> {
+    let files = [
+        ("page.html", "text/html; charset=utf-8", include_str!("media_page/page.html")),
+        ("page.css", "text/css; charset=utf-8", include_str!("media_page/page.css")),
+        ("page.js", "text/javascript; charset=utf-8", include_str!("media_page/page.js")),
+    ];
+    let of = |(name, media_type, text): (&str, &str, &str)| {
+        own_file_of_page(super::MEDIA_PAGE, name, media_type, MEDIA_PAGE_CSP, Arc::from(text.as_bytes()))
+    };
+    files.into_iter().map(of).collect()
+}
+
+/// The file `name` of the page of the application that is served below `page`.
+fn own_file_of_page(page: &str, name: &str, media_type: &str, csp: &str, body: Arc<[u8]>) -> Answer {
+    let mut headers = html_headers(Some(&csp.to_owned()));
+    headers.retain(|(name, _)| *name != "content-type");
+    headers.push(("content-type", media_type.to_owned()));
+    Answer { url: page_file_url(page, name), headers, body }
+}
+
+/// Where the page of the application that is served below `page` finds its file `name`.
+fn page_file_url(page: &str, name: &str) -> String {
+    format!("{}://{}/{page}/{name}", super::HTML_PREVIEW_SCHEME, super::DOCUMENT_HOST)
 }
 
 /// The native container of one on-screen surface. The shell reserves the container and the operating
@@ -211,13 +230,13 @@ impl PlatformWebSurfaceBackend {
         self.office_page.set((folder, Arc::default())).ok();
     }
 
-    /// Whether previews show documents of `format` as they are laid out. The system does that for a PDF.
-    pub fn lays_out(&self, format: OfficeFormat) -> bool {
+    /// Whether previews show documents of `format` as they are laid out, or play them. The system does that for
+    /// a PDF.
+    pub fn lays_out(&self, format: PageFormat) -> bool {
         match format {
-            OfficeFormat::Pdf => native::draws(WebSurfaceProfile::HtmlPreviewSandbox),
-            OfficeFormat::Docx | OfficeFormat::Xlsx | OfficeFormat::Pptx => {
-                self.office_page.get().is_some() && native::lays_out()
-            }
+            PageFormat::Office(OfficeFormat::Pdf) => native::draws(WebSurfaceProfile::HtmlPreviewSandbox),
+            PageFormat::Office(_) => self.office_page.get().is_some() && native::lays_out(),
+            PageFormat::Media(_) => native::lays_out(),
         }
     }
 
@@ -228,8 +247,6 @@ impl PlatformWebSurfaceBackend {
         let events = self.events.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let load = move || match known.get_or_init(|| read_office_page(&folder)) {
             Some(files) => {
-                let host = files.iter().find(|file| file.url == office_url("host.html"));
-                page.answers.extend(host.map(|host| Answer { url: page.url.clone(), ..host.clone() }));
                 page.answers.extend(files.iter().cloned());
                 native::give(Order::Load { handle, page });
             }
@@ -469,10 +486,11 @@ fn html_headers(csp: Option<&String>) -> Vec<(&'static str, String)> {
 
 /// Response headers of a document that is no HTML. A PDF runs nothing, and the system's own view of it takes
 /// no part in a CSP.
-fn document_headers(format: OfficeFormat) -> Vec<(&'static str, String)> {
+fn document_headers(format: PageFormat) -> Vec<(&'static str, String)> {
     let media_type = match format {
-        OfficeFormat::Pdf => "application/pdf",
-        OfficeFormat::Docx | OfficeFormat::Xlsx | OfficeFormat::Pptx => "application/octet-stream",
+        PageFormat::Office(OfficeFormat::Pdf) => "application/pdf",
+        PageFormat::Office(_) => "application/octet-stream",
+        PageFormat::Media(format) => format.media_type(),
     };
     vec![("content-type", media_type.to_owned()), ("referrer-policy", String::from("no-referrer"))]
 }
@@ -482,6 +500,15 @@ fn is_origin_root(url: &str) -> bool {
     let after_scheme = url.split_once("://").map_or("", |(_, rest)| rest);
     let path = after_scheme.split(['?', '#']).next().unwrap_or_default();
     path.split_once('/').is_none_or(|(_, path)| path.is_empty())
+}
+
+/// The page of the application that `policy` is for, if it is for one.
+fn own_page(policy: &SurfacePolicy) -> Option<&'static str> {
+    match policy.document_csp.as_deref() {
+        Some(OFFICE_LAYOUT_CSP) => Some(super::OFFICE_PAGE),
+        Some(MEDIA_PAGE_CSP) => Some(super::MEDIA_PAGE),
+        _ => None,
+    }
 }
 
 /// What the web view of `policy` loads for `document`, and what its scheme answers meanwhile.
@@ -497,9 +524,12 @@ fn page(policy: &SurfacePolicy, document: &LoadedDocument, cookie: Option<Sessio
     ];
     let mut answers: Vec<Answer> = answers.into_iter().flatten().collect();
     let format = previewed_document(&document.url).and_then(|(_, format)| format);
-    if policy.lays_out() {
+    if let Some(own) = own_page(policy) {
         // The page is the application's own. It gets the document as data, wherever that came from.
-        answers.iter_mut().for_each(|answer| answer.url = office_url("document"));
+        answers.iter_mut().for_each(|answer| answer.url = page_file_url(own, "document"));
+        if own == super::MEDIA_PAGE {
+            answers.extend(media_page());
+        }
     }
     Page { url: document.url.clone(), answers, format, cookie, capture: Cell::default() }
 }
@@ -572,9 +602,8 @@ impl NativeWebViewBackend for PlatformWebSurfaceBackend {
             }
             WebSurfaceProfile::HtmlPreviewSandbox | WebSurfaceProfile::OffscreenHtmlCapture => {
                 let (digest, format) = previewed_document(url).ok_or(BackendFailure)?;
-                // Scripts run in the page that lays out Office documents and in no other one.
-                let is_office = format.is_some_and(|format| format != OfficeFormat::Pdf);
-                if is_office != policy.lays_out() {
+                // Scripts run in the pages of the application and in no other one, and each has a policy of its own.
+                if policy.document_csp.as_deref() != Some(SurfaceSpec::of_document(format).preview_csp()) {
                     return Err(BackendFailure);
                 }
                 if let Some(format) = format {
@@ -605,7 +634,7 @@ impl NativeWebViewBackend for PlatformWebSurfaceBackend {
             open.captures.insert(handle, (deadline, pixels));
         }
         drop(open);
-        if policy.lays_out() {
+        if own_page(&policy) == Some(super::OFFICE_PAGE) {
             return self.load_office(handle, page);
         }
         native::give(Order::Load { handle, page });

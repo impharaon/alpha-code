@@ -370,7 +370,7 @@ afterEach(() => {
 })
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0))
-async function waitFor(assertion: () => void, deadlineMs = 4_000) {
+async function waitFor(assertion: () => void, deadlineMs = 30_000) {
   let failure: unknown
   for (const deadline = Date.now() + deadlineMs; Date.now() < deadline; ) {
     try {

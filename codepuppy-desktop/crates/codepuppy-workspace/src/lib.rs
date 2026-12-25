@@ -15,6 +15,7 @@ mod memory;
 mod produced;
 mod registry;
 mod review;
+mod review_lines;
 mod sha256;
 mod terminal;
 mod terminal_input;
@@ -26,12 +27,12 @@ pub use work::{DRAFT_ROWS, DraftKey, FileDraft, ParkedPage, SaveState, TypedLine
 
 pub use app_state::{
     AppStateCommand, AppStateDocument, AppStateV1, AppStateVersion, ClearAbortReason, ClearError, ClearGeneration,
-    ClearLevel, ClearPhase, ClearSubsystem, DataClearCoordinator, UnsupportedAppStateVersion, WipeAuthorization,
-    decode_app_state, encode_app_state,
+    ClearLevel, ClearPhase, ClearSubsystem, DataClearCoordinator, InterfaceLanguage, UnsupportedAppStateVersion,
+    WipeAuthorization, decode_app_state, encode_app_state,
 };
 pub use deeplink::{
     DEEP_LINK_QUEUE_CAPACITY, DeepLinkError, DeepLinkQueue, DeepLinkRoute, ExtensionDeepLinkTab, Ingested,
-    MAX_DEEP_LINK_BYTES, SettingsSectionId, parse_deep_link,
+    MAX_DEEP_LINK_BYTES, SettingsSectionId, link_to_chat, link_to_run, parse_deep_link,
 };
 pub use files::{
     ChangesFound, Closes, FOLDER_ENTRIES, FileError, FileFailure, FileRecoveryAction, FileReplacePort, FileSave,
@@ -57,6 +58,7 @@ pub use review::{
     REVIEW_SPLIT_WIDTH, ReviewBody, ReviewFile, ReviewLine, ReviewRow, ReviewSegment, ReviewShown, ReviewView,
     TurnPatch, block_row,
 };
+pub use review_lines::{ReviewNote, TurnPatches, TurnReview, line_row};
 pub use terminal::{TERMINAL_COLORS, TERMINAL_LINES, TerminalScreen, TerminalSelect, TerminalShown};
 pub use terminal_input::{
     MouseAct, MouseButton, MouseEncoding, MouseReports, TerminalKey, TerminalModes, TerminalMods,

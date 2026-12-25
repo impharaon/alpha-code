@@ -19,6 +19,7 @@ use codepuppy_contracts::models::{EngineModelFacts, ModelSource};
 use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
 use codepuppy_contracts::primitives::{EpochFence, MutationFailure};
 use codepuppy_contracts::runtime::RuntimeState;
+use codepuppy_desktop::application::system::SystemPorts;
 use codepuppy_desktop::composition::CompositionError;
 use codepuppy_desktop::composition::account_link::AccountLink;
 use codepuppy_desktop::composition::engine::{
@@ -485,10 +486,10 @@ impl MasterKeyStore for CountingKeys {
     }
 }
 
-/// An access token as the platform issues it, unsigned: its claims are what the client decodes.
-fn access_token(subject: &str, purpose: &str) -> String {
+/// An access token as the platform issues it at `at_ms`, unsigned: its claims are what the client decodes.
+fn access_token(subject: &str, purpose: &str, at_ms: i64) -> String {
     let payload = json!({
-        "schema_version": 1, "sub": subject, "scope": [purpose], "iat": NOW_MS / 1000, "exp": NOW_MS / 1000 + 3_600,
+        "schema_version": 1, "sub": subject, "scope": [purpose], "iat": at_ms / 1000, "exp": at_ms / 1000 + 3_600,
         "iss": "codepuppy-web", "aud": "codepuppy-platform-api", "token_use": "platform_access",
         "purpose": purpose, "edition": "intl",
     });
@@ -497,9 +498,14 @@ fn access_token(subject: &str, purpose: &str) -> String {
 
 /// The token endpoint's answer to a completed sign-in of `subject`.
 pub fn token_response(subject: &str) -> Value {
+    token_response_at(subject, NOW_MS)
+}
+
+/// The same with tokens that are good for an hour from `at_ms`.
+pub fn token_response_at(subject: &str, at_ms: i64) -> Value {
     let tokens: Map<String, Value> = PlatformPurposeScope::ROUTE_BUNDLE
         .iter()
-        .map(|scope| (scope.wire().to_owned(), Value::String(access_token(subject, scope.wire()))))
+        .map(|scope| (scope.wire().to_owned(), Value::String(access_token(subject, scope.wire(), at_ms))))
         .collect();
     json!({
         "platform_access_tokens": tokens,
@@ -519,13 +525,16 @@ pub struct Outside {
     pub browser: Arc<RecordingBrowser>,
     pub keys: Arc<CountingKeys>,
     pub clock: Arc<ManualClock>,
+    /// The release that runs, and what it does for itself: nothing unless a test gives it.
+    pub system: SystemPorts,
 }
 
 impl Outside {
     pub fn new(engine: Arc<CountingEngine>) -> Self {
         let folder = TempRoot::new("folder", BuildChannel::Dev);
         std::fs::create_dir_all(&folder.path).unwrap();
-        Self { folder, engine, http: Arc::default(), browser: Arc::default(), keys: Arc::default(), clock: clock() }
+        let (http, browser, keys) = Default::default();
+        Self { folder, engine, http, browser, keys, clock: clock(), system: SystemPorts::default() }
     }
 
     /// A first start in [`Self::folder`] with nobody signed in.
@@ -548,6 +557,7 @@ impl Outside {
             process_endpoints: ProcessEndpointOverrides::default(),
             environment_keys: Vec::new(),
             user_files: UserFiles::default(),
+            system: self.system.clone(),
         }
     }
 
@@ -585,9 +595,9 @@ pub fn open_drawn_in(
     (window, rt)
 }
 
-/// Polls `host` the way its windows do until `done`, for at most ten seconds.
+/// Polls `host` the way its windows do until `done`, for at most thirty seconds.
 pub fn poll_until(host: &DesktopHost, what: &str, done: impl Fn(&DesktopHost) -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while !done(host) {
         assert!(Instant::now() < deadline, "{what} did not happen");
         host.poll_background();

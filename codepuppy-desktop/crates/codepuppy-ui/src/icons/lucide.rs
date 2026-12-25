@@ -1,4 +1,5 @@
-//! The line icons, as `icon-paths.ts` of the released client has them (`ICON_PATHS`, lucide).
+//! The line icons, as `icon-paths.ts` of the released client has them (`ICON_PATHS`, lucide). The last three are
+//! those its customize centre draws itself (`HUB_IC`).
 
 use super::icons;
 
@@ -120,4 +121,7 @@ icons! {
     SkipFwd = "skip-fwd" r#"<path d="M4 4l10 8-10 8z" fill="currentColor" stroke="none"/><path d="M19 5v14"/>"#
     Circle = "circle" r#"<circle cx="12" cy="12" r="10"/>"#
     Ban = "ban" r#"<circle cx="12" cy="12" r="10"/><path d="m4.9 4.9 14.2 14.2"/>"#
+    Window = "window" r#"<rect x="3.5" y="4.5" width="17" height="15" rx="2"/><path d="M3.5 9h17"/><path d="M6.5 6.8h.01M9 6.8h.01"/>"#
+    FileSearch = "file-search" r#"<path d="M14 3.5H7a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8.5Z"/><path d="M14 3.5v5h5"/><circle cx="11.5" cy="14" r="2.5"/><path d="m13.4 15.9 1.8 1.8"/>"#
+    Bug = "bug" r#"<rect x="7.5" y="7.5" width="9" height="12.5" rx="4.5"/><path d="M12 7.5V5M9.5 5.5 8 4M14.5 5.5 16 4M7.5 12.5H4M20 12.5h-3.5M7.5 16.5l-3 1.5M16.5 16.5l3 1.5"/>"#
 }

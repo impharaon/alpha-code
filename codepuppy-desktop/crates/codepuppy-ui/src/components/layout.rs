@@ -2,7 +2,7 @@
 
 use rune::{El, ScrollSpec, col, el, row};
 
-use super::draw::{Draw, Mark, outlined};
+use super::draw::{Draw, Mark, first_letter, outlined};
 use super::{ChoiceLabel, Fact, Node, NodeKey, OptionalLabel, Part, Role};
 
 use crate::theme::{Palette, Swatch, Tone, Typography};
@@ -231,7 +231,8 @@ impl Glyph {
         fn ink(ink: Ink) => ink = ink;
         /// In a rounded frame.
         fn framed(size: LogoSize) => frame = Some(size);
-        /// The frame is a grey ground without a line.
+        /// The frame is a grey ground without a line, a little smaller, and a letter in it is small: as the
+        /// customize centre has it.
         fn quiet() => is_quiet = true;
         /// What it says where no words do; it is read.
         fn label(words: impl Into<OptionalLabel>) => label = words.into().0;
@@ -270,10 +271,14 @@ impl Part for Glyph {
 /// `mark` in the rounded frame lists of products give it.
 pub(crate) fn framed(draw: &Draw<'_>, mark: &Mark, frame: LogoSize, is_quiet: bool) -> El {
     let palette = draw.palette();
-    let (side, corner, inner) = match frame {
-        LogoSize::Small => (28.0, radius::SM, 16.0),
-        LogoSize::Medium => (36.0, radius::MD, 20.0),
-        LogoSize::Large => (48.0, radius::LG, 24.0),
+    let (side, corner, inner) = match (frame, is_quiet) {
+        // A line icon on the grey ground is one size smaller than the mark of a product.
+        (LogoSize::Small, false) => (28.0, radius::SM, 16.0),
+        (LogoSize::Small, true) => (28.0, radius::SM, 14.0),
+        (LogoSize::Medium, false) => (36.0, radius::MD, 20.0),
+        (LogoSize::Medium, true) => (34.0, radius::MD, 18.0),
+        (LogoSize::Large, false) => (48.0, radius::LG, 24.0),
+        (LogoSize::Large, true) => (44.0, radius::LG, 20.0),
     };
     let ink = if is_quiet { palette.text_secondary } else { palette.text_primary };
     let ground = row().size(side, side).items_center().justify_center().radius(corner).a11y_hidden();
@@ -284,6 +289,10 @@ pub(crate) fn framed(draw: &Draw<'_>, mark: &Mark, frame: LogoSize, is_quiet: bo
     };
     // A picture fills its frame.
     match mark {
+        Mark::Letters(name) if is_quiet => {
+            let size = if frame == LogoSize::Large { TextSize::Title } else { TextSize::Label };
+            ground.child(draw.label(first_letter(name), size, Weight::Medium, ink))
+        }
         Mark::Picture(_) | Mark::Letters(_) => draw.mark(mark, side, ink).radius(corner),
         _ => ground.child(draw.mark(mark, inner, ink)),
     }
@@ -324,6 +333,7 @@ pub struct Stack {
     pub is_growing: bool,
     pub max_width: Option<u16>,
     pub scrolls_at: Option<u16>,
+    pub is_dashed: bool,
     pub children: Vec<Node>,
 }
 
@@ -340,6 +350,7 @@ impl Stack {
             is_growing: false,
             max_width: None,
             scrolls_at: None,
+            is_dashed: false,
             children: Vec::new(),
         }
     }
@@ -363,6 +374,8 @@ impl Stack {
         fn justify(justify: Justify) => justify = justify;
         /// A row stays on one line; what is too wide shrinks.
         fn one_line() => is_wrapping = false;
+        /// With a dashed line around it, for a place that is still empty.
+        fn dashed() => is_dashed = true;
         /// Takes the room its neighbours leave.
         fn grow() => is_growing = true;
         fn max_width(points: u16) => max_width = Some(points);
@@ -431,6 +444,9 @@ impl Part for Stack {
         }
         if let Some(most) = self.max_width {
             stack = stack.max_w(f32::from(most));
+        }
+        if self.is_dashed {
+            stack = outlined(stack.radius(radius::LG), draw.palette().border).border_dash(4.0, 3.0);
         }
         stack.key(&*self.key)
     }

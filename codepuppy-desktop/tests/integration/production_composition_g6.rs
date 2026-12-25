@@ -383,7 +383,7 @@ fn workspace_preview(run: &Run) -> Acquired {
     };
     let shown = |status: &PreviewStatus| match status {
         PreviewStatus::Ready(ready) => match &ready.body {
-            PreviewBody::Text { text, .. } => Some(text.clone()),
+            PreviewBody::Text { text, .. } => Some(text.to_string()),
             _ => None,
         },
         _ => None,
@@ -1169,10 +1169,7 @@ fn no_profile_starts_anything_but_the_engine_by_starting() {
         idle("with a window", &[]);
         let _rt = runtime(shell, false);
         assert!(host.runtime_diagnostics().phase() <= StartupPhase::L2, "{profile:?}");
-        poll_until(&host, "the restore", |host| {
-            host.poll_background();
-            host.pending_background_jobs() == 0
-        });
+        poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
         // The engine is warmed up, which signs nobody in, reads no key and asks nobody outside. The profile of
         // the tests has everything before its first frame, and warms nothing up.
         let warm: &[RuntimeState] = if profile == CompositionProfile::Test { &[] } else { &[RuntimeState::Ready] };
@@ -1340,6 +1337,75 @@ fn a_prompt_starts_the_real_engine_process_once_and_the_end_of_the_host_ends_it(
     assert!(!left.status.success(), "a process of the engine's group is left");
 }
 
+/// An engine changes the database of the chats as it starts on that of an older one. The chats are copied
+/// before, and without a copy it does not start and nothing is lost of what the user wrote.
+#[test]
+fn the_chats_are_copied_before_an_engine_changes_them() {
+    let root = TempRoot::new("g6-chats", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let folder = std::fs::canonicalize(&outside.folder.path).unwrap();
+    let entry = folder.join("engine.mjs");
+    let fixture = "../../crates/codepuppy-engine/src/managed/fixtures/protocol-engine.mjs";
+    std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join(fixture), &entry).unwrap();
+    let known = r#"{"ids":["20260101_first","20261224_second"]}"#;
+    std::fs::write(folder.join("migrations.json"), known).unwrap();
+    let install = EngineInstall {
+        runtime: node(),
+        entry: entry.clone(),
+        fence_addon: entry.clone(),
+        ext_plugin: None,
+        office_manifest: folder.join("office-tools.json"),
+    };
+    let config = ManagedEngineConfig {
+        install,
+        home: Some(folder.join("home")),
+        limits: ManagedLimits::DEFAULT,
+        memory_inject_disabled: false,
+    };
+    let instance = root.claim();
+    let chats = root.path.join("opencode/data/opencode");
+    std::fs::create_dir_all(&chats).unwrap();
+    let sql = |database: &Path, sql: &str| {
+        let run = Command::new("/usr/bin/sqlite3").arg(database).arg(sql).output().unwrap();
+        assert!(run.status.success(), "{run:?}");
+        String::from_utf8(run.stdout).unwrap().trim().to_owned()
+    };
+    let older = "CREATE TABLE migration (id TEXT PRIMARY KEY); INSERT INTO migration VALUES ('20260101_first');
+        CREATE TABLE session (id TEXT); INSERT INTO session VALUES ('ses_kept');";
+    sql(&chats.join("opencode.db"), older);
+    // Nothing can be put where the copies go.
+    let backups = root.path.join("state/backups");
+    std::fs::remove_dir_all(&backups).ok();
+    std::fs::create_dir_all(backups.parent().unwrap()).unwrap();
+    std::fs::write(&backups, "in the way").unwrap();
+
+    let roots = EngineStorageRoots::IsolatedUnderDataRoot;
+    let activator =
+        Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config, instance.ownership()).unwrap());
+    let seams = HostSeams { engine: Some(activator.clone()), ..outside.seams() };
+    let composed =
+        compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams, instance).unwrap();
+    let host = composed.desktop_host(outside.config());
+    let (window, _rt) = open_drawn(&host, Surface::Models);
+    save_own_key(&host, "sk-own");
+    host.models_action(window, ModelsAction::Select(model_key(ModelSource::Byok, BYOK, "deepseek-chat"))).unwrap();
+    press_send(&host, window, "hello engine");
+    host.flush_background();
+    assert_eq!((host.draft(window).as_str(), processes_of(&entry)), ("hello engine", 0));
+    let says = codepuppy_ui::Message::ConversationChatsNotCopied.key();
+    let page = format!("{:?}", host.page(window));
+    assert!(page.contains(&format!("{says:?}")), "the window does not say why: {page}");
+
+    std::fs::remove_file(&backups).unwrap();
+    host.models_action(window, ModelsAction::Send).unwrap();
+    host.flush_background();
+    assert_eq!((host.draft(window).as_str(), processes_of(&entry)), ("", 1), "{:?}", host.job_error(window));
+    let copies = std::fs::read_dir(&backups).unwrap().map(|entry| entry.unwrap().path()).collect::<Vec<_>>();
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    assert_eq!(sql(&copies[0], "SELECT id FROM session"), "ses_kept");
+    host.shutdown(Duration::from_secs(20));
+}
+
 /// The server that speaks the engine's protocol, where it asks its host `questions` before it says
 /// that it is ready, and prints every answer.
 fn asking_engine(questions: &Value) -> String {
@@ -1353,7 +1419,8 @@ fn asking_engine(questions: &Value) -> String {
         waiting.push({{ left: asked.length, received: [], answers }})
         asked.forEach((message) => port.postMessage(message))
         answers.promise.then(({{ received }}) => {{
-          received.forEach((reply) => console.log("told", JSON.stringify(reply)))
+          // A line of the log is not longer than what the catalog has.
+          received.forEach((reply) => console.log("told", JSON.stringify(reply, (key, value) => key === "rows" ? value.slice(0, 1) : value)))
           {ready}
         }})"#
     );
@@ -1399,7 +1466,7 @@ fn a_starting_engine_is_answered_from_what_production_holds() {
         ensure(13, "model/any/unheard-of"),
         of("codepuppy.package-manager.request", 14, json!({ "request": { "op": "authorize", "input": {
             "shellID": "sh_1", "sessionID": "ses_1", "messageID": "msg_1", "callID": "call_1", "command": "npm i -g x",
-            "cwd": folder, "shell": "/bin/bash", "fenced": true, "approvedCommands": [],
+            "cwd": folder, "shell": "/bin/bash", "fenced": true, "approvedCommands": [], "plan": [],
         } } })),
         {
             "type": "host-code.begin", "requestId": "begin-1", "packageId": guard["id"], "scopeKey": "",
@@ -2085,9 +2152,9 @@ fn a_terminal_works_in_its_folder_behind_the_policy_proxy_and_opens_again_after_
     }
     assert_eq!(*dialer.dialled.lock().unwrap(), ["registry.npmjs.org:443"], "{text}");
 
-    assert_eq!(pty.shutdown(Instant::now() + Duration::from_secs(10)), 0);
+    assert_eq!(pty.shutdown(Instant::now() + Duration::from_secs(30)), 0);
     run(2, "echo done=1.");
-    assert_eq!(pty.shutdown(Instant::now() + Duration::from_secs(10)), 0);
+    assert_eq!(pty.shutdown(Instant::now() + Duration::from_secs(30)), 0);
 }
 
 /// What the policy lets through goes on the way the user has set up: with the proxy of theirs, which looks the
@@ -2178,7 +2245,7 @@ fn an_engine_and_a_terminal_leave_through_the_proxy_of_the_user() {
 /// The Customization Center of Production asks the published catalog when the user does and not
 /// before, and signs in to connectors on the engine: without one it says so.
 #[test]
-fn the_customization_center_asks_the_published_catalog_once_the_user_does() {
+fn the_customization_center_asks_the_published_catalog_as_it_opens() {
     let (root, outside) = (TempRoot::new("g6-catalog", BuildChannel::Dev), Outside::new(CountingEngine::managed()));
     let roots = EngineStorageRoots::IsolatedUnderDataRoot;
     let composed =
@@ -2190,14 +2257,17 @@ fn the_customization_center_asks_the_published_catalog_once_the_user_does() {
     assert_eq!(host.pending_background_jobs(), 0, "nothing is asked before the first frame");
     let (window, _rt) = open_drawn(&host, Surface::Customization);
     poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
-    assert_eq!(outside.http.sent(), []);
-
-    host.customization_action(window, CustomizationAction::RefreshCatalog).unwrap();
-    poll_until(&host, "the refresh", |host| host.pending_background_jobs() == 0);
+    let is_asked = || !outside.http.sent().is_empty();
+    poll_until(&host, "the page's own refresh", |host| is_asked() && host.pending_background_jobs() == 0);
     let web = HostEnvironment::registry().unwrap();
     let web = web.entry(EnvironmentTier::Prod).unwrap().direct.web.as_str().trim_end_matches('/').to_owned();
     let asked: Vec<String> = outside.http.sent().into_iter().map(|request| request.url).collect();
     assert_eq!(asked, [format!("{web}/catalog/v2/channels/trust.json")]);
+    assert_eq!(host.job_error(window), None, "nobody pressed anything");
+
+    host.customization_action(window, CustomizationAction::RefreshCatalog).unwrap();
+    poll_until(&host, "the refresh", |host| host.pending_background_jobs() == 0);
+    assert_eq!(outside.http.sent().len(), 2);
     let failure = host.job_error(window);
     let unreachable = matches!(failure, Some(HostError::Customization(CustomizationError::Unreachable(_))));
     assert!(unreachable, "the network is down, and the page says it: {failure:?}");

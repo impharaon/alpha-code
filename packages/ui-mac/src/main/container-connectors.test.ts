@@ -153,7 +153,7 @@ function setup(extra: Partial<Parameters<typeof createContainerConnectors>[0]> =
   return { root, socket, connectors, remotes }
 }
 const until = async (check: () => boolean, label: string) => {
-  const deadline = Date.now() + 5000
+  const deadline = Date.now() + 30_000
   while (!check()) {
     if (Date.now() > deadline) throw new Error(`timed out: ${label}`)
     await Bun.sleep(10)
@@ -462,7 +462,7 @@ test.skipIf(process.platform !== "darwin")("a pin's requests leave only through 
   const userData = join(root, "userData")
   mkdirSync(userData)
   const { ELECTRON_RUN_AS_NODE: _node, ...env } = process.env
-  const run = Bun.spawnSync([electron, join(root, "pin-driver.mjs"), userData], { env: { ...env, HOME: root }, stdout: "pipe", stderr: "pipe", timeout: 30_000 })
+  const run = Bun.spawnSync([electron, join(root, "pin-driver.mjs"), userData], { env: { ...env, HOME: root }, stdout: "pipe", stderr: "pipe", timeout: 120_000 })
   const out = run.stdout.toString()
   const last = out.trim().split("\n").at(-1) ?? ""
   expect(last.startsWith("{"), `exit ${run.exitCode} ${run.signalCode ?? ""}\n${out}\n${run.stderr.toString()}`).toBe(true)

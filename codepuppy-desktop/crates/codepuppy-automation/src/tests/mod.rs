@@ -2,6 +2,7 @@
 //! manual clock and sequential ids.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod cloud;
 mod runner;
 mod schedule;
 
@@ -9,12 +10,15 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use codepuppy_contracts::entities::{AutomationId, CanonicalDirectory, MessageId, StagedPromptRef, TurnId};
+use codepuppy_contracts::entities::{
+    AutomationId, CanonicalDirectory, MessageId, PreviewResourceRef, StagedPromptRef, TurnId,
+};
 use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, UtcTimestamp};
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 
+use crate::local_time::LocalZone;
 use crate::{
     AutomationContext, AutomationEnginePort, AutomationStoragePort, EngineRefusal, StageRequest, StagedProbe,
     TurnOutcome, UnattendedRun, UnattendedRunsPort,
@@ -89,6 +93,8 @@ enum Item {
 #[derive(Default)]
 pub(crate) struct ModelEngine {
     items: Mutex<HashMap<MessageId, Item>>,
+    /// What it answers every run.
+    pub answer: Mutex<Option<String>>,
     stage_script: Mutex<VecDeque<StageScript>>,
     pub stages: Mutex<Vec<StageRequest>>,
     pub steers: AtomicUsize,
@@ -336,6 +342,10 @@ impl AutomationEnginePort for ModelEngine {
             },
         }
     }
+
+    fn report_text(&self, _: &StagedPromptRef, _: &PreviewResourceRef) -> Option<String> {
+        self.answer.lock().unwrap().clone()
+    }
 }
 
 /// Every port of one test.
@@ -344,6 +354,7 @@ pub(crate) struct Harness {
     pub engine: ModelEngine,
     pub clock: ManualClock,
     pub ids: SequentialIdMint,
+    pub zone: LocalZone,
 }
 
 impl Harness {
@@ -353,12 +364,13 @@ impl Harness {
             engine: ModelEngine::default(),
             clock: ManualClock::starting_at(UtcTimestamp::from_epoch_millis(millis)),
             ids: SequentialIdMint::default(),
+            zone: LocalZone::fixed(480),
         }
     }
 
     pub fn ctx(&self) -> AutomationContext<'_> {
         let (engine, storage) = (&self.engine, &self.storage);
-        AutomationContext { engine, unattended: engine, storage, ids: &self.ids, clock: &self.clock }
+        AutomationContext { engine, unattended: engine, storage, ids: &self.ids, clock: &self.clock, zone: &self.zone }
     }
 }
 

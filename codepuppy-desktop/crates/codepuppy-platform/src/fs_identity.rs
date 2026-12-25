@@ -203,20 +203,20 @@ pub fn contained_file(root: &Path, relative: &Path) -> io::Result<ContainedFile>
 
 /// Which file or directory `metadata`, read at the real path `canonical`, describes.
 #[cfg(unix)]
-fn identity_of(_canonical: &Path, metadata: &Metadata) -> io::Result<(u64, u64)> {
+pub(crate) fn identity_of(_canonical: &Path, metadata: &Metadata) -> io::Result<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     Ok((metadata.dev(), metadata.ino()))
 }
 
 /// Which file or directory `metadata`, read at the real path `canonical`, describes.
 #[cfg(windows)]
-fn identity_of(canonical: &Path, metadata: &Metadata) -> io::Result<(u64, u64)> {
+pub(crate) fn identity_of(canonical: &Path, metadata: &Metadata) -> io::Result<(u64, u64)> {
     use std::os::windows::fs::MetadataExt;
     Ok(identity_of_path(canonical, metadata.creation_time()))
 }
 
 #[cfg(not(any(unix, windows)))]
-fn identity_of(_canonical: &Path, _metadata: &Metadata) -> io::Result<(u64, u64)> {
+pub(crate) fn identity_of(_canonical: &Path, _metadata: &Metadata) -> io::Result<(u64, u64)> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "no stable directory identity on this platform"))
 }
 

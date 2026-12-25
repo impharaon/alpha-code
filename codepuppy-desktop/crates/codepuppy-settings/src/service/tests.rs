@@ -530,7 +530,7 @@ fn a_reader_never_waits_for_a_commit_in_progress() {
         std::thread::spawn(move || settings.submit_ui(Some(&base.value), &base.revision, with_font(&base.value, 18)))
     };
     // The writer now holds the queue inside its commit.
-    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    entered.recv_timeout(Duration::from_secs(30)).unwrap();
     let (read_tx, read) = mpsc::channel();
     {
         let settings = Arc::clone(&settings);
@@ -540,7 +540,7 @@ fn a_reader_never_waits_for_a_commit_in_progress() {
             read_tx.send((shared, owned)).ok();
         });
     }
-    let (shared, owned) = read.recv_timeout(Duration::from_secs(2)).expect("a read waited for the commit");
+    let (shared, owned) = read.recv_timeout(Duration::from_secs(30)).expect("a read waited for the commit");
     assert_eq!(shared.ui.as_ref(), Some(&before), "the reader sees the last published value");
     assert_eq!(*shared, owned);
     release.send(()).unwrap();

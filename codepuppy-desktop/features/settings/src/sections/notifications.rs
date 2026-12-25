@@ -1,7 +1,7 @@
 //! 通知: what the system tells while the window is not looked at, and the sounds.
 
 use codepuppy_contracts::settings::{NotificationSettings, SoundSettings};
-use codepuppy_ui::components::{Item, Select, SettingGroup, SettingRow};
+use codepuppy_ui::components::{Button, Item, Select, SettingGroup, SettingRow};
 use codepuppy_ui::{Message, Node, nodes};
 
 use crate::full::{FeatureAction, ViewProps};
@@ -19,7 +19,7 @@ pub enum AlertKind {
 impl AlertKind {
     pub const ALL: [AlertKind; 3] = [AlertKind::Agent, AlertKind::Permissions, AlertKind::Errors];
 
-    const fn notify_key(self) -> &'static str {
+    pub(crate) const fn notify_key(self) -> &'static str {
         match self {
             Self::Agent => "settings/notify-agent",
             Self::Permissions => "settings/notify-permissions",
@@ -44,7 +44,7 @@ impl AlertKind {
         }
     }
 
-    const fn sound_switch_key(self) -> &'static str {
+    pub(crate) const fn sound_switch_key(self) -> &'static str {
         match self {
             Self::Agent => "settings/sound-agent-enabled",
             Self::Permissions => "settings/sound-permissions-enabled",
@@ -69,11 +69,28 @@ impl AlertKind {
         }
     }
 
-    const fn sound_list_key(self) -> &'static str {
+    pub(crate) const fn sound_list_key(self) -> &'static str {
         match self {
             Self::Agent => "settings/sound-agent",
             Self::Permissions => "settings/sound-permissions",
             Self::Errors => "settings/sound-errors",
+        }
+    }
+
+    /// Command id of the button that plays the sound that is chosen.
+    pub const fn try_command(self) -> &'static str {
+        match self {
+            Self::Agent => "settings.sound.agent-try",
+            Self::Permissions => "settings.sound.permissions-try",
+            Self::Errors => "settings.sound.errors-try",
+        }
+    }
+
+    const fn try_key(self) -> &'static str {
+        match self {
+            Self::Agent => "settings/sound-agent-try",
+            Self::Permissions => "settings/sound-permissions-try",
+            Self::Errors => "settings/sound-errors-try",
         }
     }
 
@@ -85,7 +102,8 @@ impl AlertKind {
         }
     }
 
-    const fn notified(self, notifications: &NotificationSettings) -> bool {
+    /// Whether the user wants a notice of it.
+    pub const fn notified(self, notifications: &NotificationSettings) -> bool {
         match self {
             Self::Agent => notifications.agent,
             Self::Permissions => notifications.permissions,
@@ -93,7 +111,8 @@ impl AlertKind {
         }
     }
 
-    const fn sound_enabled(self, sounds: &SoundSettings) -> bool {
+    /// Whether they want to hear of it.
+    pub const fn sound_enabled(self, sounds: &SoundSettings) -> bool {
         match self {
             Self::Agent => sounds.agent_enabled,
             Self::Permissions => sounds.permissions_enabled,
@@ -101,7 +120,8 @@ impl AlertKind {
         }
     }
 
-    fn sound(self, sounds: &SoundSettings) -> &str {
+    /// The sound that is chosen for it.
+    pub fn sound(self, sounds: &SoundSettings) -> &str {
         match self {
             Self::Agent => &sounds.agent,
             Self::Permissions => &sounds.permissions,
@@ -113,6 +133,11 @@ impl AlertKind {
 pub(super) fn contents() -> Vec<Message> {
     let sounds = AlertKind::ALL.into_iter().map(AlertKind::sound_list_message);
     AlertKind::ALL.into_iter().map(AlertKind::notify_message).chain(sounds).collect()
+}
+
+/// The controls whose rows say how their last change went.
+pub(super) fn saving_rows() -> impl Iterator<Item = &'static str> {
+    AlertKind::ALL.into_iter().flat_map(|kind| [kind.notify_key(), kind.sound_switch_key(), kind.sound_list_key()])
 }
 
 /// The sounds offered, and after them the one that is saved when it is none of them.
@@ -127,14 +152,14 @@ fn sounds_with(offered: &[String], saved: &str) -> Vec<String> {
 pub(super) fn cards(props: &ViewProps) -> Vec<Node> {
     let Some(ui) = &props.settings else { return Vec::new() };
     let notified = AlertKind::ALL.into_iter().map(|kind| {
-        let is_on = kind.notified(&ui.notifications);
-        SettingRow::switch(kind.notify_key(), kind.notify_message(), is_on, kind.notify_command()).into()
+        let (key, is_on) = (kind.notify_key(), kind.notified(&ui.notifications));
+        props.saving(key, SettingRow::switch(key, kind.notify_message(), is_on, kind.notify_command())).into()
     });
     let mut sounds = Vec::new();
     for kind in AlertKind::ALL {
-        let is_on = kind.sound_enabled(&ui.sounds);
-        let (key, words) = (kind.sound_switch_key(), kind.sound_switch_message());
-        sounds.push(SettingRow::switch(key, words, is_on, kind.sound_command()).into());
+        let (key, is_on) = (kind.sound_switch_key(), kind.sound_enabled(&ui.sounds));
+        let row = SettingRow::switch(key, kind.sound_switch_message(), is_on, kind.sound_command());
+        sounds.push(props.saving(key, row).into());
         let saved = kind.sound(&ui.sounds);
         let offered = sounds_with(&props.sound_options, saved);
         let chosen = offered.iter().position(|sound| sound == saved);
@@ -142,11 +167,15 @@ pub(super) fn cards(props: &ViewProps) -> Vec<Node> {
             let is_offered = props.sound_options.contains(&sound);
             Item::new(sound).enabled(is_offered)
         });
-        let words = kind.sound_list_message();
-        let list = Select::new(kind.sound_list_key(), words, offered, chosen).label_hidden().width(200).enabled(is_on);
-        sounds.push(
-            SettingRow::new(format!("{}:row", kind.sound_list_key()), words).nested().control(nodes![list]).into(),
-        );
+        let (key, words) = (kind.sound_list_key(), kind.sound_list_message());
+        let list = Select::new(key, words, offered, chosen).label_hidden().width(200).enabled(is_on);
+        let mut control = nodes![list];
+        if props.can_try_sounds {
+            let play = Button::new(kind.try_key(), Message::SettingsSoundTry).sm().press(kind.try_command());
+            control.push(play.enabled(!saved.is_empty()).into());
+        }
+        let row = SettingRow::new(format!("{key}:row"), words).nested().control(control);
+        sounds.push(props.saving(key, row).into());
     }
     nodes![
         SettingGroup::new("settings/notified", Message::SettingsGroupNotifications).children(notified.collect()),
@@ -161,6 +190,8 @@ pub(super) fn command(props: &ViewProps, id: &str) -> Option<FeatureAction> {
             Some(FeatureAction::SetNotification(kind, !kind.notified(&ui.notifications)))
         } else if kind.sound_command() == id {
             Some(FeatureAction::SetSoundEnabled(kind, !kind.sound_enabled(&ui.sounds)))
+        } else if kind.try_command() == id && props.can_try_sounds && !kind.sound(&ui.sounds).is_empty() {
+            Some(FeatureAction::TrySound(kind))
         } else {
             None
         }

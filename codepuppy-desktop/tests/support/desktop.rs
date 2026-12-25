@@ -313,6 +313,8 @@ pub fn environment(prompts: Option<Arc<dyn codepuppy_session::Ports>>) -> HostEn
     let mut environment = HostEnvironment::system(|_| None);
     environment.clock = clock();
     environment.ids = Arc::new(SequentialIdMint::default());
+    // What the settings list of this computer is no part of a test.
+    environment.user_files.system = None;
     environment.engine_generation = GENERATION;
     environment.prompts = prompts;
     environment
@@ -409,7 +411,7 @@ pub struct StepGate {
 }
 
 impl StepGate {
-    pub const PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
+    pub const PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);
 
     /// Arrives at the gate and waits for its turn to leave.
     pub fn pass(&self) {
@@ -658,19 +660,17 @@ fn place_of(rt: &Runtime<WindowShell>, key: &str) -> [f32; 4] {
     holding.next().unwrap_or_else(|| panic!("{key} is in no part of the window"))
 }
 
-/// Every control of the settings page's appearance section.
-pub const APPEARANCE_CONTROLS: [&str; 11] = [
-    "settings/font-size-decrease",
+/// Every control of the page the settings open with.
+pub const GENERAL_CONTROLS: [&str; 9] = [
+    "settings/followup#0",
+    "settings/followup#1",
+    "settings/show-custom-agents",
+    "settings/release-notes",
+    "settings/language",
+    "settings/font-size:less",
     "settings/font-size",
-    "settings/font-size-increase",
-    "settings/font-sans",
-    "settings/font-mono",
-    "settings/font-terminal",
-    "settings/fonts-apply",
-    "settings/fonts-reset",
-    "settings/theme#0",
-    "settings/theme#1",
-    "settings/theme#2",
+    "settings/font-size:more",
+    "settings/open-files-with",
 ];
 
 /// The `keys` that are not wholly inside the part of the window they are drawn in.

@@ -7,6 +7,7 @@
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use super::SystemFailure;
 use super::new_file::put_in_place;
@@ -43,21 +44,24 @@ pub enum CommandLineState {
     Taken(PathBuf),
 }
 
+/// The `PATH` of a terminal, as it is now.
+type SearchPath = Arc<dyn Fn() -> String + Send + Sync>;
+
 /// The script in the folder for the programs of one user.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct CommandLineTool {
     bundle: Option<PathBuf>,
     folder: PathBuf,
-    search_path: String,
+    search_path: SearchPath,
 }
 
 impl CommandLineTool {
-    /// `program` is the running application, `folder` is `~/.local/bin` and `search_path` the `PATH` of a
-    /// terminal.
-    pub fn new(program: &Path, folder: PathBuf, search_path: String) -> Self {
+    /// `program` is the running application, `folder` is `~/.local/bin` and `search_path` says the `PATH` of a
+    /// terminal, which nobody asks for while there is no command.
+    pub fn new(program: &Path, folder: PathBuf, search_path: impl Fn() -> String + Send + Sync + 'static) -> Self {
         let is_bundle = |part: &&Path| part.extension().is_some_and(|extension| extension == "app");
         let bundle = program.ancestors().find(is_bundle).filter(|_| host_target() == HostTarget::MacOs);
-        Self { bundle: bundle.map(Path::to_path_buf), folder, search_path }
+        Self { bundle: bundle.map(Path::to_path_buf), folder, search_path: Arc::new(search_path) }
     }
 
     fn file(&self) -> PathBuf {
@@ -95,7 +99,7 @@ impl CommandLinePort for CommandLineTool {
         match there.filter(|text| text.lines().any(|line| line == MARKER)) {
             None => Ok(CommandLineState::Taken(file)),
             Some(ours) if ours == script && is_runnable(&file) => {
-                let on_path = std::env::split_paths(&self.search_path).any(|folder| folder == self.folder);
+                let on_path = std::env::split_paths(&(self.search_path)()).any(|folder| folder == self.folder);
                 Ok(CommandLineState::Ready { file, on_path })
             }
             Some(_) => Ok(CommandLineState::Broken),
@@ -170,7 +174,9 @@ mod tests {
 
         fn tool(&self, application: &str) -> CommandLineTool {
             let search_path = format!("/usr/bin:{}", self.folder().display());
-            CommandLineTool::new(&self.0.join(application).join("Contents/MacOS/x"), self.folder(), search_path)
+            CommandLineTool::new(&self.0.join(application).join("Contents/MacOS/x"), self.folder(), move || {
+                search_path.clone()
+            })
         }
 
         fn allow(&self, file: &Path, mode: u32) {
@@ -199,7 +205,7 @@ mod tests {
         assert_eq!(tool.state(), Ok(CommandLineState::Broken), "it cannot be run");
         tool.install().unwrap();
         assert_eq!(tool.state(), ready);
-        let elsewhere = CommandLineTool { search_path: String::from("/usr/bin:/bin"), ..tool.clone() };
+        let elsewhere = CommandLineTool { search_path: Arc::new(|| String::from("/usr/bin:/bin")), ..tool.clone() };
         assert_eq!(elsewhere.state(), Ok(CommandLineState::Ready { file, on_path: false }));
         tool.remove().unwrap();
         tool.remove().unwrap();
@@ -223,7 +229,7 @@ mod tests {
         home.allow(&home.folder(), 0o500);
         assert_eq!(tool.install(), Err(SystemFailure::NotPermitted));
         home.allow(&home.folder(), 0o700);
-        let bare = CommandLineTool::new(&home.0.join("target/debug/x"), home.folder(), String::new());
+        let bare = CommandLineTool::new(&home.0.join("target/debug/x"), home.folder(), String::new);
         assert_eq!(bare.state(), Err(SystemFailure::Unsupported), "no bundle to open");
     }
 

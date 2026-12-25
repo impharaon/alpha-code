@@ -6,6 +6,7 @@ mod activity;
 mod envelope;
 mod jobs;
 mod limits;
+mod schedules;
 mod tools;
 mod video_archive;
 mod video_request;

@@ -88,7 +88,7 @@ function candidate(name: string, buildId: BuildId = "native267", other: Other = 
   write(join(bundle, "Contents/Info.plist"), (other.identity ?? ((plist: string) => plist))(infoPlist(CHANNEL, other.plist ?? VERSION)))
   // The engines of two builds are not the same files.
   for (const file of [...Object.values(ENGINE_FILES), "node/LICENSE", "assets/web-tree-sitter/tree-sitter.wasm"]) write(engine(file), `${file} of ${buildId}\n`)
-  for (const file of [ENGINE_FILES.node, ENGINE_FILES.fence, ...(BUILDS[buildId] === "rust" ? [RUST_SDK_MODULE] : [])]) cpSync(program("arm64"), engine(file))
+  for (const file of [ENGINE_FILES.node, ENGINE_FILES.fence, ENGINE_FILES.packages, ...(BUILDS[buildId] === "rust" ? [RUST_SDK_MODULE] : [])]) cpSync(program("arm64"), engine(file))
   other.made?.(bundle)
   const sourceCommit = git("rev-parse", "HEAD").trim()
   const made = runtimeManifest(engineDirectory(bundle), { version: other.runtime ?? VERSION, buildId, sourceCommit, node: NODE_VERSION, engine: ENGINE_VERSION })

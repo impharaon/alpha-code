@@ -204,7 +204,7 @@ impl HostCore {
         }
         self.kernel.redraw();
         let epoch = self.account.epoch();
-        let asked = self.account_desk().map_err(drop).and_then(|desk| {
+        let asked = self.free_cloud_desk().map_err(drop).and_then(|desk| {
             let ask = move |desk: &CloudDesk| AccountAnswer::to(what, desk);
             let job = cloud_job(None, desk, ask, move |_: &mut Own<'_, AccountScope>, effects, answer| {
                 effects.settle(AccountEffect::Said { epoch, answer });

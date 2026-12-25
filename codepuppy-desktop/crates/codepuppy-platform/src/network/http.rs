@@ -30,6 +30,8 @@ const MAX_HEAD_BYTES: usize = 64 * 1024;
 pub enum HttpVerb {
     Get,
     Post,
+    Patch,
+    Delete,
 }
 
 impl HttpVerb {
@@ -37,6 +39,8 @@ impl HttpVerb {
         match self {
             Self::Get => "GET",
             Self::Post => "POST",
+            Self::Patch => "PATCH",
+            Self::Delete => "DELETE",
         }
     }
 }

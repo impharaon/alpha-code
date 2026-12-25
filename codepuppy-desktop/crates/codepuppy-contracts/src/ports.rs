@@ -1,7 +1,7 @@
 //! Deterministic time and identifier ports (E6). Domains never read the ambient clock,
 //! environment or home directory; the composition root injects these ports.
 
-use std::sync::atomic::{AtomicI16, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use crate::entities::{IdError, MessageId, PartId, RequestId, SessionId, WindowId};
@@ -30,16 +30,10 @@ pub trait ClockPort: Send + Sync {
     fn now_utc(&self) -> UtcTimestamp;
     fn monotonic(&self) -> MonotonicInstant;
 
-    /// How many minutes the clock on the wall is ahead of UTC now, as the operating system says it; `None`
-    /// when it does not. Asking takes a moment: never on the thread that draws.
-    fn read_local_offset(&self) -> Option<i16> {
-        None
-    }
-
-    /// The same for each of `moments`: a country that turns its clocks twice a year has two answers. Without
-    /// more to go by it is that of now.
-    fn read_local_offsets(&self, moments: &[UtcTimestamp]) -> Option<Vec<i16>> {
-        self.read_local_offset().map(|offset| vec![offset; moments.len()])
+    /// How many seconds the clock on the user's wall is ahead of UTC at `at`, daylight saving included, as
+    /// the operating system says it: never on the thread that draws.
+    fn local_offset_seconds(&self, _at: UtcTimestamp) -> i32 {
+        0
     }
 }
 
@@ -58,9 +52,10 @@ pub trait IdMintPort: Send + Sync {
 pub struct ManualClock {
     wall_millis: AtomicI64,
     monotonic_nanos: AtomicU64,
-    local_offset: AtomicI16,
-    /// The moments the clock on the wall is turned at, in their order, and how far ahead of UTC it is from then on.
-    turned: Mutex<Vec<(UtcTimestamp, i16)>>,
+    local_offset: AtomicI32,
+    /// The moments the clock on the wall is turned at, in their order, and how many seconds it is ahead of UTC from
+    /// then on.
+    turned: Mutex<Vec<(UtcTimestamp, i32)>>,
 }
 
 impl ManualClock {
@@ -75,19 +70,13 @@ impl ManualClock {
     }
 
     /// Takes the clock on the wall to a place that is `minutes` ahead of UTC.
-    pub fn move_to_offset(&self, minutes: i16) {
-        self.local_offset.store(minutes, Ordering::SeqCst);
+    pub fn move_to_offset(&self, minutes: i32) {
+        self.local_offset.store(minutes.saturating_mul(60), Ordering::SeqCst);
     }
 
     /// Has the clock on the wall turned at `moment`, after those before: from then on it is `minutes` ahead of UTC.
-    pub fn turn_at(&self, moment: UtcTimestamp, minutes: i16) {
-        self.turned.lock().unwrap_or_else(PoisonError::into_inner).push((moment, minutes));
-    }
-
-    fn offset_at(&self, moment: UtcTimestamp) -> i16 {
-        let turned = self.turned.lock().unwrap_or_else(PoisonError::into_inner);
-        let last = turned.iter().rfind(|(at, _)| *at <= moment);
-        last.map_or_else(|| self.local_offset.load(Ordering::SeqCst), |(_, minutes)| *minutes)
+    pub fn turn_at(&self, moment: UtcTimestamp, minutes: i32) {
+        self.turned.lock().unwrap_or_else(PoisonError::into_inner).push((moment, minutes.saturating_mul(60)));
     }
 }
 
@@ -100,12 +89,10 @@ impl ClockPort for ManualClock {
         MonotonicInstant::from_nanos(self.monotonic_nanos.load(Ordering::SeqCst))
     }
 
-    fn read_local_offset(&self) -> Option<i16> {
-        Some(self.offset_at(self.now_utc()))
-    }
-
-    fn read_local_offsets(&self, moments: &[UtcTimestamp]) -> Option<Vec<i16>> {
-        Some(moments.iter().map(|moment| self.offset_at(*moment)).collect())
+    fn local_offset_seconds(&self, at: UtcTimestamp) -> i32 {
+        let turned = self.turned.lock().unwrap_or_else(PoisonError::into_inner);
+        let last = turned.iter().rfind(|(since, _)| *since <= at);
+        last.map_or_else(|| self.local_offset.load(Ordering::SeqCst), |(_, seconds)| *seconds)
     }
 }
 

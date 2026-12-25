@@ -6,7 +6,10 @@ use std::collections::BTreeMap;
 
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_contracts::settings::{CodePuppySettings, EndpointOverridesV1, TitlebarPosition};
-use codepuppy_ui::components::{Banner, Button, Component, InlineNotice, NumberStepper, Segmented, Select, SettingRow};
+use codepuppy_ui::components::{
+    Banner, Button, Component, IconButton, InlineNotice, Mark, NumberStepper, Segmented, Select, SettingRow,
+    ShortcutField, Status, StatusMark, Switch,
+};
 use codepuppy_ui::host::{Cx, El, ElementInfo, Env, Key, KeyEvent, KeyPlatform, Mods, Runtime};
 use codepuppy_ui::{
     ChoiceLabel, DesktopTheme, I18nCatalog, Locale, Node, RenderContext, ShortcutReport, ThemeChoice, UiIntent,
@@ -14,7 +17,7 @@ use codepuppy_ui::{
 };
 
 use super::*;
-use crate::{DocumentHealth, NO_OS_SANDBOX, SAVED_RULES};
+use crate::{DocumentHealth, NO_OS_SANDBOX, SAVED_RULES, ShortcutProblem, shortcut_taken_by};
 
 /// The hint beside the folders that were allowed for good.
 const FOLDER_RULE_HINT: &str = "settings/folder-rule-hint";
@@ -26,6 +29,7 @@ fn settings() -> CodePuppySettings {
     ui.models.new_chat = String::from("gone-byok/old");
     ui.keybinds = BTreeMap::from([
         (String::from("theme.toggle"), String::from("mod+shift+t")),
+        (String::from("rail.toggle"), String::from("mod+shift+r")),
         (String::from("terminal.toggle"), String::from("mod+j")),
     ]);
     ui
@@ -35,9 +39,23 @@ fn settings() -> CodePuppySettings {
 /// edit that writes a sibling field shows up against one of the two.
 fn inverted() -> CodePuppySettings {
     let mut ui = settings();
-    for toggle in GeneralToggle::ALL {
-        let on = toggle.get(&ui.general);
-        assert!(FeatureAction::SetGeneral(toggle, !on).edit_ui(&mut ui));
+    let general = &mut ui.general;
+    for on in [
+        &mut general.auto_save,
+        &mut general.release_notes,
+        &mut general.show_file_tree,
+        &mut general.show_navigation,
+        &mut general.show_search,
+        &mut general.show_status,
+        &mut general.show_terminal,
+        &mut general.show_reasoning_summaries,
+        &mut general.shell_tool_parts_expanded,
+        &mut general.edit_tool_parts_expanded,
+        &mut general.show_session_progress_bar,
+        &mut general.show_custom_agents,
+        &mut general.should_display_tabs_toast,
+    ] {
+        *on = !*on;
     }
     ui.general.followup = PromptDelivery::Steer;
     ui.general.mobile_titlebar_position = TitlebarPosition::Bottom;
@@ -67,6 +85,10 @@ fn rule(action: &str, resource: &str) -> SavedRuleView {
     SavedRuleView { action: action.to_owned(), resource: resource.to_owned() }
 }
 
+fn editor(id: &str, name: &str) -> EditorChoice {
+    EditorChoice { id: id.to_owned(), name: name.to_owned(), icon: None }
+}
+
 fn props(section: SettingsSectionTab) -> ViewProps {
     let ui = settings();
     let shortcuts = ShortcutReport::new(&ui.keybinds, KeyPlatform::Mac);
@@ -74,6 +96,9 @@ fn props(section: SettingsSectionTab) -> ViewProps {
         section,
         health: DocumentHealth::Healthy,
         settings: Some(ui),
+        saves: BTreeMap::new(),
+        language: Locale::ZhCn,
+        editors: vec![editor("com.microsoft.VSCode", "Visual Studio Code"), editor("com.example.editor", "Example")],
         endpoints: Some(EndpointOverridesV1 {
             platform: Some(String::from("https://relay.example.test")),
             ..Default::default()
@@ -91,11 +116,18 @@ fn props(section: SettingsSectionTab) -> ViewProps {
         saved_rules: vec![rule("shell", "cargo test"), rule("external_directory", "/Users/a/图/*")],
         os_sandbox: false,
         keychain: false,
+        export: StartedView::default(),
+        restart: StartedView::default(),
+        problems: Vec::new(),
         clearing: false,
+        version: VersionView::default(),
+        has_wsl: false,
         last_error: None,
         unsaved_scheme: None,
         sound_options: vec![String::from("staplebops-01"), String::from("staplebops-02"), String::from("nope-03")],
+        can_try_sounds: true,
         shortcuts,
+        recording: None,
         text_drafts: BTreeMap::new(),
         composing: None,
     }
@@ -152,35 +184,19 @@ fn changed_fields(a: &CodePuppySettings, b: &CodePuppySettings) -> Vec<&'static 
     changed
 }
 
-/// The fields a document action may change (one, except the font reset that clears the font
-/// group), or `None` for an action that does not edit the `ui` section.
-fn expected_field(action: &FeatureAction) -> Option<Vec<&'static str>> {
+/// The field a document action may change, or `None` for an action that does not edit the `ui` section.
+fn expected_field(action: &FeatureAction) -> Option<&'static str> {
     use FeatureAction as A;
-    let field = match action {
+    Some(match action {
         A::SetGeneral(toggle, _) => match toggle {
-            GeneralToggle::AutoSave => "general.auto_save",
             GeneralToggle::ReleaseNotes => "general.release_notes",
-            GeneralToggle::ShowFileTree => "general.show_file_tree",
-            GeneralToggle::ShowNavigation => "general.show_navigation",
-            GeneralToggle::ShowSearch => "general.show_search",
-            GeneralToggle::ShowStatus => "general.show_status",
-            GeneralToggle::ShowTerminal => "general.show_terminal",
-            GeneralToggle::ShowReasoningSummaries => "general.show_reasoning_summaries",
-            GeneralToggle::ShellToolPartsExpanded => "general.shell_tool_parts_expanded",
-            GeneralToggle::EditToolPartsExpanded => "general.edit_tool_parts_expanded",
-            GeneralToggle::ShowSessionProgressBar => "general.show_session_progress_bar",
             GeneralToggle::ShowCustomAgents => "general.show_custom_agents",
-            GeneralToggle::ShouldDisplayTabsToast => "general.should_display_tabs_toast",
         },
         A::SetFollowup(_) => "general.followup",
         A::SetOpenFilesWith(_) => "general.open_files_with",
         A::SetFontSize(_) => "appearance.font_size",
-        A::SetFont(FontSlot::Sans, _) => "appearance.sans",
-        A::SetFont(FontSlot::Mono, _) => "appearance.mono",
-        A::ResetFonts => return Some(vec!["appearance.mono", "appearance.sans", "appearance.terminal"]),
-        A::SetFont(FontSlot::Terminal, _) => "appearance.terminal",
         A::SetTheme(_) => "appearance.color_scheme",
-        A::ResetKeybinds => "keybinds",
+        A::SetShortcut(..) | A::ResetKeybinds => "keybinds",
         A::SetMemoryInject(_) => "memory.inject",
         A::SetMemoryMaxItems(_) => "memory.max_items",
         A::SetNotification(AlertKind::Agent, _) => "notifications.agent",
@@ -192,22 +208,11 @@ fn expected_field(action: &FeatureAction) -> Option<Vec<&'static str>> {
         A::SetSound(AlertKind::Agent, _) => "sounds.agent",
         A::SetSound(AlertKind::Permissions, _) => "sounds.permissions",
         A::SetSound(AlertKind::Errors, _) => "sounds.errors",
-        A::ApplyText(fields) => {
-            let mut changed: Vec<&'static str> = fields
-                .iter()
-                .filter_map(|(field, _)| match field {
-                    SettingsTextField::OpenFilesWith => Some("general.open_files_with"),
-                    SettingsTextField::FontSize => Some("appearance.font_size"),
-                    SettingsTextField::Font(FontSlot::Sans) => Some("appearance.sans"),
-                    SettingsTextField::Font(FontSlot::Mono) => Some("appearance.mono"),
-                    SettingsTextField::Font(FontSlot::Terminal) => Some("appearance.terminal"),
-                    SettingsTextField::Endpoint(_) | SettingsTextField::Memory | SettingsTextField::Capability => None,
-                })
-                .collect();
-            changed.sort_unstable();
-            return (!changed.is_empty()).then_some(changed);
-        }
         A::SelectSection(_)
+        | A::SetLanguage(_)
+        | A::RecordShortcut(_)
+        | A::TrySound(_)
+        | A::ApplyText(_)
         | A::SaveMemory(_)
         | A::ReloadMemory
         | A::ConfirmMemoryCandidate(_)
@@ -215,12 +220,19 @@ fn expected_field(action: &FeatureAction) -> Option<Vec<&'static str>> {
         | A::SetEndpoint(..)
         | A::ResetEndpoints
         | A::SaveCapability(_)
+        | A::OpenCapabilityFile
         | A::RevokeRule(_)
+        | A::ExportLogs
+        | A::RestartEngine
+        | A::SolveProblem(_)
+        | A::CheckForUpdates
+        | A::CopyVersion
         | A::ClearCredentials
         | A::ClearData
-        | A::Repair => return None,
-    };
-    Some(vec![field])
+        | A::Repair
+        | A::Reload
+        | A::Retry(_) => return None,
+    })
 }
 
 /// Every intent a rendered control of `node` can raise, with whether the control is enabled.
@@ -251,6 +263,8 @@ fn intents(node: &Node, out: &mut Vec<(UiIntent, bool)>) {
                     choices(segments.key.as_str(), segments.items.len(), &|index| segments.items[index].is_usable())
                 }
                 Component::NumberStepper(stepper) => choices(stepper.key.as_str(), 40, &|_| stepper.is_usable()),
+                Component::ShortcutField(field) => out.push((field.press.unwrap(), true)),
+                Component::IconButton(button) => out.push((button.press.unwrap(), button.is_usable())),
                 Component::Button(button) => out.push((button.press.unwrap(), button.is_usable())),
                 Component::Switch(switch) => out.push((switch.press.unwrap(), switch.is_usable())),
                 _ => {}
@@ -348,15 +362,13 @@ fn every_enabled_control_dispatches_an_action_that_edits_only_its_own_field() {
                 let mut after = before.clone();
                 let edited = action.edit_ui(&mut after);
                 match expected_field(&action) {
-                    Some(fields) => {
+                    Some(field) => {
                         assert!(edited, "{action:?} edits nothing");
                         let changed = changed_fields(&before, &after);
                         // Writing the value a field already has changes nothing; anything else
-                        // changes only the named fields.
-                        assert!(changed.iter().all(|field| fields.contains(field)), "{action:?} changed {changed:?}");
-                        if let Some(field) = fields.first() {
-                            seen_groups.insert(field.split('.').next().unwrap_or(field).to_owned());
-                        }
+                        // changes only the named field.
+                        assert!(changed.iter().all(|changed| *changed == field), "{action:?} changed {changed:?}");
+                        seen_groups.insert(field.split('.').next().unwrap_or(field).to_owned());
                     }
                     None => {
                         assert!(!edited, "{action:?} must not edit the ui section");
@@ -388,16 +400,16 @@ fn toggles_flip_the_committed_value_and_lists_pick_their_row() {
     }
     let choose = |props: &ViewProps, listbox, index| intent_action(props, UiIntent::Choose { listbox, index });
     assert_eq!(choose(&props, "settings/followup", 1), Some(FeatureAction::SetFollowup(PromptDelivery::Steer)));
-    assert_eq!(
-        intent_action(&props, UiIntent::Command("settings.open-files-with.reset")),
-        Some(FeatureAction::SetOpenFilesWith(String::new()))
-    );
-    let appearance = props_for(SettingsSectionTab::Appearance);
-    for (command, size) in [("settings.font-size.decrease", 13), ("settings.font-size.increase", 15)] {
-        assert_eq!(intent_action(&appearance, UiIntent::Command(command)), Some(FeatureAction::SetFontSize(size)));
+    for (index, id) in [(0, ""), (1, "com.microsoft.VSCode"), (2, "com.example.editor")] {
+        let picked = Some(FeatureAction::SetOpenFilesWith(String::from(id)));
+        assert_eq!(choose(&props, "settings/open-files-with", index), picked);
     }
+    assert_eq!(choose(&props, "settings/open-files-with", 3), None);
+    for (index, locale) in Locale::ALL.into_iter().enumerate() {
+        assert_eq!(choose(&props, "settings/language", index), Some(FeatureAction::SetLanguage(locale)));
+    }
+    let appearance = props_for(SettingsSectionTab::Appearance);
     assert_eq!(choose(&appearance, "settings/theme", 2), Some(FeatureAction::SetTheme(ThemeChoice::System)));
-    assert_eq!(intent_action(&appearance, UiIntent::Command("settings.fonts.reset")), Some(FeatureAction::ResetFonts));
     let sounds = props_for(SettingsSectionTab::Notifications);
     assert_eq!(
         choose(&sounds, "settings/sound-errors", 1),
@@ -407,6 +419,11 @@ fn toggles_flip_the_committed_value_and_lists_pick_their_row() {
         intent_action(&sounds, UiIntent::Command("settings.sound.errors-enabled")),
         Some(FeatureAction::SetSoundEnabled(AlertKind::Errors, false))
     );
+    let try_it = |props: &ViewProps| intent_action(props, UiIntent::Command("settings.sound.errors-try"));
+    assert_eq!(try_it(&sounds), Some(FeatureAction::TrySound(AlertKind::Errors)));
+    let silent = ViewProps { can_try_sounds: false, ..sounds };
+    assert_eq!(try_it(&silent), None);
+    assert!(view(&silent).find("settings/sound-errors-try").is_none(), "nothing here could play it");
     let notifications = props_for(SettingsSectionTab::Notifications);
     assert_eq!(
         intent_action(&notifications, UiIntent::Command("settings.notify.errors")),
@@ -447,52 +464,87 @@ fn landed(props: &ViewProps, action: &FeatureAction) -> ViewProps {
 }
 
 #[test]
-fn every_font_size_from_eight_to_seventy_two_can_be_stepped_to_and_typed() {
-    let mut props = props(SettingsSectionTab::Appearance);
-    let step = |props: &ViewProps, command| intent_action(props, UiIntent::Command(command));
-    let enabled = |props: &ViewProps, key| view(props).component::<Button>(key).unwrap().is_usable();
-    let shown = |props: &ViewProps| match view(props).find("settings/font-size") {
-        Some(Node::TextInput { value, editable: true, .. }) => value.clone(),
-        other => panic!("no font size field: {other:?}"),
-    };
-
-    // Up from the smallest size to the largest and back, one press at a time.
-    props.settings.as_mut().unwrap().appearance.font_size = 8;
-    assert!(!enabled(&props, "settings/font-size-decrease"));
-    assert_eq!(step(&props, "settings.font-size.decrease"), None);
-    for size in 9..=72 {
-        let action = step(&props, "settings.font-size.increase").unwrap();
-        assert_eq!(action, FeatureAction::SetFontSize(size));
-        props = landed(&props, &action);
-        assert_eq!(shown(&props), size.to_string());
-    }
-    assert!(!enabled(&props, "settings/font-size-increase"));
-    assert_eq!(step(&props, "settings.font-size.increase"), None);
-    for size in (8..=71).rev() {
-        let action = step(&props, "settings.font-size.decrease").unwrap();
-        assert_eq!(action, FeatureAction::SetFontSize(size));
-        props = landed(&props, &action);
-    }
-
-    // Typed, with Return and with the section's button.
+fn every_font_size_from_eight_to_seventy_two_can_be_set() {
+    let mut props = props(SettingsSectionTab::General);
+    let shown = |props: &ViewProps| view(props).component::<NumberStepper>("settings/font-size").unwrap().value;
+    let set =
+        |props: &ViewProps, index| intent_action(props, UiIntent::Choose { listbox: "settings/font-size", index });
     for size in 8..=72_u32 {
-        let action = SettingsTextField::FontSize.apply(size.to_string()).unwrap();
-        assert_eq!(landed(&props, &action).settings.unwrap().appearance.font_size, size);
+        let action = FeatureAction::SetFontSize(size);
+        assert_eq!(set(&props, usize::try_from(size).unwrap() - 8), Some(action.clone()), "size {size}");
+        props = landed(&props, &action);
+        assert_eq!(shown(&props), i32::try_from(size).unwrap());
     }
-    props.text_drafts.insert(SettingsTextField::FontSize, String::from("17"));
-    let action = step(&props, "settings.fonts.apply").unwrap();
-    assert_eq!(landed(&props, &action).settings.unwrap().appearance.font_size, 17);
+    assert_eq!(set(&props, 65), None);
+}
 
-    // A step goes on from the size shown; from the committed one when no size is typed.
-    assert_eq!(step(&props, "settings.font-size.increase"), Some(FeatureAction::SetFontSize(18)));
-    for text in ["", "7", "73", "abc"] {
-        props.text_drafts.insert(SettingsTextField::FontSize, String::from(text));
-        assert_eq!(shown(&props), text);
-        assert_eq!(step(&props, "settings.font-size.increase"), Some(FeatureAction::SetFontSize(9)), "{text:?}");
-        let mut ui = props.settings.clone().unwrap();
-        let typed = SettingsTextField::FontSize.apply(String::from(text)).unwrap();
-        assert!(!typed.edit_ui(&mut ui), "{text:?} is no font size");
-        assert_eq!(Some(ui), props.settings);
+/// Everything 常规 shows, in the order and the words of the released page (`sections-personal.tsx`).
+#[test]
+fn the_general_page_has_the_rows_of_the_released_one() {
+    let mut props = props(SettingsSectionTab::General);
+    props.editors[0].icon = Some(Picture { width: 1, height: 1, rgba: [0_u8; 4].into() });
+    let tree = view(&props);
+    let rt = runtime(tree.clone(), Locale::ZhCn);
+    let rows: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter(|info| info.key.as_deref().is_some_and(|key| key.ends_with(":row")))
+        .filter_map(|info| info.label)
+        .collect();
+    let released = ["回答进行中继续发送", "显示自定义助手", "更新后显示版本说明", "语言", "字号", "打开文件用"];
+    assert_eq!(rows, released);
+    let editors = tree.component::<Select>("settings/open-files-with").unwrap();
+    let names: Vec<&ChoiceLabel> = editors.items.iter().map(|item| &item.label).collect();
+    let named = |name: &str| ChoiceLabel::Text(name.to_owned());
+    let default = ChoiceLabel::from(Message::SettingsOpenFilesWithDefault);
+    assert_eq!(names, [&default, &named("Visual Studio Code"), &named("Example")]);
+    assert!(matches!(editors.items[1].mark, Some(Mark::Picture(_))) && editors.items[2].mark.is_none());
+    assert_eq!(editors.chosen, Some(2));
+    let languages = tree.component::<Select>("settings/language").unwrap();
+    assert_eq!(languages.chosen, Some(0));
+    assert_eq!(
+        languages.items.iter().map(|item| &item.label).collect::<Vec<_>>(),
+        [&named("简体中文"), &named("English")]
+    );
+    props.settings.as_mut().unwrap().general.open_files_with.clear();
+    assert_eq!(view(&props).component::<Select>("settings/open-files-with").unwrap().chosen, Some(0));
+}
+
+/// Each row says itself how its last change went, and 「重试」 on it asks for that change again.
+#[test]
+fn a_row_says_how_its_change_went_and_offers_to_try_it_again() {
+    let of_row = |props: &ViewProps, key: &str| {
+        let page = view(props);
+        let row = page.component::<SettingRow>(key).unwrap_or_else(|| panic!("no row {key}"));
+        (row.status, row.error.clone(), row.retry)
+    };
+    for tab in [SettingsSectionTab::General, SettingsSectionTab::Notifications, SettingsSectionTab::Keybinds] {
+        let mut props = props(tab);
+        let mut raised = Vec::new();
+        intents(&view(&props), &mut raised);
+        let mut rows: Vec<&'static str> = Vec::new();
+        for (intent, _) in raised {
+            rows.extend(intent_action(&props, intent).and_then(|action| match action {
+                FeatureAction::RecordShortcut(command) => shortcut_field_key(command),
+                action => action.saving_row(),
+            }));
+        }
+        rows.dedup();
+        assert!(rows.len() >= 6, "{tab:?}: {rows:?}");
+        for key in rows {
+            let row = format!("{key}:row");
+            assert_eq!(of_row(&props, &row).0, SaveStatus::Idle);
+            for (status, error) in
+                [(SaveStatus::Saving, None), (SaveStatus::Error, Some(Message::SettingsErrorWriteFailed))]
+            {
+                props.saves = BTreeMap::from([(key, RowSave { status, error })]);
+                let (shown, words, retry) = of_row(&props, &row);
+                assert_eq!((shown, words), (status, error.map(ChoiceLabel::from)), "{key}");
+                let again = intent_action(&props, retry.unwrap());
+                assert_eq!(again, error.map(|_| FeatureAction::Retry(key)), "{key}");
+            }
+            props.saves.clear();
+        }
     }
 }
 
@@ -556,42 +608,87 @@ fn memory_projection_states_gate_save_and_reload() {
     assert_eq!(element(&rt, "settings/memory-text").label.as_deref(), Some("Memory"));
 }
 
+/// The shortcuts of the released page (`keybinds.ts`) in its groups, each with its keys now.
 #[test]
-fn shortcuts_show_every_chord_with_diagnostics_and_reset_only_this_pages_overrides() {
-    let mut props = props(SettingsSectionTab::Keybinds);
+fn the_shortcuts_are_those_of_the_released_page_with_their_first_chord() {
+    let props = props(SettingsSectionTab::Keybinds);
     let tree = view(&props);
-    let Some(Node::VirtualList { items, total_count, .. }) = tree.find("settings/keybinds") else { panic!("no list") };
-    assert_eq!((items.len(), *total_count), (codepuppy_ui::Command::ALL.len(), codepuppy_ui::Command::ALL.len()));
-    assert!(matches!(
-        tree.find("settings/keybind-repair"),
-        Some(Node::TextInput { value, editable: false, placeholder_message: "settings.keybinds.unbound", .. }) if value.is_empty()
-    ));
-    assert!(matches!(tree.find("settings/keybinds-valid"), Some(Node::Notice { .. })));
-    assert!(can_press(&tree, "settings/keybinds-reset"));
-    let rt = runtime(tree, Locale::ZhCn);
-    let theme_row = element(&rt, "settings/keybind-theme");
-    assert_eq!((theme_row.role, theme_row.label.as_deref()), ("textbox", Some("切换浅色与深色")));
-    let action = intent_action(&props, UiIntent::Command("settings.keybinds.reset")).unwrap();
-    let mut ui = props.settings.clone().unwrap();
-    assert!(action.edit_ui(&mut ui));
-    assert_eq!(
-        ui.keybinds,
-        BTreeMap::from([(String::from("terminal.toggle"), String::from("mod+j"))]),
-        "overrides of other surfaces are kept"
-    );
-    // Broken and clashing overrides are both reported.
-    let keybinds = BTreeMap::from([
-        (String::from("theme.toggle"), String::from("mod+shift+")),
-        (String::from("account.sign-in"), String::from("mod+1")),
+    let rt = runtime(tree.clone(), Locale::ZhCn);
+    let said: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter(|info| info.key.as_deref().is_some_and(|key| key.starts_with("settings/keybind-")))
+        .filter(|info| info.role == "button")
+        .filter_map(|info| info.label)
+        .collect();
+    let caps = |words: [&str; 11]| words.map(str::to_owned);
+    let released = caps([
+        "新建对话:⌘⇧S",
+        "搜索与命令:⌘K",
+        "停止回答:⌘.",
+        "打开项目:⌘O",
+        "打开设置:⌘,",
+        "显示或隐藏左栏:⌘B",
+        "显示或隐藏右栏:⌘⇧R",
+        "恢复默认",
+        "切到对话:⌘1",
+        "切到定制中心:⌘2",
+        "切到自动化:⌘3",
     ]);
-    props.shortcuts = ShortcutReport::new(&keybinds, KeyPlatform::Mac);
-    let tree = view(&props);
-    assert!(matches!(tree.find("settings/keybinds-invalid"), Some(Node::Alert { .. })));
-    assert!(matches!(tree.find("settings/keybinds-conflict"), Some(Node::Alert { .. })));
-    assert!(tree.find("settings/keybinds-valid").is_none());
-    props.shortcuts = ShortcutReport::new(&BTreeMap::new(), KeyPlatform::Mac);
-    assert!(!can_press(&view(&props), "settings/keybinds-reset"));
-    assert_eq!(intent_action(&props, UiIntent::Command("settings.keybinds.reset")), None);
+    assert_eq!(said, released);
+    let headings: Vec<String> =
+        rt.elements().into_iter().filter(|info| info.role == "heading").filter_map(|info| info.text).collect();
+    assert_eq!(headings, ["快捷键", "对话", "窗口", "导航"]);
+    // Only the one that was set has a way back, and it takes nothing else back.
+    let back = tree.component::<IconButton>("settings/keybind-rail-toggle:reset").unwrap().press.unwrap();
+    let action = intent_action(&props, back).unwrap();
+    assert_eq!(action, FeatureAction::SetShortcut(Command::RailToggle, None));
+    let keybinds = |action: &FeatureAction| landed(&props, action).settings.unwrap().keybinds;
+    assert_eq!(keybinds(&action).into_keys().collect::<Vec<_>>(), ["terminal.toggle", "theme.toggle"]);
+    let all = intent_action(&props, UiIntent::Command("settings.keybinds.reset")).unwrap();
+    assert_eq!(all, FeatureAction::ResetKeybinds);
+    assert_eq!(keybinds(&all).into_keys().collect::<Vec<_>>(), ["terminal.toggle", "theme.toggle"], "not on this page");
+    let set = FeatureAction::SetShortcut(Command::SessionNew, Some(String::from("mod+shift+k")));
+    assert_eq!(keybinds(&set).get("session.new").map(String::as_str), Some("mod+shift+k"));
+}
+
+#[test]
+fn a_shortcut_says_what_it_hears_and_what_is_in_its_way() {
+    let mut props = props(SettingsSectionTab::Keybinds);
+    let field = |props: &ViewProps| view(props).component::<ShortcutField>("settings/keybind-search").unwrap().clone();
+    let press = field(&props).press.unwrap();
+    assert_eq!(intent_action(&props, press), Some(FeatureAction::RecordShortcut(Command::ChatSearch)));
+    let mut recording = ShortcutRecording {
+        command: Command::ChatSearch,
+        is_listening: true,
+        held: Some(String::from("mod+shift")),
+        problem: None,
+    };
+    props.recording = Some(recording.clone());
+    let shown = field(&props);
+    assert!(shown.is_recording && shown.conflict.is_none());
+    assert_eq!(shown.held.as_deref(), Some("mod+shift"));
+    let other = view(&props).component::<ShortcutField>("settings/keybind-stop").unwrap().clone();
+    assert!(!other.is_recording, "one at a time");
+    let note = |props: &ViewProps| match field(props).conflict {
+        Some(ChoiceLabel::Text(words)) => words,
+        Some(ChoiceLabel::Message(key)) => I18nCatalog::new(Locale::ZhCn).text(Message::from_key(key).unwrap()).into(),
+        None => String::new(),
+    };
+    recording.problem = Some(ShortcutProblem::Unusable);
+    props.recording = Some(recording.clone());
+    assert_eq!(note(&props), "这个键不能用,换一个");
+    recording.problem = Some(ShortcutProblem::Taken(Command::SurfaceCustomization));
+    props.recording = Some(recording.clone());
+    assert_eq!(note(&props), "已被「切到定制中心」使用");
+    recording.is_listening = false;
+    props.recording = Some(recording);
+    assert_eq!(note(&props), "没改:已被「切到定制中心」使用");
+    // A shortcut of the page is in the way of another, by its first keys; its own is not.
+    let taken = |command, combo| shortcut_taken_by(&props.shortcuts, command, combo);
+    assert_eq!(taken(Command::ChatSearch, "cmd+2"), Some(Command::SurfaceCustomization));
+    assert_eq!(taken(Command::SurfaceCustomization, "mod+2"), None);
+    assert_eq!(taken(Command::ChatSearch, "mod+n"), None, "the second one of a new chat");
 }
 
 #[test]
@@ -633,9 +730,29 @@ fn endpoints_show_manual_overrides_and_edit_only_the_named_one() {
     assert_eq!(intent_action(&props, UiIntent::Command("settings.endpoints.reset")), None);
 }
 
+/// While the document is damaged the rows show the defaults, and a change of them is what it is built anew from.
 #[test]
-fn an_unreadable_document_keeps_tabs_theme_memory_and_repair() {
-    for health in [DocumentHealth::UiInvalid, DocumentHealth::Corrupt] {
+fn a_damaged_document_shows_the_defaults_and_each_row_can_be_changed() {
+    let mut props = props(SettingsSectionTab::General);
+    props.health = DocumentHealth::Corrupt;
+    props.settings = Some(CodePuppySettings::default());
+    props.endpoints = None;
+    let tree = view(&props);
+    let banner = tree.component::<Banner>("settings/health").unwrap();
+    assert_eq!(banner.words, ChoiceLabel::from(Message::SettingsHealthCorrupt));
+    assert!(tree.component::<Switch>("settings/show-custom-agents").unwrap().is_usable());
+    let action = intent_action(&props, UiIntent::Command("settings.release-notes")).unwrap();
+    assert_eq!(action, FeatureAction::SetGeneral(GeneralToggle::ReleaseNotes, false));
+}
+
+#[test]
+fn what_cannot_be_used_says_so_and_offers_the_way_out() {
+    use DocumentHealth as Health;
+    for (health, words, way_out, action) in [
+        (Health::Unread, Message::SettingsHealthUnread, "settings/reload", FeatureAction::Reload),
+        (Health::UiInvalid, Message::SettingsHealthCorrupt, "settings/repair", FeatureAction::Repair),
+        (Health::Corrupt, Message::SettingsHealthCorrupt, "settings/repair", FeatureAction::Repair),
+    ] {
         let mut props = props(SettingsSectionTab::General);
         props.health = health;
         props.settings = None;
@@ -643,15 +760,16 @@ fn an_unreadable_document_keeps_tabs_theme_memory_and_repair() {
         props.last_error = Some(Message::SettingsErrorWriteFailed);
         let tree = view(&props);
         assert_eq!(tree.validate(), Ok(()));
-        assert!(tree.find("settings/auto-save").is_none());
-        let health = tree.component::<Banner>("settings/health").unwrap();
-        assert_eq!(health.actions.iter().map(Node::key).collect::<Vec<_>>(), ["settings/repair"], "{health:?}");
-        assert!(can_press(&tree, "settings/repair"));
-        assert_eq!(intent_action(&props, UiIntent::Command("settings.repair")), Some(FeatureAction::Repair));
+        assert!(tree.find("settings/release-notes").is_none());
+        assert!(tree.component::<Select>("settings/language").unwrap().is_usable(), "it has a place of its own");
+        let banner = tree.component::<Banner>("settings/health").unwrap();
+        assert_eq!((&banner.words, banner.actions.len()), (&ChoiceLabel::from(words), 1), "{health:?}");
+        let press = tree.component::<Button>(way_out).unwrap().press.unwrap();
+        assert_eq!(intent_action(&props, press), Some(action));
         let error = tree.component::<InlineNotice>("settings/error").unwrap();
         assert_eq!(error.words, ChoiceLabel::from(Message::SettingsErrorWriteFailed));
         for id in
-            ["settings.auto-save", "settings.memory.inject", "settings.keybinds.reset", "settings.endpoints.reset"]
+            ["settings.release-notes", "settings.memory.inject", "settings.keybinds.reset", "settings.endpoints.reset"]
         {
             assert_eq!(intent_action(&props, UiIntent::Command(id)), None, "{health:?} {id}");
         }
@@ -670,16 +788,11 @@ fn an_unreadable_document_keeps_tabs_theme_memory_and_repair() {
         let tree = view(&props);
         assert_eq!(tree.validate(), Ok(()));
         assert_eq!(unsaved(&props), Some(Message::SettingsThemeUnsaved.into()));
-        assert!(can_press(&tree, "settings/repair"));
         assert_eq!(tree.component::<Segmented>("settings/theme").unwrap().chosen, Some(1));
         props.section = SettingsSectionTab::Tools;
         let tree = view(&props);
         assert!(tree.find(SAVED_RULES).is_some(), "what was allowed can be taken back all the same");
         assert!(tree.find("settings/capability-text").is_some());
-        props.section = SettingsSectionTab::Appearance;
-        let tree = view(&props);
-        assert!(tree.find("settings/theme").is_some(), "the window theme stays available");
-        assert!(tree.find("settings/font-size").is_none());
         props.section = SettingsSectionTab::Memory;
         assert!(view(&props).find("settings/memory-text").is_some(), "memory has its own source");
         assert_eq!(
@@ -728,45 +841,27 @@ fn each_memory_candidate_can_be_confirmed_or_dismissed_by_its_own_buttons() {
 
 #[test]
 fn typed_text_shows_as_the_windows_draft_and_applies_only_what_changed() {
-    let mut props = props(SettingsSectionTab::Appearance);
-    assert!(!can_press(&view(&props), "settings/fonts-apply"));
-    assert_eq!(intent_action(&props, UiIntent::Command("settings.fonts.apply")), None);
-    props.text_drafts.insert(SettingsTextField::Font(FontSlot::Sans), String::from("Inter"));
+    let mut props = props(SettingsSectionTab::Diagnostics);
+    assert!(!can_press(&view(&props), "settings/endpoints-apply"));
+    assert_eq!(intent_action(&props, UiIntent::Command("settings.endpoints.apply")), None);
+    let cloud = SettingsTextField::Endpoint(EndpointKind::Cloud);
+    props.text_drafts.insert(cloud, String::from(" https://c.test "));
     // A draft equal to the committed value is nothing to apply.
-    props.text_drafts.insert(SettingsTextField::Font(FontSlot::Mono), String::from("JetBrains Mono"));
-    let tree = view(&props);
-    assert!(
-        matches!(tree.find("settings/font-sans"), Some(Node::TextInput { value, editable: true, .. }) if value == "Inter")
-    );
-    assert!(can_press(&tree, "settings/fonts-apply"));
-    let action = intent_action(&props, UiIntent::Command("settings.fonts.apply")).unwrap();
-    assert_eq!(
-        action,
-        FeatureAction::ApplyText(vec![(SettingsTextField::Font(FontSlot::Sans), String::from("Inter"))])
-    );
-    let mut ui = props.settings.clone().unwrap();
-    assert!(action.edit_ui(&mut ui));
-    assert_eq!(changed_fields(props.settings.as_ref().unwrap(), &ui), ["appearance.sans"]);
-    assert!(!action.edit_endpoints(&mut EndpointOverridesV1::default()));
-
-    // The input method's open composition shows in the focused field and is not part of it.
-    props.composing = Some((SettingsTextField::Font(FontSlot::Sans), String::from("zi ti")));
-    let tree = view(&props);
-    assert!(matches!(
-        tree.find("settings/font-sans"),
-        Some(Node::Textbox { value, preedit: Some(preedit), .. }) if value == "Inter" && preedit == "zi ti"
-    ));
-    assert_eq!(
-        intent_action(&props, UiIntent::Command("settings.fonts.apply")),
-        Some(action),
-        "the composition is not applied"
-    );
-
-    let mut props = props_for(SettingsSectionTab::Diagnostics);
-    props.text_drafts.insert(SettingsTextField::Endpoint(EndpointKind::Cloud), String::from(" https://c.test "));
     props
         .text_drafts
         .insert(SettingsTextField::Endpoint(EndpointKind::Platform), String::from("https://relay.example.test "));
+    let tree = view(&props);
+    assert!(
+        matches!(tree.find(cloud.key()), Some(Node::TextInput { value, editable: true, .. }) if value == " https://c.test ")
+    );
+    assert!(can_press(&tree, "settings/endpoints-apply"));
+    // The input method's open composition shows in the focused field and is not part of it.
+    props.composing = Some((cloud, String::from("zi ti")));
+    let tree = view(&props);
+    assert!(matches!(
+        tree.find(cloud.key()),
+        Some(Node::Textbox { value, preedit: Some(preedit), .. }) if value == " https://c.test " && preedit == "zi ti"
+    ));
     let apply = intent_action(&props, UiIntent::Command("settings.endpoints.apply")).unwrap();
     assert_eq!(
         apply,
@@ -785,8 +880,107 @@ fn typed_text_shows_as_the_windows_draft_and_applies_only_what_changed() {
         SettingsTextField::from_key("settings/endpoint-cloud"),
         Some(SettingsTextField::Endpoint(EndpointKind::Cloud))
     );
-    assert_eq!(SettingsTextField::from_key("settings/keybind-theme"), None, "a shortcut row is read-only");
+    assert_eq!(SettingsTextField::from_key("settings/font-size"), None, "a number field has its text itself");
     assert_eq!(SettingsTextField::Memory.apply(String::from("x")), None, "the memory text is saved, not applied");
+}
+
+/// 导出 and 重启, each with how it went in the words under its name (`sections-system.tsx`, `DiagnosticsSection`).
+#[test]
+fn the_logs_and_the_engine_have_a_button_each_that_waits_while_it_works_and_say_how_it_ended() {
+    let set = |props: &mut ViewProps, key: &str, started: StartedView| match key {
+        "settings/logs-export" => props.export = started,
+        _ => props.restart = started,
+    };
+    for (key, title, action) in [
+        ("settings/logs-export", Message::SettingsLogsExport, FeatureAction::ExportLogs),
+        ("settings/engine-restart", Message::SettingsEngineRestart, FeatureAction::RestartEngine),
+    ] {
+        let mut props = props(SettingsSectionTab::Diagnostics);
+        let shown = |props: &ViewProps| {
+            let page = view(props);
+            let row = page.component::<SettingRow>(&format!("{key}:row")).unwrap().clone();
+            let button = page.component::<Button>(key).unwrap();
+            (row.title, row.description, button.press.unwrap(), button.is_busy)
+        };
+        let (name, words, press, is_busy) = shown(&props);
+        assert_eq!((name, words, is_busy), (title.into(), None, false));
+        assert_eq!(intent_action(&props, press), Some(action.clone()));
+        set(&mut props, key, StartedView { is_running: true, outcome: None });
+        assert!(shown(&props).3);
+        assert_eq!(intent_action(&props, press), None, "it is on its way");
+        let done = StartedView { is_running: false, outcome: Some(Message::SettingsEngineRestarted.into()) };
+        set(&mut props, key, done);
+        assert_eq!(shown(&props).1, Some(Message::SettingsEngineRestarted.into()));
+        assert_eq!(intent_action(&props, press), Some(action), "and can be asked for again");
+    }
+}
+
+#[test]
+fn every_problem_has_a_row_with_what_can_be_done_and_without_one_all_is_well() {
+    let mut props = props(SettingsSectionTab::Diagnostics);
+    let page = view(&props);
+    let none = page.component::<SettingRow>("settings/no-problems").unwrap();
+    assert_eq!(none.title, Message::ProblemsNone.into());
+    let well = page.component::<StatusMark>("settings/all-well").unwrap();
+    assert_eq!((&well.status, &well.label), (&Status::Success, &Some(Message::ProblemsAllWell.into())));
+
+    let problem = |key: &str, title: &str, detail, action| ProblemView {
+        key: key.to_owned(),
+        title: title.to_owned(),
+        detail,
+        action,
+    };
+    props.problems = vec![
+        problem("models", "平台模型清单暂时取不到", Some(Message::ProblemServer), Message::CommonRetry),
+        problem("github", "GitHub 需要登录", None, Message::ProblemSignIn),
+    ];
+    let page = view(&props);
+    page.validate().unwrap();
+    assert!(page.find("settings/no-problems").is_none());
+    let row = |key: &str| page.component::<SettingRow>(&format!("settings/problem/{key}:row")).unwrap();
+    assert_eq!(row("models").description, Some(Message::ProblemServer.into()));
+    assert_eq!((&row("github").title, &row("github").description), (&String::from("GitHub 需要登录").into(), &None));
+    let button = page.component::<Button>("settings/problem/github").unwrap();
+    assert_eq!(button.label, Message::ProblemSignIn.into());
+    let press = button.press.unwrap();
+    assert_eq!(intent_action(&props, press), Some(FeatureAction::SolveProblem(String::from("github"))));
+    props.problems.pop();
+    assert_eq!(intent_action(&props, press), None, "it is gone");
+}
+
+/// The card 「版本」 (`RuntimesPage.tsx`, `VersionCard`), and the line about WSL on a system that has none.
+#[test]
+fn the_page_of_the_runtimes_says_which_build_this_is_and_looks_for_a_newer_one() {
+    let mut props = props(SettingsSectionTab::Runtimes);
+    props.version = VersionView {
+        application: String::from("0.4.0 · 正式版"),
+        build: String::from("2026-12-24 · macOS 26.3 arm64"),
+        engine: String::from("2.6.7"),
+        is_copied: false,
+    };
+    let page = view(&props);
+    page.validate().unwrap();
+    let wsl = page.component::<SettingRow>("settings/wsl").unwrap();
+    assert_eq!(
+        (&wsl.title, &wsl.description),
+        (&Message::SettingsWsl.into(), &Some(Message::SettingsWslOnlyThere.into()))
+    );
+    let rt = runtime(page, Locale::ZhCn);
+    let drawn: Vec<String> = rt.elements().into_iter().filter_map(|info| info.text).collect();
+    for words in ["Code Puppy", "0.4.0 · 正式版", "构建", "2026-12-24 · macOS 26.3 arm64", "内核", "2.6.7", "不适用"]
+    {
+        assert!(drawn.iter().any(|text| text == words), "{words} in {drawn:?}");
+    }
+    let button = |props: &ViewProps, key: &str| view(props).component::<Button>(key).unwrap().clone();
+    let check = button(&props, "settings/updates-check").press.unwrap();
+    assert_eq!(intent_action(&props, check), Some(FeatureAction::CheckForUpdates));
+    let copy = button(&props, "settings/version-copy");
+    assert_eq!(copy.label, Message::CommonCopy.into());
+    assert_eq!(intent_action(&props, copy.press.unwrap()), Some(FeatureAction::CopyVersion));
+    props.version.is_copied = true;
+    assert_eq!(button(&props, "settings/version-copy").label, Message::AccountMenuCopied.into());
+    props.has_wsl = true;
+    assert!(view(&props).find("settings/wsl").is_none(), "nothing is known of one that is there");
 }
 
 #[test]
@@ -841,6 +1035,7 @@ fn the_capability_document_saves_only_a_changed_text_and_says_what_is_wrong_with
         assert_eq!(save(&props), saves.then(|| FeatureAction::SaveCapability(typed.clone())), "{status:?}");
         let tree = view(&props);
         assert!(tree.find("settings/capability-problem").is_none(), "{status:?}");
+        assert!(tree.find("settings/capability-open").is_none(), "{status:?}");
         assert_eq!(can_press(&tree, "settings/capability-save"), saves, "{status:?}");
     }
     let file = String::from("/data/capability");
@@ -850,6 +1045,9 @@ fn the_capability_document_saves_only_a_changed_text_and_says_what_is_wrong_with
     let reason = tree.find("settings/capability-problem");
     assert!(matches!(reason, Some(Node::Alert { message: "settings.capability.no-text", .. })), "{reason:?}");
     assert!(matches!(tree.find("settings/capability-file"), Some(Node::Text { text, .. }) if *text == file));
+    let open = intent_action(&props, UiIntent::Command("settings.capability.open"));
+    assert_eq!(open, Some(FeatureAction::OpenCapabilityFile));
+    assert!(tree.find("settings/capability-open").is_some());
     assert!(!format!("{props:?}").contains("我的服务"), "a printed page shows none of the document");
     // A page without an editor offers none.
     props.capability = None;

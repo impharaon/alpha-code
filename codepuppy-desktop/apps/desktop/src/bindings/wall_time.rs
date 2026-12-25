@@ -8,6 +8,12 @@ use codepuppy_contracts::primitives::UtcTimestamp;
 const MINUTE_MS: i64 = 60_000;
 const DAY_MS: i64 = 86_400_000;
 
+/// How many minutes the clock on the wall is ahead of UTC at `at`. The system is asked: never on the thread that
+/// draws.
+pub fn offset_at(clock: &dyn ClockPort, at: UtcTimestamp) -> i16 {
+    i16::try_from(clock.local_offset_seconds(at) / 60).unwrap_or_default()
+}
+
 /// A date and a time of day.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WallTime {
@@ -48,12 +54,9 @@ impl WallTime {
 pub struct WallClock(BTreeMap<UtcTimestamp, i16>);
 
 impl WallClock {
-    /// Asks `clock` about `moments`, off the thread that draws. UTC is shown where it does not know.
-    pub fn read(clock: &dyn ClockPort, mut moments: Vec<UtcTimestamp>) -> Self {
-        moments.sort_unstable();
-        moments.dedup();
-        let offsets = clock.read_local_offsets(&moments).unwrap_or_default();
-        Self(moments.into_iter().zip(offsets).collect())
+    /// Asks `clock` about `moments`, off the thread that draws.
+    pub fn read(clock: &dyn ClockPort, moments: Vec<UtcTimestamp>) -> Self {
+        Self(moments.into_iter().map(|moment| (moment, offset_at(clock, moment))).collect())
     }
 
     /// What it shows at `moment`, one of those it was read for.

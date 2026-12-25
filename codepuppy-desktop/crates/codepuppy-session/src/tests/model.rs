@@ -238,30 +238,37 @@ fn an_unknown_outcome_binds_the_model_and_a_refusal_does_not() {
 }
 
 /// While it is not known which models there are, a message is prepared and waits. The model it goes out on is
-/// told to it then, and the draft it was written in is still the one its admission clears.
+/// told to it then, and the draft it was written in is still the one its admission clears, unless something was
+/// typed since.
 #[test]
 fn a_message_that_waits_is_given_its_model_and_leaves_the_draft_it_came_from() {
-    let (mut sessions, ids) = (SessionService::new(), SequentialIdMint::default());
-    let new = key(1, None);
-    let type_text = |sessions: &mut SessionService, text: &str| {
-        sessions.apply(Command::EditDraft { key: new.clone(), text: text.to_owned() }).unwrap();
-    };
-    type_text(&mut sessions, "early");
-    let mut first = sessions.prepare_prompt_submission(&new, dir(), PromptOrigin::Composer, &ids).unwrap();
-    // Pressed again while it waits it is the same message, and with another text one more in the same chat.
-    let again = sessions.prepare_after(Some(&first), &new, dir(), PromptOrigin::Composer, &ids);
-    assert_eq!(again.err(), Some(DomainError::SubmissionInFlight));
-    type_text(&mut sessions, "and later");
-    let later = sessions.prepare_after(Some(&first), &new, dir(), PromptOrigin::Composer, &ids).unwrap();
-    assert_ne!(later.submission().message_id, first.submission().message_id);
+    for since in [None, Some("and later"), Some("early")] {
+        let (mut sessions, ids) = (SessionService::new(), SequentialIdMint::default());
+        let new = key(1, None);
+        let type_text = |sessions: &mut SessionService, text: &str| {
+            sessions.apply(Command::EditDraft { key: new.clone(), text: text.to_owned() }).unwrap();
+        };
+        type_text(&mut sessions, "early");
+        let mut first = sessions.prepare_prompt_submission(&new, dir(), PromptOrigin::Composer, &ids).unwrap();
+        // Pressed again while it waits it is the same message, and with another text one more in the same chat.
+        let again = sessions.prepare_after(Some(&first), &new, dir(), PromptOrigin::Composer, &ids, &|_| false);
+        assert_eq!(again.err(), Some(DomainError::SubmissionInFlight));
+        if let Some(text) = since {
+            type_text(&mut sessions, "and later");
+            let later = sessions.prepare_after(Some(&first), &new, dir(), PromptOrigin::Composer, &ids, &|_| false);
+            let later = later.unwrap();
+            assert_ne!(later.submission().message_id, first.submission().message_id);
+            type_text(&mut sessions, text);
+        }
 
-    type_text(&mut sessions, "early");
-    sessions.decide_model(&mut first, Some(reference(PRO)), variant("high"));
-    let sent = begin(&mut sessions, first);
-    assert_eq!((sent.model, sent.variant), (Some(reference(PRO)), variant("high")));
-    sessions.settle_prompt_submission(&sent.message_id, admitted()).unwrap();
-    let left = sessions.snapshot().drafts.get(&new).map_or("", |draft| &draft.text);
-    assert_eq!(left, "", "what was sent is no draft any more");
+        sessions.decide_model(&mut first, Some(reference(PRO)), variant("high"));
+        let sent = begin(&mut sessions, first);
+        assert_eq!((sent.model, sent.variant), (Some(reference(PRO)), variant("high")));
+        sessions.settle_prompt_submission(&sent.message_id, admitted()).unwrap();
+        let chat = DraftKey { session: sent.session_id, ..new.clone() };
+        let left = |key| sessions.snapshot().drafts.get(key).map(|draft| draft.text.as_str());
+        assert_eq!((left(&new), left(&chat)), (None, since), "only what was sent is no draft any more");
+    }
 }
 
 /// What is not sent after all is a draft again and nothing written since is lost over it.

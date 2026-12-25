@@ -43,8 +43,8 @@ pub mod widgets;
 pub mod host {
     pub use rune::rune_a11y::{Node as A11yNode, Role as A11yRole};
     pub use rune::{
-        App, AppSpec, Cx, El, ElementInfo, Env, Ime, Key, KeyEvent, KeyPlatform, Mods, PhysicalInput, Runtime, Tx,
-        WheelEvent,
+        App, AppSpec, Cx, El, ElementInfo, Env, Ime, Key, KeyEvent, KeyPlatform, Mods, PhysicalInput, PhysicalKeyCode,
+        Runtime, Tx, WheelEvent,
     };
     // Windows, links, later launches and menus of the operating system.
     /// The first statement of a `main` that may run a window: the helper of an update that opened this
@@ -52,7 +52,7 @@ pub mod host {
     pub use rune::handoff::init as announce_start;
     pub use rune::{
         AppHandle, CloseResponse, LaunchArgs, MenuItem, MenuItemAction, MenuLocation, NativeView, StandardEditAction,
-        WindowHandle, WindowSpec, open_window, run_windows, single_instance, url_schemes,
+        WindowHandle, WindowSpec, open_window, run_windows, single_instance, system_languages, url_schemes,
     };
     // Draws a runtime without a window into a picture, for the tools that compare pages.
     pub use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer, write_png};
@@ -67,10 +67,10 @@ pub mod host {
 
 pub use columns::{Column, Columns};
 pub use commands::{
-    Command, CommandRegistry, DesktopMenu, EditChord, InvalidKeybind, KeybindConflict, ShortcutReport, ShortcutRow,
-    name_menus,
+    Command, CommandRegistry, DesktopMenu, EditChord, ShortcutReport, ShortcutRow, held_modifiers, key_in_place,
+    name_menus, recorded_chord, same_chord,
 };
-pub use diff::{DiffFile, DiffLine, DiffLineTint, DiffPress, DiffRow, diff_count, diff_part_key};
+pub use diff::{DiffFile, DiffLine, DiffLineTint, DiffPress, DiffRow, diff_count, diff_line_path, diff_part_key};
 pub use frame::{
     ColumnSlot, FrameIntent, ModeButton, NoticeSlot, PageSlot, RailToggle, WindowFrame, page_window, window_frame,
 };
@@ -370,6 +370,9 @@ pub enum Node {
         key: &'static str,
         label_message: &'static str,
         rows: std::sync::Arc<[DiffRow]>,
+        /// What the rows say is written under the lines. With it, though it is empty, every line can be
+        /// commented on.
+        notes: Option<Vec<Node>>,
     },
     /// A picture (`role="img"`) read as `alt`: straight-alpha sRGB RGBA8 pixels, rows top first. It is
     /// drawn a point per pixel, or as wide as there is room, in its own shape. Pass the same `Arc`
@@ -494,6 +497,7 @@ impl Node {
         match self {
             Self::Column { children, .. } | Self::Row { children, .. } | Self::Section { children, .. } => children,
             Self::VirtualList { items, .. } => items,
+            Self::Diff { notes, .. } => notes.as_deref().unwrap_or_default(),
             Self::Component(component) => component.part().nodes(),
             _ => &[],
         }
@@ -504,6 +508,7 @@ impl Node {
         match self {
             Self::Column { children, .. } | Self::Row { children, .. } | Self::Section { children, .. } => children,
             Self::VirtualList { items, .. } => items,
+            Self::Diff { notes, .. } => notes.as_deref_mut().unwrap_or_default(),
             Self::Component(component) => component.part_mut().nodes_mut(),
             _ => &mut [],
         }
@@ -632,7 +637,8 @@ impl Node {
             }
             Self::Diff { label_message, rows, .. } => {
                 check_message(label_message)?;
-                rows.iter().filter_map(DiffRow::message_key).try_for_each(check_message)
+                rows.iter().filter_map(DiffRow::message_key).try_for_each(check_message)?;
+                check_children(self.children(), seen)
             }
             Self::RasterImage { width, height, rgba, .. } => {
                 let fits = rgba_bytes(*width, *height) == Some(rgba.len());

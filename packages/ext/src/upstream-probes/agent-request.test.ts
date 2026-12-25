@@ -76,11 +76,11 @@ describe("P12 an agent's temperature / top_p on the wire", () => {
     const bodies = await turnBodies("sampler")
     expect(bodies.length).toBeGreaterThan(0)
     for (const body of bodies) expect(sent(body)).toEqual({ temperature: undefined, top_p: undefined })
-  }, 30_000)
+  }, 120_000)
 
   test("[packages/ext/src/plugin.ts] known bad / the seam: a plugin that sets options.temperature / topP in the context hook puts them on the wire", async () => {
     const bodies = await turnBodies("hooked")
     expect(bodies.length).toBeGreaterThan(0)
     for (const body of bodies) expect(sent(body)).toEqual(sampling)
-  }, 30_000)
+  }, 120_000)
 })

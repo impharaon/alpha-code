@@ -563,7 +563,6 @@ fn a_command_whose_answer_is_lost_runs_once() {
     world.engine.end_turn(&session);
     until(&mut rt, "the end of the turn", |rt| node(rt, STOP).is_none());
 
-    // Nor does it say that the message is there, which would be as good as its answer.
     world.engine.state().falls_silent = true;
     give(&mut rt, "to production");
     until(&mut rt, "nobody knows", |rt| node(rt, "conversation/reconcile").is_some());

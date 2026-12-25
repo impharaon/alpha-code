@@ -22,6 +22,7 @@ pub struct TabbedPage {
     /// What the panel is called, as its tab is.
     pub label: ChoiceLabel,
     pub is_scrolling: bool,
+    pub is_subtle: bool,
     pub places: Places<2>,
 }
 
@@ -31,12 +32,14 @@ impl TabbedPage {
         let key = key.into();
         let mut places = Places::new(&key);
         places.put(0, vec![tabs.into()]);
-        TabbedPage { key, label: label.into(), is_scrolling: false, places }
+        TabbedPage { key, label: label.into(), is_scrolling: false, is_subtle: false, places }
     }
 
     with! {
         /// What is higher than the panel scrolls in it; without this it is given the height of the panel.
         fn scrolls() => is_scrolling = true;
+        /// The panel has a grey ground, for what stands on it in a frame of its own.
+        fn subtle() => is_subtle = true;
     }
     places! {
         /// What the panel shows.
@@ -73,6 +76,8 @@ impl Part for TabbedPage {
     fn draw(&self, draw: &Draw<'_>) -> El {
         let panel = col().key(panel_key(&self.key)).role(Role::TabPanel.aria()).label(draw.say(&self.label));
         let panel = panel.w_full().grow(1.0).min_h(0.0);
+        let ground = draw.palette().subtle_background.color();
+        let panel = if self.is_subtle { panel.fill(ground) } else { panel };
         let shown = draw.in_column(self.places.at(1));
         let panel = if self.is_scrolling {
             // Another page begins at its top again.

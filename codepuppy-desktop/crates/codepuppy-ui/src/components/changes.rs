@@ -1,25 +1,25 @@
 //! What a turn changed, as the released client reviews it (`session-rail/review`): the head over the files,
-//! and the rows of a [`Node::Diff`]. Of a long one only the rows in view are made.
+//! and the rows of a [`Node::Diff`] with what is written under them. Of a long one only the rows in view are made.
 
-use std::f32::consts::FRAC_PI_2;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
 
+use codepuppy_contracts::session::ChangeSide;
 use rune::text::advance;
 use rune::{
-    ColorSpan, Curve, El, GrowthSpec, Icon, LayoutHandler, LineCap, Pixels, Shape, TextStyle, TxHandler, col, el, row,
+    ColorSpan, El, GrowthSpec, Icon, LayoutHandler, LineCap, Pixels, Shape, TextStyle, TxHandler, col, el, row,
 };
 
 use super::code::{coloured_line, columns_of, pages};
-use super::draw::{Draw, Later, rest, ringed, wrapping_row};
-use super::{ChoiceLabel, Fact, Item, ListKey, NodeKey, Part, Role, Segmented, TextSize, Weight};
-use crate::diff::{DiffFile, DiffLine, DiffLineTint, DiffPress, DiffRow, diff_count, diff_part_key};
+use super::draw::{Draw, Later, raised, rest, ringed, wrapping_row};
+use super::{ChoiceLabel, Fact, Item, ListKey, Node, NodeKey, Part, Role, Segmented, TextSize, Weight};
+use crate::diff::{DiffFile, DiffLine, DiffLineTint, DiffPress, DiffRow, diff_count, diff_lines_keys, diff_part_key};
 use crate::i18n::Message;
 use crate::icons::stroked;
 use crate::render::{UiIntent, list_item_key};
 use crate::theme::Swatch;
-use crate::tokens::{motion, radius};
+use crate::tokens::radius;
 
 /// How high a line is at the usual size of text, and a line that has two sides.
 const LINE: f32 = 20.0;
@@ -30,6 +30,7 @@ const TAB: usize = 8;
 
 static UNFOLD: Icon = stroked!("review-unfold", "1.8", r#"<path d="M7 13l5 5 5-5M7 7l5 5 5-5"/>"#);
 static UNFOLD_ALL: Icon = stroked!("review-unfold-all", "2.4", r#"<path d="M7 13l5 5 5-5M7 7l5 5 5-5"/>"#);
+static COMMENT: Icon = stroked!("review-comment", "2.4", r#"<path d="M5 12h14"/><path d="M12 5v14"/>"#);
 static PREVIOUS: Icon = stroked!("review-previous", "1.8", r#"<path d="M18 15l-6-6-6 6"/>"#);
 static NEXT: Icon = stroked!("review-next", "1.8", r#"<path d="M6 9l6 6 6-6"/>"#);
 static WHOLE: Icon = stroked!(
@@ -42,15 +43,51 @@ static WHOLE: Icon = stroked!(
 pub(crate) struct Changes {
     rows: Arc<[DiffRow]>,
     pieces: Vec<Piece>,
+    /// What the lines of a file have in common, file by file.
+    looks: Vec<FileLook>,
     /// Another one for other rows under the same key.
     version: u64,
+}
+
+/// The nodes that stand under lines, and the field whose text is selected. There are none where no line can be
+/// commented on.
+#[derive(Clone, Copy)]
+pub(crate) struct Notes<'a> {
+    nodes: Option<&'a [Node]>,
+    selected: Option<&'a str>,
+}
+
+/// The same for the rows that are made as they come into view.
+pub(crate) struct Written {
+    nodes: Option<Vec<Node>>,
+    selected: Option<String>,
+    version: u64,
+}
+
+impl Written {
+    pub fn new(Notes { nodes, selected }: Notes<'_>, version: u64) -> Written {
+        Written { nodes: nodes.map(<[Node]>::to_vec), selected: selected.map(str::to_owned), version }
+    }
+
+    pub fn next(&self, notes: Notes<'_>) -> Written {
+        Written::new(notes, self.version + 1)
+    }
+
+    pub fn is_of(&self, notes: Notes<'_>) -> bool {
+        self.nodes.as_deref() == notes.nodes && self.selected.as_deref() == notes.selected
+    }
+
+    fn at(&self, note: usize) -> Option<&Node> {
+        self.nodes.as_ref()?.get(note)
+    }
 }
 
 /// What stands under each other in the list.
 enum Piece {
     /// The row at this place: the head of a file, its blocks, a note.
     Row(usize),
-    /// The lines of a file and the folds between them. They scroll sideways together.
+    /// The lines of a file and the folds between them, as far as nothing is written under one. They scroll
+    /// sideways together.
     Lines(Lines),
 }
 
@@ -58,6 +95,12 @@ struct Lines {
     rows: Range<usize>,
     /// How thick the line above them is: right under the head of the file it is twice as thick.
     above: f32,
+    /// The look of their file.
+    look: usize,
+}
+
+#[derive(Clone, Copy, Default)]
+struct FileLook {
     /// How many columns the widest line has, and how many digits the largest number.
     columns: usize,
     digits: usize,
@@ -67,10 +110,17 @@ struct Lines {
 
 impl Changes {
     pub fn new(rows: &Arc<[DiffRow]>, version: u64) -> Changes {
-        let mut pieces = Vec::new();
+        let (mut pieces, mut looks) = (Vec::new(), vec![FileLook::default()]);
         for (index, row) in rows.iter().enumerate() {
             let (sides, is_pair) = match row {
-                DiffRow::File(_) | DiffRow::Blocks { .. } | DiffRow::Note { .. } => {
+                DiffRow::File(_)
+                | DiffRow::Blocks { .. }
+                | DiffRow::Note { .. }
+                | DiffRow::Notes(_)
+                | DiffRow::PairNotes(_) => {
+                    if matches!(row, DiffRow::File(_)) {
+                        looks.push(FileLook::default());
+                    }
                     pieces.push(Piece::Row(index));
                     continue;
                 }
@@ -79,28 +129,32 @@ impl Changes {
                 DiffRow::Pair(old, new) => ([old.as_ref(), new.as_ref()], true),
             };
             if !matches!(pieces.last(), Some(Piece::Lines(_))) {
-                let is_first = index > 0 && matches!(rows[index - 1], DiffRow::File(_));
-                let above = if is_first { 2.0 } else { 1.0 };
-                pieces.push(Piece::Lines(Lines { rows: index..index, above, columns: 0, digits: 0, is_split: false }));
+                let above = match index.checked_sub(1).map(|before| &rows[before]) {
+                    Some(DiffRow::File(_)) => 2.0,
+                    // The lines go on after what is written under one of them.
+                    Some(DiffRow::Notes(_) | DiffRow::PairNotes(_)) => 0.0,
+                    _ => 1.0,
+                };
+                pieces.push(Piece::Lines(Lines { rows: index..index, above, look: looks.len() - 1 }));
             }
-            if let Some(Piece::Lines(lines)) = pieces.last_mut() {
+            if let (Some(Piece::Lines(lines)), Some(look)) = (pieces.last_mut(), looks.last_mut()) {
                 lines.rows.end = index + 1;
-                lines.is_split |= is_pair;
+                look.is_split |= is_pair;
                 for line in sides.into_iter().flatten() {
-                    lines.columns = lines.columns.max(columns_of(&line.text, TAB));
-                    lines.digits = lines.digits.max(line.number.map_or(0, |number| number.to_string().len()));
+                    look.columns = look.columns.max(columns_of(&line.text, TAB));
+                    look.digits = look.digits.max(line.number.map_or(0, |number| number.to_string().len()));
                 }
             }
         }
-        Changes { rows: Arc::clone(rows), pieces, version }
+        Changes { rows: Arc::clone(rows), pieces, looks, version }
+    }
+
+    pub fn next(&self, rows: &Arc<[DiffRow]>) -> Changes {
+        Changes::new(rows, self.version + 1)
     }
 
     pub fn is_of(&self, rows: &Arc<[DiffRow]>) -> bool {
         self.rows == *rows
-    }
-
-    pub fn version(&self) -> u64 {
-        self.version
     }
 
     /// The head of the file the row at `index` belongs to.
@@ -112,13 +166,13 @@ impl Changes {
     }
 
     /// Whether a run of pairs begins or ends between the row before `index` and the one there: what changed
-    /// and what is the same are runs of their own, each with a line around it.
+    /// and what is the same are runs of their own, each with a line around it. What is written under a pair is
+    /// of its run.
     fn is_edge(&self, index: usize) -> bool {
-        let run_at = |index: usize| match self.rows.get(index)? {
-            DiffRow::Pair(old, new) => {
-                Some([old, new].iter().all(|side| side.as_ref().is_some_and(|line| line.kind == DiffLineTint::Same)))
-            }
-            _ => None,
+        let run_at = |index: usize| {
+            let line = self.rows.get(..=index)?.iter().rfind(|row| !matches!(row, DiffRow::PairNotes(_)));
+            let Some(DiffRow::Pair(old, new)) = line else { return None };
+            Some([old, new].iter().all(|side| side.as_ref().is_some_and(|line| line.kind == DiffLineTint::Same)))
         };
         index == 0 || run_at(index - 1) != run_at(index)
     }
@@ -139,14 +193,22 @@ impl Changes {
 struct Shown {
     key: &'static str,
     changes: Rc<Changes>,
+    written: Rc<Written>,
 }
 
 /// The rows of a diff inside the scrolling page around it.
-pub(crate) fn diff_rows(draw: &Draw<'_>, key: &'static str, label: &str, rows: &Arc<[DiffRow]>) -> El {
-    let changes = draw.memory.changes(key, rows);
-    let (count, version) = (changes.pieces.len(), changes.version);
+pub(crate) fn diff_rows(
+    draw: &Draw<'_>,
+    key: &'static str,
+    label: &str,
+    rows: &Arc<[DiffRow]>,
+    notes: Option<&[Node]>,
+) -> El {
+    let (changes, written) = draw.memory.changes(key, rows, Notes { nodes: notes, selected: draw.selected });
+    // Either may be another one; the lines themselves are only made again when they are.
+    let (count, version) = (changes.pieces.len(), changes.version + written.version);
     let scale = line_scale(draw);
-    let shown = Rc::new(Shown { key, changes });
+    let shown = Rc::new(Shown { key, changes, written });
     let list = col()
         .key(format!("{key}:rows"))
         .role(Role::List.aria())
@@ -199,7 +261,10 @@ impl Shown {
     fn key_of(&self, piece: usize) -> String {
         match &self.changes.pieces[piece] {
             Piece::Row(index) => list_item_key(self.key, *index),
-            Piece::Lines(lines) => format!("{}:lines{}", self.key, lines.rows.start),
+            Piece::Lines(lines) => {
+                let [piece, _] = diff_lines_keys(self.key, lines.rows.start);
+                piece
+            }
         }
     }
 
@@ -227,9 +292,53 @@ impl Shown {
             DiffRow::File(file) => (self.file(draw, index, file), 0.0),
             DiffRow::Blocks { at, count } => (self.blocks(draw, index, *at, *count), 1.0),
             DiffRow::Note { message } => (self.note(draw, index, message), 0.0),
+            DiffRow::Notes(notes) => return self.notes(draw, notes, 58.0).key(list_item_key(self.key, index)),
+            DiffRow::PairNotes([old, new]) => {
+                let faint = draw.palette().border_faint;
+                let under = if self.changes.is_edge(index + 1) { 1.0 } else { 0.0 };
+                let side = |notes: &[usize]| self.notes(draw, notes, 34.0).w_frac(0.5);
+                return edged(row().w_full().items_stretch(), 0.0, under, faint)
+                    .key(list_item_key(self.key, index))
+                    .child(side(old).border_sides([0.0, 1.0, 0.0, 0.0], faint.color()))
+                    .child(side(new));
+            }
             DiffRow::Line(_) | DiffRow::Pair(_, _) | DiffRow::Fold { .. } => (el(), 0.0),
         };
         edged(col().w_full(), 1.0, under, draw.palette().hairline).child(made)
+    }
+
+    /// What is written about a line, under each other, `inset` points from the left.
+    fn notes(&self, draw: &Draw<'_>, notes: &[usize], inset: f32) -> El {
+        let nodes = notes.iter().filter_map(|note| self.written.at(*note));
+        let places = nodes.map(|node| col().w_full().py(4.0).pr(10.0).pl(inset).child(draw.host.node(node)));
+        col().w_full().children(places)
+    }
+
+    /// The way to a comment on `side` of the line at `index`, which the pointer over the line brings out.
+    fn comment(&self, draw: &Draw<'_>, index: usize, side: ChangeSide) -> Option<El> {
+        self.written.nodes.as_ref()?;
+        let palette = draw.palette();
+        let words = draw.word(Message::WorkspaceTurnComment);
+        let place = row().size(17.0, 17.0).items_center().justify_center().radius(radius::XS);
+        let place = raised(place.fill(palette.accent_solid.color()), draw.theme.shadows.sm)
+            .child(rune::icon(&COMMENT, 10.0).color(palette.text_on_accent.color()).a11y_hidden());
+        let button = self.button(draw, index, DiffPress::Comment(side), words.to_owned(), place).help(words);
+        Some(el().absolute(-2.0, 1.0).group_opacity(0.0, 1.0).child(button))
+    }
+
+    /// `el`, the row at `index`, can have the keyboard, for a comment leads to its line, but no Tab stops there.
+    fn reached(&self, draw: &Draw<'_>, index: usize, el: El) -> El {
+        let (DiffRow::Line(line) | DiffRow::Pair(_, Some(line)) | DiffRow::Pair(Some(line), None)) =
+            &self.changes.rows[index]
+        else {
+            return el;
+        };
+        if self.written.nodes.is_none() {
+            return el;
+        }
+        let number = line.number.map(|number| number.to_string()).unwrap_or_default();
+        let ring = draw.palette().focus_ring.color();
+        el.label(format!("{number} {}", line.text)).focusable(true).tab_index(-1).focus_ring(2.0, -2.0, ring)
     }
 
     /// Something that is pressed on the row at `index`. `label` says what for.
@@ -254,17 +363,12 @@ impl Shown {
             .flatten()
             .collect::<Vec<_>>()
             .join(" ");
-        // A shape: an icon stands upright however it is turned, as rune is built here.
+        // Two shapes: a turned one stands upright, as rune is built here.
         let ink = palette.text_muted.color();
-        let arrow = Shape::new().stroke_svg("M9.5 18l6-6-6-6", 1.2, LineCap::Round, ink).view_box(24.0, 24.0);
-        let arrow = el()
-            .key(format!("{}:arrow", list_item_key(self.key, index)))
-            .size(12.0, 12.0)
-            .shape(arrow)
-            .a11y_hidden()
-            .animated_changes()
-            .rotate(if file.open { FRAC_PI_2 } else { 0.0 })
-            .rotate_motion(Curve::tween(motion::FAST, motion::EASE_OUT));
+        let points = if file.open { "M6 9.5l6 6 6-6" } else { "M9.5 18l6-6-6-6" };
+        let arrow = Shape::new().stroke_svg(points, 1.2, LineCap::Round, ink).view_box(24.0, 24.0);
+        let arrow =
+            el().key(format!("{}:arrow", list_item_key(self.key, index))).size(12.0, 12.0).shape(arrow).a11y_hidden();
         let folder = ColorSpan::new(0, file.folder.len() as u32, palette.text_muted.color());
         let name = draw
             .line(path.clone(), TextSize::Small, Weight::Regular, palette.text_primary)
@@ -348,8 +452,9 @@ impl Shown {
         let palette = draw.palette();
         let (style, scale) = (line_style(draw), line_scale(draw));
         let column = advance("0", style);
-        let digits = lines.digits as f32 * column;
-        let number = if lines.is_split { (digits + 8.0).max(26.0) } else { (digits + 10.0).max(34.0) };
+        let FileLook { columns, digits, is_split } = self.changes.looks[lines.look];
+        let digits = digits as f32 * column;
+        let number = if is_split { (digits + 8.0).max(26.0) } else { (digits + 10.0).max(34.0) };
         let look = LineLook { style, scale, number };
         let (start, count, version) = (lines.rows.start, lines.rows.len(), self.changes.version);
         let list = col()
@@ -375,13 +480,13 @@ impl Shown {
             // A selection goes over the lines of a file, also those that are not made.
             .selection_group(true)
             .virtual_selection_skip_eager(true);
-        let place = edged(col().w_full(), lines.above, 0.0, palette.hairline).clip_fade_x_linear(0.0, 28.0);
-        if lines.is_split {
+        let [_, key] = diff_lines_keys(self.key, start);
+        let place = edged(col().w_full().key(key), lines.above, 0.0, palette.hairline).clip_fade_x_linear(0.0, 28.0);
+        if is_split {
             return place.child(list.w_full());
         }
         let file = self.changes.file_of(start).map(|file| format!("{}{}", file.folder, file.name));
         place
-            .key(format!("{}:text{start}", self.key))
             .role(Role::Region.aria())
             .label(file.unwrap_or_default())
             .scroll_x()
@@ -389,24 +494,32 @@ impl Shown {
             .focus_ring(1.5, -1.5, palette.focus_ring.color())
             .on_key_handler(pages(self.key.to_owned()))
             // The end of the widest line comes out from under the fade.
-            .child(row().child(list.grow(1.0).min_w(10.0 + number + SIGN + lines.columns as f32 * column + 28.0)))
+            .child(row().child(list.grow(1.0).min_w(10.0 + number + SIGN + columns as f32 * column + 28.0)))
     }
 
     /// A row among the lines of a file.
     fn line(&self, draw: &Draw<'_>, index: usize, look: LineLook) -> El {
         let made = match &self.changes.rows[index] {
-            DiffRow::Line(line) => unified(draw, line, look),
+            DiffRow::Line(line) => {
+                let side = if line.kind == DiffLineTint::Removed { ChangeSide::Old } else { ChangeSide::New };
+                unified(draw, line, look).hover_group().children(self.comment(draw, index, side))
+            }
             DiffRow::Pair(old, new) => {
                 let faint = draw.palette().border_faint;
+                let half = |line: &Option<DiffLine>, of: ChangeSide| {
+                    let way = line.as_ref().and_then(|_| self.comment(draw, index, of));
+                    side(draw, line.as_ref(), look).hover_group().children(way)
+                };
                 let edge = |index: usize| if self.changes.is_edge(index) { 1.0 } else { 0.0 };
                 edged(row().w_full().h_full(), edge(index), edge(index + 1), faint)
-                    .child(side(draw, old.as_ref(), look).border_sides([0.0, 1.0, 0.0, 0.0], faint.color()))
-                    .child(side(draw, new.as_ref(), look))
+                    .child(half(old, ChangeSide::Old).border_sides([0.0, 1.0, 0.0, 0.0], faint.color()))
+                    .child(half(new, ChangeSide::New))
             }
             DiffRow::Fold { count, opens } => self.fold(draw, index, *count, *opens),
-            DiffRow::File(_) | DiffRow::Blocks { .. } | DiffRow::Note { .. } => el(),
+            _ => el(),
         };
-        col().key(list_item_key(self.key, index)).w_full().h(self.changes.height_of(index, look.scale)).child(made)
+        let line = col().key(list_item_key(self.key, index)).w_full().h(self.changes.height_of(index, look.scale));
+        self.reached(draw, index, line.child(made))
     }
 
     fn fold(&self, draw: &Draw<'_>, index: usize, count: usize, opens: bool) -> El {

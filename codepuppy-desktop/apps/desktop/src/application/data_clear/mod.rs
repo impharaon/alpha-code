@@ -149,7 +149,7 @@ enum StepEnded {
     /// what the data root holds if an earlier wipe of this clear had emptied it.
     Kept { subsystem: ClearSubsystem, domains: Option<Box<ClearedDomains>> },
     /// The credentials were to go and nothing else.
-    Forgotten(Forgotten),
+    Forgotten(Box<Forgotten>),
     /// The credentials went, or did not; `emptied` is what became of the data root.
     Wiped { credentials_gone: bool, emptied: Emptied },
     /// The step was not done, for this reason if it is not that of the clear, or nobody heard its end.
@@ -276,7 +276,7 @@ impl DataClear {
         match ended {
             StepEnded::Quiesced { quiet } => self.quiesced(pressed, quiet, around, effects),
             StepEnded::Kept { domains, .. } if pressed.is_emptied => {
-                self.end(pressed, Some(Message::SettingsClearIncomplete), domains, effects);
+                self.end(pressed, Err(ClearAbortReason::WipeFailed), None, domains, effects);
             }
             StepEnded::Kept { subsystem, .. } => {
                 if let Some(leave) = take(&pressed.held) {
@@ -287,7 +287,7 @@ impl DataClear {
             StepEnded::Forgotten(forgotten) => {
                 let stays = forgotten.stays();
                 effects.push(ClearEffect::ShowExtensions(forgotten.extensions));
-                self.end(pressed, stays, None, effects);
+                self.end(pressed, went(stays.is_none()), stays, None, effects);
             }
             StepEnded::Wiped { credentials_gone, emptied } => {
                 self.emptied(pressed, credentials_gone, emptied, around, effects);
@@ -360,21 +360,20 @@ impl DataClear {
             return;
         }
         let Emptied { removed, domains } = emptied;
-        let stays = (!(credentials_gone && removed && alone)).then_some(Message::SettingsClearIncomplete);
-        self.end(pressed, stays, Some(domains), effects);
+        self.end(pressed, went(credentials_gone && alone).and(removed), None, Some(domains), effects);
     }
 
-    /// Ends `pressed` and has every window show what is left. It is done unless something `stays`, which the
-    /// window that pressed says.
+    /// Ends `pressed`, `done` or with what is left of it, and has every window show that. The window that pressed
+    /// says what `stays`, which without a name of its own is what the clear stopped at.
     fn end(
         &mut self,
         pressed: PressedClear,
+        done: Result<(), ClearAbortReason>,
         stays: Option<Message>,
         domains: Option<Box<ClearedDomains>>,
         effects: &mut Vec<ClearEffect>,
     ) {
-        let done = stays.is_none();
-        let done = take(&pressed.held).is_some_and(|leave| self.finish(leave, done).is_ok()) && done;
+        let done = done.is_ok() & take(&pressed.held).is_some_and(|leave| self.finish(leave, done).is_ok());
         effects.push(ClearEffect::Show { domains, running: pressed.running });
         if !done {
             effects.push(ClearEffect::Tell(pressed.window, stays.map(HostError::OperationRefused)));
@@ -391,7 +390,11 @@ impl DataClear {
     }
 
     /// Ends the clear `leave` was given for.
-    fn finish(&mut self, leave: WipeAuthorization, done: bool) -> Result<ClearPhase, ClearError> {
+    fn finish(
+        &mut self,
+        leave: WipeAuthorization,
+        done: Result<(), ClearAbortReason>,
+    ) -> Result<ClearPhase, ClearError> {
         self.coordinator.finish(leave, done).cloned()
     }
 
@@ -401,6 +404,11 @@ impl DataClear {
             self.answers_shut = None;
         }
     }
+}
+
+/// What a clear says of a part that went, or did not.
+const fn went(is_gone: bool) -> Result<(), ClearAbortReason> {
+    if is_gone { Ok(()) } else { Err(ClearAbortReason::WipeFailed) }
 }
 
 fn take(held: &HeldWipe) -> Option<WipeAuthorization> {

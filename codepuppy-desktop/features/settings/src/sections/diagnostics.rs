@@ -1,15 +1,39 @@
-//! 诊断与恢复: what is stored on this computer and can be cleared, and the addresses of the services.
+//! 诊断与恢复: the logs as one file, the engine anew, and what does not work. After that what is stored on this
+//! computer and can be cleared, and the addresses of the services.
 
 use codepuppy_contracts::settings::EndpointOverridesV1;
-use codepuppy_ui::components::{Button, SettingGroup, SettingRow};
-use codepuppy_ui::{Message, Node, nodes};
+use codepuppy_ui::components::{Button, SettingGroup, SettingRow, Status, StatusMark};
+use codepuppy_ui::{ChoiceLabel, IconName, Message, Node, UiIntent, nodes};
 
 use crate::full::{FeatureAction, SettingsTextField, ViewProps, text_field};
 
+const EXPORT: &str = "settings.logs.export";
+const RESTART: &str = "settings.engine.restart";
+/// The list a button names its problem in.
+const SOLVE: &str = "settings/problems-solve";
 const CLEAR_CREDENTIALS: &str = "settings.clear.credentials";
 const CLEAR_DATA: &str = "settings.clear.data";
 const ENDPOINTS_APPLY: &str = "settings.endpoints.apply";
 const ENDPOINTS_RESET: &str = "settings.endpoints.reset";
+
+/// Where something is that a button of the page began.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StartedView {
+    pub is_running: bool,
+    /// How it ended, until the settings are left.
+    pub outcome: Option<ChoiceLabel>,
+}
+
+/// Something that does not work, and what the user can do about it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProblemView {
+    /// Names it as long as it is there.
+    pub key: String,
+    pub title: String,
+    pub detail: Option<Message>,
+    /// The word on its button.
+    pub action: Message,
+}
 
 /// A manually overridable service endpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -68,8 +92,38 @@ impl EndpointKind {
 }
 
 pub(super) fn contents() -> Vec<Message> {
+    let first = [Message::SettingsLogsExport, Message::SettingsEngineRestart, Message::ProblemsTitle];
     let clears = [Message::SettingsClearCredentials, Message::SettingsClearData];
-    clears.into_iter().chain(EndpointKind::ALL.into_iter().map(EndpointKind::message)).collect()
+    first.into_iter().chain(clears).chain(EndpointKind::ALL.into_iter().map(EndpointKind::message)).collect()
+}
+
+fn diagnosis(props: &ViewProps) -> SettingGroup {
+    let row = |button: Button, title: Message, started: &StartedView| {
+        SettingRow::new(format!("{}:row", button.key), title)
+            .description(started.outcome.clone())
+            .control(nodes![button.sm().busy(started.is_running)])
+    };
+    let export = Button::new("settings/logs-export", Message::SettingsLogsExportNow).icon(IconName::Download);
+    let restart = Button::new("settings/engine-restart", Message::SettingsEngineRestartNow).icon(IconName::Refresh);
+    SettingGroup::new("settings/diagnosis", Message::SettingsGroupDiagnostics).children(nodes![
+        row(export.press(EXPORT), Message::SettingsLogsExport, &props.export),
+        row(restart.press(RESTART), Message::SettingsEngineRestart, &props.restart),
+    ])
+}
+
+fn unresolved(props: &ViewProps) -> SettingGroup {
+    let problem = |(index, problem): (usize, &ProblemView)| {
+        let key = format!("settings/problem/{}", problem.key);
+        let solve = Button::new(key.clone(), problem.action).sm().press(UiIntent::Choose { listbox: SOLVE, index });
+        let row = SettingRow::new(format!("{key}:row"), problem.title.clone());
+        row.description(problem.detail).control(nodes![solve]).into()
+    };
+    let mut rows: Vec<Node> = props.problems.iter().enumerate().map(problem).collect();
+    if rows.is_empty() {
+        let well = StatusMark::new("settings/all-well", Status::Success).label(Message::ProblemsAllWell);
+        rows.push(SettingRow::new("settings/no-problems", Message::ProblemsNone).control(nodes![well]).into());
+    }
+    SettingGroup::new("settings/problems", Message::ProblemsTitle).children(rows)
 }
 
 /// The two clears of what the desktop stored. They work whatever the settings document holds, so they stay when
@@ -93,7 +147,7 @@ fn is_manual(overrides: &EndpointOverridesV1) -> bool {
     EndpointKind::ALL.into_iter().any(|kind| kind.get(overrides).is_some())
 }
 
-fn endpoints(props: &ViewProps, overrides: &EndpointOverridesV1) -> SettingGroup {
+fn addresses(props: &ViewProps, overrides: &EndpointOverridesV1) -> SettingGroup {
     let is_manual = is_manual(overrides);
     let mut parts =
         vec![Node::Notice { key: "settings/endpoints-intro", message: Message::SettingsEndpointsIntro.key() }];
@@ -120,12 +174,20 @@ fn endpoints(props: &ViewProps, overrides: &EndpointOverridesV1) -> SettingGroup
 }
 
 pub(super) fn cards(props: &ViewProps) -> Vec<Node> {
-    let endpoints = props.endpoints.as_ref().map(|overrides| endpoints(props, overrides));
-    [clear_controls(props)].into_iter().chain(endpoints).map(Node::from).collect()
+    let endpoints = props.endpoints.as_ref().map(|overrides| addresses(props, overrides));
+    let first = [diagnosis(props), unresolved(props), clear_controls(props)];
+    first.into_iter().chain(endpoints).map(Node::from).collect()
+}
+
+pub(super) fn choose(props: &ViewProps, listbox: &str, index: usize) -> Option<FeatureAction> {
+    let problem = props.problems.get(index).filter(|_| listbox == SOLVE)?;
+    Some(FeatureAction::SolveProblem(problem.key.clone()))
 }
 
 pub(super) fn command(props: &ViewProps, id: &str) -> Option<FeatureAction> {
     match id {
+        EXPORT => (!props.export.is_running).then_some(FeatureAction::ExportLogs),
+        RESTART => (!props.restart.is_running).then_some(FeatureAction::RestartEngine),
         CLEAR_CREDENTIALS => (!props.clearing).then_some(FeatureAction::ClearCredentials),
         CLEAR_DATA => (!props.clearing).then_some(FeatureAction::ClearData),
         ENDPOINTS_RESET => props.endpoints.as_ref().is_some_and(is_manual).then_some(FeatureAction::ResetEndpoints),

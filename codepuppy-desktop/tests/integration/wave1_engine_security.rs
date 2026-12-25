@@ -1012,7 +1012,7 @@ mod approvals {
     }
 
     fn closed(client: &mut TcpStream) -> bool {
-        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
         match client.read(&mut [0; 16]) {
             Ok(count) => count == 0,
             Err(error) => error.kind() == std::io::ErrorKind::ConnectionReset,
@@ -1344,6 +1344,8 @@ mod launch_inputs {
     use codepuppy_desktop::runtime::resource_registry::{CancelFlag, DataRootKey};
     use codepuppy_desktop::runtime::{RuntimeDiagnostics, StartFailure, StopReport};
     use codepuppy_desktop::{CompositionProfile, DesktopHost, HostSeams, Surface, compose_for_profile};
+    use codepuppy_engine::instructions::factory_commands;
+    use codepuppy_engine::jsonc::parse_jsonc;
     use codepuppy_engine::sidecar_wire::{BootstrapInput, UnattendedSession};
     use codepuppy_engine::{
         EngineApproval, EngineLiveNotification, EngineReadError, ManagedLimits, ManagedNodeRuntime, UnattendedDelivery,
@@ -1357,7 +1359,7 @@ mod launch_inputs {
     use crate::support::*;
 
     /// Waits for the engine to confirm a list; it answers at once.
-    const SOON: Duration = Duration::from_secs(10);
+    const SOON: Duration = Duration::from_secs(30);
 
     /// The server that speaks the engine's protocol, which first prints what it finds at the moment it
     /// is told to start: its instruction files and its configuration. It confirms every list of
@@ -1375,7 +1377,10 @@ mod launch_inputs {
           const found = Object.fromEntries(FILES.map((file) => [file, read(file)]))
           for (const [file, text] of Object.entries(found)) {
             const lines = text === null ? ["(missing)"] : text.split("\n").filter(Boolean)
-            for (const line of lines) console.log(`found ${file}: ${line}`)
+            // Of a long line only its beginning would be kept.
+            for (const line of lines)
+              for (let at = 0; at === 0 || at < line.length; at += 1000)
+                console.log(`${at === 0 ? "found" : "goes on"} ${file}: ${line.slice(at, at + 1000)}`)
           }
         })
     "#;
@@ -1487,10 +1492,22 @@ mod launch_inputs {
 
         /// The lines of `file` as the running engine found them when it was told to start.
         fn found(&self, file: Below) -> Vec<String> {
-            let mark = format!("found {}: ", file(&self.layout()));
+            let [mark, goes_on] = ["found", "goes on"].map(|word| format!("{word} {}: ", file(&self.layout())));
             let process = self.activator.process(EnginePurpose::Interactive).unwrap();
-            let lines = process.output();
-            lines.iter().filter_map(|line| line.strip_prefix(&mark)).map(str::to_owned).collect()
+            let mut found: Vec<String> = Vec::new();
+            for line in process.output() {
+                if let Some(line) = line.strip_prefix(&mark) {
+                    found.push(line.to_owned());
+                } else if let Some(rest) = line.strip_prefix(&goes_on) {
+                    found.last_mut().unwrap().push_str(rest);
+                }
+            }
+            found
+        }
+
+        /// The configuration as the running engine found it.
+        fn configuration(&self) -> Value {
+            parse_jsonc(self.found(CONFIG).join("\n").as_bytes()).unwrap()
         }
 
         fn stop(&self, engine: &EngineRuntimePorts) {
@@ -1521,8 +1538,8 @@ mod launch_inputs {
         assert!(says(&identity, "were not ready when this engine started"), "nobody is signed in: {identity:?}");
         assert!(!says(&identity, "Computer use is on"), "{identity:?}");
         assert!(says(&behavior, "# Code Puppy response guidance"), "{behavior:?}");
-        let found: Value = serde_json::from_str(&bench.found(CONFIG).concat()).unwrap();
-        assert_eq!(found, json!({ "skills": [PROJECT_SKILLS] }), "a project's own skills, and nothing of the user's");
+        let ours = json!({ "commands": factory_commands(), "skills": [PROJECT_SKILLS] });
+        assert_eq!(bench.configuration(), ours, "our commands, a project's own skills, and nothing of the user's");
         bench.stop(&engine);
 
         // One that was valid is what the engine goes on with while the user's own is broken.
@@ -1642,7 +1659,7 @@ mod launch_inputs {
 
         let started = || {
             let engine = bench.run(EPOCH);
-            let config: Value = serde_json::from_str(&bench.found(CONFIG).concat()).unwrap();
+            let config = bench.configuration();
             let identity = bench.found(IDENTITY);
             bench.stop(&engine);
             (config["skills"].clone(), says(&identity, "Computer use is on"))

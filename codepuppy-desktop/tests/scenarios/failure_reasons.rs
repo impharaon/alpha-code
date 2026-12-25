@@ -81,10 +81,7 @@ fn a_file_that_is_gone_or_closed_to_the_user_says_so_and_loads_again_from_there(
     write(&folder.join("closed/plan.md"), b"the plan\n");
     let host = world.start();
     let mut rt = window(&host, Surface::Workspace);
-    let text = |rt: &Runtime<WindowShell>| match node(rt, "workspace/preview-text")? {
-        Node::TextInput { value, .. } => Some(value),
-        other => panic!("{other:?}"),
-    };
+    let text = rail::reads;
     let reason = |rt: &Runtime<WindowShell>| {
         ["workspace/preview-failed", "workspace/preview-blocked"].iter().find_map(|key| says(rt, key))
     };
@@ -92,7 +89,7 @@ fn a_file_that_is_gone_or_closed_to_the_user_says_so_and_loads_again_from_there(
     let (kept, away) = (folder.join("notes.md"), folder.join("notes.away"));
     rail::finds(&mut rt, "notes.md");
     std::fs::rename(&kept, &away).unwrap();
-    choose(&mut rt, feature_workspace::FILE_OPTION_KEY, "notes.md");
+    press(&mut rt, &rail::file("notes.md"));
     assert_eq!(reason(&rt), Some(Message::WorkspaceFileGone.key()));
     assert_eq!(text(&rt), None);
     std::fs::rename(&away, &kept).unwrap();
@@ -109,7 +106,7 @@ fn a_file_that_is_gone_or_closed_to_the_user_says_so_and_loads_again_from_there(
     press(&mut rt, "workspace/files-read");
     rail::finds(&mut rt, "plan.md");
     allow(&folder.join("closed"), 0o000);
-    choose(&mut rt, feature_workspace::FILE_OPTION_KEY, "plan.md");
+    press(&mut rt, &rail::file("plan.md"));
     let closed = reason(&rt);
     allow(&folder.join("closed"), 0o700);
     assert_eq!(closed, Some(Message::WorkspaceFileNoPermission.key()));
@@ -119,7 +116,7 @@ fn a_file_that_is_gone_or_closed_to_the_user_says_so_and_loads_again_from_there(
 
     // Back at the notes they are what is loaded again, not the file that was chosen last.
     std::fs::rename(&kept, &away).unwrap();
-    rail::of_file(&mut rt, Message::WorkspacePreviewBack);
+    rail::of_file(&mut rt, Message::WorkspaceFilePrevious);
     assert_eq!(reason(&rt), Some(Message::WorkspaceFileGone.key()));
     std::fs::rename(&away, &kept).unwrap();
     press(&mut rt, "workspace/preview-reload");
@@ -152,7 +149,7 @@ fn an_edit_whose_file_is_written_here_no_more_is_kept_and_offers_another_file_in
     ];
     for (happens, reason) in becomes {
         rail::enter(&mut rt, "notes.md");
-        until(&mut rt, "the text", |rt| node(rt, "workspace/preview-text").is_some());
+        until(&mut rt, "the text", |rt| rail::reads(rt).is_some());
         rail::of_file(&mut rt, Message::WorkspaceFileEdit);
         until(&mut rt, "the line", |rt| line(rt).as_deref() == Some("one"));
         press(&mut rt, feature_workspace::FOLDER_INPUT_KEY);
@@ -173,8 +170,8 @@ fn an_edit_whose_file_is_written_here_no_more_is_kept_and_offers_another_file_in
 
         // Another file is a way out, and the text is there when the window comes back to it.
         rail::enter(&mut rt, "other.md");
-        until(&mut rt, "the other file", |rt| node(rt, "workspace/preview-text").is_some());
-        rail::of_file(&mut rt, Message::WorkspacePreviewBack);
+        until(&mut rt, "the other file", |rt| rail::reads(rt).is_some());
+        rail::of_file(&mut rt, Message::WorkspaceFilePrevious);
         until(&mut rt, "the edit again", |rt| offers(rt, "workspace/draft-line", "1  one mine").is_some());
         choose(&mut rt, "workspace/draft-line", "1  one mine");
         until(&mut rt, "its line", |rt| line(rt).as_deref() == Some("one mine"));
@@ -199,22 +196,21 @@ fn an_edit_whose_file_is_written_here_no_more_is_kept_and_offers_another_file_in
 
 // ── the settings file ───────────────────────────────────────────────────────────────────────
 
-/// Trying again never helps a settings file that cannot be used. Every section says so, with the repair
-/// beside the reason. It keeps the old file, and what was typed can be applied after it.
+/// A settings file that cannot be used takes no change. Every section says so, with the repair beside the
+/// reason. It keeps the old file, and what was picked can be saved after it.
 #[test]
 fn a_damaged_settings_file_is_named_and_repaired_from_any_section() {
-    const EDITOR: &str = "dev.zed.Zed";
+    const ROW: &str = "settings/followup:row";
     let damaged: [&[u8]; 2] = [br#"{"v":1,"ui":{"appear"#, br#"{"v":1,"ui":{"general":{"followup":"later"}}}"#];
     for bytes in damaged {
         let world = World::new("reasons-settings");
         let path = stored(&world, LayoutKey::Settings);
         let host = world.start();
         let mut rt = window(&host, Surface::Settings);
-        fill(&mut rt, "settings/open-files-with", EDITOR);
         write(&path, bytes);
-        press(&mut rt, "settings/open-files-with-apply");
-        until(&mut rt, "the refusal", |rt| says(rt, "settings/error").is_some());
-        assert_eq!(says(&rt, "settings/error"), Some(Message::SettingsErrorNeedsRepair.key()));
+        press(&mut rt, "settings/followup#1");
+        until(&mut rt, "the refusal", |rt| says(rt, ROW).is_some());
+        assert_eq!(says(&rt, ROW), Some(Message::SettingsErrorNeedsRepair.key()));
         assert_eq!(std::fs::read(&path).unwrap(), bytes, "the refused save wrote nothing");
         for tab in ["appearance", "keybinds", "tools", "general"] {
             press(&mut rt, &format!("settings/tab-{tab}"));
@@ -226,9 +222,10 @@ fn a_damaged_settings_file_is_named_and_repaired_from_any_section() {
         press(&mut rt, "settings/repair");
         until(&mut rt, "the repair", |rt| host_of(rt).settings_snapshot().ui.is_some());
         assert_eq!((says(&rt, "settings/health"), says(&rt, "settings/error")), (None, None));
-        assert_eq!(value(&rt, "settings/open-files-with"), EDITOR, "what was typed is still there");
-        press(&mut rt, "settings/open-files-with-apply");
-        until(&mut rt, "the save", |_| std::fs::read_to_string(&path).is_ok_and(|text| text.contains(EDITOR)));
+        // What was picked is still there, and its row has it saved.
+        press(&mut rt, &format!("{ROW}:retry"));
+        until(&mut rt, "the save", |_| std::fs::read_to_string(&path).is_ok_and(|text| text.contains("\"steer\"")));
+        assert_eq!(says(&rt, ROW), None);
         let backups = std::fs::read_dir(stored(&world, LayoutKey::Backups)).unwrap();
         let kept: Vec<Vec<u8>> = backups.map(|entry| std::fs::read(entry.unwrap().path()).unwrap()).collect();
         assert_eq!(kept, [bytes], "the old file is kept as it was");
@@ -267,7 +264,7 @@ fn a_settings_file_the_disk_does_not_give_or_take_names_what_stands_in_the_way()
     let away = path.with_extension("away");
     let host = world.start();
     let mut rt = window(&host, Surface::Settings);
-    press(&mut rt, "settings/auto-save");
+    press(&mut rt, "settings/release-notes");
     until(&mut rt, "a settings file", |_| path.exists());
 
     let unreadable = |is_so| allow(&path, if is_so { 0o000 } else { 0o600 });
@@ -287,27 +284,31 @@ fn a_settings_file_the_disk_does_not_give_or_take_names_what_stands_in_the_way()
         (Message::AppDataNoPermission, &read_only),
         (Message::AppDataBlocked, &occupied),
     ];
-    let fields = [
-        ("settings/tab-general", "settings/open-files-with", "dev.zed.Zed", "settings/open-files-with-apply"),
-        ("settings/tab-diagnostics", "settings/endpoint-web", "https://a.test", "settings/endpoints-apply"),
+    const ROW: &str = "settings/followup:row";
+    // A row says it itself, the addresses do together. Each save has another value to write.
+    let pages = [
+        ("settings/tab-general", ROW, "settings/followup:row:retry"),
+        ("settings/tab-diagnostics", "settings/error", "settings/endpoints-apply"),
     ];
-    for (tab, field, typed, apply) in fields {
+    for (tab, place, again) in pages {
         press(&mut rt, tab);
         for (at, (reason, happens)) in ways.iter().enumerate() {
-            // Each save has another value to write.
-            fill(&mut rt, field, [typed, "b", "c"][at]);
+            let is_row = place == ROW;
+            if !is_row {
+                fill(&mut rt, "settings/endpoint-web", ["https://a.test", "b", "c"][at]);
+            }
             happens(true);
-            press(&mut rt, apply);
-            until(&mut rt, "a reason", |rt| says(rt, "settings/error").is_some());
-            let said = says(&rt, "settings/error");
+            press(&mut rt, if is_row { ["settings/followup#1", "settings/followup#0"][at % 2] } else { again });
+            until(&mut rt, "a reason", |rt| says(rt, place).is_some());
+            let said = says(&rt, place);
             happens(false);
-            assert_eq!(said, Some(reason.key()), "{field}");
-            press(&mut rt, apply);
-            until(&mut rt, "the save", |rt| says(rt, "settings/error").is_none());
+            assert_eq!(said, Some(reason.key()), "{place}");
+            press(&mut rt, again);
+            until(&mut rt, "the save", |rt| says(rt, place).is_none());
         }
     }
     let kept = std::fs::read_to_string(&path).unwrap();
-    assert!(kept.contains("dev.zed.Zedbc") && kept.contains("https://a.testbc"), "{kept}");
+    assert!(kept.contains("\"steer\"") && kept.contains("https://a.testbc"), "{kept}");
 }
 
 // ── the capability configuration ────────────────────────────────────────────────────────────
@@ -658,15 +659,13 @@ fn an_extension_that_could_not_change_says_what_stands_in_the_way() {
     publish_catalog(&world.platform);
     let host = world.start();
     let mut rt = window(&host, Surface::Customization);
-    press(&mut rt, "customization/tab-connectors");
-    press(&mut rt, "customization/refresh");
+    show_catalog(&mut rt);
     let video = pid("package:video");
     let packages = stored(&world, LayoutKey::Packages);
     std::fs::create_dir_all(&packages).unwrap();
     allow(&packages, 0o500);
-    let offered = entries(&rt, "customization/catalog");
-    let at = offered.iter().position(|name| name == "Audio and video").unwrap();
-    press(&mut rt, &action_list_key("customization/catalog", at, "install"));
+    let install = install_key(&rt, "Audio and video");
+    press(&mut rt, &install);
     until(&mut rt, "the refusal", |rt| host_of(rt).job_error(id_of(rt)).is_some());
     allow(&packages, 0o700);
     assert_eq!(failure(&rt), Some(Message::AppDataNoPermission));
@@ -675,10 +674,8 @@ fn an_extension_that_could_not_change_says_what_stands_in_the_way() {
     assert_eq!(failure(&rt), None);
 
     let mut other = window(&host, Surface::Customization);
-    press(&mut other, "customization/tab-connectors");
-    choose(&mut other, "customization/installed-item", video.as_str());
-    press_only(&mut rt, "customization/detail-uninstall");
-    settle_writes(&mut rt);
+    open_installed(&mut other, &video);
+    choose_in(&mut rt, DETAIL_MENU, Message::CustomizationRemove);
     // This window was pressed before it drew that.
     let item = ItemRef { id: video.clone(), scope: InstallScope::Global };
     host.customization_action(id_of(&other), CustomizationAction::Uninstall(item)).unwrap();

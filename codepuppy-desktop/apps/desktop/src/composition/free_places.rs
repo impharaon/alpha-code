@@ -17,7 +17,7 @@ use codepuppy_permissions::free_writes::{
 };
 use codepuppy_permissions::protected::{COMMAND_FOLDER_IN_HOME, ProtectedRoots};
 use codepuppy_platform::fence::real_path;
-use codepuppy_platform::{FoundPlace, PlacesSought, user_folders};
+use codepuppy_platform::{FoundPlace, PlacesSought, user_folders, user_variable};
 use codepuppy_storage::{read_raw, relative_path, write_durable};
 use serde::{Deserialize, Serialize};
 
@@ -160,9 +160,9 @@ pub(super) fn tool_variables(data_root: &CanonicalDirectory, home: &Path) -> Vec
 }
 
 /// Where Go puts the programs it installs, as `go env` finds it: `None` when the user told it, which it goes by
-/// itself then. The variables of this process, which every tool gets, count before the file Go keeps its own in.
+/// itself then. The variables of the user, which every tool gets, count before the file Go keeps its own in.
 fn go_programs(homes: &ToolHomes) -> Option<String> {
-    let set = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+    let set = |name: &str| user_variable(name)?.into_string().ok().filter(|value| !value.is_empty());
     let file = set("GOENV").unwrap_or_else(|| format!("{}/Library/Application Support/go/env", homes.home));
     let written = match read_raw(Path::new(&file)) {
         Ok(RawReadOutcome::Bytes(bytes)) => String::from_utf8(bytes).unwrap_or_default(),

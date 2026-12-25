@@ -3,7 +3,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use codepuppy_contracts::entities::{IdError, RiskClassification};
-use codepuppy_contracts::settings::AppearanceSettings;
 use rune::rune_a11y::{Node as A11yNode, Role as A11yRole};
 use rune::{Cx, El, ElementInfo, Env, Key, KeyEvent, Mods, Runtime, col};
 
@@ -313,7 +312,7 @@ fn rows_sections_badges_and_text_inputs_render_with_their_roles() {
     assert_eq!((heading.role(), heading.level()), (A11yRole::Heading, Some(1)));
     // A read-only field shows its placeholder; an editable one shows its value and takes edits.
     let readonly = element(&rt, "settings/open-files-with");
-    assert_eq!((readonly.role, readonly.label.as_deref()), ("textbox", Some("打开文件使用的编辑器")));
+    assert_eq!((readonly.role, readonly.label.as_deref()), ("textbox", Some("打开文件用")));
     assert!(a11y(&rt, "settings/open-files-with").is_read_only());
     assert_eq!(element(&rt, "settings/memory-text").role, "textbox");
     assert_eq!(element(&rt, &preview_text_key("settings/open-files-with")).text.as_deref(), Some("系统默认"));
@@ -545,15 +544,15 @@ fn a_text_box_in_a_row_takes_the_width_its_neighbours_leave() {
         key: "settings/font-size",
         label_message: Message::SettingsFontSizeLabel.key(),
         value: String::from("14"),
-        placeholder_message: Message::SettingsFontSizeRange.key(),
+        placeholder_message: Message::SettingsEndpointDefault.key(),
         editable: true,
     };
     let row = Node::Row {
         key: "settings/font-size-row",
         children: vec![
-            button("settings/font-size-decrease", Message::SettingsFontSizeDecrease),
+            button("settings/font-size-decrease", Message::CommandZoomOut),
             size,
-            button("settings/font-size-increase", Message::SettingsFontSizeIncrease),
+            button("settings/font-size-increase", Message::CommandZoomIn),
         ],
     };
     let mut rt = runtime(Page::new(row));
@@ -597,22 +596,22 @@ fn large_text_moves_to_another_line_instead_of_out_of_the_window() {
             },
             Node::Switch {
                 key: "page/switch",
-                message: Message::SettingsAutoSaveLabel.key(),
+                message: Message::SettingsReleaseNotes.key(),
                 on: true,
                 command: "sample.go",
             },
             Node::Row {
                 key: "settings/font-size-row",
                 children: vec![
-                    button("settings/font-size-decrease", Message::SettingsFontSizeDecrease),
+                    button("settings/font-size-decrease", Message::CommandZoomOut),
                     Node::TextInput {
                         key: "settings/font-size",
                         label_message: Message::SettingsFontSizeLabel.key(),
                         value: String::from("72"),
-                        placeholder_message: Message::SettingsFontSizeRange.key(),
+                        placeholder_message: Message::SettingsEndpointDefault.key(),
                         editable: true,
                     },
-                    button("settings/font-size-increase", Message::SettingsFontSizeIncrease),
+                    button("settings/font-size-increase", Message::CommandZoomIn),
                 ],
             },
             Node::ActionList {
@@ -881,45 +880,6 @@ fn code_and_terminal_text_keep_their_columns_and_body_text_does_not() {
         assert_eq!(wide(Some(face), "iiiiiiii"), wide(Some(face), "mmmmmmmm"), "{face:?}");
     }
     assert!(wide(None, "iiiiiiii") < wide(None, "mmmmmmmm"));
-}
-
-#[test]
-fn the_fonts_of_the_settings_reach_body_code_and_terminal_text() {
-    let font = |sans: &str, mono: &str, terminal: &str| {
-        let [sans, mono, terminal] = [sans, mono, terminal].map(str::to_owned);
-        AppearanceSettings { font_size: 14, sans, mono, terminal, color_scheme: ThemeChoice::System }
-    };
-    // `ui-monospace` and `Inter` are there on every computer; which one is drawn shows in the columns. A
-    // name may be a list, as in CSS.
-    let columns = |node: fn(&str) -> Node, fonts: &AppearanceSettings| {
-        let theme = DesktopTheme::resolve(ThemeChoice::Light, false, 14).with_fonts(fonts);
-        let [narrow, wide] = ["iiiiiiii", "mmmmmmmm"].map(|text| {
-            let node = Node::Row { key: "workspace/root", children: vec![node(text)] };
-            let mut rt = Runtime::new((node, theme), styled_view, VIEWPORT, Env::new(false, 1.0));
-            rt.frame(0.0);
-            let elements = rt.elements();
-            elements.iter().find(|info| info.key.as_deref() == Some("workspace/line")).unwrap().rect[2]
-        });
-        narrow == wide
-    };
-    let body = |text: &str| Node::Text { key: "workspace/line", text: text.to_owned() };
-    let code = |text: &str| Node::Code { key: "workspace/line", face: CodeFace::Code, text: text.to_owned() };
-    let terminal = |text: &str| Node::Code { key: "workspace/line", face: CodeFace::Terminal, text: text.to_owned() };
-    let kept = |fonts: &AppearanceSettings| [columns(body, fonts), columns(code, fonts), columns(terminal, fonts)];
-    assert_eq!(kept(&font("", "", "")), [false, true, true]);
-    assert_eq!(kept(&font("ui-monospace, Inter", "", "")), [true, true, true]);
-    assert_eq!(kept(&font("", "Inter", "")), [false, false, true]);
-    assert_eq!(kept(&font("", "", "Inter")), [false, true, false]);
-    // Code in a font that is not installed keeps its columns all the same.
-    assert_eq!(kept(&font("没有这个字体", "没有这个字体", "没有这个字体")), [false, true, true]);
-}
-
-fn styled_view((node, theme): &(Node, DesktopTheme), _: &mut Cx<(Node, DesktopTheme)>) -> El {
-    render_node(
-        node,
-        RenderContext { catalog: &I18nCatalog::new(Locale::ZhCn), theme },
-        |_: &mut (Node, DesktopTheme), _| {},
-    )
 }
 
 #[test]

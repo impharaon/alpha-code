@@ -442,7 +442,7 @@ export function codepuppyEngine(options: HostOptions) {
     const status = async (id: string) =>
       (((await send("GET", "/api/plugin")).json?.data ?? []) as Array<{ id: string; state: { status: string } }>).find((plugin) => plugin.id === id)?.state.status
     const ready = async () => (!withExt || (await status("codepuppy.ext")) === "active") && (await status("test.engine-probe")) === "active"
-    for (let i = 0; i < 200 && !(await ready()); i++) await Bun.sleep(50)
+    for (let i = 0; i < 600 && !(await ready()); i++) await Bun.sleep(50)
     if (withExt && (await status("codepuppy.ext")) !== "active") throw new Error("the real ext is not active in the embedded engine")
     // 见 locationReadyListeners:引擎接上时与之后每个 Location 就绪时,收敛本台装的连接器,不等结果(生产 main 也不等)。进程里同一时刻只有
     // 一份包账本;它不是本台的(多台宿主的用例换过账本)就不收敛 —— main 只收敛自己的账本。

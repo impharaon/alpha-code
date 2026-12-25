@@ -241,10 +241,14 @@ const fn platform_purpose(route: CloudRoute) -> Option<PlatformPurposeScope> {
         | CloudRoute::ImageGenerate
         | CloudRoute::Decide => Some(PlatformPurposeScope::ModelInvoke),
         // A video question is a job too; its clip travels with the dispatch.
-        CloudRoute::JobDispatch | CloudRoute::JobCancel | CloudRoute::VideoUnderstand => {
-            Some(PlatformPurposeScope::CloudDispatch)
-        }
-        CloudRoute::JobStatus => Some(PlatformPurposeScope::CloudRead),
+        CloudRoute::JobDispatch
+        | CloudRoute::JobCancel
+        | CloudRoute::VideoUnderstand
+        | CloudRoute::ScheduleMake
+        | CloudRoute::ScheduleChange
+        | CloudRoute::ScheduleEnd => Some(PlatformPurposeScope::CloudDispatch),
+        CloudRoute::JobStatus | CloudRoute::Schedules | CloudRoute::FiredJobs => Some(PlatformPurposeScope::CloudRead),
+        CloudRoute::JobFiles => Some(PlatformPurposeScope::ArtifactRead),
         CloudRoute::AccountStatus | CloudRoute::AccountOverview | CloudRoute::LedgerPage => {
             Some(PlatformPurposeScope::AccountRead)
         }

@@ -298,12 +298,14 @@ fn a_press_on_a_notice_closes_that_of_the_chat_it_was_drawn_in() {
     assert_eq!(said(&rt), None);
 }
 
-/// The refresh of the catalog fails without a network; the window is back at the chat then.
+/// An install fails without a network; the window is back at the chat then.
 fn a_press_fails(world: &World, rt: &mut Runtime<WindowShell>) {
     world.platform.state().offline = true;
     press(rt, Surface::Customization.tab_key());
-    press(rt, "customization/tab-connectors");
-    press(rt, "customization/refresh");
+    show_catalog(rt);
+    let install = install_key(rt, "Audio and video");
+    scroll_to(rt, &install);
+    press(rt, &install);
     press(rt, Surface::Conversation.tab_key());
     assert!(element(rt, NOTICES_KEY).is_some(), "it says so in the corner");
 }
@@ -495,7 +497,15 @@ fn the_search_goes_anywhere_from_every_page() {
         press(&mut rt, &found_row(0));
         assert!(host.shows(id_of(&rt), page), "{words}");
     }
-    assert_eq!(host.settings_section(id_of(&rt)), Some(SettingsSectionTab::Appearance));
+    assert_eq!(host.settings_section(id_of(&rt)), Some(SettingsSectionTab::General));
+    press(&mut rt, SEARCH_KEY);
+    type_text(&mut rt, "new chat");
+    let named = found(&rt);
+    // The name of an entry is followed by where it leads.
+    let at = |name: &str| named.iter().position(|row| row.split(", ").next() == Some(name)).expect(name);
+    assert_ne!(at("New chat"), at("New chat shortcut"), "a shortcut is no command: {named:?}");
+    press(&mut rt, &found_row(at("New chat shortcut")));
+    assert_eq!(host.settings_section(id_of(&rt)), Some(SettingsSectionTab::Keybinds));
     world.nothing_left_this_computer();
 }
 
@@ -579,6 +589,10 @@ fn back_and_forward_lead_through_the_chats_of_the_window() {
     press(&mut rt, CONFIRM_KEY);
     go(&mut rt, Command::GoForward);
     until(&mut rt, "the page of a chat that is gone", |rt| element(rt, GONE_KEY).is_some());
+    let has_keyboard = |rt: &Runtime<WindowShell>| focused(rt).as_deref() == Some(NEW_KEY);
+    until(&mut rt, "what it offers has the keyboard", has_keyboard);
+    let button = rt.elements().into_iter().find(|info| info.focused).unwrap();
+    assert!(!button.focus_visible, "a page that is only looked at has no ring on it");
     assert!(shows_words(&rt, "This chat no longer exists") && !shows(&rt, "About Shop 1"));
     assert!(element(&rt, COMPOSER).is_none() && element(&rt, WINDOW_ERROR_KEY).is_none());
     assert!(element(&rt, &chat("ses_shop1")).is_none(), "going back to it does not list it again");
@@ -587,6 +601,7 @@ fn back_and_forward_lead_through_the_chats_of_the_window() {
     assert!(element(&rt, GREETING_KEY).is_some() && element(&rt, GONE_KEY).is_none());
     go(&mut rt, Command::GoBack);
     until(&mut rt, "it is still gone", |rt| element(rt, GONE_KEY).is_some());
+    until(&mut rt, "it has the keyboard again", has_keyboard);
     press(&mut rt, NEW_KEY);
     assert!(is_in(&rt, &shop, None) && element(&rt, GREETING_KEY).is_some());
     press(&mut rt, &chat("ses_shop0"));
@@ -1343,7 +1358,7 @@ fn the_sidebar_lists_the_automations_with_what_is_next_for_each() {
     assert!(element(&rt, &digest).is_some() && element(&rt, &plan).is_some());
     press(&mut rt, NEW_AUTOMATION_KEY);
     until(&mut rt, "the field of a new one", |rt| {
-        focused(rt).as_deref() == Some(feature_automation::INSTRUCTIONS_INPUT_KEY)
+        focused(rt).as_deref() == Some(feature_automation::TextInput::Sentence.key())
     });
 
     // It runs, and how long it does goes on by itself.

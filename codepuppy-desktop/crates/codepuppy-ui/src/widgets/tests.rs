@@ -128,7 +128,7 @@ fn shell_view(shell: &Shell, cx: &mut Cx<Shell>) -> El {
         .child(status)
         .child(switch_control(
             "settings/auto-save",
-            catalog.text(Message::SettingsAutoSaveLabel),
+            catalog.text(Message::SettingsReleaseNotes),
             shell.auto_save,
             &theme,
             |s: &mut Shell| s.auto_save = !s.auto_save,
@@ -233,7 +233,7 @@ fn assert_accessible(rt: &Runtime<Shell>) -> Vec<String> {
 fn switch_toggles_from_a_pointer_press_and_paints_its_state() {
     let mut rt = runtime(Shell::new(), true);
     let switch = element(&rt, "settings/auto-save");
-    assert_eq!((switch.role, switch.label.as_deref(), switch.focusable), ("switch", Some("自动保存"), true));
+    assert_eq!((switch.role, switch.label.as_deref(), switch.focusable), ("switch", Some("更新后显示版本说明"), true));
     press_at(&mut rt, "settings/auto-save");
     assert!(rt.state.auto_save);
     let palette = Palette::DARK;
@@ -414,7 +414,7 @@ fn settings_page(followup: PromptDelivery, auto_save: bool) -> Node {
             },
             Node::Switch {
                 key: "settings/auto-save",
-                message: "settings.auto-save.label",
+                message: "settings.release-notes",
                 on: auto_save,
                 command: "theme.toggle",
             },

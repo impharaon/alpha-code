@@ -106,6 +106,7 @@ ALPHA_ENV=prod OPENCODE_CHANNEL=prod bun run release:verify <版本> --repo imph
 #    输入必须包含 public/catalog/v2 的 trust、snapshot、stable、advisories、签名及指针载荷。
 #    未构建的 checkout 先按目录发布方的 catalog-publish build 流程导出签名代，再传导出根；脚本不重签。
 #    resources/catalog-v2/snapshot.json 保存原签名字节；元信息在 codepuppy-catalog.snapshot.json，均禁止手编。
+#    同一份字节同时写进原生端 codepuppy-desktop/apps/desktop/assets/catalog.json（原生端不读本包）。
 #    first-party 包由 resources/bundled-packages 的规范声明经内核 bundled 适配器读取 appResources。
 #    extension seed 与独立 extension-package vendor lock 已退役。清除 cache/ 不清除 state/packages.db 的防回滚基线。
 # ① 版本号:改 packages/ui-mac/package.json 的 "version"(语义真源;About/崩溃屏/updater 都读它)

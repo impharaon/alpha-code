@@ -5,6 +5,7 @@
 import catalogJson from "../../../ext/host/main/codepuppy-models.json"
 import { BYOK_ADAPTERS } from "../../../ext/host/main/byok-adapters"
 import { CODEPUPPY_SETTINGS_DEFAULTS } from "../../src/shared/settings-adapters"
+import { installedExtensions } from "./extensions"
 import * as rail from "./rail"
 
 export type Released = { page: string; look: "light" | "dark" }
@@ -30,15 +31,13 @@ const nine = (days: number) => new Date(NOW).setHours(9, 0, 0, 0) + minutes(60 *
 
 // ── main ────────────────────────────────────────────────────────────────────────────────────
 
-/** 「extensions-installed」一页里已安装的包,最后一个是关着的。 */
-const packages = page === "extensions-installed"
-  ? [
-      { id: "package:video", name: "音视频", isOn: true },
-      { id: "package:github", name: "GitHub", isOn: true },
-      { id: "package:dev-kit", name: "开发工具包", isOn: false },
-    ]
-  : []
-
+/** 一台 Mac 上「运行环境」的四个组件,字段与文字同 `src/main/runtimes-ipc.ts`。 */
+const runtimes = [
+  { id: "libreoffice", state: "ready", version: "26.8.3", bytes: 299_927_705, actions: [] },
+  { id: "sensevoice", state: "missing", version: "2024-07-17", bytes: 163_002_883, actions: ["install"] },
+  { id: "cli", state: "missing", actions: ["install"] },
+  { id: "wsl", state: "unsupported", detail: "只在 Windows 上可用", actions: [] },
+]
 /** `given` 里没有的能力照样能调用(订阅回退订函数,别的回 `undefined`),并记下名字,好知道画面缺的是哪份数据。 */
 function surface(path: string, given: object): unknown {
   return new Proxy(given as Record<string, unknown>, {
@@ -59,6 +58,7 @@ function surface(path: string, given: object): unknown {
 }
 
 const listen = () => () => {}
+const extensions = installedExtensions(page, NOW)
 const catalog = {
   defaultModel: catalogJson.defaultModel,
   defaultPlatformModel: "deepseek-v4-flash",
@@ -76,7 +76,8 @@ const catalog = {
   presetIds: catalogJson.byokCatalog.providers.filter((provider) => provider.preset).map((provider) => provider.id),
   liveSync: { status: "cache" },
   pricingBasisModelId: page === "models-failed" ? null : "deepseek-v4-flash",
-  applied: { platformFetchedAt: new Date(NOW).toISOString(), byokVersion: catalogJson.byokCatalog.catalog_version },
+  // 「settings-problems」一页:这台电脑从未取到过平台的模型清单。
+  applied: { platformFetchedAt: page === "settings-problems" ? null : new Date(NOW).toISOString(), byokVersion: catalogJson.byokCatalog.catalog_version },
   downloaded: { platformFetchedAt: new Date(NOW).toISOString(), byokVersion: catalogJson.byokCatalog.catalog_version },
 }
 const auth =
@@ -174,7 +175,7 @@ const api = {
   onMenuCommand: listen,
   engineInternalDirectories: async () => ({ scratch: [], defaultWorkspace: [DEFAULT_FOLDER] }),
   appVersion: async () => "0.3.10",
-  buildIdentity: async () => ({ version: "0.3.10", channel: "prod", commit: "", builtAt: "", os: "macOS", arch: "arm64" }),
+  buildIdentity: async () => ({ version: "0.3.10", channel: "prod", commit: "95b142c", date: "2026-12-16", origin: "release", os: "macOS 26.3", arch: "arm64", engine: "2.6.7" }),
   endpoints: async () => null,
   environment: async () => ({ environment: "prod" }),
   updater: { subscribe: async () => () => {}, check: async () => ({ status: "idle" }) },
@@ -209,7 +210,7 @@ const api = {
     dailyUsage: () => accountSays({ days: [6, 5, 4, 3, 2, 1, 0].map(spentOn) }),
     transactions: () => accountSays({ transactions }),
   },
-  models: { catalog: async () => catalog, subscribeCatalog: listen, refreshHealth: async () => ({ platform: null, byok: null }), subscribeRefreshHealth: listen, refresh: async () => {} },
+  models: { catalog: async () => catalog, subscribeCatalog: listen, refreshHealth: async () => ({ platform: page === "settings-problems" ? { code: "http-503" } : null, byok: null }), subscribeRefreshHealth: listen, refresh: async () => {} },
   providers: { keyStatus: async () => ({ ...keyStatus, ...(isKeyed ? { gateway: saved("0002") } : {}) }), listCustom: async () => customs, test: providerAnswers, testSaved: providerAnswers },
   moderation: { check: async () => false },
   sessionInspector: {
@@ -220,7 +221,7 @@ const api = {
   // 后台
   activity: { snapshot: async () => ({ revision: 1, items: [] }), onUpdate: listen },
   memory: { list: async () => [], onChange: listen },
-  runtimes: { status: async () => [], onChange: listen },
+  runtimes: { status: async () => runtimes, onChange: listen },
   mcp: { consents: async () => [], onConsentsChanged: listen, tasks: async () => [], onTaskChanged: listen, toolView: async () => undefined, toolIcons: async () => ({}) },
   mcpView: { act: async () => ({ ok: false }), subscribe: listen },
   networkEgress: { subscribe: listen, listApprovals: async () => ({ ok: true, value: [] }) },
@@ -234,15 +235,7 @@ const api = {
     connection: async () => ({ serverKey: "automation", url: "http://127.0.0.1:1" }),
   },
   // 定制中心
-  extensions: {
-    status: async () => packages.map(({ id, name, isOn }) => ({
-      packageId: id, scopeKey: "", v: 1, revision: 1, observedAt: NOW, installed: true, enabled: isOn,
-      operation: { kind: "idle" }, components: [], observation: "current", displayName: name, surface: "package",
-      readiness: { auth: { kind: "not_required" }, connection: { kind: "not_applicable" }, loaded: "loaded" },
-      display: { state: isOn ? "enabled" : "disabled", actions: [] },
-    })),
-    onStatusChanged: listen, discoverExternalCandidates: async () => [],
-  },
+  extensions: { status: async () => extensions.status, onStatusChanged: listen, discoverExternalCandidates: async () => [] },
   ext: {
     hostCode: { view: async () => ({ ok: true, value: [] }) },
     listInstalls: async () => ({ global: [], project: [], warnings: [] }),
@@ -250,16 +243,13 @@ const api = {
     onSessionGrantsEnded: listen,
     factorySkillIds: async () => [],
     inventoryView: async () => ({ catalogVersion: null, catalogChannel: null, rows: [], warnings: [] }),
-    installedPackages: async () => ({
-      ok: true,
-      packages: packages.map(({ id, name, isOn }) => ({
-        packageId: id, desiredState: isOn ? "enabled" : "disabled", installedGraphDigest: `sha256:${"0".repeat(64)}`,
-        displayName: name, rootComponentName: name, version: "1.0.0", origin: null, components: [],
-      })),
-    }),
+    installedPackages: async () => ({ ok: true, packages: extensions.installed }),
+    entityDetail: extensions.detail,
+    packageAuthorization: async () => ({ ok: true, items: [] }),
     nativeSources: async () => ({ ok: true, rows: [] }),
     advisoryActive: async () => ({ ids: [], fresh: true }),
-    remoteCatalog: async () => ({ source: "none", error: "" }),
+    remoteCatalog: async () => extensions.catalog,
+    packageDetail: extensions.packageDetail,
     configHealth: async () => ({ broken: false }),
     checkRuntime: async () => ({ ok: true }),
     officeRuntime: async () => ({ ready: true }),
@@ -267,8 +257,8 @@ const api = {
     onHubViewChanged: listen,
     onSourcesSearchProgress: listen,
     trustCheck: async () => ({ prompted: false, granted: true }),
-    builtinRead: async () => ({ gov: { version: 1, mode: "denylist", agents: { hide: [], disable: [], allow: [], override: {} }, skills: { deny: [], allowFactory: [] }, commands: { override: {} } }, protection: { hard: [], codepuppyInjected: [], confirm: [] }, factoryDenied: [] }),
-    checkPackageUpdates: async () => [],
+    builtinRead: async () => ({ gov: { version: 1, mode: "denylist", skills: { deny: [], allowFactory: [] }, ...extensions.builtin }, protection: { hard: [], codepuppyInjected: [], confirm: ["build"] }, factoryDenied: [] }),
+    checkPackageUpdates: async () => extensions.updates,
   },
 }
 Object.defineProperty(window, "api", { configurable: true, value: surface("", api) })
@@ -309,7 +299,7 @@ const answered = (content: unknown[], completed: boolean) => ({ id: "msg_02", ty
 const messages = {
   [CHAT]: waits
     ? [asked, answered([{ type: "text", text: "我先看看文件夹里有什么。" }, tool("running")], false)]
-    : [asked, answered([{ type: "text", text: "我先看看文件夹里有什么。" }, tool("completed"), { type: "text", text: "文件夹里只有一份 **notes.txt**。这份周报说明了三件事：\n\n1. 原生窗口已经画出来\n2. 输入法可以组字\n3. 明暗两种外观都看过\n\n```bash\ncat notes.txt\n```" }], true)],
+    : [asked, answered([{ type: "text", text: "我先看看文件夹里有什么。" }, tool("completed"), { type: "text", text: page === "block" ? rail.TABLE : "文件夹里只有一份 **notes.txt**。这份周报说明了三件事：\n\n1. 原生窗口已经画出来\n2. 输入法可以组字\n3. 明暗两种外观都看过\n\n```bash\ncat notes.txt\n```" }], true)],
 } as Record<string, unknown[]>
 const sessions = [session(CHAT, "看看周报文件夹", 1), session("ses_2", "把周报改成三段", 60 * 5), session("ses_3", "整理上周的会议记录", 60 * 26, DEFAULT_FOLDER)]
 const permissions = waits ? [{ id: "per_1", sessionID: CHAT, action: "shell", resources: [COMMAND], save: ["ls *"], source: { type: "tool", messageID: "msg_02", id: "call_1" }, metadata: { command: COMMAND } }] : []
@@ -331,6 +321,15 @@ const listed = catalog.platformModels.map((item) => ({
   time: { released: NOW },
 }))
 
+/** 引擎自带的助手与它们自己的说明(packages/core/src/plugin/{agent,plan}.ts),和自动化用的内部助手。 */
+const AGENTS = {
+  build: "The default agent. Executes tools based on configured permissions.",
+  explore: "Read-only search agent for broad searches, when an answer means looking across many files, directories, or naming conventions and you only need the conclusion, not the file contents. It works from excerpts rather than whole files, so it finds code but doesn't review or audit it.",
+  general: "General-purpose agent for researching complex questions and executing multi-step tasks. Use this agent to execute multiple units of work in parallel.",
+  plan: "Read-only agent for exploring the codebase and planning work before implementation.",
+  "codepuppy-ask": undefined,
+}
+
 const routes: Array<[string, RegExp, (url: URL, match: RegExpMatchArray) => unknown]> = [
   ["GET", /^\/api\/info$/, () => ({ version: "2.2.5" })],
   ["GET", /^\/api\/location$/, (url) => ({ directory: directoryOf(url), project: project(directoryOf(url)) })],
@@ -350,7 +349,7 @@ const routes: Array<[string, RegExp, (url: URL, match: RegExpMatchArray) => unkn
   ["GET", /^\/api\/form$/, () => ({ data: [] })],
   ["GET", /^\/api\/mcp$/, () => ({ data: [] })],
   ["GET", /^\/api\/mcp\/resource$/, () => ({ data: { resources: [], templates: [] } })],
-  ["GET", /^\/api\/agent$/, () => ({ data: ["build", "codepuppy-ask"].map((id) => ({ id, name: id, mode: "primary", hidden: false, request: { settings: {} }, permissions: [] })) })],
+  ["GET", /^\/api\/agent$/, () => ({ data: Object.entries(AGENTS).map(([id, description]) => ({ id, name: id, description, mode: "primary", hidden: false, request: { settings: {} }, permissions: [] })) })],
   ["GET", /^\/api\/(command|skill)$/, () => ({ data: [] })],
   ["GET", /^\/api\/provider\/([^/]+)$/, (_, m) => ({ data: { id: m[1], name: "Code Puppy", settings: {} } })],
   ["GET", /^\/api\/provider$/, () => ({ data: [{ id: model.providerID, name: "Code Puppy", settings: {} }] })],

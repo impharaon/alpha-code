@@ -8,10 +8,11 @@ use std::sync::{Arc, LazyLock};
 
 use rune::{El, ScrollSpec, Shadow, TextStyle, col, el, icon, row, text};
 
-use crate::components::{KeyHints, Loader, Status, StatusMark};
+use crate::components::{Badge, KeyHints, Loader, Status, StatusMark};
 use crate::frame::{colours, icon_button, medium};
 use crate::icons::{BrandName, IconName, brand_icon};
 use crate::render::{RenderContext, UiIntent, WindowParts, label_text, raster_pixels, render_with};
+use crate::theme::Tone;
 use crate::widgets::control_label;
 use crate::{ChoiceLabel, Node, Role};
 
@@ -122,6 +123,8 @@ pub enum SideMark {
     Running(ChoiceLabel),
     /// The same with the label beside it.
     Busy(ChoiceLabel),
+    /// How many things of it want a look, read as its label.
+    Count(usize, ChoiceLabel),
     Words(ChoiceLabel),
 }
 
@@ -312,7 +315,7 @@ impl SideMark {
         match self {
             Self::Icon(_) | Self::Brand(_) => None,
             Self::Sign(_, words) | Self::Dot(_, words) | Self::Status(_, words) => Some(words),
-            Self::Running(words) | Self::Busy(words) | Self::Words(words) => Some(words),
+            Self::Running(words) | Self::Busy(words) | Self::Words(words) | Self::Count(_, words) => Some(words),
         }
     }
 }
@@ -648,6 +651,10 @@ impl<F> Draw<'_, F> {
                 self.node::<S>(&Loader::new(format!("{row}:running"), words.clone()).only().into())
             }
             SideMark::Busy(words) => self.node::<S>(&Loader::new(format!("{row}:running"), words.clone()).into()),
+            SideMark::Count(count, words) => {
+                let badge = Badge::count(format!("{row}:count"), *count).tone(Tone::Warning);
+                self.node::<S>(&badge.into()).label(self.say(words))
+            }
             SideMark::Words(words) => {
                 control_label(&self.say(words), type_scale.regular(type_scale.caption), palette.text_muted)
             }

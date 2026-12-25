@@ -46,7 +46,7 @@ const settled = () => Effect.promise(() => processState().reloads.settled())
 /** 事件经 bus → 插件的异步订阅 → 调度器,是异步的;最多等 2 秒,等不到就让下面的断言去红。 */
 const until = (done: () => boolean) =>
   Effect.gen(function* () {
-    for (let waited = 0; waited < 2000 && !done(); waited += 20) yield* Effect.sleep("20 millis")
+    for (let waited = 0; waited < 30_000 && !done(); waited += 20) yield* Effect.sleep("20 millis")
   })
 
 

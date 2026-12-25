@@ -45,7 +45,7 @@ use codepuppy_desktop::{HostError, Surface, WALLET_SIZE, WindowShell};
 use codepuppy_engine::{ManagedLimits, ManagedNodeRuntime};
 use codepuppy_platform::web_surface::web_view_stores;
 use codepuppy_platform::{HostTarget, RootOwnership, host_target};
-use codepuppy_preview::{Command as PreviewCommand, PageZoom};
+use codepuppy_preview::{Command as PreviewCommand, PageZoom, PreviewBody, PreviewStatus, ReadyPreview};
 use codepuppy_ui::host::{App, AppHandle, Env};
 use codepuppy_ui::{Message, UiIntent};
 use codepuppy_workspace::ClearPhase;
@@ -91,7 +91,8 @@ fn main() {
     if host_target() != HostTarget::MacOs {
         return;
     }
-    let (mut chosen, home) = supervised::begin(&[QUITS, STAYS, FAILS, CLEARS, PREVIEW, DOCUMENT, WALLET]);
+    let (mut chosen, home) =
+        supervised::begin_as(&[QUITS, STAYS, FAILS, CLEARS, PREVIEW, DOCUMENT, WALLET], as_an_application);
     match std::env::var(ALONE).as_deref() {
         Ok(QUITS) => return signs_out_and_quits(&home),
         Ok(STAYS) => return signs_out_and_stays(&home),
@@ -129,7 +130,7 @@ fn main() {
                 looked.push((PREVIEW, a_preview(&window), "nothing of it"));
             }
             if chosen.contains(&DOCUMENT) {
-                looked.push((DOCUMENT, a_document(&window), "nothing of it"));
+                looked.push((DOCUMENT, a_document(&window), "a view of the system gets the document"));
             }
             if chosen.contains(&WALLET) {
                 let seen = the_wallet(&world, &window, other, &partitions, &home, &ownership);
@@ -167,6 +168,9 @@ impl Started {
         let document = include_bytes!("../../crates/codepuppy-preview/samples/python-docx-filled.docx");
         std::fs::write(world.folder.path.join("filled.docx"), document).unwrap();
         std::fs::write(world.folder.path.join("none.docx"), "no document").unwrap();
+        let film = include_bytes!("../samples/platform-sample.mp4");
+        std::fs::write(world.folder.path.join("film.mp4"), film).unwrap();
+        std::fs::write(world.folder.path.join("none.mp4"), &film[..64]).unwrap();
         let instance = world.root.claim();
         let ownership = instance.ownership().clone();
         let composed = world.compose_on(world.engine.clone(), instance);
@@ -526,17 +530,23 @@ fn a_preview(window: &Window) -> bool {
     seen
 }
 
-/// Puts the page that lays out documents where a package has it: this program is the application here.
-fn package_the_office_page() {
-    let runtimes = std::env::current_exe().unwrap().parent().unwrap().join("runtimes");
-    std::fs::create_dir_all(&runtimes).unwrap();
-    let page = runtimes.join("office-preview");
-    // The one of an earlier run leads to where the page lay then.
-    std::fs::remove_file(&page).ok();
-    std::os::unix::fs::symlink(office_page::office_page(), page).unwrap();
+/// This program as that of an application in `home`: one that is part of none shows no document as it is laid out.
+fn as_an_application(home: &Path) -> Command {
+    let program = home.join("Check.app/Contents/MacOS/Check");
+    std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+    std::fs::copy(std::env::current_exe().unwrap(), &program).unwrap();
+    Command::new(program)
 }
 
-/// A Word document of one page, laid out by the view. What is no document at all is not, and is said.
+/// Puts the page that lays out documents where a package has it.
+fn package_the_office_page() {
+    let contents = std::env::current_exe().unwrap().ancestors().nth(2).unwrap().to_path_buf();
+    let engine = contents.join("Resources/runtimes/engine");
+    std::fs::create_dir_all(&engine).unwrap();
+    std::os::unix::fs::symlink(office_page::office_page(), engine.join("office-page")).unwrap();
+}
+
+/// A Word document of one page and a film, shown by the view. What is no document at all is not, and is said.
 /// Returns whether all of it was looked at.
 fn a_document(window: &Window) -> bool {
     const REGION: &str = feature_workspace::PREVIEW_SURFACE_KEY;
@@ -552,6 +562,13 @@ fn a_document(window: &Window) -> bool {
     // How large it stands there, in percent; `None` while it is as wide as its place.
     let size = || window.ask(|shell| Some(shell.host().preview_pane(shell.window())?.zoom));
     open("filled.docx");
+    // Without the page for it its text is read instead, which a locked screen would not tell.
+    until("a view gets the document", || {
+        let pane = window.ask(|shell| shell.host().preview_pane(shell.window()));
+        let has_view =
+            |status| matches!(status, PreviewStatus::Ready(ReadyPreview { body: PreviewBody::Web { .. }, .. }));
+        pane.is_some_and(|pane| has_view(pane.status))
+    });
     let mut seen = shows("the document is laid out", || {
         window.draws_in(REGION) && size().is_some() && !window.page_has(LAYING_OUT)
     });
@@ -561,8 +578,20 @@ fn a_document(window: &Window) -> bool {
         until("it is larger", || size() == Some(PageZoom::Percent(110)));
         assert!(window.draws_in(REGION) && !window.page_has(LAYING_OUT), "nothing is laid out again for that");
         open("none.docx");
-        seen = shows("what is no document is said", || window.page_has("workspace/preview-problem"));
+        seen = shows("what is no document is said", || window.page_has("workspace/preview-failed"));
         seen = seen && shows("and has no view", || !window.draws_in(REGION));
+        open("film.mp4");
+        let is_there = || window.draws_in(REGION) && !window.page_has(LAYING_OUT);
+        seen = seen && shows("the film is there", is_there);
+        // It ends with its page and begins anew on the way back.
+        window.go(Surface::Account);
+        until("no player is left", || {
+            window.ask(|shell| shell.host().preview_pane(shell.window()).unwrap().native.placement.is_none())
+        });
+        window.go(Surface::Workspace);
+        seen = seen && shows("the film is there again", is_there);
+        open("none.mp4");
+        seen = seen && shows("what cannot be played is said", || window.page_has("workspace/preview-unsupported"));
     }
     window.ask(|shell| shell.host().preview_command(PreviewCommand::Close { window: shell.window() })).unwrap();
     window.go(Surface::Account);

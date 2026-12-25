@@ -28,9 +28,13 @@ impl HostCore {
         if surface == Surface::Conversation && before != surface {
             // Coming back to the conversation shows the requests that still wait.
             self.unfold_approvals(window);
+            self.observe_home(window);
         }
         if surface == Surface::Account && before != surface {
             self.account_page_opened();
+        }
+        if surface == Surface::Settings && before != surface {
+            self.settings_page_opened(window);
         }
         self.windows.redraw(window);
         if before.mode() != surface.mode() {
@@ -88,6 +92,9 @@ impl HostCore {
         true
     }
 }
+
+/// The section of the settings where the user clears what this computer keeps.
+const CLEARS_DATA: SettingsSectionTab = SettingsSectionTab::Diagnostics;
 
 impl DesktopHost {
     /// Opens a window on `surface` in the host's locale and the look of the settings.
@@ -271,11 +278,7 @@ impl DesktopHost {
             CommandRoute::Workspace(action) => return self.workspace_action(window, action),
             CommandRoute::Customization(action) => return self.customization_action(window, action),
             CommandRoute::RunSelectedAutomation => {
-                let selected = {
-                    let core = self.core.borrow();
-                    let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-                    core.automation_props(state).selected
-                };
+                let selected = self.core.borrow().shown_automation(window);
                 let id =
                     selected.ok_or(AutomationError::Domain(codepuppy_automation::DomainError::UnknownAutomation))?;
                 return self.automation_action(window, AutomationAction::RunNow(id));
@@ -311,6 +314,19 @@ impl DesktopHost {
             CommandRoute::Trail(step) => return self.go_along(window, step),
             CommandRoute::Zoom(step) => self.core.borrow_mut().zoom(step),
             CommandRoute::FullScreen => self.core.borrow_mut().windows.ask_system(window, SystemAsk::FullScreen),
+            CommandRoute::CheckForUpdates => return self.core.borrow_mut().ask_for_updates(window),
+            CommandRoute::ExportLogs => return self.core.borrow_mut().export_logs(window),
+            CommandRoute::Relaunch => return self.core.borrow_mut().relaunch(window),
+            CommandRoute::BackUpChats => return self.core.borrow_mut().back_up_chats(window),
+            CommandRoute::ExportChats => return self.core.borrow_mut().export_chats(window),
+            CommandRoute::OpenBackups => return self.core.borrow_mut().open_backups(window),
+            CommandRoute::UninstallHelp => self.core.borrow_mut().open_uninstall_help(window),
+            CommandRoute::Licences => return self.core.borrow_mut().open_licences(window),
+            CommandRoute::About => return self.core.borrow_mut().show_about(window, true),
+            CommandRoute::ClearData => {
+                self.set_surface(window, Surface::Settings);
+                self.settings_action(window, SettingsAction::SelectSection(CLEARS_DATA))?;
+            }
         }
         Ok(())
     }

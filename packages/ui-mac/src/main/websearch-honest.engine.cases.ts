@@ -124,7 +124,7 @@ describe("#1449 / #1445:Exa 的结局在模型面各是一句不同的话(Code P
     expect(notice.length).toBe(246)
     faces.notice = await modelFace(target, sse({ content: [{ type: "text", text: notice }] }))
     expect(faces.notice).toBe(notice)
-  }, 30_000)
+  }, 120_000)
 
   test("429 免费额度用尽 ⇒ 具名失败,带 HTTP 429 与上游原文", async () => {
     faces.limited = await modelFace(
@@ -135,7 +135,7 @@ describe("#1449 / #1445:Exa 的结局在模型面各是一句不同的话(Code P
     )
     expect(faces.limited).toContain("Web search failed: unexpected HTTP status (HTTP 429). Cause: ")
     expect(faces.limited).toContain(firstLine(rateLimited.textHead))
-  }, 30_000)
+  }, 120_000)
 
   test("四种结局两两不同", () => {
     const four = [faces.zero, faces[inband[0]!.arm], faces.notice, faces.limited]

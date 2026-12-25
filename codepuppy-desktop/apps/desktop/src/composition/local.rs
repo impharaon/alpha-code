@@ -32,6 +32,7 @@ use codepuppy_permissions::partitions::{partition_of, partitions_of};
 use codepuppy_permissions::protected::{ProtectedRoots, TOOL_POLICY_FOLDER};
 use codepuppy_permissions::rules::CapabilityRule;
 use codepuppy_platform::fence::{is_there, real_path};
+use codepuppy_platform::system::scheduled_wake::jobs_in_home;
 use codepuppy_platform::web_surface::web_view_storage;
 use codepuppy_platform::{
     ContainmentError, FencePolicySpec, FenceTarget, PlatformPreviewReader, PtyError, PtySessionHandle, PtySupervisor,
@@ -183,9 +184,14 @@ impl EngineProjects {
 /// and W12 of `packages/ext/host/main/process-fence-profile.ts`).
 const TEMPORARY_ROOTS: [&str; 2] = ["/private/tmp", "/private/var/folders"];
 
-/// The folders of a data root nobody a fence holds may read.
-const CREDENTIAL_STORES: [LayoutKey; 4] =
-    [LayoutKey::Credentials, LayoutKey::ConnectorRuntime, LayoutKey::Crashpad, LayoutKey::Partitions];
+/// What nobody a fence holds may read of a data root. Users export keys in the files of their shell.
+const CREDENTIAL_STORES: [LayoutKey; 5] = [
+    LayoutKey::Credentials,
+    LayoutKey::ConnectorRuntime,
+    LayoutKey::Crashpad,
+    LayoutKey::Partitions,
+    LayoutKey::ShellEnv,
+];
 
 /// `protected` with what the home of the user who runs this process keeps. It looks at the disk, so
 /// never from a frame.
@@ -203,7 +209,9 @@ fn protected_for(protected: ProtectedRoots, home: Option<&Path>, homebrew: &[&st
     let configuration = [relative_path(LayoutKey::EngineGlobal), &policy];
     let credentials = CREDENTIAL_STORES.map(relative_path);
     let home = home.and_then(|home| Some(restat_directory(home.to_str()?).ok()?.canonical_dir));
-    let listed = home.iter().fold(protected.with_stores(&configuration, &credentials), ProtectedRoots::with_home);
+    let listed = home.iter().fold(protected.with_stores(&configuration, &credentials), |listed, home| {
+        listed.with_home(home).with_own_files(home, &jobs_in_home(), |folder| Path::new(folder).is_dir())
+    });
     let listed = homebrew.iter().fold(listed, |listed, prefix| match real_path(&format!("{prefix}/bin/brew")) {
         Some(launcher) => listed.with_homebrew(prefix, &launcher, is_there),
         None => listed,
@@ -645,7 +653,13 @@ mod tests {
             listed.sort_unstable();
             listed
         };
-        let stores = [LayoutKey::Credentials, LayoutKey::ConnectorRuntime, LayoutKey::Crashpad, LayoutKey::Partitions];
+        let stores = [
+            LayoutKey::Credentials,
+            LayoutKey::ConnectorRuntime,
+            LayoutKey::Crashpad,
+            LayoutKey::Partitions,
+            LayoutKey::ShellEnv,
+        ];
         let pages = web_view_storage();
         assert_eq!(pages.is_some(), codepuppy_platform::host_target() == codepuppy_platform::HostTarget::MacOs);
         let mut closed: Vec<_> =

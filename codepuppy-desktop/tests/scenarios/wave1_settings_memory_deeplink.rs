@@ -61,7 +61,7 @@ fn two_windows_edit_disjoint_groups_on_every_section_and_every_edit_lands_once()
     // A shortcut override of a listed command and one of a command this build does not list.
     let seeded = json!({
         "v": 1,
-        "ui": { "keybinds": { "mode.models": "mod+9", "plugin.custom": "mod+8" } },
+        "ui": { "keybinds": { "mode.chat": "mod+9", "plugin.custom": "mod+8" } },
         "desktop": {},
         "updater": {},
         "endpoints": {},
@@ -80,19 +80,9 @@ fn two_windows_edit_disjoint_groups_on_every_section_and_every_edit_lands_once()
     // so window 2 edits from a revision that is already gone and its edit is merged, not lost.
     let rounds: [(&str, &str, &str, &str); 4] = [
         ("settings/tab-general", "settings/followup#1", "settings/tab-memory", "settings/memory-inject"),
-        (
-            "settings/tab-appearance",
-            "settings/font-size-increase",
-            "settings/tab-memory",
-            "settings/memory-max-items:more",
-        ),
+        ("settings/tab-general", "settings/font-size:more", "settings/tab-memory", "settings/memory-max-items:more"),
         ("settings/tab-keybinds", "settings/keybinds-reset", "settings/tab-notifications", "settings/notify-agent"),
-        (
-            "settings/tab-general",
-            "settings/show-reasoning-summaries",
-            "settings/tab-notifications",
-            "settings/notify-errors",
-        ),
+        ("settings/tab-general", "settings/release-notes", "settings/tab-notifications", "settings/notify-errors"),
     ];
     for (tab1, edit1, tab2, edit2) in rounds {
         press_only(&mut rt1, tab1);
@@ -120,7 +110,7 @@ fn two_windows_edit_disjoint_groups_on_every_section_and_every_edit_lands_once()
         [(String::from("plugin.custom"), String::from("mod+8"))],
         "the reset drops listed commands only"
     );
-    assert_eq!(ui.general.show_reasoning_summaries, !before.general.show_reasoning_summaries);
+    assert_eq!(ui.general.release_notes, !before.general.release_notes);
     assert_eq!(ui.permissions, before.permissions, "no control of any page edits them (U-27)");
     assert_eq!(ui.memory.inject, !before.memory.inject);
     assert_eq!(ui.memory.max_items, before.memory.max_items + 1);
@@ -437,54 +427,56 @@ fn text_typed_into_settings_fields_with_keys_and_the_input_method_stays_the_wind
     let (id1, id2) = (w1.window(), w2.window());
     let mut rt1 = runtime(w1, false);
     let mut rt2 = runtime(w2, false);
-    press(&mut rt1, "settings/tab-appearance");
-    press(&mut rt2, "settings/tab-appearance");
-    let committed = host.settings_snapshot().ui.unwrap().value.appearance.sans;
+    const ADDRESS: &str = "settings/endpoint-web";
+    press(&mut rt1, "settings/tab-diagnostics");
+    press(&mut rt2, "settings/tab-diagnostics");
+    let stored = || host.settings_snapshot().endpoints.unwrap().web;
+    let committed = field(&host, id1, ADDRESS).0;
 
-    // Window 1 clears the sans font field with Backspace and types a new name, part of it through
-    // the input method.
-    press(&mut rt1, "settings/font-sans");
-    assert_eq!(focused(&rt1).as_deref(), Some("settings/font-sans"), "a press focuses the field");
+    // Window 1 clears the field with Backspace and types an address, part of it through the input method.
+    press(&mut rt1, ADDRESS);
+    assert_eq!(focused(&rt1).as_deref(), Some(ADDRESS), "a press focuses the field");
     for _ in committed.chars() {
         key(&mut rt1, Key::Backspace, Mods::NONE);
     }
-    type_text(&mut rt1, "Noto ");
+    type_text(&mut rt1, "https://a.test/");
     ime(&mut rt1, Ime::Preedit(String::from("song ti"), Some((7, 7)), Vec::new()));
-    assert_eq!(field(&host, id1, "settings/font-sans"), (String::from("Noto "), Some(String::from("song ti"))));
-    assert_eq!(focused(&rt1).as_deref(), Some("settings/font-sans"), "the composition keeps the focus");
+    assert_eq!(field(&host, id1, ADDRESS), (String::from("https://a.test/"), Some(String::from("song ti"))));
+    assert_eq!(focused(&rt1).as_deref(), Some(ADDRESS), "the composition keeps the focus");
     ime(&mut rt1, Ime::Commit(String::from("宋体")));
-    assert_eq!(field(&host, id1, "settings/font-sans"), (String::from("Noto 宋体"), None));
+    assert_eq!(field(&host, id1, ADDRESS), (String::from("https://a.test/宋体"), None));
     // Typing is the window's own: nothing is written and window 2 shows the committed value.
-    assert_eq!(host.settings_snapshot().ui.unwrap().value.appearance.sans, committed);
+    assert_eq!(stored(), None);
     refresh(&mut rt2);
-    assert_eq!(field(&host, id2, "settings/font-sans"), (committed.clone(), None));
-    assert!(!element(&rt1, "settings/fonts-apply").unwrap().disabled);
-    assert!(element(&rt2, "settings/fonts-apply").unwrap().disabled);
+    assert_eq!(field(&host, id2, ADDRESS), (committed.clone(), None));
+    assert!(!element(&rt1, "settings/endpoints-apply").unwrap().disabled);
+    assert!(element(&rt2, "settings/endpoints-apply").unwrap().disabled);
 
     // Return applies the field; every window then shows the committed value.
     key(&mut rt1, Key::Enter, Mods::NONE);
-    assert_eq!(host.settings_snapshot().ui.unwrap().value.appearance.sans, "Noto 宋体");
+    assert_eq!(stored().as_deref(), Some("https://a.test/宋体"));
     refresh(&mut rt2);
-    assert_eq!(field(&host, id1, "settings/font-sans"), (String::from("Noto 宋体"), None));
-    assert_eq!(field(&host, id2, "settings/font-sans"), (String::from("Noto 宋体"), None));
-    assert!(element(&rt1, "settings/fonts-apply").unwrap().disabled);
+    assert_eq!(field(&host, id1, ADDRESS), (String::from("https://a.test/宋体"), None));
+    assert_eq!(field(&host, id2, ADDRESS), (String::from("https://a.test/宋体"), None));
+    assert!(element(&rt1, "settings/endpoints-apply").unwrap().disabled);
 
-    // The editor field takes its text the same way and the Apply button submits it. A value the
+    // Another field takes its text the same way and the Apply button submits it. A value the
     // settings domain refuses is shown as refused and stays typed, so it can be corrected.
-    press(&mut rt2, "settings/tab-general");
-    press(&mut rt2, "settings/open-files-with");
+    const PLATFORM: &str = "settings/endpoint-platform";
+    let platform = || host.settings_snapshot().endpoints.unwrap().platform;
+    press(&mut rt2, PLATFORM);
     type_text(&mut rt2, "zed");
-    press(&mut rt2, "settings/open-files-with-apply");
+    press(&mut rt2, "settings/endpoints-apply");
     assert!(matches!(node(&host, id2, "settings/error"), Node::Component(Component::InlineNotice(_))));
-    assert_eq!(field(&host, id2, "settings/open-files-with"), (String::from("zed"), None));
-    assert_eq!(host.settings_snapshot().ui.unwrap().value.general.open_files_with, "");
-    press(&mut rt2, "settings/open-files-with");
+    assert_eq!(field(&host, id2, PLATFORM), (String::from("zed"), None));
+    assert_eq!(platform(), None);
+    press(&mut rt2, PLATFORM);
     for _ in "zed".chars() {
         key(&mut rt2, Key::Backspace, Mods::NONE);
     }
-    type_text(&mut rt2, "dev.zed.Zed");
-    press(&mut rt2, "settings/open-files-with-apply");
-    assert_eq!(host.settings_snapshot().ui.unwrap().value.general.open_files_with, "dev.zed.Zed");
+    type_text(&mut rt2, "https://b.test");
+    press(&mut rt2, "settings/endpoints-apply");
+    assert_eq!(platform().as_deref(), Some("https://b.test"));
     assert!(host.page(id2).unwrap().find("settings/error").is_none());
 
     // In the memory editor Return starts a new line, and Save writes the text.

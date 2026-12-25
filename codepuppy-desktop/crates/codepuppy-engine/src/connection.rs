@@ -19,7 +19,7 @@ use codepuppy_contracts::entities::{
 };
 use codepuppy_contracts::primitives::{EpochFence, Redacted};
 use codepuppy_session::{ChatListing, HistorySnapshot};
-use codepuppy_workspace::{ToolWrite, TurnPatch};
+use codepuppy_workspace::{ToolWrite, TurnPatches};
 use serde_json::json;
 
 use crate::client::wire::lock;
@@ -30,6 +30,8 @@ use crate::client::{
 use crate::sse::projector::EventProjector;
 use crate::sse::{EngineApproval, EngineElicitation, EngineEventStream, EngineSubscription};
 
+mod connector_calls;
+mod connector_tools;
 pub(crate) mod connectors;
 pub(crate) mod directories;
 mod files;
@@ -37,8 +39,10 @@ pub(crate) mod history;
 mod offers;
 mod records;
 
+pub use self::connector_calls::{CallEnd, ConnectorCall, ConnectorCalls};
+pub use self::connector_tools::ConnectorTool;
 pub use self::connectors::{
-    ConnectorSignIn, ConnectorState, ConnectorTimeouts, EngineConnector, LocalConnector, SignInState,
+    ConnectorSignIn, ConnectorState, ConnectorTimeouts, EngineConnector, LocalConnector, SignInRefusal, SignInState,
 };
 pub use self::directories::{DirectoryRefusal, DirectoryTranslator};
 pub use self::history::EngineReadError;
@@ -273,7 +277,7 @@ impl EngineConnectionHandle {
     }
 
     /// What the last turn of `session` changed in the files of its folder.
-    pub fn turn_changes(&self, session: &SessionId) -> Result<Vec<TurnPatch>, EngineReadError> {
+    pub fn turn_changes(&self, session: &SessionId) -> Result<TurnPatches, EngineReadError> {
         history::turn_changes(self, session)
     }
 

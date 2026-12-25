@@ -821,6 +821,7 @@ pub fn production_ports(
     let web = HostEnvironment::registry()
         .and_then(|registry| Some(registry.entry(EnvironmentTier::Prod).ok()?.direct.web.as_str().to_owned()));
     let wallet = web.as_deref().and_then(|origin| WebOrigin::parse(origin).ok());
+    let preinstalled = engine.as_ref().and_then(|engine| engine.preinstalled_packages());
     let connectors = engine.clone().map(|engine| {
         Arc::new(EngineConnectors::new(engine, Arc::clone(&browser), composition.runtime_snapshot.clone()))
     });
@@ -832,6 +833,7 @@ pub fn production_ports(
         authorizer: connectors.clone().map(|connectors| connectors as Arc<dyn ConnectorSignIns>),
         launcher: connectors
             .map(|connectors| Arc::new(EngineConnectorLauncher(connectors)) as Arc<dyn ConnectorLauncher>),
+        preinstalled,
     };
     let partitions = composition.layout.path(LayoutKey::Partitions).to_path_buf();
     let web_views = PlatformWebSurfaceBackend::new(partitions);

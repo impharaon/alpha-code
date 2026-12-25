@@ -1234,13 +1234,23 @@ impl PackagesDb {
         tombstoned(&self.lock(), id)
     }
 
+    /// The version of the installed `package`, which is empty for one that names none. `None` for one that is not
+    /// installed.
+    pub fn installed_version(&self, package: &PackageKey) -> Result<Option<String>, PackagesDbError> {
+        Ok(self.definition_text(package, "$.version")?.map(Option::unwrap_or_default))
+    }
+
+    /// The text at `path` in the definition of the installed `package`, if it is installed and has one there.
+    fn definition_text(&self, package: &PackageKey, path: &str) -> Result<Option<Option<String>>, PackagesDbError> {
+        let connection = self.lock();
+        let Some((pkg, _)) = package_row(&connection, package)? else { return Ok(None) };
+        let text = "SELECT json_extract(manifest_json, ?2) FROM packages WHERE pkg = ?1";
+        Ok(Some(connection.query_row(text, params![pkg, path], |row| row.get(0))?))
+    }
+
     /// The programs of the user the installed `package` says it needs. None for one that is not installed.
     pub fn programs_needed_by(&self, package: &PackageKey) -> Result<Vec<String>, PackagesDbError> {
-        let connection = self.lock();
-        let Some((pkg, _)) = package_row(&connection, package)? else { return Ok(Vec::new()) };
-        let named = "SELECT json_extract(manifest_json, '$.presentation.runtimeDep') FROM packages WHERE pkg = ?1";
-        let named: Option<String> = connection.query_row(named, params![pkg], |row| row.get(0))?;
-        let named = named.unwrap_or_default();
+        let named = self.definition_text(package, "$.presentation.runtimeDep")?.flatten().unwrap_or_default();
         let programs = named.split(|c: char| c == ',' || c.is_whitespace()).filter(|program| !program.is_empty());
         Ok(programs.map(str::to_owned).collect())
     }

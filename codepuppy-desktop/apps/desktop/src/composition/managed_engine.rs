@@ -657,6 +657,9 @@ fn aside<T: Send + 'static>(given: T, work: impl FnOnce(T) + Send + 'static) -> 
     }
 }
 
+/// The folder of the packages an installation comes with, beside its entry.
+const PREINSTALLED_PACKAGES: &str = "catalog-v2";
+
 const NOT_SERVED: &str = "this host does not serve the request";
 
 fn not_served(message: &SidecarInbound) -> Option<HostReply> {
@@ -1823,6 +1826,11 @@ impl EngineActivatorPort for ManagedEngineActivator {
 
     fn has_a_folder_taken_back(&self, instance: EngineInstanceId) -> bool {
         lock(&self.running).get(&instance).is_some_and(|engine| self.keeps_a_folder(&engine.known))
+    }
+
+    fn preinstalled_packages(&self) -> Option<PathBuf> {
+        let folder = self.config.install.entry.with_file_name(PREINSTALLED_PACKAGES);
+        folder.is_dir().then_some(folder)
     }
 
     fn app_places(&self, instance: EngineInstanceId, connector: &str) -> AppPlaces {

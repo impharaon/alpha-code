@@ -227,6 +227,11 @@ pub fn compose_with_sealer(
 }
 
 impl Composition {
+    /// Where the extensions ledger of this data root opens from.
+    pub(crate) fn packages_source(&self) -> PackagesLedgerSource {
+        PackagesLedgerSource { layout: self.layout.clone(), hardening: self.hardening.clone() }
+    }
+
     /// Projects the user capability config into the last-good input of the engine, which a broken
     /// config leaves as it was.
     pub fn project_engine_config(&self) -> ProjectionReport {
@@ -258,7 +263,7 @@ impl Composition {
     /// changing them. The binary and every test build their host here: there is no second way to
     /// assemble one.
     pub fn desktop_host(&self, config: HostConfig, environment: HostEnvironment) -> DesktopHost {
-        let packages_source = PackagesLedgerSource { layout: self.layout.clone(), hardening: self.hardening.clone() };
+        let packages_source = self.packages_source();
         // Only an existing extensions ledger is opened (and recovered) at startup; a fresh data root
         // gets its ledger from the first install.
         let (report, packages) = match environment.start {

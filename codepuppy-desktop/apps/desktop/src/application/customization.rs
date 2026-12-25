@@ -152,6 +152,8 @@ impl ExtensionsRestore {
             return;
         }
         put_ledger(host, self.source.open(), self.snapshot.clone(), self.generation, self.clock.as_ref());
+        // Whoever waits for what is installed waits for these as well: the first engine has them.
+        host.lock().unwrap_or_else(PoisonError::into_inner).install_preinstalled(self.clock.now_utc());
     }
 }
 
@@ -518,6 +520,12 @@ impl HostCore {
     /// The data root was emptied: `view` is what is installed there now.
     pub(super) fn extensions_cleared(&mut self, look: ExtensionsLook) {
         self.extensions.show(look);
+        if self.extensions.lock().has_preinstalled() {
+            // It is as new now. A lane that does not take it leaves that to the next start.
+            let clock = Arc::clone(&self.extensions.clock);
+            let again = move |host: &mut ExtensionsHost| host.install_preinstalled(clock.now_utc());
+            self.submit(self.extensions.view_job(again, |_, ()| None)).ok();
+        }
     }
 
     /// `window` typed `text` as the path of a file to import.
@@ -568,7 +576,8 @@ impl HostCore {
         let (snapshot, clock) = (scope.runtime_snapshot.clone(), Arc::clone(&scope.clock));
         let generation = self.server.generation();
         let open = Job::on(LaneName::Host, move || {
-            let look = put_ledger(&host, source.open(), snapshot, generation, clock.as_ref());
+            put_ledger(&host, source.open(), snapshot, generation, clock.as_ref());
+            let ((), look) = act_and_look(&host, |host| host.install_preinstalled(clock.now_utc()));
             let settle: Settle<ExtensionsScope> = Box::new(move |own, _, _| {
                 own.is_read = true;
                 own.show(look);
@@ -1772,6 +1781,7 @@ mod tests {
                 catalog: CatalogSource::published(ORIGIN, verifier),
                 authorizer: Some(Arc::<SignIn>::clone(&self.user)),
                 launcher: Some(Arc::<Launcher>::clone(&self.launcher)),
+                preinstalled: None,
             };
             rt.state.host().connect_customization(services).unwrap();
             settle(&mut rt);

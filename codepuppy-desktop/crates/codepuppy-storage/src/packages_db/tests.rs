@@ -339,7 +339,9 @@ fn an_installed_package_says_which_programs_of_the_user_it_needs() {
         db.finish(db.install_package_tx(&prepared, &named, AT).unwrap(), AT).unwrap();
         assert_eq!(db.programs_needed_by(&key(id, &scope)).unwrap(), needed);
     }
-    assert!(db.programs_needed_by(&key("pkg.nobody", &scope)).unwrap().is_empty());
+    assert_eq!(db.installed_version(&key(id, &scope)).unwrap().as_deref(), Some(""));
+    let nobody = key("pkg.nobody", &scope);
+    assert!(db.programs_needed_by(&nobody).unwrap().is_empty() && db.installed_version(&nobody).unwrap().is_none());
 }
 
 #[test]

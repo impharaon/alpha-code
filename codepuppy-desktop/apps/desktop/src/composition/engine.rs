@@ -10,6 +10,7 @@
 //! [`CommandEngineActivator`] is enough, through [`EngineLauncher`].
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
@@ -277,6 +278,10 @@ pub trait EngineActivatorPort: Send + Sync {
     /// Whether the engine still has a folder of that kind open.
     fn has_a_folder_taken_back(&self, _instance: EngineInstanceId) -> bool {
         false
+    }
+    /// The folder of the packages the installation of the engine comes with.
+    fn preinstalled_packages(&self) -> Option<PathBuf> {
+        None
     }
     /// What the installation of the engine has for `connector`. An activator that runs no installation of its
     /// own has nothing.
@@ -993,6 +998,11 @@ impl LazyEngine {
     pub(crate) fn has_a_folder_taken_back_in(&self, generation: EngineGeneration) -> bool {
         let engine = self.generations.instances().get(&generation).and_then(|instance| instance.engine);
         engine.is_some_and(|engine| self.activator.has_a_folder_taken_back(engine))
+    }
+
+    /// The folder of the packages the installation comes with.
+    pub(crate) fn preinstalled_packages(&self) -> Option<PathBuf> {
+        self.activator.preinstalled_packages()
     }
 
     /// What the installation the engine of `generation` runs from has for `connector`.

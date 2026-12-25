@@ -12,7 +12,9 @@ use std::time::Duration;
 
 use codepuppy_automation::{DomainError as LedgerError, LinkedCloudJob, RunFailureReason};
 use codepuppy_cloud::JobStatus;
-use codepuppy_contracts::entities::{AutomationId, CloudJobId, CloudScheduleId, EnginePurpose, StagedPromptRef};
+use codepuppy_contracts::entities::{
+    AccountId, AutomationId, CloudJobId, CloudScheduleId, EnginePurpose, StagedPromptRef,
+};
 use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason};
 use codepuppy_session::timeline::PartPayload;
@@ -181,8 +183,9 @@ pub(super) struct AutomationScope {
     ending: Vec<StagedPromptRef>,
     /// What the user changes of them, one at a time for each.
     changes: Changes,
-    /// Those the cloud was asked to start without an answer: it may do so by now, and nobody knows of that.
-    unheard: Vec<AutomationId>,
+    /// Those the cloud was asked to start for an account, without an answer: it may do so by now, and nobody knows of
+    /// that.
+    unheard: Vec<(AccountId, AutomationId)>,
     ids: Arc<dyn IdMintPort>,
     clock: Arc<dyn ClockPort>,
 }
@@ -765,7 +768,7 @@ impl HostCore {
             part: state.parts.automation(),
             folder: state.chat.as_ref().map(|chat| &chat.directory),
             followed: &|job| self.cloud_job_followed(job),
-            is_signed_in: self.account.signed_in().is_some(),
+            account: self.account.signed_in(),
             login: self.automation.login.as_ref().and_then(LoginSwitch::shown),
             now: self.kernel.clock.now_utc(),
             instant: self.kernel.clock.monotonic(),
@@ -1247,6 +1250,9 @@ mod tests {
         }
 
         fn cancel(&self, staged: &StagedPromptRef) -> Result<(), MutationFailure<EngineRefusal>> {
+            if self.unreachable.load(Ordering::SeqCst) > 0 {
+                return Err(unanswered());
+            }
             self.items.lock().unwrap().insert(staged.message_id.clone(), Item::Finished(TurnOutcome::Cancelled));
             self.cancelled.lock().unwrap().push(staged.clone());
             Ok(())
@@ -3982,7 +3988,7 @@ mod tests {
         });
         press(&mut rt, "automation/tab#1");
         rest(&host);
-        let blank = page::Saving::Failed(Message::AutomationNameBlank.into());
+        let blank = page::Saving::Failed(HostError::OperationRefused(Message::AutomationNameBlank));
         assert_eq!(row(Row::Name).map(|edit| edit.saving), Some(blank));
         assert_eq!(tasks(&host)[0].name, "brief");
         type_into(&mut rt, NAME, "n");

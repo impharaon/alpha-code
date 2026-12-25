@@ -1,7 +1,7 @@
 //! Tasks the cloud starts by itself: it keeps their schedule, and what it ran while this computer was off is
 //! read later. Here they are never due.
 
-use codepuppy_contracts::entities::{AutomationId, CanonicalDirectory, CloudJobId, CloudScheduleId};
+use codepuppy_contracts::entities::{AccountId, AutomationId, CanonicalDirectory, CloudJobId, CloudScheduleId};
 use codepuppy_contracts::primitives::UtcTimestamp;
 use serde::{Deserialize, Serialize};
 
@@ -11,11 +11,21 @@ use crate::{AutomationContext, AutomationTask, DomainError};
 /// How far back the cloud is asked for what ran while nobody looked, when nothing is known yet.
 const LOOKS_BACK_MILLIS: i64 = 7 * 24 * 3_600_000;
 
+/// The account in whose cloud a schedule is.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudOwner {
+    pub account: AccountId,
+    /// What its user knows it by.
+    pub name: String,
+}
+
 /// The schedule the cloud keeps for a task, as it was last heard of.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CloudPlace {
     pub schedule: CloudScheduleId,
+    /// Whose it is. To every other account the cloud says that there is no such schedule.
+    pub owner: CloudOwner,
     /// Whether the cloud starts it. It switches one off by itself that goes on failing.
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -23,6 +33,25 @@ pub struct CloudPlace {
     /// Why the cloud switched it off by itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_by: Option<String>,
+}
+
+impl CloudPlace {
+    /// Whether the cloud does not have it any more, as its own account heard.
+    pub fn is_gone(&self) -> bool {
+        self.stopped_by.as_deref() == Some(GONE)
+    }
+
+    fn is_of(&self, account: Option<&AccountId>) -> bool {
+        Some(&self.owner.account) == account
+    }
+}
+
+/// A schedule the cloud is to switch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloudTurn {
+    pub id: AutomationId,
+    pub schedule: CloudScheduleId,
+    pub on: bool,
 }
 
 /// A run the cloud made by itself.
@@ -64,9 +93,57 @@ impl AutomationService {
         self.entry(id).and_then(|entry| entry.cloud.as_ref())
     }
 
-    /// The tasks the cloud starts, with where it keeps them.
-    pub fn in_the_cloud(&self) -> impl Iterator<Item = (&AutomationId, &CloudPlace)> {
+    /// [`Self::cloud_place`] for `asker`, who wants to change it there. Only the account that made it can: to any
+    /// other one the cloud says that there is nothing, which would look as if it had ended.
+    pub fn cloud_place_for(
+        &self,
+        id: &AutomationId,
+        asker: Option<&AccountId>,
+    ) -> Result<Option<&CloudPlace>, DomainError> {
+        match self.cloud_place(id) {
+            Some(place) if !place.is_gone() && !place.is_of(asker) => {
+                Err(DomainError::OfAnotherAccount(place.owner.name.clone()))
+            }
+            place => Ok(place),
+        }
+    }
+
+    /// The tasks the cloud starts for `account`, with where it keeps them.
+    pub fn in_cloud_of(&self, account: &AccountId) -> impl Iterator<Item = (&AutomationId, &CloudPlace)> {
+        self.in_the_cloud().filter(move |(_, place)| place.is_of(Some(account)))
+    }
+
+    fn in_the_cloud(&self) -> impl Iterator<Item = (&AutomationId, &CloudPlace)> {
         self.document.tasks.iter().filter_map(|entry| Some((&entry.task.id, entry.cloud.as_ref()?)))
+    }
+
+    /// What `asker` has to switch in the cloud when all tasks are paused, or with `false` go on. With it the name
+    /// of an account that has some there which stay as they are, because only it can switch them.
+    pub fn turns_in_cloud(&self, paused: bool, asker: Option<&AccountId>) -> (Vec<CloudTurn>, Option<String>) {
+        let (mut turns, mut stays) = (Vec::new(), None);
+        for (id, place) in self.in_the_cloud() {
+            let on = !paused && self.task(id).is_some_and(|task| task.enabled);
+            // One the cloud stopped by itself waits for the user to look at it.
+            if place.enabled == on || place.stopped_by.is_some() {
+                continue;
+            }
+            if place.is_of(asker) {
+                turns.push(CloudTurn { id: id.clone(), schedule: place.schedule.clone(), on });
+            } else {
+                stays = Some(place.owner.name.clone());
+            }
+        }
+        (turns, stays)
+    }
+
+    /// Whether `id` does not start by itself because the user wants that. In the cloud it is what the cloud was
+    /// told: one that could not be told goes on.
+    pub fn is_paused(&self, id: &AutomationId) -> bool {
+        let Some(entry) = self.entry(id) else { return true };
+        match &entry.cloud {
+            Some(place) if place.stopped_by.is_none() => !place.enabled,
+            _ => self.document.paused || !entry.task.enabled,
+        }
     }
 
     /// A new task the cloud starts at `place`. When that cannot be written there is none: this machine would
@@ -116,11 +193,12 @@ impl AutomationService {
         written
     }
 
-    /// Takes in how the cloud has these schedules. One it does not have any more will never start again, which
-    /// the task then says. Returns whether anything changed.
-    pub fn cloud_has(&mut self, kept: &[CloudPlace], ctx: &AutomationContext<'_>) -> bool {
+    /// Takes in how the cloud has the schedules of `account`. One it does not have any more will never start again,
+    /// which the task then says. Of those of other accounts this says nothing. Returns whether anything changed.
+    pub fn cloud_has(&mut self, account: &AccountId, kept: &[CloudPlace], ctx: &AutomationContext<'_>) -> bool {
         let mut changed = false;
-        for place in self.document.tasks.iter_mut().filter_map(|entry| entry.cloud.as_mut()) {
+        let places = self.document.tasks.iter_mut().filter_map(|entry| entry.cloud.as_mut());
+        for place in places.filter(|place| place.is_of(Some(account))) {
             let now = kept.iter().find(|kept| kept.schedule == place.schedule).cloned();
             let gone =
                 || CloudPlace { enabled: false, next_due: None, stopped_by: Some(GONE.to_owned()), ..place.clone() };
@@ -135,10 +213,13 @@ impl AutomationService {
         changed
     }
 
-    /// From when on the cloud is asked for the runs it made: the first that is not settled, or behind the last.
-    /// It names only so many at a time, so one that never will be holds up the later ones for some days at most.
-    pub fn cloud_runs_since(&self, now: UtcTimestamp) -> UtcTimestamp {
-        let runs = || self.document.cloud_runs.iter();
+    /// From when on the cloud is asked for the runs it made for `account`: the first that is not settled, or behind
+    /// the last. It names only so many at a time, so one that never will be holds up the later ones for some days
+    /// at most.
+    pub fn cloud_runs_since(&self, account: &AccountId, now: UtcTimestamp) -> UtcTimestamp {
+        let is_theirs =
+            |run: &&CloudRun| self.cloud_place(&run.automation).is_some_and(|place| place.is_of(Some(account)));
+        let runs = || self.document.cloud_runs.iter().filter(is_theirs);
         let back = UtcTimestamp::from_epoch_millis(now.epoch_millis().saturating_sub(LOOKS_BACK_MILLIS));
         let open = runs().filter(|run| !run.is_settled() && run.at >= back).map(|run| run.at).min();
         let last = runs().map(|run| run.at).max();

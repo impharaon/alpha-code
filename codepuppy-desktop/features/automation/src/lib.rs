@@ -12,7 +12,7 @@ mod task;
 
 use codepuppy_contracts::entities::{AutomationId, AutomationRunId};
 use codepuppy_ui::components::Status;
-use codepuppy_ui::{Command, Message, Node, Tone, UiIntent};
+use codepuppy_ui::{ChoiceLabel, Command, Message, Node, Tone, UiIntent};
 
 pub use new::{NewView, Reading};
 pub use plan::{PlanPart, PlanView, Row, RowState, SettingsView};
@@ -174,7 +174,7 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Remark {
     pub tone: Tone,
-    pub words: Message,
+    pub words: ChoiceLabel,
 }
 
 #[cfg(test)]

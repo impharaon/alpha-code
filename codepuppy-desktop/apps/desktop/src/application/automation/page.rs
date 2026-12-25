@@ -104,7 +104,7 @@ impl Change {
 pub(crate) enum Saving {
     UnderWay,
     Done(MonotonicInstant),
-    Failed(ChoiceLabel),
+    Failed(HostError),
 }
 
 /// The last change of a row.
@@ -356,7 +356,7 @@ impl AutomationWindow {
             && let Some(edit) = self.page.rows.values_mut().find(|edit| edit.ticket == *ticket)
             && edit.saving == Saving::UnderWay
         {
-            edit.saving = Saving::Failed(Message::CommonSaveFailed.into());
+            edit.saving = Saving::Failed(HostError::OperationRefused(Message::CommonSaveFailed));
         }
     }
 
@@ -418,7 +418,7 @@ impl Own<'_, AutomationScope> {
         let part = self.window(window)?;
         let Some(edit) = part.page.rows.values_mut().find(|edit| edit.ticket == ticket) else { return result.err() };
         if let Err(error) = result {
-            edit.saving = Saving::Failed(words(&error));
+            edit.saving = Saving::Failed(error);
             return None;
         }
         edit.saving = Saving::Done(now);
@@ -744,7 +744,7 @@ impl HostCore {
             _ => (Change::Prompt(typed.clone()), Message::AutomationPromptBlank),
         };
         if typed.is_empty() {
-            part.save(&id, change, Saving::Failed(blank.into()));
+            part.save(&id, change, Saving::Failed(HostError::OperationRefused(blank)));
             return Ok(());
         }
         self.save_automation(window, id, change)
@@ -782,11 +782,12 @@ impl HostCore {
     /// Saves the change `ticket` where the automation is kept now.
     fn save(&mut self, window: WindowId, id: AutomationId, change: Change, ticket: u64) -> Result<(), HostError> {
         let press = Press::Save(ticket);
-        let place = self.automations().service().and_then(|service| service.cloud_place(&id)).cloned();
+        let place = if change.is_told_to_the_cloud() { self.cloud_place_now(&id) } else { Ok(None) };
         let begun = match (&change, place) {
-            (Change::InCloud(true), None) => self.move_to_cloud(window, id, ticket),
-            (Change::InCloud(false), Some(place)) => self.move_home(window, id, place, ticket),
-            (Change::When(_) | Change::Name(_) | Change::Prompt(_), Some(place)) => {
+            (_, Err(error)) => Err(error),
+            (Change::InCloud(true), Ok(None)) => self.move_to_cloud(window, id, ticket),
+            (Change::InCloud(false), Ok(Some(place))) => self.move_home(window, id, place, ticket),
+            (Change::When(_) | Change::Name(_) | Change::Prompt(_), Ok(Some(place))) => {
                 self.change_in_cloud(window, id, place, change.edit(), ticket)
             }
             _ => self.automation_job(AutomationJob {

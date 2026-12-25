@@ -29,9 +29,9 @@ pub use cron::{Cron, CronDays, CronLimits};
 pub use local_time::{LocalTime, LocalZone};
 pub use plan::{CLOUD_ZONE, Plan, Repeat, cloud_cron, limits, upcoming, upcoming_in_cloud};
 pub use runner::{
-    AutomationService, AutomationTask, BeginOutcome, CloudJobState, CloudJobSteps, CloudPlace, CloudRun, DueWork,
-    EndedRun, GONE, LinkedCloudJob, MAX_LIMIT_MINUTES, RecoveredRun, RunFailureReason, RunPhase, RunRecord, TaskEdit,
-    TaskOptions, TickReport, run_id_for,
+    AutomationService, AutomationTask, BeginOutcome, CloudJobState, CloudJobSteps, CloudOwner, CloudPlace, CloudRun,
+    CloudTurn, DueWork, EndedRun, GONE, LinkedCloudJob, MAX_LIMIT_MINUTES, RecoveredRun, RunFailureReason, RunPhase,
+    RunRecord, TaskEdit, TaskOptions, TickReport, run_id_for,
 };
 pub use schedule::{Busy, CatchUpPolicy, DueAction, DueDecision, DueSlot, OverlapPolicy, ScheduleSpec, evaluate};
 pub use words::{Said, SaidTime, read_schedule};
@@ -115,6 +115,9 @@ pub enum DomainError {
     InvalidState,
     #[error("the run has no report")]
     NoReport,
+    /// Only the account called so can change it in the cloud.
+    #[error("the automation is in the cloud of another account")]
+    OfAnotherAccount(String),
     #[error("the automation state could not be stored")]
     Storage(StorageFailure),
     #[error("the automation state may not have been stored")]

@@ -7,8 +7,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use codepuppy_automation::{
-    AutomationTask, CLOUD_ZONE, CloudJobState, CloudPlace, CloudRun, GONE, ScheduleSpec, TaskEdit, TaskOptions,
-    cloud_cron,
+    AutomationTask, CLOUD_ZONE, CloudJobState, CloudOwner, CloudPlace, CloudRun, CloudTurn, DomainError as LedgerError,
+    ScheduleSpec, TaskEdit, TaskOptions, cloud_cron,
 };
 use codepuppy_cloud::schedules::{FiredJob, KeptSchedule, ScheduleForm};
 use codepuppy_cloud::{CloudFailure, DomainError as CloudError};
@@ -20,6 +20,7 @@ use codepuppy_platform::network::cloud::runs::RunFolder;
 
 use super::*;
 use crate::application::cloud::runs::{SavedFiles, save_listed};
+use crate::bindings::account::account_name;
 
 /// Characters the cloud takes for a name.
 const NAME_CHARS: usize = 64;
@@ -49,17 +50,19 @@ fn refusal(error: CloudError) -> HostError {
     HostError::OperationRefused(words)
 }
 
-fn place_of(kept: &KeptSchedule) -> CloudPlace {
+/// Only the account called `name` can change it.
+fn of_another(name: String) -> HostError {
+    AutomationError::Domain(LedgerError::OfAnotherAccount(name)).into()
+}
+
+fn place_of(kept: &KeptSchedule, owner: &CloudOwner) -> CloudPlace {
     CloudPlace {
         schedule: kept.id.clone(),
+        owner: owner.clone(),
         enabled: kept.enabled,
         next_due: kept.next_fire_at,
         stopped_by: kept.stopped_by.clone(),
     }
-}
-
-fn is_gone(place: &CloudPlace) -> bool {
-    place.stopped_by.as_deref() == Some(GONE)
 }
 
 /// What the cloud is told of an automation.
@@ -69,22 +72,15 @@ fn form(name: &str, schedule: &ScheduleSpec, prompt: &str) -> Result<ScheduleFor
     Ok(ScheduleForm { name, cron, zone: CLOUD_ZONE.to_owned(), question: prompt.to_owned() })
 }
 
-/// One schedule the cloud is to switch.
-struct Turn {
-    id: AutomationId,
-    schedule: CloudScheduleId,
-    on: bool,
-}
-
 /// Switches all of `turns` or none. What stands otherwise than before is returned in any case: a schedule
 /// that could not be switched back stays as the cloud has it.
-fn turn_all(desk: &CloudDesk, turns: Vec<Turn>) -> (Vec<(AutomationId, CloudPlace)>, Said<()>) {
+fn turn_all(desk: &CloudDesk, turns: Vec<CloudTurn>) -> (Vec<(AutomationId, KeptSchedule)>, Said<()>) {
     let turn = |schedule: &CloudScheduleId, on| desk.run(|jobs, plan, ctx| jobs.turn_schedule(schedule, on, plan, ctx));
-    let mut turned: Vec<(Turn, CloudPlace)> = Vec::new();
+    let mut turned: Vec<(CloudTurn, KeptSchedule)> = Vec::new();
     let mut failure = None;
     for next in turns {
         match turn(&next.schedule, next.on) {
-            Ok(kept) => turned.push((next, place_of(&kept))),
+            Ok(kept) => turned.push((next, kept)),
             Err(error) => {
                 failure = Some(error);
                 break;
@@ -92,18 +88,16 @@ fn turn_all(desk: &CloudDesk, turns: Vec<Turn>) -> (Vec<(AutomationId, CloudPlac
         }
     }
     let Some(error) = failure else {
-        return (turned.into_iter().map(|(turn, place)| (turn.id, place)).collect(), Ok(()));
+        return (turned.into_iter().map(|(turn, kept)| (turn.id, kept)).collect(), Ok(()));
     };
-    let stand = turned.into_iter().map(|(Turn { id, schedule, on }, place)| {
-        let back = turn(&schedule, !on);
-        (id, back.map_or(place, |kept| place_of(&kept)))
-    });
+    let stand =
+        turned.into_iter().map(|(CloudTurn { id, schedule, on }, kept)| (id, turn(&schedule, !on).unwrap_or(kept)));
     (stand.collect(), Err(error))
 }
 
 /// What the cloud says about its schedules and the runs it made.
 struct News {
-    places: Vec<CloudPlace>,
+    kept: Vec<KeptSchedule>,
     runs: Vec<CloudRun>,
     /// None is left that nobody here knows of.
     is_tidy: bool,
@@ -155,7 +149,7 @@ fn look(
         };
         runs.push(if state == CloudJobState::Completed { save_files(desk, run) } else { CloudRun { state, ..run } });
     }
-    Ok(News { places: kept.iter().map(place_of).collect(), runs, is_tidy })
+    Ok(News { kept, runs, is_tidy })
 }
 
 /// Saves the files `run` made in its project. What the cloud does not hand over now it is asked for again, and
@@ -185,8 +179,8 @@ struct Asked<T> {
     makes: Option<AutomationId>,
     /// Asks the cloud.
     work: AskCloud<T>,
-    /// Writes what it said into the ledger.
-    record: Box<dyn FnOnce(T) -> LedgerChange + Send>,
+    /// Writes what it said to this account into the ledger.
+    record: Box<dyn FnOnce(T, CloudOwner) -> LedgerChange + Send>,
     /// The schedule to end when that cannot be written, or the account has left by then.
     undo: fn(&T) -> Option<CloudScheduleId>,
     /// Says in the window how it ended.
@@ -206,22 +200,41 @@ fn end_again(effects: &mut Effects, made: Option<(Arc<CloudDesk>, CloudScheduleI
 }
 
 impl HostCore {
+    /// The account that is signed in, as whose the cloud keeps what it is asked for now.
+    fn cloud_owner(&self) -> Option<CloudOwner> {
+        let snapshot = self.account.service()?.snapshot();
+        let account = snapshot.account.clone()?;
+        let name = account_name(&snapshot).or_else(|| Some(snapshot.summary.as_ref()?.display_name.trim().to_owned()));
+        let name = name.filter(|name| !name.is_empty()).unwrap_or_else(|| account.as_str().to_owned());
+        Some(CloudOwner { account, name })
+    }
+
+    /// Where the cloud keeps the automation `id`, which it is asked to change now.
+    pub(super) fn cloud_place_now(&self, id: &AutomationId) -> Result<Option<CloudPlace>, HostError> {
+        let Some(service) = self.automations().service() else { return Ok(None) };
+        let place = service.cloud_place_for(id, self.account.signed_in().as_ref());
+        Ok(place.map_err(AutomationError::Domain)?.cloned())
+    }
+
     /// Asks the cloud what `asked` says, and has the ledger follow. Neither depends on an engine or a window.
     /// What is made in the cloud is for the account that asked, and only what is on its record stays there.
     fn ask_cloud<T: Send + 'static>(&mut self, asked: Asked<T>) -> Result<(), HostError> {
         let Asked { window, press, makes, work, record, undo, settled } = asked;
-        self.automation.unheard.retain(|id| Some(id) != makes.as_ref());
         let epoch = self.automation.changes.asked_under(window, &press).unwrap_or(self.account.epoch());
         let desk = Arc::new(self.free_cloud_desk_of(epoch)?);
+        // Under an earlier account nothing is sent any more.
+        let owner = self.cloud_owner();
+        let makes = owner.as_ref().map(|owner| owner.account.clone()).zip(makes);
+        self.automation.unheard.retain(|made| Some(made) != makes.as_ref());
         let (lost, unheard) = (press.clone(), makes.clone());
         let work = move || -> Settle<AutomationScope> {
             let said = work(&desk);
             Box::new(move |own, _, effects| {
                 effects.look_again(AccountEffect::CredentialsUsed(desk.credentials()));
                 let made = said.as_ref().ok().and_then(undo).map(|made| (Arc::clone(&desk), made));
-                let said = match said {
-                    Ok(said) if made.is_none() || desk.is_current() => said,
-                    said => {
+                let (said, owner) = match (said, owner) {
+                    (Ok(said), Some(owner)) if made.is_none() || desk.is_current() => (said, owner),
+                    (said, _) => {
                         end_again(effects, made);
                         own.unheard.extend(makes.filter(|_| said.as_ref().err() == Some(&CloudError::Unreachable)));
                         let failure = settled(own, Err(refusal(said.err().unwrap_or(CloudError::StaleEpoch))));
@@ -235,7 +248,7 @@ impl HostCore {
                 let job = AutomationJob {
                     window: Some(window),
                     press: Some(press),
-                    change: record(said),
+                    change: record(said, owner),
                     settled: Box::new(move |own, effects, result| {
                         end_again(effects, unwritten.filter(|_| result.is_err()));
                         settled(own, result.map_err(HostError::from))
@@ -292,10 +305,10 @@ impl HostCore {
             press: Press::Make,
             makes: Some(id.clone()),
             work: Box::new(move |desk| desk.run(|jobs, plan, ctx| jobs.make_schedule(&id, &form, on, plan, ctx))),
-            record: Box::new(move |kept| {
+            record: Box::new(move |kept, owner| {
                 Box::new(move |host, ids, clock| {
                     host.in_ledger(ids, clock, |service, ctx| {
-                        service.add_in_cloud(task, project, options, place_of(&kept), ctx)
+                        service.add_in_cloud(task, project, options, place_of(&kept, &owner), ctx)
                     })
                 })
             }),
@@ -315,9 +328,11 @@ impl HostCore {
             press: Press::Save(ticket),
             makes: Some(id.clone()),
             work: Box::new(move |desk| desk.run(|jobs, plan, ctx| jobs.make_schedule(&moved, &form, on, plan, ctx))),
-            record: Box::new(move |kept| {
+            record: Box::new(move |kept, owner| {
                 Box::new(move |host, ids, clock| {
-                    host.in_ledger(ids, clock, |service, ctx| service.move_task(&id, Some(place_of(&kept)), ctx))
+                    host.in_ledger(ids, clock, |service, ctx| {
+                        service.move_task(&id, Some(place_of(&kept, &owner)), ctx)
+                    })
                 })
             }),
             undo: |kept| Some(kept.id.clone()),
@@ -338,7 +353,7 @@ impl HostCore {
             press: Press::Save(ticket),
             makes: None,
             work: Box::new(move |desk| desk.run(|jobs, plan, ctx| jobs.end_schedule(&place.schedule, plan, ctx))),
-            record: Box::new(move |()| {
+            record: Box::new(move |(), _| {
                 Box::new(move |host, ids, clock| {
                     host.in_ledger(ids, clock, |service, ctx| service.move_task(&id, None, ctx))
                 })
@@ -365,11 +380,11 @@ impl HostCore {
             work: Box::new(move |desk| {
                 desk.run(|jobs, plan, ctx| jobs.change_schedule(&place.schedule, &form, plan, ctx))
             }),
-            record: Box::new(move |kept| {
+            record: Box::new(move |kept, owner| {
                 Box::new(move |host, ids, clock| {
                     host.in_ledger(ids, clock, |service, ctx| {
                         service.update_task(&id, edit, ctx)?;
-                        service.move_task(&id, Some(place_of(&kept)), ctx)
+                        service.move_task(&id, Some(place_of(&kept, &owner)), ctx)
                     })
                 })
             }),
@@ -392,14 +407,13 @@ impl HostCore {
 
     fn turn_where_it_is(&mut self, window: WindowId, id: AutomationId, enabled: bool) -> Result<(), HostError> {
         let press = Press::Enable(id.clone());
-        let place = self.automations().service().and_then(|service| service.cloud_place(&id)).cloned();
         let on = self.is_to_start(enabled);
-        let Some(place) = place.filter(|place| on || !is_gone(place)) else {
+        let Some(place) = self.cloud_place_now(&id)?.filter(|place| on || !place.is_gone()) else {
             return self.automation_job(AutomationJob::pressed(window, press, move |host, ids, clock| {
                 host.set_enabled(&id, enabled, ids, clock)
             }));
         };
-        let anew = if is_gone(&place) { Some(self.cloud_form(&id, &TaskEdit::default())?) } else { None };
+        let anew = if place.is_gone() { Some(self.cloud_form(&id, &TaskEdit::default())?) } else { None };
         let turned = id.clone();
         self.ask_cloud(Asked {
             window,
@@ -411,11 +425,11 @@ impl HostCore {
                     None => jobs.turn_schedule(&place.schedule, on, plan, ctx).map(|kept| (kept, false)),
                 })
             }),
-            record: Box::new(move |(kept, _)| {
+            record: Box::new(move |(kept, _), owner| {
                 Box::new(move |host, ids, clock| {
                     host.in_ledger(ids, clock, |service, ctx| {
                         service.set_enabled(&id, enabled, ctx)?;
-                        service.move_task(&id, Some(place_of(&kept)), ctx)
+                        service.move_task(&id, Some(place_of(&kept, &owner)), ctx)
                     })
                 })
             }),
@@ -437,22 +451,20 @@ impl HostCore {
         self.has_begun(window, &Press::PauseAll, begun)
     }
 
-    /// The same here and in the cloud, which switches all of its own or none.
+    /// The same here and in the cloud, which switches all of its own or none. Those another account has there stay
+    /// as they are, which is said.
     fn pause_on_both_sides(&mut self, window: WindowId, paused: bool) -> Result<(), HostError> {
+        let asker = self.account.signed_in();
         let service = self.automations().service();
-        let turns = service.into_iter().flat_map(|service| {
-            service.in_the_cloud().filter_map(|(id, place)| {
-                let on = service.task(id)?.enabled && !paused;
-                // One the cloud stopped by itself waits for the user to look at it.
-                let turns = place.enabled != on && place.stopped_by.is_none();
-                turns.then(|| Turn { id: id.clone(), schedule: place.schedule.clone(), on })
-            })
-        });
-        let turns: Vec<_> = turns.collect();
+        let (turns, elsewhere) =
+            service.map(|service| service.turns_in_cloud(paused, asker.as_ref())).unwrap_or_default();
         if turns.is_empty() {
-            return self.automation_job(AutomationJob::pressed(window, Press::PauseAll, move |host, ids, clock| {
+            let change = move |host: &mut AutomationHost, ids: &dyn IdMintPort, clock: &dyn ClockPort| {
                 host.set_paused(paused, ids, clock)
-            }));
+            };
+            let mut job = AutomationJob::pressed(window, Press::PauseAll, change);
+            job.settled = Box::new(move |_, _, result| failure_of(result).or(elsewhere.map(of_another)));
+            return self.automation_job(job);
         }
         let refused = Arc::new(Mutex::new(None));
         let why = Arc::clone(&refused);
@@ -466,11 +478,11 @@ impl HostCore {
                 *refused.lock().unwrap_or_else(PoisonError::into_inner) = turned.err();
                 Ok((stand, is_done))
             }),
-            record: Box::new(move |(stand, is_done)| {
+            record: Box::new(move |(stand, is_done), owner| {
                 Box::new(move |host, ids, clock| {
                     host.in_ledger(ids, clock, |service, ctx| {
-                        for (id, place) in stand {
-                            service.move_task(&id, Some(place), ctx)?;
+                        for (id, kept) in stand {
+                            service.move_task(&id, Some(place_of(&kept, &owner)), ctx)?;
                         }
                         if is_done { service.set_paused(paused, ctx) } else { Ok(()) }
                     })
@@ -479,7 +491,7 @@ impl HostCore {
             undo: stays,
             settled: Arc::new(move |_, result| {
                 let refused = why.lock().unwrap_or_else(PoisonError::into_inner).take();
-                refused.map(refusal).or(result.err())
+                refused.map(refusal).or(result.err()).or_else(|| elsewhere.clone().map(of_another))
             }),
         })
     }
@@ -491,15 +503,15 @@ impl HostCore {
     }
 
     fn remove_where_it_is(&mut self, window: WindowId, id: AutomationId) -> Result<(), HostError> {
-        let place = self.automations().service().and_then(|service| service.cloud_place(&id)).cloned();
-        let Some(place) = place.filter(|place| !is_gone(place)) else { return self.delete_automation(window, id) };
+        let place = self.cloud_place_now(&id)?.filter(|place| !place.is_gone());
+        let Some(place) = place else { return self.delete_automation(window, id) };
         let gone = id.clone();
         self.ask_cloud(Asked {
             window,
             press: Press::Remove(id.clone()),
             makes: None,
             work: Box::new(move |desk| desk.run(|jobs, plan, ctx| jobs.end_schedule(&place.schedule, plan, ctx))),
-            record: Box::new(move |()| Box::new(move |host, ids, clock| host.delete(&id, ids, clock))),
+            record: Box::new(move |(), _| Box::new(move |host, ids, clock| host.delete(&id, ids, clock))),
             undo: stays,
             settled: Arc::new(move |own, result| {
                 if result.is_ok() {
@@ -525,21 +537,21 @@ impl HostCore {
     /// Reads now and then how the cloud keeps the automations and what it ran. Returns whether it asked.
     pub(super) fn follow_cloud_schedules(&mut self) -> bool {
         let view = self.automations();
-        let Some(service) = view.service() else { return false };
+        let (Some(service), Some(owner)) = (view.service(), self.cloud_owner()) else { return false };
         let tasks: BTreeMap<_, _> = service
-            .in_the_cloud()
+            .in_cloud_of(&owner.account)
             .map(|(id, place)| {
                 let project = service.workspace_directory(id).cloned();
                 (place.schedule.clone(), Kept { automation: id.clone(), project })
             })
             .collect();
-        let unheard = self.automation.unheard.clone();
+        let unheard = self.automation.unheard.iter().filter(|(asker, _)| *asker == owner.account);
+        let unheard: Vec<_> = unheard.map(|(_, id)| id.clone()).collect();
         let is_any = !tasks.is_empty() || !unheard.is_empty();
-        let is_asked_for = is_any && !self.windows.ids().is_empty() && self.start.account_known();
-        if !is_asked_for || (self.account.service().is_some() && self.account.signed_in().is_none()) {
+        if !is_any || self.windows.ids().is_empty() || !self.start.account_known() {
             return false;
         }
-        let since = service.cloud_runs_since(self.kernel.clock.now_utc());
+        let since = service.cloud_runs_since(&owner.account, self.kernel.clock.now_utc());
         let known = tasks.values().flat_map(|task| service.cloud_history(&task.automation));
         let known: BTreeMap<_, _> = known.map(|run| (run.job.clone(), run.clone())).collect();
         let is_shown = !self.windows.on_page(Surface::Automations).is_empty();
@@ -552,12 +564,12 @@ impl HostCore {
             let news = look(&desk, since, &tasks, &known, &unheard);
             Box::new(move |own, standing, effects| {
                 effects.look_again(AccountEffect::CredentialsUsed(desk.credentials()));
-                // Of the schedules of another account this one knows nothing.
-                let News { places, runs, is_tidy } = news.ok().filter(|_| standing.is_current())?;
-                own.unheard.retain(|id| !is_tidy || !unheard.contains(id));
+                let News { kept, runs, is_tidy } = news.ok().filter(|_| standing.is_current())?;
+                own.unheard.retain(|(asker, id)| !is_tidy || *asker != owner.account || !unheard.contains(id));
+                let places: Vec<_> = kept.iter().map(|kept| place_of(kept, &owner)).collect();
                 let mut job = AutomationJob::unasked(move |host, ids, clock| {
                     host.in_ledger(ids, clock, |service, ctx| {
-                        service.cloud_has(&places, ctx);
+                        service.cloud_has(&owner.account, &places, ctx);
                         service.record_cloud_runs(runs, ctx)
                     })
                 });

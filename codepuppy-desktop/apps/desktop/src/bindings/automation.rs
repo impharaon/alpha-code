@@ -7,21 +7,23 @@ use codepuppy_automation::{
     LocalTime, LocalZone, Plan, Repeat, RunFailureReason, RunPhase, RunRecord, SaidTime, ScheduleSpec, TaskOptions,
     limits, read_schedule, upcoming, upcoming_in_cloud,
 };
-use codepuppy_contracts::entities::{AutomationId, CanonicalDirectory, CloudJobId};
+use codepuppy_contracts::entities::{AccountId, AutomationId, CanonicalDirectory, CloudJobId};
 use codepuppy_contracts::ports::MonotonicInstant;
 use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_contracts::system::SystemFailure;
 use codepuppy_platform::system::notifications::{Notice, NotificationTarget};
 use codepuppy_ui::components::{SaveStatus, Status};
-use codepuppy_ui::{IconName, Locale, Message, Tone};
+use codepuppy_ui::{I18nCatalog, IconName, Locale, Message, Tone};
 use feature_automation::{
     ChoiceView, CloudJobView, ContentView, NewView, PageView, PlanView, Reading, Remark, RowState, RunRef, RunView,
     RunsView, SettingsView, SideList, SideView, Standing, TaskFilter, TaskRow, TaskState, TaskView, Toggle, ViewProps,
 };
 
+use super::status;
+use crate::application::HostError;
 use crate::application::automation::AutomationWindow;
 use crate::application::automation::page::{Change, NewTask, Page, Press, Saving, TaskPage};
-use crate::application::automation_host::AutomationView;
+use crate::application::automation_host::{AutomationError, AutomationView};
 
 /// How many runs a page lists until the user wants all.
 const RECENT: usize = 10;
@@ -36,7 +38,8 @@ pub struct Shown<'a> {
     pub(crate) folder: Option<&'a CanonicalDirectory>,
     /// Whether the end of a cloud job that has not ended can still arrive.
     pub(crate) followed: &'a dyn Fn(&CloudJobId) -> bool,
-    pub(crate) is_signed_in: bool,
+    /// Who is signed in.
+    pub(crate) account: Option<AccountId>,
     /// Whether the application starts when the user logs in, and whether the user has to allow that first.
     pub(crate) login: Option<(bool, bool)>,
     pub(crate) now: UtcTimestamp,
@@ -286,14 +289,9 @@ pub fn side(shown: &Shown<'_>) -> SideView {
 pub fn failed(view: &AutomationView) -> usize {
     let Some(service) = view.service() else { return 0 };
     let has_failed = |task: &&AutomationTask| {
-        running(service, &task.id).is_none() && !is_paused(service, &task.id) && has_failed(service, &task.id)
+        running(service, &task.id).is_none() && !service.is_paused(&task.id) && has_failed(service, &task.id)
     };
     service.tasks().filter(has_failed).count()
-}
-
-/// Whether the automation is switched off, or all are paused.
-fn is_paused(service: &AutomationService, id: &AutomationId) -> bool {
-    service.paused() || service.task(id).is_none_or(|task| !task.enabled)
 }
 
 /// The run of an automation that has not ended.
@@ -352,7 +350,7 @@ impl Shown<'_> {
         if let Some(run) = running(service, id) {
             return (run_status(run), self.goes_on(run));
         }
-        if is_paused(service, id) {
+        if service.is_paused(id) {
             return (Status::Idle, self.said("已暂停", "Paused"));
         }
         let last = runs(service, id).first().copied();
@@ -378,7 +376,11 @@ impl Shown<'_> {
         let service = self.view.service();
         let place = service.and_then(|service| service.cloud_place(id));
         let due = match place {
-            Some(place) => place.next_due.filter(|_| place.enabled),
+            // Nobody else hears when it came: then the next time is worked out.
+            Some(place) => place.next_due.filter(|_| place.enabled).and_then(|due| {
+                let schedule = &service?.task(id)?.schedule;
+                if due > self.now { Some(due) } else { upcoming_in_cloud(schedule, self.now, 1).pop() }
+            }),
             None => service.and_then(|service| service.task(id)).and_then(|task| task.next_due),
         };
         due.map_or_else(|| String::from("—"), |due| next_label(due, self.now, self.view.zone(), self.locale))
@@ -407,7 +409,7 @@ impl Shown<'_> {
             reading: self.reading(new, words),
             template: templates.iter().position(|template| template.sentence == new.sentence),
             templates: templates.into_iter().map(|template| (template.name, template.icon)).collect(),
-            settings: SettingsView { limit: None, ..settings.view(Vec::new(), self.is_signed_in, self.locale) },
+            settings: SettingsView { limit: None, ..settings.view(Vec::new(), self.account.is_some(), self.locale) },
             upcoming: upcoming.into_iter().map(|at| upcoming_label(at, self.view.zone(), self.locale)).collect(),
             asks_clock: schedule.is_none(),
             failure: new.failure.clone(),
@@ -442,7 +444,7 @@ impl Shown<'_> {
         let task = service.task(id)?;
         let page = self.part.page(id);
         let place = service.cloud_place(id);
-        let is_paused = is_paused(service, id);
+        let is_paused = service.is_paused(id);
         let state = match running(service, id) {
             Some(run) => TaskState::Running {
                 run: run.run_id.clone(),
@@ -469,7 +471,7 @@ impl Shown<'_> {
                 Saving::Failed(_) => SaveStatus::Error,
             },
             why: match &edit.saving {
-                Saving::Failed(why) => Some(why.clone()),
+                Saving::Failed(error) => Some(status::failure_words(error, &I18nCatalog::new(self.locale))),
                 _ => None,
             },
         });
@@ -483,7 +485,9 @@ impl Shown<'_> {
             schedule: schedule_label(&task.schedule, self.view.zone(), self.locale),
             enabled: Toggle { is_on: task.enabled, is_busy: self.part.waits_for(&Press::Enable(id.clone())) },
             is_starting: self.part.waits_for(&Press::Run(id.clone())),
-            remark: if is_paused { None } else { self.remark(place, runs.first().copied()) },
+            remark: self
+                .elsewhere(id)
+                .or_else(|| if is_paused { None } else { self.remark(place, runs.first().copied()) }),
             next_run: if is_paused { self.said("已暂停", "Paused") } else { self.next_run(id) },
             succeeded,
             average: self.average(&runs),
@@ -493,13 +497,20 @@ impl Shown<'_> {
                 name: typed(page.and_then(|page| page.name.as_ref()), &task.name),
                 prompt: typed(page.and_then(|page| page.prompt.as_ref()), &task.prompt),
             },
-            settings: settings.view(rows.collect(), self.is_signed_in, self.locale),
+            settings: settings.view(rows.collect(), self.account.is_some(), self.locale),
         })
+    }
+
+    /// Whose the automation `id` is, when nobody who is signed in now can change it.
+    fn elsewhere(&self, id: &AutomationId) -> Option<Remark> {
+        let place = self.view.service()?.cloud_place_for(id, self.account.as_ref());
+        let error = HostError::from(AutomationError::Domain(place.err()?));
+        Some(Remark { tone: Tone::Info, words: status::failure_words(&error, &I18nCatalog::new(self.locale)) })
     }
 
     /// What keeps an automation from running as it says, or kept its `last` run from it.
     fn remark(&self, place: Option<&CloudPlace>, last: Option<LastRun<'_>>) -> Option<Remark> {
-        let info = |words| Remark { tone: Tone::Info, words };
+        let info = |words: Message| Remark { tone: Tone::Info, words: words.into() };
         let last = last.and_then(|run| if let LastRun::Here(run) = run { Some(run) } else { None });
         if last.is_some_and(|run| run.phase == RunPhase::WaitsForEngine) {
             return Some(info(Message::AutomationRunWaits));
@@ -519,7 +530,7 @@ impl Shown<'_> {
         };
         let was_late = last.is_some_and(|run| run.waited_for_engine && run.was_sent);
         hindrance
-            .map(|words| Remark { tone: Tone::Warning, words })
+            .map(|words| Remark { tone: Tone::Warning, words: words.into() })
             .or_else(|| was_late.then(|| info(Message::AutomationRunWaited)))
     }
 

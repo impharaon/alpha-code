@@ -280,7 +280,7 @@ pub type MadeFile = (&'static str, &'static str, &'static [u8]);
 /// `routes/cloud-schedules.ts` keep them (revision 1bb0924).
 #[derive(Default)]
 pub struct Schedules {
-    /// Each as `ScheduleView` shows it.
+    /// Each as `ScheduleView` shows it, with whose it is ([`OWNER`]).
     pub kept: Vec<Value>,
     /// What becomes of the next changes; the ones after them are done.
     pub fates: VecDeque<Fate>,
@@ -290,13 +290,48 @@ pub struct Schedules {
     pub changes: Vec<(String, Value)>,
     /// What they started: the schedule, the job and when.
     pub fired: Vec<(String, String, i64)>,
+    /// The times they started nothing: the schedule, when and what `schedule_runs.outcome` says of it.
+    pub passed_over: Vec<(String, i64, &'static str)>,
     /// The files of the jobs.
     pub files: BTreeMap<String, Vec<MadeFile>>,
     made: usize,
 }
 
+/// Whose a schedule is. The platform finds one only for that account, and never shows this.
+pub const OWNER: &str = "tenant";
+
 impl Schedules {
-    pub fn change(&mut self, asked: &Asked) -> Reply {
+    fn is_of(kept: &Value, subject: &str) -> bool {
+        kept[OWNER] == json!(subject)
+    }
+
+    fn view(kept: &Value) -> Value {
+        let mut view = kept.clone();
+        view.as_object_mut().unwrap().remove(OWNER);
+        view
+    }
+
+    /// Those of `subject`.
+    fn of(&self, subject: &str) -> Value {
+        json!({ "schedules": self.kept.iter().filter(|kept| Self::is_of(kept, subject)).map(Self::view).collect::<Vec<_>>() })
+    }
+
+    /// Every time the schedule at `path` came, the last one first.
+    fn runs(&self, path: &str, subject: &str) -> Reply {
+        let id = path.rsplit('/').nth(1).unwrap();
+        if !self.kept.iter().any(|kept| kept["id"] == json!(id) && Self::is_of(kept, subject)) {
+            return Reply::Json(404, json!({ "error": "schedule not found" }));
+        }
+        let fired = self.fired.iter().filter(|(of, ..)| of == id);
+        let fired = fired.map(|(_, job, at)| (*at, json!(job), "dispatched"));
+        let passed = self.passed_over.iter().filter(|(of, ..)| of == id);
+        let mut runs: Vec<_> = fired.chain(passed.map(|(_, at, outcome)| (*at, Value::Null, *outcome))).collect();
+        runs.sort_by_key(|(at, ..)| std::cmp::Reverse(*at));
+        let row = |(at, job, outcome)| json!({ "schedule_id": id, "job_id": job, "fired_at": at, "outcome": outcome });
+        Reply::Json(200, json!({ "runs": runs.into_iter().take(50).map(row).collect::<Vec<_>>() }))
+    }
+
+    pub fn change(&mut self, asked: &Asked, subject: &str) -> Reply {
         let fate = self.fates.pop_front().unwrap_or(Fate::Done);
         if fate == Fate::Lost {
             return Reply::Lost;
@@ -307,18 +342,19 @@ impl Schedules {
         }
         let (verb, path) = asked.line.split_once(' ').unwrap();
         let id = path.strip_prefix("/v1/cloud/schedules/");
-        let at = self.kept.iter().position(|kept| Some(kept["id"].as_str().unwrap()) == id);
+        let is_it = |kept: &Value| Some(kept["id"].as_str().unwrap()) == id && Self::is_of(kept, subject);
+        let at = self.kept.iter().position(is_it);
         let answer = match (verb, at) {
             ("POST", _) => {
                 self.made += 1;
                 self.kept.push(json!({
                     "id": format!("sch_{}", self.made), "name": asked.body["name"], "cron": asked.body["cron"],
-                    "tz": "Asia/Shanghai", "envelope": asked.body["envelope"],
+                    "tz": asked.body.get("tz").unwrap_or(&json!("Asia/Shanghai")), "envelope": asked.body["envelope"],
                     "enabled": asked.body.get("enabled").unwrap_or(&json!(true)), "next_fire_at": NOW + 3_600_000,
                     "last_job_id": null, "consecutive_failures": 0, "disabled_reason": null, "created_at": NOW,
-                    "updated_at": NOW,
+                    "updated_at": NOW, OWNER: subject,
                 }));
-                Reply::Json(201, self.kept.last().unwrap().clone())
+                Reply::Json(201, Self::view(self.kept.last().unwrap()))
             }
             (_, None) => Reply::Json(404, json!({ "error": "schedule not found" })),
             ("DELETE", Some(at)) => {
@@ -334,18 +370,20 @@ impl Schedules {
                     kept["consecutive_failures"] = json!(0);
                     kept["disabled_reason"] = Value::Null;
                 }
-                Reply::Json(200, self.kept[at].clone())
+                Reply::Json(200, Self::view(&self.kept[at]))
             }
         };
         if fate == Fate::AnswerLost { Reply::Lost } else { answer }
     }
 
-    /// The jobs since the time the query names.
-    fn since(&self, query: &str) -> Value {
+    /// The jobs of `subject` since the time the query names.
+    fn since(&self, query: &str, subject: &str) -> Value {
         let named = |name: &str| query.split('&').find_map(|part| part.strip_prefix(name)?.strip_prefix('='));
         assert_eq!(named("origin"), Some("schedule"));
         let since: i64 = named("since").unwrap().parse().unwrap();
-        let jobs = self.fired.iter().filter(|(.., at)| *at >= since);
+        let is_anothers =
+            |id: &String| self.kept.iter().any(|kept| kept["id"] == json!(id) && !Self::is_of(kept, subject));
+        let jobs = self.fired.iter().filter(|(of, _, at)| *at >= since && !is_anothers(of));
         let jobs = jobs.map(|(schedule, job, at)| json!({ "schedule_id": schedule, "job_id": job, "fired_at": at }));
         json!({ "jobs": jobs.collect::<Vec<_>>() })
     }
@@ -576,9 +614,10 @@ impl Platform {
                 state.archive_forms.push(asked.bytes.clone());
                 Reply::Json(200, json!({}))
             }
-            "GET /v1/cloud/schedules" => Reply::Json(200, json!({ "schedules": state.schedules.kept })),
-            _ if path.starts_with("/v1/cloud/schedules") => state.schedules.change(asked),
-            "GET /v1/cloud/jobs" => Reply::Json(200, state.schedules.since(&asked.query)),
+            "GET /v1/cloud/schedules" => Reply::Json(200, state.schedules.of(&subject)),
+            line if line.starts_with("GET /v1/cloud/schedules/") => state.schedules.runs(path, &subject),
+            _ if path.starts_with("/v1/cloud/schedules") => state.schedules.change(asked, &subject),
+            "GET /v1/cloud/jobs" => Reply::Json(200, state.schedules.since(&asked.query, &subject)),
             _ if path.starts_with("/v1/cloud/jobs/") && path.ends_with("/artifacts") => {
                 Reply::Json(200, state.schedules.files_of(path.rsplit('/').nth(1).unwrap()))
             }

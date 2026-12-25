@@ -1309,6 +1309,10 @@ messages! {
         zh: "云端已没有这条计划，关掉再打开开关会重新建立",
         en: "The cloud no longer has this schedule. Switch it off and on to make it again."
     }
+    AutomationCloudElsewhere = "automation.cloud.elsewhere" {
+        zh: "账户 {} 的云端任务，登录那个账户后才能改动",
+        en: "Cloud tasks of {} can only be changed while signed in to that account."
+    }
     AutomationCloudStopped = "automation.cloud.stopped" {
         zh: "云端已暂停这个任务，可关掉再打开开关",
         en: "Paused by the cloud. Switch it off and on."

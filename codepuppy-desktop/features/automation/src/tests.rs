@@ -200,7 +200,7 @@ fn every_state_is_well_formed_and_has_words_in_both_languages() {
                 rows: [Row::When, Row::Place, Row::Name, Row::Prompt].map(failed).to_vec(),
                 ..if tab == DetailTab::Runs { cloud.clone() } else { settings() }
             };
-            let remark = Some(Remark { tone: Tone::Warning, words: Message::AutomationWakesRefused });
+            let remark = Some(Remark { tone: Tone::Warning, words: Message::AutomationWakesRefused.into() });
             let job = CloudJobView {
                 words: String::from("job_1 · 3/5"),
                 standing: Some(Standing { status: Status::Running, word: Message::AutomationRunRunning }),

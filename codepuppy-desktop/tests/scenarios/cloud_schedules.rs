@@ -440,6 +440,63 @@ fn a_schedule_the_cloud_does_not_have_any_more_says_so_and_is_made_again_on_requ
     assert!(place(&world).is_some() && !reads(&rt, &said(&rt, Message::AutomationCloudGone)));
 }
 
+/// Removes the automation on the page.
+fn remove(rt: &mut Runtime<WindowShell>) {
+    press(rt, "automation/more");
+    press(rt, &menu_item_key("automation/more", 0));
+    settled(rt);
+}
+
+/// The schedule goes on in the cloud of whoever made it. Under another account nothing can be done about it, and
+/// nothing says that something was: the task stays and names its account, until that one ends it.
+#[test]
+fn a_task_in_the_cloud_of_another_account_stays_until_that_one_ends_it() {
+    const WHOSE: &str = "Cloud tasks of acct_a@example.test can only be changed while signed in to that account.";
+    let world = World::new("cloud-of-another");
+    let (host, mut rt) = opened_on(&world);
+    make(&mut rt, DAILY, true);
+    make(&mut rt, "每小时看一次邮件", false);
+    let ids: Vec<_> = tasks(&host).into_iter().map(|task| task.id).collect();
+    account_becomes(&world, &mut rt, "acct_b");
+    settled(&mut rt);
+    go(&mut rt, Surface::Automations);
+    pass(&world, &mut rt, 61_000);
+    changes(&world);
+    press(&mut rt, &task_key(&ids[0]));
+    assert!(!reads(&rt, &said(&rt, Message::AutomationCloudGone)), "{:?}", page(&rt));
+    remove(&mut rt);
+    assert_eq!((tasks(&host).len(), kept(&world).len()), (2, 1), "{:?}", page(&rt));
+    assert!(reads(&rt, WHOSE), "{:?}", page(&rt));
+
+    // Neither is it switched off, moved or told something else.
+    press(&mut rt, "automation/enabled");
+    settled(&mut rt);
+    press(&mut rt, "automation/tab#2");
+    press(&mut rt, PLACE_HERE);
+    settled(&mut rt);
+    let first = || tasks(&host).into_iter().find(|task| task.id == ids[0]).unwrap();
+    assert_eq!((first().enabled, first().next_due, place(&world).as_deref()), (true, None, Some("sch_1")));
+    assert_eq!(changes(&world), [] as [&str; 0], "nobody is asked for what is not theirs");
+
+    // Paused with all the others it goes on as well, which is said. What is here is paused.
+    press(&mut rt, PAUSE_KEY);
+    settled(&mut rt);
+    assert!(host.automation_snapshot().unwrap().paused && kept(&world)[0]["enabled"] == true);
+    assert!(reads(&rt, WHOSE), "{:?}", drawn(&rt));
+    press(&mut rt, "automation/tab#0");
+    assert_ne!(text_of(&rt, "automation/state").as_deref(), Some("Paused"), "{:?}", page(&rt));
+
+    // Back with its own account it is ended there and gone here.
+    account_becomes(&world, &mut rt, "acct_a");
+    settled(&mut rt);
+    go(&mut rt, Surface::Automations);
+    pass(&world, &mut rt, 61_000);
+    press(&mut rt, &task_key(&ids[0]));
+    assert!(!reads(&rt, WHOSE), "{:?}", page(&rt));
+    remove(&mut rt);
+    assert_eq!((tasks(&host).len(), kept(&world).len()), (1, 0), "{:?}", page(&rt));
+}
+
 /// Another window on the settings of the first automation.
 fn another_window(host: &DesktopHost) -> Runtime<WindowShell> {
     let mut rt = opened(host.open_window(Surface::Automations).headless(WINDOW, Env::new(false, 2.0)));

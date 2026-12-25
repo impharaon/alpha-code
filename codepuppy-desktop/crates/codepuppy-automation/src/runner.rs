@@ -37,7 +37,7 @@ use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_contracts::storage::RawReadOutcome;
 use serde::{Deserialize, Serialize};
 
-pub use self::cloud::{CloudPlace, CloudRun, GONE};
+pub use self::cloud::{CloudOwner, CloudPlace, CloudRun, CloudTurn, GONE};
 use crate::local_time::LocalZone;
 use crate::schedule::{Busy, CatchUpPolicy, DueAction, DueSlot, OverlapPolicy, ScheduleSpec, ScheduleState, evaluate};
 use crate::{

@@ -304,7 +304,7 @@ fn content(task: &TaskView) -> Node {
 pub(crate) fn view(task: &TaskView) -> Node {
     let mut children = nodes![head(task)];
     if let Some(remark) = &task.remark {
-        children.push(InlineNotice::new("automation/remark", remark.tone, remark.words).into());
+        children.push(InlineNotice::new("automation/remark", remark.tone, remark.words.clone()).into());
     }
     let chosen = DetailTab::ALL.iter().position(|tab| *tab == task.tab);
     let tabs = Tabs::new(TAB, Message::AutomationTabsLabel, DetailTab::ALL.map(DetailTab::label), chosen);

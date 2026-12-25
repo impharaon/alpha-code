@@ -27,7 +27,7 @@ use codepuppy_storage::packages_db::PackagesDbError;
 use codepuppy_storage::{AppStateWriteError, CustomProvidersDocumentError};
 use codepuppy_ui::components::{Banner, Button, InlineNotice, Toast, ToastLook, Toasts};
 use codepuppy_ui::theme::Tone;
-use codepuppy_ui::{I18nCatalog, Message, Node};
+use codepuppy_ui::{ChoiceLabel, I18nCatalog, Message, Node};
 use codepuppy_workspace::{ClearAbortReason, ClearError, DeepLinkError, MemoryError};
 
 use crate::application::HostError;
@@ -42,11 +42,21 @@ pub const WINDOW_ERROR_KEY: &str = "app/window-error";
 
 /// What a window says of `failure`.
 pub fn view(failure: &HostError, catalog: &I18nCatalog) -> Node {
-    let message = window_error(failure);
-    if let HostError::FileRefused(file) = failure {
-        return InlineNotice::new(WINDOW_ERROR_KEY, Tone::Danger, catalog.filled(message, &file.name)).into();
+    match failure_words(failure, catalog) {
+        ChoiceLabel::Message(message) => Node::Alert { key: WINDOW_ERROR_KEY, message },
+        named => InlineNotice::new(WINDOW_ERROR_KEY, Tone::Danger, named).into(),
     }
-    Node::Alert { key: WINDOW_ERROR_KEY, message: message.key() }
+}
+
+/// [`window_error`] with the name it is about, when it is about one.
+pub(crate) fn failure_words(failure: &HostError, catalog: &I18nCatalog) -> ChoiceLabel {
+    let message = window_error(failure);
+    let name = match failure {
+        HostError::FileRefused(file) => &file.name,
+        HostError::Automation(AutomationError::Domain(AutomationDomainError::OfAnotherAccount(name))) => name,
+        _ => return message.into(),
+    };
+    ChoiceLabel::Text(catalog.filled(message, name))
 }
 
 /// Why a file does not go along with a message, in words around its name.
@@ -497,6 +507,7 @@ const fn automation_error(error: &AutomationDomainError) -> Message {
         AutomationDomainError::Storage(failure) => storage_error(*failure),
         AutomationDomainError::StorageUnconfirmed => Message::AppOperationUnconfirmed,
         AutomationDomainError::CorruptState => Message::AppRecordUnreadable,
+        AutomationDomainError::OfAnotherAccount(_) => Message::AutomationCloudElsewhere,
         AutomationDomainError::UnknownAutomation
         | AutomationDomainError::UnknownRun
         | AutomationDomainError::InvalidState
@@ -680,6 +691,7 @@ mod tests {
                 AutomationDomainError::StorageUnconfirmed.into_host(),
                 AutomationDomainError::CorruptState.into_host(),
                 AutomationDomainError::UnknownAutomation.into_host(),
+                AutomationDomainError::OfAnotherAccount(String::from("138****0000")).into_host(),
             ],
             [
                 FileRefusal::Gone,

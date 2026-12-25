@@ -827,8 +827,9 @@ impl Patience {
 }
 
 /// Has `engine` connect the connector and waits until it did or could not; says whether that switched
-/// it on. While its container is made (`is_made`) it is waited for: an image and a Docker that is opened take minutes. `None` when the engine does not have it. One with a service to sign in with is the engine's
-/// from then on: switching it off would sign the user out.
+/// it on. While its container is made (`is_made`) it is waited for: an image and a Docker that is opened take
+/// minutes. `None` when the engine does not have it. One with a service to sign in with is the engine's from then
+/// on: switching it off would sign the user out.
 fn connect(
     engine: &EngineConnectionHandle,
     listing: &Listing,

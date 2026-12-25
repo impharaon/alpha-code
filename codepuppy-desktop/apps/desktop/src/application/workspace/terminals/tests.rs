@@ -34,6 +34,14 @@ struct Programs {
     is_broken: AtomicBool,
     /// How often one was to be told a size.
     asked: AtomicUsize,
+    /// Bytes accepted by `write`, in order.
+    written: Mutex<Vec<u8>>,
+    /// Unread bytes currently held in the simulated PTY input buffer.
+    pending_bytes: AtomicUsize,
+    /// Maximum buffered bytes accepted by `write` before returning `WouldBlock` (`usize::MAX` = unlimited).
+    input_capacity: AtomicUsize,
+    /// Forced failure returned by `write` when set.
+    write_error: Mutex<Option<PtyError>>,
 }
 
 impl PtySupervisor for Programs {
@@ -46,7 +54,16 @@ impl PtySupervisor for Programs {
         Ok(lease.into())
     }
 
-    fn write(&self, _: PtySessionHandle, _: &[u8]) -> Result<(), PtyError> {
+    fn write(&self, _: PtySessionHandle, input: &[u8]) -> Result<(), PtyError> {
+        if let Some(error) = self.write_error.lock().unwrap().clone() {
+            return Err(error);
+        }
+        let capacity = self.input_capacity.load(Ordering::SeqCst);
+        let accepted = self.pending_bytes.try_update(Ordering::SeqCst, Ordering::SeqCst, |waiting| {
+            waiting.checked_add(input.len()).filter(|total| *total <= capacity)
+        });
+        accepted.map_err(|_| PtyError::Io(std::io::ErrorKind::WouldBlock))?;
+        self.written.lock().unwrap().extend_from_slice(input);
         Ok(())
     }
 
@@ -103,6 +120,10 @@ fn host(name: &str) -> (DesktopHost, Arc<Programs>) {
         is_up: AtomicBool::new(true),
         is_broken: AtomicBool::new(false),
         asked: AtomicUsize::new(0),
+        written: Mutex::default(),
+        pending_bytes: AtomicUsize::new(0),
+        input_capacity: AtomicUsize::new(usize::MAX),
+        write_error: Mutex::default(),
     });
     let mut environment = crate::HostEnvironment::system(|_| None);
     environment.clock = Arc::new(ManualClock::starting_at(started));
@@ -255,4 +276,45 @@ fn what_a_program_writes_is_drawn_by_the_window_that_shows_it_alone() {
     has(Has::Ended);
     turn(&host);
     assert_eq!(stale(&host, &windows), [true, false], "its tab says that it ended");
+}
+
+/// 3-09: input the terminal did not take is not reported as taken, and a paste larger than the PTY's
+/// 1 MiB input buffer is delivered in order with the keys that follow it.
+#[test]
+fn input_the_terminal_did_not_take_is_not_reported_as_taken() {
+    let (host, programs) = host("input-taken");
+    let window = host.open_window(Surface::Workspace).window();
+    let _lease = terminal(&host, window);
+    let screen = Some(TERMINAL_SCREEN_KEY);
+
+    // 1 MiB + 1 byte paste followed by a key: chunked delivery preserves order and every byte.
+    const ONE_MIB: usize = 1024 * 1024;
+    programs.input_capacity.store(ONE_MIB, Ordering::SeqCst);
+    let payload = "a".repeat(ONE_MIB) + "Z";
+    assert!(host.paste_in_terminal(window, &payload, screen));
+    let enter = KeyEvent { key: Key::Enter, mods: codepuppy_ui::host::Mods::NONE };
+    assert!(host.key_in_terminal(window, &enter, screen));
+    // Simulate the PTY draining its input buffer between polls.
+    for _ in 0..4 {
+        programs.pending_bytes.store(0, Ordering::SeqCst);
+        turn(&host);
+    }
+    let received = programs.written.lock().unwrap().clone();
+    assert_eq!(received.len(), ONE_MIB + 2, "every byte of the 1 MiB+1 paste and Enter must arrive");
+    assert_eq!(&received[ONE_MIB..], b"Z\r", "paste tail and following key stay in order");
+
+    // A paste that exceeds the bounded pending queue while the PTY is blocked is refused honestly.
+    programs.input_capacity.store(0, Ordering::SeqCst);
+    let oversized = "b".repeat(codepuppy_workspace::MAX_TERMINAL_INPUT_QUEUE + 1);
+    assert!(!host.paste_in_terminal(window, &oversized, screen), "overflowing paste must not report taken");
+    programs.input_capacity.store(usize::MAX, Ordering::SeqCst);
+
+    // Once the session refuses writes (ended), paste, key and IME commit are NOT reported as taken.
+    *programs.write_error.lock().unwrap() = Some(PtyError::UnknownSession);
+    assert!(!host.paste_in_terminal(window, "lost", screen), "failed paste must not report taken");
+    assert!(!host.key_in_terminal(window, &enter, screen), "failed key must not report taken");
+    assert!(
+        !host.ime_in_terminal(window, &Ime::Commit(String::from("词")), screen),
+        "failed IME must not report taken"
+    );
 }

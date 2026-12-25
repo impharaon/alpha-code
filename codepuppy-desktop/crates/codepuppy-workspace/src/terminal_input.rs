@@ -2,6 +2,75 @@
 //! bytes xterm sends, in the form the program asked for. `None` and empty mean that the program is told
 //! nothing, so the event is the window's.
 
+use std::collections::VecDeque;
+
+/// Maximum bytes handed to a PTY in one write so large pastes never exceed the PTY input buffer.
+pub const TERMINAL_INPUT_CHUNK: usize = 16 * 1024;
+/// Maximum bytes held waiting for a terminal whose PTY buffer is full or still starting.
+pub const MAX_TERMINAL_INPUT_QUEUE: usize = 4 * 1024 * 1024;
+
+/// Ordered, bounded byte queue for one terminal's pending input (early typing and chunked pastes).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TerminalInput {
+    chunks: VecDeque<Vec<u8>>,
+    pending: usize,
+}
+
+impl TerminalInput {
+    pub fn is_empty(&self) -> bool {
+        self.chunks.is_empty()
+    }
+
+    pub fn pending_bytes(&self) -> usize {
+        self.pending
+    }
+
+    pub fn clear(&mut self) {
+        self.chunks.clear();
+        self.pending = 0;
+    }
+
+    /// Queues `bytes` in order as chunks of at most [`TERMINAL_INPUT_CHUNK`]. All-or-nothing:
+    /// returns `false` without enqueuing anything if the queue would exceed [`MAX_TERMINAL_INPUT_QUEUE`].
+    pub fn enqueue(&mut self, bytes: &[u8]) -> bool {
+        if bytes.is_empty() {
+            return true;
+        }
+        if self.pending.checked_add(bytes.len()).is_none_or(|total| total > MAX_TERMINAL_INPUT_QUEUE) {
+            return false;
+        }
+        for chunk in bytes.chunks(TERMINAL_INPUT_CHUNK) {
+            self.chunks.push_back(chunk.to_vec());
+        }
+        self.pending += bytes.len();
+        true
+    }
+
+    /// Drains queued chunks in FIFO order using `write`. Stops cleanly without losing order when
+    /// `is_would_block` reports backpressure. Clears the queue and returns `Err` on any other error.
+    pub fn flush<E>(
+        &mut self,
+        mut write: impl FnMut(&[u8]) -> Result<(), E>,
+        is_would_block: impl Fn(&E) -> bool,
+    ) -> Result<(), E> {
+        while let Some(chunk) = self.chunks.front() {
+            match write(chunk) {
+                Ok(()) => {
+                    if let Some(sent) = self.chunks.pop_front() {
+                        self.pending = self.pending.saturating_sub(sent.len());
+                    }
+                }
+                Err(error) if is_would_block(&error) => return Ok(()),
+                Err(error) => {
+                    self.clear();
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// What the program of a terminal asked to be told, and how.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TerminalModes {
@@ -345,5 +414,57 @@ mod tests {
         let vim = TerminalModes { mouse: MouseReports::Drags, mouse_encoding: MouseEncoding::Sgr, ..less };
         assert_eq!(vim.wheel(1, 4, 5, NONE), b"\x1b[<65;5;6M");
         assert_eq!(vim.wheel(0, 4, 5, NONE), b"");
+    }
+
+    #[test]
+    fn queued_terminal_input_chunks_preserves_order_and_rejects_overflow_atomically() {
+        let mut queue = TerminalInput::default();
+        let paste = vec![b'a'; TERMINAL_INPUT_CHUNK * 3 + 5];
+        assert!(queue.enqueue(&paste));
+        assert!(queue.enqueue(b"\r"));
+        assert_eq!(queue.pending_bytes(), paste.len() + 1);
+
+        let mut sent = Vec::new();
+        let mut budget = TERMINAL_INPUT_CHUNK * 2;
+        assert_eq!(
+            queue.flush(
+                |chunk| {
+                    if chunk.len() > budget {
+                        return Err("would-block");
+                    }
+                    budget -= chunk.len();
+                    sent.extend_from_slice(chunk);
+                    Ok(())
+                },
+                |error| *error == "would-block",
+            ),
+            Ok(())
+        );
+        assert_eq!(sent.len(), TERMINAL_INPUT_CHUNK * 2);
+        assert!(!queue.is_empty());
+
+        // Overflow is rejected atomically without disturbing already-queued bytes.
+        let before = queue.pending_bytes();
+        assert!(!queue.enqueue(&vec![b'x'; MAX_TERMINAL_INPUT_QUEUE]));
+        assert_eq!(queue.pending_bytes(), before);
+
+        assert_eq!(
+            queue.flush::<&str>(
+                |chunk| {
+                    sent.extend_from_slice(chunk);
+                    Ok(())
+                },
+                |_| false,
+            ),
+            Ok(())
+        );
+        assert!(queue.is_empty());
+        assert_eq!(sent.len(), paste.len() + 1);
+        assert!(sent.ends_with(b"aaaaa\r"));
+
+        // Non-backpressure errors clear the queue and surface the error.
+        assert!(queue.enqueue(b"lost"));
+        assert_eq!(queue.flush(|_| Err("closed"), |error| *error == "would-block"), Err("closed"));
+        assert!(queue.is_empty());
     }
 }

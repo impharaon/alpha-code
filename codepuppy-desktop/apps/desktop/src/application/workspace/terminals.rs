@@ -8,7 +8,7 @@ use std::time::Instant;
 use codepuppy_contracts::terminal::TerminalPoint;
 use codepuppy_ui::{HeldKeys, TerminalAct, TerminalPlace};
 use codepuppy_workspace::{
-    MouseAct, MouseButton, TerminalKey, TerminalMods, TerminalScreen, TerminalSelect, TerminalShown,
+    MouseAct, MouseButton, TerminalInput, TerminalKey, TerminalMods, TerminalScreen, TerminalSelect, TerminalShown,
 };
 use feature_workspace::{TERMINAL_SCREEN_KEY, TerminalPane, TerminalTabView};
 
@@ -52,8 +52,8 @@ pub(super) struct Terminal {
     is_size_untold: bool,
     /// How often it did not take it since, although its terminal was set up.
     size_refusals: u8,
-    /// Typed before the program ran.
-    early: Vec<u8>,
+    /// Pending input waiting for the program to start or for the PTY input buffer to drain.
+    input: TerminalInput,
     /// Still to be done with its screen, in this order.
     waiting: Vec<ScreenAct>,
     /// A round is on the lane.
@@ -256,10 +256,12 @@ impl Own<'_, WorkspaceScope> {
                 let pty = self.pty.clone()?;
                 let terminal = self.terminals.get_mut(&lease.lease_id)?;
                 terminal.program = Program::Running;
-                let early = std::mem::take(&mut terminal.early);
-                if !early.is_empty() {
-                    // One that ended already says so at the next poll.
-                    pty.write(session, &early).ok();
+                if !terminal.input.is_empty() {
+                    // One that ended already says so at the next poll; backpressure waits for the next poll.
+                    let _ = terminal.input.flush(
+                        |chunk| pty.write(session, chunk),
+                        |error| matches!(error, PtyError::Io(std::io::ErrorKind::WouldBlock)),
+                    );
                 }
                 None
             }
@@ -316,6 +318,7 @@ impl HostCore {
     fn program_ended(&mut self, lease: LeaseId) {
         if let Some(terminal) = self.workspace.terminals.get_mut(&lease) {
             terminal.program = Program::Ended;
+            terminal.input.clear();
         }
         for window in self.windows.ids() {
             let folder = self.windows.get(&window).and_then(|state| state.chat.as_ref()).map(|chat| &chat.workspace);
@@ -359,7 +362,7 @@ impl HostCore {
             size: TERMINAL_SIZE,
             is_size_untold: false,
             size_refusals: 0,
-            early: Vec::new(),
+            input: TerminalInput::default(),
             waiting: Vec::new(),
             is_drawn: false,
             pointer: None,
@@ -428,18 +431,51 @@ impl HostCore {
         }
     }
 
-    /// The program of `lease` hears `bytes`. What was selected is not any more, and the newest lines are in
-    /// sight.
-    fn say_to_terminal(&mut self, lease: LeaseId, bytes: &[u8]) {
-        let (Some(pty), Some(shown)) = (self.workspace.pty.clone(), self.workspace.service.terminal(lease)) else {
-            return;
+    /// Drains queued input for a running terminal in FIFO order. Returns `false` if the PTY refused
+    /// the write with a non-backpressure error.
+    fn flush_terminal_input(&mut self, lease: LeaseId) -> bool {
+        let Some(pty) = self.workspace.pty.clone() else { return false };
+        let Some(terminal) = self.workspace.terminals.get_mut(&lease) else { return false };
+        if terminal.program != Program::Running {
+            return false;
+        }
+        let session = terminal.session;
+        match terminal.input.flush(
+            |chunk| pty.write(session, chunk),
+            |error| matches!(error, PtyError::Io(std::io::ErrorKind::WouldBlock)),
+        ) {
+            Ok(()) => true,
+            Err(error) => {
+                if matches!(error, PtyError::UnknownSession) {
+                    self.program_ended(lease);
+                }
+                false
+            }
+        }
+    }
+
+    /// The program of `lease` hears `bytes`. Returns `true` only when the input was accepted for
+    /// delivery; what was selected is then cleared and the newest lines come into sight.
+    fn say_to_terminal(&mut self, lease: LeaseId, bytes: &[u8]) -> bool {
+        let (Some(_), Some(shown)) = (self.workspace.pty.as_ref(), self.workspace.service.terminal(lease)) else {
+            return false;
         };
-        let Some(terminal) = self.workspace.terminals.get_mut(&lease) else { return };
+        let Some(terminal) = self.workspace.terminals.get_mut(&lease) else { return false };
         match terminal.program {
-            Program::Unstarted => terminal.early.extend_from_slice(bytes),
-            // One that ended meanwhile says so at the next poll.
-            Program::Running => drop(pty.write(terminal.session, bytes)),
-            Program::Ended => return,
+            Program::Unstarted => {
+                if !terminal.input.enqueue(bytes) {
+                    return false;
+                }
+            }
+            Program::Running => {
+                if !terminal.input.enqueue(bytes) {
+                    return false;
+                }
+                if !self.flush_terminal_input(lease) {
+                    return false;
+                }
+            }
+            Program::Ended => return false,
         }
         let mut acts = Vec::new();
         if !shown.view.selected.is_empty() {
@@ -451,6 +487,7 @@ impl HostCore {
         if !acts.is_empty() {
             self.act_on_screen(lease, acts);
         }
+        true
     }
 
     /// The program of `lease` hears of the pointer, if it asked for that.
@@ -566,6 +603,16 @@ impl HostCore {
                 terminal.waiting.push(ScreenAct::Size(room));
             }
         }
+        let pending_input: Vec<LeaseId> = self
+            .workspace
+            .terminals
+            .iter()
+            .filter(|(_, terminal)| terminal.program == Program::Running && !terminal.input.is_empty())
+            .map(|(lease, _)| *lease)
+            .collect();
+        for lease in pending_input {
+            self.flush_terminal_input(lease);
+        }
         let mut leases: Vec<LeaseId> = self.workspace.terminals.keys().copied().collect();
         let last = self.workspace.last_turn;
         let before = leases.partition_point(|lease| Some(*lease) <= last);
@@ -665,8 +712,7 @@ impl HostCore {
         let Some(lease) = self.typed_terminal(window, focused) else { return false };
         let modes = self.workspace.service.terminal(lease).map(|shown| shown.modes).unwrap_or_default();
         let Some(said) = key_of(event).and_then(|(key, mods)| modes.key(key, mods)) else { return false };
-        self.say_to_terminal(lease, &said);
-        true
+        self.say_to_terminal(lease, &said)
     }
 }
 
@@ -682,8 +728,7 @@ impl DesktopHost {
         let mut core = self.core.borrow_mut();
         let Some(lease) = core.typed_terminal(window, focused) else { return false };
         let modes = core.workspace.service.terminal(lease).map(|shown| shown.modes).unwrap_or_default();
-        core.say_to_terminal(lease, &modes.paste(text));
-        true
+        core.say_to_terminal(lease, &modes.paste(text))
     }
 
     /// What the input method composes shows at the cursor of the terminal that has the keyboard, and its
@@ -691,10 +736,10 @@ impl DesktopHost {
     pub(crate) fn ime_in_terminal(&self, window: WindowId, event: &Ime, focused: Option<&str>) -> bool {
         let Some(lease) = self.core.borrow().typed_terminal(window, focused) else { return false };
         let taken = self.compose_in_page(window, TERMINAL_SCREEN_KEY, false, event);
-        if let Ime::Commit(text) = event {
-            self.core.borrow_mut().say_to_terminal(lease, text.as_bytes());
+        match event {
+            Ime::Commit(text) if !text.is_empty() => self.core.borrow_mut().say_to_terminal(lease, text.as_bytes()),
+            _ => taken,
         }
-        taken
     }
 
     /// Whether the terminal of `window` has the keyboard now.

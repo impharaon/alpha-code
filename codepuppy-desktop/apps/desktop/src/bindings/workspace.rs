@@ -5,12 +5,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use codepuppy_contracts::entities::{CanonicalDirectory, PreviewResourceRef};
-use codepuppy_contracts::primitives::LeaseId;
+use codepuppy_contracts::primitives::{LeaseId, Sha256Digest};
 use codepuppy_contracts::storage::StorageFailure;
 use codepuppy_ui::Message;
 use codepuppy_workspace::{
     ChangedPart, DomainError, DraftKey, FileError, FileFailure, FileRecoveryAction, GitChange, GitChangeKind, GitError,
     GitHunk, GitLineKind, IdentityError, LineChange, SaveState, TreeRow, TreeRowKind, TypedLine, WindowWork,
+    missing_unsaved_entries,
 };
 use feature_workspace::{
     AutoSaveStatus, ChangeKind, ChangedFileView, DiffLineKind, DiffLineView, DraftProblemView, DraftStep, DraftView,
@@ -163,7 +164,9 @@ fn laid_out(laid: &codepuppy_preview::TextLayout) -> feature_workspace::TextLaid
     };
     match laid {
         TextLayout::Lines => TextLaid::Lines,
-        TextLayout::Table(table) => TextLaid::Table { rows: Arc::clone(&table.rows), more: table.more },
+        TextLayout::Table(table) => {
+            TextLaid::Table { rows: Arc::clone(&table.rows), more: table.more, more_columns: table.more_columns }
+        }
         TextLayout::Tree(tree) => TextLaid::Tree { rows: tree.lines.iter().map(row).collect(), more: tree.more },
         TextLayout::NoJson => TextLaid::NoJson,
     }
@@ -296,7 +299,7 @@ pub fn change_items(changes: Vec<GitChange>) -> Vec<ChangedFileView> {
     changes.into_iter().map(item).collect()
 }
 
-pub fn hunk_items(hunks: Vec<GitHunk>) -> Vec<UnifiedDiffHunkView> {
+pub fn hunks_with_omitted(hunks: Vec<GitHunk>) -> (Vec<UnifiedDiffHunkView>, usize) {
     let line = |(kind, text): (GitLineKind, String)| DiffLineView {
         kind: match kind {
             GitLineKind::Context => DiffLineKind::Context,
@@ -305,9 +308,20 @@ pub fn hunk_items(hunks: Vec<GitHunk>) -> Vec<UnifiedDiffHunkView> {
         },
         text,
     };
-    let hunk =
-        |hunk: GitHunk| UnifiedDiffHunkView { header: hunk.header, lines: hunk.lines.into_iter().map(line).collect() };
-    hunks.into_iter().map(hunk).collect()
+    let mut shown = Vec::new();
+    let mut omitted = 0_usize;
+    for hunk in hunks {
+        if let Some(missing) = hunk.omitted_lines() {
+            omitted = omitted.saturating_add(missing);
+        } else {
+            shown.push(UnifiedDiffHunkView { header: hunk.header, lines: hunk.lines.into_iter().map(line).collect() });
+        }
+    }
+    (shown, omitted)
+}
+
+pub fn hunk_items(hunks: Vec<GitHunk>) -> Vec<UnifiedDiffHunkView> {
+    hunks_with_omitted(hunks).0
 }
 
 /// What the workspace page reads besides the window's own choices.
@@ -350,6 +364,7 @@ pub fn page_props(
         props.changes.clone_from(&facts.changes);
         if let Some(change) = &window.selected_change {
             props.hunks = facts.hunks.get(change).cloned().unwrap_or_default();
+            props.omitted_diff_lines = facts.hunks_omitted.get(change).copied().unwrap_or(0);
         }
     }
     props.selected_terminal = selected_terminal(window, terminals.iter().map(|terminal| terminal.lease.lease_id));
@@ -395,9 +410,10 @@ pub fn show_work(
     work: &WindowWork,
     left: BTreeSet<String>,
     shown: Option<&DraftKey>,
+    shown_revision: Option<Sha256Digest>,
 ) {
     props.switching = work.line == TypedLine::Folder;
-    props.auto_save = match work.save {
+    props.auto_save = match work.save_for(shown, shown_revision) {
         SaveState::None => AutoSaveStatus::Off,
         SaveState::Saving => AutoSaveStatus::Saving,
         SaveState::Saved => AutoSaveStatus::Saved,
@@ -407,8 +423,20 @@ pub fn show_work(
     let of_folder = work.drafts.iter().filter(|(key, draft)| key.directory == *directory && draft.is_changed());
     let changed: BTreeSet<String> = of_folder.map(|(key, _)| key.path.clone()).chain(left).collect();
     if let FilesState::Listed(files) = &mut props.files {
-        for file in files {
-            file.dirty = changed.contains(&file.path);
+        let listed_files: BTreeSet<&str> =
+            files.iter().filter(|file| file.kind == FileNodeKind::File).map(|file| file.path.as_str()).collect();
+        let listed_folders: BTreeSet<&str> =
+            files.iter().filter(|file| file.kind == FileNodeKind::Folder).map(|file| file.path.as_str()).collect();
+        let (dirty_folders, missing) = missing_unsaved_entries(&props.folder, &listed_files, &listed_folders, &changed);
+        for file in files.iter_mut() {
+            file.dirty = match file.kind {
+                FileNodeKind::Folder => dirty_folders.contains(&file.path),
+                FileNodeKind::File => changed.contains(&file.path),
+                FileNodeKind::Omitted { .. } => false,
+            };
+        }
+        for (path, name) in missing {
+            files.push(FileTreeItemView { path, name, kind: FileNodeKind::File, dirty: true, protected: false });
         }
     }
     props.draft = shown.and_then(|key| Some((key, work.drafts.get(key)?))).map(|(key, draft)| {
@@ -420,7 +448,7 @@ pub fn show_work(
             line_count: draft.line_count(),
             selected: (work.line == TypedLine::File(key.clone())).then(|| draft.selected()),
             changed: draft.is_changed(),
-            saving: work.save == SaveState::Saving,
+            saving: work.is_saving(),
             problem: draft.error().map(draft_problem),
             diff: parts.unwrap_or_default().into_iter().map(changed_part).collect(),
             incomparable,

@@ -963,6 +963,10 @@ messages! {
     WorkspaceFolderCollapse = "workspace.folder.collapse" { zh: "收起目录", en: "Collapse folder" }
     WorkspaceFileTreeLabel = "workspace.file-tree.label" { zh: "文件", en: "Files" }
     WorkspaceDiffLabel = "workspace.diff.label" { zh: "改动", en: "Changes" }
+    WorkspaceDiffOmitted = "workspace.diff.omitted" {
+        zh: "改动较多，其余行未显示",
+        en: "Diff truncated; remaining lines are not shown"
+    }
     WorkspaceTerminalTab = "workspace.terminal.tab" { zh: "终端", en: "Terminal" }
     WorkspacePreviewLabel = "workspace.preview.label" { zh: "预览", en: "Preview" }
     WorkspaceBlockDiagram = "workspace.preview.block.diagram" { zh: "流程图", en: "Diagram" }
@@ -986,6 +990,14 @@ messages! {
     WorkspacePreviewRowsCut = "workspace.preview.rows-cut" {
         zh: "只显示前 500 行",
         en: "Only the first 500 rows are shown"
+    }
+    WorkspacePreviewColumnsCut = "workspace.preview.columns-cut" {
+        zh: "只显示前 200 列",
+        en: "Only the first 200 columns are shown"
+    }
+    WorkspacePreviewRowsAndColumnsCut = "workspace.preview.rows-and-columns-cut" {
+        zh: "只显示前 500 行、前 200 列",
+        en: "Only the first 500 rows and 200 columns are shown"
     }
     WorkspacePreviewPartShown = "workspace.preview.part-shown" {
         zh: "内容较多，只显示了一部分",

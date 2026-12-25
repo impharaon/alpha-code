@@ -21,8 +21,8 @@ use codepuppy_platform::{
 use codepuppy_ui::components::MarkdownFile;
 use codepuppy_workspace::{
     ChangesFound, CommandOutcome, DomainError, DraftKey, FOLDER_ENTRIES, FileDraft, FileError, FileSave, FolderChange,
-    FolderDisk, FolderNews, IdentityError, ParkedPage, SaveOutcome, SaveState, TREE_ROWS, TreeFound, TreeLimits,
-    TypedLine, WindowWork,
+    FolderDisk, FolderNews, IdentityError, ParkedPage, SaveOutcome, TREE_ROWS, TreeFound, TreeLimits, TypedLine,
+    WindowWork,
 };
 use feature_workspace::{
     ChangeAction, FileEdit, FilesShown, FilesState, PreviewBodyView, PreviewPaneState, RailState, ReviewShown,
@@ -70,6 +70,8 @@ pub struct WorkspaceFacts {
     pub is_git_asked: bool,
     /// Hunks of each changed path.
     pub hunks: std::collections::BTreeMap<String, Vec<feature_workspace::UnifiedDiffHunkView>>,
+    /// Lines omitted at the end of a cut diff for each changed path.
+    pub hunks_omitted: std::collections::BTreeMap<String, usize>,
 }
 
 /// The workspace scope (`LifecycleScope::Workspace`): the open workspaces, their canonical roots,
@@ -614,9 +616,7 @@ impl Own<'_, WorkspaceScope> {
         }
         self.service.with_work(window, |work| {
             // The save of another file may still be on its way.
-            if work.save != SaveState::Saving {
-                work.save = SaveState::None;
-            }
+            work.clear_save_of(&key);
             work.drafts.entry(key.clone()).or_insert(draft);
         });
         self.edit_line(window, key, |_| ());
@@ -680,8 +680,15 @@ impl Own<'_, WorkspaceScope> {
             Found::Changes(Ok(ChangesFound { changes, shown })) => {
                 facts.changes = Some(workspace_binding::change_items(changes));
                 // A diff kept for a file that changed since would show what is no longer there.
-                let hunks = |(path, hunks)| (path, workspace_binding::hunk_items(hunks));
-                facts.hunks = shown.into_iter().map(hunks).collect();
+                facts.hunks.clear();
+                facts.hunks_omitted.clear();
+                for (path, raw_hunks) in shown {
+                    let (hunks, omitted) = workspace_binding::hunks_with_omitted(raw_hunks);
+                    facts.hunks.insert(path.clone(), hunks);
+                    if omitted > 0 {
+                        facts.hunks_omitted.insert(path, omitted);
+                    }
+                }
             }
             Found::Tree(asked, Err(error)) => {
                 for (folder, look) in &mut facts.folders {
@@ -715,8 +722,14 @@ fn lookup_job(work: impl FnOnce() -> Settle<WorkspaceScope> + Send + 'static) ->
     Job::on(LaneName::Folder, work).within(&[])
 }
 
-/// Reads the bytes of one preview, on a lane.
-type PreviewSource = Box<dyn FnOnce() -> Result<Vec<Vec<u8>>, codepuppy_preview::PreviewReadError> + Send>;
+/// Reads the bytes of one preview, on a lane, obeying an optional excerpt limit and cancellation token.
+type PreviewSource = Box<
+    dyn FnOnce(
+            Option<u64>,
+            &codepuppy_preview::CancellationToken,
+        ) -> Result<Option<codepuppy_preview::ReadPart>, codepuppy_preview::PreviewReadError>
+        + Send,
+>;
 
 /// The clock by which an open folder is due to be named to its engine again.
 fn now_ms(clock: &dyn ClockPort) -> u64 {
@@ -1125,19 +1138,25 @@ impl HostCore {
     /// message. `None` leaves the read to another adapter.
     fn preview_source(&self, grant: &codepuppy_preview::ReadGrant) -> Option<PreviewSource> {
         if let Some((_, text)) = self.workspace.answers.text_of(&grant.resource) {
-            return Some(Box::new(move || Ok(vec![text.into_bytes()])));
+            return Some(Box::new(move |_, cancel| {
+                Ok((!cancel.is_cancelled())
+                    .then(|| codepuppy_preview::ReadPart { chunks: vec![text.into_bytes()], more: false }))
+            }));
         }
         // Only a part of a message has such a text; the authority is asked about nothing else again.
         if let Some(text) = self.message_text(&grant.resource)
             && self.workspace.previews.authority.authorise(&grant.resource, &grant.fence).is_err()
         {
             let text = text.to_owned();
-            return Some(Box::new(move || Ok(vec![text.into_bytes()])));
+            return Some(Box::new(move |_, cancel| {
+                Ok((!cancel.is_cancelled())
+                    .then(|| codepuppy_preview::ReadPart { chunks: vec![text.into_bytes()], more: false }))
+            }));
         }
         let is_file = grant.location.is_some() && matches!(grant.resource, PreviewResourceRef::WorkspaceFile { .. });
         let reader = self.workspace.previews.reader.clone().filter(|_| is_file)?;
         let grant = grant.clone();
-        Some(Box::new(move || reader.read_chunks(&grant)))
+        Some(Box::new(move |limit, cancel| reader.read_bounded(&grant, limit, cancel)))
     }
 
     /// Has the files lane read the bytes the pane of `window` waits for, check them and put them together. Only
@@ -1151,14 +1170,30 @@ impl HostCore {
     ) -> Result<(), TaskSubmitError> {
         let read = move || -> Settle<WorkspaceScope> {
             let is_markdown = check.is_markdown();
-            let read = source().map_err(Into::into).and_then(|chunks| check.check(&chunks));
+            let cancel = check.cancel().clone();
+            let limit = check.excerpt_limit();
+            let read = match source(limit, &cancel) {
+                Ok(None) => return Box::new(|_, _, _| None),
+                Ok(Some(part)) => match check.check_part(part) {
+                    Ok(None) => return Box::new(|_, _, _| None),
+                    Ok(Some(checked)) => Ok(checked),
+                    Err(error) => Err(error),
+                },
+                Err(error) => Err(error.into()),
+            };
+            if cancel.is_cancelled() {
+                return Box::new(|_, _, _| None);
+            }
             // Here as well, for a large text takes longer to read than a window may go undrawn.
             let text = read.as_ref().ok().filter(|_| is_markdown).and_then(codepuppy_preview::CheckedRead::text);
             let page = text.map(|text| (Arc::clone(text), MarkdownFile::read(text)));
+            if cancel.is_cancelled() {
+                return Box::new(|_, _, _| None);
+            }
             let ended = codepuppy_preview::Command::ReadEnded { window, request, read };
             Box::new(move |own, _, effects| {
-                if let Some(part) = own.window(window) {
-                    part.page = page;
+                if let (Some(part), Some(page)) = (own.window(window), page) {
+                    part.page = Some(page);
                 }
                 // The change of the account or the engine asked for its own read; this one is awaited by no
                 // pane then.
@@ -1282,10 +1317,14 @@ impl HostCore {
                 }
                 _ => FileEdit::No,
             };
+            let shown_revision = pane.as_ref().and_then(|pane| match &pane.status {
+                codepuppy_preview::PreviewStatus::Ready(ready) => ready.content.map(|content| content.digest),
+                _ => None,
+            });
             let left = self.workspace.service.left_in(&directory);
             self.workspace.service.with_work(window, |work| {
                 follow_typing(work, &part.typed);
-                workspace_binding::show_work(&mut props, &directory, work, left, shown.as_ref());
+                workspace_binding::show_work(&mut props, &directory, work, left, shown.as_ref(), shown_revision);
             });
         }
         props
@@ -1923,9 +1962,12 @@ impl HostCore {
     fn discard_file(&mut self, window: WindowId) -> Result<(), HostError> {
         let key = self.file_shown_in(window).ok_or(NOTHING_TO_EDIT)?;
         let error = self.workspace.service.with_work(window, |work| work.drafts.get(&key).and_then(FileDraft::error));
+        let gone = self.workspace.previews.service.pane(window).is_some_and(|pane| {
+            pane.status == codepuppy_preview::PreviewStatus::Failed(codepuppy_preview::PreviewFailure::Gone)
+        });
         self.own::<WorkspaceScope>().end_edit(window, &key);
-        self.workspace.service.with_work(window, |work| work.save = SaveState::None);
-        if error == Some(FileError::Gone) {
+        self.workspace.service.with_work(window, |work| work.clear_save_of(&key));
+        if error == Some(FileError::Gone) || gone {
             // There is nothing to show of it any more.
             return self.close_preview(window);
         }
@@ -4980,5 +5022,384 @@ mod tests {
         host.flush_background();
         assert!(props(&host, window).terminals.is_empty());
         assert_eq!(host.job_error(window), Some(DomainError::TerminalNotStarted.into()));
+    }
+
+    /// 3-07: a cut git diff says how many lines are missing.
+    #[test]
+    fn a_cut_git_diff_names_how_many_lines_are_missing() {
+        let folder = Folder::repository("cut-diff", &[("long.txt", "start\n")]);
+        let mut content = String::from("start\n");
+        for i in 1..2100 {
+            content.push_str(&format!("line {i}\n"));
+        }
+        content.push_str("TAIL_MARKER\n");
+        folder.put("long.txt", &content);
+        let host = real_host(Some(&folder), |_| {});
+        let shell = host.open_window(Surface::Workspace);
+        let window = shell.window();
+        let mut rt = shell.headless((1280.0, 2400.0), Env::new(false, 2.0));
+        look_at_all(&host, window);
+        draw(&mut rt);
+        press(&mut rt, &change_button(0, "open"));
+        assert_eq!(props(&host, window).changes.as_ref().unwrap()[0].additions, 2100);
+        // 1 context line ("start") + 2100 added lines = 2101 total; DIFF_LINES = 2000 -> 101 omitted.
+        let omitted_notice = rt.elements().into_iter().filter_map(|info| info.text).any(|text| text.contains("… +101"));
+        assert!(omitted_notice, "cut diff must tell the user how many lines are missing (… +101)");
+    }
+
+    /// 3-12: columns cut past MAX_COLUMNS are named to the user just like cut rows are.
+    #[test]
+    fn a_wide_table_says_that_its_extra_columns_are_not_shown() {
+        let header: Vec<String> = (0..205).map(|column| format!("c{column}")).collect();
+        let row: Vec<String> = (0..205).map(|column| format!("{column}")).collect();
+        let wide = format!("{}\n{}\n", header.join(","), row.join(","));
+        let mut wide_tall = format!("{}\n", header.join(","));
+        let row_line = format!("{}\n", row.join(","));
+        for _ in 0..505 {
+            wide_tall.push_str(&row_line);
+        }
+        let folder = Folder::new("wide-csv", &[("wide.csv", &wide), ("wide_tall.csv", &wide_tall)]);
+        let host = real_host(Some(&folder), |_| {});
+        let window = host.open_window(Surface::Workspace).window();
+        settle(&host);
+        let note_of = |path: &str| {
+            host.workspace_action(window, WorkspaceAction::OpenFile { path: path.to_owned() }).unwrap();
+            host.flush_background();
+            let page = feature_workspace::view(&props(&host, window));
+            <&codepuppy_ui::components::PreviewFrame>::try_from(
+                page.find(feature_workspace::PREVIEW_SURFACE_KEY).unwrap(),
+            )
+            .unwrap()
+            .note
+            .clone()
+        };
+        assert_eq!(note_of("wide.csv"), Some(Message::WorkspacePreviewColumnsCut.into()));
+        assert_eq!(note_of("wide_tall.csv"), Some(Message::WorkspacePreviewRowsAndColumnsCut.into()));
+    }
+
+    /// 3-11 (part 1): a large plain text file reads no more than is shown instead of rejecting >32 MiB as TooLarge.
+    #[test]
+    fn a_large_text_file_reads_no_more_than_is_shown() {
+        let folder = Folder::new("bounded-read", &[("small.txt", "small\n")]);
+        let big_text = vec![b'a'; 34 * 1024 * 1024];
+        std::fs::write(folder.0.join("big.txt"), &big_text).unwrap();
+        let host = real_host(Some(&folder), |_| {});
+        let window = host.open_window(Surface::Workspace).window();
+        settle(&host);
+        host.workspace_action(window, WorkspaceAction::OpenFile { path: String::from("big.txt") }).unwrap();
+        host.flush_background();
+        let state = page_state(&host, window);
+        let PreviewPaneState::Ready { body: PreviewBodyView::Text { text, more: true, .. }, .. } = &state else {
+            panic!("34 MiB text file must show bounded excerpt, got: {state:?}");
+        };
+        assert_eq!(text.len(), codepuppy_preview::MAX_TEXT_PREVIEW_BYTES);
+    }
+
+    /// 3-11 (part 2): leaving a preview stops its background reading of remaining chunks.
+    #[test]
+    fn leaving_a_preview_stops_its_reading() {
+        use std::sync::mpsc;
+
+        struct SlowReader {
+            chunks_read: AtomicUsize,
+            entered: Mutex<Option<mpsc::Sender<()>>>,
+            proceed: Mutex<Option<mpsc::Receiver<()>>>,
+        }
+
+        impl codepuppy_preview::PreviewReadPort for SlowReader {
+            fn read_chunks(
+                &self,
+                grant: &codepuppy_preview::ReadGrant,
+            ) -> Result<Vec<Vec<u8>>, codepuppy_preview::PreviewReadError> {
+                self.read_bounded(grant, None, &codepuppy_preview::CancellationToken::new())?
+                    .map(|part| part.chunks)
+                    .ok_or(codepuppy_preview::PreviewReadError::Io)
+            }
+
+            fn read_bounded(
+                &self,
+                grant: &codepuppy_preview::ReadGrant,
+                _limit: Option<u64>,
+                cancel: &codepuppy_preview::CancellationToken,
+            ) -> Result<Option<codepuppy_preview::ReadPart>, codepuppy_preview::PreviewReadError> {
+                let is_big = matches!(
+                    &grant.resource,
+                    PreviewResourceRef::WorkspaceFile { relative_path, .. } if relative_path == "slow.html"
+                );
+                if !is_big {
+                    return Ok(Some(codepuppy_preview::ReadPart { chunks: vec![b"small\n".to_vec()], more: false }));
+                }
+                let mut chunks = Vec::new();
+                for index in 0..96 {
+                    if cancel.is_cancelled() {
+                        return Ok(None);
+                    }
+                    self.chunks_read.fetch_add(1, Ordering::SeqCst);
+                    chunks.push(vec![b'x'; 256 * 1024]);
+                    if index == 0 {
+                        if let Some(entered) = self.entered.lock().unwrap().take() {
+                            let _ = entered.send(());
+                        }
+                        if let Some(proceed) = self.proceed.lock().unwrap().take() {
+                            let _ = proceed.recv_timeout(Duration::from_secs(5));
+                        }
+                    }
+                }
+                Ok(Some(codepuppy_preview::ReadPart { chunks, more: false }))
+            }
+        }
+
+        let folder = Folder::new("cancel-read", &[("small.txt", "small\n"), ("slow.html", "<p>slow</p>")]);
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (proceed_tx, proceed_rx) = mpsc::channel();
+        let reader = Arc::new(SlowReader {
+            chunks_read: AtomicUsize::new(0),
+            entered: Mutex::new(Some(entered_tx)),
+            proceed: Mutex::new(Some(proceed_rx)),
+        });
+        let reader_ref = Arc::clone(&reader);
+        let host = real_host(Some(&folder), |environment| {
+            environment.preview_reader = Some(reader_ref);
+        });
+        let window = host.open_window(Surface::Workspace).window();
+        settle(&host);
+        host.workspace_action(window, WorkspaceAction::OpenFile { path: String::from("slow.html") }).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(5)).expect("first chunk started");
+        // Leave slow.html while it is still reading.
+        host.workspace_action(window, WorkspaceAction::OpenFile { path: String::from("small.txt") }).unwrap();
+        let _ = proceed_tx.send(());
+        host.flush_background();
+        assert_eq!(shown_text(&host, window).as_deref(), Some("small\n"));
+        assert!(
+            reader.chunks_read.load(Ordering::SeqCst) < 96,
+            "leaving preview must stop reading remaining chunks, read {}",
+            reader.chunks_read.load(Ordering::SeqCst)
+        );
+    }
+
+    /// 3-03: tree, editor and preview mean the same folder, also when the opened folder is moved and
+    /// replaced by a symlink pointing to another folder.
+    #[cfg(unix)]
+    #[test]
+    fn preview_refuses_a_folder_replaced_by_a_symlink_to_another_folder() {
+        let folder_a = Folder::new("same-a", &[("report.txt", "from A\n"), ("other.txt", "other A\n")]);
+        let folder_b = Folder::new("same-b", &[("report.txt", "from B\n")]);
+        run_tool("/bin/ln", &["-s", "report.txt", "inside-link.txt"], &folder_a.0);
+        run_tool("/bin/ln", &["-s", folder_b.0.join("report.txt").to_str().unwrap(), "escape-link.txt"], &folder_a.0);
+        let host = real_host(Some(&folder_a), |_| {});
+        let window = host.open_window(Surface::Workspace).window();
+        settle(&host);
+        let open = |path: &str| {
+            host.workspace_action(window, WorkspaceAction::OpenFile { path: path.to_owned() }).unwrap();
+            host.flush_background();
+        };
+        open("inside-link.txt");
+        assert_eq!(shown_text(&host, window).as_deref(), Some("from A\n"), "internal link stays readable");
+        open("escape-link.txt");
+        assert_eq!(page_state(&host, window), PreviewPaneState::NotAuthorised, "escaping link is refused");
+        open("report.txt");
+        assert_eq!(shown_text(&host, window).as_deref(), Some("from A\n"));
+        open("other.txt");
+        assert_eq!(shown_text(&host, window).as_deref(), Some("other A\n"));
+
+        let archived = folder_a.0.with_extension("archived");
+        run_tool("/bin/mv", &[folder_a.0.to_str().unwrap(), archived.to_str().unwrap()], Path::new("/"));
+        run_tool("/bin/ln", &["-s", folder_b.0.to_str().unwrap(), folder_a.0.to_str().unwrap()], Path::new("/"));
+
+        host.workspace_action(window, WorkspaceAction::PreviewBack).unwrap();
+        host.flush_background();
+        let state = page_state(&host, window);
+        let shown = shown_text(&host, window);
+
+        // Restore original folder path so `Folder::drop` cleans up cleanly.
+        run_tool("/bin/rm", &[folder_a.0.to_str().unwrap()], Path::new("/"));
+        run_tool("/bin/mv", &[archived.to_str().unwrap(), folder_a.0.to_str().unwrap()], Path::new("/"));
+
+        assert_eq!(shown, None, "preview must never show B's report under A's workspace");
+        assert_eq!(state, PreviewPaneState::NotAuthorised);
+    }
+
+    /// 3-O3: "saved" belongs to one file and its revision, never leaking to another dirty file or a newer revision.
+    #[test]
+    fn saved_status_belongs_only_to_the_saved_file_and_its_revision() {
+        let folder = Folder::new("saved-scope", &[("a.txt", "a\n"), ("b.txt", "b\n")]);
+        let mut page = Editing::new(&folder, None);
+        page.edit("b.txt");
+        page.edit("a.txt");
+        page.press("workspace/file-save");
+        page.holds("a.txt", "a mine\n");
+        assert_eq!(props(&page.host, page.window).auto_save, feature_workspace::AutoSaveStatus::Saved);
+
+        // Returning to B (which still has unsaved edits) must NOT show A's "Saved" status.
+        page.open("b.txt");
+        let b_props = props(&page.host, page.window);
+        assert!(b_props.draft.as_ref().is_some_and(|draft| draft.changed));
+        assert_eq!(b_props.auto_save, feature_workspace::AutoSaveStatus::Off);
+
+        // Back to A at the saved revision: still "Saved"; after external modification & reload: no longer "Saved".
+        page.open("a.txt");
+        assert_eq!(props(&page.host, page.window).auto_save, feature_workspace::AutoSaveStatus::Saved);
+        folder.put("a.txt", "a outside\n");
+        page.open("a.txt");
+        assert_eq!(shown_text(&page.host, page.window).as_deref(), Some("a outside\n"));
+        assert_eq!(props(&page.host, page.window).auto_save, feature_workspace::AutoSaveStatus::Off);
+    }
+
+    /// 3-O5: opening a workspace file in preview never resolves paths on the disk synchronously on the frame.
+    #[test]
+    fn preview_path_resolution_runs_in_the_background_never_on_the_frame() {
+        let folder = Folder::new("bg-resolve", &[("present.txt", "hi\n")]);
+        let host = real_host(Some(&folder), |_| {});
+        let window = host.open_window(Surface::Workspace).window();
+        settle(&host);
+
+        // Opening a missing file must enqueue a background job (Loading) rather than stat'ing on the frame.
+        host.workspace_action(window, WorkspaceAction::OpenFile { path: String::from("missing.txt") }).unwrap();
+        assert!(
+            matches!(page_state(&host, window), PreviewPaneState::Loading { .. }),
+            "frame must not resolve the path synchronously: {:?}",
+            page_state(&host, window)
+        );
+        assert!(host.pending_background_jobs() > 0, "path resolution must be queued on the background lane");
+        host.flush_background();
+        assert_eq!(page_state(&host, window), PreviewPaneState::Gone);
+    }
+
+    /// Item 9: unsaved text of a file deleted between two runs is offered again and can be saved under its old name.
+    #[test]
+    fn unsaved_text_of_a_file_deleted_between_runs_is_offered_and_can_be_saved_under_its_old_name() {
+        let data = Arc::new(Folder::new("unsaved-gone-data", &[]));
+        let folder = Folder::new("unsaved-gone", &[("a.txt", "one\ntwo\n"), ("sub/c.txt", "c\n")]);
+        let start = || {
+            let host = host_over(&data, Some(&folder), |environment| environment.start = StartOrder::AfterFirstFrame);
+            Editing::in_a_window(3200.0, &folder, host)
+        };
+        let mut page = start();
+        page.edit("a.txt");
+        page.press(WorkspaceTab::Files.key());
+        choose(&mut page.rt, page.window, feature_workspace::FILES_KEY, 0);
+        page.edit("sub/c.txt");
+        page.host.shutdown(Duration::from_secs(10));
+        drop(page);
+
+        // Delete both the root file and the whole subfolder between runs.
+        folder.remove("a.txt");
+        run_tool("/bin/rm", &["-r", "sub"], &folder.0);
+
+        let mut page = start();
+        draw(&mut page.rt);
+        let FilesState::Listed(files) = props(&page.host, page.window).files else { panic!("listed files") };
+        let marked: Vec<&str> = files.iter().filter(|file| file.dirty).map(|file| file.path.as_str()).collect();
+        assert!(marked.contains(&"a.txt"), "deleted unsaved root file must be offered: {files:?}");
+        assert!(marked.contains(&"sub/c.txt"), "deleted unsaved subfolder file must be offered: {files:?}");
+
+        page.open("a.txt");
+        let draft = props(&page.host, page.window).draft.expect("draft of deleted file must open");
+        assert_eq!(draft.lines[0].1, "one mine");
+        page.press("workspace/file-save");
+        assert_eq!(said(&page.host, page.window), [Message::WorkspaceFileGone.key()]);
+        page.press("workspace/file-overwrite");
+        page.holds("a.txt", "one mine\ntwo\n");
+
+        page.press(WorkspaceTab::Files.key());
+        page.open("sub/c.txt");
+        page.press("workspace/file-save");
+        assert_eq!(said(&page.host, page.window), [Message::WorkspaceFileGone.key()]);
+        page.press("workspace/file-overwrite");
+        page.holds("sub/c.txt", "c mine\n");
+    }
+
+    /// Item 10: AVIF pictures are shown when the platform reads them without a new dependency; otherwise the
+    /// page says this kind is not shown and offers to open it outside.
+    #[test]
+    fn an_avif_picture_is_shown_when_the_platform_reads_it_and_offers_to_open_outside_otherwise() {
+        // Real 48x32 AVIF encoded by macOS 26.3.1 `/usr/bin/sips -s format avif` from
+        // `crates/codepuppy-preview/samples/pillow.png`.
+        const AVIF_HEX: &str = "000000206674797061766966000000004d695072617669666d6961666d696631000001216d65746100000000\
+            0000002168646c72000000000000000070696374000000000000000000000000000000002464696e660000001c6472656600000000000000\
+            010000000c75726c20000000010000000e7069746d0000000000010000002369696e6600000000000100000015696e666502000000000100\
+            0061763031000000008169707270000000606970636f00000013636f6c726e636c78000200020006800000000c636c6c6900cb0040000000\
+            14697370650000000000000030000000200000000969726f7400000000107069786900000000030808080000000c6176314381000c000000\
+            001969706d6100000000000000010001068102030586840000001e696c6f6300000000440000010001000000010000015100000029000000\
+            016d646174000000000000003912000a0d00000002a5ff3ffe0408081a1032161001920008208220b28b49cf237242568990fb863d5e";
+        let avif: Vec<u8> =
+            (0..AVIF_HEX.len()).step_by(2).map(|at| u8::from_str_radix(&AVIF_HEX[at..at + 2], 16).unwrap()).collect();
+        let folder = Folder::new("avif", &[]);
+        std::fs::write(folder.0.join("photo.avif"), &avif).unwrap();
+
+        struct AllViews {
+            ended: Mutex<Vec<(WindowId, Sha256Digest, bool)>>,
+        }
+
+        impl PreviewViewsPort for AllViews {
+            fn serve_documents(&self, _: Arc<dyn PreviewDocumentSource>) {}
+            fn laid_out_formats(&self) -> Vec<codepuppy_preview::PageFormat> {
+                codepuppy_preview::PageFormat::all().collect()
+            }
+            fn layouts_ended(&self) -> Vec<(WindowId, Sha256Digest, bool)> {
+                std::mem::take(&mut *self.ended.lock().unwrap())
+            }
+            fn follow_panes(&self, _: &codepuppy_preview::Snapshot) -> Vec<(WindowId, WebSurfaceError)> {
+                Vec::new()
+            }
+            fn draw_in(&self, _: WindowId, _: &dyn ViewContainer) {}
+        }
+
+        // With platform layout support, AVIF opens in the native media surface.
+        let views = Arc::new(AllViews { ended: Mutex::default() });
+        let views_ref = Arc::clone(&views);
+        let host = real_host(Some(&folder), |environment| {
+            environment.preview_views = Some(views_ref);
+            environment.preview_reader = Some(Arc::new(codepuppy_platform::PlatformPreviewReader::default()));
+        });
+        let window = host.open_window(Surface::Workspace).window();
+        settle(&host);
+        host.workspace_action(window, WorkspaceAction::OpenFile { path: String::from("photo.avif") }).unwrap();
+        host.flush_background();
+        assert_eq!(
+            page_state(&host, window),
+            PreviewPaneState::Ready {
+                format: feature_workspace::PreviewFormat::Image,
+                integrity: Some(feature_workspace::IntegrityBadge::Unverified),
+                body: PreviewBodyView::NativeSurface,
+            },
+            "AVIF must be shown via the platform view when supported"
+        );
+
+        let unsupported_card = |host: &DesktopHost, window: WindowId| {
+            let page = feature_workspace::view(&props(host, window));
+            let card = <&codepuppy_ui::components::PreviewCard>::try_from(
+                page.find("workspace/preview-unsupported").expect("unsupported card must be shown"),
+            )
+            .unwrap();
+            assert_eq!(card.title, codepuppy_ui::ChoiceLabel::from(Message::WorkspacePreviewUnsupported));
+            assert!(
+                card.actions.iter().any(|button| {
+                    button.key == "workspace/preview-open-with"
+                        && button.press == Some(UiIntent::Command(feature_workspace::OPEN_WITH_COMMAND))
+                }),
+                "must offer to open AVIF outside: {:?}",
+                card.actions
+            );
+        };
+
+        // If the platform fails to decode AVIF, fall back to Unsupported with Open With button.
+        let digest = host.preview_pane(window).unwrap().laying_out.unwrap();
+        views.ended.lock().unwrap().push((window, digest, false));
+        host.poll_background();
+        assert_eq!(page_state(&host, window), PreviewPaneState::Unsupported);
+        unsupported_card(&host, window);
+
+        // Without platform layout support at all, AVIF immediately says Unsupported and offers Open With.
+        let no_views_host = real_host(Some(&folder), |environment| {
+            environment.preview_views = None;
+            environment.preview_reader = Some(Arc::new(codepuppy_platform::PlatformPreviewReader::default()));
+        });
+        let w2 = no_views_host.open_window(Surface::Workspace).window();
+        settle(&no_views_host);
+        no_views_host.workspace_action(w2, WorkspaceAction::OpenFile { path: String::from("photo.avif") }).unwrap();
+        no_views_host.flush_background();
+        assert_eq!(page_state(&no_views_host, w2), PreviewPaneState::Unsupported);
+        unsupported_card(&no_views_host, w2);
     }
 }

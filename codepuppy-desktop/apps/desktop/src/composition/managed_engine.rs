@@ -393,6 +393,8 @@ struct KnownEngine {
     recovering: AtomicBool,
     /// The last change of the packages it works by, as [`EngineDesk::changes`] counts them.
     loaded: AtomicU64,
+    /// It had nothing to do when it was asked to take up a change that only another engine does.
+    waits_for_another: AtomicBool,
     gone: AtomicBool,
 }
 
@@ -625,6 +627,8 @@ struct EngineDesk {
     engines: Mutex<HashMap<EngineGeneration, Arc<KnownEngine>>>,
     /// How often the packages changed in a way an engine that runs has to load its configuration again for.
     changes: AtomicU64,
+    /// Those of the changes that were of the code of a package. An engine takes it as it starts, and only then.
+    code_changes: Mutex<BTreeSet<u64>>,
 }
 
 /// One question on its way, with everything its answer needs.
@@ -805,8 +809,22 @@ impl EngineDesk {
         if let Some(engine) = forgotten {
             engine.gone.store(true, Ordering::SeqCst);
             engine.close_packages();
-            self.tell_loaded();
         }
+    }
+
+    /// The first change `engine` did not take and never will.
+    fn missed_by(&self, engine: &KnownEngine) -> Option<u64> {
+        let next = engine.loaded.load(Ordering::SeqCst).saturating_add(1);
+        lock(&self.code_changes).range(next..).next().copied()
+    }
+
+    /// `engine` loaded its configuration again for `change`, as nothing ran in it. It has the code of the packages
+    /// that it started with.
+    fn loaded(&self, engine: &KnownEngine, change: u64) {
+        let missed = self.missed_by(engine).filter(|missed| *missed <= change);
+        engine.loaded.fetch_max(missed.map_or(change, |missed| missed.saturating_sub(1)), Ordering::SeqCst);
+        engine.waits_for_another.fetch_or(missed.is_some(), Ordering::SeqCst);
+        self.tell_loaded();
     }
 
     /// Tells the host which change of the packages every engine works by. One that starts later reads them as
@@ -824,6 +842,7 @@ impl EngineDesk {
     /// find out.
     fn broke(&self, generation: EngineGeneration, reason: TripReason) {
         self.forget(generation);
+        self.tell_loaded();
         if let Some(admitted) = self.admitted() {
             aside(admitted, move |(answers, admitted)| answers.engine_broke_admitted(&admitted, generation, reason))
                 .ok();
@@ -853,8 +872,7 @@ impl SidecarHost for EngineDesk {
                     if let (EngineReload::Packages { change }, ReloadOutcome::Reloaded) =
                         (report.request, report.outcome)
                     {
-                        engine.loaded.fetch_max(change, Ordering::SeqCst);
-                        self.tell_loaded();
+                        self.loaded(&engine, change);
                     }
                 }
                 _ => {}
@@ -1278,6 +1296,7 @@ impl ManagedEngineActivator {
             diagnostics: OnceLock::new(),
             engines: Mutex::default(),
             changes: AtomicU64::default(),
+            code_changes: Mutex::default(),
         });
         let clock: Arc<dyn ClockPort> = Arc::new(SystemClock::new());
         let supervisor = ManagedEngineSupervisor::new(
@@ -1524,6 +1543,7 @@ impl ManagedEngineActivator {
             running: OnceLock::new(),
             recovering: AtomicBool::new(false),
             loaded: AtomicU64::default(),
+            waits_for_another: AtomicBool::new(false),
             gone: AtomicBool::new(false),
         };
         let spec = ManagedEngineSpec {
@@ -1740,8 +1760,11 @@ impl EngineActivatorPort for ManagedEngineActivator {
         let known = Arc::new(known);
         lock(&self.desk.engines).insert(start.generation, Arc::clone(&known));
         let started = self.start_unless_cancelled(&spec, start);
-        let StartedEngine { process, connection, events, http_ready_at, extension_ready_at, .. } =
-            started.inspect_err(|_| self.desk.forget(start.generation))?;
+        let StartedEngine { process, connection, events, http_ready_at, extension_ready_at, .. } = started
+            .inspect_err(|_| {
+                self.desk.forget(start.generation);
+                self.desk.tell_loaded();
+            })?;
         // From here on the host answers for its sessions, and its extension may ask about them.
         known.running.set((process.clone(), connection.clone())).ok();
         process.notify(&HostNotice::NetworkAttached).ok();
@@ -1754,6 +1777,7 @@ impl EngineActivatorPort for ManagedEngineActivator {
             self.hand_over_user_config(self.live_packages().skills, self.desk.builtin_config()).ok();
             known.load_packages(changed);
         }
+        self.desk.tell_loaded();
         let clock = Arc::clone(&self.clock);
         let live = LiveConnection {
             process,
@@ -1801,6 +1825,10 @@ impl EngineActivatorPort for ManagedEngineActivator {
         if have_ended && stopped.is_none_or(|report| report.is_released()) {
             lock(&self.running).remove(&instance);
             self.desk.forget(known.generation);
+            // The one that takes its place says so once it runs.
+            if !known.waits_for_another.load(Ordering::SeqCst) {
+                self.desk.tell_loaded();
+            }
             StopReport::Released
         } else {
             StopReport::Unconfirmed
@@ -1878,8 +1906,11 @@ impl EngineActivatorPort for ManagedEngineActivator {
         same_keys
     }
 
-    fn load_packages(&self, builtin: Map<String, Value>) -> Option<u64> {
+    fn load_packages(&self, builtin: Map<String, Value>, is_new: bool) -> Option<u64> {
         let change = self.desk.changes.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+        if is_new {
+            lock(&self.desk.code_changes).insert(change);
+        }
         let engines: Vec<_> = lock(&self.desk.engines).values().cloned().collect();
         if engines.is_empty() {
             return None;
@@ -1888,6 +1919,15 @@ impl EngineActivatorPort for ManagedEngineActivator {
         self.hand_over_user_config(self.live_packages().skills, builtin).ok();
         engines.iter().for_each(|engine| engine.load_packages(change));
         Some(change)
+    }
+
+    fn has_earlier_code(&self, instance: EngineInstanceId) -> bool {
+        lock(&self.running).get(&instance).is_some_and(|engine| self.desk.missed_by(&engine.known).is_some())
+    }
+
+    fn waits_for_another(&self, instance: EngineInstanceId) -> bool {
+        let running = lock(&self.running);
+        running.get(&instance).is_some_and(|engine| engine.known.waits_for_another.load(Ordering::SeqCst))
     }
 
     fn folder_taken_back(&self) {
@@ -2013,6 +2053,7 @@ mod tests {
             diagnostics: OnceLock::new(),
             engines: Mutex::default(),
             changes: AtomicU64::default(),
+            code_changes: Mutex::default(),
         };
         let [known, other] = [1, 2].map(EngineGeneration::new);
         let engine = KnownEngine {
@@ -2032,6 +2073,7 @@ mod tests {
             running: OnceLock::new(),
             recovering: AtomicBool::new(false),
             loaded: AtomicU64::default(),
+            waits_for_another: AtomicBool::new(false),
             gone: AtomicBool::new(false),
         };
         lock(&desk.engines).insert(known, Arc::new(engine));

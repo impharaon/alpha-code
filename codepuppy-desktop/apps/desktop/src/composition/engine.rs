@@ -270,11 +270,21 @@ pub trait EngineActivatorPort: Send + Sync {
         true
     }
     /// The packages changed in a way an engine that runs takes only by loading its configuration again, which
-    /// says `builtin` of its own abilities too. Each is asked to, and does as soon as nothing runs in it.
-    /// Returns the number of the change, which [`SidecarAnswers::packages_loaded`] hears once every one of them
-    /// did; `None` when none runs, as one that starts later reads what there is by then.
-    fn load_packages(&self, _builtin: serde_json::Map<String, serde_json::Value>) -> Option<u64> {
+    /// says `builtin` of its own abilities too. Each is asked to, and does as soon as nothing runs in it. The code
+    /// of a package an engine takes only as it starts: where that `is_new`, the ones that run have earlier code
+    /// from here on ([`Self::has_earlier_code`]). Returns the number of the change, which
+    /// [`SidecarAnswers::packages_loaded`] hears once every engine has it; `None` when none runs, as one that
+    /// starts later reads what there is by then.
+    fn load_packages(&self, _builtin: serde_json::Map<String, serde_json::Value>, _is_new: bool) -> Option<u64> {
         None
+    }
+    /// Whether the engine was started with other code of the packages than counts now.
+    fn has_earlier_code(&self, _instance: EngineInstanceId) -> bool {
+        false
+    }
+    /// Whether the same engine said that nothing runs in it since, so that another can take its place.
+    fn waits_for_another(&self, _instance: EngineInstanceId) -> bool {
+        false
     }
     /// A folder the user had opened for good is no longer. No fence in force can give one up, so an engine
     /// that runs or starts now is not up to date from here on ([`Self::refresh_models`]). An activator that
@@ -967,8 +977,22 @@ impl LazyEngine {
 
     /// Has every engine that runs take up what changed about the packages
     /// ([`EngineActivatorPort::load_packages`]).
-    pub fn load_packages(&self, builtin: serde_json::Map<String, serde_json::Value>) -> Option<u64> {
-        self.activator.load_packages(builtin)
+    pub fn load_packages(&self, builtin: serde_json::Map<String, serde_json::Value>, is_new: bool) -> Option<u64> {
+        self.activator.load_packages(builtin, is_new)
+    }
+
+    /// Ends every engine that has nothing to do and earlier code of the packages. Returns whether it ended one, in
+    /// whose place another is to start.
+    pub(crate) fn end_with_earlier_code(&self) -> bool {
+        let running: Vec<_> = {
+            let instances = self.generations.instances();
+            let known = instances.values().map(|instance| (instance.key.clone(), instance.generation, instance.engine));
+            known.collect()
+        };
+        let waits = |engine: Option<EngineInstanceId>| engine.is_some_and(|it| self.activator.waits_for_another(it));
+        let waiting = running.into_iter().filter(|(.., engine)| waits(*engine));
+        // Whether anything holds it is decided as it is stopped.
+        waiting.filter(|(key, generation, _)| self.registry.expire_idle(key, *generation).is_ok()).count() > 0
     }
 
     /// The user took a folder back that was open for good. An engine that has work keeps its fence and goes on;
@@ -1002,13 +1026,18 @@ impl LazyEngine {
         engine.is_some_and(|engine| self.activator.has_a_folder_taken_back(engine))
     }
 
-    /// Stops the engine of `key` if it would call models the way the account did before, or write where the
-    /// user no longer lets it, so that the request at hand gets one that does not. An engine that still has
-    /// work keeps running, whoever asks: `true` then.
+    /// Stops the engine of `key` if it would call models the way the account did before, write where the user no
+    /// longer lets it or run earlier code of a package, so that the request at hand gets one that does not. An
+    /// engine that still has work keeps running, whoever asks: `true` then. For its code alone it takes the request
+    /// all the same, as the released client has it.
     fn outdated_at_work(&self, key: &ResourceKey) -> bool {
         let Some((_, generation, instance)) = self.generations.of_key(key) else { return false };
+        let is_up_to_date = self.activator.refresh_models(instance);
+        if is_up_to_date && !self.activator.has_earlier_code(instance) {
+            return false;
+        }
         // Whether anything holds it is decided as it is stopped, so no work gets in between.
-        if self.activator.refresh_models(instance) || self.registry.expire_idle(key, generation).is_ok() {
+        if self.registry.expire_idle(key, generation).is_ok() || is_up_to_date {
             return false;
         }
         let runs = |slot: SlotView| slot.generation == generation && slot.state() == RuntimeState::Ready;

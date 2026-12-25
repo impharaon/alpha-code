@@ -457,9 +457,10 @@ pub trait ConnectorLauncher: Send + Sync {
     }
 
     /// Has whatever runs the packages load them again, with `builtin` as what the user changed about its own
-    /// abilities. Returns the number [`ExtensionsHost::engine_loaded`] hears once it did, or `None` when nothing
-    /// runs that has loaded any. Waits for nothing.
-    fn load_packages(&self, _builtin: Map<String, Value>) -> Option<u64> {
+    /// abilities. Where the code of a package `is_new`, only another in its place does. Returns the number
+    /// [`ExtensionsHost::engine_loaded`] hears once it did, or `None` when nothing runs that has loaded any. Waits
+    /// for nothing.
+    fn load_packages(&self, _builtin: Map<String, Value>, _is_new: bool) -> Option<u64> {
         None
     }
 
@@ -1227,7 +1228,7 @@ pub struct ExtensionsHost {
     /// [asked it](ConnectorLauncher::load_packages) to load them again.
     unloaded: HashMap<PackageKey, u64>,
     /// Those that changed so in the ledger and are not published yet; `None` when nothing did.
-    to_load: Option<Vec<PackageKey>>,
+    to_load: Option<ToLoad>,
     connectors: BTreeMap<PackageId, ConnectorFacts>,
     /// Health the engine adapter reported, apart from what a test here found since.
     reported: BTreeMap<PackageId, ConnectorHealth>,
@@ -1284,6 +1285,37 @@ struct Committed {
     connections: Vec<(Option<PackageKey>, ConnectionRecordV1)>,
     snapshot: Option<ExtensionRuntimeSnapshotV1>,
     builtin: BuiltinPolicy,
+}
+
+impl Committed {
+    /// The code of the packages that an engine which starts now runs, by its package and entry. One that runs has
+    /// what it started with (`hostCodeDefinitions` of the released client).
+    fn host_code(&self) -> HashMap<(PackageKey, &str), &HostCodeBinding> {
+        let is_trusted = |key: &PackageKey| match &key.scope {
+            InstallScope::Global => true,
+            InstallScope::Project { project_id } => self.trust.get(project_id) == Some(&TrustDecision::Trusted),
+        };
+        let packages = self.snapshot.iter().flat_map(|snapshot| &snapshot.packages);
+        let packages = packages.filter_map(|package| Some((key_of(package)?, package)));
+        let packages = packages.filter(|(key, _)| self.host_code_granted.contains(key) && is_trusted(key));
+        let entries = packages.flat_map(|(key, package)| {
+            let live = package.entries.iter().filter(|entry| entry.live());
+            live.filter_map(move |entry| {
+                let id = entry.entry.get("id").and_then(Value::as_str).unwrap_or_default();
+                Some(((key.clone(), id), entry.host_code.as_ref()?))
+            })
+        });
+        entries.collect()
+    }
+}
+
+/// What an engine that runs has to take up of a change.
+#[derive(Debug, Default)]
+struct ToLoad {
+    /// The packages that count for it as they were until it did.
+    packages: HashSet<PackageKey>,
+    /// It is the code of one of them, which an engine takes only as it starts.
+    is_code: bool,
 }
 
 /// Whether a package that was `was` and is `now` has an engine that runs load its configuration again.
@@ -1592,30 +1624,39 @@ impl ExtensionsHost {
         let Ledger::Open(db) = &self.ledger else { return Ok(()) };
         let committed = self.read_committed(db)?;
         let before = std::mem::replace(&mut self.committed, committed);
-        self.note_to_load(&before.packages);
+        self.note_to_load(&before);
         self.note_turned();
         Ok(())
     }
 
     /// Notes what an engine that runs takes up only by loading its configuration again: another content of a
-    /// skill it has, and whatever a cloud part says. The rest of a change its extension follows by itself
-    /// (`ledgerDelta` of the released client).
-    fn note_to_load(&mut self, before: &[LedgerPackage]) {
-        let was = |key: &PackageKey| before.iter().find(|row| row.key == *key);
+    /// skill it has, and whatever a cloud part says. Other code of a package it takes only in another engine. The
+    /// rest of a change its extension follows by itself (`ledgerDelta` of the released client).
+    fn note_to_load(&mut self, before: &Committed) {
+        let was = |key: &PackageKey| before.packages.iter().find(|row| row.key == *key);
         let packages = &self.committed.packages;
         let changed = packages.iter().filter(|is| loads_again(was(&is.key), Some(is)));
-        let changed: Vec<_> = changed.map(|package| package.key.clone()).collect();
-        let mut gone = before.iter().filter(|was| packages.iter().all(|is| is.key != was.key));
-        if !changed.is_empty() || gone.any(|was| loads_again(Some(was), None)) {
-            self.to_load.get_or_insert_default().extend(changed);
+        let mut changed: HashSet<_> = changed.map(|package| package.key.clone()).collect();
+        let mut gone = before.packages.iter().filter(|was| packages.iter().all(|is| is.key != was.key));
+        let is_less = gone.any(|was| loads_again(Some(was), None));
+
+        let (had, has) = (before.host_code(), self.committed.host_code());
+        let codes = had.keys().chain(has.keys()).filter(|code| had.get(code) != has.get(code));
+        let codes: HashSet<_> = codes.map(|(key, _)| key.clone()).collect();
+        let is_code = !codes.is_empty();
+        changed.extend(codes.into_iter().filter(|key| packages.iter().any(|package| package.key == *key)));
+        if is_code || is_less || !changed.is_empty() {
+            let noted = self.to_load.get_or_insert_default();
+            noted.packages.extend(changed);
+            noted.is_code |= is_code;
         }
     }
 
     /// Has the engines that run load what is noted, now that it is published.
     fn load_noted(&mut self) {
-        let Some(packages) = self.to_load.take() else { return };
+        let Some(ToLoad { packages, is_code }) = self.to_load.take() else { return };
         let builtin = self.committed.builtin.engine_config();
-        match self.services.launcher.as_ref().and_then(|launcher| launcher.load_packages(builtin)) {
+        match self.services.launcher.as_ref().and_then(|launcher| launcher.load_packages(builtin, is_code)) {
             Some(change) => self.unloaded.extend(packages.into_iter().map(|package| (package, change))),
             None => self.unloaded.clear(),
         }

@@ -2083,6 +2083,8 @@ mod tests {
         has_loaded: std::sync::atomic::AtomicBool,
         /// What it was asked to load them again with.
         loads: Mutex<Vec<Value>>,
+        /// How often that was for other code of a package.
+        code_changes: AtomicUsize,
     }
 
     struct Instance(Arc<AtomicUsize>);
@@ -2123,9 +2125,10 @@ mod tests {
             left.cloned().collect()
         }
 
-        fn load_packages(&self, builtin: serde_json::Map<String, Value>) -> Option<u64> {
+        fn load_packages(&self, builtin: serde_json::Map<String, Value>, is_new: bool) -> Option<u64> {
             let mut loads = self.loads.lock().unwrap();
             self.has_loaded.load(Ordering::SeqCst).then(|| {
+                self.code_changes.fetch_add(usize::from(is_new), Ordering::SeqCst);
                 loads.push(Value::Object(builtin));
                 loads.len() as u64
             })
@@ -4022,6 +4025,44 @@ mod tests {
         let rt = desk.start();
         let builtin = host(&rt).core.borrow().extensions.view.builtin.engine_config();
         assert_eq!(Value::Object(builtin), json!({ "agents": { "plan": { "hidden": true } } }), "it is kept");
+    }
+
+    /// An engine takes the code of a package as it starts. Whatever changes which code that is has another take the
+    /// place of the one that runs, and nothing else does (`hostCodeDefinitions` of the released client).
+    #[test]
+    fn other_code_of_a_package_counts_once_an_engine_was_started_with_it() {
+        let desk = Desk::new("code-again");
+        let mut rt = desk.start();
+        desk.launcher.has_loaded.store(true, Ordering::SeqCst);
+        press(&mut rt, "app/customize-packages");
+        let id = superpowers().definition["id"].as_str().unwrap().to_owned();
+        let key = PackageKey { id: PackageId::new(id).unwrap(), scope: InstallScope::Global };
+        host(&rt).import_plugin(rt.state.window(), superpowers(), InstallScope::Global).unwrap();
+        settle(&mut rt);
+        press(&mut rt, "customization/consent:allow");
+        let asked = || (desk.launcher.loads.lock().unwrap().len(), desk.launcher.code_changes.load(Ordering::SeqCst));
+        assert_eq!((state(&rt, &key), asked()), (Some(PackageRuntimeState::PendingReload), (1, 1)));
+
+        // Its skill the engine takes up as it runs.
+        let part = |entry: &str| (key.clone(), entry.to_owned());
+        let switch = |rt: &Runtime<WindowShell>, (key, entry): (PackageKey, String), is_on| {
+            let host = host(rt);
+            let mut core = host.core.borrow_mut();
+            core.extensions_inline(|host, clock| host.set_component_enabled(&key, entry, is_on, clock.now_utc()))
+                .unwrap();
+        };
+        host(&rt).core.borrow_mut().extensions_inline(|host, _| host.engine_loaded(1));
+        assert_eq!(state(&rt, &key), Some(PackageRuntimeState::Active));
+        switch(&rt, part("skill:skills/using-superpowers/SKILL.md"), false);
+        assert_eq!((state(&rt, &key), asked()), (Some(PackageRuntimeState::Active), (1, 1)));
+
+        let code = plugin_entry(&desk, &key)["entry"]["id"].as_str().unwrap().to_owned();
+        for (is_on, asked_by_then) in [(false, (2, 2)), (true, (3, 3))] {
+            switch(&rt, part(&code), is_on);
+            assert_eq!((state(&rt, &key), asked()), (Some(PackageRuntimeState::PendingReload), asked_by_then));
+        }
+        host(&rt).core.borrow_mut().extensions_inline(|host, clock| host.uninstall(&key, clock.now_utc())).unwrap();
+        assert_eq!((state(&rt, &key), asked()), (None, (4, 4)), "it ran in the engine until now");
     }
 
     /// A press never waits for the ledger. While its lane is busy the window goes on drawing what is on record,

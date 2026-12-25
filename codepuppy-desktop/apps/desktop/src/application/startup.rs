@@ -334,6 +334,15 @@ impl HostCore {
         }
     }
 
+    /// The engine ended for one that is to take its place, which starts as soon as it is gone. What asks for an
+    /// engine meanwhile joins that start.
+    pub(super) fn start_next_engine(&mut self) {
+        if matches!(self.start.warm_up, WarmUp::Over) {
+            self.start.warm_up = WarmUp::Due;
+            self.start_warm_up();
+        }
+    }
+
     /// The engine that was warmed up is of no use any more, and nobody said yet which chats there are: the
     /// next one is warmed up as the first was.
     pub(super) fn warm_up_again(&mut self) {

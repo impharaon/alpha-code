@@ -23,11 +23,13 @@ mod wave2;
 use std::time::Instant;
 
 use candidate::*;
-use codepuppy_contracts::entities::SessionId;
+use codepuppy_contracts::entities::{InstallScope, SessionId};
 use codepuppy_contracts::layout::LayoutKey;
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
+use codepuppy_extensions::conversion::ConvertedPlugin;
+use codepuppy_extensions::encoding::decode_base64;
 use codepuppy_session::timeline::ExecutionStatus;
 use codepuppy_ui::components::StatusMark;
 use codepuppy_ui::host::{Env, Runtime};
@@ -469,14 +471,80 @@ fn what_is_changed_about_the_extensions_counts_without_a_new_start() {
     fill(&mut run.rt, BUILTIN_TEXT_KEY, "Count the files of this folder.");
     press(&mut run.rt, BUILTIN_SAVE_KEY);
     assert_eq!(page_says(&run.rt).as_deref(), Some(Message::CustomizationBuiltinSaved.key()));
+    // The very next message, whatever else is changed later.
+    go(&mut run.rt, Surface::Conversation);
+    run.asks("/init", "one file");
+    assert!(last().ends_with("\nCount the files of this folder."), "{}", last());
+    go(&mut run.rt, Surface::Customization);
     press(&mut run.rt, "app/customize-agents");
     choose_in(&mut run.rt, "customization/builtin/agent:explore:menu", Message::CustomizationBan);
     go(&mut run.rt, Surface::Conversation);
     offers(&mut run, "@explore", false);
-    run.asks("/init", "one file");
-    assert!(last().ends_with("\nCount the files of this folder."), "{}", last());
     assert!(element(&run.rt, WINDOW_ERROR_KEY).is_none());
     run.quits();
+}
+
+/// What the plugin of `obra/superpowers` has the model told before the first message of a chat.
+const OF_THE_PLUGIN: &str = "You have superpowers.";
+
+/// The code of a package runs inside the engine, which takes it as it starts. A package that is installed or
+/// switched counts for the next message all the same, and an answer that is on its way is not cut off for it.
+#[test]
+fn the_code_of_a_package_counts_once_nothing_runs_that_was_started_without_it() {
+    let machine = machine("chat-host-code");
+    let mut run = Run::start(&machine);
+    run.begins();
+    run.asks("hello", "hello there");
+    let is_told = || machine.gateway.turns().last().unwrap().texts("user").join("\n").contains(OF_THE_PLUGIN);
+    assert!(!is_told());
+
+    let window = id_of(&run.rt);
+    go(&mut run.rt, Surface::Customization);
+    press(&mut run.rt, "app/customize-packages");
+    run.host.import_plugin(window, superpowers(), InstallScope::Global).unwrap();
+    settle_writes(&mut run.rt);
+    press(&mut run.rt, "customization/consent:allow");
+    let row = "customization/installed/all/";
+    let status = |rt: &Runtime<WindowShell>| {
+        let [(key, _)] = &cards(rt, row)[..] else { return Some(String::from("absent")) };
+        let status = node(rt, &format!("{key}:status"))?;
+        Some(words_of(<&StatusMark>::try_from(&status).unwrap().label.as_ref()?))
+    };
+    let applies = Message::CustomizationWordApplies.key();
+    assert_eq!(status(&run.rt).as_deref(), Some(applies), "the engine that runs does not have it");
+    run.wait("an engine with the code", |rt| status(rt).is_none());
+    go(&mut run.rt, Surface::Conversation);
+    run.asks("friday", "the report");
+    assert!(is_told());
+
+    // Switched off while an answer is on its way: that one is not cut off, and the next is without it.
+    let held = run.is_answered("monday", "the slides");
+    assert!(is_told());
+    go(&mut run.rt, Surface::Customization);
+    press(&mut run.rt, "app/customize-packages");
+    let package = cards(&run.rt, row)[0].0.clone();
+    press(&mut run.rt, &package);
+    choose_in(&mut run.rt, "customization/detail:menu", Message::CustomizationTurnOn);
+    go(&mut run.rt, Surface::Conversation);
+    held.say(" are ready");
+    held.end();
+    run.ends_with("the slides are ready");
+    run.asks("tuesday", "nothing");
+    assert!(!is_told());
+    assert!(element(&run.rt, WINDOW_ERROR_KEY).is_none());
+    run.quits();
+}
+
+/// The kernel's conversion of `obra/superpowers`: a skill, and a plugin that tells the model of it.
+fn superpowers() -> ConvertedPlugin {
+    let samples = include_str!("../../crates/codepuppy-extensions/testdata/converted-plugins.json");
+    let sample = serde_json::from_str::<Value>(samples).unwrap()["samples"]["opencode"].take();
+    let bytes = |value: &Value| decode_base64(value.as_str().unwrap()).unwrap();
+    let files = sample["files"].as_object().unwrap();
+    ConvertedPlugin {
+        definition: serde_json::from_slice(&bytes(&sample["definition"])).unwrap(),
+        files: files.iter().map(|(path, file)| (path.clone(), bytes(file))).collect(),
+    }
 }
 
 /// What the engine says of a summary without its headings.

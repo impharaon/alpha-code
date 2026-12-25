@@ -757,8 +757,8 @@ impl ConnectorLauncher for EngineConnectorLauncher {
         left.unwrap_or_else(|| if is_gone() { Vec::new() } else { turned.to_vec() })
     }
 
-    fn load_packages(&self, builtin: serde_json::Map<String, serde_json::Value>) -> Option<u64> {
-        self.0.engine.load_packages(builtin)
+    fn load_packages(&self, builtin: serde_json::Map<String, serde_json::Value>, is_new: bool) -> Option<u64> {
+        self.0.engine.load_packages(builtin, is_new)
     }
 
     fn runs(&self, turn: &ConnectorTurn, folder: &CanonicalDirectory) -> bool {

@@ -981,10 +981,7 @@ impl SessionService {
     /// The user took an edit back and nobody heard what became of it: the chat `session` says it.
     fn settle_undone(&mut self, session: &SessionId) {
         let of_session = |(key, aside): (&DraftKey, &Aside)| aside.is_undone && key.session.as_ref() == Some(session);
-        let is_at_end = || {
-            let chat = self.snapshot.timeline(session).filter(|chat| !chat.awaiting_snapshot());
-            chat.is_some_and(|chat| chat.checkpoint().is_none())
-        };
+        let is_at_end = || self.snapshot.timeline(session).is_some_and(SessionTimeline::is_at_end);
         if self.snapshot.aside.iter().any(of_session) && is_at_end() {
             self.edits_undone(session);
         }

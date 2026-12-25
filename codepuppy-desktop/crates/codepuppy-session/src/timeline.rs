@@ -482,6 +482,11 @@ impl SessionTimeline {
         self.checkpoint.as_ref()
     }
 
+    /// The engine said that the chat goes on from its end. Until its history is read or it moves nobody knows.
+    pub(crate) fn is_at_end(&self) -> bool {
+        self.checkpoint_seq.is_some() && self.checkpoint.is_none()
+    }
+
     /// How many messages of the user the next prompt discards. `None` for a chat that was not taken back,
     /// and for one whose history here does not reach back to where it was.
     pub fn discards(&self) -> Option<usize> {

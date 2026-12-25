@@ -274,7 +274,8 @@ fn what_waits_for_an_edit_is_there_in_the_next_run() {
     let mut next = SessionService::new();
     next.apply(Command::UnsentRead { texts }).unwrap();
     next.apply(Command::ChatShown { key: key.clone() }).unwrap();
-    assert_eq!(draft(&next, &key).0, "第二个问题");
+    event(&mut next, 1, TimelineEvent::ExecutionStarted { turn_id: None });
+    assert_eq!(draft(&next, &key).0, "第二个问题", "nobody knows where the chat goes on yet");
     read(&mut next, history(None));
     assert_eq!(draft(&next, &key).0, had);
 }

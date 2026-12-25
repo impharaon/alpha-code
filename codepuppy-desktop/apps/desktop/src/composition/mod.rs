@@ -56,6 +56,7 @@ pub mod egress;
 pub mod engine;
 mod free_places;
 pub mod local;
+mod login_shell;
 pub mod managed_engine;
 mod pinned_files;
 pub mod production;

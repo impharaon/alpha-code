@@ -62,9 +62,9 @@ use codepuppy_permissions::rules::AccountPartition;
 use codepuppy_permissions::unfence::{EngineSessions, UnfenceRefusal};
 use codepuppy_platform::package_managers::helper_beside;
 use codepuppy_platform::{
-    EnginePackageManagers, HomebrewInstallation, HostTarget, PackageManagerSetup, PackageStop, RootOwnership,
-    SystemClock, compile_seatbelt_profile, host_target, own_executable, packaged_resources, prepare_channel_root,
-    user_home, user_proxy,
+    EnginePackageManagers, HomebrewInstallation, HostTarget, LoginShell, PackageManagerSetup, PackageStop,
+    RootOwnership, SystemClock, compile_seatbelt_profile, host_target, own_executable, packaged_resources,
+    prepare_channel_root, user_home, user_proxy,
 };
 use codepuppy_session::timeline::HistorySnapshot;
 use codepuppy_session::{
@@ -83,6 +83,7 @@ use super::engine::{
 };
 use super::free_places::{HOMEBREW, tool_variables};
 use super::local::data_root_fence_of;
+use super::login_shell;
 use super::pinned_files::{PINNED_FILES_MANIFEST, PinnedFiles};
 use super::{CompositionError, PlatformWriteHardening, owned};
 use crate::application::approval_desk::WriteFence;
@@ -903,6 +904,8 @@ pub struct ManagedEngineActivator {
     config: ManagedEngineConfig,
     /// Where a Homebrew may be that this process runs for a shell of its engines.
     homebrew: Vec<PathBuf>,
+    /// Whether the login shell of the user is asked what they have in a terminal.
+    asks_login_shell: bool,
     /// The proxies its engines leave through, once the composition handed them over.
     egress: OnceLock<Arc<EngineEgress>>,
     /// The one its supervisor tells the time by.
@@ -1247,7 +1250,13 @@ impl ManagedEngineActivator {
         if let Some(own) = own_executable().and_then(|program| EngineInstall::packaged(&program)) {
             config.install = own;
         }
-        Self::new(layout, roots, config, ownership)
+        Ok(Self::new(layout, roots, config, ownership)?.asking_the_login_shell())
+    }
+
+    /// The same for a user who has in a chat what they have in a terminal: their login shell is asked for it
+    /// before the first engine of this process starts.
+    pub fn asking_the_login_shell(self) -> Self {
+        Self { asks_login_shell: true, ..self }
     }
 
     /// The same on a computer whose Homebrew is in one of `prefixes`.
@@ -1295,6 +1304,7 @@ impl ManagedEngineActivator {
             layout,
             config,
             homebrew: HOMEBREW.map(PathBuf::from).to_vec(),
+            asks_login_shell: false,
             egress: OnceLock::new(),
             clock,
             next: AtomicU64::new(0),
@@ -1494,6 +1504,16 @@ impl ManagedEngineActivator {
         };
         let compiled = fence.as_ref().map(|fence| fence.compile(&[]).ok_or_else(refused)).transpose()?;
         let (seatbelt_profile, writes) = compiled.unzip();
+        // Before anything below is made of the variables of the user. It is held by the fence of the engine and
+        // leaves as that does.
+        if let Some(shell) = LoginShell::of_the_user(&prepared.home).filter(|_| self.asks_login_shell) {
+            let leaves = way_out.as_ref().map(|way_out| (way_out.port, &way_out.credential));
+            let shell = match &seatbelt_profile {
+                Some(profile) => shell.fenced(profile, leaves),
+                None => shell,
+            };
+            login_shell::ask(&self.layout, shell, || !start.cancel.is_cancelled());
+        }
         let models = self.models_of(start.account_epoch)?;
         let provider_keys = told_apart(&models);
         // Without a fence every tool writes where it always did.

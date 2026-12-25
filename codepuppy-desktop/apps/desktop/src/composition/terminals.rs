@@ -194,6 +194,8 @@ pub(super) mod tests {
         let credentials = layout.path(LayoutKey::Credentials).to_path_buf();
         let npm = layout.path(LayoutKey::PackageManagers).join("npm/cache");
         sh("mkdir -p \"$1\" && printf cp-secret-7f3a >\"$1/token\"", &credentials);
+        let shell_env = layout.path(LayoutKey::ShellEnv).to_path_buf();
+        sh("mkdir -p \"$(dirname \"$1\")\" && printf cp-secret-7f3a >\"$1\"", &shell_env);
         let policy = PolicyJsonStores::new(&layout, Arc::new(PlatformWriteHardening));
 
         let (own, stores) = (home.clone(), policy.clone());
@@ -271,7 +273,7 @@ pub(super) mod tests {
             }
             assert!(writes(session, &home.join(".zsh_history")));
             assert!(!writes(session, &credentials.join("token")));
-            let read = format!("cat '{}/token'; echo read=$((0+1)).", credentials.display());
+            let read = format!("cat '{}/token' '{}'; echo read=$((0+1)).", credentials.display(), shell_env.display());
             let shown = ask(&terminals, session, &read, "read=1.");
             assert!(!shown.contains("cp-secret-7f3a"), "{shown}");
         }

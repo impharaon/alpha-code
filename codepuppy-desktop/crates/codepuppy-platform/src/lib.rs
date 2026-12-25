@@ -15,6 +15,7 @@ pub mod fence;
 pub mod filesystem;
 pub mod fs_identity;
 pub mod hardening;
+pub mod login_shell;
 pub mod network;
 pub mod package_managers;
 pub mod packaging;
@@ -58,6 +59,7 @@ pub use hardening::{
     owner_only_effective, restrict_directory_to_owner, restrict_file_to_owner, sync_directory,
     windows_owner_only_acl_args,
 };
+pub use login_shell::{LoginShell, ShellExports, user_variable};
 pub use network::{
     BrowserError, BrowserOpener, CatalogFetchError, CloudCredentialPort, CloudEndpoint, CloudPath, CloudRouteTable,
     CurlHttpsClient, EndpointSource, HttpExchangePort, HttpRequest, HttpResponse, HttpUrl, HttpVerb,

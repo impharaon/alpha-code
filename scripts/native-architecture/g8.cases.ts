@@ -537,6 +537,57 @@ test("a page of unkeyed or foreign nodes fails", () => {
   expect(messagesOf(matched(complete()))).toEqual([])
 })
 
+/** Components of codepuppy-ui, each made with the key it is drawn under: a card, a button and a text box. */
+const components = append(UI + "/lib.rs", ["Card", "Press", "Field"].map(name => `
+pub struct ${name} {
+    pub key: NodeKey,
+}
+
+impl ${name} {
+    pub fn new<T>(key: impl Into<NodeKey>, _: T) -> Node {
+        Node::from(Self { key: key.into() })
+    }
+}
+
+impl Part for ${name} {
+    fn role(&self) -> Role {
+        Role::${{ Card: "Group", Press: "Button", Field: "Textbox" }[name]}
+    }
+}
+`).join(""))
+
+test("a component is known by the key it is made with, and a text box among them has to take typing", () => {
+  const file = "features/models/src/page.rs"
+  const made = chain(
+    components,
+    edit(file, "use codepuppy_ui::{Command, Node};", "use codepuppy_ui::{Card, Command, Field, Node, Press, nodes};"),
+    edit(file, "Node::Button { key, command }", "Press::new(key, command)"),
+    edit(file, "vec![", "nodes!["),
+    edit(file, "        Node::Listbox { key: LIST_KEY, choices: props.names.clone() },\n", ""),
+    edit(file, "Node::Textbox { key: DRAFT_KEY, value: String::new() }", "Field::new(DRAFT_KEY, String::new())"),
+    edit(file, 'Node::Column { key: "models/root", children }', 'Card::new("models/root", children)'),
+  )
+  expect(messagesOf(made(complete()))).toEqual([])
+  const cases: Array<[Mutation, string]> = [
+    [edit(file, 'Card::new("models/root"', 'Card::new(""'), "accessible-view: Card of feature-models has no key"],
+    [edit(file, "Field::new(DRAFT_KEY", "Field::new(LIST_KEY"), "input-route: the text box LIST_KEY of feature-models takes no typing"],
+    [edit("features/models/src/lib.rs", "props.open.then_some(FeatureAction::Pick { choice: Choice::Open })", "None"), "the page of feature-models draws a control for PICK_COMMAND"],
+  ]
+  for (const [apply, expected] of cases) expect(messagesOf(chain(made, apply)(complete())), expected).toContainEqual(expect.stringContaining(expected))
+})
+
+test("the side bar asks for what no page of its own does", () => {
+  const action = chain(edit("features/conversation/src/lib.rs", "    Press,", "    Press,\n    Begin,"),
+    edit(HOST + "/conversation.rs", "Action::Press => self.start(window),", "Action::Press | Action::Begin => self.start(window),"))
+  expect(messagesOf(action(complete()))).toEqual([expect.stringContaining("no control and no key asks for FeatureAction::Begin of feature-conversation")])
+  const beside = "use super::*;\nuse feature_conversation::FeatureAction as Action;\n\nimpl DesktopHost {\n    pub fn sidebar_intent(&self, window: u64) {\n        self.conversation_action(window, Action::Begin).ok();\n    }\n}\n"
+  const listed = (tree: Tree) => {
+    const module = [...tree].find(([file, raw]) => file.startsWith(HOST) && raw.includes("mod conversation;"))![0]
+    return chain(edit(module, "mod conversation;", "mod conversation;\nmod sidebar;"), other => new Map(other).set(HOST + "/sidebar.rs", beside))(tree)
+  }
+  expect(messagesOf(chain(action, listed)(complete()))).toEqual([])
+})
+
 test("keys and compositions have to reach the page in front, without waiting for a file", () => {
   const cases: Array<[Mutation, string]> = [
     [edit(APP + "/src/shell.rs", ".on_ime(window_ime)", ""), "shell.rs: input-route: the window registers no on_ime"],

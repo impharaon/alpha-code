@@ -1,0 +1,233 @@
+//! The turns of a chat: what the user asked, the steps to the answer behind one line, the answer, and what is to
+//! be said when there is none.
+
+use codepuppy_contracts::entities::{MessageId, PartId};
+use codepuppy_ui::components::{
+    AnswerFoot, AttachmentChip, AttachmentState, CompactionNote, Divider, Markdown, ProducedFile, QuestionBubble,
+    Stack, TurnEnd, TurnNotice,
+};
+use codepuppy_ui::{I18nCatalog, Message, Node};
+
+use crate::steps::{self, Course, Going};
+use crate::{
+    AttachmentChipView, ChipStatus, EDIT, ExecutionView, FILES, LINKS, SendingView, TimelineItemView, TimelineRowView,
+    ToolCardView, ToolStatusView, ViewProps,
+};
+
+/// The lower half of the index of a press: which link of a part, which picture. The upper half is [`mark`].
+pub(crate) const NUMBER: usize = u32::MAX as usize;
+/// The longest id that stands in a key as it is; what stands behind it in a key has room then.
+const LONGEST: usize = 900;
+
+/// A part without its words: 32 bits (FNV-1a).
+fn digest(id: &str) -> u32 {
+    id.bytes().fold(0x811c_9dc5, |digest: u32, byte| (digest ^ u32::from(byte)).wrapping_mul(0x0100_0193))
+}
+
+/// What the index of a press on something of `part` begins with. A press only carries a number, and other rows
+/// may stand where it was drawn by the time it arrives.
+pub(crate) fn mark(part: &PartId) -> usize {
+    (digest(part.as_str()) as usize) << 32
+}
+
+fn keyed(what: &str, id: &str) -> String {
+    match id.len() {
+        0..=LONGEST => format!("conversation/{what}-{id}"),
+        _ => format!("conversation/{what}-#{:08x}", digest(id)),
+    }
+}
+
+/// The key of what `part` shows. Its words have `:body` behind it.
+pub fn item_key(part: &PartId) -> String {
+    keyed("item", part.as_str())
+}
+
+/// The key of the turn that begins with `message`.
+pub fn turn_key(message: &MessageId) -> String {
+    keyed("turn", message.as_str())
+}
+
+/// Which of `rows` begin a turn. The first always does.
+pub(crate) fn starts(rows: &[TimelineRowView]) -> impl Iterator<Item = usize> + '_ {
+    rows.iter().enumerate().filter(|(index, row)| *index == 0 || row.begins_turn).map(|(index, _)| index)
+}
+
+/// An attached file, as it stands in the message it went with.
+pub(crate) fn chip(key: String, file: &AttachmentChipView) -> AttachmentChip {
+    let (state, detail) = match file.status {
+        ChipStatus::Plain => (AttachmentState::Ready, None),
+        ChipStatus::Reading => (AttachmentState::Busy, Some(Message::ConversationAttachmentLoading)),
+        ChipStatus::Transcribing => (AttachmentState::Busy, Some(Message::ConversationTranscriptLoading)),
+        ChipStatus::TranscriptReady => (AttachmentState::Ready, Some(Message::ConversationTranscriptReady)),
+        ChipStatus::TranscriptFailed => (AttachmentState::Ready, Some(Message::ConversationTranscriptFailed)),
+    };
+    AttachmentChip::new(key, file.name.clone()).state(state).detail(detail)
+}
+
+/// The turns of the page, the first at the top.
+pub(crate) fn nodes(props: &ViewProps, catalog: &I18nCatalog) -> Vec<Node> {
+    let rows = &props.timeline;
+    let starts: Vec<usize> = starts(rows).collect();
+    let ends = starts.iter().skip(1).copied().chain([rows.len()]);
+    // Only the last turn of a chat goes on, and it is only here when the page has the end of the chat.
+    let has_end = props.rows().end >= props.total_rows && props.sending.is_none();
+    // A chat begins without a line. What stands before the first row here ended with another question.
+    let is_first = |start: usize| start == 0 && props.rows().start == 0;
+    let turns = starts.iter().zip(ends).map(|(start, end)| {
+        let rows = &rows[*start..end];
+        let going = (has_end && end == props.timeline.len()).then(|| going(props, rows)).flatten();
+        turn(rows, going, props.moving, is_first(*start), catalog)
+    });
+    let turns: Vec<Node> = turns.collect();
+    let sending = props.sending.as_ref().map(|sending| begun(sending, props.total_rows == 0, catalog));
+    turns.into_iter().chain(sending).collect()
+}
+
+/// The line over the turn `key` that says that another question begins there.
+fn again(key: &str, is_first: bool) -> Option<Node> {
+    (!is_first).then(|| Divider::new(format!("{key}:begins")).label(Message::ConversationTurnNew).into())
+}
+
+fn is_unfinished(row: &TimelineRowView) -> bool {
+    matches!(&row.item, TimelineItemView::ToolCard(ToolCardView { status: ToolStatusView::Running, .. }))
+}
+
+/// What the last turn is at; `None` when it is over.
+fn going(props: &ViewProps, rows: &[TimelineRowView]) -> Option<Going> {
+    let goes_on = match props.execution {
+        ExecutionView::Running | ExecutionView::Stopping => true,
+        // Nothing arrives for a moment. What did not say that it is done goes on.
+        ExecutionView::Disconnected { .. } => rows.iter().any(is_unfinished),
+        ExecutionView::Idle => false,
+    };
+    goes_on.then_some(match &props.elicitation {
+        _ if props.approval.is_some() => Going::WaitsForDecision,
+        Some(asked) if asked.is_open() => Going::WaitsForAnswer,
+        _ => Going::On,
+    })
+}
+
+/// The turn of a message that is on its way: it looks like one that has just begun.
+fn begun(sending: &SendingView, is_first: bool, catalog: &I18nCatalog) -> Node {
+    let key = turn_key(&sending.message);
+    // The engine calls the text of a message like this, so the bubble stays when it arrives.
+    let text = keyed("item", &format!("{}:text:0", sending.message));
+    let files = sending.attachments.iter().enumerate();
+    let files = files.map(|(index, file)| chip(format!("{text}:file-{index}"), file).sent().into());
+    let question = QuestionBubble::new(text.clone(), sending.text.clone()).files(files.collect());
+    let course = Course { going: Some(Going::On), is_answering: false, has_failed: false };
+    let steps = steps::node(format!("{key}:steps"), &[], course, catalog);
+    let nodes = again(&key, is_first).into_iter().chain([question.into()]).chain(steps).collect();
+    Stack::column(key).gap(16).children(nodes).into()
+}
+
+/// What the user said, with what went along.
+fn question(rows: &[&TimelineRowView], is_moving: bool) -> Option<Node> {
+    let texts: Vec<(&TimelineRowView, &str)> = rows
+        .iter()
+        .filter_map(|row| match &row.item {
+            TimelineItemView::UserText { text } if !text.is_empty() => Some((*row, text.as_str())),
+            _ => None,
+        })
+        .collect();
+    let files = rows.iter().filter_map(|row| match &row.item {
+        TimelineItemView::Attachment(file) => Some(chip(item_key(&row.part), file).sent().into()),
+        _ => None,
+    });
+    let files: Vec<Node> = files.collect();
+    let Some((first, _)) = texts.first() else {
+        let key = format!("{}:files", item_key(&rows.first()?.part));
+        return (!files.is_empty()).then(|| QuestionBubble::new(key, "").files(files).into());
+    };
+    let key = item_key(&first.part);
+    let text = texts.iter().map(|(_, text)| *text).collect::<Vec<_>>().join("\n");
+    let question = QuestionBubble::new(key.clone(), text).files(files);
+    if is_moving {
+        return Some(question.into());
+    }
+    let edit = (EDIT, mark(&first.part));
+    Some(question.edit(format!("{key}:edit"), Message::ConversationEditResend, edit).into())
+}
+
+/// The turn of `rows`. `going` is what it is at while it goes on; `is_first` whether the chat begins with it.
+fn turn(
+    rows: &[TimelineRowView],
+    going: Option<Going>,
+    is_moving: bool,
+    is_first: bool,
+    catalog: &I18nCatalog,
+) -> Node {
+    let key = rows.first().map(|row| turn_key(&row.message)).unwrap_or_default();
+    let (asked, done): (Vec<&TimelineRowView>, Vec<&TimelineRowView>) = rows.iter().partition(|row| row.is_users);
+    // A call that stands over the composer has no line here.
+    let is_shown = |row: &&TimelineRowView| match &row.item {
+        TimelineItemView::ToolCard(card) => steps::is_step(card),
+        _ => true,
+    };
+    let done: Vec<&TimelineRowView> = done.into_iter().filter(is_shown).collect();
+    let text = |row: &TimelineRowView| match &row.item {
+        TimelineItemView::AssistantText { text, .. } => !text.trim().is_empty(),
+        _ => false,
+    };
+    // What is said after the last call is the answer. A turn that ends with a call was answered before it.
+    let last_call = done.iter().rposition(|row| matches!(row.item, TimelineItemView::ToolCard(_)));
+    let after = last_call.map_or(0, |call| call + 1);
+    let mut answered: Vec<usize> = (after..done.len()).filter(|index| text(done[*index])).collect();
+    if answered.is_empty() && going.is_none() {
+        answered.extend((0..after).rev().find(|index| text(done[*index])));
+    }
+    let is_step = |(index, row): &(usize, &&TimelineRowView)| match &row.item {
+        TimelineItemView::AssistantText { .. } => text(row) && !answered.contains(index),
+        TimelineItemView::Reasoning { .. } | TimelineItemView::ToolCard(_) => true,
+        _ => false,
+    };
+    let steps: Vec<&TimelineRowView> = done.iter().enumerate().filter(is_step).map(|(_, row)| *row).collect();
+    let failure = done.iter().find_map(|row| match &row.item {
+        TimelineItemView::TurnError { message } => Some((row, message)),
+        _ => None,
+    });
+    let course = Course { going, is_answering: !answered.is_empty(), has_failed: failure.is_some() };
+
+    let compacted = done.iter().filter_map(|row| match &row.item {
+        TimelineItemView::CompactionSummary { summary } => Some(compacted(row, summary)),
+        _ => None,
+    });
+    let mut nodes: Vec<Node> = compacted.collect();
+    let question = question(&asked, is_moving);
+    nodes.extend(question.as_ref().and_then(|_| again(&key, is_first)));
+    nodes.extend(question);
+    nodes.extend(steps::node(format!("{key}:steps"), &steps, course, catalog));
+    let mut answer = Vec::new();
+    for row in answered.iter().map(|index| done[*index]) {
+        if let TimelineItemView::AssistantText { text, is_streaming } = &row.item {
+            answer.push(text.as_str());
+            nodes.push(written(row, text).streaming(*is_streaming).into());
+        }
+    }
+    nodes.extend(done.iter().filter_map(|row| match &row.item {
+        TimelineItemView::Artifact { label, .. } => {
+            Some(ProducedFile::new(item_key(&row.part), label.clone()).press((FILES, mark(&row.part))).into())
+        }
+        TimelineItemView::Attachment(file) => Some(chip(item_key(&row.part), file).sent().into()),
+        _ => None,
+    }));
+    if !answer.is_empty() && going.is_none() && failure.is_none() {
+        nodes.push(AnswerFoot::new(format!("{key}:foot"), answer.join("\n\n")).into());
+    }
+    if let Some((row, message)) = failure {
+        let notice = TurnNotice::new(item_key(&row.part), TurnEnd::Failed, Message::ConversationTurnFailed);
+        nodes.push(notice.detail(Some(message.clone()).filter(|message| !message.is_empty())).into());
+    }
+    Stack::column(key).gap(16).children(nodes).into()
+}
+
+/// `text` as it is written in `row`. Its links arrive with the number of the part.
+fn written(row: &TimelineRowView, text: &str) -> Markdown {
+    Markdown::new(LINKS, text).among(format!("{}:body", item_key(&row.part)), mark(&row.part))
+}
+
+fn compacted(row: &TimelineRowView, summary: &str) -> Node {
+    let kept = (!summary.trim().is_empty()).then(|| written(row, summary));
+    let key = item_key(&row.part);
+    CompactionNote::new(key, Message::ConversationCompacted, Message::ConversationCompactedKept, kept).into()
+}

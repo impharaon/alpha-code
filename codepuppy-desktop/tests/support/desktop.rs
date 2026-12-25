@@ -527,6 +527,18 @@ pub fn press(rt: &mut Runtime<WindowShell>, key: &str) {
     settle_writes(rt);
 }
 
+/// Unfolds what was done on the way to the answer `rt` shows: the line of the steps, then the first of them.
+/// Where nothing was done there is nothing to unfold.
+pub fn unfold_steps(rt: &mut Runtime<WindowShell>) {
+    let keys = |rt: &Runtime<WindowShell>| rt.elements().into_iter().filter_map(|info| info.key);
+    let steps = keys(rt).find(|key| key.starts_with("conversation/turn-") && key.ends_with(":steps"));
+    let Some(steps) = steps else { return };
+    press_only(rt, &steps);
+    let mut listed = keys(rt).skip_while(|key| *key != format!("{steps}:list"));
+    let step = listed.find(|key| key.starts_with("conversation/item-")).unwrap();
+    press_only(rt, &step);
+}
+
 pub fn key(rt: &mut Runtime<WindowShell>, key: Key, mods: Mods) {
     rt.key(KeyEvent { key, mods });
     rt.frame(1.0 / 60.0);

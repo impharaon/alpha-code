@@ -23,6 +23,8 @@ impl HostCore {
         };
         state.summary.surface = surface;
         if surface == Surface::Conversation && before != surface {
+            // The page of the models has them open, the composer opens them.
+            state.summary.picker_open = false;
             // Coming back to the conversation shows the requests that still wait.
             self.unfold_approvals(window);
         }

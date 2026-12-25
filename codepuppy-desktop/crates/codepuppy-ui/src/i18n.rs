@@ -886,25 +886,13 @@ messages! {
         en: "This message wasn’t sent. Your draft is kept; edit it or send it again."
     }
     ConversationTimelineLabel = "conversation.timeline.label" { zh: "对话记录", en: "Conversation" }
-    ConversationHistoryLabel = "conversation.history.label" { zh: "浏览对话记录", en: "Browse the conversation" }
-    ConversationHistoryOlder = "conversation.history.older" { zh: "查看更早的消息", en: "Show earlier messages" }
-    ConversationHistoryNewer = "conversation.history.newer" { zh: "查看更新的消息", en: "Show later messages" }
-    ConversationHistoryLatest = "conversation.history.latest" { zh: "回到最新消息", en: "Jump to the latest message" }
-    ConversationStreaming = "conversation.streaming" { zh: "正在回答…", en: "Answering…" }
-    ConversationQueued = "conversation.queued" {
-        zh: "已排队，当前回答结束后发送",
-        en: "Queued. It sends when the current answer finishes."
-    }
-    ConversationSteered = "conversation.steered" { zh: "已插入当前回答", en: "Added to the current answer" }
     ConversationEditResend = "conversation.edit" { zh: "编辑重发", en: "Edit and resend" }
     ConversationEditFailed = "conversation.edit.failed" {
         zh: "无法载入这条消息进行编辑",
         en: "Couldn’t prepare this message for editing"
     }
     ComposerOffers = "composer.offers" { zh: "可以选用的内容", en: "What you can pick" }
-    ComposerPick = "composer.offers.pick" { zh: "选用", en: "Pick" }
     ComposerNoMatches = "composer.offers.none" { zh: "无匹配", en: "No matches" }
-    ComposerChooseFiles = "composer.files.choose" { zh: "选择文件…", en: "Choose files…" }
     ComposerCopyImage = "composer.image.pasted" { zh: "粘贴的图片.png", en: "pasted image.png" }
     ComposerDialogFailed = "composer.files.dialog-failed" {
         zh: "无法打开文件选择窗口，请把文件拖进来",
@@ -1246,15 +1234,8 @@ messages! {
         zh: "文字稿没有生成，将直接发送原文件",
         en: "Couldn’t make a transcript. The file is sent as it is."
     }
-    ConversationToolRunning = "conversation.tool.running" { zh: "运行中", en: "Running" }
-    ConversationToolDone = "conversation.tool.done" { zh: "已完成", en: "Done" }
-    ConversationToolError = "conversation.tool.error" { zh: "出错", en: "Error" }
-    ConversationQueuedCancel = "conversation.queued.cancel" { zh: "取消排队", en: "Remove from queue" }
-    ConversationTurnError = "conversation.turn-error" { zh: "本轮回答出错", en: "This answer ran into an error" }
     ConversationNew = "conversation.new" { zh: "新建对话", en: "New chat" }
     ConversationNoChat = "conversation.no-chat" { zh: "请先打开一个对话", en: "Open a chat first." }
-    ConversationSessionsLabel = "conversation.sessions.label" { zh: "历史对话", en: "Past chats" }
-    ConversationSessionsSearch = "conversation.sessions.search" { zh: "搜索对话", en: "Search chats" }
     ConversationUntitled = "conversation.untitled" { zh: "未命名对话", en: "Untitled chat" }
 
     HomeGreeting = "home.greeting" { zh: "我们要处理什么？", en: "What shall we work on?" }
@@ -1296,10 +1277,9 @@ messages! {
     ShellSave = "shell.save" { zh: "保存", en: "Save" }
     ShellBack = "shell.back" { zh: "返回", en: "Back" }
     ElicitationSubmit = "conversation.elicitation.submit" { zh: "提交回答", en: "Submit answer" }
-    ElicitationCancel = "conversation.elicitation.cancel" { zh: "取消提问", en: "Cancel question" }
-    ElicitationOpenPage = "conversation.elicitation.open-page" { zh: "打开网页", en: "Open page" }
     ElicitationTitle = "conversation.elicitation.title" { zh: "提问", en: "Question" }
     ElicitationDismiss = "conversation.elicitation.dismiss" { zh: "暂不回答", en: "Dismiss" }
+    ElicitationOpenPage = "conversation.elicitation.open-page" { zh: "打开", en: "Open" }
     ElicitationInBrowser = "conversation.elicitation.in-browser" { zh: "需要在浏览器中完成", en: "To be done in the browser" }
     ElicitationMissing = "conversation.elicitation.missing" { zh: "必填", en: "Required" }
     ElicitationUnfit = "conversation.elicitation.unfit" {
@@ -1316,16 +1296,11 @@ messages! {
         zh: "回答提交失败，请重试",
         en: "Failed to submit the answer, try again"
     }
-    ToolProvenanceCloud = "tool.provenance.cloud" { zh: "Code Puppy 云能力", en: "Code Puppy cloud" }
-    ToolProvenanceBuiltin = "tool.provenance.builtin" { zh: "内置工具", en: "Built-in tool" }
-    ToolProvenanceConnector = "tool.provenance.connector" { zh: "连接器", en: "Connector" }
-    ToolProvenanceThirdParty = "tool.provenance.third-party" { zh: "第三方扩展", en: "Third-party extension" }
     RiskLow = "risk.low" { zh: "低风险", en: "Low risk" }
     RiskMid = "risk.mid" { zh: "中风险", en: "Medium risk" }
     RiskHigh = "risk.high" { zh: "高风险", en: "High risk" }
 
     // ── approval ────────────────────────────────────────────────────────────────────────
-    ApprovalBarLabel = "approval.bar.label" { zh: "等待你批准的工具请求", en: "Tool request waiting for your approval" }
     ApprovalPending = "approval.pending" { zh: "有工具请求等待批准", en: "A tool request is waiting for approval" }
     ApprovalAllowOnce = "approval.allow-once" { zh: "允许一次", en: "Allow once" }
     ApprovalAllowSession = "approval.allow-session" { zh: "本次会话内允许", en: "Allow for this session" }
@@ -1831,8 +1806,7 @@ impl I18nCatalog {
             | Node::Text { .. }
             | Node::Code { .. }
             | Node::RasterImage { .. }
-            | Node::NativeRegion { .. }
-            | Node::ApprovalBanner { .. } => {}
+            | Node::NativeRegion { .. } => {}
             Node::Terminal { foot, .. } => {
                 for part in foot {
                     if let crate::ChoiceLabel::Message(message) = part {
@@ -1953,11 +1927,9 @@ mod tests {
             (Message::ModelsByokRemove, "删除密钥", "Remove key"),
             (Message::ModelsByokKeyPlaceholder, "输入 API 密钥", "Enter an API key"),
             (Message::ConversationNew, "新建对话", "New chat"),
-            (Message::ConversationSessionsLabel, "历史对话", "Past chats"),
-            (Message::ConversationSessionsSearch, "搜索对话", "Search chats"),
             (Message::ConversationUntitled, "未命名对话", "Untitled chat"),
             (Message::ElicitationSubmit, "提交回答", "Submit answer"),
-            (Message::ElicitationCancel, "取消提问", "Cancel question"),
+            (Message::ElicitationDismiss, "暂不回答", "Dismiss"),
             (Message::ElicitationTimedOut, "提问已超时", "The question timed out"),
             (Message::WorkspaceSwitchFolder, "切换文件夹", "Switch folder"),
             (Message::WorkspaceFileEdit, "编辑文件", "Edit file"),
@@ -2017,7 +1989,7 @@ mod tests {
         assert_eq!(zh.text(Message::risk(RiskClassification::Mid)), "中风险");
         assert_eq!(zh.text(Message::risk(RiskClassification::High)), "高风险");
         assert_eq!(en.text(Message::risk(RiskClassification::High)), "High risk");
-        assert_eq!(zh.text(Message::ToolProvenanceCloud), "Code Puppy 云能力");
+        assert_eq!(zh.text(Message::StepFromCloud), "Code Puppy 云");
         assert_eq!(zh.text(Message::AccountEditionCn), "中国大陆");
         assert_eq!(zh.text(Message::AccountEditionIntl), "国际版");
         assert_eq!(zh.text(Message::AccountRouteRelay), "平台中继");
@@ -2070,8 +2042,6 @@ mod tests {
             (Message::CustomizationTestConnection, "customization.connector.test", "连接测试"),
             (Message::AutomationRunBlocked, "automation.run.blocked", "未通过审核"),
             (Message::AutomationEnabledLabel, "automation.enabled.label", "启用任务"),
-            (Message::ConversationToolRunning, "conversation.tool.running", "运行中"),
-            (Message::ConversationQueuedCancel, "conversation.queued.cancel", "取消排队"),
         ] {
             assert_eq!((message.key(), zh.text(message)), (key, chinese));
             assert!(!en.text(message).is_empty(), "{key}");

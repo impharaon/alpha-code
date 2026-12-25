@@ -21,6 +21,7 @@ use codepuppy_contracts::entities::{
     SessionId, WindowId,
 };
 use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
+use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
 use codepuppy_contracts::primitives::{ResourceLease, UtcTimestamp};
 use codepuppy_desktop::application::approval_desk::EgressDesk;
@@ -47,9 +48,10 @@ use codepuppy_platform::{
 };
 use codepuppy_session::HistorySnapshot;
 use codepuppy_storage::{PackagesDb, RuntimeSnapshotInputs};
+use codepuppy_ui::components::{AttachmentChip, Component, TierLook, menu_item_key};
 use codepuppy_ui::host::{A11yRole, Ime, Key, Mods, Runtime};
 use codepuppy_ui::{ChoiceLabel, Locale, Node, action_list_key, approval_part_key};
-use feature_conversation::COMPOSER;
+use feature_conversation::{ATTACHED_FILES, COMPOSER, QUEUE, TIER_ASK, TIER_BUTTON, TIERS};
 use feature_workspace::TERMINAL_SCREEN_KEY;
 use serde_json::{Map, Value, json};
 
@@ -1304,6 +1306,9 @@ pub fn badge(rt: &Runtime<WindowShell>, key: &str) -> Option<&'static str> {
 pub fn value(rt: &Runtime<WindowShell>, key: &str) -> String {
     match node(rt, key) {
         Some(Node::TextInput { value, .. } | Node::Textbox { value, .. }) => value,
+        Some(Node::Component(Component::ComposerSurface(field))) => field.value,
+        Some(Node::Component(Component::SearchField(field))) => field.value,
+        Some(Node::Component(Component::TextField(field))) => field.value,
         other => panic!("{key}: {other:?}"),
     }
 }
@@ -1324,6 +1329,16 @@ pub fn go(rt: &mut Runtime<WindowShell>, surface: Surface) {
         press(rt, surface.tab_key());
     }
     assert!(shown(rt), "{surface:?}");
+}
+
+/// Goes to the chat and closes the rail beside it, which leaves no room for the sidebar in a small window.
+pub fn go_to_chat_alone(rt: &mut Runtime<WindowShell>) {
+    let has_rail = |rt: &Runtime<WindowShell>| host_of(rt).shows(id_of(rt), Surface::Workspace);
+    go(rt, Surface::Conversation);
+    if has_rail(rt) {
+        press(rt, Surface::Workspace.tab_key());
+    }
+    assert!(!has_rail(rt));
 }
 
 /// Clicks into `field` and types `text` with the keyboard.
@@ -1355,21 +1370,61 @@ pub fn assert_text_fields(rt: &Runtime<WindowShell>, field: &str) {
     let fields: Vec<String> = fields.collect();
     assert!(fields.iter().any(|known| known == field), "{field} is no text field: {fields:?}");
     for known in fields {
-        assert_eq!(a11y_node(rt, &known).unwrap().role(), A11yRole::TextInput, "{known}");
+        let role = a11y_node(rt, &known).unwrap().role();
+        assert!(matches!(role, A11yRole::TextInput | A11yRole::MultilineTextInput), "{known}: {role:?}");
     }
 }
 
 /// The message of a drawn notice or alert.
 pub fn says(rt: &Runtime<WindowShell>, key: &str) -> Option<&'static str> {
-    match node(rt, key)? {
-        Node::Alert { message, .. } | Node::Notice { message, .. } => Some(message),
-        _ => None,
+    let words = match node(rt, key)? {
+        Node::Alert { message, .. } | Node::Notice { message, .. } => return Some(message),
+        Node::Component(Component::ComposerNotice(notice)) => notice.words,
+        Node::Component(Component::ChatNotice(notice)) => notice.words,
+        Node::Component(Component::DockLine(line)) => line.words,
+        Node::Component(Component::InlineNotice(notice)) => notice.words,
+        _ => return None,
+    };
+    match words {
+        ChoiceLabel::Message(message) => Some(message),
+        ChoiceLabel::Text(_) => None,
     }
 }
 
 /// Every key on screen with its text.
 pub fn drawn(rt: &Runtime<WindowShell>) -> Vec<(String, String)> {
     rt.elements().into_iter().filter_map(|info| Some((info.key?, info.text?))).collect()
+}
+
+/// What is written in the part of the window keyed `key`, line by line as it is read.
+pub fn reads(rt: &Runtime<WindowShell>, key: &str) -> Option<String> {
+    let mut drawn = rt.elements().into_iter().filter(|info| !info.exiting);
+    let [left, top, width, height] = drawn.find(|info| info.key.as_deref() == Some(key))?.rect;
+    let mut words: Vec<(f32, f32, String)> = Vec::new();
+    // What it lies over was drawn before it.
+    for info in drawn {
+        let ([x, y, w, h], Some(text)) = (info.rect, info.text) else { continue };
+        let (middle, line) = (x + w / 2.0, y + h / 2.0);
+        if (left..=left + width).contains(&middle) && (top..=top + height).contains(&line) {
+            words.push((line, x, text));
+        }
+    }
+    words.sort_by(|one, other| {
+        let is_same_line = (one.0 - other.0).abs() < 4.0;
+        if is_same_line { one.1.total_cmp(&other.1) } else { one.0.total_cmp(&other.0) }
+    });
+    let mut read = String::new();
+    let mut before = None;
+    for (line, _, text) in words {
+        read.push_str(match before {
+            None => "",
+            Some(before) if line - before < 4.0 => "  ",
+            Some(_) => "\n",
+        });
+        read.push_str(&text);
+        before = Some(line);
+    }
+    Some(read)
 }
 
 /// The option of the list `key` that shows `text`.
@@ -1491,6 +1546,76 @@ pub fn shows(rt: &Runtime<WindowShell>, text: &str) -> bool {
     rt.elements().into_iter().any(|info| {
         info.key.is_some_and(|key| key.starts_with("conversation/item-")) && info.text.as_deref() == Some(text)
     })
+}
+
+/// The names of the files that go with the message in the composer.
+pub fn attached(rt: &Runtime<WindowShell>) -> Vec<String> {
+    let page = host_of(rt).page(id_of(rt)).unwrap();
+    let chip = |index: usize| page.component::<AttachmentChip>(&format!("{ATTACHED_FILES}#{index}"));
+    (0..).map_while(chip).map(|chip| chip.name.clone()).collect()
+}
+
+/// Drops the file at `path` on the window and waits until it is one of those that go with the message.
+pub fn attach(rt: &mut Runtime<WindowShell>, path: &Path) {
+    let before = attached(rt).len();
+    rt.drop_files(vec![path.to_path_buf()], None);
+    until(rt, "the file", |rt| attached(rt).len() == before + 1);
+}
+
+/// What is said of the file at `index` of those that go with the message.
+pub fn said_of_file(rt: &Runtime<WindowShell>, index: usize) -> Option<&'static str> {
+    match node(rt, &format!("{ATTACHED_FILES}#{index}"))? {
+        Node::Component(Component::AttachmentChip(chip)) => match chip.detail? {
+            ChoiceLabel::Message(message) => Some(message),
+            ChoiceLabel::Text(_) => None,
+        },
+        _ => None,
+    }
+}
+
+/// The tier the next message goes out in, as the composer says it.
+pub fn tier(rt: &Runtime<WindowShell>) -> Option<PermissionTier> {
+    let Some(Node::Component(Component::ComposerPanel(panel))) = node(rt, TIER_BUTTON) else { return None };
+    let looks = [TierLook::ReadOnly, TierLook::Ask, TierLook::Auto, TierLook::Unsandboxed];
+    looks.iter().position(|look| Some(*look) == panel.trigger.tier).map(|at| PermissionTier::ALL[at])
+}
+
+/// Picks `chosen` at the composer. The next message goes out in it.
+pub fn choose_tier(rt: &mut Runtime<WindowShell>, chosen: PermissionTier) {
+    // A narrow composer, or one in larger letters, has the tiers in the menu of what there is no room for: they
+    // stand there under a line of their own.
+    let more = "conversation/more";
+    let is_narrow = element(rt, TIER_BUTTON).is_none();
+    let at = PermissionTier::ALL.iter().position(|offered| *offered == chosen).unwrap();
+    let row = if is_narrow { menu_item_key(more, at + 1) } else { format!("{TIERS}#{at}") };
+    press(rt, if is_narrow { more } else { TIER_BUTTON });
+    press(rt, &row);
+    if chosen == PermissionTier::FullUnsandboxed {
+        press(rt, &format!("{TIER_ASK}:confirm"));
+    }
+    assert_eq!(tier(rt), Some(chosen));
+    assert!(element(rt, &row).is_none(), "the list closes with the choice");
+}
+
+/// The past chats the sidebar lists, the one used last first: the name of each and the key of its row.
+pub fn chats(rt: &Runtime<WindowShell>) -> Vec<(String, String)> {
+    let is_row = |key: &str| key.strip_prefix("app/chat/").is_some_and(|chat| !chat.contains(':'));
+    let rows = rt.elements().into_iter().filter(|info| !info.exiting);
+    rows.filter_map(|info| {
+        let key = info.key.filter(|key| is_row(key))?;
+        Some((info.label.or(info.accessible_name)?, key))
+    })
+    .collect()
+}
+
+/// The texts of the messages that wait for the running answer.
+pub fn waiting(rt: &Runtime<WindowShell>) -> Vec<String> {
+    match node(rt, QUEUE) {
+        Some(Node::Component(Component::QueuedInputsBar(queue))) => {
+            queue.rows.into_iter().map(|row| row.text).collect()
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// Types `text` in the chat, sends it and waits until its turn runs. Returns its session.

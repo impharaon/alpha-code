@@ -30,6 +30,7 @@ use crate::windows::PageTextField;
 
 mod composer;
 mod inspect;
+mod page;
 mod sending;
 mod unsent;
 
@@ -76,6 +77,8 @@ pub(crate) struct ConversationWindow {
     exports: Option<Export>,
     /// The address of a page the user wants to see.
     opens: Option<String>,
+    /// The form the user wanted to send before everything was in it.
+    unfilled: Option<ElicitationRequestId>,
 }
 
 impl WindowPart for ConversationWindow {}
@@ -956,7 +959,7 @@ impl DesktopHost {
         let (scroll, action) = {
             let core = self.core.borrow();
             let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-            let mut props = core.conversation_props(window, state);
+            let mut props = core.pressed_chat(window, state);
             if let Some(drawn) = &state.presented {
                 // The press was made on the list as it was drawn.
                 props.chats.clone_from(&drawn.chats);
@@ -1038,6 +1041,7 @@ impl DesktopHost {
                 core.kernel.redraw();
                 return core.send_control(Some(window), EngineControl::CancelQueued { session, item });
             }
+            ConversationAction::Page(action) => return self.chat_page_action(window, action),
             ConversationAction::EditMessage(message) => return self.edit_message(window, &message),
             ConversationAction::UndoEdit => return self.undo_edit(window),
             ConversationAction::OpenPreview(resource) => return self.open_preview(window, resource),

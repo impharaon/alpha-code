@@ -64,6 +64,7 @@ use codepuppy_engine::{HostReply, ManagedLimits, ManagedNodeRuntime, ProjectionO
 use codepuppy_extensions::governance::PackageRuntimeState;
 use codepuppy_extensions::supervisor::TripReason;
 use codepuppy_storage::packages_db::{ComponentRecord, LedgerComponentKind, PackageInstall};
+use codepuppy_ui::components::Component;
 use codepuppy_ui::host::{A11yRole, Env, Ime, Key, Mods, Runtime};
 use codepuppy_ui::{Message, Node, ThemeChoice, action_list_key};
 use codepuppy_workspace::ClearPhase;
@@ -316,10 +317,9 @@ fn the_conversation_entry_settles_one_answer_and_never_sends_twice() {
     // the chip says, and the file goes out as it is.
     let film = b"not really a film";
     std::fs::write(world.folder.path.join("会议.mp4"), film).unwrap();
-    fill(&mut rt, "conversation/attachment-input", "会议.mp4");
-    press(&mut rt, "conversation/attach");
+    attach(&mut rt, &world.folder.path.join("会议.mp4"));
     let failed = Some(Message::ConversationTranscriptFailed.key());
-    until(&mut rt, "the chip", |rt| badge(rt, "conversation/chip-0:status") == failed);
+    until(&mut rt, "the chip", |rt| said_of_file(rt, 0) == failed);
     let asked = host.engine_controls();
     let digest = Sha256Digest::hash_bytes(film);
     let of_film =
@@ -1047,7 +1047,7 @@ fn chinese_is_composed_chosen_given_up_and_sent_as_it_was_written() {
     let mut rt = window(&host, Surface::Conversation);
     ready_to_chat(&world, &mut rt, "acct_i");
     let composing = |rt: &Runtime<WindowShell>| match node(rt, COMPOSER) {
-        Some(Node::Textbox { preedit, .. }) => preedit,
+        Some(Node::Component(Component::ComposerSurface(field))) => field.preedit,
         other => panic!("{other:?}"),
     };
     press(&mut rt, COMPOSER);

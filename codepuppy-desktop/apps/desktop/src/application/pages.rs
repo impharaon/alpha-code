@@ -3,8 +3,6 @@
 //! place that has something and needs no change for it (`apps/desktop/README.md`).
 
 use super::*;
-use feature_conversation::SubmissionState;
-
 use crate::bindings::dialog::{self as dialog_binding, DialogPress};
 use crate::windows::PresentedWorkspace;
 
@@ -59,7 +57,10 @@ impl HostCore {
                 let catalog = codepuppy_ui::I18nCatalog::new(drawing.state.summary.locale);
                 drawing.state.parts.shell().dialog().map(|asked| dialog_binding::view(asked, &catalog))
             }
-            Place::Tools => None,
+            Place::Tools => {
+                let Drawing { window, state, .. } = *drawing;
+                state.shows(Surface::Conversation).then(|| self.chat_tools(window, state))?
+            }
         }
     }
 
@@ -67,14 +68,7 @@ impl HostCore {
     fn draw_page(&self, surface: Surface, drawing: &Drawing<'_>) -> Option<Node> {
         let Drawing { window, state, settings, models, .. } = *drawing;
         Some(match surface {
-            Surface::Conversation => {
-                let props = self.conversation_props(window, state);
-                let is_home = props.session.is_none()
-                    && props.total_rows == 0
-                    && matches!(props.submission, SubmissionState::Idle | SubmissionState::Refused);
-                let page = feature_conversation::view(&props);
-                if is_home { status_binding::greeted(page) } else { page }
-            }
+            Surface::Conversation => feature_conversation::view(&self.chat_page(window, state, models)),
             Surface::Models => feature_models::view(&self.models_props(window, state, settings, models)),
             Surface::Workspace => feature_workspace::view(&drawing.workspace?.props),
             Surface::Customization => feature_customization::view(&self.customization_props(window, state)),
@@ -104,7 +98,7 @@ impl DesktopHost {
             _ => {}
         }
         let taken = match place {
-            Place::Page => self.take_on_page(window, surface, intent),
+            Place::Page | Place::Tools => self.take_on_page(window, surface, intent),
             Place::Rail => self.take_on_page(window, Surface::Workspace, intent),
             Place::Sidebar => self.sidebar_intent(window, intent),
             Place::Dialog => match dialog_binding::press(intent) {
@@ -112,7 +106,7 @@ impl DesktopHost {
                 Some(DialogPress::Cancel) => self.core.borrow_mut().leave_dialog(window),
                 None => Ok(()),
             },
-            Place::Tools | Place::Notices => Ok(()),
+            Place::Notices => Ok(()),
         };
         self.record_intent_result(window, taken);
     }

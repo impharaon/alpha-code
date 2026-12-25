@@ -2777,11 +2777,15 @@ mod tests {
         }
     }
 
-    /// The question of the card on the page of `window`.
+    /// What the card on the page of `window` asks about: what is to be done with, or the question itself.
     fn card(host: &DesktopHost, window: WindowId) -> Option<String> {
-        match host.page(window).unwrap().find("conversation/approval") {
-            Some(Node::ApprovalBanner { title, .. }) => Some(title.clone()),
-            _ => None,
+        use codepuppy_ui::components::{ApprovalDockCard, ApprovalTarget};
+        let page = host.page(window).unwrap();
+        let card = page.component::<ApprovalDockCard>(feature_conversation::APPROVAL)?;
+        match (page.component::<ApprovalTarget>("conversation/approval:target"), &card.title) {
+            (Some(asked), _) => asked.target.clone(),
+            (None, codepuppy_ui::ChoiceLabel::Text(title)) => Some(title.clone()),
+            (None, codepuppy_ui::ChoiceLabel::Message(key)) => Some((*key).to_owned()),
         }
     }
 
@@ -2834,6 +2838,14 @@ mod tests {
         let asked = card(&host, window).unwrap();
         assert!(asked.contains("会议.mp4"), "{asked}");
         assert_eq!((cloud.asked(), transcript(&host, &key)), (Vec::new(), Some(TranscriptPrefetchState::Queued)));
+        // The answer is to the card that was drawn: one that shows none answers nothing.
+        let draw = |page: Surface| {
+            host.set_surface(window, page);
+            host.present(window, codepuppy_ui::host::Env::new(false, 1.0), 1280.0);
+        };
+        draw(Surface::Models);
+        assert_eq!(answer(&host, window, ApprovalAnswer::AllowOnce), Err(HostError::NoChatSession));
+        draw(Surface::Conversation);
         answer(&host, window, ApprovalAnswer::AllowOnce).unwrap();
         assert_eq!(card(&host, window), None);
         settle(&host);

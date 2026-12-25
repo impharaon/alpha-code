@@ -57,13 +57,10 @@ use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_engine::{EngineApproval, EngineConnectionHandle};
 use codepuppy_session::timeline::{ExecutionStatus, MessageRole};
 use codepuppy_storage::packages_db::PackagesDb;
+use codepuppy_ui::Node;
 use codepuppy_ui::host::{Env, Runtime};
-use codepuppy_ui::{Message, Node, action_list_key};
 use entrypoints::*;
-use feature_conversation::{
-    ATTACH, ATTACHMENT_INPUT, CHAT_SEARCH, CHATS, CHATS_BUTTON, COMPOSER, ELICITATION_SUBMIT, TIER_BADGE, TIER_BUTTON,
-    elicitation_input,
-};
+use feature_conversation::{COMPOSER, ELICITATION_SUBMIT, elicitation_input};
 use production::{CountingKeys, account_of};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -293,21 +290,7 @@ impl Run<'_> {
 
     /// Picks `tier` next to the composer. The next prompt goes out in it.
     fn choose_tier(&mut self, tier: PermissionTier) {
-        let choice = match tier {
-            PermissionTier::ReadOnly => "conversation/tier-read-only",
-            PermissionTier::Ask => "conversation/tier-ask",
-            PermissionTier::Auto => "conversation/tier-auto",
-            PermissionTier::FullUnsandboxed => "conversation/tier-unsandboxed",
-        };
-        press(&mut self.rt, TIER_BUTTON);
-        press(&mut self.rt, choice);
-        assert_eq!(self.tier(), Some(Message::permission_tier(tier).key()));
-        assert!(element(&self.rt, choice).is_none(), "the selector closes with the choice");
-    }
-
-    /// The tier the next prompt goes out in, as the badge next to the composer says it.
-    fn tier(&self) -> Option<&'static str> {
-        badge(&self.rt, TIER_BADGE)
+        choose_tier(&mut self.rt, tier);
     }
 
     /// Picks the model `name` of `kind` on the page of the models and comes back to the chat.
@@ -424,13 +407,13 @@ fn a_project_is_opened_and_looked_at(run: &mut Run) {
     assert!(text.contains("First bold & plain text") && text.contains("━━ 2 ━━"), "{text}");
     let picture = json!({ "width": width, "height": height, "bytes": rgba.len() });
     trace("preview", &json!({ "picture": picture, "pagesOfTheDocument": text.matches("━━ ").count() }));
-    go(&mut run.rt, Surface::Conversation);
+    go_to_chat_alone(&mut run.rt);
 }
 
 /// A chat begins in the automatic tier. When it may only read, what would change something is refused:
 /// nobody is asked, or the turn would wait for the answer.
 fn nothing_is_written_when_only_reading(run: &mut Run) {
-    assert_eq!(run.tier(), Some(Message::permission_tier(PermissionTier::Auto).key()));
+    assert_eq!(tier(&run.rt), Some(PermissionTier::Auto));
     run.choose_tier(PermissionTier::ReadOnly);
     let written = run.machine.world.folder.path.join("read-only.txt");
     let write = json!({ "path": written, "content": "not allowed" });
@@ -448,9 +431,8 @@ fn nothing_is_written_when_only_reading(run: &mut Run) {
 /// the user: allowed once, it runs once.
 fn a_prompt_with_a_file(run: &mut Run) {
     run.choose_tier(PermissionTier::Ask);
-    let notes = run.machine.world.folder.path.join("notes.txt").to_str().unwrap().to_owned();
-    fill(&mut run.rt, ATTACHMENT_INPUT, &notes);
-    press(&mut run.rt, ATTACH);
+    let notes = run.machine.world.folder.path.join("notes.txt");
+    attach(&mut run.rt, &notes);
 
     let before = run.machine.gateway.turns().len();
     let shell = json!({ "command": COMMAND, "description": "say it" });
@@ -820,16 +802,15 @@ fn the_next_start(machine: &Machine, shared: &Shared) {
         assert!(offers(&run.rt, &format!("models/{list}"), name).is_some(), "{name}: {:?}", drawn(&run.rt));
     }
 
-    go(&mut run.rt, Surface::Conversation);
-    press(&mut run.rt, CHATS_BUTTON);
-    run.wait("the past chats", |rt| entries(rt, CHATS).iter().any(|title| title == TITLE));
-    fill(&mut run.rt, CHAT_SEARCH, "journey");
-    run.wait("the search", |rt| entries(rt, CHATS) == [TITLE]);
-    press_only(&mut run.rt, &action_list_key(CHATS, 0, "open"));
+    go_to_chat_alone(&mut run.rt);
+    let row = |rt: &Runtime<WindowShell>| chats(rt).into_iter().find(|(title, _)| title == TITLE);
+    run.wait("the past chats", |rt| row(rt).is_some());
+    let (_, chat) = row(&run.rt).unwrap();
+    press_only(&mut run.rt, &chat);
     run.wait("the chat", |rt| shows(rt, "answer from custom"));
     run.idle("the history");
     assert_eq!(machine.gateway.calls(), calls, "reading it asks no model");
-    assert_eq!(run.tier(), Some(Message::permission_tier(PermissionTier::Ask).key()));
+    assert_eq!(tier(&run.rt), Some(PermissionTier::Ask));
     let prompts = run.prompts();
     trace(
         "a chat of the last start",

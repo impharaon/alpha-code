@@ -22,16 +22,18 @@ use std::path::PathBuf;
 
 use codepuppy_contracts::entities::SessionId;
 use codepuppy_contracts::layout::LayoutKey;
+use codepuppy_desktop::bindings::sidebar::NEW_CHAT_KEY;
 use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
+use codepuppy_ui::components::{Component, OfferList, offer_row_key};
 use codepuppy_ui::host::{ClipboardContent, ClipboardImage, Env, Key, Mods, Runtime};
-use codepuppy_ui::{Message, Node, action_list_key};
+use codepuppy_ui::{I18nCatalog, Locale, Message, Node};
 use codepuppy_workspace::ClearPhase;
 use entrypoints::*;
 use feature_conversation::{
-    ATTACHED_FILES, CHOOSE_FILES, COMPACT, COMPOSER, CONTEXT_AMOUNT, CONTEXT_BUTTON, CONTEXT_GROUPS, CONTEXT_SOURCES,
-    EXPORT_JSON, EXPORT_MARKDOWN, EXPORTED, INFO_BUTTON, INFO_FIGURES, NEW_CHAT, OFFERS, OFFERS_MARKED, OFFERS_NONE,
-    REVERTED, REVERTED_DETAIL, STOP, TIER_BADGE, UNDO_EDIT, elicitation_page, offer_lines,
+    ADD, ADD_ROWS, COMPACT, COMPOSER, CONTEXT_AMOUNT, CONTEXT_BUTTON, CONTEXT_GROUPS, CONTEXT_SOURCES, EXPORT_JSON,
+    EXPORT_MARKDOWN, EXPORTED, INFO_BUTTON, INFO_FIGURES, OFFERS, PLAN, REVERTED, REVERTED_DETAIL, STOP, UNDO_EDIT,
+    elicitation_page,
 };
 use feature_settings::FeatureAction as SettingsAction;
 use production::poll_until;
@@ -77,7 +79,7 @@ fn a_text_that_was_not_sent_is_there_after_a_restart() {
     ready_to_chat(&world, &mut rt, "acct_a");
     let session = sent(&world, &mut rt, "the first message");
     fill(&mut rt, COMPOSER, "half a thought");
-    press(&mut rt, NEW_CHAT);
+    press(&mut rt, NEW_CHAT_KEY);
     assert_eq!(value(&rt, COMPOSER), "");
     fill(&mut rt, COMPOSER, "a new idea");
     quit(host, vec![rt]);
@@ -94,7 +96,7 @@ fn a_text_that_was_not_sent_is_there_after_a_restart() {
     press(&mut rt, "conversation/send");
     until(&mut rt, "the turn", |_| world.engine.prompts_of("half a thought") > 0);
     until(&mut rt, "the empty field", |rt| value(rt, COMPOSER).is_empty());
-    press(&mut rt, NEW_CHAT);
+    press(&mut rt, NEW_CHAT_KEY);
     assert_eq!(value(&rt, COMPOSER), "a new idea");
     empty(&mut rt, COMPOSER);
     quit(host, vec![rt, another]);
@@ -124,13 +126,13 @@ fn a_second_window_has_the_text_that_was_not_sent() {
     empty(&mut second, COMPOSER);
     refresh(&mut first);
     assert_eq!(value(&first, COMPOSER), "half a thought");
-    press(&mut second, NEW_CHAT);
+    press(&mut second, NEW_CHAT_KEY);
     go_back_to(&host, &mut second, &session);
     assert_eq!(value(&second, COMPOSER), "", "what was taken away does not come back");
 
     // The window a new chat was written in is closed: the next one goes on with it.
     fill(&mut first, COMPOSER, " more");
-    press(&mut first, NEW_CHAT);
+    press(&mut first, NEW_CHAT_KEY);
     fill(&mut first, COMPOSER, "a new idea");
     host.close_window(id_of(&first));
     let third = window(&host);
@@ -368,19 +370,28 @@ fn furnish(world: &World) {
     state.files = ["src/report.rs", "src/main.rs", "notes/report.md"].map(String::from).to_vec();
 }
 
-/// The lines the open list shows, from the first to the last, with the control that picks each.
-fn offered(rt: &Runtime<WindowShell>) -> Vec<(String, String)> {
-    let groups = (0..).map_while(offer_lines);
-    let lines = groups.flat_map(|lines| {
-        let shown = entries(rt, lines).into_iter().enumerate();
-        shown.map(move |(index, text)| (text, action_list_key(lines, index, "pick")))
-    });
-    lines.collect()
+/// The list the composer has open.
+fn open_list(rt: &Runtime<WindowShell>) -> Option<OfferList> {
+    match node(rt, OFFERS)? {
+        Node::Component(Component::OfferList(list)) => Some(*list),
+        other => panic!("not a list: {other:?}"),
+    }
 }
 
-/// The control that picks the line that begins with `name`.
+/// The lines it shows, from the first to the last.
+fn offered(rt: &Runtime<WindowShell>) -> Vec<String> {
+    let groups = open_list(rt).into_iter().flat_map(|list| list.groups);
+    groups.flat_map(|group| group.rows).map(|line| line.name).collect()
+}
+
+/// The line Return picks.
+fn marked(rt: &Runtime<WindowShell>) -> Option<String> {
+    offered(rt).into_iter().nth(open_list(rt)?.marked)
+}
+
+/// The control that picks the line `name`.
 fn picks(rt: &Runtime<WindowShell>, name: &str) -> Option<String> {
-    offered(rt).into_iter().find(|(text, _)| text.starts_with(name)).map(|(_, key)| key)
+    offered(rt).iter().position(|line| line == name).map(|index| offer_row_key(OFFERS, index))
 }
 
 fn hit(rt: &mut Runtime<WindowShell>, pressed: Key) {
@@ -403,20 +414,19 @@ fn a_command_is_picked_from_the_list_and_run() {
     ready_to_chat(&world, &mut rt, "acct_a");
     fill(&mut rt, COMPOSER, "/");
     until(&mut rt, "the commands", |rt| picks(rt, "/deploy").is_some());
-    let names: Vec<String> = offered(&rt).iter().map(|(text, _)| text.split(' ').next().unwrap().to_owned()).collect();
-    assert_eq!(names, ["/agents", "/init", "/pdf", "/deploy"]);
+    assert_eq!(offered(&rt), ["/agents", "/init", "/pdf", "/deploy"]);
 
     // The mark goes round, and Escape closes the list until something is typed.
-    assert_eq!(text_of(&rt, OFFERS_MARKED).as_deref(), Some("↵ /agents"));
+    assert_eq!(marked(&rt).as_deref(), Some("/agents"));
     hit(&mut rt, Key::Up);
-    assert_eq!(text_of(&rt, OFFERS_MARKED).as_deref(), Some("↵ /deploy"));
+    assert_eq!(marked(&rt).as_deref(), Some("/deploy"));
     hit(&mut rt, Key::Down);
     hit(&mut rt, Key::Down);
-    assert_eq!(text_of(&rt, OFFERS_MARKED).as_deref(), Some("↵ /init"));
+    assert_eq!(marked(&rt).as_deref(), Some("/init"));
     hit(&mut rt, Key::Escape);
     assert!(node(&rt, OFFERS).is_none());
     fill(&mut rt, COMPOSER, "dep");
-    assert_eq!(text_of(&rt, OFFERS_MARKED).as_deref(), Some("↵ /deploy"));
+    assert_eq!(marked(&rt).as_deref(), Some("/deploy"));
     hit(&mut rt, Key::Enter);
     assert_eq!(value(&rt, COMPOSER), "/deploy ");
     assert!(node(&rt, OFFERS).is_none());
@@ -494,7 +504,8 @@ fn what_an_at_sign_names_goes_along() {
     let text = value(&rt, COMPOSER);
     assert_eq!(text, "ask @general about @src/report.rs @src/main");
     fill(&mut rt, COMPOSER, " @nothing-like-it");
-    until(&mut rt, "nothing", |rt| says(rt, OFFERS_NONE).is_some());
+    until(&mut rt, "nothing", |rt| open_list(rt).is_some() && offered(rt).is_empty());
+    assert!(reads(&rt, OFFERS).unwrap().starts_with("No matches\n"));
     fill(&mut rt, COMPOSER, " ");
     press(&mut rt, "conversation/send");
     until(&mut rt, "the prompt", |_| !world.engine.state().posted.is_empty());
@@ -506,9 +517,11 @@ fn what_an_at_sign_names_goes_along() {
     quit(host, vec![rt]);
 }
 
-/// The names of the files attached to the draft.
-fn attached(rt: &Runtime<WindowShell>) -> Vec<String> {
-    entries(rt, ATTACHED_FILES)
+/// Opens the dialog of the system that asks which files go with the message.
+fn choose_files(rt: &mut Runtime<WindowShell>) {
+    press(rt, ADD);
+    press(rt, &format!("{ADD_ROWS}#0"));
+    until(rt, "the dialog", |rt| rt.file_dialog().is_some());
 }
 
 /// The dialog of the system attaches what it closes on, a picture on the clipboard is one of the files, and
@@ -524,8 +537,7 @@ fn files_come_from_the_dialog_and_from_the_clipboard() {
     std::fs::write(&plan, b"%PDF-1.4 plan").unwrap();
     std::fs::write(&notes, b"friday").unwrap();
 
-    press(&mut rt, CHOOSE_FILES);
-    until(&mut rt, "the dialog", |rt| rt.file_dialog().is_some());
+    choose_files(&mut rt);
     rt.resolve_file_dialog_files(None).unwrap();
     until(&mut rt, "the end of the dialog", |rt| !rt.file_dialog().is_some());
     assert_eq!(attached(&rt), Vec::<String>::new());
@@ -571,8 +583,7 @@ fn a_document_is_not_copied_through_a_link_out_of_the_folder() {
     std::os::unix::fs::symlink(&other, folder.join(".codepuppy")).unwrap();
     let plan = folder.join("plan.pdf");
     std::fs::write(&plan, b"%PDF-1.4 plan").unwrap();
-    press(&mut rt, CHOOSE_FILES);
-    until(&mut rt, "the dialog", |rt| rt.file_dialog().is_some());
+    choose_files(&mut rt);
     rt.resolve_file_dialog_files(Some(vec![plan])).unwrap();
     until(&mut rt, "the file", |rt| attached(rt).len() == 1);
     fill(&mut rt, COMPOSER, "look at this");
@@ -594,13 +605,14 @@ fn a_new_chat_goes_along_to_another_folder() {
     ready_to_chat(&world, &mut rt, "acct_a");
     fill(&mut rt, COMPOSER, "tidy this up");
     key(&mut rt, Key::Tab, Mods { shift: true, ..Mods::NONE });
-    press(&mut rt, CHOOSE_FILES);
-    until(&mut rt, "the dialog", |rt| rt.file_dialog().is_some());
+    assert!(element(&rt, PLAN).is_some(), "it plans first");
+    choose_files(&mut rt);
     let notes = PathBuf::from(world.directory().as_str()).join("notes.txt");
     std::fs::write(&notes, b"friday").unwrap();
     rt.resolve_file_dialog_files(Some(vec![notes])).unwrap();
     until(&mut rt, "the file", |rt| attached(rt).len() == 1);
-    let tier = label_of(&rt, TIER_BADGE);
+    let allowed = tier(&rt);
+    assert!(allowed.is_some());
 
     let other = std::fs::canonicalize(&world.root.path).unwrap().join("other");
     std::fs::create_dir_all(&other).unwrap();
@@ -615,7 +627,8 @@ fn a_new_chat_goes_along_to_another_folder() {
     go(&mut rt, Surface::Conversation);
     assert_eq!(value(&rt, COMPOSER), "tidy this up");
     assert_eq!(attached(&rt).len(), 1);
-    assert_eq!(label_of(&rt, TIER_BADGE), tier);
+    assert_eq!(tier(&rt), allowed);
+    assert!(node(&rt, PLAN).is_some());
     press(&mut rt, "conversation/send");
     until(&mut rt, "the turn", |rt| world.engine.prompts_of("tidy this up") == 1 && node(rt, STOP).is_some());
     let session = world.engine.session_of("tidy this up");
@@ -714,22 +727,23 @@ fn a_chat_says_how_full_it_is_and_is_summed_up() {
     ready_to_chat(&world, &mut rt, "acct_a");
     assert!(node(&rt, CONTEXT_BUTTON).is_none(), "there is no chat yet");
     let session = sent(&world, &mut rt, "the first message");
-    let shown = |rt: &Runtime<WindowShell>, said: &str| text_of(rt, CONTEXT_AMOUNT).as_deref() == Some(said);
-    until(&mut rt, "how full it is", |rt| shown(rt, "13%  1,000 of 8,000 used"));
+    let shown = |rt: &Runtime<WindowShell>, said: &str| label_of(rt, CONTEXT_BUTTON).as_deref() == Some(said);
+    until(&mut rt, "how full it is", |rt| shown(rt, "Context usage 13%"));
     world.engine.state().context = context(4_000);
     sent(&world, &mut rt, "the second message");
-    until(&mut rt, "how full it is now", |rt| shown(rt, "50%  4,000 of 8,000 used"));
+    until(&mut rt, "how full it is now", |rt| shown(rt, "Context usage 50%"));
 
     press(&mut rt, CONTEXT_BUTTON);
+    assert_eq!(text_of(&rt, CONTEXT_AMOUNT).as_deref(), Some("4,000 of 8,000 used"));
     let groups = "Rules and memory  400\nSkills  50\nConversation  3,450\nFiles and tool results  100\nLeft  4,000";
-    assert_eq!(text_of(&rt, CONTEXT_GROUPS).as_deref(), Some(groups));
-    assert_eq!(text_of(&rt, CONTEXT_SOURCES).as_deref(), Some("Code Puppy identity  Rule  100\npdf  Skill  50"));
+    assert_eq!(reads(&rt, CONTEXT_GROUPS).as_deref(), Some(groups));
+    assert_eq!(reads(&rt, CONTEXT_SOURCES).as_deref(), Some("Code Puppy identity  Rule  100\npdf  Skill  50"));
     world.engine.state().context = Value::Null;
     press(&mut rt, COMPACT);
     until(&mut rt, "why not", |rt| label_of(rt, WINDOW_ERROR_KEY).is_some());
     let why = label_of(&rt, WINDOW_ERROR_KEY).unwrap();
     assert_eq!(why, "The conversation couldn’t be compacted. You can try again.");
-    assert!(shown(&rt, "50%  4,000 of 8,000 used"), "it is as full as it was");
+    assert!(shown(&rt, "Context usage 50%"), "it is as full as it was");
     world.engine.state().context = context(2_000);
     press(&mut rt, CONTEXT_BUTTON);
     press(&mut rt, COMPACT);
@@ -740,7 +754,7 @@ fn a_chat_says_how_full_it_is_and_is_summed_up() {
     let host = world.start();
     let mut rt = window(&host);
     go_back_to(&host, &mut rt, &session);
-    until(&mut rt, "how full it is after a restart", |rt| shown(rt, "25%  2,000 of 8,000 used"));
+    until(&mut rt, "how full it is after a restart", |rt| shown(rt, "Context usage 25%"));
     quit(host, vec![rt]);
 }
 
@@ -752,20 +766,21 @@ fn a_chat_says_what_it_comes_to_and_is_taken_along_in_a_file() {
     let host = world.start();
     let mut rt = window(&host);
     ready_to_chat(&world, &mut rt, "acct_a");
-    assert!(node(&rt, INFO_BUTTON).is_none());
+    assert!(element(&rt, INFO_BUTTON).is_none());
     asked(&world, &mut rt, TALK[0], TALK[1]);
     let session = asked(&world, &mut rt, TALK[2], TALK[3]);
     world.engine.state().chats.get_mut(&session).unwrap().title = Some(String::from("Plans: Friday"));
 
     world.engine.state().mute = true;
     press(&mut rt, INFO_BUTTON);
-    until(&mut rt, "why there are none", |rt| says(rt, INFO_FIGURES) == Some(Message::ChatInfoUnread.key()));
+    let unread = I18nCatalog::new(Locale::EnUs).text(Message::ChatInfoUnread);
+    until(&mut rt, "why there are none", |rt| drawn(rt).iter().any(|(_, said)| said == unread));
     world.engine.state().mute = false;
     press(&mut rt, INFO_BUTTON);
-    assert!(node(&rt, INFO_FIGURES).is_none());
+    assert!(!drawn(&rt).iter().any(|(_, said)| said == unread));
     press(&mut rt, INFO_BUTTON);
-    until(&mut rt, "the figures", |rt| text_of(rt, INFO_FIGURES).is_some_and(|said| said.starts_with("Messages  4")));
-    let figures = text_of(&rt, INFO_FIGURES).unwrap();
+    until(&mut rt, "the figures", |rt| reads(rt, INFO_FIGURES).is_some_and(|said| said.starts_with("Messages  4")));
+    let figures = reads(&rt, INFO_FIGURES).unwrap();
     let begin = "Messages  4\nYour questions  2\nTool calls  0\nInput usage  0\nOutput usage  0\nStarted  20";
     assert!(figures.starts_with(begin), "{figures}");
 
@@ -776,15 +791,15 @@ fn a_chat_says_what_it_comes_to_and_is_taken_along_in_a_file() {
         let (_, options) = rt.file_dialog().unwrap();
         assert_eq!((options.directory.as_ref(), options.file_name.as_deref()), (Some(&folder), Some(name)));
         rt.resolve_file_dialog(place).unwrap();
-        until(rt, "the end of it", |rt| matches!(node(rt, format), Some(Node::Button { enabled: true, .. })));
+        until(rt, "the end of it", |rt| element(rt, format).is_some_and(|button| !button.disabled));
     };
     export(&mut rt, EXPORT_MARKDOWN, "Plans  Friday.md", None);
-    assert!(element(&rt, WINDOW_ERROR_KEY).is_none() && node(&rt, EXPORTED).is_none());
+    assert!(element(&rt, WINDOW_ERROR_KEY).is_none() && element(&rt, EXPORTED).is_none());
     let taken = folder.join("taken");
     std::fs::write(&taken, "a file").unwrap();
     export(&mut rt, EXPORT_MARKDOWN, "Plans  Friday.md", Some(taken.join("plans.md")));
     assert_eq!(label_of(&rt, WINDOW_ERROR_KEY).as_deref(), Some("The export failed"));
-    assert!(node(&rt, EXPORTED).is_none());
+    assert!(element(&rt, EXPORTED).is_none());
 
     let [plans, whole] = ["plans.md", "plans.json"].map(|name| folder.join(name));
     export(&mut rt, EXPORT_MARKDOWN, "Plans  Friday.md", Some(plans.clone()));

@@ -453,12 +453,11 @@ impl HostCore {
         let state = self.windows.get(&window)?;
         let (key, card) = self.upload_card(window)?;
         let shown = match &state.presented {
-            Some(presented) => match presented.find("conversation/approval") {
-                Some(Node::ApprovalBanner { title, scope_detail, .. }) => {
-                    (title, scope_detail) == (&card.title, &card.scope_detail)
-                }
-                _ => false,
-            },
+            Some(presented) => {
+                let catalog = codepuppy_ui::I18nCatalog::new(state.summary.locale);
+                let drawn = presented.find(feature_conversation::APPROVAL);
+                drawn.is_some_and(|drawn| feature_conversation::is_card_of(drawn, &card, &catalog))
+            }
             None => self.approvals.view.shown_in(state).is_none(),
         };
         shown.then_some(key)
@@ -789,7 +788,7 @@ mod tests {
     use crate::shell::WindowShell;
     use crate::windows::ChatSlot;
 
-    const CARD: &str = "conversation/approval";
+    const TARGET: &str = "conversation/approval:target";
 
     /// A conversation window of `host` that shows the chat `session`.
     fn chat_window(host: &DesktopHost, session: &SessionId) -> Runtime<WindowShell> {
@@ -808,7 +807,7 @@ mod tests {
             origin: ToolOrigin::Builtin,
             namespace: None,
             action: ApprovalAction::Shell { program: String::from("cargo") },
-            normalized_resources: vec![String::from("cargo")],
+            normalized_resources: vec![request.to_owned()],
             binding_evidence_digest: None,
             workspace_directory: None,
             target_identity: None,
@@ -816,14 +815,12 @@ mod tests {
         host.approval_asked(ApprovalRequestId::new(request).unwrap(), session.clone(), facts, request).unwrap();
     }
 
-    /// The title of the approval card on screen.
+    /// What the approval card on screen is to allow.
     fn card(rt: &mut Runtime<WindowShell>) -> Option<String> {
         rt.invalidate();
         rt.frame(0.0);
-        match rt.state.host().page(rt.state.window()).unwrap().find(CARD) {
-            Some(Node::ApprovalBanner { title, .. }) => Some(title.clone()),
-            _ => None,
-        }
+        let page = rt.state.host().page(rt.state.window()).unwrap();
+        page.component::<codepuppy_ui::components::ApprovalTarget>(TARGET).and_then(|asked| asked.target.clone())
     }
 
     fn escape(rt: &mut Runtime<WindowShell>) {

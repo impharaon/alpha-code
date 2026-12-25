@@ -11,11 +11,10 @@ use rune::{El, FocusGroupAxis, Pixels, StateAccess, col, el, row, text};
 
 use crate::commands::Command;
 use crate::components::{
-    ApprovalDockCard, Button, Draw, Host, Ink, Item, Memory, Part, Switch, Tabs, Text, TextSize, Weight, Width,
-    diff_rows, listbox_option, measured,
+    Button, Draw, Host, Item, Memory, Part, Switch, Tabs, TextSize, Weight, Width, diff_rows, listbox_option, measured,
 };
 use crate::diff::DiffPress;
-use crate::i18n::{I18nCatalog, Message};
+use crate::i18n::I18nCatalog;
 use crate::native_slot::NativeSlots;
 use crate::terminal::{TerminalAct, TerminalParts, terminal_screen};
 use crate::theme::{DesktopTheme, Tone};
@@ -29,7 +28,7 @@ pub fn section_title_key(key: &str) -> String {
     format!("{key}:title")
 }
 
-/// Key of a part of the [`Node::ApprovalBanner`] keyed `key`: `risk`, `title`, `detail`,
+/// Key of a part of the [`ApprovalDockCard`](crate::components::ApprovalDockCard) keyed `key`: `risk`, `title`,
 /// `actions`, `allow-once`, `allow-always` or `deny`.
 pub fn approval_part_key(key: &str, part: &str) -> String {
     format!("{key}:{part}")
@@ -410,22 +409,6 @@ where
             } else {
                 text_preview_box(key, say(label_message), value, say(placeholder_message), theme)
             }
-        }
-        Node::ApprovalBanner { key, title, scope_detail, risk, allow_once_cmd, allow_always_cmd, deny_cmd } => {
-            let detail = (!scope_detail.is_empty())
-                .then(|| Text::new(approval_part_key(key, "detail"), scope_detail.clone()).ink(Ink::Secondary).into());
-            let mut card = ApprovalDockCard::new(*key, title.clone())
-                .risk(*risk)
-                .children(detail.into_iter().collect())
-                .allow_once(UiIntent::Command(allow_once_cmd))
-                .deny(UiIntent::Command(deny_cmd));
-            if let Some(always) = allow_always_cmd {
-                card = card.allow_always(UiIntent::Command(always));
-            }
-            let card = on_page(context, parts, dispatch, |draw| card.draw(draw));
-            // No backdrop, no focus trap and nothing made inert, so everything around it stays usable. It
-            // reads as a group named for what it is.
-            card.role(Role::Group.aria()).label(context.catalog.text(Message::ApprovalBarLabel))
         }
         Node::ActionList { key, label_message, buttons, entries, enabled } => {
             let count = entries.len();

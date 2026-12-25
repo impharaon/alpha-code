@@ -326,6 +326,11 @@ impl WorkspaceScope {
         self.roots.is_open(directory)
     }
 
+    /// Where whoever is in no project is.
+    pub(super) const fn default_folder(&self) -> Option<&CanonicalDirectory> {
+        self.folders.default_folder()
+    }
+
     /// Where a new window starts.
     pub(super) const fn default_directory(&self) -> Option<&CanonicalDirectory> {
         self.default_directory.as_ref()

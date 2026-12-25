@@ -23,12 +23,14 @@ use codepuppy_contracts::entities::SessionId;
 use codepuppy_contracts::layout::LayoutKey;
 use codepuppy_contracts::models::{SelectedInvalidReason, SendBlockReason};
 use codepuppy_contracts::settings::SettingsWriteError;
+use codepuppy_desktop::bindings::sidebar::NEW_CHAT_KEY;
 use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
+use codepuppy_models::BYOK_ADAPTERS;
 use codepuppy_ui::host::{Env, Runtime};
 use codepuppy_ui::{I18nCatalog, Locale, Message};
 use entrypoints::*;
-use feature_conversation::{COMPOSER, FeatureAction as ConversationAction, NEW_CHAT};
+use feature_conversation::{COMPOSER, FeatureAction as ConversationAction, MODEL_BUTTON, MODELS};
 use feature_models::FeatureAction as ModelsAction;
 use feature_settings::FeatureAction as SettingsAction;
 use production::account_of;
@@ -105,7 +107,7 @@ fn new_chats_run_on_the_saved_default_and_a_used_model_stays_with_its_own_chat()
 
     save_default(&mut rt, PRO_NAME);
     for text in ["the first new one", "the second new one"] {
-        press(&mut rt, NEW_CHAT);
+        press(&mut rt, NEW_CHAT_KEY);
         assert_eq!(shown(&host, &mut rt), PRO_NAME, "{text}");
         let (session, model) = sent_on(&world, &mut rt, text);
         assert_ne!(session, old);
@@ -142,7 +144,7 @@ fn a_pick_belongs_to_one_chat_and_waits_with_its_draft_while_other_windows_send_
     assert_eq!(model, FLASH);
 
     // Unsent: the draft and the pick of the next chat stay while the window is in the old one.
-    press(&mut first, NEW_CHAT);
+    press(&mut first, NEW_CHAT_KEY);
     pick(&mut first, FLASH_NAME);
     fill(&mut first, COMPOSER, "waits with its pick");
     go_back_to(&host, &mut first, &old);
@@ -160,7 +162,7 @@ fn a_pick_belongs_to_one_chat_and_waits_with_its_draft_while_other_windows_send_
     refresh(&mut second);
     assert_eq!(shown(&host, &mut second), PRO_NAME, "it is the chat's by now, in every window");
 
-    press(&mut first, NEW_CHAT);
+    press(&mut first, NEW_CHAT_KEY);
     assert_eq!(value(&first, COMPOSER), "waits with its pick");
     assert_eq!(shown(&host, &mut first), FLASH_NAME);
     press(&mut first, "conversation/send");
@@ -193,10 +195,10 @@ fn a_pick_that_cannot_run_any_more_keeps_its_reason_and_an_account_change_moves_
     go_back_to(&host, &mut rt, &old);
     assert_eq!(shown(&host, &mut rt), FLASH_NAME);
     assert_eq!(sent_on(&world, &mut rt, "still on flash").1, FLASH);
-    press(&mut rt, NEW_CHAT);
+    press(&mut rt, NEW_CHAT_KEY);
     assert_eq!(sent_on(&world, &mut rt, "new under the other account").1, PRO);
 
-    press(&mut rt, NEW_CHAT);
+    press(&mut rt, NEW_CHAT_KEY);
     pick(&mut rt, FLASH_NAME);
     world.platform.state().models.retain(|model| model != FLASH);
     world.engine.state().platform.retain(|(_, model)| model != FLASH);
@@ -217,6 +219,55 @@ fn a_pick_that_cannot_run_any_more_keeps_its_reason_and_an_account_change_moves_
     assert_eq!(value(&rt, COMPOSER), "never on another model", "nothing typed is lost");
     press(&mut rt, "conversation/send");
     until(&mut rt, "the turn", |_| world.engine.prompts_of("never on another model") > 0);
+    world.nothing_left_this_computer();
+}
+
+/// What the open list of the composer offers: the words of each row.
+fn listed(rt: &Runtime<WindowShell>) -> Vec<String> {
+    let row = |index: usize| element(rt, &format!("{MODELS}#{index}")).and_then(|info| info.label);
+    (0..).map_while(row).collect()
+}
+
+/// The model of the next message is chosen where that is written, and so is the provider that still needs a key: its
+/// form opens. Without an account only those are listed, beside the way to sign in.
+#[test]
+fn the_composer_offers_the_models_and_the_providers_that_need_a_key() {
+    let world = World::new("choice-composer");
+    let host = world.start();
+    let mut rt = window(&host, Surface::Conversation);
+    ready_to_chat(&world, &mut rt, "acct_a");
+
+    press(&mut rt, MODEL_BUTTON);
+    let all = listed(&rt);
+    let needs_key = I18nCatalog::new(Locale::EnUs).text(Message::ModelsListKeyMissing);
+    let without_key: Vec<String> = BYOK_ADAPTERS.iter().map(|adapter| format!("{},{needs_key}", adapter.id)).collect();
+    assert!(all[0].starts_with(FLASH_NAME) && all[1].starts_with(PRO_NAME), "{all:?}");
+    assert_eq!(all[2..], without_key);
+    // The list is searched as soon as it is open.
+    type_text(&mut rt, "v4 pro");
+    assert_eq!(listed(&rt), [all[1].clone()]);
+    press(&mut rt, &format!("{MODELS}#0"));
+    assert!(listed(&rt).is_empty(), "the choice closes the list");
+    assert!(element(&rt, MODEL_BUTTON).unwrap().label.unwrap().ends_with(PRO_NAME));
+    assert_eq!(sent_on(&world, &mut rt, "on the one I chose here").1, PRO);
+
+    press(&mut rt, MODEL_BUTTON);
+    type_text(&mut rt, "zhipuai");
+    press(&mut rt, &format!("{MODELS}#0"));
+    assert_eq!(text_of(&rt, "models/byok-provider").as_deref(), Some("zhipuai"), "its form is open");
+    go(&mut rt, Surface::Conversation);
+    assert!(listed(&rt).is_empty(), "the list is closed on the way back");
+
+    go(&mut rt, Surface::Account);
+    press(&mut rt, "account/sign-out");
+    until(&mut rt, "the end of the session", |rt| account_of(host_of(rt)).is_none());
+    go(&mut rt, Surface::Conversation);
+    press(&mut rt, NEW_CHAT_KEY);
+    press(&mut rt, MODEL_BUTTON);
+    assert_eq!(listed(&rt), without_key, "what needs an account is not listed without one");
+    sign_in(&world, &mut rt, "conversation/models-sign-in", "acct_a");
+    until(&mut rt, "the platform's models", |rt| listed(rt).len() == all.len());
+    assert_eq!(listed(&rt), all);
     world.nothing_left_this_computer();
 }
 
@@ -273,7 +324,7 @@ fn a_default_that_could_not_be_saved_changes_no_chat() {
     until(&mut rt, "the refusal", |rt| says(rt, "settings/error") == refused);
     allow(0o700);
     go(&mut rt, Surface::Conversation);
-    press(&mut rt, NEW_CHAT);
+    press(&mut rt, NEW_CHAT_KEY);
     assert_eq!(shown(&host, &mut rt), PRO_NAME);
     assert_eq!(sent_on(&world, &mut rt, "on the default there is").1, PRO);
 }

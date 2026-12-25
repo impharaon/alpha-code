@@ -43,18 +43,6 @@ pub fn done(message: Message) -> Node {
     Node::Notice { key: "app/window-notice", message: message.key() }
 }
 
-/// What home asks above the chat nothing was said in yet.
-pub const GREETING_KEY: &str = "home/greeting";
-
-/// `page` with the greeting at its top. It stays the same page, so its composer keeps the focus and what is
-/// typed while the greeting goes.
-pub fn greeted(mut page: Node) -> Node {
-    if let Node::Column { children, .. } = &mut page {
-        children.insert(0, Node::Heading { key: GREETING_KEY, message: Message::HomeGreeting.key() });
-    }
-    page
-}
-
 /// Why a window's press failed, in words that name what to do next. Failures the user gets out of in the
 /// same way share theirs.
 fn window_error(error: &HostError) -> Message {

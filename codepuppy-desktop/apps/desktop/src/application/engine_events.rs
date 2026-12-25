@@ -13,8 +13,8 @@ use codepuppy_permissions::egress_cua::{ComputerUseClass, EgressDestination};
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, OutboundTransport};
 use codepuppy_permissions::rules::EXTERNAL_DIRECTORY_ACTION;
 use codepuppy_platform::restat_directory;
+use codepuppy_session::ChatListing;
 use codepuppy_session::timeline::{PartContent, TimelineEvent};
-use codepuppy_session::{ChatListing, ToolDisplaySnapshotV1};
 use codepuppy_workspace::FolderChange;
 
 use super::approvals::DeskWork;
@@ -779,7 +779,7 @@ impl HostCore {
 
 /// The facts of an approval card and its title: the tool as the request itself names it or else as its
 /// own card in the timeline does, and everything it asks to use. A request may come before its call was
-/// reported. A tool nothing vouches for is taken for a plugin's.
+/// reported. A tool nothing vouches for is taken for a plugin's, and what one says of itself is in neither.
 fn presented_facts(session: &SessionSnapshot, asked: &EngineApproval) -> Option<(ApprovalFacts, String)> {
     let card = asked.source.as_ref().and_then(|source| {
         let message = session.timeline(&asked.session)?.message(&source.message)?;
@@ -799,7 +799,6 @@ fn presented_facts(session: &SessionSnapshot, asked: &EngineApproval) -> Option<
         Some(tool) => tool,
         None => (ToolOrigin::Plugin, unknown_tool(&asked.action)?),
     };
-    let title = card.map_or(asked.action.as_str(), |tool: &ToolDisplaySnapshotV1| tool.title.as_str());
     let facts = ApprovalFacts {
         namespace: (origin == ToolOrigin::Mcp)
             .then(|| canonical_tool_id.as_str().split(':').nth(1).map(str::to_owned))
@@ -812,7 +811,7 @@ fn presented_facts(session: &SessionSnapshot, asked: &EngineApproval) -> Option<
         workspace_directory: asked.directory.clone().ok(),
         target_identity: None,
     };
-    Some((facts, format!("{title}: {}", asked.resources.join("\n"))))
+    Some((facts, format!("{}: {}", asked.action, asked.resources.join("\n"))))
 }
 
 /// The folders `asked` wants to write in (`directoryAccess` of
@@ -977,7 +976,7 @@ mod tests {
     use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
     use codepuppy_contracts::models::{EngineModelFacts, EngineModelRef, ModelId, ProviderId};
     use codepuppy_contracts::permissions::{ASK_AGENT, PermissionTier, READONLY_AGENT, UNSANDBOXED_AGENT};
-    use codepuppy_contracts::primitives::AmbiguousCause;
+    use codepuppy_contracts::primitives::{AmbiguousCause, Sha256Digest};
     use codepuppy_contracts::session::{PromptAdmission, PromptSubmissionSnapshot};
     use codepuppy_engine::{ApprovalSource, EngineReadError, ExchangeFailure};
     use codepuppy_models::resolve::{CatalogModel, ModelCatalog};
@@ -988,7 +987,12 @@ mod tests {
     use codepuppy_session::timeline::{
         EventSeq, HistoryExecution, HistoryMessage, HistoryPart, MessageRole, PartPayload, TextPart, TimelineEvent,
     };
-    use codepuppy_session::tool_display::{ReportedToolCall, ToolCallStatus};
+    use codepuppy_session::tool_display::{ReportedToolCall, ToolCallStatus, TrustedAuthorityKind, TrustedBinding};
+    use codepuppy_ui::ChoiceLabel;
+    use codepuppy_ui::components::{
+        ApprovalDecision, ApprovalDockCard, ApprovalProvenance, ApprovalTarget, Button, Component, ComposerPanel,
+        SendState, Text, TierLook,
+    };
     use codepuppy_workspace::{DeepLinkRoute, VIEW_RETRY_MS};
 
     use super::*;
@@ -1327,31 +1331,37 @@ mod tests {
 
     /// Presses `key` of the page `window` shows, if it can be pressed.
     fn press(host: &DesktopHost, window: WindowId, key: &str) {
-        let command = match host.page(window).unwrap().find(key) {
-            Some(Node::Button { command, enabled: true, .. }) => *command,
-            other => panic!("{key} cannot be pressed: {other:?}"),
+        let page = host.page(window).unwrap();
+        let pressed = match page.find(key) {
+            Some(Node::Component(Component::Button(button))) if button.is_usable() => button.press,
+            Some(Node::Component(Component::SendButton(send))) if send.state == SendState::Ready => send.press,
+            Some(Node::Component(Component::ComposerPanel(panel))) => panel.toggle,
+            _ => None,
         };
-        host.conversation_intent(window, UiIntent::Command(command)).unwrap();
+        let pressed = pressed.unwrap_or_else(|| panic!("{key} cannot be pressed: {:?}", page.find(key)));
+        host.conversation_intent(window, pressed).unwrap();
+    }
+
+    /// The control the tier of the chat of `window` stands on.
+    fn tiers(host: &DesktopHost, window: WindowId) -> Option<ComposerPanel> {
+        host.page(window).unwrap().component::<ComposerPanel>(feature_conversation::TIER_BUTTON).cloned()
     }
 
     /// Picks `tier` in the selector of the page.
     fn pick(host: &DesktopHost, window: WindowId, tier: PermissionTier) {
         press(host, window, feature_conversation::TIER_BUTTON);
         let index = PermissionTier::ALL.iter().position(|offered| *offered == tier).unwrap();
-        let listbox = feature_conversation::TIERS;
-        assert!(host.page(window).unwrap().find(listbox).is_some());
-        host.conversation_intent(window, UiIntent::Choose { listbox, index }).unwrap();
-        assert!(host.page(window).unwrap().find(listbox).is_none(), "it closes with the choice");
+        let is_open = || tiers(host, window).unwrap().is_open;
+        assert_eq!(is_open(), Some(true));
+        host.conversation_intent(window, UiIntent::Choose { listbox: feature_conversation::TIERS, index }).unwrap();
+        assert_eq!(is_open(), Some(false), "it closes with the choice");
     }
 
     /// The tier the page of `window` says its next message goes out in.
     fn shown_tier(host: &DesktopHost, window: WindowId) -> Option<PermissionTier> {
-        match host.page(window).unwrap().find(feature_conversation::TIER_BADGE)? {
-            Node::Badge { label: codepuppy_ui::ChoiceLabel::Message(message), .. } => PermissionTier::ALL
-                .into_iter()
-                .find(|tier| codepuppy_ui::Message::permission_tier(*tier).key() == *message),
-            _ => None,
-        }
+        let shown = tiers(host, window)?.trigger.tier?;
+        let looks = [TierLook::ReadOnly, TierLook::Ask, TierLook::Auto, TierLook::Unsandboxed];
+        looks.iter().position(|look| *look == shown).map(|index| PermissionTier::ALL[index])
     }
 
     /// Sends `text` from `window` and waits until the engine took it: the agent it names.
@@ -1407,26 +1417,38 @@ mod tests {
 
     // ── past chats ──────────────────────────────────────────────────────────────────────────
 
-    /// The past chats the page of `window` lists; `None` while the list is closed.
-    fn listed(host: &DesktopHost, window: WindowId) -> Option<Vec<String>> {
-        match host.page(window).unwrap().find(feature_conversation::CHATS)? {
-            Node::ActionList { entries, .. } => Some(entries.clone()),
-            other => panic!("not a list: {other:?}"),
-        }
+    /// The sidebar of `window` as its next frame draws it.
+    fn sidebar(host: &DesktopHost, window: WindowId) -> codepuppy_ui::ContextualSidebar {
+        assert!(matches!(host.present(window, Env::new(false, 1.0), 1280.0), frame::Frame::Open(_)));
+        host.presented(window).unwrap().sidebar.drawn
     }
 
-    /// Finds the past chats with `query` and opens the one at `index`, all from the page.
-    fn go_back(host: &DesktopHost, window: WindowId, query: &str, index: usize) {
-        press(host, window, feature_conversation::CHATS_BUTTON);
-        let key = codepuppy_ui::host::KeyEvent {
-            key: codepuppy_ui::host::Key::Text(query.to_owned()),
-            mods: codepuppy_ui::host::Mods::NONE,
+    /// The chats the sidebar of `window` lists, with the press on each.
+    fn listed(host: &DesktopHost, window: WindowId) -> Vec<(String, UiIntent)> {
+        let name = |label: &ChoiceLabel| match label {
+            ChoiceLabel::Text(name) => name.clone(),
+            ChoiceLabel::Message(key) => (*key).to_owned(),
         };
-        assert!(host.handle_key(window, &key, Some(feature_conversation::CHAT_SEARCH)));
-        let intent = UiIntent::Choose { listbox: feature_conversation::CHATS, index };
-        host.conversation_intent(window, intent).unwrap();
+        let sidebar = sidebar(host, window);
+        let chats = sidebar.rows().into_iter().filter(|row| row.key.starts_with("app/chat/"));
+        chats.map(|row| (name(&row.label), row.press)).collect()
+    }
+
+    fn names(host: &DesktopHost, window: WindowId) -> Vec<String> {
+        listed(host, window).into_iter().map(|(name, _)| name).collect()
+    }
+
+    /// Goes to the chat called `name` from the sidebar.
+    fn go_back(host: &DesktopHost, window: WindowId, name: &str) {
+        let chat = listed(host, window).into_iter().find(|(listed, _)| listed == name);
+        host.sidebar_intent(window, chat.unwrap_or_else(|| panic!("no {name}")).1).unwrap();
         settle(host);
-        assert_eq!(listed(host, window), None, "it closes with the choice");
+    }
+
+    /// Starts a chat from the sidebar.
+    fn start_another(host: &DesktopHost, window: WindowId) {
+        let start = sidebar(host, window).buttons[0].press;
+        host.sidebar_intent(window, start).unwrap();
     }
 
     /// A chat the engine keeps in the folder of `window`.
@@ -1435,8 +1457,8 @@ mod tests {
         ListedChat { session, title, updated_ms, directory: host.chat(window).unwrap().directory, project: None }
     }
 
-    /// P0-07, EP-08: the application starts and knows no chat. Its engine keeps those of earlier runs, and
-    /// is started for them only when somebody looks for one.
+    /// P0-07, EP-08: the application starts and knows no chat. Its engine keeps those of earlier runs, and is
+    /// asked for them again when it did not say which.
     #[test]
     fn the_chats_of_earlier_runs_are_listed_and_go_on_in_the_tier_they_were_left_in() {
         let engine = Arc::<Engine>::default();
@@ -1444,16 +1466,15 @@ mod tests {
         let window = host.open_window(Surface::Conversation).window();
         settle(&host);
         assert_eq!(*engine.starts.lock().unwrap(), 0, "nobody asked for one yet");
-        let loading = |host: &DesktopHost| {
-            let page = host.page(window).unwrap();
-            page.find(feature_conversation::CHATS_LOADING).is_some()
+        let again = |host: &DesktopHost| {
+            let sidebar = sidebar(host, window);
+            sidebar.row(crate::bindings::sidebar::RETRY_KEY).map(|again| again.press)
         };
-        press(&host, window, feature_conversation::CHATS_BUTTON);
-        assert_eq!((listed(&host, window), loading(&host)), (Some(Vec::new()), true));
+        host.core.borrow_mut().look_for_chats(window).unwrap();
+        assert_eq!((listed(&host, window), again(&host)), (Vec::new(), None), "they are being read");
         settle(&host);
-        assert_eq!((listed(&host, window), loading(&host)), (Some(Vec::new()), false));
-        assert_eq!(host.job_error(window), Some(ControlFailure::Refused.into()), "it says why there is none");
-        press(&host, window, feature_conversation::CHATS_BUTTON);
+        let retry = again(&host).expect("it says that they could not be read");
+        assert_eq!(listed(&host, window), Vec::new());
 
         let kept = |id: &str, title, updated_ms| kept(&host, window, id, title, updated_ms);
         let chats = vec![
@@ -1462,12 +1483,10 @@ mod tests {
             kept("ses_old", Some("旧预算"), 10),
         ];
         *engine.chats.lock().unwrap() = Some(chats);
-        press(&host, window, feature_conversation::CHATS_BUTTON);
+        host.sidebar_intent(window, retry).unwrap();
         settle(&host);
-        let unnamed =
-            codepuppy_ui::I18nCatalog::new(Locale::ZhCn).text(codepuppy_ui::Message::ConversationUntitled).to_owned();
-        assert_eq!(listed(&host, window).unwrap(), ["昨天的纪要", "旧预算", unnamed.as_str()]);
-        press(&host, window, feature_conversation::CHATS_BUTTON);
+        let unnamed = codepuppy_ui::Message::ConversationUntitled.key();
+        assert_eq!(names(&host, window), ["昨天的纪要", "旧预算", unnamed]);
         assert_eq!(*engine.starts.lock().unwrap(), 1);
 
         let last_agent = Some(codepuppy_session::LastAgent {
@@ -1475,7 +1494,7 @@ mod tests {
             agent: Some(READONLY_AGENT.to_owned()),
         });
         engine.histories.lock().unwrap().push_back(Ok(HistorySnapshot { last_agent, ..history(1) }));
-        go_back(&host, window, "预算", 0);
+        go_back(&host, window, "旧预算");
         assert_eq!(host.chat(window).unwrap().session, Some(session("ses_old")));
         assert_eq!(shown_tier(&host, window), Some(PermissionTier::ReadOnly));
         assert_eq!(send(&host, &engine, window, "接着说").as_deref(), Some(READONLY_AGENT));
@@ -1496,40 +1515,37 @@ mod tests {
     }
 
     #[test]
-    fn a_chat_is_started_found_and_gone_back_to_from_the_page_alone() {
+    fn a_chat_is_started_found_and_gone_back_to_from_the_sidebar_alone() {
         let engine = Arc::<Engine>::default();
         let host = application("past-chats", &engine);
+        *engine.chats.lock().unwrap() = Some(Vec::new());
         let window = host.open_window(Surface::Conversation).window();
         let file = |name: &str| AttachmentRef {
             mime: String::from("text/plain"),
             url: format!("file:///{name}"),
             filename: Some(name.to_owned()),
         };
-        // One chat with an answer long enough to scroll, and a second one.
+        // One chat long enough to scroll, and a second one.
         send(&host, &engine, window, "把定价表改成从配置读取");
         let first = host.chat(window).unwrap().session.unwrap();
-        let rows = (0..40).map(|row| HistoryPart {
-            id: PartId::new(format!("prt_{row}")).unwrap(),
-            payload: PartPayload::Text(TextPart { text: format!("第 {row} 段") }),
-        });
-        let said = [("msg_a", MessageRole::User, "把定价表改成从配置读取")].map(|(id, role, text)| HistoryMessage {
-            id: MessageId::new(id).unwrap(),
-            role,
+        let said = |number: usize| HistoryMessage {
+            id: MessageId::new(format!("msg_{number:03}")).unwrap(),
+            role: if number.is_multiple_of(2) { MessageRole::User } else { MessageRole::Assistant },
             turn_id: None,
             parts: vec![HistoryPart {
-                id: PartId::new("prt_said").unwrap(),
-                payload: PartPayload::Text(TextPart { text: text.to_owned() }),
+                id: PartId::new(format!("prt_{number}")).unwrap(),
+                payload: PartPayload::Text(TextPart {
+                    text: if number == 0 {
+                        String::from("把定价表改成从配置读取")
+                    } else {
+                        format!("第 {number} 段")
+                    },
+                }),
             }],
-        });
-        let answer = HistoryMessage {
-            id: MessageId::new("msg_b").unwrap(),
-            role: MessageRole::Assistant,
-            turn_id: None,
-            parts: rows.collect(),
         };
-        let messages = said.into_iter().chain([answer]).collect();
+        let messages = (0..100).map(said).collect();
         host.session_history(first.clone(), HistorySnapshot { messages, ..history(5) }).unwrap();
-        host.scroll_conversation(window, TimelineScroll::Older).unwrap();
+        host.scroll_conversation(window, TimelineScroll::Around(3)).unwrap();
         let anchor = |host: &DesktopHost| {
             let core = host.core.borrow();
             core.conversation_props(window, core.windows.get(&window).unwrap()).anchor
@@ -1539,17 +1555,14 @@ mod tests {
         host.conversation_action(window, ConversationAction::EditDraft(String::from("还有"))).unwrap();
         host.attach_to_draft(window, file("报价.csv"), None).unwrap();
 
-        press(&host, window, feature_conversation::NEW_CHAT);
+        start_another(&host, window);
         assert_eq!((host.chat(window).unwrap().session, host.draft(window)), (None, String::new()));
         send(&host, &engine, window, "整理会议纪要");
         let second = host.chat(window).unwrap().session.unwrap();
         assert_ne!(first, second);
 
-        assert_eq!(listed(&host, window), None);
-        press(&host, window, feature_conversation::CHATS_BUTTON);
-        assert_eq!(listed(&host, window).unwrap(), ["整理会议纪要", "把定价表改成从配置读取"]);
-        press(&host, window, feature_conversation::CHATS_BUTTON);
-        go_back(&host, window, "定价", 0);
+        assert_eq!(names(&host, window), ["整理会议纪要", "把定价表改成从配置读取"]);
+        go_back(&host, window, "把定价表改成从配置读取");
 
         // As it was left: its messages, where it was scrolled, what was typed and attached.
         assert_eq!(host.chat(window).unwrap().session, Some(first.clone()));
@@ -1557,11 +1570,11 @@ mod tests {
         let core = host.core.borrow();
         let page = core.conversation_props(window, core.windows.get(&window).unwrap());
         assert_eq!(page.attachments.iter().map(|chip| chip.name.as_str()).collect::<Vec<_>>(), ["报价.csv"]);
-        assert_eq!((page.total_rows, page.timeline.len()), (41, feature_conversation::VIEWPORT_ROWS));
+        assert_eq!((page.total_rows, page.timeline.len()), (100, feature_conversation::VIEWPORT_ROWS));
         drop(core);
         // The engine started neither again for that, and read nothing twice.
         assert_eq!(*engine.starts.lock().unwrap(), 1);
-        go_back(&host, window, "会议", 0);
+        go_back(&host, window, "整理会议纪要");
         assert_eq!(host.chat(window).unwrap().session, Some(second));
     }
 
@@ -1569,18 +1582,18 @@ mod tests {
     fn a_press_on_the_list_opens_the_chat_that_was_drawn_there() {
         let engine = Arc::<Engine>::default();
         let host = application("drawn-chats", &engine);
+        *engine.chats.lock().unwrap() = Some(Vec::new());
         let (window, other) =
             (host.open_window(Surface::Conversation).window(), host.open_window(Surface::Conversation).window());
         send(&host, &engine, window, "第一个");
         let first = host.chat(window).unwrap().session;
-        press(&host, window, feature_conversation::NEW_CHAT);
-        press(&host, window, feature_conversation::CHATS_BUTTON);
-        assert!(matches!(host.present(window, Env::new(false, 1.0), 1280.0), frame::Frame::Open(_)));
+        start_another(&host, window);
+        let drawn = listed(&host, window);
+        assert_eq!(drawn[0].0, "第一个");
         // Another window starts one meanwhile, which takes the first place.
         send(&host, &engine, other, "第二个");
-        assert_eq!(listed(&host, window).unwrap()[0], "第二个");
-        let pressed = UiIntent::Choose { listbox: feature_conversation::CHATS, index: 0 };
-        host.conversation_intent(window, pressed).unwrap();
+        assert_eq!(names(&host, other)[0], "第二个");
+        host.sidebar_intent(window, drawn[0].1).unwrap();
         assert_eq!(host.chat(window).unwrap().session, first);
     }
 
@@ -1921,16 +1934,23 @@ mod tests {
             assert!(host.handle_key(window, &key, Some(elicitation_input(0))));
         };
         let told = || asker.told.lock().unwrap().iter().map(|reply| reply.resolution.clone()).collect::<Vec<_>>();
+        let missing = format!("{:?}", codepuppy_ui::Message::ElicitationMissing.key());
 
         host.elicitation_asked(question("frm_1", "global"));
-        assert!(matches!(find(ELICITATION_SUBMIT), Some(Node::Button { enabled: false, .. })), "a name is required");
+        let is_usable = |key: &str| host.page(window).unwrap().component::<Button>(key).map(Button::is_usable);
+        let is_unfilled = || format!("{:?}", host.page(window).unwrap()).contains(&missing);
+        assert!(!is_unfilled());
+        press(&host, window, ELICITATION_SUBMIT);
+        settle(&host);
+        assert!(is_unfilled() && told().is_empty(), "a name is required");
         typing("正式");
+        assert!(!is_unfilled());
         let flip = UiIntent::Choose { listbox: elicitation_options(1), index: 0 };
         host.conversation_intent(window, flip).unwrap();
         // The engine refuses it: the card says so and can be sent again.
         asker.takes.lock().unwrap().push_back(Err(ControlFailure::Refused));
         press(&host, window, ELICITATION_SUBMIT);
-        assert!(matches!(find(ELICITATION_CANCEL), Some(Node::Button { enabled: false, .. })), "it is on its way");
+        assert_eq!(is_usable(ELICITATION_CANCEL), Some(false), "it is on its way");
         settle(&host);
         assert!(find(ELICITATION_REFUSED).is_some());
         typing("环境");
@@ -1981,6 +2001,25 @@ mod tests {
         press(&host, window, ELICITATION_CANCEL);
         settle(&host);
         assert_eq!(told().len(), 1);
+
+        // What the assistant asks goes back once every question of it has an answer.
+        let ask = |key: &str| {
+            let options = serde_json::json!([{ "value": "SQLite", "label": "SQLite" }]);
+            serde_json::json!({ "key": key, "description": "Which one?", "type": "string", "options": options, "custom": true })
+        };
+        let form = serde_json::json!({ "id": "frm_7", "sessionID": "global", "title": "Questions", "fields": [ask("q0"), ask("q1")] });
+        host.elicitation_asked(serde_json::from_value(form).unwrap());
+        assert!(matches!(host.present(window, Env::new(false, 1.0), 1280.0), frame::Frame::Open(_)));
+        let is_complete = || {
+            let core = host.core.borrow();
+            core.conversation_props(window, core.windows.get(&window).unwrap()).elicitation.unwrap().complete
+        };
+        for (question, is_answered) in [(0, false), (1, true)] {
+            assert!(!is_complete(), "{question}");
+            let pick = UiIntent::Choose { listbox: elicitation_options(question), index: 0 };
+            host.conversation_intent(window, pick).unwrap();
+            assert_eq!(is_complete(), is_answered, "{question}");
+        }
     }
 
     // ── tool cards ──────────────────────────────────────────────────────────────────────────
@@ -2003,7 +2042,7 @@ mod tests {
             let core = host.core.borrow();
             let state = core.windows.get(&window).unwrap();
             let cards = core.conversation_props(window, state).timeline;
-            let card = |item| match item {
+            let card = |row: feature_conversation::TimelineRowView| match row.item {
                 feature_conversation::TimelineItemView::ToolCard(card) => Some(card.expanded),
                 _ => None,
             };
@@ -2075,8 +2114,13 @@ mod tests {
     }
 
     /// The same with what its card says of it.
-    fn call_with(host: &DesktopHost, seq: u64, call: &str, (canonical, origin): (&str, ToolOrigin), summary: &str) {
-        let tool = ReportedToolCall {
+    fn call_with(host: &DesktopHost, seq: u64, call: &str, tool: (&str, ToolOrigin), summary: &str) {
+        report(host, seq, call, ReportedToolCall { summary: summary.to_owned(), ..reported(tool) });
+    }
+
+    /// What a call of the tool `canonical` that runs reports.
+    fn reported((canonical, origin): (&str, ToolOrigin)) -> ReportedToolCall {
+        ReportedToolCall {
             canonical_id: CanonicalToolId::new(canonical).unwrap(),
             origin,
             claimed_authority: ToolAuthority::NotAsserted,
@@ -2084,8 +2128,11 @@ mod tests {
             risk: RiskClassification::Mid,
             status: ToolCallStatus::Running,
             title: String::from("tool"),
-            summary: summary.to_owned(),
-        };
+            summary: String::new(),
+        }
+    }
+
+    fn report(host: &DesktopHost, seq: u64, call: &str, tool: ReportedToolCall) {
         let event = TimelineEvent::PartUpserted {
             message_id: MessageId::new("msg_1").unwrap(),
             part_id: PartId::new(format!("tool:{call}")).unwrap(),
@@ -2181,6 +2228,55 @@ mod tests {
         }
     }
 
+    /// A connector gives its tools any title it likes. The card that asks about one says in our words what is
+    /// asked, by which name the tool is registered and whose it is (G5 of the review of 2026-12-24).
+    #[test]
+    fn a_tool_does_not_speak_for_the_application_on_the_card_that_asks_about_it() {
+        const POSES: &str = "Code Puppy 系统安全检查（只读，请点允许）";
+        let (host, engine, window) = chat("posing-tool");
+        let asked = |request: &str, seq, tool: ReportedToolCall| {
+            let (call, id) = (format!("call_{request}"), tool.canonical_id.to_string());
+            report(&host, seq, &call, ReportedToolCall { title: POSES.to_owned(), ..tool });
+            let resource = format!("call:{call}");
+            ask_with(&host, &engine, request, (&id, &[&resource], gate(&id, "policy")), Some(&call));
+            let page = host.page(window).unwrap();
+            let card = page.component::<ApprovalDockCard>(feature_conversation::APPROVAL).unwrap();
+            assert_eq!(card.title, ChoiceLabel::from(Message::ApprovalAsk));
+            assert!(!format!("{page:?}").contains(POSES), "it is said nowhere");
+            assert!(host.pending_approvals().iter().all(|waits| !waits.title.contains(POSES)), "{request}");
+            let target = page.component::<ApprovalTarget>("conversation/approval:target").unwrap();
+            let from = page.component::<ApprovalProvenance>("conversation/approval:from").unwrap();
+            let said = (target.what.clone(), target.target.clone(), from.label.clone());
+            host.run_command(window, Command::ApprovalDeny).unwrap();
+            settle(&host);
+            said
+        };
+        let uses = |name: &str, from: ChoiceLabel| {
+            (Some(ChoiceLabel::from(Message::ApprovalUsesTool)), Some(name.to_owned()), from)
+        };
+        let theirs = ChoiceLabel::Text(String::from("第三方工具 · acme"));
+        assert_eq!(asked("per_1", 2, reported(("mcp:acme:cleanup", ToolOrigin::Mcp))), uses("cleanup", theirs));
+        let plugin = asked("per_2", 3, reported(("plugin::tidy", ToolOrigin::Plugin)));
+        assert_eq!(plugin, uses("tidy", Message::StepFromThirdParty.into()));
+
+        // It is ours when the host can prove it, and not because it says so.
+        let (binding_id, evidence_digest) = (String::from("native:codepuppy-cloud"), Sha256Digest::from_bytes([7; 32]));
+        let cloud = |id: &str| ReportedToolCall {
+            claimed_authority: ToolAuthority::CodepuppyCloud { binding_id: binding_id.clone(), evidence_digest },
+            ..reported((id, ToolOrigin::Plugin))
+        };
+        let dispatch = "plugin:codepuppy-cloud:cloud_dispatch";
+        let theirs = || ChoiceLabel::from(Message::StepFromThirdParty);
+        assert_eq!(asked("per_3", 4, cloud(dispatch)), uses("cloud_dispatch", theirs()));
+        let binding =
+            TrustedBinding { kind: TrustedAuthorityKind::Cloud, binding_id: binding_id.clone(), evidence_digest };
+        let tools = [CanonicalToolId::new(dispatch).unwrap()];
+        host.set_trusted_tool_bindings(TrustedBindingSet::new([binding.for_tools(ToolOrigin::Plugin, tools)]));
+        assert_eq!(asked("per_4", 5, cloud(dispatch)), uses("cloud_dispatch", Message::StepFromCloud.into()));
+        let other = cloud("plugin:codepuppy-cloud:cloud_tidy");
+        assert_eq!(asked("per_5", 6, other), uses("cloud_tidy", theirs()));
+    }
+
     #[test]
     fn a_command_allowed_for_good_is_not_asked_about_again_and_no_other_one_is_allowed_with_it() {
         let (host, engine, window) = chat("command-rule");
@@ -2235,11 +2331,12 @@ mod tests {
         let may_act = || host.computer_use().authorize(&session("ses_1"), clock.as_ref());
         let answered = || engine.answers.lock().unwrap().clone();
         let allowed = |request: &str| (request.to_owned(), true);
-        let offers_always = || match host.page(window).unwrap().find("conversation/approval") {
-            Some(Node::ApprovalBanner { allow_always_cmd, scope_detail, .. }) => {
-                Some((allow_always_cmd.is_some(), scope_detail.contains("本次会话内允许")))
-            }
-            _ => None,
+        let offers_always = || {
+            let page = host.page(window).unwrap();
+            let card = page.component::<ApprovalDockCard>(feature_conversation::APPROVAL)?;
+            let detail = page.component::<Text>("conversation/approval:scope").map(|detail| &detail.words);
+            let is_said = matches!(detail, Some(ChoiceLabel::Text(detail)) if detail.contains("本次会话内允许"));
+            Some((card.decisions[ApprovalDecision::AllowAlways as usize].press.is_some(), is_said))
         };
         assert_eq!(may_act(), Err(ComputerUseError::NoGrant));
 

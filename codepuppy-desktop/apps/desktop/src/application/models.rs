@@ -1202,6 +1202,12 @@ impl HostCore {
         }
     }
 
+    /// The built-in providers and whether each has a key; none before the account is known.
+    pub(super) fn byok_rows(&self) -> Vec<feature_models::ByokProviderRow> {
+        let keyed = self.start.account_known().then_some(&self.models.catalog.local_keyed_byok_providers);
+        keyed.map(|keyed| models_binding::byok_rows(keyed)).unwrap_or_default()
+    }
+
     pub(super) fn models_props(
         &self,
         window: WindowId,
@@ -1220,9 +1226,8 @@ impl HostCore {
             if self.waits_to_send(window) { Some(SendNotice::Held) } else { stopped_send(state, models) },
         );
         // The picker searches with the window's query.
-        let keyed = self.start.account_known().then_some(&self.models.catalog.local_keyed_byok_providers);
         props.picker = state.summary.picker_open.then(|| feature_models::PickerProps {
-            byok_providers: keyed.map(|keyed| models_binding::byok_rows(keyed)).unwrap_or_default(),
+            byok_providers: self.byok_rows(),
             form: state.parts.models().form.clone(),
             is_custom_damaged: self.models.custom.list == CustomListState::Damaged,
             ..models_binding::picker_props(models, &state.parts.models().picker_query)

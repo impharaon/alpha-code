@@ -87,7 +87,7 @@ pub use widgets::{
     BannerRole, action_button, choice_pill, info_banner, press_scope, status_badge, switch_control, text_preview_box,
 };
 
-use codepuppy_contracts::entities::{A11yNodeKey, CommandId, I18nKey, IdError, RiskClassification};
+use codepuppy_contracts::entities::{A11yNodeKey, CommandId, I18nKey, IdError};
 use components::{Component, Fact, NodeKey};
 use rune_headless::list_nav::{NavAction, NavPolicy};
 use rune_headless::{RovingFocus, RovingOutcome};
@@ -317,19 +317,6 @@ pub enum Node {
         placeholder_message: &'static str,
         editable: bool,
     },
-    /// The non-modal approval bar anchored under the conversation (#1478). It never traps focus
-    /// or makes the page inert, so the timeline, files and tabs stay usable while it is shown.
-    /// It carries the request's risk badge (#1314) and the answer buttons; a press arrives as the
-    /// named command. Escape is decided by [`handle_approval_escape`].
-    ApprovalBanner {
-        key: &'static str,
-        title: String,
-        scope_detail: String,
-        risk: RiskClassification,
-        allow_once_cmd: &'static str,
-        allow_always_cmd: Option<&'static str>,
-        deny_cmd: &'static str,
-    },
     /// The mounted window of a long list (`role="list"`). `items` are the rows from
     /// `viewport_start` on; each row announces its place among `total_count`.
     VirtualList {
@@ -440,7 +427,6 @@ impl Node {
             | Self::Tabs { key, .. }
             | Self::Badge { key, .. }
             | Self::TextInput { key, .. }
-            | Self::ApprovalBanner { key, .. }
             | Self::VirtualList { key, .. }
             | Self::ActionList { key, .. }
             | Self::Code { key, .. }
@@ -465,11 +451,7 @@ impl Node {
             Self::Switch { .. } => Role::Switch,
             Self::Listbox { .. } => Role::Listbox,
             Self::Textbox { .. } | Self::TextInput { .. } => Role::Textbox,
-            Self::Row { .. }
-            | Self::Section { .. }
-            | Self::Sidebar(_)
-            | Self::ApprovalBanner { .. }
-            | Self::NativeRegion { .. } => Role::Group,
+            Self::Row { .. } | Self::Section { .. } | Self::Sidebar(_) | Self::NativeRegion { .. } => Role::Group,
             Self::Tabs { .. } => Role::TabList,
             Self::Badge { .. } => Role::Status,
             Self::VirtualList { .. } | Self::ActionList { .. } | Self::Diff { .. } => Role::List,
@@ -601,11 +583,6 @@ impl Node {
             Self::TextInput { label_message, placeholder_message, .. } => {
                 check_message(label_message)?;
                 check_message(placeholder_message)
-            }
-            Self::ApprovalBanner { allow_once_cmd, allow_always_cmd, deny_cmd, .. } => {
-                check_command(allow_once_cmd)?;
-                allow_always_cmd.map_or(Ok(()), check_command)?;
-                check_command(deny_cmd)
             }
             Self::VirtualList { label_message, total_count, viewport_start, items, .. } => {
                 check_message(label_message)?;

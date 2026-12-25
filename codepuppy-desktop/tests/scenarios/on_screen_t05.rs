@@ -36,13 +36,14 @@ use std::time::{Duration, Instant};
 
 use candidate::*;
 use codepuppy_contracts::layout::BuildChannel;
+use codepuppy_desktop::bindings::sidebar::{NEW_CHAT_KEY, chat_key};
 use codepuppy_desktop::waiting::{QUIT, WaitingWindow};
 use codepuppy_desktop::{Surface, WindowShell};
 use codepuppy_platform::{HandedLaunch, HostTarget, InstanceClaim, claim_instance, host_target};
 use codepuppy_ui::host::{ElementInfo, Env};
-use codepuppy_ui::{ColorMode, Locale, action_list_key};
+use codepuppy_ui::{ColorMode, Locale};
 use entrypoints::*;
-use feature_conversation::{CHATS, CHATS_BUTTON, COMPOSER, NEW_CHAT};
+use feature_conversation::COMPOSER;
 use production::CountingKeys;
 use screen::{CARETS, COMMAND_KEY, Picture, RETURN, Screen, Shown, Window};
 use serde_json::json;
@@ -296,13 +297,14 @@ impl Slice {
         self.keyboard_to_the_composer();
         self.window.writes(STAYS);
         self.window.until("the draft", |drawn| says(drawn, STAYS));
-        self.window.click(NEW_CHAT);
+        let chat = self.window.ask(|shell, _| shell.host().chat(shell.window()).unwrap().session.unwrap());
+        self.window.click(NEW_CHAT_KEY);
         self.window.until("a new chat", |drawn| !says(drawn, STAYS) && !says(drawn, ANSWER[0]));
         assert_eq!(self.draft(), "");
-        self.window.click(CHATS_BUTTON);
-        self.window.until("the past chats", |drawn| has(drawn, &action_list_key(CHATS, 0, "open")));
+        let row = chat_key(&chat);
+        self.window.until("the past chats", |drawn| has(drawn, &row));
         self.look("07-past-chats", Light);
-        self.window.click(&action_list_key(CHATS, 0, "open"));
+        self.window.click(&row);
         self.window.until("the draft", |drawn| says(drawn, STAYS) && says(drawn, ANSWER[2]));
         self.look("08-draft-stayed", Light);
 

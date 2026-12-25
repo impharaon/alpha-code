@@ -25,7 +25,7 @@ use codepuppy_desktop::bindings::dialog::{CANCEL_KEY, CONFIRM_KEY, NAME_KEY};
 use codepuppy_desktop::bindings::sidebar::{
     ARCHIVED_KEY, NEW_CHAT_KEY, RETRY_KEY, chat_key, chat_part_key, project_key, project_part_key,
 };
-use codepuppy_desktop::bindings::status::{GREETING_KEY, WINDOW_ERROR_KEY};
+use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
 use codepuppy_desktop::navigation::FIRST_PAGE;
 use codepuppy_desktop::windows::WINDOW_SIZE;
 use codepuppy_desktop::{DesktopHost, Place, Surface, WindowShell, headless_smoke, parse_arguments};
@@ -35,7 +35,7 @@ use codepuppy_ui::frame::{
 };
 use codepuppy_ui::host::{Env, Key, Mods, Runtime};
 use entrypoints::*;
-use feature_conversation::COMPOSER;
+use feature_conversation::{COMPOSER, GREETING};
 use feature_settings::SettingsSectionTab;
 use support::*;
 
@@ -424,7 +424,7 @@ fn the_first_page_is_home() {
 
     let host = world.start();
     let mut rt = window(&host, FIRST_PAGE, WINDOW_SIZE.0);
-    assert_eq!(text_of(&rt, GREETING_KEY).as_deref(), Some("What shall we work on?"));
+    assert_eq!(label_of(&rt, GREETING).as_deref(), Some("What shall we work on?"));
     assert!(element(&rt, SIDEBAR_KEY).is_some());
     fill(&mut rt, COMPOSER, "typed at home");
     assert_eq!(value(&rt, COMPOSER), "typed at home");
@@ -433,7 +433,7 @@ fn the_first_page_is_home() {
     fill(&mut rt, COMPOSER, "A first question");
     key(&mut rt, Key::Enter, Mods::CMD);
     until(&mut rt, "the turn", |_| world.engine.prompts_of("A first question") == 1);
-    assert!(element(&rt, GREETING_KEY).is_none(), "something was said");
+    assert!(element(&rt, GREETING).is_none(), "something was said");
     type_text(&mut rt, "and one more");
     assert_eq!(value(&rt, COMPOSER), "and one more", "the page moved, and the keys still go to the field");
 }
@@ -456,7 +456,7 @@ fn a_new_chat_is_one_shortcut_away_on_every_page() {
         key(&mut rt, Key::Command(pressed), mods);
         assert!(host.shows(id_of(&rt), Surface::Conversation), "from {page:?}");
         assert_eq!(host.chat(id_of(&rt)).unwrap().session, None);
-        assert!(element(&rt, GREETING_KEY).is_some());
+        assert!(element(&rt, GREETING).is_some());
         assert_eq!(label_of(&rt, &chat_key(&session)).as_deref(), Some(text));
         assert_eq!(host.open_windows().len(), 1, "it is the same window");
     }

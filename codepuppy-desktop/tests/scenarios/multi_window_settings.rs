@@ -293,6 +293,7 @@ fn the_committed_reasoning_preference_shows_and_hides_summaries_in_every_convers
     let shows = |rt: &mut Runtime<WindowShell>| {
         rt.invalidate();
         rt.frame(0.0);
+        unfold_steps(rt);
         let drawn = |text: &str| rt.elements().into_iter().any(|info| info.text.as_deref() == Some(text));
         assert!(drawn(ANSWER), "the answer is shown whatever the preference is");
         drawn(SUMMARY)

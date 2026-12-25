@@ -6,8 +6,8 @@
 //   the application has an arm that acts on it. No arm answers an action, or a choice inside one, with
 //   `HostError::NotConnected`; an answer that depends on the state (an adapter that is not there) stays allowed.
 // - surface-route: each `Surface` is drawn by the `view` of its own page and pressed into the use case of its own page.
-// - accessible-view, input-route: the pages are built of keyed `Node`s, a text box reaches a screen reader as a text
-//   input, and every place that takes typing takes keys, compositions and commits, without a file or the network.
+// - accessible-view, input-route: the pages are built of keyed `Node`s and components, a text box reaches a screen reader
+//   as a text input, and every place that takes typing takes keys, compositions and commits, without a file or the network.
 // - gate-test, proof: the test target is registered, runs by default, skips nothing and leaves no test early, and each
 //   part of PROOFS has a test of its own in it.
 // It reads tokens and small syntax trees, not types: a call is followed by its name, and what a called domain service
@@ -25,7 +25,7 @@ import {
   type RustToken,
 } from "./rules"
 import { type Expr, type Pattern, readBody, readValue } from "./rust-expr"
-import { lineOf, parseItems, pathResolver, type RustItem, walkModules } from "./rust-items"
+import { implHeader, lineOf, parseItems, pathResolver, type RustItem, walkModules } from "./rust-items"
 import { type Arm, armsOf, below, type Func, functionsOf, paramsOf, partsOf, pathsOf } from "./rust-walk"
 
 export type G8Rule = "feature-action" | "surface-route" | "accessible-view" | "input-route" | "gate-test" | "proof"
@@ -56,8 +56,9 @@ const ACTION = "FeatureAction"
 /** The actions no control and no key asks for: they are left of an older page and only tests send them. One that is
  *  asked for again has to go from this list. */
 const UNOFFERED: Partial<Record<Area, string[]>> = {
-  // The composer edits the draft both pages share, through the actions of the models page.
-  conversation: ["EditDraft"],
+  // The composer edits the draft both pages share, through the actions of the models page. A file is picked in the
+  // dialog of the system instead of being named, and the past chats are listed in the side bar.
+  conversation: ["EditDraft", "Attach", "ToggleChats"],
   // The font and endpoint fields arrive together as `ApplyText`.
   settings: ["SetFont", "SetEndpoint"],
 }
@@ -253,6 +254,15 @@ export function collectG8Violations(
     const found = resolve(file, offset, path)
     return found && found.length > 1 ? { crate: found[0]!, type: found.at(-2)!, name: found.at(-1)!, path: found } : undefined
   }
+  /** The components of codepuppy-ui by their full names, and whether each is a text box. Whatever makes one takes the key it is
+   *  drawn under first: `ChatPage::chat(ROOT, …)`. */
+  const components = new Map([crates.get("codepuppy-ui")].flatMap(ui => ui ? walkModules(ui.root) : []).flatMap(node =>
+    node.items.flatMap((item): Array<[string, boolean]> => {
+      const { trait, selfType } = item.kind === "impl" && item.body ? implHeader(node.tokens, item) : {}
+      if (trait?.at(-1) !== "Part" || !selfType) return []
+      const isBox = [...chainsIn(node.tokens, ...item.body!)].some(({ path }) => path.join("::") === "Role::Textbox")
+      return [[[rustIdent("codepuppy-ui"), ...node.path, selfType.at(-1)].join("::"), isBox]]
+    })))
   const appFunctions = walkModules(app.root).flatMap(functionsOf)
   const place = (one: Func) => at(one.node.file, one.node.tokens[one.item.head]?.offset)
 
@@ -435,9 +445,10 @@ export function collectG8Violations(
     }
     for (const one of [...asking, ...uses]) if (one.unread) report("feature-action", area, place(one), one.name + " cannot be read (" + one.unread + ")")
 
-    /** The actions asked for by a press, or by a key through what the input module calls of this page. */
+    /** The actions asked for by a press, by a key through what the input module calls of this page, or in the side bar. */
     const byKey = reachOf(typing, ownByName).filter(one => typing.includes(one) || own.includes(one))
-    const asked = new Set([...asking, ...byKey].flatMap(one => one.body ? [...below(one.body)].flatMap(expr => {
+    const beside = appFunctions.filter(one => one.node.path.join("::") === "application::sidebar")
+    const asked = new Set([...asking, ...byKey, ...beside].flatMap(one => one.body ? [...below(one.body)].flatMap(expr => {
       if (expr.kind !== "path" && expr.kind !== "struct") return []
       const name = expr.segments.at(-1)!
       const type = one.owner === ACTION && expr.segments[0] === "Self" ? ACTION : placed(one.node.file, expr.offset, expr.segments)?.type ?? ""
@@ -567,6 +578,18 @@ export function collectG8Violations(
         } else keyed += 1
       }
     }
+    /** The components the page makes, each with the key it is handed. */
+    const made = [...drawing].flatMap(one => [...one.body ? below(one.body) : []].flatMap(expr => {
+      if (expr.kind !== "call" || expr.callee.kind !== "path") return []
+      const component = resolve(one.node.file, expr.offset, expr.callee.segments)?.slice(0, -1) ?? []
+      const isBox = components.get(component.join("::"))
+      return isBox === undefined ? [] : [{ file: one.node.file, name: component.at(-1)!, isBox, offset: expr.offset, key: expr.args[0] }]
+    }))
+    for (const { file, name, offset, key } of made) {
+      if (key?.kind === "text" && !key.value.trim()) {
+        report("accessible-view", area, at(file, offset), name + " of feature-" + area + " has no key a screen reader or a test can name it by")
+      } else keyed += 1
+    }
     if (!keyed) report("accessible-view", area, place(views[0]!), "the view of feature-" + area + " builds no keyed Node")
 
     // ── its text boxes ──
@@ -575,6 +598,14 @@ export function collectG8Violations(
       const found = resolve(one.node.file, one.node.tokens[idx]!.offset ?? 0, path)
       return found?.[0] === ident ? [found.join("::"), "any"] : []
     })))
+    const typesIn = (kind: string, file: string, offset: number, key: Expr | undefined) => {
+      const known = key?.kind === "path" ? resolve(file, key.offset, key.segments) : undefined
+      // A key that is worked out is matched by the type that works it out, which is not followed here.
+      if (taught.has(known ? known.join("::") : "any")) return
+      report("input-route", area + "/" + (known?.at(-1) ?? kind), at(file, offset),
+        "the text box " + (known?.at(-1) ?? "with a computed key") + " of feature-" + area + " takes no typing: neither handle_key nor handle_ime asks for it")
+    }
+    for (const { file, name, isBox, offset, key } of made) if (isBox) typesIn(name, file, offset, key)
     for (const one of drawing) {
       for (const expr of one.body ? below(one.body) : []) {
         if (expr.kind !== "struct" || !isNode(one.node.file, expr.offset, expr.segments.slice(0, -1))) continue
@@ -582,12 +613,7 @@ export function collectG8Violations(
         const field = (name: string) => expr.fields.find(field => field.name === name)?.value
         const editable = field("editable")
         if (kind !== "Textbox" && (kind !== "TextInput" || !editable || isName(editable, "false"))) continue
-        const key = field("key")
-        const known = key?.kind === "path" ? resolve(one.node.file, key.offset, key.segments) : undefined
-        // A key that is worked out is matched by the type that works it out, which is not followed here.
-        if (taught.has(known ? known.join("::") : "any")) continue
-        report("input-route", area + "/" + (known?.at(-1) ?? kind), at(one.node.file, expr.offset),
-          "the text box " + (known?.at(-1) ?? "with a computed key") + " of feature-" + area + " takes no typing: neither handle_key nor handle_ime asks for it")
+        typesIn(kind, one.node.file, expr.offset, field("key"))
       }
     }
   }

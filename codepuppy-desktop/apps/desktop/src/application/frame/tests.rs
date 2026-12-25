@@ -12,7 +12,7 @@ use codepuppy_session::timeline::{
     TimelineEvent,
 };
 use codepuppy_session::tool_display::{ReportedToolCall, ToolCallStatus};
-use codepuppy_ui::components::Markdown;
+use codepuppy_ui::components::{ComposerSurface, Markdown, QuestionBubble, StepDetail, TurnStep};
 use feature_conversation::{ATTACHMENT_INPUT, COMPOSER, VIEWPORT_ROWS};
 use feature_settings::{FontSlot, GeneralToggle};
 
@@ -174,7 +174,7 @@ fn composing(typed: &str) -> Ime {
 fn what_one_window_alone_shows_is_drawn_in_no_other() {
     let acts: [Act; 16] = [
         ("look", |host, window| host.run_command(window, Command::ThemeToggle).unwrap()),
-        ("scroll", |host, window| host.scroll_conversation(window, TimelineScroll::Older).unwrap()),
+        ("scroll", |host, window| host.scroll_conversation(window, TimelineScroll::Around(0)).unwrap()),
         ("scroll back", |host, window| host.scroll_conversation(window, TimelineScroll::Latest).unwrap()),
         ("compose", |host, window| assert!(host.handle_ime(window, &composing("ni"), Some(COMPOSER)))),
         ("compose and take", |host, window| {
@@ -279,21 +279,29 @@ fn a_shared_change_is_drawn_in_every_window_that_shows_it() {
 
 // ── the rows in view ────────────────────────────────────────────────────────────────────────────
 
-/// The rows `page` shows: the place of the first among how many, and what each says.
-fn rows(page: &Node) -> (usize, usize, Vec<String>) {
-    let Some(Node::VirtualList { viewport_start, total_count, items, .. }) = page.find("conversation/timeline") else {
-        panic!("no timeline")
-    };
-    let said = |row: &Node| {
-        let Node::Column { children, .. } = row else { panic!("{row:?}") };
-        let text = children.iter().find_map(|child| match child {
-            Node::Text { text, .. } => Some(text.clone()),
-            Node::ActionList { entries, .. } => entries.first().cloned(),
-            other => <&Markdown>::try_from(other).ok().map(|answer| answer.text.clone()),
+/// The rows the page of `window` has: the place of the first among how many.
+fn place(host: &DesktopHost, window: WindowId) -> (usize, usize) {
+    let core = host.core.borrow();
+    let page = core.conversation_props(window, core.windows.get(&window).unwrap());
+    (page.first_row, page.total_rows)
+}
+
+/// What the turns on `page` say in the order they are drawn: the questions, what was done and the answers.
+fn turns(page: &Node) -> Vec<String> {
+    if let Ok(question) = <&QuestionBubble>::try_from(page) {
+        return vec![question.text.clone()];
+    }
+    if let Ok(answer) = <&Markdown>::try_from(page) {
+        return vec![answer.text.clone()];
+    }
+    if let Ok(step) = <&TurnStep>::try_from(page) {
+        let thought = step.detail.iter().find_map(|detail| match detail {
+            StepDetail::Thought(thought) => Some(thought.clone()),
+            _ => None,
         });
-        text.unwrap()
-    };
-    (*viewport_start, *total_count, items.iter().map(said).collect())
+        return step.object.clone().or(thought).into_iter().collect();
+    }
+    page.children().iter().flat_map(turns).collect()
 }
 
 /// What message `number` says.
@@ -302,109 +310,112 @@ fn said(number: usize) -> String {
 }
 
 /// Somebody reads an older part of a chat and writes there while the chat goes on, gets the history before
-/// it and loses messages: the rows in view, the open card and the composition stay as they are.
+/// it and loses messages: the turns on the page, the open card and the composition stay as they are.
 #[test]
 fn the_rows_in_view_stay_while_the_chat_goes_on_around_them() {
     let host = host("around");
     let (reader, follower) = (window_on(&host, "ses_1"), window_on(&host, "ses_1"));
-    host.session_history(session("ses_1"), history(1, (100..160).map(message).collect())).unwrap();
-    live(&host, "ses_1", 2, shell_call(120, "call_1"));
+    host.session_history(session("ses_1"), history(1, (100..400).map(message).collect())).unwrap();
+    live(&host, "ses_1", 2, shell_call(361, "call_1"));
     settle(&host, &[reader, follower]);
-    for _ in 0..2 {
-        host.scroll_conversation(reader, TimelineScroll::Older).unwrap();
-    }
+    assert_eq!(place(&host, reader), (236, 301), "from the question of the row that is 64 from the end");
+    host.scroll_conversation(reader, TimelineScroll::Around(0)).unwrap();
     let card = PartId::new("call_1").unwrap();
     host.conversation_action(reader, ConversationAction::ToggleToolCard(card)).unwrap();
     assert!(host.handle_ime(reader, &Ime::Commit(String::from("再看")), Some(COMPOSER)));
     assert!(host.handle_ime(reader, &composing("yi xia"), Some(COMPOSER)));
 
-    // Row 13 of 61: the messages 113 to 135 and the card of 120.
+    // Around message 336, which is first in view: the messages 312 to 375 and the call of 361.
     let in_view: Vec<String> =
-        (113..=120).map(said).chain([String::from("运行命令")]).chain((121..=135).map(said)).collect();
-    let mut written = draw(&host, reader);
-    assert_eq!(rows(&written), (13, 61, in_view.clone()));
-    let unchanged = |page: &Node| {
-        let card = format!("{:?}", page.find("conversation/timeline"));
-        assert!(card.contains("bun test"), "its card stays open");
-        let composer = page.find(COMPOSER).unwrap();
-        assert!(
-            matches!(composer, Node::Textbox { value, preedit: Some(open), .. } if value == "再看" && open == "yi xia")
-        );
+        (312..=360).map(said).chain([String::from("bun test")]).chain((361..=375).map(said)).collect();
+    let is_open = |page: &Node| page.component::<TurnStep>("conversation/item-call_1").unwrap().is_open;
+    let unchanged = || {
+        let page = draw(&host, reader);
+        assert_eq!(turns(&page), in_view);
+        assert_eq!(is_open(&page), Some(true), "its card stays open");
+        let composer = page.component::<ComposerSurface>(COMPOSER).unwrap();
+        assert_eq!((composer.value.as_str(), composer.preedit.as_deref()), ("再看", Some("yi xia")));
     };
-    unchanged(&written);
+    unchanged();
+    assert_eq!(place(&host, reader), (212, 301));
 
     // The answer grows and the next ones come: the reader stays, the other window follows them.
     let mut seq = 2;
-    for number in 160..170 {
+    for number in 400..410 {
         for _ in 0..3 {
             seq += 1;
             live(&host, "ses_1", seq, grows(number));
         }
         assert_eq!(stale(&host, &[reader, follower]), [true, true]);
-        written = draw(&host, reader);
-        assert_eq!(rows(&written), (13, 61 + number - 159, in_view.clone()), "{number}");
-        unchanged(&written);
-        let (start, total, newest) = rows(&draw(&host, follower));
-        assert_eq!((start + VIEWPORT_ROWS, newest.last().unwrap().as_str()), (total, "接着说接着说接着说"));
+        unchanged();
+        let total = 301 + number - 399;
+        assert_eq!(place(&host, reader), (212, total), "{number}");
+        assert_eq!(turns(&draw(&host, follower)).last().unwrap(), "接着说接着说接着说");
+        assert!((VIEWPORT_ROWS..=VIEWPORT_ROWS + 1).contains(&(total - place(&host, follower).0)), "{number}");
         assert_eq!(host.conversation_action(follower, ConversationAction::ToggleTiers), Ok(()));
     }
-    let closed = draw(&host, follower);
-    assert!(!format!("{closed:?}").contains("bun test"), "the card is open where it was opened");
+    assert_eq!(is_open(&draw(&host, follower)), Some(false), "the card is open where it was opened");
 
     // The history before it arrives. What was reported since stays after it.
-    host.session_history(session("ses_1"), history(1, (40..160).map(message).collect())).unwrap();
-    written = draw(&host, reader);
-    assert_eq!(rows(&written), (13 + 60, 131, in_view.clone()), "each row says its new place");
-    unchanged(&written);
+    host.session_history(session("ses_1"), history(1, (40..400).map(message).collect())).unwrap();
+    unchanged();
+    assert_eq!(place(&host, reader), (212 + 60, 371), "the rows have a new place");
 
-    // A message above goes, then the one the window is held by: it shows the newest rows again.
+    // A message above goes, then the one the window is held by: it shows the end again.
     let removed = |number: usize| TimelineEvent::MessageRemoved { message_id: message(number).id };
     live(&host, "ses_1", seq + 1, removed(50));
-    assert_eq!(rows(&draw(&host, reader)), (12 + 60, 130, in_view));
-    live(&host, "ses_1", seq + 2, removed(113));
-    let (start, total, _) = rows(&draw(&host, reader));
-    assert_eq!((start, total), (129 - VIEWPORT_ROWS, 129));
+    unchanged();
+    assert_eq!(place(&host, reader), (212 + 59, 370));
+    live(&host, "ses_1", seq + 2, removed(336));
+    assert_eq!(turns(&draw(&host, reader)).last().unwrap(), "接着说接着说接着说");
+    assert_eq!(place(&host, reader), place(&host, follower));
 }
 
-/// A chat of `(reasoning, text)` in each message.
-fn thinking(messages: usize) -> Vec<HistoryMessage> {
+/// A chat that begins with an answer, of `(reasoning, text)` in each of them.
+fn thinking(messages: std::ops::Range<usize>) -> Vec<HistoryMessage> {
     let think = |number| HistoryPart {
         id: PartId::new(format!("thk_{number:06}")).unwrap(),
         payload: PartPayload::Reasoning(ReasoningPart { summary: format!("想 {number}") }),
     };
     let with_thoughts = |number| {
         let said = message(number);
-        HistoryMessage { parts: [think(number)].into_iter().chain(said.parts).collect(), ..said }
+        let thought = (said.role == MessageRole::Assistant).then(|| think(number));
+        HistoryMessage { parts: thought.into_iter().chain(said.parts).collect(), ..said }
     };
-    (0..messages).map(with_thoughts).collect()
+    messages.map(with_thoughts).collect()
 }
 
-/// Reasoning has rows only where the settings show it. Turning it on or off keeps the message in view.
+/// Reasoning has rows only where the settings show it. Turning it on or off keeps the turn in view.
 #[test]
 fn reasoning_comes_and_goes_with_the_settings_around_the_row_in_view() {
     let host = host("reasoning");
     let window = window_on(&host, "ses_1");
-    host.session_history(session("ses_1"), history(1, thinking(60))).unwrap();
+    host.session_history(session("ses_1"), history(1, thinking(1..201))).unwrap();
     let show = |shown| {
         let toggle = SettingsAction::SetGeneral(GeneralToggle::ShowReasoningSummaries, shown);
         host.settings_action(window, toggle).unwrap();
         host.flush_background();
     };
+    let page = || (place(&host, window), turns(&draw(&host, window)));
+    let scroll = || host.scroll_conversation(window, TimelineScroll::Around(0)).unwrap();
     show(false);
-    assert_eq!(rows(&draw(&host, window)), (36, 60, (36..60).map(said).collect()));
-    host.scroll_conversation(window, TimelineScroll::Older).unwrap();
-    assert_eq!(rows(&draw(&host, window)), (24, 60, (24..48).map(said).collect()));
+    assert_eq!(page(), ((135, 200), (136..=200).map(said).collect()));
+    scroll();
+    assert_eq!(page(), ((111, 200), (112..=175).map(said).collect()), "around message 136");
     show(true);
-    let both = |number| [format!("想 {number}"), said(number)];
-    let from_24: Vec<String> = [said(24)].into_iter().chain((25..48).flat_map(both)).take(VIEWPORT_ROWS).collect();
-    assert_eq!(rows(&draw(&host, window)), (49, 120, from_24));
-    // Half a page up is a thought. Without them the message it belongs to is first.
-    host.scroll_conversation(window, TimelineScroll::Newer).unwrap();
-    host.scroll_conversation(window, TimelineScroll::Older).unwrap();
-    host.scroll_conversation(window, TimelineScroll::Older).unwrap();
-    assert_eq!(rows(&draw(&host, window)).0, 37);
+    let with_thoughts = |number: usize| {
+        let thought = (!number.is_multiple_of(2)).then(|| format!("想 {number}"));
+        thought.into_iter().chain([said(number)])
+    };
+    assert_eq!(page(), ((179, 300), (120..=163).flat_map(with_thoughts).collect()), "still around it");
+    // The first row of the chat is a thought. Without them the message it belongs to is first.
+    while place(&host, window).0 > 0 {
+        scroll();
+    }
+    scroll();
+    assert_eq!(page().1[0], "想 1");
     show(false);
-    assert_eq!(rows(&draw(&host, window)), (18, 60, (18..42).map(said).collect()));
+    assert_eq!(page(), ((0, 200), (1..=65).map(said).collect()));
 }
 
 // ── what a frame reads of a history ─────────────────────────────────────────────────────────────
@@ -439,11 +450,12 @@ fn costs(messages: usize) -> Costs {
     let arrives = |seq, count| {
         host.session_history(session("ses_1"), history(seq, (0..count).map(message).collect())).unwrap();
     };
-    // The reader stays at the message in the middle, which was near the end when it scrolled there.
+    // The reader stays at a message in the middle, which was near the end when it scrolled there.
     arrives(1, messages / 2 + 2 * VIEWPORT_ROWS);
     draw(&host, reader);
-    host.scroll_conversation(reader, TimelineScroll::Older).unwrap();
-    host.scroll_conversation(reader, TimelineScroll::Older).unwrap();
+    for _ in 0..3 {
+        host.scroll_conversation(reader, TimelineScroll::Around(0)).unwrap();
+    }
 
     let first_index = spent(&|| arrives(2, messages));
     let first_frame = spent(&|| drop(draw(&host, window)));
@@ -455,14 +467,8 @@ fn costs(messages: usize) -> Costs {
         live(&host, "ses_1", 4, grows(1));
         draw(&host, window);
     });
-    let jump = spent(&|| {
-        let page = draw(&host, reader);
-        let Some(Node::VirtualList { viewport_start, total_count, items, .. }) = page.find("conversation/timeline")
-        else {
-            panic!("no timeline")
-        };
-        assert_eq!((*viewport_start, items.len(), *total_count), (messages / 2, VIEWPORT_ROWS, messages));
-    });
+    let jump = spent(&|| drop(draw(&host, reader)));
+    assert_eq!(place(&host, reader), (messages / 2 - 8, messages));
     let search = spent(&|| {
         host.conversation_action(window, ConversationAction::ToggleChats).unwrap();
         let typed = Ime::Commit(String::from("对话"));

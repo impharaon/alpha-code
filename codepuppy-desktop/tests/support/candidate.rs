@@ -360,9 +360,15 @@ impl Gateway {
 
     /// The model asks for `tool` under the call id `id`.
     pub fn calls_next(&self, id: &str, tool: &str, input: &Value) {
+        self.says_and_calls_next("", id, tool, input);
+    }
+
+    /// The model says `text` first, when there is any.
+    pub fn says_and_calls_next(&self, text: &str, id: &str, tool: &str, input: &Value) {
         let function = json!({ "name": tool, "arguments": input.to_string() });
         let call = json!({ "tool_calls": [{ "index": 0, "id": id, "type": "function", "function": function }] });
-        let events: Vec<_> = [chunk(&call, &Value::Null)].into_iter().chain(ends("tool_calls")).collect();
+        let said = (!text.is_empty()).then(|| says(text));
+        let events: Vec<_> = said.into_iter().chain([chunk(&call, &Value::Null)]).chain(ends("tool_calls")).collect();
         self.reach.ask("answer", json!({ "events": events }));
     }
 

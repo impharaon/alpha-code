@@ -37,13 +37,14 @@ use std::time::Duration;
 use candidate::*;
 use codepuppy_contracts::entities::SessionId;
 use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
+use codepuppy_desktop::bindings::sidebar::NEW_CHAT_KEY;
 use codepuppy_desktop::composition::managed_engine::EngineInstall;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_session::timeline::ExecutionStatus;
+use codepuppy_ui::ColorMode;
 use codepuppy_ui::host::{Env, Runtime};
-use codepuppy_ui::{ColorMode, action_list_key};
 use entrypoints::*;
-use feature_conversation::{CHATS, CHATS_BUTTON, COMPOSER, NEW_CHAT};
+use feature_conversation::COMPOSER;
 use production::CountingKeys;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -353,7 +354,7 @@ impl<'a> Run<'a> {
         fill(&mut self.rt, "workspace/folder-input", self.machine.world.directory().as_str());
         press(&mut self.rt, "workspace/open-folder");
         self.wait("the folder", |rt| offers(rt, "workspace/file", "notes.txt").is_some());
-        go(&mut self.rt, Surface::Conversation);
+        go_to_chat_alone(&mut self.rt);
     }
 
     /// Saves `name` as the model of new chats on the settings page.
@@ -365,9 +366,9 @@ impl<'a> Run<'a> {
 
     /// Opens `session` from the list of the past chats, where it is number `at` from the latest one.
     fn reopens(&mut self, at: usize, session: &Value, last: &str) {
-        press(&mut self.rt, CHATS_BUTTON);
-        self.wait("the past chats", |rt| entries(rt, CHATS).len() > at);
-        press_only(&mut self.rt, &action_list_key(CHATS, at, "open"));
+        self.wait("the past chats", |rt| chats(rt).len() > at);
+        let (_, chat) = chats(&self.rt).swap_remove(at);
+        press_only(&mut self.rt, &chat);
         assert_eq!(json!(self.session()), *session);
         self.wait("its history", |rt| shows(rt, last) && is_idle(rt));
     }
@@ -402,7 +403,7 @@ fn settings_are_saved_and_used(mut run: Run, _: &Shared) {
     assert_eq!(saved["ui"]["appearance"]["colorScheme"], "dark");
 
     go(&mut run.rt, Surface::Conversation);
-    press(&mut run.rt, NEW_CHAT);
+    press(&mut run.rt, NEW_CHAT_KEY);
     assert_eq!(run.say("on the saved one", "answer two"), PRO.1);
     let second = run.session();
     assert_ne!(first, second);

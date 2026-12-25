@@ -186,6 +186,14 @@ pub(super) struct AnswerNotes {
     extensions: AtomicBool,
     automations: AtomicBool,
     account: AtomicBool,
+    tool_rules: AtomicBool,
+}
+
+impl AnswerNotes {
+    /// Whether the rules of the tools were written since this was asked last.
+    pub(super) fn take_tool_rules(&self) -> bool {
+        self.tool_rules.swap(false, Ordering::SeqCst)
+    }
 }
 
 // ── questions other domains answer ───────────────────────────────────────────────────────────
@@ -559,7 +567,9 @@ impl SidecarAnswers {
         if !admitted.is_current() {
             return ToolPolicyWriteReply::failed("the data of this application was reset meanwhile");
         }
-        write_tool_policy(folder, request, self.clock.now_utc(), &PlatformWriteHardening)
+        let written = write_tool_policy(folder, request, self.clock.now_utc(), &PlatformWriteHardening);
+        self.notes.tool_rules.store(true, Ordering::SeqCst);
+        written
     }
 
     /// The engine of `generation` ended without being asked to. What it had loaded of the packages
@@ -966,7 +976,7 @@ mod tests {
         };
         let unfence = |admitted: &AdmittedAnswer, generation: u64| {
             let mut sessions = EngineSessions::default();
-            sessions.prompted(&chat, Some(codepuppy_permissions::unfence::UNSANDBOXED_AGENT));
+            sessions.prompted(&chat, Some(codepuppy_permissions::unfence::UNSANDBOXED_AGENT), None);
             let request: UnfenceRequest = serde_json::from_value(serde_json::json!({
                 "id": "u-1", "messageID": "msg_1", "callID": "call_1", "tool": "shell",
                 "session": { "generation": generation, "sessionID": "ses_1", "directory": "/work" },

@@ -354,6 +354,7 @@ impl DesktopHost {
             PageTextField::CloudTask { field, .. } => core.type_in_task(window, field, text),
             PageTextField::ChatName => core.type_chat_name(window, text),
             PageTextField::Palette => core.type_palette(window, text),
+            PageTextField::ToolSearch => core.type_tool_search(window, text),
         }
         core.windows.redraw(window);
     }

@@ -563,6 +563,10 @@ impl HostCore {
         settings: &SettingsSnapshot,
     ) -> feature_settings::ViewProps {
         let part = state.parts.settings();
+        let is_tools = part.section == SettingsSectionTab::Tools;
+        let tools = is_tools.then(|| self.tools_view(state));
+        let allowed = tools.as_ref().map(|tools| self.allowed_view(state, tools.is_everywhere)).unwrap_or_default();
+        let sites = if is_tools { self.sites_view(state) } else { None };
         let (diagnosis, catalog) = (self.system.diagnosis(), codepuppy_ui::I18nCatalog::new(state.summary.locale));
         let window = WindowSettings {
             section: part.section,
@@ -580,7 +584,9 @@ impl HostCore {
                 part.typed_over.as_ref().map_or(&[], |typed_over| &typed_over.clashes),
                 self.extensions.view().configuration,
             ),
-            saved_rules: self.saved_rules_of(state),
+            tools: tools.unwrap_or_default(),
+            allowed,
+            sites,
             os_sandbox: codepuppy_platform::host_target() == codepuppy_platform::HostTarget::MacOs,
             export: settings_binding::export_view(diagnosis.export(), diagnosis.downloads(), &catalog),
             restart: settings_binding::restart_view(diagnosis.restart()),
@@ -623,7 +629,9 @@ impl HostCore {
             SettingsSectionTab::Memory => self.observe_memory(Some(window)),
             SettingsSectionTab::Tools => {
                 self.observe_capability();
-                self.observe_saved_rules(window);
+                self.open_saved_rules(window);
+                self.open_tool_rules(window);
+                self.follow_sites();
             }
             SettingsSectionTab::General => self.look_for_editors(),
             _ => {}
@@ -886,7 +894,7 @@ impl DesktopHost {
 
     /// A press on the settings page.
     pub fn settings_intent(&self, window: WindowId, intent: UiIntent) -> Result<(), HostError> {
-        let (action, listed) = {
+        let (action, listed, tools) = {
             let core = self.core.borrow();
             let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
             let settings = core.settings.shared_snapshot();
@@ -896,7 +904,9 @@ impl DesktopHost {
             let waiting = props.memory.candidates.clone();
             if let Some(drawn) = drawn {
                 // The press was made on the lists as they were drawn.
-                props.saved_rules.clone_from(&drawn.props.saved_rules);
+                props.tools.clone_from(&drawn.props.tools);
+                props.allowed.clone_from(&drawn.props.allowed);
+                props.sites.clone_from(&drawn.props.sites);
                 props.memory.candidates.clone_from(&drawn.props.memory.candidates);
                 props.problems.clone_from(&drawn.props.problems);
             }
@@ -908,10 +918,11 @@ impl DesktopHost {
                 }
                 _ => true,
             });
-            (action, drawn.and_then(|drawn| drawn.rules.clone()))
+            (action, drawn.and_then(|drawn| drawn.rules.clone()), drawn.and_then(|drawn| drawn.tools.clone()))
         };
         match action {
             Some(SettingsAction::RevokeRule(rule)) => self.core.borrow_mut().revoke_rule(window, rule, listed),
+            Some(SettingsAction::Tools(action)) => self.core.borrow_mut().tools_action(window, action, tools.as_ref()),
             Some(action) => self.settings_action(window, action),
             None => Ok(()),
         }
@@ -950,6 +961,11 @@ impl DesktopHost {
                 self.is_open(window)?;
                 return self.core.borrow_mut().revoke_rule(window, rule, None);
             }
+            SettingsAction::RevokeSite(site) => {
+                self.is_open(window)?;
+                return self.core.borrow_mut().revoke_site(window, site);
+            }
+            SettingsAction::Tools(action) => return self.core.borrow_mut().tools_action(window, action, None),
             SettingsAction::ExportLogs => return self.core.borrow_mut().export_logs(window),
             SettingsAction::RestartEngine => {
                 self.is_open(window)?;

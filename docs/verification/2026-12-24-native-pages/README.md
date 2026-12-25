@@ -21,7 +21,7 @@ bun scripts/native-pages/shot.ts native   <页|all> <light|dark|both>
 bun scripts/native-pages/shot.ts sheet    <页|all>
 ```
 
-页名：`home` `chat` `composer` `model-picker` `approval` `settings` `account` `account-signed-out` `account-used-up` `account-bills` `account-loading` `account-failed` `account-menu` `wallet-loading` `wallet-failed` `extensions` `automations` `automations-new` `automations-content` `automations-settings`，右栏的 `files` `changes` `comments` `terminal` `preview` `code` `block`。
+页名：`home` `chat` `composer` `model-picker` `approval` `settings` `settings-tools` `settings-sites` `account` `account-signed-out` `account-used-up` `account-bills` `account-loading` `account-failed` `account-menu` `wallet-loading` `wallet-failed` `extensions` `automations` `automations-new` `automations-content` `automations-settings`，右栏的 `files` `changes` `comments` `terminal` `preview` `code` `block`。
 
 - 图在仓外：`~/.cache/cp-native-u30/shots/pages/`，用 `CODEPUPPY_SHOTS` 可改。每页有 `<页>-<明暗>-<released|native>.png`，拼图是 `sheet-<页>.png`：左正式版、右原生端，上明下暗。
 - 每张图旁边有同名 `.txt`，写着画出的每个控件和文字的位置与大小；正式版一侧还有字号、字重、颜色、底色和圆角。照着它量，不用在图上数像素。
@@ -146,6 +146,18 @@ W-01 到 W-15 说的是换框架以前的样子：图标栏、标题栏、左栏
 | ~~S-19~~ | ~~缺~~ | ~~「诊断与恢复」的导出诊断日志、重启本地引擎、未恢复问题；有未恢复问题时顶栏也有「问题 N」~~ | ~~没有~~ |
 | ~~S-20~~ | ~~位~~ | ~~「清除数据」在系统菜单里，用系统的框选级别；服务地址没有页面~~ | ~~清除登录凭据、重置本地应用数据和服务地址在「诊断与恢复」最下面~~ |
 
+### 设置里的「工具与网络」（N）
+
+`settings-tools` 是这一页的开头，`settings-sites` 是滚到最下面。两侧都从开着的对话过去，用同一份工具清单：仓内引擎真实列出的 21 个本地工具和 20 个插件工具。没有划掉的是现在还不同的。
+
+| 号 | 类 | 正式版 | 原生端 |
+| --- | --- | --- | --- |
+| N-01 | 位 | 「开发者详情」11 号字、行高 29，没有箭头，上面是虚线 | 用折叠组件：13 号字、行高 32，左边有箭头，上面是实线 |
+| N-02 | 位 | 「已允许的文件夹与命令」「联网站点」「自动放行记录」三张表上下贴着，两条边线重在一起 | 表与表之间留 24 和 12 |
+| N-03 | 多 | 没有 | 第一张表下面一行：「收回的文件夹从下一轮对话、新开的终端起不能再写入；正在进行的不受影响」 |
+| N-04 | 多 | 没有 | 最后一张卡「引擎与扩展能力配置」：整份能力配置的文本框和保存键 |
+| N-05 | 位 | 选择框宽 65 | 宽 69，字和箭头之间多 4 |
+
 ### 账户（U）
 
 划掉的都已照正式版做好，配对图在 `~/.cache/cp-native-u30/shots/account/`，还多了六种样子：没登录、额度用完、往下滚到账单、读取中、读不到、头像菜单（页名都以 `account-` 开头）。
@@ -201,7 +213,7 @@ W-01 到 W-15 说的是换框架以前的样子：图标栏、标题栏、左栏
 
 ## 没有比的
 
-- 设置的其余九节、模型选择往下滚的自带密钥表单。搜索浮层两侧都有，没有画成对的图。右栏里没有成对图的：文件夹的切换、全部改动、本次产出、表格、JSON、图片、录音和视频、Office 文件、预览失败。
+- 设置里常规、工具与网络之外的八节、模型选择往下滚的自带密钥表单。搜索浮层两侧都有，没有画成对的图。右栏里没有成对图的：文件夹的切换、全部改动、本次产出、表格、JSON、图片、录音和视频、Office 文件、预览失败。
 - 悬停、按下、拖动、动画、滚动条，以及 960 宽和更窄的窗口（对话按 760 宽比过）。
 - Windows。
 - 正式版的主进程和引擎。替身给不出的只有三处，画面上看不到：右栏预览的按键、扩展包已看过的标记、会话已看过的回执。

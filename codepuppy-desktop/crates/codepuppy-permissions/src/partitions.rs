@@ -194,6 +194,16 @@ impl CapabilityRulesDocument {
         removed
     }
 
+    /// [`Self::take_back`] for everything that is allowed in any of `partitions`.
+    pub fn clear(&mut self, partitions: &[PolicyPartition]) -> bool {
+        let grants: Vec<_> = self.grants_in(partitions).into_iter().cloned().collect();
+        let mut removed = false;
+        for grant in grants {
+            removed |= self.take_back(partitions, &grant.action, &grant.resource);
+        }
+        removed
+    }
+
     /// Takes every grant `which` is true of out of `partition`. Returns whether there was one.
     fn take_out(&mut self, partition: &PolicyPartition, which: impl Fn(&CapabilityGrant) -> bool) -> bool {
         let gone: Vec<_> = self.grants_for(partition).iter().filter(|grant| which(grant)).cloned().collect();

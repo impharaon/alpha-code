@@ -39,6 +39,7 @@ pub(crate) mod history;
 mod left_work;
 mod offers;
 mod records;
+mod tool_rules;
 mod user_files;
 
 pub use self::connector_calls::{CallEnd, ConnectorCall, ConnectorCalls};
@@ -48,6 +49,7 @@ pub use self::connectors::{
 };
 pub use self::directories::{DirectoryRefusal, DirectoryTranslator};
 pub use self::history::EngineReadError;
+pub use self::tool_rules::{ToolRulesError, ToolRulesOf};
 
 /// Everything that identifies one connection (RT-07).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

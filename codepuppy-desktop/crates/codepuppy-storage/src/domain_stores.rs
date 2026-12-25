@@ -5,8 +5,8 @@
 //! paths and durability; a document's encoding is the domain's, except the published wire documents this
 //! crate checks for the engine and the published reader (the runtime snapshot, custom providers).
 
-use std::fs;
-use std::io::ErrorKind;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -243,6 +243,29 @@ impl PolicyJsonStores {
 
     pub fn commit(&self, document: PolicyDocument, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
         self.file(document).commit(bytes)
+    }
+
+    /// Writes `lines` after the first `end` bytes of a document that holds one record per line; what a write
+    /// that broke off left behind those goes. It is refused when the document is shorter than that by now.
+    pub fn append(&self, document: PolicyDocument, end: usize, lines: &[u8]) -> Result<(), StorageFailure> {
+        let failed = |error: std::io::Error| classify(&error);
+        let opened = OpenOptions::new().write(true).open(self.path(document));
+        let mut file = match opened {
+            Err(error) if error.kind() == ErrorKind::NotFound && end == 0 => {
+                return match self.commit(document, lines) {
+                    Err(MutationFailure::Definite { error }) => Err(error),
+                    // They may not outlast a crash, like all that follow.
+                    Ok(()) | Err(MutationFailure::Ambiguous { .. }) => Ok(()),
+                };
+            }
+            opened => opened.map_err(failed)?,
+        };
+        let end = u64::try_from(end).map_err(|_| StorageFailure::Other)?;
+        if file.metadata().map_err(failed)?.len() < end {
+            return Err(StorageFailure::Other);
+        }
+        file.set_len(end).and_then(|()| file.seek(SeekFrom::End(0))).map_err(failed)?;
+        file.write_all(lines).map_err(failed)
     }
 }
 
@@ -589,6 +612,19 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty(), "no temporary file remains");
         assert_eq!(hardening.restricted(), 4 + PolicyDocument::ALL.len());
+    }
+
+    #[test]
+    fn lines_go_after_the_whole_ones_of_a_log() {
+        let (_root, layout, hardening) = root("stores-log");
+        let policy = PolicyJsonStores::new(&layout, hardening);
+        let log = PolicyDocument::EgressPasses;
+        assert_eq!(policy.append(log, 2, b"b\n"), Err(StorageFailure::Other), "it was never there");
+        policy.append(log, 0, b"a\n").unwrap();
+        policy.append(log, 2, b"b\nc").unwrap();
+        policy.append(log, 4, b"d\n").unwrap();
+        assert_eq!(policy.read(log), Ok(RawReadOutcome::Bytes(b"a\nb\nd\n".to_vec())), "the broken line goes");
+        assert_eq!(policy.append(log, 7, b"e\n"), Err(StorageFailure::Other), "it is another one by now");
     }
 
     #[test]

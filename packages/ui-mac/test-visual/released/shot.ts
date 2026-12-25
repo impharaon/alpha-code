@@ -67,6 +67,12 @@ const section = (name: string) => async (view: Page) => {
   await view.getByRole("button", { name, exact: true }).first().click()
 }
 
+/** 设置里的一节,从开着的对话过去:这一节说的是那个文件夹。 */
+const ofTheFolder = (go: (view: Page) => Promise<unknown>) => async (view: Page) => {
+  await openChat(view)
+  await go(view)
+}
+
 /** 定制中心的一个频道,再点 `then` 里的一张卡。 */
 const hub = (channel: string, then?: string) => async (view: Page) => {
   await button("定制中心")(view)
@@ -160,6 +166,8 @@ const PAGES: Record<string, { go?: (view: Page) => Promise<unknown>; sees: strin
   "composer-commands": { go: type("/"), sees: ["审查代码改动", "keep working"] },
   "composer-files": { go: type("@"), sees: ["notes.txt"] },
   settings: { go: button("设置"), sees: ["语言"] },
+  "settings-tools": { go: ofTheFolder(section("工具与网络")), sees: ["运行命令", "weekly-report"] },
+  "settings-sites": { go: ofTheFolder(toTheEnd("工具与网络")), sees: ["git status", "pypi.org:443"] },
   "settings-appearance": { go: section("外观"), sees: ["浅色与深色"] },
   "settings-notifications": { go: section("通知"), sees: ["系统通知"] },
   "settings-keybinds": { go: section("快捷键"), sees: ["全部恢复默认"] },

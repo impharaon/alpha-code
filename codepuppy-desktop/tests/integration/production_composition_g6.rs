@@ -2256,7 +2256,8 @@ fn a_connector_opens_the_way_to_its_service_only_while_it_is_on_and_its_project_
 #[test]
 fn a_destination_allowed_before_a_data_clear_is_asked_about_again_after_it() {
     const ALWAYS: &str = "docs.example.test:443";
-    const ONCE: &str = "files.example.test:443";
+    // Allowed for good, a site is allowed with every name below it: this is another one.
+    const ONCE: &str = "files.elsewhere.test:443";
     let (root, outside) = (TempRoot::new("g6-sites", BuildChannel::Dev), Outside::new(CountingEngine::managed()));
     let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
     let dialer = Arc::new(ToTestServer { upstream, dialled: Mutex::default() });

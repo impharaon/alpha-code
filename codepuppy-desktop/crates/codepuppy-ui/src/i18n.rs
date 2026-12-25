@@ -603,6 +603,243 @@ messages! {
         en: "Plugins can’t be added here, so nothing was saved. Take out the added plugin and save again."
     }
 
+    // ── tools and network ───────────────────────────────────────────────────────────────
+    SettingsFindTools = "settings.find.tools" { zh: "工具启用与询问", en: "Allow tools or have them ask" }
+    SettingsFindBilled = "settings.find.billed" { zh: "云端工具按次计费", en: "Cloud tools billed per call" }
+    SettingsFindSites = "settings.find.sites" { zh: "联网站点", en: "Network sites" }
+    SettingsFindPasses = "settings.find.passes" { zh: "联网记录", en: "Connection records" }
+    SettingsToolsUnread = "settings.tools.unread" { zh: "无法读取工具列表", en: "Could not read the tool list" }
+    SettingsToolsEngineNotReady = "settings.tools.engine-not-ready" {
+        zh: "引擎尚未就绪",
+        en: "The engine is not ready yet"
+    }
+    SettingsToolsNotWired = "settings.tools.not-wired" {
+        zh: "这台引擎没有提供工具设置",
+        en: "This engine does not expose tool settings"
+    }
+    SettingsToolsUnreadDetail = "settings.tools.unread.detail" {
+        zh: "暂时读不到可用工具。这不影响已生效的限制：读不到清单时，不会有任何工具被放宽。",
+        en: "The available tools could not be read right now. Existing limits still apply: nothing is relaxed while the list is unavailable."
+    }
+    SettingsToolsSearch = "settings.tools.search" { zh: "搜索工具", en: "Search tools" }
+    SettingsToolsSearchPlaceholder = "settings.tools.search.placeholder" { zh: "搜索", en: "Search" }
+    SettingsToolsNoMatch = "settings.tools.no-match" { zh: "没有找到「{}」相关的工具", en: "No tools match “{}”" }
+    SettingsToolsClassRow = "settings.tools.class.row" { zh: "全部{}", en: "All {}" }
+    SettingsToolsClassDefault = "settings.tools.class.default" { zh: "默认（当前：{}）", en: "Default (now: {})" }
+    SettingsToolsFollowClass = "settings.tools.follow.class" { zh: "跟随整类（当前：{}）", en: "Follow group (now: {})" }
+    /// Leaves two places open: what it goes by, and what that says now.
+    SettingsToolsFollowService = "settings.tools.follow.service" { zh: "跟随 {}（当前：{}）", en: "Follow {} (now: {})" }
+    SettingsToolsBilledPerCall = "settings.tools.billed-per-call" { zh: "按次计费", en: "Billed per call" }
+    SettingsToolsClassBuiltin = "settings.tools.class.builtin" { zh: "本地工具", en: "Local tools" }
+    SettingsToolsClassBundled = "settings.tools.class.bundled" {
+        zh: "Code Puppy 文档工具",
+        en: "Code Puppy document tools"
+    }
+    SettingsToolsClassCloud = "settings.tools.class.cloud" { zh: "云端工具", en: "Cloud tools" }
+    SettingsToolsClassMcp = "settings.tools.class.mcp" { zh: "第三方 MCP", en: "Third-party MCP" }
+    SettingsToolsClassPlugin = "settings.tools.class.plugin" { zh: "插件", en: "Plugins" }
+    SettingsToolsGroupLabel = "settings.tools.class.label" { zh: "{} · 整类", en: "{} · whole group" }
+    SettingsToolsServiceLabel = "settings.tools.service.label" { zh: "{} · 整个服务", en: "{} · whole service" }
+    SettingsToolsStateEnabled = "settings.tools.state.enabled" { zh: "启用", en: "Enable" }
+    SettingsToolsStateAsk = "settings.tools.state.ask" { zh: "询问", en: "Ask" }
+    SettingsToolsStateDisabled = "settings.tools.state.disabled" { zh: "停用", en: "Disable" }
+    SettingsToolsNowEnabled = "settings.tools.now.enabled" { zh: "启用", en: "Enabled" }
+    SettingsToolsNowAsk = "settings.tools.now.ask" { zh: "询问", en: "Ask" }
+    SettingsToolsNowDisabled = "settings.tools.now.disabled" { zh: "已停用", en: "Disabled" }
+    SettingsToolsReasonChanged = "settings.tools.reason.changed" {
+        zh: "服务配置已变更，你之前的「启用」不再沿用",
+        en: "the service configuration changed, your earlier Enable no longer carries over"
+    }
+    SettingsToolsReasonManaged = "settings.tools.reason.managed" {
+        zh: "由设备管理策略停用，本机不可更改",
+        en: "disabled by device management policy, cannot be changed on this machine"
+    }
+    SettingsToolsReasonManagedUnread = "settings.tools.reason.managed-unread" {
+        zh: "管理策略暂时读不到，已全部停用",
+        en: "the management policy cannot be read, everything is disabled"
+    }
+    SettingsToolsReasonPlan = "settings.tools.reason.plan" { zh: "当前套餐不含此服务", en: "not included in the current plan" }
+    SettingsToolsReasonSwitchedOff = "settings.tools.reason.switched-off" {
+        zh: "已被全局安全开关关闭",
+        en: "turned off by a global safety switch"
+    }
+    SettingsToolsReasonDamaged = "settings.tools.reason.damaged" {
+        zh: "设置文件待恢复",
+        en: "settings file awaiting recovery"
+    }
+    SettingsToolsReasonUnknown = "settings.tools.reason.unknown" {
+        zh: "来源无法确认，已停用",
+        en: "source can’t be confirmed, disabled"
+    }
+    SettingsToolsLocked = "settings.tools.locked" { zh: "不可更改", en: "Cannot be changed" }
+    SettingsToolsReenable = "settings.tools.reenable" { zh: "重新启用", en: "Enable again" }
+    SettingsToolsNew = "settings.tools.new" { zh: "新发现", en: "New" }
+    SettingsToolsNewCount = "settings.tools.new.count" { zh: "{} 项新发现", en: "{} new" }
+    SettingsToolsVerified = "settings.tools.verified" { zh: "已核验", en: "Verified" }
+    SettingsToolsChanged = "settings.tools.changed" { zh: "服务已变更", en: "Service changed" }
+    SettingsToolsChangedDetail = "settings.tools.changed.detail" {
+        zh: "服务的连接配置与你上次授权时不同；之前的「启用」已暂停，改回每次询问。",
+        en: "The service’s connection settings differ from when you last approved it; the earlier Enable is paused and it asks again."
+    }
+    SettingsToolsBilling = "settings.tools.billing" { zh: "计费：{}", en: "Billing: {}" }
+    SettingsToolsExpand = "settings.tools.expand" { zh: "展开 {}", en: "Expand {}" }
+    SettingsToolsCollapse = "settings.tools.collapse" { zh: "收起 {}", en: "Collapse {}" }
+    SettingsToolsConfirmClass = "settings.tools.confirm.class" { zh: "启用整类？", en: "Enable the whole group?" }
+    SettingsToolsConfirmClassDetail = "settings.tools.confirm.class.detail" {
+        zh: "本组现有与以后新增的全部工具都将不再询问。",
+        en: "Every tool in this group, now and later, will stop asking."
+    }
+    SettingsToolsConfirmService = "settings.tools.confirm.service" { zh: "启用整个服务？", en: "Enable the whole service?" }
+    SettingsToolsConfirmServiceDetail = "settings.tools.confirm.service.detail" {
+        zh: "该服务现有与以后新增的全部工具都将不再询问。",
+        en: "Every tool of this service, now and later, will stop asking."
+    }
+    SettingsToolsConfirm = "settings.tools.confirm" { zh: "确认启用", en: "Confirm enable" }
+    SettingsToolsNotSaved = "settings.tools.not-saved" { zh: "这项更改没有保存", en: "This change was not saved" }
+    SettingsToolsNotSavedDamaged = "settings.tools.not-saved.damaged" {
+        zh: "设置文件待恢复，先在上方重置为安全默认。",
+        en: "The settings file is awaiting recovery; reset to safe defaults above first."
+    }
+    SettingsToolsDamaged = "settings.tools.damaged" {
+        zh: "工具设置暂不可用，已全部改为停用",
+        en: "Tool settings are unavailable; everything is disabled"
+    }
+    SettingsToolsDamagedDetail = "settings.tools.damaged.detail" {
+        zh: "这份设置文件无法安全读取。为避免沿用其中可能被破坏的授权，所有可配置的工具已暂时停用；设备管理与套餐限制不受影响，仍然生效。",
+        en: "This settings file cannot be read safely. To avoid carrying over approvals that may be corrupted, every configurable tool is disabled for now; device management and plan limits are unaffected and still apply."
+    }
+    SettingsToolsReset = "settings.tools.reset" { zh: "重置为安全默认", en: "Reset to safe defaults" }
+    SettingsToolsResetNote = "settings.tools.reset.note" {
+        zh: "原文件会保留一份备份，不会被覆盖删除。",
+        en: "The original file is kept as a backup and is never overwritten."
+    }
+    SettingsToolsManagedUnread = "settings.tools.managed-unread" {
+        zh: "管理策略暂时读不到，已全部停用",
+        en: "The management policy cannot be read; everything is disabled"
+    }
+    SettingsToolsManagedUnreadDetail = "settings.tools.managed-unread.detail" {
+        zh: "本机的设备管理策略无法读取。在能读到之前，所有可配置的工具都停用，这里的设置暂时无法更改。",
+        en: "This machine’s device management policy cannot be read. Until it can, every configurable tool stays disabled and these settings cannot be changed."
+    }
+    SettingsToolsUnknown = "settings.tools.unknown" {
+        zh: "{} 项来源无法确认，已停用",
+        en: "{} items have a source that can’t be confirmed; disabled"
+    }
+    SettingsToolsDetails = "settings.tools.details" { zh: "开发者详情", en: "Developer details" }
+    SettingsToolsDigest = "settings.tools.details.digest" { zh: "绑定指纹 {}", en: "binding digest {}" }
+    SettingsToolsNoDigest = "settings.tools.details.no-digest" { zh: "无绑定指纹", en: "no binding digest" }
+    ToolTitleRead = "tool.title.read" { zh: "读取文件", en: "Read files" }
+    ToolTitleWrite = "tool.title.write" { zh: "写入文件", en: "Write files" }
+    ToolTitleEdit = "tool.title.edit" { zh: "编辑文件", en: "Edit files" }
+    ToolTitlePatch = "tool.title.patch" { zh: "应用补丁", en: "Apply patches" }
+    ToolTitleGlob = "tool.title.glob" { zh: "查找文件", en: "Find files" }
+    ToolTitleGrep = "tool.title.grep" { zh: "搜索文件内容", en: "Search file contents" }
+    ToolTitleList = "tool.title.list" { zh: "列出目录", en: "List folders" }
+    ToolTitleShell = "tool.title.shell" { zh: "运行命令", en: "Run commands" }
+    ToolTitleWebfetch = "tool.title.webfetch" { zh: "读取网页", en: "Read web pages" }
+    ToolTitleWebsearch = "tool.title.websearch" { zh: "联网搜索", en: "Web search" }
+    ToolTitleTodo = "tool.title.todo" { zh: "管理待办", en: "Manage to-dos" }
+    ToolTitleQuestion = "tool.title.question" { zh: "向你提问", en: "Ask you" }
+    ToolTitleSubagent = "tool.title.subagent" { zh: "调用子助手", en: "Call sub-assistants" }
+    ToolTitleSkill = "tool.title.skill" { zh: "使用技能", en: "Use skills" }
+    ToolTitleModels = "tool.title.models" { zh: "检索可用模型", en: "Look up models" }
+    ToolTitleMcpResources = "tool.title.mcp-resources" { zh: "列出连接器资源", en: "List connector resources" }
+    ToolTitleMcpResource = "tool.title.mcp-resource" { zh: "读取连接器资源", en: "Read connector resources" }
+    ToolTitleExecute = "tool.title.own.execute" { zh: "代码模式", en: "Code mode" }
+    ToolTitleSessionRename = "tool.title.own.session-rename" { zh: "重命名对话", en: "Rename chat" }
+    ToolTitleSessionMove = "tool.title.own.session-move" { zh: "移动对话", en: "Move chat" }
+    ToolTitleWorktreeCreate = "tool.title.own.worktree-create" { zh: "新建工作树", en: "Create worktree" }
+    ToolTitleWorktreeList = "tool.title.own.worktree-list" { zh: "列出工作树", en: "List worktrees" }
+    ToolTitleWorktreeRemove = "tool.title.own.worktree-remove" { zh: "删除工作树", en: "Remove worktree" }
+    ToolTitleArtifactCreate = "tool.title.own.artifact-create" { zh: "新建产物", en: "Create artifact" }
+    ToolTitleArtifactRead = "tool.title.own.artifact-read" { zh: "读取产物", en: "Read artifact" }
+    ToolTitleArtifactUpdate = "tool.title.own.artifact-update" { zh: "更新产物", en: "Update artifact" }
+    ToolTitleArtifactDelete = "tool.title.own.artifact-delete" { zh: "删除产物", en: "Delete artifact" }
+    ToolTitleSchedule = "tool.title.own.schedule" { zh: "定时任务", en: "Scheduled tasks" }
+    ToolTitleScheduleCreate = "tool.title.own.schedule-create" { zh: "新建定时任务", en: "Create scheduled task" }
+    ToolTitleScheduleList = "tool.title.own.schedule-list" { zh: "列出定时任务", en: "List scheduled tasks" }
+    ToolTitleSchedulePause = "tool.title.own.schedule-pause" { zh: "暂停定时任务", en: "Pause scheduled task" }
+    ToolTitleScheduleResume = "tool.title.own.schedule-resume" { zh: "恢复定时任务", en: "Resume scheduled task" }
+    ToolTitleScheduleDelete = "tool.title.own.schedule-delete" { zh: "删除定时任务", en: "Delete scheduled task" }
+    ToolTitleExperimentalImageGenerate = "tool.title.own.experimental-image-generate" {
+        zh: "生成图片",
+        en: "Generate image"
+    }
+    ToolTitleCodepuppyReload = "tool.title.own.codepuppy-reload" { zh: "重新载入扩展", en: "Reload extensions" }
+    ToolTitleCodepuppyDocument = "tool.title.own.codepuppy-document" { zh: "读写办公文档", en: "Read and write documents" }
+    ToolTitleCodepuppyAccess = "tool.title.own.codepuppy-access" { zh: "查看云端可用状态", en: "Check cloud availability" }
+    ToolTitleCodepuppyDiagnostics = "tool.title.own.codepuppy-diagnostics" { zh: "扩展诊断", en: "Extension diagnostics" }
+    ToolTitleCodepuppyHubSearch = "tool.title.own.codepuppy-hub-search" {
+        zh: "搜索定制中心",
+        en: "Search the Customization Center"
+    }
+    ToolTitleCodepuppyHubInstall = "tool.title.own.codepuppy-hub-install" {
+        zh: "从定制中心安装",
+        en: "Install from the Customization Center"
+    }
+    ToolTitleCodepuppyHubCreate = "tool.title.own.codepuppy-hub-create" { zh: "创建扩展", en: "Create extension" }
+    ToolTitleCodepuppyHubStatus = "tool.title.own.codepuppy-hub-status" { zh: "查看扩展状态", en: "Check extension status" }
+    ToolTitleCloudWebSearch = "tool.title.own.cloud-web-search" { zh: "云端搜索网页", en: "Cloud web search" }
+    ToolTitleCloudWebFetch = "tool.title.own.cloud-web-fetch" { zh: "云端读取网页", en: "Cloud web page reading" }
+    ToolTitleCloudVision = "tool.title.own.cloud-vision" { zh: "云端识图", en: "Cloud image recognition" }
+    ToolTitleCloudImageGenerate = "tool.title.own.cloud-image-generate" { zh: "云端生成图片", en: "Cloud image generation" }
+    ToolTitleCloudVideoUnderstand = "tool.title.own.cloud-video-understand" {
+        zh: "云端理解视频",
+        en: "Cloud video understanding"
+    }
+    ToolTitleCloudDecide = "tool.title.own.cloud-decide" { zh: "云端决策", en: "Cloud decision" }
+    ToolTitleCloudAccountStatus = "tool.title.own.cloud-account-status" { zh: "云端账户状态", en: "Cloud account status" }
+    ToolTitleCloudDispatch = "tool.title.own.cloud-dispatch" { zh: "派发云端任务", en: "Start cloud task" }
+    ToolTitleCloudStatus = "tool.title.own.cloud-status" { zh: "云端任务状态", en: "Cloud task status" }
+    ToolTitleCloudCancel = "tool.title.own.cloud-cancel" { zh: "取消云端任务", en: "Cancel cloud task" }
+    SettingsScopeLabel = "settings.scope.label" { zh: "范围", en: "Scope" }
+    SettingsScopeEverywhere = "settings.scope.everywhere" { zh: "全局", en: "Global" }
+    SettingsAllowedTitle = "settings.allowed.title" { zh: "已允许的文件夹与命令", en: "Allowed folders and commands" }
+    SettingsAllowedUnread = "settings.allowed.unread" {
+        zh: "已允许的文件夹与命令读取失败，修好前一条都不生效。",
+        en: "Allowed folders and commands couldn’t be read; none apply until this is fixed."
+    }
+    SettingsAllowedKind = "settings.allowed.kind" { zh: "类型", en: "Type" }
+    SettingsAllowedContent = "settings.allowed.content" { zh: "内容", en: "Item" }
+    SettingsAllowedScope = "settings.allowed.scope" { zh: "范围", en: "Scope" }
+    SettingsAllowedAdded = "settings.allowed.added" { zh: "加入", en: "Added" }
+    SettingsAllowedRemove = "settings.allowed.remove" { zh: "移除", en: "Remove" }
+    SettingsAllowedFolder = "settings.allowed.folder" { zh: "文件夹", en: "Folder" }
+    SettingsAllowedCommand = "settings.allowed.command" { zh: "命令", en: "Command" }
+    SettingsAllowedOther = "settings.allowed.other" { zh: "能力", en: "Capability" }
+    SettingsNetworkSites = "settings.network.sites" { zh: "联网站点 · 全局", en: "Network sites · All projects" }
+    SettingsNetworkSite = "settings.network.site" { zh: "站点 / 地址", en: "Site / address" }
+    SettingsNetworkSubdomains = "settings.network.subdomains" { zh: "含子域", en: "incl. subdomains" }
+    SettingsNetworkState = "settings.network.state" { zh: "状态", en: "Status" }
+    SettingsNetworkTime = "settings.network.time" { zh: "时间", en: "Time" }
+    SettingsNetworkPassCount = "settings.network.pass-count" { zh: "放行次数", en: "Times allowed" }
+    SettingsNetworkFirstPass = "settings.network.first-pass" { zh: "首次", en: "First" }
+    SettingsNetworkLastPass = "settings.network.last-pass" { zh: "最近", en: "Latest" }
+    SettingsNetworkAlways = "settings.network.always" { zh: "始终允许", en: "Always allowed" }
+    SettingsNetworkThisRun = "settings.network.this-run" { zh: "本次运行", en: "This run" }
+    SettingsNetworkPasses = "settings.network.passes" { zh: "自动放行记录", en: "Automatically allowed connections" }
+    SettingsNetworkNotRevoked = "settings.network.not-revoked" {
+        zh: "撤销未能完整保存，请重试。",
+        en: "Revocation could not be fully saved. Please retry."
+    }
+    SettingsNetworkNotStored = "settings.network.not-stored" {
+        zh: "联网记录未能读取或保存；若撤销写入失败，重启后可能恢复。",
+        en: "Connection records could not be read or saved. If revocation could not be saved, it may return after restart."
+    }
+    PermissionVerbTool = "permission.verb.tool" { zh: "使用工具", en: "Use a tool" }
+    PermissionVerbTask = "permission.verb.task" { zh: "派出子任务", en: "Start a subtask" }
+    PermissionVerbRead = "permission.verb.read" { zh: "读文件", en: "Read files" }
+    PermissionVerbEdit = "permission.verb.edit" { zh: "改文件", en: "Edit files" }
+    PermissionVerbGlob = "permission.verb.glob" { zh: "查找文件", en: "Find files" }
+    PermissionVerbGrep = "permission.verb.grep" { zh: "搜索文件内容", en: "Search file contents" }
+    PermissionVerbWebfetch = "permission.verb.webfetch" { zh: "打开网页", en: "Open a web page" }
+    PermissionVerbWebsearch = "permission.verb.websearch" { zh: "搜索网络", en: "Search the web" }
+    PermissionVerbTodowrite = "permission.verb.todowrite" { zh: "更新待办", en: "Update the to-do list" }
+    PermissionVerbLsp = "permission.verb.lsp" { zh: "查询代码信息", en: "Look up code information" }
+    PermissionVerbSkill = "permission.verb.skill" { zh: "使用技能", en: "Use a skill" }
+    PermissionVerbDoomLoop = "permission.verb.doom-loop" { zh: "继续重复同一步", en: "Keep repeating the same step" }
+    PermissionVerbWorkflowTools = "permission.verb.workflow-tools" { zh: "让工作流使用工具", en: "Let a workflow use tools" }
+
     // ── workspace, account, customization ───────────────────────────────────────────────
     WorkspaceChoose = "workspace.choose" { zh: "选择工作目录", en: "Choose a folder" }
     WorkspaceClose = "workspace.close" { zh: "关闭工作目录", en: "Close folder" }
@@ -2441,6 +2678,8 @@ messages! {
     ApprovalAllowOnce = "approval.allow-once" { zh: "允许一次", en: "Allow once" }
     ApprovalAllowSession = "approval.allow-session" { zh: "本次会话内允许", en: "Allow for this session" }
     ApprovalAllowAlways = "approval.allow-always" { zh: "始终允许", en: "Always allow" }
+    ApprovalWholeSite = "approval.whole-site" { zh: "{} 含子域", en: "{} and subdomains" }
+    ApprovalOneHost = "approval.one-host" { zh: "仅 {}", en: "{} only" }
     ApprovalDeny = "approval.deny" { zh: "拒绝", en: "Deny" }
     ApprovalAsk = "approval.ask" { zh: "允许这次操作吗？", en: "Allow this action?" }
     ApprovalAskConnection = "approval.ask.connection" { zh: "批准联网", en: "Approve connection" }

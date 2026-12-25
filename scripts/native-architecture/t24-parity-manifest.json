@@ -887,9 +887,6 @@
         "ext-session-grants-ended"
       ],
       "unservedChannels": [
-        "tool-policy-inventory",
-        "tool-policy-set-record",
-        "tool-policy-reset",
         "ext-session-grant",
         "ext-session-grant-revoke",
         "ext-session-grants",
@@ -901,26 +898,35 @@
         "codepuppy-desktop/crates/codepuppy-permissions/src/tool_policy.rs",
         "codepuppy-desktop/apps/desktop/src/application/approvals.rs",
         "codepuppy-desktop/apps/desktop/src/application/sidecar_answers.rs",
-        "codepuppy-desktop/features/settings/src/full.rs"
+        "codepuppy-desktop/features/settings/src/full.rs",
+        "codepuppy-desktop/crates/codepuppy-permissions/src/tool_inventory.rs",
+        "codepuppy-desktop/crates/codepuppy-engine/src/connection/tool_rules.rs",
+        "codepuppy-desktop/apps/desktop/src/application/tool_rules.rs"
       ],
       "requiredSymbols": [
         "CapabilityRulesDocument",
         "ToolPolicyRecord",
         "revoke_rule",
         "write_tool_policy",
-        "RevokeRule"
+        "RevokeRule",
+        "ToolInventory",
+        "set_tool_rule",
+        "reset_tool_rules"
       ],
       "verificationTests": [
         "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
         "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::the_ask_and_deny_rules_of_the_user_hold_in_the_automatic_tier",
+        "codepuppy-desktop/tests/scenarios/tool_rules.rs::the_engine_goes_by_the_rule_of_a_tool_at_once_and_after_a_restart",
+        "codepuppy-desktop/tests/scenarios/tool_rules.rs::no_change_of_two_windows_is_lost_and_one_that_is_not_written_says_so",
         "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::what_a_signed_in_user_always_allows_is_kept_under_the_name_their_engine_looks_it_up_by",
+        "codepuppy-desktop/tests/scenarios/candidate_permissions.rs::what_an_account_allowed_counts_for_no_other_and_no_longer_than_it_is_listed",
         "codepuppy-desktop/apps/desktop/src/application/approvals.rs::a_rule_that_is_taken_back_is_gone_under_every_name_of_the_project_at_once"
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "审批、始终允许和收回规则可用。没有按工具查看或修改策略的页面，也不能重置：桌面只应答引擎发来的写入。没有给目录里的扩展按会话临时授权。候选包上没有走过收回规则。",
-      "absentInNative": ["tool_inventory", "SessionGrantView"]
+      "gap": "审批、始终允许和收回规则可用。每个工具的规则可以在「工具与网络」页逐个改、还原，文档损坏时可以重置，真实引擎从下一次调用起照它执行。没有给目录里的扩展按会话临时授权：正式版只给目录里标了 `session-grant` 的连接器这个开关，它读的第 2 版目录里没有这样的条目，所以开关从不出现，授权也从不发出。按工具改规则、收回规则、换账户后规则分开，都在候选包的引擎上走过；这几条不在候选验收里，要另外跑。",
+      "absentInNative": ["SessionGrantView"]
     },
     {
       "id": "ipc.tier",
@@ -957,7 +963,6 @@
         "workspace-writable-changed",
         "workspace-write-probe"
       ],
-      "unservedChannels": ["workspace-write-probe"],
       "inProcessChannels": ["workspace-writable-changed"],
       "nativeOwnerCrate": "codepuppy-permissions",
       "nativeSourceFiles": [
@@ -965,7 +970,8 @@
         "codepuppy-desktop/crates/codepuppy-permissions/src/unfence.rs",
         "codepuppy-desktop/crates/codepuppy-platform/src/fence.rs",
         "codepuppy-desktop/apps/desktop/src/composition/managed_engine.rs",
-        "codepuppy-desktop/apps/desktop/src/application/sidecar_answers.rs"
+        "codepuppy-desktop/apps/desktop/src/application/sidecar_answers.rs",
+        "codepuppy-desktop/crates/codepuppy-permissions/src/protected.rs"
       ],
       "requiredSymbols": [
         "decide_directory_write",
@@ -973,20 +979,23 @@
         "unfence",
         "write_probe",
         "may_leave_fence",
-        "compile_seatbelt_profile"
+        "compile_seatbelt_profile",
+        "may_be_project"
       ],
       "verificationTests": [
         "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
         "codepuppy-desktop/tests/integration/wave1_engine_security.rs::an_approved_card_opens_its_folder_in_the_engine_that_asks",
         "codepuppy-desktop/tests/integration/wave1_engine_security.rs::a_call_leaves_the_fence_only_in_a_watched_chat_the_user_took_out_of_it",
         "codepuppy-desktop/tests/integration/wave1_engine_security.rs::a_running_engine_learns_what_its_fence_makes_of_the_real_path",
+        "codepuppy-desktop/tests/integration/wave1_engine_security.rs::a_project_is_written_from_the_moment_the_user_opens_it",
         "codepuppy-desktop/crates/codepuppy-platform/src/fence.rs::the_kernel_enforces_the_allow_block_carve_outs_data_root_and_credentials",
+        "codepuppy-desktop/tests/scenarios/candidate_permissions.rs::one_answer_opens_every_folder_a_command_was_refused_in_or_none",
         "codepuppy-desktop/apps/desktop/src/composition/managed_engine.rs::the_folders_of_one_request_go_to_the_engine_in_one_revision_or_not_at_all"
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "候选包上批准一个项目外的文件夹后，同一个引擎的写入和命令都能用它；没有批准的文件夹会再问；`FullUnsandboxed` 不受围栏限制。一次批准多个文件夹时全部放行或全部拒绝，只有模块用例。页面不显示文件夹是否可写。Windows 和 Linux 没有系统级围栏。",
+      "gap": "候选包上批准一个项目外的文件夹后，同一个引擎的写入和命令都能用它；没有批准的文件夹会再问；`FullUnsandboxed` 不受围栏限制。用户打开的项目当场可写，重启后仍可写；主目录、应用自己的目录和别的位置照旧逐个文件夹询问，候选包上没有走过。一次批准多个文件夹时全部放行或全部拒绝，在候选包的引擎上走过；这一条不在候选验收里，要另外跑。Windows 和 Linux 没有系统级围栏。",
       "justification": "引擎直接向宿主确认围栏改版，没有页面要另行通知。"
     },
     {
@@ -1000,26 +1009,41 @@
         "network-egress-revoke",
         "network-egress-change"
       ],
-      "unservedChannels": ["network-egress-set-tier", "network-egress-settings", "network-egress-revoke"],
       "inProcessChannels": ["network-egress-change"],
       "nativeOwnerCrate": "codepuppy-permissions",
       "nativeSourceFiles": [
         "codepuppy-desktop/crates/codepuppy-permissions/src/egress_cua.rs",
+        "codepuppy-desktop/crates/codepuppy-permissions/src/public_suffix.rs",
         "codepuppy-desktop/crates/codepuppy-platform/src/proxy.rs",
         "codepuppy-desktop/apps/desktop/src/application/approval_desk.rs",
-        "codepuppy-desktop/apps/desktop/src/composition/egress.rs"
+        "codepuppy-desktop/apps/desktop/src/composition/egress.rs",
+        "codepuppy-desktop/apps/desktop/src/application/sites.rs",
+        "codepuppy-desktop/crates/codepuppy-permissions/src/network_activity.rs"
       ],
-      "requiredSymbols": ["EgressDesk", "HeldConnection", "EgressProxyHost", "forget_site", "EgressPolicy"],
+      "requiredSymbols": [
+        "EgressDesk",
+        "HeldConnection",
+        "EgressProxyHost",
+        "forget_site",
+        "EgressPolicy",
+        "set_pass_basis",
+        "revoke_site",
+        "RunningWork",
+        "registered_domain"
+      ],
       "verificationTests": [
+        "codepuppy-desktop/tests/scenarios/tool_rules.rs::a_tier_says_whether_a_connection_is_asked_about_and_the_page_takes_a_site_back",
+        "codepuppy-desktop/tests/integration/wave1_engine_security.rs::a_site_is_taken_back_on_the_page_and_its_connection_ends_at_once",
         "codepuppy-desktop/tests/integration/wave1_engine_security.rs::a_connection_waits_for_a_card_in_every_chat_and_ends_the_moment_its_permission_does",
         "codepuppy-desktop/tests/integration/wave1_engine_security.rs::a_site_is_saved_before_its_connection_passes_and_admits_it_after_a_restart",
         "codepuppy-desktop/tests/integration/production_composition_g6.rs::an_engine_leaves_through_production_with_its_own_credential_and_the_user_is_asked_about_the_rest",
+        "codepuppy-desktop/crates/codepuppy-permissions/src/egress_documents.rs::a_remembered_site_admits_every_name_of_its_owner_and_no_other",
         "codepuppy-desktop/apps/desktop/src/application/approval_desk.rs::an_answer_once_lets_every_waiting_connection_through_for_this_engine_only"
       ],
-      "provenBy": "codepuppy-desktop/tests/integration/production_composition_g6.rs::an_engine_leaves_through_production_with_its_own_credential_and_the_user_is_asked_about_the_rest",
-      "evidenceLevel": "④",
+      "provenBy": "codepuppy-desktop/tests/scenarios/tool_rules.rs::a_tier_says_whether_a_connection_is_asked_about_and_the_page_takes_a_site_back",
+      "evidenceLevel": "⑤",
       "status": "partial-with-gap",
-      "gap": "连接会等用户在卡片上决定，记住的网站重启后仍有效。没有页面列出或收回已允许的网站，只有清除数据会忘掉它们。权限档位不会传给网络出口。只有 macOS 的引擎经过策略代理。用户的网络代理本身要用 TLS 连接时（`https://` 代理）不支持：连接失败并说明原因，不会绕过它直连。",
+      "gap": "连接会等用户在卡片上决定，记住的网站重启后仍有效。已允许的网站列在「工具与网络」页，收回后它的连接立即断开。自动和不受限两档不询问，去过哪里列在同一页。始终允许一个网站，同一主域名下的主机名都不再问，主域名按公共后缀表判断，和发布版一样；托管平台上各用户的网站各算一个。在候选包的引擎上走过，不在候选验收里。只有 macOS 的引擎经过策略代理。用户的网络代理本身要用 TLS 连接时（`https://` 代理）不支持：连接失败并说明原因，不会绕过它直连。",
       "justification": "宿主、页面和领域在同一个进程里，没有渲染进程要通知或要桥接，状态直接从领域快照取。"
     },
     {
@@ -3765,15 +3789,16 @@
       "id": "tool-policy-document",
       "class": "previously-static",
       "proofSide": "native",
-      "evidenceLevel": "③",
-      "gap": "桌面按同一格式写整份文档，拒绝重复和坏记录。没有让真实引擎读过桌面写的文档。",
+      "evidenceLevel": "⑤",
+      "gap": "桌面按同一格式写整份文档，拒绝重复和坏记录；真实引擎读它，从下一次调用起照它执行，重启后也一样。候选包上没有走过。",
       "nativeSourceFiles": ["codepuppy-desktop/crates/codepuppy-permissions/src/tool_policy.rs"],
       "requiredSymbols": ["ToolPolicyRecord"],
       "verificationTests": [
+        "codepuppy-desktop/tests/scenarios/tool_rules.rs::the_engine_goes_by_the_rule_of_a_tool_at_once_and_after_a_restart",
         "codepuppy-desktop/tests/integration/wave1_engine_security.rs::the_tool_settings_are_written_whole_and_a_write_that_fails_leaves_the_ones_there_were",
         "codepuppy-desktop/crates/codepuppy-permissions/src/tool_policy.rs::two_records_about_the_same_tools_make_no_document"
       ],
-      "provenBy": "codepuppy-desktop/tests/integration/wave1_engine_security.rs::the_tool_settings_are_written_whole_and_a_write_that_fails_leaves_the_ones_there_were"
+      "provenBy": "codepuppy-desktop/tests/scenarios/tool_rules.rs::the_engine_goes_by_the_rule_of_a_tool_at_once_and_after_a_restart"
     },
     {
       "id": "tool-policy-partitions",
@@ -3838,21 +3863,23 @@
       "id": "tool-policy-settings-api",
       "class": "previously-gapped",
       "proofSide": "native",
-      "evidenceLevel": "③",
+      "evidenceLevel": "⑤",
       "closedBy": ["#2062"],
-      "closure": "桌面应答引擎发来的工具策略写入，整份写入，失败时保留原文件。",
-      "gap": "没有按工具改策略的页面，用户只能在卡片上选「始终允许」、收回规则或改配置原文。",
+      "closure": "桌面应答引擎发来的工具策略写入，整份写入，失败时保留原文件。「工具与网络」页按工具改规则，两个窗口同时改的都保留，没有保存的在那一行说明。",
+      "gap": "候选包上没有走过按工具改策略。",
       "nativeSourceFiles": [
+        "codepuppy-desktop/apps/desktop/src/application/tool_rules.rs",
         "codepuppy-desktop/apps/desktop/src/application/sidecar_answers.rs",
         "codepuppy-desktop/crates/codepuppy-engine/src/managed/tool_policy.rs",
         "codepuppy-desktop/crates/codepuppy-permissions/src/tool_policy.rs"
       ],
       "requiredSymbols": ["write_tool_policy", "ToolPolicyRecord"],
       "verificationTests": [
+        "codepuppy-desktop/tests/scenarios/tool_rules.rs::no_change_of_two_windows_is_lost_and_one_that_is_not_written_says_so",
         "codepuppy-desktop/tests/integration/wave1_engine_security.rs::the_tool_settings_are_written_whole_and_a_write_that_fails_leaves_the_ones_there_were",
         "codepuppy-desktop/crates/codepuppy-permissions/src/tool_policy.rs::a_record_the_extension_would_quarantine_the_document_for_is_never_written"
       ],
-      "provenBy": "codepuppy-desktop/tests/integration/wave1_engine_security.rs::the_tool_settings_are_written_whole_and_a_write_that_fails_leaves_the_ones_there_were"
+      "provenBy": "codepuppy-desktop/tests/scenarios/tool_rules.rs::no_change_of_two_windows_is_lost_and_one_that_is_not_written_says_so"
     },
     {
       "id": "tool-renames",
@@ -4589,7 +4616,7 @@
       "proofSide": "native",
       "evidenceLevel": "⑥",
       "closedBy": ["#2062", "#2063"],
-      "gap": "候选包上走过批准单个项目外文件夹和 `FullUnsandboxed`。一次批准多个文件夹时全部放行或全部拒绝，只有模块用例。Windows 和 Linux 没有系统级围栏。",
+      "gap": "候选包上走过批准单个项目外文件夹和 `FullUnsandboxed`。一次批准多个文件夹时全部放行或全部拒绝，在候选包的引擎上走过；这一条不在候选验收里，要另外跑。Windows 和 Linux 没有系统级围栏。",
       "nativeSourceFiles": [
         "codepuppy-desktop/crates/codepuppy-engine/src/sidecar_wire.rs",
         "codepuppy-desktop/crates/codepuppy-engine/src/managed.rs",
@@ -4613,6 +4640,7 @@
         "codepuppy-desktop/tests/integration/wave1_engine_security.rs::no_engine_without_its_host_leaves_the_fence",
         "codepuppy-desktop/crates/codepuppy-engine/src/sidecar_wire/tests/execution.rs::a_new_fence_arrives_whole_and_is_confirmed_or_refused_by_its_revision",
         "codepuppy-desktop/crates/codepuppy-platform/src/fence.rs::the_kernel_enforces_the_allow_block_carve_outs_data_root_and_credentials",
+        "codepuppy-desktop/tests/scenarios/candidate_permissions.rs::one_answer_opens_every_folder_a_command_was_refused_in_or_none",
         "codepuppy-desktop/apps/desktop/src/composition/managed_engine.rs::the_folders_of_one_request_go_to_the_engine_in_one_revision_or_not_at_all"
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one"
@@ -4708,7 +4736,7 @@
           "equals": []
         }
       ],
-      "correction": "就绪报告给⑥且没有缺口，那是旧提交的候选包，当时没有 EP-04 的在线围栏改版 `fence-revision` 和 EP-09 的 `FullUnsandboxed` 解围。#2062、#2063 接通两项后，已在 `a0cf8108e1` 构建的候选包上重跑：当前是⑥，一次批准多个文件夹仍只到③。",
+      "correction": "就绪报告给⑥且没有缺口，那是旧提交的候选包，当时没有 EP-04 的在线围栏改版 `fence-revision` 和 EP-09 的 `FullUnsandboxed` 解围。#2062、#2063 接通两项后，已在 `a0cf8108e1` 构建的候选包上重跑：当前是⑥。一次批准多个文件夹由 `candidate_permissions.rs` 走，候选验收还不跑它。",
       "requires": [
         {
           "file": "codepuppy-desktop/crates/codepuppy-engine/src/sidecar_wire.rs",

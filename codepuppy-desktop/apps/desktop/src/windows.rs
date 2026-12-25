@@ -24,6 +24,7 @@ use feature_settings::ProblemView;
 use crate::application::approval_desk::PresentedApproval;
 use crate::application::approvals::SavedRules;
 use crate::application::pages::Place;
+use crate::application::tool_rules::RulesOf;
 use crate::application::{HostError, WindowParts, WorkspacePart};
 use crate::bindings::sidebar::Sidebar;
 use crate::bindings::{dialog, palette};
@@ -106,6 +107,8 @@ impl PresentedPage {
 pub struct PresentedSettings {
     /// The rules it listed, with where they are saved; `None` until they were read.
     pub(crate) rules: Option<SavedRules>,
+    /// Whose rules of the tools it showed.
+    pub(crate) tools: Option<RulesOf>,
     pub props: feature_settings::ViewProps,
 }
 
@@ -212,6 +215,8 @@ pub(crate) enum PageTextField {
     ChatName,
     /// The search over everything.
     Palette,
+    /// The search of the tools in the settings.
+    ToolSearch,
 }
 
 impl PageTextField {
@@ -233,6 +238,7 @@ impl PageTextField {
             Self::Builtin => feature_customization::BUILTIN_TEXT_KEY,
             Self::ChatName => dialog::NAME_KEY,
             Self::Palette => palette::PALETTE,
+            Self::ToolSearch => feature_settings::tool_rules::TOOL_SEARCH,
         }
     }
 
@@ -386,6 +392,8 @@ impl WindowState {
             }
             Surface::Conversation => (key == feature_conversation::ATTACHMENT_INPUT)
                 .then_some((PageTextField::Attachment, self.parts.conversation().attachment_input())),
+            Surface::Settings => (key == feature_settings::tool_rules::TOOL_SEARCH)
+                .then_some((PageTextField::ToolSearch, self.parts.tool_rules().query())),
             Surface::Customization => match key {
                 feature_customization::IMPORT_INPUT_KEY => {
                     Some((PageTextField::Import, self.parts.extensions().import_input()))
@@ -398,7 +406,7 @@ impl WindowState {
                 }
                 _ => None,
             },
-            Surface::Automations | Surface::Settings | Surface::Account => None,
+            Surface::Automations | Surface::Account => None,
         }
     }
 

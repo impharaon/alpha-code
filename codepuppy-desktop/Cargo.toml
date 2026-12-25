@@ -64,6 +64,8 @@ rune-markdown = { git = "https://github.com/anomalyco/rune", rev = "cf16c6a11094
 
 # The screen a terminal draws on: cells, colours, cursor, second screen and the lines above.
 vt100 = "0.18.1"
+# The rules of publicsuffix.org (MPL-2.0) in a crate under MIT/Apache-2.0: which hosts belong to one owner.
+psl = "2.1.284"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

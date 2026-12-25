@@ -1010,27 +1010,31 @@ impl HostCore {
         }
         props.choosing_tier = part.choosing_tier;
         props.os_sandbox = codepuppy_platform::host_target() == codepuppy_platform::HostTarget::MacOs;
-        if let (Some(card), Some(asked)) = (props.approval.as_mut(), approval)
-            && !asked.installs.is_empty()
-        {
-            // What is allowed: which folder is written, and by whom.
+        if let Some((card, asked)) = props.approval.as_mut().zip(approval) {
+            if !asked.installs.is_empty() {
+                // What is allowed: which folder is written, and by whom.
+                let catalog = codepuppy_ui::I18nCatalog::new(self.kernel.locale);
+                let goes = asked.installs.iter().map(|to| {
+                    let folder = to.folder.display().to_string();
+                    catalog.install_goes_to(to.manager, &to.packages, &folder, to.is_theirs)
+                });
+                let lines: Vec<_> = [card.scope_detail.clone()].into_iter().chain(goes).collect();
+                card.scope_detail = lines.join("\n").trim().to_owned();
+            }
             let catalog = codepuppy_ui::I18nCatalog::new(self.kernel.locale);
-            let goes = asked.installs.iter().map(|to| {
-                let folder = to.folder.display().to_string();
-                catalog.install_goes_to(to.manager, &to.packages, &folder, to.is_theirs)
-            });
-            let lines: Vec<_> = [card.scope_detail.clone()].into_iter().chain(goes).collect();
-            card.scope_detail = lines.join("\n").trim().to_owned();
-        }
-        if let Some(card) = props.approval.as_mut()
-            && approval.is_some_and(|asked| matches!(asked.facts.action, ApprovalAction::ComputerUse { .. }))
-        {
-            // It is allowed for the session at most, which the card says next to the button.
-            let catalog = codepuppy_ui::I18nCatalog::new(self.kernel.locale);
-            let [always, session] =
-                [Message::ApprovalAllowAlways, Message::ApprovalAllowSession].map(|message| catalog.text(message));
-            card.allow_always = true;
-            card.scope_detail = format!("{}\n{always}：{session}", card.scope_detail).trim().to_owned();
+            match &asked.facts.action {
+                ApprovalAction::ComputerUse { .. } => {
+                    // It is allowed for the session at most, which the card says next to the button.
+                    let [always, session] = [Message::ApprovalAllowAlways, Message::ApprovalAllowSession]
+                        .map(|message| catalog.text(message));
+                    card.allow_always = true;
+                    card.scope_detail = format!("{}\n{always}：{session}", card.scope_detail).trim().to_owned();
+                }
+                ApprovalAction::NetworkTunnel { destination } => {
+                    card.scope_detail = conversation_binding::site_words(destination.host(), &catalog);
+                }
+                _ => {}
+            }
         }
         if props.approval.is_none() {
             // What the engine waits for comes first.

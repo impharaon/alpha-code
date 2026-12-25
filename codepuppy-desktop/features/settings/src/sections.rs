@@ -26,8 +26,7 @@ pub use notifications::AlertKind;
 pub use runtimes::VersionView;
 pub(crate) use shortcuts::listed_commands;
 pub use shortcuts::{ShortcutProblem, ShortcutRecording, shortcut_field_key, shortcut_taken_by};
-pub(crate) use tools::FOLDER_RULE;
-pub use tools::{CAPABILITY_CLASHES, NO_OS_SANDBOX, SAVED_RULES};
+pub use tools::{CAPABILITY_CLASHES, NO_OS_SANDBOX};
 
 use codepuppy_ui::{Message, Node, UiIntent};
 
@@ -134,6 +133,7 @@ impl SettingsSectionTab {
     pub(crate) fn head(self, props: &ViewProps) -> Vec<Node> {
         match self {
             Self::Keybinds => shortcuts::head(props),
+            Self::Tools => tools::head(props),
             _ => Vec::new(),
         }
     }

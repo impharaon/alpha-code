@@ -22,7 +22,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use codepuppy_account::{EndpointUrl, ModelAccess, ServiceAt};
 use codepuppy_contracts::entities::{
-    AccountEpoch, CanonicalDirectory, EngineGeneration, EnginePurpose, MessageId, ServerOwner, SessionId,
+    AccountEpoch, CanonicalDirectory, EngineGeneration, EnginePurpose, InboxItemId, MessageId, ServerOwner, SessionId,
 };
 use codepuppy_contracts::layout::{
     DataRootLayout, EngineStoragePaths, EngineStorageRoots, LayoutKey, ResolvedDataLayout,
@@ -30,7 +30,7 @@ use codepuppy_contracts::layout::{
 use codepuppy_contracts::ports::{ClockPort, MonotonicInstant};
 use codepuppy_contracts::primitives::{Redacted, Sha256Digest, Sha256Hasher, UtcTimestamp};
 use codepuppy_contracts::runtime::RuntimeState;
-use codepuppy_contracts::session::{PromptAdmission, PromptSubmissionSnapshot};
+use codepuppy_contracts::session::{PromptAdmission, PromptSubmissionSnapshot, SendFailure};
 use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome};
 use codepuppy_engine::configuration::HandOver;
 use codepuppy_engine::managed::{OutsideVariables, PushedRevision, RevisionDelivery, outside_variables};
@@ -64,6 +64,7 @@ use codepuppy_models::{
     applied_platform_catalog, byok_adapter, decode_byok_catalog_v2, decode_model_catalog_v4, packaged_byok_catalog,
 };
 use codepuppy_permissions::free_writes::OpenPlace;
+use codepuppy_permissions::network_activity::{EngineWork, RunningWork};
 use codepuppy_permissions::partitions::account_partition;
 use codepuppy_permissions::protected::TOOL_POLICY_FOLDER;
 use codepuppy_permissions::rules::AccountPartition;
@@ -76,10 +77,10 @@ use codepuppy_platform::{
     RootOwnership, SystemClock, compile_seatbelt_profile, host_target, own_executable, own_folder, packaged_resources,
     prepare_channel_root, user_home, user_proxy,
 };
-use codepuppy_session::timeline::HistorySnapshot;
+use codepuppy_session::timeline::{HistoryExecution, HistorySnapshot, TimelineEvent};
 use codepuppy_session::{
-    CallKind, CallsUnread, ControlFailure, ElicitationReply, EngineControl, EngineControlPort, PromptReconcilePort,
-    PromptTransportPort, ReconcileOutcome, SendNow, SentCommand, SlashCall,
+    CallKind, CallsUnread, ControlFailure, ElicitationReply, EngineControl, EngineControlPort, InboxEvent,
+    PromptReconcilePort, PromptTransportPort, ReconcileOutcome, SendNow, SentCommand, SlashCall,
 };
 use codepuppy_settings::runtimes::RuntimesPort;
 use codepuppy_storage::chats::{ChatsDatabase, EngineMigrations};
@@ -113,7 +114,7 @@ use super::runtimes::PinnedRuntimes;
 use super::services::{Installed, Services};
 use super::system::engine_logs;
 use super::{CompositionError, PlatformWriteHardening, owned};
-use crate::application::approval_desk::WriteFence;
+use crate::application::approval_desk::{EgressDesk, WriteFence};
 use crate::application::{AdmittedAnswer, AskingEngine, SidecarAnswers};
 use crate::runtime::{AcquireError, RuntimeDiagnostics, StartFailure, StopReport};
 
@@ -444,6 +445,9 @@ struct KnownEngine {
     /// What it writes under now; `None` where this system has no fence.
     fence: Mutex<Option<WriteFence>>,
     sessions: Mutex<EngineSessions>,
+    work: Mutex<OpenWork>,
+    /// Decides about its connections, where they are held.
+    egress: Option<Arc<EgressDesk>>,
     /// The folders it has opened that nobody was told of yet, by its own names for them.
     opened: Mutex<VecDeque<String>>,
     /// The platform's endpoint it was started for.
@@ -467,6 +471,23 @@ struct KnownEngine {
     /// It could not load its configuration again the last time it was to.
     failed_to_load: AtomicBool,
     gone: AtomicBool,
+}
+
+/// What runs in an engine that may connect.
+#[derive(Default)]
+struct OpenWork {
+    work: EngineWork,
+    /// The sessions it was of so far, each with those it works for. That never changes.
+    lineages: BTreeMap<SessionId, Vec<SessionId>>,
+}
+
+impl OpenWork {
+    /// Whether anything runs for `session` still, its subagents included.
+    fn is_at_work_for(&self, session: &SessionId) -> bool {
+        self.work.sessions().any(|at_work| {
+            at_work == session || self.lineages.get(at_work).is_some_and(|lineage| lineage.contains(session))
+        })
+    }
 }
 
 /// The tables an engine was handed since its start.
@@ -673,11 +694,60 @@ impl KnownEngine {
         process.notify(&HostNotice::EgressProxy(proxy.unwrap_or_default())).ok();
     }
 
-    /// Takes what its extension says is running. Nothing is made of it but whether it speaks of this
-    /// engine: the cards of its connections name no tool yet.
-    fn confirm(&self, report: &NetworkActivityReport) -> NetworkActivityReply {
-        let own = |session: &EngineSessionRef| session.generation == self.generation.get();
-        NetworkActivityReply { seq: report.seq, ok: report.sessions.iter().all(own) }
+    /// Takes what its extension says is running. It waits for the answer before the tool goes on, so the
+    /// first connection of that is decided by its own tier already.
+    fn confirm(&self, NetworkActivityReport { seq, work }: NetworkActivityReport) -> NetworkActivityReply {
+        // One whose end nobody heard of. What the engine does not say counts as running.
+        let is_over = |work: &RunningWork| {
+            let session = work.session();
+            let shell = work.shell().zip(self.running.get());
+            let runs = shell.and_then(|(shell, (_, connection))| {
+                connection.shell_runs(&session.session, &session.directory, shell)
+            });
+            runs == Some(false)
+        };
+        let work = work.without(is_over);
+        for session in work.running().iter().map(RunningWork::session) {
+            if !lock(&self.work).lineages.contains_key(&session.session)
+                && let Some((_, connection)) = self.running.get()
+                && let Some(lineage) = connection.session_lineage(&session.session, session.directory.as_str())
+            {
+                lock(&self.work).lineages.insert(session.session.clone(), lineage);
+            }
+        }
+        let ok = lock(&self.work).work.take(self.generation.get(), seq, work);
+        self.vouch();
+        NetworkActivityReply { seq, ok }
+    }
+
+    /// Notes where the turns of its sessions stand: that says how long a chat is outside the fence.
+    fn follow_turns(&self, said: &EngineLiveNotification) {
+        let EngineLiveNotification::SessionEvent { session, event, .. } = said else { return };
+        match &event.event {
+            TimelineEvent::ExecutionStarted { .. } => lock(&self.sessions).turn_began(session),
+            TimelineEvent::Inbox(InboxEvent::Delivered { id }) => {
+                lock(&self.sessions).taken_up(session, InboxItemId::as_str(id));
+            }
+            TimelineEvent::ExecutionIdle | TimelineEvent::ExecutionInterrupted | TimelineEvent::ExecutionCutOff => {
+                self.turn_ended(session);
+            }
+            _ => {}
+        }
+    }
+
+    fn turn_ended(&self, session: &SessionId) {
+        let leaves_work = lock(&self.work).is_at_work_for(session);
+        lock(&self.sessions).turn_ended(session, leaves_work);
+    }
+
+    /// Says whether its connections need a question now: that depends on what runs and on the tier of each.
+    fn vouch(&self) {
+        let Some(egress) = &self.egress else { return };
+        // Held until it was said, so that the last to look is the last to speak.
+        let open = lock(&self.work);
+        let sessions = lock(&self.sessions).clone();
+        let tier = |session: &SessionId| sessions.tier(open.lineages.get(session)?);
+        egress.set_pass_basis(self.generation, open.work.basis(tier).filter(|_| !self.is_gone()));
     }
 }
 
@@ -746,7 +816,7 @@ impl Question {
                 Some(HostReply::ConnectorLaunch(engine.launches.answer(asked, &by)))
             }
             (SidecarInbound::NetworkActivity(report), _, Some(engine)) => {
-                Some(HostReply::NetworkActivity(engine.confirm(report)))
+                Some(HostReply::NetworkActivity(engine.confirm(report.clone())))
             }
             (SidecarInbound::PackageManager(asked), _, Some(engine)) => {
                 Some(HostReply::PackageManager(engine.package_manager(asked)))
@@ -928,6 +998,7 @@ impl EngineDesk {
         let forgotten = lock(&self.engines).remove(&generation);
         if let Some(engine) = forgotten {
             engine.gone.store(true, Ordering::SeqCst);
+            engine.vouch();
             engine.close_packages();
             engine.launches.close();
             if let Some(documents) = &engine.documents {
@@ -1934,6 +2005,8 @@ impl ManagedEngineActivator {
             tool_policy: Path::new(prepared.data.as_str()).join(TOOL_POLICY_FOLDER),
             fence: Mutex::new(writes),
             sessions: Mutex::default(),
+            work: Mutex::default(),
+            egress: self.egress.get().and_then(|egress| egress.desk()),
             opened: Mutex::default(),
             endpoint: given.platform.clone(),
             provider_keys,
@@ -2042,11 +2115,18 @@ impl EngineLivePort for LiveConnection {
                 return Some(EngineLiveNotification::FolderReady { directory });
             }
         }
-        self.events.recv_timeout(Duration::ZERO)
+        let said = self.events.recv_timeout(Duration::ZERO)?;
+        self.known.follow_turns(&said);
+        Some(said)
     }
 
     fn history(&self, session: &SessionId) -> Result<HistorySnapshot, EngineReadError> {
-        self.connection.fetch_history_snapshot(session)
+        let history = self.connection.fetch_history_snapshot(session)?;
+        if matches!(history.execution, HistoryExecution::Idle | HistoryExecution::CutOff) {
+            // Its end may be among the events that were missed.
+            self.known.turn_ended(session);
+        }
+        Ok(history)
     }
 
     fn pending_approvals(&self, session: &SessionId) -> Result<Vec<EngineApproval>, EngineReadError> {
@@ -2072,6 +2152,7 @@ impl EngineLivePort for LiveConnection {
         // Before the engine hears of it: from then on none of them leaves the fence.
         let ids = sessions.iter().filter_map(|session| SessionId::new(session.session_id.as_str()).ok());
         lock(&self.known.sessions).set_unattended(ids);
+        self.known.vouch();
         let published = self.process.publish_unattended(sessions);
         published.map_or(UnattendedDelivery::NotDelivered, |published| published.wait(limit))
     }
@@ -2112,21 +2193,54 @@ struct WatchedPrompts {
 }
 
 impl WatchedPrompts {
-    fn prompted(&self, submission: &PromptSubmissionSnapshot) {
-        if let Some(session) = &submission.session_id {
-            lock(&self.known.sessions).prompted(session, submission.agent.as_deref());
+    /// Has `send` have `message` go out in `session`, for `agent` to work on. No turn comes of it when its answer
+    /// `is_refused`.
+    fn watch<T>(
+        &self,
+        session: &SessionId,
+        agent: Option<&str>,
+        message: Option<&MessageId>,
+        send: impl FnOnce() -> T,
+        is_refused: impl FnOnce(&T) -> bool,
+    ) -> T {
+        let is_first = lock(&self.known.sessions).prompted(session, agent, message);
+        self.known.vouch();
+        let sent = send();
+        if is_first && is_refused(&sent) {
+            self.known.turn_ended(session);
         }
+        sent
+    }
+
+    /// Has `send` send `submission`, whose message is called `message` there.
+    fn watch_prompt(
+        &self,
+        submission: &PromptSubmissionSnapshot,
+        message: Option<&MessageId>,
+        send: impl FnOnce() -> PromptAdmission,
+    ) -> PromptAdmission {
+        let Some(session) = &submission.session_id else { return send() };
+        self.watch(session, submission.agent.as_deref(), message, send, |sent| {
+            matches!(sent, PromptAdmission::Rejected { failure: SendFailure::Definite { .. } })
+        })
     }
 }
 
 impl EngineControlPort for WatchedPrompts {
     fn control(&self, request: &EngineControl) -> Result<(), ControlFailure> {
-        if let EngineControl::Compact { session, tier: Some(tier) }
-        | EngineControl::SendNow(SendNow { session, tier: Some(tier), .. }) = request
-        {
-            lock(&self.known.sessions).prompted(session, tier.agent_name());
-        }
-        self.connection.control(request)
+        let control = || self.connection.control(request);
+        let (session, tier, message) = match request {
+            // What waits has the name of the message it becomes.
+            EngineControl::SendNow(SendNow { session, item, tier: Some(tier), .. }) => {
+                (session, tier, MessageId::new(item.as_str()).ok())
+            }
+            // The engine names what it sums up.
+            EngineControl::Compact { session, tier: Some(tier) } => (session, tier, None),
+            _ => return control(),
+        };
+        self.watch(session, tier.agent_name(), message.as_ref(), control, |sent| {
+            matches!(sent, Err(ControlFailure::Refused | ControlFailure::EngineOffline))
+        })
     }
 
     fn settle_elicitation(&self, reply: &ElicitationReply) -> Result<(), ControlFailure> {
@@ -2136,8 +2250,7 @@ impl EngineControlPort for WatchedPrompts {
 
 impl PromptTransportPort for WatchedPrompts {
     fn submit(&self, submission: &PromptSubmissionSnapshot) -> PromptAdmission {
-        self.prompted(submission);
-        self.connection.submit(submission)
+        self.watch_prompt(submission, Some(&submission.message_id), || self.connection.submit(submission))
     }
 
     fn called(
@@ -2150,8 +2263,9 @@ impl PromptTransportPort for WatchedPrompts {
     }
 
     fn call(&self, submission: &PromptSubmissionSnapshot, call: &SlashCall<'_>) -> PromptAdmission {
-        self.prompted(submission);
-        self.connection.call(submission, call)
+        // The engine names what a command makes.
+        let message = (call.kind != CallKind::Command).then_some(&submission.message_id);
+        self.watch_prompt(submission, message, || self.connection.call(submission, call))
     }
 }
 
@@ -2492,6 +2606,8 @@ pub(crate) mod tests {
             tool_policy: PathBuf::new(),
             fence: Mutex::default(),
             sessions: Mutex::default(),
+            work: Mutex::default(),
+            egress: None,
             opened: Mutex::default(),
             endpoint: None,
             provider_keys: Sha256Digest::from_bytes([0; 32]),

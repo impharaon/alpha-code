@@ -393,7 +393,7 @@ export const IPC: Record<string, Binding> = {
   },
   "ipc.permissions": {
     action: "CapabilityRulesDocument",
-    unserved: 7,
+    unserved: 4,
     proof: {
       in: "a_command_is_allowed_for_good",
       says: [
@@ -402,8 +402,8 @@ export const IPC: Record<string, Binding> = {
         'run.follow("third prompt, allowed by the rule", None, "call_ruled");',
       ],
     },
-    seen: ["save_rules", "conversation/approval"],
-    absent: ["tool_inventory", "SessionGrantView"],
+    seen: ["save_rules", "conversation/approval", "SettingsToolsStateAsk"],
+    absent: ["SessionGrantView"],
     says: { gap: "收回规则" },
     published: /^(tool-policy-.+|ext-session-grant.*)$/,
   },
@@ -418,7 +418,6 @@ export const IPC: Record<string, Binding> = {
   },
   "ipc.fence": {
     action: "decide_directory_write",
-    unserved: 1,
     proof: {
       in: "folders_outside_the_project",
       says: [
@@ -427,21 +426,28 @@ export const IPC: Record<string, Binding> = {
         "assert!(!everywhere.exists());",
       ],
     },
-    seen: ["unfence", "WriteProbe", "LiveFence", "compile_seatbelt_profile", "fence-revision"],
+    seen: [
+      "unfence",
+      "WriteProbe",
+      "LiveFence",
+      "compile_seatbelt_profile",
+      "fence-revision",
+      "next_engine_writes",
+      "ApprovalChanged",
+    ],
     says: { gap: "FullUnsandboxed", justification: "围栏改版" },
     published: /^(directory-.+|workspace-writ.+)$/,
   },
   "ipc.egress": {
     action: "EgressPolicy",
-    unserved: 3,
     proof: {
       says: [
-        'poll_until(&host, "the card of the held connection", |host| host.pending_approvals().len() == 1);',
-        "ConversationAction::AnswerApproval(ApprovalAnswer::AllowOnce)",
-        'assert_eq!(status(&mut held), "HTTP/1.1 200");',
+        'assert_eq!(run.connects("free", free, &[]), (Vec::new(), true), "nobody is asked in the automatic tier");',
+        "press(&mut run.tools, &list_item_key(SITES, 0));",
+        '(Some(&place(asked_about)), false), "the site is asked about again");',
       ],
     },
-    seen: ["EgressDesk", "EgressProxyHost", "forget_site"],
+    seen: ["EgressDesk", "EgressProxyHost", "forget_site", "SITES"],
     says: { gap: "已允许的网站", justification: "状态直接从领域快照取" },
     published: /^network-egress-/,
   },
@@ -1538,9 +1544,13 @@ export const AUTHORITIES: Record<string, Binding & { crate?: string }> = {
   "tool-policy-document": {
     action: "ToolPolicyRecord",
     proof: {
-      says: ['assert_eq!(ask("save", records.clone()), json!({ "ok": true }));', "assert_eq!(saved(), first);"],
+      says: [
+        'run.chooses(SHELL, "Disable", Message::SettingsToolsStateDisabled);',
+        'assert_eq!(chosen(&machine), [("builtin::shell".to_owned(), "disabled".to_owned())]);',
+        '"the next engine goes by it too");',
+      ],
     },
-    seen: ["tool_policy_document"],
+    seen: ["tool_policy_document", "saved"],
     says: { gap: "整份文档" },
   },
   "tool-policy-partitions": {
@@ -1582,12 +1592,12 @@ export const AUTHORITIES: Record<string, Binding & { crate?: string }> = {
     action: "write_tool_policy",
     proof: {
       says: [
-        "for refused in [twice,",
-        'assert!(answer["error"].is_string() && answer.get("ok").is_none(),',
-        'let put_aside = ask("reset", Value::Null);',
+        'assert_eq!(chosen(&machine), both("disabled", "ask"));',
+        'until_within(&mut run.tools, ENGINE_PATIENCE, "the refusal", |rt| shown(rt, READ).2);',
+        "assert_eq!(std::fs::read(&document).unwrap(), before);",
       ],
     },
-    seen: ["bindingDigest"],
+    seen: ["bindingDigest", "put_aside"],
     says: { closure: "工具策略写入", gap: "按工具改策略" },
     crate: "codepuppy-desktop",
   },
@@ -1872,7 +1882,7 @@ export const AUTHORITIES: Record<string, Binding & { crate?: string }> = {
         'assert_eq!(std::fs::read_to_string(&everywhere).unwrap(), "free\\n");',
       ],
     },
-    seen: ["fence-revision", "UNSANDBOXED_AGENT", "WriteProbe", "SANDBOX_EXEC", "LiveFence"],
+    seen: ["fence-revision", "UNSANDBOXED_AGENT", "WriteProbe", "SANDBOX_EXEC", "LiveFence", "ApprovalChanged"],
     says: { gap: "FullUnsandboxed" },
   },
   "runtime-plugin-admission": {

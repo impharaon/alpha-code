@@ -105,8 +105,13 @@ impl Bench {
         let fence = ProxyFence { account_epoch: AccountEpoch::new(1), engine_generation: EngineGeneration::new(1) };
         let proxy = Arc::new(EgressProxyHost::new(Box::new(OsSecretSource), fence));
         let limits = EgressServerLimits::default();
-        let server =
-            LoopbackEgressServer::start(Arc::clone(&proxy), Arc::new(Nobody), Arc::new(DirectDialer), limits).unwrap();
+        let server = LoopbackEgressServer::start(
+            Arc::clone(&proxy),
+            Arc::new(Nobody),
+            Arc::new(DirectDialer::default()),
+            limits,
+        )
+        .unwrap();
         let installation = homebrew(&folder.join("prefix"), brew);
         Self { folder, server, proxy, installation }
     }

@@ -17,10 +17,12 @@ use codepuppy_settings::{
 };
 use codepuppy_ui::host::KeyPlatform;
 use codepuppy_ui::{I18nCatalog, Locale, Message, ShortcutReport, ThemeChoice};
+use feature_settings::allowed::{AllowedView, SitesView};
+use feature_settings::tool_rules::ToolsView;
 use feature_settings::{
     CapabilityDocumentStatus, CapabilityDocumentView, CapabilityProblemView, ClashView, DocumentHealth, EditorChoice,
     FeatureAction as SettingsAction, MemoryCandidateView, MemoryProjectionStatus, MemoryProjectionView, ProblemView,
-    RowSave, SavedRuleView, SettingsSectionTab, SettingsTextField, ShortcutRecording, StartedView, VersionView,
+    RowSave, SettingsSectionTab, SettingsTextField, ShortcutRecording, StartedView, VersionView,
     ViewProps as SettingsProps,
 };
 
@@ -84,8 +86,10 @@ pub struct WindowSettings {
     pub recording: Option<ShortcutRecording>,
     pub memory: MemoryProjectionView,
     pub capability: Option<CapabilityDocumentView>,
+    pub tools: ToolsView,
     /// What the user allowed for good where the window works.
-    pub saved_rules: Vec<SavedRuleView>,
+    pub allowed: AllowedView,
+    pub sites: Option<SitesView>,
     /// Whether this system confines what the assistant runs.
     pub os_sandbox: bool,
     pub export: StartedView,
@@ -219,7 +223,9 @@ pub fn props(settings: &SettingsSnapshot, window: WindowSettings) -> SettingsPro
         editors,
         memory: window.memory,
         capability: window.capability,
-        saved_rules: window.saved_rules,
+        tools: window.tools,
+        allowed: window.allowed,
+        sites: window.sites,
         os_sandbox: window.os_sandbox,
         export: window.export,
         restart: window.restart,

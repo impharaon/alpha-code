@@ -4,7 +4,9 @@
 
 use std::fmt;
 
-use codepuppy_contracts::entities::CanonicalDirectory;
+use codepuppy_contracts::entities::{CanonicalDirectory, SessionId};
+use codepuppy_permissions::egress_documents::EgressSessionRef;
+use codepuppy_permissions::network_activity::{RunningWork, WorkReport};
 use codepuppy_permissions::tool_policy::{ToolPolicyPartition, ToolPolicyRecord};
 use codepuppy_permissions::unfence::UnfenceRefusal;
 use serde::{Deserialize, Serialize};
@@ -144,19 +146,23 @@ impl UnfenceReply {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NetworkActivityReport {
     pub seq: u64,
-    /// The session each of them belongs to. What it is is not modelled here yet.
-    pub sessions: Vec<EngineSessionRef>,
+    pub work: WorkReport,
 }
 
+/// `NetworkActivity` of `network-egress-wire.ts`.
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 enum NetworkActivity {
     Tool {
+        #[serde(rename = "invocationID")]
+        invocation: String,
         #[serde(rename = "ref")]
         call: ToolRef,
     },
     Shell {
-        session: EngineSessionRef,
+        session: EgressSessionRef,
+        #[serde(rename = "shellID")]
+        shell: String,
     },
 }
 
@@ -164,24 +170,32 @@ enum NetworkActivity {
 struct ToolRef {
     generation: u64,
     #[serde(rename = "sessionID")]
-    session_id: String,
-    directory: String,
+    session: SessionId,
+    directory: CanonicalDirectory,
 }
 
-impl NetworkActivity {
-    fn session(self) -> EngineSessionRef {
-        match self {
-            Self::Tool { call: ToolRef { generation, session_id, directory } } => {
-                EngineSessionRef { generation, session_id, directory }
+impl From<NetworkActivity> for RunningWork {
+    fn from(activity: NetworkActivity) -> Self {
+        match activity {
+            NetworkActivity::Tool { invocation, call: ToolRef { generation, session, directory } } => {
+                Self::Tool { invocation, session: EgressSessionRef { generation, session, directory } }
             }
-            Self::Shell { session } => session,
+            NetworkActivity::Shell { session, shell } => Self::Shell { shell, session },
         }
     }
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum NetworkOp {
+    Enter,
+    Leave,
+}
+
+#[derive(Deserialize)]
 pub(super) struct NetworkActivityBody {
     seq: u64,
+    op: NetworkOp,
     activity: NetworkActivity,
 }
 
@@ -192,14 +206,18 @@ pub(super) struct NetworkSnapshotBody {
 }
 
 impl From<NetworkActivityBody> for NetworkActivityReport {
-    fn from(NetworkActivityBody { seq, activity }: NetworkActivityBody) -> Self {
-        Self { seq, sessions: vec![activity.session()] }
+    fn from(NetworkActivityBody { seq, op, activity }: NetworkActivityBody) -> Self {
+        let work = match op {
+            NetworkOp::Enter => WorkReport::Began(activity.into()),
+            NetworkOp::Leave => WorkReport::Ended(activity.into()),
+        };
+        Self { seq, work }
     }
 }
 
 impl From<NetworkSnapshotBody> for NetworkActivityReport {
     fn from(NetworkSnapshotBody { seq, activities }: NetworkSnapshotBody) -> Self {
-        Self { seq, sessions: activities.into_iter().map(NetworkActivity::session).collect() }
+        Self { seq, work: WorkReport::All(activities.into_iter().map(RunningWork::from).collect()) }
     }
 }
 

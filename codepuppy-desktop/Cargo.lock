@@ -169,6 +169,7 @@ name = "codepuppy-permissions"
 version = "0.4.0"
 dependencies = [
  "codepuppy-contracts",
+ "psl",
  "serde",
  "serde_json",
  "thiserror",
@@ -468,6 +469,21 @@ source = "git+https://github.com/anomalyco/rune?rev=cf16c6a1109477a8efe848cc8884
 dependencies = [
  "libc",
 ]
+
+[[package]]
+name = "psl"
+version = "2.1.284"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c1efa97a61df3b3d545f834703de3e5557f9f3669f7795e66c7bbac012a89afe"
+dependencies = [
+ "psl-types",
+]
+
+[[package]]
+name = "psl-types"
+version = "2.0.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "33cb294fe86a74cbcf50d4445b37da762029549ebeea341421c7c70370f86cac"
 
 [[package]]
 name = "quote"

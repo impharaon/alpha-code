@@ -151,6 +151,8 @@ impl DesktopHost {
             core.restore_after_frame();
             // What a lane refused earlier is offered again first: a fence advance and the wipe of ended epochs.
             core.submit_due_fence();
+            core.follow_tool_rules();
+            core.follow_sites();
             core.wipe_ended_epochs();
             core.follow_lists();
             core.follow_renewal();

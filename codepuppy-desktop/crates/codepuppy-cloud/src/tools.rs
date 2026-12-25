@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use codepuppy_contracts::entities::{
-    AccountEpoch, CloudAuthMode, CloudJobId, CloudScheduleId, IdError, ProjectId, RequestId,
+    AccountEpoch, AutomationId, CloudAuthMode, CloudJobId, CloudScheduleId, IdError, ProjectId, RequestId,
 };
 use codepuppy_contracts::primitives::Sha256Digest;
 use serde::{Deserialize, Serialize};
@@ -232,7 +232,16 @@ pub struct IdempotencyKey(String);
 impl IdempotencyKey {
     /// The key of `request`.
     pub fn for_request(request: &RequestId) -> Self {
-        Self(format!("cp-{}", Sha256Digest::hash_bytes(request.as_str().as_bytes()).to_hex()))
+        Self::of(request.as_str())
+    }
+
+    /// The key every attempt to have the cloud start `automation` goes under.
+    pub fn for_automation(automation: &AutomationId) -> Self {
+        Self::of(automation.as_str())
+    }
+
+    fn of(id: &str) -> Self {
+        Self(format!("cp-{}", Sha256Digest::hash_bytes(id.as_bytes()).to_hex()))
     }
 
     /// Accepts the `[A-Za-z0-9._-]{8,128}` form the platform requires.

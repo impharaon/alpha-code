@@ -177,6 +177,8 @@ pub(crate) struct ModelSaid {
 /// The automation a window is about to make.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct NewTask {
+    /// Every attempt to make it is for the same one, so that the cloud never has two of it.
+    id: Option<AutomationId>,
     pub(crate) sentence: String,
     /// The schedule that was heard in it last, with the time that does not exist. What is chosen by hand stays
     /// as long as the sentence says the same.
@@ -214,6 +216,7 @@ impl NewTask {
 impl Default for NewTask {
     fn default() -> Self {
         Self {
+            id: None,
             sentence: String::new(),
             heard: None,
             model: None,
@@ -600,10 +603,11 @@ impl HostCore {
         self.automations().readable()?;
         let minted =
             self.kernel.ids.mint_request_id().and_then(|id| AutomationId::new(format!("auto_{}", id.as_str())));
-        let id = minted.map_err(|_| HostError::RandomSource)?;
+        let minted = minted.map_err(|_| HostError::RandomSource)?;
         let state = self.windows.get(&window).ok_or(HostError::UnknownWindow)?;
         let locale = state.summary.locale;
         let new = state.parts.automation().new.clone().unwrap_or_default();
+        let id = new.id.clone().unwrap_or(minted);
         // Without a time there is nothing to make, and the page says so.
         let Some(schedule) = new.plan.schedule() else { return Ok(()) };
         let templates = automation_binding::templates(locale).map(|template| (template.name, template.sentence));
@@ -632,6 +636,7 @@ impl HostCore {
         if !self.begins(window, &Press::Make)? {
             return Ok(());
         }
+        self.on_automation_page(window, |part| part.new_task().id = Some(id.clone()));
         self.in_turn(window, Press::Make, Some(id.clone()), move |core| {
             let begun = if new.in_cloud {
                 core.make_in_cloud(window, task, project, options)

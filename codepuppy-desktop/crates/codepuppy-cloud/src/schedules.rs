@@ -1,10 +1,10 @@
 //! The schedules the cloud keeps for an account (`/v1/cloud/schedules`): what is due there starts there, also
 //! while every computer is off. The jobs that ran since are read later, with the files they made.
 //!
-//! A schedule goes on by itself once it is made. So one whose answer was lost is looked for by the key it was
-//! made with before anyone makes another.
+//! A schedule goes on by itself once it is made. So it is made under the key of its automation, and looked for
+//! by that before anyone makes another: whoever asked last may never have heard that it is there.
 
-use codepuppy_contracts::entities::{CloudAuthMode, CloudJobId, CloudScheduleId};
+use codepuppy_contracts::entities::{AutomationId, CloudAuthMode, CloudJobId, CloudScheduleId};
 use codepuppy_contracts::primitives::{MutationFailure, UtcTimestamp};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -33,6 +33,19 @@ pub struct KeptSchedule {
     pub stopped_by: Option<String>,
     /// What it was made with.
     key: Option<String>,
+    /// What it does. The cloud may write it otherwise than it was told.
+    does: Option<ScheduleForm>,
+}
+
+impl KeptSchedule {
+    /// Whether it was made for `automation`.
+    pub fn is_of(&self, automation: &AutomationId) -> bool {
+        self.key.as_deref() == Some(IdempotencyKey::for_automation(automation).as_str())
+    }
+
+    fn is_as(&self, form: &ScheduleForm, enabled: bool) -> bool {
+        self.does.as_ref() == Some(form) && self.enabled == enabled
+    }
 }
 
 /// A job that a schedule started.
@@ -55,6 +68,8 @@ pub struct JobFile {
 #[derive(Deserialize)]
 struct ScheduleWire {
     id: String,
+    name: Option<String>,
+    cron: Option<String>,
     enabled: bool,
     next_fire_at: Option<i64>,
     disabled_reason: Option<String>,
@@ -63,13 +78,16 @@ struct ScheduleWire {
 
 impl ScheduleWire {
     fn kept(self) -> Result<KeptSchedule, DomainError> {
-        let key = self.envelope.as_ref().and_then(|envelope| envelope.get("idempotency_key")).and_then(Value::as_str);
+        let said = |path: &str| self.envelope.as_ref()?.pointer(path)?.as_str().map(str::to_owned);
+        let (key, question) = (said("/idempotency_key"), said("/input/question"));
+        let does = self.name.zip(self.cron).zip(question);
         Ok(KeptSchedule {
             id: CloudScheduleId::new(self.id)?,
             enabled: self.enabled,
             next_fire_at: self.next_fire_at.map(UtcTimestamp::from_epoch_millis),
             stopped_by: self.disabled_reason,
-            key: key.map(str::to_owned),
+            key,
+            does: does.map(|((name, cron), question)| ScheduleForm { name, cron, question }),
         })
     }
 }
@@ -153,10 +171,11 @@ impl CloudJobService {
         }
     }
 
-    /// Has the cloud do what `form` says from now on. When the account leaves meanwhile, nobody here knows of
+    /// Has the cloud start `automation`, as `form` says, from now on. When the account leaves meanwhile, nobody here knows of
     /// the schedule, so it ends again.
     pub fn make_schedule(
         &self,
+        automation: &AutomationId,
         form: &ScheduleForm,
         enabled: bool,
         planner: &CloudRequestPlanner<'_>,
@@ -164,7 +183,7 @@ impl CloudJobService {
     ) -> Result<KeptSchedule, DomainError> {
         let epoch = ctx.account.current_epoch();
         let asker = CloudContext { account: &epoch, ..*ctx };
-        let made = self.make(form, enabled, planner, &asker);
+        let made = self.make(automation, form, enabled, planner, &asker);
         if ctx.account.current_epoch() == epoch {
             return made;
         }
@@ -174,19 +193,28 @@ impl CloudJobService {
         Err(DomainError::StaleEpoch)
     }
 
+    /// One that an earlier attempt left there is made to do as `form` says, and stays the only one.
     fn make(
         &self,
+        automation: &AutomationId,
         form: &ScheduleForm,
         enabled: bool,
         planner: &CloudRequestPlanner<'_>,
         ctx: &CloudContext<'_>,
     ) -> Result<KeptSchedule, DomainError> {
-        let key = IdempotencyKey::for_request(&ctx.ids.mint_request_id()?);
-        let mut body = document(form, &key);
+        let mut body = document(form, &IdempotencyKey::for_automation(automation));
         body["enabled"] = json!(enabled);
-        let about = About { body: Some(body), ..About::default() };
-        let is_it = |kept: &KeptSchedule| kept.key.as_deref() == Some(key.as_str());
-        self.have_kept(CloudRoute::ScheduleMake, about, is_it, planner, ctx)
+        let there = self.schedules(planner, ctx)?.into_iter().find(|kept| kept.is_of(automation));
+        let Some(there) = there else {
+            let about = About { body: Some(body), ..About::default() };
+            return self.have_kept(CloudRoute::ScheduleMake, about, |kept| kept.is_of(automation), planner, ctx);
+        };
+        if there.is_as(form, enabled) {
+            return Ok(there);
+        }
+        let about = About { schedule: Some(&there.id), body: Some(body), ..About::default() };
+        let is_it = |kept: &KeptSchedule| kept.id == there.id && kept.is_as(form, enabled);
+        self.have_kept(CloudRoute::ScheduleChange, about, is_it, planner, ctx)
     }
 
     /// Has the cloud keep a schedule as `about` says. When nobody hears the answer it may do so by now, and

@@ -181,6 +181,8 @@ pub(super) struct AutomationScope {
     ending: Vec<StagedPromptRef>,
     /// What the user changes of them, one at a time for each.
     changes: Changes,
+    /// Those the cloud was asked to start without an answer: it may do so by now, and nobody knows of that.
+    unheard: Vec<AutomationId>,
     ids: Arc<dyn IdMintPort>,
     clock: Arc<dyn ClockPort>,
 }
@@ -252,6 +254,7 @@ impl AutomationScope {
             login: None,
             ending: Vec::new(),
             changes: Changes::default(),
+            unheard: Vec::new(),
             ids,
             clock,
         }

@@ -43,6 +43,7 @@ const PLACE_CLOUD: &str = "automation/place#1";
 const PLACE_HERE: &str = "automation/place#0";
 /// What tries to move it again when that did not work.
 const AGAIN_PLACE: &str = "automation/place-row:retry";
+const LIST: &str = "GET /v1/cloud/schedules";
 
 /// The desktop of somebody signed in, on the automations page.
 fn opened_on(world: &World) -> (DesktopHost, Runtime<WindowShell>) {
@@ -584,4 +585,67 @@ fn what_an_account_asked_for_is_made_for_nobody_else_and_does_not_go_on_without_
     assert_eq!(asked_by(&world, "DELETE /v1/cloud/schedules/sch_2"), ["acct_b"]);
     assert_eq!((kept(&world).len(), tasks(&host).len()), (1, 1), "{:?}", changes(&world));
     assert!(reads(&rt, &said(&rt, Message::AccountChanged)), "{:?}", page(&rt));
+}
+
+/// The cloud makes the next schedule, and for a while nobody hears of it: neither the answer nor what it has.
+fn unheard(world: &World) {
+    fates(world, &[Fate::AnswerLost]);
+    world.platform.state().next.insert(LIST.to_owned(), [Fate::Done, Fate::Lost, Fate::Lost].into());
+}
+
+/// Nobody heard whether it was made, and nobody could look. The next attempt looks first and has it do what the
+/// page says by then.
+#[test]
+fn an_attempt_nobody_heard_of_is_found_by_the_next_one() {
+    let world = World::new("cloud-never-heard");
+    let (host, mut rt) = opened_on(&world);
+    unheard(&world);
+    make(&mut rt, DAILY, true);
+    assert_eq!((kept(&world).len(), tasks(&host).len()), (1, 0));
+    assert!(reads(&rt, &said(&rt, Message::AutomationCloudNoAnswer)), "{:?}", page(&rt));
+    fill(&mut rt, TextInput::Sentence.key(), "，每条一句");
+    press(&mut rt, "automation/new-create");
+    settled(&mut rt);
+    assert_eq!((kept(&world).len(), tasks(&host).len()), (1, 1), "{:?}", changes(&world));
+    let prompt = tasks(&host)[0].prompt.clone();
+    assert!(prompt.ends_with("，每条一句"), "{prompt}");
+    assert_eq!(
+        (&kept(&world)[0]["envelope"]["input"]["question"], place(&world).as_deref()),
+        (&json!(prompt), Some("sch_1"))
+    );
+
+    // One that is moved there, also when the application was started again in between.
+    press(&mut rt, "automation/tab#2");
+    press(&mut rt, PLACE_HERE);
+    settled(&mut rt);
+    assert_eq!((kept(&world).len(), place(&world)), (0, None));
+    unheard(&world);
+    press(&mut rt, PLACE_CLOUD);
+    settled(&mut rt);
+    assert_eq!((kept(&world).len(), place(&world)), (1, None), "{:?}", page(&rt));
+    world.platform.state().next.clear();
+    host.shutdown(PATIENCE);
+    drop((rt, host));
+    let (_host, mut rt) = opened_on(&world);
+    press(&mut rt, "automation/tab#2");
+    press(&mut rt, PLACE_CLOUD);
+    settled(&mut rt);
+    let there: Vec<_> = kept(&world).iter().map(|kept| kept["id"].as_str().unwrap().to_owned()).collect();
+    assert_eq!((there.len(), place(&world)), (1, there.first().cloned()), "{:?}", changes(&world));
+}
+
+/// Whoever gives up after that has none that goes on by itself.
+#[test]
+fn a_schedule_nobody_heard_of_and_nobody_wants_any_more_ends() {
+    let world = World::new("cloud-given-up");
+    let (host, mut rt) = opened_on(&world);
+    unheard(&world);
+    make(&mut rt, DAILY, true);
+    assert_eq!((kept(&world).len(), tasks(&host).len()), (1, 0));
+    press(&mut rt, PLACE_HERE);
+    press(&mut rt, "automation/new-create");
+    settled(&mut rt);
+    assert_eq!((tasks(&host).len(), place(&world)), (1, None));
+    pass(&world, &mut rt, 120_000);
+    assert_eq!((kept(&world).len(), tasks(&host).len()), (0, 1), "{:?}", changes(&world));
 }

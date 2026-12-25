@@ -136,9 +136,10 @@ impl DesktopHost {
     }
 
     /// Closes `window`: the workspace domain takes back the leases it held (and no other
-    /// window's) as it detaches, and every draft it composed is discarded.
+    /// window's) as it detaches and keeps the files it did not save, and every draft it composed is discarded.
     pub fn close_window(&self, window: WindowId) {
         let mut core = self.core.borrow_mut();
+        core.end_typing(window);
         core.windows.remove(window);
         core.links.window_gone(window);
         core.kernel.window_gone(window);

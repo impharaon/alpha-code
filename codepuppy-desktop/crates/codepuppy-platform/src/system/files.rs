@@ -200,40 +200,49 @@ pub fn make_folder(path: &Path) -> Result<(), SystemFailure> {
     Ok(fs::create_dir_all(path)?)
 }
 
-/// Beside `to` first, so that what is there stays until the copy is whole. A link in that place stays one:
-/// what it leads to is replaced.
+/// Writes `bytes` where the user wants them, as [`SystemFilesPort::save_copy`] does with a file. Used on a lane.
+pub fn save_bytes(bytes: &[u8], to: &CopyPlace) -> Result<(), SystemFailure> {
+    Ok(fill_place(to, |place| fs::write(place, bytes))?)
+}
+
 pub(super) fn copy_to(from: &Path, to: &CopyPlace) -> io::Result<()> {
     let source = fs::canonicalize(from)?;
+    if to.was_taken && fs::canonicalize(&to.path).is_ok_and(|there| there == source) {
+        return Ok(());
+    }
+    fill_place(to, |place| fs::copy(&source, place).map(drop))
+}
+
+/// Has `fill` write the file beside `to` first, so that what is there stays until it is whole. A link in that
+/// place stays one: what it leads to is replaced.
+fn fill_place(to: &CopyPlace, fill: impl Fn(&Path) -> io::Result<()>) -> io::Result<()> {
     let CopyPlace { path: to, was_taken } = to;
     if !was_taken {
-        return match put_where_free(to, |beside, _| fs::copy(&source, beside).map(drop)) {
-            Err(error) if error.kind() != io::ErrorKind::AlreadyExists => copy_straight_to(&source, to, false),
-            copied => copied,
+        return match put_where_free(to, |beside, _| fill(beside)) {
+            Err(error) if error.kind() != io::ErrorKind::AlreadyExists => fill_straight(to, false, fill),
+            filled => filled,
         };
     }
     let there = fs::canonicalize(to).ok();
-    if there.as_ref() == Some(&source) {
-        return Ok(());
-    }
     let to = there.as_deref().unwrap_or(to);
-    match put_in_place(to, |beside, _| fs::copy(&source, beside).map(drop)) {
+    match put_in_place(to, |beside, _| fill(beside)) {
         // The user chose this one place, and beside it the system may let us write nothing.
-        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => copy_straight_to(&source, to, true),
-        copied => copied,
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => fill_straight(to, true, fill),
+        filled => filled,
     }
 }
 
 /// What was begun in an empty place and could not be finished is taken away again.
-fn copy_straight_to(source: &Path, to: &Path, replaces: bool) -> io::Result<()> {
+fn fill_straight(to: &Path, replaces: bool, fill: impl Fn(&Path) -> io::Result<()>) -> io::Result<()> {
     let is_new = match OpenOptions::new().write(true).create_new(true).open(to) {
         Err(error) if replaces && error.kind() == io::ErrorKind::AlreadyExists => false,
         opened => opened.map(|_| true)?,
     };
-    let copied = fs::copy(source, to).map(drop);
-    if copied.is_err() && is_new {
+    let filled = fill(to);
+    if filled.is_err() && is_new {
         fs::remove_file(to).ok();
     }
-    copied
+    filled
 }
 
 #[cfg(test)]

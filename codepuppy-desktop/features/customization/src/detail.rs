@@ -67,29 +67,27 @@ fn connector_rows(props: &ViewProps, at: usize, package: &InstalledPackage) -> V
         let mut control = nodes![switch];
         let mut badge = Vec::new();
         let mut failed_at = None;
-        if let Some(ConnectorView { transport, standing }) = part.connector {
+        let mut its = package.status;
+        if let Some(ConnectorView { transport, status, needs, failed_at: reason }) = part.connector {
+            its = status;
             let part_at = part_index(at, index);
-            let (name, words, press) = match standing {
-                Standing::NeedsKey if package.has_options => {
+            let (name, words, press) = match needs {
+                Some(ConnectorNeed::Key) if package.has_options => {
                     ("fill", Message::CustomizationFillKey, (INSTALLED_OPTIONS, at))
                 }
-                Standing::NeedsKey | Standing::NeedsSignIn => {
+                Some(ConnectorNeed::Key | ConnectorNeed::SignIn) => {
                     ("authorize", Message::CustomizationAuthorize, (PART_AUTHORIZE, part_at))
                 }
-                Standing::Fine | Standing::Failed(_) => {
-                    ("test", Message::CustomizationTestConnection, (PART_TEST, part_at))
-                }
+                None => ("test", Message::CustomizationTestConnection, (PART_TEST, part_at)),
             };
             if is_on {
                 let way_on = Button::ghost(format!("{key}:{name}"), words).sm().busy(package.is_busy);
                 control.insert(0, way_on.press(press).into());
             }
             badge.push(Badge::new(format!("{key}:transport"), transport.identifier().to_owned()).into());
-            if let Standing::Failed(reason) = standing {
-                failed_at = reason.filter(|_| is_on);
-            }
+            failed_at = reason.filter(|_| is_on);
         }
-        let (word, status) = if is_on { package.word_of(part) } else { (Message::CustomizationWordOff, Status::Idle) };
+        let (word, status) = if is_on { its.word() } else { (Message::CustomizationWordOff, Status::Idle) };
         badge.push(StatusMark::new(format!("{key}:status"), status).label(word).into());
         let logo = Glyph::new(format!("{key}:logo"), card::page_icon(part.kind)).framed(LogoSize::Medium).quiet();
         // What a test failed at is what the user goes by now.
@@ -161,7 +159,7 @@ pub(crate) fn package(props: &ViewProps) -> Option<Vec<Node>> {
     let about = &package.about;
     let say = props.catalog_of();
     let crumbs = Breadcrumb::new(CRUMBS_KEY).to(props.channel.message(), BACK).here(about.name.clone());
-    let (word, status) = package.word();
+    let (word, status) = package.status.word();
     let version = format!("v{}", about.version);
     let source = if package.is_from_catalog { Message::NavCustomization } else { Message::CustomizationFromFolder };
     let mut facts = nodes![meta("source", source)];

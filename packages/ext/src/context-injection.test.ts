@@ -1182,8 +1182,8 @@ describe("AC3 库存:一处列全,快照逐字节比对(codepuppy-check 第 [12/
   })
 })
 
- test("联网 notice 按五种情形各一句,每句的 system 与 result 登记共用同一说明(#1757)", () => {
-  const situations = ["waiting", "user-denied", "non-public", "timed-out", "unavailable"]
+test("联网 notice 按六种情形各一句,每句的 system 与 result 登记共用同一说明(#1757)", () => {
+  const situations = ["waiting", "user-denied", "non-public", "this-computer", "timed-out", "unavailable"]
   const rows = CONTEXT_INJECTIONS.filter((entry) => entry.id.startsWith("network.egress.notice."))
   expect(rows.map((row) => [row.id, row.sink])).toEqual(
     situations.flatMap((situation) => [[`network.egress.notice.${situation}.system`, "system"], [`network.egress.notice.${situation}.result`, "tool-failure"]]),

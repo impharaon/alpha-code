@@ -18,6 +18,7 @@ use codepuppy_models::{ChatChoice, SessionBinding};
 use codepuppy_session::{HeldBack, PreparedPrompt, SentCommand, StartedChat};
 
 use super::*;
+use crate::application::begin::NotNow;
 use crate::application::engine_events::EngineEffect;
 use crate::application::models::DISCOVERY;
 use crate::application::receipts::nothing;
@@ -266,8 +267,11 @@ impl HostCore {
     /// Whether the message `text` of the chat `key`, which brought `asked` to the choice of its model, can go out
     /// by what is known now. `None` while that is still being found out.
     fn checked(&self, key: &DraftKey, asked: &ChatChoice, text: &str) -> Option<SendCheck> {
-        if self.may_begin().is_err() || !self.models.is_known() {
-            return (text.trim().is_empty()).then_some(SendCheck::Nothing);
+        let begins = self.may_begin();
+        if begins.is_err() || !self.models.is_known() {
+            // A clear passes. Once the application ends nothing goes out, and what was written stays where it is.
+            let is_nothing = begins == Err(NotNow::Ending) || text.trim().is_empty();
+            return is_nothing.then_some(SendCheck::Nothing);
         }
         let mut asked = asked.clone();
         if let (None, Some(SessionBinding::Unknown), Some(session)) = (&asked.explicit, &asked.session, &key.session) {

@@ -1558,10 +1558,11 @@
       "nativeOwnerCrate": "codepuppy-extensions",
       "nativeSourceFiles": [
         "codepuppy-desktop/crates/codepuppy-extensions/src/builtin.rs",
-        "codepuppy-desktop/crates/codepuppy-extensions/src/governance.rs",
+        "codepuppy-desktop/crates/codepuppy-extensions/src/standing.rs",
         "codepuppy-desktop/crates/codepuppy-extensions/src/supervisor.rs",
         "codepuppy-desktop/crates/codepuppy-storage/src/packages_db.rs",
         "codepuppy-desktop/apps/desktop/src/application/extensions_host.rs",
+        "codepuppy-desktop/apps/desktop/src/application/extensions_host/plugin_code.rs",
         "codepuppy-desktop/apps/desktop/src/application/extensions_host/project_trust.rs",
         "codepuppy-desktop/features/customization/src/lib.rs",
         "codepuppy-desktop/crates/codepuppy-platform/src/package_managers.rs"
@@ -1620,6 +1621,7 @@
         "codepuppy-desktop/crates/codepuppy-extensions/src/catalog_trust.rs",
         "codepuppy-desktop/crates/codepuppy-extensions/src/admission.rs",
         "codepuppy-desktop/apps/desktop/src/application/extensions_host.rs",
+        "codepuppy-desktop/apps/desktop/src/application/extensions_host/hub.rs",
         "codepuppy-desktop/apps/desktop/src/application/customization.rs"
       ],
       "requiredSymbols": [
@@ -4661,7 +4663,8 @@
       "gap": "用户授权绑定到来源，崩溃后隔离。求值前的检查点和保留身份保护只有引擎侧用例。",
       "nativeSourceFiles": [
         "codepuppy-desktop/crates/codepuppy-extensions/src/host_code.rs",
-        "codepuppy-desktop/apps/desktop/src/application/extensions_host.rs"
+        "codepuppy-desktop/apps/desktop/src/application/extensions_host.rs",
+        "codepuppy-desktop/apps/desktop/src/application/extensions_host/plugin_code.rs"
       ],
       "requiredSymbols": ["reset_quarantine", "prepare_runtime"],
       "verificationTests": [

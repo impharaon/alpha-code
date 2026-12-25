@@ -1,8 +1,7 @@
-//! What a connector that was asked whether it works answered, and what that says of the package it is of (writer
-//! `mcp-governance`). Whoever runs the connector asks it: it is started, and the handshake is the one its use has.
+//! What a connector that was asked whether it works answered (writer `mcp-governance`). What that says of its package is
+//! in [`crate::standing`]. Whoever runs the connector asks it: it is started, and the handshake is the one its use has.
 
 use crate::connector_failure::ConnectorFailure;
-use crate::governance::ConnectorHealth;
 
 /// What asking a connector came to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,29 +28,6 @@ impl Verdict {
         };
         verdicts.into_iter().min_by_key(rank).unwrap_or(Self::Unknown)
     }
-
-    pub const fn health(self) -> Option<ConnectorHealth> {
-        match self {
-            Self::Healthy => Some(ConnectorHealth::Connected),
-            Self::Failed(_) => Some(ConnectorHealth::Failed),
-            Self::NeedsAuth => Some(ConnectorHealth::NeedsAuth),
-            Self::Unknown => None,
-        }
-    }
-}
-
-/// How a package is whose connectors are as `healths` say, those nobody asked left out: as the one the user has
-/// to do something about, and then as the one that is worst off.
-pub fn health_of_package(healths: impl IntoIterator<Item = ConnectorHealth>) -> Option<ConnectorHealth> {
-    let order = [
-        ConnectorHealth::NeedsAuth,
-        ConnectorHealth::Failed,
-        ConnectorHealth::Starting,
-        ConnectorHealth::Dormant,
-        ConnectorHealth::Connected,
-    ];
-    let rank = |health: &ConnectorHealth| order.iter().position(|other| other == health).unwrap_or(order.len());
-    healths.into_iter().min_by_key(rank)
 }
 
 #[cfg(test)]
@@ -70,13 +46,5 @@ mod tests {
         ] {
             assert_eq!(Verdict::of_all(verdicts.iter().copied()), all, "{verdicts:?}");
         }
-    }
-
-    #[test]
-    fn a_package_asks_for_the_sign_in_one_of_its_connectors_wants() {
-        let seen = [ConnectorHealth::Connected, ConnectorHealth::Failed, ConnectorHealth::NeedsAuth];
-        assert_eq!(health_of_package(seen), Some(ConnectorHealth::NeedsAuth));
-        assert_eq!(health_of_package(seen.into_iter().take(2)), Some(ConnectorHealth::Failed));
-        assert_eq!(health_of_package([]), None, "nobody asked any of them");
     }
 }

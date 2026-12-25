@@ -225,16 +225,17 @@ for (const layout of ["source", "separately bundled"] as const)
       expect(followUp.includes(JSON.stringify(DENIED_NOTE).slice(1, -1))).toBe(injected)
     }))
 
-// `#1757`:给模型的说明按这次通知的态与原因各一句,五句都在注入清单里登记(两个 sink 各一条),不拼字符串。
-test("#1757 五种情形各一句、彼此不同，且每句都已登记在系统与工具失败两处", () => {
+// `#1757`:给模型的说明按这次通知的态与原因各一句,六句都在注入清单里登记(两个 sink 各一条),不拼字符串。
+test("#1757 六种情形各一句、彼此不同，且每句都已登记在系统与工具失败两处", () => {
   const situations = [
     networkEgressNote("waiting"),
     networkEgressNote("denied", "user-denied"),
     networkEgressNote("denied", "non-public"),
+    networkEgressNote("denied", "this-computer"),
     networkEgressNote("timed-out"),
     networkEgressNote("unavailable"),
   ]
-  expect(new Set(situations).size).toBe(5)
+  expect(new Set(situations).size).toBe(6)
   const registered = (sink: string) => new Set(CONTEXT_INJECTIONS.filter((fragment) => fragment.sink === sink && fragment.kind === "text").map((fragment) => (fragment as { text: string }).text))
   for (const sentence of situations) {
     expect(registered("system").has(sentence)).toBe(true)
@@ -242,13 +243,16 @@ test("#1757 五种情形各一句、彼此不同，且每句都已登记在系�
   }
   expect(networkEgressNote("denied", "user-denied")).toContain("拒绝")
   expect(networkEgressNote("denied", "non-public")).toContain("公网")
+  // 在哪里放行:档位的名字就是界面上的那个(`permission.tier.ask`)。
+  expect(networkEgressNote("denied", "non-public")).toContain("「请求审批」")
+  expect(networkEgressNote("denied", "this-computer")).toContain("自己的电脑")
 })
 
 test("#1757 被拒的结果按最后一次通知的原因取句：用户拒绝与非公网分得开", async () => {
   const c = connected()
   await c.bridge.network.settled()
   const failure = () => new Tool.Error({ message: "fetch failed" })
-  const deniedWith = async (requestID: string, detail: "user-denied" | "non-public") => {
+  const deniedWith = async (requestID: string, detail: "user-denied" | "non-public" | "this-computer") => {
     let caught: unknown
     try {
       await c.bridge.network.run("/project", "webfetch", { sessionID: "ses_a", messageID: "msg_a", id: requestID }, async () => {
@@ -264,4 +268,5 @@ test("#1757 被拒的结果按最后一次通知的原因取句：用户拒绝�
   }
   expect(await deniedWith("r_user", "user-denied")).toBe(`fetch failed\n\n${networkEgressNote("denied", "user-denied")}`)
   expect(await deniedWith("r_private", "non-public")).toBe(`fetch failed\n\n${networkEgressNote("denied", "non-public")}`)
+  expect(await deniedWith("r_here", "this-computer")).toBe(`fetch failed\n\n${networkEgressNote("denied", "this-computer")}`)
 })

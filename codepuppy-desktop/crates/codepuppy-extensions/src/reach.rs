@@ -6,14 +6,10 @@
 //! AC-02).
 
 use std::collections::BTreeSet;
-use std::path::Path;
 
 use codepuppy_contracts::entities::CanonicalDirectory;
 
-/// Whether a package that is installed for `project` applies in `folder`; without one it applies everywhere.
-pub fn applies(project: Option<&CanonicalDirectory>, folder: &CanonicalDirectory) -> bool {
-    project.is_none_or(|project| Path::new(folder.as_str()).starts_with(project.as_str()))
-}
+use crate::key::counts_in;
 
 /// The service of a remote connector.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,7 +34,7 @@ impl ConnectorReach {
     /// The addresses that are reached without a question now.
     pub fn urls(&self) -> impl Iterator<Item = &str> {
         let is_open = |project: &CanonicalDirectory| {
-            self.shown.iter().chain(&self.worked_in).any(|folder| applies(Some(project), folder))
+            self.shown.iter().chain(&self.worked_in).any(|folder| counts_in(Some(project), folder))
         };
         let on = self.on.iter().filter(move |service| service.project.as_ref().is_none_or(is_open));
         on.map(|service| service.url.as_str())
@@ -61,9 +57,9 @@ mod tests {
         let urls = |reach: &ConnectorReach| reach.urls().map(str::to_owned).collect::<Vec<_>>();
         let (all, both) = (["https://all.example/mcp"], ["https://all.example/mcp", "https://shop.example/mcp"]);
         assert_eq!(urls(&reach), all);
-        reach.shown = [folder("/work/shopping"), folder("/work")].into();
-        assert_eq!(urls(&reach), all, "neither is in the project");
-        reach.shown = [folder("/work/shop/web")].into();
+        reach.shown = [folder("/work/shopping"), folder("/work"), folder("/work/shop/web")].into();
+        assert_eq!(urls(&reach), all, "none is the project, and the engine runs the connector in none of them");
+        reach.shown = [folder("/work/shop")].into();
         assert_eq!(urls(&reach), both);
         (reach.shown, reach.worked_in) = (BTreeSet::new(), [folder("/work/shop")].into());
         assert_eq!(urls(&reach), both, "an automation works there");

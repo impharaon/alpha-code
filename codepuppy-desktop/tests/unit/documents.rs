@@ -79,12 +79,32 @@ impl Bench {
     }
 
     fn installs(&self, is_on: bool) {
-        let skill = json!({ "kind": "skill", "sourceName": "office-docs", "directory": "skills/docs" });
-        let package = json!({
-            "packageId": "package:office", "scope": "global", "packageRoot": self.root.join("package"),
-            "entries": [{ "enabled": is_on, "tripped": false, "entry": skill }],
+        self.publishes(&[self.package("package:office", is_on)]);
+    }
+
+    /// The record of a package with the skill that leads to all others for documents.
+    fn package(&self, id: &str, is_on: bool) -> Value {
+        let skill = json!({
+            "kind": "skill", "id": "skill:docs", "sourceName": "office-docs", "sourcePath": "skills/docs/SKILL.md",
+            "directory": "skills/docs", "instruction": [""], "display": {}, "dependencies": [], "mcpDependencies": [],
+            "invocation": {
+                "fork": false, "userInvocable": true, "implicitInvocation": true, "allowedTools": [],
+                "deniedTools": [], "arguments": [], "argumentSyntax": "literal", "paths": [], "preloadSkills": [],
+            },
         });
-        write(&self.packages(), json!({ "packages": [package] }).to_string());
+        json!({
+            "packageId": id, "provider": "bundled", "name": "office", "scope": "global", "manifestDigest": "sha256:0",
+            "packageRoot": self.root.join("package"), "pluginData": "/data", "hostCode": false,
+            "entries": [{ "enabled": is_on, "tripped": false, "entry": skill, "hostName": "office-docs" }],
+            "secrets": [], "options": {}, "secretRefs": {}, "grants": [],
+        })
+    }
+
+    fn publishes(&self, packages: &[Value]) {
+        let list = json!({
+            "v": 1, "revision": 1, "projectTrust": [], "enabledSkillDirs": [], "packages": packages,
+        });
+        write(&self.packages(), list.to_string());
     }
 
     fn packages(&self) -> PathBuf {
@@ -372,8 +392,23 @@ fn a_chat_is_told_why_it_makes_no_documents() {
         "document environment unavailable: the Office documents plugin is turned off; install or turn it on in the \
          Customization Center"
     );
-    write(&bench.packages(), json!({ "packages": [] }).to_string());
-    assert!(engine.environment(bench.caller()).unwrap_err().contains("is not installed"));
+    bench.publishes(&[]);
+    let why = || engine.environment(bench.caller()).unwrap_err();
+    assert!(why().contains("the Office documents plugin is not installed; install or turn it on"), "{}", why());
+
+    // What a list does not say that cannot be read is not said: installing it again would change nothing.
+    let office = bench.package("package:office", true);
+    for list in ["", "{\"v\":1,\"packages\":[", "{\"v\":2}"] {
+        write(&bench.packages(), list);
+        assert!(why().contains("the list of installed plugins cannot be read; restart the application"), "{}", why());
+    }
+    // Nobody can say which of two that claim to be it is, nor what one is that is no whole record.
+    let mut partial = office.clone();
+    partial.as_object_mut().unwrap().remove("provider");
+    for packages in [vec![office.clone(), office.clone()], vec![partial]] {
+        bench.publishes(&packages);
+        assert!(why().contains("the record of the Office documents plugin is damaged; remove it"), "{}", why());
+    }
 
     // The same installation with a file that is not the one that was packed.
     bench.installs(true);

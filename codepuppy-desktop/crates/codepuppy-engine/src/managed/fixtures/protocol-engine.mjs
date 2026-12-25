@@ -63,6 +63,7 @@ function inSession(method, session, [part, id, action], query, body) {
       return data({
         id: session.id,
         location: session.location,
+        time: { created: session.created, updated: session.created },
         ...(session.parentID && { parentID: session.parentID }),
         ...(session.agent && { agent: session.agent }),
         ...(session.model && { model: session.model }),
@@ -83,7 +84,11 @@ function inSession(method, session, [part, id, action], query, body) {
     case "POST compact":
       return [204]
     case "GET message": {
-      if (!id) return data([...session.messages].reverse().slice(0, Number(query.get("limit") ?? 50)))
+      if (!id) {
+        const kind = query.get("type")
+        const found = session.messages.filter((known) => !kind || known.type === kind)
+        return data(found.reverse().slice(0, Number(query.get("limit") ?? 50)))
+      }
       const message = session.messages.find((known) => known.id === id)
       return message ? data(message) : refused(404, "MessageNotFoundError")
     }
@@ -114,7 +119,7 @@ function answer(method, path, query, body) {
   if (area === "model" && !id) return data([{ id: "deepseek-chat", providerID: "deepseek-byok" }])
   if (area === "session" && method === "POST" && !id) {
     const { id, location, parentID } = body
-    const session = sessions.get(id) ?? { id, location, parentID, inbox: [], messages: [] }
+    const session = sessions.get(id) ?? { id, location, parentID, created: Date.now(), inbox: [], messages: [] }
     sessions.set(session.id, session)
     return data({ id: session.id, location: session.location })
   }
@@ -141,6 +146,13 @@ async function inTest(route, body) {
   if (route === "event") {
     const session = [...sessions.values()][0]
     publish(body.type, { sessionID: session.id }, session)
+  }
+  // A step the session is at, with the subagents it sent out (`SessionMessage.Assistant`).
+  if (route === "step") {
+    const session = sessions.get(body.session)
+    const sent = (child) => ({ type: "tool", id: `call_${child}`, name: "subagent", state: { status: "completed", input: {}, metadata: { sessionID: child } } })
+    const agent = session.agent ?? (session.parentID ? "general" : "build")
+    session.messages.push({ id: body.id, type: "assistant", agent, time: { created: Date.now() }, content: body.sentOut.map(sent) })
   }
   if (route === "slow-sessions") sessionLookup = SLOW_SESSION_MS
   if (route === "cut") for (const stream of streams) stream.destroy()

@@ -183,7 +183,7 @@ enum ClearEffect {
     /// The step that wipes was lost, and the lane takes no other: do here what the leave still allows.
     WipeHere { leave: WipeAuthorization, running: Arc<Running> },
     /// The installed packages have no credential any more, or have those that stayed.
-    ShowExtensions(ExtensionsLook),
+    ShowExtensions(Box<ExtensionsLook>),
     /// Show every window what is left. No engine asks anything before that.
     Show { domains: Option<Box<ClearedDomains>>, running: Arc<Running> },
     /// Tell the window that pressed why its clear did not finish; `None` is what the clear stopped at.
@@ -286,7 +286,7 @@ impl DataClear {
             }
             StepEnded::Forgotten(forgotten) => {
                 let stays = forgotten.stays();
-                effects.push(ClearEffect::ShowExtensions(forgotten.extensions));
+                effects.push(ClearEffect::ShowExtensions(Box::new(forgotten.extensions)));
                 self.end(pressed, went(stays.is_none()), stays, None, effects);
             }
             StepEnded::Wiped { credentials_gone, emptied } => {

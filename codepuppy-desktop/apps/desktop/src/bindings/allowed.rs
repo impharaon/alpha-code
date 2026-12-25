@@ -80,7 +80,7 @@ pub(crate) fn sites(
         SiteRow { is_going: going.contains(&id), id, site, is_domain, term, allowed }
     };
     let always = listing.sites.iter().map(|record| {
-        let allowed = saved(&record.at, &shown);
+        let allowed = saved(&record.at, shown);
         row(SiteId::Site(record.site.clone()), record.site.value().to_owned(), SiteTerm::Always, allowed)
     });
     let this_run = listing.this_run.iter().map(|grant| {
@@ -92,8 +92,8 @@ pub(crate) fn sites(
     let passes = listing.passes.iter().map(|passes| PassRow {
         site: place(&passes.host, passes.port),
         count: passes.count,
-        first: saved(&passes.first, &shown),
-        last: saved(&passes.last, &shown),
+        first: saved(&passes.first, shown),
+        last: saved(&passes.last, shown),
     });
     SitesView { sites, passes: passes.collect(), failed: None, is_unsaved: listing.is_unsaved }
 }

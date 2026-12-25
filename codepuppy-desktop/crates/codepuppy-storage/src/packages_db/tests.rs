@@ -538,7 +538,7 @@ fn a_configuration_that_was_not_saved_changes_nothing_and_leaves_no_credential()
 
     // The process dies with a credential written and nothing committed.
     let prepared = db.begin(TxOp::SaveConfig, AT).unwrap();
-    let folder = layout.path(LayoutKey::PackageSecrets).join(snapshot::package_key("global", "", "pkg.alpha"));
+    let folder = layout.path(LayoutKey::PackageSecrets).join(package_folder(None, "pkg.alpha"));
     let staged = folder.join(prepared.tx_id().as_str());
     std::fs::create_dir_all(&staged).unwrap();
     std::fs::write(staged.join("need_a"), b"two").unwrap();

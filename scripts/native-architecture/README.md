@@ -37,14 +37,17 @@ G4 R5 负责包与基础 I/O 限制。G5 按 Rust 引用核对 `apps/desktop/src
 ```sh
 bun scripts/native-architecture/impact.ts --port codepuppy-settings::Ports::commit_document
 bun scripts/native-architecture/impact.ts --module codepuppy-settings
+bun scripts/native-architecture/impact.ts --task T15 --compact
 bun scripts/native-architecture/impact.ts --diff <git-ref>
 ```
 
-`--port` 给出定义者、使用者、提供者与装配方、允许依赖、受影响契约与测试目标、回退验证范围和原始依据，并把登记目标与源码观测分开列出差异。经 `super::`/`crate::`、通配或其他包再导出的名字按定义处归属；文件没有写出端口名、只有同名方法调用时列入 `consumer.unresolved` 与差异 `consumer-unresolved`，供人工核对，不静默丢弃。`--diff` 判定私有重排（只需本包测试，无需架构决定）、公开接口变化或依赖图变化（需要架构决定）。`review` 与判定类别相互独立：有公开接口变化就列出使用者、错误分支与黄金样本，有依赖图变化就列出依赖图，两者可同时出现。输出均为 JSON，携带输入版本和源码位置。
+`--task <T..>` 面向派发与集成（设计 §4.12 I-42/I-43），直接读取随受控快照导入的 [plan-tables.json](baseline/plan-tables.json)（来自协调仓的 `plan.md` 任务表、收敛批次、门禁表、模块覆盖核对与六项收敛表，不手抄第二份依赖图、不依赖本地存在协调仓），结合 Cargo 清单、模块与契约索引、端口真实调用及 `docs/verification/` 当期原生回执，按组返回 `revision / task / phase / prerequisites`（开工与联调分列）、`owner / write_paths / shared_files / integrator`、`applicable_gates / evidence / gaps`（区分样板门禁、本次适用检查、后续联调、候选待证与持续生效门禁；缺证与未传在途写者记录均列入 `gaps`，不推断“无冲突”或通过）。支持 `--active-tasks <T1,T2>`、`--dispatch <json>` 核对同写冲突，以及 `--expect-snapshot <sha>` 核对来源版本；未知任务或过期快照以非零退出码返回具体缺项与原文位置。`--compact` 输出不超过 40 行且不超过 6,000 字符的合法 JSON 且在 3 秒内完成；`shared_files`（含 `cross_bindings`、`host_shared`、`handoffs`）与 `gaps` 只展开本任务写入或直接关联项，其余以计数加 `fullQuery` 提示。相关用例见 [impact-tasks.cases.ts](impact-tasks.cases.ts)。
+
+`--port` 给出定义者、允许边界、实际生产调用与装配模式（区分正式使用、仅记日志、仅构造未传入、无写入/拒绝、开发回退与仅测试接线，多层传递不重复计数）、实现者与委托分支、最终写者与落盘路径（按实际读到的写入原语记录，区分直接调用与声明态 `declared` 实现，覆盖一步封装如 `DocumentFile::commit`，明确标注 `compared: { file: true, sqlite: "not-compared" }`，检出同一文件目标的第二写者与跨属主错分区）、检查入口（门禁、能力与测试目标）、回退验证范围及来源版本。结论严格分为三类：`known`（已证实）、`unknown`（经宏、装箱或具名方法值、未列出的文件/外部写入、运行时 trait 分发、未解析接收者或不可读函数体而无法追完的路径，带 `file:line`，从不折算为“无使用者”或“允许”）与 `proven-wrong`（缺失定义、无生产使用者、仅测试接线、仅构造未传入、错误登记、未登记/未允许调用、第二最终写者、跨属主写错分区）；实际出现的调用从不自动转为授权。`--compact` 保持合法 JSON、保留契约名、去掉重复数据，每端口不超过 40 行且不超过 6,000 字符（移除 `--compact` 展开完整证据）。经 `super::`/`crate::`、通配或其他包再导出的名字按定义处归属；文件没有写出端口名、只有同名方法调用时列入 `consumer.unresolved` 与差异 `consumer-unresolved`，供人工核对，不静默丢弃。`--diff` 判定私有重排（只需本包测试，无需架构决定）、公开接口变化或依赖图变化（需要架构决定）。`review` 与判定类别相互独立：有公开接口变化就列出使用者、错误分支与黄金样本，有依赖图变化就列出依赖图，两者可同时出现。输出均为 JSON，携带输入版本和源码位置。相关正反例见 [impact-ports.cases.ts](impact-ports.cases.ts)。
 
 ## 更新基线
 
-[锁文件](baseline/source.lock.json) 记录协调仓库的已合并提交和十二个文件的摘要：五个原始规则输入、四个运行时输入和三个架构输入（设计 §6.8）。baseline 只存来源快照。原始规则或接口变动时先核对业务依据和行为证据，更新来源，合并后从本地仓库导入。不要手改快照或删除反例。日常检查不依赖兄弟仓和网络。
+[锁文件](baseline/source.lock.json) 记录协调仓库的已合并提交和十五个文件的摘要：五个原始规则输入、四个运行时输入、三个架构输入、两份权限输入以及由 `snapshot.ts` 从 `plan.md` 机械提取的 `plan-tables.json`（设计 §6.8、§4.12）。baseline 只存来源快照。原始规则、计划表或接口变动时先核对业务依据和行为证据，更新来源，合并后从本地仓库导入。不要手改快照或删除反例。日常检查不依赖兄弟仓和网络。
 
 ```sh
 bun scripts/native-architecture/snapshot.ts "$DOCS_REPO" "$MERGED_COMMIT"

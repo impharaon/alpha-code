@@ -6,7 +6,8 @@
 //!
 //! Back in a fenced tier the host takes the right back itself, with the next turn: what runs in the process
 //! of the engine is not asked to keep to that. A step that has begun and the subagents it drives keep the
-//! tier they began in (SPEC-safety-4tier-scheme-b BR-02, AC-03).
+//! tier they began in (SPEC-safety-4tier-scheme-b BR-02, AC-03). Which step that is the engine says for every
+//! call ([`WorkOrigin`]): two steps of one chat may be at work at the same time, each in a tier of its own.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -33,6 +34,18 @@ pub enum UnfenceRefusal {
     Undeclared,
 }
 
+/// What a piece of work goes back to: the chat of the user it is done for, and the step there that began it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkOrigin {
+    /// The session that does it and behind it those it works for, up to the chat of the user.
+    pub lineage: Vec<SessionId>,
+    /// The agent that step of the chat worked with, which stands for its tier.
+    pub agent: String,
+    /// A step called it, and every session on the way to it. What a command or the user started themselves goes by
+    /// the tier of the chat then, and never leaves the fence (AC-12).
+    pub is_driven: bool,
+}
+
 /// What the user last chose for a chat that is outside the fence.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Choice {
@@ -50,8 +63,8 @@ pub struct EngineSessions {
     at_work: BTreeSet<SessionId>,
     /// The sessions that worked on outside the fence, by their chat, as the user took that one back.
     finishing: BTreeMap<SessionId, BTreeSet<SessionId>>,
-    /// The tier of the last prompt the user sent to each chat.
-    tiers: BTreeMap<SessionId, PermissionTier>,
+    /// The tiers the user sent prompts in to each chat, the last one at the end.
+    tiers: BTreeMap<SessionId, Vec<PermissionTier>>,
     unattended: BTreeSet<SessionId>,
 }
 
@@ -59,7 +72,10 @@ impl EngineSessions {
     /// The user sends a prompt to `session`, for `agent` to work on: `message`, unless the engine is the one to
     /// name it. `true` when the turn it asks for is the only one of that session by now.
     pub fn prompted(&mut self, session: &SessionId, agent: Option<&str>, message: Option<&MessageId>) -> bool {
-        self.tiers.insert(session.clone(), PermissionTier::from_agent_name(agent));
+        let tier = PermissionTier::from_agent_name(agent);
+        let chosen = self.tiers.entry(session.clone()).or_default();
+        chosen.retain(|earlier| *earlier != tier);
+        chosen.push(tier);
         let is_first = self.at_work.insert(session.clone());
         if agent == Some(UNSANDBOXED_AGENT) {
             self.outside.insert(session.clone(), Choice::Outside);
@@ -116,7 +132,34 @@ impl EngineSessions {
         if lineage.iter().any(|session| self.unattended.contains(session)) {
             return Some(PermissionTier::Auto);
         }
-        lineage.iter().find_map(|session| self.tiers.get(session)).copied()
+        self.chosen(lineage)?.last().copied()
+    }
+
+    /// The tiers the user chose for the nearest chat of `lineage` they sent a prompt to.
+    fn chosen(&self, lineage: &[SessionId]) -> Option<&Vec<PermissionTier>> {
+        lineage.iter().find_map(|session| self.tiers.get(session))
+    }
+
+    /// The tier the work of `origin` is done in: that of the step it goes back to, whatever was chosen for the chat
+    /// since. One that lets work go on without asking counts only where the user chose it for that chat. Any other
+    /// agent, as a command may bring along, goes by what they chose last.
+    pub fn tier_of(&self, origin: &WorkOrigin) -> Option<PermissionTier> {
+        if origin.lineage.iter().any(|session| self.unattended.contains(session)) {
+            return Some(PermissionTier::Auto);
+        }
+        let of_step = PermissionTier::from_agent_name(Some(&origin.agent));
+        let asks = matches!(of_step, PermissionTier::ReadOnly | PermissionTier::Ask);
+        let chosen = self.chosen(&origin.lineage)?;
+        if asks || chosen.contains(&of_step) { Some(of_step) } else { chosen.last().copied() }
+    }
+
+    /// Whether one call of `tool` that goes back to `origin` may leave the fence: the chat is out of it, and the
+    /// very step the call goes back to began that way. A step from before the user took the chat out is not, nor is
+    /// a subagent it left behind, and one that continues such a subagent goes by itself.
+    pub fn may_step_leave_fence(&self, tool: &str, origin: &WorkOrigin) -> Result<(), UnfenceRefusal> {
+        self.may_leave_fence(tool, &origin.lineage)?;
+        let is_outside = origin.is_driven && origin.agent == UNSANDBOXED_AGENT;
+        if is_outside { Ok(()) } else { Err(UnfenceRefusal::Undeclared) }
     }
 
     /// Whether one call of `tool` may leave the fence. `lineage` is the session that makes it and the
@@ -265,6 +308,70 @@ mod tests {
         sessions.set_unattended([chat]);
         assert_eq!(sessions.tier(&lineage), Some(PermissionTier::Auto));
         assert_eq!(sessions.tier(&[]), None);
+    }
+
+    fn from(step: &str, lineage: &[&SessionId]) -> WorkOrigin {
+        let lineage = lineage.iter().map(|session| (*session).clone()).collect();
+        WorkOrigin { lineage, agent: step.to_owned(), is_driven: true }
+    }
+
+    /// `steps`, `sameRoot`, `driven` and `staleChild` of the permission acceptance: the chat is outside the fence
+    /// now, and beside its new step work goes on that an earlier one began.
+    #[test]
+    fn a_call_leaves_the_fence_by_the_step_it_goes_back_to_and_not_by_what_the_chat_is_now() {
+        let (chat, child) = (session("ses_chat"), session("ses_child"));
+        let mut sessions = EngineSessions::default();
+        sessions.prompted(&chat, Some("codepuppy-ask"), Some(&message("msg_ask")));
+        sessions.turn_began(&child);
+        sessions.prompted(&chat, Some(UNSANDBOXED_AGENT), Some(&message("msg_out")));
+        let asks = |sessions: &EngineSessions, step: &str, lineage: &[&SessionId]| {
+            sessions.may_step_leave_fence("write", &from(step, lineage))
+        };
+        assert_eq!(asks(&sessions, UNSANDBOXED_AGENT, &[&chat]), Ok(()));
+        assert_eq!(asks(&sessions, UNSANDBOXED_AGENT, &[&child, &chat]), Ok(()), "its own subagent");
+        for step in ["codepuppy-ask", "codepuppy-readonly", "build", "reviewer", ""] {
+            assert_eq!(asks(&sessions, step, &[&chat]), Err(UnfenceRefusal::Undeclared), "{step}");
+            assert_eq!(asks(&sessions, step, &[&child, &chat]), Err(UnfenceRefusal::Undeclared), "{step}");
+        }
+        let by_command = WorkOrigin { is_driven: false, ..from(UNSANDBOXED_AGENT, &[&child, &chat]) };
+        assert_eq!(sessions.may_step_leave_fence("write", &by_command), Err(UnfenceRefusal::Undeclared));
+        let other_tool = sessions.may_step_leave_fence("webfetch", &from(UNSANDBOXED_AGENT, &[&chat]));
+        assert_eq!(other_tool, Err(UnfenceRefusal::OtherTool));
+
+        // Back in the fence: the subagent the step outside of it began finishes as it began, the next step does not
+        // leave, and an agent that turned itself back is not believed.
+        sessions.prompted(&chat, Some("codepuppy-ask"), Some(&message("msg_back")));
+        sessions.taken_up(&chat, "msg_back");
+        assert_eq!(asks(&sessions, UNSANDBOXED_AGENT, &[&child, &chat]), Ok(()));
+        assert_eq!(asks(&sessions, "codepuppy-ask", &[&child, &chat]), Err(UnfenceRefusal::Undeclared), "continued");
+        for step in ["codepuppy-ask", UNSANDBOXED_AGENT] {
+            assert_eq!(asks(&sessions, step, &[&chat]), Err(UnfenceRefusal::Undeclared), "{step}");
+        }
+    }
+
+    #[test]
+    fn work_is_done_in_the_tier_of_its_step_as_far_as_the_user_chose_it_for_that_chat() {
+        let (chat, child) = (session("ses_chat"), session("ses_child"));
+        let mut sessions = EngineSessions::default();
+        let tier = |sessions: &EngineSessions, step: &str| sessions.tier_of(&from(step, &[&child, &chat]));
+        assert_eq!(tier(&sessions, "build"), None, "nobody sent it anything");
+        sessions.prompted(&chat, Some("codepuppy-ask"), None);
+        for step in ["build", "reviewer", UNSANDBOXED_AGENT] {
+            assert_eq!(tier(&sessions, step), Some(PermissionTier::Ask), "{step}: the user never chose that");
+        }
+        sessions.prompted(&chat, None, None);
+        for (step, works_in) in [
+            ("codepuppy-ask", PermissionTier::Ask),
+            ("codepuppy-readonly", PermissionTier::ReadOnly),
+            ("build", PermissionTier::Auto),
+        ] {
+            assert_eq!(tier(&sessions, step), Some(works_in), "{step}");
+        }
+        sessions.prompted(&chat, Some("codepuppy-ask"), None);
+        assert_eq!(tier(&sessions, "build"), Some(PermissionTier::Auto), "what began by itself goes on by itself");
+        assert_eq!(tier(&sessions, "codepuppy-ask"), Some(PermissionTier::Ask));
+        sessions.set_unattended([chat.clone()]);
+        assert_eq!(tier(&sessions, "codepuppy-ask"), Some(PermissionTier::Auto));
     }
 
     #[test]

@@ -16,7 +16,7 @@ use codepuppy_contracts::entities::{
     AccountEpoch, CanonicalDirectory, EngineGeneration, EnginePurpose, PackageId, ServerConnectionKey, ServerEndpoint,
     ServerOwner, SessionId, WindowId,
 };
-use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots, LayoutKey};
+use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
 use codepuppy_contracts::ports::{IdMintPort, ManualClock, SequentialIdMint};
 use codepuppy_contracts::primitives::{LeaseGeneration, LeaseOwner, Redacted, Sha256Digest, UtcTimestamp};
 use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason, ActivationRecord, LifecycleScope};
@@ -50,6 +50,7 @@ use codepuppy_engine::{EngineConnectionHandle, EngineReadError};
 use codepuppy_extensions::connection::{AuthorizationFailure, AuthorizationRequest, ConnectorAuthorizerPort};
 use codepuppy_extensions::local_app::{AppPlacesNow, AppState, NeededApp};
 use codepuppy_extensions::reach::ConnectorService;
+use codepuppy_extensions::standing::Works;
 use codepuppy_permissions::egress_cua::EgressDestination;
 use codepuppy_platform::proxy::{DialFailure, DialScope, EgressDialer, EgressProxyHost, EgressTarget, ProxyFence};
 use codepuppy_platform::{BrowserOpener, HttpUrl, OsSecretSource};
@@ -85,6 +86,8 @@ struct Said {
     /// The connectors that are processes of the engine's, when it is asked about those.
     runs: Option<Runs>,
     done: Vec<String>,
+    /// The folders the things in `done` were asked for in; empty where none was named.
+    done_in: Vec<String>,
 }
 
 /// The processes an engine runs in the folders it has open, as `packages/core/src/mcp/index.ts` goes about
@@ -172,9 +175,10 @@ impl Said {
         if let Some(runs) = &mut self.runs {
             return runs.answer(line, body, &mut self.done);
         }
-        let (path, _) = line.split_once('?').unwrap_or((line, ""));
+        let (path, place) = line.split_once('?').unwrap_or((line, ""));
         if !path.starts_with("GET") {
             self.done.push(path.to_owned());
+            self.done_in.push(place.trim_start_matches("location%5Bdirectory%5D=").replace("%2F", "/"));
         }
         Some(match path {
             "GET /api/debug/location" => json!([{ "directory": "/work" }]),
@@ -421,11 +425,6 @@ fn desk_with(
     let root = std::env::temp_dir().join(format!("cp-connectors-{}-{name}", &checkout[..12]));
     let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(root.clone()).unwrap() };
     let composition = codepuppy_desktop::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
-    let snapshot = json!({ "packages": [{ "packageId": PACKAGE, "scope": "global",
-        "entries": [{ "entry": entry(), "hostName": "notes" }] }] });
-    let path = composition.layout.path(LayoutKey::RuntimeSnapshot);
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, snapshot.to_string()).unwrap();
     let site = EngineSite {
         channel: BuildChannel::Dev,
         data_root: DataRootKey::of_path(&root),
@@ -435,8 +434,8 @@ fn desk_with(
     let clock = Arc::new(ManualClock::starting_at(UtcTimestamp::from_epoch_millis(1)));
     let (ids, diagnostics) = (Arc::new(SequentialIdMint::default()), Arc::new(RuntimeDiagnostics::default()));
     let lazy = Arc::new(LazyEngine::new(engine.clone(), site, clock, ids, diagnostics));
-    let (egress, packages) = (egress(composition.policy), composition.runtime_snapshot);
-    let connectors = EngineConnectors::new(Arc::clone(&lazy), engine.clone(), packages, egress.clone());
+    let egress = egress(composition.policy);
+    let connectors = EngineConnectors::new(Arc::clone(&lazy), engine.clone(), egress.clone());
     Desk { connectors: Arc::new(connectors), engine: lazy, egress, root }
 }
 
@@ -444,6 +443,8 @@ fn request() -> AuthorizationRequest {
     AuthorizationRequest {
         package: PackageId::new(PACKAGE).unwrap(),
         entry_id: "mcp:notes".into(),
+        name: "notes".into(),
+        project: None,
         connector: "Notes".into(),
         login: LoginNeed { service_id: "notes".into(), server_url: ADDRESS.into() },
     }
@@ -461,8 +462,21 @@ fn the_engine_signs_in_to_a_connector_it_did_not_know_yet_and_keeps_the_credenti
 
     engine.said.lock().unwrap().sign_in = vec!["failed"];
     assert_eq!(desk.connectors.authorize(&request()), Err(AuthorizationFailure::Refused));
-    let unknown = AuthorizationRequest { entry_id: "mcp:other".into(), ..request() };
-    assert_eq!(desk.connectors.authorize(&unknown), Err(AuthorizationFailure::Unreachable));
+}
+
+#[test]
+fn a_sign_in_is_for_the_connector_of_the_project_it_was_asked_for() {
+    for project in [None, Some("/work")] {
+        let engine = Engine::start(Said { sign_in: vec!["complete"], ..Said::default() });
+        let desk = desk("sign-in-of", &engine);
+        let request = AuthorizationRequest {
+            project: project.map(|folder| CanonicalDirectory::new(folder).unwrap()),
+            ..request()
+        };
+        desk.connectors.authorize(&request).unwrap();
+        let told = engine.said.lock().unwrap().done_in[0].clone();
+        assert_eq!(told, project.unwrap_or_default(), "the engine has one of that name for everybody and one here");
+    }
 }
 
 #[test]
@@ -869,6 +883,63 @@ fn a_folder_that_was_just_opened_gets_the_connectors_of_its_project_and_leaves_t
     // What goes with a package is what came with it.
     launcher.follow(&[turn_of(&tracker, false)], &[global]);
     assert_eq!((key("/work/site", "tracker"), key("/other", "tracker")), (None, Some(json!("own"))));
+}
+
+/// An engine says of the connectors it was told of how they are as they are set now, each by the folder where it is
+/// worst off. To ask it does nothing else, and starts none.
+#[test]
+fn the_engine_says_how_the_connectors_are_that_it_was_told_of_as_they_are_set_now() {
+    let folder = |path: &str| CanonicalDirectory::new(path).unwrap();
+    let runs = Runs { folders: vec!["/work/a", "/work/b"], ..Runs::default() };
+    let engine = Engine::start(Said { runs: Some(runs), ..Said::default() });
+    let desk = desk("listed", &engine);
+    let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+    let of_b = RuntimeScope::Project { scope_key: "b".into(), project_path: "/work/b".into() };
+    let notes = || process("local:1", "notes", RuntimeScope::Global, Some("FAKE-notes"));
+    let on = [
+        notes(),
+        process("local:2", "tracker", RuntimeScope::Global, Some("FAKE-tracker")),
+        process("local:3", "board", of_b, Some("FAKE-board")),
+        // No folder of its project is open.
+        process(
+            "local:4",
+            "shop",
+            RuntimeScope::Project { scope_key: "c".into(), project_path: "/work/c".into() },
+            Some("FAKE-shop"),
+        ),
+    ];
+    let says = |on: &[ConnectorLaunch]| launcher.listed(on).map(|(_, works)| works);
+    assert_eq!(says(&on), None, "no engine is started for it");
+    let (_, context) = launch_of(&desk);
+    launcher.launch(&ConnectorLaunch { directory: Some(folder("/work/a")), ..on[0].clone() }, &context).unwrap();
+    {
+        // The user has a `tracker` of their own in both.
+        let mut said = engine.said.lock().unwrap();
+        let runs = said.runs.as_mut().unwrap();
+        for path in ["/work/a", "/work/b"] {
+            runs.held.insert((path.into(), "tracker".into()), (json!({ "command": ["my-tracker"] }), "failed"));
+        }
+    }
+    launcher.opened(&[folder("/work/a"), folder("/work/b")], &on);
+    engine.done();
+    assert_eq!(says(&on), Some(vec![Works::Yes, Works::Unseen, Works::Yes, Works::Unseen]));
+    assert_eq!(launcher.listed(&on).map(|(by, _)| by), desk.engine.running_generation());
+
+    for (state, works) in [
+        ("failed", Works::Failed(None)),
+        ("needs_auth", Works::NeedsSignIn),
+        ("pending", Works::Loading),
+        ("disabled", Works::Yes),
+    ] {
+        let mut said = engine.said.lock().unwrap();
+        said.runs.as_mut().unwrap().held.get_mut(&("/work/b".into(), "notes".into())).unwrap().1 = state;
+        drop(said);
+        assert_eq!(says(&on).unwrap()[0], works, "{state} in one of its folders");
+    }
+    let mut updated = notes();
+    updated.package.package_root = "/another/version".into();
+    assert_eq!(says(&[updated]), Some(vec![Works::Unseen]), "it was not told of that yet");
+    assert_eq!(engine.done(), Vec::<String>::new(), "to ask does nothing");
 }
 
 /// An engine that does not say what a folder has, or has not opened it in time, did not say that the name is free.

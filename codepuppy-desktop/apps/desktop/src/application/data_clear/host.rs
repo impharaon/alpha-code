@@ -155,7 +155,7 @@ impl HostCore {
                     }
                     drop(running);
                 }
-                ClearEffect::ShowExtensions(look) => self.extensions_cleared(look),
+                ClearEffect::ShowExtensions(look) => self.extensions_cleared(*look),
                 ClearEffect::Show { domains, running } => {
                     self.show_what_is_left(domains);
                     drop(running);
@@ -281,6 +281,7 @@ impl HostCore {
     fn cleared_root(&self) -> ClearedRoot {
         ClearedRoot {
             wiper: self.data_clear.wiper.clone(),
+            app_state: self.workspace.app_state(),
             engine_database: self.data_clear.engine_database.clone(),
             settings: self.settings.store(),
             registration: Arc::clone(self.models.registration()),

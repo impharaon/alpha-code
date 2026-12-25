@@ -155,6 +155,8 @@ pub enum TurnOutcome {
     /// The provider or the moderation list blocked the content.
     BlockedByModeration,
     Cancelled,
+    /// The engine it ran on was gone before it was done.
+    CutOff,
 }
 
 /// The engine definitely refused a staging, steering or cancel request.

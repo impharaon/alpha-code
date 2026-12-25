@@ -1,5 +1,6 @@
 //! Conversation use cases: the timeline, stop and steer, engine events and attachments.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use codepuppy_contracts::entities::{ElicitationRequestId, PartId};
@@ -12,7 +13,7 @@ use codepuppy_session::composer::{Asked, FolderOffers};
 use codepuppy_session::record::RecordFormat;
 use codepuppy_session::timeline::{ExecutionStatus, TimelineEvent};
 use codepuppy_session::{
-    Elicitation, ElicitationEdit, ElicitationReply, ElicitationVerdict, FileRefusal, RefusedFile, StartedChat,
+    Elicitation, ElicitationEdit, ElicitationReply, ElicitationVerdict, FileRefusal, RefusedFile, SendNow, StartedChat,
     SubmissionRecord, UnsentTexts, classify_attachment,
 };
 use codepuppy_ui::Message;
@@ -35,6 +36,7 @@ mod comments;
 mod composer;
 mod files;
 mod inspect;
+mod page;
 mod sending;
 mod unsent;
 
@@ -99,6 +101,8 @@ pub(crate) struct ConversationWindow {
     exports: Option<Export>,
     /// The address of a page the user wants to see.
     opens: Option<String>,
+    /// The form the user wanted to send before everything was in it.
+    unfilled: Option<ElicitationRequestId>,
 }
 
 /// A composition of the input method.
@@ -226,6 +230,11 @@ impl ConversationScope {
         DraftKey { session: session.or_else(|| asked.session.clone()), ..asked.clone() }
     }
 
+    /// Whether an engine is taken to run a turn of any chat.
+    pub(super) fn runs_a_turn(&self) -> bool {
+        self.session.snapshot().timelines.values().any(SessionTimeline::is_at_work)
+    }
+
     /// Whether the chat `session` began here and the engine did not get it yet: it does with the first message it
     /// takes there.
     fn is_yet_to_begin(&self, session: &SessionId) -> bool {
@@ -303,6 +312,11 @@ impl ConversationScope {
             // Progress of a transcript no draft holds any more changes nothing.
             self.session.apply(codepuppy_session::Command::TranscriptProgress { prefetch: key.clone(), state }).ok();
         }
+        if let EngineControl::SendNow(request) = &control {
+            let answered = codepuppy_session::Command::SendNowAnswered { request: request.clone(), result };
+            // Hearing back cannot fail.
+            self.session.apply(answered).ok();
+        }
         self.controls.push((control, result));
     }
 
@@ -318,7 +332,7 @@ impl ConversationScope {
             Err(_),
             EngineControl::Interrupt { session, .. }
             | EngineControl::StopCommand { session, .. }
-            | EngineControl::SetDelivery { session, .. }
+            | EngineControl::SendNow(SendNow { session, .. })
             | EngineControl::CancelQueued { session, .. }
             | EngineControl::Revert { session, .. }
             | EngineControl::Unrevert { session },
@@ -650,7 +664,13 @@ impl HostCore {
     pub(super) fn live_event(&mut self, session: SessionId, event: LiveEvent) -> LiveOutcome {
         self.windows.redraw_chat(&session);
         let turn = TurnChange::of(&event);
-        let ended_by_itself = matches!(event.event, TimelineEvent::ExecutionIdle);
+        let timeline = self.conversation.snapshot().timeline(&session);
+        // A history that was read meanwhile may have told of the end before.
+        let is_news = match event.event {
+            TimelineEvent::ExecutionIdle => timeline.is_some_and(SessionTimeline::is_at_work),
+            TimelineEvent::ExecutionCutOff => timeline.is_some_and(SessionTimeline::is_running),
+            _ => false,
+        };
         let name = self.conversation.snapshot().chat_name(&session);
         let outcome = self.conversation.session.apply_live_event(session.clone(), event);
         self.show_new_name(&session, name.as_deref());
@@ -667,7 +687,7 @@ impl HostCore {
                 self.usage_due(&session);
                 self.server.requests_are_due(&session, self.approvals.view());
             }
-            if ended_by_itself {
+            if is_news {
                 self.turn_over(&session);
             }
         }
@@ -699,13 +719,18 @@ impl HostCore {
         let timeline = self.conversation.snapshot().timelines.get(&session);
         match timeline.map(SessionTimeline::status) {
             Some(ExecutionStatus::Running { .. }) => self.follow_turn(&session, TurnChange::Started(generation)),
-            Some(ExecutionStatus::Idle) => {
+            Some(ExecutionStatus::Idle | ExecutionStatus::CutOff) => {
                 self.follow_turn(&session, TurnChange::Ended(generation));
                 self.archive_turns(&session);
             }
             _ => {}
         }
         self.usage_due(&session);
+        if report.has_ended {
+            // As much news as the event would have been that nobody heard.
+            self.read_account(AccountRead::Overview);
+            self.turn_over(&session);
+        }
         self.drain_session_effects(None).ok();
         Ok(report)
     }
@@ -716,6 +741,7 @@ impl HostCore {
     /// blind.
     pub(super) fn drain_session_effects(&mut self, window: Option<WindowId>) -> Result<(), HostError> {
         self.follow_started_chats();
+        self.look_for_lost();
         let effects = self.conversation.session.take_effects();
         let sent = approval_desk::controls_of(effects).into_iter().map(|control| self.send_control(window, control));
         sent.fold(Ok(()), Result::and)
@@ -984,6 +1010,9 @@ impl HostCore {
         {
             props.held_up_by = Some(Message::AccountUnreachable);
         }
+        if let feature_conversation::ExecutionView::Disconnected { pending_reconcile } = &mut props.execution {
+            *pending_reconcile &= !session.is_some_and(|session| self.server.is_out_of_reach(session));
+        }
         props.choosing_tier = part.choosing_tier;
         props.os_sandbox = codepuppy_platform::host_target() == codepuppy_platform::HostTarget::MacOs;
         if let (Some(card), Some(asked)) = (props.approval.as_mut(), approval)
@@ -1062,24 +1091,15 @@ impl HostCore {
         self.conversation.waiting.iter().find(|send| send.key() == &key).map(WaitingSend::waits_for_command)
     }
 
-    /// The past chats of the folder of a window that match what it searches for; `None` while it lists none.
+    /// The past chats of the folder of a window that match what it searches for, the one used last first; `None`
+    /// while it lists none.
     pub(super) fn past_chats(&self, state: &WindowState) -> Option<Vec<feature_conversation::ChatView>> {
-        Some(self.chats_of(state, state.parts.conversation().chat_search()?))
-    }
-
-    /// The chats of the folder `state` is in that `query` leaves, the one used last first.
-    pub(super) fn chats_of(&self, state: &WindowState, query: &str) -> Vec<feature_conversation::ChatView> {
+        let query = state.parts.conversation().chat_search()?;
         let untitled = codepuppy_ui::I18nCatalog::new(self.kernel.locale).text(Message::ConversationUntitled);
         let listed = |chat: &ChatSlot| {
             conversation_binding::past_chats(self.conversation.snapshot(), &chat.directory, query, untitled)
         };
-        state.chat.as_ref().map(listed).unwrap_or_default()
-    }
-
-    /// The name of the chat `state` is in; `None` for a new one.
-    pub(super) fn chat_title(&self, state: &WindowState) -> Option<String> {
-        let session = state.chat.as_ref()?.session.as_ref()?;
-        self.conversation.snapshot().chat_name(session)
+        Some(state.chat.as_ref().map(listed).unwrap_or_default())
     }
 
     /// The question `window` shows on its conversation page.
@@ -1195,7 +1215,7 @@ fn control_job(engine: Arc<LazyEngine>, window: Option<WindowId>, control: Engin
             (LaneName::Prompt, false)
         }
         EngineControl::Interrupt { .. } | EngineControl::StopCommand { .. } => (LaneName::Control, true),
-        EngineControl::SetDelivery { .. } | EngineControl::CancelQueued { .. } => (LaneName::Control, false),
+        EngineControl::SendNow(_) | EngineControl::CancelQueued { .. } => (LaneName::Control, false),
         // They may start the engine first, which no stop waits for.
         EngineControl::Rename { .. } | EngineControl::Delete { .. } => (LaneName::Engine, false),
     };
@@ -1232,11 +1252,15 @@ impl DesktopHost {
         let (scroll, action) = {
             let core = self.core.borrow();
             let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-            let mut props = core.conversation_props(window, state);
-            if state.presented.is_some() {
-                // The press was made on the list as it was drawn.
-                props.chats = state.pressed(|drawn| drawn.chats.as_ref()).cloned();
-            }
+            // A number means what was drawn with it; what is offered now decides about everything else.
+            let drawn = state.pressed(|drawn| drawn.page.as_ref()?.conversation());
+            let props = match drawn.filter(|_| matches!(intent, UiIntent::Choose { .. })) {
+                Some(drawn) => Cow::Borrowed(drawn),
+                None => {
+                    let models = core.window_models(window, &core.settings.shared_snapshot());
+                    Cow::Owned(core.chat_page(window, state, &models))
+                }
+            };
             let scroll = feature_conversation::scroll_intent(&props, intent);
             (scroll, feature_conversation::intent_action(&props, intent))
         };
@@ -1310,10 +1334,10 @@ impl DesktopHost {
             }
             ConversationAction::SteerQueued(item) => {
                 let mut core = self.core.borrow_mut();
-                let session = core.chat_session(window).ok_or(HostError::NoChatSession)?;
+                let key = core.draft_key(window).ok_or(HostError::NoChatSession)?;
                 core.control_ready(false)?;
                 core.kernel.redraw();
-                core.conversation.session.apply(codepuppy_session::Command::RequestSteer { session, item })?;
+                core.conversation.session.apply(codepuppy_session::Command::SendNow { key, item })?;
                 return core.drain_session_effects(Some(window));
             }
             ConversationAction::CancelQueued(item) => {
@@ -1323,6 +1347,7 @@ impl DesktopHost {
                 core.kernel.redraw();
                 return core.send_control(Some(window), EngineControl::CancelQueued { session, item });
             }
+            ConversationAction::Page(action) => return self.chat_page_action(window, action),
             ConversationAction::EditMessage(message) => return self.edit_message(window, &message),
             ConversationAction::UndoEdit => return self.undo_edit(window),
             ConversationAction::OpenPreview(resource) => return self.open_preview(window, resource),
@@ -1417,7 +1442,9 @@ impl DesktopHost {
         let is_running =
             |session| core.conversation.snapshot().timeline(session).is_some_and(SessionTimeline::is_running);
         let stops = key.session.as_ref().is_some_and(is_running);
-        let Some(control) = core.conversation.session.edit_message(&key, message) else { return Ok(()) };
+        let folder = core.chat_folder(window).cloned().ok_or(HostError::NoWorkspace)?;
+        let address = |path: &str| conversation_binding::address_in(&folder, path);
+        let Some(control) = core.conversation.session.edit_message(&key, message, address) else { return Ok(()) };
         // What a command would still say has no place after a message that is taken back. Where it cannot be stopped
         // the edit is refused for the same reason.
         core.stop_call(window).ok();

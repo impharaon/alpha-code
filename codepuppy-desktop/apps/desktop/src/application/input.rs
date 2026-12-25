@@ -465,14 +465,16 @@ impl DesktopHost {
         })
     }
 
-    /// Whether `focused` is the open model picker's search field.
+    /// Whether `focused` is the open model picker's search field, on its own page or at the composer.
     pub(super) fn search_focused(&self, window: WindowId, focused: Option<&str>) -> bool {
         let core = self.core.borrow();
-        focused == Some(feature_models::SEARCH_KEY)
-            && core
-                .windows
-                .get(&window)
-                .is_some_and(|state| state.summary.surface == Surface::Models && state.summary.picker_open)
+        core.windows.get(&window).filter(|state| state.summary.picks_model()).is_some_and(|state| {
+            match state.summary.surface {
+                Surface::Models => focused == Some(feature_models::SEARCH_KEY),
+                Surface::Conversation => focused == Some(feature_conversation::MODEL_SEARCH),
+                _ => false,
+            }
+        })
     }
 
     /// Applies one edit of the picker's search field.
@@ -646,8 +648,9 @@ pub(super) mod tests {
 
     use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
     use codepuppy_platform::{ManagedChild, ProcessSpec};
+    use codepuppy_ui::components::Component;
     use codepuppy_ui::host::{A11yRole, Mods, Runtime};
-    use feature_conversation::{ATTACHMENT_INPUT, CHAT_SEARCH, COMPOSER, elicitation_input};
+    use feature_conversation::{COMPOSER, MODEL_BUTTON, MODEL_SEARCH, elicitation_input};
     use feature_models::CustomProviderField;
     use feature_workspace::FOLDER_INPUT_KEY;
 
@@ -672,6 +675,18 @@ pub(super) mod tests {
         read(host.core.borrow().windows.get(&window).unwrap())
     }
 
+    /// Asks every chat a question with one line to fill in, which its page has beside the composer.
+    fn ask(host: &DesktopHost) {
+        let form =
+            r#"{ "id": "frm_1", "sessionID": "global", "title": "?", "fields": [{ "key": "a", "type": "string" }] }"#;
+        host.elicitation_asked(serde_json::from_str(form).unwrap());
+    }
+
+    /// What was typed into that line in `window`.
+    fn answer(host: &DesktopHost, window: WindowId) -> String {
+        host.core.borrow().elicitation_text(window, elicitation_input(0)).unwrap().1
+    }
+
     #[test]
     fn typing_into_a_page_text_field_edits_that_windows_draft_on_that_page_only() {
         let host = host("fields");
@@ -686,12 +701,13 @@ pub(super) mod tests {
         assert_eq!(read(&host, window, |state| state.parts.workspace().typed().to_owned()), "/项目/a演示");
         assert_eq!(read(&host, other, |state| state.parts.workspace().typed().to_owned()), "");
 
-        // The settings have no folder field; the chat has one for attachments beside it.
+        // The settings have no folder field; a chat that asks something has one of its own.
         host.set_surface(window, Surface::Settings);
         assert!(!press(&host, window, FOLDER_INPUT_KEY, Key::Text(String::from("x"))));
+        ask(&host);
         host.set_surface(window, Surface::Conversation);
-        assert!(press(&host, window, ATTACHMENT_INPUT, Key::Text(String::from("/图.png"))));
-        assert_eq!(read(&host, window, |state| state.parts.conversation().attachment_input().to_owned()), "/图.png");
+        assert!(press(&host, window, elicitation_input(0), Key::Text(String::from("正式"))));
+        assert_eq!(answer(&host, window), "正式");
         assert_eq!(read(&host, window, |state| state.parts.workspace().typed().to_owned()), "/项目/a演示");
     }
 
@@ -699,7 +715,11 @@ pub(super) mod tests {
     fn composition(host: &DesktopHost, window: WindowId, key: &str) -> Option<String> {
         match host.page(window)?.find(key)? {
             Node::Textbox { preedit, .. } => preedit.clone(),
-            field => <&codepuppy_ui::components::TextArea>::try_from(field).ok()?.preedit.clone(),
+            Node::Component(Component::ComposerSurface(field)) => field.preedit.clone(),
+            Node::Component(Component::SearchField(field)) => field.preedit.clone(),
+            Node::Component(Component::TextField(field)) => field.preedit.clone(),
+            Node::Component(Component::TextArea(field)) => field.preedit.clone(),
+            _ => None,
         }
     }
 
@@ -708,16 +728,13 @@ pub(super) mod tests {
         let host = host("composition");
         let window = host.open_window(Surface::Workspace).window();
         host.picker_action(window, PickerAction::AddCustomProvider).unwrap();
-        host.conversation_action(window, ConversationAction::ToggleChats).unwrap();
-        let form =
-            r#"{ "id": "frm_1", "sessionID": "global", "title": "?", "fields": [{ "key": "a", "type": "string" }] }"#;
-        host.elicitation_asked(serde_json::from_str(form).unwrap());
+        ask(&host);
         let name = CustomProviderField::Name.key();
         let api_key = CustomProviderField::ApiKey.key();
         let fields = [
             (Surface::Workspace, FOLDER_INPUT_KEY, "yan"),
-            (Surface::Conversation, ATTACHMENT_INPUT, "yan"),
-            (Surface::Conversation, CHAT_SEARCH, "yan"),
+            (Surface::Conversation, COMPOSER, "yan"),
+            (Surface::Conversation, MODEL_SEARCH, "yan"),
             (Surface::Conversation, elicitation_input(0), "yan"),
             (Surface::Automations, feature_automation::TextInput::Sentence.key(), "yan"),
             (Surface::Models, feature_models::SEARCH_KEY, "yan"),
@@ -728,6 +745,13 @@ pub(super) mod tests {
         let compose = |text: &str| Ime::Preedit(String::from(text), None, Vec::new());
         for (surface, field, shown) in fields {
             host.set_surface(window, surface);
+            match (surface, field) {
+                (Surface::Conversation, COMPOSER) => begin_chat(&host, window),
+                (Surface::Conversation, MODEL_SEARCH) => {
+                    host.models_action(window, ModelsAction::TogglePicker).unwrap();
+                }
+                _ => {}
+            }
             for end in [Ime::Commit(String::from("演")), Ime::Disabled, compose("")] {
                 assert!(host.handle_ime(window, &compose("yan"), Some(field)));
                 assert_eq!(composition(&host, window, field).as_deref(), Some(shown), "{field}");
@@ -740,20 +764,13 @@ pub(super) mod tests {
             "演",
             "only the commit is kept"
         );
-        assert_eq!(
-            read(&host, window, |state| state.parts.conversation().chat_search().map(str::to_owned)).as_deref(),
-            Some("演")
-        );
+        assert_eq!(host.draft(window), "演");
         host.set_surface(window, Surface::Automations);
         assert!(!press(&host, window, elicitation_input(0), Key::Text(String::from("示"))), "it is on another page");
         host.set_surface(window, Surface::Conversation);
         assert!(press(&host, window, elicitation_input(0), Key::Text(String::from("示x"))));
         assert!(press(&host, window, elicitation_input(0), Key::Backspace));
-        let typed = |host: &DesktopHost| match host.page(window).unwrap().find(elicitation_input(0)) {
-            Some(Node::TextInput { value, .. }) => value.clone(),
-            other => panic!("no field: {other:?}"),
-        };
-        assert_eq!(typed(&host), "演示", "a question is filled in like any other field");
+        assert_eq!(answer(&host, window), "演示", "a question is filled in like any other field");
         assert!(!press(&host, window, elicitation_input(1), Key::Text(String::from("x"))), "it asks for one thing");
     }
 
@@ -807,14 +824,19 @@ pub(super) mod tests {
         printed
     }
 
-    /// A live headless window of `host` on `surface`, in a new chat of the folder `/项目`.
-    fn live(host: &DesktopHost, surface: Surface) -> Runtime<WindowShell> {
-        let shell = host.open_window(surface);
-        host.core.borrow_mut().windows.get_mut(&shell.window()).unwrap().chat = Some(ChatSlot {
+    /// Puts `window` into a new chat of the folder `/项目`.
+    fn begin_chat(host: &DesktopHost, window: WindowId) {
+        host.core.borrow_mut().windows.get_mut(&window).unwrap().chat = Some(ChatSlot {
             workspace: WorkspaceId::new("wsp_1").unwrap(),
             directory: CanonicalDirectory::new("/项目").unwrap(),
             session: None,
         });
+    }
+
+    /// A live headless window of `host` on `surface`, in a new chat.
+    fn live(host: &DesktopHost, surface: Surface) -> Runtime<WindowShell> {
+        let shell = host.open_window(surface);
+        begin_chat(host, shell.window());
         let mut rt = shell.headless((960.0, 1200.0), Env::new(false, 1.0));
         rt.frame(0.0);
         rt
@@ -930,7 +952,8 @@ pub(super) mod tests {
             .nodes
             .into_iter()
             .map(|(_, node)| node)
-            .find(|node| node.author_id() == Some(field) && node.role() == A11yRole::TextInput)
+            .filter(|node| matches!(node.role(), A11yRole::TextInput | A11yRole::MultilineTextInput))
+            .find(|node| node.author_id() == Some(field))
             .and_then(|node| node.value().map(str::to_owned))
             .unwrap_or_default()
     }
@@ -951,12 +974,11 @@ pub(super) mod tests {
         hit(&mut rt, Key::Backspace, Mods::NONE);
         assert!(host.draft(window).starts_with("看第一行：你好\n第二行 "), "a character went, not a byte");
 
-        click(&mut rt, ATTACHMENT_INPUT);
-        paste(&mut rt, "/项目/图\n.png");
-        assert_eq!(
-            read(&host, window, |state| state.parts.conversation().attachment_input().to_owned()),
-            "/项目/图.png"
-        );
+        ask(&host);
+        rt.frame(0.0);
+        click(&mut rt, elicitation_input(0));
+        paste(&mut rt, "正式\n环境");
+        assert_eq!(answer(&host, window), "正式环境");
     }
 
     #[test]
@@ -1000,7 +1022,9 @@ pub(super) mod tests {
         let host = host("compose-over");
         let mut rt = live(&host, Surface::Conversation);
         let window = rt.state.window();
-        for field in [COMPOSER, ATTACHMENT_INPUT] {
+        ask(&host);
+        rt.frame(0.0);
+        for field in [COMPOSER, elicitation_input(0)] {
             let cancels: [fn(&mut Runtime<WindowShell>); 2] = [
                 |rt| compose(rt, ""),
                 |rt| {
@@ -1036,6 +1060,8 @@ pub(super) mod tests {
     fn selected_text_is_highlighted_until_a_press_or_another_key() {
         let host = host("highlight");
         let mut rt = live(&host, Surface::Conversation);
+        ask(&host);
+        rt.frame(0.0);
         click(&mut rt, COMPOSER);
         write(&mut rt, "你好");
         let drawn = |rt: &mut Runtime<WindowShell>| {
@@ -1046,7 +1072,7 @@ pub(super) mod tests {
         };
         let plain = drawn(&mut rt);
         let releases: [fn(&mut Runtime<WindowShell>); 3] =
-            [|rt| hit(rt, Key::Left, Mods::NONE), |rt| click(rt, COMPOSER), |rt| click(rt, ATTACHMENT_INPUT)];
+            [|rt| hit(rt, Key::Left, Mods::NONE), |rt| click(rt, COMPOSER), |rt| click(rt, elicitation_input(0))];
         for release in releases {
             click(&mut rt, COMPOSER);
             select_all(&mut rt);
@@ -1075,7 +1101,9 @@ pub(super) mod tests {
 
         // Each field has steps of its own, and text that was changed for the user is not taken back.
         write(&mut rt, "草稿");
-        click(&mut rt, ATTACHMENT_INPUT);
+        ask(&host);
+        rt.frame(0.0);
+        click(&mut rt, elicitation_input(0));
         undo(&mut rt);
         assert_eq!(host.draft(window), "草稿");
         click(&mut rt, COMPOSER);
@@ -1308,7 +1336,7 @@ pub(super) mod tests {
         let ways: [(&str, Leave, Option<&str>); 3] = [
             ("chat", |rt| hit(rt, Key::Command('n'), Mods::CMD), Some(COMPOSER)),
             ("page", |rt| hit(rt, Key::Command(','), Mods::CMD), None),
-            ("field", |rt| rt.update(|_, tx| tx.focus(ATTACHMENT_INPUT, true)), Some(ATTACHMENT_INPUT)),
+            ("field", |rt| click(rt, MODEL_BUTTON), Some(MODEL_SEARCH)),
         ];
         for (way, leave, next) in ways {
             let folder = Folder::new("leave");
@@ -1355,7 +1383,8 @@ pub(super) mod tests {
             host.set_surface(window, page);
             assert!(system_ended(&mut rt), "{field}: the system goes on with it");
         };
-        leaves(Surface::Conversation, ATTACHMENT_INPUT, Surface::Settings);
+        host.models_action(window, ModelsAction::TogglePicker).unwrap();
+        leaves(Surface::Conversation, MODEL_SEARCH, Surface::Settings);
         let tools = SettingsSectionTab::Tools;
         host.settings_action(window, feature_settings::FeatureAction::SelectSection(tools)).unwrap();
         host.flush_background();
@@ -1368,7 +1397,7 @@ pub(super) mod tests {
 
         let after = host.focused_settings_field(window, Some(capability.key())).unwrap().1;
         assert_eq!(after, format!("{before}zi ti"));
-        assert_eq!(read(&host, window, |state| state.parts.conversation().attachment_input().to_owned()), "zi ti");
+        assert_eq!(read(&host, window, |state| state.parts.models().picker_query().to_owned()), "zi ti");
         let filled = |field| read(&host, window, |state| state.parts.models().form().unwrap().text(field).to_owned());
         assert_eq!(form.map(filled), ["zi ti", ""]);
         for page in Surface::ALL {

@@ -22,6 +22,8 @@ impl HostCore {
             surface
         };
         state.summary.surface = surface;
+        // What is open over the composer closes with the chat.
+        state.summary.composer_picker_open &= surface == Surface::Conversation;
         if before == Surface::Models {
             self.providers_left(window);
         }
@@ -126,7 +128,13 @@ impl DesktopHost {
     ) -> WindowShell {
         let mut core = self.core.borrow_mut();
         let window = core.kernel.ids.mint_window_id();
-        let summary = WindowSummary { surface: Surface::Conversation, theme, locale, picker_open: false };
+        let summary = WindowSummary {
+            surface: Surface::Conversation,
+            theme,
+            locale,
+            picker_open: false,
+            composer_picker_open: false,
+        };
         // A staged start looks the folder up once the window drew its first frame.
         let (now, later) = match folder {
             Some(chosen) if core.start.is_staged() => (None, Some(chosen)),
@@ -153,9 +161,10 @@ impl DesktopHost {
     }
 
     /// Closes `window`: the workspace domain takes back the leases it held (and no other
-    /// window's) as it detaches, and every draft it composed is discarded.
+    /// window's) as it detaches and keeps the files it did not save, and every draft it composed is discarded.
     pub fn close_window(&self, window: WindowId) {
         let mut core = self.core.borrow_mut();
+        core.end_typing(window);
         core.windows.remove(window);
         core.links.window_gone(window);
         core.kernel.window_gone(window);

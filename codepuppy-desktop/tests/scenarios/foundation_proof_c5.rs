@@ -87,7 +87,7 @@ use codepuppy_ui::approval_part_key;
 use codepuppy_ui::host::{Ime, Key, KeyEvent, Mods, Runtime};
 use codepuppy_workspace::{MemoryPorts, MemoryScope};
 use feature_automation::FeatureAction as AutomationAction;
-use feature_conversation::{COMPOSER, TIER_BUTTON};
+use feature_conversation::{COMPOSER, TIER_BUTTON, TIERS};
 use feature_settings::FeatureAction as SettingsAction;
 use production::*;
 use serde_json::{Value, json};
@@ -720,17 +720,12 @@ impl Desk {
 
     /// Picks `tier` next to the composer of `window`. The next prompt goes out in it.
     fn choose_tier(&mut self, window: usize, tier: PermissionTier) {
-        let choice = match tier {
-            PermissionTier::ReadOnly => "conversation/tier-read-only",
-            PermissionTier::Ask => "conversation/tier-ask",
-            PermissionTier::Auto => "conversation/tier-auto",
-            PermissionTier::FullUnsandboxed => "conversation/tier-unsandboxed",
-        };
+        let choice = format!("{TIERS}#{}", PermissionTier::ALL.iter().position(|offered| *offered == tier).unwrap());
         self.press(window, TIER_BUTTON);
         self.turn();
-        self.press(window, choice);
+        press_only(self.rt(window), &choice);
         self.turn();
-        assert!(!self.drawn(window, choice), "the selector closes with the choice");
+        assert!(!self.drawn(window, &choice), "the selector closes with the choice");
     }
 
     /// Signs in, waits for the folder, picks the platform's model in `window` and turns it to its
@@ -762,8 +757,9 @@ impl Desk {
             |key: &str| key.starts_with("conversation/item-") && key.trim_end_matches(":block0").ends_with(":body");
         let elements = self.windows[window].1.elements().into_iter();
         let rows = elements.filter(|info| info.key.as_deref().is_some_and(row) && !info.exiting);
-        let rows: BTreeMap<_, _> = rows.filter_map(|info| Some((info.key, info.text.or(info.label)?))).collect();
-        rows.into_values().collect()
+        let mut rows: Vec<_> = rows.filter_map(|info| Some((info.key, info.text.or(info.label)?))).collect();
+        rows.dedup_by(|row, before| row.0 == before.0);
+        rows.into_iter().map(|(_, text)| text).collect()
     }
 
     fn frame_waits(&self) -> (u64, u64) {
@@ -1430,12 +1426,15 @@ fn reasoning_of_a_running_conversation_follows_the_settings_page_and_its_approva
     desk.press(settings, "settings/tab-tools");
     assert!(!desk.drawn(settings, "settings/auto-approve"), "the retired switch is on no page");
     desk.begin_chat(&machine, chat);
-    let shown = |desk: &Desk, text: &str| desk.rows(chat).iter().any(|row| row == text);
+    let shown = |desk: &Desk, text: &str| {
+        desk.windows[chat].1.elements().into_iter().any(|info| info.text.as_deref() == Some(text))
+    };
 
     // What the model thinks is shown beside what it says. The settings have no switch for that.
     machine.model.answers_next(Answer::Thought { reasoning: "weighing it up", text: "reply-thought" });
     desk.send(chat, "think");
     desk.replied(chat, "reply-thought");
+    unfold_steps(desk.rt(chat));
     assert!(shown(&desk, "weighing it up") && shown(&desk, "reply-thought"));
     desk.press(settings, "settings/tab-general");
     assert!(!desk.drawn(settings, "settings/show-reasoning-summaries"), "the retired switch is on no page");

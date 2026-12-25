@@ -37,7 +37,7 @@ use codepuppy_ui::host::{A11yRole, Env, Key, Mods, Runtime};
 use codepuppy_ui::{Message, action_list_key, list_item_key};
 use codepuppy_workspace::{ClearLevel, ClearPhase};
 use entrypoints::*;
-use feature_conversation::{ATTACH, ATTACHMENT_INPUT, COMPOSER};
+use feature_conversation::COMPOSER;
 use packages::{pid, repo};
 use production::account_of;
 use serde_json::{Value, json};
@@ -206,8 +206,7 @@ fn a_chat_about_a_clip_that_may_use_the_computer(world: &World, rt: &mut Runtime
     empty(rt, COMPOSER);
 
     // The clip is uploaded once the user allows it, and what is said in it is there before the send.
-    fill(rt, ATTACHMENT_INPUT, repo().join(CLIP).to_str().unwrap());
-    press(rt, ATTACH);
+    attach(rt, &repo().join(CLIP));
     until(rt, "the question about the clip", |rt| element(rt, &card("allow-once")).is_some());
     assert_eq!(world.platform.state().uploaded.len(), 0, "nothing leaves before the answer");
     press(rt, &card("allow-once"));
@@ -218,7 +217,7 @@ fn a_chat_about_a_clip_that_may_use_the_computer(world: &World, rt: &mut Runtime
     world.platform.state().jobs.insert("job_acct_h_1".into(), said);
     until(rt, "the transcript", |rt| {
         world.clock.advance_millis(1_000);
-        badge(rt, "conversation/chip-0:status") == Some(Message::ConversationTranscriptReady.key())
+        said_of_file(rt, 0) == Some(Message::ConversationTranscriptReady.key())
     });
     let session = ask(world, rt, "整理这段录音");
     let posted = world.engine.state().posted.last().unwrap().clone();

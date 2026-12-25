@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::ffi::OsStr;
 use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
-use std::process::ExitStatus;
+use std::process::{ChildStdout, ExitStatus};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -33,8 +33,9 @@ use crate::fs_identity::{
     ContainedFile, ContainmentError, canonical_path, directory_identity, identity_of, open_contained_file,
     resolve_contained_file,
 };
-use crate::hardening::is_executable;
+use crate::hardening::{exchange, is_executable, make_executable};
 use crate::process::{ManagedChild, ProcessSpec};
+use crate::system::new_file::with_own_name;
 use crate::{HostTarget, host_target};
 
 /// Default bytes per preview chunk.
@@ -538,28 +539,86 @@ impl WorkspaceGit {
 
     /// Stages the file that was `seen` at `relative`, a deletion included.
     pub fn stage(&self, relative: &str, seen: Option<&RevisionToken>) -> Result<(), GitError> {
-        self.change(relative, seen, &["add", "--"])
+        let path = self.contained(relative)?;
+        self.inside_a_repository()?;
+        self.change(&path, seen, "add")?;
+        // Nothing is written over, but git may have read what another program saved meanwhile.
+        if self.is_as_seen(&path, seen) { Ok(()) } else { Err(GitError::Changed) }
     }
 
     /// Puts back what is staged at `relative` in place of the file that was `seen` there. Git refuses a file
     /// it does not know, which is not deleted.
     pub fn revert(&self, relative: &str, seen: Option<&RevisionToken>) -> Result<(), GitError> {
-        // Git takes a folder that lies in the place of a deleted file away with all it holds.
-        let place = self.place(&self.contained(relative)?);
-        let is_empty = || place.read_dir().is_ok_and(|mut entries| entries.next().is_none());
-        if seen.is_none() && place.symlink_metadata().is_ok_and(|stat| stat.is_dir()) && !is_empty() {
-            return Err(GitError::Changed);
-        }
-        self.change(relative, seen, &["checkout", "--"])
-    }
-
-    fn change(&self, relative: &str, seen: Option<&RevisionToken>, command: &[&str]) -> Result<(), GitError> {
         let path = self.contained(relative)?;
         self.inside_a_repository()?;
-        if !self.is_as_seen(&path, seen) {
+        let staged = self.read(&["ls-files", "-s", "-z", "--", &path])?;
+        let place = self.place(&path);
+        let is_folder = place.symlink_metadata().is_ok_and(|stat| stat.is_dir());
+        let is_empty = || place.read_dir().is_ok_and(|mut entries| entries.next().is_none());
+        // Git takes a folder that lies in the place of a deleted file away with all it holds.
+        if seen.is_none() && is_folder && !is_empty() {
             return Err(GitError::Changed);
         }
-        let (status, _) = self.run(&[command, &[&path]].concat(), GIT_WRITE_TIMEOUT)?;
+        match staged.get(..7) {
+            Some(mode @ (b"100644 " | b"100755 ")) if seen.is_none() || !is_folder => {
+                self.put_back(&path, seen, mode == b"100755 ")
+            }
+            // What git keeps of a link or a repository of its own is not the content of a file.
+            _ => self.change(&path, seen, "checkout"),
+        }
+    }
+
+    /// Writes what is staged at `path` beside the file that was `seen` there and gives it its place. What another
+    /// program saves meanwhile, however long the filters of the repository take, goes back to that place.
+    fn put_back(&self, path: &str, seen: Option<&RevisionToken>, runs: bool) -> Result<(), GitError> {
+        if !self.is_as_seen(path, seen) {
+            return Err(GitError::Changed);
+        }
+        let failed = |error: std::io::Error| match error.kind() {
+            ErrorKind::NotFound | ErrorKind::AlreadyExists | ErrorKind::DirectoryNotEmpty => GitError::Changed,
+            kind => GitError::NotRun(failure_of(kind)),
+        };
+        let place = self.place(path);
+        let folder = place.parent().ok_or(GitError::Outside)?;
+        std::fs::create_dir_all(folder).map_err(failed)?;
+        let create = |beside: &Path| std::fs::File::options().write(true).create_new(true).open(beside);
+        let (beside, file) = with_own_name(folder, create).map_err(failed)?;
+        let staged = format!(":./{path}");
+        let done = self.write_out(&["cat-file", "--filters", &staged], file).and_then(|()| {
+            if runs {
+                make_executable(&beside).map_err(failed)?;
+            }
+            // Unlike a rename, neither of these ends a file nobody has looked at.
+            let placed = if seen.is_some() {
+                exchange(&beside, &place)
+            } else {
+                if place.is_dir() {
+                    // Git keeps no folders: an empty one in the place of the file is nothing.
+                    std::fs::remove_dir(&place).map_err(failed)?;
+                }
+                std::fs::hard_link(&beside, &place)
+            };
+            let was = Path::new(path).with_file_name(beside.file_name().unwrap_or_default());
+            match placed {
+                Ok(()) if seen.is_none() || self.is_as_seen(&was.to_string_lossy(), seen) => Ok(()),
+                Ok(()) => std::fs::rename(&beside, &place).map_err(failed).and(Err(GitError::Changed)),
+                Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::AlreadyExists) => {
+                    Err(GitError::Changed)
+                }
+                // Not every file system can: here git does it, right after another look.
+                Err(_) => self.change(path, seen, "checkout"),
+            }
+        });
+        std::fs::remove_file(&beside).ok();
+        done
+    }
+
+    /// Has git do `command` to the file that was `seen` at `path`.
+    fn change(&self, path: &str, seen: Option<&RevisionToken>, command: &str) -> Result<(), GitError> {
+        if !self.is_as_seen(path, seen) {
+            return Err(GitError::Changed);
+        }
+        let (status, _) = self.run(&[command, "--", path], GIT_WRITE_TIMEOUT)?;
         if status.success() { Ok(()) } else { Err(GitError::Refused) }
     }
 
@@ -641,6 +700,28 @@ impl WorkspaceGit {
     }
 
     fn run(&self, args: &[&str], timeout: Duration) -> Result<(ExitStatus, Vec<u8>), GitError> {
+        let (status, printed) = self.run_with(args, timeout, |pipe| read_at_most(pipe, GIT_OUTPUT_BYTES))?;
+        let (printed, whole) = printed.unwrap_or_default();
+        if whole { Ok((status, printed)) } else { Err(GitError::TooLarge) }
+    }
+
+    /// Fills `file` with what git prints, however much that is.
+    fn write_out(&self, args: &[&str], mut file: std::fs::File) -> Result<(), GitError> {
+        let copy = move |mut pipe| std::io::copy(&mut pipe, &mut file);
+        match self.run_with(args, GIT_WRITE_TIMEOUT, copy)? {
+            (_, Some(Err(error))) => Err(GitError::NotRun(failure_of(error.kind()))),
+            (status, Some(Ok(_))) if status.success() => Ok(()),
+            _ => Err(GitError::Refused),
+        }
+    }
+
+    /// `take` gets what git prints, on a thread of its own.
+    fn run_with<T: Send + 'static>(
+        &self,
+        args: &[&str],
+        timeout: Duration,
+        take: impl FnOnce(ChildStdout) -> T + Send + 'static,
+    ) -> Result<(ExitStatus, Option<T>), GitError> {
         const PASSED: &[&str] = &[
             "HOME",
             "PATH",
@@ -671,7 +752,7 @@ impl WorkspaceGit {
         let failed = |error: std::io::Error| GitError::NotRun(failure_of(error.kind()));
         let mut child = ManagedChild::spawn(&spec).map_err(failed)?;
         drop(child.take_stdin());
-        let answer = child.take_stdout().map(|pipe| thread::spawn(move || read_at_most(pipe, GIT_OUTPUT_BYTES)));
+        let answer = child.take_stdout().map(|pipe| thread::spawn(move || take(pipe)));
         // Read so that git never waits for it, and shown nowhere.
         let complaint = child.take_stderr().map(|pipe| thread::spawn(move || read_at_most(pipe, 0)));
         let deadline = Instant::now() + timeout;
@@ -688,8 +769,7 @@ impl WorkspaceGit {
         if let Some(complaint) = complaint {
             complaint.join().ok();
         }
-        let (printed, whole) = answer.and_then(|answer| answer.join().ok()).unwrap_or_default();
-        if whole { Ok((status, printed)) } else { Err(GitError::TooLarge) }
+        Ok((status, answer.and_then(|answer| answer.join().ok())))
     }
 }
 

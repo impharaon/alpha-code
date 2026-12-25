@@ -17,6 +17,10 @@ pub trait WriteHardening: Send + Sync {
     fn restrict_to_owner(&self, path: &Path) -> io::Result<()>;
     /// Makes a completed rename in `directory` durable.
     fn sync_directory(&self, directory: &Path) -> io::Result<()>;
+    /// Has the files `one` and `other` change places in one step. Not every system and file system can.
+    fn exchange(&self, _one: &Path, _other: &Path) -> io::Result<()> {
+        Err(io::Error::from(ErrorKind::Unsupported))
+    }
 }
 
 /// Maximum number of exclusive temporary names tried before giving up.
@@ -87,17 +91,19 @@ pub fn write_durable(
     confidentiality: Confidentiality,
     hardening: &dyn WriteHardening,
 ) -> Result<(), MutationFailure<StorageFailure>> {
-    write_durable_if(path, bytes, confidentiality, hardening, || Ok(()))
+    write_durable_by(path, bytes, confidentiality, hardening, |new| {
+        fs::rename(new, path).map_err(|error| classify(&error))
+    })
 }
 
-/// [`write_durable`] of a file that `may_replace` still lets go: it is asked last, when only the rename is
-/// left, and its refusal is `Definite`.
-pub(crate) fn write_durable_if<E: From<StorageFailure>>(
+/// [`write_durable`] where `put` gives the new file, whose path it gets, the place of the old one. Its refusal is
+/// `Definite`.
+pub(crate) fn write_durable_by<E: From<StorageFailure>>(
     path: &Path,
     bytes: &[u8],
     confidentiality: Confidentiality,
     hardening: &dyn WriteHardening,
-    may_replace: impl FnOnce() -> Result<(), E>,
+    put: impl FnOnce(&Path) -> Result<(), E>,
 ) -> Result<(), MutationFailure<E>> {
     let failed = |failure: StorageFailure| MutationFailure::definite(E::from(failure));
     let parent = path.parent().ok_or_else(|| failed(StorageFailure::NotAFile))?;
@@ -116,10 +122,7 @@ pub(crate) fn write_durable_if<E: From<StorageFailure>>(
         file.sync_all()
     })();
     drop(file);
-    let replaced = staged
-        .map_err(|error| classify(&error).into())
-        .and_then(|()| may_replace())
-        .and_then(|()| fs::rename(&temp, path).map_err(|error| classify(&error).into()));
+    let replaced = staged.map_err(|error| classify(&error).into()).and_then(|()| put(&temp));
     if let Err(error) = replaced {
         let _ = fs::remove_file(&temp);
         return Err(MutationFailure::definite(error));

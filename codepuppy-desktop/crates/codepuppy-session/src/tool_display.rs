@@ -17,6 +17,8 @@ use std::collections::BTreeSet;
 use codepuppy_contracts::entities::{CanonicalToolId, RiskClassification, ToolAuthority, ToolLocation, ToolOrigin};
 use codepuppy_contracts::primitives::Sha256Digest;
 
+use crate::timeline::Span;
+
 /// Longest tool title a card shows, in characters.
 pub const MAX_TOOL_TITLE_CHARS: usize = 120;
 /// Longest tool summary a card shows, in characters.
@@ -29,12 +31,14 @@ pub enum ToolCallStatus {
     Running,
     Completed,
     Error,
+    /// The engine ended while it ran. What it started may have gone on without it, so nobody knows what became of it.
+    Unknown,
 }
 
 impl ToolCallStatus {
     /// A finished call does not go back to running.
     pub const fn is_terminal(self) -> bool {
-        matches!(self, Self::Completed | Self::Error)
+        matches!(self, Self::Completed | Self::Error | Self::Unknown)
     }
 }
 
@@ -178,6 +182,16 @@ pub fn verify_authority(
     if verified { claimed } else { ToolAuthority::NotAsserted }
 }
 
+/// What else is known of a call.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CallFacts {
+    pub time: Span,
+    /// What it is for, in the words of the model.
+    pub purpose: Option<String>,
+    /// Why it did not work, in the words of the tool.
+    pub error: Option<String>,
+}
+
 /// What the engine reported about a tool call, before the host checks it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReportedToolCall {
@@ -188,7 +202,9 @@ pub struct ReportedToolCall {
     pub risk: RiskClassification,
     pub status: ToolCallStatus,
     pub title: String,
+    /// What the call is about.
     pub summary: String,
+    pub facts: CallFacts,
 }
 
 /// The badge a card shows for where a tool comes from.
@@ -212,12 +228,13 @@ pub struct ToolDisplaySnapshotV1 {
     pub status: ToolCallStatus,
     pub title: String,
     pub summary: String,
+    pub facts: CallFacts,
     pub redacted_reason: Option<RedactionReason>,
 }
 
 impl ToolDisplaySnapshotV1 {
     /// The host's card for `report`: the authority is verified for this tool, a third-party or
-    /// downgraded card keeps only a sanitised bounded title and no summary, and no text keeps a
+    /// downgraded card keeps only a sanitised bounded title and when the call was, and no text keeps a
     /// credential.
     pub fn from_report(report: ReportedToolCall, trusted: &TrustedToolBindings) -> Self {
         let claimed_first_party = !matches!(report.claimed_authority, ToolAuthority::NotAsserted);
@@ -235,8 +252,14 @@ impl ToolDisplaySnapshotV1 {
         let title = card_text(&report.title, MAX_TOOL_TITLE_CHARS);
         let title =
             if title.is_empty() { card_text(report.canonical_id.as_str(), MAX_TOOL_TITLE_CHARS) } else { title };
-        let summary =
-            if redacted_reason.is_some() { String::new() } else { card_text(&report.summary, MAX_TOOL_SUMMARY_CHARS) };
+        let said = |text: &str| match redacted_reason {
+            Some(_) => String::new(),
+            None => card_text(text, MAX_TOOL_SUMMARY_CHARS),
+        };
+        let told = |text: Option<String>| text.map(|text| said(&text)).filter(|text| !text.is_empty());
+        let CallFacts { time, purpose, error } = report.facts;
+        let facts = CallFacts { time, purpose: told(purpose), error: told(error) };
+        let summary = said(&report.summary);
         Self {
             canonical_id: report.canonical_id,
             origin: report.origin,
@@ -246,6 +269,7 @@ impl ToolDisplaySnapshotV1 {
             status: report.status,
             title,
             summary,
+            facts,
             redacted_reason,
         }
     }
@@ -279,7 +303,12 @@ impl ToolDisplaySnapshotV1 {
         if !later.title.is_empty() {
             self.title = later.title;
         }
-        self.summary = if self.is_metadata_only() { String::new() } else { later.summary };
+        let time = self.facts.time.then(later.facts.time);
+        let (summary, facts) = match self.is_metadata_only() {
+            true => (String::new(), CallFacts::default()),
+            false => (later.summary, later.facts),
+        };
+        (self.summary, self.facts) = (summary, CallFacts { time, ..facts });
     }
 }
 

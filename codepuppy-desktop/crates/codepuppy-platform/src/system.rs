@@ -14,7 +14,7 @@ pub mod editors;
 pub mod files;
 pub mod log_files;
 pub mod logs;
-mod new_file;
+pub(crate) mod new_file;
 pub mod notifications;
 pub mod relaunch;
 pub mod scheduled_wake;

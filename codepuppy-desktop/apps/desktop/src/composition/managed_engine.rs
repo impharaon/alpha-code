@@ -78,7 +78,8 @@ use codepuppy_platform::{
 };
 use codepuppy_session::timeline::HistorySnapshot;
 use codepuppy_session::{
-    CallKind, CallsUnread, PromptReconcilePort, PromptTransportPort, ReconcileOutcome, SentCommand, SlashCall,
+    CallKind, CallsUnread, ControlFailure, ElicitationReply, EngineControl, EngineControlPort, PromptReconcilePort,
+    PromptTransportPort, ReconcileOutcome, SendNow, SentCommand, SlashCall,
 };
 use codepuppy_settings::runtimes::RuntimesPort;
 use codepuppy_storage::chats::{ChatsDatabase, EngineMigrations};
@@ -1671,6 +1672,11 @@ impl ManagedEngineActivator {
         self.supervisor.process(purpose).filter(|process| process.state() != RuntimeState::Dormant)
     }
 
+    /// The engine that runs as `instance`.
+    fn known(&self, instance: EngineInstanceId) -> Option<Arc<KnownEngine>> {
+        lock(&self.running).get(&instance).map(|engine| Arc::clone(&engine.known))
+    }
+
     /// The installation a start of now uses.
     fn installed(&self) -> Result<&EngineInstall, StartFailure> {
         let install = &self.config.install;
@@ -2097,8 +2103,9 @@ impl EngineLivePort for LiveConnection {
     }
 }
 
-/// Sends the prompts of the user, and knows by the time the engine has one whether the chat works
-/// outside the fence.
+/// Sends the prompts of the user, those that waited included, and what else brings a chat on, and knows by the time the
+/// engine has it whether the chat works outside the fence. An engine that took the place of another one was told
+/// nothing of that yet.
 struct WatchedPrompts {
     connection: Arc<EngineConnectionHandle>,
     known: Arc<KnownEngine>,
@@ -2112,14 +2119,34 @@ impl WatchedPrompts {
     }
 }
 
+impl EngineControlPort for WatchedPrompts {
+    fn control(&self, request: &EngineControl) -> Result<(), ControlFailure> {
+        if let EngineControl::Compact { session, tier: Some(tier) }
+        | EngineControl::SendNow(SendNow { session, tier: Some(tier), .. }) = request
+        {
+            lock(&self.known.sessions).prompted(session, tier.agent_name());
+        }
+        self.connection.control(request)
+    }
+
+    fn settle_elicitation(&self, reply: &ElicitationReply) -> Result<(), ControlFailure> {
+        self.connection.settle_elicitation(reply)
+    }
+}
+
 impl PromptTransportPort for WatchedPrompts {
     fn submit(&self, submission: &PromptSubmissionSnapshot) -> PromptAdmission {
         self.prompted(submission);
         self.connection.submit(submission)
     }
 
-    fn called(&self, directory: &CanonicalDirectory, name: &str) -> Result<Option<CallKind>, CallsUnread> {
-        self.connection.called(directory, name)
+    fn called(
+        &self,
+        directory: &CanonicalDirectory,
+        name: &str,
+        picked: Option<CallKind>,
+    ) -> Result<Option<CallKind>, CallsUnread> {
+        self.connection.called(directory, name, picked)
     }
 
     fn call(&self, submission: &PromptSubmissionSnapshot, call: &SlashCall<'_>) -> PromptAdmission {
@@ -2139,6 +2166,17 @@ impl PromptReconcilePort for WatchedPrompts {
 
     fn probe_command(&self, submission: &PromptSubmissionSnapshot, sent: &SentCommand) -> ReconcileOutcome {
         self.connection.probe_command(submission, sent)
+    }
+}
+
+impl ManagedEngineActivator {
+    /// Has the containers of a run that crashed taken away while `engine` starts. Docker is not asked by an app that
+    /// has nothing in it.
+    fn clean_up_beside(&self, engine: &Arc<KnownEngine>) {
+        if self.desk.answers.get().is_some_and(SidecarAnswers::has_a_contained_connector) {
+            let engine = Arc::clone(engine);
+            thread::spawn(move || engine.launches.clean_up(&|place| engine.reaches(place)));
+        }
     }
 }
 
@@ -2173,6 +2211,7 @@ impl EngineActivatorPort for ManagedEngineActivator {
         // It asks its host while it starts already.
         let known = Arc::new(known);
         lock(&self.desk.engines).insert(start.generation, Arc::clone(&known));
+        self.clean_up_beside(&known);
         let started = self.start_unless_cancelled(&spec, start);
         let StartedEngine { process, connection, events, http_ready_at, extension_ready_at, .. } = started
             .inspect_err(|_| {
@@ -2221,11 +2260,12 @@ impl EngineActivatorPort for ManagedEngineActivator {
         }
         let instance = EngineInstanceId(self.next.fetch_add(1, Ordering::SeqCst).saturating_add(1));
         lock(&self.running).insert(instance, Running { purpose: start.purpose, known: Arc::clone(&known) });
+        let watched = Arc::new(WatchedPrompts { connection: Arc::clone(&connection), known });
         Ok(EngineRuntimePorts {
             instance,
             generation: start.generation,
-            prompts: Arc::new(WatchedPrompts { connection: Arc::clone(&connection), known }),
-            control: connection.clone(),
+            prompts: watched.clone(),
+            control: watched,
             approvals: connection.clone(),
             registration: Arc::new(registration),
             automation: connection,
@@ -2259,6 +2299,16 @@ impl EngineActivatorPort for ManagedEngineActivator {
     /// Never asked of a managed engine; there is no connection to someone else's here.
     fn disconnect_engine(&self, instance: EngineInstanceId) {
         lock(&self.running).remove(&instance);
+    }
+
+    fn signs_of_life(&self, instance: EngineInstanceId) -> Option<u64> {
+        Some(self.known(instance)?.running.get()?.0.heartbeats())
+    }
+
+    fn end_hung(&self, instance: EngineInstanceId) {
+        if let Some((process, _)) = self.known(instance).as_ref().and_then(|known| known.running.get()) {
+            process.give_up();
+        }
     }
 
     fn watch_losses(&self, watcher: Arc<dyn EngineLossWatcher>) {
@@ -2312,9 +2362,7 @@ impl EngineActivatorPort for ManagedEngineActivator {
     /// endpoint it reads as it starts, and whom it works for: a sign-in restored under the epoch the
     /// engine was started in makes it another's. Its fence never gets narrower.
     fn refresh_models(&self, instance: EngineInstanceId) -> bool {
-        let Some(engine) = lock(&self.running).get(&instance).map(|engine| Arc::clone(&engine.known)) else {
-            return true;
-        };
+        let Some(engine) = self.known(instance) else { return true };
         let sources = &self.desk.credentials;
         let Some(models) = sources.models(engine.account_epoch) else { return false };
         if self.keeps_a_folder(&engine) || sources.policy_account(engine.account_epoch) != engine.policy_account {
@@ -2365,7 +2413,7 @@ impl EngineActivatorPort for ManagedEngineActivator {
     }
 
     fn has_a_folder_taken_back(&self, instance: EngineInstanceId) -> bool {
-        lock(&self.running).get(&instance).is_some_and(|engine| self.keeps_a_folder(&engine.known))
+        self.known(instance).is_some_and(|engine| self.keeps_a_folder(&engine))
     }
 
     fn variable(&self, instance: EngineInstanceId, name: &str) -> Option<String> {

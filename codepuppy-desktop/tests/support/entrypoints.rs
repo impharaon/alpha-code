@@ -22,7 +22,8 @@ use codepuppy_contracts::entities::{
     ServerOwner, SessionId, WindowId,
 };
 use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
-use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
+use codepuppy_contracts::permissions::PermissionTier;
+use codepuppy_contracts::ports::{ClockPort, ManualClock, SequentialIdMint};
 use codepuppy_contracts::primitives::{ResourceLease, UtcTimestamp};
 use codepuppy_desktop::application::approval_desk::EgressDesk;
 use codepuppy_desktop::application::system::SystemPorts;
@@ -50,11 +51,15 @@ use codepuppy_platform::{
 };
 use codepuppy_session::HistorySnapshot;
 use codepuppy_storage::{PackagesDb, RuntimeSnapshotInputs};
-use codepuppy_ui::components::{Component, DirectoryRow, Menu, MenuEntry, StatusMark, Toasts, menu_item_key, open_key};
+use codepuppy_ui::components::{
+    AttachmentChip, Component, DirectoryRow, Menu, MenuEntry, OfferList, SendState, StatusMark, TierLook, Toasts,
+    menu_item_key, open_key,
+};
+use codepuppy_ui::frame::TITLE_STATUS_KEY;
 use codepuppy_ui::host::{A11yRole, ElementInfo, Ime, Key, Mods, Runtime};
 use codepuppy_ui::{ChoiceLabel, I18nCatalog, Locale, Message, Node, approval_part_key};
 use codepuppy_workspace::ClearLevel;
-use feature_conversation::COMPOSER;
+use feature_conversation::{ATTACHED_FILES, COMPOSER, QUEUE, RECONCILING, STOP, TIER_ASK, TIER_BUTTON, TIERS};
 use feature_customization::{ADD_KEY, IMPORT_INPUT_KEY, IMPORT_KEY, ItemRef, installed_key};
 use feature_workspace::TERMINAL_SCREEN_KEY;
 use serde_json::{Map, Value, json};
@@ -234,6 +239,8 @@ pub struct PlatformState {
     pub signing_in: String,
     /// Tokens issued so far; the last token of a subject is the one in force.
     pub issued: usize,
+    /// When the tokens end that are issued now, in seconds; a day after [`NOW`] unless a test says so.
+    pub tokens_end: Option<i64>,
     /// Tokens the platform does not take any more, although they have not expired.
     pub expired: BTreeSet<String>,
     /// How many refused requests have to be in flight before the first one is told.
@@ -452,14 +459,13 @@ pub const TOKEN_LIFE: i64 = 86_400_000;
 
 /// An access token as the platform issues it at [`NOW`], unsigned: its claims are what the client decodes.
 pub fn access_token(subject: &str, purpose: &str, serial: usize) -> String {
-    access_token_of(subject, purpose, serial, NOW)
+    access_token_of(subject, purpose, serial, NOW, (NOW + TOKEN_LIFE) / 1000)
 }
 
-/// The same issued at `at`.
-fn access_token_of(subject: &str, purpose: &str, serial: usize, at: i64) -> String {
-    let (iat, exp) = (at / 1000, (at + TOKEN_LIFE) / 1000);
+/// The same issued at `at`, and good until the second `end`.
+fn access_token_of(subject: &str, purpose: &str, serial: usize, at: i64, end: i64) -> String {
     let payload = json!({
-        "schema_version": 1, "sub": subject, "scope": [purpose], "iat": iat, "exp": exp,
+        "schema_version": 1, "sub": subject, "scope": [purpose], "iat": at / 1000, "exp": end,
         "iss": "codepuppy-web", "aud": "codepuppy-platform-api", "token_use": "platform_access",
         "purpose": purpose, "edition": "intl",
     });
@@ -471,8 +477,9 @@ impl PlatformState {
     pub fn grant(&mut self, subject: &str) -> Value {
         self.issued += 1;
         let (serial, at) = (self.issued, self.clock.unwrap_or(NOW));
+        let end = self.tokens_end.unwrap_or((at + TOKEN_LIFE) / 1000);
         let token = |scope: &PlatformPurposeScope| {
-            (scope.wire().to_owned(), Value::String(access_token_of(subject, scope.wire(), serial, at)))
+            (scope.wire().to_owned(), Value::String(access_token_of(subject, scope.wire(), serial, at, end)))
         };
         let tokens: Map<String, Value> = PlatformPurposeScope::ROUTE_BUNDLE.iter().map(token).collect();
         json!({
@@ -822,6 +829,9 @@ pub struct Chat {
     pub inbox: Vec<Value>,
     pub messages: Vec<Value>,
     pub running: bool,
+    /// When its last turn began, and when the last one ended that came to an end.
+    pub busy: Option<u64>,
+    pub idle: Option<u64>,
     /// Its name, once somebody gave it one, its project and when something last happened there.
     pub title: Option<String>,
     pub project: Option<String>,
@@ -899,6 +909,8 @@ pub struct EngineState {
     /// The next command is not answered once its message is there. The answer stays with the test.
     pub holds_answer: bool,
     pub held: Vec<Sender<Reply>>,
+    /// It does not say what became of the next change of a queued prompt, and changes nothing.
+    pub keeps_next_queued: bool,
     /// It does not take the next model a chat is given.
     pub refuses_next_model: bool,
     /// It cannot say what a turn changed.
@@ -923,6 +935,14 @@ pub struct EngineState {
     pub agrees_late: bool,
     /// The engine does not come up.
     pub broken: bool,
+    /// How often it did not.
+    pub failed_starts: usize,
+    /// Something in the engine does not return: it answers nobody and gives no sign of life until it is ended.
+    pub hung: bool,
+    /// How often it gave one.
+    pub beats: u64,
+    /// The engines the host ended because they gave none any more.
+    pub ended_hung: Vec<EngineGeneration>,
     /// The repositories it knows, as it lists them.
     pub projects: Vec<Value>,
     /// It does not say which chats it keeps.
@@ -952,7 +972,10 @@ pub struct Engine {
 fn taken_in(file: &Value) -> Value {
     let inline = file["uri"].as_str().and_then(|uri| uri.strip_prefix("data:")?.split_once(";base64,"));
     inline.map_or_else(
-        || file.clone(),
+        || {
+            let source = json!({ "type": "uri", "uri": file["uri"] });
+            json!({ "data": "", "mime": "text/plain", "source": source, "name": file["name"] })
+        },
         |(mime, data)| json!({ "data": data, "mime": mime, "source": { "type": "inline" }, "name": file["name"] }),
     )
 }
@@ -981,7 +1004,7 @@ impl EngineState {
             "id": item["id"], "type": "user", "time": { "created": NOW }, "text": payload["text"],
             "metadata": payload["metadata"], "files": payload["files"],
         }));
-        chat.running = true;
+        (chat.running, chat.busy) = (true, Some(NOW as u64 + self.minted as u64));
         chat.changed.clear();
         self.publish("session.inbox.delivered", &json!({ "sessionID": session, "inboxID": item["id"] }), session);
         self.publish("session.execution.started", &json!({ "sessionID": session }), session);
@@ -1032,7 +1055,7 @@ impl EngineState {
             json!({ "id": self.mint("msg_idle"), "type": "idle", "outcome": outcome, "time": { "created": NOW } });
         let chat = self.chats.get_mut(session).unwrap();
         chat.messages.push(idle);
-        chat.running = false;
+        (chat.running, chat.idle) = (false, Some(NOW as u64 + self.minted as u64));
         self.asking.retain(|asked| asked["sessionID"] != session);
         self.publish(&format!("session.execution.{outcome}"), &json!({ "sessionID": session }), session);
     }
@@ -1050,6 +1073,11 @@ impl Engine {
         let held = Arc::clone(&state);
         let url = serve(move |asked| {
             let mut state = held.lock().unwrap();
+            while state.hung {
+                drop(state);
+                thread::sleep(Duration::from_millis(5));
+                state = held.lock().unwrap();
+            }
             let renames = state.renames.clone().filter(|_| asked.line.starts_with("PATCH "));
             let gate = renames.or_else(|| state.lists.clone().filter(|_| asked.line == "GET /api/credential"));
             let reply = Self::answer(&mut state, asked);
@@ -1216,7 +1244,14 @@ impl Engine {
         let chat = state.chats.get_mut(id).unwrap();
         match (method, rest) {
             ("GET", []) => {
-                let mut info = json!({ "id": id, "location": chat.location });
+                // As `packages/schema/src/session.ts` has it: a turn an engine was gone before the end of has none.
+                let mut time = json!({ "created": NOW, "updated": NOW });
+                for (moment, at) in [("busy", chat.busy), ("idle", chat.idle)] {
+                    if let Some(at) = at {
+                        time[moment] = json!(at);
+                    }
+                }
+                let mut info = json!({ "id": id, "location": chat.location, "time": time });
                 for (name, value) in [("model", &chat.model), ("agent", &chat.agent)] {
                     if !value.is_null() {
                         info[name] = value.clone();
@@ -1336,17 +1371,26 @@ impl Engine {
                 if chat.running {
                     state.end_turn(id, "interrupted");
                 }
+                // It goes on with what steers, and leaves the rest waiting.
+                let steers = |queued: &Value| queued["delivery"] == "steer" && asked.query == "resume=true";
+                let waiting = state.chats[id].inbox.clone();
+                for queued in waiting.iter().filter(|queued| steers(queued)) {
+                    state.deliver(id, queued);
+                }
                 done()
             }
             ("GET", ["inbox"]) => data(chat.inbox.clone().into()),
+            ("PATCH", ["inbox", _]) if std::mem::take(&mut state.keeps_next_queued) => refused(500, "UnknownError"),
             ("PATCH", ["inbox", item]) => {
-                let Some(queued) = chat.inbox.iter_mut().find(|queued| queued["id"] == *item) else {
-                    return refused(409, "ConflictError");
-                };
-                queued["delivery"] = asked.body["delivery"].clone();
-                if asked.body["delivery"] == "steer" {
-                    let queued = queued.clone();
-                    state.deliver(id, &queued);
+                let delivery = &asked.body["delivery"];
+                let changes = |queued: &&mut Value| queued["id"] == *item && queued["delivery"] != *delivery;
+                let Some(queued) = chat.inbox.iter_mut().find(changes) else { return refused(409, "ConflictError") };
+                queued["delivery"] = delivery.clone();
+                let changed = json!({ "sessionID": id, "inboxID": item, "delivery": delivery });
+                let begins = (*delivery == "steer" && !chat.running).then(|| queued.clone());
+                state.publish("session.inbox.delivery.changed", &changed, id);
+                if let Some(item) = begins {
+                    state.deliver(id, &item);
                 }
                 done()
             }
@@ -1421,11 +1465,20 @@ impl Engine {
 
     /// The assistant of `session` says `text`.
     pub fn say(&self, session: &str, text: &str) -> String {
+        self.write(session, text, true)
+    }
+
+    /// The assistant of `session` has said `text` so far. The engine stores a text as it is done with it.
+    pub fn begin_to_say(&self, session: &str, text: &str) -> String {
+        self.write(session, text, false)
+    }
+
+    fn write(&self, session: &str, text: &str, is_whole: bool) -> String {
         let mut state = self.state();
         let message = state.mint("msg_answer");
         let said = json!({
             "id": message, "type": "assistant", "time": { "created": NOW },
-            "content": [{ "type": "text", "text": text }],
+            "content": [{ "type": "text", "text": if is_whole { text } else { "" } }],
         });
         state.chats.get_mut(session).unwrap().messages.push(said);
         let of = |more: Value| {
@@ -1435,7 +1488,9 @@ impl Engine {
         };
         state.publish("session.step.started", &of(json!({})), session);
         state.publish("session.text.delta", &of(json!({ "delta": text })), session);
-        state.publish("session.text.ended", &of(json!({ "text": text })), session);
+        if is_whole {
+            state.publish("session.text.ended", &of(json!({ "text": text })), session);
+        }
         message
     }
 
@@ -1492,12 +1547,12 @@ impl Engine {
     pub fn crash(&self) {
         let (instance, generation) = {
             let mut state = self.state();
-            state.asking.clear();
-            state.chats.values_mut().for_each(|chat| chat.running = false);
             let (at, start) = state.starts.iter().enumerate().next_back().unwrap();
-            (EngineInstanceId(at as u64 + 1), start.generation)
+            let ended = (EngineInstanceId(at as u64 + 1), start.generation);
+            state.hung = false;
+            ended
         };
-        self.disconnect_engine(instance);
+        self.deactivate_engine(instance, 0);
         let watcher = self.watcher.lock().unwrap().clone();
         watcher.unwrap().engine_lost(generation);
     }
@@ -1543,8 +1598,12 @@ impl EngineActivatorPort for Engine {
             generation: start.generation,
         };
         let identity = ConnectionIdentity { key, account_epoch: start.account_epoch, purpose: start.purpose };
-        if self.state().broken {
-            return Err(StartFailure::clean("engine-exited"));
+        {
+            let mut state = self.state();
+            if state.broken {
+                state.failed_starts += 1;
+                return Err(StartFailure::clean("engine-exited"));
+            }
         }
         let refused = |_| StartFailure::clean("engine-connection-refused");
         let egress = self.egress.lock().unwrap().clone();
@@ -1580,7 +1639,15 @@ impl EngineActivatorPort for Engine {
         })
     }
 
+    /// However it ends, what it ran and asked ends with it.
     fn deactivate_engine(&self, instance: EngineInstanceId, _: u32) -> StopReport {
+        {
+            let mut state = self.state();
+            if state.open.contains_key(&instance) {
+                state.asking.clear();
+                state.chats.values_mut().for_each(|chat| chat.running = false);
+            }
+        }
         self.disconnect_engine(instance);
         StopReport::Released
     }
@@ -1589,6 +1656,23 @@ impl EngineActivatorPort for Engine {
         // Closed without the lock: the engine may still have to answer.
         let connections = self.state().open.remove(&instance);
         drop(connections);
+    }
+
+    fn signs_of_life(&self, _: EngineInstanceId) -> Option<u64> {
+        let mut state = self.state();
+        state.beats += u64::from(!state.hung);
+        Some(state.beats)
+    }
+
+    fn end_hung(&self, instance: EngineInstanceId) {
+        let hung = {
+            let mut state = self.state();
+            let generation = state.starts[instance.0 as usize - 1].generation;
+            state.ended_hung.push(generation);
+            state.starts.len() as u64 == instance.0
+        };
+        assert!(hung, "only the last one can hang");
+        self.crash();
     }
 
     fn watch_losses(&self, watcher: Arc<dyn EngineLossWatcher>) {
@@ -1682,8 +1766,18 @@ impl World {
 
     /// The same for the claim the engine was made for.
     pub fn compose_on(&self, engine: Arc<dyn EngineActivatorPort>, instance: RunningInstance) -> ComposedHost {
+        self.compose_by(self.clock.clone(), engine, instance)
+    }
+
+    /// The same by another clock.
+    pub fn compose_by(
+        &self,
+        clock: Arc<dyn ClockPort>,
+        engine: Arc<dyn EngineActivatorPort>,
+        instance: RunningInstance,
+    ) -> ComposedHost {
         let service = || Some(self.platform.url.clone());
-        let (clock, ids) = (self.clock.clone(), self.ids.clone());
+        let ids = self.ids.clone();
         let desk =
             EgressDesk::new(self.root.compose().policy, clock.clone(), ids.clone(), self.upstream.clone(), [7; 16]);
         let seams = HostSeams {
@@ -1806,6 +1900,8 @@ pub fn said(rt: &Runtime<WindowShell>, message: Message) -> String {
 pub fn value(rt: &Runtime<WindowShell>, key: &str) -> String {
     match node(rt, key) {
         Some(Node::TextInput { value, .. } | Node::Textbox { value, .. }) => value,
+        Some(Node::Component(Component::ComposerSurface(field))) => field.value,
+        Some(Node::Component(Component::SearchField(field))) => field.value,
         Some(Node::Component(Component::TextArea(area))) => area.value,
         Some(Node::Component(Component::TextField(field))) => field.value,
         Some(Node::Component(Component::NumberStepper(number))) => number.value.to_string(),
@@ -1845,6 +1941,16 @@ pub fn go(rt: &mut Runtime<WindowShell>, surface: Surface) {
         press(rt, surface.tab_key());
     }
     assert!(shown(rt), "{surface:?}");
+}
+
+/// Goes to the chat and closes the rail beside it, which leaves no room for the sidebar in a small window.
+pub fn go_to_chat_alone(rt: &mut Runtime<WindowShell>) {
+    let has_rail = |rt: &Runtime<WindowShell>| host_of(rt).shows(id_of(rt), Surface::Workspace);
+    go(rt, Surface::Conversation);
+    if has_rail(rt) {
+        press(rt, Surface::Workspace.tab_key());
+    }
+    assert!(!has_rail(rt));
 }
 
 /// Shows the page 「模型与服务商」, whose entry is in the sidebar of the settings.
@@ -1894,6 +2000,9 @@ pub fn assert_text_fields(rt: &Runtime<WindowShell>, field: &str) {
 pub fn says(rt: &Runtime<WindowShell>, key: &str) -> Option<&'static str> {
     match node(rt, key)? {
         Node::Alert { message, .. } | Node::Notice { message, .. } => Some(message),
+        Node::Component(Component::ComposerNotice(notice)) => word(&notice.words),
+        Node::Component(Component::ChatNotice(notice)) => word(&notice.words),
+        Node::Component(Component::DockLine(line)) => word(&line.words),
         Node::Component(Component::PreviewCard(card)) => word(&card.title),
         Node::Component(Component::RailEmpty(empty)) => word(&empty.title),
         Node::Component(Component::InlineNotice(notice)) => word(&notice.words),
@@ -1906,6 +2015,37 @@ pub fn says(rt: &Runtime<WindowShell>, key: &str) -> Option<&'static str> {
 /// Every key on screen with its text.
 pub fn drawn(rt: &Runtime<WindowShell>) -> Vec<(String, String)> {
     rt.elements().into_iter().filter_map(|info| Some((info.key?, info.text?))).collect()
+}
+
+/// What is written in the part of the window keyed `key`, line by line as it is read.
+pub fn reads(rt: &Runtime<WindowShell>, key: &str) -> Option<String> {
+    let mut drawn = rt.elements().into_iter().filter(|info| !info.exiting);
+    let [left, top, width, height] = drawn.find(|info| info.key.as_deref() == Some(key))?.rect;
+    let mut words: Vec<(f32, f32, String)> = Vec::new();
+    // What it lies over was drawn before it.
+    for info in drawn {
+        let ([x, y, w, h], Some(text)) = (info.rect, info.text) else { continue };
+        let (middle, line) = (x + w / 2.0, y + h / 2.0);
+        if (left..=left + width).contains(&middle) && (top..=top + height).contains(&line) {
+            words.push((line, x, text));
+        }
+    }
+    words.sort_by(|one, other| {
+        let is_same_line = (one.0 - other.0).abs() < 4.0;
+        if is_same_line { one.1.total_cmp(&other.1) } else { one.0.total_cmp(&other.0) }
+    });
+    let mut read = String::new();
+    let mut before = None;
+    for (line, _, text) in words {
+        read.push_str(match before {
+            None => "",
+            Some(before) if line - before < 4.0 => "  ",
+            Some(_) => "\n",
+        });
+        read.push_str(&text);
+        before = Some(line);
+    }
+    Some(read)
 }
 
 /// The option of the list `key` that shows `text`.
@@ -2046,6 +2186,86 @@ pub fn shows(rt: &Runtime<WindowShell>, text: &str) -> bool {
     })
 }
 
+/// The names of the files that go with the message in the composer.
+pub fn attached(rt: &Runtime<WindowShell>) -> Vec<String> {
+    let page = host_of(rt).page(id_of(rt)).unwrap();
+    let chip = |index: usize| page.component::<AttachmentChip>(&format!("{ATTACHED_FILES}#{index}"));
+    (0..).map_while(chip).map(|chip| chip.name.clone()).collect()
+}
+
+/// Drops the file at `path` on the window and waits until it is one of those that go with the message.
+pub fn attach(rt: &mut Runtime<WindowShell>, path: &Path) {
+    let before = attached(rt).len();
+    rt.drop_files(vec![path.to_path_buf()], None);
+    until(rt, "the file", |rt| attached(rt).len() == before + 1);
+}
+
+/// What is said of the file at `index` of those that go with the message.
+pub fn said_of_file(rt: &Runtime<WindowShell>, index: usize) -> Option<&'static str> {
+    match node(rt, &format!("{ATTACHED_FILES}#{index}"))? {
+        Node::Component(Component::AttachmentChip(chip)) => match chip.detail? {
+            ChoiceLabel::Message(message) => Some(message),
+            ChoiceLabel::Text(_) => None,
+        },
+        _ => None,
+    }
+}
+
+/// The tier the next message goes out in, as the composer says it.
+pub fn tier(rt: &Runtime<WindowShell>) -> Option<PermissionTier> {
+    let Some(Node::Component(Component::ComposerPanel(panel))) = node(rt, TIER_BUTTON) else { return None };
+    let looks = [TierLook::ReadOnly, TierLook::Ask, TierLook::Auto, TierLook::Unsandboxed];
+    looks.iter().position(|look| Some(*look) == panel.trigger.tier).map(|at| PermissionTier::ALL[at])
+}
+
+/// Picks `chosen` at the composer. The next message goes out in it.
+pub fn choose_tier(rt: &mut Runtime<WindowShell>, chosen: PermissionTier) {
+    // A narrow composer, or one in larger letters, has the tiers in the menu of what there is no room for: they
+    // stand there under a line of their own.
+    let more = "conversation/more";
+    let is_narrow = element(rt, TIER_BUTTON).is_none();
+    let at = PermissionTier::ALL.iter().position(|offered| *offered == chosen).unwrap();
+    let row = if is_narrow { menu_item_key(more, at + 1) } else { format!("{TIERS}#{at}") };
+    press(rt, if is_narrow { more } else { TIER_BUTTON });
+    press(rt, &row);
+    if chosen == PermissionTier::FullUnsandboxed {
+        press(rt, &format!("{TIER_ASK}:confirm"));
+    }
+    assert_eq!(tier(rt), Some(chosen));
+    assert!(element(rt, &row).is_none(), "the list closes with the choice");
+}
+
+/// The past chats the sidebar lists, the one used last first: the name of each and the key of its row.
+pub fn chats(rt: &Runtime<WindowShell>) -> Vec<(String, String)> {
+    let is_row = |key: &str| key.strip_prefix("app/chat/").is_some_and(|chat| !chat.contains(':'));
+    let rows = rt.elements().into_iter().filter(|info| !info.exiting);
+    rows.filter_map(|info| {
+        let key = info.key.filter(|key| is_row(key))?;
+        Some((info.label.or(info.accessible_name)?, key))
+    })
+    .collect()
+}
+
+/// The texts of the messages that wait for the running answer.
+pub fn waiting(rt: &Runtime<WindowShell>) -> Vec<String> {
+    match node(rt, QUEUE) {
+        Some(Node::Component(Component::QueuedInputsBar(queue))) => {
+            queue.rows.into_iter().map(|row| row.text).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The window of `rt` shows a chat that is at work and can be stopped, and says nothing of a message nobody
+/// confirmed.
+pub fn is_at_work(rt: &Runtime<WindowShell>) -> bool {
+    let stops = match node(rt, STOP) {
+        Some(Node::Component(Component::SendButton(button))) => button.state == SendState::Running,
+        _ => false,
+    };
+    stops && element(rt, TITLE_STATUS_KEY).is_some() && element(rt, RECONCILING).is_none()
+}
+
 /// Types `text` in the chat, sends it and waits until its turn runs. Returns its session.
 pub fn send(world: &World, rt: &mut Runtime<WindowShell>, text: &str) -> String {
     fill(rt, COMPOSER, text);
@@ -2078,6 +2298,25 @@ pub fn follows_the_new_stream(world: &World, rt: &mut Runtime<WindowShell>) {
 /// The key of `part` of the approval card.
 pub fn card(part: &str) -> String {
     approval_part_key("conversation/approval", part)
+}
+
+/// The list of commands, or of what can be mentioned, that the composer has open.
+pub fn composer_list(rt: &Runtime<WindowShell>) -> Option<OfferList> {
+    match node(rt, feature_conversation::OFFERS)? {
+        Node::Component(Component::OfferList(list)) => Some(*list),
+        other => panic!("not a list: {other:?}"),
+    }
+}
+
+/// The lines it shows, from the first to the last.
+pub fn composer_offers(rt: &Runtime<WindowShell>) -> Vec<String> {
+    let groups = composer_list(rt).into_iter().flat_map(|list| list.groups);
+    groups.flat_map(|group| group.rows).map(|line| line.name).collect()
+}
+
+/// The line of it Return picks.
+pub fn marked_offer(rt: &Runtime<WindowShell>) -> Option<String> {
+    composer_offers(rt).into_iter().nth(composer_list(rt)?.marked)
 }
 
 // ── 4. workspace and preview ────────────────────────────────────────────────────────────────

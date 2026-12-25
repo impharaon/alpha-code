@@ -4,7 +4,10 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
-use rune::{Curve, El, Icon, LoopSpec, OverlayTarget, TextStyle, Transition, TxHandler, el, row, spacer, text};
+use rune::{
+    Curve, El, Icon, LoopSpec, OverlayTarget, Span, StateAccess, TextSelection, TextStyle, Transition, TxHandler, col,
+    el, rich, row, spacer, text,
+};
 
 use super::layout::{TextSize, Weight};
 use super::memory::Send;
@@ -24,6 +27,15 @@ pub(crate) const OVERLAYS: OverlayTarget = OverlayTarget::new("app/overlays");
 pub fn overlay_layer() -> El {
     let layer = el().key("app/overlays").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0));
     layer.overlay_target(OVERLAYS)
+}
+
+/// `laid`, with how wide it was laid out remembered for `key`. The page is made again when that is news.
+pub(crate) fn measured(memory: Memory, key: String, laid: El) -> El {
+    laid.on_layout_any(move |[_, _, width, _], tx| {
+        if !memory.measure(&key, width) {
+            tx.live_only();
+        }
+    })
 }
 
 /// An element that takes no room in the page and draws `layers` over the window.
@@ -101,6 +113,36 @@ static HALF_RING: Icon = Icon {
     body: r#"<path d="M2.757 2.757A6 6 0 0 1 11.243 11.243" fill="none" stroke="currentColor" stroke-width="2"/>"#,
 };
 
+/// The quarter of a ring that is seen to turn, for one with a line of 16 parts of 100 of its size, and for one
+/// with 12.5.
+static QUARTER: Icon = Icon {
+    name: "ring-quarter",
+    view: 10.0,
+    body: r#"<path d="M2.03 2.03A4.2 4.2 0 0 1 7.97 2.03" fill="none" stroke="currentColor" stroke-width="1.6"/>"#,
+};
+static FINE_QUARTER: Icon = Icon {
+    name: "ring-fine-quarter",
+    view: 12.0,
+    body: r#"<path d="M2.288 2.288A5.25 5.25 0 0 1 9.712 2.288" fill="none" stroke="currentColor" stroke-width="1.5"/>"#,
+};
+
+/// Stands before the space of an [`empty_cell`] when it is copied as text.
+const EMPTY: &str = "\u{2063}";
+
+/// What stands in an empty cell of a table whose words can be selected. Copying skips a text without words, and
+/// the cells after it would move up. So it is a space: bold, for only then it counts in HTML, and marked in
+/// plain text, where [`copied_words`] takes it out.
+pub(crate) fn empty_cell(style: TextStyle) -> El {
+    let space = rich(" ", vec![Span::new(0, 1).weight(700.0)]).font(style);
+    space.selectable(true).copy_prefix(EMPTY)
+}
+
+/// The plain text to copy for a selection, if it is not what stands there.
+pub(crate) fn copied_words(selection: &TextSelection) -> Option<String> {
+    let text = selection.text();
+    text.contains(EMPTY).then(|| text.replace(&format!("{EMPTY} "), ""))
+}
+
 /// The page a component is drawn on.
 pub(crate) struct Draw<'a> {
     pub catalog: &'a I18nCatalog,
@@ -137,11 +179,45 @@ impl Later {
     }
 }
 
+/// The page of [`Draw::lasting`]: the components on it send as it does.
+struct Lasting(Later);
+
+impl Host for Lasting {
+    fn node(&self, node: &Node) -> El {
+        match node {
+            Node::Component(component) => {
+                let page = Later { host: self.later(), ..self.0.clone() };
+                page.draw(|draw| component.part().draw(draw))
+            }
+            _ => self.0.host.node(node),
+        }
+    }
+
+    fn node_in_popup(&self, node: &Node, popup: &str) -> El {
+        self.0.host.node_in_popup(node, popup)
+    }
+
+    fn text_box(&self, text_box: &TextBox<'_>) -> El {
+        self.0.host.text_box(text_box)
+    }
+
+    fn later(&self) -> Rc<dyn Host> {
+        Rc::new(Lasting(self.0.clone()))
+    }
+}
+
 impl Draw<'_> {
     pub fn later(&self) -> Later {
         let (memory, send) = (self.memory.clone(), Rc::clone(&self.send));
         let selected = self.selected.map(Rc::from);
         Later { catalog: *self.catalog, theme: *self.theme, selected, memory, send, host: self.host.later() }
+    }
+
+    /// For what stays in the component `key` while the page is made again: a press on it leaves as the page
+    /// sends one then.
+    pub fn lasting(&self, key: &str) -> Later {
+        let page = Later { send: self.memory.sender(key, &self.send), ..self.later() };
+        Later { host: Rc::new(Lasting(page.clone())), ..page }
     }
 
     pub fn palette(&self) -> &'static Palette {
@@ -164,6 +240,16 @@ impl Draw<'_> {
     pub fn press(&self, intent: UiIntent) -> TxHandler {
         let send = Rc::clone(&self.send);
         TxHandler::from_erased(move |state, _| send(state, intent))
+    }
+
+    /// As this one, but a press closes what is open under `key` before it leaves the page.
+    pub fn closing(&self, key: &str) -> Draw<'_> {
+        let (memory, key, send) = (self.memory.clone(), key.to_owned(), Rc::clone(&self.send));
+        let send = Rc::new(move |state: StateAccess<'_>, intent| {
+            memory.close(&key);
+            send(state, intent);
+        });
+        Draw { send, memory: self.memory.clone(), ..*self }
     }
 
     pub fn nodes(&self, nodes: &[Node]) -> Vec<El> {
@@ -193,6 +279,11 @@ impl Draw<'_> {
         self.theme.typography.body < 24.0
     }
 
+    /// `laid`, with how wide it was laid out remembered for `key`. The page is made again when that is news.
+    pub fn measured(&self, key: &str, laid: El) -> El {
+        measured(self.memory.clone(), key.to_owned(), laid)
+    }
+
     // ── text ────────────────────────────────────────────────────────────────────────────
 
     pub fn style(&self, size: TextSize, weight: Weight) -> TextStyle {
@@ -208,7 +299,7 @@ impl Draw<'_> {
     /// Words of the page itself: they wrap, and are read.
     pub fn words(&self, words: impl Into<String>, size: TextSize, weight: Weight, ink: Swatch) -> El {
         let style = self.style(size, weight);
-        text(words.into()).font(style.lh(style.size * leading::NORMAL)).color(ink.color()).shrink().wrap()
+        text(words.into()).font(style.lh(style.size * leading::NORMAL)).color(ink.color()).shrink().wrap_anywhere()
     }
 
     /// Words of a control. Its name already says them, so they are not read again; what is wider than the
@@ -224,6 +315,29 @@ impl Draw<'_> {
         let style = self.style(size, weight);
         let style = style.lh(style.size * leading::SNUG);
         text(words.into()).font(style).color(ink.color()).shrink().truncate().a11y_hidden()
+    }
+
+    /// How long something goes on since `since`, on one line, as `says` puts the milliseconds. The words go on by
+    /// themselves while the window is seen, without the page being made again. A reader does not hear them.
+    pub fn clock(
+        &self,
+        key: String,
+        since: i64,
+        says: impl Fn(i64) -> String + 'static,
+        size: TextSize,
+        weight: Weight,
+        ink: Swatch,
+    ) -> El {
+        let shown = self.memory.clock(&key, since, Rc::new(says));
+        let memory = self.memory.clone();
+        let style = self.style(size, weight);
+        let words = text(shown.get().to_string()).key(key).font(style.lh(style.size * leading::SNUG));
+        let words = words.font_features([(*b"tnum", 1)]).color(ink.color()).shrink_by(0.0).a11y_hidden();
+        // The first words of a window set its clock.
+        words.live_text_reflow(&shown).on_mount_any(move |tx| {
+            memory.go_on(tx);
+            tx.live_only();
+        })
     }
 
     /// Room above and under one line of `size` in a control `height` points high. The control is that high
@@ -292,14 +406,33 @@ impl Draw<'_> {
         ring.looping(LoopSpec::rotation(0.8).essential(true))
     }
 
+    /// The ring with a turning quarter in the accent, in a chat: 10 points at the end of a step that goes on, 12
+    /// where a chat is read.
+    pub fn ring(&self, is_of_step: bool) -> El {
+        let palette = self.palette();
+        let (size, line, quarter, turn) =
+            if is_of_step { (10.0, 1.6, &QUARTER, 0.9) } else { (12.0, 1.5, &FINE_QUARTER, 0.7) };
+        let quarter = rune::icon(quarter, size).color(palette.accent.color()).pin(Some(0.0), Some(0.0), None, None);
+        let ring =
+            el().size(size, size).shrink_by(0.0).radius(radius::FULL).border(line, palette.border_strong.color());
+        ring.child(quarter).looping(LoopSpec::rotation(turn).essential(true)).a11y_hidden()
+    }
+
     // ── what controls share ─────────────────────────────────────────────────────────────
 
     /// `control`, which `gate` allows or not: with the lock before it and the reason as its tooltip.
-    pub fn gated(&self, gate: &Gate, control: El) -> El {
+    pub fn gated(&self, key: &str, gate: &Gate, control: El) -> El {
         let Some(reason) = &gate.reason else { return control };
         let lock = icon(IconName::Lock, 12.0, self.palette().text_muted);
-        row().items_center().gap(6.0).max_w_full().child(lock).child(control.shrink().help(self.say(reason)))
+        let held = row().key(format!("{key}:held")).role("none").items_center().gap(6.0).max_w_full();
+        held.child(lock).child(control.shrink().help(self.say(reason)))
     }
+}
+
+/// What a component draws around the element of `key`. It has a key of its own: when something before it in the
+/// page comes or goes, a press on the component, the keyboard in it and the menu it opened stay with it.
+pub(crate) fn around(key: &str, drawn: El) -> El {
+    drawn.key(format!("{key}:around")).role("none")
 }
 
 /// The line around a control, inside its edge.
@@ -310,6 +443,14 @@ pub(crate) fn outlined(control: El, line: Swatch) -> El {
 /// `control` over the shadow made of `layers`.
 pub(crate) fn raised(control: El, layers: &[ShadowLayer]) -> El {
     layers.iter().rev().fold(control, |control, layer| control.box_shadow(layer.shadow()))
+}
+
+/// A card over the shadow made of `layers`, with `inside` in it. Its line has a place of its own around what is in
+/// it, and what cuts that off at the corners would cut the shadow off as well.
+pub(crate) fn raised_clipped(inside: El, palette: &Palette, layers: &[ShadowLayer]) -> El {
+    let inside = inside.radius(radius::LG - 1.0).clip_rounded(radius::LG - 1.0);
+    let card = col().padding(1.0).radius(radius::LG).fill(palette.panel_background.color()).child(inside);
+    outlined(raised(card, layers), palette.border)
 }
 
 /// The ring around `control` while the keyboard is on it.
@@ -332,9 +473,26 @@ pub(crate) fn soft(control: El) -> El {
 
 /// The surface of a popup: rounded, with the deep shadow and a line around it. It is there at once.
 pub(crate) fn popup_surface(surface: El, theme: &DesktopTheme) -> El {
-    let palette = theme.palette;
-    let surface = surface.radius(radius::LG).fill(palette.raised_background.color());
-    outlined(raised(surface, theme.shadows.overlay), palette.border).transition(Transition::none()).instant_changes()
+    popup_ground(surface, theme, theme.shadows.overlay, theme.palette.border)
+}
+
+/// [`popup_surface`] over the shadow made of `layers` and with `line` around it.
+pub(crate) fn popup_ground(surface: El, theme: &DesktopTheme, layers: &[ShadowLayer], line: Swatch) -> El {
+    let surface = surface.radius(radius::LG).fill(theme.palette.raised_background.color());
+    outlined(raised(surface, layers), line).transition(Transition::none()).instant_changes()
+}
+
+/// The dot that says something goes on, `size` points wide.
+pub(crate) fn pulse(palette: &Palette, size: f32) -> El {
+    let beat = LoopSpec::opacity(1.4, 0.0, 0.35, 1.0);
+    let dot = el().size(size, size).shrink_by(0.0).radius(radius::FULL).a11y_hidden();
+    dot.fill(palette.accent.color()).looping(beat)
+}
+
+/// The small dot between two things that are said on one line.
+pub(crate) fn dot(palette: &Palette) -> El {
+    let dot = el().size(3.0, 3.0).shrink_by(0.0).radius(radius::FULL);
+    dot.fill(palette.text_disabled.color()).a11y_hidden()
 }
 
 /// The room a row leaves between two of its parts, which are `gap` points apart at least.

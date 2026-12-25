@@ -25,6 +25,9 @@ pub const FRAME_KEY: &str = "app/frame";
 /// Key of the title bar, and of the title in it.
 pub const TITLE_BAR_KEY: &str = "app/title-bar";
 pub const TITLE_KEY: &str = "app/title";
+/// Key of what the title is in, before it, and of what it is at, behind it.
+pub const TITLE_WITHIN_KEY: &str = "app/title-within";
+pub const TITLE_STATUS_KEY: &str = "app/title-status";
 /// Key of the bar with the modes.
 pub const NAV_KEY: &str = "app/nav";
 /// Key of the picture of the account at the end of that bar, which opens its menu.
@@ -48,6 +51,9 @@ pub const RAIL_EDGE_KEY: &str = "app/rail-edge";
 /// Height of the title bar, and where macOS has the first of its buttons in it.
 pub const TITLE_BAR_HEIGHT: f32 = 44.0;
 pub const TRAFFIC_LIGHTS: (f32, f32) = (18.0, 16.0);
+
+/// The width up to which a window has little room in its title bar.
+pub const NARROW_WINDOW: f32 = 860.0;
 
 /// The room at the right and the lower edge of the surface.
 const GAP: f32 = 4.0;
@@ -136,8 +142,19 @@ pub struct PageSlot<'a> {
     pub body: El,
     /// It is drawn on the grey of the settings.
     pub is_subtle: bool,
-    /// It has the whole place and sets its margins itself.
-    pub is_whole: bool,
+    pub room: PageRoom,
+}
+
+/// How the body of a page stands in its place.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PageRoom {
+    /// In a column with margins, which scrolls.
+    #[default]
+    Column,
+    /// As wide as the place, which scrolls. The body sets its margins itself.
+    Width,
+    /// As the whole place. The body sets its margins itself and scrolls by itself.
+    Whole,
 }
 
 /// A column beside the page.
@@ -171,7 +188,13 @@ pub struct WindowFrame<'a> {
     pub account: Option<El>,
     /// Where the buttons of the operating system end.
     pub controls_end: f32,
+    /// What the title is in, before it.
+    pub title_within: Option<&'a str>,
     pub title: &'a str,
+    /// What it is at, behind it.
+    pub title_status: Option<El>,
+    /// The window is no wider than [`NARROW_WINDOW`].
+    pub is_narrow: bool,
     /// The right end of the title bar, before the toggle of the rail.
     pub tools: Option<El>,
     pub rail_toggle: Option<RailToggle<'a>>,
@@ -198,9 +221,10 @@ where
 {
     let colours = colours(theme);
     let on_intent = Rc::new(on_intent);
-    let WindowFrame { modes_label, modes, account, controls_end, title, tools, rail_toggle, .. } = frame;
+    let WindowFrame { modes_label, modes, account, controls_end, tools, rail_toggle, .. } = frame;
     let sidebar_width = frame.sidebar.as_ref().map_or(0.0, |sidebar| sidebar.width);
     let title_from = (MODE_BAR_WIDTH + sidebar_width + 16.0).max(controls_end + 8.0);
+    let title = title(frame.title_within, frame.title, frame.title_status, frame.is_narrow, theme);
     let bar = title_bar(title, title_from, tools, rail_toggle, theme, &on_intent);
 
     let mut surface = row()
@@ -291,8 +315,28 @@ pub(crate) fn viewport_key(place: &str, content: &str) -> String {
     if content.is_empty() { format!("{place}/viewport") } else { format!("{place}/{content}") }
 }
 
+/// The title `name` with what it is `within` before it and its `status` behind it. What has no room is cut off.
+fn title(within: Option<&str>, name: &str, status: Option<El>, is_narrow: bool, theme: &DesktopTheme) -> El {
+    let (scale, palette) = (&theme.typography, theme.palette);
+    let words = |words: &str, style: TextStyle, ink: Swatch| text(words.to_owned()).font(style).color(ink.color());
+    let within = within.map(|within| {
+        let most = if is_narrow { 110.0 } else { 180.0 };
+        let within = words(within, scale.regular(scale.label), palette.text_muted).key(TITLE_WITHIN_KEY);
+        let line = words("/", medium(theme, scale.label), palette.text_disabled).mx(6.0).shrink_by(0.0);
+        [within.max_w(most).shrink().min_w(0.0).single_line().truncate(), line.a11y_hidden()]
+    });
+    let name = words(name, medium(theme, scale.label), palette.text_primary).key(TITLE_KEY).role(Role::Heading.aria());
+    row()
+        .grow(1.0)
+        .min_w(0.0)
+        .items_center()
+        .children(within.into_iter().flatten())
+        .child(name.shrink().min_w(0.0).single_line().truncate())
+        .children(status.map(|status| row().ml(4.0).shrink_by(0.0).child(status)))
+}
+
 fn title_bar<S, F>(
-    title: &str,
+    title: El,
     title_from: f32,
     tools: Option<El>,
     rail_toggle: Option<RailToggle<'_>>,
@@ -303,7 +347,6 @@ where
     S: 'static,
     F: Fn(&mut S, FrameIntent) + 'static,
 {
-    let type_scale = &theme.typography;
     let toggle = rail_toggle.map(|toggle| {
         let on_intent = Rc::clone(on_intent);
         let key = toggle.key;
@@ -321,17 +364,7 @@ where
         .pl(title_from)
         .pr(6.0)
         .window_drag()
-        .child(
-            text(title.to_owned())
-                .key(TITLE_KEY)
-                .role(Role::Heading.aria())
-                .font(medium(theme, type_scale.label))
-                .color(theme.palette.text_primary.color())
-                .grow(1.0)
-                .min_w(0.0)
-                .single_line()
-                .truncate(),
-        )
+        .child(title)
         .children(tools)
         .children(toggle)
 }
@@ -407,18 +440,14 @@ where
 fn page(page: PageSlot<'_>, theme: &DesktopTheme) -> El {
     let place = col().key(BODY_KEY).role("main").grow(1.0).min_w(0.0).h_full();
     let place = if page.is_subtle { place.fill(colours(theme).subtle.color()) } else { place };
+    let viewport = col().key(viewport_key(BODY_KEY, page.key)).w_full().grow(1.0).min_h(0.0);
+    let scrolled = |viewport: El, body: El| viewport.items_center().scroll(ScrollSpec::default()).child(body);
     let body = col().w_full();
-    let body = if page.is_whole { body } else { body.max_w(PAGE_WIDTH).px(40.0).pt(32.0).pb(48.0) };
-    place.child(
-        col()
-            .key(viewport_key(BODY_KEY, page.key))
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .items_center()
-            .scroll(ScrollSpec::default())
-            .child(body.child(page.body)),
-    )
+    place.child(match page.room {
+        PageRoom::Column => scrolled(viewport, body.max_w(PAGE_WIDTH).px(40.0).pt(32.0).pb(48.0).child(page.body)),
+        PageRoom::Width => scrolled(viewport, body.child(page.body)),
+        PageRoom::Whole => viewport.child(page.body),
+    })
 }
 
 /// The line between a column and the page. Dragging it, or an arrow key on it, sizes the column.

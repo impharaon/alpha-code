@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use rune::{BoolHandler, El, Key, KeyHandler, StateAccess, StepHandler, Tx, TxHandler, ValueHandler, el, row};
 
-use super::draw::{Draw, outlined, raised, ringed, soft};
+use super::draw::{Draw, around, outlined, raised, ringed, soft};
 use super::field::Around;
 use super::item::ListKey;
 use super::layout::{TextSize, Weight};
@@ -175,7 +175,8 @@ impl Part for Slider {
         let value = draw.label(shown, TextSize::Label, Weight::Regular, palette.text_muted);
         let head = row().items_center().justify_between().gap(8.0).child(name);
         let head = head.child(value.font_features([(*b"tnum", 1)]));
-        let whole = rune::col().gap(6.0).child(head).child(draw.gated(&self.gate, slider.build()));
+        let slider = draw.gated(self.key.as_str(), &self.gate, slider.build());
+        let whole = around(self.key.as_str(), rune::col().gap(6.0).child(head).child(slider));
         if is_usable { whole } else { whole.opacity(0.45) }
     }
 }
@@ -408,6 +409,8 @@ impl Part for NumberStepper {
         let palette = draw.palette();
         let typed = draw.memory.typed(self.key.as_str()).filter(|_| self.gate.is_usable());
         let stepper = row()
+            .key(format!("{}:frame", self.key.as_str()))
+            .role("none")
             .items_stretch()
             .min_h(32.0)
             .radius(radius::SM)
@@ -424,6 +427,7 @@ impl Part for NumberStepper {
             error: self.error.as_ref(),
             is_aside: false,
         };
-        around.drawn(draw, draw.gated(&self.gate, stepper))
+        let key = self.key.as_str();
+        around.drawn(draw, key, draw.gated(key, &self.gate, stepper))
     }
 }

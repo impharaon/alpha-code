@@ -19,7 +19,7 @@ use codepuppy_contracts::entities::{AccountEpoch, SurfaceMode, WindowId};
 use codepuppy_contracts::system::SystemFailure;
 use codepuppy_platform::{HostTarget, host_target};
 use codepuppy_session::DraftKey;
-use codepuppy_ui::frame::{RAIL_KEY, TITLE_BAR_HEIGHT, TRAFFIC_LIGHTS};
+use codepuppy_ui::frame::{NARROW_WINDOW, RAIL_KEY, TITLE_BAR_HEIGHT, TRAFFIC_LIGHTS};
 use codepuppy_ui::host::{
     AboutPanel, App, AppHandle, AppSpec, ClipboardContent, CloseResponse, Cx, El, Env, FileDialogOptions, Ime, Key,
     KeyEvent, KeyPlatform, MenuItem, Mods, PasteContentHandler, PowerEvent, Runtime, Titlebar, Tx, WindowSpec, col,
@@ -37,7 +37,7 @@ use crate::application::background::TICK_EVERY;
 use crate::application::cloud::tasks::TaskKey;
 use crate::application::pages::Place;
 use crate::application::system::broken::{Step, holds_a_page, instead_of, unless_it_fails};
-use crate::application::{DesktopHost, Frame, LinkOutcome, OpenFrame};
+use crate::application::{DesktopHost, Frame, HostError, LinkOutcome, OpenFrame};
 use crate::bindings::gone;
 use crate::bootstrap::LaterLaunch;
 use crate::navigation::Surface;
@@ -609,7 +609,10 @@ impl WindowShell {
     /// A link that arrived while the application runs. It lands at once, and the window it landed in
     /// comes forward: whoever opened it is looking at another application (ADR-017).
     fn take_link(&self, link: &str) {
-        let landed = self.host.ingest_deep_link(link);
+        self.link_landed(self.host.ingest_deep_link(link));
+    }
+
+    fn link_landed(&self, landed: Result<LinkOutcome, HostError>) {
         let own = match &landed {
             Ok(
                 LinkOutcome::Delivered(window)
@@ -632,14 +635,15 @@ impl WindowShell {
 
     /// The application was started again: the folder that launch names opens in a window of its own,
     /// its links land, and without either the application comes forward. Whoever started it hears so then.
-    fn take_launch(&self, LaterLaunch { workspace, links, receipt }: LaterLaunch) {
+    fn take_launch(&self, LaterLaunch { workspace, links, is_click, receipt }: LaterLaunch) {
         let nothing_asked = workspace.is_none() && links.is_empty();
         if let Some(folder) = workspace {
             self.host.open_window_in(folder);
             self.show_new_windows();
         }
+        let land = if is_click { DesktopHost::follow_notice } else { DesktopHost::ingest_deep_link };
         for link in &links {
-            self.take_link(link);
+            self.link_landed(land(&self.host, link));
         }
         if nothing_asked && let Some(screen) = &self.screen {
             screen.bring_forward(screen.front().unwrap_or(self.window));
@@ -776,14 +780,16 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
     cx.zoom(shell.host.zoom());
     shell.full_screen.set(cx.is_full_screen());
     shell.drawn.set(true);
-    match shell.host.present(shell.window, cx.env(), cx.window_size().0) {
+    shell.slots.redrawn(cx.unix_ms());
+    let width = cx.window_size().0;
+    match shell.host.present(shell.window, cx.env(), width) {
         Frame::Closed { locale, theme } => {
             let catalog = I18nCatalog::new(locale);
             let closed = Node::Column { key: "app/closed", children: Vec::new() };
             render_node(&closed, RenderContext { catalog: &catalog, theme: &theme }, ignore)
         }
         Frame::Open(open) => {
-            let OpenFrame { summary, theme, title, is_whole, columns, places, account_epoch } = *open;
+            let OpenFrame { summary, theme, title, room, columns, places, account_epoch } = *open;
             theme.dress(cx);
             let catalog = I18nCatalog::new(summary.locale);
             let context = RenderContext { catalog: &catalog, theme: &theme };
@@ -836,12 +842,18 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
             };
             let sidebar = beside(Place::Sidebar, Column::Sidebar, Message::FrameSidebar, Message::FrameSidebarResize);
             let rail = beside(Place::Rail, Column::Rail, Message::FrameRail, Message::FrameRailResize);
+            let is_narrow = width <= NARROW_WINDOW;
+            // A narrow window has no room for it, and keeps no clock for it either.
+            let status = title.status.as_ref().filter(|_| !is_narrow);
             let frame = WindowFrame {
                 modes_label: catalog.text(Message::NavLabel),
                 modes: &shell.modes(surface, &catalog),
                 account: drawn.remove(&Place::Account).map(of_account),
                 controls_end: cx.chrome_insets().leading,
-                title: &title,
+                title_within: title.within.as_deref(),
+                title: &title.name,
+                title_status: status.map(|status| render_node_in(status, context, parts, ignore)),
+                is_narrow,
                 tools: drawn.remove(&Place::Tools),
                 rail_toggle: in_chat.then_some(toggle),
                 sidebar,
@@ -849,7 +861,7 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
                     key: surface.tab_key(),
                     body: page,
                     is_subtle: surface.mode() == SurfaceMode::Settings,
-                    is_whole,
+                    room,
                 },
                 rail,
                 notice: drawn.remove(&Place::Notices).map(|body| NoticeSlot {
@@ -1078,6 +1090,7 @@ fn window_poll(shell: &mut WindowShell, _seconds: f64, tx: &mut Tx) -> bool {
     if let Some(screen) = &shell.screen {
         screen.hide_when_due(shell.window);
     }
+    shell.slots.go_on(tx);
     shell.host.is_stale(shell.window)
 }
 

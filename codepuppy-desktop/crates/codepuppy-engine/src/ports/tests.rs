@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -575,28 +576,24 @@ fn interrupt() -> EngineControl {
 fn controls_reach_their_routes_and_report_what_became_of_them() {
     let session = SessionId::new("ses_1").unwrap();
     let item = InboxItemId::new("msg_1").unwrap();
-    let steer =
-        EngineControl::SetDelivery { session: session.clone(), item: item.clone(), delivery: PromptDelivery::Steer };
     let cancel = EngineControl::CancelQueued { session: session.clone(), item };
     let rename = EngineControl::Rename { session: session.clone(), name: String::from("周报") };
     let delete = EngineControl::Delete { session };
     let server = LoopbackServer::start(|_| no_content());
     let engine = external(&server);
-    for control in [&interrupt(), &steer, &cancel, &rename, &delete] {
+    for control in [&interrupt(), &cancel, &rename, &delete] {
         assert_eq!(engine.control(control), Ok(()));
     }
     assert_eq!(
         server.lines(),
         [
             "POST /api/session/ses_1/interrupt",
-            "PATCH /api/session/ses_1/inbox/msg_1",
             "DELETE /api/session/ses_1/inbox/msg_1",
             "PATCH /api/session/ses_1",
             "DELETE /api/session/ses_1",
         ]
     );
-    assert_eq!(server.requests()[1].json(), json!({ "delivery": "steer" }));
-    assert_eq!(server.requests()[3].json(), json!({ "title": "周报" }));
+    assert_eq!(server.requests()[2].json(), json!({ "title": "周报" }));
 
     let outcome = |control: &EngineControl, reply: fn() -> Reply| {
         let server = LoopbackServer::start(move |_| reply());
@@ -604,16 +601,91 @@ fn controls_reach_their_routes_and_report_what_became_of_them() {
         assert_eq!(server.lines().len(), 1, "sent once");
         result
     };
-    let conflict = || error(409, "ConflictError");
     let gone = || error(404, "SessionNotFoundError");
-    assert_eq!(outcome(&steer, conflict), Err(ControlFailure::Refused), "no longer queued");
-    assert_eq!(outcome(&steer, gone), Err(ControlFailure::Refused));
     assert_eq!(outcome(&cancel, gone), Ok(()), "nothing is queued in a session that is gone");
     assert_eq!(outcome(&delete, gone), Ok(()), "somebody else deleted it");
     assert_eq!(outcome(&rename, gone), Err(ControlFailure::Refused));
     assert_eq!(outcome(&interrupt(), gone), Err(ControlFailure::Refused));
     assert_eq!(outcome(&cancel, || Reply::Drop), Err(ControlFailure::Unconfirmed));
     assert_eq!(outcome(&interrupt(), || error(503, "Busy")), Err(ControlFailure::Unconfirmed));
+}
+
+fn send_now(tier: Option<PermissionTier>) -> EngineControl {
+    let session = SessionId::new("ses_1").unwrap();
+    let key = codepuppy_session::DraftKey {
+        window: codepuppy_contracts::entities::WindowId::new(1),
+        workspace: WorkspaceId::new("ws_1").unwrap(),
+        session: Some(session.clone()),
+    };
+    EngineControl::SendNow(SendNow { key, session, item: InboxItemId::new("msg_1").unwrap(), tier })
+}
+
+/// The tier the user sees is in force before the message goes out. When it does not go out the chat keeps the one
+/// it had.
+#[test]
+fn a_waiting_message_goes_out_in_the_tier_that_shows() {
+    const AGENT: &str = "POST /api/session/ses_1/agent";
+    const GO_ON: &str = "POST /api/session/ses_1/interrupt?resume=true";
+    let asked = |tier: PermissionTier, had: Value, goes_on: bool| {
+        let server = LoopbackServer::start(move |request| match request.line().as_str() {
+            "GET /api/session/ses_1" => ok(json!({ "id": "ses_1", "agent": had })),
+            GO_ON if !goes_on => error(500, "UnknownError"),
+            GO_ON => ok(json!({ "interrupted": true })),
+            _ => no_content(),
+        });
+        let result = external(&server).control(&send_now(Some(tier)));
+        let asked = server.requests();
+        let agents =
+            asked.iter().filter(|request| request.line() == AGENT).map(|request| request.json()["agent"].take());
+        let first = asked.iter().map(Request::line).find(|line| [AGENT, GO_ON].contains(&&**line));
+        (result.is_ok(), agents.collect::<Vec<_>>(), first)
+    };
+    let (readonly, build) = (json!("codepuppy-readonly"), json!("build"));
+    let agent = Some(AGENT.to_owned());
+    assert_eq!(asked(PermissionTier::ReadOnly, Value::Null, true), (true, vec![readonly.clone()], agent.clone()));
+    assert_eq!(asked(PermissionTier::Auto, readonly.clone(), true), (true, vec![build.clone()], agent.clone()));
+    assert_eq!(asked(PermissionTier::ReadOnly, readonly.clone(), true), (true, vec![], Some(GO_ON.to_owned())));
+    assert_eq!(asked(PermissionTier::ReadOnly, build.clone(), false), (false, vec![readonly, build], agent));
+}
+
+/// The turn is ended before the message goes out: one that had taken it in would be ended with it. Whoever let it
+/// steer, and once it is in the chat, it needs no more. The statuses are those of
+/// `packages/server/src/handlers/session.ts`.
+#[test]
+fn a_waiting_message_ends_the_turn_and_goes_out() {
+    const END: &str = "POST /api/session/ses_1/interrupt?resume=true";
+    const CHANGE: &str = "PATCH /api/session/ses_1/inbox/msg_1";
+    const LOOK: &str = "GET /api/session/ses_1/inbox";
+    let send = send_now(None);
+    // What the engine says to the interruption, to the change, and what waits there then.
+    let asked = |ends: fn() -> Reply, changes: fn() -> Reply, waits: Option<&'static str>| {
+        let server = LoopbackServer::start(move |request| match request.method.as_str() {
+            "PATCH" => {
+                assert_eq!(request.json(), json!({ "delivery": "steer" }));
+                changes()
+            }
+            "GET" => {
+                let entry = |delivery| json!({ "id": "msg_1", "sessionID": "ses_1", "delivery": delivery });
+                ok(waits.map(entry).into_iter().collect())
+            }
+            _ => ends(),
+        });
+        (external(&server).control(&send), server.lines())
+    };
+    let ended = || ok(json!({ "interrupted": true }));
+    let conflict = || error(409, "ConflictError");
+    let lost = || error(500, "UnknownError");
+    let said = |lines: &[&str]| lines.iter().map(|line| (*line).to_owned()).collect::<Vec<_>>();
+
+    assert_eq!(asked(ended, no_content, None), (Ok(()), said(&[END, CHANGE])));
+    for refused in [conflict, lost] {
+        let expected = (Ok(()), said(&[END, CHANGE, LOOK]));
+        assert_eq!(asked(ended, refused, Some("steer")), expected, "it steers already");
+        assert_eq!(asked(ended, refused, None), expected, "it went out");
+    }
+    let waits = (Err(ControlFailure::Unconfirmed), said(&[END, CHANGE, LOOK]));
+    assert_eq!(asked(ended, lost, Some("queue")), waits);
+    assert_eq!(asked(lost, no_content, None), (Err(ControlFailure::Unconfirmed), said(&[END])), "it waits as before");
 }
 
 /// The statuses are those of `packages/server/src/handlers/session.ts`.
@@ -1039,6 +1111,9 @@ fn a_question_has_a_session_of_its_own_that_goes_with_the_answer() {
     assert!(!external(&silent).remove(&question.staged));
 }
 
+/// What an engine is asked at its start for the work an earlier one left.
+const EVERY_JOB: &str = "/api/experimental/job?status=running";
+
 /// What the engine still runs of `ses_1`: the session, and the background jobs it lists for it and its
 /// subagents.
 #[derive(Clone, Copy, Default)]
@@ -1059,7 +1134,8 @@ fn holding(
             Reply::Json(200, json!({ "data": active }))
         }
         "/api/experimental/job" => {
-            assert_eq!(request.target, "/api/experimental/job?sessionID=ses_1&status=running&descendants=true");
+            let of_session = "/api/experimental/job?sessionID=ses_1&status=running&descendants=true";
+            assert!([of_session, EVERY_JOB].contains(&request.target.as_str()), "{}", request.target);
             // `Job.Shell` of `packages/schema/src/job.ts`.
             let job = json!({ "kind": "shell", "id": "job_1", "sessionID": "ses_1", "status": "running",
                 "time": { "started": 1 }, "shellID": "sh_1", "command": "bun run build" });
@@ -1195,6 +1271,53 @@ fn a_run_ends_with_what_it_left_in_the_background_and_not_at_its_first_idle_mark
         _ => holding(None, vec![prompt_message(), idle("msg_2", "succeeded")], StillRuns::default())(request),
     });
     assert_eq!(external(&server).probe(&staged()), StagedProbe::Unreachable { cause: AmbiguousCause::Transport });
+}
+
+/// `Info.time` of `packages/schema/src/session.ts`: when the last turn began, and when the last one ended that did.
+#[test]
+fn a_run_whose_engine_was_gone_before_its_end_was_cut_off() {
+    let probe = |time: Value, runs| {
+        let messages = vec![prompt_message(), json!({ "id": "msg_2", "type": "assistant", "content": [] })];
+        let engine = holding(None, messages, runs);
+        let server = LoopbackServer::start(move |request| match request.target.as_str() {
+            "/api/session/ses_1" => Reply::Json(200, json!({ "data": { "id": "ses_1", "time": time } })),
+            _ => engine(request),
+        });
+        external(&server).probe(&staged())
+    };
+    let turn = TurnId::new("msg_1").unwrap();
+    let cut_off = StagedProbe::Finished { turn: turn.clone(), outcome: TurnOutcome::CutOff };
+    assert_eq!(probe(json!({ "busy": 5 }), StillRuns::default()), cut_off);
+    assert_eq!(probe(json!({ "idle": 4, "busy": 5 }), StillRuns::default()), cut_off, "an older turn ended");
+    let running = StagedProbe::Running { turn };
+    for runs in [StillRuns { session: true, job: false }, StillRuns { session: false, job: true }] {
+        assert_eq!(probe(json!({ "busy": 5 }), runs), running);
+    }
+    assert_eq!(probe(json!({ "busy": 5, "idle": 6 }), StillRuns::default()), running, "its end is told a moment later");
+}
+
+/// The next engine lists work of the one before it as running for ever. A run that went idle to wait for some was cut
+/// off; one that a person ended was not, and what this engine runs itself is still waited for.
+#[test]
+fn a_run_that_waited_for_work_of_an_engine_that_is_gone_was_cut_off() {
+    let probe = |outcome: &str, begun_here: bool| {
+        let idle = json!({ "id": "msg_2", "type": "idle", "outcome": outcome });
+        let job = StillRuns { session: false, job: true };
+        let engine = holding(None, vec![prompt_message(), idle], job);
+        let server = LoopbackServer::start(move |request| match request.target.as_str() {
+            EVERY_JOB if begun_here => ok(json!([])),
+            _ => engine(request),
+        });
+        let engine = external(&server);
+        engine.look_for_left_work();
+        engine.probe(&staged())
+    };
+    let turn = TurnId::new("msg_1").unwrap();
+    let ended = |outcome| StagedProbe::Finished { turn: turn.clone(), outcome };
+    assert_eq!(probe("succeeded", false), ended(TurnOutcome::CutOff));
+    assert_eq!(probe("interrupted", false), ended(TurnOutcome::Cancelled));
+    assert_eq!(probe("failed", false), ended(TurnOutcome::Failed));
+    assert_eq!(probe("succeeded", true), StagedProbe::Running { turn: turn.clone() });
 }
 
 #[test]
@@ -1335,7 +1458,8 @@ fn a_call_tells_the_engine_the_name_and_what_was_said() {
     let server = LoopbackServer::start(folder);
     let engine = external(&server);
     let directory = CanonicalDirectory::new("/work/repo").unwrap();
-    let called: Vec<_> = ["pdf", "review", "nothing"].iter().map(|name| engine.called(&directory, name)).collect();
+    let called: Vec<_> =
+        ["pdf", "review", "nothing"].iter().map(|name| engine.called(&directory, name, None)).collect();
     assert_eq!(called, [Ok(Some(CallKind::Skill)), Ok(Some(CallKind::Command)), Ok(None)]);
 
     let mentioned = PromptPartSnapshotV1::Agent {
@@ -1356,18 +1480,43 @@ fn a_call_tells_the_engine_the_name_and_what_was_said() {
     let call = |kind, name| SlashCall { kind, name, said: "@general now" };
     assert_eq!(engine.call(&sent, &call(CallKind::Command, "review")), PromptAdmission::Admitted);
     let agents = json!([{ "name": "general" }]);
-    let expected = json!({ "name": "review", "text": "@general now", "delivery": "queue", "agents": agents });
+    let expected = json!({ "name": "review", "text": "@general now", "delivery": "steer", "agents": agents });
     assert_eq!(bodies(&server, "POST /api/session/ses_1/command"), [expected]);
     assert_eq!(engine.call(&sent, &call(CallKind::Skill, "pdf")), PromptAdmission::Admitted);
     assert_eq!(engine.submit(&sent), PromptAdmission::Admitted);
     let mention = json!({ "start": 9, "end": 17, "text": "@general" });
     let expected = [
-        json!({ "id": "msg_1", "text": "@general now", "delivery": "queue", "skills": [{ "id": "pdf" }],
+        json!({ "id": "msg_1", "text": "@general now", "delivery": "steer", "skills": [{ "id": "pdf" }],
             "agents": agents }),
         json!({ "id": "msg_1", "text": "/review @general now", "delivery": "steer",
             "agents": [{ "name": "general", "mention": mention }] }),
     ];
     assert_eq!(bodies(&server, "POST /api/session/ses_1/prompt"), expected);
+}
+
+/// Of a skill and a command of one name the engine is asked for the one the user picked, also while the folder still
+/// gets the plugins that bring it. One that has gone since leaves the other.
+#[test]
+fn what_was_picked_is_called_and_not_the_other_of_its_name() {
+    let is_open = Arc::new(AtomicBool::new(false));
+    let opens = Arc::clone(&is_open);
+    let server = LoopbackServer::start(move |request| match request.target.split('?').next().unwrap() {
+        "/api/skill" => ok(json!([{ "id": "review" }, { "id": "gone" }])),
+        "/api/plugin" => {
+            opens.store(true, Ordering::SeqCst);
+            folder(request)
+        }
+        "/api/command" if !opens.load(Ordering::SeqCst) => ok(json!([])),
+        _ => folder(request),
+    });
+    let engine = external(&server);
+    let directory = CanonicalDirectory::new("/work/repo").unwrap();
+    let called = |name, picked| engine.called(&directory, name, picked).unwrap();
+    assert_eq!(called("review", None), Some(CallKind::Skill));
+    assert!(!is_open.load(Ordering::SeqCst));
+    assert_eq!(called("review", Some(CallKind::Command)), Some(CallKind::Command));
+    assert_eq!(called("review", Some(CallKind::Skill)), Some(CallKind::Skill));
+    assert_eq!(called("gone", Some(CallKind::Command)), Some(CallKind::Skill));
 }
 
 /// The engine names what it refuses, also a command that ended with an error, which it says with the status of
@@ -1567,13 +1716,13 @@ fn a_call_is_no_text_while_the_engine_does_not_say_what_there_is() {
             if request.target.starts_with(failing) { error(500, "UnknownError") } else { folder(request) }
         });
         let engine = external(&server);
-        assert_eq!(engine.called(&sent.directory, "nothing"), Err(CallsUnread), "{failing}");
+        assert_eq!(engine.called(&sent.directory, "nothing", None), Err(CallsUnread), "{failing}");
         let receipt = send_prepared(&*engine, &sent, None);
         assert_eq!((receipt.held_back, prompts(&server)), (Some(HeldBack::CommandUnread), 0));
     }
     let server = LoopbackServer::start(folder);
     let engine = external(&server);
-    assert_eq!(engine.called(&sent.directory, "nothing"), Ok(None));
+    assert_eq!(engine.called(&sent.directory, "nothing", None), Ok(None));
     assert_eq!(send_prepared(&*engine, &sent, None).admission, PromptAdmission::Admitted);
     assert_eq!(prompts(&server), 1);
 }
@@ -1633,4 +1782,178 @@ fn a_chat_says_how_full_it_is_and_gives_all_of_it_out() {
     assert_eq!((&document["session"], &document["messages"]), (&info, &messages));
     let gone = SessionId::new("ses_2").unwrap();
     assert_eq!(engine.chat_record(&gone), Err(EngineReadError::SessionNotFound));
+}
+
+// ── what an engine that is gone left ────────────────────────────────────────────────────────
+
+/// `ses_1` as a later engine has it.
+#[derive(Default)]
+struct LeftChat {
+    /// What it lists as running of its background work.
+    work: Vec<Value>,
+    /// Its last turn has no end, and two of its calls were at work.
+    is_open: bool,
+    is_active: bool,
+    takes_no_note: bool,
+    inbox: Vec<Value>,
+    notes: Vec<Value>,
+}
+
+fn left_chat(chat: &Arc<Mutex<LeftChat>>) -> LoopbackServer {
+    let chat = Arc::clone(chat);
+    LoopbackServer::start(move |request| {
+        let mut chat = chat.lock().unwrap();
+        let line = request.line();
+        match line.split('?').next().unwrap() {
+            "GET /api/session/ses_1" => {
+                let time = if chat.is_open { json!({ "busy": 5, "idle": 3 }) } else { json!({ "busy": 5, "idle": 6 }) };
+                ok(json!({ "id": "ses_1", "time": time }))
+            }
+            "GET /api/session/active" => ok(if chat.is_active { json!({ "ses_1": {} }) } else { json!({}) }),
+            "GET /api/experimental/job" => ok(chat.work.clone().into()),
+            "GET /api/session/ses_1/inbox" => ok(chat.inbox.clone().into()),
+            "GET /api/session/ses_1/message" => {
+                let call = |id: &str, name: &str, status: &str| json!({ "type": "tool", "id": id, "name": name, "state": { "status": status, "input": {} } });
+                let ended = [call("call_0", "read", "completed"), call("call_1", "edit", "streaming")];
+                let begun = [call("call_2", "shell", "running"), call("call_3", "write", "running")];
+                let calls: Vec<Value> =
+                    if chat.is_open { ended.into_iter().chain(begun).collect() } else { ended.into() };
+                ok(json!([{ "id": "msg_a1", "type": "assistant", "content": calls }]))
+            }
+            "POST /api/session/ses_1/synthetic" if chat.takes_no_note => error(500, "UnknownError"),
+            "POST /api/session/ses_1/synthetic" => {
+                let note = request.json();
+                // One it has is the same one.
+                if !chat.notes.iter().any(|known| known["id"] == note["id"]) {
+                    chat.inbox.push(json!({ "id": note["id"], "type": "synthetic" }));
+                    chat.notes.push(note.clone());
+                }
+                ok(note)
+            }
+            "POST /api/session/ses_1/prompt" => admitted(request),
+            _ => no_content(),
+        }
+    })
+}
+
+/// As the engine lists them (`packages/schema/src/job.ts`).
+fn left_command(persistent: bool) -> Value {
+    json!({ "kind": "shell", "id": "sh_1", "sessionID": "ses_1", "status": "running", "time": { "started": 7 },
+        "shellID": "sh_1", "command": "bun run build", "persistent": persistent })
+}
+
+fn left_subagent() -> Value {
+    json!({ "kind": "subagent", "id": "ses_2", "sessionID": "ses_1", "status": "running", "time": { "started": 8 },
+        "childSessionID": "ses_2", "agent": "general", "description": "look around" })
+}
+
+/// How the prompt that was sent last goes out, and what was written before it.
+fn sent_last(server: &LoopbackServer) -> (Value, Vec<String>) {
+    let requests = server.requests();
+    let prompt = requests.iter().rfind(|request| request.target.ends_with("/prompt")).unwrap().json();
+    let writes = requests.iter().map(Request::line).filter(|line| !line.starts_with("GET ")).collect();
+    (prompt["delivery"].clone(), writes)
+}
+
+/// The model was told to wait for what runs in the background and not to ask, and hears of a call that was cut off only
+/// that it was interrupted. With the next message, in one go, it hears that nobody knows what became of either.
+#[test]
+fn what_an_engine_left_is_told_with_the_next_message() {
+    let left = LeftChat { work: vec![left_command(false), left_subagent()], is_open: true, ..LeftChat::default() };
+    let chat = Arc::new(Mutex::new(left));
+    let server = left_chat(&chat);
+    let engine = external(&server);
+    engine.look_for_left_work();
+    let note = "POST /api/session/ses_1/synthetic";
+    let prompt = "POST /api/session/ses_1/prompt";
+    assert_eq!(engine.submit(&submission()), PromptAdmission::Admitted);
+    let (delivery, writes) = sent_last(&server);
+    assert_eq!((delivery, writes), (json!("steer"), [note, note, note, prompt].map(str::to_owned).to_vec()));
+
+    let notes = chat.lock().unwrap().notes.clone();
+    let ids: Vec<_> = notes.iter().map(|note| note["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["msg_left_7_sh_1", "msg_left_8_ses_2", "msg_left_a1"]);
+    let says = |at: usize, words: &[&str]| {
+        let said = notes[at]["text"].as_str().unwrap();
+        words.iter().for_each(|word| assert!(said.contains(word), "{word} is not in {said}"));
+    };
+    says(0, &["<background-result kind=\"shell\" id=\"sh_1\" state=\"unknown\">", "nobody knows what became of it"]);
+    says(1, &["kind=\"subagent\" sessionID=\"ses_2\" state=\"unknown\"", "call subagent again with this sessionID"]);
+    says(2, &["ran: shell, write.", "nobody knows what became of them"]);
+    for note in &notes {
+        // None of them asks the model anything by itself, and the page shows none.
+        assert_eq!((&note["resume"], note.get("description")), (&json!(false), None));
+    }
+
+    // The engine gave them to the model. Asked once more it has them already, and then nobody asks again.
+    (chat.lock().unwrap().inbox, chat.lock().unwrap().is_open) = (Vec::new(), false);
+    for told_again in [2, 0] {
+        let before = count(&server, note);
+        assert_eq!(engine.submit(&submission()), PromptAdmission::Admitted);
+        assert_eq!((sent_last(&server).0, count(&server, note) - before), (json!("queue"), told_again));
+    }
+    assert_eq!(chat.lock().unwrap().notes.len(), 3);
+}
+
+/// What the user sent before goes out first, so it is what the notes go along with. A chat that works hears nothing
+/// now, and an engine that takes no note still gets the message.
+#[test]
+fn a_note_on_what_was_left_neither_overtakes_nor_holds_back_a_message() {
+    let sends = |chat: LeftChat| {
+        let server = left_chat(&Arc::new(Mutex::new(chat)));
+        let engine = external(&server);
+        engine.look_for_left_work();
+        assert_eq!(engine.submit(&submission()), PromptAdmission::Admitted);
+        sent_last(&server)
+    };
+    let (note, prompt) = ("POST /api/session/ses_1/synthetic", "POST /api/session/ses_1/prompt");
+    let work = || vec![left_subagent()];
+    let inbox = ["msg_b", "msg_c"].map(|id| json!({ "id": id, "type": "user", "delivery": "queue" })).to_vec();
+    let steers = "PATCH /api/session/ses_1/inbox/msg_b";
+    for (name, chat, delivery, writes) in [
+        ("nothing was left", LeftChat::default(), "queue", vec![prompt]),
+        ("alone", LeftChat { work: work(), ..LeftChat::default() }, "steer", vec![note, prompt]),
+        ("behind others", LeftChat { work: work(), inbox, ..LeftChat::default() }, "queue", vec![note, steers, prompt]),
+        ("at work", LeftChat { work: work(), is_active: true, ..LeftChat::default() }, "queue", vec![prompt]),
+        ("a turn that runs", LeftChat { is_open: true, is_active: true, ..LeftChat::default() }, "queue", vec![prompt]),
+        ("no note", LeftChat { work: work(), takes_no_note: true, ..LeftChat::default() }, "queue", vec![note, prompt]),
+    ] {
+        let expected: Vec<String> = writes.into_iter().map(str::to_owned).collect();
+        assert_eq!(sends(chat), (json!(delivery), expected), "{name}");
+    }
+}
+
+/// A chat that waits for what will not come says that it was cut off, until it was told. What the user goes on using
+/// is waited for by nobody.
+#[test]
+fn a_chat_that_waits_for_work_of_an_engine_that_is_gone_was_cut_off() {
+    use codepuppy_session::timeline::HistoryExecution;
+    let execution = |work: Value, told: Option<&'static str>, begun_here: bool| {
+        let messages: Vec<Value> =
+            told.map(|id| json!({ "id": id, "type": "synthetic", "text": "x" })).into_iter().collect();
+        let server = LoopbackServer::start(move |request| match request.target.split('?').next().unwrap() {
+            "/api/experimental/job" if begun_here => ok(json!([])),
+            "/api/experimental/job" => ok(json!([work])),
+            "/api/session/ses_1/message" => Reply::Json(200, json!({ "data": messages, "cursor": {} })),
+            "/api/session/ses_1/inbox" => ok(json!([])),
+            "/api/session/ses_1" => ok(json!({ "id": "ses_1", "time": { "busy": 5, "idle": 6 } })),
+            _ => ok(json!({})),
+        });
+        let engine = external(&server);
+        engine.look_for_left_work();
+        engine.fetch_history_snapshot(&SessionId::new("ses_1").unwrap()).unwrap().execution
+    };
+    assert_eq!(execution(left_subagent(), None, false), HistoryExecution::CutOff);
+    assert_eq!(execution(left_command(false), None, false), HistoryExecution::CutOff);
+    assert_eq!(execution(left_subagent(), Some("msg_left_8_ses_2"), false), HistoryExecution::Idle, "it was told");
+    assert_eq!(
+        execution(left_subagent(), Some("msg_left_4_ses_2"), false),
+        HistoryExecution::CutOff,
+        "of another time"
+    );
+    assert_eq!(execution(left_command(true), None, false), HistoryExecution::Idle, "the user goes on using it");
+    assert_eq!(execution(left_subagent(), None, true), HistoryExecution::Idle, "this engine runs it");
+    let mut of_another = left_subagent();
+    of_another["sessionID"] = json!("ses_3");
+    assert_eq!(execution(of_another, None, false), HistoryExecution::Idle, "another chat waits for it");
 }

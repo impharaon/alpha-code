@@ -51,15 +51,15 @@ impl HostCore {
                 false => CHATS_SHOWN,
             }
         };
-        let archived = &layout.archived_projects;
+        let (archived, now) = (&layout.archived_projects, self.kernel.clock.now_utc());
         ChatList::Known(Projects {
             listed: chats.projects(archived, shown),
             folded: &layout.folded_projects,
             expanded: part.expanded(),
             archived: archived.iter().cloned().zip(chats.folder_names(archived)).collect(),
             shown: state.chat.as_ref().and_then(|chat| chat.session.as_ref()),
-            now: self.kernel.clock.now_utc(),
-            offset_minutes: self.shell.offset_minutes(),
+            now,
+            offset_minutes: self.shell.offset_at(now),
         })
     }
 

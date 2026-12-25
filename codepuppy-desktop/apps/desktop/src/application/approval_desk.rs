@@ -1306,8 +1306,8 @@ impl EgressDesk {
         self.changed.notify_all();
     }
 
-    /// Closes every tunnel the policy no longer admits.
-    fn close_refused(&self) {
+    /// Closes every tunnel the policy no longer admits. What is known is looked up for it, so not from a frame.
+    pub(crate) fn close_refused(&self) {
         let proxies: Vec<Arc<EgressProxyHost>> =
             lock(&self.state).served.iter().map(|served| Arc::clone(&served.proxy)).collect();
         // Each asks this desk again, so the lock is not held here.

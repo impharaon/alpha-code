@@ -51,13 +51,14 @@ fn ended(h: &Harness, phase: &str, result: &Value) -> CloudJobService {
 #[test]
 fn a_task_that_ended_is_due_until_its_files_are_saved_also_over_a_restart() {
     let h = Harness::new(1);
-    ended(&h, "completed", &json!({ "summary": "ok" }));
+    assert!(!ended(&h, "completed", &json!({ "summary": "ok" })).ended_earlier(&job("job_1")));
     let service = CloudJobService::load(h.storage.as_ref()).unwrap();
-    assert!(service.runs().is_empty());
+    assert!(service.runs().is_empty() && service.ended_earlier(&job("job_1")));
     let due = service.due(epoch(1), h.clock.monotonic());
     assert_eq!((due.len(), &due[0].job, &due[0].order), (1, &job("job_1"), &order()));
     let shown = &service.activity(epoch(1))[0];
     assert_eq!((shown.phase, shown.delivery), (RunPhase::Job(JobPhase::Completed), Some(Delivery::Fetching)));
+    assert_eq!(shown.kind.as_deref(), Some("research"), "what it is called is known without the cloud");
 
     service.attempted(&job("job_1"), Attempt::Saved, h.clock.monotonic(), h.storage.as_ref());
     assert!(service.due(epoch(1), h.clock.monotonic()).is_empty());

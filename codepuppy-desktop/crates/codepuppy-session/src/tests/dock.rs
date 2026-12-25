@@ -1,14 +1,15 @@
 //! Active turn dock: queue-to-steer promotion while busy, idempotent stop, settlement on idle.
 
 use codepuppy_contracts::entities::{InboxItemId, TurnId};
+use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::session::PromptDelivery;
 
-use super::session;
 use super::timeline::live;
-use crate::dock::{CancelQueuedRequest, DockEffect, DockRefusal, InboxEvent, QueuedPrompt};
+use super::{key, session};
+use crate::dock::{CancelQueuedRequest, DockEffect, DockRefusal, InboxEvent, QueuedPrompt, SendNow};
 use crate::service::SessionService;
 use crate::timeline::{ExecutionStatus, LiveOutcome, TimelineEvent};
-use crate::{Command, DomainError, SessionEffect};
+use crate::{Command, ControlFailure, DomainError, SessionEffect};
 
 fn item(id: &str) -> InboxItemId {
     InboxItemId::new(id).unwrap()
@@ -32,33 +33,80 @@ fn queued_session() -> SessionService {
     sessions
 }
 
+fn asks(id: &str) -> Command {
+    Command::SendNow { key: key(1, Some("ses_1")), item: item(id) }
+}
+
+/// What the window asks the engine for by one press on `in_1`.
+fn asked(sessions: &mut SessionService) -> Option<SendNow> {
+    sessions.apply(asks("in_1")).unwrap();
+    match &sessions.take_effects()[..] {
+        [] => None,
+        [SessionEffect::Dock(DockEffect::SendNow(request))] => Some(request.clone()),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn answer(sessions: &mut SessionService, request: SendNow, result: Result<(), ControlFailure>) {
+    sessions.apply(Command::SendNowAnswered { request, result }).unwrap();
+}
+
+/// While a turn runs, once a stop left it waiting, and also when it steers already and waits for the next step.
 #[test]
-fn steering_needs_a_running_turn_and_is_requested_once() {
+fn a_waiting_message_can_be_sent_at_once_whatever_the_chat_does() {
+    let steers = InboxEvent::DeliveryChanged { id: item("in_1"), delivery: PromptDelivery::Steer };
     let mut sessions = queued_session();
-    let steer = Command::RequestSteer { session: session("ses_1"), item: item("in_1") };
-    assert_eq!(sessions.apply(steer.clone()), Err(DomainError::Dock(DockRefusal::NotRunning)));
-    sessions.apply_live_event(session("ses_1"), live(1, 2, TimelineEvent::ExecutionStarted { turn_id: Some(turn()) }));
-    sessions.apply(steer.clone()).unwrap();
-    sessions.apply(steer.clone()).unwrap();
-    assert_eq!(
-        sessions.take_effects(),
-        [SessionEffect::Dock(DockEffect::SetDelivery {
-            session: session("ses_1"),
-            item: item("in_1"),
-            delivery: PromptDelivery::Steer,
-        })],
-        "a second press while the first is in flight sends nothing"
-    );
-    let changed = InboxEvent::DeliveryChanged { id: item("in_1"), delivery: PromptDelivery::Steer };
-    sessions.apply_live_event(session("ses_1"), live(1, 3, TimelineEvent::Inbox(changed)));
-    let dock = sessions.snapshot().timeline(&session("ses_1")).unwrap().dock().clone();
-    assert_eq!(dock.queue()[0].delivery, PromptDelivery::Steer);
-    assert!(!dock.steer_requested(&item("in_1")));
-    assert_eq!(sessions.apply(steer), Err(DomainError::Dock(DockRefusal::AlreadySteering)));
-    let unknown = Command::RequestSteer { session: session("ses_1"), item: item("in_x") };
-    assert_eq!(sessions.apply(unknown), Err(DomainError::Dock(DockRefusal::UnknownItem)));
-    let elsewhere = Command::RequestSteer { session: session("ses_2"), item: item("in_1") };
+    for (seq, event) in [
+        TimelineEvent::ExecutionStarted { turn_id: Some(turn()) },
+        TimelineEvent::ExecutionInterrupted,
+        TimelineEvent::Inbox(steers),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        sessions.apply_live_event(session("ses_1"), live(1, seq as u64 + 2, event));
+        let request = asked(&mut sessions).unwrap();
+        let expected =
+            SendNow { key: key(1, Some("ses_1")), session: session("ses_1"), item: item("in_1"), tier: None };
+        assert_eq!(request, expected);
+        answer(&mut sessions, request, Ok(()));
+    }
+    assert_eq!(sessions.apply(asks("in_x")), Err(DomainError::Dock(DockRefusal::UnknownItem)));
+    let elsewhere = Command::SendNow { key: key(1, Some("ses_2")), item: item("in_1") };
     assert_eq!(sessions.apply(elsewhere), Err(DomainError::UnknownSession));
+}
+
+/// The queue is read again after a failure. A message that is still in it can be sent like before.
+#[test]
+fn a_message_is_asked_for_once_until_the_engine_has_answered() {
+    let mut sessions = queued_session();
+    sessions.apply_live_event(session("ses_1"), live(1, 2, TimelineEvent::ExecutionStarted { turn_id: Some(turn()) }));
+    let request = asked(&mut sessions).unwrap();
+    assert_eq!(asked(&mut sessions), None, "the first press is on its way");
+    answer(&mut sessions, request, Err(ControlFailure::Unconfirmed));
+    assert!(asked(&mut sessions).is_some(), "it failed, and the message still waits");
+}
+
+/// The press submits what the window shows, like that of the send button. Until the engine has taken it the tier
+/// is only chosen, and what another window chose is not submitted here.
+#[test]
+fn a_message_sent_at_once_runs_in_the_tier_that_shows() {
+    let mut sessions = queued_session();
+    let (chat, other) = (key(1, Some("ses_1")), key(2, Some("ses_1")));
+    for (key, tier) in [(&chat, PermissionTier::ReadOnly), (&other, PermissionTier::FullUnsandboxed)] {
+        sessions.apply(Command::SelectTier { key: key.clone(), tier }).unwrap();
+    }
+    let request = asked(&mut sessions).unwrap();
+    assert_eq!(request.tier, Some(PermissionTier::ReadOnly));
+    answer(&mut sessions, request, Err(ControlFailure::Refused));
+    assert!(sessions.snapshot().chosen_tiers.contains_key(&chat));
+    let request = asked(&mut sessions).unwrap();
+    assert_eq!(request.tier, Some(PermissionTier::ReadOnly), "it is still not submitted");
+    answer(&mut sessions, request, Ok(()));
+    assert!(!sessions.snapshot().chosen_tiers.contains_key(&chat));
+    let shown = |key| sessions.snapshot().tier(key);
+    assert_eq!((shown(&chat), shown(&other)), (Some(PermissionTier::ReadOnly), Some(PermissionTier::FullUnsandboxed)));
+    assert_eq!(asked(&mut sessions).unwrap().tier, None, "the chat has it by now");
 }
 
 #[test]
@@ -83,26 +131,13 @@ fn stop_is_idempotent_and_late_frames_of_the_stopped_turn_do_not_restart_it() {
     let late = TimelineEvent::ExecutionStarted { turn_id: Some(turn()) };
     assert_eq!(sessions.apply_live_event(session("ses_1"), live(1, 6, late)), LiveOutcome::DroppedOutOfOrder);
     assert_eq!(status(&sessions), ExecutionStatus::Idle);
-    // The next turn still runs.
+    // The next turn still runs, until its engine ends.
     let next = TimelineEvent::ExecutionStarted { turn_id: Some(TurnId::new("turn_10").unwrap()) };
     sessions.apply_live_event(session("ses_1"), live(1, 8, next));
     assert!(matches!(status(&sessions), ExecutionStatus::Running { .. }));
-}
-
-#[test]
-fn idle_settles_requests_for_items_that_left() {
-    let mut sessions = queued_session();
-    sessions.apply_live_event(session("ses_1"), live(1, 2, TimelineEvent::ExecutionStarted { turn_id: None }));
-    sessions.apply(Command::RequestSteer { session: session("ses_1"), item: item("in_1") }).unwrap();
-    sessions.apply_live_event(
-        session("ses_1"),
-        live(1, 3, TimelineEvent::Inbox(InboxEvent::Delivered { id: item("in_1") })),
-    );
-    sessions.apply_live_event(session("ses_1"), live(1, 4, TimelineEvent::ExecutionIdle));
-    let dock = sessions.snapshot().timeline(&session("ses_1")).unwrap().dock().clone();
-    assert!(dock.queue().is_empty());
-    assert!(!dock.steer_requested(&item("in_1")));
-    assert_eq!(status(&sessions), ExecutionStatus::Idle);
+    sessions.apply_live_event(session("ses_1"), live(1, 9, TimelineEvent::ExecutionCutOff));
+    assert_eq!(status(&sessions), ExecutionStatus::CutOff);
+    assert_eq!(sessions.apply(stop), Err(DomainError::Dock(DockRefusal::NotRunning)));
 }
 
 #[test]

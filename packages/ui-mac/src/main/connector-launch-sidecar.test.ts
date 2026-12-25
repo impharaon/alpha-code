@@ -341,7 +341,7 @@ test("a container nobody waits for is given back while main makes it, and one Do
   }, "4", { snapshot: () => snapshotOf({ scopeKey: "k", projectPath: "/project" }, containerItem) })
   const requested = { command: ["docker", image], environment: {} }
   const switched = new AbortController()
-  const starting = p.sidecar.host.container!(identity, requested, switched.signal).catch((error: unknown) => error)
+  const starting = p.sidecar.host.container!(identity, requested, { signal: switched.signal, asked: true }).catch((error: unknown) => error)
   await asked.promise
   switched.abort()
   await tick()

@@ -3,8 +3,9 @@
 //! and the composition root injects the port.
 
 use codepuppy_contracts::entities::{CloudJobId, InboxItemId, MessageId, SessionId, TurnId};
-use codepuppy_contracts::session::PromptDelivery;
+use codepuppy_contracts::permissions::PermissionTier;
 
+use crate::dock::SendNow;
 use crate::{DockEffect, ElicitationReply, MediaKind, PrefetchEffect, PrefetchKey, SessionEffect};
 
 /// One engine control the session domain or the page asked for.
@@ -14,8 +15,8 @@ pub enum EngineControl {
     Interrupt { session: SessionId, turn: Option<TurnId> },
     /// Stop the command that went out as `message`, whatever it waits for, and the turn it began.
     StopCommand { session: SessionId, message: MessageId },
-    /// Let a queued follow-up steer the running turn.
-    SetDelivery { session: SessionId, item: InboxItemId, delivery: PromptDelivery },
+    /// End what the engine does in the chat now and go on with a queued follow-up.
+    SendNow(SendNow),
     /// Withdraw a queued follow-up before it is delivered.
     CancelQueued { session: SessionId, item: InboxItemId },
     /// Call the chat `name`.
@@ -27,8 +28,9 @@ pub enum EngineControl {
     Revert { session: SessionId, message: MessageId },
     /// Let a chat that was taken back go on from its end again.
     Unrevert { session: SessionId },
-    /// Sum up the chat so far to make room in the context of its model.
-    Compact { session: SessionId },
+    /// Sum up the chat so far to make room in the context of its model. What waits in it goes out after that, in the
+    /// `tier` it was sent in; `None` where nobody here knows one.
+    Compact { session: SessionId, tier: Option<PermissionTier> },
     /// Start transcribing an attached audio or video file (#233).
     StartTranscript { key: PrefetchKey, kind: MediaKind, url: String },
     /// Stop the transcript of a file no draft holds any more.
@@ -64,9 +66,7 @@ pub fn controls_of(effects: Vec<SessionEffect>) -> Vec<EngineControl> {
             SessionEffect::Dock(DockEffect::Interrupt { session, turn_id }) => {
                 EngineControl::Interrupt { session, turn: turn_id }
             }
-            SessionEffect::Dock(DockEffect::SetDelivery { session, item, delivery }) => {
-                EngineControl::SetDelivery { session, item, delivery }
-            }
+            SessionEffect::Dock(DockEffect::SendNow(request)) => EngineControl::SendNow(request),
             SessionEffect::Prefetch(PrefetchEffect::Start { key, kind, url }) => {
                 EngineControl::StartTranscript { key, kind, url }
             }
@@ -80,10 +80,11 @@ pub fn controls_of(effects: Vec<SessionEffect>) -> Vec<EngineControl> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use codepuppy_contracts::entities::WorkspaceId;
+    use codepuppy_contracts::entities::{WindowId, WorkspaceId};
     use codepuppy_contracts::primitives::Sha256Digest;
 
     use super::*;
+    use crate::DraftKey;
 
     #[test]
     fn every_session_effect_becomes_its_engine_control_in_order() {
@@ -91,12 +92,11 @@ mod tests {
         let item = InboxItemId::new("inbox-1").unwrap();
         let key = PrefetchKey { workspace: WorkspaceId::new("ws").unwrap(), digest: Sha256Digest::hash_bytes(b"clip") };
         let job = CloudJobId::new("job-1").unwrap();
+        let chat =
+            DraftKey { window: WindowId::new(1), workspace: key.workspace.clone(), session: Some(session.clone()) };
+        let now = SendNow { key: chat, session: session.clone(), item, tier: None };
         let controls = controls_of(vec![
-            SessionEffect::Dock(DockEffect::SetDelivery {
-                session: session.clone(),
-                item: item.clone(),
-                delivery: PromptDelivery::Steer,
-            }),
+            SessionEffect::Dock(DockEffect::SendNow(now.clone())),
             SessionEffect::Prefetch(PrefetchEffect::Start {
                 key: key.clone(),
                 kind: MediaKind::Audio,
@@ -108,7 +108,7 @@ mod tests {
         assert_eq!(
             controls,
             [
-                EngineControl::SetDelivery { session: session.clone(), item, delivery: PromptDelivery::Steer },
+                EngineControl::SendNow(now),
                 EngineControl::StartTranscript {
                     key: key.clone(),
                     kind: MediaKind::Audio,

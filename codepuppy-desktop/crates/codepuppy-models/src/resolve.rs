@@ -435,7 +435,7 @@ pub fn model_traits(
         }
         ModelSource::Custom => {
             let model = custom?.get(&reference.provider_id)?.model(&reference.model_id)?;
-            Some(ModelTraits { reasoning: false, image_input: model.image_input, limits: None })
+            Some(ModelTraits { image_input: model.image_input, ..ModelTraits::default() })
         }
     }
 }

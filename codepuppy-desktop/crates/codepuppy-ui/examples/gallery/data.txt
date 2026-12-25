@@ -1,0 +1,35 @@
+各档的价格如下，先是普通的表格。
+
+| 档位 | 价格 | 说明 |
+| --- | ---: | :---: |
+| 普通 | 1,000 | 够用 |
+| 旗舰 | 12,500.5 | **最好** |
+
+```datatable
+{"columns":[{"key":"name","label":"名称"},{"key":"price","label":"价格","align":"right"},{"key":"on","label":"开放","align":"center"},{"key":"note","label":"备注","sortable":false}],"rows":[
+{"name":"旗舰档","price":12500.5678,"on":false,"note":"=1+1"},
+{"name":"普通档","price":1000,"on":true,"note":"含逗号, 和 \"引号\""},
+{"name":"第 10 档","price":-3,"on":null,"note":"两行\n文字"},
+{"name":"第 2 档","price":null,"note":"-5 度"},
+{"name":"安全档","price":1000000,"on":true,"note":"@某人"}]}
+```
+
+写错的数据表。
+
+```datatable
+{"columns":[{"key":"a","label":"甲"}],"rows":[{"b":1}]}
+```
+
+不是 JSON 的。
+
+```datatable
+{"columns":[{"key":"a","label":"甲"}],"rows":[{"a":1},]}
+```
+
+没有行的。
+
+```datatable
+{"columns":[{"key":"a","label":"甲"},{"key":"b","label":"乙","align":"right"}],"rows":[]}
+```
+
+完。

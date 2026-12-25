@@ -174,13 +174,13 @@ fn label(choice: &codepuppy_ui::Choice) -> String {
 /// settings with their editor. Mended, home is quiet again.
 #[test]
 fn a_configuration_without_effect_is_named_on_home_and_opened() {
-    use codepuppy_desktop::bindings::status::CONFIGURATION_KEY;
+    use feature_conversation::CONFIGURATION;
     let desktop = Desktop::new("files-configuration");
     let path = desktop.world.root.compose().layout.path(codepuppy_contracts::layout::LayoutKey::Config).to_owned();
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(&path, r#"{"mcp":"#).unwrap();
     let (_host, mut rt) = desktop.start(true, Surface::Conversation);
-    let is_named = |rt: &Runtime<WindowShell>| element(rt, CONFIGURATION_KEY).is_some();
+    let is_named = |rt: &Runtime<WindowShell>| element(rt, CONFIGURATION).is_some();
     until(&mut rt, "the line on home", is_named);
     let opened = |rt: &mut Runtime<WindowShell>, button: &str, by: &[&str]| {
         press(rt, button);
@@ -362,6 +362,43 @@ fn the_file_of_the_preview_goes_to_an_application_to_its_folder_and_to_a_copy() 
     refresh(&mut rt);
     assert!(rt.file_dialog().is_none() && error(&rt).is_some(), "there is nothing to copy");
     fs::remove_dir_all(copy.parent().unwrap()).unwrap();
+}
+
+/// A copy is of what the page shows: the text that is typed there, saved or not, and also when the file is gone.
+#[test]
+fn a_copy_holds_the_text_of_the_page_and_the_file_stays_as_it_is() {
+    let desktop = Desktop::new("files-copy-typed");
+    let file = desktop.world.folder.path.join("notes.txt");
+    fs::write(&file, "one\ntwo\n").unwrap();
+    let (_host, mut rt) = desktop.start(true, Surface::Workspace);
+    rail::enter(&mut rt, "notes.txt");
+    until(&mut rt, "the text", |rt| rail::reads(rt).is_some());
+    let place = desktop.default_folder().parent().unwrap().to_owned();
+    fs::create_dir_all(&place).unwrap();
+    let save = |rt: &mut Runtime<WindowShell>, copy: &Path| {
+        rail::of_file(rt, Message::WorkspaceFileSaveCopy);
+        assert_eq!(dialog(rt), (FileDialogKind::Save, None, Some(String::from("notes.txt"))));
+        answer(rt, Some(copy));
+        refresh(rt);
+        assert_eq!(error(rt), None);
+        fs::read_to_string(copy).unwrap()
+    };
+    let copy = |name: &str| place.join(name);
+    assert_eq!(save(&mut rt, &copy("as it was.txt")), "one\ntwo\n");
+    rail::of_file(&mut rt, Message::WorkspaceFileEdit);
+    until(&mut rt, "the lines", |rt| element(rt, feature_workspace::FOLDER_INPUT_KEY).is_some());
+    fill(&mut rt, feature_workspace::FOLDER_INPUT_KEY, " mine");
+    assert_eq!(save(&mut rt, &copy("typed.txt")), "one mine\ntwo\n");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "one\ntwo\n", "a copy saves nothing");
+    // The dialog has asked about the one that is there.
+    fs::write(copy("old.txt"), "old").unwrap();
+    assert_eq!(save(&mut rt, &copy("old.txt")), "one mine\ntwo\n");
+
+    fs::remove_file(&file).unwrap();
+    assert_eq!(save(&mut rt, &copy("gone.txt")), "one mine\ntwo\n");
+    assert_eq!(fs::read_dir(&place).unwrap().count(), 4, "nothing it began is left");
+    assert!(!file.exists());
+    fs::remove_dir_all(&place).unwrap();
 }
 
 /// The user chooses where a copy goes, and the dialog of the system asks when something is there. What another

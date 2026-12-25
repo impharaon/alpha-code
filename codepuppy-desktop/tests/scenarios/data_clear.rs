@@ -44,7 +44,7 @@ use codepuppy_workspace::{
 };
 use feature_account::{AccountEditionChoice, FeatureAction as AccountAction};
 use feature_automation::FeatureAction as AutomationAction;
-use feature_conversation::{ATTACHMENT_INPUT, FeatureAction as ConversationAction};
+use feature_conversation::FeatureAction as ConversationAction;
 use feature_customization::FeatureAction as CustomizationAction;
 use feature_models::{CustomProviderField, FeatureAction as ModelsAction, PickerAction};
 use feature_settings::FeatureAction as SettingsAction;
@@ -739,7 +739,6 @@ fn a_clear_that_removes_nothing_takes_nothing_that_was_done_meanwhile() {
     assert_eq!(host.draft(other), "");
     act(ConversationAction::EditDraft(String::from("typed meanwhile")));
     act(ConversationAction::SelectTier(PermissionTier::ReadOnly));
-    type_into(&host, other, ATTACHMENT_INPUT, "/a path");
     attach("after.md");
     let model = model_key(ModelSource::Byok, BYOK, "deepseek-reasoner");
     host.models_action(other, ModelsAction::Select(model.clone())).unwrap();
@@ -754,7 +753,6 @@ fn a_clear_that_removes_nothing_takes_nothing_that_was_done_meanwhile() {
     assert_eq!((draft.text.as_str(), names), ("typed before\n\ntyped meanwhile", vec!["before.md", "after.md"]));
     assert_eq!(kept.tier(&key), Some(PermissionTier::ReadOnly));
     assert_eq!(kept.picked_models.get(&key).map(|pick| &pick.model), Some(&model));
-    assert!(format!("{:?}", host.page(other).unwrap()).contains("/a path"));
 }
 
 /// A window that went to another folder while the clear began to remove stays there when nothing goes. What it
@@ -772,7 +770,6 @@ fn a_window_that_went_on_to_another_folder_is_not_taken_back_by_a_clear() {
     let act = |action| host.conversation_action(other, action).unwrap();
     host.open_chat_session(other, Some(session.clone())).unwrap();
     act(ConversationAction::EditDraft(String::from("of one")));
-    type_into(&host, other, ATTACHMENT_INPUT, "/of one");
     let notes = outside.folder.path.join("one/notes");
     fs::create_dir_all(&notes).unwrap();
     fs::write(notes.join("inner.md"), "in a folder of it").unwrap();
@@ -782,16 +779,14 @@ fn a_window_that_went_on_to_another_folder_is_not_taken_back_by_a_clear() {
     let wipe = hold_the_wipe(&host, window, &terminals);
     go_to_folder(&host, &outside, other, "two");
     act(ConversationAction::EditDraft(String::from("of two")));
-    type_into(&host, other, ATTACHMENT_INPUT, "/of two");
     terminals.left.store(1, Ordering::SeqCst);
     wipe.send(()).unwrap();
     poll_until(&host, "the clear", is_over);
     assert!(matches!(host.clear_phase(), ClearPhase::Aborted { .. }), "{:?}", host.clear_phase());
     let chat = host.chat(other).unwrap();
     assert!(chat.directory.as_str().ends_with("/two"));
-    assert_eq!((chat.session, host.draft(other).as_str()), (None, "of two"));
-    let page = format!("{:?}", host.page(other).unwrap());
-    assert!(page.contains("/of two") && !page.contains("/of one"), "what was typed since is not written over");
+    let kept = (chat.session, host.draft(other));
+    assert_eq!(kept, (None, String::from("of two")), "what was typed since is not written over");
 
     go_to_folder(&host, &outside, other, "one");
     host.open_chat_session(other, Some(session)).unwrap();

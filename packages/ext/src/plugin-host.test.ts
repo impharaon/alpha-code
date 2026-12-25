@@ -2775,6 +2775,34 @@ packageIt.live("package delegation asserts sourceless permission only for comman
   } })
 })
 
+packageIt.live("a command that hands its work to a subagent hands over what the user attached", () => packageJourney(Effect.gen(function* () {
+  const capture = yield* Effect.promise(() => captureStandardFixture("claude:feature-dev"))
+  const source = new TextDecoder().decode(yield* Effect.promise(() => capture.readFile("commands/feature-dev.md")))
+  const sample = yield* invocationSample("claude:feature-dev", { "commands/feature-dev.md": source.replace("\n---\n", "\ncontext: fork\n---\n") })
+  yield* invocationNativeServices
+  const ext = yield* activateExtUntilFinished
+  const command = sample.hostNames["command:commands/feature-dev.md"]!
+  const commands = yield* Command.Service
+  yield* ext.finish(commands.list().pipe(Effect.map(list => list.some(item => item.name === command))))
+  const sessions = yield* Sessions.Service
+  const location = yield* Location.Service
+  const parent = yield* sessions.create({ location: { directory: location.directory }, title: "Attached", agent: "build", model: { providerID: "test", id: "picked" } } as never)
+  const llm = yield* TestLLM.Test
+  yield* llm.push(TestLLM.text("Read it", "attached-child"), TestLLM.text("Told", "attached-parent"), TestLLM.text("Read nothing", "bare-child"), TestLLM.text("Told", "bare-parent"))
+  const run = (prompt: object) => Effect.gen(function* () {
+    const before = (yield* sessions.list({ parentID: parent.id })).data.map(session => session.id)
+    yield* commands.execute({ name: command, invocation: { sessionID: parent.id, prompt: prompt as never, delivery: "queue" } })
+    const child = (yield* sessions.list({ parentID: parent.id })).data.find(session => !before.includes(session.id))!
+    yield* sessions.wait(child.id)
+    yield* sessions.wait(parent.id)
+    const said = (yield* sessions.context(child.id)).filter(message => message.type === "user")
+    return said.map(message => (message.files ?? []).map(file => [file.name, file.mime, Buffer.from(file.data, "base64").toString()]))
+  })
+  const uri = "data:text/plain;base64," + Buffer.from("the code is 4711").toString("base64")
+  expect(yield* run({ text: "read the code", files: [{ uri, name: "code.txt" }] })).toEqual([[["code.txt", "text/plain", "the code is 4711"]]])
+  expect(yield* run({ text: "read it again" })).toEqual([[]])
+})))
+
 packageIt.live("package agent bodies keep dollar amounts and shell examples literal during delegation", () => packageJourney(Effect.gen(function* () {
   const capture = yield* Effect.promise(() => captureStandardFixture("claude:feature-dev"))
   const path = "agents/code-reviewer.md"

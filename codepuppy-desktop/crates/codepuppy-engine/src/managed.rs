@@ -43,6 +43,7 @@ use crate::sse::EngineEventStream;
 
 mod environment;
 mod link;
+mod restarts;
 mod tool_policy;
 
 pub use self::environment::{OutsideVariables, outside_variables};
@@ -51,6 +52,7 @@ pub use self::link::{
     SidecarReply, StreamEnded, UnattendedDelivery,
 };
 use self::link::{Link, Pipes, Startup};
+pub use self::restarts::Restarts;
 pub use self::tool_policy::write_tool_policy;
 
 /// The bridge an engine process runs first. It travels on the command line, so there is no copy on
@@ -340,6 +342,7 @@ impl Running {
         let connection = self.connections.open(spec)?;
         let _ = self.connection.set(connection.clone());
         let info = connection.handshake()?;
+        connection.look_for_left_work();
         let events = connection.subscribe();
         if !connection.subscription().wait_connected(self.left(deadline)) {
             return Err(StartError::NoEvents);
@@ -453,7 +456,18 @@ impl ManagedEngineProcess {
     /// How often the bridge in front of the engine asked it something over a socket of its own so far
     /// (`assets/pipe-parent-port.mjs`): once before it called the engine ready, and once for each heartbeat.
     pub fn bridge_checks(&self) -> u64 {
-        u64::from(self.connection().is_some()) + self.running.link.heartbeats()
+        u64::from(self.connection().is_some()) + self.heartbeats()
+    }
+
+    /// How often it gave a sign of life so far.
+    pub fn heartbeats(&self) -> u64 {
+        self.running.link.heartbeats()
+    }
+
+    /// Gives up an engine that hangs, which would not hear that it is to stop: its pipe counts as closed. It is ended
+    /// with everything it started, and the host is told of it as of any engine that is lost.
+    pub fn give_up(&self) {
+        self.running.link.end();
     }
 
     /// The engine's last output lines, without credentials.

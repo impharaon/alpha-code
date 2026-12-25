@@ -1,75 +1,100 @@
-//! Conversation page: the session timeline, the non-modal approval bar, the queue dock and the
-//! composer, as a pure view over the session projection.
+//! The page of a chat, and the first one that only greets, as a pure view over the session projection: what was
+//! said and done, what waits for the user, and the composer.
 //!
-//! The timeline is a virtual list: only a window of [`VIEWPORT_ROWS`] rows is mounted, starting at
-//! the scroll anchor. The page says which rows that are ([`viewport`]) and is given no others.
-//! Mounted rows recycle a fixed set of slot keys (the row's position modulo the window size), so a
-//! row keeps its keys while it stays in view. When the conversation is longer than the window, or the
-//! window has left the newest rows, history controls move it ([`scroll_intent`],
-//! [`ViewProps::scrolled`]). Approval requests show in a bar under the timeline that never traps
-//! focus (#1478): the timeline, tabs and composer stay usable.
+//! Of a long chat the page has the turns around the place its window is at ([`ViewProps::first_row`]), and asks
+//! for others while the user scrolls ([`scroll_intent`], [`ViewProps::scrolled`]). What waits for the user stands
+//! over the composer and never traps focus (#1478): the chat, the tabs and the composer stay usable.
 #![forbid(unsafe_code)]
 
 mod comments;
+mod composer;
 mod elicitation;
+mod models;
+mod record;
+mod steps;
+mod turns;
 
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 use codepuppy_contracts::entities::{
-    InboxItemId, MessageId, PartId, PreviewResourceRef, RiskClassification, SessionId,
+    CanonicalDirectory, InboxItemId, MessageId, PartId, PreviewResourceRef, RiskClassification, SessionId,
 };
+use codepuppy_contracts::models::{ModelKey, ProviderId, ReasoningVariantId};
 use codepuppy_contracts::permissions::PermissionTier;
+use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_contracts::session::{CommentId, PromptDelivery};
-use codepuppy_ui::components::{Markdown, markdown_block, markdown_link};
-use codepuppy_ui::{ActionListButton, Choice, ChoiceLabel, Command, Message, Node, Tone, UiIntent, risk_tone};
+use codepuppy_ui::components::{
+    ApprovalDockCard, ApprovalProvenance, ApprovalTarget, Banner, Button, ChatNotice, ChatPage, DockLine, OfferIcon,
+    OfferLook, Text, markdown_block, markdown_link,
+};
+use codepuppy_ui::theme::Tone;
+use codepuppy_ui::{ChoiceLabel, Command, I18nCatalog, IconName, Locale, Message, Node, UiIntent, nodes};
 
 pub use comments::{COMMENTS, CommentChipView};
 pub use elicitation::{
     ELICITATION_CANCEL, ELICITATION_REFUSED, ELICITATION_SUBMIT, ELICITATION_TIMED_OUT, ElicitationControl,
-    ElicitationFieldView, ElicitationStatus, ElicitationView, elicitation_field, elicitation_input,
-    elicitation_options, elicitation_page,
+    ElicitationFieldView, ElicitationOptionView, ElicitationStatus, ElicitationView, elicitation_field,
+    elicitation_input, elicitation_options, elicitation_page,
 };
+pub use models::{
+    EFFORT, EFFORTS, MODEL_BUTTON, MODEL_SEARCH, MODELS, ModelListView, ModelRowView, ModelView, ModelsView,
+    ProviderView,
+};
+pub use record::tools;
+pub use turns::{item_key, turn_key};
 
-/// Rows of the timeline mounted at once.
-pub const VIEWPORT_ROWS: usize = 24;
-/// Rows one press of the history controls moves the window by: half a window, so the rows at the edge
-/// stay in view.
-pub const SCROLL_STEP: usize = VIEWPORT_ROWS / 2;
-/// Composer attachment chips shown one by one; more are counted.
-pub const MAX_CHIPS: usize = 8;
+/// How many rows of a long chat the page has at least. The turns at both ends of them are whole.
+pub const VIEWPORT_ROWS: usize = 64;
+/// How many of them stand before the row the window is at.
+const ROWS_BEFORE: usize = 24;
 
 const ROOT: &str = "conversation/root";
-const TIMELINE: &str = "conversation/timeline";
-/// The history controls; choice `index` is the [`TimelineScroll`] at that index of [`TimelineScroll::ALL`].
-const HISTORY: &str = "conversation/history";
-const QUEUE: &str = "conversation/queue";
-const APPROVAL: &str = "conversation/approval";
-const ATTACHMENTS: &str = "conversation/attachments";
-const MORE_ATTACHMENTS: &str = "conversation/attachments-more";
+/// What the first page greets with.
+pub const GREETING: &str = "conversation/root:greeting";
+/// Says on the first page that the configuration of the user has no effect.
+pub const CONFIGURATION: &str = "home/configuration";
+const CONFIGURATION_COMMAND: &str = "home.configuration.open";
+/// A page tells with it which turn is the first in view.
+const TURNS: &str = "conversation/turns";
+const LATEST_COMMAND: &str = "conversation.latest";
+/// What a press in a chat is about. Its index is the [`mark`] of the part, with a number behind it.
+const EDIT: &str = "conversation/edit";
+const STEPS: &str = "conversation/steps";
+const LINKS: &str = "conversation/links";
+/// The blocks of an answer that open by themselves.
+const FIGURES: &str = "conversation/figures";
+const FILES: &str = "conversation/files";
+/// The messages that wait for the running answer.
+pub const QUEUE: &str = "conversation/queue";
+/// The card of the approval that waits.
+pub const APPROVAL: &str = "conversation/approval";
 /// Accessibility key of the composer; the shell routes typed text to it while focused.
 pub const COMPOSER: &str = "conversation/composer";
+/// The button that sends the message.
+pub const SEND: &str = "conversation/send";
 /// Accessibility key of the attachment path field; the shell routes typed text to it while focused.
 pub const ATTACHMENT_INPUT: &str = "conversation/attachment-input";
-/// The button that attaches the file the path field names.
-pub const ATTACH: &str = "conversation/attach";
 /// The attached files, each with its remove button.
 pub const ATTACHED_FILES: &str = "conversation/attached-files";
-/// This page's own command, not one of the application's: attach the file the path field names.
-pub const ATTACH_COMMAND: &str = "conversation.attachment.add";
-/// The button that opens the file dialog of the system.
-pub const CHOOSE_FILES: &str = "conversation/choose-files";
+/// The plus of the composer, and what it offers.
+pub const ADD: &str = "conversation/add";
+pub const ADD_ROWS: &str = "conversation/add-rows";
 const CHOOSE_FILES_COMMAND: &str = "conversation.attachment.choose";
-const ATTACH_ROW: &str = "conversation/attach-row";
-/// The list the composer opened, and the line of it the keys are on.
+/// The list the composer opened for a `/` or an `@`.
 pub const OFFERS: &str = "conversation/offers";
-pub const OFFERS_MARKED: &str = "conversation/offers-marked";
-pub const OFFERS_NONE: &str = "conversation/offers-none";
-const DOCK: &str = "conversation/dock";
 /// Says that the message waits, for the engine or for a command, and goes out by itself.
 pub const HELD: &str = "conversation/held";
+/// Says that it is not known whether the last message arrived.
+pub const RECONCILING: &str = "conversation/reconciling";
+/// Says that the engine did not take the last message.
+pub const REJECTED: &str = "conversation/rejected";
 /// The button that ends the running answer, or takes a message back that still waits.
 pub const STOP: &str = "conversation/stop";
-const REVERTED_BAR: &str = "conversation/reverted-bar";
+/// Says that the last turn was cut off.
+pub const CUT_OFF: &str = "conversation/cut-off";
+/// Says that the engine did not come back, with [`READ_AGAIN`] beside it.
+pub const OUT_OF_REACH: &str = "conversation/out-of-reach";
 /// Says that the chat goes on from before one of its messages.
 pub const REVERTED: &str = "conversation/reverted";
 /// How much of the chat the next message discards.
@@ -77,23 +102,39 @@ pub const REVERTED_DETAIL: &str = "conversation/reverted-detail";
 /// The button that leaves the chat as it was before it was taken back.
 pub const UNDO_EDIT: &str = "conversation/reverted-undo";
 const UNDO_EDIT_COMMAND: &str = "conversation.reverted.undo";
-const TIER_BAR: &str = "conversation/tier-bar";
-/// The button next to the chat's tier; it opens and closes the selector.
+/// The chat's tier in the composer; it opens and closes the selector.
 pub const TIER_BUTTON: &str = "conversation/tier-button";
 /// This page's own command: open or close the tier selector.
 pub const TIER_COMMAND: &str = "conversation.tier.toggle";
-/// The badge naming the tier the next message goes out in.
-pub const TIER_BADGE: &str = "conversation/tier-current";
 /// The open selector; choice `index` is the tier at that index of [`PermissionTier::ALL`].
 pub const TIERS: &str = "conversation/tiers";
+/// The question before everything is allowed.
+pub const TIER_ASK: &str = "conversation/tier-ask";
 /// Says that this system has no sandbox, whatever the tier.
 pub const NO_OS_SANDBOX: &str = "conversation/no-os-sandbox";
+/// The mode the chat plans in, while it is on.
+pub const PLAN: &str = "conversation/plan";
+const PLAN_COMMAND: &str = "conversation.plan.toggle";
+/// 「清空」 over the messages that wait.
+const CLEAR_QUEUE_COMMAND: &str = "conversation.queued.clear";
+/// The folder of the chat, and on the first page those to go to.
+pub const FOLDER: &str = "conversation/folder";
+pub const FOLDERS: &str = "conversation/folders";
+const CHOOSE_FOLDER_COMMAND: &str = "conversation.folder.choose";
+/// The button that names files of the folder in the message.
+pub const NAME_FILES: &str = "conversation/name-files";
+const NAME_FILES_COMMAND: &str = "conversation.files.name";
+/// The way to the extensions.
+pub const PLUGINS: &str = "conversation/plugins";
+const PLUGINS_COMMAND: &str = "conversation.plugins";
+/// The button that reads a chat again.
+pub const READ_AGAIN: &str = "conversation/read-again";
+const READ_AGAIN_COMMAND: &str = "conversation.read-again";
 
 /// How full the context of the chat is, and the button that shows with what.
 pub const CONTEXT_BUTTON: &str = "conversation/context";
 const CONTEXT_COMMAND: &str = "conversation.context";
 pub const CONTEXT_AMOUNT: &str = "conversation/context-amount";
-const CONTEXT_DETAIL: &str = "conversation/context-detail";
 /// What fills the context, and what was brought along.
 pub const CONTEXT_GROUPS: &str = "conversation/context-groups";
 pub const CONTEXT_SOURCES: &str = "conversation/context-sources";
@@ -103,7 +144,6 @@ const COMPACT_COMMAND: &str = "conversation.context.compact";
 /// The button that shows the figures of the chat.
 pub const INFO_BUTTON: &str = "conversation/info";
 const INFO_COMMAND: &str = "conversation.info";
-const INFO_DETAIL: &str = "conversation/info-detail";
 pub const INFO_FIGURES: &str = "conversation/info-figures";
 pub const EXPORT_MARKDOWN: &str = "conversation/export-markdown";
 const EXPORT_MARKDOWN_COMMAND: &str = "conversation.export.markdown";
@@ -111,22 +151,9 @@ pub const EXPORT_JSON: &str = "conversation/export-json";
 const EXPORT_JSON_COMMAND: &str = "conversation.export.json";
 /// Where the last export is now.
 pub const EXPORTED: &str = "conversation/exported";
-const RECORD_BAR: &str = "conversation/record-bar";
-const EXPORT_BAR: &str = "conversation/export-bar";
 
-const CHATS_BAR: &str = "conversation/sessions-bar";
-/// The button that starts a new chat.
-pub const NEW_CHAT: &str = "conversation/new";
-const NEW_CHAT_COMMAND: &str = "conversation.new";
-/// The button that opens and closes the list of past chats.
-pub const CHATS_BUTTON: &str = "conversation/sessions-toggle";
-const CHATS_COMMAND: &str = "conversation.sessions.toggle";
-/// The search field of the open list; the shell routes typed text to it while focused.
+/// Accessibility key of the search of the past chats; the shell routes typed text to it while focused.
 pub const CHAT_SEARCH: &str = "conversation/sessions-search";
-/// Says that the past chats of earlier are still on their way.
-pub const CHATS_LOADING: &str = "conversation/chats-loading";
-/// The past chats of the folder, each with a button that goes back to it.
-pub const CHATS: &str = "conversation/sessions";
 
 /// Submission state as projected by the session domain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -151,41 +178,29 @@ pub enum SubmissionState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExecutionView {
     Idle,
+    /// The last turn was not done when its engine was gone. Nothing goes on with it by itself.
+    CutOff,
     Running,
     /// A stop was requested and the turn has not ended yet.
     Stopping,
-    /// The event stream is down; `pending_reconcile` while its history is being read again.
+    /// The event stream is down; `pending_reconcile` while its history is read again without a press.
     Disconnected {
         pending_reconcile: bool,
     },
 }
 
-/// Where a tool comes from, as the host verified it (ADR-041).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ProvenanceView {
-    CodepuppyCloud,
+/// Whose tool it is, as the host verified it (ADR-041).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ToolSourceView {
     Builtin,
-    Connector,
-    ThirdParty,
-}
-
-impl ProvenanceView {
-    const fn message(self) -> Message {
-        match self {
-            Self::CodepuppyCloud => Message::ToolProvenanceCloud,
-            Self::Builtin => Message::ToolProvenanceBuiltin,
-            Self::Connector => Message::ToolProvenanceConnector,
-            Self::ThirdParty => Message::ToolProvenanceThirdParty,
-        }
-    }
-
-    const fn tone(self) -> Tone {
-        match self {
-            Self::CodepuppyCloud => Tone::Info,
-            Self::Builtin | Self::Connector => Tone::Neutral,
-            Self::ThirdParty => Tone::Warning,
-        }
-    }
+    /// It comes with this application.
+    Bundled,
+    Cloud,
+    /// A connector the user added, by its name; empty when it has none.
+    Connector(String),
+    Plugin,
+    /// Nothing vouches for it.
+    Unknown,
 }
 
 /// Where a tool call stands, as the session projection reports it.
@@ -195,50 +210,43 @@ pub enum ToolStatusView {
     Running,
     Done,
     Error,
+    /// The engine ended while it ran, and it may have done its work all the same.
+    Unknown,
 }
 
-impl ToolStatusView {
-    const fn message(self) -> Message {
-        match self {
-            Self::Running => Message::ConversationToolRunning,
-            Self::Done => Message::ConversationToolDone,
-            Self::Error => Message::ConversationToolError,
-        }
-    }
+/// When something was.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TimeView {
+    pub began: Option<UtcTimestamp>,
+    /// How many milliseconds it took; `None` while it goes on, and when that is not known.
+    pub took: Option<i64>,
+}
 
-    const fn tone(self) -> Tone {
-        match self {
-            Self::Running => Tone::Info,
-            Self::Done => Tone::Success,
-            Self::Error => Tone::Danger,
-        }
+impl TimeView {
+    /// When it began, for a clock.
+    fn since(self) -> Option<i64> {
+        self.began.map(|began| began.epoch_millis())
     }
 }
 
-/// One tool call card. `summary` is `None` for a metadata-only card (third party or unverified).
+/// One call of a tool.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolCardView {
-    /// The part of the call the card shows.
-    pub part: PartId,
-    pub title: String,
+    /// The tool by its own name.
+    pub name: String,
+    pub source: ToolSourceView,
+    /// What the call is about; `None` for a tool only its name is shown of.
     pub summary: Option<String>,
-    pub provenance: ProvenanceView,
-    pub risk: RiskClassification,
+    /// What the model says a command is for.
+    pub purpose: Option<String>,
+    /// Why it failed.
+    pub error: Option<String>,
+    /// Whether it ran somewhere else than on this computer.
+    pub is_remote: bool,
     pub status: ToolStatusView,
-    /// Whether a card that folds shows its summary now; `None` for one that always does.
+    pub time: TimeView,
+    /// Whether what belongs to it shows, for a tool the settings decide that of; any other folds by itself.
     pub expanded: Option<bool>,
-}
-
-impl ToolCardView {
-    /// What the card says besides its title.
-    fn details(&self) -> Option<&str> {
-        self.summary.as_deref().filter(|summary| !summary.is_empty())
-    }
-
-    /// Whether the card is open, when there is something to fold.
-    fn fold(&self) -> Option<bool> {
-        self.expanded.filter(|_| self.details().is_some())
-    }
 }
 
 /// What an attachment chip says about its file.
@@ -261,11 +269,23 @@ pub struct AttachmentChipView {
     pub status: ChipStatus,
 }
 
-/// One row of the timeline.
+/// One row of a chat: a part of one of its messages.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TimelineRowView {
+    pub part: PartId,
+    pub message: MessageId,
+    /// Whether the message is one of the user.
+    pub is_users: bool,
+    /// Whether a turn begins with it: the first part of a message of the user, or the summary a shortened chat
+    /// goes on from.
+    pub begins_turn: bool,
+    pub item: TimelineItemView,
+}
+
+/// What a row shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TimelineItemView {
     UserText {
-        message: MessageId,
         text: String,
     },
     AssistantText {
@@ -276,6 +296,9 @@ pub enum TimelineItemView {
     /// Among the rows only while reasoning summaries are shown.
     Reasoning {
         summary: String,
+        time: TimeView,
+        /// Whether the turn that runs still writes it.
+        is_streaming: bool,
     },
     ToolCard(ToolCardView),
     Attachment(AttachmentChipView),
@@ -292,22 +315,51 @@ pub enum TimelineItemView {
     },
 }
 
+/// What the engine works as.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AgentView {
+    /// The agent of a permission tier.
+    Tier(PermissionTier),
+    /// The one that plans.
+    Plan,
+    /// Any other, by its name.
+    Named(String),
+}
+
+/// What there is to say of a turn besides its rows. What is not known is not said.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TurnView {
+    /// From the question until its last answer was whole.
+    pub time: TimeView,
+    /// The time of day it was asked at, where the user is.
+    pub hour: Option<String>,
+    /// Who wrote the last answer: as what, of which provider by its id, with which model by its name.
+    pub agent: Option<AgentView>,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    /// How many tokens its answers took, and how much of a hundred of what was sent for them was kept from before.
+    pub tokens: Option<u64>,
+    pub kept: Option<u64>,
+    /// Whether the last answer is whole.
+    pub is_whole: bool,
+}
+
 /// Where the timeline is scrolled.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TimelineAnchor {
     #[default]
     FollowTail,
-    /// The row at this index of the conversation is the first in view.
+    /// The row at this index of the conversation is where the window is.
     Pinned { item: usize },
 }
 
-/// The rows in view of a conversation of `total_rows` rows that is scrolled to `anchor`. The window stays full
-/// whenever there are enough rows.
+/// The rows around the place a window is at in a chat of `total_rows` rows. There are always
+/// [`VIEWPORT_ROWS`] of them if the chat has as many.
 pub fn viewport(total_rows: usize, anchor: TimelineAnchor) -> Range<usize> {
     let last_full = total_rows.saturating_sub(VIEWPORT_ROWS);
     let start = match anchor {
         TimelineAnchor::FollowTail => last_full,
-        TimelineAnchor::Pinned { item } => item.min(last_full),
+        TimelineAnchor::Pinned { item } => item.saturating_sub(ROWS_BEFORE).min(last_full),
     };
     start..start.saturating_add(VIEWPORT_ROWS).min(total_rows)
 }
@@ -318,6 +370,15 @@ pub struct QueuedPromptView {
     pub id: InboxItemId,
     pub text: String,
     pub delivery: PromptDelivery,
+}
+
+/// The message that is on its way to the engine. The page shows it as the last question at once.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SendingView {
+    /// The id it will have in the chat.
+    pub message: MessageId,
+    pub text: String,
+    pub attachments: Vec<AttachmentChipView>,
 }
 
 /// The chat was taken back to one of its messages.
@@ -338,11 +399,41 @@ pub struct InlineApprovalView {
     pub allow_always: bool,
 }
 
+/// Who asks for something, as the application knows it. What a tool says of itself is no part of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AskerView {
+    /// The application, as the part of it that is named.
+    Own(Message),
+    /// A connector somebody else supplies, by the name it is registered under.
+    Connector(String),
+    /// Anything else that is not proven to be ours.
+    ThirdParty,
+    /// Nobody can say.
+    Unknown,
+}
+
+/// What an approval is about.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApprovalSubjectView {
+    pub icon: IconName,
+    /// What is to be done; `None` for a connection to `target`.
+    pub does: Option<Message>,
+    /// With what: a command, files, a tool.
+    pub target: String,
+    pub from: AskerView,
+}
+
 /// One line of the list the composer opened.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OfferLineView {
+    pub icon: OfferIcon,
+    pub look: OfferLook,
     pub name: String,
     pub detail: String,
+    /// Where it comes from.
+    pub tag: Option<Message>,
+    /// Whether that is the user.
+    pub is_own: bool,
     /// Whether it can be picked.
     pub enabled: bool,
 }
@@ -359,6 +450,8 @@ pub struct OfferGroupView {
 /// The list the composer opened for a `/` or an `@`. Its lines count through all the groups.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OffersView {
+    /// Whether it is about what a message can mention, and not about commands.
+    pub are_mentions: bool,
     pub groups: Vec<OfferGroupView>,
     /// The line the keys are on.
     pub marked: usize,
@@ -374,12 +467,30 @@ pub struct ContextView {
     pub detail: Option<ContextDetailView>,
 }
 
+/// One part of what fills the context.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContextPartView {
+    pub name: Message,
+    pub tokens: u64,
+    pub amount: String,
+}
+
+/// Something the chat was given besides what was said in it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContextSourceView {
+    pub icon: IconName,
+    pub name: String,
+    pub kind: Message,
+    /// How much of the context it takes, if that is known.
+    pub amount: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContextDetailView {
-    /// What fills it, and what is left, each with its amount.
-    pub groups: Vec<(String, String)>,
-    /// What the chat was given besides what was said in it, each with its kind.
-    pub sources: Vec<(String, String)>,
+    pub parts: Vec<ContextPartView>,
+    /// What is left; `None` when it is not known how much there is.
+    pub left: Option<ContextPartView>,
+    pub sources: Vec<ContextSourceView>,
     /// Whether summing up the chat makes room.
     pub can_compact: bool,
 }
@@ -401,23 +512,63 @@ pub struct ChatView {
     pub title: String,
 }
 
+/// Whether what was said in the chat is known here.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HistoryView {
+    #[default]
+    Known,
+    Reading,
+    /// It could not be read.
+    Unread,
+}
+
+/// The mode the chat plans in before it does something.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PlanView {
+    pub is_on: bool,
+    /// Why it does not hold now.
+    pub locked: Option<String>,
+}
+
+/// A folder the next chat can be about.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FolderView {
+    pub folder: CanonicalDirectory,
+    pub name: String,
+    /// Whether chats begin in it when nobody chose another.
+    pub is_default: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ViewProps {
+    /// The language of the page.
+    pub locale: Locale,
     pub session: Option<SessionId>,
+    /// What the chat is called; `None` for one without a name.
+    pub title: Option<String>,
+    pub history: HistoryView,
     /// How many rows the conversation has to show.
     pub total_rows: usize,
     pub anchor: TimelineAnchor,
-    /// The rows in view: those of [`viewport`].
-    pub timeline: Vec<TimelineItemView>,
+    /// The rows of whole turns around that place, beginning with the row at `first_row` of the chat.
+    pub timeline: Vec<TimelineRowView>,
+    pub first_row: usize,
+    /// What there is to say of their turns, by the message each begins with.
+    pub turns: BTreeMap<MessageId, TurnView>,
+    /// The last thing the user said. Another one takes the page to its end.
+    pub newest: Option<String>,
     pub execution: ExecutionView,
     /// What keeps the answer that runs from going on.
     pub held_up_by: Option<Message>,
+    pub sending: Option<SendingView>,
     pub queued: Vec<QueuedPromptView>,
     /// Where the chat goes on from when that is not its end.
     pub checkpoint: Option<CheckpointView>,
     /// Whether the engine is being asked to take the chat back or forward again.
     pub moving: bool,
     pub approval: Option<InlineApprovalView>,
+    /// What `approval` is about, when the engine asks.
+    pub approval_subject: Option<ApprovalSubjectView>,
     pub draft: String,
     /// The input method's open composition, shown after the draft and not part of it.
     pub preedit: Option<String>,
@@ -439,6 +590,13 @@ pub struct ViewProps {
     pub choosing_tier: bool,
     /// Whether this system confines what the assistant runs.
     pub os_sandbox: bool,
+    pub plan: PlanView,
+    pub models: ModelsView,
+    /// The folder of the chat; `None` for the one of the application.
+    pub folder: Option<CanonicalDirectory>,
+    pub folder_name: String,
+    /// Where the next chat can begin.
+    pub folders: Vec<FolderView>,
     /// The past chats the search left, the one used last first; `None` while their list is closed.
     pub chats: Option<Vec<ChatView>>,
     /// Whether those of earlier are still on their way.
@@ -447,22 +605,32 @@ pub struct ViewProps {
     pub chat_query: String,
     /// The question that waits for the user, or waited too long.
     pub elicitation: Option<ElicitationView>,
+    /// What the user configured has no effect.
+    pub is_unconfigured: bool,
 }
 
 impl ViewProps {
     /// An empty conversation with nothing pending.
     pub fn new(session: Option<SessionId>) -> Self {
         Self {
+            locale: Locale::default(),
             session,
+            title: None,
+            history: HistoryView::Known,
             total_rows: 0,
             anchor: TimelineAnchor::FollowTail,
             timeline: Vec::new(),
+            first_row: 0,
+            turns: BTreeMap::new(),
+            newest: None,
             execution: ExecutionView::Idle,
             held_up_by: None,
+            sending: None,
             queued: Vec::new(),
             checkpoint: None,
             moving: false,
             approval: None,
+            approval_subject: None,
             draft: String::new(),
             preedit: None,
             attachments: Vec::new(),
@@ -475,10 +643,16 @@ impl ViewProps {
             tier: Some(PermissionTier::default()),
             choosing_tier: false,
             os_sandbox: true,
+            plan: PlanView::default(),
+            models: ModelsView::default(),
+            folder: None,
+            folder_name: String::new(),
+            folders: Vec::new(),
             chats: None,
             chats_loading: false,
             chat_query: String::new(),
             elicitation: None,
+            is_unconfigured: false,
         }
     }
 
@@ -498,88 +672,52 @@ impl ViewProps {
         matches!(self.submission, SubmissionState::Held | SubmissionState::Follows)
     }
 
-    /// Whether the attachment field names a file.
-    fn can_attach(&self) -> bool {
-        !self.attachment_input.trim().is_empty()
-    }
-
-    /// Index of the first row in view among the rows of the conversation.
-    pub fn viewport_start(&self) -> usize {
-        viewport(self.total_rows, self.anchor).start
-    }
-
-    /// Whether the timeline keeps the newest rows in view as they arrive.
-    pub const fn following_tail(&self) -> bool {
-        matches!(self.anchor, TimelineAnchor::FollowTail)
-    }
-
-    /// The first row in view while the newest rows are.
-    const fn last_full(&self) -> usize {
-        self.total_rows.saturating_sub(VIEWPORT_ROWS)
-    }
-
-    /// The anchor after `scroll`. Moving newer onto the newest rows follows the tail again.
-    pub fn scrolled(&self, scroll: TimelineScroll) -> TimelineAnchor {
-        let start = self.viewport_start();
-        let item = match scroll {
-            TimelineScroll::Older => start.saturating_sub(SCROLL_STEP),
-            TimelineScroll::Newer => start.saturating_add(SCROLL_STEP),
-            TimelineScroll::Latest => return TimelineAnchor::FollowTail,
-        };
-        if item < self.last_full() { TimelineAnchor::Pinned { item } } else { TimelineAnchor::FollowTail }
-    }
-
-    /// Whether `scroll` would move the window now.
-    fn can_scroll(&self, scroll: TimelineScroll) -> bool {
-        match scroll {
-            TimelineScroll::Older => self.viewport_start() > 0,
-            TimelineScroll::Newer => self.viewport_start() < self.last_full(),
-            TimelineScroll::Latest => !self.following_tail(),
-        }
-    }
-
-    /// Whether the history controls are shown: there is more than one window of rows, or the window
-    /// has left the tail.
-    const fn shows_history(&self) -> bool {
-        self.total_rows > VIEWPORT_ROWS || !self.following_tail()
-    }
-
     const fn running(&self) -> bool {
         matches!(self.execution, ExecutionView::Running)
     }
+
+    /// Whether the page only greets: there is no chat yet.
+    fn is_first(&self) -> bool {
+        self.session.is_none() && self.total_rows == 0 && self.sending.is_none()
+    }
+
+    /// The rows of the chat the page has.
+    pub fn rows(&self) -> Range<usize> {
+        self.first_row..self.first_row.saturating_add(self.timeline.len())
+    }
+
+    /// The rows the turns of the page begin with.
+    pub fn begin_turns(&self) -> impl Iterator<Item = &TimelineRowView> {
+        turns::starts(&self.timeline).map(|start| &self.timeline[start])
+    }
+
+    /// The row the part marked with the upper half of `index` stands in, and the number behind that.
+    fn pressed(&self, index: usize) -> Option<(&TimelineRowView, usize)> {
+        let number = index & turns::NUMBER;
+        let is_marked = |row: &&TimelineRowView| turns::mark(&row.part) == index - number;
+        self.timeline.iter().find(is_marked).map(|row| (row, number))
+    }
+
+    /// The anchor after `scroll`: it stays where it is if the page has no such turn.
+    pub fn scrolled(&self, scroll: TimelineScroll) -> TimelineAnchor {
+        match scroll {
+            TimelineScroll::Latest => TimelineAnchor::FollowTail,
+            TimelineScroll::Around(turn) => {
+                let start = turns::starts(&self.timeline).nth(turn);
+                start.map_or(self.anchor, |start| TimelineAnchor::Pinned { item: self.first_row + start })
+            }
+        }
+    }
 }
 
-/// A move of the timeline window the history controls ask for. The window is the host's to keep:
-/// it stores [`ViewProps::scrolled`] as the next [`ViewProps::anchor`].
+/// Where the user scrolled a chat to. The place is the host's to keep: it stores [`ViewProps::scrolled`] as the
+/// next [`ViewProps::anchor`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TimelineScroll {
-    /// Half a window towards the first message.
-    Older,
-    /// Half a window towards the newest message.
-    Newer,
-    /// Back to the newest message, following new ones again.
+    /// The turn at this index of those the page has is the first in view.
+    Around(usize),
+    /// The end is in view, and stays so when something is added.
     Latest,
-}
-
-impl TimelineScroll {
-    /// In the order the history controls show them.
-    pub const ALL: [TimelineScroll; 3] = [Self::Older, Self::Newer, Self::Latest];
-
-    const fn choice_key(self) -> &'static str {
-        match self {
-            Self::Older => "conversation/history-older",
-            Self::Newer => "conversation/history-newer",
-            Self::Latest => "conversation/history-latest",
-        }
-    }
-
-    const fn message(self) -> Message {
-        match self {
-            Self::Older => Message::ConversationHistoryOlder,
-            Self::Newer => Message::ConversationHistoryNewer,
-            Self::Latest => Message::ConversationHistoryLatest,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -600,6 +738,7 @@ pub enum FeatureAction {
     Stop,
     /// Check read-only whether the last send was accepted.
     ReconcileNow,
+    /// Send a queued follow-up at once, whatever the chat does now.
     SteerQueued(InboxItemId),
     /// Withdraw a queued follow-up before it is delivered.
     CancelQueued(InboxItemId),
@@ -660,578 +799,168 @@ pub enum FeatureAction {
     SubmitElicitation,
     /// Take the question back unanswered.
     CancelElicitation,
+    /// What the page has around the chat.
+    Page(PageAction),
 }
 
-/// The keys one mounted timeline row uses.
-struct SlotKeys {
-    row: &'static str,
-    header: &'static str,
-    provenance: &'static str,
-    risk: &'static str,
-    status: &'static str,
-    body: &'static str,
-    /// The buttons that open a figure of the answer by itself.
-    figures: &'static str,
-    detail: &'static str,
-    actions: &'static str,
-    /// The button that edits the message, and the command only it has.
-    edit: &'static str,
+/// What a press on the page asks for beside the chat itself: the models, the folders, the extensions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PageAction {
+    /// Open the list of models, or close it again.
+    ToggleModels,
+    SelectModel(ModelKey),
+    /// How much the model thinks; `None` leaves that to it.
+    SelectEffort(Option<ReasoningVariantId>),
+    /// Add models of someone else.
+    AddProvider,
+    /// Give this provider a key.
+    EnterKey(ProviderId),
+    /// Get the models that wait for that.
+    SignIn,
+    /// Get the models that wait for money.
+    OpenAccount,
+    TogglePlan,
+    /// Begin the next chat in this folder.
+    OpenFolder(CanonicalDirectory),
+    /// Ask the system for a folder to begin the next chat in.
+    ChooseFolder,
+    /// Name files of the folder in the message.
+    NameFiles,
+    OpenPlugins,
+    /// Read what was said in the chat again.
+    ReadAgain,
+    /// Take back every message that waits.
+    ClearQueue,
+    /// Say what the form still lacks.
+    NameMissing,
+    /// Open the file of the configuration that has no effect.
+    OpenConfiguration,
 }
 
-macro_rules! slot_keys {
-    ($($slot:literal)+) => {
-        [$(SlotKeys {
-            row: concat!("conversation/item-", $slot),
-            header: concat!("conversation/item-", $slot, ":header"),
-            provenance: concat!("conversation/item-", $slot, ":provenance"),
-            risk: concat!("conversation/item-", $slot, ":risk"),
-            status: concat!("conversation/item-", $slot, ":status"),
-            body: concat!("conversation/item-", $slot, ":body"),
-            figures: concat!("conversation/item-", $slot, ":figures"),
-            detail: concat!("conversation/item-", $slot, ":detail"),
-            actions: concat!("conversation/item-", $slot, ":actions"),
-            edit: concat!("conversation/item-", $slot, ":edit"),
-        },)+]
+/// Whether `card` is what is drawn for `approval` when that says itself what it is about.
+pub fn is_card_of(card: &Node, approval: &InlineApprovalView, catalog: &I18nCatalog) -> bool {
+    <&ApprovalDockCard>::try_from(card).is_ok_and(|card| *card == approval_card(approval, None, catalog))
+}
+
+/// The approval the engine or the application waits for.
+fn approval_card(
+    approval: &InlineApprovalView,
+    subject: Option<&ApprovalSubjectView>,
+    catalog: &I18nCatalog,
+) -> ApprovalDockCard {
+    let part = |part: &str| format!("{APPROVAL}:{part}");
+    let is_connection = subject.is_some_and(|subject| subject.does.is_none());
+    let card = match subject {
+        Some(_) if is_connection => ApprovalDockCard::new(APPROVAL, Message::ApprovalAskConnection),
+        Some(_) => ApprovalDockCard::new(APPROVAL, Message::ApprovalAsk),
+        None => ApprovalDockCard::new(APPROVAL, approval.title.clone()),
     };
-}
-
-const SLOTS: [SlotKeys; VIEWPORT_ROWS] = slot_keys!(
-    "00" "01" "02" "03" "04" "05" "06" "07" "08" "09" "10" "11"
-    "12" "13" "14" "15" "16" "17" "18" "19" "20" "21" "22" "23"
-);
-
-/// The keys of one composer attachment chip.
-struct ChipKeys {
-    name: &'static str,
-    status: &'static str,
-}
-
-macro_rules! chip_keys {
-    ($($chip:literal)+) => {
-        [$(ChipKeys {
-            name: concat!("conversation/chip-", $chip),
-            status: concat!("conversation/chip-", $chip, ":status"),
-        },)+]
-    };
-}
-
-const CHIPS: [ChipKeys; MAX_CHIPS] = chip_keys!("0" "1" "2" "3" "4" "5" "6" "7");
-
-const PREVIEW_BUTTON: ActionListButton =
-    ActionListButton { part: "open", message: Message::WorkspacePreviewLabel.key() };
-const STEER_BUTTON: ActionListButton =
-    ActionListButton { part: "steer", message: Message::ConversationSendSteer.key() };
-const CANCEL_BUTTON: ActionListButton =
-    ActionListButton { part: "cancel", message: Message::ConversationQueuedCancel.key() };
-/// The buttons each queued follow-up carries, in this order.
-const QUEUE_BUTTONS: [ActionListButton; 2] = [STEER_BUTTON, CANCEL_BUTTON];
-
-const REMOVE_BUTTON: ActionListButton =
-    ActionListButton { part: "remove", message: Message::ConversationRemoveAttachment.key() };
-
-const OPEN_CHAT_BUTTON: ActionListButton = ActionListButton { part: "open", message: Message::WorkspaceDiffOpen.key() };
-
-/// The button of a tool card that folds, by whether it is open now.
-const fn fold_button(open: bool) -> ActionListButton {
-    let message = if open { Message::ApprovalDismiss } else { Message::WorkspaceDiffOpen };
-    ActionListButton { part: "fold", message: message.key() }
-}
-
-const fn slot(position: usize) -> &'static SlotKeys {
-    &SLOTS[position % VIEWPORT_ROWS]
-}
-
-fn text_badge(key: &'static str, tone: Tone, text: &str) -> Node {
-    Node::Badge { key, tone, label: ChoiceLabel::Text(text.to_owned()) }
-}
-
-fn message_badge(key: &'static str, tone: Tone, message: Message) -> Node {
-    Node::Badge { key, tone, label: ChoiceLabel::Message(message.key()) }
-}
-
-/// The status badge of a chip, if its status has one.
-fn chip_status(key: &'static str, status: ChipStatus) -> Option<Node> {
-    match status {
-        ChipStatus::Plain => None,
-        ChipStatus::TranscriptFailed => Some(message_badge(key, Tone::Warning, Message::ConversationTranscriptFailed)),
-        ChipStatus::Reading => Some(message_badge(key, Tone::Info, Message::ConversationAttachmentLoading)),
-        ChipStatus::Transcribing => Some(message_badge(key, Tone::Info, Message::ConversationTranscriptLoading)),
-        ChipStatus::TranscriptReady => Some(message_badge(key, Tone::Success, Message::ConversationTranscriptReady)),
+    let card = card.icon(subject.map_or(IconName::Shield, |subject| subject.icon));
+    let mut about = Vec::new();
+    if let Some(subject) = subject {
+        let target = match subject.does {
+            Some(Message::ApprovalStartsTask) => catalog.filled(Message::ApprovalDelegatesTo, &subject.target),
+            _ => subject.target.clone(),
+        };
+        about.push(ApprovalTarget::new(part("target"), target).what(subject.does).into());
     }
-}
-
-const fn chip_tone(status: ChipStatus) -> Tone {
-    match status {
-        ChipStatus::TranscriptFailed => Tone::Warning,
-        ChipStatus::Plain | ChipStatus::Reading | ChipStatus::Transcribing | ChipStatus::TranscriptReady => {
-            Tone::Neutral
-        }
+    if !approval.scope_detail.is_empty() {
+        about.push(Text::new(part("scope"), approval.scope_detail.clone()).secondary().into());
     }
-}
-
-fn row_node(keys: &'static SlotKeys, item: &TimelineItemView, moving: bool) -> Node {
-    let text = |content: &str| Node::Text { key: keys.body, text: content.to_owned() };
-    let children = match item {
-        TimelineItemView::AssistantText { text: content, is_streaming } => {
-            vec![Markdown::new(keys.body, content).streaming(*is_streaming).opens(keys.figures).into()]
-        }
-        TimelineItemView::UserText { text: content, .. } => vec![
-            text(content),
-            Node::Button {
-                key: keys.edit,
-                message: Message::ConversationEditResend.key(),
-                command: keys.edit,
-                enabled: !moving,
-            },
-        ],
-        TimelineItemView::Reasoning { summary: content } | TimelineItemView::CompactionSummary { summary: content } => {
-            vec![text(content)]
-        }
-        TimelineItemView::ToolCard(card) => {
-            let mut badges = vec![
-                message_badge(keys.provenance, card.provenance.tone(), card.provenance.message()),
-                message_badge(keys.risk, risk_tone(card.risk), Message::risk(card.risk)),
-                message_badge(keys.status, card.status.tone(), card.status.message()),
-            ];
-            let mut rest = Vec::new();
-            match card.fold() {
-                Some(open) => rest.push(Node::ActionList {
-                    key: keys.actions,
-                    label_message: fold_button(open).message,
-                    buttons: vec![fold_button(open)],
-                    entries: vec![card.title.clone()],
-                    enabled: true,
-                }),
-                None => badges.push(text(&card.title)),
+    let from = subject.map(|subject| {
+        let (words, mark) = match &subject.from {
+            AskerView::Own(part) => (ChoiceLabel::from(*part), IconName::Monitor),
+            // The name does not stand alone: a connector may be called like the application.
+            AskerView::Connector(name) => {
+                (format!("{} · {name}", catalog.text(Message::StepOfConnector)).into(), IconName::Plug)
             }
-            if let Some(details) = card.details().filter(|_| card.fold() != Some(false)) {
-                rest.push(Node::Text { key: keys.detail, text: details.to_owned() });
-            }
-            rest.insert(0, Node::Row { key: keys.header, children: badges });
-            rest
-        }
-        TimelineItemView::Attachment(chip) => {
-            let mut children = vec![text_badge(keys.body, chip_tone(chip.status), &chip.name)];
-            children.extend(chip_status(keys.detail, chip.status));
-            children
-        }
-        TimelineItemView::Artifact { label, .. } => vec![Node::ActionList {
-            key: keys.actions,
-            label_message: Message::WorkspacePreviewLabel.key(),
-            buttons: vec![PREVIEW_BUTTON],
-            entries: vec![label.clone()],
-            enabled: true,
-        }],
-        TimelineItemView::TurnError { message } => vec![
-            message_badge(keys.header, Tone::Danger, Message::ConversationTurnError),
-            Node::Text { key: keys.detail, text: message.clone() },
-        ],
-    };
-    Node::Column { key: keys.row, children }
-}
-
-fn timeline_node(props: &ViewProps) -> Node {
-    let start = props.viewport_start();
-    let rows = props.timeline.iter().enumerate();
-    let items = rows.map(|(offset, item)| row_node(slot(start + offset), item, props.moving)).collect();
-    Node::VirtualList {
-        key: TIMELINE,
-        label_message: Message::ConversationTimelineLabel.key(),
-        total_count: props.total_rows,
-        viewport_start: start,
-        items,
-    }
-}
-
-fn history_node(props: &ViewProps) -> Option<Node> {
-    props.shows_history().then(|| Node::Listbox {
-        key: HISTORY,
-        message: Message::ConversationHistoryLabel.key(),
-        choices: TimelineScroll::ALL
-            .iter()
-            .map(|scroll| {
-                Choice::message(scroll.choice_key(), scroll.message().key(), false, props.can_scroll(*scroll))
-            })
-            .collect(),
-    })
-}
-
-fn attachments_node(props: &ViewProps) -> Option<Node> {
-    if props.attachments.is_empty() {
-        return None;
-    }
-    let mut children = Vec::new();
-    for (chip, keys) in props.attachments.iter().zip(CHIPS.iter()) {
-        children.push(text_badge(keys.name, chip_tone(chip.status), &chip.name));
-        children.extend(chip_status(keys.status, chip.status));
-    }
-    let hidden = props.attachments.len().saturating_sub(MAX_CHIPS);
-    if hidden > 0 {
-        children.push(Node::Text { key: MORE_ATTACHMENTS, text: format!("+{hidden}") });
-    }
-    Some(Node::Row { key: ATTACHMENTS, children })
-}
-
-/// The keys of one group of the open list.
-struct OfferKeys {
-    group: &'static str,
-    hint: &'static str,
-    lines: &'static str,
-}
-
-macro_rules! offer_keys {
-    ($($group:literal)+) => {
-        [$(OfferKeys {
-            group: concat!("conversation/offers-", $group),
-            hint: concat!("conversation/offers-", $group, ":hint"),
-            lines: concat!("conversation/offers-", $group, ":lines"),
-        },)+]
-    };
-}
-
-/// A list has five groups at most.
-const OFFER_GROUPS: [OfferKeys; 5] = offer_keys!("0" "1" "2" "3" "4");
-const PICK_BUTTON: ActionListButton = ActionListButton { part: "pick", message: Message::ComposerPick.key() };
-
-/// The key of the lines of the group at `index` of the open list.
-pub fn offer_lines(index: usize) -> Option<&'static str> {
-    OFFER_GROUPS.get(index).map(|keys| keys.lines)
-}
-
-fn offers_node(offers: &OffersView) -> Node {
-    let line = |line: &OfferLineView| match line.detail.as_str() {
-        "" => line.name.clone(),
-        detail => format!("{}  {detail}", line.name),
-    };
-    let mut children = Vec::new();
-    for (group, keys) in offers.groups.iter().zip(&OFFER_GROUPS) {
-        let mut listed = Vec::new();
-        listed.extend(group.hint.map(|hint| Node::Notice { key: keys.hint, message: hint.key() }));
-        if !group.lines.is_empty() {
-            listed.push(Node::ActionList {
-                key: keys.lines,
-                label_message: group.title.unwrap_or(Message::ComposerOffers).key(),
-                buttons: vec![PICK_BUTTON],
-                entries: group.lines.iter().map(line).collect(),
-                enabled: true,
-            });
-        }
-        children.push(match group.title {
-            Some(title) => Node::Section { key: keys.group, title_message: title.key(), children: listed },
-            None => Node::Column { key: keys.group, children: listed },
-        });
-    }
-    let marked = offers.groups.iter().flat_map(|group| &group.lines).nth(offers.marked);
-    children.push(match marked {
-        Some(marked) => Node::Text { key: OFFERS_MARKED, text: format!("↵ {}", marked.name) },
-        None => Node::Notice { key: OFFERS_NONE, message: Message::ComposerNoMatches.key() },
+            AskerView::ThirdParty => (Message::StepFromThirdParty.into(), IconName::Plug),
+            AskerView::Unknown => (Message::ApprovalAskerUnknown.into(), IconName::Info),
+        };
+        ApprovalProvenance::new(part("from"), words).mark(mark)
     });
-    Node::Column { key: OFFERS, children }
-}
-
-/// The attached files by name, each with its remove button.
-fn attached_files_node(props: &ViewProps) -> Option<Node> {
-    (!props.attachments.is_empty()).then(|| Node::ActionList {
-        key: ATTACHED_FILES,
-        label_message: Message::ConversationRemoveAttachment.key(),
-        buttons: vec![REMOVE_BUTTON],
-        entries: props.attachments.iter().map(|chip| chip.name.clone()).collect(),
-        enabled: true,
-    })
-}
-
-fn attach_node(props: &ViewProps) -> Node {
-    let field = Node::TextInput {
-        key: ATTACHMENT_INPUT,
-        label_message: Message::ConversationAttach.key(),
-        value: props.attachment_input.clone(),
-        placeholder_message: Message::ConversationAttach.key(),
-        editable: true,
-    };
-    let attach = Node::Button {
-        key: ATTACH,
-        message: Message::ConversationAttach.key(),
-        command: ATTACH_COMMAND,
-        enabled: props.can_attach(),
-    };
-    let choose = Node::Button {
-        key: CHOOSE_FILES,
-        message: Message::ComposerChooseFiles.key(),
-        command: CHOOSE_FILES_COMMAND,
-        enabled: true,
-    };
-    Node::Row { key: ATTACH_ROW, children: vec![field, attach, choose] }
-}
-
-fn button(command: Command, enabled: bool, key: &'static str) -> Node {
-    Node::Button { key, message: command.label().key(), command: command.id_str(), enabled }
-}
-
-fn dock_node(props: &ViewProps) -> Node {
-    let mut children = vec![button(Command::ConversationSend, props.can_send(), "conversation/send")];
-    if matches!(props.execution, ExecutionView::Running | ExecutionView::Stopping) {
-        let can_follow = props.can_send() && props.running();
-        children.push(button(Command::ConversationSendQueue, can_follow, "conversation/send-queue"));
-        children.push(button(Command::ConversationSendSteer, can_follow, "conversation/send-steer"));
-    }
-    if props.can_stop() || props.execution == ExecutionView::Stopping {
-        children.push(button(Command::ConversationStop, props.can_stop(), STOP));
-    }
-    if props.submission == SubmissionState::Reconciling {
-        children.push(button(Command::ConversationReconcile, true, "conversation/reconcile"));
-    }
-    Node::Row { key: DOCK, children }
+    let card = card
+        .risk(approval.risk)
+        .children(about)
+        .provenance(from.into_iter().map(Node::from).collect())
+        .deny(Command::ApprovalDeny)
+        .allow_once(Command::ApprovalAllowOnce)
+        .first();
+    if approval.allow_always { card.allow_always(Command::ApprovalAllowAlways) } else { card }
 }
 
 /// Says that the chat was taken back, what the next prompt does to the rest, and the way back to its end.
-fn checkpoint_node(props: &ViewProps) -> Option<Node> {
-    let checkpoint = props.checkpoint.as_ref()?;
-    let mut children = vec![Node::Notice { key: REVERTED, message: Message::ConversationReverted.key() }];
-    children.extend(checkpoint.detail.iter().map(|detail| Node::Text { key: REVERTED_DETAIL, text: detail.clone() }));
-    children.push(Node::Button {
-        key: UNDO_EDIT,
-        message: Message::ConversationRevertedUndo.key(),
-        command: UNDO_EDIT_COMMAND,
-        enabled: !props.moving,
-    });
-    Some(Node::Row { key: REVERTED_BAR, children })
-}
-
-/// The keys of one tier in the open selector.
-struct TierKeys {
-    choice: &'static str,
-    row: &'static str,
-    name: &'static str,
-    hint: &'static str,
-}
-
-macro_rules! tier_keys {
-    ($($tier:literal)+) => {
-        [$(TierKeys {
-            choice: concat!("conversation/tier-", $tier),
-            row: concat!("conversation/tier-", $tier, ":row"),
-            name: concat!("conversation/tier-", $tier, ":name"),
-            hint: concat!("conversation/tier-", $tier, ":hint"),
-        },)+]
-    };
-}
-
-/// In the order of [`PermissionTier::ALL`].
-const TIER_KEYS: [TierKeys; PermissionTier::ALL.len()] = tier_keys!("read-only" "ask" "auto" "unsandboxed");
-
-const fn tier_tone(tier: PermissionTier) -> Tone {
-    match tier {
-        PermissionTier::ReadOnly | PermissionTier::Ask | PermissionTier::Auto => Tone::Neutral,
-        PermissionTier::FullUnsandboxed => Tone::Danger,
+fn checkpoint_line(checkpoint: &CheckpointView, is_moving: bool) -> DockLine {
+    let undo = Button::ghost(UNDO_EDIT, Message::ConversationRevertedUndo).sm().press(UNDO_EDIT_COMMAND);
+    let line = DockLine::new(REVERTED, Message::ConversationReverted).action(undo.enabled(!is_moving));
+    match &checkpoint.detail {
+        Some(detail) => line.detail(REVERTED_DETAIL, detail.clone()),
+        None => line,
     }
 }
 
-/// The chat's tier next to the composer and, while the selector is open, every tier with what it does.
-fn tier_nodes(props: &ViewProps) -> Vec<Node> {
-    let mut bar = vec![Node::Button {
-        key: TIER_BUTTON,
-        message: Message::PermissionTierLabel.key(),
-        command: TIER_COMMAND,
-        enabled: true,
-    }];
-    bar.extend(props.tier.map(|tier| message_badge(TIER_BADGE, tier_tone(tier), Message::permission_tier(tier))));
-    let mut nodes = vec![Node::Row { key: TIER_BAR, children: bar }];
-    if props.choosing_tier {
-        let tiers = || PermissionTier::ALL.into_iter().zip(&TIER_KEYS);
-        nodes.push(Node::Listbox {
-            key: TIERS,
-            message: Message::PermissionTierLabel.key(),
-            choices: tiers()
-                .map(|(tier, keys)| {
-                    let name = Message::permission_tier(tier).key();
-                    Choice::message(keys.choice, name, props.tier == Some(tier), true)
-                })
-                .collect(),
-        });
-        nodes.extend(tiers().map(|(tier, keys)| Node::Row {
-            key: keys.row,
-            children: vec![
-                message_badge(keys.name, tier_tone(tier), Message::permission_tier(tier)),
-                Node::Notice { key: keys.hint, message: Message::permission_tier_hint(tier).key() },
-            ],
-        }));
-    }
-    if !props.os_sandbox {
-        nodes.push(Node::Notice { key: NO_OS_SANDBOX, message: Message::PermissionNoOsSandbox.key() });
-    }
-    nodes
-}
-
-/// The way to a new chat and, while it is open, the list of the past ones with its search.
-fn chats_nodes(props: &ViewProps) -> Vec<Node> {
-    let new = Node::Button {
-        key: NEW_CHAT,
-        message: Message::ConversationNew.key(),
-        command: NEW_CHAT_COMMAND,
-        enabled: props.session.is_some(),
-    };
-    let past = Node::Button {
-        key: CHATS_BUTTON,
-        message: Message::ConversationSessionsLabel.key(),
-        command: CHATS_COMMAND,
-        enabled: true,
-    };
-    let mut nodes = vec![Node::Row { key: CHATS_BAR, children: vec![new, past] }];
-    if let Some(chats) = &props.chats {
-        nodes.push(Node::TextInput {
-            key: CHAT_SEARCH,
-            label_message: Message::ConversationSessionsSearch.key(),
-            value: props.chat_query.clone(),
-            placeholder_message: Message::ConversationSessionsSearch.key(),
-            editable: true,
-        });
-        nodes.push(Node::ActionList {
-            key: CHATS,
-            label_message: Message::ConversationSessionsLabel.key(),
-            buttons: vec![OPEN_CHAT_BUTTON],
-            entries: chats.iter().map(|chat| chat.title.clone()).collect(),
-            enabled: true,
-        });
-        if props.chats_loading {
-            nodes.push(Node::Notice { key: CHATS_LOADING, message: Message::CommonLoading.key() });
+/// What stands in place of the messages while there are none.
+fn notice(props: &ViewProps) -> Option<ChatNotice> {
+    let name = props.title.clone().map_or(ChoiceLabel::from(Message::ConversationUntitled), ChoiceLabel::from);
+    Some(match props.history {
+        _ if !props.timeline.is_empty() || props.sending.is_some() => return None,
+        // What was said is about to arrive.
+        HistoryView::Known if props.newest.is_some() && props.checkpoint.is_none() => return None,
+        HistoryView::Known => ChatNotice::new("conversation/begins", name).hint(Message::ConversationEmptyHint),
+        HistoryView::Reading => ChatNotice::new("conversation/reading", Message::ConversationReading).busy(),
+        HistoryView::Unread => {
+            let unread = ChatNotice::new("conversation/unread", Message::ConversationUnread);
+            match props.execution {
+                // The composer says why, and has the button.
+                ExecutionView::Disconnected { pending_reconcile: false } => unread,
+                _ => unread.retry(READ_AGAIN, Message::ShellRetry, READ_AGAIN_COMMAND),
+            }
         }
-    }
-    nodes
+    })
 }
 
-/// Whether the open figures offer an export now.
-fn can_export(props: &ViewProps) -> bool {
-    props.info.as_ref().is_some_and(|info| !info.exporting)
-}
-
-/// Each name with what belongs to it, one to a line.
-fn lines(key: &'static str, of: &[(String, String)]) -> Node {
-    let lines: Vec<String> = of.iter().map(|(name, detail)| format!("{name}  {detail}")).collect();
-    Node::Text { key, text: lines.join("\n") }
-}
-
-/// How full the chat is and what it is as a whole, each with what is open of it.
-fn record_nodes(props: &ViewProps) -> Vec<Node> {
-    let own = |key, message: Message, command, enabled| Node::Button { key, message: message.key(), command, enabled };
-    let mut bar = Vec::new();
-    if let Some(context) = &props.context {
-        let percent = context.percent.map(|percent| format!("{percent}%  ")).unwrap_or_default();
-        bar.push(own(CONTEXT_BUTTON, Message::ContextUsed, CONTEXT_COMMAND, true));
-        bar.push(Node::Text { key: CONTEXT_AMOUNT, text: format!("{percent}{}", context.amount) });
-    }
-    if props.session.is_some() {
-        bar.push(own(INFO_BUTTON, Message::ChatInfo, INFO_COMMAND, true));
-    }
-    if bar.is_empty() {
-        return Vec::new();
-    }
-    let mut nodes = vec![Node::Row { key: RECORD_BAR, children: bar }];
-    if let Some(detail) = props.context.as_ref().and_then(|context| context.detail.as_ref()) {
-        let mut children = vec![lines(CONTEXT_GROUPS, &detail.groups)];
-        if !detail.sources.is_empty() {
-            children.push(lines(CONTEXT_SOURCES, &detail.sources));
-        }
-        children.push(own(COMPACT, Message::ContextCompact, COMPACT_COMMAND, detail.can_compact));
-        nodes.push(Node::Section { key: CONTEXT_DETAIL, title_message: Message::ContextFilling.key(), children });
-    }
-    if let Some(info) = &props.info {
-        let mut children = vec![match &info.figures {
-            None => Node::Notice { key: INFO_FIGURES, message: Message::CommonLoading.key() },
-            Some(Ok(figures)) => lines(INFO_FIGURES, figures),
-            Some(Err(why)) => Node::Notice { key: INFO_FIGURES, message: why.key() },
-        }];
-        let exports = vec![
-            own(EXPORT_MARKDOWN, Message::ChatExportMarkdown, EXPORT_MARKDOWN_COMMAND, !info.exporting),
-            own(EXPORT_JSON, Message::ChatExportJson, EXPORT_JSON_COMMAND, !info.exporting),
-        ];
-        children.push(Node::Row { key: EXPORT_BAR, children: exports });
-        children.extend(info.exported.iter().map(|to| Node::Text { key: EXPORTED, text: to.clone() }));
-        nodes.push(Node::Section { key: INFO_DETAIL, title_message: Message::ChatInfo.key(), children });
-    }
-    nodes
+fn unconfigured() -> Banner {
+    let open = Button::new("home/configuration-open", Message::ConfigurationOpen).sm().press(CONFIGURATION_COMMAND);
+    Banner::new(CONFIGURATION, Tone::Warning, Message::ConfigurationNotInEffect).actions(nodes![open])
 }
 
 pub fn view(props: &ViewProps) -> Node {
-    let mut children = chats_nodes(props);
-    children.push(timeline_node(props));
-    children.extend(history_node(props));
-    match props.execution {
-        ExecutionView::Running => {
-            let message = props.held_up_by.unwrap_or(Message::ConversationStreaming).key();
-            children.push(Node::Notice { key: "conversation/streaming", message });
-        }
-        ExecutionView::Disconnected { pending_reconcile: true } => {
-            children.push(Node::Notice { key: "conversation/syncing", message: Message::CommonLoading.key() });
-        }
-        ExecutionView::Idle | ExecutionView::Stopping | ExecutionView::Disconnected { pending_reconcile: false } => {}
+    let catalog = I18nCatalog::new(props.locale);
+    let composer = nodes![composer::node(props, &catalog)];
+    let question = props.elicitation.as_ref().map(elicitation::node);
+    let approval = props.approval.as_ref();
+    let approval = approval.map(|asked| approval_card(asked, props.approval_subject.as_ref(), &catalog).into());
+    let checkpoint = props.checkpoint.as_ref().map(|checkpoint| checkpoint_line(checkpoint, props.moving).into());
+    let cards: Vec<Node> = [approval, question, checkpoint].into_iter().flatten().collect();
+    if props.is_first() {
+        let page = ChatPage::first(ROOT, Message::HomeGreeting).cards(cards).composer(composer);
+        return if props.is_unconfigured { page.notice(nodes![unconfigured()]).into() } else { page.into() };
     }
-    if !props.queued.is_empty() {
-        children.push(Node::ActionList {
-            key: QUEUE,
-            label_message: Message::ConversationQueued.key(),
-            buttons: QUEUE_BUTTONS.to_vec(),
-            entries: props.queued.iter().map(|queued| queued.text.clone()).collect(),
-            enabled: true,
-        });
-    }
-    children.extend(checkpoint_node(props));
-    if let Some(approval) = &props.approval {
-        children.push(Node::ApprovalBanner {
-            key: APPROVAL,
-            title: approval.title.clone(),
-            scope_detail: approval.scope_detail.clone(),
-            risk: approval.risk,
-            allow_once_cmd: Command::ApprovalAllowOnce.id_str(),
-            allow_always_cmd: approval.allow_always.then_some(Command::ApprovalAllowAlways.id_str()),
-            deny_cmd: Command::ApprovalDeny.id_str(),
-        });
-    }
-    children.extend(props.elicitation.as_ref().map(elicitation::node));
-    match props.submission {
-        SubmissionState::Reconciling => children
-            .push(Node::Notice { key: "conversation/reconciling", message: Message::ConversationReconciling.key() }),
-        SubmissionState::Refused => {
-            children.push(Node::Alert { key: "conversation/rejected", message: Message::ConversationRejected.key() });
-        }
-        SubmissionState::Held => {
-            children.push(Node::Notice { key: HELD, message: Message::ConversationHeld.key() });
-        }
-        SubmissionState::Follows => {
-            children.push(Node::Notice { key: HELD, message: Message::ConversationFollows.key() });
-        }
-        SubmissionState::Idle | SubmissionState::Sending => {}
-    }
-    children.extend(attachments_node(props));
-    children.extend(attached_files_node(props));
-    children.extend(comments::node(&props.comments));
-    children.push(attach_node(props));
-    children.extend(props.offers.as_ref().map(offers_node));
-    children.push(Node::Textbox {
-        key: COMPOSER,
-        message: Message::ConversationComposerLabel.key(),
-        value: props.draft.clone(),
-        preedit: props.preedit.clone(),
-    });
-    children.extend(tier_nodes(props));
-    children.extend(record_nodes(props));
-    children.push(dock_node(props));
-    Node::Column { key: ROOT, children }
+    let rows = props.rows();
+    let id = props.session.as_ref().map(ToString::to_string).unwrap_or_default();
+    ChatPage::chat(ROOT, id, Message::ConversationTimelineLabel)
+        .more(rows.start > 0, rows.end < props.total_rows)
+        .around(TURNS)
+        .latest(LATEST_COMMAND)
+        .newest(props.newest.clone())
+        .foot(Message::ComposerDisclaimer)
+        .notice(notice(props).into_iter().map(Node::from).collect())
+        .turns(turns::nodes(props, &catalog))
+        .cards(cards)
+        .composer(composer)
+        .into()
 }
 
-/// The row in view whose keys `are` the ones looked for.
-fn mounted(props: &ViewProps, are: impl Fn(&SlotKeys) -> bool) -> Option<&TimelineItemView> {
-    let start = props.viewport_start();
-    props.timeline.iter().enumerate().find(|(offset, _)| are(slot(start + offset))).map(|(_, item)| item)
-}
-
-/// The page action a press asks for, judged against the props it was drawn from. A press the
+/// The action a press asks for, judged against the props it was drawn from. A press the
 /// page would not offer now (a disabled control, a gone row) asks for nothing.
 pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureAction> {
     if let Some(action) = props.elicitation.as_ref().and_then(|asked| elicitation::intent_action(asked, intent)) {
         return Some(action);
     }
+    if let Some(action) = page_action(props, intent) {
+        return Some(FeatureAction::Page(action));
+    }
     match intent {
-        UiIntent::Command(ATTACH_COMMAND) => props.can_attach().then_some(FeatureAction::Attach),
         UiIntent::Command(CHOOSE_FILES_COMMAND) => Some(FeatureAction::ChooseFiles),
         UiIntent::Command(CONTEXT_COMMAND) => props.context.as_ref().map(|_| FeatureAction::ToggleContext),
         UiIntent::Command(COMPACT_COMMAND) => {
@@ -1239,21 +968,13 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
             detail.can_compact.then_some(FeatureAction::Compact)
         }
         UiIntent::Command(INFO_COMMAND) => props.session.as_ref().map(|_| FeatureAction::ToggleInfo),
-        UiIntent::Command(EXPORT_MARKDOWN_COMMAND) => can_export(props).then_some(FeatureAction::ExportMarkdown),
-        UiIntent::Command(EXPORT_JSON_COMMAND) => can_export(props).then_some(FeatureAction::ExportJson),
+        UiIntent::Command(EXPORT_MARKDOWN_COMMAND) => {
+            record::can_export(props).then_some(FeatureAction::ExportMarkdown)
+        }
+        UiIntent::Command(EXPORT_JSON_COMMAND) => record::can_export(props).then_some(FeatureAction::ExportJson),
         UiIntent::Command(TIER_COMMAND) => Some(FeatureAction::ToggleTiers),
-        UiIntent::Command(NEW_CHAT_COMMAND) => props.session.as_ref().map(|_| FeatureAction::NewChat),
-        UiIntent::Command(CHATS_COMMAND) => Some(FeatureAction::ToggleChats),
         UiIntent::Command(UNDO_EDIT_COMMAND) => {
             (props.checkpoint.is_some() && !props.moving).then_some(FeatureAction::UndoEdit)
-        }
-        UiIntent::Command(command) if SLOTS.iter().any(|keys| keys.edit == command) => {
-            match mounted(props, |keys| keys.edit == command)? {
-                TimelineItemView::UserText { message, .. } if !props.moving => {
-                    Some(FeatureAction::EditMessage(message.clone()))
-                }
-                _ => None,
-            }
         }
         UiIntent::Command(_) => match intent.command()? {
             Command::ConversationSend => props.can_send().then_some(FeatureAction::Send),
@@ -1280,69 +1001,89 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
             }
             _ => None,
         },
-        UiIntent::Choose { listbox, index } if listbox == QUEUE => {
-            let queued = props.queued.get(index / QUEUE_BUTTONS.len())?;
-            if index % QUEUE_BUTTONS.len() == 0 {
-                (props.running() && queued.delivery == PromptDelivery::Queue)
-                    .then(|| FeatureAction::SteerQueued(queued.id.clone()))
+        UiIntent::Choose { listbox: QUEUE, index } => {
+            let queued = props.queued.get(index / 2)?;
+            Some(if index % 2 == 0 {
+                FeatureAction::SteerQueued(queued.id.clone())
             } else {
-                Some(FeatureAction::CancelQueued(queued.id.clone()))
-            }
+                FeatureAction::CancelQueued(queued.id.clone())
+            })
         }
-        UiIntent::Choose { listbox, index } if OFFER_GROUPS.iter().any(|keys| keys.lines == listbox) => {
-            let groups = &props.offers.as_ref()?.groups;
-            let at = OFFER_GROUPS.iter().position(|keys| keys.lines == listbox)?;
-            groups.get(at)?.lines.get(index).filter(|line| line.enabled)?;
-            let before: usize = groups.iter().take(at).map(|group| group.lines.len()).sum();
-            Some(FeatureAction::PickOffer(before + index))
+        UiIntent::Choose { listbox: OFFERS, index } => {
+            let mut lines = props.offers.as_ref()?.groups.iter().flat_map(|group| &group.lines);
+            lines.nth(index).filter(|line| line.enabled).map(|_| FeatureAction::PickOffer(index))
         }
         UiIntent::Choose { listbox: ATTACHED_FILES, index } => {
             (index < props.attachments.len()).then_some(FeatureAction::RemoveAttachment(index))
         }
         UiIntent::Choose { listbox: COMMENTS, .. } => comments::intent_action(&props.comments, intent),
         UiIntent::Choose { listbox: TIERS, index } => {
-            let tier = PermissionTier::ALL.get(index).copied();
-            tier.filter(|_| props.choosing_tier).map(FeatureAction::SelectTier)
+            PermissionTier::ALL.get(index).copied().map(FeatureAction::SelectTier)
         }
-        UiIntent::Choose { listbox: CHATS, index } => {
-            props.chats.as_ref()?.get(index).map(|chat| FeatureAction::OpenChat(chat.session.clone()))
-        }
-        // History controls move the window, which is not a page action (see `scroll_intent`).
-        UiIntent::Choose { listbox, .. } if listbox == HISTORY => None,
-        UiIntent::Choose { listbox, index } if SLOTS.iter().any(|keys| keys.figures == listbox) => {
-            let TimelineItemView::AssistantText { text, .. } = mounted(props, |keys| keys.figures == listbox)? else {
-                return None;
-            };
-            markdown_block(text, index).map(|(info, source)| FeatureAction::OpenBlock { info, source })
-        }
-        UiIntent::Choose { listbox, index } => {
-            match mounted(props, |keys| [keys.body, keys.actions].contains(&listbox))? {
-                TimelineItemView::AssistantText { text, .. } => markdown_link(text, index).map(FeatureAction::OpenLink),
-                TimelineItemView::Artifact { preview, .. } if index == 0 => {
-                    Some(FeatureAction::OpenPreview(preview.clone()))
-                }
-                TimelineItemView::ToolCard(card) if index == 0 => {
-                    card.fold().map(|_| FeatureAction::ToggleToolCard(card.part.clone()))
-                }
-                _ => None,
+        UiIntent::Choose { listbox: EDIT, index } => match props.pressed(index)? {
+            (TimelineRowView { message, item: TimelineItemView::UserText { .. }, .. }, _) if !props.moving => {
+                Some(FeatureAction::EditMessage(message.clone()))
             }
+            _ => None,
+        },
+        UiIntent::Choose { listbox: STEPS, index } => match props.pressed(index)? {
+            (TimelineRowView { part, item: TimelineItemView::ToolCard(card), .. }, _) => {
+                card.expanded.map(|_| FeatureAction::ToggleToolCard(part.clone()))
+            }
+            _ => None,
+        },
+        UiIntent::Choose { listbox: listbox @ (LINKS | FIGURES), index } => {
+            let (row, number) = props.pressed(index)?;
+            let text = match &row.item {
+                TimelineItemView::AssistantText { text, .. } => text,
+                TimelineItemView::CompactionSummary { summary } => summary,
+                _ => return None,
+            };
+            if listbox == LINKS {
+                return markdown_link(text, number).map(FeatureAction::OpenLink);
+            }
+            markdown_block(text, number).map(|(info, source)| FeatureAction::OpenBlock { info, source })
         }
-        UiIntent::Placed { .. } | UiIntent::Terminal { .. } | UiIntent::Diff { .. } => None,
+        UiIntent::Choose { listbox: FILES, index } => match &props.pressed(index)?.0.item {
+            TimelineItemView::Artifact { preview, .. } => Some(FeatureAction::OpenPreview(preview.clone())),
+            _ => None,
+        },
+        // Where the user scrolled is no action of the page (see `scroll_intent`).
+        UiIntent::Choose { .. } | UiIntent::Placed { .. } | UiIntent::Terminal { .. } | UiIntent::Diff { .. } => None,
     }
 }
 
-/// The window move a press on the history controls asks for, judged against the props it was drawn
-/// from: a control the page does not show or has disabled asks for nothing.
+/// What a press asks for beside the chat itself.
+fn page_action(props: &ViewProps, intent: UiIntent) -> Option<PageAction> {
+    if let Some(action) = models::intent_action(&props.models, intent) {
+        return Some(action);
+    }
+    match intent {
+        UiIntent::Command(PLAN_COMMAND) => {
+            (props.plan.is_on || props.plan.locked.is_none()).then_some(PageAction::TogglePlan)
+        }
+        UiIntent::Command(CHOOSE_FOLDER_COMMAND) => Some(PageAction::ChooseFolder),
+        UiIntent::Command(NAME_FILES_COMMAND) => Some(PageAction::NameFiles),
+        UiIntent::Command(PLUGINS_COMMAND) => Some(PageAction::OpenPlugins),
+        UiIntent::Command(READ_AGAIN_COMMAND) => Some(PageAction::ReadAgain),
+        UiIntent::Command(CLEAR_QUEUE_COMMAND) => Some(PageAction::ClearQueue),
+        UiIntent::Command(CONFIGURATION_COMMAND) => props.is_unconfigured.then_some(PageAction::OpenConfiguration),
+        // A chat stays in its folder.
+        UiIntent::Choose { listbox: FOLDERS, index } if props.is_first() => {
+            props.folders.get(index).map(|entry| PageAction::OpenFolder(entry.folder.clone()))
+        }
+        _ => None,
+    }
+}
+
+/// Where the user scrolled the chat to, if `intent` says so.
 pub fn scroll_intent(props: &ViewProps, intent: UiIntent) -> Option<TimelineScroll> {
     match intent {
-        UiIntent::Choose { listbox, index } if listbox == HISTORY && props.shows_history() => {
-            TimelineScroll::ALL.get(index).copied().filter(|scroll| props.can_scroll(*scroll))
+        UiIntent::Command(LATEST_COMMAND) => Some(TimelineScroll::Latest),
+        UiIntent::Choose { listbox: TURNS, index } => {
+            turns::starts(&props.timeline).nth(index).map(|_| TimelineScroll::Around(index))
         }
-        UiIntent::Choose { .. }
-        | UiIntent::Command(_)
-        | UiIntent::Placed { .. }
-        | UiIntent::Terminal { .. }
-        | UiIntent::Diff { .. } => None,
+        _ => None,
     }
 }
 

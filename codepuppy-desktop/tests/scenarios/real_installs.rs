@@ -42,12 +42,13 @@ use candidate::*;
 use codepuppy_contracts::entities::SessionId;
 use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_contracts::permissions::PermissionTier;
+use codepuppy_desktop::bindings::sidebar::NEW_CHAT_KEY;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_session::timeline::ExecutionStatus;
 use codepuppy_ui::Locale;
 use codepuppy_ui::host::{Env, Key, Mods, Runtime};
 use entrypoints::*;
-use feature_conversation::{COMPOSER, TIER_BUTTON};
+use feature_conversation::COMPOSER;
 use feature_workspace::{TERMINAL_SCREEN_KEY, WorkspaceTab};
 use production::CountingKeys;
 use serde::{Deserialize, Serialize};
@@ -343,7 +344,7 @@ fn in_the_application(computer: &Computer, uses: impl FnOnce(&mut Run<'_>)) {
     press(&mut run.rt, "workspace/open-folder");
     run.wait("the folder", |rt| rail::lists(rt, "notes.txt"));
     go(&mut run.rt, Surface::Conversation);
-    run.choose_tier(PermissionTier::Auto);
+    choose_tier(&mut run.rt, PermissionTier::Auto);
     uses(&mut run);
     let report = run.host.shutdown(Duration::from_secs(20));
     assert_eq!(report.owned_children_remaining, 0, "{report:?}");
@@ -415,20 +416,9 @@ impl Run<'_> {
         }
     }
 
-    fn choose_tier(&mut self, tier: PermissionTier) {
-        let choice = match tier {
-            PermissionTier::ReadOnly => "conversation/tier-read-only",
-            PermissionTier::Ask => "conversation/tier-ask",
-            PermissionTier::Auto => "conversation/tier-auto",
-            PermissionTier::FullUnsandboxed => "conversation/tier-unsandboxed",
-        };
-        press(&mut self.rt, TIER_BUTTON);
-        press(&mut self.rt, choice);
-    }
-
     fn begins_a_chat(&mut self) {
-        press(&mut self.rt, "conversation/new");
-        self.choose_tier(PermissionTier::Auto);
+        press(&mut self.rt, NEW_CHAT_KEY);
+        choose_tier(&mut self.rt, PermissionTier::Auto);
     }
 
     fn told(&self) -> String {

@@ -7,7 +7,7 @@ use codepuppy_contracts::primitives::AmbiguousCause;
 use codepuppy_contracts::session::{DefiniteSendError, PromptAdmission};
 
 use super::{ScriptedEngine, ambiguous, definite, dir, key, session};
-use crate::composer::{Mention, Mentioned, Picked, Then};
+use crate::composer::{CallKind, Mention, Mentioned, Picked, Then};
 use crate::prompt::PromptOrigin;
 use crate::service::{PromptReceipt, SessionService, SubmitOutcome};
 use crate::{AttachmentRef, Command, DraftKey, ReconcileOutcome, UnsentTexts};
@@ -333,6 +333,14 @@ fn a_text_that_is_there_again_still_mentions_what_was_picked_for_it() {
         assert_eq!(shown(&mut sessions, &chat), "see @b.md ");
         assert_eq!(sessions.snapshot().drafts[&chat].mentions, [file("b.md")]);
     }
+    // So does what it calls, of which there may be another one of the name.
+    let called = Mention { written: String::from("/review"), of: Mentioned::Called { kind: CallKind::Command } };
+    let picked = Picked { text: String::from("/review "), mention: Some(called.clone()), then: Then::Type };
+    before.apply(Command::PickOffer { key: chat.clone(), picked }).unwrap();
+    write(&mut before, &chat, "/review the plan");
+    let mut sessions = run_with(kept(&before));
+    assert_eq!(shown(&mut sessions, &chat), "/review the plan");
+    assert_eq!(sessions.snapshot().drafts[&chat].mentions, [called]);
 }
 
 #[test]

@@ -1622,6 +1622,119 @@ fn a_starting_engine_is_answered_from_what_production_holds() {
     assert_eq!(processes_of(&entry), 0);
 }
 
+/// Code of a plugin that does not return, in a real engine process: nothing in there hears that it is to stop, and the
+/// whole process stands still. The host ends it, holds the plugin back it was loading, and the next prompt runs in
+/// another engine.
+#[test]
+fn an_engine_process_that_hangs_in_the_code_of_a_plugin_is_ended_and_the_chat_goes_on_in_another() {
+    let (root, outside) = (TempRoot::new("g6-hangs", BuildChannel::Dev), Outside::new(CountingEngine::managed()));
+    let folder = std::fs::canonicalize(&outside.folder.path).unwrap();
+    let (guard, runtime_digest) = (host_code("guard"), Sha256Digest::hash_bytes(b"guard runtime"));
+    // It gives a sign of life every tenth of a second and loads the plugin once the folder is there to say so.
+    let begin = json!({
+        "type": "host-code.begin", "requestId": "begin-1", "packageId": guard["id"], "scopeKey": "",
+        "entryId": PLUGIN_ENTRY, "directory": folder,
+        "digest": { "kind": "pinned", "runtimeDigest": prefixed(&runtime_digest) },
+    });
+    let (entry, go, hangs) = (folder.join("engine.mjs"), folder.join("go"), folder.join("hangs"));
+    let fixture = "../../crates/codepuppy-engine/src/managed/fixtures/protocol-engine.mjs";
+    let script = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(fixture)).unwrap();
+    let beat = r#"port.postMessage({ type: "engine.heartbeat", refusals: [] })"#;
+    assert_eq!(script.matches(beat).count(), 1);
+    let loads = format!(
+        r#"{beat}
+        const {{ existsSync, unlinkSync, writeFileSync }} = await import("node:fs")
+        setInterval(() => {beat}, 100)
+        setInterval(() => {{
+          if (!existsSync({go:?})) return
+          unlinkSync({go:?})
+          waiting.push({{ left: 1, received: [], answers: {{ resolve: ({{ received }}) => {{
+            if (!received[0].result.ok) return
+            writeFileSync({hangs:?}, "")
+            for (;;);
+          }} }} }})
+          port.postMessage({begin})
+        }}, 5)"#
+    );
+    let script = script.replace(beat, &loads);
+    let opening = "return server.listen(message.port, message.hostname, () => {";
+    assert_eq!(script.matches(opening).count(), 1);
+    std::fs::write(&entry, script.replace(opening, &opening.replace("() =>", "async () =>"))).unwrap();
+    let install_of = EngineInstall {
+        runtime: node(),
+        entry: entry.clone(),
+        fence_addon: entry.clone(),
+        ext_plugin: None,
+        office_manifest: folder.join("office-tools.json"),
+    };
+    let config = ManagedEngineConfig {
+        install: install_of,
+        home: Some(folder.join("home")),
+        limits: ManagedLimits::DEFAULT,
+        memory_inject_disabled: false,
+    };
+    let roots = EngineStorageRoots::IsolatedUnderDataRoot;
+    let instance = root.claim();
+    let activator =
+        Arc::new(ManagedEngineActivator::new(&root.layout(), &roots, config, instance.ownership()).unwrap());
+    let seams = HostSeams { engine: Some(activator.clone()), ..outside.seams() };
+    let composed =
+        compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams, instance).unwrap();
+    let host = composed.desktop_host(outside.config());
+    let (window, _rt) = open_drawn(&host, Surface::Models);
+    poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+    host.install_package(&install(&guard, false, true)).unwrap();
+    let published = std::fs::read(root.compose().runtime_snapshot.path()).unwrap();
+    let published: Value = serde_json::from_slice(&published).unwrap();
+    let load_target = Path::new(published["packages"][0]["entries"][0]["hostCode"]["loadTarget"].as_str().unwrap());
+    std::fs::create_dir_all(load_target).unwrap();
+    std::fs::write(load_target.join("server.mjs"), "export default async () => ({})").unwrap();
+    save_own_key(&host, "sk-own");
+    host.models_action(window, ModelsAction::Select(model_key(ModelSource::Byok, BYOK, "deepseek-chat"))).unwrap();
+    press_send(&host, window, "hello engine");
+    host.flush_background();
+    assert_eq!(host.draft(window), "", "{:?}", host.job_error(window));
+    let engine = activator.process(EnginePurpose::Interactive).unwrap();
+
+    // The time of the host is the test's: a sign of life of the process may come at any look.
+    let looks = |times: u32| {
+        for _ in 0..times {
+            outside.clock.advance_millis(5_000);
+            host.poll_background();
+        }
+    };
+    for _ in 0..20 {
+        let before = engine.heartbeats();
+        poll_until(&host, "a sign of life", |_| engine.heartbeats() > before);
+        looks(1);
+    }
+    assert_eq!((engine.state(), processes_of(&entry)), (RuntimeState::Ready, 1), "an engine that lives is left alone");
+    std::fs::write(&go, "").unwrap();
+    poll_until(&host, "the plugin that does not return", |_| hangs.exists());
+    let silent = engine.heartbeats();
+    looks(5);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!((engine.heartbeats(), processes_of(&entry)), (silent, 1));
+    looks(2);
+    poll_until(&host, "the end of the process", |_| processes_of(&entry) == 0);
+    let guard = pid("acme:guard");
+    poll_until(&host, "the plugin that is held back", |host| {
+        matches!(host.package_state(&guard, &InstallScope::Global), Some(PackageRuntimeState::Quarantined(_)))
+    });
+
+    press_send(&host, window, "go on");
+    host.flush_background();
+    assert_eq!((host.draft(window).as_str(), processes_of(&entry)), ("", 1), "{:?}", host.job_error(window));
+    let next = activator.process(EnginePurpose::Interactive).unwrap();
+    assert_ne!(next.pid(), engine.pid());
+    std::fs::write(&go, "").unwrap();
+    poll_until(&host, "the answer to the load", |_| !go.exists());
+    let before = next.heartbeats();
+    poll_until(&host, "the engine that goes on", |_| next.heartbeats() > before + 3);
+    assert_eq!(host.shutdown(Duration::from_secs(20)).owned_children_remaining, 0);
+    assert_eq!(processes_of(&entry), 0);
+}
+
 /// The server that speaks the engine's protocol, where the turn of a prompt "take your time" ends once
 /// the file `go` is there. It prints the last letters of every key it is started with or handed later.
 fn patient_engine(go: &Path) -> String {
@@ -2045,7 +2158,8 @@ fn an_engine_leaves_through_production_with_its_own_credential_and_the_user_is_a
 }
 
 /// What a connector may reach every command may, so a connector opens a way only as long as it is on and somebody
-/// works in its project.
+/// works in its project. A connection from before is no way around that (scene `pooled`, net:AC-18); one to a site the
+/// user allowed does not depend on any connector.
 #[test]
 fn a_connector_opens_the_way_to_its_service_only_while_it_is_on_and_its_project_is_open() {
     let (root, outside) = (TempRoot::new("g6-ways", BuildChannel::Dev), Outside::new(CountingEngine::managed()));
@@ -2059,7 +2173,7 @@ fn a_connector_opens_the_way_to_its_service_only_while_it_is_on_and_its_project_
         compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams, root.claim()).unwrap();
     let egress = composed.environment.egress.clone().unwrap();
     let host = composed.desktop_host(outside.config());
-    let (window, _rt) = open_drawn(&host, Surface::Conversation);
+    let (window, mut rt) = open_drawn(&host, Surface::Conversation);
     poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
     host.open_chat_session(window, Some(SessionId::new("ses_net").unwrap())).unwrap();
     let out = egress.terminals_way_out().unwrap().unwrap();
@@ -2068,24 +2182,49 @@ fn a_connector_opens_the_way_to_its_service_only_while_it_is_on_and_its_project_
         host.poll_background();
         proxied(&mut connect(&out, authority), &dialer) == "HTTP/1.1 200"
     };
+    // A command can keep its connection for as long as it likes and use it again.
+    let keeps = |authority: &str| {
+        let mut client = connect(&out, authority);
+        assert_eq!(proxied(&mut client, &dialer), "HTTP/1.1 200");
+        client
+    };
+    let ends_within = |client: &mut TcpStream, seconds: u64| {
+        client.set_read_timeout(Some(Duration::from_secs(seconds))).unwrap();
+        let ended = client.read_to_end(&mut Vec::new());
+        ended.err().is_none_or(|error| error.kind() == std::io::ErrorKind::ConnectionReset)
+    };
     let act = |action: CustomizationAction| {
         host.customization_action(window, action).unwrap();
         poll_until(&host, "it is done", |host| host.pending_background_jobs() == 0);
     };
 
+    // The user allowed this one for a command, before there was a connector for the same service.
+    let crm = "crm.example.test:443";
+    let mut allowed = connect(&out, crm);
+    poll_until(&host, "the card of the held connection", |host| host.pending_approvals().len() == 1);
+    refresh(&mut rt);
+    host.conversation_action(window, ConversationAction::AnswerApproval(ApprovalAnswer::AllowOnce)).unwrap();
+    assert_eq!(proxied(&mut allowed, &dialer), "HTTP/1.1 200");
+    let (of_crm, _) = install_connector(&host, window, ("crm", "https://crm.example.test/mcp"), None);
+
     let (item, part) = install_connector(&host, window, ("notes", "https://192.168.1.50:8443/mcp"), None);
-    let notes = "192.168.1.50:8443";
-    assert!(reaches(notes), "it is on");
+    install_connector(&host, window, ("mail", "https://192.168.1.70:8443/mcp"), None);
+    let (notes, mut mail) = ("192.168.1.50:8443", keeps("192.168.1.70:8443"));
+    let mut kept = keeps(notes);
     act(CustomizationAction::ToggleEnabled { item: item.clone(), enabled: false });
     assert!(!reaches(notes), "its package is off");
+    assert!(ends_within(&mut kept, 5), "nor over a connection from before");
     act(CustomizationAction::ToggleEnabled { item: item.clone(), enabled: true });
-    assert!(reaches(notes), "it is on again");
+    let mut kept = keeps(notes);
     act(CustomizationAction::TogglePart { item: item.clone(), part: part.clone(), enabled: false });
-    assert!(!reaches(notes), "it is off by itself");
+    assert!(!reaches(notes) && ends_within(&mut kept, 5), "it is off by itself");
     act(CustomizationAction::TogglePart { item: item.clone(), part, enabled: true });
-    assert!(reaches(notes));
+    let mut kept = keeps(notes);
     act(CustomizationAction::Uninstall(item));
-    assert!(!reaches(notes), "it is gone");
+    assert!(!reaches(notes) && ends_within(&mut kept, 5), "it is gone");
+    assert!(!ends_within(&mut mail, 1), "the other one goes on");
+    act(CustomizationAction::Uninstall(of_crm));
+    assert!(!ends_within(&mut allowed, 1) && reaches(crm), "the user allowed the site itself");
 
     let (project, directory) = {
         let [open] = &host.workspaces_snapshot().open[..] else { panic!("one folder is open") };
@@ -2095,7 +2234,7 @@ fn a_connector_opens_the_way_to_its_service_only_while_it_is_on_and_its_project_
     let shop = "192.168.1.60:8443";
     assert!(!reaches(shop), "nobody trusts its project yet");
     act(CustomizationAction::GrantProjectTrust(project));
-    assert!(reaches(shop), "its project is open");
+    let mut kept = keeps(shop);
     let elsewhere = TempRoot::new("g6-ways-other", BuildChannel::Dev);
     std::fs::create_dir_all(&elsewhere.path).unwrap();
     let opens = |path: &str| {
@@ -2106,7 +2245,7 @@ fn a_connector_opens_the_way_to_its_service_only_while_it_is_on_and_its_project_
     };
     let other = std::fs::canonicalize(&elsewhere.path).unwrap();
     opens(other.to_str().unwrap());
-    assert!(!reaches(shop), "nobody works in its project any more");
+    assert!(!reaches(shop) && ends_within(&mut kept, 5), "nobody works in its project any more");
     opens(directory.as_str());
     assert!(reaches(shop));
     assert!(host.pending_approvals().is_empty());

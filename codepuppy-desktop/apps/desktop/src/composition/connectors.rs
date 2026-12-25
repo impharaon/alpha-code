@@ -46,6 +46,7 @@ use serde_json::Value;
 use super::engine::{ConnectorCredentials, ConnectorCredentialsUnavailable, EngineDemand, LazyEngine};
 use super::launches::ConnectorPrograms;
 use crate::application::SidecarAnswers;
+use crate::application::approval_desk::EgressDesk;
 use crate::application::extensions_host::{
     CONNECTOR_NEEDS_SIGN_IN, CONNECTOR_OUT_OF_REACH, ConnectorInstance, ConnectorLaunch, ConnectorLauncher,
     ConnectorSignIns, ConnectorTurn, applies,
@@ -99,6 +100,8 @@ pub struct EngineConnectors {
     /// said that it is gone.
     held: Mutex<BTreeMap<Place, Held>>,
     reach: Mutex<Reach>,
+    /// What lets connections through to where the connectors reach; `None` where nothing is asked about.
+    egress: Option<Arc<EgressDesk>>,
 }
 
 /// Where connections of the engine and of commands go without a question for the sake of a connector.
@@ -269,6 +272,7 @@ impl EngineConnectors {
         engine: Arc<LazyEngine>,
         browser: Arc<dyn BrowserOpener>,
         packages: ExtensionRuntimeSnapshotStore,
+        egress: Option<Arc<EgressDesk>>,
     ) -> Self {
         Self {
             engine,
@@ -278,6 +282,7 @@ impl EngineConnectors {
             switched_on: Mutex::default(),
             held: Mutex::default(),
             reach: Mutex::default(),
+            egress,
         }
     }
 
@@ -311,9 +316,9 @@ impl EngineConnectors {
     }
 
     /// What is missing of the application on this computer that the connector of `launch` works in.
-    fn missed_app(&self, generation: EngineGeneration, launch: &ConnectorLaunch) -> Option<&'static str> {
+    fn missed_app(&self, generation: EngineGeneration, launch: &ConnectorLaunch) -> Option<ConnectorFailure> {
         let app = NeededApp::of(&launch.entry()?.entry)?;
-        self.engine.app_state_in(generation, &app)?.fault()
+        self.engine.app_state_in(generation, &app)?.fault().and_then(ConnectorFailure::of_code)
     }
 
     /// An instance does not use `switched` any more. Switches it off after the last of them, in the
@@ -361,16 +366,32 @@ impl EngineConnectors {
         reach.of.urls().any(is_there)
     }
 
+    /// Has the connectors reach what `change` leaves them. Returns whether that is not all they did before.
+    fn change_reach(&self, change: impl FnOnce(&mut Reach)) -> bool {
+        let mut reach = self.reach();
+        let before = reach.of.clone();
+        change(&mut reach);
+        before.urls().any(|url| reach.of.urls().all(|now| now != url))
+    }
+
+    /// Has connections that are open to a service no connector reaches any more end.
+    fn end_unreached(&self) {
+        self.egress.iter().for_each(|desk| desk.close_refused());
+    }
+
     /// `engine` works in `folder` from now on. It is told of a connector there only after that: it may connect at
     /// once.
     fn works_in(&self, engine: &EngineConnectionHandle, folder: &CanonicalDirectory) {
-        let (mut reach, generation) = (self.reach(), engine.generation().get());
-        if reach.generation != generation {
-            reach.generation = generation;
-            reach.of.worked_in.clear();
-        }
-        if !reach.of.worked_in.contains(folder) {
+        let generation = engine.generation().get();
+        let leaves_any = self.change_reach(|reach| {
+            if reach.generation != generation {
+                reach.generation = generation;
+                reach.of.worked_in.clear();
+            }
             reach.of.worked_in.insert(folder.clone());
+        });
+        if leaves_any {
+            self.end_unreached();
         }
     }
 
@@ -401,8 +422,13 @@ impl EngineConnectors {
         let mut held = self.held();
         before.iter().filter(|place| !folders.contains(&place.folder)).for_each(|place| drop(held.remove(place)));
         drop(held);
-        // One it opened since is not among them.
-        self.reach().of.worked_in.retain(|folder| !worked_in.contains(folder) || folders.contains(folder));
+        let leaves_any = self.change_reach(|reach| {
+            // One it opened since is not among them.
+            reach.of.worked_in.retain(|folder| !worked_in.contains(folder) || folders.contains(folder));
+        });
+        if leaves_any {
+            self.end_unreached();
+        }
         Ok(folders)
     }
 
@@ -818,14 +844,14 @@ impl ConnectorLauncher for EngineConnectorLauncher {
                 let switched = self.0.use_also(found, just_now);
                 if let Some(missed) = missed {
                     switched.map(|switched| self.0.switch_off(&switched, &listing));
-                    return Err(StartFailure::clean(missed));
+                    return Err(StartFailure::clean(missed.code()));
                 }
                 Ok(Arc::new(Connected { connectors: Arc::clone(&self.0), listing, switched }))
             }
             ConnectorState::NeedsAuth => Err(StartFailure::clean(CONNECTOR_NEEDS_SIGN_IN)),
             ConnectorState::Failed | ConnectorState::Pending | ConnectorState::Disabled => {
-                let said = failure.map_or("connector-not-connected", ConnectorFailure::code);
-                Err(StartFailure::clean(missed.unwrap_or(said)))
+                let first = ConnectorFailure::first_of(failure, missed);
+                Err(StartFailure::clean(first.map_or("connector-not-connected", ConnectorFailure::code)))
             }
         }
     }
@@ -868,11 +894,17 @@ impl ConnectorLauncher for EngineConnectorLauncher {
     }
 
     fn serve(&self, on: Vec<ConnectorService>) {
-        self.0.reach().of.on = on;
+        if self.0.change_reach(|reach| reach.of.on = on) {
+            self.0.end_unreached();
+        }
     }
 
-    fn show(&self, folders: BTreeSet<CanonicalDirectory>) {
-        self.0.reach().of.shown = folders;
+    fn show(&self, folders: BTreeSet<CanonicalDirectory>) -> bool {
+        self.0.change_reach(|reach| reach.of.shown = folders)
+    }
+
+    fn end_unreached(&self) {
+        self.0.end_unreached();
     }
 }
 

@@ -36,6 +36,8 @@ impl JobPhase {
 pub struct JobStatus {
     pub job: CloudJobId,
     pub phase: JobPhase,
+    /// What kind of work it is, as far as the cloud says so.
+    pub kind: Option<String>,
     /// The job's result document, as the cloud sent it.
     pub result: Option<Vec<u8>>,
     /// Why it failed (`result.failure_code`), when that is a code of the platform.
@@ -56,6 +58,8 @@ struct StatusWire {
     job_id: String,
     status: JobPhase,
     #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
     result: Option<serde_json::Value>,
 }
 
@@ -69,7 +73,7 @@ impl JobStatus {
         let failure = wire.result.as_ref().and_then(|result| result.get("failure_code")?.as_str());
         let failure = failure.filter(|code| is_code(code)).map(str::to_owned);
         let result = wire.result.map(|value| serde_json::to_vec(&value)).transpose().map_err(incompatible)?;
-        Ok(Self { job: CloudJobId::new(wire.job_id)?, phase: wire.status, result, failure })
+        Ok(Self { job: CloudJobId::new(wire.job_id)?, phase: wire.status, kind: wire.kind, result, failure })
     }
 }
 
@@ -157,6 +161,8 @@ pub struct RunActivity {
     pub tool: FirstPartyCloudTool,
     pub job: Option<CloudJobId>,
     pub phase: RunPhase,
+    /// What kind of work it is, as far as the cloud or who ordered it said so.
+    pub kind: Option<String>,
     pub created_at: UtcTimestamp,
     /// Where what it makes belongs; none for a call whose answer is all there is.
     pub order: Option<TaskOrder>,
@@ -175,6 +181,7 @@ impl RunActivity {
             tool: run.tool,
             job: run.job().cloned(),
             phase,
+            kind: run.order.as_ref().and_then(|order| order.kind.clone()),
             created_at: run.created_at,
             order: run.order.clone(),
             failure: None,

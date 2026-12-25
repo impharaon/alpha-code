@@ -3,8 +3,9 @@ import { Glob } from "../../util/src/glob"
 import type { Schema } from "effect"
 import type { Plugin } from "@opencode/plugin"
 import type { AgentEditor } from "@opencode/plugin/promise/agent"
-import type { SessionRequestMessage } from "@opencode/plugin/promise/session"
+import type { SessionPrompt, SessionRequestMessage } from "@opencode/plugin/promise/session"
 import type { Info, ToolContext } from "@opencode/plugin/promise/tool"
+import type { PromptInput } from "@opencode/schema/prompt-input"
 import type { PackageHookRuntime } from "./plugin-package-hooks"
 // Package specifier, as document-render.ts: a runtime relative import pulls schema/src/tool.ts in as a second module, whose
 // Tool.Error is not the engine's, and the unattended denial metadata is lost (#1812 root cause).
@@ -40,6 +41,16 @@ const SUBAGENT_OUTPUT = {
 const texts = (value: unknown): string[] =>
   typeof value === "string" ? [value] : value && typeof value === "object" ? Object.values(value).flatMap(texts) : []
 
+type Attached = Partial<Omit<SessionPrompt["prompt"], "text">>
+/** What `prompt` brings along besides its text. Where that text names it says nothing of another text. */
+const attachedTo = (prompt: PromptInput.Prompt): Attached => {
+  const unplaced = <T extends { mention?: unknown }>(items: readonly T[]) => items.map(({ mention: _mention, ...item }) => item as T)
+  return {
+    ...(prompt.files ? { files: unplaced(prompt.files) } : {}),
+    ...(prompt.agents ? { agents: unplaced(prompt.agents) } : {}),
+    ...(prompt.skills ? { skills: unplaced(prompt.skills) } : {}),
+  }
+}
 type Instruction = ReturnType<typeof allInstalledPluginInstructions>[number]
 type Scope = {
   item: Instruction
@@ -310,6 +321,8 @@ export async function registerPackageInvocations(
     item.entry.kind === "agent" && item.installed.description.entries.length === 1 && item.installed.description.id.startsWith("local:")
       ? resolvePackageModel(context, item.entry.invocation.model, input.log)
       : undefined
+  /** What the user sent with a command, for the first prompt of the subagent that does its work, by the session of that. */
+  const handed = new Map<string, Attached>()
   const delegate = async (
     item: Instruction,
     rawArguments: string,
@@ -318,6 +331,7 @@ export async function registerPackageInvocations(
     via: "command" | "tool",
     incoming: Record<string, unknown> = {},
     expansion = "",
+    attached?: Attached,
   ) => {
     requireActive(item)
     const original = tools.get("subagent")
@@ -370,6 +384,7 @@ export async function registerPackageInvocations(
         if (typeof update.sessionID === "string" && !childScope) {
           childScope = bind(update.sessionID, item, text, "task")
           child = update.sessionID
+          if (attached) handed.set(child, attached)
           working.delete(child)
           if (isForeground) {
             before = (await context.session.context({ sessionID: update.sessionID as ToolContext["sessionID"] })).at(-1)?.id
@@ -403,6 +418,7 @@ export async function registerPackageInvocations(
         metadata: { sessionID: child, status: "completed", ...(note ? { partial: true } : {}) },
       }
     } finally {
+      handed.delete(child)
       turns?.stop()
     }
   }
@@ -490,6 +506,8 @@ export async function registerPackageInvocations(
   // the then-current default is pinned in its metadata, and an agent-less session is switched to it so the engine stops
   // re-selecting the default per request. The engine adapter returns a session without an explicit agent to this pin.
   await context.session.hook("prompt", async (event) => {
+    Object.assign(event.prompt, handed.get(event.sessionID))
+    handed.delete(event.sessionID)
     const session = await context.session.get({ sessionID: event.sessionID }).catch(() => undefined)
     if (!session || session.metadata?.[SESSION_DEFAULT_AGENT_KEY] !== undefined) return
     const pinned = (await context.agent.list()).data[0]?.id
@@ -514,7 +532,7 @@ export async function registerPackageInvocations(
               undefined,
               () => allowed(item), call.signal,
             )
-            await delegate(item, invocation.prompt.text, "", frame, "command", {}, expansion)
+            await delegate(item, invocation.prompt.text, "", frame, "command", {}, expansion, attachedTo(invocation.prompt))
             return
           }
           const messageID = SessionMessage.ID.create()

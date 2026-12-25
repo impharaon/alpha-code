@@ -19,10 +19,12 @@ use codepuppy_permissions::installs::{
     opened_for_run,
 };
 use codepuppy_permissions::rules::AccountPartition;
-use codepuppy_platform::package_managers::{Called, Destination, EnginePackageManagers, PackageStop, ShellCommand};
-use codepuppy_storage::ExtensionRuntimeSnapshotStore;
+use codepuppy_platform::package_managers::{
+    Called, Destination, EnginePackageManagers, Landed, PackageStop, ShellCommand,
+};
+use codepuppy_storage::{ExtensionRuntimeSnapshotStore, WriteLocationsStore};
 
-use super::free_places::{allow_for_good, bindings, find_programs_in};
+use super::free_places::locations;
 use super::managed_engine::LiveFence;
 use crate::application::approval_desk::WriteFence;
 
@@ -31,7 +33,7 @@ pub(super) struct PackageCommands {
     managers: EnginePackageManagers,
     extensions: ExtensionRuntimeSnapshotStore,
     fence: Arc<LiveFence>,
-    layout: ResolvedDataLayout,
+    locations: WriteLocationsStore,
     /// Whose rules the engine goes by.
     account: AccountPartition,
     shown: Mutex<ShownPlaces>,
@@ -44,7 +46,7 @@ impl PackageCommands {
         fence: Arc<LiveFence>,
         (layout, account): (ResolvedDataLayout, AccountPartition),
     ) -> Self {
-        Self { managers, extensions, fence, layout, account, shown: Mutex::default() }
+        Self { managers, extensions, fence, locations: locations(&layout), account, shown: Mutex::default() }
     }
 
     /// Where the installations and changes `asked` is about go when a shell runs them in `cwd`, for its card. The manager
@@ -62,7 +64,9 @@ impl PackageCommands {
     pub fn allowed_for_good(&self, installs: &[Destination]) {
         for to in installs {
             if let Some((needs, also)) = self.places_of(to) {
-                allow_for_good(&self.layout, self.install(to, [needs, also].concat()));
+                let install = self.install(to, [needs, also].concat());
+                // One that is not kept has its folders asked about again.
+                self.locations.change(|known| known.allow_for_good(install)).ok();
             }
         }
     }
@@ -93,9 +97,10 @@ impl PackageCommands {
             PackageManagerControl::Bind { .. } => PackageManagerReply::UNAVAILABLE,
             PackageManagerControl::Finish { execution_id } => {
                 let landed = self.managers.finish(execution_id);
-                for of in landed.iter().filter(|of| of.programs.iter().any(|(_, called)| *called == Called::ByItsPath))
-                {
-                    of.folder.to_str().into_iter().for_each(|folder| find_programs_in(&self.layout, folder.to_owned()));
+                let by_path = |of: &&Landed| of.programs.iter().any(|(_, called)| *called == Called::ByItsPath);
+                for folder in landed.iter().filter(by_path).filter_map(|of| of.folder.to_str()) {
+                    // The shells of the engines find them there, also those of the engines to come.
+                    self.locations.change(|known| known.find_programs_in(folder.to_owned())).ok();
                 }
                 PackageManagerReply::finished(landed)
             }
@@ -118,7 +123,7 @@ impl PackageCommands {
         };
         let before: Vec<_> = asked.again.iter().map(|call| of_this_chat(&call.message_id, &call.call_id)).collect();
         let tried = self.shown().of_the_tries(&before);
-        let for_good = asked.allowed_for_good.then(|| bindings(&self.layout)).flatten();
+        let for_good = asked.allowed_for_good.then(|| self.locations.read().ok()).flatten();
         let writes = writes.map(WriteFence::open);
         let (mut agreed, mut closed) = (Vec::new(), Vec::new());
         for to in self.managers.of_commands(&asked.commands, Path::new(&asked.cwd), profile) {

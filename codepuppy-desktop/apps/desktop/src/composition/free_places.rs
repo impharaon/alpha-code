@@ -2,55 +2,31 @@
 //! data root: the files they are configured with and where the package managers install unless they are told
 //! otherwise, where each of them is, and the variables that keep the caches of the package managers in this data root
 //! (BR-07, BR-09 and BR-10). Beside them the folders a card named for an installation, each open for that alone.
-//! Which of them are open is said by `codepuppy_permissions::write_locations`.
+//! Which of them are open is said by `codepuppy_permissions::write_locations`, and `codepuppy_storage` keeps it.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
 
 use codepuppy_contracts::entities::CanonicalDirectory;
 use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
-use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome};
+use codepuppy_contracts::storage::RawReadOutcome;
 use codepuppy_permissions::free_writes::{FreeWrite, OpenPlace, ToolHomes, configuration_files};
-use codepuppy_permissions::installs::{AllowedInstall, opened_by_approval};
+use codepuppy_permissions::installs::opened_by_approval;
 use codepuppy_permissions::protected::{COMMAND_FOLDER_IN_HOME, ProtectedRoots};
-use codepuppy_permissions::write_locations::{CargoHome, FoundPlace, FreePlaces, WriteLocations};
+use codepuppy_permissions::write_locations::{CargoHome, FoundPlace, FreePlaces};
 use codepuppy_platform::fence::real_path;
 use codepuppy_platform::package_managers::{USUAL_DATA, cargo_caches, package_manager_variables, usual_places};
 use codepuppy_platform::{PlacesSought, find_place, user_folders, user_variable};
-use codepuppy_storage::{read_raw, relative_path, write_durable};
+use codepuppy_storage::{WriteLocationsStore, read_raw, relative_path};
 
 use super::PlatformWriteHardening;
 
 /// The prefixes of Homebrew.
 pub(super) const HOMEBREW: [&str; 2] = ["/opt/homebrew", "/usr/local"];
-/// Two may change them at once, and each binds what it is the first to see.
-static BINDING: Mutex<()> = Mutex::new(());
-
-/// What is bound in the data root of `layout`; `None` when it cannot be read.
-pub(super) fn bindings(layout: &ResolvedDataLayout) -> Option<WriteLocations> {
-    match read_raw(layout.path(LayoutKey::WriteLocations)) {
-        Ok(RawReadOutcome::Bytes(bytes)) => Some(serde_json::from_slice(&bytes).unwrap_or_default()),
-        Ok(_) => Some(WriteLocations::default()),
-        Err(_) => None,
-    }
-}
-
-/// Keeps `bound` for the fences to come. Returns whether it is kept.
-fn bind(layout: &ResolvedDataLayout, bound: &WriteLocations) -> bool {
-    let path = layout.path(LayoutKey::WriteLocations);
-    serde_json::to_vec(bound)
-        .is_ok_and(|bytes| write_durable(path, &bytes, Confidentiality::Ordinary, &PlatformWriteHardening).is_ok())
-}
-
-/// Has `change` change what is bound, and keeps that. Returns what it says and whether everything is kept, `None` when
-/// what is bound cannot be read.
-fn rebind<T>(layout: &ResolvedDataLayout, change: impl FnOnce(&mut WriteLocations) -> T) -> Option<(T, bool)> {
-    let _one = BINDING.lock().unwrap_or_else(PoisonError::into_inner);
-    let before = bindings(layout)?;
-    let mut bound = before.clone();
-    let said = change(&mut bound);
-    Some((said, bound == before || bind(layout, &bound)))
+/// Where all of it is on record.
+pub(super) fn locations(layout: &ResolvedDataLayout) -> WriteLocationsStore {
+    WriteLocationsStore::new(layout, Arc::new(PlatformWriteHardening))
 }
 
 /// The places `installs` stands for as they are now, when an approval may open each of them around what is `listed`
@@ -63,22 +39,12 @@ pub(super) fn places_for(installs: &[OpenPlace], listed: &ProtectedRoots, home: 
 
 /// The places that were ever open to an installation.
 pub(super) fn were_open(layout: &ResolvedDataLayout) -> Vec<OpenPlace> {
-    bindings(layout).map(|bound| bound.were_open().to_vec()).unwrap_or_default()
+    locations(layout).read().map(|known| known.were_open().to_vec()).unwrap_or_default()
 }
 
-/// Notes that `places` open for an installation. They may not where that is not kept.
+/// Puts on record that `places` open for an installation. They may not where that is not kept.
 pub(super) fn open(layout: &ResolvedDataLayout, places: &[OpenPlace]) -> bool {
-    rebind(layout, |bound| bound.open_for_an_installation(places)).is_some_and(|(_, is_kept)| is_kept)
-}
-
-/// Notes that `install` is allowed for good. One that cannot be kept has its folders asked about again.
-pub(super) fn allow_for_good(layout: &ResolvedDataLayout, install: AllowedInstall) {
-    rebind(layout, |bound| bound.allow_for_good(install));
-}
-
-/// Notes that the shells of the engines find the programs of `folder`, also of the engines to come.
-pub(super) fn find_programs_in(layout: &ResolvedDataLayout, folder: String) {
-    rebind(layout, |bound| bound.find_programs_in(folder));
+    locations(layout).change(|known| known.open_for_an_installation(places)).is_ok_and(|(_, is_kept)| is_kept)
 }
 
 /// Where the tools of the user whose home is `home` keep what is theirs.
@@ -123,7 +89,7 @@ impl ToolPlaces {
         let ToolHomes { home, cargo, .. } = &self.homes;
         let real_home = real_path(home).unwrap_or_else(|| home.clone());
         let cargo = CargoHome { home: cargo.clone(), caches: cargo_caches(cargo), kept: kept_by_cargo(cargo).into() };
-        let seen = rebind(layout, |bound| bound.look(found, &cargo, listed, &real_home));
+        let seen = locations(layout).change(|known| known.look(found, &cargo, listed, &real_home));
         // Otherwise nobody knows now where they were.
         seen.map(|(seen, is_kept)| seen.open(is_kept)).unwrap_or_default()
     }
@@ -151,8 +117,8 @@ const PROGRAM_FOLDERS: &str = "CODEPUPPY_PROGRAM_FOLDERS";
 
 /// [`PROGRAM_FOLDERS`] with those that installations left on no PATH of the user, when there are any.
 pub(super) fn program_folders(layout: &ResolvedDataLayout) -> Option<(String, String)> {
-    let bound = bindings(layout)?;
-    let all = std::env::join_paths(bound.programs()).ok()?.into_string().ok()?;
+    let known = locations(layout).read().ok()?;
+    let all = std::env::join_paths(known.programs()).ok()?.into_string().ok()?;
     (!all.is_empty()).then(|| (PROGRAM_FOLDERS.to_owned(), all))
 }
 

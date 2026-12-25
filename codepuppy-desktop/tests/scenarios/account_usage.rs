@@ -308,6 +308,11 @@ fn the_account_is_read_again_when_somebody_looks_and_after_what_costs_something(
         rt.window_focus(true);
         refresh(rt);
     };
+    // The question is on its way for as long as it takes; then it is the one that was to come.
+    let has_asked = |rt: &mut Runtime<WindowShell>, count: usize| {
+        until(rt, "the question", |rt| asked() >= count && host_of(rt).pending_background_jobs() == 0);
+        assert_eq!(asked(), count, "{:?}", world.platform.state().asked);
+    };
 
     // A window that comes back asks when what it shows is older than half a minute.
     let before = asked();
@@ -315,13 +320,12 @@ fn the_account_is_read_again_when_somebody_looks_and_after_what_costs_something(
     assert_eq!(asked(), before, "it was asked for just now");
     world.clock.advance_millis(31_000);
     back(&mut rt);
-    assert_eq!(asked(), before + 1, "{:?}", world.platform.state().asked);
+    has_asked(&mut rt, before + 1);
     // Whoever opens the menu looks at it.
     world.platform.state().wallets.insert("acct_a".into(), 90_000);
     press(&mut rt, ACCOUNT_KEY);
-    refresh(&mut rt);
-    assert_eq!(asked(), before + 2);
-    assert!(says(&rt, "¥900.00"), "{:?}", drawn(&rt));
+    has_asked(&mut rt, before + 2);
+    until(&mut rt, "the new balance", |rt| says(rt, "¥900.00"));
     press(&mut rt, ACCOUNT_KEY);
 
     // Where one pays: the next look is a new question, however soon it is.
@@ -329,9 +333,9 @@ fn the_account_is_read_again_when_somebody_looks_and_after_what_costs_something(
     let before = asked();
     press(&mut rt, "account/top-up");
     back(&mut rt);
-    assert_eq!(asked(), before + 1);
+    has_asked(&mut rt, before + 1);
     back(&mut rt);
-    assert_eq!(asked(), before + 1, "once");
+    has_asked(&mut rt, before + 1);
 
     // A turn costs something.
     go(&mut rt, Surface::Conversation);

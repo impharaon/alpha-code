@@ -2,8 +2,6 @@
 //! runs, and an automation at night, find ones that are good. When that is due is in
 //! [`AccountService::renewal_due`].
 
-use codepuppy_account::{PlatformPurposeScope, TokenPurpose};
-
 use super::*;
 
 impl HostCore {
@@ -16,9 +14,7 @@ impl HostCore {
         let Some((epoch, held)) = service.renewal_due() else { return };
         let renew = move || -> Settle<AccountScope> {
             // What came of it is in the account domain, and so is when to try again.
-            service
-                .renew(gateway.as_ref(), epoch, TokenPurpose::platform(PlatformPurposeScope::AccountRead), held)
-                .ok();
+            service.renew(gateway.as_ref(), epoch, held).ok();
             Box::new(move |own, _, effects| {
                 own.is_renewing = false;
                 effects.look_again(AccountEffect::CredentialsUsed(Some(held)));

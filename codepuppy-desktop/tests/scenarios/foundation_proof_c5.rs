@@ -1215,7 +1215,7 @@ fn a_renewed_credential_and_a_moved_route_reach_the_next_turn_of_the_same_accoun
 
     // The credential is renewed: the engine that runs sends the new one.
     let generation = account.snapshot().credential_generation;
-    let renewal = account.begin_or_join_renewal(epoch, fixtures::MODEL_INVOKE, generation).unwrap();
+    let renewal = account.begin_or_join_renewal(epoch, generation).unwrap();
     let RenewalAction::Initiate { ticket_id, .. } = renewal else { panic!("{renewal:?}") };
     let renewed = RenewalOutcome::Renewed { credentials: fixtures::issued("renewed"), discovery: None };
     account.settle_renewal(ticket_id, epoch, renewed).unwrap();

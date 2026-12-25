@@ -4,9 +4,9 @@ use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure};
 
 use super::{Harness, at, harness, identity, issued};
+use crate::CredentialTable;
 use crate::renewal::RenewalPlan;
 use crate::service::{RefreshFailure, RenewalAction, RenewalOutcome, RestoredAccount, StoredAuth};
-use crate::{CredentialTable, PlatformPurposeScope, TokenPurpose};
 
 const SECOND: u32 = 1_000;
 const MINUTE: u32 = 60 * SECOND;
@@ -25,8 +25,7 @@ fn due_after(h: &Harness) -> u32 {
 /// The renewal that is due is asked for and ends with `outcome`.
 fn renews(h: &Harness, outcome: RenewalOutcome) {
     let (epoch, held) = h.service.renewal_due().expect("one is due");
-    let purpose = TokenPurpose::platform(PlatformPurposeScope::AccountRead);
-    let begun = h.service.begin_or_join_renewal(epoch, purpose, held).unwrap();
+    let begun = h.service.begin_or_join_renewal(epoch, held).unwrap();
     let RenewalAction::Initiate { ticket_id, .. } = begun else { panic!("{begun:?}") };
     assert_eq!(h.service.renewal_due(), None, "one is on its way");
     h.service.settle_renewal(ticket_id, epoch, outcome).unwrap();

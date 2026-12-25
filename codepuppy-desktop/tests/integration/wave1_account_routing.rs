@@ -40,9 +40,10 @@ use std::sync::{Arc, Barrier, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use codepuppy_account::{
-    AuthState, ByokKeyStatus, CredentialSealer, DomainError, Edition, EndpointInputs, EndpointSource, EnvironmentTier,
-    EnvironmentsV1, PkceExchange, PlatformPurposeScope, ProcessEndpointOverrides, RenewalAction, RenewalOutcome,
-    RenewalSettlement, RouteMode, SealError, ServiceAt, SignInGrant, WalletSession,
+    AccessToken, AuthState, ByokKeyStatus, CredentialSealer, DomainError, Edition, EndpointInputs, EndpointSource,
+    EnvironmentTier, EnvironmentsV1, IssuedCredentials, PkceExchange, PlatformPurposeScope, ProcessEndpointOverrides,
+    RefreshFailure, RenewalAction, RenewalOutcome, RenewalSettlement, RouteMode, SealError, ServiceAt, SignInGrant,
+    WalletSession,
 };
 use codepuppy_automation::{
     AutomationTask, CatchUpPolicy, CloudJobState, LinkedCloudJob, RunPhase, ScheduleSpec, TurnOutcome,
@@ -236,7 +237,7 @@ fn five_concurrent_401s_renew_once_and_an_account_switch_mid_renewal_discards_it
                 .map(|_| {
                     scope.spawn(|| {
                         barrier.wait();
-                        service.begin_or_join_renewal(epoch_a, MODEL_INVOKE, generation).unwrap()
+                        service.begin_or_join_renewal(epoch_a, generation).unwrap()
                     })
                 })
                 .collect();
@@ -271,7 +272,7 @@ fn five_concurrent_401s_renew_once_and_an_account_switch_mid_renewal_discards_it
     host.account_changed();
     assert_eq!(token(host), "a2-model.invoke");
     assert_eq!(
-        service.begin_or_join_renewal(epoch_a, MODEL_INVOKE, generation).unwrap(),
+        service.begin_or_join_renewal(epoch_a, generation).unwrap(),
         RenewalAction::AlreadyRenewed { generation: next },
         "a late 401 on the replaced token reads the new one"
     );
@@ -291,7 +292,7 @@ fn five_concurrent_401s_renew_once_and_an_account_switch_mid_renewal_discards_it
     );
     assert_eq!(late, Err(DomainError::StaleEpoch), "a renewal of the earlier account never lands");
     assert_eq!(token(host), "b-model.invoke");
-    assert_eq!(service.begin_or_join_renewal(epoch_a, MODEL_INVOKE, next), Err(DomainError::StaleEpoch));
+    assert_eq!(service.begin_or_join_renewal(epoch_a, next), Err(DomainError::StaleEpoch));
 
     // Every subscriber moved to the new account exactly once.
     let change = host.epoch_log().last().cloned().unwrap();
@@ -515,7 +516,8 @@ const WALLET_TITLE: &str = "Wallet · Code Puppy";
 struct Website {
     browser: Arc<ScriptedGateway>,
     cloud: Arc<Cloud>,
-    /// The refresh tokens spent on a renewal, and on a wallet session.
+    /// The refresh tokens spent on a renewal, and on a wallet session. A renewal takes each once: a device that shows
+    /// one twice is signed out.
     renewed: Mutex<Vec<String>>,
     wallets: Mutex<Vec<String>>,
     /// The website does not answer for a wallet session.
@@ -528,6 +530,23 @@ struct Website {
     catalogs_for: Mutex<Vec<AccountEpoch>>,
     /// Holds the catalog's answer until the gate lets it go.
     held_catalog: Mutex<Option<Arc<StepGate>>>,
+    /// Holds the answer of a renewal until the gate lets it go.
+    held_renewal: Mutex<Option<Arc<StepGate>>>,
+    /// The account is granted the archive as well.
+    archives: bool,
+}
+
+impl Website {
+    /// What the issuer gives a device as `tag`.
+    fn issues(&self, tag: &str) -> IssuedCredentials {
+        let mut credentials = issued(tag);
+        if self.archives {
+            let archive = Redacted::new(format!("{tag}-archive"));
+            let expires_at = UtcTimestamp::from_epoch_millis(NOW_MS + HOUR_MS);
+            credentials.archive = Some(AccessToken::new(archive, expires_at).unwrap());
+        }
+        credentials
+    }
 }
 
 impl WalletPagePort for Website {
@@ -572,10 +591,26 @@ impl AccountGateway for Website {
     }
 
     fn refresh(&self, refresh_token: &Redacted<String>) -> Result<RenewalOutcome, GatewayError> {
-        self.renewed.lock().unwrap().push(refresh_token.expose_secret().clone());
-        // Both callers have seen their 401 on the credential that is renewed now.
-        self.cloud.renewed_after(2);
-        Ok(RenewalOutcome::Renewed { credentials: issued("a2"), discovery: None })
+        let (is_revoked, count) = {
+            let mut renewed = self.renewed.lock().unwrap();
+            renewed.push(refresh_token.expose_secret().clone());
+            (renewed.iter().collect::<BTreeSet<_>>().len() < renewed.len(), renewed.len())
+        };
+        let held = self.held_renewal.lock().unwrap().clone();
+        if let Some(gate) = held {
+            gate.pass();
+        } else {
+            // Both callers have seen their 401 on the credential that is renewed now.
+            self.cloud.renewed_after(2);
+        }
+        if self.archives {
+            // Whoever else was refused has the time to ask as well.
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if is_revoked {
+            return Ok(RenewalOutcome::Failed(MutationFailure::definite(RefreshFailure::InvalidGrant)));
+        }
+        Ok(RenewalOutcome::Renewed { credentials: self.issues(&format!("a{}", count + 1)), discovery: None })
     }
 
     fn wallet_session(&self, refresh_token: &Redacted<String>) -> Result<WalletSession, GatewayError> {
@@ -611,7 +646,7 @@ fn signed_in(composition: &Composition, website: &Arc<Website>, wallet: bool) ->
 
 fn signed_in_at(host: &DesktopHost, website: &Arc<Website>) -> Runtime<WindowShell> {
     let mut rt = runtime(host.open_window(Surface::Account), false);
-    website.browser.will_grant(grant("a", Edition::Cn, None));
+    website.browser.will_grant(SignInGrant { credentials: website.issues("a"), ..grant("a", Edition::Cn, None) });
     website.cloud.answer(CloudRoute::AccountStatus, status_with(100_000));
     website.cloud.always(CloudRoute::AccountOverview, overview_with(100_000));
     website.cloud.always(CloudRoute::LedgerPage, sample(entrypoints::LEDGER_PAGE, |_| ()));
@@ -760,6 +795,93 @@ fn a_refused_credential_is_renewed_once_and_each_call_is_repeated_unchanged() {
     }
     assert_eq!(token(host), "a2-model.invoke");
     assert_eq!(host.epoch_log().len(), 1, "a renewal is not an account change");
+}
+
+/// The archive and a search are refused at once, for the credentials of the account ended together. The issuer takes
+/// the refresh credential both would ask with once.
+#[test]
+fn two_uses_that_are_refused_at_once_share_one_renewal_and_each_gets_its_answer() {
+    let root = TempRoot::new("w1-two-uses", BuildChannel::Dev);
+    let composition = sealed_composition(&root);
+    let website = Arc::new(Website { archives: true, ..Website::default() });
+    let rt = signed_in(&composition, &website, false);
+    let (host, cloud) = (host_of(&rt), Arc::clone(&website.cloud));
+    cloud.always(CloudRoute::ArchiveKeywords, sample(KEYWORDS, |_| ()));
+    cloud.always(CloudRoute::WebSearch, Ok(CloudAnswer::Body(b"{}".to_vec())));
+
+    for renewal in 1..=2 {
+        cloud.state.lock().unwrap().refused = 0;
+        cloud.expire();
+        let (answer, answered) = channel();
+        host.sync_moderation_keywords(move |read| answer.send(read.is_ok()).unwrap());
+        let searched = host.cloud_dispatch(&CloudToolCall::new(FirstPartyCloudTool::WebSearch, b"{}".to_vec()));
+        host.flush_background();
+        let shown = website.renewed.lock().unwrap().clone();
+        assert_eq!(shown, ["a-refresh", "a2-refresh"][..renewal], "each of them once");
+        assert!(matches!(searched, Ok(DispatchOutcome::Answered { .. })), "{searched:?}");
+        assert!(answered.recv().unwrap(), "the archive was read");
+        assert_eq!(host.account_snapshot().unwrap().auth_state, AuthState::SignedIn);
+    }
+}
+
+/// The user signs out, or in to another account, while the issuer still thinks about a renewal. Whatever it answers
+/// then, new credentials or none, is about somebody who left: nothing of it is held, stored or used.
+#[test]
+fn a_renewal_that_is_answered_after_the_user_left_changes_nothing() {
+    for (switches, is_refused) in [(false, false), (false, true), (true, false), (true, true)] {
+        let what = format!("another account: {switches}, refused: {is_refused}");
+        let root = TempRoot::new("w1-late-renewal", BuildChannel::Dev);
+        let composition = sealed_composition(&root);
+        let stored = || fs::read(composition.layout.path(LayoutKey::Auth)).ok();
+        let website = Arc::new(Website::default());
+        let mut rt = signed_in(&composition, &website, false);
+        let cloud = Arc::clone(&website.cloud);
+        let gate = Arc::new(StepGate::default());
+        *website.held_renewal.lock().unwrap() = Some(Arc::clone(&gate));
+        if is_refused {
+            website.renewed.lock().unwrap().push(String::from("a-refresh"));
+        }
+        cloud.expire();
+        let asked = submit(host_of(&rt), dispatch_call());
+        gate.wait_entered(1);
+        cloud.state.lock().unwrap().expired = false;
+
+        let who = if switches {
+            reopen_account(&mut rt);
+            website.browser.will_grant(grant("b", Edition::Cn, None));
+            start_sign_in(&mut rt, OTHER_ACCOUNT);
+            let (_, nonce, _) = website.browser.last_authorized();
+            let link = format!("codepuppy://auth/callback?state={nonce}&code=code-b");
+            assert_eq!(host_of(&rt).ingest_deep_link(&link).unwrap(), LinkOutcome::SignedIn { stored: true });
+            (AuthState::SignedIn, Some(String::from("acct_b")))
+        } else {
+            let (window, epoch) = (rt.state.window(), host_of(&rt).account_snapshot().unwrap().epoch);
+            host_of(&rt).account_action(window, feature_account::FeatureAction::SignOut { epoch }).unwrap();
+            (AuthState::SignedOut, None)
+        };
+        let is_in = |host: &DesktopHost| {
+            let account = host.account_snapshot().unwrap();
+            (account.auth_state, account.account.map(|account| account.as_str().to_owned()))
+        };
+        assert_eq!(is_in(host_of(&rt)), who, "{what}");
+        let before = stored();
+        assert_eq!(before.is_some(), switches, "{what}");
+
+        gate.open();
+        refresh(&mut rt);
+        assert_eq!(gate.overstayed(), 0);
+        assert_eq!(is_in(host_of(&rt)), who, "{what}");
+        assert_eq!(stored(), before, "{what}");
+        assert_eq!(website.renewed.lock().unwrap().last().unwrap(), "a-refresh");
+        assert_eq!(cloud.sent(CloudRoute::JobDispatch).len(), 1, "{what}: it is not sent again for anybody");
+        assert!(!matches!(asked.recv().unwrap(), Ok(DispatchOutcome::Accepted { .. })), "{what}");
+        if switches {
+            assert_eq!(token(host_of(&rt)), "b-model.invoke", "{what}");
+        }
+        drop(rt);
+        let next = connected(&composition, &website, StartOrder::BeforeFirstFrame, false);
+        assert_eq!(is_in(&next), who, "{what}, in the next run");
+    }
 }
 
 #[test]

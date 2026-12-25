@@ -184,18 +184,6 @@ pub enum RenewalSettlement {
         epoch: AccountEpoch,
         persisted: Persisted,
     },
-    /// Another renewal committed while this one was open; its result was discarded.
-    Superseded {
-        generation: CredentialGeneration,
-    },
-}
-
-/// An open renewal of one `(epoch, purpose)`.
-struct RenewalSlot {
-    ticket: RenewalTicketId,
-    /// The credential generation this renewal replaces; only a failure on exactly this
-    /// generation may join it.
-    target_generation: CredentialGeneration,
 }
 
 struct State {
@@ -218,10 +206,9 @@ struct State {
     /// Under which names of the environment the key of a provider may stand.
     environment_keys: Vec<EnvironmentKey>,
     status: Option<AccountStatusV1>,
-    renewals: BTreeMap<(AccountEpoch, TokenPurpose), RenewalSlot>,
-    /// Tickets displaced from their slot by a failure on a newer generation, with their epoch.
-    /// Their adapter call is still in flight; settling one only ever reports `Superseded`.
-    retired: BTreeMap<RenewalTicketId, AccountEpoch>,
+    /// The renewal that is open. It brings every credential of the account anew, and the issuer takes the refresh
+    /// credential once: there is no second one beside it.
+    renewal: Option<RenewalTicketId>,
     next_ticket: u64,
     /// When the credentials are renewed although nobody was refused.
     plan: RenewalPlan,
@@ -236,8 +223,7 @@ impl State {
         self.revision = self.revision.next();
         self.credentials = CredentialTable::default();
         self.status = None;
-        self.renewals.clear();
-        self.retired.clear();
+        self.renewal = None;
         self.plan = RenewalPlan::default();
     }
 
@@ -393,8 +379,7 @@ impl AccountService {
                 env_secrets: AllowedEnvSecrets::default(),
                 environment_keys: Vec::new(),
                 status: None,
-                renewals: BTreeMap::new(),
-                retired: BTreeMap::new(),
+                renewal: None,
                 next_ticket: 0,
                 plan: RenewalPlan::default(),
             }),
@@ -645,16 +630,11 @@ impl AccountService {
         Ok(CredentialLease { epoch: state.epoch, generation: state.generation, purpose, token })
     }
 
-    /// Reports an expiry or 401 seen on a credential of `observed` generation under `epoch`.
-    ///
-    /// Only a failure on the current generation renews, and it joins an open renewal only when
-    /// that renewal targets the same generation. A renewal still open for an older generation
-    /// (another purpose committed meanwhile) is retired: its ticket settles as `Superseded`, and
-    /// the current failure starts a fresh renewal.
+    /// Reports an expiry or 401 seen on a credential of `observed` generation under `epoch`, whichever purpose it is
+    /// for. The first report begins the renewal of the account, and every other one waits for it.
     pub fn begin_or_join_renewal(
         &self,
         epoch: AccountEpoch,
-        purpose: TokenPurpose,
         observed: CredentialGeneration,
     ) -> Result<RenewalAction, DomainError> {
         let mut state = self.state();
@@ -670,27 +650,18 @@ impl AccountService {
         if observed != state.generation {
             return Ok(RenewalAction::AlreadyRenewed { generation: state.generation });
         }
-        let current = state.generation;
-        match state.renewals.get(&(epoch, purpose)) {
-            Some(open) if open.target_generation == current => {
-                return Ok(RenewalAction::JoinExisting { ticket_id: open.ticket });
-            }
-            Some(_) => {
-                if let Some(displaced) = state.renewals.remove(&(epoch, purpose)) {
-                    state.retired.insert(displaced.ticket, epoch);
-                }
-            }
-            None => {}
+        if let Some(ticket_id) = state.renewal {
+            return Ok(RenewalAction::JoinExisting { ticket_id });
         }
         state.next_ticket = state.next_ticket.saturating_add(1);
         let ticket_id = RenewalTicketId(state.next_ticket);
-        state.renewals.insert((epoch, purpose), RenewalSlot { ticket: ticket_id, target_generation: current });
+        state.renewal = Some(ticket_id);
         state.plan.asked(self.clock.now_utc());
         Ok(RenewalAction::Initiate { ticket_id, refresh_token })
     }
 
-    /// Settles an initiated renewal. The outcome commits only when `expected_epoch` is current
-    /// and no other renewal committed meanwhile; the ticket's slot is released either way.
+    /// Settles an initiated renewal. The outcome commits only when `expected_epoch` is current; the renewal is over
+    /// either way.
     pub fn settle_renewal(
         &self,
         ticket_id: RenewalTicketId,
@@ -703,25 +674,7 @@ impl AccountService {
         if state.epoch != expected_epoch {
             return Err(DomainError::StaleEpoch);
         }
-        if let Some(epoch) = state.retired.remove(&ticket_id) {
-            if epoch != state.epoch {
-                return Err(DomainError::StaleEpoch);
-            }
-            return Ok(RenewalSettlement::Superseded { generation: state.generation });
-        }
-        let key = state
-            .renewals
-            .iter()
-            .find(|(_, slot)| slot.ticket == ticket_id)
-            .map(|(key, _)| *key)
-            .ok_or(DomainError::UnknownRenewalTicket)?;
-        let slot = state.renewals.remove(&key).ok_or(DomainError::UnknownRenewalTicket)?;
-        if key.0 != state.epoch {
-            return Err(DomainError::StaleEpoch);
-        }
-        if slot.target_generation != state.generation {
-            return Ok(RenewalSettlement::Superseded { generation: state.generation });
-        }
+        state.renewal.take_if(|open| *open == ticket_id).ok_or(DomainError::UnknownRenewalTicket)?;
         match outcome {
             RenewalOutcome::Renewed { credentials, discovery } => {
                 let table = CredentialTable::from_issued(credentials).inspect_err(|_| state.plan.was_useless())?;
@@ -746,7 +699,7 @@ impl AccountService {
     }
 
     /// Renews after an expiry or 401 seen on a credential of `observed` generation under `epoch`,
-    /// and returns the generation to go on with. Of all callers that report the same failure one
+    /// and returns the generation to go on with. Of all callers that report one, for whatever purpose, one
     /// asks the issuer; the others wait for it here and make no request of their own. Never called
     /// from a frame. A failure means that nothing may be sent again: the renewal did not succeed,
     /// or the account changed and what failed belongs to the earlier one.
@@ -754,10 +707,9 @@ impl AccountService {
         &self,
         gateway: &dyn AccountGateway,
         epoch: AccountEpoch,
-        purpose: TokenPurpose,
         observed: CredentialGeneration,
     ) -> Result<CredentialGeneration, DomainError> {
-        let (ticket, refresh_token) = match self.begin_or_join_renewal(epoch, purpose, observed)? {
+        let (ticket, refresh_token) = match self.begin_or_join_renewal(epoch, observed)? {
             RenewalAction::AlreadyRenewed { generation } => return Ok(generation),
             RenewalAction::JoinExisting { ticket_id } => return self.await_renewal(ticket_id, epoch, observed),
             RenewalAction::Initiate { ticket_id, refresh_token } => (ticket_id, refresh_token),
@@ -765,9 +717,7 @@ impl AccountService {
         let renewal = OpenRenewal { service: self, ticket, epoch, open: true };
         let outcome = gateway.refresh(&refresh_token).unwrap_or_else(|_| unanswered());
         match renewal.settle(outcome)? {
-            RenewalSettlement::Committed { generation, .. } | RenewalSettlement::Superseded { generation } => {
-                Ok(generation)
-            }
+            RenewalSettlement::Committed { generation, .. } => Ok(generation),
             RenewalSettlement::Retained => Err(DomainError::RenewalFailed),
             RenewalSettlement::ReauthRequired { .. } => Err(DomainError::ReauthRequired),
         }
@@ -780,7 +730,7 @@ impl AccountService {
         let state = self.state();
         let ends_at = state.credentials.platform_ends_at()?;
         let can_renew = state.auth == AuthState::SignedIn && state.credentials.refresh_token().is_some();
-        let is_due = can_renew && state.renewals.is_empty() && state.plan.is_due(now, ends_at);
+        let is_due = can_renew && state.renewal.is_none() && state.plan.is_due(now, ends_at);
         is_due.then_some((state.epoch, state.generation))
     }
 
@@ -791,8 +741,7 @@ impl AccountService {
         epoch: AccountEpoch,
         observed: CredentialGeneration,
     ) -> Result<CredentialGeneration, DomainError> {
-        let open =
-            |state: &mut State| state.epoch == epoch && state.renewals.values().any(|slot| slot.ticket == ticket);
+        let open = |state: &mut State| state.epoch == epoch && state.renewal == Some(ticket);
         let (state, _) =
             self.settled.wait_timeout_while(self.state(), RENEWAL_WAIT, open).unwrap_or_else(PoisonError::into_inner);
         if state.epoch != epoch {
@@ -827,7 +776,7 @@ impl AccountService {
         if !matches!(session, Err(GatewayError::Refused)) {
             return Ok(session?);
         }
-        self.renew(gateway, epoch, TokenPurpose::platform(PlatformPurposeScope::AccountRead), held)?;
+        self.renew(gateway, epoch, held)?;
         Ok(ask()?.0?)
     }
 

@@ -233,7 +233,7 @@ pub(super) fn renewed(
         service.credential_for(purpose),
         Err(AccountError::Credential(codepuppy_account::CredentialError::NotHeld(_)))
     );
-    !never_held && service.renew(gateway, epoch, purpose, used).is_ok() && service.current_epoch() == epoch
+    !never_held && service.renew(gateway, epoch, used).is_ok() && service.current_epoch() == epoch
 }
 
 /// The cloud connection of one account. A request of another account does not leave. One refused for
@@ -251,9 +251,7 @@ struct AccountLine {
 /// How a schedule is found and ended.
 const TAKES_BACK: [CloudRoute; 2] = [CloudRoute::Schedules, CloudRoute::ScheduleEnd];
 
-/// What a renewal for `route` is coalesced by. The issuer renews every platform token together, so
-/// two platform routes that fail at once share one renewal and never spend the refresh credential
-/// twice.
+/// What an account has to hold for a renewal to be of use to `route`. The platform's credentials come together.
 const fn renewed_with(route: CloudRoute) -> TokenPurpose {
     match route.required_auth() {
         CloudAuthMode::ArchiveAccess => TokenPurpose::ArchiveAccess,

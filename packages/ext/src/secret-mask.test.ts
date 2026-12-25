@@ -801,11 +801,11 @@ test("#1994 while a credential store is held past the busy timeout, only that wi
   const at = (id: string) => ({ ...call, id })
   await mask.begin({ call: at("before"), kind: "tool" })
   expect((await mask.result({ facts: undefined, call: at("before"), tool: "shell", result: { content: "fixture-held-store-token" } })).content).toBe(ProtectedFiles.REDACTED)
-  // A writer changes the store, then holds it longer than the 250 ms busy timeout of every open below.
+  // A writer changes the store, then holds it past the 250 ms busy timeout of every open below: until its input closes.
   const changed = new DatabaseSync(database)
   changed.exec("UPDATE access_tokens SET access_token='fixture-renewed-store-token'")
   changed.close()
-  const holder = Bun.spawn(["node", "--no-warnings", "-e", "const {DatabaseSync}=require('node:sqlite');const d=new DatabaseSync(process.argv[1]);d.exec('BEGIN EXCLUSIVE');console.log('locked');setTimeout(()=>{d.exec('ROLLBACK');d.close()},2500)", database], { stdout: "pipe", stderr: "inherit" })
+  const holder = Bun.spawn(["node", "--no-warnings", "-e", "const {DatabaseSync}=require('node:sqlite');const d=new DatabaseSync(process.argv[1]);d.exec('BEGIN EXCLUSIVE');console.log('locked');process.stdin.on('end',()=>{d.exec('ROLLBACK');d.close()}).resume()", database], { stdin: "pipe", stdout: "pipe", stderr: "inherit" })
   const reader = holder.stdout.getReader()
   await reader.read()
   reader.releaseLock()
@@ -813,6 +813,7 @@ test("#1994 while a credential store is held past the busy timeout, only that wi
   expect((await mask.result({ facts: undefined, call: at("during"), tool: "shell", result: { content: "A" } })).content).toEqual([{ type: "text", text: ProtectedFiles.MASKING_FAILED_TEXT }])
   await mask.begin({ call: at("search"), kind: "tool" })
   expect((await mask.result({ facts: undefined, call: at("search"), tool: "codepuppy_hub_search", result: { content: "Found 2 skills" } })).content).toBe("Found 2 skills")
+  holder.stdin.end()
   expect(await holder.exited).toBe(0)
   // Opened again at once although its stat never changed during the lock; the renewed value is collected.
   await mask.begin({ call: at("after"), kind: "tool" })

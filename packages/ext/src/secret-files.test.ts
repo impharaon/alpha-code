@@ -497,11 +497,12 @@ const writer = new DatabaseSync(database);
 writer.exec(readFileSync(process.argv[3], 'utf8'));
 writer.prepare('INSERT INTO access_tokens(account_id,access_token,token_expiry) VALUES (?,?,?)').run('fixture-account', 'fixture-early-sql-token', 'metadata-expiry');
 writer.close();
+// Held for ms, or until release() when no time is given: then the reads that have to meet the lock decide how long it lasts.
 const lock = async (ms, write = true) => {
-  const child = spawn(process.execPath, ['--no-warnings', '-e', "const {DatabaseSync}=require('node:sqlite');const d=new DatabaseSync(process.argv[1]);const w=process.argv[3]==='1';d.exec('BEGIN EXCLUSIVE');if(w)d.exec(\\"UPDATE access_tokens SET access_token='fixture-locked-sql-token'\\");console.log('locked');setTimeout(()=>{d.exec(w?'COMMIT':'ROLLBACK');d.close();process.exit(0)},Number(process.argv[2]))", database, String(ms), write ? '1' : '0'], { stdio: ['ignore', 'pipe', 'inherit'] });
+  const child = spawn(process.execPath, ['--no-warnings', '-e', "const {DatabaseSync}=require('node:sqlite');const d=new DatabaseSync(process.argv[1]);const w=process.argv[3]==='1';d.exec('BEGIN EXCLUSIVE');if(w)d.exec(\\"UPDATE access_tokens SET access_token='fixture-locked-sql-token'\\");console.log('locked');const end=()=>{d.exec(w?'COMMIT':'ROLLBACK');d.close();process.exit(0)};if(process.argv[2])setTimeout(end,Number(process.argv[2]));else process.stdin.on('end',end).resume()", database, ms === undefined ? '' : String(ms), write ? '1' : '0'], { stdio: ['pipe', 'pipe', 'inherit'] });
   const exited = new Promise((resolve) => child.on('exit', resolve));
   await new Promise((resolve) => child.stdout.once('data', resolve));
-  return { exited };
+  return { exited, release: () => child.stdin.end() };
 };
 const diagnostics = [];
 const files = createSecretFiles(roots, [], (diagnostic) => diagnostics.push(diagnostic));
@@ -512,10 +513,10 @@ const brief = values().includes('fixture-locked-sql-token');
 // A committed change first, so the next refresh sees a new store version and really opens the database again.
 const changed = new DatabaseSync(database); changed.exec("UPDATE access_tokens SET access_token='fixture-second-sql-token'"); changed.close();
 // A writer that holds the store without changing it: the stat stays the same before, during and after.
-held = await lock(1500, false);
+held = await lock(undefined, false);
 const during = [await files.refresh(), await files.refresh()];
 const kept = values().includes('fixture-locked-sql-token') && !values().includes('fixture-second-sql-token');
-await held.exited;
+held.release(); await held.exited;
 const after = await files.refresh();
 console.log(JSON.stringify({ brief, during, kept, diagnostics, after, second: values().includes('fixture-second-sql-token') }));
 files.dispose();

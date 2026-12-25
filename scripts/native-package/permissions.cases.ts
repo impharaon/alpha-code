@@ -48,7 +48,7 @@ test("the cases that are named are there", () => {
       const [file, name] = one.split("::") as [string, string]
       const path = join(repository, file)
       const source = existsSync(path) ? readFileSync(path, "utf8") : ""
-      const is = file.endsWith(".rs") ? new RegExp(`#\\[test\\][^{}]*\\bfn ${name}\\(`).test(source) : registeredTests(source, file).some((test) => test.name === name)
+      const is = file.endsWith(".rs") ? new RegExp(`#\\[test\\][^{}]*\\bfn ${name}\\(`).test(source) : registeredTests(source, path).some((test) => test.name === name)
       if (!is) gone.push(`${id}: ${one}`)
     }
   }

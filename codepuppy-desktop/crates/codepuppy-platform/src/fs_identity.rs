@@ -148,7 +148,7 @@ pub(crate) fn open_contained_file(contained: &ContainedFile) -> Result<(File, Me
 }
 
 /// The revision of the regular file at `path`: the SHA-256 of its content when it is at most
-/// `digest_up_to` bytes, otherwise a SHA-256 over its file identity, length and modification time.
+/// `digest_up_to` bytes, otherwise its [`stat_revision`].
 pub fn file_revision(path: &Path, digest_up_to: u64) -> io::Result<Sha256Digest> {
     let canonical = canonical_path(path)?;
     let mut file = open_refusing_links(&canonical)?;
@@ -169,7 +169,13 @@ pub fn file_revision(path: &Path, digest_up_to: u64) -> io::Result<Sha256Digest>
             hasher.update(&buffer[..read]);
         }
     }
-    let (device, inode) = identity_of(&canonical, &metadata)?;
+    stat_revision(&canonical, &metadata)
+}
+
+/// The revision of the regular file `canonical` by what the system says of it, without a look at its content: a
+/// SHA-256 over its file identity, length and modification time.
+pub(crate) fn stat_revision(canonical: &Path, metadata: &Metadata) -> io::Result<Sha256Digest> {
+    let (device, inode) = identity_of(canonical, metadata)?;
     let modified = metadata.modified()?;
     let stamp = match modified.duration_since(std::time::UNIX_EPOCH) {
         Ok(since) => {

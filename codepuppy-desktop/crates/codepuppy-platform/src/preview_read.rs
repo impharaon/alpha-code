@@ -5,52 +5,25 @@
 //! itself with a symlink to another folder or linking outside the root is refused. Unrecorded
 //! text previews pass an explicit `limit` and stop reading as soon as that excerpt is filled.
 
-use std::fs::Metadata;
 use std::io::{ErrorKind, Read};
 use std::path::Path;
 
-use codepuppy_contracts::primitives::{Sha256Digest, Sha256Hasher};
+use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_preview::{
     CancellationToken, MAX_PREVIEW_BYTES, PreviewReadError, PreviewReadPort, ReadGrant, ReadLimit, ReadPart,
 };
 
 use crate::filesystem::DEFAULT_PREVIEW_CHUNK_BYTES;
-use crate::fs_identity::{ContainmentError, canonical_path, open_contained_file, resolve_contained_file};
+use crate::fs_identity::{
+    ContainmentError, canonical_path, open_contained_file, resolve_contained_file, stat_revision,
+};
 
-/// Computes a whole-file revision stamp from filesystem metadata (identity, size, and modification time)
-/// without reading file bytes. Used to compare truncated (>4 MiB) previews against save records.
-pub fn file_revision_stamp(canonical: &Path, metadata: &Metadata) -> Sha256Digest {
-    let mut hasher = Sha256Hasher::new();
-    hasher.update(b"cp-file-rev-v1:");
-    hasher.update(&metadata.len().to_le_bytes());
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let _ = canonical;
-        hasher.update(&metadata.dev().to_le_bytes());
-        hasher.update(&metadata.ino().to_le_bytes());
-        hasher.update(&metadata.mtime().to_le_bytes());
-        hasher.update(&metadata.mtime_nsec().to_le_bytes());
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        hasher.update(canonical.as_os_str().as_encoded_bytes());
-        hasher.update(&metadata.creation_time().to_le_bytes());
-        hasher.update(&metadata.last_write_time().to_le_bytes());
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        hasher.update(canonical.as_os_str().as_encoded_bytes());
-    }
-    hasher.finalize()
-}
-
-/// Captures the whole-file revision stamp of a contained workspace file without reading its bytes.
+/// The revision of a whole contained workspace file without reading its bytes ([`stat_revision`]), which a preview of
+/// a part of it carries as well.
 pub fn workspace_file_revision(root: &Path, relative: &Path) -> Option<Sha256Digest> {
     let contained = resolve_contained_file(root, relative).ok()?;
     let metadata = std::fs::symlink_metadata(&contained.file).ok()?;
-    Some(file_revision_stamp(&contained.file, &metadata))
+    stat_revision(&contained.file, &metadata).ok()
 }
 
 /// Reads granted workspace files in chunks, supporting early cancellation and bounded text excerpts.
@@ -198,7 +171,7 @@ impl PreviewReadPort for PlatformPreviewReader {
         if effective_limit.is_none() && opened.len() > self.ceiling {
             return Err(PreviewReadError::TooLarge);
         }
-        let file_revision = Some(file_revision_stamp(&contained.file, &opened));
+        let file_revision = stat_revision(&contained.file, &opened).ok();
         let Some(mut part) = self.read_loop(&mut file, effective_limit, cancel)? else {
             return Ok(None);
         };

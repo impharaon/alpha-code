@@ -605,7 +605,7 @@ mod tests {
         let host = runtime.state.host();
         assert_eq!(host.pending_deep_links(), 2, "a refused link takes no other with it");
         let project = CanonicalDirectory::new(project.to_string_lossy().into_owned()).unwrap();
-        assert_eq!(host.core.borrow().workspace.default_directory(), Some(&project));
+        assert_eq!(host.core.borrow().workspace.first_folder(), Some((project, true)), "the user named it");
         drop(runtime);
         // The place stays taken until the process has ended.
         assert!(claim_root(&root).unwrap().is_none());

@@ -620,13 +620,19 @@ fn a_folder_that_is_left_while_a_clear_removes_is_noted_only_when_nothing_went()
         let before = files(&root.path);
         host.workspace_action(other, WorkspaceAction::CloseWorkspace).unwrap();
         poll_until(&host, "all but the clear", |host| host.pending_background_jobs() == 1);
+        go_to_folder(&host, &outside, other, "third");
+        host.run_due_work();
         assert!(files(&root.path) == before, "written while the clear removes");
         terminals.left.store(usize::from(stays), Ordering::SeqCst);
         wipe.send(()).unwrap();
         poll_until(&host, "the clear", is_over);
         if stays {
             assert!(matches!(host.clear_phase(), ClearPhase::Aborted { .. }), "{:?}", host.clear_phase());
-            poll_until(&host, "the note of what was left", |_| !is_noted());
+            // The projects are those that are open: the one that was closed is none any more.
+            let open = [other, window].map(|window| host.chat(window).unwrap().directory);
+            poll_until(&host, "the note of what was left", |_| {
+                !is_noted() && root.compose().projects.folders() == open
+            });
         } else {
             assert!(matches!(host.clear_phase(), ClearPhase::Completed { .. }), "{:?}", host.clear_phase());
             host.run_due_work();

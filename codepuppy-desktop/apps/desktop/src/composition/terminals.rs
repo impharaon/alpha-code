@@ -18,7 +18,7 @@ use codepuppy_platform::{
     FencePolicySpec, HostTarget, PtyError, compile_seatbelt_profile, directory_identity, host_target, restat_within,
     user_home,
 };
-use codepuppy_storage::PolicyJsonStores;
+use codepuppy_storage::{PolicyJsonStores, ProjectsFileStore};
 
 use super::account_link::AccountLink;
 use super::egress::{EngineEgress, WayOut};
@@ -73,11 +73,12 @@ fn terms(
     Ok(SessionTerms { fence: Some(fence), env })
 }
 
-/// The terminals of this data root, each with the folders of the account that is signed in as it opens.
-/// Nothing is looked at before the first one does.
+/// The terminals of this data root, each with the folders of the account that is signed in as it opens and the
+/// projects of the user. Nothing is looked at before the first one does.
 pub(super) fn terminals(
     layout: ResolvedDataLayout,
     policy: PolicyJsonStores,
+    projects: ProjectsFileStore,
     account: Arc<AccountLink>,
     egress: Arc<EngineEgress>,
 ) -> SystemPtySupervisor {
@@ -85,7 +86,7 @@ pub(super) fn terminals(
         let way_out = egress.terminals_way_out().map_err(|_| PtyError::Spawn(io::ErrorKind::NetworkUnreachable))?;
         let home = user_home().ok();
         terms(host_target(), home.as_deref(), folder, way_out.as_ref(), |scratch| {
-            let folders = policy.folders_of(&account.policy_partition());
+            let folders = [policy.folders_of(&account.policy_partition()), projects.folders()].concat();
             data_root_fence(&layout, &folders, real(layout.root()).ok()?, scratch)
         })
     })

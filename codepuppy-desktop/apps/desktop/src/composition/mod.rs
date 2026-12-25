@@ -36,8 +36,8 @@ use codepuppy_storage::{
     AppStateFileStore, ApprovalDecisionJournalStore, AutomationsFileStore, CapabilityConfigFileStore,
     CloudStateFileStore, CredentialFileStore, CredentialSealer, CustomProvidersFileStore, DataRootWiper,
     EngineInputFiles, EngineStorageError, ExtensionRuntimeSnapshotStore, MemoryFileStore, PackagesDb, PackagesDbError,
-    PolicyJsonStores, SettingsFileStore, UnavailableSealer, UnsentTextsFileStore, WorkspaceFileStore, WriteHardening,
-    data_root_memory_dir, resolve_data_layout,
+    PolicyJsonStores, ProjectsFileStore, SettingsFileStore, UnavailableSealer, UnsentTextsFileStore,
+    WorkspaceFileStore, WriteHardening, data_root_memory_dir, resolve_data_layout,
 };
 use codepuppy_ui::Locale;
 use codepuppy_workspace::{FolderDisk, MemoryPorts, WorkspaceFsPorts};
@@ -60,6 +60,7 @@ pub mod managed_engine;
 mod pinned_files;
 pub mod production;
 pub mod profiles;
+pub mod projects;
 mod terminals;
 pub mod uploads;
 
@@ -67,6 +68,7 @@ use self::account_link::{AccountLink, CatalogFeedPort};
 use self::egress::EngineEgress;
 use self::engine::LazyEngine;
 use self::local::{LexicalWorkspaces, LocalPreviewAuthority, WorkspaceRoots, workspace_file_reader};
+use self::projects::UserProjects;
 use self::uploads::UploadShelf;
 use crate::runtime::RuntimeDiagnostics;
 
@@ -147,6 +149,8 @@ pub struct Composition {
     pub custom_providers: CustomProvidersFileStore,
     /// Saved capability rules, write locations and egress documents.
     pub policy: PolicyJsonStores,
+    /// The projects the user opened.
+    pub projects: ProjectsFileStore,
     /// Automation definitions, run files and the tasks-and-runs ledger.
     pub automations: AutomationsFileStore,
     /// Pending cloud runs and the chat archive cursor.
@@ -197,6 +201,7 @@ pub fn compose_with_sealer(
     let runtime_snapshot = ExtensionRuntimeSnapshotStore::new(&resolved, hardening.clone());
     let custom_providers = CustomProvidersFileStore::new(&resolved, hardening.clone());
     let policy = PolicyJsonStores::new(&resolved, hardening.clone());
+    let projects = ProjectsFileStore::new(&resolved, hardening.clone());
     let automations = AutomationsFileStore::new(&resolved, hardening.clone());
     let cloud_state = CloudStateFileStore::new(&resolved, hardening.clone());
     let unsent_texts = UnsentTextsFileStore::new(&resolved, hardening.clone());
@@ -216,6 +221,7 @@ pub fn compose_with_sealer(
         runtime_snapshot,
         custom_providers,
         policy,
+        projects,
         automations,
         cloud_state,
         unsent_texts,
@@ -304,6 +310,7 @@ impl Composition {
         });
         let egress_desk = egress.as_ref().and_then(|egress| egress.desk());
         let engines = engine.clone();
+        let projects = UserProjects::new(self.projects.clone(), self.protected_roots());
         let parts = HostParts {
             settings: settings.unwrap_or_else(|| Box::new(self.settings.clone())),
             registration: registration
@@ -347,6 +354,7 @@ impl Composition {
             runtime_snapshot: self.runtime_snapshot.clone(),
             custom_providers: self.custom_providers.clone(),
             policy: self.policy.clone(),
+            projects: projects.clone(),
             automations: Box::new(self.automations.clone()),
             approval_journal: self.approval_journal.clone(),
             protected: Arc::new(self.protected_roots()),
@@ -357,6 +365,7 @@ impl Composition {
         let host = DesktopHost::assemble(parts, config);
         host.connect_capability_editor(self.capability_service());
         if let Some(engines) = engines {
+            engines.open_projects(projects);
             let answers = host.sidecar_answers();
             // Weakly: what runs the connectors holds the engines.
             let launcher = customization.as_ref().and_then(|services| services.launcher.as_ref()).map(Arc::downgrade);
@@ -622,6 +631,7 @@ pub(crate) struct HostParts {
     pub runtime_snapshot: ExtensionRuntimeSnapshotStore,
     pub custom_providers: CustomProvidersFileStore,
     pub policy: PolicyJsonStores,
+    pub projects: UserProjects,
     pub automations: Box<dyn codepuppy_automation::AutomationStoragePort>,
     pub cloud_state: Arc<dyn codepuppy_cloud::CloudStoragePorts>,
     pub unsent_texts: UnsentTextsFileStore,

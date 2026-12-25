@@ -157,6 +157,24 @@ fn a_place_that_leads_to_the_home_or_to_something_protected_is_not_free() {
     }
 }
 
+/// Limits of `child-process-write-fence`: the home and the data of Code Puppy are no projects as a whole.
+#[test]
+fn a_folder_of_the_user_is_a_project_and_their_home_or_the_data_root_is_none() {
+    let protected = listed();
+    for (folder, project) in [
+        ("/Users/a/work/shop", true),
+        ("/Volumes/disk", true),
+        ("/Users/a", false),
+        ("/Users", false),
+        ("/", false),
+        (DATA, false),
+        ("/Users/a/Library", false),
+        ("/Users/a/.config/opencode/plugins", false),
+    ] {
+        assert_eq!(protected.may_be_project(folder, "/Users/a"), project, "{folder}");
+    }
+}
+
 #[test]
 fn of_a_homebrew_that_is_there_its_command_and_what_it_installed_are_protected() {
     let brew = |is_there: fn(&str) -> bool| {

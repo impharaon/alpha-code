@@ -2653,6 +2653,8 @@ mod tests {
         let (window, _rt) = open(&host);
         rest(&host);
         assert_ne!(host.chat(window).map(|chat| chat.directory), Some(project.clone()));
+        // Those the windows went to are open as well.
+        world.inbox().opened.lock().unwrap().clear();
         world.clock.advance_millis(HOUR);
         drive(&host, "its run", runs_now);
         assert_eq!(world.inbox().counts(), (1, 1, 1));

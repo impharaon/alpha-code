@@ -855,6 +855,7 @@ pub fn production_ports(
         pty: Arc::new(terminals(
             composition.layout.clone(),
             composition.policy.clone(),
+            composition.projects.clone(),
             Arc::clone(&link),
             Arc::clone(&egress),
         )),

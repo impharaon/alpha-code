@@ -39,6 +39,7 @@ use codepuppy_extensions::key::counts_in;
 use codepuppy_extensions::local_app::NeededApp;
 use codepuppy_extensions::process::{AppPlaces, LocalProcess, ProcessPackage, Surroundings, local_process};
 use codepuppy_extensions::reach::{ConnectorReach, ConnectorService};
+use codepuppy_extensions::standing::Works;
 use codepuppy_platform::{BrowserOpener, HttpUrl};
 
 use super::engine::{ConnectorCredentials, ConnectorCredentialsUnavailable, EngineDemand, LazyEngine};
@@ -520,6 +521,42 @@ impl EngineConnectors {
         refused
     }
 
+    /// What `engine` says of each of `on` as it is set now, by the folders it was told of it in.
+    fn listed(&self, engine: &EngineConnectionHandle, on: &[ConnectorLaunch]) -> Vec<Works> {
+        let mut said = vec![Vec::new(); on.len()];
+        for folder in self.folders(engine).unwrap_or_default() {
+            let is_told = |launch: &ConnectorLaunch| {
+                let held = name_of(launch).and_then(|name| self.held_at(&Place::new(engine, name, &folder)));
+                let setup = launch.turned_on().map(|turn| turn.setup);
+                held.is_some_and(|held| !held.is_off && held.project == launch.project() && held.setup == setup)
+            };
+            let here = on.iter().zip(&mut said).filter(|(launch, _)| counts(launch, &folder, on) && is_told(launch));
+            let mut here = here.peekable();
+            // One request for all of them, and none where there is nothing to hear of.
+            let Some(Ok(listed)) = here.peek().map(|_| engine.connectors(&folder)) else { continue };
+            for (launch, said) in here {
+                let found = name_of(launch).and_then(|name| listed.get(name));
+                said.extend(found.map(|found| self.works(engine.generation(), launch, found)));
+            }
+        }
+        said.into_iter().map(Works::of_folders).collect()
+    }
+
+    /// How the connector of `launch` is that the engine of `generation` lists as `found`. A program that waits for its
+    /// first use it lists as connected: what it offers is there, and it starts with that use
+    /// (`packages/core/src/mcp/codepuppy-first-use.ts`).
+    fn works(&self, generation: EngineGeneration, launch: &ConnectorLaunch, found: &EngineConnector) -> Works {
+        match found.state {
+            // It answers without the application it works in, too, which the user may open any time.
+            ConnectorState::Connected if self.missed_app(generation, launch).is_some() => Works::Unseen,
+            ConnectorState::Connected => Works::Yes,
+            ConnectorState::Pending => Works::Loading,
+            ConnectorState::NeedsAuth => Works::NeedsSignIn,
+            ConnectorState::Failed => Works::Failed(found.why().and_then(ConnectorFailure::in_words)),
+            ConnectorState::Disabled => Works::Unseen,
+        }
+    }
+
     /// Runs `call` on the engine that runs now, if any does.
     fn on_running<T>(&self, call: impl FnOnce(&EngineConnectionHandle) -> T) -> Option<T> {
         let generation = self.engine.running_generation()?;
@@ -825,6 +862,12 @@ impl ConnectorLauncher for EngineConnectorLauncher {
 
     fn present(&self) -> Option<EngineGeneration> {
         self.0.engine.running_generation()
+    }
+
+    fn listed(&self, on: &[ConnectorLaunch]) -> Option<(EngineGeneration, Vec<Works>)> {
+        let generation = self.present()?;
+        let works = self.0.engine.glance(generation, |engine| self.0.listed(engine, on))?;
+        Some((generation, works))
     }
 
     /// An engine that starts later is told in every folder it opens ([`Self::opened`]).

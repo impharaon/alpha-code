@@ -28,8 +28,8 @@ use feature_customization::{
 };
 
 use super::extensions_host::{
-    AskedSkill, AwaitedInstall, ConnectorRuntime, ConnectorTurn, CustomizationServices, ExtensionsLook, InstallEnd,
-    InstallStep, PackageFetch, PackageView, ShownFile,
+    AskedSkill, AwaitedInstall, ConnectorRuntime, ConnectorTurn, ConnectorWord, CustomizationServices, ExtensionsLook,
+    InstallEnd, InstallStep, PackageFetch, PackageView, ShownFile,
 };
 use super::local_import::read_import;
 use super::receipts::nothing;
@@ -70,6 +70,9 @@ pub(super) struct ExtensionsScope {
     leaves_open: bool,
     /// When the engines were last looked at for code that does not return.
     looked: Option<MonotonicInstant>,
+    /// From when on the engine that runs is to be asked how the connectors are; `None` while nothing says that they are
+    /// not as they were.
+    asks_engine: Option<MonotonicInstant>,
     /// The packages whose files are on their way.
     fetching: usize,
     /// The presses that wait for an install another one began.
@@ -425,6 +428,7 @@ impl ExtensionsScope {
             shown: BTreeSet::new(),
             leaves_open: false,
             looked: None,
+            asks_engine: None,
             fetching: 0,
             joined: Vec::new(),
             presses: 0,
@@ -931,7 +935,53 @@ impl HostCore {
         let Ok(mut host) = self.extensions.host.try_lock() else { return false };
         let look = (host.present() != self.extensions.view.engine).then(|| host.look());
         drop(host);
-        look.map(|look| self.extensions.show(look)).is_some()
+        let Some(look) = look else { return false };
+        self.extensions.show(look);
+        self.connectors_changed();
+        true
+    }
+
+    /// The connectors the engine runs may not be as they were. It is asked how they are with the next turn.
+    pub(super) fn connectors_changed(&mut self) {
+        self.extensions.asks_engine = Some(self.kernel.clock.monotonic());
+    }
+
+    /// Hears from the engine that runs how the connectors are, once something said that they changed, and again while
+    /// one is still starting.
+    fn ask_engine(&mut self) {
+        let now = self.kernel.clock.monotonic();
+        // What the engine has to do about them first comes first.
+        if self.extensions.asks_engine.is_none_or(|from| now < from) || self.kernel.lanes.engine.pending() > 0 {
+            return;
+        }
+        let host = Arc::clone(&self.extensions.host);
+        // A busy ledger or a full lane is asked again with the next turn.
+        let Ok(held) = host.try_lock() else { return };
+        let ask = held.ask_engine();
+        drop(held);
+        let Some(ask) = ask else {
+            self.extensions.asks_engine = None;
+            return;
+        };
+        let again = MonotonicInstant::from_nanos(now.nanos().saturating_add(LOOK_NANOS));
+        let hear = Job::on(LaneName::Engine, move || {
+            let said = ask();
+            let is_starting = said.iter().any(ConnectorWord::is_starting);
+            let mut host = host.lock().unwrap_or_else(PoisonError::into_inner);
+            let look = host.engine_said(said).then(|| host.look());
+            drop(host);
+            let settle: Settle<ExtensionsScope> = Box::new(move |own, _, _| {
+                if is_starting {
+                    own.asks_engine.get_or_insert(again);
+                }
+                look.into_iter().for_each(|look| own.show(look));
+                None
+            });
+            settle
+        });
+        if self.submit(hear).is_ok() {
+            self.extensions.asks_engine = None;
+        }
     }
 
     /// Keeps up with the connectors as the host's loop turns: settles what their packages left behind,
@@ -942,6 +992,7 @@ impl HostCore {
         self.ask_about_projects();
         self.run_connectors_in_opened_folders();
         self.keep_catalog();
+        self.ask_engine();
         let settled = self.forget_told() | settled;
         let now = self.kernel.clock.monotonic();
         if self.extensions.swept.is_some_and(|last| now.saturating_elapsed_since(last) < SWEEP_NANOS) {
@@ -1034,6 +1085,7 @@ impl HostCore {
             nothing::<ExtensionsScope>()
         });
         if self.submit(tell).is_ok() {
+            self.connectors_changed();
             self.server.connectors_follow();
         }
     }
@@ -1094,6 +1146,8 @@ impl HostCore {
         if told {
             held.told_turned();
             self.extensions.view.turned.clear();
+            drop(held);
+            self.connectors_changed();
         }
         true
     }
@@ -1851,7 +1905,7 @@ mod tests {
     use codepuppy_extensions::definition::PackageDefinition;
     use codepuppy_extensions::encoding::{decode_base64, format_iso_utc};
     use codepuppy_extensions::key::counts_in;
-    use codepuppy_extensions::standing::{ConnectorWait, PackageRuntimeState, Unagreed};
+    use codepuppy_extensions::standing::{ConnectorWait, PackageRuntimeState, Unagreed, Works};
     use codepuppy_extensions::supervisor::{BeginAttempt, CrashReport, SupervisorEvent, TripReason};
     use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
     use codepuppy_platform::release_manifest::ManifestSignatureVerifier;
@@ -2254,6 +2308,8 @@ mod tests {
         turned: Mutex<Vec<(String, bool)>>,
         /// The connectors that were on when it was told last, each with the credentials it is given.
         on: Mutex<Vec<(String, Vec<String>)>>,
+        /// What the engine that runs lists of a connector, by its name.
+        lists: Mutex<BTreeMap<&'static str, Works>>,
         /// Those it is told to end go on running.
         keeps: std::sync::atomic::AtomicBool,
         /// The folders where the user has a connector of their own under every name.
@@ -2312,6 +2368,13 @@ mod tests {
 
         fn present(&self) -> Option<EngineGeneration> {
             Some(self.generation.load(Ordering::SeqCst)).filter(|now| *now > 0).map(EngineGeneration::new)
+        }
+
+        fn listed(&self, on: &[ConnectorLaunch]) -> Option<(EngineGeneration, Vec<Works>)> {
+            let lists = self.lists.lock().unwrap();
+            let name = |launch: &ConnectorLaunch| launch.entry().unwrap().host_name.clone().unwrap();
+            let works = |launch: &ConnectorLaunch| lists.get(&*name(launch)).copied().unwrap_or(Works::Unseen);
+            Some((self.present()?, on.iter().map(works).collect()))
         }
 
         fn follow(&self, turned: &[ConnectorTurn], on: &[ConnectorLaunch]) -> Vec<ConnectorTurn> {
@@ -3428,6 +3491,108 @@ mod tests {
         assert_eq!((self::error(&rt), status(&rt)), (None, says(Message::CustomizationStatusEnabled)));
         assert_eq!(plugin_entry(&desk, &key)["tripped"], json!(false));
         assert!(matches!(begin(&rt, &load), HostCodeBeginReply::Admitted(_)), "it loads again");
+    }
+
+    /// A connector is ready without a test once the engine that runs says that it is, and is said to be broken once that
+    /// engine tells that something changed. What an engine said that is gone counts for nothing.
+    #[test]
+    fn a_connector_is_ready_once_the_engine_that_runs_says_so_and_nobody_tested_it() {
+        let desk = Desk::new("listed");
+        let mut rt = desk.start();
+        press(&mut rt, "app/customize-packages");
+        let servers = json!({ "mcpServers": { "docs": { "type": "http", "url": "https://docs.example/mcp" } } });
+        let plugin = convert("/home/me/one.json", LocalFile::Servers(servers)).unwrap();
+        host(&rt).import_plugin(rt.state.window(), plugin, InstallScope::Global).unwrap();
+        settle(&mut rt);
+        press(&mut rt, &format!("{CONSENT_KEY}:allow"));
+        open_installed(&mut rt);
+        assert_eq!(status(&rt), says(Message::CustomizationStatusEnabled), "no engine runs");
+        let lists = |works| desk.launcher.lists.lock().unwrap().insert("docs", works);
+        let changes = |rt: &mut Runtime<WindowShell>| {
+            host(rt).core.borrow_mut().connectors_changed();
+            settle(rt);
+        };
+
+        // An engine starts, and is asked by itself; one that still connects is asked once more a while later.
+        lists(Works::Loading);
+        desk.launcher.is_replaced();
+        settle(&mut rt);
+        assert_eq!(status(&rt), says(Message::CustomizationWordApplies));
+        lists(Works::Yes);
+        desk.clock.advance_millis(5_000);
+        settle(&mut rt);
+        assert_eq!(status(&rt), says(Message::CustomizationWordReady));
+
+        lists(Works::Failed(Some(ConnectorFailure::NothingServes)));
+        changes(&mut rt);
+        assert_eq!(status(&rt), says(Message::CustomizationConnectorFailed));
+        // It says nothing of one it does not run now, which is no news of it.
+        lists(Works::Unseen);
+        changes(&mut rt);
+        assert_eq!(status(&rt), says(Message::CustomizationConnectorFailed));
+
+        desk.launcher.is_replaced();
+        settle(&mut rt);
+        assert_eq!(status(&rt), says(Message::CustomizationStatusEnabled));
+        assert_eq!(desk.launcher.started.load(Ordering::SeqCst), 0, "nobody tested it");
+    }
+
+    /// The code of a plugin works once the engine that runs has loaded it, as it is installed now. An engine of an
+    /// automation, or one that was there before, says nothing about that one.
+    #[test]
+    fn the_code_of_a_plugin_works_once_the_engine_that_runs_has_loaded_it() {
+        let desk = Desk::new("generations");
+        let mut rt = desk.start();
+        let window = rt.state.window();
+        press(&mut rt, "app/customize-packages");
+        host(&rt).import_plugin(window, superpowers(), InstallScope::Global).unwrap();
+        settle(&mut rt);
+        press(&mut rt, "customization/consent:allow");
+        let id = PackageId::new(superpowers().definition["id"].as_str().unwrap()).unwrap();
+        let key = &PackageKey { id, scope: InstallScope::Global };
+        let present = desk.launcher.is_replaced();
+        let load = load_request(&desk, key);
+        let loads = |rt: &mut Runtime<WindowShell>, generation: EngineGeneration| {
+            let answers = host(rt).sidecar_answers();
+            let engine = AskingEngine { generation, ..engine() };
+            let admitted = answers.answer(&engine, &SidecarInbound::HostCodeBegin(load.clone()));
+            let Some(HostReply::HostCodeBegin(HostCodeBeginReply::Admitted(attempt_id))) = admitted else {
+                panic!("{admitted:?}")
+            };
+            let settled = HostCodeSettleRequest {
+                request_id: load.request_id.clone(),
+                attempt_id,
+                outcome: HostCodeOutcome::SetupComplete,
+            };
+            answers.answer(&engine, &SidecarInbound::HostCodeSettle(settled)).unwrap();
+            // Its next load is another one.
+            desk.clock.advance_millis(1);
+            settle(rt);
+            state(rt, key)
+        };
+        settle(&mut rt);
+        assert_eq!(state(&rt, key), Some(PackageRuntimeState::Active));
+        let automation = EngineGeneration::new(present.get() + 100);
+        assert_eq!(
+            loads(&mut rt, automation),
+            Some(PackageRuntimeState::Active),
+            "it is not the one the user works with"
+        );
+        assert_eq!(loads(&mut rt, present), Some(PackageRuntimeState::Works));
+        assert_eq!(loads(&mut rt, automation), Some(PackageRuntimeState::Works), "nor does it take that back");
+
+        let next = desk.launcher.is_replaced();
+        settle(&mut rt);
+        assert_eq!(state(&rt, key), Some(PackageRuntimeState::Active), "the one that loaded it is gone");
+        // The next one finds other files than those the user agreed to, and goes on without them.
+        let swapped = HostCodeDigest::Pinned { runtime_digest: Sha256Digest::hash_bytes(b"other files") };
+        let begin = SidecarInbound::HostCodeBegin(HostCodeBeginRequest { digest: swapped, ..load.clone() });
+        let refused = host(&rt).sidecar_answers().answer(&AskingEngine { generation: next, ..engine() }, &begin);
+        let because = HostCodeBeginReply::Refused(HostCodeError::IntegrityMismatch);
+        assert_eq!(refused, Some(HostReply::HostCodeBegin(because)));
+        settle(&mut rt);
+        assert_eq!(state(&rt, key), Some(PackageRuntimeState::NotLoaded));
+        assert_eq!(loads(&mut rt, next), Some(PackageRuntimeState::Works));
     }
 
     /// What the user has to do for a package is a problem in the title bar of every page (`problems.ts`); its button

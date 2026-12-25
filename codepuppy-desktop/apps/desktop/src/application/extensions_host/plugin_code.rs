@@ -153,33 +153,39 @@ impl ExtensionsHost {
         match self.admit_host_code(generation, request, at) {
             Ok(attempt) => HostCodeBeginReply::admitted(attempt),
             Err(reason) => {
-                // What the user did not agree to, or what broke, waits for them. Anything else keeps this engine from
-                // code that may run.
-                let is_held = matches!(
-                    reason,
-                    HostCodeError::ConsentRequired | HostCodeError::ProjectUntrusted | HostCodeError::Quarantined
-                );
-                if let Some((key, revision)) = self.code_asked_for(request).filter(|_| !is_held) {
-                    let seen = Seen { by: Some(generation), revision, works: Works::NotLoaded };
-                    self.hear(&key, &request.entry_id, seen);
-                }
+                self.code_refused(generation, (&request.package_id, &request.scope_key, &request.entry_id), reason);
                 HostCodeBeginReply::refused(reason)
             }
         }
     }
 
-    /// The code `request` is about as it is installed now, by its package and what stands for it.
-    fn code_asked_for(&self, request: &HostCodeBeginRequest) -> Option<(PackageKey, Sha256Digest)> {
-        let package = self.package_asked_for(request)?;
-        let entry = package.entries.iter().find(|entry| id_of(entry) == Some(request.entry_id.as_str()))?;
-        Some((key_of(package)?, code_of(entry)?))
+    /// Takes in that the engine of `generation` does not run the code `entry` of the package it calls by this id and
+    /// scope, and why. What the user did not agree to, and what broke, is known here already; anything else keeps that
+    /// engine from code that may run. Returns whether it is news.
+    pub fn code_refused(
+        &mut self,
+        generation: EngineGeneration,
+        (package, scope_key, entry): (&PackageId, &str, &str),
+        reason: HostCodeError,
+    ) -> bool {
+        let is_held = matches!(
+            reason,
+            HostCodeError::ConsentRequired | HostCodeError::ProjectUntrusted | HostCodeError::Quarantined
+        );
+        let code = || {
+            let package = self.package_called(package, scope_key)?;
+            let code = package.entries.iter().find(|known| id_of(known) == Some(entry)).and_then(code_of)?;
+            Some((key_of(package)?, code))
+        };
+        let Some((key, revision)) = code().filter(|_| !is_held) else { return false };
+        self.hear(&key, entry, Seen { by: Some(generation), revision, works: Works::NotLoaded })
     }
 
-    fn package_asked_for(&self, request: &HostCodeBeginRequest) -> Option<&RuntimePackage> {
+    /// The installed package the engine calls by this id and scope.
+    fn package_called(&self, id: &PackageId, scope_key: &str) -> Option<&RuntimePackage> {
         let mut packages = self.committed.snapshot.iter().flat_map(|snapshot| &snapshot.packages);
         packages.find(|package| {
-            package.package_id == request.package_id.as_str()
-                && package.scope.engine_key().unwrap_or_default() == request.scope_key
+            package.package_id == id.as_str() && package.scope.engine_key().unwrap_or_default() == scope_key
         })
     }
 
@@ -191,7 +197,7 @@ impl ExtensionsHost {
     ) -> Result<HostCodeAttemptId, HostCodeError> {
         let unagreed = HostCodeError::ConsentRequired;
         // Only code the user granted for the installed definition is in the snapshot at all.
-        let package = self.package_asked_for(request).ok_or(unagreed)?;
+        let package = self.package_called(&request.package_id, &request.scope_key).ok_or(unagreed)?;
         let key = key_of(package).ok_or(unagreed)?;
         let row = self.committed.packages.iter().find(|row| row.key == key).ok_or(unagreed)?;
         let entry = package.entries.iter().find(|entry| id_of(entry) == Some(request.entry_id.as_str()));

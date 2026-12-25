@@ -91,6 +91,12 @@ impl Works {
         }
     }
 
+    /// A connector of which one engine `said` this in the folders it runs it in: the worst of it, where it says
+    /// anything.
+    pub fn of_folders(said: impl IntoIterator<Item = Self>) -> Self {
+        said.into_iter().filter(|works| *works != Self::Unseen).min_by_key(Self::rank).unwrap_or(Self::Unseen)
+    }
+
     /// A package of which the engine that runs `read` what is installed, and whose `parts` that are on it said this
     /// of. A part that only has to be read has no word of its own.
     pub fn of_package(read: Self, parts: impl IntoIterator<Item = Option<Self>>) -> Self {

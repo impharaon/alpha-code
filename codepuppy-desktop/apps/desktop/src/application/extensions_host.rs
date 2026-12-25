@@ -399,6 +399,19 @@ impl ConnectorLaunch {
     }
 }
 
+/// What an engine said of a connector of a package.
+pub struct ConnectorWord {
+    package: PackageKey,
+    entry: String,
+    seen: Seen,
+}
+
+impl ConnectorWord {
+    pub fn is_starting(&self) -> bool {
+        self.seen.works == Works::Loading
+    }
+}
+
 fn entry_of<'a>(package: &'a RuntimePackage, connector: &ConnectorDefinition) -> Option<&'a RuntimeEntry> {
     let id = |entry: &RuntimeEntry| entry.entry.get("id").and_then(Value::as_str) == Some(&connector.entry_id);
     package.entries.iter().find(|entry| id(entry))
@@ -440,6 +453,12 @@ pub trait ConnectorLauncher: Send + Sync {
     /// The engine that runs the packages now, for the user. Only what it says of one says that it works. Waits for
     /// nothing.
     fn present(&self) -> Option<EngineGeneration> {
+        None
+    }
+
+    /// How the engine that runs now says each of `on` is, and which engine that is. One it has not taken up as it is
+    /// set now it says nothing of. Runs off the frame, starts nothing and keeps no engine from ending.
+    fn listed(&self, _on: &[ConnectorLaunch]) -> Option<(EngineGeneration, Vec<Works>)> {
         None
     }
 
@@ -1551,12 +1570,36 @@ impl ExtensionsHost {
         self.services.launcher.as_ref()?.present()
     }
 
-    /// Keeps what an engine `seen` says of the part `entry` of the package `key`.
-    fn hear(&mut self, key: &PackageKey, entry: &str, seen: Seen) {
+    /// Keeps what an engine `seen` says of the part `entry` of the package `key`. Returns whether that is news.
+    fn hear(&mut self, key: &PackageKey, entry: &str, seen: Seen) -> bool {
         let part = (key.clone(), entry.to_owned());
-        if seen.takes_over(self.seen.get(&part), self.present()) {
-            self.seen.insert(part, seen);
-        }
+        seen.takes_over(self.seen.get(&part), self.present()) && self.seen.insert(part, seen) != Some(seen)
+    }
+
+    /// What asks the engine that runs how the connectors are that are on; what it says is for
+    /// [`Self::engine_said`]. `None` when none is on, or no engine runs.
+    pub fn ask_engine(&self) -> Option<impl FnOnce() -> Vec<ConnectorWord> + Send + 'static> {
+        let launcher = self.services.launcher.clone().filter(|launcher| launcher.present().is_some())?;
+        let on = Some(self.launches()).filter(|on| !on.is_empty())?;
+        Some(move || {
+            let Some((by, works)) = launcher.listed(&on) else { return Vec::new() };
+            let said = on.iter().zip(works).filter_map(|(launch, works)| {
+                let revision = setup_of(&launch.package, launch.entry()?);
+                let seen = Seen { by: Some(by), revision, works };
+                Some(ConnectorWord {
+                    package: key_of(&launch.package)?,
+                    entry: launch.connector.entry_id.clone(),
+                    seen,
+                })
+            });
+            said.collect()
+        })
+    }
+
+    /// Takes in what the engine `said`. Returns whether any of it is news.
+    pub fn engine_said(&mut self, said: Vec<ConnectorWord>) -> bool {
+        said.into_iter()
+            .fold(false, |is_news, ConnectorWord { package, entry, seen }| self.hear(&package, &entry, seen) || is_news)
     }
 
     /// How the part `entry` of `package` works as it is installed now; `None` for one that only has to be read.

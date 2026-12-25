@@ -25,9 +25,9 @@ use codepuppy_contracts::settings::EndpointOverridesV1;
 
 use crate::claims::{AccountIdentity, AccountStatusV1, AccountSummaryV1};
 use crate::credentials::{
-    AccessToken, AllowedEnvSecrets, ByokKeyStatus, ByokKeyTable, CredentialGeneration, CredentialRevision,
-    CredentialTable, EnvSecretName, EnvironmentKey, IssuedCredentials, KeyMark, KeySource, PkceChallengeState,
-    PlatformPurposeScope, ServiceAt, TokenPurpose,
+    AccessToken, AllowedEnvSecrets, ByokKeyStatus, ByokKeyTable, CredentialError, CredentialGeneration,
+    CredentialRevision, CredentialTable, EnvSecretName, EnvironmentKey, IssuedCredentials, KeyMark, KeySource,
+    PkceChallengeState, PlatformPurposeScope, ServiceAt, TokenPurpose,
 };
 use crate::environments::{
     DiscoveredEndpoints, Edition, EndpointInputs, EndpointUrl, EnvironmentTier, EnvironmentsV1,
@@ -119,13 +119,14 @@ pub struct CredentialLease {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlatformModels {
     pub base_url: EndpointUrl,
-    pub credential: Redacted<String>,
+    /// `None` once it has ended: the next one is on its way.
+    pub credential: Option<Redacted<String>>,
 }
 
 /// What an engine of one account calls models with.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ModelAccess {
-    /// `None` while the account holds no valid credential for models.
+    /// `None` while the account holds no credential for models.
     pub platform: Option<PlatformModels>,
     /// The user's own key of each provider the application knows that has one.
     pub provider_keys: Vec<(ProviderId, Redacted<String>)>,
@@ -938,11 +939,13 @@ impl AccountService {
         if state.epoch != epoch {
             return Err(DomainError::StaleEpoch);
         }
-        let token = state.credentials.token_for(purpose, self.time_for(&state)).ok();
-        let platform = token.zip(self.route(&state, process, manual).ok()).map(|(token, route)| PlatformModels {
-            base_url: route.model_route().base_url,
-            credential: token.access_token.clone(),
-        });
+        let credential = match state.credentials.token_for(purpose, self.time_for(&state)) {
+            Ok(token) => Some(Some(token.access_token.clone())),
+            Err(CredentialError::Expired(_)) => Some(None),
+            Err(_) => None,
+        };
+        let route = self.route(&state, process, manual).ok().map(|route| route.model_route().base_url);
+        let platform = credential.zip(route).map(|(credential, base_url)| PlatformModels { base_url, credential });
         let keyed = state.provider_keys().into_iter();
         Ok(ModelAccess {
             platform,

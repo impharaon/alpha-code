@@ -28,7 +28,7 @@ use codepuppy_contracts::layout::{
     DataRootLayout, EngineStoragePaths, EngineStorageRoots, LayoutKey, ResolvedDataLayout,
 };
 use codepuppy_contracts::ports::{ClockPort, MonotonicInstant};
-use codepuppy_contracts::primitives::{Sha256Digest, Sha256Hasher, UtcTimestamp};
+use codepuppy_contracts::primitives::{Redacted, Sha256Digest, Sha256Hasher, UtcTimestamp};
 use codepuppy_contracts::runtime::RuntimeState;
 use codepuppy_contracts::session::{PromptAdmission, PromptSubmissionSnapshot};
 use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome};
@@ -407,8 +407,9 @@ impl CredentialSources {
         }
         let mut platform = None;
         if let Some(access) = models.platform {
-            add(PLATFORM_CREDENTIAL, access.credential)?;
-            platform = Some(access.base_url);
+            platform = access.credential.is_some().then_some(access.base_url);
+            // An empty one says that it has ended: a call waits for the next one (`platform-credential-header.ts`).
+            add(PLATFORM_CREDENTIAL, access.credential.unwrap_or_else(|| Redacted::new(String::new())))?;
         }
         let table = CredentialsTable::new(entries).ok()?;
         let given = Given { platform, table: Some(table.digest()) };
@@ -1879,7 +1880,9 @@ impl ManagedEngineActivator {
             };
             login_shell::ask(&self.layout, shell, || !start.cancel.is_cancelled());
         }
-        let models = self.models_of(start.account_epoch)?;
+        let mut models = self.models_of(start.account_epoch)?;
+        // One that starts without a good credential is replaced once there is one.
+        models.platform.take_if(|platform| platform.credential.is_none());
         let provider_keys = told_apart(&models);
         // Without a fence every tool writes where it always did.
         let tools = fence.as_ref().map(|_| tool_variables(&prepared.data_root, &prepared.home)).unwrap_or_default();
@@ -2318,7 +2321,8 @@ impl EngineActivatorPort for ManagedEngineActivator {
             return false;
         }
         let same_keys = told_apart(&models) == engine.provider_keys;
-        match (&engine.endpoint, models.platform.map(|platform| platform.base_url)) {
+        let usable = models.platform.filter(|platform| platform.credential.is_some());
+        match (&engine.endpoint, usable.map(|platform| platform.base_url)) {
             // An expired credential is replaced once it was renewed; the turn that runs keeps it.
             (Some(_), None) => return same_keys,
             (started, now) if *started == now => {}

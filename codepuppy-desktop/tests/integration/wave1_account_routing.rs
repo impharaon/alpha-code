@@ -2049,7 +2049,7 @@ impl CallingEngine {
         let access = self.account.get()?.model_access(epoch)?;
         if provider == PLATFORM {
             let platform = access.platform?;
-            return Some((platform.base_url.to_string(), platform.credential.expose_secret().clone()));
+            return Some((platform.base_url.to_string(), platform.credential?.expose_secret().clone()));
         }
         let display = provider.strip_suffix("-byok").unwrap_or(provider);
         let (address, key) = if let Some(adapter) = byok_adapter(display) {

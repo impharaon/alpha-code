@@ -389,6 +389,46 @@ fn a_turn_that_outlasts_its_credentials_goes_on_with_good_ones() {
     run.quits();
 }
 
+/// The computer slept past the end of the credentials in the middle of a turn, and the network is not back yet when it
+/// wakes: the renewal has to be tried again. The turn waits for it. Nothing goes out with what has ended.
+#[test]
+fn a_turn_goes_on_after_a_sleep_although_the_first_renewal_does_not_get_through() {
+    let machine = machine("chat-slept");
+    let mut run = Run::start(&machine);
+    run.begins();
+    for control in [TIER_BUTTON, "conversation/tier-ask"] {
+        press(&mut run.rt, control);
+    }
+    let command = json!({ "command": "cat notes.txt", "description": "Reads the notes" });
+    machine.gateway.calls_next("call_slept", "shell", &command);
+    machine.gateway.says_next("on friday");
+    run.send("when is it?", SEND);
+    run.wait("the card", |rt| element(rt, &card("allow-once")).is_some());
+
+    let (clock, platform) = (&machine.world.clock, &machine.world.platform);
+    let renewals = || platform.count("POST /auth/token") - 1;
+    {
+        let mut platform = platform.state();
+        platform.next.insert("POST /auth/token".into(), [Fate::Lost].into());
+        platform.expired.insert(access_token("acct_a", "model.invoke", 1));
+        platform.clock = Some(NOW + 2 * TOKEN_LIFE);
+    }
+    clock.advance_millis((TOKEN_LIFE + 60_000).try_into().unwrap());
+    press(&mut run.rt, &card("allow-once"));
+    run.wait("the first try", |_| renewals() == 1);
+    // The command ends, and the model is to be told what it said.
+    run.wait("the command", |rt| element(rt, &card("allow-once")).is_none());
+    let until = Instant::now() + std::time::Duration::from_secs(2);
+    run.wait("what the turn does without credentials", |_| Instant::now() > until);
+    assert_eq!(machine.gateway.turns().len(), 1, "it was asked with what had ended");
+    clock.advance_millis(31_000);
+    run.ends_with("on friday");
+    let bearers: Vec<_> = machine.gateway.turns().into_iter().map(|turn| turn.bearer.unwrap()).collect();
+    let [first, second] = bearers.as_slice() else { panic!("{} requests of the turn", bearers.len()) };
+    assert!(first != second && subject_of(second) == "acct_a");
+    run.quits();
+}
+
 /// The model is told the edited message and nothing of what stood behind it, also while it was answering
 /// and after a restart. A chat that was taken back by mistake goes on with all of it.
 #[test]

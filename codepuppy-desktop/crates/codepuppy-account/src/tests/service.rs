@@ -17,8 +17,8 @@ use crate::credentials::{AllowedEnvSecrets, ByokKeyTable, EnvironmentKey, KeySou
 use crate::credentials::{CredentialError, CredentialGeneration, EnvSecretName, PlatformPurposeScope, TokenPurpose};
 use crate::environments::{DiscoveredEndpoints, Edition, EndpointSource, ProcessEndpointOverrides, RouteMode};
 use crate::service::{
-    ModelAccess, PkceCallback, RefreshFailure, RenewalAction, RenewalOutcome, RenewalSettlement, RenewalTicketId,
-    RestoredAccount, SignInGrant, SignInLeft, StoredAuth,
+    ModelAccess, PkceCallback, PlatformModels, RefreshFailure, RenewalAction, RenewalOutcome, RenewalSettlement,
+    RenewalTicketId, RestoredAccount, SignInGrant, SignInLeft, StoredAuth,
 };
 use crate::{AuthState, Command, CredentialSlot, CredentialTable, CredentialWriter, DomainError};
 
@@ -419,15 +419,18 @@ fn what_models_are_called_with_is_one_accounts_at_one_moment_or_refused() {
     let given = access(first).unwrap();
     let platform = given.platform.as_ref().unwrap();
     let route = h.service.resolve_endpoints(&process, &manual).unwrap().model_route().base_url;
-    assert_eq!((platform.credential.expose_secret().as_str(), &platform.base_url), ("a-model.invoke", &route));
+    let token = |platform: &PlatformModels| platform.credential.as_ref().map(|token| token.expose_secret().clone());
+    assert_eq!((token(platform).as_deref(), &platform.base_url), (Some("a-model.invoke"), &route));
     assert_eq!(key(&given), ["own-key"]);
 
     let second = h.sign_in("b", None);
     assert_eq!(access(first), Err(DomainError::StaleEpoch), "not even the keys, which are nobody's");
-    assert_eq!(access(second).unwrap().platform.unwrap().credential.expose_secret(), "b-model.invoke");
+    assert_eq!(token(&access(second).unwrap().platform.unwrap()).as_deref(), Some("b-model.invoke"));
     h.clock.advance_millis(900_000);
     let expired = access(second).unwrap();
-    assert_eq!((expired.platform.is_none(), key(&expired)), (true, vec![String::from("own-key")]));
+    let platform = expired.platform.as_ref().unwrap();
+    assert_eq!((token(platform), &platform.base_url), (None, &route), "it has ended, and another one is to come");
+    assert_eq!(key(&expired), ["own-key"]);
 }
 
 #[test]

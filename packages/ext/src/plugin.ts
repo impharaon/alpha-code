@@ -31,7 +31,7 @@ import { loadProjectPlugins, projectPluginContext, trackMcpNamespaces } from "./
 import { applyPromptTakeover } from "./codepuppy-prompts"
 import { applyFactoryDeny, factoryDeniedSkills } from "./factory-deny"
 import { rebrandSystem } from "./prompt-rebrand"
-import { platformRequestCredentialHeader } from "./platform-credential-header"
+import { currentPlatformRequestCredentialHeader } from "./platform-credential-header"
 import { EXTERNAL_DIRECTORY_AGENTS, externalDirectoryRules, placeAfterBase } from "./external-directory-rule"
 import { codePuppyWebSearchFailureOf, searchExa } from "./exa-websearch"
 import { estimateRequestTokens, fitOutputBudget } from "./output-budget"
@@ -475,8 +475,10 @@ export const CodePuppyExt: Plugin.Plugin = {
       // REQ-236 `#1562`:平台代理节点的凭据每次请求现读,续期热应用不必重启引擎;读不到就抛,请求不发出。
       // 写在 http.request:2.x 的路由层在 model.request 之后才按 apiKey 写 Authorization(packages/ai/src/route/auth.ts),
       // 那里加的头会被注入的占位 apiKey 盖掉;http.request 拿到的是鉴权之后、即将发出的请求(#1662 parity B4)。
-      await context.session.hook("http.request", (event) => {
-        const authorization = platformRequestCredentialHeader({ requestURL: event.request.url, platform: bootstrap.platform })
+      await context.session.hook("http.request", async (event) => {
+        const authorization = await currentPlatformRequestCredentialHeader({
+          requestURL: event.request.url, platform: bootstrap.platform, signal: event.request.signal,
+        })
         if (!authorization) return
         event.request.headers.set("authorization", authorization)
         const url = routePlatformUrl(event.request.url, bootstrap.platform.modelProxyBaseURL, bootstrap.platform.directModelProxyBaseURL, bootstrap.platform.routeRef)

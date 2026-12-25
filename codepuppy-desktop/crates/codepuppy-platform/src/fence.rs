@@ -157,6 +157,15 @@ pub struct FencePolicySpec {
     pub office_sockets: Option<OfficeSockets>,
 }
 
+impl FencePolicySpec {
+    /// What whoever runs in this fence writes, for whoever has to say so: every folder, its own among them, and the
+    /// places beside them. What is protected stays closed in all of it.
+    pub fn into_writes(self) -> (Vec<CanonicalDirectory>, Vec<OpenPlace>) {
+        let own = self.engine_storage.into_iter().chain([self.scratch]);
+        (self.writable_roots.into_iter().chain(own).collect(), self.free_places)
+    }
+}
+
 /// Which input a compile error refers to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FenceField {
@@ -567,6 +576,23 @@ mod tests {
 
     fn position(text: &str, needle: &str) -> usize {
         text.find(needle).unwrap_or_else(|| panic!("missing {needle:?} in\n{text}"))
+    }
+
+    /// What the engine is told of where it may write is what its profile opens, no more and no less.
+    #[test]
+    fn a_fence_says_every_place_its_profile_opens() {
+        let mut input = spec();
+        input.writable_roots.push(dir("/private/tmp"));
+        input.free_places = vec![OpenPlace::Folder("/Users/a/.npm".into()), OpenPlace::File("/Users/a/.npmrc".into())];
+        let text = compile_seatbelt_profile(&input).unwrap().text;
+        let open = &text[position(&text, "(allow file-write*\n")..position(&text, "  (literal \"/dev/null\")")];
+        let mut opened: Vec<_> = open.lines().skip(1).map(|line| line.trim().to_owned()).collect();
+        let (writable, free) = input.into_writes();
+        let folders = writable.iter().map(|folder| format!("(subpath \"{}\")", folder.as_str()));
+        let mut said: Vec<_> = folders.chain(free.iter().map(place_rule)).collect();
+        opened.sort_unstable();
+        said.sort_unstable();
+        assert_eq!(said, opened);
     }
 
     #[test]

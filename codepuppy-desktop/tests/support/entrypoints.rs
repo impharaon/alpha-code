@@ -52,7 +52,7 @@ use codepuppy_ui::components::{Component, DirectoryRow, Menu, MenuEntry, StatusM
 use codepuppy_ui::host::{A11yRole, ElementInfo, Ime, Key, Mods, Runtime};
 use codepuppy_ui::{ChoiceLabel, I18nCatalog, Locale, Message, Node, approval_part_key};
 use feature_conversation::COMPOSER;
-use feature_customization::{ADD_KEY, CRUMBS_KEY, IMPORT_INPUT_KEY, IMPORT_KEY, ItemRef, installed_key};
+use feature_customization::{ADD_KEY, IMPORT_INPUT_KEY, IMPORT_KEY, ItemRef, installed_key};
 use feature_workspace::TERMINAL_SCREEN_KEY;
 use serde_json::{Map, Value, json};
 
@@ -1981,18 +1981,9 @@ pub fn offered(rt: &Runtime<WindowShell>) -> Vec<String> {
     cards(rt, OFFERS).into_iter().map(|(_, name)| name).collect()
 }
 
-/// Shows the list whose tab is `tab`, from the page of a package as well.
-#[track_caller]
-pub fn show_list(rt: &mut Runtime<WindowShell>, tab: &str) {
-    if element(rt, tab).is_none() {
-        press(rt, &format!("{CRUMBS_KEY}#0"));
-    }
-    press(rt, tab);
-}
-
 #[track_caller]
 pub fn show_packages(rt: &mut Runtime<WindowShell>) {
-    show_list(rt, "customization/tab-packages");
+    press(rt, "app/customize-packages");
 }
 
 /// Shows the packages with what the catalog has. The page asks for it by itself as it opens.

@@ -708,7 +708,7 @@ fn a_connector_is_imported(run: &mut Run, shared: &Shared, call: &str) {
     let config = shared.folder.join("other-tool.json");
     write(&config, file.to_string().as_bytes());
     go(&mut run.rt, Surface::Customization);
-    show_list(&mut run.rt, "customization/tab-connectors");
+    press(&mut run.rt, "app/customize-connectors");
     import_from(&mut run.rt, config.to_str().unwrap());
     run.wait("what comes along", |rt| element(rt, "customization/consent:allow").is_some());
     press(&mut run.rt, "customization/consent:allow");
@@ -740,7 +740,7 @@ fn a_connector_asks_the_user(run: &mut Run, call: &str) {
 /// Opens the page of the connector and does there what its menu calls `message`.
 fn on_the_page_of_the_connector(run: &mut Run, message: Message) {
     go(&mut run.rt, Surface::Customization);
-    show_list(&mut run.rt, "customization/tab-connectors");
+    press(&mut run.rt, "app/customize-connectors");
     let card = cards(&run.rt, INSTALLED).swap_remove(0).0;
     press(&mut run.rt, &open_key(&card));
     choose_in(&mut run.rt, DETAIL_MENU, message);
@@ -1014,7 +1014,7 @@ fn what_runs_beside_the_engine_keeps_its_own_fence(run: &mut Run, shared: &Share
     let config = shared.folder.join("one-more-tool.json");
     write(&config, file.to_string().as_bytes());
     go(&mut run.rt, Surface::Customization);
-    show_list(&mut run.rt, "customization/tab-connectors");
+    press(&mut run.rt, "app/customize-connectors");
     import_from(&mut run.rt, config.to_str().unwrap());
     run.wait("what comes along", |rt| element(rt, "customization/consent:allow").is_some());
     press(&mut run.rt, "customization/consent:allow");

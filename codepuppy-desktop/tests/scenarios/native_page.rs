@@ -636,7 +636,7 @@ impl App<'_> {
     /// The list `channel` of the extensions, with what the catalog has.
     fn shows_extensions(&mut self, channel: &str) {
         go(&mut self.rt, Surface::Customization);
-        self.press(&format!("customization/tab-{channel}"));
+        self.press(&format!("app/customize-{channel}"));
         self.until("the catalog", |rt| !offered(rt).is_empty());
     }
 

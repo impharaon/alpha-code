@@ -427,7 +427,7 @@ fn what_is_changed_about_the_extensions_counts_without_a_new_start() {
     let brings = |run: &mut Run, says: &str| {
         write(&file, format!("---\nname: notes\ndescription: Takes notes\n---\n\n{says}\n").as_bytes());
         go(&mut run.rt, Surface::Customization);
-        show_list(&mut run.rt, "customization/tab-skills");
+        press(&mut run.rt, "app/customize-skills");
         import_from(&mut run.rt, file.to_str().unwrap());
         press(&mut run.rt, "customization/consent:allow");
         let status = |rt: &Runtime<WindowShell>| {
@@ -464,12 +464,12 @@ fn what_is_changed_about_the_extensions_counts_without_a_new_start() {
 
     offers(&mut run, "@explore", true);
     go(&mut run.rt, Surface::Customization);
-    show_list(&mut run.rt, "customization/tab-skills");
+    press(&mut run.rt, "app/customize-skills");
     choose_in(&mut run.rt, "customization/builtin/command:init:menu", Message::CustomizationRewrite);
     fill(&mut run.rt, BUILTIN_TEXT_KEY, "Count the files of this folder.");
     press(&mut run.rt, BUILTIN_SAVE_KEY);
     assert_eq!(page_says(&run.rt).as_deref(), Some(Message::CustomizationBuiltinSaved.key()));
-    show_list(&mut run.rt, "customization/tab-agents");
+    press(&mut run.rt, "app/customize-agents");
     choose_in(&mut run.rt, "customization/builtin/agent:explore:menu", Message::CustomizationBan);
     go(&mut run.rt, Surface::Conversation);
     offers(&mut run, "@explore", false);

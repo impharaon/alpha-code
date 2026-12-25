@@ -136,6 +136,8 @@ impl Part for DirectoryRow {
         let name = draw.say(&self.name);
         let color = if self.is_dimmed { palette.text_muted } else { palette.text_primary };
         let title = draw.label(name.clone(), TextSize::Label, Weight::Medium, color);
+        // Full-width brackets take half their place, as in the released client (`extension-hub.css`).
+        let title = title.font_features([(*b"halt", 1)]);
         let title = row().items_center().gap(6.0).child(title).children(draw.nodes(self.places.at(1)));
         let description = self.description.as_ref().map(|words| draw.say(words));
         let line = description.clone().map(|words| {

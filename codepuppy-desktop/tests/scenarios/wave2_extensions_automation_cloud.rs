@@ -489,7 +489,7 @@ fn a_ledger_that_cannot_be_read_after_a_commit_keeps_the_last_good_snapshot_and_
         "the rows read before stay"
     );
     let mut rt = runtime(host.open_window(Surface::Customization), false);
-    press(&mut rt, "customization/tab-packages");
+    press(&mut rt, "app/customize-packages");
     assert_eq!(cards(&rt, INSTALLED).len(), 1, "the page is not shown empty");
 }
 
@@ -1505,7 +1505,7 @@ mod with_the_engine_of_this_repository {
 
         // The user names the file, agrees to what it becomes, and enters the key it does not take over.
         go(&mut rt, Surface::Customization);
-        press(&mut rt, "customization/tab-connectors");
+        press(&mut rt, "app/customize-connectors");
         import_from(&mut rt, "other-tool/mcp.json");
         wait(&mut rt, "the question", |rt| element(rt, "customization/consent:allow").is_some());
         press(&mut rt, "customization/consent:allow");

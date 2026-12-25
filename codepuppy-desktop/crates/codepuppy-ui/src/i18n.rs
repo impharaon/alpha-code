@@ -872,7 +872,6 @@ messages! {
         zh: "这个版本读不懂云服务的回答，请更新应用",
         en: "This version doesn’t understand the cloud’s answer. Update the app."
     }
-    CustomizationChannelsLabel = "customization.channels.label" { zh: "扩展类型", en: "Extension types" }
     CustomizationSkills = "customization.skills" { zh: "技能", en: "Skills" }
     CustomizationAgents = "customization.agents" { zh: "助手", en: "Agents" }
     CustomizationConnectors = "customization.connectors" { zh: "连接器", en: "Connectors" }
@@ -2554,7 +2553,6 @@ mod tests {
             "settings.error.revision-conflict",
             "settings.error.write-failed",
             "customization.none",
-            "customization.channels.label",
             "workspace.choose",
             "account.sign-in",
             "conversation.composer.label",

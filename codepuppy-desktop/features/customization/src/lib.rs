@@ -8,7 +8,7 @@ use codepuppy_contracts::entities::{InstallScope, PackageId, ProjectId};
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_ui::components::{Stack, Status, Toast, ToastLook, Toasts};
 use codepuppy_ui::i18n::I18nCatalog;
-use codepuppy_ui::{Choice, ChoiceLabel, Command, Locale, Message, Node, UiIntent, nodes};
+use codepuppy_ui::{ChoiceLabel, Command, Locale, Message, Node, UiIntent, nodes};
 
 mod builtin;
 mod card;
@@ -23,7 +23,6 @@ pub use options::{
     OPTIONS_BEYOND, OPTIONS_SAVE, OptionKind, OptionRow, OptionValue, option_field, option_input, option_switch,
 };
 
-const CHANNELS_KEY: &str = "customization/channels";
 /// The search of the list. What is typed closes the page of a package.
 pub const SEARCH_KEY: &str = "customization/search";
 const SEARCH_CLEAR: &str = "customization.search.clear";
@@ -32,7 +31,7 @@ pub const ADD_KEY: &str = "customization/add";
 const UPDATE_ALL: &str = "customization.update-all";
 const READ_AGAIN: &str = "customization.read-again";
 /// The way back from the page of a package.
-pub const CRUMBS_KEY: &str = "customization/crumbs";
+const CRUMBS_KEY: &str = "customization/crumbs";
 const BACK: &str = "customization.back";
 const BACK_TO_PACKAGE: &str = "customization.back-to-package";
 /// The tabs of the page of a package, or of a part of one.
@@ -101,15 +100,6 @@ impl CustomizationChannel {
             Self::Agents => Message::CustomizationSearchAgents,
             Self::Connectors => Message::CustomizationSearchConnectors,
             Self::Packages => Message::CustomizationSearchPackages,
-        }
-    }
-
-    const fn tab_key(self) -> &'static str {
-        match self {
-            Self::Skills => "customization/tab-skills",
-            Self::Agents => "customization/tab-agents",
-            Self::Connectors => "customization/tab-connectors",
-            Self::Packages => "customization/tab-packages",
         }
     }
 }
@@ -571,15 +561,6 @@ pub enum FeatureAction {
     PutOffSkill(SkillRef),
 }
 
-fn channel_tabs(channel: CustomizationChannel) -> Node {
-    let tab = |tab: CustomizationChannel| Choice::message(tab.tab_key(), tab.message().key(), tab == channel, true);
-    Node::Tabs {
-        key: CHANNELS_KEY,
-        label_message: Message::CustomizationChannelsLabel.key(),
-        tabs: CustomizationChannel::ALL.into_iter().map(tab).collect(),
-    }
-}
-
 pub fn view(props: &ViewProps) -> Node {
     let mut children = match &props.shown {
         Shown::Package(_) => detail::package(props),
@@ -587,11 +568,7 @@ pub fn view(props: &ViewProps) -> Node {
         Shown::Offer { package, part } => detail::offer(props, package, part.as_deref()),
         Shown::List => None,
     }
-    .unwrap_or_else(|| {
-        let mut children = vec![channel_tabs(props.channel)];
-        children.extend(list::view(props));
-        children
-    });
+    .unwrap_or_else(|| list::view(props));
     children.extend(prompt::dialog(props));
     let toasts = props.notice.iter();
     let toasts = toasts.map(|notice| Toast::new("customization/notice", notice.look, notice.words.clone())).collect();
@@ -617,7 +594,6 @@ fn chosen(props: &ViewProps, listbox: &str, index: usize) -> Option<FeatureActio
     let everywhere = |package: &PackageId| ItemRef { id: package.clone(), scope: InstallScope::Global };
     let is = |status| move |package: &&InstalledPackage| package.status == status;
     Some(match listbox {
-        CHANNELS_KEY => FeatureAction::SelectChannel(*CustomizationChannel::ALL.get(index)?),
         TABS_KEY => FeatureAction::ShowTab(index),
         INSTALLED_OPEN => FeatureAction::Show(Shown::Package(item()?)),
         INSTALLED_SWITCH => {

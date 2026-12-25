@@ -2374,7 +2374,7 @@ mod tests {
 
     /// Refreshes the catalog on the page of the packages, installs its first entry and shows its page.
     fn install_connector(rt: &mut Runtime<WindowShell>) {
-        press(rt, "customization/tab-packages");
+        press(rt, "app/customize-packages");
         refresh(rt);
         install_first(rt);
         assert_eq!((error(rt), notice(rt)), (None, added()));
@@ -2390,7 +2390,7 @@ mod tests {
         let (key, tree) = (offer.key(), desk.tree(&offer.definition));
         desk.web.publish(1, std::slice::from_ref(&offer));
         let mut rt = desk.start();
-        press(&mut rt, "customization/tab-connectors");
+        press(&mut rt, "app/customize-connectors");
         assert_eq!((error(&rt), notice(&rt)), (None, None), "nobody pressed anything");
         assert_eq!(offered(&rt), ["音视频理解"], "the page shows what is published as it opens");
 
@@ -2473,7 +2473,7 @@ mod tests {
         let unreachable = Some(Message::CustomizationConnectorFailed.key());
         let untrusted = Some(Message::CustomizationCatalogUntrusted.key());
         let mut rt = desk.start();
-        press(&mut rt, "customization/tab-connectors");
+        press(&mut rt, "app/customize-connectors");
         // Nobody pressed for it, so nobody is told of a failure but where the catalog would be.
         let retry = "customization/catalog-unread:retry";
         assert_eq!((error(&rt), notice(&rt), offered(&rt)), (None, None, Vec::new()));
@@ -2708,7 +2708,7 @@ mod tests {
         let id = offer.definition["id"].as_str().unwrap().to_owned();
         desk.web.publish(1, std::slice::from_ref(&offer));
         let mut rt = desk.start();
-        press(&mut rt, "customization/tab-connectors");
+        press(&mut rt, "app/customize-connectors");
         refresh(&mut rt);
         let asking = ask_to_install(&mut rt, install_request(&id, "this-project", "/tmp/cp-hub-project"));
         press(&mut rt, "customization/request:allow");
@@ -2978,7 +2978,7 @@ mod tests {
     fn an_imported_plugin_waits_for_consent_and_one_that_keeps_crashing_stays_out_until_let_back_in() {
         let desk = Desk::new("breaker");
         let mut rt = desk.start();
-        press(&mut rt, "customization/tab-packages");
+        press(&mut rt, "app/customize-packages");
         let window = rt.state.window();
         let id = superpowers().definition["id"].as_str().unwrap().to_owned();
         let key = PackageKey { id: PackageId::new(id).unwrap(), scope: InstallScope::Global };
@@ -3059,7 +3059,7 @@ mod tests {
     fn a_project_package_and_the_projects_own_settings_wait_for_the_users_trust() {
         let desk = Desk::new("trust");
         let mut rt = desk.start();
-        press(&mut rt, "customization/tab-packages");
+        press(&mut rt, "app/customize-packages");
         let window = rt.state.window();
         let (project, _, directory) = host(&rt).core.borrow().chat_project(window).unwrap();
         let scope = InstallScope::Project { project_id: project };
@@ -3108,7 +3108,7 @@ mod tests {
         };
         let name = String::from("音视频理解");
         assert_eq!((rows(&rt), items(&rt)), ((Vec::new(), 1), Vec::new()), "the catalog was not refreshed yet");
-        press(&mut rt, "customization/tab-connectors");
+        press(&mut rt, "app/customize-connectors");
         refresh(&mut rt);
         assert_eq!(rows(&rt), (vec![(name.clone(), false, false)], 0));
         install_first(&mut rt);
@@ -3210,7 +3210,7 @@ mod tests {
             other => panic!("{other:?}"),
         };
         let everywhere = || install_request(&id, "all-projects", "/tmp/cp-hub-project");
-        press(&mut rt, "customization/tab-connectors");
+        press(&mut rt, "app/customize-connectors");
         let unknown = install_request("package:unknown", "all-projects", "/tmp/cp-hub-project");
         assert_eq!(ask_now(&rt, unknown), refused(HubInstallRefusal::Invalid));
 
@@ -3239,7 +3239,7 @@ mod tests {
         let id = offer.definition["id"].as_str().unwrap().to_owned();
         desk.web.publish(1, std::slice::from_ref(&offer));
         let mut rt = desk.start();
-        press(&mut rt, "customization/tab-connectors");
+        press(&mut rt, "app/customize-connectors");
         refresh(&mut rt);
 
         let elsewhere = ask_to_install(&mut rt, install_request(&id, "this-project", "/tmp/cp-hub-elsewhere"));
@@ -3287,7 +3287,7 @@ mod tests {
     fn start_offering(desk: &Desk, offers: &[Offer]) -> Runtime<WindowShell> {
         desk.web.publish(1, offers);
         let mut rt = desk.start();
-        press(&mut rt, "customization/tab-packages");
+        press(&mut rt, "app/customize-packages");
         refresh(&mut rt);
         assert_eq!((error(&rt), offered(&rt).len()), (None, offers.len()));
         rt
@@ -3472,7 +3472,7 @@ mod tests {
         let (key, id) = (offer.key(), offer.definition["id"].as_str().unwrap().to_owned());
         desk.web.publish(1, std::slice::from_ref(&offer));
         let mut rt = desk.start();
-        press(&mut rt, "customization/tab-packages");
+        press(&mut rt, "app/customize-packages");
         refresh(&mut rt);
         assert_eq!((error(&rt), offered(&rt).len()), (None, 1));
         let other = host(&rt).open_window(Surface::Customization).window();
@@ -3742,7 +3742,7 @@ mod tests {
         let id = offer.definition["id"].as_str().unwrap().to_owned();
         desk.web.publish(1, std::slice::from_ref(&offer));
         let mut rt = desk.start();
-        press(&mut rt, "customization/tab-connectors");
+        press(&mut rt, "app/customize-connectors");
         refresh(&mut rt);
         let request = install_request(&id, "all-projects", "/tmp/cp-hub-project");
         let first = host(&rt).core.borrow().extensions_host().request_from_chat(&request, ACCOUNT).unwrap();
@@ -3867,7 +3867,7 @@ mod tests {
         }"#;
         let desk = Desk::new("import-connector");
         let mut rt = desk.start();
-        press(&mut rt, "customization/tab-connectors");
+        press(&mut rt, "app/customize-connectors");
         import_file(&mut rt, &desk.root.join("other-tool/mcp.json"), CONFIG.as_bytes());
         assert_eq!((error(&rt), field(&rt, IMPORT_INPUT_KEY)), (None, None), "it is read, and asked about");
         let page_now = page(&rt);
@@ -3911,7 +3911,7 @@ mod tests {
         // It is there after a start, and gone with the package.
         let sealed = PathBuf::from(sealed.unwrap());
         let mut rt = desk.start();
-        press(&mut rt, "customization/tab-connectors");
+        press(&mut rt, "app/customize-connectors");
         open_installed(&mut rt);
         press(&mut rt, "customization/detail-options");
         assert_eq!(field(&rt, option_input(0)).as_deref(), Some("••••••"));
@@ -3926,7 +3926,7 @@ mod tests {
     fn a_skill_is_imported_with_its_folder_and_an_agent_as_the_one_file_it_is() {
         let desk = Desk::new("import-files");
         let mut rt = desk.start();
-        press(&mut rt, "customization/tab-skills");
+        press(&mut rt, "app/customize-skills");
         let samples = json_file("codepuppy-desktop/crates/codepuppy-extensions/testdata/local-imports.json");
         let bytes = |value: &Value| decode_base64(value.as_str().unwrap()).unwrap();
         let folder = desk.root.join("other-tool/skills/frontend-design");
@@ -3973,7 +3973,7 @@ mod tests {
         };
         let path = desk.root.join("other-tool/skills/notes/SKILL.md");
         let imports = |rt: &mut Runtime<WindowShell>, says: &str| {
-            press(rt, "customization/tab-skills");
+            press(rt, "app/customize-skills");
             import_file(rt, &path, format!("---\nname: notes\ndescription: Takes notes\n---\n\n{says}\n").as_bytes());
             press(rt, "customization/consent:allow");
             assert_eq!(error(rt), None);
@@ -4060,7 +4060,7 @@ mod tests {
         let says = |rt: &Runtime<WindowShell>, name: &str| {
             page(rt).component::<DirectoryRow>(&format!("customization/builtin/{name}")).unwrap().description.clone()
         };
-        press(&mut rt, "customization/tab-skills");
+        press(&mut rt, "app/customize-skills");
         choose_in(&mut rt, review, Message::CustomizationRewrite);
         type_text(&mut rt, BUILTIN_TEXT_KEY, "只看安全问题\n不改文件");
         let enter = KeyEvent { key: Key::Enter, mods: Mods::NONE };
@@ -4078,7 +4078,7 @@ mod tests {
         assert_eq!((error(&rt), page(&rt).find("customization/builtin").is_none()), (None, true));
         assert_eq!(says(&rt, "command:review"), Some(String::from("已自定义").into()));
 
-        press(&mut rt, "customization/tab-agents");
+        press(&mut rt, "app/customize-agents");
         choose_in(&mut rt, "customization/builtin/agent:plan:menu", Message::CustomizationHide);
         choose_in(&mut rt, "customization/builtin/agent:build:menu", Message::CustomizationBan);
         assert_eq!(desk.launcher.loads.lock().unwrap().len(), 2, "nothing is switched off before the answer");
@@ -4092,11 +4092,11 @@ mod tests {
         // After a start it is as it was, and all of it goes at once.
         drop(rt);
         let mut rt = desk.start();
-        press(&mut rt, "customization/tab-skills");
+        press(&mut rt, "app/customize-skills");
         choose_in(&mut rt, review, Message::CustomizationRewriteAgain);
         assert_eq!(text(&rt), "只看安全问题");
         press(&mut rt, "customization/builtin-cancel");
-        press(&mut rt, "customization/tab-agents");
+        press(&mut rt, "app/customize-agents");
         choose_in(&mut rt, "customization/builtin/agent:plan:menu", Message::CustomizationDefaults);
         press(&mut rt, "customization/builtin-defaults:confirm");
         assert_eq!(says(&rt, "agent:plan"), Some(Message::CustomizationAgentPlan.into()));
@@ -4107,7 +4107,7 @@ mod tests {
     fn a_file_that_cannot_be_imported_is_named_so_and_its_path_can_be_corrected() {
         let desk = Desk::new("import-refused");
         let mut rt = desk.start();
-        press(&mut rt, "customization/tab-connectors");
+        press(&mut rt, "app/customize-connectors");
         let missing = desk.root.join("other-tool/no-such.json");
         choose_in(&mut rt, ADD_KEY, Message::CustomizationImport);
         type_text(&mut rt, IMPORT_INPUT_KEY, missing.to_str().unwrap());

@@ -322,27 +322,6 @@ fn every_state_validates_and_resolves_in_both_locales() {
     }
 }
 
-#[test]
-fn the_four_channel_tabs_are_a_tab_list_and_pick_their_channel() {
-    let mut rt = runtime(on(CustomizationChannel::Skills));
-    assert_eq!(says(&rt, "customization/channels"), (A11yRole::TabList, String::from("扩展类型")));
-    for (key, label, selected) in [
-        ("customization/tab-skills", "技能", true),
-        ("customization/tab-agents", "助手", false),
-        ("customization/tab-connectors", "连接器", false),
-        ("customization/tab-packages", "扩展包", false),
-    ] {
-        let tab = a11y(&rt, key);
-        assert_eq!((tab.role(), tab.label(), tab.is_selected()), (A11yRole::Tab, Some(label), Some(selected)), "{key}");
-    }
-    let picked = |channel| Some(FeatureAction::SelectChannel(channel));
-    assert_eq!(press(&mut rt, "customization/tab-connectors"), picked(CustomizationChannel::Connectors));
-    assert_eq!(press(&mut rt, "customization/tab-packages"), picked(CustomizationChannel::Packages));
-    let english = runtime(ViewProps { locale: Locale::EnUs, ..full() });
-    assert_eq!(a11y(&english, "customization/tab-agents").label(), Some("Agents"));
-    assert_eq!(a11y(&english, "customization/channels").label(), Some("Extension types"));
-}
-
 /// Each channel has the groups of the released client: what is installed, then what the catalog has. A connector
 /// that is installed stays at its place in the catalog.
 #[test]

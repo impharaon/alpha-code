@@ -162,7 +162,7 @@
       "requiredSymbols": ["CustomizationChannel", "extension_channel"],
       "verificationTests": [
         "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_customization_entry_installs_signs_in_quarantines_and_removes",
-        "codepuppy-desktop/features/customization/src/tests.rs::the_four_channel_tabs_are_a_tab_list_and_pick_their_channel"
+        "codepuppy-desktop/apps/desktop/src/bindings/sidebar/tests.rs::the_center_lists_its_parts_and_the_packages_of_the_project_by_their_names"
       ],
       "provenBy": "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_customization_entry_installs_signs_in_quarantines_and_removes",
       "evidenceLevel": "④",

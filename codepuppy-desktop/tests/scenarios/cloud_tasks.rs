@@ -374,6 +374,36 @@ fn a_task_belongs_to_the_account_that_wrote_it() {
     assert!(tells(&rt, Message::AccountChanged), "{:?}", drawn(&rt));
 }
 
+/// Even when the same account signs out and signs back in while the folder dialog is open, the
+/// earlier epoch's pending Choosing step is frozen and never dispatched under the new epoch.
+#[test]
+fn i46_task_dialog_cannot_dispatch_after_account_epoch_change_even_for_same_account() {
+    let world = World::new("cloud-task-epoch");
+    let (host, mut rt) = opened_on(&world);
+    fill(&mut rt, QUESTION, "Epoch bound question");
+    press(&mut rt, START);
+    refresh(&mut rt);
+    assert!(rt.file_dialog().is_some(), "{:?}", page(&rt));
+
+    // In another window, sign out (epoch 2) and sign back in as the same account acct_a (epoch 3)
+    // while rt's folder dialog stays open.
+    let mut other = at_the_account(&host);
+    sign_out_by_menu(&mut other);
+    settled(&mut other);
+    sign_in(&world, &mut other, "account/sign-in", "acct_a");
+    settled(&mut rt);
+
+    rt.resolve_file_dialog(Some(world.folder.path.clone())).unwrap();
+    settled(&mut rt);
+    assert_eq!(
+        (dispatched(&world).len(), world.platform.count(DISPATCH)),
+        (0, 0),
+        "stale epoch Choosing task must never dispatch"
+    );
+    assert_eq!(value(&rt, QUESTION).as_str(), "Epoch bound question", "typed input is preserved");
+    assert!(tells(&rt, Message::AccountChanged), "{:?}", drawn(&rt));
+}
+
 /// A window on the page of the account, where somebody signs in.
 fn at_the_account(host: &DesktopHost) -> Runtime<WindowShell> {
     let mut rt = opened(host.open_window(Surface::Account).headless(WINDOW, Env::new(false, 2.0)));

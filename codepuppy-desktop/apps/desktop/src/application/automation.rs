@@ -3597,8 +3597,11 @@ mod tests {
         rt.key(KeyEvent { key: Key::Enter, mods: Mods::NONE });
         rt.key(KeyEvent { key: Key::Text(String::from("今天的进展")), mods: Mods::NONE });
         assert!(!has(&mut rt, "automation/new-failure"), "what was wrong before is not any more");
-        let typed = host.core.borrow().automation_text(window, SENTENCE).unwrap().1;
-        assert_eq!(typed, "每天早上 9 点，汇总\n今天的进展", "Return begins another line");
+        let typed = || host.core.borrow().automation_text(window, SENTENCE).unwrap().1;
+        assert_eq!(typed(), "每天早上 9 点，汇总\n今天的进展", "Return begins another line");
+        rt.key(KeyEvent { key: Key::Enter, mods: Mods { alt: true, ..Mods::NONE } });
+        assert!(typed().ends_with("进展\n"), "and so it does with ⌥");
+        rt.key(KeyEvent { key: Key::Backspace, mods: Mods::NONE });
         assert_eq!(drawn(&mut rt, "automation/upcoming-0").as_deref(), Some("12 月 7 日 周日 09:00"));
         press(&mut rt, "automation/new-create");
         drive(&host, "the task", |host| !tasks(host).is_empty());

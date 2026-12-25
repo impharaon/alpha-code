@@ -22,7 +22,7 @@ use candidate::*;
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_session::timeline::ExecutionStatus;
-use codepuppy_ui::components::{TurnStep, TurnStepState};
+use codepuppy_ui::components::{StepDetail, TurnStep, TurnStepState};
 use codepuppy_ui::frame::TITLE_STATUS_KEY;
 use codepuppy_ui::host::{Env, Key, Mods, Runtime};
 use codepuppy_ui::{I18nCatalog, Locale, Message};
@@ -123,5 +123,40 @@ fn the_step_that_waits_for_the_user_is_the_one_that_is_asked_about() {
     press(&mut chat.rt, &card("allow-once"));
     chat.ends_with("both ran");
     assert_eq!(states(&chat.rt), [Some(TurnStepState::Done); 2]);
+    chat.quits();
+}
+
+/// The model uses a tool that comes with the application, and one of its cloud. Their steps say whose they are and
+/// where they ran, and what the cloud was asked for. What is asked about does not follow from that: the gate of the
+/// extension asks for both, by its own knowledge of whose they are.
+#[test]
+fn a_tool_of_the_application_is_shown_as_its_own() {
+    let machine = Machine::new("steps-own").with_the_own_tools_listed();
+    let mut chat = Chat::begin(&machine, PermissionTier::Ask);
+    let mut uses = |call: &str, tool: &str, input: serde_json::Value| {
+        let reply = format!("used {tool}");
+        machine.gateway.calls_next(call, tool, &input);
+        machine.gateway.says_next(&reply);
+        chat.sends(&format!("use {tool}"));
+        chat.wait("the card", |rt| element(rt, &card("allow-once")).is_some());
+        press(&mut chat.rt, &card("allow-once"));
+        chat.ends_with(&reply);
+        let step = Chat::step(&chat.rt, call).unwrap();
+        (step.state, step.verb, step.object, step.detail)
+    };
+    let catalog = I18nCatalog::new(Locale::EnUs);
+    let from = |whose, place| StepDetail::Origin(format!("{} · {}", catalog.text(whose), catalog.text(place)).into());
+
+    let (state, verb, object, detail) = uses("call_1", "codepuppy_echo", json!({ "text": "hello" }));
+    assert_eq!((state, verb), (TurnStepState::Done, Some(Message::StepFromBuiltin.into())));
+    assert_eq!(object.as_deref(), Some("codepuppy_echo"));
+    let hidden = StepDetail::Note(Message::StepHiddenOwn.into());
+    assert_eq!(detail, [hidden, from(Message::StepFromBuiltin, Message::StepRanHere)]);
+
+    let (state, verb, object, detail) = uses("call_2", "cloud_web_search", json!({ "query": "weekly report" }));
+    assert_eq!((state, verb), (TurnStepState::Done, Some(Message::StepSearch.into())));
+    assert_eq!(object.as_deref(), Some("weekly report"));
+    let asked = StepDetail::Output("weekly report".to_owned());
+    assert_eq!(detail, [asked, from(Message::StepFromCloud, Message::StepRanInCloud)]);
     chat.quits();
 }

@@ -734,7 +734,8 @@ impl CloudHost {
         self.desk_with(self.readable()?, epoch)
     }
 
-    /// Whether an engine of the account `epoch` may call the cloud tools now. Answered from memory.
+    /// Whether an engine of the account `epoch` may call the cloud tools now, and where they run: the extension
+    /// writes that on each call. Answered from memory.
     pub(super) fn access(&self, epoch: AccountEpoch) -> CloudAccessReply {
         let state = match &self.account {
             // Not read from disk yet: whoever asks again later learns more.
@@ -753,7 +754,7 @@ impl CloudHost {
             }
             _ => CloudAccessState::LoggedOut,
         };
-        CloudAccessReply { state, host: None }
+        CloudAccessReply { state, host: self.transport.as_ref().and_then(|transport| transport.host()) }
     }
 
     /// Runs a cloud tool an engine of the account `epoch` called and waits for the cloud.

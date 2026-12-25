@@ -9,7 +9,7 @@ use crate::Command;
 use crate::service::SessionService;
 use crate::timeline::{PartContent, PartPayload, TimelineEvent};
 use crate::tool_display::{
-    CallFacts, MAX_TOOL_SUMMARY_CHARS, MAX_TOOL_TITLE_CHARS, REDACTED, RedactionReason, ReportedToolCall,
+    CallFacts, MAX_TOOL_SUMMARY_CHARS, MAX_TOOL_TITLE_CHARS, OwnTools, REDACTED, RedactionReason, ReportedToolCall,
     ToolCallStatus, ToolDisplaySnapshotV1, ToolProvenance, TrustedAuthorityKind, TrustedBinding, TrustedToolBindings,
     sanitize, scrub_secrets, verify_authority,
 };
@@ -223,6 +223,60 @@ fn verified_first_party_authorities_keep_their_badge_and_content() {
     let builtin =
         ToolDisplaySnapshotV1::from_report(report(ToolOrigin::Builtin, ToolAuthority::NotAsserted), &trusted());
     assert_eq!((builtin.provenance(), builtin.redacted_reason), (ToolProvenance::Builtin, None));
+}
+
+/// What comes with the application is told by the lists it carries: whatever version of it ran the call, wherever
+/// the application lay, and whichever of its connectors it was. No list makes another tool one of them, not under
+/// the very binding of one, and none is one that does not claim to be.
+#[test]
+fn a_tool_that_comes_with_the_application_is_its_own_in_every_version_and_no_other_is() {
+    let names = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
+    let own = TrustedToolBindings::of(OwnTools {
+        of_the_cloud: names(&["cloud_web_search"]),
+        of_the_extension: names(&["cloud_web_search", "codepuppy_document"]),
+        of_connectors: names(&["read_docx"]),
+    });
+    let shown = |id: &str, origin, claim: ToolAuthority| {
+        let card = ToolDisplaySnapshotV1::from_report(report_of(id, origin, claim), &own);
+        (card.provenance(), card.is_metadata_only())
+    };
+    let cloud =
+        |byte, id: &str| ToolAuthority::CodepuppyCloud { binding_id: id.to_owned(), evidence_digest: digest(byte) };
+    let bundled =
+        |byte, id: &str| ToolAuthority::CodepuppyBundled { binding_id: id.to_owned(), evidence_digest: digest(byte) };
+    let (plugin, mcp) = (ToolOrigin::Plugin, ToolOrigin::Mcp);
+    const EXTENSION: &str = "plugin:codepuppy-ext";
+    const DOCUMENT: &str = "plugin:%2FApplications%2FCode Puppy.app%2Fserver.js:codepuppy_document";
+    const WORD: &str = "mcp:codepuppy-word:read_docx";
+    // The digests of an earlier version and of this one.
+    for byte in [0x11, 0x22] {
+        assert_eq!(shown(CLOUD_SEARCH, plugin, cloud(byte, CLOUD_BINDING)), (ToolProvenance::CodepuppyCloud, false));
+        for id in [DOCUMENT, "plugin:%2FUsers%2Fann%2FCode Puppy.app%2Fserver.js:codepuppy_document"] {
+            assert_eq!(shown(id, plugin, bundled(byte, EXTENSION)), (ToolProvenance::Builtin, false), "{id}");
+        }
+        assert_eq!(shown(WORD, mcp, bundled(byte, "mcp:codepuppy-word")), (ToolProvenance::Connector, false));
+    }
+    for (id, origin, claim) in [
+        // One that is not listed, or not as what it says it is.
+        ("plugin:codepuppy-cloud:cloud_tidy", plugin, cloud(0x11, CLOUD_BINDING)),
+        ("plugin:%2Fserver.js:codepuppy_tidy", plugin, bundled(0x11, EXTENSION)),
+        ("mcp:codepuppy-word:write_anything", mcp, bundled(0x11, "mcp:codepuppy-word")),
+        (DOCUMENT, plugin, cloud(0x11, CLOUD_BINDING)),
+        (CLOUD_SEARCH, plugin, bundled(0x11, EXTENSION)),
+        // One of another owner that is called the same.
+        ("plugin:%2Fserver.js:cloud_web_search", plugin, cloud(0x11, CLOUD_BINDING)),
+        ("mcp:search:cloud_web_search", mcp, cloud(0x11, CLOUD_BINDING)),
+        ("mcp:docs:read_docx", mcp, bundled(0x11, "mcp:codepuppy-word")),
+        ("mcp:docs:codepuppy_document", mcp, bundled(0x11, EXTENSION)),
+        // The right one with what vouches for another, for nothing or without any evidence.
+        (DOCUMENT, plugin, bundled(0x11, "mcp:codepuppy-word")),
+        (WORD, mcp, bundled(0x11, "mcp:")),
+        (WORD, mcp, bundled(0, "mcp:codepuppy-word")),
+        (WORD, mcp, ToolAuthority::NotAsserted),
+        (DOCUMENT, plugin, ToolAuthority::NotAsserted),
+    ] {
+        assert_eq!(shown(id, origin, claim.clone()), (ToolProvenance::ThirdParty, true), "{id} by {claim:?}");
+    }
 }
 
 #[test]

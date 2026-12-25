@@ -129,6 +129,8 @@ struct Serving {
     answers: Mutex<VecDeque<Answer>>,
     /// The other ends of the answers given piece by piece, until they are complete.
     held: Mutex<Vec<Option<Sender<String>>>>,
+    /// What a session is called when the engine asks for its name.
+    title: Mutex<String>,
     /// Where the application's proxy of the engine started last listens.
     proxy: Mutex<Option<u16>>,
     platform: Arc<Mutex<PlatformState>>,
@@ -224,7 +226,8 @@ impl Serving {
         let title = call.names_the_session();
         self.calls.lock().unwrap().push(call);
         let answer = if title {
-            Some(Answer::Events([says(TITLE)].into_iter().chain(ends("stop")).collect()))
+            let title = says(&self.title.lock().unwrap());
+            Some(Answer::Events([title].into_iter().chain(ends("stop")).collect()))
         } else {
             self.answers.lock().unwrap().pop_front()
         };
@@ -266,6 +269,10 @@ impl Serving {
                 self.held.lock().unwrap()[held()] = None;
                 Value::Null
             }
+            "name" => {
+                *self.title.lock().unwrap() = with.as_str().unwrap().to_owned();
+                Value::Null
+            }
             "calls" => {
                 let calls = self.calls.lock().unwrap();
                 let said = calls.iter().map(|call| {
@@ -286,7 +293,7 @@ impl Serving {
     }
 }
 
-/// How the model calls every session it is asked to name.
+/// How the model calls every session it is asked to name, unless a test has [another](Gateway::names_sessions) name.
 pub const TITLE: &str = "Candidate journey";
 
 impl Gateway {
@@ -298,6 +305,7 @@ impl Gateway {
             calls: Mutex::default(),
             answers: Mutex::default(),
             held: Mutex::default(),
+            title: Mutex::new(TITLE.to_owned()),
             proxy: Mutex::default(),
             platform: Arc::clone(&platform.state),
             accepted: AtomicU64::default(),
@@ -337,6 +345,10 @@ impl Gateway {
 
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    pub fn names_sessions(&self, title: &str) {
+        self.reach.ask("name", json!(title));
     }
 
     pub fn says_next(&self, text: &str) {

@@ -5,6 +5,7 @@
 #![allow(dead_code)]
 
 use std::path::Path;
+use std::time::{Duration, SystemTime};
 
 use codepuppy_desktop::WindowShell;
 use codepuppy_ui::host::{Key, Mods, Runtime};
@@ -37,6 +38,8 @@ const FIRST: &str = "我先看看文件夹里有什么。";
 const DONE: &str = "改好了，**notes.txt** 里的错字只有一处：\n\n- 「原声窗口」改成了「原生窗口」\n\n周报还缺两样：下周的安排，和每件事是谁做的。要我补上吗？";
 const WAITING: [&str; 2] = ["顺便把标题改成「第四周周报」", "改完给我看看全文"];
 const LONG: usize = 12;
+/// How long something has gone on by the time its picture is taken.
+const WHILE: Duration = Duration::from_secs(45);
 
 /// The size of the window `page` is drawn in, when it is not the one of a new window.
 pub fn size_of(page: &str) -> Option<(f32, f32)> {
@@ -54,7 +57,7 @@ pub fn shows(rt: &mut Runtime<WindowShell>, machine: &Machine, page: &str) {
             works(machine);
             model.calls_next("call_5", "shell", &json!({ "command": "sleep 60", "description": "数一数周报有几个字" }));
             sends(rt, ASKED);
-            until(rt, "the last step", |rt| says(rt, "sleep 60"));
+            until(rt, "the last step", |rt| says(rt, "数一数周报有几个字"));
             if page == "chat-queue" {
                 for words in WAITING {
                     fill(rt, COMPOSER, words);
@@ -62,6 +65,7 @@ pub fn shows(rt: &mut Runtime<WindowShell>, machine: &Machine, page: &str) {
                     until(rt, words, |rt| says(rt, words) && !holds(rt, words));
                 }
             }
+            goes_on(rt);
         }
         "chat-answering" => {
             works(machine);
@@ -69,6 +73,7 @@ pub fn shows(rt: &mut Runtime<WindowShell>, machine: &Machine, page: &str) {
             answer.say(&DONE.chars().take(48).collect::<String>());
             sends(rt, ASKED);
             until(rt, "the answer", |rt| says(rt, "改成了"));
+            goes_on(rt);
         }
         "chat-error" => {
             works(machine);
@@ -139,6 +144,12 @@ fn works(machine: &Machine) {
 fn sends(rt: &mut Runtime<WindowShell>, words: &str) {
     fill(rt, COMPOSER, words);
     press_only(rt, SEND);
+}
+
+/// Lets a while pass on the clock of the window.
+fn goes_on(rt: &mut Runtime<WindowShell>) {
+    rt.set_wall_time(SystemTime::now() + WHILE);
+    rt.frame(1.0);
 }
 
 fn until(rt: &mut Runtime<WindowShell>, what: &str, done: impl Fn(&Runtime<WindowShell>) -> bool) {

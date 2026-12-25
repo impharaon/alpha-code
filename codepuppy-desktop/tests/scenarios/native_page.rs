@@ -54,6 +54,7 @@ const SIZE: (f32, f32) = (1280.0, 800.0);
 const SCALE: f32 = 2.0;
 
 const FLASH: &str = "DeepSeek V4 Flash";
+const CHAT: &str = "看看周报文件夹";
 const ASKED: &str = "看看这个文件夹里有什么，再用一句话说明这份周报";
 const COMMAND: &str = "ls -la";
 const ANSWER: &str = "文件夹里只有一份 **notes.txt**。这份周报说明了三件事：\n\n1. 原生窗口已经画出来\n2. 输入法可以组字\n3. 明暗两种外观都看过\n\n```bash\ncat notes.txt\n```";
@@ -78,6 +79,7 @@ fn main() {
     publish_catalog(&world.platform);
     let clock = world.clock.clone();
     let machine = Machine::behind(Gateway::start(&world.platform), world, &folder, clock, 0);
+    machine.gateway.names_sessions(CHAT);
     let (host, _) = machine.start_in(Locale::ZhCn);
     let shell = host.open_window_with(Surface::Workspace, Locale::ZhCn, None);
     let mut app = App { rt: opened(shell.headless(size, Env::new(false, SCALE))), machine: &machine };

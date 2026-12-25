@@ -87,7 +87,7 @@
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "文件、改动、终端和预览在单独的工作区页，不能和对话并排显示。没有产物面板和会话标题栏。"
+      "gap": "文件、改动、终端和预览在对话右边的一栏里，和对话并排；这一栏没有在候选包上走过。标题栏写出文件夹、对话名和正在做什么。没有产物面板。"
     },
     {
       "id": "shell.sidebar",
@@ -257,7 +257,7 @@
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "回答按 Markdown 排版，链接能点开，代码块和整条消息能复制，数据表画成表格，步骤折成一行，旧消息能编辑后重发。公式、示意图、图表和提示框按原文显示，图片只留了位置、还没有下载，录音里的时间点不能点。",
+      "gap": "回答按 Markdown 排版，链接能点开，代码块和整条消息能复制，数据表画成表格，步骤折成一行并写出用时，回答末尾写谁答的，旧消息能编辑后重发。公式、示意图、图表和提示框按原文显示，图片只留了位置、还没有下载，录音里的时间点不能点。",
       "absentInNative": ["DiagramFrame"]
     },
     {

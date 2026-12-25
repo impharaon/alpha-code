@@ -686,6 +686,7 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
                     key: surface.tab_key(),
                     body: page,
                     is_subtle: surface.mode() == SurfaceMode::Settings,
+                    fills: false,
                 },
                 rail: drawn.remove(&Place::Rail).map(|rail| (rail, columns.width(Column::Rail, in_chat))),
                 notice: drawn.remove(&Place::Notices).map(|notice| (notice, catalog.text(Message::FrameNoticeClose))),

@@ -407,7 +407,7 @@ impl Part for FilterChip {
     }
 
     fn draw(&self, draw: &Draw<'_>) -> El {
-        draw.gated(&self.gate, self.drawn(draw, self.press.map(|intent| draw.press(intent))))
+        draw.gated(&self.key, &self.gate, self.drawn(draw, self.press.map(|intent| draw.press(intent))))
     }
 }
 

@@ -72,6 +72,7 @@ fn a_control_says_its_role_its_name_and_its_state() {
         StatusMark::new("test/status", Status::Running),
         Loader::new("test/loader", text("正在整理…")),
         Divider::new("test/line"),
+        Divider::new("test/begins").label(text("新一轮")),
     ]);
     let said = |key| (read(&rt, key).role(), read(&rt, key).label().map(str::to_owned));
     assert_eq!(said("test/button"), (A11yRole::Button, Some(text("重试"))));
@@ -86,6 +87,7 @@ fn a_control_says_its_role_its_name_and_its_state() {
     assert_eq!(said("test/risk").1, Some(text("高风险")));
     assert_eq!(said("test/status"), (A11yRole::Label, Some(text("进行中"))));
     assert_eq!(said("test/loader").1, Some(text("正在整理…")));
+    assert_eq!(said("test/begins").1, Some(text("新一轮")));
     let keys = said("test/keys").1.expect("the shortcut has a name");
     assert!(keys.contains('K'), "{keys}");
 }
@@ -101,12 +103,15 @@ fn a_button_keeps_the_heights_of_the_design_system() {
         IconButton::new("test/icon", IconName::X, text("关闭")),
         IconButton::new("test/icon-sm", IconName::X, text("关闭")).sm(),
         TextField::new("test/field", text("名称"), text("a")).label_hidden(),
+        TextField::new("test/small", text("回答"), text("a")).label_hidden().small(),
         SearchField::new("test/search", text("搜索"), text("")),
+        SearchField::new("test/panel-search", text("搜索"), text("")).in_panel(),
     ]);
     let height = |key: &str| element(&rt, key).rect[3].round();
     let heights = ["test/xs", "test/sm", "test/md", "test/lg", "test/icon", "test/icon-sm"].map(height);
     assert_eq!(heights, [24.0, 28.0, 32.0, 36.0, 28.0, 24.0]);
-    assert_eq!([height("test/field:frame"), height("test/search:frame")], [32.0, 32.0]);
+    let fields = ["test/field:frame", "test/small:frame", "test/search:frame", "test/panel-search:frame"].map(height);
+    assert_eq!(fields, [32.0, 30.0, 32.0, 32.0]);
 }
 
 #[test]

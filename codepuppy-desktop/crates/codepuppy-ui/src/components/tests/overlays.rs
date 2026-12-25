@@ -95,7 +95,10 @@ fn a_select_that_cannot_be_used_does_not_open() {
     let mut rt = window(nodes![
         select(Some(0)).enabled(false),
         Select::new(("test/rules", 3), text("规则"), [text("问"), text("拒绝")], 0).blocked(text("由组织管理")),
+        Select::new("test/must", text("环境"), [text("预发")], None).required().error(text("必填")),
     ]);
+    let must = read(&rt, "test/must");
+    assert!(must.is_required() && must.invalid().is_some() && must.description() == Some("必填"));
     for key in ["test/select", "test/rules#3"] {
         press_at(&mut rt, key);
         assert!(!is_open(&rt, key), "{key}");

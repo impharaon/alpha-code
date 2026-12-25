@@ -1,9 +1,11 @@
 //! What was done in a turn before its answer, as the released client folds it (`process-fold.tsx`): one line
 //! says how much it was, behind it stands one line for each step, and behind that what there is to know.
 
-use rune::{El, Icon, LoopSpec, TxHandler, col, el, row};
+use std::rc::Rc;
 
-use super::super::draw::{Draw, dot, rest};
+use rune::{ColorSpan, El, Icon, LoopSpec, TxHandler, col, el, row};
+
+use super::super::draw::{Draw, around, dot, rest};
 use super::super::layout::{TextSize, Weight};
 use super::super::{ChoiceLabel, Fact, Node, NodeKey, OptionalLabel, Part, Places, Role, UiIntent};
 use crate::i18n::Message;
@@ -122,7 +124,9 @@ pub enum TurnStepState {
 /// What an open step shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StepDetail {
-    /// A command or what a program wrote, letter by letter.
+    /// A command, and what it wrote if that is known, letter by letter.
+    Command { line: String, wrote: String },
+    /// What a program was given or wrote, letter by letter.
     Output(String),
     /// What the model thought.
     Thought(String),
@@ -243,7 +247,7 @@ impl TurnStep {
             let line = draw.line(draw.say(words), TextSize::Caption, Weight::Regular, ink);
             line.font_features([(*b"tnum", 1)]).shrink_by(0.0).a11y_hidden()
         });
-        let ring = (self.state == TurnStepState::Running && !is_thought).then(|| draw.loader(10.0, palette.text_muted));
+        let ring = (self.state == TurnStepState::Running && !is_thought).then(|| draw.ring(true));
         let has_arrow = self.opens().then(|| {
             let arrow = arrow(is_open, 11.0, palette.text_muted);
             if is_open { arrow } else { arrow.group_opacity(0.0, 1.0) }
@@ -269,12 +273,12 @@ impl TurnStep {
             line = line.fill(palette.warning.surface.color());
         }
         if !self.opens() {
-            return col().w_full().child(line.role(Role::Group.aria()));
+            return around(key, col().w_full().child(line.role(Role::Group.aria())));
         }
         let press = self.toggle.map_or_else(|| fold(draw, key, !is_open), |toggle| draw.press(toggle));
         line = step_ring(line.focusable(true).expanded(is_open), palette).hover_group_pointer();
         line = line.hover_fill(palette.overlay_hover.color()).press_on_return().on_press(press);
-        col().w_full().child(line).children(is_open.then(|| self.behind(draw)))
+        around(key, col().w_full().child(line).children(is_open.then(|| self.behind(draw))))
     }
 
     /// What it opens to.
@@ -296,6 +300,12 @@ impl TurnStep {
                 col().key(place).w_full().max_h(240.0).scroll(rune::ScrollSpec::default()).child(inside)
             };
             match detail {
+                StepDetail::Command { line, wrote } => {
+                    let shown = format!("$ {line}\n{wrote}");
+                    let sign = ColorSpan::new(0, 1, palette.accent.color());
+                    let words = written(shown.trim_end(), code()).color(palette.text_secondary.color());
+                    scrolls(words.color_spans_shared(Rc::from([sign])).px(14.0).py(11.0))
+                }
                 StepDetail::Output(text) => {
                     let words = written(text, code()).color(palette.text_secondary.color());
                     scrolls(words.px(14.0).py(11.0))
@@ -325,7 +335,8 @@ impl TurnStep {
                 }
             }
         });
-        let ground = col().ml(22.0).mt(2.0).mb(8.0).radius(radius::MD).fill(palette.subtle_background.color());
+        let ground = col().ml(22.0).mt(2.0).mb(8.0).padding(1.0).radius(radius::MD);
+        let ground = ground.fill(palette.subtle_background.color());
         ground.border(1.0, palette.border_faint.color()).clip_rounded(radius::MD).children(detail)
     }
 }
@@ -449,16 +460,14 @@ impl TurnSteps {
         let turns = |line: El| line.group_color(palette.text_primary.color());
         let mut said = Vec::new();
         let mut hear = |words: &ChoiceLabel| said.push(draw.say(words));
-        let mut line =
-            row().key(key).items_center().gap(7.0).px(8.0).py(4.0).radius(radius::MD).max_w_full().child(arrow(
-                is_open,
-                12.0,
-                palette.text_muted,
-            ));
+        let tall = draw.style(TextSize::Small, Weight::Regular).size * leading::NORMAL;
+        let line = row().key(key).items_center().gap(7.0).px(8.0).min_h(tall + 8.0).radius(radius::MD).max_w_full();
+        let mut line = line.child(arrow(is_open, 12.0, palette.text_muted));
         match now {
             None => {
                 hear(&self.words);
-                line = line.child(turns(say(&self.words, Weight::Regular, quiet)));
+                let words = say(&self.words, Weight::Regular, quiet).font_features([(*b"tnum", 1)]);
+                line = line.child(turns(words));
                 if let Some(failed) = &self.failed {
                     hear(failed);
                     line = line.child(dot(palette)).child(say(failed, Weight::Regular, palette.warning.foreground));
@@ -488,7 +497,7 @@ impl TurnSteps {
                 let hint = draw.line(draw.say(hint), TextSize::Caption, Weight::Regular, palette.text_muted);
                 line = line.child(sign.shrink_by(0.0).a11y_hidden());
                 line = line.child(say(words, Weight::Medium, palette.text_primary)).child(dot(palette)).child(hint);
-                line = line.px(13.0).py(8.0).radius(radius::LG).fill(palette.warning.surface.color());
+                line = line.px(14.0).min_h(tall + 18.0).radius(radius::LG).fill(palette.warning.surface.color());
                 line = line.border(1.0, palette.warning.foreground.color().alpha(0.4));
             }
         }
@@ -540,17 +549,19 @@ impl Part for TurnSteps {
                 let words = draw.catalog.filled(Message::ConversationStepsEarlier, &hidden.to_string());
                 let line = draw.line(words.clone(), TextSize::Small, Weight::Regular, palette.text_muted);
                 let more = row().key(whole.clone()).role(Role::Button.aria()).label(words).expanded(false);
-                let more = more.items_center().gap(7.0).px(8.0).py(3.0).radius(radius::MD).focusable(true);
-                let more = more.child(arrow(false, 11.0, palette.text_muted));
+                let tall = draw.style(TextSize::Small, Weight::Regular).size * leading::NORMAL + 6.0;
+                let more = more.items_center().gap(7.0).px(8.0).min_h(tall).radius(radius::MD).focusable(true);
+                // It stands under the signs of the steps, without one of its own.
+                let more = more.child(el().size(11.0, 1.0).shrink_by(0.0));
                 let more = more.child(line.group_color(palette.text_secondary.color())).hover_group_pointer();
                 let more = step_ring(more, palette).hover_fill(palette.overlay_hover.color());
-                row().child(more.press_on_return().on_press(fold(draw, &whole, true)))
+                around(&whole, row().child(more.press_on_return().on_press(fold(draw, &whole, true))))
             });
             let steps = steps.into_iter().map(|step| match <&TurnStep>::try_from(step) {
                 Ok(step) => step.drawn(draw, false, is_running),
-                Err(_) => col().w_full().my(3.0).child(draw.host.node(step)),
+                Err(_) => around(step.key(), col().w_full().my(3.0).child(draw.host.node(step))),
             });
-            let list = col().key(format!("{key}:list")).role("none").mt(2.0).mb(2.0).ml(5.0).pl(14.0);
+            let list = col().key(format!("{key}:list")).role("none").mt(2.0).mb(2.0).ml(5.0).pl(15.0);
             let rail = el().pin(Some(0.0), Some(0.0), None, Some(0.0)).w(1.0).fill(palette.hairline.color());
             list.child(rail).children(more).children(steps)
         });
@@ -558,6 +569,7 @@ impl Part for TurnSteps {
             let words = draw.say(words);
             el().key(format!("{key}:status")).size(0.0, 0.0).role(Role::Status.aria()).label(words)
         });
-        col().w_full().min_w(0.0).child(row().child(self.line(draw, is_open))).children(status).children(list)
+        let line = row().child(self.line(draw, is_open));
+        around(key, col().w_full().min_w(0.0).child(line).children(status).children(list))
     }
 }

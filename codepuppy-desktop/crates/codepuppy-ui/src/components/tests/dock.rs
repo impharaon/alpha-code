@@ -4,6 +4,7 @@ use super::super::item::item_key;
 use super::*;
 
 const PICKS: &str = "test/picks";
+const LEAVE: UiIntent = UiIntent::Command("test.leave");
 
 fn pills(picked: [bool; 3]) -> OptionPills {
     let options = [Item::new(text("预发")).detail(text("给同事看")), Item::new(text("正式")), Item::new(text("都要"))];
@@ -12,8 +13,9 @@ fn pills(picked: [bool; 3]) -> OptionPills {
 
 fn card(answers: Vec<Node>) -> QuestionCard {
     let part = QuestionPart::new("test/part", text("部署到哪里"), answers).kicker(text("发版")).help(text("先选一个"));
-    let submit = Button::primary("test/submit", text("提交")).press(GO);
-    QuestionCard::new("test/card", text("发版")).children(nodes![part]).actions(nodes![submit])
+    let submit = Button::new("test/submit", text("提交")).press(GO);
+    let dismiss = Button::new("test/dismiss", text("暂不回答")).press(LEAVE);
+    QuestionCard::new("test/card", text("发版"), nodes![part]).submit(submit).dismiss(dismiss)
 }
 
 #[test]
@@ -26,7 +28,8 @@ fn one_answer_is_picked_with_the_arrow_keys_and_several_one_by_one() {
     let picked = answers.each_ref().map(|answer| answer.toggled());
     assert_eq!(picked, [Some(Toggled::False), Some(Toggled::True), Some(Toggled::False)]);
     assert_eq!(answers[0].description(), Some("给同事看"), "what an answer means is read");
-    assert_eq!(stops(&mut rt), [item_key(PICKS, 1), text("test/submit")], "Tab comes to the picked one, then on");
+    let on = [item_key(PICKS, 1), text("test/submit"), text("test/dismiss")];
+    assert_eq!(stops(&mut rt), on, "Tab comes to the picked one, then on");
     focus(&mut rt, &item_key(PICKS, 1));
     press_key(&mut rt, Key::Right);
     press_key(&mut rt, Key::Enter);
@@ -59,8 +62,8 @@ fn a_question_is_read_as_a_group_and_a_long_one_keeps_its_buttons_in_view() {
         let answer = TextField::new(format!("test/field-{index}"), text("值"), "");
         QuestionPart::new(format!("test/part-{index}"), text("一项"), nodes![answer]).into()
     });
-    let submit = Button::primary("test/submit", text("提交")).press(GO);
-    let long = QuestionCard::new("test/card", text("发版")).children(parts.collect()).actions(nodes![submit]);
+    let submit = Button::new("test/submit", text("提交")).press(GO);
+    let long = QuestionCard::new("test/card", text("发版"), parts.collect()).submit(submit);
     let mut rt = window(nodes![long]);
     let [_, top, _, height] = element(&rt, "test/card").rect;
     let submit = element(&rt, "test/submit").rect;
@@ -72,6 +75,27 @@ fn a_question_is_read_as_a_group_and_a_long_one_keeps_its_buttons_in_view() {
     assert!(last > top && last < submit[1], "it scrolls over them: {last}");
     press_at(&mut rt, "test/submit");
     assert_eq!(sent(&mut rt), vec![GO]);
+}
+
+#[test]
+fn a_question_is_sent_or_left_with_its_two_buttons() {
+    let mut rt = window(nodes![card(Vec::new())]);
+    let [submit, dismiss] = ["test/submit", "test/dismiss"].map(|key| element(&rt, key).rect);
+    assert!((submit[3] - 30.0).abs() < 0.6 && (dismiss[0] - submit[0] - submit[2] - 8.0).abs() < 0.6, "{submit:?}");
+    press_at(&mut rt, "test/submit");
+    focus(&mut rt, "test/dismiss");
+    press_key(&mut rt, Key::Enter);
+    assert_eq!(sent(&mut rt), vec![GO, LEAVE]);
+
+    let part = QuestionPart::new("test/part", text("部署到哪里"), Vec::new());
+    let submit = Button::new("test/submit", text("提交")).press(GO);
+    let unanswered = QuestionCard::new("test/card", text("发版"), nodes![part]);
+    show(&mut rt, nodes![unanswered.clone().submit(submit.clone().enabled(false))]);
+    assert!(read(&rt, "test/submit").is_disabled(), "nothing is sent before there is an answer");
+    press_at(&mut rt, "test/submit");
+    show(&mut rt, nodes![unanswered.submit(submit.busy(true))]);
+    press_at(&mut rt, "test/submit");
+    assert_eq!(sent(&mut rt), vec![], "nor twice");
 }
 
 #[test]

@@ -23,13 +23,14 @@ fn tiers(is_under: bool) -> ComposerPanel {
 }
 
 fn models() -> ComposerPanel {
+    let search = SearchField::new("test/search", text("搜索模型"), String::new()).in_panel();
     let chip = ComposerChip::new("test/model", text("Opus")).cut().arrow();
     let rows = ["Opus", "Haiku"].map(|name| ChoiceRow::new(text(name)).id(name.to_lowercase()));
     let more = [ChoiceRow::action(text("添加供应商"), GO)];
     ComposerPanel::new(chip, TEXT)
         .side(PanelSide::End)
         .least(360)
-        .head(nodes![SearchField::new("test/search", text("搜索模型"), String::new())])
+        .head(nodes![search])
         .children(nodes![ChoiceMenu::new("test/models", text("模型"), rows, 0)])
         .foot(nodes![ChoiceMenu::new("test/models-more", text("更多"), more, None)])
 }
@@ -87,6 +88,62 @@ fn a_panel_stands_over_the_whole_composer_and_on_the_first_page_under_it() {
     press_at(&mut rt, TIER);
     let [.., bottom] = edges(&rt, "test/text:place");
     assert_near(edges(&rt, &popup_key(TIER))[1], bottom + 6.0, "under the tray");
+}
+
+#[test]
+fn a_panel_is_as_high_as_what_is_in_it_and_scrolls_when_that_is_too_much() {
+    let is_as_high = |rt: &Runtime<Window>, key: &str, last: &str, what: &str| {
+        assert_near(edges(rt, &popup_key(key))[3] - edges(rt, last)[3], 7.0, what);
+    };
+    for is_first in [false, true] {
+        let mut rt = window(page(composer(is_first)));
+        for (key, last) in [(TIER, "test/tiers#3"), ("test/model", "test/models-more#0")] {
+            press_at(&mut rt, key);
+            is_as_high(&rt, key, last, &format!("{key} of the first page: {is_first}"));
+            press_key(&mut rt, Key::Escape);
+        }
+    }
+    let searched = |count: usize| {
+        let rows = (0..count).map(|index| ChoiceRow::new(text(&format!("模型 {index}"))));
+        let menu = ChoiceMenu::new("test/models", text("模型"), rows, 0);
+        let search =
+            SearchField::new("test/search", text("搜索模型"), "一个很长的模型名字，搜的时候写了很多字").in_panel();
+        page(composer(false).tools_end(nodes![models().head(nodes![search]).children(nodes![menu]).foot(nodes![])]))
+    };
+    let mut rt = window(searched(2));
+    press_at(&mut rt, "test/model");
+    is_as_high(&rt, "test/model", "test/models#1", "with much in its search");
+    let mut rt = window(searched(60));
+    press_at(&mut rt, "test/model");
+    let popup = edges(&rt, &popup_key("test/model"));
+    assert!(popup[1] >= 0.0 && edges(&rt, "test/search")[1] > popup[1], "its head stays in the window: {popup:?}");
+    assert!(edges(&rt, "test/models#59")[3] > popup[3], "its last rows are scrolled to");
+}
+
+#[test]
+fn a_panel_of_a_given_width_breaks_longer_words_and_can_have_its_first_row_marked() {
+    let rows = |note: &str| {
+        let rows = ["添加附件", "计划模式"].map(|name| ChoiceRow::action(text(name), GO).note(text(note)));
+        ChoiceMenu::new("test/adds", text("添加"), rows, None)
+    };
+    let add = || ComposerChip::icon_only("test/add", ComposerIcon::Add, text("添加"));
+    let panel = |note: &str| ComposerPanel::new(add(), TEXT).wide(340).children(nodes![rows(note)]);
+    let opened = |panel: ComposerPanel| {
+        let mut rt = window(page(composer(false).tools(nodes![panel])));
+        press_at(&mut rt, "test/add");
+        rt
+    };
+    for note in ["短", "选择图片、PDF 或者别的什么文件，和这条消息一起发出去，发完还能在对话里找到它"]
+    {
+        let rt = opened(panel(note));
+        let popup = edges(&rt, &popup_key("test/add"));
+        assert_near(popup[2] - popup[0], 340.0, note);
+        assert_near(popup[3] - edges(&rt, "test/adds#1")[3], 7.0, note);
+    }
+    let mut rt = opened(panel("短").marks_first());
+    assert_eq!(focused(&rt).as_deref(), Some("test/adds#0"));
+    press_key(&mut rt, Key::Enter);
+    assert_eq!(sent(&mut rt), vec![GO], "Return takes it at once");
 }
 
 #[test]
@@ -173,7 +230,7 @@ fn a_page_that_keeps_a_panel_open_is_told_when_it_is_to_close() {
     assert_eq!((is_open(&rt, TIER), sent(&mut rt)), (true, vec![UiIntent::Command("sample.toggle")]));
 }
 
-fn offers(marked: usize, is_empty: bool) -> Vec<Node> {
+fn offer_list(marked: usize, is_empty: bool) -> OfferList {
     let row = |index: usize| {
         let row = OfferRow::new(OfferIcon::Command, format!("/command-{index}"), OfferLook::Typed);
         row.detail("做一件事").enabled(index != 1)
@@ -183,8 +240,12 @@ fn offers(marked: usize, is_empty: bool) -> Vec<Node> {
         OfferGroup::new(text("技能"), (2..30).map(row).collect()),
     ];
     let groups = if is_empty { Vec::new() } else { groups };
-    let list = OfferList::new(OFFERS, text("命令"), TEXT, groups, marked).hint(text("输入 @ 引用上下文"));
-    page(composer(false).active(Some(offer_row_key(OFFERS, marked))).list(nodes![list]))
+    OfferList::new(OFFERS, text("命令"), TEXT, groups, marked).hint(text("输入 @ 引用上下文"))
+}
+
+fn offers(marked: usize, is_empty: bool) -> Vec<Node> {
+    let list = nodes![offer_list(marked, is_empty)];
+    page(composer(false).active(Some(offer_row_key(OFFERS, marked))).list(list))
 }
 
 #[test]
@@ -269,16 +330,19 @@ fn what_waits_in_line_has_a_menu_of_its_own() {
             .items(vec![MenuItem::new(text("立即发送")).press("sample.now")]),
         QueuedInput::new("后面的").removes(MenuItem::new(text("移除")).press("sample.drop")),
     ];
-    let bar = QueuedInputsBar::new("test/queue", text("排队的消息"), rows);
-    let mut rt = window(nodes![composer(false).queue(nodes![bar])]);
+    let bar = |rows| QueuedInputsBar::new("test/queue", text("排队的消息"), rows).clear("sample.clear");
+    let mut rt = window(nodes![composer(false).queue(nodes![bar(rows.clone())])]);
     assert_eq!(read(&rt, "test/queue").label(), Some("排队的消息"));
     assert_eq!(read(&rt, "test/queue#0").label(), Some("第一行\n第二行"), "a reader hears all of it");
     let line = rt.elements().into_iter().find(|info| info.text.as_deref() == Some("第一行 第二行"));
     assert!(line.is_some(), "one line shows it");
-    assert_near(edges(&rt, "test/queue")[3], edges(&rt, "test/text:place")[1] + 1.0, "it stands on the composer");
+    assert_near(edges(&rt, "test/queue")[3], edges(&rt, "test/text:place")[1] - 10.0, "it stands over the composer");
     press_at(&mut rt, &queued_menu_key("test/queue", 1));
     press_at(&mut rt, &menu_item_key(&queued_menu_key("test/queue", 1), 0));
-    assert_eq!(sent(&mut rt), vec![UiIntent::Command("sample.drop")]);
+    press_at(&mut rt, "test/queue:clear");
+    assert_eq!(sent(&mut rt), ["sample.drop", "sample.clear"].map(UiIntent::Command));
+    show(&mut rt, nodes![composer(false).queue(nodes![bar(rows[..1].to_vec())])]);
+    assert!(shown(&rt, "test/queue:clear").is_none(), "one alone is taken back in its own menu");
 }
 
 #[test]
@@ -311,6 +375,41 @@ fn a_line_in_the_composer_says_what_is_in_the_way_and_how_to_go_on() {
     assert_eq!(read(&rt, "test/notice").role(), A11yRole::Status);
 }
 
+/// What stands in the composer beside its controls comes and goes with the work of the app: a button that is held
+/// down meanwhile counts, and a panel that is open stays open.
+#[test]
+fn what_comes_and_goes_in_the_composer_takes_no_press_and_closes_no_panel() {
+    let files = || nodes![AttachmentChip::new("test/file", "说明.pdf")];
+    let rows = || vec![QueuedInput::new("后面的")];
+    let queue = || nodes![QueuedInputsBar::new("test/queue", text("排队的消息"), rows())];
+    let around = [
+        ("a line under the text", composer(false).notice(nodes![ComposerNotice::new("test/notice", text("正在同步"))])),
+        ("a file", composer(false).attachments(files())),
+        ("a message that waits", composer(false).queue(queue())),
+        ("the list of a typed sign", composer(false).list(nodes![offer_list(0, false)])),
+    ];
+    for (what, with) in around {
+        for (before, after) in [(with.clone(), composer(false)), (composer(false), with)] {
+            let mut rt = window(page(before.clone()));
+            let (x, y) = rt.find("test/add").unwrap();
+            rt.pointer_move(x, y);
+            rt.pointer_down(x, y);
+            show(&mut rt, page(after.clone()));
+            let (x, y) = rt.find("test/add").unwrap();
+            rt.pointer_move(x, y);
+            rt.pointer_up(x, y);
+            settle(&mut rt);
+            assert_eq!(sent(&mut rt), [UiIntent::Command("sample.add")], "{what}");
+
+            show(&mut rt, page(before));
+            press_at(&mut rt, TIER);
+            assert!(is_open(&rt, TIER));
+            show(&mut rt, page(after));
+            assert!(is_open(&rt, TIER), "{what}");
+        }
+    }
+}
+
 #[test]
 fn a_ring_says_in_words_how_full_it_is() {
     let ring = |percent| ComposerChip::ring("test/ring", percent, text("上下文用量 40%")).press(GO);
@@ -318,7 +417,7 @@ fn a_ring_says_in_words_how_full_it_is() {
     let chip = read(&rt, "test/ring");
     assert_eq!((chip.role(), chip.label()), (A11yRole::Button, Some("上下文用量 40%")));
     let [_, _, width, height] = element(&rt, "test/ring").rect;
-    assert_eq!((width, height), (30.0, 30.0), "as wide as another control without words");
+    assert_eq!((width, height), (38.0, 30.0));
     press_at(&mut rt, "test/ring");
     assert_eq!(sent(&mut rt), vec![GO]);
     show(&mut rt, nodes![ring(200)]);

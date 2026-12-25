@@ -288,7 +288,7 @@ impl Part for Popover {
         };
         let control = self.trigger.drawn(draw, HasPopup::Dialog, is_open, open);
         if !is_open {
-            return draw.gated(gate, control);
+            return draw.gated(key, gate, control);
         }
         let palette = draw.palette();
         let name = draw.say(self.title.as_ref().unwrap_or(self.trigger.label()));

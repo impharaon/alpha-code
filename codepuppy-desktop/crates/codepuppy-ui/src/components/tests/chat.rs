@@ -5,11 +5,13 @@ use std::ops::Range;
 use rune::clipboard;
 
 use super::*;
+use crate::approval_part_key;
 
 const CHAT: &str = "test/chat";
 const LOG: &str = "test/chat:log";
 const JUMP: &str = "test/chat:log:jump";
 const TEXT: &str = "test/text";
+const ASK: &str = "test/ask";
 const TURNS: &str = "test/turns";
 const LATEST: &str = "sample.latest";
 
@@ -22,6 +24,8 @@ struct Chat {
     lines: usize,
     is_first: bool,
     is_elsewhere: bool,
+    /// The engine waits for an answer.
+    is_asked: bool,
     told: Vec<UiIntent>,
     slots: NativeSlots,
 }
@@ -51,7 +55,9 @@ impl Chat {
             return ChatPage::first(CHAT, text("我们要处理什么？")).composer(nodes![composer]).into();
         }
         let turns = self.turns();
+        let ask = || ApprovalDockCard::new(ASK, text("运行命令")).deny(GO).allow_once(GO).first().into();
         ChatPage::chat(CHAT, self.id, text("对话记录"))
+            .cards(self.is_asked.then(ask).into_iter().collect())
             .more(turns.start > 0, turns.end < self.total)
             .around(TURNS)
             .latest(LATEST)
@@ -89,7 +95,8 @@ fn chat_view(chat: &Chat, cx: &mut Cx<Chat>) -> El {
 
 fn chat(total: usize) -> Runtime<Chat> {
     let (told, slots) = (Vec::new(), NativeSlots::default());
-    let chat = Chat { id: "one", total, around: None, lines: 3, is_first: false, is_elsewhere: false, told, slots };
+    let [is_first, is_elsewhere, is_asked] = [false; 3];
+    let chat = Chat { id: "one", total, around: None, lines: 3, is_first, is_elsewhere, is_asked, told, slots };
     let mut rt = Runtime::new(chat, chat_view, WINDOW, Env::new(false, 2.0));
     let [family, features] = PINGFANG;
     rt.set_family_features(family, features);
@@ -267,6 +274,20 @@ fn the_composer_stays_when_the_first_page_becomes_a_chat() {
     assert_eq!((log.role(), log.label()), (A11yRole::Log, Some("对话记录")));
 }
 
+#[test]
+fn a_card_stands_over_the_composer_with_the_whole_of_its_shadow() {
+    let mut rt = chat(3);
+    change(&mut rt, |chat| chat.is_asked = true);
+    let places = [ASK, "test/chat:cards", "test/text:place"].map(|key| place(&rt, key).expect("it is drawn"));
+    let [ask, scrolls, composer] = places.map(|[x, y, width, height]| [x, y, x + width, y + height]);
+    let room = [ask[0] - scrolls[0], ask[1] - scrolls[1], scrolls[2] - ask[2], scrolls[3] - ask[3]];
+    assert!(room.iter().all(|room| *room >= 8.0), "what scrolls cuts it off: {room:?}");
+    assert_near(composer[1] - ask[3], 8.0, "over the composer");
+    assert_near(ask[0], composer[0], "as wide as it");
+    let focused = rt.elements().into_iter().find(|info| info.focused).and_then(|info| info.key);
+    assert_eq!(focused, Some(approval_part_key(ASK, "allow-once")), "the keyboard is on the usual answer");
+}
+
 fn step(key: &'static str, verb: &str, object: &str) -> TurnStep {
     TurnStep::new(key).icon(StepIcon::Read).verb(text(verb)).object(object)
 }
@@ -277,7 +298,8 @@ fn handled(steps: Vec<Node>) -> TurnSteps {
 
 #[test]
 fn the_steps_of_a_turn_open_from_one_line_and_each_step_to_what_there_is_to_know() {
-    let output = vec![StepDetail::Output(text("$ bun test")), StepDetail::Error(text("exited with code 1"))];
+    let ran = StepDetail::Command { line: text("bun test"), wrote: text("3 pass\n1 fail") };
+    let output = vec![ran, StepDetail::Error(text("exited with code 1"))];
     let failed =
         step("test/run", "运行", "bun  test\n--all").state(TurnStepState::Failed).end(vec![text("没成功").into()]);
     let group = step("test/group", "读取 2 个文件", "")
@@ -300,7 +322,7 @@ fn the_steps_of_a_turn_open_from_one_line_and_each_step_to_what_there_is_to_know
     press_at(&mut rt, "test/run");
     press_at(&mut rt, "test/group");
     let words: Vec<_> = rt.elements().into_iter().filter_map(|info| info.text).collect();
-    for shown in ["$ bun test", "exited with code 1", "a.ts", "b.ts"] {
+    for shown in ["$ bun test\n3 pass\n1 fail", "exited with code 1", "a.ts", "b.ts"] {
         assert!(words.iter().any(|words| words == shown), "{shown} in {words:?}");
     }
     press_at(&mut rt, "test/steps");
@@ -350,6 +372,32 @@ fn a_running_turn_shows_what_is_done_now_and_folds_when_the_answer_begins() {
     show(&mut rt, nodes![running(true)]);
     let line = read(&rt, "test/steps");
     assert_eq!((line.is_expanded(), line.label(), is_shown(&rt)), (Some(false), Some("已处理 5 步"), [false; 5]));
+}
+
+/// The first steps leave the list while the user is on a later one, with the keyboard or the pointer.
+#[test]
+fn the_user_stays_on_a_step_while_the_list_moves_on() {
+    let running = |count: usize| {
+        let steps = ["test/s0", "test/s1", "test/s2", "test/s3"][..count].iter().map(|key| {
+            let read = step(key, "读取", key).detail(vec![StepDetail::Output(text("内容"))]);
+            read.into()
+        });
+        let now = StepsNow::Doing { words: text("正在读取").into(), object: None, step: None };
+        TurnSteps::new("test/steps", text("已处理")).running(now, text("正在生成")).steps(steps.collect())
+    };
+    let mut rt = window(nodes![running(3)]);
+    focus(&mut rt, "test/s2");
+    let (x, y) = rt.find("test/s2").unwrap();
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    show(&mut rt, nodes![running(4)]);
+    assert!(shown(&rt, "test/s1").is_none(), "the list is one further");
+    assert_eq!(focused(&rt).as_deref(), Some("test/s2"));
+    let (x, y) = rt.find("test/s2").unwrap();
+    rt.pointer_move(x, y);
+    rt.pointer_up(x, y);
+    settle(&mut rt);
+    assert_eq!(read(&rt, "test/s2").is_expanded(), Some(true));
 }
 
 #[test]

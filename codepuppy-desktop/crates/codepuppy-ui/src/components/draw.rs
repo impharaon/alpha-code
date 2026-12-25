@@ -5,8 +5,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use rune::{
-    Curve, El, Icon, LoopSpec, OverlayTarget, Span, StateAccess, TextSelection, TextStyle, Transition, TxHandler, el,
-    rich, row, spacer, text,
+    Curve, El, Icon, LoopSpec, OverlayTarget, Span, StateAccess, TextSelection, TextStyle, Transition, TxHandler, col,
+    el, rich, row, spacer, text,
 };
 
 use super::layout::{TextSize, Weight};
@@ -103,6 +103,19 @@ static HALF_RING: Icon = Icon {
     name: "half-ring",
     view: 14.0,
     body: r#"<path d="M2.757 2.757A6 6 0 0 1 11.243 11.243" fill="none" stroke="currentColor" stroke-width="2"/>"#,
+};
+
+/// The quarter of a ring that is seen to turn, for one with a line of 16 parts of 100 of its size, and for one
+/// with 12.5.
+static QUARTER: Icon = Icon {
+    name: "ring-quarter",
+    view: 10.0,
+    body: r#"<path d="M2.03 2.03A4.2 4.2 0 0 1 7.97 2.03" fill="none" stroke="currentColor" stroke-width="1.6"/>"#,
+};
+static FINE_QUARTER: Icon = Icon {
+    name: "ring-fine-quarter",
+    view: 12.0,
+    body: r#"<path d="M2.288 2.288A5.25 5.25 0 0 1 9.712 2.288" fill="none" stroke="currentColor" stroke-width="1.5"/>"#,
 };
 
 /// Stands before the space of an [`empty_cell`] when it is copied as text.
@@ -347,14 +360,33 @@ impl Draw<'_> {
         ring.looping(LoopSpec::rotation(0.8).essential(true))
     }
 
+    /// The ring with a turning quarter in the accent, in a chat: 10 points at the end of a step that goes on, 12
+    /// where a chat is read.
+    pub fn ring(&self, is_of_step: bool) -> El {
+        let palette = self.palette();
+        let (size, line, quarter, turn) =
+            if is_of_step { (10.0, 1.6, &QUARTER, 0.9) } else { (12.0, 1.5, &FINE_QUARTER, 0.7) };
+        let quarter = rune::icon(quarter, size).color(palette.accent.color()).pin(Some(0.0), Some(0.0), None, None);
+        let ring =
+            el().size(size, size).shrink_by(0.0).radius(radius::FULL).border(line, palette.border_strong.color());
+        ring.child(quarter).looping(LoopSpec::rotation(turn).essential(true)).a11y_hidden()
+    }
+
     // ── what controls share ─────────────────────────────────────────────────────────────
 
     /// `control`, which `gate` allows or not: with the lock before it and the reason as its tooltip.
-    pub fn gated(&self, gate: &Gate, control: El) -> El {
+    pub fn gated(&self, key: &str, gate: &Gate, control: El) -> El {
         let Some(reason) = &gate.reason else { return control };
         let lock = icon(IconName::Lock, 12.0, self.palette().text_muted);
-        row().items_center().gap(6.0).max_w_full().child(lock).child(control.shrink().help(self.say(reason)))
+        let held = row().key(format!("{key}:held")).role("none").items_center().gap(6.0).max_w_full();
+        held.child(lock).child(control.shrink().help(self.say(reason)))
     }
+}
+
+/// What a component draws around the element of `key`. It has a key of its own: when something before it in the
+/// page comes or goes, a press on the component, the keyboard in it and the menu it opened stay with it.
+pub(crate) fn around(key: &str, drawn: El) -> El {
+    drawn.key(format!("{key}:around")).role("none")
 }
 
 /// The line around a control, inside its edge.
@@ -365,6 +397,15 @@ pub(crate) fn outlined(control: El, line: Swatch) -> El {
 /// `control` over the shadow made of `layers`.
 pub(crate) fn raised(control: El, layers: &[ShadowLayer]) -> El {
     layers.iter().rev().fold(control, |control, layer| control.box_shadow(layer.shadow()))
+}
+
+/// `card`, which cuts off what is in it at its round corners, over the shadow made of `layers`. Rune cuts off the
+/// shadow of such an element as well: the shadow is that of a ground under it.
+pub(crate) fn raised_clipped(card: El, palette: &Palette, layers: &[ShadowLayer]) -> El {
+    let at = Some(0.0);
+    let ground = el().pin(at, at, at, at).radius(radius::LG).fill(palette.panel_background.color()).a11y_hidden();
+    let card = card.radius(radius::LG).clip_rounded(radius::LG).fill(palette.panel_background.color());
+    col().child(raised(ground, layers)).child(outlined(card, palette.border))
 }
 
 /// The ring around `control` while the keyboard is on it.

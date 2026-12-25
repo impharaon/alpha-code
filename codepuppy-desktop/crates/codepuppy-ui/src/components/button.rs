@@ -227,7 +227,7 @@ impl Part for Button {
 
     fn draw(&self, draw: &Draw<'_>) -> El {
         let press = self.press.map(|intent| draw.press(intent));
-        draw.gated(&self.gate, self.drawn(draw, press))
+        draw.gated(&self.key, &self.gate, self.drawn(draw, press))
     }
 }
 
@@ -362,7 +362,7 @@ impl Part for IconButton {
 
     fn draw(&self, draw: &Draw<'_>) -> El {
         let press = self.press.map(|intent| draw.press(intent));
-        draw.gated(&self.gate, self.drawn(draw, press))
+        draw.gated(&self.key, &self.gate, self.drawn(draw, press))
     }
 }
 
@@ -478,6 +478,6 @@ impl Part for Pressable {
 
     fn draw(&self, draw: &Draw<'_>) -> El {
         let press = self.press.map(|intent| draw.press(intent));
-        draw.gated(&self.gate, self.drawn(draw, press))
+        draw.gated(&self.key, &self.gate, self.drawn(draw, press))
     }
 }

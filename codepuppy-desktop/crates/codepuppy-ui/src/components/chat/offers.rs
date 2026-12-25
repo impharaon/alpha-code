@@ -11,7 +11,7 @@ use super::composer::{Anchor, composer_anchor, composer_width};
 use crate::i18n::Message;
 use crate::icons::stroked;
 use crate::theme::Swatch;
-use crate::tokens::radius;
+use crate::tokens::{leading, radius};
 
 /// How high the list is at most.
 const HIGHEST: f32 = 380.0;
@@ -254,9 +254,9 @@ impl OfferList {
             .items_center()
             .gap(10.0)
             .px(10.0)
-            .py(draw.inset(34.0, TextSize::Small))
+            .min_h(34.0)
             .radius(radius::SM)
-            .child(offer.icon.drawn(palette.text_muted))
+            .child(offer.icon.drawn(if is_marked { palette.text_primary } else { palette.text_muted }))
             .child(name)
             .child(if offer.look == OfferLook::Path { detail.shrink_by(0.0) } else { detail.grow(1.0) })
             .children(tag);
@@ -339,15 +339,17 @@ impl Part for OfferList {
         // What the user reads at a size it has no room for on one line goes on in the next.
         let is_large = draw.theme.typography.body > 20.0;
         let quiet = |words: String| draw.line(words, TextSize::Micro, Weight::Regular, palette.text_muted);
+        let tall = draw.style(TextSize::Micro, Weight::Regular).size * leading::NORMAL;
         let keys = [Message::ComposerKeysMove, Message::ComposerKeysPick, Message::ComposerKeysClose];
         let foot = if is_large { wrapping_row() } else { row().items_center() }
             .w_full()
             .shrink_by(0.0)
             .gap(12.0)
             .px(12.0)
-            .py(6.0)
+            .min_h(tall + 13.0)
+            .py(if is_large { 6.0 } else { 0.0 })
             .fill(palette.subtle_background.color())
-            .corners([0.0, 0.0, radius::LG, radius::LG])
+            .corners([0.0, 0.0, radius::LG - 1.0, radius::LG - 1.0])
             .border_sides([1.0, 0.0, 0.0, 0.0], palette.border_faint.color())
             .a11y_hidden()
             .children(keys.map(|words| quiet(draw.word(words).to_owned()).shrink_by(0.0)))
@@ -371,6 +373,7 @@ impl Part for OfferList {
             .keeps_text_selection()
             .w(width.max(0.0))
             .max_h(HIGHEST)
+            .padding(1.0)
             .child(rows.children(self.drawn_rows(draw)))
             .child(foot)
             .child(follows);

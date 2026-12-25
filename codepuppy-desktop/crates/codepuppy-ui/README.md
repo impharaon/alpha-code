@@ -61,7 +61,7 @@ A page does not do hover, pressed, the ring of the keyboard, folding, the arrow 
 | `Stack::row(key)`, `Stack::column(key)` | Children beside or under one another: `.children(..) .gap(8) .padding([top, right, bottom, left]) .align(..) .justify(Justify::Between) .grow() .one_line() .max_width(..) .scrolls_at(..)`. A row wraps unless it is `.one_line()`. |
 | `Text::new(key, words)` | Words, 13 points: `.size(TextSize::Caption) .medium() .strong() .secondary() .muted() .ink(Ink::Tone(..)) .code() .one_line() .heading(2)`. |
 | `Glyph::new(key, mark)` | An icon, or the mark of a product or a vendor, alone or in a frame: `.size(16) .ink(..) .framed(LogoSize::Medium) .quiet()`. |
-| `Divider::new(key)`, `Spacer::new(key)` | A line between two parts; the empty room between two groups of a row. |
+| `Divider::new(key)`, `Spacer::new(key)` | A line between two parts, with `.label(..)` a few small words in its middle; the empty room between two groups of a row. |
 
 A mark is an `IconName`, a `BrandName` (GitHub, Notion, …), `Mark::Provider(id)` for the vendor of a model, `Mark::Letters(name)` for what has no picture, or a `Picture`.
 
@@ -77,9 +77,9 @@ A mark is an `IconName`, a `BrandName` (GitHub, Notion, …), `Mark::Provider(id
 
 | Component | Use |
 | --- | --- |
-| `TextField::new(key, label, value)` (`Input`) | One line of text, the label above it: `.placeholder(..) .hint(..) .error(..) .icon(..) .suffix(..) .required() .code() .read_only(..) .label_hidden() .label_aside()`. Return sends `.submit(..)`; Return and leaving it send `.commit(..)`. |
+| `TextField::new(key, label, value)` (`Input`) | One line of text, the label above it: `.placeholder(..) .hint(..) .error(..) .icon(..) .suffix(..) .required() .code() .small() .read_only(..) .label_hidden() .label_aside()`. Return sends `.submit(..)`; Return and leaving it send `.commit(..)`. |
 | `TextArea::new(key, label, value)` (`Textarea`) | Text of several lines that grows: `.rows(4) .most(2000) .code() .commit(..)`. |
-| `SearchField::new(key, label, value)` (`SearchInput`) | Searches a list or a page: `.placeholder(..) .keys("Mod+F") .clear(..) .pill()`. |
+| `SearchField::new(key, label, value)` (`SearchInput`) | Searches a list or a page: `.placeholder(..) .keys("Mod+F") .clear(..) .pill()`; at the head of a panel `.in_panel()`. |
 | `Select::new(key, label, items, chosen)` | One of many, in a list under the control: `.sm() .width(160) .label_hidden() .placeholder(..) .hint(..) .error(..)`. |
 | `InlineEdit::new(key, label, value)` | A name changed where it stands: `.editing(..) .press(..) .commit(..) .cancel(..)`. |
 | `ShortcutField::new(key, label, combo)` (`ShortcutRecorder`) | Records a shortcut: `.recording(..) .held(..) .conflict(..)`. |
@@ -199,19 +199,19 @@ One block with the text, what goes along with it, and its controls. The page giv
 | `ComposerChip::new(key, label)` | A control of the bar: `.icon(ComposerIcon::Folder) .vendor(mark) .name(..) .tip(..) .arrow() .muted(..) .press(..)`; `ComposerChip::tier(key, TierLook::Ask, label)` for the permission, `::icon_only(..)` for the plus, `::ring(key, 40, label)` for how full something is. |
 | `SendButton::new(key, label, SendState::Ready)` | The round button that sends, or stops while an answer is written. |
 | `ComposerFold::wide(key, composer, children)`, `::narrow(..)` | What is there only while the composer is wide, or only while it is narrow. |
-| `ComposerPanel::new(chip, composer)` | What a chip opens: `.head(..) .children(..) .foot(..) .side(PanelSide::End) .least(360) .under(is_first_page)`, `.open(is_open, toggle)` when the page keeps that itself. |
+| `ComposerPanel::new(chip, composer)` | What a chip opens: `.head(..) .children(..) .foot(..) .side(PanelSide::End) .under(is_first_page)`, as wide as `.least(360)` or more, or `.wide(340)` whatever is in it. `.marks_first()` when Return is to take the first row at once, `.open(is_open, toggle)` when the page keeps that itself. |
 | `ChoiceMenu::new(key, label, entries, chosen)` | Rows of which one is chosen, in a panel: `ChoiceRow::new(label).mark(..).detail(..).note(..).aside(..)`, `ChoiceEntry::Title(..)`, `::Separator`, `::Note(..)`. A row `.asks(dialog)` opens an `AlertDialog` first. One that cannot be chosen yet is `.muted(true)`, and its `.press(..)` helps to get it. |
 | `OfferList::new(key, label, composer, groups, marked)` | What a `/` or an `@` offers: `OfferGroup::new(title, rows)`, `OfferRow::new(OfferIcon::File, name, OfferLook::Path).detail(..).tag(..)`. |
 | `AttachmentChip::new(key, name)` | A file that goes along: `.state(AttachmentState::Busy) .detail(..) .remove(key, label, press)`; `.sent()` in a message. |
-| `QueuedInputsBar::new(key, label, rows)` | What waits for its turn: `QueuedInput::new(text).steering(..).items(menu).removes(item)`. |
+| `QueuedInputsBar::new(key, label, rows)` | What waits for its turn: `QueuedInput::new(text).steering(..).items(menu).removes(item)`. `.clear(press)` takes all of it back, once there are two. |
 | `ComposerNotice::new(key, words)` | What became of a message: `.look(NoticeLook::Failed) .detail(..) .busy() .action(key, label, press)`. |
-| `QuestionCard::new(key, label)` | A question that waits over the composer: `.children(..)` takes `QuestionPart::new(key, words, answers).kicker(..).help(..)`, `.actions(..)` the buttons, which stay in view while a long one scrolls. `.error(key, words)` when the answer did not arrive. |
+| `QuestionCard::new(key, label, questions)` | What the assistant asks, over the composer: `QuestionPart::new(key, words, answers).kicker(..).help(..)` for each question. Its buttons `.submit(button)` and `.dismiss(button)` stay in view while a long one scrolls. `.error(key, words)` when the answer did not arrive. |
 | `OptionPills::new(LIST, label, options, picked)` | The answers of a question to pick from: one of them, or with `.multiple(true)` several. The page keeps which. |
 | `DockLine::new(key, words)` | Where the chat stands, with a way back: `.detail(key, words) .action(Button)`. |
 
 ### A chat
 
-`ChatPage::chat(key, id, label)` is the whole page of a chat and `ChatPage::first(key, greeting)` the page a chat begins on. The composer keeps its text and the keyboard from one to the other. The page takes the whole place of a page, and its messages scroll in it.
+`ChatPage::chat(key, id, label)` is the whole page of a chat and `ChatPage::first(key, greeting)` the page a chat begins on. The composer keeps its text and the keyboard from one to the other. The page takes the whole place of a page (`PageSlot { fills: true, .. }` of the frame), and its messages scroll in it.
 
 It is given the turns around those in sight, not a whole long chat: `.more(before, after)` says what is left out. When it needs others, `.around(TURNS)` sends the number of the turn that is first in sight, and what the reader sees stays where it is; `.latest(press)` is sent when the reader is at the end again. At the end it follows what is written. `.newest(question)` takes it there when another question was asked.
 
@@ -219,7 +219,7 @@ It is given the turns around those in sight, not a whole long chat: `.more(befor
 | --- | --- |
 | `QuestionBubble::new(key, text)` | What the user wrote: `.files(..) .meta(..) .tier(..) .edit(key, label, press)`. |
 | `TurnSteps::new(key, words)` | What was done for an answer, folded behind one line: `.failed(..)`, and while it goes on `.running(StepsNow::Doing { .. }, status)` and `.answering(is_answering)`. |
-| `TurnStep::new(key)` | One of them: `.icon(StepIcon::Read) .verb(..) .object(..) .code(..) .state(..) .end(..) .detail(vec![StepDetail::Output(..)]) .steps(..)`. |
+| `TurnStep::new(key)` | One of them: `.icon(StepIcon::Read) .verb(..) .object(..) .code(..) .state(..) .end(..) .detail(vec![StepDetail::Command { line, wrote }]) .steps(..)`. |
 | `AnswerFoot::new(key, answer)` | The line under a finished answer, with the button that copies it: `.provider(..) .agent(..) .facts(..)`. |
 | `TurnNotice::new(key, TurnEnd::Failed, words)` | How a turn ended without an answer: `.detail(..) .code(..) .way(key, label, press)`. |
 | `CompactionNote::new(key, label, more, summary)` | Where a chat was summed up. |

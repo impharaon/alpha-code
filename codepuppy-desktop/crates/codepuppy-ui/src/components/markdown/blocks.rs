@@ -36,7 +36,7 @@ const LETTERS: &str = "'tnum' 1, 'ss01' 1, 'cv01' 1";
 /// The line of an answer, in sizes of its text.
 const LINE: f32 = 1.7;
 
-/// Under a paragraph, a table and code.
+/// Under a paragraph of an answer, a table and code.
 const UNDER: f32 = 10.0;
 
 /// The size of the headings in sizes of the text, and the room above and under each in its own size.
@@ -60,10 +60,11 @@ pub(super) struct Page<'a> {
     pub first: usize,
     /// The pictures, if the page loads any.
     pub pictures: Option<Pictures<'a>>,
-    /// The size of its text, the height of a line and the colour.
+    /// The size of its text, the height of a line, the colour, and the room under a paragraph.
     em: f32,
     line: f32,
     ink: Swatch,
+    under: f32,
     /// Sends the number of a pressed link.
     press: LinkHandler,
     /// What copying puts before the next words: the mark of the item they begin.
@@ -92,7 +93,8 @@ impl<'a> Page<'a> {
             false => (TextSize::Body, LINE, draw.palette().text_primary),
         };
         let em = draw.style(size, Weight::Regular).size;
-        Page { draw, key, list, first, pictures, em, line: em * line, ink, press, mark: RefCell::default() }
+        let under = if is_quiet { em } else { UNDER };
+        Page { draw, key, list, first, pictures, em, line: em * line, ink, under, press, mark: RefCell::default() }
     }
 
     fn em(&self) -> f32 {
@@ -110,7 +112,7 @@ impl<'a> Page<'a> {
         let em = self.em();
         match block {
             Block::Line(_) => (0.0, 0.0),
-            Block::Paragraph(_) => (em, UNDER),
+            Block::Paragraph(_) => (em, self.under),
             Block::Heading(level, _) => {
                 let (size, room) = size_of(*level);
                 (em * size * room, em * size * room)

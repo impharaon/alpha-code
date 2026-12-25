@@ -263,7 +263,7 @@ impl Part for Menu {
         let is_open = gate.is_usable() && draw.memory.is_open(key);
         let control = self.trigger.drawn(draw, HasPopup::Menu, is_open, draw.opener(key, self.on_open));
         if !is_open {
-            return draw.gated(gate, control);
+            return draw.gated(key, gate, control);
         }
         let menu = drawn_menu(draw, key, draw.say(self.trigger.label()), &self.entries);
         Hung::beside(self.place, 4.0).hang(control, key, draw.forgets(key, menu), draw.closer(key))

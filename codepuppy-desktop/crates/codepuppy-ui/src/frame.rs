@@ -145,6 +145,8 @@ pub struct PageSlot<'a> {
     pub body: El,
     /// It is drawn on the grey of the settings.
     pub is_subtle: bool,
+    /// It has the whole place, sets its margins itself and scrolls by itself.
+    pub fills: bool,
 }
 
 /// What a window draws, by its places. A place without anything takes no room.
@@ -408,16 +410,13 @@ where
 fn page(page: PageSlot<'_>, theme: &DesktopTheme) -> El {
     let place = col().key(BODY_KEY).role("main").grow(1.0).min_w(0.0).h_full();
     let place = if page.is_subtle { place.fill(colours(theme).subtle.color()) } else { place };
-    place.child(
-        col()
-            .key(viewport_key(BODY_KEY, page.key))
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .items_center()
-            .scroll(ScrollSpec::default())
-            .child(col().w_full().max_w(PAGE_WIDTH).px(40.0).pt(32.0).pb(48.0).child(page.body)),
-    )
+    let viewport = col().key(viewport_key(BODY_KEY, page.key)).w_full().grow(1.0).min_h(0.0);
+    place.child(if page.fills {
+        viewport.child(page.body)
+    } else {
+        let body = col().w_full().max_w(PAGE_WIDTH).px(40.0).pt(32.0).pb(48.0).child(page.body);
+        viewport.items_center().scroll(ScrollSpec::default()).child(body)
+    })
 }
 
 /// The line between a column and the page. Dragging it, or an arrow key on it, sizes the column.

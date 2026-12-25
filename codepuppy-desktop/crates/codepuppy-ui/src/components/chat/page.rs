@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use rune::{El, Icon, ScrollSource, ScrollSpec, Transition, TxHandler, col, el, row};
 
-use super::super::draw::{Draw, raised};
+use super::super::draw::{Draw, around, raised};
 use super::super::layout::{TextSize, Weight};
 use super::super::{Button, ChoiceLabel, Fact, Node, NodeKey, OptionalLabel, Part, Places, Role, UiIntent};
 use crate::i18n::Message;
@@ -16,6 +16,10 @@ use crate::tokens::leading;
 /// How wide the messages and the composer are at most, and the room at both sides.
 const COLUMN: f32 = 680.0;
 const SIDE: f32 = 32.0;
+
+/// The room at both sides of the composer besides that of the messages, and between two things over it.
+const AROUND: f32 = 20.0;
+const BETWEEN: f32 = 10.0;
 
 /// How far from the end the reader counts as having left it.
 const LEFT: f32 = 48.0;
@@ -142,9 +146,9 @@ impl ChatPage {
         let is_away = held.borrow().is_away;
         let nodes = self.places.at(1);
         let turns: Rc<[String]> = nodes.iter().map(|node| node.key().to_owned()).collect();
-        let around = |index: usize| self.around.map(|listbox| UiIntent::Choose { listbox, index });
+        let asked_for = |index: usize| self.around.map(|listbox| UiIntent::Choose { listbox, index });
         let asks: Rc<[Option<TxHandler>]> =
-            (0..turns.len()).map(|index| around(index).map(|intent| draw.press(intent))).collect();
+            (0..turns.len()).map(|index| asked_for(index).map(|intent| draw.press(intent))).collect();
         let latest = self.latest.map(|intent| draw.press(intent));
         let [has_older, has_newer] = self.has_more;
 
@@ -274,12 +278,10 @@ impl ChatPage {
 
         let jump = is_away.then(|| {
             let words = Message::ConversationToEnd;
-            let button = Button::new(format!("{key}:jump"), words).sm().pill().icon(IconName::ChevronDown);
-            let button = button.drawn(draw, Some(to_end(true)));
-            row()
-                .pin(Some(0.0), None, Some(0.0), Some(14.0))
-                .justify_center()
-                .child(raised(button, draw.theme.shadows.md))
+            let to = format!("{key}:jump");
+            let button = Button::new(to.clone(), words).sm().pill().icon(IconName::ChevronDown);
+            let button = raised(button.drawn(draw, Some(to_end(true))), draw.theme.shadows.md);
+            around(&to, row().pin(Some(0.0), None, Some(0.0), Some(14.0)).justify_center().child(button))
         });
         let notice = self.places.at(0);
         let notice = (!notice.is_empty()).then(|| {
@@ -303,8 +305,8 @@ impl ChatPage {
         let rises = Transition::asymmetric(Transition::offset(0.0, 10.0), Transition::none());
         let heading = col().key(format!("{}:greeting", self.key)).role(Role::Heading.aria()).level(1);
         let heading = heading.label(draw.say(greeting)).w_full().items_center().pl(style.size / 2.0).mb(28.0);
-        // Its upper edge is at 36 parts of 100 of the window, whose title bar is 44 points high.
-        let room = el().flex_basis_frac(0.36).shrink().min_h(0.0).mb(-28.0);
+        // Its upper edge is at 36 parts of 100 of the window, of which 44 points are over this page and 4 under it.
+        let room = el().flex_basis_frac(0.36).shrink().min_h(0.0).mb(0.36 * 48.0 - 44.0);
         vec![
             room,
             col()
@@ -350,29 +352,42 @@ impl Part for ChatPage {
             (None, Some(greeting)) => self.over_the_composer(draw, greeting),
             (None, None) => Vec::new(),
         };
-        let is_chat = self.chat.is_some();
         let cards = self.places.at(2);
+        let dock = col().key(format!("{}:dock", self.key)).role("none").w_full().items_center().shrink_by(0.0);
+        let dock = match (&self.chat, cards.is_empty()) {
+            (None, _) => dock.px(40.0),
+            // The place of the cards stays when there are none.
+            (Some(_), true) => dock.pt(12.0 + BETWEEN),
+            (Some(_), false) => dock.pt(12.0),
+        };
         let cards = (!cards.is_empty()).then(|| {
-            // They have a place of their own to scroll in: the composer stays whole.
-            let cards = col().w_full().gap(10.0).children(draw.in_column(cards));
+            // They have a place of their own to scroll in: the composer stays whole. It is wider than they are,
+            // up to the composer, so that nothing cuts off their shadows.
+            let cards = col().w_full().gap(BETWEEN).children(draw.in_column(cards));
             col()
                 .key(format!("{}:cards", self.key))
-                .w_full()
+                .mx(-AROUND)
+                .px(AROUND)
+                .mt(-12.0)
+                .pt(12.0)
+                .mb(-BETWEEN)
+                .pb(BETWEEN)
                 .min_h(0.0)
                 .shrink()
                 .scroll(ScrollSpec::default())
                 .child(cards)
         });
         let foot = self.foot.as_ref().map(|words| {
-            let words = draw.words(draw.say(words), TextSize::Micro, Weight::Regular, palette.text_muted);
-            row().w_full().justify_center().mt(6.0).child(words)
+            let style = draw.style(TextSize::Micro, Weight::Regular);
+            let words = rune::text(draw.say(words)).font(style.lh(style.size * 1.45));
+            let words = words.color(palette.text_muted.color()).shrink().wrap();
+            row().key(format!("{}:foot", self.key)).role("none").w_full().justify_center().mt(6.0).child(words)
         });
         let composer = col().key(format!("{}:composer", self.key)).role("none").w_full().shrink_by(0.0);
         let composer = composer.children(draw.nodes(self.places.at(3))).children(foot);
         let inside = col().key(format!("{}:dock-inside", self.key)).role("none").w_full().max_w(COLUMN).min_h(0.0);
-        let inside = inside.shrink().gap(10.0).children(cards).child(composer);
-        let dock = col().key(format!("{}:dock", self.key)).role("none").w_full().items_center().shrink_by(0.0);
-        let dock = if is_chat { dock.px(SIDE).pt(12.0).pb(16.0).max_h_frac(0.7) } else { dock.px(40.0) };
+        let inside = inside.shrink().gap(BETWEEN).children(cards).child(composer);
+        let dock = if self.chat.is_some() { dock.px(SIDE + AROUND).pb(16.0).max_h_frac(0.7) } else { dock };
         col()
             .key(&*self.key)
             .role("none")
@@ -453,8 +468,8 @@ impl Part for ChatNotice {
             words.max_w(400.0).align(rune::Align::Center)
         };
         if self.is_busy {
-            let ring = draw.loader(12.0, palette.text_muted);
-            return notice.child(row().items_center().gap(8.0).child(ring).child(quiet(&self.words)));
+            let line = row().items_center().gap(8.0).child(draw.ring(false));
+            return notice.child(line.child(quiet(&self.words)));
         }
         let name = draw.words(draw.say(&self.words), TextSize::Title, Weight::Strong, palette.text_primary);
         let hint = self.hint.as_ref().map(quiet);

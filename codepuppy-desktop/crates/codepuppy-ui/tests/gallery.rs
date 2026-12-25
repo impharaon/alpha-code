@@ -8,7 +8,7 @@ mod scenes;
 use codepuppy_ui::components::overlay_layer;
 use codepuppy_ui::host::{Cx, El, ElementInfo, Env, Runtime};
 use codepuppy_ui::{
-    DesktopTheme, I18nCatalog, Locale, NativeSlots, RenderContext, ThemeChoice, WindowParts, render_node_in,
+    DesktopTheme, I18nCatalog, Locale, NativeSlots, Node, RenderContext, ThemeChoice, WindowParts, render_node_in,
 };
 use rune::col;
 use scenes::{Gallery, SCENES};
@@ -81,6 +81,30 @@ fn nothing_leaves_the_window_at_any_size_of_text() {
         }
     }
     assert!(outside.is_empty(), "{outside:#?}");
+}
+
+/// What stands before a component comes and goes. A press on it, the keyboard in it and the menu it opened stay
+/// with it only while what it draws has a key.
+#[test]
+fn every_component_is_told_from_its_neighbours_by_a_key() {
+    fn walk(node: &Node, meet: &mut dyn FnMut(&Node)) {
+        meet(node);
+        node.children().iter().for_each(|child| walk(child, meet));
+    }
+    let theme = DesktopTheme::for_env(ThemeChoice::Light, Env::new(false, 2.0), 14);
+    let (catalog, slots) = (I18nCatalog::new(Locale::ZhCn), NativeSlots::default());
+    let mut without = std::collections::BTreeSet::new();
+    for scene in SCENES {
+        walk(&Gallery::new(scene).page(), &mut |node| {
+            let context = RenderContext { catalog: &catalog, theme: &theme };
+            let parts = WindowParts { selected: None, slots: Some(&slots) };
+            let drawn = render_node_in(node, context, parts, |_: &mut Window, _| {});
+            if drawn.key.as_deref().is_none() {
+                without.insert(format!("{scene}: {:.60}", format!("{node:?}")));
+            }
+        });
+    }
+    assert!(without.is_empty(), "{without:#?}");
 }
 
 #[test]

@@ -3,7 +3,7 @@
 use rune::{El, ScrollSpec, col, el, row};
 
 use super::draw::{Draw, Mark, outlined};
-use super::{ChoiceLabel, Fact, Node, NodeKey, Part, Role};
+use super::{ChoiceLabel, Fact, Node, NodeKey, OptionalLabel, Part, Role};
 
 use crate::theme::{Palette, Swatch, Tone, Typography};
 use crate::tokens::{leading, radius, tracking};
@@ -416,11 +416,17 @@ impl Part for Stack {
 #[non_exhaustive]
 pub struct Divider {
     pub key: NodeKey,
+    pub label: Option<ChoiceLabel>,
 }
 
 impl Divider {
     pub fn new(key: impl Into<NodeKey>) -> Divider {
-        Divider { key: key.into() }
+        Divider { key: key.into(), label: None }
+    }
+
+    with! {
+        /// A few small words in its middle: what begins under it.
+        fn label(words: impl Into<OptionalLabel>) => label = words.into().0;
     }
 }
 
@@ -433,9 +439,20 @@ impl Part for Divider {
         Role::Separator
     }
 
+    fn facts(&self, tell: &mut dyn FnMut(Fact<'_>)) {
+        tell(Fact::Words(self.label.as_ref()));
+    }
+
     fn draw(&self, draw: &Draw<'_>) -> El {
-        let line = el().key(&*self.key).role(Role::Separator.aria());
-        line.w_full().h(1.0).fill(draw.palette().border_faint.color())
+        let palette = draw.palette();
+        let line = || el().h(1.0).fill(palette.border_faint.color());
+        let Some(label) = &self.label else {
+            return line().key(&*self.key).role(Role::Separator.aria()).w_full();
+        };
+        let words = draw.say(label);
+        let divider = row().key(&*self.key).role(Role::Separator.aria()).label(words.clone());
+        let words = draw.words(words, TextSize::Micro, Weight::Regular, palette.text_disabled).a11y_hidden();
+        divider.w_full().items_center().gap(12.0).children([line().grow(1.0), words, line().grow(1.0)])
     }
 }
 

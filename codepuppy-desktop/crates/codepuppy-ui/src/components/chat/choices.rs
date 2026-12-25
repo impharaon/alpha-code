@@ -201,19 +201,13 @@ impl ChoiceMenu {
             (_, true) => palette.text_primary,
             _ => palette.accent,
         };
-        let ink = match (is_chosen, choice.is_action && choice.note.is_none()) {
-            (true, _) => chosen_ink,
-            (false, true) => palette.text_secondary,
-            (false, false) => palette.text_primary,
-        };
+        let ink = if is_chosen { chosen_ink } else { palette.text_primary };
         let is_tier = matches!(choice.mark, Some(ChoiceMark::Tier(_)));
         let weight = if is_chosen && is_tier { Weight::Strong } else { Weight::Regular };
         let mark = choice.mark.as_ref().map(|mark| match mark {
             ChoiceMark::Icon(icon) => icon.drawn(if is_chosen { chosen_ink } else { palette.text_secondary }),
-            ChoiceMark::Offer(icon) => icon.drawn(palette.text_secondary),
-            ChoiceMark::Tier(tier) => {
-                row().h(line_height(draw)).items_center().child(tier.icon().drawn(tier.ink(palette)))
-            }
+            ChoiceMark::Offer(icon) => icon.drawn(palette.text_secondary).group_color(palette.text_primary.color()),
+            ChoiceMark::Tier(tier) => tier.icon().drawn(tier.ink(palette)),
             ChoiceMark::Vendor(mark) => {
                 let ground = row().size(20.0, 20.0).center().radius(radius::SM).fill(palette.muted_background.color());
                 outlined(ground, palette.border_faint).a11y_hidden().child(draw.mark(mark, 14.0, palette.text_primary))
@@ -227,7 +221,13 @@ impl ChoiceMenu {
         });
         let name = draw.say(&choice.label);
         let style = draw.style(TextSize::Small, weight);
-        let lead = if is_model { style.lh(style.size * 1.2) } else { style.lh(line_height(draw)) };
+        // A level stands on a line as high as its letters are, over what it means.
+        let lead = match (is_model, choice.detail.is_some()) {
+            (true, _) => 1.2,
+            (false, true) => 1.36,
+            (false, false) => leading::NORMAL,
+        };
+        let lead = style.lh(style.size * lead);
         let words = rune::text(name.clone()).font(lead).color(ink.color()).shrink().a11y_hidden();
         let words = if is_model { words.truncate() } else { words.wrap() };
         let detail = choice.detail.as_ref().map(|words| {
@@ -251,7 +251,6 @@ impl ChoiceMenu {
         let said: Vec<String> = said.map(|words| draw.say(words)).collect();
         // Short names are as wide as each other, so that what they do stands in one column.
         let name = col().shrink().min_w(if note.is_some() { 72.0 } else { 0.0 });
-        let above = if detail.is_some() { 7.0 } else { draw.inset(34.0, TextSize::Small) };
         let mut line = row()
             .key(item_key(self.key.as_str(), index))
             .role(if choice.is_action { "menuitem" } else { "menuitemradio" })
@@ -263,6 +262,7 @@ impl ChoiceMenu {
             .radius(radius::SM)
             .no_focus_ring()
             .focus_highlight(palette.muted_background.color())
+            .hover_group()
             .children(mark.map(|mark| mark.shrink_by(0.0)))
             .child(name.child(words).children(detail).children(id))
             .children(note)
@@ -270,8 +270,8 @@ impl ChoiceMenu {
             .children(aside.map(|aside| row().grow(1.0).justify_end().child(aside)));
         line = match (is_model, choice.detail.is_some()) {
             (true, _) => line.items_center().min_h(44.0),
-            (false, true) => line.items_start().py(above),
-            (false, false) => line.items_center().py(above),
+            (false, true) => line.items_start().py(7.0),
+            (false, false) => line.items_center().min_h(34.0),
         };
         if !choice.is_action {
             line = line.checked(is_chosen);
@@ -289,11 +289,6 @@ impl ChoiceMenu {
         let line = if choice.is_muted { line.opacity(0.55) } else { line };
         line.press_on_return().on_press(self.press(draw, index, choice))
     }
-}
-
-/// How high a line of the words of a row is.
-fn line_height(draw: &Draw<'_>) -> f32 {
-    draw.style(TextSize::Small, Weight::Regular).size * leading::NORMAL
 }
 
 impl Part for ChoiceMenu {
@@ -382,6 +377,8 @@ pub struct ComposerPanel {
     pub is_under: bool,
     pub side: PanelSide,
     pub least: u16,
+    pub is_fixed: bool,
+    pub marks_first: bool,
     pub is_beside_trigger: bool,
     pub is_open: Option<bool>,
     pub toggle: Option<UiIntent>,
@@ -399,6 +396,8 @@ impl ComposerPanel {
             is_under: false,
             side: PanelSide::default(),
             least: 240,
+            is_fixed: false,
+            marks_first: false,
             is_beside_trigger: false,
             is_open: None,
             toggle: None,
@@ -413,10 +412,18 @@ impl ComposerPanel {
         fn side(side: PanelSide) => side = side;
         /// How wide it is at least: 240 points unless given.
         fn least(points: u16) => least = points;
+        /// Its first row is marked as soon as it opens: Return takes it.
+        fn marks_first() => marks_first = true;
         /// It stands at its control and not at the composer.
         fn beside_trigger() => is_beside_trigger = true;
         /// What opening it sends: the page gets what it shows.
         fn on_open(intent: impl Into<UiIntent>) => on_open = Some(intent.into());
+    }
+
+    /// How wide it is, whatever is in it: longer words go on in the next line.
+    #[must_use]
+    pub fn wide(self, points: u16) -> ComposerPanel {
+        ComposerPanel { least: points, is_fixed: true, ..self }
     }
 
     /// The page says whether it is open; `toggle` is sent when it is to change.
@@ -471,11 +478,11 @@ impl Part for ComposerPanel {
             Some(toggle) => (draw.press(toggle), draw.press(toggle)),
             None => (draw.opener(key, self.on_open), draw.closer(key)),
         };
-        let control = self.trigger.drawn(draw, Some(open)).has_popup(HasPopup::Dialog).expanded(is_open);
+        let control = self.trigger.shown(draw, Some(open), is_open).has_popup(HasPopup::Dialog).expanded(is_open);
         if !is_open {
             return control;
         }
-        let control = self.trigger.opened(draw, control).controls(popup_key(key));
+        let control = control.controls(popup_key(key));
         let nodes = |at: usize| -> Vec<El> {
             let nodes = self.places.at(at);
             match self.is_open {
@@ -495,13 +502,10 @@ impl Part for ComposerPanel {
                 }
                 goes
             });
-            col().w_full().shrink_by(0.0).children(head).on_key_handler(down)
+            col().w_full().shrink_by(0.0).pt(4.0).px(4.0).pb(8.0).gap(8.0).children(head).on_key_handler(down)
         });
         let foot = nodes(2);
-        let foot = (!foot.is_empty()).then(|| {
-            let foot = col().w_full().shrink_by(0.0).mt(4.0).pt(1.0).children(foot);
-            foot.border_sides([1.0, 0.0, 0.0, 0.0], palette.border_faint.color())
-        });
+        let foot = (!foot.is_empty()).then(|| col().w_full().shrink_by(0.0).mt(4.0).children(foot));
         let rows = col()
             .key(rows)
             .role("none")
@@ -514,20 +518,22 @@ impl Part for ComposerPanel {
             .child(popup_body().children(nodes(1)))
             .children(foot);
         let name = self.trigger.name.as_ref().or(self.trigger.tip.as_ref()).unwrap_or(&self.trigger.label);
-        let surface = popup_ground(col(), draw.theme, draw.theme.shadows.md, palette.hairline);
+        // How wide it is has to hold before it is asked how high it is: a row settles that first.
+        let inside = col().grow(1.0).shrink().min_h(0.0).children(head).child(rows);
+        let surface = popup_ground(row(), draw.theme, draw.theme.shadows.md, palette.hairline);
         let surface = surface
             .role(Role::Dialog.aria())
             .label(draw.say(name))
             .min_w(f32::from(self.least))
             .max_w_full()
-            .max_h(574.0)
-            .padding(6.0)
-            .children(head)
-            .child(rows);
+            .max_h(576.0)
+            .padding(7.0)
+            .child(inside);
+        let surface = if self.is_fixed { surface.w(f32::from(self.least)) } else { surface };
         // The keyboard is in it at once, also after a press: a search takes what is typed.
-        let inside = popup_key(key);
+        let (inside, marks) = (popup_key(key), self.marks_first);
         let surface = surface.on_mount_any(move |tx| {
-            let ring = tx.focus_visible();
+            let ring = marks || tx.focus_visible();
             tx.focus_next_in(inside.clone(), ring);
         });
         let place = match (self.is_under, self.side) {

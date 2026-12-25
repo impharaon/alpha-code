@@ -2,7 +2,7 @@
 
 use rune::{El, Icon, ScrollSpec, TxHandler, col, el, row};
 
-use super::super::draw::{Draw, Mark, outlined, raised, rest, soft};
+use super::super::draw::{Draw, Mark, around, outlined, raised, rest, soft};
 use super::super::layout::{TextSize, Weight};
 use super::super::status::drawn_share;
 use super::super::{ChoiceLabel, Fact, Gate, Node, NodeKey, OptionalLabel, Part, Places, Role, UiIntent, Width};
@@ -228,11 +228,17 @@ impl ComposerChip {
 
     /// The chip as it is drawn, with what a press does.
     pub(crate) fn drawn(&self, draw: &Draw<'_>, press: Option<TxHandler>) -> El {
+        self.shown(draw, press, false)
+    }
+
+    /// The chip, whose panel is open or not.
+    pub(super) fn shown(&self, draw: &Draw<'_>, press: Option<TxHandler>, is_open: bool) -> El {
         let palette = draw.palette();
         let words = draw.say(&self.label);
         let ink = match (self.tier, self.is_mode) {
             (Some(tier), _) => tier.ink(palette),
             (None, true) => palette.accent,
+            (None, false) if is_open => palette.text_primary,
             (None, false) => palette.text_secondary,
         };
         let is_pressed = press.is_some();
@@ -258,15 +264,16 @@ impl ComposerChip {
             rune::text("⊗").font(sign.lh(sign.size * leading::SNUG)).color(ink.color()).a11y_hidden()
         });
         let arrow = self.has_arrow.then(|| {
-            let ink = palette.text_muted.color();
-            rune::icon(&CHEVRON, 12.0).color(ink).opacity(0.6).a11y_hidden()
+            let ink = self.tier.map_or(palette.text_muted, |tier| tier.ink(palette));
+            rune::icon(&CHEVRON, 12.0).color(ink.color()).opacity(0.6).a11y_hidden()
         });
-        let (height, side, corner) = if self.is_in_tray { (26.0, 8.0, radius::SM) } else { (30.0, 7.0, radius::MD) };
+        let (height, side, corner) = if self.is_in_tray { (26.0, 8.0, radius::SM) } else { (30.0, 8.0, radius::MD) };
         let mut chip = row()
             .key(&*self.key)
             .items_center()
             .gap(6.0)
-            .py(draw.inset(height, TextSize::Small))
+            .min_h(height)
+            .py(draw.inset(height, TextSize::Small) - 0.5)
             .px(side)
             .radius(corner)
             .hover_group_pointer()
@@ -276,7 +283,9 @@ impl ComposerChip {
             .children(vendor)
             .children(label)
             .children(arrow);
-        if self.is_icon {
+        if self.ring.is_some() {
+            chip = chip.padding(0.0).size(38.0, height).radius(radius::SM).justify_center();
+        } else if self.is_icon {
             chip = chip.padding(0.0).size(height, height).justify_center();
         }
         chip = if self.is_cut { chip.shrink().min_w(0.0) } else { chip.shrink_by(0.0) };
@@ -300,12 +309,8 @@ impl ComposerChip {
         };
         let chip = composer_ring(chip.role(Role::Button.aria()).label(name).focusable(true), palette);
         let chip = if self.is_mode { chip } else { soft(chip).hover_fill(palette.muted_background.color()) };
+        let chip = if is_open { chip.fill(palette.muted_background.color()) } else { chip };
         chip.press_on_return().on_press(press)
-    }
-
-    /// It as it is while what it opened is open.
-    pub(crate) fn opened(&self, draw: &Draw<'_>, chip: El) -> El {
-        chip.fill(draw.palette().muted_background.color())
     }
 }
 
@@ -597,7 +602,7 @@ impl Part for ComposerNotice {
             let button = row().key(&**key).role(Role::Button.aria()).label(words.clone()).focusable(true);
             let button = button.radius(3.0).child(draw.line(words, TextSize::Caption, Weight::Strong, link));
             let button = button.focus_ring(focus::WIDTH, focus::GAP, palette.focus_ring.color());
-            row().grow(1.0).justify_end().child(button.press_on_return().on_press(draw.press(*press)))
+            around(key, row().grow(1.0).justify_end().child(button.press_on_return().on_press(draw.press(*press))))
         });
         let ring = self.is_busy.then(|| draw.loader(11.0, palette.text_secondary));
         let mut notice = row()
@@ -826,7 +831,9 @@ impl Part for ComposerSurface {
             least,
         });
         let text = col().key(format!("{key}:room")).w_full().max_h(MOST_TEXT).child(text);
+        // It has a key: the line over it comes and goes, and its controls must stay the same ones all the while.
         let bar = row()
+            .key(format!("{key}:bar"))
             .w_full()
             .items_center()
             .gap(4.0)
@@ -880,6 +887,6 @@ impl Part for ComposerSurface {
             .child(surface)
             .children(draw.nodes(self.places.at(5)))
             .children(draw.nodes(self.places.at(6)));
-        col().w_full().children(draw.nodes(self.places.at(0))).child(composer)
+        around(key, col().w_full().gap(10.0).children(draw.nodes(self.places.at(0))).child(composer))
     }
 }

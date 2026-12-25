@@ -364,7 +364,8 @@ impl Part for DataTable {
                 let words = draw.words(draw.say(words), TextSize::Caption, Weight::Regular, palette.text_muted);
                 words.font_features([(*b"tnum", 1)])
             });
-            let foot = wrapping_row().w_full().min_h(40.0).gap(8.0).px(SIDE).py(4.0);
+            let foot = wrapping_row().key(format!("{}:foot", self.key)).role("none");
+            let foot = foot.w_full().min_h(40.0).gap(8.0).px(SIDE).py(4.0);
             foot.border_sides([1.0, 0.0, 0.0, 0.0], faint)
                 .child(draw.beside_buttons(row()).children(words))
                 .children(buttons(FOOTER))

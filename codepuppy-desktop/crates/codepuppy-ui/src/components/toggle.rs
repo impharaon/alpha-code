@@ -117,7 +117,7 @@ impl Part for Switch {
         let words = (!self.is_bare).then(|| draw.label(name.clone(), TextSize::Label, Weight::Regular, ink));
         let line = choice_line(draw, &self.key, Role::Switch, name, control, words).checked(self.is_on);
         let press = self.press.filter(|_| !self.is_busy);
-        draw.gated(&self.gate, pressable(draw, line.busy(self.is_busy), &self.gate, press))
+        draw.gated(&self.key, &self.gate, pressable(draw, line.busy(self.is_busy), &self.gate, press))
     }
 }
 
@@ -209,7 +209,7 @@ impl Part for Checkbox {
             Checked::Off => line.checked(false),
             Checked::Mixed => line.checked_mixed(),
         };
-        draw.gated(&self.gate, pressable(draw, line, &self.gate, self.press))
+        draw.gated(&self.key, &self.gate, pressable(draw, line, &self.gate, self.press))
     }
 }
 

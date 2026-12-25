@@ -4,7 +4,7 @@
 use rune::{El, Icon, col, el, row};
 
 use super::super::code::copy_button;
-use super::super::draw::{Draw, dot, outlined};
+use super::super::draw::{Draw, around, dot, outlined};
 use super::super::layout::{TextSize, Weight};
 use super::super::markdown::Markdown;
 use super::super::{
@@ -105,7 +105,7 @@ impl Part for QuestionBubble {
             let words = rune::text(self.text.clone()).font(style.lh(style.size * leading::NORMAL)).wrap_anywhere();
             let words =
                 words.color(palette.user_bubble_text.color()).selectable(true).key(format!("{}:body", self.key));
-            let bubble = col().max_w_frac(WIDEST).px(14.0).py(9.0).radius(radius::XL);
+            let bubble = col().max_w_frac(WIDEST).px(15.0).py(10.0).radius(radius::XL);
             bubble.fill(palette.user_bubble.color()).child(words)
         });
         let dot = self.tier.map(|tier| {
@@ -122,7 +122,8 @@ impl Part for QuestionBubble {
             edit.drawn(draw, Some(draw.press(*press)))
         });
         let line = row().max_w_full().min_h(24.0).items_center().justify_end().gap(7.0).pr(2.0);
-        let line = line.children(meta).child(row().shrink_by(0.0).gap(1.0).children(copy).children(edit));
+        let ways = row().key(format!("{}:ways", self.key)).role("none").shrink_by(0.0).gap(1.0);
+        let line = line.children(meta).child(ways.children(copy).children(edit));
         let line = line.group_opacity(0.0, 1.0);
         col()
             .key(&*self.key)
@@ -193,7 +194,7 @@ impl Part for AnswerFoot {
             .as_ref()
             .map(|words| draw.words(draw.say(words), TextSize::Caption, Weight::Medium, palette.text_secondary));
         let who =
-            (badge.is_some() || agent.is_some()).then(|| row().items_center().gap(8.0).children(badge).children(agent));
+            (badge.is_some() || agent.is_some()).then(|| row().items_center().gap(5.0).children(badge).children(agent));
         let facts = self
             .facts
             .iter()
@@ -206,8 +207,9 @@ impl Part for AnswerFoot {
             items.push(item);
         }
         let copy = (!self.text.is_empty()).then(|| {
-            let copy = copy_button(draw, format!("{}:copy", self.key), Message::ConversationCopyAnswer, &self.text);
-            row().grow(1.0).justify_end().child(row().group_opacity(0.0, 1.0).child(copy))
+            let key = format!("{}:copy", self.key);
+            let copy = copy_button(draw, key.clone(), Message::ConversationCopyAnswer, &self.text);
+            around(&key, row().grow(1.0).justify_end().child(row().group_opacity(0.0, 1.0).child(copy)))
         });
         let foot = row().key(&*self.key).role("none").w_full().max_w(ANSWER).min_h(24.0).items_center().gap(8.0);
         foot.hover_group().children(items).children(copy)
@@ -332,7 +334,7 @@ impl Part for TurnNotice {
                     row().flex_wrap().items_center().gap(12.0).mt(6.0).children(self.links(draw, TextSize::Small))
                 });
                 let inside = col().shrink().min_w(0.0).child(words).children(detail).children(code).children(ways);
-                let card = notice.max_w(ANSWER).items_start().gap(10.0).px(14.0).py(11.0).radius(radius::LG);
+                let card = notice.max_w(ANSWER).items_start().gap(10.0).px(15.0).py(12.0).radius(radius::LG);
                 let card = card.fill(palette.danger.surface.color()).border(1.0, palette.danger.foreground.color());
                 card.child(sign(&WRONG, 13.0, palette.danger.foreground).mt(3.0)).child(inside)
             }
@@ -346,7 +348,7 @@ impl Part for TurnNotice {
                     Button::new(key.clone(), words.clone()).xs().drawn(draw, Some(draw.press(*press))).shrink_by(0.0)
                 });
                 let words = col().grow(1.0).shrink().min_w(200.0).gap(2.0).child(fact).children(why);
-                let card = notice.max_w(ANSWER).flex_wrap().items_center().gaps(6.0, 12.0).px(12.0).py(8.0);
+                let card = notice.max_w(ANSWER).flex_wrap().items_center().gaps(6.0, 12.0).px(13.0).py(9.0);
                 let card = card.radius(radius::MD).fill(palette.danger.surface.color());
                 outlined(card, palette.border_faint)
                     .child(sign(&WRONG, 14.0, palette.danger.on_surface))
@@ -435,7 +437,7 @@ impl Part for CompactionNote {
             let body = body.fill(palette.subtle_background.color()).border(1.0, palette.border_faint.color());
             col().w_full().items_center().px(12.0).child(body.children(draw.nodes(&self.kept)))
         });
-        col().w_full().items_center().child(pill).children(kept)
+        around(key, col().w_full().items_center().child(pill).children(kept))
     }
 }
 

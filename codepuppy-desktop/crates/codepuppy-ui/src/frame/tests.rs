@@ -24,6 +24,8 @@ struct Window {
     rail: Option<f32>,
     has_notice: bool,
     has_dialog: bool,
+    /// The page fills its place and scrolls by itself.
+    fills: bool,
     intents: Vec<FrameIntent>,
 }
 
@@ -36,6 +38,7 @@ impl Window {
             rail: None,
             has_notice: false,
             has_dialog: false,
+            fills: false,
             intents: Vec::new(),
         }
     }
@@ -68,7 +71,7 @@ fn view(window: &Window, _: &mut Cx<Window>) -> El {
         rail_toggle: Some(RailToggle { key: "nav/workspace", label: "Rail", is_open: window.rail.is_some() }),
         // A sidebar scrolls by itself, between its head and its foot.
         sidebar: window.sidebar.map(|width| (sidebar(rows("sidebar")), width)),
-        page: PageSlot { key: window.mode, body: rows("page"), is_subtle: false },
+        page: PageSlot { key: window.mode, body: rows("page"), is_subtle: false, fills: window.fills },
         rail: window.rail.map(|width| (rows("rail"), width)),
         notice: window.has_notice.then(|| (text("It failed").key("notice/text"), "Close")),
         dialog: window.has_dialog.then_some(answer),
@@ -257,4 +260,19 @@ fn a_notice_stands_in_the_corner_until_it_is_closed_and_a_dialog_holds_the_windo
     assert_eq!((rt.state.mode, &rt.state.intents[..]), ("nav/conversation", &[FrameIntent::DialogLeft][..]));
     type_key(&mut rt, Key::Escape);
     assert_eq!(rt.state.intents.len(), 2);
+}
+
+#[test]
+fn a_page_that_fills_its_place_has_no_margins_and_is_not_scrolled() {
+    let mut rt = runtime(Window { fills: true, ..Window::new() });
+    let body = rect(&rt, BODY_KEY);
+    let first = rect(&rt, "page/row-0");
+    assert_eq!([first[0], first[1]], [body[0], body[1]], "it begins where its place begins");
+    rt.wheel(first[0] + 200.0, first[1] + 200.0, -300.0);
+    settle(&mut rt);
+    assert_eq!(rect(&rt, "page/row-0"), first);
+    let mut rt = runtime(Window::new());
+    rt.wheel(first[0] + 200.0, first[1] + 200.0, -300.0);
+    settle(&mut rt);
+    assert!(rect(&rt, "page/row-0")[1] < 0.0, "any other scrolls under its margins");
 }

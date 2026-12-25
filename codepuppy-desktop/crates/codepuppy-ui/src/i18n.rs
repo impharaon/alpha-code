@@ -1072,6 +1072,7 @@ messages! {
         en: "Commands and file changes in this session will run directly on your Mac, without asking or project sandbox protection. Programs launched by terminals, connectors and extensions remain sandboxed. Network tool rules stay the same."
     }
     ConversationQueuedLabel = "conversation.queued.label" { zh: "排队的输入", en: "Queued messages" }
+    ConversationQueuedClear = "conversation.queued.clear" { zh: "清空", en: "Clear" }
     ConversationQueuedMenu = "conversation.queued.menu" { zh: "排队消息操作", en: "Actions for the queued message" }
     ConversationQueuedSteering = "conversation.queued.steering" { zh: "正在插入", en: "Being inserted" }
     ConversationQueuedNow = "conversation.queued.now" { zh: "立即发送", en: "Send now" }
@@ -1079,7 +1080,7 @@ messages! {
     ModelsListSearch = "models.list.search" { zh: "搜索模型 / 供应商", en: "Search models / providers" }
     ModelsListNone = "models.list.none" { zh: "无匹配模型", en: "No matching models" }
     ModelsListLoading = "models.list.loading" { zh: "正在加载模型目录…", en: "Loading model catalog…" }
-    ModelsListAdd = "models.list.add" { zh: "添加供应商 / 接入其它服务", en: "Add a provider / connect another service" }
+    ModelsListAdd = "models.list.add" { zh: "＋ 添加供应商 / 接入其它服务", en: "+ Add a provider / connect another service" }
     ModelsListKeyMissing = "models.list.key-missing" { zh: "填写 API 密钥后可用", en: "No key configured · click to configure" }
     ModelsListNeedsLogin = "models.list.needs-login" { zh: "需登录", en: "Sign-in required" }
     ModelsListNeedsCredit = "models.list.needs-credit" { zh: "余额不足", en: "Insufficient balance" }
@@ -1109,6 +1110,7 @@ messages! {
     ConversationStepsFailed = "conversation.steps.failed" { zh: "{} 步没成功", en: "{} steps didn't succeed" }
     ConversationStepsEarlier = "conversation.steps.earlier" { zh: "前面还有 {} 步", en: "{} earlier steps" }
     ConversationStepsAt = "conversation.steps.at" { zh: "第 {} 步", en: "Step {}" }
+    ConversationTurnNew = "conversation.turn.new" { zh: "新一轮", en: "New turn" }
     ConversationTurnRunning = "conversation.turn.running" { zh: "正在生成", en: "Generating" }
     ConversationWaitsDecision = "conversation.waits.decision" { zh: "等待你的决定", en: "Waiting for your decision" }
     ConversationWaitsDecisionHint = "conversation.waits.decision.hint" {
@@ -1296,6 +1298,18 @@ messages! {
     ElicitationSubmit = "conversation.elicitation.submit" { zh: "提交回答", en: "Submit answer" }
     ElicitationCancel = "conversation.elicitation.cancel" { zh: "取消提问", en: "Cancel question" }
     ElicitationOpenPage = "conversation.elicitation.open-page" { zh: "打开网页", en: "Open page" }
+    ElicitationTitle = "conversation.elicitation.title" { zh: "提问", en: "Question" }
+    ElicitationDismiss = "conversation.elicitation.dismiss" { zh: "暂不回答", en: "Dismiss" }
+    ElicitationInBrowser = "conversation.elicitation.in-browser" { zh: "需要在浏览器中完成", en: "To be done in the browser" }
+    ElicitationMissing = "conversation.elicitation.missing" { zh: "必填", en: "Required" }
+    ElicitationUnfit = "conversation.elicitation.unfit" {
+        zh: "有内容不符合要求，改好再提交",
+        en: "Something does not fit what is asked for. Change it and submit again."
+    }
+    ElicitationUnsupported = "conversation.elicitation.unsupported" {
+        zh: "这个请求暂时无法在这里填写",
+        en: "This request cannot be filled in here yet"
+    }
     ElicitationTimedOut = "conversation.elicitation.timed-out" { zh: "提问已超时", en: "The question timed out" }
     ElicitationOwn = "conversation.elicitation.own" { zh: "自定义回答…", en: "Custom answer…" }
     ElicitationUnsent = "conversation.elicitation.unsent" {

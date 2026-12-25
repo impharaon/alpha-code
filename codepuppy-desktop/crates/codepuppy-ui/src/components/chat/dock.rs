@@ -6,7 +6,7 @@ use rune::{El, Icon, ScrollSpec, col, row};
 use super::super::draw::{Draw, outlined, raised, ringed, soft};
 use super::super::item::{Item, entry_key, item_key, items};
 use super::super::layout::{TextSize, Weight};
-use super::super::{Button, ChoiceLabel, Fact, ListKey, Node, NodeKey, OptionalLabel, Part, Places, Role, Width};
+use super::super::{Button, ChoiceLabel, Fact, ListKey, Node, NodeKey, OptionalLabel, Part, Role, Width};
 use crate::icons::stroked;
 use crate::tokens::radius;
 
@@ -17,23 +17,30 @@ fn card(draw: &Draw<'_>) -> El {
     raised(outlined(card, palette.border_faint), draw.theme.shadows.edge_light)
 }
 
-/// A question that waits for the user: what is asked, what can be answered and the buttons. The chat goes on
-/// around it.
+/// A question of the assistant that waits for the user: what is asked, what can be answered and the buttons. The
+/// chat goes on around it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct QuestionCard {
     pub key: NodeKey,
     pub label: ChoiceLabel,
     pub error: Option<(NodeKey, ChoiceLabel)>,
-    pub places: Places<2>,
+    pub children: Vec<Node>,
+    pub submit: Option<Button>,
+    pub dismiss: Option<Button>,
 }
 
 impl QuestionCard {
-    /// `label` is read.
-    pub fn new(key: impl Into<NodeKey>, label: impl Into<ChoiceLabel>) -> QuestionCard {
-        let key = key.into();
-        let places = Places::new(&key);
-        QuestionCard { key, label: label.into(), error: None, places }
+    /// `label` is read. `children` is what is asked: [`QuestionPart`]s.
+    pub fn new(key: impl Into<NodeKey>, label: impl Into<ChoiceLabel>, children: Vec<Node>) -> QuestionCard {
+        QuestionCard { key: key.into(), label: label.into(), error: None, children, submit: None, dismiss: None }
+    }
+
+    with! {
+        /// The button that sends the answer. The card gives both the look they have here.
+        fn submit(button: Button) => submit = Some(button);
+        /// The one that leaves the question unanswered.
+        fn dismiss(button: Button) => dismiss = Some(button);
     }
 
     /// Why the answer did not arrive, under the buttons; the words have the key `key`.
@@ -42,11 +49,45 @@ impl QuestionCard {
         self.error = Some((key.into(), words.into()));
         self
     }
+}
 
-    places! {
-        /// What is asked: [`QuestionPart`]s.
-        fn children => 0;
-        fn actions => 1;
+/// `button` as it stands in a [`QuestionCard`]: as high as the field over it.
+fn answer(draw: &Draw<'_>, button: &Button, is_main: bool) -> El {
+    let palette = draw.palette();
+    let is_usable = button.is_usable() && !button.is_busy;
+    let ink = match (is_usable, is_main) {
+        (false, _) => palette.text_disabled,
+        (true, true) => palette.text_on_accent,
+        (true, false) => palette.text_primary,
+    };
+    let name = draw.say(&button.label);
+    let side = if is_main { 12.0 } else { 13.0 };
+    let drawn = row()
+        .key(&*button.key)
+        .role(Role::Button.aria())
+        .label(name.clone())
+        .focusable(true)
+        .items_center()
+        .justify_center()
+        .max_w_full()
+        .px(side)
+        .py(draw.inset(30.0, TextSize::Small))
+        .radius(radius::MD)
+        .child(draw.label(name, TextSize::Small, Weight::Medium, ink));
+    let (ground, hovered) = match (is_main, is_usable) {
+        (true, true) => (palette.accent_solid, palette.accent_solid_hover),
+        (true, false) => (palette.inset_background, palette.inset_background),
+        (false, _) => (palette.panel_background, palette.muted_background),
+    };
+    let drawn = ringed(drawn.fill(ground.color()), palette);
+    let drawn = if is_main { drawn } else { outlined(drawn, palette.border) };
+    let drawn = if button.is_busy { drawn.busy(true) } else { drawn };
+    match button.press {
+        Some(press) if is_usable => {
+            let drawn = soft(drawn).hover_fill(hovered.color()).press_on_return().on_press(draw.press(press));
+            if is_main { drawn } else { drawn.hover_border(palette.border_strong.color()) }
+        }
+        _ => drawn.aria_disabled(!is_usable),
     }
 }
 
@@ -60,23 +101,29 @@ impl Part for QuestionCard {
     }
 
     fn nodes(&self) -> &[Node] {
-        &self.places.0
+        &self.children
     }
 
     fn nodes_mut(&mut self) -> &mut [Node] {
-        &mut self.places.0
+        &mut self.children
     }
 
     fn facts(&self, tell: &mut dyn FnMut(Fact<'_>)) {
         tell(Fact::Words(Some(&self.label)));
         tell(Fact::Words(self.error.as_ref().map(|(_, words)| words)));
+        for button in [&self.submit, &self.dismiss].into_iter().flatten() {
+            button.facts(tell);
+        }
     }
 
     fn draw(&self, draw: &Draw<'_>) -> El {
         let palette = draw.palette();
-        let actions = self.places.at(1);
-        let actions = (!actions.is_empty())
-            .then(|| row().mt(10.0).flex_wrap().items_center().gap(8.0).children(draw.nodes(actions)));
+        let submit = self.submit.as_ref().map(|button| answer(draw, button, true));
+        let dismiss = self.dismiss.as_ref().map(|button| answer(draw, button, false));
+        let actions = (submit.is_some() || dismiss.is_some()).then(|| {
+            let line = row().mt(10.0).flex_wrap().items_center().gap(8.0);
+            line.children(submit).children(dismiss)
+        });
         let error = self.error.as_ref().map(|(key, words)| {
             let words = draw.words(draw.say(words), TextSize::Caption, Weight::Regular, palette.danger.on_surface);
             words.key(&**key).role(Role::Alert.aria()).mt(8.0)
@@ -87,9 +134,9 @@ impl Part for QuestionCard {
             .key(&*self.key)
             .role(Role::Group.aria())
             .label(draw.say(&self.label))
-            .px(14.0)
-            .py(12.0)
-            .child(asked.children(draw.in_column(self.places.at(0))))
+            .px(15.0)
+            .py(13.0)
+            .child(asked.children(draw.in_column(&self.children)))
             .children(actions)
             .children(error)
     }
@@ -156,7 +203,7 @@ impl Part for QuestionPart {
         let question = draw.words(asked.clone(), TextSize::Small, Weight::Regular, palette.text_primary);
         let question = question.selectable(true).key(format!("{}:asked", self.key));
         let head = col().w_full().gap(3.0).children(kicker).child(question).children(help);
-        let answers = col().w_full().gap(8.0).items_start().children(draw.in_column(&self.children));
+        let answers = col().w_full().gap(10.0).items_start().children(draw.in_column(&self.children));
         let part = col().key(&*self.key).role(Role::Group.aria()).label(asked).w_full().gap(8.0).child(head);
         if self.children.is_empty() { part } else { part.child(answers) }
     }
@@ -212,9 +259,9 @@ impl OptionPills {
             .checked(is_on)
             .items_center()
             .max_w_full()
-            .px(11.0)
+            .px(12.0)
             .py(draw.inset(28.0, TextSize::Small))
-            .radius(radius::XL)
+            .radius(radius::FULL)
             .child(words);
         let pill = match &item.detail {
             Some(more) => {
@@ -331,7 +378,7 @@ impl Part for DockLine {
         });
         let words = draw.beside_buttons(col().gap(1.0)).child(title).children(detail);
         let action = self.action.as_ref().map(|button| button.draw(draw));
-        let line = row().w_full().items_center().gap(10.0).px(12.0).py(9.0).radius(radius::LG);
+        let line = row().w_full().items_center().gap(10.0).px(13.0).py(10.0).radius(radius::LG);
         let line = outlined(line.fill(palette.accent_subtle.color()), palette.accent_border);
         line.key(&*self.key).role(Role::Status.aria()).child(sign).child(words).children(action)
     }

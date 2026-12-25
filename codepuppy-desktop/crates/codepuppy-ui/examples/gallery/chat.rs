@@ -63,13 +63,13 @@ fn models(chosen: usize, is_under: bool, is_open: bool) -> Node {
     let panel = ComposerPanel::new(chip, TEXT)
         .under(is_under)
         .side(PanelSide::End)
-        .least(360)
-        .head(nodes![SearchField::new("gallery/model-search", say("搜索模型 / 供应商"), String::new())])
+        .least(374)
+        .head(nodes![SearchField::new("gallery/model-search", say("搜索模型 / 供应商"), String::new()).in_panel()])
         .children(nodes![ChoiceMenu::new("gallery/models", say("模型"), entries, chosen)])
         .foot(nodes![ChoiceMenu::new(
             "gallery/models-more",
             say("更多"),
-            [ChoiceRow::action(say("添加供应商 / 接入其它服务"), GO).mark(ComposerIcon::Add)],
+            [ChoiceRow::action(say("＋ 添加供应商 / 接入其它服务"), GO)],
             None
         )]);
     if is_open { panel.open(true, GO).into() } else { panel.into() }
@@ -339,17 +339,16 @@ pub fn asked(chosen: usize) -> Node {
         let key = if is_one { "gallery/one-of" } else { "gallery/some-of" };
         OptionPills::new(key, say("部署到哪里？"), options, picked).multiple(!is_one)
     };
-    let own = TextField::new("gallery/own", say("部署到哪里？"), "").label_hidden().placeholder(say("自定义回答…"));
+    let own = TextField::new("gallery/own", say("部署到哪里？"), "").label_hidden().small();
+    let own = own.placeholder(say("自定义回答…"));
     let parts = nodes![
         QuestionPart::new("gallery/part-0", say("部署到哪里？"), nodes![picks(true), own]).kicker(say("发版")),
         QuestionPart::new("gallery/part-1", say("还要通知谁？"), nodes![picks(false)]).help(say("可以选几个")),
     ];
-    let buttons = nodes![
-        Button::ghost("gallery/leave", say("取消提问")).sm().press(GO),
-        Button::primary("gallery/answer-it", say("提交回答")).sm().press(GO),
-    ];
-    let card = QuestionCard::new("gallery/asks", say("发版")).children(parts).actions(buttons);
-    let card = card.error("gallery/unsent", say("回答没有送出，请再试一次"));
+    let submit = Button::new("gallery/answer-it", say("提交回答")).press(GO);
+    let dismiss = Button::new("gallery/leave", say("暂不回答")).press(GO);
+    let card = QuestionCard::new("gallery/asks", say("发版"), parts).submit(submit).dismiss(dismiss);
+    let card = card.error("gallery/unsent", say("回答提交失败，请重试"));
     let back = Button::ghost("gallery/back", say("撤销回退")).sm().press(GO);
     let line = DockLine::new("gallery/reverted", say("已回退到检查点"));
     let line = line.detail("gallery/reverted-detail", say("下次发送会丢弃之后的 2 条消息")).action(back);

@@ -6,7 +6,7 @@ use super::super::draw::Draw;
 use super::super::layout::{TextSize, Weight};
 use super::super::menu::{Menu, MenuItem};
 use super::super::status::{Status, StatusMark};
-use super::super::{ChoiceLabel, Fact, IconButton, Node, NodeKey, Part, Role};
+use super::super::{Button, ChoiceLabel, Fact, IconButton, Node, NodeKey, Part, Role, UiIntent};
 use crate::i18n::Message;
 use crate::icons::IconName;
 use crate::tokens::radius;
@@ -41,16 +41,16 @@ pub fn queued_menu_key(key: &str, index: usize) -> String {
     format!("{key}#{index}:menu")
 }
 
-/// The messages that wait, on the upper edge of the composer, each with a menu of what can be done with it. From
-/// two on it says how many there are.
+/// The messages that wait, over the composer, each with a menu of what can be done with it. From two on it says
+/// how many there are.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct QueuedInputsBar {
     pub key: NodeKey,
     pub label: ChoiceLabel,
     pub rows: Vec<QueuedInput>,
-    /// The menu of each row, so that a walk over the page finds them.
-    menus: Vec<Node>,
+    /// The menu of each row and then 「清空」, so that a walk over the page finds them.
+    controls: Vec<Node>,
 }
 
 impl QueuedInputsBar {
@@ -68,8 +68,18 @@ impl QueuedInputsBar {
             }
             .into()
         });
-        let menus = menus.collect();
-        QueuedInputsBar { key, label: label.into(), rows, menus }
+        let controls = menus.collect();
+        QueuedInputsBar { key, label: label.into(), rows, controls }
+    }
+
+    /// 「清空」 beside the count sends this: none of them is sent then.
+    #[must_use]
+    pub fn clear(mut self, intent: impl Into<UiIntent>) -> QueuedInputsBar {
+        if self.rows.len() > 1 {
+            let clear = Button::ghost(format!("{}:clear", self.key), Message::ConversationQueuedClear);
+            self.controls.push(clear.xs().press(intent).into());
+        }
+        self
     }
 }
 
@@ -83,11 +93,11 @@ impl Part for QueuedInputsBar {
     }
 
     fn nodes(&self) -> &[Node] {
-        &self.menus
+        &self.controls
     }
 
     fn nodes_mut(&mut self) -> &mut [Node] {
-        &mut self.menus
+        &mut self.controls
     }
 
     fn facts(&self, tell: &mut dyn FnMut(Fact<'_>)) {
@@ -97,12 +107,16 @@ impl Part for QueuedInputsBar {
     fn draw(&self, draw: &Draw<'_>) -> El {
         let palette = draw.palette();
         let count = (self.rows.len() > 1).then(|| {
-            let count = draw.line(self.rows.len().to_string(), TextSize::Micro, Weight::Medium, palette.text_secondary);
-            let badge = row().min_w(18.0).px(5.0).py(1.0).justify_center().radius(radius::FULL);
-            let badge = badge.fill(palette.inset_background.color()).child(count.font_features([(*b"tnum", 1)]));
-            row().w_full().items_center().min_h(24.0).pl(6.0).pr(2.0).a11y_hidden().child(badge)
+            let ink = palette.text_secondary;
+            let count = draw.label(self.rows.len().to_string(), TextSize::Caption, Weight::Medium, ink);
+            let badge = row().min_w(18.0).px(5.0).py(draw.inset(18.0, TextSize::Caption)).justify_center();
+            let badge = badge.radius(radius::FULL).fill(palette.muted_background.color());
+            let badge = badge.child(count.font_features([(*b"tnum", 1)])).a11y_hidden();
+            let clear = self.controls.get(self.rows.len()).map(|clear| draw.host.node(clear).shrink_by(0.0));
+            let line = row().w_full().items_center().justify_between().min_h(24.0).pl(6.0).pr(2.0);
+            line.child(badge).children(clear)
         });
-        let rows = self.rows.iter().zip(&self.menus).enumerate().map(|(index, (waits, menu))| {
+        let rows = self.rows.iter().zip(&self.controls).enumerate().map(|(index, (waits, menu))| {
             let (ground, ink) = if waits.is_steering {
                 (palette.info.surface, palette.info.on_surface)
             } else {
@@ -140,17 +154,18 @@ impl Part for QueuedInputsBar {
                 .children(steers)
                 .child(draw.host.node(menu).shrink_by(0.0))
         });
-        // Its lower edge is the upper edge of the composer.
+        // It is open below, towards the composer.
         col()
             .key(&*self.key)
             .role(Role::List.aria())
             .label(draw.say(&self.label))
             .mx(12.0)
-            .mb(-1.0)
-            .padding(4.0)
+            .pt(4.0)
+            .px(4.0)
+            .pb(3.0)
             .corners([12.0, 12.0, 0.0, 0.0])
             .fill(palette.subtle_background.color())
-            .border(1.0, palette.border.color())
+            .border_sides([1.0, 1.0, 0.0, 1.0], palette.border.color())
             .children(count)
             .children(rows)
     }

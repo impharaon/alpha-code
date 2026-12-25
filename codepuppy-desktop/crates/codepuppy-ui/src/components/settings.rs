@@ -3,14 +3,14 @@
 
 use rune::{El, LiveRegion, col, row};
 
-use super::draw::{Draw, outlined, raised, wrapping_row};
+use super::draw::{Draw, raised_clipped, wrapping_row};
 use super::layout::{TextSize, Weight};
 use super::{
     Button, ChoiceLabel, Component, Fact, Node, NodeKey, OptionalLabel, Part, Places, Role, Switch, UiIntent, Width,
 };
 use crate::i18n::Message;
 use crate::icons::{IconName, icon};
-use crate::tokens::{leading, radius};
+use crate::tokens::leading;
 
 /// What a [`SettingGroup`] holds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -86,10 +86,7 @@ impl Part for SettingGroup {
             let actions = row().items_center().gap(8.0).children(draw.nodes(self.places.at(1)));
             wrapping_row().gap(8.0).pl(4.0).pb(8.0).child(words).child(actions)
         });
-        let card = |card: El| {
-            let card = card.radius(radius::LG).clip_rounded(radius::LG).fill(palette.panel_background.color());
-            outlined(raised(card, draw.theme.shadows.xs), palette.border)
-        };
+        let card = |card: El| raised_clipped(card, palette, draw.theme.shadows.xs);
         let body = match self.body {
             SettingGroupBody::Rows => {
                 let rows = draw.nodes(children).into_iter().enumerate().map(|(index, line)| {

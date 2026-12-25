@@ -42,10 +42,10 @@ use codepuppy_engine::sidecar_wire::{
     HostCodeError, HostCodeSettleReply, HostNotice, HubInstallRefusal, HubInstallReply, HubInstallSubjectReply,
     HubStatusReply, HubViewReply, InstallSubjectFailure, NativeFileSyncFailure, NativeFileSyncReply,
     NetworkActivityReply, NetworkActivityReport, PackageLanguageOpen, PackageManagerControl, PackageManagerEnvironment,
-    PackageManagerReply, PermissionStep, PinnedFileDelivery, PlatformBootstrap, ProjectConfigSections,
-    ProjectConfigViewReply, ReloadOutcome, SkillConsentFailure, SkillConsentReply, ToolPolicyWriteReply,
-    UnattendedSession, UnfenceReply, UserFilesQuestion, VideoUnderstandReply, WorkspaceWriteProbe,
-    WorkspaceWriteProbeReply, WriteProbeOutcome, WriteScopeReply, WriteScopeResult, WriteScopeUnavailable,
+    PackageManagerReply, PermissionStep, PinnedFileDelivery, PlatformBootstrap, ReloadOutcome, SkillConsentFailure,
+    SkillConsentReply, ToolPolicyWriteReply, UnattendedSession, UnfenceReply, UserFilesQuestion, VideoUnderstandReply,
+    WorkspaceWriteProbe, WorkspaceWriteProbeReply, WriteProbeOutcome, WriteScopeReply, WriteScopeResult,
+    WriteScopeUnavailable,
 };
 use codepuppy_engine::{
     ClientTimeouts, ConfigLayers, EngineApproval, EngineConfigFiles, EngineConnectionHandle, EngineConnections,
@@ -811,12 +811,6 @@ fn not_served(message: &SidecarInbound) -> Option<HostReply> {
             outcome: WriteProbeOutcome::Unknown,
             detail: Some(error()),
         }),
-        // Untrusted: nothing executable of a project is let through unasked (ADR-049#project-trust).
-        SidecarInbound::ProjectConfigView(asked) => HostReply::ProjectConfigView(ProjectConfigViewReply::new(
-            asked.directory.clone(),
-            false,
-            ProjectConfigSections::default(),
-        )),
         SidecarInbound::HostCodeBegin(_) => {
             HostReply::HostCodeBegin(HostCodeBeginReply::refused(HostCodeError::RuntimeUnavailable))
         }

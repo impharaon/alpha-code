@@ -1527,13 +1527,14 @@
         "codepuppy-desktop/crates/codepuppy-extensions/src/supervisor.rs",
         "codepuppy-desktop/crates/codepuppy-storage/src/packages_db.rs",
         "codepuppy-desktop/apps/desktop/src/application/extensions_host.rs",
+        "codepuppy-desktop/apps/desktop/src/application/extensions_host/project_trust.rs",
         "codepuppy-desktop/features/customization/src/lib.rs",
         "codepuppy-desktop/crates/codepuppy-platform/src/package_managers.rs"
       ],
       "requiredSymbols": [
         "PackageView",
         "ExtensionsView",
-        "grant_project_trust",
+        "decide_project_trust",
         "reset_quarantine",
         "InstalledPackage",
         "BuiltinPolicy",
@@ -4289,16 +4290,16 @@
       "class": "previously-static",
       "proofSide": "native",
       "evidenceLevel": "②",
-      "gap": "未信任项目的定义不会交给引擎。已信任项目的只读代理不能改文件，只有引擎侧用例。",
+      "gap": "项目里代理自定的权限、模型和模式会逐项列给用户，允许后才写进引擎读的信任记录。引擎由测试提供，已信任项目的只读代理不能改文件，只有引擎侧用例。",
       "nativeSourceFiles": [
-        "codepuppy-desktop/apps/desktop/src/application/sidecar_answers.rs",
-        "codepuppy-desktop/crates/codepuppy-engine/src/sidecar_wire.rs"
+        "codepuppy-desktop/apps/desktop/src/application/customization/project_trust.rs",
+        "codepuppy-desktop/crates/codepuppy-extensions/src/project_extensions.rs"
       ],
-      "requiredSymbols": ["ProjectConfigViewReply", "ProjectConfigView"],
+      "requiredSymbols": ["ask_about_projects", "ProjectExtensions"],
       "verificationTests": [
-        "codepuppy-desktop/tests/integration/wave1_engine_security.rs::an_untrusted_project_receives_no_executable_definition_and_learns_only_what_was_withheld"
+        "codepuppy-desktop/tests/scenarios/project_trust.rs::a_project_with_programs_of_its_own_is_asked_about_once_and_works_after_yes"
       ],
-      "provenBy": "codepuppy-desktop/tests/integration/wave1_engine_security.rs::an_untrusted_project_receives_no_executable_definition_and_learns_only_what_was_withheld"
+      "provenBy": "codepuppy-desktop/tests/scenarios/project_trust.rs::a_project_with_programs_of_its_own_is_asked_about_once_and_works_after_yes"
     },
     {
       "id": "provider-allowlist",
@@ -4330,16 +4331,19 @@
       "class": "other",
       "proofSide": "native",
       "evidenceLevel": "③",
+      "gap": "引擎由测试提供。项目自己的单个插件文件还要在定制中心单独确认，原生端还没有这个入口，允许项目后它仍不运行。",
       "nativeSourceFiles": [
-        "codepuppy-desktop/apps/desktop/src/application/extensions_host.rs",
-        "codepuppy-desktop/apps/desktop/src/application/customization.rs"
+        "codepuppy-desktop/apps/desktop/src/application/extensions_host/project_trust.rs",
+        "codepuppy-desktop/apps/desktop/src/application/customization/project_trust.rs"
       ],
-      "requiredSymbols": ["grant_project_trust"],
+      "requiredSymbols": ["decide_project_trust", "answer_project_question"],
       "verificationTests": [
+        "codepuppy-desktop/tests/scenarios/project_trust.rs::no_is_kept_and_each_project_has_its_own_answer",
+        "codepuppy-desktop/tests/scenarios/project_trust.rs::a_project_that_cannot_be_read_is_asked_about_when_it_can",
         "codepuppy-desktop/apps/desktop/src/application/customization.rs::a_project_package_and_the_projects_own_settings_wait_for_the_users_trust",
-        "codepuppy-desktop/tests/integration/wave1_engine_security.rs::an_untrusted_project_receives_no_executable_definition_and_learns_only_what_was_withheld"
+        "codepuppy-desktop/apps/desktop/src/application/customization.rs::an_engine_that_runs_takes_up_a_project_once_the_user_allowed_it"
       ],
-      "provenBy": "codepuppy-desktop/apps/desktop/src/application/customization.rs::a_project_package_and_the_projects_own_settings_wait_for_the_users_trust"
+      "provenBy": "codepuppy-desktop/tests/scenarios/project_trust.rs::no_is_kept_and_each_project_has_its_own_answer"
     },
     {
       "id": "package-disable-pending-mcp-requests",
@@ -4630,7 +4634,7 @@
       "proofSide": "native",
       "evidenceLevel": "⑥",
       "nativeSourceFiles": [
-        "codepuppy-desktop/apps/desktop/src/application/extensions_host.rs",
+        "codepuppy-desktop/apps/desktop/src/application/extensions_host/connectors.rs",
         "codepuppy-desktop/apps/desktop/src/composition/connectors.rs"
       ],
       "requiredSymbols": ["reclaim_idle_connectors", "EngineConnectors"],

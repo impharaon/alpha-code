@@ -190,7 +190,7 @@ port.on("newListener", (event) => {
 })
 
 /** Answers to requests of the host carry the host's own id. */
-const ANSWERS_THE_HOST = new Set(["write-probe-result", "project-config-view-reply"])
+const ANSWERS_THE_HOST = new Set(["write-probe-result"])
 
 /**
  * Messages that have a member of their own named like one of the envelope's. Each travels whole, both ways, as the
@@ -583,8 +583,6 @@ function receiveControl(payload) {
     }
     case "write-probe":
       return deliver({ type: kind, id: requestId, directory: body.directory })
-    case "project-config-view":
-      return deliver({ type: kind, id: String(requestId), directory: body.directory })
     default:
       return deliver({ type: kind, ...body })
   }

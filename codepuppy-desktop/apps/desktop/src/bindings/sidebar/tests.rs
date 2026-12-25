@@ -219,7 +219,7 @@ fn package(id: &str, name: Option<&str>, scope: InstallScope, state: PackageRunt
         package,
         state,
         connector: None,
-        transport: None,
+        connectors: Vec::new(),
         failed_to_load: false,
         quarantined: false,
         awaits_project_trust: false,

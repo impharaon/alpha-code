@@ -55,7 +55,7 @@ fn tabs(name: &str, labels: Vec<(Message, Option<usize>, Vec<Node>)>, chosen: us
     children
 }
 
-/// The connectors of a package: how each is reached and its switch.
+/// The connectors of a package: how each is reached and is, what gets it going or tests it, and its switch.
 fn connector_rows(props: &ViewProps, at: usize, package: &InstalledPackage) -> Vec<Node> {
     let say = props.catalog_of();
     let row = |index: usize, part: &PartView| {
@@ -65,18 +65,37 @@ fn connector_rows(props: &ViewProps, at: usize, package: &InstalledPackage) -> V
         let switch = Switch::bare(format!("{key}:switch"), name, is_on);
         let switch = switch.busy(package.is_busy).press((PART_SWITCH, part_index(at, index)));
         let mut control = nodes![switch];
-        if package.transport.is_some() && is_on {
-            let test = Button::ghost(format!("{key}:test"), Message::CustomizationTestConnection).sm();
-            control.insert(0, test.press((INSTALLED_TEST, at)).into());
-        }
         let mut badge = Vec::new();
-        if let Some(transport) = package.transport {
+        let mut failed_at = None;
+        if let Some(ConnectorView { transport, standing }) = part.connector {
+            let part_at = part_index(at, index);
+            let (name, words, press) = match standing {
+                Standing::NeedsKey if package.has_options => {
+                    ("fill", Message::CustomizationFillKey, (INSTALLED_OPTIONS, at))
+                }
+                Standing::NeedsKey | Standing::NeedsSignIn => {
+                    ("authorize", Message::CustomizationAuthorize, (PART_AUTHORIZE, part_at))
+                }
+                Standing::Fine | Standing::Failed(_) => {
+                    ("test", Message::CustomizationTestConnection, (PART_TEST, part_at))
+                }
+            };
+            if is_on {
+                let way_on = Button::ghost(format!("{key}:{name}"), words).sm().busy(package.is_busy);
+                control.insert(0, way_on.press(press).into());
+            }
             badge.push(Badge::new(format!("{key}:transport"), transport.identifier().to_owned()).into());
+            if let Standing::Failed(reason) = standing {
+                failed_at = reason.filter(|_| is_on);
+            }
         }
-        let (word, status) = if is_on { package.word() } else { (Message::CustomizationWordOff, Status::Idle) };
+        let (word, status) = if is_on { package.word_of(part) } else { (Message::CustomizationWordOff, Status::Idle) };
         badge.push(StatusMark::new(format!("{key}:status"), status).label(word).into());
         let logo = Glyph::new(format!("{key}:logo"), card::page_icon(part.kind)).framed(LogoSize::Medium).quiet();
-        let row = SettingRow::new(key, part.title.clone()).description(told(&part.description));
+        // What a test failed at is what the user goes by now.
+        let failed_at =
+            failed_at.map(|reason| say.filled(Message::CustomizationTestFailedBecause, say.text(reason)).into());
+        let row = SettingRow::new(key, part.title.clone()).description(failed_at.or_else(|| told(&part.description)));
         row.lead(nodes![logo]).badge(badge).control(control).into()
     };
     let parts = package.about.parts.iter().enumerate();

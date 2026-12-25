@@ -1055,6 +1055,33 @@ messages! {
         zh: "允许这个项目的扩展",
         en: "Allow this project’s extensions"
     }
+    ProjectTrustTitle = "project-trust.title" {
+        zh: "此项目自带可执行扩展，是否允许加载？",
+        en: "This project includes extensions that run programs. Load them?"
+    }
+    ProjectTrustDetail = "project-trust.detail" {
+        zh: "允许加载 = 在本机运行该项目提供的程序代码。若这不是你信任的项目，请选择「仅文本扩展」——技能 / Agent / 命令等文本类扩展不受影响，仍正常生效。\n\n本决定按项目记录一次，之后不再重复询问。",
+        en: "Loading them runs this project’s programs on your computer. If you don’t trust this project, choose “Text only”: its skills, agents and commands keep working.\n\nYou are asked once for each project."
+    }
+    ProjectTrustAllow = "project-trust.allow" { zh: "允许加载", en: "Load extensions" }
+    ProjectTrustTextOnly = "project-trust.text-only" { zh: "仅文本扩展(不加载)", en: "Text only" }
+    ProjectTrustConnectors = "project-trust.connectors" { zh: "连接器(MCP)：{}", en: "Connectors (MCP): {}" }
+    ProjectTrustPlugins = "project-trust.plugins" { zh: "插件：{}", en: "Plugins: {}" }
+    ProjectTrustAgents = "project-trust.agents" { zh: "Agent 的权限与模型设置：{}", en: "Agent permissions and models: {}" }
+    ProjectTrustPackages = "project-trust.packages" { zh: "仅用于此项目的扩展包：{}", en: "Packages for this project only: {}" }
+    ProjectTrustPermissions = "project-trust.permissions" { zh: "权限", en: "permissions" }
+    ProjectTrustModel = "project-trust.model" { zh: "模型", en: "model" }
+    ProjectTrustMode = "project-trust.mode" { zh: "模式", en: "mode" }
+    ProjectTrustSteps = "project-trust.steps" { zh: "步数", en: "steps" }
+    ProjectTrustDisabled = "project-trust.disabled" { zh: "停用", en: "disabled" }
+    ProjectTrustGranted = "project-trust.granted" {
+        zh: "已允许此项目的扩展，下一条消息起可用。",
+        en: "Extensions for this project are allowed and available from your next message."
+    }
+    ProjectTrustUnsaved = "project-trust.unsaved" {
+        zh: "未能保存此项目的扩展选择，请重试。",
+        en: "Your extension choice for this project could not be saved. Try again."
+    }
     CustomizationQuarantined = "customization.quarantined" {
         zh: "有扩展多次崩溃，已暂时停用",
         en: "An extension crashed repeatedly and was turned off."
@@ -1312,6 +1339,86 @@ messages! {
     CustomizationTestConnection = "customization.connector.test" { zh: "连接测试", en: "Test connection" }
     CustomizationConnectorHealthy = "customization.connector.healthy" { zh: "连接正常", en: "Connection healthy" }
     CustomizationConnectorFailed = "customization.connector.failed" { zh: "连接失败", en: "Connection failed" }
+    CustomizationTestFailedBecause = "customization.test.failed-because" { zh: "本次测试失败：{}", en: "This test failed: {}" }
+    CustomizationFailurePolicy = "customization.failure.policy" {
+        zh: "这台电脑的网络策略没有放行对方服务器，批准该地址后再试",
+        en: "This computer’s network policy did not allow the server; approve the address and try again"
+    }
+    CustomizationFailureDns = "customization.failure.dns" {
+        zh: "解析不了对方服务器，检查网络或代理软件后重试",
+        en: "Couldn’t resolve the server; check your network or proxy app and try again"
+    }
+    CustomizationFailureTcp = "customization.failure.tcp" {
+        zh: "连不上对方服务器，稍后重试",
+        en: "Couldn’t reach the server; try again later"
+    }
+    CustomizationFailureConnectTimeout = "customization.failure.connect-timeout" {
+        zh: "与对方服务器建立连接超时，稍后重试",
+        en: "Connecting to the server timed out; try again later"
+    }
+    CustomizationFailureTlsSilent = "customization.failure.tls-silent" {
+        zh: "对方服务器的加密握手没有回应，切换网络或代理节点后重试",
+        en: "The server didn’t answer the secure handshake; switch network or proxy node and try again"
+    }
+    CustomizationFailureTlsFailed = "customization.failure.tls-failed" {
+        zh: "与对方服务器的加密握手失败，切换网络或代理节点后重试",
+        en: "The secure handshake with the server failed; switch network or proxy node and try again"
+    }
+    CustomizationFailureTlsCertificate = "customization.failure.tls-cert" {
+        zh: "对方服务器的证书校验失败，先检查系统时间和网络再继续",
+        en: "The server’s certificate couldn’t be verified; check the system clock and your network before continuing"
+    }
+    CustomizationFailureHttp = "customization.failure.http" { zh: "对方服务器返回了错误", en: "The server returned an error" }
+    CustomizationFailureTimeout = "customization.failure.timeout" {
+        zh: "等待对方服务器超时，稍后重试",
+        en: "Waiting for the server timed out; try again later"
+    }
+    CustomizationFailureNothingServes = "customization.failure.nothing-serves" {
+        zh: "本机地址上没有服务在运行",
+        en: "No service is running at this local address"
+    }
+    CustomizationFailureFolder = "customization.failure.folder" { zh: "工作目录不存在", en: "Working folder not found" }
+    CustomizationFailureRepository = "customization.failure.repository" {
+        zh: "这个文件夹不是 Git 仓库",
+        en: "This folder is not a Git repository"
+    }
+    CustomizationFailureProgram = "customization.failure.program" {
+        zh: "缺少启动它需要的程序",
+        en: "A program it needs to start is missing"
+    }
+    CustomizationFailureDockerMissing = "customization.failure.docker-missing" {
+        zh: "需要先安装 Docker",
+        en: "Install Docker first"
+    }
+    CustomizationFailureDockerStopped = "customization.failure.docker-stopped" {
+        zh: "需要先打开 Docker",
+        en: "Open Docker first"
+    }
+    CustomizationFailureDownload = "customization.failure.download" {
+        zh: "下载没有完成，检查网络后重试",
+        en: "The download didn’t finish; check your network and try again"
+    }
+    CustomizationFailureAppMissing = "customization.failure.app-missing" {
+        zh: "没有找到它要连接的应用，先安装再试",
+        en: "The app it connects to isn’t installed; install it and try again"
+    }
+    CustomizationFailureAppClosed = "customization.failure.app-closed" {
+        zh: "它要连接的应用没有打开，打开后再试",
+        en: "The app it connects to isn’t open; open it and try again"
+    }
+    CustomizationFailureAppSilent = "customization.failure.app-silent" {
+        zh: "它要连接的应用没有开放连接，在那个应用里启用后再试",
+        en: "The app it connects to accepts no connections; turn that on in the app and try again"
+    }
+    CustomizationFailureAppDisplaced = "customization.failure.app-displaced" {
+        zh: "它要连接的端口被另一个程序占用，关掉那个程序后再试",
+        en: "Another program is using the port it connects to; quit that program and try again"
+    }
+    CustomizationFailureStart = "customization.failure.start" { zh: "未能启动", en: "Could not start" }
+    CustomizationFailureStartTimeout = "customization.failure.start-timeout" { zh: "启动超时", en: "Start timed out" }
+    CustomizationFailureSignIn = "customization.failure.sign-in" { zh: "需要重新登录", en: "Sign in again" }
+    CustomizationFailureProtocol = "customization.failure.protocol" { zh: "返回的内容无法识别", en: "Unrecognized response" }
+    CustomizationFailureBroken = "customization.failure.broken" { zh: "连接中断", en: "Connection dropped" }
     CustomizationImport = "customization.import" { zh: "导入外部配置", en: "Import external configuration" }
     CustomizationImportPath = "customization.import.path" {
         zh: "MCP 配置、SKILL.md 或助手 Markdown 文件的路径",
@@ -1350,8 +1457,8 @@ messages! {
         en: "This version can’t install this extension. Nothing was installed."
     }
     CustomizationCannotTest = "customization.cannot-test" {
-        zh: "这个连接器不能在这里测试",
-        en: "This connector can’t be tested here."
+        zh: "未取得本次测试结果，连接未确认",
+        en: "No result from this test; the connection is unconfirmed"
     }
     CustomizationOptionsSave = "customization.options.save" { zh: "保存选项", en: "Save options" }
     CustomizationInstallConfirm = "customization.install.confirm" { zh: "确认安装", en: "Confirm install" }
@@ -2182,6 +2289,8 @@ messages! {
     CommonNotSet = "common.not-set" { zh: "未设置", en: "Not set" }
     CommonPressKeys = "common.press-keys" { zh: "按下新的组合", en: "Press the new keys" }
     CommonChoose = "common.choose" { zh: "请选择", en: "Choose" }
+    /// Between the names of a list in a sentence.
+    CommonListSeparator = "common.list-separator" { zh: "、", en: ", " }
     CommonLocation = "common.location" { zh: "位置", en: "Location" }
     CommonCopy = "common.copy" { zh: "复制", en: "Copy" }
     CommonCopied = "common.copied" { zh: "已复制", en: "Copied" }

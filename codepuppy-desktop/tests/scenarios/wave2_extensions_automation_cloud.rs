@@ -1296,7 +1296,11 @@ mod on_a_managed_engine {
         // Trying a connector starts the engine, whatever comes of it.
         host.install_package(&install(&with_connector("notes"), false, false)).unwrap();
         let tried = feature_customization::ItemRef { id: pid("acme:notes"), scope: InstallScope::Global };
-        host.customization_action(window, feature_customization::FeatureAction::TestConnection(tried)).unwrap();
+        host.customization_action(
+            window,
+            feature_customization::FeatureAction::TestConnection { item: tried, part: None },
+        )
+        .unwrap();
         poll_until(&host, "the engine", |host| !bench.heard("start").is_empty() && host.pending_background_jobs() == 0);
 
         let look = || {

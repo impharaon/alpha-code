@@ -17,7 +17,10 @@ use codepuppy_ui::{
 };
 
 use super::*;
-use crate::{CAPABILITY_CLASHES, DocumentHealth, NO_OS_SANDBOX, SAVED_RULES, ShortcutProblem, shortcut_taken_by};
+use crate::{
+    CAPABILITY_CLASHES, ComponentAction, ComponentState, DocumentHealth, NO_OS_SANDBOX, SAVED_RULES, ShortcutProblem,
+    shortcut_taken_by,
+};
 
 /// The hint beside the folders that were allowed for good.
 const FOLDER_RULE_HINT: &str = "settings/folder-rule-hint";
@@ -94,6 +97,7 @@ fn props(section: SettingsSectionTab) -> ViewProps {
         export: StartedView::default(),
         restart: StartedView::default(),
         problems: Vec::new(),
+        components: Some(Vec::new()),
         version: VersionView::default(),
         has_wsl: false,
         last_error: None,
@@ -179,6 +183,8 @@ fn expected_field(action: &FeatureAction) -> Option<&'static str> {
         | A::ExportLogs
         | A::RestartEngine
         | A::SolveProblem(_)
+        | A::InstallComponent(_)
+        | A::StopComponent(_)
         | A::CheckForUpdates
         | A::CopyVersion
         | A::Repair
@@ -873,6 +879,91 @@ fn the_page_of_the_runtimes_says_which_build_this_is_and_looks_for_a_newer_one()
     assert_eq!(button(&props, "settings/version-copy").label, Message::AccountMenuCopied.into());
     props.has_wsl = true;
     assert!(view(&props).find("settings/wsl").is_none(), "nothing is known of one that is there");
+}
+
+/// The rows of the parts (`RuntimeCard`): in each state the word, the line under it and what the user can do.
+#[test]
+fn every_part_of_the_computer_says_how_it_stands_and_what_can_be_done() {
+    use ComponentState as State;
+    let mut props = props(SettingsSectionTab::Runtimes);
+    let part = |state, detail: Option<&str>, action| ComponentView {
+        id: ComponentId::Documents,
+        state,
+        detail: detail.map(String::from),
+        version: String::from("26.8.3"),
+        bytes: 299_927_705,
+        action,
+        is_busy: false,
+    };
+    let install = Some(FeatureAction::InstallComponent(ComponentId::Documents));
+    let purpose = "生成与转换 Word、Excel、PPT、PDF";
+    let of = "143 MB / 286 MB";
+    let fetching = State::Fetching { received: 149_963_852, total: 299_927_705 };
+    let there = "版本 26.8.3 · 286 MB";
+    for (view, word, line, below, button) in [
+        (
+            part(State::Missing, None, Some(ComponentAction::Install)),
+            "未安装",
+            purpose,
+            there,
+            Some(Message::SettingsRuntimeInstall),
+        ),
+        (
+            part(State::Missing, Some("可更新到 27"), Some(ComponentAction::Update)),
+            "未安装",
+            "可更新到 27",
+            there,
+            Some(Message::SettingsRuntimeUpdate),
+        ),
+        (part(fetching, None, None), "正在下载", of, "", None),
+        (
+            part(State::Failed, Some("下载服务返回 HTTP 503"), Some(ComponentAction::Retry)),
+            "安装失败",
+            "下载服务返回 HTTP 503",
+            there,
+            Some(Message::CommonRetry),
+        ),
+        (part(State::Ready, None, None), "就绪", purpose, there, None),
+        (
+            part(State::Unsupported, Some("这个平台没有发布文档转换组件"), None),
+            "不适用",
+            "这个平台没有发布文档转换组件",
+            there,
+            None,
+        ),
+    ] {
+        props.components = Some(vec![view.clone()]);
+        let page = super::view(&props);
+        page.validate().unwrap();
+        let rt = runtime(page.clone(), Locale::ZhCn);
+        let drawn: Vec<String> = rt.elements().into_iter().filter_map(|info| info.text).collect();
+        for words in ["文档转换组件", word, line, below].into_iter().filter(|words| !words.is_empty()) {
+            assert!(drawn.iter().any(|text| text == words), "{words} in {drawn:?}");
+        }
+        let pressed = page.component::<Button>("settings/documents-install");
+        assert_eq!(pressed.map(|it| it.label.clone()), button.map(ChoiceLabel::from));
+        let press = UiIntent::Choose { listbox: "settings/runtimes-install", index: 0 };
+        assert_eq!(pressed.and_then(|it| it.press), button.map(|_| press));
+        assert_eq!(intent_action(&props, press), install.clone().filter(|_| button.is_some()));
+        // Only what is on its way can be given up.
+        let is_fetching = matches!(view.state, State::Fetching { .. });
+        let stop = page.component::<IconButton>("settings/documents-stop").map(|it| it.press.unwrap());
+        assert_eq!(stop.is_some(), is_fetching);
+        let has_meter = rt.elements().iter().any(|info| info.key.as_deref() == Some("settings/documents-meter"));
+        assert_eq!(has_meter, is_fetching);
+        let asked = intent_action(&props, UiIntent::Choose { listbox: "settings/runtimes-stop", index: 0 });
+        assert_eq!(asked, is_fetching.then_some(FeatureAction::StopComponent(ComponentId::Documents)));
+    }
+    // The button that was pressed goes on saying what it does, and takes no second press.
+    let busy = ComponentView { is_busy: true, ..part(State::Missing, None, Some(ComponentAction::Install)) };
+    props.components = Some(vec![busy]);
+    assert!(super::view(&props).component::<Button>("settings/documents-install").unwrap().is_busy);
+    assert_eq!(intent_action(&props, UiIntent::Choose { listbox: "settings/runtimes-install", index: 0 }), None);
+    // Before anybody looked nothing is said of any of them, and nothing can be asked for.
+    props.components = None;
+    let page = super::view(&props);
+    assert!(page.find("settings/runtimes-loading").is_some() && page.find("settings/wsl").is_none());
+    assert_eq!(intent_action(&props, UiIntent::Choose { listbox: "settings/runtimes-install", index: 0 }), None);
 }
 
 #[test]

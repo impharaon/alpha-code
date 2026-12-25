@@ -2443,9 +2443,10 @@ impl ExtensionsHost {
 
     /// An engine that runs could not load the packages as they were with `change`. Returns whether that is news.
     pub fn engine_failed(&mut self, change: u64) -> bool {
+        let is_configured = self.configuration.not_loaded(change);
         let news = self.not_loaded < Some(change);
         self.not_loaded = self.not_loaded.max(Some(change));
-        news
+        news || is_configured
     }
 
     /// Whether what waits for `package` is an engine that could not load it.

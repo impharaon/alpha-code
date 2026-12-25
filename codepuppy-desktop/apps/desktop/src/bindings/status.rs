@@ -61,7 +61,7 @@ const fn file_refused(why: FileRefusal) -> Message {
     }
 }
 
-/// Key of what a window says of something that went well.
+/// Key of what a window says for a moment.
 pub const TOAST_KEY: &str = "app/toast";
 
 /// What a window says of something that went well and shows nowhere else.
@@ -69,9 +69,9 @@ pub fn done(message: Message) -> Toast {
     Toast::new(TOAST_KEY, ToastLook::Success, message)
 }
 
-/// [`done`] in the corner of the window.
-pub fn toasts(message: Message) -> Node {
-    Toasts::new("app/toasts", vec![done(message)]).into()
+/// `toast` in the corner of the window.
+pub fn toasts(toast: Toast) -> Node {
+    Toasts::new("app/toasts", vec![toast]).into()
 }
 
 /// Says on home that the configuration of the user has no effect.

@@ -4,6 +4,7 @@
 
 use codepuppy_storage::AppStateFileStore;
 use codepuppy_ui::Columns;
+use codepuppy_ui::components::Toast;
 use codepuppy_workspace::LayoutChange::{self, ResizeSidebar};
 use codepuppy_workspace::{SidebarLayoutV1, ZoomStep};
 
@@ -50,8 +51,8 @@ pub(crate) struct ShellWindow {
     dialog: Option<ChatDialog>,
     /// How many questions it asked in one.
     asked: u64,
-    /// What the window says of something that went well, and since when.
-    toast: Option<(Message, MonotonicInstant)>,
+    /// What the window says for a moment of something that ended, and since when.
+    toast: Option<(Toast, MonotonicInstant)>,
     /// Where the window was before it went to the settings.
     before_settings: Option<Surface>,
     /// The chats it was in.
@@ -72,7 +73,7 @@ impl WindowPart for ShellWindow {
         self.expanded.extend(left.expanded);
         self.revealed = self.revealed.take().or(left.revealed);
         self.dialog = self.dialog.take().or(left.dialog.filter(|dialog| !dialog.is_busy));
-        self.toast = self.toast.or(left.toast);
+        self.toast = self.toast.take().or(left.toast);
         self.before_settings = self.before_settings.or(left.before_settings);
         // Where the window is now is taken up from there with the next look at it.
         self.trail = left.trail;
@@ -94,8 +95,8 @@ impl ShellWindow {
         self.missing.is_some() && self.missing.as_ref() == session
     }
 
-    pub(crate) fn toast(&self) -> Option<Message> {
-        self.toast.map(|(message, _)| message)
+    pub(crate) fn toast(&self) -> Option<&Toast> {
+        self.toast.as_ref().map(|(toast, _)| toast)
     }
 
     /// What is typed in the dialog, while it can be typed in.
@@ -439,17 +440,23 @@ impl HostCore {
 
     /// `window` says for a moment that `what` went well.
     pub(super) fn say_done(&mut self, window: WindowId, what: Message) {
-        let now = self.kernel.clock.monotonic();
-        self.change_frame(window, |part| part.toast = Some((what, now))).ok();
+        self.say(window, done(what));
     }
 
-    /// What `window` says of something that went well leaves by itself.
+    /// `window` says `toast` for a moment.
+    pub(super) fn say(&mut self, window: WindowId, toast: Toast) {
+        let now = self.kernel.clock.monotonic();
+        self.change_frame(window, |part| part.toast = Some((toast, now))).ok();
+    }
+
+    /// What `window` says for a moment leaves by itself.
     fn take_toast_away(&mut self, window: WindowId) {
-        let Some((message, since)) = self.windows.get(&window).and_then(|state| state.parts.shell().toast) else {
+        let Some((toast, since)) = self.windows.get(&window).and_then(|state| state.parts.shell().toast.as_ref())
+        else {
             return;
         };
         let shown_for = self.kernel.clock.monotonic().nanos().saturating_sub(since.nanos());
-        if done(message).seconds().is_some_and(|seconds| shown_for >= u64::from(seconds) * 1_000_000_000) {
+        if toast.seconds().is_some_and(|seconds| shown_for >= u64::from(seconds) * 1_000_000_000) {
             self.change_frame(window, |part| part.toast = None).ok();
         }
     }

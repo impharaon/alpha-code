@@ -32,6 +32,7 @@ pub mod bindings {
     pub mod automation;
     pub mod broken;
     pub mod build_identity;
+    pub(crate) mod components;
     pub mod conversation;
     pub mod customization;
     pub mod dialog;

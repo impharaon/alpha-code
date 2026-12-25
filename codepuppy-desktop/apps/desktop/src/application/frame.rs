@@ -32,7 +32,7 @@ impl HostCore {
             unless_it_fails(Place::Page, Step::Facts, || match surface {
                 Surface::Settings => Some(PresentedPage::Settings(Box::new(PresentedSettings {
                     rules: state.parts.approvals().saved_rules().cloned(),
-                    props: self.settings_props(state, settings),
+                    props: self.settings_props(window, state, settings),
                 }))),
                 Surface::Models if state.parts.models().shows_providers() => {
                     Some(PresentedPage::Providers(Box::new(self.providers_props(state, settings, &models))))

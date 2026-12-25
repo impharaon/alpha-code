@@ -79,7 +79,7 @@ impl HostCore {
                 let catalog = codepuppy_ui::I18nCatalog::new(state.summary.locale);
                 failure.map(|failure| status_binding::view(&failure, &catalog))
             }
-            Place::Toasts => drawing.state.parts.shell().toast().map(status_binding::toasts),
+            Place::Toasts => drawing.state.parts.shell().toast().cloned().map(status_binding::toasts),
             Place::Dialog => {
                 let catalog = codepuppy_ui::I18nCatalog::new(drawing.state.summary.locale);
                 let parts = &drawing.state.parts;

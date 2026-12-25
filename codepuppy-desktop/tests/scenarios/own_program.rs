@@ -237,6 +237,43 @@ fn the_command_for_a_terminal_is_installed_where_the_user_may_write() {
     assert_eq!(installs(&mut desktop), ready, "it can be tried again");
 }
 
+/// The same from its row on the page 运行环境.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_command_for_a_terminal_is_installed_from_its_row() {
+    const INSTALL: &str = "settings/command-line-install";
+    let home = TempRoot::new("command-row", BuildChannel::Dev);
+    let folder = home.path.join(".local/bin");
+    let program = home.path.join("Code Puppy.app/Contents/MacOS/Code Puppy");
+    let tool = CommandLineTool::new(&program, folder.clone(), || String::from("/usr/bin"));
+    let ports = SystemPorts { command_line: Some(Arc::new(tool)), ..SystemPorts::default() };
+    let mut desktop = Desktop::new("command-row-root", ports);
+    let shows = |desktop: &Desktop, words: &str| {
+        let elements = desktop.rt.elements();
+        elements.iter().any(|part| part.text.as_deref() == Some(words) || part.label.as_deref() == Some(words))
+    };
+    desktop.runs(Command::SurfaceSettings);
+    press_only(&mut desktop.rt, "settings/tab-runtimes");
+    desktop.settles();
+    assert!(shows(&desktop, "在终端里使用 Code Puppy") && shows(&desktop, "未安装"));
+    press_only(&mut desktop.rt, INSTALL);
+    desktop.settles();
+    let file = folder.join(COMMAND);
+    let not_on_path = format!("已装到 {}；把 ~/.local/bin 加进 PATH 后可在终端里输入 codepuppy", file.display());
+    for words in ["命令行工具已就绪", "就绪", &not_on_path] {
+        assert!(shows(&desktop, words), "{words}");
+    }
+    assert!(element(&desktop.rt, INSTALL).is_none());
+
+    // The file of somebody else is named, and there is nothing to press.
+    std::fs::write(&file, "echo mine").unwrap();
+    press_only(&mut desktop.rt, "settings/tab-general");
+    press_only(&mut desktop.rt, "settings/tab-runtimes");
+    desktop.settles();
+    assert!(shows(&desktop, &format!("{} 已被别的程序占用，没有覆盖", file.display())));
+    assert!(element(&desktop.rt, INSTALL).is_none());
+}
+
 #[test]
 fn a_system_without_such_a_command_has_nothing_to_show() {
     let mut desktop = Desktop::new("command-none", SystemPorts::default());

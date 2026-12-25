@@ -13,9 +13,9 @@ use codepuppy_ui::components::{Banner, Button, InlineNotice, PageScaffold, Pictu
 use codepuppy_ui::{Command, IconName, Locale, Message, Node, ShortcutReport, ThemeChoice, Tone, UiIntent, nodes};
 
 use crate::sections::{
-    AlertKind, FOLDER_RULE, FOLLOWUP_KEY, FONT_SIZE_KEY, GeneralToggle, LANGUAGE_KEY, MEMORY_MAX_ITEMS,
-    OPEN_FILES_WITH_KEY, ProblemView, ShortcutRecording, StartedView, TABS_KEY, VersionView, listed_commands,
-    saving_rows, shortcut_field_key,
+    AlertKind, ComponentId, ComponentView, FOLDER_RULE, FOLLOWUP_KEY, FONT_SIZE_KEY, GeneralToggle, LANGUAGE_KEY,
+    MEMORY_MAX_ITEMS, OPEN_FILES_WITH_KEY, ProblemView, ShortcutRecording, StartedView, TABS_KEY, VersionView,
+    listed_commands, saving_rows, shortcut_field_key,
 };
 use crate::{DocumentHealth, SettingsSectionTab};
 
@@ -227,6 +227,8 @@ pub struct ViewProps {
     pub restart: StartedView,
     /// What does not work where the window is.
     pub problems: Vec<ProblemView>,
+    /// The parts of this computer the user can have installed; `None` until somebody looked what is here.
+    pub components: Option<Vec<ComponentView>>,
     pub version: VersionView,
     /// Whether this is Windows, whose Linux subsystem the page of the runtimes knows nothing of yet.
     pub has_wsl: bool,
@@ -323,6 +325,10 @@ pub enum FeatureAction {
     RestartEngine,
     /// Does what the button of the problem with this key says.
     SolveProblem(String),
+    /// Has this part fetched or put in its place, or brought up to date.
+    InstallComponent(ComponentId),
+    /// Gives up the download of this part.
+    StopComponent(ComponentId),
     CheckForUpdates,
     /// Puts what the build says of itself on the clipboard.
     CopyVersion,
@@ -402,6 +408,8 @@ impl FeatureAction {
             | Self::ExportLogs
             | Self::RestartEngine
             | Self::SolveProblem(_)
+            | Self::InstallComponent(_)
+            | Self::StopComponent(_)
             | Self::CheckForUpdates
             | Self::CopyVersion
             | Self::Repair

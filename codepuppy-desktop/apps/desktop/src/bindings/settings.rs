@@ -18,10 +18,10 @@ use codepuppy_settings::{
 use codepuppy_ui::host::KeyPlatform;
 use codepuppy_ui::{I18nCatalog, Locale, Message, ShortcutReport, ThemeChoice};
 use feature_settings::{
-    CapabilityDocumentStatus, CapabilityDocumentView, CapabilityProblemView, ClashView, DocumentHealth, EditorChoice,
-    FeatureAction as SettingsAction, MemoryCandidateView, MemoryProjectionStatus, MemoryProjectionView, ProblemView,
-    RowSave, SavedRuleView, SettingsSectionTab, SettingsTextField, ShortcutRecording, StartedView, VersionView,
-    ViewProps as SettingsProps,
+    CapabilityDocumentStatus, CapabilityDocumentView, CapabilityProblemView, ClashView, ComponentView, DocumentHealth,
+    EditorChoice, FeatureAction as SettingsAction, MemoryCandidateView, MemoryProjectionStatus, MemoryProjectionView,
+    ProblemView, RowSave, SavedRuleView, SettingsSectionTab, SettingsTextField, ShortcutRecording, StartedView,
+    VersionView, ViewProps as SettingsProps,
 };
 
 use super::status;
@@ -92,6 +92,7 @@ pub struct WindowSettings {
     pub export: StartedView,
     pub restart: StartedView,
     pub problems: Vec<ProblemView>,
+    pub components: Option<Vec<ComponentView>>,
     pub version: VersionView,
     /// The input method's open composition and the field it is in.
     pub composing: Option<(SettingsTextField, String)>,
@@ -128,6 +129,7 @@ pub fn capability_view(
     let counts = match in_effect {
         InEffect::Now => None,
         InEffect::OnceIdle => Some(Message::SettingsCapabilityCountsOnceIdle),
+        InEffect::NextMessage => Some(Message::SettingsCapabilityCountsNextMessage),
         InEffect::NextStart => Some(Message::SettingsCapabilityCountsNextStart),
     };
     // Of a text that is not stored, or has no effect at all, that says nothing.
@@ -217,6 +219,7 @@ pub fn props(settings: &SettingsSnapshot, window: WindowSettings) -> SettingsPro
         export: window.export,
         restart: window.restart,
         problems: window.problems,
+        components: window.components,
         version: window.version,
         has_wsl: codepuppy_platform::host_target() == codepuppy_platform::HostTarget::Windows,
         last_error: window.refused.as_ref().map(|refused| last_error(refused, health)),

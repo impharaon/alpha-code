@@ -43,6 +43,7 @@ const fn tool_status(status: ToolCallStatus) -> ToolStatusView {
         ToolCallStatus::Pending | ToolCallStatus::Running => ToolStatusView::Running,
         ToolCallStatus::Completed => ToolStatusView::Done,
         ToolCallStatus::Error => ToolStatusView::Error,
+        ToolCallStatus::Unknown => ToolStatusView::Unknown,
     }
 }
 

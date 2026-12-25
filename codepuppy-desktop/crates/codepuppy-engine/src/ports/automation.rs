@@ -18,7 +18,7 @@ use super::{Effect, Located, PromptRefusal, SessionRefusal};
 use crate::client::{EngineRequest, ExchangeFailure, NotSentReason};
 use crate::connection::EngineConnectionHandle;
 use crate::connection::history::{
-    EngineReadError, read_active, read_background, read_info, read_messages, was_cut_off,
+    Background, EngineReadError, read_active, read_background, read_info, read_messages, was_cut_off,
 };
 use crate::session_shapes::{delivery_name, delivery_of, text};
 
@@ -180,11 +180,9 @@ impl EngineConnectionHandle {
     /// session that has come to rest wrote its idle mark before. A stopped run waits for neither.
     fn read_turn(&self, staged: &StagedPromptRef) -> Result<StagedProbe, EngineReadError> {
         let session = &staged.session_id;
-        let at_work = if self.was_stopped(&staged.message_id) {
-            AtWork { background: false, session: read_active(self, session)? }
-        } else {
-            AtWork { background: read_background(self, session)?, session: read_active(self, session)? }
-        };
+        let background =
+            if self.was_stopped(&staged.message_id) { Background::default() } else { read_background(self, session)? };
+        let at_work = AtWork { background: background.runs, session: read_active(self, session)? };
         let mut messages = Vec::new();
         let mut cursor = None;
         for _ in 0..MAX_PAGES {
@@ -192,6 +190,12 @@ impl EngineConnectionHandle {
             messages.extend(page);
             match turn_probe(&messages, &staged.message_id, at_work) {
                 Some(StagedProbe::Running { turn }) if self.is_left_open(session, at_work) => {
+                    return Ok(StagedProbe::Finished { turn, outcome: TurnOutcome::CutOff });
+                }
+                // It went idle to wait for what will not come.
+                Some(StagedProbe::Finished { turn, outcome: TurnOutcome::Completed { .. } })
+                    if background.is_cut_off =>
+                {
                     return Ok(StagedProbe::Finished { turn, outcome: TurnOutcome::CutOff });
                 }
                 Some(probe) => return Ok(probe),

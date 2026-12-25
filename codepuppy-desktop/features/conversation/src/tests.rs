@@ -361,6 +361,13 @@ fn tool_cards_transcripts_and_turn_errors_name_their_state() {
         tree.find("conversation/item-00:status"),
         Some(Node::Badge { tone: Tone::Info, label: ChoiceLabel::Message("conversation.tool.running"), .. })
     ));
+    // Nobody says of a call that went with its engine that it failed.
+    let unknown = ToolCardView { status: ToolStatusView::Unknown, ..downgraded_card() };
+    let unknown = view(&page(vec![TimelineItemView::ToolCard(unknown)], TimelineAnchor::FollowTail));
+    assert!(matches!(
+        unknown.find("conversation/item-00:status"),
+        Some(Node::Badge { tone: Tone::Warning, label: ChoiceLabel::Message("conversation.tool.unknown"), .. })
+    ));
     assert!(matches!(
         tree.find("conversation/chip-0:status"),
         Some(Node::Badge { tone: Tone::Warning, label: ChoiceLabel::Message("conversation.transcript.failed"), .. })

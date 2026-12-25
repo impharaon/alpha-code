@@ -1823,6 +1823,7 @@ messages! {
     ConversationToolRunning = "conversation.tool.running" { zh: "运行中", en: "Running" }
     ConversationToolDone = "conversation.tool.done" { zh: "已完成", en: "Done" }
     ConversationToolError = "conversation.tool.error" { zh: "出错", en: "Error" }
+    ConversationToolUnknown = "conversation.tool.unknown" { zh: "结果未知", en: "Outcome unknown" }
     ConversationQueuedCancel = "conversation.queued.cancel" { zh: "取消排队", en: "Remove from queue" }
     ConversationTurnError = "conversation.turn-error" { zh: "本轮回答出错", en: "This answer ran into an error" }
     ConversationNew = "conversation.new" { zh: "新建对话", en: "New chat" }

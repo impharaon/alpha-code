@@ -152,8 +152,10 @@ impl HostCore {
 
     /// Has the engine sum up the chat of `window` to make room.
     pub(super) fn compact_chat(&mut self, window: WindowId) -> Result<(), HostError> {
-        let Some((session, _)) = self.chat_shown(window) else { return Ok(()) };
-        self.send_control(Some(window), EngineControl::Compact { session })?;
+        let Some(key) = self.draft_key(window) else { return Ok(()) };
+        let tier = self.conversation.snapshot().submitted_tier(&key);
+        let Some(session) = key.session else { return Ok(()) };
+        self.send_control(Some(window), EngineControl::Compact { session, tier })?;
         if let Some(part) = self.own::<ConversationScope>().window(window) {
             part.context_of = None;
         }

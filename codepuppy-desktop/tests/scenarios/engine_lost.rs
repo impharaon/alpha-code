@@ -237,6 +237,45 @@ fn a_card_and_a_question_go_with_the_engine_that_asked() {
     talk.quits();
 }
 
+/// `engineRestart` (AC-11 of the four tiers): two windows draw the card of a request as its engine ends, and each is
+/// pressed on that picture, one before another engine is there and one after it asked for the same call. Nobody is
+/// answered and nothing is remembered. The request of the next engine waits for an answer of its own, and gets it.
+#[test]
+fn a_late_press_on_a_card_of_an_engine_that_is_gone_decides_nothing() {
+    let mut talk = Talk::begun("lost-late");
+    let mut other = window(&talk.host);
+    talk.host.ingest_deep_link(&format!("codepuppy://chat?session={}", talk.session)).unwrap();
+    let [once, always] = ["allow-once", "allow-always"].map(card);
+    let asks = |talk: &Talk, request: &str| talk.world.engine.ask(&talk.session, request, "bash", &["make deploy"]);
+    asks(&talk, "per_old");
+    for rt in [&mut talk.rt, &mut other] {
+        until(rt, "the card", |rt| element(rt, &once).is_some());
+    }
+    talk.world.engine.crash();
+    press_only(&mut talk.rt, &always);
+    refresh(&mut talk.rt);
+    assert!(element(&talk.rt, &once).is_none(), "{:?}", drawn(&talk.rt));
+    talk.passes(1_000);
+    until(&mut talk.rt, "what became of the turn", |rt| node(rt, CUT_OFF).is_some());
+    assert_eq!(send(&talk.world, &mut talk.rt, "go on"), talk.session);
+    asks(&talk, "per_new");
+    until(&mut talk.rt, "the card of the next engine", |rt| element(rt, &once).is_some());
+
+    press_only(&mut other, &always);
+    for rt in [&mut talk.rt, &mut other] {
+        refresh(rt);
+        assert!(element(rt, &once).is_some(), "the one that waits is still there: {:?}", drawn(rt));
+    }
+    let answers = |talk: &Talk| ["per_old", "per_new"].map(|request| talk.world.engine.answers_to(request).len());
+    assert_eq!(answers(&talk), [0, 0]);
+    press(&mut other, &once);
+    until(&mut talk.rt, "the answer", |rt| element(rt, &once).is_none());
+    assert_eq!(answers(&talk), [0, 1]);
+    let rules = std::fs::read_to_string(&talk.world.engine.state().rules).unwrap_or_default();
+    assert!(!rules.contains("make deploy"), "{rules}");
+    talk.quits();
+}
+
 /// The user has the engine started anew in the middle of an answer, and that start fails: the chat is not left at
 /// work on nothing, nor does it wait for a press.
 #[test]

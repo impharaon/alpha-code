@@ -75,7 +75,8 @@ use codepuppy_platform::{
 };
 use codepuppy_session::timeline::HistorySnapshot;
 use codepuppy_session::{
-    CallKind, CallsUnread, PromptReconcilePort, PromptTransportPort, ReconcileOutcome, SentCommand, SlashCall,
+    CallKind, CallsUnread, ControlFailure, ElicitationReply, EngineControl, EngineControlPort, PromptReconcilePort,
+    PromptTransportPort, ReconcileOutcome, SentCommand, SlashCall,
 };
 use codepuppy_settings::runtimes::RuntimesPort;
 use codepuppy_storage::chats::{ChatsDatabase, EngineMigrations};
@@ -2009,8 +2010,8 @@ impl EngineLivePort for LiveConnection {
     }
 }
 
-/// Sends the prompts of the user, and knows by the time the engine has one whether the chat works
-/// outside the fence.
+/// Sends the prompts of the user and what else brings a chat on, and knows by the time the engine has it whether the
+/// chat works outside the fence. An engine that took the place of another one was told nothing of that yet.
 struct WatchedPrompts {
     connection: Arc<EngineConnectionHandle>,
     known: Arc<KnownEngine>,
@@ -2021,6 +2022,19 @@ impl WatchedPrompts {
         if let Some(session) = &submission.session_id {
             lock(&self.known.sessions).prompted(session, submission.agent.as_deref());
         }
+    }
+}
+
+impl EngineControlPort for WatchedPrompts {
+    fn control(&self, request: &EngineControl) -> Result<(), ControlFailure> {
+        if let EngineControl::Compact { session, tier: Some(tier) } = request {
+            lock(&self.known.sessions).prompted(session, tier.agent_name());
+        }
+        self.connection.control(request)
+    }
+
+    fn settle_elicitation(&self, reply: &ElicitationReply) -> Result<(), ControlFailure> {
+        self.connection.settle_elicitation(reply)
     }
 }
 
@@ -2132,11 +2146,12 @@ impl EngineActivatorPort for ManagedEngineActivator {
         }
         let instance = EngineInstanceId(self.next.fetch_add(1, Ordering::SeqCst).saturating_add(1));
         lock(&self.running).insert(instance, Running { purpose: start.purpose, known: Arc::clone(&known) });
+        let prompts = Arc::new(WatchedPrompts { connection: Arc::clone(&connection), known });
         Ok(EngineRuntimePorts {
             instance,
             generation: start.generation,
-            prompts: Arc::new(WatchedPrompts { connection: Arc::clone(&connection), known }),
-            control: connection.clone(),
+            prompts: prompts.clone(),
+            control: prompts,
             approvals: connection.clone(),
             registration: Arc::new(registration),
             automation: connection,

@@ -22,11 +22,13 @@ mod support;
 mod wave2;
 
 use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use candidate::*;
+use codepuppy_automation::RunPhase;
 use codepuppy_contracts::entities::{EnginePurpose, InstallScope, SessionId};
 use codepuppy_contracts::layout::LayoutKey;
 use codepuppy_contracts::session::PromptDelivery;
@@ -943,5 +945,168 @@ fn a_run_of_an_automation_ends_with_its_engine_and_says_so() {
     let result = text_of(&run.rt, "automation/run-0-result");
     assert_eq!(result, "The engine ended halfway, so this run wasn’t finished");
     assert_eq!((runs_of(&run.host).len(), told(&machine).len()), (1, 1));
+    run.quits();
+}
+
+/// A command that notes its begin and its end in `ran.txt` of the project, and goes on until `go.txt` is there.
+fn command_that_waits(machine: &Machine) -> Value {
+    let folder = machine.world.directory();
+    let command = format!(
+        "cd '{}'; echo begun >> ran.txt; for i in $(seq 300); do [ -e go.txt ] && break; sleep 0.1; done; \
+         echo ended >> ran.txt",
+        folder.as_str()
+    );
+    json!({ "command": command, "description": "of the test" })
+}
+
+fn ran(machine: &Machine) -> String {
+    std::fs::read_to_string(Path::new(machine.world.directory().as_str()).join("ran.txt")).unwrap_or_default()
+}
+
+/// Lets what [`command_that_waits`] come to its end.
+fn lets_it_end(machine: &Machine) {
+    std::fs::write(Path::new(machine.world.directory().as_str()).join("go.txt"), "").unwrap();
+    let until = Instant::now() + ENGINE_PATIENCE;
+    while !ran(machine).ends_with("ended\n") {
+        assert!(Instant::now() < until, "the command did not go on: {}", ran(machine));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A command goes on without the engine that ran it. Nobody says that it failed or did not run: the step says that
+/// its outcome is unknown, and the model hears with the next message, once, to look before it does it again. Nothing
+/// is run a second time by itself.
+#[test]
+fn a_command_that_outlives_its_engine_is_unknown_until_somebody_looks() {
+    let machine = machine("chat-cut");
+    let mut run = Run::start(&machine);
+    run.begins();
+    machine.gateway.calls_next("call_cut", "shell", &command_that_waits(&machine));
+    run.send("build it", SEND);
+    run.wait("the command", |_| ran(&machine) == "begun\n");
+    run.loses_its_engine();
+    let status = |run: &Run| badge(&run.rt, "conversation/item-01:status");
+    let unknown = Some(Message::ConversationToolUnknown.key());
+    assert_eq!(status(&run), unknown, "{:?}", drawn(&run.rt));
+    lets_it_end(&machine);
+    assert_eq!(told(&machine).len(), 1, "nobody is asked without a press");
+
+    run.asks("go on", "it is built");
+    let users = told(&machine);
+    let [asked, note, next] = users.last().unwrap().as_slice() else { panic!("{users:?}") };
+    assert_eq!((users.len(), asked.as_str(), next.as_str()), (2, "build it", "go on"), "in one go");
+    assert!(note.contains("shell") && note.contains("nobody knows what became of them"), "{note}");
+    assert!(!rows(&run.rt).contains(note), "it is for the model");
+    run.asks("and now", "nothing is left");
+    assert_eq!(told(&machine).last().unwrap().len(), 4, "it is told once");
+    assert_eq!(status(&run), unknown, "nobody looked: {:?}", drawn(&run.rt));
+    assert_eq!(ran(&machine), "begun\nended\n");
+    run.quits();
+}
+
+/// A subagent works on while its chat is idle, and the model is told to wait for it. Once it went with its engine the
+/// chat says so, and the model hears it with the next message, once.
+#[test]
+fn a_chat_whose_subagent_went_with_the_engine_says_so_and_goes_on() {
+    let machine = machine("chat-left");
+    let mut run = Run::start(&machine);
+    run.begins();
+    let sends_out = json!({ "agent": "general", "description": "look around", "prompt": "look around" });
+    machine.gateway.calls_next("call_sub", "subagent", &sends_out);
+    let (first, second) = (machine.gateway.holds_next(), machine.gateway.holds_next());
+    run.send("have somebody look", SEND);
+    run.wait("the chat and its subagent", |_| machine.gateway.turns().len() == 3);
+    let turns = machine.gateway.turns();
+    // Whichever of the two asked first.
+    let is_own = turns[1].session == turns[0].session;
+    let subagent = turns[if is_own { 2 } else { 1 }].session.clone().unwrap();
+    let (own, of_subagent) = if is_own { (first, second) } else { (second, first) };
+    own.say("somebody looks");
+    own.end();
+    run.ends_with("somebody looks");
+    of_subagent.say("I see");
+    run.loses_its_engine();
+    drop(of_subagent);
+    assert_eq!(told(&machine).len(), 3, "nobody is asked without a press");
+
+    run.asks("go on", "then I look myself");
+    let users = told(&machine);
+    let [asked, note, next] = users.last().unwrap().as_slice() else { panic!("{users:?}") };
+    assert_eq!((users.len(), asked.as_str(), next.as_str()), (4, "have somebody look", "go on"), "in one go");
+    assert!(note.contains(&format!("sessionID=\"{subagent}\" state=\"unknown\"")), "{note}");
+    assert!(node(&run.rt, CUT_OFF).is_none());
+
+    // The engine keeps it as running for ever, and nobody waits for it any more.
+    let session = run.session();
+    let heard = |host: &DesktopHost| host.session_snapshot().timeline(&session).and_then(|chat| chat.generation());
+    let before = heard(&run.host);
+    run.kills_its_engine();
+    let clock = Arc::clone(&machine.world.clock);
+    run.wait("the next engine", |rt| {
+        clock.advance_millis(10);
+        heard(host_of(rt)) > before
+    });
+    assert!(node(&run.rt, CUT_OFF).is_none(), "{:?}", drawn(&run.rt));
+    run.asks("and now", "nothing is left");
+    assert_eq!(told(&machine).last().unwrap().len(), 4, "it is told once");
+    run.quits();
+}
+
+/// `unattended`: a run whose turn went idle to wait for a command is over once that went with its engine, says so and
+/// is not started a second time. It would run for ever and keep every later one from starting.
+#[test]
+fn a_run_that_waited_for_a_command_ends_with_its_engine() {
+    let machine = machine("run-left");
+    let mut run = Run::start(&machine);
+    run.begins();
+    go(&mut run.rt, Surface::Automations);
+    fill(&mut run.rt, "automation/sentence", "每天 9 点汇总周报");
+    press(&mut run.rt, "automation/new-create");
+    run.wait("the automation", |rt| automation_row(rt, "汇总周报").is_some());
+    show_automation(&mut run.rt, "汇总周报");
+    let mut command = command_that_waits(&machine);
+    command["background"] = json!(true);
+    machine.gateway.calls_next("call_left", "shell", &command);
+    machine.gateway.says_next("it runs");
+    press(&mut run.rt, "automation/run-now");
+    let clock = Arc::clone(&machine.world.clock);
+    let polls = |rt: &Runtime<WindowShell>| {
+        clock.advance_millis(10);
+        host_of(rt).poll_automation_schedule();
+        runs_of(host_of(rt))[0].phase.clone()
+    };
+    run.wait("its turn", |rt| matches!(polls(rt), RunPhase::Running { .. }) && ran(&machine) == "begun\n");
+    let RunPhase::Running { session_id, .. } = runs_of(&run.host)[0].phase.clone() else { panic!("it runs") };
+    // No window follows a run nobody attends, so its chat is read again until the engine says that it is idle.
+    let reads = |host: &DesktopHost, window| host.open_chat_session(window, Some(session_id.clone())).unwrap();
+    reads(&run.host, id_of(&run.rt));
+    run.wait("the end of its turn", |rt| {
+        let host = host_of(rt);
+        let snapshot = host.session_snapshot();
+        let Some(chat) = snapshot.timeline(&session_id) else { return false };
+        if let (ExecutionStatus::Running { .. }, Some(generation)) = (chat.status(), chat.generation()) {
+            host.session_stream_reconnected(generation);
+            reads(host, id_of(rt));
+        }
+        *chat.status() == ExecutionStatus::Idle && told(&machine).len() == 2
+    });
+    assert!(!polls(&run.rt).is_terminal(), "it waits for the command");
+    assert_eq!(ran(&machine), "begun\n");
+    run.kills_its_engine();
+    run.wait("the end of the run", |rt| polls(rt).is_terminal());
+    refresh(&mut run.rt);
+    let result = text_of(&run.rt, "automation/run-0-result");
+    assert_eq!(result, "The engine ended halfway, so this run wasn’t finished");
+    lets_it_end(&machine);
+    assert_eq!((runs_of(&run.host).len(), told(&machine).len(), ran(&machine).as_str()), (1, 2, "begun\nended\n"));
+
+    // The next one starts.
+    machine.gateway.says_next("all is well");
+    press(&mut run.rt, "automation/run-now");
+    run.wait("the next run", |rt| {
+        polls(rt);
+        let runs = runs_of(host_of(rt));
+        runs.len() == 2 && runs.iter().all(|run| run.phase.is_terminal())
+    });
     run.quits();
 }

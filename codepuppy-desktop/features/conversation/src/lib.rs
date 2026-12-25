@@ -203,6 +203,8 @@ pub enum ToolStatusView {
     Running,
     Done,
     Error,
+    /// The engine ended while it ran, and it may have done its work all the same.
+    Unknown,
 }
 
 impl ToolStatusView {
@@ -211,6 +213,7 @@ impl ToolStatusView {
             Self::Running => Message::ConversationToolRunning,
             Self::Done => Message::ConversationToolDone,
             Self::Error => Message::ConversationToolError,
+            Self::Unknown => Message::ConversationToolUnknown,
         }
     }
 
@@ -219,6 +222,7 @@ impl ToolStatusView {
             Self::Running => Tone::Info,
             Self::Done => Tone::Success,
             Self::Error => Tone::Danger,
+            Self::Unknown => Tone::Warning,
         }
     }
 }

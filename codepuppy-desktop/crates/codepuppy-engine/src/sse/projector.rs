@@ -22,7 +22,7 @@ use crate::connection::history::is_of_a_run;
 use crate::connection::{DirectoryRefusal, DirectoryTranslator};
 use crate::session_shapes::{
     ToolDisplay, ToolDisplays, TurnTracker, checkpoint, delivered_message, delivery_of, error_part_id, error_payload,
-    message_id_of_event, project_message, queued_prompt, reasoning_payload, text, text_payload, tool_part_id,
+    failed, message_id_of_event, project_message, queued_prompt, reasoning_payload, text, text_payload, tool_part_id,
     tool_payload,
 };
 
@@ -494,7 +494,12 @@ impl SessionState {
                 {
                     displays.remember(call, display);
                 }
-                let status = if kind == "tool.success" { ToolCallStatus::Completed } else { ToolCallStatus::Error };
+                let status = if kind == "tool.success" {
+                    ToolCallStatus::Completed
+                } else {
+                    // One that is still written has no input yet.
+                    failed(self.tools.get(call).is_some_and(|tool| !tool.input.is_null()), data.get("error"))
+                };
                 let card = self.tool(data, call, status, displays);
                 self.tools.remove(call);
                 displays.forget(call);

@@ -213,6 +213,16 @@ fn input_summary(input: Option<&Value>) -> String {
     SUBJECTS.iter().find_map(|subject| text(input, subject)).unwrap_or_default().to_owned()
 }
 
+/// What became of a call that has `error`. One that `had_begun` as its engine ended was only given up by the next one
+/// (`settleStaleToolCalls`, `packages/core/src/session/runner/llm.ts`): nobody looked what it did.
+pub(crate) fn failed(had_begun: bool, error: Option<&Value>) -> ToolCallStatus {
+    let is_given_up = error.is_some_and(|error| {
+        let said = text(error, "message").unwrap_or_default();
+        text(error, "type") == Some("aborted") && said.starts_with("Tool execution interrupted: ")
+    });
+    if had_begun && is_given_up { ToolCallStatus::Unknown } else { ToolCallStatus::Error }
+}
+
 /// What the engine reports of one tool call. Without a provenance snapshot nothing vouches for the
 /// tool, so it is reported as third-party code and its card shows metadata only.
 pub(crate) fn tool_payload(
@@ -222,6 +232,7 @@ pub(crate) fn tool_payload(
     status: ToolCallStatus,
     error: Option<&Value>,
 ) -> Option<PartPayload> {
+    let error = error.filter(|_| status != ToolCallStatus::Unknown);
     let summary = match error.and_then(|error| text(error, "message")) {
         Some(message) => message.to_owned(),
         None => input_summary(input),
@@ -252,6 +263,8 @@ struct StoredTool {
     id: String,
     name: String,
     state: StoredToolState,
+    #[serde(default)]
+    time: Value,
 }
 
 #[derive(Deserialize)]
@@ -275,17 +288,20 @@ enum StoredToolStatus {
     Running,
     Completed,
     Error,
+    /// No word of the engine's: [`end_calls`] says so.
+    Unknown,
 }
 
 /// A stored tool call. One that still runs and whose provenance is not known yet is left out: the
 /// live stream adds it once it is.
 fn tool_part(tool: &Value, displays: &ToolDisplays) -> Option<HistoryPart> {
-    let StoredTool { id, name, state } = StoredTool::deserialize(tool).ok()?;
+    let StoredTool { id, name, state, time } = StoredTool::deserialize(tool).ok()?;
     let status = match state.status {
         StoredToolStatus::Streaming => ToolCallStatus::Pending,
         StoredToolStatus::Running => ToolCallStatus::Running,
         StoredToolStatus::Completed => ToolCallStatus::Completed,
-        StoredToolStatus::Error => ToolCallStatus::Error,
+        StoredToolStatus::Error => failed(time.get("ran").is_some(), state.error.as_ref()),
+        StoredToolStatus::Unknown => ToolCallStatus::Unknown,
     };
     let stored = ToolDisplay::of_metadata(Some(&state.metadata));
     let display = stored.as_ref().or_else(|| displays.get(&id));
@@ -296,13 +312,15 @@ fn tool_part(tool: &Value, displays: &ToolDisplays) -> Option<HistoryPart> {
     part(tool_part_id(&id), payload)
 }
 
-/// The calls in `messages` nobody works on any more are over. The engine itself says so only as the next turn begins
-/// (`settleStaleToolCalls` in `core/src/session/runner/llm.ts`).
+/// Nobody works on the calls in `messages` any more. What became of one that had begun is unknown, and one that was
+/// still being written never began. The engine itself gives them up only as the next turn begins ([`failed`]).
 pub(crate) fn end_calls(messages: &mut [Value]) {
     let content = messages.iter_mut().filter_map(|message| message.get_mut("content")?.as_array_mut());
     for status in content.flatten().filter_map(|item| item.pointer_mut("/state/status")) {
-        if matches!(status.as_str(), Some("streaming" | "running")) {
-            *status = Value::from("error");
+        match status.as_str() {
+            Some("running") => *status = Value::from("unknown"),
+            Some("streaming") => *status = Value::from("error"),
+            _ => {}
         }
     }
 }

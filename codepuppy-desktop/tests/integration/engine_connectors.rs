@@ -905,6 +905,32 @@ fn a_prompt_reaches_a_folder_after_the_connectors_that_are_on_there() {
     assert_eq!(prompt("/other"), ["prompt"]);
 }
 
+/// `engineRestart`: the engine that follows one that is gone knows of no connector, whatever this process told the
+/// earlier one. It is told of them once more, before the prompt that needs them, and that prompt goes out once.
+#[test]
+fn an_engine_that_follows_one_that_is_gone_is_told_of_the_connectors_before_the_next_prompt() {
+    let new_process = || Some(Runs { folders: vec!["/work/site"], ..Runs::default() });
+    let engine = Engine::start(Said { runs: new_process(), ..Said::default() });
+    let desk = desk("follows", &engine);
+    let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+    let on = [process("local:1", "notes", RuntimeScope::Global, Some("FAKE"))];
+    desk.engine.prepare_folders_with(move |folder| launcher.prepare(folder, &on));
+    let prompt = |id: &str| {
+        let submission = json!({ "messageId": id, "sessionId": "ses_1", "directory": "/work/site",
+            "delivery": "queue", "text": "ask it", "parts": [] });
+        desk.engine.submit(&serde_json::from_value(submission).unwrap());
+        engine.done()
+    };
+    assert_eq!(prompt("msg_1"), ["PUT notes in /work/site", "prompt"]);
+    assert_eq!(prompt("msg_2"), ["prompt"], "it has it");
+
+    let before = desk.engine.running_generation();
+    desk.engine.end_running(EngineDemand::user("test"));
+    engine.said.lock().unwrap().runs = new_process();
+    assert_eq!(prompt("msg_3"), ["PUT notes in /work/site", "prompt"]);
+    assert!(desk.engine.running_generation() > before, "it is another one");
+}
+
 /// Two projects may each have a connector of one name, and one of them may stand in for one of all projects.
 #[test]
 fn a_connector_that_goes_off_leaves_those_of_the_same_name_of_other_packages_running() {

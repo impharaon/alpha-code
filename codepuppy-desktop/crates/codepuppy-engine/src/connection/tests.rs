@@ -5,7 +5,7 @@ use std::time::Instant;
 use codepuppy_contracts::entities::CanonicalDirectory;
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_permissions::tool_policy::ToolPolicyState;
-use codepuppy_session::timeline::{EventSeq, HistoryExecution, PartPayload, SessionTimeline};
+use codepuppy_session::timeline::{EventSeq, HistoryExecution, HistoryPart, PartPayload, SessionTimeline};
 use codepuppy_session::tool_display::{ToolCallStatus, TrustedToolBindings};
 use codepuppy_session::{ExecutionStatus, ListedProject};
 use codepuppy_workspace::{GitChangeKind, ToolWrite, WriteKind};
@@ -300,7 +300,7 @@ fn a_history_says_which_agent_the_last_prompt_of_the_user_went_to() {
 
 /// HC-05: an engine that was gone before a turn was done left no end of it. The next one tells that by when the last
 /// turn began and when the last one ended (`time` of `Session.Info`, `packages/schema/src/session.ts`), and knows of
-/// no turn that runs. Nobody works on the calls of that turn any more.
+/// no turn that runs. Nobody works on the calls of that turn any more, and nobody knows what became of them.
 #[test]
 fn a_turn_without_an_end_that_nobody_runs_was_cut_off() {
     type Moments = (Option<u64>, Option<u64>);
@@ -354,8 +354,49 @@ fn a_turn_without_an_end_that_nobody_runs_was_cut_off() {
                 _ => None,
             });
         // Of a call at work the live stream says whose tool it is.
-        let over = is_cut_off.then_some(ToolCallStatus::Error);
+        let over = is_cut_off.then_some(ToolCallStatus::Unknown);
         assert_eq!(calls.collect::<Vec<_>>(), Vec::from_iter(over), "{name}");
+    }
+}
+
+/// The next engine gives a call up that has no end, in words of its own (`settleStaleToolCalls`,
+/// `packages/core/src/session/runner/llm.ts`). That one had begun, so nobody knows what became of it. One that never
+/// began did nothing, and one the user stopped or that failed says so itself.
+#[test]
+fn a_call_that_was_given_up_is_unknown_once_it_had_begun() {
+    let (error, given_up) = (ToolCallStatus::Error, "Tool execution interrupted: shell");
+    for (name, kind, said, ran, status) in [
+        ("given up", "aborted", given_up, true, ToolCallStatus::Unknown),
+        ("never begun", "aborted", given_up, false, error),
+        ("stopped by the user", "aborted", "Tool execution interrupted", true, error),
+        ("failed with these words", "tool.execution", given_up, true, error),
+    ] {
+        let mut time = json!({ "created": 1, "completed": 9 });
+        if ran {
+            time["ran"] = json!(2);
+        }
+        let state = json!({ "status": "error", "input": { "command": "make deploy" },
+            "error": { "type": kind, "message": said } });
+        let call = json!({ "type": "tool", "id": "call_1", "name": "shell", "time": time, "state": state });
+        let answer =
+            json!({ "id": "msg_2", "type": "assistant", "time": { "created": 1, "completed": 9 }, "content": [call] });
+        let server = LoopbackServer::start(move |request| {
+            let path = request.target.split('?').next().unwrap_or_default();
+            let data = match path {
+                "/api/session/ses_1/message" => json!([answer]),
+                "/api/session/ses_1/inbox" => json!([]),
+                _ => json!({}),
+            };
+            Reply::Json(200, json!({ "data": data, "cursor": {} }))
+        });
+        let connections = EngineConnections::new();
+        let handle = connections.open(external(&server, 1)).unwrap();
+        let snapshot = handle.fetch_history_snapshot(&session("ses_1")).unwrap();
+        let parts: Vec<_> = snapshot.messages.iter().flat_map(|message| &message.parts).collect();
+        let [HistoryPart { payload: PartPayload::ToolCall(call), .. }] = parts.as_slice() else { panic!("{parts:?}") };
+        // The words of the engine say that it was interrupted, which is not what is known.
+        let summary = if status == ToolCallStatus::Unknown { "make deploy" } else { said };
+        assert_eq!((call.status, call.summary.as_str()), (status, summary), "{name}");
     }
 }
 

@@ -18,6 +18,7 @@ use codepuppy_workspace::{GitChangeKind, ToolWrite, TurnPatch, TurnPatches};
 use serde_json::Value;
 
 use super::EngineConnectionHandle;
+use super::left_work::is_awaited;
 use crate::client::wire::lock;
 use crate::client::{EngineRequest, ExchangeFailure};
 use crate::ports::RUN_METADATA_KEY;
@@ -27,7 +28,7 @@ use crate::sse::{EngineApproval, EngineElicitation};
 /// Entries read per request; the engine allows no more messages.
 const PAGE: &str = "200";
 /// The messages of a turn are read in smaller ones: the one that opened it is mostly near.
-const TURN_PAGE: &str = "20";
+pub(super) const TURN_PAGE: &str = "20";
 /// Messages read per request where only the latest count: those of the user carry their pictures.
 const FEW: &str = "10";
 /// What the shipped application begins the name of a session with that nobody attends
@@ -208,17 +209,27 @@ pub(crate) fn read_active(connection: &EngineConnectionHandle, session: &Session
     Ok(sessions.contains_key(session.as_str()))
 }
 
-/// Whether work the session or one of its subagents moved to the background still runs. Its end wakes
-/// the session again, so the session is not done before that (`experimental.job.list`).
+/// The work a session and its subagents moved to the background.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Background {
+    /// Some of it still runs. Its end wakes the session again, so the session is not done before that.
+    pub runs: bool,
+    /// Some that was waited for went with an earlier engine and wakes nobody.
+    pub is_cut_off: bool,
+}
+
+/// What of its background work `session` still waits for (`experimental.job.list`).
 pub(crate) fn read_background(
     connection: &EngineConnectionHandle,
     session: &SessionId,
-) -> Result<bool, EngineReadError> {
+) -> Result<Background, EngineReadError> {
     let request = EngineRequest::get(&["api", "experimental", "job"])
         .query("sessionID", session.as_str())
         .query("status", "running")
         .query("descendants", "true");
-    Ok(!read_list(connection, &request)?.is_empty())
+    let listed = read_list(connection, &request)?;
+    let (left, runs): (Vec<_>, Vec<_>) = listed.iter().partition(|work| connection.is_left(work));
+    Ok(Background { runs: !runs.is_empty(), is_cut_off: left.into_iter().any(is_awaited) })
 }
 
 fn read_all_messages(connection: &EngineConnectionHandle, session: &SessionId) -> Result<Vec<Value>, EngineReadError> {
@@ -324,7 +335,7 @@ fn listed_chat(connection: &EngineConnectionHandle, info: &Value) -> Option<List
 }
 
 /// When the turn began that `info` of a session knows no end of.
-fn open_turn(info: &Value) -> Option<u64> {
+pub(super) fn open_turn(info: &Value) -> Option<u64> {
     let at = |moment: &str| info.get("time")?.get(moment)?.as_u64();
     at("busy").filter(|began| at("idle").is_none_or(|ended| *began > ended))
 }
@@ -358,7 +369,8 @@ pub(super) fn fetch(
         };
         Some(LastAgent { message_id, agent })
     });
-    let is_cut_off = !running && info.as_ref().is_some_and(|info| was_cut_off(connection, session, info));
+    let has_no_end = |info: &Value| was_cut_off(connection, session, info);
+    let is_cut_off = !running && (info.as_ref().is_some_and(has_no_end) || connection.waits_in_vain(session, &stored));
     if is_cut_off {
         end_calls(&mut stored);
     }

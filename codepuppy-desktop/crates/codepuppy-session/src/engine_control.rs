@@ -3,6 +3,7 @@
 //! and the composition root injects the port.
 
 use codepuppy_contracts::entities::{CloudJobId, InboxItemId, MessageId, SessionId, TurnId};
+use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::session::PromptDelivery;
 
 use crate::{DockEffect, ElicitationReply, MediaKind, PrefetchEffect, PrefetchKey, SessionEffect};
@@ -27,8 +28,9 @@ pub enum EngineControl {
     Revert { session: SessionId, message: MessageId },
     /// Let a chat that was taken back go on from its end again.
     Unrevert { session: SessionId },
-    /// Sum up the chat so far to make room in the context of its model.
-    Compact { session: SessionId },
+    /// Sum up the chat so far to make room in the context of its model. What waits in it goes out after that, in the
+    /// `tier` it was sent in; `None` where nobody here knows one.
+    Compact { session: SessionId, tier: Option<PermissionTier> },
     /// Start transcribing an attached audio or video file (#233).
     StartTranscript { key: PrefetchKey, kind: MediaKind, url: String },
     /// Stop the transcript of a file no draft holds any more.

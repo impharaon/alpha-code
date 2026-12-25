@@ -117,6 +117,15 @@ pub enum LocalFileRefusal {
     Unreadable,
 }
 
+/// Specific reason why one MCP server entry could not be converted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ServerRefusal {
+    UnsupportedTransport(String),
+    MissingEndpoint,
+    AmbiguousEndpoint,
+    InvalidField(&'static str),
+}
+
 const SKILL: &str = "SKILL.md";
 /// The kernel a package needs that says nothing newer, and the one that knows an entry's own title.
 const BASE_KERNEL: u32 = 7;
@@ -130,6 +139,21 @@ pub fn convert(path: &str, file: LocalFile) -> Result<ConvertedPlugin, LocalFile
 /// Converts what is at `path`, returning both the package and every literal credential parted out
 /// of it.
 pub fn convert_with_secrets(path: &str, file: LocalFile) -> Result<ConvertedLocal, LocalFileRefusal> {
+    convert_inner(path, file).map_err(|(refusal, _)| refusal)
+}
+
+/// Converts a single-server document through the same pipeline as [`convert_with_secrets`],
+/// preserving the specific [`ServerRefusal`] when the server cannot be converted.
+pub(crate) fn convert_server_with_secrets(
+    path: &str,
+    document: Value,
+    fallback_field: &'static str,
+) -> Result<ConvertedLocal, ServerRefusal> {
+    convert_inner(path, LocalFile::Servers(document))
+        .map_err(|(_, detail)| detail.unwrap_or(ServerRefusal::InvalidField(fallback_field)))
+}
+
+fn convert_inner(path: &str, file: LocalFile) -> Result<ConvertedLocal, (LocalFileRefusal, Option<ServerRefusal>)> {
     let mut parts = path.rsplit(['/', '\\']);
     let file_name = parts.next().unwrap_or_default();
     let stem = file_name.rsplit_once('.').map_or(file_name, |(stem, _)| stem);
@@ -138,19 +162,22 @@ pub fn convert_with_secrets(path: &str, file: LocalFile) -> Result<ConvertedLoca
     let mut made = Made::default();
     let mut runs = BTreeSet::new();
     let (provider, name) = match file {
-        LocalFile::Servers(document) => (made.servers(document)?, stem.to_owned()),
+        LocalFile::Servers(document) => {
+            let provider = made.servers(document).map_err(|r| (r, made.last_server_refusal.take()))?;
+            (provider, stem.to_owned())
+        }
         LocalFile::Skill { files, programs } => {
             runs = programs;
-            (Provider::Skill, made.skill(files, folder)?)
+            (Provider::Skill, made.skill(files, folder).map_err(|r| (r, None))?)
         }
         LocalFile::Agent(content) => {
-            made.agent(stem, content)?;
+            made.agent(stem, content).map_err(|r| (r, None))?;
             (Provider::ClaudeCode, stem.to_owned())
         }
         LocalFile::Command { content, syntax, relative_path } => {
             let rel = relative_path.filter(|rel| !rel.is_empty()).unwrap_or_else(|| file_name.to_owned());
             let cmd_name = strip_md_ext(&rel, stem);
-            made.command(&rel, &cmd_name, content, syntax)?;
+            made.command(&rel, &cmd_name, content, syntax).map_err(|r| (r, None))?;
             let provider = match syntax {
                 CommandSyntax::Claude => Provider::ClaudeCode,
                 CommandSyntax::Codex => Provider::Codex,
@@ -170,7 +197,7 @@ pub fn convert_with_secrets(path: &str, file: LocalFile) -> Result<ConvertedLoca
             json!({ "kind": "file", "path": path, "mode": mode, "bytes": content.len(), "digest": format!("sha256:{digest}") })
         })
         .collect();
-    let digest = package_content_digest(&archive_tree(&tree).map_err(|_| LocalFileRefusal::Unreadable)?);
+    let digest = package_content_digest(&archive_tree(&tree).map_err(|_| (LocalFileRefusal::Unreadable, None))?);
     let definition = json!({
         "schema": "codepuppy.plugin-package.v2",
         "id": format!("local:{}", id.get(..32).unwrap_or(&id)),
@@ -420,15 +447,23 @@ fn texts(value: &Map<String, Value>, field: &str) -> Option<BTreeMap<String, Str
     table.as_object()?.iter().map(|(key, text)| Some((key.clone(), text.as_str()?.to_owned()))).collect()
 }
 
-fn is_http_or_template_url(url: &str) -> bool {
+fn check_remote_url_scheme(url: &str) -> Result<(), ServerRefusal> {
     let trimmed = url.trim();
     if trimmed.starts_with("${") || trimmed.starts_with('{') {
-        return true;
+        return Ok(());
     }
     let Some((scheme, rest)) = trimmed.split_once("://") else {
-        return false;
+        return Err(ServerRefusal::InvalidField("url"));
     };
-    !rest.is_empty() && (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+    if rest.is_empty() {
+        return Err(ServerRefusal::InvalidField("url"));
+    }
+    if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+        Ok(())
+    } else {
+        // Report only the scheme name, never the URL body or embedded credentials.
+        Err(ServerRefusal::UnsupportedTransport(scheme.to_ascii_lowercase()))
+    }
 }
 
 fn is_valid_callback_url(url: &str) -> bool {
@@ -560,6 +595,7 @@ struct Made {
     extracted: Vec<ExtractedSecret>,
     diagnostics: Vec<Value>,
     files: BTreeMap<String, Vec<u8>>,
+    last_server_refusal: Option<ServerRefusal>,
 }
 
 /// Where a value of an MCP server is, for the credential it may be.
@@ -678,7 +714,13 @@ impl Made {
         self.markdown_entry("agent", &path, name, "literal", content)
     }
 
-    fn command(&mut self, relative_path: &str, name: &str, content: Vec<u8>, syntax: CommandSyntax) -> Result<(), LocalFileRefusal> {
+    fn command(
+        &mut self,
+        relative_path: &str,
+        name: &str,
+        content: Vec<u8>,
+        syntax: CommandSyntax,
+    ) -> Result<(), LocalFileRefusal> {
         let path = format!("commands/{relative_path}");
         let syntax = match syntax {
             CommandSyntax::Claude => "claude",
@@ -772,13 +814,14 @@ impl Made {
         let mut document = json!({ field: servers });
         for (at, (name, pointer)) in found.iter().enumerate() {
             let server = document.pointer(pointer).cloned().unwrap_or_default();
-            let entry = self.server(&mut document, name, path, pointer, &server);
+            let entry = self.server(&mut document, name, path, pointer, field, &server);
             // Of two with one name the later one counts.
             let counts = !found.iter().skip(at + 1).any(|(later, _)| later == name);
             match entry {
-                Some(entry) if counts => self.entries.push(entry),
-                Some(_) => {}
-                None => {
+                Ok(entry) if counts => self.entries.push(entry),
+                Ok(_) => {}
+                Err(refusal) => {
+                    self.last_server_refusal = Some(refusal);
                     withhold(&mut document, pointer);
                     let message = "MCP definition has invalid connection fields";
                     self.note(path, Some(pointer), "invalid-definition", message);
@@ -946,14 +989,31 @@ impl Made {
         parts
     }
 
-    /// `mcpEntry`: the server `value` at `pointer` as a connector; `None` when its fields do not fit.
-    fn server(&mut self, document: &mut Value, name: &str, file: &str, pointer: &str, value: &Value) -> Option<Value> {
-        let value = value.as_object()?;
-        if value.contains_key("command") && value.contains_key("url") {
-            return None;
-        }
+    /// `mcpEntry`: the server `value` at `pointer` as a connector, or the typed reason it cannot run.
+    fn server(
+        &mut self,
+        document: &mut Value,
+        name: &str,
+        file: &str,
+        pointer: &str,
+        container_field: &'static str,
+        value: &Value,
+    ) -> Result<Value, ServerRefusal> {
+        let value = value.as_object().ok_or(ServerRefusal::InvalidField(container_field))?;
+        let kind_field = if value.contains_key("type") { "type" } else { "transport" };
         if value.get("type").is_some_and(|v| !v.is_string()) || value.get("transport").is_some_and(|v| !v.is_string()) {
-            return None;
+            return Err(ServerRefusal::InvalidField(kind_field));
+        }
+        let kind = value.get("type").or_else(|| value.get("transport"));
+        if let Some(k) = kind.and_then(Value::as_str)
+            && !matches!(k, "stdio" | "local" | "remote" | "http" | "sse" | "streamable-http" | "streamable_http")
+        {
+            return Err(ServerRefusal::UnsupportedTransport(k.to_owned()));
+        }
+        match (value.contains_key("command"), value.contains_key("url")) {
+            (true, true) => return Err(ServerRefusal::AmbiguousEndpoint),
+            (false, false) => return Err(ServerRefusal::MissingEndpoint),
+            _ => {}
         }
         let id = format!("mcp:{name}");
         let mut entry = json!({ "kind": "mcp", "id": id, "sourcePath": file, "sourceName": name });
@@ -994,23 +1054,38 @@ impl Made {
         }
         let field = |pointer: String, sensitive: bool| Field { component: &id, file, pointer, sensitive };
 
-        let kind = value.get("type").or_else(|| value.get("transport"));
         let kind_is = |known: &[&str]| kind.is_none_or(|kind| kind.as_str().is_some_and(|kind| known.contains(&kind)));
         let is_local = string(value, "type") == Some("local");
-        let command = value.get("command");
-        let listed = command.and_then(Value::as_array).filter(|_| is_local);
-        let named = command.and_then(Value::as_str).filter(|name| !name.is_empty() && kind_is(&["stdio"]));
-        if listed.is_some() || named.is_some() {
-            let args = value.get("args").map_or(Some(&[][..]), |args| args.as_array().map(Vec::as_slice))?;
-            let args = args.iter().map(Value::as_str).collect::<Option<Vec<_>>>()?;
+        if let Some(command) = value.get("command") {
+            let listed = command.as_array().filter(|_| is_local);
+            let named = command.as_str().filter(|name| !name.is_empty());
+            if !is_local && !kind_is(&["stdio"]) {
+                return Err(ServerRefusal::InvalidField(kind_field));
+            }
+            if listed.is_none() && named.is_none() {
+                return Err(ServerRefusal::InvalidField("command"));
+            }
+            let args = value
+                .get("args")
+                .map_or(Some(&[][..]), |args| args.as_array().map(Vec::as_slice))
+                .ok_or(ServerRefusal::InvalidField("args"))?;
+            let args = args
+                .iter()
+                .map(Value::as_str)
+                .collect::<Option<Vec<_>>>()
+                .ok_or(ServerRefusal::InvalidField("args"))?;
             let command = match (listed, named) {
-                (Some(parts), _) => parts.iter().map(Value::as_str).collect::<Option<Vec<_>>>()?,
+                (Some(parts), _) => parts
+                    .iter()
+                    .map(Value::as_str)
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or(ServerRefusal::InvalidField("command"))?,
                 (_, name) => name.into_iter().chain(args).collect(),
             };
-            let program = *command.first()?;
+            let program = *command.first().ok_or(ServerRefusal::InvalidField("command"))?;
             let variables_field = if is_local { "environment" } else { "env" };
-            let variables = texts(value, variables_field)?;
-            let cwd = value.get("cwd").map(|cwd| cwd.as_str().ok_or(())).transpose().ok()?;
+            let variables = texts(value, variables_field).ok_or(ServerRefusal::InvalidField(variables_field))?;
+            let cwd = value.get("cwd").map(|cwd| cwd.as_str().ok_or(ServerRefusal::InvalidField("cwd"))).transpose()?;
             entry["transport"] = "stdio".into();
             let written = written_out(&command);
             let mut asked: BTreeMap<String, Sha256Digest> = variables
@@ -1058,24 +1133,29 @@ impl Made {
                     entry["floatingVersion"] = json!({ "commandIndex": at, "token": token });
                 }
             }
-            return Some(entry);
+            return Ok(entry);
         }
 
-        let url = string(value, "url").filter(|url| !url.is_empty())?;
-        if !kind_is(&["http", "sse", "remote", "streamable-http", "streamable_http"]) || !is_http_or_template_url(url) {
-            return None;
+        if !kind_is(&["http", "sse", "remote", "streamable-http", "streamable_http"]) {
+            return Err(ServerRefusal::InvalidField(kind_field));
         }
-        let oauth_val = value.get("oauth");
-        if oauth_val.is_some_and(|v| *v != Value::Bool(false) && !v.is_object()) {
-            return None;
+        let url =
+            string(value, "url").filter(|url| !url.trim().is_empty()).ok_or(ServerRefusal::InvalidField("url"))?;
+        check_remote_url_scheme(url)?;
+        if value.get("oauth").is_some_and(|v| *v != Value::Bool(false) && !v.is_object()) {
+            return Err(ServerRefusal::InvalidField("oauth"));
         }
-        let env_headers = texts(value, "env_http_headers")?;
+        let env_headers = texts(value, "env_http_headers").ok_or(ServerRefusal::InvalidField("env_http_headers"))?;
         if env_headers.values().any(|var| var.trim().is_empty()) {
-            return None;
+            return Err(ServerRefusal::InvalidField("env_http_headers"));
         }
         let bearer_env = match value.get("bearer_token_env_var") {
             None => None,
-            Some(v) => Some(v.as_str().filter(|s| !s.trim().is_empty())?),
+            Some(v) => Some(
+                v.as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or(ServerRefusal::InvalidField("bearer_token_env_var"))?,
+            ),
         };
         let headers_field = if value.contains_key("http_headers") && !value.contains_key("headers") {
             "http_headers"
@@ -1084,7 +1164,7 @@ impl Made {
         };
         let mut asked = BTreeMap::new();
         let mut headers = Map::new();
-        for (key, part) in texts(value, headers_field)? {
+        for (key, part) in texts(value, headers_field).ok_or(ServerRefusal::InvalidField(headers_field))? {
             let at = format!("{pointer}/{headers_field}/{}", escaped(&key));
             let part = self.text(document, &part, &field(at, is_credential(&key)), &mut asked);
             headers.insert(key, part.into());
@@ -1098,7 +1178,9 @@ impl Made {
             headers.insert(String::from("Authorization"), json!(["Bearer ", { "environment": { "name": name } }]));
         }
         let oauth = value.get("oauth").and_then(Value::as_object);
-        let login = self.login(document, &id, name, url, value, &field(format!("{pointer}/oauth"), true), &mut asked)?;
+        let login = self
+            .login(document, &id, name, url, value, &field(format!("{pointer}/oauth"), true), &mut asked)
+            .ok_or(ServerRefusal::InvalidField("oauth"))?;
         let is_sse = kind == Some(&json!("sse"))
             || (kind == Some(&json!("remote")) && string(value, "transport") == Some("sse"));
         entry["transport"] = if is_sse { "sse" } else { "http" }.into();
@@ -1112,7 +1194,7 @@ impl Made {
             entry["oauth"] = login;
         }
         entry["headers"] = headers.into();
-        Some(entry)
+        Ok(entry)
     }
 
     /// How a server's sign-in goes; `at` is where the file keeps what it says about it.
@@ -1397,5 +1479,100 @@ mod tests {
             assert_eq!(refused, Err(LocalFileRefusal::Unreadable));
         }
         assert_eq!(convert("/a/SKILL.md", skill_of(BTreeMap::new())), Err(LocalFileRefusal::Unreadable));
+    }
+
+    #[test]
+    fn official_codex_claude_fields_commands_and_extracted_secrets_work_by_path() {
+        // Codex `mcp_servers` table with `startup_timeout_ms`, `bearer_token_env_var`, `env_http_headers`,
+        // `oauth_resource`, and static `http_headers` credential.
+        let codex_doc = json!({
+            "mcp_servers": {
+                "docs": {
+                    "url": "https://docs.example.invalid/mcp",
+                    "startup_timeout_ms": 15_000,
+                    "bearer_token_env_var": "DOCS_BEARER",
+                    "oauth_resource": "https://docs.example.invalid/mcp",
+                    "scopes": ["read"],
+                    "http_headers": { "X-Team-Key": "TEST_TEAM_KEY" },
+                    "env_http_headers": { "X-Org-Token": "ORG_HEADER_VAR" },
+                },
+                "db": {
+                    "command": "node",
+                    "args": ["db.js"],
+                    "env": {
+                        "GH_PAT": "TEST_PAT_VALUE",
+                        "DATABASE_URL": "postgres://app:TEST_DB_PASS@localhost:5432/app",
+                        "PLAIN_REF": "${PLAIN_VAR}",
+                    },
+                },
+            }
+        });
+        let converted = convert_with_secrets("/home/me/codex-mcp.json", LocalFile::Servers(codex_doc)).unwrap();
+        assert_eq!(converted.plugin.definition["provider"], "codex");
+        assert!(!converted.plugin.definition.to_string().contains("TEST_TEAM_KEY"));
+        assert!(!converted.plugin.definition.to_string().contains("TEST_PAT_VALUE"));
+        assert!(!converted.plugin.definition.to_string().contains("TEST_DB_PASS"));
+        assert!(!format!("{converted:?}").contains("TEST_TEAM_KEY"));
+        assert!(!format!("{converted:?}").contains("TEST_DB_PASS"));
+        let secret_vals: BTreeSet<&str> = converted.secrets.iter().map(|s| s.value.expose_secret()).collect();
+        assert_eq!(secret_vals, BTreeSet::from(["TEST_TEAM_KEY", "TEST_PAT_VALUE", "TEST_DB_PASS"]));
+        let docs = converted.plugin.definition["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["sourceName"] == "docs")
+            .unwrap();
+        assert_eq!(docs["timeouts"]["startupMs"], 15_000);
+        assert_eq!(docs["headers"]["Authorization"], json!(["Bearer ", { "environment": { "name": "DOCS_BEARER" } }]));
+        assert_eq!(docs["headers"]["X-Org-Token"], json!([{ "environment": { "name": "ORG_HEADER_VAR" } }]));
+        assert_eq!(docs["oauth"]["oauth"]["resource"], "https://docs.example.invalid/mcp");
+        converted.plugin.accept().unwrap();
+
+        // Bare `${NAME}` in a sensitive header stays a pure reference without synthesizing a SecretNeed.
+        let bare_ref = json!({
+            "mcpServers": {
+                "api": {
+                    "url": "https://api.example.invalid/mcp",
+                    "headers": { "Authorization": "Bearer ${API_BEARER_VAR}" },
+                }
+            }
+        });
+        let bare = convert_with_secrets("/home/me/api.json", LocalFile::Servers(bare_ref)).unwrap();
+        assert_eq!(
+            bare.plugin.definition["entries"][0]["headers"]["Authorization"],
+            json!(["Bearer ", { "environment": { "name": "API_BEARER_VAR" } }])
+        );
+        assert_eq!(bare.plugin.definition["secrets"], json!([]));
+        assert!(bare.secrets.is_empty());
+
+        // Claude agent with camelCase `disallowedTools` and inline `mcpServers` stripped before materialization.
+        let agent_md = b"---\nname: reviewer\ndisallowedTools: Write, Edit\nmcpServers:\n  - hidden:\n      command: node\n      env:\n        API_KEY: TEST_AGENT_LEAK\n---\nReview carefully.\n";
+        let agent = convert_with_secrets("/home/me/reviewer.md", LocalFile::Agent(agent_md.to_vec())).unwrap();
+        assert_eq!(
+            agent.plugin.definition["entries"][0]["invocation"]["deniedTools"],
+            json!([{ "tool": "Write" }, { "tool": "Edit" }])
+        );
+        assert!(!agent.plugin.definition.to_string().contains("TEST_AGENT_LEAK"));
+        assert!(!String::from_utf8_lossy(&agent.plugin.files["agents/reviewer.md"]).contains("TEST_AGENT_LEAK"));
+        agent.plugin.accept().unwrap();
+
+        // Commands with Claude vs Codex argument syntax.
+        for (syntax, expected_syntax, expected_provider) in
+            [(CommandSyntax::Claude, "claude", "claude-code"), (CommandSyntax::Codex, "codex", "codex")]
+        {
+            let cmd = convert_with_secrets(
+                "/home/me/deploy.md",
+                LocalFile::Command {
+                    content: b"---\ndescription: Ship it\n---\nDeploy $ARGUMENTS\n".to_vec(),
+                    syntax,
+                    relative_path: None,
+                },
+            )
+            .unwrap();
+            assert_eq!(cmd.plugin.definition["provider"], expected_provider);
+            assert_eq!(cmd.plugin.definition["entries"][0]["kind"], "command");
+            assert_eq!(cmd.plugin.definition["entries"][0]["invocation"]["argumentSyntax"], expected_syntax);
+            cmd.plugin.accept().unwrap();
+        }
     }
 }

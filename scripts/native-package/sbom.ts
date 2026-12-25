@@ -5,6 +5,17 @@ import { dirname, join } from "node:path"
 import { classes } from "../native-architecture/baseline/rust-workspaces.json"
 import type { BuildId, SdkMode } from "./builds"
 
+/** A file of the packaged engine we build ourselves out of the sources of a package and a patch, in place of its ready-made one. */
+export interface RepairedFile {
+  path: string
+  /** The package, `<name>@<version>`. */
+  from: string
+  /** The digest of the patch. */
+  patch: string
+  /** The digest of what came out. */
+  sha256: string
+}
+
 export interface RuntimeManifest {
   schemaVersion: 2
   /** Of the application. */
@@ -16,6 +27,7 @@ export interface RuntimeManifest {
   engine: string
   /** Every file of the packaged engine but this one, by path. */
   files: { path: string; bytes: number; sha256: string }[]
+  repaired: RepairedFile[]
 }
 
 interface Crate {

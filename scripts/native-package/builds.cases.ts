@@ -2,7 +2,7 @@
 // The one place that runs it is `scripts/native-architecture/gates.fast.test.ts`.
 import { expect, test } from "bun:test"
 import { BUILDS, ENGINE_VERSION, chooseBuild, manifestProblems, runningProblems, smokeProblems, turnProblems, type BuildId, type RunningEngine, type SeenRequest } from "./builds"
-import { ENGINE_DIRECTORY, RUST_SDK_MODULE, forbiddenContents, versionProblems } from "./candidate"
+import { ENGINE_DIRECTORY, RUST_SDK_MODULE, WATCHER_MODULE, forbiddenContents, versionProblems } from "./candidate"
 import { NODE_VERSION } from "./node-runtime"
 import type { RuntimeManifest } from "./sbom"
 
@@ -12,10 +12,11 @@ const SYSTEM = "/usr/lib/libSystem.B.dylib"
 /** A build that holds, in the form of what `driveEngine` saw of one: its manifest, its process and its requests. */
 function built(buildId: BuildId) {
   const rust = BUILDS[buildId] === "rust"
-  const files = ["node/bin/node", "sidecar.js", "engine.mjs", "codepuppy-fence/codepuppy_fence.node", ...(rust ? [NATIVE] : [])]
+  const files = ["node/bin/node", "sidecar.js", "engine.mjs", "codepuppy-fence/codepuppy_fence.node", WATCHER_MODULE, ...(rust ? [NATIVE] : [])]
   const manifest: RuntimeManifest = {
     schemaVersion: 2, version: "0.4.0", buildId, sdkMode: BUILDS[buildId], sourceCommit: "0".repeat(40), node: NODE_VERSION, engine: ENGINE_VERSION,
     files: files.map((path) => ({ path, bytes: 1, sha256: "0".repeat(64) })),
+    repaired: [{ path: WATCHER_MODULE, from: "@parcel/watcher@2.5.1", patch: "1".repeat(64), sha256: "0".repeat(64) }],
   }
   const running: RunningEngine = {
     program: "node/bin/node", node: NODE_VERSION, electron: null, entry: "sidecar.js",
@@ -59,6 +60,8 @@ test("a manifest names its build, and one that does not is refused", () => {
     ["another Node", { ...ts.manifest, node: "22.22.3" }, `runs on Node 22.22.3, and Node ${NODE_VERSION} is the one`],
     ["no Node", { ...ts.manifest, node: undefined }, "runs on Node undefined"],
     ["no version", { ...ts.manifest, version: "" }, "names no version"],
+    ["the ready-made file watcher", { ...ts.manifest, repaired: [] }, "the file watcher of native267 is not the one we built"],
+    ["another file watcher than the one we built", { ...ts.manifest, repaired: [{ ...ts.manifest.repaired[0], sha256: "2".repeat(64) }] }, "the file watcher of native267 is not the one we built"],
     ["a Rust build without its module", { ...rust.manifest, files: ts.manifest.files }, "the files of native267RustAi lack the module"],
     ["the module in the other build", { ...ts.manifest, files: rust.manifest.files }, "the files of native267 hold the module"],
     ["the module at another place", { ...rust.manifest, files: [...ts.manifest.files, { path: "codepuppy-engine-native/codepuppy_engine_native.node", bytes: 1, sha256: "0".repeat(64) }] }, "the files of native267RustAi lack the module"],

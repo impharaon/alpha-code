@@ -234,7 +234,7 @@ export const SURFACES: Record<string, Binding> = {
         '"what was there is kept"',
       ],
     },
-    seen: ["FirstWindow", "opencode-backup", "state/backups", "settings/repair"],
+    seen: ["Trouble::", "opencode-backup", "state/backups", "settings/repair"],
     says: { gap: "扩展账本" },
   },
   "inline.surface-recovery": {
@@ -738,9 +738,16 @@ export const IPC: Record<string, Binding> = {
     published: /^storage-usage$|\/data-clear(-boot)?\.ts$/,
   },
   "ipc.feedback": {
-    action: "submit_feedback",
+    action: "export_logs",
     unserved: 1,
-    seen: ["FEEDBACK_URL", "codepuppy.cn/feedback", "account/menu-help", "logs_export"],
+    proof: {
+      says: [
+        "assert_eq!(host.logs_export(), LogsExport::Done { place: place.clone() });",
+        "unpacked(&place, &opened);",
+        "listening, apiKey=[REDACTED], for [REDACTED]",
+      ],
+    },
+    seen: ["codepuppy.cn/feedback", "account/menu-help"],
     absent: ["submit_feedback"],
     says: { gap: "反馈入口" },
     published: /^(feedback-submit|export-debug-logs)$|\/feedback-ipc\.ts$/,
@@ -1168,7 +1175,7 @@ export const CALLBACKS: Record<string, Binding> = {
     published: /^app:setLoginItemSettings$/,
   },
   updater: {
-    action: "install_after_quit",
+    action: "install_update",
     proof: {
       says: [
         'assert_eq!(installed.releases.calls(), ["check", "fetch 0.5.0"], "nothing is put in place by itself");',
@@ -1176,7 +1183,7 @@ export const CALLBACKS: Record<string, Binding> = {
       ],
     },
     seen: ["UpdateState::", "--stage-warm", "ReleaseManifestV1", "NotNewer"],
-    says: { gap: "候选包" },
+    says: { gap: "重启安装" },
     published: /^autoUpdater$/,
   },
 }

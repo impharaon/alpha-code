@@ -1963,11 +1963,11 @@
         "codepuppy-desktop/tests/scenarios/account_usage.rs::the_menu_of_the_picture_leads_everywhere_and_out",
         "codepuppy-desktop/tests/scenarios/diagnosis.rs::the_logs_become_one_file_where_the_user_says_and_nothing_secret_is_in_it"
       ],
-      "evidenceLevel": "②",
+      "evidenceLevel": "④",
       "status": "partial-with-gap",
       "gap": "反馈入口与正式版相同：头像菜单里的「帮助与反馈」在浏览器里打开反馈页。日志可以从菜单导出成一个包，附在反馈里。应用里不能直接提交反馈：正式版的 `feedback-submit` 没有签名，也没有页面调用，所以没有照搬。",
-      "nativeCounterpart": "none",
-      "absentInNative": ["submit_feedback"]
+      "absentInNative": ["submit_feedback"],
+      "provenBy": "codepuppy-desktop/tests/scenarios/diagnosis.rs::the_logs_become_one_file_where_the_user_says_and_nothing_secret_is_in_it"
     },
     {
       "id": "ipc.cli",
@@ -2828,6 +2828,7 @@
         "codepuppy-desktop/apps/desktop/src/main.rs"
       ],
       "requiredSymbols": [
+        "install_update",
         "follow_updates",
         "install_after_quit",
         "ReleaseManifestV1",

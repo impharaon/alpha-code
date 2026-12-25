@@ -4,26 +4,24 @@
 //! (BR-07, BR-09 and BR-10). Beside them the folders a card named for an installation, each open for that alone.
 //! Which of them are open is said by `codepuppy_permissions::write_locations`, and `codepuppy_storage` keeps it.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use codepuppy_contracts::entities::CanonicalDirectory;
 use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
-use codepuppy_contracts::storage::RawReadOutcome;
-use codepuppy_permissions::free_writes::{FreeWrite, OpenPlace, ToolHomes, configuration_files};
+use codepuppy_permissions::free_writes::{OpenPlace, ToolHomes};
 use codepuppy_permissions::installs::opened_by_approval;
-use codepuppy_permissions::protected::{COMMAND_FOLDER_IN_HOME, ProtectedRoots};
-use codepuppy_permissions::write_locations::{CargoHome, FoundPlace, FreePlaces};
+use codepuppy_permissions::protected::ProtectedRoots;
+use codepuppy_permissions::write_locations::{FoundPlace, FreePlaces};
 use codepuppy_platform::fence::real_path;
-use codepuppy_platform::package_managers::{USUAL_DATA, cargo_caches, package_manager_variables, usual_places};
-use codepuppy_platform::{PlacesSought, find_place, user_folders, user_variable};
-use codepuppy_storage::{WriteLocationsStore, read_raw, relative_path};
+use codepuppy_platform::package_managers::{self, cargo_home, seek_places};
+pub(super) use codepuppy_platform::package_managers::{HOMEBREW, tool_homes};
+use codepuppy_platform::{PlacesSought, find_place};
+use codepuppy_storage::{WriteLocationsStore, relative_path};
 
 use super::PlatformWriteHardening;
 
-/// The prefixes of Homebrew.
-pub(super) const HOMEBREW: [&str; 2] = ["/opt/homebrew", "/usr/local"];
 /// Where all of it is on record.
 pub(super) fn locations(layout: &ResolvedDataLayout) -> WriteLocationsStore {
     WriteLocationsStore::new(layout, Arc::new(PlatformWriteHardening))
@@ -47,22 +45,6 @@ pub(super) fn open(layout: &ResolvedDataLayout, places: &[OpenPlace]) -> bool {
     locations(layout).change(|known| known.open_for_an_installation(places)).is_ok_and(|(_, is_kept)| is_kept)
 }
 
-/// Where the tools of the user whose home is `home` keep what is theirs.
-pub(super) fn tool_homes(home: &Path) -> Option<ToolHomes> {
-    let told = user_folders();
-    let or = |told: Option<PathBuf>, usual: &str| {
-        told.unwrap_or_else(|| home.join(usual)).into_os_string().into_string().ok()
-    };
-    Some(ToolHomes {
-        home: home.to_str()?.to_owned(),
-        config: or(told.config, ".config")?,
-        data: or(told.data, USUAL_DATA)?,
-        bun: or(told.bun.or_else(|| Some(told.cache?.join(".bun"))), ".bun")?,
-        cargo: or(told.cargo, ".cargo")?,
-        prefixes: HOMEBREW.map(str::to_owned).to_vec(),
-    })
-}
-
 /// The places of the tools of one user, which are being looked for.
 pub(super) struct ToolPlaces {
     homes: ToolHomes,
@@ -72,11 +54,7 @@ pub(super) struct ToolPlaces {
 impl ToolPlaces {
     /// Begins to look for them beside the caller.
     pub fn seek(homes: ToolHomes) -> Self {
-        let looked_at = cargo_caches(&homes.cargo).into_iter().chain(kept_by_cargo(&homes.cargo));
-        let own = configuration_files(&homes).into_iter().chain(usual_places(&homes));
-        let list = own.chain(looked_at.map(FreeWrite::Place)).collect();
-        let above = [homes.config.clone(), format!("{}/{COMMAND_FOLDER_IN_HOME}", homes.home)];
-        Self { sought: PlacesSought::begin(&homes.home, above, list), homes }
+        Self { sought: seek_places(&homes), homes }
     }
 
     /// Those that are open around what is `listed` as protected. Where a drive has not answered `limit` after
@@ -88,28 +66,18 @@ impl ToolPlaces {
     fn open(&self, found: Option<Vec<FoundPlace>>, layout: &ResolvedDataLayout, listed: &ProtectedRoots) -> FreePlaces {
         let ToolHomes { home, cargo, .. } = &self.homes;
         let real_home = real_path(home).unwrap_or_else(|| home.clone());
-        let cargo = CargoHome { home: cargo.clone(), caches: cargo_caches(cargo), kept: kept_by_cargo(cargo).into() };
+        let cargo = cargo_home(cargo);
         let seen = locations(layout).change(|known| known.look(found, &cargo, listed, &real_home));
         // Otherwise nobody knows now where they were.
         seen.map(|(seen, is_kept)| seen.open(is_kept)).unwrap_or_default()
     }
 }
 
-/// What Cargo signs in with, which had no ending once, and what a shell reads of it. A cache that leads there is
-/// none.
-fn kept_by_cargo(cargo: &str) -> [OpenPlace; 3] {
-    let signs_in = "credentials.toml";
-    let kept = [signs_in.trim_end_matches(".toml"), signs_in, "env"];
-    kept.map(|name| OpenPlace::File(format!("{cargo}/{name}")))
-}
-
 /// The variables that keep the caches of the package managers in the data root whose real folder is
 /// `data_root`, for the tools of the user whose home is `home`.
 pub(super) fn tool_variables(data_root: &CanonicalDirectory, home: &Path) -> Vec<(String, String)> {
-    let Some(homes) = tool_homes(home) else { return Vec::new() };
     let caches = format!("{}/{}", data_root.as_str(), relative_path(LayoutKey::PackageManagers));
-    let is_told = |name: &str| user_variable(name).is_some_and(|value| !value.is_empty());
-    package_manager_variables(&caches, &homes, go_programs(&homes).as_deref(), is_told)
+    package_managers::tool_variables(&caches, home)
 }
 
 /// The variable that tells the shells of an engine in which folders more they find programs, and is none of theirs.
@@ -122,36 +90,11 @@ pub(super) fn program_folders(layout: &ResolvedDataLayout) -> Option<(String, St
     (!all.is_empty()).then(|| (PROGRAM_FOLDERS.to_owned(), all))
 }
 
-/// Where Go puts the programs it installs, as `go env` finds it: `None` when the user told it, which it goes by
-/// itself then. The variables of the user, which every tool gets, count before the file Go keeps its own in.
-fn go_programs(homes: &ToolHomes) -> Option<String> {
-    let set = |name: &str| user_variable(name)?.into_string().ok().filter(|value| !value.is_empty());
-    let file = set("GOENV").unwrap_or_else(|| format!("{}/Library/Application Support/go/env", homes.home));
-    let written = match read_raw(Path::new(&file)) {
-        Ok(RawReadOutcome::Bytes(bytes)) => String::from_utf8(bytes).unwrap_or_default(),
-        _ => String::new(),
-    };
-    go_programs_of(set, &written, &homes.home)
-}
-
-fn go_programs_of(set: impl Fn(&str) -> Option<String>, written: &str, home: &str) -> Option<String> {
-    let in_file = |name: &str| {
-        let value = written.lines().find_map(|line| line.trim().strip_prefix(name)?.strip_prefix('='))?;
-        Some(value.to_owned()).filter(|value| !value.is_empty())
-    };
-    let told = |name: &str| set(name).or_else(|| in_file(name));
-    if told("GOBIN").is_some() {
-        return None;
-    }
-    let first = told("GOPATH").and_then(|path| path.split(':').next().map(str::to_owned));
-    let path = first.filter(|path| Path::new(path).is_absolute()).unwrap_or_else(|| format!("{home}/go"));
-    Some(format!("{path}/bin"))
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use std::io::Read;
+    use std::path::PathBuf;
 
     use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout};
     use codepuppy_platform::fence::led_through;
@@ -449,20 +392,5 @@ mod tests {
             assert!(silent.contains(&format!("{}/home/{name}", bench.base)), "{name}: {silent:?}");
         }
         assert_eq!(silent, seen);
-    }
-
-    #[test]
-    fn go_is_told_where_its_programs_go_only_where_the_user_has_not() {
-        let of = |set: &[(&str, &str)], written: &str| {
-            let set = |name: &str| set.iter().find(|(own, _)| *own == name).map(|(_, value)| (*value).to_owned());
-            go_programs_of(set, written, "/Users/a")
-        };
-        assert_eq!(of(&[], "").as_deref(), Some("/Users/a/go/bin"));
-        assert_eq!(of(&[("GOPATH", "/work/go:/other")], "GOPATH=/file").as_deref(), Some("/work/go/bin"));
-        assert_eq!(of(&[], "GOPROXY=direct\nGOPATH=/file\n").as_deref(), Some("/file/bin"));
-        assert_eq!(of(&[], "GOPATH=relative").as_deref(), Some("/Users/a/go/bin"));
-        assert_eq!(of(&[("GOBIN", "/own")], ""), None);
-        assert_eq!(of(&[], "GOBIN=/own"), None);
-        assert_eq!(of(&[], "GOBIN=").as_deref(), Some("/Users/a/go/bin"));
     }
 }

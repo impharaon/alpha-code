@@ -12,6 +12,7 @@ mod asked;
 mod command;
 mod destinations;
 mod homebrew;
+mod homes;
 mod installer;
 mod installs;
 mod managers;
@@ -50,8 +51,9 @@ use claims::{ClaimService, Peer, ProcessIdentity};
 use destinations::Awaited;
 pub use destinations::{Called, Destination, Landed, Work, may_write};
 pub use homebrew::HomebrewInstallation;
+pub use homes::{HOMEBREW, cargo_home, seek_places, tool_homes, tool_variables};
+pub use managers::told_by_the_user;
 use managers::{Manager, is_run_by_the_application};
-pub use managers::{USUAL_DATA, cargo_caches, package_manager_variables, told_by_the_user, usual_places};
 use run::{Run, Running};
 
 /// How the helper begins the request for its command.

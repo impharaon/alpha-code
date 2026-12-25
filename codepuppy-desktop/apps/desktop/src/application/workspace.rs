@@ -5081,8 +5081,11 @@ mod tests {
     #[test]
     fn a_large_text_file_reads_no_more_than_is_shown() {
         let folder = Folder::new("bounded-read", &[("small.txt", "small\n")]);
-        let big_text = vec![b'a'; 34 * 1024 * 1024];
-        std::fs::write(folder.0.join("big.txt"), &big_text).unwrap();
+        run_tool(
+            "/bin/sh",
+            &["-c", "dd if=/dev/zero bs=1048576 count=34 2>/dev/null | tr '\\0' 'a' > big.txt"],
+            &folder.0,
+        );
         let host = real_host(Some(&folder), |_| {});
         let window = host.open_window(Surface::Workspace).window();
         settle(&host);
@@ -5322,10 +5325,8 @@ mod tests {
             14697370650000000000000030000000200000000969726f7400000000107069786900000000030808080000000c6176314381000c000000\
             001969706d6100000000000000010001068102030586840000001e696c6f6300000000440000010001000000010000015100000029000000\
             016d646174000000000000003912000a0d00000002a5ff3ffe0408081a1032161001920008208220b28b49cf237242568990fb863d5e";
-        let avif: Vec<u8> =
-            (0..AVIF_HEX.len()).step_by(2).map(|at| u8::from_str_radix(&AVIF_HEX[at..at + 2], 16).unwrap()).collect();
         let folder = Folder::new("avif", &[]);
-        std::fs::write(folder.0.join("photo.avif"), &avif).unwrap();
+        run_tool("/bin/sh", &["-c", "printf %s \"$1\" | /usr/bin/xxd -r -p > photo.avif", "sh", AVIF_HEX], &folder.0);
 
         struct AllViews {
             ended: Mutex<Vec<(WindowId, Sha256Digest, bool)>>,

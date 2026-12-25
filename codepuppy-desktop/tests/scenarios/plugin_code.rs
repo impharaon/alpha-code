@@ -19,6 +19,7 @@ mod support;
 #[path = "../support/wave2.rs"]
 mod wave2;
 
+use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 
@@ -30,6 +31,7 @@ use codepuppy_extensions::governance::PackageRuntimeState;
 use codepuppy_ui::host::{Env, Runtime};
 use codepuppy_ui::{I18nCatalog, Locale, Message};
 use entrypoints::*;
+use feature_account::FeatureAction as AccountAction;
 use plugin::{begins_to_load, install_plugin, loads};
 use support::*;
 
@@ -127,19 +129,46 @@ impl Desk {
         is_said
     }
 
-    /// How the ledger has the last load of the plugin.
-    fn standing(&self) -> String {
-        let ledger = self.world.root.path.join(codepuppy_storage::relative_path(LayoutKey::PackagesDb));
-        let asked = "SELECT phase FROM host_code_attempts ORDER BY started_at DESC LIMIT 1";
-        let read = Command::new("/usr/bin/sqlite3").arg("-readonly").arg(ledger).arg(asked).output().unwrap();
-        assert!(read.status.success(), "{read:?}");
-        String::from_utf8(read.stdout).unwrap().trim().to_owned()
-    }
-
     fn quits(self) {
         self.host.shutdown(PATIENCE);
         self.world.nothing_left_this_computer();
     }
+
+    /// The application quits and is started again. When it `is_gone` it went from one moment to the next instead: its
+    /// ledger is what it was then.
+    fn starts_again(self, is_gone: bool) -> Self {
+        let ledger = self.world.root.path.join(codepuppy_storage::relative_path(LayoutKey::PackagesDb));
+        let file = |end: &str| PathBuf::from(format!("{}{end}", ledger.display()));
+        let then = |end: &str| file(&format!("{end}.then"));
+        let kept: Vec<&str> = ["", "-wal"].into_iter().filter(|end| is_gone && file(end).exists()).collect();
+        for end in &kept {
+            std::fs::copy(file(end), then(end)).unwrap();
+        }
+        self.host.shutdown(PATIENCE);
+        let Self { world, host, rt, plugin } = self;
+        drop((rt, host));
+        if is_gone {
+            for end in ["-wal", "-shm"] {
+                std::fs::remove_file(file(end)).ok();
+            }
+        }
+        for end in &kept {
+            std::fs::rename(then(end), file(end)).unwrap();
+        }
+        let host = world.start();
+        let mut rt = opened(host.open_window(Surface::Conversation).headless(VIEWPORT, Env::new(false, 2.0)));
+        until(&mut rt, "the packages", |rt| host_of(rt).package_state(&plugin, &InstallScope::Global).is_some());
+        Self { world, host, rt, plugin }
+    }
+}
+
+/// How the ledger has the last load of the plugin.
+fn standing(world: &World) -> String {
+    let ledger = world.root.path.join(codepuppy_storage::relative_path(LayoutKey::PackagesDb));
+    let asked = "SELECT phase FROM host_code_attempts ORDER BY started_at DESC LIMIT 1";
+    let read = Command::new("/usr/bin/sqlite3").arg("-readonly").arg(ledger).arg(asked).output().unwrap();
+    assert!(read.status.success(), "{read:?}");
+    String::from_utf8(read.stdout).unwrap().trim().to_owned()
 }
 
 #[test]
@@ -191,16 +220,101 @@ fn plugin_code_that_never_ends_loading_is_held_back_at_once() {
     desk.quits();
 }
 
+/// `engineRestart`, `quit`: the ledger says of a load how it ended. With an engine the host had end it ended as planned,
+/// and nothing is held against the plugin for that.
+#[test]
+fn a_load_ends_as_planned_with_an_engine_that_was_to_end() {
+    let restarts: fn(&mut Desk) = |desk| desk.host.restart_engine(id_of(&desk.rt));
+    let signs_out: fn(&mut Desk) = |desk| {
+        let epoch = desk.host.account_snapshot().unwrap().epoch;
+        desk.host.account_action(id_of(&desk.rt), AccountAction::SignOut { epoch }).unwrap();
+    };
+    let needs_none: fn(&mut Desk) = |desk| {
+        let Desk { world, rt, .. } = desk;
+        until(rt, "the idle stop", |_| {
+            world.clock.advance_millis(60_000);
+            standing(world) == "planned-stop"
+        });
+    };
+    for (what, ends) in [("restarted", restarts), ("signed-out", signs_out), ("unused", needs_none)] {
+        let mut desk = Desk::new(&format!("plugin-{what}"));
+        desk.loads();
+        ends(&mut desk);
+        let Desk { world, rt, .. } = &mut desk;
+        until(rt, what, |_| standing(world) == "planned-stop");
+        assert!(!desk.is_held_back(), "{what}");
+        desk.quits();
+    }
+
+    // Nobody is there to say it later, and the next start takes a load that is under way for one that went down with the
+    // application. The engine that is to end may go on for some seconds, but begins no other, had it begun one or none.
+    for has_begun in [true, false] {
+        let desk = Desk::new(&format!("plugin-quit-{has_begun}"));
+        assert!(!has_begun || matches!(desk.begins(), HostCodeBeginReply::Admitted(_)));
+        desk.host.shutdown(PATIENCE);
+        assert!(!has_begun || standing(&desk.world) == "planned-stop");
+        assert_eq!(desk.begins(), HostCodeBeginReply::Refused(HostCodeError::RuntimeUnavailable));
+        let desk = desk.starts_again(false);
+        assert_eq!((standing(&desk.world).as_str(), desk.is_held_back()), ("planned-stop", false));
+        desk.quits();
+    }
+}
+
+/// `engineRestart`, `quit`: the application is gone from one moment to the next, and nobody can say what broke. Like the
+/// released client (`incompleteStart`) it holds a plugin back at the next start that was loading then, or had loaded for
+/// less than a minute.
+#[test]
+fn a_load_that_went_down_with_the_application_is_held_back_at_the_next_start() {
+    let begins: fn(&mut Desk) = |desk| assert!(matches!(desk.begins(), HostCodeBeginReply::Admitted(_)));
+    let loads: fn(&mut Desk) = |desk| desk.loads();
+    let lives: fn(&mut Desk) = |desk| {
+        desk.loads();
+        desk.passes(100_000);
+    };
+    let ways = [("importing", begins, true), ("active", loads, true), ("healthy", lives, false)];
+    for (stood_at, comes_to_it, is_held_back) in ways {
+        let mut desk = Desk::new(&format!("plugin-gone-{stood_at}"));
+        comes_to_it(&mut desk);
+        assert_eq!(standing(&desk.world), stood_at);
+        let mut desk = desk.starts_again(true);
+        let stands_at = if is_held_back { "failed" } else { stood_at };
+        assert_eq!((standing(&desk.world).as_str(), desk.is_held_back()), (stands_at, is_held_back), "{stood_at}");
+        assert_eq!(desk.page_names_it(), is_held_back, "{stood_at}");
+        desk.quits();
+    }
+}
+
+#[test]
+fn plugin_code_in_an_engine_that_keeps_breaking_is_held_back_the_second_time() {
+    let mut desk = Desk::new("plugin-breaks");
+    for is_held_back in [false, true] {
+        desk.loads();
+        let starts = desk.world.engine.start_count();
+        desk.world.engine.crash();
+        assert_eq!(standing(&desk.world), "failed", "it is recorded before another one can start");
+        desk.host.poll_background();
+        desk.host.flush_background();
+        assert_eq!(desk.is_held_back(), is_held_back);
+        let Desk { world, rt, .. } = &mut desk;
+        until(rt, "the next engine", |_| {
+            world.clock.advance_millis(1_000);
+            world.engine.start_count() > starts
+        });
+    }
+    assert_eq!(desk.begins(), HostCodeBeginReply::Refused(HostCodeError::Quarantined));
+    desk.quits();
+}
+
 #[test]
 fn an_engine_that_lives_or_slept_with_the_computer_is_left_alone() {
     let mut desk = Desk::new("plugin-lives");
     desk.loads();
     let session = send(&desk.world, &mut desk.rt, ASKED);
     let starts = desk.world.engine.start_count();
-    assert_eq!(desk.standing(), "active");
+    assert_eq!(standing(&desk.world), "active");
     desk.passes(600_000);
     refresh(&mut desk.rt);
-    assert_eq!(desk.standing(), "healthy");
+    assert_eq!(standing(&desk.world), "healthy");
     // The lid was closed for a night, and nobody told the application.
     desk.world.clock.advance_millis(8 * 3_600_000);
     desk.passes(LOOK);

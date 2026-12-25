@@ -2634,14 +2634,16 @@ mod launch_inputs {
                 Self { app: &bench.app, asked: Cell::new(0) }
             }
 
-            /// Everything of `kind` it was told so far.
-            fn heard(&self, kind: &str) -> Vec<Value> {
+            /// Everything its engines were told so far.
+            fn heard_all(&self) -> Vec<Value> {
                 let heard = std::fs::read_to_string(self.app.join("heard")).unwrap_or_default();
                 let lines = heard.split_inclusive('\n').filter(|line| line.ends_with('\n'));
-                lines
-                    .map(|line| serde_json::from_str(line).unwrap())
-                    .filter(|heard: &Value| heard["type"] == kind)
-                    .collect()
+                lines.map(|line| serde_json::from_str(line).unwrap()).collect()
+            }
+
+            /// Everything of `kind` it was told so far.
+            fn heard(&self, kind: &str) -> Vec<Value> {
+                self.heard_all().into_iter().filter(|heard| heard["type"] == kind).collect()
             }
 
             /// The first of `kind` that `wanted` takes, once it was told so.
@@ -2945,7 +2947,15 @@ mod launch_inputs {
             let [_, platform] = started.as_slice() else { panic!("{} entries", started.len()) };
             let with = |connector: &str| vec![connector.to_owned(), platform.clone()];
             assert!(started == with("one") && !platform.is_empty());
-            let pushed = || extension.heard("credentials").iter().filter(|told| told.get("revision").is_some()).count();
+            // Before the sign-in the host may have warmed up an engine for nobody, which was told as the user came.
+            let pushes = |told: &[Value]| {
+                let of_it = told.iter().filter(|told| told["type"] == "credentials" && told.get("revision").is_some());
+                of_it.map(|told| told["credentials"].clone()).collect::<Vec<_>>()
+            };
+            let told = extension.heard_all();
+            let start = told.iter().rposition(|told| told["type"] == "start").unwrap();
+            assert!(pushes(&told[..start]).iter().all(|given| *given == json!({})), "{told:?}");
+            let pushed = || pushes(&extension.heard_all()[start..]).len();
 
             connectors.have(Some("two"));
             assert!(extension.pull() == Some(with("two")), "nobody told the engine before it asked");
@@ -3032,6 +3042,40 @@ mod launch_inputs {
             assert_eq!(pushed().len(), 4);
             assert!(extension.heard("codepuppy.reload.request").is_empty(), "nothing is loaded again for that");
             bench.stop(&engine);
+        }
+
+        /// The engine of somebody who signed out may go on for some seconds. It asks for the credentials that count
+        /// before each request to the platform, and goes on with those it has when it is told of none.
+        #[test]
+        fn an_engine_whose_user_signed_out_finds_no_credential_any_more() {
+            let (bench, outside) = (Bench::new("s3a1-signed-out"), Outside::new(CountingEngine::managed()));
+            let extension = Extension::of(&bench);
+            bench.activator.connect_with(Connectors::new(Some("one")));
+            let host = bench.host(&outside);
+            let (window, _rt) = open_drawn(&host, Surface::Settings);
+            poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+            sign_in(&host, &outside, window, "user-7");
+            let engine = bench.run(host.account_snapshot().unwrap().epoch);
+            assert_eq!(extension.pull().map(|given| given.len()), Some(2), "of the platform and of the connector");
+            sign_out(&host, window);
+            assert_eq!(extension.pull(), Some(Vec::new()));
+            bench.stop(&engine);
+        }
+
+        /// The same as the user does it: it is told at once, whatever runs in it, before it is asked to end.
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn a_turn_whose_user_signs_out_goes_on_without_credentials_until_its_engine_has_ended() {
+            let (bench, outside) = (Bench::new("s3a1-signs-out"), Outside::new(CountingEngine::managed()));
+            let chat = Asking::new(&bench, &outside);
+            sign_in(&chat.host, &outside, chat.window, "user-7");
+            chat.sends_to_engine(1);
+            let starts = chat.extension.heard("start");
+            assert_eq!(values(&starts.last().unwrap()["credentials"]).len(), 2, "of the platform and of the user");
+            chat.turn_starts();
+            sign_out(&chat.host, chat.window);
+            let told = chat.extension.hears("credentials", |told| told.get("revision").is_some());
+            assert_eq!(told["credentials"], json!({}));
         }
 
         #[test]

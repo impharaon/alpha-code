@@ -129,6 +129,39 @@ fn a_planned_stop_never_counts_as_a_crash() {
 }
 
 #[test]
+fn an_engine_that_is_to_end_begins_nothing_any_more() {
+    let mut rig = Rig::new();
+    // It had no code of a package so far, so nothing is known of it.
+    let generation = EngineGeneration::new(3);
+    rig.supervisor.planned_stop(generation);
+    assert_eq!(rig.begin("late", "steady", generation), Err(SupervisorError::GenerationUnavailable));
+}
+
+#[test]
+fn what_the_last_run_left_under_way_is_held_back_at_once() {
+    let mut rig = Rig::new();
+    let left = [("a1", "importing"), ("a2", "importing"), ("b1", "settled")].map(|(id, pkg)| BeginAttempt {
+        attempt_id: attempt(id),
+        package_id: package(pkg),
+        generation: EngineGeneration::new(1),
+        started_at: rig.now(),
+    });
+    rig.advance(3_600_000);
+    let events = rig.supervisor.left_under_way(left, rig.now());
+    let state = QuarantineState::Tripped { reason: TripReason::IncompleteStart, tripped_at: rig.now(), attempts: 1 };
+    assert_eq!(quarantined(&events), ["importing", "settled"].map(|pkg| (package(pkg), state)));
+    for id in ["a1", "a2", "b1"] {
+        assert_eq!(rig.phase(id), AttemptPhase::Failed { trip_reason: TripReason::IncompleteStart });
+    }
+    // The first engine of this run may have the number theirs had, and is another one all the same.
+    let first = rig.start(1);
+    rig.activate("c1", "steady", first);
+    assert_eq!(rig.begin("a3", "importing", first), Err(SupervisorError::Quarantined));
+    rig.supervisor.reenable(&package("importing")).unwrap();
+    rig.activate("a4", "importing", first);
+}
+
+#[test]
 fn repeated_crashes_inside_the_window_trip_and_only_the_user_can_reset() {
     let mut rig = Rig::new();
     let first = rig.start(1);

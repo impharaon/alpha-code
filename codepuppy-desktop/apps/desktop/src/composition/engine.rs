@@ -36,14 +36,16 @@ use codepuppy_contracts::session::{
 };
 use codepuppy_contracts::telemetry::StartupMilestone;
 use codepuppy_engine::configuration::HandOver;
+use codepuppy_engine::life::{End, Fact, Life, Need, Next};
 use codepuppy_engine::managed::RevisionDelivery;
 use codepuppy_engine::sidecar_wire::{CredentialRefEntry, PackageLanguageOpen, UnattendedSession};
 use codepuppy_engine::{
     EngineApproval, EngineConnectionHandle, EngineElicitation, EngineLiveNotification, EngineReadError,
-    LiveModelsFileAdapter, RegistersFor, Restarts, SessionLine, UnattendedDelivery,
+    LiveModelsFileAdapter, RegistersFor, SessionLine, UnattendedDelivery,
 };
 use codepuppy_extensions::local_app::{AppState, NeededApp};
 use codepuppy_extensions::process::AppPlaces;
+use codepuppy_extensions::supervisor::TripReason;
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegisteredFor, RegistrationSource, StoredModels};
 use codepuppy_permissions::ApprovalReplyPort;
 use codepuppy_platform::package_managers::Destination;
@@ -556,8 +558,7 @@ impl ResourceDriver<EngineRuntimePorts> for EngineDriver {
                 cancel: context.cancel.clone(),
             };
             self.generations.starting(start.generation, context);
-            let ports =
-                self.activator.activate_engine(&start).inspect_err(|_| self.generations.gone(start.generation))?;
+            let ports = self.activator.activate_engine(&start).inspect_err(|_| self.generations.not_started(&start))?;
             self.note_readiness(ports.live.as_ref());
             // What the account calls models with may have changed while the engine started. Nobody
             // was given this one yet, so the start goes on with another.
@@ -566,7 +567,7 @@ impl ResourceDriver<EngineRuntimePorts> for EngineDriver {
             if context.cancel.is_cancelled() || !is_closed() {
                 break ports;
             }
-            self.generations.gone(ports.generation);
+            self.generations.let_go(ports.generation);
             if self.activator.deactivate_engine(ports.instance, SUPERSEDED_GRACE_MS) == StopReport::Unconfirmed {
                 return Err(StartFailure::with_leftovers("engine-superseded"));
             }
@@ -578,17 +579,18 @@ impl ResourceDriver<EngineRuntimePorts> for EngineDriver {
     }
 
     fn stop_instance(&self, handle: &EngineRuntimePorts, within_ms: u32) -> StopReport {
-        self.generations.gone(handle.generation);
+        self.generations.let_go(handle.generation);
         self.activator.deactivate_engine(handle.instance, within_ms)
     }
 
     fn disconnect_instance(&self, handle: &EngineRuntimePorts) {
-        self.generations.gone(handle.generation);
+        self.generations.let_go(handle.generation);
         self.activator.disconnect_engine(handle.instance);
     }
 }
 
-/// The engine generations handed out and what the engine of the latest registered.
+/// The engine generations handed out, what the engine of the latest registered and how each ended. Whatever is to
+/// follow from that [`Life`] says.
 struct Generations {
     /// The generation of the next start.
     next: AtomicU64,
@@ -602,9 +604,11 @@ struct Generations {
     /// The projects of the user ([`EngineOnDemand::open_projects`]).
     projects: OnceLock<UserProjects>,
     clock: Arc<dyn ClockPort>,
-    restarts: Mutex<Restarts>,
+    life: Mutex<Life>,
     /// The last one that ended by itself, until it is [asked for](LazyEngine::take_loss).
     lost: Mutex<Option<EngineGeneration>>,
+    /// Hears how each engine ended: code of a package may be to blame for that.
+    answers: OnceLock<SidecarAnswers>,
 }
 
 struct Instance {
@@ -612,8 +616,8 @@ struct Instance {
     generation: LeaseGeneration,
     /// Its name to the activator, once it runs.
     engine: Option<EngineInstanceId>,
-    /// It ended without being asked to.
-    lost: bool,
+    /// How it ended, once it has.
+    end: Option<End>,
     /// What the engine reports, kept until it is stopped, so what it said last can still be
     /// read once it is lost.
     live: Option<Arc<dyn EngineLivePort>>,
@@ -643,9 +647,10 @@ impl Generations {
         let registers_for = self.registers_for.get().map(|now| now());
         let lists = self.lists.load(Ordering::SeqCst);
         let closings = self.projects.get().map_or(0, UserProjects::closings);
-        let (engine, lost, live) = (None, false, None);
-        let instance = Instance { key, generation: lease, engine, lost, live, registers_for, lists, closings };
+        let (engine, end, live) = (None, None, None);
+        let instance = Instance { key, generation: lease, engine, end, live, registers_for, lists, closings };
         self.instances().insert(generation, instance);
+        self.note(Fact::Starts(generation));
     }
 
     /// Whether `engine` may have a project open the user closed since it was started.
@@ -655,25 +660,42 @@ impl Generations {
         closings.zip(self.projects.get()).is_some_and(|(closings, projects)| projects.closed_since(closings))
     }
 
-    fn restarts(&self) -> MutexGuard<'_, Restarts> {
-        self.restarts.lock().unwrap_or_else(PoisonError::into_inner)
+    fn life(&self) -> MutexGuard<'_, Life> {
+        self.life.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The only way [`Life`] hears of anything. How an engine ended is kept as long as the host has it: that is still
+    /// asked once another one was started.
+    fn note(&self, fact: Fact) {
+        let mut instances = self.instances();
+        let mut life = self.life();
+        life.take(fact, self.clock.monotonic());
+        let latest = life.latest();
+        if let Some((generation, Some(end))) = latest
+            && let Some(instance) = instances.get_mut(&generation)
+        {
+            instance.end = Some(end);
+        }
+    }
+
+    /// What follows for `need` as it is now.
+    fn follows(&self, need: Need) -> Next {
+        self.life().next(need, self.clock.monotonic())
     }
 
     fn started(&self, ports: &EngineRuntimePorts) {
         if let Some(instance) = self.instances().get_mut(&ports.generation) {
             instance.engine = Some(ports.instance);
             instance.live = Some(Arc::clone(&ports.live));
-            // It may have ended already.
-            if !instance.lost {
-                self.restarts().runs(self.clock.monotonic());
-            }
         }
+        // It may have ended already.
+        self.note(Fact::Started(ports.generation));
     }
 
-    /// The engine started for `key` that did not end by itself.
+    /// The engine started for `key` that has not ended.
     fn of_key(&self, key: &ResourceKey) -> Option<(EngineGeneration, LeaseGeneration, EngineInstanceId)> {
         let instances = self.instances();
-        let mut running = instances.iter().filter(|(_, instance)| &instance.key == key && !instance.lost);
+        let mut running = instances.iter().filter(|(_, instance)| &instance.key == key && instance.end.is_none());
         running.find_map(|(engine, instance)| Some((*engine, instance.generation, instance.engine?)))
     }
 
@@ -684,12 +706,12 @@ impl Generations {
     }
 
     fn registered(&self, generation: EngineGeneration, facts: Result<EngineModelsSnapshot, CatalogError>) {
-        // Held while writing, so an engine that is lost right now is not kept as the running one.
+        // Held while writing, so an engine that ends right now is not kept as the running one.
         let instances = self.instances();
         let mut latest = self.latest();
         // A start that was given up may still come up after the one that took its place.
         let superseded = latest.as_ref().is_some_and(|(held, _)| *held > generation);
-        if !superseded && instances.get(&generation).is_some_and(|instance| !instance.lost) {
+        if !superseded && instances.get(&generation).is_some_and(|instance| instance.end.is_none()) {
             *latest = Some((generation, facts));
         }
     }
@@ -706,29 +728,49 @@ impl Generations {
         (*started_for == now).then(|| (now, models.clone()))
     }
 
-    fn is_restart_due(&self) -> bool {
-        self.restarts().is_due(self.clock.monotonic())
+    /// How the engine of `generation` ended, while the host has it.
+    fn end_of(&self, generation: EngineGeneration) -> Option<End> {
+        self.instances().get(&generation)?.end
     }
 
-    /// The engine that was to be brought back did not start.
-    fn did_not_start(&self) {
-        self.restarts().lost(self.clock.monotonic());
+    /// The start of an engine came to nothing, or nobody waited for it any more.
+    fn not_started(&self, start: &EngineStart) {
+        if !start.cancel.is_cancelled() {
+            self.note(Fact::NotStarted(start.generation));
+        }
+        self.let_go(start.generation);
     }
 
-    fn gone(&self, generation: EngineGeneration) {
-        self.instances().remove(&generation);
+    /// The host has the engine of `generation` end, whoever wanted that, and knows it no longer. Code of a package that
+    /// is still in it is not to blame. Never on the UI thread.
+    fn let_go(&self, generation: EngineGeneration) {
+        self.note(Fact::LetGo(generation));
+        let gone = self.instances().remove(&generation);
         self.latest().take_if(|(held, _)| *held == generation);
+        // Of one that ended by itself they heard as it did.
+        let was_to_end = gone.is_some_and(|instance| !instance.end.is_some_and(ended_by_itself));
+        if let (true, Some(answers)) = (was_to_end, self.answers.get()) {
+            answers.engine_let_go(generation);
+        }
     }
+}
+
+/// Whether nobody wanted the end of an engine that ran.
+const fn ended_by_itself(end: End) -> bool {
+    matches!(end, End::Broke | End::Silent)
 }
 
 impl EngineLossWatcher for Generations {
     fn engine_lost(&self, generation: EngineGeneration) {
-        let mut instances = self.instances();
-        if let Some(instance) = instances.get_mut(&generation) {
-            instance.lost = true;
-            self.latest().take_if(|(held, _)| *held == generation);
-            self.restarts().lost(self.clock.monotonic());
-            *self.lost.lock().unwrap_or_else(PoisonError::into_inner) = Some(generation);
+        self.note(Fact::Ended(generation));
+        if !self.end_of(generation).is_some_and(ended_by_itself) {
+            // It was to end.
+            return;
+        }
+        self.latest().take_if(|(held, _)| *held == generation);
+        *self.lost.lock().unwrap_or_else(PoisonError::into_inner) = Some(generation);
+        if let Some(answers) = self.answers.get() {
+            answers.engine_broke(generation, TripReason::SidecarUnexpectedExit);
         }
     }
 }
@@ -963,8 +1005,9 @@ impl LazyEngine {
             registers_for: OnceLock::new(),
             projects: OnceLock::new(),
             clock: Arc::clone(&watch),
-            restarts: Mutex::default(),
+            life: Mutex::default(),
             lost: Mutex::default(),
+            answers: OnceLock::new(),
         });
         let owner = activator.engine_owner();
         activator.watch_losses(Arc::clone(&generations) as Arc<dyn EngineLossWatcher>);
@@ -1060,6 +1103,8 @@ impl LazyEngine {
 
     /// Hands `answers` to what starts the engines, before the first of them is started.
     pub(crate) fn answer_with(&self, answers: SidecarAnswers) {
+        // The composition hands them over once.
+        self.generations.answers.set(answers.clone()).ok();
         self.activator.answer_with(answers);
     }
 
@@ -1131,32 +1176,41 @@ impl LazyEngine {
         self.generations.lost.lock().unwrap_or_else(PoisonError::into_inner).take()
     }
 
-    /// Starts an engine while the one that is gone `is_missed`: at once, but after a loss later each time, and only a
-    /// few times in a row ([`Restarts`]). It never waits, so it is called again and again. Nothing the earlier engine
-    /// was asked to do is asked of the next.
-    pub fn bring_back(&self, is_missed: bool) {
+    /// A chat ran on the engine that is gone, so another one is [brought back](Self::bring_back) however it ended.
+    pub fn left_a_chat(&self) {
+        self.generations.note(Fact::Missed);
+    }
+
+    /// Nobody waits any more for what the engine that is gone was at.
+    pub fn nobody_waits(&self) {
+        self.generations.note(Fact::NotMissed);
+    }
+
+    /// Starts the engine that is to come by itself ([`Next::BringBack`]), if any `may_start` now. It never waits, so it
+    /// is called again and again. Nothing the earlier engine was asked to do is asked of the next.
+    pub fn bring_back(&self, may_start: bool) {
         let mut brought_back = self.brought_back.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(starting) = &*brought_back {
             match self.poll(starting) {
                 EnginePoll::Starting => return,
                 EnginePoll::Ready(held) => self.give_back(held),
-                EnginePoll::Failed(_) => self.generations.did_not_start(),
+                EnginePoll::Failed(_) => self.generations.note(Fact::NotBroughtBack),
             }
             *brought_back = None;
         }
-        if !is_missed || self.is_running(EnginePurpose::Interactive) || !self.generations.is_restart_due() {
+        if !may_start || self.generations.follows(Need::Nobody) != Next::BringBack(Duration::ZERO) {
             return;
         }
         match self.request(LeaseOwner::Application, EngineDemand::RECOVERY) {
             Ok(EngineAnswer::Ready(held)) => self.give_back(held),
             Ok(EngineAnswer::Starting(starting)) => *brought_back = Some(starting),
-            Err(_) => self.generations.did_not_start(),
+            Err(_) => self.generations.note(Fact::NotBroughtBack),
         }
     }
 
     /// Whether so many engines were lost in a row that none is brought back any more until somebody presses for one.
     pub fn stays_down(&self) -> bool {
-        self.generations.restarts().have_failed()
+        self.generations.follows(Need::Nobody) == Next::GiveUp
     }
 
     /// Reports every engine that ended by itself as broken, so that the next request gets a new one
@@ -1164,7 +1218,7 @@ impl LazyEngine {
     fn settle_losses(&self) {
         let lost: Vec<(EngineGeneration, ResourceKey, LeaseGeneration)> = {
             let instances = self.generations.instances();
-            let lost = instances.iter().filter(|(_, instance)| instance.lost);
+            let lost = instances.iter().filter(|(_, instance)| instance.end.is_some_and(ended_by_itself));
             lost.map(|(engine, instance)| (*engine, instance.key.clone(), instance.generation)).collect()
         };
         for (engine, key, generation) in lost {
@@ -1202,7 +1256,7 @@ impl LazyEngine {
     pub(crate) fn signs_of_life(&self) -> BTreeMap<EngineGeneration, u64> {
         let running: Vec<_> = {
             let instances = self.generations.instances();
-            let running = instances.iter().filter(|(_, instance)| !instance.lost);
+            let running = instances.iter().filter(|(_, instance)| instance.end.is_none());
             running.filter_map(|(generation, instance)| Some((*generation, instance.engine?))).collect()
         };
         let given = |(generation, engine)| Some((generation, self.activator.signs_of_life(engine)?));
@@ -1623,7 +1677,7 @@ impl LazyEngine {
     fn join(&self, generation: EngineGeneration, owner: LeaseOwner, demand: EngineDemand) -> Option<HeldEngine> {
         let (key, instance) = {
             let instances = self.generations.instances();
-            let running = instances.get(&generation).filter(|instance| !instance.lost)?;
+            let running = instances.get(&generation).filter(|instance| instance.end.is_none())?;
             (Arc::new(running.key.clone()), running.generation)
         };
         let activation = self.activation(demand, crate::runtime::scope_of(&owner)).ok()?;
@@ -2051,7 +2105,14 @@ impl LazyEngine {
 
     /// The account changed: engines of the earlier one stop and requests made under it end.
     pub fn account_changed(&self, epoch: AccountEpoch) {
+        // At once: the engine of the next one may start before this one has ended, however it does.
+        let latest = self.generations.life().latest();
+        if let Some((generation, None)) = latest {
+            self.generations.note(Fact::LetGo(generation));
+        }
         self.account_epoch.store(epoch.get(), Ordering::SeqCst);
+        // It may go on for some seconds, but not with the credentials of whoever is gone.
+        self.refresh_models();
         self.registry.invalidate(&FenceChange::Account(epoch));
         self.turns().clear();
     }

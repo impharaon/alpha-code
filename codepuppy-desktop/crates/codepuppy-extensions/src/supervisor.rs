@@ -11,6 +11,8 @@
 //!   threshold quarantines it with [`TripReason::RepeatedCrashThreshold`].
 //! * A planned stop (restart, generation drain, user disable) never counts as a crash, and
 //!   attempts stopped as collateral of another package's failure are planned stops too.
+//! * An attempt the last run of the host left under way quarantines its package at once
+//!   ([`TripReason::IncompleteStart`]): that run went without ending its engine.
 //! * A quarantined package stays excluded from every later engine generation until the user
 //!   re-enables it or a new version replaces it.
 //! * Code that does not return holds up everything of its engine, which gives no sign of life any more.
@@ -29,6 +31,8 @@ use codepuppy_contracts::primitives::UtcTimestamp;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum TripReason {
     ImportCrash,
+    /// The host went while it was under way ([`HostCodeSupervisor::left_under_way`]).
+    IncompleteStart,
     UncaughtException,
     SidecarUnexpectedExit,
     HandshakeTimeout,
@@ -260,6 +264,11 @@ impl HostCodeSupervisor {
         if generation.planned || generation.failed {
             return Err(SupervisorError::GenerationUnavailable);
         }
+        self.import(command);
+        Ok(())
+    }
+
+    fn import(&mut self, command: BeginAttempt) {
         let import_deadline = after(command.started_at, self.policy.handshake_timeout_ms);
         self.attempts.insert(
             command.attempt_id,
@@ -272,7 +281,23 @@ impl HostCodeSupervisor {
                 active_since: None,
             },
         );
-        Ok(())
+    }
+
+    /// The attempts the last run of the host left under way, importing or not healthy yet. Of an engine it has end the
+    /// host says that this was planned ([`Self::planned_stop`]), so that run went without a word and nobody knows what
+    /// broke: their packages are held back like one that breaks while it is imported.
+    pub fn left_under_way(
+        &mut self,
+        attempts: impl IntoIterator<Item = BeginAttempt>,
+        now: UtcTimestamp,
+    ) -> Vec<SupervisorEvent> {
+        let mut events = Vec::new();
+        for left in attempts {
+            let attempt = left.attempt_id.clone();
+            self.import(left);
+            self.fail_attempt(attempt, TripReason::IncompleteStart, now, &mut events);
+        }
+        events
     }
 
     /// The plugin finished importing and setting up: `Importing → Active`.
@@ -305,11 +330,16 @@ impl HostCodeSupervisor {
         }
     }
 
-    /// A planned stop of a generation: every live attempt ends without penalty.
+    /// A planned stop of a generation: every live attempt ends without penalty, and until it has stopped it begins no
+    /// other, whether or not it had begun any so far.
     pub fn planned_stop(&mut self, generation: EngineGeneration) {
-        if let Some(record) = self.generations.get_mut(&generation) {
-            record.planned = true;
-        }
+        let unknown = GenerationRecord {
+            last_heartbeat: UtcTimestamp::from_epoch_millis(0),
+            beats: None,
+            planned: true,
+            failed: false,
+        };
+        self.generations.entry(generation).or_insert(unknown).planned = true;
         for record in self.attempts.values_mut() {
             if record.generation == generation && record.phase.live() {
                 record.phase = AttemptPhase::PlannedStop;

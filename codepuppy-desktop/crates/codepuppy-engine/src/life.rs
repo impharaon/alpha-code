@@ -74,8 +74,7 @@ pub enum Need {
     Turn,
 }
 
-/// What happened. A fact about an engine changes nothing any more once another was started, and nothing but
-/// [`Self::Missed`] does once it ended.
+/// What happened. A fact about an engine changes nothing any more once it ended or another was started.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Fact {
     /// Its start began. It reads what there is now.
@@ -104,9 +103,9 @@ pub enum Fact {
     Ended(EngineGeneration),
     /// None came up when one was to [come by itself](Next::BringBack).
     NotBroughtBack,
-    /// A chat ran on it as it ended, so another one is needed though nobody asks for it. One that ended without being
-    /// asked to is always missed.
-    Missed(EngineGeneration),
+    /// A chat ran on the one that is gone, so another one has to run though nobody asks for it. One that ended without
+    /// being asked to is always missed.
+    Missed,
     /// Nobody waits any more for what the one that is gone was at: the chats were removed.
     NotMissed,
     /// The computer goes to sleep.
@@ -269,9 +268,8 @@ impl Life {
             Fact::LetGo(generation) => self.ends(generation, End::Planned, now),
             Fact::Ended(generation) => self.ends(generation, End::Broke, now),
             Fact::NotBroughtBack => self.restarts.lost(now),
-            Fact::Missed(generation) => {
-                self.is_missed |= matches!(self.latest(), Some((last, Some(_))) if last == generation);
-            }
+            // The next one may be on its way already, and come to nothing.
+            Fact::Missed => self.is_missed |= !self.engine.as_ref().is_some_and(|engine| engine.stage == Stage::Runs),
             Fact::NotMissed => self.is_missed = false,
             Fact::Slept => self.is_asleep = true,
             Fact::Woke => self.wakes(now),
@@ -337,7 +335,7 @@ impl Life {
 
 /// The losses in a row: engines that ended by themselves, and starts nobody pressed for that came to nothing.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Restarts {
+struct Restarts {
     losses: usize,
     /// When the last of them was.
     last: Option<MonotonicInstant>,
@@ -347,8 +345,8 @@ pub struct Restarts {
 
 impl Restarts {
     /// An engine runs, whoever asked for it.
-    pub const fn runs(&mut self, now: MonotonicInstant) {
-        if self.have_failed() {
+    const fn runs(&mut self, now: MonotonicInstant) {
+        if self.losses > PAUSES.len() {
             // None was started any more by itself, so somebody asked for this one.
             self.losses = 0;
         }
@@ -356,7 +354,7 @@ impl Restarts {
     }
 
     /// The engine ended by itself, or did not start.
-    pub fn lost(&mut self, now: MonotonicInstant) {
+    fn lost(&mut self, now: MonotonicInstant) {
         if self.since.take().is_some_and(|since| has_passed(since, STEADY, now)) {
             self.losses = 0;
         }
@@ -370,16 +368,6 @@ impl Restarts {
         let Some(last) = self.last.filter(|_| self.losses > 0) else { return Some(Duration::ZERO) };
         let pause = PAUSES.get(self.losses - 1)?;
         Some(pause.saturating_sub(Duration::from_nanos(now.saturating_elapsed_since(last))))
-    }
-
-    /// Whether an engine that is needed at `now` may be started.
-    pub fn is_due(&self, now: MonotonicInstant) -> bool {
-        self.left(now).is_some_and(|left| left.is_zero())
-    }
-
-    /// Whether so many were lost in a row that none is started any more until somebody presses for one.
-    pub const fn have_failed(&self) -> bool {
-        self.losses > PAUSES.len()
     }
 }
 
@@ -509,8 +497,8 @@ mod tests {
             ("it broke", vec![(9, Ended(ONE))], End::Broke, AFTER_A_SECOND),
             ("it was unused, or the user quit", vec![(9, LetGo(ONE))], End::Planned, UntilUsed),
             ("it broke as it was to end", vec![(8, LetGo(ONE)), (9, Ended(ONE))], End::Planned, UntilUsed),
-            ("a chat ran on it", vec![(8, LetGo(ONE)), (9, Missed(ONE))], End::Planned, AT_ONCE),
-            ("it still ran when that was said", vec![(8, Missed(ONE)), (9, LetGo(ONE))], End::Planned, UntilUsed),
+            ("a chat ran on it", vec![(8, LetGo(ONE)), (9, Missed)], End::Planned, AT_ONCE),
+            ("it still ran when that was said", vec![(8, Missed), (9, LetGo(ONE))], End::Planned, UntilUsed),
             ("all chats were removed", vec![(8, Ended(ONE)), (9, NotMissed)], End::Broke, UntilUsed),
             ("nothing came from it", vec![hangs(), (9, Replaced(ONE))], End::Silent, AFTER_A_SECOND),
             ("signed out meanwhile", vec![hangs(), (9, LetGo(ONE))], End::Planned, UntilUsed),
@@ -564,8 +552,27 @@ mod tests {
             facts.into_iter().for_each(|fact| life.take(fact, at(10_000)));
             life.next(Nobody, at(10_000))
         };
-        assert_eq!(pressed([Starts(nth(7)), NotStarted(nth(7)), Missed(nth(7))]), GiveUp, "whoever pressed is told");
+        assert_eq!(pressed([Starts(nth(7)), NotStarted(nth(7)), Missed]), GiveUp, "whoever pressed is told");
         assert_eq!(pressed([Starts(nth(7)), Started(nth(7)), Ended(nth(7))]), AFTER_A_SECOND, "another row begins");
+    }
+
+    /// The host may hear only as the next one starts already that a chat ran on the one that is gone.
+    #[test]
+    fn a_chat_that_lost_its_engine_gets_another_until_one_runs() {
+        let table = [
+            ("the next one does not come up", vec![NotStarted(TWO)], AT_ONCE),
+            ("nobody waits for it any more", vec![LetGo(TWO)], AT_ONCE),
+            ("it runs", vec![Started(TWO), LetGo(TWO)], UntilUsed),
+            ("it runs and breaks", vec![Started(TWO), Ended(TWO)], AFTER_A_SECOND),
+        ];
+        let next = |facts: [Fact; 3], then: Vec<Fact>| {
+            while_one_runs(facts.into_iter().chain(then).map(|fact| (9, fact))).next(Nobody, at(9))
+        };
+        for (what, then, expected) in table {
+            assert_eq!(next([LetGo(ONE), Starts(TWO), Missed], then), expected, "{what}");
+        }
+        let late = next([LetGo(ONE), Starts(TWO), Started(TWO)], vec![Missed, LetGo(TWO)]);
+        assert_eq!(late, UntilUsed, "the one that ran has read the chat");
     }
 
     /// Two may be under way at once: the start of the next does not wait for the last word of the one before it.
@@ -583,7 +590,6 @@ mod tests {
             Replaced(ONE),
             LetGo(ONE),
             Ended(ONE),
-            Missed(ONE),
         ];
         for of_the_second in [vec![Starts(TWO)], vec![Starts(TWO), Started(TWO)], vec![Starts(TWO), LetGo(TWO)]] {
             let mut life = while_one_runs(of_the_second.clone().into_iter().map(|fact| (1, fact)));
@@ -617,43 +623,12 @@ mod tests {
     }
 
     #[test]
-    fn an_engine_that_keeps_ending_is_started_five_times_and_each_time_later() {
-        let mut restarts = Restarts::default();
-        assert!(restarts.is_due(at(9)), "nothing is wrong with one that was only let go of");
-        restarts.runs(at(10));
-        let mut now = 20;
-        for pause in [1, 2, 4, 8, 16] {
-            restarts.lost(at(now));
-            assert!(!restarts.have_failed());
-            assert!(!restarts.is_due(at(now + pause - 1)), "{pause} s after the end, not before");
-            assert!(restarts.is_due(at(now + pause)));
-            // It runs for a moment, or does not come up at all.
-            if pause < 4 {
-                restarts.runs(at(now + pause));
-            }
-            now += pause + 1;
-        }
-        restarts.lost(at(now));
-        assert!(restarts.have_failed());
-        assert!(!restarts.is_due(at(now + 9_999)), "none is started by itself any more");
-
-        restarts.runs(at(now + 10_000));
-        assert!(!restarts.have_failed(), "somebody pressed for one");
-        restarts.lost(at(now + 10_005));
-        assert!(restarts.is_due(at(now + 10_006)), "another row begins with the shortest pause");
-    }
-
-    #[test]
     fn an_engine_that_ran_for_a_minute_came_back() {
-        let mut restarts = Restarts::default();
-        restarts.runs(at(0));
-        restarts.lost(at(5));
-        restarts.runs(at(6));
-        restarts.lost(at(65));
-        assert!(!restarts.is_due(at(66)), "after 59 s it is the second in a row");
-        assert!(restarts.is_due(at(67)));
-        restarts.runs(at(67));
-        restarts.lost(at(127));
-        assert!(restarts.is_due(at(128)), "after 60 s it is the first again");
+        let after_the_second = |lost| {
+            let facts = [(5, Ended(ONE)), (6, Starts(TWO)), (6, Started(TWO)), (lost, Ended(TWO))];
+            while_one_runs(facts).next(Nobody, at(lost))
+        };
+        assert_eq!(after_the_second(65), BringBack(Duration::from_secs(2)), "after 59 s it is the second in a row");
+        assert_eq!(after_the_second(66), AFTER_A_SECOND, "after 60 s it is the first again");
     }
 }

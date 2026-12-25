@@ -1453,6 +1453,7 @@ fn package_roots(snapshot: &ExtensionRuntimeSnapshotStore) -> Option<PackageRoot
 const fn ledger_reason(reason: TripReason) -> HostCodeTripReason {
     match reason {
         TripReason::ImportCrash => HostCodeTripReason::LoadFailed,
+        TripReason::IncompleteStart => HostCodeTripReason::IncompleteStart,
         TripReason::HandshakeTimeout => HostCodeTripReason::StartupStall,
         TripReason::HeartbeatStall => HostCodeTripReason::HeartbeatLost,
         TripReason::UncaughtException | TripReason::SidecarUnexpectedExit | TripReason::RepeatedCrashThreshold => {
@@ -1464,9 +1465,8 @@ const fn ledger_reason(reason: TripReason) -> HostCodeTripReason {
 /// The supervisor's name for a trip the ledger recorded.
 const fn supervisor_reason(reason: HostCodeTripReason) -> TripReason {
     match reason {
-        HostCodeTripReason::LoadFailed | HostCodeTripReason::IncompleteStart | HostCodeTripReason::ReservedId => {
-            TripReason::ImportCrash
-        }
+        HostCodeTripReason::LoadFailed | HostCodeTripReason::ReservedId => TripReason::ImportCrash,
+        HostCodeTripReason::IncompleteStart => TripReason::IncompleteStart,
         HostCodeTripReason::StartupStall => TripReason::HandshakeTimeout,
         HostCodeTripReason::HeartbeatLost => TripReason::HeartbeatStall,
         HostCodeTripReason::EngineExit => TripReason::SidecarUnexpectedExit,
@@ -1477,7 +1477,8 @@ impl ExtensionsHost {
     /// Opens the ledger's runtime view: interrupted transactions are rolled back, quarantines the
     /// ledger recorded are restored, and every committed transaction republishes the runtime
     /// snapshot before it is finished. A ledger that could not be opened stays reported; nothing
-    /// pretends it is empty.
+    /// pretends it is empty. No engine runs yet, or any more, that began to load code of a package
+    /// by this ledger: what it has under way the last run of the application left behind.
     pub fn open(
         ledger: crate::composition::PackagesLedger,
         snapshot: ExtensionRuntimeSnapshotStore,
@@ -1829,7 +1830,7 @@ impl ExtensionsHost {
 
     /// Rolls back interrupted transactions and republishes-then-finishes committed ones. The
     /// startup pass also restores recorded quarantines and republishes the snapshot from the
-    /// recovered ledger first.
+    /// recovered ledger first, and then settles the loads that were left behind.
     fn recover(&mut self, now: UtcTimestamp, startup: bool) {
         let report = match &self.ledger {
             Ledger::Open(db) => db.recover_incomplete_transactions(now),
@@ -1845,12 +1846,16 @@ impl ExtensionsHost {
         self.recovery.aborted += report.aborted.len();
         let first_read = match &self.ledger {
             Ledger::Open(db) => self.read_committed(db).and_then(|committed| {
-                let quarantined = if startup { db.load_quarantined_packages()? } else { Vec::new() };
-                Ok((committed, quarantined))
+                let (quarantined, left) = if startup {
+                    (db.load_quarantined_packages()?, db.host_code_attempts_under_way()?)
+                } else {
+                    Default::default()
+                };
+                Ok((committed, quarantined, left))
             }),
             Ledger::NotCreated | Ledger::Unavailable(_) => return,
         };
-        let (committed, quarantined) = match first_read {
+        let (committed, quarantined, left) = match first_read {
             Ok(read) => read,
             Err(error) => {
                 // Nothing was read before to keep: the ledger is reported, never shown as empty.
@@ -1881,6 +1886,23 @@ impl ExtensionsHost {
                 self.recovery.republished += 1;
             }
         }
+        if !left.is_empty() {
+            self.settle_left(left, now);
+        }
+    }
+
+    /// The loads the last run of the application `left` under way. Of an engine it has end it records that this was
+    /// planned ([`Self::host_code_let_go`]), so it went without a word.
+    fn settle_left(&mut self, left: Vec<HostCodeAttemptRecord>, now: UtcTimestamp) {
+        let begun = left.iter().map(|load| BeginAttempt {
+            attempt_id: load.attempt.clone(),
+            package_id: load.package.id.clone(),
+            generation: load.generation,
+            started_at: load.started_at,
+        });
+        let events = self.supervisor.left_under_way(begun, now);
+        self.attempts.extend(left.into_iter().map(|load| (load.attempt.clone(), load)));
+        self.record(&events, now, None);
     }
 
     pub const fn recovery(&self) -> LedgerRecovery {
@@ -2247,6 +2269,16 @@ impl ExtensionsHost {
     /// stops loading the package now and after a restart.
     pub fn host_code_crashed(&mut self, report: &CrashReport, clock: &dyn ClockPort) -> Vec<SupervisorEvent> {
         self.record_crash(report, clock, None)
+    }
+
+    /// The host has the engine of `generation` end: that is how the loads end that are still in it.
+    pub(super) fn host_code_let_go(&mut self, generation: EngineGeneration) {
+        self.supervisor.planned_stop(generation);
+        let of_it = self.attempts.iter().filter(|(_, load)| load.generation == generation);
+        let loads: Vec<HostCodeAttemptId> = of_it.map(|(load, _)| load.clone()).collect();
+        for load in loads {
+            self.record_phase(&load, HostCodePhase::PlannedStop).ok();
+        }
     }
 
     /// The computer goes to sleep: the code of a package is not held to what it does not do meanwhile.

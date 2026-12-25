@@ -39,7 +39,6 @@ pub use connection::{
     OpenError, SessionLine, SignInRefusal, SignInState, StopAuthority, ToolRulesError, ToolRulesOf,
 };
 pub use instructions::{SessionCapabilities, factory_commands, plan_instructions};
-pub use life::Restarts;
 pub use managed::{
     EngineLost, EngineStreamChannel, ManagedEngineProcess, ManagedEngineSpec, ManagedEngineSupervisor, ManagedLimits,
     ManagedNodeRuntime, PendingReply, PublishedUnattended, SidecarCall, SidecarHost, SidecarReply, StartError,

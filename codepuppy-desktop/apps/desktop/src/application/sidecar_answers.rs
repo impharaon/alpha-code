@@ -572,19 +572,22 @@ impl SidecarAnswers {
         written
     }
 
+    /// The host has the engine of `generation` end. Whatever becomes of what it had loaded of the packages, none of
+    /// them is to blame.
+    pub fn engine_let_go(&self, generation: EngineGeneration) {
+        // A clear takes what is recorded about it along.
+        if let Some(admitted) = self.admit() {
+            self.extensions(&admitted, |host| host.host_code_let_go(generation));
+        }
+    }
+
     /// The engine of `generation` ended without being asked to. What it had loaded of the packages
     /// may have brought it down, and one that keeps doing so is not loaded again.
     pub fn engine_broke(&self, generation: EngineGeneration, reason: TripReason) {
         // While the data root is cleared there is nothing of a package left to find.
-        if let Some(admitted) = self.admit() {
-            self.engine_broke_admitted(&admitted, generation, reason);
-        }
-    }
-
-    /// [`Self::engine_broke`] for an end that was admitted as it was heard of.
-    pub fn engine_broke_admitted(&self, admitted: &AdmittedAnswer, generation: EngineGeneration, reason: TripReason) {
+        let Some(admitted) = self.admit() else { return };
         let report = CrashReport { generation, attempt: None, reason };
-        if self.extensions(admitted, |host| host.host_code_crashed(&report, self.clock.as_ref())).is_some() {
+        if self.extensions(&admitted, |host| host.host_code_crashed(&report, self.clock.as_ref())).is_some() {
             self.notes.extensions.store(true, Ordering::SeqCst);
         }
     }

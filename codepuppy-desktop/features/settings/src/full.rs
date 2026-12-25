@@ -118,6 +118,28 @@ pub struct CapabilityDocumentView {
     pub text: String,
     /// Why what is stored has no effect or cannot be shown.
     pub problem: Option<CapabilityProblemView>,
+    /// Where the window's text and another change of the document meet.
+    pub clashes: Vec<ClashView>,
+}
+
+/// A place of the capability document that was changed elsewhere and in the window.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ClashView {
+    /// The entries down to it; empty for what stands in none.
+    pub place: String,
+    pub stored: Option<String>,
+    pub typed: Option<String>,
+}
+
+impl ClashView {
+    /// The place, and under it what is stored and what was typed, as a comparison of files writes them.
+    pub(crate) fn lines(&self) -> impl Iterator<Item = String> {
+        let marked = |mark: char, text: &Option<String>| -> Vec<String> {
+            text.iter().flat_map(|text| text.lines()).map(|line| format!("{mark} {line}")).collect()
+        };
+        let place = (!self.place.is_empty()).then(|| self.place.clone());
+        place.into_iter().chain(marked('-', &self.stored)).chain(marked('+', &self.typed))
+    }
 }
 
 /// What is wrong with the stored capability document.

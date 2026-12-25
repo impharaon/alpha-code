@@ -44,6 +44,7 @@ use codepuppy_ui::{I18nCatalog, Locale, Message, Node, action_list_key};
 use entrypoints::*;
 use feature_conversation::{ApprovalAnswer, COMPOSER, FeatureAction};
 use feature_customization::{FeatureAction as CustomizationAction, ItemRef};
+use feature_settings::CAPABILITY_CLASHES;
 use feature_workspace::WorkspaceTab;
 use packages::pid;
 use production::account_of;
@@ -357,8 +358,8 @@ fn a_capability_configuration_that_cannot_be_shown_names_its_file_and_the_reason
     assert!(element(&rt, CAPABILITY_FILE).is_none());
 }
 
-/// Broken by hand while a window was typing: its text is not written over that, and it hears that the
-/// configuration changed. Saving once more is its decision.
+/// Broken by hand while a window was typing: its text is not written over that, and the page shows what is
+/// there now. Saving once more is its decision.
 #[test]
 fn a_capability_configuration_broken_meanwhile_is_a_change_elsewhere_and_no_unreadable_file() {
     let world = World::new("reasons-capability-meanwhile");
@@ -372,8 +373,10 @@ fn a_capability_configuration_broken_meanwhile_is_a_change_elsewhere_and_no_unre
     write(&path, br#"{"mcp":"#);
     press(&mut rt, "settings/capability-save");
     until(&mut rt, "the refusal", |rt| says(rt, "settings/error").is_some());
-    assert_eq!(says(&rt, "settings/error"), Some(Message::SettingsErrorRevisionConflict.key()));
+    assert_eq!(says(&rt, "settings/error"), Some(Message::SettingsCapabilityClash.key()));
     assert_eq!(std::fs::read(&path).unwrap(), br#"{"mcp":"#);
+    let Some(Node::Code { text, .. }) = node(&rt, CAPABILITY_CLASHES) else { panic!("nothing to compare") };
+    assert_eq!((text.as_str(), value(&rt, CAPABILITY).as_str()), (r#"- {"mcp":"#, r#"{"permission":"ask"}"#));
     press(&mut rt, "settings/capability-save");
     until(&mut rt, "the save", |rt| says(rt, "settings/error").is_none());
     assert_eq!(std::fs::read(&path).unwrap(), br#"{"permission":"ask"}"#);

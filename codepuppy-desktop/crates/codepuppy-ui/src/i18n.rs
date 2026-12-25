@@ -500,6 +500,10 @@ messages! {
         zh: "能力配置格式有误，没有保存，请修正格式后再保存",
         en: "The capability configuration has an invalid format and wasn’t saved. Correct the format and save it again."
     }
+    SettingsCapabilityClash = "settings.capability.clash" {
+        zh: "同一处已在别处改动，没有保存，请比较已保存的（-）和你的（+）后再保存",
+        en: "The same place was changed elsewhere, so nothing was saved. Compare what is stored (-) with yours (+), then save again."
+    }
     SettingsCapabilityNoPlugins = "settings.capability.no-plugins" {
         zh: "这里不能新增插件，没有保存，请去掉新增的插件后再保存",
         en: "Plugins can’t be added here, so nothing was saved. Take out the added plugin and save again."

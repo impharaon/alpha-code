@@ -1,10 +1,10 @@
 //! 工具与网络: what the assistant may use, and what the user allowed for good.
 
 use codepuppy_ui::components::{Button, SettingGroup};
-use codepuppy_ui::{ActionListButton, Message, Node, nodes};
+use codepuppy_ui::{ActionListButton, CodeFace, Message, Node, nodes};
 
 use crate::full::{
-    CapabilityDocumentStatus, CapabilityDocumentView, CapabilityProblemView, FeatureAction, SavedRuleView,
+    CapabilityDocumentStatus, CapabilityDocumentView, CapabilityProblemView, ClashView, FeatureAction, SavedRuleView,
     SettingsTextField, ViewProps, text_field,
 };
 
@@ -19,6 +19,8 @@ const REVOKE_BUTTON: ActionListButton = ActionListButton { part: "revoke", messa
 /// Says that this system has no sandbox, whatever tier a chat is in.
 pub const NO_OS_SANDBOX: &str = "settings/no-os-sandbox";
 const CAPABILITY_SAVE: &str = "settings.capability.apply";
+/// What is stored and what was typed, where a save met another change of the document.
+pub const CAPABILITY_CLASHES: &str = "settings/capability-clashes";
 
 pub(super) fn contents() -> Vec<Message> {
     vec![Message::ApprovalAllowAlways, Message::SettingsCapabilityLabel]
@@ -52,6 +54,10 @@ fn capability(props: &ViewProps, document: &CapabilityDocumentView) -> SettingGr
     }
     let label = Message::SettingsCapabilityLabel;
     parts.push(text_field(props, SettingsTextField::Capability, label, label));
+    if !document.clashes.is_empty() {
+        let lines: Vec<_> = document.clashes.iter().flat_map(ClashView::lines).collect();
+        parts.push(Node::Code { key: CAPABILITY_CLASHES, face: CodeFace::Code, text: lines.join("\n") });
+    }
     let save = Button::new("settings/capability-save", Message::SettingsCapabilityApply)
         .sm()
         .press(CAPABILITY_SAVE)

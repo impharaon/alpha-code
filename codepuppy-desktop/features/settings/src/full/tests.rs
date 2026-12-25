@@ -17,7 +17,7 @@ use codepuppy_ui::{
 };
 
 use super::*;
-use crate::{DocumentHealth, NO_OS_SANDBOX, SAVED_RULES, ShortcutProblem, shortcut_taken_by};
+use crate::{CAPABILITY_CLASHES, DocumentHealth, NO_OS_SANDBOX, SAVED_RULES, ShortcutProblem, shortcut_taken_by};
 
 /// The hint beside the folders that were allowed for good.
 const FOLDER_RULE_HINT: &str = "settings/folder-rule-hint";
@@ -86,6 +86,7 @@ fn props(section: SettingsSectionTab) -> ViewProps {
             status: CapabilityDocumentStatus::Edited,
             text: String::from("{\n  // 我的服务\n  \"permission\": \"ask\"\n}\n"),
             problem: None,
+            clashes: Vec::new(),
         }),
         saved_rules: vec![rule("shell", "cargo test"), rule("external_directory", "/Users/a/图/*")],
         os_sandbox: false,
@@ -900,6 +901,19 @@ fn the_capability_document_saves_only_a_changed_text_and_says_what_is_wrong_with
     assert!(matches!(reason, Some(Node::Alert { message: "settings.capability.no-text", .. })), "{reason:?}");
     assert!(matches!(tree.find("settings/capability-file"), Some(Node::Text { text, .. }) if *text == file));
     assert!(!format!("{props:?}").contains("我的服务"), "a printed page shows none of the document");
+    // What a save met is shown under the text: what is stored, and what was typed.
+    let clash = |place: &str, stored: &str, typed: Option<&str>| ClashView {
+        place: String::from(place),
+        stored: Some(String::from(stored)),
+        typed: typed.map(String::from),
+    };
+    assert!(view(&props).find(CAPABILITY_CLASHES).is_none());
+    let address = clash("mcp.servers.docs.url", "\"https://a\"", Some("\"https://b\""));
+    props.capability.as_mut().unwrap().clashes = vec![address, clash("", "// 备注\n// 我的服务", None)];
+    let tree = view(&props);
+    let Some(Node::Code { text, .. }) = tree.find(CAPABILITY_CLASHES) else { panic!("{tree:?}") };
+    assert_eq!(text, "mcp.servers.docs.url\n- \"https://a\"\n+ \"https://b\"\n- // 备注\n- // 我的服务");
+    assert!(!format!("{props:?}").contains("我的服务"), "a printed page shows none of it either");
     // A page without an editor offers none.
     props.capability = None;
     assert!(view(&props).find("settings/capability-text").is_none());
@@ -918,6 +932,11 @@ fn nothing_in_any_section_leaves_the_side_of_the_window_at_any_font_size() {
             reason: Message::SettingsCapabilityBroken,
             file: format!("/Users/someone{}/capability", "/a folder with a long name".repeat(9)),
         });
+        props.capability.as_mut().unwrap().clashes = vec![ClashView {
+            place: String::from("mcp.servers.docs.url"),
+            stored: Some(format!("\"https://example.com{}\"", "/part".repeat(60))),
+            typed: None,
+        }];
         for locale in [Locale::ZhCn, Locale::EnUs] {
             for font_size in [8, 14, 72] {
                 let rt = runtime_at(view(&props), locale, font_size);

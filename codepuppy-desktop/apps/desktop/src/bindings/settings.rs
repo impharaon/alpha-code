@@ -10,14 +10,14 @@ use codepuppy_contracts::settings::{CodePuppySettings, SettingsAuthority};
 use codepuppy_models::{Snapshot as ModelsSnapshot, preferred_model_ref};
 use codepuppy_platform::system::editors::EDITORS;
 use codepuppy_settings::{
-    CapabilityDocument, CapabilityEditError, DocumentState, DomainError as SettingsError, SettingsService,
-    Snapshot as SettingsSnapshot,
+    CapabilityDocument, CapabilityEditError, ClashingPlace, DocumentState, DomainError as SettingsError,
+    SettingsService, Snapshot as SettingsSnapshot,
 };
 use codepuppy_ui::host::KeyPlatform;
 use codepuppy_ui::{I18nCatalog, Locale, Message, ShortcutReport, ThemeChoice};
 use feature_settings::new_chat::{ModelOption, NewChatModel};
 use feature_settings::{
-    CapabilityDocumentStatus, CapabilityDocumentView, CapabilityProblemView, DocumentHealth, EditorChoice,
+    CapabilityDocumentStatus, CapabilityDocumentView, CapabilityProblemView, ClashView, DocumentHealth, EditorChoice,
     FeatureAction as SettingsAction, MemoryCandidateView, MemoryProjectionStatus, MemoryProjectionView, ProblemView,
     RowSave, SavedRuleView, SettingsSectionTab, SettingsTextField, ShortcutRecording, StartedView, VersionView,
     ViewProps as SettingsProps,
@@ -146,11 +146,12 @@ pub struct WindowSettings {
 }
 
 /// The capability document in `file` as one window shows it: `stored` as last read, and the window's own
-/// `typed` text, which may be on its way to the disk.
+/// `typed` text, which may be on its way to the disk or say something else in `clashes`.
 pub fn capability_view(
     stored: &Result<CapabilityDocument, CapabilityEditError>,
     typed: Option<&String>,
     saving: bool,
+    clashes: &[ClashingPlace],
     file: &Path,
 ) -> CapabilityDocumentView {
     let problem = |reason| Some(CapabilityProblemView { reason, file: file.display().to_string() });
@@ -158,7 +159,8 @@ pub fn capability_view(
         Ok(stored) => stored,
         Err(error) => {
             let (status, text) = (CapabilityDocumentStatus::Unavailable, String::new());
-            return CapabilityDocumentView { status, text, problem: problem(status::capability_error(error)) };
+            let problem = problem(status::capability_error(error));
+            return CapabilityDocumentView { status, text, problem, clashes: Vec::new() };
         }
     };
     let text = typed.unwrap_or(&stored.text).clone();
@@ -171,7 +173,13 @@ pub fn capability_view(
     };
     // It is the text of this page that mends it.
     let problem = if stored.is_usable { None } else { problem(Message::SettingsCapabilityBroken) };
-    CapabilityDocumentView { status, text, problem }
+    // Taken back to what is stored, the text meets nothing.
+    let clashes = clashes.iter().filter(|_| status == CapabilityDocumentStatus::Edited).map(|place| ClashView {
+        place: place.name.clone(),
+        stored: place.stored.clone(),
+        typed: place.typed.clone(),
+    });
+    CapabilityDocumentView { status, text, problem, clashes: clashes.collect() }
 }
 
 /// What the page says of the export of the logs; `downloads` is the folder the words have a name for.

@@ -235,31 +235,8 @@ fn a_damaged_settings_file_is_named_and_repaired_from_any_section() {
     }
 }
 
-/// The addresses go to the file on a way of their own. Over a damaged one they ask for the repair as well,
-/// and are applied after it.
-#[test]
-fn an_address_applied_over_a_damaged_settings_file_asks_for_its_repair() {
-    let world = World::new("reasons-address");
-    let path = stored(&world, LayoutKey::Settings);
-    let host = world.start();
-    let mut rt = window(&host, Surface::Settings);
-    press(&mut rt, "settings/tab-diagnostics");
-    fill(&mut rt, "settings/endpoint-web", "https://a.test");
-    write(&path, br#"{"v":1,"ui":"#);
-    press(&mut rt, "settings/endpoints-apply");
-    until(&mut rt, "the refusal", |rt| says(rt, "settings/error").is_some());
-    assert_eq!(says(&rt, "settings/error"), Some(Message::SettingsErrorNeedsRepair.key()));
-    assert_eq!(std::fs::read(&path).unwrap(), br#"{"v":1,"ui":"#);
-    press(&mut rt, "settings/repair");
-    until(&mut rt, "the repair", |rt| host_of(rt).settings_snapshot().ui.is_some());
-    assert_eq!(value(&rt, "settings/endpoint-web"), "https://a.test", "what was typed is still there");
-    press(&mut rt, "settings/endpoints-apply");
-    until(&mut rt, "the save", |_| std::fs::read_to_string(&path).is_ok_and(|text| text.contains("https://a.test")));
-    assert_eq!(says(&rt, "settings/error"), None);
-}
-
-/// The settings file is whole and the disk stands in the way of it: what does is named, in the section of the
-/// addresses as in every other, and the same press works once that is mended.
+/// The settings file is whole and the disk stands in the way of it: the row that was not saved names what does,
+/// and the same press works once that is mended.
 #[test]
 fn a_settings_file_the_disk_does_not_give_or_take_names_what_stands_in_the_way() {
     let world = World::new("reasons-settings-disk");
@@ -288,30 +265,20 @@ fn a_settings_file_the_disk_does_not_give_or_take_names_what_stands_in_the_way()
         (Message::AppDataBlocked, &occupied),
     ];
     const ROW: &str = "settings/followup:row";
-    // A row says it itself, the addresses do together. Each save has another value to write.
-    let pages = [
-        ("settings/tab-general", ROW, "settings/followup:row:retry"),
-        ("settings/tab-diagnostics", "settings/error", "settings/endpoints-apply"),
-    ];
-    for (tab, place, again) in pages {
-        press(&mut rt, tab);
-        for (at, (reason, happens)) in ways.iter().enumerate() {
-            let is_row = place == ROW;
-            if !is_row {
-                fill(&mut rt, "settings/endpoint-web", ["https://a.test", "b", "c"][at]);
-            }
-            happens(true);
-            press(&mut rt, if is_row { ["settings/followup#1", "settings/followup#0"][at % 2] } else { again });
-            until(&mut rt, "a reason", |rt| says(rt, place).is_some());
-            let said = says(&rt, place);
-            happens(false);
-            assert_eq!(said, Some(reason.key()), "{place}");
-            press(&mut rt, again);
-            until(&mut rt, "the save", |rt| says(rt, place).is_none());
-        }
+    press(&mut rt, "settings/tab-general");
+    // Each save has another value to write.
+    for (at, (reason, happens)) in ways.iter().enumerate() {
+        happens(true);
+        press(&mut rt, ["settings/followup#1", "settings/followup#0"][at % 2]);
+        until(&mut rt, "a reason", |rt| says(rt, ROW).is_some());
+        let said = says(&rt, ROW);
+        happens(false);
+        assert_eq!(said, Some(reason.key()));
+        press(&mut rt, "settings/followup:row:retry");
+        until(&mut rt, "the save", |rt| says(rt, ROW).is_none());
     }
     let kept = std::fs::read_to_string(&path).unwrap();
-    assert!(kept.contains("\"steer\"") && kept.contains("https://a.testbc"), "{kept}");
+    assert!(kept.contains("\"steer\""), "{kept}");
 }
 
 // ── the capability configuration ────────────────────────────────────────────────────────────

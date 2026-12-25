@@ -852,11 +852,9 @@ impl DesktopHost {
             }
             AutomationAction::CancelRun(run) => {
                 let press = Press::Stop(run.clone());
-                let cancel = AutomationJob::pressed(window, press, move |host, ids, clock| {
-                    host.cancel(&run, ids, clock).map(|_| ())
-                });
-                let ask = EngineAsk::AtWork(ActivationPolicy::OnDemand, ActivationReason::UserAction);
-                begun = core.automation_engine_job(cancel, ask);
+                begun = core.automation_job(AutomationJob::pressed(window, press, move |host, ids, clock| {
+                    host.stop(&run, ids, clock).map(|_| ())
+                }));
             }
             AutomationAction::ShowResult(RunRef::Here(run)) => begun = core.open_run_report(window, &run),
             AutomationAction::ShowResult(RunRef::InCloud(job)) => begun = core.open_cloud_files(window, &job),
@@ -3352,6 +3350,34 @@ mod tests {
         let feature_automation::PageView::Task(shown) = page else { panic!("{page:?}") };
         let run = &shown.runs.rows[0];
         assert_eq!((run.has_chat, run.time.as_str(), shown.remark.as_ref()), (false, "", None));
+    }
+
+    /// The engine has the prompt, and nobody answers for it as the user stops the run. What was wanted last counts
+    /// as soon as somebody does, also after a restart: it is withdrawn and never begins.
+    #[test]
+    fn a_run_that_is_stopped_while_nobody_answers_for_it_never_begins() {
+        for restarts in [false, true] {
+            let world = World::new(&format!("stopped-unheard-{restarts}")).with_hourly();
+            let mut host = world.start();
+            let (window, mut rt) = open(&host);
+            world.inbox().lose(Loss::StageReceipt);
+            world.clock.advance_millis(HOUR);
+            drive(&host, "the run on record", |host| !runs(host).is_empty());
+            rest(&host);
+            press(&mut rt, "automation/stop-run");
+            rest(&host);
+            assert!(!has_ended(&host), "nobody said that it ended");
+            assert!(reads(&mut rt, "正在停止，等待原运行确认结束"), "{:?}", host.job_error(window));
+            if restarts {
+                host.shutdown(PATIENCE);
+                drop((rt, host));
+                host = world.start_for_schedule();
+            }
+            world.inbox().unreachable.store(0, Ordering::SeqCst);
+            world.pass(FOLLOW_EVERY);
+            drive(&host, "the end", |host| has_ended(host) || runs_now(host));
+            assert_eq!((only_run(&host).phase, world.inbox().counts()), (RunPhase::Cancelled, (1, 0, 0)));
+        }
     }
 
     /// The user takes the folder back while the engine is asked about the run. That is on record at once, and the

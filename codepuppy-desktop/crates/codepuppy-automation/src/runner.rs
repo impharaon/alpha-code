@@ -327,6 +327,9 @@ pub struct RunRecord {
     pub project: Option<CanonicalDirectory>,
     pub staged: StagedPromptRef,
     pub phase: RunPhase,
+    /// The user wants it to end. It takes no step any more but the one that ends it, whoever hears of that when.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stop_wanted: bool,
     pub started_at: UtcTimestamp,
     pub updated_at: UtcTimestamp,
     /// The cloud jobs it started, oldest first.
@@ -800,6 +803,7 @@ impl AutomationService {
                     message_id: ctx.ids.mint_message_id()?,
                 },
                 phase: RunPhase::Failed { reason },
+                stop_wanted: false,
                 waited_for_engine: false,
                 was_sent: false,
                 project: None,
@@ -851,6 +855,7 @@ impl AutomationService {
                 (_, true) => RunPhase::WaitsForEngine,
                 _ => RunPhase::PendingStage,
             },
+            stop_wanted: false,
             started_at: now,
             updated_at: now,
             cloud_jobs: Vec::new(),
@@ -975,29 +980,30 @@ impl AutomationService {
         Ok(self.phase_of(run_id))
     }
 
-    /// Stops a run: withdraws the staged item or stops its turn, then reads where it stands. A run
-    /// that only waits for its cloud jobs stops waiting; the jobs keep their own state.
-    pub fn cancel(&mut self, run_id: &AutomationRunId, ctx: &AutomationContext<'_>) -> Result<RunPhase, DomainError> {
-        let run = self.run(run_id).ok_or(DomainError::UnknownRun)?;
+    /// The user wants a run to end, which is on record before anybody is asked for it: [`Self::follow`] ends one
+    /// that was sent, however long nobody answers for it. One that was not is over at once.
+    pub fn stop(&mut self, run_id: &AutomationRunId, ctx: &AutomationContext<'_>) -> Result<RunPhase, DomainError> {
+        let run = self.document.runs.iter_mut().find(|run| &run.run_id == run_id).ok_or(DomainError::UnknownRun)?;
         if run.phase.is_terminal() {
             return Err(DomainError::InvalidState);
         }
         if run.phase == RunPhase::WaitsForEngine {
             self.set_phase(run_id, RunPhase::Cancelled, ctx);
-            return Ok(RunPhase::Cancelled);
-        }
-        let staged = run.staged.clone();
-        let waits = run.waits_for_cloud(&BTreeSet::new());
-        // The receipt does not decide; the probe does.
-        let _ = ctx.engine.cancel(&staged);
-        match ctx.engine.probe(&staged) {
-            StagedProbe::Absent => self.set_phase(run_id, RunPhase::Cancelled, ctx),
-            StagedProbe::Finished { outcome: TurnOutcome::Completed { .. }, .. } if waits => {
-                self.set_phase(run_id, RunPhase::Cancelled, ctx);
-            }
-            probe => self.apply_probe(run_id, probe, &BTreeSet::new(), ctx),
+        } else {
+            run.stop_wanted = true;
+            // What cannot be written now counts all the same, and is written with the next change.
+            self.persist(ctx).ok();
         }
         Ok(self.phase_of(run_id))
+    }
+
+    /// Withdraws the staged item of a run or stops its turn, then reads where it stands; it ended `as_what`. A
+    /// run that only waits for its cloud jobs stops waiting; the jobs keep their own state.
+    fn withdraw(&mut self, run_id: &AutomationRunId, as_what: RunPhase, ctx: &AutomationContext<'_>) {
+        let Some(staged) = self.run(run_id).map(|run| run.staged.clone()) else { return };
+        // The receipt does not decide; the probe does.
+        let _ = ctx.engine.cancel(&staged);
+        self.take_in(run_id, ctx.engine.probe(&staged), Some(as_what), &BTreeSet::new(), ctx);
     }
 
     /// Startup pass: probes every unfinished run read-only and records what the engine holds.
@@ -1011,21 +1017,20 @@ impl AutomationService {
     /// Looks up every unfinished run by its original ids and records where it stands. A run whose
     /// item the engine says still waits as `queue` gets the one step it lacks, the switch to `steer`;
     /// a run nobody answered for stays as recorded and gets nothing. Nothing is ever staged here. A
-    /// cloud job in `abandoned` is not waited for any more. A run whose task was removed is stopped
-    /// instead.
+    /// cloud job in `abandoned` is not waited for any more. A run nobody wants any more is ended instead.
     ///
     /// An engine that took the place of another one is told here which runs are unattended, and
     /// nothing is steered on one that does not confirm it.
     pub fn follow(&mut self, abandoned: &BTreeSet<CloudJobId>, ctx: &AutomationContext<'_>) -> Vec<RecoveredRun> {
         // A state that still cannot be written stays marked as unsaved.
         self.flush(ctx).ok();
-        for run_id in self.unfinished_of_deleted() {
-            // One the engine does not answer for now is stopped the next time.
-            self.cancel(&run_id, ctx).ok();
+        for run_id in self.unfinished_unwanted() {
+            // One the engine does not answer for now is ended the next time.
+            self.withdraw(&run_id, RunPhase::Cancelled, ctx);
         }
         let mut looked_up = self.look_up_unfinished(abandoned, ctx);
-        let deleted = self.unfinished_of_deleted();
-        looked_up.retain(|(run, _)| !deleted.contains(&run.run_id));
+        let unwanted = self.unfinished_unwanted();
+        looked_up.retain(|(run, _)| !unwanted.contains(&run.run_id));
         self.stop_overlong(&mut looked_up, ctx);
         if !looked_up.iter().any(|(_, standing)| *standing == Standing::Queued) {
             self.tell_unattended(ctx);
@@ -1052,9 +1057,7 @@ impl AutomationService {
                 continue;
             }
             // One the engine does not answer for now is stopped the next time.
-            if self.cancel(&run.run_id, ctx) == Ok(RunPhase::Cancelled) {
-                self.set_phase(&run.run_id, RunPhase::Failed { reason: RunFailureReason::TooLong }, ctx);
-            }
+            self.withdraw(&run.run_id, RunPhase::Failed { reason: RunFailureReason::TooLong }, ctx);
             run.phase = self.phase_of(&run.run_id);
         }
     }
@@ -1071,9 +1074,14 @@ impl AutomationService {
         ctx.unattended.tell(&self.unattended());
     }
 
-    fn unfinished_of_deleted(&self) -> Vec<AutomationRunId> {
+    /// Whether nobody wants `run` any more: the user stopped it or removed its task.
+    fn is_unwanted(&self, run: &RunRecord) -> bool {
+        run.stop_wanted || self.task(&run.automation).is_none()
+    }
+
+    fn unfinished_unwanted(&self) -> Vec<AutomationRunId> {
         let unfinished = self.document.runs.iter().filter(|run| !run.phase.is_terminal());
-        unfinished.filter(|run| self.task(&run.automation).is_none()).map(|run| run.run_id.clone()).collect()
+        unfinished.filter(|run| self.is_unwanted(run)).map(|run| run.run_id.clone()).collect()
     }
 
     /// Records what the cloud reported about a job the run of `session` started. A job that ended
@@ -1256,7 +1264,8 @@ impl AutomationService {
     /// does not know the run as unattended nothing is switched, and the run stays staged; that is as
     /// true of one that took the place of the first between the two switches.
     fn steer(&mut self, run_id: &AutomationRunId, ctx: &AutomationContext<'_>) {
-        let Some(staged) = self.run(run_id).map(|run| run.staged.clone()) else { return };
+        let wanted = self.run(run_id).filter(|run| !self.is_unwanted(run));
+        let Some(staged) = wanted.map(|run| run.staged.clone()) else { return };
         let Some(engine) = ctx.unattended.confirm(&self.unattended()) else { return };
         let _ = engine.steer(&staged);
         let mut probe = ctx.engine.probe(&staged);
@@ -1274,8 +1283,31 @@ impl AutomationService {
         abandoned: &BTreeSet<CloudJobId>,
         ctx: &AutomationContext<'_>,
     ) {
+        let stopped = self.run(run_id).filter(|run| self.is_unwanted(run)).map(|_| RunPhase::Cancelled);
+        self.take_in(run_id, probe, stopped, abandoned, ctx);
+    }
+
+    /// Records what `probe` says of a run. One that is over without an end of its own ended as `stopped`, when it
+    /// was to be stopped.
+    fn take_in(
+        &mut self,
+        run_id: &AutomationRunId,
+        probe: StagedProbe,
+        stopped: Option<RunPhase>,
+        abandoned: &BTreeSet<CloudJobId>,
+        ctx: &AutomationContext<'_>,
+    ) {
         let Some(run) = self.run(run_id) else { return };
         let session_id = run.staged.session_id.clone();
+        let is_stopped = match &probe {
+            StagedProbe::Absent | StagedProbe::Finished { outcome: TurnOutcome::Cancelled, .. } => true,
+            StagedProbe::Finished { outcome: TurnOutcome::Completed { .. }, .. } => run.waits_for_cloud(abandoned),
+            _ => false,
+        };
+        if let Some(stopped) = stopped.filter(|_| is_stopped) {
+            self.set_phase(run_id, stopped, ctx);
+            return;
+        }
         let next = match (probe, &run.phase) {
             (StagedProbe::Unreachable { .. }, _) => return,
             (StagedProbe::Absent, RunPhase::PendingStage) => RunPhase::Failed { reason: RunFailureReason::NotAdmitted },

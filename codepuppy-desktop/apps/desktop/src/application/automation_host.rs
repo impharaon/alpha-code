@@ -928,15 +928,17 @@ impl AutomationHost {
         phase
     }
 
-    pub fn cancel(
+    pub fn stop(
         &mut self,
         run: &AutomationRunId,
         ids: &dyn IdMintPort,
         clock: &dyn ClockPort,
     ) -> Result<RunPhase, AutomationError> {
-        let phase = self.with(true, ids, clock, |service, ctx| service.cancel(run, ctx));
-        self.close_ended(ids, clock);
-        phase
+        let phase = self.with(false, ids, clock, |service, ctx| service.stop(run, ctx))?;
+        let mut watched = self.watch.watched();
+        // Whoever has it is asked at once, also when nobody answered a moment ago.
+        (watched.followed, watched.failed) = (None, None);
+        Ok(phase)
     }
 
     /// The report of a finished run, to open read-only; reopening never runs anything again.

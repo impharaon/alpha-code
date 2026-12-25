@@ -3,7 +3,9 @@
 use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
 
-use codepuppy_contracts::entities::{CanonicalDirectory, CloudJobId, PreviewResourceRef, SessionId, WorkspaceId};
+use codepuppy_contracts::entities::{
+    AutomationRunId, CanonicalDirectory, CloudJobId, PreviewResourceRef, SessionId, WorkspaceId,
+};
 use codepuppy_contracts::models::{EngineModelRef, ModelId, ProviderId};
 use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::primitives::{MutationFailure, UtcTimestamp};
@@ -55,7 +57,14 @@ fn service_with(harness: &Harness, task: AutomationTask) -> AutomationService {
     service
 }
 
-fn started(outcome: &BeginOutcome) -> (&codepuppy_contracts::entities::AutomationRunId, &RunPhase) {
+/// The user stops the run, and whoever has it is asked for that.
+fn stopped(service: &mut AutomationService, run: &AutomationRunId, harness: &Harness) -> RunPhase {
+    service.stop(run, &harness.ctx()).unwrap();
+    service.follow(&BTreeSet::new(), &harness.ctx());
+    service.run(run).unwrap().phase.clone()
+}
+
+fn started(outcome: &BeginOutcome) -> (&AutomationRunId, &RunPhase) {
     match outcome {
         BeginOutcome::Started { run_id, phase } => (run_id, phase),
         BeginOutcome::Duplicate { .. } => panic!("expected a new run, got {outcome:?}"),
@@ -234,7 +243,7 @@ fn a_run_steered_after_recovery_is_running_at_once() {
     harness.engine.ignore_next_steer();
     assert!(matches!(service.advance(&run_id, &harness.ctx()).unwrap(), RunPhase::Running { turn_id: Some(_), .. }));
     assert!(matches!(service.snapshot().runs[0].phase, RunPhase::Running { .. }));
-    assert_eq!(service.cancel(&run_id, &harness.ctx()).unwrap(), RunPhase::Cancelled);
+    assert_eq!(stopped(&mut service, &run_id, &harness), RunPhase::Cancelled);
     assert_eq!(harness.engine.execution_count(), 1);
 }
 
@@ -448,14 +457,41 @@ fn a_moderation_block_is_a_distinct_failure() {
     assert_eq!(service.settle(&run_id, TurnOutcome::Failed, &harness.ctx()), Err(DomainError::InvalidState));
 }
 
+/// It counts from the moment the user wanted it, also in the process that follows, and wins over the step that
+/// would begin the run.
+#[test]
+fn the_wish_to_stop_a_run_outlasts_whoever_does_not_answer() {
+    for is_staged in [true, false] {
+        let harness = Harness::at(START);
+        let mut service = service_with(&harness, brief());
+        if is_staged {
+            harness.engine.script_stage(StageScript::LoseReceiptAdmitted);
+            harness.engine.unreachable_for(1);
+        }
+        let run = started(&service.begin(&slot("auto_brief", START), &harness.ctx()).unwrap()).0.clone();
+        harness.engine.lose_next_cancel();
+        assert!(!stopped(&mut service, &run, &harness).is_terminal());
+        let mut service = AutomationService::load(&harness.storage).unwrap();
+        assert!(service.run(&run).unwrap().stop_wanted);
+        assert!(!service.recover_on_startup(&harness.ctx())[0].phase.is_terminal());
+        assert_eq!(harness.engine.cancels.load(Ordering::SeqCst), 1, "a start only looks");
+        if is_staged {
+            assert_eq!(service.advance(&run, &harness.ctx()), Ok(RunPhase::Staged), "it does not begin any more");
+        }
+        service.follow(&BTreeSet::new(), &harness.ctx());
+        assert_eq!(service.run(&run).unwrap().phase, RunPhase::Cancelled);
+        assert_eq!(harness.engine.execution_count(), usize::from(!is_staged));
+    }
+}
+
 #[test]
 fn cancelling_stops_the_turn_and_reads_the_outcome() {
     let harness = Harness::at(START);
     let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed, OverlapPolicy::Skip));
     let outcome = service.begin(&slot("auto_brief", START), &harness.ctx()).unwrap();
     let run_id = started(&outcome).0.clone();
-    assert_eq!(service.cancel(&run_id, &harness.ctx()).unwrap(), RunPhase::Cancelled);
-    assert_eq!(service.cancel(&run_id, &harness.ctx()), Err(DomainError::InvalidState));
+    assert_eq!(stopped(&mut service, &run_id, &harness), RunPhase::Cancelled);
+    assert_eq!(service.stop(&run_id, &harness.ctx()), Err(DomainError::InvalidState));
     assert_eq!(harness.engine.cancels.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
@@ -710,7 +746,7 @@ fn a_run_stops_waiting_for_a_cloud_job_that_is_cancelled_with_it_or_abandoned() 
         service.record_cloud_job(&staged.session_id, reported("job_7", CloudJobState::Running), &ctx).unwrap();
         harness.engine.finish(&staged, TurnOutcome::Completed { report: report() });
         let end = if cancelled {
-            service.cancel(&run_id, &ctx).unwrap()
+            stopped(&mut service, &run_id, &harness)
         } else {
             service.follow(&BTreeSet::from([job("job_7")]), &ctx)[0].phase.clone()
         };
@@ -824,7 +860,7 @@ fn a_run_that_waits_can_be_cancelled_and_one_nobody_confirms_goes_on_waiting() {
         started(&service.run_now(&brief().id, &harness.ctx()).unwrap()).0.clone()
     };
     let run = begin(&mut service);
-    assert_eq!(service.cancel(&run, &harness.ctx()), Ok(RunPhase::Cancelled));
+    assert_eq!(service.stop(&run, &harness.ctx()), Ok(RunPhase::Cancelled));
     // It waited for its turn, like a queued slot, and neither outlives the switch.
     let run = begin(&mut service);
     service.set_enabled(&brief().id, false, &harness.ctx()).unwrap();
@@ -888,7 +924,7 @@ fn a_run_is_unattended_from_before_its_turn_until_it_ended() {
     harness.engine.finish(&runs[0], TurnOutcome::Failed);
     service.follow(&BTreeSet::new(), &harness.ctx());
     assert_eq!(harness.engine.unattended(), [runs[1].clone()]);
-    service.cancel(&runs[1].run_id, &harness.ctx()).unwrap();
+    stopped(&mut service, &runs[1].run_id, &harness);
     assert_eq!(harness.engine.unattended(), []);
 }
 
@@ -1141,7 +1177,7 @@ fn whoever_tells_the_user_hears_once_of_every_run_that_ended_by_itself() {
     // The user knows of what they stopped.
     harness.clock.advance_millis(1);
     let begun = service.run_now(&id, &harness.ctx()).unwrap();
-    service.cancel(started(&begun).0, &harness.ctx()).unwrap();
+    stopped(&mut service, started(&begun).0, &harness);
     assert_eq!(service.take_ended(), []);
 
     // One that ended while nobody was here is told of after the next start; a refused one at once.
@@ -1239,7 +1275,7 @@ fn a_removed_task_is_gone_from_disk_and_its_run_is_stopped_once_and_let_go() {
     let mut service = service_with(&harness, brief());
     let id = automation("auto_brief");
     let ended = service.begin(&slot("auto_brief", START - 1), &harness.ctx()).unwrap();
-    service.cancel(started(&ended).0, &harness.ctx()).unwrap();
+    stopped(&mut service, started(&ended).0, &harness);
     let outcome = service.begin(&slot("auto_brief", START), &harness.ctx()).unwrap();
     let run_id = started(&outcome).0.clone();
 

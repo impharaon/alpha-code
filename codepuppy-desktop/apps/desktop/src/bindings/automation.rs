@@ -450,7 +450,7 @@ impl Shown<'_> {
                 run: run.run_id.clone(),
                 status: run_status(run),
                 words: self.goes_on(run).replace(" · ", " "),
-                is_stopping: self.part.waits_for(&Press::Stop(run.run_id.clone())),
+                is_stopping: self.is_stopping(run),
             },
             None if is_paused => TaskState::Paused,
             None => TaskState::Waiting,
@@ -591,13 +591,18 @@ impl Shown<'_> {
         }
     }
 
+    fn is_stopping(&self, run: &RunRecord) -> bool {
+        let is_wanted = run.stop_wanted || self.part.waits_for(&Press::Stop(run.run_id.clone()));
+        is_wanted && !run.phase.is_terminal()
+    }
+
     fn run_view(&self, run: LastRun<'_>) -> RunView {
         let started = past_label(run.at(), self.now, self.view.zone(), self.locale);
         let standing = run.standing();
         match run {
             LastRun::Here(run) => {
                 let is_running = !run.phase.is_terminal();
-                let is_stopping = self.part.waits_for(&Press::Stop(run.run_id.clone()));
+                let is_stopping = self.is_stopping(run);
                 let service = self.view.service();
                 let has_project = service.is_some_and(|service| service.workspace_directory(&run.automation).is_some());
                 RunView {

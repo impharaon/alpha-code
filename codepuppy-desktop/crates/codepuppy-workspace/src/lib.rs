@@ -37,20 +37,20 @@ pub use app_state::{
     WipeAuthorization, decode_app_state, encode_app_state,
 };
 pub use commit::{
-    COMMIT_ASIDE_PREFIX, COMMIT_INTENT_PREFIX, COMMIT_STAGE_PREFIX, COMMIT_TEMP_PREFIX, COMMIT_WINBAK_PREFIX,
-    CommitAction, CommitIntent, CommitMachine, CommitOutcome, CommitSlot, CommitStepResult, ExchangeResult,
-    ExpectedTarget, FreePlaceKind, MAX_ROLLBACK_SWAPS, MoveAsideResult, ObjectFacts, ObjectIdentity, ObjectKind,
-    PlaceFreeResult, RecoveryAction, RecoveryMachine, RecoveryVerdict, TargetMatch, TargetState, UnknownCommit,
-    UnprovenWindow, compare_target,
+    COMMIT_ASIDE_PREFIX, COMMIT_STAGE_PREFIX, COMMIT_TEMP_PREFIX, COMMIT_WINBAK_PREFIX, CommitJournal, CommitKind,
+    CommitOps, CommitOutcome, CommitRecord, CommitSlot, ExchangeResult, ExpectedTarget, FileVersion, HardLinkResult,
+    MAX_ROLLBACK_SWAPS, MoveAsideResult, ObjectFacts, ObjectIdentity, ObjectKind, PlaceholderResult, RecoveryVerdict,
+    TargetMatch, TargetState, UnknownCommit, UnprovenWindow, commit_target, compare_target, is_own_aside_name,
+    is_own_stage_name, recover_commit,
 };
 pub use deeplink::{
     DEEP_LINK_QUEUE_CAPACITY, DeepLinkError, DeepLinkQueue, DeepLinkRoute, ExtensionDeepLinkTab, Ingested,
     MAX_DEEP_LINK_BYTES, SettingsSectionId, link_to_chat, link_to_run, parse_deep_link,
 };
 pub use files::{
-    ChangesFound, Closes, FOLDER_ENTRIES, FileCommitRequest, FileError, FileFailure, FileRecoveryAction,
+    ChangesFound, Closes, CommitSource, FOLDER_ENTRIES, FileCommitRequest, FileError, FileFailure, FileRecoveryAction,
     FileReplacePort, FileSave, FolderDisk, FolderFilesPort, FolderGitPort, GitChange, GitChangeKind, GitError, GitHunk,
-    GitLineKind, SaveOutcome, TREE_ROWS, TreeFound, TreeLimits, TreeRow, TreeRowKind,
+    GitLineKind, SaveOutcome, TREE_ROWS, TreeFound, TreeLimits, TreeRow, TreeRowKind, is_protected_path,
 };
 pub use identity::{
     DirectoryKey, DirectoryRequest, IdentityError, IdentityOptions, MAX_DISTRO_BYTES, PathNamespace, ServerTarget,
@@ -690,12 +690,7 @@ mod work {
         }
 
         /// What was typed in an earlier run in a file that held `base` then: `text`, last in its line `selected`.
-        pub(crate) fn of_an_earlier_run(
-            base: Option<Vec<u8>>,
-            base_identity: Option<ObjectIdentity>,
-            text: &str,
-            selected: usize,
-        ) -> Self {
+        pub(crate) fn of_an_earlier_run(base: Option<Vec<u8>>, text: &str, selected: usize) -> Self {
             let mut lines = lines_of(text);
             if selected == lines.len() && text.ends_with('\n') {
                 // The empty line below the last one was typed in.
@@ -704,7 +699,7 @@ mod work {
             let selected = selected.min(lines.len() - 1);
             Self {
                 base,
-                base_identity,
+                base_identity: None,
                 in_flight: None,
                 problem: None,
                 first: selected.saturating_sub(DRAFT_ROWS / 2),
@@ -717,11 +712,10 @@ mod work {
             &mut self,
             file: DraftKey,
             expected: Option<Vec<u8>>,
-            expected_identity: Option<ObjectIdentity>,
             bytes: Vec<u8>,
         ) {
             self.problem =
-                Some(SaveProblem::Unconfirmed(FileSave { file, expected, expected_identity, bytes, sent: true }));
+                Some(SaveProblem::Unconfirmed(FileSave { file, expected, expected_identity: None, bytes, sent: true }));
         }
 
         /// What the file held as the draft was made of it, as far as that is text.
@@ -729,12 +723,8 @@ mod work {
             std::str::from_utf8(self.base.as_deref()?).ok()
         }
 
-        pub(crate) const fn base_identity(&self) -> Option<ObjectIdentity> {
-            self.base_identity
-        }
-
         /// Unconfirmed or in-flight save as text for persistence across restarts.
-        pub(crate) fn pending_save_text(&self) -> Option<(Option<&str>, Option<ObjectIdentity>, &str)> {
+        pub(crate) fn pending_save_text(&self) -> Option<(Option<&str>, &str)> {
             let save = match (&self.problem, &self.in_flight) {
                 (Some(SaveProblem::Unconfirmed(save)), _) => save,
                 (_, Some(save)) => save,
@@ -745,7 +735,7 @@ mod work {
                 Some(bytes) => Some(std::str::from_utf8(bytes).ok()?),
                 None => None,
             };
-            Some((expected, save.expected_identity, text))
+            Some((expected, text))
         }
 
         /// Why the last save of it did not work; `None` when it did or there was none.

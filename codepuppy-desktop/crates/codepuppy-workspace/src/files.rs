@@ -14,8 +14,8 @@ use codepuppy_contracts::primitives::{MutationFailure, RevisionToken};
 use codepuppy_contracts::storage::StorageFailure;
 
 use crate::commit::{
-    CommitOutcome, ExpectedTarget, ObjectFacts, ObjectIdentity, PlaceFreeResult, RecoveryVerdict, TargetMatch,
-    TargetState, UnknownCommit, UnprovenWindow, compare_target,
+    CommitKind, CommitOutcome, ExpectedTarget, ObjectFacts, ObjectIdentity, RecoveryVerdict, TargetMatch, TargetState,
+    UnknownCommit, UnprovenWindow, compare_target,
 };
 use crate::{DomainError, DraftKey, FileDraft, ReviewFile, TurnPatches, TurnReview};
 
@@ -177,25 +177,34 @@ pub trait FolderFilesPort: Send + Sync {
     fn identity_moves_with_object(&self) -> bool {
         false
     }
-    /// Whether OS process `pid` is currently running; `None` when unknown.
-    fn process_alive(&self, _pid: u32) -> Option<bool> {
+    /// Copies platform extended attributes and resource forks from `from` to `to` when supported.
+    fn copy_attributes(&self, _from: &Path, _to: &Path) {}
+    /// Creates an empty regular file exclusively at `path` (`O_CREAT | O_EXCL`) and returns its identity.
+    /// `None` delegates to storage's standard exclusive creation.
+    fn create_exclusive(&self, _path: &Path) -> Option<Result<Option<ObjectIdentity>, FileFailure>> {
         None
     }
-    /// Places `from` at `to` only when nothing currently exists at `to`, using platform primitives
-    /// (hard link, exclusive rename, or `O_CREAT | O_EXCL` copy). `None` delegates to caller's fallback.
-    fn place_where_free(&self, _from: &Path, _to: &Path) -> Option<PlaceFreeResult> {
+    /// Computes Git's metadata stamp for `slot` (using `target_place` for platform identity on > 64 MiB files).
+    fn git_stamp(&self, _slot: &Path, _target_place: &Path) -> Option<RevisionToken> {
         None
     }
 }
 
-/// One file commit prepared by the workspace domain for storage to execute through [`crate::commit::CommitMachine`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Where the desired bytes of one [`FileCommitRequest`] come from.
+pub enum CommitSource<'a> {
+    /// Complete in-memory bytes of an edited user file, with optional expected bytes for legacy mocks.
+    Bytes { bytes: &'a [u8], expected_bytes: Option<&'a [u8]> },
+    /// Streams desired bytes (such as `git cat-file --filters`) directly into storage's exclusive stage path.
+    WriteToPath(&'a mut dyn FnMut(&Path) -> Result<(), FileFailure>),
+}
+
+/// One file commit prepared by workspace or Git for storage to execute through [`crate::commit::commit_target`].
 pub struct FileCommitRequest<'a> {
     pub root: &'a CanonicalDirectory,
     pub place: &'a str,
-    pub expected_bytes: Option<&'a [u8]>,
-    pub expected_identity: Option<ObjectIdentity>,
-    pub bytes: &'a [u8],
+    pub kind: CommitKind,
+    pub expected: ExpectedTarget,
+    pub source: CommitSource<'a>,
 }
 
 /// Puts a file of an open folder in place as one step. One that is there already keeps its permissions,
@@ -212,30 +221,28 @@ pub trait FileReplacePort: Send + Sync {
     ) -> Result<(), MutationFailure<FileFailure>>;
 
     /// Commits `request` through the unified domain commit state machine.
-    fn commit_file(&self, request: &FileCommitRequest<'_>, files: &dyn FolderFilesPort) -> CommitOutcome {
+    fn commit_file(&self, request: &mut FileCommitRequest<'_>, files: &dyn FolderFilesPort) -> CommitOutcome {
         let _ = files;
-        match self.replace(request.root, request.place, request.expected_bytes, request.bytes) {
+        let CommitSource::Bytes { bytes, expected_bytes } = request.source else {
+            return CommitOutcome::Failed(FileFailure::Device);
+        };
+        match self.replace(request.root, request.place, expected_bytes, bytes) {
             Ok(()) => CommitOutcome::Saved { new_identity: None, unproven: Vec::new() },
             Err(MutationFailure::Definite { error: FileFailure::Changed }) => {
-                let match_kind = if request.expected_bytes.is_none() {
+                let match_kind = if matches!(request.expected, ExpectedTarget::Absent) {
                     TargetMatch::CreatedMeanwhile
                 } else {
                     TargetMatch::OtherContent
                 };
-                CommitOutcome::Changed { match_kind }
+                CommitOutcome::Changed { match_kind, unproven: Vec::new() }
             }
             Err(MutationFailure::Definite { error }) => CommitOutcome::Failed(error),
             Err(MutationFailure::Ambiguous { .. }) => CommitOutcome::Unknown(UnknownCommit::DurabilityUnconfirmed),
         }
     }
 
-    /// Recovers and cleans up any dead-process commit records in `root` and `subdirs`.
-    fn recover_orphans(
-        &self,
-        _root: &CanonicalDirectory,
-        _subdirs: &[String],
-        _files: &dyn FolderFilesPort,
-    ) -> Vec<RecoveryVerdict> {
+    /// Recovers pending commit records from the data root only (never scans user folders).
+    fn recover_pending(&self, _files: &dyn FolderFilesPort, _closes: Closes<'_>) -> Vec<RecoveryVerdict> {
         Vec::new()
     }
 }
@@ -438,6 +445,11 @@ impl std::fmt::Debug for FolderDisk {
 }
 
 impl FolderDisk {
+    /// Recovers any pending commits recorded in the data root. Called once at application startup.
+    pub fn recover_startup(&self, closes: Closes<'_>) -> Vec<RecoveryVerdict> {
+        self.store.recover_pending(self.files.as_ref(), closes)
+    }
+
     /// The tree of `root` with the folders in `expanded` open.
     pub fn tree(
         &self,
@@ -446,10 +458,8 @@ impl FolderDisk {
         limits: &TreeLimits,
         closes: Closes<'_>,
     ) -> Result<TreeFound, DomainError> {
-        let subdirs: Vec<String> = expanded.iter().cloned().collect();
-        self.store.recover_orphans(root, &subdirs, self.files.as_ref());
         let rows = self.files.list(root, expanded, limits).map_err(DomainError::NotListed)?;
-        let closed = |row: &&TreeRow| is_protected(root, &row.path, closes);
+        let closed = |row: &&TreeRow| is_protected_path(root, &row.path, closes);
         let protected = rows.iter().filter(closed).map(|row| row.path.clone()).collect();
         Ok(TreeFound { rows, protected })
     }
@@ -457,7 +467,6 @@ impl FolderDisk {
     /// The changed files of `root`, with the diffs of those in `selected`. A folder without version
     /// control has none.
     pub fn changes(&self, root: &CanonicalDirectory, selected: &BTreeSet<String>) -> Result<ChangesFound, DomainError> {
-        self.store.recover_orphans(root, &[], self.files.as_ref());
         let changes = match self.git.changes(root) {
             Err(GitError::Missing | GitError::NoRepository) => return Ok(ChangesFound::default()),
             changes => changes?,
@@ -487,10 +496,9 @@ impl FolderDisk {
 
     /// What `file` holds now, for an edit.
     pub fn open(&self, file: &DraftKey, closes: Closes<'_>) -> Result<FileDraft, FileError> {
-        if is_protected(&file.directory, &file.path, closes) {
+        if is_protected_path(&file.directory, &file.path, closes) {
             return Err(FileError::Protected);
         }
-        self.recover_for(&file.directory, &file.path);
         let (bytes, identity) = self.files.read_observed(&file.directory, &file.path)?;
         FileDraft::open_with_identity(bytes, identity).ok_or(FileError::NoText)
     }
@@ -498,53 +506,44 @@ impl FolderDisk {
     /// Writes `save` as one step while its file still holds what the user last saw: what somebody else
     /// wrote since is never lost. It has to lie really inside its folder, and links are followed first.
     pub fn save(&self, save: &FileSave, closes: Closes<'_>) -> SaveOutcome {
-        self.recover_for(&save.file.directory, &save.file.path);
         if save.sent {
-            return self.look_up(save);
+            return self.look_up(save, closes);
         }
         let place = match self.writable(&save.file, closes) {
             Ok(place) => place,
             Err(refused) => return SaveOutcome::Refused(refused),
         };
-        if place != save.file.path {
-            self.recover_for(&save.file.directory, &place);
-        }
         let expected_target = match save.expected.as_deref() {
-            Some(bytes) => {
-                ExpectedTarget::Present { version: RevisionToken::of_bytes(bytes), identity: save.expected_identity }
-            }
+            Some(bytes) => ExpectedTarget::present_digest(RevisionToken::of_bytes(bytes), save.expected_identity),
             None => ExpectedTarget::Absent,
         };
         match self.holds_observed(&save.file) {
             Err(failure) => return SaveOutcome::Refused(failure.into()),
             Ok(Some((now, now_id))) => {
-                let observed = TargetState::regular(now_id, RevisionToken::of_bytes(&now));
+                let observed = TargetState::regular(now_id, now.len() as u64, RevisionToken::of_bytes(&now));
                 let match_kind = compare_target(&expected_target, &observed);
-                if now == save.bytes && match_kind.is_match() {
+                if now == save.bytes {
                     return SaveOutcome::Saved { identity: now_id, unproven: Vec::new() };
                 }
-                if !match_kind.is_match() {
-                    if now == save.bytes && !matches!(match_kind, TargetMatch::DeletedAndRecreated { .. }) {
-                        return SaveOutcome::Saved { identity: now_id, unproven: Vec::new() };
-                    }
+                if match_kind.is_conflict() {
                     return SaveOutcome::Conflict { now: Some(now), identity: now_id, reason: match_kind };
                 }
             }
             Ok(None) => {
                 let match_kind = compare_target(&expected_target, &TargetState::Absent);
-                if !match_kind.is_match() {
+                if match_kind.is_conflict() {
                     return SaveOutcome::Conflict { now: None, identity: None, reason: match_kind };
                 }
             }
         }
-        let request = FileCommitRequest {
+        let mut request = FileCommitRequest {
             root: &save.file.directory,
             place: &place,
-            expected_bytes: save.expected.as_deref(),
-            expected_identity: save.expected_identity,
-            bytes: &save.bytes,
+            kind: CommitKind::Save,
+            expected: expected_target,
+            source: CommitSource::Bytes { bytes: &save.bytes, expected_bytes: save.expected.as_deref() },
         };
-        match self.store.commit_file(&request, self.files.as_ref()) {
+        match self.store.commit_file(&mut request, self.files.as_ref()) {
             CommitOutcome::Saved { new_identity, unproven } => {
                 let identity = new_identity.or_else(|| {
                     self.files
@@ -555,10 +554,8 @@ impl FolderDisk {
                 SaveOutcome::Saved { identity, unproven }
             }
             // Somebody else came first. Nothing was written.
-            CommitOutcome::Changed { match_kind } => match self.holds_observed(&save.file) {
-                Ok(Some((now, now_id)))
-                    if now == save.bytes && !matches!(match_kind, TargetMatch::DeletedAndRecreated { .. }) =>
-                {
+            CommitOutcome::Changed { match_kind, .. } => match self.holds_observed(&save.file) {
+                Ok(Some((now, now_id))) if now == save.bytes => {
                     SaveOutcome::Saved { identity: now_id, unproven: Vec::new() }
                 }
                 Ok(Some((now, now_id))) => {
@@ -568,18 +565,16 @@ impl FolderDisk {
                 Err(failure) => SaveOutcome::Refused(failure.into()),
             },
             CommitOutcome::Failed(error) => SaveOutcome::Refused(error.into()),
-            CommitOutcome::Unknown(UnknownCommit::DurabilityUnconfirmed) => self.look_up(save),
+            CommitOutcome::Unknown(UnknownCommit::DurabilityUnconfirmed) => self.look_up(save, closes),
             CommitOutcome::Unknown(_) => SaveOutcome::Unconfirmed,
         }
     }
 
-    /// What became of a `save` that was sent. Recovers dead commit intents first, then reads only.
-    fn look_up(&self, save: &FileSave) -> SaveOutcome {
-        self.recover_for(&save.file.directory, &save.file.path);
+    /// What became of a `save` that was sent. Recovers pending data-root commit records first, then reads only.
+    fn look_up(&self, save: &FileSave, closes: Closes<'_>) -> SaveOutcome {
+        self.store.recover_pending(self.files.as_ref(), closes);
         let expected_target = match save.expected.as_deref() {
-            Some(bytes) => {
-                ExpectedTarget::Present { version: RevisionToken::of_bytes(bytes), identity: save.expected_identity }
-            }
+            Some(bytes) => ExpectedTarget::present_digest(RevisionToken::of_bytes(bytes), save.expected_identity),
             None => ExpectedTarget::Absent,
         };
         match self.holds_observed(&save.file) {
@@ -587,10 +582,10 @@ impl FolderDisk {
                 SaveOutcome::Saved { identity: now_id, unproven: Vec::new() }
             }
             Ok(Some((now, now_id))) => {
-                let observed = TargetState::regular(now_id, RevisionToken::of_bytes(&now));
+                let observed = TargetState::regular(now_id, now.len() as u64, RevisionToken::of_bytes(&now));
                 let match_kind = compare_target(&expected_target, &observed);
-                if match_kind.is_match() {
-                    // It never arrived and the original file is untouched, so it may be sent again.
+                if !match_kind.is_conflict() {
+                    // It never arrived and the original content is untouched, so it may be sent again.
                     SaveOutcome::Refused(FileError::Device)
                 } else {
                     SaveOutcome::Conflict { now: Some(now), identity: now_id, reason: match_kind }
@@ -598,7 +593,7 @@ impl FolderDisk {
             }
             Ok(None) => {
                 let match_kind = compare_target(&expected_target, &TargetState::Absent);
-                if match_kind.is_match() {
+                if !match_kind.is_conflict() {
                     SaveOutcome::Refused(FileError::Device)
                 } else {
                     SaveOutcome::Conflict { now: None, identity: None, reason: match_kind }
@@ -608,15 +603,9 @@ impl FolderDisk {
         }
     }
 
-    fn recover_for(&self, root: &CanonicalDirectory, path: &str) {
-        let parent = Path::new(path).parent().and_then(Path::to_str).filter(|dir| !dir.is_empty());
-        let subdirs: Vec<String> = parent.into_iter().map(str::to_owned).collect();
-        self.store.recover_orphans(root, &subdirs, self.files.as_ref());
-    }
-
     /// Where `file` really lies, if it may be written there.
     fn writable(&self, file: &DraftKey, closes: Closes<'_>) -> Result<String, FileError> {
-        if is_protected(&file.directory, &file.path, closes) {
+        if is_protected_path(&file.directory, &file.path, closes) {
             return Err(FileError::Protected);
         }
         let place = self.files.place(&file.directory, &file.path).map_err(|failure| match failure {
@@ -624,7 +613,7 @@ impl FolderDisk {
             FileFailure::Missing => FileError::FolderGone,
             other => other.into(),
         })?;
-        if is_protected(&file.directory, &place, closes) { Err(FileError::Protected) } else { Ok(place) }
+        if is_protected_path(&file.directory, &place, closes) { Err(FileError::Protected) } else { Ok(place) }
     }
 
     /// The bytes and platform object identity of `file` now; `None` when it is not there.
@@ -640,7 +629,7 @@ type ObservedBytes = (Vec<u8>, Option<ObjectIdentity>);
 
 /// Whether the file or folder at `path` below `root` is nobody's to write: it belongs to version
 /// control, or `closes` says that every terminal and engine is kept out of it too.
-fn is_protected(root: &CanonicalDirectory, path: &str, closes: Closes<'_>) -> bool {
+pub fn is_protected_path(root: &CanonicalDirectory, path: &str, closes: Closes<'_>) -> bool {
     let below = CanonicalDirectory::new(format!("{}/{path}", root.as_str().trim_end_matches(['/', '\\'])));
     path.split(['/', '\\']).any(|name| name.eq_ignore_ascii_case(".git")) || below.is_ok_and(|below| closes(&below))
 }
@@ -665,8 +654,7 @@ mod tests {
     #[derive(Clone, Debug, PartialEq, Eq)]
     struct FileCommitRequestOwned {
         place: String,
-        expected_bytes: Option<Vec<u8>>,
-        expected_identity: Option<ObjectIdentity>,
+        expected: ExpectedTarget,
         bytes: Vec<u8>,
     }
 
@@ -725,27 +713,24 @@ mod tests {
             Ok(())
         }
 
-        fn commit_file(&self, request: &FileCommitRequest<'_>, _: &dyn FolderFilesPort) -> CommitOutcome {
+        fn commit_file(&self, request: &mut FileCommitRequest<'_>, _: &dyn FolderFilesPort) -> CommitOutcome {
+            let CommitSource::Bytes { bytes, .. } = request.source else {
+                return CommitOutcome::Failed(FileFailure::Device);
+            };
             self.writes.lock().unwrap().push(FileCommitRequestOwned {
                 place: request.place.to_owned(),
-                expected_bytes: request.expected_bytes.map(<[u8]>::to_vec),
-                expected_identity: request.expected_identity,
-                bytes: request.bytes.to_vec(),
+                expected: request.expected.clone(),
+                bytes: bytes.to_vec(),
             });
             if let Some(outcome) = self.commit_outcome.lock().unwrap().take() {
                 return outcome;
             }
             let next_id = ObjectIdentity { volume: 1, object: 99 };
-            *self.state.lock().unwrap() = Some((request.bytes.to_vec(), next_id));
+            *self.state.lock().unwrap() = Some((bytes.to_vec(), next_id));
             CommitOutcome::Saved { new_identity: Some(next_id), unproven: Vec::new() }
         }
 
-        fn recover_orphans(
-            &self,
-            _: &CanonicalDirectory,
-            _: &[String],
-            _: &dyn FolderFilesPort,
-        ) -> Vec<RecoveryVerdict> {
+        fn recover_pending(&self, _: &dyn FolderFilesPort, _: Closes<'_>) -> Vec<RecoveryVerdict> {
             *self.recovered.lock().unwrap() += 1;
             Vec::new()
         }
@@ -771,7 +756,7 @@ mod tests {
     }
 
     #[test]
-    fn folder_disk_distinguishes_deleted_and_recreated_and_binds_overwrite_to_seen_identity() {
+    fn folder_disk_binds_overwrite_to_seen_version_and_never_conflicts_on_identical_content() {
         let root = CanonicalDirectory::new("/repo").unwrap();
         let key = DraftKey { directory: root.clone(), path: String::from("a.txt") };
         let fake = FakeDisk::with_file(b"one\n", 10);
@@ -782,49 +767,56 @@ mod tests {
         draft.type_line("mine");
         let mut work = WindowWork { drafts: [(key.clone(), draft)].into(), ..WindowWork::default() };
 
-        // Deleted and recreated with IDENTICAL bytes ("one\n") but a new inode (20)!
+        // Same content on a recreated inode is never a conflict (Ruling 4).
         fake.set(Some((b"one\n", 20)));
         let save = work.start_save(&key, false).unwrap();
         let outcome = disk.save(&save, &open_all);
+        assert!(matches!(outcome, SaveOutcome::Saved { .. }), "same content must save, got: {outcome:?}");
+        assert_eq!(work.settle_save(save, outcome), None);
+
+        // External write changes content on a new inode -> Conflict (DeletedAndRecreated { content_also_changed: true }).
+        work.drafts.get_mut(&key).unwrap().type_line("mine-2");
+        fake.set(Some((b"theirs\n", 30)));
+        let save2 = work.start_save(&key, false).unwrap();
+        let outcome = disk.save(&save2, &open_all);
         assert_eq!(
             outcome,
             SaveOutcome::Conflict {
-                now: Some(b"one\n".to_vec()),
-                identity: Some(ObjectIdentity { volume: 1, object: 20 }),
-                reason: TargetMatch::DeletedAndRecreated { content_also_changed: false },
+                now: Some(b"theirs\n".to_vec()),
+                identity: Some(ObjectIdentity { volume: 1, object: 30 }),
+                reason: TargetMatch::DeletedAndRecreated { content_also_changed: true },
             }
         );
-        assert!(fake.writes.lock().unwrap().is_empty(), "pre-check refused before writing");
-        assert_eq!(work.settle_save(save, outcome), Some(FileError::ChangedOutside));
+        assert_eq!(work.settle_save(save2, outcome), Some(FileError::ChangedOutside));
 
-        // User gives explicit permission to overwrite inode 20 ("one\n"), but inode 30 ("later\n") arrives first!
-        fake.set(Some((b"later\n", 30)));
+        // User gives explicit permission to overwrite "theirs\n" (inode 30), but "later\n" (inode 40) arrives first!
+        fake.set(Some((b"later\n", 40)));
         let overwrite = work.start_save(&key, true).unwrap();
-        assert_eq!(overwrite.expected_identity(), Some(ObjectIdentity { volume: 1, object: 20 }));
+        assert_eq!(overwrite.expected_identity(), Some(ObjectIdentity { volume: 1, object: 30 }));
         let outcome = disk.save(&overwrite, &open_all);
         assert_eq!(
             outcome,
             SaveOutcome::Conflict {
                 now: Some(b"later\n".to_vec()),
-                identity: Some(ObjectIdentity { volume: 1, object: 30 }),
+                identity: Some(ObjectIdentity { volume: 1, object: 40 }),
                 reason: TargetMatch::DeletedAndRecreated { content_also_changed: true },
             }
         );
         assert_eq!(work.settle_save(overwrite, outcome), Some(FileError::ChangedOutside));
 
-        // Explicit overwrite now covers inode 30 ("later\n") and succeeds, surfacing any unproven windows.
+        // Explicit overwrite now covers "later\n" (inode 40) and surfaces any unproven windows.
         *fake.commit_outcome.lock().unwrap() = Some(CommitOutcome::Saved {
-            new_identity: Some(ObjectIdentity { volume: 1, object: 40 }),
-            unproven: vec![UnprovenWindow::MoveAsideGap],
+            new_identity: Some(ObjectIdentity { volume: 1, object: 50 }),
+            unproven: vec![UnprovenWindow::NonExchangePlaceholderGap],
         });
         let overwrite2 = work.start_save(&key, true).unwrap();
-        assert_eq!(overwrite2.expected_identity(), Some(ObjectIdentity { volume: 1, object: 30 }));
+        assert_eq!(overwrite2.expected_identity(), Some(ObjectIdentity { volume: 1, object: 40 }));
         let saved = disk.save(&overwrite2, &open_all);
         assert_eq!(
             saved,
             SaveOutcome::Saved {
-                identity: Some(ObjectIdentity { volume: 1, object: 40 }),
-                unproven: vec![UnprovenWindow::MoveAsideGap],
+                identity: Some(ObjectIdentity { volume: 1, object: 50 }),
+                unproven: vec![UnprovenWindow::NonExchangePlaceholderGap],
             }
         );
         assert_eq!(work.settle_save(overwrite2, saved), None);
@@ -855,7 +847,8 @@ mod tests {
         let mut next_work = WindowWork { drafts: [(key.clone(), restored_draft)].into(), ..WindowWork::default() };
         let lookup = next_work.start_save(&key, true).unwrap();
         assert!(lookup.sent, "next run must look up the old save, never send blindly");
-        // Suppose the old save had already landed on disk:
+        // Listing / opening does NOT trigger recovery; lookup after unclear result DOES!
+        assert_eq!(*fake.recovered.lock().unwrap(), 0, "open must not run folder scan/recovery");
         fake.set(Some((b"mine\n", 11)));
         let outcome = disk.save(&lookup, &open_all);
         assert_eq!(
@@ -863,6 +856,34 @@ mod tests {
             SaveOutcome::Saved { identity: Some(ObjectIdentity { volume: 1, object: 11 }), unproven: Vec::new() }
         );
         assert!(fake.writes.lock().unwrap().is_empty(), "lookup must not write");
-        assert!(*fake.recovered.lock().unwrap() > 0, "lookup recovers orphans before inspecting");
+        assert_eq!(*fake.recovered.lock().unwrap(), 1, "lookup recovers pending data-root records");
+    }
+
+    #[test]
+    fn repro_4_remount_between_runs_with_same_content_must_not_refuse_save() {
+        let root = CanonicalDirectory::new("/repo").unwrap();
+        let key = DraftKey { directory: root.clone(), path: String::from("a.txt") };
+        let fake = FakeDisk::with_file(b"one\n", 10);
+        let disk = FolderDisk { files: fake.clone(), store: fake.clone(), git: Arc::new(NoGit) };
+        let open_all = |_: &CanonicalDirectory| false;
+
+        // Run 1: open file on volume 1, edit, quit without saving.
+        let mut draft = disk.open(&key, &open_all).unwrap();
+        draft.type_line("mine");
+        let work = WindowWork { drafts: [(key.clone(), draft)].into(), ..WindowWork::default() };
+        let persisted = UnsavedFiles::of(work.drafts.iter()).encode();
+
+        // Between runs: external drive remounts with a new device/inode identity, same bytes "one\n".
+        *fake.state.lock().unwrap() = Some((b"one\n".to_vec(), ObjectIdentity { volume: 2, object: 10 }));
+
+        // Run 2: reopen draft from UnsavedFiles and plain-save (knowingly = false).
+        let (restored_key, restored_draft) = UnsavedFiles::decode(&persisted).into_drafts().next().unwrap();
+        let mut next_work = WindowWork { drafts: [(restored_key, restored_draft)].into(), ..WindowWork::default() };
+        let save = next_work.start_save(&key, false).unwrap();
+        let outcome = disk.save(&save, &open_all);
+        assert!(
+            matches!(outcome, SaveOutcome::Saved { .. }),
+            "remount with identical bytes across runs must save without conflict, got: {outcome:?}"
+        );
     }
 }

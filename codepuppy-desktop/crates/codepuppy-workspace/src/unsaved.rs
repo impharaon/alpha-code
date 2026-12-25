@@ -1,11 +1,12 @@
 //! What was typed in files and is not in them, as it outlives the application: it is kept while it is typed, and is
 //! there again, still not saved, where a window shows its file next. Beside it is what the file held as it was
 //! edited, so what somebody wrote there meanwhile is seen before anything is written over it.
+//!
+//! Device/inode identity is never persisted across runs: across runs content decides (Ruling 4).
 
 use codepuppy_contracts::entities::CanonicalDirectory;
 use serde::{Deserialize, Serialize};
 
-use crate::commit::ObjectIdentity;
 use crate::work::{DraftKey, FileDraft};
 
 /// `v` of the document this build reads and writes.
@@ -16,8 +17,6 @@ const VERSION: u32 = 1;
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct PendingSave {
     expected: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    expected_identity: Option<ObjectIdentity>,
     text: String,
 }
 
@@ -27,8 +26,6 @@ struct UnsavedFile {
     path: String,
     /// What the file held as it was edited; `None` when it was gone by then or no text.
     base: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    base_identity: Option<ObjectIdentity>,
     text: String,
     /// The line that was typed in, counted from 0.
     line: usize,
@@ -56,16 +53,13 @@ impl std::fmt::Debug for UnsavedFiles {
 impl UnsavedFiles {
     pub(crate) fn of<'a>(drafts: impl Iterator<Item = (&'a DraftKey, &'a FileDraft)>) -> Self {
         let kept = |(DraftKey { directory, path }, draft): (&DraftKey, &FileDraft)| {
-            let unconfirmed = draft.pending_save_text().map(|(expected, expected_identity, text)| PendingSave {
-                expected: expected.map(str::to_owned),
-                expected_identity,
-                text: text.to_owned(),
-            });
+            let unconfirmed = draft
+                .pending_save_text()
+                .map(|(expected, text)| PendingSave { expected: expected.map(str::to_owned), text: text.to_owned() });
             UnsavedFile {
                 directory: directory.clone(),
                 path: path.clone(),
                 base: draft.base_text().map(str::to_owned),
-                base_identity: draft.base_identity(),
                 text: draft.text(),
                 line: draft.selected(),
                 unconfirmed,
@@ -78,17 +72,13 @@ impl UnsavedFiles {
     pub(crate) fn are<'a>(&self, mut drafts: impl Iterator<Item = (&'a DraftKey, &'a FileDraft)>) -> bool {
         let is_said = |file: &UnsavedFile| {
             drafts.next().is_some_and(|(key, draft)| {
-                let pending = draft.pending_save_text();
-                let same_pending = match (&file.unconfirmed, pending) {
+                let same_pending = match (&file.unconfirmed, draft.pending_save_text()) {
                     (None, None) => true,
-                    (Some(stored), Some((exp, exp_id, text))) => {
-                        stored.expected.as_deref() == exp && stored.expected_identity == exp_id && stored.text == text
-                    }
+                    (Some(stored), Some((exp, text))) => stored.expected.as_deref() == exp && stored.text == text,
                     _ => false,
                 };
                 (&file.directory, &file.path, file.line) == (&key.directory, &key.path, draft.selected())
                     && file.base.as_deref() == draft.base_text()
-                    && file.base_identity == draft.base_identity()
                     && same_pending
                     && draft.says(file.text.as_bytes())
             })
@@ -97,14 +87,13 @@ impl UnsavedFiles {
     }
 
     pub(crate) fn into_drafts(self) -> impl Iterator<Item = (DraftKey, FileDraft)> {
-        self.0.into_iter().map(|UnsavedFile { directory, path, base, base_identity, text, line, unconfirmed }| {
+        self.0.into_iter().map(|UnsavedFile { directory, path, base, text, line, unconfirmed }| {
             let key = DraftKey { directory, path };
-            let mut draft = FileDraft::of_an_earlier_run(base.map(String::into_bytes), base_identity, &text, line);
-            if let Some(PendingSave { expected, expected_identity, text: sent_text }) = unconfirmed {
+            let mut draft = FileDraft::of_an_earlier_run(base.map(String::into_bytes), &text, line);
+            if let Some(PendingSave { expected, text: sent_text }) = unconfirmed {
                 draft.mark_unconfirmed_from_earlier_run(
                     key.clone(),
                     expected.map(String::into_bytes),
-                    expected_identity,
                     sent_text.into_bytes(),
                 );
             }

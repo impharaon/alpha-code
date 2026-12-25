@@ -187,25 +187,29 @@ pub struct ForeignIdentity {
 }
 
 impl ForeignIdentity {
-    fn of(scope: ForeignScope, place: PlaceId, locator: &str, kind: ForeignKind, name: &str) -> Self {
+    fn of(
+        scope: ForeignScope,
+        place: PlaceId,
+        locator: &str,
+        project: Option<&str>,
+        kind: ForeignKind,
+        name: &str,
+    ) -> Self {
         let spec = place.spec();
-        let tool = match spec.tool {
-            ForeignTool::ClaudeCode => "claude-code",
-            ForeignTool::Codex => "codex",
-        };
-        let scope_tag = match scope {
-            ForeignScope::User => "user",
-            ForeignScope::Project => "project",
-        };
+        let tool = if spec.tool == ForeignTool::ClaudeCode { "claude-code" } else { "codex" };
+        let scope_tag = if scope == ForeignScope::User { "user" } else { "project" };
         let kind_tag = match kind {
             ForeignKind::McpServer => "mcp",
             ForeignKind::Agent => "agent",
             ForeignKind::Command => "command",
         };
-        let key = json!({
+        let mut key = json!({
             "tool": tool, "scope": scope_tag, "place": spec.relative_path,
             "locator": normalize_path_key(locator), "kind": kind_tag, "name": name,
         });
+        if let Some(project) = project {
+            key["project"] = Value::String(normalize_path_key(project));
+        }
         let digest = Sha256Digest::hash_bytes(canonical_json(&key).as_bytes());
         let hex = digest.to_hex();
         Self { package_id: format!("local:{}", hex.get(..32).unwrap_or(&hex)), digest }
@@ -273,6 +277,8 @@ pub struct ImportableItem {
     pub secrets: Vec<ExtractedSecret>,
     pub env_references: Vec<EnvReference>,
     pub unmapped_fields: Vec<UnmappedField>,
+    /// True when the item was switched off (`enabled = false`) in its original tool.
+    pub disabled_in_source: bool,
     pub content_fingerprint: Sha256Digest,
 }
 
@@ -287,7 +293,6 @@ pub enum UnimportableReason {
     EmptyDefinition,
     MissingInstructions,
     MissingReferencedFile { path: String },
-    Disabled,
     UnsupportedTransport { transport: String },
     MissingEndpoint,
     AmbiguousEndpoint,
@@ -404,8 +409,16 @@ struct Collector {
 }
 
 impl Collector {
-    fn add(&mut self, f: &SourceFile, scope: ForeignScope, kind: ForeignKind, name: &str, outcome: EntryOutcome) {
-        let identity = ForeignIdentity::of(scope, f.place, &f.path, kind, name);
+    fn add(
+        &mut self,
+        f: &SourceFile,
+        scope: ForeignScope,
+        project: Option<&str>,
+        kind: ForeignKind,
+        name: &str,
+        outcome: EntryOutcome,
+    ) {
+        let identity = ForeignIdentity::of(scope, f.place, &f.path, project, kind, name);
         self.entries.push(ForeignEntry {
             identity,
             tool: f.place.spec().tool,
@@ -421,7 +434,7 @@ impl Collector {
     }
 
     fn fail(&mut self, f: &SourceFile, scope: ForeignScope, kind: ForeignKind, name: &str, r: UnimportableReason) {
-        self.add(f, scope, kind, name, EntryOutcome::Unimportable(r));
+        self.add(f, scope, None, kind, name, EntryOutcome::Unimportable(r));
     }
 
     fn claude_user_config(&mut self, f: &SourceFile, open_project: Option<&str>) {
@@ -430,7 +443,7 @@ impl Collector {
             Err(r) => return self.fail(f, ForeignScope::User, ForeignKind::McpServer, ".claude.json", r),
         };
         if let Some(servers) = root.get("mcpServers") {
-            self.servers_map(f, ForeignScope::User, "user:mcp", servers);
+            self.servers_map(f, ForeignScope::User, None, "user:mcp", servers);
         }
         let Some(open) = open_project.filter(|p| !p.trim().is_empty()) else { return };
         let Some(projects_val) = root.get("projects") else { return };
@@ -441,13 +454,14 @@ impl Collector {
         let target = normalize_path_key(open);
         let mut keys: Vec<&String> = projects.keys().filter(|k| normalize_path_key(k) == target).collect();
         keys.sort();
+        let prefix = format!("project-local:{target}:mcp");
         for key in keys {
             let Some(proj) = projects.get(key).and_then(Value::as_object) else {
                 self.fail(f, ForeignScope::Project, ForeignKind::McpServer, ".claude.json#projects", bad_proj.clone());
                 continue;
             };
             if let Some(servers) = proj.get("mcpServers") {
-                self.servers_map(f, ForeignScope::Project, "project-local:mcp", servers);
+                self.servers_map(f, ForeignScope::Project, Some(&target), &prefix, servers);
             }
         }
     }
@@ -458,17 +472,24 @@ impl Collector {
             Err(r) => return self.fail(f, ForeignScope::Project, ForeignKind::McpServer, ".mcp.json", r),
         };
         if let Some(servers) = root.get("mcpServers") {
-            self.servers_map(f, ForeignScope::Project, "project:mcp", servers);
+            self.servers_map(f, ForeignScope::Project, None, "project:mcp", servers);
         } else if !root.is_empty() {
             let mut bare = root;
             bare.remove("$schema");
             if !bare.is_empty() && bare.values().all(Value::is_object) {
-                self.servers_map(f, ForeignScope::Project, "project:mcp", &Value::Object(bare));
+                self.servers_map(f, ForeignScope::Project, None, "project:mcp", &Value::Object(bare));
             }
         }
     }
 
-    fn servers_map(&mut self, f: &SourceFile, scope: ForeignScope, prefix: &str, servers: &Value) {
+    fn servers_map(
+        &mut self,
+        f: &SourceFile,
+        scope: ForeignScope,
+        project: Option<&str>,
+        prefix: &str,
+        servers: &Value,
+    ) {
         let tool = f.place.spec().tool;
         let field = if tool == ForeignTool::Codex { "mcp_servers" } else { "mcpServers" };
         let Some(map) = servers.as_object() else {
@@ -479,10 +500,10 @@ impl Collector {
         names.sort();
         for name in names {
             let Some(server) = map.get(name) else { continue };
-            let id = ForeignIdentity::of(scope, f.place, &f.path, ForeignKind::McpServer, name);
+            let id = ForeignIdentity::of(scope, f.place, &f.path, project, ForeignKind::McpServer, name);
             let outcome = convert_server_entry(&id, tool, &f.path, &format!("{prefix}:{name}"), name, server)
                 .map_or_else(EntryOutcome::Unimportable, |item| EntryOutcome::Importable(Box::new(item)));
-            self.add(f, scope, ForeignKind::McpServer, name, outcome);
+            self.add(f, scope, project, ForeignKind::McpServer, name, outcome);
         }
     }
 
@@ -503,7 +524,7 @@ impl Collector {
             if let Some(tbl) = mcp_val.as_table() {
                 let map: Map<String, Value> = tbl.iter().map(|(k, v)| (k.clone(), toml_to_json(v))).collect();
                 let prefix = if scope == ForeignScope::User { "user:mcp" } else { "project:mcp" };
-                self.servers_map(f, scope, prefix, &Value::Object(map));
+                self.servers_map(f, scope, None, prefix, &Value::Object(map));
             } else {
                 let err = UnimportableReason::InvalidField { field: "mcp_servers" };
                 self.fail(f, scope, ForeignKind::McpServer, ".codex/config.toml#mcp_servers", err);
@@ -570,26 +591,34 @@ impl Collector {
         };
         let declared =
             tbl.get("name").and_then(toml::Value::as_str).filter(|s| !s.trim().is_empty()).unwrap_or(fallback);
-        let id = ForeignIdentity::of(scope, f.place, &f.path, ForeignKind::Agent, declared);
+        let id = ForeignIdentity::of(scope, f.place, &f.path, None, ForeignKind::Agent, declared);
         let key = format!("{}:agent:{declared}", if scope == ForeignScope::User { "user" } else { "project" });
         let outcome = build_codex_agent_markdown(tbl, fallback, desc)
             .and_then(|(name, md, unmapped)| {
                 let synth = format!("{}.md", package_name(&name));
-                let converted = convert_with_secrets(&synth, LocalFile::Agent(md.into_bytes()))
+                let mut converted = convert_with_secrets(&synth, LocalFile::Agent(md.into_bytes()))
                     .map_err(|_| UnimportableReason::InvalidPath)?;
-                finalize_entry(converted, &id, &name, &key, Some(Provider::Codex), Some(&f.path), unmapped)
+                converted.plugin.definition["provider"] = json!(Provider::Codex);
+                converted.plugin.definition["ownership"]["authored"] = Value::String(f.path.clone());
+                converted.plugin.definition["source"]["locator"] = Value::String(f.path.clone());
+                finalize_entry(converted, &id, &name, &key, false, unmapped)
             })
             .map_or_else(EntryOutcome::Unimportable, |item| EntryOutcome::Importable(Box::new(item)));
-        self.add(f, scope, ForeignKind::Agent, declared, outcome);
+        self.add(f, scope, None, ForeignKind::Agent, declared, outcome);
     }
 
     fn markdown(&mut self, f: &SourceFile, kind: ForeignKind) {
         let spec = f.place.spec();
         let rel = normalize_rel_path(&f.relative_path);
-        let name = stem_of(&rel, &f.path, ".md");
-        let outcome = convert_markdown_file(f, kind, &rel, &name)
-            .map_or_else(EntryOutcome::Unimportable, |item| EntryOutcome::Importable(Box::new(item)));
-        self.add(f, spec.scope, kind, &name, outcome);
+        // Agents install under their file stem (`agents/<stem>.md`), while commands keep their relative path.
+        let fallback_name =
+            if kind == ForeignKind::Agent { stem_of("", &f.path, ".md") } else { stem_of(&rel, &f.path, ".md") };
+        match convert_markdown_file(f, kind, &rel, &fallback_name) {
+            Ok((carried_name, item)) => {
+                self.add(f, spec.scope, None, kind, &carried_name, EntryOutcome::Importable(Box::new(item)));
+            }
+            Err(r) => self.fail(f, spec.scope, kind, &fallback_name, r),
+        }
     }
 }
 
@@ -599,8 +628,8 @@ fn convert_markdown_file(
     f: &SourceFile,
     kind: ForeignKind,
     rel: &str,
-    name: &str,
-) -> Result<ImportableItem, UnimportableReason> {
+    fallback_name: &str,
+) -> Result<(String, ImportableItem), UnimportableReason> {
     let spec = f.place.spec();
     let text = read_text(f)?;
     if text.trim().is_empty() {
@@ -619,14 +648,16 @@ fn convert_markdown_file(
         },
         ForeignKind::McpServer => return Err(UnimportableReason::InvalidField { field: "kind" }),
     };
-    let id = ForeignIdentity::of(spec.scope, f.place, &f.path, kind, name);
+    let converted = convert_with_secrets(&f.path, local_file).map_err(|_| UnimportableReason::InvalidFrontmatter)?;
+    let carried = converted.plugin.definition["entries"][0]["sourceName"].as_str().unwrap_or(fallback_name).to_owned();
+    let id = ForeignIdentity::of(spec.scope, f.place, &f.path, None, kind, &carried);
     let key = format!(
-        "{}:{}:{name}",
+        "{}:{}:{carried}",
         if spec.scope == ForeignScope::User { "user" } else { "project" },
         if kind == ForeignKind::Agent { "agent" } else { "command" }
     );
-    let converted = convert_with_secrets(&f.path, local_file).map_err(|_| UnimportableReason::InvalidFrontmatter)?;
-    finalize_entry(converted, &id, name, &key, None, None, unmapped)
+    let item = finalize_entry(converted, &id, &carried, &key, false, unmapped)?;
+    Ok((carried, item))
 }
 
 fn read_text(file: &SourceFile) -> Result<&str, UnimportableReason> {
@@ -680,15 +711,11 @@ fn convert_server_entry(
 ) -> Result<ImportableItem, UnimportableReason> {
     let field = if tool == ForeignTool::Codex { "mcp_servers" } else { "mcpServers" };
     let obj = server.as_object().ok_or(UnimportableReason::InvalidField { field })?;
-    if tool == ForeignTool::Codex
-        && let Some(enabled) = obj.get("enabled")
-    {
-        match enabled.as_bool() {
-            Some(false) => return Err(UnimportableReason::Disabled),
-            Some(true) => {}
-            None => return Err(UnimportableReason::InvalidField { field: "enabled" }),
-        }
-    }
+    let disabled_in_source = match obj.get("enabled") {
+        None => false,
+        Some(Value::Bool(enabled)) => !enabled,
+        Some(_) => return Err(UnimportableReason::InvalidField { field: "enabled" }),
+    };
     let converted =
         convert_server_with_secrets(source_file, json!({ field: { name: server } }), field).map_err(|r| match r {
             ServerRefusal::UnsupportedTransport(transport) => UnimportableReason::UnsupportedTransport { transport },
@@ -696,8 +723,10 @@ fn convert_server_entry(
             ServerRefusal::AmbiguousEndpoint => UnimportableReason::AmbiguousEndpoint,
             ServerRefusal::InvalidField(field) => UnimportableReason::InvalidField { field },
         })?;
-    let unmapped = collect_unmapped(obj.keys(), |k| classify_mcp_field(tool, k));
-    finalize_entry(converted, identity, name, entry_key, None, None, unmapped)
+    let is_stdio = converted.plugin.definition["entries"][0]["transport"] == "stdio";
+    let has_headers = obj.contains_key("headers");
+    let unmapped = collect_unmapped(obj.keys(), |k| classify_mcp_field(tool, is_stdio, has_headers, k));
+    finalize_entry(converted, identity, name, entry_key, disabled_in_source, unmapped)
 }
 
 fn build_codex_agent_markdown(
@@ -752,25 +781,17 @@ fn finalize_entry(
     identity: &ForeignIdentity,
     entry_name: &str,
     entry_key: &str,
-    provider_override: Option<Provider>,
-    locator_override: Option<&str>,
+    disabled_in_source: bool,
     unmapped_fields: Vec<UnmappedField>,
 ) -> Result<ImportableItem, UnimportableReason> {
     let ConvertedLocal { mut plugin, secrets } = converted;
     plugin.definition["id"] = Value::String(identity.package_id_str().to_owned());
     plugin.definition["name"] = Value::String(package_name(entry_name));
     plugin.definition["source"]["entryName"] = Value::String(entry_key.to_owned());
-    if let Some(provider) = provider_override {
-        plugin.definition["provider"] = json!(provider);
-    }
-    if let Some(locator) = locator_override {
-        plugin.definition["ownership"]["authored"] = Value::String(locator.to_owned());
-        plugin.definition["source"]["locator"] = Value::String(locator.to_owned());
-    }
     let env_references = collect_env_references(&plugin.definition["entries"][0]);
     plugin.clone().accept().map_err(UnimportableReason::RejectedPackage)?;
     let content_fingerprint = compute_content_fingerprint(&canonical_json(&plugin.definition), &secrets);
-    Ok(ImportableItem { plugin, secrets, env_references, unmapped_fields, content_fingerprint })
+    Ok(ImportableItem { plugin, secrets, env_references, unmapped_fields, disabled_in_source, content_fingerprint })
 }
 
 fn collect_env_references(entry: &Value) -> Vec<EnvReference> {
@@ -818,18 +839,34 @@ fn has_word(list: &str, key: &str) -> bool {
     list.split_ascii_whitespace().any(|word| word == key)
 }
 
-fn classify_mcp_field(tool: ForeignTool, key: &str) -> Option<UnmappedFieldKind> {
-    const CLAUDE: &str = "type command args env cwd url headers oauth timeout title description note";
-    const CODEX: &str = "type transport command args env env_vars cwd url bearer_token_env_var http_headers \
-        env_http_headers oauth_resource scopes enabled startup_timeout_sec startup_timeout_ms tool_timeout_sec \
-        title description";
-    match tool {
-        ForeignTool::ClaudeCode if has_word(CLAUDE, key) => None,
-        ForeignTool::Codex if has_word(CODEX, key) => None,
-        ForeignTool::Codex if has_word("required enabled_tools disabled_tools", key) => {
-            Some(UnmappedFieldKind::UnsupportedSetting)
-        }
-        _ => Some(UnmappedFieldKind::UnknownField),
+fn classify_mcp_field(tool: ForeignTool, is_stdio: bool, has_headers: bool, key: &str) -> Option<UnmappedFieldKind> {
+    let codex = tool == ForeignTool::Codex;
+    let common = has_word("type timeout title description note enabled", key)
+        || (codex && has_word("transport startup_timeout_sec startup_timeout_ms tool_timeout_sec", key));
+    if common {
+        return None;
+    }
+    let known_transport = if is_stdio {
+        has_word("command args env cwd", key) || (codex && key == "env_vars")
+    } else if key == "http_headers" && has_headers {
+        false
+    } else if codex {
+        has_word("url headers http_headers env_http_headers bearer_token_env_var oauth_resource scopes", key)
+    } else {
+        has_word("url headers oauth", key)
+    };
+    if known_transport {
+        return None;
+    }
+    let unsupported = if is_stdio {
+        has_word("url headers http_headers env_http_headers bearer_token_env_var oauth oauth_resource scopes", key)
+    } else {
+        (key == "http_headers" && has_headers) || has_word("command args env environment env_vars cwd", key)
+    };
+    if unsupported || (codex && has_word("required enabled_tools disabled_tools", key)) {
+        Some(UnmappedFieldKind::UnsupportedSetting)
+    } else {
+        Some(UnmappedFieldKind::UnknownField)
     }
 }
 
@@ -882,19 +919,15 @@ fn reconcile_existing_and_conflicts(entries: &mut [ForeignEntry], existing: &[Ex
         .map(|e| (e.kind, e.name.clone(), e.tool, e.scope, e.place, e.source_file.clone(), e.identity.clone()))
         .collect();
     for (idx, entry) in entries.iter_mut().enumerate() {
-        let (current_fp, current_def) = match &entry.outcome {
-            EntryOutcome::Importable(item) => (
-                Some(item.content_fingerprint),
-                Some(Sha256Digest::hash_bytes(canonical_json(&item.plugin.definition).as_bytes())),
-            ),
-            EntryOutcome::Unimportable(_) => (None, None),
+        let current_fp = match &entry.outcome {
+            EntryOutcome::Importable(item) => Some(item.content_fingerprint),
+            EntryOutcome::Unimportable(_) => None,
         };
         for known in existing {
             if known.package_id.as_ref().map(PackageId::as_str) == Some(entry.identity.package_id_str()) {
-                entry.existing = match (known.fingerprint, current_fp, current_def) {
-                    (Some(prev), Some(fp), _) if prev == fp => ExistingMatch::Unchanged,
-                    (Some(prev), _, Some(def)) if prev == def => ExistingMatch::Unchanged,
-                    (Some(prev), Some(_), _) => ExistingMatch::Changed { previous: prev },
+                entry.existing = match (known.fingerprint, current_fp) {
+                    (Some(prev), Some(fp)) if prev == fp => ExistingMatch::Unchanged,
+                    (Some(prev), Some(_)) => ExistingMatch::Changed { previous: prev },
                     _ => ExistingMatch::SameIdentity,
                 };
             } else if known.kind == entry.kind && known.name == entry.name {

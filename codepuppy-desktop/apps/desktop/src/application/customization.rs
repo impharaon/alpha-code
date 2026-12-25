@@ -4004,7 +4004,7 @@ mod tests {
     /// The extension of an engine follows most of a change by itself. For the rest the engine loads its
     /// configuration again (`ledgerDelta` of the released client).
     #[test]
-    fn another_content_of_a_skill_counts_once_every_engine_that_runs_has_loaded_it() {
+    fn a_skill_that_came_went_or_changed_counts_once_every_engine_that_runs_has_loaded_it() {
         let desk = Desk::new("load-again");
         let mut rt = desk.start();
         desk.runs_engine(&rt);
@@ -4020,27 +4020,44 @@ mod tests {
             press(rt, "customization/consent:allow");
             assert_eq!(error(rt), None);
         };
-        imports(&mut rt, "Write it down.");
-        let [key] = &imported(&desk)[..] else { panic!("one package") };
-        assert_eq!(
-            (state(&rt, key), asked()),
-            (Some(PackageRuntimeState::Active), vec![]),
-            "a new one is there at once"
+        // It reads what a package says of its agents by itself.
+        press(&mut rt, "app/customize-agents");
+        import_file(
+            &mut rt,
+            &desk.root.join("other-tool/agents/reader.md"),
+            b"---\ndescription: Reads\n---\n\nRead.\n",
         );
+        press(&mut rt, "customization/consent:allow");
+        let [agent] = &imported(&desk)[..] else { panic!("one package") };
+        assert_eq!((state(&rt, agent), asked()), (Some(PackageRuntimeState::Active), vec![]));
 
+        imports(&mut rt, "Write it down.");
+        let mut both = imported(&desk);
+        both.retain(|key| key != agent);
+        let [key] = &both[..] else { panic!("one more package") };
+        let (loads, is_active) = (PackageRuntimeState::PendingReload, is(key, PackageRuntimeState::Active));
+        assert_eq!((state(&rt, key), asked()), (Some(loads), vec![json!({})]), "a new one");
+        desk.reports(&mut rt, (1, ReloadOutcome::Reloaded), &is_active);
         imports(&mut rt, "Write it down twice.");
-        assert_eq!((state(&rt, key), asked()), (Some(PackageRuntimeState::PendingReload), vec![json!({})]));
+        assert_eq!((state(&rt, key), asked().len()), (Some(loads), 2));
         let edit = BuiltinEdit::Hide { agent: String::from("plan"), is_hidden: true };
         host(&rt).core.borrow_mut().extensions_inline(|host, clock| host.edit_builtin(&edit, clock.now_utc())).unwrap();
-        assert_eq!(asked()[1..], [json!({ "agents": { "plan": { "hidden": true } } })]);
-        desk.reports(&mut rt, (1, ReloadOutcome::Reloaded), is(key, PackageRuntimeState::Active));
+        assert_eq!(asked()[2..], [json!({ "agents": { "plan": { "hidden": true } } })]);
+        desk.reports(&mut rt, (2, ReloadOutcome::Reloaded), &is_active);
+        let switch = |rt: &Runtime<WindowShell>, is_on| {
+            let host = host(rt);
+            let mut core = host.core.borrow_mut();
+            core.extensions_inline(|host, clock| host.set_enabled(key, is_on, clock.now_utc())).unwrap();
+        };
+        switch(&rt, false);
+        assert_eq!((state(&rt, key), asked().len()), (Some(PackageRuntimeState::Disabled), 4));
+        switch(&rt, true);
+        assert_eq!((state(&rt, key), asked().len()), (Some(loads), 5), "and on");
 
         // Without an engine there is nothing to wait for: the next one reads what is there.
-        imports(&mut rt, "Write it down three times.");
-        assert_eq!(state(&rt, key), Some(PackageRuntimeState::PendingReload));
         desk.launcher.engine.lock().unwrap().take().unwrap().ends();
         imports(&mut rt, "Never mind.");
-        assert_eq!((state(&rt, key), asked().len()), (Some(PackageRuntimeState::Active), 3));
+        assert_eq!((state(&rt, key), asked().len()), (Some(PackageRuntimeState::Active), 5));
         drop(rt);
         let rt = desk.start();
         let builtin = host(&rt).core.borrow().extensions.view.builtin.engine_config();
@@ -4128,15 +4145,15 @@ mod tests {
         let is_active = |rt: &Runtime<WindowShell>| state(rt, &key) == Some(PackageRuntimeState::Active);
         desk.reports(&mut rt, (0, ReloadOutcome::Waiting), is_active);
         switch(&rt, part("skill:skills/using-superpowers/SKILL.md"), false);
-        assert_eq!((state(&rt, &key), asked()), (Some(PackageRuntimeState::Active), (1, 1)));
+        assert_eq!((state(&rt, &key), asked()), (Some(PackageRuntimeState::PendingReload), (2, 1)));
 
         let code = plugin_entry(&desk, &key)["entry"]["id"].as_str().unwrap().to_owned();
-        for (is_on, asked_by_then) in [(false, (2, 2)), (true, (3, 3))] {
+        for (is_on, asked_by_then) in [(false, (3, 2)), (true, (4, 3))] {
             switch(&rt, part(&code), is_on);
             assert_eq!((state(&rt, &key), asked()), (Some(PackageRuntimeState::PendingReload), asked_by_then));
         }
         host(&rt).core.borrow_mut().extensions_inline(|host, clock| host.uninstall(&key, clock.now_utc())).unwrap();
-        assert_eq!((state(&rt, &key), asked()), (None, (4, 4)), "it ran in the engine until now");
+        assert_eq!((state(&rt, &key), asked()), (None, (5, 4)), "it ran in the engine until now");
     }
 
     /// A press never waits for the ledger. While its lane is busy the window goes on drawing what is on record,

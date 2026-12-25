@@ -41,7 +41,7 @@ use feature_conversation::{
 };
 use feature_customization::{BUILTIN_SAVE_KEY, BUILTIN_TEXT_KEY};
 use production::poll_until;
-use serde_json::Value;
+use serde_json::{Value, json};
 use support::*;
 
 const SEND: &str = "conversation/send";
@@ -481,6 +481,69 @@ fn what_is_changed_about_the_extensions_counts_without_a_new_start() {
     choose_in(&mut run.rt, "customization/builtin/agent:explore:menu", Message::CustomizationBan);
     go(&mut run.rt, Surface::Conversation);
     offers(&mut run, "@explore", false);
+    assert!(element(&run.rt, WINDOW_ERROR_KEY).is_none());
+    run.quits();
+}
+
+/// A skill the model picks itself is there with every file beside its text from the moment it is installed, and gone
+/// from the moment it is switched off or removed. The engine runs all the while.
+#[test]
+fn the_model_works_with_a_skill_and_its_files_as_long_as_it_is_installed() {
+    let machine = machine("chat-skill-files");
+    let mut run = Run::start(&machine);
+    run.begins();
+    run.asks("hello", "hello there");
+    let folder = machine.world.root.path.join("other-tool/skills/notes");
+    let count = folder.join("scripts/count.sh");
+    write(&folder.join("SKILL.md"), b"---\nname: notes\ndescription: Takes notes\n---\n\nSee references/style.md.\n");
+    write(&folder.join("references/style.md"), b"Short lines.\n");
+    write(&count, b"#!/bin/sh\nwc -l < notes.txt\n");
+    codepuppy_platform::make_executable(&count).unwrap();
+    let packages = |run: &mut Run| {
+        go(&mut run.rt, Surface::Customization);
+        press(&mut run.rt, "app/customize-packages");
+    };
+    let applies = |run: &mut Run| {
+        run.wait("what is installed counts", |rt| {
+            let marks = cards(rt, "customization/installed/all/").into_iter().map(|(key, _)| format!("{key}:status"));
+            let words = marks
+                .filter_map(|key| words_of(<&StatusMark>::try_from(&node(rt, &key)?).unwrap().label.as_ref()?).into());
+            words.into_iter().all(|word| word != Message::CustomizationWordApplies.key())
+        });
+        go(&mut run.rt, Surface::Conversation);
+    };
+    // The model asks for the skill, and is told what became of it.
+    let loads = |run: &mut Run, id: &str| {
+        machine.gateway.calls_next(id, "skill", &json!({ "id": "skill--notes" }));
+        run.asks(id, &format!("{id} is done"));
+        machine.gateway.turns().last().unwrap().texts("tool").pop().unwrap()
+    };
+    assert!(!loads(&mut run, "call_before").contains("<skill_files>"));
+
+    go(&mut run.rt, Surface::Customization);
+    press(&mut run.rt, "app/customize-skills");
+    import_from(&mut run.rt, folder.join("SKILL.md").to_str().unwrap());
+    press(&mut run.rt, "customization/consent:allow");
+    packages(&mut run);
+    applies(&mut run);
+    let loaded = loads(&mut run, "call_loaded");
+    let files: Vec<_> = loaded.split("<file>").skip(1).filter_map(|rest| rest.split_once("</file>")).collect();
+    let [(style, _), (script, _)] = files[..] else { panic!("{loaded}") };
+    assert_eq!(std::fs::read_to_string(style).unwrap(), "Short lines.\n");
+    machine.gateway.calls_next("call_script", "shell", &json!({ "command": script, "description": "Counts" }));
+    run.asks("count", "one");
+    let counted = machine.gateway.turns().last().unwrap().texts("tool").pop().unwrap();
+    assert!(counted.trim_start().starts_with('1'), "{counted}");
+
+    packages(&mut run);
+    let package = cards(&run.rt, "customization/installed/all/")[0].0.clone();
+    press(&mut run.rt, &package);
+    choose_in(&mut run.rt, "customization/detail:menu", Message::CustomizationTurnOn);
+    packages(&mut run);
+    applies(&mut run);
+    assert!(!loads(&mut run, "call_off").contains("<skill_files>"));
+    let found = machine.world.root.compose().layout.path(LayoutKey::EngineSkills).read_dir().unwrap();
+    assert_eq!(found.count(), 0, "where the engine finds skills");
     assert!(element(&run.rt, WINDOW_ERROR_KEY).is_none());
     run.quits();
 }

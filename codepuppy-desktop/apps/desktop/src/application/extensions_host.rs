@@ -103,7 +103,7 @@ use codepuppy_extensions::{Command as ExtensionsCommand, DomainError, InstalledP
 use codepuppy_platform::network::cloud::clip::project_clip;
 use codepuppy_platform::{
     HttpExchangePort, HttpRequest, HttpResponse, HttpUrl, HttpVerb, LoopbackHttpClient, TransportFailure,
-    resolve_contained_file,
+    make_executable, resolve_contained_file,
 };
 use codepuppy_preview::PreviewReadError;
 use codepuppy_storage::packages_db::{
@@ -115,7 +115,7 @@ use codepuppy_storage::packages_db::{
 use codepuppy_storage::{
     CommittedTx, EngineStorageInput, ExtensionRuntimeSnapshotStore, ExtensionRuntimeSnapshotV1, HostCodeBinding,
     LedgerCommit, PackagesDb, PackagesDbError, RuntimeEntry, RuntimePackage, RuntimeScope, RuntimeSnapshotInputs, TxOp,
-    read_raw, relative_path, resolve_data_layout, resolve_engine_storage_paths, write_durable,
+    classify, read_raw, relative_path, resolve_data_layout, resolve_engine_storage_paths, write_durable,
 };
 use feature_customization::{ConnectorTransport, OptionKind, OptionRow, OptionValue};
 use serde_json::{Map, Value, json};
@@ -699,6 +699,14 @@ impl CatalogFetch {
 
 type Files = BTreeMap<String, Vec<u8>>;
 
+/// Files of a package, with the folder they are unpacked into.
+struct Tree<'a> {
+    root: PathBuf,
+    files: &'a Files,
+    /// Those of them that can be run.
+    programs: BTreeSet<&'a str>,
+}
+
 /// A package a verified catalog offers, with the publication that vouches for it.
 #[derive(Clone)]
 struct Offer {
@@ -816,16 +824,26 @@ impl PackageFetch {
         };
         let package = PackageFiles { definition, files, code, set, order };
         // The commit finds them there. It puts back what a sweep took meanwhile, and says so if it cannot.
-        package.trees(&packages, &runtime).iter().try_for_each(|(root, files)| write_tree(root, files)).ok();
+        package.trees(&packages, &runtime).iter().try_for_each(write_tree).ok();
         Ok(package)
     }
 }
 
 impl PackageFiles {
     /// The trees of the package, each with the folder it is unpacked into.
-    fn trees(&self, packages: &Path, runtime: &Path) -> Vec<(PathBuf, &Files)> {
-        let own = (packages.join(self.definition.content.digest().to_hex()), &self.files);
-        let code = self.code.iter().map(|(code, _)| (runtime.join(code.digest.digest().to_hex()), &code.files));
+    fn trees(&self, packages: &Path, runtime: &Path) -> Vec<Tree<'_>> {
+        let can_run = |node: &ArchiveNode| matches!(node, ArchiveNode::File { mode, .. } if mode & 0o111 != 0);
+        let own = Tree {
+            root: packages.join(self.definition.content.digest().to_hex()),
+            files: &self.files,
+            programs: self.definition.tree.iter().filter(|e| can_run(&e.node)).map(|e| e.path.as_str()).collect(),
+        };
+        let code = self.code.iter().map(|(code, _)| Tree {
+            root: runtime.join(code.digest.digest().to_hex()),
+            files: &code.files,
+            // The engine loads it; nothing of it is run.
+            programs: BTreeSet::new(),
+        });
         [own].into_iter().chain(code).collect()
     }
 }
@@ -1333,9 +1351,8 @@ fn loads_again(was: Option<&LedgerPackage>, now: Option<&LedgerPackage>) -> bool
     };
     let of = |kind| (parts(was, kind), parts(now, kind));
     let is_changed = content(was) != content(now);
-    let (had, has) = of(LedgerComponentKind::Cloud);
-    let (skilled, skills) = of(LedgerComponentKind::Skill);
-    had != has || is_changed && (!has.is_empty() || !skilled.is_disjoint(&skills))
+    let is_due = |(had, has): (BTreeSet<String>, BTreeSet<String>)| had != has || is_changed && !has.is_empty();
+    is_due(of(LedgerComponentKind::Cloud)) || is_due(of(LedgerComponentKind::Skill))
 }
 
 /// The ledger key of a package as the runtime snapshot names it.
@@ -1430,22 +1447,29 @@ const fn transport_of(endpoint: &ConnectorEndpoint) -> ConnectorTransport {
     }
 }
 
-/// Writes `files` below `root`, whose name is the digest of what it holds: a file that is already
-/// there with the same content is left alone. Admission proved every path relative and contained.
-fn write_tree(root: &Path, files: &Files) -> Result<(), CustomizationError> {
-    for (path, content) in files {
+/// Writes the files of a tree, whose folder is named by the digest of what it holds: one that is already there with
+/// the same content is left alone. Admission proved every path relative and contained.
+fn write_tree(Tree { root, files, programs }: &Tree<'_>) -> Result<(), CustomizationError> {
+    for (path, content) in *files {
         let target = root.join(path);
-        if matches!(read_raw(&target), Ok(RawReadOutcome::Bytes(held)) if held == *content) {
-            continue;
+        if !matches!(read_raw(&target), Ok(RawReadOutcome::Bytes(held)) if held == *content) {
+            write_durable(&target, content, Confidentiality::Ordinary, &PlatformWriteHardening)
+                .map_err(CustomizationError::FilesUnwritten)?;
         }
-        write_durable(&target, content, Confidentiality::Ordinary, &PlatformWriteHardening)
-            .map_err(CustomizationError::FilesUnwritten)?;
+        if programs.contains(path.as_str()) {
+            make_executable(&target).map_err(|error| unwritten(classify(&error)))?;
+        }
     }
     Ok(())
 }
 
-/// Puts the text of every live skill where `snapshot` tells the engine to read it, before the engine
-/// is told. A package whose files are not there contributes nothing to read and is left as it is.
+const fn unwritten(failure: StorageFailure) -> CustomizationError {
+    CustomizationError::FilesUnwritten(MutationFailure::definite(failure))
+}
+
+/// Puts the text of every live skill where `snapshot` tells the engine to find it, before the engine
+/// is told. The files beside it stay in the package, where the extension has the model read them. A package
+/// whose files are not there contributes nothing to read and is left as it is.
 fn project_skills(snapshot: &ExtensionRuntimeSnapshotV1) -> Result<(), CustomizationError> {
     let text = |entry: &RuntimeEntry, field: &str| entry.entry.get(field).and_then(Value::as_str).map(str::to_owned);
     let sources = snapshot.packages.iter().flat_map(|package| {
@@ -1457,8 +1481,8 @@ fn project_skills(snapshot: &ExtensionRuntimeSnapshotV1) -> Result<(), Customiza
     for (source, projected) in sources.zip(&snapshot.enabled_skill_dirs) {
         let Some(source) = source else { continue };
         let Ok(RawReadOutcome::Bytes(content)) = read_raw(&source) else { continue };
-        let file = BTreeMap::from([(String::from("SKILL.md"), content)]);
-        write_tree(Path::new(&projected.dir), &file)?;
+        let files = BTreeMap::from([(String::from("SKILL.md"), content)]);
+        write_tree(&Tree { root: PathBuf::from(&projected.dir), files: &files, programs: BTreeSet::new() })?;
     }
     Ok(())
 }
@@ -2028,8 +2052,12 @@ impl ExtensionsHost {
     /// are committed.
     fn publish(&self, proof: &LedgerCommit) -> Result<(), CustomizationError> {
         let snapshot = self.committed.snapshot.as_ref().ok_or(CustomizationError::SnapshotUnpublished)?;
+        let Ledger::Open(db) = &self.ledger else { return Err(CustomizationError::SnapshotUnpublished) };
         project_skills(snapshot)?;
-        self.snapshot.publish_typed(proof, snapshot).map_err(|_| CustomizationError::SnapshotUnpublished)
+        self.snapshot.publish_typed(proof, snapshot).map_err(|_| CustomizationError::SnapshotUnpublished)?;
+        // What cannot be removed now is with the next change.
+        db.sweep_skills(snapshot);
+        Ok(())
     }
 
     /// Republishes from `committed` and finishes it. A read or publication that fails leaves the
@@ -2066,7 +2094,7 @@ impl ExtensionsHost {
     fn install_with(
         &mut self,
         install: &PackageInstall,
-        trees: &[(PathBuf, &Files)],
+        trees: &[Tree<'_>],
         at: UtcTimestamp,
     ) -> Result<(), CustomizationError> {
         self.observe(at);
@@ -2083,7 +2111,7 @@ impl ExtensionsHost {
         }
         let db = self.db(at)?;
         let prepared = db.begin(TxOp::Install, at)?;
-        let written = trees.iter().try_for_each(|(root, files)| write_tree(root, files));
+        let written = trees.iter().try_for_each(write_tree);
         let committed = match written.and_then(|()| Ok(db.install_package_tx(&prepared, &record, at)?)) {
             Ok(committed) => committed,
             Err(error) => {

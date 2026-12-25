@@ -55,7 +55,7 @@ pub use fs_identity::{
     resolve_contained_file,
 };
 pub use hardening::{
-    owner_only_effective, restrict_directory_to_owner, restrict_file_to_owner, sync_directory,
+    make_executable, owner_only_effective, restrict_directory_to_owner, restrict_file_to_owner, sync_directory,
     windows_owner_only_acl_args,
 };
 pub use network::{

@@ -816,7 +816,7 @@ mod tests {
             let wallets = self.wallets();
             assert_eq!(wallets.len(), 1, "{wallets:?}");
             let partition = self.partitions().join(&wallets[0]);
-            codepuppy_platform::filesystem::read_folder(&partition, 16, 64 * 1024).unwrap()
+            codepuppy_platform::filesystem::read_folder(&partition, 16, 64 * 1024).unwrap().files
         }
     }
 

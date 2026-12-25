@@ -10,6 +10,7 @@
 
 mod records;
 mod schema;
+mod skills;
 mod snapshot;
 #[cfg(test)]
 mod tests;

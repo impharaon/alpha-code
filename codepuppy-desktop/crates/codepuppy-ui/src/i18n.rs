@@ -205,6 +205,10 @@ messages! {
         zh: "对应节点或模型已不可用，已暂停",
         en: "Its endpoint or model is unavailable and paused"
     }
+    ModelsSelectedKeyMissing = "models.selected.key-missing" {
+        zh: "没有它的密钥，已暂停。请在「模型与服务商」里填写",
+        en: "Its key is missing and it is paused. Enter it in Models and providers."
+    }
     ModelsSendNoModel = "models.send.no-model" {
         zh: "暂无可发送的模型，请先选择一个模型",
         en: "There is no model to send with. Choose a model first."
@@ -2466,9 +2470,13 @@ impl Message {
     }
 
     /// The message for why a send cannot go out: the kept selection's reason, the preflight's,
-    /// or that there is no model at all.
-    pub const fn send_block(reason: SendBlockReason) -> Message {
+    /// or that there is no model at all. `misses_key` says that it is the user's key of the selected model
+    /// that is not there.
+    pub const fn send_block(reason: SendBlockReason, misses_key: bool) -> Message {
         match reason {
+            SendBlockReason::Selected(SelectedInvalidReason::ProviderGone) if misses_key => {
+                Self::ModelsSelectedKeyMissing
+            }
             SendBlockReason::Selected(reason) => Self::selected_invalid(reason),
             SendBlockReason::Preflight(reason) => Self::preflight(reason),
             SendBlockReason::NoModel => Self::ModelsSendNoModel,

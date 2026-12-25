@@ -77,6 +77,7 @@ pub fn props(
             .collect(),
         selected: models.chat_model().cloned(),
         selected_invalid: models.selected_invalid,
+        misses_key: models.missing_key.is_some(),
         preflight: models.preflight,
         picker_open,
         draft: key.map_or("", |key| draft_text(session, key)).to_owned(),
@@ -157,6 +158,7 @@ pub fn picker_props(models: &ModelsSnapshot, query: &str) -> feature_models::Pic
         variant_choices: models.variant_choices.clone(),
         variant: models.variant.clone(),
         send_block: models.send_block,
+        misses_key: models.missing_key.is_some(),
         recovery: recovery(models),
         custom_providers: models
             .custom_providers

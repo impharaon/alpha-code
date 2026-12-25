@@ -213,9 +213,9 @@ fn assert_blocked(rt: &mut Runtime<WindowShell>, reason: SelectedInvalidReason, 
         fill(rt, "models/draft", draft);
     }
     press(rt, "models/send");
-    assert_eq!(says(rt, "models/send-blocked"), Some(Message::send_block(blocked).key()));
+    assert_eq!(says(rt, "models/send-blocked"), Some(Message::send_block(blocked, false).key()));
     press(rt, "models/picker");
-    assert_eq!(says(rt, "models/picker-send-blocked"), Some(Message::send_block(blocked).key()));
+    assert_eq!(says(rt, "models/picker-send-blocked"), Some(Message::send_block(blocked, false).key()));
 }
 
 /// AC-03, AC-07: an endpoint of the user's own is typed in, partly with an input method, chosen, and

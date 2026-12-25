@@ -78,13 +78,15 @@ impl HostCore {
         };
         let catalog = codepuppy_ui::I18nCatalog::new(state.summary.locale);
         let is_shown = |failure: HostError| status_binding::view(&failure, &catalog) == *shown;
+        // The key of the model may have come or gone since it was drawn.
+        let is_said = |why: &Unsent| [false, true].into_iter().filter_map(|misses| why.notice(misses)).any(is_shown);
         let chat = picture.and_then(|drawn| drawn.draft.clone());
         if state.job_error.clone().is_some_and(is_shown) {
             if let Some(state) = self.windows.get_mut(&window) {
                 state.job_error = None;
             }
         } else if let Some(chat) = chat
-            && self.conversation.unsent(&chat).and_then(Unsent::notice).is_some_and(is_shown)
+            && self.conversation.unsent(&chat).is_some_and(is_said)
         {
             self.conversation.unsent_read(&chat);
         }

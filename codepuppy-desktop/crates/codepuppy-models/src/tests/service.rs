@@ -555,10 +555,6 @@ fn ep06_the_automatic_default_runs_only_on_a_provider_whose_key_is_there() {
     assert_eq!((default_id(snapshot), snapshot.send_block), (Some("deepseek-chat"), None));
     let snapshot = models.apply(keys(&["zhipuai"])).unwrap();
     assert_eq!((default_id(snapshot), snapshot.send_block), (Some("glm-4.5-air"), None));
-    // Not even the user's own default runs on a key that is gone.
-    let preferred = Some(mref("deepseek-byok", "deepseek-chat"));
-    let snapshot = models.apply(Command::PreferenceChanged(preferred)).unwrap();
-    assert_eq!(default_id(snapshot), Some("glm-4.5-air"));
     let snapshot = models.apply(keys(&[])).unwrap();
     assert_eq!(snapshot.default, DefaultResolution::Wait, "all the engine registered needs a key that is gone");
     assert_eq!(snapshot.preflight_recovery(), Some(ModelRecoveryAction::GuideLoginOrByokSetup));
@@ -582,7 +578,7 @@ fn a_choice_is_resolved_by_the_default_it_brings() {
     models.apply(Command::PreferenceChanged(Some(mref("deepseek-byok", "deepseek-chat")))).unwrap();
     let on = |saved: Option<SavedDefault>| {
         let resolved = models.models.snapshot_for(&ChatChoice { saved, ..ChatChoice::default() });
-        (default_id(&resolved).map(str::to_owned), resolved.source)
+        (resolved.executable_target.map(|target| target.model_id.as_str().to_owned()), resolved.source)
     };
     let saved = |model: &str| (Some(model.to_owned()), Some(ChoiceSource::SavedDefault));
     assert_eq!(on(None), saved("deepseek-chat"));
@@ -843,22 +839,74 @@ fn a_pick_goes_before_the_session_and_the_session_before_the_saved_default() {
     assert_eq!((of(snapshot), snapshot.send_target()), ((Some(ChoiceSource::Session), platform(sonnet)), gone));
 }
 
-/// A saved default that cannot run now is passed over, and the source says so. It counts again as soon as
-/// it can run.
+/// The saved default of a service of the user's own is theirs like a pick: without its key, its model or the
+/// service it stays, says why, and never becomes a model of the platform, which costs money. It runs as soon as it
+/// can.
 #[test]
-fn a_saved_default_that_cannot_run_is_no_saved_default_until_it_can() {
-    let (mut chat, source) = service(Ok(facts(1, engine_with_proxy())));
-    chat.refresh().unwrap();
-    chat.apply(Command::CatalogChanged(catalog_facts(&[], &[]))).unwrap();
-    chat.apply(Command::AccountFactsArrived(account(1, true, true, true))).unwrap();
-    let snapshot = chat.apply(Command::PreferenceChanged(Some(mref("deepseek", "deepseek-chat")))).unwrap();
+fn a_saved_default_of_the_users_own_never_becomes_a_paid_model() {
+    let own = key(ModelSource::Byok, "zhipuai-byok", "glm-4.5-air");
+    let (mut models, source) = paid_service(engine_with_proxy());
+    models.apply(keys(&[])).unwrap();
+    let kept = |snapshot: &Snapshot, model: &ModelKey| {
+        assert_one_verdict(snapshot);
+        assert_eq!((snapshot.source, snapshot.chat_model()), (Some(ChoiceSource::SavedDefault), Some(model)));
+        assert_eq!(snapshot.executable_target, None, "never the platform's default instead");
+    };
+    let gone = Some(SendBlockReason::Selected(SelectedInvalidReason::ProviderGone));
+
+    let snapshot = models.apply(Command::PreferenceChanged(Some(own.engine_ref()))).unwrap();
+    kept(snapshot, &own);
+    assert_eq!((snapshot.send_block, &snapshot.missing_key), (gone, &Some(pid("zhipuai"))), "and whose key is missing");
+
+    // The key is there and the engine does not list the model yet, or not any more.
+    let snapshot = models.apply(keys(&["zhipuai"])).unwrap();
+    kept(snapshot, &own);
+    assert_eq!(snapshot.send_block, Some(SendBlockReason::Preflight(PreflightBlockReason::ByokNotRegistered)));
+    source.set(Ok(facts(2, [engine_with_proxy(), vec![own.engine_ref()]].concat())));
+    let snapshot = models.refresh().unwrap();
+    assert_eq!((snapshot.source, snapshot.executable_target.as_ref()), (Some(ChoiceSource::SavedDefault), Some(&own)));
+    assert_eq!(snapshot.send_block, None);
+
+    // The key goes while the engine that was started with it runs on.
+    let snapshot = models.apply(keys(&["deepseek"])).unwrap();
+    kept(snapshot, &own);
+    assert_eq!(snapshot.send_block, gone);
+
+    // A service they removed, or that has no key.
+    models.apply(Command::CustomProvidersChanged(endpoints())).unwrap();
+    for (service, model) in [("removed", "x"), ("no-key", "gpt-5.4")] {
+        let theirs = key(ModelSource::Custom, service, model);
+        let snapshot = models.apply(Command::PreferenceChanged(Some(theirs.engine_ref()))).unwrap();
+        kept(snapshot, &theirs);
+        assert_eq!(snapshot.send_block, gone, "{service}");
+    }
+
+    // A pick goes before it, and so does the model of a session. Without a saved one the platform's counts.
+    let fable = key(ModelSource::Platform, PLATFORM, "claude-fable-5");
+    let snapshot = models.pick(fable.clone());
+    assert_eq!((snapshot.source, snapshot.executable_target.as_ref()), (Some(ChoiceSource::Explicit), Some(&fable)));
+    models.choice.explicit = None;
+    let snapshot = models.apply(Command::PreferenceChanged(None)).unwrap();
     assert_eq!(
         (snapshot.source, default_id(snapshot)),
         (Some(ChoiceSource::PlatformDefault), Some("deepseek-v4-flash"))
     );
-    source.set(Ok(facts(2, [engine_with_proxy(), engine_with_ds()].concat())));
-    let snapshot = chat.refresh().unwrap();
-    assert_eq!((snapshot.source, default_id(snapshot)), (Some(ChoiceSource::SavedDefault), Some("deepseek-chat")));
+}
+
+/// A saved default of the platform that cannot run now is passed over for what the user has set up, and the source
+/// says so. It counts again as soon as it can run.
+#[test]
+fn a_saved_default_of_the_platform_is_passed_over_until_it_can_run() {
+    let registered = [engine_with_proxy(), vec![mref("zhipuai-byok", "glm-4.5-air")]].concat();
+    let (mut chat, _) = service(Ok(facts(1, registered)));
+    chat.refresh().unwrap();
+    chat.apply(Command::CatalogChanged(catalog_facts(&[], &[]))).unwrap();
+    chat.apply(keys(&["zhipuai"])).unwrap();
+    chat.apply(Command::AccountFactsArrived(account(1, false, false, true))).unwrap();
+    let snapshot = chat.apply(Command::PreferenceChanged(Some(mref(PLATFORM, "claude-fable-5")))).unwrap();
+    assert_eq!((snapshot.source, default_id(snapshot)), (Some(ChoiceSource::PlatformDefault), Some("glm-4.5-air")));
+    let snapshot = chat.apply(Command::AccountFactsArrived(account(1, true, true, true))).unwrap();
+    assert_eq!((snapshot.source, default_id(snapshot)), (Some(ChoiceSource::SavedDefault), Some("claude-fable-5")));
 }
 
 /// A session of an earlier run whose model nobody read yet: a prompt names none, and the engine goes on

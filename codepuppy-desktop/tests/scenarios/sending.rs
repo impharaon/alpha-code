@@ -356,7 +356,7 @@ fn a_message_that_cannot_go_out_comes_back_with_its_reason_and_the_text_it_had()
         Some(Node::Alert { message, .. } | Node::Notice { message, .. }) => Some(*message),
         _ => None,
     };
-    let not_ready = Message::send_block(SendBlockReason::Preflight(PreflightBlockReason::NotReady)).key();
+    let not_ready = Message::send_block(SendBlockReason::Preflight(PreflightBlockReason::NotReady), false).key();
 
     assert_eq!((outside.engine.start_count(), says(&run)), (1, None), "nobody asked for the one that is warmed up");
     outside.engine.fail_next_start("no-engine");
@@ -373,7 +373,7 @@ fn a_message_that_cannot_go_out_comes_back_with_its_reason_and_the_text_it_had()
         host.models_snapshot().engine.facts != EngineModelFacts::NotReady && host.pending_background_jobs() == 0
     });
     let blocked = run.host.window_models(run.window).send_block.expect("the engine has no such model");
-    assert_eq!(says(&run), Some(Message::send_block(blocked).key()));
+    assert_eq!(says(&run), Some(Message::send_block(blocked, false).key()));
     assert_ne!(says(&run), Some(not_ready), "by now it is known");
     assert_eq!(run.draft(), "kept as it is");
     assert!(outside.engine.prompts.submitted().is_empty());
@@ -411,7 +411,7 @@ fn a_message_goes_to_no_engine_that_came_up_without_its_model() {
     assert_eq!(outside.engine.start_count(), before + 1);
     assert_eq!(outside.engine.prompts.submitted().len(), 1, "the engine that runs has no such model");
     let blocked = run.host.window_models(run.window).send_block.expect("the page knows by now");
-    assert_eq!((run.draft().as_str(), run.tells(Message::send_block(blocked))), ("kept as it is", true));
+    assert_eq!((run.draft().as_str(), run.tells(Message::send_block(blocked, false))), ("kept as it is", true));
 
     // A chat nobody picked a model for goes on with what new chats run on by now.
     run.converse(ConversationAction::EditDraft(String::new()));

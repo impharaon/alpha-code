@@ -48,7 +48,7 @@ use codepuppy_platform::{
 };
 use codepuppy_session::HistorySnapshot;
 use codepuppy_storage::{PackagesDb, RuntimeSnapshotInputs};
-use codepuppy_ui::components::{InlineNotice, PreviewCard, RailEmpty};
+use codepuppy_ui::components::{Component, InlineNotice, PreviewCard, RailEmpty};
 use codepuppy_ui::host::{A11yRole, Ime, Key, Mods, Runtime};
 use codepuppy_ui::{ChoiceLabel, Locale, Node, action_list_key, approval_part_key};
 use feature_conversation::COMPOSER;
@@ -1466,6 +1466,7 @@ pub fn badge(rt: &Runtime<WindowShell>, key: &str) -> Option<&'static str> {
 pub fn value(rt: &Runtime<WindowShell>, key: &str) -> String {
     match node(rt, key) {
         Some(Node::TextInput { value, .. } | Node::Textbox { value, .. }) => value,
+        Some(Node::Component(Component::TextArea(field))) => field.value,
         other => panic!("{key}: {other:?}"),
     }
 }

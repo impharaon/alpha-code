@@ -59,7 +59,7 @@ impl OpenOffers {
 
 impl HostCore {
     /// The folder of the chat in `window`.
-    fn chat_folder(&self, window: WindowId) -> Option<&CanonicalDirectory> {
+    pub(super) fn chat_folder(&self, window: WindowId) -> Option<&CanonicalDirectory> {
         self.windows.get(&window)?.chat.as_ref().map(|chat| &chat.directory)
     }
 

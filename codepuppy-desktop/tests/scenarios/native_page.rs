@@ -38,6 +38,7 @@ use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, Schedul
 use codepuppy_contracts::entities::{AutomationId, InstallScope};
 use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_contracts::ports::ClockPort;
+use codepuppy_contracts::session::ChangeSide;
 use codepuppy_desktop::bindings::dialog::{CLEAR_CONFIRM_KEY, CONFIRM_KEY};
 use codepuppy_desktop::bindings::gone::GONE_KEY;
 use codepuppy_desktop::bindings::palette::PALETTE;
@@ -46,18 +47,18 @@ use codepuppy_storage::packages_db::{DesiredState, PackageKey};
 use codepuppy_ui::components::palette_row_key;
 use codepuppy_ui::frame::ACCOUNT_KEY;
 use codepuppy_ui::host::{ElementInfo, Env, Key, Mods, Runtime, write_png};
-use codepuppy_ui::{Command, DiffPress, Locale, diff_part_key};
+use codepuppy_ui::{Command, DiffPress, Locale, diff_part_key, list_item_key};
 use entrypoints::*;
 use feature_automation::FeatureAction as AutomationAction;
 use feature_conversation::{COMPOSER, TIER_BUTTON};
-use feature_workspace::{TURN_KEY, WorkspaceTab};
+use feature_workspace::{MARKDOWN_KEY, TURN_COMMENT_KEY, TURN_KEY, WorkspaceTab};
 use production::CountingKeys;
 use serde_json::json;
 use support::*;
 
 /// `clear-credentials`, `clear-data` and `tooltip` are not among those of `shot.ts`: the released client asks the
 /// first two in a box of the system, which no page has.
-const PAGES: [&str; 34] = [
+const PAGES: [&str; 36] = [
     "home",
     "chat",
     "composer",
@@ -86,16 +87,18 @@ const PAGES: [&str; 34] = [
     "zoomed",
     "files",
     "changes",
+    "comments",
     "terminal",
     "preview",
     "code",
+    "block",
     "clear-credentials",
     "clear-data",
     "tooltip",
 ];
 
 /// The pages of the rail, beside a chat whose model changed two files.
-const RAIL_PAGES: [&str; 5] = ["files", "changes", "terminal", "preview", "code"];
+const RAIL_PAGES: [&str; 7] = ["files", "changes", "comments", "terminal", "preview", "code", "block"];
 
 /// The size of a new window of the released client.
 const SIZE: (f32, f32) = (1280.0, 800.0);
@@ -107,6 +110,8 @@ const COMMAND: &str = "ls -la";
 const ANSWER: &str = "文件夹里只有一份 **notes.txt**。这份周报说明了三件事：\n\n1. 原生窗口已经画出来\n2. 输入法可以组字\n3. 明暗两种外观都看过\n\n```bash\ncat notes.txt\n```";
 const WRITTEN: [&str; 2] = ["把三件事改成一段话，语气平实一点，", "最后补一句下周要做什么。"];
 const DAILY: &str = "每天汇总周报";
+/// The table of `TABLE` in `packages/ui-mac/test-visual/released/rail.ts`.
+const TABLE: &str = r#"{"columns":[{"key":"what","label":"事情"},{"key":"who","label":"谁"},{"key":"days","label":"天数","align":"right"}],"rows":[{"what":"右栏照正式版改","who":"小王","days":3},{"what":"写验收记录","who":"小李","days":1}]}"#;
 /// What `account-used-up` and `account-bills` paid for: how many days ago, the kind, the action and the amount.
 const SPENT: [(i64, &str, Option<&str>, i64); 12] = [
     (0, "usage_settled", Some("model.invoke.chat"), -1250),
@@ -495,16 +500,34 @@ impl App<'_> {
             let input = json!({ "path": format!("{}/{name}", folder.as_str()), "content": text });
             self.machine.gateway.calls_next(id, "write", &input);
         }
-        self.machine.gateway.says_next(ANSWER);
+        let table = format!("谁在哪天做完：\n\n```datatable\n{TABLE}\n```");
+        let (answer, has) =
+            if page == "block" { (&*table, "谁在哪天做完：") } else { (ANSWER, "输入法可以组字") };
+        self.machine.gateway.says_next(answer);
         fill(&mut self.rt, COMPOSER, ASKED);
         self.press("conversation/send");
-        self.until("the answer", |rt| says(rt, "输入法可以组字") && element(rt, "conversation/stop").is_none());
+        self.until("the answer", |rt| says(rt, has) && element(rt, "conversation/stop").is_none());
         go(&mut self.rt, Surface::Workspace);
         match page {
-            "changes" => {
+            "changes" | "comments" => {
                 rail::turn_to(&mut self.rt, WorkspaceTab::Review);
                 self.until("the changes", |rt| says(rt, "summary.ts"));
                 self.press(&diff_part_key(TURN_KEY, 0, DiffPress::Open));
+                if page == "comments" {
+                    self.comments("summary(names = FILES)", "为什么要留一个默认值？");
+                    self.press("workspace/turn-comment-save");
+                    self.comments("const said", "换个名字，叫 things");
+                }
+            }
+            "block" => {
+                let button = |rt: &Runtime<WindowShell>| {
+                    let keys = rt.elements().into_iter().filter_map(|info| info.key);
+                    keys.map(|key| key.to_string()).find(|key| key.ends_with(":block1:open"))
+                };
+                let open = button(&self.rt).unwrap();
+                self.press(&open);
+                let there = |rt: &Runtime<WindowShell>| node(rt, MARKDOWN_KEY).is_some();
+                self.until("the block", there);
             }
             "terminal" => {
                 terminal(&mut self.rt);
@@ -556,6 +579,21 @@ impl App<'_> {
             loaded.insert(key, packages::content(&package));
         }
         self.host().extensions_loaded(loaded);
+    }
+
+    /// Writes `note` about the line of the changes that has `words`.
+    fn comments(&mut self, words: &str, note: &str) {
+        let line = |row: &usize| {
+            let row = format!("{}/", element(&self.rt, &list_item_key(TURN_KEY, *row))?.path);
+            let of_row = |info: &ElementInfo| {
+                info.path.starts_with(&row) && info.text.as_deref().is_some_and(|text| text.contains(words))
+            };
+            self.rt.elements().iter().any(of_row).then_some(())
+        };
+        let row = (0..40).find(|row| line(row).is_some()).unwrap();
+        // It stands out of the rail a little, as in the released client.
+        press(&mut self.rt, &diff_part_key(TURN_KEY, row, DiffPress::Comment(ChangeSide::New)));
+        fill(&mut self.rt, TURN_COMMENT_KEY, note);
     }
 
     /// Two automations, one of them paused, and a run of the other that has ended.

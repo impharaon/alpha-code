@@ -13,7 +13,7 @@ use codepuppy_contracts::entities::CanonicalDirectory;
 use codepuppy_contracts::primitives::{MutationFailure, RevisionToken};
 use codepuppy_contracts::storage::StorageFailure;
 
-use crate::{DomainError, DraftKey, FileDraft, ReviewFile, TurnPatch};
+use crate::{DomainError, DraftKey, FileDraft, ReviewFile, TurnPatches, TurnReview};
 
 /// Entries of one folder that are listed until more are asked for, and how many each further batch
 /// holds; the rest is counted.
@@ -378,10 +378,13 @@ impl FolderDisk {
     pub fn review(
         &self,
         root: &CanonicalDirectory,
-        changed: Vec<TurnPatch>,
-    ) -> Result<Option<Vec<ReviewFile>>, DomainError> {
+        TurnPatches { opened, files }: TurnPatches,
+    ) -> Result<Option<TurnReview>, DomainError> {
         match self.git.prefix(root) {
-            Ok(prefix) => Ok(Some(changed.into_iter().map(|patch| ReviewFile::new(patch, &prefix)).collect())),
+            Ok(prefix) => {
+                let files = files.into_iter().map(|patch| ReviewFile::new(patch, &prefix)).collect();
+                Ok(Some(TurnReview { opened, files }))
+            }
             Err(GitError::Missing | GitError::NoRepository) => Ok(None),
             Err(error) => Err(error.into()),
         }

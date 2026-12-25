@@ -405,7 +405,7 @@ impl Part for TextArea {
             font: font.lh(line),
             ink: if self.is_enabled { palette.text_primary } else { palette.text_disabled },
             padding: [8.0, 10.0, 8.0, 10.0],
-            least: (line * f32::from(self.rows) + 16.0).max(if self.rows >= 3 { 72.0 } else { 0.0 }),
+            least: (line * f32::from(self.rows) + 16.0).max(72.0),
         });
         let frame = Frame::new(palette, self.is_enabled, self.error.is_some());
         let count = self.most.map(|most| {

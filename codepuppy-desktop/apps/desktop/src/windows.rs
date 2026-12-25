@@ -148,11 +148,13 @@ pub(crate) fn dots(typed: &str) -> String {
     "•".repeat(typed.chars().count())
 }
 
-/// A single-line text field of a page whose text is the window's own draft.
+/// A text field of a page whose text is the window's own draft. It is a single line, but for a comment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PageTextField {
     CustomProvider(CustomProviderField),
     WorkspaceFolder,
+    /// What is written about a line of the changes.
+    LineComment,
     Attachment,
     AutomationPrompt,
     /// The search of the past chats.
@@ -180,6 +182,7 @@ impl PageTextField {
         match self {
             Self::CustomProvider(field) => field.key(),
             Self::WorkspaceFolder => feature_workspace::FOLDER_INPUT_KEY,
+            Self::LineComment => feature_workspace::TURN_COMMENT_KEY,
             Self::Attachment => feature_conversation::ATTACHMENT_INPUT,
             Self::AutomationPrompt => feature_automation::INSTRUCTIONS_INPUT_KEY,
             Self::ChatSearch => feature_conversation::CHAT_SEARCH,
@@ -309,6 +312,9 @@ impl WindowState {
                 let form = self.parts.models().form()?;
                 let field = CustomProviderField::from_key(key)?;
                 Some((PageTextField::CustomProvider(field), form.text(field)))
+            }
+            Surface::Workspace if key == feature_workspace::TURN_COMMENT_KEY => {
+                self.parts.workspace().comment_text().map(|text| (PageTextField::LineComment, text))
             }
             Surface::Workspace => (key == feature_workspace::FOLDER_INPUT_KEY)
                 .then_some((PageTextField::WorkspaceFolder, self.parts.workspace().typed())),

@@ -10,6 +10,7 @@
 //! [`Message`].
 #![forbid(unsafe_code)]
 
+mod comments;
 mod files;
 mod preview;
 mod review;
@@ -21,6 +22,10 @@ use std::sync::Arc;
 use codepuppy_contracts::entities::CanonicalDirectory;
 use codepuppy_contracts::primitives::{LeaseId, ResourceLease, RevisionToken};
 use codepuppy_contracts::terminal::TerminalView;
+pub use comments::{
+    TURN_COMMENT_CANCEL_COMMAND, TURN_COMMENT_EDITOR_KEY, TURN_COMMENT_KEY, TURN_COMMENT_SAVE_COMMAND,
+    TURN_COMMENTS_KEY, TurnNote,
+};
 pub use turn::{
     TURN_ALL_COMMAND, TURN_KEY, TURN_LAYOUT_KEY, TURN_READ_COMMAND, TurnAction, TurnChangesView, TurnPlace, TurnState,
 };
@@ -1131,8 +1136,10 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
         UiIntent::Command(DISCARD_FILE_COMMAND) => {
             props.draft.as_ref().is_some_and(|draft| !draft.saving).then_some(FeatureAction::DiscardFile)
         }
-        UiIntent::Command(TURN_ALL_COMMAND | TURN_READ_COMMAND)
-        | UiIntent::Choose { listbox: TURN_LAYOUT_KEY, .. }
+        UiIntent::Command(
+            TURN_ALL_COMMAND | TURN_READ_COMMAND | TURN_COMMENT_SAVE_COMMAND | TURN_COMMENT_CANCEL_COMMAND,
+        )
+        | UiIntent::Choose { listbox: TURN_LAYOUT_KEY | TURN_COMMENTS_KEY, .. }
         | UiIntent::Diff { .. }
             if props.reviews(ReviewShown::Turn) =>
         {

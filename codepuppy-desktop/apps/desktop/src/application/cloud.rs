@@ -1109,11 +1109,11 @@ impl HostCore {
         })
     }
 
-    /// Whether the keywords read for the current account let the draft of `key` be sent; without a
-    /// list they let everything. A refused draft stays as it is, so it can be changed and sent.
+    /// Whether the keywords read for the current account let the draft of `key` be sent, with the comments that
+    /// go along; without a list they let everything. A refused draft stays as it is, so it can be changed and sent.
     pub(super) fn draft_passes(&self, key: &DraftKey) -> Result<(), HostError> {
-        let text = models_binding::draft_text(self.conversation.snapshot(), key);
-        let verdict = self.cloud.host.read().unwrap_or_default().moderate(self.account.epoch(), text, None);
+        let text = self.draft_words(key);
+        let verdict = self.cloud.host.read().unwrap_or_default().moderate(self.account.epoch(), &text, None);
         match verdict {
             ModerationVerdict::Clear => Ok(()),
             ModerationVerdict::BlockedByModeration { .. } => {

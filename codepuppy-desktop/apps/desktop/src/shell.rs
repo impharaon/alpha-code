@@ -19,7 +19,7 @@ use codepuppy_contracts::entities::{AccountEpoch, SurfaceMode, WindowId};
 use codepuppy_contracts::system::SystemFailure;
 use codepuppy_platform::{HostTarget, host_target};
 use codepuppy_session::DraftKey;
-use codepuppy_ui::frame::{TITLE_BAR_HEIGHT, TRAFFIC_LIGHTS};
+use codepuppy_ui::frame::{RAIL_KEY, TITLE_BAR_HEIGHT, TRAFFIC_LIGHTS};
 use codepuppy_ui::host::{
     AboutPanel, App, AppHandle, AppSpec, ClipboardContent, CloseResponse, Cx, El, Env, FileDialogOptions, Ime, Key,
     KeyEvent, KeyPlatform, MenuItem, Mods, Runtime, Titlebar, Tx, WindowSpec, col, open_window,
@@ -54,6 +54,10 @@ pub(crate) enum SystemAsk {
     OpenLink(String),
     /// What is keyed so gets the keyboard, as soon as it is shown.
     Focus(&'static str),
+    /// The same for a row of a list, or a part of one, which is scrolled into view.
+    FocusPart(String),
+    /// The row with this key gets the keyboard, in the middle of what is seen of its list. The path leads to it.
+    Centre { path: String, row: String },
     /// What is keyed so is scrolled into view.
     Reveal(String),
     /// The window goes full screen, or comes back.
@@ -877,6 +881,15 @@ impl WindowShell {
             }
             // A terminal says by its cursor that it has the keyboard.
             SystemAsk::Focus(key) => tx.focus_when_shown(key, key != feature_workspace::TERMINAL_SCREEN_KEY),
+            SystemAsk::FocusPart(key) => {
+                tx.scroll_into_view(key.clone());
+                tx.focus_when_shown(key, true);
+            }
+            SystemAsk::Centre { path, row } => {
+                // At once: a glide goes only as far as the piece around lines that were not made yet.
+                tx.scroll_center_in_instant(RAIL_KEY, path);
+                tx.focus_when_shown(row, true);
+            }
             SystemAsk::Reveal(key) => tx.scroll_into_view(key),
             SystemAsk::FullScreen => tx.toggle_full_screen(),
             SystemAsk::ChooseFolder { .. } | SystemAsk::SaveCopy { .. } | SystemAsk::SaveText { .. }

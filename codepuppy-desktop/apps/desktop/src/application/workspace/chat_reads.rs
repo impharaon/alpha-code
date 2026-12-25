@@ -194,7 +194,9 @@ impl HostCore {
         }
     }
 
-    /// Reads what the workspace pages on screen show of their chats and that has gone on since.
+    /// Reads what the workspace pages on screen show of their chats and that has gone on since. The changes of a
+    /// chat whose next message has comments on them are read also while the rail is closed: the message says
+    /// which comments are about an older turn.
     pub(super) fn poll_chat_reads(&mut self) {
         let chats = self.windows.values().filter_map(|state| state.chat.as_ref()?.session.clone());
         let chats: BTreeSet<SessionId> = chats.collect();
@@ -204,18 +206,20 @@ impl HostCore {
             let Some(state) = self.windows.get(&window) else { continue };
             let view = &state.parts.workspace().view;
             let (reviewed, files) = (view.review_shown, view.files_shown);
-            let Some(chat) = state.chat.clone().filter(|_| state.shows(Surface::Workspace)) else {
-                continue;
-            };
-            let (Some(session), Some(page)) = (chat.session, self.rail_page(window)) else { continue };
+            let page = self.rail_page(window);
+            let has_comments =
+                || self.draft_key(window).is_some_and(|key| !self.conversation.snapshot().comments_of(&key).is_empty());
+            let Some(chat) = state.chat.clone().filter(|_| page.is_some() || has_comments()) else { continue };
+            let Some(session) = chat.session else { continue };
             // How many files it changed stands on the tab whatever page is seen. That alone is not worth the
             // start of an engine.
-            let is_read = page == WorkspaceTab::Review && reviewed == ReviewShown::Turn;
+            let is_read = page == Some(WorkspaceTab::Review) && reviewed == ReviewShown::Turn;
             self.review_turn(window, session.clone(), chat.directory.clone(), is_read);
-            if page == WorkspaceTab::Files && files == FilesShown::Produced {
+            if page == Some(WorkspaceTab::Files) && files == FilesShown::Produced {
                 self.read_produced(window, session, chat.directory);
             }
         }
+        self.follow_jumps();
     }
 }
 

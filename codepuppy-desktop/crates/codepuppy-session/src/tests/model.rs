@@ -249,10 +249,10 @@ fn a_message_that_waits_is_given_its_model_and_leaves_the_draft_it_came_from() {
     type_text(&mut sessions, "early");
     let mut first = sessions.prepare_prompt_submission(&new, dir(), PromptOrigin::Composer, &ids).unwrap();
     // Pressed again while it waits it is the same message, and with another text one more in the same chat.
-    let again = sessions.prepare_after(Some(&first), &new, dir(), PromptOrigin::Composer, &ids);
+    let again = sessions.prepare_after(Some(&first), &new, dir(), PromptOrigin::Composer, &ids, &|_| false);
     assert_eq!(again.err(), Some(DomainError::SubmissionInFlight));
     type_text(&mut sessions, "and later");
-    let later = sessions.prepare_after(Some(&first), &new, dir(), PromptOrigin::Composer, &ids).unwrap();
+    let later = sessions.prepare_after(Some(&first), &new, dir(), PromptOrigin::Composer, &ids, &|_| false).unwrap();
     assert_ne!(later.submission().message_id, first.submission().message_id);
 
     type_text(&mut sessions, "early");

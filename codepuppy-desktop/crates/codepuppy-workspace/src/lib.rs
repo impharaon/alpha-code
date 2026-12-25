@@ -15,6 +15,7 @@ mod memory;
 mod produced;
 mod registry;
 mod review;
+mod review_lines;
 mod sha256;
 mod terminal;
 mod terminal_input;
@@ -57,6 +58,7 @@ pub use review::{
     REVIEW_SPLIT_WIDTH, ReviewBody, ReviewFile, ReviewLine, ReviewRow, ReviewSegment, ReviewShown, ReviewView,
     TurnPatch, block_row,
 };
+pub use review_lines::{ReviewNote, TurnPatches, TurnReview, line_row};
 pub use terminal::{TERMINAL_COLORS, TERMINAL_LINES, TerminalScreen, TerminalSelect, TerminalShown};
 pub use terminal_input::{
     MouseAct, MouseButton, MouseEncoding, MouseReports, TerminalKey, TerminalModes, TerminalMods,

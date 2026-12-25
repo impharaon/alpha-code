@@ -637,6 +637,18 @@ messages! {
         zh: "助手在回合中修改文件后，改动会显示在这里。",
         en: "When the assistant edits files in a turn, the changes show up here."
     }
+    WorkspaceTurnComment = "workspace.turn.comment" { zh: "添加评论", en: "Add comment" }
+    WorkspaceTurnCommentLabel = "workspace.turn.comment.label" { zh: "评论第 {line} 行", en: "Comment on line {line}" }
+    WorkspaceTurnCommentPlaceholder = "workspace.turn.comment.placeholder" {
+        zh: "写下你对这一行的意见",
+        en: "What should change on this line?"
+    }
+    WorkspaceTurnCommentConfirm = "workspace.turn.comment.confirm" { zh: "评论", en: "Comment" }
+    WorkspaceTurnCommentSave = "workspace.turn.comment.save" { zh: "保存", en: "Save" }
+    WorkspaceTurnCommentCancel = "workspace.turn.comment.cancel" { zh: "取消", en: "Cancel" }
+    WorkspaceTurnCommentEmpty = "workspace.turn.comment.empty" { zh: "先写点内容", en: "Write something first" }
+    WorkspaceTurnCommentEdit = "workspace.turn.comment.edit" { zh: "编辑评论", en: "Edit comment" }
+    WorkspaceTurnCommentRemove = "workspace.turn.comment.remove" { zh: "删除评论", en: "Delete comment" }
     WorkspaceTurnFailed = "workspace.turn.failed" { zh: "没有读到本回合的改动", en: "The changes of this turn couldn’t be read" }
     WorkspaceTerminalNew = "workspace.terminal.new" { zh: "新建终端", en: "New terminal" }
     WorkspaceTerminalNone = "workspace.terminal.none" { zh: "还没有终端", en: "No terminals yet" }
@@ -1277,6 +1289,7 @@ messages! {
         en: "“{}” couldn’t be read. Try again."
     }
     ConversationAttach = "conversation.attachment.add" { zh: "添加附件", en: "Add attachment" }
+    ConversationCommentOutdated = "conversation.comment.outdated" { zh: "旧版本", en: "Older version" }
     ConversationRemoveAttachment = "conversation.attachment.remove" { zh: "移除附件", en: "Remove attachment" }
     ConversationAttachmentLoading = "conversation.attachment.loading" { zh: "正在读取附件…", en: "Reading the attachment…" }
     ConversationTranscriptLoading = "conversation.transcript.loading" { zh: "正在生成文字稿…", en: "Making a transcript…" }

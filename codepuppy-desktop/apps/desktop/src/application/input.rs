@@ -19,6 +19,11 @@ pub(super) fn single_line(typed: &str) -> String {
     typed.chars().filter(|c| *c != '\n' && *c != '\r').collect()
 }
 
+/// Text arriving in `field`: only a comment has lines.
+fn written(field: PageTextField, typed: &str) -> String {
+    if field == PageTextField::LineComment { typed.to_owned() } else { single_line(typed) }
+}
+
 impl DesktopHost {
     /// The text field that has the focus in `window`, with its text.
     fn edited_field(&self, window: WindowId, focused: Option<&str>) -> Option<(String, EditedField, String)> {
@@ -322,6 +327,7 @@ impl DesktopHost {
         match field {
             PageTextField::CustomProvider(field) => core.type_in_form(window, field, text),
             PageTextField::WorkspaceFolder => core.type_in_workspace(window, text),
+            PageTextField::LineComment => core.type_comment(window, text),
             PageTextField::Attachment => core.type_attachment(window, text),
             PageTextField::AutomationPrompt => core.type_automation(window, text),
             PageTextField::ChatSearch => core.type_chat_search(window, text),
@@ -419,7 +425,7 @@ impl DesktopHost {
         match left {
             // Its dots are not what was typed.
             Some((field, _)) if field.is_secret() => {}
-            Some((field, text)) => self.edit_page_text(window, field, text + &single_line(&open.shown)),
+            Some((field, text)) => self.edit_page_text(window, field, text + &written(field, &open.shown)),
             None if open.field == feature_models::SEARCH_KEY => {
                 self.edit_search(window, SearchEdit::Append(open.shown));
             }
@@ -493,7 +499,7 @@ impl DesktopHost {
         if let Some((field, current)) = self.focused_page_text(window, focused) {
             let taken = self.compose_in_page(window, field.key(), field.is_secret(), event);
             if let Ime::Commit(text) = event {
-                self.edit_page_text(window, field, current + &single_line(text));
+                self.edit_page_text(window, field, current + &written(field, text));
             }
             return taken;
         }
@@ -546,6 +552,9 @@ impl DesktopHost {
     /// Takes a key for the text that has the focus: typed text and backspace edit the draft, settings text
     /// field, picker search or page text field. Any other key is left to [`Self::run_key`].
     pub fn handle_key(&self, window: WindowId, event: &KeyEvent, focused: Option<&str>) -> bool {
+        if focused == Some(feature_workspace::TURN_COMMENT_KEY) && self.comment_key(window, event) {
+            return true;
+        }
         let plain = !(event.mods.cmd || event.mods.ctrl || event.mods.alt || event.mods.logo);
         if plain
             && let Some((field, current)) = self.focused_settings_field(window, focused)
@@ -566,7 +575,7 @@ impl DesktopHost {
         }
         if plain && let Some((field, current)) = self.focused_page_text(window, focused) {
             let edited = match &event.key {
-                Key::Text(typed) => Some(current + &single_line(typed)),
+                Key::Text(typed) => Some(current + &written(field, typed)),
                 Key::Backspace => {
                     let mut text = current;
                     text.pop();

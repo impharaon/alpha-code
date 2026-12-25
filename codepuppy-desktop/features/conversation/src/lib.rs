@@ -10,6 +10,7 @@
 //! focus (#1478): the timeline, tabs and composer stay usable.
 #![forbid(unsafe_code)]
 
+mod comments;
 mod elicitation;
 
 use std::ops::Range;
@@ -18,10 +19,11 @@ use codepuppy_contracts::entities::{
     InboxItemId, MessageId, PartId, PreviewResourceRef, RiskClassification, SessionId,
 };
 use codepuppy_contracts::permissions::PermissionTier;
-use codepuppy_contracts::session::PromptDelivery;
+use codepuppy_contracts::session::{CommentId, PromptDelivery};
 use codepuppy_ui::components::{Markdown, markdown_block, markdown_link};
 use codepuppy_ui::{ActionListButton, Choice, ChoiceLabel, Command, Message, Node, Tone, UiIntent, risk_tone};
 
+pub use comments::{COMMENTS, CommentChipView};
 pub use elicitation::{
     ELICITATION_CANCEL, ELICITATION_REFUSED, ELICITATION_SUBMIT, ELICITATION_TIMED_OUT, ElicitationControl,
     ElicitationFieldView, ElicitationStatus, ElicitationView, elicitation_field, elicitation_input,
@@ -420,6 +422,8 @@ pub struct ViewProps {
     /// The input method's open composition, shown after the draft and not part of it.
     pub preedit: Option<String>,
     pub attachments: Vec<AttachmentChipView>,
+    /// What goes along about lines of the changes.
+    pub comments: Vec<CommentChipView>,
     /// The list over the composer; `None` while it is closed.
     pub offers: Option<OffersView>,
     /// `None` while it is not known.
@@ -462,6 +466,7 @@ impl ViewProps {
             draft: String::new(),
             preedit: None,
             attachments: Vec::new(),
+            comments: Vec::new(),
             offers: None,
             context: None,
             info: None,
@@ -480,7 +485,7 @@ impl ViewProps {
     /// A definite refusal sent nothing, so the draft may be sent again; an unconfirmed send may not.
     fn can_send(&self) -> bool {
         let is_free = matches!(self.submission, SubmissionState::Idle | SubmissionState::Refused);
-        (is_free || self.waits()) && !self.draft.trim().is_empty()
+        (is_free || self.waits()) && (!self.draft.trim().is_empty() || !self.comments.is_empty())
     }
 
     /// Whether there is a running answer to end, or a message that waits to take back.
@@ -627,6 +632,9 @@ pub enum FeatureAction {
     ExportJson,
     /// Take the attachment at this index of [`ViewProps::attachments`] off the draft.
     RemoveAttachment(usize),
+    /// Go to the line this one of [`ViewProps::comments`] is about.
+    ShowComment(CommentId),
+    RemoveComment(CommentId),
     /// Open the tier selector, or close it again.
     ToggleTiers,
     /// Send the next messages of this chat in this tier.
@@ -1195,6 +1203,7 @@ pub fn view(props: &ViewProps) -> Node {
     }
     children.extend(attachments_node(props));
     children.extend(attached_files_node(props));
+    children.extend(comments::node(&props.comments));
     children.push(attach_node(props));
     children.extend(props.offers.as_ref().map(offers_node));
     children.push(Node::Textbox {
@@ -1290,6 +1299,7 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
         UiIntent::Choose { listbox: ATTACHED_FILES, index } => {
             (index < props.attachments.len()).then_some(FeatureAction::RemoveAttachment(index))
         }
+        UiIntent::Choose { listbox: COMMENTS, .. } => comments::intent_action(&props.comments, intent),
         UiIntent::Choose { listbox: TIERS, index } => {
             let tier = PermissionTier::ALL.get(index).copied();
             tier.filter(|_| props.choosing_tier).map(FeatureAction::SelectTier)

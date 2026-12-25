@@ -82,7 +82,7 @@ pub fn changes(is_split: bool) -> Node {
     let rows: Arc<[DiffRow]> = rows.into();
     page(nodes![
         head.sides("gallery/changes-sides", is_split, true).all("gallery.press", true),
-        Node::Diff { key: "gallery/changes", label_message: Message::WorkspaceTurnLabel.key(), rows },
+        Node::Diff { key: "gallery/changes", label_message: Message::WorkspaceTurnLabel.key(), rows, notes: None },
     ])
 }
 

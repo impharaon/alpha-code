@@ -36,6 +36,7 @@ use crate::runtime::LeaseBook;
 
 mod answers;
 mod chat_reads;
+mod comments;
 mod pictures;
 mod produced;
 mod review;
@@ -187,6 +188,11 @@ impl WindowPart for WorkspacePart {
 impl WorkspacePart {
     pub(crate) const fn typed(&self) -> &str {
         self.typed.as_str()
+    }
+
+    /// What the window writes about a line of the changes, while it does.
+    pub(crate) fn comment_text(&self) -> Option<&str> {
+        self.review.comment_text()
     }
 }
 
@@ -1168,7 +1174,7 @@ impl HostCore {
         props.typed.clone_from(&part.typed);
         props.width = state.columns.width(Column::Rail, state.is_in_chat()).max(0.0) as u16;
         props.has_chat = chat.is_some_and(|chat| chat.session.is_some());
-        props.turn = self.turn_state(state);
+        props.turn = self.turn_state(window, state);
         if props.files_shown == FilesShown::Produced {
             props.produced = self.produced_state(state);
         }

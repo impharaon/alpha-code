@@ -48,7 +48,7 @@ use codepuppy_session::{
     CallKind, CallsUnread, ChatListing, ControlFailure, ElicitationReply, EngineControl, EngineControlPort,
     PromptReceipt, PromptReconcilePort, PromptTransportPort, ReconcileOutcome, SentCommand, SlashCall, send_prepared,
 };
-use codepuppy_workspace::{ToolWrite, TurnPatch};
+use codepuppy_workspace::{ToolWrite, TurnPatches};
 
 use super::PlatformWriteHardening;
 use super::account_link::AccountLink;
@@ -117,7 +117,7 @@ pub trait EngineLivePort: Send + Sync {
         self.connection().ok_or(EngineReadError::Refused)?.list_chats()
     }
     /// What the last turn of `session` changed. Waits for the engine, so never on the UI thread.
-    fn turn_changes(&self, session: &SessionId) -> Result<Vec<TurnPatch>, EngineReadError> {
+    fn turn_changes(&self, session: &SessionId) -> Result<TurnPatches, EngineReadError> {
         self.connection().ok_or(EngineReadError::Refused)?.turn_changes(session)
     }
     /// What the tools of `session` and its subagents wrote. Waits for the engine, so never on the UI thread.
@@ -1432,7 +1432,7 @@ impl LazyEngine {
         &self,
         session: &SessionId,
         generation: EngineGeneration,
-    ) -> Option<Result<Vec<TurnPatch>, EngineReadError>> {
+    ) -> Option<Result<TurnPatches, EngineReadError>> {
         self.on_live_of(generation, "conversation.changes", |live| live.turn_changes(session))
     }
 

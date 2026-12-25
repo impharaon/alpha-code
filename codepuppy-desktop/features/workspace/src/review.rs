@@ -103,7 +103,7 @@ fn changes(props: &ViewProps) -> Vec<Node> {
         props.selected_change.as_ref().is_some_and(|path| changes.iter().any(|change| &change.path == path));
     if shows_selected && !props.hunks.is_empty() {
         let label_message = Message::WorkspaceDiffLabel.key();
-        nodes.push(Node::Diff { key: HUNKS_KEY, label_message, rows: rows(&props.hunks) });
+        nodes.push(Node::Diff { key: HUNKS_KEY, label_message, rows: rows(&props.hunks), notes: None });
     }
     nodes
 }

@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 
 use codepuppy_contracts::entities::{CanonicalDirectory, WorkspaceId};
 use codepuppy_contracts::primitives::{LeaseGeneration, LeaseId, LeaseOwner, ResourceLease, RevisionToken};
+use codepuppy_contracts::session::{ChangeSide, CommentId};
 use codepuppy_contracts::terminal::{TerminalLine, TerminalLook, TerminalRun};
 use codepuppy_ui::components::{
     CodeView, JsonRow, JsonWords, PreviewCard, PreviewFrame, PreviewPicture, RailEmpty, Status, all_files_key,
@@ -1207,7 +1208,53 @@ fn changed(split: bool, can_split: bool) -> TurnState {
         all_open: false,
         rows: rows.into(),
         places: places.into(),
+        notes: Vec::new(),
     })
+}
+
+/// The same with a comment under the added line, and one that is written under the pair.
+fn commented(text: &str) -> TurnState {
+    let TurnState::Changed(mut shown) = changed(false, true) else { unreachable!() };
+    let label = String::from("评论第 7 行");
+    let editor = TurnNote::Edited { label, text: text.to_owned(), is_new: true };
+    shown.notes = vec![TurnNote::Written { id: CommentId(3), text: String::from("为什么？") }, editor];
+    let mut rows = shown.rows.to_vec();
+    rows.insert(4, DiffRow::Notes(vec![0]));
+    rows.insert(6, DiffRow::PairNotes([vec![1], Vec::new()]));
+    let mut places = shown.places.to_vec();
+    places.insert(4, places[3].clone());
+    places.insert(6, places[5].clone());
+    (shown.rows, shown.places) = (rows.into(), places.into());
+    TurnState::Changed(shown)
+}
+
+#[test]
+fn a_line_is_written_about_and_what_is_written_is_changed_and_taken_away() {
+    let asked = |state: TurnState, key: &str| {
+        let props = turn(state);
+        let page = view(&props);
+        page.validate().unwrap();
+        let action = press(&mut runtime(page, Locale::ZhCn), key).and_then(|intent| intent_action(&props, intent));
+        action.map(|action| match action {
+            FeatureAction::Review(action) => action,
+            other => panic!("{other:?}"),
+        })
+    };
+    let path: Arc<str> = Arc::from("src/main.rs");
+    let way = |row, side| diff_part_key(TURN_KEY, row, DiffPress::Comment(side));
+    let on = |side| Some(TurnAction::Comment { path: Arc::clone(&path), side, line: 7 });
+    assert_eq!(asked(changed(false, true), &way(3, ChangeSide::New)), on(ChangeSide::New));
+    assert_eq!(asked(changed(false, true), &way(4, ChangeSide::Old)), on(ChangeSide::Old));
+    let part = |part: &str| format!("{TURN_COMMENTS_KEY}-3:{part}");
+    assert_eq!(asked(commented(""), &part("edit")), Some(TurnAction::EditComment(CommentId(3))));
+    assert_eq!(asked(commented(""), &part("remove")), Some(TurnAction::RemoveComment(CommentId(3))));
+    let (save, cancel) = ("workspace/turn-comment-save", "workspace/turn-comment-cancel");
+    assert_eq!(asked(commented("看这里"), save), Some(TurnAction::SaveComment));
+    assert_eq!(asked(commented(" \n"), save), None, "nothing is written yet");
+    assert_eq!(asked(commented(""), cancel), Some(TurnAction::CancelComment));
+    // Nothing is being written there.
+    let press = |command| intent_action(&turn(changed(false, true)), UiIntent::Command(command));
+    assert_eq!([TURN_COMMENT_SAVE_COMMAND, TURN_COMMENT_CANCEL_COMMAND].map(press), [None, None]);
 }
 
 #[test]

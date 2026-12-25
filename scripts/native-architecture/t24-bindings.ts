@@ -746,10 +746,16 @@ export const IPC: Record<string, Binding> = {
     published: /^(feedback-submit|export-debug-logs)$|\/feedback-ipc\.ts$/,
   },
   "ipc.cli": {
-    action: "install_cli",
+    action: "CommandLineTool",
     unserved: 1,
-    seen: ["parse", "parse_arguments"],
-    absent: ["install_cli", "cli_installer"],
+    proof: {
+      says: [
+        "assert_eq!(installs(&mut desktop), ready);",
+        "CommandLineEntry::Found(Ok(CommandLineState::Taken(file.clone())))",
+        "CommandLineEntry::NotInstalled(SystemFailure::NotPermitted)",
+      ],
+    },
+    seen: ["install_command_line", "look_at_command_line", "tool"],
     says: { gap: "命令行工具" },
     published: /^install-cli$|\/cli-installer\.ts$/,
   },
@@ -1076,9 +1082,15 @@ export const CALLBACKS: Record<string, Binding> = {
     published: /^app:(requestSingleInstanceLock|second-instance|activate)$/,
   },
   "cli-installer": {
-    action: "install_cli",
-    seen: ["parse_arguments"],
-    absent: ["install_cli", "cli_installer"],
+    action: "CommandLineTool",
+    proof: {
+      says: [
+        "assert_eq!(installs(&mut desktop), ready);",
+        "CommandLineEntry::Found(Ok(CommandLineState::Taken(file.clone())))",
+        "CommandLineEntry::NotInstalled(SystemFailure::NotPermitted)",
+      ],
+    },
+    seen: ["install_command_line", "look_at_command_line", "tool"],
     says: { gap: "命令行工具安装器" },
     published: /(?!)/,
   },

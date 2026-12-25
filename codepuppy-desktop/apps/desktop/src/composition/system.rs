@@ -15,12 +15,14 @@ use codepuppy_platform::release_manifest::ReleaseVersion;
 use codepuppy_platform::system::app_update::{
     AppUpdatePort, AppUpdates, FailedInstallation, OfferedRelease, ReleaseSource, UpdateFailure,
 };
+use codepuppy_platform::system::command_line::{CommandLinePort, CommandLineTool};
 use codepuppy_platform::system::log_files::{LogFiles, LogPort};
+use codepuppy_platform::system::login_shell::search_path;
 use codepuppy_platform::system::logs::{ExportedLogs, LogArchivePort, SystemLogArchive};
 use codepuppy_platform::system::relaunch::SystemRelaunch;
 use codepuppy_platform::{
-    Ed25519Verifier, HttpUrl, ReleaseTrustRootV1, SystemClock, own_executable, packaged_resources, updates_dir,
-    user_home,
+    Ed25519Verifier, HostTarget, HttpUrl, ReleaseTrustRootV1, SystemClock, host_target, own_executable,
+    packaged_resources, updates_dir, user_home,
 };
 use codepuppy_storage::chats::ChatsDatabase;
 use codepuppy_storage::resolve_data_layout;
@@ -47,8 +49,9 @@ impl SystemPorts {
         let (updates, logs) = (updates(layout.layout().channel, clock), logs(layout, clock));
         let program = own_executable();
         let licences = program.as_deref().and_then(packaged_resources).map(|files| files.join(LICENCES));
+        let command_line = program.as_deref().and_then(command_line);
         let relaunch = program.map(|program| Arc::new(SystemRelaunch::new(&program, started_with())) as Arc<_>);
-        Self { updates, changelog, logs, relaunch, licences, ..Self::default() }
+        Self { updates, changelog, logs, relaunch, licences, command_line, ..Self::default() }
     }
 
     /// The same with the logs of the engines that work on `storage` and the chats they write to `chats`, and with
@@ -100,6 +103,12 @@ const LICENCES: &str = "NOTICE.txt";
 /// What this process was started with, for the next one. A link was followed and is not again.
 fn started_with() -> Vec<OsString> {
     std::env::args_os().skip(1).filter(|word| !word.to_str().is_some_and(is_deep_link)).collect()
+}
+
+/// The command in a terminal that opens `program`. Only macOS has one.
+fn command_line(program: &Path) -> Option<Arc<dyn CommandLinePort>> {
+    let folder = user_home().ok().filter(|_| host_target() == HostTarget::MacOs)?.join(".local").join("bin");
+    Some(Arc::new(CommandLineTool::new(program, folder, || search_path().unwrap_or_default())))
 }
 
 fn downloads() -> Option<PathBuf> {

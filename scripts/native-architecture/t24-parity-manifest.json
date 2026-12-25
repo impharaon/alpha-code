@@ -1975,18 +1975,23 @@
       "channels": ["install-cli"],
       "legacySourceFiles": ["packages/ui-mac/src/main/cli-installer.ts"],
       "unservedChannels": ["install-cli"],
-      "nativeOwnerCrate": "codepuppy-desktop",
-      "nativeSourceFiles": ["codepuppy-desktop/apps/desktop/src/bootstrap.rs"],
-      "requiredSymbols": ["parse_arguments"],
-      "verificationTests": [
-        "codepuppy-desktop/apps/desktop/src/bootstrap.rs::the_command_line_selects_the_mode_and_an_absolute_data_root",
-        "codepuppy-desktop/apps/desktop/src/bootstrap.rs::the_command_line_names_a_workspace_only_explicitly"
+      "nativeOwnerCrate": "codepuppy-platform",
+      "nativeSourceFiles": [
+        "codepuppy-desktop/crates/codepuppy-platform/src/system/command_line.rs",
+        "codepuppy-desktop/crates/codepuppy-platform/src/system/login_shell.rs",
+        "codepuppy-desktop/apps/desktop/src/application/system/command_line.rs"
       ],
-      "evidenceLevel": "②",
+      "requiredSymbols": ["CommandLineTool", "search_path", "install_command_line"],
+      "verificationTests": [
+        "codepuppy-desktop/tests/scenarios/own_program.rs::the_command_for_a_terminal_is_installed_where_the_user_may_write",
+        "codepuppy-desktop/tests/scenarios/own_program.rs::a_system_without_such_a_command_has_nothing_to_show",
+        "codepuppy-desktop/crates/codepuppy-platform/src/system/command_line.rs::the_command_opens_the_folder_it_is_given",
+        "codepuppy-desktop/crates/codepuppy-platform/src/system/command_line.rs::a_file_of_somebody_else_stays_and_a_closed_folder_says_so"
+      ],
+      "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "不能把命令行工具装到 `PATH`：`system/command_line.rs` 能安装、修复和移除，没有页面调用。原生只解析自己的启动参数：`--workspace`、`--data-root`、`--headless-smoke`、`--engine-smoke` 和链接。",
-      "nativeCounterpart": "none",
-      "absentInNative": ["install_cli", "cli_installer"]
+      "gap": "能查看、安装和修复终端里的 `codepuppy` 命令行工具，别的程序的同名文件不会被覆盖。设置的「运行环境」还没有这一行，用户现在点不到。",
+      "provenBy": "codepuppy-desktop/tests/scenarios/own_program.rs::the_command_for_a_terminal_is_installed_where_the_user_may_write"
     }
   ],
   "commands": [
@@ -2642,17 +2647,23 @@
     {
       "id": "cli-installer",
       "legacyEvents": [],
-      "nativeOwnerCrate": "codepuppy-desktop",
-      "nativeSourceFiles": ["codepuppy-desktop/apps/desktop/src/bootstrap.rs"],
-      "requiredSymbols": ["parse_arguments"],
-      "verificationTests": [
-        "codepuppy-desktop/apps/desktop/src/bootstrap.rs::the_command_line_selects_the_mode_and_an_absolute_data_root"
+      "nativeOwnerCrate": "codepuppy-platform",
+      "nativeSourceFiles": [
+        "codepuppy-desktop/crates/codepuppy-platform/src/system/command_line.rs",
+        "codepuppy-desktop/crates/codepuppy-platform/src/system/login_shell.rs",
+        "codepuppy-desktop/apps/desktop/src/application/system/command_line.rs"
       ],
-      "evidenceLevel": "②",
+      "requiredSymbols": ["CommandLineTool", "search_path", "install_command_line"],
+      "verificationTests": [
+        "codepuppy-desktop/tests/scenarios/own_program.rs::the_command_for_a_terminal_is_installed_where_the_user_may_write",
+        "codepuppy-desktop/tests/scenarios/own_program.rs::a_system_without_such_a_command_has_nothing_to_show",
+        "codepuppy-desktop/crates/codepuppy-platform/src/system/command_line.rs::the_command_opens_the_folder_it_is_given",
+        "codepuppy-desktop/crates/codepuppy-platform/src/system/command_line.rs::a_file_of_somebody_else_stays_and_a_closed_folder_says_so"
+      ],
+      "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "没有命令行工具安装器。旧端的 `install-cli` 会把命令装到 `PATH`，原生有平台层代码 `system/command_line.rs`，没有菜单或页面。",
-      "nativeCounterpart": "none",
-      "absentInNative": ["install_cli", "cli_installer"]
+      "gap": "命令行工具安装器已经接到宿主，只在 macOS 上有。设置的「运行环境」还没有这一行，用户现在点不到。",
+      "provenBy": "codepuppy-desktop/tests/scenarios/own_program.rs::the_command_for_a_terminal_is_installed_where_the_user_may_write"
     },
     {
       "id": "feedback-report",

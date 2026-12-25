@@ -1,5 +1,5 @@
-//! Scenario (`app.relaunch`, `help.static`): the application opens itself again and says what it is, what is in it
-//! and how it is removed. The host is the production one on a data root of
+//! Scenario (`app.relaunch`, `help.static`, `ipc.cli`): the application opens itself again, says what it is, what is
+//! in it and how it is removed, and puts its command where a terminal finds it. The host is the production one on a data root of
 //! its own, and whatever would start or open something only takes a note.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -22,8 +22,10 @@ use codepuppy_contracts::entities::WindowId;
 use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_contracts::system::SystemFailure;
 use codepuppy_desktop::application::system::SystemPorts;
+use codepuppy_desktop::application::system::command_line::CommandLineEntry;
 use codepuppy_desktop::bindings::about::{ABOUT_DIALOG, VERSION_KEY};
 use codepuppy_desktop::{CompositionProfile, DesktopHost, HostConfig, HostError, Surface, UserFiles, WindowShell};
+use codepuppy_platform::system::command_line::{COMMAND, CommandLineState, CommandLineTool};
 use codepuppy_platform::system::files::{CopyPlace, Handed, SystemFilesPort};
 use codepuppy_platform::system::relaunch::RelaunchPort;
 use codepuppy_ui::host::Runtime;
@@ -99,6 +101,10 @@ impl Desktop {
     /// The menu runs `command`, and what it began has ended.
     fn runs(&mut self, command: Command) {
         self.host.run_command(self.window, command).unwrap();
+        self.settles();
+    }
+
+    fn settles(&mut self) {
         self.redraw();
         poll_until(&self.host, "the end of it", |host| host.pending_background_jobs() == 0);
         self.redraw();
@@ -181,4 +187,56 @@ fn a_window_says_what_the_application_is() {
     press_only(&mut desktop.rt, "app/about:leave");
     desktop.redraw();
     assert!(element(&desktop.rt, ABOUT_DIALOG).is_none());
+}
+
+/// It goes into a folder of the user and never in the place of a file of somebody else. Whether a terminal looks
+/// there is asked then.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_command_for_a_terminal_is_installed_where_the_user_may_write() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = TempRoot::new("command-home", BuildChannel::Dev);
+    let folder = home.path.join(".local/bin");
+    let file = folder.join(COMMAND);
+    let looks_in = format!("/usr/bin:{}", folder.display());
+    let program = home.path.join("Code Puppy.app/Contents/MacOS/Code Puppy");
+    let tool = CommandLineTool::new(&program, folder.clone(), move || looks_in.clone());
+    let ports = SystemPorts { command_line: Some(Arc::new(tool)), ..SystemPorts::default() };
+    let mut desktop = Desktop::new("command", ports);
+    let entry = |desktop: &Desktop| desktop.host.command_line().unwrap();
+    assert_eq!(entry(&desktop), CommandLineEntry::Unread);
+    desktop.host.look_at_command_line(desktop.window);
+    desktop.settles();
+    assert_eq!(entry(&desktop), CommandLineEntry::Found(Ok(CommandLineState::Missing)));
+
+    let installs = |desktop: &mut Desktop| {
+        desktop.host.install_command_line(desktop.window);
+        assert_eq!(entry(desktop), CommandLineEntry::Installing);
+        desktop.settles();
+        entry(desktop)
+    };
+    let ready = CommandLineEntry::Found(Ok(CommandLineState::Ready { file: file.clone(), on_path: true }));
+    assert_eq!(installs(&mut desktop), ready);
+    assert!(fs::read_to_string(&file).unwrap().contains("Code Puppy.app"));
+
+    fs::write(&file, "echo mine").unwrap();
+    assert_eq!(installs(&mut desktop), CommandLineEntry::Found(Ok(CommandLineState::Taken(file.clone()))));
+    assert_eq!(fs::read_to_string(&file).unwrap(), "echo mine");
+
+    fs::remove_file(&file).unwrap();
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o500)).unwrap();
+    assert_eq!(installs(&mut desktop), CommandLineEntry::NotInstalled(SystemFailure::NotPermitted));
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(installs(&mut desktop), ready, "it can be tried again");
+}
+
+#[test]
+fn a_system_without_such_a_command_has_nothing_to_show() {
+    let mut desktop = Desktop::new("command-none", SystemPorts::default());
+    desktop.host.look_at_command_line(desktop.window);
+    desktop.host.install_command_line(desktop.window);
+    desktop.settles();
+    assert_eq!((desktop.host.command_line(), desktop.says()), (None, None));
 }

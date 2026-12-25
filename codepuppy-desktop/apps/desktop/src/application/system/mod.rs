@@ -7,9 +7,11 @@ use std::sync::Arc;
 
 use codepuppy_contracts::system::SystemFailure;
 use codepuppy_platform::system::app_update::AppUpdatePort;
+use codepuppy_platform::system::command_line::CommandLinePort;
 use codepuppy_platform::system::files::SystemFilesPort;
 use codepuppy_platform::system::relaunch::RelaunchPort;
 
+use self::command_line::CommandLine;
 use super::pages::Place;
 use super::receipts::{Job, Settle};
 use super::use_cases::WindowPart;
@@ -18,6 +20,7 @@ use crate::shell::{Placed, SystemAsk};
 
 pub(crate) mod broken;
 pub mod chats;
+pub mod command_line;
 pub mod diagnosis;
 mod news;
 mod papers;
@@ -43,12 +46,23 @@ pub struct SystemPorts {
     pub relaunch: Option<Arc<dyn RelaunchPort>>,
     /// The licences of what is in the application, where it carries them.
     pub licences: Option<PathBuf>,
+    /// The command in a terminal, on a system that has one.
+    pub command_line: Option<Arc<dyn CommandLinePort>>,
 }
 
 impl Default for SystemPorts {
     fn default() -> Self {
         let version = env!("CARGO_PKG_VERSION").to_owned();
-        Self { version, changelog: "", updates: None, logs: None, chats: None, relaunch: None, licences: None }
+        Self {
+            version,
+            changelog: "",
+            updates: None,
+            logs: None,
+            chats: None,
+            relaunch: None,
+            licences: None,
+            command_line: None,
+        }
     }
 }
 
@@ -60,6 +74,7 @@ pub(super) struct SystemScope {
     chats: Option<Chats>,
     relaunch: Option<Arc<dyn RelaunchPort>>,
     licences: Option<PathBuf>,
+    command_line: CommandLine,
     /// Opens and shows files.
     files: Option<Arc<dyn SystemFilesPort>>,
 }
@@ -127,7 +142,7 @@ impl SystemScope {
         files: Option<Arc<dyn SystemFilesPort>>,
         app_state: AppStateFileStore,
     ) -> Self {
-        let SystemPorts { version, changelog, updates, logs, chats, relaunch, licences } = ports;
+        let SystemPorts { version, changelog, updates, logs, chats, relaunch, licences, command_line } = ports;
         Self {
             updates: Updates::new(updates),
             news: News::new(version, changelog, app_state),
@@ -135,6 +150,7 @@ impl SystemScope {
             chats,
             relaunch,
             licences,
+            command_line: CommandLine::new(command_line),
             files,
         }
     }

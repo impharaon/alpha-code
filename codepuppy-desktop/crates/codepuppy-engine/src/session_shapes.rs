@@ -184,7 +184,7 @@ impl ToolDisplay {
 
 /// The provenance of calls that are still running. The engine keeps it out of the stored history
 /// until a call ends, and a card's first provenance is final.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct ToolDisplays {
     known: BTreeMap<String, ToolDisplay>,
 }

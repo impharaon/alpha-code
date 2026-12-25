@@ -332,6 +332,47 @@ fn a_turn_reads_the_same_from_the_live_stream_and_from_the_history() {
     assert_eq!(parts, ["msg_b:reasoning:0", "msg_b:text:0", "tool:call_1"]);
 }
 
+/// Models number their calls as they like, so two chats have a call of the same number at a time, and a chat has one
+/// again after a turn that was stopped. The card of each says whose tool it is, live and in a history that is read
+/// meanwhile.
+#[test]
+fn a_call_is_never_taken_for_another_one_of_its_number() {
+    let of = |session: &str, kind: &str, message: &str, mut data: Value| {
+        (data["id"], data["assistantMessageID"]) = (json!("call_1"), json!(message));
+        let mut event = event(&format!("evt_{message}_{kind}"), &format!("session.tool.{kind}"), data);
+        event["data"]["sessionID"] = json!(session);
+        event
+    };
+    let mut projector = projector();
+    // The tools the cards of what is heard say, by their messages.
+    let mut runs = |session: &str, message: &str, source: &str, name: &str| {
+        let events = [
+            of(session, "input.started", message, json!({ "name": name })),
+            of(session, "called", message, json!({ "input": {}, "executed": false })),
+            of(session, "progress", message, json!({ "metadata": display(source, name) })),
+        ];
+        let timeline = timeline_of(&mut projector, &events);
+        let said = shown(&timeline);
+        let stored = json!({ "id": message, "type": "assistant", "time": { "created": 1 }, "content": [
+            { "type": "tool", "id": "call_1", "name": name, "state": { "status": "running", "input": {} } },
+        ] });
+        let displays = projector.displays(&SessionId::new(session).unwrap());
+        (said, format!("{:?}", project_history(&[stored], &displays).0))
+    };
+    let tools = [("shell", "builtin"), ("notes_search", "mcp"), ("read", "builtin")];
+    let [shell, search, read] = tools.map(|(name, source)| format!("{source}:opencode:{name}"));
+    for (session, message, (name, source), id) in [
+        ("ses_a", "msg_a", tools[0], &shell),
+        ("ses_b", "msg_b", tools[1], &search),
+        ("ses_b", "msg_c", tools[2], &read),
+    ] {
+        let (live, stored) = runs(session, message, source, name);
+        assert_eq!(live.len(), 1, "{message}");
+        assert!(live[0].to_string().contains(id.as_str()), "{message}: {live:?}");
+        assert!(stored.contains(id.as_str()), "{message}: {stored}");
+    }
+}
+
 #[test]
 fn the_first_delivered_prompt_names_the_running_turn_and_a_steered_one_joins_it() {
     let mut projector = projector();

@@ -979,6 +979,11 @@ impl HostCore {
             Some(false) => props.submission = feature_conversation::SubmissionState::Held,
             None => {}
         }
+        let bound = key.as_ref().and_then(|key| snapshot.bound_model(key));
+        if bound.is_some_and(|(model, _)| self.models.is_of_the_platform(model)) && self.account.waits_for_credentials()
+        {
+            props.held_up_by = Some(Message::AccountUnreachable);
+        }
         props.choosing_tier = part.choosing_tier;
         props.os_sandbox = codepuppy_platform::host_target() == codepuppy_platform::HostTarget::MacOs;
         if let (Some(card), Some(asked)) = (props.approval.as_mut(), approval)

@@ -389,43 +389,64 @@ fn a_turn_that_outlasts_its_credentials_goes_on_with_good_ones() {
     run.quits();
 }
 
-/// The computer slept past the end of the credentials in the middle of a turn, and the network is not back yet when it
-/// wakes: the renewal has to be tried again. The turn waits for it. Nothing goes out with what has ended.
-#[test]
-fn a_turn_goes_on_after_a_sleep_although_the_first_renewal_does_not_get_through() {
-    let machine = machine("chat-slept");
-    let mut run = Run::start(&machine);
+/// The computer sleeps past the end of the credentials in the middle of a turn, and the network is not back yet when it
+/// wakes: the first renewal does not get through. The turn is at the point where the model is to be asked again.
+fn sleeps_past_its_credentials(machine: &Machine, run: &mut Run<'_>) {
     run.begins();
     for control in [TIER_BUTTON, "conversation/tier-ask"] {
         press(&mut run.rt, control);
     }
     let command = json!({ "command": "cat notes.txt", "description": "Reads the notes" });
     machine.gateway.calls_next("call_slept", "shell", &command);
-    machine.gateway.says_next("on friday");
     run.send("when is it?", SEND);
     run.wait("the card", |rt| element(rt, &card("allow-once")).is_some());
-
-    let (clock, platform) = (&machine.world.clock, &machine.world.platform);
-    let renewals = || platform.count("POST /auth/token") - 1;
     {
-        let mut platform = platform.state();
+        let mut platform = machine.world.platform.state();
         platform.next.insert("POST /auth/token".into(), [Fate::Lost].into());
         platform.expired.insert(access_token("acct_a", "model.invoke", 1));
         platform.clock = Some(NOW + 2 * TOKEN_LIFE);
     }
-    clock.advance_millis((TOKEN_LIFE + 60_000).try_into().unwrap());
+    machine.world.clock.advance_millis((TOKEN_LIFE + 60_000).try_into().unwrap());
     press(&mut run.rt, &card("allow-once"));
-    run.wait("the first try", |_| renewals() == 1);
-    // The command ends, and the model is to be told what it said.
+    run.wait("the first try", |_| machine.world.platform.count("POST /auth/token") == 2);
     run.wait("the command", |rt| element(rt, &card("allow-once")).is_none());
+}
+
+/// The turn waits for the renewal, which is tried again. Nothing goes out with what has ended.
+#[test]
+fn a_turn_goes_on_after_a_sleep_although_the_first_renewal_does_not_get_through() {
+    let machine = machine("chat-slept");
+    let mut run = Run::start(&machine);
+    sleeps_past_its_credentials(&machine, &mut run);
+    machine.gateway.says_next("on friday");
     let until = Instant::now() + std::time::Duration::from_secs(2);
     run.wait("what the turn does without credentials", |_| Instant::now() > until);
     assert_eq!(machine.gateway.turns().len(), 1, "it was asked with what had ended");
-    clock.advance_millis(31_000);
+    machine.world.clock.advance_millis(31_000);
     run.ends_with("on friday");
     let bearers: Vec<_> = machine.gateway.turns().into_iter().map(|turn| turn.bearer.unwrap()).collect();
     let [first, second] = bearers.as_slice() else { panic!("{} requests of the turn", bearers.len()) };
     assert!(first != second && subject_of(second) == "acct_a");
+    run.quits();
+}
+
+/// Meanwhile the chat says what it waits for, and the user can stop it like any other turn.
+#[test]
+fn a_turn_that_waits_for_credentials_says_why_and_can_be_stopped() {
+    const ANSWERS: &str = "conversation/streaming";
+    let machine = machine("chat-slept-stop");
+    let mut run = Run::start(&machine);
+    sleeps_past_its_credentials(&machine, &mut run);
+    let reason = Some(Message::AccountUnreachable.key());
+    run.wait("the reason", |rt| entrypoints::says(rt, ANSWERS) == reason);
+    press(&mut run.rt, STOP);
+    run.wait("the end of the turn", |rt| node(rt, STOP).is_none() && node(rt, ANSWERS).is_none());
+    machine.gateway.says_next("again");
+    machine.world.clock.advance_millis(31_000);
+    run.wait("the renewal", |_| machine.world.platform.count("POST /auth/token") == 3);
+    assert_eq!(machine.gateway.turns().len(), 1, "the turn that was stopped asks nobody");
+    run.send("and now?", SEND);
+    run.ends_with("again");
     run.quits();
 }
 

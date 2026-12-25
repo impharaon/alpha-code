@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use codepuppy_account::{ByokKeyStatus, PlatformPurposeScope, ServiceAt, TokenPurpose};
 use codepuppy_contracts::entities::EnginePurpose;
-use codepuppy_contracts::models::{EngineModelFacts, ProviderId, ReasoningVariantId};
+use codepuppy_contracts::models::{EngineModelFacts, ModelSource, ProviderId, ReasoningVariantId};
 use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason};
 use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome, StorageFailure};
@@ -350,6 +350,11 @@ impl ModelsScope {
             registration_of: (!is_staged).then_some(epoch),
             is_asked: false,
         }
+    }
+
+    /// Whether the platform is paid for the answers of `model`.
+    pub(super) fn is_of_the_platform(&self, model: &EngineModelRef) -> bool {
+        self.service.key_of(model).source == ModelSource::Platform
     }
 
     /// A models domain that was told `account` and `catalog`. Facts of an earlier account than `epoch` are

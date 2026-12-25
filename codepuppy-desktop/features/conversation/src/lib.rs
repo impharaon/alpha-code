@@ -410,6 +410,8 @@ pub struct ViewProps {
     /// The rows in view: those of [`viewport`].
     pub timeline: Vec<TimelineItemView>,
     pub execution: ExecutionView,
+    /// What keeps the answer that runs from going on.
+    pub held_up_by: Option<Message>,
     pub queued: Vec<QueuedPromptView>,
     /// Where the chat goes on from when that is not its end.
     pub checkpoint: Option<CheckpointView>,
@@ -456,6 +458,7 @@ impl ViewProps {
             anchor: TimelineAnchor::FollowTail,
             timeline: Vec::new(),
             execution: ExecutionView::Idle,
+            held_up_by: None,
             queued: Vec::new(),
             checkpoint: None,
             moving: false,
@@ -1154,8 +1157,8 @@ pub fn view(props: &ViewProps) -> Node {
     children.extend(history_node(props));
     match props.execution {
         ExecutionView::Running => {
-            children
-                .push(Node::Notice { key: "conversation/streaming", message: Message::ConversationStreaming.key() });
+            let message = props.held_up_by.unwrap_or(Message::ConversationStreaming).key();
+            children.push(Node::Notice { key: "conversation/streaming", message });
         }
         ExecutionView::Disconnected { pending_reconcile: true } => {
             children.push(Node::Notice { key: "conversation/syncing", message: Message::CommonLoading.key() });

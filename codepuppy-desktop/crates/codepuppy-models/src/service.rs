@@ -264,7 +264,7 @@ impl ModelsService {
     }
 
     /// The model of a session with the source it has for the user.
-    fn key_of(&self, model: &EngineModelRef) -> ModelKey {
+    pub fn key_of(&self, model: &EngineModelRef) -> ModelKey {
         ModelKey {
             source: model_source(&model.provider_id, self.catalog.platform_provider_id.as_ref(), self.custom.as_ref()),
             provider_id: model.provider_id.clone(),

@@ -25,7 +25,7 @@ const ACCOUNT = ["account", "account-signed-out", "account-used-up", "account-bi
 // the page of the website that signs in, which is none of ours.
 const WALLET = ["wallet-loading", "wallet-failed"]
 const OVER = ["chat-menu", "rename", "delete", "search", "search-found", "gone", "zoomed"]
-const BESIDE = ["files", "changes", "terminal", "preview", "code"]
+const BESIDE = ["files", "changes", "comments", "terminal", "preview", "code", "block"]
 const PAGES = ["home", "chat", "composer", "model-picker", "approval", "settings", ...ACCOUNT, ...WALLET, "extensions", "extensions-installed", "automations", ...OVER, ...BESIDE]
 const LOOKS = ["light", "dark"]
 const root = resolve(import.meta.dir, "../..")

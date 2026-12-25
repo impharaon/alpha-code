@@ -3600,6 +3600,7 @@ mod tests {
         let typed = || host.core.borrow().automation_text(window, SENTENCE).unwrap().1;
         assert_eq!(typed(), "每天早上 9 点，汇总\n今天的进展", "Return begins another line");
         rt.key(KeyEvent { key: Key::Enter, mods: Mods { alt: true, ..Mods::NONE } });
+        redraw(&mut rt);
         assert!(typed().ends_with("进展\n"), "and so it does with ⌥");
         rt.key(KeyEvent { key: Key::Backspace, mods: Mods::NONE });
         assert_eq!(drawn(&mut rt, "automation/upcoming-0").as_deref(), Some("12 月 7 日 周日 09:00"));

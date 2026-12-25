@@ -7,7 +7,9 @@
 //!
 //! Modules: [`fingerprint`] (canonical fingerprint and risk), [`rules`] (capability rules and the
 //! policy evaluator), [`partitions`] (for whom and where a saved rule counts), [`protected`] (the one
-//! list of protected locations), [`directory_fence`] (directory-write approval), [`egress_cua`] (egress
+//! list of protected locations), [`directory_fence`] (directory-write approval), [`free_writes`] and
+//! [`write_locations`] (what is written without a question), [`installs`] (what the word of the user for an
+//! installation opens, and which one runs outside of the fence), [`egress_cua`] (egress
 //! passes and computer-use grants),
 //! [`egress_documents`] (the remembered sites and the pass log), [`tool_policy`] (the document of
 //! the user's tool settings), [`unfence`] (when one tool call may leave the fence) and
@@ -26,6 +28,7 @@ pub mod protected;
 pub mod rules;
 pub mod tool_policy;
 pub mod unfence;
+pub mod write_locations;
 
 pub use approval_reply::{ApprovalReplyPort, can_remember};
 

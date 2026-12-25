@@ -43,7 +43,7 @@ use codepuppy_permissions::egress_documents::{
     append_passes,
 };
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, canonical_permission_fingerprint};
-use codepuppy_permissions::free_writes::OpenPlace;
+use codepuppy_permissions::free_writes::{OpenPlace, OpenWrites};
 use codepuppy_permissions::partitions::partitions_of;
 use codepuppy_permissions::rules::{ExecutionContext, RuleEffect, SavedAt, persistable_rules_for_call};
 use codepuppy_permissions::{
@@ -887,11 +887,9 @@ pub struct WriteFence {
 }
 
 impl WriteFence {
-    /// Whether everything of `place` is open.
-    pub fn opens(&self, place: &OpenPlace) -> bool {
-        let lies_in = |folder: &str| Path::new(place.path()).starts_with(folder);
-        let is_open = |free: &OpenPlace| matches!(free, OpenPlace::Folder(folder) if lies_in(folder)) || free == place;
-        self.writable.iter().any(|folder| lies_in(folder.as_str())) || self.free.iter().any(is_open)
+    /// What it leaves open.
+    pub fn open(&self) -> OpenWrites<'_> {
+        OpenWrites { writable: &self.writable, free: &self.free }
     }
 
     /// Whether `real` is one of the places nobody is asked about.

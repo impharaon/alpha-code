@@ -6,6 +6,7 @@
 
 use std::path::Path;
 
+use codepuppy_contracts::entities::CanonicalDirectory;
 use serde::{Deserialize, Serialize};
 
 use crate::fingerprint::path_within;
@@ -63,6 +64,28 @@ impl OpenPlace {
             Self::Entries(_) => Self::Entries(path),
             Self::NamePrefix(_) => Self::NamePrefix(path),
         }
+    }
+}
+
+/// What whoever runs in one fence writes without a question: the folders it was opened, and the free places.
+#[derive(Clone, Copy, Debug)]
+pub struct OpenWrites<'a> {
+    pub writable: &'a [CanonicalDirectory],
+    pub free: &'a [OpenPlace],
+}
+
+impl OpenWrites<'_> {
+    /// Whether everything of `place` is open.
+    pub fn opens(&self, place: &OpenPlace) -> bool {
+        let lies_in = |folder: &str| Path::new(place.path()).starts_with(folder);
+        let is_open = |free: &OpenPlace| matches!(free, OpenPlace::Folder(folder) if lies_in(folder)) || free == place;
+        self.writable.iter().any(|folder| lies_in(folder.as_str())) || self.free.iter().any(is_open)
+    }
+
+    /// Whether a program in there may write `real`.
+    pub fn may_write(&self, real: &Path) -> bool {
+        let is_free = |real: &str| self.free.iter().any(|place| place.holds(real));
+        self.writable.iter().any(|folder| real.starts_with(folder.as_str())) || real.to_str().is_none_or(is_free)
     }
 }
 
@@ -130,6 +153,7 @@ pub fn configuration_files(homes: &ToolHomes) -> Vec<FreeWrite> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -147,6 +171,30 @@ mod tests {
                 assert!(place.reaches(path), "{place:?}: {path}");
             }
             assert!(!place.reaches(other), "{place:?}: {other}");
+        }
+    }
+
+    #[test]
+    fn a_program_of_the_project_or_of_a_place_nobody_is_asked_about_is_open() {
+        let writable = [CanonicalDirectory::new("/work").unwrap()];
+        let fence = OpenWrites { writable: &writable, free: &[OpenPlace::Folder("/home/.local/bin".into())] };
+        let open = ["/work/run", "/home/.local/bin/uvx", "/opt/homebrew/bin/uvx", "/workshop/run"];
+        assert_eq!(open.map(|path| fence.may_write(Path::new(path))), [true, true, false, false]);
+    }
+
+    #[test]
+    fn a_place_is_open_only_with_everything_in_it() {
+        let writable = [CanonicalDirectory::new("/work").unwrap()];
+        let free = [OpenPlace::Folder("/u/npm".into()), OpenPlace::Entries("/u/bin".into())];
+        let fence = OpenWrites { writable: &writable, free: &free };
+        for (place, is_open) in [
+            (OpenPlace::Folder("/work/node_modules".into()), true),
+            (OpenPlace::Folder("/u/npm/lib".into()), true),
+            (OpenPlace::Entries("/u/bin".into()), true),
+            (OpenPlace::Folder("/u/bin".into()), false),
+            (OpenPlace::Folder("/u".into()), false),
+        ] {
+            assert_eq!(fence.opens(&place), is_open, "{place:?}");
         }
     }
 

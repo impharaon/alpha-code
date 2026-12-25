@@ -2,9 +2,7 @@
 //! data root: the files they are configured with and where the package managers install unless they are told
 //! otherwise, where each of them is, and the variables that keep the caches of the package managers in this data root
 //! (BR-07, BR-09 and BR-10). Beside them the folders a card named for an installation, each open for that alone.
-//!
-//! What runs in a fence may write a place, and so put a link in its stead. A place therefore stays bound to where
-//! it was when it was first seen: one that leads elsewhere by now is closed (`planWritableLocations`).
+//! Which of them are open is said by `codepuppy_permissions::write_locations`.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
@@ -14,59 +12,45 @@ use codepuppy_contracts::entities::CanonicalDirectory;
 use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
 use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome};
 use codepuppy_permissions::free_writes::{FreeWrite, OpenPlace, ToolHomes, configuration_files};
-use codepuppy_permissions::installs::AllowedInstall;
+use codepuppy_permissions::installs::{AllowedInstall, opened_by_approval};
 use codepuppy_permissions::protected::{COMMAND_FOLDER_IN_HOME, ProtectedRoots};
+use codepuppy_permissions::write_locations::{CargoHome, FoundPlace, FreePlaces, WriteLocations};
 use codepuppy_platform::fence::real_path;
 use codepuppy_platform::package_managers::{USUAL_DATA, cargo_caches, package_manager_variables, usual_places};
-use codepuppy_platform::{FoundPlace, PlacesSought, find_place, user_folders, user_variable};
+use codepuppy_platform::{PlacesSought, find_place, user_folders, user_variable};
 use codepuppy_storage::{read_raw, relative_path, write_durable};
-use serde::{Deserialize, Serialize};
 
 use super::PlatformWriteHardening;
 
 /// The prefixes of Homebrew.
 pub(super) const HOMEBREW: [&str; 2] = ["/opt/homebrew", "/usr/local"];
-/// The places a fence opens beside the folders of the user, by their real paths.
-#[derive(Debug, Default)]
-pub(super) struct FreePlaces {
-    /// Those nobody is asked about, and what has to be made on the way to one.
-    pub places: Vec<OpenPlace>,
-    /// The caches a tool keeps where it always did.
-    pub caches: Vec<CanonicalDirectory>,
-}
-
-/// Where each place was when it was first seen, and what had to be made for it when it was last.
-#[derive(Default, Serialize, Deserialize)]
-struct Bindings {
-    places: Vec<Binding>,
-    /// Every real place that was ever open to an installation: what lies there may be anybody's. It allows nothing.
-    #[serde(default)]
-    installs: Vec<OpenPlace>,
-    /// The installations somebody allowed for good.
-    #[serde(default)]
-    allowed: Vec<AllowedInstall>,
-    /// The folders of programs that are on no PATH of the user, where the shells of the engines find them all the same.
-    #[serde(default)]
-    programs: Vec<String>,
-}
-
 /// Two may change them at once, and each binds what it is the first to see.
 static BINDING: Mutex<()> = Mutex::new(());
 
 /// What is bound in the data root of `layout`; `None` when it cannot be read.
-fn bindings(layout: &ResolvedDataLayout) -> Option<Bindings> {
+pub(super) fn bindings(layout: &ResolvedDataLayout) -> Option<WriteLocations> {
     match read_raw(layout.path(LayoutKey::WriteLocations)) {
         Ok(RawReadOutcome::Bytes(bytes)) => Some(serde_json::from_slice(&bytes).unwrap_or_default()),
-        Ok(_) => Some(Bindings::default()),
+        Ok(_) => Some(WriteLocations::default()),
         Err(_) => None,
     }
 }
 
 /// Keeps `bound` for the fences to come. Returns whether it is kept.
-fn bind(layout: &ResolvedDataLayout, bound: &Bindings) -> bool {
+fn bind(layout: &ResolvedDataLayout, bound: &WriteLocations) -> bool {
     let path = layout.path(LayoutKey::WriteLocations);
     serde_json::to_vec(bound)
         .is_ok_and(|bytes| write_durable(path, &bytes, Confidentiality::Ordinary, &PlatformWriteHardening).is_ok())
+}
+
+/// Has `change` change what is bound, and keeps that. Returns what it says and whether everything is kept, `None` when
+/// what is bound cannot be read.
+fn rebind<T>(layout: &ResolvedDataLayout, change: impl FnOnce(&mut WriteLocations) -> T) -> Option<(T, bool)> {
+    let _one = BINDING.lock().unwrap_or_else(PoisonError::into_inner);
+    let before = bindings(layout)?;
+    let mut bound = before.clone();
+    let said = change(&mut bound);
+    Some((said, bound == before || bind(layout, &bound)))
 }
 
 /// The places `installs` stands for as they are now, when an approval may open each of them around what is `listed`
@@ -74,70 +58,27 @@ fn bind(layout: &ResolvedDataLayout, bound: &Bindings) -> bool {
 pub(super) fn places_for(installs: &[OpenPlace], listed: &ProtectedRoots, home: &Path) -> Option<Vec<OpenPlace>> {
     let home = home.to_str()?;
     let real_home = real_path(home).unwrap_or_else(|| home.to_owned());
-    let mut open = Vec::new();
-    for place in installs {
-        let FoundPlace { real, missing, .. } =
-            find_place(place).filter(|at| listed.may_be_free(&at.real, &real_home))?;
-        open.extend(missing.into_iter().map(OpenPlace::File));
-        open.push(real);
-    }
-    Some(open)
-}
-
-/// Has `change` change what is bound, and keeps it when that says so. Returns whether everything is kept.
-fn rebind(layout: &ResolvedDataLayout, change: impl FnOnce(&mut Bindings) -> bool) -> bool {
-    let _one = BINDING.lock().unwrap_or_else(PoisonError::into_inner);
-    bindings(layout).is_some_and(|mut bound| !change(&mut bound) || bind(layout, &bound))
-}
-
-/// Adds those of `more` to `all` that are not there. Returns whether there were any.
-fn added<T: PartialEq + Clone>(all: &mut Vec<T>, more: &[T]) -> bool {
-    let before = all.len();
-    more.iter().for_each(|one| {
-        if !all.contains(one) {
-            all.push(one.clone());
-        }
-    });
-    all.len() > before
+    opened_by_approval(installs.iter().map(find_place), listed, &real_home)
 }
 
 /// The places that were ever open to an installation.
 pub(super) fn were_open(layout: &ResolvedDataLayout) -> Vec<OpenPlace> {
-    bindings(layout).map(|bound| bound.installs).unwrap_or_default()
+    bindings(layout).map(|bound| bound.were_open().to_vec()).unwrap_or_default()
 }
 
-/// Notes that `places` open for an installation. They may not where that cannot be kept: what is brought there would
-/// be taken for a program nobody could have changed.
+/// Notes that `places` open for an installation. They may not where that is not kept.
 pub(super) fn open(layout: &ResolvedDataLayout, places: &[OpenPlace]) -> bool {
-    rebind(layout, |bound| added(&mut bound.installs, places))
+    rebind(layout, |bound| bound.open_for_an_installation(places)).is_some_and(|(_, is_kept)| is_kept)
 }
 
-/// Notes that `install` is allowed for good, in place of the same one with other folders. One that cannot be kept has
-/// its folders asked about again.
+/// Notes that `install` is allowed for good. One that cannot be kept has its folders asked about again.
 pub(super) fn allow_for_good(layout: &ResolvedDataLayout, install: AllowedInstall) {
-    rebind(layout, |bound| {
-        let is_known = bound.allowed.contains(&install);
-        bound.allowed.retain(|known| !known.is_that_of(&install));
-        bound.allowed.push(install);
-        !is_known
-    });
-}
-
-/// Whether what is asked about now is what was allowed for good, and goes where its card said.
-pub(super) fn is_allowed_for_good(layout: &ResolvedDataLayout, now: &AllowedInstall) -> bool {
-    bindings(layout).is_some_and(|bound| bound.allowed.iter().any(|known| known.covers(now)))
+    rebind(layout, |bound| bound.allow_for_good(install));
 }
 
 /// Notes that the shells of the engines find the programs of `folder`, also of the engines to come.
 pub(super) fn find_programs_in(layout: &ResolvedDataLayout, folder: String) {
-    rebind(layout, |bound| added(&mut bound.programs, &[folder]));
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-struct Binding {
-    listed: OpenPlace,
-    real: OpenPlace,
-    missing: Vec<String>,
+    rebind(layout, |bound| bound.find_programs_in(folder));
 }
 
 /// Where the tools of the user whose home is `home` keep what is theirs.
@@ -179,55 +120,12 @@ impl ToolPlaces {
     }
 
     fn open(&self, found: Option<Vec<FoundPlace>>, layout: &ResolvedDataLayout, listed: &ProtectedRoots) -> FreePlaces {
-        let _one = BINDING.lock().unwrap_or_else(PoisonError::into_inner);
-        // Otherwise nobody knows now where they were.
-        let Some(mut bound) = bindings(layout) else { return FreePlaces::default() };
-        let found = found.unwrap_or_else(|| {
-            let known = bound.places.iter().cloned();
-            known.map(|Binding { listed, real, missing }| FoundPlace { listed, real, missing }).collect()
-        });
         let ToolHomes { home, cargo, .. } = &self.homes;
-        let (caches, kept) = (cargo_caches(cargo), kept_by_cargo(cargo));
         let real_home = real_path(home).unwrap_or_else(|| home.clone());
-        let in_cargo = found.iter().filter(|place| place.listed.path().starts_with(&format!("{cargo}/")));
-        let in_cargo = in_cargo.filter(|place| !caches.contains(&place.listed)).map(|place| &place.real);
-        let of_cargo: Vec<PathBuf> = in_cargo.map(|real| PathBuf::from(real.path())).collect();
-        // The caches lie beside what must not be reached through one of them.
-        let leads_astray = |cache: &Path| of_cargo.iter().any(|own| own.starts_with(cache) || cache.starts_with(own));
-
-        let (mut seen, mut was_made, mut open) = (Vec::new(), false, FreePlaces::default());
-        for FoundPlace { listed: place, real, missing } in found {
-            let is_cache = caches.contains(&place);
-            let is_closed = kept.contains(&place) || is_cache && leads_astray(Path::new(real.path()));
-            if is_closed || !listed.may_be_free(&real, &real_home) {
-                continue;
-            }
-            match bound.places.iter_mut().find(|binding| binding.listed == place) {
-                Some(binding) if binding.real != real => continue,
-                Some(binding) => {
-                    was_made |= binding.missing != missing;
-                    binding.missing.clone_from(&missing);
-                }
-                None => seen.push(Binding { listed: place, real: real.clone(), missing: missing.clone() }),
-            }
-            open.places.extend(missing.into_iter().map(OpenPlace::File));
-            if is_cache {
-                open.caches.extend(CanonicalDirectory::new(real.path().to_owned()));
-            } else {
-                open.places.push(real);
-            }
-        }
-        if seen.is_empty() && !was_made {
-            return open;
-        }
-        let new: Vec<_> = seen.iter().map(|binding| binding.real.clone()).collect();
-        bound.places.extend(seen);
-        if !bind(layout, &bound) {
-            // Nobody would know the next time where these were.
-            open.places.retain(|place| !new.contains(place));
-            open.caches.retain(|cache| !new.iter().any(|place| place.path() == cache.as_str()));
-        }
-        open
+        let cargo = CargoHome { home: cargo.clone(), caches: cargo_caches(cargo), kept: kept_by_cargo(cargo).into() };
+        let seen = rebind(layout, |bound| bound.look(found, &cargo, listed, &real_home));
+        // Otherwise nobody knows now where they were.
+        seen.map(|(seen, is_kept)| seen.open(is_kept)).unwrap_or_default()
     }
 }
 
@@ -253,8 +151,8 @@ const PROGRAM_FOLDERS: &str = "CODEPUPPY_PROGRAM_FOLDERS";
 
 /// [`PROGRAM_FOLDERS`] with those that installations left on no PATH of the user, when there are any.
 pub(super) fn program_folders(layout: &ResolvedDataLayout) -> Option<(String, String)> {
-    let folders = bindings(layout)?.programs;
-    let all = std::env::join_paths(folders).ok()?.into_string().ok()?;
+    let bound = bindings(layout)?;
+    let all = std::env::join_paths(bound.programs()).ok()?.into_string().ok()?;
     (!all.is_empty()).then(|| (PROGRAM_FOLDERS.to_owned(), all))
 }
 

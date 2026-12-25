@@ -469,7 +469,7 @@ impl Replay<'_> {
         let error = self.work.settle_save(save, outcome);
         let next = error.map(|error| (error, error.recovery().as_str()));
         let versions = self.work.drafts[&key].changed_parts();
-        self.answer(if knowingly { "write over" } else { "save" }, path, (next, self.work.save, versions));
+        self.answer(if knowingly { "write over" } else { "save" }, path, (next, self.work.save.state, versions));
     }
 
     fn changes(&mut self) {

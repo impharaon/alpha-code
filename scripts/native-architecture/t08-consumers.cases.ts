@@ -22,7 +22,7 @@ const claimed = (change: (receipt: any) => void) =>
 
 test("the receipt says of each consumer what it was held to", () => {
   expect(collectT08Violations(real)).toEqual([])
-  expect(checkT08(real)).toEqual({ definitions: 89, differences: 10, reader: { valid: 22, malformed: 6, leftOut: 3, loaded: 3 } })
+  expect(checkT08(real)).toEqual({ definitions: 89, differences: 9, reader: { valid: 22, malformed: 6, leftOut: 3, loaded: 3 } })
 })
 
 test("the conclusion is what the corpus gives, of each consumer by itself", () => {

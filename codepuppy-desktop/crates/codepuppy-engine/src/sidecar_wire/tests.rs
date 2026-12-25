@@ -835,9 +835,27 @@ fn family_one_sidecar_messages_decode_and_fatal_errors_are_scrubbed() {
     let said = EngineRuntime { node: "24.1.0".into(), program: "/app/node".into(), build: Some(build) };
     assert_eq!((engine_version.as_str(), runtime), ("2.2.6", &said));
     assert_eq!(ready.message.method(), None);
-    let heartbeat =
-        decode_inbound(&inbound(1, 2, "engine.heartbeat", json!({ "monotonicMs": 10, "activeTurns": 2 }))).unwrap();
-    assert_eq!(heartbeat.message, SidecarInbound::Heartbeat(EngineHeartbeat { monotonic_ms: 10, active_turns: 2 }));
+    let refusals = json!([
+        { "packageId": "com.example.notes", "scopeKey": "global", "entryId": "main", "directory": "/work/repo", "code": "policy-denied" },
+        { "packageId": "com.example.notes", "code": "a reason of a later engine" },
+        7,
+    ]);
+    let refused = PluginRefusal {
+        package_id: PackageId::new("com.example.notes").unwrap(),
+        scope_key: "global".into(),
+        entry_id: "main".into(),
+        directory: "/work/repo".into(),
+        code: HostCodeError::PolicyDenied,
+    };
+    // It is a sign of life whatever it says of the plugins, and whether it says anything of them.
+    for (refusals, refused) in [(refusals, vec![refused]), (json!({}), vec![]), (json!(null), vec![])] {
+        let said = json!({ "monotonicMs": 10, "activeTurns": 2, "refusals": refusals });
+        let heartbeat = decode_inbound(&inbound(1, 2, "engine.heartbeat", said)).unwrap().message;
+        let expected = EngineHeartbeat { monotonic_ms: 10, active_turns: 2, refusals: refused };
+        assert_eq!(heartbeat, SidecarInbound::Heartbeat(expected));
+    }
+    let silent = decode_inbound(&inbound(1, 2, "engine.heartbeat", json!({ "monotonicMs": 10, "activeTurns": 2 })));
+    assert!(matches!(silent.unwrap().message, SidecarInbound::Heartbeat(beat) if beat.refusals.is_empty()));
     let fatal = decode_inbound(&inbound(
         1,
         3,

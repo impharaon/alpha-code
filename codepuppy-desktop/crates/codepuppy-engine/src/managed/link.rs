@@ -369,7 +369,7 @@ impl Shared {
                 return;
             }
             SidecarInbound::Heartbeat(beat) => {
-                state.heartbeat = Some(*beat);
+                state.heartbeat = Some(beat.clone());
                 state.heartbeats += 1;
                 return;
             }
@@ -704,7 +704,7 @@ impl Link {
     }
 
     pub fn heartbeat(&self) -> Option<EngineHeartbeat> {
-        self.shared.state().heartbeat
+        self.shared.state().heartbeat.clone()
     }
 
     pub fn heartbeats(&self) -> u64 {

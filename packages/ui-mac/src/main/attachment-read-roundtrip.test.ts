@@ -10,7 +10,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import type { Message, Part } from "../shared/engine-types"
-import { buildOfficeRuntime, createOfficeReaderSamples } from "../../scripts/build-office-runtime"
+import { buildOfficeRuntime, createOfficeReaderSamples } from "../../../ext/scripts/build-office-runtime"
 import { attachmentInstruction } from "../../../ext/src/attachment-reader-hooks"
 import { mcpEffectiveName } from "../../../ext/src/policy/identity"
 import { buildAttachmentParts } from "../renderer/codepuppy-ui/composer-attachments-core"
@@ -19,7 +19,7 @@ import { codepuppyOfficeInstallCommand, CODEPUPPY_OFFICE_PYTHON_SLOT, CODEPUPPY_
 import { stageComposerAttachment } from "./composer-attachment-stage"
 
 const darwin = process.platform === "darwin"
-const server = resolve(import.meta.dir, "../../resources/office-mcp/server.py")
+const server = resolve(import.meta.dir, "../../../ext/resources/office-mcp/server.py")
 let python = ""
 let project = ""
 

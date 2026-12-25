@@ -211,7 +211,7 @@ test("#1565 / #1698: fork 的启动文档带 paths.officeMcpManifest,引擎据�
   const assembled = join(packageDir, "out", "generated-resources")
   mkdirSync(join(assembled, "office-mcp"), { recursive: true })
   copyFileSync(join(import.meta.dir, "../../../ext/test-fixtures/office-mcp/tools.json"), join(assembled, "office-mcp", "tools.json"))
-  copyFileSync(join(import.meta.dir, "..", "..", "resources", "office-mcp", "server.py"), join(assembled, "office-mcp", "server.py"))
+  copyFileSync(join(import.meta.dir, "../../../ext/resources", "office-mcp", "server.py"), join(assembled, "office-mcp", "server.py"))
   const child = new RecordingChild()
   creditDanglingSweepForSpawn()
   const result = await spawnLocalServer("127.0.0.1", 4393, "password", {

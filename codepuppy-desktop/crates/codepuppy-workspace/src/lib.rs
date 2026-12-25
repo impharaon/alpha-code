@@ -13,6 +13,7 @@ mod layout;
 mod links;
 mod memory;
 mod produced;
+mod projects;
 mod registry;
 mod review;
 mod review_lines;
@@ -53,6 +54,7 @@ pub use memory::{
     encode_memory, memory_context_limit, memory_revision,
 };
 pub use produced::{FinishedFile, ToolWrite, WriteKind};
+pub use projects::{OpenedProjects, ProjectChange};
 pub use registry::{Attached, FolderChange, FolderNews, Released, VIEW_RENEW_MS, VIEW_RETRY_MS, WorkspaceRegistry};
 pub use review::{
     REVIEW_SPLIT_WIDTH, ReviewBody, ReviewFile, ReviewLine, ReviewRow, ReviewSegment, ReviewShown, ReviewView,
@@ -270,6 +272,11 @@ impl<P: Ports + WorkspaceFsPorts> WorkspaceService<P> {
 
     fn work(&self) -> MutexGuard<'_, BTreeMap<WindowId, WindowWork>> {
         self.work.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether a window has `workspace` still, be it that it shows another one now.
+    pub fn is_attached(&self, workspace: &WorkspaceId) -> bool {
+        self.registry().is_attached(workspace)
     }
 
     /// Lets `act` read or change what `window` is in the middle of.

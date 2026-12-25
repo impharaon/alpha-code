@@ -2581,6 +2581,8 @@ mod tests {
         ask_to_write_from(&host, &engine, ("ses_1", &here), "per_1", &sound);
         settle(&host);
         assert_eq!(waits(&host), ["per_gone", "per_1"]);
+        // The engine heard of the project itself as the window went there.
+        engine.opened.lock().unwrap().clear();
         let answers = silence(&host, &[&gone]);
         host.run_command(other, Command::ApprovalAllowAlways).unwrap();
         host.poll_background();

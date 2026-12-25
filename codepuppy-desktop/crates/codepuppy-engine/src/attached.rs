@@ -18,6 +18,8 @@ use codepuppy_session::{MAX_ATTACHMENT_BYTES, MediaKind, classify_attachment};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::sidecar_wire::DocumentReader as Reader;
+
 /// The names records go under.
 const DOCUMENT: &str = "codepuppy-attachment.json";
 const CLIP: &str = "codepuppy-media.json";
@@ -27,16 +29,6 @@ const OWN_DIRECTORY: &str = ".codepuppy";
 const MAX_NAME_CHARS: usize = 128;
 /// A record is some hundred bytes; what is larger is none.
 const MAX_RECORD_BYTES: u64 = 64 * 1024;
-
-/// A document some tool of this computer reads.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum Reader {
-    Word,
-    Excel,
-    Powerpoint,
-    Pdf,
-}
 
 impl Reader {
     /// The one for a file called `name`: the tools go by the extension.
@@ -174,6 +166,21 @@ pub(crate) fn recorded(name: &str, data: &str) -> Option<AttachmentPart> {
         }
         _ => None,
     }
+}
+
+/// The document a message carries, for a chat in `folder`: its copy there, how large it was, and what reads it.
+/// `None` for anything else, and for a record that names something that is no copy (`stagedAttachmentOf`).
+pub(crate) fn attached_document(name: &str, data: &str, folder: &Path) -> Option<(String, u64, Reader)> {
+    let record: DocumentRecord = (name == DOCUMENT).then_some(data).and_then(|data| {
+        serde_json::from_slice(&attachment_bytes(&format!("data:;base64,{data}"), MAX_RECORD_BYTES)?).ok()
+    })?;
+    let [own, id, file] = record.path.split('/').collect::<Vec<_>>().try_into().ok()?;
+    let is_id = id.split('-').map(str::len).eq([8, 4, 4, 4, 12])
+        && id.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f' | b'-'));
+    let is_file = !matches!(file, "" | "." | "..") && !file.contains('\\');
+    let is_copy = record.v == 1 && own == "attachments" && is_id && is_file;
+    let copy = folder.join(OWN_DIRECTORY).join(&record.path).into_os_string().into_string().ok()?;
+    is_copy.then_some((copy, record.size, record.reader))
 }
 
 #[cfg(test)]

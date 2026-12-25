@@ -3,13 +3,20 @@
 //!
 //! Every section of the document goes through one serial queue: each commit re-reads the
 //! parent document, applies only the requested section or fields and keeps the others.
+//!
+//! [`runtimes`] is what the page 运行环境 says of the parts the application fetches.
 #![forbid(unsafe_code)]
+
+/// What `tests/support` plays names this crate as others do.
+#[cfg(test)]
+extern crate self as codepuppy_settings;
 
 mod capability;
 mod document;
 mod endpoints;
 mod jsonc;
 mod merge;
+pub mod runtimes;
 mod service;
 mod sha256;
 mod validate;

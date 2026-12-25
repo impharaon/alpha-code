@@ -402,6 +402,11 @@ impl SidecarAnswers {
         self.packages.ask(|host| host.launches())
     }
 
+    /// The programs of the user the installed `package` says it needs.
+    pub(crate) fn programs_needed_by(&self, package: &codepuppy_storage::RuntimePackage) -> Vec<String> {
+        self.packages.ask(|host| host.programs_needed_by(package)).unwrap_or_default()
+    }
+
     /// Calls `moved` whenever a credential of the packages is added, replaced or taken away. It must not
     /// wait for anything.
     pub fn watch_package_credentials(&self, moved: impl Fn() + Send + Sync + 'static) {
@@ -497,6 +502,10 @@ impl SidecarAnswers {
             }
             // Whoever started the engine answers these, with what it alone knows of it.
             SidecarInbound::PinnedFile(_)
+            | SidecarInbound::Document(_)
+            | SidecarInbound::DocumentCancelled { .. }
+            | SidecarInbound::OfficeTried(_)
+            | SidecarInbound::CheckAdmitted { .. }
             | SidecarInbound::Credentials
             | SidecarInbound::Unfence(_)
             | SidecarInbound::NetworkActivity(_)
@@ -510,7 +519,12 @@ impl SidecarAnswers {
             | SidecarInbound::CredentialsPublished(_)
             | SidecarInbound::Reloaded(_)
             | SidecarInbound::FenceRevised(_)
-            | SidecarInbound::FolderReady(_) => return None,
+            | SidecarInbound::FolderReady(_)
+            // The start of a connector is the composition's: it knows the installation and the way out.
+            | SidecarInbound::ConnectorLaunch(_)
+            | SidecarInbound::LaunchChanged(_)
+            | SidecarInbound::LaunchEnded { .. }
+            | SidecarInbound::PinnedFileCancelled { .. } => return None,
         })
     }
 

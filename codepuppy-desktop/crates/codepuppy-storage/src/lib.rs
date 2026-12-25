@@ -17,6 +17,7 @@ pub mod layout;
 pub mod memory_store;
 pub mod packages_db;
 pub mod policy_repository;
+pub mod projects_store;
 mod quarantine;
 pub mod runtime_snapshot;
 pub mod settings_store;
@@ -51,6 +52,7 @@ pub use packages_db::{
     AfterCommit, Cleanup, CommittedTx, EntryKey, LedgerCommit, PACKAGES_TABLES, PackagesDb, PackagesDbError,
     PreparedTx, RecoveryReport, RuntimeSnapshotInputs, TxId, TxOp,
 };
+pub use projects_store::ProjectsFileStore;
 pub use runtime_snapshot::{
     EnabledSkillDir, ExtensionRuntimeSnapshotV1, HostCodeBinding, RUNTIME_SNAPSHOT_VERSION, RuntimeEntry,
     RuntimePackage, RuntimeProjectTrust, RuntimeScope, SkillDirScope, TargetPlatform,

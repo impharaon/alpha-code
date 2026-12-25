@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { createHash } from "node:crypto"
 import { decodePluginCatalogV2 } from "@codepuppy/kernel"
-import snapshot from "../../../resources/catalog-v2/snapshot.json"
+import snapshot from "../../../../ext/resources/catalog-v2/snapshot.json"
 import metadata from "./codepuppy-catalog.snapshot.json"
 
 test("bundled signed V2 payload matches its metadata and decodes non-empty packages", () => {

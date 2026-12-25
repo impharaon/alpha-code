@@ -395,9 +395,9 @@ fn new_tx_id(transaction: &Transaction<'_>) -> Result<TxId, PackagesDbError> {
     TxId::parse(transaction.query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))?)
 }
 
-fn package_row(transaction: &Transaction<'_>, key: &PackageKey) -> Result<Option<(i64, bool)>, PackagesDbError> {
+fn package_row(connection: &Connection, key: &PackageKey) -> Result<Option<(i64, bool)>, PackagesDbError> {
     let (scope, scope_key) = scope_columns(&key.scope);
-    Ok(transaction
+    Ok(connection
         .query_row(
             "SELECT pkg, preinstalled FROM packages WHERE package_id = ?1 AND scope = ?2 AND scope_key = ?3",
             params![key.id.as_str(), scope, scope_key],
@@ -1287,6 +1287,27 @@ impl PackagesDb {
     /// Whether the user removed the preinstalled package `id`.
     pub fn is_tombstoned(&self, id: &PackageId) -> Result<bool, PackagesDbError> {
         tombstoned(&self.lock(), id)
+    }
+
+    /// The version of the installed `package`, which is empty for one that names none. `None` for one that is not
+    /// installed.
+    pub fn installed_version(&self, package: &PackageKey) -> Result<Option<String>, PackagesDbError> {
+        Ok(self.definition_text(package, "$.version")?.map(Option::unwrap_or_default))
+    }
+
+    /// The text at `path` in the definition of the installed `package`, if it is installed and has one there.
+    fn definition_text(&self, package: &PackageKey, path: &str) -> Result<Option<Option<String>>, PackagesDbError> {
+        let connection = self.lock();
+        let Some((pkg, _)) = package_row(&connection, package)? else { return Ok(None) };
+        let text = "SELECT json_extract(manifest_json, ?2) FROM packages WHERE pkg = ?1";
+        Ok(Some(connection.query_row(text, params![pkg, path], |row| row.get(0))?))
+    }
+
+    /// The programs of the user the installed `package` says it needs. None for one that is not installed.
+    pub fn programs_needed_by(&self, package: &PackageKey) -> Result<Vec<String>, PackagesDbError> {
+        let named = self.definition_text(package, "$.presentation.runtimeDep")?.flatten().unwrap_or_default();
+        let programs = named.split(|c: char| c == ',' || c.is_whitespace()).filter(|program| !program.is_empty());
+        Ok(programs.map(str::to_owned).collect())
     }
 
     /// The recorded decision about a project's own extensions.

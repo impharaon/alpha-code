@@ -10,6 +10,7 @@
 //! [`CommandEngineActivator`] is enough, through [`EngineLauncher`].
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
@@ -40,6 +41,7 @@ use codepuppy_engine::{
     EngineApproval, EngineConnectionHandle, EngineElicitation, EngineLiveNotification, EngineReadError,
     LiveModelsFileAdapter, RegistersFor, UnattendedDelivery,
 };
+use codepuppy_extensions::process::AppPlaces;
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegisteredFor, RegistrationSource, StoredModels};
 use codepuppy_permissions::ApprovalReplyPort;
 use codepuppy_platform::{ProcessSpec, ProcessSupervisor, ReleaseOutcome, StopOutcome, SupervisedId};
@@ -48,11 +50,14 @@ use codepuppy_session::{
     CallKind, CallsUnread, ChatListing, ControlFailure, ElicitationReply, EngineControl, EngineControlPort,
     PromptReceipt, PromptReconcilePort, PromptTransportPort, ReconcileOutcome, SentCommand, SlashCall, send_prepared,
 };
+use codepuppy_settings::runtimes::RuntimesPort;
 use codepuppy_workspace::{ToolWrite, TurnPatches};
 
 use super::PlatformWriteHardening;
 use super::account_link::AccountLink;
 use super::egress::EngineEgress;
+use super::local::FENCE_REVISION;
+use super::projects::UserProjects;
 use crate::application::SidecarAnswers;
 use crate::runtime::resource_registry::{CancelFlag, DataRootKey, KeyBase, KeyPart, ScopeField, SlotView};
 use crate::runtime::{
@@ -169,6 +174,12 @@ pub trait EngineLivePort: Send + Sync {
     /// [`Self::open_directories`] for one directory.
     fn open_directory(&self, directory: &CanonicalDirectory, limit: Duration) -> DirectoryOpened {
         self.open_directories(std::slice::from_ref(directory), limit)
+    }
+    /// Sees to it that the engine writes in `project`, which the user opened, before it works there. It costs
+    /// nothing where the engine does already. Whatever becomes of it, the work goes on: it asks about a folder it
+    /// may not write in. Never on the UI thread.
+    fn open_project(&self, project: &CanonicalDirectory, limit: Duration) {
+        self.open_directory(project, limit);
     }
     /// Gives the engine the credentials that count now and waits up to `limit` until its extension works
     /// by them, which whoever saved one of them may need to know. Never on the UI thread.
@@ -299,6 +310,20 @@ pub trait EngineActivatorPort: Send + Sync {
     /// (`publishPluginEnvironment` of `packages/ui-mac/src/main/plugin-package-data.ts`).
     fn variable(&self, _instance: EngineInstanceId, _name: &str) -> Option<String> {
         None
+    }
+    /// The folder of the packages the installation of the engine comes with.
+    fn preinstalled_packages(&self) -> Option<PathBuf> {
+        None
+    }
+    /// The large parts the installation of the engine fetches. An activator that runs no installation of its own
+    /// has none.
+    fn runtimes(&self) -> Option<Arc<dyn RuntimesPort>> {
+        None
+    }
+    /// What the installation of the engine has for `connector`. An activator that runs no installation of its
+    /// own has nothing.
+    fn app_places(&self, _instance: EngineInstanceId, _connector: &str) -> AppPlaces {
+        AppPlaces::default()
     }
 }
 
@@ -715,6 +740,8 @@ pub struct LazyEngine {
     at_rest: Option<(Arc<AccountLink>, ResolvedDataLayout)>,
     /// Has the engine that runs know what is switched on for a folder ([`Self::prepare_folders_with`]).
     folders: OnceLock<Box<PrepareFolder>>,
+    /// The projects of the user ([`Self::open_projects`]).
+    projects: OnceLock<UserProjects>,
 }
 
 type PrepareFolder = dyn Fn(&CanonicalDirectory) + Send + Sync;
@@ -833,6 +860,7 @@ impl LazyEngine {
             taken_back: Mutex::new(BTreeSet::new()),
             at_rest: None,
             folders: OnceLock::new(),
+            projects: OnceLock::new(),
         }
     }
 
@@ -868,8 +896,32 @@ impl LazyEngine {
         self.folders.set(Box::new(prepare)).ok();
     }
 
+    /// Whoever works in one of `projects` writes there: every engine has it open before a turn begins in it.
+    pub(crate) fn open_projects(&self, projects: UserProjects) {
+        // The composition hands them over once.
+        self.projects.set(projects).ok();
+    }
+
+    /// A window went to `folder`: the engine that runs has it open from now on, if it is a project of the user.
+    /// One that starts later finds it on record. Never on the UI thread.
+    pub fn folder_entered(&self, folder: &CanonicalDirectory) {
+        if let Some(running) = self.running_generation() {
+            self.on_live_of(running, "permissions.project", |live| self.open_project(live, folder));
+        }
+    }
+
+    fn open_project(&self, live: &dyn EngineLivePort, folder: &CanonicalDirectory) {
+        if self.projects.get().is_some_and(|projects| projects.holds(folder)) {
+            live.open_project(folder, FENCE_REVISION);
+        }
+    }
+
     /// Work is about to begin in `folder`, or in the engine's own.
     pub(crate) fn prepare(&self, engine: &EngineRuntimePorts, folder: Option<&CanonicalDirectory>) {
+        // First: what is started for the folder next keeps the fence it starts in.
+        if let Some(folder) = folder {
+            self.open_project(engine.live.as_ref(), folder);
+        }
         let own = || engine.live.connection()?.default_directory();
         if let (Some(prepare), Some(folder)) = (self.folders.get(), folder.or_else(own)) {
             prepare(folder);
@@ -1042,6 +1094,22 @@ impl LazyEngine {
     pub(crate) fn variable_of(&self, generation: EngineGeneration, name: &str) -> Option<String> {
         let engine = self.generations.instances().get(&generation).and_then(|instance| instance.engine);
         engine.and_then(|engine| self.activator.variable(engine, name))
+    }
+
+    /// The folder of the packages the installation comes with.
+    pub(crate) fn preinstalled_packages(&self) -> Option<PathBuf> {
+        self.activator.preinstalled_packages()
+    }
+
+    /// The large parts the installation fetches.
+    pub(crate) fn runtimes(&self) -> Option<Arc<dyn RuntimesPort>> {
+        self.activator.runtimes()
+    }
+
+    /// What the installation the engine of `generation` runs from has for `connector`.
+    pub(crate) fn app_places_in(&self, generation: EngineGeneration, connector: &str) -> AppPlaces {
+        let engine = self.generations.instances().get(&generation).and_then(|instance| instance.engine);
+        engine.map(|engine| self.activator.app_places(engine, connector)).unwrap_or_default()
     }
 
     /// Stops the engine of `key` if it would call models the way the account did before, write where the user no

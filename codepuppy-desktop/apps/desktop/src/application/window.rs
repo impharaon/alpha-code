@@ -107,22 +107,23 @@ impl DesktopHost {
     pub fn open_window_with(&self, surface: Surface, locale: Locale, theme: Option<ThemeChoice>) -> WindowShell {
         // A new window composes in the workspace named on the command line; without one it begins in the
         // default folder once it is polled (`begin_in_a_folder`). The data root is never a workspace.
-        let folder = self.core.borrow().workspace.default_directory().cloned();
+        let folder = self.core.borrow().workspace.first_folder();
         self.add_window(surface, locale, theme, folder)
     }
 
     /// Opens a window that composes in `folder`, whatever the others are in.
     pub fn open_window_in(&self, folder: CanonicalDirectory) -> WindowShell {
         let locale = self.core.borrow().kernel.locale;
-        self.add_window(FIRST_PAGE, locale, None, Some(folder))
+        self.add_window(FIRST_PAGE, locale, None, Some((folder, true)))
     }
 
+    /// Opens a window in `folder`, and whether the user named that.
     fn add_window(
         &self,
         surface: Surface,
         locale: Locale,
         theme: Option<ThemeChoice>,
-        folder: Option<CanonicalDirectory>,
+        folder: Option<(CanonicalDirectory, bool)>,
     ) -> WindowShell {
         let mut core = self.core.borrow_mut();
         let window = core.kernel.ids.mint_window_id();
@@ -133,10 +134,10 @@ impl DesktopHost {
             chosen => (chosen, None),
         };
         let chat = now
-            .and_then(|directory| core.attach(&directory, window).ok())
+            .and_then(|(directory, by_user)| core.attach(&directory, window, by_user).ok())
             .map(|(workspace, directory)| ChatSlot { workspace, directory, session: None });
         let mut state = WindowState::new(summary, chat);
-        state.opening.extend(later.map(Opening::Folder));
+        state.opening.extend(later.map(|(directory, by_user)| Opening::Folder { directory, by_user }));
         arrange_columns(core.shell.layout(), &mut state.columns);
         core.windows.insert(window, state);
         core.show_unsent(window);

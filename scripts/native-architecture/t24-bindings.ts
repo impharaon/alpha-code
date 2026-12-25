@@ -611,7 +611,7 @@ export const IPC: Record<string, Binding> = {
       says: [
         "show_packages(&mut run.rt);",
         'run.wait("the catalog", |rt| !offered(rt).is_empty());',
-        'installed(machine) == ["package:dev-kit"]',
+        "installed(machine) == with_the_kit",
       ],
     },
     seen: ["customization/request", "CatalogSource"],
@@ -627,7 +627,7 @@ export const IPC: Record<string, Binding> = {
       says: [
         "import_from(&mut run.rt, config.to_str().unwrap());",
         'press(&mut run.rt, "customization/consent:allow");',
-        'run.wait("the connector", |rt| !cards(rt, INSTALLED).is_empty());',
+        'imported(machine).is_some_and(|id| element(rt, &card_of(&id)).is_some())',
       ],
     },
     seen: ["import_file", "IMPORT_KEY"],
@@ -1717,7 +1717,7 @@ export const AUTHORITIES: Record<string, Binding & { crate?: string }> = {
       says: [
         '("call_install", "codepuppy_hub_install", install)',
         'press_only(&mut run.rt, "customization/request:allow");',
-        'installed(machine) == ["package:dev-kit"]',
+        "installed(machine) == with_the_kit",
       ],
     },
     seen: ["customization/request"],
@@ -1797,7 +1797,7 @@ export const AUTHORITIES: Record<string, Binding & { crate?: string }> = {
       in: "a_connector_is_imported",
       says: [
         'let file = json!({ "mcpServers": { "calendar": { "command": runtime, "args": [program] } } });',
-        'run.wait("the connector", |rt| !cards(rt, INSTALLED).is_empty());',
+        'imported(machine).is_some_and(|id| element(rt, &card_of(&id)).is_some())',
         'assert!(run.told().contains("the user said friday"),',
       ],
     },

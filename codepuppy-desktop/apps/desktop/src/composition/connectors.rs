@@ -34,12 +34,13 @@ use codepuppy_extensions::connection::{
     AuthorizationFailure, AuthorizationRequest, AuthorizedAccount, ConnectorAuthorizerPort,
 };
 use codepuppy_extensions::definition::ConnectorEndpoint;
-use codepuppy_extensions::process::{LocalProcess, ProcessPackage, Surroundings, local_process};
+use codepuppy_extensions::process::{AppPlaces, LocalProcess, ProcessPackage, Surroundings, local_process};
 use codepuppy_platform::{BrowserOpener, HttpUrl};
 use codepuppy_storage::ExtensionRuntimeSnapshotStore;
 use serde_json::Value;
 
 use super::engine::{ConnectorCredentials, ConnectorCredentialsUnavailable, EngineDemand, LazyEngine};
+use super::launches::ConnectorPrograms;
 use crate::application::SidecarAnswers;
 use crate::application::extensions_host::{
     CONNECTOR_NEEDS_SIGN_IN, CONNECTOR_OUT_OF_REACH, ConnectorInstance, ConnectorLaunch, ConnectorLauncher,
@@ -151,12 +152,22 @@ fn counts(launch: &ConnectorLaunch, folder: &CanonicalDirectory, on: &[Connector
     applies(own.as_ref(), folder) && !on.iter().any(|other| name_of(other) == name_of(launch) && is_inner(other))
 }
 
-/// The connector of `launch` as a process that works in `folder`. `None` when it is none, or when
-/// something it needs was not entered or is not on this computer. `variable` reads what it may have of the
-/// environment.
+/// What the package of the connector the engine calls `name` in `folder` says of it. `None` when none that is on
+/// brings it.
+pub(super) fn programs_of(answers: &SidecarAnswers, name: &str, folder: &str) -> Option<ConnectorPrograms> {
+    let (on, folder) = (answers.connectors_on()?, CanonicalDirectory::new(folder).ok()?);
+    let launch = on.iter().find(|launch| name_of(launch) == Some(name) && counts(launch, &folder, &on))?;
+    let ConnectorEndpoint::Stdio { command } = &launch.connector.endpoint else { return None };
+    Some(ConnectorPrograms { needed: answers.programs_needed_by(&launch.package), command: command.clone() })
+}
+
+/// The connector of `launch` as a process that works in `folder`, with what `app` has for it. `None` when it is
+/// none, or when something it needs was not entered or is not on this computer. `variable` reads what it may have of
+/// the environment.
 fn process_of(
     launch: &ConnectorLaunch,
     folder: &CanonicalDirectory,
+    app: &AppPlaces,
     variable: &dyn Fn(&str) -> Option<String>,
 ) -> Option<LocalConnector> {
     let ConnectorLaunch { package, connector, credentials, .. } = launch;
@@ -179,6 +190,7 @@ fn process_of(
             .map(String::as_str),
         credentials,
         variable,
+        app,
     };
     let LocalProcess { command, folder, environment, timeouts } =
         local_process(&launch.entry()?.entry, of, &around).ok()?;
@@ -365,7 +377,9 @@ impl EngineConnectors {
         } else if is_remote(launch) {
             return Ok(());
         } else if let Some(process) =
-            process_of(launch, folder, &|name| self.engine.variable_of(engine.generation(), name))
+            process_of(launch, folder, &self.engine.app_places_in(engine.generation(), name), &|name| {
+                self.engine.variable_of(engine.generation(), name)
+            })
         {
             if self.engine.has_a_folder_taken_back_in(engine.generation()) {
                 // It could still write there. The engine that follows is told of it.

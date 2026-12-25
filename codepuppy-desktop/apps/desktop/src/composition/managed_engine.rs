@@ -1793,8 +1793,11 @@ impl EngineActivatorPort for ManagedEngineActivator {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use std::io::Read;
+
     use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
     use codepuppy_engine::sidecar_wire::{PermissionCache, PermissionOutcome};
+    use codepuppy_platform::{ManagedChild, ProcessSpec};
 
     use super::super::terminals::tests::sh;
     use super::*;
@@ -1826,9 +1829,7 @@ mod tests {
     /// a service has while it moves it takes the one of the address it read, and without that one none.
     #[test]
     fn the_engine_asks_for_the_key_of_the_address_it_has_read() {
-        use std::io::Write;
         let root = own_executable().unwrap().with_extension("key-names");
-        let root = root.to_str().unwrap();
         let service = |address: &str| ServiceAt {
             provider: codepuppy_contracts::models::ProviderId::new("relay").unwrap(),
             address: format!("https://{address}.example.com/v1"),
@@ -1836,36 +1837,33 @@ mod tests {
         let asks = |read: &str, keyed: &[&str]| -> Option<String> {
             let names: Vec<String> = keyed.iter().map(|address| service_credential(&service(address))).collect();
             let input = serde_json::json!({
-                "root": root, "names": names, "document": { "v": 1, "providers": [
+                "root": root.to_str().unwrap(), "names": names, "document": { "v": 1, "providers": [
                     { "id": "relay", "name": "Relay", "compat": "openai", "baseURL": service(read).address, "models": ["m"] }
                 ] },
             });
-            let script = "import { mkdirSync, writeFileSync } from 'node:fs'\n\
+            let imports = "import { mkdirSync, writeFileSync } from 'node:fs'\n\
                 import { basename, dirname } from 'node:path'\n\
                 import { buildCodePuppyModelConfig } from './host/main/codepuppy-models'\n\
-                import { customProviderTruthPath } from './host/main/custom-provider-truth'\n\
-                const { root, names, document } = await Bun.stdin.json()\n\
-                const path = customProviderTruthPath(root)\n\
+                import { customProviderTruthPath } from './host/main/custom-provider-truth'";
+            let main = "const path = customProviderTruthPath(root)\n\
                 mkdirSync(dirname(path), { recursive: true })\n\
                 writeFileSync(path, JSON.stringify(document) + '\\n')\n\
                 const credential = (file) => (names.includes(basename(file)) ? 'sk-some' : undefined)\n\
                 const { provider } = buildCodePuppyModelConfig(root, { credential })\n\
                 const key = provider.relay?.options.apiKey\n\
                 console.log(JSON.stringify(key ? basename(key.slice(0, -1)) : null))";
-            let mut child = std::process::Command::new(std::env::var_os("BUN").unwrap_or_else(|| "bun".into()))
-                .args(["-e", script])
-                .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../packages/ext"))
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::piped())
-                .spawn()
-                .unwrap();
-            child.stdin.take().unwrap().write_all(input.to_string().as_bytes()).unwrap();
-            serde_json::from_slice(&child.wait_with_output().unwrap().stdout).unwrap()
+            let script = format!("{imports}\nconst {{ root, names, document }} = {input}\n{main}");
+            let ext = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../packages/ext");
+            let bun = ProcessSpec::new("/bin/sh", ext).arg("-c").arg("exec \"${BUN:-bun}\" -e \"$1\"").arg("sh");
+            let bun = bun.arg(&script).inherit_env(&["PATH", "TMPDIR", "BUN"]);
+            let mut printed = String::new();
+            ManagedChild::spawn(&bun).unwrap().take_stdout().unwrap().read_to_string(&mut printed).unwrap();
+            serde_json::from_str(&printed).unwrap()
         };
         assert_eq!(asks("a", &["a", "b"]), Some(service_credential(&service("a"))), "it has not moved yet");
         assert_eq!(asks("b", &["a", "b"]), Some(service_credential(&service("b"))));
         assert_eq!(asks("a", &["b"]), None, "an engine that read the address before gets no key of the new one");
-        std::fs::remove_dir_all(root).unwrap();
+        sh("rm -r \"$1\"", &root);
     }
 
     /// AC-09: the engine hears of all the folders of one request in one revision, or of none.

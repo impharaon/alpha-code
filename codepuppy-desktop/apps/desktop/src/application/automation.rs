@@ -2260,9 +2260,11 @@ mod tests {
         assert!(host.job_error(second).is_some(), "it was gone");
     }
 
+    type Change = fn(&Engines);
+
     /// What the user changes while an engine works, which that engine goes on without: they take a folder back,
     /// or replace or remove a key or a service.
-    const CHANGES: [(&str, fn(&Engines)); 2] =
+    const CHANGES: [(&str, Change); 2] =
         [("taken-back", |engines| engines.folder_taken_back()), ("other-keys", Engines::keys_changed)];
 
     /// The chat goes on with what it began with. The run does not begin beside it, and its page says why.
@@ -2275,7 +2277,7 @@ mod tests {
         }
     }
 
-    fn waits_for_the_engine_that_has_it(name: &str, change: fn(&Engines), by_hand: bool) {
+    fn waits_for_the_engine_that_has_it(name: &str, change: Change, by_hand: bool) {
         let world = World::new(&format!("{name}-{by_hand}")).with_hourly();
         let host = world.start();
         let (window, mut rt) = open(&host);

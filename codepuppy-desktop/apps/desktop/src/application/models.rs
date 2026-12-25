@@ -564,6 +564,7 @@ impl HostCore {
         models.custom.pending = None;
         models.custom.error = None;
         models.custom.switched_off.clear();
+        models.custom.registers = None;
         models.keys = ByokKeyStatus::default();
         models.lists = Lists::default();
         let settings = self.settings.shared_snapshot();
@@ -1187,8 +1188,8 @@ impl HostCore {
     }
 
     /// Has the models of a saved endpoint registered, now that the keys an engine starts with are the ones that
-    /// stay.
-    fn register_when_due(&mut self) {
+    /// stay, or the clear is over that ran meanwhile.
+    pub(super) fn register_when_due(&mut self) {
         if let Some(window) = self.models.custom.registers.take() {
             self.register_own_models(window);
         }
@@ -1222,6 +1223,11 @@ impl HostCore {
     /// that it registers their models. What it registered arrives with [`Self::follow_engine`]. While
     /// the engine works nothing is asked: replacing it would end that work.
     pub(super) fn register_own_models(&mut self, window: WindowId) {
+        // A clear that runs removes what an engine would be started on; it is asked behind it.
+        if self.data_clear.is_running() {
+            self.models.custom.registers = Some(window);
+            return;
+        }
         let Some(engine) = self.server.engine().cloned() else { return };
         if self.engine_at_work() {
             return;

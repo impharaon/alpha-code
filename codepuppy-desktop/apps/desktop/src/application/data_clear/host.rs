@@ -105,6 +105,7 @@ impl HostCore {
         if !self.data_clear.is_running() {
             // What waited for the end of the clear goes on.
             self.models_known();
+            self.register_when_due();
         }
     }
 

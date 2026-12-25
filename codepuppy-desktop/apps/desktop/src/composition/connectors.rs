@@ -465,7 +465,7 @@ impl EngineConnectors {
                 self.engine.variable_of(engine.generation(), name)
             })
         {
-            if self.engine.has_a_folder_taken_back_in(engine.generation()) {
+            if self.engine.keeps_out_of_the_fence_of(engine.generation()) {
                 // It could still write there. The engine that follows is told of it.
                 return Err(EngineReadError::Unavailable(ExchangeFailure::NotSent(NotSentReason::Closed)));
             }

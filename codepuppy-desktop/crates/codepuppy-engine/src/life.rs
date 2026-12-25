@@ -44,6 +44,8 @@ pub enum Aspect {
 }
 
 impl Aspect {
+    pub const ALL: [Self; 5] = [Self::Account, Self::Folders, Self::Projects, Self::Packages, Self::Files];
+
     /// Whether `need` goes by it. What only reads needs nothing of what changed in the files, and what runs inside the
     /// fence goes by nothing but the fence.
     const fn matters_for(self, need: Need) -> bool {
@@ -94,7 +96,7 @@ pub enum Fact {
     Looked { engine: EngineGeneration, runs_code: bool },
     /// Whoever watches the plugins says that the code of one does not come back.
     Hangs(EngineGeneration),
-    /// The host has it end because that [follows](Next::Now).
+    /// The host has it end because that [follows](Next::Now) though somebody uses it.
     Replaced(EngineGeneration),
     /// The host has it end for a reason of its own: nobody needed it for long, the user pressed for that, signed out or
     /// removed everything, or the application ends.
@@ -120,7 +122,8 @@ pub enum Next {
     /// The engine is as it should be, or it starts.
     Keep,
     /// Another one takes its place once nothing runs in it. Until then it `takes_work`, or what is about to begin waits.
-    WhenIdle { takes_work: bool },
+    /// Where the next one `is_awaited`, it starts then though nobody asks for it.
+    WhenIdle { takes_work: bool, is_awaited: bool },
     /// It ends now, whatever runs in it.
     Now,
     /// None runs and one is needed: it starts by itself after so long.
@@ -197,7 +200,9 @@ impl Engine {
             // Nobody was given it yet.
             Stage::Starts if !takes_work => Next::Now,
             // The page of the packages waits for another one, whoever else needs none.
-            Stage::Runs if matters || self.waits && need == Need::Nobody => Next::WhenIdle { takes_work },
+            Stage::Runs if matters || self.waits && need == Need::Nobody => {
+                Next::WhenIdle { takes_work, is_awaited: self.waits }
+            }
             _ => Next::Keep,
         }
     }
@@ -261,7 +266,6 @@ impl Life {
                 }
             }
             Fact::Replaced(generation) => {
-                self.is_missed |= self.present(generation).is_some_and(|engine| engine.waits);
                 let end = if self.stands(now) { End::Silent } else { End::Planned };
                 self.ends(generation, end, now);
             }
@@ -391,8 +395,9 @@ mod tests {
     use crate::sidecar_wire::HostCodeError;
 
     const NEEDS: [Need; 4] = [Nobody, Look, InTheFence, Turn];
-    const NOTHING_BEGINS: Next = WhenIdle { takes_work: false };
-    const WORK_BEGINS: Next = WhenIdle { takes_work: true };
+    const NOTHING_BEGINS: Next = WhenIdle { takes_work: false, is_awaited: false };
+    const WORK_BEGINS: Next = WhenIdle { takes_work: true, is_awaited: false };
+    const ANOTHER_IS_AWAITED: Next = WhenIdle { takes_work: true, is_awaited: true };
     const AT_ONCE: Next = BringBack(Duration::ZERO);
     const AFTER_A_SECOND: Next = BringBack(Duration::from_secs(1));
 
@@ -491,7 +496,6 @@ mod tests {
 
     #[test]
     fn how_an_engine_ended_says_whether_another_comes_by_itself() {
-        let packages = [(5, behind([Packages])), (6, Waits(ONE))];
         let hangs = || (5, Hangs(ONE));
         let table = [
             ("it broke", vec![(9, Ended(ONE))], End::Broke, AFTER_A_SECOND),
@@ -513,10 +517,9 @@ mod tests {
         }
         // The page of the packages waits for the next one. The host does not see all that runs in an engine, so that one
         // says itself when nothing does.
-        let waiting = while_one_runs(packages.clone());
-        assert_eq!(NEEDS.map(|need| waiting.next(need, at(6))), [WORK_BEGINS, WORK_BEGINS, Keep, WORK_BEGINS]);
-        let left = |fact| while_one_runs(packages.clone().into_iter().chain([(9, fact)])).next(Nobody, at(9));
-        assert_eq!([left(Replaced(ONE)), left(LetGo(ONE))], [AT_ONCE, UntilUsed]);
+        let waiting = while_one_runs([(5, behind([Packages])), (6, Waits(ONE))]);
+        let awaited = [ANOTHER_IS_AWAITED, ANOTHER_IS_AWAITED, Keep, ANOTHER_IS_AWAITED];
+        assert_eq!(NEEDS.map(|need| waiting.next(need, at(6))), awaited);
 
         let came_back = [(7, Ended(ONE)), (8, Starts(TWO)), (8, Started(TWO)), (9, LetGo(TWO))];
         assert_eq!(

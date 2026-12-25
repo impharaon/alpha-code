@@ -406,7 +406,7 @@ impl HostCore {
             return (self.kernel.generation, self.windows.changes()) != before;
         };
         engine.registry().tick();
-        if engine.end_with_earlier_code() {
+        if engine.look_after() {
             self.start_next_engine();
         }
         for (milestone, at) in self.kernel.diagnostics.milestones() {

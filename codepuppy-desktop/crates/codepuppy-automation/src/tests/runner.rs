@@ -1471,3 +1471,60 @@ fn in_another_time_zone_nine_is_nine_there_and_what_is_due_stays_due() {
     service.moved_to_zone(&harness.ctx());
     assert_eq!(due(&service, "auto_nine"), there, "it is due already");
 }
+
+#[test]
+fn i46_waiting_run_is_frozen_across_account_switch_and_resumes_only_for_original_account() {
+    use codepuppy_contracts::entities::AccountId;
+
+    let acct_a = AccountId::new("acct_a").unwrap();
+    let acct_b = AccountId::new("acct_b").unwrap();
+
+    let harness = Harness::at(START);
+    harness.engine.set_account(Some(acct_a.clone()));
+    let mut service = service_with(&harness, hourly("auto_one", CatchUpPolicy::SkipMissed));
+    service.upsert_task(hourly("auto_two", CatchUpPolicy::SkipMissed), &harness.ctx()).unwrap();
+    service.upsert_task(hourly("auto_three", CatchUpPolicy::SkipMissed), &harness.ctx()).unwrap();
+
+    // Account A occupies the single slot with auto_one, then claims auto_two -> Queued.
+    let active = service.run_now(&automation("auto_one"), &harness.ctx()).unwrap();
+    let active_id = started(&active).0.clone();
+    let active_staged = service.run(&active_id).unwrap().staged.clone();
+    let queued = service.run_now(&automation("auto_two"), &harness.ctx()).unwrap();
+    let (queued_id, queued_phase) = (started(&queued).0.clone(), started(&queued).1.clone());
+    assert_eq!(queued_phase, RunPhase::Queued);
+    assert_eq!((harness.engine.stage_count(), harness.engine.execution_count()), (1, 1));
+
+    // Account A's active run finishes, engine is momentarily taking permissions back so auto_three waits for engine.
+    harness.engine.finish(&active_staged, TurnOutcome::Completed { report: report() });
+    service.follow(&BTreeSet::new(), &harness.ctx());
+    harness.engine.has_taken_back.store(true, Ordering::SeqCst);
+    harness.clock.advance_millis(1_000);
+    let waiting_engine = service.run_now(&automation("auto_three"), &harness.ctx()).unwrap();
+    let waiting_engine_id = started(&waiting_engine).0.clone();
+    assert!(matches!(started(&waiting_engine).1, RunPhase::Queued | RunPhase::WaitsForEngine));
+
+    // Switch to Account B and restart engine (slot is free and engine takes runs).
+    harness.engine.set_account(Some(acct_b.clone()));
+    harness.engine.restart();
+
+    // Double wake under Account B MUST NOT start Account A's queued or engine-waiting runs!
+    service.tick(&harness.ctx()).unwrap();
+    service.tick(&harness.ctx()).unwrap();
+    assert_eq!(
+        (harness.engine.stage_count(), harness.engine.execution_count()),
+        (1, 1),
+        "Account B must never execute waiting runs claimed by Account A"
+    );
+    assert_eq!(service.run(&queued_id).unwrap().phase, RunPhase::Queued, "original run_id stays frozen");
+    assert!(service.run(&waiting_engine_id).unwrap().phase.is_waiting(), "engine-waiting run stays frozen");
+
+    // Cancel under Account B must not cancel Account A's frozen run.
+    assert_eq!(service.stop(&queued_id, &harness.ctx()), Err(DomainError::InvalidState));
+    assert_eq!(service.run(&queued_id).unwrap().phase, RunPhase::Queued);
+
+    // Account A signs back in -> A's waiting runs resume with their original run_ids and execute once!
+    harness.engine.set_account(Some(acct_a));
+    service.tick(&harness.ctx()).unwrap();
+    assert_eq!((harness.engine.stage_count(), harness.engine.execution_count()), (2, 2));
+    assert!(matches!(service.run(&queued_id).unwrap().phase, RunPhase::Running { .. }));
+}

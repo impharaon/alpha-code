@@ -40,7 +40,7 @@ pub use summary::{Hindrance, OpenRun, Ran, RunCounts, RunState, Summary, TaskSta
 pub use words::{Said, SaidTime, read_schedule};
 
 use codepuppy_contracts::entities::{
-    AutomationId, AutomationRunId, CanonicalDirectory, IdError, PreviewResourceRef, StagedPromptRef, TurnId,
+    AccountId, AutomationId, AutomationRunId, CanonicalDirectory, IdError, PreviewResourceRef, StagedPromptRef, TurnId,
 };
 use codepuppy_contracts::models::EngineModelRef;
 use codepuppy_contracts::ports::{ClockPort, IdMintPort};
@@ -289,6 +289,10 @@ pub trait UnattendedRunsPort: Send + Sync {
     fn confirm(&self, runs: &[UnattendedRun]) -> Option<Box<dyn AutomationEnginePort + '_>>;
     /// The same without waiting, and only for an engine that runs.
     fn tell(&self, runs: &[UnattendedRun]);
+    /// Who is signed in right now, if anyone; runs claimed by another account stay frozen.
+    fn current_account(&self) -> Option<AccountId> {
+        None
+    }
 }
 
 /// The automation state document. The storage adapter decides its file.

@@ -482,6 +482,7 @@ impl HostCore {
         &mut self,
         act: impl FnOnce(&mut AutomationHost, &dyn IdMintPort, &dyn ClockPort) -> Result<T, AutomationError>,
     ) -> Result<T, AutomationError> {
+        self.automation.view.account_is(self.account.signed_in());
         self.finish_jobs();
         self.kernel.redraw();
         let writes = Arc::clone(&self.kernel.writes);
@@ -491,6 +492,7 @@ impl HostCore {
 
     /// Queues an automation change on its lane; a lane that cannot take it refuses it by name.
     pub(super) fn automation_job(&mut self, job: AutomationJob) -> Result<(), HostError> {
+        self.automation.view.account_is(self.account.signed_in());
         let job = self.automation.job(job, None);
         Ok(self.submit(job)?)
     }
@@ -504,6 +506,7 @@ impl HostCore {
     /// [`Self::automation_job`] for a change that needs the engine. One that has to start is waited
     /// for first; when it does not, the change is never made and nothing is recorded.
     pub(super) fn automation_engine_job(&mut self, job: AutomationJob, ask: EngineAsk) -> Result<(), HostError> {
+        self.automation.view.account_is(self.account.signed_in());
         if matches!(ask, EngineAsk::Start(..)) {
             // One that read the services of the user before they changed goes once it has no work.
             self.retire_outdated_engine();
@@ -582,6 +585,7 @@ impl HostCore {
     /// What the automations have to do by themselves. What may not begin now stays due.
     fn poll_automations(&mut self, woke: bool) -> bool {
         self.keep_automations_current();
+        self.automation.view.account_is(self.account.signed_in());
         self.automation.view.sign_in_is_unreadable(self.account.is_sign_in_unreadable());
         self.may_begin().is_ok()
             && (self.poll_schedule(woke)
@@ -3561,6 +3565,7 @@ mod tests {
                 cloud_jobs: Vec::new(),
                 summary: None,
                 was_sign_in_unreadable: false,
+                account: None,
             }));
         }
         *world.disk.automations.lock().unwrap() = Some(serde_json::to_vec(&document).unwrap());

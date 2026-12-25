@@ -83,7 +83,8 @@ impl Part for SettingGroup {
         let children = self.places.at(0);
         let title = self.title.as_ref().map(|title| {
             let words = draw.beside_buttons(col()).child(draw.heading(title, TextSize::Label, 3));
-            let actions = row().items_center().gap(8.0).children(draw.nodes(self.places.at(1)));
+            let actions =
+                row().items_center().gap(8.0).flex_wrap().max_w_full().children(draw.nodes(self.places.at(1)));
             wrapping_row().gap(8.0).pl(4.0).pb(8.0).child(words).child(actions)
         });
         let card = |card: El| {

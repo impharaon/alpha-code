@@ -227,10 +227,10 @@ fn a_cold_start_without_a_chosen_workspace_opens_no_chat_until_a_link_names_one(
     let pane = host.preview_pane(id).unwrap();
     assert_eq!(shown(&pane.status).as_deref(), Some("read from the linked folder"), "{:?}", pane.status);
 
-    // Leaving that workspace takes its file off the pane: it was authorised for the other one.
+    // Leaving that workspace takes its file off the pane, and its tab with it.
     assert_eq!(link(&other), Ok(LinkOutcome::Delivered(id)));
     host.flush_background();
-    assert_eq!(host.preview_pane(id).unwrap().status, PreviewStatus::BlockedNotAuthorised);
+    assert_eq!(host.preview_pane(id).unwrap().status, PreviewStatus::Empty);
 }
 
 #[test]

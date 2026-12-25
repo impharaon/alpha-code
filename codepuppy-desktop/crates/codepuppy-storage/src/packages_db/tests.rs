@@ -304,6 +304,27 @@ fn the_extensions_snapshot_is_the_committed_rows() {
 }
 
 #[test]
+fn an_installed_package_has_the_names_of_its_definition() {
+    let (_root, _layout, _hardening, db) = open("db-names");
+    let shown = r#"{"displayName":"Video","locales":{"zh":{"displayName":"音视频"}}}"#;
+    for (id, definition) in [
+        ("pkg.video", format!(r#"{{"id":"pkg.video","name":"video","presentation":{shown}}}"#)),
+        ("pkg.plain", String::from(r#"{"id":"pkg.plain","name":"plain"}"#)),
+        ("pkg.none", String::from(r#"{"id":"pkg.none"}"#)),
+    ] {
+        let named = PackageInstall { manifest_json: definition, ..install(id, LedgerScope::Global, 10) };
+        let prepared = db.begin(TxOp::Install, AT).unwrap();
+        db.finish(db.install_package_tx(&prepared, &named, AT).unwrap(), AT).unwrap();
+    }
+    let names = db.installed_packages().unwrap().into_iter().map(|package| {
+        let texts = package.texts?;
+        Some(["zh", "en"].map(|language| texts.text(language).name.clone()))
+    });
+    let said = |zh: &str, en: &str| Some([zh, en].map(String::from));
+    assert_eq!(names.collect::<Vec<_>>(), [said("音视频", "Video"), said("plain", "plain"), None]);
+}
+
+#[test]
 fn a_removed_preinstalled_package_stays_removed_across_reopen() {
     let (_root, layout, hardening, db) = open("db-tombstone");
     let mut seed = install("pkg.seed", LedgerScope::Global, 30);
@@ -431,6 +452,28 @@ fn a_saved_configuration_replaces_what_it_names_and_leaves_no_old_credential_beh
     let committed = db.uninstall_package_tx(&alpha, AT).unwrap();
     db.finish(committed, AT).unwrap();
     assert_eq!((credential_files(&layout), saved(&db)), (0, (Vec::new(), Vec::new())));
+}
+
+/// Every credential goes with the notes of the sign-ins, and nothing else that is set for a package.
+#[test]
+fn the_credentials_of_all_packages_go_together_and_their_options_stay() {
+    let (_root, layout, _, db) = open("db-forget");
+    for id in ["pkg.alpha", "pkg.beta"] {
+        installed(&db, id, &LedgerScope::Global);
+        let package = key(id, &LedgerScope::Global);
+        let entered = config(&[("limit", "3")], &[("need_a", "one")]);
+        db.finish(db.save_package_config(&package, &entered, AT).unwrap(), AT).unwrap();
+        let (connection_id, record_json) = (format!("sign-in:{id}"), String::from("{}"));
+        db.upsert_connection_tx(&ConnectionRecord { connection_id, package: Some(package), record_json }, AT).unwrap();
+    }
+    assert_eq!((credential_files(&layout), db.connections().unwrap().len()), (2, 2));
+    let committed = db.forget_credentials_tx(AT).unwrap();
+    assert!(committed.after_commit().runtime_snapshot, "the snapshot names the credentials");
+    db.finish(committed, AT).unwrap();
+    let limit = || (String::from("limit"), String::from("3"));
+    assert_eq!(saved(&db), (vec![limit(), limit()], Vec::new()));
+    assert_eq!((credential_files(&layout), db.connections().unwrap().len()), (0, 0));
+    assert_eq!(db.installed_packages().unwrap().len(), 2);
 }
 
 #[test]

@@ -25,6 +25,7 @@ pub struct Tabs {
     pub label: ChoiceLabel,
     pub items: Vec<Item>,
     pub chosen: Option<usize>,
+    pub gap: u16,
     pub actions: Vec<Node>,
 }
 
@@ -38,10 +39,12 @@ impl Tabs {
         chosen: impl Into<Chosen>,
     ) -> Tabs {
         let items = super::item::items(items);
-        Tabs { key: key.into(), label: label.into(), items, chosen: chosen.into().0, actions: Vec::new() }
+        Tabs { key: key.into(), label: label.into(), items, chosen: chosen.into().0, gap: 16, actions: Vec::new() }
     }
 
     with! {
+        /// Points between two tabs: 16 unless given.
+        fn gap(points: u16) => gap = points;
         /// Buttons at the end of the line.
         fn actions(actions: Vec<Node>) => actions = actions;
     }
@@ -152,8 +155,9 @@ impl Part for Tabs {
             .focus_group()
             .focus_group_axis(FocusGroupAxis::Horizontal)
             .focus_group_wrap(true)
-            .gap(16.0)
+            .gap(f32::from(self.gap))
             .grow(1.0)
+            .min_w(0.0)
             .shrink();
         let list = if is_one_line { list } else { list.flex_wrap() };
         let list = match entry_key(self.key.as_str(), &self.items, self.chosen) {
@@ -177,6 +181,7 @@ pub struct Segmented {
     pub chosen: Option<usize>,
     pub is_small: bool,
     pub is_wide: bool,
+    pub is_repeating: bool,
     pub(crate) is_quiet: bool,
 }
 
@@ -191,7 +196,7 @@ impl Segmented {
     ) -> Segmented {
         let (items, chosen) = (super::item::items(items), chosen.into().0);
         let (key, label) = (key.into(), label.into());
-        Segmented { key, label, items, chosen, is_small: false, is_wide: false, is_quiet: false }
+        Segmented { key, label, items, chosen, is_small: false, is_wide: false, is_repeating: false, is_quiet: false }
     }
 
     /// As the review of changes has it: small, the chosen one neither heavier nor with a line around it.
@@ -205,6 +210,8 @@ impl Segmented {
         fn sm() => is_small = true;
         /// As wide as the column, each segment as wide as the others.
         fn wide() => is_wide = true;
+        /// A press on the chosen one arrives too, where it does more than choose.
+        fn repeating() => is_repeating = true;
     }
 }
 
@@ -283,7 +290,7 @@ impl Part for Segmented {
             match &item.gate.reason {
                 Some(reason) => segment.aria_disabled(true).help(draw.say(reason)),
                 None if !is_usable => segment.disabled(true),
-                None if is_on => segment,
+                None if is_on && !self.is_repeating => segment,
                 None => segment.press_on_return().on_press(draw.press(self.key.choice(index, self.items.len()))),
             }
         });

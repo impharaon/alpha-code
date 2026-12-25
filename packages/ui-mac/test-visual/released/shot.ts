@@ -25,6 +25,16 @@ const write = async (view: Page) => {
   await openChat(view)
   await view.locator("textarea").first().fill("把三件事改成一段话，语气平实一点，\n最后补一句下周要做什么。")
 }
+/** 对话开着,右栏停在 `tab` 上。 */
+const rail = (tab: string, then?: (view: Page) => Promise<unknown>) => async (view: Page) => {
+  await openChat(view)
+  await view.getByRole("button", { name: "展开右栏", exact: true }).click()
+  await view.getByRole("tab", { name: tab }).first().click()
+  await then?.(view)
+  await view.evaluate(() => (document.activeElement as HTMLElement | null)?.blur())
+}
+/** 工作区文件列表里的一行。 */
+const row = (name: string) => (view: Page) => view.getByRole("treeitem", { name }).first().click()
 /** 设置里的一节。 */
 const section = (name: string) => async (view: Page) => {
   await button("设置")(view)
@@ -56,6 +66,24 @@ const typesKey = async (view: Page) => {
   await view.getByRole("alertdialog").getByRole("button", { name: "测试", exact: true }).click()
 }
 
+/** 左栏里那段对话的菜单,和菜单里的一项。 */
+const chatMenu = async (view: Page) => {
+  await openChat(view)
+  await view.locator(".cs-item", { hasText: "看看周报文件夹" }).first().hover()
+  await view.getByRole("button", { name: "对话操作" }).first().click()
+}
+const inChatMenu = (name: string) => async (view: Page) => {
+  await chatMenu(view)
+  await view.getByRole("menuitem", { name }).click()
+}
+
+/** ⌘K 打开的搜索,输入框里是 `words`。 */
+const search = (words: string) => async (view: Page) => {
+  await openChat(view)
+  await view.keyboard.press("Meta+k")
+  await view.getByPlaceholder("搜索对话、文件、扩展、设置与操作").fill(words)
+}
+
 /** 每一页怎么从刚启动的窗口走过去,和到了那里必须都看得见的文字(没全到就还在读取)。 */
 const PAGES: Record<string, { go?: (view: Page) => Promise<unknown>; sees: string[] }> = {
   home: { sees: ["我们要处理什么", "整理上周的会议记录", "DeepSeek V4 Flash"] },
@@ -80,7 +108,20 @@ const PAGES: Record<string, { go?: (view: Page) => Promise<unknown>; sees: strin
   "models-key": { go: typesKey, sees: ["DeepSeek 密钥", "连通,12 毫秒"] },
   "models-failed": { go: models(), sees: ["暂时拿不到平台价格"] },
   extensions: { go: button("定制中心"), sees: ["搜索连接器"] },
+  "extensions-installed": { go: button("定制中心"), sees: ["搜索连接器", "开发工具包"] },
   automations: { go: button("自动化"), sees: ["每天汇总周报"] },
+  "chat-menu": { go: chatMenu, sees: ["复制对话内容"] },
+  rename: { go: inChatMenu("重命名"), sees: ["重命名对话"] },
+  delete: { go: inChatMenu("删除"), sees: ["删除这个对话?"] },
+  search: { go: search(""), sees: ["快捷操作"] },
+  "search-found": { go: search("notes"), sees: ["项目文件"] },
+  gone: { go: (view) => view.getByText("把周报改成三段", { exact: true }).first().click(), sees: ["这个对话已不存在", "新建对话"] },
+  zoomed: { go: openChat, sees: ["输入法可以组字", "DeepSeek V4 Flash"] },
+  files: { go: rail("文件"), sees: ["notes.txt", "本次产出"] },
+  changes: { go: rail("审查", (view) => view.getByRole("tabpanel").getByRole("button", { name: "summary.ts" }).first().click()), sees: ["linesOf"] },
+  terminal: { go: rail("终端", (view) => view.getByRole("button", { name: "新建终端" }).first().click()), sees: ["运行中"] },
+  preview: { go: rail("文件", row("周报.md")), sees: ["写验收记录"] },
+  code: { go: rail("文件", async (view) => (await row("src")(view), await row("summary.ts")(view))), sees: ["readFileSync"] },
 }
 
 /** 钱包有自己的窗口(src/main/wallet-window.ts),扣掉标题栏是这么大。网页到来之前和没有来的时候,它都是空的白窗。 */
@@ -95,6 +136,9 @@ if (!wanted || (look !== "light" && look !== "dark") || !out || rest.length) {
 
 /** 与正式版窗口的出厂尺寸相同(src/main/windows.ts createMainWindow),原生端截图用同一个。 */
 const SIZE = { width: 1280, height: 800 }
+/** 放大一档就是主进程的 setZoomFactor(1.2):窗口里的点数变少、像素变密,图片大小不变。 */
+const ZOOM = page === "zoomed" ? 1.2 : 1
+const VIEWPORT = { width: Math.round(SIZE.width / ZOOM), height: Math.round(SIZE.height / ZOOM) }
 
 if (BLANK.includes(page!)) {
   const browser = await launch()
@@ -126,7 +170,7 @@ const server = await createServer({
 await server.listen()
 const browser = await launch()
 try {
-  const context = await browser.newContext({ viewport: SIZE, deviceScaleFactor: 2, locale: "zh-CN", timezoneId: "Asia/Shanghai", colorScheme: look })
+  const context = await browser.newContext({ viewport: VIEWPORT, deviceScaleFactor: 2 * ZOOM, locale: "zh-CN", timezoneId: "Asia/Shanghai", colorScheme: look })
   // 产品自己的请求都由 world.ts 接住;漏网的一律不出这台机器。
   await context.route((url) => url.hostname !== "127.0.0.1", (route) => route.abort())
   // 钟停在原生端测试用的同一刻(codepuppy-desktop/tests/support/entrypoints.rs 的 NOW),画面不随运行的日子变。
@@ -162,7 +206,7 @@ try {
     await wanted.go?.(view)
     for (const text of wanted.sees) await view.getByText(text).or(view.getByPlaceholder(text)).filter({ visible: true }).first().waitFor({ timeout: 15_000 })
     // 指针移到窗口边上:画面不带悬停态。
-    await view.mouse.move(SIZE.width / 2, 2)
+    await view.mouse.move(VIEWPORT.width / 2, 2)
     await view.waitForTimeout(800)
   } catch (error) {
     await report()

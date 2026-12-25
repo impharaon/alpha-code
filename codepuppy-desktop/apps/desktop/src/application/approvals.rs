@@ -37,6 +37,12 @@ impl ApprovalsView {
         Self { pending: desk.pending().to_vec(), snapshot: desk.service().snapshot().clone() }
     }
 
+    /// The requests the engine asked for in `session`.
+    pub(super) fn asked_by_engine(&self, session: &SessionId) -> Vec<ApprovalRequestId> {
+        let asked = |card: &&PendingApproval| &card.session == session && card.asker == ApprovalAsker::Engine;
+        self.pending.iter().filter(asked).map(|card| card.request.clone()).collect()
+    }
+
     /// The card a window shows: the oldest request of its chat that it has not collapsed.
     pub(super) fn shown_in(&self, state: &WindowState) -> Option<&PendingApproval> {
         let session = state.chat.as_ref()?.session.as_ref()?;
@@ -522,8 +528,7 @@ impl HostCore {
     /// account or project than it is of now.
     fn follow_saved_rules(&mut self, changed: bool) {
         let lists = |state: &WindowState| {
-            state.summary.surface == Surface::Settings
-                && state.parts.settings().section() == SettingsSectionTab::Permissions
+            state.summary.surface == Surface::Settings && state.parts.settings().section() == SettingsSectionTab::Tools
         };
         let due = |state: &WindowState| {
             let read = state.parts.approvals().saved_rules.as_ref();
@@ -1162,7 +1167,7 @@ pub(super) mod tests {
         policy.save_rules(&[user.clone(), elsewhere.clone()], &[grant("shell", "cargo test")]).unwrap();
 
         assert_eq!(listed(&host, window), Vec::<String>::new());
-        let permissions = SettingsAction::SelectSection(SettingsSectionTab::Permissions);
+        let permissions = SettingsAction::SelectSection(SettingsSectionTab::Tools);
         host.settings_action(window, permissions.clone()).unwrap();
         host.flush_background();
         assert_eq!(listed(&host, window), ["cargo test", "/work/other", "ls"]);
@@ -1206,7 +1211,7 @@ pub(super) mod tests {
             document.grants_for(&partitions[0]).iter().map(|grant| grant.resource.clone()).collect()
         };
         let show = |window| {
-            let permissions = SettingsAction::SelectSection(SettingsSectionTab::Permissions);
+            let permissions = SettingsAction::SelectSection(SettingsSectionTab::Tools);
             host.settings_action(window, permissions).unwrap();
             host.flush_background();
         };
@@ -1340,7 +1345,7 @@ pub(super) mod tests {
         let chat = chat_window(&host, &session).state.window();
         ask(&host, &session, "apr_1");
 
-        host.settings_action(page, SettingsAction::SelectSection(SettingsSectionTab::Permissions)).unwrap();
+        host.settings_action(page, SettingsAction::SelectSection(SettingsSectionTab::Tools)).unwrap();
         host.poll_background();
         host.submit_approval(chat, ApprovalAnswer::AllowOnce).unwrap();
         let asked = std::time::Instant::now();
@@ -1373,7 +1378,7 @@ pub(super) mod tests {
             (host, window)
         };
         let show = |host: &DesktopHost, window| {
-            host.settings_action(window, SettingsAction::SelectSection(SettingsSectionTab::Permissions)).unwrap();
+            host.settings_action(window, SettingsAction::SelectSection(SettingsSectionTab::Tools)).unwrap();
             host.flush_background();
         };
         let rename = |from, to| run_tool("/bin/mv", &[from, to], Path::new(folder.as_str()));
@@ -1423,7 +1428,7 @@ pub(super) mod tests {
         let policy = host.core.borrow().approvals.policy.clone();
         let user = partition_of(&ApprovalScope::User, None).unwrap();
         policy.save_rules(&[user], &[grant("shell", "ls")]).unwrap();
-        host.settings_action(window, SettingsAction::SelectSection(SettingsSectionTab::Permissions)).unwrap();
+        host.settings_action(window, SettingsAction::SelectSection(SettingsSectionTab::Tools)).unwrap();
         host.flush_background();
         assert_eq!(listed(&host, window), ["ls"]);
         policy.commit(PolicyDocument::CapabilityRules, b"{ \"version\": 99 }").unwrap();

@@ -21,12 +21,15 @@ mod fixtures;
 mod packages;
 #[path = "../support/production.rs"]
 mod production;
+#[path = "../support/rail.rs"]
+mod rail;
 #[path = "../support/desktop.rs"]
 mod support;
 #[path = "../support/wave2.rs"]
 mod wave2;
 
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::mpsc::channel;
@@ -55,7 +58,7 @@ use codepuppy_desktop::composition::engine::EngineStart;
 use codepuppy_desktop::composition::managed_engine::{EngineInstall, ManagedEngineActivator, ManagedEngineConfig};
 use codepuppy_desktop::runtime::resource_registry::CancelFlag;
 use codepuppy_desktop::runtime::{StartContext, StartFailure, StopReport};
-use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
+use codepuppy_desktop::{DesktopHost, HostError, Surface, WindowShell};
 use codepuppy_engine::sidecar_wire::{
     CloudCallReply, CloudCallTool, HostCodeBeginReply, HostCodeBeginRequest, HostCodeDigest, HostCodeError,
     HostCodeRequestId,
@@ -65,10 +68,11 @@ use codepuppy_extensions::governance::PackageRuntimeState;
 use codepuppy_extensions::supervisor::TripReason;
 use codepuppy_storage::packages_db::{ComponentRecord, LedgerComponentKind, PackageInstall};
 use codepuppy_ui::host::{A11yRole, Env, Ime, Key, Mods, Runtime};
-use codepuppy_ui::{I18nCatalog, Locale, Message, Node, ThemeChoice, action_list_key};
-use codepuppy_workspace::ClearPhase;
+use codepuppy_ui::{I18nCatalog, Locale, Message, Node, ThemeChoice, action_list_key, list_item_key};
+use codepuppy_workspace::{ClearAbortReason, ClearPhase};
 use entrypoints::*;
 use feature_conversation::COMPOSER;
+use feature_customization::{OPTIONS_SAVE, option_input};
 use packages::{PLUGIN_ENTRY, host_code, install, pid};
 use production::account_of;
 use serde_json::{Value, json};
@@ -460,23 +464,28 @@ fn the_workspace_entry_opens_only_what_was_chosen_and_keeps_windows_apart() {
     let data_root = world.root.path.to_str().unwrap();
     assert_eq!(host.chat(id), None, "no folder was chosen");
     assert!(host.workspaces_snapshot().open.is_empty());
-    assert!(element(&rt, "workspace/directory").is_none() && element(&rt, "workspace/terminal-new").is_none());
+    assert!(element(&rt, feature_workspace::WAY_KEY).is_none() && element(&rt, "workspace/tab-terminal").is_none());
     assert!(!drawn(&rt).iter().any(|(_, text)| text.contains(data_root)), "the data root is never offered");
 
     assert_text_fields(&rt, "workspace/folder-input");
     fill(&mut rt, "workspace/folder-input", &folder);
     press(&mut rt, "workspace/open-folder");
-    until(&mut rt, "the folder", |rt| offers(rt, "workspace/file", "▸ src").is_some());
-    assert_eq!(text_of(&rt, "workspace/directory").as_deref(), Some(folder.as_str()));
-    choose(&mut rt, "workspace/file", "▸ src");
-    until(&mut rt, "the folder below", |rt| offers(rt, "workspace/file", "  ▸ inner").is_some());
-    choose(&mut rt, "workspace/file", "  ▸ inner");
-    until(&mut rt, "the file below", |rt| offers(rt, "workspace/file", "    main.rs").is_some());
+    until(&mut rt, "the folder", |rt| rail::lists(rt, "src"));
+    let name = world.folder.path.file_name().unwrap().to_str().unwrap();
+    let way = |rt: &Runtime<WindowShell>, at| label_of(rt, &list_item_key(feature_workspace::WAY_KEY, at));
+    let is_in =
+        |rt: &Runtime<WindowShell>, folder| rt.elements().iter().any(|info| info.text.as_deref() == Some(folder));
+    assert!(is_in(&rt, name), "the open folder has its name");
+    rail::enter(&mut rt, "src");
+    rail::enter(&mut rt, "inner");
+    rail::finds(&mut rt, "main.rs");
+    assert_eq!([way(&rt, 0), way(&rt, 1)].map(Option::unwrap), [name, "src"]);
+    assert!(is_in(&rt, "inner"));
 
     // What git says: seen line by line, put back, staged.
     std::fs::write(world.folder.path.join("src/inner/main.rs"), "two\n").unwrap();
     std::fs::write(world.folder.path.join("src/lib.rs"), "library\n").unwrap();
-    press(&mut rt, "workspace/tab-changes");
+    rail::of_folder(&mut rt, Message::WorkspaceReviewAll);
     let change = |entry, part| action_list_key("workspace/changes", entry, part);
     until(&mut rt, "both changes", |rt| element(rt, &change(1, "open")).is_some());
     press(&mut rt, &change(0, "open"));
@@ -487,7 +496,7 @@ fn the_workspace_entry_opens_only_what_was_chosen_and_keeps_windows_apart() {
     until(&mut rt, "the change to go", |rt| element(rt, &change(1, "open")).is_none());
     assert_eq!(std::fs::read_to_string(world.folder.path.join("src/inner/main.rs")).unwrap(), "one\n");
     press(&mut rt, &change(0, "stage"));
-    until(&mut rt, "nothing left to stage", |rt| element(rt, "workspace/changes").is_none());
+    until(&mut rt, "nothing left to stage", |rt| element(rt, "workspace/changes-none").is_some());
     let staged = Command::new("git").args(["diff", "--name-only"]).current_dir(&world.folder.path).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&staged.stdout), "", "git has it staged");
     assert_eq!(std::fs::read_to_string(world.folder.path.join("src/lib.rs")).unwrap(), "library\n");
@@ -503,17 +512,17 @@ fn the_workspace_entry_opens_only_what_was_chosen_and_keeps_windows_apart() {
     let mut rt = other;
 
     // A preview belongs to its folder: opening another one takes it away.
-    choose(&mut rt, "workspace/file", "README.md");
+    rail::enter(&mut rt, "README.md");
     until(&mut rt, "the preview", |rt| node(rt, "workspace/preview-text").is_some());
     assert_eq!(value(&rt, "workspace/preview-text"), "# read me\n");
     let second = TempRoot::new("g8-workspace-second", BuildChannel::Dev);
     std::fs::create_dir_all(&second.path).unwrap();
-    press(&mut rt, "workspace/close");
+    rail::of_folder(&mut rt, Message::WorkspaceClose);
     until(&mut rt, "the closed folder", |rt| element(rt, "workspace/choose").is_some());
     until(&mut rt, "the end of the shell", |_| !runs(theirs));
     fill(&mut rt, "workspace/folder-input", second.path.to_str().unwrap());
     press(&mut rt, "workspace/open-folder");
-    until(&mut rt, "the second folder", |rt| element(rt, "workspace/directory").is_some());
+    until(&mut rt, "the second folder", |rt| element(rt, feature_workspace::WAY_KEY).is_some());
     let page = format!("{:?}", host.page(id_of(&rt)).unwrap());
     assert!(!page.contains("read me") && !page.contains(&folder), "nothing of the first folder is left: {page}");
     assert_eq!(host.job_error(id_of(&rt)), None);
@@ -566,14 +575,13 @@ fn the_preview_refuses_a_file_that_is_not_the_recorded_one() {
     composed.environment.preview_authority = Some(Arc::new(recorded));
     let host = composed.desktop_host(world.config(Some(world.directory())));
     let mut rt = window(&host, Surface::Workspace);
-    until(&mut rt, "the file", |rt| offers(rt, "workspace/file", "report.md").is_some());
-    choose(&mut rt, "workspace/file", "report.md");
+    rail::enter(&mut rt, "report.md");
     until(&mut rt, "the preview", |rt| node(rt, "workspace/preview-text").is_some());
     assert_eq!(value(&rt, "workspace/preview-text"), "the report");
 
     // The same length, one byte changed.
     std::fs::write(&report, "the rep0rt").unwrap();
-    choose(&mut rt, "workspace/file", "report.md");
+    rail::enter(&mut rt, "report.md");
     until(&mut rt, "the refusal", |rt| element(rt, "workspace/preview-blocked").is_some());
     assert_eq!(says(&rt, "workspace/preview-blocked"), Some(Message::WorkspaceIntegrityMismatch.key()));
     assert!(!format!("{:?}", host.page(id_of(&rt)).unwrap()).contains("rep0rt"));
@@ -730,6 +738,96 @@ fn the_customization_entry_installs_signs_in_quarantines_and_removes() {
     world.nothing_left_this_computer();
 }
 
+/// A clear of the credentials takes what the user gave the connectors too: the keys they typed, and the
+/// sign-ins the engine keeps, which only an engine removes. What stays is said to stay, and the clear can be
+/// asked for again. The next start knows of none of it, and the packages and chats are as they were.
+#[test]
+fn a_clear_of_the_credentials_takes_the_keys_and_the_sign_ins_of_connectors() {
+    const KEY: &str = "FAKE-typed-key";
+    let world = World::new("g8-clear-credentials");
+    let payload = publish_catalog(&world.platform);
+    let host = world.start();
+    let mut rt = window(&host, Surface::Customization);
+    let (keyed, signed) = (pid("package:github"), pid("package:supabase"));
+    for connector in [&keyed, &signed] {
+        host.install_package(&connector_of(&payload, connector)).unwrap();
+    }
+    world.engine.keeps("ses_kept", world.directory().as_str(), "Pricing", 5);
+    let state_of = |host: &DesktopHost, id: &PackageId| host.package_state(id, &InstallScope::Global);
+    let waits = |host: &DesktopHost| {
+        [&keyed, &signed].map(|id| matches!(state_of(host, id), Some(PackageRuntimeState::NeedsAuth)))
+    };
+    press(&mut rt, "customization/tab-connectors");
+    assert_eq!(waits(&host), [true, true]);
+
+    choose(&mut rt, "customization/installed-item", keyed.as_str());
+    fill(&mut rt, option_input(0), KEY);
+    press(&mut rt, OPTIONS_SAVE);
+    choose(&mut rt, "customization/installed-item", signed.as_str());
+    press(&mut rt, "customization/detail-authorize");
+    assert_eq!((host.job_error(id_of(&rt)), waits(&host)), (None, [false, false]));
+    // Every file below the data root, with what is in it.
+    let holds = |what: &str| files(&world.root.path).into_values().any(|bytes| contains(&bytes, what.as_bytes()));
+    let sign_ins = || world.engine.state().sign_ins.len();
+    // The ledger has a note of every sign-in, behind the packages.
+    let is_noted = || !world.agreed().ends_with(" []");
+    assert!(holds(KEY) && sign_ins() == 1 && is_noted(), "{}", world.agreed());
+
+    go(&mut rt, Surface::Settings);
+    press(&mut rt, "settings/tab-diagnostics");
+    let clear = |rt: &mut Runtime<WindowShell>| {
+        scroll_to(rt, "settings/clear-credentials");
+        press_only(rt, "settings/clear-credentials");
+        until(rt, "the question", |rt| element(rt, "app/clear-dialog:confirm").is_some());
+        press_only(rt, "app/clear-dialog:confirm");
+        until(rt, "the end of the clear", |rt| {
+            let phase = host_of(rt).clear_phase();
+            matches!(phase, ClearPhase::Completed { .. } | ClearPhase::Aborted { .. })
+        });
+    };
+    // The engine does not let go of what it keeps, or there is none to ask: the rest goes, and the window says
+    // what did not.
+    let stays = Some(HostError::OperationRefused(Message::SettingsClearConnectorsStay));
+    let refusals: [fn(&mut EngineState); 2] = [|engine| engine.clings = true, |engine| engine.broken = true];
+    for refuses in refusals {
+        refuses(&mut world.engine.state());
+        clear(&mut rt);
+        assert_eq!((host.job_error(id_of(&rt)), sign_ins(), holds(KEY)), (stays.clone(), 1, false));
+        assert!(matches!(host.clear_phase(), ClearPhase::Aborted { reason: ClearAbortReason::WipeFailed, .. }));
+        let mut engine = world.engine.state();
+        (engine.clings, engine.broken) = (false, false);
+    }
+    clear(&mut rt);
+    assert_eq!((host.job_error(id_of(&rt)), sign_ins(), holds(KEY), is_noted()), (None, 0, false, false));
+    assert!(matches!(host.clear_phase(), ClearPhase::Completed { .. }));
+    assert_eq!(waits(&host), [true, true], "and the page says so");
+    assert!(world.engine.state().chats.contains_key("ses_kept"));
+    assert_eq!(host.shutdown(PATIENCE).owned_children_remaining, 0);
+    drop((rt, host));
+
+    let host = world.start();
+    let _rt = window(&host, Surface::Customization);
+    assert_eq!((waits(&host), sign_ins(), holds(KEY)), ([true, true], 0, false), "nor after the next start");
+    world.nothing_left_this_computer();
+}
+
+/// Every file below `folder` with what is in it.
+fn files(folder: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut found = BTreeMap::new();
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let path = entry.path();
+        match std::fs::read_dir(&path) {
+            Ok(_) => found.extend(files(&path)),
+            Err(_) => drop(found.insert(path.clone(), std::fs::read(&path).unwrap_or_default())),
+        }
+    }
+    found
+}
+
+fn contains(bytes: &[u8], what: &[u8]) -> bool {
+    bytes.windows(what.len()).any(|found| found == what)
+}
+
 /// Installs `plugin` with the user's consent, and its runtime where the published snapshot has an
 /// engine load it from.
 fn install_plugin(world: &World, host: &DesktopHost, plugin: &Value) {
@@ -800,6 +898,7 @@ fn connector_of(payload: &Value, id: &PackageId) -> PackageInstall {
     connector["sourcePath"] = json!("README.md");
     let mut definition = packages::bare("supabase");
     definition["id"] = json!(id.as_str());
+    definition["secrets"] = published["manifest"]["secrets"].clone();
     definition["tree"].as_array_mut().unwrap().push(packages::file_node("README.md", b"supabase"));
     packages::reseal(&mut definition);
     let mut installed = install(&definition, false, false);
@@ -971,7 +1070,7 @@ fn the_settings_entry_keeps_every_windows_edit_and_a_reset_leaves_nothing_runnin
     press_only(&mut rt, "settings/fonts-apply");
     type_font_size(&mut other, 17);
     press_only(&mut rt, "settings/tab-general");
-    press_only(&mut rt, "settings/followup-steer");
+    press_only(&mut rt, "settings/followup#1");
     for rt in [&mut rt, &mut other] {
         refresh(rt);
         assert_eq!(host.presented(id_of(rt)).unwrap().font_size, 17);
@@ -1006,7 +1105,7 @@ fn the_settings_entry_keeps_every_windows_edit_and_a_reset_leaves_nothing_runnin
         let servers = json!({ name: { "type": "remote", "url": format!("https://{name}.example.test") } });
         json!({ "mcp": { "servers": servers } }).to_string()
     };
-    press(&mut rt, "settings/tab-permissions");
+    press(&mut rt, "settings/tab-tools");
     let write = |rt: &mut Runtime<WindowShell>, text: &str| {
         empty(rt, "settings/capability-text");
         type_text(rt, text);
@@ -1031,8 +1130,10 @@ fn the_settings_entry_keeps_every_windows_edit_and_a_reset_leaves_nothing_runnin
     let first = terminal(&mut rt);
     assert!(runs(first) && runs(second));
     go(&mut rt, Surface::Settings);
-    press(&mut rt, "settings/tab-general");
+    press(&mut rt, "settings/tab-diagnostics");
     press_only(&mut rt, "settings/clear-data");
+    until(&mut rt, "the question", |rt| element(rt, "app/clear-dialog:confirm").is_some());
+    press_only(&mut rt, "app/clear-dialog:confirm");
     until(&mut rt, "the reset", |rt| matches!(host_of(rt).clear_phase(), ClearPhase::Completed { .. }));
     assert!(!runs(first) && !runs(second), "no terminal is left");
     refresh(&mut other);
@@ -1123,7 +1224,7 @@ fn every_page_is_operated_by_keyboard_and_named_for_a_screen_reader() {
         let field = a11y_node(&rt, "settings/font-size").unwrap();
         assert_eq!((field.label(), field.value()), (Some("Font size"), Some("14")));
         assert_eq!(element(&rt, "settings/font-size").unwrap().role, "textbox");
-        tab_to(&mut rt, "settings/theme-option#0");
+        tab_to(&mut rt, "settings/theme#2");
         // It is saved for every window, so the last pick gives the next one the system's look back.
         for (arrow, scheme) in [(Key::Down, ThemeChoice::Light), (Key::Up, ThemeChoice::System)] {
             key(&mut rt, arrow, Mods::NONE);

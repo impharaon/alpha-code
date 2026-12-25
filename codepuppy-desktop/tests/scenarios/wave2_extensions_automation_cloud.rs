@@ -45,6 +45,8 @@ mod packages;
 
 #[path = "../support/production.rs"]
 mod production;
+#[path = "../support/rail.rs"]
+mod rail;
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -215,6 +217,7 @@ fn the_packages_ledger_admits_installs_enables_tombstones_and_recovers() {
     assert_eq!(refused(&error), Some(&InstallRefusal::UndeclaredGrant(String::from("network"))));
     assert!(!ledger.exists(), "a refused package never reaches the ledger");
     let mut rt = runtime(host.open_window(Surface::Customization), false);
+    press(&mut rt, "customization/tab-skills");
     assert!(element(&rt, "customization/empty").is_some());
 
     // Install: one transaction, and the engine reads the full snapshot the ledger derives from it.
@@ -354,6 +357,7 @@ fn a_customization_press_changes_the_ledger_off_the_frame_and_in_order() {
     host.install_package(&install(&definition("office"), false, false)).unwrap();
     host.extensions_loaded(HashMap::from([(office.clone(), content(&definition("office")))]));
     let mut rt = runtime(host.open_window(Surface::Customization), false);
+    press(&mut rt, "customization/tab-skills");
     press(&mut rt, "customization/installed-item");
     let state = |host: &DesktopHost| host.package_state(&office.id, &office.scope);
     let enabled = |rt: &codepuppy_ui::host::Runtime<codepuppy_desktop::WindowShell>| {
@@ -524,7 +528,8 @@ fn a_ledger_that_cannot_be_read_after_a_commit_keeps_the_last_good_snapshot_and_
         Some(PackageRuntimeState::Active),
         "the rows read before stay"
     );
-    let rt = runtime(host.open_window(Surface::Customization), false);
+    let mut rt = runtime(host.open_window(Surface::Customization), false);
+    press(&mut rt, "customization/tab-skills");
     assert!(element(&rt, "customization/installed-item").is_some(), "the page is not shown empty");
 }
 
@@ -1459,15 +1464,17 @@ mod with_the_engine_of_this_repository {
     use std::time::Duration;
 
     use codepuppy_contracts::entities::{CanonicalDirectory, EnginePurpose};
-    use codepuppy_desktop::{Surface, WindowShell};
+    use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
     use codepuppy_engine::{ConnectorState, ManagedNodeRuntime};
     use codepuppy_ui::host::{Env, Runtime};
+    use codepuppy_workspace::ClearPhase;
     use feature_conversation::COMPOSER;
     use feature_customization::{IMPORT_INPUT_KEY, IMPORT_KEY, OPTIONS_SAVE, option_input};
     use serde_json::json;
 
-    use crate::candidate::Machine;
+    use crate::candidate::{ENGINE_PATIENCE, Machine};
     use crate::entrypoints::*;
+    use crate::production::account_of;
     use crate::support::*;
 
     /// Says that it runs, and answers with what it was started with. It says that it was told to end, and
@@ -1582,7 +1589,7 @@ mod with_the_engine_of_this_repository {
         std::fs::create_dir(&other).unwrap();
         let other = CanonicalDirectory::new(other.to_str().unwrap()).unwrap();
         go(&mut rt, Surface::Workspace);
-        press(&mut rt, "workspace/switch");
+        crate::rail::of_folder(&mut rt, codepuppy_ui::Message::WorkspaceSwitchFolder);
         fill(&mut rt, "workspace/folder-input", other.as_str());
         press(&mut rt, "workspace/open-folder");
         wait(&mut rt, "the other folder", |rt| host_of(rt).chat(id_of(rt)).is_some_and(|chat| chat.directory == other));
@@ -1614,6 +1621,79 @@ mod with_the_engine_of_this_repository {
         asks(&mut rt, "and now?", "it is gone");
         assert!(!heard().contains("friday"), "{}", heard());
         assert_eq!(programs(), before, "nothing starts it again");
+        machine.world.nothing_left_this_computer();
+    }
+
+    /// A clear of the credentials has the engine take back the sign-ins it keeps, also when none runs yet, and
+    /// leaves the chats alone.
+    #[test]
+    fn a_clear_of_the_credentials_reaches_the_sign_ins_the_engine_keeps() {
+        let machine = Machine::new("sign-ins");
+        let database = machine.world.root.compose().engine_storage.database;
+        let sql = |statement: &str| {
+            let done = Command::new("/usr/bin/sqlite3")
+                .args(["-cmd", ".timeout 5000"])
+                .arg(&database)
+                .arg(statement)
+                .output()
+                .unwrap();
+            assert!(done.status.success(), "{statement}: {}", String::from_utf8_lossy(&done.stderr));
+            String::from_utf8(done.stdout).unwrap().trim_end().to_owned()
+        };
+        let sign_ins = || sql("select count(*) from credential");
+        let start = || {
+            let (host, _) = machine.start();
+            let rt = opened(host.open_window(Surface::Account).headless(VIEWPORT, Env::new(false, 2.0)));
+            (host, rt)
+        };
+        let ends = |(host, rt): (DesktopHost, Runtime<WindowShell>)| {
+            let report = host.shutdown(PATIENCE);
+            drop((rt, host));
+            assert_eq!((report.owned_children_remaining, report.unconfirmed_work), (0, 0), "{report:?}");
+            assert_eq!(machine.engine_processes(), Vec::<String>::new());
+        };
+
+        let (host, mut rt) = start();
+        sign_in(&machine.world, &mut rt, "account/sign-in", "acct_local");
+        go(&mut rt, Surface::Models);
+        press(&mut rt, "models/picker");
+        wait(&mut rt, "the platform's models", |rt| {
+            offers(rt, "models/picker-option-platform", "DeepSeek V4 Flash").is_some()
+        });
+        ends((host, rt));
+        assert_eq!(sign_ins(), "0");
+        // What a finished sign-in leaves (`packages/core/src/mcp/index.ts`), and a key of another service.
+        for (id, service, value) in [
+            (
+                "cred_notes",
+                "mcp_notes",
+                json!({ "type": "oauth", "methodID": "mcp", "access": "FAKE", "refresh": "FAKE", "expires": 0 }),
+            ),
+            ("cred_other", "other", json!({ "type": "key", "key": "FAKE" })),
+        ] {
+            sql(&format!(
+                "insert into credential(id, integration_id, label, value, active, time_created, time_updated) values('{id}', '{service}', 'Notes', '{value}', 1, 1, 1)"
+            ));
+        }
+
+        let (host, mut rt) = start();
+        go(&mut rt, Surface::Settings);
+        press(&mut rt, "settings/tab-diagnostics");
+        assert_eq!(sign_ins(), "2");
+        scroll_to(&mut rt, "settings/clear-credentials");
+        press_only(&mut rt, "settings/clear-credentials");
+        until(&mut rt, "the question", |rt| element(rt, "app/clear-dialog:confirm").is_some());
+        press_only(&mut rt, "app/clear-dialog:confirm");
+        until_within(&mut rt, ENGINE_PATIENCE, "the end of the clear", |rt| {
+            matches!(host_of(rt).clear_phase(), ClearPhase::Completed { .. } | ClearPhase::Aborted { .. })
+        });
+        assert_eq!((host.job_error(id_of(&rt)), sign_ins().as_str()), (None, "0"), "{:?}", host.clear_phase());
+        ends((host, rt));
+
+        let (host, rt) = start();
+        assert_eq!(account_of(&host), None);
+        ends((host, rt));
+        assert_eq!(sign_ins(), "0", "nor after the next start");
         machine.world.nothing_left_this_computer();
     }
 }

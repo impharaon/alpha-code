@@ -11,7 +11,7 @@ use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout};
 use codepuppy_contracts::models::ReasoningVariantId;
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_models::RegisteredFor;
-use codepuppy_session::{MediaKind, PrefetchKey};
+use codepuppy_session::{HeldBack, MediaKind, PrefetchKey};
 use codepuppy_storage::{WriteHardening, resolve_data_layout};
 
 use super::*;
@@ -1218,7 +1218,7 @@ fn a_call_tells_the_engine_the_name_and_what_was_said() {
     let engine = external(&server);
     let directory = CanonicalDirectory::new("/work/repo").unwrap();
     let called: Vec<_> = ["pdf", "review", "nothing"].iter().map(|name| engine.called(&directory, name)).collect();
-    assert_eq!(called, [Some(CallKind::Skill), Some(CallKind::Command), None]);
+    assert_eq!(called, [Ok(Some(CallKind::Skill)), Ok(Some(CallKind::Command)), Ok(None)]);
 
     let mentioned = PromptPartSnapshotV1::Agent {
         name: String::from("general"),
@@ -1252,24 +1252,212 @@ fn a_call_tells_the_engine_the_name_and_what_was_said() {
     assert_eq!(bodies(&server, "POST /api/session/ses_1/prompt"), expected);
 }
 
-/// Nothing can be looked up of a command, so one without an answer is a refused one, and it is sent once.
+/// The engine names what it refuses, also a command that ended with an error, which it says with the status of
+/// its own failures. Of any other command without an answer nobody knows whether it ran.
 #[test]
-fn a_command_without_an_answer_did_not_run() {
-    let answers: [fn() -> Reply; 4] = [
-        || Reply::Drop,
-        || error(500, "UnknownError"),
-        || error(400, "InvalidRequestError"),
-        || error(404, "CommandNotFoundError"),
+fn only_what_the_engine_says_of_a_command_is_a_refusal() {
+    let unknown = |cause| SendFailure::Ambiguous { correlation_id: String::from("msg_1"), cause };
+    let invalid = SendFailure::definite(DefiniteSendError::InvalidRequest);
+    let answers: [(fn() -> Reply, SendFailure); 5] = [
+        (|| error(400, "InvalidRequestError"), invalid.clone()),
+        (|| error(404, "CommandNotFoundError"), invalid.clone()),
+        (|| error(500, "CommandExecutionError"), invalid),
+        (|| error(500, "UnknownError"), unknown(AmbiguousCause::ServerError)),
+        (|| Reply::Drop, unknown(AmbiguousCause::Transport)),
     ];
-    for answer in answers {
+    for (answer, failure) in answers {
         let server = LoopbackServer::start(move |request| match request.line().as_str() {
             "POST /api/session/ses_1/command" => answer(),
             _ => folder(request),
         });
         let call = SlashCall { kind: CallKind::Command, name: "review", said: "" };
-        assert_eq!(external(&server).call(&submission(), &call), definite(DefiniteSendError::InvalidRequest));
+        assert_eq!(external(&server).call(&submission(), &call), PromptAdmission::Rejected { failure });
         assert_eq!(count(&server, "POST /api/session/ses_1/command"), 1);
     }
+}
+
+/// The engine answers a command when it is done with it: that it takes longer than any other answer may says
+/// nothing about it. Stopped it ends at once, and one that was not sent yet is not sent.
+#[test]
+fn a_command_is_waited_for_until_it_is_done_or_stopped() {
+    let call = SlashCall { kind: CallKind::Command, name: "review", said: "" };
+    let slow = LoopbackServer::start(|request| match request.line().as_str() {
+        "POST /api/session/ses_1/command" => {
+            std::thread::sleep(3 * QUICK.answer);
+            Reply::Json(204, Value::Null)
+        }
+        _ => folder(request),
+    });
+    assert_eq!(external(&slow).call(&submission(), &call), PromptAdmission::Admitted);
+
+    let endless = LoopbackServer::start(|request| match request.line().as_str() {
+        "POST /api/session/ses_1/command" => Reply::Hang,
+        "POST /api/session/ses_1/interrupt" => Reply::Json(200, json!({ "interrupted": false })),
+        _ => folder(request),
+    });
+    let engine = external(&endless);
+    let (sent, commands) = (submission(), || count(&endless, "POST /api/session/ses_1/command"));
+    let stop =
+        EngineControl::StopCommand { session: SessionId::new("ses_1").unwrap(), message: sent.message_id.clone() };
+    std::thread::scope(|threads| {
+        let ended = threads.spawn(|| engine.call(&sent, &call));
+        crate::test_support::eventually("the command arrived", || commands() == 1);
+        assert_eq!(engine.control(&stop), Ok(()));
+        let cause = AmbiguousCause::Transport;
+        let failure = SendFailure::Ambiguous { correlation_id: String::from("msg_1"), cause };
+        assert_eq!(ended.join().unwrap(), PromptAdmission::Rejected { failure });
+    });
+    assert_eq!(count(&endless, "POST /api/session/ses_1/interrupt"), 1, "its turn may have begun");
+    assert_eq!(engine.control(&stop), Ok(()));
+    assert!(matches!(engine.call(&sent, &call), PromptAdmission::Rejected { failure: SendFailure::Definite { .. } }));
+    assert_eq!(commands(), 1);
+}
+
+/// A chat `ses_1` in a folder with the command `review`, as a test says what is in it.
+#[derive(Clone, Default)]
+struct ChatNow {
+    messages: Vec<Value>,
+    inbox: Vec<Value>,
+    helpers: Vec<Value>,
+    /// How often a command ran, and what the next one leaves behind.
+    ran: usize,
+    leaves: Vec<Value>,
+    /// It says nothing of its chat.
+    silent: bool,
+}
+
+fn chat_server(chat: &Arc<Mutex<ChatNow>>) -> LoopbackServer {
+    let chat = Arc::clone(chat);
+    LoopbackServer::start(move |request| {
+        let mut chat = chat.lock().unwrap();
+        let (path, query) = request.target.split_once('?').unwrap_or((&request.target, ""));
+        let of = |kind: &str| query.contains(&format!("type={kind}"));
+        match (request.line().split(' ').next().unwrap(), path) {
+            ("POST", "/api/session/ses_1/command") => {
+                chat.ran += 1;
+                let leaves = std::mem::take(&mut chat.leaves);
+                chat.messages.splice(0..0, leaves);
+                Reply::Drop
+            }
+            ("GET", "/api/session/ses_1/message" | "/api/session/ses_1/inbox") if chat.silent => {
+                error(500, "UnknownError")
+            }
+            ("GET", "/api/session/ses_1/message") => {
+                assert!(query.contains("order=desc") && (of("user") || of("synthetic")), "{query}");
+                ok(chat.messages.iter().filter(|message| of(message["type"].as_str().unwrap())).cloned().collect())
+            }
+            ("GET", "/api/session/ses_1/inbox") => ok(chat.inbox.clone().into()),
+            ("GET", "/api/session") => {
+                assert!(query.contains("parentID=ses_1"), "{query}");
+                ok(chat.helpers.clone().into())
+            }
+            _ => folder(request),
+        }
+    })
+}
+
+fn said(id: &str) -> Value {
+    json!({ "id": id, "type": "user", "text": "said" })
+}
+
+/// The engine answers a command with nothing to look it up by, so it is looked for in its chat. Whatever comes of
+/// that, one that ran is not run again, and none is taken for refused.
+#[test]
+fn a_command_whose_answer_is_lost_is_looked_for_and_runs_once() {
+    use codepuppy_session::send_prepared;
+
+    let sent = PromptSubmissionSnapshot { text: String::from("/review"), ..submission() };
+    let chat = Arc::new(Mutex::new(ChatNow { messages: vec![said("msg_0a")], ..ChatNow::default() }));
+    let server = chat_server(&chat);
+    let engine = external(&server);
+    chat.lock().unwrap().leaves = vec![said("msg_0b")];
+    let receipt = send_prepared(&*engine, &sent, None);
+    assert_eq!((receipt.probed, chat.lock().unwrap().ran), (Some(ReconcileOutcome::Accepted), 1));
+    assert!(!receipt.definitely_refused());
+
+    // While the engine does not say what is in the chat, sending it again is no second run.
+    chat.lock().unwrap().silent = true;
+    let earlier = receipt.command.unwrap();
+    let receipt = send_prepared(&*engine, &sent, Some(&earlier));
+    assert_eq!((receipt.probed, receipt.definitely_refused()), (Some(ReconcileOutcome::StillUnknown), false));
+    chat.lock().unwrap().silent = false;
+    let receipt = send_prepared(&*engine, &sent, receipt.command.as_ref());
+    assert_eq!((receipt.probed, chat.lock().unwrap().ran), (Some(ReconcileOutcome::Accepted), 1));
+
+    // Nothing is sent to a chat of which it is not known what it has.
+    chat.lock().unwrap().silent = true;
+    let receipt = send_prepared(&*engine, &sent, None);
+    assert_eq!((receipt.held_back, chat.lock().unwrap().ran), (Some(HeldBack::CommandUnread), 1));
+}
+
+/// What counts as left by a command: a message of the user that this application did not send, a notice that names
+/// it, or the chat of a subagent under its name.
+#[test]
+fn a_command_is_known_by_what_it_left_in_its_chat() {
+    let ours = "msg_01a2961cce80_000000000000001f_000000000009";
+    let notice = |source: &str| json!({ "id": "msg_0n", "type": "synthetic", "metadata": { "source": source } });
+    let queued = |id: &str| json!({ "id": id, "type": "user", "payload": { "text": "said" }, "delivery": "queue" });
+    let kickoff = json!({ "id": "msg_0q", "type": "synthetic", "payload": { "metadata": { "source": "review" } } });
+    let helper = |title: &str| json!({ "id": "ses_helper", "title": title });
+    let before = ChatNow {
+        messages: vec![said("msg_0a")],
+        inbox: vec![queued("msg_0w")],
+        helpers: vec![json!({ "id": "ses_old", "title": "Review" })],
+        ..ChatNow::default()
+    };
+    let with = |change: &dyn Fn(&mut ChatNow)| {
+        let mut chat = before.clone();
+        change(&mut chat);
+        chat
+    };
+    let (found, none) = (ReconcileOutcome::Accepted, ReconcileOutcome::Absent);
+    let cases = [
+        ("nothing", before.clone(), none),
+        ("a message", with(&|chat| chat.messages.insert(0, said("msg_0b"))), found),
+        ("a message of ours", with(&|chat| chat.messages.insert(0, said(ours))), none),
+        ("one that waited before", with(&|chat| chat.messages.insert(0, said("msg_0w"))), none),
+        ("only older ones in sight", with(&|chat| chat.messages.push(said("msg_00"))), none),
+        ("one that waits", with(&|chat| chat.inbox.push(queued("msg_0c"))), found),
+        ("one of ours that waits", with(&|chat| chat.inbox.push(queued(ours))), none),
+        ("its notice", with(&|chat| chat.messages.insert(0, notice("review"))), found),
+        ("its notice that waits", with(&|chat| chat.inbox.push(kickoff.clone())), found),
+        ("a notice of something else", with(&|chat| chat.messages.insert(0, notice("subagent"))), none),
+        ("its subagent", with(&|chat| chat.helpers.insert(0, helper("Review"))), found),
+        ("a subagent of the model", with(&|chat| chat.helpers.insert(0, helper("Look around"))), none),
+        ("an engine that says nothing", with(&|chat| chat.silent = true), ReconcileOutcome::StillUnknown),
+    ];
+    let chat = Arc::new(Mutex::new(before.clone()));
+    let server = chat_server(&chat);
+    let engine = external(&server);
+    let sent = engine.before_command(&submission(), "review").unwrap();
+    for (what, now, outcome) in cases {
+        *chat.lock().unwrap() = now;
+        assert_eq!(engine.probe_command(&submission(), &sent), outcome, "{what}");
+    }
+}
+
+/// An engine that cannot say what a folder has says something else than that there is nothing of the name: only
+/// then the text is a message.
+#[test]
+fn a_call_is_no_text_while_the_engine_does_not_say_what_there_is() {
+    use codepuppy_session::send_prepared;
+
+    let sent = PromptSubmissionSnapshot { text: String::from("/nothing here"), ..submission() };
+    let prompts = |server: &LoopbackServer| count(server, "POST /api/session/ses_1/prompt");
+    for failing in ["/api/command", "/api/skill"] {
+        let server = LoopbackServer::start(move |request| {
+            if request.target.starts_with(failing) { error(500, "UnknownError") } else { folder(request) }
+        });
+        let engine = external(&server);
+        assert_eq!(engine.called(&sent.directory, "nothing"), Err(CallsUnread), "{failing}");
+        let receipt = send_prepared(&*engine, &sent, None);
+        assert_eq!((receipt.held_back, prompts(&server)), (Some(HeldBack::CommandUnread), 0));
+    }
+    let server = LoopbackServer::start(folder);
+    let engine = external(&server);
+    assert_eq!(engine.called(&sent.directory, "nothing"), Ok(None));
+    assert_eq!(send_prepared(&*engine, &sent, None).admission, PromptAdmission::Admitted);
+    assert_eq!(prompts(&server), 1);
 }
 
 // ── a chat as a whole ───────────────────────────────────────────────────────────────────────

@@ -114,4 +114,19 @@ if (buildOutputs === "1")
     disconnect.call(this)
     held.delete(this)
   }
+
+  // ── ⑥ happy-dom 的节点打印成一行 ──────────────────────────────────────────────
+  // 每个节点都连着整张页面与它的 window。`expect(节点).toBeNull()` 一失败,bun 就把这一切写进失败信息:会话页一条
+  // 8.3 亿字符,同步写 4 秒。`waitFor(() => expect(节点).toBeNull())` 因此第一眼没等到就把等待时间用完了,而那一行其实几毫秒后就没了
+  // (session-mounted-slots「移除」一例的「偶发红」,整门的日志也因此有 834 MB)。`toEqual` 的逐项对照不走这里,节点别用它比。
+  // 判据:src/main/gate-environment.test.ts 的「一行」一条。
+  const { default: HappyNode } = (await import(happyDom("nodes/node/Node.js"))) as { default: { prototype: Node } }
+  Object.defineProperty(HappyNode.prototype, Symbol.for("nodejs.util.inspect.custom"), {
+    configurable: true,
+    writable: true,
+    value(this: Node) {
+      const attributes = [...((this as Element).attributes ?? [])].map((attribute) => ` ${attribute.name}="${attribute.value}"`)
+      return `<${this.nodeName.toLowerCase()}${attributes.join("")}> ${this.textContent?.trim() ?? ""}`.slice(0, 300)
+    },
+  })
 }

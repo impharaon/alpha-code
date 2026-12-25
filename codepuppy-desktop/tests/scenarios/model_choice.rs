@@ -52,7 +52,7 @@ fn sent_on(world: &World, rt: &mut Runtime<WindowShell>, text: &str) -> (String,
     (session, model)
 }
 
-/// Saves `name` as the model of new chats on the settings page and goes back to the chat.
+/// Saves `name` as the model of new chats and goes back to the chat.
 fn save_default(rt: &mut Runtime<WindowShell>, name: &str) {
     go(rt, Surface::Settings);
     press(rt, "settings/tab-models");

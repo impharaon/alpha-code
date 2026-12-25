@@ -2,7 +2,6 @@
 //! them. A document that passed the check of its tool is marked for as long as it is still that file.
 
 use codepuppy_preview::is_document;
-use codepuppy_ui::Message;
 use codepuppy_workspace::FinishedFile;
 use feature_workspace::{ProducedFileView, ProducedState};
 
@@ -27,17 +26,7 @@ impl HostCore {
             Some(ChatFound::Failed) => return ProducedState::Failed,
             Some(ChatFound::Is(files)) => files,
         };
-        let catalog = codepuppy_ui::I18nCatalog::new(state.summary.locale);
-        let view = |file: &FinishedFile| {
-            let says =
-                if file.is_checked { Message::WorkspaceProducedChecked } else { Message::WorkspaceProducedUnchecked };
-            let name = file.path.rsplit('/').next().unwrap_or(&file.path);
-            let place = (name != file.path).then_some(file.path.as_str());
-            let parts = [Some(name), place, Some(catalog.text(says))];
-            ProducedFileView {
-                path: file.path.clone(), label: Vec::from_iter(parts.into_iter().flatten()).join(" · ")
-            }
-        };
+        let view = |file: &FinishedFile| ProducedFileView { path: file.path.clone(), is_checked: file.is_checked };
         ProducedState::Files(files.iter().map(view).collect())
     }
 

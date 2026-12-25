@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::Instant;
 
@@ -365,7 +365,10 @@ fn the_changes_of_the_last_turn_are_read_whole_and_a_file_without_a_name_is_none
         { "file": "odd", "additions": -1, "deletions": 1.5 },
     ]);
     let server = LoopbackServer::start(move |request| match request.target.as_str() {
-        "/api/session/ses_1/diff" => Reply::Json(200, json!({ "data": data })),
+        "/api/session/ses_1/diff?from=msg_1" => Reply::Json(200, json!({ "data": data })),
+        asked if asked.starts_with("/api/session/ses_1/message") => {
+            Reply::Json(200, json!({ "data": [{ "id": "msg_1", "type": "user", "text": "x" }] }))
+        }
         _ => Reply::Json(404, json!({ "_tag": "SessionNotFoundError", "message": "" })),
     });
     let connections = EngineConnections::new();
@@ -384,6 +387,66 @@ fn the_changes_of_the_last_turn_are_read_whole_and_a_file_without_a_name_is_none
     ];
     assert_eq!(shown, expected.map(|(path, kind, came, went, patch)| (path.to_owned(), kind, came, went, patch)));
     assert_eq!(changed("ses_2"), Err(EngineReadError::SessionNotFound));
+}
+
+/// A turn opens with what the user wrote, or with what the engine writes itself once the turn before has ended,
+/// as when a subagent comes back that went on in the background. The engine compares from the message it is
+/// named, and from the last one of the user when it is named none (`packages/core/src/session/diff.ts`).
+#[test]
+fn the_changes_are_those_of_the_turn_that_ran_last_whoever_opened_it() {
+    let said = |id: &str, kind: &str| json!({ "id": id, "type": kind, "text": "x", "description": "x", "content": [] });
+    let (asked, ended) = (said("msg_1", "user"), said("msg_3", "idle"));
+    let opened = [asked.clone(), said("msg_2", "assistant"), ended.clone(), said("msg_4", "synthetic")];
+    // Newest first: the turn the subagent opened runs, has ended, and is followed by one of the user.
+    let running = opened.iter().cloned().chain([said("msg_5", "assistant")]).rev().collect::<Vec<_>>();
+    let over = [vec![said("msg_6", "idle")], running.clone()].concat();
+    let next = [vec![said("msg_7", "user")], over.clone()].concat();
+    // What the engine tells the model within a turn of the user opens none, and what nobody is shown neither.
+    let within = vec![said("msg_4", "synthetic"), said("msg_2", "assistant"), asked.clone()];
+    let mut unseen = over.clone();
+    unseen[2]["description"] = json!("");
+    // A command the user ran themselves is no turn of the assistant.
+    let shell = [vec![said("msg_8", "shell")], next.clone()].concat();
+    let chats = [
+        ("ses_running", running),
+        ("ses_over", over),
+        ("ses_next", next),
+        ("ses_within", within),
+        ("ses_unseen", unseen),
+        ("ses_shell", shell),
+        ("ses_empty", Vec::new()),
+    ];
+    let server = LoopbackServer::start(move |request| {
+        let (path, query) = request.target.split_once('?').unwrap_or((&request.target, ""));
+        let [_, _, _, id, what] = path.split('/').collect::<Vec<_>>()[..] else { panic!("{path}") };
+        let messages = &chats.iter().find(|(known, _)| *known == id).unwrap().1;
+        if what == "message" {
+            // Two to a page, as a long turn is many.
+            let from =
+                query.split('&').find_map(|part| part.strip_prefix("cursor=")).map_or(0, |at| at.parse().unwrap());
+            let page = messages.iter().skip(from).take(2).cloned().collect::<Vec<_>>();
+            let more = (from + 2 < messages.len()).then(|| (from + 2).to_string());
+            return Reply::Json(200, json!({ "data": page, "cursor": { "next": more } }));
+        }
+        let file = match query.strip_prefix("from=") {
+            Some(from) => format!("of {from}"),
+            None => String::from("of the last prompt"),
+        };
+        Reply::Json(200, json!({ "data": [{ "file": file, "patch": "", "status": "added" }] }))
+    });
+    let connections = EngineConnections::new();
+    let handle = connections.open(external(&server, 1)).unwrap();
+    let changed = |id: &str| {
+        let changed = handle.turn_changes(&session(id)).unwrap();
+        changed.into_iter().map(|file| file.path).collect::<Vec<_>>()
+    };
+    assert_eq!(changed("ses_running"), ["of msg_4"], "the turn of the subagent");
+    assert_eq!(changed("ses_over"), ["of msg_4"]);
+    assert_eq!(changed("ses_next"), ["of msg_7"]);
+    assert_eq!(changed("ses_within"), ["of msg_1"]);
+    assert_eq!(changed("ses_unseen"), ["of msg_1"]);
+    assert_eq!(changed("ses_shell"), Vec::<String>::new());
+    assert_eq!(changed("ses_empty"), Vec::<String>::new());
 }
 
 /// The calls are as the engine keeps them (`packages/schema/src/session-message.ts`) with the metadata its
@@ -683,4 +746,55 @@ fn a_connector_is_found_in_the_folder_that_has_it_and_signed_in_to_there() {
     assert_eq!(engine.sign_in_state(&sign_in), Ok(SignInState::Pending));
     assert_eq!(engine.sign_in_state(&sign_in), Ok(SignInState::Complete));
     engine.cancel_sign_in(&sign_in).unwrap();
+}
+
+/// Paths and answers as `packages/protocol/src/groups/credential.ts` declares them.
+#[test]
+fn every_sign_in_an_engine_keeps_is_removed_and_one_that_stays_is_seen() {
+    let kept = Mutex::new(vec!["cred_1", "cred_2", "cred_3"]);
+    let clings = Arc::new(AtomicBool::new(true));
+    let holds = Arc::clone(&clings);
+    let server = LoopbackServer::start(move |request| {
+        let line = request.line();
+        let mut kept = kept.lock().unwrap();
+        match line.as_str() {
+            "GET /api/credential" => {
+                let value = json!({ "type": "oauth", "methodID": "oauth", "access": "FAKE" });
+                let row = |id: &&str| json!({ "id": id, "integrationID": "mcp_1", "label": "default", "value": value, "active": true });
+                Reply::Json(200, json!({ "data": kept.iter().map(row).collect::<Vec<_>>() }))
+            }
+            "DELETE /api/credential/cred_2" if holds.load(Ordering::SeqCst) => error(500, "UnknownError"),
+            _ => {
+                let id = line.strip_prefix("DELETE /api/credential/").unwrap_or_else(|| panic!("{line}"));
+                kept.retain(|kept| *kept != id);
+                Reply::Json(204, Value::Null)
+            }
+        }
+    });
+    let connections = EngineConnections::new();
+    let engine = connections.open(external(&server, 1)).unwrap();
+    assert_eq!(engine.forget_sign_ins(), Ok(false), "the second one is still there");
+    clings.store(false, Ordering::SeqCst);
+    assert_eq!(engine.forget_sign_ins(), Ok(true));
+    let asked = |line: &str| server.lines().iter().filter(|asked| *asked == line).count();
+    let removed = ["cred_1", "cred_2", "cred_3"].map(|id| asked(&format!("DELETE /api/credential/{id}")));
+    assert_eq!(removed, [1, 2, 1], "the others went the first time");
+}
+
+#[test]
+fn files_are_searched_by_name_in_the_folder_of_the_window() {
+    let server = LoopbackServer::start(|request| {
+        let (path, query) = request.target.split_once('?').unwrap_or((&request.target, ""));
+        assert_eq!(path, "/api/fs/find");
+        for asked in ["query=week%20plan", "type=file", "limit=20", "location%5Bdirectory%5D=%2Fwork%2Fa"] {
+            assert!(query.split('&').any(|part| part == asked), "{asked} in {query}");
+        }
+        let found =
+            [json!({ "path": "docs/week plan.md", "type": "file" }), json!({ "path": "plan.txt", "type": "file" })];
+        Reply::Json(200, json!({ "location": { "directory": "/work/a" }, "data": found }))
+    });
+    let connections = EngineConnections::new();
+    let handle = connections.open(external(&server, 1)).unwrap();
+    let folder = CanonicalDirectory::new("/work/a").unwrap();
+    assert_eq!(handle.files_named(&folder, "week plan").unwrap(), ["docs/week plan.md", "plan.txt"]);
 }

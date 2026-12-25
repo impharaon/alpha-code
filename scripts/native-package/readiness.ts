@@ -57,8 +57,33 @@ export function decisionsOf(manifest: T24Manifest, cases: Record<string, string>
 export const DECISIONS_NOTE =
   "级别、原生证据与缺口取自 `scripts/native-architecture/t24-parity-manifest.json`，由 `verify-t24-parity.ts` 核对。没有 `nativeEvidence` 的②指只有 `proofs` 里引擎一侧的用例，有 `nativeEvidence` 的②指原生用例只核对内存里的规则。证明文件都在本候选包的源码上跑过，逐条结果见 `t24-cases.json`"
 
+/** What the record of the cited cases (`verify-cases.ts`) says beside them. */
+export interface BesideCases {
+  /** The cases of OpenCode that are red because a decision of ours takes the place of what they expect, by their file. */
+  byDesign?: Record<string, { decision: string; cases: string[] }[]>
+  /** How each run of a file ended whose first one a signal ended. */
+  repeated?: Record<string, string[]>
+}
+/** What takes the place of what those cases expect. Both decisions are carried out in `packages/core/src/permission.ts`. */
+const INSTEAD: Record<string, string> = {
+  "engine-db-records-not-honoured": "引擎判定权限时不采用库里已存的批准；这些用例先存一条批准，再期待它放行",
+  "permission-session-grant": "「始终允许」不写成项目级的已存批准；这条用例期待它写进去",
+}
+function besideCases({ byDesign = {}, repeated = {} }: BesideCases) {
+  const red = Object.entries(byDesign).flatMap(([file, groups]) => groups.map((one) => ({ file, ...one })))
+  const cell = (text: string) => text.replaceAll("|", "\\|")
+  return [
+    ...(red.length === 0 ? [] : [
+      `这些证明文件里另有 ${red.flatMap(({ cases }) => cases).length} 条 OpenCode 自带的用例不通过。这是既定决定的结果，不是缺陷：我们在 \`packages/core/src/permission.ts\` 里的改动取代了它们期待的行为。它们不计入上面的条数，也不证明任何决定：`,
+      table(["文件", "取代它的决定", "为什么", "用例"], red.map(({ file, decision, cases }) => [`\`${file}\``, `\`${decision}\``, INSTEAD[decision] ?? "见登记册", cases.map(cell).join("；")])),
+    ]),
+    ...Object.entries(repeated).map(([file, [first, second]]) =>
+      `\`${file}\` 跑了两次：第一次 bun 自己被 ${first} 结束，那不是任何用例的结果；第二次${second === "exit 0" ? "跑完并通过" : `以 ${second} 结束`}，上面计的是第二次。`),
+  ]
+}
+
 /** What the page says of the decisions: how often their proofs ran, who carries them out, and what is open where a native case stands. */
-export function decisionsText(decisions: Decision[], cases: Record<string, string>) {
+export function decisionsText(decisions: Decision[], cases: Record<string, string>, beside: BesideCases = {}) {
   const files = new Set(decisions.flatMap(({ proofs }) => proofs.files))
   const proofs = Object.keys(cases).filter((test) => files.has(test.slice(0, test.indexOf("::"))))
   const by = (part: string) => decisions.filter(({ carriedBy }) => carriedBy.startsWith(part)).length
@@ -68,6 +93,7 @@ export function decisionsText(decisions: Decision[], cases: Record<string, strin
   const open = native.filter((one) => one.gaps.length > 0)
   return [
     `登记的 ${decisions.length} 项决定共 ${files.size} 个证明文件、${proofs.length} 条用例，都在本候选包的源码上跑过，${proofs.filter((test) => cases[test] === "ok").length} 条通过。逐条结果见 [t24-cases.json](t24-cases.json)。`,
+    ...besideCases(beside),
     `${decisions.length} 项里，${engine} 项由随包引擎执行（其中 ${sidecar} 项打包在 \`sidecar.js\` 里），${client} 项的原有代码属于旧端、不在候选包里，${scripts} 项是构建与测试脚本。`,
     `${native.length} 项有原生用例，其中${levels.map(([level, many]) => `${level} ${many} 项`).join("、")}（②只在内存里核对规则）。其余 ${decisions.length - native.length} 项也在②：证明用例运行在 TypeScript 一侧，说明引擎仍守着这些决定，没有原生用例断言它。有原生用例但仍有缺口的 ${open.length} 项：`,
     table(["决定", "属主", "级别", "缺口"], open.map((one) => [`\`${one.id}\``, `\`${one.ownerCrate}\``, one.level, one.gaps.join("；")])),

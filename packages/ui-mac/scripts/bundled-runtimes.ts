@@ -174,11 +174,18 @@ export async function verifyBundledRuntimes(input: {
       } else if (check === "node-entry") {
         // #1891: the bundled Node resolves nothing inside app.asar, so the unpacked entry may import Node builtins only.
         if (!fs.existsSync(root)) throw new Error(`${item.id}: missing at ${input.stage}: ${root}`)
+        // Read as a program: a bundle also carries source code in strings (effect's Schema: `import * as DateTime from "effect/DateTime"`).
         const { builtinModules } = await import("node:module")
-        const source = fs.readFileSync(root, "utf8")
-        const imports = [...source.matchAll(/(?:\bfrom\s*|\bimport\s*\(?\s*)["']([^"']+)["']/g)].map((match) => match[1]!)
-        const foreign = imports.filter((name) => !builtinModules.includes(name.replace(/^node:/, "")))
-        if (foreign.length) throw new Error(`${item.id}: imports outside Node builtins at ${input.stage}: ${[...new Set(foreign)].join(", ")}`)
+        const { default: ts } = await import("typescript")
+        const foreign = new Set<string>()
+        const visit = (node: import("typescript").Node): void => {
+          const declared = ts.isImportDeclaration(node) || ts.isExportDeclaration(node) ? node.moduleSpecifier : undefined
+          const from = declared ?? (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword ? node.arguments[0] : undefined)
+          if (from && ts.isStringLiteralLike(from) && !builtinModules.includes(from.text.replace(/^node:/, ""))) foreign.add(from.text)
+          ts.forEachChild(node, visit)
+        }
+        visit(ts.createSourceFile(root, fs.readFileSync(root, "utf8"), ts.ScriptTarget.Latest))
+        if (foreign.size) throw new Error(`${item.id}: imports outside Node builtins at ${input.stage}: ${[...foreign].join(", ")}`)
       } else if (check !== "required-files") throw new Error(`unknown bundled runtime check: ${check}`)
     }
   }

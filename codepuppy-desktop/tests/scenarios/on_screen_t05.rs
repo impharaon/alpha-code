@@ -119,7 +119,7 @@ fn the_slice(case: &'static str, home: std::path::PathBuf) {
     until(&mut rt, "the folder", |rt| offers(rt, "workspace/file", "notes.txt").is_some());
     go(&mut rt, Surface::Settings);
     press(&mut rt, "settings/tab-appearance");
-    press(&mut rt, "settings/theme-option#1");
+    press(&mut rt, "settings/theme#0");
     host.close_window(id_of(&rt));
     drop(rt);
 
@@ -315,9 +315,9 @@ impl Slice {
 
         self.go(Surface::Settings);
         self.window.click("settings/tab-appearance");
-        self.window.until("the looks", |drawn| has(drawn, "settings/theme-option#2"));
+        self.window.until("the looks", |drawn| has(drawn, "settings/theme#1"));
         self.look("09-settings", Light);
-        self.window.click("settings/theme-option#2");
+        self.window.click("settings/theme#1");
         self.window.until("the dark look", |_| {
             self.window.ask(|shell, _| shell.host().presented(shell.window()).unwrap().theme.mode) == Dark
         });

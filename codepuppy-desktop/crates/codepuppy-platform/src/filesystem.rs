@@ -151,6 +151,12 @@ pub fn restat_directory(requested_path: &str) -> Result<DirectoryStat, Directory
     }
 }
 
+mod looks;
+mod places;
+
+pub use looks::restat_within;
+pub use places::{FoundPlace, PlacesSought, own_folder};
+
 /// Reads granted workspace files in chunks, never more than its ceiling.
 #[derive(Clone, Copy, Debug)]
 pub struct PlatformPreviewReader {
@@ -315,8 +321,8 @@ fn folder_entries(root: &CanonicalDirectory, relative: &str, limit: usize) -> Re
 }
 
 /// The file tree of the workspace `root` with the folders in `expanded` open. An expanded folder
-/// that has gone, cannot be read or leads out of the workspace shows as a folder without entries;
-/// only the root itself has to be readable.
+/// that cannot be read or leads out of the workspace has one row that says so; only the root itself has to
+/// be readable.
 pub fn list_tree(root: &CanonicalDirectory, expanded: &BTreeSet<String>) -> Result<Vec<TreeRow>, ContainmentError> {
     list_tree_with_limits(root, expanded, &BTreeMap::new(), TREE_ROWS)
 }
@@ -356,8 +362,9 @@ impl TreeListing<'_> {
             let path = below(&name);
             let opens = kind == TreeRowKind::Folder && self.expanded.contains(&path);
             self.rows.push(TreeRow { path: path.clone(), name, depth, kind });
-            if opens {
-                self.push_folder(&path, depth.saturating_add(1)).ok();
+            if opens && self.push_folder(&path, depth.saturating_add(1)).is_err() {
+                let (path, name, depth) = (format!("{path}/"), String::new(), depth.saturating_add(1));
+                self.rows.push(TreeRow { path, name, depth, kind: TreeRowKind::Unreadable });
             }
         }
         let count = beyond + unnamed;

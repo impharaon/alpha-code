@@ -25,6 +25,7 @@ import { createRequire } from "node:module"
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
 import { receiptOf } from "../native-architecture/records"
+import { homeVariables } from "../test-isolation/home"
 import { filesBelow } from "./build-candidate"
 import { APP_IDS, DATA_ROOTS, DESKTOP_CRATE, appBundle, engineDirectory, executable } from "./candidate"
 import { detachedFolder, developerFolders, machineFacts, place } from "./detached"
@@ -316,8 +317,7 @@ async function main() {
     const client = stagedClient(join(olderFolder, "packages"))
     writeFileSync(join(olderFolder, "hidden.cjs"), hiddenClient({ folder, log, due, stop, project: at("home", "project"), prompt: OLDER_PROMPT, mark: OLDER_MARK }))
 
-    // Without CFFIXED_USER_HOME macOS answers with the library of whoever is logged in, whatever HOME says.
-    const common = { HOME: home, CFFIXED_USER_HOME: home, PATH: "/usr/bin:/bin:/usr/sbin:/sbin", USER: "coexistence", LOGNAME: "coexistence", LANG: "zh_CN.UTF-8" }
+    const common = { ...homeVariables(home), PATH: "/usr/bin:/bin:/usr/sbin:/sbin", USER: "coexistence", LOGNAME: "coexistence", LANG: "zh_CN.UTF-8" }
     const nowhere = "http://127.0.0.1:1"
     const xdg = Object.fromEntries(["DATA", "CONFIG", "CACHE", "STATE"].map((name) => [`XDG_${name}_HOME`, at("older", "xdg", name.toLowerCase())]))
     const services = Object.fromEntries(["WEB", "PLATFORM", "ACCOUNT", "CLOUD", "MCP"].map((name) => [`CODEPUPPY_${name}_URL`, nowhere]))

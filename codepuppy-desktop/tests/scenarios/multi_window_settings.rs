@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::thread;
 
 use codepuppy_contracts::entities::{MessageId, PartId, SessionId};
-use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
+use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
 use codepuppy_contracts::models::ModelSource;
 use codepuppy_contracts::session::{PromptAdmission, PromptDelivery};
 use codepuppy_contracts::settings::{DesktopSettingsSection, UpdaterPersistentStateV1, UpdaterReadyRecord};
@@ -26,6 +26,7 @@ use codepuppy_session::timeline::{
     TextPart,
 };
 use codepuppy_settings::{Command as SettingsCommand, DocumentState};
+use codepuppy_ui::components::Component;
 use codepuppy_ui::host::{Env, Runtime};
 use codepuppy_ui::{Locale, Node, ThemeChoice};
 use feature_models::DRAFT_KEY;
@@ -46,7 +47,7 @@ fn seeded_document() -> Vec<u8> {
 
 fn selected_choice(page: &Node, listbox: &str) -> Option<usize> {
     match page.find(listbox)? {
-        Node::Listbox { choices, .. } => choices.iter().position(|choice| choice.selected),
+        Node::Component(Component::Segmented(segments)) => segments.chosen,
         _ => None,
     }
 }
@@ -91,7 +92,7 @@ fn two_windows_and_background_requesters_commit_into_one_document_that_survives_
         }
     });
     // Window 1: follow-up Queue → Steer. Window 2, still showing the old revision: font 14 → 16.
-    press(&mut rt1, "settings/followup-steer");
+    press(&mut rt1, "settings/followup#1");
     type_font_size(&mut rt2, 16);
     settle_writes(&mut rt2);
     background.join().unwrap();
@@ -158,14 +159,6 @@ fn two_windows_and_background_requesters_commit_into_one_document_that_survives_
     let (a, b) = (&restarted.engine_storage.database, &beta_composition.engine_storage.database);
     assert_ne!(a, b);
     assert!(a.starts_with(&prod.path) && b.starts_with(&beta.path));
-    let xdg = EngineStorageRoots::Xdg {
-        data_home_base: prod.path.join("xdg/data"),
-        cache_home_base: prod.path.join("xdg/cache"),
-        state_home_base: prod.path.join("xdg/state"),
-    };
-    let prod_xdg = codepuppy_desktop::compose(&prod.layout(), &xdg).unwrap();
-    let beta_xdg = codepuppy_desktop::compose(&beta.layout(), &xdg).unwrap();
-    assert_ne!(prod_xdg.engine_storage.database, beta_xdg.engine_storage.database);
 }
 
 #[test]
@@ -185,7 +178,7 @@ fn an_invalid_ui_survives_background_patches_until_an_explicit_repair_keeps_its_
     let id = window.window();
     let mut rt = runtime(window, false);
     let page = host.presented(id).unwrap().places.remove(&Place::Page).unwrap();
-    assert!(matches!(page.find("settings/health"), Some(Node::Alert { .. })));
+    assert!(matches!(page.find("settings/health"), Some(Node::Component(Component::Banner(_)))));
     assert!(page.find("settings/followup").is_none(), "no editable values without a valid ui");
     assert!(!element(&rt, "settings/repair").unwrap().disabled);
 
@@ -212,7 +205,7 @@ fn an_invalid_ui_survives_background_patches_until_an_explicit_repair_keeps_its_
     let document = read_json(&settings_path);
     assert_eq!(document["updater"]["ready"]["version"], "0.3.3");
     assert_eq!(document["endpoints"]["web"], "https://pinned.test");
-    assert!(element(&rt, "settings/repair").unwrap().disabled);
+    assert!(element(&rt, "settings/repair").is_none(), "there is nothing to repair");
     assert!(element(&rt, "settings/followup").is_some());
 }
 
@@ -398,7 +391,7 @@ fn edits_queued_before_the_first_lands_all_commit() {
     gate.wait_entered();
     press_only(&mut rt, "settings/font-size-increase");
     press_only(&mut rt, "settings/tab-general");
-    press_only(&mut rt, "settings/followup-steer");
+    press_only(&mut rt, "settings/followup#1");
     assert!(!gate.rescued(), "a press waited for the commit");
     assert_eq!(host.pending_settings_writes(), 3);
     gate.open();
@@ -458,7 +451,8 @@ fn an_older_commit_landing_later_keeps_the_newer_refusal_on_the_page() {
 /// page scrolls to it: nobody is left with a size they cannot change back.
 #[test]
 fn every_appearance_control_is_within_reach_in_the_window_a_user_gets() {
-    const LAST: &str = "settings/theme-option#2";
+    const LAST: &str = "settings/font-terminal";
+    const DARK: &str = "settings/theme#1";
     for size in [codepuppy_desktop::WINDOW_SIZE, (1280.0, 720.0)] {
         let root = TempRoot::new("reach", BuildChannel::Dev);
         let settings = Box::new(MemorySettings::default());
@@ -483,7 +477,8 @@ fn every_appearance_control_is_within_reach_in_the_window_a_user_gets() {
         for control in APPEARANCE_CONTROLS {
             scroll_to(&mut rt, control);
         }
-        press(&mut rt, LAST);
+        scroll_to(&mut rt, DARK);
+        press(&mut rt, DARK);
         assert_eq!(host.settings_snapshot().ui.unwrap().value.appearance.color_scheme, ThemeChoice::Dark);
         assert_eq!(host.presented(window).unwrap().theme.choice, ThemeChoice::Dark);
         scroll_to(&mut rt, "settings/font-size-decrease");

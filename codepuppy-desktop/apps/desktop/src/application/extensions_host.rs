@@ -297,6 +297,8 @@ pub struct ExtensionsView {
     pub unserved_shell: Option<String>,
     /// The connectors that went on or off since the engine that runs was told.
     pub turned: Vec<ConnectorTurn>,
+    /// The ledger cannot be read: the packages are those read last, or none.
+    pub is_unreadable: bool,
 }
 
 impl ExtensionsView {
@@ -1884,6 +1886,7 @@ impl ExtensionsHost {
             skills: self.asked_skills.clone(),
             unserved_shell: self.unserved_shell.clone(),
             turned: self.turned.clone(),
+            is_unreadable: matches!(self.ledger, Ledger::Unavailable(_)),
         }
     }
 
@@ -1995,6 +1998,27 @@ impl ExtensionsHost {
         let config = PackageConfig { options, secrets: entered.secrets };
         let committed = self.db(at)?.save_package_config(key, &config, at)?;
         self.forget_connector(&key.id);
+        self.settle(committed, at)
+    }
+
+    /// Takes back every credential the packages were given and every sign-in of their connectors the ledger
+    /// knows of. A sign-in that still waits for the user ends as cancelled.
+    pub(super) fn forget_credentials(&mut self, at: UtcTimestamp) -> Result<(), CustomizationError> {
+        self.observe(at);
+        if self.signing_in.take().is_some()
+            && let Some(authorizer) = &self.services.authorizer
+        {
+            authorizer.take_turn();
+        }
+        // Whatever was observed of a connector was observed with them.
+        self.connectors.clear();
+        self.reported.clear();
+        self.instances.clear();
+        if let Some(runtime) = &self.runtime {
+            runtime.retire(|_| true);
+        }
+        let Some(db) = self.existing()? else { return Ok(()) };
+        let committed = db.forget_credentials_tx(at)?;
         self.settle(committed, at)
     }
 

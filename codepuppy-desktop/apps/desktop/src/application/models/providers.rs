@@ -417,7 +417,7 @@ impl DesktopHost {
         let part = own.window(window).ok_or(HostError::UnknownWindow)?;
         match action {
             ProvidersAction::SetNewChatModel(reference) => core.set_new_chat_model(window, reference)?,
-            ProvidersAction::OpenAccount => core.open_account(window),
+            ProvidersAction::OpenAccount => core.switch_surface(window, Surface::Account),
             ProvidersAction::Add => {
                 let list = core.models.service.catalog_facts().byok_list.as_deref();
                 let first = list.and_then(|list| list.providers.first()).map(|provider| provider.id.clone());

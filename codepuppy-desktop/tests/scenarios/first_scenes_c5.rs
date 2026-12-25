@@ -20,6 +20,8 @@ mod candidate;
 mod entrypoints;
 #[path = "../support/wave1.rs"]
 mod fixtures;
+#[path = "../support/home.rs"]
+mod home;
 #[path = "../support/packages.rs"]
 mod packages;
 #[path = "../support/production.rs"]
@@ -61,7 +63,7 @@ const END: Duration = Duration::from_secs(20);
 
 const FLASH: (&str, &str) = ("DeepSeek V4 Flash", "deepseek-v4-flash");
 const PRO: (&str, &str) = ("DeepSeek V4 Pro", "deepseek-v4-pro");
-const DARK: &str = "settings/theme-option#2";
+const DARK: &str = "settings/theme#1";
 
 // ── the way to the engine ───────────────────────────────────────────────────────────────────
 
@@ -234,7 +236,7 @@ fn scene(name: &str, starts: &[fn(Run, &Shared)]) {
     let mut processes = vec![std::process::id()];
     for phase in 1..=starts.len() {
         let mut program = Command::new(std::env::current_exe().unwrap());
-        program
+        home::live_in(&mut program, &shared.folder.join("home"))
             .args([name, "--exact", "--nocapture", "--test-threads=1"])
             .env(PHASE, phase.to_string())
             .env(SHARED, serde_json::to_string(&shared).unwrap())
@@ -356,7 +358,7 @@ impl<'a> Run<'a> {
         go(&mut self.rt, Surface::Conversation);
     }
 
-    /// Saves `name` as the model of new chats on the settings page.
+    /// Saves `name` as the model of new chats.
     fn saves_model(&mut self, name: &str) {
         go(&mut self.rt, Surface::Settings);
         press(&mut self.rt, "settings/tab-models");

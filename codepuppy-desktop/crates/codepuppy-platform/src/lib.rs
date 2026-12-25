@@ -38,8 +38,8 @@ pub use credentials::{
 };
 pub use crypto::{OsSecretSource, SecretSource};
 pub use data_root::{
-    ELECTRON_DATA_DIRS, PlatformError, RootPreparationError, default_data_root, native_data_dir, prepare_channel_root,
-    xdg_environment,
+    ELECTRON_DATA_DIRS, PlatformError, RootPreparationError, UserFolders, default_data_root, native_data_dir,
+    prepare_channel_root, user_folders, user_home,
 };
 pub use ed25519::Ed25519Verifier;
 pub use fence::{
@@ -47,7 +47,8 @@ pub use fence::{
     WindowsFenceSpec, WorkspaceCarveOuts, build_windows_fence, compile_seatbelt_profile,
 };
 pub use filesystem::{
-    DEFAULT_PREVIEW_CHUNK_BYTES, PlatformFolderGit, PlatformPreviewReader, PlatformWorkspaceFs, restat_directory,
+    DEFAULT_PREVIEW_CHUNK_BYTES, FoundPlace, PlacesSought, PlatformFolderGit, PlatformPreviewReader,
+    PlatformWorkspaceFs, own_folder, restat_directory, restat_within,
 };
 pub use fs_identity::{
     ContainedFile, ContainmentError, DirectoryIdentity, contained_file, digest_contained_file, directory_identity,

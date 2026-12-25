@@ -2,11 +2,17 @@
 //! automations page. Runs, their staging and their reconciliation belong to the automation host;
 //! this binding only labels what it reads.
 
-use codepuppy_automation::{CloudJobState, LinkedCloudJob, RunFailureReason, RunPhase, RunRecord, ScheduleSpec};
+use codepuppy_automation::{
+    AutomationService, AutomationTask, CloudJobState, LinkedCloudJob, RunFailureReason, RunPhase, RunRecord,
+    ScheduleSpec,
+};
 use codepuppy_contracts::entities::{AutomationId, CloudJobId};
+use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_ui::Locale;
+use codepuppy_ui::components::Status;
 use feature_automation::{
-    AutomationRowView, ChangedTaskView, CloudJobRowView, NewTaskView, RunBadge, RunHistoryRowView, RunView, ViewProps,
+    AutomationRowView, ChangedTaskView, CloudJobRowView, NewTaskView, RunBadge, RunHistoryRowView, RunView, SideList,
+    SideView, TaskFilter, TaskRow, ViewProps,
 };
 
 use crate::application::automation_host::{AutomationView, NEW_SCHEDULES, NewAutomation, TaskDraft};
@@ -42,8 +48,7 @@ pub fn props(
             last_run: service.history(&task.id).last().map(|run| run_view(run, locale)),
         })
         .collect();
-    let listed = selected.filter(|id| automations.iter().any(|row| row.id == **id));
-    let chosen = listed.or_else(|| automations.first().map(|row| &row.id)).cloned();
+    let chosen = chosen(&snapshot.tasks, selected).cloned();
     let runs = chosen.as_ref().map(|id| service.history(id)).unwrap_or_default();
     let cloud_jobs = runs.last().map_or(&[][..], |run| &run.cloud_jobs);
     let cloud_jobs = cloud_jobs.iter().rev().map(|linked| cloud_view(linked, &followed)).collect();
@@ -65,6 +70,126 @@ pub fn props(
         schedule: change.schedule,
     });
     ViewProps { automations, selected: chosen, history, cloud_jobs, new_task: Some(new_task), changed_task }
+}
+
+/// The one of `tasks` the page shows: the selected one, or else the first.
+fn chosen<'a>(tasks: &'a [AutomationTask], selected: Option<&AutomationId>) -> Option<&'a AutomationId> {
+    let listed = tasks.iter().find(|task| Some(&task.id) == selected);
+    listed.or_else(|| tasks.first()).map(|task| &task.id)
+}
+
+/// The clock on the wall `offset_minutes` ahead of UTC, now.
+#[derive(Clone, Copy, Debug)]
+pub struct Wall {
+    pub now: UtcTimestamp,
+    pub offset_minutes: i16,
+}
+
+impl Wall {
+    /// `at` as this clock has it.
+    fn local(self, at: UtcTimestamp) -> UtcTimestamp {
+        UtcTimestamp::from_epoch_millis(at.epoch_millis() + i64::from(self.offset_minutes) * 60_000)
+    }
+}
+
+/// The automations as the sidebar lists them: those of `filter`, with the one the page shows.
+pub fn side(
+    view: &AutomationView,
+    filter: TaskFilter,
+    selected: Option<&AutomationId>,
+    wall: Wall,
+    locale: Locale,
+) -> SideView {
+    let tasks = view.service().map(|service| service.snapshot().tasks).unwrap_or_default();
+    // The cloud starts none of them.
+    let is_in_cloud = false;
+    let counts = TaskFilter::ALL.map(|filter| if filter.has(is_in_cloud) { tasks.len() } else { 0 });
+    let list = match view.service() {
+        None => SideList::Unreadable,
+        Some(_) if !view.is_read() => SideList::Loading,
+        Some(service) => {
+            let shown = chosen(&tasks, selected);
+            let row = |task: &AutomationTask| {
+                let (status, detail) = row_words(service, task, wall, locale);
+                let (id, name, is_shown) = (task.id.clone(), task.name.clone(), shown == Some(&task.id));
+                TaskRow { id, name, detail, status, is_in_cloud, is_shown }
+            };
+            SideList::Tasks(tasks.iter().filter(|_| filter.has(is_in_cloud)).map(row).collect())
+        }
+    };
+    SideView { list, filter, counts }
+}
+
+/// How many automations that are on failed when they last ran.
+pub fn failed(view: &AutomationView) -> usize {
+    let Some(service) = view.service() else { return 0 };
+    let has_failed = |task: &&AutomationTask| last_failure(service, task).is_some();
+    service.snapshot().tasks.iter().filter(has_failed).count()
+}
+
+/// The last run of `task`, if it failed and nothing says something newer.
+fn last_failure<'a>(service: &'a AutomationService, task: &AutomationTask) -> Option<&'a RunRecord> {
+    let last = service.history(&task.id).pop()?;
+    (task.enabled && matches!(last.phase, RunPhase::Failed { .. })).then_some(last)
+}
+
+/// The dot of `task` in the sidebar and the words under its name.
+fn row_words(service: &AutomationService, task: &AutomationTask, wall: Wall, locale: Locale) -> (Status, String) {
+    let said = |zh: &str, en: &str| String::from(if locale == Locale::ZhCn { zh } else { en });
+    let last = service.history(&task.id).pop();
+    if let Some(run) = last.filter(|run| !run.phase.is_terminal()) {
+        let since = wall.now.epoch_millis().saturating_sub(run.started_at.epoch_millis());
+        return (Status::Running, format!("{} · {}", said("运行中", "Running"), clock_text(since)));
+    }
+    if !task.enabled {
+        return (Status::Idle, said("已暂停", "Paused"));
+    }
+    if let Some(run) = last_failure(service, task) {
+        let day = utc_label(wall.local(run.started_at), false);
+        let day = day.split(' ').next().unwrap_or_default();
+        return (Status::Error, format!("{} · {day}", said("上次失败", "Last run failed")));
+    }
+    let status = match last.map(|run| &run.phase) {
+        Some(RunPhase::Succeeded { .. }) => Status::Success,
+        Some(RunPhase::Cancelled) => Status::Cancelled,
+        _ => Status::Pending,
+    };
+    let next = task.next_due.or_else(|| task.schedule.next_after(wall.now, task.anchor));
+    (status, next.map_or_else(|| String::from("—"), |next| next_label(next, wall, locale)))
+}
+
+/// `02:14`, or `1:02:14` from an hour on.
+fn clock_text(millis: i64) -> String {
+    let seconds = millis.max(0) / 1000;
+    let (hours, minutes, seconds) = (seconds / 3600, seconds % 3600 / 60, seconds % 60);
+    if hours > 0 { format!("{hours}:{minutes:02}:{seconds:02}") } else { format!("{minutes:02}:{seconds:02}") }
+}
+
+/// The days of the week, from Sunday.
+const WEEKDAYS: [(&str, &str); 7] =
+    [("日", "Sun"), ("一", "Mon"), ("二", "Tue"), ("三", "Wed"), ("四", "Thu"), ("五", "Fri"), ("六", "Sat")];
+
+/// `今天 18:00`, `明天 09:00`, `周五 18:00` within a week or `12 月 28 日 09:00`: when `at` is on `wall`.
+fn next_label(at: UtcTimestamp, wall: Wall, locale: Locale) -> String {
+    let day_of = |at: UtcTimestamp| wall.local(at).epoch_millis().div_euclid(86_400_000);
+    let written = utc_label(wall.local(at), false);
+    let (date, time) = written.split_once(' ').unwrap_or_default();
+    // 1970-01-01 was a Thursday.
+    let weekday = usize::try_from((day_of(at) + 4).rem_euclid(7)).unwrap_or_default();
+    let (weekday, english) = WEEKDAYS.get(weekday).copied().unwrap_or_default();
+    match (day_of(at) - day_of(wall.now), locale) {
+        (0, Locale::ZhCn) => format!("今天 {time}"),
+        (0, Locale::EnUs) => format!("Today {time}"),
+        (1, Locale::ZhCn) => format!("明天 {time}"),
+        (1, Locale::EnUs) => format!("Tomorrow {time}"),
+        (2..7, Locale::ZhCn) => format!("周{weekday} {time}"),
+        (2..7, Locale::EnUs) => format!("{english} {time}"),
+        (_, Locale::ZhCn) => {
+            let (month, day) = date.split_once('-').unwrap_or_default();
+            format!("{} 月 {} 日 {time}", month.trim_start_matches('0'), day.trim_start_matches('0'))
+        }
+        (_, Locale::EnUs) => format!("{date} {time}"),
+    }
 }
 
 fn cloud_view(linked: &LinkedCloudJob, followed: impl Fn(&CloudJobId) -> bool) -> CloudJobRowView {
@@ -214,5 +339,32 @@ fn schedule_label(schedule: &ScheduleSpec, locale: Locale) -> String {
             }
         }
         ScheduleSpec::OnceAt { at } => utc_label(at, true),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// When an automation is next and how long one runs, on the clock of the user.
+    #[test]
+    fn what_is_next_is_said_by_the_day_and_a_run_by_its_minutes() {
+        const HOUR: i64 = 3_600_000;
+        // Friday, 2026-12-18, 23:30 in Shanghai: the day after begins there half an hour later.
+        let now = UtcTimestamp::from_epoch_millis(1_797_607_800_000);
+        let wall = Wall { now, offset_minutes: 480 };
+        let next = |hours: i64, locale| {
+            next_label(UtcTimestamp::from_epoch_millis(now.epoch_millis() + hours * HOUR), wall, locale)
+        };
+        let said = |locale| [0, 1, 48, 24 * 6, 24 * 7, 24 * 20].map(|hours| next(hours, locale));
+        assert_eq!(
+            said(Locale::ZhCn),
+            ["今天 23:30", "明天 00:30", "周日 23:30", "周四 23:30", "12 月 25 日 23:30", "1 月 7 日 23:30"]
+        );
+        assert_eq!(
+            said(Locale::EnUs),
+            ["Today 23:30", "Tomorrow 00:30", "Sun 23:30", "Thu 23:30", "12-25 23:30", "01-07 23:30"]
+        );
+        assert_eq!([-5, 134_000, HOUR + 134_000].map(clock_text), ["00:00", "02:14", "1:02:14"]);
     }
 }

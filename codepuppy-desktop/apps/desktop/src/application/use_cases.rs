@@ -194,5 +194,6 @@ use_cases! {
     Workspace(WorkspaceScope, WorkspacePart, WorkspaceEffect): workspace, workspace_effect;
     /// Changes a chat of the sidebar, or takes in how the windows were arranged.
     Shell(ShellScope, ShellWindow, ShellEffect): shell, shell_effect;
-    DataClear(ClearScope, (), ClearDone): data_clear, clear_effect;
+    Palette(PaletteScope, PaletteWindow, PaletteEffect): palette, palette_effect;
+    DataClear(ClearScope, ClearWindow, ClearDone): data_clear, clear_effect;
 }

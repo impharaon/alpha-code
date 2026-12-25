@@ -11,6 +11,8 @@ mod fixtures;
 mod packages;
 #[path = "../support/production.rs"]
 mod production;
+#[path = "../support/rail.rs"]
+mod rail;
 #[path = "../support/desktop.rs"]
 mod support;
 #[path = "../support/wave2.rs"]
@@ -22,7 +24,7 @@ use codepuppy_contracts::entities::CanonicalDirectory;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_ui::host::{Env, Runtime};
 use codepuppy_ui::{DiffPress, Message, diff_part_key, list_item_key};
-use feature_workspace::TURN_KEY;
+use feature_workspace::{TURN_KEY, WorkspaceTab};
 use serde_json::{Value, json};
 
 use crate::entrypoints::*;
@@ -50,7 +52,7 @@ fn open_chat(world: &World, rt: &Runtime<WindowShell>, folder: &str, session: &s
 /// Shows the changes of the last turn.
 fn look(rt: &mut Runtime<WindowShell>) {
     go(rt, Surface::Workspace);
-    press(rt, "workspace/tab-turn");
+    rail::turn_to(rt, WorkspaceTab::Review);
 }
 
 /// The text of every row in view, by its place, but for that of the button of a whole file. The head of a
@@ -118,10 +120,10 @@ fn the_changes_of_a_turn_are_read_file_by_file_from_block_to_block_and_on_two_si
     );
     let (_host, mut rt) = window(&world, Some("site"));
     ready_to_chat(&world, &mut rt, "acct_review");
-    look(&mut rt);
-    let clean = Some(Message::WorkspaceTurnClean.key());
-    assert_eq!(says(&rt, "workspace/turn-state"), clean, "nothing was asked yet");
+    go(&mut rt, Surface::Workspace);
+    assert!(element(&rt, WorkspaceTab::Review.key()).is_none(), "a new chat changed nothing");
     go(&mut rt, Surface::Conversation);
+    let clean = Some(Message::WorkspaceTurnClean.key());
     let session = send(&world, &mut rt, "change the site");
     look(&mut rt);
     until(&mut rt, "that nothing changed yet", |rt| says(rt, "workspace/turn-state") == clean);
@@ -216,17 +218,9 @@ fn the_changes_of_a_turn_are_read_file_by_file_from_block_to_block_and_on_two_si
     assert_eq!(whole, [0, 9, 13]);
     press(&mut rt, &part(9, DiffPress::Whole));
     until(&mut rt, "the file", |rt| text_of(rt, "workspace/preview-text").as_deref() == Some("# 新\n"));
+    rail::turn_to(&mut rt, WorkspaceTab::Review);
     press(&mut rt, "workspace/turn-all");
     assert_eq!(texts(&rt), FILES);
-
-    // The list of files marks what the turn changed, and leads to its lines.
-    press(&mut rt, "workspace/tab-files");
-    until(&mut rt, "the files", |rt| offers(rt, "workspace/file", "new.md · Added").is_some());
-    choose(&mut rt, "workspace/file", "▸ src");
-    until(&mut rt, "the folder", |rt| offers(rt, "workspace/file", "  main.rs · Modified").is_some());
-    choose(&mut rt, "workspace/file", "  main.rs · Modified");
-    assert_eq!(texts(&rt)[..9], opened);
-    press(&mut rt, &part(0, DiffPress::Open));
 
     // The next turn has changes of its own.
     go(&mut rt, Surface::Conversation);

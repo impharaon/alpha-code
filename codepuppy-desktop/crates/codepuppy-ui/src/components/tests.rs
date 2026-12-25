@@ -18,6 +18,7 @@ mod overlays;
 mod patterns;
 mod preview;
 mod ranges;
+mod tabbed;
 mod tables;
 mod trees;
 

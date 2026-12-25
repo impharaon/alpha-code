@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// What the server does with one connection.
 #[derive(Clone, Debug)]
@@ -154,5 +154,19 @@ fn read_request(stream: &mut TcpStream) -> Received {
 /// A loopback port nothing listens on.
 pub(crate) fn closed_port() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-    listener.local_addr().expect("address").port()
+    let port = listener.local_addr().expect("address").port();
+    drop(listener);
+    until_closed(port);
+    port
+}
+
+/// Waits until `port` refuses, after its listener was closed. A program that another case is just starting has a
+/// copy of the listener until it runs: the port takes connections for that long, and nobody serves them.
+#[track_caller]
+pub(crate) fn until_closed(port: u16) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while TcpStream::connect(("127.0.0.1", port)).is_ok() {
+        assert!(Instant::now() < deadline, "port {port} still takes connections");
+        thread::sleep(Duration::from_millis(1));
+    }
 }

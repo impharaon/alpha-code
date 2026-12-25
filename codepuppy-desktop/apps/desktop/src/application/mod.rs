@@ -103,12 +103,13 @@ use self::background::ScheduleTicker;
 use self::cloud::{CloudEffect, CloudHost, CloudScope};
 use self::conversation::{ConversationEffect, ConversationScope, ConversationWindow, LeftChats, Unsent};
 use self::customization::{ExtensionsEffect, ExtensionsScope};
-use self::data_clear::{ClearDone, ClearScope};
+use self::data_clear::{ClearDone, ClearScope, ClearWindow};
 use self::engine_events::{EngineEffect, ServerScope};
 use self::extensions_host::{ConnectorFacts, CustomizationError, ExtensionsHost, ExtensionsView, LedgerRecovery};
 use self::kernel::{Kernel, LaneName};
 use self::models::{ModelsEffect, ModelsScope, ModelsStart, ModelsWindow};
 use self::pages::{Drawing, Place};
+use self::palette::{PaletteEffect, PaletteScope, PaletteWindow};
 use self::receipts::{Effects, Job, Scope, Settle, Standing};
 use self::settings::{SettingsEffect, SettingsScope, SettingsWindow};
 use self::shell::{ShellEffect, ShellScope, ShellWindow};
@@ -138,6 +139,7 @@ mod look_ups;
 pub(crate) mod memory_worker;
 mod models;
 pub(crate) mod pages;
+mod palette;
 mod receipts;
 mod settings;
 pub(crate) mod settings_writer;
@@ -159,7 +161,7 @@ pub(crate) use settings::WindowMemory;
 pub use sidecar_answers::{AdmittedAnswer, AskingEngine, SidecarAnswers};
 pub use startup::{BackgroundPlan, BackgroundResume};
 pub(crate) use use_cases::WindowParts;
-pub use workspace::{PreviewViewsPort, UserFiles, WorkspaceFacts};
+pub use workspace::{FolderLook, PreviewViewsPort, UserFiles, WorkspaceFacts};
 pub(crate) use workspace::{WorkspacePart, WorkspaceWindow};
 
 /// How long a pending browser sign-in stays valid: until it is used or replaced, like the
@@ -263,6 +265,8 @@ pub enum HostError {
     Busy(#[from] TaskSubmitError),
     #[error("the engine refused a prompt whose draft was replaced since: {0:?}")]
     PromptRefused(DefiniteSendError),
+    #[error("a file does not go along with a message: {0:?}")]
+    FileRefused(codepuppy_session::RefusedFile),
     #[error("the background worker ended before the action finished; whether it took effect is not known")]
     Interrupted,
     #[error("the custom endpoint document could not be saved")]
@@ -301,6 +305,7 @@ struct HostCore {
     cloud: CloudScope,
     workspace: WorkspaceScope,
     shell: ShellScope,
+    palette: PaletteScope,
     data_clear: ClearScope,
 }
 
@@ -333,6 +338,7 @@ impl DesktopHost {
             memory,
             app_state,
             wiper,
+            engine_database,
             web_surfaces,
             wallet_page,
             catalog_feed,
@@ -470,7 +476,8 @@ impl DesktopHost {
             cloud,
             workspace: WorkspaceScope::start(workspace, &fence),
             shell,
-            data_clear: ClearScope::start(wiper),
+            palette: PaletteScope::default(),
+            data_clear: ClearScope::start(wiper, engine_database),
         };
         if !is_staged {
             core.load_custom_providers();

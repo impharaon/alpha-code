@@ -21,33 +21,43 @@ mod packages;
 mod picture;
 #[path = "../support/production.rs"]
 mod production;
+#[path = "../support/rail.rs"]
+mod rail;
 #[path = "../support/desktop.rs"]
 mod support;
 #[path = "../support/wave2.rs"]
 mod wave2;
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use candidate::*;
 use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, ScheduleSpec};
-use codepuppy_contracts::entities::AutomationId;
+use codepuppy_contracts::entities::{AutomationId, InstallScope};
 use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
 use codepuppy_contracts::ports::ClockPort;
+use codepuppy_desktop::bindings::dialog::{CLEAR_CONFIRM_KEY, CONFIRM_KEY};
+use codepuppy_desktop::bindings::gone::GONE_KEY;
+use codepuppy_desktop::bindings::palette::PALETTE;
 use codepuppy_desktop::{DesktopHost, Surface, WALLET_SIZE, WindowShell};
-use codepuppy_ui::Locale;
-use codepuppy_ui::components::menu_item_key;
+use codepuppy_storage::packages_db::{DesiredState, PackageKey};
+use codepuppy_ui::components::{menu_item_key, palette_row_key};
 use codepuppy_ui::frame::ACCOUNT_KEY;
-use codepuppy_ui::host::{ElementInfo, Env, Runtime, write_png};
+use codepuppy_ui::host::{ElementInfo, Env, Key, Mods, Runtime, write_png};
+use codepuppy_ui::{Command, DiffPress, Locale, diff_part_key};
 use entrypoints::*;
 use feature_automation::FeatureAction as AutomationAction;
 use feature_conversation::{COMPOSER, TIER_BUTTON};
+use feature_workspace::{TURN_KEY, WorkspaceTab};
 use production::CountingKeys;
 use serde_json::json;
 use support::*;
 
-const PAGES: [&str; 26] = [
+/// `clear-credentials`, `clear-data` and `tooltip` are not among those of `shot.ts`: the released client asks the
+/// first two in a box of the system, which no page has.
+const PAGES: [&str; 42] = [
     "home",
     "chat",
     "composer",
@@ -73,8 +83,27 @@ const PAGES: [&str; 26] = [
     "models-key",
     "models-failed",
     "extensions",
+    "extensions-installed",
     "automations",
+    "chat-menu",
+    "rename",
+    "delete",
+    "search",
+    "search-found",
+    "gone",
+    "zoomed",
+    "files",
+    "changes",
+    "terminal",
+    "preview",
+    "code",
+    "clear-credentials",
+    "clear-data",
+    "tooltip",
 ];
+
+/// The pages of the rail, beside a chat whose model changed two files.
+const RAIL_PAGES: [&str; 5] = ["files", "changes", "terminal", "preview", "code"];
 
 /// The size of a new window of the released client.
 const SIZE: (f32, f32) = (1280.0, 800.0);
@@ -108,6 +137,61 @@ const DEEPSEEK: (&str, &str) = ("api.deepseek.com", "sk-first-0001");
 const GATEWAY: (&str, &str) = ("llm.example.com", "sk-own-0002");
 /// The pages with a key of the user and an endpoint of theirs.
 const KEYED: [&str; 4] = ["models-keys", "models-refused", "models-more", "models-key"];
+/// What the model changed in `src/summary.ts`: a line begins with ` `, `-` or `+`. It and the files are those of
+/// `packages/ui-mac/test-visual/released/rail.ts`.
+const SUMMARY: &str = r#" import { readFileSync } from "node:fs"
+ 
+ const FILES = ["notes.txt", "todo.txt"]
+ 
+ /** 一份文件里的每一行,空行不算。 */
+ function linesOf(name: string) {
+   return readFileSync(name, "utf8")
+     .split("\n")
+     .map((line) => line.trim())
+     .filter((line) => line !== "")
+ }
+ 
+ /** 把几份文件合成一段话。 */
+-export function summary() {
+-  return FILES.flatMap(linesOf).join(",")
++export function summary(names = FILES) {
++  const said = names.flatMap(linesOf)
++  return `这周做了 ${said.length} 件事:${said.join(";")}。`
+ }
+ 
+ if (import.meta.main) {
+   console.log(summary())
+ }
+"#;
+const REPORT: &str = r##"# 本周周报
+
+这周做了**三件事**：
+
+- 原生窗口已经画出来
+- 输入法可以组字
+- 明暗两种外观都看过
+
+## 下周
+
+| 事情 | 谁 | 哪天 |
+| --- | --- | --- |
+| 右栏照正式版改 | 小王 | 周三 |
+| 写验收记录 | 小李 | 周五 |
+
+> 数字以周五下班前为准。
+
+```ts
+import { summary } from "./src/summary"
+```
+"##;
+const REPORT_NAME: &str = "周报.md";
+const LONG_NAME: &str = "2026-12-第四周-产品与研发联合周报-终稿-已核对-请勿修改.md";
+
+/// The lines of [`SUMMARY`] that were there before (`-`) or are there now (`+`).
+fn summary(side: char) -> String {
+    let lines = SUMMARY.lines().filter(|line| line.starts_with([' ', side]));
+    lines.map(|line| format!("{}\n", &line[1..])).collect()
+}
 
 fn main() {
     let words: Vec<String> = std::env::args().skip(1).collect();
@@ -119,7 +203,12 @@ fn main() {
     let home = TempRoot::new("page", BuildChannel::Dev);
     std::fs::create_dir_all(home.path.join("data")).unwrap();
     let folder = home.path.canonicalize().unwrap();
+    let is_of_rail = RAIL_PAGES.contains(&page.as_str());
     write(&folder.join("weekly-report/notes.txt"), "原生窗口\n".as_bytes());
+    if is_of_rail {
+        let files = [("docs/模板.md", "# 模板\n"), ("src/summary.ts", &summary('-')), (LONG_NAME, "# 联合周报\n")];
+        repository(&folder.join("weekly-report"), &files);
+    }
     let at = |name: &str| TempRoot::borrowed(folder.join(name), BuildChannel::Dev);
     let world = World::over(at("data"), at("weekly-report"), CountingKeys::kept_in(folder.join("key-store")));
     // The time zone of the released side.
@@ -136,7 +225,9 @@ fn main() {
     app.begins(look == "dark", page);
     app.shows(page);
     // The pointer goes where nothing answers to it, and what it left has the time to fade.
-    app.rt.pointer_move(SIZE.0 / 2.0, 2.0);
+    if page != "tooltip" {
+        app.rt.pointer_move(SIZE.0 / 2.0, 2.0);
+    }
     for _ in 0..30 {
         app.rt.frame(1.0 / 30.0);
     }
@@ -268,10 +359,10 @@ impl App<'_> {
     fn begins(&mut self, dark: bool, page: &str) {
         fill(&mut self.rt, "workspace/folder-input", self.machine.world.directory().as_str());
         self.press("workspace/open-folder");
-        self.until("the folder", |rt| offers(rt, "workspace/file", "notes.txt").is_some());
+        self.until("the folder", |rt| rail::lists(rt, "notes.txt"));
         go(&mut self.rt, Surface::Settings);
         self.press("settings/tab-appearance");
-        self.press(if dark { "settings/theme-option#2" } else { "settings/theme-option#1" });
+        self.press(if dark { "settings/theme#1" } else { "settings/theme#0" });
         self.press("settings/tab-general");
         go(&mut self.rt, Surface::Account);
         sign_in(&self.machine.world, &mut self.rt, "account/sign-in", "acct_screen");
@@ -336,8 +427,44 @@ impl App<'_> {
                 self.press("customization/refresh");
                 self.until("the catalog", |rt| !entries(rt, "customization/catalog").is_empty());
             }
+            "extensions-installed" => {
+                self.installs();
+                go(&mut self.rt, Surface::Customization);
+                self.until("the packages", |rt| says(rt, "开发工具包") && !says(rt, "正在生效"));
+            }
+            "automations" => self.automates(),
+            "chat-menu" => self.chat_menu(None),
+            "rename" => self.chat_menu(Some("重命名")),
+            "delete" => self.chat_menu(Some("删除")),
+            "gone" => self.goes_back_to_a_deleted_chat(),
+            "clear-credentials" | "clear-data" => {
+                go(&mut self.rt, Surface::Settings);
+                self.press(&format!("settings/{page}"));
+                self.until("the question", |rt| element(rt, CLEAR_CONFIRM_KEY).is_some());
+                self.until("how much it is", |rt| page == "clear-credentials" || says(rt, "将删除约"));
+            }
+            "tooltip" => {
+                let (x, y) = self.rt.find(Surface::Conversation.tab_key()).unwrap();
+                self.rt.pointer_move(x, y);
+                for _ in 0..90 {
+                    self.rt.frame(1.0 / 60.0);
+                }
+            }
+            "zoomed" => {
+                self.chats();
+                key(&mut self.rt, Key::Command('='), Mods::CMD);
+            }
+            "search" | "search-found" => {
+                self.chats();
+                key(&mut self.rt, Key::Command('k'), Mods::CMD);
+                if page == "search-found" {
+                    type_text(&mut self.rt, "notes");
+                    let found = palette_row_key(PALETTE, 0);
+                    self.until("the file", |rt| label_of(rt, &found).is_some_and(|name| name.starts_with("notes.txt")));
+                }
+            }
             _ if page.starts_with("models") => self.brings_providers(page),
-            _ => self.automates(),
+            _ => self.looks_beside(page),
         }
     }
 
@@ -363,6 +490,72 @@ impl App<'_> {
             }
             _ => {}
         }
+    }
+
+    /// Opens the menu of the chat in the sidebar, and presses the entry `words` in it.
+    fn chat_menu(&mut self, words: Option<&str>) {
+        self.chats();
+        self.opens_chat_menu(words);
+    }
+
+    fn opens_chat_menu(&mut self, words: Option<&str>) {
+        let named = |rt: &Runtime<WindowShell>, words: &str| {
+            let named = |info: &ElementInfo| info.accessible_name.as_deref() == Some(words);
+            rt.elements().into_iter().find(named).and_then(|info| info.key)
+        };
+        self.until("the chat in the list", |rt| named(rt, "对话操作").is_some());
+        let menu = named(&self.rt, "对话操作").unwrap();
+        press_only(&mut self.rt, &menu);
+        refresh(&mut self.rt);
+        if let Some(words) = words {
+            let entry = named(&self.rt, words).unwrap();
+            press_only(&mut self.rt, &entry);
+            refresh(&mut self.rt);
+        }
+    }
+
+    /// The chat is deleted from another one, and the window goes back to it.
+    fn goes_back_to_a_deleted_chat(&mut self) {
+        self.chats();
+        key(&mut self.rt, Key::Command('n'), Mods::CMD);
+        self.opens_chat_menu(Some("删除"));
+        self.press(CONFIRM_KEY);
+        self.until("the dialog is gone", |rt| element(rt, CONFIRM_KEY).is_none());
+        self.host().run_command(id_of(&self.rt), Command::GoBack).unwrap();
+        self.until("the page of a chat that is gone", |rt| element(rt, GONE_KEY).is_some());
+    }
+
+    /// One of [`RAIL_PAGES`].
+    fn looks_beside(&mut self, page: &str) {
+        let folder = self.machine.world.directory();
+        for (id, name, text) in [("call_2", "src/summary.ts", &*summary('+')), ("call_3", REPORT_NAME, REPORT)] {
+            let input = json!({ "path": format!("{}/{name}", folder.as_str()), "content": text });
+            self.machine.gateway.calls_next(id, "write", &input);
+        }
+        self.machine.gateway.says_next(ANSWER);
+        fill(&mut self.rt, COMPOSER, ASKED);
+        self.press("conversation/send");
+        self.until("the answer", |rt| says(rt, "输入法可以组字") && element(rt, "conversation/stop").is_none());
+        go(&mut self.rt, Surface::Workspace);
+        match page {
+            "changes" => {
+                rail::turn_to(&mut self.rt, WorkspaceTab::Review);
+                self.until("the changes", |rt| says(rt, "summary.ts"));
+                self.press(&diff_part_key(TURN_KEY, 0, DiffPress::Open));
+            }
+            "terminal" => {
+                terminal(&mut self.rt);
+                told(&mut self.rt, "clear && git status --short", |line| line.contains(REPORT_NAME));
+                told(&mut self.rt, "ls", |line| line.starts_with("notes.txt"));
+            }
+            "preview" => rail::enter(&mut self.rt, REPORT_NAME),
+            "code" => {
+                rail::enter(&mut self.rt, "src");
+                rail::enter(&mut self.rt, "summary.ts");
+            }
+            _ => rail::finds(&mut self.rt, REPORT_NAME),
+        }
+        settle_writes(&mut self.rt);
     }
 
     /// The question of the user, for which the model wants to run a command first.
@@ -439,6 +632,26 @@ impl App<'_> {
         held.release(1);
         world.platform.state().service_answers = None;
         self.until("the answer", |rt| host_of(rt).pending_background_jobs() == 0);
+    }
+
+    /// Three packages, one of them switched off.
+    fn installs(&mut self) {
+        let mut loaded = HashMap::new();
+        for (id, name, is_on) in
+            [("video", "音视频", true), ("github", "GitHub", true), ("dev-kit", "开发工具包", false)]
+        {
+            let mut package = packages::definition(id);
+            package["id"] = json!(format!("package:{id}"));
+            package["presentation"]["locales"]["zh"]["displayName"] = json!(name);
+            let mut install = packages::install(&package, false, false);
+            if !is_on {
+                install.desired_state = DesiredState::Disabled;
+            }
+            self.host().install_package(&install).unwrap();
+            let key = PackageKey { id: install.package_id, scope: InstallScope::Global };
+            loaded.insert(key, packages::content(&package));
+        }
+        self.host().extensions_loaded(loaded);
     }
 
     /// Two automations, one of them paused, and a run of the other that has ended.

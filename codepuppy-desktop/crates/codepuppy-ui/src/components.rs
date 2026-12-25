@@ -95,6 +95,7 @@ mod markdown;
 mod menu;
 mod notice;
 mod page;
+mod palette;
 mod popup;
 mod preview;
 mod process;
@@ -102,6 +103,7 @@ mod range;
 mod select;
 mod settings;
 mod status;
+mod tabbed;
 mod table;
 mod tabs;
 mod toast;
@@ -121,12 +123,14 @@ pub use draw::{Mark, Picture, overlay_layer};
 pub use field::{InlineEdit, SearchField, TextArea, TextField, clear_key};
 pub use form::{Fieldset, Form, FormField};
 pub use item::{Chosen, Item, ListKey};
-pub use keys::{KeyHints, ShortcutField};
+pub use keys::{KeyHints, ShortcutField, shortcut_word};
 pub use layout::{Align, Divider, Glyph, Ink, Justify, LogoSize, Spacer, Stack, Text, TextSize, Weight};
 pub use markdown::{Markdown, markdown_link};
 pub use menu::{ContextMenu, Menu, MenuEntry, MenuItem, menu_item_key};
 pub use notice::{Banner, EmptyState, FilterBar, FilterChip, InlineNotice, Phase, async_boundary};
 pub use page::{Breadcrumb, Crumb, PageScaffold};
+pub use palette::rank::{PaletteGroup, PaletteItem, moved, ranked};
+pub use palette::{CommandPalette, PaletteSends, PaletteState, palette_row_key};
 pub use popup::{Place, Popover, Tooltip, Trigger, popup_key};
 pub use preview::{
     FileAction, PreviewCard, PreviewFrame, PreviewLoading, PreviewPicture, RailEmpty, RailPage, cancel_key, file_menu,
@@ -138,6 +142,7 @@ pub use settings::{SaveStatus, SettingGroup, SettingGroupBody, SettingRow};
 pub use status::{
     Figure, Loader, Meter, MeterLook, MeterPart, Skeleton, StackedMeter, Status, StatusLook, StatusMark, UploadRing,
 };
+pub use tabbed::{TabbedPage, TerminalTabs, panel_key};
 pub use table::{DataCell, DataColumn, DataTable, SortBy};
 pub use tabs::{Segmented, Tabs, close_key};
 pub use toast::{Toast, ToastLook, Toasts};
@@ -149,6 +154,7 @@ pub(crate) use draw::{Draw, Host};
 pub(crate) use field::field_frame;
 pub(crate) use memory::Memory;
 pub(crate) use select::listbox_option;
+pub(crate) use tabbed::run_dot;
 
 /// The key of a component: written in the page, or put together for one of many.
 pub type NodeKey = Cow<'static, str>;
@@ -349,13 +355,13 @@ pub struct OtherNode;
 
 components! {
     AlertDialog, ApprovalDockCard, ApprovalProvenance, ApprovalTarget, Avatar, Badge, Banner, BarChart, Breadcrumb,
-    Button, CatalogCard, ChangesHead, Checkbox, CodeView, CollapsibleGroup, ConsentDialog, ContextMenu, DataTable,
-    Dialog, DirectoryRow, Divider, EmptyState, EntityDetailHeader, Fieldset, Figure, FilterBar, FilterChip, Form,
-    FormField, Glyph, IconButton, InlineEdit, InlineNotice, KeyHints, KeyValueCard, KeyValueList, Loader, Markdown,
-    Menu, Meter, NumberStepper, PageScaffold, Popover, Pressable, PreviewCard, PreviewFrame, PreviewLoading,
+    Button, CatalogCard, ChangesHead, Checkbox, CodeView, CollapsibleGroup, CommandPalette, ConsentDialog, ContextMenu,
+    DataTable, Dialog, DirectoryRow, Divider, EmptyState, EntityDetailHeader, Fieldset, Figure, FilterBar, FilterChip,
+    Form, FormField, Glyph, IconButton, InlineEdit, InlineNotice, KeyHints, KeyValueCard, KeyValueList, Loader,
+    Markdown, Menu, Meter, NumberStepper, PageScaffold, Popover, Pressable, PreviewCard, PreviewFrame, PreviewLoading,
     PreviewPicture, RadioGroup, RailEmpty, RiskTag, SearchField, Segmented, Select, SettingGroup, SettingRow, Sheet,
-    ShortcutField, Skeleton, Slider, Spacer, Sparkline, Stack, StackedMeter, StatusMark, StepProcessRow, Switch, Tabs,
-    Text, TextArea, TextField, Toasts, Tooltip, Tree, UploadRing,
+    ShortcutField, Skeleton, Slider, Spacer, Sparkline, Stack, StackedMeter, StatusMark, StepProcessRow, Switch,
+    TabbedPage, Tabs, TerminalTabs, Text, TextArea, TextField, Toasts, Tooltip, Tree, UploadRing,
 }
 
 /// Nodes of a page from components and nodes alike: `nodes![Text::new(..), Button::new(..)]`.

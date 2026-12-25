@@ -1,6 +1,6 @@
 //! The frame of a window, as the released client has it (`design-system/spatial/app-shell.tsx`): the title
 //! bar with the buttons of the operating system in it, the narrow bar with the modes at the left, and one
-//! raised surface with the sidebar, the page and the right rail; notices and one dialog above everything.
+//! raised surface with the sidebar, the page and the right rail; notices above everything.
 //!
 //! The frame decides nothing. The application gives it a tree for every named place that has one, and hears
 //! of a press on the frame itself as a [`FrameIntent`]. How wide the columns are and which of them fit is
@@ -9,12 +9,13 @@
 use std::rc::Rc;
 
 use rune::{
-    Color, Cursor, Drag, El, Key, KeyEvent, Mods, Phase, ScrollSpec, Shadow, TextStyle, Tx, col, el, icon, row, text,
+    Color, Cursor, Drag, El, Key, KeyEvent, Mods, Phase, ScrollSpec, Shadow, Side, TextStyle, Tx, col, el, icon, row,
+    text,
 };
 
 use crate::Role;
 use crate::columns::{Column, MODE_BAR_WIDTH, RAIL_MIN_WIDTH, SIDEBAR_MIN_WIDTH};
-use crate::components::overlay_layer;
+use crate::components::{keys::caps, overlay_layer};
 use crate::icons::IconName;
 use crate::theme::{ColorMode, DesktopTheme, Swatch};
 use crate::widgets::control_label;
@@ -40,8 +41,6 @@ pub const RAIL_KEY: &str = "app/rail";
 pub const NOTICES_KEY: &str = "app/notices";
 /// Key of the button that closes the notice there.
 pub const NOTICE_CLOSE_KEY: &str = "app/notice-close";
-/// Key of the place for a dialog.
-pub const DIALOG_KEY: &str = "app/dialog";
 /// Key of the line that sizes the sidebar, and of the one that sizes the rail.
 pub const SIDEBAR_EDGE_KEY: &str = "app/sidebar-edge";
 pub const RAIL_EDGE_KEY: &str = "app/rail-edge";
@@ -67,7 +66,6 @@ pub(crate) struct Colours {
     pub(crate) hover: Swatch,
     pub(crate) selected: Swatch,
     pub(crate) active: Swatch,
-    scrim: Swatch,
     count: Swatch,
 }
 
@@ -78,7 +76,6 @@ const LIGHT: Colours = Colours {
     hover: Swatch::rgba(0x0909_0b0a),
     selected: Swatch::rgba(0x0909_0b0f),
     active: Swatch::rgba(0x0909_0b12),
-    scrim: Swatch::rgba(0x0909_0b66),
     count: Swatch::opaque(0xdc2626),
 };
 
@@ -89,7 +86,6 @@ const DARK: Colours = Colours {
     hover: Swatch::rgba(0xffff_ff0d),
     selected: Swatch::rgba(0xffff_ff14),
     active: Swatch::rgba(0xffff_ff17),
-    scrim: Swatch::rgba(0x0000_0099),
     count: Swatch::opaque(0xdc2626),
 };
 
@@ -108,8 +104,8 @@ pub struct ModeButton<'a> {
     pub label: &'a str,
     /// Its shortcut, as the user sees it.
     pub shortcut: Option<String>,
-    /// How many things of the mode want a look.
-    pub count: usize,
+    /// How many things of the mode want a look, and what is said of them.
+    pub attention: Option<(usize, String)>,
     pub is_selected: bool,
     /// It stands at the lower end of the bar.
     pub is_last: bool,
@@ -132,8 +128,6 @@ pub enum FrameIntent {
     Resized(Column, f32),
     /// Closed the notice.
     NoticeClosed,
-    /// Pressed Escape in the dialog or a place outside it.
-    DialogLeft,
 }
 
 /// The page of a window. Pages with different keys keep their own place while they are away.
@@ -142,6 +136,8 @@ pub struct PageSlot<'a> {
     pub body: El,
     /// It is drawn on the grey of the settings.
     pub is_subtle: bool,
+    /// It has the whole place and sets its margins itself.
+    pub is_whole: bool,
 }
 
 /// A column beside the page.
@@ -181,9 +177,11 @@ pub struct WindowFrame<'a> {
     pub rail_toggle: Option<RailToggle<'a>>,
     pub sidebar: Option<ColumnSlot<'a>>,
     pub page: PageSlot<'a>,
+    /// It fills the height it has, and scrolls by itself.
     pub rail: Option<ColumnSlot<'a>>,
     pub notice: Option<NoticeSlot<'a>>,
-    pub dialog: Option<El>,
+    /// What stands over all of it and takes no room: dialogs and toasts.
+    pub over: Vec<El>,
 }
 
 /// A window for one page and nothing beside it. It has the frame of the system.
@@ -238,15 +236,7 @@ where
             .w(rail.width)
             .h_full()
             .border_sides([0.0, 0.0, 0.0, 1.0], colours.divider.color())
-            .child(
-                col()
-                    .key(viewport_key(RAIL_KEY, ""))
-                    .w_full()
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .scroll(ScrollSpec::default())
-                    .child(col().w_full().padding(theme.space(3)).child(rail.body)),
-            )
+            .child(col().w_full().grow(1.0).min_h(0.0).child(rail.body))
             .child(edge);
         surface = surface.child(handing_on(column, rail.focus_return));
     }
@@ -280,11 +270,8 @@ where
             .child(close);
         window = window.child(handing_on(corner, notice.focus_return));
     }
-    if let Some(dialog) = frame.dialog {
-        window = window.child(dialog_layer(dialog, colours, theme, &on_intent));
-    }
     // The menus, dialogs and toasts of the components are drawn over all of it.
-    window.child(overlay_layer())
+    window.children(frame.over).child(overlay_layer())
 }
 
 /// `place`, which leaves the focus it has to the control keyed `key` when it goes away.
@@ -300,7 +287,7 @@ fn shadow() -> Shadow {
 }
 
 /// Key of what scrolls in the place keyed `place` while it shows `content`.
-fn viewport_key(place: &str, content: &str) -> String {
+pub(crate) fn viewport_key(place: &str, content: &str) -> String {
     if content.is_empty() { format!("{place}/viewport") } else { format!("{place}/{content}") }
 }
 
@@ -383,16 +370,17 @@ where
 {
     let (colours, palette) = (colours(theme), theme.palette);
     let (on_intent, key) = (Rc::clone(on_intent), mode.key);
-    let help = match &mode.shortcut {
-        Some(shortcut) => format!("{} {shortcut}", mode.label),
+    let ink = if mode.is_selected { palette.text_primary } else { palette.text_secondary };
+    let name = match &mode.attention {
+        Some((_, words)) => format!("{} · {words}", mode.label),
         None => mode.label.to_owned(),
     };
-    let ink = if mode.is_selected { palette.text_primary } else { palette.text_secondary };
     let button = el()
         .key(key)
         .role(Role::Button.aria())
-        .label(mode.label)
-        .help(help)
+        .label(name.clone())
+        .help(name)
+        .help_side(Side::Right)
         .focusable(true)
         .press_on_return()
         .a11y_selected(mode.is_selected)
@@ -401,15 +389,17 @@ where
         .center()
         .child(icon(mode.icon.drawing(18.0), 18.0).color(ink.color()))
         .on_press(move |state: &mut S| on_intent(state, FrameIntent::Pressed(key)));
+    let button = match &mode.shortcut {
+        Some(shortcut) => button.help_keys(caps(shortcut)),
+        None => button,
+    };
     let button = if mode.is_selected {
         button.fill(palette.canvas.color()).border(1.0, colours.divider.color())
     } else {
         button.hover_fill(colours.hover.color())
     };
-    if mode.count == 0 {
-        return button;
-    }
-    let count = control_label(&mode.count.to_string(), theme.typography.strong(9.5), Swatch::opaque(0xffffff));
+    let Some((count, _)) = &mode.attention else { return button };
+    let count = control_label(&count.to_string(), theme.typography.strong(9.5), Swatch::opaque(0xffffff));
     let badge = el().pin(None, Some(1.0), Some(0.0), None).h(14.0).min_w(14.0).px(3.0).radius(7.0).center();
     button.child(badge.fill(colours.count.color()).child(count))
 }
@@ -417,6 +407,8 @@ where
 fn page(page: PageSlot<'_>, theme: &DesktopTheme) -> El {
     let place = col().key(BODY_KEY).role("main").grow(1.0).min_w(0.0).h_full();
     let place = if page.is_subtle { place.fill(colours(theme).subtle.color()) } else { place };
+    let body = col().w_full();
+    let body = if page.is_whole { body } else { body.max_w(PAGE_WIDTH).px(40.0).pt(32.0).pb(48.0) };
     place.child(
         col()
             .key(viewport_key(BODY_KEY, page.key))
@@ -425,7 +417,7 @@ fn page(page: PageSlot<'_>, theme: &DesktopTheme) -> El {
             .min_h(0.0)
             .items_center()
             .scroll(ScrollSpec::default())
-            .child(col().w_full().max_w(PAGE_WIDTH).px(40.0).pt(32.0).pb(48.0).child(page.body)),
+            .child(body.child(page.body)),
     )
 }
 
@@ -462,26 +454,6 @@ where
             from_key(state, FrameIntent::Resized(column, width + grows * step));
             true
         })
-}
-
-fn dialog_layer<S, F>(dialog: El, colours: &Colours, theme: &DesktopTheme, on_intent: &Rc<F>) -> El
-where
-    S: 'static,
-    F: Fn(&mut S, FrameIntent) + 'static,
-{
-    let on_intent = Rc::clone(on_intent);
-    let card = col()
-        .key(DIALOG_KEY)
-        .role("dialog")
-        .w(420.0)
-        .max_w_full()
-        .padding(theme.space(5))
-        .radius(SURFACE_RADIUS)
-        .fill(colours.raised.color())
-        .box_shadow(shadow())
-        .child(dialog)
-        .modal(true, move |state: &mut S| on_intent(state, FrameIntent::DialogLeft));
-    col().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().fill(colours.scrim.color()).child(card)
 }
 
 /// A button that is only an icon, read as `label`.

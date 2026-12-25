@@ -399,8 +399,11 @@ fn write_cookies(store: &Object) {
 /// Removes the storage `store` and waits until it is gone for good: what is there by now at once, and what was
 /// written meanwhile when nobody writes any more. Never from the main thread, which does it. Returns
 /// whether the disk shows nothing of it and nobody can change that: without an application nobody removes what
-/// another run left there.
+/// another run left there, and what the system has in another home than ours stays there ([`storage`]).
 pub(super) fn remove_store(store: StoreId) -> bool {
+    if storage().is_none() {
+        return false;
+    }
     match APPLICATION.load(Ordering::Acquire) {
         RUNS if is_main_thread() => return false,
         RUNS => {}
@@ -468,7 +471,9 @@ pub(super) fn stores() -> io::Result<Vec<(StoreId, PathBuf)>> {
 }
 
 /// The folder with every storage of this application: the system names it after the bundle or, for a program
-/// without one, after the process.
+/// without one, after the process. The system has it in the home of the account, whatever home this process
+/// was given. Where that is another one, what lies there is of another installation: it is not named here, so
+/// nobody lists or removes it.
 pub(super) fn storage() -> Option<PathBuf> {
     autoreleasepool(|| {
         // SAFETY: what is asked is an object or null, messages to null answer null, and all of it may be
@@ -482,14 +487,25 @@ pub(super) fn storage() -> Option<PathBuf> {
             }
             (read(NSHomeDirectory()), name)
         };
-        (!home.is_empty() && !name.is_empty()).then(|| PathBuf::from(home).join("Library/WebKit").join(name))
+        let is_own = !name.is_empty() && is_home_of_this_process(Path::new(&home));
+        is_own.then(|| PathBuf::from(home).join("Library/WebKit").join(name))
     })
+}
+
+/// Whether `home` is the home this process was given, however the two are spelled.
+fn is_home_of_this_process(home: &Path) -> bool {
+    let Ok(given) = crate::data_root::user_home() else { return false };
+    let [given, home] = [&given, home].map(fs::canonicalize);
+    given.is_ok_and(|given| home.is_ok_and(|home| home == given))
 }
 
 fn remove(store: StoreId, done: mpsc::Sender<bool>) {
     let removed = RcBlock::<dyn Fn(*mut AnyObject)>::new(move |error: *mut AnyObject| {
         done.send(error.is_null()).ok();
     });
+    // The system crashes when it removes a storage before anything of its web view was made. This makes some of
+    // it, and it is not needed for longer.
+    drop(new(c"WKWebViewConfiguration"));
     if let (Some(stores), Some(id)) = (class(c"WKWebsiteDataStore"), uuid(store)) {
         // SAFETY: the profile that has storage needs the class method. The block lives until it was called.
         unsafe { msg_send![stores, removeDataStoreForIdentifier: id.as_ptr(), completionHandler: removed.as_ptr()] }

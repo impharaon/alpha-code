@@ -59,6 +59,12 @@ impl NativeSlots {
         self.memory.hear_paste(handler);
     }
 
+    /// Whether a menu or another popup is open in the window. It is drawn under the views in the places, so
+    /// they give way meanwhile.
+    pub fn has_popup(&self) -> bool {
+        self.memory.has_popup()
+    }
+
     pub(crate) fn memory(&self) -> Memory {
         self.memory.clone()
     }

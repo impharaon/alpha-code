@@ -12,6 +12,10 @@
 use codepuppy_contracts::entities::{AutomationId, AutomationRunId, CloudJobId};
 use codepuppy_ui::{Choice, ChoiceLabel, Command, Message, Node, Tone, UiIntent};
 
+mod side;
+
+pub use side::{SideList, SideView, TaskFilter, TaskRow};
+
 const TASKS_KEY: &str = "automation/tasks";
 /// Every task in the list shares this choice key; the renderer numbers the rows.
 const TASK_CHOICE_KEY: &str = "automation/task";

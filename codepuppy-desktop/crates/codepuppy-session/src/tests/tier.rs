@@ -164,7 +164,8 @@ fn a_prompt_on_its_way_keeps_the_tier_it_was_sent_with_and_the_choice_made_since
     choose(&mut sessions, &chat, PermissionTier::FullUnsandboxed);
     let record = &sessions.snapshot().submissions[&submission.message_id];
     assert_eq!(record.submission.agent.as_deref(), Some(READONLY_AGENT));
-    let sent = sessions.settle_prompt_submission(&submission.message_id, send_prepared(&engine, &submission)).unwrap();
+    let sent =
+        sessions.settle_prompt_submission(&submission.message_id, send_prepared(&engine, &submission, None)).unwrap();
     let SubmitOutcome::Admitted { session_id: Some(started), draft_cleared: true, .. } = sent else {
         panic!("the choice is no edit of the text that was sent: {sent:?}")
     };

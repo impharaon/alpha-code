@@ -538,14 +538,6 @@ pub fn show_models(rt: &mut Runtime<WindowShell>) {
     refresh(rt);
 }
 
-/// Shows the addresses of the services in the settings, which no entry leads to: a link does.
-pub fn show_addresses(rt: &mut Runtime<WindowShell>) {
-    host_of(rt).ingest_deep_link("codepuppy://settings?section=account").unwrap();
-    refresh(rt);
-    refresh(rt);
-    assert!(element(rt, "settings/endpoint-web").is_some(), "the addresses are not shown");
-}
-
 /// Presses the option `text` of the drop-down `select`.
 pub fn pick_option(rt: &mut Runtime<WindowShell>, select: &str, text: &str) {
     press_only(rt, select);
@@ -676,9 +668,9 @@ pub const APPEARANCE_CONTROLS: [&str; 11] = [
     "settings/font-terminal",
     "settings/fonts-apply",
     "settings/fonts-reset",
-    "settings/theme-option#0",
-    "settings/theme-option#1",
-    "settings/theme-option#2",
+    "settings/theme#0",
+    "settings/theme#1",
+    "settings/theme#2",
 ];
 
 /// The `keys` that are not wholly inside the part of the window they are drawn in.
@@ -725,9 +717,14 @@ pub fn assert_accessible(rt: &Runtime<WindowShell>) {
         let name = info.label.as_ref().or(info.accessible_name.as_ref());
         name.is_none_or(|name| name.trim().is_empty())
     };
-    let asked = |info: &ElementInfo| info.focusable || INTERACTIVE.contains(&info.role);
-    let nameless = rt.elements().into_iter().filter(|info| asked(info) && nameless(info));
-    let nameless: Vec<_> = nameless.map(|info| (info.key, info.role)).collect();
+    let elements = rt.elements();
+    // The box of a text has the keyboard and puts the reader on the text itself, which has its key.
+    let is_text = |info: &ElementInfo| info.role == "textbox" && !nameless(info);
+    let texts: Vec<_> = elements.iter().filter(|info| is_text(info)).filter_map(|info| info.key.clone()).collect();
+    let is_box = |info: &ElementInfo| info.role == "group" && info.key.as_ref().is_some_and(|key| texts.contains(key));
+    let asked = |info: &ElementInfo| (info.focusable && !is_box(info)) || INTERACTIVE.contains(&info.role);
+    let nameless = elements.iter().filter(|info| asked(info) && nameless(info));
+    let nameless: Vec<_> = nameless.map(|info| (&info.key, info.role)).collect();
     assert_eq!(nameless, [], "without an accessible name");
 }
 

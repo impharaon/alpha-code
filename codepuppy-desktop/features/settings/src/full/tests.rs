@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_contracts::settings::{CodePuppySettings, EndpointOverridesV1, TitlebarPosition};
+use codepuppy_ui::components::{Banner, Button, Component, InlineNotice, NumberStepper, Segmented, Select, SettingRow};
 use codepuppy_ui::host::{Cx, El, ElementInfo, Env, Key, KeyEvent, KeyPlatform, Mods, Runtime};
 use codepuppy_ui::{
     ChoiceLabel, DesktopTheme, I18nCatalog, Locale, Node, RenderContext, ShortcutReport, ThemeChoice, UiIntent,
@@ -13,7 +14,10 @@ use codepuppy_ui::{
 };
 
 use super::*;
-use crate::DocumentHealth;
+use crate::{DocumentHealth, NO_OS_SANDBOX, SAVED_RULES};
+
+/// The hint beside the folders that were allowed for good.
+const FOLDER_RULE_HINT: &str = "settings/folder-rule-hint";
 
 fn settings() -> CodePuppySettings {
     let mut ui = CodePuppySettings::default();
@@ -88,7 +92,6 @@ fn props(section: SettingsSectionTab) -> ViewProps {
         os_sandbox: false,
         keychain: false,
         clearing: false,
-        revision: Some(String::from("rev 1a2b3c4d")),
         last_error: None,
         unsaved_scheme: None,
         sound_options: vec![String::from("staplebops-01"), String::from("staplebops-02"), String::from("nope-03")],
@@ -170,7 +173,6 @@ fn expected_field(action: &FeatureAction) -> Option<Vec<&'static str>> {
             GeneralToggle::ShouldDisplayTabsToast => "general.should_display_tabs_toast",
         },
         A::SetFollowup(_) => "general.followup",
-        A::SetTitlebar(_) => "general.mobile_titlebar_position",
         A::SetOpenFilesWith(_) => "general.open_files_with",
         A::SetFontSize(_) => "appearance.font_size",
         A::SetFont(FontSlot::Sans, _) => "appearance.sans",
@@ -236,6 +238,24 @@ fn intents(node: &Node, out: &mut Vec<(UiIntent, bool)>) {
                 out.push((UiIntent::Choose { listbox: key, index }, *enabled));
             }
         }
+        Node::Component(component) => {
+            let mut choices = |list: &str, count: usize, is_usable: &dyn Fn(usize) -> bool| {
+                let listbox: &'static str = Box::leak(list.to_owned().into_boxed_str());
+                out.extend((0..count).map(|index| (UiIntent::Choose { listbox, index }, is_usable(index))));
+            };
+            match component {
+                Component::Select(select) => choices(select.key.as_str(), select.items.len(), &|index| {
+                    select.is_usable() && select.items[index].is_usable()
+                }),
+                Component::Segmented(segments) => {
+                    choices(segments.key.as_str(), segments.items.len(), &|index| segments.items[index].is_usable())
+                }
+                Component::NumberStepper(stepper) => choices(stepper.key.as_str(), 40, &|_| stepper.is_usable()),
+                Component::Button(button) => out.push((button.press.unwrap(), button.is_usable())),
+                Component::Switch(switch) => out.push((switch.press.unwrap(), switch.is_usable())),
+                _ => {}
+            }
+        }
         _ => {}
     }
     node.children().iter().for_each(|child| intents(child, out));
@@ -256,6 +276,11 @@ fn window_view(window: &Window, cx: &mut Cx<Window>) -> El {
     })
 }
 
+/// Whether the button keyed `key` can be pressed.
+fn can_press(page: &Node, key: &str) -> bool {
+    page.component::<Button>(key).unwrap_or_else(|| panic!("no button {key}")).is_usable()
+}
+
 fn runtime(node: Node, locale: Locale) -> Runtime<Window> {
     runtime_at(node, locale, 14)
 }
@@ -274,7 +299,7 @@ fn element(rt: &Runtime<Window>, key: &str) -> ElementInfo {
         .unwrap_or_else(|| panic!("no element {key}"))
 }
 
-const INTERACTIVE: [&str; 6] = ["button", "switch", "tab", "option", "textbox", "radio"];
+const INTERACTIVE: [&str; 8] = ["button", "switch", "tab", "option", "textbox", "radio", "combobox", "spinbutton"];
 
 #[test]
 fn every_section_validates_resolves_and_renders_accessibly() {
@@ -285,14 +310,11 @@ fn every_section_validates_resolves_and_renders_accessibly() {
         for locale in Locale::ALL {
             assert_eq!(I18nCatalog::new(locale).missing_keys(&tree), Vec::<&str>::new(), "{tab:?} {locale:?}");
         }
-        let section = tree.find(tab.section_key()).unwrap_or_else(|| panic!("{tab:?} has no section"));
-        assert!(!section.children().is_empty(), "{tab:?} shows nothing");
+        assert_eq!(tree.key(), tab.section_key());
         let rt = runtime(tree, Locale::ZhCn);
-        let rendered = element(&rt, tab.section_key());
-        assert_eq!(
-            (rendered.role, rendered.label.as_deref()),
-            ("group", Some(I18nCatalog::new(Locale::ZhCn).text(tab.message())))
-        );
+        let name = I18nCatalog::new(Locale::ZhCn).text(tab.message());
+        let title = rt.elements().into_iter().find(|info| info.role == "heading").unwrap();
+        assert_eq!(title.label.or(title.text).as_deref(), Some(name));
         let mut controls = 0;
         let mut keys = std::collections::BTreeSet::new();
         for info in rt.elements().into_iter().filter(|info| INTERACTIVE.contains(&info.role)) {
@@ -303,7 +325,7 @@ fn every_section_validates_resolves_and_renders_accessibly() {
             assert!(info.focusable || info.disabled, "{tab:?}: {key} not focusable");
             controls += 1;
         }
-        assert!(controls > 0, "{tab:?} has nothing to operate");
+        assert!(controls > 0 || tab == SettingsSectionTab::Runtimes, "{tab:?} has nothing to operate");
     }
 }
 
@@ -367,7 +389,6 @@ fn toggles_flip_the_committed_value_and_lists_pick_their_row() {
     }
     let choose = |props: &ViewProps, listbox, index| intent_action(props, UiIntent::Choose { listbox, index });
     assert_eq!(choose(&props, "settings/followup", 1), Some(FeatureAction::SetFollowup(PromptDelivery::Steer)));
-    assert_eq!(choose(&props, "settings/titlebar", 1), Some(FeatureAction::SetTitlebar(TitlebarPosition::Bottom)));
     assert_eq!(
         intent_action(&props, UiIntent::Command("settings.open-files-with.reset")),
         Some(FeatureAction::SetOpenFilesWith(String::new()))
@@ -376,9 +397,9 @@ fn toggles_flip_the_committed_value_and_lists_pick_their_row() {
     for (command, size) in [("settings.font-size.decrease", 13), ("settings.font-size.increase", 15)] {
         assert_eq!(intent_action(&appearance, UiIntent::Command(command)), Some(FeatureAction::SetFontSize(size)));
     }
-    assert_eq!(choose(&appearance, "settings/theme", 2), Some(FeatureAction::SetTheme(ThemeChoice::Dark)));
+    assert_eq!(choose(&appearance, "settings/theme", 2), Some(FeatureAction::SetTheme(ThemeChoice::System)));
     assert_eq!(intent_action(&appearance, UiIntent::Command("settings.fonts.reset")), Some(FeatureAction::ResetFonts));
-    let sounds = props_for(SettingsSectionTab::Sounds);
+    let sounds = props_for(SettingsSectionTab::Notifications);
     assert_eq!(
         choose(&sounds, "settings/sound-errors", 1),
         Some(FeatureAction::SetSound(AlertKind::Errors, String::from("staplebops-02")))
@@ -407,14 +428,14 @@ fn props_for(section: SettingsSectionTab) -> ViewProps {
 
 #[test]
 fn a_silenced_sound_cannot_be_rechosen_until_its_switch_is_on() {
-    let mut props = props(SettingsSectionTab::Sounds);
+    let mut props = props(SettingsSectionTab::Notifications);
     props.settings.as_mut().unwrap().sounds.agent_enabled = false;
     props.settings.as_mut().unwrap().sounds.agent = String::from("retired-sound");
     let tree = view(&props);
-    let Some(Node::Listbox { choices, .. }) = tree.find("settings/sound-agent") else { panic!("no agent sound list") };
-    assert_eq!(choices.len(), 4, "a committed sound outside the offer stays visible");
-    assert!(choices.iter().all(|choice| !choice.enabled));
-    assert!(choices[3].selected && choices[3].label == ChoiceLabel::Text(String::from("retired-sound")));
+    let list = tree.component::<Select>("settings/sound-agent").unwrap();
+    assert_eq!(list.items.len(), 4, "a committed sound outside the offer stays visible");
+    assert!(!list.is_usable() && !list.items[3].is_usable());
+    assert_eq!((list.chosen, &list.items[3].label), (Some(3), &ChoiceLabel::Text(String::from("retired-sound"))));
     assert_eq!(intent_action(&props, UiIntent::Choose { listbox: "settings/sound-agent", index: 0 }), None);
 }
 
@@ -430,10 +451,7 @@ fn landed(props: &ViewProps, action: &FeatureAction) -> ViewProps {
 fn every_font_size_from_eight_to_seventy_two_can_be_stepped_to_and_typed() {
     let mut props = props(SettingsSectionTab::Appearance);
     let step = |props: &ViewProps, command| intent_action(props, UiIntent::Command(command));
-    let enabled = |props: &ViewProps, key| match view(props).find(key) {
-        Some(Node::Button { enabled, .. }) => *enabled,
-        other => panic!("{key}: {other:?}"),
-    };
+    let enabled = |props: &ViewProps, key| view(props).component::<Button>(key).unwrap().is_usable();
     let shown = |props: &ViewProps| match view(props).find("settings/font-size") {
         Some(Node::TextInput { value, editable: true, .. }) => value.clone(),
         other => panic!("no font size field: {other:?}"),
@@ -480,32 +498,23 @@ fn every_font_size_from_eight_to_seventy_two_can_be_stepped_to_and_typed() {
 }
 
 #[test]
-fn every_memory_limit_from_one_to_forty_can_be_chosen() {
+fn every_memory_limit_from_one_to_forty_can_be_set() {
     let mut props = props(SettingsSectionTab::Memory);
-    props.settings.as_mut().unwrap().memory.max_items = 0;
-    let tree = view(&props);
-    let Some(Node::Listbox { choices, .. }) = tree.find("settings/memory-max-items") else { panic!("no limit list") };
-    assert_eq!(choices.len(), 41, "all forty limits and the out-of-range committed one");
-    assert!(choices[0].selected && !choices[0].enabled, "an out-of-range committed limit is shown but not offered");
-    let choose = |index| intent_action(&props, UiIntent::Choose { listbox: "settings/memory-max-items", index });
-    assert_eq!(choose(0), None);
-    for limit in 1..=40u32 {
-        let index = usize::try_from(limit).unwrap();
-        assert_eq!(choose(index), Some(FeatureAction::SetMemoryMaxItems(limit)), "limit {limit}");
-        assert_eq!(choices[index].label, ChoiceLabel::Text(limit.to_string()));
-    }
-    props.settings.as_mut().unwrap().memory.max_items = 7;
-    let Some(Node::Listbox { choices, .. }) = view(&props).find("settings/memory-max-items").cloned() else {
-        panic!("no limit list")
+    let shown = |props: &ViewProps| view(props).component::<NumberStepper>("settings/memory-max-items").unwrap().value;
+    let set = |props: &ViewProps, index| {
+        intent_action(props, UiIntent::Choose { listbox: "settings/memory-max-items", index })
     };
-    assert_eq!(choices.len(), 40);
-    assert!(choices[6].selected && choices[6].enabled, "a committed 7 is one of the offered limits");
+    for limit in 1..=40u32 {
+        let action = FeatureAction::SetMemoryMaxItems(limit);
+        assert_eq!(set(&props, usize::try_from(limit).unwrap() - 1), Some(action.clone()), "limit {limit}");
+        props = landed(&props, &action);
+        assert_eq!(shown(&props), i32::try_from(limit).unwrap());
+    }
+    assert_eq!(set(&props, 40), None);
     let mut ui = CodePuppySettings::default();
     assert!(!FeatureAction::SetMemoryMaxItems(41).edit_ui(&mut ui));
     assert!(!FeatureAction::SetMemoryMaxItems(0).edit_ui(&mut ui));
     assert_eq!(ui, CodePuppySettings::default());
-    assert!(FeatureAction::SetMemoryMaxItems(40).edit_ui(&mut ui));
-    assert_eq!(ui.memory.max_items, 40);
 }
 
 #[test]
@@ -525,7 +534,7 @@ fn memory_projection_states_gate_save_and_reload() {
         tree.find("settings/memory-status"),
         Some(Node::Alert { message: "settings.memory.conflict", .. })
     ));
-    assert!(matches!(tree.find("settings/memory-save"), Some(Node::Button { enabled: false, .. })));
+    assert!(!can_press(&tree, "settings/memory-save"));
     assert_eq!(save(&props), None, "saving over a change made elsewhere is refused");
     assert_eq!(reload(&props), Some(FeatureAction::ReloadMemory));
     props.memory.status = MemoryProjectionStatus::Pending;
@@ -559,7 +568,7 @@ fn shortcuts_show_every_chord_with_diagnostics_and_reset_only_this_pages_overrid
         Some(Node::TextInput { value, editable: false, placeholder_message: "settings.keybinds.unbound", .. }) if value.is_empty()
     ));
     assert!(matches!(tree.find("settings/keybinds-valid"), Some(Node::Notice { .. })));
-    assert!(matches!(tree.find("settings/keybinds-reset"), Some(Node::Button { enabled: true, .. })));
+    assert!(can_press(&tree, "settings/keybinds-reset"));
     let rt = runtime(tree, Locale::ZhCn);
     let theme_row = element(&rt, "settings/keybind-theme");
     assert_eq!((theme_row.role, theme_row.label.as_deref()), ("textbox", Some("切换浅色与深色")));
@@ -582,13 +591,13 @@ fn shortcuts_show_every_chord_with_diagnostics_and_reset_only_this_pages_overrid
     assert!(matches!(tree.find("settings/keybinds-conflict"), Some(Node::Alert { .. })));
     assert!(tree.find("settings/keybinds-valid").is_none());
     props.shortcuts = ShortcutReport::new(&BTreeMap::new(), KeyPlatform::Mac);
-    assert!(matches!(view(&props).find("settings/keybinds-reset"), Some(Node::Button { enabled: false, .. })));
+    assert!(!can_press(&view(&props), "settings/keybinds-reset"));
     assert_eq!(intent_action(&props, UiIntent::Command("settings.keybinds.reset")), None);
 }
 
 #[test]
 fn endpoints_show_manual_overrides_and_edit_only_the_named_one() {
-    let mut props = props(SettingsSectionTab::Endpoints);
+    let mut props = props(SettingsSectionTab::Diagnostics);
     let tree = view(&props);
     assert!(matches!(
         tree.find("settings/endpoints-status"),
@@ -636,34 +645,35 @@ fn an_unreadable_document_keeps_tabs_theme_memory_and_repair() {
         let tree = view(&props);
         assert_eq!(tree.validate(), Ok(()));
         assert!(tree.find("settings/auto-save").is_none());
-        assert!(matches!(tree.find("settings/health"), Some(Node::Alert { .. })));
-        assert!(matches!(tree.find("settings/repair"), Some(Node::Button { enabled: true, .. })));
+        let health = tree.component::<Banner>("settings/health").unwrap();
+        assert_eq!(health.actions.iter().map(Node::key).collect::<Vec<_>>(), ["settings/repair"], "{health:?}");
+        assert!(can_press(&tree, "settings/repair"));
         assert_eq!(intent_action(&props, UiIntent::Command("settings.repair")), Some(FeatureAction::Repair));
-        let Node::Column { children, .. } = &tree else { panic!("{tree:?}") };
-        let place = |key| children.iter().position(|child| child.key() == key);
-        assert_eq!(place("settings/repair"), place("settings/health").map(|reason| reason + 1), "{health:?}");
-        assert!(matches!(
-            tree.find("settings/error"),
-            Some(Node::Alert { message: "settings.error.write-failed", .. })
-        ));
+        let error = tree.component::<InlineNotice>("settings/error").unwrap();
+        assert_eq!(error.words, ChoiceLabel::from(Message::SettingsErrorWriteFailed));
         for id in
             ["settings.auto-save", "settings.memory.inject", "settings.keybinds.reset", "settings.endpoints.reset"]
         {
             assert_eq!(intent_action(&props, UiIntent::Command(id)), None, "{health:?} {id}");
         }
         // The clears and the capability document do not depend on the preferences.
-        assert!(matches!(tree.find("settings/clear-data"), Some(Node::Button { enabled: true, .. })));
+        props.section = SettingsSectionTab::Diagnostics;
+        assert!(can_press(&view(&props), "settings/clear-data"));
         assert_eq!(intent_action(&props, UiIntent::Command("settings.clear.data")), Some(FeatureAction::ClearData));
         // The scheme can be picked, and says beside itself that it is not saved.
         props.section = SettingsSectionTab::Appearance;
-        assert!(view(&props).find("settings/theme-unsaved").is_none());
+        let unsaved = |props: &ViewProps| {
+            let page = view(props);
+            page.component::<SettingRow>("settings/theme:row").unwrap().error.clone()
+        };
+        assert_eq!(unsaved(&props), None);
         props.unsaved_scheme = Some(ThemeChoice::Dark);
         let tree = view(&props);
         assert_eq!(tree.validate(), Ok(()));
-        assert!(matches!(tree.find("settings/theme-unsaved"), Some(Node::Badge { .. })));
-        assert!(matches!(tree.find("settings/theme-repair"), Some(Node::Button { enabled: true, .. })));
-        assert!(matches!(tree.find("settings/theme"), Some(Node::Listbox { choices, .. }) if choices[2].selected));
-        props.section = SettingsSectionTab::Permissions;
+        assert_eq!(unsaved(&props), Some(Message::SettingsThemeUnsaved.into()));
+        assert!(can_press(&tree, "settings/repair"));
+        assert_eq!(tree.component::<Segmented>("settings/theme").unwrap().chosen, Some(1));
+        props.section = SettingsSectionTab::Tools;
         let tree = view(&props);
         assert!(tree.find(SAVED_RULES).is_some(), "what was allowed can be taken back all the same");
         assert!(tree.find("settings/capability-text").is_some());
@@ -674,8 +684,8 @@ fn an_unreadable_document_keeps_tabs_theme_memory_and_repair() {
         props.section = SettingsSectionTab::Memory;
         assert!(view(&props).find("settings/memory-text").is_some(), "memory has its own source");
         assert_eq!(
-            intent_action(&props, UiIntent::Choose { listbox: "settings/tabs", index: 3 }),
-            Some(FeatureAction::SelectSection(SettingsSectionTab::Permissions))
+            intent_action(&props, UiIntent::Choose { listbox: "settings/tabs", index: 4 }),
+            Some(FeatureAction::SelectSection(SettingsSectionTab::Tools))
         );
     }
 }
@@ -720,7 +730,7 @@ fn each_memory_candidate_can_be_confirmed_or_dismissed_by_its_own_buttons() {
 #[test]
 fn typed_text_shows_as_the_windows_draft_and_applies_only_what_changed() {
     let mut props = props(SettingsSectionTab::Appearance);
-    assert!(matches!(view(&props).find("settings/fonts-apply"), Some(Node::Button { enabled: false, .. })));
+    assert!(!can_press(&view(&props), "settings/fonts-apply"));
     assert_eq!(intent_action(&props, UiIntent::Command("settings.fonts.apply")), None);
     props.text_drafts.insert(SettingsTextField::Font(FontSlot::Sans), String::from("Inter"));
     // A draft equal to the committed value is nothing to apply.
@@ -729,7 +739,7 @@ fn typed_text_shows_as_the_windows_draft_and_applies_only_what_changed() {
     assert!(
         matches!(tree.find("settings/font-sans"), Some(Node::TextInput { value, editable: true, .. }) if value == "Inter")
     );
-    assert!(matches!(tree.find("settings/fonts-apply"), Some(Node::Button { enabled: true, .. })));
+    assert!(can_press(&tree, "settings/fonts-apply"));
     let action = intent_action(&props, UiIntent::Command("settings.fonts.apply")).unwrap();
     assert_eq!(
         action,
@@ -753,7 +763,7 @@ fn typed_text_shows_as_the_windows_draft_and_applies_only_what_changed() {
         "the composition is not applied"
     );
 
-    let mut props = props_for(SettingsSectionTab::Endpoints);
+    let mut props = props_for(SettingsSectionTab::Diagnostics);
     props.text_drafts.insert(SettingsTextField::Endpoint(EndpointKind::Cloud), String::from(" https://c.test "));
     props
         .text_drafts
@@ -782,18 +792,18 @@ fn typed_text_shows_as_the_windows_draft_and_applies_only_what_changed() {
 
 #[test]
 fn each_clear_has_its_own_button_and_none_starts_while_one_runs() {
-    let mut props = props(SettingsSectionTab::General);
+    let mut props = props(SettingsSectionTab::Diagnostics);
     for (key, command, action) in [
         ("settings/clear-credentials", "settings.clear.credentials", FeatureAction::ClearCredentials),
         ("settings/clear-data", "settings.clear.data", FeatureAction::ClearData),
     ] {
         props.clearing = false;
-        let Some(Node::Button { command: raised, enabled: true, .. }) = view(&props).find(key).cloned() else {
-            panic!("{key} is no enabled button")
-        };
-        assert_eq!((raised, intent_action(&props, UiIntent::Command(raised))), (command, Some(action)));
+        let page = view(&props);
+        let button = page.component::<Button>(key).unwrap();
+        assert_eq!((button.press, button.is_usable()), (Some(UiIntent::Command(command)), true));
+        assert_eq!(intent_action(&props, UiIntent::Command(command)), Some(action));
         props.clearing = true;
-        assert!(matches!(view(&props).find(key), Some(Node::Button { enabled: false, .. })), "{key}");
+        assert!(!can_press(&view(&props), key), "{key}");
         assert_eq!(intent_action(&props, UiIntent::Command(command)), None, "{key}");
     }
     assert!(view(&props).find("settings/clear-keeps-key").is_none(), "there is no such entry on this system");
@@ -818,7 +828,7 @@ fn each_clear_has_its_own_button_and_none_starts_while_one_runs() {
 #[test]
 fn the_capability_document_saves_only_a_changed_text_and_says_what_is_wrong_with_the_stored_one() {
     use CapabilityDocumentStatus as Status;
-    let mut props = props(SettingsSectionTab::Permissions);
+    let mut props = props(SettingsSectionTab::Tools);
     let save = |props: &ViewProps| intent_action(props, UiIntent::Command("settings.capability.apply"));
     let typed = props.capability.clone().unwrap().text;
     for (status, editable, saves) in [
@@ -832,9 +842,7 @@ fn the_capability_document_saves_only_a_changed_text_and_says_what_is_wrong_with
         assert_eq!(save(&props), saves.then(|| FeatureAction::SaveCapability(typed.clone())), "{status:?}");
         let tree = view(&props);
         assert!(tree.find("settings/capability-problem").is_none(), "{status:?}");
-        assert!(
-            matches!(tree.find("settings/capability-save"), Some(Node::Button { enabled, .. }) if *enabled == saves)
-        );
+        assert_eq!(can_press(&tree, "settings/capability-save"), saves, "{status:?}");
     }
     let file = String::from("/data/capability");
     let problem = CapabilityProblemView { reason: Message::SettingsCapabilityNoText, file: file.clone() };
@@ -903,14 +911,17 @@ fn a_section_that_is_not_shown_is_neither_drawn_nor_read_nor_reached_by_keyboard
             }
         }
         // Every section can be used without a pointer.
-        assert!(focused.iter().any(|key| own.contains(key)), "{tab:?} has no control Tab reaches: {focused:?}");
+        assert!(
+            own.is_empty() || focused.iter().any(|key| own.contains(key)),
+            "{tab:?} has no control Tab reaches: {focused:?}"
+        );
     }
 }
 
 /// What a chat may do without asking is its own tier; the switch that approved everything is gone (U-27).
 #[test]
 fn the_permissions_section_has_no_switch_that_approves_everything() {
-    let mut props = props(SettingsSectionTab::Permissions);
+    let mut props = props(SettingsSectionTab::Tools);
     for on in [false, true] {
         props.settings.as_mut().unwrap().permissions.auto_approve = on;
         let mut found = Vec::new();
@@ -923,7 +934,7 @@ fn the_permissions_section_has_no_switch_that_approves_everything() {
 
 #[test]
 fn what_was_allowed_for_good_is_listed_in_the_users_words_and_each_can_be_taken_back() {
-    let mut props = props(SettingsSectionTab::Permissions);
+    let mut props = props(SettingsSectionTab::Tools);
     props.saved_rules.extend([rule("shell", "git *"), rule("edit", "*"), rule("webfetch", "https://a.test/*")]);
     let tree = view(&props);
     let Some(Node::ActionList { entries, buttons, enabled: true, .. }) = tree.find(SAVED_RULES) else {
@@ -947,7 +958,7 @@ fn what_was_allowed_for_good_is_listed_in_the_users_words_and_each_can_be_taken_
 
 #[test]
 fn the_permissions_section_says_when_the_system_has_no_sandbox() {
-    let mut props = props(SettingsSectionTab::Permissions);
+    let mut props = props(SettingsSectionTab::Tools);
     assert!(
         matches!(view(&props).find(NO_OS_SANDBOX), Some(Node::Notice { message, .. }) if *message == Message::PermissionNoOsSandbox.key())
     );

@@ -408,6 +408,8 @@ fn rested(now: MonotonicInstant, since: Option<MonotonicInstant>, pause: Duratio
 /// The automation domain of one data root.
 pub struct AutomationHost {
     service: Result<AutomationService, DomainError>,
+    /// The ledger was read once.
+    is_read: bool,
     storage: Box<dyn AutomationStoragePort>,
     /// The engine of scheduled runs and recovery.
     engine: Option<Arc<dyn AutomationEnginePort>>,
@@ -440,6 +442,7 @@ type WindowsWriting = Arc<Mutex<BTreeMap<WindowId, Writing>>>;
 #[derive(Clone, Debug)]
 pub struct AutomationView {
     service: Result<AutomationService, DomainError>,
+    is_read: bool,
     recovered: Vec<RecoveredRun>,
     watch: Arc<ScheduleWatch>,
     writing: WindowsWriting,
@@ -468,6 +471,7 @@ impl AutomationHost {
     ) -> Self {
         Self {
             service: Ok(AutomationService::default()),
+            is_read: false,
             storage,
             engine,
             on_demand,
@@ -482,6 +486,7 @@ impl AutomationHost {
     /// demand, only an unfinished run starts it.
     pub(crate) fn restore(&mut self, ids: &dyn IdMintPort, clock: &dyn ClockPort) {
         self.service = AutomationService::load(self.storage.as_ref());
+        self.is_read = true;
         if let (Ok(service), Some(engine)) = (self.service.as_mut(), self.engine.as_ref()) {
             let (engine, storage) = (engine.as_ref(), self.storage.as_ref());
             let on_demand = self.on_demand.as_ref();
@@ -508,6 +513,7 @@ impl AutomationHost {
     pub fn view(&self) -> AutomationView {
         AutomationView {
             service: self.service.clone(),
+            is_read: self.is_read,
             recovered: self.recovered.clone(),
             watch: Arc::clone(&self.watch),
             writing: Arc::clone(&self.writing),
@@ -763,6 +769,11 @@ impl AutomationView {
     /// The ledger the view copied, or `None` while it is unreadable.
     pub fn service(&self) -> Option<&AutomationService> {
         self.service.as_ref().ok()
+    }
+
+    /// Whether the ledger was read, so that what is not in it is not there.
+    pub(crate) const fn is_read(&self) -> bool {
+        self.is_read
     }
 
     /// The schedule `window` chose for the automation it is about to make; the first one until it did.

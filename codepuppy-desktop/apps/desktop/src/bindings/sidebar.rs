@@ -3,17 +3,26 @@
 
 use std::collections::BTreeSet;
 
-use codepuppy_contracts::entities::{CanonicalDirectory, SessionId};
+use codepuppy_contracts::entities::{AutomationId, CanonicalDirectory, SessionId};
 use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_session::{ChatAge, ProjectChat, ProjectEntry};
+use codepuppy_ui::components::{Button, EmptyState, IconButton, Menu, MenuItem, Place, Skeleton};
 use codepuppy_ui::{
     ChoiceLabel, ContextualSidebar, I18nCatalog, IconName, Message, Node, SideButton, SideLevel, SideMark, SidePart,
-    SideRow, SideSection, UiIntent,
+    SideRow, SideSearch, SideSection, UiIntent, nodes,
 };
 use codepuppy_workspace::LayoutChange;
+use feature_automation::TaskFilter;
+use feature_customization::{CustomizationChannel, ItemRef};
 use feature_settings::SettingsSectionTab;
 
 use crate::navigation::Surface;
+
+mod automations;
+mod customization;
+
+pub use automations::{FILTER_KEY, NEW_KEY, automations, task_key};
+pub use customization::{PackageList, REREAD_KEY, channel_key, customization, package_key};
 
 /// Key of the sidebar, and of the list a press in it names.
 pub const SIDEBAR: &str = "app/sidebar-body";
@@ -22,7 +31,12 @@ pub const SIDEBAR: &str = "app/sidebar-body";
 pub const NEW_CHAT_KEY: &str = "app/new-chat";
 pub const ADD_PROJECT_KEY: &str = "app/add-project";
 pub const RETRY_KEY: &str = "app/sidebar-retry";
-/// Key of the row that shows the projects that were put away.
+/// Key of what stands there without a list, and of the button in it that starts the first chat.
+const STATE_KEY: &str = "app/sidebar-state";
+const FIRST_CHAT_KEY: &str = "app/first-chat";
+/// Key of what opens the search.
+pub const SEARCH_KEY: &str = "app/search";
+/// Key of the button whose menu brings the projects back that were put away.
 pub const ARCHIVED_KEY: &str = "app/archived-projects";
 /// Key of the button that leaves the settings.
 pub const BACK_KEY: &str = "app/sidebar-back";
@@ -30,7 +44,7 @@ pub const BACK_KEY: &str = "app/sidebar-back";
 /// How many chats of a project are shown until the user asks for the others.
 pub const CHATS_SHOWN: usize = 5;
 
-/// Key of the row of `chat`; `part` names a button in it.
+/// Key of the row of `chat`; `part` names something else of it: its `menu`.
 pub fn chat_key(chat: &SessionId) -> String {
     format!("app/chat/{}", chat.as_str())
 }
@@ -39,7 +53,7 @@ pub fn chat_part_key(chat: &SessionId, part: &str) -> String {
     format!("{}:{part}", chat_key(chat))
 }
 
-/// Key of the name of the project in `folder`; `part` names something else of it.
+/// Key of the name of the project in `folder`; `part` names something else of it: its `menu`.
 pub fn project_key(folder: &CanonicalDirectory) -> String {
     format!("app/project{}", folder.as_str())
 }
@@ -58,6 +72,8 @@ pub enum SidebarTarget {
     /// A new chat, in the project in this folder if one is named.
     NewChat(Option<CanonicalDirectory>),
     AddProject,
+    /// The search over everything.
+    Search,
     Chat(SessionId),
     Rename(SessionId),
     Copy(SessionId),
@@ -65,10 +81,18 @@ pub enum SidebarTarget {
     /// Every chat of the project shows from now on.
     ShowAll(CanonicalDirectory),
     Arrange(LayoutChange),
-    /// The projects that were put away show, or not any more.
-    ToggleArchived,
     /// Asks for the list again.
     Retry,
+    /// A part of the Customization Center.
+    Channel(CustomizationChannel),
+    /// An installed package, on the page of the center.
+    Package(ItemRef),
+    /// Reads the installed packages again.
+    RereadPackages,
+    Automation(AutomationId),
+    NewAutomation,
+    /// Which automations are listed.
+    Automations(TaskFilter),
 }
 
 /// What stands left of a page, with where everything in it leads.
@@ -76,16 +100,30 @@ pub enum SidebarTarget {
 pub struct Sidebar {
     pub drawn: ContextualSidebar,
     targets: Vec<SidebarTarget>,
+    /// The second it was drawn in, if it says how long something runs.
+    drawn_in: Option<i64>,
 }
 
 impl Sidebar {
     fn new(title: ChoiceLabel) -> Sidebar {
-        Sidebar { drawn: ContextualSidebar::new(SIDEBAR, title), targets: Vec::new() }
+        Sidebar { drawn: ContextualSidebar::new(SIDEBAR, title), targets: Vec::new(), drawn_in: None }
     }
 
     /// A sidebar that only has a name.
     pub fn named(title: Message) -> Sidebar {
         Sidebar::new(ChoiceLabel::Message(title.key()))
+    }
+
+    /// Has the search over everything at its head, which `keys` open as well.
+    pub fn with_search(mut self, keys: String) -> Sidebar {
+        let press = self.to(SidebarTarget::Search);
+        self.drawn.search = Some(SideSearch { key: SEARCH_KEY, label: says(Message::ShellSearch), keys, press });
+        self
+    }
+
+    /// Whether it would say another time at `now` than it does.
+    pub fn is_late(&self, now: UtcTimestamp) -> bool {
+        self.drawn_in.is_some_and(|second| second != second_of(now))
     }
 
     /// The press that does `target`.
@@ -98,9 +136,14 @@ impl Sidebar {
     pub fn target(&self, intent: UiIntent) -> Option<&SidebarTarget> {
         match intent {
             UiIntent::Choose { listbox: SIDEBAR, index } => self.targets.get(index),
+            UiIntent::Choose { listbox: FILTER_KEY, index } => automations::PLACES.get(index),
             _ => None,
         }
     }
+}
+
+const fn second_of(at: UtcTimestamp) -> i64 {
+    at.epoch_millis().div_euclid(1000)
 }
 
 /// Draws `sidebar`.
@@ -122,9 +165,8 @@ pub struct Projects<'a> {
     pub folded: &'a BTreeSet<CanonicalDirectory>,
     /// Those the window shows every chat of.
     pub expanded: &'a BTreeSet<CanonicalDirectory>,
-    /// Those that were put away, by folder and name; and whether the window shows them.
+    /// Those that were put away, by folder and name.
     pub archived: Vec<(CanonicalDirectory, String)>,
-    pub shows_archived: bool,
     /// The chat the window is in.
     pub shown: Option<&'a SessionId>,
     pub now: UtcTimestamp,
@@ -143,21 +185,19 @@ pub fn chats(list: ChatList<'_>, catalog: &I18nCatalog) -> Sidebar {
     let start = sidebar.to(SidebarTarget::NewChat(None));
     sidebar.drawn.buttons = vec![SideButton::new(NEW_CHAT_KEY, IconName::Plus, says(Message::ConversationNew), start)];
     match list {
-        // LOOK: `Skeleton::new(..).lines(5)`.
-        ChatList::Loading => sidebar.drawn.parts = vec![SidePart::Page(says_only(Message::ShellChatsLoading))],
-        // LOOK: `EmptyState::new(..).icon(CircleAlert)`, the button in its actions.
+        ChatList::Loading => {
+            sidebar.drawn.parts = vec![SidePart::Page(Skeleton::new("app/sidebar-loading").lines(5).into())];
+        }
         ChatList::Failed => {
             let again = sidebar.to(SidebarTarget::Retry);
-            sidebar.drawn.parts = vec![
-                SidePart::Page(says_only(Message::ShellChatsFailed)),
-                SidePart::Row(
-                    SideRow::new(RETRY_KEY, says(Message::ShellRetry), again).lead(SideMark::Icon(IconName::Refresh)),
-                ),
-            ];
+            let again = Button::new(RETRY_KEY, Message::ShellRetry).sm().icon(IconName::Refresh).press(again);
+            let state = EmptyState::new(STATE_KEY, Message::ShellChatsFailed).icon(IconName::CircleAlert);
+            sidebar.drawn.parts = vec![SidePart::Page(state.actions(nodes![again]).into())];
         }
         ChatList::Known(projects) if projects.listed.is_empty() => {
-            // LOOK: `EmptyState::new(..).icon(Message)`, with the button that starts a chat.
-            sidebar.drawn.parts = vec![SidePart::Page(says_only(Message::ShellChatsNone))];
+            let first = Button::primary(FIRST_CHAT_KEY, Message::ConversationNew).sm().icon(IconName::Plus);
+            let state = EmptyState::new(STATE_KEY, Message::ShellChatsNone).icon(IconName::Message);
+            sidebar.drawn.parts = vec![SidePart::Page(state.actions(nodes![first.press(start)]).into())];
             sidebar.drawn.foot = archived(&mut sidebar, &projects, catalog);
         }
         ChatList::Known(projects) => {
@@ -175,10 +215,6 @@ pub fn chats(list: ChatList<'_>, catalog: &I18nCatalog) -> Sidebar {
     sidebar
 }
 
-const fn says_only(message: Message) -> Node {
-    Node::Notice { key: "app/sidebar-state", message: message.key() }
-}
-
 /// One project with the chats of it that show.
 fn section(sidebar: &mut Sidebar, project: &ProjectEntry, all: &Projects<'_>, catalog: &I18nCatalog) -> SideSection {
     let folder = &project.folder;
@@ -187,13 +223,10 @@ fn section(sidebar: &mut Sidebar, project: &ProjectEntry, all: &Projects<'_>, ca
     let fold = sidebar.to(SidebarTarget::Arrange(fold));
     let start = sidebar.to(SidebarTarget::NewChat(Some(folder.clone())));
     let archive = sidebar.to(SidebarTarget::Arrange(LayoutChange::ArchiveProject(folder.clone())));
-    let button =
-        |part, icon, message, press| SideButton::new(project_part_key(folder, part), icon, says(message), press);
-    // LOOK: `Menu`「<name> 的操作」.
-    let buttons = vec![
-        button("archive", IconName::Archive, Message::ShellProjectArchive, archive),
-        button("new", IconName::Plus, Message::ShellProjectNewChat, start),
-    ];
+    let actions = catalog.filled(Message::ShellProjectActions, &project.name);
+    let menu = Menu::new(IconButton::new(project_part_key(folder, "menu"), IconName::More, actions).sm())
+        .item(MenuItem::new(Message::ShellProjectNewChat).icon(IconName::Plus).press(start))
+        .item(MenuItem::new(Message::ShellProjectArchive).icon(IconName::Archive).press(archive));
     let mut parts = Vec::new();
     if !is_folded {
         let shown = if all.expanded.contains(folder) { usize::MAX } else { CHATS_SHOWN };
@@ -212,7 +245,7 @@ fn section(sidebar: &mut Sidebar, project: &ProjectEntry, all: &Projects<'_>, ca
     SideSection {
         hint: Some(folder.as_str().to_owned()),
         fold: Some((is_folded, fold)),
-        buttons,
+        menu: Some(menu.into()),
         ..SideSection::new(project_key(folder), ChoiceLabel::Text(project.name.clone()), parts)
     }
 }
@@ -224,14 +257,14 @@ fn row(sidebar: &mut Sidebar, listed: &ProjectChat, all: &Projects<'_>, catalog:
         None => says(Message::ConversationUntitled),
     };
     let open = sidebar.to(SidebarTarget::Chat(chat.clone()));
-    let mut button = |part, icon, message, target| {
-        SideButton::new(chat_part_key(chat, part), icon, says(message), sidebar.to(target))
-    };
-    let buttons = vec![
-        button("rename", IconName::Pencil, Message::ShellChatRename, SidebarTarget::Rename(chat.clone())),
-        button("copy", IconName::Copy, Message::ShellChatCopy, SidebarTarget::Copy(chat.clone())),
-        button("delete", IconName::Trash, Message::ShellChatDelete, SidebarTarget::Delete(chat.clone())),
-    ];
+    let rename = sidebar.to(SidebarTarget::Rename(chat.clone()));
+    let copy = sidebar.to(SidebarTarget::Copy(chat.clone()));
+    let delete = sidebar.to(SidebarTarget::Delete(chat.clone()));
+    let menu = Menu::new(IconButton::new(chat_part_key(chat, "menu"), IconName::More, Message::ShellChatActions).sm())
+        .item(MenuItem::new(Message::ShellChatRename).icon(IconName::Pencil).press(rename))
+        .item(MenuItem::new(Message::ShellChatCopy).icon(IconName::Copy).press(copy))
+        .separator()
+        .item(MenuItem::new(Message::ShellChatDelete).icon(IconName::Trash).danger().press(delete));
     let end = if listed.is_running {
         SideMark::Running(says(Message::ShellChatRunning))
     } else {
@@ -239,8 +272,8 @@ fn row(sidebar: &mut Sidebar, listed: &ProjectChat, all: &Projects<'_>, catalog:
         SideMark::Words(ChoiceLabel::Text(age_text(age, catalog)))
     };
     SideRow {
-        end: Some(end),
-        buttons,
+        end: vec![end],
+        menu: Some(menu.into()),
         level: SideLevel::Nested,
         is_selected: all.shown == Some(chat),
         ..SideRow::new(chat_key(chat), title, open)
@@ -265,27 +298,22 @@ fn archived(sidebar: &mut Sidebar, all: &Projects<'_>, catalog: &I18nCatalog) ->
     if all.archived.is_empty() {
         return Vec::new();
     }
-    // LOOK: `Menu` over the button in the place of the rows below it.
     let how_many = catalog.filled(Message::ShellProjectsArchived, &all.archived.len().to_string());
-    let toggle = sidebar.to(SidebarTarget::ToggleArchived);
-    let toggle =
-        SideRow::new(ARCHIVED_KEY, ChoiceLabel::Text(how_many), toggle).lead(SideMark::Icon(IconName::Archive));
-    let mut rows = vec![SidePart::Row(toggle)];
-    if all.shows_archived {
-        let mut restore = |key: String, label, change| {
-            let row = SideRow::new(key, label, sidebar.to(SidebarTarget::Arrange(change)));
-            rows.push(SidePart::Row(row.lead(SideMark::Icon(IconName::Undo))));
-        };
-        for (folder, name) in &all.archived {
-            let label = ChoiceLabel::Text(catalog.filled(Message::ShellProjectRestore, name));
-            restore(project_part_key(folder, "restore"), label, LayoutChange::RestoreProject(folder.clone()));
-        }
-        if all.archived.len() > 1 {
-            let label = says(Message::ShellProjectsRestore);
-            restore(String::from("app/restore-projects"), label, LayoutChange::RestoreEveryProject);
-        }
+    let mut restore = |label: ChoiceLabel, change| {
+        let back = sidebar.to(SidebarTarget::Arrange(change));
+        MenuItem::new(label).icon(IconName::Undo).press(back)
+    };
+    let one = |(folder, name): &(CanonicalDirectory, String)| {
+        let label = catalog.filled(Message::ShellProjectRestore, name);
+        restore(label.into(), LayoutChange::RestoreProject(folder.clone()))
+    };
+    let items: Vec<MenuItem> = all.archived.iter().map(one).collect();
+    let button = Button::ghost(ARCHIVED_KEY, how_many).sm().icon(IconName::Archive);
+    let mut menu = Menu::new(button).place(Place::BottomStart).items(items);
+    if all.archived.len() > 1 {
+        menu = menu.separator().item(restore(Message::ShellProjectsRestore.into(), LayoutChange::RestoreEveryProject));
     }
-    rows
+    vec![SidePart::Page(menu.into())]
 }
 
 /// The groups of the settings with their entries, in the order of the released client.
@@ -297,7 +325,6 @@ const SETTINGS: [(&str, Message, &[SidebarTarget]); 4] = [
             SidebarTarget::Section(SettingsSectionTab::General),
             SidebarTarget::Section(SettingsSectionTab::Appearance),
             SidebarTarget::Section(SettingsSectionTab::Notifications),
-            SidebarTarget::Section(SettingsSectionTab::Sounds),
             SidebarTarget::Section(SettingsSectionTab::Keybinds),
         ],
     ),
@@ -306,8 +333,16 @@ const SETTINGS: [(&str, Message, &[SidebarTarget]); 4] = [
         Message::SettingsGroupAccount,
         &[SidebarTarget::Page(Surface::Account), SidebarTarget::Section(SettingsSectionTab::Models)],
     ),
-    ("settings/nav-safety", Message::SettingsGroupSafety, &[SidebarTarget::Section(SettingsSectionTab::Permissions)]),
-    ("settings/nav-data", Message::SettingsGroupData, &[SidebarTarget::Section(SettingsSectionTab::Memory)]),
+    ("settings/nav-safety", Message::SettingsGroupSafety, &[SidebarTarget::Section(SettingsSectionTab::Tools)]),
+    (
+        "settings/nav-data",
+        Message::SettingsGroupData,
+        &[
+            SidebarTarget::Section(SettingsSectionTab::Memory),
+            SidebarTarget::Section(SettingsSectionTab::Runtimes),
+            SidebarTarget::Section(SettingsSectionTab::Diagnostics),
+        ],
+    ),
 ];
 
 /// The settings: their sections, and the account and the models between them. `surface` is the page the
@@ -319,16 +354,10 @@ pub fn settings(surface: Surface, section: SettingsSectionTab) -> Sidebar {
     for (key, label, targets) in SETTINGS {
         let mut rows = Vec::new();
         for target in targets {
-            let (key, label, icon, is_selected) = match target {
-                SidebarTarget::Page(page) => {
-                    let icon = if *page == Surface::Account { IconName::Gauge } else { IconName::Cpu };
-                    (page.tab_key(), page.label(), icon, surface == *page)
-                }
-                SidebarTarget::Section(tab) => {
-                    let is_shown = surface == Surface::Settings && section == *tab;
-                    (tab.tab_key(), tab.message(), section_icon(*tab), is_shown)
-                }
-                _ => continue,
+            let Some((key, label, icon)) = settings_page(target) else { continue };
+            let is_selected = match target {
+                SidebarTarget::Section(tab) => surface == Surface::Settings && section == *tab,
+                target => *target == SidebarTarget::Page(surface),
             };
             let row = SideRow::new(key, says(label), sidebar.to(target.clone()));
             rows.push(SidePart::Row(row.lead(SideMark::Icon(icon)).selected(is_selected)));
@@ -338,17 +367,35 @@ pub fn settings(surface: Surface, section: SettingsSectionTab) -> Sidebar {
     sidebar
 }
 
+/// The key, the name and the icon of what `target` names, for a part of the settings.
+const fn settings_page(target: &SidebarTarget) -> Option<(&'static str, Message, IconName)> {
+    Some(match target {
+        SidebarTarget::Page(page) => {
+            let icon = if matches!(page, Surface::Account) { IconName::Gauge } else { IconName::Cpu };
+            (page.tab_key(), page.label(), icon)
+        }
+        SidebarTarget::Section(tab) => (tab.tab_key(), tab.message(), section_icon(*tab)),
+        _ => return None,
+    })
+}
+
+/// Every part of the settings with its name and icon, in the order they stand in.
+pub fn settings_pages() -> impl Iterator<Item = (SidebarTarget, Message, IconName)> {
+    let targets = SETTINGS.into_iter().flat_map(|(_, _, targets)| targets);
+    targets.filter_map(|target| settings_page(target).map(|(_, label, icon)| (target.clone(), label, icon)))
+}
+
 const fn section_icon(section: SettingsSectionTab) -> IconName {
     match section {
         SettingsSectionTab::General => IconName::Settings,
         SettingsSectionTab::Appearance => IconName::Sun,
-        SettingsSectionTab::Keybinds => IconName::Keyboard,
-        SettingsSectionTab::Permissions => IconName::Wrench,
-        SettingsSectionTab::Memory => IconName::Notebook,
         SettingsSectionTab::Models => IconName::Cpu,
         SettingsSectionTab::Notifications => IconName::Bell,
-        SettingsSectionTab::Sounds => IconName::Volume,
-        SettingsSectionTab::Endpoints => IconName::Link,
+        SettingsSectionTab::Keybinds => IconName::Keyboard,
+        SettingsSectionTab::Tools => IconName::Wrench,
+        SettingsSectionTab::Memory => IconName::Notebook,
+        SettingsSectionTab::Runtimes => IconName::Package,
+        SettingsSectionTab::Diagnostics => IconName::Activity,
     }
 }
 

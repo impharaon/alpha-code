@@ -18,6 +18,8 @@ mod fixtures;
 mod packages;
 #[path = "../support/production.rs"]
 mod production;
+#[path = "../support/rail.rs"]
+mod rail;
 #[path = "../support/desktop.rs"]
 mod support;
 #[path = "../support/wave2.rs"]
@@ -32,7 +34,7 @@ use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_engine::sidecar_wire::{CloudCallReply, CloudCallTool};
 use codepuppy_ui::host::{Env, Key, Mods, Runtime};
-use codepuppy_ui::{Message, action_list_key};
+use codepuppy_ui::{Message, action_list_key, list_item_key};
 use codepuppy_workspace::ClearPhase;
 use entrypoints::*;
 use feature_conversation::{ATTACH, ATTACHMENT_INPUT, COMPOSER};
@@ -114,23 +116,25 @@ fn a_project_is_opened_and_looked_at(world: &World, rt: &mut Runtime<WindowShell
     assert_text_fields(rt, "workspace/folder-input");
     fill(rt, "workspace/folder-input", world.directory().as_str());
     press(rt, "workspace/open-folder");
-    until(rt, "the folder", |rt| offers(rt, "workspace/file", "contract.docx").is_some());
-    choose(rt, "workspace/file", "contract.docx");
+    until(rt, "the folder", |rt| rail::lists(rt, "contract.docx"));
+    rail::enter(rt, "contract.docx");
     until(rt, "the document", |rt| node(rt, "workspace/preview-pages").is_some());
     let pages = a11y_node(rt, "workspace/preview-pages").unwrap();
     assert!(pages.value().is_some_and(|text| text.contains("First bold & plain text")), "{pages:?}");
-    choose(rt, "workspace/file", "chart.png");
+    rail::enter(rt, "chart.png");
     until(rt, "the picture", |rt| node(rt, "workspace/preview-image").is_some());
     let facts = text_of(rt, "workspace/preview-image").unwrap();
     assert!(facts.starts_with("image/png · 48 × 32 · "), "{facts}");
 
-    choose(rt, "workspace/file", "▸ long");
-    let more = format!("  … +{}", FILES - BATCH);
-    until(rt, "the first files", |rt| offers(rt, "workspace/file", &more).is_some());
-    let last = format!("  f{:04}.txt", FILES - 1);
+    rail::enter(rt, "long");
+    let more = format!("… +{}", FILES - BATCH);
+    rail::finds(rt, &more);
+    let last = format!("f{:04}.txt", FILES - 1);
     assert_eq!(offers(rt, "workspace/file", &last), None, "not all of them are listed");
     // That row is far below the window; the keyboard gets there from the end of the list.
     let row = offers(rt, "workspace/file", &more).unwrap();
+    let first = offers(rt, "workspace/file", "f0000.txt").unwrap();
+    tab_to(rt, &first);
     key(rt, Key::End, Mods::NONE);
     for _ in 0..10 {
         if focused(rt).as_ref() == Some(&row) {
@@ -141,10 +145,10 @@ fn a_project_is_opened_and_looked_at(world: &World, rt: &mut Runtime<WindowShell
     assert_eq!(focused(rt), Some(row));
     key(rt, Key::Enter, Mods::NONE);
     until(rt, "the other files", |rt| offers(rt, "workspace/file", &last).is_some());
-    key(rt, Key::Home, Mods::NONE);
-    assert_eq!(focused(rt), offers(rt, "workspace/file", "▾ long"), "the folder is the first row");
+    // The way back stands above the list, which is scrolled to its end.
+    tab_to(rt, &list_item_key(feature_workspace::WAY_KEY, 0));
     key(rt, Key::Enter, Mods::NONE);
-    until(rt, "the closed folder", |rt| offers(rt, "workspace/file", &last).is_none());
+    rail::finds(rt, "long");
     assert_eq!(host_of(rt).job_error(id_of(rt)), None);
 }
 
@@ -158,7 +162,7 @@ fn a_press_means_the_file_its_window_shows(world: &World, host: &DesktopHost, rt
     let change = |entry, part| action_list_key("workspace/changes", entry, part);
     let mut other = window(host, Surface::Workspace);
     for rt in [&mut *rt, &mut other] {
-        press(rt, "workspace/tab-changes");
+        rail::of_folder(rt, Message::WorkspaceReviewAll);
         until(rt, "both changes", |rt| entries(rt, "workspace/changes").len() == 2);
     }
     press(&mut other, &change(0, "stage"));
@@ -172,7 +176,7 @@ fn a_press_means_the_file_its_window_shows(world: &World, host: &DesktopHost, rt
     assert_eq!([read("a.txt"), read("b.txt")], ["changed\n", "changed\n"], "nothing the user did not mean is put back");
     // Drawn again, the first row is b.txt and the same press means it.
     press(rt, &change(0, "revert"));
-    until(rt, "no change", |rt| element(rt, "workspace/changes").is_none());
+    until(rt, "no change", |rt| element(rt, "workspace/changes-none").is_some());
     assert_eq!([read("a.txt"), read("b.txt")], ["changed\n", "b\n"]);
     host.close_window(id_of(&other));
 }
@@ -356,8 +360,10 @@ fn a_clear_waits_for_the_cloud_and_leaves_a_first_start(
         let late = scope.spawn(move || cloud_tool(&answers, epoch, session, CloudCallTool::CloudDispatch, review));
         held.wait_entered(1);
         go(rt, Surface::Settings);
-        press(rt, "settings/tab-general");
+        press(rt, "settings/tab-diagnostics");
         press_only(rt, "settings/clear-data");
+        until(rt, "the question", |rt| element(rt, "app/clear-dialog:confirm").is_some());
+        press_only(rt, "app/clear-dialog:confirm");
         // The answer is all it can wait for once the last engine has ended.
         until(rt, "the end of the engines", |_| world.engine.state().open.is_empty());
         let until_then = Instant::now() + Duration::from_millis(300);

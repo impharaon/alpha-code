@@ -58,7 +58,7 @@ pub mod host {
     pub use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer, write_png};
     // The clipboard, dialogs, the share sheet and the events `system` puts into words.
     pub use rune::{
-        ClipboardContent, ClipboardImage, CopyError, FileDialogError, FileDialogKind, FileDialogOptions,
+        AboutPanel, ClipboardContent, ClipboardImage, CopyError, FileDialogError, FileDialogKind, FileDialogOptions,
         PasteContentHandler, PowerEvent, Share,
     };
     // What the frame of a window is put together from.
@@ -82,7 +82,9 @@ pub use render::{
     render_node, render_node_in, section_title_key,
 };
 pub use sidebar::{ContextualSidebar, SideButton, SideLevel, SideMark, SidePart, SideRow, SideSearch, SideSection};
-pub use terminal::{HeldKeys, TerminalAct, TerminalPlace, stage_key, terminal_cursor_key, terminal_foot_key};
+pub use terminal::{
+    HeldKeys, TerminalAct, TerminalFoot, TerminalPlace, stage_key, terminal_cursor_key, terminal_foot_key,
+};
 pub use theme::{ColorMode, DesktopTheme, Palette, Shadows, Swatch, ThemeChoice, Tone, ToneColors, Typography};
 pub use theme::{dress_app, risk_tone};
 pub use timeline::{DiagnosticLabel, StartupTimeline, TimelineEntry, TimelineError, validate_records};
@@ -392,8 +394,7 @@ pub enum Node {
         preedit: Option<String>,
         /// Whether it has the keyboard.
         has_focus: bool,
-        /// What the line under the screen says.
-        foot: Vec<ChoiceLabel>,
+        foot: TerminalFoot,
     },
     /// The place of a view the operating system draws: as wide as there is room, and empty here. Where the
     /// layout has it arrives as [`UiIntent::Placed`], again whenever it moved.

@@ -42,7 +42,7 @@ pub use identity::{
     DirectoryKey, DirectoryRequest, IdentityError, IdentityOptions, MAX_DISTRO_BYTES, PathNamespace, ServerTarget,
     WorkspaceFsPorts, WorkspaceLocation, WslLocation, parse_wsl_unc, resolve_location, wsl_unc_path,
 };
-pub use layout::{LayoutChange, SidebarLayoutV1};
+pub use layout::{LayoutChange, SidebarLayoutV1, ZoomStep};
 pub use links::{LinkTarget, link_target};
 pub use memory::{
     DecodedMemory, InjectedMemory, MAX_MEMORY_ENTRIES, MAX_MEMORY_ENTRY_BYTES, MAX_MEMORY_TEXT_BYTES,
@@ -372,7 +372,7 @@ impl<P: Ports + WorkspaceFsPorts> WorkspaceService<P> {
 /// What a window is in the middle of on its workspace page: what its one typed line is for, the files
 /// it changed and has not saved, and the pages of the workspaces it left and may come back to.
 mod work {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
 
     use codepuppy_contracts::entities::{CanonicalDirectory, WorkspaceId};
     use codepuppy_contracts::primitives::LeaseId;
@@ -418,10 +418,10 @@ mod work {
     /// The page of a workspace as the window left it for another one.
     #[derive(Clone, Debug, Default, PartialEq, Eq)]
     pub struct ParkedPage {
-        pub expanded_folders: BTreeSet<String>,
+        /// The folder whose files it listed, by its path; empty for the open one.
+        pub folder: String,
         pub folder_limits: BTreeMap<String, usize>,
         pub tree_row_limit: usize,
-        pub selected_file: Option<String>,
         pub selected_change: Option<String>,
         pub selected_terminal: Option<LeaseId>,
         /// The file its preview was on.

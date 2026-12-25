@@ -1140,7 +1140,8 @@ impl HostCore {
         let epoch = self.account.epoch();
         let desk = self.cloud.host.desk_with(self.cloud.host.read().unwrap_or_default(), epoch);
         let Some(desk) = desk.ok().filter(|desk| desk.line.archive_account().is_some()) else { return };
-        let Some(timeline) = self.conversation.snapshot().timeline(session) else { return };
+        let snapshot = self.conversation.snapshot();
+        let Some(timeline) = snapshot.timeline(session) else { return };
         let completed_at = self.cloud.host.clock.now_utc();
         let mut held = self.cloud.host.held();
         let mut ended = false;
@@ -1149,7 +1150,7 @@ impl HostCore {
             if (user.role, assistant.role) != (MessageRole::User, MessageRole::Assistant) {
                 continue;
             }
-            if let Some(sent) = held.sent.remove(&user.id)
+            if let Some(sent) = snapshot.sent_as(session, &user.id).and_then(|message| held.sent.remove(message))
                 && let Some(turn) = FinishedTurn::of(session, [user, assistant], sent, completed_at)
             {
                 held.due.push_back(turn);

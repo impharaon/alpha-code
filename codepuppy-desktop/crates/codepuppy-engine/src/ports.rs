@@ -2,6 +2,7 @@
 //! an effect: it is written at most once. A refusal the engine stated is definite, as is a request
 //! that never left; anything else is ambiguous and is only ever looked up, never sent again.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -10,6 +11,7 @@ use codepuppy_automation::AUTOMATIC_AGENT;
 use codepuppy_contracts::entities::{ApprovalRequestId, CanonicalDirectory, InboxItemId, MessageId, SessionId};
 use codepuppy_contracts::layout::ResolvedDataLayout;
 use codepuppy_contracts::models::{EngineModelFacts, EngineModelRef, ModelId, ProviderId};
+use codepuppy_contracts::ports::TimestampedIdMint;
 use codepuppy_contracts::primitives::{AmbiguousCause, EpochFence, MutationFailure};
 use codepuppy_contracts::session::{
     DefiniteSendError, ElicitationOwner, ElicitationResolution, PromptAdmission, PromptDelivery, PromptPartSnapshotV1,
@@ -19,8 +21,8 @@ use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
 use codepuppy_permissions::{ApprovalReplyPort, DomainError as PermissionError};
 use codepuppy_platform::network::cloud::attachment::attachment_path;
 use codepuppy_session::{
-    CallKind, ControlFailure, ElicitationReply, EngineControl, EngineControlPort, PromptReconcilePort,
-    PromptTransportPort, ReconcileOutcome, SlashCall,
+    CallKind, CallsUnread, ControlFailure, ElicitationReply, EngineControl, EngineControlPort, PromptReconcilePort,
+    PromptTransportPort, ReconcileOutcome, SentCommand, SlashCall,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -30,7 +32,7 @@ use crate::catalog::{LiveModelsFileAdapter, RegistersFor};
 use crate::client::wire::lock;
 use crate::client::{EngineRequest, EngineResponse, ExchangeFailure, NotSentReason};
 use crate::connection::directories::same_directory;
-use crate::connection::history::{EngineReadError, find_in_folder, read, read_inbox};
+use crate::connection::history::{EngineReadError, find_in_folder, read, read_helpers, read_inbox, read_since};
 use crate::connection::{ConnectionPhase, EngineConnectionHandle};
 use crate::session_shapes::{delivery_name, text};
 
@@ -39,6 +41,12 @@ mod automation;
 /// How long a turn that was stopped may take to end.
 const ENDS_WITHIN: Duration = Duration::from_secs(10);
 const ENDS_POLL: Duration = Duration::from_millis(25);
+
+/// How the engine names a command that ended with an error, which it states with the status of its own failures
+/// (`packages/protocol/src/errors.ts`).
+const COMMAND_FAILED: &str = "CommandExecutionError";
+/// The types of the messages a command makes.
+const COMMAND_MAKES: [&str; 2] = ["user", "synthetic"];
 
 pub(crate) use self::automation::RUN_METADATA_KEY;
 
@@ -112,7 +120,7 @@ impl EngineConnectionHandle {
     fn effect(&self, request: &EngineRequest) -> Effect {
         match self.send(request) {
             Ok(answer) if answer.is_success() => Effect::Done(answer),
-            Ok(answer) if answer.is_client_error() => {
+            Ok(answer) if answer.is_client_error() || answer.error_tag().as_deref() == Some(COMMAND_FAILED) => {
                 Effect::Refused { status: answer.status, tag: answer.error_tag() }
             }
             Ok(_) => Effect::Unconfirmed(AmbiguousCause::ServerError),
@@ -370,16 +378,63 @@ impl EngineConnectionHandle {
 }
 
 impl EngineConnectionHandle {
-    /// Has the engine run a command. It answers without a word of the message it made of it, so nothing can be
-    /// looked up: a command that is not known to have run counts as one that did not.
-    fn run_command(&self, session: &SessionId, body: &Value) -> Result<(), MutationFailure<PromptRefusal>> {
-        match self.effect(&EngineRequest::post(&["api", "session", session.as_str(), "command"], body)) {
+    /// Has the engine run a command, once. It answers without a word of the message it made of it, and only once
+    /// that is made: what the command runs before may take long, or wait for the user.
+    fn run_command(
+        &self,
+        session: &SessionId,
+        submission: &PromptSubmissionSnapshot,
+        body: &Value,
+    ) -> Result<(), MutationFailure<PromptRefusal>> {
+        let request = EngineRequest::post(&["api", "session", session.as_str(), "command"], body);
+        match self.effect(&request.lasting(submission.message_id.as_str())) {
             Effect::Done(_) => Ok(()),
             Effect::Refused { status, tag } if Effect::session_missing(status, tag.as_deref()) => {
                 Err(MutationFailure::definite(PromptRefusal::SessionNotFound))
             }
-            _ => Err(MutationFailure::definite(PromptRefusal::Invalid)),
+            Effect::Refused { .. } | Effect::NotSent(NotSentReason::Unencodable) => {
+                Err(MutationFailure::definite(PromptRefusal::Invalid))
+            }
+            Effect::NotSent(_) => Err(MutationFailure::definite(PromptRefusal::Offline)),
+            Effect::Unconfirmed(cause) => {
+                Err(MutationFailure::Ambiguous { correlation_id: submission.message_id.as_str().to_owned(), cause })
+            }
         }
+    }
+
+    /// Whether the chat of `submission` has something now that `sent` made. A command makes a message of the
+    /// user, a notice that names it, or a chat of a subagent under its own name. The prompts of this application
+    /// are known by the form of their ids.
+    fn made_by(&self, submission: &PromptSubmissionSnapshot, sent: &SentCommand) -> Result<bool, EngineReadError> {
+        let Some(session) = &submission.session_id else { return Ok(false) };
+        let made = |entry: &Value| match text(entry, "type") {
+            Some("user") => text(entry, "id").is_some_and(|id| !TimestampedIdMint::is_formed_here(id)),
+            Some("synthetic") => {
+                let said_of =
+                    |entry: &Value| entry.get("metadata").and_then(|of| text(of, "source")).map(str::to_owned);
+                let source = said_of(entry).or_else(|| said_of(entry.get("payload")?));
+                source.as_deref() == Some(sent.name.as_str())
+            }
+            _ => false,
+        };
+        let is_new = |entry: &&Value| text(entry, "id").is_some_and(|id| !sent.messages.contains(id));
+        if read_inbox(self, session)?.iter().filter(is_new).any(made) {
+            return Ok(true);
+        }
+        for kind in COMMAND_MAKES {
+            if read_since(self, session, kind, &sent.messages)?.iter().any(made) {
+                return Ok(true);
+            }
+        }
+        let helpers = read_helpers(self, session)?;
+        let new = |helper: &&Value| text(helper, "id").is_some_and(|id| !sent.helpers.contains(id));
+        let titles: Vec<&str> = helpers.iter().filter(new).filter_map(|helper| text(helper, "title")).collect();
+        if titles.is_empty() {
+            return Ok(false);
+        }
+        let folder = self.directories().to_engine(&submission.directory).map_err(|_| EngineReadError::Refused)?;
+        let title = self.command_title(&folder, &sent.name)?;
+        Ok(titles.iter().any(|known| title.as_deref() == Some(*known) || sent.name.rsplit(':').next() == Some(*known)))
     }
 
     /// Sends `submission` once, as the `call` it is or as it was written.
@@ -403,7 +458,11 @@ impl EngineConnectionHandle {
                 }
             })?;
             self.select(session, &info, submission).map_err(definite)?;
-            let sent = if is_command { self.run_command(session, &body) } else { self.post_prompt(session, &body) };
+            let sent = if is_command {
+                self.run_command(session, submission, &body)
+            } else {
+                self.post_prompt(session, &body)
+            };
             sent.map_err(|failure| match failure {
                 MutationFailure::Definite { error } => definite(error.into()),
                 MutationFailure::Ambiguous { correlation_id, cause } => {
@@ -444,9 +503,9 @@ impl PromptTransportPort for EngineConnectionHandle {
         self.admit(submission, None)
     }
 
-    fn called(&self, directory: &CanonicalDirectory, name: &str) -> Option<CallKind> {
-        let folder = self.directories().to_engine(directory).ok()?;
-        self.called_in(&folder, name).ok().flatten()
+    fn called(&self, directory: &CanonicalDirectory, name: &str) -> Result<Option<CallKind>, CallsUnread> {
+        let folder = self.directories().to_engine(directory).map_err(|_| CallsUnread)?;
+        self.called_in(&folder, name).map_err(|_| CallsUnread)
     }
 
     fn call(&self, submission: &PromptSubmissionSnapshot, call: &SlashCall<'_>) -> PromptAdmission {
@@ -462,11 +521,49 @@ impl PromptReconcilePort for EngineConnectionHandle {
             Err(_) => ReconcileOutcome::StillUnknown,
         }
     }
+
+    fn before_command(&self, submission: &PromptSubmissionSnapshot, name: &str) -> Option<SentCommand> {
+        let ids = |entries: Vec<Value>| -> BTreeSet<String> {
+            entries.iter().filter_map(|entry| text(entry, "id").map(str::to_owned)).collect()
+        };
+        let session = submission.session_id.as_ref()?;
+        let chat = || -> Result<SentCommand, EngineReadError> {
+            let mut messages = ids(read_inbox(self, session)?);
+            for kind in COMMAND_MAKES {
+                messages.extend(ids(read_since(self, session, kind, &BTreeSet::new())?));
+            }
+            Ok(SentCommand { name: name.to_owned(), messages, helpers: ids(read_helpers(self, session)?) })
+        };
+        match chat() {
+            // It starts with this command.
+            Err(EngineReadError::SessionNotFound) => {
+                Some(SentCommand { name: name.to_owned(), ..SentCommand::default() })
+            }
+            chat => chat.ok(),
+        }
+    }
+
+    /// The engine ends what a request started as its connection ends, so a command that left nothing by now does
+    /// so no more.
+    fn probe_command(&self, submission: &PromptSubmissionSnapshot, sent: &SentCommand) -> ReconcileOutcome {
+        match self.made_by(submission, sent) {
+            Ok(true) => ReconcileOutcome::Accepted,
+            Ok(false) | Err(EngineReadError::SessionNotFound) => ReconcileOutcome::Absent,
+            Err(_) => ReconcileOutcome::StillUnknown,
+        }
+    }
 }
 
 impl EngineConnectionHandle {
     fn interrupt(&self, session: &SessionId) -> Effect {
         self.effect(&EngineRequest::post(&["api", "session", session.as_str(), "interrupt"], &json!({})))
+    }
+
+    /// Ends the command that went out as `message`. The engine drops what one works on, or waits for, as its
+    /// connection ends, and is told to stop the turn it may have begun by then.
+    fn stop_command(&self, session: &SessionId, message: &MessageId) -> Effect {
+        self.end(message.as_str());
+        gone_is_done(self.interrupt(session))
     }
 
     /// Takes the session back to before `message`. One that works is stopped for it and asked again until its
@@ -523,6 +620,7 @@ impl EngineControlPort for EngineConnectionHandle {
     fn control(&self, request: &EngineControl) -> Result<(), ControlFailure> {
         let effect = match request {
             EngineControl::Interrupt { session, .. } => self.interrupt(session),
+            EngineControl::StopCommand { session, message } => self.stop_command(session, message),
             EngineControl::SetDelivery { session, item, delivery } => {
                 self.set_delivery(session, InboxItemId::as_str(item), *delivery)
             }

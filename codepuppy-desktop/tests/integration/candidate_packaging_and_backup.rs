@@ -13,6 +13,8 @@
 mod entrypoints;
 #[path = "../support/wave1.rs"]
 mod fixtures;
+#[path = "../support/home.rs"]
+mod home;
 #[path = "../support/packages.rs"]
 mod packages;
 #[path = "../support/production.rs"]
@@ -151,7 +153,7 @@ fn every_channel_starts_on_a_clean_owner_only_root_of_its_own() {
         assert_eq!(host.presented(id_of(&rt)).unwrap().font_size, 14, "{channel:?}: a first run");
         assert_eq!(host.account_snapshot().unwrap().account, None, "{channel:?}: nobody is signed in");
         press(&mut rt, "settings/tab-general");
-        press(&mut rt, "settings/followup-steer");
+        press(&mut rt, "settings/followup#1");
         go(&mut rt, Surface::Account);
         sign_in(&world, &mut rt, "account/sign-in", "acct_a");
         host.shutdown(PATIENCE);
@@ -402,7 +404,7 @@ fn an_older_client_and_the_native_desktop_share_no_state_and_run_each_task_once(
         sign_in(&world, &mut rt, "account/sign-in", "acct_native");
         go(&mut rt, Surface::Settings);
         press(&mut rt, "settings/tab-general");
-        press(&mut rt, "settings/followup-steer");
+        press(&mut rt, "settings/followup#1");
         host.shutdown(PATIENCE);
         drop((rt, host));
 
@@ -697,8 +699,8 @@ fn a_packaged_desktop_runs_the_engine_of_its_own_bundle_and_no_other() {
     let root = home.join("data-root");
     let start = || -> Output {
         let mut command = Command::new(&program);
-        command.env_clear().env("HOME", &home).current_dir(&home).arg("--engine-smoke").arg("--data-root").arg(&root);
-        command.output().unwrap()
+        home::live_in(command.env_clear(), &home).current_dir(&home);
+        command.arg("--engine-smoke").arg("--data-root").arg(&root).output().unwrap()
     };
     let refused = |code: &str| {
         let output = start();

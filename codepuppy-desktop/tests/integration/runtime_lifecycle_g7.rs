@@ -1031,7 +1031,7 @@ fn an_account_change_takes_the_engine_from_a_waiter_that_did_not_look_and_from_a
     let told = engine.poll(&unclaimed);
     assert!(matches!(told, EnginePoll::Failed(_)), "the earlier account's engine was handed out: {told:?}");
     let session = SessionId::new("ses_1").unwrap();
-    let receipt = engine.send(already_held, &submission(&session));
+    let receipt = engine.send(already_held, &submission(&session), None);
     assert_eq!(activator.prompts.submitted().len(), 0, "a prompt reached the engine of the earlier account");
     assert_eq!(receipt, PromptReceipt::unanswered());
     assert!(engine.running_turns().is_empty(), "nothing runs for it");
@@ -1054,7 +1054,7 @@ fn a_prompt_nobody_knows_the_engine_took_keeps_the_engine_until_that_is_known() 
         let held = engine.request_blocking(window(1), EngineDemand::user("conversation.send")).unwrap();
         let generation = held.ports().generation;
         let message_id = MessageId::new(message).unwrap();
-        engine.send(held, &PromptSubmissionSnapshot { message_id, ..submission(&session) });
+        engine.send(held, &PromptSubmissionSnapshot { message_id, ..submission(&session) }, None);
         generation
     };
     let look = |message| engine.probe_admitted(&session, &MessageId::new(message).unwrap());
@@ -1115,7 +1115,7 @@ fn an_engine_that_calls_models_the_earlier_way_finishes_its_work_and_the_next_pr
     let chat = SessionId::new("ses_chat").unwrap();
     let first = engine.request_blocking(window(1), prompt()).unwrap();
     let earlier = first.ports().generation;
-    assert_eq!(engine.send(first, &submission(&chat)).admission, PromptAdmission::Admitted);
+    assert_eq!(engine.send(first, &submission(&chat), None).admission, PromptAdmission::Admitted);
     assert_eq!(engine.running_turns(), std::slice::from_ref(&chat));
 
     activator.change_access();
@@ -1428,7 +1428,7 @@ fn a_second_launch_reaches_the_first_however_the_data_root_is_spelled() {
     let (window, mut live) = Live::start(&host, &root, Surface::Models);
     let link = linked_beside(&root.path);
     let spellings = [
-        (format!("{plain}/"), "models", SettingsSectionTab::Models),
+        (format!("{plain}/"), "diagnostics", SettingsSectionTab::Diagnostics),
         (link.path.to_str().unwrap().to_owned(), "notifications", SettingsSectionTab::Notifications),
         (plain.clone(), "memory", SettingsSectionTab::Memory),
     ];

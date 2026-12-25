@@ -313,6 +313,27 @@ fn a_clear_that_finds_something_running_again_removes_nothing_and_can_be_repeate
     assert_eq!(account_of(&host), None);
 }
 
+/// An engine that did not come up runs nothing. Whoever clears because of that is not kept waiting for its end.
+#[test]
+fn an_engine_that_could_not_start_holds_up_no_clear() {
+    for level in [SettingsAction::ClearCredentials, SettingsAction::ClearData] {
+        let root = TempRoot::new("clear-no-engine", BuildChannel::Dev);
+        let outside = Outside::new(CountingEngine::managed());
+        let (host, window, _rt) = start(&outside, &root, &Arc::default());
+        sign_in(&host, &outside, window, SUBJECT);
+        pick_platform_model(&host, window);
+        outside.engine.fail_next_start("engine-exited");
+        press_send(&host, window, "never sent");
+        poll_until(&host, "the refusal", |host| host.pending_background_jobs() == 0);
+        assert_eq!(host.resource_states(ResourceKind::Engine), [RuntimeState::Degraded]);
+
+        host.settings_action(window, level).unwrap();
+        poll_until(&host, "the clear", is_over);
+        assert!(matches!(host.clear_phase(), ClearPhase::Completed { .. }), "{:?}", host.clear_phase());
+        assert_eq!(account_of(&host), None);
+    }
+}
+
 /// An engine that an earlier process left on the data root. It ends with the test.
 #[cfg(unix)]
 struct LeftBehind(std::process::Child);
@@ -732,7 +753,7 @@ fn a_window_that_went_on_to_another_folder_is_not_taken_back_by_a_clear() {
     let notes = outside.folder.path.join("one/notes");
     fs::create_dir_all(&notes).unwrap();
     fs::write(notes.join("inner.md"), "in a folder of it").unwrap();
-    let opens = WorkspaceAction::ToggleFolder { path: String::from("notes"), expand: true };
+    let opens = WorkspaceAction::ShowFolder { path: String::from("notes") };
     host.workspace_action(other, opens).unwrap();
 
     let wipe = hold_the_wipe(&host, window, &terminals);

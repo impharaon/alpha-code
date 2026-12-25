@@ -1,17 +1,20 @@
 //! What a clear does off the frame: it ends what runs, and it empties the data root and reads it again.
 
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use codepuppy_contracts::entities::EnginePurpose;
+use codepuppy_engine::EngineConnectionHandle;
 use codepuppy_platform::{RootOwnership, WalletOwner};
 use codepuppy_workspace::WipeAuthorization;
 
-use super::{CLEAR_RECHECK, ClearReceipt, ClearTicket, StepEnded, Wipe};
+use super::{CLEAR_RECHECK, CLEAR_WITHIN, ClearReceipt, ClearTicket, StepEnded, Wipe};
 use crate::application::extensions_host::ExtensionsLook;
 use crate::application::models::StoredCustomProviders;
 use crate::application::sidecar_answers::ShutAnswers;
 use crate::application::*;
 use crate::composition::PackagesLedger;
+use crate::composition::engine::EngineDemand;
 use crate::composition::managed_engine::end_engines_left_behind;
 use crate::runtime::ResourceKind;
 
@@ -100,30 +103,65 @@ pub(super) fn forget_account(account: &AccountService, level: ClearLevel) -> boo
 
 impl Wipe {
     /// Ends what was started since, forgets the credentials of the account and, for a data clear, empties
-    /// `root`. Whoever signed in beside an earlier wipe of this clear is forgotten with the rest. Nothing goes
-    /// while something still runs, and nothing is written behind `writes` before this is over.
+    /// `root`; a clear of nothing else takes those of the connectors with them. Whoever signed in beside an
+    /// earlier wipe of this clear is forgotten with the rest. Nothing goes while something still runs, and
+    /// nothing is written behind `writes` before this is over.
     pub(super) fn run(self, root: &ClearedRoot, writes: &WriteGate) -> ClearReceipt {
         std::thread::sleep(self.pause);
-        let alone = writes.shut(self.until);
+        let is_data = self.level == ClearLevel::Data;
+        // An engine starts for whoever is signed in, so before that account goes, and while the gate is open:
+        // it may wait for what goes through there.
+        let signed_out = if is_data { None } else { root.sign_out_of_connectors(self.running.engine.as_deref()) };
+        let until = if signed_out.is_some() { Instant::now() + CLEAR_WITHIN } else { self.until };
+        let alone = writes.shut(until);
         let runs = if alone.is_none() {
             Some(ClearSubsystem::BackgroundWriters)
         } else {
-            (!self.running.end(self.until)).then_some(ClearSubsystem::EngineSidecars)
+            (!self.running.end(until)).then_some(ClearSubsystem::EngineSidecars)
         };
         if let Some(subsystem) = runs {
-            let domains = self.again.then(|| root.read());
-            return ClearReceipt { ticket: self.ticket, ended: StepEnded::Kept { subsystem, domains } };
+            let ended = if signed_out.is_some() {
+                StepEnded::Forgotten(Forgotten { account: false, connectors: false, extensions: root.look() })
+            } else {
+                StepEnded::Kept { subsystem, domains: self.again.then(|| root.read()) }
+            };
+            return ClearReceipt { ticket: self.ticket, ended };
         }
         let credentials_gone = root.account.as_ref().is_some_and(|account| forget_account(account, self.level));
-        let emptied = match self.held.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
-            Some(leave) if self.level == ClearLevel::Data => {
+        let ended = match self.held.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+            Some(leave) if is_data => {
                 // The ledger is a database this host holds open; nothing of it may be written back.
                 root.reopen_ledger(root.packages.unopened());
-                Some(root.empty(leave))
+                StepEnded::Wiped { credentials_gone, emptied: root.empty(leave) }
             }
-            _ => None,
+            leave => StepEnded::Forgotten(Forgotten {
+                account: credentials_gone,
+                connectors: leave.is_some_and(|leave| root.forget_keys(leave)) && signed_out.unwrap_or(true),
+                extensions: root.look(),
+            }),
         };
-        ClearReceipt { ticket: self.ticket, ended: StepEnded::Wiped { credentials_gone, emptied } }
+        ClearReceipt { ticket: self.ticket, ended }
+    }
+}
+
+/// What became of the credentials that were to go and nothing else.
+pub(super) struct Forgotten {
+    /// Those of the account went.
+    pub(super) account: bool,
+    /// The keys and the sign-ins of the connectors did.
+    pub(super) connectors: bool,
+    /// The installed packages as they are now.
+    pub(super) extensions: ExtensionsLook,
+}
+
+impl Forgotten {
+    /// What a window says is still there, if anything is.
+    pub(super) const fn stays(&self) -> Option<Message> {
+        match (self.account, self.connectors) {
+            (true, true) => None,
+            (true, false) => Some(Message::SettingsClearConnectorsStay),
+            (false, _) => Some(Message::SettingsClearIncomplete),
+        }
     }
 }
 
@@ -148,6 +186,8 @@ pub(super) struct Emptied {
 /// The data root as a clear empties it and reads it again, on any thread but the one that draws.
 pub(super) struct ClearedRoot {
     pub(super) wiper: DataRootWiper,
+    /// What engines keep there, once one ran.
+    pub(super) engine_database: PathBuf,
     pub(super) settings: Arc<DesktopSettings>,
     pub(super) registration: Arc<dyn RegistrationSource>,
     pub(super) custom: codepuppy_storage::CustomProvidersFileStore,
@@ -168,12 +208,43 @@ pub(super) struct ClearedRoot {
 }
 
 impl ClearedRoot {
+    /// Has `engine` remove the sign-ins it keeps with the services of connectors, which nobody else can. It is
+    /// started for that if it does not run. Whether none is left; `None` when no engine ever ran on this data
+    /// root and there was nothing to remove. Waits for the engine, so off the frame only.
+    pub(super) fn sign_out_of_connectors(&self, engine: Option<&LazyEngine>) -> Option<bool> {
+        if !self.engine_database.exists() {
+            return None;
+        }
+        let forgotten = engine.and_then(|engine| {
+            engine.on_connection(EngineDemand::user("settings.clear"), EngineConnectionHandle::forget_sign_ins)
+        });
+        Some(matches!(forgotten, Some(Ok(true))))
+    }
+
+    /// Removes the keys of the installed packages, and what the ledger knows of the sign-ins of their connectors.
+    /// Whether all of it went.
+    pub(super) fn forget_keys(&self, authorization: &WipeAuthorization) -> bool {
+        self.diagnostics.frame().note_blocking();
+        let forgotten = self.extensions().forget_credentials(self.clock.now_utc()).is_ok();
+        // Also those of a ledger that cannot be read.
+        self.wiper.wipe_package_keys(authorization).is_ok() && forgotten
+    }
+
+    /// The installed packages as they are now.
+    pub(super) fn look(&self) -> ExtensionsLook {
+        self.extensions().look()
+    }
+
+    fn extensions(&self) -> MutexGuard<'_, ExtensionsHost> {
+        self.extensions.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Opens the extensions host over `ledger` in place of the one in use, whose ledger closes.
     pub(super) fn reopen_ledger(&self, ledger: PackagesLedger) -> ExtensionsLook {
         self.diagnostics.frame().note_blocking();
         let (snapshot, generation) = (self.runtime_snapshot.clone(), self.fence.engine_generation);
         let mut opened = ExtensionsHost::open(ledger, snapshot, generation, self.clock.as_ref());
-        let mut host = self.extensions.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut host = self.extensions();
         opened.take_over(&mut host);
         *host = opened;
         host.look()

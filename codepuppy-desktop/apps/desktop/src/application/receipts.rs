@@ -74,6 +74,7 @@ pub(super) struct Job<S: UseCase> {
     not_begun: Option<Settle<S>>,
     is_told: bool,
     has_kept_place: bool,
+    draws_all: bool,
 }
 
 impl<S: UseCase> Job<S> {
@@ -89,6 +90,7 @@ impl<S: UseCase> Job<S> {
             not_begun: None,
             is_told: true,
             has_kept_place: false,
+            draws_all: true,
         }
     }
 
@@ -149,6 +151,12 @@ impl<S: UseCase> Job<S> {
         self.has_kept_place = true;
         self
     }
+
+    /// However the job ends, its receipt says itself which windows are drawn for it. Else they all are.
+    pub(super) const fn draws_what_it_says(mut self) -> Self {
+        self.draws_all = false;
+        self
+    }
 }
 
 fn told<S: UseCase>(end: impl FnOnce(&mut Own<'_, S>, Standing, &mut Effects) + Send + 'static) -> Settle<S> {
@@ -169,11 +177,12 @@ pub(super) struct HostWork {
     not_begun: Option<HostReceipt>,
     is_told: bool,
     has_kept_place: bool,
+    draws_all: bool,
 }
 
 impl<S: UseCase> From<Job<S>> for HostWork {
     fn from(job: Job<S>) -> Self {
-        let Job { lane, window, within, request, work, lost, not_begun, is_told, has_kept_place } = job;
+        let Job { lane, window, within, request, work, lost, not_begun, is_told, has_kept_place, draws_all } = job;
         Self {
             lane,
             window,
@@ -184,6 +193,7 @@ impl<S: UseCase> From<Job<S>> for HostWork {
             not_begun: not_begun.map(S::receipt),
             is_told,
             has_kept_place,
+            draws_all,
         }
     }
 }
@@ -207,6 +217,7 @@ pub(super) struct Ticket {
     lost: Option<HostReceipt>,
     not_begun: Option<HostReceipt>,
     is_told: bool,
+    draws_all: bool,
 }
 
 /// What a receipt has the host do after it, in order.
@@ -290,8 +301,8 @@ impl HostCore {
 
     /// `job` as a lane takes it, asked for now.
     pub(super) fn ticketed(&mut self, job: HostWork, is_next: bool) -> (Ticket, LaneWork<Option<HostReceipt>>) {
-        let HostWork { window, within, request, work, lost, not_begun, is_told, .. } = job;
-        let ticket = Ticket { origin: self.origin(window, within, request), lost, not_begun, is_told };
+        let HostWork { window, within, request, work, lost, not_begun, is_told, draws_all, .. } = job;
+        let ticket = Ticket { origin: self.origin(window, within, request), lost, not_begun, is_told, draws_all };
         let is_bound = is_next && within.contains(&Scope::Account) && self.start.account_known();
         let account = self.account.service().filter(|_| is_bound).cloned();
         let epoch = ticket.origin.account;
@@ -345,7 +356,9 @@ impl HostCore {
         if ended.is_empty() {
             return false;
         }
+        let mut draws_all = false;
         for outcome in ended {
+            draws_all |= outcome.meta().draws_all;
             match outcome {
                 LaneOutcome::Completed { meta, result: Some(receipt) } => self.end(&meta.origin, Some(receipt), None),
                 LaneOutcome::Completed { meta, result: None } | LaneOutcome::NotBegun { meta } => {
@@ -358,7 +371,9 @@ impl HostCore {
                 }
             }
         }
-        self.kernel.redraw();
+        if draws_all {
+            self.kernel.redraw();
+        }
         self.begin_look_ups();
         true
     }
@@ -517,7 +532,7 @@ mod tests {
             host.core.borrow_mut().submit(Job::on(lane, work).asked_in(window)).unwrap();
             assert_eq!((host.pending_background_jobs(), notes.take()), (1, Vec::new()), "{lane:?}");
 
-            host.flush_background();
+            host.core.borrow_mut().finish_all();
             assert_eq!((host.pending_background_jobs(), notes.take()), (0, vec![String::from("found")]), "{lane:?}");
             assert_eq!((host.job_error(window), host.job_error(other)), (Some(REFUSED), None), "{lane:?}");
         }

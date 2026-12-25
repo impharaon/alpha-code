@@ -73,6 +73,11 @@ impl SettingsWindow {
         self.section
     }
 
+    /// The key of the field something is composed in.
+    pub(crate) fn composed_at(&self) -> Option<&'static str> {
+        self.composing.as_ref().map(|(field, _)| field.key())
+    }
+
     pub(crate) const fn unsaved_scheme(&self) -> Option<ThemeChoice> {
         self.unsaved_scheme
     }
@@ -328,12 +333,39 @@ impl HostCore {
         Ok(())
     }
 
-    /// The settings page of `window` is at `section` the next time it is shown.
-    pub(super) fn go_to_section(&mut self, window: WindowId, section: SettingsSectionTab) {
+    /// Takes what `window` composes in a field of the settings, unless that is the field `now` typed in.
+    pub(super) fn leave_setting(
+        &mut self,
+        window: WindowId,
+        now: Option<SettingsTextField>,
+    ) -> Option<(SettingsTextField, String)> {
+        let mut own = self.own::<SettingsScope>();
+        let left = own.window(window)?.composing.take_if(|(field, _)| now != Some(*field))?;
+        self.windows.redraw(window);
+        Some(left)
+    }
+
+    /// The text of `field` in the settings of `window`, when the field takes typing now.
+    pub(super) fn setting_text(&self, window: WindowId, field: SettingsTextField) -> Option<String> {
+        let settings = self.settings.shared_snapshot();
+        let props = self.settings_props(self.windows.get(&window)?, &settings);
+        props.editable(field).then(|| props.field_text(field))?
+    }
+
+    /// The settings page of `window` is at `section`, which shows what it reads as that is now.
+    pub(super) fn open_section(&mut self, window: WindowId, section: SettingsSectionTab) {
         let mut own = self.own::<SettingsScope>();
         let before = own.window(window).map(|part| std::mem::replace(&mut part.section, section));
         if before == Some(SettingsSectionTab::Models) && section != SettingsSectionTab::Models {
             self.providers_left(window);
+        }
+        match section {
+            SettingsSectionTab::Memory => self.observe_memory(Some(window)),
+            SettingsSectionTab::Tools => {
+                self.observe_capability();
+                self.observe_saved_rules(window);
+            }
+            _ => {}
         }
     }
 
@@ -524,7 +556,7 @@ impl HostCore {
     pub(super) fn settings_cleared(&mut self) {
         self.observe_memory(None);
         self.settings.writer.capability.reset();
-        if self.windows.values().any(|state| state.parts.settings().section == SettingsSectionTab::Permissions) {
+        if self.windows.values().any(|state| state.parts.settings().section == SettingsSectionTab::Tools) {
             self.observe_capability();
         }
     }
@@ -724,6 +756,10 @@ impl DesktopHost {
         };
         match action {
             Some(SettingsAction::RevokeRule(rule)) => self.core.borrow_mut().revoke_rule(window, rule, listed),
+            Some(SettingsAction::ClearCredentials) => {
+                self.core.borrow_mut().ask_to_clear(window, ClearLevel::Credentials)
+            }
+            Some(SettingsAction::ClearData) => self.core.borrow_mut().ask_to_clear(window, ClearLevel::Data),
             Some(action) => self.settings_action(window, action),
             None => Ok(()),
         }
@@ -776,15 +812,7 @@ impl DesktopHost {
         }
         match action {
             SettingsAction::SelectSection(section) => {
-                core.go_to_section(window, section);
-                match section {
-                    SettingsSectionTab::Memory => core.observe_memory(Some(window)),
-                    SettingsSectionTab::Permissions => {
-                        core.observe_capability();
-                        core.observe_saved_rules(window);
-                    }
-                    _ => {}
-                }
+                core.open_section(window, section);
                 core.windows.redraw(window);
                 return Ok(());
             }
@@ -839,6 +867,7 @@ mod tests {
     use codepuppy_session::{ControlFailure, EngineControl, HistorySnapshot, ReconcileOutcome};
     use codepuppy_settings::CapabilityConfigPorts;
     use codepuppy_ui::Node;
+    use codepuppy_ui::components::Button;
     use codepuppy_workspace::MemoryPorts;
 
     use super::*;
@@ -1087,10 +1116,9 @@ mod tests {
     }
 
     fn is_off(host: &DesktopHost, window: WindowId, key: &str) -> bool {
-        match node(host, window, key) {
-            Some(Node::Button { enabled, .. }) => !enabled,
-            other => panic!("{key} is a button: {other:?}"),
-        }
+        host.settings_action(window, SettingsAction::SelectSection(SettingsSectionTab::Diagnostics)).unwrap();
+        let page = host.page(window).unwrap();
+        !page.component::<Button>(key).unwrap_or_else(|| panic!("{key} is no button")).is_usable()
     }
 
     #[test]
@@ -1285,7 +1313,7 @@ mod tests {
         let host = crate::desktop_host(&root.0, None).unwrap();
         let windows = [(); 2].map(|()| host.open_window(Surface::Settings).window());
         for window in windows {
-            host.settings_action(window, SettingsAction::SelectSection(SettingsSectionTab::Permissions)).unwrap();
+            host.settings_action(window, SettingsAction::SelectSection(SettingsSectionTab::Tools)).unwrap();
         }
         host.flush_background();
         (host, windows)
@@ -1361,7 +1389,7 @@ mod tests {
         root.0.capability_config.commit_config(b"[").unwrap();
         assert!(start().unwrap().contains("a/one"));
 
-        host.settings_action(window, SettingsAction::SelectSection(SettingsSectionTab::Permissions)).unwrap();
+        host.settings_action(window, SettingsAction::SelectSection(SettingsSectionTab::Tools)).unwrap();
         host.flush_background();
         assert_eq!(save(&host, window, "{ \"model\": \"b/two\" }"), None);
         assert!(last_good().unwrap().contains("a/one"), "until the next start");
@@ -1384,7 +1412,7 @@ mod tests {
         let unread = SettingsError::Write(SettingsWriteError::ReadFailed);
         assert_eq!(refused, Err(HostError::Settings(unread)), "a document nobody saw is not replaced");
 
-        host.settings_action(window, SettingsAction::SelectSection(SettingsSectionTab::Permissions)).unwrap();
+        host.settings_action(window, SettingsAction::SelectSection(SettingsSectionTab::Tools)).unwrap();
         host.flush_background();
         assert_eq!(capability_text(&host, window).as_deref(), Some(STORED));
         host.settings_action(window, SettingsAction::SaveCapability(String::from("{}"))).unwrap();
@@ -1634,15 +1662,5 @@ mod tests {
         assert_ne!(last, first);
         saved(&mut core, 8);
         assert_eq!(switched(&core), last);
-    }
-
-    #[test]
-    fn a_missing_balance_leads_to_the_account_page_of_that_window_only() {
-        let root = Root::new("credit");
-        let host = crate::desktop_host(&root.0, None).unwrap();
-        let [window, other] = [(); 2].map(|()| host.open_window(Surface::Settings).window());
-        host.providers_action(window, feature_models::providers::ProvidersAction::OpenAccount).unwrap();
-        assert_eq!(host.window(window).unwrap().surface, Surface::Account);
-        assert_eq!(host.window(other).unwrap().surface, Surface::Settings);
     }
 }

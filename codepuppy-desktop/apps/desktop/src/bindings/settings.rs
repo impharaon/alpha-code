@@ -22,7 +22,7 @@ use feature_settings::{
 
 use super::status;
 use crate::application::{HostError, WindowMemory};
-use crate::composition::{SettingsPortsBox, short_revision};
+use crate::composition::SettingsPortsBox;
 
 /// The notification sounds that ship with the desktop, in the order the page offers them. The
 /// same ids and order as the current desktop's `SOUND_OPTIONS`
@@ -176,7 +176,6 @@ pub fn props(settings: &SettingsSnapshot, window: WindowSettings) -> SettingsPro
         os_sandbox: window.os_sandbox,
         keychain: window.keychain,
         clearing: window.clearing,
-        revision: settings.ui.as_ref().map(|authority| short_revision(&authority.revision)),
         last_error: window.refused.as_ref().map(|refused| last_error(refused, health(settings.state))),
         unsaved_scheme: window.unsaved_scheme,
         sound_options: BUILT_IN_SOUNDS.iter().map(|sound| (*sound).to_owned()).collect(),

@@ -166,6 +166,9 @@ pub struct SubmissionRecord {
     pub state: SubmissionState,
     /// How sending this very message ended before, when nobody knows that yet.
     pub unconfirmed: Option<AmbiguousSendCause>,
+    /// The submission actually sent in an earlier unconfirmed attempt of this same id, kept while a retry is
+    /// on its way so finding it already admitted settles the tier and execution agent that really ran.
+    pub(crate) sent_before: Option<PromptSubmissionSnapshot>,
     /// The command that may have run, to be looked for.
     pub command: Option<SentCommand>,
     /// The messages that came back whose words it repeats.
@@ -344,7 +347,9 @@ impl Snapshot {
         let latest = self
             .latest_submission(key)
             .filter(|record| last.is_none_or(|last| record.submission.message_id >= last.message_id));
-        if let Some(agent) = latest.and_then(|record| record.submission.agent.as_deref()) {
+        if let Some(agent) =
+            latest.and_then(|record| record.sent_before.as_ref().unwrap_or(&record.submission).agent.as_deref())
+        {
             return Some(PermissionTier::from_agent_name(Some(agent)));
         }
         match &key.session {

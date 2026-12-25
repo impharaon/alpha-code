@@ -37,7 +37,7 @@ use crate::elicitation::{ElicitationReply, ElicitationVerdict};
 use crate::engine_control::{ControlFailure, EngineControl};
 use crate::media_prefetch::classify_attachment;
 use crate::on_its_way::{Repeated, Unclear, send_what_did_not_arrive};
-use crate::prompt::{PreviousSubmission, PromptInput, PromptOrigin, prepare_submission};
+use crate::prompt::{PreviousSubmission, PromptInput, PromptOrigin, prepare_submission, same_revisions};
 use crate::recovery::{PromptRecoveryAction, ambiguous_recovery, definite_recovery};
 use crate::timeline::{
     AttachmentPart, HistorySnapshot, LiveEvent, LiveOutcome, MergeReport, MessageRole, SessionTimeline, TimelineEvent,
@@ -165,11 +165,21 @@ pub struct PromptReceipt {
     pub called: Option<bool>,
     /// Nothing was sent, and why.
     pub held_back: Option<HeldBack>,
+    /// Read-only probe found an earlier attempt of this id already admitted, so nothing was sent again.
+    pub found_before_send: bool,
 }
 
 impl From<PromptAdmission> for PromptReceipt {
     fn from(admission: PromptAdmission) -> Self {
-        Self { admission, probed: None, command: None, arrived: Vec::new(), called: None, held_back: None }
+        Self {
+            admission,
+            probed: None,
+            command: None,
+            arrived: Vec::new(),
+            called: None,
+            held_back: None,
+            found_before_send: false,
+        }
     }
 }
 
@@ -212,7 +222,13 @@ pub fn send_prepared(
         let found = probe_submission(ports, submission, Some(earlier));
         if found != ReconcileOutcome::Absent {
             let command = Some(earlier.clone());
-            return PromptReceipt { probed: Some(found), command, called: Some(true), ..PromptReceipt::unanswered() };
+            return PromptReceipt {
+                probed: Some(found),
+                command,
+                called: Some(true),
+                found_before_send: found == ReconcileOutcome::Accepted,
+                ..PromptReceipt::unanswered()
+            };
         }
     }
     let kind = match earlier {
@@ -555,14 +571,12 @@ impl SessionService {
         let again = self.sent_before(key, &directory, &draft);
         let latest = || self.snapshot.latest_submission(key).filter(|sent| self.snapshot.came_back(sent));
         let prior = again.or_else(latest);
-        let same_draft = prior.is_some_and(|sent| self.is_back(key, &sent.submission.message_id));
-        let parts = self.prompt_parts(key, &draft, prior.filter(|_| same_draft));
+        let parts = self.prompt_parts(key, &draft, prior);
         let (parts, comments) = self.snapshot.with_comments(key, &draft.text, parts, is_outdated);
         let previous = prior.map(|sent| PreviousSubmission {
             snapshot: &sent.submission,
             picked_agent: sent.confirmed.agent.as_deref(),
             attachment_revisions: &sent.confirmed.revisions,
-            same_draft,
         });
         let input = PromptInput {
             session_id: key.session.clone().or_else(|| self.snapshot.begins(key, &directory)),
@@ -600,22 +614,17 @@ impl SessionService {
         Ok(prepared)
     }
 
-    /// Whether `message` is still among the came-back words in the composer of `key` (not deleted and retyped).
-    fn is_back(&self, key: &DraftKey, message: &MessageId) -> bool {
-        self.back.get(key).is_some_and(|back| back.iter().any(|repeated| repeated.message() == message))
-    }
-
-    /// The message with the content of `draft` that was sent from there, came back unchanged and did not arrive,
-    /// as far as anybody knows.
+    /// The message with the content of `draft` that was sent from there, came back and did not arrive,
+    /// as far as anybody knows. Decided purely by comparing content at send press, never by keystroke history.
     fn sent_before(&self, key: &DraftKey, directory: &CanonicalDirectory, draft: &Draft) -> Option<&SubmissionRecord> {
         self.snapshot.submissions.values().rev().find(|sent| {
             let had = &sent.confirmed;
             self.snapshot.came_back(sent)
                 && sent.key == *key
-                && self.is_back(key, &sent.submission.message_id)
                 && sent.submission.directory == *directory
-                && (&had.text, &had.attachments, &had.revisions, &had.agent, &had.model, &had.variant)
-                    == (&draft.text, &draft.attachments, &draft.revisions, &draft.agent, &draft.model, &draft.variant)
+                && same_revisions(&had.revisions, &draft.revisions)
+                && (&had.text, &had.attachments, &had.agent, &had.model, &had.variant)
+                    == (&draft.text, &draft.attachments, &draft.agent, &draft.model, &draft.variant)
         })
     }
 
@@ -644,11 +653,16 @@ impl SessionService {
                 self.snapshot.last_models.entry(session.clone()).or_insert(started);
             }
         }
-        let unconfirmed = self.snapshot.submissions.get(&message_id).and_then(|before| match before.state {
-            SubmissionState::Unconfirmed { cause } => Some(cause),
-            SubmissionState::Sending => before.unconfirmed,
-            SubmissionState::Rejected { .. } => None,
-        });
+        let (unconfirmed, sent_before) = self
+            .snapshot
+            .submissions
+            .get(&message_id)
+            .map(|before| match before.state {
+                SubmissionState::Unconfirmed { cause } => (Some(cause), Some(before.submission.clone())),
+                SubmissionState::Sending => (before.unconfirmed, before.sent_before.clone()),
+                SubmissionState::Rejected { .. } => (None, None),
+            })
+            .unwrap_or((None, None));
         let state = SubmissionState::Sending;
         let is_stopped = false;
         let record = SubmissionRecord {
@@ -657,6 +671,7 @@ impl SessionService {
             confirmed,
             state,
             unconfirmed,
+            sent_before,
             command,
             repeats,
             unclear,
@@ -675,6 +690,9 @@ impl SessionService {
             return;
         };
         let is_unknown = record.unconfirmed;
+        if let Some(previous) = record.sent_before.take() {
+            record.submission = previous;
+        }
         // Nothing of it is on its way any more, whatever else is known of it.
         record.state = is_unknown.map_or(SubmissionState::Rejected { error: DefiniteSendError::Conflict }, |cause| {
             SubmissionState::Unconfirmed { cause }
@@ -735,15 +753,27 @@ impl SessionService {
             return self.settle_admitted(message_id);
         }
         let command = receipt.command.clone();
+        let found_before_send = receipt.found_before_send;
         let failure = match receipt {
             PromptReceipt { admission: PromptAdmission::Rejected { failure }, probed, .. }
                 if probed != Some(ReconcileOutcome::Accepted) =>
             {
                 failure
             }
-            _ => return self.settle_admitted(message_id),
+            _ => {
+                if found_before_send
+                    && let Some(record) = self.snapshot.submissions.get_mut(message_id)
+                    && let Some(previous) = record.sent_before.take()
+                {
+                    record.submission = previous;
+                }
+                return self.settle_admitted(message_id);
+            }
         };
         let record = self.snapshot.submissions.get_mut(message_id).ok_or(DomainError::UnknownSubmission)?;
+        if !found_before_send {
+            record.sent_before = None;
+        }
         let (message_id, was_on_its_way) = (message_id.clone(), record.is_on_its_way());
         let (key, confirmed) = (record.key.clone(), record.confirmed.clone());
         let error = match (failure, record.state) {
@@ -794,6 +824,11 @@ impl SessionService {
         outcome: ReconcileOutcome,
     ) -> Result<ReconcileOutcome, DomainError> {
         if outcome == ReconcileOutcome::Accepted {
+            if let Some(record) = self.snapshot.submissions.get_mut(message_id)
+                && let Some(previous) = record.sent_before.take()
+            {
+                record.submission = previous;
+            }
             self.settle_admitted(message_id)?;
         }
         let record = self.snapshot.submissions.get_mut(message_id);
@@ -1159,7 +1194,7 @@ impl SessionService {
             .latest_submission(key)
             .filter(|record| last.flatten().is_none_or(|last| record.submission.message_id >= last.message_id));
         let sent = latest.and_then(|record| {
-            let agent = record.submission.agent.as_deref()?;
+            let agent = record.sent_before.as_ref().unwrap_or(&record.submission).agent.as_deref()?;
             // A picked agent the user explicitly took back must not be re-sent as the execution agent.
             (record.confirmed.agent.as_deref() == Some(agent) && draft.agent.is_none())
                 .then_some(ENGINE_AGENT)
@@ -1184,7 +1219,7 @@ impl SessionService {
     ) -> Vec<PromptPartSnapshotV1> {
         let files = draft.parts();
         let mentioned = mention_parts(&draft.text, &draft.mentions);
-        if let Some(previous) = previous.filter(|sent| sent.confirmed.revisions == draft.revisions) {
+        if let Some(previous) = previous.filter(|sent| same_revisions(&sent.confirmed.revisions, &draft.revisions)) {
             let is_transcript = |part: &&PromptPartSnapshotV1| matches!(part, PromptPartSnapshotV1::Text { .. });
             let before = previous.submission.parts.iter().filter(|part| !is_transcript(part));
             if previous.submission.text == draft.text && before.eq(files.iter().chain(&mentioned)) {
@@ -1208,7 +1243,10 @@ impl SessionService {
         if self.snapshot.is_admitted(message_id) {
             return;
         }
-        if let Some(record) = self.snapshot.submissions.remove(message_id) {
+        if let Some(mut record) = self.snapshot.submissions.remove(message_id) {
+            if let Some(previous) = record.sent_before.take() {
+                record.submission = previous;
+            }
             self.record_admitted(&record);
         }
     }

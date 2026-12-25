@@ -48,12 +48,6 @@ pub(crate) struct Repeated {
     text: String,
 }
 
-impl Repeated {
-    pub(crate) const fn message(&self) -> &MessageId {
-        &self.message
-    }
-}
-
 /// A message whose words another one repeats and of which nobody knows whether it arrived.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Unclear {
@@ -114,7 +108,7 @@ impl PreparedPrompt {
         let went = |url: &str| {
             arrived.iter().any(|earlier| {
                 earlier.draft.attachments.iter().any(|file| file.url == url)
-                    && earlier.draft.revisions.get(url) == self.confirmed.revisions.get(url)
+                    && crate::prompt::same_revision(earlier.draft.revisions.get(url), self.confirmed.revisions.get(url))
             })
         };
         left.confirmed.attachments.retain(|file| !went(&file.url));
@@ -162,7 +156,11 @@ pub fn send_what_did_not_arrive(
         && prepared.command().is_none()
         && probe_submission(ports, prepared.submission(), None) == ReconcileOutcome::Accepted
     {
-        return PromptReceipt { probed: Some(ReconcileOutcome::Accepted), ..PromptReceipt::unanswered() };
+        return PromptReceipt {
+            probed: Some(ReconcileOutcome::Accepted),
+            found_before_send: true,
+            ..PromptReceipt::unanswered()
+        };
     }
     let has_arrived = |earlier: &&Unclear| {
         probe_submission(ports, &earlier.submission, earlier.command.as_ref()) == ReconcileOutcome::Accepted
@@ -405,7 +403,10 @@ impl SessionService {
             draft.text = without(&draft.text, back, is_gone);
             draft.attachments.retain(|file| {
                 !sent.confirmed.attachments.contains(file)
-                    || draft.revisions.get(&file.url) != sent.confirmed.revisions.get(&file.url)
+                    || !crate::prompt::same_revision(
+                        sent.confirmed.revisions.get(&file.url),
+                        draft.revisions.get(&file.url),
+                    )
             });
             draft.prune_revisions();
             if (&draft.model, &draft.variant) == (&sent.confirmed.model, &sent.confirmed.variant) {

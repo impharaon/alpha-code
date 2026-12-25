@@ -70,18 +70,30 @@ pub struct PreviousSubmission<'a> {
     pub picked_agent: Option<&'a str>,
     /// Content revisions of attachments when `snapshot` was sent (`SubmissionRecord::confirmed.revisions`).
     pub attachment_revisions: &'a BTreeMap<String, Sha256Digest>,
-    /// Whether the current draft is still what came back from `snapshot` (not deleted and retyped).
-    pub same_draft: bool,
+}
+
+/// Whether `after` agrees with `before` on a file's revision. `before == None` means the revision
+/// was not known when the earlier attempt was sent, so a digest arriving later is "not known then",
+/// not "changed".
+pub(crate) fn same_revision(before: Option<&Sha256Digest>, after: Option<&Sha256Digest>) -> bool {
+    match (before, after) {
+        (Some(a), Some(b)) => a == b,
+        (None, _) => true,
+        (Some(_), None) => false,
+    }
+}
+
+/// Whether every attachment revision known when the earlier attempt was sent still matches `after`.
+pub(crate) fn same_revisions(before: &BTreeMap<String, Sha256Digest>, after: &BTreeMap<String, Sha256Digest>) -> bool {
+    before.iter().all(|(url, digest)| same_revision(Some(digest), after.get(url)))
 }
 
 /// Same destination and content. A new-session input matches the previous submission of the
 /// same draft, whose session id was minted for it. Delivery, tier and the tier-derived execution
 /// agent are not content; the agent the user picked (`picked_agent`) and attachment revisions are
-/// (U-39, design §4.12).
+/// (U-39, design §4.12). Identity is decided when send is pressed by comparing what is being sent
+/// with what was sent, never by keystroke history.
 fn same_content(previous: PreviousSubmission<'_>, next: &PromptInput) -> bool {
-    if !previous.same_draft {
-        return false;
-    }
     let same_session = match &next.session_id {
         Some(session) => previous.snapshot.session_id.as_ref() == Some(session),
         None => previous.snapshot.session_id.is_some(),
@@ -90,7 +102,7 @@ fn same_content(previous: PreviousSubmission<'_>, next: &PromptInput) -> bool {
         && previous.snapshot.directory == next.directory
         && previous.snapshot.text == next.text
         && previous.snapshot.parts == next.parts
-        && previous.attachment_revisions == &next.attachment_revisions
+        && same_revisions(previous.attachment_revisions, &next.attachment_revisions)
         && previous.picked_agent == next.picked_agent.as_deref()
         && previous.snapshot.model == next.model
         && previous.snapshot.variant == next.variant

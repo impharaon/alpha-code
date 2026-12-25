@@ -1485,6 +1485,22 @@ fn a_lost_answer_retried_under_ask_keeps_one_message_in_the_real_engine() {
         let history = conn.fetch_history_snapshot(&session).unwrap();
         assert_eq!(history.messages.iter().filter(|m| m.id == first_id).count(), 1);
         assert_eq!(rows(&run.rt).iter().filter(|row| *row == "check the notes").count(), 1);
+        let engine_agent_first = history.last_agent.as_ref().and_then(|last| last.agent.as_deref());
+        assert_eq!(
+            PermissionTier::from_agent_name(engine_agent_first),
+            PermissionTier::Auto,
+            "real engine kept Auto for the already-admitted first message"
+        );
+        assert_eq!(
+            sessions.snapshot().submitted_tier(&chat_key),
+            Some(PermissionTier::Auto),
+            "submitted_tier must reflect Auto (the running step), not Ask chosen since"
+        );
+        assert_eq!(
+            sessions.snapshot().tier(&chat_key),
+            Some(PermissionTier::Ask),
+            "Ask stays chosen for the next message"
+        );
 
         // 2) Admitted by the real engine, answer lost and probe still unknown; user changes tier to Ask and
         // retries: the second HTTP post carries the SAME message id and Ask's execution agent, and the real
@@ -1498,6 +1514,9 @@ fn a_lost_answer_retried_under_ask_keeps_one_message_in_the_real_engine() {
         let SubmitOutcome::Unconfirmed { message_id: second_id, .. } = second else {
             panic!("expected unconfirmed second attempt: {second:?}");
         };
+        // Wait for the already-admitted attempt 1 turn to settle under Auto before the HTTP retry switches
+        // the session agent to Ask, keeping the engine's recorded agent for `second_id` deterministic.
+        run.ends_with("answered second");
         sessions.apply(SessionCommand::SelectTier { key: chat_key.clone(), tier: PermissionTier::Ask }).unwrap();
         let retried_http = sessions.submit_prompt(&chat_key, directory, PromptOrigin::Composer, &port, &ids).unwrap();
         assert_eq!(
@@ -1512,10 +1531,21 @@ fn a_lost_answer_retried_under_ask_keeps_one_message_in_the_real_engine() {
             assert_eq!(sent[2].agent.as_deref(), Some(ASK_AGENT), "retry carries Ask execution agent");
             assert_eq!(sent[2].tier, Some(PermissionTier::Ask));
         }
-        run.ends_with("answered second");
         let history = conn.fetch_history_snapshot(&session).unwrap();
         assert_eq!(history.messages.iter().filter(|m| m.id == second_id).count(), 1);
         assert_eq!(rows(&run.rt).iter().filter(|row| *row == "check again").count(), 1);
+        let engine_agent_second = history.last_agent.as_ref().and_then(|last| last.agent.as_deref());
+        assert_eq!(
+            PermissionTier::from_agent_name(engine_agent_second),
+            PermissionTier::Auto,
+            "the already-admitted message ran under Auto, not re-run under Ask"
+        );
+        assert_eq!(
+            sessions.snapshot().submitted_tier(&chat_key),
+            Some(PermissionTier::Ask),
+            "HTTP retry switched the session agent to Ask"
+        );
+        assert_eq!(sessions.snapshot().tier(&chat_key), Some(PermissionTier::Ask));
         assert_eq!(told(&machine).len(), 3, "each user message ran once");
     }
 

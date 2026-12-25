@@ -33,7 +33,10 @@ fn input(session_id: Option<&str>) -> PromptInput {
             model_id: ModelId::new("v4").unwrap(),
         }),
         variant: Some(ReasoningVariantId::new("高").unwrap()),
-        attachment_revisions: BTreeMap::new(),
+        attachment_revisions: BTreeMap::from([(
+            String::from("file:///tmp/截图.png"),
+            Sha256Digest::from_bytes([0x11; 32]),
+        )]),
     }
 }
 
@@ -42,7 +45,7 @@ fn prev<'a>(
     picked_agent: Option<&'a str>,
     attachment_revisions: &'a BTreeMap<String, Sha256Digest>,
 ) -> PreviousSubmission<'a> {
-    PreviousSubmission { snapshot, picked_agent, attachment_revisions, same_draft: true }
+    PreviousSubmission { snapshot, picked_agent, attachment_revisions }
 }
 
 #[test]
@@ -77,7 +80,17 @@ fn unchanged_content_reuses_session_and_message_ids() {
     )
     .unwrap();
     assert_eq!(again, first);
-    assert_eq!(again.text, "帮我重构这个函数，保持行为不变 🚀", "UTF-8 text is kept byte for byte");
+    // A digest that was not known when the earlier attempt was sent (`{}`) is "not known then",
+    // not "changed" when it arrives later.
+    let unread = PromptInput { attachment_revisions: BTreeMap::new(), ..input(Some("ses_a")) };
+    let first_unread = prepare_submission(None, unread.clone(), &ids).unwrap();
+    let late_rev = prepare_submission(
+        Some(prev(&first_unread, unread.picked_agent.as_deref(), &unread.attachment_revisions)),
+        input(Some("ses_a")),
+        &ids,
+    )
+    .unwrap();
+    assert_eq!(late_rev.message_id, first_unread.message_id);
 }
 
 #[test]
@@ -95,6 +108,10 @@ fn every_content_field_change_mints_a_new_message_id() {
         ("text", PromptInput { text: String::from("帮我重构这个函数"), ..input(Some("ses_a")) }),
         ("parts", PromptInput { parts: Vec::new(), ..input(Some("ses_a")) }),
         ("attachment_revision", PromptInput { attachment_revisions: rev, ..input(Some("ses_a")) }),
+        (
+            "attachment_revision_missing_after_known",
+            PromptInput { attachment_revisions: BTreeMap::new(), ..input(Some("ses_a")) },
+        ),
         ("picked_agent_cleared", PromptInput { picked_agent: None, ..input(Some("ses_a")) }),
         (
             "picked_agent_changed_same_execution_agent",
@@ -169,11 +186,6 @@ fn new_session_mints_a_session_id_and_keeps_it_while_the_directory_is_unchanged(
         prepare_submission(Some(previous), PromptInput { text: String::from("改"), ..input(None) }, &ids).unwrap();
     assert_ne!(edited.message_id, first.message_id);
     assert_eq!(edited.session_id, Some(minted.clone()));
-    // Deleted and retyped draft: new message id, same pending session in the same directory.
-    let retyped_prev = PreviousSubmission { same_draft: false, ..previous };
-    let retyped = prepare_submission(Some(retyped_prev), input(None), &ids).unwrap();
-    assert_ne!(retyped.message_id, first.message_id);
-    assert_eq!(retyped.session_id, Some(minted.clone()));
     // Another directory abandons the pending session and mints a fresh one.
     let moved = PromptInput { directory: CanonicalDirectory::new("/Users/a/other").unwrap(), ..input(None) };
     let moved = prepare_submission(Some(previous), moved, &ids).unwrap();

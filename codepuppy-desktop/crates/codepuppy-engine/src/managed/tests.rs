@@ -969,7 +969,8 @@ fn a_signal_that_says_the_engine_is_broken_ends_it_whoever_listens() {
         eventually(name, || !lock(&bench.host.lost).is_empty());
         let lost = lock(&bench.host.lost).pop().unwrap();
         let StopOutcome::AlreadyExited(status) = lost.report.process else { panic!("{name}: {lost:?}") };
-        assert_eq!(std::os::unix::process::ExitStatusExt::signal(&status), Some(number), "{name}: {lost:?}");
+        let signal = format!("signal: {number} ({name})");
+        assert!(status.to_string().starts_with(&signal), "{signal}: {lost:?}");
         assert!(!group_runs(started.process.pid()), "{name}");
     }
 }

@@ -2825,7 +2825,8 @@
       "verificationTests": [
         "codepuppy-desktop/apps/desktop/src/application/automation.rs::a_wake_after_sleeping_through_slots_follows_the_catch_up_rule_once",
         "codepuppy-desktop/apps/desktop/src/application/automation.rs::a_sleep_is_noticed_by_the_poll_alone_and_looks_a_run_up_at_once",
-        "codepuppy-desktop/crates/codepuppy-extensions/src/supervisor/tests.rs::sleep_and_wake_never_trip_a_false_heartbeat_stall_or_handshake_timeout",
+        "codepuppy-desktop/crates/codepuppy-extensions/src/supervisor/tests.rs::sleep_and_wake_never_trip_a_false_handshake_timeout",
+        "codepuppy-desktop/apps/desktop/src/application/automation.rs::an_engine_is_not_held_to_the_time_the_computer_sleeps",
         "codepuppy-desktop/apps/desktop/src/application/automation.rs::a_wake_the_system_tells_of_starts_what_came_due",
         "codepuppy-desktop/apps/desktop/src/application/customization.rs::the_supervisor_of_the_code_of_packages_hears_of_the_sleep_and_of_the_wake",
         "codepuppy-desktop/tests/scenarios/engine_on_demand.rs::credentials_are_renewed_before_they_end_and_at_once_after_a_sleep_past_their_end"
@@ -2833,7 +2834,7 @@
       "provenBy": "codepuppy-desktop/apps/desktop/src/application/automation.rs::a_sleep_is_noticed_by_the_poll_alone_and_looks_a_run_up_at_once",
       "evidenceLevel": "③",
       "status": "partial-with-gap",
-      "gap": "系统的睡眠和唤醒已经接上：一唤醒就补上到点的定时、续上到期的登录凭证，睡过去的时间不算在插件代码头上。没有让真实机器睡眠后验过，这一条的真机用例已写好待跑，机器要有人或管理员叫醒。应用退出后由 `launchd` 到点启动，任务计划程序没有接。",
+      "gap": "系统的睡眠和唤醒已经接上：一唤醒就补上到点的定时、续上到期的登录凭证，睡过去的时间不算在引擎和插件代码头上。没有让真实机器睡眠后验过，这一条的真机用例已写好待跑，机器要有人或管理员叫醒。应用退出后由 `launchd` 到点启动，任务计划程序没有接。",
       "absentInNative": ["schtasks"]
     },
     {

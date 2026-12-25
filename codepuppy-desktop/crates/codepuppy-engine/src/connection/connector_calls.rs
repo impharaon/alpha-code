@@ -8,6 +8,7 @@ use std::collections::{BTreeSet, VecDeque};
 
 use codepuppy_contracts::entities::{CanonicalDirectory, SessionId, ToolOrigin};
 use codepuppy_contracts::primitives::UtcTimestamp;
+use serde::Deserialize;
 use serde_json::Value;
 
 use super::EngineConnectionHandle;
@@ -60,9 +61,16 @@ pub struct ConnectorCalls {
     last: i64,
 }
 
+/// A part of a message that calls a tool.
+#[derive(Deserialize)]
+struct ToolPart {
+    state: Value,
+    time: Value,
+}
+
 fn call_of(part: &Value, connectors: &BTreeSet<String>) -> Option<ConnectorCall> {
-    let state = part.get("state").filter(|_| text(part, "type") == Some("tool"))?;
-    let time = part.get("time")?;
+    let is_call = text(part, "type") == Some("tool");
+    let ToolPart { state, time } = is_call.then(|| ToolPart::deserialize(part).ok()).flatten()?;
     let at = |field: &str| time.get(field).and_then(Value::as_i64);
     let identity = ToolDisplay::of_metadata(state.get("metadata"))?.identity;
     if identity.source != ToolOrigin::Mcp || !connectors.contains(&identity.origin) {
@@ -70,7 +78,7 @@ fn call_of(part: &Value, connectors: &BTreeSet<String>) -> Option<ConnectorCall>
     }
     let began = at("ran").or_else(|| at("created"))?;
     let took = at("completed").map(|ended| u64::try_from(ended - began).unwrap_or_default());
-    let end = match text(state, "status") {
+    let end = match text(&state, "status") {
         Some("completed") => CallEnd::Done(took),
         Some("error") => CallEnd::Failed(took),
         _ => CallEnd::Running,

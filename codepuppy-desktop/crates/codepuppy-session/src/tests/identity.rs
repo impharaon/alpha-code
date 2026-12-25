@@ -1,0 +1,1103 @@
+//! Message identity table (I-41, U-39, design §4.12).
+//!
+//! Every row specifies what was sent first, the state of that first submission, the single field
+//! (or pair of fields) changed before sending again, and the expected identity relation, chat
+//! relation, outgoing parameters (execution agent, tier, delivery), and draft-clearing behavior.
+
+use codepuppy_contracts::entities::{CanonicalDirectory, MessageId, SessionId};
+use codepuppy_contracts::models::{EngineModelRef, ModelId, ProviderId, ReasoningVariantId};
+use codepuppy_contracts::permissions::{ASK_AGENT, PermissionTier, READONLY_AGENT, UNSANDBOXED_AGENT};
+use codepuppy_contracts::ports::SequentialIdMint;
+use codepuppy_contracts::primitives::{AmbiguousCause, Sha256Digest};
+use codepuppy_contracts::session::{
+    ChangeSide, CommentedLine, DefiniteSendError, PromptAdmission, PromptDelivery, PromptSubmissionSnapshot,
+};
+
+use super::{ScriptedEngine, ambiguous, definite, dir, key, session};
+use crate::composer::{ENGINE_AGENT, Mention, Mentioned, Picked, Then};
+use crate::prompt::PromptOrigin;
+use crate::service::{PromptReceipt, SessionService, SubmitOutcome, send_prepared};
+use crate::{AttachmentRef, Command, DraftKey, ReconcileOutcome};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FirstState {
+    /// Still in flight (`SubmissionState::Sending`); draft left the composer at press time.
+    OnItsWay,
+    /// Outcome unknown (`Unconfirmed`), read-only probe says `StillUnknown`: second press sends.
+    UnknownStillUnknown,
+    /// Outcome unknown (`Unconfirmed`), read-only probe discovers `Accepted`: nothing resent.
+    UnknownFoundAdmitted,
+    /// Definite refusal (`Rejected`): draft returned, no probe needed.
+    RefusedForCertain,
+    /// Already admitted: first draft cleared, typing the same words is a brand-new message.
+    Admitted,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum InitialQuote {
+    None,
+    ReviewComment,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FirstSpec {
+    session: Option<&'static str>,
+    directory: &'static str,
+    text: &'static str,
+    quote: InitialQuote,
+    attachment: Option<(&'static str, Option<u8>)>,
+    picked_agent: Option<&'static str>,
+    model: Option<(&'static str, &'static str)>,
+    variant: Option<&'static str>,
+    delivery: PromptDelivery,
+    tier: PermissionTier,
+}
+
+impl FirstSpec {
+    const fn existing() -> Self {
+        Self {
+            session: Some("ses_1"),
+            directory: "/Users/a/project",
+            text: "甲",
+            quote: InitialQuote::None,
+            attachment: Some(("file:///Users/a/project/notes.mp4", Some(0x01))),
+            picked_agent: None,
+            model: Some(("deepseek-byok", "v4")),
+            variant: Some("高"),
+            delivery: PromptDelivery::Queue,
+            tier: PermissionTier::Auto,
+        }
+    }
+
+    const fn new_chat() -> Self {
+        Self { session: None, ..Self::existing() }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Change {
+    Nothing,
+    Chat(&'static str),
+    Folder(&'static str),
+    Text(&'static str),
+    QuoteAdded,
+    QuoteCommentRewritten,
+    AttachmentReplaced,
+    AttachmentRevision(u8),
+    AgentPicked(&'static str),
+    AgentTakenBack,
+    Model(&'static str, &'static str),
+    Variant(Option<&'static str>),
+    Delivery(PromptDelivery),
+    Tier(PermissionTier),
+    TierAndAgentPicked(PermissionTier, &'static str),
+    TierAndText(PermissionTier, &'static str),
+    DeliveryAndAttachment(PromptDelivery),
+    DeleteAndRetype,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IdRel {
+    Same,
+    New,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChatRel {
+    Same,
+    New,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DraftAfter {
+    /// The came-back draft of the retried/admitted message is cleared.
+    Cleared,
+    /// When the first message settles late, the newer draft (or second message's draft) stays untouched.
+    NewerDraftProtected,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Expect {
+    id: IdRel,
+    chat: ChatRel,
+    sent_count: usize,
+    agent: Option<&'static str>,
+    tier: Option<PermissionTier>,
+    delivery: PromptDelivery,
+    draft_after: DraftAfter,
+}
+
+struct Row {
+    name: &'static str,
+    first: FirstSpec,
+    state: FirstState,
+    change: Change,
+    expect: Expect,
+}
+
+fn digest(byte: u8) -> Sha256Digest {
+    Sha256Digest::from_bytes([byte; 32])
+}
+
+fn model_ref(provider: &str, model: &str) -> EngineModelRef {
+    EngineModelRef { provider_id: ProviderId::new(provider).unwrap(), model_id: ModelId::new(model).unwrap() }
+}
+
+fn variant_id(value: &str) -> ReasoningVariantId {
+    ReasoningVariantId::new(value).unwrap()
+}
+
+fn attachment(url: &str) -> AttachmentRef {
+    let filename = url.rsplit('/').next().map(str::to_owned);
+    AttachmentRef { mime: String::new(), url: url.to_owned(), filename }
+}
+
+fn commented_line(path: &str) -> CommentedLine {
+    CommentedLine {
+        path: path.to_owned(),
+        side: ChangeSide::New,
+        line: 12,
+        is_changed: true,
+        text: String::from("let x = 1;"),
+        excerpt: None,
+        turn: MessageId::new("msg_turn").unwrap(),
+        patch: Sha256Digest::hash_bytes(b"patch"),
+    }
+}
+
+fn seed_draft(
+    sessions: &mut SessionService,
+    draft_key: &DraftKey,
+    spec: FirstSpec,
+) -> Option<codepuppy_contracts::session::CommentId> {
+    sessions.apply(Command::SelectTier { key: draft_key.clone(), tier: spec.tier }).unwrap();
+    sessions.apply(Command::EditDraft { key: draft_key.clone(), text: spec.text.to_owned() }).unwrap();
+    if let Some((url, rev)) = spec.attachment {
+        sessions
+            .apply(Command::AttachToDraft {
+                key: draft_key.clone(),
+                attachment: attachment(url),
+                content: rev.map(digest),
+            })
+            .unwrap();
+    }
+    sessions
+        .apply(Command::SetDraftAgent { key: draft_key.clone(), agent: spec.picked_agent.map(str::to_owned) })
+        .unwrap();
+    sessions
+        .apply(Command::SetDraftModel {
+            key: draft_key.clone(),
+            model: spec.model.map(|(p, m)| model_ref(p, m)),
+            variant: spec.variant.map(variant_id),
+        })
+        .unwrap();
+    match spec.quote {
+        InitialQuote::None => None,
+        InitialQuote::ReviewComment => {
+            Some(sessions.comment(draft_key, commented_line("src/lib.rs"), String::from("初稿备注")))
+        }
+    }
+}
+
+fn run_row(row: &Row) {
+    let mut sessions = SessionService::new();
+    let ids = SequentialIdMint::default();
+    let first_key = key(1, row.first.session);
+    let first_dir = CanonicalDirectory::new(row.first.directory).unwrap();
+    let first_origin = PromptOrigin::for_followup(row.first.delivery);
+    let comment_id = seed_draft(&mut sessions, &first_key, row.first);
+
+    // Execute attempt 1 into `row.state`.
+    let engine = match row.state {
+        FirstState::OnItsWay => ScriptedEngine::new([], ReconcileOutcome::StillUnknown),
+        FirstState::UnknownStillUnknown | FirstState::UnknownFoundAdmitted => {
+            ScriptedEngine::new([ambiguous(AmbiguousCause::Timeout)], ReconcileOutcome::StillUnknown)
+        }
+        FirstState::RefusedForCertain => {
+            ScriptedEngine::new([definite(DefiniteSendError::Conflict)], ReconcileOutcome::Absent)
+        }
+        FirstState::Admitted => ScriptedEngine::new([PromptAdmission::Admitted], ReconcileOutcome::Absent),
+    };
+
+    let first_sub: PromptSubmissionSnapshot = if row.state == FirstState::OnItsWay {
+        let prepared = sessions.prepare_prompt_submission(&first_key, first_dir.clone(), first_origin, &ids).unwrap();
+        let sub = prepared.submission().clone();
+        sessions.begin_prompt_submission(prepared);
+        engine.sent.lock().unwrap().push(sub.clone());
+        sub
+    } else {
+        let outcome = sessions.submit_prompt(&first_key, first_dir.clone(), first_origin, &engine, &ids).unwrap();
+        match row.state {
+            FirstState::UnknownStillUnknown | FirstState::UnknownFoundAdmitted => {
+                assert!(matches!(outcome, SubmitOutcome::Unconfirmed { .. }), "{}: {outcome:?}", row.name);
+            }
+            FirstState::RefusedForCertain => {
+                assert!(matches!(outcome, SubmitOutcome::Rejected { .. }), "{}: {outcome:?}", row.name);
+            }
+            FirstState::Admitted => {
+                assert!(matches!(outcome, SubmitOutcome::Admitted { .. }), "{}: {outcome:?}", row.name);
+            }
+            FirstState::OnItsWay => unreachable!(),
+        }
+        engine.sent.lock().unwrap()[0].clone()
+    };
+
+    if row.state == FirstState::UnknownFoundAdmitted {
+        // Engine now reports the first attempt was actually admitted when probed read-only.
+        engine.set_probe(ReconcileOutcome::Accepted);
+    }
+
+    // For states where the composer was cleared (`OnItsWay` or `Admitted`), the user writes a fresh draft
+    // with the same baseline fields before applying `row.change`.
+    let mut next_key = match (row.state, row.first.session) {
+        (FirstState::Admitted, None) => key(1, first_sub.session_id.as_ref().map(SessionId::as_str)),
+        _ => first_key.clone(),
+    };
+    if matches!(row.state, FirstState::OnItsWay | FirstState::Admitted) {
+        let _ = seed_draft(&mut sessions, &next_key, row.first);
+    }
+
+    let mut next_dir = first_dir;
+    let mut next_origin = first_origin;
+    match row.change {
+        Change::Nothing => {}
+        Change::Chat(other) => {
+            next_key = key(1, Some(other));
+            let _ = seed_draft(&mut sessions, &next_key, FirstSpec { session: Some(other), ..row.first });
+        }
+        Change::Folder(other) => {
+            next_dir = CanonicalDirectory::new(other).unwrap();
+        }
+        Change::Text(text) => {
+            sessions.apply(Command::EditDraft { key: next_key.clone(), text: text.to_owned() }).unwrap();
+        }
+        Change::QuoteAdded => {
+            // Keep the text identical so only the quote part changes.
+            let mention = Mention {
+                written: String::from("@a.rs"),
+                of: Mentioned::File { url: String::from("file:///Users/a/project/a.rs"), name: String::from("a.rs") },
+            };
+            let picked = Picked { text: row.first.text.to_owned(), mention: Some(mention), then: Then::Type };
+            sessions.apply(Command::PickOffer { key: next_key.clone(), picked }).unwrap();
+        }
+        Change::QuoteCommentRewritten => {
+            let id = comment_id.expect("row must seed an initial review comment");
+            sessions.rewrite_comment(&next_key, id, String::from("改后的备注"));
+        }
+        Change::AttachmentReplaced => {
+            sessions
+                .apply(Command::SetDraftAttachments {
+                    key: next_key.clone(),
+                    attachments: vec![attachment("file:///Users/a/project/other.csv")],
+                })
+                .unwrap();
+        }
+        Change::AttachmentRevision(rev) => {
+            let (url, _) = row.first.attachment.expect("row must seed an attachment");
+            sessions
+                .apply(Command::AttachToDraft {
+                    key: next_key.clone(),
+                    attachment: attachment(url),
+                    content: Some(digest(rev)),
+                })
+                .unwrap();
+        }
+        Change::AgentPicked(agent) => {
+            sessions.apply(Command::SetDraftAgent { key: next_key.clone(), agent: Some(agent.to_owned()) }).unwrap();
+        }
+        Change::AgentTakenBack => {
+            sessions.apply(Command::SetDraftAgent { key: next_key.clone(), agent: None }).unwrap();
+        }
+        Change::Model(provider, model) => {
+            sessions
+                .apply(Command::SetDraftModel {
+                    key: next_key.clone(),
+                    model: Some(model_ref(provider, model)),
+                    variant: row.first.variant.map(variant_id),
+                })
+                .unwrap();
+        }
+        Change::Variant(variant) => {
+            sessions
+                .apply(Command::SetDraftModel {
+                    key: next_key.clone(),
+                    model: row.first.model.map(|(p, m)| model_ref(p, m)),
+                    variant: variant.map(variant_id),
+                })
+                .unwrap();
+        }
+        Change::Delivery(delivery) => {
+            next_origin = PromptOrigin::for_followup(delivery);
+        }
+        Change::Tier(tier) => {
+            sessions.apply(Command::SelectTier { key: next_key.clone(), tier }).unwrap();
+        }
+        Change::TierAndAgentPicked(tier, agent) => {
+            sessions.apply(Command::SelectTier { key: next_key.clone(), tier }).unwrap();
+            sessions.apply(Command::SetDraftAgent { key: next_key.clone(), agent: Some(agent.to_owned()) }).unwrap();
+        }
+        Change::TierAndText(tier, text) => {
+            sessions.apply(Command::SelectTier { key: next_key.clone(), tier }).unwrap();
+            sessions.apply(Command::EditDraft { key: next_key.clone(), text: text.to_owned() }).unwrap();
+        }
+        Change::DeliveryAndAttachment(delivery) => {
+            next_origin = PromptOrigin::for_followup(delivery);
+            sessions
+                .apply(Command::AttachToDraft {
+                    key: next_key.clone(),
+                    attachment: attachment("file:///Users/a/project/extra.csv"),
+                    content: None,
+                })
+                .unwrap();
+        }
+        Change::DeleteAndRetype => {
+            sessions.apply(Command::EditDraft { key: next_key.clone(), text: String::new() }).unwrap();
+            sessions.apply(Command::EditDraft { key: next_key.clone(), text: row.first.text.to_owned() }).unwrap();
+        }
+    }
+
+    // Attempt 2: for `OnItsWay` we inspect the prepared submission before settling the first one late.
+    if row.state == FirstState::OnItsWay {
+        let prepared = sessions.prepare_prompt_submission(&next_key, next_dir, next_origin, &ids).unwrap();
+        let second_sub = prepared.submission().clone();
+        // The first submission still on its way keeps the tier/agent it was sent with.
+        assert_eq!(
+            sessions.snapshot().submissions[&first_sub.message_id].submission.agent,
+            first_sub.agent,
+            "{}: in-flight submission keeps its tier",
+            row.name
+        );
+        assert_eq!(second_sub.message_id == first_sub.message_id, row.expect.id == IdRel::Same, "{}", row.name);
+        assert_eq!(second_sub.session_id == first_sub.session_id, row.expect.chat == ChatRel::Same, "{}", row.name);
+        assert_eq!(second_sub.agent.as_deref(), row.expect.agent, "{}", row.name);
+        assert_eq!(second_sub.tier, row.expect.tier, "{}", row.name);
+        assert_eq!(second_sub.delivery, row.expect.delivery, "{}", row.name);
+        // Put the newer draft back and settle the first submission late: newer draft & tier must survive.
+        sessions.give_back(prepared);
+        sessions.settle_prompt_submission(&first_sub.message_id, PromptAdmission::Admitted.into()).unwrap();
+        assert_eq!(row.expect.draft_after, DraftAfter::NewerDraftProtected, "{}", row.name);
+        let check_key = match row.first.session {
+            None => key(1, first_sub.session_id.as_ref().map(SessionId::as_str)),
+            Some(_) => next_key,
+        };
+        assert!(sessions.snapshot().drafts.contains_key(&check_key), "{}: newer draft must not be cleared", row.name);
+        if let Some(expected_tier) = row.expect.tier {
+            assert_eq!(sessions.snapshot().tier(&check_key), Some(expected_tier), "{}: picked tier survives", row.name);
+        }
+        return;
+    }
+
+    let outcome = sessions.submit_prompt(&next_key, next_dir, next_origin, &engine, &ids).unwrap();
+    let SubmitOutcome::Admitted { session_id: admitted_chat, message_id: second_id } = outcome else {
+        panic!("{}: expected admitted on second send, got {outcome:?}", row.name);
+    };
+    let sent = engine.sent.lock().unwrap();
+    assert_eq!(sent.len(), row.expect.sent_count, "{}: sent_count", row.name);
+    assert_eq!(second_id == first_sub.message_id, row.expect.id == IdRel::Same, "{}: message_id", row.name);
+    assert_eq!(admitted_chat == first_sub.session_id, row.expect.chat == ChatRel::Same, "{}: session_id", row.name);
+    match row.state {
+        FirstState::UnknownFoundAdmitted => {
+            assert!(
+                engine.probed.lock().unwrap().iter().any(|(_, id)| id == &first_sub.message_id),
+                "{}: must probe old id read-only",
+                row.name
+            );
+        }
+        FirstState::RefusedForCertain => {
+            assert_eq!(engine.probe_count(), 0, "{}: definite refusal needs no probe", row.name);
+        }
+        _ => {}
+    }
+
+    let effective = sent.last().unwrap();
+    assert_eq!(effective.agent.as_deref(), row.expect.agent, "{}: outgoing agent", row.name);
+    assert_eq!(effective.tier, row.expect.tier, "{}: outgoing tier", row.name);
+    assert_eq!(effective.delivery, row.expect.delivery, "{}: outgoing delivery", row.name);
+
+    match row.expect.draft_after {
+        DraftAfter::Cleared => {
+            let final_key = match next_key.session {
+                None => DraftKey { session: admitted_chat, ..next_key },
+                Some(_) => next_key,
+            };
+            assert!(
+                sessions.snapshot().drafts.get(&final_key).is_none_or(|draft| draft.text.is_empty()),
+                "{}: came-back draft should be cleared",
+                row.name
+            );
+        }
+        DraftAfter::NewerDraftProtected => {}
+    }
+}
+
+#[test]
+fn design_4_12_identity_table() {
+    let rows = [
+        // ── Unknown (probe StillUnknown): single-field changes ─────────────────────────────
+        Row {
+            name: "unknown / nothing changed -> same id, same chat",
+            first: FirstSpec::existing(),
+            state: FirstState::UnknownStillUnknown,
+            change: Change::Nothing,
+            expect: Expect {
+                id: IdRel::Same,
+                chat: ChatRel::Same,
+                sent_count: 2,
+                agent: Some(ENGINE_AGENT),
+                tier: Some(PermissionTier::Auto),
+                delivery: PromptDelivery::Queue,
+                draft_after: DraftAfter::Cleared,
+            },
+        },
+        Row {
+            name: "unknown / chat changed -> new id, new chat",
+            first: FirstSpec::existing(),
+            state: FirstState::UnknownStillUnknown,
+            change: Change::Chat("ses_2"),
+            expect: Expect {
+                id: IdRel::New,
+                chat: ChatRel::New,
+                sent_count: 2,
+                agent: Some(ENGINE_AGENT),
+                tier: Some(PermissionTier::Auto),
+                delivery: PromptDelivery::Queue,
+                draft_after: DraftAfter::Cleared,
+            },
+        },
+        Row {
+            name: "unknown / new chat not confirmed, unchanged -> same id, same pending chat",
+            first: FirstSpec::new_chat(),
+            state: FirstState::UnknownStillUnknown,
+            change: Change::Nothing,
+            expect: Expect {
+                id: IdRel::Same,
+                chat: ChatRel::Same,
+                sent_count: 2,
+                agent: None,
+                tier: Some(PermissionTier::Auto),
+                delivery: PromptDelivery::Queue,
+                draft_after: DraftAfter::Cleared,
+            },
+        },
+        Row {
+            name: "unknown / new chat not confirmed, tier Auto->Ask -> same id, same pending chat, Ask agent",
+            first: FirstSpec::new_chat(),
+            state: FirstState::UnknownStillUnknown,
+            change: Change::Tier(PermissionTier::Ask),
+            expect: Expect {
+                id: IdRel::Same,
+                chat: ChatRel::Same,
+                sent_count: 2,
+                agent: Some(ASK_AGENT),
+                tier: Some(PermissionTier::Ask),
+                delivery: PromptDelivery::Queue,
+                draft_after: DraftAfter::Cleared,
+            },
+        },
+        Row {
+            name: "unknown / new chat not confirmed, text changed -> new id, same pending chat",
+            first: FirstSpec::new_chat(),
+            state: FirstState::UnknownStillUnknown,
+            change: Change::Text("乙"),
+            expect: Expect {
+                id: IdRel::New,
+                chat: ChatRel::Same,
+                sent_count: 2,
+                agent: None,
+                tier: Some(PermissionTier::Auto),
+                delivery: PromptDelivery::Queue,
+                draft_after: DraftAfter::Cleared,
+            },
+        },
+        Row {
+            name: "unknown / new chat not confirmed, folder changed -> new id, new chat",
+            first: FirstSpec::new_chat(),
+            state: FirstState::UnknownStillUnknown,
+            change: Change::Folder("/Users/a/other"),
+            expect: Expect {
+                id: IdRel::New,
+                chat: ChatRel::New,
+                sent_count: 2,
+                agent: None,
+                tier: Some(PermissionTier::Auto),
+                delivery: PromptDelivery::Queue,
+                draft_after: DraftAfter::Cleared,
+            },
+        },
+        Row {
+            name: "unknown / folder changed on existing chat -> new id",
+            first: FirstSpec::existing(),
+            state: FirstState::UnknownStillUnknown,
+            change: Change::Folder("/Users/a/other"),
+            expect: Expect {
+                id: IdRel::New,
+                chat: ChatRel::Same,
+                sent_count: 2,
+                agent: Some(ENGINE_AGENT),
+                tier: Some(PermissionTier::Auto),
+                delivery: PromptDelivery::Queue,
+                draft_after: DraftAfter::Cleared,
+            },
+        },
+        Row {
+            name: "unknown / text changed -> new id",
+            first: FirstSpec::existing(),
+            state: FirstState::UnknownStillUnknown,
+            change: Change::Text("乙"),
+            expect: Expect {
+                id: IdRel::New,
+                chat: ChatRel::Same,
+                sent_count: 2,
+                agent: Some(ENGINE_AGENT),
+                tier: Some(PermissionTier::Auto),
+                delivery: PromptDelivery::Queue,
+                draft_after: DraftAfter::Cleared,
+            },
+        },
+        Row {
+            name: "unknown / quote (@file mention) added with identical text -> new id",
+            first: FirstSpec { text: "甲 @a.rs", ..FirstSpec::existing() },
+            state: FirstState::UnknownStillUnknown,
+            change: Change::QuoteAdded,
+            expect: Expect {
+                id: IdRel::New,
+                chat: ChatRel::Same,
+                sent_count: 2,
+                agent: Some(ENGINE_AGENT),
+                tier: Some(PermissionTier::Auto),
+                delivery: PromptDelivery::Queue,
+                draft_after: DraftAfter::Cleared,
+            },
+        },
+        Row {
+            name: "unknown / quote (review comment) rewritten -> new id",
+            first: FirstSpec { quote: InitialQuote::ReviewComment, ..FirstSpec::existing() },
+            state: FirstState::UnknownStillUnknown,
+            change: Change::QuoteCommentRewritten,
+            expect: Expect {
+                id: IdRel::New,
+                chat: ChatRel::Same,
+                sent_count: 2,
+                agent: Some(ENGINE_AGENT),
+                tier: Some(PermissionTier::Auto),
+                delivery: PromptDelivery::Queue,
+                draft_after: DraftAfter::Cleared,
+            },
+        },
+        Row {
+            name: "unknown / attachment replaced -> new id",
+            first: FirstSpec::existing(),
+            state: FirstState::UnknownStillUnknown,
+            change: Change::AttachmentReplaced,
+            expect: Expect {
+                id: IdRel::New,
+                chat: ChatRel::Same,
+                sent_count: 2,
+                agent: Some(ENGINE_AGENT),
+                tier: Some(PermissionTier::Auto),
+                delivery: PromptDelivery::Queue,
+                draft_after: DraftAfter::Cleared,
+            },
+        },
+        Row {
+            name: "unknown / revision of an attachment changed -> new id",
+            first: FirstSpec::existing(),
+            state: FirstState::UnknownStillUnknown,
+            change: Change::AttachmentRevision(0x02),
+            expect: Expect {
+                id: IdRel::New,
+                chat: ChatRel::Same,
+                sent_count: 2,
+                agent: Some(ENGINE_AGENT),
+                tier: Some(PermissionTier::Auto),
+                delivery: PromptDelivery::Queue,
+                draft_after: DraftAfter::Cleared,
+            },
+        },
+        Row {
+            name: "unknown / agent picked (None -> reviewer, Auto) -> new id",
+            first: FirstSpec::existing(),
+            state: FirstState::UnknownStillUnknown,
+            change: Change::AgentPicked("reviewer"),
+            expect: Expect {
+                id: IdRel::New,
+                chat: ChatRel::Same,
+                sent_count: 2,
+                agent: Some("reviewer"),
+                tier: Some(PermissionTier::Auto),
+                delivery: PromptDelivery::Queue,
+                draft_after: DraftAfter::Cleared,
+            },
+        },
+        Row {
+            name: "unknown / agent picked under Ask (None -> reviewer, both map to codepuppy-ask) -> new id",
+            first: FirstSpec { tier: PermissionTier::Ask, ..FirstSpec::existing() },
+            state: FirstState::UnknownStillUnknown,
+            change: Change::AgentPicked("reviewer"),
+            expect: Expect {
+                id: IdRel::New,
+                chat: ChatRel::Same,
+                sent_count: 2,
+                agent: Some(ASK_AGENT),
+                tier: Some(PermissionTier::Ask),
+                delivery: PromptDelivery::Queue,
+                draft_after: DraftAfter::Cleared,
+            },
+        },
+        Row {
+            name: "unknown / agent changed under Ask (planner -> reviewer, both map to codepuppy-ask) -> new id",
+            first: FirstSpec { tier: PermissionTier::Ask, picked_agent: Some("planner"), ..FirstSpec::existing() },
+            state: FirstState::UnknownStillUnknown,
+            change: Change::AgentPicked("reviewer"),
+            expect: Expect {
+                id: IdRel::New,
+                chat: ChatRel::Same,
+                sent_count: 2,
+                agent: Some(ASK_AGENT),
+                tier: Some(PermissionTier::Ask),
+                delivery: PromptDelivery::Queue,
+                draft_after: DraftAfter::Cleared,
+            },
+        },
+        Row {
+            name: "unknown / agent taken back under Auto (reviewer -> None) -> new id, back to build",
+            first: FirstSpec { picked_agent: Some("reviewer"), ..FirstSpec::existing() },
+            state: FirstState::UnknownStillUnknown,
+            change: Change::AgentTakenBack,
+            expect: Expect {
+                id: IdRel::New,
+                chat: ChatRel::Same,
+                sent_count: 2,
+                agent: Some(ENGINE_AGENT),
+                tier: Some(PermissionTier::Auto),
+                delivery: PromptDelivery::Queue,
+                draft_after: DraftAfter::Cleared,
+            },
+        },
+        Row {
+            name: "unknown / agent taken back under Ask (reviewer -> None, same execution agent) -> new id",
+            first: FirstSpec { tier: PermissionTier::Ask, picked_agent: Some("reviewer"), ..FirstSpec::existing() },
+            state: FirstState::UnknownStillUnknown,
+            change: Change::AgentTakenBack,
+            expect: Expect {
+                id: IdRel::New,
+                chat: ChatRel::Same,
+                sent_count: 2,
+                agent: Some(ASK_AGENT),
+                tier: Some(PermissionTier::Ask),
+                delivery: PromptDelivery::Queue,
+                draft_after: DraftAfter::Cleared,
+            },
+        },
+        Row {
+            name: "unknown / model changed -> new id",
+            first: FirstSpec::existing(),
+            state: FirstState::UnknownStillUnknown,
+            change: Change::Model("codepuppy", "v4"),
+            expect: Expect {
+                id: IdRel::New,
+                chat: ChatRel::Same,
+                sent_count: 2,
+                agent: Some(ENGINE_AGENT),
+                tier: Some(PermissionTier::Auto),
+                delivery: PromptDelivery::Queue,
+                draft_after: DraftAfter::Cleared,
+            },
+        },
+        Row {
+            name: "unknown / variant changed -> new id",
+            first: FirstSpec::existing(),
+            state: FirstState::UnknownStillUnknown,
+            change: Change::Variant(Some("低")),
+            expect: Expect {
+                id: IdRel::New,
+                chat: ChatRel::Same,
+                sent_count: 2,
+                agent: Some(ENGINE_AGENT),
+                tier: Some(PermissionTier::Auto),
+                delivery: PromptDelivery::Queue,
+                draft_after: DraftAfter::Cleared,
+            },
+        },
+        Row {
+            name: "unknown / delivery changed (Queue -> Steer) -> same id, Steer",
+            first: FirstSpec::existing(),
+            state: FirstState::UnknownStillUnknown,
+            change: Change::Delivery(PromptDelivery::Steer),
+            expect: Expect {
+                id: IdRel::Same,
+                chat: ChatRel::Same,
+                sent_count: 2,
+                agent: Some(ENGINE_AGENT),
+                tier: Some(PermissionTier::Auto),
+                delivery: PromptDelivery::Steer,
+                draft_after: DraftAfter::Cleared,
+            },
+        },
+        Row {
+            name: "unknown / tier Auto -> Ask -> same id, Ask agent",
+            first: FirstSpec::existing(),
+            state: FirstState::UnknownStillUnknown,
+            change: Change::Tier(PermissionTier::Ask),
+            expect: Expect {
+                id: IdRel::Same,
+                chat: ChatRel::Same,
+                sent_count: 2,
+                agent: Some(ASK_AGENT),
+                tier: Some(PermissionTier::Ask),
+                delivery: PromptDelivery::Queue,
+                draft_after: DraftAfter::Cleared,
+            },
+        },
+        Row {
+            name: "unknown / tier Auto -> ReadOnly -> same id, ReadOnly agent",
+            first: FirstSpec::existing(),
+            state: FirstState::UnknownStillUnknown,
+            change: Change::Tier(PermissionTier::ReadOnly),
+            expect: Expect {
+                id: IdRel::Same,
+                chat: ChatRel::Same,
+                sent_count: 2,
+                agent: Some(READONLY_AGENT),
+                tier: Some(PermissionTier::ReadOnly),
+                delivery: PromptDelivery::Queue,
+                draft_after: DraftAfter::Cleared,
+            },
+        },
+        Row {
+            name: "unknown / tier FullUnsandboxed -> Auto -> same id, build agent (no old rights)",
+            first: FirstSpec { tier: PermissionTier::FullUnsandboxed, ..FirstSpec::existing() },
+            state: FirstState::UnknownStillUnknown,
+            change: Change::Tier(PermissionTier::Auto),
+            expect: Expect {
+                id: IdRel::Same,
+                chat: ChatRel::Same,
+                sent_count: 2,
+                agent: Some(ENGINE_AGENT),
+                tier: Some(PermissionTier::Auto),
+                delivery: PromptDelivery::Queue,
+                draft_after: DraftAfter::Cleared,
+            },
+        },
+        Row {
+            name: "unknown / tier Ask -> Auto with same picked agent -> same id, picked agent restored",
+            first: FirstSpec { tier: PermissionTier::Ask, picked_agent: Some("reviewer"), ..FirstSpec::existing() },
+            state: FirstState::UnknownStillUnknown,
+            change: Change::Tier(PermissionTier::Auto),
+            expect: Expect {
+                id: IdRel::Same,
+                chat: ChatRel::Same,
+                sent_count: 2,
+                agent: Some("reviewer"),
+                tier: Some(PermissionTier::Auto),
+                delivery: PromptDelivery::Queue,
+                draft_after: DraftAfter::Cleared,
+            },
+        },
+        Row {
+            name: "unknown / deleted and retyped same text -> new id (new draft revision)",
+            first: FirstSpec::existing(),
+            state: FirstState::UnknownStillUnknown,
+            change: Change::DeleteAndRetype,
+            expect: Expect {
+                id: IdRel::New,
+                chat: ChatRel::Same,
+                sent_count: 2,
+                agent: Some(ENGINE_AGENT),
+                tier: Some(PermissionTier::Auto),
+                delivery: PromptDelivery::Queue,
+                draft_after: DraftAfter::Cleared,
+            },
+        },
+        // ── Unknown (probe finds Admitted): nothing sent again ─────────────────────────────
+        Row {
+            name: "unknown (found admitted) / tier Auto -> Ask -> same id, not resent",
+            first: FirstSpec::existing(),
+            state: FirstState::UnknownFoundAdmitted,
+            change: Change::Tier(PermissionTier::Ask),
+            expect: Expect {
+                id: IdRel::Same,
+                chat: ChatRel::Same,
+                sent_count: 1,
+                agent: Some(ENGINE_AGENT),
+                tier: Some(PermissionTier::Auto),
+                delivery: PromptDelivery::Queue,
+                draft_after: DraftAfter::Cleared,
+            },
+        },
+        // ── Refused for certain ────────────────────────────────────────────────────────────
+        Row {
+            name: "refused / tier Auto -> ReadOnly -> same id, ReadOnly agent",
+            first: FirstSpec::existing(),
+            state: FirstState::RefusedForCertain,
+            change: Change::Tier(PermissionTier::ReadOnly),
+            expect: Expect {
+                id: IdRel::Same,
+                chat: ChatRel::Same,
+                sent_count: 2,
+                agent: Some(READONLY_AGENT),
+                tier: Some(PermissionTier::ReadOnly),
+                delivery: PromptDelivery::Queue,
+                draft_after: DraftAfter::Cleared,
+            },
+        },
+        Row {
+            name: "refused / delivery Queue -> Steer -> same id, Steer",
+            first: FirstSpec::existing(),
+            state: FirstState::RefusedForCertain,
+            change: Change::Delivery(PromptDelivery::Steer),
+            expect: Expect {
+                id: IdRel::Same,
+                chat: ChatRel::Same,
+                sent_count: 2,
+                agent: Some(ENGINE_AGENT),
+                tier: Some(PermissionTier::Auto),
+                delivery: PromptDelivery::Steer,
+                draft_after: DraftAfter::Cleared,
+            },
+        },
+        Row {
+            name: "refused / attachment revision changed -> new id",
+            first: FirstSpec::existing(),
+            state: FirstState::RefusedForCertain,
+            change: Change::AttachmentRevision(0x03),
+            expect: Expect {
+                id: IdRel::New,
+                chat: ChatRel::Same,
+                sent_count: 2,
+                agent: Some(ENGINE_AGENT),
+                tier: Some(PermissionTier::Auto),
+                delivery: PromptDelivery::Queue,
+                draft_after: DraftAfter::Cleared,
+            },
+        },
+        // ── On its way (Sending) ───────────────────────────────────────────────────────────
+        Row {
+            name: "on its way / same words typed while in flight -> new id, keeps newer draft on late settle",
+            first: FirstSpec::existing(),
+            state: FirstState::OnItsWay,
+            change: Change::Nothing,
+            expect: Expect {
+                id: IdRel::New,
+                chat: ChatRel::Same,
+                sent_count: 1,
+                agent: Some(ENGINE_AGENT),
+                tier: Some(PermissionTier::Auto),
+                delivery: PromptDelivery::Queue,
+                draft_after: DraftAfter::NewerDraftProtected,
+            },
+        },
+        Row {
+            name: "on its way / tier changed to Ask while in flight -> new id, first keeps Auto, Ask survives",
+            first: FirstSpec::existing(),
+            state: FirstState::OnItsWay,
+            change: Change::Tier(PermissionTier::Ask),
+            expect: Expect {
+                id: IdRel::New,
+                chat: ChatRel::Same,
+                sent_count: 1,
+                agent: Some(ASK_AGENT),
+                tier: Some(PermissionTier::Ask),
+                delivery: PromptDelivery::Queue,
+                draft_after: DraftAfter::NewerDraftProtected,
+            },
+        },
+        // ── Admitted ───────────────────────────────────────────────────────────────────────
+        Row {
+            name: "admitted / same words sent again as new message -> new id",
+            first: FirstSpec::existing(),
+            state: FirstState::Admitted,
+            change: Change::Nothing,
+            expect: Expect {
+                id: IdRel::New,
+                chat: ChatRel::Same,
+                sent_count: 2,
+                agent: Some(ENGINE_AGENT),
+                tier: Some(PermissionTier::Auto),
+                delivery: PromptDelivery::Queue,
+                draft_after: DraftAfter::Cleared,
+            },
+        },
+        Row {
+            name: "admitted / tier changed afterwards -> new id, new tier applies to next message",
+            first: FirstSpec::existing(),
+            state: FirstState::Admitted,
+            change: Change::Tier(PermissionTier::FullUnsandboxed),
+            expect: Expect {
+                id: IdRel::New,
+                chat: ChatRel::Same,
+                sent_count: 2,
+                agent: Some(UNSANDBOXED_AGENT),
+                tier: Some(PermissionTier::FullUnsandboxed),
+                delivery: PromptDelivery::Queue,
+                draft_after: DraftAfter::Cleared,
+            },
+        },
+        // ── Two changes at once ────────────────────────────────────────────────────────────
+        Row {
+            name: "two changes / tier + agent picked (Auto->Ask, None->reviewer) -> new id, Ask agent",
+            first: FirstSpec::existing(),
+            state: FirstState::UnknownStillUnknown,
+            change: Change::TierAndAgentPicked(PermissionTier::Ask, "reviewer"),
+            expect: Expect {
+                id: IdRel::New,
+                chat: ChatRel::Same,
+                sent_count: 2,
+                agent: Some(ASK_AGENT),
+                tier: Some(PermissionTier::Ask),
+                delivery: PromptDelivery::Queue,
+                draft_after: DraftAfter::Cleared,
+            },
+        },
+        Row {
+            name: "two changes / tier + text (Auto->Ask, 甲->乙) -> new id, Ask agent",
+            first: FirstSpec::existing(),
+            state: FirstState::UnknownStillUnknown,
+            change: Change::TierAndText(PermissionTier::Ask, "乙"),
+            expect: Expect {
+                id: IdRel::New,
+                chat: ChatRel::Same,
+                sent_count: 2,
+                agent: Some(ASK_AGENT),
+                tier: Some(PermissionTier::Ask),
+                delivery: PromptDelivery::Queue,
+                draft_after: DraftAfter::Cleared,
+            },
+        },
+        Row {
+            name: "two changes / delivery + attachment (Queue->Steer, +extra.csv) -> new id, Steer",
+            first: FirstSpec::existing(),
+            state: FirstState::UnknownStillUnknown,
+            change: Change::DeliveryAndAttachment(PromptDelivery::Steer),
+            expect: Expect {
+                id: IdRel::New,
+                chat: ChatRel::Same,
+                sent_count: 2,
+                agent: Some(ENGINE_AGENT),
+                tier: Some(PermissionTier::Auto),
+                delivery: PromptDelivery::Steer,
+                draft_after: DraftAfter::Cleared,
+            },
+        },
+    ];
+
+    for row in &rows {
+        run_row(row);
+    }
+}
+
+/// Acceptance 3 & 4: when probing reveals the first attempt was already admitted, nothing is sent again,
+/// and the tier changed afterwards applies to the next message. When nobody knows, nothing goes out by itself.
+#[test]
+fn admitted_is_only_followed_and_tier_change_counts_for_the_next_message() {
+    let mut sessions = SessionService::new();
+    let ids = SequentialIdMint::default();
+    let chat = key(1, Some("ses_1"));
+    let engine = ScriptedEngine::new([ambiguous(AmbiguousCause::Timeout)], ReconcileOutcome::StillUnknown);
+
+    sessions.apply(Command::SelectTier { key: chat.clone(), tier: PermissionTier::Auto }).unwrap();
+    sessions.apply(Command::EditDraft { key: chat.clone(), text: String::from("甲") }).unwrap();
+    let first = sessions.submit_prompt(&chat, dir(), PromptOrigin::Composer, &engine, &ids).unwrap();
+    let SubmitOutcome::Unconfirmed { message_id: first_id, .. } = first else { panic!("{first:?}") };
+    assert_eq!(engine.sent_ids().len(), 1, "nothing goes out by itself while unknown");
+
+    // Reconcile while still unknown: read-only check only, never resends.
+    assert_eq!(sessions.reconcile(&first_id, &engine), Ok(ReconcileOutcome::StillUnknown));
+    assert_eq!(engine.sent_ids().len(), 1);
+
+    // User switches tier to Ask; engine now reveals the first attempt was already admitted.
+    sessions.apply(Command::SelectTier { key: chat.clone(), tier: PermissionTier::Ask }).unwrap();
+    engine.set_probe(ReconcileOutcome::Accepted);
+    let follow = sessions.submit_prompt(&chat, dir(), PromptOrigin::Composer, &engine, &ids).unwrap();
+    assert_eq!(follow, SubmitOutcome::Admitted { session_id: Some(session("ses_1")), message_id: first_id.clone() });
+    assert_eq!(engine.sent_ids(), vec![first_id.clone()], "already admitted: not sent again");
+    assert_eq!(sessions.snapshot().tier(&chat), Some(PermissionTier::Ask), "Ask stays for the next message");
+
+    // Next message with the same words gets a new id and runs in Ask.
+    sessions.apply(Command::EditDraft { key: chat.clone(), text: String::from("甲") }).unwrap();
+    let next = sessions.submit_prompt(&chat, dir(), PromptOrigin::Composer, &engine, &ids).unwrap();
+    let SubmitOutcome::Admitted { message_id: next_id, .. } = next else { panic!("{next:?}") };
+    assert_ne!(next_id, first_id);
+    let sent = engine.sent.lock().unwrap();
+    assert_eq!((sent.len(), sent[1].agent.as_deref(), sent[1].tier), (2, Some(ASK_AGENT), Some(PermissionTier::Ask)));
+}
+
+/// Acceptance 5: a late answer for the first attempt settles only that message; it neither clears a newer
+/// draft with the same text nor resets the tier picked since (even if a newer message bound another tier
+/// and the user then picked the first attempt's tier again).
+#[test]
+fn a_late_answer_neither_clears_a_newer_same_text_draft_nor_resets_the_tier_picked_since() {
+    // 1) Deleted and retyped same text + different tier picked since.
+    let mut sessions = SessionService::new();
+    let ids = SequentialIdMint::default();
+    let chat = key(1, Some("ses_1"));
+    let engine = ScriptedEngine::new([ambiguous(AmbiguousCause::Timeout)], ReconcileOutcome::StillUnknown);
+
+    sessions.apply(Command::SelectTier { key: chat.clone(), tier: PermissionTier::Auto }).unwrap();
+    sessions.apply(Command::EditDraft { key: chat.clone(), text: String::from("甲") }).unwrap();
+    let SubmitOutcome::Unconfirmed { message_id: first_id, .. } =
+        sessions.submit_prompt(&chat, dir(), PromptOrigin::Composer, &engine, &ids).unwrap()
+    else {
+        panic!("expected unconfirmed");
+    };
+    sessions.apply(Command::EditDraft { key: chat.clone(), text: String::new() }).unwrap();
+    sessions.apply(Command::EditDraft { key: chat.clone(), text: String::from("甲") }).unwrap();
+    sessions.apply(Command::SelectTier { key: chat.clone(), tier: PermissionTier::ReadOnly }).unwrap();
+
+    sessions
+        .apply(Command::AdmissionSettled { message_id: first_id.clone(), admission: PromptAdmission::Admitted })
+        .unwrap();
+    assert_eq!(sessions.snapshot().admitted.get(&session("ses_1")), Some(&vec![first_id]));
+    assert_eq!(sessions.snapshot().drafts.get(&chat).map(|d| d.text.as_str()), Some("甲"));
+    assert_eq!(sessions.snapshot().tier(&chat), Some(PermissionTier::ReadOnly));
+
+    // 2) First attempt (Ask) timed out; second attempt (ReadOnly) admitted; user picks Ask again for a third
+    // draft; late admission of first attempt must NOT drop the newly picked Ask back to ReadOnly.
+    let mut sessions = SessionService::new();
+    let chat = key(2, Some("ses_2"));
+    let engine = ScriptedEngine::new(
+        [ambiguous(AmbiguousCause::Timeout), PromptAdmission::Admitted],
+        ReconcileOutcome::StillUnknown,
+    );
+    sessions.apply(Command::SelectTier { key: chat.clone(), tier: PermissionTier::Ask }).unwrap();
+    sessions.apply(Command::EditDraft { key: chat.clone(), text: String::from("甲") }).unwrap();
+    let SubmitOutcome::Unconfirmed { message_id: old_ask, .. } =
+        sessions.submit_prompt(&chat, dir(), PromptOrigin::Composer, &engine, &ids).unwrap()
+    else {
+        panic!("expected unconfirmed");
+    };
+    sessions.apply(Command::SelectTier { key: chat.clone(), tier: PermissionTier::ReadOnly }).unwrap();
+    sessions.apply(Command::EditDraft { key: chat.clone(), text: String::from("乙") }).unwrap();
+    let second = sessions.submit_prompt(&chat, dir(), PromptOrigin::Composer, &engine, &ids).unwrap();
+    assert!(matches!(second, SubmitOutcome::Admitted { .. }));
+    assert_eq!(sessions.snapshot().tier(&chat), Some(PermissionTier::ReadOnly));
+
+    // User chooses Ask again and types a newer draft with the same text "甲".
+    sessions.apply(Command::SelectTier { key: chat.clone(), tier: PermissionTier::Ask }).unwrap();
+    sessions.apply(Command::EditDraft { key: chat.clone(), text: String::from("甲") }).unwrap();
+
+    // Late admission for `old_ask` arrives via reconcile / stream.
+    sessions.settle_reconcile_probe(&old_ask, ReconcileOutcome::Accepted).unwrap();
+    assert_eq!(sessions.snapshot().drafts.get(&chat).map(|d| d.text.as_str()), Some("甲"));
+    assert_eq!(
+        sessions.snapshot().tier(&chat),
+        Some(PermissionTier::Ask),
+        "late settlement of an older Ask message must not drop a newly chosen Ask back to ReadOnly"
+    );
+
+    // 3) In-flight first attempt settles late while a newer draft with the same text and a newer tier exist.
+    let mut sessions = SessionService::new();
+    let chat = key(3, Some("ses_3"));
+    let engine = ScriptedEngine::new([], ReconcileOutcome::Absent);
+    sessions.apply(Command::SelectTier { key: chat.clone(), tier: PermissionTier::FullUnsandboxed }).unwrap();
+    sessions.apply(Command::EditDraft { key: chat.clone(), text: String::from("甲") }).unwrap();
+    let prepared = sessions.prepare_prompt_submission(&chat, dir(), PromptOrigin::Composer, &ids).unwrap();
+    let first_sub = prepared.submission().clone();
+    sessions.begin_prompt_submission(prepared);
+    sessions.apply(Command::EditDraft { key: chat.clone(), text: String::from("甲") }).unwrap();
+    sessions.apply(Command::SelectTier { key: chat.clone(), tier: PermissionTier::Ask }).unwrap();
+    let receipt: PromptReceipt = send_prepared(&engine, &first_sub, None);
+    sessions.settle_prompt_submission(&first_sub.message_id, receipt).unwrap();
+    assert_eq!(sessions.snapshot().drafts.get(&chat).map(|d| d.text.as_str()), Some("甲"));
+    assert_eq!(sessions.snapshot().tier(&chat), Some(PermissionTier::Ask));
+}

@@ -49,7 +49,7 @@ pub use media_prefetch::{
 };
 pub use on_its_way::{OnItsWay, send_what_did_not_arrive};
 pub use projects::{ChatAge, ChatDay, ChatListing, ListedProject, ProjectChat, ProjectEntry, Projects};
-pub use prompt::{PromptInput, PromptOrigin, prepare_submission};
+pub use prompt::{PreviousSubmission, PromptInput, PromptOrigin, prepare_submission};
 pub use recovery::{PromptRecoveryAction, ambiguous_recovery, definite_recovery};
 pub use service::{
     FileRefusal, HeldBack, PreparedPrompt, PromptReceipt, RefusedFile, SessionService, SubmitOutcome, probe_submission,
@@ -90,12 +90,14 @@ pub struct Draft {
     /// What was picked from the list for the text, the last pick at the end. It goes along where the text says it,
     /// so what the user takes out and brings back goes along again.
     pub mentions: Vec<composer::Mention>,
+    /// Content revisions of attachments in this draft, by attachment URL.
+    pub(crate) revisions: BTreeMap<String, Sha256Digest>,
 }
 
 impl Draft {
     /// Whether the user sees nothing in it that they wrote or chose.
     pub fn is_blank(&self) -> bool {
-        let Self { text, attachments, agent, model, variant, mentions: _ } = self;
+        let Self { text, attachments, agent, model, variant, mentions: _, revisions: _ } = self;
         text.is_empty() && attachments.is_empty() && agent.is_none() && model.is_none() && variant.is_none()
     }
 
@@ -111,12 +113,22 @@ impl Draft {
         text: &str,
         mut attachments: Vec<AttachmentRef>,
         mentions: Vec<composer::Mention>,
+        revisions: BTreeMap<String, Sha256Digest>,
     ) {
         self.text = on_its_way::joined(text, &self.text);
         self.attachments.retain(|file| !attachments.iter().any(|before| before.url == file.url));
         attachments.append(&mut self.attachments);
         self.attachments = attachments;
         mentions.into_iter().for_each(|mention| self.mention(mention));
+        for (url, digest) in revisions {
+            self.revisions.entry(url).or_insert(digest);
+        }
+        self.prune_revisions();
+    }
+
+    /// Drops content revisions of attachments no longer in the draft.
+    pub(crate) fn prune_revisions(&mut self) {
+        self.revisions.retain(|url, _| self.attachments.iter().any(|file| &file.url == url));
     }
 
     /// The attachments as submission file parts, in draft order.
@@ -328,14 +340,16 @@ impl Snapshot {
 
     /// The permission tier the last prompt of `key` went out in, whatever was chosen for the next one since.
     pub fn submitted_tier(&self, key: &DraftKey) -> Option<PermissionTier> {
-        if let Some(agent) = self.latest_submission(key).and_then(|record| record.submission.agent.as_deref()) {
+        let last = key.session.as_ref().and_then(|session| self.last_agents.get(session));
+        let latest = self
+            .latest_submission(key)
+            .filter(|record| last.is_none_or(|last| record.submission.message_id >= last.message_id));
+        if let Some(agent) = latest.and_then(|record| record.submission.agent.as_deref()) {
             return Some(PermissionTier::from_agent_name(Some(agent)));
         }
         match &key.session {
             None => Some(PermissionTier::Auto),
-            Some(session) => {
-                self.last_agents.get(session).map(|last| PermissionTier::from_agent_name(last.agent.as_deref()))
-            }
+            Some(_) => last.map(|last| PermissionTier::from_agent_name(last.agent.as_deref())),
         }
     }
 

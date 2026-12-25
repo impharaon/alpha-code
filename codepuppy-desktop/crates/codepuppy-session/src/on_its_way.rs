@@ -48,6 +48,12 @@ pub(crate) struct Repeated {
     text: String,
 }
 
+impl Repeated {
+    pub(crate) const fn message(&self) -> &MessageId {
+        &self.message
+    }
+}
+
 /// A message whose words another one repeats and of which nobody knows whether it arrived.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Unclear {
@@ -105,9 +111,14 @@ impl PreparedPrompt {
         left.confirmed.text = without(&self.confirmed.text, &self.repeats, is_gone);
         left.repeats.retain(|repeated| !is_gone(&repeated.message));
         left.unclear.retain(|earlier| !is_gone(&earlier.submission.message_id));
-        let went =
-            |url: &str| arrived.iter().any(|earlier| earlier.draft.attachments.iter().any(|file| file.url == url));
+        let went = |url: &str| {
+            arrived.iter().any(|earlier| {
+                earlier.draft.attachments.iter().any(|file| file.url == url)
+                    && earlier.draft.revisions.get(url) == self.confirmed.revisions.get(url)
+            })
+        };
         left.confirmed.attachments.retain(|file| !went(&file.url));
+        left.confirmed.prune_revisions();
         for earlier in arrived {
             left.comments = left.comments.without(&earlier.comments);
         }
@@ -341,7 +352,7 @@ impl SessionService {
                 self.typed.given(to.clone());
             }
         }
-        let Draft { text, attachments, agent, model, variant, mentions } = sent;
+        let Draft { text, attachments, agent, model, variant, mentions, revisions } = sent;
         let mut draft = self.snapshot.drafts.remove(&to).unwrap_or_default();
         let mut back = self.back.remove(&to).unwrap_or_default();
         let later = back.split_off(back.partition_point(|repeated| repeated.message < *message));
@@ -351,7 +362,7 @@ impl SessionService {
         let own = repeats.iter().try_fold(text.as_str(), |rest, repeated| since(rest, &repeated.text));
         let own = Repeated { message: message.clone(), text: own.unwrap_or(&text).to_owned() };
         draft.text = joined(&before, &joined(&text, &behind));
-        draft.put_before("", attachments, mentions);
+        draft.put_before("", attachments, mentions, revisions);
         draft.agent = draft.agent.or(agent);
         if draft.model.is_none() {
             (draft.model, draft.variant) = (model, variant);
@@ -392,7 +403,11 @@ impl SessionService {
         let is_back = back.iter().any(|repeated| &repeated.message == message);
         if is_back {
             draft.text = without(&draft.text, back, is_gone);
-            draft.attachments.retain(|file| !sent.confirmed.attachments.contains(file));
+            draft.attachments.retain(|file| {
+                !sent.confirmed.attachments.contains(file)
+                    || draft.revisions.get(&file.url) != sent.confirmed.revisions.get(&file.url)
+            });
+            draft.prune_revisions();
             if (&draft.model, &draft.variant) == (&sent.confirmed.model, &sent.confirmed.variant) {
                 (draft.model, draft.variant) = (None, None);
             }

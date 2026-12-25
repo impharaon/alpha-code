@@ -2,10 +2,13 @@
 //! reuses the same pre-minted message id, any change mints a new one. The engine is idempotent
 //! by message id (first arrival wins), so a user retry of unchanged content never duplicates.
 
+use std::collections::BTreeMap;
+
 use codepuppy_contracts::entities::{CanonicalDirectory, IdError, SessionId};
 use codepuppy_contracts::models::{EngineModelRef, ReasoningVariantId};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::IdMintPort;
+use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_contracts::session::{PromptDelivery, PromptPartSnapshotV1, PromptSubmissionSnapshot};
 
 use crate::composer::ENGINE_AGENT;
@@ -46,43 +49,73 @@ pub struct PromptInput {
     pub origin: PromptOrigin,
     pub text: String,
     pub parts: Vec<PromptPartSnapshotV1>,
+    /// The agent the user explicitly picked (`None` counts as a pick). Part of message identity (U-39).
+    pub picked_agent: Option<String>,
+    /// The execution agent sent to the engine, computed anew from the present tier and `picked_agent`.
     pub agent: Option<String>,
     /// What the chat shows as the tier of this submission.
     pub tier: Option<PermissionTier>,
     pub model: Option<EngineModelRef>,
     pub variant: Option<ReasoningVariantId>,
+    /// Content revisions of attachments in this submission, by attachment URL.
+    pub attachment_revisions: BTreeMap<String, Sha256Digest>,
+}
+
+/// Previous submission of a draft, together with the draft-side identity facts (user-picked agent and
+/// attachment revisions) kept outside the wire snapshot (U-39, design §4.12).
+#[derive(Clone, Copy, Debug)]
+pub struct PreviousSubmission<'a> {
+    pub snapshot: &'a PromptSubmissionSnapshot,
+    /// The agent the user picked when `snapshot` was sent (`SubmissionRecord::confirmed.agent`).
+    pub picked_agent: Option<&'a str>,
+    /// Content revisions of attachments when `snapshot` was sent (`SubmissionRecord::confirmed.revisions`).
+    pub attachment_revisions: &'a BTreeMap<String, Sha256Digest>,
+    /// Whether the current draft is still what came back from `snapshot` (not deleted and retyped).
+    pub same_draft: bool,
 }
 
 /// Same destination and content. A new-session input matches the previous submission of the
-/// same draft, whose session id was minted for it. Delivery and tier are not content.
-fn same_content(previous: &PromptSubmissionSnapshot, next: &PromptInput) -> bool {
+/// same draft, whose session id was minted for it. Delivery, tier and the tier-derived execution
+/// agent are not content; the agent the user picked (`picked_agent`) and attachment revisions are
+/// (U-39, design §4.12).
+fn same_content(previous: PreviousSubmission<'_>, next: &PromptInput) -> bool {
+    if !previous.same_draft {
+        return false;
+    }
     let same_session = match &next.session_id {
-        Some(session) => previous.session_id.as_ref() == Some(session),
-        None => previous.session_id.is_some(),
+        Some(session) => previous.snapshot.session_id.as_ref() == Some(session),
+        None => previous.snapshot.session_id.is_some(),
     };
     same_session
-        && previous.directory == next.directory
-        && previous.text == next.text
-        && previous.parts == next.parts
-        && previous.agent == next.agent
-        && previous.model == next.model
-        && previous.variant == next.variant
+        && previous.snapshot.directory == next.directory
+        && previous.snapshot.text == next.text
+        && previous.snapshot.parts == next.parts
+        && previous.attachment_revisions == &next.attachment_revisions
+        && previous.picked_agent == next.picked_agent.as_deref()
+        && previous.snapshot.model == next.model
+        && previous.snapshot.variant == next.variant
 }
 
 /// Assigns the submission ids. `previous` must be the last submission prepared for the same
-/// draft. Unchanged content reuses its session and message ids (only the delivery and the tier are
-/// those of now); any change mints a new message id. A new session keeps the id minted for it
-/// while the directory is unchanged, so an unconfirmed creation is never duplicated.
+/// draft. Unchanged content reuses its session and message ids (delivery, tier and the tier-derived
+/// execution agent are those of now); any content change mints a new message id. A new session keeps
+/// the id minted for it while the directory is unchanged, so an unconfirmed creation is never duplicated.
 pub fn prepare_submission(
-    previous: Option<&PromptSubmissionSnapshot>,
+    previous: Option<PreviousSubmission<'_>>,
     next: PromptInput,
     ids: &dyn IdMintPort,
 ) -> Result<PromptSubmissionSnapshot, IdError> {
     let delivery = next.origin.delivery();
-    if let Some(previous) = previous.filter(|previous| same_content(previous, &next)) {
-        return Ok(PromptSubmissionSnapshot { delivery, tier: next.tier, ..previous.clone() });
+    if let Some(previous) = previous.filter(|previous| same_content(*previous, &next)) {
+        return Ok(PromptSubmissionSnapshot {
+            delivery,
+            agent: next.agent,
+            tier: next.tier,
+            ..previous.snapshot.clone()
+        });
     }
     let pending_session = previous
+        .map(|previous| previous.snapshot)
         .filter(|previous| previous.directory == next.directory)
         .and_then(|previous| previous.session_id.clone());
     let session_id = match (next.session_id, pending_session) {

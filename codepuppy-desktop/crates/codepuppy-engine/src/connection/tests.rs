@@ -7,7 +7,7 @@ use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_permissions::tool_policy::ToolPolicyState;
 use codepuppy_session::timeline::{EventSeq, HistoryExecution, HistoryPart, PartPayload, SessionTimeline};
 use codepuppy_session::tool_display::{ToolCallStatus, TrustedToolBindings};
-use codepuppy_session::{ExecutionStatus, ListedProject};
+use codepuppy_session::{ExecutionStatus, Helper, ListedProject};
 use codepuppy_workspace::{GitChangeKind, ToolWrite, WriteKind};
 use serde_json::{Value, json};
 
@@ -213,6 +213,39 @@ fn a_history_snapshot_holds_every_message_once_with_what_is_queued_and_running()
     assert_eq!(handle.fetch_history_snapshot(&session("ses_gone")), Err(EngineReadError::SessionNotFound));
 }
 
+/// What was sent out while the stream was broken is found by what runs, and what one asked by its own name.
+#[test]
+fn a_session_is_read_with_everybody_it_works_for() {
+    let server = LoopbackServer::start(|request| {
+        let info = |parent: Option<&str>| {
+            let id = request.target.rsplit('/').next().unwrap();
+            Reply::Json(200, json!({ "data": { "id": id, "parentID": parent, "title": format!("task of {id}") } }))
+        };
+        match request.target.as_str() {
+            "/api/session/active" => Reply::Json(200, json!({ "data": { "ses_1": {}, "ses_b": {}, "ses_ended": {} } })),
+            "/api/session/ses_1" => info(None),
+            "/api/session/ses_a" => info(Some("ses_1")),
+            "/api/session/ses_b" => info(Some("ses_a")),
+            _ => error(404, "SessionNotFoundError"),
+        }
+    });
+    let connections = EngineConnections::new();
+    let handle = connections.open(external(&server, 1)).unwrap();
+    let helper = |of: &str, works_for: &str| Helper {
+        session: session(of),
+        works_for: session(works_for),
+        title: Some(format!("task of {of}")),
+    };
+    let line = |of: &str, line: Vec<Helper>, runs| SessionLine { session: session(of), line, runs };
+    let (a, b) = (helper("ses_a", "ses_1"), helper("ses_b", "ses_a"));
+    let asked = BTreeSet::from([session("ses_a"), session("ses_gone")]);
+    let lines = handle.session_lines(&asked).unwrap();
+    assert_eq!(
+        lines,
+        [line("ses_1", vec![], true), line("ses_a", vec![a.clone()], false), line("ses_b", vec![b, a], true),]
+    );
+}
+
 /// EP-08: the messages are those the engine writes (`packages/schema/src/session-message.ts`): a user
 /// message names no agent, a switch and an answer do.
 #[test]
@@ -395,8 +428,9 @@ fn a_call_that_was_given_up_is_unknown_once_it_had_begun() {
         let parts: Vec<_> = snapshot.messages.iter().flat_map(|message| &message.parts).collect();
         let [HistoryPart { payload: PartPayload::ToolCall(call), .. }] = parts.as_slice() else { panic!("{parts:?}") };
         // The words of the engine say that it was interrupted, which is not what is known.
-        let summary = if status == ToolCallStatus::Unknown { "make deploy" } else { said };
-        assert_eq!((call.status, call.summary.as_str()), (status, summary), "{name}");
+        let words = (status != ToolCallStatus::Unknown).then_some(said);
+        assert_eq!((call.status, call.facts.error.as_deref()), (status, words), "{name}");
+        assert_eq!(call.summary, "make deploy", "{name}: what it was about");
     }
 }
 

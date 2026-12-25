@@ -9,7 +9,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use codepuppy_contracts::entities::{AccountEpoch, CanonicalDirectory, EngineGeneration, MessageId, SessionId};
+use codepuppy_contracts::entities::{
+    AccountEpoch, CanonicalDirectory, EngineGeneration, MessageId, SessionId, WindowId,
+};
 use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout};
 use codepuppy_contracts::models::{EngineModelFacts, EngineModelRef, ModelId, ModelKey, ModelSource, ProviderId};
 use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
@@ -380,6 +382,11 @@ impl CommitGate {
         self.changed.notify_all();
     }
 
+    /// How many commits have reached the gate.
+    pub fn entered(&self) -> usize {
+        self.state.lock().unwrap().1
+    }
+
     /// Waits until a commit has reached the gate.
     pub fn wait_entered(&self) {
         let mut state = self.state.lock().unwrap();
@@ -522,6 +529,12 @@ pub fn press_only<S>(rt: &mut Runtime<S>, key: &str) {
     rt.frame(0.0);
 }
 
+/// The messages of the chat of `window` the engine did not say it has yet.
+pub fn on_its_way(host: &DesktopHost, window: WindowId) -> Vec<String> {
+    let (session, key) = (host.session_snapshot(), host.draft_key(window).unwrap());
+    session.on_its_way(&key).into_iter().map(|sent| sent.said.text.clone()).collect()
+}
+
 /// Lets queued settings writes and memory jobs land and redraws, as the window's poll would.
 pub fn settle_writes(rt: &mut Runtime<WindowShell>) {
     rt.state.flush_background();
@@ -532,6 +545,18 @@ pub fn settle_writes(rt: &mut Runtime<WindowShell>) {
 pub fn press(rt: &mut Runtime<WindowShell>, key: &str) {
     press_only(rt, key);
     settle_writes(rt);
+}
+
+/// Unfolds what was done on the way to the answer `rt` shows: the line of the steps, then the first of them.
+/// Where nothing was done there is nothing to unfold.
+pub fn unfold_steps(rt: &mut Runtime<WindowShell>) {
+    let keys = |rt: &Runtime<WindowShell>| rt.elements().into_iter().filter_map(|info| info.key);
+    let steps = keys(rt).find(|key| key.starts_with("conversation/turn-") && key.ends_with(":steps"));
+    let Some(steps) = steps else { return };
+    press_only(rt, &steps);
+    let mut listed = keys(rt).skip_while(|key| *key != format!("{steps}:list"));
+    let step = listed.find(|key| key.starts_with("conversation/item-")).unwrap();
+    press_only(rt, &step);
 }
 
 /// Shows the picker page of the models, which no entry leads to: its command does.

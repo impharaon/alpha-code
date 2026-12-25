@@ -74,6 +74,9 @@ function inSession(method, session, [part, id, action], query, body) {
     case "POST model":
       session.model = body.model
       return [204]
+    // `session.interrupt` in the same file. This server is done with a turn as soon as it has it.
+    case "POST interrupt":
+      return [200, { interrupted: false }]
     case "POST prompt":
       return prompt(session, body)
     // `session.compact` in packages/protocol/src/groups/session.ts: accepted, and nothing is summed up.

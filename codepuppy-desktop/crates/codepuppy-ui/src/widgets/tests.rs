@@ -9,7 +9,7 @@ use rune::{Cx, El, ElementInfo, Env, Key, KeyEvent, KeyPlatform, Mods, Runtime, 
 use super::*;
 use crate::commands::{Command, CommandRegistry};
 use crate::frame::{
-    BODY_KEY, FRAME_KEY, FrameIntent, ModeButton, NAV_KEY, PageSlot, SURFACE_KEY, WindowFrame, window_frame,
+    BODY_KEY, FRAME_KEY, FrameIntent, ModeButton, NAV_KEY, PageRoom, PageSlot, SURFACE_KEY, WindowFrame, window_frame,
 };
 use crate::i18n::{I18nCatalog, Locale, Message};
 use crate::icons::IconName;
@@ -165,11 +165,14 @@ fn shell_view(shell: &Shell, cx: &mut Cx<Shell>) -> El {
         modes: &modes,
         account: Some(action_button("app/account", "u", true, false, &theme, |_: &mut Shell| {})),
         controls_end: 0.0,
+        title_within: None,
         title: "",
+        title_status: None,
+        is_narrow: false,
         tools: None,
         rail_toggle: None,
         sidebar: None,
-        page: PageSlot { key: shell.surface.key(), body, is_subtle: false, is_whole: false },
+        page: PageSlot { key: shell.surface.key(), body, is_subtle: false, room: PageRoom::Column },
         rail: None,
         notice: None,
         over: Vec::new(),
@@ -687,4 +690,45 @@ fn a_long_draft_wraps_inside_its_field_with_its_caret() {
             }
         }
     }
+}
+
+#[test]
+fn the_caret_and_the_composition_follow_the_last_letter_of_a_draft_of_several_lines() {
+    const FIELD: &str = "conversation/composer";
+    let drawn = |value: &str, preedit: Option<&str>| {
+        let mut shell = Shell::new();
+        shell.node = Some(Node::Textbox {
+            key: FIELD,
+            message: "conversation.composer.label",
+            value: value.to_owned(),
+            preedit: preedit.map(str::to_owned),
+        });
+        let mut rt = page_runtime(shell, VIEWPORT);
+        settle(&mut rt);
+        rt
+    };
+    let place = |rt: &Runtime<Shell>, key: String| element(rt, &key).rect;
+    let last = "最后补一句下周要做什么。";
+    let longer = "把三件事改成一段话，语气平实一点，再说说为什么要这样改，";
+    let wide = "帮我重构这个函数，并补上测试；".repeat(5);
+    for preedit in [None, Some("ni hao")] {
+        // What stands behind the last line when there is no other.
+        let alone = drawn(last, preedit);
+        let line = place(&alone, preview_text_key(FIELD))[3];
+        for before in [format!("{longer}\n"), format!("{longer}\n\n"), String::from("好\n"), format!("{wide}\n")] {
+            let rt = drawn(&format!("{before}{last}"), preedit);
+            let text = place(&rt, preview_text_key(FIELD));
+            for key in [Some(caret_key(FIELD)), preedit.map(|_| preedit_text_key(FIELD))].into_iter().flatten() {
+                let (wanted, stands) = (place(&alone, key.clone()), place(&rt, key.clone()));
+                assert!((stands[0] - wanted[0]).abs() < 1.0, "{key} after {before:?}: {stands:?}, alone {wanted:?}");
+                let above = text[1] + text[3] - line;
+                assert!(stands[1] >= above - 0.5, "{key} after {before:?}: {stands:?} is over the last line, {above}");
+            }
+        }
+    }
+    // Return begins a line, and the caret stands at its beginning.
+    let rt = drawn(&format!("{longer}\n"), None);
+    let (text, caret) = (place(&rt, preview_text_key(FIELD)), place(&rt, caret_key(FIELD)));
+    assert!((caret[0] - text[0]).abs() < 1.0, "{caret:?} in {text:?}");
+    assert!(caret[1] > place(&drawn(longer, None), caret_key(FIELD))[1] + 10.0, "{caret:?}");
 }

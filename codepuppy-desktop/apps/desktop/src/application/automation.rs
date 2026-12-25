@@ -27,6 +27,7 @@ use self::cloud::CloudDesk;
 use self::login::LoginSwitch;
 use self::page::{NewTask, Press, TaskPage};
 use self::sidecar_answers::linked;
+use super::models::saved_default;
 use super::system::alerts::Alert;
 use super::use_cases::HostEffect;
 use super::*;
@@ -311,6 +312,7 @@ impl AutomationScope {
                 // Under a later fence the state is published by the look at the ledger queued behind this.
                 if standing.is_current() {
                     own.view = view;
+                    effects.look_again(CloudEffect::EndWithRuns);
                 }
                 let failure = settled(own, effects, result);
                 own.end_press(window, press.as_ref());
@@ -577,11 +579,11 @@ impl HostCore {
         })
     }
 
-    /// What the automations have to do by themselves. While a clear removes what is stored it stays due.
+    /// What the automations have to do by themselves. What may not begin now stays due.
     fn poll_automations(&mut self, woke: bool) -> bool {
         self.keep_automations_current();
         self.automation.view.sign_in_is_unreadable(self.account.is_sign_in_unreadable());
-        !self.data_clear.is_running()
+        self.may_begin().is_ok()
             && (self.poll_schedule(woke)
                 | self.follow_awaited_jobs()
                 | self.follow_cloud_schedules()
@@ -739,27 +741,38 @@ impl HostCore {
     /// or has not read its runs yet.
     fn cloud_job_followed(&self, job: &CloudJobId) -> bool {
         let Some(jobs) = self.cloud.host().read() else { return true };
-        jobs.runs().iter().any(|run| !run.is_frozen() && run.job() == Some(job))
+        let account = self.cloud_account();
+        jobs.runs().iter().any(|run| Some(&run.account) == account.as_ref() && run.job() == Some(job))
     }
 
-    /// The page of the automations in the window of `state`.
-    pub(super) fn automation_props(&self, state: &WindowState) -> feature_automation::ViewProps {
-        self.shown_automations(state, automation_binding::props)
+    /// The page of the automations in the window of `state` under `settings`.
+    pub(super) fn automation_props(
+        &self,
+        state: &WindowState,
+        settings: &SettingsSnapshot,
+    ) -> feature_automation::ViewProps {
+        self.shown_automations(state, saved_default(settings), automation_binding::props)
     }
 
     /// The automations as the sidebar of `state` lists them.
     pub(super) fn automation_side(&self, state: &WindowState) -> SideView {
-        self.shown_automations(state, automation_binding::side)
+        self.shown_automations(state, None, automation_binding::side)
     }
 
-    /// What `word` makes of the automations as the window of `state` shows them.
-    fn shown_automations<T>(&self, state: &WindowState, word: impl Fn(&automation_binding::Shown<'_>) -> T) -> T {
+    /// What `word` makes of the automations as the window of `state` shows them, when new chats have `model`.
+    fn shown_automations<T>(
+        &self,
+        state: &WindowState,
+        model: Option<EngineModelRef>,
+        word: impl Fn(&automation_binding::Shown<'_>) -> T,
+    ) -> T {
         word(&automation_binding::Shown {
             view: &self.automation.view,
             part: state.parts.automation(),
             folder: state.chat.as_ref().map(|chat| &chat.directory),
             followed: &|job| self.cloud_job_followed(job),
             account: self.account.signed_in(),
+            model,
             login: self.automation.login.as_ref().and_then(LoginSwitch::shown),
             now: self.kernel.clock.now_utc(),
             instant: self.kernel.clock.monotonic(),
@@ -779,7 +792,7 @@ const fn unstarted_because(error: &AutomationError) -> RunFailureReason {
 impl DesktopHost {
     /// How many automations failed when they last ran, for the narrow bar.
     pub(crate) fn failed_automations(&self) -> usize {
-        automation_binding::failed(&self.core.borrow().automation.view)
+        self.core.borrow().automation.view.summary().map_or(0, |summary| summary.failed)
     }
 
     /// A press on the automations page.
@@ -790,7 +803,10 @@ impl DesktopHost {
             // What was typed is no part of a press: it counts as it is now.
             let drawn = state.pressed(|drawn| drawn.page.as_ref()?.automations());
             drawn.map_or_else(
-                || feature_automation::intent_action(&core.automation_props(state), intent),
+                || {
+                    let settings = core.settings.shared_snapshot();
+                    feature_automation::intent_action(&core.automation_props(state, &settings), intent)
+                },
                 |drawn| feature_automation::intent_action(drawn, intent),
             )
         };
@@ -849,7 +865,7 @@ impl DesktopHost {
             }
             AutomationAction::ShowResult(RunRef::Here(run)) => begun = core.open_run_report(window, &run),
             AutomationAction::ShowResult(RunRef::InCloud(job)) => begun = core.open_cloud_files(window, &job),
-            AutomationAction::FetchFiles => begun = core.fetch_cloud_files(),
+            AutomationAction::FetchFiles(job) => begun = core.fetch_cloud_files(&job),
             AutomationAction::OpenRunChat(run) => begun = core.open_run_chat(window, &run),
             AutomationAction::Delete(id) => {
                 begun = core.remove_automation(window, id);
@@ -937,9 +953,9 @@ impl DesktopHost {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use std::collections::{BTreeMap, VecDeque};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, AtomicUsize, Ordering};
-    use std::sync::{Condvar, Mutex};
+    use std::sync::{Condvar, Mutex, OnceLock};
     use std::time::Instant;
 
     use codepuppy_automation::{
@@ -990,8 +1006,8 @@ mod tests {
     use crate::bindings::sidebar::{ALLOW_LOGIN_KEY, LOGIN_KEY, NEW_KEY, PAUSE_KEY, task_key};
     use crate::composition::StartOrder;
     use crate::composition::engine::{
-        DirectoryOpened, EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineLossWatcher, EngineRuntimePorts,
-        EngineSite, EngineStart,
+        Aspect, DirectoryOpened, EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineLossWatcher,
+        EngineRuntimePorts, EngineSite, EngineStart,
     };
     use crate::runtime::resource_registry::DataRootKey;
     use crate::runtime::{StartFailure, StopReport};
@@ -1239,7 +1255,9 @@ mod tests {
             if self.unreachable.load(Ordering::SeqCst) > 0 {
                 return Err(unanswered());
             }
-            self.items.lock().unwrap().insert(staged.message_id.clone(), Item::Finished(TurnOutcome::Cancelled));
+            if let Some(item) = self.items.lock().unwrap().get_mut(&staged.message_id) {
+                *item = Item::Finished(TurnOutcome::Cancelled);
+            }
             self.cancelled.lock().unwrap().push(staged.clone());
             Ok(())
         }
@@ -1421,6 +1439,8 @@ mod tests {
         inbox: Arc<Inbox>,
         state: Mutex<EnginesState>,
         changed: Condvar,
+        /// The document of the user's services, which each of them reads as it starts.
+        services: OnceLock<PathBuf>,
     }
 
     #[derive(Default)]
@@ -1435,12 +1455,18 @@ mod tests {
         taken_back_from: usize,
         /// How many had started when the user last replaced or removed a key.
         other_keys_from: usize,
+        /// What each read of the services of the user.
+        services: BTreeMap<EngineInstanceId, Option<Vec<u8>>>,
         /// The engine that started last.
         latest: Option<Running>,
         watcher: Option<Arc<dyn EngineLossWatcher>>,
     }
 
     impl Engines {
+        fn services(&self) -> Option<Vec<u8>> {
+            self.services.get().and_then(|document| std::fs::read(document).ok())
+        }
+
         /// The engine that runs ends by itself.
         fn crash(&self) {
             self.state.lock().unwrap().latest.as_ref().unwrap().end();
@@ -1492,6 +1518,7 @@ mod tests {
             let watcher = state.watcher.clone().unwrap();
             let running = Running { inbox: self.inbox.clone(), generation: start.generation, watcher };
             state.latest = Some(running.clone());
+            state.services.insert(instance, self.services());
             self.inbox.extension.known.lock().unwrap().clear();
             self.inbox.running.store(start.generation.get(), Ordering::SeqCst);
             let chat = Arc::new(Chat(running.clone()));
@@ -1518,17 +1545,21 @@ mod tests {
             self.state.lock().unwrap().watcher = Some(watcher);
         }
 
-        fn refresh_models(&self, instance: EngineInstanceId) -> bool {
-            let has_other_keys = instance.0 <= self.state.lock().unwrap().other_keys_from as u64;
-            !has_other_keys && !self.has_a_folder_taken_back(instance)
-        }
-
         fn folder_taken_back(&self) {
             let mut state = self.state.lock().unwrap();
             state.taken_back_from = state.starts.len();
         }
 
-        fn has_a_folder_taken_back(&self, instance: EngineInstanceId) -> bool {
+        fn is_behind(&self, instance: EngineInstanceId, aspect: Aspect) -> bool {
+            match aspect {
+                Aspect::Folders => {}
+                Aspect::Account => return instance.0 <= self.state.lock().unwrap().other_keys_from as u64,
+                Aspect::Files => {
+                    let state = self.state.lock().unwrap();
+                    return state.services.get(&instance).is_some_and(|read| *read != self.services());
+                }
+                Aspect::Packages | Aspect::Projects => return false,
+            }
             if self.inbox.takes_back.swap(false, Ordering::SeqCst) {
                 self.folder_taken_back();
             }
@@ -1544,6 +1575,8 @@ mod tests {
         phases: Mutex<BTreeMap<CloudJobId, &'static str>>,
         /// How often it was asked how far a job is.
         asked: AtomicUsize,
+        /// The jobs it was told to stop, each time.
+        stopped: Mutex<Vec<CloudJobId>>,
     }
 
     impl Cloud {
@@ -1574,6 +1607,15 @@ mod tests {
                         "schema_version": 1, "job_id": job.as_str(), "status": status, "autonomy": "pipeline",
                         "kind": "code-review", "progress": { "phase": status }, "artifact_ids": [], "result": null,
                         "error": null,
+                    });
+                    Ok(CloudAnswer::Body(body.to_string().into_bytes()))
+                }
+                CloudRoute::JobCancel => {
+                    let job = request.job().unwrap();
+                    self.stopped.lock().unwrap().push(job.clone());
+                    self.moves(job.clone(), "cancelling");
+                    let body = serde_json::json!({
+                        "schema_version": 1, "job_id": job.as_str(), "status": "cancelling", "accepted": true,
                     });
                     Ok(CloudAnswer::Body(body.to_string().into_bytes()))
                 }
@@ -1720,6 +1762,7 @@ mod tests {
             let data_root = DataRootKey::of_path(&root);
             let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(root).unwrap() };
             let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+            self.engines.services.get_or_init(|| composition.layout.path(LayoutKey::CustomProviders).to_path_buf());
             let mut environment = HostEnvironment::system(|_| None);
             environment.clock = self.clock.clone();
             environment.ids = self.ids.clone();
@@ -2112,6 +2155,23 @@ mod tests {
         world.clock.sleep_millis(HOUR / 2);
         drive(&host, "the end", has_ended);
         assert_eq!(world.inbox().counts(), (1, 1, 1));
+    }
+
+    /// A run that begins as the application ends would only be cut off. The next start finds it due.
+    #[test]
+    fn nothing_that_is_due_begins_as_the_application_ends() {
+        let world = World::new("ends-first").with_hourly();
+        let host = world.start_for_schedule();
+        rest(&host);
+        world.clock.advance_millis(HOUR);
+        host.core.borrow_mut().kernel.is_ending = true;
+        for _ in 0..20 {
+            assert!(!host.poll_automation_schedule());
+            rest(&host);
+        }
+        assert_eq!((runs(&host).len(), world.engines.starts().len()), (0, 0));
+        host.core.borrow_mut().kernel.is_ending = false;
+        drive(&host, "the run", runs_now);
     }
 
     #[test]
@@ -3389,10 +3449,160 @@ mod tests {
         rest(&host);
         assert_eq!((only_run(&host).phase, world.inbox().counts()), (RunPhase::Cancelled, (0, 0, 0)));
         let core = host.core.borrow();
-        let page = core.automation_props(core.windows.get(&window).unwrap()).page;
+        let settings = core.settings.shared_snapshot();
+        let page = core.automation_props(core.windows.get(&window).unwrap(), &settings).page;
         let feature_automation::PageView::Task(shown) = page else { panic!("{page:?}") };
         let run = &shown.runs.rows[0];
         assert_eq!((run.has_chat, run.time.as_str(), shown.remark.as_ref()), (false, "", None));
+    }
+
+    /// Nobody can say whether the prompt arrived, so no page says that the run goes on. It never did: it has no chat
+    /// to open and took no time, however it ended.
+    #[test]
+    fn a_run_that_never_arrived_is_not_said_to_run_and_has_no_chat() {
+        let world = World::new("never-arrived").with_hourly();
+        let host = world.start();
+        let project = Some(CanonicalDirectory::new("/work/reports").unwrap());
+        let edit = TaskEdit { project, ..TaskEdit::default() };
+        host.core.borrow_mut().automation_inline(|host, ids, clock| host.update(&hourly(), edit, ids, clock)).unwrap();
+        let (window, mut rt) = open(&host);
+        world.inbox().lose(Loss::Stage);
+        world.clock.advance_millis(HOUR);
+        drive(&host, "the run on record", |host| !runs(host).is_empty());
+        rest(&host);
+        world.clock.advance_millis(60_000);
+        assert_eq!(only_run(&host).phase, RunPhase::PendingStage);
+        for key in ["automation/state", "automation/run-0-status"] {
+            assert_eq!(drawn(&mut rt, key).as_deref(), Some("待确认"), "{key}");
+        }
+        assert_eq!(drawn(&mut rt, "automation/run-0-time").as_deref(), Some(""), "nobody saw it at work");
+
+        press(&mut rt, "automation/stop-run");
+        world.inbox().unreachable.store(0, Ordering::SeqCst);
+        world.pass(FOLLOW_EVERY);
+        drive(&host, "the end", has_ended);
+        assert_eq!(world.inbox().counts(), (1, 0, 0));
+        let core = host.core.borrow();
+        let settings = core.settings.shared_snapshot();
+        let page = core.automation_props(core.windows.get(&window).unwrap(), &settings).page;
+        let feature_automation::PageView::Task(shown) = page else { panic!("{page:?}") };
+        let run = &shown.runs.rows[0];
+        assert_eq!((run.has_chat, run.time.as_str()), (false, ""), "{:?}", only_run(&host));
+    }
+
+    /// Each state of an automation is told apart from the others, in every window and in the count alike.
+    #[test]
+    fn every_window_says_the_same_of_each_state() {
+        use codepuppy_automation::runner::{AutomationsDocument, TaskEntry};
+        use codepuppy_automation::{CloudOwner, CloudPass, CloudPlace};
+        use codepuppy_contracts::entities::{AutomationRunId, SessionId};
+        use codepuppy_ui::components::Status;
+
+        let world = World::new("states");
+        let now = world.clock.now_utc();
+        let ago = |minutes: i64| UtcTimestamp::from_epoch_millis(now.epoch_millis() - 60_000 * minutes);
+        let failed = || RunPhase::Failed { reason: RunFailureReason::TurnFailed };
+        let running = RunPhase::Running { session_id: SessionId::new("ses_running").unwrap(), turn_id: None };
+        let cases = [
+            ("paused", Some(failed()), None, (Status::Idle, "已暂停")),
+            ("running", Some(running), None, (Status::Running, "运行中 · 02:00")),
+            ("accepted", Some(RunPhase::Staged), None, (Status::Pending, "等待运行")),
+            ("unknown", Some(RunPhase::PendingStage), None, (Status::Pending, "待确认")),
+            ("in-line", Some(RunPhase::Queued), None, (Status::Pending, "等待运行")),
+            ("failed", Some(failed()), None, (Status::Error, "上次失败 · 12-06")),
+            ("skipped", None, Some("skipped_overlap"), (Status::Warning, "今天 14:46")),
+            ("not-begun", None, Some("error"), (Status::Error, "上次失败 · 12-06")),
+            ("new", None, None, (Status::Pending, "今天 14:46")),
+        ];
+        let mut document = AutomationsDocument::default();
+        for (name, phase, pass, _) in &cases {
+            let id = AutomationId::new(*name).unwrap();
+            let task = AutomationTask { id: id.clone(), name: (*name).to_owned(), ..world.hourly() };
+            let next_due = Some(UtcTimestamp::from_epoch_millis(now.epoch_millis() + i64::from(HOUR)));
+            let cloud = pass.map(|_| CloudPlace {
+                schedule: codepuppy_contracts::entities::CloudScheduleId::new(format!("sch_{name}")).unwrap(),
+                owner: CloudOwner { account: AccountId::new("acct_a").unwrap(), name: String::from("a") },
+                enabled: true,
+                next_due,
+                stopped_by: None,
+                was_due: false,
+            });
+            document.tasks.push(TaskEntry {
+                task: AutomationTask {
+                    enabled: *name != "paused",
+                    next_due: next_due.filter(|_| pass.is_none()),
+                    ..task
+                },
+                agent: None,
+                workspace_directory: None,
+                options: codepuppy_automation::TaskOptions::default(),
+                cloud,
+                cloud_passes: pass.iter().map(|why| CloudPass { at: ago(60), reason: (*why).to_owned() }).collect(),
+            });
+            let run_id = AutomationRunId::new(format!("run_{name}")).unwrap();
+            document.runs.extend(phase.clone().map(|phase| RunRecord {
+                run_id: run_id.clone(),
+                automation: id,
+                slot: ago(2),
+                catch_up: false,
+                waited_for_engine: false,
+                was_accepted: !matches!(phase, RunPhase::Queued | RunPhase::PendingStage),
+                project: None,
+                staged: StagedPromptRef {
+                    run_id,
+                    session_id: SessionId::new(format!("ses_{name}")).unwrap(),
+                    message_id: MessageId::new(format!("msg_{name}")).unwrap(),
+                },
+                phase,
+                stop_wanted: false,
+                started_at: ago(2),
+                updated_at: ago(1),
+                cloud_jobs: Vec::new(),
+                summary: None,
+                was_sign_in_unreadable: false,
+            }));
+        }
+        *world.disk.automations.lock().unwrap() = Some(serde_json::to_vec(&document).unwrap());
+        // Nobody answers for the runs that have not ended.
+        world.inbox().unreachable.store(1, Ordering::SeqCst);
+        let host = world.start();
+        let windows = [open(&host), open(&host)];
+        rest(&host);
+        let listed = |window: WindowId| {
+            let core = host.core.borrow();
+            let list = core.automation_side(core.windows.get(&window).unwrap()).list;
+            let feature_automation::SideList::Tasks(rows) = list else { panic!("{list:?}") };
+            rows.into_iter().map(|row| (row.name, row.status, row.detail)).collect::<Vec<_>>()
+        };
+        let expected =
+            cases.iter().map(|(name, _, _, (status, words))| ((*name).to_owned(), status.clone(), (*words).to_owned()));
+        let expected: Vec<_> = expected.collect();
+        for (window, _) in &windows {
+            assert_eq!(listed(*window), expected);
+        }
+        assert_eq!(host.failed_automations(), 2, "neither one that is paused nor a time the cloud passed over");
+
+        // All the runs of a task are read for the table that lists them, and for nothing else.
+        let read = || super::automation_host::HISTORIES_READ.take();
+        let [(first_window, mut first), (second, _)] = windows;
+        read();
+        listed(second);
+        assert_eq!((host.failed_automations(), read()), (2, 0));
+        let page = || {
+            let core = host.core.borrow();
+            core.automation_props(core.windows.get(&first_window).unwrap(), &core.settings.shared_snapshot())
+        };
+        page();
+        assert_eq!(read(), 1, "the table is on the page");
+        press(&mut first, "automation/tab#2");
+        read();
+        page();
+        assert_eq!(read(), 0, "it is not");
+        press(&mut first, PAUSE_KEY);
+        rest(&host);
+        let said: Vec<_> = listed(second).into_iter().map(|(_, _, words)| words).collect();
+        assert_eq!(said[5..], ["已暂停", "今天 14:46", "上次失败 · 12-06", "已暂停"].map(str::to_owned));
+        assert_eq!(host.failed_automations(), 1);
     }
 
     /// The engine has the prompt, and nobody answers for it as the user stops the run. What was wanted last counts
@@ -4231,6 +4441,15 @@ mod tests {
         CloudJobId::new(name).unwrap()
     }
 
+    /// Somebody signs in, whose the jobs are.
+    fn somebody_is_in(host: &DesktopHost) {
+        let account = host.account_service().unwrap();
+        let now = host.core.borrow().kernel.clock.now_utc();
+        account.complete_sign_in(account.snapshot().epoch, super::cloud::tests::grant(now)).unwrap();
+        host.account_changed();
+        rest(host);
+    }
+
     #[test]
     fn a_cloud_job_of_the_run_shows_its_progress_and_its_end_and_the_report_reopens_without_a_rerun() {
         const STATUS: &str = "automation/run-0-cloud-0-status";
@@ -4241,6 +4460,7 @@ mod tests {
             let world = World::new(&format!("cloud-{end:?}")).with_hourly();
             let host = world.start();
             let (window, mut rt) = open(&host);
+            somebody_is_in(&host);
             press(&mut rt, "automation/run-now");
             drive(&host, "the run", runs_now);
             let run = only_run(&host);
@@ -4288,6 +4508,7 @@ mod tests {
     fn a_run_waits_for_its_cloud_job_until_the_cloud_says_it_ended_with_no_window_open() {
         let world = World::new("cloud-followed").with_hourly();
         let host = world.start_for_schedule();
+        somebody_is_in(&host);
         world.clock.advance_millis(HOUR);
         drive(&host, "the run", runs_now);
         rest(&host);
@@ -4322,6 +4543,43 @@ mod tests {
         world.pass(CLOUD_EVERY);
         rest(&host);
         assert_eq!(world.cloud.asked(), asked, "nobody waits for a job any more");
+    }
+
+    /// All that still runs of it is in the cloud, and costs the user. What a chat has there goes on.
+    #[test]
+    fn a_run_that_is_stopped_takes_its_cloud_jobs_along() {
+        let world = World::new("cloud-stopped").with_hourly();
+        let host = world.start();
+        let (_, mut rt) = open(&host);
+        somebody_is_in(&host);
+        press(&mut rt, "automation/run-now");
+        drive(&host, "the run", runs_now);
+        let run = only_run(&host);
+        for name in ["job_9", "job_chat"] {
+            world.cloud.accepts(job(name));
+            let body = format!(r#"{{"kind":"code-review","of":"{name}"}}"#);
+            host.cloud_dispatch(&CloudToolCall::new(FirstPartyCloudTool::Dispatch, body.into_bytes())).unwrap();
+        }
+        let queued = LinkedCloudJob { job: job("job_9"), state: CloudJobState::Queued, steps: None };
+        host.automation_cloud_job(&run.staged.session_id, queued).unwrap();
+        world.inbox().finish(&run, completed());
+        world.pass(FOLLOW_EVERY);
+        rest(&host);
+        assert!(runs_now(&host), "the turn is over, the job is not");
+
+        press(&mut rt, "automation/stop-run");
+        rest(&host);
+        assert_eq!(*world.cloud.stopped.lock().unwrap(), [job("job_9")]);
+        world.pass(FOLLOW_EVERY);
+        rest(&host);
+        assert!(reads(&mut rt, "正在停止，等待原运行确认结束"), "the cloud has not stopped its job yet");
+        world.cloud.moves(job("job_9"), "cancelled");
+        world.pass(CLOUD_EVERY);
+        drive(&host, "the end of the job", |host| only_run(host).cloud_jobs[0].state == CloudJobState::Cancelled);
+        world.pass(FOLLOW_EVERY);
+        drive(&host, "the end", has_ended);
+        assert_eq!(only_run(&host).phase, RunPhase::Cancelled);
+        assert_eq!(world.cloud.stopped.lock().unwrap().len(), 1);
     }
 
     #[test]

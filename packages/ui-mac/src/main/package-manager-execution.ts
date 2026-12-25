@@ -72,6 +72,7 @@ export function openPackageManagerGeneration(input: {
   return {
     control: async (request) => {
       if (!generation.active) return { ok: false, error: "unavailable" }
+      if (request.op === "folders") return { ok: true }
       if (request.op === "authorize") return { ok: true, lease: authorizePackageManagerExecution(request.input, generation) }
       const execution = owned(request.executionID)
       // Core's scope finalizer can finish an already completed Shell.

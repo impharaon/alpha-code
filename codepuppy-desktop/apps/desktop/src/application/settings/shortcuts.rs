@@ -82,7 +82,7 @@ impl DesktopHost {
             _ if event.key == Key::Escape => Heard::Left,
             None => Heard::Problem(ShortcutProblem::Unusable),
             Some(combo) => {
-                let shortcuts = core.settings_props(state, &settings).shortcuts;
+                let shortcuts = core.settings_props(window, state, &settings).shortcuts;
                 match shortcut_taken_by(&shortcuts, command, &combo) {
                     Some(other) => Heard::Problem(ShortcutProblem::Taken(other)),
                     None => Heard::Recorded(combo),

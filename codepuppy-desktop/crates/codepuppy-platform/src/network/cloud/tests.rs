@@ -136,6 +136,13 @@ fn a_dispatch_is_sent_once_with_its_credential_correlation_and_idempotency_key()
 }
 
 /// The page of the account waits as long as the released client's, not as long as a tool may take.
+/// The step of a cloud call says where it ran, which is where its requests go.
+#[test]
+fn the_cloud_is_the_computer_the_requests_go_to() {
+    let (transport, _) = transport("https://cloud.example.test:8443/v1", CloudRouteTable::default());
+    assert_eq!(transport.host().as_deref(), Some("cloud.example.test"));
+}
+
 #[test]
 fn what_the_account_page_shows_is_waited_for_eight_seconds() {
     let http = Arc::new(Patience::default());
@@ -548,8 +555,11 @@ impl codepuppy_cloud::CloudStoragePorts for Forgets {
 struct First;
 
 impl codepuppy_cloud::AccountEpochPort for First {
-    fn current_epoch(&self) -> AccountEpoch {
-        AccountEpoch::new(1)
+    fn current(&self) -> codepuppy_cloud::AccountNow {
+        codepuppy_cloud::AccountNow {
+            epoch: AccountEpoch::new(1),
+            id: codepuppy_contracts::entities::AccountId::new("acct_1").ok(),
+        }
     }
 }
 

@@ -3,10 +3,15 @@
 //! The user chooses that for a chat, by the agent it works with. The engine's extension asks again for
 //! every single call of such a chat, and the host only lets the built-in tools through, only while it
 //! knows the chat and only where somebody watches it. Whatever it does not know stays in the fence.
+//!
+//! Back in a fenced tier the host takes the right back itself, with the next turn: what runs in the process
+//! of the engine is not asked to keep to that. A step that has begun and the subagents it drives keep the
+//! tier they began in (SPEC-safety-4tier-scheme-b BR-02, AC-03).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use codepuppy_contracts::entities::SessionId;
+use codepuppy_contracts::entities::{MessageId, SessionId};
+use codepuppy_contracts::permissions::PermissionTier;
 
 /// The agent of a chat the user took out of the fence (`UNSANDBOXED_AGENT` of `permission-tier.ts`).
 pub const UNSANDBOXED_AGENT: &str = "codepuppy-unsandboxed";
@@ -28,26 +33,90 @@ pub enum UnfenceRefusal {
     Undeclared,
 }
 
+/// What the user last chose for a chat that is outside the fence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Choice {
+    Outside,
+    /// Back in the fence, with a prompt that waits for the turn that runs: this one, where its name is known.
+    Back(Option<MessageId>),
+}
+
 /// What the host knows of the sessions of one engine, for as long as that engine runs.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EngineSessions {
-    /// The chats the user sent a prompt to outside the fence. A choice they take back counts from the
-    /// next step on, which the extension sees to; the calls of the step that runs still are its own.
-    declared: BTreeSet<SessionId>,
+    /// The chats that are outside the fence.
+    outside: BTreeMap<SessionId, Choice>,
+    /// The sessions with a turn under way, subagents too. A prompt that was just sent counts for one.
+    at_work: BTreeSet<SessionId>,
+    /// The sessions that worked on outside the fence, by their chat, as the user took that one back.
+    finishing: BTreeMap<SessionId, BTreeSet<SessionId>>,
+    /// The tier of the last prompt the user sent to each chat.
+    tiers: BTreeMap<SessionId, PermissionTier>,
     unattended: BTreeSet<SessionId>,
 }
 
 impl EngineSessions {
-    /// The user sends a prompt to `session`, for `agent` to work on.
-    pub fn prompted(&mut self, session: &SessionId, agent: Option<&str>) {
+    /// The user sends a prompt to `session`, for `agent` to work on: `message`, unless the engine is the one to
+    /// name it. `true` when the turn it asks for is the only one of that session by now.
+    pub fn prompted(&mut self, session: &SessionId, agent: Option<&str>, message: Option<&MessageId>) -> bool {
+        self.tiers.insert(session.clone(), PermissionTier::from_agent_name(agent));
+        let is_first = self.at_work.insert(session.clone());
         if agent == Some(UNSANDBOXED_AGENT) {
-            self.declared.insert(session.clone());
+            self.outside.insert(session.clone(), Choice::Outside);
+        } else if is_first {
+            self.take_back(session);
+        } else if let Some(choice) = self.outside.get_mut(session) {
+            *choice = Choice::Back(message.cloned());
+        }
+        is_first
+    }
+
+    pub fn turn_began(&mut self, session: &SessionId) {
+        self.at_work.insert(session.clone());
+    }
+
+    /// The engine takes `message` up, which waited in `session`. The step before it is over.
+    pub fn taken_up(&mut self, session: &SessionId, message: &str) {
+        if let Some(Choice::Back(back)) = self.outside.get(session)
+            && back.as_ref().is_none_or(|back| back.as_str() == message)
+        {
+            self.take_back(session);
+        }
+    }
+
+    /// The turn of `session` ended. What it started may work on, as `leaves_work` says, and wakes it again.
+    pub fn turn_ended(&mut self, session: &SessionId, leaves_work: bool) {
+        self.at_work.remove(session);
+        if matches!(self.outside.get(session), Some(Choice::Back(_))) {
+            self.take_back(session);
+        }
+        if !leaves_work {
+            self.finishing.values_mut().for_each(|finishing| {
+                finishing.remove(session);
+            });
+        }
+    }
+
+    /// `chat` is in the fence from now on. The subagents that are at work finish as they began.
+    fn take_back(&mut self, chat: &SessionId) {
+        if self.outside.remove(chat).is_some() {
+            let others = self.at_work.iter().filter(|session| *session != chat);
+            self.finishing.entry(chat.clone()).or_default().extend(others.cloned());
         }
     }
 
     /// The sessions that run without anybody to ask, in place of those before.
     pub fn set_unattended(&mut self, sessions: impl IntoIterator<Item = SessionId>) {
         self.unattended = sessions.into_iter().collect();
+    }
+
+    /// The tier the first session of `lineage` works in: that of the nearest chat the user sent a prompt to.
+    /// What runs unattended works without asking. `None` when this host sent none of them anything.
+    pub fn tier(&self, lineage: &[SessionId]) -> Option<PermissionTier> {
+        if lineage.iter().any(|session| self.unattended.contains(session)) {
+            return Some(PermissionTier::Auto);
+        }
+        lineage.iter().find_map(|session| self.tiers.get(session)).copied()
     }
 
     /// Whether one call of `tool` may leave the fence. `lineage` is the session that makes it and the
@@ -60,7 +129,13 @@ impl EngineSessions {
             return Err(UnfenceRefusal::Automation);
         }
         let root = lineage.last().ok_or(UnfenceRefusal::UnknownSession)?;
-        if self.declared.contains(root) { Ok(()) } else { Err(UnfenceRefusal::Undeclared) }
+        let finishing = self.finishing.get(root);
+        let finishes = |session| finishing.is_some_and(|finishing: &BTreeSet<SessionId>| finishing.contains(session));
+        if self.outside.contains_key(root) || lineage.iter().any(finishes) {
+            Ok(())
+        } else {
+            Err(UnfenceRefusal::Undeclared)
+        }
     }
 }
 
@@ -73,16 +148,30 @@ mod tests {
         SessionId::new(id).unwrap()
     }
 
+    fn message(id: &str) -> MessageId {
+        MessageId::new(id).unwrap()
+    }
+
+    /// A chat whose turn outside the fence runs, with a subagent at work.
+    fn at_work_outside(chat: &SessionId, child: &SessionId) -> EngineSessions {
+        let mut sessions = EngineSessions::default();
+        assert!(sessions.prompted(chat, Some(UNSANDBOXED_AGENT), Some(&message("msg_out"))));
+        sessions.turn_began(chat);
+        sessions.taken_up(chat, "msg_out");
+        sessions.turn_began(child);
+        sessions
+    }
+
     #[test]
     fn only_a_built_in_tool_of_a_chat_the_user_took_out_leaves_the_fence() {
         let (chat, child, other) = (session("ses_chat"), session("ses_child"), session("ses_other"));
         let mut sessions = EngineSessions::default();
         assert_eq!(sessions.may_leave_fence("shell", std::slice::from_ref(&chat)), Err(UnfenceRefusal::Undeclared));
-        sessions.prompted(&chat, Some("codepuppy-ask"));
-        sessions.prompted(&chat, None);
+        sessions.prompted(&chat, Some("codepuppy-ask"), None);
+        sessions.prompted(&chat, None, None);
         assert_eq!(sessions.may_leave_fence("shell", std::slice::from_ref(&chat)), Err(UnfenceRefusal::Undeclared));
 
-        sessions.prompted(&chat, Some(UNSANDBOXED_AGENT));
+        sessions.prompted(&chat, Some(UNSANDBOXED_AGENT), None);
         for tool in SESSION_TOOLS {
             assert_eq!(sessions.may_leave_fence(tool, std::slice::from_ref(&chat)), Ok(()), "{tool}");
         }
@@ -97,17 +186,92 @@ mod tests {
         assert_eq!(sessions.may_leave_fence("write", &[child.clone(), chat.clone()]), Ok(()));
         assert_eq!(sessions.may_leave_fence("write", &[chat.clone(), other]), Err(UnfenceRefusal::Undeclared));
         assert_eq!(sessions.may_leave_fence("write", &[]), Err(UnfenceRefusal::UnknownSession));
+    }
 
-        // The turn that still runs keeps the choice it was started with.
-        sessions.prompted(&chat, Some("codepuppy-ask"));
-        assert_eq!(sessions.may_leave_fence("write", std::slice::from_ref(&chat)), Ok(()));
+    #[test]
+    fn a_chat_is_in_the_fence_again_with_the_next_turn_after_the_user_went_back() {
+        let chat = session("ses_chat");
+        let writes = |sessions: &EngineSessions| sessions.may_leave_fence("write", std::slice::from_ref(&chat));
+        for back in [Some("codepuppy-readonly"), Some("codepuppy-ask"), None] {
+            let mut sessions = EngineSessions::default();
+            sessions.prompted(&chat, Some(UNSANDBOXED_AGENT), Some(&message("msg_out")));
+            sessions.taken_up(&chat, "msg_out");
+            sessions.turn_ended(&chat, false);
+            assert_eq!(writes(&sessions), Ok(()), "what it left running still works for it");
+            assert!(sessions.prompted(&chat, back, Some(&message("msg_back"))));
+            assert_eq!(writes(&sessions), Err(UnfenceRefusal::Undeclared), "{back:?}");
+            // And out of it once more.
+            sessions.prompted(&chat, Some(UNSANDBOXED_AGENT), Some(&message("msg_again")));
+            sessions.taken_up(&chat, "msg_back");
+            assert_eq!(writes(&sessions), Ok(()));
+        }
+    }
+
+    #[test]
+    fn a_step_that_has_begun_keeps_its_tier_and_so_do_its_subagents() {
+        let (chat, child) = (session("ses_chat"), session("ses_child"));
+        let writes = |sessions: &EngineSessions| sessions.may_leave_fence("write", std::slice::from_ref(&chat));
+        let lineage = [child.clone(), chat.clone()];
+        for name in [Some(message("msg_back")), None] {
+            let mut sessions = at_work_outside(&chat, &child);
+            assert!(!sessions.prompted(&chat, Some("codepuppy-ask"), name.as_ref()));
+            assert_eq!(writes(&sessions), Ok(()), "the prompt waits, and the step before it runs");
+            if name.is_some() {
+                sessions.taken_up(&chat, "msg_other");
+                assert_eq!(writes(&sessions), Ok(()), "another one is not it");
+            }
+            sessions.taken_up(&chat, "msg_back");
+            assert_eq!(writes(&sessions), Err(UnfenceRefusal::Undeclared), "the same turn goes on in the fence");
+            assert_eq!(sessions.may_leave_fence("write", &lineage), Ok(()), "its subagent finishes as it began");
+            let grandchild = session("ses_grandchild");
+            assert_eq!(sessions.may_leave_fence("write", &[grandchild, child.clone(), chat.clone()]), Ok(()));
+
+            sessions.turn_ended(&child, true);
+            assert_eq!(sessions.may_leave_fence("write", &lineage), Ok(()), "a command of it runs and wakes it");
+            sessions.turn_ended(&child, false);
+            assert_eq!(sessions.may_leave_fence("write", &lineage), Err(UnfenceRefusal::Undeclared));
+        }
+    }
+
+    #[test]
+    fn a_prompt_that_was_never_taken_up_brings_the_chat_back_at_the_end_of_its_turn() {
+        let (chat, child, stranger) = (session("ses_chat"), session("ses_child"), session("ses_stranger"));
+        let mut sessions = at_work_outside(&chat, &child);
+        sessions.turn_began(&stranger);
+        sessions.prompted(&chat, Some("codepuppy-readonly"), Some(&message("msg_withdrawn")));
+        sessions.turn_ended(&chat, false);
+        assert_eq!(sessions.may_leave_fence("shell", std::slice::from_ref(&chat)), Err(UnfenceRefusal::Undeclared));
+        assert_eq!(sessions.may_leave_fence("shell", &[child, chat]), Ok(()));
+        // One that worked at the same time for another chat has nothing of this.
+        let other = [stranger, session("ses_other")];
+        assert_eq!(sessions.may_leave_fence("shell", &other), Err(UnfenceRefusal::Undeclared));
+    }
+
+    #[test]
+    fn a_subagent_works_in_the_tier_of_its_chat() {
+        let (chat, child) = (session("ses_chat"), session("ses_child"));
+        let lineage = [child.clone(), chat.clone()];
+        let mut sessions = EngineSessions::default();
+        assert_eq!(sessions.tier(&lineage), None);
+        for (agent, tier) in [
+            (Some("codepuppy-ask"), PermissionTier::Ask),
+            (Some("reviewer"), PermissionTier::Auto),
+            (Some(UNSANDBOXED_AGENT), PermissionTier::FullUnsandboxed),
+            (Some("codepuppy-readonly"), PermissionTier::ReadOnly),
+        ] {
+            sessions.prompted(&chat, agent, None);
+            assert_eq!(sessions.tier(&lineage), Some(tier));
+        }
+        sessions.set_unattended([chat]);
+        assert_eq!(sessions.tier(&lineage), Some(PermissionTier::Auto));
+        assert_eq!(sessions.tier(&[]), None);
     }
 
     #[test]
     fn nothing_that_runs_unattended_leaves_the_fence_whatever_was_declared() {
         let (chat, child) = (session("ses_chat"), session("ses_child"));
         let mut sessions = EngineSessions::default();
-        sessions.prompted(&chat, Some(UNSANDBOXED_AGENT));
+        sessions.prompted(&chat, Some(UNSANDBOXED_AGENT), None);
         for unattended in [&chat, &child] {
             sessions.set_unattended([unattended.clone()]);
             let lineage = [child.clone(), chat.clone()];

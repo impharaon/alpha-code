@@ -88,7 +88,7 @@ pub(super) struct StagedStart {
     account_known: bool,
     cloud_due: bool,
     warm_up: WarmUp,
-    unsent_due: bool,
+    kept_due: bool,
     /// Why the parts are restored: a drawn frame, or a resumed schedule.
     trigger: (ActivationPolicy, ActivationReason),
     /// The latest revision of each background plan that was resumed.
@@ -108,7 +108,7 @@ impl StagedStart {
             account_known: !staged,
             cloud_due: staged,
             warm_up: if staged { WarmUp::Due } else { WarmUp::Over },
-            unsent_due: staged,
+            kept_due: staged,
             trigger: (ActivationPolicy::AfterFirstFrame, ActivationReason::FirstFrameReady),
             resumed: BTreeMap::new(),
         }
@@ -129,7 +129,7 @@ impl StagedStart {
             || self.layout_due
             || self.schedule_due
             || self.extensions_due
-            || self.unsent_due
+            || self.kept_due
             || self.account_due.is_some()
     }
 
@@ -184,6 +184,7 @@ impl HostCore {
             | LaneName::Prompt
             | LaneName::Command(_)
             | LaneName::Control
+            | LaneName::Renewal
             | LaneName::Cloud
             | LaneName::Files
             | LaneName::Folder
@@ -225,11 +226,11 @@ impl HostCore {
         Ok(())
     }
 
-    /// Reads what was typed and not sent before, on the host lane.
-    fn restore_unsent(&mut self) -> Result<(), TaskSubmitError> {
-        if self.start.unsent_due {
-            self.read_unsent()?;
-            self.start.unsent_due = false;
+    /// Reads what was typed and not sent or not saved before, on the host lane.
+    fn restore_kept(&mut self) -> Result<(), TaskSubmitError> {
+        if self.start.kept_due {
+            self.read_kept()?;
+            self.start.kept_due = false;
         }
         Ok(())
     }
@@ -299,7 +300,7 @@ impl HostCore {
         }
         if self.start.is_due() {
             // A part a lane refuses stays due. What a page is waiting for goes first: its text and the models.
-            self.restore_unsent().ok();
+            self.restore_kept().ok();
             self.restore_models().ok();
             self.restore_layout().ok();
             self.restore_account().ok();
@@ -320,7 +321,7 @@ impl HostCore {
             WarmUp::Over | WarmUp::Starting(_) => false,
         };
         let is_known = !self.start.is_due() && self.start.account_known && self.models.is_known();
-        if !is_due || !is_known || self.data_clear.is_running() {
+        if !is_due || !is_known || self.may_begin().is_err() {
             return;
         }
         self.start.warm_up = WarmUp::Over;
@@ -441,7 +442,7 @@ impl HostCore {
         if !self.start.is_staged() {
             return;
         }
-        self.restore_unsent().ok();
+        self.restore_kept().ok();
         self.finish_models().ok();
         self.finish_jobs();
         self.restore_account().ok();
@@ -616,6 +617,7 @@ impl DesktopHost {
         let deadline = Instant::now() + within;
         let mut guard = self.core.borrow_mut();
         let core = &mut *guard;
+        core.kernel.is_ending = true;
         // A launch from now on waits for the end of this process and runs after it.
         if let Some(instance) = &core.kernel.instance {
             instance.close();
@@ -625,7 +627,7 @@ impl DesktopHost {
         core.system.updates().stop();
         core.runtimes.stop();
         core.take_back_sends(|_| true);
-        core.store_unsent();
+        core.store_kept();
         // Engines go first: a lane may be waiting for one. The lanes keep working meanwhile.
         let left = deadline.saturating_duration_since(Instant::now());
         let engines = core
@@ -638,7 +640,7 @@ impl DesktopHost {
         core.finish_lanes(deadline);
         // What was changed last is told to the system as well: nobody is here when it is due. So is the user of
         // what ended last, and what the end of that work left unsent is written, too.
-        if core.tell_when_to_wake() | core.tell_of_ended_runs() | core.store_unsent() {
+        if core.tell_when_to_wake() | core.tell_of_ended_runs() | core.store_kept() {
             core.finish_lanes(deadline);
         }
         let unwiped = core.finish_epoch_wipe(deadline);

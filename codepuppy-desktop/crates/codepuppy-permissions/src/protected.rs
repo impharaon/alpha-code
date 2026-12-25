@@ -3,8 +3,9 @@
 //!
 //! The fence profile, the refusal of a directory approval and the answer to a write probe all read
 //! [`ProtectedRoots`], so a location is protected by adding it to that list and nowhere else. The names
-//! of what lies in a data root come from its layout. A folder that only *holds* a protected location, as the user's home does, is an ordinary folder: it may be
-//! approved, and what is protected in it stays closed.
+//! of what lies in a data root come from its layout. A folder that only *holds* a protected location is an ordinary
+//! folder: it may be approved, and what is protected in it stays closed. The home of the user and what holds that are
+//! none: of the home an approval opens what is made right in it, and nothing else (BR-08).
 
 use codepuppy_contracts::entities::CanonicalDirectory;
 
@@ -77,6 +78,8 @@ fn below(root: &CanonicalDirectory, relative: &str) -> String {
 /// The protected locations of one host. `.git` internals are always among those no approval opens.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProtectedRoots {
+    /// The home of the user, by its real path.
+    home: Option<CanonicalDirectory>,
     /// Data roots: closed, except where the fence opens the engine's own storage inside them.
     data_roots: Vec<CanonicalDirectory>,
     /// Closed whatever is opened around or in them.
@@ -107,6 +110,15 @@ impl ProtectedRoots {
     #[must_use]
     pub fn with_home(mut self, home: &CanonicalDirectory) -> Self {
         self.configuration.extend(CONFIGURATION_IN_HOME.iter().map(|(kind, name)| kind(below(home, name))));
+        self.home = Some(home.clone());
+        self
+    }
+
+    /// The same with what of it lies in `config`, the folder the user names for settings in place of `.config` (CF-8).
+    #[must_use]
+    pub fn with_config(mut self, config: &CanonicalDirectory) -> Self {
+        let in_config = |(kind, name): &(Kind, &str)| Some(kind(below(config, name.strip_prefix(".config/")?)));
+        self.configuration.extend(CONFIGURATION_IN_HOME.iter().filter_map(in_config));
         self
     }
 
@@ -155,12 +167,13 @@ impl ProtectedRoots {
         self
     }
 
-    /// The same with the place each location really is, where `real` knows one: a fence matches real
-    /// paths, and a link stays protected beside what it leads to.
+    /// The same with every place each location is come by, as `led` says them: a fence matches real paths, and a link
+    /// stays protected beside what it leads to, also one that lies between the two.
     #[must_use]
-    pub fn followed(mut self, real: impl Fn(&str) -> Option<String>) -> Self {
+    pub fn followed(mut self, led: impl Fn(&str) -> Vec<String>) -> Self {
         for listed in [&mut self.configuration, &mut self.credentials] {
-            let led: Vec<_> = listed.iter().filter_map(|own| Some(own.at(real(own.path())?))).collect();
+            let led: Vec<_> =
+                listed.iter().flat_map(|own| led(own.path()).into_iter().map(|path| own.at(path))).collect();
             listed.extend(led);
             listed.sort_unstable();
             listed.dedup();
@@ -226,7 +239,21 @@ impl ProtectedRoots {
 
     /// Whether an approval may open the folder `dir` at all.
     pub fn may_open(&self, dir: &str) -> bool {
-        self.standing(dir, &[]) != WriteStanding::Protected && !is_file_system(dir)
+        let holds_home = self.home.as_ref().is_some_and(|home| path_within(home.as_str(), dir));
+        self.standing(dir, &[]) != WriteStanding::Protected && !is_file_system(dir) && !holds_home
+    }
+
+    /// Whether `path`, a real path, lies in the home of the user itself and in no folder of it. As no approval opens
+    /// the home, what is made there is opened as itself.
+    pub fn is_right_in_home(&self, path: &str) -> bool {
+        let folder = path.rsplit_once('/').map(|(folder, _)| folder);
+        self.home.as_ref().is_some_and(|home| folder == Some(home.as_str().trim_end_matches('/')))
+    }
+
+    /// Whether an approval to write at `path`, a real path that `is_there` or not yet, opens that alone and not the
+    /// folder it lies in.
+    pub fn opens_alone(&self, path: &str, is_there: bool) -> bool {
+        !is_there && self.is_right_in_home(path)
     }
 
     /// Whether `place`, a real place of the tools of the user whose real home is `home`, may be open without a
@@ -261,7 +288,7 @@ pub enum WriteStanding {
     Writable,
     /// A protected location or inside one; no answer opens it.
     Protected,
-    /// It holds a protected location, as the user's home does. Approving it opens the rest of it.
+    /// It holds a protected location. Approving it opens the rest of it.
     AroundProtected,
     /// The fence keeps it closed until the user grants it.
     Outside,

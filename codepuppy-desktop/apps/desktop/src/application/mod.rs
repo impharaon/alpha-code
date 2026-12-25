@@ -102,8 +102,8 @@ use self::background::ScheduleTicker;
 use self::cloud::tasks::CloudWindow;
 use self::cloud::{CloudEffect, CloudHost, CloudScope};
 use self::conversation::{ConversationEffect, ConversationScope, ConversationWindow, LeftChats, Unsent};
-pub(crate) use self::customization::ProjectQuestion;
 use self::customization::{ExtensionsEffect, ExtensionsScope};
+pub(crate) use self::customization::{ProjectAnswer, ProjectQuestion};
 use self::data_clear::{ClearDone, ClearScope, ClearWindow};
 use self::engine_events::{EngineEffect, ServerScope};
 use self::extensions_host::{CustomizationError, ExtensionsHost, ExtensionsView, LedgerRecovery};
@@ -116,8 +116,10 @@ use self::receipts::{Effects, Job, Scope, Settle, Standing};
 use self::runtimes::{RuntimesEffect, RuntimesScope};
 use self::settings::{SettingsEffect, SettingsScope, SettingsWindow};
 use self::shell::{ShellEffect, ShellScope, ShellWindow};
+use self::sites::{SitesEffect, SitesScope, SitesWindow};
 use self::startup::StagedStart;
 use self::system::{SystemEffect, SystemScope, SystemWindow};
+use self::tool_rules::{ToolRulesEffect, ToolRulesScope, ToolRulesWindow};
 use self::use_cases::{Own, WindowPart, put_back};
 use self::workspace::{WorkspaceEffect, WorkspaceScope, WorkspaceStart};
 use codepuppy_permissions::directory_fence::ProtectedRoots;
@@ -129,6 +131,7 @@ pub(crate) mod automation;
 pub mod automation_host;
 pub mod automation_wakes;
 pub(crate) mod background;
+mod begin;
 pub(crate) mod cloud;
 mod conversation;
 mod customization;
@@ -137,6 +140,7 @@ mod engine_events;
 pub mod extensions_host;
 mod frame;
 mod input;
+mod kept;
 mod kernel;
 mod links;
 mod local_import;
@@ -154,8 +158,10 @@ pub(crate) mod settings_writer;
 mod shell;
 mod sidebar;
 mod sidecar_answers;
+mod sites;
 pub mod startup;
 pub mod system;
+pub(crate) mod tool_rules;
 mod use_cases;
 mod web_views;
 mod window;
@@ -190,8 +196,8 @@ pub struct EpochPropagation {
     pub revoked_tunnels: usize,
     /// Approval requests shown under the previous account that can no longer be decided.
     pub withdrawn_approvals: usize,
-    /// Cloud runs of earlier accounts that are now frozen.
-    pub frozen_cloud_runs: usize,
+    /// Cloud runs that wait until their own account signs in again.
+    pub waiting_cloud_runs: usize,
     /// Preview reads and native views the previous account's grants no longer cover.
     pub preview_effects: Vec<codepuppy_preview::Effect>,
 }
@@ -316,6 +322,8 @@ struct HostCore {
     workspace: WorkspaceScope,
     shell: ShellScope,
     palette: PaletteScope,
+    sites: SitesScope,
+    tool_rules: ToolRulesScope,
     data_clear: ClearScope,
     system: SystemScope,
     runtimes: RuntimesScope,
@@ -375,6 +383,7 @@ impl DesktopHost {
             automations,
             cloud_state,
             unsent_texts,
+            unsaved_files,
             preview_reader,
             engine,
             workspace_fs,
@@ -475,6 +484,7 @@ impl DesktopHost {
             app_state,
             projects,
             user_files,
+            unsaved: unsaved_files,
             authority: preview_authority,
             reader: preview_reader,
             views: preview_views,
@@ -496,15 +506,16 @@ impl DesktopHost {
             workspace: WorkspaceScope::start(workspace, &fence),
             shell,
             palette: PaletteScope::default(),
+            sites: SitesScope::default(),
+            tool_rules: ToolRulesScope::default(),
             data_clear: ClearScope::start(wiper, engine_database),
             system,
             runtimes: RuntimesScope::start(runtimes),
         };
         if !is_staged {
+            core.workspace.start_with_unsaved();
             core.load_custom_providers();
         }
-        let snapshot = core.settings.shared_snapshot();
-        core.sync_preference(&snapshot);
         // A restored sign-in is the account's current state: every subscriber hears it before the
         // first frame. Without one, the configured start facts stay as they are.
         if is_restoring {

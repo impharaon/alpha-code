@@ -2,7 +2,7 @@
 //! user opens (`packages/ext/host/main/codepuppy-sidecar-messages.ts`, `skill-consent-message.ts`,
 //! `packages/ext/host/shared/video-understanding.ts`).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use codepuppy_contracts::primitives::{Redacted, Sha256Digest, sha256_prefixed};
 pub use codepuppy_platform::PackageStop as PackageManagerCancelReason;
@@ -338,11 +338,50 @@ pub struct PackageManagerAuthorization {
     pub plan: Vec<PlannedCommand>,
 }
 
+/// The commands of a shell call that nobody sees a card for, of which the engine asks what folders they install into,
+/// update or remove from (`PackageFoldersQuestion`).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PackageFoldersQuestion {
+    #[serde(rename = "sessionID")]
+    pub session_id: String,
+    #[serde(rename = "messageID")]
+    pub message_id: String,
+    #[serde(rename = "callID")]
+    pub call_id: String,
+    /// Each single command, as the request of the engine names it.
+    pub commands: Vec<String>,
+    pub cwd: String,
+    /// The user switched the running of commands on themselves: that is their word also for the folder their own
+    /// settings install into.
+    #[serde(default)]
+    pub switched_on: bool,
+    /// They allowed the installations among the commands for good, and that rule stands.
+    #[serde(default)]
+    pub allowed_for_good: bool,
+    /// The calls of this session that were allowed to do the same, and did not get it done.
+    #[serde(default)]
+    pub again: Vec<EarlierCall>,
+}
+
+/// A call of the session that asks.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EarlierCall {
+    #[serde(rename = "messageID")]
+    pub message_id: String,
+    #[serde(rename = "callID")]
+    pub call_id: String,
+}
+
 /// `PackageManagerControl`: the engine asks before every shell command in its fence whether the host
 /// runs the package managers of that command, and says how the command goes.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(tag = "op", rename_all = "kebab-case", rename_all_fields = "camelCase", deny_unknown_fields)]
 pub enum PackageManagerControl {
+    Folders {
+        input: Box<PackageFoldersQuestion>,
+    },
     Authorize {
         input: Box<PackageManagerAuthorization>,
     },
@@ -370,6 +409,10 @@ pub(super) struct PackageManagerBody {
 impl PackageManagerBody {
     pub(super) fn check(self) -> Result<PackageManagerControl, WireError> {
         let whole = match &self.request {
+            PackageManagerControl::Folders { input } => {
+                [&input.session_id, &input.message_id, &input.call_id].iter().all(|name| !name.is_empty())
+                    && Path::new(&input.cwd).is_absolute()
+            }
             PackageManagerControl::Authorize { input } => {
                 input.fenced
                     && [&input.shell_id, &input.session_id, &input.message_id, &input.call_id, &input.cwd, &input.shell]
@@ -469,8 +512,8 @@ struct Shadowed {
 
 impl From<Landed> for InstallOutcome {
     fn from(landed: Landed) -> Self {
-        let Landed { destination, programs, is_kept: fenced } = landed;
-        let Destination { manager, programs: folder, is_theirs, .. } = destination;
+        let Landed { destination, folder, programs, is_kept: fenced } = landed;
+        let Destination { manager, is_theirs, .. } = destination;
         let mut told =
             Self { manager, folder, is_theirs, found: Vec::new(), hidden: Vec::new(), shadowed: Vec::new(), fenced };
         for (name, called) in programs {
@@ -500,6 +543,9 @@ enum PackageManagerResult {
         lease: Option<Box<PackageManagerLease>>,
         #[serde(skip_serializing_if = "Vec::is_empty")]
         installs: Vec<InstallOutcome>,
+        /// What the user is asked about before the command runs.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        folders: Vec<String>,
     },
     Refused {
         ok: bool,
@@ -510,13 +556,24 @@ enum PackageManagerResult {
 impl PackageManagerReply {
     pub const UNAVAILABLE: Self = Self { result: PackageManagerResult::Refused { ok: false, error: "unavailable" } };
     /// The host noted what it was told.
-    pub const NOTED: Self =
-        Self { result: PackageManagerResult::Served { ok: true, lease: None, installs: Vec::new() } };
+    pub const NOTED: Self = Self::served(None, Vec::new(), Vec::new());
+
+    const fn served(
+        lease: Option<Box<PackageManagerLease>>,
+        installs: Vec<InstallOutcome>,
+        folders: Vec<String>,
+    ) -> Self {
+        Self { result: PackageManagerResult::Served { ok: true, lease, installs, folders } }
+    }
+
+    /// The commands write in `folders`, which nobody has agreed to yet.
+    pub const fn need(folders: Vec<String>) -> Self {
+        Self::served(None, Vec::new(), folders)
+    }
 
     /// The command has ended, and this came of its installations.
     pub fn finished(installs: Vec<Landed>) -> Self {
-        let installs = installs.into_iter().map(InstallOutcome::from).collect();
-        Self { result: PackageManagerResult::Served { ok: true, lease: None, installs } }
+        Self::served(None, installs.into_iter().map(InstallOutcome::from).collect(), Vec::new())
     }
 
     /// The host runs the package managers of the command that was asked about. What it does not run stays in the
@@ -534,8 +591,7 @@ impl PackageManagerReply {
             awaited,
             fence,
         };
-        let lease = Some(Box::new(lease));
-        Ok(Self { result: PackageManagerResult::Served { ok: true, lease, installs: Vec::new() } })
+        Ok(Self::served(Some(Box::new(lease)), Vec::new(), Vec::new()))
     }
 }
 

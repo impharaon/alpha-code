@@ -24,6 +24,8 @@ use crate::package_validator::{
     PluginPackageV2, ScopeKind, SupportTier, check_kernel_revision, validate_definition,
 };
 
+mod linked;
+
 /// The package grammar the validator interprets.
 pub const PACKAGE_SCHEMA: &str = "codepuppy.plugin-package.v2";
 /// The one capability a package definition declares a need for: running code in the engine.
@@ -67,7 +69,7 @@ pub enum InstallRefusal {
 pub enum ClaimedMaterialization {
     /// A content-addressed copy of `content`.
     Copy { content: ContentDigest },
-    /// A link to a folder the user owns; it has no captured tree to judge.
+    /// A link to a file the user owns; it has no captured tree to judge.
     Link,
 }
 
@@ -478,6 +480,9 @@ pub fn admit(input: &PackageAdmissionInput<'_>) -> Result<AdmittedLedgerPackage,
         }
         InstallRefusal::Rejected(rejection)
     })?;
+    if value.get("materialization").and_then(Value::as_str) == Some("link") {
+        return linked::admit_linked(input, manifest_json, &value);
+    }
     let (wire, package) = read_model(&value, input.source_key)?;
     if package.id != input.package_id {
         return Err(InstallRefusal::Contradicts("packageId"));

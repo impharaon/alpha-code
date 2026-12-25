@@ -1451,7 +1451,9 @@ fn a_starting_engine_is_answered_from_what_production_holds() {
     let outside = Outside::new(CountingEngine::managed());
     let folder = std::fs::canonicalize(&outside.folder.path).unwrap();
     let workspace = folder.join("home").join("code-puppy");
-    let (inside, elsewhere) = (workspace.join("out.txt"), Path::new("/usr/share/out.txt"));
+    let inside = workspace.join("out.txt");
+    // Outside the project and the temporary folders: one this user may write, and one the system keeps from them.
+    let [elsewhere, of_the_system] = ["/Users/Shared/out.txt", "/usr/share/out.txt"].map(Path::new);
     let (guard, runtime_digest) = (host_code("guard"), Sha256Digest::hash_bytes(b"guard runtime"));
     let of = |kind: &str, id: u32, mut body: Value| {
         body["type"] = json!(kind);
@@ -1475,6 +1477,7 @@ fn a_starting_engine_is_answered_from_what_production_holds() {
         of("codepuppy.write-scope.request", 3, json!({ "access": "write", "targets": [
             { "absolute": inside, "directory": workspace },
             { "absolute": elsewhere, "directory": elsewhere.parent() },
+            { "absolute": of_the_system, "directory": of_the_system.parent() },
         ] })),
         of("codepuppy.hub.view.request", 4, json!({ "directory": folder })),
         of("codepuppy.hub.status.request", 5, json!({ "directory": folder })),
@@ -1577,7 +1580,8 @@ fn a_starting_engine_is_answered_from_what_production_holds() {
     assert_eq!(answer(2)["outcome"], if fenced { "writable" } else { "unknown" });
     let outcomes: Vec<&Value> =
         answer(3)["result"]["targets"].as_array().unwrap().iter().map(|to| &to["outcome"]).collect();
-    assert_eq!(outcomes, if fenced { ["writable", "needs-approval"] } else { ["no-fence", "no-fence"] });
+    // Nobody is asked for a folder their word cannot open, and the answer says that this is why.
+    assert_eq!(outcomes, if fenced { ["writable", "needs-approval", "no-right"] } else { ["no-fence"; 3] });
     assert_eq!(answer(4)["view"]["rows"][0]["id"], guard["id"], "{}", answer(4));
     assert_eq!(answer(5)["items"][0]["packageId"], guard["id"], "{}", answer(5));
     assert_eq!(answer(6)["code"], "unknown_entry", "{}", answer(6));
@@ -1651,7 +1655,9 @@ fn an_engine_process_that_hangs_in_the_code_of_a_plugin_is_ended_and_the_chat_go
           waiting.push({{ left: 1, received: [], answers: {{ resolve: ({{ received }}) => {{
             if (!received[0].result.ok) return
             writeFileSync({hangs:?}, "")
-            for (;;);
+            // It ends by itself when nobody is left to end it, as after a test run that was ended from outside.
+            for (const until = Date.now() + 120_000; Date.now() < until;);
+            process.exit(1)
           }} }} }})
           port.postMessage({begin})
         }}, 5)"#
@@ -1842,7 +1848,7 @@ fn a_key_changed_in_one_window_leaves_the_running_turn_of_another_alone() {
         std::thread::sleep(Duration::from_millis(2));
     }
     assert_eq!((running(&host).map(|(at, _)| at), process().pid()), (Some(earlier), pid), "the turn goes on");
-    assert_eq!(host.draft(second), "hello engine", "nothing of it was sent yet");
+    assert_eq!(on_its_way(&host, second), ["hello engine"], "nothing of it was sent yet");
     assert_eq!(processes_of(&entry), 1);
 
     std::fs::write(&go, "").unwrap();
@@ -2158,7 +2164,8 @@ fn an_engine_leaves_through_production_with_its_own_credential_and_the_user_is_a
 }
 
 /// What a connector may reach every command may, so a connector opens a way only as long as it is on and somebody
-/// works in its project.
+/// works in its project. A connection from before is no way around that (scene `pooled`, net:AC-18); one to a site the
+/// user allowed does not depend on any connector.
 #[test]
 fn a_connector_opens_the_way_to_its_service_only_while_it_is_on_and_its_project_is_open() {
     let (root, outside) = (TempRoot::new("g6-ways", BuildChannel::Dev), Outside::new(CountingEngine::managed()));
@@ -2172,7 +2179,7 @@ fn a_connector_opens_the_way_to_its_service_only_while_it_is_on_and_its_project_
         compose_for_profile(CompositionProfile::Production, &root.layout(), &roots, seams, root.claim()).unwrap();
     let egress = composed.environment.egress.clone().unwrap();
     let host = composed.desktop_host(outside.config());
-    let (window, _rt) = open_drawn(&host, Surface::Conversation);
+    let (window, mut rt) = open_drawn(&host, Surface::Conversation);
     poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
     host.open_chat_session(window, Some(SessionId::new("ses_net").unwrap())).unwrap();
     let out = egress.terminals_way_out().unwrap().unwrap();
@@ -2181,24 +2188,49 @@ fn a_connector_opens_the_way_to_its_service_only_while_it_is_on_and_its_project_
         host.poll_background();
         proxied(&mut connect(&out, authority), &dialer) == "HTTP/1.1 200"
     };
+    // A command can keep its connection for as long as it likes and use it again.
+    let keeps = |authority: &str| {
+        let mut client = connect(&out, authority);
+        assert_eq!(proxied(&mut client, &dialer), "HTTP/1.1 200");
+        client
+    };
+    let ends_within = |client: &mut TcpStream, seconds: u64| {
+        client.set_read_timeout(Some(Duration::from_secs(seconds))).unwrap();
+        let ended = client.read_to_end(&mut Vec::new());
+        ended.err().is_none_or(|error| error.kind() == std::io::ErrorKind::ConnectionReset)
+    };
     let act = |action: CustomizationAction| {
         host.customization_action(window, action).unwrap();
         poll_until(&host, "it is done", |host| host.pending_background_jobs() == 0);
     };
 
+    // The user allowed this one for a command, before there was a connector for the same service.
+    let crm = "crm.example.test:443";
+    let mut allowed = connect(&out, crm);
+    poll_until(&host, "the card of the held connection", |host| host.pending_approvals().len() == 1);
+    refresh(&mut rt);
+    host.conversation_action(window, ConversationAction::AnswerApproval(ApprovalAnswer::AllowOnce)).unwrap();
+    assert_eq!(proxied(&mut allowed, &dialer), "HTTP/1.1 200");
+    let (of_crm, _) = install_connector(&host, window, ("crm", "https://crm.example.test/mcp"), None);
+
     let (item, part) = install_connector(&host, window, ("notes", "https://192.168.1.50:8443/mcp"), None);
-    let notes = "192.168.1.50:8443";
-    assert!(reaches(notes), "it is on");
+    install_connector(&host, window, ("mail", "https://192.168.1.70:8443/mcp"), None);
+    let (notes, mut mail) = ("192.168.1.50:8443", keeps("192.168.1.70:8443"));
+    let mut kept = keeps(notes);
     act(CustomizationAction::ToggleEnabled { item: item.clone(), enabled: false });
     assert!(!reaches(notes), "its package is off");
+    assert!(ends_within(&mut kept, 5), "nor over a connection from before");
     act(CustomizationAction::ToggleEnabled { item: item.clone(), enabled: true });
-    assert!(reaches(notes), "it is on again");
+    let mut kept = keeps(notes);
     act(CustomizationAction::TogglePart { item: item.clone(), part: part.clone(), enabled: false });
-    assert!(!reaches(notes), "it is off by itself");
+    assert!(!reaches(notes) && ends_within(&mut kept, 5), "it is off by itself");
     act(CustomizationAction::TogglePart { item: item.clone(), part, enabled: true });
-    assert!(reaches(notes));
+    let mut kept = keeps(notes);
     act(CustomizationAction::Uninstall(item));
-    assert!(!reaches(notes), "it is gone");
+    assert!(!reaches(notes) && ends_within(&mut kept, 5), "it is gone");
+    assert!(!ends_within(&mut mail, 1), "the other one goes on");
+    act(CustomizationAction::Uninstall(of_crm));
+    assert!(!ends_within(&mut allowed, 1) && reaches(crm), "the user allowed the site itself");
 
     let (project, directory) = {
         let [open] = &host.workspaces_snapshot().open[..] else { panic!("one folder is open") };
@@ -2208,7 +2240,7 @@ fn a_connector_opens_the_way_to_its_service_only_while_it_is_on_and_its_project_
     let shop = "192.168.1.60:8443";
     assert!(!reaches(shop), "nobody trusts its project yet");
     act(CustomizationAction::GrantProjectTrust(project));
-    assert!(reaches(shop), "its project is open");
+    let mut kept = keeps(shop);
     let elsewhere = TempRoot::new("g6-ways-other", BuildChannel::Dev);
     std::fs::create_dir_all(&elsewhere.path).unwrap();
     let opens = |path: &str| {
@@ -2219,7 +2251,7 @@ fn a_connector_opens_the_way_to_its_service_only_while_it_is_on_and_its_project_
     };
     let other = std::fs::canonicalize(&elsewhere.path).unwrap();
     opens(other.to_str().unwrap());
-    assert!(!reaches(shop), "nobody works in its project any more");
+    assert!(!reaches(shop) && ends_within(&mut kept, 5), "nobody works in its project any more");
     opens(directory.as_str());
     assert!(reaches(shop));
     assert!(host.pending_approvals().is_empty());
@@ -2230,7 +2262,8 @@ fn a_connector_opens_the_way_to_its_service_only_while_it_is_on_and_its_project_
 #[test]
 fn a_destination_allowed_before_a_data_clear_is_asked_about_again_after_it() {
     const ALWAYS: &str = "docs.example.test:443";
-    const ONCE: &str = "files.example.test:443";
+    // Allowed for good, a site is allowed with every name below it: this is another one.
+    const ONCE: &str = "files.elsewhere.test:443";
     let (root, outside) = (TempRoot::new("g6-sites", BuildChannel::Dev), Outside::new(CountingEngine::managed()));
     let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
     let dialer = Arc::new(ToTestServer { upstream, dialled: Mutex::default() });
@@ -2630,7 +2663,7 @@ fn a_switch_of_accounts_never_mixes_what_an_engine_calls_models_with() {
             let Some(models) = link.model_access(epoch) else { continue };
             let platform = models.platform.expect("the account of this epoch is signed in");
             assert_eq!(platform.base_url.as_str(), format!("https://platform-{}.test/v1", epoch.get()));
-            assert_eq!(*platform.credential.expose_secret(), format!("{}-model.invoke", epoch.get()));
+            assert_eq!(*platform.credential.unwrap().expose_secret(), format!("{}-model.invoke", epoch.get()));
             let [(_, key)] = models.provider_keys.as_slice() else { panic!("one provider has a key") };
             // The key n is stored after the sign-in of account n and before the next one.
             let key: u64 = key.expose_secret().parse().unwrap();

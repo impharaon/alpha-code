@@ -8,15 +8,17 @@
 use std::collections::BTreeMap;
 
 use codepuppy_contracts::session::PromptDelivery;
-use codepuppy_contracts::settings::CodePuppySettings;
+use codepuppy_contracts::settings::{CodePuppySettings, MemorySettings};
 use codepuppy_ui::components::{Banner, Button, InlineNotice, PageScaffold, Picture, SaveStatus, SettingRow, Stack};
 use codepuppy_ui::{Command, IconName, Locale, Message, Node, ShortcutReport, ThemeChoice, Tone, UiIntent, nodes};
 
+use crate::allowed::{AllowedView, SitesView};
 use crate::sections::{
-    AlertKind, FOLDER_RULE, FOLLOWUP_KEY, FONT_SIZE_KEY, GeneralToggle, LANGUAGE_KEY, MEMORY_MAX_ITEMS,
+    AlertKind, ComponentId, ComponentView, FOLLOWUP_KEY, FONT_SIZE_KEY, GeneralToggle, LANGUAGE_KEY, MEMORY_MAX_ITEMS,
     OPEN_FILES_WITH_KEY, ProblemView, ShortcutRecording, StartedView, TABS_KEY, VersionView, listed_commands,
     saving_rows, shortcut_field_key,
 };
+use crate::tool_rules::{ToolsAction, ToolsView};
 use crate::{DocumentHealth, SettingsSectionTab};
 
 /// Names 「重试」 of a row that was not saved, by the place of the row in [`saving_rows`].
@@ -162,27 +164,13 @@ impl std::fmt::Debug for CapabilityDocumentView {
     }
 }
 
-/// One call the user allowed for good: an engine permission action and what it is allowed for.
+/// One call the user allowed for good: an engine permission action, what it is allowed for and where.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SavedRuleView {
     pub action: String,
     pub resource: String,
-}
-
-impl SavedRuleView {
-    /// The rule in the user's words where it has some: a folder or a command as it is, anything else with
-    /// the action it allows (`capabilityContent` of `settings-tools.tsx`).
-    pub(crate) fn label(&self) -> String {
-        let resource = self.resource.as_str();
-        match self.action.as_str() {
-            FOLDER_RULE => resource.strip_suffix("/*").or_else(|| resource.strip_suffix("\\*")),
-            "shell" | "bash" => resource.strip_suffix(" *"),
-            action if resource == "*" => Some(action),
-            action => return format!("{action} · {resource}"),
-        }
-        .unwrap_or(resource)
-        .to_owned()
-    }
+    /// In every project, or in the one the window works in.
+    pub is_everywhere: bool,
 }
 
 /// How the last change of a row went.
@@ -218,8 +206,11 @@ pub struct ViewProps {
     pub memory: MemoryProjectionView,
     /// The capability document; `None` until it was read, or where no editor of it is connected.
     pub capability: Option<CapabilityDocumentView>,
-    /// What the user allowed for good where the window works, for the account that is signed in.
-    pub saved_rules: Vec<SavedRuleView>,
+    /// Every tool with its rule.
+    pub tools: ToolsView,
+    pub allowed: AllowedView,
+    /// The sites chats may connect to; `None` where nothing stands between them and the network.
+    pub sites: Option<SitesView>,
     /// Whether this system confines what the assistant runs.
     pub os_sandbox: bool,
     /// The export of the logs, and the new start of the engine.
@@ -227,6 +218,8 @@ pub struct ViewProps {
     pub restart: StartedView,
     /// What does not work where the window is.
     pub problems: Vec<ProblemView>,
+    /// The parts of this computer the user can have installed; `None` until somebody looked what is here.
+    pub components: Option<Vec<ComponentView>>,
     pub version: VersionView,
     /// Whether this is Windows, whose Linux subsystem the page of the runtimes knows nothing of yet.
     pub has_wsl: bool,
@@ -313,16 +306,23 @@ pub enum FeatureAction {
     TrySound(AlertKind),
     /// Store this text as the capability document.
     SaveCapability(String),
+    Tools(ToolsAction),
     /// Open the file of the capability document, which something is wrong with, outside the application.
     OpenCapabilityFile,
     /// Take back a call the user allowed for good: it is asked about again from now on.
     RevokeRule(SavedRuleView),
+    /// Take back the site with this [`crate::allowed::SiteRow::id`].
+    RevokeSite(String),
     /// The logs of the application as one file.
     ExportLogs,
     /// Ends the engine and starts another.
     RestartEngine,
     /// Does what the button of the problem with this key says.
     SolveProblem(String),
+    /// Has this part fetched or put in its place, or brought up to date.
+    InstallComponent(ComponentId),
+    /// Gives up the download of this part.
+    StopComponent(ComponentId),
     CheckForUpdates,
     /// Puts what the build says of itself on the clipboard.
     CopyVersion,
@@ -349,6 +349,17 @@ impl FeatureAction {
             Self::SetShortcut(command, _) => shortcut_field_key(*command),
             _ => None,
         }
+    }
+
+    /// Whether the change says what of the memory goes along with a message. [`Self::edit_ui`] knows: of two documents
+    /// that say it otherwise, such a change makes at least one say something else.
+    pub fn sets_memory(&self) -> bool {
+        let changes = |inject, max_items| {
+            let before = MemorySettings { inject, max_items };
+            let mut ui = CodePuppySettings { memory: before.clone(), ..CodePuppySettings::default() };
+            self.edit_ui(&mut ui) && ui.memory != before
+        };
+        *self == Self::Repair || changes(true, *MEMORY_MAX_ITEMS.start()) || changes(false, *MEMORY_MAX_ITEMS.end())
     }
 
     /// Applies this action to the `ui` candidate, touching only the field it names. Returns false
@@ -397,11 +408,15 @@ impl FeatureAction {
             | Self::ConfirmMemoryCandidate(_)
             | Self::DismissMemoryCandidate(_)
             | Self::SaveCapability(_)
+            | Self::Tools(_)
             | Self::OpenCapabilityFile
             | Self::RevokeRule(_)
+            | Self::RevokeSite(_)
             | Self::ExportLogs
             | Self::RestartEngine
             | Self::SolveProblem(_)
+            | Self::InstallComponent(_)
+            | Self::StopComponent(_)
             | Self::CheckForUpdates
             | Self::CopyVersion
             | Self::Repair
@@ -458,11 +473,10 @@ pub fn view(props: &ViewProps) -> Node {
     let mut parts: Vec<Node> = health_notice(props.health).into_iter().collect();
     parts.extend(props.last_error.map(|why| InlineNotice::new("settings/error", Tone::Danger, why).into()));
     parts.extend(section.cards(props));
-    PageScaffold::new(section.section_key(), section.message())
-        .centered()
-        .actions(section.head(props))
-        .children(nodes![Stack::column("settings/cards").gap(24).children(parts)])
-        .into()
+    let page = PageScaffold::new(section.section_key(), section.message()).centered();
+    // The list of the tools is long: its search and whose rules it shows stay in reach.
+    let page = if section == SettingsSectionTab::Tools { page.sticky() } else { page };
+    page.actions(section.head(props)).children(nodes![Stack::column("settings/cards").gap(24).children(parts)]).into()
 }
 
 /// What a rendered control of the page asks for, or `None` when the intent is not this page's or the control

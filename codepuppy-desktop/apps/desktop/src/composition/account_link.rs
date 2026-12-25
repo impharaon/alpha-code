@@ -19,6 +19,7 @@ use codepuppy_contracts::models::ProviderId;
 use codepuppy_contracts::primitives::{Redacted, Sha256Digest, Sha256Hasher};
 use codepuppy_contracts::settings::EndpointOverridesV1;
 use codepuppy_contracts::storage::RawReadOutcome;
+use codepuppy_contracts::storage::StorageFailure;
 use codepuppy_models::{RegisteredFor, StoredModels, applied_platform_catalog, byok_adapter};
 use codepuppy_permissions::partitions::{account_partition, policy_account};
 use codepuppy_permissions::rules::AccountPartition;
@@ -49,11 +50,10 @@ impl AccountFactsSource {
     }
 }
 
-/// The provider keys in the credential files the account domain writes. Files that cannot be opened hold
-/// none, as when a start restores them.
-fn stored_keys(ports: &dyn Ports) -> ByokKeyTable {
+/// The provider keys in the credential files the account domain writes.
+fn stored_keys(ports: &dyn Ports) -> Result<ByokKeyTable, StorageFailure> {
     let files = (ports as &dyn Any).downcast_ref::<CredentialFileStore>();
-    files.map(|files| files.read_restored().restored.byok).unwrap_or_default()
+    files.map_or_else(|| Ok(ByokKeyTable::default()), CredentialFileStore::read_keys)
 }
 
 /// The account domain of one host, bound when the host is assembled.

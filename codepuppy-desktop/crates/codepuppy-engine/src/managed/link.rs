@@ -28,8 +28,8 @@ use crate::multiplexer::{
 use crate::sidecar_wire::{
     CredentialsReply, CredentialsSnapshot, EngineHeartbeat, EngineRuntime, FatalStartupError, FenceRevision,
     HostNotice, HostReply, InboundRequestLedger, PermissionStep, PinnedFileProgress, ReplyTicket, SidecarInbound,
-    SidecarReady, StartCommand, UnattendedAckError, UnattendedLedger, UnattendedSession, WireError, decode_inbound,
-    decode_permission_step, kind, send_progress, send_reply,
+    SidecarReady, StartCommand, UnattendedAckError, UnattendedLedger, UnattendedSession, WireError,
+    answer_model_suggestion, decode_inbound, decode_permission_step, kind, send_progress, send_reply,
 };
 
 use super::SidecarHost;
@@ -347,6 +347,12 @@ impl Shared {
                 (Ok(step), Some(calls)) => drop(calls.send(Arrival::Step(step))),
                 (Ok(_), None) => {}
                 (Err(error), _) => self.note(&format!("an engine diagnostic was not taken: {error}")),
+            };
+        }
+        if control.kind == kind::MODEL_SUGGESTION {
+            return match answer_model_suggestion(&mut state.mux, control) {
+                Ok(frame) => state.queue(&frame),
+                Err(error) => self.note(&format!("a suggested model was not judged: {error}")),
             };
         }
         let inbound = match decode_inbound(control) {

@@ -22,6 +22,7 @@ use codepuppy_contracts::entities::{
     ServerOwner, SessionId, WindowId,
 };
 use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
+use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::{ClockPort, ManualClock, SequentialIdMint};
 use codepuppy_contracts::primitives::{ResourceLease, UtcTimestamp};
 use codepuppy_desktop::application::approval_desk::EgressDesk;
@@ -30,7 +31,7 @@ use codepuppy_desktop::application::{AskingEngine, SidecarAnswers};
 use codepuppy_desktop::bindings::dialog::{CLEAR_CONFIRM_KEY, CLEAR_CREDENTIALS_KEY, CLEAR_DATA_KEY};
 use codepuppy_desktop::composition::egress::{EngineEgress, WayOut};
 use codepuppy_desktop::composition::engine::{
-    EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineLossWatcher, EngineRuntimePorts, EngineStart,
+    Aspect, EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineLossWatcher, EngineRuntimePorts, EngineStart,
 };
 use codepuppy_desktop::runtime::{StartFailure, StopReport};
 use codepuppy_desktop::{
@@ -50,11 +51,15 @@ use codepuppy_platform::{
 };
 use codepuppy_session::HistorySnapshot;
 use codepuppy_storage::{PackagesDb, RuntimeSnapshotInputs};
-use codepuppy_ui::components::{Component, DirectoryRow, Menu, MenuEntry, StatusMark, Toasts, menu_item_key, open_key};
+use codepuppy_ui::components::{
+    AttachmentChip, Component, DirectoryRow, Menu, MenuEntry, OfferList, SendState, StatusMark, TierLook, Toasts,
+    menu_item_key, open_key,
+};
+use codepuppy_ui::frame::TITLE_STATUS_KEY;
 use codepuppy_ui::host::{A11yRole, ElementInfo, Ime, Key, Mods, Runtime};
 use codepuppy_ui::{ChoiceLabel, I18nCatalog, Locale, Message, Node, approval_part_key};
 use codepuppy_workspace::ClearLevel;
-use feature_conversation::COMPOSER;
+use feature_conversation::{ATTACHED_FILES, COMPOSER, QUEUE, RECONCILING, STOP, TIER_ASK, TIER_BUTTON, TIERS};
 use feature_customization::{ADD_KEY, IMPORT_INPUT_KEY, IMPORT_KEY, ItemRef, installed_key};
 use feature_workspace::TERMINAL_SCREEN_KEY;
 use serde_json::{Map, Value, json};
@@ -247,6 +252,8 @@ pub struct PlatformState {
     pub summary: Value,
     /// The page of the ledger.
     pub ledger: Value,
+    /// What the clock of the platform shows, unless it is [`NOW`].
+    pub clock: Option<i64>,
     /// The status the account service refuses a question with, or the platform that for its models, by the line of
     /// it; 0 ends the connection of the account service.
     pub account_errors: BTreeMap<String, u16>,
@@ -447,14 +454,18 @@ pub fn subject_of(token: &str) -> String {
     token.rsplit_once("sig:").map(|(_, named)| named.split(':').next().unwrap().to_owned()).unwrap_or_default()
 }
 
-/// An access token as the platform issues it, unsigned: its claims are what the client decodes.
+/// How long an access token is good for, in milliseconds.
+pub const TOKEN_LIFE: i64 = 86_400_000;
+
+/// An access token as the platform issues it at [`NOW`], unsigned: its claims are what the client decodes.
 pub fn access_token(subject: &str, purpose: &str, serial: usize) -> String {
-    access_token_until(subject, purpose, serial, NOW / 1000 + 86_400)
+    access_token_of(subject, purpose, serial, NOW, (NOW + TOKEN_LIFE) / 1000)
 }
 
-fn access_token_until(subject: &str, purpose: &str, serial: usize, end: i64) -> String {
+/// The same issued at `at`, and good until the second `end`.
+fn access_token_of(subject: &str, purpose: &str, serial: usize, at: i64, end: i64) -> String {
     let payload = json!({
-        "schema_version": 1, "sub": subject, "scope": [purpose], "iat": NOW / 1000, "exp": end,
+        "schema_version": 1, "sub": subject, "scope": [purpose], "iat": at / 1000, "exp": end,
         "iss": "codepuppy-web", "aud": "codepuppy-platform-api", "token_use": "platform_access",
         "purpose": purpose, "edition": "intl",
     });
@@ -465,10 +476,10 @@ fn access_token_until(subject: &str, purpose: &str, serial: usize, end: i64) -> 
 impl PlatformState {
     pub fn grant(&mut self, subject: &str) -> Value {
         self.issued += 1;
-        let serial = self.issued;
-        let end = self.tokens_end.unwrap_or(NOW / 1000 + 86_400);
+        let (serial, at) = (self.issued, self.clock.unwrap_or(NOW));
+        let end = self.tokens_end.unwrap_or((at + TOKEN_LIFE) / 1000);
         let token = |scope: &PlatformPurposeScope| {
-            (scope.wire().to_owned(), Value::String(access_token_until(subject, scope.wire(), serial, end)))
+            (scope.wire().to_owned(), Value::String(access_token_of(subject, scope.wire(), serial, at, end)))
         };
         let tokens: Map<String, Value> = PlatformPurposeScope::ROUTE_BUNDLE.iter().map(token).collect();
         json!({
@@ -477,6 +488,16 @@ impl PlatformState {
             "refresh_token": format!("refresh.sig:{subject}:{serial}"),
             "email": format!("{subject}@example.test"),
         })
+    }
+
+    /// Whether the job a path begins with is of somebody else than `subject`, to whom the platform says that there
+    /// is none (`packages/gateway/src/bounded-agent.ts` of alpha-platform).
+    fn is_anothers(&self, path: &str, subject: &str) -> bool {
+        let job = path.split('/').next().unwrap();
+        let schedule = self.schedules.fired.iter().find(|(_, fired, _)| fired == job).map(|(of, ..)| json!(of));
+        let kept = self.schedules.kept.iter().find(|kept| schedule.as_ref() == Some(&kept["id"]));
+        kept.is_some_and(|kept| !Schedules::is_of(kept, subject))
+            || (job.starts_with("job_acct_") && !job.starts_with(&format!("job_{subject}_")))
     }
 
     pub fn models(&self) -> Value {
@@ -677,6 +698,9 @@ impl Platform {
             line if line.starts_with("GET /v1/cloud/schedules/") => state.schedules.runs(path, &subject),
             _ if path.starts_with("/v1/cloud/schedules") => state.schedules.change(asked, &subject),
             "GET /v1/cloud/jobs" => Reply::Json(200, state.schedules.since(&asked.query, &subject)),
+            _ if path.strip_prefix("/v1/cloud/jobs/").is_some_and(|job| state.is_anothers(job, &subject)) => {
+                Reply::Json(404, json!({ "error": "job not found" }))
+            }
             _ if path.starts_with("/v1/cloud/jobs/") && path.ends_with("/artifacts") => {
                 Reply::Json(200, state.schedules.files_of(path.rsplit('/').nth(1).unwrap()))
             }
@@ -848,6 +872,8 @@ pub struct EngineState {
     pub starts: Vec<EngineStart>,
     /// The connections of the engines that run; dropping them closes them.
     pub open: BTreeMap<EngineInstanceId, EngineConnections>,
+    /// The document of the user's endpoints as each of them read it.
+    pub read: BTreeMap<EngineInstanceId, Option<Vec<u8>>>,
     /// Every request in order, without its query.
     pub served: Vec<String>,
     /// `(session, message, text)` of every prompt that was posted, repeats included.
@@ -1580,6 +1606,12 @@ impl EngineActivatorPort for Engine {
         ServerOwner::Managed
     }
 
+    fn is_behind(&self, instance: EngineInstanceId, aspect: Aspect) -> bool {
+        let state = self.state();
+        let read = state.read.get(&instance).filter(|_| aspect == Aspect::Files);
+        read.is_some_and(|read| *read != std::fs::read(&self.endpoints).ok())
+    }
+
     fn activate_engine(&self, start: &EngineStart) -> Result<EngineRuntimePorts, StartFailure> {
         let key = ServerConnectionKey {
             endpoint: ServerEndpoint::new(self.url.clone()).unwrap(),
@@ -1601,7 +1633,7 @@ impl EngineActivatorPort for Engine {
         let connections = EngineConnections::new();
         let handle = connections.open(ConnectionSpec::new(identity, None)).map_err(refused)?;
         handle.handshake().map_err(|_| StartFailure::clean("engine-not-answering"))?;
-        let own = self.own_models();
+        let (own, read) = (self.own_models(), std::fs::read(&self.endpoints).ok());
         {
             let mut state = self.state();
             state.models = state.platform.iter().cloned().chain(own).collect();
@@ -1616,6 +1648,7 @@ impl EngineActivatorPort for Engine {
         state.ways.extend(out);
         let instance = EngineInstanceId(state.starts.len() as u64);
         state.open.insert(instance, connections);
+        state.read.insert(instance, read);
         Ok(EngineRuntimePorts {
             instance,
             generation: start.generation,
@@ -1889,6 +1922,8 @@ pub fn said(rt: &Runtime<WindowShell>, message: Message) -> String {
 pub fn value(rt: &Runtime<WindowShell>, key: &str) -> String {
     match node(rt, key) {
         Some(Node::TextInput { value, .. } | Node::Textbox { value, .. }) => value,
+        Some(Node::Component(Component::ComposerSurface(field))) => field.value,
+        Some(Node::Component(Component::SearchField(field))) => field.value,
         Some(Node::Component(Component::TextArea(area))) => area.value,
         Some(Node::Component(Component::TextField(field))) => field.value,
         Some(Node::Component(Component::NumberStepper(number))) => number.value.to_string(),
@@ -1928,6 +1963,16 @@ pub fn go(rt: &mut Runtime<WindowShell>, surface: Surface) {
         press(rt, surface.tab_key());
     }
     assert!(shown(rt), "{surface:?}");
+}
+
+/// Goes to the chat and closes the rail beside it, which leaves no room for the sidebar in a small window.
+pub fn go_to_chat_alone(rt: &mut Runtime<WindowShell>) {
+    let has_rail = |rt: &Runtime<WindowShell>| host_of(rt).shows(id_of(rt), Surface::Workspace);
+    go(rt, Surface::Conversation);
+    if has_rail(rt) {
+        press(rt, Surface::Workspace.tab_key());
+    }
+    assert!(!has_rail(rt));
 }
 
 /// Shows the page 「模型与服务商」, whose entry is in the sidebar of the settings.
@@ -1977,6 +2022,9 @@ pub fn assert_text_fields(rt: &Runtime<WindowShell>, field: &str) {
 pub fn says(rt: &Runtime<WindowShell>, key: &str) -> Option<&'static str> {
     match node(rt, key)? {
         Node::Alert { message, .. } | Node::Notice { message, .. } => Some(message),
+        Node::Component(Component::ComposerNotice(notice)) => word(&notice.words),
+        Node::Component(Component::ChatNotice(notice)) => word(&notice.words),
+        Node::Component(Component::DockLine(line)) => word(&line.words),
         Node::Component(Component::PreviewCard(card)) => word(&card.title),
         Node::Component(Component::RailEmpty(empty)) => word(&empty.title),
         Node::Component(Component::InlineNotice(notice)) => word(&notice.words),
@@ -1989,6 +2037,37 @@ pub fn says(rt: &Runtime<WindowShell>, key: &str) -> Option<&'static str> {
 /// Every key on screen with its text.
 pub fn drawn(rt: &Runtime<WindowShell>) -> Vec<(String, String)> {
     rt.elements().into_iter().filter_map(|info| Some((info.key?, info.text?))).collect()
+}
+
+/// What is written in the part of the window keyed `key`, line by line as it is read.
+pub fn reads(rt: &Runtime<WindowShell>, key: &str) -> Option<String> {
+    let mut drawn = rt.elements().into_iter().filter(|info| !info.exiting);
+    let [left, top, width, height] = drawn.find(|info| info.key.as_deref() == Some(key))?.rect;
+    let mut words: Vec<(f32, f32, String)> = Vec::new();
+    // What it lies over was drawn before it.
+    for info in drawn {
+        let ([x, y, w, h], Some(text)) = (info.rect, info.text) else { continue };
+        let (middle, line) = (x + w / 2.0, y + h / 2.0);
+        if (left..=left + width).contains(&middle) && (top..=top + height).contains(&line) {
+            words.push((line, x, text));
+        }
+    }
+    words.sort_by(|one, other| {
+        let is_same_line = (one.0 - other.0).abs() < 4.0;
+        if is_same_line { one.1.total_cmp(&other.1) } else { one.0.total_cmp(&other.0) }
+    });
+    let mut read = String::new();
+    let mut before = None;
+    for (line, _, text) in words {
+        read.push_str(match before {
+            None => "",
+            Some(before) if line - before < 4.0 => "  ",
+            Some(_) => "\n",
+        });
+        read.push_str(&text);
+        before = Some(line);
+    }
+    Some(read)
 }
 
 /// The option of the list `key` that shows `text`.
@@ -2129,6 +2208,86 @@ pub fn shows(rt: &Runtime<WindowShell>, text: &str) -> bool {
     })
 }
 
+/// The names of the files that go with the message in the composer.
+pub fn attached(rt: &Runtime<WindowShell>) -> Vec<String> {
+    let page = host_of(rt).page(id_of(rt)).unwrap();
+    let chip = |index: usize| page.component::<AttachmentChip>(&format!("{ATTACHED_FILES}#{index}"));
+    (0..).map_while(chip).map(|chip| chip.name.clone()).collect()
+}
+
+/// Drops the file at `path` on the window and waits until it is one of those that go with the message.
+pub fn attach(rt: &mut Runtime<WindowShell>, path: &Path) {
+    let before = attached(rt).len();
+    rt.drop_files(vec![path.to_path_buf()], None);
+    until(rt, "the file", |rt| attached(rt).len() == before + 1);
+}
+
+/// What is said of the file at `index` of those that go with the message.
+pub fn said_of_file(rt: &Runtime<WindowShell>, index: usize) -> Option<&'static str> {
+    match node(rt, &format!("{ATTACHED_FILES}#{index}"))? {
+        Node::Component(Component::AttachmentChip(chip)) => match chip.detail? {
+            ChoiceLabel::Message(message) => Some(message),
+            ChoiceLabel::Text(_) => None,
+        },
+        _ => None,
+    }
+}
+
+/// The tier the next message goes out in, as the composer says it.
+pub fn tier(rt: &Runtime<WindowShell>) -> Option<PermissionTier> {
+    let Some(Node::Component(Component::ComposerPanel(panel))) = node(rt, TIER_BUTTON) else { return None };
+    let looks = [TierLook::ReadOnly, TierLook::Ask, TierLook::Auto, TierLook::Unsandboxed];
+    looks.iter().position(|look| Some(*look) == panel.trigger.tier).map(|at| PermissionTier::ALL[at])
+}
+
+/// Picks `chosen` at the composer. The next message goes out in it.
+pub fn choose_tier(rt: &mut Runtime<WindowShell>, chosen: PermissionTier) {
+    // A narrow composer, or one in larger letters, has the tiers in the menu of what there is no room for: they
+    // stand there under a line of their own.
+    let more = "conversation/more";
+    let is_narrow = element(rt, TIER_BUTTON).is_none();
+    let at = PermissionTier::ALL.iter().position(|offered| *offered == chosen).unwrap();
+    let row = if is_narrow { menu_item_key(more, at + 1) } else { format!("{TIERS}#{at}") };
+    press(rt, if is_narrow { more } else { TIER_BUTTON });
+    press(rt, &row);
+    if chosen == PermissionTier::FullUnsandboxed {
+        press(rt, &format!("{TIER_ASK}:confirm"));
+    }
+    assert_eq!(tier(rt), Some(chosen));
+    assert!(element(rt, &row).is_none(), "the list closes with the choice");
+}
+
+/// The past chats the sidebar lists, the one used last first: the name of each and the key of its row.
+pub fn chats(rt: &Runtime<WindowShell>) -> Vec<(String, String)> {
+    let is_row = |key: &str| key.strip_prefix("app/chat/").is_some_and(|chat| !chat.contains(':'));
+    let rows = rt.elements().into_iter().filter(|info| !info.exiting);
+    rows.filter_map(|info| {
+        let key = info.key.filter(|key| is_row(key))?;
+        Some((info.label.or(info.accessible_name)?, key))
+    })
+    .collect()
+}
+
+/// The texts of the messages that wait for the running answer.
+pub fn waiting(rt: &Runtime<WindowShell>) -> Vec<String> {
+    match node(rt, QUEUE) {
+        Some(Node::Component(Component::QueuedInputsBar(queue))) => {
+            queue.rows.into_iter().map(|row| row.text).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The window of `rt` shows a chat that is at work and can be stopped, and says nothing of a message nobody
+/// confirmed.
+pub fn is_at_work(rt: &Runtime<WindowShell>) -> bool {
+    let stops = match node(rt, STOP) {
+        Some(Node::Component(Component::SendButton(button))) => button.state == SendState::Running,
+        _ => false,
+    };
+    stops && element(rt, TITLE_STATUS_KEY).is_some() && element(rt, RECONCILING).is_none()
+}
+
 /// Types `text` in the chat, sends it and waits until its turn runs. Returns its session.
 pub fn send(world: &World, rt: &mut Runtime<WindowShell>, text: &str) -> String {
     fill(rt, COMPOSER, text);
@@ -2161,6 +2320,25 @@ pub fn follows_the_new_stream(world: &World, rt: &mut Runtime<WindowShell>) {
 /// The key of `part` of the approval card.
 pub fn card(part: &str) -> String {
     approval_part_key("conversation/approval", part)
+}
+
+/// The list of commands, or of what can be mentioned, that the composer has open.
+pub fn composer_list(rt: &Runtime<WindowShell>) -> Option<OfferList> {
+    match node(rt, feature_conversation::OFFERS)? {
+        Node::Component(Component::OfferList(list)) => Some(*list),
+        other => panic!("not a list: {other:?}"),
+    }
+}
+
+/// The lines it shows, from the first to the last.
+pub fn composer_offers(rt: &Runtime<WindowShell>) -> Vec<String> {
+    let groups = composer_list(rt).into_iter().flat_map(|list| list.groups);
+    groups.flat_map(|group| group.rows).map(|line| line.name).collect()
+}
+
+/// The line of it Return picks.
+pub fn marked_offer(rt: &Runtime<WindowShell>) -> Option<String> {
+    composer_offers(rt).into_iter().nth(composer_list(rt)?.marked)
 }
 
 // ── 4. workspace and preview ────────────────────────────────────────────────────────────────

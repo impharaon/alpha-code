@@ -25,7 +25,7 @@ use codepuppy_session::FileRefusal;
 use codepuppy_settings::CapabilityEditError;
 use codepuppy_storage::packages_db::PackagesDbError;
 use codepuppy_storage::{AppStateWriteError, CustomProvidersDocumentError};
-use codepuppy_ui::components::{Banner, Button, InlineNotice, Toast, ToastLook, Toasts};
+use codepuppy_ui::components::{InlineNotice, Toast, ToastLook, Toasts};
 use codepuppy_ui::theme::Tone;
 use codepuppy_ui::{ChoiceLabel, I18nCatalog, Message, Node};
 use codepuppy_workspace::{ClearAbortReason, ClearError, DeepLinkError, MemoryError};
@@ -53,8 +53,9 @@ pub(crate) fn failure_words(failure: &HostError, catalog: &I18nCatalog) -> Choic
     let message = window_error(failure);
     let name = if let HostError::FileRefused(file) = failure {
         &file.name
-    } else if let HostError::Automation(AutomationError::Domain(AutomationDomainError::OfAnotherAccount(name))) =
-        failure
+    } else if let HostError::Automation(AutomationError::Domain(
+        AutomationDomainError::OfAnotherAccount(name) | AutomationDomainError::FilesOfAnotherAccount(name),
+    )) = failure
     {
         name
     } else {
@@ -75,7 +76,7 @@ const fn file_refused(why: FileRefusal) -> Message {
     }
 }
 
-/// Key of what a window says of something that went well.
+/// Key of what a window says for a moment.
 pub const TOAST_KEY: &str = "app/toast";
 
 /// What a window says of something that went well and shows nowhere else.
@@ -83,36 +84,9 @@ pub fn done(message: Message) -> Toast {
     Toast::new(TOAST_KEY, ToastLook::Success, message)
 }
 
-/// [`done`] in the corner of the window.
-pub fn toasts(message: Message) -> Node {
-    Toasts::new("app/toasts", vec![done(message)]).into()
-}
-
-/// Says on home that the configuration of the user has no effect.
-pub const CONFIGURATION_KEY: &str = "home/configuration";
-/// Opens the file of that configuration.
-pub const OPEN_CONFIGURATION: &str = "home.configuration.open";
-
-/// `page` with a line at its top that says so, and the way to the file.
-pub fn unconfigured(mut page: Node) -> Node {
-    if let Node::Column { children, .. } = &mut page {
-        let open = Button::new("home/configuration-open", Message::ConfigurationOpen).sm().press(OPEN_CONFIGURATION);
-        let said = Banner::new(CONFIGURATION_KEY, Tone::Warning, Message::ConfigurationNotInEffect);
-        children.insert(0, said.actions(vec![open.into()]).into());
-    }
-    page
-}
-
-/// What home asks above the chat nothing was said in yet.
-pub const GREETING_KEY: &str = "home/greeting";
-
-/// `page` with the greeting at its top. It stays the same page, so its composer keeps the focus and what is
-/// typed while the greeting goes.
-pub fn greeted(mut page: Node) -> Node {
-    if let Node::Column { children, .. } = &mut page {
-        children.insert(0, Node::Heading { key: GREETING_KEY, message: Message::HomeGreeting.key() });
-    }
-    page
+/// `toast` in the corner of the window.
+pub fn toasts(toast: Toast) -> Node {
+    Toasts::new("app/toasts", vec![toast]).into()
 }
 
 /// Why a window's press failed, in words that name what to do next. Failures the user gets out of in the
@@ -127,8 +101,7 @@ pub(crate) fn window_error(error: &HostError) -> Message {
             Message::ConversationEngineOffline
         }
         // Nothing was accepted; what was typed or chosen is still there.
-        HostError::Busy(TaskSubmitError::QueueFull)
-        | HostError::Session(SessionError::SubmissionInFlight)
+        HostError::Busy(TaskSubmitError::QueueFull | TaskSubmitError::Clearing)
         | HostError::DeepLink(DeepLinkError::QueueFull)
         | HostError::Clear(ClearError::AlreadyRunning) => Message::AppBusy,
         HostError::DeepLink(_) => Message::AppLinkUnusable,
@@ -249,6 +222,8 @@ const fn models_error(error: &ModelsError) -> Message {
             CustomProviderError::NotLoaded => Message::AppBusy,
             CustomProviderError::Unreadable => Message::ModelsCustomUnreadable,
             CustomProviderError::Damaged => Message::ModelsCustomDamaged,
+            CustomProviderError::Changed(clash) if clash.stored.is_none() => Message::ModelsCustomGone,
+            CustomProviderError::Changed(_) => Message::ModelsCustomClash,
             CustomProviderError::InvalidId
             | CustomProviderError::ReservedId(_)
             | CustomProviderError::MissingName
@@ -367,7 +342,10 @@ const fn customization_error(error: &CustomizationError) -> Message {
             Message::CustomizationNeedsAuth
         }
         CustomizationError::Setting(SettingRefusal::Invalid(_)) => Message::SettingsErrorInvalidInput,
-        CustomizationError::ImportUnread(PreviewReadError::NotFound) => Message::WorkspaceFileGone,
+        CustomizationError::ImportUnread(PreviewReadError::NotFound) | CustomizationError::PluginGone => {
+            Message::WorkspaceFileGone
+        }
+        CustomizationError::CodeNotAllowed => Message::CustomizationCodeNotAllowed,
         CustomizationError::ImportUnread(PreviewReadError::NoPermission) => Message::WorkspaceFileNoPermission,
         CustomizationError::ImportUnread(_) | CustomizationError::Import(_) | CustomizationError::ImportUnfit(_) => {
             Message::CustomizationImportFailed
@@ -521,6 +499,7 @@ const fn automation_error(error: &AutomationDomainError) -> Message {
         AutomationDomainError::StorageUnconfirmed => Message::AppOperationUnconfirmed,
         AutomationDomainError::CorruptState => Message::AppRecordUnreadable,
         AutomationDomainError::OfAnotherAccount(_) => Message::AutomationCloudElsewhere,
+        AutomationDomainError::FilesOfAnotherAccount(_) => Message::AutomationCloudFilesElsewhere,
         AutomationDomainError::UnknownAutomation
         | AutomationDomainError::UnknownRun
         | AutomationDomainError::InvalidState
@@ -665,6 +644,7 @@ mod tests {
                 CustomizationError::ImportUnread(PreviewReadError::Io).into(),
                 CustomizationError::ImportUnread(PreviewReadError::NotFound).into(),
                 CustomizationError::Untestable.into(),
+                CustomizationError::CodeNotAllowed.into(),
             ],
             vec![
                 HostError::OperationRefused(clear_error(&ClearAbortReason::Cancelled)),
@@ -706,6 +686,7 @@ mod tests {
                 AutomationDomainError::CorruptState.into_host(),
                 AutomationDomainError::UnknownAutomation.into_host(),
                 AutomationDomainError::OfAnotherAccount(String::from("138****0000")).into_host(),
+                AutomationDomainError::FilesOfAnotherAccount(String::from("138****0000")).into_host(),
             ],
             [
                 FileRefusal::Gone,

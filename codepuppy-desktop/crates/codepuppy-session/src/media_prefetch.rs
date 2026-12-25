@@ -12,7 +12,7 @@ use codepuppy_contracts::entities::{CloudJobId, MessageId, WorkspaceId};
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_contracts::session::PromptPartSnapshotV1;
 
-use crate::DraftKey;
+use crate::{AttachmentRef, DraftKey};
 
 /// Video file extensions recognised without a MIME type (`MEDIA_EXTENSIONS.video`).
 const VIDEO_EXTENSIONS: [&str; 14] =
@@ -303,7 +303,7 @@ impl MediaPrefetchCoordinator {
 
     /// Releases the attachments of `draft` that are not in `kept`. A prefetch left without holders
     /// that was never sent is cancelled.
-    pub fn release(&mut self, draft: &DraftKey, kept: &BTreeSet<&str>) -> Vec<PrefetchEffect> {
+    pub fn release(&mut self, draft: &DraftKey, kept: &BTreeSet<String>) -> Vec<PrefetchEffect> {
         self.reading.retain(|holder| &holder.draft != draft || kept.contains(holder.url.as_str()));
         self.release_where(|_, holder| &holder.draft == draft && !kept.contains(holder.url.as_str()))
     }
@@ -379,10 +379,11 @@ impl MediaPrefetchCoordinator {
         }
     }
 
-    /// Marks every prefetch `draft` holds as sent with `message`, so it is no longer an orphan.
-    pub fn mark_sent(&mut self, draft: &DraftKey, message: &MessageId) {
+    /// Marks the prefetches `draft` holds for `files` as sent with `message`, so they are no orphans any more.
+    pub fn mark_sent(&mut self, draft: &DraftKey, message: &MessageId, files: &[AttachmentRef]) {
+        let is_sent = |holder: &PrefetchHolder| files.iter().any(|file| file.url == holder.url);
         for entry in self.entries.values_mut() {
-            if entry.holders.iter().any(|holder| &holder.draft == draft) {
+            if entry.holders.iter().any(|holder| &holder.draft == draft && is_sent(holder)) {
                 entry.sent_with.insert(message.clone());
             }
         }

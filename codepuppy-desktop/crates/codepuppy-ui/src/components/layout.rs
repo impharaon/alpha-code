@@ -331,6 +331,7 @@ pub struct Stack {
     pub justify: Justify,
     pub is_wrapping: bool,
     pub is_growing: bool,
+    pub width: Option<u16>,
     pub max_width: Option<u16>,
     pub scrolls_at: Option<u16>,
     pub is_dashed: bool,
@@ -348,6 +349,7 @@ impl Stack {
             justify: Justify::Start,
             is_wrapping: is_row,
             is_growing: false,
+            width: None,
             max_width: None,
             scrolls_at: None,
             is_dashed: false,
@@ -378,6 +380,8 @@ impl Stack {
         fn dashed() => is_dashed = true;
         /// Takes the room its neighbours leave.
         fn grow() => is_growing = true;
+        /// As wide as this whatever is in it, where there is room.
+        fn width(points: u16) => width = Some(points);
         fn max_width(points: u16) => max_width = Some(points);
         /// Higher than this it scrolls.
         fn scrolls_at(points: u16) => scrolls_at = Some(points);
@@ -442,6 +446,9 @@ impl Part for Stack {
         if self.is_growing {
             stack = stack.grow(1.0).shrink();
         }
+        if let Some(wide) = self.width {
+            stack = stack.w(f32::from(wide));
+        }
         if let Some(most) = self.max_width {
             stack = stack.max_w(f32::from(most));
         }
@@ -457,11 +464,17 @@ impl Part for Stack {
 #[non_exhaustive]
 pub struct Divider {
     pub key: NodeKey,
+    pub label: Option<ChoiceLabel>,
 }
 
 impl Divider {
     pub fn new(key: impl Into<NodeKey>) -> Divider {
-        Divider { key: key.into() }
+        Divider { key: key.into(), label: None }
+    }
+
+    with! {
+        /// A few small words in its middle: what begins under it.
+        fn label(words: impl Into<OptionalLabel>) => label = words.into().0;
     }
 }
 
@@ -474,9 +487,20 @@ impl Part for Divider {
         Role::Separator
     }
 
+    fn facts(&self, tell: &mut dyn FnMut(Fact<'_>)) {
+        tell(Fact::Words(self.label.as_ref()));
+    }
+
     fn draw(&self, draw: &Draw<'_>) -> El {
-        let line = el().key(&*self.key).role(Role::Separator.aria());
-        line.w_full().h(1.0).fill(draw.palette().border_faint.color())
+        let palette = draw.palette();
+        let line = || el().h(1.0).fill(palette.border_faint.color());
+        let Some(label) = &self.label else {
+            return line().key(&*self.key).role(Role::Separator.aria()).w_full();
+        };
+        let words = draw.say(label);
+        let divider = row().key(&*self.key).role(Role::Separator.aria()).label(words.clone());
+        let words = draw.words(words, TextSize::Micro, Weight::Regular, palette.text_disabled).a11y_hidden();
+        divider.w_full().items_center().gap(12.0).children([line().grow(1.0), words, line().grow(1.0)])
     }
 }
 

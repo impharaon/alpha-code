@@ -6,7 +6,7 @@ use codepuppy_contracts::layout::CloudStateFile;
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure};
 use codepuppy_contracts::storage::StorageFailure;
 
-use super::{Harness, epoch, job};
+use super::{Harness, account, epoch, job};
 use crate::jobs::{CloudAnswer, CloudFailure, CloudJobService, DispatchOutcome, PendingState, ReconcileFinding};
 use crate::limits::CheckedLimits;
 use crate::tasks::TaskOrder;
@@ -52,7 +52,7 @@ fn an_ambiguous_billable_dispatch_is_reconciled_by_request_id_without_a_second_p
     assert_eq!(outcome, DispatchOutcome::Accepted { request_id: sent.request_id().clone(), job: job("job_7") });
     let run = service.run(sent.request_id()).unwrap();
     assert!(matches!(&run.state, PendingState::Accepted { job: accepted, .. } if accepted == &job("job_7")));
-    assert_eq!(service.pollable(epoch(1)).len(), 1);
+    assert_eq!(service.pollable(&account(1)).len(), 1);
 }
 
 #[test]
@@ -100,7 +100,7 @@ fn an_unreachable_lookup_keeps_the_run_and_a_later_lookup_settles_it_without_res
         first,
         DispatchOutcome::Unconfirmed { request_id: request_id.clone(), cause: AmbiguousCause::Transport }
     );
-    assert!(service.pollable(epoch(1)).is_empty(), "an unconfirmed run is not polled");
+    assert!(service.pollable(&account(1)).is_empty(), "an unconfirmed run is not polled");
 
     h.transport.find(ReconcileFinding::Received { job: Some(job("job_2")) });
     let second = service.reconcile(&request_id, &h.ctx()).unwrap();
@@ -207,9 +207,8 @@ fn an_account_change_in_flight_never_attaches_the_old_job_to_the_new_account() {
     let request_id = h.transport.sent(0).request_id().clone();
 
     assert_eq!(outcome, DispatchOutcome::DiscardedStaleEpoch { request_id: request_id.clone() });
-    assert_eq!(service.run(&request_id).unwrap().state, PendingState::Frozen { job: Some(job("job_old")) });
-    assert!(service.pollable(epoch(2)).is_empty(), "the old job is never polled under the new account");
-    assert!(service.pollable(epoch(1)).is_empty());
+    assert_eq!(service.run(&request_id).unwrap().job(), Some(&job("job_old")), "it says what the account started");
+    assert!(service.pollable(&account(2)).is_empty(), "the old job is never polled under the new account");
     assert_eq!(service.authorize_artifacts(&job("job_old"), &h.ctx()), Err(DomainError::StaleEpoch));
     assert_eq!(service.settle_job(&job("job_old"), &h.ctx()), Err(DomainError::StaleEpoch));
     assert_eq!(service.reconcile(&request_id, &h.ctx()), Err(DomainError::StaleEpoch));
@@ -219,10 +218,16 @@ fn an_account_change_in_flight_never_attaches_the_old_job_to_the_new_account() {
     );
     assert_eq!(h.transport.send_count(), 1);
     assert_eq!(h.transport.lookup_count(), 0);
+
+    // Its own account goes on with it.
+    h.account.becomes(3, Some(account(1)));
+    assert_eq!(service.pollable(&account(1)).len(), 1);
+    assert_eq!(service.settle_job(&job("job_old"), &h.ctx()).unwrap().request_id, request_id);
 }
 
+/// The number of a sign-in begins anew with the application, so another account may have the one a run began under.
 #[test]
-fn an_account_change_during_the_lookup_freezes_the_run() {
+fn a_run_waits_for_its_own_account_whatever_the_number_of_the_sign_in() {
     let h = Harness::new(1);
     let fixture = Fixture::new();
     let service = CloudJobService::load(h.storage.as_ref()).unwrap();
@@ -231,17 +236,26 @@ fn an_account_change_during_the_lookup_freezes_the_run() {
     service.dispatch(&dispatch_call(), &fixture.planner(), &h.ctx()).unwrap();
     let request_id = h.transport.sent(0).request_id().clone();
 
-    h.account.switch_to(2);
-    service.apply(Command::AccountChanged(epoch(2)), &h.ctx()).unwrap();
-    assert!(service.run(&request_id).unwrap().is_frozen());
-    assert_eq!(service.reconcile(&request_id, &h.ctx()), Err(DomainError::StaleEpoch));
-    assert_eq!(h.transport.lookup_count(), 1, "a frozen run is never looked up again");
-    service.apply(Command::DiscardFrozen, &h.ctx()).unwrap();
-    assert!(service.runs().is_empty());
+    for (number, id) in [(1, Some(account(2))), (2, Some(account(2))), (1, None)] {
+        h.account.becomes(number, id);
+        let service = CloudJobService::load(h.storage.as_ref()).unwrap();
+        assert_eq!(service.recover_on_startup(&h.ctx()).reconciled, []);
+        assert_eq!(service.reconcile(&request_id, &h.ctx()), Err(DomainError::StaleEpoch));
+        // The same task is another one there, and nobody at all starts none.
+        h.transport.answer(Err(MutationFailure::definite(CloudFailure::RateLimited)));
+        let refused = service.dispatch(&dispatch_call(), &fixture.planner(), &h.ctx()).unwrap();
+        assert!(matches!(refused, DispatchOutcome::Refused { .. }), "{refused:?}");
+    }
+    assert_eq!((h.transport.lookup_count(), h.transport.send_count()), (1, 3));
+    h.account.becomes(2, Some(account(1)));
+    let service = CloudJobService::load(h.storage.as_ref()).unwrap();
+    h.transport.find(ReconcileFinding::Received { job: Some(job("job_1")) });
+    let report = service.recover_on_startup(&h.ctx());
+    assert_eq!(report.reconciled, [DispatchOutcome::Accepted { request_id, job: job("job_1") }]);
 }
 
 #[test]
-fn startup_recovery_looks_up_unknown_runs_read_only_and_freezes_other_accounts() {
+fn startup_recovery_looks_up_unknown_runs_read_only_and_leaves_those_of_other_accounts() {
     let h = Harness::new(1);
     let fixture = Fixture::new();
     let before_crash = CloudJobService::load(h.storage.as_ref()).unwrap();
@@ -256,16 +270,14 @@ fn startup_recovery_looks_up_unknown_runs_read_only_and_freezes_other_accounts()
     assert_eq!(restarted.runs(), before_crash.runs(), "the ledger survives a restart");
     h.transport.find(ReconcileFinding::Received { job: Some(job("job_9")) });
     let report = restarted.recover_on_startup(&h.ctx());
-    assert_eq!(report.frozen, 0);
     assert_eq!(report.reconciled, vec![DispatchOutcome::Accepted { request_id: kept.clone(), job: job("job_9") }]);
     assert_eq!(h.transport.send_count(), 1, "recovery never resends");
 
     h.account.switch_to(3);
     let next_account = CloudJobService::load(h.storage.as_ref()).unwrap();
     let report = next_account.recover_on_startup(&h.ctx());
-    assert_eq!(report.frozen, 1);
     assert!(report.reconciled.is_empty(), "another account's runs are not looked up");
-    assert_eq!(next_account.run(&kept).unwrap().state, PendingState::Frozen { job: Some(job("job_9")) });
+    assert_eq!(next_account.run(&kept).unwrap().job(), Some(&job("job_9")));
     assert_eq!(h.transport.lookup_count(), 2);
 }
 
@@ -453,7 +465,7 @@ fn a_lookup_naming_another_job_for_a_bound_request_is_flagged_not_written_over()
     let request_id = codepuppy_contracts::entities::RequestId::new("req_000000000001").unwrap();
     let run = |state| PendingRun {
         request_id: request_id.clone(),
-        epoch: epoch(1),
+        account: account(1),
         tool: FirstPartyCloudTool::Dispatch,
         idempotency_key: IdempotencyKey::for_request(&request_id),
         created_at: UtcTimestamp::from_epoch_millis(1),
@@ -462,6 +474,7 @@ fn a_lookup_naming_another_job_for_a_bound_request_is_flagged_not_written_over()
         video: None,
         asked_by: Vec::new(),
         order: None,
+        stop_wanted: false,
     };
     let accepted = PendingState::Accepted { job: job("job_7"), accepted_at: UtcTimestamp::from_epoch_millis(2) };
     let document = PendingRunsDocument {
@@ -486,4 +499,73 @@ fn a_lookup_naming_another_job_for_a_bound_request_is_flagged_not_written_over()
     assert_eq!(service.runs()[0].state, accepted, "the bound job is kept");
     assert_eq!(service.runs()[1].state, PendingState::PreCommitted);
     assert_eq!(h.transport.send_count(), 0);
+}
+
+/// What the cloud answers about `job` that is `status`.
+fn said(name: &str, status: &str) -> Result<CloudAnswer, MutationFailure<CloudFailure>> {
+    let body = format!(r#"{{"schema_version":1,"job_id":"{name}","status":"{status}","accepted":true}}"#);
+    Ok(CloudAnswer::Body(body.into_bytes()))
+}
+
+#[test]
+fn a_stop_is_on_record_before_it_leaves_and_counts_until_the_cloud_heard_it() {
+    let (h, fixture, first) = (Harness::new(1), Fixture::new(), job("job_1"));
+    let lost = || ambiguous(AmbiguousCause::Transport);
+    let service = CloudJobService::load(h.storage.as_ref()).unwrap();
+    h.transport.answer(Ok(CloudAnswer::Accepted { job: first.clone() }));
+    service.dispatch(&dispatch_call(), &fixture.planner(), &h.ctx()).unwrap();
+    let is_stopping = |service: &CloudJobService| service.activity(&account(1))[0].is_stopping;
+    assert!(!is_stopping(&service) && service.unwanted(&account(1)).is_empty());
+
+    h.transport.answer(lost());
+    h.transport.answer(lost());
+    service.stop(&first, &fixture.planner(), &h.ctx()).unwrap();
+    let at_send = h.transport.ledger_at_send.lock().unwrap()[1].clone().unwrap();
+    assert!(String::from_utf8(at_send).unwrap().contains("\"stopWanted\": true"));
+
+    let service = CloudJobService::load(h.storage.as_ref()).unwrap();
+    assert!(is_stopping(&service) && service.unwanted(&account(2)).is_empty());
+    assert_eq!(service.unwanted(&account(1)), std::slice::from_ref(&first), "also after a restart");
+    // It was not heard: the job runs.
+    h.transport.answer(lost());
+    h.transport.answer(said("job_1", "running"));
+    service.stop(&first, &fixture.planner(), &h.ctx()).unwrap();
+    assert_eq!((service.unwanted(&account(1)), is_stopping(&service)), (vec![first.clone()], true));
+
+    h.transport.answer(said("job_1", "cancelling"));
+    service.stop(&first, &fixture.planner(), &h.ctx()).unwrap();
+    assert_eq!((service.unwanted(&account(1)), is_stopping(&service)), (Vec::new(), true), "it has not ended yet");
+    h.transport.answer(said("job_1", "cancelled"));
+    service.query(&first, &fixture.planner(), &h.ctx()).unwrap();
+    assert!(service.runs().is_empty() && !is_stopping(&service));
+}
+
+#[test]
+fn a_refused_stop_waits_for_the_user_and_one_nobody_looked_at_is_told_again() {
+    for (failure, is_told_again) in [
+        (CloudFailure::Forbidden, false),
+        (CloudFailure::InvalidRequest { code: None }, false),
+        (CloudFailure::Unauthorized, true),
+        (CloudFailure::RateLimited, true),
+    ] {
+        let (h, fixture, first) = (Harness::new(1), Fixture::new(), job("job_1"));
+        let service = CloudJobService::load(h.storage.as_ref()).unwrap();
+        h.transport.answer(Ok(CloudAnswer::Accepted { job: first.clone() }));
+        service.dispatch(&dispatch_call(), &fixture.planner(), &h.ctx()).unwrap();
+        h.transport.answer(Err(MutationFailure::Definite { error: failure.clone() }));
+        service.stop(&first, &fixture.planner(), &h.ctx()).unwrap();
+        let unwanted = service.unwanted(&account(1));
+        assert_eq!(unwanted.is_empty(), !is_told_again, "{failure:?}");
+        assert_eq!(service.activity(&account(1))[0].is_stopping, is_told_again, "{failure:?}");
+        // Pressed again it counts again, also when it cannot be written.
+        h.storage.fail_next_write(MutationFailure::definite(StorageFailure::StorageFull));
+        service.want_stop(&first, &account(1), h.storage.as_ref()).unwrap();
+        assert_eq!(service.unwanted(&account(1)), std::slice::from_ref(&first));
+        assert_eq!(service.want_stop(&first, &account(2), h.storage.as_ref()), Err(DomainError::StaleEpoch));
+
+        // The cloud does not know it any more: there is nothing to stop.
+        h.transport.answer(Err(MutationFailure::Definite { error: CloudFailure::NotFound }));
+        service.stop(&first, &fixture.planner(), &h.ctx()).unwrap();
+        assert!(service.runs().is_empty() && service.unwanted(&account(1)).is_empty());
+    }
 }

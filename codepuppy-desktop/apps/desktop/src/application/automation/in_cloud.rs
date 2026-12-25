@@ -114,39 +114,43 @@ struct Kept {
     was_due: bool,
 }
 
-/// Reads the schedules and what ran since `since`, and saves the files of the runs that ended. One of `known`
-/// goes on as it is on the record. A schedule that was made for one of `unheard` ends.
-fn look(
-    desk: &CloudDesk,
-    since: UtcTimestamp,
-    tasks: &BTreeMap<CloudScheduleId, Kept>,
-    known: &BTreeMap<CloudJobId, CloudRun>,
-    unheard: &[AutomationId],
-) -> Said<News> {
+/// What the ledger has of the cloud of one account.
+struct OnRecord {
+    owner: CloudOwner,
+    tasks: BTreeMap<CloudScheduleId, Kept>,
+    runs: BTreeMap<CloudJobId, CloudRun>,
+    /// Automations the cloud may have made a schedule for without anybody hearing of it.
+    unheard: Vec<AutomationId>,
+}
+
+/// Reads the schedules and what ran since `since`, and saves the files of the runs that ended. A run on record goes
+/// on as it is there, also when its task has left the cloud. A schedule that was made for one of the unheard ends.
+fn look(desk: &CloudDesk, since: UtcTimestamp, on_record: &OnRecord) -> Said<News> {
+    let OnRecord { owner, tasks, runs: known, unheard } = on_record;
     let kept = desk.run(|jobs, plan, ctx| jobs.schedules(plan, ctx))?;
     let is_left = |kept: &&KeptSchedule| !tasks.contains_key(&kept.id) && unheard.iter().any(|id| kept.is_of(id));
     let ends = |kept: &KeptSchedule| desk.run(|jobs, plan, ctx| jobs.end_schedule(&kept.id, plan, ctx)).is_ok();
     let is_tidy = kept.iter().filter(is_left).map(ends).filter(|ended| !ended).count() == 0;
     let fired = desk.run(|jobs, plan, ctx| jobs.fired_jobs(since, plan, ctx))?;
+    let first_heard = |FiredJob { schedule, job, at }: FiredJob| {
+        let task = tasks.get(&schedule).filter(|_| !known.contains_key(&job))?;
+        Some(CloudRun {
+            job,
+            automation: task.automation.clone(),
+            owner: owner.clone(),
+            at,
+            state: CloudJobState::Queued,
+            project: task.project.clone(),
+            answer: None,
+            files: Vec::new(),
+            missing: 0,
+            awaits_files: false,
+        })
+    };
+    let open = known.values().filter(|run| !run.is_settled()).cloned();
     let mut runs = Vec::new();
-    for FiredJob { schedule, job, at } in fired {
-        let Some(task) = tasks.get(&schedule) else { continue };
-        let run = match known.get(&job) {
-            Some(run) if run.is_settled() => continue,
-            Some(run) => run.clone(),
-            None => CloudRun {
-                job: job.clone(),
-                automation: task.automation.clone(),
-                at,
-                state: CloudJobState::Queued,
-                project: task.project.clone(),
-                answer: None,
-                files: Vec::new(),
-                missing: 0,
-                awaits_files: false,
-            },
-        };
-        let said = desk.run(|jobs, plan, ctx| jobs.query(&job, plan, ctx));
+    for run in open.chain(fired.into_iter().filter_map(first_heard)) {
+        let said = desk.run(|jobs, plan, ctx| jobs.query(&run.job, plan, ctx));
         let state = match &said {
             _ if run.state.is_terminal() => run.state,
             Ok(status) => linked(status).state,
@@ -562,6 +566,8 @@ impl HostCore {
     pub(super) fn follow_cloud_schedules(&mut self) -> bool {
         let (view, now) = (self.automations(), self.kernel.clock.now_utc());
         let (Some(service), Some(owner)) = (view.service(), self.cloud_owner()) else { return false };
+        let runs: BTreeMap<_, _> =
+            service.cloud_runs_of(&owner.account).map(|run| (run.job.clone(), run.clone())).collect();
         let tasks: BTreeMap<_, _> = service
             .in_cloud_of(&owner.account)
             .map(|(id, place)| {
@@ -571,21 +577,21 @@ impl HostCore {
             .collect();
         let unheard = self.automation.unheard.iter().filter(|(asker, _)| *asker == owner.account);
         let unheard: Vec<_> = unheard.map(|(_, id)| id.clone()).collect();
-        let is_any = !tasks.is_empty() || !unheard.is_empty();
+        let is_any = !tasks.is_empty() || !unheard.is_empty() || runs.values().any(|run| !run.is_settled());
         if !is_any || self.windows.ids().is_empty() || !self.start.account_known() {
             return false;
         }
         let since = service.cloud_runs_since(&owner.account, now);
-        let known = tasks.values().flat_map(|task| service.cloud_history(&task.automation));
-        let known: BTreeMap<_, _> = known.map(|run| (run.job.clone(), run.clone())).collect();
         let is_shown = !self.windows.on_page(Surface::Automations).is_empty();
         let pause = if is_shown { LOOK_EVERY } else { LOOK_SELDOM };
         let Some(turn) = view.take_schedule_look(self.kernel.clock.as_ref(), self.account.epoch(), pause) else {
             return false;
         };
         let Ok(desk) = self.free_cloud_desk() else { return false };
+        let on_record = OnRecord { owner, tasks, runs, unheard };
         let work = move || -> Settle<AutomationScope> {
-            let news = look(&desk, since, &tasks, &known, &unheard);
+            let news = look(&desk, since, &on_record);
+            let OnRecord { owner, unheard, .. } = on_record;
             Box::new(move |own, standing, effects| {
                 effects.look_again(AccountEffect::CredentialsUsed(desk.credentials()));
                 let News { kept, runs, passes, is_tidy } = news.ok().filter(|_| standing.is_current())?;
@@ -609,11 +615,12 @@ impl HostCore {
         self.submit(Job::on(LaneName::Cloud, work).within(&[Scope::Account])).is_ok()
     }
 
-    /// Asks the cloud now for the files it did not hand over before. A look that is on its way does that.
-    pub(super) fn fetch_cloud_files(&mut self) -> Result<(), HostError> {
-        if self.account.service().is_some() && self.account.signed_in().is_none() {
-            return Err(refusal(CloudError::Refused(CloudFailure::Unauthorized)));
-        }
+    /// Asks the cloud now for the files of the run `job` it did not hand over before. A look that is on its way
+    /// does that. Only the account it ran for has them.
+    pub(super) fn fetch_cloud_files(&mut self, job: &CloudJobId) -> Result<(), HostError> {
+        let view = self.automations();
+        let Some(service) = view.service() else { return Ok(()) };
+        service.cloud_run_for(job, self.account.signed_in().as_ref()).map_err(AutomationError::Domain)?;
         self.automations().look_at_schedules_now();
         self.follow_cloud_schedules();
         Ok(())

@@ -36,7 +36,7 @@ pub use connection::{
     CallEnd, ConnectionIdentity, ConnectionPhase, ConnectionSpec, ConnectorCall, ConnectorCalls, ConnectorSignIn,
     ConnectorState, ConnectorTimeouts, ConnectorTool, DirectoryRefusal, DirectoryTranslator, DisconnectReport,
     EngineConnectionHandle, EngineConnections, EngineConnector, EngineReadError, EngineTraffic, LocalConnector,
-    OpenError, SignInRefusal, SignInState, StopAuthority,
+    OpenError, SessionLine, SignInRefusal, SignInState, StopAuthority, ToolRulesError, ToolRulesOf,
 };
 pub use instructions::{SessionCapabilities, factory_commands, plan_instructions};
 pub use life::Restarts;

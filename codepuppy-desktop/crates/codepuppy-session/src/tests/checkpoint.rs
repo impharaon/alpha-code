@@ -11,9 +11,10 @@ use crate::composer::mentioned_in;
 use crate::prompt::PromptOrigin;
 use crate::service::SessionService;
 use crate::timeline::{
-    AttachmentPart, EventSeq, HistoryExecution, HistoryMessage, HistoryPart, HistorySnapshot, LiveOutcome, MessageRole,
-    PartPayload, TextPart, TimelineEvent,
+    AttachmentPart, EventSeq, HistoryExecution, HistoryMessage, HistoryPart, HistorySnapshot, LiveOutcome,
+    MessageFacts, MessageRole, PartPayload, TextPart, TimelineEvent,
 };
+use crate::unsent::UnsentTexts;
 use crate::{AttachmentRef, Command, ControlFailure, DraftKey, EngineControl, ReconcileOutcome, SessionTimeline};
 
 /// Two questions with their answers, as of event 10, with the chat taken back to `checkpoint`.
@@ -22,6 +23,7 @@ fn history(checkpoint: Option<&str>) -> HistorySnapshot {
         id: mid(id),
         role,
         turn_id: None,
+        facts: MessageFacts::default(),
         parts: vec![HistoryPart {
             id: pid(&format!("{id}:text")),
             payload: PartPayload::Text(TextPart { text: text.to_owned() }),
@@ -159,15 +161,15 @@ fn an_edit_that_is_taken_back_leaves_the_composer_as_it_was() {
     assert_eq!(draft(&sessions, &first), (String::from("half a thought\n\n第二个问题, better"), 1));
 }
 
-/// The text of an old message goes on mentioning what it did. A file that only went beside it does not come back, and
-/// what the text names by itself was never picked.
+/// The text of an old message goes on mentioning what it did, and the files that went beside it are attached again:
+/// what is in the composer is what is sent. What the text names by itself was never picked.
 #[test]
-fn an_edited_message_mentions_the_files_it_did() {
+fn an_edited_message_has_the_files_it_had() {
     let key = key(1, Some("ses_1"));
     let mut history = history(None);
     let file = |url: String, name: &str| HistoryPart {
         id: pid(&format!("msg_3:{url}")),
-        payload: PartPayload::Attachment(AttachmentPart { mime: String::new(), url, filename: Some(name.into()) }),
+        payload: PartPayload::Attachment(AttachmentPart { mime: "image/png".into(), url, filename: Some(name.into()) }),
     };
     let text = "read @docs/我的 a.md and @src/ but not @b.md";
     history.messages[2].parts = vec![
@@ -175,6 +177,9 @@ fn an_edited_message_mentions_the_files_it_did() {
         file(address("docs/我的 a.md"), "我的 a.md"),
         file(address("src/"), "src"),
         file(String::from("file:///elsewhere/b.md"), "b.md"),
+        file(String::from(".codepuppy/attachments/1/计划.docx"), "计划.docx"),
+        file(String::from("data:image/png;base64,aGk="), "粘贴的图片"),
+        file(String::new(), "nobody knows where"),
     ];
     let mut sessions = SessionService::new();
     read(&mut sessions, history);
@@ -186,9 +191,29 @@ fn an_edited_message_mentions_the_files_it_did() {
         mentions.map(|(_, mention)| mention.written.clone()).collect::<Vec<_>>()
     };
     assert_eq!(written(&sessions), ["@docs/我的 a.md", "@src/"]);
+    let attached = |sessions: &SessionService| {
+        let files = sessions.snapshot().drafts[&key].attachments.iter();
+        files.map(|file| (file.mime.clone(), file.url.clone())).collect::<Vec<_>>()
+    };
+    let read_again = |url: String| (String::new(), url);
+    let mut beside = vec![
+        read_again("file:///elsewhere/b.md".into()),
+        read_again(address(".codepuppy/attachments/1/计划.docx")),
+        ("image/png".into(), "data:image/png;base64,aGk=".into()),
+    ];
+    assert_eq!(attached(&sessions), beside);
+
+    // Taken back they go, but for what the user attached since.
+    let attachment = AttachmentRef { mime: String::new(), url: address("new.txt"), filename: None };
+    sessions.apply(Command::AttachToDraft { key: key.clone(), attachment, content: None }).unwrap();
+    let had = attached(&sessions);
+    beside.push(read_again(address("new.txt")));
+    assert_eq!(had, beside);
     assert!(sessions.undo_edit(&key).is_some());
     answered(&mut sessions, Ok(()));
     assert!(sessions.snapshot().drafts[&key].mentions.is_empty(), "they were of that text");
+    let left: Vec<String> = attached(&sessions).into_iter().map(|(_, url)| url).collect();
+    assert_eq!(left, ["file:///a.md".to_owned(), address("new.txt")]);
 }
 
 /// What waited for an edit is unsent as before once the edited message went out. While that one is refused it is
@@ -207,6 +232,52 @@ fn what_waited_for_an_edit_is_there_again_once_the_message_went_out() {
         sessions.submit_prompt(&key, dir(), PromptOrigin::Composer, &engine, &ids).unwrap();
         assert_eq!(draft(&sessions, &key), is_next);
     }
+}
+
+/// What waited for an edit outlives the application like any other unsent text, whichever way the edit ends in the
+/// next run, also when that is over before the next run begins.
+#[test]
+fn what_waits_for_an_edit_is_there_in_the_next_run() {
+    let key = key(1, Some("ses_1"));
+    let next_run = |sessions: &SessionService, checkpoint| {
+        let texts = UnsentTexts::decode(&sessions.snapshot().unsent.encode());
+        let mut next = begin(checkpoint);
+        next.apply(Command::UnsentRead { texts }).unwrap();
+        next.apply(Command::ChatShown { key: key.clone() }).unwrap();
+        next
+    };
+    let edited = || {
+        let mut sessions = begin(None);
+        compose(&mut sessions, &key);
+        edits(&mut sessions, &key, 11, "msg_3");
+        sessions
+    };
+    let had = String::from("half a thought");
+    let mut next = next_run(&edited(), Some("msg_3"));
+    assert_eq!(draft(&next, &key).0, "第二个问题", "it is still edited");
+    assert!(next.undo_edit(&key).is_some());
+    answered(&mut next, Ok(()));
+    assert_eq!(draft(&next, &key).0, had);
+    assert_eq!(draft(&next_run(&next, None), &key).0, had);
+
+    // Something was made of the message, twice around.
+    let mut sessions = edited();
+    types(&mut sessions, &key, "better");
+    let mut next = next_run(&next_run(&sessions, Some("msg_3")), Some("msg_3"));
+    let engine = ScriptedEngine::new([PromptAdmission::Admitted], ReconcileOutcome::Absent);
+    next.submit_prompt(&key, dir(), PromptOrigin::Composer, &engine, &SequentialIdMint::default()).unwrap();
+    assert_eq!(draft(&next, &key).0, had);
+
+    assert_eq!(draft(&next_run(&edited(), None), &key).0, had, "the chat is at its end");
+    // Its history may be read later than what was typed in it.
+    let texts = edited().snapshot().unsent.clone();
+    let mut next = SessionService::new();
+    next.apply(Command::UnsentRead { texts }).unwrap();
+    next.apply(Command::ChatShown { key: key.clone() }).unwrap();
+    event(&mut next, 1, TimelineEvent::ExecutionStarted { turn_id: None });
+    assert_eq!(draft(&next, &key).0, "第二个问题", "nobody knows where the chat goes on yet");
+    read(&mut next, history(None));
+    assert_eq!(draft(&next, &key).0, had);
 }
 
 /// Nobody heard what became of taking it back: the chat says it. One the engine refused is still edited.

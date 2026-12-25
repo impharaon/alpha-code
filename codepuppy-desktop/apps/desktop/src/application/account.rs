@@ -182,6 +182,11 @@ impl AccountScope {
         self.host.as_ref().map(|account| &account.service)
     }
 
+    /// Whether the turns on models of the platform wait for new credentials that do not come.
+    pub(super) fn waits_for_credentials(&self) -> bool {
+        self.service().is_some_and(|service| service.waits_for_credentials())
+    }
+
     /// The account domain with what renews its credentials.
     pub(super) fn connection(&self) -> Option<(Arc<AccountService>, Arc<dyn AccountGateway>)> {
         self.host.as_ref().map(|account| (Arc::clone(&account.service), Arc::clone(&account.gateway)))
@@ -382,6 +387,9 @@ impl HostCore {
         let now = account.service.snapshot();
         if now.epoch != self.account.published_epoch || Some(now.credential_generation) != held {
             self.publish_account();
+        } else if account.service.waits_for_credentials() {
+            // The turns that wait for them say so.
+            self.kernel.redraw();
         }
     }
 
@@ -573,14 +581,10 @@ impl HostCore {
             }
             self.read_for_the_next_account();
             // The start an open picker waits for was among them.
-            if self.windows.values().any(|state| state.summary.picker_open) {
+            if self.windows.values().any(|state| state.summary.picker_open || state.summary.composer_picker_open) {
                 self.models.ask_again();
             }
-            self.cloud.host().retain_consents(snapshot.epoch);
-            let frozen_before = self.cloud_frozen();
-            // Runs not read yet are fenced when they are.
-            self.fence_cloud(snapshot.epoch);
-            let frozen_cloud_runs = self.cloud_frozen().saturating_sub(frozen_before);
+            self.cloud_follows(snapshot.epoch);
             let changed = codepuppy_preview::Command::FenceChanged {
                 account_epoch: snapshot.epoch,
                 engine_generation: self.server.generation(),
@@ -592,7 +596,7 @@ impl HostCore {
                 wiped,
                 revoked_tunnels,
                 withdrawn_approvals,
-                frozen_cloud_runs,
+                waiting_cloud_runs: self.cloud_waiting(),
                 preview_effects,
             });
             self.wallet_follows(snapshot.epoch, snapshot.auth_state);
@@ -943,6 +947,7 @@ mod tests {
 
         fn exchange(&self, _: &PkceExchange) -> Result<SignInGrant, GatewayError> {
             let name = self.next.lock().unwrap().clone();
+            let issued_at = UtcTimestamp::from_epoch_millis(0);
             let expires_at = UtcTimestamp::from_epoch_millis(i64::MAX / 2);
             let platform: BTreeMap<_, _> = PlatformPurposeScope::ROUTE_BUNDLE
                 .into_iter()
@@ -959,7 +964,7 @@ mod tests {
                     masked_phone_or_email: String::from("138****1234"),
                 },
                 edition: Some(codepuppy_account::Edition::Cn),
-                credentials: IssuedCredentials { platform, archive: None, refresh_token },
+                credentials: IssuedCredentials { issued_at, platform, archive: None, refresh_token },
                 discovery: None,
             })
         }

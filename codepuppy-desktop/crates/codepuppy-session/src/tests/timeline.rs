@@ -12,8 +12,8 @@ use crate::prompt::PromptOrigin;
 use crate::service::{SessionService, SubmitOutcome};
 use crate::timeline::{
     AttachmentPart, EventSeq, ExecutionStatus, HistoryExecution, HistoryMessage, HistoryPart, HistorySnapshot,
-    LiveEvent, LiveOutcome, MessageRole, PartContent, PartPayload, ReasoningPart, ResolvedAnchor, ScrollAnchor,
-    TextPart, TimelineEvent, ViewportKey,
+    LiveEvent, LiveOutcome, MessageFacts, MessageRole, PartContent, PartPayload, ReasoningPart, ResolvedAnchor,
+    ScrollAnchor, Span, TextPart, TimelineEvent, ViewportKey,
 };
 use crate::{AttachmentRef, Command, DomainError, ReconcileOutcome};
 
@@ -40,7 +40,7 @@ fn text(id: &str, value: &str) -> HistoryPart {
 }
 
 pub(crate) fn message(id: &str, role: MessageRole, parts: Vec<HistoryPart>) -> HistoryMessage {
-    HistoryMessage { id: mid(id), role, turn_id: None, parts }
+    HistoryMessage { id: mid(id), role, turn_id: None, facts: MessageFacts::default(), parts }
 }
 
 pub(crate) fn history(
@@ -112,6 +112,7 @@ fn engine_echo(message_id: &MessageId) -> HistoryMessage {
         id: message_id.clone(),
         role: MessageRole::User,
         turn_id: None,
+        facts: MessageFacts::default(),
         parts: vec![
             text("prt_m_text", TEXT),
             HistoryPart {
@@ -270,7 +271,8 @@ fn what_was_written_of_an_answer_stays_when_its_engine_is_gone() {
     seed(&mut sessions);
     let s = || session("ses_1");
     let (thought, answer) = ("msg_a1:reasoning:0", "msg_a1:text:0");
-    let reasoning = |summary: &str| PartPayload::Reasoning(ReasoningPart { summary: summary.to_owned() });
+    let reasoning =
+        |summary: &str| PartPayload::Reasoning(ReasoningPart { summary: summary.to_owned(), time: Span::default() });
     let delta = |part: &str, delta: &str| TimelineEvent::TextDelta {
         message_id: mid("msg_a1"),
         part_id: pid(part),
@@ -384,7 +386,7 @@ fn ac06_scroll_anchors_are_kept_per_window_and_session_across_switches() {
 
     // Switching surfaces, editing drafts and reconnecting leave the anchor where the user left it.
     sessions.apply(Command::EditDraft { key: key(1, Some("ses_1")), text: String::from("x") }).unwrap();
-    sessions.apply(Command::DiscardDraft { key: key(1, Some("ses_1")) }).unwrap();
+    sessions.apply(Command::WindowClosed { window: WindowId::new(1) }).unwrap();
     sessions.apply(Command::StreamDisconnected).unwrap();
     sessions.apply(Command::StreamReconnected { generation: generation(1) }).unwrap();
     let again = history(

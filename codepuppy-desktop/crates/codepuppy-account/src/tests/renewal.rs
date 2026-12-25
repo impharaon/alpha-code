@@ -1,12 +1,11 @@
 //! When a renewal ahead of the end of the credentials is due.
 
-use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure};
 
 use super::{Harness, at, harness, identity, issued};
+use crate::CredentialTable;
 use crate::renewal::RenewalPlan;
 use crate::service::{RefreshFailure, RenewalAction, RenewalOutcome, RestoredAccount, StoredAuth};
-use crate::{CredentialTable, PlatformPurposeScope, TokenPurpose};
 
 const SECOND: u32 = 1_000;
 const MINUTE: u32 = 60 * SECOND;
@@ -25,16 +24,14 @@ fn due_after(h: &Harness) -> u32 {
 /// The renewal that is due is asked for and ends with `outcome`.
 fn renews(h: &Harness, outcome: RenewalOutcome) {
     let (epoch, held) = h.service.renewal_due().expect("one is due");
-    let purpose = TokenPurpose::platform(PlatformPurposeScope::AccountRead);
-    let begun = h.service.begin_or_join_renewal(epoch, purpose, held).unwrap();
+    let begun = h.service.begin_or_join_renewal(epoch, held).unwrap();
     let RenewalAction::Initiate { ticket_id, .. } = begun else { panic!("{begun:?}") };
     assert_eq!(h.service.renewal_due(), None, "one is on its way");
     h.service.settle_renewal(ticket_id, epoch, outcome).unwrap();
 }
 
-fn renewed_for(h: &Harness, lifetime: u32) -> RenewalOutcome {
-    let ends_at = h.clock.now_utc().checked_add_millis(i64::from(lifetime)).unwrap();
-    RenewalOutcome::Renewed { credentials: issued("next", ends_at, true), discovery: None }
+fn renewed_for(lifetime: u32) -> RenewalOutcome {
+    RenewalOutcome::Renewed { credentials: issued("next", at(i64::from(lifetime)), true), discovery: None }
 }
 
 fn unanswered() -> RenewalOutcome {
@@ -58,9 +55,9 @@ fn due() -> Harness {
 #[test]
 fn credentials_are_renewed_five_minutes_ahead_and_short_lived_ones_after_two_thirds_of_their_life() {
     let h = due();
-    renews(&h, renewed_for(&h, 60 * MINUTE));
+    renews(&h, renewed_for(60 * MINUTE));
     assert_eq!(due_after(&h), 55 * MINUTE);
-    renews(&h, renewed_for(&h, 6 * MINUTE));
+    renews(&h, renewed_for(6 * MINUTE));
     assert_eq!(due_after(&h), 4 * MINUTE);
     h.service.sign_out();
     h.clock.advance_millis(60 * MINUTE);
@@ -68,14 +65,16 @@ fn credentials_are_renewed_five_minutes_ahead_and_short_lived_ones_after_two_thi
 }
 
 #[test]
-fn a_stored_sign_in_is_renewed_five_minutes_ahead_and_at_once_when_it_ended_meanwhile() {
-    for (ends_at, waits) in [(12 * 60_000, 7 * MINUTE), (-60_000, 0)] {
+fn a_stored_sign_in_is_renewed_five_minutes_ahead_and_at_once_when_it_ended_or_nobody_knows_its_age() {
+    // The clock was set back by an hour and more since the last one was received.
+    for (received_at, lifetime, waits) in [(-180, 720, 4 * MINUTE), (-900, 840, 0), (4_000, 900, 0)] {
         let h = harness();
         let auth = StoredAuth {
             epoch: h.service.current_epoch(),
             identity: identity("a"),
             edition: None,
-            table: CredentialTable::from_issued(issued("a", at(ends_at), true)).unwrap(),
+            table: CredentialTable::from_issued(issued("a", at(lifetime * 1_000), true), at(received_at * 1_000))
+                .unwrap(),
         };
         h.service.restore_signed_in(RestoredAccount { auth: Some(auth), ..RestoredAccount::default() });
         assert_eq!(due_after(&h), waits);
@@ -94,6 +93,24 @@ fn an_issuer_that_does_not_answer_is_asked_again_after_half_a_minute() {
     assert_eq!(due_after(&h), 30 * SECOND, "nor does it matter that they ended");
 }
 
+/// The calls wait only while there is nothing left to go on with and the issuer gave no other.
+#[test]
+fn calls_wait_for_credentials_from_a_renewal_in_vain_after_their_end_until_the_next_one_comes() {
+    for in_vain in [unanswered as fn() -> RenewalOutcome, useless] {
+        let h = due();
+        renews(&h, in_vain());
+        assert!(!h.service.waits_for_credentials(), "they are good for another five minutes");
+        h.clock.advance_millis(5 * MINUTE);
+        assert!(h.service.waits_for_credentials());
+        renews(&h, renewed_for(15 * MINUTE));
+        assert!(!h.service.waits_for_credentials());
+        h.clock.advance_millis(60 * MINUTE);
+        assert!(!h.service.waits_for_credentials(), "nobody has asked in vain for the ones after them");
+        h.service.sign_out();
+        assert!(!h.service.waits_for_credentials());
+    }
+}
+
 /// An issuer like that was once asked for ever, every half minute.
 #[test]
 fn an_issuer_that_is_of_no_use_is_asked_once_more_at_the_end_and_then_every_quarter_of_an_hour() {
@@ -106,9 +123,9 @@ fn an_issuer_that_is_of_no_use_is_asked_once_more_at_the_end_and_then_every_quar
     }
     renews(&h, unanswered());
     assert_eq!(due_after(&h), 30 * SECOND, "it was the network this time");
-    renews(&h, renewed_for(&h, 10 * SECOND));
+    renews(&h, renewed_for(10 * SECOND));
     assert_eq!(due_after(&h), 15 * MINUTE + 10 * SECOND, "used up before anybody could renew them");
-    renews(&h, renewed_for(&h, 15 * MINUTE));
+    renews(&h, renewed_for(15 * MINUTE));
     assert_eq!(due_after(&h), 10 * MINUTE);
 }
 
@@ -116,9 +133,8 @@ fn an_issuer_that_is_of_no_use_is_asked_once_more_at_the_end_and_then_every_quar
 fn another_sign_in_does_not_wait_for_what_the_one_before_was_answered() {
     let h = due();
     renews(&h, useless());
-    // These end five minutes from now.
     h.sign_in("b", None);
-    assert_eq!(due_after(&h), 200 * SECOND);
+    assert_eq!(due_after(&h), 10 * MINUTE);
 }
 
 #[test]

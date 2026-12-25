@@ -31,8 +31,10 @@ use std::time::{Duration, Instant};
 use candidate::*;
 use codepuppy_automation::RunPhase;
 use codepuppy_contracts::entities::{EnginePurpose, InstallScope, SessionId};
-use codepuppy_contracts::layout::LayoutKey;
+use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
 use codepuppy_contracts::permissions::PermissionTier;
+use codepuppy_contracts::ports::ClockPort;
+use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
 use codepuppy_desktop::composition::managed_engine::ManagedEngineActivator;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
@@ -40,23 +42,24 @@ use codepuppy_extensions::conversion::ConvertedPlugin;
 use codepuppy_extensions::conversion::local::{LocalFile, convert};
 use codepuppy_extensions::encoding::decode_base64;
 use codepuppy_session::timeline::ExecutionStatus;
-use codepuppy_ui::components::StatusMark;
-use codepuppy_ui::host::{Env, Runtime};
-use codepuppy_ui::{Message, Node, action_list_key};
+use codepuppy_ui::components::{ApprovalTarget, StatusMark, menu_item_key, queued_menu_key};
+use codepuppy_ui::frame::{TITLE_KEY, TITLE_STATUS_KEY, TITLE_WITHIN_KEY};
+use codepuppy_ui::host::{Env, Key, Mods, Runtime};
+use codepuppy_ui::{I18nCatalog, Locale, Message};
 use entrypoints::*;
 use feature_conversation::{
-    ATTACH, ATTACHMENT_INPUT, COMPACT, COMPOSER, CONTEXT_BUTTON, CONTEXT_GROUPS, CONTEXT_SOURCES, CUT_OFF,
-    EXPORT_MARKDOWN, EXPORTED, HELD, INFO_BUTTON, INFO_FIGURES, OFFERS_MARKED, REVERTED, STOP, TIER_BADGE, TIER_BUTTON,
-    UNDO_EDIT,
+    COMPACT, COMPOSER, CONTEXT_BUTTON, CONTEXT_GROUPS, CONTEXT_SOURCES, CUT_OFF, EXPORT_MARKDOWN, EXPORTED, HELD,
+    INFO_BUTTON, INFO_FIGURES, QUEUE, REVERTED, SEND, STOP, UNDO_EDIT,
 };
 use feature_customization::{BUILTIN_SAVE_KEY, BUILTIN_TEXT_KEY};
 use feature_workspace::FeatureAction as WorkspaceAction;
-use production::poll_until;
+use production::{CountingKeys, poll_until};
 use serde_json::{Value, json};
 use support::*;
 
-const SEND: &str = "conversation/send";
-const QUEUE: &str = "conversation/queue";
+/// Where the menu of a message that waits has it go out at once, and where it is taken back.
+const AT_ONCE: usize = 0;
+const REMOVE: usize = 2;
 const RECONCILE: &str = "conversation/reconcile";
 
 /// What stands before the id of a package in the key of its card.
@@ -71,7 +74,7 @@ fn own_cards(rt: &Runtime<WindowShell>) -> Vec<String> {
 
 /// Whether Enter would take `name` from the open list of the composer. The list also finds what only speaks of it.
 fn is_marked(rt: &Runtime<WindowShell>, name: &str) -> bool {
-    matches!(node(rt, OFFERS_MARKED), Some(Node::Text { text, .. }) if text == format!("↵ {name}"))
+    marked_offer(rt).as_deref() == Some(name)
 }
 
 /// The user's messages the model was told, for every turn it was asked for.
@@ -152,15 +155,39 @@ impl<'a> Run<'a> {
         held
     }
 
-    /// Picks a tier next to the composer. The next message is sent in it.
-    fn chooses(&mut self, tier: &str) {
-        for control in [TIER_BUTTON, tier] {
-            press(&mut self.rt, control);
-        }
+    /// Types `text` while an answer is on its way and sends it with the keyboard: it waits for the end of that.
+    fn queues(&mut self, text: &str, before: &[&str]) {
+        fill(&mut self.rt, COMPOSER, text);
+        key(&mut self.rt, Key::Enter, Mods::NONE);
+        let queue: Vec<String> = before.iter().copied().chain([text]).map(String::from).collect();
+        self.wait("the queue", |rt| waiting(rt) == queue);
     }
 
-    fn queued(&self) -> Vec<String> {
-        entries(&self.rt, QUEUE)
+    /// Presses what the menu of the message `text` that waits has at `item`: [`AT_ONCE`], [`REMOVE`].
+    fn asks_of(&mut self, text: &str, item: usize) {
+        let place = waiting(&self.rt).iter().position(|queued| queued == text).unwrap();
+        let menu = queued_menu_key(QUEUE, place);
+        press(&mut self.rt, &menu);
+        press(&mut self.rt, &menu_item_key(&menu, item));
+    }
+
+    /// Has what is sent while an answer is on its way go into that from now on, as the settings offer it.
+    fn inserts_from_now_on(&mut self) {
+        go(&mut self.rt, Surface::Settings);
+        press(&mut self.rt, "settings/tab-general");
+        press(&mut self.rt, "settings/followup#1");
+        self.wait("the choice", |rt| {
+            let kept = host_of(rt).settings_snapshot().ui;
+            kept.is_some_and(|ui| ui.value.general.followup == PromptDelivery::Steer)
+        });
+        go(&mut self.rt, Surface::Conversation);
+    }
+
+    /// Types `text` while an answer is on its way and sends it with the keyboard: it goes into that.
+    fn steers(&mut self, text: &str) {
+        fill(&mut self.rt, COMPOSER, text);
+        key(&mut self.rt, Key::Enter, Mods::NONE);
+        self.wait("the empty field", |rt| value(rt, COMPOSER).is_empty());
     }
 
     /// Ends the engine as a crash does, and returns its process.
@@ -214,17 +241,14 @@ fn a_message_waits_for_the_answer_or_steers_it() {
     let mut run = Run::start(&machine);
     run.begins();
     let held = run.is_answered("the plan", "first");
-    run.send("later", "conversation/send-queue");
-    run.wait("the queue", |rt| entries(rt, QUEUE) == ["later"]);
-    run.send("not at all", "conversation/send-queue");
-    run.wait("the queue", |rt| entries(rt, QUEUE) == ["later", "not at all"]);
+    run.queues("later", &[]);
+    run.queues("not at all", &["later"]);
+    run.inserts_from_now_on();
     for steers in ["now", "/note it down"] {
-        run.send(steers, "conversation/send-steer");
-        run.wait("the empty field", |rt| value(rt, COMPOSER).is_empty());
+        run.steers(steers);
     }
-    let withdraw = action_list_key(QUEUE, run.queued().iter().position(|text| text == "not at all").unwrap(), "cancel");
-    press(&mut run.rt, &withdraw);
-    run.wait("it is withdrawn", |rt| !entries(rt, QUEUE).iter().any(|text| text == "not at all"));
+    run.asks_of("not at all", REMOVE);
+    run.wait("it is withdrawn", |rt| !waiting(rt).iter().any(|text| text == "not at all"));
     assert_eq!(told(&machine), [["the plan"]], "nothing is told while the answer is on its way");
 
     machine.gateway.says_next("second");
@@ -234,7 +258,7 @@ fn a_message_waits_for_the_answer_or_steers_it() {
     let within = ["the plan", "now", "Note it down"];
     assert_eq!(told(&machine)[1..], [within.to_vec(), [&within[..], &["later"]].concat()]);
     assert_eq!(rows(&run.rt), ["the plan", "first", "now", "Note it down", "second", "later", "third"]);
-    assert_eq!(run.queued(), Vec::<String>::new());
+    assert_eq!(waiting(&run.rt), Vec::<String>::new());
     assert!(element(&run.rt, WINDOW_ERROR_KEY).is_none());
     run.quits();
 }
@@ -248,28 +272,37 @@ fn a_queued_message_is_told_at_once_when_the_user_says_so() {
     let mut run = Run::start(&machine);
     run.begins();
     let slow = run.is_answered("again", "fourth");
-    for (text, waiting) in [("later", &["later"][..]), ("in between", &["later", "in between"][..])] {
-        run.send(text, "conversation/send-queue");
-        run.wait("the queue", |rt| entries(rt, QUEUE) == waiting);
-    }
+    run.queues("later", &[]);
+    run.queues("in between", &["later"]);
     let held = machine.gateway.holds_next();
-    press(&mut run.rt, &action_list_key(QUEUE, 1, "steer"));
+    run.asks_of("in between", AT_ONCE);
     run.wait("it is told", |_| told(&machine).len() == 2);
     assert_eq!(told(&machine)[1], ["again", "in between"]);
     poll_until(&run.host, "the model is let go", |_| slow.hung_up());
     held.say("fifth");
     run.wait("fifth", |rt| shows(rt, "fifth") && node(rt, STOP).is_some());
-    assert_eq!(run.queued(), ["later"]);
+    assert_eq!(waiting(&run.rt), ["later"]);
 
     press(&mut run.rt, STOP);
     run.wait("the turn is over", |rt| node(rt, STOP).is_none());
-    assert_eq!((run.queued().as_slice(), told(&machine).len()), (&[String::from("later")][..], 2));
+    assert_eq!((waiting(&run.rt).as_slice(), told(&machine).len()), (&[String::from("later")][..], 2));
     machine.gateway.says_next("sixth");
-    press(&mut run.rt, &action_list_key(QUEUE, 0, "steer"));
+    run.asks_of("later", AT_ONCE);
     run.ends_with("sixth");
     assert_eq!(told(&machine)[2..], [["again", "in between", "later"]]);
     assert_eq!(rows(&run.rt), ["again", "fourth", "in between", "fifth", "later", "sixth"]);
-    assert_eq!(run.queued(), Vec::<String>::new());
+    assert_eq!(waiting(&run.rt), Vec::<String>::new());
+
+    // All of them are taken back with one press, and the model hears of none.
+    let held = run.is_answered("once more", "seventh");
+    run.queues("neither", &[]);
+    run.queues("nor", &["neither"]);
+    press(&mut run.rt, &format!("{QUEUE}:clear"));
+    run.wait("nothing waits", |rt| waiting(rt).is_empty());
+    held.end();
+    run.ends_with("seventh");
+    let turns = told(&machine);
+    assert_eq!((turns.len(), turns[3].last().map(String::as_str)), (4, Some("once more")), "{turns:?}");
     assert!(element(&run.rt, WINDOW_ERROR_KEY).is_none());
     run.quits();
 }
@@ -289,11 +322,9 @@ fn a_message_that_waited_runs_in_the_tier_that_was_sent_in_last() {
     run.begins();
 
     let held = run.is_answered("the plan", "first");
-    run.send("keep it", "conversation/send-queue");
-    run.wait("the queue", |rt| entries(rt, QUEUE) == ["keep it"]);
-    run.chooses("conversation/tier-ask");
-    run.send("and then", "conversation/send-queue");
-    run.wait("the queue", |rt| entries(rt, QUEUE) == ["keep it", "and then"]);
+    run.queues("keep it", &[]);
+    choose_tier(&mut run.rt, PermissionTier::Ask);
+    run.queues("and then", &["keep it"]);
     writes("call_asked", "asked.txt");
     machine.gateway.says_next("second");
     machine.gateway.says_next("third");
@@ -305,11 +336,9 @@ fn a_message_that_waited_runs_in_the_tier_that_was_sent_in_last() {
     assert!(folder.join("asked.txt").exists());
 
     let held = run.is_answered("again", "fourth");
-    run.send("keep that", "conversation/send-queue");
-    run.wait("the queue", |rt| entries(rt, QUEUE) == ["keep that"]);
-    run.chooses("conversation/tier-auto");
-    run.send("and the end", "conversation/send-queue");
-    run.wait("the queue", |rt| entries(rt, QUEUE) == ["keep that", "and the end"]);
+    run.queues("keep that", &[]);
+    choose_tier(&mut run.rt, PermissionTier::Auto);
+    run.queues("and the end", &["keep that"]);
     writes("call_unasked", "unasked.txt");
     machine.gateway.says_next("fifth");
     machine.gateway.says_next("sixth");
@@ -319,12 +348,65 @@ fn a_message_that_waited_runs_in_the_tier_that_was_sent_in_last() {
     run.ends_with("sixth");
 
     let session = run.session();
-    run.chooses("conversation/tier-read-only");
+    choose_tier(&mut run.rt, PermissionTier::ReadOnly);
     run.quits();
     let mut run = Run::start(&machine);
     run.host.open_chat_session(id_of(&run.rt), Some(session)).unwrap();
     run.wait("the chat of before", |rt| rows(rt).last().is_some_and(|last| last == "sixth"));
-    assert_eq!(badge(&run.rt, TIER_BADGE), Some(Message::permission_tier(PermissionTier::Auto).key()));
+    assert_eq!(tier(&run.rt), Some(PermissionTier::Auto));
+    run.quits();
+}
+
+/// The title says what a turn is at while it runs. Once it is over, the chat says when it was asked, how long a
+/// command took and what for, who answered with what model and how much that was. All of it is what the engine says.
+#[test]
+fn a_turn_says_what_it_is_at_and_then_who_answered_it() {
+    let machine = machine("chat-facts");
+    let mut run = Run::start(&machine);
+    run.begins();
+    let catalog = I18nCatalog::new(Locale::EnUs);
+    let status = |rt: &Runtime<WindowShell>| label_of(rt, TITLE_STATUS_KEY);
+    let folder = std::path::Path::new(machine.world.directory().as_str()).file_name().unwrap().to_owned();
+    assert_eq!(status(&run.rt), None);
+
+    let held = run.is_answered("friday", "the report");
+    let writes = catalog.text(Message::ConversationReplies);
+    run.wait("what it is at", |rt| status(rt).as_deref() == Some(writes));
+    assert_eq!(text_of(&run.rt, TITLE_WITHIN_KEY).as_deref(), folder.to_str());
+    run.wait("the name it is given", |rt| text_of(rt, TITLE_KEY).as_deref() == Some(TITLE));
+    let clock = text_of(&run.rt, &format!("{TITLE_STATUS_KEY}:clock")).unwrap();
+    assert!(clock.strip_suffix('s').is_some_and(|seconds| seconds.parse::<u64>().is_ok()), "{clock}");
+    held.end();
+    run.ends_with("the report");
+    run.wait("the end", |rt| status(rt).is_none());
+
+    // A command that runs for a second, said to be for something, and what is said of it.
+    let command = json!({ "command": "sleep 1", "description": "Wait a moment" });
+    machine.gateway.calls_next("call_1", "shell", &command);
+    machine.gateway.says_next_of("monday then", 40_000);
+    run.send("is it done", SEND);
+    run.ends_with("monday then");
+    let words = |rt: &Runtime<WindowShell>| -> Vec<String> {
+        rt.elements().into_iter().filter(|info| !info.exiting).filter_map(|info| info.text).collect()
+    };
+    let shown = words(&run.rt);
+    let is_hour = |text: &str| text.ends_with(" AM") || text.ends_with(" PM");
+    let sent = shown.iter().filter(|text| text.contains(" · DeepSeek V4 Flash · ") && is_hour(text)).count();
+    assert_eq!(sent, 2, "under each question: {shown:?}");
+    let of_model = shown.iter().filter(|text| *text == "DeepSeek V4 Flash").count();
+    assert!(of_model >= 2, "under each answer: {shown:?}");
+    let used = catalog.filled(Message::ConversationUsed, &catalog.compact(40_001));
+    assert!(shown.contains(&used), "{used}: {shown:?}");
+    let begins = catalog.text(Message::ConversationTurnNew);
+    assert!(shown.iter().any(|text| text.ends_with(&format!(" · {begins}"))), "when it was asked: {shown:?}");
+    let steps = run.rt.elements().into_iter().filter_map(|info| info.key);
+    let steps: Vec<String> =
+        steps.filter(|key| key.starts_with("conversation/turn-") && key.ends_with(":steps")).collect();
+    let [steps] = &steps[..] else { panic!("one turn did something: {steps:?}") };
+    let took = label_of(&run.rt, steps).unwrap();
+    assert!(took.ends_with('s') && took.contains("1 step"), "{took}");
+    press(&mut run.rt, steps);
+    assert!(words(&run.rt).iter().any(|text| text == "Wait a moment"), "{:?}", words(&run.rt));
     run.quits();
 }
 
@@ -356,9 +438,6 @@ fn a_command_is_at_work_until_it_is_done_and_can_be_stopped() {
     let line = "echo run >> began; while [ ! -e go ]; do sleep 0.1; done; cat notes.txt";
     write(&commands.join("deploy.md"), format!("Deploy $ARGUMENTS by !`{line}`\n").as_bytes());
     let began = || std::fs::read_to_string(folder.join("began")).unwrap_or_default().lines().count();
-    let is_at_work = |rt: &Runtime<WindowShell>| {
-        node(rt, STOP).is_some() && node(rt, "conversation/streaming").is_some() && node(rt, RECONCILE).is_none()
-    };
     let mut run = Run::start(&machine);
     run.begins();
     run.send("/deploy to staging", SEND);
@@ -367,12 +446,13 @@ fn a_command_is_at_work_until_it_is_done_and_can_be_stopped() {
     press(&mut run.rt, STOP);
     run.wait("the end of the command", |rt| node(rt, STOP).is_none());
     assert_eq!((value(&run.rt, COMPOSER).as_str(), told(&machine).len()), ("/deploy to staging", 0));
-    assert!(node(&run.rt, RECONCILE).is_none() && element(&run.rt, WINDOW_ERROR_KEY).is_none());
+    assert!(element(&run.rt, RECONCILE).is_none() && element(&run.rt, WINDOW_ERROR_KEY).is_none());
 
     press(&mut run.rt, SEND);
     run.wait("the lines of the command", |_| began() == 2);
     empty(&mut run.rt, COMPOSER);
-    run.send("and tell me", SEND);
+    fill(&mut run.rt, COMPOSER, "and tell me");
+    key(&mut run.rt, Key::Enter, Mods::NONE);
     run.wait("that it waits", |rt| node(rt, HELD).is_some());
     assert!(is_at_work(&run.rt) && told(&machine).is_empty());
     machine.gateway.says_next("deployed");
@@ -397,8 +477,7 @@ fn the_finished_turns_are_archived() {
     // The archive keeps what ends after the sign-in.
     machine.world.clock.advance_millis(1_000);
     let held = run.is_answered("friday", "the report");
-    run.send("monday", "conversation/send-queue");
-    run.wait("the queue", |rt| entries(rt, QUEUE) == ["monday"]);
+    run.queues("monday", &[]);
     machine.gateway.says_next("the slides");
     held.end();
     run.ends_with("the slides");
@@ -406,8 +485,8 @@ fn the_finished_turns_are_archived() {
     run.send("/deploy to staging", SEND);
     run.ends_with("deployed");
     let held = run.is_answered("tuesday", "a draft");
-    run.send("shorter", "conversation/send-steer");
-    run.wait("the empty field", |rt| value(rt, COMPOSER).is_empty());
+    run.inserts_from_now_on();
+    run.steers("shorter");
     machine.gateway.says_next("the budget");
     held.end();
     run.ends_with("the budget");
@@ -437,12 +516,18 @@ fn a_command_that_asks_first_is_stopped_or_allowed() {
     write(&commands.join("ship.md"), b"---\nagent: plan\n---\n\nShip $ARGUMENTS\n");
     let mut run = Run::start(&machine);
     run.begins();
-    run.chooses("conversation/tier-ask");
+    choose_tier(&mut run.rt, PermissionTier::Ask);
     run.send("/ship to staging", SEND);
     let asks = |rt: &Runtime<WindowShell>| element(rt, &card("allow-once")).is_some();
     run.wait("the card", asks);
-    assert_eq!(text_of(&run.rt, &card("title")), "subagent: plan");
-    assert!(node(&run.rt, STOP).is_some() && node(&run.rt, RECONCILE).is_none());
+    let asked = node(&run.rt, &card("target")).unwrap();
+    let asked = <&ApprovalTarget>::try_from(&asked).unwrap();
+    let does = asked.what.as_ref().map(words_of);
+    assert_eq!(
+        (does.as_deref(), asked.target.as_deref()),
+        (Some(Message::ApprovalStartsTask.key()), Some("Hand off to assistant plan"))
+    );
+    assert!(node(&run.rt, STOP).is_some() && element(&run.rt, RECONCILE).is_none());
     press(&mut run.rt, STOP);
     run.wait("the end of the command", |rt| node(rt, STOP).is_none() && !asks(rt));
     assert_eq!((value(&run.rt, COMPOSER).as_str(), told(&machine).len()), ("/ship to staging", 0));
@@ -454,6 +539,107 @@ fn a_command_that_asks_first_is_stopped_or_allowed() {
     run.ends_with("shipped");
     assert_eq!(told(&machine), [["Ship to staging"]]);
     assert!(!asks(&run.rt) && element(&run.rt, WINDOW_ERROR_KEY).is_none());
+    run.quits();
+}
+
+/// A turn that waits for the user outlasts the credentials it began with, and something else the platform is asked
+/// meanwhile hangs. The model is asked again with what is good at that moment, and the answer comes.
+#[test]
+fn a_turn_that_outlasts_its_credentials_goes_on_with_good_ones() {
+    const MINUTE: i64 = 60_000;
+    let machine = machine("chat-long-turn");
+    let mut run = Run::start(&machine);
+    run.begins();
+    choose_tier(&mut run.rt, PermissionTier::Ask);
+    let command = json!({ "command": "cat notes.txt", "description": "Reads the notes" });
+    machine.gateway.calls_next("call_waits", "shell", &command);
+    machine.gateway.says_next("on friday");
+    run.send("when is it?", SEND);
+    run.wait("the card", |rt| element(rt, &card("allow-once")).is_some());
+    let hangs = Arc::new(StepGate::default());
+    machine.world.platform.state().account_reads = Some(Arc::clone(&hangs));
+    go(&mut run.rt, Surface::Account);
+    hangs.wait_entered(1);
+
+    // The user comes back a minute after the end of what the turn began with.
+    let (clock, platform) = (&machine.world.clock, &machine.world.platform);
+    let asked = platform.count("POST /auth/token");
+    clock.advance_millis((TOKEN_LIFE - 4 * MINUTE).try_into().unwrap());
+    platform.state().clock = Some(clock.now_utc().epoch_millis());
+    run.wait("the renewal", |_| platform.count("POST /auth/token") > asked);
+    clock.advance_millis((5 * MINUTE).try_into().unwrap());
+    go(&mut run.rt, Surface::Conversation);
+    press(&mut run.rt, &card("allow-once"));
+    run.ends_with("on friday");
+    let bearers: Vec<_> = machine.gateway.turns().into_iter().map(|turn| turn.bearer.unwrap()).collect();
+    let [first, second] = bearers.as_slice() else { panic!("{} requests of the turn", bearers.len()) };
+    assert_eq!(*first, access_token("acct_a", "model.invoke", 1));
+    assert!(first != second && subject_of(second) == "acct_a", "the turn went on with what had ended");
+    hangs.open();
+    run.quits();
+}
+
+/// The computer sleeps past the end of the credentials in the middle of a turn, and the network is not back yet when it
+/// wakes: the first renewal does not get through. The turn is at the point where the model is to be asked again.
+fn sleeps_past_its_credentials(machine: &Machine, run: &mut Run<'_>) {
+    run.begins();
+    choose_tier(&mut run.rt, PermissionTier::Ask);
+    let command = json!({ "command": "cat notes.txt", "description": "Reads the notes" });
+    machine.gateway.calls_next("call_slept", "shell", &command);
+    run.send("when is it?", SEND);
+    run.wait("the card", |rt| element(rt, &card("allow-once")).is_some());
+    {
+        let mut platform = machine.world.platform.state();
+        platform.next.insert("POST /auth/token".into(), [Fate::Lost].into());
+        platform.expired.insert(access_token("acct_a", "model.invoke", 1));
+        platform.clock = Some(NOW + 2 * TOKEN_LIFE);
+    }
+    machine.world.clock.advance_millis((TOKEN_LIFE + 60_000).try_into().unwrap());
+    press(&mut run.rt, &card("allow-once"));
+    run.wait("the first try", |_| machine.world.platform.count("POST /auth/token") == 2);
+    run.wait("the command", |rt| element(rt, &card("allow-once")).is_none());
+}
+
+/// The turn waits for the renewal, which is tried again. Nothing goes out with what has ended.
+#[test]
+fn a_turn_goes_on_after_a_sleep_although_the_first_renewal_does_not_get_through() {
+    let machine = machine("chat-slept");
+    let mut run = Run::start(&machine);
+    sleeps_past_its_credentials(&machine, &mut run);
+    machine.gateway.says_next("on friday");
+    let until = Instant::now() + std::time::Duration::from_secs(2);
+    run.wait("what the turn does without credentials", |_| Instant::now() > until);
+    assert_eq!(machine.gateway.turns().len(), 1, "it was asked with what had ended");
+    machine.world.clock.advance_millis(31_000);
+    run.ends_with("on friday");
+    let bearers: Vec<_> = machine.gateway.turns().into_iter().map(|turn| turn.bearer.unwrap()).collect();
+    let [first, second] = bearers.as_slice() else { panic!("{} requests of the turn", bearers.len()) };
+    assert!(first != second && subject_of(second) == "acct_a");
+    run.quits();
+}
+
+/// Meanwhile the chat says what it waits for, and the user can stop it like any other turn.
+#[test]
+fn a_turn_that_waits_for_credentials_says_why_and_can_be_stopped() {
+    let machine = machine("chat-slept-stop");
+    let mut run = Run::start(&machine);
+    sleeps_past_its_credentials(&machine, &mut run);
+    let reason = I18nCatalog::new(Locale::EnUs).text(Message::AccountUnreachable);
+    // The line over the steps of the turn says what it is at.
+    let says_why = |rt: &Runtime<WindowShell>| {
+        let mut lines =
+            rt.elements().into_iter().filter(|line| line.key.as_ref().is_some_and(|key| key.ends_with(":steps")));
+        lines.any(|line| line.label.as_deref() == Some(reason))
+    };
+    run.wait("the reason", says_why);
+    press(&mut run.rt, STOP);
+    run.wait("the end of the turn", |rt| node(rt, STOP).is_none() && !says_why(rt));
+    machine.gateway.says_next("again");
+    machine.world.clock.advance_millis(31_000);
+    run.wait("the renewal", |_| machine.world.platform.count("POST /auth/token") == 3);
+    assert_eq!(machine.gateway.turns().len(), 1, "the turn that was stopped asks nobody");
+    run.send("and now?", SEND);
+    run.ends_with("again");
     run.quits();
 }
 
@@ -499,11 +685,6 @@ fn an_edited_message_takes_the_place_of_what_followed() {
     run.quits();
 }
 
-/// The text of `key` on screen; empty when it is not there.
-fn text_of(rt: &Runtime<WindowShell>, key: &str) -> String {
-    element(rt, key).and_then(|shown| shown.text).unwrap_or_default()
-}
-
 /// A document goes to the tool of this computer that reads it and a clip is named where it is. Neither is loaded
 /// into the message, however large it is, and the chat shows them by their names.
 #[test]
@@ -517,10 +698,7 @@ fn a_document_and_a_long_clip_are_read_on_this_computer() {
     write(&meeting, b"");
     // More than the engine takes of any one file.
     std::fs::File::options().write(true).open(&meeting).unwrap().set_len(21 * 1024 * 1024).unwrap();
-    for file in [&report, &meeting] {
-        fill(&mut run.rt, ATTACHMENT_INPUT, file.to_str().unwrap());
-        press(&mut run.rt, ATTACH);
-    }
+    run.rt.drop_files(vec![report.clone(), meeting.clone()], None);
     let window = id_of(&run.rt);
     let host = run.host.clone();
     run.wait("the files", |rt| {
@@ -931,9 +1109,9 @@ fn a_chat_is_measured_summed_up_and_written_into_a_file() {
     run.ends_with("the report");
     run.wait("how full it is", |rt| node(rt, CONTEXT_BUTTON).is_some());
     press(&mut run.rt, CONTEXT_BUTTON);
-    let groups = text_of(&run.rt, CONTEXT_GROUPS);
+    let groups = reads(&run.rt, CONTEXT_GROUPS).unwrap();
     assert!(groups.starts_with("Rules and memory  ") && !groups.starts_with("Rules and memory  0"), "{groups}");
-    let sources = text_of(&run.rt, CONTEXT_SOURCES);
+    let sources = reads(&run.rt, CONTEXT_SOURCES).unwrap();
     for rule in ["Code Puppy identity  Rule  ", "Code Puppy response rules  Rule  "] {
         assert!(sources.contains(rule), "{sources}");
     }
@@ -943,23 +1121,34 @@ fn a_chat_is_measured_summed_up_and_written_into_a_file() {
         machine.gateway.says_next(answer);
     }
     press(&mut run.rt, COMPACT);
-    run.wait("why there is none", |rt| shows(rt, UNFIT_SUMMARY) && node(rt, STOP).is_none());
+    let says = |rt: &Runtime<WindowShell>, text: &str| {
+        rt.elements().into_iter().any(|info| info.text.as_deref() == Some(text))
+    };
+    run.wait("why there is none", |rt| says(rt, UNFIT_SUMMARY) && node(rt, STOP).is_none());
     press(&mut run.rt, CONTEXT_BUTTON);
-    let summary = "## Objective\nwhat was said so far";
-    machine.gateway.says_next(summary);
+    machine.gateway.says_next("## Objective\nwhat was said so far");
     press(&mut run.rt, COMPACT);
-    run.wait("the summary", |rt| shows(rt, summary) && node(rt, STOP).is_none());
+    let summed_up = I18nCatalog::new(Locale::EnUs).text(Message::ConversationCompacted);
+    let note = |rt: &Runtime<WindowShell>| {
+        let is_note = |label: Option<&str>| label.is_some_and(|label| label.starts_with(summed_up));
+        rt.elements().into_iter().find(|info| is_note(info.label.as_deref())).and_then(|info| info.key)
+    };
+    run.wait("the summary", |rt| note(rt).is_some() && node(rt, STOP).is_none());
+    let kept = note(&run.rt).unwrap();
+    press(&mut run.rt, &kept);
+    assert!(says(&run.rt, "Objective") && says(&run.rt, "what was said so far"), "a press shows what was kept");
     run.asks("monday", "the slides");
     let turns = told(&machine);
     assert!(turns.last().unwrap().iter().any(|text| text.contains("what was said so far")), "{turns:?}");
 
     press(&mut run.rt, INFO_BUTTON);
-    run.wait("the figures", |rt| text_of(rt, INFO_FIGURES).starts_with("Messages  4\nYour questions  2\n"));
+    let begin = "Messages  4\nYour questions  2\n";
+    run.wait("the figures", |rt| reads(rt, INFO_FIGURES).is_some_and(|figures| figures.starts_with(begin)));
     let place = std::path::Path::new(machine.world.directory().as_str()).join("chat.md");
     press(&mut run.rt, EXPORT_MARKDOWN);
     run.wait("the dialog", |rt| rt.file_dialog().is_some());
     run.rt.resolve_file_dialog(Some(place.clone())).unwrap();
-    run.wait("the file", |rt| node(rt, EXPORTED).is_some());
+    run.wait("the file", |rt| element(rt, EXPORTED).is_some());
     let written = std::fs::read_to_string(place).unwrap();
     let begin = "## 用户\n\nfriday\n\n## 助手\n\nthe report\n\n";
     assert!(written.contains(begin) && written.ends_with("## 助手\n\nthe slides\n"), "{written}");
@@ -978,12 +1167,11 @@ fn an_engine_that_is_gone_in_a_turn_is_replaced_and_the_chat_goes_on() {
     run.asks("the plan", "first");
 
     let held = run.is_answered("a long story", "once upon");
-    run.send("later", "conversation/send-queue");
-    run.wait("the queue", |rt| !entries(rt, QUEUE).is_empty());
+    run.queues("later", &[]);
     run.loses_its_engine();
     drop(held);
     assert_eq!(rows(&run.rt), ["the plan", "first", "a long story", "once upon"]);
-    assert_eq!((run.queued(), told(&machine).len()), (vec![String::from("later")], 2));
+    assert_eq!((waiting(&run.rt), told(&machine).len()), (vec![String::from("later")], 2));
     machine.gateway.says_next("second");
     machine.gateway.says_next("third");
     run.send("what now", SEND);
@@ -995,17 +1183,16 @@ fn an_engine_that_is_gone_in_a_turn_is_replaced_and_the_chat_goes_on() {
     assert_eq!(told(&machine)[2..], [users[..3].to_vec(), users.to_vec()]);
 
     // A command that runs, and one that waits to be allowed.
-    let calls = [("sleep 45; echo done", "conversation/tier-auto"), ("rm notes.txt", "conversation/tier-ask")];
+    let calls = [("sleep 45; echo done", PermissionTier::Auto), ("rm notes.txt", PermissionTier::Ask)];
     for (at, (command, tier)) in calls.into_iter().enumerate() {
-        press(&mut run.rt, TIER_BUTTON);
-        press(&mut run.rt, tier);
+        choose_tier(&mut run.rt, tier);
         let input = serde_json::json!({ "command": command, "description": "of the test" });
         machine.gateway.calls_next(&format!("call_{at}"), "shell", &input);
-        let before = told(&machine).len();
+        let (before, step) = (told(&machine).len(), format!("conversation/item-tool:call_{at}"));
         run.send(command, SEND);
         run.wait("the command", |rt| {
             let asks = element(rt, &card("allow-once")).is_some();
-            told(&machine).len() > before && asks == (at == 1) && drawn(rt).iter().any(|(_, text)| text == "shell")
+            told(&machine).len() > before && asks == (at == 1) && element(rt, &step).is_some()
         });
         run.loses_its_engine();
         assert!(element(&run.rt, &card("allow-once")).is_none(), "{command}");
@@ -1041,7 +1228,7 @@ fn a_run_of_an_automation_ends_with_its_engine_and_says_so() {
     });
     refresh(&mut run.rt);
     let result = text_of(&run.rt, "automation/run-0-result");
-    assert_eq!(result, "The engine ended halfway, so this run wasn’t finished");
+    assert_eq!(result.as_deref(), Some("The engine ended halfway, so this run wasn’t finished"));
     assert_eq!((runs_of(&run.host).len(), told(&machine).len()), (1, 1));
     run.quits();
 }
@@ -1083,8 +1270,9 @@ fn a_command_that_outlives_its_engine_is_unknown_until_somebody_looks() {
     run.send("build it", SEND);
     run.wait("the command", |_| ran(&machine) == "begun\n");
     run.loses_its_engine();
-    let status = |run: &Run| badge(&run.rt, "conversation/item-01:status");
-    let unknown = Some(Message::ConversationToolUnknown.key());
+    unfold_steps(&mut run.rt);
+    let status = |run: &Run| label_of(&run.rt, "conversation/item-tool:call_cut");
+    let unknown = Some(String::from("Run of the test Outcome unknown"));
     assert_eq!(status(&run), unknown, "{:?}", drawn(&run.rt));
     lets_it_end(&machine);
     assert_eq!(told(&machine).len(), 1, "nobody is asked without a press");
@@ -1194,7 +1382,7 @@ fn a_run_that_waited_for_a_command_ends_with_its_engine() {
     run.wait("the end of the run", |rt| polls(rt).is_terminal());
     refresh(&mut run.rt);
     let result = text_of(&run.rt, "automation/run-0-result");
-    assert_eq!(result, "The engine ended halfway, so this run wasn’t finished");
+    assert_eq!(result.as_deref(), Some("The engine ended halfway, so this run wasn’t finished"));
     lets_it_end(&machine);
     assert_eq!((runs_of(&run.host).len(), told(&machine).len(), ran(&machine).as_str()), (1, 2, "begun\nended\n"));
 
@@ -1207,4 +1395,168 @@ fn a_run_that_waited_for_a_command_ends_with_its_engine() {
         runs.len() == 2 && runs.iter().all(|run| run.phase.is_terminal())
     });
     run.quits();
+}
+
+// ── who pays for the work done for a chat ────────────────────────────────────────────────────
+
+/// Where the service of the user is, which only a program that was told of its certificate trusts.
+const LAB: &str = "lab.example.com";
+/// Names the folder with that certificate to the program that runs a case of this part.
+const TRUSTING: &str = "CODEPUPPY_CASE_TRUSTS";
+const OWN_KEY: &str = "sk-own-0001";
+const OWN_MODEL: &str = "own-large";
+const PLATFORM_MODEL: &str = "deepseek-v4-flash";
+
+/// Runs `case` over a computer with the service at [`LAB`], in a program of its own: an engine passes on which
+/// certificates its application was told to trust as it started.
+fn with_a_service(name: &str, case: impl FnOnce(&Machine)) {
+    let Some(folder) = std::env::var_os(TRUSTING) else {
+        let folder = TempRoot::new(&format!("{name}-trust"), BuildChannel::Dev);
+        std::fs::create_dir_all(&folder.path).unwrap();
+        let mut program = Command::new(std::env::current_exe().unwrap());
+        let ended = program
+            .args([name, "--exact", "--nocapture"])
+            .env(TRUSTING, &folder.path)
+            .env("NODE_EXTRA_CA_CERTS", folder.path.join("certificate.pem"))
+            .status();
+        assert!(ended.unwrap().success(), "{name}");
+        return;
+    };
+    let platform = Platform::start();
+    let gateway = Gateway::start(&platform);
+    let place = TempRoot::new(&format!("{name}-folder"), BuildChannel::Dev);
+    std::fs::create_dir_all(&place.path).unwrap();
+    write(&place.path.join("notes.txt"), b"friday\n");
+    let (install, _) = engine_of(&place.path);
+    let service = FarEnd::start(Path::new(&folder), runtime_of(&install), &gateway, &[LAB]);
+    let upstream = ToUpstream::at(service.address);
+    let world =
+        World::among(TempRoot::new(name, BuildChannel::Dev), place, CountingKeys::default(), platform, upstream);
+    let (folder, clock) = (world.folder.path.clone(), world.clock.clone());
+    case(&Machine::behind(gateway, world, &folder, clock, 0));
+}
+
+/// The user is signed in and has a service of their own, which the chat works with.
+fn begins_on_an_own_key(run: &mut Run<'_>) {
+    run.begins();
+    show_providers(&mut run.rt);
+    press(&mut run.rt, "models/providers-add");
+    let other = I18nCatalog::new(Locale::EnUs).text(Message::ProvidersOther);
+    pick_option(&mut run.rt, "models/provider-choice", other);
+    let address = format!("https://{LAB}/v1");
+    for (field, typed) in [("name", "Lab"), ("url", address.as_str()), ("model", OWN_MODEL), ("key", OWN_KEY)] {
+        fill(&mut run.rt, &format!("models/custom-{field}"), typed);
+    }
+    press(&mut run.rt, "models/provider-save");
+    run.wait("the service", |rt| element(rt, "models/provider-dialog").is_none());
+    picks_the_own_model(run);
+}
+
+/// The chat works with the model of the user's own service.
+fn picks_the_own_model(run: &mut Run<'_>) {
+    go(&mut run.rt, Surface::Models);
+    press(&mut run.rt, "models/picker");
+    run.wait("its model", |rt| offers(rt, "models/picker-option-custom", OWN_MODEL).is_some());
+    choose(&mut run.rt, "models/picker-option-custom", OWN_MODEL);
+    go(&mut run.rt, Surface::Conversation);
+}
+
+/// Has the model of a new chat send out the subagent `input` asks for, and waits until everybody is done. Returns who
+/// paid for the requests of the chat, the one for its title among them, and for those of the subagent, each with
+/// the model.
+fn sends_out(run: &mut Run<'_>, input: &Value) -> [Vec<(&'static str, String)>; 2] {
+    let gateway = &run.machine.gateway;
+    let before = gateway.calls();
+    gateway.calls_next("call_sub", "subagent", input);
+    // The chat, its subagent, and the chat once more if it hears of it later than that: who is first is not said.
+    for _ in 0..3 {
+        gateway.says_next("done");
+    }
+    run.send("have somebody look", SEND);
+    let asked = || gateway.all_calls().into_iter().skip(before);
+    run.wait("the report of the subagent", |rt| {
+        asked().map(|call| call.session).collect::<BTreeSet<_>>().len() == 2
+            && drawn(rt).iter().any(|(key, said)| key.ends_with(":body") && said == "Looks")
+    });
+    run.ends_with("done");
+    let session = run.session();
+    let (chat, others): (Vec<_>, Vec<_>) = asked().partition(|call| call.session.as_deref() == Some(session.as_str()));
+    [chat, others].map(|calls| {
+        let of = |call: ModelCall| {
+            let who = if call.bearer.as_deref() == Some(OWN_KEY) { "user" } else { "platform" };
+            (who, call.body["model"].as_str().unwrap().to_owned())
+        };
+        calls.into_iter().map(of).collect()
+    })
+}
+
+/// The model of the chat fills in a model of the platform for the subagent it sends out. The user pays for the chat
+/// with a key of their own, and nobody asked them: the subagent works with the model of the chat, and the
+/// answer says so.
+#[test]
+fn a_model_that_was_not_named_by_the_user_does_not_change_who_pays() {
+    with_a_service("a_model_that_was_not_named_by_the_user_does_not_change_who_pays", |machine| {
+        let mut run = Run::start(machine);
+        begins_on_an_own_key(&mut run);
+        let named = format!("codepuppy/{PLATFORM_MODEL}");
+        let input = json!({ "agent": "general", "description": "Looks", "prompt": "look", "model": named });
+        let [chat, subagent] = sends_out(&mut run, &input);
+        assert!(chat.iter().all(|paid| *paid == ("user", OWN_MODEL.to_owned())), "{chat:?}");
+        assert_eq!(subagent, [("user", OWN_MODEL.to_owned())]);
+        let answered = machine.gateway.turns().iter().flat_map(|turn| turn.texts("tool")).collect::<Vec<_>>();
+        assert!(answered.iter().any(|said| said.contains(&named) && said.contains("lab/own-large")), "{answered:?}");
+        run.quits();
+    });
+}
+
+/// An agent the user wrote a model of the platform into runs with it, whoever pays for the chat.
+#[test]
+fn an_agent_of_the_user_runs_with_the_model_they_gave_it() {
+    with_a_service("an_agent_of_the_user_runs_with_the_model_they_gave_it", |machine| {
+        let agent = json!({
+            "mode": "subagent", "description": "Looks around", "system": "Look around.",
+            "model": format!("codepuppy/{PLATFORM_MODEL}"),
+        });
+        let config = json!({ "agents": { "scout": agent } });
+        write(machine.world.root.compose().layout.path(LayoutKey::Config), config.to_string().as_bytes());
+        let mut run = Run::start(machine);
+        begins_on_an_own_key(&mut run);
+        let input = json!({ "agent": "scout", "description": "Looks", "prompt": "look" });
+        let [chat, subagent] = sends_out(&mut run, &input);
+        assert!(chat.iter().all(|paid| *paid == ("user", OWN_MODEL.to_owned())), "{chat:?}");
+        assert_eq!(subagent, [("platform", PLATFORM_MODEL.to_owned())]);
+        run.quits();
+    });
+}
+
+/// A project the user allowed names a model of the platform for its agents and for the titles of its chats. Neither
+/// moves a chat of the user's own service to the balance of their account.
+#[test]
+fn what_an_allowed_project_names_does_not_change_who_pays() {
+    with_a_service("what_an_allowed_project_names_does_not_change_who_pays", |machine| {
+        let model = format!("codepuppy/{PLATFORM_MODEL}");
+        let translator = json!({ "mode": "subagent", "model": model, "prompt": "Translate." });
+        let ours = json!({ "agent": { "translator": translator, "title": { "model": model } } });
+        let file = machine.world.folder.path.join(".codepuppy/codepuppy.jsonc");
+        write(&file, ours.to_string().as_bytes());
+
+        let mut run = Run::start(machine);
+        begins_on_an_own_key(&mut run);
+        machine.gateway.says_next("hello");
+        run.send("hi", SEND);
+        run.wait("the question about the project", |rt| element(rt, "app/project-trust:allow").is_some());
+        press(&mut run.rt, "app/project-trust:allow");
+        run.wait("the answer", |rt| element(rt, "app/project-trust:allow").is_none());
+        run.ends_with("hello");
+        run.quits();
+
+        let mut run = Run::start(machine);
+        picks_the_own_model(&mut run);
+        let input = json!({ "agent": "translator", "description": "Looks", "prompt": "look" });
+        let [chat, subagent] = sends_out(&mut run, &input);
+        assert!(chat.iter().all(|paid| *paid == ("user", OWN_MODEL.to_owned())), "{chat:?}");
+        assert!(chat.len() >= 3, "one of them asked for the title: {chat:?}");
+        assert_eq!(subagent, [("user", OWN_MODEL.to_owned())]);
+        run.quits();
+    });
 }

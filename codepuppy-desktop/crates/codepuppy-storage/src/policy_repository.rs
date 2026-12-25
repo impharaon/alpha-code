@@ -48,10 +48,25 @@ impl PolicyJsonStores {
         action: &str,
         resource: &str,
     ) -> Result<CapabilityRulesDocument, MutationFailure<StorageFailure>> {
+        self.take_back(|document| document.take_back(partitions, action, resource))
+    }
+
+    /// [`Self::take_back_rule`] for every rule of `partitions` at once.
+    pub fn clear_rules(
+        &self,
+        partitions: &[PolicyPartition],
+    ) -> Result<CapabilityRulesDocument, MutationFailure<StorageFailure>> {
+        self.take_back(|document| document.clear(partitions))
+    }
+
+    /// Has `take` take something out of the document. It says whether anything was in it.
+    fn take_back(
+        &self,
+        take: impl FnOnce(&mut CapabilityRulesDocument) -> bool,
+    ) -> Result<CapabilityRulesDocument, MutationFailure<StorageFailure>> {
         let _changing = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
         let mut document = self.rules().map_err(MutationFailure::definite)?;
-        let written =
-            if document.take_back(partitions, action, resource) { self.commit_rules(&document) } else { Ok(()) };
+        let written = if take(&mut document) { self.commit_rules(&document) } else { Ok(()) };
         match self.rules() {
             Ok(kept) if kept == document => Ok(kept),
             Ok(_) => Err(written.err().unwrap_or(MutationFailure::definite(StorageFailure::Other))),

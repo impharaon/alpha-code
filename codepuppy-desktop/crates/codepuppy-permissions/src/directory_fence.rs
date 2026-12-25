@@ -24,7 +24,8 @@ use crate::rules::{
 };
 use crate::{Admission, DomainError, PermissionsService, Ports, is_persistent};
 
-/// The directory a write targets, as identified when the card was shown.
+/// The directory a write targets, as identified when the card was shown. It may have to be made yet: then it is told
+/// by its path and by the folder it will be made in.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct DirectoryTargetIdentity {
     /// The path as the engine asked for it.
@@ -33,6 +34,7 @@ pub struct DirectoryTargetIdentity {
     pub canonical_dir: CanonicalDirectory,
     pub device_id: u64,
     pub inode_id: u64,
+    pub is_there: bool,
     /// Set by the resolver when the target lies in a location it protects.
     pub is_protected_subpath: bool,
 }
@@ -62,6 +64,7 @@ impl DirectoryTargets {
                 canonical_dir: found.canonical_dir,
                 device_id: found.device_id,
                 inode_id: found.inode_id,
+                is_there: found.is_there,
                 is_protected_subpath: false,
             };
             Some(DirectoryTargetIdentity { is_protected_subpath: protected.protects(&target), ..target })
@@ -108,8 +111,10 @@ impl<'a> IntoIterator for &'a DirectoryTargets {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct DirectoryStat {
     pub canonical_dir: CanonicalDirectory,
+    /// Of the directory, or where it is not there of the nearest one above it that is.
     pub device_id: u64,
     pub inode_id: u64,
+    pub is_there: bool,
 }
 
 impl DirectoryStat {
@@ -137,10 +142,11 @@ pub enum FenceGrantFailure {
 
 /// The fence, the folder-rule store and the file-system identity check.
 pub trait DirectoryApprovalPorts: Send + Sync {
-    /// Resolves and stats the requested path now.
+    /// Resolves and stats the requested path now, also when it is not there yet.
     fn restat(&self, requested_path: &str) -> Result<DirectoryStat, DirectoryStatFailure>;
     /// Advances the Seatbelt / Windows fence by one revision, so that fenced code may write every one of
-    /// `directories`, or none of them.
+    /// `directories`, or none of them. One that is not there is made, unless it lies right in the home: there the
+    /// fenced code makes it, as the folder or the file it is.
     fn grant_fence_directories(
         &self,
         directories: &[CanonicalDirectory],
@@ -252,9 +258,17 @@ impl DirectoryWriteApprovalResult {
     }
 }
 
-fn verify_identity(shown: &DirectoryTargetIdentity, directory: &dyn DirectoryApprovalPorts) -> Result<(), DomainError> {
+fn verify_identity(
+    shown: &DirectoryTargetIdentity,
+    protected: &ProtectedRoots,
+    directory: &dyn DirectoryApprovalPorts,
+) -> Result<(), DomainError> {
     let now = directory.restat(&shown.requested_path).map_err(|_| DomainError::TargetUnavailable)?;
-    if now.canonical_dir != shown.canonical_dir || now.device_id != shown.device_id || now.inode_id != shown.inode_id {
+    // Made since then, by the first try of this very answer or by somebody else, it is the folder the card named. Of the
+    // home only what is new is anybody's to open.
+    let is_made = !shown.is_there && now.is_there && !protected.is_right_in_home(shown.canonical_dir.as_str());
+    let is_same = (now.device_id, now.inode_id, now.is_there) == (shown.device_id, shown.inode_id, shown.is_there);
+    if now.canonical_dir != shown.canonical_dir || !(is_same || is_made) {
         return Err(DomainError::FingerprintMismatch);
     }
     Ok(())
@@ -290,7 +304,7 @@ impl PermissionsService {
         if shown.iter().any(|target| protected.protects(target)) {
             return Err(DomainError::ProtectedTarget);
         }
-        shown.iter().try_for_each(|target| verify_identity(target, directory))?;
+        shown.iter().try_for_each(|target| verify_identity(target, protected, directory))?;
         let (candidate, replaying) = candidate;
         if !replaying {
             let directories = shown.directories();

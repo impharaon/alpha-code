@@ -34,6 +34,7 @@ fn settings() -> SettingsView {
         },
         in_cloud: false,
         is_signed_in: true,
+        is_on_quota: false,
         project: Some(String::from("shop")),
         notify: true,
         limit: Some(choice(&["5 分钟", "10 分钟"], 1)),
@@ -291,7 +292,8 @@ fn a_run_of_the_table_offers_what_can_be_done_with_it() {
     assert_eq!(pressed(&props, "automation/result#1"), [FeatureAction::ShowResult(RunRef::Here(run_id("run_2")))]);
     let made = RunRef::InCloud(CloudJobId::new("job_1").unwrap());
     assert_eq!(pressed(&props, "automation/result#3"), [FeatureAction::ShowResult(made)]);
-    assert_eq!(pressed(&props, "automation/fetch#3"), [FeatureAction::FetchFiles]);
+    let job = CloudJobId::new("job_1").unwrap();
+    assert_eq!(pressed(&props, "automation/fetch#3"), [FeatureAction::FetchFiles(job)]);
     let rt = runtime(view(&props));
     assert!(rt.find("automation/result#0").is_none() && rt.find("automation/result#2").is_none());
     assert!(rt.find("automation/fetch#1").is_none());

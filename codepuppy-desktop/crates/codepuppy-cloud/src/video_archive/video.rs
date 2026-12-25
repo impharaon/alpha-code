@@ -1,15 +1,15 @@
 //! Video understanding recovery (writer `video-cloud-recovery`). An in-flight video job is a
 //! ledgered run carrying its [`VideoSource`]; after a restart it is resumed by
-//! `(AccountEpoch, Sha256Digest, CloudJobId)` instead of being dispatched again. A request whose
+//! `(AccountId, Sha256Digest, CloudJobId)` instead of being dispatched again. A request whose
 //! outcome is unknown is looked up by its request id, never replaced by a new billable request;
 //! only one the cloud confirmed it never received is resent, with the same request id and
-//! idempotency key. Finished transcripts are cached per account epoch by source digest, range and
+//! idempotency key. Finished transcripts are cached per account by source digest, range and
 //! question, so asking the same about the same footage again reuses the answer rather than paying
 //! for it twice, and one account's transcripts are never served to another.
 
 use std::collections::{BTreeMap, VecDeque};
 
-use codepuppy_contracts::entities::{AccountEpoch, CloudJobId, RequestId};
+use codepuppy_contracts::entities::{AccountId, CloudJobId, RequestId};
 use codepuppy_contracts::primitives::Sha256Digest;
 use serde::{Deserialize, Serialize};
 
@@ -175,8 +175,8 @@ pub fn decode_video_result(bytes: &[u8], range: SourceRange) -> Result<VideoTran
     })
 }
 
-/// A cached transcript belongs to the account epoch that paid for it, and to the request it answers.
-type CacheKey = (AccountEpoch, VideoSource, Sha256Digest);
+/// A cached transcript belongs to the account that paid for it, and to the request it answers.
+type CacheKey = (AccountId, VideoSource, Sha256Digest);
 
 /// Video recovery state: the transcript cache. In-flight jobs live in the ledger.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -192,35 +192,29 @@ impl VideoCloudRecovery {
         Self { transcripts: BTreeMap::new(), order: VecDeque::new(), capacity: capacity.max(1) }
     }
 
-    /// The transcript `epoch`'s account paid for, if it is still cached.
-    pub fn cached(&self, epoch: AccountEpoch, source: &VideoSource) -> Option<&VideoTranscript> {
-        self.answer(epoch, source, None)
+    /// The transcript `account` paid for, if it is still cached.
+    pub fn cached(&self, account: &AccountId, source: &VideoSource) -> Option<&VideoTranscript> {
+        self.answer(account, source, None)
     }
 
     /// The transcript for the request whose body has the digest `asked`; for any one without it.
     pub(crate) fn answer(
         &self,
-        epoch: AccountEpoch,
+        account: &AccountId,
         source: &VideoSource,
         asked: Option<Sha256Digest>,
     ) -> Option<&VideoTranscript> {
         let mut kept = self.transcripts.iter();
-        kept.find(|((owner, of, body), _)| (*owner, of) == (epoch, source) && asked.is_none_or(|asked| asked == *body))
+        kept.find(|((owner, of, body), _)| (owner, of) == (account, source) && asked.is_none_or(|asked| asked == *body))
             .map(|(_, transcript)| transcript)
     }
 
-    /// The account changed to `epoch`: transcripts of every other epoch are dropped.
-    pub fn account_changed(&mut self, epoch: AccountEpoch) {
-        self.transcripts.retain(|(owner, ..), _| *owner == epoch);
-        self.order.retain(|(owner, ..)| *owner == epoch);
-    }
-
-    /// Decides how to answer a question about `source` under `epoch`. A ledgered request for the
+    /// Decides how to answer a question of `account` about `source`. A ledgered request for the
     /// same footage is always followed: an accepted job is attached, an unknown outcome is looked
     /// up and a request the cloud never received is resent as it was. Only footage with no run of
     /// this account is dispatched anew.
-    pub fn plan(&self, jobs: &CloudJobService, epoch: AccountEpoch, source: &VideoSource) -> VideoPlan {
-        self.plan_for(jobs, epoch, source, None)
+    pub fn plan(&self, jobs: &CloudJobService, account: &AccountId, source: &VideoSource) -> VideoPlan {
+        self.plan_for(jobs, account, source, None)
     }
 
     /// [`Self::plan`] for the request whose body has the digest `asked`: another question about the
@@ -228,17 +222,17 @@ impl VideoCloudRecovery {
     fn plan_for(
         &self,
         jobs: &CloudJobService,
-        epoch: AccountEpoch,
+        account: &AccountId,
         source: &VideoSource,
         asked: Option<Sha256Digest>,
     ) -> VideoPlan {
-        if let Some(transcript) = self.answer(epoch, source, asked) {
+        if let Some(transcript) = self.answer(account, source, asked) {
             return VideoPlan::UseCached(transcript.clone());
         }
         let runs: Vec<PendingRun> = jobs
             .runs()
             .into_iter()
-            .filter(|run| run.epoch == epoch && run.tool == FirstPartyCloudTool::VideoUnderstand)
+            .filter(|run| run.account == *account && run.tool == FirstPartyCloudTool::VideoUnderstand)
             .filter(|run| run.video.as_ref() == Some(source) && asked.is_none_or(|asked| asked == run.body_digest))
             .collect();
         let accepted = runs.iter().find_map(|run| match &run.state {
@@ -268,11 +262,11 @@ impl VideoCloudRecovery {
         accepted.or_else(unknown).or_else(not_received).unwrap_or(VideoPlan::Dispatch)
     }
 
-    /// Accepted video jobs of `epoch`. Runs of earlier accounts are frozen and never listed.
-    pub fn resumable(&self, jobs: &CloudJobService, epoch: AccountEpoch) -> Vec<ResumableVideoJob> {
+    /// Accepted video jobs of `account`.
+    pub fn resumable(&self, jobs: &CloudJobService, account: &AccountId) -> Vec<ResumableVideoJob> {
         jobs.runs()
             .into_iter()
-            .filter(|run| run.epoch == epoch && run.tool == FirstPartyCloudTool::VideoUnderstand)
+            .filter(|run| run.account == *account && run.tool == FirstPartyCloudTool::VideoUnderstand)
             .filter_map(|run| match (run.state, run.video) {
                 (PendingState::Accepted { job, .. }, Some(source)) => {
                     Some(ResumableVideoJob { request_id: run.request_id, job, source })
@@ -292,24 +286,23 @@ impl VideoCloudRecovery {
         ctx: &CloudContext<'_>,
     ) -> Result<VideoTranscript, DomainError> {
         let run = jobs.runs().into_iter().find(|run| run.job() == Some(job)).ok_or(DomainError::UnknownJob)?;
-        let (epoch, source, asked) = (run.epoch, run.video.ok_or(DomainError::InvalidCall)?, run.body_digest);
+        let (source, asked) = (run.video.ok_or(DomainError::InvalidCall)?, run.body_digest);
         let transcript = decode_video_result(result, source.range)?;
         jobs.settle_job(job, ctx)?;
-        self.keep(epoch, source, asked, transcript.clone());
+        self.keep(&run.account, source, asked, transcript.clone());
         Ok(transcript)
     }
 
-    /// Keeps the transcript `epoch`'s account paid for with the request whose body has the digest
-    /// `asked`.
+    /// Keeps the transcript `account` paid for with the request whose body has the digest `asked`.
     pub(crate) fn keep(
         &mut self,
-        epoch: AccountEpoch,
+        account: &AccountId,
         source: VideoSource,
         asked: Sha256Digest,
         transcript: VideoTranscript,
     ) {
-        let key: CacheKey = (epoch, source, asked);
-        if self.transcripts.insert(key, transcript).is_none() {
+        let key: CacheKey = (account.clone(), source, asked);
+        if self.transcripts.insert(key.clone(), transcript).is_none() {
             self.order.push_back(key);
         }
         while self.order.len() > self.capacity {
@@ -344,12 +337,12 @@ impl CloudJobService {
         planner: &CloudRequestPlanner<'_>,
         ctx: &CloudContext<'_>,
     ) -> Result<VideoAnswer, DomainError> {
-        let question = Question::of(ctx.account.current_epoch(), call).ok_or(DomainError::InvalidCall)?;
-        let Question { epoch, video: source, body_digest: asked } = question;
+        let question = Question::now(call, ctx)?;
+        let Question { account, video: source, body_digest: asked } = &question;
         let upload = call.uploads.iter().find(|upload| upload.digest == source.digest);
         let verified = || upload.ok_or(DomainError::InvalidCall).and_then(|upload| upload.verify(clip));
         self.join(&question, caller, ctx)?;
-        let known = || self.video().plan_for(self, epoch, &source, Some(asked));
+        let known = || self.video().plan_for(self, account, source, Some(*asked));
         let mut plan = known();
         if plan == VideoPlan::Dispatch
             && let Some(job) = self.answered(&question)
@@ -392,14 +385,14 @@ impl CloudJobService {
         })
     }
 
-    /// The answer this account already has to `call`, a video question.
-    pub fn answer_to(&self, epoch: AccountEpoch, call: &CloudToolCall) -> Option<VideoTranscript> {
+    /// The answer `account` already has to `call`, a video question.
+    pub fn answer_to(&self, account: &AccountId, call: &CloudToolCall) -> Option<VideoTranscript> {
         let asked = Sha256Digest::hash_bytes(&call.body);
-        self.video().answer(epoch, call.video.as_ref()?, Some(asked)).cloned()
+        self.video().answer(account, call.video.as_ref()?, Some(asked)).cloned()
     }
 
-    /// The transcript of `source` this account already has.
-    pub fn transcript(&self, epoch: AccountEpoch, source: &VideoSource) -> Option<VideoTranscript> {
-        self.video().cached(epoch, source).cloned()
+    /// The transcript of `source` that `account` already has.
+    pub fn transcript(&self, account: &AccountId, source: &VideoSource) -> Option<VideoTranscript> {
+        self.video().cached(account, source).cloned()
     }
 }

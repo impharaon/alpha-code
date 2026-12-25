@@ -14,6 +14,7 @@ use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_contracts::settings::SettingsAuthority;
 use codepuppy_session::DraftKey;
 use codepuppy_session::composer::Offer;
+use codepuppy_settings::DocumentState;
 use codepuppy_ui::{Column, Columns, DesktopTheme, Locale, Node, ThemeChoice};
 use codepuppy_workspace::DeepLinkRoute;
 use feature_customization::{PageDialog, Shown};
@@ -24,6 +25,7 @@ use feature_settings::ProblemView;
 use crate::application::approval_desk::PresentedApproval;
 use crate::application::approvals::SavedRules;
 use crate::application::pages::Place;
+use crate::application::tool_rules::RulesOf;
 use crate::application::{HostError, WindowParts, WorkspacePart};
 use crate::bindings::sidebar::Sidebar;
 use crate::bindings::{dialog, palette};
@@ -42,7 +44,17 @@ pub struct WindowSummary {
     /// What the window was switched to for now; without it the window follows the settings.
     pub theme: Option<ThemeChoice>,
     pub locale: Locale,
+    /// The list of the models is open on their page, which keeps it while the window is elsewhere.
     pub picker_open: bool,
+    /// The same list is open over the composer, until the window leaves the chat.
+    pub composer_picker_open: bool,
+}
+
+impl WindowSummary {
+    /// Whether the list of the models is open on the page the window shows.
+    pub fn picks_model(&self) -> bool {
+        if self.surface == Surface::Conversation { self.composer_picker_open } else { self.picker_open }
+    }
 }
 
 /// The workspace page a window drew. A press on it means the rows and terminals drawn here, whatever
@@ -58,6 +70,8 @@ pub struct PresentedWorkspace {
 /// shown in detail. It means the entry drawn there, whatever another window changed since.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PresentedPage {
+    /// The page of a chat, or the first one.
+    Conversation(Box<feature_conversation::ViewProps>),
     Settings(Box<PresentedSettings>),
     /// The page of the models with the picker.
     Models(Box<feature_models::ViewProps>),
@@ -68,6 +82,10 @@ pub enum PresentedPage {
 }
 
 impl PresentedPage {
+    pub(crate) fn conversation(&self) -> Option<&feature_conversation::ViewProps> {
+        if let Self::Conversation(page) = self { Some(page) } else { None }
+    }
+
     pub(crate) fn settings(&self) -> Option<&PresentedSettings> {
         if let Self::Settings(page) = self { Some(page) } else { None }
     }
@@ -90,6 +108,8 @@ impl PresentedPage {
 pub struct PresentedSettings {
     /// The rules it listed, with where they are saved; `None` until they were read.
     pub(crate) rules: Option<SavedRules>,
+    /// Whose rules of the tools it showed.
+    pub(crate) tools: Option<RulesOf>,
     pub props: feature_settings::ViewProps,
 }
 
@@ -101,6 +121,8 @@ pub struct Presented {
     pub system_dark: bool,
     /// The settings authority the window showed: its edit base.
     pub settings: Option<SettingsAuthority>,
+    /// What the document of the settings was then.
+    pub document: DocumentState,
     /// The account epoch the window showed; its account presses carry it, so a press in a window
     /// still showing an earlier account is dropped.
     pub account_epoch: AccountEpoch,
@@ -112,8 +134,6 @@ pub struct Presented {
     pub approval: Option<PresentedApproval>,
     /// The question the window drew, if any: its card settles exactly this one.
     pub elicitation: Option<ElicitationRequestId>,
-    /// The past chats the window listed: a press finds its chat by position.
-    pub chats: Option<Vec<feature_conversation::ChatView>>,
     /// The draft of the chat the window was in: a notice about a message that went nowhere was of that chat.
     pub draft: Option<DraftKey>,
     /// Where the entries of the sidebar led.
@@ -198,6 +218,8 @@ pub(crate) enum PageTextField {
     ChatName,
     /// The search over everything.
     Palette,
+    /// The search of the tools in the settings.
+    ToolSearch,
 }
 
 impl PageTextField {
@@ -219,6 +241,7 @@ impl PageTextField {
             Self::Builtin => feature_customization::BUILTIN_TEXT_KEY,
             Self::ChatName => dialog::NAME_KEY,
             Self::Palette => palette::PALETTE,
+            Self::ToolSearch => feature_settings::tool_rules::TOOL_SEARCH,
         }
     }
 
@@ -372,6 +395,8 @@ impl WindowState {
             }
             Surface::Conversation => (key == feature_conversation::ATTACHMENT_INPUT)
                 .then_some((PageTextField::Attachment, self.parts.conversation().attachment_input())),
+            Surface::Settings => (key == feature_settings::tool_rules::TOOL_SEARCH)
+                .then_some((PageTextField::ToolSearch, self.parts.tool_rules().query())),
             Surface::Customization => match key {
                 feature_customization::IMPORT_INPUT_KEY => {
                     Some((PageTextField::Import, self.parts.extensions().import_input()))
@@ -384,7 +409,7 @@ impl WindowState {
                 }
                 _ => None,
             },
-            Surface::Automations | Surface::Settings | Surface::Account => None,
+            Surface::Automations | Surface::Account => None,
         }
     }
 
@@ -557,10 +582,13 @@ impl WindowManager {
         }
     }
 
-    /// The model picker of `window` is open, or not.
+    /// The list of the models is open on the page `window` shows, or not.
     pub(crate) fn show_picker(&mut self, window: WindowId, is_open: bool) {
-        if let Some(state) = self.windows.get_mut(&window) {
-            state.summary.picker_open = is_open;
+        let Some(summary) = self.windows.get_mut(&window).map(|state| &mut state.summary) else { return };
+        if summary.surface == Surface::Conversation {
+            summary.composer_picker_open = is_open;
+        } else {
+            summary.picker_open = is_open;
         }
     }
 

@@ -37,7 +37,7 @@ use codepuppy_storage::{
     AppStateFileStore, ApprovalDecisionJournalStore, AutomationsFileStore, CapabilityConfigFileStore,
     CloudStateFileStore, CredentialFileStore, CredentialSealer, CustomProvidersFileStore, DataRootWiper,
     EngineInputFiles, EngineStorageError, ExtensionRuntimeSnapshotStore, MemoryFileStore, PackagesDb, PackagesDbError,
-    PolicyJsonStores, ProjectsFileStore, SettingsFileStore, UnavailableSealer, UnsentTextsFileStore,
+    PolicyJsonStores, ProjectsFileStore, SettingsFileStore, UnavailableSealer, UnsavedFilesStore, UnsentTextsFileStore,
     WorkspaceFileStore, WriteHardening, data_root_memory_dir, resolve_data_layout,
 };
 use codepuppy_ui::Locale;
@@ -66,6 +66,7 @@ pub mod local;
 mod local_reach;
 mod login_shell;
 pub mod managed_engine;
+pub mod own_tools;
 mod package_commands;
 mod pinned_files;
 pub mod production;
@@ -174,6 +175,7 @@ pub struct Composition {
     pub cloud_state: CloudStateFileStore,
     /// What was typed in the chats and not sent.
     pub unsent_texts: UnsentTextsFileStore,
+    pub unsaved_files: UnsavedFilesStore,
     /// The write-ahead record of approval decisions whose engine reply is not yet confirmed.
     pub approval_journal: ApprovalDecisionJournalStore,
     /// How every store of this data root restricts and syncs its files; the extensions ledger
@@ -222,6 +224,7 @@ pub fn compose_with_sealer(
     let automations = AutomationsFileStore::new(&resolved, hardening.clone());
     let cloud_state = CloudStateFileStore::new(&resolved, hardening.clone());
     let unsent_texts = UnsentTextsFileStore::new(&resolved, hardening.clone());
+    let unsaved_files = UnsavedFilesStore::new(&resolved, hardening.clone());
     let approval_journal = ApprovalDecisionJournalStore::new(&resolved, hardening.clone());
     Ok(Composition {
         layout: resolved,
@@ -242,6 +245,7 @@ pub fn compose_with_sealer(
         automations,
         cloud_state,
         unsent_texts,
+        unsaved_files,
         approval_journal,
         hardening: Hardening(hardening),
     })
@@ -334,6 +338,7 @@ impl Composition {
         });
         let egress_desk = egress.as_ref().and_then(|egress| egress.desk());
         let engines = engine.clone();
+        let own_tools = system.own_tools.clone();
         let projects = UserProjects::new(self.projects.clone(), self.protected_roots());
         let parts = HostParts {
             settings: settings.unwrap_or_else(|| Box::new(self.settings.clone())),
@@ -388,8 +393,11 @@ impl Composition {
             roots,
             cloud_state: Arc::new(self.cloud_state.clone()),
             unsent_texts: self.unsent_texts.clone(),
+            unsaved_files: self.unsaved_files.clone(),
         };
         let host = DesktopHost::assemble(parts, config);
+        // Before any chat is read: whose a call was is decided when it is first heard of.
+        host.set_trusted_tool_bindings(own_tools);
         host.connect_capability_editor(self.capability_service());
         if let Some(engines) = engines {
             engines.open_projects(projects);
@@ -673,6 +681,7 @@ pub(crate) struct HostParts {
     pub automations: Box<dyn codepuppy_automation::AutomationStoragePort>,
     pub cloud_state: Arc<dyn codepuppy_cloud::CloudStoragePorts>,
     pub unsent_texts: UnsentTextsFileStore,
+    pub unsaved_files: UnsavedFilesStore,
     /// The write-ahead record of approval decisions whose reply is unconfirmed.
     pub approval_journal: ApprovalDecisionJournalStore,
     /// Names the locations no directory-write approval may reach: the data root itself.

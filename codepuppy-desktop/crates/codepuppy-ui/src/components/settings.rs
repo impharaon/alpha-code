@@ -3,14 +3,14 @@
 
 use rune::{El, LiveRegion, col, row};
 
-use super::draw::{Draw, outlined, raised, wrapping_row};
+use super::draw::{Draw, raised_clipped, wrapping_row};
 use super::layout::{TextSize, Weight};
 use super::{
     Button, ChoiceLabel, Component, Fact, Node, NodeKey, OptionalLabel, Part, Places, Role, Switch, UiIntent, Width,
 };
 use crate::i18n::Message;
 use crate::icons::{IconName, icon};
-use crate::tokens::{leading, radius};
+use crate::tokens::leading;
 
 /// What a [`SettingGroup`] holds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -87,13 +87,7 @@ impl Part for SettingGroup {
                 row().items_center().gap(8.0).flex_wrap().max_w_full().children(draw.nodes(self.places.at(1)));
             wrapping_row().gap(8.0).pl(4.0).pb(8.0).child(words).child(actions)
         });
-        let card = |card: El| {
-            // The line has a place of its own around what is in the card, and what cuts that off at the corners
-            // would cut the shadow off as well.
-            let inside = card.radius(radius::LG - 1.0).clip_rounded(radius::LG - 1.0);
-            let card = col().px(1.0).py(1.0).radius(radius::LG).fill(palette.panel_background.color()).child(inside);
-            outlined(raised(card, draw.theme.shadows.xs), palette.border)
-        };
+        let card = |card: El| raised_clipped(card, palette, draw.theme.shadows.xs);
         let body = match self.body {
             SettingGroupBody::Rows => {
                 let rows = draw.nodes(children).into_iter().enumerate().map(|(index, line)| {
@@ -145,7 +139,7 @@ pub struct SettingRow {
     pub is_alert: bool,
     pub is_nested: bool,
     pub is_compact: bool,
-    pub places: Places<3>,
+    pub places: Places<4>,
 }
 
 impl SettingRow {
@@ -211,6 +205,8 @@ impl SettingRow {
         fn badge => 1;
         /// The control at the right.
         fn control => 2;
+        /// What stands under the description: a second line, how far something got.
+        fn below => 3;
     }
 
     /// How the last change went, for the right side.
@@ -291,7 +287,9 @@ impl Part for SettingRow {
             let words = draw.words(draw.say(words), TextSize::Caption, Weight::Regular, palette.text_muted);
             words.font(style.lh(style.size * leading::SNUG)).mt(2.0)
         });
-        let words = draw.beside_buttons(col()).child(title).children(description);
+        let below = self.places.at(3);
+        let below = (!below.is_empty()).then(|| col().w_full().mt(4.0).children(draw.nodes(below)));
+        let words = draw.beside_buttons(col()).child(title).children(description).children(below);
         let retry = self.retry.filter(|_| self.status == SaveStatus::Error).map(|retry| {
             let button = Button::new(format!("{}:retry", self.key), Message::CommonRetry).xs().icon(IconName::Refresh);
             button.drawn(draw, Some(draw.press(retry)))

@@ -44,13 +44,14 @@ pub(crate) fn account(value: &str) -> AccountId {
     AccountId::new(value).unwrap()
 }
 
-/// A complete issued bundle whose raw values all start with `tag` so leaks are easy to spot.
+/// A complete bundle issued at `T0` whose raw values all start with `tag` so leaks are easy to spot.
 pub(crate) fn issued(tag: &str, expires_at: UtcTimestamp, archive: bool) -> IssuedCredentials {
     let platform: BTreeMap<_, _> = PlatformPurposeScope::ROUTE_BUNDLE
         .into_iter()
         .map(|scope| (scope, AccessToken::new(secret(&format!("{tag}-{}", scope.wire())), expires_at).unwrap()))
         .collect();
     IssuedCredentials {
+        issued_at: at(0),
         platform,
         archive: archive.then(|| AccessToken::new(secret(&format!("{tag}-archive")), expires_at).unwrap()),
         refresh_token: secret(&format!("{tag}-refresh")),

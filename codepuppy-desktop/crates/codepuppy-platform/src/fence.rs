@@ -9,7 +9,7 @@
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use codepuppy_contracts::entities::CanonicalDirectory;
 use codepuppy_contracts::primitives::Sha256Digest;
@@ -61,6 +61,37 @@ pub fn real_path(path: &str) -> Option<String> {
     let rest = path.strip_prefix(known).ok()?;
     let real = if rest.as_os_str().is_empty() { real } else { real.join(rest) };
     real.to_str().map(str::to_owned)
+}
+
+/// Every path a fence comes by on the way to `path`: at each link that leads there, which another could be put in the
+/// place of, and last where it really is ([`real_path`]).
+pub fn led_through(path: &str) -> Vec<String> {
+    /// As many as the system follows.
+    const LINKS: usize = 32;
+    // The names still to go, the next one last.
+    let names = |path: &Path| -> Vec<OsString> {
+        let named = path.components().filter(|part| matches!(part, Component::Normal(_) | Component::ParentDir));
+        named.rev().map(|part| part.as_os_str().to_owned()).collect()
+    };
+    let (mut led, mut at, mut rest) = (Vec::new(), PathBuf::from("/"), names(Path::new(path)));
+    while let Some(name) = rest.pop() {
+        if name == ".." {
+            at.pop();
+            continue;
+        }
+        at.push(name);
+        let Some(target) = std::fs::read_link(&at).ok().filter(|_| led.len() < LINKS) else { continue };
+        let is_plain = rest.iter().all(|name| name != "..");
+        let through = if is_plain { rest.iter().rev().fold(at.clone(), |at, name| at.join(name)) } else { at.clone() };
+        led.extend(through.into_os_string().into_string());
+        at.pop();
+        if target.is_absolute() {
+            at = PathBuf::from("/");
+        }
+        rest.extend(names(&target));
+    }
+    led.extend(real_path(path));
+    led
 }
 
 /// Whether anything goes by the name `path` now, a link that leads nowhere included.
@@ -124,6 +155,15 @@ pub struct FencePolicySpec {
     pub unix_sockets: Vec<String>,
     /// Lets office programs listen where they have to.
     pub office_sockets: Option<OfficeSockets>,
+}
+
+impl FencePolicySpec {
+    /// What whoever runs in this fence writes, for whoever has to say so: every folder, its own among them, and the
+    /// places beside them. What is protected stays closed in all of it.
+    pub fn into_writes(self) -> (Vec<CanonicalDirectory>, Vec<OpenPlace>) {
+        let own = self.engine_storage.into_iter().chain([self.scratch]);
+        (self.writable_roots.into_iter().chain(own).collect(), self.free_places)
+    }
 }
 
 /// Which input a compile error refers to.
@@ -536,6 +576,23 @@ mod tests {
 
     fn position(text: &str, needle: &str) -> usize {
         text.find(needle).unwrap_or_else(|| panic!("missing {needle:?} in\n{text}"))
+    }
+
+    /// What the engine is told of where it may write is what its profile opens, no more and no less.
+    #[test]
+    fn a_fence_says_every_place_its_profile_opens() {
+        let mut input = spec();
+        input.writable_roots.push(dir("/private/tmp"));
+        input.free_places = vec![OpenPlace::Folder("/Users/a/.npm".into()), OpenPlace::File("/Users/a/.npmrc".into())];
+        let text = compile_seatbelt_profile(&input).unwrap().text;
+        let open = &text[position(&text, "(allow file-write*\n")..position(&text, "  (literal \"/dev/null\")")];
+        let mut opened: Vec<_> = open.lines().skip(1).map(|line| line.trim().to_owned()).collect();
+        let (writable, free) = input.into_writes();
+        let folders = writable.iter().map(|folder| format!("(subpath \"{}\")", folder.as_str()));
+        let mut said: Vec<_> = folders.chain(free.iter().map(place_rule)).collect();
+        opened.sort_unstable();
+        said.sort_unstable();
+        assert_eq!(said, opened);
     }
 
     #[test]

@@ -3,7 +3,6 @@
 //! place that has something and needs no change for it (`apps/desktop/README.md`).
 
 use codepuppy_ui::components::Stack;
-use feature_conversation::SubmissionState;
 
 use super::*;
 use crate::bindings::dialog::{self as dialog_binding, DialogPress};
@@ -79,7 +78,7 @@ impl HostCore {
                 let catalog = codepuppy_ui::I18nCatalog::new(state.summary.locale);
                 failure.map(|failure| status_binding::view(&failure, &catalog))
             }
-            Place::Toasts => drawing.state.parts.shell().toast().map(status_binding::toasts),
+            Place::Toasts => drawing.state.parts.shell().toast().cloned().map(status_binding::toasts),
             Place::Dialog => {
                 let catalog = codepuppy_ui::I18nCatalog::new(drawing.state.summary.locale);
                 let parts = &drawing.state.parts;
@@ -103,9 +102,10 @@ impl HostCore {
                 let news = || Some(updates_binding::news(self.system.news().offered()?, &catalog));
                 let update = updates_binding::update(updates, listens, &catalog).or_else(news);
                 let problems = problems_binding::title_bar(drawing.problems, &catalog);
+                let chat = drawing.page.and_then(PresentedPage::conversation).and_then(feature_conversation::tools);
                 // The problems keep a little away from what comes after them, and so does the list that hangs there.
-                let end = if problems.is_some() { 4 } else { 0 };
-                let tools: Vec<Node> = update.into_iter().chain(problems).collect();
+                let end = if problems.is_some() && chat.is_none() { 4 } else { 0 };
+                let tools: Vec<Node> = update.into_iter().chain(problems).chain(chat).collect();
                 let row = Stack::row("app/tools").gap(8).one_line().padding([0, end, 0, 0]);
                 (!tools.is_empty()).then(|| row.children(tools).into())
             }
@@ -117,18 +117,7 @@ impl HostCore {
         let Drawing { window, state, page, .. } = *drawing;
         Some(match surface {
             Surface::Conversation if state.misses_chat() => gone::view(),
-            Surface::Conversation => {
-                let props = self.conversation_props(window, state);
-                let is_home = props.session.is_none()
-                    && props.total_rows == 0
-                    && matches!(props.submission, SubmissionState::Idle | SubmissionState::Refused);
-                let page = feature_conversation::view(&props);
-                if !is_home {
-                    return Some(page);
-                }
-                let page = status_binding::greeted(page);
-                if self.settings.is_configuration_broken() { status_binding::unconfigured(page) } else { page }
-            }
+            Surface::Conversation => feature_conversation::view(page?.conversation()?),
             Surface::Models => match page? {
                 PresentedPage::Providers(props) => feature_models::providers::view(props),
                 page => feature_models::view(page.models()?),
@@ -199,12 +188,13 @@ impl DesktopHost {
             Place::Account => self.account_menu_intent(window, intent),
             Place::Tools => match problems_binding::press(intent) {
                 Some(index) => self.solve_listed(window, index),
-                None => self.update_intent(window, intent),
+                None if updates_binding::press(intent).is_some() => self.update_intent(window, intent),
+                None => self.take_on_page(window, surface, intent),
             },
             Place::Dialog if updates_binding::press(intent).is_some() => self.update_intent(window, intent),
             Place::Dialog if about_binding::leaves(intent) => self.core.borrow_mut().show_about(window, false),
-            Place::Dialog if let Some(decision) = project_trust_binding::press(intent) => {
-                self.core.borrow_mut().answer_project_question(window, decision)
+            Place::Dialog if let Some(answer) = project_trust_binding::press(intent) => {
+                self.core.borrow_mut().answer_project_question(window, answer)
             }
             Place::Dialog => match dialog_binding::press(intent) {
                 Some(DialogPress::Confirm) => self.core.borrow_mut().answer_dialog(window),
@@ -237,9 +227,6 @@ impl DesktopHost {
     /// Takes a press on the page `surface`.
     fn take_on_page(&self, window: WindowId, surface: Surface, intent: UiIntent) -> Result<(), HostError> {
         match surface {
-            Surface::Conversation if intent == UiIntent::Command(status_binding::OPEN_CONFIGURATION) => {
-                self.core.borrow_mut().open_configuration(window)
-            }
             Surface::Conversation if gone::is_of(&intent) => self.gone_intent(window, intent),
             Surface::Conversation => self.conversation_intent(window, intent),
             Surface::Models => self.models_intent(window, intent),

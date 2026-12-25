@@ -640,3 +640,30 @@ fn an_edit_that_cannot_be_made_is_refused_before_the_document_is_touched() {
     };
     assert_eq!(code(service.edit_ui(Some(&base), conflicting)), SettingsWriteError::RevisionConflict);
 }
+
+/// Of the changes a window makes before it is shown the first one each is made to the one before, so the last one
+/// holds. What another window was shown is what it was.
+#[test]
+fn a_window_goes_on_from_its_own_last_change_until_it_is_shown_it() {
+    let settings = service(Memory::with(EXAMPLE));
+    let [window, other] = [1, 2].map(WindowId::new);
+    let shown = settings.read_ui().unwrap();
+    let edit = |window, size| {
+        let larger = |ui: &mut CodePuppySettings| {
+            ui.appearance.font_size = size;
+            true
+        };
+        settings.shown_to(window, Some(shown.clone())).edit_ui(larger).map_err(|refused| refused.code)
+    };
+    let stored = || settings.read_ui().unwrap().value.appearance.font_size;
+    edit(window, 16).unwrap();
+    edit(window, 17).unwrap();
+    assert_eq!(edit(other, 18), Err(SettingsWriteError::RevisionConflict));
+    assert_eq!(stored(), 17);
+
+    // What it was shown is what is stored once more, as after a clear: its own changes are gone.
+    *settings.ports.file.lock().unwrap() = Some(EXAMPLE.as_bytes().to_vec());
+    settings.reload().unwrap();
+    edit(window, 18).unwrap();
+    assert_eq!(stored(), 18);
+}

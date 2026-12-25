@@ -16,6 +16,7 @@ use super::pages::Place;
 use super::receipts::{Job, Settle};
 use super::use_cases::WindowPart;
 use super::*;
+use crate::bindings::components::command_line_view;
 use crate::shell::{Placed, SystemAsk};
 
 pub mod alerts;
@@ -51,6 +52,8 @@ pub struct SystemPorts {
     pub licences: Option<PathBuf>,
     /// The command in a terminal, on a system that has one.
     pub command_line: Option<Arc<dyn CommandLinePort>>,
+    /// The tools that come with it. Without them every tool but the engine's own is shown as someone else's.
+    pub own_tools: TrustedBindingSet,
 }
 
 impl Default for SystemPorts {
@@ -65,6 +68,7 @@ impl Default for SystemPorts {
             relaunch: None,
             licences: None,
             command_line: None,
+            own_tools: TrustedBindingSet::default(),
         }
     }
 }
@@ -156,6 +160,8 @@ pub(super) enum SystemEffect {
     Done(WindowId, Message),
     /// The chats were copied to this file.
     BackedUp(PathBuf),
+    /// The installation of the command in a terminal ended, which the window asked for.
+    CommandLineInstalled(WindowId),
 }
 
 impl SystemScope {
@@ -165,7 +171,8 @@ impl SystemScope {
         files: Option<Arc<dyn SystemFilesPort>>,
         app_state: AppStateFileStore,
     ) -> Self {
-        let SystemPorts { version, changelog, updates, logs, chats, relaunch, licences, command_line } = ports;
+        let SystemPorts { version, changelog, updates, logs, chats, relaunch, licences, command_line, own_tools: _ } =
+            ports;
         Self {
             updates: Updates::new(updates),
             alerts: Alerts::default(),
@@ -188,6 +195,10 @@ impl HostCore {
             SystemEffect::Ask(window, ask) => self.windows.ask_system(window, ask),
             SystemEffect::Done(window, what) => self.say_done(window, what),
             SystemEffect::BackedUp(copy) => self.chats_backed_up(&copy),
+            SystemEffect::CommandLineInstalled(window) => {
+                let entry = self.system.command_line().cloned();
+                self.say_of_component(window, |say| command_line_view(entry.as_ref(), say));
+            }
         }
         Ok(())
     }

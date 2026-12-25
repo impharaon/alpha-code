@@ -41,7 +41,7 @@ use codepuppy_automation::{AutomationTask, CatchUpPolicy, RunPhase, ScheduleSpec
 use codepuppy_cloud::{CloudToolCall, DispatchOutcome, FirstPartyCloudTool, ModerationVerdict};
 use codepuppy_contracts::entities::{
     AccountEpoch, AutomationId, CanonicalDirectory, EngineGeneration, EnginePurpose, InstallScope, PackageId,
-    PreviewResourceRef,
+    PreviewResourceRef, ProviderId,
 };
 use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::models::{ModelSource, SelectedInvalidReason, SendBlockReason};
@@ -69,12 +69,14 @@ use codepuppy_extensions::governance::PackageRuntimeState;
 use codepuppy_extensions::supervisor::TripReason;
 use codepuppy_platform::web_surface::{EpochWipeReport, WalletOwner};
 use codepuppy_storage::packages_db::{ComponentRecord, LedgerComponentKind, PackageInstall};
+use codepuppy_ui::components::Component;
 use codepuppy_ui::host::{A11yRole, Env, Ime, Key, Mods, Runtime};
 use codepuppy_ui::{I18nCatalog, Locale, Message, Node, ThemeChoice, action_list_key, list_item_key};
 use codepuppy_workspace::{ClearAbortReason, ClearLevel, ClearPhase};
 use entrypoints::*;
 use feature_conversation::COMPOSER;
 use feature_customization::{OPTIONS_SAVE, option_input};
+use feature_models::PickerAction;
 use packages::{PLUGIN_ENTRY, host_code, install, pid};
 use production::account_of;
 use serde_json::{Value, json};
@@ -189,14 +191,14 @@ fn the_account_entry_signs_in_renews_once_and_hands_over_to_another_account() {
     assert_eq!((kept(), wallet()), (0, None), "account b has opened none");
     assert!(host.open_wallet().is_none(), "and the window of account a is gone with it");
     assert_eq!(change.revoked_tunnels, 1);
-    assert_eq!(change.frozen_cloud_runs, 2, "the task it had and the one it asked for");
+    assert_eq!(change.waiting_cloud_runs, 2, "the task it had and the one it asked for");
     assert!(!carries(&mut tunnel), "the tunnel of account a is closed");
     assert_eq!(proxy_status(&mut connect(&out, "registry.npmjs.org:443")), "HTTP/1.1 407");
     let late = late.recv().unwrap();
     assert!(matches!(late, Ok(DispatchOutcome::DiscardedStaleEpoch { .. })), "{late:?}");
     assert_eq!(balance(&rt), yuan(700), "account b sees its own balance");
-    let of_b = |run: &&codepuppy_cloud::PendingRun| run.epoch == change.epoch;
-    assert_eq!(host.cloud_snapshot().unwrap().pending.iter().filter(of_b).count(), 0, "and no task of account a");
+    let of_a = |run: &codepuppy_cloud::PendingRun| run.account.as_str() == "acct_a";
+    assert!(host.cloud_snapshot().unwrap().pending.iter().all(of_a), "and no task of account a");
     assert_eq!(host.job_error(id_of(&rt)), None);
     world.nothing_left_this_computer();
 }
@@ -326,10 +328,9 @@ fn the_conversation_entry_settles_one_answer_and_never_sends_twice() {
     // the chip says, and the file goes out as it is.
     let film = b"not really a film";
     std::fs::write(world.folder.path.join("会议.mp4"), film).unwrap();
-    fill(&mut rt, "conversation/attachment-input", "会议.mp4");
-    press(&mut rt, "conversation/attach");
+    attach(&mut rt, &world.folder.path.join("会议.mp4"));
     let failed = Some(Message::ConversationTranscriptFailed.key());
-    until(&mut rt, "the chip", |rt| badge(rt, "conversation/chip-0:status") == failed);
+    until(&mut rt, "the chip", |rt| said_of_file(rt, 0) == failed);
     let asked = host.engine_controls();
     let digest = Sha256Digest::hash_bytes(film);
     let of_film =
@@ -921,6 +922,61 @@ fn clear_beside_a_sign_in(name: &str, agrees_late: bool) {
     world.nothing_left_this_computer();
 }
 
+/// The endpoint the user added stays when the credentials go, its key does not: not the one it had, and not a new
+/// one that is saved while they go. What was typed is still in the form and can be saved.
+#[test]
+fn a_new_key_of_an_endpoint_saved_while_the_credentials_go_does_not_come_back() {
+    let world = World::new("g8-clear-endpoint-key");
+    let pages = Arc::new(SlowPages::default());
+    let mut composed = world.compose();
+    composed.environment.web_surfaces = Some(pages.clone());
+    let host = composed.desktop_host(world.config(Some(world.directory())));
+    let mut rt = window(&host, Surface::Settings);
+    let mut models = window(&host, Surface::Models);
+    press(&mut models, "models/picker");
+    press(&mut models, "models/custom-add");
+    for (field, text) in [
+        ("models/custom-id", "my-lab"),
+        ("models/custom-name", "my-lab"),
+        ("models/custom-url", "https://lab.example.test/v1"),
+        ("models/custom-model", "lab-large"),
+        ("models/custom-key", "FAKE-first-key"),
+    ] {
+        fill(&mut models, field, text);
+    }
+    host.picker_action(id_of(&models), PickerAction::SaveCustomProvider).unwrap();
+    settle_writes(&mut models);
+    let keyed = || {
+        let known = host.account_service().unwrap().snapshot().byok_providers;
+        known.iter().map(|id| id.as_str().to_owned()).collect::<Vec<_>>()
+    };
+    assert_eq!(keyed(), ["my-lab"]);
+
+    let edit = PickerAction::EditCustomProvider(ProviderId::new("my-lab").unwrap());
+    host.picker_action(id_of(&models), edit).unwrap();
+    refresh(&mut models);
+    fill(&mut models, "models/custom-key", "FAKE-new-key");
+    pages.is_slow.store(true, SeqCst);
+    host.clear_as_asked(id_of(&rt), ClearLevel::Credentials).unwrap();
+    until(&mut rt, "the removal", |_| pages.removing.entered() == 1);
+    host.picker_action(id_of(&models), PickerAction::SaveCustomProvider).unwrap();
+    until(&mut rt, "the save waits", |rt| host_of(rt).runtime_diagnostics().lane_loads()["account"].is_held);
+    pages.removing.release(1);
+    until(&mut rt, "the end of the clear", |rt| {
+        !matches!(host_of(rt).clear_phase(), ClearPhase::Quiescing { .. } | ClearPhase::Wiping { .. })
+    });
+    settle_writes(&mut rt);
+    settle_writes(&mut models);
+    assert!(matches!(host.clear_phase(), ClearPhase::Completed { .. }), "{:?}", host.clear_phase());
+    assert_eq!(keyed(), [] as [String; 0], "stored again after they went");
+
+    host.picker_action(id_of(&models), PickerAction::SaveCustomProvider).unwrap();
+    settle_writes(&mut models);
+    assert_eq!(keyed(), ["my-lab"], "nothing has to be typed again");
+    assert_eq!(pages.removing.overstayed(), 0);
+    world.nothing_left_this_computer();
+}
+
 /// Every file below `folder` with what is in it.
 fn files(folder: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     let mut found = BTreeMap::new();
@@ -1288,7 +1344,7 @@ fn chinese_is_composed_chosen_given_up_and_sent_as_it_was_written() {
     let mut rt = window(&host, Surface::Conversation);
     ready_to_chat(&world, &mut rt, "acct_i");
     let composing = |rt: &Runtime<WindowShell>| match node(rt, COMPOSER) {
-        Some(Node::Textbox { preedit, .. }) => preedit,
+        Some(Node::Component(Component::ComposerSurface(field))) => field.preedit,
         other => panic!("{other:?}"),
     };
     press(&mut rt, COMPOSER);

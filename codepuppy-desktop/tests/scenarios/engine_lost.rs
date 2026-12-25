@@ -24,12 +24,13 @@ use std::sync::Arc;
 
 use codepuppy_contracts::runtime::ActivationReason;
 use codepuppy_desktop::application::system::diagnosis::EngineRestart;
+use codepuppy_desktop::bindings::sidebar::NEW_CHAT_KEY;
 use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
 use codepuppy_desktop::{DesktopHost, NoticeClicks, Notices, Surface, WindowShell};
 use codepuppy_ui::Message;
 use codepuppy_ui::host::{Env, Runtime};
 use entrypoints::*;
-use feature_conversation::{COMPOSER, CUT_OFF, NEW_CHAT, OUT_OF_REACH, READ_AGAIN, STOP, elicitation_page};
+use feature_conversation::{COMPOSER, CUT_OFF, OUT_OF_REACH, READ_AGAIN, STOP, elicitation_page};
 use feature_settings::{AlertKind, FeatureAction as SettingsAction};
 use serde_json::json;
 use support::*;
@@ -77,7 +78,7 @@ impl Talk {
 
     /// Whether the page only says that it loads.
     fn is_loading(&self) -> bool {
-        node(&self.rt, LOADING).is_some() && node(&self.rt, READ_AGAIN).is_none()
+        node(&self.rt, LOADING).is_some() && element(&self.rt, READ_AGAIN).is_none()
     }
 
     /// The chat is there again with a turn that was cut off, and nothing was sent for it.
@@ -147,7 +148,7 @@ fn an_engine_that_keeps_failing_is_given_up_and_a_press_brings_it_back() {
 
     // A press that does not help is told, and there is another one.
     press(rt, READ_AGAIN);
-    until(rt, "the failure", |rt| element(rt, WINDOW_ERROR_KEY).is_some() && node(rt, READ_AGAIN).is_some());
+    until(rt, "the failure", |rt| element(rt, WINDOW_ERROR_KEY).is_some() && element(rt, READ_AGAIN).is_some());
     assert_eq!((failed(world), brought_back(host)), (6, 5));
     world.engine.state().broken = false;
     press(rt, READ_AGAIN);
@@ -165,7 +166,7 @@ fn a_turn_that_is_cut_off_behind_the_users_back_is_told_once() {
     talk.host.connect_sounds(told.clone());
     let errors = SettingsAction::SetNotification(AlertKind::Errors, true);
     talk.host.settings_action(id_of(&talk.rt), errors).unwrap();
-    press(&mut talk.rt, NEW_CHAT);
+    press(&mut talk.rt, NEW_CHAT_KEY);
     talk.world.engine.crash();
     refresh(&mut talk.rt);
     talk.passes(1_000);
@@ -192,7 +193,7 @@ fn an_engine_that_is_lost_while_nothing_runs_is_there_for_the_next_use() {
         let mut talk = Talk::begun("lost-idle");
         talk.world.engine.end_turn(&talk.session);
         until(&mut talk.rt, "the end of the turn", |rt| node(rt, STOP).is_none());
-        press(&mut talk.rt, NEW_CHAT);
+        press(&mut talk.rt, NEW_CHAT_KEY);
         let starts = talk.world.engine.start_count();
         talk.world.engine.state().broken = keeps_failing;
         talk.world.engine.crash();
@@ -205,7 +206,7 @@ fn an_engine_that_is_lost_while_nothing_runs_is_there_for_the_next_use() {
         }
         assert_eq!(brought_back(&talk.host), tries, "{keeps_failing}");
         assert_eq!(talk.world.engine.start_count(), starts + usize::from(!keeps_failing));
-        assert!(!talk.is_loading() && node(&talk.rt, READ_AGAIN).is_none(), "the new chat waits for nothing");
+        assert!(!talk.is_loading() && element(&talk.rt, READ_AGAIN).is_none(), "the new chat waits for nothing");
         talk.world.engine.state().broken = false;
         let session = send(&talk.world, &mut talk.rt, "another matter");
         assert_ne!(session, talk.session);

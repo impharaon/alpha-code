@@ -472,7 +472,13 @@ fn a_start_hears_of_its_own_connections_until_it_gives_its_way_out_back() {
     let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(bench.layout.root()).unwrap() };
     let policy = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap().policy;
     let clock = Arc::new(ManualClock::starting_at(UtcTimestamp::from_epoch_millis(1_765_000_000_000)));
-    let desk = EgressDesk::new(policy, clock, Arc::new(SequentialIdMint::default()), Arc::new(DirectDialer), [7; 16]);
+    let desk = EgressDesk::new(
+        policy,
+        clock,
+        Arc::new(SequentialIdMint::default()),
+        Arc::new(DirectDialer::default()),
+        [7; 16],
+    );
     let proxy = Arc::new(EgressProxyHost::new(Box::new(OsSecretSource), fence));
     let port = desk.listen(&proxy, fence).unwrap();
     let launches = bench.launches(Some(Proxied { proxy: Arc::clone(&proxy), port, fence }));

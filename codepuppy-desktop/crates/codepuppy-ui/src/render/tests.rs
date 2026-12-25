@@ -8,13 +8,13 @@ use rune::{Cx, El, ElementInfo, Env, Key, KeyEvent, Mods, Runtime, col};
 
 use super::*;
 use crate::commands::Command as UiCommand;
-use crate::components::{Stack, Text};
+use crate::components::{ApprovalDockCard, Stack, Text};
 use crate::i18n::{I18nCatalog, Locale, Message};
 use crate::theme::{DesktopTheme, Palette, ThemeChoice, Tone, risk_tone};
 use crate::widgets::preview_text_key;
 use crate::{
     ActionListButton, ApprovalEscapeOutcome, Choice, ChoiceLabel, CodeFace, InvalidKey, Node, TabsIntent,
-    handle_approval_escape, tabs_key,
+    handle_approval_escape, nodes, tabs_key,
 };
 
 const VIEWPORT: (f32, f32) = (960.0, 1600.0);
@@ -22,6 +22,7 @@ const COMPOSER: &str = "conversation/composer";
 const TABS: &str = "workspace/tabs";
 const TIMELINE: &str = "conversation/timeline";
 const BAR: &str = "approval/bar";
+const DETAIL: &str = "approval/detail";
 
 struct Page {
     node: Node,
@@ -150,7 +151,7 @@ fn conversation(risk: RiskClassification, allow_always: bool) -> Node {
                     Node::Badge {
                         key: "conversation/provenance",
                         tone: Tone::Info,
-                        label: ChoiceLabel::Message(Message::ToolProvenanceCloud.key()),
+                        label: ChoiceLabel::Message(Message::StepFromCloud.key()),
                     },
                     Node::Badge {
                         key: "conversation/model",
@@ -181,17 +182,16 @@ fn conversation(risk: RiskClassification, allow_always: bool) -> Node {
                 value: String::from("请继续"),
                 preedit: None,
             },
-            Node::ApprovalBanner {
-                key: BAR,
-                title: String::from("运行命令：cargo test"),
-                scope_detail: String::from("在当前工作区内执行"),
-                risk,
-                allow_once_cmd: UiCommand::ApprovalAllowOnce.id_str(),
-                allow_always_cmd: allow_always.then_some(UiCommand::ApprovalAllowAlways.id_str()),
-                deny_cmd: UiCommand::ApprovalDeny.id_str(),
-            },
+            approval(risk, allow_always),
         ],
     }
+}
+
+fn approval(risk: RiskClassification, allow_always: bool) -> Node {
+    let detail = Text::new(DETAIL, String::from("在当前工作区内执行"));
+    let card = ApprovalDockCard::new(BAR, String::from("运行命令：cargo test")).risk(risk).children(nodes![detail]);
+    let card = card.deny(UiCommand::ApprovalDeny).allow_once(UiCommand::ApprovalAllowOnce);
+    if allow_always { card.allow_always(UiCommand::ApprovalAllowAlways).into() } else { card.into() }
 }
 
 fn settings_section() -> Node {
@@ -230,7 +230,7 @@ fn composite_trees_validate_and_resolve_in_every_locale() {
     // Lookup walks rows, sections and list windows.
     assert_eq!(tree.find("conversation/open-file").map(Node::role), Some(Role::Button));
     assert_eq!(tree.find("settings/memory-text").map(Node::role), Some(Role::Textbox));
-    assert_eq!(tree.find(BAR).map(Node::role), Some(Role::Group));
+    assert_eq!(tree.find(BAR).map(Node::role), Some(Role::Region));
     assert_eq!(tree.find(TIMELINE).map(Node::role), Some(Role::List));
     assert_eq!(tree.find(TABS).map(Node::role), Some(Role::TabList));
     assert_eq!(tree.find("conversation/model").map(Node::role), Some(Role::Status));
@@ -249,15 +249,7 @@ fn composite_trees_validate_and_resolve_in_every_locale() {
 
 #[test]
 fn composite_validation_rejects_bad_commands_windows_and_duplicate_keys() {
-    let bad_command = Node::ApprovalBanner {
-        key: "approval/bar",
-        title: String::new(),
-        scope_detail: String::new(),
-        risk: RiskClassification::Low,
-        allow_once_cmd: "approval.allow-once",
-        allow_always_cmd: Some(""),
-        deny_cmd: "approval.deny",
-    };
+    let bad_command: Node = ApprovalDockCard::new(BAR, String::new()).allow_always(UiIntent::Command("")).into();
     assert_eq!(bad_command.validate().unwrap_err(), InvalidKey { key: "".into(), error: IdError::Empty });
     let window = |viewport_start, total_count| Node::VirtualList {
         key: "runs/table",
@@ -301,7 +293,7 @@ fn rows_sections_badges_and_text_inputs_render_with_their_roles() {
     assert_eq!(first.rect[1], second.rect[1]);
     assert!(second.rect[0] >= first.rect[0] + first.rect[2], "{:?} then {:?}", first.rect, second.rect);
     let provenance = a11y(&rt, "conversation/provenance");
-    assert_eq!((provenance.role(), provenance.label()), (A11yRole::Status, Some("Code Puppy 云能力")));
+    assert_eq!((provenance.role(), provenance.label()), (A11yRole::Status, Some("Code Puppy 云")));
     assert_eq!(a11y(&rt, "conversation/model").label(), Some("深度求索 Chat"));
     assert_eq!(first.fill, Palette::LIGHT.tone(Tone::Info).surface.color());
     // A section is a group named by its level-2 heading.
@@ -424,15 +416,15 @@ fn tabs_key_decodes_the_roving_policy_without_a_runtime() {
 }
 
 #[test]
-fn approval_banner_is_non_modal_and_carries_the_risk_badge() {
+fn an_approval_on_a_page_is_non_modal_and_carries_the_risk_badge() {
     let mut rt = runtime(Page::new(conversation(RiskClassification::High, true)));
     let bar = a11y(&rt, BAR);
-    assert_eq!((bar.role(), bar.label()), (A11yRole::Group, Some("等待你批准的工具请求")));
+    assert_eq!((bar.role(), bar.label()), (A11yRole::Region, Some("运行命令：cargo test")));
     let risk = a11y(&rt, &approval_part_key(BAR, "risk"));
     assert_eq!((risk.role(), risk.label()), (A11yRole::Label, Some("高风险")));
     assert_eq!(element(&rt, &approval_part_key(BAR, "risk")).fill, Palette::LIGHT.tone(Tone::Danger).surface.color());
     assert_eq!(element(&rt, &approval_part_key(BAR, "title")).text.as_deref(), Some("运行命令：cargo test"));
-    assert_eq!(element(&rt, &approval_part_key(BAR, "detail")).text.as_deref(), Some("在当前工作区内执行"));
+    assert_eq!(element(&rt, DETAIL).text.as_deref(), Some("在当前工作区内执行"));
     // Nothing around the bar is inert: the timeline, files and tabs keep working.
     assert!(rt.elements().iter().all(|info| !info.inert), "the bar must not make the page inert");
     press_at(&mut rt, "conversation/open-file");
@@ -460,7 +452,7 @@ fn approval_banner_is_non_modal_and_carries_the_risk_badge() {
 }
 
 #[test]
-fn approval_banner_without_always_allow_offers_only_once_and_deny() {
+fn an_approval_without_always_allow_offers_only_once_and_deny() {
     let rt = runtime(Page::new(conversation(RiskClassification::Mid, false)));
     assert!(rt.find(&approval_part_key(BAR, "allow-always")).is_none());
     assert!(rt.find(&approval_part_key(BAR, "allow-once")).is_some());
@@ -495,7 +487,6 @@ fn composites_follow_the_locale() {
     });
     page.locale = Locale::EnUs;
     let rt = runtime(page);
-    assert_eq!(a11y(&rt, BAR).label(), Some("Tool request waiting for your approval"));
     assert_eq!(a11y(&rt, &approval_part_key(BAR, "risk")).label(), Some("Low risk"));
     assert_eq!(a11y(&rt, &approval_part_key(BAR, "allow-always")).label(), Some("Always allow"));
     assert_eq!(a11y(&rt, "settings/general").label(), Some("General"));

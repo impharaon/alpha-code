@@ -6,7 +6,7 @@ use codepuppy_contracts::entities::ApprovalRequestId;
 use codepuppy_contracts::primitives::{EpochFence, MutationFailure, UtcTimestamp};
 
 use crate::DomainError;
-use crate::egress_documents::{EgressSite, EgressSiteKind};
+use crate::egress_documents::EgressSite;
 use crate::fingerprint::{ApprovalAction, ApprovalFacts};
 use crate::rules::{SavedAt, persistable_rules_for_call};
 
@@ -22,7 +22,7 @@ pub trait ApprovalReplyPort: Send + Sync {
 /// is never widened to a whole tool, so the card does not offer it.
 pub fn can_remember(facts: &ApprovalFacts) -> bool {
     if let ApprovalAction::NetworkTunnel { destination } = &facts.action {
-        return EgressSite::new(EgressSiteKind::Host, destination.host()).is_ok();
+        return EgressSite::of(destination.host()).is_ok();
     }
     facts.target_identity.is_some()
         || persistable_rules_for_call(facts, SavedAt::from_utc(UtcTimestamp::from_epoch_millis(0))).is_ok()

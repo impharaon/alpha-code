@@ -42,6 +42,7 @@ mod pictures;
 mod produced;
 mod review;
 mod terminals;
+mod unsaved;
 mod user_files;
 pub use user_files::UserFiles;
 
@@ -103,6 +104,8 @@ pub(super) struct WorkspaceScope {
     answers: answers::AnswerBlocks,
     reviews: review::TurnReviews,
     produced: produced::ProducedFiles,
+    /// What is in no file yet, for the next run.
+    kept: unsaved::KeptFiles,
 }
 
 /// The preview domain and the effects its adapters still have to carry out.
@@ -128,6 +131,7 @@ pub(super) struct WorkspaceStart {
     pub(super) app_state: AppStateFileStore,
     pub(super) projects: UserProjects,
     pub(super) user_files: UserFiles,
+    pub(super) unsaved: codepuppy_storage::UnsavedFilesStore,
     pub(super) authority: Arc<dyn codepuppy_preview::Ports>,
     pub(super) reader: Option<Arc<dyn codepuppy_preview::PreviewReadPort>>,
     pub(super) views: Option<Arc<dyn PreviewViewsPort>>,
@@ -366,6 +370,7 @@ impl WorkspaceScope {
             app_state,
             projects,
             user_files,
+            unsaved,
             authority,
             reader,
             views,
@@ -401,6 +406,7 @@ impl WorkspaceScope {
             answers: answers::AnswerBlocks::default(),
             reviews: review::TurnReviews::default(),
             produced: produced::ProducedFiles::default(),
+            kept: unsaved::KeptFiles::start(unsaved),
         }
     }
 
@@ -527,6 +533,13 @@ impl Own<'_, WorkspaceScope> {
     /// Whether some window is in `workspace`.
     fn is_seen(&self, workspace: &WorkspaceId) -> bool {
         self.windows().into_iter().any(|window| self.chat(window).is_some_and(|chat| chat.workspace == *workspace))
+    }
+
+    /// Brings the line `window` types in a file into its draft.
+    fn fold_typed(&mut self, window: WindowId) {
+        if let Some((scope, part)) = self.both(window) {
+            scope.service.with_work(window, |work| follow_typing(work, &part.typed));
+        }
     }
 
     /// Gives the typed line of `window` to `line`, which starts out as `text`. What was typed before
@@ -853,11 +866,8 @@ impl HostCore {
     }
 
     /// Hands the last folder to the folder lane, which stores it for the next start. A lane that is full
-    /// is asked again on the next poll, and so it is once a clear is over: until then it may remove what is stored.
+    /// is asked again on the next poll.
     fn store_last_folder(&mut self) {
-        if self.data_clear.is_running() {
-            return;
-        }
         let Some(folder) = self.workspace.service.take_unstored_folder() else { return };
         let (store, stored) = (self.workspace.app_state.clone(), folder.clone());
         let write = move || -> Settle<WorkspaceScope> {
@@ -870,16 +880,13 @@ impl HostCore {
                 None
             })
         };
-        if self.submit(Job::on(LaneName::Folder, write)) == Err(TaskSubmitError::QueueFull) {
+        if self.submit(Job::on(LaneName::Folder, write).by_itself()).is_err() {
             self.workspace.service.keep_unstored_folder(folder);
         }
     }
 
     /// The same for the projects the user opened or closed: the engines of the next start are made from them.
     fn store_projects(&mut self) {
-        if self.data_clear.is_running() {
-            return;
-        }
         let (projects, changes) = (self.workspace.projects.clone(), self.workspace.projects.take_unstored());
         if changes.is_empty() {
             return;
@@ -889,14 +896,14 @@ impl HostCore {
             projects.store(&stored);
             nothing()
         };
-        if self.submit(Job::on(LaneName::Folder, write)) == Err(TaskSubmitError::QueueFull) {
+        if self.submit(Job::on(LaneName::Folder, write).by_itself()).is_err() {
             self.workspace.projects.keep_unstored(changes);
         }
     }
 
     /// Brings every window that shows the chats and is in no folder into the default one, so that nobody has to
     /// choose one before they write. Where there is none, or it cannot be made, that of the last run stands in.
-    fn begin_in_a_folder(&mut self) {
+    pub(super) fn begin_in_a_folder(&mut self) {
         let Some(default) = self.workspace.folders.default_folder().cloned() else {
             return self.restore_last_folder();
         };
@@ -1929,11 +1936,6 @@ impl HostCore {
     /// Has what the terminals wrote since drawn and looks at the folder of every window that shows the
     /// workspace page for the first time.
     pub(super) fn poll_workspaces(&mut self) {
-        // While a clear removes what is stored this waits: nobody asked for it.
-        if !self.data_clear.is_running() {
-            self.read_recent_folders();
-            self.begin_in_a_folder();
-        }
         self.store_last_folder();
         self.store_projects();
         for window in self.windows.ids() {
@@ -3818,6 +3820,63 @@ mod tests {
         other.holds("b.txt", "b mine\n");
     }
 
+    /// The application ends with a file that is not saved: the user quits, or it is killed. Nobody is asked anything,
+    /// and in the next run the text is there again as what it is, not saved.
+    #[test]
+    fn what_was_typed_in_a_file_and_not_saved_is_there_in_the_next_run() {
+        for (is_killed, order) in
+            [(false, StartOrder::AfterFirstFrame), (true, StartOrder::AfterFirstFrame), (true, StartOrder::default())]
+        {
+            let data = Arc::new(Folder::new("unsaved-data", &[]));
+            let folder = Folder::new("unsaved", &[("a.txt", "one\ntwo\n"), ("b.txt", "b\n")]);
+            let start = || {
+                let host = host_over(&data, Some(&folder), |environment| environment.start = order);
+                Editing::in_a_window(3200.0, &folder, host)
+            };
+            let marked = |page: &Editing| {
+                let FilesState::Listed(files) = props(&page.host, page.window).files else { panic!("the files") };
+                files.into_iter().filter(|file| file.dirty).map(|file| file.path).collect::<Vec<_>>()
+            };
+            let mut page = start();
+            page.edit("a.txt");
+            if !is_killed {
+                // The last word is not drawn any more.
+                let word = Ime::Commit(String::from(" too"));
+                assert!(page.host.handle_ime(page.window, &word, Some(FOLDER_INPUT_KEY)));
+                page.host.shutdown(Duration::from_secs(10));
+            }
+            let typed = if is_killed { "one mine" } else { "one mine too" };
+            drop(page);
+
+            let mut page = start();
+            draw(&mut page.rt);
+            assert_eq!((marked(&page), folder.read("a.txt").as_str()), (vec!["a.txt".to_owned()], "one\ntwo\n"));
+            page.open("b.txt");
+            assert!(props(&page.host, page.window).draft.is_none());
+            page.open("a.txt");
+            let draft = props(&page.host, page.window).draft.unwrap();
+            let lines: Vec<&str> = draft.lines.iter().map(|(_, text)| text.as_str()).collect();
+            assert_eq!((lines, draft.changed, draft.problem.is_none()), (vec![typed, "two"], true, true));
+            assert_eq!(said(&page.host, page.window), [""; 0]);
+            // It was not looked at to the end, and the application ends once more. Somebody else wrote there since.
+            drop(page);
+            run_tool("/bin/sh", &["-c", "printf 'theirs\\n' >a.txt"], &folder.0);
+            let mut page = start();
+            draw(&mut page.rt);
+            page.open("a.txt");
+            page.press("workspace/file-save");
+            assert_eq!(folder.read("a.txt"), "theirs\n");
+            assert_eq!(said(&page.host, page.window), [Message::WorkspaceFileChangedOutside.key()]);
+            page.press("workspace/file-overwrite");
+            page.holds("a.txt", &format!("{typed}\ntwo\n"));
+            drop(page);
+
+            let mut page = start();
+            draw(&mut page.rt);
+            assert_eq!(marked(&page), [""; 0], "it is saved");
+        }
+    }
+
     #[test]
     fn a_folder_that_cannot_be_listed_says_whether_it_is_gone_or_closed_to_the_user() {
         let folder = Folder::new("unlisted", &[("a.txt", "one\n")]);
@@ -4253,6 +4312,7 @@ mod tests {
             id: codepuppy_contracts::entities::MessageId::new("msg_report").unwrap(),
             role: codepuppy_session::timeline::MessageRole::Assistant,
             turn_id: None,
+            facts: codepuppy_session::timeline::MessageFacts::default(),
             parts: vec![codepuppy_session::timeline::HistoryPart {
                 id: codepuppy_contracts::entities::PartId::new("msg_report:text:0").unwrap(),
                 payload: text,

@@ -12,16 +12,20 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use codepuppy_contracts::entities::{
-    ApprovalRequestId, CanonicalDirectory, CanonicalToolId, ElicitationRequestId, MessageId, SessionId, ToolOrigin,
+    ApprovalRequestId, CanonicalDirectory, CanonicalToolId, ElicitationRequestId, MessageId, PartId, SessionId,
+    ToolOrigin,
 };
 use codepuppy_contracts::primitives::EpochFence;
 use codepuppy_contracts::session::{ElicitationOwner, ElicitationPrompt};
+use codepuppy_session::Helper;
 use codepuppy_session::timeline::LiveEvent;
 
 use crate::client::wire::lock;
 use crate::client::{EngineHttpClient, EventCursor, Exchanges, StreamRefusal};
 use crate::connection::DirectoryRefusal;
+use crate::session_shapes::tool_part_id;
 
+mod phase;
 pub(crate) mod projector;
 
 use self::projector::EventProjector;
@@ -217,6 +221,13 @@ pub struct ApprovalSource {
     pub call: String,
 }
 
+impl ApprovalSource {
+    /// The part that shows the call in its chat.
+    pub fn part(&self) -> Option<PartId> {
+        PartId::new(tool_part_id(&self.call)).ok()
+    }
+}
+
 /// A question of a connector or a hook that the engine waits for an answer to (`form.*`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EngineElicitation {
@@ -287,6 +298,8 @@ pub enum EngineLiveNotification {
     ModelsChanged,
     /// A conversation or a project came or went that no event here describes: they are to be listed again.
     ChatsChanged,
+    /// The engine made a session that works for another one.
+    HelperStarted(Helper),
     /// The conversation `session` is called `name` from now on.
     ChatRenamed {
         session: SessionId,

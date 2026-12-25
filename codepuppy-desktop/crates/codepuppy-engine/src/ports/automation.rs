@@ -275,7 +275,7 @@ impl AutomationEnginePort for EngineConnectionHandle {
         // The engine accepts withdrawing an item it already took, so what is left decides.
         match self.probe(staged) {
             StagedProbe::Absent | StagedProbe::Finished { .. } => Ok(()),
-            StagedProbe::Running { .. } => settle(self.interrupt(&staged.session_id), message),
+            StagedProbe::Running { .. } => settle(self.stop_work(&staged.session_id), message),
             StagedProbe::Pending { .. } => Err(MutationFailure::definite(EngineRefusal::Conflict)),
             StagedProbe::Unreachable { cause } => Err(ambiguous(message, cause)),
         }

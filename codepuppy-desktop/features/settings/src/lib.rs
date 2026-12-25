@@ -7,8 +7,10 @@
 //! new chats stands on the page of the models, which `feature-models` draws.
 #![forbid(unsafe_code)]
 
+pub mod allowed;
 mod full;
 mod sections;
+pub mod tool_rules;
 
 pub use full::{
     CapabilityDocumentStatus, CapabilityDocumentView, CapabilityProblemView, ClashView, EditorChoice, FeatureAction,
@@ -16,9 +18,9 @@ pub use full::{
     ViewProps, intent_action, view,
 };
 pub use sections::{
-    AlertKind, CAPABILITY_CLASHES, GeneralToggle, MEMORY_MAX_ITEMS, NO_OS_SANDBOX, ProblemView, SAVED_RULES,
-    SettingsSectionTab, ShortcutProblem, ShortcutRecording, StartedView, VersionView, shortcut_field_key,
-    shortcut_taken_by,
+    AlertKind, CAPABILITY_CLASHES, ComponentAction, ComponentId, ComponentState, ComponentView, GeneralToggle,
+    MEMORY_MAX_ITEMS, NO_OS_SANDBOX, ProblemView, SettingsSectionTab, ShortcutProblem, ShortcutRecording, StartedView,
+    VersionView, shortcut_field_key, shortcut_taken_by,
 };
 
 /// Font sizes offered by the page: every size the document accepts.

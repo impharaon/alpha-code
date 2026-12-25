@@ -12,7 +12,7 @@
  *   · plugin         — the commands it adds (name, description, the prompt each one sends), the agents it adds, and
  *                      the system parts its own `context` hooks produce for one probe model per prompt family;
  *   · skill          — name, description and body (a runtime diagnostics section is per machine and left out);
- *   · tool-namespace — the namespace description and every tool's model-visible definition and options.
+ *   · tool-namespace — namespace description and each tool's direct + Code Mode schemas/options (`ShellSelect` pinned to bash; Zsh checked).
  * The engine's HTTP routes have a closed list of their own, checked by the same test: `../shared/upstream-routes.ts`.
  * Upstream refresh: rerun that test, read each delta, decide its disposition here (runbook upstream-update.md).
  */
@@ -187,7 +187,7 @@ export const UPSTREAM_PERCEPTION_DISPOSITIONS: readonly UpstreamPerceptionDispos
   skill("skill://report/SKILL.md", "sha256:34779c6d430e67f655d92a0a5245452c799163fc135d1e420ee2bba37f882928", absorb("codepuppy-diagnostics")),
   skill("skill://browser/SKILL.md", "sha256:398ca3dd6559092c07e7d1236216d4586d7a83613a3c721359063ef75b347557", retire("Ships with the upstream browser plugin, which Code Puppy does not load.")),
   skill("skill://codemode-agents/SKILL.md", "sha256:6e24931a1d10d63ab75a1e613fa0499f2559872482ad504487c27a152cb11df8", held(AGENTS)),
-  toolNamespace("<default>", "sha256:96d2cef62cf67e2a62eb190dde6e78c30bc55b0c2c3bdbff78f12461998cc4ea", ENGINE),
+  toolNamespace("<default>", "sha256:03ca37038d7557545ba30f4e092008df35a03cf4b42e836bef03458fe17fb809", ENGINE), // Code Mode schemas now hashed via definition(tool, true); stripping them restores 96d2cef6…
   toolNamespace("opencode.session", "sha256:a262ae70d11211f03a9d4b55321161cecd557ec2f8012bb7e893082d7090e614", REHOMED),
   toolNamespace("opencode", "sha256:45527bc078c62ff355cbfa97bfceb4ece81eb2323d381da7fbc6b6c531d5d29f", REHOMED),
   toolNamespace("automation", "sha256:a12a86a055e736d3c98ea1f661caed573b1432332437f4596eae63d4dbab501a", retire("Registered by opencode.tool.automation, which Code Puppy does not load: Code Puppy's own scheduler is the only one (ADR-022).")),

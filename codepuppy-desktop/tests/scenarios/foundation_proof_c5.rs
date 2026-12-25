@@ -63,7 +63,7 @@ use codepuppy_desktop::application::system::SystemPorts;
 use codepuppy_desktop::composition::account_link::AccountLink;
 use codepuppy_desktop::composition::egress::EngineEgress;
 use codepuppy_desktop::composition::engine::{
-    EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineLossWatcher, EngineRuntimePorts, EngineStart,
+    Aspect, EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineLossWatcher, EngineRuntimePorts, EngineStart,
 };
 use codepuppy_desktop::composition::managed_engine::{EngineInstall, ManagedEngineActivator, ManagedEngineConfig};
 use codepuppy_desktop::runtime::resource_registry::CancelFlag;
@@ -87,7 +87,7 @@ use codepuppy_ui::approval_part_key;
 use codepuppy_ui::host::{Ime, Key, KeyEvent, Mods, Runtime};
 use codepuppy_workspace::{MemoryPorts, MemoryScope};
 use feature_automation::FeatureAction as AutomationAction;
-use feature_conversation::{COMPOSER, TIER_BUTTON};
+use feature_conversation::{COMPOSER, TIER_BUTTON, TIERS};
 use feature_settings::FeatureAction as SettingsAction;
 use production::*;
 use serde_json::{Value, json};
@@ -405,8 +405,12 @@ impl EngineActivatorPort for Observed {
         self.activator.answer_with(answers);
     }
 
-    fn refresh_models(&self, instance: EngineInstanceId) -> bool {
-        self.activator.refresh_models(instance)
+    fn is_behind(&self, instance: EngineInstanceId, aspect: Aspect) -> bool {
+        self.activator.is_behind(instance, aspect)
+    }
+
+    fn refresh_models(&self, instance: EngineInstanceId) {
+        self.activator.refresh_models(instance);
     }
 }
 
@@ -720,17 +724,12 @@ impl Desk {
 
     /// Picks `tier` next to the composer of `window`. The next prompt goes out in it.
     fn choose_tier(&mut self, window: usize, tier: PermissionTier) {
-        let choice = match tier {
-            PermissionTier::ReadOnly => "conversation/tier-read-only",
-            PermissionTier::Ask => "conversation/tier-ask",
-            PermissionTier::Auto => "conversation/tier-auto",
-            PermissionTier::FullUnsandboxed => "conversation/tier-unsandboxed",
-        };
+        let choice = format!("{TIERS}#{}", PermissionTier::ALL.iter().position(|offered| *offered == tier).unwrap());
         self.press(window, TIER_BUTTON);
         self.turn();
-        self.press(window, choice);
+        press_only(self.rt(window), &choice);
         self.turn();
-        assert!(!self.drawn(window, choice), "the selector closes with the choice");
+        assert!(!self.drawn(window, &choice), "the selector closes with the choice");
     }
 
     /// Signs in, waits for the folder, picks the platform's model in `window` and turns it to its
@@ -762,8 +761,9 @@ impl Desk {
             |key: &str| key.starts_with("conversation/item-") && key.trim_end_matches(":block0").ends_with(":body");
         let elements = self.windows[window].1.elements().into_iter();
         let rows = elements.filter(|info| info.key.as_deref().is_some_and(row) && !info.exiting);
-        let rows: BTreeMap<_, _> = rows.filter_map(|info| Some((info.key, info.text.or(info.label)?))).collect();
-        rows.into_values().collect()
+        let mut rows: Vec<_> = rows.filter_map(|info| Some((info.key, info.text.or(info.label)?))).collect();
+        rows.dedup_by(|row, before| row.0 == before.0);
+        rows.into_iter().map(|(_, text)| text).collect()
     }
 
     fn frame_waits(&self) -> (u64, u64) {
@@ -970,7 +970,8 @@ fn a_conversation_runs_on_the_engine_of_this_repository_from_the_press_to_the_mo
     desk.turn();
     assert_eq!(text_of(&desk.windows[second].1, &format!("{COMPOSER}:text")).as_deref(), Some(UNTOUCHED));
     assert_eq!(desk.host.resource_states(ResourceKind::Engine), [RuntimeState::Starting], "nothing waited for it");
-    assert_eq!(desk.host.draft(one), TYPED, "a draft leaves its window when the engine has it");
+    assert_eq!(desk.host.draft(one), "", "a message leaves the composer at the press");
+    assert_eq!(on_its_way(&desk.host, one), [TYPED]);
     assert_eq!(desk.frame_waits(), (0, 0));
 
     let idle = |desk: &Desk| desk.idle(first);
@@ -1215,7 +1216,7 @@ fn a_renewed_credential_and_a_moved_route_reach_the_next_turn_of_the_same_accoun
 
     // The credential is renewed: the engine that runs sends the new one.
     let generation = account.snapshot().credential_generation;
-    let renewal = account.begin_or_join_renewal(epoch, fixtures::MODEL_INVOKE, generation).unwrap();
+    let renewal = account.begin_or_join_renewal(epoch, generation).unwrap();
     let RenewalAction::Initiate { ticket_id, .. } = renewal else { panic!("{renewal:?}") };
     let renewed = RenewalOutcome::Renewed { credentials: fixtures::issued("renewed"), discovery: None };
     account.settle_renewal(ticket_id, epoch, renewed).unwrap();
@@ -1430,12 +1431,15 @@ fn reasoning_of_a_running_conversation_follows_the_settings_page_and_its_approva
     desk.press(settings, "settings/tab-tools");
     assert!(!desk.drawn(settings, "settings/auto-approve"), "the retired switch is on no page");
     desk.begin_chat(&machine, chat);
-    let shown = |desk: &Desk, text: &str| desk.rows(chat).iter().any(|row| row == text);
+    let shown = |desk: &Desk, text: &str| {
+        desk.windows[chat].1.elements().into_iter().any(|info| info.text.as_deref() == Some(text))
+    };
 
     // What the model thinks is shown beside what it says. The settings have no switch for that.
     machine.model.answers_next(Answer::Thought { reasoning: "weighing it up", text: "reply-thought" });
     desk.send(chat, "think");
     desk.replied(chat, "reply-thought");
+    unfold_steps(desk.rt(chat));
     assert!(shown(&desk, "weighing it up") && shown(&desk, "reply-thought"));
     desk.press(settings, "settings/tab-general");
     assert!(!desk.drawn(settings, "settings/show-reasoning-summaries"), "the retired switch is on no page");
@@ -1784,13 +1788,15 @@ fn what_is_taken_back_is_asked_about_again_by_an_engine_that_knows_the_project_b
     let settings = desk.open(Surface::Settings);
     let page = SettingsAction::SelectSection(feature_settings::SettingsSectionTab::Tools);
     desk.host.settings_action(desk.id(settings), page).unwrap();
-    let listed = |desk: &Desk| match desk.host.page(desk.id(settings)).unwrap().find(feature_settings::SAVED_RULES) {
-        Some(codepuppy_ui::Node::ActionList { entries, .. }) => entries.clone(),
-        _ => Vec::new(),
+    let rule = codepuppy_ui::list_item_key(feature_settings::allowed::ALLOWED_CONTENT, 0);
+    let listed = |desk: &Desk| {
+        let page = desk.host.page(desk.id(settings)).unwrap();
+        page.component::<codepuppy_ui::components::Text>(&rule).map(|rule| rule.words.clone())
     };
-    desk.until("the rule", |desk| listed(desk) == ["echo c5-renamed"]);
-    desk.press(settings, &codepuppy_ui::action_list_key(feature_settings::SAVED_RULES, 0, "revoke"));
-    desk.until("the end of the rule", |desk| listed(desk).is_empty() && desk.host.pending_background_jobs() == 0);
+    let allowed = codepuppy_ui::ChoiceLabel::from("echo c5-renamed".to_owned());
+    desk.until("the rule", |desk| listed(desk).as_ref() == Some(&allowed));
+    desk.press(settings, &codepuppy_ui::list_item_key(feature_settings::allowed::ALLOWED, 0));
+    desk.until("the end of the rule", |desk| listed(desk).is_none() && desk.host.pending_background_jobs() == 0);
 
     calls(&mut desk, "third", "reply-third");
     desk.until("the card of the call that is not allowed any more", |desk| {

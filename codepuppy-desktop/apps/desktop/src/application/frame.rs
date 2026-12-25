@@ -1,6 +1,6 @@
 //! Frame projection: what one window draws now, recorded as what it showed.
 
-use codepuppy_ui::{Columns, I18nCatalog};
+use codepuppy_ui::{Columns, I18nCatalog, PageRoom};
 
 use super::system::broken::{Step, holds_a_page, instead_of, unless_it_fails};
 use super::*;
@@ -32,7 +32,8 @@ impl HostCore {
             unless_it_fails(Place::Page, Step::Facts, || match surface {
                 Surface::Settings => Some(PresentedPage::Settings(Box::new(PresentedSettings {
                     rules: state.parts.approvals().saved_rules().cloned(),
-                    props: self.settings_props(state, settings),
+                    tools: state.parts.tool_rules().of().cloned(),
+                    props: self.settings_props(window, state, settings),
                 }))),
                 Surface::Models if state.parts.models().shows_providers() => {
                     Some(PresentedPage::Providers(Box::new(self.providers_props(state, settings, &models))))
@@ -43,7 +44,12 @@ impl HostCore {
                 Surface::Customization => {
                     Some(PresentedPage::Customization(Box::new(self.customization_props(window, state))))
                 }
-                Surface::Automations => Some(PresentedPage::Automations(Box::new(self.automation_props(state)))),
+                Surface::Automations => {
+                    Some(PresentedPage::Automations(Box::new(self.automation_props(state, settings))))
+                }
+                Surface::Conversation if !state.misses_chat() => {
+                    Some(PresentedPage::Conversation(Box::new(self.chat_page(window, state, &models))))
+                }
                 Surface::Conversation | Surface::Workspace | Surface::Account => None,
             })
         });
@@ -83,21 +89,35 @@ impl HostCore {
         Some(Places { nodes, workspace, page, sidebar, problems, broken })
     }
 
-    /// The title of `state`, in its title bar.
-    fn title(&self, state: &WindowState) -> String {
+    /// What the title bar of `window` says, whose state is `state`.
+    fn title(&self, window: WindowId, state: &WindowState) -> WindowTitle {
         let catalog = I18nCatalog::new(state.summary.locale);
         let surface = state.summary.surface;
         let page = catalog.text(match surface {
             Surface::Settings => state.parts.settings().section().message(),
             surface => surface.label(),
         });
-        match surface.mode() {
+        let name = match surface.mode() {
             SurfaceMode::Chat if shows_no_chat(state) => String::new(),
             SurfaceMode::Settings => format!("{} › {page}", catalog.text(Message::SettingsTitle)),
-            SurfaceMode::Chat => self.chat_title(state).unwrap_or_else(|| page.to_owned()),
+            SurfaceMode::Chat => match self.chat_title(window, state) {
+                Some(title) => return title,
+                None => page.to_owned(),
+            },
             SurfaceMode::Extensions | SurfaceMode::Automations => page.to_owned(),
-        }
+        };
+        WindowTitle { name, ..WindowTitle::default() }
     }
+}
+
+/// What the title bar of a window says.
+#[derive(Default)]
+pub(crate) struct WindowTitle {
+    /// What the page is in: the folder of a chat.
+    pub(crate) within: Option<String>,
+    pub(crate) name: String,
+    /// What a chat is at.
+    pub(crate) status: Option<Node>,
 }
 
 /// Whether the page of `state` stands for a chat that is gone.
@@ -150,9 +170,9 @@ pub(crate) enum Frame {
 pub(crate) struct OpenFrame {
     pub(crate) summary: WindowSummary,
     pub(crate) theme: DesktopTheme,
-    pub(crate) title: String,
-    /// The page has the whole place beside the columns.
-    pub(crate) is_whole: bool,
+    pub(crate) title: WindowTitle,
+    /// The room the page has beside the columns.
+    pub(crate) room: PageRoom,
     pub(crate) columns: Columns,
     pub(crate) places: BTreeMap<Place, Node>,
     pub(crate) account_epoch: AccountEpoch,
@@ -186,18 +206,14 @@ impl DesktopHost {
         if let Some(places) = &places {
             core.found_broken(window, &places.broken);
         }
-        let title = core.windows.get(&window).map(|state| core.title(state));
-        let is_whole = core.windows.get(&window).is_some_and(shows_no_chat);
+        let title = core.windows.get(&window).map(|state| core.title(window, state));
+        let is_gone = core.windows.get(&window).is_some_and(shows_no_chat);
         let generation = core.kernel.generation;
         let account_epoch = core.account.service().map(|account| account.snapshot().epoch);
         let published_epoch = core.account.epoch();
-        let approval = core
-            .windows
-            .get(&window)
-            .and_then(|state| core.approvals.view().shown_in(state))
-            .map(PendingApproval::presented);
+        let approval =
+            core.windows.get(&window).and_then(|state| core.shown_approval(state)).map(PendingApproval::presented);
         let elicitation = core.elicitation_in(window).map(|asked| asked.prompt.id.clone());
-        let chats = core.windows.get(&window).and_then(|state| core.past_chats(state));
         let offers = core.open_offers(window).map(|open| open.lines());
         let draft = core.draft_key(window);
         let (Some(state), Some(places)) = (core.windows.get_mut(&window), places) else {
@@ -207,22 +223,29 @@ impl DesktopHost {
         let summary = state.summary;
         let scheme = state.scheme(settings.ui.as_ref().map(|ui| ui.value.appearance.color_scheme));
         let theme = DesktopTheme::for_env(scheme, env, ui.appearance.font_size);
-        let was_whole = state.presented.as_ref().is_some_and(|before| {
+        let was_gone = state.presented.as_ref().is_some_and(|before| {
             before.places.get(&Place::Page).is_some_and(|page| page.find(gone::GONE_KEY).is_some())
         });
+        let is_chat =
+            !places.broken.contains(&Place::Page) && matches!(places.page, Some(PresentedPage::Conversation(_)));
+        let room = match is_chat {
+            true => PageRoom::Whole,
+            false if is_gone => PageRoom::Width,
+            false => PageRoom::Column,
+        };
         let account_epoch = account_epoch.unwrap_or(published_epoch);
         state.presented = Some(Arc::new(Presented {
             surface: summary.surface,
             theme,
             system_dark: env.system_dark,
             settings: settings.ui.clone(),
+            document: settings.state,
             account_epoch,
             followup: ui.general.followup,
             font_size: ui.appearance.font_size,
             places: places.nodes.clone(),
             approval,
             elicitation,
-            chats,
             draft,
             sidebar: places.sidebar,
             problems: places.problems,
@@ -233,11 +256,11 @@ impl DesktopHost {
         state.rendered_generation = generation;
         state.is_changed = false;
         let (title, columns, places) = (title.unwrap_or_default(), state.columns, places.nodes);
-        if is_whole && !was_whole {
+        if is_gone && !was_gone {
             // What had the keyboard on the page before is gone with the chat.
             core.windows.ask_system(window, SystemAsk::Focus(gone::NEW_KEY));
         }
-        Frame::Open(Box::new(OpenFrame { summary, theme, title, is_whole, columns, places, account_epoch }))
+        Frame::Open(Box::new(OpenFrame { summary, theme, title, room, columns, places, account_epoch }))
     }
 }
 

@@ -255,16 +255,15 @@ impl HostCore {
         // It only replaces what was known.
         self.models.service.apply(ModelsCommand::ByokCatalogArrived(newer)).ok();
         self.kernel.redraw();
+        let engine = self.server.engine().cloned();
         let path = self.data_clear.root().join(codepuppy_storage::relative_path(LayoutKey::ByokCatalog));
         let keep = move || -> Settle<ModelsScope> {
             let hardening = &PlatformWriteHardening;
             let kept = codepuppy_storage::write_durable(&path, &bytes, Confidentiality::Ordinary, hardening).is_ok();
-            Box::new(move |_, _, effects| {
-                if kept {
-                    effects.settle(ModelsEffect::Outdated);
-                }
-                None
-            })
+            if let Some(engine) = engine.filter(|_| kept) {
+                engine.list_kept();
+            }
+            nothing()
         };
         // One that is not kept is fetched again by the next start.
         self.submit(Job::on(LaneName::Host, keep).within(&[Scope::Root]).lost_untold()).ok();
@@ -278,6 +277,7 @@ impl HostCore {
         if let Some(part) = self.own::<ModelsScope>().window(window) {
             part.providers.is_shown = true;
         }
+        self.look_at_endpoints();
         self.windows.redraw(window);
     }
 
@@ -393,7 +393,7 @@ impl HostCore {
         models: &ModelsSnapshot,
     ) -> ProvidersProps {
         let part = state.parts.models();
-        let clock = &self.kernel.clock;
+        let now = self.kernel.clock.now_utc();
         let facts = ProvidersFacts {
             models,
             lists: self.models.service.catalog_facts(),
@@ -401,8 +401,8 @@ impl HostCore {
             tests: &part.providers.tests,
             platform_trouble: self.models.lists.platform.trouble(),
             platform_at: self.models.lists.platform_at,
-            now: clock.now_utc(),
-            offset: self.shell.offset_minutes(),
+            now,
+            offset: self.shell.offset_at(now),
             new_chat: settings.ui.as_ref().map(|ui| ui.value.models.new_chat.as_str()),
             refused: state.parts.settings().refusal(settings),
         };

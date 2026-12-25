@@ -22,6 +22,8 @@ impl HostCore {
             surface
         };
         state.summary.surface = surface;
+        // What is open over the composer closes with the chat.
+        state.summary.composer_picker_open &= surface == Surface::Conversation;
         if before == Surface::Models {
             self.providers_left(window);
         }
@@ -126,7 +128,13 @@ impl DesktopHost {
     ) -> WindowShell {
         let mut core = self.core.borrow_mut();
         let window = core.kernel.ids.mint_window_id();
-        let summary = WindowSummary { surface: Surface::Conversation, theme, locale, picker_open: false };
+        let summary = WindowSummary {
+            surface: Surface::Conversation,
+            theme,
+            locale,
+            picker_open: false,
+            composer_picker_open: false,
+        };
         // A staged start looks the folder up once the window drew its first frame.
         let (now, later) = match folder {
             Some(chosen) if core.start.is_staged() => (None, Some(chosen)),
@@ -204,11 +212,11 @@ impl DesktopHost {
         let core = self.core.borrow();
         let Some(state) = core.windows.get(&window) else { return false };
         let published = core.settings.shared_snapshot();
-        let shown = state.presented.as_ref().map(|presented| &presented.settings);
+        let shown = state.presented.as_ref().map(|presented| (&presented.settings, presented.document));
         let now = core.kernel.clock.now_utc();
         let is_late = state.presented.as_ref().is_some_and(|presented| presented.sidebar.is_late(now));
         let is_new = state.is_changed || state.rendered_generation != core.kernel.generation;
-        is_late || is_new || shown != Some(&published.ui)
+        is_late || is_new || shown != Some((&published.ui, published.state))
     }
 
     /// Takes a press on the frame of `window` itself: a mode, the toggle of the rail or the edge of a column.

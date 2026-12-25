@@ -17,7 +17,7 @@ struct Saving {
 }
 
 fn page(saving: &Saving) -> Node {
-    let row = SettingRow::switch("settings/save", Message::SettingsAutoSaveLabel, saving.is_on, "settings.save-toggle");
+    let row = SettingRow::switch("settings/save", Message::SettingsReleaseNotes, saving.is_on, "settings.save-toggle");
     let mut children = nodes![SettingGroup::new("settings/chat", None::<Message>).children(nodes![row.status(saving.status)])];
     if let Some(why) = &saving.failure {
         children.insert(0, InlineNotice::new("settings/failure", Tone::Danger, why.clone()).into());
@@ -61,7 +61,7 @@ A page does not do hover, pressed, the ring of the keyboard, folding, the arrow 
 | `Stack::row(key)`, `Stack::column(key)` | Children beside or under one another: `.children(..) .gap(8) .padding([top, right, bottom, left]) .align(..) .justify(Justify::Between) .grow() .one_line() .max_width(..) .scrolls_at(..)`. A row wraps unless it is `.one_line()`. |
 | `Text::new(key, words)` | Words, 13 points: `.size(TextSize::Caption) .medium() .strong() .secondary() .muted() .ink(Ink::Tone(..)) .code() .digits() .one_line() .heading(2)`. |
 | `Glyph::new(key, mark)` | An icon, or the mark of a product or a vendor, alone or in a frame: `.size(16) .ink(..) .framed(LogoSize::Medium) .quiet()`. `.quiet()` is the frame of the customize centre: grey, without a line, 34 and 44 points. |
-| `Divider::new(key)`, `Spacer::new(key)` | A line between two parts; the empty room between two groups of a row. |
+| `Divider::new(key)`, `Spacer::new(key)` | A line between two parts, with `.label(..)` a few small words in its middle; the empty room between two groups of a row. |
 
 A mark is an `IconName`, a `BrandName` (GitHub, Notion, …), `Mark::Provider(id)` for the vendor of a model, `Mark::Letters(name)` for what has no picture, or a `Picture`.
 
@@ -77,9 +77,9 @@ A mark is an `IconName`, a `BrandName` (GitHub, Notion, …), `Mark::Provider(id
 
 | Component | Use |
 | --- | --- |
-| `TextField::new(key, label, value)` (`Input`) | One line of text, the label above it: `.placeholder(..) .hint(..) .error(..) .icon(..) .suffix(..) .required() .code() .read_only(..) .label_hidden() .label_aside()`. Return sends `.submit(..)`; Return and leaving it send `.commit(..)`. |
+| `TextField::new(key, label, value)` (`Input`) | One line of text, the label above it: `.placeholder(..) .hint(..) .error(..) .icon(..) .suffix(..) .required() .code() .small() .read_only(..) .label_hidden() .label_aside()`. Return sends `.submit(..)`; Return and leaving it send `.commit(..)`. |
 | `TextArea::new(key, label, value)` (`Textarea`) | Text of several lines that grows: `.rows(4) .most(2000) .code() .commit(..)`. |
-| `SearchField::new(key, label, value)` (`SearchInput`) | Searches a list or a page: `.placeholder(..) .keys("Mod+F") .clear(..) .pill()`. |
+| `SearchField::new(key, label, value)` (`SearchInput`) | Searches a list or a page: `.placeholder(..) .keys("Mod+F") .clear(..) .pill()`; at the head of a panel `.in_panel()`. |
 | `Select::new(key, label, items, chosen)` | One of many, in a list under the control: `.sm() .width(160) .label_hidden() .placeholder(..) .hint(..) .error(..)`. |
 | `InlineEdit::new(key, label, value)` | A name changed where it stands: `.editing(..) .press(..) .commit(..) .cancel(..)`. |
 | `ShortcutField::new(key, label, combo)` (`ShortcutRecorder`) | Records a shortcut: `.recording(..) .held(..) .conflict(..)`. |
@@ -103,7 +103,7 @@ A mark is an `IconName`, a `BrandName` (GitHub, Notion, …), `Mark::Provider(id
 
 | Component | Use |
 | --- | --- |
-| `Menu::new(button)` (`DropdownMenu`) | What can be done, behind a button: `.item(MenuItem::new("改名").icon(..).keys("Mod+R").press(..)) .separator() .label(..)`; `MenuItem` also has `.danger() .on(..) .blocked(..)`. |
+| `Menu::new(button)` (`DropdownMenu`) | What can be done, behind a button: `.item(MenuItem::new("改名").icon(..).keys("Mod+R").press(..)) .separator() .label(..)`; `MenuItem` also has `.danger() .on(..) .blocked(..)`, and `.asks(dialog)` for an `AlertDialog` of the page that asks first. |
 | `ContextMenu::new(key, label, child)` | The same on a right click on `child`. |
 | `Popover::new(button)` | A panel beside its control: `.title(..) .children(..) .width(300) .padding(0) .place(..) .closes_on_press()`; a page that holds it open itself says `.open(is_open, toggle)`. |
 | `Tooltip::new(child, words)` | A few words about what has none. An `IconButton` and a blocked control have theirs already. |
@@ -120,6 +120,7 @@ A mark is an `IconName`, a `BrandName` (GitHub, Notion, …), `Mark::Provider(id
 | `Badge::new(key, words)`, `Badge::count(key, 3)` | A word or a number beside a name: `.tone(Tone::Success) .look(BadgeLook::Outline) .square()`. |
 | `RiskTag::new(key, Risk::High)` | How much an action could harm; also from a `RiskClassification`. |
 | `StatusMark::new(key, Status::Running)` (`StatusIndicator`) | A dot and a word: `.label(..) .pill() .only()`. |
+| `ChatStatus::new(key, words)` | What a chat is at, for the title of its window: `.since(began)` with its time, `.waiting()` for the user. |
 | `Loader::new(key, words)` (`Spinner`) | Something is going on. |
 | `Skeleton::new(key)` | The outline of what is being loaded: `.lines(3)`. |
 | `async_boundary(key, phase, ready)` (`AsyncBoundary`) | `Phase::Loading`, `Failed(why, again)`, `Empty(EmptyState)` or `Ready`, in one place of a page. |
@@ -149,14 +150,14 @@ A mark is an `IconName`, a `BrandName` (GitHub, Notion, …), `Mark::Provider(id
 | `CatalogCard::new(key, label, rows)`, `DirectoryRow::new(key, name)` | Things to pick from, in two columns: `.lead(..) .description(..) .badge(..) .meta(..) .actions(..) .open(..)`, `.dimmed(..)` for one that is out of use. |
 | `EntityDetailHeader::new(key, title)` | The head of the page of one thing: `.lead(..) .badge(..) .meta(..) .actions(..)`. |
 | `KeyValueCard::new(key)`, `KeyValueList::new(key)` | Three or four numbers side by side; names with their values one under another: `.item(label, words) .item_with(label, words, nodes)`; a list in a frame of its own is `.framed()`. |
-| `DataTable::new(key, label, columns)` | Rows under heads that sort them: `DataColumn::new(head).sortable().end().muted().digits()`, `.row([DataCell::new(words).sort_by(1200), DataCell::nodes(..)]) .group(..) .dense() .title(..) .actions(..) .footer(..)`. `csv_file(heads, rows)` makes the same a file a spreadsheet opens. |
+| `DataTable::new(key, label, columns)` | Rows under heads that sort them: `DataColumn::new(head).sortable().end().muted().digits()`, `.row([DataCell::new(words).sort_by(1200), DataCell::nodes(..)]) .group(..) .dense() .title(..) .actions(..) .footer(..)`. Words are sorted as they are read, Chinese by pinyin; numbers among words are words. `csv_file(heads, rows)` makes the same a file a spreadsheet opens. |
 | `StepProcessRow::new(key, summary, steps)` | What was done, folded to one line: `ProcessStep::new(words, StepState::Done).code(..).time(..)`. |
 | `CollapsibleGroup::new(key, title)` | Anything folded under one line: `.detail(..) .meta(..) .children(..) .open_at_first()`; `.section()` for a part of a page. |
 | `ApprovalDockCard::new(key, title)` | What the engine asks: `.risk(..) .children(nodes![ApprovalTarget::new(key, target)]) .deny(..) .allow_once(..) .allow_always(..) .pending(..) .provenance(nodes![ApprovalProvenance::new(..)])`. |
 
 ### Answers
 
-`Markdown::new(key, text)` draws what a model wrote: paragraphs, headings, lists, quotes, tables, links, and code in colours with a button that copies it. A selection goes over all of it and is copied as text, with the marks of lists and tabs between cells.
+`Markdown::new(key, text)` draws what a model wrote: paragraphs, headings, lists, quotes, tables, links, pictures, and code in colours with a button that copies it. A selection goes over all of it and is copied as text, with the marks of lists and tabs between cells, and as HTML. A spreadsheet takes a copied table as cells, the empty ones too.
 
 ```rust
 use codepuppy_ui::components::{Markdown, markdown_link};
@@ -185,8 +186,53 @@ assert_eq!(link(text, &pressed).as_deref(), Some("src/theme.rs"));
 - While `.streaming(true)` the page hands over the longer text and only the last block is made again; the blocks before it keep their place. An answer that did not change is not made again, so a page may hand over all it shows on every run. It is still laid out with the page: a page of many long answers hands over those in sight.
 - The page decides where a link leads: an address of the web, a `mailto:`, a file of the project (`docs/plan.md`, `src/main.rs:12`) or a place in the answer (`#..`).
 - It is at most 760 points wide, brings its room above and below, and is cut at 60 000 letters.
+- `.opens(FIGURES)` gives the blocks `mermaid`, `chart` and `datatable` a button that opens them by themselves. A press arrives as `UiIntent::Choose { listbox: FIGURES, index }`, and `markdown_block(text, index)` tells the language and the text of the block. One that is still being written has none.
+- `Markdown::of_file(key, file)` sets a file as a page to read, 656 points wide, with its notes (`> [!TIP]`), the language over its code, and its HTML as it is written; a picture is a link to its file. `MarkdownFile::read(text)` takes the longer the more there is to read and belongs on another thread; `file.link(number)` tells an address.
+- A block of code in the language `datatable` is a table written as data, in the form of the released client (`packages/ui-mac/src/shared/rich-block-manifest.ts`). It is a `DataTable` as soon as its end is there. One with a mistake stays as it was written, and under it stands what is wrong.
+- `.export(TABLES)` gives each of these tables a button that saves it. A press arrives as `UiIntent::Choose { listbox: TABLES, index }`, and `markdown_table(text, index)` is the content of the file, its rows as they are sorted on the screen. The released client asks where to save it and proposes `数据表.csv` (`Message::AnswerTable`). Without `.export(..)` there is no button.
+- Pictures are loaded by the page, as soon as they are written and without asking, as the released client does: `markdown_pictures(text)` tells their addresses, each once. `https:` is loaded from the web, and every step of a redirect has to be `https:` too; `data:` is the picture itself. `.pictures(SAVED, known)` hands over what came: `(address, Some(Picture))`, or `(address, None)` for one that cannot be shown. Nothing stands in the place of one that is on its way. One that cannot be shown is a mark and its words, and so is one with any other address (`http:`, the path of a file), which is never loaded.
+- A picture stands in its line, a point for each pixel or as large as `<img width height>` says. In a link it is pressed as the link. A right click copies it, or saves its file: that arrives as `UiIntent::Choose { listbox: SAVED, index }`, and `markdown_pictures(text)[index]` is the address. The released client asks where to save it and proposes the name of the file.
 
-Other than in the released client, on purpose: links have the colour they have in documents and not the blue of the browser; code has colours and a button that copies it; the boxes of tasks (`[x]`) and what a footnote says are shown as they were written, where the released client loses them. Missing: see the end.
+Other than in the released client, on purpose: links have the colour they have in documents and not the blue of the browser; code has colours and a button that copies it; the boxes of tasks (`[x]`) and what a footnote says are shown as they were written, where the released client loses them. A picture wider than the answer is made as wide as the answer, where the released client cuts it at the edge of the window; what `align="center"` says of one is not followed. Tab goes to the links among the words of a paragraph before the pictures in it that are links. A table written as data looks as `DataTable` does; there it stands in the frame of a plain table as well, and does not fill its card. A copied row that begins with an empty cell keeps it; there it moves to the left. Missing: see the end.
+
+### The composer
+
+One block with the text, what goes along with it, and its controls. The page gives every part; what a control opens hangs on the block, so each panel gets the key of the composer.
+
+| Component | Use |
+| --- | --- |
+| `ComposerSurface::new(key, label, text)` | The text and what stands around it: `.placeholder(..) .preedit(..) .queue(..) .attachments(..) .comments(label, chips) .notice(..) .tools(..) .tools_end(..) .tray(..) .list(..)`. `.active(offer_row_key(LIST, 2))` names the row the keys are on while the keyboard stays in the text. `.first()` on the first page. |
+| `ComposerTray::new(key, children)` | The strip under it: `ComposerChip`s `.in_tray()`. |
+| `ComposerChip::new(key, label)` | A control of the bar: `.icon(ComposerIcon::Folder) .vendor(mark) .name(..) .tip(..) .arrow() .muted(..) .press(..)`; `ComposerChip::tier(key, TierLook::Ask, label)` for the permission, `::icon_only(..)` for the plus, `::ring(key, 40, label)` for how full something is. |
+| `SendButton::new(key, label, SendState::Ready)` | The round button that sends, or stops while an answer is written. |
+| `ComposerFold::wide(key, composer, children)`, `::narrow(..)` | What is there only while the composer is wide, or only while it is narrow. |
+| `ComposerPanel::new(chip, composer)` | What a chip opens: `.head(..) .children(..) .foot(..) .side(PanelSide::End) .under(is_first_page)`, as wide as `.least(360)` or more, or `.wide(340)` whatever is in it. `.marks_first()` when Return is to take the first row at once, `.open(is_open, toggle)` when the page keeps that itself. |
+| `ChoiceMenu::new(key, label, entries, chosen)` | Rows of which one is chosen, in a panel: `ChoiceRow::new(label).mark(..).detail(..).note(..).aside(..)`, `ChoiceEntry::Title(..)`, `::Separator`, `::Note(..)`. A row `.asks(dialog)` opens an `AlertDialog` first. One that cannot be chosen yet is `.muted(true)`, and its `.press(..)` helps to get it. |
+| `OfferList::new(key, label, composer, groups, marked)` | What a `/` or an `@` offers: `OfferGroup::new(title, rows)`, `OfferRow::new(OfferIcon::File, name, OfferLook::Path).detail(..).tag(..)`. |
+| `AttachmentChip::new(key, name)` | A file that goes along: `.state(AttachmentState::Busy) .detail(..) .remove(key, label, press)`; `.press(key, intent)` when it opens something, `.sent()` in a message. `.small(icon)` is the low one of a comment on a line. |
+| `QueuedInputsBar::new(key, label, rows)` | What waits for its turn: `QueuedInput::new(text).steering(..).items(menu).removes(item)`. `.clear(press)` takes all of it back, once there are two. |
+| `ComposerNotice::new(key, words)` | What became of a message: `.look(NoticeLook::Failed) .detail(..) .busy() .action(key, label, press)`. |
+| `QuestionCard::new(key, label, questions)` | What the assistant asks, over the composer: `QuestionPart::new(key, words, answers).kicker(..).help(..)` for each question. Its buttons `.submit(button)` and `.dismiss(button)` stay in view while a long one scrolls. `.error(key, words)` when the answer did not arrive. |
+| `OptionPills::new(LIST, label, options, picked)` | The answers of a question to pick from: one of them, or with `.multiple(true)` several. The page keeps which. |
+| `DockLine::new(key, words)` | Where the chat stands, with a way back: `.detail(key, words) .action(Button)`. |
+
+### A chat
+
+`ChatPage::chat(key, id, label)` is the whole page of a chat and `ChatPage::first(key, greeting)` the page a chat begins on. The composer keeps its text and the keyboard from one to the other. The page takes the whole place of a page (`PageSlot { fills: true, .. }` of the frame), and its messages scroll in it.
+
+It is given the turns around those in sight, not a whole long chat: `.more(before, after)` says what is left out. When it needs others, `.around(TURNS)` sends the number of the turn that is first in sight, and what the reader sees stays where it is; `.latest(press)` is sent when the reader is at the end again. At the end it follows what is written. `.newest(question)` takes it there when another question was asked.
+
+| Component | Use |
+| --- | --- |
+| `QuestionBubble::new(key, text)` | What the user wrote: `.files(..) .comments(label, cards) .edit(key, label, press)`, and under it as what, with which model and when: `.meta(..) .dot(ModeDot::Tier(look))`. |
+| `CommentCard::new(key, comment)` | A comment on a line of the changes that went with a message: its place, the line, all of what was written. |
+| `TurnSteps::new(key, words)` | What was done for an answer, folded behind one line: `.failed(..) .took(..)`, and while it goes on `.running(StepsNow::Doing { .. }, status) .answering(is_answering) .since(began)`. |
+| `TurnStep::new(key)` | One of them: `.icon(StepIcon::Read) .verb(..) .object(..) .code(..) .state(..) .since(began) .end(..) .detail(vec![StepDetail::Command { line, wrote }]) .steps(..)`. |
+| `AnswerFoot::new(key, answer)` | The line under a finished answer, with the button that copies it: `.provider(..) .agent(..) .model(..) .kept((level, words)) .used(..)`. |
+| `TurnNotice::new(key, TurnEnd::Failed, words)` | How a turn ended without an answer: `.detail(..) .code(..) .way(key, label, press)`. |
+| `CompactionNote::new(key, label, more, summary)` | Where a chat was summed up. |
+| `ProducedFile::new(key, name).press(..)` | A document the answer made. |
+| `ChatNotice::new(key, words)` | A chat that is read, cannot be read or is empty: `.busy() .hint(..) .retry(..)`. |
 
 ### Files
 
@@ -217,9 +263,12 @@ The preview has no bar for its size, its pages or a search, as in the released c
 | `{key}:cancel`, `{key}:submit`, `{key}:error` | The parts of a `Form`. |
 | `{key}:loading`, `{key}:failed`, `{key}:retry` | The phases of `async_boundary`. |
 | `{key}#{row}`, `{key}:head{column}` | A row and a head of a `DataTable`. |
-| `{key}:block{n}`, `{key}:block{n}:copy`, `{key}:link{n}` | A block of a `Markdown`, the button that copies its code, and a link by its number. |
+| `{key}:block{n}`, `{key}:block{n}:copy`, `{key}:link{n}`, `{key}:image{n}` | A block of a `Markdown`, the button that copies its code, a link and a picture by their numbers. A picture that is all there is of a link has the key of the link. A table written as data has the key of its block; `{key}:block{n}:export` saves it. |
 | `tree_row_key(key, "src/lib.rs")` | A row of a `Tree`. |
 | `{key}#{row}`, `diff_part_key(key, row, press)` | A row of a `Node::Diff`, and what is pressed on it. |
+| `offer_row_key(key, index)`, `queued_menu_key(key, index)` | A row of an `OfferList`; the button of a row of a `QueuedInputsBar` that opens its menu. |
+| `{key}:log`, `{key}:log:jump`, `{key}:greeting` | The messages of a `ChatPage`, the button that goes to their end, the words of the first page. |
+| `{key}:all`, `{key}:copy`, `{key}:body` | The line of `TurnSteps` that shows the earlier ones; the button that copies a question or an answer; the words of a question. |
 | `all_files_key(key)`, `cancel_key(key)`, `{key}:copy` | The button for all files of a `ChangesHead`, the one that gives up a `PreviewLoading`, the one that copies a `CodeView`. |
 
 ## Colours and sizes
@@ -242,8 +291,11 @@ What the application does once for each window:
 3. The page is drawn with `render_node_in(&page, context, WindowParts { selected, slots: Some(&slots) }, dispatch)`. The `NativeSlots` of the window remember what is open, folded and sorted.
 4. `components::overlay_layer()` is the last child of the root. Without it no menu, dialog or toast is seen.
 5. `page.show_composition(field, text)` shows what the input method composes.
+6. What says how long something goes on (`.since(began)`) goes on by itself, whole seconds at a time: `slots.redrawn(cx.unix_ms())` before the page is drawn, `slots.go_on(tx)` in the poll of the window. A window has one clock for all of them. It runs only while something goes on in a window that is seen, and nothing is drawn or laid out for it but the words themselves.
 
-The frame gives a page its width (at most 1040 points), its room at the sides and its scrolling.
+The title says the folder of a chat, its name and its `ChatStatus` under `TITLE_WITHIN_KEY`, `TITLE_KEY` and `TITLE_STATUS_KEY`. A window of `NARROW_WINDOW` points or less has no room for the last one.
+
+The frame gives a page its width (at most 1040 points), its room at the sides and its scrolling: `PageRoom::Column`. With `Width` it only scrolls it, and with `Whole` the page has the place to itself.
 
 ## Pictures
 
@@ -252,18 +304,17 @@ cargo build -p codepuppy-ui --example gallery --features rune/tooling --locked -
 "$CARGO_TARGET_DIR/debug/examples/gallery" --snap out.png --scene settings --settle --size 760x1000 --scale 2 --theme dark
 ```
 
-No window opens. Build it anew after `cargo test`, which leaves one without the feature `rune/tooling`: that one says so and ends. The scenes are the pages of `examples/gallery/scenes.rs`: `buttons`, `status`, `choices`, `fields`, `popups`, `ranges`, `dialog`, `alert`, `consent`, `sheet`, `notices`, `settings`, `form`, `catalog`, `process`, `approval`, `page`, `table`, `answer`, `edges`, `written`, `nodes`, `changes`, `split`, `tree`, `code`, `excerpt`, `cards`, `picture`, `empty`.
+No window opens. Build it anew after `cargo test`, which leaves one without the feature `rune/tooling`: that one says so and ends. The scenes are the pages of `examples/gallery/scenes.rs`: `buttons`, `status`, `choices`, `fields`, `popups`, `ranges`, `dialog`, `alert`, `consent`, `sheet`, `notices`, `settings`, `form`, `catalog`, `process`, `approval`, `page`, `table`, `answer`, `edges`, `written`, `data`, `pictures`, `nodes`, `changes`, `split`, `tree`, `code`, `excerpt`, `cards`, `picture`, `empty`, `palette`, `composer`, `add`, `tiers`, `models`, `offers`, `first`, `chat`, `running`, `waiting`, `begins`.
 
 ## Not here
 
 | In the design system | State |
 | --- | --- |
-| `CodeBlock` with a head, `Prose`, `Callout` | Missing. The preview of a Markdown file uses them, a page for reading 720 points wide. |
-| Comments on the lines of a change | Missing in `Node::Diff`: the released client writes them beside a line and sends them with the next message. |
-| Of an answer: drawn formulas, diagrams, charts, tables of data, callouts, pictures, places in a recording | Missing. A formula and a block of `mermaid`, `chart`, `datatable` or `callout` is shown as it was written, a picture is a link to it. |
+| Of an answer: drawn formulas, diagrams, charts, callouts, places in a recording | Missing. A formula and a block of `mermaid`, `chart` or `callout` is shown as it was written. |
+| Of pictures: moving ones, dragging one out of the window, and those of a Markdown file | Missing. A `Picture` is one frame. In a file the words of a picture are a link to it. |
 | Of an answer: lines of a paragraph evened out (`text-wrap: pretty`) | Missing. Rune evens out all texts of a window or none. |
 | The letters of `codepuppy-ui/base.css`: digits of one width, straight sixes and nines, PingFang's slanted comma | Only in answers. The released client has them on all its older pages: chat, home, composer, extensions. |
-| `ToolCallCard`, `TerminalView`, `ProvenanceBadge`, `ComposerSurface`, `AttachmentChip`, `QueuedInputsBar`, `ComposerTray` | The timeline and the composer. |
+| `ToolCallCard`, `TerminalView`, `ProvenanceBadge` | Missing. A chat of the released client says it in `TurnStep`s. |
 | `AppShell`, `ContextualSidebar`, `ResizableRail`, `SplitPane`, `StartupScreen` | The frame of the window. |
 | `MediaPlayer` | Missing. The preview of sound and film uses it. |
 | `Chart`: lines and side by side bars, `DiagramFrame` | Missing. Rich blocks of the chat use them. |

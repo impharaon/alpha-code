@@ -1,0 +1,29 @@
+一句话里 ![小图](https://pictures.test/small.png) 有一张。
+
+![小图](https://pictures.test/small.png)
+
+坏的 ![找不到](https://pictures.test/none.png) 后面，无字的 ![](https://pictures.test/none.png) 后面，**粗的 ![找不到](https://pictures.test/none.png) 字**。
+
+写成标签的：<img src="https://pictures.test/small.png" alt="标签" width="120"> 后面的字。
+
+[![小图](https://pictures.test/small.png)](https://example.com/a) 与 [字 ![找不到](https://pictures.test/none.png) 字](https://example.com/b)
+
+很长的说明：![这张图的说明写得特别长，长到一行放不下，要看它断在哪里，再写长一些，再写长一些，再写长一些，再写长一些，再写长一些](https://pictures.test/none.png) 后面的字。
+
+| 图 | 说明 |
+| --- | --- |
+| ![小图](https://pictures.test/small.png) | 一张 |
+
+- 列表里 ![小图](https://pictures.test/small.png)
+
+1. ![小图](https://pictures.test/small.png)
+2. ## 标题
+3. ```bash
+   echo 一行
+   ```
+
+> 引用里太宽的 ![宽图](https://pictures.test/wide.png)
+
+还在路上的：![慢图](https://pictures.test/late.png) 后面的字。
+
+最后一段。

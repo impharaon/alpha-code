@@ -1,8 +1,8 @@
-//! What the user wrote on lines of the changes, over the message it goes along with.
+//! What the user wrote on lines of the changes, over the message it goes along with and in the one it went with.
 
-use codepuppy_contracts::session::CommentId;
-use codepuppy_ui::components::{Badge, Button, IconButton, Stack};
-use codepuppy_ui::{IconName, Message, Node, UiIntent, nodes};
+use codepuppy_contracts::session::{CommentId, SentComment};
+use codepuppy_ui::components::{AttachmentChip, CommentCard};
+use codepuppy_ui::{IconName, Message, Node, UiIntent};
 
 use crate::FeatureAction;
 
@@ -18,16 +18,24 @@ pub struct CommentChipView {
     pub is_outdated: bool,
 }
 
-/// The comments; nothing without any.
-pub(crate) fn node(comments: &[CommentChipView]) -> Option<Node> {
-    let chips = comments.iter().enumerate().flat_map(|(at, CommentChipView { name, is_outdated, .. })| {
-        let key = |part: &str| format!("{COMMENTS}-{at}:{part}");
-        let open = Button::new(key("open"), name.clone()).xs().icon(IconName::Message).press((COMMENTS, 2 * at));
-        let old = is_outdated.then(|| Badge::new(key("outdated"), Message::ConversationCommentOutdated).into());
-        let remove = IconButton::new(key("remove"), IconName::X, Message::WorkspaceTurnCommentRemove).sm();
-        nodes![open].into_iter().chain(old).chain(nodes![remove.press((COMMENTS, 2 * at + 1))])
+/// The comments, one chip each.
+pub(crate) fn chips(comments: &[CommentChipView]) -> Vec<Node> {
+    let chips = comments.iter().enumerate().map(|(at, CommentChipView { name, is_outdated, .. })| {
+        let key = format!("{COMMENTS}-{at}");
+        AttachmentChip::new(key.clone(), name.clone())
+            .small(IconName::Message)
+            .detail(is_outdated.then_some(Message::ConversationCommentOutdated))
+            .press(format!("{key}:open"), (COMMENTS, 2 * at))
+            .remove(format!("{key}:remove"), Message::WorkspaceTurnCommentRemove, (COMMENTS, 2 * at + 1))
+            .into()
     });
-    (!comments.is_empty()).then(|| Stack::row(COMMENTS).gap(8).children(chips.collect()).into())
+    chips.collect()
+}
+
+/// The comments that went with the message `key`, all of each.
+pub(crate) fn cards<'a>(key: &str, comments: impl Iterator<Item = &'a SentComment>) -> Vec<Node> {
+    let card = |(at, comment): (usize, &SentComment)| CommentCard::new(format!("{key}:comment-{at}"), comment.clone());
+    comments.enumerate().map(card).map(Node::from).collect()
 }
 
 /// What a press at the comments asks for.

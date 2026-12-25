@@ -370,6 +370,12 @@ pub fn model_source(
     }
 }
 
+/// Whether what runs with `model` uses the quota of the platform. Without one the engine chooses, which takes one of
+/// the platform for whoever is signed in.
+pub fn uses_platform_quota(model: Option<&EngineModelRef>, is_signed_in: bool) -> bool {
+    is_signed_in && model.is_none_or(|model| model.provider_id.as_str() == PLATFORM_PROVIDER_ID)
+}
+
 /// The model a send runs on, or why there is none. This is the single executability verdict:
 /// an unusable kept selection blocks first (the selection itself stays visible), then the
 /// preflight; only then the explicit selection, else the automatic default. A default still
@@ -435,7 +441,7 @@ pub fn model_traits(
         }
         ModelSource::Custom => {
             let model = custom?.get(&reference.provider_id)?.model(&reference.model_id)?;
-            Some(ModelTraits { reasoning: false, image_input: model.image_input, limits: None })
+            Some(ModelTraits { image_input: model.image_input, ..ModelTraits::default() })
         }
     }
 }

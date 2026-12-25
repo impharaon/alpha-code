@@ -23,6 +23,8 @@ import { join, resolve } from "node:path"
 import { deflateSync, inflateSync } from "node:zlib"
 import { testsLiveIn } from "../test-isolation/home"
 
+const COMPOSER = ["composer", "composer-tiers", "composer-add", "composer-commands", "composer-files"]
+const CHAT = ["chat", "chat-working", "chat-answering", "chat-steps", "chat-error", "chat-queue", "chat-question", "chat-long", "chat-narrow"]
 /** 定制中心 in its other channels and states: what the catalog has, and with five packages installed. */
 const EXTENSIONS = [
   "ext-reached", "ext-skills", "ext-agents", "ext-packages", "ext-search", "ext-no-match", "ext-offer", "ext-offer-package", "ext-cloud",
@@ -36,10 +38,10 @@ const ACCOUNT = ["account", "account-signed-out", "account-used-up", "account-bi
 const WALLET = ["wallet-loading", "wallet-failed"]
 const AUTOMATIONS = ["automations", "automations-new", "automations-content", "automations-settings"]
 const MODELS = ["models", "models-keys", "models-refused", "models-more", "models-add", "models-service", "models-key", "models-failed"]
-const SETTINGS = ["settings", "settings-appearance", "settings-notifications", "settings-keybinds", "settings-memory", "settings-runtimes", "settings-diagnostics", "settings-problems"]
+const SETTINGS = ["settings", "settings-tools", "settings-sites", "settings-appearance", "settings-notifications", "settings-keybinds", "settings-memory", "settings-runtimes", "settings-diagnostics", "settings-problems"]
 const OVER = ["chat-menu", "rename", "delete", "search", "search-found", "gone", "zoomed"]
 const BESIDE = ["files", "changes", "comments", "terminal", "preview", "code", "block"]
-const PAGES = ["home", "chat", "composer", "model-picker", "approval", ...SETTINGS, ...ACCOUNT, ...WALLET, ...MODELS, "extensions", ...EXTENSIONS, ...AUTOMATIONS, ...OVER, ...BESIDE]
+const PAGES = ["home", ...CHAT, ...COMPOSER, "model-picker", "approval", ...SETTINGS, ...ACCOUNT, ...WALLET, ...MODELS, "extensions", ...EXTENSIONS, ...AUTOMATIONS, ...OVER, ...BESIDE]
 const LOOKS = ["light", "dark"]
 const root = resolve(import.meta.dir, "../..")
 const shots = resolve(process.env.CODEPUPPY_SHOTS ?? join(homedir(), ".cache/cp-native-u30/shots/pages"))

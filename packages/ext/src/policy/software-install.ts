@@ -124,6 +124,11 @@ export function isSoftwareInstall(resources: readonly string[]): boolean {
   return installs(resources.map(resourceCommand), new Set(), 0)
 }
 
+/** The same of a whole command as the model wrote it. */
+export function installsSoftware(command: string): boolean {
+  return installs(scriptCommands(command), new Set(), 0)
+}
+
 /**
  * #2000 C1 review: the request's global installs and declared add-on commands (`addons`, from `declaredAddonResources`) as their
  * static words — what an approval of this request covers, and so what main may run outside the fence. A command whose words the

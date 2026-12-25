@@ -281,11 +281,10 @@ impl HostCore {
 }
 
 impl DesktopHost {
-    /// The user comes back to a window.
-    pub(crate) fn window_focused(&self) {
+    /// The user comes back to `window`.
+    pub(crate) fn window_focused(&self, window: WindowId) {
         let mut core = self.core.borrow_mut();
         core.account_seen_again();
-        // They may have edited its document in another application.
-        core.observe_capability();
+        core.look_at_own_files(window);
     }
 }

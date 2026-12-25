@@ -49,6 +49,9 @@ pub enum TaskSubmitError {
     /// The lane has no worker: it was stopped, or none can be started.
     #[error("the background worker is not running; nothing was accepted")]
     WorkerStopped,
+    /// It is work nobody pressed for, and a clear empties the data root. It is offered again once that is over.
+    #[error("what is stored is being cleared; nothing was accepted")]
+    Clearing,
     /// The account or the data root the work was for is gone.
     #[error("what the work was for is over; nothing was accepted")]
     Superseded,

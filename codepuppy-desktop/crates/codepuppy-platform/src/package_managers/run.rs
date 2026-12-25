@@ -18,7 +18,7 @@ use crate::process::{ManagedChild, ProcessSpec};
 use crate::proxy::{Chunk, close_with, head_end, read_some, write_all};
 
 /// How long a package manager, and everything it started, has to end once it is asked to.
-const GRACE: Duration = Duration::from_secs(3);
+pub(super) const GRACE: Duration = Duration::from_secs(3);
 /// Between two looks whether a program that says nothing more has ended.
 const LOOK_EVERY: Duration = Duration::from_millis(20);
 /// How long a helper that was told the end may take to leave.
@@ -410,7 +410,7 @@ impl Drop for Alone<'_> {
 }
 
 /// One process of `Ledger::running`.
-struct Running<'a>(&'a Engine);
+pub(super) struct Running<'a>(pub &'a Engine);
 
 impl Drop for Running<'_> {
     fn drop(&mut self) {

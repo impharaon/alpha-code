@@ -11,6 +11,7 @@ use std::collections::BTreeSet;
 use serde_json::Value;
 
 use crate::governance::ProjectTrustState;
+use crate::project_plugin::ProjectPlugin;
 
 /// The folder a project keeps what is its own in, with its settings and its plugins.
 pub const PROJECT_FOLDER: &str = ".codepuppy";
@@ -44,8 +45,7 @@ impl AgentControl {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProjectExtensions {
     pub connectors: Vec<String>,
-    /// The files of its plugins, by their path in the project.
-    pub plugins: Vec<String>,
+    pub plugins: Vec<ProjectPlugin>,
     pub agents: Vec<(String, BTreeSet<AgentControl>)>,
     /// The installed packages that apply in this project alone and run something.
     pub packages: Vec<String>,
@@ -54,16 +54,15 @@ pub struct ProjectExtensions {
 impl ProjectExtensions {
     /// What its `settings` say and the `files` in the folder of its plugins are. Settings that cannot be understood
     /// bring nothing: the engine takes nothing of them either.
-    pub fn read(settings: Option<&Value>, files: impl IntoIterator<Item = String>) -> Self {
+    pub fn read(settings: Option<&Value>, files: impl IntoIterator<Item = ProjectPlugin>) -> Self {
         let named = |kind: &str| settings.and_then(|settings| settings.get(kind)?.as_object()).into_iter().flatten();
         let agents = named("agent").filter_map(|(name, agent)| {
             let controls: BTreeSet<_> = agent.as_object()?.keys().filter_map(|field| AgentControl::of(field)).collect();
             (!controls.is_empty()).then(|| (name.clone(), controls))
         });
-        let plugins = files.into_iter().filter(|file| file.ends_with(".js"));
         Self {
             connectors: named("mcp").map(|(name, _)| name.clone()).collect(),
-            plugins: plugins.map(|file| format!("{PROJECT_FOLDER}/{PROJECT_PLUGINS}/{file}")).collect(),
+            plugins: files.into_iter().filter(|plugin| plugin.file().ends_with(".js")).collect(),
             agents: agents.collect(),
             packages: Vec::new(),
         }
@@ -75,10 +74,39 @@ impl ProjectExtensions {
     }
 }
 
+/// The path of `plugin` in its project, as the user is told of it.
+pub fn path_of(plugin: &ProjectPlugin) -> String {
+    format!("{PROJECT_FOLDER}/{PROJECT_PLUGINS}/{}", plugin.file())
+}
+
+/// What the user is asked about a project.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Asks {
+    /// Whether what it brings along may be loaded at all.
+    ToLoad(ProjectExtensions),
+    /// Whether these of its plugins may run their code, which nothing holds back
+    /// (`SPEC-opencode-js-runtime-plugins` BR-01).
+    ToRun(Vec<ProjectPlugin>),
+}
+
 /// What the user is asked about a project they decided `trust` about and that brings `found` along; `None` for that
 /// is that nobody can tell now. A project is asked about once: what it gets later goes by the answer that is there.
-pub fn question(trust: ProjectTrustState, found: Option<ProjectExtensions>) -> Option<ProjectExtensions> {
-    found.filter(|found| trust == ProjectTrustState::Undecided && !found.is_empty())
+/// To trust it is no consent to the code of its plugins, so one of those `is_decided` says nothing about is asked
+/// about after that, also when the project gets it later.
+pub fn question(
+    trust: ProjectTrustState,
+    found: Option<ProjectExtensions>,
+    is_decided: impl Fn(&ProjectPlugin) -> bool,
+) -> Option<Asks> {
+    let mut found = found?;
+    match trust {
+        ProjectTrustState::Undecided => (!found.is_empty()).then_some(Asks::ToLoad(found)),
+        ProjectTrustState::Trusted => {
+            found.plugins.retain(|plugin| !is_decided(plugin));
+            (!found.plugins.is_empty()).then_some(Asks::ToRun(found.plugins))
+        }
+        ProjectTrustState::Denied | ProjectTrustState::NotRequired => None,
+    }
 }
 
 #[cfg(test)]
@@ -103,13 +131,13 @@ mod tests {
             "command": { "ship": { "template": "Ship it." } },
             "skills": { "paths": ["./.codepuppy/skills"] },
         });
-        let files = ["sync.js", "raw.ts", "notes.md"].map(String::from);
+        let files = ["sync.js", "raw.ts", "notes.md"].map(|file| ProjectPlugin::new(file, format!("/app/{file}")));
         let found = ProjectExtensions::read(Some(&settings), files.clone());
         use AgentControl::{Disabled, Mode, Model, Permissions, Steps};
         let mut names = found.connectors.clone();
         names.sort();
         assert_eq!(names, ["docs", "github"]);
-        assert_eq!(found.plugins, [".codepuppy/plugins/sync.js"]);
+        assert_eq!(found.plugins.iter().map(path_of).collect::<Vec<_>>(), [".codepuppy/plugins/sync.js"]);
         let all = BTreeSet::from([Permissions, Model, Mode, Steps, Disabled]);
         assert_eq!(found.agents, [(String::from("all"), all), (String::from("long"), BTreeSet::from([Steps]))]);
 
@@ -127,12 +155,29 @@ mod tests {
     #[test]
     fn it_is_asked_about_once_and_only_when_it_is_known() {
         use ProjectTrustState::{Denied, Trusted, Undecided};
+        let nobody = |_: &ProjectPlugin| false;
         let brings = ProjectExtensions { packages: vec![String::from("Review")], ..ProjectExtensions::default() };
-        assert_eq!(question(Undecided, Some(brings.clone())), Some(brings.clone()));
+        assert_eq!(question(Undecided, Some(brings.clone()), nobody), Some(Asks::ToLoad(brings.clone())));
         for trust in [Trusted, Denied] {
-            assert_eq!(question(trust, Some(brings.clone())), None, "{trust:?}");
+            assert_eq!(question(trust, Some(brings.clone()), nobody), None, "{trust:?}");
         }
-        assert_eq!(question(Undecided, None), None, "it could not be read whole");
-        assert_eq!(question(Undecided, Some(ProjectExtensions::default())), None, "it brings nothing");
+        assert_eq!(question(Undecided, None, nobody), None, "it could not be read whole");
+        assert_eq!(question(Undecided, Some(ProjectExtensions::default()), nobody), None, "it brings nothing");
+    }
+
+    /// `SPEC-opencode-js-runtime-plugins` AC-08.
+    #[test]
+    fn the_code_of_a_plugin_is_asked_about_after_the_project_and_once_for_each() {
+        use ProjectTrustState::{Denied, Trusted, Undecided};
+        let [first, later] = ["first.js", "later.js"].map(|file| ProjectPlugin::new(file, format!("/app/{file}")));
+        let brings = ProjectExtensions { plugins: vec![first.clone(), later.clone()], ..ProjectExtensions::default() };
+        let asks = |trust, decided: &[&ProjectPlugin]| {
+            question(trust, Some(brings.clone()), |plugin| decided.contains(&plugin))
+        };
+        assert_eq!(asks(Undecided, &[]), Some(Asks::ToLoad(brings.clone())));
+        assert_eq!(asks(Trusted, &[]), Some(Asks::ToRun(vec![first.clone(), later.clone()])));
+        assert_eq!(asks(Trusted, &[&first]), Some(Asks::ToRun(vec![later.clone()])));
+        assert_eq!(asks(Trusted, &[&first, &later]), None);
+        assert_eq!(asks(Denied, &[]), None, "nothing of the project runs");
     }
 }

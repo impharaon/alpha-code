@@ -1,37 +1,25 @@
-//! What was typed and not sent, on this computer: read once after the first frame, and written behind the
-//! typing on the host lane, never by a frame. At most one write is on its way and the next takes all that was
-//! typed since, so fast typing writes no more often than the disk takes it. What the disk did not take is
-//! written again after a moment.
+//! What was typed in the chats and not sent, as [`crate::application::kept`] has it on this computer.
 
-use codepuppy_contracts::ports::MonotonicInstant;
 use codepuppy_storage::UnsentTextsFileStore;
 
 use super::*;
-
-/// How long nothing is written after a write that went wrong.
-const WRITE_AGAIN_NANOS: u64 = 5_000_000_000;
+use crate::application::kept::Kept;
 
 pub(super) struct KeptTexts {
     store: UnsentTextsFileStore,
-    /// What was read there or is written there for certain; `None` while nobody knows what is there.
-    stored: Option<UnsentTexts>,
-    /// Nothing is written before it is known what earlier runs kept.
-    is_read: bool,
-    is_writing: bool,
-    /// When the write that went wrong last was asked for.
-    failed: Option<MonotonicInstant>,
+    texts: Kept<UnsentTexts>,
 }
 
 impl KeptTexts {
     /// The data root may have been emptied or not: what is known is written again.
     pub(super) fn is_uncertain(&mut self) {
-        self.stored = None;
+        self.texts.is_uncertain();
     }
 }
 
 impl ConversationScope {
     pub(in crate::application) fn start(store: UnsentTextsFileStore, is_staged: bool) -> Self {
-        let kept = KeptTexts { store, stored: None, is_read: false, is_writing: false, failed: None };
+        let kept = KeptTexts { store, texts: Kept::default() };
         let mut scope = Self {
             session: SessionService::new(),
             kept,
@@ -52,9 +40,13 @@ impl ConversationScope {
 
     /// `texts` are what this computer keeps now.
     pub(super) fn unsent_known(&mut self, texts: UnsentTexts) {
-        (self.kept.is_read, self.kept.stored) = (true, Some(texts.clone()));
+        self.kept.texts.known(texts.clone());
         // Hearing of them cannot fail.
         self.session.apply(codepuppy_session::Command::UnsentRead { texts }).ok();
+    }
+
+    pub(in crate::application) fn unsent_is_due(&mut self) {
+        self.kept.texts.is_due();
     }
 }
 
@@ -90,38 +82,29 @@ impl HostCore {
         }
     }
 
-    /// The next write waits for nothing: there may be no later one.
-    pub(in crate::application) fn unsent_is_due(&mut self) {
-        self.conversation.kept.failed = None;
-    }
-
-    /// Has what changed since the last write written, unless one is on its way or a clear empties the data
-    /// root. Returns whether it handed one to the lane. A text that cannot be written stays due, and is only not
-    /// there after a restart, which nobody is told.
+    /// [`Self::store_kept`] for the texts.
     pub(in crate::application) fn store_unsent(&mut self) -> bool {
-        let (is_clearing, now) = (self.data_clear.is_running(), self.kernel.clock.monotonic());
+        let now = self.kernel.clock.monotonic();
         let ConversationScope { session, kept, .. } = &mut self.conversation;
         let texts = &session.snapshot().unsent;
-        let rests = kept.failed.is_some_and(|failed| now.saturating_elapsed_since(failed) < WRITE_AGAIN_NANOS);
-        if is_clearing || rests || !kept.is_read || kept.is_writing || kept.stored.as_ref() == Some(texts) {
+        if !kept.texts.is_to_write(now, |stored| stored == texts) {
             return false;
         }
         let (store, texts) = (kept.store.clone(), texts.clone());
         let write = move || -> Settle<ConversationScope> {
             let is_written = store.commit(&texts).is_ok();
             Box::new(move |own, _, _| {
-                own.kept.is_writing = false;
-                own.kept.failed = (!is_written).then_some(now);
-                own.kept.stored = is_written.then_some(texts);
+                own.kept.texts.ended(now, is_written.then_some(texts));
                 None
             })
         };
-        let write = Job::on(LaneName::Host, write).within(&[]).lost_untold();
+        // No window shows that it is kept.
+        let write = Job::on(LaneName::Host, write).within(&[]).lost_untold().draws_what_it_says().by_itself();
         // One the lane has no room for is offered with the next poll.
-        if self.queue(write.if_lost(|own, _, _| own.kept.is_writing = false)).is_err() {
+        if self.queue(write.if_lost(|own, _, _| own.kept.texts.not_begun())).is_err() {
             return false;
         }
-        self.conversation.kept.is_writing = true;
+        self.conversation.kept.texts.begins();
         true
     }
 }

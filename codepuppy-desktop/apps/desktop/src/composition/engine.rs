@@ -40,7 +40,7 @@ use codepuppy_engine::managed::RevisionDelivery;
 use codepuppy_engine::sidecar_wire::{CredentialRefEntry, PackageLanguageOpen, UnattendedSession};
 use codepuppy_engine::{
     EngineApproval, EngineConnectionHandle, EngineElicitation, EngineLiveNotification, EngineReadError,
-    LiveModelsFileAdapter, RegistersFor, Restarts, UnattendedDelivery,
+    LiveModelsFileAdapter, RegistersFor, Restarts, SessionLine, UnattendedDelivery,
 };
 use codepuppy_extensions::local_app::{AppState, NeededApp};
 use codepuppy_extensions::process::AppPlaces;
@@ -50,7 +50,7 @@ use codepuppy_platform::package_managers::Destination;
 use codepuppy_platform::{ProcessSpec, ProcessSupervisor, ReleaseOutcome, StopOutcome, SupervisedId};
 use codepuppy_session::timeline::HistorySnapshot;
 use codepuppy_session::{
-    CallKind, CallsUnread, ChatListing, ControlFailure, ElicitationReply, EngineControl, EngineControlPort,
+    CallKind, CallsUnread, ChatListing, ControlFailure, ElicitationReply, EngineControl, EngineControlPort, Helper,
     PromptReceipt, PromptReconcilePort, PromptTransportPort, ReconcileOutcome, SentCommand, SlashCall, send_prepared,
 };
 use codepuppy_settings::runtimes::RuntimesPort;
@@ -154,6 +154,11 @@ pub trait EngineLivePort: Send + Sync {
         let connection = self.connection()?;
         connection.session_lineage(session, &connection.directories().to_engine(directory).ok()?)
     }
+    /// The sessions that run now and those of `asked`, each with whom it works for. Waits for the engine, so never
+    /// on the UI thread.
+    fn session_lines(&self, asked: &BTreeSet<SessionId>) -> Result<Vec<SessionLine>, EngineReadError> {
+        self.connection().ok_or(EngineReadError::Refused)?.session_lines(asked)
+    }
     /// Whether the engine reported ready with the desktop's own extension active in it.
     fn extension_active(&self) -> bool {
         false
@@ -191,6 +196,9 @@ pub trait EngineLivePort: Send + Sync {
     fn destinations(&self, _asked: &EngineApproval, _cwd: &CanonicalDirectory) -> Vec<Destination> {
         Vec::new()
     }
+    /// The user allowed `installs` for good, as their card showed them ([`Self::destinations`]). Writes that down, so
+    /// never on the UI thread.
+    fn allowed_for_good(&self, _installs: &[Destination]) {}
     /// Gives the engine the credentials that count now and waits up to `limit` until its extension works
     /// by them, which whoever saved one of them may need to know. Never on the UI thread.
     fn push_credentials(&self, _limit: Duration) -> RevisionDelivery {
@@ -255,6 +263,33 @@ impl std::fmt::Debug for EngineRuntimePorts {
     }
 }
 
+/// What an engine that runs can be behind in: it has it from its start, or could not take it up since.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Aspect {
+    /// Who it works for, where it calls models and with which keys of the user.
+    Account,
+    /// The folders it writes in: one the user took back is still open.
+    Folders,
+    /// The code of the packages and what else changed about them.
+    Packages,
+    /// The files it reads as it starts: the user's configuration, his endpoints and the lists of models.
+    Files,
+    /// The projects of the user: one he closed since may still be open in it. The activator does not know that.
+    Projects,
+}
+
+/// Nothing new begins on an engine that is behind in one of these: the user allows that no longer. With earlier files or
+/// packages, or a project that was closed, it takes the work all the same while something else runs in it, as the
+/// released client has it.
+const CLOSING: [Aspect; 2] = [Aspect::Account, Aspect::Folders];
+
+impl Aspect {
+    /// Whether `demand` goes by it: what only reads needs nothing of what changed in the files.
+    fn is_of(self, demand: EngineDemand) -> bool {
+        self != Self::Files || demand.begins_a_turn()
+    }
+}
+
 /// Starts, stops and leaves engines. Called off the UI thread only, once per instance.
 pub trait EngineActivatorPort: Send + Sync {
     /// Who runs the engines of this activator: only a managed one is ever stopped.
@@ -296,44 +331,30 @@ pub trait EngineActivatorPort: Send + Sync {
     fn hand_over_configuration(&self, _builtin: serde_json::Map<String, serde_json::Value>) -> HandOver {
         HandOver::NoneRuns
     }
-    /// Whether the user's own configuration was written since it was handed over last, so that the engine works by
-    /// an earlier one. Asked before a turn begins, on whichever thread that is: it waits for nothing.
-    fn has_earlier_configuration(&self, _instance: EngineInstanceId) -> bool {
-        false
-    }
+    /// Whether the engine works by an earlier `aspect` than counts now, so that only another one has it throughout:
+    /// the one place that says so. It waits for nothing, whichever thread asks.
+    fn is_behind(&self, instance: EngineInstanceId, aspect: Aspect) -> bool;
     /// Brings a running engine up to date with what its account calls models with now, as far as it
-    /// takes that while it runs, and without waiting for it. `false` when only an engine started anew
-    /// would call them that way throughout. An engine this activator does not configure is always up
-    /// to date.
-    fn refresh_models(&self, _instance: EngineInstanceId) -> bool {
-        true
-    }
+    /// takes that while it runs, and without waiting for it.
+    fn refresh_models(&self, _instance: EngineInstanceId) {}
     /// The packages changed in a way an engine that runs takes only by loading its configuration again, which
     /// says `builtin` of its own abilities too. Each is asked to, and does as soon as nothing runs in it. The code
     /// of a package an engine takes only as it starts: where that `is_new`, the ones that run have earlier code
-    /// from here on ([`Self::has_earlier_code`]). Returns the number of the change, which
+    /// from here on ([`Aspect::Packages`]). Returns the number of the change, which
     /// [`SidecarAnswers::packages_loaded`] hears once every engine has it; `None` when none runs, as one that
     /// starts later reads what there is by then.
     fn load_packages(&self, _builtin: serde_json::Map<String, serde_json::Value>, _is_new: bool) -> Option<u64> {
         None
     }
-    /// Whether the engine was started with other code of the packages than counts now, or could not load what
-    /// else changed about them.
-    fn has_earlier_code(&self, _instance: EngineInstanceId) -> bool {
-        false
-    }
-    /// Whether the same engine said that nothing runs in it since, so that another can take its place.
+    /// Whether an engine with earlier code of the packages said that nothing runs in it since, so that another can take
+    /// its place.
     fn waits_for_another(&self, _instance: EngineInstanceId) -> bool {
         false
     }
     /// A folder the user had opened for good is no longer. No fence in force can give one up, so an engine
-    /// that runs or starts now is not up to date from here on ([`Self::refresh_models`]). An activator that
-    /// does not fence its engines has nothing to give up.
+    /// that runs or starts now is behind from here on ([`Aspect::Folders`]). An activator that does not fence its
+    /// engines has nothing to give up.
     fn folder_taken_back(&self) {}
-    /// Whether the engine still has a folder of that kind open.
-    fn has_a_folder_taken_back(&self, _instance: EngineInstanceId) -> bool {
-        false
-    }
     /// The variable `name` as the engine has it. A connector it runs is given no other of this process's own
     /// (`publishPluginEnvironment` of `packages/ui-mac/src/main/plugin-package-data.ts`).
     fn variable(&self, _instance: EngineInstanceId, _name: &str) -> Option<String> {
@@ -484,6 +505,11 @@ impl EngineActivatorPort for CommandEngineActivator {
             self.supervisor.release(id, Duration::ZERO);
         }
     }
+
+    /// It configures none of its engines, so there is nothing one could be behind in.
+    fn is_behind(&self, _instance: EngineInstanceId, _aspect: Aspect) -> bool {
+        false
+    }
 }
 
 /// How long an engine that was out of date before anybody got it has to end.
@@ -535,7 +561,9 @@ impl ResourceDriver<EngineRuntimePorts> for EngineDriver {
             self.note_readiness(ports.live.as_ref());
             // What the account calls models with may have changed while the engine started. Nobody
             // was given this one yet, so the start goes on with another.
-            if context.cancel.is_cancelled() || self.activator.refresh_models(ports.instance) {
+            self.activator.refresh_models(ports.instance);
+            let is_closed = || CLOSING.into_iter().any(|aspect| self.activator.is_behind(ports.instance, aspect));
+            if context.cancel.is_cancelled() || !is_closed() {
                 break ports;
             }
             self.generations.gone(ports.generation);
@@ -567,8 +595,12 @@ struct Generations {
     registered: Mutex<Option<(EngineGeneration, Result<EngineModelsSnapshot, CatalogError>)>>,
     /// The registry's instance each engine that was started and not stopped is.
     instances: Mutex<BTreeMap<EngineGeneration, Instance>>,
+    /// How often this application kept another list of models.
+    lists: AtomicU64,
     /// Says what the engine of a start registers its models for, for a host that keeps them.
     registers_for: OnceLock<RegistersFor>,
+    /// The projects of the user ([`EngineOnDemand::open_projects`]).
+    projects: OnceLock<UserProjects>,
     clock: Arc<dyn ClockPort>,
     restarts: Mutex<Restarts>,
     /// The last one that ended by itself, until it is [asked for](LazyEngine::take_loss).
@@ -587,6 +619,10 @@ struct Instance {
     live: Option<Arc<dyn EngineLivePort>>,
     /// What it registers its models for, as that was just before it was started.
     registers_for: Option<RegisteredFor>,
+    /// How many lists of models had been kept by then.
+    lists: u64,
+    /// How often the user had closed a project just before it was started.
+    closings: u64,
 }
 
 impl Generations {
@@ -605,8 +641,18 @@ impl Generations {
     fn starting(&self, generation: EngineGeneration, context: &StartContext) {
         let (key, lease) = (context.key.clone(), context.generation);
         let registers_for = self.registers_for.get().map(|now| now());
-        let instance = Instance { key, generation: lease, engine: None, lost: false, live: None, registers_for };
+        let lists = self.lists.load(Ordering::SeqCst);
+        let closings = self.projects.get().map_or(0, UserProjects::closings);
+        let (engine, lost, live) = (None, false, None);
+        let instance = Instance { key, generation: lease, engine, lost, live, registers_for, lists, closings };
         self.instances().insert(generation, instance);
+    }
+
+    /// Whether `engine` may have a project open the user closed since it was started.
+    fn has_a_closed_project(&self, engine: EngineInstanceId) -> bool {
+        let instances = self.instances();
+        let closings = instances.values().find(|instance| instance.engine == Some(engine)).map(|it| it.closings);
+        closings.zip(self.projects.get()).is_some_and(|(closings, projects)| projects.closed_since(closings))
     }
 
     fn restarts(&self) -> MutexGuard<'_, Restarts> {
@@ -629,6 +675,12 @@ impl Generations {
         let instances = self.instances();
         let mut running = instances.iter().filter(|(_, instance)| &instance.key == key && !instance.lost);
         running.find_map(|(engine, instance)| Some((*engine, instance.generation, instance.engine?)))
+    }
+
+    /// Whether another list of models was kept since `engine` was started.
+    fn has_earlier_lists(&self, engine: EngineInstanceId) -> bool {
+        let lists = self.lists.load(Ordering::SeqCst);
+        self.instances().values().any(|instance| instance.engine == Some(engine) && instance.lists != lists)
     }
 
     fn registered(&self, generation: EngineGeneration, facts: Result<EngineModelsSnapshot, CatalogError>) {
@@ -802,8 +854,6 @@ pub struct LazyEngine {
     at_rest: Option<(Arc<AccountLink>, ResolvedDataLayout)>,
     /// Has the engine that runs know what is switched on for a folder ([`Self::prepare_folders_with`]).
     folders: OnceLock<Box<PrepareFolder>>,
-    /// The projects of the user ([`Self::open_projects`]).
-    projects: OnceLock<UserProjects>,
 }
 
 type PrepareFolder = dyn Fn(&CanonicalDirectory) + Send + Sync;
@@ -909,7 +959,9 @@ impl LazyEngine {
             next: AtomicU64::new(site.generation.get()),
             registered: Mutex::new(None),
             instances: Mutex::new(BTreeMap::new()),
+            lists: AtomicU64::default(),
             registers_for: OnceLock::new(),
+            projects: OnceLock::new(),
             clock: Arc::clone(&watch),
             restarts: Mutex::default(),
             lost: Mutex::default(),
@@ -939,7 +991,6 @@ impl LazyEngine {
             brought_back: Mutex::default(),
             at_rest: None,
             folders: OnceLock::new(),
-            projects: OnceLock::new(),
         }
     }
 
@@ -978,7 +1029,7 @@ impl LazyEngine {
     /// Whoever works in one of `projects` writes there: every engine has it open before a turn begins in it.
     pub(crate) fn open_projects(&self, projects: UserProjects) {
         // The composition hands them over once.
-        self.projects.set(projects).ok();
+        self.generations.projects.set(projects).ok();
     }
 
     /// A window went to `folder`: the engine that runs has it open from now on, if it is a project of the user.
@@ -990,7 +1041,7 @@ impl LazyEngine {
     }
 
     fn open_project(&self, live: &dyn EngineLivePort, folder: &CanonicalDirectory) {
-        if self.projects.get().is_some_and(|projects| projects.holds(folder)) {
+        if self.generations.projects.get().is_some_and(|projects| projects.holds(folder)) {
             live.open_project(folder, FENCE_REVISION);
         }
     }
@@ -1203,7 +1254,7 @@ impl LazyEngine {
             known.collect()
         };
         for (key, generation, engine) in running {
-            if engine.is_some_and(|engine| self.activator.has_a_folder_taken_back(engine)) {
+            if engine.is_some_and(|engine| self.activator.is_behind(engine, Aspect::Folders)) {
                 // Whether anything holds it is decided as it is stopped.
                 self.registry.expire_idle(&key, generation).ok();
             }
@@ -1220,13 +1271,13 @@ impl LazyEngine {
     /// Whether the engine that runs for `purpose` still has a folder open the user took back.
     fn has_a_folder_taken_back(&self, purpose: EnginePurpose) -> bool {
         let running = self.key(purpose).ok().and_then(|key| self.generations.of_key(&key));
-        running.is_some_and(|(.., instance)| self.activator.has_a_folder_taken_back(instance))
+        running.is_some_and(|(.., instance)| self.activator.is_behind(instance, Aspect::Folders))
     }
 
     /// The same of the engine of `generation`.
     pub(crate) fn has_a_folder_taken_back_in(&self, generation: EngineGeneration) -> bool {
         let engine = self.generations.instances().get(&generation).and_then(|instance| instance.engine);
-        engine.is_some_and(|engine| self.activator.has_a_folder_taken_back(engine))
+        engine.is_some_and(|engine| self.activator.is_behind(engine, Aspect::Folders))
     }
 
     /// The variable `name` as the engine of `generation` has it.
@@ -1263,23 +1314,40 @@ impl LazyEngine {
         engine.is_some_and(|engine| self.activator.contains(engine, folder, connector))
     }
 
-    /// Stops the engine of `key` if it would call models the way the account did before, write where the user no
-    /// longer lets it or run earlier code of a package, so that the request at hand gets one that does not, and
-    /// before a turn begins also if it works by an earlier configuration of the user. An engine that still has work
-    /// keeps running, whoever asks: `true` then. For its code or its configuration alone it takes the request all
-    /// the same, as the released client has it.
+    /// Another list of models was kept: the engines that run have read the one before.
+    pub(crate) fn list_kept(&self) {
+        self.generations.lists.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn is_behind(&self, engine: EngineInstanceId, aspect: Aspect) -> bool {
+        self.activator.is_behind(engine, aspect)
+            || aspect == Aspect::Files && self.generations.has_earlier_lists(engine)
+            || aspect == Aspect::Projects && self.generations.has_a_closed_project(engine)
+    }
+
+    /// Stops the engine of the conversations if it has read other files than there are now, whoever still reads from
+    /// it. For somebody who knows that no work of the user runs in it.
+    pub(crate) fn renew_for_files(&self) {
+        let Ok(key) = self.key(EnginePurpose::Interactive) else { return };
+        if let Some((_, generation, instance)) = self.generations.of_key(&key)
+            && self.is_behind(instance, Aspect::Files)
+        {
+            self.registry.retire(&key, generation);
+        }
+    }
+
+    /// Stops the engine of `key` if it is behind in what `demand` goes by, so that the request at hand gets one that is
+    /// not. An engine that still has work keeps running, whoever asks: `true` then, where nothing new may begin on it.
     fn outdated_at_work(&self, key: &ResourceKey, demand: EngineDemand) -> bool {
         let Some((_, generation, instance)) = self.generations.of_key(key) else { return false };
-        let is_up_to_date = self.activator.refresh_models(instance);
-        let has_earlier_files = || {
-            self.activator.has_earlier_code(instance)
-                || demand.begins_a_turn() && self.activator.has_earlier_configuration(instance)
-        };
-        if is_up_to_date && !has_earlier_files() {
+        self.activator.refresh_models(instance);
+        let is_behind = |aspect: Aspect| aspect.is_of(demand) && self.is_behind(instance, aspect);
+        let is_closed = CLOSING.into_iter().any(is_behind);
+        if !is_closed && ![Aspect::Packages, Aspect::Files, Aspect::Projects].into_iter().any(is_behind) {
             return false;
         }
         // Whether anything holds it is decided as it is stopped, so no work gets in between.
-        if self.registry.expire_idle(key, generation).is_ok() || is_up_to_date {
+        if self.registry.expire_idle(key, generation).is_ok() || !is_closed {
             return false;
         }
         let runs = |slot: SlotView| slot.generation == generation && slot.state() == RuntimeState::Ready;
@@ -1591,6 +1659,7 @@ impl LazyEngine {
         let session = match &said {
             EngineLiveNotification::SessionEvent { session, .. }
             | EngineLiveNotification::HistoryRequired { session }
+            | EngineLiveNotification::HelperStarted(Helper { works_for: session, .. })
             | EngineLiveNotification::ApprovalSettled { session, .. } => session,
             EngineLiveNotification::ApprovalAsked(asked) => &asked.session,
             EngineLiveNotification::ElicitationAsked(EngineElicitation {
@@ -1637,6 +1706,23 @@ impl LazyEngine {
             directory.filter(|_| !unattended.is_empty()).and_then(|directory| live.lineage(session, directory));
         unattended.contains_key(session)
             || lineage.is_some_and(|all| all.iter().any(|one| unattended.contains_key(one)))
+    }
+
+    /// The sessions the engine of `generation` runs now and those of `asked`, each with whom it works for; `None`
+    /// once that engine is gone. A run nobody attends is not among them, nor what works for one. Never on the UI
+    /// thread.
+    pub fn session_lines(
+        &self,
+        asked: &BTreeSet<SessionId>,
+        generation: EngineGeneration,
+    ) -> Option<Result<Vec<SessionLine>, EngineReadError>> {
+        let lines = self.on_live_of(generation, "conversation.subagents", |live| live.session_lines(asked))?;
+        let unattended = self.unattended().clone();
+        let is_of_a_run = |line: &SessionLine| {
+            let works_for = line.line.iter().map(|helper| &helper.works_for);
+            std::iter::once(&line.session).chain(works_for).any(|session| unattended.contains_key(session))
+        };
+        Some(lines.map(|lines| lines.into_iter().filter(|line| !is_of_a_run(line)).collect()))
     }
 
     /// Reads what the engine of `generation` holds of `session`; `None` once that engine is gone. What
@@ -1835,6 +1921,12 @@ impl LazyEngine {
     pub fn destinations(&self, asked: &EngineApproval, cwd: &CanonicalDirectory) -> Vec<Destination> {
         self.on_live_of(asked.fence.engine_generation, "permissions.install", |live| live.destinations(asked, cwd))
             .unwrap_or_default()
+    }
+
+    /// The user allowed `installs` of the engine of `generation` for good. See [`EngineLivePort::allowed_for_good`].
+    pub fn allowed_for_good(&self, generation: EngineGeneration, installs: &[Destination]) {
+        // Where the engine is gone, their folders are asked about again.
+        self.on_live_of(generation, "permissions.install", |live| live.allowed_for_good(installs));
     }
 
     /// Gives the running engine of `purpose` the credentials that count now. See

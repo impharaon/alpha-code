@@ -1,9 +1,24 @@
 // Runs a test program of the repository beside an unpacked candidate, away from the repository, and says what it touched. Which
-// program that is, and what its tests are, is the matter of the script that asks (`verify-t22-t25.ts`, `verify-services.ts`).
-import { mkdirSync } from "node:fs"
-import { join } from "node:path"
+// program that is, and what its tests are, is the matter of the script that asks (`verify-t22-t25.ts`, `verify-services.ts`,
+// `verify-permissions.ts`).
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs"
+import { join, resolve } from "node:path"
 import { detachedEnvironment, developerFolders, place } from "./detached"
 import { expect, foreign, watch } from "./verify-candidate"
+
+/**
+ * Has `play` use a home beside the evidence, not in a temporary folder: every fence lets a command write in those, so what a scene sees
+ * of a project there says nothing. The home is gone afterwards.
+ */
+export async function inAHomeOfItsOwn<T>(evidence: string, play: (variables: Record<string, string>) => Promise<T>) {
+  mkdirSync(resolve(evidence), { recursive: true })
+  const home = mkdtempSync(join(resolve(evidence), "home-"))
+  try {
+    return await play({ HOME: home, CFFIXED_USER_HOME: home })
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+}
 
 /** Plays in `folder` beside the application `app`. A test program is told both, and `more`. */
 export function player(folder: string, app: string, more: Record<string, string> = {}) {

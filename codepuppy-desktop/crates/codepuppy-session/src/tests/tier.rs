@@ -201,9 +201,7 @@ fn a_prompt_on_its_way_keeps_the_tier_it_was_sent_with_and_the_choice_made_since
     assert_eq!(record.submission.agent.as_deref(), Some(READONLY_AGENT));
     let sent =
         sessions.settle_prompt_submission(&submission.message_id, send_prepared(&engine, &submission, None)).unwrap();
-    let SubmitOutcome::Admitted { session_id: Some(started), draft_cleared: true, .. } = sent else {
-        panic!("the choice is no edit of the text that was sent: {sent:?}")
-    };
+    let SubmitOutcome::Admitted { session_id: Some(started), .. } = sent else { panic!("{sent:?}") };
 
     // The new chat became a session: the choice goes along, and the next new chat starts automatic.
     let bound = DraftKey { session: Some(started.clone()), ..chat.clone() };

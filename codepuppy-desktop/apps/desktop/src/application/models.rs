@@ -1049,7 +1049,7 @@ impl HostCore {
                 None
             })
         };
-        let store = Job::on(LaneName::Account, store).asked_in(window).within(&[Scope::Account]);
+        let store = Job::on(LaneName::Account, store).asked_in(window).within(&[Scope::Account]).for_its_account();
         self.submit(store.if_lost(move |_, _, effects| {
             effects.settle(ModelsEffect::FormKeyed { save: lost, stored: Err(HostError::Interrupted) });
             effects.look_again(ModelsEffect::LooseKeys);

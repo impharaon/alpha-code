@@ -41,7 +41,7 @@ use codepuppy_automation::{AutomationTask, CatchUpPolicy, RunPhase, ScheduleSpec
 use codepuppy_cloud::{CloudToolCall, DispatchOutcome, FirstPartyCloudTool, ModerationVerdict};
 use codepuppy_contracts::entities::{
     AccountEpoch, AutomationId, CanonicalDirectory, EngineGeneration, EnginePurpose, InstallScope, PackageId,
-    PreviewResourceRef,
+    PreviewResourceRef, ProviderId,
 };
 use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::models::{ModelSource, SelectedInvalidReason, SendBlockReason};
@@ -75,6 +75,7 @@ use codepuppy_workspace::{ClearAbortReason, ClearLevel, ClearPhase};
 use entrypoints::*;
 use feature_conversation::COMPOSER;
 use feature_customization::{OPTIONS_SAVE, option_input};
+use feature_models::PickerAction;
 use packages::{PLUGIN_ENTRY, host_code, install, pid};
 use production::account_of;
 use serde_json::{Value, json};
@@ -918,6 +919,61 @@ fn clear_beside_a_sign_in(name: &str, agrees_late: bool) {
     press(&mut models, "models/byok-save");
     assert_eq!((waits(), has_key()), ([false, true], true), "nothing has to be typed again");
     assert_eq!((pages.removing.overstayed(), lists.overstayed()), (0, 0));
+    world.nothing_left_this_computer();
+}
+
+/// The endpoint the user added stays when the credentials go, its key does not: not the one it had, and not a new
+/// one that is saved while they go. What was typed is still in the form and can be saved.
+#[test]
+fn a_new_key_of_an_endpoint_saved_while_the_credentials_go_does_not_come_back() {
+    let world = World::new("g8-clear-endpoint-key");
+    let pages = Arc::new(SlowPages::default());
+    let mut composed = world.compose();
+    composed.environment.web_surfaces = Some(pages.clone());
+    let host = composed.desktop_host(world.config(Some(world.directory())));
+    let mut rt = window(&host, Surface::Settings);
+    let mut models = window(&host, Surface::Models);
+    press(&mut models, "models/picker");
+    press(&mut models, "models/custom-add");
+    for (field, text) in [
+        ("models/custom-id", "my-lab"),
+        ("models/custom-name", "my-lab"),
+        ("models/custom-url", "https://lab.example.test/v1"),
+        ("models/custom-model", "lab-large"),
+        ("models/custom-key", "FAKE-first-key"),
+    ] {
+        fill(&mut models, field, text);
+    }
+    host.picker_action(id_of(&models), PickerAction::SaveCustomProvider).unwrap();
+    settle_writes(&mut models);
+    let keyed = || {
+        let known = host.account_service().unwrap().snapshot().byok_providers;
+        known.iter().map(|id| id.as_str().to_owned()).collect::<Vec<_>>()
+    };
+    assert_eq!(keyed(), ["my-lab"]);
+
+    let edit = PickerAction::EditCustomProvider(ProviderId::new("my-lab").unwrap());
+    host.picker_action(id_of(&models), edit).unwrap();
+    refresh(&mut models);
+    fill(&mut models, "models/custom-key", "FAKE-new-key");
+    pages.is_slow.store(true, SeqCst);
+    host.clear_as_asked(id_of(&rt), ClearLevel::Credentials).unwrap();
+    until(&mut rt, "the removal", |_| pages.removing.entered() == 1);
+    host.picker_action(id_of(&models), PickerAction::SaveCustomProvider).unwrap();
+    until(&mut rt, "the save waits", |rt| host_of(rt).runtime_diagnostics().lane_loads()["account"].is_held);
+    pages.removing.release(1);
+    until(&mut rt, "the end of the clear", |rt| {
+        !matches!(host_of(rt).clear_phase(), ClearPhase::Quiescing { .. } | ClearPhase::Wiping { .. })
+    });
+    settle_writes(&mut rt);
+    settle_writes(&mut models);
+    assert!(matches!(host.clear_phase(), ClearPhase::Completed { .. }), "{:?}", host.clear_phase());
+    assert_eq!(keyed(), [] as [String; 0], "stored again after they went");
+
+    host.picker_action(id_of(&models), PickerAction::SaveCustomProvider).unwrap();
+    settle_writes(&mut models);
+    assert_eq!(keyed(), ["my-lab"], "nothing has to be typed again");
+    assert_eq!(pages.removing.overstayed(), 0);
     world.nothing_left_this_computer();
 }
 

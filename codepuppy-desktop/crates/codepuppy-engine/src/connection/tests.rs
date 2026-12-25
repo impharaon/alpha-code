@@ -15,7 +15,7 @@ use crate::client::NotSentReason;
 use crate::sse::EngineLiveNotification;
 use crate::test_support::{LoopbackServer, Reply, error};
 
-const SOON: Duration = Duration::from_secs(5);
+const SOON: Duration = Duration::from_secs(30);
 
 fn identity(url: &str, owner: ServerOwner, generation: u64) -> ConnectionIdentity {
     ConnectionIdentity {

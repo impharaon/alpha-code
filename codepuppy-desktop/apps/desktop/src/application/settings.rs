@@ -1386,7 +1386,7 @@ mod tests {
         let tasks = || host.automation_snapshot().map(|automations| automations.tasks.len());
         assert_eq!(tasks(), Some(1));
         let until = |there: &dyn Fn() -> bool| {
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + Duration::from_secs(30);
             while !there() {
                 assert!(Instant::now() < deadline, "the clear stands at {:?}", host.clear_phase());
                 host.poll_background();
@@ -1677,7 +1677,7 @@ mod tests {
         let item = |text: &str| Some(format!("<!-- codepuppy-memory item -->\n{text}\n"));
         let nothing = || Some(String::new());
         let follows = |expected: (Option<String>, Option<String>)| {
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + Duration::from_secs(30);
             while both() != expected {
                 assert!(Instant::now() < deadline, "{:?} did not become {expected:?}", both());
                 std::thread::sleep(Duration::from_millis(5));

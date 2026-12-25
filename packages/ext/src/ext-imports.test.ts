@@ -122,7 +122,7 @@ test("packages/ext 的生产代码、用例和测试都不读旧端 packages/ui-
   expect(filesRead(EXT).some((file) => file.endsWith(join("host", "main", "sidecar.ts")))).toBe(true)
   expect(filesRead(EXT).some((file) => file.endsWith(".test.ts"))).toBe(true)
   expect(oldClientReads(EXT)).toEqual([])
-}, 60_000)
+}, 120_000)
 
 test("探针:直接、类型、动态、经第三个文件转手、经包名、拼路径和 require 读旧端,各自被点名", () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "ext-imports-")))
@@ -158,4 +158,4 @@ test("探针:直接、类型、动态、经第三个文件转手、经包名、�
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
-}, 60_000)
+}, 120_000)

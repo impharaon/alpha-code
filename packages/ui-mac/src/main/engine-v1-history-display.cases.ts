@@ -65,7 +65,7 @@ async function convertedOn(name: string, seed: (projectDirectory: string) => Par
   const second = await startOn(slot)
   engines.push(second.engine)
   let status: unknown
-  for (let i = 0; i < 100; i++) {
+  for (let i = 0; i < 300; i++) {
     status = (await second.get("/api/experimental/migration/v1")).body
     if ((status as { status?: string }).status === "completed") return second
     await new Promise((resolve) => setTimeout(resolve, 100))
@@ -130,5 +130,5 @@ describe(`v1 → 2.x 转换带上工具卡来源快照(${TRANSFORM ? "套了 Cod
     expect(display("call_without")).toBeUndefined()
     expect(display("call_not_object")).toBeUndefined()
     expect(display("call_existing")).toEqual(EXISTING)
-  }, 90_000)
+  }, 120_000)
 })

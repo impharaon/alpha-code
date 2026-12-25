@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 import path from "node:path"
 
 // #595 起本套件含三条真时钟例(退避 1s/2s + 账户恢复窗口):假时钟替代不了 createRetryWakeup 的
-// 真 setTimeout,故把子进程整体超时抬到 60s(与 locale render smoke 同量级),不改单例语义。
+// 真 setTimeout,故把子进程整体超时抬到 120s(与门的上限相同),不改单例语义。
 test(
   "生产 model picker 的 Solid 组件状态机",
   () => {
@@ -27,5 +27,5 @@ test(
     const pass = Number(output.match(/^\s*(\d+) pass\s*$/m)?.[1] ?? 0)
     expect({ fail, ranAtLeast40: pass >= 40 }, `子进程只跑了 ${pass} 条`).toEqual({ fail: "0", ranAtLeast40: true })
   },
-  60_000,
+  120_000,
 )

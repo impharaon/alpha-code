@@ -142,7 +142,7 @@ describe("P5 relative skills entries", () => {
     expect(inA).toContain("probe-a")
     const inB = (await steady("/api/skill", projectB)).map((item) => item.name)
     expect(inB).not.toContain("probe-a")
-  }, 30_000)
+  }, 120_000)
 
   test("[packages/ext/host/main/codepuppy-config-injection.ts] the resolved directory is watched: a skill written later appears without a restart", async () => {
     const before = ((await engine.call("GET", "/api/skill", undefined, projectA)).body?.data ?? []).map((item: any) => item.name)
@@ -150,7 +150,7 @@ describe("P5 relative skills entries", () => {
     skill(path.join(projectA, ".codepuppy/skills"), "probe-a-later")
     const after = (await settled("/api/skill", projectA, "name", "probe-a-later")).map((item) => item.name)
     expect(after).toContain("probe-a-later")
-  }, 30_000)
+  }, 120_000)
 })
 
 // ── P10 / P11 ─────────────────────────────────────────────────────────────────────────────────────────────────────

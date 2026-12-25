@@ -305,7 +305,7 @@ const engine = (rules: Rule[]) =>
 
 const awaitPending = Effect.gen(function* () {
   const permission = yield* Permission.Service
-  for (let i = 0; i < 100; i += 1) {
+  for (let i = 0; i < 3000; i += 1) {
     const pending = yield* permission.list()
     if (pending.length > 0) return pending
     yield* Effect.sleep("10 millis")

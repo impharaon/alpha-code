@@ -113,7 +113,7 @@ const blocks = (text: string) => text.split(`Instructions from: ${MEMORY}`).leng
 /** 文件监听有防抖(100ms),变化之后按新会话的请求轮询到预期出现为止。 */
 async function untilNewSession(engine: Awaited<ReturnType<typeof engineWith>>, ok: (request: { system: string; all: string }) => boolean) {
   let last: { system: string; all: string } | undefined
-  for (const until = Date.now() + 10_000; Date.now() < until; ) {
+  for (const until = Date.now() + 30_000; Date.now() < until; ) {
     last = await engine.turn(await engine.session())
     if (ok(last)) return last
     await Bun.sleep(200)

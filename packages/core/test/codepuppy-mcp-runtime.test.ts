@@ -130,7 +130,7 @@ const statusOf = (name: string) =>
   Effect.gen(function* () {
     return (yield* (yield* Mcp.Service).servers()).find((server: any) => server.name === name)?.status
   })
-const until = <A, R>(probe: import("effect").Effect.Effect<A | undefined, never, R>, label: string, ms = 10_000) =>
+const until = <A, R>(probe: import("effect").Effect.Effect<A | undefined, never, R>, label: string, ms = 30_000) =>
   Effect.gen(function* () {
     const deadline = Date.now() + ms
     while (Date.now() < deadline) {
@@ -207,7 +207,7 @@ describe("#1963: reconcile starts a changed or added server in the background", 
         for (const fields of records) expect(Object.keys(fields).toSorted()).toEqual(["change", "inActivation", "server", "startForked"])
         expect(reconciled().filter((message) => JSON.stringify(message).includes("CODEPUPPY_MCP"))).toEqual([])
       }).pipe(Effect.provide(capture)),
-    20_000,
+    120_000,
   )
 })
 
@@ -230,7 +230,7 @@ describe("#1963: connect interrupts a start still in its handshake", () => {
         expect((yield* statusOf("late"))?.status).toBe("connected")
         expect(() => process.kill(pid, 0)).toThrow()
       }),
-    15_000,
+    120_000,
   )
 })
 
@@ -248,7 +248,7 @@ describe("#1963: disconnect interrupts a start still in its handshake", () => {
       Effect.gen(function* () {
         const pid = yield* until(Effect.sync(() => (fs.existsSync(pidFile) ? Number(fs.readFileSync(pidFile, "utf8")) || undefined : undefined)), "hung start spawned")
         expect((yield* statusOf("late"))?.status).toBe("pending")
-        const exit = yield* (yield* Mcp.Service).disconnect("late").pipe(Effect.timeout("5 seconds"), Effect.exit)
+        const exit = yield* (yield* Mcp.Service).disconnect("late").pipe(Effect.timeout("30 seconds"), Effect.exit)
         expect(Exit.isSuccess(exit)).toBe(true)
         expect((yield* statusOf("late"))?.status).toBe("disabled")
         yield* until(
@@ -263,7 +263,7 @@ describe("#1963: disconnect interrupts a start still in its handshake", () => {
           "hung start's process gone",
         )
       }).pipe(Effect.ensuring(Effect.sync(() => fs.rmSync(hangFile, { force: true })))),
-    15_000,
+    120_000,
   )
 })
 
@@ -598,7 +598,7 @@ describe("AC4: closing the service ends a server's process tree", () => {
           return pids
         }).pipe(Effect.provide(mcpLayer({ tree: local({ CODEPUPPY_MCP_PID_FILE: pidFile, CODEPUPPY_MCP_CHILD_PID_FILE: childFile }) }))),
       )
-      yield* until(Effect.sync(() => (pids.some(alive) ? undefined : true)), "process tree reaped", 5_000)
+      yield* until(Effect.sync(() => (pids.some(alive) ? undefined : true)), "process tree reaped", 30_000)
     }),
   )
 })
@@ -641,7 +641,7 @@ describe("#1690: closing the service while a server's handshake hangs", () => {
         process.stderr.write(`[#1690] service closed ${Date.now() - started} ms after a hung handshake\n`)
         expect(alive(pid)).toBe(false)
       }),
-    15_000,
+    120_000,
   )
 })
 

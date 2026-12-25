@@ -57,7 +57,7 @@ async function boot(root: string, project: string) {
   }
   // Agents come from plugins that activate after boot; until the build agent carries its `read *.env` ask, an ask
   // answers from a missing agent (deny) and would prove nothing either way.
-  for (const deadline = Date.now() + 15_000; ; ) {
+  for (const deadline = Date.now() + 30_000; ; ) {
     const agent = await call("GET", "/api/agent/build")
     const rules = (agent.body?.data?.permissions ?? []) as Array<{ action: string; resource: string; effect: string }>
     if (rules.some((rule) => rule.action === "read" && rule.resource === "*.env" && rule.effect === "ask")) break

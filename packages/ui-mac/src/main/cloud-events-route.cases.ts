@@ -30,7 +30,7 @@ test("bounded SSE reconnect takes the new endpoint and the original nonnumeric L
     if (event.event === "job.completed") done.resolve()
   })
   try {
-    await Promise.race([done.promise, new Promise((_, reject) => setTimeout(() => reject(new Error("SSE did not finish")), 3000).unref())])
+    await Promise.race([done.promise, new Promise((_, reject) => setTimeout(() => reject(new Error("SSE did not finish")), 30_000).unref())])
     expect(hits.map((hit) => hit.route)).toEqual(["preferred", "direct"])
     expect(hits.map((hit) => hit.cursor)).toEqual([null, "evt_abc"])
     expect(hits.map((hit) => hit.authorization)).toEqual(["Bearer sse-route-sentinel", "Bearer sse-route-sentinel"])

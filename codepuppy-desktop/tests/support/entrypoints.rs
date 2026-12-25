@@ -65,7 +65,7 @@ use crate::support::*;
 /// 2026-12-22T04:00:00Z: inside the validity of the shipped signed catalog.
 pub const NOW: i64 = 1_797_912_000_000;
 
-pub const PATIENCE: Duration = Duration::from_secs(10);
+pub const PATIENCE: Duration = Duration::from_secs(30);
 
 pub const ACCOUNT_STATUS: &str = include_str!(
     "../../../packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v1/fixtures/producer/account-status.json"

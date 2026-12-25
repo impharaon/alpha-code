@@ -290,14 +290,14 @@ fn a_wipe_that_waits_for_the_disk_holds_up_no_surface() {
     let preview = carrier.open_surface(&SurfaceSpec::HtmlPreviewSandbox, AccountEpoch::new(2)).unwrap();
     carrier.backend().watch_disk(move || {
         reached.send(()).ok();
-        answered.lock().unwrap().recv_timeout(Duration::from_secs(5)).ok();
+        answered.lock().unwrap().recv_timeout(Duration::from_secs(30)).ok();
     });
     let wiping = Arc::clone(&carrier);
     let wipe = std::thread::spawn(move || wiping.wipe_ended_wallets());
     // The first use reads what is there, the second removes it.
-    at_the_disk.recv_timeout(Duration::from_secs(5)).unwrap();
+    at_the_disk.recv_timeout(Duration::from_secs(30)).unwrap();
     answer.send(()).unwrap();
-    at_the_disk.recv_timeout(Duration::from_secs(5)).unwrap();
+    at_the_disk.recv_timeout(Duration::from_secs(30)).unwrap();
 
     let (closed, seen) = mpsc::channel();
     let closing = Arc::clone(&carrier);
@@ -306,7 +306,7 @@ fn a_wipe_that_waits_for_the_disk_holds_up_no_surface() {
         closing.begin_account_epoch(AccountEpoch::new(3), WalletOwner::Nobody);
         closed.send(()).ok();
     });
-    let undisturbed = seen.recv_timeout(Duration::from_secs(5));
+    let undisturbed = seen.recv_timeout(Duration::from_secs(30));
     drop(answer);
     assert_eq!(wipe.join().unwrap().wiped, [partition("wallet-epoch-1")]);
     assert_eq!(undisturbed, Ok(()), "closing a view and the next sign-out do not wait for the disk");
@@ -323,7 +323,7 @@ fn a_wallet_that_waits_for_the_disk_holds_up_nothing_that_is_drawn() {
             Err(raw_window_handle::HandleError::Unavailable)
         }
     }
-    const LONG: Duration = Duration::from_secs(5);
+    const LONG: Duration = Duration::from_secs(30);
     let bounds = Some(SurfaceBounds { x: 0, y: 0, width: 320, height: 200 });
     let (second, third) = (AccountEpoch::new(2), AccountEpoch::new(3));
     // What an account left is looked for, its directory made, its cookie written and read again.

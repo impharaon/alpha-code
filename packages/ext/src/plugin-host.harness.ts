@@ -18,9 +18,16 @@ import { PluginHost } from "../../core/src/plugin/host.ts"
 import { PluginPromise } from "../../core/src/plugin/promise.ts"
 import { testEffect } from "../../core/test/lib/effect.ts"
 import { emptyMcp } from "../../core/test/fixture/mcp.ts"
-import { PluginTestLayer } from "../../core/test/plugin/fixture.ts"
+import { makePluginTestLayer } from "../../core/test/plugin/fixture.ts"
+import { Watcher } from "../../core/src/filesystem/watcher"
 
-export const it = testEffect(PluginTestLayer)
+/**
+ * The upstream watcher service with its whole life cycle, its events in memory, as the core tests have it. `@parcel/watcher` 2.5.1 opens
+ * and closes its FSEvents stream while the callback thread already or still uses it, and ends the process when files change at that
+ * moment (#366: seven of ten runs of plugin-host.test.ts); no case here is about watching.
+ */
+export const watchesInMemory = Watcher.node.replace(Watcher.testLayer)
+export const it = testEffect(makePluginTestLayer(undefined, undefined, [watchesInMemory]))
 
 /** 记账的 MCP 编辑器状态:ext 的 mcp.transform 每次被宿主调用,都在 `servers` 上重放。 */
 export function recordingMcp(initial: Record<string, unknown> = {}) {
@@ -142,6 +149,7 @@ export const packageIt = testEffect(Layer.merge(packageLlm, AppNodeBuilder.build
     Config.node.replace(Config.testLayer([])),
     Global.node.replace(tempGlobalLayer),
     Location.node.replace(tempLocationLayer),
+    watchesInMemory,
     offlineModels,
     LayerNodePlatform.aiClient.replace(packageLlm),
     SessionRunnerModel.node.replace(Layer.succeed(SessionRunnerModel.Service, {

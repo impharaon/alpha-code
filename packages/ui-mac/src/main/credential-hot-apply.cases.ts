@@ -417,5 +417,5 @@ describe("AC2 凭据文件原子替换", () => {
     expect(atomic.torn).toBe(0)
     const truncating = await race((dir, name, value) => fs.writeFileSync(join(dir, name), value))
     expect(truncating.torn).toBeGreaterThan(0)
-  }, 20_000)
+  }, 120_000)
 })

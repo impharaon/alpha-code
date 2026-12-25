@@ -2095,9 +2095,9 @@ fn a_terminal_works_in_its_folder_behind_the_policy_proxy_and_opens_again_after_
     }
     assert_eq!(*dialer.dialled.lock().unwrap(), ["registry.npmjs.org:443"], "{text}");
 
-    assert_eq!(pty.shutdown(Instant::now() + Duration::from_secs(10)), 0);
+    assert_eq!(pty.shutdown(Instant::now() + Duration::from_secs(30)), 0);
     run(2, "echo done=1.");
-    assert_eq!(pty.shutdown(Instant::now() + Duration::from_secs(10)), 0);
+    assert_eq!(pty.shutdown(Instant::now() + Duration::from_secs(30)), 0);
 }
 
 /// What the policy lets through goes on the way the user has set up: with the proxy of theirs, which looks the

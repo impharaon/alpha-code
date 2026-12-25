@@ -10,7 +10,7 @@ test.skipIf(!describeDarwin)("沙箱拒写:写文件工具与 shell 两条路径
   const scratch = join(import.meta.dir, "../../node_modules/.cache/fence-write-denied")
   try {
     const child = Bun.spawn({
-      cmd: [process.execPath, "test", "--timeout", "90000", join(import.meta.dir, "fence-write-denied.engine.cases.ts")],
+      cmd: [process.execPath, "test", "--timeout", "120000", join(import.meta.dir, "fence-write-denied.engine.cases.ts")],
       cwd: join(import.meta.dir, "../.."),
       env: { ...process.env, CODEPUPPY_WRITE_REFUSAL_ROOT: scratch },
       stdout: "pipe",

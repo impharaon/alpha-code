@@ -518,3 +518,65 @@ fn the_program_takes_the_calls_of_its_updater_before_its_own_arguments() {
     let own = run("--neither");
     assert_eq!((own.status.code(), String::from_utf8_lossy(&own.stderr).contains("unknown argument")), (Some(1), true));
 }
+
+/// Requesting a quit to install an update or relaunch belongs to the application, not to one window: closing
+/// another window (or even every window before the hand-over finishes) never drops the quit.
+#[test]
+fn closing_another_window_does_not_lose_the_quit_to_update_or_relaunch() {
+    use codepuppy_platform::system::relaunch::RelaunchPort;
+
+    struct StubRelaunch;
+    impl RelaunchPort for StubRelaunch {
+        fn once_ended(&self) -> Result<(), SystemFailure> {
+            Ok(())
+        }
+    }
+
+    // 1. Update install: W1 presses install, W2 (the newest / last window) closes before polling.
+    let installed = Installed::new("update-quit-other-closed", Releases::offers("0.5.0"));
+    let (host, _, mut rt1) = installed.open();
+    until(&host, "the release", |state| *state == ready("0.5.0"));
+    redraw(&mut rt1);
+    let (w2, rt2) = open_drawn(&host, Surface::Conversation);
+    press_only(&mut rt1, INSTALL_KEY);
+    poll_until(&host, "the hand-over", |host| {
+        host.update_state() == UpdateState::Installing { version: String::from("0.5.0") }
+            && host.pending_background_jobs() == 0
+    });
+    host.close_window(w2);
+    drop(rt2);
+    assert!(quits(&mut rt1), "surviving window must still quit the application");
+    drop((rt1, host));
+
+    // 2. Relaunch: W1 runs Command::Relaunch, W2 closes before polling.
+    let mut installed = Installed::new("relaunch-quit-other-closed", Releases::none());
+    installed.outside.system.relaunch = Some(Arc::new(StubRelaunch));
+    let (host, w1, mut rt1) = installed.open();
+    let (w2, rt2) = open_drawn(&host, Surface::Conversation);
+    host.run_command(w1, Command::Relaunch).unwrap();
+    poll_until(&host, "relaunch arranged", |host| host.pending_background_jobs() == 0);
+    host.close_window(w2);
+    drop(rt2);
+    assert!(quits(&mut rt1), "surviving window must still quit for relaunch");
+    drop((rt1, host));
+
+    // 3. Zero windows left while the update hand-over finishes: quit still holds and reaches any later window.
+    let installed = Installed::new("update-quit-no-windows", Releases::offers("0.5.0"));
+    installed.releases.left_ready("0.5.0");
+    let (host, w1, mut rt1) = installed.open();
+    until(&host, "what was left", |state| *state == ready("0.5.0"));
+    poll_until(&host, "idle before install", |host| host.pending_background_jobs() == 0);
+    redraw(&mut rt1);
+    let checks = installed.releases.hold_checks();
+    press_only(&mut rt1, INSTALL_KEY);
+    host.close_window(w1);
+    drop(rt1);
+    checks.open();
+    poll_until(&host, "hand-over with no window", |host| {
+        host.update_state() == UpdateState::Installing { version: String::from("0.5.0") }
+            && host.pending_background_jobs() == 0
+    });
+    assert!(host.wants_to_quit(), "application quit must hold even with zero windows open");
+    let (_, mut rt3) = open_drawn(&host, Surface::Settings);
+    assert!(quits(&mut rt3), "application quit must survive zero open windows");
+}

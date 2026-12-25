@@ -85,6 +85,8 @@ pub(super) struct SystemScope {
     command_line: CommandLine,
     /// Opens and shows files.
     files: Option<Arc<dyn SystemFilesPort>>,
+    /// The application has been asked to quit (for an update hand-over or relaunch), independent of any window.
+    wants_to_quit: bool,
 }
 
 impl SystemScope {
@@ -183,6 +185,7 @@ impl SystemScope {
             licences,
             command_line: CommandLine::new(command_line),
             files,
+            wants_to_quit: false,
         }
     }
 }
@@ -233,11 +236,27 @@ impl HostCore {
         Ok(self.submit(Job::on(LaneName::Files, arrange).asked_in(window).within(&[]))?)
     }
 
-    /// Has the application quit, as its menu does.
+    /// Has the application quit, as its menu does. The request belongs to the application rather than a single
+    /// window so closing another window or having none left never drops it.
     fn quit(&mut self) {
-        if let Some(window) = self.windows.ids().last() {
-            self.windows.ask_system(*window, SystemAsk::Quit);
+        self.system.wants_to_quit = true;
+        self.deliver_quit();
+    }
+
+    /// Delivers a pending application-wide quit request to every open window (deduplicated) and wakes idle or
+    /// hidden windows to take it.
+    pub(super) fn deliver_quit(&mut self) {
+        if !self.system.wants_to_quit || self.kernel.is_ending || self.kernel.has_ended {
+            return;
         }
+        for window in self.windows.ids() {
+            if let Some(state) = self.windows.get_mut(&window)
+                && !state.asks.iter().any(|ask| matches!(ask, SystemAsk::Quit))
+            {
+                state.asks.push(SystemAsk::Quit);
+            }
+        }
+        self.kernel.waker.wake();
     }
 }
 
@@ -251,5 +270,12 @@ impl DesktopHost {
     pub(crate) fn placed(&self, window: WindowId, wanted: Placed, place: Result<Option<PathBuf>, SystemFailure>) {
         let placed = self.core.borrow_mut().placed(window, wanted, place);
         self.record_intent_result(window, placed);
+    }
+
+    /// Whether the application has an active quit request (from an update hand-over or relaunch), also when no
+    /// window is currently open.
+    pub fn wants_to_quit(&self) -> bool {
+        let core = self.core.borrow();
+        core.system.wants_to_quit && !core.kernel.is_ending && !core.kernel.has_ended
     }
 }

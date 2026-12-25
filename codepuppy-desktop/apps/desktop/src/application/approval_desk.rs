@@ -953,19 +953,23 @@ impl SidecarWrites {
         WorkspaceWriteProbeReply { outcome, detail: detail.map(str::to_owned) }
     }
 
-    /// What it takes to write each target. `real_directory` is the folder an approval would open.
+    /// What it takes to write each target. `real_directory` is what an approval would open: the folder, or what is
+    /// new right in the home.
     pub fn write_scope(&self, request: &WriteScopeRequest, fence: Option<&WriteFence>) -> WriteScopeReply {
         let protected = (self.protected)();
         let targets = request.targets.iter().map(|target| {
-            let directory = planned_path(&target.directory);
-            let outcome = match (fence, planned_path(&target.absolute), &directory) {
+            let (real, directory) = (planned_path(&target.absolute), planned_path(&target.directory));
+            let is_there = |real: &String| Path::new(real).symlink_metadata().is_ok();
+            let is_new = real.as_ref().is_some_and(|real| protected.opens_alone(real, is_there(real)));
+            let opened = if is_new { real.clone() } else { directory };
+            let outcome = match (fence, real, &opened) {
                 (None, ..) => WriteScopeOutcome::NoFence,
                 (Some(fence), Some(real), Some(directory)) => match protected.standing(&real, &fence.writable) {
                     WriteStanding::Protected => WriteScopeOutcome::Protected,
                     _ if fence.is_free(&real) => WriteScopeOutcome::Fixed,
                     WriteStanding::Writable => WriteScopeOutcome::Writable,
-                    // The card opens the folder. One that holds a protected location opens without it. Where the user may
-                    // not write themselves nothing is opened by their word.
+                    // The card opens it. A folder that holds a protected location opens without that. Where the user may not
+                    // write themselves nothing is opened by their word.
                     WriteStanding::AroundProtected | WriteStanding::Outside
                         if protected.may_open(directory) && may_write(Path::new(directory)) =>
                     {
@@ -979,8 +983,8 @@ impl SidecarWrites {
             WriteScopeTarget {
                 absolute: target.absolute.clone(),
                 outcome,
-                real_directory: directory.unwrap_or_else(|| target.directory.clone()),
-                kind: WriteApprovalKind::Directory,
+                real_directory: opened.unwrap_or_else(|| target.directory.clone()),
+                kind: if is_new { WriteApprovalKind::NewPath } else { WriteApprovalKind::Directory },
             }
         });
         let targets = targets.collect();

@@ -179,6 +179,19 @@ fn workspace_paths_and_directory_targets_resolve_through_symlinks() {
     assert_eq!(through_link.canonical_dir, resolved);
     assert_eq!(restat_directory(scratch.path().join("missing").to_str().unwrap()), Err(DirectoryStatFailure::Missing));
     assert_eq!(restat_directory("relative"), Err(DirectoryStatFailure::Unreadable));
+
+    // One that has to be made yet is told by what it will be made in.
+    let new = |name: &str| plan_directory(link.join(name).to_str().unwrap());
+    let planned = new("a/b").unwrap();
+    assert_eq!(planned.canonical_dir.as_str(), real.join("a/b").to_str().unwrap());
+    assert_eq!((planned.device_id, planned.inode_id, planned.is_there), (direct.device_id, direct.inode_id, false));
+    assert_eq!(plan_directory(real.to_str().unwrap()).unwrap(), direct);
+    assert_eq!(new("a/../../b"), Err(DirectoryStatFailure::Unreadable));
+    assert_eq!(plan_directory(scratch.path().join("file/a").to_str().unwrap()), Err(DirectoryStatFailure::Unreadable));
+    assert!(make_directory(&planned.canonical_dir) && new("a/b").unwrap().is_there);
+    // By now somebody put a link there.
+    let elsewhere = CanonicalDirectory::new(link.join("c").to_str().unwrap()).unwrap();
+    assert!(!make_directory(&elsewhere) && !real.join("c").exists());
 }
 
 fn root(scratch: &Scratch) -> CanonicalDirectory {

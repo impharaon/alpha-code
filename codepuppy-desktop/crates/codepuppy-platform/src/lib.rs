@@ -49,7 +49,7 @@ pub use fence::{
 };
 pub use filesystem::{
     DEFAULT_PREVIEW_CHUNK_BYTES, FoundPlace, PlacesSought, PlatformFolderGit, PlatformPreviewReader,
-    PlatformWorkspaceFs, find_place, own_folder, restat_directory, restat_within,
+    PlatformWorkspaceFs, find_place, make_directory, own_folder, plan_directory, restat_directory, restat_within,
 };
 pub use fs_identity::{
     ContainedFile, ContainmentError, DirectoryIdentity, contained_file, digest_contained_file, directory_identity,

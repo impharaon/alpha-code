@@ -31,7 +31,7 @@ fn a_path_stands_where_the_nearest_root_around_it_puts_it() {
 }
 
 /// The three cases: a protected location is refused, a folder that holds one may be approved, and once
-/// it is, everything in it opens but the protected location.
+/// it is, everything in it opens but the protected location. A project in the home itself is such a folder too.
 #[test]
 fn a_folder_around_a_protected_location_opens_without_it() {
     let protected = listed();
@@ -48,7 +48,8 @@ fn a_folder_around_a_protected_location_opens_without_it() {
         assert!(refused(own), "{own}");
     }
     for around in ["/Users/a", "/Users/a/.config", "/Users/a/Library/Application Support", "/Users"] {
-        assert!(!refused(around), "{around}");
+        // The home itself is opened for nobody, whatever it holds (BR-08).
+        assert_eq!(refused(around), dir("/Users/a").as_str().starts_with(around), "{around}");
         assert_eq!(protected.standing(around, &[]), WriteStanding::AroundProtected, "{around}");
         assert_eq!(protected.standing(around, &[dir(around)]), WriteStanding::Writable, "{around}");
     }
@@ -100,6 +101,19 @@ fn the_command_of_the_application_is_protected_and_what_is_installed_beside_it_i
         |name: &str| protected.standing(&format!("/Users/a/{COMMAND_FOLDER_IN_HOME}/{name}"), &[dir("/Users/a")]);
     assert_eq!(standing("codepuppy"), WriteStanding::Protected);
     assert_eq!(standing("uv"), WriteStanding::Writable);
+}
+
+/// BR-08: the home stays closed whatever the user answers, and what is new right in it is opened as itself.
+#[test]
+fn of_the_home_an_approval_opens_what_is_new_in_it_and_nothing_else() {
+    let protected = ProtectedRoots::default().with_home(&dir("/Users/a"));
+    let folders = ["/Users/a", "/Users", "/Users/a/work", "/Users/ab", "/Users/a/.opencode"];
+    assert_eq!(folders.map(|folder| protected.may_open(folder)), [false, false, true, true, false]);
+    let alone = |path: &str| protected.opens_alone(path, false);
+    let paths = ["/Users/a/note.txt", "/Users/a/work/note.txt", "/Users/a", "/Users/note.txt"];
+    assert_eq!(paths.map(alone), [true, false, false, false]);
+    assert!(!protected.opens_alone("/Users/a/note.txt", true), "what is there already stays as it is");
+    assert!(!ProtectedRoots::default().opens_alone("/Users/a/note.txt", false));
 }
 
 /// The engine's storage lies in the data root and is open; the tool policy lies in that storage.

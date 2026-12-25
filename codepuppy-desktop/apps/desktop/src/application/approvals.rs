@@ -15,7 +15,7 @@ use codepuppy_permissions::partitions::{partition_of, partitions_of};
 use codepuppy_permissions::rules::{
     CapabilityGrant, CapabilityRule, CapabilityRulesDocument, EXTERNAL_DIRECTORY_ACTION, PolicyPartition,
 };
-use codepuppy_platform::restat_directory;
+use codepuppy_platform::plan_directory;
 use codepuppy_ui::{ApprovalEscapeOutcome, handle_approval_escape};
 use feature_settings::SavedRuleView;
 
@@ -172,7 +172,7 @@ impl ApprovalHost {
             replies,
             policy,
             protected,
-            look_at: Arc::new(restat_directory),
+            look_at: Arc::new(plan_directory),
             answered: BTreeSet::new(),
             fence,
             fence_due: false,

@@ -36,7 +36,7 @@ use codepuppy_platform::system::scheduled_wake::jobs_in_home;
 use codepuppy_platform::web_surface::web_view_storage;
 use codepuppy_platform::{
     ContainmentError, FencePolicySpec, FenceTarget, PlatformPreviewReader, PtyError, PtySessionHandle, PtySupervisor,
-    own_folder, restat_directory, restat_within, user_home,
+    own_folder, plan_directory, restat_directory, restat_within, user_home,
 };
 use codepuppy_preview::{
     AuthorisedResource, ContentFacts, ExpectedIntegrity, PreviewReadError, ReadPlan, ResolvedLocation,
@@ -239,15 +239,17 @@ pub(super) fn protected_in(
 pub(super) const FOLDERS_ANSWER: Duration = Duration::from_secs(2);
 
 /// Which of `folders`, which the user granted, are open: those that still are what they were then, as `found`
-/// says. One whose drive does not answer stays granted. What is known of it is its real path of that time, and a
-/// fence goes by real paths: whatever a link leads to by now is open by its own path or not at all.
+/// says, and what was new in the home, which was opened as itself and may be a file. One whose drive does not answer
+/// stays granted. What is known of it is its real path of that time, and a fence goes by real paths: whatever a link
+/// leads to by now is open by its own path or not at all.
 fn still_opened(
     folders: &[CanonicalDirectory],
     found: Vec<Option<Result<DirectoryStat, DirectoryStatFailure>>>,
     listed: &ProtectedRoots,
 ) -> impl Iterator<Item = CanonicalDirectory> {
     folders.iter().zip(found).filter_map(|(folder, found)| match found {
-        Some(found) => found.ok()?.still_opened(folder.as_str(), listed),
+        Some(Ok(found)) => found.still_opened(folder.as_str(), listed),
+        Some(Err(_)) => (listed.is_right_in_home(folder.as_str()) && !listed.closes(folder)).then(|| folder.clone()),
         None => (!listed.closes(folder)).then(|| folder.clone()),
     })
 }
@@ -314,7 +316,7 @@ pub struct LocalDirectoryApprovals<'a> {
 
 impl DirectoryApprovalPorts for LocalDirectoryApprovals<'_> {
     fn restat(&self, requested_path: &str) -> Result<DirectoryStat, DirectoryStatFailure> {
-        restat_directory(requested_path)
+        plan_directory(requested_path)
     }
 
     fn grant_fence_directories(
@@ -689,12 +691,20 @@ mod tests {
     #[test]
     fn a_granted_folder_that_does_not_answer_stays_open_by_its_real_path_and_a_protected_one_closed() {
         let folder = |path: &str| CanonicalDirectory::new(path).unwrap();
-        let listed = ProtectedRoots::new(vec![folder("/data")]);
+        let listed = ProtectedRoots::new(vec![folder("/data")]).with_home(&folder("/home/u"));
         let [silent, moved, missing, own] = ["/share/project", "/work/link", "/work/gone", "/data/engine"].map(folder);
-        let elsewhere = DirectoryStat { canonical_dir: folder("/elsewhere"), device_id: 1, inode_id: 2 };
-        let found = vec![None, Some(Ok(elsewhere)), Some(Err(DirectoryStatFailure::Missing)), None];
-        let open: Vec<_> = still_opened(&[silent.clone(), moved, missing, own], found, &listed).collect();
-        assert_eq!(open, [silent]);
+        let [new, file, linked, kept] =
+            ["new", "note.txt", "link", ".opencode"].map(|name| folder(&format!("/home/u/{name}")));
+        let elsewhere = || {
+            let canonical_dir = folder("/elsewhere");
+            Some(Ok(DirectoryStat { canonical_dir, device_id: 1, inode_id: 2, is_there: true }))
+        };
+        let is_missing = || Some(Err(DirectoryStatFailure::Missing));
+        let is_a_file = Some(Err(DirectoryStatFailure::Unreadable));
+        let found = vec![None, elsewhere(), is_missing(), None, is_missing(), is_a_file, elsewhere(), is_missing()];
+        let granted = [silent.clone(), moved, missing, own, new.clone(), file.clone(), linked, kept];
+        let open: Vec<_> = still_opened(&granted, found, &listed).collect();
+        assert_eq!(open, [silent, new, file]);
     }
 
     #[test]

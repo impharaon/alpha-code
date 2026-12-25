@@ -850,7 +850,7 @@ impl HostCore {
         let unseen =
             (Box::new(asked.clone()), LookedUp { target_identity: None, origin: origin.clone(), installs: Vec::new() });
         let (engine, projects) = (self.server.engine.clone(), EngineProjects::new(self.server.engine.clone()));
-        let (asked, protected) = (Box::new(asked), Arc::clone(self.approvals.protected()));
+        let (mut asked, protected) = (Box::new(asked), Arc::clone(self.approvals.protected()));
         let look_at = Arc::clone(self.approvals.look_at());
         let look = move || -> Settle<ServerScope> {
             // The engine first: it has been let go by the time a folder does not answer.
@@ -858,9 +858,16 @@ impl HostCore {
             // It seldom says where its shell starts: in the project the request came from.
             let cwd = asked.directory.as_ref().ok().or(origin.as_ref().map(|origin| &origin.directory));
             let installs = engine.zip(cwd).map(|(engine, cwd)| engine.destinations(&asked, cwd)).unwrap_or_default();
-            let target_identity = folders_to_write(&asked).and_then(|folders| {
-                DirectoryTargets::identify(&folders, &protected_for_user(protected()), |path| look_at(path))
+            let protected = protected_for_user(protected());
+            let opens = folders_to_write(&asked, |path| {
+                look_at(path).is_ok_and(|found| protected.opens_alone(found.canonical_dir.as_str(), found.is_there))
             });
+            let target_identity =
+                opens.and_then(|opens| DirectoryTargets::identify(&opens, &protected, |path| look_at(path)));
+            if let Some(targets) = &target_identity {
+                // The card names what it opens, also where the engine asks for the whole home.
+                asked.resources = targets.iter().map(|target| whole(&target.requested_path)).collect();
+            }
             Box::new(move |own, _, effects| {
                 own.news.looking_up.remove(&asked.request);
                 effects.raise(EngineEffect::RequestLookedUp(asked, LookedUp { target_identity, origin, installs }));
@@ -953,27 +960,34 @@ fn presented_facts(session: &SessionSnapshot, asked: &EngineApproval) -> Option<
     Some((facts, format!("{title}: {}", asked.resources.join("\n"))))
 }
 
-/// The folders `asked` wants to write in (`directoryAccess` of
-/// `packages/ext/host/shared/directory-write-approval.ts`), when an approval opens each of them as a
-/// whole: the folders its targets name are exactly those it asks to use. `None` for a request to read, one
-/// that names more or less than it asks for, and one for a new path, whose `directory` is only what the path
-/// will be made in: opening that would open more than was asked for.
-fn folders_to_write(asked: &EngineApproval) -> Option<Vec<String>> {
+/// Everything below `folder`, as a request names it.
+fn whole(folder: &str) -> String {
+    format!("{}/*", folder.trim_end_matches(['/', '\\']))
+}
+
+/// What an approval of `asked` opens to write in (`directoryAccess` of
+/// `packages/ext/host/shared/directory-write-approval.ts`), when it opens each of it as a whole: the folders its
+/// targets name, or what `opens_alone` says is opened as itself, are exactly what it asks to use. `None` for a request
+/// to read, and for one that names more or less than it asks for.
+fn folders_to_write(asked: &EngineApproval, opens_alone: impl Fn(&str) -> bool) -> Option<Vec<String>> {
     let access = asked.metadata.get("directoryAccess")?;
     if asked.action != EXTERNAL_DIRECTORY_ACTION || access.get("access")?.as_str()? != "write" {
         return None;
     }
-    let named = access.get("targets")?.as_array()?.iter().map(|target| target.get("directory")?.as_str());
-    let mut folders: Vec<String> = Vec::new();
-    for folder in named.collect::<Option<Vec<&str>>>()? {
-        if !folders.iter().any(|known| known == folder) {
-            folders.push(folder.to_owned());
+    let (mut opened, mut named): (Vec<String>, BTreeSet<String>) = Default::default();
+    for target in access.get("targets")?.as_array()? {
+        let [path, folder] = ["absolute", "directory"].map(|name| target.get(name).and_then(serde_json::Value::as_str));
+        let (path, folder) = (path?, folder?);
+        let opens = if opens_alone(path) { path } else { folder };
+        // The engine names the folder, the extension what is opened.
+        let names = [whole(opens), whole(folder)].into_iter().find(|name| asked.resources.contains(name))?;
+        named.insert(names);
+        if !opened.iter().any(|known| known == opens) {
+            opened.push(opens.to_owned());
         }
     }
-    let whole = |folder: &String| format!("{}/*", folder.trim_end_matches(['/', '\\']));
-    let named: BTreeSet<String> = folders.iter().map(whole).collect();
-    let used: BTreeSet<String> = asked.resources.iter().cloned().collect();
-    (!folders.is_empty() && named == used).then_some(folders)
+    let asks: BTreeSet<String> = asked.resources.iter().cloned().collect();
+    (!opened.is_empty() && named == asks).then_some(opened)
 }
 
 /// Whether `asked` puts software on this computer, whether or not the engine could name it.
@@ -2895,7 +2909,7 @@ mod tests {
         let [in_one, in_two] = [&one, &two].map(|folder| format!("{folder}/a.txt"));
         let (made, of_made) = (format!("{one}/made"), format!("{one}/made/*"));
         type Ask<'a> = (&'a str, &'a [&'a str], &'a [(&'a str, &'a str)]);
-        let asks: [Ask<'_>; 7] = [
+        let asks: [Ask<'_>; 6] = [
             ("read", &[&of_one], &[(&in_one, &one)]),
             ("write", &[&of_one, &of_two], &[(&in_one, &one)]),
             ("write", &[&of_one], &[(&in_one, &one), (&in_two, &two)]),
@@ -2903,7 +2917,6 @@ mod tests {
             // A folder that is not there yet goes with the one it will be made in.
             ("write", &[&of_made], &[(&made, &one)]),
             ("write", &[&of_one], &[]),
-            ("write", &[&of_made], &[(&made, &made)]),
         ];
         for (index, (access, resources, targets)) in asks.into_iter().enumerate() {
             let request = format!("per_{index}");
@@ -2912,9 +2925,40 @@ mod tests {
             host.run_command(window, Command::ApprovalDeny).unwrap();
             settle(&host);
         }
+        // One that has to be made first is opened all the same.
+        ask_to_write(&host, &engine, "per_new", "write", (&[&of_made], &[(&made, &made)]));
+        host.run_command(window, Command::ApprovalAllowOnce).unwrap();
+        settle(&host);
+        assert_eq!(std::mem::take(&mut *engine.opened.lock().unwrap()), [[made]]);
         // Several files of one folder are one folder.
         ask_to_write(&host, &engine, "per_same", "write", (&[&of_one], &[(&in_one, &one), (&in_one, &one)]));
         assert!(host.pending_approvals()[0].facts.target_identity.is_some());
+    }
+
+    /// BR-08: what is new right in the home is opened as itself, however it is asked for. The engine names the home for
+    /// a file it writes, the extension what a command was refused (`approveRefusedWrites`).
+    #[test]
+    fn what_is_new_right_in_the_home_is_named_and_opened_and_the_home_is_not() {
+        let (host, engine, window) = chat("home-write");
+        let home = codepuppy_platform::user_home().unwrap().canonicalize().unwrap().to_str().unwrap().to_owned();
+        let new = format!("{home}/cp-test-never-made-{}.txt", std::process::id());
+        let [of_home, of_new] = [&home, &new].map(|path| format!("{path}/*"));
+        for (request, resource) in [("per_engine", &of_home), ("per_command", &of_new)] {
+            ask_to_write(&host, &engine, request, "write", (&[resource], &[(&new, &home)]));
+            let card = host.pending_approvals()[0].clone();
+            assert_eq!(card.facts.normalized_resources, [of_new.clone()], "{request}");
+            assert!(card.title.contains(&of_new), "{}", card.title);
+            host.run_command(window, Command::ApprovalAllowAlways).unwrap();
+            settle(&host);
+            assert_eq!(std::mem::take(&mut *engine.opened.lock().unwrap()), [[new.clone()]], "{request}");
+        }
+        let kept = host.core.borrow().approvals.policy().folders_of(&AccountPartition::Anonymous);
+        assert_eq!(kept.iter().map(CanonicalDirectory::as_str).collect::<Vec<_>>(), [&*new]);
+        // Nothing the user answers opens the home.
+        ask_to_write(&host, &engine, "per_home", "write", (&[&of_home], &[(&format!("{home}/a/b"), &home)]));
+        host.run_command(window, Command::ApprovalAllowOnce).unwrap();
+        settle(&host);
+        assert!(engine.opened.lock().unwrap().is_empty());
     }
 
     // ── who answers ─────────────────────────────────────────────────────────────────────────

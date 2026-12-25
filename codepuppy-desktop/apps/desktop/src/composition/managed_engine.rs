@@ -58,14 +58,14 @@ use codepuppy_extensions::supervisor::TripReason;
 use codepuppy_models::{applied_platform_catalog, byok_adapter, decode_model_catalog_v4};
 use codepuppy_permissions::free_writes::OpenPlace;
 use codepuppy_permissions::partitions::account_partition;
-use codepuppy_permissions::protected::TOOL_POLICY_FOLDER;
+use codepuppy_permissions::protected::{ProtectedRoots, TOOL_POLICY_FOLDER};
 use codepuppy_permissions::rules::AccountPartition;
 use codepuppy_permissions::unfence::{EngineSessions, UnfenceRefusal};
 use codepuppy_platform::package_managers::{Destination, helper_beside};
 use codepuppy_platform::{
     HomebrewInstallation, HostTarget, LoginShell, PackageManagerSetup, RootOwnership, SystemClock,
-    compile_seatbelt_profile, host_target, own_executable, packaged_resources, prepare_channel_root, user_home,
-    user_proxy,
+    compile_seatbelt_profile, host_target, make_directory, own_executable, packaged_resources, prepare_channel_root,
+    user_home, user_proxy,
 };
 use codepuppy_session::timeline::HistorySnapshot;
 use codepuppy_session::{
@@ -973,9 +973,13 @@ impl LiveFence {
 
     /// The places an installation that writes `writes` needs, `None` when one of them never opens.
     pub fn places_for(&self, writes: &[OpenPlace]) -> Option<Vec<OpenPlace>> {
+        places_for(writes, &self.listed()?, &self.inputs.prepared.home)
+    }
+
+    /// What is protected now.
+    fn listed(&self) -> Option<ProtectedRoots> {
         let Prepared { home, data, data_root, .. } = &self.inputs.prepared;
-        let listed = protected_in(&self.inputs.layout, data_root, Some(home), Some(data))?;
-        places_for(writes, &listed, home)
+        protected_in(&self.inputs.layout, data_root, Some(home), Some(data))
     }
 
     /// Whether the user agreed to an installation that writes `places`: its card named them, or that of an earlier
@@ -996,7 +1000,8 @@ impl LiveFence {
 
     /// Opens every one of `wanted` by one revision, which `revise` hands to the engine and hears back
     /// about; `in_force` is the fence the engine works under. One that may not be opened keeps the others
-    /// closed too: the user agreed to all of them at once. Nothing is sent for folders that are open.
+    /// closed too: the user agreed to all of them at once. Nothing is sent for folders that are open. A folder that is not
+    /// there is made first: nobody in the fence may make what lies on the way to it.
     fn open(
         &self,
         wanted: &[CanonicalDirectory],
@@ -1004,6 +1009,12 @@ impl LiveFence {
         revise: impl FnOnce(FenceRevision) -> RevisionDelivery,
     ) -> DirectoryOpened {
         let mut opened = lock(&self.opened);
+        let is_made = |directory: &CanonicalDirectory, listed: &ProtectedRoots| {
+            listed.is_right_in_home(directory.as_str()) || make_directory(directory)
+        };
+        if !self.listed().is_some_and(|listed| wanted.iter().all(|directory| is_made(directory, &listed))) {
+            return DirectoryOpened::Refused;
+        }
         let mut directories = opened.directories.clone();
         for directory in wanted {
             if !directories.contains(directory) {

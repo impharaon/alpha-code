@@ -144,11 +144,43 @@ pub fn restat_directory(requested_path: &str) -> Result<DirectoryStat, Directory
     match directory_identity(path) {
         Ok(identity) => {
             let canonical_dir = canonical_directory(&identity.canonical).ok_or(DirectoryStatFailure::Unreadable)?;
-            Ok(DirectoryStat { canonical_dir, device_id: identity.device, inode_id: identity.inode })
+            Ok(DirectoryStat { canonical_dir, device_id: identity.device, inode_id: identity.inode, is_there: true })
         }
         Err(error) if error.kind() == ErrorKind::NotFound => Err(DirectoryStatFailure::Missing),
         Err(_) => Err(DirectoryStatFailure::Unreadable),
     }
+}
+
+/// The same for a directory that may have to be made yet, told by the nearest one above it that is there.
+pub fn plan_directory(requested_path: &str) -> Result<DirectoryStat, DirectoryStatFailure> {
+    let path = Path::new(requested_path);
+    for above in path.ancestors() {
+        let named = above.to_str().ok_or(DirectoryStatFailure::Unreadable)?;
+        match restat_directory(named) {
+            Err(DirectoryStatFailure::Missing) => {}
+            Ok(stat) if above == path => return Ok(stat),
+            Ok(stat) => {
+                let to_make = path.strip_prefix(above).map_err(|_| DirectoryStatFailure::Unreadable)?;
+                let is_plain = to_make.components().all(|part| matches!(part, Component::Normal(_)));
+                let made = Path::new(stat.canonical_dir.as_str()).join(to_make);
+                let canonical_dir = is_plain.then(|| canonical_directory(&made)).flatten();
+                let canonical_dir = canonical_dir.ok_or(DirectoryStatFailure::Unreadable)?;
+                return Ok(DirectoryStat { canonical_dir, is_there: false, ..stat });
+            }
+            Err(failure) => return Err(failure),
+        }
+    }
+    Err(DirectoryStatFailure::Unreadable)
+}
+
+/// Makes the directory `real`, a real path, where it is not there yet. Returns whether it is there now as itself: what
+/// lies on the way may have become a link to somewhere else.
+pub fn make_directory(real: &CanonicalDirectory) -> bool {
+    let path = Path::new(real.as_str());
+    let is_itself = || restat_directory(real.as_str()).is_ok_and(|stat| stat.canonical_dir == *real);
+    let above = path.ancestors().find(|above| above.symlink_metadata().is_ok());
+    let is_plain = above.is_some_and(|above| canonical_path(above).is_ok_and(|found| found == above));
+    is_itself() || (is_plain && std::fs::create_dir_all(path).is_ok() && is_itself())
 }
 
 mod looks;

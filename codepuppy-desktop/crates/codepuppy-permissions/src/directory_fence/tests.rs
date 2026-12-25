@@ -105,7 +105,8 @@ fn shown_target() -> DirectoryTargetIdentity {
 }
 
 fn stat_of(shown: &DirectoryTargetIdentity) -> DirectoryStat {
-    DirectoryStat { canonical_dir: shown.canonical_dir.clone(), device_id: shown.device_id, inode_id: shown.inode_id }
+    let DirectoryTargetIdentity { canonical_dir, device_id, inode_id, is_there, .. } = shown.clone();
+    DirectoryStat { canonical_dir, device_id, inode_id, is_there }
 }
 
 /// A service with request `per_1` shown with the fingerprint of `facts`.
@@ -220,13 +221,31 @@ fn several_directories_are_opened_by_one_grant_each_as_itself_or_none_is() {
     assert_eq!(world.engine.calls()[2], "grant:/work/one");
 }
 
+/// A folder the user agreed to may be there by the time the same answer is tried again. Right in the home that is
+/// another thing: only what is new there is anybody's to open.
+#[test]
+fn a_folder_that_was_made_since_is_the_one_the_card_named_unless_it_lies_right_in_the_home() {
+    let new = |path: &str| DirectoryTargetIdentity { is_there: false, ..target(path, path, 1, 10) };
+    for (path, opened) in
+        [("/work/new", Ok("grant:/work/new")), ("/Users/a/new", Err(DomainError::FingerprintMismatch))]
+    {
+        let facts = write_facts(new(path));
+        let world = World::new(&new(path));
+        let mut service = asked(&facts, &world);
+        world.becomes(path, DirectoryStat { inode_id: 77, is_there: true, ..stat_of(&new(path)) });
+        let decided = decide(&mut service, &world, &facts, &ApprovalScope::Once, "dec_1");
+        assert_eq!(decided.map(|_| world.engine.calls()[1].clone()), opened.map(str::to_owned), "{path}");
+    }
+}
+
 #[test]
 fn a_symlink_swap_between_asked_and_decide_is_refused_before_any_mutation() {
     let facts = write_facts(shown_target());
     for swap in [
-        DirectoryStat { canonical_dir: dir("/work/repo/out"), device_id: 16_777_220, inode_id: 4_201 },
-        DirectoryStat { canonical_dir: dir("/work/repo/out"), device_id: 1, inode_id: 4_200 },
-        DirectoryStat { canonical_dir: dir("/etc"), device_id: 16_777_220, inode_id: 4_200 },
+        DirectoryStat { inode_id: 4_201, ..stat_of(&shown_target()) },
+        DirectoryStat { device_id: 1, ..stat_of(&shown_target()) },
+        DirectoryStat { canonical_dir: dir("/etc"), ..stat_of(&shown_target()) },
+        DirectoryStat { is_there: false, ..stat_of(&shown_target()) },
     ] {
         let world = World::new(&shown_target());
         let mut service = asked(&facts, &world);
@@ -279,7 +298,6 @@ fn protected_locations_are_refused_whatever_the_scope() {
     }
     // Look-alikes are ordinary directories, and so is a folder that only holds a protected one.
     for shown in [
-        target("/Users/a", "/Users/a", 1, 1),
         target("/Users/a/.config", "/Users/a/.config", 1, 1),
         target("/Users/a/Library", "/Users/a/Library", 1, 1),
         target("/work/repo/.github", "/work/repo/.github", 1, 1),
@@ -388,7 +406,7 @@ fn a_directory_write_cannot_be_decided_through_the_generic_path() {
     assert!(world.calls().is_empty(), "no persist, record or reply: {:?}", world.calls());
     assert!(service.snapshot().pending.contains_key(&request("per_1")));
     // A swapped target is still caught on the only path that decides it.
-    let elsewhere = DirectoryStat { canonical_dir: dir("/etc"), device_id: 16_777_220, inode_id: 4_200 };
+    let elsewhere = DirectoryStat { canonical_dir: dir("/etc"), ..stat_of(&shown_target()) };
     world.becomes("/work/repo/out", elsewhere);
     assert_eq!(decide(&mut service, &world, &facts, &project(), "dec_1"), Err(DomainError::FingerprintMismatch));
     world.becomes("/work/repo/out", stat_of(&shown_target()));

@@ -823,6 +823,10 @@ impl ConnectorLauncher for EngineConnectorLauncher {
         }
     }
 
+    fn present(&self) -> Option<EngineGeneration> {
+        self.0.engine.running_generation()
+    }
+
     /// An engine that starts later is told in every folder it opens ([`Self::opened`]).
     fn follow(&self, turned: &[ConnectorTurn], on: &[ConnectorLaunch]) -> Vec<ConnectorTurn> {
         let connectors = &self.0;

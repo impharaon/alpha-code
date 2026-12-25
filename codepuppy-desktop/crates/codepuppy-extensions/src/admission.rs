@@ -32,7 +32,7 @@ pub const PACKAGE_SCHEMA: &str = "codepuppy.plugin-package.v2";
 pub const HOST_CODE_CAPABILITY: &str = "host-code";
 
 /// The ledger's closed set of component kinds (`components.kind`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum LedgerEntryKind {
     Skill,
     Agent,
@@ -49,6 +49,12 @@ pub enum LedgerEntryKind {
 }
 
 impl LedgerEntryKind {
+    /// Whether a part of this kind runs something on this computer, so that a project does not bring it along
+    /// unasked.
+    pub const fn runs(self) -> bool {
+        matches!(self, Self::Mcp | Self::Hook | Self::Lsp | Self::Monitor | Self::HostPlugin)
+    }
+
     pub const ALL: [Self; 10] = [
         Self::Skill,
         Self::Agent,

@@ -64,8 +64,8 @@ use codepuppy_desktop::application::extensions_host::{CustomizationError, Instal
 use codepuppy_desktop::bindings::problems::PROBLEMS_KEY;
 use codepuppy_desktop::bindings::sidebar::task_key;
 use codepuppy_desktop::{Composition, DesktopHost, HostConfig, HostError, PlatformWriteHardening, Surface};
-use codepuppy_extensions::governance::PackageRuntimeState;
 use codepuppy_extensions::package_validator::{AdmissionDiagnosticCode, PathViolation};
+use codepuppy_extensions::standing::{PackageRuntimeState, Unagreed};
 use codepuppy_extensions::supervisor::{BeginAttempt, CrashReport, SupervisorError, SupervisorEvent, TripReason};
 use codepuppy_preview::Effect;
 use codepuppy_storage::packages_db::{GrantRecord, PackageKey};
@@ -236,7 +236,7 @@ fn the_packages_ledger_admits_installs_enables_tombstones_and_recovers() {
     assert_eq!(real_reader(&composition)["live"]["acme:office"], json!(all));
     refresh(&mut rt);
     open_installed(&mut rt, &office.id);
-    assert_eq!(package_status(&rt).as_deref(), Some(Message::CustomizationWordReady.key()));
+    assert_eq!(package_status(&rt).as_deref(), Some(Message::CustomizationStatusEnabled.key()), "no engine runs");
 
     // Disable from the Customization Center: committed and republished with nothing of it live.
     choose_in(&mut rt, DETAIL_MENU, Message::CustomizationTurnOn);
@@ -264,7 +264,10 @@ fn the_packages_ledger_admits_installs_enables_tombstones_and_recovers() {
     let guard = host_code("guard");
     let guard_key = PackageKey { id: pid("acme:guard"), scope: InstallScope::Global };
     host_of(&rt).install_package(&install(&guard, false, false)).unwrap();
-    assert_eq!(host_of(&rt).package_state(&guard_key.id, &guard_key.scope), Some(PackageRuntimeState::NeedsConsent));
+    assert_eq!(
+        host_of(&rt).package_state(&guard_key.id, &guard_key.scope),
+        Some(PackageRuntimeState::NeedsConsent(Unagreed::Code))
+    );
     assert_eq!(live_entries(&published(&composition), "acme:guard"), None, "ungranted host code is not published");
     host_of(&rt).install_package(&install(&guard, false, true)).unwrap();
     assert_eq!(host_of(&rt).package_state(&guard_key.id, &guard_key.scope), Some(PackageRuntimeState::Active));

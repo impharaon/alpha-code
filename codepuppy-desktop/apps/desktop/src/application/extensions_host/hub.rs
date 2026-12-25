@@ -27,27 +27,22 @@ impl ExtensionsHost {
         let installed = view.packages.iter().map(|row| {
             let package = &row.package;
             let elsewhere = !counts_at(package, &request.directory);
-            let (state, state_reason) = match row.state {
+            let not_loaded = |why| (HubStateWord::Installed, reason(HubReasonCode::NotLoaded, Some(why)));
+            let (state, state_reason) = match row.standing.state() {
                 PackageRuntimeState::Disabled => (HubStateWord::Installed, reason(HubReasonCode::Disabled, None)),
-                _ if elsewhere => (
-                    HubStateWord::Installed,
-                    reason(HubReasonCode::NotLoaded, Some("This package applies to another project")),
-                ),
-                PackageRuntimeState::Active => (HubStateWord::Available, None),
+                _ if elsewhere => not_loaded("This package applies to another project"),
+                PackageRuntimeState::Works => (HubStateWord::Available, None),
+                PackageRuntimeState::Active => not_loaded("no engine that runs has confirmed it yet"),
                 PackageRuntimeState::PendingReload => {
-                    let why =
-                        if row.failed_to_load { HubReasonCode::ReloadFailed } else { HubReasonCode::ReloadWaiting };
-                    (HubStateWord::ReloadPending, reason(why, None))
+                    (HubStateWord::ReloadPending, reason(HubReasonCode::ReloadWaiting, None))
                 }
-                PackageRuntimeState::NeedsAuth => {
-                    (HubStateWord::Installed, reason(HubReasonCode::NotLoaded, Some("needs authorization")))
+                PackageRuntimeState::NotLoaded => {
+                    (HubStateWord::ReloadPending, reason(HubReasonCode::ReloadFailed, None))
                 }
-                PackageRuntimeState::NeedsConsent => {
-                    (HubStateWord::Installed, reason(HubReasonCode::NotLoaded, Some("needs the user's consent")))
-                }
-                PackageRuntimeState::Quarantined(_) => {
-                    (HubStateWord::Installed, reason(HubReasonCode::NotLoaded, Some("stopped after crashes")))
-                }
+                PackageRuntimeState::Failed => not_loaded("its connector does not work"),
+                PackageRuntimeState::NeedsAuth(_) => not_loaded("needs authorization"),
+                PackageRuntimeState::NeedsConsent(_) => not_loaded("needs the user's consent"),
+                PackageRuntimeState::Quarantined(_) => not_loaded("stopped after crashes"),
             };
             let (display_name, description) = self.texts(package, language);
             let connectors = self.runtime_package(&package.key).map(connectors_of).unwrap_or_default();
@@ -117,7 +112,7 @@ impl ExtensionsHost {
         };
         let view = self.view();
         let items = view.packages.iter().filter(asked).map(|row| {
-            let (state, actions) = self.status_words(row);
+            let (state, actions) = Self::status_words(row);
             HubStatusItem {
                 package_id: row.package.key.id.as_str().to_owned(),
                 scope_key: row.package.key.project().unwrap_or_default().to_owned(),
@@ -131,25 +126,21 @@ impl ExtensionsHost {
         HubStatusReply::Items { items: items.collect() }
     }
 
-    fn status_words(&self, row: &PackageView) -> (&'static str, &'static [&'static str]) {
-        let authorized = !self.connections_of(&row.package.key).is_empty();
-        match row.state {
+    fn status_words(row: &PackageView) -> (&'static str, &'static [&'static str]) {
+        let is_signed_in = row.standing.is_signed_in;
+        match row.standing.state() {
             PackageRuntimeState::Disabled => ("disabled", &["details"]),
             PackageRuntimeState::Quarantined(_) => ("startup_isolated", &["details", "retry"]),
-            PackageRuntimeState::NeedsConsent => ("error", &["details", "retry"]),
-            PackageRuntimeState::NeedsAuth if row.trouble == Some(PackageTrouble::NeedsKey) => {
-                ("needs_config", &["configure", "get_api_key"])
-            }
-            PackageRuntimeState::NeedsAuth => ("needs_auth", &["authorize"]),
-            PackageRuntimeState::PendingReload => ("unknown", &["details"]),
-            PackageRuntimeState::Active => match (row.connector, authorized) {
-                (Some(ConnectorHealth::Failed), true) => ("authorized_disconnected", &["reconnect", "reauthorize"]),
-                (Some(ConnectorHealth::Failed), false) => ("error", &["reconnect", "details"]),
-                (Some(ConnectorHealth::Starting), _) => ("connecting", &["details"]),
-                (Some(ConnectorHealth::Connected), true) => ("enabled", &["reconnect", "reauthorize", "details"]),
-                (Some(ConnectorHealth::Connected), false) => ("enabled", &["reconnect", "details"]),
-                (_, true) => ("enabled", &["reauthorize", "details"]),
-                (_, false) => ("enabled", &["details"]),
+            PackageRuntimeState::NeedsConsent(_) | PackageRuntimeState::NotLoaded => ("error", &["details", "retry"]),
+            PackageRuntimeState::NeedsAuth(ConnectorWait::Key) => ("needs_config", &["configure", "get_api_key"]),
+            PackageRuntimeState::NeedsAuth(ConnectorWait::SignIn) => ("needs_auth", &["authorize"]),
+            PackageRuntimeState::PendingReload | PackageRuntimeState::Active => ("unknown", &["details"]),
+            PackageRuntimeState::Failed if is_signed_in => ("authorized_disconnected", &["reconnect", "reauthorize"]),
+            PackageRuntimeState::Failed => ("error", &["reconnect", "details"]),
+            PackageRuntimeState::Works => match (row.connectors.is_empty(), is_signed_in) {
+                (true, _) => ("enabled", &["details"]),
+                (false, true) => ("enabled", &["reconnect", "reauthorize", "details"]),
+                (false, false) => ("enabled", &["reconnect", "details"]),
             },
         }
     }

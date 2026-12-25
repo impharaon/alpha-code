@@ -70,7 +70,7 @@ use codepuppy_engine::{
     ManagedLimits, ManagedNodeRuntime, SidecarInbound,
 };
 use codepuppy_extensions::conversion::local::{LocalFile, convert};
-use codepuppy_extensions::governance::PackageRuntimeState;
+use codepuppy_extensions::standing::PackageRuntimeState;
 use codepuppy_models::custom_providers::CustomProviderEdit;
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
 use codepuppy_platform::proxy::{DialFailure, DialScope, EgressDialer};

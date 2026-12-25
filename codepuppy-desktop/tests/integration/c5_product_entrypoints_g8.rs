@@ -65,7 +65,7 @@ use codepuppy_engine::sidecar_wire::{
     HostCodeRequestId,
 };
 use codepuppy_engine::{HostReply, ManagedLimits, ManagedNodeRuntime, ProjectionOutcome, SidecarInbound};
-use codepuppy_extensions::governance::PackageRuntimeState;
+use codepuppy_extensions::standing::PackageRuntimeState;
 use codepuppy_extensions::supervisor::TripReason;
 use codepuppy_platform::web_surface::{EpochWipeReport, WalletOwner};
 use codepuppy_storage::packages_db::{ComponentRecord, LedgerComponentKind, PackageInstall};
@@ -633,9 +633,11 @@ fn the_customization_entry_installs_signs_in_quarantines_and_removes() {
     open_installed(&mut rt, &video);
     world.engine.offers_local("codepuppy-video");
     let try_it = |rt: &mut Runtime<WindowShell>| choose_in(rt, DETAIL_MENU, Message::CustomizationTestConnection);
+    assert_eq!(status(&rt), Message::CustomizationStatusEnabled.key(), "nobody has seen it work");
     try_it(&mut rt);
     let healthy = Some(Message::CustomizationConnectorHealthy.key().to_owned());
     assert_eq!((host.job_error(id_of(&rt)), page_says(&rt)), (None, healthy.clone()));
+    assert_eq!(status(&rt), Message::CustomizationWordReady.key());
 
     // Nobody uses it for longer than an idle connector is kept: the engine ends its transport, what
     // the user agreed to stays in the ledger, and the next use connects it anew.
@@ -679,9 +681,10 @@ fn the_customization_entry_installs_signs_in_quarantines_and_removes() {
     press(&mut rt, "customization/detail:authorize");
     assert_eq!(host.job_error(id_of(&rt)), None);
     assert_eq!(world.browser.opened(), ["https://supabase.example.test/authorize?state=s"]);
-    assert_eq!(status(&rt), Message::CustomizationWordReady.key());
+    assert_eq!(status(&rt), Message::CustomizationStatusEnabled.key(), "signed in, and nobody has seen it work");
     try_it(&mut rt);
     assert_eq!((host.job_error(id_of(&rt)), page_says(&rt)), (None, healthy.clone()));
+    assert_eq!(status(&rt), Message::CustomizationWordReady.key());
 
     // Nobody uses it for longer than an idle connector is kept: it goes, the sign-in stays, and the
     // next test starts it again without one.
@@ -764,7 +767,7 @@ fn a_clear_of_the_credentials_takes_the_keys_and_the_sign_ins_of_connectors() {
     world.engine.keeps("ses_kept", world.directory().as_str(), "Pricing", 5);
     let state_of = |host: &DesktopHost, id: &PackageId| host.package_state(id, &InstallScope::Global);
     let waits = |host: &DesktopHost| {
-        [&keyed, &signed].map(|id| matches!(state_of(host, id), Some(PackageRuntimeState::NeedsAuth)))
+        [&keyed, &signed].map(|id| matches!(state_of(host, id), Some(PackageRuntimeState::NeedsAuth(_))))
     };
     assert_eq!(waits(&host), [true, true]);
 
@@ -874,7 +877,7 @@ fn clear_beside_a_sign_in(name: &str, agrees_late: bool) {
     let has_key = || !host.account_service().unwrap().byok_status().configured.is_empty();
     let waits = || {
         let of = |id| host.package_state(id, &InstallScope::Global);
-        [&keyed, &signed].map(|id| matches!(of(id), Some(PackageRuntimeState::NeedsAuth)))
+        [&keyed, &signed].map(|id| matches!(of(id), Some(PackageRuntimeState::NeedsAuth(_))))
     };
     // An engine ran on this data root before.
     write(&world.engine.state().database.clone(), b"");
@@ -978,6 +981,10 @@ impl ConnectorLauncher for Watched {
         let connector = self.launcher.launch(launch, start)?;
         self.started.fetch_add(1, SeqCst);
         Ok(Arc::new(WatchedConnector { connector, stopped: Arc::clone(&self.stopped) }))
+    }
+
+    fn present(&self) -> Option<EngineGeneration> {
+        self.launcher.present()
     }
 }
 

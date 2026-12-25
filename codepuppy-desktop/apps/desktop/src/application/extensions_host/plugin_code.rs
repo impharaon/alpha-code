@@ -152,8 +152,35 @@ impl ExtensionsHost {
         self.observe(at);
         match self.admit_host_code(generation, request, at) {
             Ok(attempt) => HostCodeBeginReply::admitted(attempt),
-            Err(reason) => HostCodeBeginReply::refused(reason),
+            Err(reason) => {
+                // What the user did not agree to, or what broke, waits for them. Anything else keeps this engine from
+                // code that may run.
+                let is_held = matches!(
+                    reason,
+                    HostCodeError::ConsentRequired | HostCodeError::ProjectUntrusted | HostCodeError::Quarantined
+                );
+                if let Some((key, revision)) = self.code_asked_for(request).filter(|_| !is_held) {
+                    let seen = Seen { by: Some(generation), revision, works: Works::NotLoaded };
+                    self.hear(&key, &request.entry_id, seen);
+                }
+                HostCodeBeginReply::refused(reason)
+            }
         }
+    }
+
+    /// The code `request` is about as it is installed now, by its package and what stands for it.
+    fn code_asked_for(&self, request: &HostCodeBeginRequest) -> Option<(PackageKey, Sha256Digest)> {
+        let package = self.package_asked_for(request)?;
+        let entry = package.entries.iter().find(|entry| id_of(entry) == Some(request.entry_id.as_str()))?;
+        Some((key_of(package)?, code_of(entry)?))
+    }
+
+    fn package_asked_for(&self, request: &HostCodeBeginRequest) -> Option<&RuntimePackage> {
+        let mut packages = self.committed.snapshot.iter().flat_map(|snapshot| &snapshot.packages);
+        packages.find(|package| {
+            package.package_id == request.package_id.as_str()
+                && package.scope.engine_key().unwrap_or_default() == request.scope_key
+        })
     }
 
     fn admit_host_code(
@@ -162,30 +189,26 @@ impl ExtensionsHost {
         request: &HostCodeBeginRequest,
         at: UtcTimestamp,
     ) -> Result<HostCodeAttemptId, HostCodeError> {
-        let packages = self.committed.snapshot.iter().flat_map(|snapshot| &snapshot.packages);
-        let named = |package: &&RuntimePackage| {
-            package.package_id == request.package_id.as_str()
-                && package.scope.engine_key().unwrap_or_default() == request.scope_key
-        };
+        let unagreed = HostCodeError::ConsentRequired;
         // Only code the user granted for the installed definition is in the snapshot at all.
-        let package = packages.into_iter().find(named).ok_or(HostCodeError::ConsentRequired)?;
-        let key = key_of(package).ok_or(HostCodeError::ConsentRequired)?;
-        let entry = package
-            .entries
-            .iter()
-            .find(|entry| entry.entry.get("id").and_then(Value::as_str) == Some(request.entry_id.as_str()))
-            .ok_or(HostCodeError::ConsentRequired)?;
-        let binding = entry.host_code.as_ref().ok_or(HostCodeError::ConsentRequired)?;
-        if entry.tripped || matches!(self.supervisor.quarantine_state(&key.id), QuarantineState::Tripped { .. }) {
-            return Err(HostCodeError::Quarantined);
-        }
-        if !entry.enabled {
-            return Err(HostCodeError::ConsentRequired);
-        }
-        if let RuntimeScope::Project { project_path, .. } = &package.scope
-            && (project_path != request.directory.as_str() || !self.trusts(project_path))
-        {
-            return Err(HostCodeError::ProjectUntrusted);
+        let package = self.package_asked_for(request).ok_or(unagreed)?;
+        let key = key_of(package).ok_or(unagreed)?;
+        let row = self.committed.packages.iter().find(|row| row.key == key).ok_or(unagreed)?;
+        let entry = package.entries.iter().find(|entry| id_of(entry) == Some(request.entry_id.as_str()));
+        let entry = entry.ok_or(unagreed)?;
+        let binding = entry.host_code.as_ref().ok_or(unagreed)?;
+        match self.committed.allows(row, self.supervisor.quarantine_state(&key.id)) {
+            Err(Held::Broken(_)) => return Err(HostCodeError::Quarantined),
+            _ if entry.tripped => return Err(HostCodeError::Quarantined),
+            _ if !entry.enabled => return Err(unagreed),
+            Err(Held::Unagreed(Unagreed::Code)) => return Err(unagreed),
+            Err(Held::Unagreed(Unagreed::Project | Unagreed::ProjectDenied)) => {
+                return Err(HostCodeError::ProjectUntrusted);
+            }
+            Ok(()) if !counts_in(row.project_path.as_ref(), &request.directory) => {
+                return Err(HostCodeError::ProjectUntrusted);
+            }
+            Ok(()) => {}
         }
         let runtime = match (binding, &request.digest) {
             (
@@ -249,6 +272,27 @@ impl ExtensionsHost {
         Ok(())
     }
 
+    /// The engine of `attempt` runs the code it was started for, which counts for the package while that is what is
+    /// installed.
+    fn see_loaded(&mut self, attempt: &HostCodeAttemptId) {
+        let Some(HostCodeAttemptRecord { package, entry_id, generation, runtime, .. }) =
+            self.attempts.get(attempt).cloned()
+        else {
+            return;
+        };
+        let entries = self.runtime_package(&package).map(|package| &package.entries[..]).unwrap_or_default();
+        let entry = entries.iter().find(|entry| id_of(entry) == Some(entry_id.as_str()));
+        let is_it = |entry: &&RuntimeEntry| match &entry.host_code {
+            Some(HostCodeBinding::Copy { runtime_digest, .. }) => runtime_digest == runtime.digest(),
+            // A file of the user, of which there is no other copy.
+            Some(HostCodeBinding::Link { .. }) => true,
+            None => false,
+        };
+        if let Some(revision) = entry.filter(is_it).and_then(code_of) {
+            self.hear(&package, &entry_id, Seen { by: Some(generation), revision, works: Works::Yes });
+        }
+    }
+
     /// How a load ended, as the engine reports it. A load that failed quarantines the package at
     /// once; `ok` is whether the outcome was taken.
     pub fn host_code_settle(
@@ -264,6 +308,7 @@ impl ExtensionsHost {
         }
         let ok = match &request.outcome {
             HostCodeOutcome::SetupComplete => {
+                self.see_loaded(attempt);
                 self.supervisor.import_settled(attempt, clock).is_ok()
                     && self.record_phase(attempt, HostCodePhase::Active).is_ok()
             }

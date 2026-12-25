@@ -91,10 +91,12 @@ pub(crate) fn way_on(package: &InstalledPackage, key: &str, at: usize) -> Option
         Some(button.press((list, at)).into())
     };
     match package.status {
-        RuntimeStatus::NeedsAuth if package.needs_key && package.has_options => {
+        RuntimeStatus::NeedsKey if package.has_options => {
             button("fill", Message::CustomizationFillKey, INSTALLED_OPTIONS)
         }
-        RuntimeStatus::NeedsAuth => button("authorize", Message::CustomizationAuthorize, INSTALLED_AUTHORIZE),
+        RuntimeStatus::NeedsKey | RuntimeStatus::NeedsAuth => {
+            button("authorize", Message::CustomizationAuthorize, INSTALLED_AUTHORIZE)
+        }
         RuntimeStatus::Quarantined => button("reset", Message::CustomizationQuarantineReset, INSTALLED_RESET),
         _ => None,
     }
@@ -149,7 +151,7 @@ pub(crate) fn installed(props: &ViewProps, at: usize) -> Option<Node> {
         badges.push(runs_code(&key));
     }
     // One that works says nothing about it.
-    let (word, status) = package.word();
+    let (word, status) = package.status.word();
     if status != Status::Success {
         badges.push(StatusMark::new(format!("{key}:status"), status).label(word).into());
     }

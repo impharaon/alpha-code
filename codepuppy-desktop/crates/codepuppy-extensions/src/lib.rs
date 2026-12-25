@@ -15,7 +15,7 @@
 //! * [`facts`]: what a page tells of a package and its parts.
 //! * [`connection`]: a connector's authorization record, apart from whether an instance runs.
 //! * [`connector_failure`]: what the engine says a connector failed at.
-//! * [`connector_verdict`]: what a connector that was tested says of itself and of its package.
+//! * [`connector_verdict`]: what a connector that was tested says of itself.
 //! * [`conversion`]: an external file made a package, and what must hold of any converted one (T08).
 //! * [`settings`]: what a package lets the user set, and what of the typed fits it.
 //! * [`process`]: what a connector is started as on this computer.
@@ -27,7 +27,9 @@
 //! * [`host_code`]: the source a host-code consent is bound to and the runtime tree it loads from.
 //! * [`skill_consent`]: the user's consent to the exact content of a connector's skill.
 //! * [`supervisor`]: host-code crash quarantine and the sleep/wake grace window.
-//! * [`governance`]: the one projection of each package's runtime state (AC-14).
+//! * [`governance`]: what becomes of an install that is asked for.
+//! * [`standing`]: whether an installed package is on, allowed and works (AC-14).
+//! * [`change`]: what a change of the installed packages asks of the engines that run.
 //!
 //! [`apply_command`] is the only way a [`Command`] changes the installed packages: it checks the
 //! command against the [`Snapshot`], commits through [`Ports`] and shows what was committed.
@@ -38,6 +40,7 @@ pub mod archive;
 pub mod builtin;
 pub mod catalog;
 pub mod catalog_trust;
+pub mod change;
 pub mod connection;
 pub mod connector_failure;
 pub mod connector_verdict;
@@ -61,6 +64,7 @@ pub mod reach;
 pub mod settings;
 mod sha256;
 pub mod skill_consent;
+pub mod standing;
 pub mod supervisor;
 
 use codepuppy_contracts::entities::{ContentDigest, HostCodeAttemptId, InstallScope, PackageId};

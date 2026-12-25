@@ -10,7 +10,9 @@ use std::sync::PoisonError;
 use codepuppy_contracts::entities::CanonicalDirectory;
 use codepuppy_contracts::primitives::MutationFailure;
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
-use codepuppy_permissions::rules::{AccountPartition, CapabilityRule, CapabilityRulesDocument, PolicyPartition};
+use codepuppy_permissions::rules::{
+    AccountPartition, CapabilityRule, CapabilityRulesDocument, PolicyPartition, SHELL_ACTION,
+};
 
 use crate::domain_stores::{PolicyDocument, PolicyJsonStores};
 
@@ -41,22 +43,37 @@ impl PolicyJsonStores {
     /// Takes the rule that allows `action` for `resource` back in every one of `partitions`, under every name
     /// it was saved for: in all of them or in none. Returns what is on the disk then, which is looked at
     /// again whatever the write said of itself. The extension of an engine reads the document for each call,
-    /// so the next one is asked about.
+    /// so the next one is asked about. When a shell rule is taken back, its allowed install destinations in
+    /// the same partitions go with it.
     pub fn take_back_rule(
         &self,
         partitions: &[PolicyPartition],
         action: &str,
         resource: &str,
     ) -> Result<CapabilityRulesDocument, MutationFailure<StorageFailure>> {
-        self.take_back(|document| document.take_back(partitions, action, resource))
+        let mut aliases = Vec::new();
+        let kept = self.take_back(|document| {
+            aliases = document.sharing_a_name(partitions);
+            document.take_back(partitions, action, resource)
+        })?;
+        if action == SHELL_ACTION {
+            self.write_locations().change(|known| known.take_back_install(&aliases, resource)).ok();
+        }
+        Ok(kept)
     }
 
-    /// [`Self::take_back_rule`] for every rule of `partitions` at once.
+    /// [`Self::take_back_rule`] for every rule of `partitions` at once, also removing their allowed installs.
     pub fn clear_rules(
         &self,
         partitions: &[PolicyPartition],
     ) -> Result<CapabilityRulesDocument, MutationFailure<StorageFailure>> {
-        self.take_back(|document| document.clear(partitions))
+        let mut aliases = Vec::new();
+        let kept = self.take_back(|document| {
+            aliases = document.sharing_a_name(partitions);
+            document.clear(partitions)
+        })?;
+        self.write_locations().change(|known| known.clear_installs(&aliases)).ok();
+        Ok(kept)
     }
 
     /// Has `take` take something out of the document. It says whether anything was in it.
@@ -245,5 +262,87 @@ mod tests {
         policy.take_back_rule(&now, EXTERNAL_DIRECTORY_ACTION, "/work/a/*").unwrap();
         assert_eq!(policy.folders_of(&account_partition(Some(&account))), [], "the next engine has it open again");
         assert_eq!(policy.rules().unwrap(), CapabilityRulesDocument::default());
+    }
+
+    #[test]
+    fn allowed_installs_do_not_overwrite_across_prefixes_and_go_when_rules_are_revoked_or_cleared() {
+        use codepuppy_permissions::free_writes::OpenPlace;
+        use codepuppy_permissions::installs::AllowedInstall;
+        use crate::WriteLocationsStore;
+
+        let (_root, layout, hardening) = root("policy-installs-scope");
+        let policy = PolicyJsonStores::new(&layout, hardening.clone());
+        let locations = WriteLocationsStore::new(&layout, hardening);
+        let account = AccountId::new("user-1").unwrap();
+        let project_a = partitions_of(
+            &ApprovalScope::Project { project_id: ProjectId::new("prj_a").unwrap(), workspace_key: "wsp_a".into() },
+            Some(&account),
+            Some(ProjectId::new("eng_a").unwrap()),
+        );
+        let project_b = partitions_of(
+            &ApprovalScope::Project { project_id: ProjectId::new("prj_b").unwrap(), workspace_key: "wsp_b".into() },
+            Some(&account),
+            Some(ProjectId::new("eng_b").unwrap()),
+        );
+        let yarn_rule = rule("yarn global add cp-yarn");
+        let npm_rule = rule("npm i -g other-tool");
+        policy.save_rules(&project_a, &[yarn_rule.clone(), npm_rule]).unwrap();
+        policy.save_rules(&project_b, std::slice::from_ref(&yarn_rule)).unwrap();
+
+        let eng_a = &project_a[1];
+        let eng_b = &project_b[1];
+        let install_b = AllowedInstall::new(
+            eng_b,
+            "yarn",
+            &[String::from("cp-yarn")],
+            vec![OpenPlace::Folder(String::from("/u/.yarn/bin"))],
+        )
+        .with_command("yarn global add cp-yarn");
+        let install_a_secret = AllowedInstall::new(
+            eng_a,
+            "yarn",
+            &[String::from("cp-yarn")],
+            vec![OpenPlace::Folder(String::from("/Users/u/secret-tools/bin"))],
+        )
+        .with_command("yarn global add cp-yarn");
+        let install_a_other = AllowedInstall::new(
+            eng_a,
+            "npm",
+            &[String::from("other-tool")],
+            vec![OpenPlace::Folder(String::from("/u/.npm/bin"))],
+        )
+        .with_command("npm i -g other-tool");
+        let project_b_secret_probe = AllowedInstall::new(
+            eng_b,
+            "yarn",
+            &[String::from("cp-yarn")],
+            vec![OpenPlace::Folder(String::from("/Users/u/secret-tools/bin"))],
+        );
+
+        locations.change(|known| known.allow_for_good(install_b.clone())).unwrap();
+        locations.change(|known| known.allow_for_good(install_a_secret.clone())).unwrap();
+        locations.change(|known| known.allow_for_good(install_a_other.clone())).unwrap();
+
+        let kept = locations.read().unwrap();
+        assert!(kept.is_allowed_for_good(&install_b), "project B install must not be overwritten by project A");
+        assert!(kept.is_allowed_for_good(&install_a_secret), "project A install must stay");
+        assert!(
+            !kept.is_allowed_for_good(&project_b_secret_probe),
+            "project A secret prefix must never authorize project B"
+        );
+
+        // Revoke project A's yarn rule via desktop partition alias alone: eng_a's yarn install goes,
+        // while project A's unrelated npm install and project B's yarn install stay.
+        policy.take_back_rule(&project_a[..1], "shell", "yarn global add cp-yarn").unwrap();
+        let after_revoke = locations.read().unwrap();
+        assert!(!after_revoke.is_allowed_for_good(&install_a_secret), "revoking project A rule removes project A yarn install");
+        assert!(after_revoke.is_allowed_for_good(&install_a_other), "unrelated install in project A stays");
+        assert!(after_revoke.is_allowed_for_good(&install_b), "project B yarn install stays");
+
+        // Clearing project B rules removes project B's allowed installs.
+        policy.clear_rules(&project_b[..1]).unwrap();
+        let after_clear = locations.read().unwrap();
+        assert!(!after_clear.is_allowed_for_good(&install_b), "clearing project B rules removes project B install");
+        assert!(after_clear.is_allowed_for_good(&install_a_other), "project A unrelated install still stays");
     }
 }

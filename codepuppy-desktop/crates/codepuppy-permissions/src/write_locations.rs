@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::free_writes::OpenPlace;
 use crate::installs::AllowedInstall;
 use crate::protected::ProtectedRoots;
+use crate::rules::PolicyPartition;
 
 /// A place of the list as it was at one time.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,17 +134,30 @@ impl WriteLocations {
         add(&mut self.installs, places);
     }
 
-    /// The user allows `install` for good, in place of the same one with other folders.
+    /// The user allows `install` for good alongside any other approved projects or prefixes.
     pub fn allow_for_good(&mut self, install: AllowedInstall) {
         if !self.allowed.contains(&install) {
-            self.allowed.retain(|known| !known.is_that_of(&install));
             self.allowed.push(install);
         }
     }
 
-    /// Whether what is asked about now is what was allowed for good, and goes where its card said.
+    /// Whether what is asked about now is what was allowed for good in its workspace, and goes where its card said.
     pub fn is_allowed_for_good(&self, now: &AllowedInstall) -> bool {
         self.allowed.iter().any(|known| known.covers(now))
+    }
+
+    /// Removes allowed installs in `partitions` belonging to the revoked shell rule `resource`.
+    pub fn take_back_install(&mut self, partitions: &[PolicyPartition], resource: &str) -> bool {
+        let before = self.allowed.len();
+        self.allowed.retain(|known| !(known.belongs_to(partitions) && known.matches_revoked_shell(resource)));
+        self.allowed.len() != before
+    }
+
+    /// Removes every allowed install in `partitions` (used when rules are reset/cleared).
+    pub fn clear_installs(&mut self, partitions: &[PolicyPartition]) -> bool {
+        let before = self.allowed.len();
+        self.allowed.retain(|known| !known.belongs_to(partitions));
+        self.allowed.len() != before
     }
 
     /// The folders in which the shells of the engines find programs that are on no PATH of the user.

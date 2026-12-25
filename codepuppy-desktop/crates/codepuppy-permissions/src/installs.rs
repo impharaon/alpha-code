@@ -17,7 +17,7 @@ use serde_json::Value;
 
 use crate::free_writes::{OpenPlace, OpenWrites};
 use crate::protected::ProtectedRoots;
-use crate::rules::AccountPartition;
+use crate::rules::{PolicyPartition, WorkspacePartition};
 use crate::write_locations::{FoundPlace, WriteLocations};
 
 /// One call of a tool, by the session, the message and the call the engine names.
@@ -71,29 +71,79 @@ impl ShownPlaces {
     }
 }
 
-/// Where an installation goes that an account allowed for good, as its card named it.
+/// Where an installation goes that an account allowed for good in one workspace, as its card named it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AllowedInstall {
     account: String,
+    /// Project id or `user-global`. Empty in legacy records before project scoping, which match nothing.
+    #[serde(default)]
+    workspace: String,
     manager: String,
     packages: BTreeSet<String>,
     places: Vec<OpenPlace>,
+    /// The shell command rule this install grant belongs to, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    command: Option<String>,
 }
 
 impl AllowedInstall {
-    pub fn new(account: &AccountPartition, manager: &str, packages: &[String], places: Vec<OpenPlace>) -> Self {
+    pub fn new(partition: &PolicyPartition, manager: &str, packages: &[String], places: Vec<OpenPlace>) -> Self {
         let packages = packages.iter().cloned().collect();
-        Self { account: account.key().to_owned(), manager: manager.to_owned(), packages, places }
+        Self {
+            account: partition.account.key().to_owned(),
+            workspace: partition.workspace.key().to_owned(),
+            manager: manager.to_owned(),
+            packages,
+            places,
+            command: None,
+        }
     }
 
-    /// Whether both are the same installation of the same account, wherever it goes.
+    /// Associates this install grant with the shell rule resource it was saved for.
+    pub fn with_command(mut self, command: impl Into<String>) -> Self {
+        let command = command.into();
+        if !command.trim().is_empty() {
+            self.command = Some(command);
+        }
+        self
+    }
+
+    /// Whether both are the same installation of the same account and workspace, wherever it goes.
     pub fn is_that_of(&self, other: &Self) -> bool {
-        (&self.account, &self.manager, &self.packages) == (&other.account, &other.manager, &other.packages)
+        (&self.account, &self.workspace, &self.manager, &self.packages)
+            == (&other.account, &other.workspace, &other.manager, &other.packages)
     }
 
-    /// Whether the user saw all of the places of `now` when they allowed this for good.
+    /// Whether the user saw all of the places of `now` when they allowed this for good in the same
+    /// project (or user-global) of the same account. Legacy unscoped entries cover nothing.
     pub fn covers(&self, now: &Self) -> bool {
-        self.is_that_of(now) && now.places.iter().all(|place| self.places.contains(place))
+        let same_scope = !self.workspace.is_empty()
+            && self.account == now.account
+            && (self.workspace == now.workspace || self.workspace == WorkspacePartition::UserGlobal.key());
+        same_scope
+            && (&self.manager, &self.packages) == (&now.manager, &now.packages)
+            && now.places.iter().all(|place| self.places.contains(place))
+    }
+
+    /// Whether this grant belongs to any of `partitions`.
+    pub fn belongs_to(&self, partitions: &[PolicyPartition]) -> bool {
+        !self.workspace.is_empty()
+            && partitions.iter().any(|partition| {
+                self.account == partition.account.key() && self.workspace == partition.workspace.key()
+            })
+    }
+
+    /// Whether revoking shell rule `resource` revokes this install grant.
+    pub fn matches_revoked_shell(&self, resource: &str) -> bool {
+        if self.command.as_deref() == Some(resource) {
+            return true;
+        }
+        let words: Vec<&str> = resource.split_whitespace().collect();
+        let manager_matches = words.first().is_some_and(|first| {
+            let base = first.rsplit('/').next().unwrap_or(first);
+            base.eq_ignore_ascii_case(&self.manager)
+        });
+        manager_matches && !self.packages.is_empty() && self.packages.iter().all(|pkg| resource.contains(pkg.as_str()))
     }
 
     /// Whether nobody has to be asked about the folders of this installation, whose call comes without a card: each was
@@ -231,21 +281,40 @@ mod tests {
     /// `install`, `switchAccount`.
     #[test]
     fn what_one_account_allowed_for_good_is_nothing_another_has_a_say_in() {
-        let account = |id: Option<&str>| account_partition(id.map(|id| AccountId::new(id).unwrap()).as_ref());
-        let install = |of: Option<&str>, packages: &[&str], places: &[&str]| {
-            let packages: Vec<_> = packages.iter().map(|name| (*name).to_owned()).collect();
-            AllowedInstall::new(&account(of), "npm", &packages, places.iter().map(|path| folder(path)).collect())
+        use codepuppy_contracts::entities::ProjectId;
+
+        let part = |of: Option<&str>, project: Option<&str>| PolicyPartition {
+            account: account_partition(of.map(|id| AccountId::new(id).unwrap()).as_ref()),
+            workspace: match project {
+                Some(id) => WorkspacePartition::Project { project_id: ProjectId::new(id).unwrap() },
+                None => WorkspacePartition::UserGlobal,
+            },
         };
-        let allowed = install(Some("one"), &["a", "b"], &["/u/npm", "/u/man"]);
-        assert!(allowed.covers(&install(Some("one"), &["b", "a"], &["/u/npm"])));
+        let install = |of: Option<&str>, project: Option<&str>, packages: &[&str], places: &[&str]| {
+            let packages: Vec<_> = packages.iter().map(|name| (*name).to_owned()).collect();
+            AllowedInstall::new(&part(of, project), "npm", &packages, places.iter().map(|path| folder(path)).collect())
+        };
+        let allowed = install(Some("one"), Some("prj_a"), &["a", "b"], &["/u/npm", "/u/man"]);
+        assert!(allowed.covers(&install(Some("one"), Some("prj_a"), &["b", "a"], &["/u/npm"])));
         for other in [
-            install(Some("two"), &["a", "b"], &["/u/npm"]),
-            install(None, &["a", "b"], &["/u/npm"]),
-            install(Some("one"), &["a"], &["/u/npm"]),
-            install(Some("one"), &["a", "b"], &["/u/elsewhere"]),
+            install(Some("two"), Some("prj_a"), &["a", "b"], &["/u/npm"]),
+            install(None, Some("prj_a"), &["a", "b"], &["/u/npm"]),
+            install(Some("one"), Some("prj_b"), &["a", "b"], &["/u/npm"]),
+            install(Some("one"), None, &["a", "b"], &["/u/npm"]),
+            install(Some("one"), Some("prj_a"), &["a"], &["/u/npm"]),
+            install(Some("one"), Some("prj_a"), &["a", "b"], &["/u/elsewhere"]),
         ] {
             assert!(!allowed.covers(&other), "{other:?}");
         }
+        // UserGlobal covers any project of the same account, and legacy unscoped records cover nothing.
+        let global = install(Some("one"), None, &["a", "b"], &["/u/npm"]);
+        assert!(global.covers(&install(Some("one"), Some("prj_b"), &["a", "b"], &["/u/npm"])));
+        assert!(!global.covers(&install(Some("two"), Some("prj_b"), &["a", "b"], &["/u/npm"])));
+        let legacy: AllowedInstall = serde_json::from_str(
+            r#"{"account":"anonymous","manager":"npm","packages":["a"],"places":[{"folder":"/u/npm"}]}"#,
+        )
+        .unwrap();
+        assert!(!legacy.covers(&install(None, Some("prj_a"), &["a"], &["/u/npm"])));
     }
 
     /// One word opens all its card named or nothing, and nothing the fence has open anyway.
@@ -289,11 +358,18 @@ mod tests {
     /// A call without a card asks about folders unless the user has said so before, each way by itself.
     #[test]
     fn nobody_is_asked_again_about_what_the_user_said_before() {
-        let install = |places: &[&str]| {
-            let places = places.iter().map(|path| folder(path)).collect();
-            AllowedInstall::new(&account_partition(None), "npm", &["a".to_owned()], places)
+        use codepuppy_contracts::entities::ProjectId;
+
+        let part = |project: &str| PolicyPartition {
+            account: account_partition(None),
+            workspace: WorkspacePartition::Project { project_id: ProjectId::new(project).unwrap() },
         };
-        let (now, elsewhere) = (install(&["/u/npm"]), install(&["/u/other"]));
+        let install = |project: &str, places: &[&str]| {
+            let places = places.iter().map(|path| folder(path)).collect();
+            AllowedInstall::new(&part(project), "npm", &["a".to_owned()], places)
+        };
+        let (now, elsewhere) = (install("prj_a", &["/u/npm"]), install("prj_a", &["/u/other"]));
+        let other_project = install("prj_b", &["/u/npm"]);
         let mut known = WriteLocations::default();
         known.allow_for_good(now.clone());
         let nobody = || false;
@@ -302,9 +378,10 @@ mod tests {
         assert!(now.needs_no_question(&[], Some(&known), nobody));
         assert!(now.needs_no_question(&[], None, || true));
         assert!(!elsewhere.needs_no_question(&[folder("/u/npm")], Some(&known), nobody));
-        // The same one with other folders takes the place of the first.
+        assert!(!other_project.needs_no_question(&[], Some(&known), nobody));
+        // Another approved prefix stays alongside the first instead of overwriting it.
         known.allow_for_good(elsewhere.clone());
-        assert!(known.is_allowed_for_good(&elsewhere) && !known.is_allowed_for_good(&now));
+        assert!(known.is_allowed_for_good(&elsewhere) && known.is_allowed_for_good(&now));
     }
 
     #[test]

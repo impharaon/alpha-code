@@ -234,6 +234,11 @@ impl PolicyJsonStores {
         self.layout.path(document.layout_key())
     }
 
+    /// The write-locations document of this data root (where allowed install destinations live).
+    pub fn write_locations(&self) -> crate::write_locations_store::WriteLocationsStore {
+        crate::write_locations_store::WriteLocationsStore::new(&self.layout, Arc::clone(&self.hardening))
+    }
+
     fn file(&self, document: PolicyDocument) -> DocumentFile {
         DocumentFile::new(self.path(document), Arc::clone(&self.hardening))
     }

@@ -2,6 +2,7 @@
 //! runs outside the fence; and which one runs in the fence with the folder open that the card named. What decides that is
 //! in `codepuppy_permissions::installs`.
 
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -18,7 +19,7 @@ use codepuppy_permissions::installs::{
     AllowedInstall, Changeable, ShownPlaces, ToolCall, declared_commands, folders_to_ask_about, is_one_closed,
     opened_for_run,
 };
-use codepuppy_permissions::rules::AccountPartition;
+use codepuppy_permissions::rules::{AccountPartition, PolicyPartition, WorkspacePartition};
 use codepuppy_platform::package_managers::{
     Called, Destination, EnginePackageManagers, Landed, PackageStop, ShellCommand,
 };
@@ -27,6 +28,13 @@ use codepuppy_storage::{ExtensionRuntimeSnapshotStore, WriteLocationsStore};
 use super::free_places::locations;
 use super::managed_engine::LiveFence;
 use crate::application::approval_desk::WriteFence;
+
+/// What project and command a shown install card belonged to, so `allowed_for_good` scopes the grant to it.
+struct ShownInstall {
+    words: Vec<String>,
+    workspace: WorkspacePartition,
+    command: Option<String>,
+}
 
 /// What the shells of one engine install, and what that is judged by.
 pub(super) struct PackageCommands {
@@ -37,6 +45,15 @@ pub(super) struct PackageCommands {
     /// Whose rules the engine goes by.
     account: AccountPartition,
     shown: Mutex<ShownPlaces>,
+    shown_installs: Mutex<VecDeque<ShownInstall>>,
+}
+
+/// The engine's project partition for `cwd` (matching `partitions_of` in `capability-rules.json`).
+fn workspace_of(cwd: &Path) -> WorkspacePartition {
+    CanonicalDirectory::new(cwd.to_string_lossy().into_owned())
+        .ok()
+        .and_then(|dir| codepuppy_engine::project_of(&dir))
+        .map_or(WorkspacePartition::UserGlobal, |project_id| WorkspacePartition::Project { project_id })
 }
 
 impl PackageCommands {
@@ -46,7 +63,15 @@ impl PackageCommands {
         fence: Arc<LiveFence>,
         (layout, account): (ResolvedDataLayout, AccountPartition),
     ) -> Self {
-        Self { managers, extensions, fence, locations: locations(&layout), account, shown: Mutex::default() }
+        Self {
+            managers,
+            extensions,
+            fence,
+            locations: locations(&layout),
+            account,
+            shown: Mutex::default(),
+            shown_installs: Mutex::default(),
+        }
     }
 
     /// Where the installations and changes `asked` is about go when a shell runs them in `cwd`, for its card. The manager
@@ -54,25 +79,52 @@ impl PackageCommands {
     pub fn destinations(&self, asked: &EngineApproval, cwd: &CanonicalDirectory) -> Vec<Destination> {
         let Some(source) = asked.source.as_ref().filter(|_| asked.is_of_a_shell()) else { return Vec::new() };
         let found = self.managers.of_commands(&asked.resources, Path::new(cwd.as_str()), || self.fence.profile());
+        let workspace = workspace_of(Path::new(cwd.as_str()));
+        {
+            const LIMIT: usize = 256;
+            let mut remembered = self.shown_installs.lock().unwrap_or_else(PoisonError::into_inner);
+            for to in &found {
+                let command = asked
+                    .resources
+                    .iter()
+                    .find(|resource| to.packages.iter().all(|pkg| resource.contains(pkg.as_str())))
+                    .cloned();
+                remembered.push_back(ShownInstall { words: to.words.clone(), workspace: workspace.clone(), command });
+                while remembered.len() > LIMIT {
+                    remembered.pop_front();
+                }
+            }
+        }
         let places = found.iter().filter_map(|to| self.places_of(to)).flat_map(|(needs, also)| [needs, also].concat());
         let (session, message) = (asked.session.as_str().to_owned(), source.message.as_str().to_owned());
         self.shown().show(ToolCall { session, message, call: source.call.as_str().to_owned() }, places.collect());
         found
     }
 
-    /// The user allowed `installs` for good, as their card showed them.
+    /// The user allowed `installs` for good, as their card showed them, in the project the card came from.
     pub fn allowed_for_good(&self, installs: &[Destination]) {
         for to in installs {
+            let shown = {
+                let remembered = self.shown_installs.lock().unwrap_or_else(PoisonError::into_inner);
+                remembered.iter().rev().find(|entry| entry.words == to.words).map(|entry| {
+                    (entry.workspace.clone(), entry.command.clone())
+                })
+            };
+            let Some((workspace, command)) = shown else { continue };
             if let Some((needs, also)) = self.places_of(to) {
-                let install = self.install(to, [needs, also].concat());
+                let partition = PolicyPartition { account: self.account.clone(), workspace };
+                let mut install = self.install(&partition, to, [needs, also].concat());
+                if let Some(command) = command {
+                    install = install.with_command(command);
+                }
                 // One that is not kept has its folders asked about again.
                 self.locations.change(|known| known.allow_for_good(install)).ok();
             }
         }
     }
 
-    fn install(&self, to: &Destination, places: Vec<OpenPlace>) -> AllowedInstall {
-        AllowedInstall::new(&self.account, to.manager, &to.packages, places)
+    fn install(&self, partition: &PolicyPartition, to: &Destination, places: Vec<OpenPlace>) -> AllowedInstall {
+        AllowedInstall::new(partition, to.manager, &to.packages, places)
     }
 
     fn shown(&self) -> MutexGuard<'_, ShownPlaces> {
@@ -125,6 +177,7 @@ impl PackageCommands {
         let tried = self.shown().of_the_tries(&before);
         let for_good = asked.allowed_for_good.then(|| self.locations.read().ok()).flatten();
         let writes = writes.map(WriteFence::open);
+        let partition = PolicyPartition { account: self.account.clone(), workspace: workspace_of(Path::new(&asked.cwd)) };
         let (mut agreed, mut closed) = (Vec::new(), Vec::new());
         for to in self.managers.of_commands(&asked.commands, Path::new(&asked.cwd), profile) {
             let Some((needs, also)) = self.places_of(&to) else { continue };
@@ -133,7 +186,7 @@ impl PackageCommands {
             }
             let places = [needs, also].concat();
             let is_their_own = || asked.switched_on && self.managers.is_their_own(&to, profile);
-            if self.install(&to, places.clone()).needs_no_question(&tried, for_good.as_ref(), is_their_own) {
+            if self.install(&partition, &to, places.clone()).needs_no_question(&tried, for_good.as_ref(), is_their_own) {
                 agreed.extend(places);
             } else {
                 // Where each really is, without what has to be made on the way there.

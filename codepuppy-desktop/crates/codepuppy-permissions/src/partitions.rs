@@ -141,7 +141,7 @@ impl CapabilityRulesDocument {
     }
 
     /// `partitions` with every project that shares a name with theirs, under all the names of each.
-    fn sharing_a_name(&self, partitions: &[PolicyPartition]) -> Vec<PolicyPartition> {
+    pub fn sharing_a_name(&self, partitions: &[PolicyPartition]) -> Vec<PolicyPartition> {
         let mut every = partitions.to_vec();
         let mut looked_at = 0;
         while let Some(partition) = every.get(looked_at).cloned() {

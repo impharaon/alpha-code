@@ -2176,6 +2176,15 @@ test.if(hasRealWorkspace)("G8: a real press, key or text box that is cut off on 
   expect(g8Failures(foreign(realSources()))).toEqual([])
 }, 20_000)
 
+test.if(hasRealWorkspace)("G8: a real row of the sidebar that asks for nothing and a real page without a key fail", () => {
+  const page = "features/customization/src/lib.rs"
+  const cases: Array<[Mutation, RegExp]> = [
+    [rewrite(HOST_USE_CASES + "/sidebar.rs", /return self\.customization_action\(window, CustomizationAction::SelectChannel\(channel\)\);/, "return Ok(());"), /no control and no key asks for FeatureAction::SelectChannel of feature-customization$/],
+    [edit(page, 'Stack::column("customization/root")', 'Stack::column("")'), /customization\/src\/lib\.rs:\d+: accessible-view: Stack::column of feature-customization has no key/],
+  ]
+  for (const [apply, expected] of cases) expect(g8Failures(apply(realSources()))).toEqual([expect.stringMatching(expected)])
+}, 20_000)
+
 test.if(hasRealWorkspace)("G8: the real journeys count only while their target runs, no test is skipped and each one asserts", () => {
   const automation = "#[test]\nfn the_automation_entry_"
   const cases: Array<[Mutation, RegExp | string]> = [

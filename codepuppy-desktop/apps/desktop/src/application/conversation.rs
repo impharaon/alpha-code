@@ -1,5 +1,6 @@
 //! Conversation use cases: the timeline, stop and steer, engine events and attachments.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use codepuppy_contracts::entities::{ElicitationRequestId, PartId};
@@ -35,6 +36,7 @@ mod comments;
 mod composer;
 mod files;
 mod inspect;
+mod page;
 mod sending;
 mod unsent;
 
@@ -99,6 +101,8 @@ pub(crate) struct ConversationWindow {
     exports: Option<Export>,
     /// The address of a page the user wants to see.
     opens: Option<String>,
+    /// The form the user wanted to send before everything was in it.
+    unfilled: Option<ElicitationRequestId>,
 }
 
 /// A composition of the input method.
@@ -1063,24 +1067,15 @@ impl HostCore {
         self.conversation.waiting.iter().find(|send| send.key() == &key).map(WaitingSend::waits_for_command)
     }
 
-    /// The past chats of the folder of a window that match what it searches for; `None` while it lists none.
+    /// The past chats of the folder of a window that match what it searches for, the one used last first; `None`
+    /// while it lists none.
     pub(super) fn past_chats(&self, state: &WindowState) -> Option<Vec<feature_conversation::ChatView>> {
-        Some(self.chats_of(state, state.parts.conversation().chat_search()?))
-    }
-
-    /// The chats of the folder `state` is in that `query` leaves, the one used last first.
-    pub(super) fn chats_of(&self, state: &WindowState, query: &str) -> Vec<feature_conversation::ChatView> {
+        let query = state.parts.conversation().chat_search()?;
         let untitled = codepuppy_ui::I18nCatalog::new(self.kernel.locale).text(Message::ConversationUntitled);
         let listed = |chat: &ChatSlot| {
             conversation_binding::past_chats(self.conversation.snapshot(), &chat.directory, query, untitled)
         };
-        state.chat.as_ref().map(listed).unwrap_or_default()
-    }
-
-    /// The name of the chat `state` is in; `None` for a new one.
-    pub(super) fn chat_title(&self, state: &WindowState) -> Option<String> {
-        let session = state.chat.as_ref()?.session.as_ref()?;
-        self.conversation.snapshot().chat_name(session)
+        Some(state.chat.as_ref().map(listed).unwrap_or_default())
     }
 
     /// The question `window` shows on its conversation page.
@@ -1233,11 +1228,15 @@ impl DesktopHost {
         let (scroll, action) = {
             let core = self.core.borrow();
             let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-            let mut props = core.conversation_props(window, state);
-            if state.presented.is_some() {
-                // The press was made on the list as it was drawn.
-                props.chats = state.pressed(|drawn| drawn.chats.as_ref()).cloned();
-            }
+            // A number means what was drawn with it; what is offered now decides about everything else.
+            let drawn = state.pressed(|drawn| drawn.page.as_ref()?.conversation());
+            let props = match drawn.filter(|_| matches!(intent, UiIntent::Choose { .. })) {
+                Some(drawn) => Cow::Borrowed(drawn),
+                None => {
+                    let models = core.window_models(window, &core.settings.shared_snapshot());
+                    Cow::Owned(core.chat_page(window, state, &models))
+                }
+            };
             let scroll = feature_conversation::scroll_intent(&props, intent);
             (scroll, feature_conversation::intent_action(&props, intent))
         };
@@ -1324,6 +1323,7 @@ impl DesktopHost {
                 core.kernel.redraw();
                 return core.send_control(Some(window), EngineControl::CancelQueued { session, item });
             }
+            ConversationAction::Page(action) => return self.chat_page_action(window, action),
             ConversationAction::EditMessage(message) => return self.edit_message(window, &message),
             ConversationAction::UndoEdit => return self.undo_edit(window),
             ConversationAction::OpenPreview(resource) => return self.open_preview(window, resource),

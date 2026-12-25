@@ -464,14 +464,16 @@ mod conversation {
     use codepuppy_contracts::session::PromptPartSnapshotV1;
     use codepuppy_desktop::{DesktopHost, HostError, Surface, WindowShell};
     use codepuppy_session::timeline::{
-        EventSeq, HistoryExecution, HistoryMessage, HistoryPart, HistorySnapshot, MessageRole, PartPayload, TextPart,
+        EventSeq, HistoryExecution, HistoryMessage, HistoryPart, HistorySnapshot, MessageFacts, MessageRole,
+        PartPayload, TextPart,
     };
     use codepuppy_session::{
         ControlFailure, EngineControl, FileRefusal, MediaKind, PrefetchKey, RefusedFile, TranscriptPrefetchState,
     };
+    use codepuppy_ui::components::AttachmentChip;
     use codepuppy_ui::host::Runtime;
-    use codepuppy_ui::{ChoiceLabel, Locale, Message, Node, UiIntent, action_list_key};
-    use feature_conversation::{ATTACH, ATTACH_COMMAND, ATTACHED_FILES, ATTACHMENT_INPUT, FeatureAction};
+    use codepuppy_ui::{ChoiceLabel, Locale, Message};
+    use feature_conversation::{ATTACHED_FILES, FeatureAction};
     use feature_models::PickerAction;
 
     use crate::fixtures::sealed_composition;
@@ -479,25 +481,25 @@ mod conversation {
     use crate::support::*;
     use crate::wave2::{RecordingControls, World, start_host};
 
-    fn badge(host: &DesktopHost, window: WindowId, key: &str) -> Option<String> {
-        match host.page(window).unwrap().find(key) {
-            Some(Node::Badge { label: ChoiceLabel::Text(text), .. }) => Some(text.clone()),
-            Some(Node::Badge { label: ChoiceLabel::Message(message), .. }) => Some((*message).to_owned()),
-            _ => None,
-        }
+    /// The first file in the composer of `window`: its name, and what is said about it.
+    fn chip(host: &DesktopHost, window: WindowId) -> Option<(String, Option<&'static str>)> {
+        let page = host.page(window).unwrap();
+        let chip = page.component::<AttachmentChip>(&format!("{ATTACHED_FILES}#0"))?;
+        let said = chip.detail.as_ref().and_then(|said| match said {
+            ChoiceLabel::Message(message) => Some(*message),
+            ChoiceLabel::Text(_) => None,
+        });
+        Some((chip.name.clone(), said))
     }
 
-    fn typed(host: &DesktopHost, window: WindowId) -> String {
-        match host.page(window).unwrap().find(ATTACHMENT_INPUT) {
-            Some(Node::TextInput { value, .. }) => value.clone(),
-            other => panic!("{other:?}"),
+    /// Drops the file at `path` on the window. It is in the composer once it is known to be no folder.
+    fn attach(host: &DesktopHost, rt: &mut Runtime<WindowShell>, path: &Path) {
+        rt.drop_files(vec![path.to_path_buf()], None);
+        for _ in 0..2 {
+            rt.frame(0.0);
+            host.flush_background();
         }
-    }
-
-    fn attach(rt: &mut Runtime<WindowShell>, path: &Path) {
-        press(rt, ATTACHMENT_INPUT);
-        type_text(rt, path.to_str().unwrap());
-        press(rt, ATTACH);
+        refresh(rt);
     }
 
     fn file(folder: &TempRoot, name: &str, bytes: &[u8]) -> PathBuf {
@@ -522,17 +524,19 @@ mod conversation {
         let model = model_key(ModelSource::Byok, BYOK, "deepseek-chat");
         host.picker_action(window, PickerAction::Select(model)).unwrap();
         let workspace = host.chat(window).unwrap().workspace;
+        refresh(&mut rt);
+        host.flush_background();
 
-        // The press shows the file at once and reads nothing itself.
+        // The window shows the file at once and reads nothing itself.
         let bytes = b"a recording of a meeting".repeat(9_000);
         let video = file(&folder, "会议 1.mp4", &bytes);
-        press(&mut rt, ATTACHMENT_INPUT);
-        type_text(&mut rt, video.to_str().unwrap());
-        host.conversation_intent(window, UiIntent::Command(ATTACH_COMMAND)).unwrap();
-        assert_eq!(badge(&host, window, "conversation/chip-0").as_deref(), Some("会议 1.mp4"));
+        rt.drop_files(vec![video], None);
+        rt.frame(0.0);
+        host.flush_background();
+        rt.frame(0.0);
         let reading = Some(Message::ConversationAttachmentLoading.key());
-        assert_eq!(badge(&host, window, "conversation/chip-0:status").as_deref(), reading);
-        assert_eq!((typed(&host, window).as_str(), host.pending_background_jobs()), ("", 1));
+        assert_eq!(chip(&host, window), Some((String::from("会议 1.mp4"), reading)));
+        assert_eq!(host.pending_background_jobs(), 1);
         assert!(controls.sent().is_empty(), "the digest is not known yet");
 
         host.flush_background();
@@ -545,9 +549,12 @@ mod conversation {
         assert!(url.starts_with("file:///") && url.ends_with("/%E4%BC%9A%E8%AE%AE%201.mp4"), "{url}");
 
         // A document needs no transcript, and a file taken off again is not sent.
-        attach(&mut rt, &file(&folder, "notes.txt", b"plain"));
-        attach(&mut rt, &file(&folder, "wrong.txt", b"oops"));
-        press(&mut rt, &action_list_key(ATTACHED_FILES, 2, "remove"));
+        attach(&host, &mut rt, &file(&folder, "notes.txt", b"plain"));
+        attach(&host, &mut rt, &file(&folder, "wrong.txt", b"oops"));
+        // Three files are wider than the composer: what has the keyboard comes into view.
+        let wrong = format!("{ATTACHED_FILES}#2:remove");
+        tab_to(&mut rt, &wrong);
+        press(&mut rt, &wrong);
         assert_eq!(controls.sent().len(), 1);
 
         let summary = String::from("三项需求");
@@ -569,11 +576,11 @@ mod conversation {
         assert_eq!(first, url);
         assert!(text.contains("三项需求"), "bound right after its file: {text}");
         assert_eq!(filename.as_deref(), Some("notes.txt"));
-        assert!(host.page(window).unwrap().find(ATTACHED_FILES).is_none(), "the draft left with its files");
+        assert_eq!(chip(&host, window), None, "the draft left with its files");
     }
 
     #[test]
-    fn a_file_that_cannot_be_read_gives_its_path_back_and_one_without_a_transcript_is_still_sent() {
+    fn a_file_that_cannot_be_read_is_said_and_one_without_a_transcript_is_still_sent() {
         let (root, folder) =
             (TempRoot::new("c5-unread", BuildChannel::Dev), TempRoot::new("c5-gone", BuildChannel::Dev));
         let composition = sealed_composition(&root);
@@ -585,9 +592,8 @@ mod conversation {
         let window = rt.state.window();
 
         let missing = folder.path.join("gone.mp3");
-        attach(&mut rt, &missing);
-        assert_eq!(badge(&host, window, "conversation/chip-0"), None, "nothing unreadable stays on the draft");
-        assert_eq!(typed(&host, window), missing.to_str().unwrap());
+        attach(&host, &mut rt, &missing);
+        assert_eq!(chip(&host, window), None, "nothing unreadable stays on the draft");
         let gone = RefusedFile { name: String::from("gone.mp3"), why: FileRefusal::Gone };
         assert_eq!(host.job_error(window), Some(HostError::FileRefused(gone)));
         assert!(host.presented(window).unwrap().find("app/window-error").is_some(), "the window says so");
@@ -595,17 +601,12 @@ mod conversation {
         // The same path works once the file is there; the engine makes no transcript of it.
         write(&missing, b"sound");
         controls.failures.lock().unwrap().push_back(ControlFailure::Refused);
-        press(&mut rt, ATTACH);
+        attach(&host, &mut rt, &missing);
         assert_eq!(host.job_error(window), None);
         let failed = Some(Message::ConversationTranscriptFailed.key());
-        assert_eq!(badge(&host, window, "conversation/chip-0:status").as_deref(), failed);
+        assert_eq!(chip(&host, window), Some((String::from("gone.mp3"), failed)));
         let key = host.draft_key(window).unwrap();
         assert_eq!(host.session_snapshot().drafts[&key].attachments.len(), 1, "the file itself is still sent");
-
-        // A folder is attached like a file.
-        attach(&mut rt, &folder.path);
-        assert_eq!(host.job_error(window), None);
-        assert_eq!(host.session_snapshot().drafts[&key].attachments.len(), 2);
     }
 
     fn history(generation: codepuppy_contracts::entities::EngineGeneration, text: &str) -> HistorySnapshot {
@@ -620,6 +621,7 @@ mod conversation {
                 id: MessageId::new("msg_1").unwrap(),
                 role: MessageRole::User,
                 turn_id: None,
+                facts: MessageFacts::default(),
                 parts: vec![part],
             }],
             execution: HistoryExecution::Idle,
@@ -672,13 +674,6 @@ mod conversation {
         host.flush_background();
         assert_eq!(live.read.lock().unwrap().len(), 2, "a new chat has no history");
         assert_eq!(outside.engine.start_count(), 2);
-
-        // A path is seen from the folder of the chat.
-        file(&outside.folder, "brief.txt", b"plain");
-        refresh(&mut rt);
-        attach(&mut rt, Path::new("brief.txt"));
-        assert_eq!((host.job_error(window), typed(&host, window)), (None, String::new()));
-        assert_eq!(badge(&host, window, "conversation/chip-0").as_deref(), Some("brief.txt"));
     }
 }
 
@@ -730,8 +725,15 @@ mod approvals {
         approval_part_key("conversation/approval", part)
     }
 
+    /// What the card `rt` draws is about: the command, the site.
     fn drawn(rt: &Runtime<WindowShell>) -> Option<String> {
-        text_of(rt, &card("title"))
+        let mut drawn = rt.elements().into_iter().filter(|info| !info.exiting);
+        let [left, top, width, height] = drawn.find(|info| info.key.as_deref() == Some(&card("target")))?.rect;
+        let line = drawn.filter(|info| {
+            let [x, y, ..] = info.rect;
+            (left..left + width).contains(&x) && (top..top + height).contains(&y)
+        });
+        line.filter_map(|info| info.text).next_back()
     }
 
     fn request(name: &str) -> ApprovalRequestId {
@@ -798,7 +800,7 @@ mod approvals {
         ask(&rt1, "apr_first", "cargo build");
         refresh(&mut rt1);
         refresh(&mut rt2);
-        assert_eq!((drawn(&rt1).as_deref(), drawn(&rt2).as_deref()), (Some("apr_first"), Some("apr_first")));
+        assert_eq!((drawn(&rt1).as_deref(), drawn(&rt2).as_deref()), (Some("cargo build"), Some("cargo build")));
         press(&mut rt2, COMPOSER);
         type_text(&mut rt2, "meanwhile");
         assert_eq!(host.draft(w2), "meanwhile");
@@ -808,7 +810,7 @@ mod approvals {
         let gate = replies.hold();
         press_only(&mut rt1, &card("allow-always"));
         gate.wait_entered(1);
-        assert_eq!(drawn(&rt2).as_deref(), Some("apr_first"));
+        assert_eq!(drawn(&rt2).as_deref(), Some("cargo build"));
         answer_drawn(&rt2, ApprovalAnswer::Deny).unwrap();
         gate.open();
         refresh(&mut rt1);
@@ -846,12 +848,12 @@ mod approvals {
         refresh(&mut rt2);
         press(&mut rt1, &card("allow-once"));
         ask(&rt1, "apr_fourth", "cargo test");
-        assert_eq!(drawn(&rt2).as_deref(), Some("apr_third"));
+        assert_eq!(drawn(&rt2).as_deref(), Some("cargo test"));
         answer_drawn(&rt2, ApprovalAnswer::AllowOnce).unwrap();
         refresh(&mut rt2);
         assert_eq!(host.job_error(w2), GONE);
         assert_eq!(sent()[2..], [(request("apr_third"), Reply::Once)]);
-        assert_eq!((pending(&host), drawn(&rt2).as_deref()), (vec![request("apr_fourth")], Some("apr_fourth")));
+        assert_eq!((pending(&host), drawn(&rt2).as_deref()), (vec![request("apr_fourth")], Some("cargo test")));
     }
 
     #[test]
@@ -874,7 +876,7 @@ mod approvals {
         host.account_action(account.state.window(), AccountAction::SignOut { epoch }).unwrap();
         assert!(pending(&host).is_empty(), "before anything else ran");
         for rt in [&mut rt1, &mut rt2] {
-            assert_eq!(drawn(rt).as_deref(), Some("apr_old"), "the window still draws the old card");
+            assert_eq!(drawn(rt).as_deref(), Some("cargo build"), "the window still draws the old card");
             let stale = HostError::Approval(ApprovalError::Permissions(DomainError::StaleFence));
             assert_eq!(answer_drawn(rt, ApprovalAnswer::AllowAlways), Err(stale));
             press(rt, &card("allow-always"));

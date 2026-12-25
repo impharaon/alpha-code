@@ -5,17 +5,23 @@ use std::ops::Range;
 
 use rune::text::{RichLayoutOptions, advance, content_widths_styled};
 use rune::{
-    Align, El, LinkHandler, LinkPaint, Span, SpanBox, SpanStyle, TextDecoration, TextStyle, col, el, rich, row, text,
+    Align, El, InlineBox, LinkHandler, LinkPaint, Span, SpanBox, SpanStyle, TextDecoration, TextStyle, col, el, rich,
+    row, text,
 };
 use rune_markdown::Alignment;
 
+use super::data::Data;
 use super::measures::{Heading, Measures, Room};
-use super::parse::{Block, Look, Words};
+use super::parse::{Block, Link, Look, Words};
+use super::pictures::{Drawn, Pictures};
 use super::{WIDEST, link_key};
 use crate::components::code::{code_block, code_in_file};
-use crate::components::draw::{Draw, outlined};
+use crate::components::draw::{Draw, empty_cell, outlined, ringed};
 use crate::components::notice::tone_icon;
+use crate::components::{InlineNotice, Part};
+use crate::i18n::Message;
 use crate::icons::icon;
+use crate::render::UiIntent;
 use crate::theme::{Swatch, Tone};
 use crate::tokens::{focus, radius};
 
@@ -49,9 +55,14 @@ struct Prose {
 
 /// What the blocks of one text are drawn with.
 pub(super) struct Page<'a> {
-    draw: &'a Draw<'a>,
+    pub draw: &'a Draw<'a>,
     /// The key of the text.
-    key: &'a str,
+    pub key: &'a str,
+    /// The name the text sends under, and what is added to the numbers it sends.
+    pub list: &'static str,
+    pub first: usize,
+    /// The pictures, if the page loads any.
+    pub pictures: Option<Pictures<'a>>,
     measures: &'static Measures,
     /// How the words look; in a quote and a note they look different.
     prose: Cell<Prose>,
@@ -67,10 +78,18 @@ fn numbered(number: u64) -> String {
 }
 
 impl<'a> Page<'a> {
-    pub fn new(draw: &'a Draw<'a>, key: &'a str, measures: &'static Measures, press: LinkHandler) -> Page<'a> {
-        let em = draw.theme.typography.body;
-        let prose = Prose { em, line: em * measures.line, ink: draw.palette().text_primary };
-        Page { draw, key, measures, prose: Cell::new(prose), press, mark: RefCell::default() }
+    pub fn new(
+        draw: &'a Draw<'a>,
+        (key, list, first): (&'a str, &'static str, usize),
+        measures: &'static Measures,
+        press: LinkHandler,
+        pictures: Option<Pictures<'a>>,
+    ) -> Page<'a> {
+        let palette = draw.palette();
+        let em = (measures.size)(&draw.theme.typography);
+        let ink = if measures.is_quiet { palette.text_secondary } else { palette.text_primary };
+        let prose = Cell::new(Prose { em, line: em * measures.line, ink });
+        Page { draw, key, list, first, pictures, measures, prose, press, mark: RefCell::default() }
     }
 
     fn em(&self) -> f32 {
@@ -141,9 +160,9 @@ impl<'a> Page<'a> {
         let scale = &self.draw.theme.typography;
         let prose = scale.regular(self.em()).lh(self.line()).features(LETTERS);
         match block {
-            Block::Line(words) => self.words(words, prose).copy_breaks(1, 1),
-            Block::Paragraph(words) => self.words(words, prose).copy_breaks(2, 2),
-            Block::Heading(level, words) => self.headline(*level, words),
+            Block::Line(words) => self.words(Some(key), words, prose).copy_breaks(1, 1),
+            Block::Paragraph(words) => self.words(Some(key), words, prose).copy_breaks(2, 2),
+            Block::Heading(level, words) => self.headline(key, *level, words),
             Block::Quote(blocks) if self.measures.has_bars => {
                 let prose = Prose { ink: palette.text_secondary, ..self.prose.get() };
                 let quoted = self.apart(prose, || {
@@ -156,24 +175,44 @@ impl<'a> Page<'a> {
             Block::Quote(blocks) => self.column(key, blocks, depth).px(self.measures.indent).role("blockquote"),
             Block::Note(tone, blocks) => self.note(key, *tone, blocks, depth),
             Block::List { start, items } => self.list(key, *start, items, depth),
-            Block::Code { language, code } if self.measures.has_code_head => {
+            Block::Code { language, code, .. } if self.measures.has_code_head => {
                 code_in_file(self.draw, key, code, language)
             }
-            Block::Code { language, code } => code_block(self.draw, key, code, language, None),
+            Block::Code { language, code, .. } => code_block(self.draw, key, code, language, None),
             Block::Table { head, rows, sides } => self.table(key, head, rows, sides),
             Block::Rule => el().w_full().h(1.0).fill(palette.border_faint.color()).role("separator"),
         }
     }
 
-    fn headline(&self, level: u8, words: &Words) -> El {
+    /// The table written as `source`, with a button that sends `open` and one that sends what `export` gives for
+    /// its order. What is no table stays as it was written, and under it stands why.
+    pub fn data(
+        &self,
+        key: &str,
+        source: &str,
+        open: Option<UiIntent>,
+        export: impl Fn(Option<(usize, bool)>) -> Option<UiIntent>,
+    ) -> El {
+        match Data::read(source) {
+            Ok(data) => data.table(key, open, export(self.draw.memory.sorted(key))).draw(self.draw),
+            Err(reason) => {
+                let reason = InlineNotice::new(format!("{key}:why"), Tone::Warning, reason.said(self.draw.catalog));
+                let reason = reason.title(Message::AnswerTableBroken).draw(self.draw);
+                col().w_full().gap(8.0).child(code_block(self.draw, key, source, "", None)).child(reason)
+            }
+        }
+    }
+
+    fn headline(&self, key: &str, level: u8, words: &Words) -> El {
         let palette = self.draw.palette();
         let scale = &self.draw.theme.typography;
         let heading = self.heading(level);
         let size = (heading.size)(scale, self.em());
         let style = TextStyle::new(size, heading.weight).family(scale.sans).lh(size * heading.line);
         let style = style.tracking(size * heading.tracking).features(LETTERS);
-        let ink = if heading.is_quiet { palette.text_secondary } else { palette.text_primary };
-        let words = self.apart(Prose { ink, ..self.prose.get() }, || self.words(words, style));
+        let is_quiet = heading.is_quiet || self.measures.is_quiet;
+        let ink = if is_quiet { palette.text_secondary } else { palette.text_primary };
+        let words = self.apart(Prose { ink, ..self.prose.get() }, || self.words(Some(key), words, style));
         let words = words.copy_breaks(2, 2).role("heading").level(u32::from(level));
         match heading.underline {
             Some(room) => {
@@ -215,7 +254,7 @@ impl<'a> Page<'a> {
     // ── words ───────────────────────────────────────────────────────────────────────────
 
     /// The looks of `words` that change how wide they are, among letters of this `size`.
-    fn looks(&self, words: &Words, size: f32) -> (Vec<Span>, Vec<SpanStyle>) {
+    pub(super) fn looks(&self, words: &Words, size: f32) -> (Vec<Span>, Vec<SpanStyle>) {
         let scale = &self.draw.theme.typography;
         let code = self.measures.code.map_or(scale.small, |share| size * share);
         let mut spans = Vec::new();
@@ -235,8 +274,10 @@ impl<'a> Page<'a> {
         (spans, families)
     }
 
-    /// `words` in `style`, with their links. A selection goes over them and the blocks around.
-    fn words(&self, words: &Words, style: TextStyle) -> El {
+    /// `words` in `style`, with their links and pictures. A selection goes over them and the blocks around. A
+    /// picture is no wider than what `key` was laid out as; without a key they are in a cell, which is as wide
+    /// as they are.
+    fn words(&self, key: Option<&str>, words: &Words, style: TextStyle) -> El {
         let palette = self.draw.palette();
         let accent = palette.accent.color();
         let (mut spans, families) = self.looks(words, style.size);
@@ -252,14 +293,50 @@ impl<'a> Page<'a> {
         if !words.links.is_empty() {
             let ring = LinkPaint::new().ring(palette.focus_ring.color(), focus::WIDTH);
             drawn = drawn.on_link_handler(self.press.clone());
-            for link in &words.links {
+            for link in words.links.iter().filter(|link| !link.place.is_empty()) {
                 let line = TextDecoration::underline(link.place.clone()).color(accent);
                 let key = link_key(self.key, link.number);
                 let link = rune::Link::new(link.place.clone(), key).href(&*link.address).focused(ring);
                 drawn = drawn.text_decoration(line).link(link);
             }
         }
+        if !words.images.is_empty() {
+            drawn = self.with_images(key, words, style, drawn);
+        }
         drawn
+    }
+
+    /// `drawn`, the letters of `words`, with the pictures between them.
+    fn with_images(&self, key: Option<&str>, words: &Words, style: TextStyle, mut drawn: El) -> El {
+        let known = key.map(|key| self.draw.memory.width_of(key));
+        let room = known.map(|width| if width > 0.0 { width } else { WIDEST });
+        let mut last = None;
+        for image in &words.images {
+            let Some(Drawn { size: [width, height], align, el }) = self.picture(image, style, room) else { continue };
+            let link = words.links.iter().find(|link| Some(link.number) == image.link);
+            let el = match link {
+                Some(Link { number, .. }) => {
+                    el.on_press(self.draw.press(UiIntent::Choose { listbox: self.list, index: self.first + *number }))
+                }
+                None => el,
+            };
+            // Where a link has no words, its first picture stands for it.
+            let link = link.filter(|link| link.place.is_empty() && last.replace(link.number) != Some(link.number));
+            let el = match link {
+                Some(Link { number, address, .. }) => {
+                    let name = if image.words.is_empty() { address } else { &image.words };
+                    let el = el.key(link_key(self.key, *number)).role("link").label(&**name).focusable(true);
+                    ringed(el, self.draw.palette()).press_on_return()
+                }
+                None if image.words.is_empty() => el.a11y_hidden(),
+                None => el.role("img").label(&*image.words),
+            };
+            drawn = drawn.inline(image.at, InlineBox::new(width, height).align(align), el);
+        }
+        match key {
+            Some(key) => self.draw.measured(key, drawn.w_full()),
+            None => drawn,
+        }
     }
 
     // ── lists ───────────────────────────────────────────────────────────────────────────
@@ -281,7 +358,8 @@ impl<'a> Page<'a> {
                 None => self.bullet(depth, room),
             };
             let words = self.column(&format!("{key}.{index}"), item, depth + 1).grow(1.0).shrink();
-            let line = row().w_full().min_h(self.line()).items_start().mt(gap).role("listitem");
+            // The mark stands at the first line of what it is before, also where that is a picture or code.
+            let line = row().w_full().min_h(self.line()).items_baseline().mt(gap).role("listitem");
             line.position_in_set(index + 1, count).child(marker).child(words)
         });
         col().w_full().role("list").children(items)
@@ -311,7 +389,9 @@ impl<'a> Page<'a> {
             1 => mark.radius(size / 2.0).border(1.0, ink),
             _ => mark.fill(ink),
         };
-        el().w(room).h(self.line()).shrink_by(0.0).a11y_hidden().child(mark)
+        // A space has the line of letters.
+        let line = text(" ").font(self.number_style());
+        row().w(room).h(self.line()).shrink_by(0.0).a11y_hidden().child(mark).child(line)
     }
 
     // ── tables ──────────────────────────────────────────────────────────────────────────
@@ -331,9 +411,14 @@ impl<'a> Page<'a> {
             content_widths_styled(&words.text, &spans, &families, style, RichLayoutOptions::default())
         };
         let (mut least, mut most) = widths(words);
+        let pictures = words.images.iter().filter_map(|image| self.picture(image, self.cell_style(is_head), None));
+        for [width, _] in pictures.map(|picture| picture.size) {
+            least = least.max(width);
+            most += width;
+        }
         for (place, _) in words.looks.iter().filter(|(_, look)| *look == Look::Code) {
             let looks = vec![(0..place.len(), Look::Code)];
-            let code = Words { text: words.text[place.clone()].to_owned(), looks, links: Vec::new() };
+            let code = Words { text: words.text[place.clone()].to_owned(), looks, ..Words::default() };
             let (narrow, wide) = widths(&code);
             // Where code goes on in the next line it has room at one side only.
             let sides = if narrow < wide { 1.0 } else { 2.0 };
@@ -362,13 +447,14 @@ impl<'a> Page<'a> {
             let is_head = index == 0;
             let is_last = index == rows.len();
             let cells = widths.iter().enumerate().map(|(column, [least, most])| {
-                let empty = Words::default();
-                let words = cells.get(column).unwrap_or(&empty);
+                let style = self.cell_style(is_head);
+                let words = cells.get(column).filter(|words| !words.is_empty());
                 let mut prose = self.prose.get();
                 if is_head && is_wide {
                     prose.ink = palette.text_muted;
                 }
-                let words = self.apart(prose, || self.words(words, self.cell_style(is_head)));
+                let words = words
+                    .map_or_else(|| empty_cell(style), |words| self.apart(prose, || self.words(None, words, style)));
                 let words = match sides.get(column).filter(|_| is_wide) {
                     Some(Alignment::Center) => words.w_full().align(Align::Center),
                     Some(Alignment::Right) => words.w_full().align(Align::End),

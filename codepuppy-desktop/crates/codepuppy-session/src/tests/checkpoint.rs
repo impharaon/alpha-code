@@ -11,8 +11,8 @@ use crate::composer::mentioned_in;
 use crate::prompt::PromptOrigin;
 use crate::service::SessionService;
 use crate::timeline::{
-    AttachmentPart, EventSeq, HistoryExecution, HistoryMessage, HistoryPart, HistorySnapshot, LiveOutcome, MessageRole,
-    PartPayload, TextPart, TimelineEvent,
+    AttachmentPart, EventSeq, HistoryExecution, HistoryMessage, HistoryPart, HistorySnapshot, LiveOutcome,
+    MessageFacts, MessageRole, PartPayload, TextPart, TimelineEvent,
 };
 use crate::{AttachmentRef, Command, ControlFailure, DraftKey, EngineControl, ReconcileOutcome, SessionTimeline};
 
@@ -22,6 +22,7 @@ fn history(checkpoint: Option<&str>) -> HistorySnapshot {
         id: mid(id),
         role,
         turn_id: None,
+        facts: MessageFacts::default(),
         parts: vec![HistoryPart {
             id: pid(&format!("{id}:text")),
             payload: PartPayload::Text(TextPart { text: text.to_owned() }),

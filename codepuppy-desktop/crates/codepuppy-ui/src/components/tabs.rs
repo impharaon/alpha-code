@@ -2,7 +2,7 @@
 
 use rune::{El, FocusGroupAxis, col, el, row};
 
-use super::draw::{Draw, outlined, raised, ringed, soft};
+use super::draw::{Draw, around, outlined, raised, ringed, soft};
 use super::item::{Chosen, Item, ListKey, entry_key, item_key};
 use super::layout::{TextSize, Weight};
 use super::status::{Status, status_dot};
@@ -149,7 +149,8 @@ impl Part for Tabs {
                 .hover_fill(hover)
                 .child(icon(IconName::X, 12.0, palette.text_muted).group_color(palette.text_primary.color()))
                 .on_press(draw.press(close));
-            row().items_center().gap(4.0).shrink().child(tab.shrink()).child(button).children(whole_line)
+            let tab = row().items_center().gap(4.0).shrink().child(tab.shrink()).child(button).children(whole_line);
+            around(&item.key_in(self.key.as_str(), index), tab)
         });
         let list = row()
             .key(self.key.as_str())
@@ -170,7 +171,7 @@ impl Part for Tabs {
         let line = row().w_full().border_sides([0.0, 0.0, 1.0, 0.0], palette.border_faint.color());
         let actions = (!self.actions.is_empty())
             .then(|| row().items_center().gap(2.0).pl(4.0).children(draw.nodes(&self.actions)));
-        line.child(list.children(tabs)).children(actions)
+        around(self.key.as_str(), line.child(list.children(tabs)).children(actions))
     }
 }
 
@@ -316,6 +317,9 @@ impl Part for Segmented {
             None => group,
         };
         let group = group.children(segments);
-        if self.is_wide { group.w_full() } else { col().items_start().max_w_full().child(group) }
+        if self.is_wide {
+            return group.w_full();
+        }
+        around(self.key.as_str(), col().items_start().max_w_full().child(group))
     }
 }

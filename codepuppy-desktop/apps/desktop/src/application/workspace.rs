@@ -4253,6 +4253,7 @@ mod tests {
             id: codepuppy_contracts::entities::MessageId::new("msg_report").unwrap(),
             role: codepuppy_session::timeline::MessageRole::Assistant,
             turn_id: None,
+            facts: codepuppy_session::timeline::MessageFacts::default(),
             parts: vec![codepuppy_session::timeline::HistoryPart {
                 id: codepuppy_contracts::entities::PartId::new("msg_report:text:0").unwrap(),
                 payload: text,

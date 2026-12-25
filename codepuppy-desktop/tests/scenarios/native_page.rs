@@ -11,6 +11,8 @@
 
 #[path = "../support/candidate.rs"]
 mod candidate;
+#[path = "../support/chats.rs"]
+mod chats;
 #[path = "../support/entrypoints.rs"]
 mod entrypoints;
 #[path = "../support/wave1.rs"]
@@ -55,7 +57,7 @@ use codepuppy_ui::{Command, DiffPress, Locale, Message, diff_part_key, list_item
 use codepuppy_workspace::ClearLevel;
 use entrypoints::*;
 use feature_automation::{FeatureAction as AutomationAction, TextInput};
-use feature_conversation::{COMPOSER, TIER_BUTTON};
+use feature_conversation::{COMPOSER, MODEL_BUTTON, MODELS, TIER_BUTTON, TIERS};
 use feature_customization::{BUILTIN_SAVE_KEY, BUILTIN_TEXT_KEY, SEARCH_KEY};
 use feature_settings::FeatureAction as SettingsAction;
 use feature_workspace::{MARKDOWN_KEY, TURN_COMMENT_KEY, TURN_KEY, WorkspaceTab};
@@ -165,9 +167,10 @@ const PROJECT_SETTINGS: &str = r#"{
 /// The pages of the rail, beside a chat whose model changed two files.
 const RAIL_PAGES: [&str; 7] = ["files", "changes", "comments", "terminal", "preview", "code", "block"];
 
-/// The size of a new window of the released client, or one as wide as `SHOT_WIDTH` says.
-fn size() -> (f32, f32) {
-    (asked_for("SHOT_WIDTH").unwrap_or(1280.0), 800.0)
+/// The size of the window `page` is drawn in: that of a new one of the released client, or one as wide as
+/// `SHOT_WIDTH` says.
+fn size_of(page: &str) -> (f32, f32) {
+    chats::size_of(page).unwrap_or((asked_for("SHOT_WIDTH").unwrap_or(1280.0), 800.0))
 }
 
 /// What `scripts/native-pages/shot.ts` was given as `name`.
@@ -178,6 +181,7 @@ fn asked_for<T: std::str::FromStr>(name: &str) -> Option<T> {
 const SCALE: f32 = 2.0;
 
 const FLASH: &str = "DeepSeek V4 Flash";
+const CHAT: &str = "看看周报文件夹";
 const ASKED: &str = "看看这个文件夹里有什么，再用一句话说明这份周报";
 const COMMAND: &str = "ls -la";
 const ANSWER: &str = "文件夹里只有一份 **notes.txt**。这份周报说明了三件事：\n\n1. 原生窗口已经画出来\n2. 输入法可以组字\n3. 明暗两种外观都看过\n\n```bash\ncat notes.txt\n```";
@@ -268,9 +272,11 @@ fn summary(side: char) -> String {
 fn main() {
     let words: Vec<String> = std::env::args().skip(1).collect();
     let [page, look, out] = &words[..] else { return usage() };
-    if !PAGES.contains(&page.as_str()) || !["light", "dark"].contains(&look.as_str()) {
+    let is_known = PAGES.contains(&page.as_str()) || chats::PAGES.contains(&page.as_str());
+    if !is_known || !["light", "dark"].contains(&look.as_str()) {
         return usage();
     }
+    let size = size_of(page);
 
     let home = TempRoot::new("page", BuildChannel::Dev);
     std::fs::create_dir_all(home.path.join("data")).unwrap();
@@ -297,15 +303,16 @@ fn main() {
     let catalog = publish_catalog(&world.platform);
     let clock = world.clock.clone();
     let machine = Machine::behind(Gateway::start(&world.platform), world, &folder, clock, 0);
+    machine.gateway.names_sessions(CHAT);
     let (host, _) = machine.start_in(Locale::ZhCn);
     let shell = host.open_window_with(Surface::Workspace, Locale::ZhCn, None);
-    let mut app = App { rt: opened(shell.headless(size(), Env::new(false, SCALE))), machine: &machine, catalog };
+    let mut app = App { rt: opened(shell.headless(size, Env::new(false, SCALE))), machine: &machine, catalog };
 
     app.begins(look == "dark", page);
     app.shows(page);
     // The pointer goes where nothing answers to it, and what it left has the time to fade.
     if page != "tooltip" {
-        app.rt.pointer_move(size().0 / 2.0, 2.0);
+        app.rt.pointer_move(size.0 / 2.0, 2.0);
     }
     for _ in 0..30 {
         app.rt.frame(1.0 / 30.0);
@@ -324,7 +331,7 @@ fn main() {
         wallet.settle_all();
         draw(&mut wallet, WALLET_SIZE, Path::new(out));
     } else {
-        draw(&mut app.rt, size(), Path::new(out));
+        draw(&mut app.rt, size, Path::new(out));
     }
     machine.world.nothing_left_this_computer();
     host.shutdown(Duration::from_secs(20));
@@ -408,7 +415,8 @@ fn measured(info: &ElementInfo) -> Option<String> {
 }
 
 fn usage() {
-    eprintln!("usage: native_page <{}> <light|dark> <out.png>", PAGES.join("|"));
+    let pages = [&PAGES[..], &chats::PAGES[..]].concat().join("|");
+    eprintln!("usage: native_page <{pages}> <light|dark> <out.png>");
     std::process::exit(2);
 }
 
@@ -483,14 +491,17 @@ impl App<'_> {
         self.press(&model);
         go(&mut self.rt, Surface::Conversation);
         self.until("the models", |rt| host_of(rt).window_models(id_of(rt)).send_block.is_none());
+        // The folder was chosen in the rail, which is closed on the released side.
+        press(&mut self.rt, Surface::Workspace.tab_key());
     }
 
     fn shows(&mut self, page: &str) {
         match page {
+            page if chats::PAGES.contains(&page) => chats::shows(&mut self.rt, self.machine, page),
             "home" => {}
             "approval" => {
                 self.press(TIER_BUTTON);
-                self.press("conversation/tier-ask");
+                self.press(&format!("{TIERS}#1"));
                 self.asks();
                 self.until("the card", |rt| element(rt, &card("allow-once")).is_some());
             }
@@ -507,9 +518,8 @@ impl App<'_> {
                 compose(&mut self.rt, COMPOSER, "ba san jian shi", &WRITTEN.join("\n"));
             }
             "model-picker" => {
-                go(&mut self.rt, Surface::Models);
-                self.press("models/picker");
-                self.until("the models", |rt| offers(rt, "models/picker-option-platform", FLASH).is_some());
+                self.press(MODEL_BUTTON);
+                self.until("the models", |rt| element(rt, &format!("{MODELS}#0")).is_some());
             }
             "settings" => go(&mut self.rt, Surface::Settings),
             "settings-appearance"

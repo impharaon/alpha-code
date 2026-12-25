@@ -4,7 +4,7 @@
 use codepuppy_cloud::{
     Delivery, JobPhase, Lacks, RunActivity, RunPhase, TaskAdmission, TaskControl, TaskField, TaskForm, Verdict,
 };
-use codepuppy_ui::{ChoiceLabel, I18nCatalog, Message};
+use codepuppy_ui::{ChoiceLabel, I18nCatalog, Message, grouped};
 use feature_customization::cloud_task::{
     CloudTaskCancel, CloudTaskControl, CloudTaskFailure, CloudTaskField, CloudTaskGate, CloudTaskStep,
     CloudTaskVerdict, CloudTaskView,
@@ -110,7 +110,7 @@ fn account(said: Option<&TaskAdmission>) -> Vec<(Message, Option<ChoiceLabel>)> 
     let mut rows = vec![row(Message::CloudTaskBalance, said.map(|said| format!("¥{}", yuan(said.available_fen))))];
     let week = said.map(|said| said.week);
     if week != Some(None) {
-        let numbers = |(left, most)| format!("{} / {}", I18nCatalog::grouped(left), I18nCatalog::grouped(most));
+        let numbers = |(left, most)| format!("{} / {}", grouped(left), grouped(most));
         rows.push(row(Message::AccountWeekQuota, week.flatten().map(numbers)));
     }
     rows.push((Message::CloudTaskPaysOver, paid.map(ChoiceLabel::from)));

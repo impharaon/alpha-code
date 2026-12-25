@@ -131,6 +131,8 @@ struct Serving {
     answers: Mutex<VecDeque<Answer>>,
     /// The other ends of the answers given piece by piece, until they are complete.
     held: Mutex<Vec<Option<Sender<String>>>>,
+    /// What a session is called when the engine asks for its name.
+    title: Mutex<String>,
     /// Where the application's proxy of the engine started last listens.
     proxy: Mutex<Option<u16>>,
     platform: Arc<Mutex<PlatformState>>,
@@ -237,7 +239,8 @@ impl Serving {
         let title = call.names_the_session();
         self.calls.lock().unwrap().push(call);
         let answer = if title {
-            Some(Answer::Events([says(TITLE)].into_iter().chain(ends("stop")).collect()))
+            let title = says(&self.title.lock().unwrap());
+            Some(Answer::Events([title].into_iter().chain(ends("stop")).collect()))
         } else {
             self.answers.lock().unwrap().pop_front()
         };
@@ -279,6 +282,10 @@ impl Serving {
                 self.held.lock().unwrap()[held()] = None;
                 Value::Null
             }
+            "name" => {
+                *self.title.lock().unwrap() = with.as_str().unwrap().to_owned();
+                Value::Null
+            }
             "calls" => {
                 let calls = self.calls.lock().unwrap();
                 let said = calls.iter().map(|call| {
@@ -299,7 +306,7 @@ impl Serving {
     }
 }
 
-/// How the model calls every session it is asked to name.
+/// How the model calls every session it is asked to name, unless a test has [another](Gateway::names_sessions) name.
 pub const TITLE: &str = "Candidate journey";
 
 impl Gateway {
@@ -311,6 +318,7 @@ impl Gateway {
             calls: Mutex::default(),
             answers: Mutex::default(),
             held: Mutex::default(),
+            title: Mutex::new(TITLE.to_owned()),
             proxy: Mutex::default(),
             platform: Arc::clone(&platform.state),
             stock: Mutex::default(),
@@ -353,6 +361,10 @@ impl Gateway {
         self.port
     }
 
+    pub fn names_sessions(&self, title: &str) {
+        self.reach.ask("name", json!(title));
+    }
+
     pub fn says_next(&self, text: &str) {
         let events: Vec<_> = [says(text)].into_iter().chain(ends("stop")).collect();
         self.reach.ask("answer", json!({ "events": events }));
@@ -380,9 +392,15 @@ impl Gateway {
 
     /// The model asks for `tool` under the call id `id`.
     pub fn calls_next(&self, id: &str, tool: &str, input: &Value) {
+        self.says_and_calls_next("", id, tool, input);
+    }
+
+    /// The model says `text` first, when there is any.
+    pub fn says_and_calls_next(&self, text: &str, id: &str, tool: &str, input: &Value) {
         let function = json!({ "name": tool, "arguments": input.to_string() });
         let call = json!({ "tool_calls": [{ "index": 0, "id": id, "type": "function", "function": function }] });
-        let events: Vec<_> = [chunk(&call, &Value::Null)].into_iter().chain(ends("tool_calls")).collect();
+        let said = (!text.is_empty()).then(|| says(text));
+        let events: Vec<_> = said.into_iter().chain([chunk(&call, &Value::Null)]).chain(ends("tool_calls")).collect();
         self.reach.ask("answer", json!({ "events": events }));
     }
 

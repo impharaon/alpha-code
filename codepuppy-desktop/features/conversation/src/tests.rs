@@ -1,17 +1,99 @@
-//! Conversation page states rendered headlessly, and their intents.
+//! The page of a chat as it is drawn and used: what a reader finds, what a press asks for.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use codepuppy_contracts::entities::{
-    ArtifactId, CloudJobId, InboxItemId, PartId, PreviewResourceRef, RiskClassification,
-};
-use codepuppy_contracts::session::PromptDelivery;
-use codepuppy_ui::host::{Cx, El, ElementInfo, Env, Runtime};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use codepuppy_contracts::entities::{ArtifactId, CloudJobId};
+use codepuppy_contracts::models::{ModelId, ModelSource, ProviderId, SelectedInvalidReason};
+use codepuppy_ui::components::{AnswerFoot, menu_item_key, overlay_layer, popup_key, queued_menu_key};
+use codepuppy_ui::host::{A11yNode, A11yRole, Cx, El, ElementInfo, Env, Runtime, col};
 use codepuppy_ui::{
-    DesktopTheme, I18nCatalog, Locale, Node, RenderContext, ThemeChoice, UiIntent, action_list_key, approval_part_key,
-    list_item_key, render_node,
+    DesktopTheme, NativeSlots, RenderContext, ThemeChoice, WindowParts, approval_part_key, render_node_in,
 };
 
 use super::*;
+
+const LOG: &str = "conversation/root:log";
+const ENTER: UiIntent = UiIntent::Command("conversation.send");
+const HALT: UiIntent = UiIntent::Command("conversation.stop");
+
+// ── what a chat has ─────────────────────────────────────────────────────────────────────────
+
+fn text(words: &str) -> String {
+    words.to_owned()
+}
+
+fn message(id: &str) -> MessageId {
+    MessageId::new(id).unwrap()
+}
+
+/// What the user says with the message `id`. A turn begins with it.
+fn asked(id: &str, words: &str) -> TimelineRowView {
+    let part = PartId::new(format!("{id}:text:0")).unwrap();
+    let item = TimelineItemView::UserText { text: text(words) };
+    TimelineRowView { part, message: message(id), is_users: true, begins_turn: true, item }
+}
+
+/// A file that went with the message `id`.
+fn with_file(id: &str, name: &str, status: ChipStatus) -> TimelineRowView {
+    let item = TimelineItemView::Attachment(AttachmentChipView { name: text(name), status });
+    let part = PartId::new(format!("{id}:file-0")).unwrap();
+    TimelineRowView { part, message: message(id), is_users: true, begins_turn: false, item }
+}
+
+/// A part of the answer.
+fn row(part: &str, item: TimelineItemView) -> TimelineRowView {
+    let part = PartId::new(part).unwrap();
+    TimelineRowView { part, message: message("msg_answer"), is_users: false, begins_turn: false, item }
+}
+
+fn said(part: &str, words: &str) -> TimelineRowView {
+    row(part, TimelineItemView::AssistantText { text: text(words), is_streaming: false })
+}
+
+fn thought(part: &str, words: &str, is_streaming: bool) -> TimelineRowView {
+    row(part, TimelineItemView::Reasoning { summary: text(words), time: TimeView::default(), is_streaming })
+}
+
+fn card(name: &str, source: ToolSourceView, about: Option<&str>, status: ToolStatusView) -> ToolCardView {
+    ToolCardView {
+        name: text(name),
+        summary: about.map(text),
+        purpose: None,
+        error: None,
+        is_remote: source == ToolSourceView::Cloud,
+        source,
+        status,
+        time: TimeView::default(),
+        expanded: None,
+    }
+}
+
+/// `card` once it failed because of `why`.
+fn failed(why: &str, card: ToolCardView) -> ToolCardView {
+    ToolCardView { status: ToolStatusView::Error, error: Some(text(why)), ..card }
+}
+
+/// So many milliseconds that are over.
+fn took(millis: i64) -> TimeView {
+    TimeView { began: Some(UtcTimestamp::from_epoch_millis(0)), took: Some(millis) }
+}
+
+/// Began so many milliseconds ago and goes on.
+fn since(millis: u128) -> TimeView {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis();
+    let began = UtcTimestamp::from_epoch_millis(i64::try_from(now - millis).unwrap());
+    TimeView { began: Some(began), took: None }
+}
+
+/// A finished call of a tool of ours.
+fn used(part: &str, name: &str, about: &str) -> TimelineRowView {
+    row(part, TimelineItemView::ToolCard(card(name, ToolSourceView::Builtin, Some(about), ToolStatusView::Done)))
+}
+
+fn running(part: &str, name: &str, about: &str) -> TimelineRowView {
+    row(part, TimelineItemView::ToolCard(card(name, ToolSourceView::Builtin, Some(about), ToolStatusView::Running)))
+}
 
 fn artifact() -> PreviewResourceRef {
     PreviewResourceRef::RunArtifact {
@@ -20,770 +102,1509 @@ fn artifact() -> PreviewResourceRef {
     }
 }
 
-/// The page of a conversation that has the rows `items` and is scrolled to `anchor`: the host hands over
-/// those in view.
-fn page(items: Vec<TimelineItemView>, anchor: TimelineAnchor) -> ViewProps {
-    let total_rows = items.len();
-    let timeline = items[viewport(total_rows, anchor)].to_vec();
-    ViewProps { total_rows, anchor, timeline, ..ViewProps::new(None) }
+/// All of the chat `ses_1` that has `rows`.
+fn chat(rows: Vec<TimelineRowView>) -> ViewProps {
+    let newest = rows.iter().rev().find(|row| row.is_users).map(|row| row.message.to_string());
+    let mut props = ViewProps {
+        title: Some(text("周报")),
+        total_rows: rows.len(),
+        timeline: rows,
+        newest,
+        ..ViewProps::new(Some(SessionId::new("ses_1").unwrap()))
+    };
+    let whole = TurnView { is_whole: true, ..TurnView::default() };
+    props.turns = props.begin_turns().map(|row| (row.message.clone(), whole.clone())).collect();
+    props
 }
 
-fn downgraded_card() -> ToolCardView {
-    ToolCardView {
-        part: PartId::new("call_2").unwrap(),
-        title: String::from("云端搜索"),
-        summary: None,
-        provenance: ProvenanceView::ThirdParty,
-        risk: RiskClassification::Mid,
-        status: ToolStatusView::Error,
-        expanded: None,
-    }
+/// A turn that thought, read, asked others and failed at one of them, and what it came to.
+fn answered() -> Vec<TimelineRowView> {
+    let lookup = card("lookup", ToolSourceView::Connector(text("飞书")), None, ToolStatusView::Done);
+    let lookup = failed("没有权限", lookup);
+    let search = card("web_search", ToolSourceView::Cloud, Some("会议纪要 模板"), ToolStatusView::Done);
+    vec![
+        asked("msg_1", "帮我总结这段会议录像"),
+        with_file("msg_1", "会议.mp4", ChipStatus::TranscriptReady),
+        thought("think", "**先读文字稿**\n\n再按议题归纳", false),
+        used("read_1", "read", "/Users/a/report/notes.md"),
+        used("read_2", "read", "/Users/a/report/todo.md"),
+        said("aside", "两份都读完了。"),
+        row("search", TimelineItemView::ToolCard(search)),
+        row("lookup", TimelineItemView::ToolCard(lookup)),
+        said("answer", "会议有三个结论，见[纪要](https://example.com/notes)。"),
+        row("made", TimelineItemView::Artifact { label: text("会议纪要.docx"), preview: artifact() }),
+    ]
 }
 
-fn command_card(call: &str, expanded: Option<bool>) -> TimelineItemView {
-    TimelineItemView::ToolCard(ToolCardView {
-        part: PartId::new(call).unwrap(),
-        title: String::from("运行命令"),
-        summary: Some(String::from("bun test --watch")),
-        provenance: ProvenanceView::Builtin,
-        risk: RiskClassification::Mid,
-        status: ToolStatusView::Done,
-        expanded,
-    })
+fn queued(id: &str, words: &str, delivery: PromptDelivery) -> QueuedPromptView {
+    QueuedPromptView { id: InboxItemId::new(id).unwrap(), text: text(words), delivery }
 }
 
-fn said(message: &str, text: &str) -> TimelineItemView {
-    TimelineItemView::UserText { message: MessageId::new(message).unwrap(), text: text.to_owned() }
-}
-
-/// The rows of a short conversation; the host leaves its reasoning out unless it is shown.
-fn timeline(reasoning: bool) -> Vec<TimelineItemView> {
-    let mut rows = vec![
-        said("msg_user", "帮我总结这段会议录像"),
-        TimelineItemView::Attachment(AttachmentChipView {
-            name: String::from("会议.mp4"),
-            status: ChipStatus::TranscriptReady,
-        }),
-        TimelineItemView::Reasoning { summary: String::from("先读文字稿，再按议题归纳") },
-        TimelineItemView::ToolCard(ToolCardView {
-            part: PartId::new("call_1").unwrap(),
-            title: String::from("读取文件 notes.md"),
-            summary: Some(String::from("共 120 行")),
-            provenance: ProvenanceView::Builtin,
-            risk: RiskClassification::Low,
-            status: ToolStatusView::Done,
-            expanded: None,
-        }),
-        TimelineItemView::ToolCard(downgraded_card()),
-        TimelineItemView::AssistantText { text: String::from("会议有三个结论。"), is_streaming: false },
-        TimelineItemView::Artifact { label: String::from("会议纪要.docx"), preview: artifact() },
-        TimelineItemView::TurnError { message: String::from("工具服务暂时不可用") },
-    ];
-    rows.retain(|row| reasoning || !matches!(row, TimelineItemView::Reasoning { .. }));
-    rows
-}
-
-fn busy_with_approval() -> ViewProps {
+/// A turn that runs a command only after the user allows it, while more is typed and waits.
+fn waiting_for_approval() -> ViewProps {
+    let subject = ApprovalSubjectView {
+        icon: IconName::Terminal,
+        does: Some(Message::ApprovalRunsCommand),
+        target: text("rm -rf build/"),
+        from: AskerView::Own(Message::StepRanHere),
+    };
+    let mut rows = answered();
+    rows.extend([asked("msg_2", "把旧的构建删掉"), running("call", "bash", "rm -rf build/")]);
     ViewProps {
         execution: ExecutionView::Running,
         queued: vec![
-            QueuedPromptView {
-                id: InboxItemId::new("in_1").unwrap(),
-                text: String::from("顺便列出待办"),
-                delivery: PromptDelivery::Queue,
-            },
-            QueuedPromptView {
-                id: InboxItemId::new("in_2").unwrap(),
-                text: String::from("已插入的一条"),
-                delivery: PromptDelivery::Steer,
-            },
+            queued("in_1", "顺便列出待办", PromptDelivery::Queue),
+            queued("in_2", "已插入的一条", PromptDelivery::Steer),
         ],
         approval: Some(InlineApprovalView {
-            title: String::from("运行 rm -rf build/"),
-            scope_detail: String::from("在 /Users/a/project 中"),
+            title: text("运行 rm -rf build/"),
+            scope_detail: String::new(),
             risk: RiskClassification::High,
             allow_always: true,
         }),
-        draft: String::from("再加一张图表"),
-        preedit: Some(String::from("tu")),
+        approval_subject: Some(subject),
+        draft: text("再加一张图表"),
+        preedit: Some(text("tu")),
         attachments: vec![
-            AttachmentChipView { name: String::from("访谈.mp3"), status: ChipStatus::Transcribing },
-            AttachmentChipView { name: String::from("数据.csv"), status: ChipStatus::Plain },
+            AttachmentChipView { name: text("访谈.mp3"), status: ChipStatus::Transcribing },
+            AttachmentChipView { name: text("数据.csv"), status: ChipStatus::Plain },
         ],
-        ..page(timeline(false), TimelineAnchor::FollowTail)
+        ..chat(rows)
     }
 }
 
+fn typed(words: &str) -> ViewProps {
+    ViewProps { draft: text(words), ..chat(answered()) }
+}
+
+fn model(source: ModelSource, id: &str, unavailable: Option<SelectedInvalidReason>) -> ModelView {
+    let provider_id = ProviderId::new(if source == ModelSource::Platform { "codepuppy" } else { "mine" }).unwrap();
+    let key = ModelKey { source, provider_id, model_id: ModelId::new(id).unwrap() };
+    ModelView { key, name: format!("模型 {id}"), vendor: Some(text("deepseek")), thinks: true, unavailable }
+}
+
+fn efforts() -> Vec<ReasoningVariantId> {
+    ["low", "high"].map(|level| ReasoningVariantId::new(level).unwrap()).to_vec()
+}
+
+// ── a window that shows it ──────────────────────────────────────────────────────────────────
+
 struct Window {
-    node: Node,
+    page: Node,
     locale: Locale,
     intents: Vec<UiIntent>,
+    slots: NativeSlots,
 }
 
 fn window_view(window: &Window, cx: &mut Cx<Window>) -> El {
+    window.slots.redrawn(cx.unix_ms());
     let theme = DesktopTheme::for_env(ThemeChoice::Light, cx.env(), 14);
     let catalog = I18nCatalog::new(window.locale);
-    render_node(&window.node, RenderContext { catalog: &catalog, theme: &theme }, |w: &mut Window, intent| {
-        w.intents.push(intent);
-    })
+    let context = RenderContext { catalog: &catalog, theme: &theme };
+    let parts = WindowParts { selected: None, slots: Some(&window.slots) };
+    let page = render_node_in(&window.page, context, parts, |window: &mut Window, intent| window.intents.push(intent));
+    col().w_full().h_full().child(page).child(overlay_layer())
 }
 
-fn runtime(props: &ViewProps, locale: Locale) -> Runtime<Window> {
-    let window = Window { node: view(props), locale, intents: Vec::new() };
-    let mut rt = Runtime::new(window, window_view, (900.0, 4000.0), Env::new(false, 2.0));
-    rt.frame(0.0);
+fn drawn(page: Node, locale: Locale, size: (f32, f32)) -> Runtime<Window> {
+    let window = Window { page, locale, intents: Vec::new(), slots: NativeSlots::default() };
+    let mut rt = Runtime::new(window, window_view, size, Env::new(false, 2.0));
+    rt.set_wheel_glide(false);
+    settle(&mut rt);
     rt
 }
 
-fn element(rt: &Runtime<Window>, key: &str) -> ElementInfo {
-    rt.elements()
-        .into_iter()
-        .find(|info| info.key.as_deref() == Some(key))
-        .unwrap_or_else(|| panic!("no element {key}"))
+/// The page of `props`, high enough for all of a short chat.
+fn runtime(props: &ViewProps) -> Runtime<Window> {
+    assert_eq!(view(props).validate(), Ok(()));
+    drawn(view(props), props.locale, (900.0, 1500.0))
 }
 
+fn settle(rt: &mut Runtime<Window>) {
+    rt.frame(1.0 / 60.0);
+    rt.settle_all();
+    rt.frame(0.0);
+}
+
+fn find(rt: &Runtime<Window>, key: &str) -> Option<ElementInfo> {
+    rt.elements().into_iter().find(|info| info.key.as_deref() == Some(key))
+}
+
+fn element(rt: &Runtime<Window>, key: &str) -> ElementInfo {
+    find(rt, key).unwrap_or_else(|| panic!("no element {key}"))
+}
+
+/// What `key` is called, for a reader.
+fn label(rt: &Runtime<Window>, key: &str) -> String {
+    element(rt, key).label.unwrap_or_default()
+}
+
+/// What a reader finds under `key`.
+fn read(rt: &Runtime<Window>, key: &str) -> A11yNode {
+    let nodes = rt.accessibility_tree().nodes;
+    let node = nodes.into_iter().map(|(_, node)| node).find(|node| node.author_id() == Some(key));
+    node.unwrap_or_else(|| panic!("{key} is not in the accessibility tree"))
+}
+
+/// Whether `words` are drawn.
+fn shows(rt: &Runtime<Window>, words: &str) -> bool {
+    rt.elements().into_iter().any(|info| info.text.is_some_and(|drawn| drawn.contains(words)))
+}
+
+/// Presses `key`; what that sent, if anything.
 fn press(rt: &mut Runtime<Window>, key: &str) -> Option<UiIntent> {
     let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} not drawn"));
-    let before = rt.state.intents.len();
+    rt.state.intents.clear();
+    rt.pointer_move(x, y);
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
-    rt.frame(1.0 / 60.0);
-    (rt.state.intents.len() > before).then(|| rt.state.intents.last().copied()).flatten()
+    settle(rt);
+    rt.state.intents.last().copied()
 }
 
+/// Presses `key`; what the page wants then.
+fn does(rt: &mut Runtime<Window>, props: &ViewProps, key: &str) -> Option<FeatureAction> {
+    press(rt, key).and_then(|intent| intent_action(props, intent))
+}
+
+fn choose(listbox: &'static str, index: usize) -> UiIntent {
+    UiIntent::Choose { listbox, index }
+}
+
+// ── words ───────────────────────────────────────────────────────────────────────────────────
+
 #[test]
-fn every_state_validates_and_resolves_in_both_locales() {
+fn every_state_is_well_formed_and_has_its_words_in_both_languages() {
+    let going = |rows| ViewProps { execution: ExecutionView::Running, ..chat(rows) };
+    let failed =
+        vec![asked("msg_1", "你好"), row("error", TimelineItemView::TurnError { message: text("额度用完了") })];
+    let kept =
+        vec![row("kept", TimelineItemView::CompactionSummary { summary: text("前面谈了周报") }), said("a", "好")];
     let states = [
         ViewProps::new(None),
-        busy_with_approval(),
-        ViewProps { submission: SubmissionState::Reconciling, draft: String::from("hi"), ..ViewProps::new(None) },
-        ViewProps {
-            execution: ExecutionView::Disconnected { pending_reconcile: true },
-            ..page(timeline(true), TimelineAnchor::FollowTail)
-        },
-        ViewProps { execution: ExecutionView::Stopping, ..busy_with_approval() },
-        ViewProps { submission: SubmissionState::Refused, draft: String::from("hi"), ..ViewProps::new(None) },
-        ViewProps { submission: SubmissionState::Held, draft: String::from("hi"), ..ViewProps::new(None) },
-        ViewProps { choosing_tier: true, os_sandbox: false, ..ViewProps::new(None) },
-        page(vec![command_card("call_1", Some(true)), command_card("call_2", Some(false))], TimelineAnchor::FollowTail),
+        chat(Vec::new()),
+        ViewProps { history: HistoryView::Reading, ..chat(Vec::new()) },
+        ViewProps { history: HistoryView::Unread, ..chat(Vec::new()) },
+        chat(answered()),
+        chat(failed),
+        chat(kept),
+        going(vec![asked("msg_1", "你好")]),
+        going(vec![asked("msg_1", "你好"), thought("think", "想一想", true)]),
+        going(vec![asked("msg_1", "搜一搜"), running("call", "websearch", "天气")]),
+        waiting_for_approval(),
+        ViewProps { execution: ExecutionView::Stopping, ..waiting_for_approval() },
+        ViewProps { execution: ExecutionView::Disconnected { pending_reconcile: true }, ..typed("hi") },
+        ViewProps { submission: SubmissionState::Reconciling, ..typed("hi") },
+        ViewProps { submission: SubmissionState::Refused, ..typed("hi") },
+        ViewProps { submission: SubmissionState::Held, ..typed("hi") },
+        ViewProps { submission: SubmissionState::Follows, ..typed("hi") },
+        ViewProps { choosing_tier: true, os_sandbox: false, ..typed("hi") },
+        ViewProps { plan: PlanView { is_on: true, locked: Some(text("现在不行")) }, tier: None, ..typed("hi") },
+        ViewProps { elicitation: Some(question()), ..chat(Vec::new()) },
+        ViewProps { elicitation: Some(form()), ..chat(Vec::new()) },
+        ViewProps { models: models_open(), ..typed("hi") },
+        ViewProps { offers: Some(offers()), ..typed("/") },
+        whole(),
     ];
-    for props in states {
-        let tree = view(&props);
-        assert_eq!(tree.validate(), Ok(()), "{props:?}");
+    for state in states {
         for locale in Locale::ALL {
-            assert_eq!(I18nCatalog::new(locale).missing_keys(&tree), Vec::<&str>::new(), "{locale:?}");
+            let props = ViewProps { locale, ..state.clone() };
+            let page = view(&props);
+            assert_eq!(page.validate(), Ok(()), "{props:?}");
+            assert_eq!(I18nCatalog::new(locale).missing_keys(&page), Vec::<&str>::new(), "{locale:?}");
+            if let Some(tools) = tools(&props) {
+                assert_eq!(tools.validate(), Ok(()));
+                assert_eq!(I18nCatalog::new(locale).missing_keys(&tools), Vec::<&str>::new(), "{locale:?}");
+            }
         }
     }
 }
 
-#[test]
-fn send_is_disabled_while_an_outcome_is_reconciled() {
-    let props =
-        ViewProps { submission: SubmissionState::Reconciling, draft: String::from("hi"), ..ViewProps::new(None) };
-    let tree = view(&props);
-    assert!(matches!(tree.find("conversation/send"), Some(Node::Button { enabled: false, .. })));
-    assert!(tree.find("conversation/reconciling").is_some());
-    assert!(matches!(tree.find("conversation/reconcile"), Some(Node::Button { enabled: true, .. })));
-    assert_eq!(intent_action(&props, UiIntent::Command("conversation.send")), None);
-    assert_eq!(intent_action(&props, UiIntent::Command("conversation.reconcile")), Some(FeatureAction::ReconcileNow));
-}
+// ── the first page ──────────────────────────────────────────────────────────────────────────
 
 #[test]
-fn a_message_that_waits_for_the_engine_says_so_and_can_be_taken_back() {
-    let idle = ViewProps { draft: String::from("hi"), ..ViewProps::new(None) };
-    let (send, stop) = (UiIntent::Command("conversation.send"), UiIntent::Command("conversation.stop"));
-    assert!(view(&idle).find(HELD).is_none() && view(&idle).find(STOP).is_none());
-    assert_eq!(intent_action(&idle, stop), None);
-
-    let held = ViewProps { submission: SubmissionState::Held, ..idle };
-    let mut rt = runtime(&held, Locale::ZhCn);
-    assert_eq!(element(&rt, HELD).label.as_deref(), Some("引擎正在启动，就绪后自动发送"));
-    assert_eq!(press(&mut rt, STOP), Some(stop));
-    assert_eq!(intent_action(&held, stop), Some(FeatureAction::Stop));
-    // What was typed since is sent like any other message.
-    assert_eq!(press(&mut rt, "conversation/send"), Some(send));
-    assert_eq!(intent_action(&held, send), Some(FeatureAction::Send));
-    let emptied = ViewProps { draft: String::new(), ..held };
-    assert_eq!(intent_action(&emptied, send), None);
-    assert_eq!(intent_action(&emptied, stop), Some(FeatureAction::Stop), "also with nothing left in the composer");
-}
-
-#[test]
-fn the_timeline_is_a_virtual_list_with_provenance_and_risk_badges() {
-    let props = busy_with_approval();
-    let rt = runtime(&props, Locale::ZhCn);
-    let list = element(&rt, "conversation/timeline");
-    assert_eq!((list.role, list.label.as_deref()), ("list", Some("对话记录")));
-    let Node::VirtualList { total_count, items, .. } = view(&props).find("conversation/timeline").cloned().unwrap()
-    else {
-        panic!("timeline is a virtual list")
+fn the_first_page_greets_and_lets_the_user_say_where_the_chat_begins() {
+    let folder = |path: &str, name: &str, is_default| FolderView {
+        folder: CanonicalDirectory::new(path).unwrap(),
+        name: text(name),
+        is_default,
     };
-    assert_eq!((total_count, items.len()), (7, 7));
-    assert_eq!(element(&rt, &list_item_key("conversation/timeline", 0)).role, "listitem");
-    // The built-in card shows its content; the downgraded one is a third-party card without it.
-    assert_eq!(element(&rt, "conversation/item-02:provenance").label.as_deref(), Some("内置工具"));
-    assert_eq!(element(&rt, "conversation/item-02:risk").label.as_deref(), Some("低风险"));
-    assert_eq!(element(&rt, "conversation/item-02:detail").text.as_deref(), Some("共 120 行"));
-    let third = element(&rt, "conversation/item-03:provenance");
-    assert_eq!((third.role, third.label.as_deref()), ("status", Some("第三方扩展")));
-    assert!(rt.find("conversation/item-03:detail").is_none(), "metadata-only: no summary");
-    // The media attachment says its transcript is ready (#233).
-    assert_eq!(element(&rt, "conversation/item-01:detail").label.as_deref(), Some("文字稿已就绪"));
+    let folders = vec![folder("/Users/a/code-puppy", "code-puppy", true), folder("/Users/a/report", "report", false)];
+    let (first, chosen) = (folders[0].folder.clone(), folders[1].folder.clone());
+    let props = ViewProps { folder: Some(chosen), folder_name: text("report"), folders, ..ViewProps::new(None) };
+    let mut rt = runtime(&props);
+    let greeting = element(&rt, GREETING);
+    assert_eq!((greeting.role, greeting.label.as_deref()), ("heading", Some("我们要处理什么？")));
+    assert!(find(&rt, LOG).is_none() && find(&rt, CONTEXT_BUTTON).is_none(), "there is no chat yet");
+    assert!(!shows(&rt, "请核对重要信息"), "what is said under the composer of a chat is not said here");
 
-    let shown = page(timeline(true), TimelineAnchor::FollowTail);
-    let rt = runtime(&shown, Locale::EnUs);
-    assert_eq!(element(&rt, "conversation/item-02:body").text.as_deref(), Some("先读文字稿，再按议题归纳"));
-    assert_eq!(element(&rt, "conversation/item-04:provenance").label.as_deref(), Some("Third-party extension"));
+    // The folder of the page is marked, and another one is a press away.
+    assert_eq!(press(&mut rt, FOLDER), None, "the list opens by itself");
+    let rows = [0, 1].map(|index| read(&rt, &format!("{FOLDERS}#{index}")));
+    assert_eq!(rows.each_ref().map(|row| row.label()), [Some("code-puppy,默认工作区"), Some("report")]);
+    assert_eq!(rows.map(|row| format!("{:?}", row.toggled())), ["Some(False)", "Some(True)"]);
+    let other = press(&mut rt, &format!("{FOLDERS}#0")).unwrap();
+    assert_eq!(page_action(&props, other), Some(PageAction::OpenFolder(first)));
+    assert!(find(&rt, &popup_key(FOLDER)).is_none(), "it closes with the choice");
+    press(&mut rt, FOLDER);
+    let open = press(&mut rt, &format!("{FOLDERS}#2")).unwrap();
+    assert_eq!(page_action(&props, open), Some(PageAction::ChooseFolder));
+
+    // A chat stays where it is.
+    let props = ViewProps { folder_name: text("report"), folders: props.folders, ..chat(Vec::new()) };
+    let mut rt = runtime(&props);
+    assert_eq!(press(&mut rt, FOLDER), None);
+    assert!(find(&rt, &popup_key(FOLDER)).is_none() && shows(&rt, "report"));
+    assert_eq!(page_action(&props, other), None, "a press that comes too late moves nothing");
 }
 
 #[test]
-fn approval_bar_is_non_modal_so_timeline_composer_and_dock_stay_usable() {
-    let props = busy_with_approval();
-    let mut rt = runtime(&props, Locale::ZhCn);
-    let bar = element(&rt, "conversation/approval");
-    assert_eq!((bar.role, bar.label.as_deref()), ("group", Some("等待你批准的工具请求")));
-    assert_eq!(element(&rt, &approval_part_key("conversation/approval", "risk")).label.as_deref(), Some("高风险"));
-    // Nothing around the bar is inert or disabled.
-    for key in ["conversation/timeline", "conversation/composer", "conversation/send", "conversation/stop"] {
-        let info = element(&rt, key);
-        assert!(!info.inert && !info.disabled, "{key} must stay usable while an approval is pending");
-    }
-    let composer = element(&rt, "conversation/composer");
-    assert_eq!(composer.role, "textbox");
-
-    // The composer's send, the timeline's preview button and the dock all still act.
-    let send = press(&mut rt, "conversation/send").unwrap();
-    assert_eq!(intent_action(&props, send), Some(FeatureAction::Send));
-    let open = press(&mut rt, &action_list_key("conversation/item-05:actions", 0, "open")).unwrap();
-    assert_eq!(intent_action(&props, open), Some(FeatureAction::OpenPreview(artifact())));
-    let stop = press(&mut rt, "conversation/stop").unwrap();
-    assert_eq!(intent_action(&props, stop), Some(FeatureAction::Stop));
-    let allow = press(&mut rt, &approval_part_key("conversation/approval", "allow-once")).unwrap();
-    assert_eq!(intent_action(&props, allow), Some(FeatureAction::AnswerApproval(ApprovalAnswer::AllowOnce)));
-    let deny = press(&mut rt, &approval_part_key("conversation/approval", "deny")).unwrap();
-    assert_eq!(intent_action(&props, deny), Some(FeatureAction::AnswerApproval(ApprovalAnswer::Deny)));
+fn a_chat_without_a_message_says_so_or_that_it_is_read_or_could_not_be() {
+    let mut rt = runtime(&chat(Vec::new()));
+    assert!(shows(&rt, "周报") && find(&rt, GREETING).is_none());
+    assert!(shows(&rt, "这个会话还没有内容"));
+    let unread = ViewProps { history: HistoryView::Unread, ..chat(Vec::new()) };
+    rt = runtime(&unread);
+    let again = press(&mut rt, READ_AGAIN).unwrap();
+    assert_eq!(page_action(&unread, again), Some(PageAction::ReadAgain));
+    let reading = ViewProps { history: HistoryView::Reading, ..chat(Vec::new()) };
+    assert!(shows(&runtime(&reading), "正在读取对话…"));
+    // What is there is shown whatever could not be read.
+    let known = ViewProps { history: HistoryView::Unread, ..chat(answered()) };
+    assert!(find(&runtime(&known), READ_AGAIN).is_none());
 }
 
 #[test]
-fn the_dock_queues_steers_and_stops_while_a_turn_runs() {
-    let props = busy_with_approval();
-    let mut rt = runtime(&props, Locale::ZhCn);
-    for (key, delivery) in
-        [("conversation/send-queue", PromptDelivery::Queue), ("conversation/send-steer", PromptDelivery::Steer)]
-    {
-        let intent = press(&mut rt, key).unwrap();
-        assert_eq!(intent_action(&props, intent), Some(FeatureAction::SendWith(delivery)));
-    }
-    // Any queued follow-up can be sent at once or withdrawn, steering or not.
-    assert_eq!(element(&rt, "conversation/queue").label.as_deref(), Some("已排队，当前回答结束后发送"));
-    for (entry, id) in [(0, "in_1"), (1, "in_2")] {
-        let now = press(&mut rt, &action_list_key("conversation/queue", entry, "steer")).unwrap();
-        assert_eq!(intent_action(&props, now), Some(FeatureAction::SteerQueued(InboxItemId::new(id).unwrap())));
-        let cancel = press(&mut rt, &action_list_key("conversation/queue", entry, "cancel")).unwrap();
-        assert_eq!(intent_action(&props, cancel), Some(FeatureAction::CancelQueued(InboxItemId::new(id).unwrap())));
-    }
-    // The composer shows the open composition apart from the draft.
-    assert!(matches!(
-        view(&props).find("conversation/composer"),
-        Some(Node::Textbox { value, preedit: Some(preedit), .. }) if value == "再加一张图表" && preedit == "tu"
-    ));
-    // The composer chips show the transcript in progress.
-    assert_eq!(element(&rt, "conversation/chip-0:status").label.as_deref(), Some("正在生成文字稿…"));
-    assert!(rt.find("conversation/chip-1:status").is_none());
-
-    // While stopping, stop is disabled and asks for nothing; idle shows no turn controls.
-    let stopping = ViewProps { execution: ExecutionView::Stopping, ..props.clone() };
-    assert!(matches!(view(&stopping).find("conversation/stop"), Some(Node::Button { enabled: false, .. })));
-    assert_eq!(intent_action(&stopping, UiIntent::Command("conversation.stop")), None);
-    let idle = ViewProps { execution: ExecutionView::Idle, ..props };
-    let tree = view(&idle);
-    assert!(tree.find("conversation/stop").is_none() && tree.find("conversation/send-steer").is_none());
-    // What a stop left waiting is sent or withdrawn all the same.
-    let first = InboxItemId::new("in_1").unwrap();
-    for (index, action) in
-        [FeatureAction::SteerQueued(first.clone()), FeatureAction::CancelQueued(first)].into_iter().enumerate()
-    {
-        assert_eq!(intent_action(&idle, UiIntent::Choose { listbox: "conversation/queue", index }), Some(action));
-    }
-}
-
-#[test]
-fn tool_cards_transcripts_and_turn_errors_name_their_state() {
-    let tree = view(&page(timeline(false), TimelineAnchor::FollowTail));
-    let badge = |key: &str| match tree.find(key) {
-        Some(Node::Badge { tone, label: ChoiceLabel::Message(message), .. }) => (*tone, *message),
-        other => panic!("{key}: {other:?}"),
+fn a_message_on_its_way_is_a_message_of_the_chat_at_once() {
+    let attachments = vec![AttachmentChipView { name: text("报价.csv"), status: ChipStatus::Plain }];
+    let sending =
+        SendingView {
+            message: message("msg_new"), text: text("改成从配置读取"), attachments: attachments.clone()
+        };
+    let draft = ViewProps {
+        draft: text("改成从配置读取"),
+        attachments,
+        submission: SubmissionState::Sending,
+        newest: Some(text("msg_new")),
+        sending: Some(sending),
+        ..ViewProps::new(None)
     };
-    // The read tool finished, the downgraded third-party call failed.
-    assert_eq!(badge("conversation/item-02:status"), (Tone::Success, "conversation.tool.done"));
-    assert_eq!(badge("conversation/item-03:status"), (Tone::Danger, "conversation.tool.error"));
-    // A failed turn says so in the catalog's words before the engine's detail.
-    assert_eq!(badge("conversation/item-06:header"), (Tone::Danger, "conversation.turn-error"));
-    assert!(
-        matches!(tree.find("conversation/item-06:detail"), Some(Node::Text { text, .. }) if text == "工具服务暂时不可用")
+    let rt = runtime(&draft);
+    assert!(find(&rt, GREETING).is_none(), "it is no first page any more");
+    let bubble = item_key(&PartId::new("msg_new:text:0").unwrap());
+    assert_eq!(element(&rt, &format!("{bubble}:body")).text.as_deref(), Some("改成从配置读取"));
+    assert_eq!(label(&rt, "conversation/turn-msg_new:steps"), "正在思考");
+    let composer = |page: &ViewProps| {
+        view(page).component::<codepuppy_ui::components::ComposerSurface>(COMPOSER).unwrap().value.clone()
+    };
+    assert_eq!(composer(&draft), "改成从配置读取", "nobody knows yet whether the engine takes it");
+    let files =
+        |rt: &Runtime<Window>| rt.elements().iter().filter(|info| info.label.as_deref() == Some("报价.csv")).count();
+    assert_eq!(files(&rt), 2, "in the chat and in the composer");
+    // What it calls asks the user before the chat has anything of it.
+    let approval = InlineApprovalView {
+        title: text("运行 rm -rf build/"),
+        scope_detail: String::new(),
+        risk: RiskClassification::Mid,
+        allow_always: true,
+    };
+    let asks = ViewProps { approval: Some(approval), execution: ExecutionView::Running, ..draft.clone() };
+    let line = label(&runtime(&asks), "conversation/turn-msg_new:steps");
+    assert!(line.starts_with("等待你的决定"), "{line}");
+
+    // Its bubble has the same key when the engine has it.
+    let sent = ViewProps { execution: ExecutionView::Running, ..chat(vec![asked("msg_new", "改成从配置读取")]) };
+    let rt = runtime(&sent);
+    assert_eq!(element(&rt, &format!("{bubble}:body")).text.as_deref(), Some("改成从配置读取"));
+    assert_eq!(label(&rt, "conversation/turn-msg_new:steps"), "正在思考");
+}
+
+// ── the turns ───────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn what_a_turn_did_stands_behind_one_line_over_its_answer() {
+    let props = chat(answered());
+    let mut rt = runtime(&props);
+    let steps = "conversation/turn-msg_1:steps";
+    assert_eq!(label(&rt, steps), "已处理 4 步 1 步没成功");
+    assert!(shows(&rt, "会议有三个结论") && !shows(&rt, "两份都读完了"), "what was said in passing is no answer");
+    assert_eq!(read(&rt, "conversation/item-msg_1:text:0").role(), A11yRole::Article);
+    let file = element(&rt, "conversation/item-msg_1:file-0");
+    assert_eq!((file.role, file.label.as_deref()), ("listitem", Some("会议.mp4")));
+    assert!(shows(&rt, "文字稿已就绪"), "a recording says that what is said in it is known (#233)");
+    let upper = |rt: &Runtime<Window>, key: &str| element(rt, key).rect[1];
+    assert!(upper(&rt, steps) < upper(&rt, "conversation/item-answer:body"));
+
+    // It opens to a line for each kind of step, and each of them to what there is to know.
+    assert_eq!(press(&mut rt, steps), None);
+    let lines = ["think", "read_1:group", "search", "lookup"];
+    let lines = lines.map(|line| label(&rt, &format!("conversation/item-{line}")));
+    assert_eq!(lines, ["思考 先读文字稿", "读取 2 个文件", "搜索 会议纪要 模板 云端", "飞书 lookup 没成功"].map(text));
+    assert!(shows(&rt, "两份都读完了"));
+    press(&mut rt, "conversation/item-read_1:group");
+    assert!(shows(&rt, "notes.md") && shows(&rt, "todo.md"));
+    press(&mut rt, "conversation/item-lookup");
+    assert!(shows(&rt, "没有权限") && shows(&rt, "第三方 · 本机"), "why it failed, and whose it is");
+    press(&mut rt, "conversation/item-search");
+    assert!(shows(&rt, "Code Puppy 云 · 云端"));
+}
+
+/// Two turns: one that lists a folder, reads what is not there and another file for a while, and one that goes on.
+fn timed() -> ViewProps {
+    let step = |part: &str, name: &str, about: &str, time| {
+        let step = card(name, ToolSourceView::Builtin, Some(about), ToolStatusView::Done);
+        (row(part, TimelineItemView::Attachment(AttachmentChipView { name: text(""), status: ChipStatus::Plain })), {
+            ToolCardView { time, ..step }
+        })
+    };
+    let put = |(row, card)| TimelineRowView { item: TimelineItemView::ToolCard(card), ..row };
+    let thought = |part: &str, words: &str, millis| {
+        let item = TimelineItemView::Reasoning { summary: text(words), time: took(millis), is_streaming: false };
+        row(part, item)
+    };
+    let (listed, list) = step("list", "shell", "ls", took(900));
+    let (missed, miss) = step("miss", "read", "/work/weekly/todo.txt", took(40));
+    let props = chat(vec![
+        asked("msg_1", "看看周报文件夹"),
+        thought("think_1", "**先看有什么**", 1400),
+        thought("think_2", "再读一份", 1200),
+        put((listed, ToolCardView { purpose: Some(text("列出文件夹里的文件")), ..list })),
+        put((missed, failed("File not found: /work/weekly/todo.txt", miss))),
+        put(step("page_1", "webfetch", "https://example.com/a", took(3000))),
+        put(step("page_2", "webfetch", "https://example.com/b", took(12_300))),
+        said("aside", "有两份。"),
+        put(step("slow", "grep", "周报", took(65_000))),
+        said("answer", "一共两份。"),
+        asked("msg_2", "再看一遍"),
+    ]);
+    let first = TurnView {
+        time: took(72_900),
+        hour: Some(text("11:59")),
+        agent: Some(AgentView::Tier(PermissionTier::Auto)),
+        provider: Some(text("deepseek")),
+        model: Some(text("DeepSeek V4 Flash")),
+        tokens: Some(24_000),
+        kept: Some(72),
+        is_whole: true,
+    };
+    let second = TurnView { hour: Some(text("12:03")), time: since(61_500), ..TurnView::default() };
+    let turns = BTreeMap::from([(message("msg_1"), first), (message("msg_2"), second)]);
+    ViewProps { execution: ExecutionView::Running, turns, ..props }
+}
+
+#[test]
+fn a_turn_says_how_long_it_and_its_steps_took() {
+    let mut rt = runtime(&timed());
+    let steps = "conversation/turn-msg_1:steps";
+    assert_eq!(label(&rt, steps), "已处理 5 步 1 步没成功 1 分 12 秒");
+    press(&mut rt, steps);
+    let line = |rt: &Runtime<Window>, line: &str| label(rt, &format!("conversation/item-{line}"));
+    let lines = ["think_1", "list", "miss", "page_1:group", "slow"].map(|part| line(&rt, part));
+    // Thoughts say it always and to the nearest second, the others only when it was long.
+    let expected = [
+        "思考 3 秒 先看有什么",
+        "运行 列出文件夹里的文件",
+        "读取 todo.txt 没成功",
+        "打开网页 2 次 12 秒",
+        "查找内容 周报 1 分 5 秒",
+    ];
+    assert_eq!(lines, expected.map(text));
+    press(&mut rt, "conversation/item-page_1:group");
+    assert_eq!(
+        ["page_1", "page_2"].map(|part| line(&rt, part)),
+        ["打开网页 example.com/a", "打开网页 example.com/b 12 秒"]
     );
-    let running = ViewProps {
-        attachments: vec![AttachmentChipView {
-            name: String::from("录音.m4a"), status: ChipStatus::TranscriptFailed
-        }],
-        ..page(
-            vec![TimelineItemView::ToolCard(ToolCardView { status: ToolStatusView::Running, ..downgraded_card() })],
-            TimelineAnchor::FollowTail,
-        )
-    };
-    let tree = view(&running);
-    assert!(matches!(
-        tree.find("conversation/item-00:status"),
-        Some(Node::Badge { tone: Tone::Info, label: ChoiceLabel::Message("conversation.tool.running"), .. })
-    ));
-    assert!(matches!(
-        tree.find("conversation/chip-0:status"),
-        Some(Node::Badge { tone: Tone::Warning, label: ChoiceLabel::Message("conversation.transcript.failed"), .. })
-    ));
-    for locale in Locale::ALL {
-        assert_eq!(I18nCatalog::new(locale).missing_keys(&tree), Vec::<&str>::new(), "{locale:?}");
-    }
+    // What the model says a command is for stands in for the command, which is behind it.
+    press(&mut rt, "conversation/item-list");
+    assert!(shows(&rt, "$ ls"));
+    press(&mut rt, "conversation/item-miss");
+    let words: Vec<String> = rt.elements().into_iter().filter_map(|info| info.text).collect();
+    let behind = ["/work/weekly/todo.txt", "File not found: /work/weekly/todo.txt"];
+    assert!(behind.iter().all(|behind| words.iter().any(|words| words == behind)), "{words:?}");
 }
 
 #[test]
-fn the_window_follows_the_tail_or_starts_at_the_pinned_row() {
-    let said = |index| TimelineItemView::AssistantText { text: format!("第 {index} 段"), is_streaming: false };
-    let many: Vec<TimelineItemView> = (0..40).map(said).collect();
-    let start_of = |props: &ViewProps| match view(props).find("conversation/timeline") {
-        Some(Node::VirtualList { viewport_start, items, total_count, .. }) => {
-            (*viewport_start, items.len(), *total_count)
+fn what_goes_on_says_since_when_and_only_while_its_turn_does() {
+    let clock = |rt: &Runtime<Window>, key: &str| find(rt, &format!("{key}:clock")).and_then(|info| info.text);
+    let (steps, call) = ("conversation/turn-msg_2:steps", "conversation/item-call");
+    let props = timed();
+    assert!(clock(&runtime(&props), steps).unwrap().starts_with("1:0"), "before the first step");
+    let mut rows = props.timeline.clone();
+    let runs = card("bash", ToolSourceView::Builtin, Some("bun test"), ToolStatusView::Running);
+    rows.push(row("call", TimelineItemView::ToolCard(ToolCardView { time: since(45_500), ..runs })));
+    let props = ViewProps { total_rows: rows.len(), timeline: rows, ..props };
+    let rt = runtime(&props);
+    assert!(clock(&rt, steps).unwrap().starts_with("第 1 步 · 1:0"), "{:?}", clock(&rt, steps));
+    assert!(clock(&rt, call).unwrap().starts_with("已等 0:4"), "{:?}", clock(&rt, call));
+    // The user is waited for, not the call.
+    let asks = InlineApprovalView {
+        title: text("运行 bun test"),
+        scope_detail: String::new(),
+        risk: RiskClassification::Mid,
+        allow_always: true,
+    };
+    let rt = runtime(&ViewProps { approval: Some(asks), ..props.clone() });
+    assert_eq!((clock(&rt, steps), clock(&rt, call)), (None, None));
+    // A call that never said that it ended does not run for ever.
+    let mut rt = runtime(&ViewProps { execution: ExecutionView::Idle, ..props });
+    press(&mut rt, steps);
+    assert_eq!((clock(&rt, steps), clock(&rt, call)), (None, None));
+}
+
+#[test]
+fn a_turn_says_when_it_was_asked_and_who_answered() {
+    let rt = runtime(&timed());
+    assert_eq!(label(&rt, "conversation/turn-msg_2:begins"), "12:03 · 新一轮");
+    assert!(shows(&rt, "自动 · DeepSeek V4 Flash · 11:59"), "under the question");
+    for words in ["D", "自动", "DeepSeek V4 Flash", "高", "用量 2.4万"] {
+        assert!(rt.elements().iter().any(|info| info.text.as_deref() == Some(words)), "{words} under the answer");
+    }
+    assert_eq!(label(&rt, "conversation/turn-msg_1:foot:kept"), "缓存命中 72%");
+    assert!(find(&rt, "conversation/turn-msg_2:foot").is_none(), "nobody answered yet");
+    let answered_by = |agent, locale| {
+        let turn = TurnView { agent: Some(agent), ..timed().turns[&message("msg_1")].clone() };
+        let turns = BTreeMap::from([(message("msg_1"), turn)]);
+        let words = runtime(&ViewProps { turns, locale, ..timed() }).elements();
+        move |under: &str, foot: &str| {
+            [under, foot].iter().all(|said| words.iter().any(|info| info.text.as_deref() == Some(said)))
         }
-        other => panic!("{other:?}"),
     };
-    let at = |anchor| page(many.clone(), anchor);
-    assert_eq!(start_of(&at(TimelineAnchor::FollowTail)), (16, VIEWPORT_ROWS, 40));
-    assert_eq!(start_of(&at(TimelineAnchor::Pinned { item: 5 })), (5, VIEWPORT_ROWS, 40));
-    // Pinned near the end keeps the window full.
-    let near_the_end = at(TimelineAnchor::Pinned { item: 39 });
-    assert_eq!(start_of(&near_the_end), (16, VIEWPORT_ROWS, 40));
-    assert_eq!(view(&near_the_end).validate(), Ok(()));
+    let reviewer = || AgentView::Named(text("reviewer"));
+    assert!(answered_by(reviewer(), Locale::ZhCn)("发往 reviewer · DeepSeek V4 Flash · 11:59", "reviewer"));
+    assert!(answered_by(reviewer(), Locale::EnUs)("To reviewer · DeepSeek V4 Flash · 11:59", "reviewer"));
+    assert!(answered_by(AgentView::Plan, Locale::ZhCn)("计划 · DeepSeek V4 Flash · 11:59", "计划"));
+    let free = AgentView::Tier(PermissionTier::FullUnsandboxed);
+    assert!(answered_by(free, Locale::ZhCn)("全部批准 · DeepSeek V4 Flash · 11:59", "全部批准"));
+}
 
-    // A row keeps its slot keys while it stays in view.
-    for item in [5, 6] {
-        let rt = runtime(&at(TimelineAnchor::Pinned { item }), Locale::ZhCn);
-        assert_eq!(element(&rt, "conversation/item-10:body:block0").text.as_deref(), Some("第 10 段"));
+/// All that was said in a turn is copied from the line under it, also what was said between two steps.
+#[test]
+fn the_whole_answer_of_a_turn_is_copied() {
+    let copied = |rows: Vec<TimelineRowView>| {
+        let page = view(&chat(rows));
+        page.component::<AnswerFoot>("conversation/turn-msg_1:foot").map(|foot| foot.text.clone())
+    };
+    let whole = "两份都读完了。\n\n会议有三个结论，见[纪要](https://example.com/notes)。";
+    assert_eq!(copied(answered()).as_deref(), Some(whole));
+    // A turn that only did something has the line, without anything to copy.
+    let done = vec![asked("msg_1", "建个文件夹"), used("made", "bash", "mkdir a")];
+    assert_eq!(copied(done).as_deref(), Some(""));
+    assert_eq!(copied(vec![asked("msg_1", "建个文件夹")]), None, "nothing was made");
+}
+
+#[test]
+fn every_question_but_the_first_of_a_chat_begins_under_a_line() {
+    let begins = |number: usize| format!("conversation/turn-msg_{number}:begins");
+    let whole = long(3, TimelineAnchor::FollowTail);
+    let rt = runtime(&whole);
+    assert!(find(&rt, &begins(0)).is_none(), "nothing stands before it");
+    assert_eq!([1, 2].map(|number| label(&rt, &begins(number))), ["新一轮"; 2]);
+    // What is before the turns on the page counts too.
+    let part = ViewProps { first_row: 2, timeline: whole.timeline[2..].to_vec(), ..whole.clone() };
+    assert!(find(&runtime(&part), &begins(1)).is_some());
+    let sending = SendingView { message: message("msg_3"), text: text("再来"), attachments: Vec::new() };
+    let next = ViewProps { sending: Some(sending.clone()), ..whole };
+    assert_eq!(label(&runtime(&next), &begins(3)), "新一轮");
+    let first = ViewProps { sending: Some(sending), ..chat(Vec::new()) };
+    assert!(find(&runtime(&first), &begins(3)).is_none());
+}
+
+#[test]
+fn a_tool_is_told_by_what_it_does_and_one_of_somebody_else_by_whose_it_is() {
+    let done = |part: &str, name: &str, source, about| {
+        row(part, { TimelineItemView::ToolCard(card(name, source, about, ToolStatusView::Done)) })
+    };
+    let props = chat(vec![
+        asked("msg_1", "看看"),
+        used("a", "bash", "ls -la"),
+        used("b", "webfetch", "https://example.com/a"),
+        used("c", "skill", "excel"),
+        done("d", "cloud_dispatch", ToolSourceView::Cloud, Some("画图")),
+        done("e", "memory", ToolSourceView::Bundled, None),
+        done("f", "fetch_doc", ToolSourceView::Connector(String::new()), None),
+        done("g", "lint", ToolSourceView::Plugin, None),
+        done("h", "mystery", ToolSourceView::Unknown, None),
+        said("answer", "看过了。"),
+    ]);
+    let mut rt = runtime(&props);
+    press(&mut rt, "conversation/turn-msg_1:steps");
+    let lines: Vec<String> = "abcdefgh".chars().map(|part| label(&rt, &format!("conversation/item-{part}"))).collect();
+    let expected = [
+        "运行 ls -la",
+        "打开网页 example.com/a",
+        "使用技能 excel",
+        "下发云端任务 画图 云端",
+        "Code Puppy 内置 memory",
+        "第三方工具 fetch_doc",
+        "第三方插件 lint",
+        "mystery",
+    ];
+    assert_eq!(lines, expected.map(text));
+    press(&mut rt, "conversation/item-a");
+    assert!(shows(&rt, "$ ls -la"), "a command is shown as it is typed");
+    // Nothing of what goes in and out of the tool of somebody else is shown here.
+    press(&mut rt, "conversation/item-f");
+    assert!(shows(&rt, I18nCatalog::new(Locale::ZhCn).text(Message::StepHiddenConnector)));
+}
+
+#[test]
+fn a_running_turn_says_what_it_does_now() {
+    let now = |rows: Vec<TimelineRowView>| {
+        let rows = [asked("msg_1", "查一查")].into_iter().chain(rows).collect();
+        let rt = runtime(&ViewProps { execution: ExecutionView::Running, ..chat(rows) });
+        label(&rt, "conversation/turn-msg_1:steps")
+    };
+    assert_eq!(now(Vec::new()), "正在思考");
+    assert_eq!(now(vec![thought("t", "**比较两种做法**\n先看第一种", true)]), "正在思考 比较两种做法 第 1 步");
+    assert_eq!(now(vec![used("a", "read", "/a/b.md"), running("b", "bash", "ls")]), "正在运行命令 第 2 步");
+    assert_eq!(now(vec![running("b", "websearch", "a"), running("c", "websearch", "b")]), "正在搜索 2 个问题 第 1 步");
+    assert_eq!(now(vec![running("b", "grep", "a"), running("c", "grep", "b")]), "正在查找内容 2 项 第 1 步");
+    let other = card("lookup", ToolSourceView::Plugin, None, ToolStatusView::Running);
+    assert_eq!(now(vec![row("d", TimelineItemView::ToolCard(other))]), "正在调用 lookup 第 1 步");
+
+    // The steps fold when the answer begins, and there is no line under an answer that goes on.
+    let rows = vec![
+        asked("msg_1", "查一查"),
+        used("a", "read", "/a/b.md"),
+        row("answer", TimelineItemView::AssistantText { text: text("查到了"), is_streaming: true }),
+    ];
+    let mut props = ViewProps { execution: ExecutionView::Running, ..chat(rows) };
+    let rt = runtime(&props);
+    assert_eq!(label(&rt, "conversation/turn-msg_1:steps"), "已处理 1 步");
+    assert!(find(&rt, "conversation/turn-msg_1:foot:copy").is_none());
+    props.execution = ExecutionView::Idle;
+    assert!(find(&runtime(&props), "conversation/turn-msg_1:foot:copy").is_some());
+}
+
+#[test]
+fn a_turn_that_waits_for_the_user_says_for_what_and_only_the_last_one_does() {
+    let props = waiting_for_approval();
+    let rt = runtime(&props);
+    let catalog = I18nCatalog::new(Locale::ZhCn);
+    let hint = catalog.text(Message::ConversationWaitsDecisionHint);
+    assert_eq!(label(&rt, "conversation/turn-msg_2:steps"), format!("等待你的决定 {hint}"));
+    assert_eq!(label(&rt, "conversation/item-call"), "运行 rm -rf build/ 等你批准", "the call it is about says so");
+    assert_eq!(label(&rt, "conversation/turn-msg_1:steps"), "已处理 4 步 1 步没成功");
+
+    let asks = ViewProps { approval: None, approval_subject: None, elicitation: Some(question()), ..props };
+    let hint = catalog.text(Message::ConversationWaitsAnswerHint);
+    assert_eq!(label(&runtime(&asks), "conversation/turn-msg_2:steps"), format!("等你回答 {hint}"));
+}
+
+#[test]
+fn a_turn_that_broke_off_says_so_before_it_says_why() {
+    let error = |message: &str| row("error", TimelineItemView::TurnError { message: text(message) });
+    let broken = vec![asked("msg_1", "你好"), said("answer", "先看"), error("工具服务暂时不可用")];
+    let rt = runtime(&chat(broken));
+    let notice = element(&rt, "conversation/item-error");
+    assert_eq!(notice.role, "alert");
+    assert!(shows(&rt, "这轮回复没有完成") && shows(&rt, "工具服务暂时不可用"));
+    assert!(shows(&rt, "先看") && find(&rt, "conversation/turn-msg_1:foot:copy").is_none(), "it is no whole answer");
+    // Without a reason nothing is made up.
+    assert!(shows(&runtime(&chat(vec![asked("msg_1", "你好"), error("")])), "这轮回复没有完成"));
+}
+
+/// A press only carries a number, and other rows may stand there by the time it arrives.
+#[test]
+fn a_press_in_a_message_means_what_it_was_drawn_for() {
+    let props = chat(answered());
+    let mut rt = runtime(&props);
+    let edit = press(&mut rt, "conversation/item-msg_1:text:0:edit").unwrap();
+    let link = UiIntent::Choose { listbox: LINKS, index: turns::mark(&PartId::new("answer").unwrap()) };
+    let file = press(&mut rt, "conversation/item-made").unwrap();
+    let presses = [edit, link, file];
+    let wants = [
+        FeatureAction::EditMessage(message("msg_1")),
+        FeatureAction::OpenLink(text("https://example.com/notes")),
+        FeatureAction::OpenPreview(artifact()),
+    ];
+    assert_eq!(presses.map(|press| intent_action(&props, press)), wants.clone().map(Some));
+
+    let earlier = [asked("msg_0", "先说一件事"), said("first", "好的。")];
+    let moved = chat(earlier.into_iter().chain(answered()).collect());
+    assert_eq!(presses.map(|press| intent_action(&moved, press)), wants.map(Some), "after others came before it");
+    let gone = chat(vec![asked("msg_9", "别的"), said("other", "见[这里](https://example.com)")]);
+    assert_eq!(presses.map(|press| intent_action(&gone, press)), [None, None, None]);
+    let moving = ViewProps { moving: true, ..props };
+    assert_eq!(intent_action(&moving, edit), None, "one way back at a time");
+    assert!(find(&runtime(&moving), "conversation/item-msg_1:text:0:edit").is_none());
+}
+
+/// Also from what was only said between two steps.
+#[test]
+fn a_block_that_is_a_drawing_opens_by_itself() {
+    let words = |source: &str| format!("看图：\n\n```mermaid 流程\n{source}\n```");
+    let rows = vec![asked("msg_1", "画出来"), said("aside", &words("graph LR")), used("call", "read", "notes.txt")];
+    let props = chat(rows.into_iter().chain([said("answer", &words("graph TD"))]).collect());
+    let mut rt = runtime(&props);
+    press(&mut rt, "conversation/turn-msg_1:steps");
+    for (part, source) in [("aside", "graph LR"), ("answer", "graph TD")] {
+        let open = does(&mut rt, &props, &format!("conversation/item-{part}:body:block1:open"));
+        assert_eq!(open, Some(FeatureAction::OpenBlock { info: text("mermaid"), source: text(source) }), "{part}");
     }
 }
 
 #[test]
-fn many_attachments_are_counted_after_the_chips() {
-    let attachments: Vec<AttachmentChipView> = (0..11)
-        .map(|index| AttachmentChipView { name: format!("文件{index}.txt"), status: ChipStatus::Plain })
-        .collect();
-    let props = ViewProps { attachments, ..ViewProps::new(None) };
-    let tree = view(&props);
-    assert_eq!(tree.validate(), Ok(()));
-    assert!(matches!(tree.find("conversation/attachments-more"), Some(Node::Text { text, .. }) if text == "+3"));
-    assert!(tree.find("conversation/chip-7").is_some());
+fn a_call_that_folds_by_the_settings_is_opened_and_closed_by_the_page() {
+    let folds = |part: &str, expanded| {
+        let command = card("bash", ToolSourceView::Builtin, Some("bun test --watch"), ToolStatusView::Done);
+        row(part, TimelineItemView::ToolCard(ToolCardView { expanded, ..command }))
+    };
+    let rows = vec![
+        asked("msg_1", "测一下"),
+        folds("call_1", Some(false)),
+        said("aside_1", "再测一次。"),
+        folds("call_2", Some(true)),
+        said("aside_2", "最后一次。"),
+        folds("call_3", None),
+        said("answer", "都通过了。"),
+    ];
+    let props = chat(rows);
+    let mut rt = runtime(&props);
+    press(&mut rt, "conversation/turn-msg_1:steps");
+    let is_open = |rt: &Runtime<Window>, call: &str| read(rt, &format!("conversation/item-{call}")).is_expanded();
+    assert_eq!(["call_1", "call_2", "call_3"].map(|call| is_open(&rt, call)), [Some(false), Some(true), Some(false)]);
+    for call in ["call_1", "call_2"] {
+        let wants = does(&mut rt, &props, &format!("conversation/item-{call}"));
+        assert_eq!(wants, Some(FeatureAction::ToggleToolCard(PartId::new(call).unwrap())));
+    }
+    assert_eq!(press(&mut rt, "conversation/item-call_3"), None, "the settings say nothing about this one");
+    assert_eq!(is_open(&rt, "call_3"), Some(true));
 }
 
 #[test]
-fn a_named_file_can_be_attached_and_every_attached_file_can_be_removed() {
-    let empty = ViewProps::new(None);
-    assert!(matches!(view(&empty).find(ATTACH), Some(Node::Button { enabled: false, .. })));
-    assert_eq!(intent_action(&empty, UiIntent::Command(ATTACH_COMMAND)), None, "no file is named");
-    assert!(view(&empty).find(ATTACHED_FILES).is_none());
-    let blank = ViewProps { attachment_input: String::from("  "), ..ViewProps::new(None) };
-    assert_eq!(intent_action(&blank, UiIntent::Command(ATTACH_COMMAND)), None);
-
-    // More files than there are chips: the ones that are only counted can be removed as well.
-    let attachments = (0..11)
-        .map(|index| AttachmentChipView { name: format!("录音{index}.mp3"), status: ChipStatus::Reading })
-        .collect();
-    let input = String::from("/Users/a/会议.mp4");
-    let props = ViewProps { attachments, attachment_input: input.clone(), ..ViewProps::new(None) };
-    assert_eq!(view(&props).validate(), Ok(()));
-    let mut rt = runtime(&props, Locale::ZhCn);
-    assert!(rt.find(ATTACHMENT_INPUT).is_some() && shown(&rt, &input), "the field shows what was typed");
-    let attach = press(&mut rt, ATTACH).unwrap();
-    assert_eq!(intent_action(&props, attach), Some(FeatureAction::Attach));
-    let last = UiIntent::Choose { listbox: ATTACHED_FILES, index: 10 };
-    assert_eq!(intent_action(&props, last), Some(FeatureAction::RemoveAttachment(10)));
-    let remove = press(&mut rt, &action_list_key(ATTACHED_FILES, 0, "remove")).unwrap();
-    assert_eq!(intent_action(&props, remove), Some(FeatureAction::RemoveAttachment(0)));
-    assert_eq!(intent_action(&props, UiIntent::Choose { listbox: ATTACHED_FILES, index: 11 }), None);
+fn a_shortened_chat_shows_what_was_kept_of_it() {
+    let summary = TimelineItemView::CompactionSummary { summary: text("前面谈了**周报**的三件事") };
+    let begins = TimelineRowView { begins_turn: true, ..row("kept", summary) };
+    let mut rt = runtime(&chat(vec![begins, asked("msg_1", "接着说"), said("answer", "好。")]));
+    assert!(shows(&rt, "上下文已压缩") && !shows(&rt, "三件事"));
+    press(&mut rt, "conversation/item-kept");
+    assert!(shows(&rt, "三件事"));
 }
 
-/// The text of the mounted row that shows `text`, if one does.
-fn shown(rt: &Runtime<Window>, text: &str) -> bool {
-    rt.elements().into_iter().any(|info| info.text.as_deref() == Some(text))
+// ── a long chat ─────────────────────────────────────────────────────────────────────────────
+
+fn turn(number: usize) -> [TimelineRowView; 2] {
+    let id = format!("msg_{number}");
+    let answer = said(&format!("answer_{number}"), &format!("回答 {number}"));
+    [asked(&id, &format!("问题 {number}")), TimelineRowView { message: message(&format!("{id}_a")), ..answer }]
+}
+
+/// A chat of `turns` turns whose window is at `anchor`: the page gets whole turns around that place.
+fn long(turns: usize, anchor: TimelineAnchor) -> ViewProps {
+    let rows: Vec<TimelineRowView> = (0..turns).flat_map(turn).collect();
+    let mut in_view = viewport(rows.len(), anchor);
+    in_view.start -= in_view.start % 2;
+    let newest = Some(format!("msg_{}", turns - 1));
+    ViewProps { total_rows: rows.len(), anchor, first_row: in_view.start, newest, ..chat(rows[in_view].to_vec()) }
+}
+
+#[test]
+fn a_long_chat_is_shown_around_the_place_its_window_is_at() {
+    let pinned = |item| TimelineAnchor::Pinned { item };
+    assert_eq!(viewport(200, TimelineAnchor::FollowTail), 136..200);
+    assert_eq!([100, 5, 199].map(|item| viewport(200, pinned(item))), [76..140, 0..64, 136..200]);
+    assert_eq!(viewport(10, pinned(3)), 0..10, "a short one is shown whole");
+
+    let props = long(100, pinned(100));
+    assert_eq!((props.first_row, props.rows()), (76, 76..140));
+    let around = scroll_intent(&props, choose(TURNS, 3)).unwrap();
+    assert_eq!((around, props.scrolled(around)), (TimelineScroll::Around(3), pinned(82)));
+    assert_eq!(scroll_intent(&props, choose(TURNS, 32)), None, "it has no such turn");
+    let latest = scroll_intent(&props, UiIntent::Command(LATEST_COMMAND)).unwrap();
+    assert_eq!((latest, props.scrolled(latest)), (TimelineScroll::Latest, TimelineAnchor::FollowTail));
+    for scroll in [choose(TURNS, 3), UiIntent::Command(LATEST_COMMAND)] {
+        assert_eq!(intent_action(&props, scroll), None, "where the user scrolls is no action of the page");
+    }
+}
+
+/// Follows what the page asks for as the host does.
+fn follow(rt: &mut Runtime<Window>, props: &mut ViewProps, turns: usize) {
+    for intent in std::mem::take(&mut rt.state.intents) {
+        if let Some(scroll) = scroll_intent(props, intent) {
+            *props = long(turns, props.scrolled(scroll));
+            let page = view(props);
+            rt.update(|window: &mut Window, _| window.page = page);
+        }
+    }
+    rt.frame(1.0 / 60.0);
+}
+
+#[test]
+fn scrolling_reaches_the_first_message_and_one_press_the_last_again() {
+    let turns = 100;
+    let mut props = long(turns, TimelineAnchor::FollowTail);
+    let mut rt = drawn(view(&props), Locale::ZhCn, (900.0, 700.0));
+    let is_seen = |rt: &Runtime<Window>, words: &str| {
+        let [_, top, _, height] = element(rt, LOG).rect;
+        let line = rt.elements().into_iter().find(|info| info.text.as_deref() == Some(words));
+        line.is_some_and(|line| line.rect[1] >= top && line.rect[1] + line.rect[3] <= top + height)
+    };
+    assert!(is_seen(&rt, "回答 99"), "it opens at its end");
+    assert!(find(&rt, &format!("{LOG}:jump")).is_none(), "there is nowhere to jump to");
+    let mut steps = 0;
+    while !is_seen(&rt, "问题 0") {
+        steps += 1;
+        assert!(steps < 400, "the first message is never reached");
+        rt.wheel(450.0, 300.0, 120.0);
+        rt.frame(1.0 / 60.0);
+        follow(&mut rt, &mut props, turns);
+        assert!(props.timeline.len() <= VIEWPORT_ROWS + 1, "the page never has the whole chat");
+    }
+    assert_ne!(props.anchor, TimelineAnchor::FollowTail);
+    press(&mut rt, &format!("{LOG}:jump"));
+    follow(&mut rt, &mut props, turns);
+    settle(&mut rt);
+    assert_eq!(props.anchor, TimelineAnchor::FollowTail);
+    assert!(is_seen(&rt, "回答 99"));
+}
+
+// ── what waits for the user ─────────────────────────────────────────────────────────────────
+
+#[test]
+fn an_approval_stands_over_the_composer_and_holds_nothing_up() {
+    let props = waiting_for_approval();
+    let mut rt = runtime(&props);
+    let bar = element(&rt, APPROVAL);
+    assert_eq!((bar.role, bar.label.as_deref()), ("region", Some("允许这次操作吗？")));
+    assert_eq!(label(&rt, &approval_part_key(APPROVAL, "risk")), "高风险");
+    assert!(shows(&rt, "运行命令") && shows(&rt, "rm -rf build/") && shows(&rt, "本机"));
+    for key in [LOG, COMPOSER, STOP] {
+        let info = element(&rt, key);
+        assert!(!info.inert && !info.disabled, "{key} stays usable while an approval waits");
+    }
+    assert_eq!(element(&rt, COMPOSER).role, "textbox");
+
+    // The rest of the page goes on, and each button of the card means one thing.
+    assert_eq!(intent_action(&props, ENTER), Some(FeatureAction::Send));
+    assert_eq!(does(&mut rt, &props, "conversation/item-made"), Some(FeatureAction::OpenPreview(artifact())));
+    assert_eq!(does(&mut rt, &props, STOP), Some(FeatureAction::Stop));
+    for (part, answer) in [
+        ("allow-once", ApprovalAnswer::AllowOnce),
+        ("allow-always", ApprovalAnswer::AllowAlways),
+        ("deny", ApprovalAnswer::Deny),
+    ] {
+        let wants = does(&mut rt, &props, &approval_part_key(APPROVAL, part));
+        assert_eq!(wants, Some(FeatureAction::AnswerApproval(answer)), "{part}");
+    }
+
+    let once = InlineApprovalView { allow_always: false, ..props.approval.clone().unwrap() };
+    let once = ViewProps { approval: Some(once), ..props };
+    assert!(find(&runtime(&once), &approval_part_key(APPROVAL, "allow-always")).is_none());
+    assert_eq!(intent_action(&once, Command::ApprovalAllowAlways.into()), None);
+}
+
+#[test]
+fn an_approval_says_what_is_to_be_done_and_who_asks() {
+    let about = |subject: Option<ApprovalSubjectView>| {
+        let approval = InlineApprovalView {
+            title: text("安装 excel 1.2.0"),
+            scope_detail: text("会添加两个工具"),
+            risk: RiskClassification::Mid,
+            allow_always: false,
+        };
+        runtime(&ViewProps { approval: Some(approval), approval_subject: subject, ..chat(Vec::new()) })
+    };
+    let subject = |does, target: &str, from| {
+        Some(ApprovalSubjectView { icon: IconName::Globe, does, target: text(target), from })
+    };
+    let here = || AskerView::Own(Message::StepRanHere);
+    let rt = about(None);
+    assert_eq!(label(&rt, APPROVAL), "安装 excel 1.2.0");
+    assert!(shows(&rt, "会添加两个工具"));
+    let rt = about(subject(None, "api.example.com", AskerView::Unknown));
+    assert_eq!(label(&rt, APPROVAL), "批准联网");
+    assert!(shows(&rt, "api.example.com") && shows(&rt, "无法确定发起方"));
+    let rt = about(subject(Some(Message::ApprovalStartsTask), "explore", here()));
+    assert_eq!(label(&rt, APPROVAL), "允许这次操作吗？");
+    assert!(shows(&rt, "派出子任务") && shows(&rt, "交给助手 explore") && shows(&rt, "本机"));
+}
+
+/// A connector may be called like the application, and its tools say of themselves what they like.
+#[test]
+fn what_is_not_ours_says_so_before_its_name() {
+    let from = |from| {
+        let subject = ApprovalSubjectView { from, ..waiting_for_approval().approval_subject.unwrap() };
+        let rt = runtime(&ViewProps { approval_subject: Some(subject), ..waiting_for_approval() });
+        assert_eq!(label(&rt, APPROVAL), "允许这次操作吗？", "the title is ours, whoever asks");
+        label(&rt, "conversation/approval:from")
+    };
+    assert_eq!(from(AskerView::Connector(text("Code Puppy"))), "第三方工具 · Code Puppy");
+    assert_eq!(from(AskerView::ThirdParty), "第三方");
+    assert_eq!(from(AskerView::Own(Message::StepFromCloud)), "Code Puppy 云");
+}
+
+#[test]
+fn what_waits_for_the_running_answer_is_sent_at_once_or_taken_back() {
+    let props = waiting_for_approval();
+    let mut rt = runtime(&props);
+    let item = |id: &str| InboxItemId::new(id).unwrap();
+    assert_eq!(label(&rt, QUEUE), "排队的输入");
+    assert!(shows(&rt, "顺便列出待办") && shows(&rt, "正在插入"), "one of them goes into the answer already");
+    let entry = |index: usize, entry: usize| menu_item_key(&queued_menu_key(QUEUE, index), entry);
+    // One that goes into the answer already has the same two: the press that made it so may have failed half way.
+    let does_each = |rt: &mut Runtime<Window>, props: &ViewProps| {
+        for (index, id) in [(0, "in_1"), (1, "in_2")] {
+            for (at, words, action) in [
+                (0, "立即发送", FeatureAction::SteerQueued(item(id))),
+                (2, "移除", FeatureAction::CancelQueued(item(id))),
+            ] {
+                press(rt, &queued_menu_key(QUEUE, index));
+                assert_eq!(label(rt, &entry(index, at)), words, "{id}");
+                assert_eq!(does(rt, props, &entry(index, at)), Some(action), "{id}");
+            }
+        }
+    };
+    does_each(&mut rt, &props);
+    let clear = press(&mut rt, &format!("{QUEUE}:clear")).unwrap();
+    assert_eq!(page_action(&props, clear), Some(PageAction::ClearQueue), "all of it at once");
+
+    // What a stop left waiting is sent or taken back all the same.
+    let idle = ViewProps { execution: ExecutionView::Idle, approval: None, approval_subject: None, ..props };
+    does_each(&mut runtime(&idle), &idle);
+    assert_eq!(intent_action(&idle, choose(QUEUE, 5)), None);
+}
+
+#[test]
+fn a_chat_that_was_taken_back_says_what_is_discarded_and_goes_forward_again() {
+    let checkpoint =
+        CheckpointView { discards: Some(2), detail: Some(text("下次发送会丢弃之后的 2 条消息")) };
+    let props = ViewProps { checkpoint: Some(checkpoint), ..chat(answered()) };
+    let mut rt = runtime(&props);
+    assert!(shows(&rt, "已回退到检查点") && shows(&rt, "下次发送会丢弃之后的 2 条消息"));
+    let undo = press(&mut rt, UNDO_EDIT).unwrap();
+    assert_eq!(intent_action(&props, undo), Some(FeatureAction::UndoEdit));
+    let moving = ViewProps { moving: true, ..props.clone() };
+    assert!(element(&runtime(&moving), UNDO_EDIT).disabled);
+    assert_eq!(intent_action(&moving, undo), None);
+    assert_eq!(intent_action(&ViewProps { checkpoint: None, ..props }, undo), None);
+}
+
+// ── the composer ────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn the_round_button_sends_and_ends_the_answer_while_one_is_written() {
+    let props = typed("再短一点");
+    let mut rt = runtime(&props);
+    assert_eq!(does(&mut rt, &props, SEND), Some(FeatureAction::Send));
+    assert!(find(&rt, STOP).is_none());
+    let empty = typed("  ");
+    assert!(element(&runtime(&empty), SEND).disabled);
+    assert_eq!((intent_action(&empty, ENTER), intent_action(&empty, HALT)), (None, None));
+
+    // While an answer is written Return still sends; how is the user's choice.
+    let running = ViewProps { execution: ExecutionView::Running, ..props.clone() };
+    let mut rt = runtime(&running);
+    assert!(find(&rt, SEND).is_none());
+    assert_eq!(does(&mut rt, &running, STOP), Some(FeatureAction::Stop));
+    let by_name = |props: &ViewProps| {
+        [ENTER, Command::ConversationSendQueue.into(), Command::ConversationSendSteer.into()]
+            .map(|intent| intent_action(props, intent))
+    };
+    let (queue, steer) = (PromptDelivery::Queue, PromptDelivery::Steer);
+    let with = |delivery| Some(FeatureAction::SendWith(delivery));
+    assert_eq!(by_name(&running), [Some(FeatureAction::Send), with(queue), with(steer)]);
+    assert_eq!(by_name(&props), [Some(FeatureAction::Send), None, None], "there is no answer it could go into");
+
+    let stopping = ViewProps { execution: ExecutionView::Stopping, ..props };
+    let rt = runtime(&stopping);
+    assert_eq!((label(&rt, STOP).as_str(), element(&rt, STOP).disabled), ("正在停止", true));
+    assert_eq!(intent_action(&stopping, HALT), None);
+}
+
+#[test]
+fn a_message_that_waits_says_for_what_and_can_be_taken_back() {
+    assert!(find(&runtime(&typed("hi")), HELD).is_none());
+    let catalog = I18nCatalog::new(Locale::ZhCn);
+    let follows = catalog.text(Message::ConversationFollows);
+    for (submission, why) in
+        [(SubmissionState::Held, "引擎正在启动，就绪后自动发送"), (SubmissionState::Follows, follows)]
+    {
+        let held = ViewProps { submission, ..typed("hi") };
+        let mut rt = runtime(&held);
+        assert!(element(&rt, HELD).role == "status" && shows(&rt, why), "{submission:?}");
+        assert_eq!(does(&mut rt, &held, STOP), Some(FeatureAction::Stop));
+        // What was typed since is sent like any other message.
+        assert_eq!(intent_action(&held, ENTER), Some(FeatureAction::Send));
+        let emptied = ViewProps { draft: String::new(), ..held };
+        assert_eq!(intent_action(&emptied, ENTER), None);
+        assert_eq!(intent_action(&emptied, HALT), Some(FeatureAction::Stop), "also with nothing left in the composer");
+    }
 }
 
 #[test]
 fn a_definite_refusal_says_so_and_lets_the_draft_be_edited_and_sent_again() {
-    let refused =
-        ViewProps { submission: SubmissionState::Refused, draft: String::from("再试一次"), ..ViewProps::new(None) };
-    let mut rt = runtime(&refused, Locale::ZhCn);
-    let alert = element(&rt, "conversation/rejected");
-    assert_eq!(
-        (alert.role, alert.label.as_deref()),
-        ("alert", Some("这条消息没有发送，草稿已保留，可以修改后重新发送"))
-    );
-    for key in ["conversation/composer", "conversation/send"] {
-        let info = element(&rt, key);
-        assert!(!info.inert && !info.disabled, "{key} stays usable after a definite refusal");
+    let refused = ViewProps { submission: SubmissionState::Refused, ..typed("再试一次") };
+    let mut rt = runtime(&refused);
+    assert_eq!(element(&rt, REJECTED).role, "alert");
+    assert!(shows(&rt, "这条消息没有发送，草稿已保留，可以修改后重新发送"));
+    assert!(!element(&rt, COMPOSER).disabled && shows(&rt, "再试一次"));
+    assert_eq!(does(&mut rt, &refused, SEND), Some(FeatureAction::Send));
+    // So is an edited one, while an answer is written too.
+    let edited = ViewProps { draft: text("改过的问题"), execution: ExecutionView::Running, ..refused.clone() };
+    assert_eq!(intent_action(&edited, ENTER), Some(FeatureAction::Send));
+    let empty = ViewProps { draft: text("  "), ..refused };
+    assert_eq!(intent_action(&empty, ENTER), None);
+}
+
+#[test]
+fn an_unconfirmed_send_is_only_checked_while_the_draft_stays_editable() {
+    let props = ViewProps { submission: SubmissionState::Reconciling, locale: Locale::EnUs, ..typed("hi") };
+    let mut rt = runtime(&props);
+    assert!(!element(&rt, COMPOSER).disabled && shows(&rt, "hi"), "the draft stays editable");
+    assert_eq!((label(&rt, SEND).as_str(), element(&rt, SEND).disabled), ("Checking", true));
+    assert!(find(&rt, REJECTED).is_none(), "an unconfirmed send is not called refused");
+    assert!(find(&rt, RECONCILING).is_some());
+    assert_eq!(intent_action(&props, ENTER), None, "nothing is sent twice");
+    assert_eq!(does(&mut rt, &props, "conversation/reconcile"), Some(FeatureAction::ReconcileNow));
+    assert_eq!(intent_action(&typed("hi"), Command::ConversationReconcile.into()), None);
+}
+
+#[test]
+fn the_composer_shows_what_is_composed_and_says_what_it_waits_for() {
+    let name = |props: &ViewProps| element(&runtime(props), COMPOSER).accessible_name.unwrap();
+    let props = waiting_for_approval();
+    let composer = view(&props).component::<codepuppy_ui::components::ComposerSurface>(COMPOSER).cloned().unwrap();
+    assert_eq!((composer.value.as_str(), composer.preedit.as_deref()), ("再加一张图表", Some("tu")));
+    let catalog = I18nCatalog::new(Locale::ZhCn);
+    assert_eq!(name(&props), catalog.text(Message::ComposerPlaceholderDecision));
+    let running = ViewProps { execution: ExecutionView::Running, ..chat(answered()) };
+    assert_eq!(name(&running), "继续输入…");
+    let plans = ViewProps { plan: PlanView { is_on: true, locked: None }, ..chat(answered()) };
+    assert_eq!(name(&plans), catalog.text(Message::ComposerPlaceholderPlan));
+    assert_eq!(name(&chat(answered())), catalog.text(Message::ConversationComposerPlaceholder));
+}
+
+#[test]
+fn every_attached_file_stands_in_the_composer_and_can_be_taken_away() {
+    let props = waiting_for_approval();
+    let mut rt = runtime(&props);
+    let file = |index: usize| format!("{ATTACHED_FILES}#{index}");
+    assert_eq!([0, 1].map(|index| label(&rt, &file(index))), ["访谈.mp3", "数据.csv"].map(text));
+    assert!(shows(&rt, "正在生成文字稿…"));
+    let remove = format!("{}:remove", file(1));
+    assert_eq!(label(&rt, &remove), "移除附件 数据.csv");
+    assert_eq!(does(&mut rt, &props, &remove), Some(FeatureAction::RemoveAttachment(1)));
+    assert_eq!(intent_action(&props, choose(ATTACHED_FILES, 2)), None);
+
+    // However many there are, each has its button. One whose words could not be written is sent as it is.
+    let many =
+        (0..11).map(|index| AttachmentChipView { name: format!("录音{index}.mp3"), status: ChipStatus::Reading });
+    let failed = AttachmentChipView { name: text("录音.m4a"), status: ChipStatus::TranscriptFailed };
+    let many = ViewProps { attachments: many.chain([failed]).collect(), ..chat(answered()) };
+    let rt = runtime(&many);
+    assert!(find(&rt, &format!("{}:remove", file(11))).is_some());
+    assert!(shows(&rt, I18nCatalog::new(Locale::ZhCn).text(Message::ConversationTranscriptFailed)));
+    assert_eq!(intent_action(&many, choose(ATTACHED_FILES, 11)), Some(FeatureAction::RemoveAttachment(11)));
+
+    // What was written on lines of the changes stands under them, and leads there.
+    let comment = |id, name: &str, is_outdated| CommentChipView { id: CommentId(id), name: text(name), is_outdated };
+    let comments = vec![comment(4, "a.rs:1 · \"少了一句\"", false), comment(7, "b.rs:2 · \"改掉\"", true)];
+    let noted = ViewProps { comments, ..props };
+    let mut rt = runtime(&noted);
+    let list = element(&rt, "conversation/composer:comments");
+    assert_eq!((list.role, list.label.as_deref()), ("list", Some("2 条审查评论")));
+    let [above, under] = [element(&rt, &file(0)), element(&rt, COMPOSER)].map(|info| info.rect);
+    assert!(above[1] + above[3] < list.rect[1] && list.rect[1] + list.rect[3] <= under[1], "{:?}", list.rect);
+    assert!(shows(&rt, "旧版本"), "of the second one");
+    assert_eq!(label(&rt, &format!("{COMMENTS}-1:remove")), "删除评论 b.rs:2 · \"改掉\"");
+    let asked = [
+        ("0:open", FeatureAction::ShowComment(CommentId(4))),
+        ("1:remove", FeatureAction::RemoveComment(CommentId(7))),
+    ];
+    for (part, asked) in asked {
+        assert_eq!(does(&mut rt, &noted, &format!("{COMMENTS}-{part}")), Some(asked));
     }
-    // Sending the same draft again asks for a send.
-    let send = press(&mut rt, "conversation/send").unwrap();
-    assert_eq!(intent_action(&refused, send), Some(FeatureAction::Send));
-    // So does sending an edited draft, while a turn runs too.
-    let edited =
-        ViewProps { draft: String::from("改过的问题"), execution: ExecutionView::Running, ..refused.clone() };
-    assert_eq!(intent_action(&edited, UiIntent::Command("conversation.send")), Some(FeatureAction::Send));
-    assert_eq!(
-        intent_action(&edited, UiIntent::Command("conversation.send-queue")),
-        Some(FeatureAction::SendWith(PromptDelivery::Queue))
-    );
-    // An empty draft has nothing to send.
-    let empty = ViewProps { draft: String::from("  "), ..refused };
-    assert!(matches!(view(&empty).find("conversation/send"), Some(Node::Button { enabled: false, .. })));
-    assert_eq!(intent_action(&empty, UiIntent::Command("conversation.send")), None);
-    assert_eq!(view(&empty).validate(), Ok(()));
+
+    let mut rt = runtime(&chat(answered()));
+    press(&mut rt, ADD);
+    let files = press(&mut rt, &format!("{ADD_ROWS}#0")).unwrap();
+    assert_eq!(intent_action(&chat(answered()), files), Some(FeatureAction::ChooseFiles));
+    let more = [press(&mut rt, NAME_FILES), press(&mut rt, PLUGINS)];
+    let more = more.map(|press| page_action(&chat(answered()), press.unwrap()));
+    assert_eq!(more, [Some(PageAction::NameFiles), Some(PageAction::OpenPlugins)]);
 }
 
 #[test]
-fn an_unconfirmed_send_is_only_reconciled_while_the_draft_stays_editable() {
-    let props =
-        ViewProps { submission: SubmissionState::Reconciling, draft: String::from("hi"), ..ViewProps::new(None) };
-    let rt = runtime(&props, Locale::EnUs);
-    let composer = element(&rt, "conversation/composer");
-    assert!(!composer.inert && !composer.disabled, "the draft stays editable");
-    assert!(element(&rt, "conversation/send").disabled, "nothing is resent automatically");
-    assert!(rt.find("conversation/rejected").is_none(), "an unconfirmed send is not called refused");
-    assert_eq!(intent_action(&props, UiIntent::Command("conversation.send")), None);
-    assert_eq!(intent_action(&props, UiIntent::Command("conversation.reconcile")), Some(FeatureAction::ReconcileNow));
-}
-
-#[test]
-fn history_controls_reach_the_first_message_and_return_to_the_latest() {
-    let many: Vec<TimelineItemView> =
-        (1..=40).map(|number| said(&format!("msg_{number}"), &format!("消息 {number}"))).collect();
-    let mut props = page(many.clone(), TimelineAnchor::FollowTail);
-    assert_eq!((props.viewport_start(), props.following_tail()), (16, true));
-    let mut rt = runtime(&props, Locale::ZhCn);
-    let history = element(&rt, "conversation/history");
-    assert_eq!((history.role, history.label.as_deref()), ("listbox", Some("浏览对话记录")));
-    assert!(shown(&rt, "消息 40") && !shown(&rt, "消息 1"));
-    // At the tail only "earlier" moves the window.
-    assert!(!element(&rt, "conversation/history-older").disabled);
-    assert!(
-        element(&rt, "conversation/history-newer").disabled && element(&rt, "conversation/history-latest").disabled
-    );
-
-    // Two presses of "earlier" reach the first message.
-    for expected_start in [4, 0] {
-        let intent = press(&mut rt, "conversation/history-older").unwrap();
-        assert_eq!(intent_action(&props, intent), None, "moving the window is not a page action");
-        let scroll = scroll_intent(&props, intent).unwrap();
-        assert_eq!(scroll, TimelineScroll::Older);
-        props = page(many.clone(), props.scrolled(scroll));
-        assert_eq!((props.viewport_start(), props.following_tail()), (expected_start, false));
-        rt = runtime(&props, Locale::ZhCn);
-    }
-    assert!(shown(&rt, "消息 1") && !shown(&rt, "消息 40"));
-    assert!(element(&rt, "conversation/history-older").disabled, "nothing is earlier than the first message");
-    assert_eq!(scroll_intent(&props, UiIntent::Choose { listbox: "conversation/history", index: 0 }), None);
-
-    // "Later" moves back half a window; "latest" follows the newest message again.
-    let intent = press(&mut rt, "conversation/history-newer").unwrap();
-    props = page(many.clone(), props.scrolled(scroll_intent(&props, intent).unwrap()));
-    assert_eq!(props.viewport_start(), 12);
-    rt = runtime(&props, Locale::ZhCn);
-    let intent = press(&mut rt, "conversation/history-latest").unwrap();
-    assert_eq!(scroll_intent(&props, intent), Some(TimelineScroll::Latest));
-    props = page(many, props.scrolled(TimelineScroll::Latest));
-    assert_eq!((props.anchor, props.viewport_start()), (TimelineAnchor::FollowTail, 16));
-    let rt = runtime(&props, Locale::ZhCn);
-    assert!(shown(&rt, "消息 40"));
-    assert!(element(&rt, "conversation/history-latest").disabled);
-}
-
-#[test]
-fn history_controls_show_only_when_there_is_somewhere_to_go() {
-    let short = page(timeline(false), TimelineAnchor::FollowTail);
-    assert!(view(&short).find("conversation/history").is_none(), "one window holds the whole conversation");
-    assert_eq!(scroll_intent(&short, UiIntent::Choose { listbox: "conversation/history", index: 2 }), None);
-    // A window pinned away from the tail can always return to it.
-    let pinned = ViewProps { anchor: TimelineAnchor::Pinned { item: 0 }, ..short };
-    assert!(view(&pinned).find("conversation/history").is_some());
-    assert_eq!(
-        scroll_intent(&pinned, UiIntent::Choose { listbox: "conversation/history", index: 2 }),
-        Some(TimelineScroll::Latest)
-    );
-    for locale in Locale::ALL {
-        assert_eq!(I18nCatalog::new(locale).missing_keys(&view(&pinned)), Vec::<&str>::new(), "{locale:?}");
-    }
-}
-
-#[test]
-fn the_tier_of_the_chat_shows_by_the_composer_and_another_can_be_picked() {
-    let closed = ViewProps::new(None);
-    let mut rt = runtime(&closed, Locale::ZhCn);
-    assert_eq!(element(&rt, TIER_BADGE).label.as_deref(), Some("自动"), "a new chat is automatic");
-    assert!(rt.find(TIERS).is_none());
-    let pressed = press(&mut rt, TIER_BUTTON).unwrap();
-    assert_eq!(intent_action(&closed, pressed), Some(FeatureAction::ToggleTiers));
+fn the_tier_of_the_chat_stands_in_the_composer_and_another_can_be_picked() {
+    let closed = chat(answered());
+    let mut rt = runtime(&closed);
+    assert!(shows(&rt, "自动"), "a new chat is automatic");
+    assert_eq!(does(&mut rt, &closed, TIER_BUTTON), Some(FeatureAction::ToggleTiers));
+    assert!(find(&rt, TIERS).is_none(), "the page opens it");
 
     let open = ViewProps { choosing_tier: true, tier: Some(PermissionTier::Ask), ..closed.clone() };
-    let Some(Node::Listbox { choices, .. }) = view(&open).find(TIERS).cloned() else { panic!("no tiers") };
-    let selected: Vec<bool> = choices.iter().map(|choice| choice.selected).collect();
-    assert_eq!(selected, [false, true, false, false]);
-    let rt = runtime(&open, Locale::ZhCn);
-    for text in ["只读", "请求审批", "自动", "全部批准（无沙盒）"] {
-        assert!(shown(&rt, text), "{text}");
+    let mut rt = runtime(&open);
+    let rows = [0, 1, 2, 3].map(|index| read(&rt, &format!("{TIERS}#{index}")));
+    let names = rows.each_ref().map(|row| row.label().unwrap());
+    assert_eq!(names, ["只读", "请求审批", "自动（项目内沙盒）", "全部批准"]);
+    let held = rows.each_ref().map(|row| format!("{:?}", row.toggled()));
+    assert_eq!(held, ["Some(False)", "Some(True)", "Some(False)", "Some(False)"]);
+    let hints =
+        PermissionTier::ALL.map(|tier| I18nCatalog::new(Locale::ZhCn).text(Message::permission_tier_hint(tier)));
+    assert_eq!(rows.each_ref().map(|row| row.description().unwrap()), hints, "each says what it does");
+    for (index, tier) in PermissionTier::ALL.into_iter().enumerate().take(3) {
+        assert_eq!(does(&mut rt, &open, &format!("{TIERS}#{index}")), Some(FeatureAction::SelectTier(tier)));
     }
-    assert!(shown(&rt, "只看文件，不改文件、不运行命令。"), "each tier says what it does");
-    assert!(shown(&rt, "命令和文件修改直接执行、可能联网，不再询问。"));
-    for (index, tier) in PermissionTier::ALL.into_iter().enumerate() {
-        let pick = UiIntent::Choose { listbox: TIERS, index };
-        assert_eq!(intent_action(&open, pick), Some(FeatureAction::SelectTier(tier)));
-        assert_eq!(intent_action(&closed, pick), None, "nothing to pick from while it is closed");
-    }
-    assert_eq!(intent_action(&open, UiIntent::Choose { listbox: TIERS, index: 4 }), None);
 
-    let unknown = view(&ViewProps { tier: None, choosing_tier: true, ..closed });
-    assert!(unknown.find(TIER_BADGE).is_none(), "a tier nobody knows is not made up");
-    let Some(Node::Listbox { choices, .. }) = unknown.find(TIERS) else { panic!("no tiers") };
-    assert!(choices.iter().all(|choice| !choice.selected && choice.enabled));
+    // Everything is allowed only after the question about it.
+    let all = FeatureAction::SelectTier(PermissionTier::FullUnsandboxed);
+    assert_eq!(does(&mut rt, &open, &format!("{TIERS}#3")), Some(FeatureAction::ToggleTiers));
+    assert_eq!(read(&rt, TIER_ASK).role(), A11yRole::AlertDialog);
+    assert_eq!(does(&mut rt, &open, &format!("{TIER_ASK}:confirm")), Some(all));
+    assert!(find(&rt, TIER_ASK).is_none());
+    assert_eq!(intent_action(&open, choose(TIERS, 4)), None);
+
+    // A tier nobody knows is not made up.
+    let unknown = ViewProps { tier: None, choosing_tier: true, ..closed };
+    assert!(find(&runtime(&unknown), TIER_BUTTON).is_none());
 }
 
 #[test]
 fn a_system_without_a_sandbox_is_said_to_have_none_and_every_tier_stays_to_be_picked() {
-    let confined = ViewProps { choosing_tier: true, ..ViewProps::new(None) };
-    assert!(view(&confined).find(NO_OS_SANDBOX).is_none());
+    let confined = ViewProps { choosing_tier: true, ..chat(answered()) };
+    assert!(find(&runtime(&confined), NO_OS_SANDBOX).is_none());
     let open = ViewProps { os_sandbox: false, ..confined };
-    let tree = view(&open);
-    let said = Some(&Node::Notice { key: NO_OS_SANDBOX, message: Message::PermissionNoOsSandbox.key() });
-    assert_eq!(tree.find(NO_OS_SANDBOX), said);
-    let Some(Node::Listbox { choices, .. }) = tree.find(TIERS) else { panic!("no tiers") };
-    assert_eq!(choices.iter().filter(|choice| choice.enabled).count(), 4);
-    assert_eq!(view(&ViewProps { choosing_tier: false, ..open }).find(NO_OS_SANDBOX), said);
+    let rt = runtime(&open);
+    assert!(shows(&rt, I18nCatalog::new(Locale::ZhCn).text(Message::PermissionNoOsSandbox)));
+    let rows = [0, 1, 2, 3].map(|index| read(&rt, &format!("{TIERS}#{index}")));
+    assert!(rows.iter().all(|row| !row.is_disabled()));
+    assert_eq!(rows[2].label(), Some("自动"), "what confines nothing is not called a sandbox");
 }
 
 #[test]
-fn a_card_that_folds_opens_and_closes_and_the_others_always_say_what_they_did() {
-    let calls = ["call_1", "call_2", "call_3"];
-    let cards = calls.into_iter().zip([Some(false), Some(true), None]);
-    let props = page(cards.map(|(call, expanded)| command_card(call, expanded)).collect(), TimelineAnchor::FollowTail);
-    let tree = view(&props);
-    let details: Vec<bool> = (0..3).map(|row| tree.find(slot(row).detail).is_some()).collect();
-    assert_eq!(details, [false, true, true]);
-    let mut rt = runtime(&props, Locale::ZhCn);
-    assert!(shown(&rt, "运行命令") && shown(&rt, "打开") && shown(&rt, "收起"));
-    for (row, call) in calls.into_iter().enumerate().take(2) {
-        let pressed = press(&mut rt, &action_list_key(slot(row).actions, 0, "fold")).unwrap();
-        let card = PartId::new(call).unwrap();
-        assert_eq!(intent_action(&props, pressed), Some(FeatureAction::ToggleToolCard(card)));
+fn plans_are_made_in_a_mode_that_is_left_where_it_is_shown() {
+    let off = chat(answered());
+    let mut rt = runtime(&off);
+    assert!(find(&rt, PLAN).is_none());
+    press(&mut rt, ADD);
+    let toggle = press(&mut rt, &format!("{ADD_ROWS}#1")).unwrap();
+    assert_eq!(page_action(&off, toggle), Some(PageAction::TogglePlan));
+    let on = ViewProps { plan: PlanView { is_on: true, locked: None }, ..off.clone() };
+    let mut rt = runtime(&on);
+    let leave = press(&mut rt, PLAN).unwrap();
+    assert_eq!(page_action(&on, leave), Some(PageAction::TogglePlan));
+
+    // A tier with an agent of its own does not let it be turned on, and says why.
+    let locked = ViewProps {
+        plan: PlanView { is_on: false, locked: Some(text("只读权限档固定使用它自己的 Agent")) },
+        ..off
+    };
+    let mut rt = runtime(&locked);
+    press(&mut rt, ADD);
+    assert!(read(&rt, &format!("{ADD_ROWS}#1")).is_disabled() && shows(&rt, "只读权限档固定使用它自己的 Agent"));
+    assert_eq!(page_action(&locked, toggle), None);
+}
+
+#[test]
+fn a_narrow_composer_has_one_menu_for_what_has_no_room() {
+    let models = ModelsView {
+        chosen: Some(model(ModelSource::Platform, "flash", None)),
+        efforts: efforts(),
+        ..ModelsView::default()
+    };
+    let props = ViewProps { models, ..chat(answered()) };
+    let more = "conversation/more";
+    let rt = runtime(&props);
+    assert!(find(&rt, more).is_none() && find(&rt, TIER_BUTTON).is_some() && find(&rt, EFFORT).is_some());
+    let mut rt = drawn(view(&props), Locale::ZhCn, (440.0, 1500.0));
+    assert!(find(&rt, TIER_BUTTON).is_none() && find(&rt, EFFORT).is_none());
+    assert!(label(&rt, more).contains("自动"), "it says what holds: {}", label(&rt, more));
+
+    let entry = |rt: &Runtime<Window>, words: &str| {
+        let is_it = |info: &ElementInfo| {
+            info.label.as_deref() == Some(words) && info.key.as_deref().is_some_and(|key| key.contains("more:popup#"))
+        };
+        rt.elements().into_iter().find(is_it).and_then(|info| info.key).unwrap_or_else(|| panic!("no {words}"))
+    };
+    press(&mut rt, more);
+    let read_only = entry(&rt, "只读");
+    assert_eq!(does(&mut rt, &props, &read_only), Some(FeatureAction::SelectTier(PermissionTier::ReadOnly)));
+    press(&mut rt, more);
+    let high = entry(&rt, "high");
+    let picked = press(&mut rt, &high).unwrap();
+    assert_eq!(page_action(&props, picked), Some(PageAction::SelectEffort(Some(efforts()[1].clone()))));
+    press(&mut rt, more);
+    let all = entry(&rt, "全部批准");
+    assert_eq!(press(&mut rt, &all), None, "it asks first here too");
+    assert!(find(&rt, TIER_ASK).is_some());
+}
+
+// ── the model ───────────────────────────────────────────────────────────────────────────────
+
+fn models_open() -> ModelsView {
+    let provider = |id: &str, model: Option<&str>| {
+        let (name, id) = (format!("商家 {id}"), ProviderId::new(id).unwrap());
+        ModelRowView::NeedsKey(ProviderView { id, name, vendor: None, model: model.map(text) })
+    };
+    let list = ModelListView {
+        query: String::new(),
+        // Not in the order of the list: that is the page's.
+        rows: vec![
+            ModelRowView::Model(model(ModelSource::Byok, "own", Some(SelectedInvalidReason::ProviderGone))),
+            provider("zhipuai", Some("glm-5.3")),
+            provider("moonshot", None),
+            ModelRowView::Model(model(ModelSource::Platform, "flash", None)),
+            ModelRowView::Model(model(ModelSource::Platform, "max", Some(SelectedInvalidReason::NeedsCredit))),
+        ],
+        needs_login: true,
+    };
+    let chosen = Some(model(ModelSource::Platform, "flash", None));
+    ModelsView { chosen, efforts: efforts(), list: Some(list), ..ModelsView::default() }
+}
+
+#[test]
+fn the_model_of_the_next_message_is_chosen_in_the_composer() {
+    let closed = ViewProps { models: ModelsView { list: None, ..models_open() }, ..chat(answered()) };
+    let mut rt = runtime(&closed);
+    assert!(shows(&rt, "模型 flash"));
+    let toggle = press(&mut rt, MODEL_BUTTON).unwrap();
+    assert_eq!(page_action(&closed, toggle), Some(PageAction::ToggleModels));
+    assert_eq!(page_action(&closed, choose(MODELS, 0)), None, "there is no list to choose from");
+
+    let open = ViewProps { models: models_open(), ..closed };
+    let mut rt = runtime(&open);
+    assert_eq!(read(&rt, MODEL_SEARCH).label(), Some("搜索模型"));
+    let rows = [0, 1, 2, 3, 4].map(|index| read(&rt, &format!("{MODELS}#{index}")));
+    let said = rows.each_ref().map(|row| row.label().unwrap());
+    let names = ["模型 flash", "模型 max", "模型 own", "商家 zhipuai", "商家 moonshot"];
+    assert!(said.iter().zip(names).all(|(said, name)| said.starts_with(name)), "{said:?}");
+    assert!(said[1].contains("余额不足") && said[2].contains("当前不可用") && said[3].contains("填写 API 密钥后可用"));
+    assert!(shows(&rt, "glm-5.3 · 商家 zhipuai"));
+    assert_eq!(said[4], "商家 moonshot,填写 API 密钥后可用", "none of its models is known");
+    assert_eq!(rows.each_ref().map(|row| row.is_disabled()), [false, false, true, false, false]);
+
+    let wants = [0, 1, 3].map(|index| {
+        let pressed = press(&mut rt, &format!("{MODELS}#{index}")).unwrap();
+        page_action(&open, pressed).unwrap()
+    });
+    let flash = PageAction::SelectModel(model(ModelSource::Platform, "flash", None).key);
+    let key = PageAction::EnterKey(ProviderId::new("zhipuai").unwrap());
+    assert_eq!(wants, [flash, PageAction::OpenAccount, key]);
+    let sign_in = press(&mut rt, "conversation/models-sign-in").unwrap();
+    assert_eq!(page_action(&open, sign_in), Some(PageAction::SignIn));
+    let add = press(&mut rt, "conversation/models-more#0").unwrap();
+    assert_eq!(page_action(&open, add), Some(PageAction::AddProvider));
+    // What the reason is about cannot be chosen past it.
+    assert_eq!((page_action(&open, choose(MODELS, 1)), page_action(&open, choose(MODELS, 9))), (None, None));
+}
+
+#[test]
+fn how_much_a_model_thinks_is_chosen_from_what_it_can_be_told() {
+    let props = ViewProps { models: ModelsView { list: None, ..models_open() }, ..chat(answered()) };
+    let mut rt = runtime(&props);
+    press(&mut rt, EFFORT);
+    let rows = [0, 1, 2].map(|index| read(&rt, &format!("{EFFORTS}#{index}")));
+    assert_eq!(rows.each_ref().map(|row| row.label().unwrap()), ["默认", "low", "high"]);
+    assert_eq!(format!("{:?}", rows[0].toggled()), "Some(True)");
+    let high = press(&mut rt, &format!("{EFFORTS}#2")).unwrap();
+    assert_eq!(page_action(&props, high), Some(PageAction::SelectEffort(Some(efforts()[1].clone()))));
+    assert_eq!(page_action(&props, choose(EFFORTS, 0)), Some(PageAction::SelectEffort(None)));
+    assert_eq!(page_action(&props, choose(EFFORTS, 3)), None);
+
+    // One that cannot be told says so and offers nothing.
+    let fixed = ViewProps { models: ModelsView { efforts: Vec::new(), list: None, ..models_open() }, ..props };
+    let mut rt = runtime(&fixed);
+    press(&mut rt, EFFORT);
+    assert!(find(&rt, &format!("{EFFORTS}#0")).is_none());
+    assert!(find(&rt, &popup_key(EFFORT)).is_some(), "why is said there");
+    assert_eq!(page_action(&fixed, choose(EFFORTS, 0)), None);
+}
+
+// ── the list of a typed sign ────────────────────────────────────────────────────────────────
+
+fn offers() -> OffersView {
+    let line = |name: &str, tag: Option<Message>, enabled| OfferLineView {
+        icon: OfferIcon::Command,
+        look: OfferLook::Name,
+        name: text(name),
+        detail: text("说明"),
+        tag,
+        is_own: false,
+        enabled,
+    };
+    let group = |title, lines| OfferGroupView { title: Some(title), hint: None, lines };
+    let files = group(Message::ComposerGroupFiles, Vec::new());
+    let add = OfferLineView { icon: OfferIcon::Attach, ..line("添加附件", None, true) };
+    OffersView {
+        are_mentions: false,
+        groups: vec![
+            group(Message::ComposerGroupAdd, vec![add, line("计划模式", None, false)]),
+            OfferGroupView { hint: Some(Message::ComposerSearchFiles), ..files },
+            group(Message::ComposerGroupExtensions, vec![line("扩展市场…", Some(Message::ComposerFromBuiltin), true)]),
+        ],
+        marked: 2,
     }
-    let pick = UiIntent::Choose { listbox: slot(2).actions, index: 0 };
-    assert_eq!(intent_action(&props, pick), None);
 }
 
-// ── past chats ──────────────────────────────────────────────────────────────────────────────
+/// The lines count through all the groups, and one that cannot be picked is not.
+#[test]
+fn the_open_list_is_picked_from_by_its_place() {
+    let props = ViewProps { offers: Some(offers()), ..typed("/") };
+    let mut rt = runtime(&props);
+    let marked = format!("{OFFERS}#2");
+    assert!(label(&rt, &marked).starts_with("扩展市场…") && shows(&rt, "内置"));
+    assert!(shows(&rt, "↵"), "the key that adds a file");
+    assert_eq!(read(&rt, &marked).is_selected(), Some(true));
+    assert!(shows(&rt, I18nCatalog::new(Locale::ZhCn).text(Message::ComposerSearchFiles)));
+    assert_eq!(does(&mut rt, &props, &marked), Some(FeatureAction::PickOffer(2)));
+    let picks = [0, 1, 3].map(|index| intent_action(&props, choose(OFFERS, index)));
+    assert_eq!(picks, [Some(FeatureAction::PickOffer(0)), None, None]);
+
+    let nothing = OffersView { are_mentions: true, groups: Vec::new(), marked: 0 };
+    let nothing = ViewProps { offers: Some(nothing), ..typed("@zzz") };
+    assert!(shows(&runtime(&nothing), "无匹配"));
+    assert_eq!(intent_action(&nothing, choose(OFFERS, 0)), None);
+    assert!(find(&runtime(&typed("hi")), OFFERS).is_none());
+}
+
+// ── the chat as a whole ─────────────────────────────────────────────────────────────────────
+
+/// A chat whose context and figures are open.
+fn whole() -> ViewProps {
+    let part = |name, tokens: u64, amount: &str| ContextPartView { name, tokens, amount: text(amount) };
+    let rules = ContextSourceView {
+        icon: IconName::FileText,
+        name: text("AGENTS.md"),
+        kind: Message::ContextRule,
+        amount: Some(text("500")),
+    };
+    let detail = ContextDetailView {
+        parts: vec![part(Message::ContextRules, 1_500, "1,500"), part(Message::ContextConversation, 32_000, "3.2 万")],
+        left: Some(part(Message::ContextLeft, 166_500, "16.7 万")),
+        sources: vec![rules],
+        can_compact: false,
+    };
+    let context =
+        ContextView { percent: Some(17), amount: text("已用 3.4 万 / 共 20.0 万"), detail: Some(detail) };
+    let info = ChatInfoView { figures: Some(Err(Message::ChatInfoGone)), exporting: true, exported: None };
+    ViewProps { context: Some(context), info: Some(info), ..chat(answered()) }
+}
 
 #[test]
-fn a_new_chat_and_every_past_one_is_a_press_away() {
-    let id = |id: &str| SessionId::new(id).unwrap();
-    let closed = ViewProps::new(Some(id("ses_1")));
-    let mut rt = runtime(&closed, Locale::ZhCn);
-    assert!(shown(&rt, "新建对话") && shown(&rt, "历史对话") && rt.find(CHAT_SEARCH).is_none());
-    let new = press(&mut rt, NEW_CHAT).unwrap();
-    assert_eq!(intent_action(&closed, new), Some(FeatureAction::NewChat));
-    let toggle = press(&mut rt, CHATS_BUTTON).unwrap();
-    assert_eq!(intent_action(&closed, toggle), Some(FeatureAction::ToggleChats));
+fn how_full_the_context_is_stands_in_the_composer_and_with_what_behind_it() {
+    let nothing = chat(answered());
+    let open = UiIntent::Command(CONTEXT_COMMAND);
+    assert!(find(&runtime(&nothing), CONTEXT_BUTTON).is_none());
+    assert_eq!(intent_action(&nothing, open), None);
 
-    let chats = vec![
-        ChatView { session: id("ses_2"), title: String::from("把定价表改成从配置读取") },
-        ChatView { session: id("ses_1"), title: String::from("整理会议纪要") },
-    ];
-    let open = ViewProps { chats: Some(chats), chat_query: String::from("表"), ..closed.clone() };
-    let mut rt = runtime(&open, Locale::ZhCn);
-    assert!(shown(&rt, "把定价表改成从配置读取") && shown(&rt, "整理会议纪要"));
-    let first = press(&mut rt, &action_list_key(CHATS, 0, "open")).unwrap();
-    assert_eq!(intent_action(&open, first), Some(FeatureAction::OpenChat(id("ses_2"))));
-    let pick = |index| UiIntent::Choose { listbox: CHATS, index };
-    assert_eq!(intent_action(&open, pick(1)), Some(FeatureAction::OpenChat(id("ses_1"))));
-    assert_eq!((intent_action(&open, pick(2)), intent_action(&closed, pick(0))), (None, None));
-    let Some(Node::TextInput { value, editable: true, .. }) = view(&open).find(CHAT_SEARCH).cloned() else {
-        panic!("nothing to search with")
-    };
-    assert_eq!(value, "表");
+    let mut props = whole();
+    let mut rt = runtime(&props);
+    assert_eq!(label(&rt, CONTEXT_BUTTON), "上下文用量 17%");
+    assert_eq!(element(&rt, CONTEXT_AMOUNT).text.as_deref(), Some("已用 3.4 万 / 共 20.0 万"));
+    for words in ["规则与记忆", "1,500", "对话", "3.2 万", "剩余", "16.7 万", "AGENTS.md", "规则", "500"] {
+        assert!(shows(&rt, words), "{words}");
+    }
+    assert!(element(&rt, COMPACT).disabled);
+    assert_eq!(intent_action(&props, UiIntent::Command(COMPACT_COMMAND)), None, "there is no room to win");
+    props.context.as_mut().unwrap().detail.as_mut().unwrap().can_compact = true;
+    rt = runtime(&props);
+    assert_eq!(does(&mut rt, &props, COMPACT), Some(FeatureAction::Compact));
+    assert_eq!(does(&mut rt, &props, CONTEXT_BUTTON), Some(FeatureAction::ToggleContext));
 
-    // In a new chat there is nothing to leave for another new one.
-    let fresh = ViewProps::new(None);
-    assert_eq!(intent_action(&fresh, new), None);
-    assert!(matches!(view(&fresh).find(NEW_CHAT), Some(Node::Button { enabled: false, .. })));
+    // How much its model takes is not known: what is used is said.
+    let unknown = ContextView { percent: None, amount: text("已用 3.4 万"), detail: None };
+    let unknown = ViewProps { context: Some(unknown), ..props };
+    assert_eq!(label(&runtime(&unknown), CONTEXT_BUTTON), "上下文 已用 3.4 万");
 }
 
-// ── questions of connectors and hooks ───────────────────────────────────────────────────────
+#[test]
+fn the_figures_of_a_chat_and_its_export_stand_at_the_end_of_the_title_bar() {
+    assert_eq!(tools(&ViewProps::new(None)), None, "there is no chat yet");
+    assert_eq!(intent_action(&ViewProps::new(None), UiIntent::Command(INFO_COMMAND)), None);
+    let bar = |props: &ViewProps| drawn(tools(props).unwrap(), Locale::ZhCn, (900.0, 700.0));
+    let does = |rt: &mut Runtime<Window>, props: &ViewProps, key: &str| does(rt, props, key);
 
+    let closed = chat(answered());
+    assert_eq!(does(&mut bar(&closed), &closed, INFO_BUTTON), Some(FeatureAction::ToggleInfo));
+    let mut props = whole();
+    let rt = bar(&props);
+    assert!(shows(&rt, "找不到这个会话"));
+    assert!([EXPORT_MARKDOWN, EXPORT_JSON].iter().all(|key| element(&rt, key).disabled), "one is on its way");
+    assert_eq!(intent_action(&props, UiIntent::Command(EXPORT_JSON_COMMAND)), None);
+
+    let figures = Some(Ok(vec![(text("消息"), text("4"))]));
+    props.info = Some(ChatInfoView { figures, exporting: false, exported: Some(text("已导出 /tmp/a.md")) });
+    let mut rt = bar(&props);
+    assert!(shows(&rt, "消息") && shows(&rt, "4"));
+    assert_eq!(element(&rt, EXPORTED).text.as_deref(), Some("已导出 /tmp/a.md"));
+    assert_eq!(does(&mut rt, &props, EXPORT_MARKDOWN), Some(FeatureAction::ExportMarkdown));
+    assert_eq!(does(&mut rt, &props, EXPORT_JSON), Some(FeatureAction::ExportJson));
+}
+
+// ── what is asked ───────────────────────────────────────────────────────────────────────────
+
+fn asks_for(index: usize, title: &str, control: ElicitationControl) -> ElicitationFieldView {
+    ElicitationFieldView { index, title: text(title), help: None, required: false, control }
+}
+
+fn option(label: &str, detail: Option<&str>, is_picked: bool) -> ElicitationOptionView {
+    ElicitationOptionView { label: text(label), detail: detail.map(text), is_picked }
+}
+
+/// What the assistant wants to know.
 fn question() -> ElicitationView {
-    let field = |index, title: &str, required, control| ElicitationFieldView {
-        index,
-        title: title.to_owned(),
-        help: None,
-        required,
-        control,
-    };
-    let options = vec![(String::from("预发"), false), (String::from("正式"), true)];
-    let page = ElicitationControl::Page { url: String::from("https://example.com/authorize") };
-    let mut fields = vec![
-        field(0, "环境", true, ElicitationControl::Options { options, own: Some(String::from("自己的")) }),
-        field(2, "版本号", false, ElicitationControl::Typed { text: String::from("1.2") }),
-        field(3, "通知同事", false, ElicitationControl::Switch { on: true }),
-        field(5, "登录", false, page),
-    ];
-    fields[1].help = Some(String::from("留空用最新版"));
+    let audience = vec![option("团队", Some("只写进展"), false), option("领导", None, true)];
+    let audience = ElicitationControl::Options { options: audience, is_multiple: false, own: Some(String::new()) };
+    let parts = vec![option("进展", None, true), option("风险", None, false)];
+    let parts = ElicitationControl::Options { options: parts, is_multiple: true, own: None };
+    let mut fields = vec![asks_for(0, "读者", audience), asks_for(1, "写哪几部分？", parts)];
+    fields[0].help = Some(text("周报给谁看？"));
     ElicitationView {
-        title: String::from("部署到哪里？"),
+        title: text("Questions"),
+        is_question: true,
         fields,
+        is_supported: true,
         complete: true,
+        is_unfilled: false,
         status: ElicitationStatus::Open { refused: false },
     }
 }
 
+/// The form of a connector.
+fn form() -> ElicitationView {
+    let options = vec![option("预发", Some("给同事看"), false), option("正式", None, true)];
+    let options = ElicitationControl::Options { options, is_multiple: false, own: Some(text("自己的")) };
+    let version = ElicitationControl::Typed { text: String::new(), placeholder: Some(text("1.2.0")) };
+    let told = vec![option("邮件", None, true), option("飞书", None, false)];
+    let told = ElicitationControl::Options { options: told, is_multiple: true, own: None };
+    let page = ElicitationControl::Page { url: text("https://example.com/authorize") };
+    let mut fields = vec![
+        asks_for(0, "环境", options),
+        asks_for(2, "版本号", version),
+        asks_for(3, "通知同事", ElicitationControl::Switch { on: true }),
+        asks_for(4, "通知方式", told),
+        asks_for(5, "登录", page),
+    ];
+    fields[0].required = true;
+    fields[1].help = Some(text("留空用最新版"));
+    ElicitationView { title: text("部署到哪里？"), is_question: false, fields, ..question() }
+}
+
+fn asked_with(asked: ElicitationView, change: fn(&mut ElicitationView)) -> ViewProps {
+    let mut asked = asked;
+    change(&mut asked);
+    ViewProps { elicitation: Some(asked), ..chat(Vec::new()) }
+}
+
+/// Whether what is asked can be sent and be left as `props` stand.
+fn can(props: &ViewProps) -> (bool, bool) {
+    let [submit, cancel] = ["conversation.elicitation.submit", "conversation.elicitation.cancel"];
+    let has = |command| intent_action(props, UiIntent::Command(command)).is_some();
+    (has(submit), has(cancel))
+}
+
 #[test]
-fn a_question_is_filled_in_and_answered_while_the_chat_stays_usable() {
-    let props = ViewProps { elicitation: Some(question()), draft: String::from("在打字"), ..busy_with_approval() };
-    let tree = view(&props);
-    tree.validate().unwrap();
-    let mut rt = runtime(&props, Locale::ZhCn);
-    for text in ["部署到哪里？", "环境 *", "预发", "版本号", "留空用最新版", "https://example.com/authorize"]
+fn what_the_assistant_asks_is_answered_while_the_chat_stays_usable() {
+    let props = ViewProps { elicitation: Some(question()), ..waiting_for_approval() };
+    let mut rt = runtime(&props);
+    let card = read(&rt, "conversation/elicitation");
+    assert_eq!((card.role(), card.label()), (A11yRole::Group, Some("提问")), "the title of the engine is not shown");
+    for words in ["读者", "周报给谁看？", "团队", "领导", "写哪几部分？", "进展", "风险"] {
+        assert!(shows(&rt, words), "{words}");
+    }
+    for key in [COMPOSER, STOP, APPROVAL, TIER_BUTTON] {
+        assert!(!element(&rt, key).inert, "{key} goes with the question");
+    }
+    let answers = |field: usize| [0, 1].map(|index| read(&rt, &format!("{}#{index}", elicitation_options(field))));
+    let [audience, parts] = [answers(0), answers(1)];
+    assert_eq!(audience.each_ref().map(|answer| answer.role()), [A11yRole::RadioButton; 2]);
+    assert_eq!(parts.each_ref().map(|answer| answer.role()), [A11yRole::CheckBox; 2]);
+    assert_eq!(audience[0].description(), Some("只写进展"), "what an answer means");
+    let is_on = |answer: &A11yNode| answer.toggled().map(|toggled| format!("{toggled:?}")).unwrap_or_default();
+    assert_eq!(audience.each_ref().map(is_on), ["False", "True"]);
+    assert_eq!(parts.each_ref().map(is_on), ["True", "False"]);
+    let own = [0, 1].map(|field| find(&rt, elicitation_input(field)).is_some());
+    assert_eq!(own, [true, false], "where an answer of the user's own is allowed");
+
+    let first = format!("{}#0", elicitation_options(0));
+    assert_eq!(does(&mut rt, &props, &first), Some(FeatureAction::PickElicitation { field: 0, option: 0 }));
+    assert_eq!(does(&mut rt, &props, ELICITATION_SUBMIT), Some(FeatureAction::SubmitElicitation));
+    assert_eq!(does(&mut rt, &props, ELICITATION_CANCEL), Some(FeatureAction::CancelElicitation));
+
+    let unanswered = asked_with(question(), |asked| asked.complete = false);
+    assert!(element(&runtime(&unanswered), ELICITATION_SUBMIT).disabled);
+    let refused = asked_with(question(), |asked| asked.status = ElicitationStatus::Open { refused: true });
+    let settling = asked_with(question(), |asked| asked.status = ElicitationStatus::Settling);
+    let late = asked_with(question(), |asked| asked.status = ElicitationStatus::TimedOut);
+    let left = [&unanswered, &refused, &settling, &late].map(can);
+    assert_eq!(left, [(false, true), (true, true), (false, false), (false, false)]);
+    assert_eq!(element(&runtime(&refused), ELICITATION_REFUSED).role, "alert");
+    let rt = runtime(&settling);
+    assert!(find(&rt, ELICITATION_REFUSED).is_none() && element(&rt, elicitation_input(0)).disabled);
+    let rt = runtime(&late);
+    assert!(shows(&rt, "提问已超时") && find(&rt, ELICITATION_SUBMIT).is_none() && !shows(&rt, "Questions"));
+}
+
+#[test]
+fn a_form_is_filled_in_and_says_what_it_lacks_once_it_is_sent() {
+    let props = ViewProps { elicitation: Some(form()), ..waiting_for_approval() };
+    let mut rt = runtime(&props);
+    let title = element(&rt, "conversation/elicitation");
+    assert_eq!((title.role, title.label.as_deref()), ("region", Some("部署到哪里？")));
+    for words in ["环境", "正式", "版本号", "1.2.0", "留空用最新版", "通知方式", "https://example.com/authorize"]
     {
-        assert!(shown(&rt, text), "{text}");
+        assert!(shows(&rt, words), "{words}");
     }
-    for key in [COMPOSER, "conversation/send", "conversation/approval", TIER_BUTTON] {
-        assert!(tree.find(key).is_some(), "{key} goes with the question");
+    let environment = read(&rt, elicitation_options(0));
+    assert_eq!((environment.role(), environment.value()), (A11yRole::ComboBox, Some("正式")));
+    assert!(environment.is_required());
+    let typed = [0, 1, 2, 3, 4].map(|field| find(&rt, elicitation_input(field)).is_some());
+    assert_eq!(typed, [true, false, true, false, false], "one of the user's own, and the text");
+    assert_eq!((elicitation_field(elicitation_input(2)), elicitation_field(COMPOSER)), (Some(2), None));
+
+    // Each control says which field it is of.
+    let picks = |field, option| Some(FeatureAction::PickElicitation { field, option });
+    assert_eq!(press(&mut rt, elicitation_options(0)), None, "the list opens by itself");
+    assert_eq!(does(&mut rt, &props, &format!("{}#0", elicitation_options(0))), picks(0, 0));
+    assert_eq!(does(&mut rt, &props, elicitation_options(3)), picks(3, 0));
+    let (x, y) = rt.find(elicitation_options(3)).unwrap();
+    rt.wheel(x, y, -400.0);
+    settle(&mut rt);
+    assert_eq!(does(&mut rt, &props, &format!("{}#1", elicitation_options(4))), picks(4, 1));
+    let page = does(&mut rt, &props, elicitation_page(5));
+    assert_eq!(page, Some(FeatureAction::OpenElicitationPage { field: 5 }));
+    let others = [(0, 2), (1, 0), (2, 0), (5, 0)];
+    let others = others.map(|(field, index)| intent_action(&props, choose(elicitation_options(field), index)));
+    assert_eq!(others, [None, None, None, None], "nothing like it is offered");
+    assert_eq!(does(&mut rt, &props, ELICITATION_SUBMIT), Some(FeatureAction::SubmitElicitation));
+    assert_eq!(does(&mut rt, &props, ELICITATION_CANCEL), Some(FeatureAction::CancelElicitation));
+
+    // It can be sent before it is complete, and says then what is missing.
+    let empty = |asked: &mut ElicitationView| {
+        asked.complete = false;
+        if let ElicitationControl::Options { options, own, .. } = &mut asked.fields[0].control {
+            (options[1].is_picked, *own) = (false, Some(String::new()));
+        }
+    };
+    let begun = asked_with(form(), empty);
+    let mut rt = runtime(&begun);
+    assert!(!shows(&rt, "必填"), "it does not say so before");
+    let missing = FeatureAction::Page(PageAction::NameMissing);
+    assert_eq!(does(&mut rt, &begun, ELICITATION_SUBMIT), Some(missing));
+    let mut lacks = begun.clone();
+    lacks.elicitation.as_mut().unwrap().is_unfilled = true;
+    let rt = runtime(&lacks);
+    assert!(shows(&rt, "必填") && read(&rt, elicitation_options(0)).invalid().is_some());
+    assert!(find(&rt, ELICITATION_REFUSED).is_none(), "it is said where it is missing");
+    // The engine's rules say no to what is there, and the page does not know which rule.
+    let unfit = asked_with(form(), |asked| (asked.complete, asked.is_unfilled) = (false, true));
+    let unfit = element(&runtime(&unfit), ELICITATION_REFUSED);
+    assert_eq!(unfit.role, "alert");
+
+    // One this page cannot show is not sent unseen.
+    let unknown = asked_with(form(), |asked| asked.is_supported = false);
+    let too_long = asked_with(form(), |asked| asked.fields[4].index = 24);
+    let settling = asked_with(form(), |asked| asked.status = ElicitationStatus::Settling);
+    let late = asked_with(form(), |asked| asked.status = ElicitationStatus::TimedOut);
+    let left = [&begun, &unknown, &too_long, &settling, &late].map(can);
+    assert_eq!(left, [(true, true), (false, true), (false, true), (false, false), (false, false)]);
+    for unseen in [&unknown, &too_long] {
+        let rt = runtime(unseen);
+        assert!(shows(&rt, I18nCatalog::new(Locale::ZhCn).text(Message::ElicitationUnsupported)));
+        assert!(find(&rt, ELICITATION_SUBMIT).is_none() && find(&rt, elicitation_input(2)).is_none());
     }
-    let texts: Vec<_> = [0, 1, 2, 3]
-        .into_iter()
-        .map(|field| match tree.find(elicitation_input(field)) {
-            Some(Node::TextInput { value, editable: true, .. }) => Some(value.as_str()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(texts, [Some("自己的"), None, Some("1.2"), None]);
-    assert_eq!(elicitation_field(elicitation_input(2)), Some(2));
-    assert_eq!(elicitation_field(COMPOSER), None);
-
-    let pick = |field, index| intent_action(&props, UiIntent::Choose { listbox: elicitation_options(field), index });
-    assert_eq!(pick(0, 1), Some(FeatureAction::PickElicitation { field: 0, option: 1 }));
-    assert_eq!(pick(3, 0), Some(FeatureAction::PickElicitation { field: 3, option: 0 }));
-    assert_eq!(
-        (pick(0, 2), pick(1, 0), pick(2, 0), pick(5, 0)),
-        (None, None, None, None),
-        "nothing like it is offered"
-    );
-    let opens = press(&mut rt, elicitation_page(5)).unwrap();
-    assert_eq!(intent_action(&props, opens), Some(FeatureAction::OpenElicitationPage { field: 5 }));
-    let submit = press(&mut rt, ELICITATION_SUBMIT).unwrap();
-    let cancel = press(&mut rt, ELICITATION_CANCEL).unwrap();
-    assert_eq!(intent_action(&props, submit), Some(FeatureAction::SubmitElicitation));
-    assert_eq!(intent_action(&props, cancel), Some(FeatureAction::CancelElicitation));
-
-    // What each state leaves to do.
-    let with = |change: fn(&mut ElicitationView)| {
-        let mut asked = question();
-        change(&mut asked);
-        ViewProps { elicitation: Some(asked), ..ViewProps::new(None) }
-    };
-    let can = |props: &ViewProps| (intent_action(props, submit).is_some(), intent_action(props, cancel).is_some());
-    let incomplete = with(|asked| asked.complete = false);
-    // One field more than the card holds: nothing is sent that nobody saw.
-    let too_long = with(|asked| asked.fields[3].index = 24);
-    let refused = with(|asked| asked.status = ElicitationStatus::Open { refused: true });
-    let settling = with(|asked| asked.status = ElicitationStatus::Settling);
-    let late = with(|asked| asked.status = ElicitationStatus::TimedOut);
-    assert_eq!(
-        [&incomplete, &too_long, &refused, &settling, &late].map(can),
-        [(false, true), (false, true), (true, true), (false, false), (false, false)]
-    );
-    assert!(view(&refused).find(ELICITATION_REFUSED).is_some() && view(&settling).find(ELICITATION_REFUSED).is_none());
-    assert!(matches!(view(&settling).find(elicitation_input(2)), Some(Node::TextInput { editable: false, .. })));
-    let rt = runtime(&late, Locale::ZhCn);
-    assert!(shown(&rt, "提问已超时") && rt.find(ELICITATION_SUBMIT).is_none());
-}
-
-/// The lines of the open list count through its groups, and one that cannot be picked is not.
-#[test]
-fn the_open_list_is_picked_from_by_its_position() {
-    let line = |name: &str, enabled| OfferLineView { name: name.to_owned(), detail: String::from("说明"), enabled };
-    let group = |title, lines| OfferGroupView { title: Some(title), hint: None, lines };
-    let offers = OffersView {
-        groups: vec![
-            group(Message::ComposerGroupAdd, vec![line("添加附件", true), line("计划模式", false)]),
-            OfferGroupView {
-                hint: Some(Message::ComposerSearchFiles),
-                ..group(Message::ComposerGroupFiles, Vec::new())
-            },
-            group(Message::ComposerGroupExtensions, vec![line("扩展市场…", true)]),
-        ],
-        marked: 2,
-    };
-    let props = ViewProps { offers: Some(offers), ..ViewProps::new(None) };
-    let tree = view(&props);
-    assert!(matches!(tree.find(OFFERS_MARKED), Some(Node::Text { text, .. }) if text == "↵ 扩展市场…"));
-    assert!(matches!(tree.find("conversation/offers-1:hint"), Some(Node::Notice { .. })));
-    let picks =
-        |group: usize, index| intent_action(&props, UiIntent::Choose { listbox: offer_lines(group).unwrap(), index });
-    assert_eq!(picks(0, 0), Some(FeatureAction::PickOffer(0)));
-    assert_eq!(picks(0, 1), None);
-    assert_eq!(picks(2, 0), Some(FeatureAction::PickOffer(2)));
-    assert_eq!((picks(1, 0), picks(2, 1)), (None, None));
-
-    let nothing = ViewProps { offers: Some(OffersView { groups: Vec::new(), marked: 0 }), ..ViewProps::new(None) };
-    assert!(view(&nothing).find(OFFERS_NONE).is_some());
-    assert!(view(&ViewProps::new(None)).find(OFFERS).is_none());
-    assert_eq!(
-        intent_action(&nothing, UiIntent::Command("conversation.attachment.choose")),
-        Some(FeatureAction::ChooseFiles)
-    );
-}
-
-/// The figures of a chat are offered once there is one, and what is open decides what can be pressed.
-#[test]
-fn what_a_chat_is_as_a_whole_is_shown_where_it_can_be_used() {
-    let pair = |name: &str, detail: &str| (name.to_owned(), detail.to_owned());
-    let press = |props: &ViewProps, command| intent_action(props, UiIntent::Command(command));
-    let nothing = ViewProps::new(None);
-    assert!(view(&nothing).find(INFO_BUTTON).is_none() && view(&nothing).find(CONTEXT_BUTTON).is_none());
-    assert_eq!((press(&nothing, "conversation.info"), press(&nothing, "conversation.context")), (None, None));
-
-    let detail = ContextDetailView {
-        groups: vec![pair("规则与记忆", "1,500"), pair("对话", "3.2 万")],
-        sources: vec![pair("AGENTS.md", "规则  500")],
-        can_compact: false,
-    };
-    let context =
-        ContextView { percent: Some(17), amount: "已用 3.4 万 / 共 20.0 万".into(), detail: Some(detail) };
-    let info = ChatInfoView { figures: Some(Err(Message::ChatInfoGone)), exporting: true, exported: None };
-    let session = Some(SessionId::new("ses_1").unwrap());
-    let mut props = ViewProps { context: Some(context), info: Some(info), ..ViewProps::new(session) };
-    let said = |props: &ViewProps, key| match view(props).find(key) {
-        Some(Node::Text { text, .. }) => Some(text.clone()),
-        _ => None,
-    };
-    assert_eq!(said(&props, CONTEXT_AMOUNT).as_deref(), Some("17%  已用 3.4 万 / 共 20.0 万"));
-    assert_eq!(said(&props, CONTEXT_GROUPS).as_deref(), Some("规则与记忆  1,500\n对话  3.2 万"));
-    assert_eq!(said(&props, CONTEXT_SOURCES).as_deref(), Some("AGENTS.md  规则  500"));
-    assert!(matches!(view(&props).find(COMPACT), Some(Node::Button { enabled: false, .. })));
-    assert!(matches!(view(&props).find(INFO_FIGURES), Some(Node::Notice { .. })));
-    let actions = ["conversation.context", "conversation.context.compact", "conversation.info"];
-    let pressed = |props: &ViewProps| actions.map(|command| press(props, command));
-    assert_eq!(pressed(&props), [Some(FeatureAction::ToggleContext), None, Some(FeatureAction::ToggleInfo)]);
-    assert_eq!(press(&props, "conversation.export.json"), None, "one is on its way");
-
-    props.context.as_mut().unwrap().detail.as_mut().unwrap().can_compact = true;
-    let figures = Some(Ok(vec![pair("消息", "4")]));
-    props.info = Some(ChatInfoView { figures, exporting: false, exported: Some("已导出 /tmp/a.md".into()) });
-    assert_eq!(pressed(&props)[1], Some(FeatureAction::Compact));
-    assert_eq!(press(&props, "conversation.export.json"), Some(FeatureAction::ExportJson));
-    assert_eq!(press(&props, "conversation.export.markdown"), Some(FeatureAction::ExportMarkdown));
-    assert_eq!(said(&props, INFO_FIGURES).as_deref(), Some("消息  4"));
-    assert_eq!(said(&props, EXPORTED).as_deref(), Some("已导出 /tmp/a.md"));
+    let rt = runtime(&settling);
+    assert!([elicitation_input(2), ELICITATION_CANCEL].iter().all(|key| element(&rt, key).disabled));
+    assert!(shows(&runtime(&late), "提问已超时") && shows(&runtime(&late), "部署到哪里？"));
 }

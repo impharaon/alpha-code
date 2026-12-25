@@ -5,7 +5,7 @@
 
 use rune::{Align, Beat, El, Icon, KeyPlatform, LoopSpec, Sequence, SurfaceFit, col, el, row};
 
-use super::draw::{Draw, Picture, outlined, ringed, soft};
+use super::draw::{Draw, Picture, around, outlined, ringed, soft};
 use super::menu::{Menu, MenuItem};
 use super::status::{Status, StatusLook, drawn_status};
 use super::{
@@ -117,6 +117,7 @@ impl Part for PreviewFrame {
             let note = row().mx(12.0).my(8.0).px(11.0).py(7.0).radius(radius::SM).fill(palette.warning.surface.color());
             outlined(note, palette.border).child(words)
         });
+        let inside = col().key(format!("{}:inside", self.key)).role("none");
         col()
             .key(&*self.key)
             .role(Role::Region.aria())
@@ -125,7 +126,7 @@ impl Part for PreviewFrame {
             .grow(1.0)
             .children(strip)
             .children(note)
-            .child(col().w_full().grow(1.0).children(draw.in_column(&self.children)))
+            .child(inside.w_full().grow(1.0).children(draw.in_column(&self.children)))
     }
 }
 
@@ -179,7 +180,8 @@ impl Part for PreviewPicture {
             Some(intent) => picture.on_double_press(draw.press(intent)),
             None => picture,
         };
-        col().w_full().grow(1.0).min_h(0.0).items_center().justify_center().padding(12.0).child(picture)
+        let place = col().w_full().grow(1.0).min_h(0.0).items_center().justify_center().padding(12.0);
+        around(&self.key, place.child(picture))
     }
 }
 
@@ -404,7 +406,7 @@ fn action(draw: &Draw<'_>, button: &Button) -> El {
         }
         None => drawn.opacity(0.45).aria_disabled(true),
     };
-    draw.gated(&button.gate, drawn)
+    draw.gated(&button.key, &button.gate, drawn)
 }
 
 /// What can be done with the file in the preview.

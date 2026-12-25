@@ -393,7 +393,7 @@ impl HostCore {
         models: &ModelsSnapshot,
     ) -> ProvidersProps {
         let part = state.parts.models();
-        let clock = &self.kernel.clock;
+        let now = self.kernel.clock.now_utc();
         let facts = ProvidersFacts {
             models,
             lists: self.models.service.catalog_facts(),
@@ -401,8 +401,8 @@ impl HostCore {
             tests: &part.providers.tests,
             platform_trouble: self.models.lists.platform.trouble(),
             platform_at: self.models.lists.platform_at,
-            now: clock.now_utc(),
-            offset: self.shell.offset_minutes(),
+            now,
+            offset: self.shell.offset_at(now),
             new_chat: settings.ui.as_ref().map(|ui| ui.value.models.new_chat.as_str()),
             refused: state.parts.settings().refusal(settings),
         };

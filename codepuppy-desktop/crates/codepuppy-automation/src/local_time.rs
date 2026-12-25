@@ -111,6 +111,11 @@ impl LocalZone {
         (i64::from(offset) * 1000, self.changes.get(passed).map(|(from, _)| *from))
     }
 
+    /// How many minutes the clock on the wall is ahead of UTC at `at`.
+    pub fn offset_minutes(&self, at: UtcTimestamp) -> i16 {
+        i16::try_from(self.span(at.epoch_millis()).0 / MINUTE_MS).unwrap_or_default()
+    }
+
     /// What the clock on the wall shows at `at`.
     pub fn local(&self, at: UtcTimestamp) -> LocalTime {
         let at = at.epoch_millis();

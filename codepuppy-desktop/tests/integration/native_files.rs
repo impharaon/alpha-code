@@ -174,13 +174,13 @@ fn label(choice: &codepuppy_ui::Choice) -> String {
 /// settings with their editor. Mended, home is quiet again.
 #[test]
 fn a_configuration_without_effect_is_named_on_home_and_opened() {
-    use codepuppy_desktop::bindings::status::CONFIGURATION_KEY;
+    use feature_conversation::CONFIGURATION;
     let desktop = Desktop::new("files-configuration");
     let path = desktop.world.root.compose().layout.path(codepuppy_contracts::layout::LayoutKey::Config).to_owned();
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(&path, r#"{"mcp":"#).unwrap();
     let (_host, mut rt) = desktop.start(true, Surface::Conversation);
-    let is_named = |rt: &Runtime<WindowShell>| element(rt, CONFIGURATION_KEY).is_some();
+    let is_named = |rt: &Runtime<WindowShell>| element(rt, CONFIGURATION).is_some();
     until(&mut rt, "the line on home", is_named);
     let opened = |rt: &mut Runtime<WindowShell>, button: &str, by: &[&str]| {
         press(rt, button);

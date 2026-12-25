@@ -477,6 +477,12 @@ impl ModelsScope {
     pub(super) const fn ask_again(&mut self) {
         self.is_asked = true;
     }
+
+    /// The built-in providers and whether each has a key; none before the account is known.
+    pub(super) fn byok_rows(&self, is_account_known: bool) -> Vec<feature_models::ByokProviderRow> {
+        let keyed = is_account_known.then_some(&self.catalog.local_keyed_byok_providers);
+        keyed.map(|keyed| models_binding::byok_rows(keyed)).unwrap_or_default()
+    }
 }
 
 impl Own<'_, ModelsScope> {
@@ -1511,9 +1517,8 @@ impl HostCore {
             },
         );
         // The picker searches with the window's query.
-        let keyed = self.start.account_known().then_some(&self.models.catalog.local_keyed_byok_providers);
         props.picker = state.summary.picker_open.then(|| feature_models::PickerProps {
-            byok_providers: keyed.map(|keyed| models_binding::byok_rows(keyed)).unwrap_or_default(),
+            byok_providers: self.models.byok_rows(self.start.account_known()),
             form: state.parts.models().form.clone(),
             is_custom_damaged: self.models.custom.list == CustomListState::Damaged,
             ..models_binding::picker_props(models, &state.parts.models().picker_query)
@@ -1621,8 +1626,8 @@ impl DesktopHost {
                 // A form that is open for an endpoint already keeps what was typed.
                 let open = part.form.take().filter(|form| form.built_in.is_none());
                 part.open_form(Some(open.unwrap_or_default()));
-                core.windows.show_picker(window, true);
                 core.switch_surface(window, Surface::Models);
+                core.windows.show_picker(window, true);
             }
             PickerAction::EditCustomProvider(provider_id) => core.edit_custom_form(window, &provider_id)?,
             PickerAction::SetCustomProviderProtocol(protocol) => {
@@ -1695,7 +1700,7 @@ impl DesktopHost {
         }
         match action {
             ModelsAction::TogglePicker => {
-                let is_open = core.windows.get(&window).is_some_and(|state| state.summary.picker_open);
+                let is_open = core.windows.get(&window).is_some_and(|state| state.summary.picks_model());
                 core.windows.show_picker(window, !is_open);
                 core.discover_models();
                 return Ok(());

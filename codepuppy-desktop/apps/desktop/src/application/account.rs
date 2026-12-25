@@ -573,7 +573,7 @@ impl HostCore {
             }
             self.read_for_the_next_account();
             // The start an open picker waits for was among them.
-            if self.windows.values().any(|state| state.summary.picker_open) {
+            if self.windows.values().any(|state| state.summary.picker_open || state.summary.composer_picker_open) {
                 self.models.ask_again();
             }
             self.cloud.host().retain_consents(snapshot.epoch);

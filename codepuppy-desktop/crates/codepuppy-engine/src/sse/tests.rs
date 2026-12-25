@@ -2,7 +2,10 @@ use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use codepuppy_contracts::entities::{AccountEpoch, EngineGeneration, ServerEndpoint, ServerOwner, WslPathMapping};
-use codepuppy_session::timeline::{HistorySnapshot, SessionTimeline, TimelineEvent};
+use codepuppy_contracts::primitives::UtcTimestamp;
+use codepuppy_session::timeline::{
+    HistorySnapshot, MessageRole, PartContent, SessionTimeline, Span, TimelineEvent, TokenCount, TurnPhase,
+};
 use codepuppy_session::tool_display::{ToolProvenance, TrustedToolBindings};
 use codepuppy_session::{ExecutionStatus, InboxEvent};
 use serde_json::{Value, json};
@@ -199,6 +202,12 @@ fn event(id: &str, kind: &str, mut data: Value) -> Value {
     json!({ "id": id, "type": kind, "created": 1, "location": { "directory": "/work" }, "data": data })
 }
 
+/// The same event at `at`, in milliseconds.
+fn at(at: i64, mut event: Value) -> Value {
+    event["created"] = json!(at);
+    event
+}
+
 fn display(source: &str, name: &str) -> Value {
     json!({ "codepuppyDisplay": {
         "identity": { "source": source, "origin": "opencode", "name": name },
@@ -211,7 +220,7 @@ fn turn_events() -> Vec<Value> {
         data["assistantMessageID"] = json!("msg_b");
         data
     };
-    vec![
+    let turn = vec![
         event(
             "evt_01",
             "session.inbox.enqueued",
@@ -225,7 +234,11 @@ fn turn_events() -> Vec<Value> {
         ),
         event("evt_02", "session.execution.started", json!({})),
         event("evt_03", "session.inbox.delivered", json!({ "inboxID": "msg_a" })),
-        event("evt_04", "session.step.started", step(json!({ "agent": "build", "model": {}, "started": 1 }))),
+        event(
+            "evt_04",
+            "session.step.started",
+            step(json!({ "agent": "build", "model": { "id": "flash", "providerID": "deepseek" }, "started": 3950 })),
+        ),
         event("evt_05", "session.reasoning.started", step(json!({ "ordinal": 0 }))),
         event("evt_06", "session.reasoning.delta", step(json!({ "ordinal": 0, "delta": "thin" }))),
         event("evt_07", "session.reasoning.ended", step(json!({ "ordinal": 0, "text": "thinking" }))),
@@ -252,13 +265,19 @@ fn turn_events() -> Vec<Value> {
                 "id": "call_1", "content": [{ "type": "text", "text": "a.txt" }], "metadata": display("builtin", "shell"), "executed": false,
             })),
         ),
-        event("evt_17", "session.step.ended", step(json!({ "finish": "stop" }))),
+        event("evt_17", "session.step.ended", step(json!({ "finish": "stop", "cost": 0.01, "tokens": tokens() }))),
         event(
             "evt_18",
             "session.execution.failed",
             json!({ "error": { "type": "provider.auth", "message": "no key" } }),
         ),
-    ]
+    ];
+    // One a second.
+    (1_i64..).zip(turn).map(|(second, event)| at(second * 1_000, event)).collect()
+}
+
+fn tokens() -> Value {
+    json!({ "input": 500, "output": 40, "reasoning": 2, "cache": { "read": 200, "write": 300 } })
 }
 
 /// The same turn as the engine stores it, oldest first.
@@ -268,16 +287,18 @@ fn turn_history() -> Vec<Value> {
         json!({ "id": "msg_a", "type": "user", "text": "fix it", "files": [
             { "data": "aGk=", "mime": "text/plain", "name": "a.txt", "source": { "type": "inline" } },
             { "data": "", "mime": "image/png", "source": { "type": "uri", "uri": "file:///work/b.png" } },
-        ] }),
-        json!({ "id": "msg_b", "type": "assistant", "agent": "build", "time": { "created": 1, "completed": 2 }, "content": [
-            { "type": "reasoning", "text": "thinking" },
+        ], "time": { "created": 3000 } }),
+        json!({ "id": "msg_b", "type": "assistant", "agent": "build", "model": { "id": "flash", "providerID": "deepseek" },
+            "time": { "created": 3950, "completed": 17000 }, "tokens": tokens(), "content": [
+            { "type": "reasoning", "text": "thinking", "time": { "created": 5000, "completed": 7000 } },
             { "type": "text", "text": "Looking" },
             { "type": "tool", "id": "call_1", "name": "shell", "state": {
                 "status": "completed", "input": { "command": "ls" }, "metadata": display("builtin", "shell"),
                 "content": [{ "type": "text", "text": "a.txt" }],
-            } },
+            }, "time": { "created": 12000, "ran": 14000, "completed": 16000 } },
         ] }),
-        json!({ "id": "msg_18", "type": "idle", "outcome": "failed", "error": { "type": "provider.auth", "message": "no key" } }),
+        json!({ "id": "msg_18", "type": "idle", "outcome": "failed", "time": { "created": 18000 },
+            "error": { "type": "provider.auth", "message": "no key" } }),
     ]
 }
 
@@ -316,7 +337,8 @@ fn shown(timeline: &SessionTimeline) -> Vec<Value> {
             let parts: Vec<_> =
                 message.parts.iter().map(|part| json!([part.id.as_str(), format!("{:?}", part.content)])).collect();
             let turn = message.turn_id.as_ref().map(|turn| turn.as_str().to_owned());
-            json!([message.id.as_str(), format!("{:?}", message.role), turn, parts])
+            let facts = format!("{:?}", message.facts);
+            json!([message.id.as_str(), format!("{:?}", message.role), turn, facts, parts])
         })
         .collect()
 }
@@ -343,6 +365,180 @@ fn a_turn_reads_the_same_from_the_live_stream_and_from_the_history() {
     assert_eq!(ids, ["msg_a", "msg_b", "msg_18"]);
     let parts: Vec<_> = live.messages()[1].parts.iter().map(|part| part.id.as_str()).collect();
     assert_eq!(parts, ["msg_b:reasoning:0", "msg_b:text:0", "tool:call_1"]);
+
+    // It says when everything was, and who wrote the answer with how much.
+    let [asked, answer, _] = live.messages() else { panic!("{live:?}") };
+    assert_eq!(asked.facts.time, Span::begun(UtcTimestamp::from_epoch_millis(3_000)));
+    assert_eq!((answer.facts.time.millis(), answer.facts.agent.as_deref()), (Some(13_050), Some("build")));
+    let model = answer.facts.model.as_ref().unwrap();
+    assert_eq!((model.provider_id.as_str(), model.model_id.as_str()), ("deepseek", "flash"));
+    let took = TokenCount { input: 500, output: 40, reasoning: 2, cache_read: 200, cache_write: 300 };
+    assert_eq!(answer.facts.tokens, Some(took));
+    let took = answer.parts.iter().map(|part| match &part.content {
+        PartContent::Reasoning(thought) => thought.time.millis(),
+        PartContent::ToolCall(call) => call.display.facts.time.millis(),
+        _ => None,
+    });
+    assert_eq!(took.collect::<Vec<_>>(), [Some(2_000), None, Some(2_000)], "a call counts from when it ran");
+    let turn = live.turn_facts(&asked.id);
+    assert_eq!((turn.time.millis(), turn.agent.as_deref()), (Some(15_000), Some("build")), "until it broke off");
+}
+
+/// Whatever ends an answer, the time it ended is known: the engine says so in its history.
+#[test]
+fn an_answer_ends_with_its_step_with_the_next_one_and_with_the_turn() {
+    let step = |kind: &str, id: &str, mut data: Value| {
+        data["assistantMessageID"] = json!(id);
+        event("evt_s", kind, data)
+    };
+    let begins = |id: &str| step("session.step.started", id, json!({ "agent": "build", "started": 1_000 }));
+    let ended_at = |events: Vec<Value>| {
+        let mut projector = projector();
+        let started = at(500, event("evt_e", "session.execution.started", json!({})));
+        let begun = at(1_000, begins("msg_b"));
+        let events: Vec<_> = [started, begun].into_iter().chain(events).collect();
+        let timeline = timeline_of(&mut projector, &events);
+        let ended = timeline.messages()[0].facts.time.ended;
+        (ended.map(|at| at.epoch_millis()), timeline.messages()[0].parts.len())
+    };
+    let over = |kind: &str, data: Value| at(4_000, event("evt_o", kind, data));
+    let stopped = json!({ "type": "aborted", "message": "Step interrupted" });
+    let refused = json!({ "type": "provider.auth", "message": "no key" });
+    for (events, wanted) in [
+        (vec![at(4_000, step("session.step.ended", "msg_b", json!({ "finish": "stop" })))], (Some(4_000), 0)),
+        // It is no error that the user stopped it.
+        (vec![at(4_000, step("session.step.failed", "msg_b", json!({ "error": stopped })))], (Some(4_000), 0)),
+        (vec![at(4_000, step("session.step.failed", "msg_b", json!({ "error": refused })))], (Some(4_000), 1)),
+        (vec![at(4_000, begins("msg_c"))], (Some(4_000), 0)),
+        (vec![over("session.execution.succeeded", json!({}))], (Some(4_000), 0)),
+        (vec![over("session.execution.interrupted", json!({ "reason": "user" }))], (Some(4_000), 0)),
+        // The engine goes on with it when it is back.
+        (vec![over("session.execution.interrupted", json!({ "reason": "shutdown" }))], (None, 0)),
+        // The step is tried again.
+        (
+            vec![
+                at(4_000, step("session.step.failed", "msg_b", json!({ "error": refused }))),
+                at(5_000, begins("msg_b")),
+            ],
+            (None, 0),
+        ),
+    ] {
+        assert_eq!(ended_at(events.clone()), wanted, "{events:?}");
+    }
+}
+
+#[test]
+fn a_command_says_what_it_is_for_and_a_call_that_failed_what_it_was_about() {
+    let call = |id: &str, name: &str, input: Value, error: Option<&str>| {
+        let data = |mut data: Value| {
+            data["assistantMessageID"] = json!("msg_b");
+            data["id"] = json!(id);
+            data
+        };
+        let metadata = display("builtin", name);
+        let (kind, end) = match error {
+            Some(error) => {
+                ("session.tool.failed", json!({ "error": { "type": "x", "message": error }, "metadata": metadata }))
+            }
+            None => ("session.tool.success", json!({ "content": [], "metadata": metadata })),
+        };
+        vec![
+            event("evt_1", "session.tool.input.started", data(json!({ "name": name }))),
+            event("evt_2", "session.tool.called", data(json!({ "input": input }))),
+            event("evt_3", kind, data(end)),
+        ]
+    };
+    let said = |events: &[Value]| {
+        let timeline = timeline_of(&mut projector(), events);
+        let PartContent::ToolCall(call) = &timeline.messages()[0].parts[0].content else { panic!("{timeline:?}") };
+        let shown = &call.display;
+        (shown.summary.clone(), shown.facts.purpose.clone(), shown.facts.error.clone())
+    };
+    let some = |text: &str| Some(text.to_owned());
+    let list = json!({ "command": "ls", "description": "列出文件夹里的文件" });
+    assert_eq!(said(&call("c1", "shell", list, None)), (String::from("ls"), some("列出文件夹里的文件"), None));
+    let todo = json!({ "path": "todo.txt" });
+    let missing = "File not found: todo.txt";
+    assert_eq!(said(&call("c2", "read", todo, Some(missing))), (String::from("todo.txt"), None, some(missing)));
+    // What another tool calls a description is what the call is about.
+    let task = json!({ "description": "查一遍数据", "prompt": "…" });
+    assert_eq!(said(&call("c3", "subagent", task, None)), (String::from("查一遍数据"), None, None));
+}
+
+/// The rules of the released client, case by case (`engine-events.ts`, `nextPhase` and `phase`).
+#[test]
+fn what_a_turn_is_at_follows_what_the_engine_does() {
+    let user = |id: &str| json!({ "inboxID": id, "item": { "type": "user", "delivery": "queue", "payload": { "text": "?" } } });
+    let own =
+        json!({ "inboxID": "msg_s", "item": { "type": "synthetic", "delivery": "queue", "payload": { "text": "?" } } });
+    let call = |id: &str| json!({ "assistantMessageID": "msg_b", "id": id, "name": "shell", "input": {} });
+    let step = || json!({ "assistantMessageID": "msg_b", "ordinal": 0, "delta": "a", "started": 1 });
+    let retry = json!({ "assistantMessageID": "msg_b", "attempt": 2, "at": 1, "error": { "type": "x", "message": "overloaded" } });
+    let retries = || TurnPhase::Retries { attempt: 2, message: Some(String::from("overloaded")) };
+    let turn = [
+        ("inbox.enqueued", own, None),
+        ("inbox.enqueued", user("msg_1"), Some((TurnPhase::Admitted, 2))),
+        ("inbox.enqueued", user("msg_2"), Some((TurnPhase::Admitted, 2))),
+        ("inbox.cancelled", json!({ "inboxID": "msg_2" }), Some((TurnPhase::Admitted, 2))),
+        ("execution.started", json!({}), Some((TurnPhase::AwaitsReply, 5))),
+        ("step.started", step(), Some((TurnPhase::AwaitsReply, 5))),
+        ("reasoning.started", step(), Some((TurnPhase::Writes, 7))),
+        ("text.delta", step(), Some((TurnPhase::Writes, 7))),
+        ("inbox.enqueued", user("msg_3"), Some((TurnPhase::Writes, 7))),
+        ("tool.input.started", call("c1"), Some((TurnPhase::UsesTool, 10))),
+        ("tool.called", call("c1"), Some((TurnPhase::UsesTool, 10))),
+        ("tool.called", call("c2"), Some((TurnPhase::UsesTool, 12))),
+        // The one that is left goes on, since when the other one began.
+        ("tool.success", call("c2"), Some((TurnPhase::UsesTool, 12))),
+        ("tool.failed", call("c1"), Some((TurnPhase::AwaitsReply, 14))),
+        ("retry.scheduled", retry, Some((retries(), 15))),
+        ("step.started", step(), Some((TurnPhase::AwaitsReply, 16))),
+        ("text.delta", step(), Some((TurnPhase::Writes, 17))),
+        ("execution.interrupted", json!({ "reason": "user" }), None),
+        ("text.delta", step(), None),
+        ("execution.started", json!({}), Some((TurnPhase::AwaitsReply, 20))),
+        ("execution.succeeded", json!({}), None),
+        ("inbox.enqueued", user("msg_4"), Some((TurnPhase::Admitted, 22))),
+        ("inbox.cancelled", json!({ "inboxID": "msg_1" }), Some((TurnPhase::Admitted, 22))),
+    ];
+    let mut projector = projector();
+    let mut timeline = SessionTimeline::new(SessionId::new(SESSION).unwrap());
+    let mut hear = |now: i64, kind: &str, data: Value| {
+        for item in projector.project(&at(now, event("evt_1", &format!("session.{kind}"), data))) {
+            let EngineLiveNotification::SessionEvent { event, .. } = item else { continue };
+            timeline.apply_live(event, &TrustedToolBindings::default());
+        }
+        timeline.phase().map(|(phase, since)| (phase.clone(), since.epoch_millis()))
+    };
+    for (now, (kind, data, wanted)) in (1..).zip(turn) {
+        assert_eq!(hear(now, kind, data), wanted, "{now}: {kind}");
+    }
+    // Nothing waits any more, and what is sent next is new.
+    for id in ["msg_3", "msg_4"] {
+        hear(30, "inbox.cancelled", json!({ "inboxID": id }));
+    }
+    assert_eq!(hear(31, "inbox.cancelled", json!({ "inboxID": "msg_s" })), None);
+    assert_eq!(hear(32, "inbox.enqueued", user("msg_5")), Some((TurnPhase::Admitted, 32)));
+}
+
+#[test]
+fn a_command_of_the_users_own_says_how_long_it_ran() {
+    // `packages/schema/src/session-event.ts`, `Shell.Started` and `Shell.Ended`.
+    let shell = json!({ "id": "sh_1", "command": "sleep 2", "status": "running", "metadata": {} });
+    let began = at(1_000, event("evt_1", "session.shell.started", json!({ "shell": shell })));
+    let output = json!({ "output": "done", "cursor": 4, "size": 4, "truncated": false });
+    let ended = at(3_000, event("evt_2", "session.shell.ended", json!({ "shell": shell, "output": output })));
+    let live = timeline_of(&mut projector(), &[began, ended]);
+    let stored = json!({ "id": "msg_1", "type": "shell", "command": "sleep 2", "output": output,
+        "time": { "created": 1_000, "completed": 3_000 } });
+    let (stored, _) = project_history(&[stored], &ToolDisplays::default());
+    let times: Vec<_> = live.messages().iter().map(|message| (message.role, message.facts.time)).collect();
+    assert_eq!(times, stored.iter().map(|message| (message.role, message.facts.time)).collect::<Vec<_>>());
+    let over = Span {
+        began: Some(UtcTimestamp::from_epoch_millis(1_000)),
+        ended: Some(UtcTimestamp::from_epoch_millis(3_000)),
+    };
+    assert_eq!(times, [(MessageRole::User, Span { ended: None, ..over }), (MessageRole::Assistant, over)]);
 }
 
 /// Models number their calls as they like, so two chats have a call of the same number at a time, and a chat has one
@@ -408,7 +604,9 @@ fn the_first_delivered_prompt_names_the_running_turn_and_a_steered_one_joins_it(
     let interrupted = event("evt_i", "session.execution.interrupted", json!({ "reason": "shutdown" }));
     projector.project(&interrupted);
     let resumed = projector.project(&event("evt_r", "session.execution.started", json!({})));
-    let [EngineLiveNotification::SessionEvent { event, .. }] = resumed.as_slice() else { panic!("{resumed:?}") };
+    let [EngineLiveNotification::SessionEvent { event, .. }, phase] = resumed.as_slice() else { panic!("{resumed:?}") };
+    let is_phase = |event: &TimelineEvent| matches!(event, TimelineEvent::PhaseChanged { .. });
+    assert!(matches!(phase, EngineLiveNotification::SessionEvent { event, .. } if is_phase(&event.event)));
     assert!(
         matches!(&event.event, TimelineEvent::ExecutionStarted { turn_id: Some(turn) } if turn.as_str() == "msg_1"),
         "an engine restart resumes the same turn"
@@ -435,7 +633,7 @@ fn a_tool_call_is_shown_once_its_provenance_is_known() {
     let card = |timeline: &SessionTimeline| {
         let message = timeline.messages().first()?;
         match &message.parts.first()?.content {
-            codepuppy_session::timeline::PartContent::ToolCall(part) => Some(part.display.clone()),
+            PartContent::ToolCall(part) => Some(part.display.clone()),
             other => panic!("{other:?}"),
         }
     };

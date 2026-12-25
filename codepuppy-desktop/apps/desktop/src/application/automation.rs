@@ -3503,7 +3503,7 @@ mod tests {
         assert_eq!(host.failed_automations(), 2, "neither one that is paused nor a time the cloud passed over");
 
         // All the runs of a task are read for the table that lists them, and for nothing else.
-        let read = || host.core.borrow().automations().histories_read.swap(0, Ordering::SeqCst);
+        let read = || super::automation_host::HISTORIES_READ.take();
         let [(first_window, mut first), (second, _)] = windows;
         read();
         listed(second);

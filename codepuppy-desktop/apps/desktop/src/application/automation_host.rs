@@ -469,6 +469,12 @@ const SCHEDULED: EngineDemand = EngineDemand::automation(ActivationPolicy::OnSch
 /// What a run the user starts needs it for.
 const BY_HAND: EngineDemand = EngineDemand::automation(ActivationPolicy::OnDemand, ActivationReason::UserAction);
 
+#[cfg(test)]
+thread_local! {
+    /// How often all the runs of a task were read for a page this thread drew.
+    pub(super) static HISTORIES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// A copy of the automation state for reading: pages and snapshots read it while a change may be
 /// running on the host's background worker, so drawing never waits for the ledger.
 #[derive(Clone, Debug)]
@@ -482,9 +488,6 @@ pub struct AutomationView {
     zone: LocalZone,
     wakes: Option<Arc<WakePlan>>,
     watch: Arc<ScheduleWatch>,
-    /// How often all the runs of a task were read.
-    #[cfg(test)]
-    pub(super) histories_read: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// What became of a question to a model.
@@ -587,8 +590,6 @@ impl AutomationHost {
             zone: self.zone.clone(),
             wakes: self.wakes.clone(),
             watch: Arc::clone(&self.watch),
-            #[cfg(test)]
-            histories_read: Arc::default(),
         }
     }
 
@@ -990,7 +991,7 @@ impl AutomationView {
     /// [`Self::summary`].
     pub(crate) fn runs_of(&self, id: &AutomationId) -> Vec<Ran<'_>> {
         #[cfg(test)]
-        self.histories_read.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        HISTORIES_READ.with(|read| read.set(read.get() + 1));
         self.service.as_ref().map(|service| service.runs_of(id)).unwrap_or_default()
     }
 

@@ -20,7 +20,8 @@ use codepuppy_contracts::models::{
 use codepuppy_contracts::settings::ModelSettings;
 
 use crate::catalog_wire::{BYOK_ADAPTERS, ModelTraits, ModelTraitsIndex, byok_adapter};
-use crate::custom_providers::{CustomProvidersV1, PLATFORM_PROVIDER_ID};
+use crate::custom_providers::CustomProvidersV1;
+use crate::payer::Payer;
 use crate::{ModelChoice, SavedDefault};
 
 /// Suffix of the engine-side provider id of an injected BYOK direct node (`<id>-byok`).
@@ -308,7 +309,7 @@ pub fn resolve_default_model(ctx: &ModelResolveCtx) -> DefaultResolution {
 /// The saved model of new chats, when it runs on a service of the user's own. It is judged like a pick: one that
 /// cannot run now stays and says why, and never becomes a model of the platform, which costs money.
 pub fn own_default(saved: &SavedDefault) -> Option<&EngineModelRef> {
-    saved.as_ref().filter(|saved| saved.provider_id.as_str() != PLATFORM_PROVIDER_ID)
+    saved.as_ref().filter(|saved| Payer::of(&saved.provider_id) == Payer::User)
 }
 
 /// The platform model the user saved for new chats, if it is usable right now (#2000). `None` falls through.
@@ -373,7 +374,7 @@ pub fn model_source(
 /// Whether what runs with `model` uses the quota of the platform. Without one the engine chooses, which takes one of
 /// the platform for whoever is signed in.
 pub fn uses_platform_quota(model: Option<&EngineModelRef>, is_signed_in: bool) -> bool {
-    is_signed_in && model.is_none_or(|model| model.provider_id.as_str() == PLATFORM_PROVIDER_ID)
+    is_signed_in && model.is_none_or(|model| Payer::of(&model.provider_id) == Payer::Platform)
 }
 
 /// The model a send runs on, or why there is none. This is the single executability verdict:

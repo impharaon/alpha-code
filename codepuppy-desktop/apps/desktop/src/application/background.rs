@@ -246,6 +246,7 @@ impl DesktopHost {
         ];
         let engine = [&core.kernel.lanes.prompt, &core.kernel.lanes.control, &core.kernel.lanes.engine];
         let outside = [
+            &core.kernel.lanes.renewal,
             &core.kernel.lanes.cloud,
             &core.kernel.lanes.files,
             &core.kernel.lanes.folder,

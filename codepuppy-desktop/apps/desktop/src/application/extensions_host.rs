@@ -2572,6 +2572,7 @@ impl ExtensionsHost {
         scope: LedgerScope,
     ) -> Result<InstallStep, CustomizationError> {
         let offer = self.shelf.offer(id.as_str()).ok_or(CustomizationError::NotOffered)?;
+        offer.package.definition.check_names().map_err(CustomizationError::Refused)?;
         let definition = Arc::new(offer.package.definition.clone());
         let subject = subject_of(&definition, project_in(&scope));
         if let Some(install) = self.on_its_way(&subject, account) {
@@ -2663,7 +2664,7 @@ impl ExtensionsHost {
         }
         let offer = self.shelf.offer(id).ok_or(HubInstallRefusal::Invalid)?;
         let definition = &offer.package.definition;
-        if self.is_denied(definition) {
+        if self.is_denied(definition) || definition.check_names().is_err() {
             return Err(HubInstallRefusal::Unavailable);
         }
         let digest = definition.digest;

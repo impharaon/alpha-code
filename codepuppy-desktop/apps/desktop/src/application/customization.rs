@@ -1842,7 +1842,18 @@ mod tests {
         /// A published package that runs code of its own, which the user has to agree to: the files of
         /// [`superpowers`], as they are in the ZIP.
         fn with_code() -> Offer {
-            let ConvertedPlugin { definition, files } = superpowers();
+            Self::of(sample("opencode"))
+        }
+
+        /// A published package whose command has the name of one the application brings.
+        fn with_a_command_of_ours() -> Offer {
+            let mut plugin = sample("claude:feature-dev");
+            let mut entries = plugin.definition["entries"].as_array_mut().unwrap().iter_mut();
+            entries.find(|entry| entry["kind"] == "command").unwrap()["sourceName"] = json!("review");
+            Self::of(plugin)
+        }
+
+        fn of(ConvertedPlugin { definition, files }: ConvertedPlugin) -> Offer {
             let long = |value: usize| u32::try_from(value).unwrap().to_le_bytes();
             let (mut zip, mut listed) = (Vec::new(), Vec::new());
             for (path, content) in &files {
@@ -3053,8 +3064,13 @@ mod tests {
 
     /// The kernel's conversion of `obra/superpowers`: a skill and an engine plugin module.
     fn superpowers() -> ConvertedPlugin {
+        sample("opencode")
+    }
+
+    /// What the kernel made of a real plugin.
+    fn sample(name: &str) -> ConvertedPlugin {
         let samples = json_file("codepuppy-desktop/crates/codepuppy-extensions/testdata/converted-plugins.json");
-        let sample = &samples["samples"]["opencode"];
+        let sample = &samples["samples"][name];
         let bytes = |value: &Value| decode_base64(value.as_str().unwrap()).unwrap();
         ConvertedPlugin {
             definition: serde_json::from_slice(&bytes(&sample["definition"])).unwrap(),
@@ -3342,6 +3358,25 @@ mod tests {
         assert_eq!((error(&rt), state(&rt, &key)), (None, Some(PackageRuntimeState::NeedsAuth)));
         assert!(on_record(&desk, &key) && desk.published_package(&key).is_some());
         assert!(page(&rt).find("customization/request").is_none());
+    }
+
+    /// As in the released client (`acceptedCatalogPackage`).
+    #[test]
+    fn a_published_package_with_a_command_of_ours_is_not_installed() {
+        let desk = Desk::new("catalog-command");
+        let offer = Offer::with_a_command_of_ours();
+        let id = offer.definition["id"].as_str().unwrap().to_owned();
+        desk.web.publish(1, std::slice::from_ref(&offer));
+        let mut rt = desk.start();
+        press(&mut rt, "app/customize-packages");
+        refresh(&mut rt);
+        let install = first_offer(&rt);
+        press(&mut rt, &install);
+        assert_eq!(failure(&rt), Some(Message::CustomizationCannotRun.key()));
+        let request = install_request(&id, "all-projects", "/tmp/cp-hub-project");
+        let HostReply::HubInstall(reply) = ask(&rt, SidecarInbound::HubInstall(request)) else { panic!() };
+        assert_eq!(reply, HubInstallReply::refused(HubInstallRefusal::Unavailable));
+        assert!(!on_record(&desk, &offer.key()) && desk.web.times(&offer.address()) == 0);
     }
 
     #[test]

@@ -30,6 +30,7 @@ use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_extensions::conversion::ConvertedPlugin;
+use codepuppy_extensions::conversion::local::{LocalFile, convert};
 use codepuppy_extensions::encoding::decode_base64;
 use codepuppy_session::timeline::ExecutionStatus;
 use codepuppy_ui::components::StatusMark;
@@ -41,6 +42,7 @@ use feature_conversation::{
     EXPORTED, HELD, INFO_BUTTON, INFO_FIGURES, OFFERS_MARKED, REVERTED, STOP, TIER_BUTTON, UNDO_EDIT,
 };
 use feature_customization::{BUILTIN_SAVE_KEY, BUILTIN_TEXT_KEY};
+use feature_workspace::FeatureAction as WorkspaceAction;
 use production::poll_until;
 use serde_json::{Value, json};
 use support::*;
@@ -603,6 +605,97 @@ fn the_model_works_with_a_skill_and_its_files_as_long_as_it_is_installed() {
     assert!(!loads(&mut run, "call_off").contains("<skill_files>"));
     let found = machine.world.root.compose().layout.path(LayoutKey::EngineSkills).read_dir().unwrap();
     assert_eq!(found.count(), 0, "where the engine finds skills");
+    assert!(element(&run.rt, WINDOW_ERROR_KEY).is_none());
+    run.quits();
+}
+
+/// An agent of a package that is switched off, or that is for another project, leaves the others of its name: the one
+/// the application brings, the user's own, and the one of another package.
+#[test]
+fn an_agent_of_a_package_goes_without_the_others_of_its_name() {
+    let machine = machine("chat-agents");
+    let own = br#"{ "agents": { "scribe": { "description": "Mine", "system": "Mine.", "mode": "subagent" } } }"#;
+    write(machine.world.root.compose().layout.path(LayoutKey::Config), own);
+    let mut run = Run::start(&machine);
+    run.begins();
+    run.asks("hello", "hello there");
+    let folder = machine.world.root.path.join("other-tool");
+    let row = "customization/installed/all/";
+    let packages = |run: &mut Run| {
+        go(&mut run.rt, Surface::Customization);
+        press(&mut run.rt, "app/customize-packages");
+    };
+    // The last of them tells when the engine knows of what was changed before it.
+    let mut rows = Vec::new();
+    for file in ["explore.md", "scribe.md", "one/helper.md", "two/helper.md", "marker.md"] {
+        write(&folder.join(file), b"---\ndescription: Of a package\n---\n\nWork.\n");
+        go(&mut run.rt, Surface::Customization);
+        press(&mut run.rt, "app/customize-skills");
+        import_from(&mut run.rt, folder.join(file).to_str().unwrap());
+        press(&mut run.rt, "customization/consent:allow");
+        packages(&mut run);
+        let there: Vec<_> = cards(&run.rt, row).into_iter().map(|(key, _)| key).collect();
+        rows.push(there.into_iter().find(|key| !rows.contains(key)).unwrap());
+    }
+    let is_offered = |run: &mut Run, name: &str, is_there: bool| {
+        let deadline = Instant::now() + ENGINE_PATIENCE;
+        go(&mut run.rt, Surface::Conversation);
+        loop {
+            fill(&mut run.rt, COMPOSER, name);
+            let is_offered = node(&run.rt, OFFERS_MARKED).is_some();
+            empty(&mut run.rt, COMPOSER);
+            if is_offered == is_there {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{name}: {is_there}");
+        }
+    };
+    let switches = |run: &mut Run, package: usize| {
+        packages(run);
+        press(&mut run.rt, &rows[package]);
+        choose_in(&mut run.rt, "customization/detail:menu", Message::CustomizationTurnOn);
+    };
+    is_offered(&mut run, "@marker", true);
+    for package in [0, 1, 3, 4] {
+        switches(&mut run, package);
+    }
+    is_offered(&mut run, "@marker", false);
+    let is_there = |run: &mut Run, name: &str| {
+        fill(&mut run.rt, COMPOSER, name);
+        let is_there = node(&run.rt, OFFERS_MARKED).is_some();
+        empty(&mut run.rt, COMPOSER);
+        is_there
+    };
+    let left = ["@explore", "@scribe", "@helper"].map(|name| (name, is_there(&mut run, name)));
+    assert_eq!(left, [("@explore", true), ("@scribe", true), ("@helper", true)]);
+    switches(&mut run, 2);
+    is_offered(&mut run, "@helper", false);
+
+    // One that is for this folder alone is not in the way of anything in another.
+    let window = id_of(&run.rt);
+    let [open] = &run.host.workspaces_snapshot().open[..] else { panic!("one folder is open") };
+    let scope = InstallScope::Project { project_id: open.project.clone() };
+    go(&mut run.rt, Surface::Customization);
+    for file in ["explore.md", "scribe.md", "helper.md"] {
+        let path = folder.join("here").join(file);
+        let agent =
+            convert(path.to_str().unwrap(), LocalFile::Agent(b"---\ndescription: Here\n---\n\nWork.\n".to_vec()));
+        run.host.import_plugin(window, agent.unwrap(), scope.clone()).unwrap();
+        settle_writes(&mut run.rt);
+        press(&mut run.rt, "customization/consent:allow");
+    }
+    is_offered(&mut run, "@helper", true);
+    let other = machine.world.root.path.join("other-folder");
+    write(&other.join("other.txt"), b"monday\n");
+    let opens = WorkspaceAction::OpenDirectory { path: other.to_str().unwrap().to_owned() };
+    run.host.workspace_action(window, opens).unwrap();
+    let is_there = |rt: &Runtime<WindowShell>| {
+        host_of(rt).chat(window).is_some_and(|chat| chat.directory.as_str().ends_with("/other-folder"))
+    };
+    run.wait("the other folder", is_there);
+    is_offered(&mut run, "@helper", false);
+    is_offered(&mut run, "@explore", true);
+    is_offered(&mut run, "@scribe", true);
     assert!(element(&run.rt, WINDOW_ERROR_KEY).is_none());
     run.quits();
 }

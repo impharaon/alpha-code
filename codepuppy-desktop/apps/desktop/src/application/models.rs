@@ -80,6 +80,8 @@ struct CustomEndpoints {
     pending: Option<CustomProvidersV1>,
     /// Those the user switched off, which the document does not say.
     switched_off: BTreeSet<ProviderId>,
+    /// The last set of switched-off services confirmed on disk.
+    confirmed_switched_off: BTreeSet<ProviderId>,
     /// How many changes of that are on their way to the disk.
     switching: usize,
     /// Counts accepted saves; only the latest one clears `pending`.
@@ -271,9 +273,12 @@ fn platform_catalog(bytes: &[u8]) -> Result<PlatformCatalogV4, HostError> {
     decoded.ok_or(HostError::Models(ModelsError::Catalog(CatalogError::Invalid)))
 }
 
-/// The endpoints the user switched off in an earlier run.
-fn switched_off(left: &AppStateFileStore) -> BTreeSet<ProviderId> {
-    left.read().map(|document| document.state().services_off).unwrap_or_default()
+/// The endpoints the user switched off on disk; `None` when the file cannot be read or is damaged.
+fn switched_off(left: &AppStateFileStore) -> Option<BTreeSet<ProviderId>> {
+    match left.read().ok()? {
+        AppStateDocument::Missing { state } | AppStateDocument::Valid { state, .. } => Some(state.services_off),
+        AppStateDocument::Corrupt { .. } => None,
+    }
 }
 
 /// Nobody heard how a save ended: what is on the disk is read back.
@@ -336,6 +341,7 @@ impl ModelsScope {
                 list: CustomListState::NotRead,
                 pending: None,
                 switched_off: BTreeSet::new(),
+                confirmed_switched_off: BTreeSet::new(),
                 switching: 0,
                 seq: 0,
                 keyed_saves: BTreeMap::new(),
@@ -525,9 +531,13 @@ impl HostCore {
             ModelsEffect::SwitchStored(off) => {
                 let switching = &mut self.models.custom.switching;
                 *switching = switching.saturating_sub(1);
+                if let Some(confirmed) = &off {
+                    self.models.custom.confirmed_switched_off.clone_from(confirmed);
+                }
                 // Only the last one knows what became of all of them.
-                if let (0, Some(off)) = (*switching, off) {
-                    self.models.show_switches(off);
+                if *switching == 0 {
+                    let shown = off.unwrap_or_else(|| self.models.custom.confirmed_switched_off.clone());
+                    self.models.show_switches(shown);
                 }
             }
             ModelsEffect::Restored { custom } => self.endpoints_restored(custom),
@@ -574,6 +584,7 @@ impl HostCore {
         models.custom.pending = None;
         models.custom.error = None;
         models.custom.switched_off.clear();
+        models.custom.confirmed_switched_off.clear();
         models.custom.registers = None;
         models.keys = ByokKeyStatus::default();
         models.lists = Lists::default();
@@ -591,7 +602,10 @@ impl HostCore {
         let read = move || -> Settle<ModelsScope> {
             let (custom, off) = (custom.read_document(), switched_off(&left));
             Box::new(move |own, _, effects| {
-                own.custom.switched_off = off;
+                if let Some(off) = off {
+                    own.custom.confirmed_switched_off.clone_from(&off);
+                    own.custom.switched_off = off;
+                }
                 effects.look_again(ModelsEffect::Restored { custom });
                 None
             })
@@ -1293,9 +1307,9 @@ impl HostCore {
         let store = self.models.app_state.clone();
         let keep = move || -> Settle<ModelsScope> {
             let kept = store.update(AppStateCommand::SetServiceOff { service, is_off: !enabled });
-            let off = switched_off(&store);
+            let off = kept.as_ref().ok().map(|state| state.services_off.clone()).or_else(|| switched_off(&store));
             Box::new(move |_, _, effects| {
-                effects.settle(ModelsEffect::SwitchStored(Some(off)));
+                effects.settle(ModelsEffect::SwitchStored(off));
                 kept.err().map(HostError::AppState)
             })
         };
@@ -1366,7 +1380,9 @@ impl HostCore {
     /// Reads what is stored about models here: the custom endpoint document, the platform catalog and
     /// what else an earlier run left, with the keys there are.
     pub(super) fn load_custom_providers(&mut self) {
-        self.models.custom.switched_off = switched_off(&self.models.app_state);
+        let off = switched_off(&self.models.app_state).unwrap_or_default();
+        self.models.custom.confirmed_switched_off.clone_from(&off);
+        self.models.custom.switched_off = off;
         self.read_custom_providers();
         let stored = StoredCatalog::at(&self.platform_catalog_path());
         self.models.take_stored_catalog(stored);

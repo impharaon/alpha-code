@@ -258,11 +258,7 @@ impl DesktopHost {
             CommandRoute::Workspace(action) => return self.workspace_action(window, action),
             CommandRoute::Customization(action) => return self.customization_action(window, action),
             CommandRoute::RunSelectedAutomation => {
-                let selected = {
-                    let core = self.core.borrow();
-                    let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-                    core.automation_props(state).selected
-                };
+                let selected = self.core.borrow().shown_automation(window);
                 let id =
                     selected.ok_or(AutomationError::Domain(codepuppy_automation::DomainError::UnknownAutomation))?;
                 return self.automation_action(window, AutomationAction::RunNow(id));

@@ -21,7 +21,7 @@ use crate::navigation::Surface;
 mod automations;
 mod customization;
 
-pub use automations::{FILTER_KEY, NEW_KEY, automations, task_key};
+pub use automations::{ALLOW_LOGIN_KEY, FILTER_KEY, LOGIN_KEY, NEW_KEY, PAUSE_KEY, automations, task_key};
 pub use customization::{PackageList, REREAD_KEY, channel_key, customization, package_key};
 
 /// Key of the sidebar, and of the list a press in it names.
@@ -93,6 +93,12 @@ pub enum SidebarTarget {
     NewAutomation,
     /// Which automations are listed.
     Automations(TaskFilter),
+    /// All automations rest, or go on.
+    PauseAutomations(bool),
+    /// Whether the application starts when the user logs in.
+    StartAtLogin(bool),
+    /// The page of the system where the user allows that.
+    AllowLogin,
 }
 
 /// What stands left of a page, with where everything in it leads.

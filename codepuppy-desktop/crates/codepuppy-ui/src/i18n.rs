@@ -417,6 +417,10 @@ messages! {
         zh: "还有任务没停下来，没有清除任何内容，请稍后重试",
         en: "Something is still running, so nothing was cleared. Try again shortly."
     }
+    SettingsClearWakesLeft = "settings.clear.wakes-left" {
+        zh: "数据已清除，但系统里还留着 Code Puppy 的定时启动，请再清一次",
+        en: "The data was cleared, but the system still starts Code Puppy on a schedule. Clear again."
+    }
     SettingsClearKeepsKey = "settings.clear.keeps-key" {
         zh: "macOS 钥匙串里的 com.tide.codepuppy.desktop 会留下。加密的文件删掉后它什么也打不开；不想留的话，可以在“钥匙串访问”里删掉",
         en: "The com.tide.codepuppy.desktop entry in the macOS keychain stays. It opens nothing once the encrypted files are gone, and you can delete it in Keychain Access."
@@ -960,9 +964,9 @@ messages! {
     CustomizationInstallDecline = "customization.install.decline" { zh: "拒绝安装", en: "Decline install" }
 
     // ── automation ──────────────────────────────────────────────────────────────────────
-    AutomationListLabel = "automation.list.label" { zh: "自动化任务", en: "Automation tasks" }
-    AutomationEmpty = "automation.empty" { zh: "还没有自动化任务", en: "No automation tasks yet" }
-    AutomationScheduleLabel = "automation.schedule.label" { zh: "运行时间", en: "Schedule" }
+    AutomationPauseAll = "automation.pause-all" { zh: "全部暂停", en: "Pause all" }
+    AutomationResumeAll = "automation.resume-all" { zh: "全部恢复", en: "Resume all" }
+    AutomationNextRunLabel = "automation.next-run.label" { zh: "下次运行", en: "Next run" }
     AutomationRunNow = "automation.run-now" { zh: "立即运行", en: "Run now" }
     AutomationCancelRun = "automation.cancel-run" { zh: "取消运行", en: "Cancel run" }
     AutomationHistoryLabel = "automation.history.label" { zh: "运行记录", en: "Run history" }
@@ -972,11 +976,7 @@ messages! {
     AutomationRunFailed = "automation.run.failed" { zh: "失败", en: "Failed" }
     AutomationRunCancelled = "automation.run.cancelled" { zh: "已取消", en: "Cancelled" }
     AutomationRunBlocked = "automation.run.blocked" { zh: "未通过审核", en: "Did not pass content review" }
-    AutomationCloudProgress = "automation.cloud.progress" { zh: "云端执行进度", en: "Cloud task progress" }
-    AutomationEnabledLabel = "automation.enabled.label" { zh: "启用任务", en: "Enable task" }
-    AutomationViewReport = "automation.view-report" { zh: "查看报告", en: "View report" }
-    AutomationEdit = "automation.edit" { zh: "编辑任务", en: "Edit task" }
-    AutomationSave = "automation.save" { zh: "保存任务", en: "Save task" }
+    AutomationEnabledLabel = "automation.enabled.label" { zh: "启用", en: "Enabled" }
     AutomationDelete = "automation.delete" { zh: "删除任务", en: "Delete task" }
     AutomationAlreadyRunning = "automation.already-running" {
         zh: "这个任务正在运行，结束后再试",
@@ -985,15 +985,192 @@ messages! {
     AutomationNotStarted = "automation.not-started" { zh: "任务没有启动，请重试", en: "The task didn’t start. Try again." }
     AutomationTaskBlank = "automation.task-blank" { zh: "请填写任务名称和内容", en: "Give the task a name and instructions." }
     AutomationNew = "automation.new" { zh: "新建自动化", en: "New automation" }
+    AutomationLogin = "automation.login" { zh: "登录时启动 Code Puppy", en: "Open Code Puppy at login" }
+    AutomationLoginWaits = "automation.login.waits" {
+        zh: "要先在系统设置里允许",
+        en: "Allow it in System Settings first"
+    }
+    AutomationLoginAllow = "automation.login.allow" { zh: "打开系统设置", en: "Open System Settings" }
+    AutomationLoginNotOn = "automation.login.not-on" {
+        zh: "没能设为登录时启动，请再试一次",
+        en: "Couldn’t set it to open at login. Try again."
+    }
+    AutomationLoginNotOff = "automation.login.not-off" {
+        zh: "没能取消登录时启动，请再试一次",
+        en: "Couldn’t stop it opening at login. Try again."
+    }
     AutomationPlaceLabel = "automation.place.label" { zh: "运行位置", en: "Runs on" }
     AutomationPlaceAll = "automation.place.all" { zh: "全部", en: "All" }
     AutomationPlaceLocal = "automation.place.local" { zh: "本机", en: "This Mac" }
     AutomationPlaceCloud = "automation.place.cloud" { zh: "云端", en: "Cloud" }
     AutomationNone = "automation.none" { zh: "没有任务", en: "No automations" }
     AutomationUnreadable = "automation.unreadable" { zh: "读不到任务列表", en: "The automations can’t be read" }
-    AutomationReportNoRerun = "automation.report.no-rerun" {
-        zh: "查看报告不会重新运行任务",
-        en: "Viewing a report doesn’t run the task again."
+    AutomationNoneLocal = "automation.none.local" { zh: "当前筛选下没有本机任务", en: "No automations on this Mac" }
+    AutomationNoneCloud = "automation.none.cloud" { zh: "当前筛选下没有云端任务", en: "No automations in the cloud" }
+    AutomationNoneHint = "automation.none.hint" {
+        zh: "切换为全部任务或新建一条自动化",
+        en: "Show all of them, or make a new one"
+    }
+    AutomationShowAll = "automation.show-all" { zh: "查看全部", en: "Show all" }
+    AutomationMore = "automation.more" { zh: "更多", en: "More" }
+    AutomationRunHere = "automation.run-here" { zh: "在本机试跑", en: "Try it on this Mac" }
+    AutomationRunHint = "automation.run-now.hint" { zh: "加入队列，按顺序运行", en: "Runs in turn" }
+    AutomationRunHereHint = "automation.run-here.hint" {
+        zh: "在本机跑一次，不改云端排程",
+        en: "Runs once here. The cloud schedule stays."
+    }
+    AutomationStopRun = "automation.stop-run" { zh: "停止本次", en: "Stop this run" }
+    AutomationStopping = "automation.stopping" { zh: "正在停止", en: "Stopping" }
+    AutomationPaused = "automation.paused" { zh: "已暂停", en: "Paused" }
+    AutomationEnded = "automation.ended" { zh: "已结束成功", en: "Succeeded" }
+    AutomationEndedNote = "automation.ended.note" {
+        zh: "含停止，不含跳过与待确认",
+        en: "Counts stopped runs, not skipped or open ones"
+    }
+    AutomationAverage = "automation.average" { zh: "成功平均用时", en: "Average time" }
+    AutomationAverageNote = "automation.average.note" {
+        zh: "仅计有记录的已完成",
+        en: "Completed runs with a record only"
+    }
+    AutomationTabsLabel = "automation.tabs.label" { zh: "任务详情", en: "Automation" }
+    AutomationTabContent = "automation.tab.content" { zh: "任务内容", en: "Task" }
+    AutomationTabSettings = "automation.tab.settings" { zh: "设置", en: "Settings" }
+    AutomationNeverRan = "automation.never-ran" { zh: "还没运行过", en: "Not run yet" }
+    AutomationColumnStarted = "automation.column.started" { zh: "开始时间", en: "Started" }
+    AutomationColumnStatus = "automation.column.status" { zh: "状态", en: "Status" }
+    AutomationColumnTime = "automation.column.time" { zh: "用时", en: "Time" }
+    AutomationColumnResult = "automation.column.result" { zh: "结果", en: "Result" }
+    AutomationColumnActions = "automation.column.actions" { zh: "操作", en: "Actions" }
+    AutomationRunStopped = "automation.run.stopped" { zh: "已停止", en: "Stopped" }
+    AutomationRunWaits = "automation.run.waits" {
+        zh: "你收回了一个文件夹权限，正在进行的任务结束后，这次运行会按新的权限开始",
+        en: "You took back access to a folder. This run starts with the new permissions once the work in progress has ended."
+    }
+    AutomationRunWaited = "automation.run.waited" {
+        zh: "上次运行比计划时间晚开始：你收回了一个文件夹权限，它等到能按新的权限运行时才开始",
+        en: "The last run started later than planned: you had taken back access to a folder, and it waited until it could run with the new permissions."
+    }
+    AutomationRunTimedOut = "automation.run.timed-out" { zh: "超时", en: "Timed out" }
+    AutomationResultShow = "automation.result.show" { zh: "查看结果", en: "View result" }
+    AutomationOpenChat = "automation.open-chat" { zh: "打开会话", en: "Open chat" }
+    AutomationRunAgain = "automation.run-again" { zh: "重新运行", en: "Run again" }
+    AutomationRunsNow = "automation.runs-now" { zh: "这条任务正在运行", en: "This automation is running" }
+    AutomationName = "automation.name" { zh: "名称", en: "Name" }
+    AutomationNameBlank = "automation.name.blank" { zh: "名称不能为空", en: "Give it a name." }
+    AutomationPrompt = "automation.prompt" { zh: "要做的事", en: "What to do" }
+    AutomationPromptBlank = "automation.prompt.blank" { zh: "执行内容不能为空", en: "Say what to do." }
+    AutomationWhen = "automation.when" { zh: "时间", en: "When" }
+    AutomationRepeat = "automation.repeat" { zh: "重复", en: "Repeats" }
+    AutomationWeekday = "automation.weekday" { zh: "星期几", en: "Day of the week" }
+    AutomationMonthDay = "automation.month-day" { zh: "几号", en: "Day of the month" }
+    AutomationEvery = "automation.every" { zh: "间隔", en: "Interval" }
+    AutomationClock = "automation.clock" { zh: "几点", en: "Time" }
+    AutomationClockChoose = "automation.clock.choose" { zh: "请选择时刻", en: "Choose a time" }
+    AutomationProject = "automation.project" { zh: "项目", en: "Project" }
+    AutomationProjectChoose = "automation.project.choose" { zh: "选择项目", en: "Choose a project" }
+    AutomationProjectTitle = "automation.project.title" {
+        zh: "选择任务运行的项目目录",
+        en: "Choose the folder the automation works in"
+    }
+    AutomationNotify = "automation.notify" { zh: "完成后通知我", en: "Tell me when it’s done" }
+    AutomationLimit = "automation.limit" { zh: "单次最长", en: "Longest run" }
+    AutomationLocalHint = "automation.local.hint" {
+        zh: "Code Puppy 退出后也会到点运行，电脑关机时不运行",
+        en: "Runs on time even when Code Puppy is closed, not while the Mac is off"
+    }
+    AutomationCloudHint = "automation.cloud.hint" {
+        zh: "应用关着也按时运行，只发送执行内容，不读项目文件，结果在下次打开应用时存入项目，单次运行有时长上限",
+        en: "Runs on time with the app closed. Only the instructions are sent, no project files. Results are saved to the project when the app opens next. One run has a time limit."
+    }
+    AutomationCloudSignIn = "automation.cloud.sign-in" {
+        zh: "需登录 Code Puppy 账户",
+        en: "Sign in to your Code Puppy account first"
+    }
+    AutomationSentence = "automation.sentence" { zh: "要定时做的事", en: "What to do, and when" }
+    AutomationSentenceHint = "automation.sentence.hint" {
+        zh: "一句话描述：每天早上 9 点，检查本项目未处理的 TODO 并生成清单",
+        en: "In one sentence: every day at 9 am, check this project for open TODOs and list them"
+    }
+    AutomationNoTimeSaid = "automation.no-time-said" {
+        zh: "没认出时间，可在下面选，或",
+        en: "No time found. Choose one below, or"
+    }
+    AutomationAskModel = "automation.ask-model" { zh: "用 AI 解析", en: "Read it with AI" }
+    AutomationAskingModel = "automation.asking-model" { zh: "解析中…", en: "Reading…" }
+    AutomationTemplates = "automation.templates" { zh: "模板", en: "Templates" }
+    AutomationPlan = "automation.plan" { zh: "计划", en: "Schedule" }
+    AutomationUpcoming = "automation.upcoming" { zh: "接下来", en: "Next" }
+    AutomationCreate = "automation.create" { zh: "创建", en: "Create" }
+    AutomationCreateWaits = "automation.create.waits" { zh: "选好时刻后即可创建", en: "Choose a time first" }
+    AutomationWakesFailed = "automation.wakes-failed" {
+        zh: "没能让系统到点启动 Code Puppy，退出应用后不会到点运行",
+        en: "The system couldn’t be told to start Code Puppy when something is due. Nothing runs while the app is closed."
+    }
+    AutomationWakesRefused = "automation.wakes-refused" {
+        zh: "系统不允许 Code Puppy 在后台启动，退出应用后不会到点运行",
+        en: "The system doesn’t let Code Puppy start in the background. Nothing runs while the app is closed."
+    }
+    AutomationModelSaysNothing = "automation.model.no-schedule" {
+        zh: "没识别出周期，请手动选择",
+        en: "No schedule found. Choose one."
+    }
+    AutomationModelUnavailable = "automation.model.unavailable" {
+        zh: "AI 暂不可用",
+        en: "AI isn’t available right now"
+    }
+    AutomationModelBlocked = "automation.model.blocked" { zh: "内容未通过安全审核", en: "The content was blocked" }
+    AutomationCloudLimit = "automation.cloud.limit" {
+        zh: "云端定时任务的数量已达上限，先删掉一条已有的云端任务",
+        en: "The cloud has as many automations as it takes. Delete one first."
+    }
+    AutomationCloudName = "automation.cloud.name" {
+        zh: "云端不接受这个任务名称，换一个更短的名称",
+        en: "The cloud doesn’t take this name. Choose a shorter one."
+    }
+    AutomationCloudCron = "automation.cloud.cron" {
+        zh: "云端算不出下次运行时间，在「时间」里改选每天、每周或每月",
+        en: "The cloud can’t work out the next run. Choose daily, weekly or monthly."
+    }
+    AutomationCloudTooTight = "automation.cloud.too-tight" {
+        zh: "两次执行之间隔得太近，云端不接受，把间隔调长一些",
+        en: "The runs are too close for the cloud. Choose a longer interval."
+    }
+    AutomationCloudTooLong = "automation.cloud.too-long" {
+        zh: "执行内容太长，超出云端单次请求的上限，精简后重试",
+        en: "The instructions are too long for the cloud. Shorten them."
+    }
+    AutomationCloudRateLimited = "automation.cloud.rate-limited" {
+        zh: "操作太频繁，稍等片刻再试",
+        en: "Too many requests. Wait a moment."
+    }
+    AutomationCloudInterval = "automation.cloud.interval" {
+        zh: "云端不支持此间隔，请改用本机",
+        en: "The cloud can’t run at this interval. Run it on this Mac."
+    }
+    AutomationCloudNoAnswer = "automation.cloud.no-answer" {
+        zh: "暂时连不上云端服务，稍后重试",
+        en: "The cloud can’t be reached. Try again later."
+    }
+    AutomationCloudRefused = "automation.cloud.refused" { zh: "云端拒绝了这次操作", en: "The cloud refused this" }
+    AutomationCloudFailing = "automation.cloud.failing" {
+        zh: "云端已暂停：最近几次运行接连失败，修好后关掉再打开开关即可恢复",
+        en: "Paused by the cloud: the last runs failed. Fix it, then switch it off and on."
+    }
+    AutomationCloudStuck = "automation.cloud.stuck" {
+        zh: "云端已暂停：上一次运行迟迟没有结束，关掉再打开开关即可恢复",
+        en: "Paused by the cloud: the last run never ended. Switch it off and on."
+    }
+    AutomationCloudGrant = "automation.cloud.grant" {
+        zh: "云端已暂停：运行授权缺失或已过期，关掉再打开开关即可恢复",
+        en: "Paused by the cloud: its permission is missing or has expired. Switch it off and on."
+    }
+    AutomationCloudGone = "automation.cloud.gone" {
+        zh: "云端已没有这条计划，关掉再打开开关会重新建立",
+        en: "The cloud no longer has this schedule. Switch it off and on to make it again."
+    }
+    AutomationCloudStopped = "automation.cloud.stopped" {
+        zh: "云端已暂停这个任务，可关掉再打开开关",
+        en: "Paused by the cloud. Switch it off and on."
     }
 
     // ── conversation ────────────────────────────────────────────────────────────────────
@@ -1979,8 +2156,6 @@ mod tests {
             (Message::CustomizationOptionsSave, "保存选项", "Save options"),
             (Message::CustomizationInstallConfirm, "确认安装", "Confirm install"),
             (Message::CustomizationInstallDecline, "拒绝安装", "Decline install"),
-            (Message::AutomationEdit, "编辑任务", "Edit task"),
-            (Message::AutomationSave, "保存任务", "Save task"),
             (Message::AutomationDelete, "删除任务", "Delete task"),
         ];
         let (zh, en) = (I18nCatalog::new(Locale::ZhCn), I18nCatalog::new(Locale::EnUs));
@@ -2035,7 +2210,6 @@ mod tests {
         assert_eq!(zh.text(Message::CustomizationAgents), "助手");
         assert_eq!(zh.text(Message::CustomizationConnectors), "连接器");
         assert_eq!(zh.text(Message::CustomizationPackages), "扩展包");
-        assert!(en.text(Message::AutomationReportNoRerun).contains("doesn’t run"));
         // Every command is labelled.
         for command in crate::commands::Command::ALL {
             assert!(!zh.text(command.label()).is_empty(), "{command:?}");
@@ -2078,7 +2252,7 @@ mod tests {
             (Message::CustomizationNeedsConsent, "customization.needs-consent", "需要确认权限后才能使用"),
             (Message::CustomizationTestConnection, "customization.connector.test", "连接测试"),
             (Message::AutomationRunBlocked, "automation.run.blocked", "未通过审核"),
-            (Message::AutomationEnabledLabel, "automation.enabled.label", "启用任务"),
+            (Message::AutomationEnabledLabel, "automation.enabled.label", "启用"),
             (Message::ConversationToolRunning, "conversation.tool.running", "运行中"),
             (Message::ConversationQueuedCancel, "conversation.queued.cancel", "取消排队"),
         ] {
@@ -2086,7 +2260,7 @@ mod tests {
             assert!(!en.text(message).is_empty(), "{key}");
         }
         assert_eq!(en.text(Message::AutomationRunBlocked), "Did not pass content review");
-        assert_eq!(en.text(Message::AutomationEnabledLabel), "Enable task");
+        assert_eq!(en.text(Message::AutomationEnabledLabel), "Enabled");
         // Moderation is its own outcome, never the generic failure wording.
         assert_ne!(zh.text(Message::AutomationRunBlocked), zh.text(Message::AutomationRunFailed));
     }
@@ -2122,7 +2296,7 @@ mod tests {
             (Message::CustomizationConsentAllow, "同意并继续安装", "Allow and install"),
             (Message::CustomizationConnectorHealthy, "连接正常", "Connection healthy"),
             (Message::CustomizationConnectorFailed, "连接失败", "Connection failed"),
-            (Message::AutomationCloudProgress, "云端执行进度", "Cloud task progress"),
+            (Message::AutomationResultShow, "查看结果", "View result"),
             (Message::SettingsClearCredentials, "清除登录凭据", "Clear sign-in credentials"),
             (Message::SettingsClearData, "重置本地应用数据", "Reset local app data"),
             (Message::SettingsCapabilityLabel, "引擎与扩展能力配置", "Engine and capability configuration"),

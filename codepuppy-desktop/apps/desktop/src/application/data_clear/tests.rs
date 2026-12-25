@@ -94,7 +94,7 @@ fn first_run() -> Box<ClearedDomains> {
 }
 
 fn wiped() -> StepEnded {
-    StepEnded::Wiped { credentials_gone: true, emptied: Some(Emptied { removed: true, domains: first_run() }) }
+    StepEnded::Wiped { credentials_gone: true, emptied: Some(Emptied { removed: Ok(()), domains: first_run() }) }
 }
 
 /// Whether the last of `effects` tells the window that pressed: `error`, or what the clear stopped at.
@@ -171,7 +171,7 @@ fn a_lost_step_ends_the_clear_and_wipes_only_with_a_leave() {
     let mut effects = clearing.settle(ticket, StepEnded::Lost(Some(HostError::Interrupted)));
     assert!(effects.len() == 2 && is_told(&effects, Some(&HostError::Interrupted)));
     let ClearEffect::WipeHere { leave, .. } = effects.remove(0) else { panic!("part of it may be gone already") };
-    clearing.clear.finish(leave, false).unwrap();
+    clearing.clear.finish(leave, Err(ClearAbortReason::WipeFailed)).unwrap();
     assert_eq!(clearing.aborted(), Some(&ClearAbortReason::WipeFailed));
     clearing.press();
 }
@@ -210,7 +210,7 @@ fn a_credential_that_may_be_left_behind_is_told_with_the_data_root_emptied() {
     let mut clearing = Clearing::new();
     let ticket = clearing.press();
     clearing.begin_wipe(ticket);
-    let emptied = Some(Emptied { removed: true, domains: first_run() });
+    let emptied = Some(Emptied { removed: Ok(()), domains: first_run() });
     let effects = clearing.settle(ticket, StepEnded::Wiped { credentials_gone: false, emptied });
     assert!(matches!(&effects[..], [ClearEffect::Show { domains: Some(_), .. }, ClearEffect::Tell(..)]));
     assert_eq!((clearing.aborted(), clearing.clear.failure()), (Some(&ClearAbortReason::WipeFailed), INCOMPLETE));
@@ -262,10 +262,10 @@ fn a_data_clear_forgets_every_page_draft_and_selection_of_a_window() {
     core.type_in_workspace(window, String::from("/project"));
     core.type_attachment(window, String::from("/project/a.png"));
     core.type_chat_search(window, String::from("定价"));
-    core.type_automation(window, String::from("summarise"));
     core.type_import(window, String::from("/project/plugin.zip"));
     let id = codepuppy_contracts::entities::AutomationId::new("daily").unwrap();
     core.select_automation(window, Some(id));
+    core.type_automation(window, feature_automation::TextInput::Sentence, String::from("summarise"));
     let summary = core.windows.get(&window).unwrap().summary;
 
     let state = core.windows.get_mut(&window).unwrap();
@@ -274,7 +274,7 @@ fn a_data_clear_forgets_every_page_draft_and_selection_of_a_window() {
     let parts = &state.parts;
     assert!(parts.models().form().is_none() && parts.extensions().import_input().is_empty());
     assert_eq!((parts.workspace().typed(), parts.conversation().attachment_input()), ("", ""));
-    assert_eq!((parts.conversation().chat_search(), parts.automation().instructions()), (None, ""));
+    assert!(parts.conversation().chat_search().is_none() && parts.automation().new_automation().is_none());
     assert_eq!(parts.automation().selected(), None);
     assert_eq!(state.summary, summary, "the page and theme stay");
 
@@ -283,5 +283,6 @@ fn a_data_clear_forgets_every_page_draft_and_selection_of_a_window() {
     let parts = &state.parts;
     assert!(parts.models().form().is_some() && !parts.extensions().import_input().is_empty());
     assert_eq!((parts.workspace().typed(), parts.conversation().attachment_input()), ("/project", "/project/a.png"));
-    assert_eq!((parts.conversation().chat_search(), parts.automation().instructions()), (Some("定价"), "summarise"));
+    let written = parts.automation().new_automation().map(|new| new.sentence.as_str());
+    assert_eq!((parts.conversation().chat_search(), written), (Some("定价"), Some("summarise")));
 }

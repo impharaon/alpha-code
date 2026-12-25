@@ -158,8 +158,6 @@ pub(super) enum ConversationEffect {
     GiveUp(WindowId),
     /// The session domain has work for the engine that no press waits for.
     Drain,
-    /// `text` belongs to the draft of `key` again, unless something was typed there since.
-    GiveBack { key: DraftKey, text: String },
     /// A message of the chat `key` was refused, and its draft holds another one by now.
     Refused { key: DraftKey, error: HostError },
     /// What an earlier run kept of what was typed and not sent.
@@ -438,11 +436,6 @@ impl HostCore {
             ConversationEffect::Admitted => self.prompt_admitted(),
             ConversationEffect::GiveUp(window) => self.give_up_unconfirmed(window),
             ConversationEffect::Drain => drop(self.drain_session_effects(None)),
-            ConversationEffect::GiveBack { key, text } => {
-                if self.message_written(&key).is_empty() {
-                    self.write_draft(key, text)?;
-                }
-            }
             ConversationEffect::Refused { key, error } => self.tell_of_send(key, error),
             ConversationEffect::UnsentRead(texts) => self.unsent_texts_read(texts),
             ConversationEffect::LookForFiles(window) => {

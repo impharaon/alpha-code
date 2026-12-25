@@ -131,16 +131,16 @@ export const SURFACES: Record<string, Binding> = {
     says: { gap: "定制中心" },
   },
   "overlay.automations": {
-    action: "CREATE_COMMAND",
+    action: "CREATE",
     proof: {
       in: "a_first_task_is_made_on_its_page",
       says: [
         'press(rt, "automation/new-create");',
-        'until(rt, "the task", |rt| offers(rt, "automation/task", "巡检项目").is_some());',
+        'until(rt, "the task", |rt| automation_row(rt, "巡检项目").is_some());',
       ],
     },
-    seen: ["automation/task"],
-    says: { gap: "每日定时" },
+    seen: ["app/automation/", "task_key"],
+    says: { gap: "设置页里的开关" },
   },
   "inline.composer": {
     action: "COMPOSER",
@@ -274,7 +274,7 @@ export const IPC: Record<string, Binding> = {
     proof: {
       says: [
         "let reply = cloud_tool(&host.sidecar_answers(), epoch, &session, CloudCallTool::CloudDispatch, review);",
-        'assert_eq!(badge(&rt, "automation/cloud-0-status"), Some(Message::AutomationRunSucceeded.key()));',
+        'assert_eq!(text_of(&rt, "automation/run-0-cloud-0-status"), succeeded);',
       ],
     },
     seen: ["DispatchOutcome", "cloud_dispatch", "GENERATE"],
@@ -685,18 +685,16 @@ export const IPC: Record<string, Binding> = {
   },
   "ipc.automations": {
     action: "ScheduleSpec",
-    unserved: 4,
     proof: {
       in: "a_first_task_is_made_on_its_page",
       says: [
-        'press(rt, "automation/new-schedule-choice#0");',
+        'compose(rt, "automation/sentence", "mei xiao shi xun jian xiang mu", "每小时巡检项目");',
         'press(rt, "automation/new-create");',
-        'until(rt, "the task", |rt| offers(rt, "automation/task", "巡检项目").is_some());',
+        'until(rt, "the task", |rt| automation_row(rt, "巡检项目").is_some());',
       ],
     },
-    seen: ["automation/new-", "automation/task"],
-    absent: ["pause_all", "CloudSchedule", "SMAppService"],
-    says: { gap: "cron", justification: "状态直接从领域快照取" },
+    seen: ["automation/", "LoginItemState"],
+    says: { gap: "云端日程", justification: "状态直接从领域快照取" },
     published: /^(automations-(list|save|edit|delete|toggle|pause-all|login-item|nl-llm|cloud-sync)|automation-event)$/,
   },
   "ipc.runner": {
@@ -709,7 +707,7 @@ export const IPC: Record<string, Binding> = {
       ],
     },
     seen: ["run_due_work", "poll_automation_schedule", "start_background_schedule_ticker"],
-    absent: ["SMAppService", "schtasks", "LaunchdWakes::new"],
+    absent: ["schtasks"],
     says: { gap: "launchd", justification: "共用一个引擎" },
     published: /^(automations-(run-now|stop|recheck)|automation-engine-connection)$/,
   },
@@ -1087,7 +1085,7 @@ export const CALLBACKS: Record<string, Binding> = {
     action: "WakeDetector",
     proof: { says: ["world.clock.sleep_millis(HOUR / 2);", 'drive(&host, "the end", has_ended);'] },
     seen: ["CatchUpPolicy", "catch_up", "notify_system_wake"],
-    absent: ["SMAppService", "schtasks", "LaunchdWakes::new"],
+    absent: ["schtasks"],
     says: { gap: "睡眠通知" },
     published: /^power:/,
   },
@@ -1125,20 +1123,19 @@ export const CALLBACKS: Record<string, Binding> = {
   notifications: {
     action: "SetSound",
     proof: { says: ['press(&mut rt, &format!("settings/sound-agent-option#{index}"));', '.sounds.agent, "yup-02");'] },
-    absent: ["UNUserNotificationCenter", "NSUserNotification", "show_notification"],
+    seen: ["NotificationTarget"],
     says: { gap: "系统通知" },
     published: /^notification$/,
   },
   "login-item": {
-    action: "start_background_schedule_ticker",
+    action: "LoginSwitch",
     proof: {
       says: [
-        "host.start_background_schedule_ticker(Duration::from_millis(2), move || {",
-        "while starts() == 0 {",
-        "assert!(!host.is_ticking());",
+        "press(&mut rt, LOGIN_KEY);",
+        "assert_eq!((shown(), entry.is()), (Some((true, false)), LoginItemState::On));",
       ],
     },
-    absent: ["SMAppService", "dyn LoginItemPort"],
+    seen: ["LoginItemPort"],
     says: { gap: "登录时启动" },
     published: /^app:setLoginItemSettings$/,
   },

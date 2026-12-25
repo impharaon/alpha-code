@@ -45,7 +45,7 @@ pub struct ArtifactRef {
 impl ArtifactRef {
     /// Reads a descriptor. One that says neither the size nor the digest of its bytes cannot be
     /// checked and is refused, as is one whose bytes are anywhere but under its own id.
-    fn decode(descriptor: &Value) -> Option<Self> {
+    pub(crate) fn decode(descriptor: &Value) -> Option<Self> {
         let text = |name: &str| descriptor.get(name).and_then(Value::as_str);
         let id = text("id").filter(|id| {
             id.starts_with("art_")

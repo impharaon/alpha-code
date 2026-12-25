@@ -7,7 +7,9 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
-use codepuppy_contracts::entities::{AccountEpoch, CloudAuthMode, CloudJobId, IdError, ProjectId, RequestId};
+use codepuppy_contracts::entities::{
+    AccountEpoch, CloudAuthMode, CloudJobId, CloudScheduleId, IdError, ProjectId, RequestId,
+};
 use codepuppy_contracts::primitives::Sha256Digest;
 use serde::{Deserialize, Serialize};
 
@@ -119,6 +121,8 @@ impl FirstPartyCloudTool {
 pub enum HttpMethod {
     Get,
     Post,
+    Patch,
+    Delete,
 }
 
 /// Which locked size limit a request body is held to.
@@ -153,6 +157,15 @@ pub enum CloudRoute {
     LedgerPage,
     /// What the account has, for display.
     AccountOverview,
+    /// The schedules the cloud keeps for the account.
+    Schedules,
+    ScheduleMake,
+    ScheduleChange,
+    ScheduleEnd,
+    /// The jobs those schedules started.
+    FiredJobs,
+    /// What a job made.
+    JobFiles,
 }
 
 impl CloudRoute {
@@ -162,7 +175,12 @@ impl CloudRoute {
             | Self::JobStatus
             | Self::ArchiveKeywords
             | Self::LedgerPage
-            | Self::AccountOverview => HttpMethod::Get,
+            | Self::AccountOverview
+            | Self::Schedules
+            | Self::FiredJobs
+            | Self::JobFiles => HttpMethod::Get,
+            Self::ScheduleChange => HttpMethod::Patch,
+            Self::ScheduleEnd => HttpMethod::Delete,
             _ => HttpMethod::Post,
         }
     }
@@ -182,7 +200,7 @@ impl CloudRoute {
                 PayloadClass::NonStreaming
             }
             Self::VideoUnderstand => PayloadClass::NonStreaming,
-            Self::JobDispatch => PayloadClass::ServiceEnvelope,
+            Self::JobDispatch | Self::ScheduleMake | Self::ScheduleChange => PayloadClass::ServiceEnvelope,
             Self::ArchiveTurn => PayloadClass::ArchiveTurn,
             Self::AccountStatus
             | Self::JobStatus
@@ -190,13 +208,17 @@ impl CloudRoute {
             | Self::ArchiveKeywords
             | Self::WalletTicket
             | Self::LedgerPage
-            | Self::AccountOverview => PayloadClass::Control,
+            | Self::AccountOverview
+            | Self::Schedules
+            | Self::ScheduleEnd
+            | Self::FiredJobs
+            | Self::JobFiles => PayloadClass::Control,
         }
     }
 
     /// True when sending has an effect on the server; such requests carry an idempotency key.
     pub const fn mutating(self) -> bool {
-        matches!(self.method(), HttpMethod::Post)
+        !matches!(self.method(), HttpMethod::Get)
     }
 }
 
@@ -379,12 +401,18 @@ pub struct DirectCloudHttpRequest {
     route: CloudRoute,
     tool: Option<FirstPartyCloudTool>,
     job: Option<CloudJobId>,
+    schedule: Option<CloudScheduleId>,
     query: Vec<(&'static str, String)>,
     body: Vec<u8>,
     uploads: Vec<UploadIntent>,
 }
 
 impl DirectCloudHttpRequest {
+    /// The same for `schedule`, on a route that is about one.
+    pub(crate) fn about(self, schedule: CloudScheduleId) -> Self {
+        Self { schedule: Some(schedule), ..self }
+    }
+
     pub const fn epoch(&self) -> AccountEpoch {
         self.epoch
     }
@@ -417,6 +445,10 @@ impl DirectCloudHttpRequest {
         self.job.as_ref()
     }
 
+    pub const fn schedule(&self) -> Option<&CloudScheduleId> {
+        self.schedule.as_ref()
+    }
+
     pub fn query(&self) -> &[(&'static str, String)] {
         &self.query
     }
@@ -440,6 +472,7 @@ impl fmt::Debug for DirectCloudHttpRequest {
             .field("route", &self.route)
             .field("tool", &self.tool)
             .field("job", &self.job)
+            .field("schedule", &self.schedule)
             .field("query", &self.query)
             .field("body_bytes", &self.body.len())
             .field("uploads", &self.uploads.len())
@@ -553,6 +586,7 @@ impl<'a> CloudRequestPlanner<'a> {
             route: spec.route,
             tool: spec.tool,
             job: spec.job,
+            schedule: None,
             query: spec.query,
             body: spec.body,
             uploads: spec.uploads,

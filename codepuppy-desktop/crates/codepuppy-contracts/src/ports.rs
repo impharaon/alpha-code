@@ -1,7 +1,7 @@
 //! Deterministic time and identifier ports (E6). Domains never read the ambient clock,
 //! environment or home directory; the composition root injects these ports.
 
-use std::sync::atomic::{AtomicI16, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU64, Ordering};
 
 use crate::entities::{IdError, MessageId, PartId, RequestId, SessionId, WindowId};
 use crate::primitives::{LeaseId, UtcTimestamp};
@@ -29,10 +29,10 @@ pub trait ClockPort: Send + Sync {
     fn now_utc(&self) -> UtcTimestamp;
     fn monotonic(&self) -> MonotonicInstant;
 
-    /// How many minutes the clock on the wall is ahead of UTC now, as the operating system says it; `None`
-    /// when it does not. Asking takes a moment: never on the thread that draws.
-    fn read_local_offset(&self) -> Option<i16> {
-        None
+    /// How many seconds the clock on the user's wall is ahead of UTC at `at`, daylight saving included, as
+    /// the operating system says it: never on the thread that draws.
+    fn local_offset_seconds(&self, _at: UtcTimestamp) -> i32 {
+        0
     }
 }
 
@@ -51,7 +51,7 @@ pub trait IdMintPort: Send + Sync {
 pub struct ManualClock {
     wall_millis: AtomicI64,
     monotonic_nanos: AtomicU64,
-    local_offset: AtomicI16,
+    local_offset: AtomicI32,
 }
 
 impl ManualClock {
@@ -66,8 +66,8 @@ impl ManualClock {
     }
 
     /// Takes the clock on the wall to a place that is `minutes` ahead of UTC.
-    pub fn move_to_offset(&self, minutes: i16) {
-        self.local_offset.store(minutes, Ordering::SeqCst);
+    pub fn move_to_offset(&self, minutes: i32) {
+        self.local_offset.store(minutes.saturating_mul(60), Ordering::SeqCst);
     }
 }
 
@@ -80,8 +80,8 @@ impl ClockPort for ManualClock {
         MonotonicInstant::from_nanos(self.monotonic_nanos.load(Ordering::SeqCst))
     }
 
-    fn read_local_offset(&self) -> Option<i16> {
-        Some(self.local_offset.load(Ordering::SeqCst))
+    fn local_offset_seconds(&self, _at: UtcTimestamp) -> i32 {
+        self.local_offset.load(Ordering::SeqCst)
     }
 }
 

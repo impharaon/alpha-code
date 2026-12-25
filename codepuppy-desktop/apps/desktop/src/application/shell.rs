@@ -12,6 +12,7 @@ use super::*;
 use crate::bindings::dialog::{ChatDialog, ChatQuestion};
 use crate::bindings::sidebar::{CHATS_SHOWN, chat_key};
 use crate::bindings::status::done;
+use crate::bindings::wall_time::offset_at;
 use crate::navigation::{Trail, TrailStep};
 use crate::shell::SystemAsk;
 
@@ -370,9 +371,9 @@ impl HostCore {
         }
         let clock = Arc::clone(&self.kernel.clock);
         let ask = move || -> Settle<ShellScope> {
-            let offset = clock.read_local_offset();
+            let offset = offset_at(clock.as_ref(), clock.now_utc());
             Box::new(move |own, _, _| {
-                own.offset_minutes = offset.unwrap_or(own.offset_minutes);
+                own.offset_minutes = offset;
                 None
             })
         };

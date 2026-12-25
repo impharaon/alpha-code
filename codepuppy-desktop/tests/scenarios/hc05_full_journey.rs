@@ -296,12 +296,11 @@ fn a_connector_is_let_go_and_comes_back(world: &World, rt: &mut Runtime<WindowSh
 /// The first task, written on the page itself.
 fn a_first_task_is_made_on_its_page(rt: &mut Runtime<WindowShell>) {
     go(rt, Surface::Automations);
-    assert_text_fields(rt, "automation/new-instructions");
-    compose(rt, "automation/new-instructions", "xun jian xiang mu", "巡检项目");
-    press(rt, "automation/new-schedule-choice#0");
+    assert_text_fields(rt, "automation/sentence");
+    compose(rt, "automation/sentence", "mei xiao shi xun jian xiang mu", "每小时巡检项目");
     press(rt, "automation/new-create");
-    until(rt, "the task", |rt| offers(rt, "automation/task", "巡检项目").is_some());
-    assert_eq!(value(rt, "automation/new-instructions"), "", "what was typed became the task");
+    until(rt, "the task", |rt| automation_row(rt, "巡检项目").is_some());
+    assert!(element(rt, "automation/sentence").is_none(), "what was typed became the task");
     assert_eq!(host_of(rt).window(id_of(rt)).unwrap().surface, Surface::Automations, "the page was never left");
 }
 
@@ -334,9 +333,9 @@ fn the_task_runs_and_shows_its_report(world: &World, host: &DesktopHost, rt: &mu
     world.engine.end_turn(session);
     keep_going(world, host, "the end of the run", |host| has_ended(host, 0));
     go(rt, Surface::Automations);
-    choose(rt, "automation/task", "巡检项目");
-    assert_eq!(badge(rt, "automation/last-run"), Some(Message::AutomationRunSucceeded.key()));
-    press(rt, "automation/view-report");
+    show_automation(rt, "巡检项目");
+    assert_eq!(text_of(rt, "automation/run-0-status"), Some(said(rt, Message::AutomationRunSucceeded)));
+    press(rt, "automation/result#0");
     until(rt, "the report", |rt| node(rt, "workspace/preview-text").is_some());
     assert!(host.shows(id_of(rt), Surface::Workspace), "the window goes where the report is");
     assert_eq!(value(rt, "workspace/preview-text"), "一切正常");

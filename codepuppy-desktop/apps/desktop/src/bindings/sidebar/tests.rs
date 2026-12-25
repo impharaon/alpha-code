@@ -4,9 +4,9 @@ use codepuppy_extensions::definition::PackageTexts;
 use codepuppy_extensions::governance::PackageRuntimeState;
 use codepuppy_session::ChatEntry;
 use codepuppy_storage::packages_db::{LedgerPackage, PackageKey};
-use codepuppy_ui::components::{MenuEntry, Status, Trigger};
+use codepuppy_ui::components::{MenuEntry, Status, Switch, Trigger};
 use codepuppy_ui::{BrandName, Locale};
-use feature_automation::{SideList, SideView, TaskRow};
+use feature_automation::{SideList, SideView, TaskRow, Toggle};
 use serde_json::json;
 
 use super::*;
@@ -269,11 +269,46 @@ fn what_is_not_known_of_the_packages_and_automations_is_said_in_their_place() {
         assert_eq!(again, is_failed.then_some(&SidebarTarget::RereadPackages));
     }
     for list in [SideList::Loading, SideList::Unreadable, SideList::Tasks(Vec::new())] {
-        let side = SideView { list, filter: TaskFilter::Cloud, counts: [0; 3] };
+        let side =
+            SideView { list, paused: None, filter: TaskFilter::Cloud, counts: [0; 3], login: None, login_waits: false };
         let sidebar = automations(&side, UtcTimestamp::from_epoch_millis(0));
         view(&sidebar).validate().unwrap();
         assert_eq!(sidebar.target(sidebar.drawn.buttons[0].press), Some(&SidebarTarget::NewAutomation));
+        assert_eq!((sidebar.drawn.buttons.len(), sidebar.drawn.foot.len()), (1, 0), "nothing rests or starts");
     }
+}
+
+/// What concerns every automation is beside the list: that all of them rest, and that the application starts when
+/// the user logs in.
+#[test]
+fn all_automations_rest_and_the_application_starts_at_login_from_the_side_of_their_page() {
+    let draw = |is_on: bool, is_busy: bool, login_waits: bool| {
+        let toggle = Some(Toggle { is_on, is_busy });
+        let (list, filter) = (SideList::Tasks(Vec::new()), TaskFilter::All);
+        let side = SideView { list, paused: toggle, filter, counts: [0; 3], login: toggle, login_waits };
+        automations(&side, UtcTimestamp::from_epoch_millis(0))
+    };
+    let catalog = I18nCatalog::new(Locale::ZhCn);
+    for (is_on, said) in [(false, Message::AutomationPauseAll), (true, Message::AutomationResumeAll)] {
+        let sidebar = draw(is_on, false, is_on);
+        let node = view(&sidebar);
+        node.validate().unwrap();
+        for locale in Locale::ALL {
+            assert_eq!(I18nCatalog::new(locale).missing_keys(&node), Vec::<&str>::new());
+        }
+        let pause = &sidebar.drawn.buttons[0];
+        assert_eq!((pause.key.as_str(), words(&pause.label).as_str()), (PAUSE_KEY, catalog.text(said)));
+        assert_eq!(sidebar.target(pause.press), Some(&SidebarTarget::PauseAutomations(!is_on)));
+        let switch = node.component::<Switch>(LOGIN_KEY).unwrap();
+        assert_eq!(
+            (switch.is_on, sidebar.target(switch.press.unwrap())),
+            (is_on, Some(&SidebarTarget::StartAtLogin(!is_on)))
+        );
+        let allow = node.component::<Button>(ALLOW_LOGIN_KEY).map(|button| sidebar.target(button.press.unwrap()));
+        assert_eq!(allow, is_on.then_some(Some(&SidebarTarget::AllowLogin)));
+    }
+    let busy = draw(true, true, false);
+    assert!(view(&busy).component::<Switch>(LOGIN_KEY).unwrap().is_busy, "its press is on its way");
 }
 
 /// A row is an automation with what is next for it. The list is drawn again as the second changes, and only while
@@ -291,8 +326,11 @@ fn an_automation_says_what_is_next_and_a_running_one_how_long() {
     let at = UtcTimestamp::from_epoch_millis;
     let list = |status| SideView {
         list: SideList::Tasks(vec![task("a", status, "明天 09:00"), task("b", Status::Idle, "已暂停")]),
+        paused: None,
         filter: TaskFilter::All,
         counts: [2, 1, 1],
+        login: None,
+        login_waits: false,
     };
     let sidebar = automations(&list(Status::Pending), at(10_000));
     let node = view(&sidebar);

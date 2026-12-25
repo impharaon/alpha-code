@@ -1328,7 +1328,7 @@ fn the_sidebar_lists_the_automations_with_what_is_next_for_each() {
     assert!(element(&rt, &digest).is_some() && element(&rt, &plan).is_some());
     press(&mut rt, NEW_AUTOMATION_KEY);
     until(&mut rt, "the field of a new one", |rt| {
-        focused(rt).as_deref() == Some(feature_automation::INSTRUCTIONS_INPUT_KEY)
+        focused(rt).as_deref() == Some(feature_automation::TextInput::Sentence.key())
     });
 
     // It runs, and how long it does goes on by itself.

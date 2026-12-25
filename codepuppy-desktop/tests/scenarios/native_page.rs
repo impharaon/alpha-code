@@ -38,17 +38,20 @@ use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, Schedul
 use codepuppy_contracts::entities::{AutomationId, InstallScope};
 use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_contracts::ports::ClockPort;
+use codepuppy_contracts::system::SystemFailure;
 use codepuppy_desktop::bindings::dialog::{CLEAR_CONFIRM_KEY, CONFIRM_KEY};
 use codepuppy_desktop::bindings::gone::GONE_KEY;
 use codepuppy_desktop::bindings::palette::PALETTE;
+use codepuppy_desktop::bindings::sidebar::NEW_KEY;
 use codepuppy_desktop::{DesktopHost, Surface, WALLET_SIZE, WindowShell};
 use codepuppy_storage::packages_db::{DesiredState, PackageKey};
 use codepuppy_ui::components::palette_row_key;
 use codepuppy_ui::frame::ACCOUNT_KEY;
 use codepuppy_ui::host::{ElementInfo, Env, Key, Mods, Runtime, write_png};
+use codepuppy_ui::system::{LoginItemPort, LoginItemState};
 use codepuppy_ui::{Command, DiffPress, Locale, diff_part_key};
 use entrypoints::*;
-use feature_automation::FeatureAction as AutomationAction;
+use feature_automation::{FeatureAction as AutomationAction, TextInput};
 use feature_conversation::{COMPOSER, TIER_BUTTON};
 use feature_workspace::{TURN_KEY, WorkspaceTab};
 use production::CountingKeys;
@@ -57,7 +60,7 @@ use support::*;
 
 /// `clear-credentials`, `clear-data` and `tooltip` are not among those of `shot.ts`: the released client asks the
 /// first two in a box of the system, which no page has.
-const PAGES: [&str; 34] = [
+const PAGES: [&str; 37] = [
     "home",
     "chat",
     "composer",
@@ -77,6 +80,9 @@ const PAGES: [&str; 34] = [
     "extensions",
     "extensions-installed",
     "automations",
+    "automations-new",
+    "automations-content",
+    "automations-settings",
     "chat-menu",
     "rename",
     "delete",
@@ -296,6 +302,23 @@ fn says(rt: &Runtime<WindowShell>, text: &str) -> bool {
     rt.elements().iter().any(|info| info.text.as_deref().is_some_and(|drawn| drawn.contains(text)))
 }
 
+/// The entry of the application at login as the system has it at first.
+struct NotAtLogin;
+
+impl LoginItemPort for NotAtLogin {
+    fn state(&self) -> Result<LoginItemState, SystemFailure> {
+        Ok(LoginItemState::Off)
+    }
+
+    fn turn(&self, _: bool) -> Result<LoginItemState, SystemFailure> {
+        Err(SystemFailure::Unsupported)
+    }
+
+    fn open_settings(&self) -> Result<(), SystemFailure> {
+        Err(SystemFailure::Unsupported)
+    }
+}
+
 struct App<'a> {
     rt: Runtime<WindowShell>,
     machine: &'a Machine,
@@ -390,6 +413,19 @@ impl App<'_> {
                 self.until("the packages", |rt| says(rt, "开发工具包") && !says(rt, "正在生效"));
             }
             "automations" => self.automates(),
+            "automations-new" => {
+                self.automates();
+                self.press(NEW_KEY);
+                fill(&mut self.rt, TextInput::Sentence.key(), "每天 9 点汇总周报");
+            }
+            "automations-content" => {
+                self.automates();
+                self.press("automation/tab#1");
+            }
+            "automations-settings" => {
+                self.automates();
+                self.press("automation/tab#2");
+            }
             "chat-menu" => self.chat_menu(None),
             "rename" => self.chat_menu(Some("重命名")),
             "delete" => self.chat_menu(Some("删除")),
@@ -548,8 +584,16 @@ impl App<'_> {
         self.host().extensions_loaded(loaded);
     }
 
-    /// Two automations, one of them paused, and a run of the other that has ended.
+    /// Two automations, one of them paused, and a run of the other that has ended. The program is one the system
+    /// can start at login.
     fn automates(&mut self) {
+        self.host().start_at_login_by(Arc::new(NotAtLogin));
+        go(&mut self.rt, Surface::Automations);
+        fill(&mut self.rt, TextInput::Sentence.key(), "每天 9 点汇总周报");
+        self.press("automation/new-create");
+        self.until("the automation", |rt| automation_row(rt, "汇总周报").is_some());
+        go(&mut self.rt, Surface::Conversation);
+        let made = self.host().automation_snapshot().unwrap().tasks.remove(0);
         let task = |id: &str, name: &str, enabled: bool, schedule: ScheduleSpec| AutomationTask {
             id: AutomationId::new(id).unwrap(),
             name: name.to_owned(),
@@ -562,10 +606,10 @@ impl App<'_> {
             next_due: None,
             queued: None,
         };
-        let (hour, minute, tz_offset_minutes) = (9, 0, 480);
-        let daily = task("daily", DAILY, true, ScheduleSpec::DailyAt { hour, minute, tz_offset_minutes });
+        // It stays in the folder it was made in.
+        let daily = task(made.id.as_str(), DAILY, true, made.schedule);
         let id = daily.id.clone();
-        let monday = ScheduleSpec::Weekly { weekdays_mask: 1, hour: 10, minute, tz_offset_minutes };
+        let monday = ScheduleSpec::cron("0 10 * * 1").unwrap();
         self.host().upsert_automation(daily).unwrap();
         self.host().upsert_automation(task("weekly", "每周一检查未完成事项", false, monday)).unwrap();
         self.machine.gateway.says_next("已把三件事写进周报");
@@ -573,7 +617,6 @@ impl App<'_> {
         self.host().automation_action(window, AutomationAction::RunNow(id)).unwrap();
         keep_going(&self.machine.world, self.host(), "the run", |host| has_ended(host, 0));
         go(&mut self.rt, Surface::Automations);
-        let task = offers(&self.rt, "automation/task", DAILY).unwrap();
-        self.press(&task);
+        show_automation(&mut self.rt, DAILY);
     }
 }

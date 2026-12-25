@@ -56,6 +56,12 @@ impl FailureKind for FileDialogError {
     }
 }
 
+/// How many seconds the clock on the user's wall was, is or will be ahead of UTC at `at`, daylight saving
+/// included. The system is asked for its time zone: never on the thread that draws.
+pub fn local_offset_seconds(at: UtcTimestamp) -> i32 {
+    LocalTime::at(at.epoch_millis()).offset
+}
+
 /// Shows the dialog of the system that chooses files. `on_answer` gets none when it is closed without a choice.
 pub fn choose_files<S: 'static>(
     tx: &mut Tx,

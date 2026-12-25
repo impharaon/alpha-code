@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use codepuppy_contracts::entities::{
-    AccountEpoch, CanonicalDirectory, ElicitationRequestId, SessionId, SurfaceMode, WindowId, WorkspaceId,
+    AccountEpoch, AutomationId, CanonicalDirectory, ElicitationRequestId, SessionId, SurfaceMode, WindowId, WorkspaceId,
 };
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_contracts::settings::SettingsAuthority;
@@ -148,13 +148,14 @@ pub(crate) fn dots(typed: &str) -> String {
     "•".repeat(typed.chars().count())
 }
 
-/// A single-line text field of a page whose text is the window's own draft.
+/// A text field of a page whose text is the window's own draft.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PageTextField {
     CustomProvider(CustomProviderField),
     WorkspaceFolder,
     Attachment,
-    AutomationPrompt,
+    /// What a window writes for an automation.
+    Automation(feature_automation::TextInput),
     /// The search of the past chats.
     ChatSearch,
     /// The field at this index of the question the conversation page shows. Its text is kept with the
@@ -181,7 +182,7 @@ impl PageTextField {
             Self::CustomProvider(field) => field.key(),
             Self::WorkspaceFolder => feature_workspace::FOLDER_INPUT_KEY,
             Self::Attachment => feature_conversation::ATTACHMENT_INPUT,
-            Self::AutomationPrompt => feature_automation::INSTRUCTIONS_INPUT_KEY,
+            Self::Automation(input) => input.key(),
             Self::ChatSearch => feature_conversation::CHAT_SEARCH,
             Self::Elicitation(field) => feature_conversation::elicitation_input(field),
             Self::Import => feature_customization::IMPORT_INPUT_KEY,
@@ -191,10 +192,22 @@ impl PageTextField {
         }
     }
 
+    /// Whether Return begins another line in it.
+    pub(crate) const fn is_multiline(self) -> bool {
+        matches!(self, Self::Automation(input) if input.is_multiline())
+    }
+
     /// Whether what is typed into the field is shown as dots and never kept beside it.
     pub(crate) const fn is_secret(self) -> bool {
         matches!(self, Self::CustomProvider(CustomProviderField::ApiKey) | Self::Option { secret: true, .. })
     }
+}
+
+/// What the text of a field is of, where that of another one stands under the same key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TextOwner {
+    Question(ElicitationRequestId),
+    Automation(AutomationId),
 }
 
 /// What the input method composes in a text field that is no draft and no setting.
@@ -203,8 +216,7 @@ pub(crate) struct PageComposition {
     pub(crate) field: &'static str,
     /// The composition as it shows.
     pub(crate) shown: String,
-    /// The question the field is of: those of other chats have their fields under the same keys.
-    pub(crate) asked: Option<ElicitationRequestId>,
+    pub(crate) owner: Option<TextOwner>,
 }
 
 /// Everything one window owns.
@@ -317,11 +329,9 @@ impl WindowState {
             }
             Surface::Conversation => (key == feature_conversation::ATTACHMENT_INPUT)
                 .then_some((PageTextField::Attachment, self.parts.conversation().attachment_input())),
-            Surface::Automations => (key == feature_automation::INSTRUCTIONS_INPUT_KEY)
-                .then_some((PageTextField::AutomationPrompt, self.parts.automation().instructions())),
             Surface::Customization => (key == feature_customization::IMPORT_INPUT_KEY)
                 .then_some((PageTextField::Import, self.parts.extensions().import_input())),
-            Surface::Settings | Surface::Account => None,
+            Surface::Automations | Surface::Settings | Surface::Account => None,
         }
     }
 

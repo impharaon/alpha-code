@@ -41,6 +41,13 @@ const section = (name: string) => async (view: Page) => {
   await view.getByRole("button", { name, exact: true }).first().click()
 }
 
+/** 自动化里那条任务的一个标签页。 */
+const taskTab = (name: string) => async (view: Page) => {
+  await button("自动化")(view)
+  await view.getByRole("tab", { name, exact: true }).click()
+  await view.evaluate(() => (document.activeElement as HTMLElement | null)?.blur())
+}
+
 /** 设置里的一节,滚到最下面。 */
 const toTheEnd = (name: string) => async (view: Page) => {
   await section(name)(view)
@@ -85,6 +92,16 @@ const PAGES: Record<string, { go?: (view: Page) => Promise<unknown>; sees: strin
   extensions: { go: button("定制中心"), sees: ["搜索连接器"] },
   "extensions-installed": { go: button("定制中心"), sees: ["搜索连接器", "开发工具包"] },
   automations: { go: button("自动化"), sees: ["每天汇总周报"] },
+  "automations-new": {
+    go: async (view) => {
+      await button("自动化")(view)
+      await button("新建自动化")(view)
+      await view.getByLabel("要定时做的事").fill("每天 9 点汇总周报")
+    },
+    sees: ["已识别为", "接下来"],
+  },
+  "automations-content": { go: taskTab("任务内容"), sees: ["要做的事"] },
+  "automations-settings": { go: taskTab("设置"), sees: ["完成后通知我"] },
   "chat-menu": { go: chatMenu, sees: ["复制对话内容"] },
   rename: { go: inChatMenu("重命名"), sees: ["重命名对话"] },
   delete: { go: inChatMenu("删除"), sees: ["删除这个对话?"] },

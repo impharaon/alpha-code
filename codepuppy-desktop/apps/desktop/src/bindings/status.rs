@@ -357,6 +357,7 @@ pub const fn clear_error(reason: &ClearAbortReason) -> Message {
         | ClearAbortReason::QuiesceTimedOut { .. }
         | ClearAbortReason::Cancelled => Message::SettingsClearNotStarted,
         ClearAbortReason::WipeFailed => Message::SettingsClearIncomplete,
+        ClearAbortReason::WakesLeft => Message::SettingsClearWakesLeft,
     }
 }
 
@@ -628,6 +629,7 @@ mod tests {
             vec![
                 HostError::OperationRefused(clear_error(&ClearAbortReason::Cancelled)),
                 HostError::OperationRefused(clear_error(&ClearAbortReason::WipeFailed)),
+                HostError::OperationRefused(clear_error(&ClearAbortReason::WakesLeft)),
                 ClearError::AlreadyRunning.into(),
             ],
             vec![DeepLinkError::QueueFull.into(), DeepLinkError::UnknownRoute.into()],

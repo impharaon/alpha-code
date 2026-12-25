@@ -519,7 +519,8 @@ impl HostEnvironment {
     /// The environment of this build: the system clock and random source, no engine and no
     /// sign-in network connection yet. Process endpoint pins come from `read_variable`.
     pub fn system(read_variable: impl Fn(&str) -> Option<String>) -> HostEnvironment {
-        let clock: Arc<dyn ClockPort> = Arc::new(SystemClock::new());
+        let clock: Arc<dyn ClockPort> =
+            Arc::new(SystemClock::new().on_a_wall(codepuppy_ui::system::local_offset_seconds));
         HostEnvironment {
             clock: Arc::clone(&clock),
             ids: Arc::new(boot_id_mint(clock.as_ref())),

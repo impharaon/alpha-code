@@ -21,7 +21,7 @@ bun scripts/native-pages/shot.ts native   <页|all> <light|dark|both>
 bun scripts/native-pages/shot.ts sheet    <页|all>
 ```
 
-页名：`home` `chat` `composer` `model-picker` `approval` `settings` `account` `account-signed-out` `account-used-up` `account-bills` `account-loading` `account-failed` `account-menu` `wallet-loading` `wallet-failed` `extensions` `automations`。
+页名：`home` `chat` `composer` `model-picker` `approval` `settings` `account` `account-signed-out` `account-used-up` `account-bills` `account-loading` `account-failed` `account-menu` `wallet-loading` `wallet-failed` `extensions` `automations` `automations-new` `automations-content` `automations-settings`。
 
 - 图在仓外：`~/.cache/cp-native-u30/shots/pages/`，用 `CODEPUPPY_SHOTS` 可改。每页有 `<页>-<明暗>-<released|native>.png`，拼图是 `sheet-<页>.png`：左正式版、右原生端，上明下暗。
 - 每张图旁边有同名 `.txt`，写着画出的每个控件和文字的位置与大小；正式版一侧还有字号、字重、颜色、底色和圆角。照着它量，不用在图上数像素。
@@ -231,20 +231,10 @@ bun scripts/native-pages/shot.ts sheet    <页|all>
 
 | 号 | 类 | 正式版 | 原生端 |
 | --- | --- | --- | --- |
-| T-01 | 位 | 任务列表在左栏，每行有状态点、名字，下面是下次运行「明天 09:00」或「已暂停」 | 列表在正文顶上，只有名字 |
-| T-02 | 缺 | 「全部 2｜本机 2｜云端 0」筛选 | 没有 |
-| T-03 | 缺 | 「全部暂停」 | 没有 |
-| T-04 | 位 | 新建是左栏标题右边的「＋」 | 新建表单常驻在正文下方，要往下滚才看全 |
-| T-05 | 文 | 新建另有一页：「要定时做的事」、模板、「接下来几次运行」（读自源码，没有成对的图） | 表单叫「自动化任务」，提示是对话框的「问点什么，输入 / 调命令…」，按钮叫「输入消息」「启用任务」，每小时、每天、每周是三行列表 |
-| T-06 | 缺 | 左栏底部「登录时启动 Code Puppy」开关 | 没有 |
-| T-07 | 缺 | 详情头：名字 20 号 600，下面「每天 09:00 · 本机 · weekly-report」 | 名字 14 号，时间写在文本框里「每天 09:00（UTC+8）」，不写在哪运行、用哪个文件夹 |
-| T-08 | 位 | 开关、「立即运行」和「更多」在名字右边 | 「启用任务」开关在下一行；「立即运行」「查看报告」「编辑」「删除」四个同样的实底按钮，没在运行时「取消运行」灰着占位 |
-| T-09 | 缺 | 三格数字：下次运行、已结束成功 1 / 1、成功平均用时 | 没有。看不到下次什么时候运行 |
-| T-10 | 缺 | 三个标签：运行记录、任务内容、设置 | 没有，看不到任务内容 |
-| T-11 | 缺 | 运行记录是表：开始时间、状态、用时、结果、操作 | 一行：时间、标记、按钮，没有用时和结果文字 |
-| T-12 | 文 | 「今天 09:00」，本地时间 | 本地 12:00 的那次写成 `12-22 04:00`：是世界时，也没写明，与上面的东八区对不上（[`utc_label`](../../../codepuppy-desktop/apps/desktop/src/bindings/automation.rs)） |
-| T-13 | 文 | 「查看结果」 | 「查看报告」，且另有一条蓝框「查看报告不会重新运行任务」 |
-| T-14 | 色 | 状态是彩色点加灰字「已完成」 | 绿底标记 |
+| T-18 | 位 | 运行记录「操作」一列右边留 8 点，按钮之间隔 2 点 | 右边留 12，隔 6，与其余各列同一种边距 |
+| T-19 | 位 | 详情里三格数字和标签往下 | 高 2 到 4 点 |
+| T-20 | 位 | 「时间」「单次最长」的选择框宽 65 和 75 | 各宽 4 点 |
+| T-21 | 文 | 运行位置：「本机运行时需要 Code Puppy 保持打开，消耗平台额度」 | 「Code Puppy 退出后也会到点运行，电脑关机时不运行」。原生端退出后由系统叫醒，前半句不再成立；没有说额度 |
 
 ## 没有比的
 

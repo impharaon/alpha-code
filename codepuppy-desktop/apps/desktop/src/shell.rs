@@ -612,6 +612,22 @@ impl WindowShell {
         }
     }
 
+    /// Lets the user choose the folder an automation works in, when the page asks for that. While a dialog is
+    /// open another one is not asked for: the first press is what it answers.
+    fn ask_for_project(&mut self, tx: &mut Tx) {
+        let Some(automation) = self.host.take_project_question(self.window).filter(|_| !self.has_dialog) else {
+            return;
+        };
+        let locale = self.host.window(self.window).map(|summary| summary.locale).unwrap_or_default();
+        let title = I18nCatalog::new(locale).text(Message::AutomationProjectTitle).to_owned();
+        self.has_dialog = true;
+        let options = FileDialogOptions { title, ..FileDialogOptions::default() };
+        tx.open_folder(options, move |shell: &mut Self, chosen, _| {
+            shell.has_dialog = false;
+            shell.host.project_chosen(shell.window, automation, chosen.map_err(|error| error.kind()));
+        });
+    }
+
     /// Runs a command picked in the menu. Picked while no window is shown, it shows the one it ran in.
     fn take_menu(&self, command: Command) {
         let taken = self.host.run_command(self.window, command);
@@ -969,6 +985,7 @@ fn window_poll(shell: &mut WindowShell, _seconds: f64, tx: &mut Tx) -> bool {
         shell.have_done(ask, tx);
     }
     shell.show_for_chat(tx);
+    shell.ask_for_project(tx);
     shell.host.draw_web_views(shell.window, &shell.slots);
     shell.host.take_dropped(shell.window, &shell.dropped);
     shell.show_new_windows();

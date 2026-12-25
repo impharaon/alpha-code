@@ -497,6 +497,7 @@ impl SessionService {
             text: draft.text.clone(),
             parts,
             agent: self.agent_to_name(key, &draft),
+            tier: self.snapshot.tier(key),
             model: draft.model.clone(),
             variant: draft.variant.clone(),
         };

@@ -2366,6 +2366,7 @@ mod launch_inputs {
                 text: String::from("hello"),
                 parts: Vec::new(),
                 agent: agent.map(str::to_owned),
+                tier: None,
                 model: None,
                 variant: None,
             }

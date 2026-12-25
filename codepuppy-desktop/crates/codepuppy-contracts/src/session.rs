@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 pub use crate::entities::ElicitationRequestId;
 use crate::entities::{CanonicalDirectory, MessageId, SessionId};
 use crate::models::{EngineModelRef, ReasoningVariantId};
+use crate::permissions::PermissionTier;
 use crate::primitives::{AmbiguousCause, MutationFailure};
 
 mod comments;
@@ -90,6 +91,9 @@ pub struct PromptSubmissionSnapshot {
     pub parts: Vec<PromptPartSnapshotV1>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    /// The tier its chat showed as it was sent. `None`: the chat showed none and goes on as the engine has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<PermissionTier>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<EngineModelRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

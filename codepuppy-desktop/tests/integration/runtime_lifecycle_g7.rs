@@ -1005,6 +1005,7 @@ fn submission(session: &SessionId) -> PromptSubmissionSnapshot {
         text: String::from("asked under the earlier account"),
         parts: Vec::new(),
         agent: None,
+        tier: None,
         model: None,
         variant: None,
     }

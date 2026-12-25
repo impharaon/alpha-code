@@ -22,15 +22,17 @@ use std::time::{Duration, Instant};
 use codepuppy_contracts::entities::SessionId;
 use codepuppy_contracts::layout::LayoutKey;
 use codepuppy_contracts::models::{SelectedInvalidReason, SendBlockReason};
+use codepuppy_contracts::permissions::UNSANDBOXED_AGENT;
 use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_ui::host::{Env, Runtime};
 use codepuppy_ui::{I18nCatalog, Locale, Message};
 use entrypoints::*;
-use feature_conversation::{COMPOSER, FeatureAction as ConversationAction, NEW_CHAT};
+use feature_conversation::{COMPOSER, FeatureAction as ConversationAction, NEW_CHAT, TIER_BADGE, TIER_BUTTON};
 use feature_models::FeatureAction as ModelsAction;
 use feature_settings::FeatureAction as SettingsAction;
 use production::account_of;
+use serde_json::json;
 use support::*;
 
 const FLASH: &str = "deepseek-v4-flash";
@@ -166,6 +168,51 @@ fn a_pick_belongs_to_one_chat_and_waits_with_its_draft_while_other_windows_send_
     until(&mut first, "the turn", |_| world.engine.prompts_of("waits with its pick") > 0);
     let session = world.engine.session_of("waits with its pick");
     assert_eq!(world.engine.state().chats[&session].model["id"], FLASH);
+    world.nothing_left_this_computer();
+}
+
+/// The tier the next message of `rt` goes out in is `choice`.
+fn choose_tier(rt: &mut Runtime<WindowShell>, choice: &str) {
+    press(rt, TIER_BUTTON);
+    press(rt, choice);
+}
+
+/// Another window sends without a sandbox and with another model, and the engine does not take that model: the
+/// message did not go out. The chat still shows the automatic tier in this window, so what is sent here runs in the
+/// sandbox, also where the session was left without one after all.
+#[test]
+fn a_message_that_failed_half_way_leaves_the_chat_in_the_tier_it_shows() {
+    let world = World::new("choice-tier");
+    let host = world.start();
+    let mut first = window(&host, Surface::Conversation);
+    ready_to_chat(&world, &mut first, "acct_a");
+    let (chat, _) = sent_on(&world, &mut first, "an automatic one");
+    let mut second = window(&host, Surface::Conversation);
+    go_back_to(&host, &mut second, &chat);
+    let automatic = label_of(&second, TIER_BADGE);
+    let works_as = || world.engine.state().chats[&chat].agent.clone();
+
+    choose_tier(&mut first, "conversation/tier-unsandboxed");
+    pick(&mut first, PRO_NAME);
+    world.engine.state().refuses_next_model = true;
+    fill(&mut first, COMPOSER, "does not go out");
+    press(&mut first, "conversation/send");
+    until(&mut first, "the refusal", |_| !world.engine.state().refuses_next_model);
+    until(&mut first, "the text again", |rt| value(rt, COMPOSER) == "does not go out");
+    assert_eq!(world.engine.prompts_of("does not go out"), 0);
+    assert_ne!(works_as(), UNSANDBOXED_AGENT, "a turn that goes on there keeps its sandbox");
+
+    refresh(&mut second);
+    assert_eq!(label_of(&second, TIER_BADGE), automatic);
+    sent_on(&world, &mut second, "from the other window");
+    assert_ne!(works_as(), UNSANDBOXED_AGENT);
+
+    // An application that ended half way through left it so.
+    world.engine.state().chats.get_mut(&chat).unwrap().agent = json!(UNSANDBOXED_AGENT);
+    refresh(&mut second);
+    assert_eq!(label_of(&second, TIER_BADGE), automatic);
+    sent_on(&world, &mut second, "once more");
+    assert_ne!(works_as(), UNSANDBOXED_AGENT, "it runs in the tier it shows");
     world.nothing_left_this_computer();
 }
 

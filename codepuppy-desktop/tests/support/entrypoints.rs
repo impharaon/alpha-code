@@ -623,6 +623,8 @@ pub struct EngineState {
     /// The next command is not answered once its message is there. The answer stays with the test.
     pub holds_answer: bool,
     pub held: Vec<Sender<Reply>>,
+    /// It does not take the next model a chat is given.
+    pub refuses_next_model: bool,
     /// It cannot say what a turn changed.
     pub compares_nothing: bool,
     /// The answer to the next prompt is lost on its way, after the engine took it.
@@ -896,8 +898,10 @@ impl Engine {
         match (method, rest) {
             ("GET", []) => {
                 let mut info = json!({ "id": id, "location": chat.location });
-                if !chat.model.is_null() {
-                    info["model"] = chat.model.clone();
+                for (name, value) in [("model", &chat.model), ("agent", &chat.agent)] {
+                    if !value.is_null() {
+                        info[name] = value.clone();
+                    }
                 }
                 if !chat.revert.is_null() {
                     info["revert"] = chat.revert.clone();
@@ -932,6 +936,7 @@ impl Engine {
                 state.compacted.push(id.to_owned());
                 data(json!({ "id": state.mint("msg"), "sessionID": id, "type": "compaction" }))
             }
+            ("POST", ["model"]) if std::mem::take(&mut state.refuses_next_model) => refused(500, "UnknownError"),
             ("POST", ["model"]) => {
                 chat.model = asked.body["model"].clone();
                 done()

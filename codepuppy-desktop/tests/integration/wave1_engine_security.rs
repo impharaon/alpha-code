@@ -714,8 +714,8 @@ mod approvals {
     use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
     use codepuppy_permissions::free_writes::OpenPlace;
     use codepuppy_platform::proxy::{
-        DialFailure, DialScope, DirectDialer, EgressDialer, EgressProxyHost, EgressTarget, MintedLease, Names,
-        ProxyFence,
+        DialFailure, DialScope, DirectDialer, EgressDialer, EgressProxyHost, EgressTarget, FarEnd, MintedLease, Names,
+        ProxyFence, Way as NetworkWay,
     };
     use codepuppy_storage::PolicyDocument;
     use codepuppy_ui::components::Text;
@@ -950,19 +950,43 @@ mod approvals {
             find: fn(&str, u16) -> std::io::Result<Vec<SocketAddr>>,
             server: Arc<ToTestServer>,
         ) -> Arc<dyn EgressDialer> {
-            let names = Names { find, is_of_the_user: |_| false, leaves_from: |_| Some([192, 168, 1, 7].into()) };
+            Self::by_ways(find, |_| NetworkWay::Tunnel, server)
+        }
+
+        /// The same, where `way_to` tells what takes a connection to an address.
+        pub fn by_ways(
+            find: fn(&str, u16) -> std::io::Result<Vec<SocketAddr>>,
+            way_to: fn(IpAddr) -> NetworkWay,
+            server: Arc<ToTestServer>,
+        ) -> Arc<dyn EgressDialer> {
+            let leaves_from = |_| Some([192, 168, 1, 7].into());
+            let names = Names { find, is_of_the_user: |_| false, leaves_from, way_to };
             Arc::new(Self { names: DirectDialer { names }, server })
+        }
+
+        fn go(&self, target: &EgressTarget, scope: DialScope, within: Duration) -> Result<TcpStream, DialFailure> {
+            if target.authority() == DOWN {
+                Err(DialFailure::Unreachable)
+            } else {
+                self.server.dial(target, scope, within)
+            }
         }
     }
 
     impl EgressDialer for LeadsTo {
         fn dial(&self, target: &EgressTarget, scope: DialScope, within: Duration) -> Result<TcpStream, DialFailure> {
             self.names.addresses_of(target, scope, within)?;
-            if target.authority() == DOWN {
-                Err(DialFailure::Unreachable)
-            } else {
-                self.server.dial(target, scope, within)
-            }
+            self.go(target, scope, within)
+        }
+
+        fn dial_unasked(
+            &self,
+            target: &EgressTarget,
+            within: Duration,
+            let_through: &dyn Fn(FarEnd),
+        ) -> Result<TcpStream, DialFailure> {
+            let_through(FarEnd::of(&self.names.addresses_of(target, DialScope::PublicOnly, within)?));
+            self.go(target, DialScope::PublicOnly, within)
         }
     }
 
@@ -1178,7 +1202,8 @@ mod approvals {
                 let head = answer(&mut client);
                 assert!(head.starts_with("HTTP/1.1 403 "), "it leads to this computer: {head}");
                 let reason = refusal(client);
-                assert!(reason.contains("not a public address"), "{reason}");
+                let offers = reason.contains("Ask approval");
+                assert!(reason.contains("the destination is this computer") && !offers, "{reason}");
             }
             assert!(engine.desk.held().is_empty(), "nobody can allow that");
         }
@@ -2521,8 +2546,9 @@ mod launch_inputs {
             codepuppy_contracts::models::{ModelSource, ProviderId},
             codepuppy_contracts::runtime::RuntimeState,
             codepuppy_desktop::{WindowShell, runtime::ResourceKind},
-            codepuppy_permissions::egress_documents::read_passes,
+            codepuppy_permissions::egress_documents::{EgressDialResult, EgressLogRecord, EgressPassRecord, read_log},
             codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts},
+            codepuppy_platform::proxy::Way as NetworkWay,
             codepuppy_session::timeline::ExecutionStatus,
             codepuppy_ui::components::Text,
             codepuppy_ui::host::{Env, Runtime},
@@ -2532,6 +2558,8 @@ mod launch_inputs {
             feature_settings::allowed::{ALLOWED, ALLOWED_CONTENT},
             feature_settings::{FeatureAction as SettingsAction, SettingsSectionTab},
             feature_workspace::FeatureAction as WorkspaceAction,
+            std::net::SocketAddr,
+            std::sync::atomic::{AtomicBool, Ordering},
         };
 
         use super::*;
@@ -3403,7 +3431,8 @@ mod launch_inputs {
         const NOT_BY_ITSELF: [&str; 3] = [OFFICE, LABORATORY, BOTH];
 
         /// `out` reaches the internet, whatever carries it there, and nothing else. Nobody is asked, and each
-        /// connection that was let through is noted, and no other.
+        /// connection that was let through is noted, and no other: where it ends if nobody here sees that, and what
+        /// became of it. The assistant hears where the user can allow the rest. (`fakeAuto`, `special`)
         #[cfg(target_os = "macos")]
         fn goes_out_by_itself(out: &Out, passes: &std::path::Path) {
             for site in BY_ITSELF {
@@ -3412,12 +3441,94 @@ mod launch_inputs {
             for site in NOT_BY_ITSELF {
                 let refused = refusal(out.connect(site));
                 assert!(refused.starts_with("HTTP/1.1 403 ") && refused.contains("not a public address"), "{refused}");
+                assert!(refused.contains("in the permission mode 请求审批 (Ask approval)"), "{refused}");
             }
             assert!(refusal(out.connect(DOWN)).starts_with("HTTP/1.1 502 "), "it was let through and is not there");
             assert!(out.desk.held().is_empty(), "nobody is asked");
-            let passes = read_passes(&std::fs::read(passes).unwrap()).unwrap();
-            let noted: Vec<_> = passes.iter().map(|pass| format!("{}:{}", pass.host(), pass.port())).collect();
-            assert_eq!(noted, [&BY_ITSELF[..], &[DOWN]].concat());
+            assert_eq!(
+                noted(passes),
+                [
+                    (SITE, false, EgressDialResult::Connected),
+                    (THROUGH_A_PROXY, true, EgressDialResult::Connected),
+                    (THROUGH_A_PROXY_6, true, EgressDialResult::Connected),
+                    (DOWN, true, EgressDialResult::Unreachable),
+                ]
+                .map(|(site, is_end_unseen, result)| (site.to_owned(), is_end_unseen, result))
+            );
+        }
+
+        /// The connections `log` says were let through: where to, whether nobody saw where they end, and what became
+        /// of them.
+        #[cfg(target_os = "macos")]
+        fn noted(log: &std::path::Path) -> Vec<(String, bool, EgressDialResult)> {
+            let log = read_log(&std::fs::read(log).unwrap()).unwrap();
+            let result = |id: &str| {
+                let mut results = log.iter().filter_map(|record| match record {
+                    EgressLogRecord::Dial(dial) if dial.id() == id => Some(dial.result()),
+                    _ => None,
+                });
+                let result = results.next().unwrap();
+                assert!(results.next().is_none(), "one result for one connection");
+                result
+            };
+            let passes = log.iter().filter_map(EgressLogRecord::as_pass);
+            let noted = |pass: &EgressPassRecord| {
+                (format!("{}:{}", pass.host(), pass.port()), pass.is_end_unseen(), result(pass.id()))
+            };
+            passes.map(noted).collect()
+        }
+
+        /// A proxy that makes addresses up only for the names it was told of carries them as before, and what it
+        /// carries is noted without a claim about where it ends (`fakeOpaque`). Once it has ended, what it made up
+        /// leads into the network this computer is in: that is refused, and the sites the user allowed for good stay
+        /// allowed there (`expiredMapping`).
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn an_automatic_chat_goes_through_a_proxy_that_knows_some_names_until_the_proxy_ends() {
+            static HAS_ENDED: AtomicBool = AtomicBool::new(false);
+            fn some_names(name: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+                match name {
+                    "www.example.net" | "code.example.org" => Ok(vec![SocketAddr::from(([198, 18, 0, 9], port))]),
+                    _ => Err(std::io::ErrorKind::NotFound.into()),
+                }
+            }
+            let way_to = |_| if HAS_ENDED.load(Ordering::SeqCst) { NetworkWay::Router } else { NetworkWay::Tunnel };
+            const ALLOWED: &str = "code.example.org:443";
+            let (bench, outside) = (Bench::new("s3a1-listed"), Outside::new(CountingEngine::managed()));
+            let composition = bench.root.compose();
+            let sites = composition.policy.path(PolicyDocument::EgressSites);
+            let allowed =
+                r#"{"v":1,"sites":[{"site":{"kind":"domain","value":"example.org"},"at":"2026-12-24T01:02:03.004Z"}]}"#;
+            write(sites, allowed.as_bytes());
+            let dialer = |server| LeadsTo::by_ways(some_names, way_to, server);
+            let way = Way::new(&composition, outside.clock.clone(), dialer);
+            let seams = HostSeams { egress_listener: Some(way.desk.clone()), ..outside.seams() };
+            let mut egress = None;
+            let chat = Asking::with(&bench, |bench| {
+                let (host, leaves) = bench.host_with(seams, outside.config());
+                egress = Some(leaves);
+                host
+            });
+            chat.sends_to_engine(1);
+            let proxy = Arc::clone(egress.unwrap().proxy());
+            let at = chat.host.chat(chat.window).unwrap();
+            let sessions = [(at.session.as_ref().unwrap().as_str(), at.directory.as_str())];
+            chat.extension.runs(proxy.current_fence().engine_generation.get(), &sessions);
+            let (out, log) = (way.engine(proxy), composition.policy.path(PolicyDocument::EgressPasses));
+
+            for site in [THROUGH_A_PROXY, ALLOWED] {
+                out.tunnelled(&mut out.connect(site));
+            }
+            let through_the_proxy = [(THROUGH_A_PROXY.to_owned(), true, EgressDialResult::Connected)];
+            assert_eq!(noted(log), through_the_proxy, "what the user allowed is no pass of the mode");
+
+            HAS_ENDED.store(true, Ordering::SeqCst);
+            let refused = refusal(out.connect(THROUGH_A_PROXY));
+            assert!(refused.starts_with("HTTP/1.1 403 ") && refused.contains("not a public address"), "{refused}");
+            out.tunnelled(&mut out.connect(ALLOWED));
+            assert_eq!(noted(log), through_the_proxy, "and what was refused is none");
+            assert_eq!(std::fs::read_to_string(sites).unwrap(), allowed);
+            assert!(out.desk.held().is_empty() && chat.host.pending_approvals().is_empty(), "nobody is asked");
         }
 
         #[cfg(target_os = "macos")]

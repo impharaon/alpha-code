@@ -4,17 +4,43 @@
 use std::collections::BTreeSet;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
-use std::sync::mpsc;
+use std::path::Path;
+use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use super::{DialFailure, LONGEST_NAME, is_this_computer};
+use crate::subprocess::{ToolRun, run};
+use crate::{HostTarget, host_target};
 
 /// A label nobody uses.
 const NOBODY: &str = "nobody-has-this-name";
 /// Domains of IANA, for examples: nobody else says where a name below them leads (RFC 2606).
 const OF_NOBODY: [&str; 2] = ["example.com", "example.org"];
+/// How long names nobody has are waited for: what is not known by then says nothing.
+const NOBODY_WITHIN: Duration = Duration::from_secs(1);
+/// Tells the way to an address on macOS, in a few milliseconds.
+const ROUTE_TOOL: &str = "/sbin/route";
+const ROUTE_WITHIN: Duration = Duration::from_secs(1);
+const ROUTE_CAP: usize = 16 * 1024;
+/// The devices of macOS that hand what they are given to a program: a proxy, or a VPN.
+const TUNNELS: [&str; 5] = ["utun", "ipsec", "ppp", "tun", "tap"];
 const HOSTS_FILE: &str = if cfg!(windows) { r"C:\Windows\System32\drivers\etc\hosts" } else { "/etc/hosts" };
+
+/// What takes that which this computer sends to an address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Way {
+    /// A program, through a device of its own: a proxy, or a VPN.
+    Tunnel,
+    /// The network beside this computer, where the address is.
+    Beside,
+    /// A router of that network, which passes it on.
+    Router,
+    /// Nothing does.
+    Nowhere,
+    /// This system is not asked, or did not say.
+    Unknown,
+}
 
 /// What this computer knows about names and the ways to addresses. Nothing of it is kept: the user changes networks.
 #[derive(Clone, Copy, Debug)]
@@ -25,6 +51,8 @@ pub struct Names {
     pub is_of_the_user: fn(&str) -> bool,
     /// The address of this computer that what goes to another one leaves from; `None` without a way there.
     pub leaves_from: fn(IpAddr) -> Option<IpAddr>,
+    /// The way to an address, as it is now.
+    pub way_to: fn(IpAddr) -> Way,
 }
 
 impl Default for Names {
@@ -33,6 +61,7 @@ impl Default for Names {
             find: |name, port| (name, port).to_socket_addrs().map(Iterator::collect),
             is_of_the_user: |name| std::fs::read_to_string(HOSTS_FILE).is_ok_and(|hosts| is_in_hosts(&hosts, name)),
             leaves_from,
+            way_to,
         }
     }
 }
@@ -46,29 +75,56 @@ impl Names {
         is_this_computer(address) || (self.leaves_from)(address).is_some_and(stays)
     }
 
-    /// Whether `made_up`, to which `name` leads now, was made up for that name, so that whoever did carries the
-    /// connection by it. That such addresses are [set aside](is_set_aside) says nothing: servers may have them too.
-    /// So two names that nobody has are looked up as well: one the owner of `name` has no say about, and one below
-    /// `name`, which a proxy leaves out where it leaves out `name`. Both have to lead to such addresses of their
-    /// own, by the same way.
-    pub(super) fn are_made_up(&self, name: &str, made_up: &BTreeSet<IpAddr>, port: u16, until: Instant) -> bool {
+    /// Whether `name` may be reached at `set_aside`, the [addresses for measuring](is_set_aside) it leads to now: a
+    /// proxy makes its own up from them, and then carries the connection by the name. Where it ends nobody here sees.
+    /// The addresses alone say nothing: servers may have them too. So the connection has to leave through the device of
+    /// a program, or a router has to be the proxy, which only names that nobody has can show. What they say against it
+    /// counts always.
+    pub(super) fn are_made_up(&self, name: &str, set_aside: &BTreeSet<IpAddr>, port: u16, until: Instant) -> bool {
+        let said = self.names_of_nobody_say(name, set_aside, port, until);
+        let ways: Vec<_> = set_aside.iter().map(|address| (self.way_to)(*address)).collect();
+        let is_carried =
+            || ways.iter().any(|way| matches!(way, Way::Tunnel | Way::Unknown)) && !ways.contains(&Way::Router);
+        !ways.contains(&Way::Beside) && said.unwrap_or_else(is_carried)
+    }
+
+    /// What two names that nobody has say about it: one the owner of `name` has no say about, and one below `name`,
+    /// which a proxy leaves out where it leaves out `name`. `None` where they say nothing: a proxy may make addresses
+    /// up only for the names it was told of.
+    fn names_of_nobody_say(&self, name: &str, set_aside: &BTreeSet<IpAddr>, port: u16, until: Instant) -> Option<bool> {
         let ways = |addresses: &BTreeSet<IpAddr>| -> BTreeSet<_> {
             addresses.iter().map(|address| (address.is_ipv4(), (self.leaves_from)(*address))).collect()
         };
         let is_below =
-            |domain: &str| name.strip_suffix(domain).is_some_and(|rest| rest.is_empty() || rest.ends_with('.'));
-        let of_nobody = OF_NOBODY.into_iter().find(|domain| !is_below(domain));
-        let (way, mut seen) = (ways(made_up), made_up.clone());
-        of_nobody.into_iter().chain([name]).all(|domain| {
-            let other = format!("{NOBODY}.{domain}");
-            let left = until.saturating_duration_since(Instant::now());
-            let found = if other.len() <= LONGEST_NAME { resolve(*self, &other, port, left).ok() } else { None };
-            let found = found.unwrap_or_default().iter().map(|address| address.ip().to_canonical()).collect();
-            let is_like_it = ways(&found).is_superset(&way) && found.iter().all(|address| is_set_aside(*address));
-            let is_its_own = is_like_it && seen.is_disjoint(&found);
-            seen.extend(found);
-            is_its_own
-        })
+            |domain: &&str| name.strip_suffix(*domain).is_some_and(|rest| rest.is_empty() || rest.ends_with('.'));
+        let elsewhere = OF_NOBODY.into_iter().find(|domain| !is_below(domain))?;
+        // Two labels below: what a proxy leaves out of the names one label below need not hold for `name`.
+        let others = [format!("{NOBODY}.{elsewhere}"), format!("{NOBODY}.{NOBODY}.{name}")];
+        let asked = others.map(|other| (other.len() <= LONGEST_NAME).then(|| look_up(*self, &other, port)).flatten());
+        let until = until.min(Instant::now() + NOBODY_WITHIN);
+        let [elsewhere, below] = asked.map(|asked| {
+            let found = asked?.recv_timeout(until.saturating_duration_since(Instant::now())).ok()?;
+            Some(found.iter().map(|address| address.ip().to_canonical()).collect::<BTreeSet<_>>())
+        });
+        // An address of its own is what a name gets from a proxy, so one that two names have is a server's.
+        let is_shared =
+            |found: &Option<BTreeSet<IpAddr>>| found.as_ref().is_some_and(|found| !found.is_disjoint(set_aside));
+        if is_shared(&elsewhere) || is_shared(&below) {
+            return Some(false);
+        }
+        let is_made_up =
+            |found: &BTreeSet<_>| !found.is_empty() && found.iter().all(|address: &IpAddr| is_set_aside(*address));
+        // A proxy makes addresses up for whatever it is asked. It carries what goes its way, and not what it left out.
+        let elsewhere = elsewhere.filter(is_made_up)?;
+        let (its_way, way) = (ways(&elsewhere), ways(set_aside));
+        if !its_way.is_superset(&way) {
+            return Some(false);
+        }
+        let below = below?;
+        if !is_made_up(&below) || !ways(&below).is_superset(&way) {
+            return Some(false);
+        }
+        elsewhere.is_disjoint(&below).then_some(true)
     }
 }
 
@@ -90,25 +146,59 @@ fn leaves_from(address: IpAddr) -> Option<IpAddr> {
     socket.local_addr().ok().map(|own| own.ip())
 }
 
+/// The way macOS says it would take.
+fn way_to(address: IpAddr) -> Way {
+    if host_target() != HostTarget::MacOs {
+        return Way::Unknown;
+    }
+    let family = if address.is_ipv4() { "-inet" } else { "-inet6" };
+    let tool = ToolRun {
+        program: Path::new(ROUTE_TOOL),
+        args: vec!["-n".into(), "get".into(), family.into(), address.to_string().into()],
+        stdin: Vec::new(),
+        timeout: ROUTE_WITHIN,
+        stdout_cap: ROUTE_CAP,
+    };
+    let said = run(tool).ok().filter(|output| output.status.success() && !output.truncated);
+    said.and_then(|output| String::from_utf8(output.stdout).ok()).map_or(Way::Unknown, |said| way_of(&said))
+}
+
+/// The way in what `route get` printed: a device, and a gateway where the address is not on the network of the device.
+fn way_of(printed: &str) -> Way {
+    let line = |name: &str| {
+        let lines = printed.lines().filter_map(|line| line.split_once(':'));
+        lines.filter(|(key, _)| key.trim() == name).map(|(_, value)| value.trim()).next()
+    };
+    match line("interface") {
+        None => Way::Nowhere,
+        Some(device) if TUNNELS.contains(&device.trim_end_matches(|digit: char| digit.is_ascii_digit())) => Way::Tunnel,
+        Some(_) if line("gateway").is_some() => Way::Router,
+        Some(_) => Way::Beside,
+    }
+}
+
 /// Whether `hosts` gives `name` an address: each line has one, and then the names it stands for.
 fn is_in_hosts(hosts: &str, name: &str) -> bool {
     let lines = hosts.lines().map(|line| line.split('#').next().unwrap_or_default());
     lines.flat_map(|line| line.split_whitespace().skip(1)).any(|known| known.eq_ignore_ascii_case(name))
 }
 
-/// Looks `name` up on a thread of its own: the system resolver has no deadline.
-pub(super) fn resolve(names: Names, name: &str, port: u16, within: Duration) -> Result<Vec<SocketAddr>, DialFailure> {
+/// Looks `name` up on a thread of its own: the system resolver has no deadline. A name that leads nowhere has no
+/// addresses.
+fn look_up(names: Names, name: &str, port: u16) -> Option<Receiver<Vec<SocketAddr>>> {
     let (answer, answered) = mpsc::sync_channel(1);
     let name = name.to_owned();
     let lookup = move || {
         // Nobody listens any more once the deadline has passed.
         answer.send((names.find)(&name, port).unwrap_or_default()).ok();
     };
-    thread::Builder::new().name("egress-resolve".into()).spawn(lookup).map_err(|_| DialFailure::Unresolved)?;
-    match answered.recv_timeout(within) {
-        Ok(found) if !found.is_empty() => Ok(found),
-        Ok(_) | Err(_) => Err(DialFailure::Unresolved),
-    }
+    thread::Builder::new().name("egress-resolve".into()).spawn(lookup).ok().map(|_| answered)
+}
+
+/// The addresses of `name`, found within `within`.
+pub(super) fn resolve(names: Names, name: &str, port: u16, within: Duration) -> Result<Vec<SocketAddr>, DialFailure> {
+    let found = look_up(names, name, port).and_then(|answered| answered.recv_timeout(within).ok());
+    found.filter(|found| !found.is_empty()).ok_or(DialFailure::Unresolved)
 }
 
 #[cfg(test)]
@@ -120,6 +210,8 @@ pub(super) mod test_networks {
         Ok(vec![(address.into(), port).into()])
     }
 
+    /// This computer in its network.
+    const HERE: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 7));
     /// Set aside for measuring, and a server of a laboratory that measures.
     pub(crate) const OF_A_SERVER: Ipv4Addr = Ipv4Addr::new(198, 18, 200, 1);
 
@@ -142,6 +234,14 @@ pub(super) mod test_networks {
         }
     }
 
+    /// The same, but only for the names it was told of.
+    pub(crate) fn by_its_list(name: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+        match name {
+            "www.example.net" | "six.example.net" => by_a_proxy(name, port),
+            _ => of_a_laboratory(name, port),
+        }
+    }
+
     /// No proxy: names lead to servers, or nowhere. The owner of `wild.example.net` has one for whatever is below.
     pub(crate) fn of_a_laboratory(name: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
         match name {
@@ -160,11 +260,18 @@ pub(super) mod test_networks {
     /// The device of the proxy takes everything but the networks beside this computer.
     pub(crate) fn by_two_ways(address: IpAddr) -> Option<IpAddr> {
         let is_beside = matches!(address, IpAddr::V4(address) if address.is_private());
-        Some(if is_beside { Ipv4Addr::new(192, 168, 1, 7) } else { Ipv4Addr::new(198, 18, 0, 1) }.into())
+        Some(if is_beside { HERE } else { Ipv4Addr::new(198, 18, 0, 1).into() })
     }
 
+    /// The proxy has its device on this computer.
     pub(crate) fn names(find: fn(&str, u16) -> io::Result<Vec<SocketAddr>>) -> Names {
-        Names { find, is_of_the_user: |_| false, leaves_from: by_two_ways }
+        let way_to = |address| if by_two_ways(address) == by_two_ways(HERE) { Way::Router } else { Way::Tunnel };
+        Names { find, is_of_the_user: |_| false, leaves_from: by_two_ways, way_to }
+    }
+
+    /// Everything leaves for the network this computer is in.
+    pub(crate) fn names_by_a_router(find: fn(&str, u16) -> io::Result<Vec<SocketAddr>>) -> Names {
+        Names { leaves_from: |_| Some(HERE), way_to: |_| Way::Router, ..names(find) }
     }
 }
 
@@ -176,23 +283,36 @@ mod tests {
 
     const LONG: Duration = Duration::from_secs(10);
 
+    /// The cases `fakeAuto`, `fakeOpaque`, `special` and `expiredMapping` of the acceptance matrix.
     #[test]
-    fn an_address_is_made_up_for_a_name_only_where_every_name_gets_one_of_its_own_by_the_same_way() {
-        let are_made_up = |names: Names, name: &str| {
+    fn a_name_is_reached_at_an_address_a_proxy_made_up_as_long_as_the_proxy_carries_it() {
+        let within = |names: Names, name: &str, within| {
             let found = (names.find)(name, 443).unwrap();
             let found = found.iter().map(|address| address.ip().to_canonical()).collect();
-            names.are_made_up(name, &found, 443, Instant::now() + LONG)
+            names.are_made_up(name, &found, 443, Instant::now() + within)
         };
-        let proxy = names(by_a_proxy);
+        let are_made_up = |names, name| within(names, name, LONG);
+        let (proxy, listed) = (names(by_a_proxy), names(by_its_list));
         for name in ["www.example.net", "six.example.net", "example.com", "www.example.com", "example.org"] {
             assert!(are_made_up(proxy, name), "{name}");
+            assert!(are_made_up(names_by_a_router(by_a_proxy), name), "{name}, and the router runs the proxy");
+        }
+        for name in ["www.example.net", "six.example.net"] {
+            assert!(are_made_up(listed, name), "{name}: the proxy was told of it, and carries it");
         }
         assert!(!are_made_up(proxy, "bench.lab.example.net"), "the proxy leaves this one out");
         for name in ["bench.lab.example.net", "wild.example.net"] {
-            assert!(!are_made_up(names(of_a_laboratory), name), "{name} is a server, whatever its owner answers");
+            assert!(!are_made_up(names_by_a_router(of_a_laboratory), name), "{name} is a server");
         }
-        assert!(!are_made_up(names(of_a_portal), "www.example.net"), "one address for all names stands for none");
+        for portal in [names(of_a_portal), names_by_a_router(of_a_portal)] {
+            assert!(!are_made_up(portal, "www.example.net"), "one address for all names stands for none");
+        }
         // The proxy has ended, or the user is in another network: what was made up is carried nowhere.
+        assert!(!are_made_up(names_by_a_router(by_its_list), "www.example.net"));
+        for find in [by_a_proxy, by_its_list] {
+            let beside = Names { way_to: |_| Way::Beside, ..names(find) };
+            assert!(!are_made_up(beside, "www.example.net"), "somebody beside this computer has that address");
+        }
         let by_another_way = |address| {
             let is_the_server = address == IpAddr::from(OF_A_SERVER);
             if is_the_server { Some([10, 9, 0, 2].into()) } else { by_two_ways(address) }
@@ -201,7 +321,25 @@ mod tests {
         let at_the_server = BTreeSet::from([IpAddr::from(OF_A_SERVER)]);
         assert!(proxy.are_made_up("www.example.net", &at_the_server, 443, Instant::now() + LONG));
         assert!(!elsewhere.are_made_up("www.example.net", &at_the_server, 443, Instant::now() + LONG));
-        assert!(!proxy.are_made_up("www.example.net", &at_the_server, 443, Instant::now()), "nobody said so in time");
+        // What names nobody has say comes too late: the way is all there is.
+        assert!(within(proxy, "www.example.net", Duration::ZERO));
+        assert!(!within(names_by_a_router(by_a_proxy), "www.example.net", Duration::ZERO));
+    }
+
+    /// What `route` prints on macOS 26.3, with a proxy that has a device of its own.
+    #[test]
+    fn the_way_to_an_address_is_read_from_what_the_system_prints() {
+        const REST: &str = "\n recvpipe  sendpipe  ssthresh  rtt,msec    rttvar  hopcount      mtu     expire\n";
+        const TUNNEL: &str = "   route to: 198.18.0.65\ndestination: default\n       mask: default\n  interface: utun4\n      flags: <UP,DONE,CLONING,STATIC,GLOBAL>";
+        const BESIDE: &str = "   route to: 192.168.1.9\ndestination: 192.168.1.9\n  interface: en0\n      flags: <UP,HOST,DONE,LLINFO,WASCLONED,IFSCOPE,IFREF>";
+        const ROUTER: &str = "   route to: 1.1.1.1\ndestination: default\n       mask: default\n    gateway: 192.168.1.1\n  interface: en0\n      flags: <UP,GATEWAY,DONE,STATIC,PRCLONING,IFSCOPE,GLOBAL>";
+        for (printed, way) in [(TUNNEL, Way::Tunnel), (BESIDE, Way::Beside), (ROUTER, Way::Router)] {
+            assert_eq!(way_of(&format!("{printed}{REST}")), way, "{printed}");
+        }
+        assert_eq!(way_of(&TUNNEL.replace("utun4", "ipsec0")), Way::Tunnel, "a VPN of the system");
+        assert_eq!(way_of(""), Way::Nowhere, "`route` says `not in table` elsewhere");
+        let here = way_to(Ipv4Addr::LOCALHOST.into());
+        assert_eq!(here, if host_target() == HostTarget::MacOs { Way::Beside } else { Way::Unknown });
     }
 
     #[test]

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_permissions::egress_cua::PassBasis;
-use codepuppy_permissions::egress_documents::read_passes;
+use codepuppy_permissions::egress_documents::{EgressLogRecord, read_passes};
 
 use super::*;
 
@@ -71,7 +71,8 @@ impl EgressDesk {
         let state = lock(&self.state);
         let is_unsaved = sites.is_err() || log.is_none() || state.is_unsaved || !state.unwritten.is_empty();
         let mut passes: BTreeMap<(String, u16), Passes> = BTreeMap::new();
-        for record in log.iter().flatten().chain(&state.unwritten) {
+        let unwritten = state.unwritten.iter().filter_map(EgressLogRecord::as_pass);
+        for record in log.iter().flatten().chain(unwritten) {
             let (host, port, at) = (record.host().to_owned(), record.port(), record.at());
             let new = || Passes { host: host.clone(), port, count: 0, first: at.clone(), last: at.clone() };
             let known = passes.entry((host.clone(), port)).or_insert_with(new);

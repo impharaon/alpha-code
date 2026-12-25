@@ -16,6 +16,7 @@
 mod names;
 mod upstream;
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -29,7 +30,7 @@ use codepuppy_permissions::is_public_name;
 
 use crate::crypto::{SecretSource, constant_time_eq, decode_base64, mint_token};
 use crate::package_managers::{PROCESS_REQUEST, PackageManagers};
-pub use names::Names;
+pub use names::{Names, Way};
 use names::{is_set_aside, resolve};
 pub use upstream::UserProxyDialer;
 
@@ -688,8 +689,15 @@ pub trait EgressDecisionPort: Send + Sync {
         EgressDecision::Deny { reason: EgressDenyReason::Unregistered }
     }
 
-    /// `target` was let through as `scope` says, whatever becomes of the connection, for the policy's own records.
-    fn let_through(&self, _context: &EgressRequestContext, _target: &EgressTarget, _scope: DialScope) {}
+    /// `target` is let through without anybody being asked ([`DialScope::PublicOnly`]), to an end that is seen from
+    /// here or not. Called once, before anything goes there. The number, if there is one, names the connection for
+    /// [`Self::dialled`].
+    fn let_through(&self, _target: &EgressTarget, _end: FarEnd) -> Option<u64> {
+        None
+    }
+
+    /// What became of a connection that was let through.
+    fn dialled(&self, _connection: u64, _result: Result<(), DialFailure>) {}
 }
 
 /// Whether the policy still admits what was admitted as `scope`. A destination whose own
@@ -1198,6 +1206,8 @@ pub enum DialFailure {
     Unresolved,
     #[error("the destination is not a public address")]
     NonPublic,
+    #[error("the destination is this computer")]
+    ThisComputer,
     #[error("the connection was refused or the host is unreachable")]
     Unreachable,
     #[error("the connection timed out")]
@@ -1218,7 +1228,7 @@ impl DialFailure {
     /// The HTTP status the proxy answers with; clients drop the body, so the layers differ here.
     pub const fn status(&self) -> u16 {
         match self {
-            Self::NonPublic => 403,
+            Self::NonPublic | Self::ThisComputer => 403,
             Self::Unresolved => 503,
             Self::Unreachable
             | Self::ProxyUnreachable
@@ -1229,10 +1239,22 @@ impl DialFailure {
             Self::TimedOut => 504,
         }
     }
+}
 
-    /// Whether the addresses of the destination were known and allowed: the connection itself has failed.
-    const fn was_let_through(self) -> bool {
-        !matches!(self, Self::Unresolved | Self::NonPublic)
+/// Whether it is known from here where a connection ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FarEnd {
+    /// At an address that was looked at.
+    Seen,
+    /// Where a proxy carries it by its name: it made the address up, and says nothing else.
+    Unseen,
+}
+
+impl FarEnd {
+    /// Of a connection to one of `addresses`, which may be reached.
+    pub fn of(addresses: &[SocketAddr]) -> Self {
+        let is_made_up = |address: &SocketAddr| is_set_aside(address.ip().to_canonical());
+        if addresses.iter().any(is_made_up) { Self::Unseen } else { Self::Seen }
     }
 }
 
@@ -1240,6 +1262,18 @@ impl DialFailure {
 pub trait EgressDialer: Send + Sync {
     /// Connects within `within`, to no address `scope` excludes.
     fn dial(&self, target: &EgressTarget, scope: DialScope, within: Duration) -> Result<TcpStream, DialFailure>;
+
+    /// The same for a destination nobody was asked about ([`DialScope::PublicOnly`]). `let_through` hears once that it
+    /// may be reached, before anything goes there.
+    fn dial_unasked(
+        &self,
+        target: &EgressTarget,
+        within: Duration,
+        let_through: &dyn Fn(FarEnd),
+    ) -> Result<TcpStream, DialFailure> {
+        let_through(FarEnd::Seen);
+        self.dial(target, DialScope::PublicOnly, within)
+    }
 }
 
 /// Looks names up and connects directly.
@@ -1252,6 +1286,18 @@ impl EgressDialer for DirectDialer {
     fn dial(&self, target: &EgressTarget, scope: DialScope, within: Duration) -> Result<TcpStream, DialFailure> {
         let deadline = Instant::now() + within;
         connect_any(&self.addresses_of(target, scope, within)?, deadline)
+    }
+
+    fn dial_unasked(
+        &self,
+        target: &EgressTarget,
+        within: Duration,
+        let_through: &dyn Fn(FarEnd),
+    ) -> Result<TcpStream, DialFailure> {
+        let deadline = Instant::now() + within;
+        let addresses = self.addresses_of(target, DialScope::PublicOnly, within)?;
+        let_through(FarEnd::of(&addresses));
+        connect_any(&addresses, deadline)
     }
 }
 
@@ -1273,32 +1319,39 @@ impl DirectDialer {
             EgressHost::Name(name) => resolve(self.names, name, target.port, within)?,
         };
         let found = addresses.iter().map(|address| address.ip().to_canonical()).collect();
-        if self.may_reach(target, scope, &found, until) { Ok(addresses) } else { Err(DialFailure::NonPublic) }
+        self.may_reach(target, scope, &found, until).map(|()| addresses)
     }
 
     /// Whether `scope` covers all of `addresses`, to which `target` leads: the owner of a name chooses which of them
     /// answers, so one that is not covered refuses them all.
-    fn may_reach(&self, target: &EgressTarget, scope: DialScope, addresses: &BTreeSet<IpAddr>, until: Instant) -> bool {
+    fn may_reach(
+        &self,
+        target: &EgressTarget,
+        scope: DialScope,
+        addresses: &BTreeSet<IpAddr>,
+        until: Instant,
+    ) -> Result<(), DialFailure> {
         let (host, addresses) = (&target.host, addresses.iter().copied());
-        let leads_here = || addresses.clone().any(|address| self.names.leads_here(address));
-        match scope {
-            DialScope::OwnLoopback => addresses.clone().all(|address| address.is_loopback()),
-            DialScope::Authorized => !host.is_this_computer(),
-            DialScope::Approved => {
-                let is_theirs = |name: &str| !is_public_name(name) || (self.names.is_of_the_user)(name);
-                let may_lead_here = || matches!(host, EgressHost::Name(name) if is_theirs(name));
-                !host.is_this_computer() && (!leads_here() || may_lead_here())
-            }
-            DialScope::PublicOnly => {
-                let (set_aside, others): (BTreeSet<_>, BTreeSet<_>) =
-                    addresses.clone().partition(|address| is_set_aside(*address));
-                let are_made_up = |name: &str| self.names.are_made_up(name, &set_aside, target.port, until);
-                !host.is_non_public()
-                    && !leads_here()
-                    && !others.into_iter().any(is_non_public_ip)
-                    && (set_aside.is_empty() || matches!(host, EgressHost::Name(name) if are_made_up(name)))
-            }
+        let or = |may: bool, failure| if may { Ok(()) } else { Err(failure) };
+        if scope == DialScope::OwnLoopback {
+            return or(addresses.clone().all(|address| address.is_loopback()), DialFailure::NonPublic);
         }
+        or(!host.is_this_computer(), DialFailure::ThisComputer)?;
+        if scope == DialScope::Authorized {
+            return Ok(());
+        }
+        let leads_here = addresses.clone().any(|address| self.names.leads_here(address));
+        let is_theirs = |name: &str| !is_public_name(name) || (self.names.is_of_the_user)(name);
+        let may_lead_here = || matches!(host, EgressHost::Name(name) if is_theirs(name));
+        or(!leads_here || may_lead_here(), DialFailure::ThisComputer)?;
+        if scope == DialScope::Approved {
+            return Ok(());
+        }
+        let (set_aside, others): (BTreeSet<_>, BTreeSet<_>) = addresses.partition(|address| is_set_aside(*address));
+        let are_made_up = |name: &str| self.names.are_made_up(name, &set_aside, target.port, until);
+        let is_public = !leads_here && !host.is_non_public() && !others.into_iter().any(is_non_public_ip);
+        let is_covered = || set_aside.is_empty() || matches!(host, EgressHost::Name(name) if are_made_up(name));
+        or(is_public && is_covered(), DialFailure::NonPublic)
     }
 }
 
@@ -1616,7 +1669,17 @@ impl ServerState {
         target: &EgressTarget,
         scope: DialScope,
     ) -> Result<(TcpStream, OpenTunnel<'_>), DialRefusal> {
-        let upstream = self.dialer.dial(target, scope, self.limits.dial).map_err(DialRefusal::Dial)?;
+        let noted = Cell::new(None);
+        let upstream = match scope {
+            DialScope::PublicOnly => self.dialer.dial_unasked(target, self.limits.dial, &|end| {
+                noted.set(self.decisions.let_through(target, end));
+            }),
+            _ => self.dialer.dial(target, scope, self.limits.dial),
+        };
+        if let Some(number) = noted.get() {
+            self.decisions.dialled(number, upstream.as_ref().map(drop).map_err(|failure| *failure));
+        }
+        let upstream = upstream.map_err(DialRefusal::Dial)?;
         upstream.set_nodelay(true).ok();
         let sockets = client.try_clone().and_then(|client| Ok(vec![client, upstream.try_clone()?]));
         let sockets = sockets.map_err(|_| DialRefusal::Dial(DialFailure::Unreachable))?;
@@ -1642,9 +1705,6 @@ impl ServerState {
             Ok(dialled) => dialled,
             Err(DialRefusal::Revoked) => return refuse(client, &authority, GateRefusal::LeaseRevoked),
             Err(DialRefusal::Dial(failure)) => {
-                if failure.was_let_through() {
-                    self.decisions.let_through(&context, target, scope);
-                }
                 return refuse_dial(client, &authority, failure, "");
             }
         };
@@ -1652,9 +1712,6 @@ impl ServerState {
         // so whatever ends after this check closes it.
         if !still_admits(self.decisions.as_ref(), &context, target, scope) {
             return refuse(client, &authority, GateRefusal::LeaseRevoked);
-        }
-        if scope != DialScope::OwnLoopback {
-            self.decisions.let_through(&context, target, scope);
         }
         if write_all(client, ESTABLISHED).is_ok() {
             relay(client, &upstream, early, self.limits.tls_silence);
@@ -1812,6 +1869,9 @@ const PLUGIN_UNAVAILABLE: &str = "Plugin MCP service-unavailable: ";
 /// What a model does with a refusal that a retry does not change.
 const NEXT_STEP: &str = " — do not retry this request unchanged; Code Puppy's own cloud services are reached through the cloud_* tools, not from inside the engine — for any other host, tell the user which host was blocked";
 
+/// Where the user can let a site through that no tier lets through by itself.
+const ASK_FOR_IT: &str = "the destination is not a public address, and without the user's permission only those are reached — the user can allow this site: in the permission mode 请求审批 (Ask approval) the app asks them about it, and what they always allow is then listed in the settings under 联网站点 (Network sites)";
+
 fn refuse(client: &TcpStream, authority: &str, refusal: GateRefusal) {
     let (reason, why, next) = match refusal {
         GateRefusal::Malformed(error) => ("bad-authority", error.to_string(), ""),
@@ -1846,8 +1906,14 @@ fn refuse(client: &TcpStream, authority: &str, refusal: GateRefusal) {
 }
 
 fn refuse_dial(client: &TcpStream, authority: &str, failure: DialFailure, prefix: &str) {
-    if failure == DialFailure::NonPublic {
-        return refuse(client, authority, GateRefusal::NonPublicDestination);
+    let refused = match failure {
+        DialFailure::NonPublic => Some(ASK_FOR_IT),
+        DialFailure::ThisComputer => Some("the destination is this computer, where no permission for a site leads"),
+        _ => None,
+    };
+    if let Some(why) = refused {
+        let line = denial_line(authority, "unregistered", &format!("{why}{NEXT_STEP}"));
+        return answer(client, failure.status(), &line);
     }
     let layer = if failure == DialFailure::Unresolved { "dns" } else { "tcp" };
     let code = if prefix.is_empty() { String::new() } else { format!("[codepuppy:{layer}] {prefix}") };
@@ -2960,6 +3026,7 @@ mod tests {
             (DialFailure::Unreachable, 502),
             (DialFailure::TimedOut, 504),
             (DialFailure::NonPublic, 403),
+            (DialFailure::ThisComputer, 403),
         ] {
             let policy = Arc::new(Policy(EgressDecision::AllowPublic));
             let served = Served::with(policy, Some(failure), EgressServerLimits::default());
@@ -3165,7 +3232,7 @@ mod tests {
         let reaches = |host: &str, scope, list: &[&str]| {
             let (target, until) = (EgressTarget { host: parse_host(host).unwrap(), port: 443 }, Instant::now() + LONG);
             let addresses = list.iter().map(|address| address.parse::<IpAddr>().unwrap().to_canonical()).collect();
-            DirectDialer { names: own }.may_reach(&target, scope, &addresses, until)
+            DirectDialer { names: own }.may_reach(&target, scope, &addresses, until).is_ok()
         };
         let (allowed, by_mode, set_up) = (DialScope::Approved, DialScope::PublicOnly, DialScope::Authorized);
         for scope in [allowed, by_mode, set_up] {
@@ -3204,7 +3271,7 @@ mod tests {
         let dialer = DirectDialer::default();
         // `localhost` is dialled at ::1 first, where nobody listens.
         assert!(dialer.dial(&target, DialScope::OwnLoopback, LONG).is_ok());
-        assert_eq!(dialer.dial(&target, DialScope::Authorized, LONG).unwrap_err(), DialFailure::NonPublic);
+        assert_eq!(dialer.dial(&target, DialScope::Authorized, LONG).unwrap_err(), DialFailure::ThisComputer);
         drop(listener);
         until_closed(port);
         let gone = dialer.dial(&target, DialScope::OwnLoopback, LONG);

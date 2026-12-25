@@ -39,7 +39,8 @@ use codepuppy_permissions::egress_cua::{
     InteractiveConfirmation, MAX_COMPUTER_USE_SESSION_MILLIS, ScreenSignal,
 };
 use codepuppy_permissions::egress_documents::{
-    EgressGrantRecord, EgressPassBasis, EgressPassRecord, EgressSite, EgressSitesDocument, PassLines, pass_lines,
+    EgressDialRecord, EgressDialResult, EgressGrantRecord, EgressLogRecord, EgressPassBasis, EgressPassRecord,
+    EgressSite, EgressSitesDocument, LogLines, log_lines,
 };
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts, canonical_permission_fingerprint};
 use codepuppy_permissions::free_writes::OpenPlace;
@@ -50,8 +51,8 @@ use codepuppy_permissions::{
 };
 use codepuppy_platform::package_managers::{Destination, may_write};
 use codepuppy_platform::proxy::{
-    DialScope, EgressDecision, EgressDecisionPort, EgressDenyReason, EgressDialer, EgressHost, EgressProxyHost,
-    EgressRequestContext, EgressServerLimits, EgressTarget, LoopbackEgressServer, ProxyFence,
+    DialFailure, EgressDecision, EgressDecisionPort, EgressDenyReason, EgressDialer, EgressHost, EgressProxyHost,
+    EgressRequestContext, EgressServerLimits, EgressTarget, FarEnd, LoopbackEgressServer, ProxyFence,
 };
 use codepuppy_storage::{
     ApprovalDecisionJournalStore, PersistedDecisionKind, PersistedDecisionRecord, PersistedDecisionState,
@@ -1067,8 +1068,8 @@ struct EgressState {
     /// The engine that said last whether connections pass without a question, and why they do.
     vouching: Option<EngineGeneration>,
     basis: Option<EgressPassBasis>,
-    /// Passes not on disk yet.
-    unwritten: Vec<EgressPassRecord>,
+    /// Lines of the pass log that are not on disk yet.
+    unwritten: Vec<EgressLogRecord>,
     /// Where the whole lines of the pass log end; `None` until it was read.
     log_end: Option<usize>,
     passes: u64,
@@ -1389,17 +1390,25 @@ impl EgressDesk {
         }
     }
 
-    /// Records a connection the permission mode of the sessions let through. One that cannot be
-    /// written holds nothing up: it is kept and written with the next.
-    fn passed(&self, destination: &EgressDestination) {
-        {
+    /// Records a connection the permission mode of the sessions lets through, and returns its number.
+    fn passes(&self, destination: &EgressDestination, end: FarEnd) -> Option<u64> {
+        let number = {
             let mut state = lock(&self.state);
-            let Some(basis) = state.basis.clone() else { return };
+            let basis = state.basis.clone()?;
             state.passes += 1;
             let at = SavedAt::from_utc(self.clock.now_utc());
             let record = EgressPassRecord::new(self.run, state.passes, at, destination, &basis);
-            state.unwritten.push(record);
-        }
+            let record = if end == FarEnd::Unseen { record.to_an_unseen_end() } else { record };
+            state.unwritten.push(EgressLogRecord::Pass(record));
+            state.passes
+        };
+        self.write_log();
+        Some(number)
+    }
+
+    /// Writes what the log does not hold yet. What cannot be written holds nothing up: it is kept and written with
+    /// the next.
+    fn write_log(&self) {
         let _writing = lock(&self.writing);
         let (records, end) = {
             let state = lock(&self.state);
@@ -1409,7 +1418,7 @@ impl EgressDesk {
             // Whoever wrote before this took it along.
             return;
         }
-        let written = self.log_passes(&records, end);
+        let written = self.log_records(&records, end);
         let mut state = lock(&self.state);
         // After a failure it is read once more: it may hold half of a line, or be another one.
         state.log_end = written.ok();
@@ -1421,7 +1430,7 @@ impl EgressDesk {
 
     /// Adds `records` to the pass log, whose whole lines end at `end` where that is known. Returns where they
     /// end then. A log that cannot be read is left as it is.
-    fn log_passes(&self, records: &[EgressPassRecord], end: Option<usize>) -> Result<usize, StorageFailure> {
+    fn log_records(&self, records: &[EgressLogRecord], end: Option<usize>) -> Result<usize, StorageFailure> {
         let log = match end {
             Some(_) => Vec::new(),
             None => match self.documents.read(PolicyDocument::EgressPasses)? {
@@ -1429,7 +1438,7 @@ impl EgressDesk {
                 RawReadOutcome::Bytes(bytes) => bytes,
             },
         };
-        let PassLines { end: whole, lines } = pass_lines(&log, records).map_err(|_| StorageFailure::Unreadable)?;
+        let LogLines { end: whole, lines } = log_lines(&log, records).map_err(|_| StorageFailure::Unreadable)?;
         let end = end.unwrap_or(whole);
         self.documents.append(PolicyDocument::EgressPasses, end, &lines)?;
         Ok(end + lines.len())
@@ -1464,6 +1473,22 @@ impl EgressListener for EgressDesk {
     }
 }
 
+const fn result_of(result: Result<(), DialFailure>) -> EgressDialResult {
+    match result {
+        Ok(()) => EgressDialResult::Connected,
+        Err(DialFailure::TimedOut) => EgressDialResult::TimedOut,
+        Err(DialFailure::ProxyUnreachable) => EgressDialResult::ProxyUnreachable,
+        Err(DialFailure::ProxyRefused) => EgressDialResult::ProxyRefused,
+        Err(DialFailure::ProxyLogin) => EgressDialResult::ProxyLogin,
+        Err(DialFailure::ProxyUnsupported) => EgressDialResult::ProxyUnsupported,
+        Err(DialFailure::ProxyLoop) => EgressDialResult::ProxyLoop,
+        // What does not lead anywhere, or not where it may, was not let through.
+        Err(
+            DialFailure::Unreachable | DialFailure::Unresolved | DialFailure::NonPublic | DialFailure::ThisComputer,
+        ) => EgressDialResult::Unreachable,
+    }
+}
+
 /// The desk as the connections of one proxy ask it.
 struct EgressGate {
     desk: Weak<EgressDesk>,
@@ -1494,12 +1519,16 @@ impl EgressDecisionPort for EgressGate {
         desk.hold(self.proxy, context.fence, &destination, waiting)
     }
 
-    fn let_through(&self, _context: &EgressRequestContext, target: &EgressTarget, scope: DialScope) {
-        if let (DialScope::PublicOnly, Some((desk, destination))) =
-            (scope, self.desk.upgrade().zip(destination_of(target)))
-        {
-            desk.passed(&destination);
-        }
+    fn let_through(&self, target: &EgressTarget, end: FarEnd) -> Option<u64> {
+        let (desk, destination) = self.desk.upgrade().zip(destination_of(target))?;
+        desk.passes(&destination, end)
+    }
+
+    fn dialled(&self, connection: u64, result: Result<(), DialFailure>) {
+        let Some(desk) = self.desk.upgrade() else { return };
+        let record = EgressDialRecord::new(desk.run, connection, result_of(result));
+        lock(&desk.state).unwritten.push(EgressLogRecord::Dial(record));
+        desk.write_log();
     }
 }
 

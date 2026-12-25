@@ -95,8 +95,8 @@ pub struct HostSeams {
 
 impl HostSeams {
     /// The seams of this computer: its key store (the macOS keychain, DPAPI on Windows), its
-    /// browser and its network. Nothing is opened yet. Process endpoint pins come from
-    /// `read_variable`.
+    /// browser and its network. Nothing is opened yet. Process endpoint pins and the keys the user has in the
+    /// environment come from `read_variable`.
     pub fn system(
         layout: &DataRootLayout,
         engine: Arc<dyn EngineActivatorPort>,

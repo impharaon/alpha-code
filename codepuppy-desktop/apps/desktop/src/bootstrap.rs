@@ -352,7 +352,7 @@ pub fn production_host(workspace: Option<&Path>, instance: RunningInstance) -> R
     let layout = claimed_layout(instance.ownership())?;
     let roots = EngineStorageRoots::IsolatedUnderDataRoot;
     let engine = engine_activator(&layout, &roots, instance.ownership())?;
-    let mut seams = HostSeams::system(&layout, engine, |_| None)?;
+    let mut seams = HostSeams::system(&layout, engine, process_variable)?;
     seams.user_files.default_folder = user_folder(process_variable);
     let composed = compose_for_profile(CompositionProfile::Production, &layout, &roots, seams, instance)?;
     Ok(composed.desktop_host(launch_config(workspace)?))

@@ -31,7 +31,8 @@ use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
 use codepuppy_account::{
-    Command as AccountCommand, DiscoveredEndpoints, Edition, EnvironmentTier, ProcessEndpointOverrides, ServiceAt,
+    Command as AccountCommand, DiscoveredEndpoints, Edition, EnvironmentTier, KeyMark, KeySource,
+    ProcessEndpointOverrides, ServiceAt,
 };
 use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, RunPhase, ScheduleSpec, TurnOutcome};
 use codepuppy_cloud::{CloudFailure, CloudToolCall, DispatchOutcome, FirstPartyCloudTool};
@@ -2282,6 +2283,39 @@ fn a_switch_of_accounts_never_mixes_what_an_engine_calls_models_with() {
         assert_eq!(switching.join().unwrap().get(), first.get() + SWITCHES);
     });
     assert!(whole > SWITCHES, "only {whole} reads were compared");
+}
+
+/// AC-07: the application itself, and a run without a window alike, finds a key the user has in the environment,
+/// and the address of a service they pinned there. Only a process of its own can have variables, so the test
+/// starts itself again.
+#[test]
+fn the_application_itself_finds_a_key_in_the_environment() {
+    let name = "the_application_itself_finds_a_key_in_the_environment";
+    const INNER: &str = "CODEPUPPY_G6_EXPORTED_KEY";
+    if std::env::var_os(INNER).is_none() {
+        let home = TempRoot::new("g6-exported-home", BuildChannel::Dev);
+        std::fs::create_dir_all(&home.path).unwrap();
+        let mut inner = Command::new(std::env::current_exe().unwrap());
+        inner.args(["--exact", name, "--nocapture"]).env(INNER, "1").env("DEEPSEEK_API_KEY", "sk-exported-4321");
+        inner.env("CODEPUPPY_ACCOUNT_URL", "https://exported.invalid");
+        for variable in ["HOME", "CFFIXED_USER_HOME"] {
+            inner.env(variable, &home.path);
+        }
+        let ran = inner.output().unwrap();
+        let said = [ran.stdout, ran.stderr].map(|said| String::from_utf8_lossy(&said).into_owned()).concat();
+        assert!(ran.status.success() && said.contains("1 passed"), "{said}");
+        return;
+    }
+    let root = TempRoot::new("g6-exported", BuildChannel::Dev);
+    let host = production_host(None, root.claim()).unwrap();
+    let account = host.account_service().unwrap();
+    let deepseek = ProviderId::new("deepseek").unwrap();
+    let mark = KeyMark { source: KeySource::Environment, end: String::from("4321") };
+    assert_eq!(account.byok_status().marks.get(&deepseek), Some(&mark));
+    let key = account.byok_key(&deepseek).map(|key| key.expose_secret().clone());
+    assert_eq!(key.as_deref(), Some("sk-exported-4321"));
+    let account = host.resolve_endpoints().unwrap().preferred.account;
+    assert_eq!(account.as_str(), "https://exported.invalid");
 }
 
 #[test]

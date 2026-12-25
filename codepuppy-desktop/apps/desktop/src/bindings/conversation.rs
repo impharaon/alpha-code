@@ -325,7 +325,10 @@ fn tool_card(id: &PartId, tool: &ToolDisplaySnapshotV1, calls: Calls<'_>) -> Too
 fn timeline_item(row: TimelineRow<'_>, calls: Calls<'_>, is_writing: bool) -> TimelineItemView {
     match &row.part.content {
         PartContent::Text(text) => match row.message.role {
-            MessageRole::User => TimelineItemView::UserText { text: text.text.clone() },
+            MessageRole::User => match codepuppy_session::said(&text.text) {
+                (text, comments) if comments.is_empty() => TimelineItemView::UserText { text: text.to_owned() },
+                (text, comments) => TimelineItemView::Commented { text: text.to_owned(), comments },
+            },
             MessageRole::Assistant => {
                 TimelineItemView::AssistantText { text: text.text.clone(), is_streaming: is_writing }
             }

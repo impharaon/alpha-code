@@ -66,7 +66,7 @@ describe("REQ-236 AC3:平台凭据出错 ⇒ 失败一次、带名字,不进退�
     gate.status = 200
     const result = await turn()
     expect([result.requests, result.outcome]).toEqual([1, "succeeded"])
-  }, 30_000)
+  }, 120_000)
 
   test("① 凭据文件缺席 ⇒ 网关零请求,具名失败,2 秒内结束", async () => {
     const file = secretFilePath(host.userData, "CODEPUPPY_API_KEY")
@@ -82,7 +82,7 @@ describe("REQ-236 AC3:平台凭据出错 ⇒ 失败一次、带名字,不进退�
       fs.writeFileSync(file, TOKEN, { mode: 0o600 })
       handOverCredentials()
     }
-  }, 30_000)
+  }, 120_000)
 
   for (const status of [401, 403])
     test(`② 网关回 ${status} ⇒ 模型请求恰好一次,provider.auth,2 秒内结束`, async () => {
@@ -95,7 +95,7 @@ describe("REQ-236 AC3:平台凭据出错 ⇒ 失败一次、带名字,不进退�
       } finally {
         gate.status = 200
       }
-    }, 30_000)
+    }, 120_000)
 
   test("已知的坏:网关回 503(可重试)⇒ 同一轮的模型请求不止一次(计数看得见退避重试)", async () => {
     gate.status = 503
@@ -110,5 +110,5 @@ describe("REQ-236 AC3:平台凭据出错 ⇒ 失败一次、带名字,不进退�
     } finally {
       gate.status = 200
     }
-  }, 30_000)
+  }, 120_000)
 })

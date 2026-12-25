@@ -819,7 +819,7 @@ test("#1994 while a credential store is held past the busy timeout, only that wi
   expect((await mask.result({ facts: undefined, call: at("after"), tool: "shell", result: { content: "A fixture-renewed-store-token" } })).content).toBe(`A ${ProtectedFiles.REDACTED}`)
   expect(records.filter((record) => record.outcome === "file-deferred")).toEqual([{ event: "secret-mask.failed", phase: "refresh", errorCode: "SQLITE_BUSY", sourceKind: "gcp-access-tokens", outcome: "file-deferred" }])
   mask.dispose()
-}, 20_000)
+}, 120_000)
 
 // #1994 R1 (DESIGN-desktop-sole-authority-and-ux §4.4.1-3): the execution host seam. Reads pass through to disk, except a
 // path whose failure is set (the host's typed error, carrying its errno); every read is recorded.

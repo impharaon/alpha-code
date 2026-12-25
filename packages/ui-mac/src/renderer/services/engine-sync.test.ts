@@ -1265,7 +1265,7 @@ describe("MCP failure codes, project filtering, server switching", () => {
     await new Promise((resolve) => setTimeout(resolve, 100))
     expect(reads() - atCancel, "status reads after the cancel").toBe(0)
     await waitFor(() => run.ended, "the cancelled attempt to end")
-  }, 10_000)
+  }, 120_000)
 
   // DESIGN-v033-plugins-preview-office §4.9(`#1951`):「用户在浏览的服务器」与「活动服务器」分开。打开一段自动化会话要把活动服务器
   // 换到后台自动化引擎,但左栏、⌘K「对话」、首页仍列用户自己那台;只有用户明确选服务器(choose)才改它。

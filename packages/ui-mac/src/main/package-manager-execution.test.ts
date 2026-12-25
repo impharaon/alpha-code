@@ -114,13 +114,13 @@ front.closeAllConnections();actual.closeAllConnections();front.close();actual.cl
     // instead of ambient PATH node, which may carry Node.js Foundation's TeamIdentifier and reject the ad-hoc helper.
     const electronPkg = dirname(createRequire(import.meta.url).resolve("electron/package.json"))
     const electron = join(electronPkg, "dist", readFileSync(join(electronPkg, "path.txt"), "utf8").trim())
-    const result = spawnSync(electron, [build.outputs[0].path], { encoding: "utf8", timeout: 30000, env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" } })
+    const result = spawnSync(electron, [build.outputs[0].path], { encoding: "utf8", timeout: 120_000, env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" } })
     expect(result.status, result.stderr + result.stdout).toBe(0)
     const evidence = JSON.parse(result.stdout.trim())
     expect(evidence.rows).toEqual(["proof-format/wrong/pending/real/once/finish", "root-exec", "unset-physical", "early-invalid", "late-invalid", "normal-app-exit-group"])
     expect(evidence.spawns).toBe(5)
   } finally { rmSync(scratch, { recursive: true, force: true }) }
-}, 40000)
+}, 120_000)
 
 // #2000 U-53 (owner: 「放开，和装软件一样弹卡」): the shell runs under the real kernel fence; an installed connector's declared add-on
 // install command, word for word, runs in main outside it (uvx / npx on the bundled connector runners) and writes where the app

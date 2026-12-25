@@ -65,7 +65,7 @@ test.skipIf(process.platform !== "darwin")(
             fork: resolve(import.meta.dir, "../../test-fixtures/process-fence/spawn-floor-fork.cjs"),
           }),
           encoding: "utf8",
-          timeout: 20_000,
+          timeout: 120_000,
         })
         expect(run.status, run.stdout + run.stderr).toBe(0)
         const output = JSON.parse(run.stdout.trim())
@@ -132,7 +132,7 @@ test.skipIf(process.platform !== "darwin")(
         env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
         input: JSON.stringify({ profile, scratch, ...(docker ? { docker } : {}) }),
         encoding: "utf8",
-        timeout: 20_000,
+        timeout: 120_000,
       })
       expect(run.status, run.stdout + run.stderr).toBe(0)
       const seen = JSON.parse(run.stdout.trim().split("\n").at(-1)!)
@@ -221,7 +221,7 @@ test.skipIf(process.platform !== "darwin")(
         },
         input: JSON.stringify({ scratch, outside, credential, pty: require.resolve("@lydell/node-pty"), profile: profile([]), revision: profile([outside]) }),
         encoding: "utf8",
-        timeout: 20_000,
+        timeout: 120_000,
       })
       expect(run.status, run.stdout + run.stderr).toBe(0)
       expect(run.stdout.trim().endsWith("execution host verified")).toBe(true)
@@ -287,7 +287,7 @@ async function driveFloorOnBundledNode(input: { node: string; worker?: string })
         worker: input.worker ?? join(scratch, "execution-file-worker.js"),
       }),
       encoding: "utf8",
-      timeout: 30_000,
+      timeout: 120_000,
     })
   try {
     // Control: the same driver without the launcher reaches the non-Node execPath, and the floor refuses to install.

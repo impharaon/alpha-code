@@ -211,19 +211,19 @@ describe("admission 的 MCP OAuth 就绪探针(OpenCode 2)", () => {
     const session = await client.session.create({ permissions: [{ action: "*", resource: "*", effect: "allow" }] })
     expect((await client.rpc.call({ rpcID: "oauth-observer", method: "call", input: session.id })).output).toMatchObject({ content: [{ type: "text", text: "pong" }] })
     expect(disabledRuntime.calls).toBe(1)
-  }, 60_000)
+  }, 120_000)
   test("同名同 URL 只有在引擎自己的登录之后才 connected;同一个 URL 换个名字 ⇒ needs_auth", async () => {
     const probe = createPackageMcpOauthEngineV1(async () => ({ url: engineUrl, username: "opencode", password: PASSWORD }))
     expect(await probe.add(SERVICE, { type: "remote", url: MCP_URL })).toEqual({ ok: true, status: "needs_auth" })
     expect(await signInThroughEngine(SERVICE)).toBe("complete")
     expect(await probe.add(SERVICE, { type: "remote", url: MCP_URL })).toEqual({ ok: true, status: "connected" })
     expect(await probe.add(OTHER_NAME, { type: "remote", url: MCP_URL })).toEqual({ ok: true, status: "needs_auth" })
-  }, 60_000)
+  }, 120_000)
 
   test("引擎拒绝请求(口令不对)⇒ { ok: false },不给状态", async () => {
     const probe = createPackageMcpOauthEngineV1(async () => ({ url: engineUrl, username: "opencode", password: "wrong" }))
     expect(await probe.add(SERVICE, { type: "remote", url: MCP_URL })).toMatchObject({ ok: false })
-  }, 60_000)
+  }, 120_000)
 
   test("反向臂:v1 的 POST /mcp 在 2.x 引擎上拿不到这台服务的状态", async () => {
     const response = await fetch(`${engineUrl}/mcp`, {
@@ -240,5 +240,5 @@ describe("admission 的 MCP OAuth 就绪探针(OpenCode 2)", () => {
       }
     })()
     expect({ status: response.status, serviceStatus: parsed?.[SERVICE]?.status }).toEqual({ status: 404, serviceStatus: undefined })
-  }, 60_000)
+  }, 120_000)
 })

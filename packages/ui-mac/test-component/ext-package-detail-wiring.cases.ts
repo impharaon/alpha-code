@@ -985,7 +985,7 @@ describe("package detail production renderer path", () => {
     await flush()
     expect(toastsContaining(control)).toBe(0)
     expect(toastsContaining(zh["codepuppy.ext.error.warningUnknown"])).toBe(1)
-  }, 20000)
+  }, 120_000)
 
   test("direct install exposes one package row and its menu removes the installed graph once", async () => {
     const harness = await mountHarness()

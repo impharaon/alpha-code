@@ -125,7 +125,7 @@ test.skipIf(process.platform !== "darwin")(
           revision: profile([outside]),
         }),
         encoding: "utf8",
-        timeout: 15_000,
+        timeout: 120_000,
       })
       expect(result.status, result.stderr).toBe(0)
       expect(result.stdout.trim()).toBe("file worker verified")

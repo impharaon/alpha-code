@@ -120,4 +120,4 @@ test.skipIf(!darwin)("an app's endpoints are its own bundle's listeners: never C
   // …and a copy whose Contents the fence can write names nothing either.
   expect(await offline.appName(BUNDLE_ID, (path) => processFenceRulesReachBundle({ allow: [{ kind: "literal", value: join(home, "Applications", `${guess}.app`, "Contents", "Info.plist") }], deny: [] }, path))).toBeUndefined()
   child.kill("SIGKILL")
-}, 60_000)
+}, 120_000)

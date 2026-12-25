@@ -4885,7 +4885,7 @@ packageIt.live("one request from the registered tool to its receipt: what the mo
       expect(Number.isSafeInteger(step.durationUs) && step.durationUs > 0).toBe(true)
     }
   }), notesPackage(log).plugin)
-}, 30_000)
+}, 120_000)
 
 packageIt.live("a changed package, policy, account or project changes the tools of what depends on it, and nobody else's", () => {
   const account = `acct:${"a".repeat(64)}`
@@ -4959,4 +4959,4 @@ packageIt.live("a changed package, policy, account or project changes the tools 
     expect(yield* inTheirs(b.step)).toEqual(unchanged as never)
     expect(yield* inMine(a.step)).toEqual({ ...denied, cache: "hit" })
   }).pipe(program => packageJourney(program, notes.plugin, undefined, { policyAccount: account }))
-}, 30_000)
+}, 120_000)

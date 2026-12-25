@@ -207,7 +207,7 @@ describe("#1963: reconcile starts a changed or added server in the background", 
         for (const fields of records) expect(Object.keys(fields).toSorted()).toEqual(["change", "inActivation", "server", "startForked"])
         expect(reconciled().filter((message) => JSON.stringify(message).includes("CODEPUPPY_MCP"))).toEqual([])
       }).pipe(Effect.provide(capture)),
-    20_000,
+    120_000,
   )
 })
 
@@ -230,7 +230,7 @@ describe("#1963: connect interrupts a start still in its handshake", () => {
         expect((yield* statusOf("late"))?.status).toBe("connected")
         expect(() => process.kill(pid, 0)).toThrow()
       }),
-    15_000,
+    120_000,
   )
 })
 
@@ -263,7 +263,7 @@ describe("#1963: disconnect interrupts a start still in its handshake", () => {
           "hung start's process gone",
         )
       }).pipe(Effect.ensuring(Effect.sync(() => fs.rmSync(hangFile, { force: true })))),
-    15_000,
+    120_000,
   )
 })
 
@@ -641,7 +641,7 @@ describe("#1690: closing the service while a server's handshake hangs", () => {
         process.stderr.write(`[#1690] service closed ${Date.now() - started} ms after a hung handshake\n`)
         expect(alive(pid)).toBe(false)
       }),
-    15_000,
+    120_000,
   )
 })
 

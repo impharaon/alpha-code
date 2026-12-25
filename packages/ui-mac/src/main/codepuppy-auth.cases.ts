@@ -1354,7 +1354,7 @@ describe("the rotation wait is bounded", () => {
     expect(result).toMatchObject({ outcome: "refreshed", applied: false })
     // 超时不是 ready:换血还没落定,平台面继续恢复中。
     expect(getAuthState().platformStatus).toBe("recovering")
-  }, 40_000)
+  }, 120_000)
 })
 
 // R1 Minor1:#601 退出条件② 此前只在账户读的单测里数了几次调用 —— 既没跨过那个

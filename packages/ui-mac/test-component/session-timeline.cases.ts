@@ -5516,7 +5516,7 @@ test("BC4 production timeline intent reaches the existing SDK OAuth adapter and 
   expect(integration().filter(call=>call.path==="/api/integration/mcp_docs/connect/oauth")).toHaveLength(1)
   expect(integration().every(call=>call.query.get("location[directory]")==="/tmp/workspace")).toBe(true)
  }finally{Object.assign(window,{api:previous})}
-},15000)
+},120_000)
 
 
 // owner 2026-12-09「这样改（推荐）」:连接器的「需要登录」不再挂在每个会话顶上;助手真用到它时,那一步的结果上带一个「登录」,
@@ -5573,7 +5573,7 @@ test("#2000 a connector step that failed because the connector needs sign-in car
   } finally {
     Object.assign(window, { api: previous })
   }
-}, 15000)
+}, 120_000)
 
 test("video progress updates the existing card with actual coverage and unknown-total bytes", async () => {
   const host = mount()

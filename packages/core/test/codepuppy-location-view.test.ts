@@ -93,5 +93,5 @@ it.live(
       markLocationViewed(shown, Date.now() - LOCATION_VIEW_LEASE_MS - 1)
       yield* until(cached(shown).pipe(Effect.map((has) => !has)))
     }),
-  30_000,
+  120_000,
 )

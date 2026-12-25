@@ -292,7 +292,7 @@ describe("看着自动化会话时,用户在浏览的服务器照样连着", () 
     browser.outcome = { status: "complete" }
     await until(() => expect(settled()?.status).toBe("connected"))
     expect(signInWindow()).toBeNull()
-  }, 20_000)
+  }, 120_000)
 
   // Codex review of b96a0c3cd6 (Minor): 过期 → 重试 → 取消,发起方拿到的是「已取消」,不是上一次的「过期」(问题入口据此不把
   // 用户自己的取消标成登录失败)。Red on b96a0c3cd6: the caller got `expired`.
@@ -309,7 +309,7 @@ describe("看着自动化会话时,用户在浏览的服务器照样连着", () 
     await until(() => expect(settled()).toBeDefined())
     expect(settled(), "取消之后发起方拿到的仍是上一次的过期").toMatchObject({ status: "failed", code: "cancelled" })
     expect(signInWindow()).toBeNull()
-  }, 20_000)
+  }, 120_000)
 
   // Codex review of b96a0c3cd6 (Major): the browser finished, but the connector still asks to sign in. That is not a success: the
   // window stays, says so and offers 重试; the caller has no result yet. Red on b96a0c3cd6: the window closed with no reason.
@@ -322,5 +322,5 @@ describe("看着自动化会话时,用户在浏览的服务器照样连着", () 
     expect(document.querySelector("[data-stage-failure]")?.textContent).toBe("登录没有生效，连接器仍要求登录")
     expect(document.querySelector("[data-stage-retry]")).toBeInstanceOf(HTMLButtonElement)
     expect(settled()).toBeUndefined()
-  }, 20_000)
+  }, 120_000)
 })

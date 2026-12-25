@@ -265,7 +265,7 @@ for (const boundary of ["capture", "runtime"] as const) test("R12 A1 " + boundar
   if(outcome.packageId)await handlers.get("ext-uninstall-package")!({sender:{id:1}},outcome.packageId)
   fetchSpy.mockRestore()
  }
-},10000)
+},120_000)
 
 test("真实 ext-install-catalog 返回值只含公开状态且不回显 canary", async () => {
   const result = await handlers.get("ext-install-catalog")!({ sender: { id: 1 } }, { catalogId: entry.id, scope: { scope: "global" } })

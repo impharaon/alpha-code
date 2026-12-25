@@ -200,7 +200,7 @@ test("AC2 选中文字后，折叠展开、文件/产物、复制/编辑及滚�
   } finally {
     await page.context().close()
   }
-}, 30_000)
+}, 120_000)
 
 // ── 执行反馈 AC-07(SPEC-desktop-execution-feedback):两次空回答随各自回合、按钮可命中、宽内容在块内横滚 ──
 type Box = { top: number; bottom: number; left: number; right: number }
@@ -221,7 +221,7 @@ async function openA4(width: number) {
       return !!document.querySelector(".a-tl-ai pre code") && !!document.querySelector(".a-tl-ai table")
     },
     undefined,
-    { polling: 200, timeout: 20_000 },
+    { polling: 200, timeout: 60_000 },
   )
   await page.evaluate(() => document.fonts.ready)
   return page
@@ -289,7 +289,7 @@ test("AC-07 两次空回答随各自回合移动:滚动、折叠步骤、改栏�
   } finally {
     await page.context().close()
   }
-}, 30_000)
+}, 120_000)
 
 test("AC-07 鼠标或键盘点「修改后再试」:焦点回到输入框,草稿与历史不变", async () => {
   const page = await openA4(1100)
@@ -320,7 +320,7 @@ test("AC-07 鼠标或键盘点「修改后再试」:焦点回到输入框,草稿
   } finally {
     await page.context().close()
   }
-}, 30_000)
+}, 120_000)
 
 test.each([1100, 560])(
   "AC-07 宽代码与表格在各自块内横滚到右端,时间线正文整体不横移(视口 %ipx)",

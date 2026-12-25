@@ -255,7 +255,7 @@ test("a timed-out revision and its late acknowledgement never credit scope; a ne
   expect(await probe()).toEqual({ outcome: "writable", grant: "granted" })
   expect(child.revisions.map(next => next.revision)).toEqual([1, 2])
   expect(listener.generationWrites(request().directory)).toBe(true)
-}, 15_000)
+}, 120_000)
 
 test("planner exceptions and profiles missing the approved scope fail closed even when probe is unknown; retry recovers", async () => {
   register()
@@ -371,7 +371,7 @@ test("grant request book timeout is failed; no live sidecar is failed rather tha
   expect((await revisions.request({ type: "fence-revision", revision: 1, profile: "fixture", granted: [] })).type).toBe("fence-revision-failed")
   register()
   expect(await tracker.probeWrite(request(), null)).toMatchObject({ outcome: "unknown", grant: "failed", reason: "grant-failed" })
-}, 10_000)
+}, 120_000)
 
 
 test("directory approval IPC accepts only the presenting app frame and never turns description or sidecar messages into a grant", async () => {

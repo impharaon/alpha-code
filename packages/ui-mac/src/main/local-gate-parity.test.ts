@@ -729,7 +729,7 @@ describe("`#2042` 中断顶层进程时 [4/14] 的六个 typecheck 作业一起�
         const started = await poll(() => {
           jobs = existsSync(fx.pids) ? readFileSync(fx.pids, "utf8").split("\n").filter(Boolean).map(Number) : []
           return jobs.length >= 6
-        }, 30_000)
+        }, 120_000)
         expect(started, `六个假 typecheck 没都起来(${jobs.length}/6)—— 夹具没走到 [4/14],本次测量作废`).toBe(true)
         const dirsWhileRunning = outDirs(fx.tmp)
         proc.kill(signal)

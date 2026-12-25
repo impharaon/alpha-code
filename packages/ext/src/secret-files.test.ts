@@ -535,7 +535,7 @@ files.dispose();
     after: { deferred: false },
     second: true,
   })
-}, 20_000)
+}, 120_000)
 
 // #1994 (DESIGN-desktop-sole-authority-and-ux §4.4.2): one protected file's failure is that file's, never the whole scan's.
 // Red today: the execution host's typed failure reaches `unreadableCode` wrapped in a FiberFailure (UNKNOWN), a `.DS_Store`

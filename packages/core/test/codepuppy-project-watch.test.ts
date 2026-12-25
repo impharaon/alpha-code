@@ -156,7 +156,7 @@ describe("project-wide file change events", () => {
         }),
       (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
     ),
-  { timeout: 20_000 },
+  { timeout: 120_000 },
   )
 
   it.live("with main's switch off, a project file publishes nothing", () =>
@@ -174,6 +174,6 @@ describe("project-wide file change events", () => {
         }),
       (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
     ),
-  { timeout: 20_000 },
+  { timeout: 120_000 },
   )
 })

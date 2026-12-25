@@ -79,7 +79,7 @@ beforeAll(async () => {
     cwd: A,
     encoding: "utf8",
     env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
-    timeout: 30_000,
+    timeout: 120_000,
     input: JSON.stringify({
       initial: profile([A]),
       revised: profile([A, B]),

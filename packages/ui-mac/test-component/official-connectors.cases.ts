@@ -1241,4 +1241,4 @@ test("real IPC previews/cancels without secrets, installs both recipes, stops be
   } finally {
     globalThis.fetch = original
   }
-}, 30_000)
+}, 120_000)

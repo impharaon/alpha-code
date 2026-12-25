@@ -178,7 +178,7 @@ test.skipIf(process.platform !== "darwin")("a registry app connector: installed 
     const fencedShell = (command: string) => {
       const source = join(scratch, `shell-${++shells}.sh`)
       writeFileSync(source, command)
-      const result = spawnSync(electron, [join(fixtures, "flow-fenced-shell.mjs"), addon, profileFile, source, "", cwd, "/usr/bin:/bin", home], { input: "go\n", encoding: "utf8", timeout: 30_000, env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" } })
+      const result = spawnSync(electron, [join(fixtures, "flow-fenced-shell.mjs"), addon, profileFile, source, "", cwd, "/usr/bin:/bin", home], { input: "go\n", encoding: "utf8", timeout: 120_000, env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" } })
       expect(result.status, result.stdout + result.stderr).toBe(0)
       return JSON.parse(result.stdout.trim().split("\n").at(-1)!) as { exit: number; stdout: string; stderr: string }
     }

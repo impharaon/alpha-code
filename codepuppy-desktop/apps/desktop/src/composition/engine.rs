@@ -1038,9 +1038,9 @@ impl LazyEngine {
         self.generations.lost.lock().unwrap_or_else(PoisonError::into_inner).take()
     }
 
-    /// Starts an engine while something on screen `misses` the one that is gone: at once, but after a loss later each
-    /// time, and only a few times in a row ([`Restarts`]). It never waits, so it is called again and again. Nothing the
-    /// earlier engine was asked to do is asked of the next.
+    /// Starts an engine while the one that is gone `is_missed`: at once, but after a loss later each time, and only a
+    /// few times in a row ([`Restarts`]). It never waits, so it is called again and again. Nothing the earlier engine
+    /// was asked to do is asked of the next.
     pub fn bring_back(&self, is_missed: bool) {
         let mut brought_back = self.brought_back.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(starting) = &*brought_back {

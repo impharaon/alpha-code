@@ -1,5 +1,5 @@
-//! When an engine is started that nobody asks for by a press, because something on screen still needs the one that
-//! is gone (design §4.9). The pauses are the released client's (`sidecar-self-heal.ts`).
+//! When an engine is started that nobody asks for by a press, because the one that is gone is still needed (design
+//! §4.9). The pauses are the released client's (`sidecar-self-heal.ts`).
 
 use std::time::Duration;
 

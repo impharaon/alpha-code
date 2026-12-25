@@ -319,6 +319,43 @@ fn what_was_written_of_an_answer_stays_when_its_engine_is_gone() {
     assert_eq!(shown(&sessions).1, ExecutionStatus::Running { turn_id: None });
 }
 
+/// What a chat was at is over once, whichever way that was heard of: here nobody was listening.
+#[test]
+fn what_ended_while_nobody_listened_is_news_once_unless_the_user_stopped_it() {
+    use HistoryExecution::{CutOff, Idle, Running};
+    let runs = || TimelineEvent::ExecutionStarted { turn_id: None };
+    let cases = [
+        ("a turn ended", vec![runs()], false, Idle, true),
+        ("a turn was cut off", vec![runs()], false, CutOff, true),
+        ("a turn goes on", vec![runs()], false, Running { turn_id: None }, false),
+        ("nothing ran", vec![], false, Idle, false),
+        ("what it waited for was cut off", vec![runs(), TimelineEvent::ExecutionIdle], false, CutOff, true),
+        ("the user stopped it", vec![runs()], true, Idle, false),
+        ("the user had stopped it as it was cut off", vec![runs()], true, CutOff, false),
+    ];
+    for (what, events, is_stopped, found, is_news) in cases {
+        let mut sessions = SessionService::new();
+        let s = || session("ses_1");
+        let is_over = !matches!(found, Running { .. });
+        let hears = |sessions: &mut SessionService, engine: u64| {
+            sessions.apply(Command::StreamDisconnected).unwrap();
+            // The stream may break again before anything is read.
+            sessions.apply(Command::StreamDisconnected).unwrap();
+            sessions.apply_history(s(), history(engine, 0, Vec::new(), found.clone())).unwrap().has_ended
+        };
+        assert!(!hears(&mut sessions, 1), "{what}: nobody had heard of the chat");
+        sessions.apply_history(s(), history(2, 0, Vec::new(), Idle)).unwrap();
+        for (seq, event) in (1..).zip(events) {
+            assert_eq!(sessions.apply_live_event(s(), live(2, seq, event)), LiveOutcome::Applied);
+        }
+        if is_stopped {
+            sessions.apply(Command::RequestStop { session: s() }).unwrap();
+        }
+        assert_eq!(hears(&mut sessions, 3), is_news, "{what}");
+        assert!(!hears(&mut sessions, 4) || !is_over, "{what}: again");
+    }
+}
+
 #[test]
 fn removed_messages_are_not_resurrected_by_late_parts() {
     let mut sessions = SessionService::new();

@@ -228,8 +228,7 @@ impl ConversationScope {
 
     /// Whether an engine is taken to run a turn of any chat.
     pub(super) fn runs_a_turn(&self) -> bool {
-        let mut chats = self.session.snapshot().timelines.values();
-        chats.any(|chat| matches!(chat.status(), ExecutionStatus::Running { .. } | ExecutionStatus::Stopping))
+        self.session.snapshot().timelines.values().any(SessionTimeline::is_at_work)
     }
 
     /// Whether the chat `session` began here and the engine did not get it yet: it does with the first message it
@@ -656,7 +655,13 @@ impl HostCore {
     pub(super) fn live_event(&mut self, session: SessionId, event: LiveEvent) -> LiveOutcome {
         self.windows.redraw_chat(&session);
         let turn = TurnChange::of(&event);
-        let ended_by_itself = matches!(event.event, TimelineEvent::ExecutionIdle);
+        let timeline = self.conversation.snapshot().timeline(&session);
+        // A history that was read meanwhile may have told of the end before.
+        let is_news = match event.event {
+            TimelineEvent::ExecutionIdle => timeline.is_some_and(SessionTimeline::is_at_work),
+            TimelineEvent::ExecutionCutOff => timeline.is_some_and(SessionTimeline::is_running),
+            _ => false,
+        };
         let name = self.conversation.snapshot().chat_name(&session);
         let outcome = self.conversation.session.apply_live_event(session.clone(), event);
         self.show_new_name(&session, name.as_deref());
@@ -673,7 +678,7 @@ impl HostCore {
                 self.usage_due(&session);
                 self.server.requests_are_due(&session, self.approvals.view());
             }
-            if ended_by_itself {
+            if is_news {
                 self.turn_over(&session);
             }
         }
@@ -712,6 +717,11 @@ impl HostCore {
             _ => {}
         }
         self.usage_due(&session);
+        if report.has_ended {
+            // As much news as the event would have been that nobody heard.
+            self.read_account(AccountRead::Overview);
+            self.turn_over(&session);
+        }
         self.drain_session_effects(None).ok();
         Ok(report)
     }

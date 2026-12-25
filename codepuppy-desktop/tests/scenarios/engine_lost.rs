@@ -1,7 +1,8 @@
-//! Scenario (§4.9, HC-04, HC-05, RT-10): the engine is gone while a chat is on the screen, because it ended by itself
-//! or because it is started anew. Another one comes without a press, later each time and only a few times in a row.
-//! The chat says what became of its turn and shows what was written of it, the next message goes on with it, and
-//! nothing that was sent goes out a second time. Once no engine comes any more the page says so, with a way back.
+//! Scenario (§4.9, HC-04, HC-05, RT-10): the engine is gone, because it ended by itself or because it is started anew.
+//! Another one comes without a press, whatever the windows show, later each time and only a few times in a row. The
+//! chat says what became of its turn and shows what was written of it, the next message goes on with it, and nothing
+//! that was sent goes out a second time. Who does not look is told. Once no engine comes any more by itself the page
+//! says so, with a way back, and the next use starts one.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 #[path = "../support/entrypoints.rs"]
@@ -14,19 +15,25 @@ mod packages;
 mod production;
 #[path = "../support/desktop.rs"]
 mod support;
+#[path = "../support/told.rs"]
+mod told;
 #[path = "../support/wave2.rs"]
 mod wave2;
 
-use codepuppy_contracts::entities::SessionId;
+use std::sync::Arc;
+
 use codepuppy_contracts::runtime::ActivationReason;
 use codepuppy_desktop::application::system::diagnosis::EngineRestart;
 use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
-use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
+use codepuppy_desktop::{DesktopHost, NoticeClicks, Notices, Surface, WindowShell};
+use codepuppy_ui::Message;
 use codepuppy_ui::host::{Env, Runtime};
 use entrypoints::*;
 use feature_conversation::{COMPOSER, CUT_OFF, NEW_CHAT, OUT_OF_REACH, READ_AGAIN, STOP, elicitation_page};
+use feature_settings::{AlertKind, FeatureAction as SettingsAction};
 use serde_json::json;
 use support::*;
+use told::Told;
 
 const LOADING: &str = "conversation/syncing";
 const ASKED: &str = "sum up the notes";
@@ -149,23 +156,63 @@ fn an_engine_that_keeps_failing_is_given_up_and_a_press_brings_it_back() {
     talk.quits();
 }
 
-/// A chat nobody looks at has none started. It is read when the user goes there.
+/// The user hears of a turn they do not look at as of one that failed, once, and the notice leads to it.
 #[test]
-fn an_engine_is_brought_back_for_a_chat_on_the_screen_only() {
+fn a_turn_that_is_cut_off_behind_the_users_back_is_told_once() {
     let mut talk = Talk::begun("lost-behind");
-    let starts = talk.world.engine.start_count();
+    let (told, clicks) = (Arc::<Told>::default(), Arc::<NoticeClicks>::default());
+    talk.host.notify_by(Notices { port: told.clone(), clicks: clicks.clone() });
+    talk.host.connect_sounds(told.clone());
+    let errors = SettingsAction::SetNotification(AlertKind::Errors, true);
+    talk.host.settings_action(id_of(&talk.rt), errors).unwrap();
     press(&mut talk.rt, NEW_CHAT);
     talk.world.engine.crash();
+    refresh(&mut talk.rt);
+    talk.passes(1_000);
+    until(&mut talk.rt, "the notice", |_| !told.notices.lock().unwrap().is_empty());
     for _ in 0..5 {
         talk.passes(60_000);
     }
-    assert_eq!((talk.world.engine.start_count(), brought_back(&talk.host)), (starts, 0));
-    assert!(!talk.is_loading(), "the new chat waits for nothing");
-    let session = SessionId::new(talk.session.clone()).unwrap();
-    talk.host.open_chat_session(id_of(&talk.rt), Some(session)).unwrap();
+    let [notice] = std::mem::take(&mut *told.notices.lock().unwrap()).try_into().unwrap();
+    let failed = [Message::AlertFailed, Message::ConversationCutOff].map(|message| said(&talk.rt, message));
+    assert_eq!([notice.title, notice.body], failed);
+    assert_eq!(*told.sounds.lock().unwrap(), ["nope-03"]);
+    assert_eq!((talk.world.engine.prompts(), brought_back(&talk.host)), (1, 1));
+    clicks.on(&notice.target);
     talk.is_named();
     talk.goes_on();
     talk.quits();
+}
+
+/// Nothing ran and nobody looked at anything of it. The next one is there before somebody needs it, and is not started
+/// again and again. One that does not come by itself comes with the first use, which sees no failure.
+#[test]
+fn an_engine_that_is_lost_while_nothing_runs_is_there_for_the_next_use() {
+    for keeps_failing in [false, true] {
+        let mut talk = Talk::begun("lost-idle");
+        talk.world.engine.end_turn(&talk.session);
+        until(&mut talk.rt, "the end of the turn", |rt| node(rt, STOP).is_none());
+        press(&mut talk.rt, NEW_CHAT);
+        let starts = talk.world.engine.start_count();
+        talk.world.engine.state().broken = keeps_failing;
+        talk.world.engine.crash();
+        for _ in 0..40 {
+            talk.passes(1_000);
+        }
+        let tries = if keeps_failing { 5 } else { 1 };
+        for _ in 0..5 {
+            talk.passes(600_000);
+        }
+        assert_eq!(brought_back(&talk.host), tries, "{keeps_failing}");
+        assert_eq!(talk.world.engine.start_count(), starts + usize::from(!keeps_failing));
+        assert!(!talk.is_loading() && node(&talk.rt, READ_AGAIN).is_none(), "the new chat waits for nothing");
+        talk.world.engine.state().broken = false;
+        let session = send(&talk.world, &mut talk.rt, "another matter");
+        assert_ne!(session, talk.session);
+        assert!(element(&talk.rt, WINDOW_ERROR_KEY).is_none());
+        assert_eq!((talk.world.engine.prompts_of("another matter"), brought_back(&talk.host)), (1, tries));
+        talk.quits();
+    }
 }
 
 /// What the engine asked goes with it at once: an answer would reach nobody.

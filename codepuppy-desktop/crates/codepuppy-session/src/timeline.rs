@@ -313,6 +313,9 @@ pub struct MergeReport {
     pub dropped_buffered: usize,
     /// The buffer overflowed while waiting: events may be missing, so another snapshot is needed.
     pub needs_another_snapshot: bool,
+    /// What the chat was at when it was last heard of is over: its turn ended, or it was cut off, which is also what
+    /// waited for work in the background. Neither what the user stopped nor a chat first heard of now is news.
+    pub has_ended: bool,
 }
 
 /// What a window scrolled to in one session.
@@ -365,6 +368,8 @@ pub struct SessionTimeline {
     checkpoint: Option<MessageId>,
     checkpoint_seq: Option<EventSeq>,
     awaiting_snapshot: bool,
+    /// The user had asked for the end of the turn that ran as the stream broke.
+    was_stopping: bool,
     /// The generation a reconnect announced, before its snapshot arrived.
     pending_generation: Option<EngineGeneration>,
     buffer: Vec<LiveEvent>,
@@ -388,6 +393,7 @@ impl SessionTimeline {
             checkpoint: None,
             checkpoint_seq: None,
             awaiting_snapshot: false,
+            was_stopping: false,
             pending_generation: None,
             buffer: Vec::new(),
             buffer_overflowed: false,
@@ -418,6 +424,11 @@ impl SessionTimeline {
     /// Whether a turn runs that nobody asked to stop yet.
     pub const fn is_running(&self) -> bool {
         matches!(self.status, ExecutionStatus::Running { .. })
+    }
+
+    /// Whether a turn runs, also one that is being stopped.
+    pub const fn is_at_work(&self) -> bool {
+        matches!(self.status, ExecutionStatus::Running { .. } | ExecutionStatus::Stopping)
     }
 
     /// The message the chat was taken back to: its next prompt goes on from before that one.
@@ -480,6 +491,7 @@ impl SessionTimeline {
 
     /// The stream dropped: live events are buffered from now on until a history snapshot.
     pub fn disconnect(&mut self) {
+        self.was_stopping |= self.status == ExecutionStatus::Stopping;
         self.status = ExecutionStatus::Disconnected { pending_reconcile: true };
         self.awaiting_snapshot = true;
         self.buffer.clear();
@@ -535,6 +547,8 @@ impl SessionTimeline {
             return None;
         }
         let same_generation = self.generation == Some(snapshot.generation);
+        let was_stopping = std::mem::take(&mut self.was_stopping) || self.status == ExecutionStatus::Stopping;
+        let before = self.generation.map(|_| self.reported_status.clone());
         let floor = snapshot.seq;
         if !same_generation {
             self.removed.clear();
@@ -638,6 +652,14 @@ impl SessionTimeline {
             .filter(|message| message.role == MessageRole::User)
             .map(|message| message.id.clone())
             .collect();
+        report.has_ended = !was_stopping
+            && match before {
+                Some(ExecutionStatus::Running { .. }) => {
+                    matches!(self.reported_status, ExecutionStatus::Idle | ExecutionStatus::CutOff)
+                }
+                Some(ExecutionStatus::Idle) => self.reported_status == ExecutionStatus::CutOff,
+                _ => false,
+            };
         if std::mem::take(&mut self.buffer_overflowed) {
             report.needs_another_snapshot = true;
             self.status = ExecutionStatus::Disconnected { pending_reconcile: true };

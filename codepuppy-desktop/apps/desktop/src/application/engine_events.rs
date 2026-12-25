@@ -112,6 +112,8 @@ pub(super) struct EngineNews {
     opened: BTreeMap<SessionId, BTreeMap<WindowId, Option<HostError>>>,
     /// The sessions an engine that is gone left open: nobody knows what they are at until another one says so.
     left_open: BTreeSet<SessionId>,
+    /// An engine is gone that nobody let go of, and none has run since.
+    is_missed: bool,
     /// The list of the projects and chats is due, it is read now, or the last try to read it failed. Something
     /// may have changed since a read began, so it is due again while one is under way.
     chats_wanted: bool,
@@ -153,6 +155,7 @@ pub(super) struct LookedUp {
 impl EngineNews {
     /// Another engine answers from now on; it knows nothing of the requests of the one before it.
     fn engine_replaced(&mut self) {
+        self.is_missed = false;
         self.approvals.clear();
         self.looking_up.clear();
         self.settled.clear();
@@ -418,8 +421,9 @@ impl HostCore {
     }
 
     /// Once the engine is gone nothing it ran goes on, however it ended, and nobody waits for what it asked. Another
-    /// one is brought back while a window shows a chat that was left open. One that was let go of when nothing ran
-    /// any more leaves none.
+    /// one is brought back whatever the windows show: the user hears then what became of a turn they do not look at,
+    /// and of what a chat had left at work in the background, which nobody here knows of. One that was let go of when
+    /// nothing ran any more is not missed.
     fn follow_loss(&mut self, engine: &Arc<LazyEngine>) {
         // One that ended before it was heard of here is the last one just as well.
         let is_lost = engine.take_loss().is_some_and(|lost| lost >= self.server.generation);
@@ -429,6 +433,7 @@ impl HostCore {
             let news = &mut self.server.news;
             let opened = news.opened.keys().cloned();
             news.left_open.extend(std::mem::take(&mut news.wanted).into_iter().chain(opened));
+            news.is_missed = true;
             for request in self.approvals.view().asked_by_engine(None) {
                 self.approval_over(request);
             }
@@ -436,11 +441,8 @@ impl HostCore {
             questions.into_iter().for_each(|id| self.question_over(id));
             self.tell_desk();
         }
-        let mut shown = self.windows.values().filter_map(|state| state.chat.as_ref()?.session.as_ref());
-        let is_missed =
-            shown.any(|session| self.server.news.left_open.contains(session)) && !self.data_clear.is_running();
         let stayed_down = engine.stays_down();
-        engine.bring_back(is_missed);
+        engine.bring_back(self.server.news.is_missed && !self.data_clear.is_running());
         if engine.stays_down() != stayed_down {
             self.kernel.redraw();
         }
@@ -816,6 +818,7 @@ impl HostCore {
 
     /// No window waits any more for what it opened, nor shows that it could not be read.
     pub(super) fn nothing_is_awaited(&mut self) {
+        self.server.news.is_missed = false;
         self.server.news.left_open.clear();
         for (window, told) in std::mem::take(&mut self.server.news.opened).into_values().flatten() {
             self.windows.take_back(window, told);

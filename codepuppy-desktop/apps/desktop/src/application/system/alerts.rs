@@ -14,7 +14,7 @@ use codepuppy_contracts::entities::CloudJobId;
 use codepuppy_permissions::fingerprint::ApprovalAction;
 use codepuppy_platform::system::notifications::{Notice, NotificationPage, NotificationTarget};
 use codepuppy_platform::system::sounds::SoundPort;
-use codepuppy_session::timeline::PartContent;
+use codepuppy_session::timeline::{ExecutionStatus, PartContent};
 use feature_settings::AlertKind;
 
 use super::*;
@@ -114,18 +114,21 @@ impl HostCore {
         self.windows.values().any(|state| state.parts.system().is_in_front)
     }
 
-    /// The turn of the chat `session` ended by itself. A chat that works for another one, or for an automation,
-    /// is none of those the user knows: whoever it works for has something to tell.
+    /// The turn of the chat `session` ended by itself, or was cut off. A chat that works for another one, or for an
+    /// automation, is none of those the user knows: whoever it works for has something to tell.
     pub(in crate::application) fn turn_over(&mut self, session: &SessionId) {
         let chats = self.conversation.snapshot();
         let Some(folder) = chats.own_chat_folder(session).cloned() else { return };
-        let last = chats.timeline(session).and_then(|timeline| timeline.messages().last());
+        let timeline = chats.timeline(session);
+        let is_cut_off = timeline.is_some_and(|timeline| *timeline.status() == ExecutionStatus::CutOff);
+        let last = timeline.and_then(|timeline| timeline.messages().last()).filter(|_| !is_cut_off);
         let failure = last.and_then(|message| {
             message.parts.iter().find_map(|part| match &part.content {
                 PartContent::TurnError(error) => Some(error.message.clone()),
                 _ => None,
             })
         });
+        let failure = is_cut_off.then(|| self.said(Message::ConversationCutOff)).or(failure);
         let (kind, title) = match failure {
             Some(_) => (AlertKind::Errors, Message::AlertFailed),
             None => (AlertKind::Agent, Message::AlertAnswered),

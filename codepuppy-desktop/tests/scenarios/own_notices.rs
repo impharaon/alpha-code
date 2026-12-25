@@ -235,6 +235,30 @@ fn what_the_user_sees_or_did_themselves_is_not_told() {
     assert_eq!(chat.hears(), (vec![], vec![]));
 }
 
+/// The engine ended before the turn did. What works for another chat or for an automation is told by whom it works for.
+#[test]
+fn a_turn_that_is_cut_off_is_told_once_as_one_that_failed() {
+    let mut chat = Chat::begun("notices-cut-off");
+    chat.sets(SettingsAction::SetNotification(AlertKind::Errors, true));
+    let session = chat.session.as_str().to_owned();
+    let failed = || (notice("对话出错了", "这一轮已中断，发条消息就能接着做"), sound("nope-03"));
+    for (what, session, heard) in
+        [("of the user", session.as_str(), failed()), ("of a run", "ses_of_a_run", (vec![], vec![]))]
+    {
+        chat.says(session, TimelineEvent::ExecutionStarted { turn_id: None });
+        chat.says(session, TimelineEvent::ExecutionCutOff);
+        assert_eq!(chat.hears(), heard, "{what}");
+        for again in [TimelineEvent::ExecutionCutOff, TimelineEvent::ExecutionIdle] {
+            chat.says(session, again);
+        }
+        assert_eq!(chat.hears(), (vec![], vec![]), "{what}: it is no news any more");
+    }
+    chat.looks(true);
+    chat.says(&session, TimelineEvent::ExecutionStarted { turn_id: None });
+    chat.says(&session, TimelineEvent::ExecutionCutOff);
+    assert_eq!(chat.hears(), (vec![], sound("nope-03")), "whoever looks sees it");
+}
+
 /// The end of an automation is told by the switch of its task, whatever is in front; how it sounds is what the user
 /// chose for an answer or a failure.
 #[test]

@@ -12,7 +12,7 @@ use codepuppy_models::{
     PricingMultiplier, ProviderProtocol, Snapshot as ModelsSnapshot,
 };
 use codepuppy_platform::{ModelApi, ProbeFailure, ProbeTarget};
-use codepuppy_ui::{ChoiceLabel, I18nCatalog, Message};
+use codepuppy_ui::{ChoiceLabel, I18nCatalog, Locale, Message};
 use feature_models::providers::{
     KeyView, ListTrouble, NewChatOption, NewChatView, PlatformModelRow, PlatformProps, PriceView, ProviderDialog,
     ProviderKind, ProviderName, ProviderRow, ProvidersProps, TestView,
@@ -167,15 +167,19 @@ fn trouble(trouble: &ServiceTrouble, catalog: &I18nCatalog) -> ChoiceLabel {
             let lower = said.to_lowercase();
             let has_no_model = ["model_not_found", "model not exist"].iter().any(|name| lower.contains(name));
             let means = match status {
-                _ if has_no_model => Some(Message::ProvidersTestNoModel),
-                401 => Some(Message::ProvidersTestKeyRefused),
-                403 => Some(Message::ProvidersTestKeyNotAllowed),
-                404 if lower.contains("model") => Some(Message::ProvidersTestNoModel),
-                404 => Some(Message::ProvidersTestNotThere),
+                _ if has_no_model => Some(catalog.text(Message::ProvidersTestNoModel)),
+                401 => Some(catalog.text(Message::ProvidersTestKeyRefused)),
+                403 => Some(catalog.text(Message::ProvidersTestKeyNotAllowed)),
+                404 if lower.contains("model") => Some(catalog.text(Message::ProvidersTestNoModel)),
+                404 => Some(catalog.text(Message::ProvidersTestNotThere)),
+                200..=299 => Some(match catalog.locale() {
+                    Locale::ZhCn => "没有收到模型的回答",
+                    Locale::EnUs => "No model answered",
+                }),
                 _ => None,
             };
             let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
-            let parts = [means.map(|means| catalog.text(means).to_owned()), Some(format!("HTTP {status}")), Some(said)];
+            let parts = [means.map(str::to_owned), Some(format!("HTTP {status}")), Some(said)];
             let parts: Vec<String> = parts.into_iter().flatten().filter(|part| !part.is_empty()).collect();
             ChoiceLabel::Text(parts.join(" · "))
         }
@@ -315,7 +319,6 @@ mod tests {
     use codepuppy_contracts::entities::AccountEpoch;
     use codepuppy_contracts::models::SelectedInvalidReason;
     use codepuppy_models::decode_model_catalog_v4;
-    use codepuppy_ui::Locale;
 
     use super::*;
 
@@ -425,6 +428,16 @@ mod tests {
             (refused(404, "The model `m` does not exist"), "没有这个模型 · HTTP 404 · The model `m` does not exist"),
             (refused(400, "Model Not Exist"), "没有这个模型 · HTTP 400 · Model Not Exist"),
             (refused(404, "<h1>Not Found</h1>"), "地址不对 · HTTP 404 · <h1>Not Found</h1>"),
+            (
+                refused(200, r#"{"error":"model_not_found"}"#),
+                "没有这个模型 · HTTP 200 · {\"error\":\"model_not_found\"}",
+            ),
+            (
+                refused(200, r#"{"choices":null,"base_resp":{"status_msg":"login fail"}}"#),
+                "没有收到模型的回答 · HTTP 200 · {\"choices\":null,\"base_resp\":{\"status_msg\":\"login fail\"}}",
+            ),
+            (refused(200, "{}"), "没有收到模型的回答 · HTTP 200 · {}"),
+            (refused(200, ""), "没有收到模型的回答 · HTTP 200"),
             (refused(500, " "), "HTTP 500"),
         ] {
             assert_eq!(answer(trouble)[1].test, Some(TestView::Failed(ChoiceLabel::Text(says.to_owned()))));

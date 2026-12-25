@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use codepuppy_contracts::primitives::Redacted;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::network::http::{HttpExchangePort, HttpRequest, HttpUrl, HttpVerb, RequestError, TransportFailure};
 
@@ -48,7 +48,8 @@ pub enum ProbeFailure {
     Timeout,
     #[error("the service could not be reached")]
     Unreachable,
-    /// What it answered instead, as much of it as is told, without the key it was asked with.
+    /// What it answered instead of the answer of a model, whatever the status. As much of it as is told, without
+    /// the key it was asked with.
     #[error("the service answered with status {status}")]
     Refused { status: u16, said: String },
 }
@@ -75,7 +76,7 @@ impl ServiceProbe {
         self
     }
 
-    /// How long the service took to answer.
+    /// How long the service took to have the model answer.
     pub fn ask(&self, target: ProbeTarget) -> Result<Duration, ProbeFailure> {
         let ProbeTarget { api, base_url, model, key } = target;
         let sent = key.clone();
@@ -99,12 +100,28 @@ impl ServiceProbe {
             TransportFailure::Timeout => ProbeFailure::Timeout,
             _ => ProbeFailure::Unreachable,
         })?;
-        if (200..300).contains(&response.status) {
-            return Ok(asked.elapsed());
+        let took = asked.elapsed();
+        let said = String::from_utf8_lossy(&response.body);
+        if (200..300).contains(&response.status) && has_answered(api, &said) {
+            return Ok(took);
         }
-        let said = without_key(&String::from_utf8_lossy(&response.body), sent.expose_secret());
+        let said = without_key(&said, sent.expose_secret());
         Err(ProbeFailure::Refused { status: response.status, said: said.chars().take(SAID_MAX).collect() })
     }
+}
+
+/// Whether `said` holds what a model answered in `api`, in one piece or in events, and no error. Some services say
+/// no with a status that says yes.
+fn has_answered(api: ModelApi, said: &str) -> bool {
+    let events: Vec<&str> = said.lines().filter_map(|line| line.strip_prefix("data:")).collect();
+    let parts = if events.is_empty() { vec![said] } else { events };
+    let parts: Vec<Value> = parts.into_iter().filter_map(|part| serde_json::from_str(part).ok()).collect();
+    let is_error = |part: &Value| !part["error"].is_null() || part["type"] == "error";
+    let is_answer = |part: &Value| match api {
+        ModelApi::OpenAi => part["choices"].as_array().is_some_and(|choices| choices.iter().any(Value::is_object)),
+        ModelApi::Anthropic => part["content"].is_array() || part["message"]["content"].is_array(),
+    };
+    !parts.iter().any(is_error) && parts.iter().any(is_answer)
 }
 
 /// `said` without `key`, as it is or as it stands in JSON.
@@ -118,8 +135,6 @@ fn without_key(said: &str, key: &str) -> String {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use serde_json::Value;
-
     use super::*;
     use crate::network::SystemHttpClient;
     use crate::network::test_server::{Reply, TestServer, closed_port};
@@ -128,8 +143,8 @@ mod tests {
     #[test]
     fn a_service_is_asked_one_word_in_its_own_interface_and_its_answer_is_told() {
         let server = TestServer::start(vec![
-            Reply::json(200, "{}"),
-            Reply::json(200, "{}"),
+            Reply::json(200, r#"{"choices":[{"message":{"role":"assistant","content":""}}],"error":null}"#),
+            Reply::json(200, r#"{"type":"message","role":"assistant","content":[]}"#),
             Reply::json(401, "err"),
             Reply::json(500, ""),
             Reply::Hang,
@@ -168,6 +183,65 @@ mod tests {
         assert_eq!(probe.ask(plain), Err(ProbeFailure::Address(RequestError::InsecureScheme)));
         let open = target(ModelApi::Anthropic, server.base());
         assert!(!format!("{open:?}").contains("sk-raw"), "a target never shows its key");
+    }
+
+    /// The status says yes, and only what stands in the answer says whether a model answered.
+    #[test]
+    fn a_service_passes_only_with_the_answer_of_a_model_whatever_its_status_is() {
+        let (openai, anthropic) = (ModelApi::OpenAi, ModelApi::Anthropic);
+        let answers = [
+            (openai, r#"{"choices":[{"index":0,"message":{"content":"p"},"finish_reason":"length"}]}"#),
+            // Some answer in events whether they are asked to or not.
+            (
+                openai,
+                "data: {\"choices\":[]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"p\"}}]}\n\ndata: [DONE]\n\n",
+            ),
+            (anthropic, r#"{"type":"message","content":[{"type":"text","text":"p"}],"stop_reason":"max_tokens"}"#),
+            (anthropic, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"content\":[]}}\n\n"),
+        ];
+        let refusals = [
+            (openai, r#"{"error":{"code":"model_not_found","message":"no such model"}}"#),
+            (openai, r#"{"choices":null,"base_resp":{"status_code":1004,"status_msg":"login fail"}}"#),
+            (openai, "data: {\"error\":{\"message\":\"out of quota\"}}\n\n"),
+            (openai, r#"{"choices":[]}"#),
+            (openai, r#"{"choices":[null]}"#),
+            (openai, "{}"),
+            (openai, "<html><title>Sign in</title></html>"),
+            (openai, ""),
+            (openai, r#"{"type":"message","content":[{"type":"text","text":"p"}]}"#),
+            (anthropic, r#"{"type":"error","error":{"type":"not_found_error","message":"model: m"}}"#),
+            (anthropic, r#"{"type":"error","message":"bad request"}"#),
+            (anthropic, "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}\n\n"),
+            (anthropic, r#"{"choices":[{"message":{"content":"p"}}]}"#),
+            (anthropic, "{}"),
+        ];
+        let leak = r#"{"error":{"message":"invalid key sk-raw"}}"#;
+        let replies = answers
+            .iter()
+            .chain(&refusals)
+            .map(|(_, body)| Reply::json(200, body))
+            .chain([Reply::json(200, leak)])
+            .collect();
+        let server = TestServer::start(replies);
+        let probe = ServiceProbe::new(Arc::new(SystemHttpClient::default()));
+        let ask = |api| {
+            let key = Redacted::new(String::from("sk-raw"));
+            probe.ask(ProbeTarget { api, base_url: server.base(), model: String::from("m"), key })
+        };
+        for (api, body) in answers {
+            assert!(ask(api).is_ok(), "{api:?} {body}");
+        }
+        for (api, body) in refusals {
+            assert_eq!(ask(api), Err(ProbeFailure::Refused { status: 200, said: body.to_owned() }), "{api:?}");
+        }
+        let leaked = ask(openai).unwrap_err();
+        assert!(!format!("{leaked:?}").contains("sk-raw"), "{leaked:?}");
+        assert_eq!(
+            leaked,
+            ProbeFailure::Refused {
+                status: 200, said: String::from(r#"{"error":{"message":"invalid key ••••"}}"#)
+            }
+        );
     }
 
     /// Some services repeat the key they refuse. It is taken out before what they said is cut to its length.

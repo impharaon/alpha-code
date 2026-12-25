@@ -628,13 +628,15 @@ impl FolderDisk {
     }
 
     /// The bytes and platform object identity of `file` now; `None` when it is not there.
-    fn holds_observed(&self, file: &DraftKey) -> Result<Option<(Vec<u8>, Option<ObjectIdentity>)>, FileFailure> {
+    fn holds_observed(&self, file: &DraftKey) -> Result<Option<ObservedBytes>, FileFailure> {
         match self.files.read_observed(&file.directory, &file.path) {
             Err(FileFailure::Missing) => Ok(None),
             read => read.map(Some),
         }
     }
 }
+
+type ObservedBytes = (Vec<u8>, Option<ObjectIdentity>);
 
 /// Whether the file or folder at `path` below `root` is nobody's to write: it belongs to version
 /// control, or `closes` says that every terminal and engine is kept out of it too.

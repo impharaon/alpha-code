@@ -771,7 +771,8 @@ impl WorkspaceGit {
         };
 
         let pid = std::process::id();
-        let (seq, staged_path, file, _guard) = create_git_stage(folder, pid).map_err(failed)?;
+        let CreatedGitStage { seq, path: staged_path, file, guard: _guard } =
+            create_git_stage(folder, pid).map_err(failed)?;
         let staged_name = format!("{COMMIT_STAGE_PREFIX}{pid}-{seq}");
         let aside_name = format!("{COMMIT_ASIDE_PREFIX}{pid}-{seq}");
         let intent_name = format!("{COMMIT_INTENT_PREFIX}{pid}-{seq}");
@@ -1186,13 +1187,20 @@ fn parse_git_temp_owner(name: &str) -> Option<(u32, u64)> {
     Some((pid.parse().ok()?, seq.parse().ok()?))
 }
 
-fn create_git_stage(folder: &Path, pid: u32) -> std::io::Result<(u64, PathBuf, std::fs::File, ActiveGitCommitGuard)> {
+struct CreatedGitStage {
+    seq: u64,
+    path: PathBuf,
+    file: std::fs::File,
+    guard: ActiveGitCommitGuard,
+}
+
+fn create_git_stage(folder: &Path, pid: u32) -> std::io::Result<CreatedGitStage> {
     for _ in 0..64 {
         let seq = NEXT_GIT_COMMIT_SEQ.fetch_add(1, Ordering::Relaxed);
         let guard = ActiveGitCommitGuard::acquire(seq);
         let path = folder.join(format!("{COMMIT_STAGE_PREFIX}{pid}-{seq}"));
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(file) => return Ok((seq, path, file, guard)),
+            Ok(file) => return Ok(CreatedGitStage { seq, path, file, guard }),
             Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
         }

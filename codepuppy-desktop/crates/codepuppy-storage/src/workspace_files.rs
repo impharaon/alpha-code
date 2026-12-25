@@ -204,10 +204,11 @@ impl WorkspaceFileStore {
 
         let target_exists = fs::symlink_metadata(&target).is_ok();
         let pid = std::process::id();
-        let (seq, staged, mut staged_file, _active_guard) = match create_unique_stage(&parent, pid) {
-            Ok(created) => created,
-            Err(failure) => return CommitOutcome::Failed(failure),
-        };
+        let CreatedStage { seq, path: staged, file: mut staged_file, guard: _active_guard } =
+            match create_unique_stage(&parent, pid) {
+                Ok(created) => created,
+                Err(failure) => return CommitOutcome::Failed(failure),
+            };
         let staged_name = format!("{COMMIT_STAGE_PREFIX}{pid}-{seq}");
         let aside_name = format!("{COMMIT_ASIDE_PREFIX}{pid}-{seq}");
         let intent_name = format!("{COMMIT_INTENT_PREFIX}{pid}-{seq}");
@@ -368,13 +369,20 @@ impl CommitPaths {
     }
 }
 
-fn create_unique_stage(parent: &Path, pid: u32) -> Result<(u64, PathBuf, File, ActiveCommitGuard), FileFailure> {
+struct CreatedStage {
+    seq: u64,
+    path: PathBuf,
+    file: File,
+    guard: ActiveCommitGuard,
+}
+
+fn create_unique_stage(parent: &Path, pid: u32) -> Result<CreatedStage, FileFailure> {
     for _ in 0..64 {
         let seq = NEXT_COMMIT_SEQ.fetch_add(1, Ordering::Relaxed);
         let guard = ActiveCommitGuard::acquire(seq);
-        let staged = parent.join(format!("{COMMIT_STAGE_PREFIX}{pid}-{seq}"));
-        match OpenOptions::new().write(true).create_new(true).open(&staged) {
-            Ok(file) => return Ok((seq, staged, file, guard)),
+        let path = parent.join(format!("{COMMIT_STAGE_PREFIX}{pid}-{seq}"));
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => return Ok(CreatedStage { seq, path, file, guard }),
             Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(FileFailure::from(classify(&error))),
         }

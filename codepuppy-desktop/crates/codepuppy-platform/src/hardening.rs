@@ -257,7 +257,7 @@ mod windows_replace {
             )
         };
         if ok != 0 {
-            let mut last_error = io::Error::from(ErrorKind::Other);
+            let mut last_error = io::Error::other("replace backup retry exhausted");
             for attempt in 0..8 {
                 match rename_exclusive(&backup, one) {
                     Ok(()) => return Ok(()),

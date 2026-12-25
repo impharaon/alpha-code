@@ -1357,10 +1357,6 @@ messages! {
         zh: "未能确认云端是否接收了任务。请先查看任务状态，避免重复发送。",
         en: "It could not be confirmed whether the cloud received the task. Check the task status before sending again."
     }
-    CloudTaskUnknownCancel = "cloud.task.unknown-cancel" {
-        zh: "未能确认任务是否取消。它可能仍在运行，请先查看任务状态。",
-        en: "Task cancellation could not be confirmed. It may still be running; check its status."
-    }
     CloudTaskQueued = "cloud.task.queued" { zh: "任务正在排队…", en: "Task queued…" }
     CloudTaskProgress = "cloud.task.progress" {
         zh: "正在等待任务进度更新…",
@@ -1868,6 +1864,7 @@ messages! {
     AutomationCancelRun = "automation.cancel-run" { zh: "取消运行", en: "Cancel run" }
     AutomationHistoryLabel = "automation.history.label" { zh: "运行记录", en: "Run history" }
     AutomationRunPending = "automation.run.pending" { zh: "等待运行", en: "Pending" }
+    AutomationRunUnknown = "automation.run.unknown" { zh: "待确认", en: "Unconfirmed" }
     AutomationRunRunning = "automation.run.running" { zh: "运行中", en: "Running" }
     AutomationRunSucceeded = "automation.run.succeeded" { zh: "已完成", en: "Succeeded" }
     AutomationRunFailed = "automation.run.failed" { zh: "失败", en: "Failed" }
@@ -1973,12 +1970,16 @@ messages! {
     AutomationNotify = "automation.notify" { zh: "完成后通知我", en: "Tell me when it’s done" }
     AutomationLimit = "automation.limit" { zh: "单次最长", en: "Longest run" }
     AutomationLocalHint = "automation.local.hint" {
-        zh: "Code Puppy 退出后也会到点运行，电脑关机时不运行",
-        en: "Runs on time even when Code Puppy is closed, not while the Mac is off"
+        zh: "Code Puppy 退出后也会到点运行，电脑关机时不运行；云端运行用平台模型，消耗平台额度",
+        en: "Runs on time even when Code Puppy is closed, not while the Mac is off. Cloud runs use a platform model and your platform quota."
+    }
+    AutomationLocalHintQuota = "automation.local.hint-quota" {
+        zh: "Code Puppy 退出后也会到点运行，电脑关机时不运行；本机和云端运行都消耗平台额度",
+        en: "Runs on time even when Code Puppy is closed, not while the Mac is off. Runs here and in the cloud use your platform quota."
     }
     AutomationCloudHint = "automation.cloud.hint" {
-        zh: "应用关着也按时运行，只发送执行内容，不读项目文件，结果在下次打开应用时存入项目，单次运行有时长上限",
-        en: "Runs on time with the app closed. Only the instructions are sent, no project files. Results are saved to the project when the app opens next. One run has a time limit."
+        zh: "应用关着也按时运行，只发送执行内容，不读项目文件，结果在下次打开应用时存入项目，单次运行有时长上限；用平台模型，消耗平台额度",
+        en: "Runs on time with the app closed. Only the instructions are sent, no project files. Results are saved to the project when the app opens next. One run has a time limit. Runs use a platform model and your platform quota."
     }
     AutomationCloudSignIn = "automation.cloud.sign-in" {
         zh: "需登录 Code Puppy 账户",
@@ -2069,6 +2070,10 @@ messages! {
     AutomationCloudElsewhere = "automation.cloud.elsewhere" {
         zh: "账户 {} 的云端任务，登录那个账户后才能改动",
         en: "Cloud tasks of {} can only be changed while signed in to that account."
+    }
+    AutomationCloudFilesElsewhere = "automation.cloud.files-elsewhere" {
+        zh: "文件在账户 {} 的云端，登录那个账户后才能取回",
+        en: "The files are in the cloud of {}. Sign in to that account to get them."
     }
     AutomationCloudStopped = "automation.cloud.stopped" {
         zh: "云端已暂停这个任务，可关掉再打开开关",

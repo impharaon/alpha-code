@@ -490,6 +490,16 @@ impl PlatformState {
         })
     }
 
+    /// Whether the job a path begins with is of somebody else than `subject`, to whom the platform says that there
+    /// is none (`packages/gateway/src/bounded-agent.ts` of alpha-platform).
+    fn is_anothers(&self, path: &str, subject: &str) -> bool {
+        let job = path.split('/').next().unwrap();
+        let schedule = self.schedules.fired.iter().find(|(_, fired, _)| fired == job).map(|(of, ..)| json!(of));
+        let kept = self.schedules.kept.iter().find(|kept| schedule.as_ref() == Some(&kept["id"]));
+        kept.is_some_and(|kept| !Schedules::is_of(kept, subject))
+            || (job.starts_with("job_acct_") && !job.starts_with(&format!("job_{subject}_")))
+    }
+
     pub fn models(&self) -> Value {
         let mut catalog = sample(MODEL_CATALOG);
         let offered = |model: &Value| self.models.iter().any(|id| model["id"] == json!(id));
@@ -688,6 +698,9 @@ impl Platform {
             line if line.starts_with("GET /v1/cloud/schedules/") => state.schedules.runs(path, &subject),
             _ if path.starts_with("/v1/cloud/schedules") => state.schedules.change(asked, &subject),
             "GET /v1/cloud/jobs" => Reply::Json(200, state.schedules.since(&asked.query, &subject)),
+            _ if path.strip_prefix("/v1/cloud/jobs/").is_some_and(|job| state.is_anothers(job, &subject)) => {
+                Reply::Json(404, json!({ "error": "job not found" }))
+            }
             _ if path.starts_with("/v1/cloud/jobs/") && path.ends_with("/artifacts") => {
                 Reply::Json(200, state.schedules.files_of(path.rsplit('/').nth(1).unwrap()))
             }

@@ -44,7 +44,9 @@ impl HostCore {
                 Surface::Customization => {
                     Some(PresentedPage::Customization(Box::new(self.customization_props(window, state))))
                 }
-                Surface::Automations => Some(PresentedPage::Automations(Box::new(self.automation_props(state)))),
+                Surface::Automations => {
+                    Some(PresentedPage::Automations(Box::new(self.automation_props(state, settings))))
+                }
                 Surface::Conversation if !state.misses_chat() => {
                     Some(PresentedPage::Conversation(Box::new(self.chat_page(window, state, &models))))
                 }

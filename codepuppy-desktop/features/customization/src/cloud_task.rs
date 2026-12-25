@@ -124,8 +124,8 @@ pub enum CloudTaskCancel {
     #[default]
     No,
     Asked,
-    /// The cloud stops it.
-    Accepted,
+    /// It is to end, and the cloud has not said yet that it did.
+    Stopping,
     /// It ended, and what it made is on its way: there is nothing to stop.
     Over,
 }
@@ -264,7 +264,7 @@ fn beside(index: usize, task: &CloudTaskView) -> Vec<Node> {
     match (&task.step, task.gate) {
         (CloudTaskStep::Running { said, cancel }, _) => {
             match cancel {
-                CloudTaskCancel::Accepted => return vec![words(Message::CloudTaskCancelling)],
+                CloudTaskCancel::Stopping => return vec![words(Message::CloudTaskCancelling)],
                 CloudTaskCancel::Over => return vec![words(*said)],
                 CloudTaskCancel::No | CloudTaskCancel::Asked => {}
             }

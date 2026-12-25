@@ -194,8 +194,8 @@ pub struct EpochPropagation {
     pub revoked_tunnels: usize,
     /// Approval requests shown under the previous account that can no longer be decided.
     pub withdrawn_approvals: usize,
-    /// Cloud runs of earlier accounts that are now frozen.
-    pub frozen_cloud_runs: usize,
+    /// Cloud runs that wait until their own account signs in again.
+    pub waiting_cloud_runs: usize,
     /// Preview reads and native views the previous account's grants no longer cover.
     pub preview_effects: Vec<codepuppy_preview::Effect>,
 }

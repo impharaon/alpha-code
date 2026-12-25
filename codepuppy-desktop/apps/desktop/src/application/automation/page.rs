@@ -6,7 +6,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use codepuppy_automation::{
-    AutomationTask, CatchUpPolicy, Plan, SaidTime, ScheduleSpec, TaskEdit, TaskOptions, limits, read_schedule,
+    AutomationTask, CatchUpPolicy, Plan, SaidTime, ScheduleSpec, Summary, TaskEdit, TaskOptions, TaskSummary, limits,
+    read_schedule,
 };
 use codepuppy_contracts::entities::{AutomationId, StagedPromptRef};
 use codepuppy_contracts::system::SystemFailure;
@@ -210,6 +211,11 @@ pub(crate) struct Asked {
 }
 
 impl NewTask {
+    /// The project it works in, in a window whose chat is in `folder`.
+    pub(crate) fn project_in(&self, folder: Option<&CanonicalDirectory>) -> Option<CanonicalDirectory> {
+        self.project.as_ref().or(folder).cloned()
+    }
+
     /// As it was left. The model that read the sentence was ended meanwhile.
     pub(super) fn taken_back(self) -> Self {
         Self { question: None, ..self }
@@ -282,7 +288,7 @@ pub(crate) enum Page<'a> {
     /// There are automations, and none of them is where the list looks.
     NoneHere,
     New,
-    Task(&'a AutomationTask),
+    Task(&'a TaskSummary),
 }
 
 impl AutomationWindow {
@@ -303,16 +309,16 @@ impl AutomationWindow {
     /// What the page shows: the new automation while one is written or there is no other, and otherwise the
     /// selected one, or the first of the list.
     pub(crate) fn shown<'a>(&self, view: &'a AutomationView) -> Page<'a> {
-        let Some(service) = view.service() else { return Page::Unreadable };
+        let Some(Summary { tasks, .. }) = view.summary() else { return Page::Unreadable };
         if !view.is_read() {
             return Page::Unread;
         }
-        if self.new.is_some() || service.tasks().next().is_none() {
+        if self.new.is_some() || tasks.is_empty() {
             return Page::New;
         }
-        let is_listed = |task: &&AutomationTask| self.filter.has(service.cloud_place(&task.id).is_some());
-        let selected = service.tasks().filter(is_listed).find(|task| Some(&task.id) == self.selected.as_ref());
-        let first = || service.tasks().find(is_listed);
+        let is_listed = |task: &&TaskSummary| self.filter.has(task.is_in_cloud);
+        let selected = tasks.iter().filter(is_listed).find(|task| Some(&task.id) == self.selected.as_ref());
+        let first = || tasks.iter().find(is_listed);
         selected.or_else(first).map_or(Page::NoneHere, Page::Task)
     }
 
@@ -495,7 +501,8 @@ impl HostCore {
             }
             (Page::Task(task), TextInput::Prompt) => {
                 let typed = part.page(&task.id).and_then(|page| page.prompt.clone());
-                typed.unwrap_or_else(|| task.prompt.clone())
+                let saved = || self.automations().service()?.task(&task.id).map(|task| task.prompt.clone());
+                typed.or_else(saved)?
             }
             _ => return None,
         };
@@ -645,7 +652,7 @@ impl HostCore {
             anchor: self.kernel.clock.now_utc(),
             next_due: None,
         };
-        let project = new.project.or_else(|| self.chat_folder(window).cloned());
+        let project = new.project_in(self.chat_folder(window));
         // Its runs stay with the model that new chats have now, whichever is chosen later.
         let model = saved_default(&self.settings.shared_snapshot());
         let options = TaskOptions { notify: new.notify, model, ..TaskOptions::default() };
@@ -814,10 +821,8 @@ impl HostCore {
     /// Opens the chat of `run`, which is one of its project.
     pub(super) fn open_run_chat(&mut self, window: WindowId, run: &AutomationRunId) -> Result<(), HostError> {
         let service = self.automations().service();
-        let known = service.and_then(|service| {
-            let record = service.run(run)?;
-            Some((record.staged.session_id.clone(), record.project.clone()?))
-        });
+        let chat = service.and_then(|service| service.run(run)?.chat());
+        let known = chat.map(|(session, project)| (session.clone(), project.clone()));
         let (session, project) = known.ok_or(AutomationError::Domain(codepuppy_automation::DomainError::UnknownRun))?;
         self.go_to_folder(window, project, Some(session));
         Ok(())

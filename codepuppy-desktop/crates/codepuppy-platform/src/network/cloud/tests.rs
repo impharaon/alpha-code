@@ -548,8 +548,11 @@ impl codepuppy_cloud::CloudStoragePorts for Forgets {
 struct First;
 
 impl codepuppy_cloud::AccountEpochPort for First {
-    fn current_epoch(&self) -> AccountEpoch {
-        AccountEpoch::new(1)
+    fn current(&self) -> codepuppy_cloud::AccountNow {
+        codepuppy_cloud::AccountNow {
+            epoch: AccountEpoch::new(1),
+            id: codepuppy_contracts::entities::AccountId::new("acct_1").ok(),
+        }
     }
 }
 

@@ -53,8 +53,9 @@ pub(crate) fn failure_words(failure: &HostError, catalog: &I18nCatalog) -> Choic
     let message = window_error(failure);
     let name = if let HostError::FileRefused(file) = failure {
         &file.name
-    } else if let HostError::Automation(AutomationError::Domain(AutomationDomainError::OfAnotherAccount(name))) =
-        failure
+    } else if let HostError::Automation(AutomationError::Domain(
+        AutomationDomainError::OfAnotherAccount(name) | AutomationDomainError::FilesOfAnotherAccount(name),
+    )) = failure
     {
         name
     } else {
@@ -497,6 +498,7 @@ const fn automation_error(error: &AutomationDomainError) -> Message {
         AutomationDomainError::StorageUnconfirmed => Message::AppOperationUnconfirmed,
         AutomationDomainError::CorruptState => Message::AppRecordUnreadable,
         AutomationDomainError::OfAnotherAccount(_) => Message::AutomationCloudElsewhere,
+        AutomationDomainError::FilesOfAnotherAccount(_) => Message::AutomationCloudFilesElsewhere,
         AutomationDomainError::UnknownAutomation
         | AutomationDomainError::UnknownRun
         | AutomationDomainError::InvalidState
@@ -683,6 +685,7 @@ mod tests {
                 AutomationDomainError::CorruptState.into_host(),
                 AutomationDomainError::UnknownAutomation.into_host(),
                 AutomationDomainError::OfAnotherAccount(String::from("138****0000")).into_host(),
+                AutomationDomainError::FilesOfAnotherAccount(String::from("138****0000")).into_host(),
             ],
             [
                 FileRefusal::Gone,

@@ -5,6 +5,7 @@
 mod cloud;
 mod runner;
 mod schedule;
+mod summary;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
@@ -20,8 +21,8 @@ use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 
 use crate::local_time::LocalZone;
 use crate::{
-    AutomationContext, AutomationEnginePort, AutomationStoragePort, EngineRefusal, StageRequest, StagedProbe,
-    TurnOutcome, UnattendedRun, UnattendedRunsPort,
+    AutomationContext, AutomationEnginePort, AutomationService, AutomationStoragePort, EngineRefusal, RunRecord,
+    StageRequest, StagedProbe, TurnOutcome, UnattendedRun, UnattendedRunsPort,
 };
 
 /// Compile check: any type with both automation ports is a [`crate::Ports`], usable as `dyn Ports`.
@@ -393,6 +394,13 @@ impl Harness {
 
 pub(crate) fn automation(id: &str) -> AutomationId {
     AutomationId::new(id).unwrap()
+}
+
+impl AutomationService {
+    /// The runs made here of one task, oldest first.
+    fn history(&self, id: &AutomationId) -> Vec<&RunRecord> {
+        self.runs().iter().filter(|run| &run.automation == id).collect()
+    }
 }
 
 pub(crate) fn at(millis: i64) -> UtcTimestamp {

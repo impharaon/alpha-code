@@ -40,7 +40,7 @@ pub use artifact::{ArtifactRef, ArtifactRefusal, GeneratedImage};
 pub use delivery::{Attempt, Delivery, DueRun, MadeFile};
 pub use envelope::{EnvelopeRefusal, SecretHit};
 pub use jobs::{
-    CloudAnswer, CloudContext, CloudFailure, CloudJobService, DispatchOutcome, Fenced, PendingRun, PendingRunsDocument,
+    CloudAnswer, CloudContext, CloudFailure, CloudJobService, DispatchOutcome, PendingRun, PendingRunsDocument,
     PendingState, ReconcileFinding, RecoveryReport, SettledRun,
 };
 pub use limits::{CheckedLimits, LimitRelation, LimitsTable, LimitsViolation, PayloadRejection};
@@ -61,7 +61,7 @@ pub use video_archive::{
     daily_spend, decode_ledger_page, spend_sources,
 };
 
-use codepuppy_contracts::entities::{AccountEpoch, CloudAuthMode, CloudJobId, IdError, RequestId};
+use codepuppy_contracts::entities::{AccountEpoch, AccountId, CloudAuthMode, CloudJobId, IdError, RequestId};
 use codepuppy_contracts::layout::CloudStateFile;
 use codepuppy_contracts::primitives::{MutationFailure, Redacted};
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
@@ -69,7 +69,7 @@ use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 /// Immutable view published to windows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
-    /// Every run the ledger still tracks, frozen runs of earlier accounts included.
+    /// Every run the ledger still tracks, whichever account it is of.
     pub pending: Vec<PendingRun>,
     /// True when the last ledger change is not yet known to be on disk.
     pub unsaved: bool,
@@ -78,12 +78,10 @@ pub struct Snapshot {
 /// State changes the composition root applies to the cloud domain.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
-    /// The account changed; runs of every other epoch are frozen and never resumed.
+    /// The account changed; what was read for the one before is not used any more.
     AccountChanged(AccountEpoch),
     /// A job reached a terminal state; its run leaves the ledger.
     JobSettled { job: CloudJobId },
-    /// The user discarded runs of earlier accounts.
-    DiscardFrozen,
 }
 
 /// Why the cloud domain refused or could not finish an operation.
@@ -179,15 +177,35 @@ pub trait CloudStoragePorts: Send + Sync {
     fn write(&self, file: CloudStateFile, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>>;
 }
 
-/// The current account epoch as the account domain owns it (writer `account-epoch`).
-pub trait AccountEpochPort: Send + Sync {
-    fn current_epoch(&self) -> AccountEpoch;
+/// Who is signed in, both read at once.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountNow {
+    /// The number of the sign-in. A request on its way goes by it. It starts anew with the application, so
+    /// nothing that is kept does.
+    pub epoch: AccountEpoch,
+    /// Whose everything in the cloud is, for good; `None` while nobody is signed in.
+    pub id: Option<AccountId>,
 }
 
-/// One account, whoever is signed in by now.
-impl AccountEpochPort for AccountEpoch {
+impl AccountNow {
+    pub(crate) fn is(&self, account: &AccountId) -> bool {
+        self.id.as_ref() == Some(account)
+    }
+}
+
+/// The current account as the account domain owns it (writer `account-epoch`).
+pub trait AccountEpochPort: Send + Sync {
+    fn current(&self) -> AccountNow;
+
     fn current_epoch(&self) -> AccountEpoch {
-        *self
+        self.current().epoch
+    }
+}
+
+/// One sign-in, whoever is signed in by now. It says not whose it was, so nothing is kept or paid for under it.
+impl AccountEpochPort for AccountEpoch {
+    fn current(&self) -> AccountNow {
+        AccountNow { epoch: *self, id: None }
     }
 }
 

@@ -71,6 +71,8 @@ pub struct SettingsView {
     /// The cloud starts it.
     pub in_cloud: bool,
     pub is_signed_in: bool,
+    /// What it runs here uses the quota of the platform, as every run in the cloud does.
+    pub is_on_quota: bool,
     /// The name of the folder it works in.
     pub project: Option<String>,
     pub notify: bool,
@@ -114,6 +116,7 @@ pub(crate) fn rows(settings: &SettingsView, asks_clock: bool) -> Vec<Node> {
     let place = Segmented::new(PLACE, Message::AutomationPlaceLabel, places, usize::from(settings.in_cloud));
     let needs_sign_in = settings.in_cloud && !settings.is_signed_in;
     let said = match (settings.in_cloud, needs_sign_in) {
+        (false, _) if settings.is_on_quota => Message::AutomationLocalHintQuota,
         (false, _) => Message::AutomationLocalHint,
         (true, true) => Message::AutomationCloudSignIn,
         (true, false) => Message::AutomationCloudHint,

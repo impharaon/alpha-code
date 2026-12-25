@@ -196,7 +196,7 @@ fn head(task: &TaskView) -> Node {
 
 /// The three numbers under the head.
 fn facts(task: &TaskView) -> Node {
-    let has_runs = !task.runs.rows.is_empty();
+    let has_runs = task.succeeded.is_some();
     let value = |key: &'static str, words: ChoiceLabel, note: Message| {
         let mut lines = nodes![Text::new(key, words).medium()];
         if has_runs {
@@ -340,7 +340,10 @@ pub(crate) fn action(task: &TaskView, intent: UiIntent) -> Option<FeatureAction>
         UiIntent::Command(PROMPT_DONE) => Some(FeatureAction::SavePrompt(id())),
         UiIntent::Choose { listbox: TAB, index } => DetailTab::ALL.get(index).copied().map(FeatureAction::ShowTab),
         UiIntent::Choose { listbox: RESULT, index } => run(index).map(FeatureAction::ShowResult),
-        UiIntent::Choose { listbox: FETCH, .. } => Some(FeatureAction::FetchFiles),
+        UiIntent::Choose { listbox: FETCH, index } => match run(index) {
+            Some(RunRef::InCloud(job)) => Some(FeatureAction::FetchFiles(job)),
+            _ => None,
+        },
         UiIntent::Choose { listbox: RUN_STOP, index } => here(index).map(FeatureAction::CancelRun),
         UiIntent::Choose { listbox: RUN_CHAT, index } => here(index).map(FeatureAction::OpenRunChat),
         UiIntent::Choose { listbox: RUN_AGAIN, .. } => Some(FeatureAction::RunNow(id())),

@@ -133,6 +133,7 @@ fn dispatched(world: &World) -> Vec<Value> {
     world.platform.state().dispatched.clone()
 }
 
+/// Whether the page offers to stop the task.
 fn is_running(rt: &Runtime<WindowShell>) -> bool {
     element(rt, CANCEL).is_some()
 }
@@ -258,6 +259,67 @@ fn a_task_is_stopped_when_the_cloud_says_so() {
     assert!(tells(&rt, Message::CloudTaskRunFailed), "{:?}", drawn(&rt));
 }
 
+/// The wish to stop is kept, and told until the cloud has heard it. The page does not say before that the task is
+/// over, nor does it take the wish back.
+#[test]
+fn a_stop_the_cloud_did_not_hear_is_told_again_until_it_did() {
+    let (stop, about) = ("POST /v1/cloud/jobs/job_acct_a_1/cancel", "GET /v1/cloud/jobs/job_acct_a_1");
+    for is_restarted in [false, true] {
+        let world = World::new("cloud-task-stop-lost");
+        let (host, mut rt) = opened_on(&world);
+        fill(&mut rt, QUESTION, "What is new?");
+        start(&mut rt, START, Some(&world.folder.path));
+        for line in [stop, about] {
+            world.platform.state().next.insert(line.into(), vec![Fate::Lost].into());
+        }
+        press(&mut rt, CANCEL);
+        settled(&mut rt);
+        assert_eq!(world.platform.count(stop), 1);
+        assert!(tells(&rt, Message::CloudTaskCancelling) && !is_running(&rt), "{:?}", page(&rt));
+        assert!(!tells(&rt, Message::CloudTaskRunFailed), "{:?}", page(&rt));
+
+        if is_restarted {
+            host.shutdown(PATIENCE);
+            drop((rt, host));
+            let host = world.start();
+            let mut rt = opened(host.open_window(Surface::Account).headless(WINDOW, Env::new(false, 2.0)));
+            settled(&mut rt);
+            pass(&world, &mut rt, 1_100);
+            assert_eq!(world.platform.count(stop), 2, "{:?}", world.platform.state().asked);
+            continue;
+        }
+        pass(&world, &mut rt, 3_100);
+        assert_eq!(world.platform.count(stop), 2, "{:?}", world.platform.state().asked);
+        // It heard it now, and takes its time.
+        pass(&world, &mut rt, 3_100);
+        assert_eq!(world.platform.count(stop), 2, "{:?}", world.platform.state().asked);
+        assert!(tells(&rt, Message::CloudTaskCancelling) && !is_running(&rt), "{:?}", page(&rt));
+        world.platform.state().jobs.insert(String::from("job_acct_a_1"), json!("cancelled"));
+        pass(&world, &mut rt, 3_100);
+        assert!(!tells(&rt, Message::CloudTaskCancelling) && !is_running(&rt), "{:?}", page(&rt));
+    }
+}
+
+/// What the cloud refuses is no unknown: the page says so, and nobody asks again on their own.
+#[test]
+fn a_stop_the_cloud_refuses_is_said_and_can_be_pressed_again() {
+    let stop = "POST /v1/cloud/jobs/job_acct_a_1/cancel";
+    let world = World::new("cloud-task-stop-refused");
+    let (_host, mut rt) = opened_on(&world);
+    fill(&mut rt, QUESTION, "What is new?");
+    start(&mut rt, START, Some(&world.folder.path));
+    world.platform.state().next.insert(stop.into(), vec![Fate::Refused(402, "account_suspended")].into());
+    press(&mut rt, CANCEL);
+    settled(&mut rt);
+    assert!(tells(&rt, Message::CloudTaskSuspended) && is_running(&rt), "{:?}", page(&rt));
+    pass(&world, &mut rt, 11_000);
+    assert_eq!(world.platform.count(stop), 1, "{:?}", world.platform.state().asked);
+    press(&mut rt, CANCEL);
+    settled(&mut rt);
+    assert!(tells(&rt, Message::CloudTaskCancelling) && !tells(&rt, Message::CloudTaskSuspended), "{:?}", page(&rt));
+    assert_eq!(world.platform.count(stop), 2);
+}
+
 /// The task goes on without the application, and what it made is fetched when it runs again.
 #[test]
 fn what_a_task_made_while_the_application_was_closed_is_fetched_at_the_next_start() {
@@ -300,4 +362,78 @@ fn a_task_belongs_to_the_account_that_wrote_it() {
     pass(&world, &mut rt, 11_000);
     let of_a = "GET /v1/cloud/jobs/job_acct_a_1";
     assert!(!world.platform.askers(of_a).contains(&String::from("acct_b")), "{:?}", world.platform.askers(of_a));
+
+    // Another account pays for nothing this one began, whoever closes the dialog.
+    press(&mut rt, START);
+    refresh(&mut rt);
+    assert!(rt.file_dialog().is_some(), "{:?}", page(&rt));
+    sign_in(&world, &mut rt, OTHER_ACCOUNT, "acct_a");
+    rt.resolve_file_dialog(Some(world.folder.path.clone())).unwrap();
+    settled(&mut rt);
+    assert_eq!((dispatched(&world).len(), value(&rt, QUESTION).as_str()), (1, "What is new?"), "{:?}", drawn(&rt));
+    assert!(tells(&rt, Message::AccountChanged), "{:?}", drawn(&rt));
+}
+
+/// A window on the page of the account, where somebody signs in.
+fn at_the_account(host: &DesktopHost) -> Runtime<WindowShell> {
+    let mut rt = opened(host.open_window(Surface::Account).headless(WINDOW, Env::new(false, 2.0)));
+    settled(&mut rt);
+    rt
+}
+
+/// A task and what it made are its account's, however often the application was started since. Whoever signs in next
+/// sees nothing of it and asks for nothing of it. Its own account gets both back, also the one that ended meanwhile.
+#[test]
+fn the_tasks_and_files_of_an_account_wait_until_it_is_back() {
+    for restarts in [true, false] {
+        wait_until_it_is_back(restarts);
+    }
+}
+
+fn wait_until_it_is_back(restarts: bool) {
+    let world = World::new(&format!("cloud-task-back-{restarts}"));
+    let (mut host, mut rt) = opened_on(&world);
+    let folder = world.folder.path.clone();
+    fill(&mut rt, CODE, "fn main() {}");
+    start(&mut rt, START_DOCS, Some(&folder));
+    fill(&mut rt, QUESTION, "What is new?");
+    start(&mut rt, START, Some(&folder));
+    // The first is done, and the account leaves before the cloud handed over what it made.
+    let listed = "GET /v1/cloud/jobs/job_acct_a_1/artifacts";
+    world.platform.state().next.insert(listed.into(), vec![Fate::Lost].into());
+    done(&world, "job_acct_a_1", vec![("art_readme", "readme.md", REPORT)]);
+    pass(&world, &mut rt, 6_100);
+    assert_eq!(world.platform.count(listed), 1);
+    go(&mut rt, Surface::Account);
+    sign_out_by_menu(&mut rt);
+    settled(&mut rt);
+    if restarts {
+        host.shutdown(PATIENCE);
+        drop((rt, host));
+        host = world.start();
+        rt = at_the_account(&host);
+    }
+
+    sign_in(&world, &mut rt, "account/sign-in", "acct_b");
+    done(&world, "job_acct_a_2", vec![("art_report", "report.md", REPORT)]);
+    go(&mut rt, Surface::Customization);
+    for _ in 0..3 {
+        pass(&world, &mut rt, 130_000);
+    }
+    let made = |file: &str| std::fs::read(folder.join(".codepuppy/runs").join(file)).ok();
+    let both = || [made("job_acct_a_1/artifacts/readme.md"), made("job_acct_a_2/artifacts/report.md")];
+    let asked = world.platform.state().asked.clone();
+    let is_theirs = |(line, by): &&(String, _)| line.contains("job_acct_a") && *by == Some(String::from("acct_b"));
+    assert_eq!(asked.iter().filter(is_theirs).collect::<Vec<_>>(), [] as [&(String, Option<String>); 0]);
+    assert!(!is_running(&rt) && !reads(&rt, "Three things."), "{:?}", drawn(&rt));
+    assert_eq!(both(), [None, None]);
+
+    go(&mut rt, Surface::Account);
+    sign_in(&world, &mut rt, OTHER_ACCOUNT, "acct_a");
+    for _ in 0..3 {
+        pass(&world, &mut rt, 11_000);
+    }
+    assert_eq!(both(), [Some(REPORT.to_vec()), Some(REPORT.to_vec())], "restarts: {restarts}");
+    assert_eq!(dispatched(&world).len(), 2);
+    host.shutdown(PATIENCE);
 }

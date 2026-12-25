@@ -21,9 +21,9 @@ use std::time::Duration;
 
 use codepuppy_automation::{
     AUTOMATIC_AGENT, AutomationContext, AutomationEnginePort, AutomationService, AutomationStoragePort, AutomationTask,
-    BeginOutcome, DomainError, DueWork, EndedRun, EngineRefusal, LinkedCloudJob, LocalZone, Question, RecoveredRun,
-    RunFailureReason, RunPhase, RunRecord, Snapshot, StageRequest, StagedProbe, TaskEdit, TaskOptions, TurnOutcome,
-    UnattendedRun, UnattendedRunsPort,
+    BeginOutcome, DomainError, DueWork, EndedRun, EngineRefusal, LinkedCloudJob, LocalZone, Question, Ran,
+    RecoveredRun, RunFailureReason, RunPhase, RunRecord, Snapshot, StageRequest, StagedProbe, Summary, TaskEdit,
+    TaskOptions, TurnOutcome, UnattendedRun, UnattendedRunsPort,
 };
 use codepuppy_contracts::entities::{
     AccountEpoch, AutomationId, AutomationRunId, CanonicalDirectory, CloudJobId, PreviewResourceRef, SessionId,
@@ -469,11 +469,19 @@ const SCHEDULED: EngineDemand = EngineDemand::automation(ActivationPolicy::OnSch
 /// What a run the user starts needs it for.
 const BY_HAND: EngineDemand = EngineDemand::automation(ActivationPolicy::OnDemand, ActivationReason::UserAction);
 
+#[cfg(test)]
+thread_local! {
+    /// How often all the runs of a task were read for a page this thread drew.
+    pub(super) static HISTORIES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// A copy of the automation state for reading: pages and snapshots read it while a change may be
 /// running on the host's background worker, so drawing never waits for the ledger.
 #[derive(Clone, Debug)]
 pub struct AutomationView {
     service: Result<AutomationService, DomainError>,
+    /// What the pages of every window say of it, made once with the copy.
+    summary: Arc<Summary>,
     questions: Vec<StagedPromptRef>,
     is_read: bool,
     recovered: Vec<RecoveredRun>,
@@ -574,6 +582,7 @@ impl AutomationHost {
     /// A copy of the current state for readers.
     pub fn view(&self) -> AutomationView {
         AutomationView {
+            summary: Arc::new(self.service.as_ref().map(AutomationService::summary).unwrap_or_default()),
             service: self.service.clone(),
             questions: self.questions.iter().map(|question| question.staged.clone()).collect(),
             is_read: self.is_read,
@@ -973,6 +982,19 @@ impl AutomationView {
         self.service.as_ref().ok()
     }
 
+    /// What the pages say of the automations, or `None` while the ledger is unreadable.
+    pub(crate) fn summary(&self) -> Option<&Summary> {
+        self.service.as_ref().ok().map(|_| &*self.summary)
+    }
+
+    /// All the runs of a task, the newest first, for the table that lists them. What else is said of them is in
+    /// [`Self::summary`].
+    pub(crate) fn runs_of(&self, id: &AutomationId) -> Vec<Ran<'_>> {
+        #[cfg(test)]
+        HISTORIES_READ.with(|read| read.set(read.get() + 1));
+        self.service.as_ref().map(|service| service.runs_of(id)).unwrap_or_default()
+    }
+
     /// Whether the ledger was read, so that what is not in it is not there.
     pub(crate) const fn is_read(&self) -> bool {
         self.is_read
@@ -1062,6 +1084,11 @@ impl AutomationView {
     /// The cloud jobs unfinished runs wait for.
     pub(crate) fn awaited_cloud_jobs(&self) -> Vec<CloudJobId> {
         self.service.as_ref().map_or_else(|_| Vec::new(), |service| service.awaited_cloud_jobs().cloned().collect())
+    }
+
+    /// The cloud jobs that are to end with the runs that started them.
+    pub(crate) fn unwanted_cloud_jobs(&self) -> Vec<CloudJobId> {
+        self.service.as_ref().map_or_else(|_| Vec::new(), |service| service.unwanted_cloud_jobs().cloned().collect())
     }
 
     /// The next look at how the cloud keeps the automations of the account of `epoch`, unless one is on its way

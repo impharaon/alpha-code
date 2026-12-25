@@ -38,7 +38,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use candidate::*;
-use codepuppy_contracts::entities::{CanonicalDirectory, EnginePurpose};
+use codepuppy_contracts::entities::{CanonicalDirectory, EnginePurpose, PackageId};
 use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
 use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_desktop::composition::managed_engine::ManagedEngineActivator;
@@ -48,6 +48,7 @@ use codepuppy_platform::addon_runners::{AddonLaunch, AddonRunners};
 use codepuppy_platform::crypto::encode_base64;
 use codepuppy_session::timeline::ExecutionStatus;
 use codepuppy_settings::runtimes::RuntimeState;
+use codepuppy_ui::Message;
 use codepuppy_ui::host::{Env, Runtime};
 use codepuppy_ui::system::ScreenAccess;
 use docker::{Container, PlayedDocker, calendar};
@@ -455,14 +456,13 @@ def main():
 
 impl Run<'_> {
     /// Presses the test of the connector the package `id` brings, and gives back what the page says then.
-    fn tests(&mut self, id: &str) -> &'static str {
+    fn tests(&mut self, id: &str) -> String {
         go(&mut self.rt, Surface::Customization);
-        press(&mut self.rt, "customization/tab-connectors");
-        choose(&mut self.rt, "customization/installed-item", id);
-        press_only(&mut self.rt, "customization/detail-test");
+        open_installed(&mut self.rt, &PackageId::new(id).unwrap());
+        choose_only(&mut self.rt, DETAIL_MENU, Message::CustomizationTestConnection);
         let host = self.host.clone();
         self.wait("the end of the test", |_| host.pending_background_jobs() == 0);
-        let said = says(&self.rt, "customization/notice").unwrap();
+        let said = page_says(&self.rt).unwrap();
         go(&mut self.rt, Surface::Conversation);
         said
     }
@@ -470,9 +470,8 @@ impl Run<'_> {
     /// Switches the package `id` on or off.
     fn switches(&mut self, id: &str) {
         go(&mut self.rt, Surface::Customization);
-        press(&mut self.rt, "customization/tab-connectors");
-        choose(&mut self.rt, "customization/installed-item", id);
-        press(&mut self.rt, "customization/detail-enabled");
+        open_installed(&mut self.rt, &PackageId::new(id).unwrap());
+        choose_in(&mut self.rt, DETAIL_MENU, Message::CustomizationTurnOn);
         go(&mut self.rt, Surface::Conversation);
     }
 
@@ -522,15 +521,15 @@ fn a_connector_in_a_container_is_used_whenever_docker_is_there() {
     let socket = beside.path.join("d.sock");
     // The Docker that is played, and what the one before it had when it was quit. It can be opened once there is that.
     let (playing, kept) = (Arc::new(Mutex::new(None::<PlayedDocker>)), Arc::new(Mutex::new(None)));
-    let opened = Arc::new(AtomicUsize::new(0));
+    let times = Arc::new(AtomicUsize::new(0));
     let opens = {
-        let (socket, playing, kept, opened) = (socket.clone(), playing.clone(), kept.clone(), opened.clone());
+        let (socket, playing, kept, times) = (socket.clone(), playing.clone(), kept.clone(), times.clone());
         move || {
             let Some(had) = kept.lock().unwrap().take() else { return false };
             let docker = PlayedDocker::at(&socket, calendar);
             docker.change(|state| *state = had);
             *playing.lock().unwrap() = Some(docker);
-            opened.fetch_add(1, Ordering::SeqCst);
+            times.fetch_add(1, Ordering::SeqCst);
             true
         }
     };
@@ -588,11 +587,12 @@ fn a_connector_in_a_container_is_used_whenever_docker_is_there() {
 
     // Closed by the user, it stays closed when the engine starts the connector anew by itself, half a minute later.
     // The next use opens it.
+    docker::installed_in(&beside.path);
     *kept.lock().unwrap() = Some(docker.quits());
     run.is_told_of("calendar", "docker_stopped");
-    assert_eq!(opened.load(Ordering::SeqCst), 0, "nobody used it");
+    assert_eq!(times.load(Ordering::SeqCst), 0, "nobody used it");
     assert!(run.calls("calendar", "ask_day", &json!({})).contains("Thursday"));
-    assert_eq!(opened.load(Ordering::SeqCst), 1);
+    assert_eq!(times.load(Ordering::SeqCst), 1);
     let docker = playing.lock().unwrap().take().unwrap();
 
     // Nor does an engine that dies leave its containers behind.
@@ -616,10 +616,12 @@ fn a_connector_in_a_container_is_used_whenever_docker_is_there() {
         let body = json!({ "Labels": labels });
         state.containers.insert("left".to_owned(), Container { body, is_running: true, code: None });
     });
-    let mut run = Run::start(&bench.machine);
-    run.sends("hi again", "hello again");
-    docker.until("nothing is left of a run that died", |state| state.containers.is_empty());
-    run.quits();
+    let (host, activator) = bench.machine.start();
+    let mut rt = opened(host.open_window(Surface::Models).headless(VIEWPORT, Env::new(false, 2.0)));
+    // The list of the models starts the engine.
+    press(&mut rt, "models/picker");
+    until_within(&mut rt, Duration::from_secs(60), "nothing is left of a run that died", |_| docker.is_empty());
+    Run { machine: &bench.machine, host, activator, rt, calls: 0 }.quits();
 }
 
 /// The same of a connector that works in an application of this computer: it is let to where that application

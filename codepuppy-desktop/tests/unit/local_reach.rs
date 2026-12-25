@@ -127,14 +127,6 @@ impl Bench {
         LocalReach::new(DockerPlan::at(vec![self.socket()], Box::new(opens), self.folder.join("Applications")))
     }
 
-    fn installs_docker(&self) {
-        let docker = self.folder.join("Applications/Docker.app/Contents");
-        fs::create_dir_all(&docker).unwrap();
-        let entry = "<key>CFBundleIdentifier</key><string>com.docker.docker</string>";
-        let plist = format!("<?xml version=\"1.0\"?><plist version=\"1.0\"><dict>{entry}</dict></plist>");
-        fs::write(docker.join("Info.plist"), plist).unwrap();
-    }
-
     fn launches(&self, reach: Arc<LocalReach>) -> Launches {
         self.launches_through(None, reach)
     }
@@ -342,7 +334,7 @@ fn docker_is_missed_opened_once_for_all_and_found_without_a_new_start_of_this_ap
     assert_eq!(bench.opened.load(Ordering::SeqCst), 0);
 
     // The user installs it, and it cannot be opened: that is said at once.
-    bench.installs_docker();
+    docker::installed_in(&bench.folder.join("Applications"));
     let begun = Instant::now();
     assert_eq!(why(contain(&launches, "two", &Engine::new())), json!({ "kind": "docker", "state": "not-running" }));
     assert!(begun.elapsed() < Duration::from_secs(10), "{:?}", begun.elapsed());
@@ -446,7 +438,7 @@ fn a_start_is_asked_for_again_once_its_container_was_given_back() {
 #[test]
 fn docker_that_the_user_closed_is_opened_by_a_use_and_by_nothing_else() {
     let bench = Bench::new("closed");
-    bench.installs_docker();
+    docker::installed_in(&bench.folder.join("Applications"));
     let (socket, playing) = (bench.socket(), Arc::new(Mutex::new(None)));
     let played = Arc::clone(&playing);
     let launches = bench.launches(bench.reach(move || {

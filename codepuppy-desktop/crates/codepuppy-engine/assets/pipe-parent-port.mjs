@@ -382,7 +382,10 @@ function onStream(listener) {
 
 globalThis.__codepuppyPipeStreams = { openStream, onStream }
 
-/** The port `connector-launch-sidecar.ts` reaches a container through: one message per line. */
+/**
+ * The port `connector-launch-sidecar.ts` reaches a container through: one message per line. A line that begins with a
+ * zero byte is the host's own and says how the container ended (`containers.rs`); no message of a connector has one.
+ */
 function linePort(stream) {
   const lines = new EventEmitter()
   let line = []
@@ -399,7 +402,9 @@ function linePort(stream) {
       data = data.subarray(at + 1)
       line = []
       size = 0
-      if (message.trim()) lines.emit("message", { data: { message } })
+      const own = message.lastIndexOf("\0")
+      if (own >= 0) lines.emit("message", { data: { end: JSON.parse(message.slice(own + 1)) } })
+      else if (message.trim()) lines.emit("message", { data: { message } })
     }
     line.push(data)
     size += data.length

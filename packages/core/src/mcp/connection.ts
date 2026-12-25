@@ -21,7 +21,7 @@ import {
   type PreparedLaunch,
   type RuntimeDependencyFacts,
 } from "@opencode/util/codepuppy-connector-launch"
-import { startPermits, namedStartFailure, type StartFailure } from "./codepuppy-startup.js" // codepuppy(#1563)
+import { launchFailureCode, startPermits, namedStartFailure, type StartFailure } from "./codepuppy-startup.js" // codepuppy(#1563)
 import { McpError } from "./errors.js"
 import type { McpTarget } from "./target.js"
 
@@ -204,17 +204,32 @@ const prepareLocal = Effect.fnUntraced(function* (input: Input, attempt: LaunchA
   const config = target.config
   // codepuppy(DESIGN-connector-local-reach §4.4): an installed container entry is run by main; its channel is the transport.
   // It needs no docker program, no package preparation and no local reach grant. Released with the attempt.
-  const container = launch.host.container
-    ? yield* Effect.acquireRelease(
-        Effect.tryPromise({
-          try: () => launch.host.container!(attempt.identity, { command: config.command, environment: config.environment ?? {} }),
-          catch: (error): ConnectorLaunchFailure =>
-            isConnectorLaunchFailure(error) ? error : { kind: "unknown", detail: String(error) },
-        }),
-        (started) => Effect.sync(() => started?.release()),
-      )
+  // It is said before it is fetched or Docker is opened, and a connector nobody waits for any more gives it back at once.
+  const contain = Effect.suspend(() => {
+    attempt.preparing("packages", { unit: "activity", detail: "Preparing container" })
+    return Effect.acquireRelease(
+      Effect.tryPromise({
+        try: (signal) =>
+          launch.host.container!(attempt.identity, { command: config.command, environment: config.environment ?? {} }, signal),
+        catch: (error): ConnectorLaunchFailure =>
+          isConnectorLaunchFailure(error) ? error : { kind: "unknown", detail: String(error) },
+      }),
+      (started) => Effect.sync(() => started?.release()),
+      { interruptible: true },
+    )
+  })
+  const container = launch.host.container && config.command[0] === "docker" ? yield* contain : undefined
+  // Another one for a server that ended at the version probe, as a process of this computer is spawned once more.
+  const containAgain = container
+    ? Effect.suspend(() => {
+        container.release()
+        return contain.pipe(
+          Effect.flatMap((next) =>
+            next ? Effect.succeed(next.launch) : Effect.fail({ kind: "unknown", detail: "no longer installed" } as const),
+          ),
+        )
+      })
     : undefined
-  if (container) attempt.preparing("packages", { unit: "activity", detail: "Preparing container" })
   const runtimeDep = container
     ? undefined
     : yield* Effect.tryPromise({
@@ -276,6 +291,7 @@ const prepareLocal = Effect.fnUntraced(function* (input: Input, attempt: LaunchA
     (packaged && grant ? { ...packaged, environment: { ...packaged.environment, ...grant.environment } } : packaged)
   return {
     prepared,
+    ...(containAgain ? { containAgain } : {}),
     ...(grant && !packaged ? { grantEnvironment: grant.environment } : {}),
     ...(firstParty
       ? {
@@ -504,18 +520,7 @@ export function make(input: Input): Connection {
         // Preserve the facts named at the actual spawn/transport boundary. Public status
         // keeps its existing short code; the attempt's row consumes this same detailed cause.
         const cause: StartFailure = isConnectorLaunchFailure(error)
-          ? {
-              code:
-                error.kind === "dependency"
-                  ? "dependency_missing"
-                  : error.kind === "workspace" && error.reason === "missing"
-                    ? "workspace_missing"
-                    : error.kind === "workspace" && error.reason === "not-git" // codepuppy(#2000): a distinct reason, not a spawn failure
-                      ? "workspace_not_git"
-                      : "spawn_failed",
-              reconnect: false,
-              failure: error,
-            }
+          ? { code: launchFailureCode(error), reconnect: false, failure: error }
           : error instanceof McpError.NeedsAuthError
             ? { code: "auth", reconnect: false, failure: { kind: "auth", service: name } }
             : // codepuppy(#1563): connect failures arrive named by the client; a tools/list failure is named here.

@@ -35,6 +35,7 @@ use codepuppy_extensions::connection::{
     AuthorizationFailure, AuthorizationRequest, AuthorizedAccount, ConnectorAuthorizerPort,
 };
 use codepuppy_extensions::definition::ConnectorEndpoint;
+use codepuppy_extensions::local_app::NeededApp;
 use codepuppy_extensions::process::{AppPlaces, LocalProcess, ProcessPackage, Surroundings, local_process};
 use codepuppy_platform::{BrowserOpener, HttpUrl};
 use codepuppy_storage::ExtensionRuntimeSnapshotStore;
@@ -154,12 +155,18 @@ fn counts(launch: &ConnectorLaunch, folder: &CanonicalDirectory, on: &[Connector
 }
 
 /// What the package of the connector the engine calls `name` in `folder` says of it. `None` when none that is on
-/// brings it.
+/// brings it, or when it is a service elsewhere.
 pub(super) fn programs_of(answers: &SidecarAnswers, name: &str, folder: &str) -> Option<ConnectorPrograms> {
     let (on, folder) = (answers.connectors_on()?, CanonicalDirectory::new(folder).ok()?);
     let launch = on.iter().find(|launch| name_of(launch) == Some(name) && counts(launch, &folder, &on))?;
-    let ConnectorEndpoint::Stdio { command } = &launch.connector.endpoint else { return None };
-    Some(ConnectorPrograms { needed: answers.programs_needed_by(&launch.package), command: command.clone() })
+    match &launch.connector.endpoint {
+        ConnectorEndpoint::Stdio { command } | ConnectorEndpoint::LocalApp { command, .. } => {
+            let needed = answers.programs_needed_by(&launch.package);
+            Some(ConnectorPrograms { needed, command: command.clone(), is_contained: false })
+        }
+        ConnectorEndpoint::Container { .. } => Some(ConnectorPrograms { is_contained: true, ..Default::default() }),
+        ConnectorEndpoint::Http { .. } => None,
+    }
 }
 
 /// The connector of `launch` as a process that works in `folder`, with what `app` has for it. `None` when it is
@@ -289,6 +296,12 @@ impl EngineConnectors {
         }
         switched_on.push(connector.clone());
         Some(connector)
+    }
+
+    /// What is missing of the application on this computer that the connector of `launch` works in.
+    fn missed_app(&self, generation: EngineGeneration, launch: &ConnectorLaunch) -> Option<&'static str> {
+        let app = NeededApp::of(&launch.entry()?.entry)?;
+        self.engine.app_state_in(generation, &app)?.fault()
     }
 
     /// An instance does not use `switched` any more. Switches it off after the last of them, in the
@@ -716,6 +729,7 @@ impl ConnectorSignIns for EngineConnectors {
 /// A connector the engine runs.
 struct Connected {
     connectors: Arc<EngineConnectors>,
+    launch: ConnectorLaunch,
     listing: Listing,
     /// Set when it is only on for those who use it here.
     switched: Option<SwitchedOn>,
@@ -725,7 +739,9 @@ impl ConnectorInstance for Connected {
     fn answers(&self) -> bool {
         let found =
             self.connectors.on_engine(|engine| engine.connector(&self.listing.name, self.listing.project.as_ref()));
-        matches!(found, Some(Ok(Some(connector))) if connector.state == ConnectorState::Connected)
+        let is_connected = matches!(found, Some(Ok(Some(connector))) if connector.state == ConnectorState::Connected);
+        let missed = |runs| self.connectors.missed_app(runs, &self.launch);
+        is_connected && self.connectors.engine.running_generation().and_then(missed).is_none()
     }
 
     /// What the user agreed to and signed in to stays: the next use connects it without asking. One
@@ -754,18 +770,31 @@ impl ConnectorLauncher for EngineConnectorLauncher {
             if let Some(folder) = folder.filter(|_| is_free(listed.as_ref())) {
                 self.0.add(engine, launch, folder)?;
             }
-            connect(engine, &listing, &|| context.cancel.is_cancelled())
+            let is_made = || {
+                let folder = listing.project.as_ref().or(engine.default_directory());
+                folder.is_some_and(|folder| {
+                    self.0.engine.contains_in(engine.generation(), folder.as_str(), &listing.name)
+                })
+            };
+            connect(engine, &listing, &|| context.cancel.is_cancelled(), &is_made)
         });
         // The engine does not know it yet, or cannot be asked: that says nothing about it.
         let Some(Ok(Some((found, just_now)))) = ended else { return Err(out_of_reach()) };
+        // It answers without the application it works in, too, and only its tools fail then.
+        let missed = self.0.missed_app(found.generation, launch);
         match found.connector.state {
             ConnectorState::Connected => {
                 let switched = self.0.use_also(found, just_now);
-                Ok(Arc::new(Connected { connectors: Arc::clone(&self.0), listing, switched }))
+                if let Some(missed) = missed {
+                    switched.map(|switched| self.0.switch_off(&switched, &listing));
+                    return Err(StartFailure::clean(missed));
+                }
+                let (connectors, launch) = (Arc::clone(&self.0), launch.clone());
+                Ok(Arc::new(Connected { connectors, launch, listing, switched }))
             }
             ConnectorState::NeedsAuth => Err(StartFailure::clean(CONNECTOR_NEEDS_SIGN_IN)),
             ConnectorState::Failed | ConnectorState::Pending | ConnectorState::Disabled => {
-                Err(StartFailure::clean("connector-not-connected"))
+                Err(StartFailure::clean(missed.unwrap_or("connector-not-connected")))
             }
         }
     }
@@ -805,13 +834,28 @@ impl ConnectorLauncher for EngineConnectorLauncher {
     }
 }
 
+/// How long a connector is waited for that is connecting, from the moment on that nothing is made for it any more.
+struct Patience(Instant);
+
+impl Patience {
+    /// An engine says itself when it gives one up that runs in a container.
+    fn is_over(&mut self, now: Instant, is_made: bool) -> bool {
+        if is_made {
+            self.0 = now;
+        }
+        now.duration_since(self.0) >= CONNECT_LIMIT
+    }
+}
+
 /// Has `engine` connect the connector and waits until it did or could not; says whether that switched
-/// it on. `None` when the engine does not have it. One with a service to sign in with is the engine's
-/// from then on: switching it off would sign the user out.
+/// it on. While its container is made (`is_made`) it is waited for: an image and a Docker that is opened take
+/// minutes. `None` when the engine does not have it. One with a service to sign in with is the engine's from then
+/// on: switching it off would sign the user out.
 fn connect(
     engine: &EngineConnectionHandle,
     listing: &Listing,
     withdrawn: &dyn Fn() -> bool,
+    is_made: &dyn Fn() -> bool,
 ) -> Result<Option<(SwitchedOn, bool)>, EngineReadError> {
     let find = || engine.connector(&listing.name, listing.project.as_ref());
     let generation = engine.generation();
@@ -824,11 +868,12 @@ fn connect(
         // Its state says how this ends, also when the answer does not come.
         engine.connect_connector(&connector).ok();
     }
-    let until = Instant::now() + CONNECT_LIMIT;
+    let mut patience = Patience(Instant::now());
     loop {
+        let is_over = patience.is_over(Instant::now(), is_made());
         let Some(connector) = find()? else { return Ok(None) };
         let is_connecting = connector.state == ConnectorState::Pending;
-        if !is_connecting || withdrawn() || Instant::now() >= until {
+        if !is_connecting || withdrawn() || is_over {
             if is_connecting && was_off {
                 // Nobody waits for it any more.
                 engine.disconnect_connector(&connector).ok();
@@ -836,5 +881,24 @@ fn connect(
             return Ok(Some((SwitchedOn { generation, connector }, was_off)));
         }
         thread::sleep(CONNECT_POLL);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_connector_is_waited_for_as_long_as_its_container_is_made() {
+        let begun = Instant::now();
+        let at = |seconds| begun + Duration::from_secs(seconds);
+        let mut patience = Patience(begun);
+        assert!(!patience.is_over(at(29), false));
+        assert!(patience.is_over(at(30), false));
+        // Docker opens, and an image comes.
+        assert!(!patience.is_over(at(110), true));
+        // It failed, or it runs: the engine says which of them within the time of any other.
+        assert!(!patience.is_over(at(139), false));
+        assert!(patience.is_over(at(140), false));
     }
 }

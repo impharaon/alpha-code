@@ -36,11 +36,11 @@ use codepuppy_engine::configuration::HandOver;
 use codepuppy_engine::managed::{OutsideVariables, PushedRevision, RevisionDelivery, outside_variables};
 use codepuppy_engine::sidecar_wire::{
     BootstrapInput, BootstrapPaths, BootstrapSwitches, CloudAccessReply, CloudAccessState, CloudCallReply,
-    CloudFailureNext, CloudToolFailure, ConnectorLaunchReply, CredentialRefEntry, CredentialUse, CredentialsReply,
-    CredentialsSnapshot, CredentialsTable, DocumentAnswer, DocumentRequest, EgressProxyEnv, EngineReload,
-    EngineSessionRef, ExtPluginPaths, FenceRevision, FenceRuntime, HostCodeBeginReply, HostCodeError,
-    HostCodeSettleReply, HostNotice, HubInstallRefusal, HubInstallReply, HubInstallSubjectReply, HubStatusReply,
-    HubViewReply, InstallSubjectFailure, LaunchIdentity, NativeFileSyncFailure, NativeFileSyncReply,
+    CloudFailureNext, CloudToolFailure, ConnectorLaunchReply, ConnectorLaunchRequest, CredentialRefEntry,
+    CredentialUse, CredentialsReply, CredentialsSnapshot, CredentialsTable, DocumentAnswer, DocumentRequest,
+    EgressProxyEnv, EngineReload, EngineSessionRef, ExtPluginPaths, FenceRevision, FenceRuntime, HostCodeBeginReply,
+    HostCodeError, HostCodeSettleReply, HostNotice, HubInstallRefusal, HubInstallReply, HubInstallSubjectReply,
+    HubStatusReply, HubViewReply, InstallSubjectFailure, NativeFileSyncFailure, NativeFileSyncReply,
     NetworkActivityReply, NetworkActivityReport, PackageLanguageOpen, PackageManagerControl, PackageManagerEnvironment,
     PackageManagerReply, PermissionStep, PinnedFileDelivery, PlatformBootstrap, ProjectConfigSections,
     ProjectConfigViewReply, ReloadOutcome, SkillConsentFailure, SkillConsentReply, ToolPolicyWriteReply,
@@ -57,6 +57,7 @@ use codepuppy_engine::{
 };
 use codepuppy_extensions::decoder::{KernelError, KernelErrorCode, decode_package};
 use codepuppy_extensions::encoding::format_iso_utc;
+use codepuppy_extensions::local_app::{AppState, NeededApp};
 use codepuppy_extensions::process::AppPlaces;
 use codepuppy_extensions::supervisor::TripReason;
 use codepuppy_models::{
@@ -93,6 +94,7 @@ use super::account_link::AccountLink;
 use super::chats::{copy_before_change, database_of};
 use super::computer::{ComputerDriver, DriverPlan, ShowsAccess};
 use super::connectors::{PackagedCredentials, programs_of};
+use super::containers::{DockerPlan, LinePipe};
 use super::documents::{Asking, DocumentKit, Documents, InUse};
 use super::egress::EngineEgress;
 use super::engine::{
@@ -100,8 +102,9 @@ use super::engine::{
     EngineLivePort, EngineLossWatcher, EngineReadiness, EngineRuntimePorts, EngineStart,
 };
 use super::free_places::{HOMEBREW, agree, agreed, places_for, tool_variables};
-use super::launches::{Launches, Proxied};
+use super::launches::{AskingLaunch, Launches, Proxied};
 use super::local::{data_root_fence_of, protected_in};
+use super::local_reach::LocalReach;
 use super::login_shell;
 use super::package_commands::PackageCommands;
 use super::pinned_files::{NotThere, PINNED_FILES_MANIFEST, PinnedFiles};
@@ -512,6 +515,20 @@ impl KnownEngine {
         )
     }
 
+    /// Whether its commands may have a part in what is at `place`. Without a fence they are the user's own.
+    fn reaches(&self, place: &Path) -> bool {
+        lock(&self.fence).as_ref().is_some_and(|fence| fence.reaches(place))
+    }
+
+    /// A stream to it. Its connectors start as it does, and one may be ready before it is known to run.
+    fn open_stream(&self) -> Option<Arc<dyn LinePipe>> {
+        while self.running.get().is_none() && !self.is_gone() {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let (process, _) = self.running.get()?;
+        Some(Arc::new(process.open_stream().ok()?))
+    }
+
     /// The table that counts for it now. What goes with one endpoint is never handed to an engine that
     /// calls another.
     fn table(&self, sources: &CredentialSources) -> Result<(CredentialsTable, Given), NoTable> {
@@ -702,14 +719,19 @@ impl Question {
                 Some(HostReply::PinnedFile(engine.launches.file(self.reply.request(), asked, &progress)))
             }
             (SidecarInbound::ConnectorLaunch(asked), answers, Some(engine)) => {
-                let programs = |of: &LaunchIdentity| programs_of(&answers.as_ref()?.0, &of.server, &of.directory);
                 let of = Arc::downgrade(engine);
                 let report = move |evidence| {
                     if let Some((process, _)) = of.upgrade().as_ref().and_then(|engine| engine.running.get()) {
                         process.notify(&HostNotice::EgressEvidence(evidence)).ok();
                     }
                 };
-                Some(HostReply::ConnectorLaunch(engine.launches.answer(asked, programs, report)))
+                let by = AskingLaunch {
+                    programs: &|of| programs_of(&answers.as_ref()?.0, &of.server, &of.directory),
+                    report: Arc::new(report),
+                    may_write: &|place| engine.reaches(place),
+                    opens: &|| engine.open_stream(),
+                };
+                Some(HostReply::ConnectorLaunch(engine.launches.answer(asked, &by)))
             }
             (SidecarInbound::NetworkActivity(report), _, Some(engine)) => {
                 Some(HostReply::NetworkActivity(engine.confirm(report)))
@@ -1031,6 +1053,15 @@ impl SidecarHost for EngineDesk {
             // It may be on its way for minutes, which nothing of the host waits for.
             answers = None;
         }
+        if let (
+            SidecarInbound::ConnectorLaunch(ConnectorLaunchRequest::ContainerStart { identity, .. }),
+            Some(engine),
+        ) = (&message, &engine)
+        {
+            // So is an image, and a Docker that has to be opened first.
+            engine.launches.awaits_container(identity);
+            answers = None;
+        }
         let question = Question { answers, engine, credentials, asked_at, message, reply };
         if let Err(question) = aside(question, Question::answer) {
             question.send(None);
@@ -1087,6 +1118,8 @@ pub struct ManagedEngineActivator {
     files: Arc<PinnedFiles>,
     /// The one computer driver of every engine.
     computer: Arc<ComputerDriver>,
+    /// What the connectors of every engine reach on this computer.
+    reach: Arc<LocalReach>,
     /// The folders its engines make documents in now.
     documents: Arc<InUse>,
     /// The proxies its engines leave through, once the composition handed them over.
@@ -1504,7 +1537,22 @@ impl ManagedEngineActivator {
         let mut config = ManagedEngineConfig::bundled(&data).switched_by(read_variable);
         config.install = EngineInstall::of_this_application(&data);
         let own = Self::new(layout, roots, config, ownership)?.asking_the_login_shell();
-        Ok(own.fetching_with(Arc::new(CurlFileFetcher::default())).driving_with(None, Arc::new(show_screen_access)))
+        let own = own.fetching_with(Arc::new(CurlFileFetcher::default()));
+        let docker = DockerPlan::of(&own.home().unwrap_or_default());
+        Ok(Self { reach: LocalReach::new(docker), ..own.driving_with(None, Arc::new(show_screen_access)) })
+    }
+
+    /// The same, whose connectors run in the containers of the Docker that listens at one of `places`. `opens`
+    /// opens it, and says no when that did not begin. Installed are the applications in `folder`. Without this
+    /// there are neither, and nothing opens one.
+    #[must_use]
+    pub fn containing_with(
+        self,
+        places: Vec<PathBuf>,
+        opens: Box<dyn Fn() -> bool + Send + Sync>,
+        folder: PathBuf,
+    ) -> Self {
+        Self { reach: LocalReach::new(DockerPlan::at(places, opens, folder)), ..self }
     }
 
     /// The same for a user who has in a chat what they have in a terminal: their login shell is asked for it
@@ -1599,6 +1647,7 @@ impl ManagedEngineActivator {
             instructions: PerceptionFiles::new(&layout, Arc::new(PlatformWriteHardening))?,
             files: Self::files(&config.install, &layout, None),
             computer: Self::computer(&config, &layout, None, None),
+            reach: LocalReach::new(DockerPlan::at(Vec::new(), Box::new(|| false), PathBuf::new())),
             documents: Arc::default(),
             layout,
             config,
@@ -1623,11 +1672,13 @@ impl ManagedEngineActivator {
         install.missing().map_or(Ok(install), |missing| Err(StartFailure::clean(missing.code())))
     }
 
+    /// The home of the user its engines work for.
+    fn home(&self) -> Option<PathBuf> {
+        self.config.home.clone().or_else(|| user_home().ok())
+    }
+
     fn prepare(&self) -> Result<Prepared, StartFailure> {
-        let home = match &self.config.home {
-            Some(home) => home.clone(),
-            None => user_home().map_err(|_| StartFailure::clean("engine-home-unknown"))?,
-        };
+        let home = self.home().ok_or_else(|| StartFailure::clean("engine-home-unknown"))?;
         prepare_channel_root(self.layout.layout()).map_err(|_| StartFailure::clean("engine-data-root-refused"))?;
         let directory = |path: &Path| {
             prepare_engine_directory(path).map_err(|_| StartFailure::clean("engine-directory-unavailable"))
@@ -1850,6 +1901,7 @@ impl ManagedEngineActivator {
             prepared.home.clone(),
             proxied,
             Arc::clone(&self.computer),
+            Arc::clone(&self.reach),
         ));
         bootstrap.launchers = launches.launchers().cloned();
         // Without those of the connectors it starts all the same: a chat needs none of them, and they
@@ -2326,6 +2378,16 @@ impl EngineActivatorPort for ManagedEngineActivator {
         let running = lock(&self.running);
         running.get(&instance).map(|engine| engine.known.launches.app_places(connector)).unwrap_or_default()
     }
+
+    fn app_state(&self, instance: EngineInstanceId, app: &NeededApp<'_>) -> Option<AppState> {
+        // It looks at all that runs, which nothing else waits for.
+        let known = lock(&self.running).get(&instance).map(|engine| Arc::clone(&engine.known))?;
+        known.launches.app_state(app, &|place| known.reaches(place))
+    }
+
+    fn contains(&self, instance: EngineInstanceId, folder: &str, connector: &str) -> bool {
+        lock(&self.running).get(&instance).is_some_and(|engine| engine.known.launches.contains(folder, connector))
+    }
 }
 
 #[cfg(test)]
@@ -2360,12 +2422,13 @@ pub(crate) mod tests {
         let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new("/nowhere").unwrap() };
         let files = Arc::new(PinnedFiles::new(PathBuf::new(), &resolve_data_layout(&layout).unwrap(), None));
         let computer = ComputerDriver::new(DriverPlan::of(PathBuf::new(), PathBuf::new(), None), || false, None);
+        let reach = LocalReach::new(DockerPlan::at(Vec::new(), Box::new(|| false), PathBuf::new()));
         KnownEngine {
             generation,
             account_epoch: AccountEpoch::new(0),
             policy_account: AccountPartition::Anonymous,
             taken_back: 0,
-            launches: Arc::new(Launches::new(files, None, PathBuf::new(), None, computer)),
+            launches: Arc::new(Launches::new(files, None, PathBuf::new(), None, computer, reach)),
             documents: None,
             tool_policy: PathBuf::new(),
             fence: Mutex::default(),

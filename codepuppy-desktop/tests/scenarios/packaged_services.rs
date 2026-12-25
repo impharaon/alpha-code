@@ -12,12 +12,16 @@
 
 #[path = "../support/candidate.rs"]
 mod candidate;
+#[path = "../support/docker.rs"]
+mod docker;
 #[path = "../support/entrypoints.rs"]
 mod entrypoints;
 #[path = "../support/wave1.rs"]
 mod fixtures;
 #[path = "../support/home.rs"]
 mod home;
+#[path = "../support/local_app.rs"]
+mod local_app;
 #[path = "../support/packages.rs"]
 mod packages;
 #[path = "../support/production.rs"]
@@ -45,8 +49,10 @@ use codepuppy_session::timeline::ExecutionStatus;
 use codepuppy_settings::runtimes::RuntimeState;
 use codepuppy_ui::host::{Env, Runtime};
 use codepuppy_ui::system::ScreenAccess;
+use docker::{PlayedDocker, calendar};
 use entrypoints::*;
 use feature_conversation::COMPOSER;
+use local_app::LocalApps;
 use packages::{install, reseal};
 use production::CountingKeys;
 use serde_json::{Value, json};
@@ -442,6 +448,164 @@ def main():
         let runs_on = Path::new(runs_on).canonicalize().unwrap();
         assert!(runs_on.starts_with(below.canonicalize().unwrap()), "{program} ran it on {}", runs_on.display());
     }
+}
+
+// ── connectors of what is on this computer ──────────────────────────────────────────────────
+
+impl Run<'_> {
+    /// Presses the test of the connector the package `id` brings, and gives back what the page says then.
+    fn tests(&mut self, id: &str) -> &'static str {
+        go(&mut self.rt, Surface::Customization);
+        press(&mut self.rt, "customization/tab-connectors");
+        choose(&mut self.rt, "customization/installed-item", id);
+        press_only(&mut self.rt, "customization/detail-test");
+        let host = self.host.clone();
+        self.wait("the end of the test", |_| host.pending_background_jobs() == 0);
+        let said = says(&self.rt, "customization/notice").unwrap();
+        go(&mut self.rt, Surface::Conversation);
+        said
+    }
+
+    /// Switches the package `id` on or off.
+    fn switches(&mut self, id: &str) {
+        go(&mut self.rt, Surface::Customization);
+        press(&mut self.rt, "customization/tab-connectors");
+        choose(&mut self.rt, "customization/installed-item", id);
+        press(&mut self.rt, "customization/detail-enabled");
+        go(&mut self.rt, Surface::Conversation);
+    }
+
+    /// Says something, by which the engine looks once more for what a connector missed, and waits for `name`.
+    fn finds_again(&mut self, name: &str) {
+        self.sends("it is there now", "good to know");
+        let engine = self.activator.process(EnginePurpose::Interactive).unwrap().connection().unwrap().clone();
+        let folder = self.machine.world.directory();
+        self.wait(name, |_| {
+            let found = engine.connector(name, Some(&folder)).unwrap();
+            found.is_some_and(|found| found.state == ConnectorState::Connected)
+        });
+    }
+}
+
+const HEALTHY: &str = "customization.connector.healthy";
+/// Whoever sits where the commands of an engine may write is taken for nobody, and those may write in every
+/// temporary folder.
+const BESIDE: &str = "/Users/Shared";
+
+/// AC-18 and AC-19 of a connector that is an image: its container is made outside the fence by a Docker that is
+/// there, and one that comes later needs no new start of the application. Docker is played on a socket of its own;
+/// the real one of this computer is not looked at.
+#[test]
+#[ignore = "needs a packaged application and the files it pins"]
+fn a_connector_in_a_container_is_used_whenever_docker_is_there() {
+    let bench = Bench::new("containers");
+    let beside = TempRoot::under(Path::new(BESIDE), "docker", BuildChannel::Dev);
+    std::fs::create_dir_all(&beside.path).unwrap();
+    let socket = beside.path.join("d.sock");
+    let around = Around { docker: socket.clone(), opens: Arc::new(|| false), applications: beside.path.clone() };
+    bench.machine.around.set(around).ok().unwrap();
+    let image = format!("someone/calendar@sha256:{}", "a".repeat(64));
+    let mut definition = packages::bare("calendar");
+    definition["entries"] = json!([{
+        "kind": "mcp", "id": "mcp:calendar", "sourcePath": ".mcp.json", "sourceName": "calendar",
+        "transport": "stdio", "container": { "image": image }, "command": [["docker"], [image], ["--stdio"]],
+        "environment": { "KEY": ["FAKE-key"] },
+    }]);
+    let declared = b"{}";
+    definition["tree"] = json!([packages::file_node(".mcp.json", declared)]);
+    reseal(&mut definition);
+    let id = definition["id"].as_str().unwrap().to_owned();
+
+    let mut run = Run::start(&bench.machine);
+    // A start takes away what no package it knows of has.
+    let layout = bench.machine.world.root.compose().layout;
+    let digest = Sha256Digest::parse_prefixed(definition["treeDigest"].as_str().unwrap()).unwrap();
+    write(&layout.path(LayoutKey::Packages).join(digest.to_hex()).join(".mcp.json"), declared);
+    run.host.install_package(&install(&definition, false, false)).unwrap();
+    run.sends("hi", "hello");
+    assert_ne!(run.tests(&id), HEALTHY, "there is no Docker");
+
+    let docker = PlayedDocker::at(&socket, calendar);
+    run.finds_again("calendar");
+    let told = run.calls("calendar", "ask_day", &json!({}));
+    assert!(told.contains("Thursday"), "{told}");
+    {
+        let state = docker.state();
+        let connector =
+            state.containers.values().find(|made| made.body["Labels"]["codepuppy.connector.role"] == "connector");
+        let made = &connector.unwrap().body;
+        assert_eq!(made["Cmd"], json!(["--stdio"]));
+        let variables = made["Env"].as_array().unwrap();
+        assert!(variables.contains(&json!("KEY=FAKE-key")));
+        let leaves_by = |word: &Value| word.as_str().unwrap().starts_with("HTTPS_PROXY=http://cp:");
+        assert!(variables.iter().any(leaves_by), "it leaves as every other connector does");
+        assert_eq!((state.containers.len(), state.networks.len()), (2, 1), "it and the way out");
+    }
+    assert_eq!(run.tests(&id), HEALTHY);
+
+    // The user quits Docker and opens it again later.
+    let kept = docker.quits();
+    let gone = run.calls("calendar", "ask_day", &json!({}));
+    assert!(!gone.contains("Thursday"), "{gone}");
+    assert_ne!(run.tests(&id), HEALTHY);
+    let docker = PlayedDocker::at(&socket, calendar);
+    docker.change(|state| *state = kept);
+    run.finds_again("calendar");
+    assert!(run.calls("calendar", "ask_day", &json!({})).contains("Thursday"));
+    docker.until("what it had when it was quit is gone", |state| state.containers.len() == 2);
+
+    run.switches(&id);
+    docker
+        .until("switched off, nothing of it is left", |state| state.containers.is_empty() && state.networks.is_empty());
+    run.switches(&id);
+    run.finds_again("calendar");
+    assert!(run.calls("calendar", "ask_day", &json!({})).contains("Thursday"));
+    run.quits();
+    assert!(docker.is_empty(), "nor when the application ends");
+}
+
+/// The same of a connector that works in an application of this computer: it is let to where that application
+/// listens, wherever that is this time, and to nothing else.
+#[test]
+#[ignore = "needs a packaged application and the files it pins"]
+fn a_connector_of_an_application_reaches_it_wherever_it_listens() {
+    let bench = Bench::new("local-app");
+    let apps = LocalApps::under(Path::new(BESIDE), "scene");
+    let (identifier, applications) = (LocalApps::identifier("scene"), apps.folder.join("Applications"));
+    let around = Around { docker: apps.folder.join("none"), opens: Arc::new(|| false), applications };
+    bench.machine.around.set(around).ok().unwrap();
+    let mut run = Run::start(&bench.machine);
+    let layout = bench.machine.world.root.compose().layout;
+    let (runtime, started) = (runtime_of(&bench.machine.install), bench.project().join("started"));
+    let more = json!({ "appEndpoints": { "bundleId": identifier } });
+    let package = connector_package_with(&layout, runtime, "drawing", &started, more);
+    let id = package.package_id.as_str().to_owned();
+    run.host.install_package(&package).unwrap();
+    run.sends("hi", "hello");
+    // It answers all the same, and its tools would come to nothing.
+    assert_ne!(run.tests(&id), HEALTHY, "it is not installed");
+    let bundle = apps.bundle("Applications", "Drawing", &identifier);
+    assert_ne!(run.tests(&id), HEALTHY, "it is not open");
+
+    let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let elsewhere = other.local_addr().unwrap().port();
+    let connects = |run: &mut Run<'_>, port: u16| {
+        let told = run.calls("drawing", "reach", &json!({ "writes": [], "read": "/etc/hosts", "port": port }));
+        let said: Value = serde_json::from_str(&told).unwrap_or_else(|_| panic!("{told}"));
+        said["connects"].as_str().unwrap().to_owned()
+    };
+    let first = apps.open(&bundle, "first", "0");
+    assert_eq!(connects(&mut run, first.port), "done");
+    assert_eq!(connects(&mut run, elsewhere), "EPERM", "another program");
+    assert_eq!(run.tests(&id), HEALTHY);
+
+    apps.quit(first);
+    assert_ne!(run.tests(&id), HEALTHY, "it was closed");
+    let second = apps.open(&bundle, "second", "0");
+    assert_ne!(second.port, first.port);
+    assert_eq!(connects(&mut run, second.port), "done", "nothing had to be started anew by the user");
+    assert_eq!(run.tests(&id), HEALTHY);
+    run.quits();
 }
 
 // ── the services of the application ─────────────────────────────────────────────────────────

@@ -42,6 +42,7 @@ use codepuppy_engine::{
     EngineApproval, EngineConnectionHandle, EngineElicitation, EngineLiveNotification, EngineReadError,
     LiveModelsFileAdapter, RegistersFor, UnattendedDelivery,
 };
+use codepuppy_extensions::local_app::{AppState, NeededApp};
 use codepuppy_extensions::process::AppPlaces;
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegisteredFor, RegistrationSource, StoredModels};
 use codepuppy_permissions::ApprovalReplyPort;
@@ -343,6 +344,15 @@ pub trait EngineActivatorPort: Send + Sync {
     /// own has nothing.
     fn app_places(&self, _instance: EngineInstanceId, _connector: &str) -> AppPlaces {
         AppPlaces::default()
+    }
+    /// How it is with the application on this computer a connector of the engine works in. `None` when nobody
+    /// can tell.
+    fn app_state(&self, _instance: EngineInstanceId, _app: &NeededApp<'_>) -> Option<AppState> {
+        None
+    }
+    /// Whether a container is made or runs for `connector` in `folder`.
+    fn contains(&self, _instance: EngineInstanceId, _folder: &str, _connector: &str) -> bool {
+        false
     }
 }
 
@@ -1134,6 +1144,18 @@ impl LazyEngine {
     pub(crate) fn app_places_in(&self, generation: EngineGeneration, connector: &str) -> AppPlaces {
         let engine = self.generations.instances().get(&generation).and_then(|instance| instance.engine);
         engine.map(|engine| self.activator.app_places(engine, connector)).unwrap_or_default()
+    }
+
+    /// How it is with the application a connector of the engine of `generation` works in.
+    pub(crate) fn app_state_in(&self, generation: EngineGeneration, app: &NeededApp<'_>) -> Option<AppState> {
+        let engine = self.generations.instances().get(&generation).and_then(|instance| instance.engine)?;
+        self.activator.app_state(engine, app)
+    }
+
+    /// Whether a container is made or runs for `connector` of the engine of `generation` in `folder`.
+    pub(crate) fn contains_in(&self, generation: EngineGeneration, folder: &str, connector: &str) -> bool {
+        let engine = self.generations.instances().get(&generation).and_then(|instance| instance.engine);
+        engine.is_some_and(|engine| self.activator.contains(engine, folder, connector))
     }
 
     /// Stops the engine of `key` if it would call models the way the account did before, write where the user no

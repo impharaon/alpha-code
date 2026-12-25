@@ -1266,6 +1266,19 @@ mod approvals {
             let (revision, target) = scope(&path, Some(&fence));
             assert_eq!((revision, target.outcome, &target.absolute), (3, scoped, &path), "{path}");
         }
+        for (path, reached) in [
+            (format!("{work}/A.app"), true),
+            (format!("{work}/src/../../other/A.app"), false),
+            // By the link, which may be exchanged, and by the folder it leads to.
+            (format!("{work}/link"), true),
+            (format!("{work}/link/A.app"), true),
+            (format!("{other}/A.app"), false),
+            // It holds one of the open places.
+            (around.clone(), true),
+            (String::from("relative/A.app"), true),
+        ] {
+            assert_eq!(fence.reaches(std::path::Path::new(&path)), reached, "{path}");
+        }
         let granted = WriteFence {
             revision: 4,
             writable: vec![CanonicalDirectory::new(around.clone()).unwrap()],

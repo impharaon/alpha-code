@@ -1,5 +1,10 @@
 //! Settings use cases: settings writes, the memory editor, the capability document and app-shell state.
 //! A clear that is pressed for on the settings page is its own use case ([`super::data_clear`]).
+//!
+//! What is of the settings alone is on [`Own`] and [`SettingsScope`]. The host's part is where another use case is in it:
+//! the page has a line or a list of nearly every one of them ([`HostCore::settings_props`], [`HostCore::open_section`]),
+//! the models start on what was stored ([`HostCore::absorb`]), and the memory follows no file while a clear runs
+//! ([`HostCore::follow_memory`]).
 
 use std::time::Instant;
 
@@ -282,9 +287,231 @@ impl SettingsScope {
         self.writer.stop_until(deadline);
         self.memory.stop_until(deadline);
     }
+
+    /// Whether what is stored as the capability document, as last read, has no effect.
+    pub(super) fn is_configuration_broken(&self) -> bool {
+        self.writer.capability.is_broken()
+    }
+
+    /// Reads the capability document, once there is one to edit.
+    fn read_capability(&self) -> Option<Job<Self>> {
+        let service = self.writer.capability.service()?;
+        let read = move || -> Settle<Self> {
+            let found = service.read_document();
+            Box::new(move |own, _, effects| {
+                own.capability_read(found, effects);
+                None
+            })
+        };
+        Some(Job::on(LaneName::Host, read).within(&[]))
+    }
 }
 
 impl Own<'_, SettingsScope> {
+    /// `window` typed `text` into `field`.
+    pub(super) fn type_setting(&mut self, window: WindowId, field: SettingsTextField, text: String) {
+        let shown = self.writer.capability.stored().ok().filter(|_| field == SettingsTextField::Capability);
+        let shown = shown.map(str::to_owned);
+        if let Some(part) = self.window(window) {
+            if let (None, Some(shown)) = (&part.typed_over, shown) {
+                part.typed_over = Some(TypedOver::new(shown));
+            }
+            part.text_drafts.insert(field, text);
+        }
+        self.redraw(window);
+    }
+
+    /// The input method has `composing` open in a field of the settings page of `window`.
+    pub(super) fn compose_setting(&mut self, window: WindowId, composing: Option<(SettingsTextField, String)>) {
+        if let Some(part) = self.window(window) {
+            part.composing = composing;
+        }
+        self.redraw(window);
+    }
+
+    /// Takes what `window` composes in a field of the settings, unless that is the field `now` typed in.
+    pub(super) fn leave_setting(
+        &mut self,
+        window: WindowId,
+        now: Option<SettingsTextField>,
+    ) -> Option<(SettingsTextField, String)> {
+        let left = self.window(window)?.composing.take_if(|(field, _)| now != Some(*field))?;
+        self.redraw(window);
+        Some(left)
+    }
+
+    /// Switches `window` to the other of light and dark for now. A scheme picked here before and still on
+    /// its way to the disk does not end this later switch.
+    pub(super) fn switch_scheme(&mut self, window: WindowId) -> Result<(), HostError> {
+        let saved = self.shared_snapshot().ui.as_ref().map(|ui| ui.value.appearance.color_scheme);
+        self.window(window).ok_or(HostError::UnknownWindow)?.scheme_edit = None;
+        self.turn_scheme(window, saved);
+        self.redraw(window);
+        Ok(())
+    }
+
+    /// `opened` has the scheme that could not be saved in `window` too.
+    pub(super) fn keep_unsaved_scheme(&mut self, window: WindowId, opened: WindowId) {
+        let unsaved = self.window(window).and_then(|part| part.unsaved_scheme);
+        if let Some(part) = self.window(opened) {
+            part.unsaved_scheme = unsaved;
+        }
+    }
+
+    /// `edit` as `window` makes it: of what it showed. One that showed none yet edits the current value.
+    fn edit_of(&self, window: WindowId, edit: SettingsEdit) -> Result<WriteJob, HostError> {
+        self.is_open(window).then_some(()).ok_or(HostError::UnknownWindow)?;
+        let shown = self.presented(window).and_then(|presented| presented.settings.clone());
+        let base = shown.or_else(|| self.shared_snapshot().ui.clone());
+        Ok(WriteJob { window, base, edit })
+    }
+
+    /// Takes over the memory jobs that ended, in the windows they are for. Results of another scope are not
+    /// this host's and are dropped.
+    fn memory_ended(&mut self, ready: Vec<MemoryDone>) {
+        for MemoryDone { purpose, seq, scope, saved_text, result } in ready {
+            if scope != self.memory_scope {
+                continue;
+            }
+            match purpose {
+                MemoryPurpose::Observe(only) => {
+                    for window in self.windows() {
+                        if only.is_none_or(|only| only == window)
+                            && let Some(part) = self.window(window)
+                        {
+                            part.memory.observe(result.clone());
+                        }
+                    }
+                }
+                MemoryPurpose::Reload(window) => {
+                    if let Some(part) = self.window(window) {
+                        part.memory.reload(result);
+                    }
+                }
+                MemoryPurpose::Write(window) => {
+                    // Every other window adopts what the write left, whatever the outcome.
+                    let stored = match &result {
+                        Ok(projection) => Some(projection.clone()),
+                        Err(HostError::Memory(MemoryError::RevisionConflict { current })) => Some((**current).clone()),
+                        Err(_) => None,
+                    };
+                    for other in self.windows() {
+                        let Some(part) = self.window(other) else { continue };
+                        if other == window {
+                            part.memory.written(seq, saved_text.as_deref(), result.clone());
+                        } else if let Some(stored) = &stored {
+                            part.memory.observe(Ok(stored.clone()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Takes over the settings writes that ended, in the windows that asked for them. `published` is what they led
+    /// to.
+    fn writes_ended(&mut self, ready: Vec<WriteDone>, published: &SettingsSnapshot, now: MonotonicInstant) {
+        for WriteDone { window, seq, row, effect } in ready {
+            let Some(part) = self.window(window) else { continue };
+            if let Some(row) = row {
+                let refused = match &effect {
+                    WriteEffect::Refused(reason) => Some(reason.clone()),
+                    WriteEffect::Committed { .. } | WriteEffect::Read => None,
+                };
+                let is_refused = refused.is_some();
+                part.rows.settle(row, seq, refused, now);
+                if is_refused {
+                    continue;
+                }
+            }
+            // The edit that picked the scheme, if this was it.
+            let picked = part.scheme_edit.take_if(|(edit, _)| *edit == seq).map(|(_, picked)| picked);
+            let mut is_saved = false;
+            match effect {
+                WriteEffect::Committed { .. } => {
+                    // An older edit landing after a newer one was refused does not answer for it.
+                    part.refused.committed(seq);
+                    is_saved = picked.is_some();
+                    // The window now shows its own commit; its next edit is based on it.
+                    self.settings_shown(window, &published.ui);
+                }
+                // What is published says how that went.
+                WriteEffect::Read => {}
+                // The page says it beside the control, once: the scheme holds for this window, unsaved.
+                WriteEffect::Refused(_) if published.ui.is_none() && picked.is_some() => {
+                    part.unsaved_scheme = picked;
+                }
+                WriteEffect::Refused(reason) => {
+                    part.scheme_edit = picked.map(|picked| (seq, picked));
+                    part.refused.refused(seq, reason);
+                    continue;
+                }
+            }
+            if is_saved {
+                // One that was not saved is over for every window: they all follow this one.
+                for other in self.windows() {
+                    if let Some(part) = self.window(other) {
+                        part.unsaved_scheme = None;
+                    }
+                }
+            }
+            if picked.is_some() {
+                // The window follows the settings from now on, or its own unsaved pick.
+                self.follow_scheme(window);
+            }
+        }
+    }
+
+    /// The rows that said long enough that their change is stored are quiet again.
+    fn settle_rows(&mut self, now: MonotonicInstant) {
+        for window in self.windows() {
+            if self.window(window).is_some_and(|part| part.rows.expire(now)) {
+                self.redraw(window);
+            }
+        }
+    }
+
+    /// The data root was emptied. Returns whether a window shows the capability document.
+    fn capability_cleared(&mut self) -> bool {
+        self.writer.capability.reset();
+        let is_shown = |part: &mut SettingsWindow| part.section == SettingsSectionTab::Tools;
+        self.windows().into_iter().any(|window| self.window(window).is_some_and(is_shown))
+    }
+
+    /// Stores `text` as the capability document, on behalf of `window`. The window keeps its text until
+    /// the save lands; a refused one stays as typed and the page says why.
+    fn save_capability(&mut self, window: WindowId, text: String) -> Result<Job<SettingsScope>, HostError> {
+        let unread = HostError::Settings(SettingsError::Write(SettingsWriteError::ReadFailed));
+        let desk = &self.writer.capability;
+        if desk.is_saving(window) {
+            // One text at a time: the window keeps what it typed since and saves it after.
+            return Err(TaskSubmitError::QueueFull.into());
+        }
+        let Some(service) = desk.service() else { return Err(unread) };
+        desk.stored()?;
+        self.type_setting(window, SettingsTextField::Capability, text.clone());
+        let part = self.window(window).ok_or(HostError::UnknownWindow)?;
+        let Some(TypedOver { base, clashes }) = &mut part.typed_over else { return Err(unread) };
+        clashes.clear();
+        let base = base.clone();
+        self.writer.capability.begin_save(window, text.clone());
+        let seq = self.writer.number_edit();
+        let save = move || -> Settle<SettingsScope> {
+            let saved = service.replace(&base, &text).map(|_| ());
+            let found = service.read_document();
+            Box::new(move |own, _, effects| {
+                own.capability_saved(window, seq, text, saved);
+                own.capability_read(found, effects);
+                None
+            })
+        };
+        // Whether it landed is not known when the worker ended first: the document is read again.
+        Ok(Job::on(LaneName::Host, save).asked_in(window).within(&[]).if_lost(move |own, _, effects| {
+            own.writer.capability.save_ended(window);
+            effects.look_again(SettingsEffect::ReadCapability);
+        }))
+    }
+
     /// The capability document as it was read now, by which the engines that run are to work when they can.
     fn capability_read(&mut self, found: Result<CapabilityDocument, CapabilityEditError>, effects: &mut Effects) {
         if found.as_ref().is_ok_and(|document| document.is_usable) {
@@ -364,37 +591,12 @@ impl HostCore {
         settings_binding::props(settings, window)
     }
 
-    /// `window` typed `text` into `field`.
-    pub(super) fn type_setting(&mut self, window: WindowId, field: SettingsTextField, text: String) {
-        let mut own = self.own::<SettingsScope>();
-        let shown = own.writer.capability.stored().ok().filter(|_| field == SettingsTextField::Capability);
-        let shown = shown.map(str::to_owned);
-        if let Some(part) = own.window(window) {
-            if let (None, Some(shown)) = (&part.typed_over, shown) {
-                part.typed_over = Some(TypedOver::new(shown));
-            }
-            part.text_drafts.insert(field, text);
-        }
-        self.windows.redraw(window);
-    }
-
-    /// The input method has `composing` open in a field of the settings page of `window`.
-    pub(super) fn compose_setting(&mut self, window: WindowId, composing: Option<(SettingsTextField, String)>) {
-        if let Some(part) = self.own::<SettingsScope>().window(window) {
-            part.composing = composing;
-        }
-        self.windows.redraw(window);
-    }
-
     /// Hands an edit of `window` to the writer, which gives it a number. The window shows what became of it once
     /// the host has absorbed that.
     fn write_setting(&mut self, window: WindowId, edit: SettingsEdit) -> Result<u64, HostError> {
-        let shown = self.windows.get(&window).ok_or(HostError::UnknownWindow)?.presented.as_ref();
-        // The window edits what it showed; one that showed none yet edits the current value.
-        let shown = shown.and_then(|presented| presented.settings.clone());
-        let base = shown.or_else(|| self.settings.shared_snapshot().ui.clone());
+        let job = self.own::<SettingsScope>().edit_of(window, edit)?;
         self.kernel.count_work();
-        Ok(self.own::<SettingsScope>().writer.submit(WriteJob { window, base, edit }))
+        Ok(self.settings.writer.submit(job))
     }
 
     /// The model new chats start on is `reference` from now on; empty: the one the platform recommends.
@@ -403,18 +605,6 @@ impl HostCore {
         let ready = self.settings.writer.drain();
         self.absorb(ready);
         Ok(())
-    }
-
-    /// Takes what `window` composes in a field of the settings, unless that is the field `now` typed in.
-    pub(super) fn leave_setting(
-        &mut self,
-        window: WindowId,
-        now: Option<SettingsTextField>,
-    ) -> Option<(SettingsTextField, String)> {
-        let mut own = self.own::<SettingsScope>();
-        let left = own.window(window)?.composing.take_if(|(field, _)| now != Some(*field))?;
-        self.windows.redraw(window);
-        Some(left)
     }
 
     /// The text of `field` in the settings of `window`, when the field takes typing now.
@@ -448,28 +638,6 @@ impl HostCore {
         }
     }
 
-    /// Switches `window` to the other of light and dark for now. A scheme picked here before and still on
-    /// its way to the disk does not end this later switch.
-    pub(super) fn switch_scheme(&mut self, window: WindowId) -> Result<(), HostError> {
-        let saved = self.settings.shared_snapshot().ui.as_ref().map(|ui| ui.value.appearance.color_scheme);
-        let state = self.windows.get_mut(&window).ok_or(HostError::UnknownWindow)?;
-        state.switch_scheme(saved);
-        if let Some(part) = self.own::<SettingsScope>().window(window) {
-            part.scheme_edit = None;
-        }
-        self.windows.redraw(window);
-        Ok(())
-    }
-
-    /// `opened` has the scheme that could not be saved in `window` too.
-    pub(super) fn keep_unsaved_scheme(&mut self, window: WindowId, opened: WindowId) {
-        let mut own = self.own::<SettingsScope>();
-        let unsaved = own.window(window).and_then(|part| part.unsaved_scheme);
-        if let Some(part) = own.window(opened) {
-            part.unsaved_scheme = unsaved;
-        }
-    }
-
     // ── the writer and the memory ────────────────────────────────────────────────────────────
 
     /// Queues a memory job of this host's scope.
@@ -479,50 +647,12 @@ impl HostCore {
         self.settings.memory.submit(job);
     }
 
-    /// Applies finished memory jobs to the windows they are for. Results of another scope are not
-    /// this host's and are dropped.
+    /// Applies finished memory jobs to the windows they are for.
     fn absorb_memory(&mut self, ready: Vec<MemoryDone>) -> bool {
         if ready.is_empty() {
             return false;
         }
-        for MemoryDone { purpose, seq, scope, saved_text, result } in ready {
-            if scope != self.settings.memory_scope {
-                continue;
-            }
-            let mut own = self.own::<SettingsScope>();
-            match purpose {
-                MemoryPurpose::Observe(only) => {
-                    for window in own.windows() {
-                        if only.is_none_or(|only| only == window)
-                            && let Some(part) = own.window(window)
-                        {
-                            part.memory.observe(result.clone());
-                        }
-                    }
-                }
-                MemoryPurpose::Reload(window) => {
-                    if let Some(part) = own.window(window) {
-                        part.memory.reload(result);
-                    }
-                }
-                MemoryPurpose::Write(window) => {
-                    // Every other window adopts what the write left, whatever the outcome.
-                    let stored = match &result {
-                        Ok(projection) => Some(projection.clone()),
-                        Err(HostError::Memory(MemoryError::RevisionConflict { current })) => Some((**current).clone()),
-                        Err(_) => None,
-                    };
-                    for other in own.windows() {
-                        let Some(part) = own.window(other) else { continue };
-                        if other == window {
-                            part.memory.written(seq, saved_text.as_deref(), result.clone());
-                        } else if let Some(stored) = &stored {
-                            part.memory.observe(Ok(stored.clone()));
-                        }
-                    }
-                }
-            }
-        }
+        self.own::<SettingsScope>().memory_ended(ready);
         self.kernel.redraw();
         true
     }
@@ -534,57 +664,7 @@ impl HostCore {
         }
         let published = self.settings.shared_snapshot();
         let now = self.kernel.clock.monotonic();
-        for WriteDone { window, seq, row, effect } in ready {
-            let mut own = self.own::<SettingsScope>();
-            let Some(part) = own.window(window) else { continue };
-            if let Some(row) = row {
-                let refused = match &effect {
-                    WriteEffect::Refused(reason) => Some(reason.clone()),
-                    WriteEffect::Committed { .. } | WriteEffect::Read => None,
-                };
-                let is_refused = refused.is_some();
-                part.rows.settle(row, seq, refused, now);
-                if is_refused {
-                    continue;
-                }
-            }
-            // The edit that picked the scheme, if this was it.
-            let picked = part.scheme_edit.take_if(|(edit, _)| *edit == seq).map(|(_, picked)| picked);
-            let mut is_saved = false;
-            match effect {
-                WriteEffect::Committed { .. } => {
-                    // An older edit landing after a newer one was refused does not answer for it.
-                    part.refused.committed(seq);
-                    is_saved = picked.is_some();
-                    // The window now shows its own commit; its next edit is based on it.
-                    self.windows.settings_shown(window, &published.ui);
-                }
-                // What is published says how that went.
-                WriteEffect::Read => {}
-                // The page says it beside the control, once: the scheme holds for this window, unsaved.
-                WriteEffect::Refused(_) if published.ui.is_none() && picked.is_some() => {
-                    part.unsaved_scheme = picked;
-                }
-                WriteEffect::Refused(reason) => {
-                    part.scheme_edit = picked.map(|picked| (seq, picked));
-                    part.refused.refused(seq, reason);
-                    continue;
-                }
-            }
-            if is_saved {
-                // One that was not saved is over for every window: they all follow this one.
-                let mut own = self.own::<SettingsScope>();
-                for other in own.windows() {
-                    if let Some(part) = own.window(other) {
-                        part.unsaved_scheme = None;
-                    }
-                }
-            }
-            if picked.is_some() {
-                // The window follows the settings from now on, or its own unsaved pick.
-                self.windows.follow_scheme(window);
-            }
-        }
+        self.own::<SettingsScope>().writes_ended(ready, &published, now);
         self.sync_preference(&published);
         self.kernel.redraw();
         true
@@ -608,20 +688,11 @@ impl HostCore {
     pub(super) fn absorb_settings(&mut self) -> bool {
         let writes = self.settings.writer.drain();
         let written = self.absorb(writes);
-        self.settle_rows();
+        let now = self.kernel.clock.monotonic();
+        self.own::<SettingsScope>().settle_rows(now);
         self.follow_memory();
         let jobs = self.settings.memory.drain();
         self.absorb_memory(jobs) | written
-    }
-
-    /// The rows that said long enough that their change is stored are quiet again.
-    fn settle_rows(&mut self) {
-        let now = self.kernel.clock.monotonic();
-        for window in self.windows.ids() {
-            if self.own::<SettingsScope>().window(window).is_some_and(|part| part.rows.expire(now)) {
-                self.windows.redraw(window);
-            }
-        }
     }
 
     /// [`Self::absorb_settings`], waiting for all of them. Off the frame only.
@@ -653,8 +724,7 @@ impl HostCore {
     /// shows it.
     pub(super) fn settings_cleared(&mut self) {
         self.observe_memory(None);
-        self.settings.writer.capability.reset();
-        if self.windows.values().any(|state| state.parts.settings().section == SettingsSectionTab::Tools) {
+        if self.own::<SettingsScope>().capability_cleared() {
             self.observe_capability();
         }
     }
@@ -664,15 +734,9 @@ impl HostCore {
     /// Reads the capability document in the background; every window takes it when it arrives. A lane
     /// that is full leaves what is shown, and opening the section again asks again.
     pub(super) fn observe_capability(&mut self) {
-        let Some(service) = self.settings.writer.capability.service() else { return };
-        let read = move || -> Settle<SettingsScope> {
-            let found = service.read_document();
-            Box::new(move |own, _, effects| {
-                own.capability_read(found, effects);
-                None
-            })
-        };
-        self.submit(Job::on(LaneName::Host, read).within(&[])).ok();
+        if let Some(read) = self.settings.read_capability() {
+            self.submit(read).ok();
+        }
     }
 
     /// Reads what home has to say of the capability document, which may be mended by now, while `window` is there.
@@ -686,50 +750,15 @@ impl HostCore {
         }
     }
 
-    /// Whether what is stored as the capability document, as last read, has no effect.
-    pub(super) fn is_configuration_broken(&self) -> bool {
-        self.settings.writer.capability.is_broken()
-    }
-
     /// Opens the file of the capability document with the user's editor, for them to mend it.
     pub(super) fn open_configuration(&mut self, window: WindowId) -> Result<(), HostError> {
         let Some(service) = self.settings.writer.capability.service() else { return Ok(()) };
         self.open_own_file(window, service.ports().path().to_owned())
     }
 
-    /// Stores `text` as the capability document, on behalf of `window`. The window keeps its text until
-    /// the save lands; a refused one stays as typed and the page says why.
+    /// Stores `text` as the capability document, on behalf of `window`.
     fn save_capability(&mut self, window: WindowId, text: String) -> Result<(), HostError> {
-        let unread = HostError::Settings(SettingsError::Write(SettingsWriteError::ReadFailed));
-        let desk = &self.settings.writer.capability;
-        if desk.is_saving(window) {
-            // One text at a time: the window keeps what it typed since and saves it after.
-            return Err(TaskSubmitError::QueueFull.into());
-        }
-        let Some(service) = desk.service() else { return Err(unread) };
-        desk.stored()?;
-        self.type_setting(window, SettingsTextField::Capability, text.clone());
-        let mut own = self.own::<SettingsScope>();
-        let part = own.window(window).ok_or(HostError::UnknownWindow)?;
-        let Some(TypedOver { base, clashes }) = &mut part.typed_over else { return Err(unread) };
-        clashes.clear();
-        let base = base.clone();
-        self.settings.writer.capability.begin_save(window, text.clone());
-        let seq = self.settings.writer.number_edit();
-        let save = move || -> Settle<SettingsScope> {
-            let saved = service.replace(&base, &text).map(|_| ());
-            let found = service.read_document();
-            Box::new(move |own, _, effects| {
-                own.capability_saved(window, seq, text, saved);
-                own.capability_read(found, effects);
-                None
-            })
-        };
-        // Whether it landed is not known when the worker ended first: the document is read again.
-        let save = Job::on(LaneName::Host, save).asked_in(window).within(&[]).if_lost(move |own, _, effects| {
-            own.writer.capability.save_ended(window);
-            effects.look_again(SettingsEffect::ReadCapability);
-        });
+        let save = self.own::<SettingsScope>().save_capability(window, text)?;
         let queued = self.submit(save);
         if queued.is_err() {
             self.settings.writer.capability.save_ended(window);
@@ -952,7 +981,7 @@ impl DesktopHost {
                 return Ok(());
             }
             SettingsAction::RecordShortcut(command) => {
-                core.record_shortcut(window, command);
+                core.own::<SettingsScope>().record_shortcut(window, command);
                 return Ok(());
             }
             SettingsAction::SetLanguage(locale) => {
@@ -1459,7 +1488,8 @@ mod tests {
 
     /// Types `text` over the capability document `window` shows.
     fn typed(host: &DesktopHost, window: WindowId, text: &str) {
-        host.core.borrow_mut().type_setting(window, SettingsTextField::Capability, text.to_owned());
+        let mut core = host.core.borrow_mut();
+        core.own::<SettingsScope>().type_setting(window, SettingsTextField::Capability, text.to_owned());
     }
 
     fn capability_text(host: &DesktopHost, window: WindowId) -> Option<String> {
@@ -1921,10 +1951,10 @@ mod tests {
         assert_eq!(switched(&core), None);
 
         // Switched again while the next pick was on its way to the disk: the last thing done holds.
-        core.switch_scheme(window).unwrap();
+        core.own::<SettingsScope>().switch_scheme(window).unwrap();
         let first = switched(&core);
         picked(&mut core, 8, ThemeChoice::Light);
-        core.switch_scheme(window).unwrap();
+        core.own::<SettingsScope>().switch_scheme(window).unwrap();
         let last = switched(&core);
         assert_ne!(last, first);
         saved(&mut core, 8);

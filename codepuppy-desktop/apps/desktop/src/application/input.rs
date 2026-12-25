@@ -318,7 +318,7 @@ impl DesktopHost {
             self.set_memory_draft(window, &text).ok();
             return;
         }
-        self.core.borrow_mut().type_setting(window, field, text);
+        self.core.borrow_mut().own::<SettingsScope>().type_setting(window, field, text);
     }
 
     /// The page text field `focused` names in `window`, with its current text.
@@ -403,7 +403,7 @@ impl DesktopHost {
             core.append_draft(&key, &text).ok();
             return false;
         }
-        if let Some((field, text)) = core.leave_setting(window, setting) {
+        if let Some((field, text)) = core.own::<SettingsScope>().leave_setting(window, setting) {
             let current = core.setting_text(window, field);
             drop(core);
             if let Some(current) = current {
@@ -501,7 +501,7 @@ impl DesktopHost {
             let Some(composing) = composing else { return false };
             let mut core = self.core.borrow_mut();
             core.drop_composition(window);
-            core.compose_setting(window, composing);
+            core.own::<SettingsScope>().compose_setting(window, composing);
             drop(core);
             if let Ime::Commit(text) = event {
                 self.edit_settings_field(window, field, current + text);

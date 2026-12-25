@@ -2221,6 +2221,10 @@ impl EngineActivatorPort for ManagedEngineActivator {
         self.hand_over_user_config(live_packages(&self.layout).skills, builtin).unwrap_or(HandOver::Failed)
     }
 
+    fn has_earlier_configuration(&self, _: EngineInstanceId) -> bool {
+        self.user_config.is_written_since()
+    }
+
     /// The engine reads the platform's credential for every call. The keys of the providers it reads
     /// as it loads the configuration of a folder, and keeps them with it: those it is handed later
     /// reach the folders it opens from then on, and the others only in an engine started anew. Its

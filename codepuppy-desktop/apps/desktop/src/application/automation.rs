@@ -608,7 +608,7 @@ impl HostCore {
     /// Hands the next turn of the schedule to the background, when there is something to do.
     fn poll_schedule(&mut self, woke: bool) -> bool {
         // What is due is the business of the one process of the data root.
-        let Some(owner) = self.root_ownership() else { return false };
+        let Some(owner) = self.kernel.root_ownership() else { return false };
         let Some((turn, need)) = self.automation.view.take_turn(self.kernel.clock.as_ref(), woke) else { return false };
         if need == ScheduleNeed::Zone {
             let mut look = AutomationJob::unasked(AutomationHost::read_zone);
@@ -892,7 +892,7 @@ impl DesktopHost {
     /// of its data root starts none.
     pub fn tick_automations(&self) -> Result<usize, HostError> {
         let mut core = self.core.borrow_mut();
-        let Some(owner) = core.root_ownership() else { return Ok(0) };
+        let Some(owner) = core.kernel.root_ownership() else { return Ok(0) };
         Ok(core.automation_inline(|host, ids, clock| host.tick(&owner, ids, clock))?)
     }
 

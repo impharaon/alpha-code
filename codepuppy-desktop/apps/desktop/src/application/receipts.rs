@@ -14,6 +14,9 @@
 //! A job that was accepted always ends: with its receipt, or as lost when its worker ended first or did not
 //! return before the application quit. What being lost means is the use case's to say ([`Job::if_lost`]),
 //! and so is what it means that nothing of it was begun ([`Job::if_not_begun`]).
+//!
+//! Handing a job over is the host's: the kernel has the lanes, the start what goes ahead of it, and what it is good
+//! for is of the account, the engine and the window it was asked under.
 
 use super::use_cases::{HostEffect, HostReceipt, Own, UseCase};
 use super::*;
@@ -306,7 +309,7 @@ impl HostCore {
     fn queue_work(&mut self, job: HostWork, is_next: bool) -> Result<(), (TaskSubmitError, Option<HostReceipt>)> {
         let (lane, has_kept_place) = (job.lane, job.has_kept_place);
         let (ticket, work) = self.ticketed(job, is_next);
-        let to = self.lane(lane);
+        let to = self.kernel.lane(lane);
         let queued = if has_kept_place { to.submit_kept(ticket, work) } else { to.submit(ticket, work) };
         queued.map_err(|refused| (refused.reason, refused.meta.lost))
     }
@@ -630,9 +633,9 @@ mod tests {
             if is_gone {
                 core.account.set_epoch(AccountEpoch::new(9));
             }
-            let ended = core.lane(LaneName::Files).finish();
+            let ended = core.kernel.lane(LaneName::Files).finish();
             core.absorb_jobs(ended);
-            assert_eq!(core.lane(LaneName::Host).pending(), taken, "gone: {is_gone}, look: {is_look}");
+            assert_eq!(core.kernel.lane(LaneName::Host).pending(), taken, "gone: {is_gone}, look: {is_look}");
         }
     }
 
@@ -652,11 +655,11 @@ mod tests {
         let mut core = host.core.borrow_mut();
         let release = core.hold_lane(LaneName::Cloud);
         core.submit(first).unwrap();
-        let ended = core.lane(LaneName::Files).finish();
+        let ended = core.kernel.lane(LaneName::Files).finish();
         core.absorb_jobs(ended);
         account.forget_all_credentials();
         drop(release);
-        let ended = core.lane(LaneName::Cloud).finish();
+        let ended = core.kernel.lane(LaneName::Cloud).finish();
         core.absorb_jobs(ended);
         assert_eq!(notes.take(), ["next lost Current"], "it began for an account that has gone");
     }

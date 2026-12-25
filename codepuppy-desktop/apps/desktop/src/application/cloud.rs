@@ -3266,7 +3266,7 @@ mod tests {
         host.conversation_action(window, ConversationAction::Send).unwrap();
         {
             let mut core = host.core.borrow_mut();
-            let ended = core.lane(LaneName::Prompt).finish();
+            let ended = core.kernel.lane(LaneName::Prompt).finish();
             assert!(core.absorb_jobs(ended));
         }
         let prompt = engine.0.lock().unwrap()[0].clone();

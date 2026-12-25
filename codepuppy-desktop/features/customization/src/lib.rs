@@ -262,6 +262,8 @@ pub struct ViewProps {
     pub import_path: String,
     /// The options of the selected entry's package.
     pub options: Vec<OptionRow>,
+    /// The forms of its abilities that run in the cloud.
+    pub cloud_tasks: Vec<cloud_task::CloudTaskView>,
     pub quarantine: QuarantineBannerView,
     /// The open project whose own extensions wait for the user's trust.
     pub project_trust: Option<ProjectId>,
@@ -312,6 +314,8 @@ pub enum FeatureAction {
     /// Not now: asked again when something changes about the skill.
     PutOffSkill(SkillRef),
     DismissUnserved,
+    /// A press on the form of a task in the cloud.
+    Task(cloud_task::CloudTaskAction),
 }
 
 /// What the detail pane needs of an installed entry, whichever channel it comes from.
@@ -625,6 +629,7 @@ pub fn view(props: &ViewProps) -> Node {
     if let Some(entry) = selected(props) {
         children.push(detail(props.channel, &entry));
         children.extend(options::node(&props.options));
+        children.extend(cloud_task::forms(&props.cloud_tasks));
     }
     children.extend(catalog(&props.catalog));
     Node::Column { key: "customization/root", children }
@@ -651,7 +656,9 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
             let allows = index % SKILL_BUTTONS.len() == 0;
             Some(if allows { FeatureAction::AllowSkill(skill) } else { FeatureAction::PutOffSkill(skill) })
         }
-        UiIntent::Choose { .. } => options::intent_action(props, selected(props)?.item, intent),
+        UiIntent::Choose { .. } => cloud_task::action(&props.cloud_tasks, intent)
+            .map(FeatureAction::Task)
+            .or_else(|| options::intent_action(props, selected(props)?.item, intent)),
         UiIntent::Placed { .. } | UiIntent::Terminal { .. } | UiIntent::Diff { .. } => None,
         UiIntent::Command(IMPORT_COMMAND) => (!props.import_path.trim().is_empty()).then_some(FeatureAction::Import),
         UiIntent::Command(CONFIRM_INSTALL_COMMAND) => {

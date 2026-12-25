@@ -10,16 +10,16 @@ use codepuppy_automation::{
     AutomationTask, CLOUD_ZONE, CloudJobState, CloudPlace, CloudRun, GONE, ScheduleSpec, TaskEdit, TaskOptions,
     cloud_cron,
 };
-use codepuppy_cloud::delivery::MadeFile;
 use codepuppy_cloud::schedules::{FiredJob, KeptSchedule, ScheduleForm};
 use codepuppy_cloud::{CloudFailure, DomainError as CloudError};
 use codepuppy_contracts::entities::{AutomationId, CloudJobId, CloudScheduleId};
 use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_extensions::encoding::format_iso_utc;
 use codepuppy_platform::network::cloud::output::ProjectFolder;
-use codepuppy_platform::network::cloud::runs::{NewFile, RunFolder};
+use codepuppy_platform::network::cloud::runs::RunFolder;
 
 use super::*;
+use crate::application::cloud::runs::{SavedFiles, save_listed};
 
 /// Characters the cloud takes for a name.
 const NAME_CHARS: usize = 64;
@@ -170,29 +170,7 @@ fn save_files(desk: &CloudDesk, run: CloudRun) -> CloudRun {
     let project = run.project.as_ref().and_then(|project| ProjectFolder::open(Path::new(project.as_str())).ok());
     let now = format_iso_utc(desk.clock.now_utc());
     let mut folder = project.and_then(|project| RunFolder::open(project, run.job.as_str(), now).ok());
-    let (mut files, mut missing, mut awaits_files) = (Vec::new(), 0, false);
-    for MadeFile { name, descriptor, artifact } in &listed {
-        let (Some(folder), Some(artifact)) = (&mut folder, artifact) else {
-            missing += 1;
-            continue;
-        };
-        if let Some(path) = folder.saved(artifact.id()) {
-            files.push(path);
-            continue;
-        }
-        match desk.file(artifact) {
-            Ok(bytes) => match folder.save(NewFile { name, id: artifact.id(), descriptor, bytes: &bytes }) {
-                Ok(path) => files.push(path),
-                Err(_) => missing += 1,
-            },
-            Err(CloudError::Refused(CloudFailure::NotFound | CloudFailure::InvalidRequest { .. })) => missing += 1,
-            Err(CloudError::ContractIncompatible) => missing += 1,
-            Err(_) => {
-                awaits_files = true;
-                break;
-            }
-        }
-    }
+    let SavedFiles { paths: files, missing, awaits: awaits_files } = save_listed(desk, folder.as_mut(), &listed);
     CloudRun { state: CloudJobState::Completed, files, missing, awaits_files, ..run }
 }
 

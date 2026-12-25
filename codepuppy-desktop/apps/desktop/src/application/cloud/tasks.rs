@@ -1,0 +1,559 @@
+//! The forms that start a task in the cloud: what a window filled in, the folder it chose for the results and
+//! which task came of it. How far that task is, the ledger of the runs says ([`super::runs`]).
+//!
+//! What the platform says of an account before a task is sent is a hint: it is asked for once a form is
+//! shown, and again when a task was sent or the form comes back after a while.
+
+use std::path::PathBuf;
+
+use codepuppy_cloud::{EnvelopeRefusal, RunActivity, Stopping, TaskAdmission, TaskControl, TaskForm, TaskOrder};
+use codepuppy_contracts::system::SystemFailure;
+use codepuppy_platform::directory_identity;
+use codepuppy_ui::{ChoiceLabel, I18nCatalog, Message};
+use feature_account::WebPage;
+use feature_customization::cloud_task::{
+    CloudTaskAction, CloudTaskFailure, CloudTaskGate, CloudTaskView, CloudTaskWay, cloud_task_field,
+};
+
+use super::runs::{Made, Stop};
+use super::*;
+use crate::bindings::cloud_task as binding;
+use crate::shell::SystemAsk;
+use crate::windows::PageTextField;
+
+/// How long an answer about the account counts for a form that comes back.
+const ADMISSION_NANOS: u64 = 30_000_000_000;
+
+/// One ability of the catalog that runs in the cloud.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct TaskKey {
+    package: String,
+    entry: String,
+}
+
+/// The form of an ability as a page shows it.
+pub(super) struct ShownTask {
+    pub(super) key: TaskKey,
+    pub(super) form: TaskForm,
+}
+
+/// What the platform said of one kind of work.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Said {
+    /// It was asked, or is about to be.
+    #[default]
+    Asked,
+    Told(TaskAdmission),
+    /// It does not know the account.
+    SignedOut,
+    /// It does not take this kind of work, with its code.
+    Refused(String),
+    /// It gave no answer.
+    Nothing,
+}
+
+/// What the platform says of one kind of work for one account.
+pub(crate) struct Admission {
+    epoch: AccountEpoch,
+    pub(crate) said: Said,
+    /// What it last said of the account, which is shown while a task is on its way.
+    pub(crate) last: Option<TaskAdmission>,
+    /// When it answered.
+    at: MonotonicInstant,
+    is_due: bool,
+    is_asked: bool,
+}
+
+/// How far the form is itself. What the cloud says of its task is not kept here.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum TaskStep {
+    #[default]
+    Open,
+    /// The user chooses the folder for the results of this `task`.
+    Choosing { task: Vec<u8>, kind: String },
+    /// The task is on its way.
+    Sending,
+    /// The cloud took the task under this request of the account `epoch`.
+    Sent { request: RequestId, epoch: AccountEpoch },
+}
+
+/// What a window has in one form.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TaskPage {
+    /// What was filled in, by field.
+    pub(crate) typed: BTreeMap<String, String>,
+    pub(crate) step: TaskStep,
+    pub(crate) failure: Option<CloudTaskFailure>,
+    /// The task itself was refused. What the platform said before it counts again after the next change.
+    pub(crate) is_quiet: bool,
+    pub(crate) is_copied: bool,
+}
+
+/// What a window has of the cloud.
+#[derive(Default)]
+pub(crate) struct CloudWindow {
+    tasks: BTreeMap<TaskKey, TaskPage>,
+    /// The kinds of work whose forms it showed as it was last looked at.
+    shown: BTreeSet<String>,
+}
+
+impl WindowPart for CloudWindow {
+    fn take_back(&mut self, left: Self, _: bool) {
+        for (key, mut page) in left.tasks {
+            // Nobody heard meanwhile what came of it. The ledger knows, and a task is started once.
+            if matches!(page.step, TaskStep::Choosing { .. } | TaskStep::Sending) {
+                page.step = TaskStep::Open;
+            }
+            self.tasks.entry(key).or_insert(page);
+        }
+    }
+}
+
+fn trouble(words: Message, way: Option<CloudTaskWay>) -> CloudTaskFailure {
+    CloudTaskFailure { words: words.into(), way }
+}
+
+/// What a code of the platform means for whoever wants a task (`cloud-failure-copy.ts`).
+pub(crate) fn trouble_of(code: &str) -> Option<CloudTaskFailure> {
+    let (words, way) = match code {
+        "not-authenticated" | "unauthorized" => (Message::CloudTaskSignInFirst, Some(CloudTaskWay::SignIn)),
+        "account_allowance_exhausted" => (Message::CloudTaskAllowance, Some(CloudTaskWay::PayOver)),
+        "account_wallet_insufficient" => (Message::CloudTaskWallet, Some(CloudTaskWay::TopUp)),
+        "account_suspended" => (Message::CloudTaskSuspended, None),
+        "pipeline_kind_retired" => (Message::CloudTaskRetired, None),
+        "pipeline_input_invalid" | "unknown_pipeline_kind" => (Message::CloudTaskChanged, None),
+        _ => return None,
+    };
+    Some(trouble(words, way))
+}
+
+/// Why the platform did not take a request.
+fn refused(failure: &CloudFailure) -> CloudTaskFailure {
+    let known = match failure {
+        CloudFailure::Unauthorized => trouble_of("unauthorized"),
+        CloudFailure::PaymentRequired { code } | CloudFailure::InvalidRequest { code } => {
+            code.as_deref().and_then(trouble_of)
+        }
+        _ => None,
+    };
+    known.unwrap_or_else(|| trouble(Message::CloudTaskRefused, None))
+}
+
+/// What came of a task that was to be sent.
+enum Sent {
+    Taken(RequestId),
+    Failed(CloudTaskFailure),
+    /// Its account has left: nobody is there to be told.
+    Left,
+    Error(CloudError),
+}
+
+fn sent(outcome: Result<DispatchOutcome, CloudError>, catalog: &I18nCatalog) -> Sent {
+    Sent::Failed(match outcome {
+        Ok(DispatchOutcome::Accepted { request_id, .. }) => return Sent::Taken(request_id),
+        Ok(DispatchOutcome::Refused { failure, .. }) => refused(&failure),
+        Ok(DispatchOutcome::NotReceived { .. }) => trouble(Message::CloudTaskUnreachable, None),
+        Ok(DispatchOutcome::DiscardedStaleEpoch { .. }) | Err(CloudError::StaleEpoch) => return Sent::Left,
+        Ok(_) => trouble(Message::CloudTaskUnknownSend, None),
+        Err(CloudError::Envelope(EnvelopeRefusal::TooLarge { .. }) | CloudError::Payload(_)) => {
+            trouble(Message::CloudTaskTooLarge, None)
+        }
+        Err(CloudError::Envelope(EnvelopeRefusal::Secrets { first, .. })) => {
+            let words = catalog.filled(Message::CloudTaskSecrets, &first.field);
+            CloudTaskFailure { words: ChoiceLabel::Text(words), way: None }
+        }
+        Err(error) => return Sent::Error(error),
+    })
+}
+
+fn asked_of(outcome: Result<DispatchOutcome, CloudError>) -> Said {
+    match outcome {
+        Ok(DispatchOutcome::Answered { body, .. }) => TaskAdmission::decode(&body).map_or(Said::Nothing, Said::Told),
+        Ok(DispatchOutcome::Refused { failure: CloudFailure::Unauthorized, .. }) => Said::SignedOut,
+        Ok(DispatchOutcome::Refused { failure: CloudFailure::InvalidRequest { code: Some(code) }, .. })
+            if matches!(code.as_str(), "pipeline_kind_retired" | "unknown_pipeline_kind") =>
+        {
+            Said::Refused(code)
+        }
+        _ => Said::Nothing,
+    }
+}
+
+impl CloudScope {
+    /// What the platform says of `kind` for the account `epoch`.
+    pub(super) fn admission(&self, kind: &str, epoch: AccountEpoch) -> Option<&Admission> {
+        self.admissions.get(kind).filter(|known| known.epoch == epoch)
+    }
+
+    /// The account did something that changes what it may do: it is asked about again where a form shows it.
+    pub(super) fn admissions_are_old(&mut self) {
+        self.admissions.values_mut().for_each(|known| known.is_due = true);
+    }
+}
+
+impl HostCore {
+    /// The forms the abilities page of `window` shows, in their order. The one that checks code takes it from
+    /// a project and has no fields.
+    pub(super) fn shown_tasks(&self, window: WindowId) -> Vec<ShownTask> {
+        let state = self.windows.get(&window).filter(|state| state.shows(Surface::Customization));
+        let Some(selected) = state.and_then(|state| state.parts.extensions().selected()) else { return Vec::new() };
+        let view = self.extensions.view();
+        let installed = view
+            .packages
+            .iter()
+            .find(|row| (&row.package.key.id, &row.package.key.scope) == (&selected.id, &selected.scope));
+        let offered = || view.catalog.iter().find(|offer| offer.definition.id == selected.id);
+        let entries = installed.map(|row| &row.cloud).or_else(|| Some(&offered()?.definition.cloud));
+        let package = selected.id.as_str();
+        let shown = entries.into_iter().flatten().filter_map(|entry| {
+            let form = TaskForm::of(entry).filter(|form| form.kind != codepuppy_cloud::tasks::CODE_REVIEW)?;
+            let key = TaskKey { package: package.to_owned(), entry: entry.get("id")?.as_str()?.to_owned() };
+            Some(ShownTask { key, form })
+        });
+        shown.collect()
+    }
+
+    /// Whether the account may send a task now. A credential that ran out is renewed as the task is sent.
+    fn task_gate(&self) -> CloudTaskGate {
+        if self.cloud.host.access(self.account.epoch()).state == CloudAccessState::Ready {
+            return CloudTaskGate::Ready;
+        }
+        let is_in = self.cloud.host.account.as_ref().is_some_and(|(service, _)| {
+            let snapshot = service.snapshot();
+            snapshot.epoch == self.account.epoch() && snapshot.auth_state == codepuppy_account::AuthState::SignedIn
+        });
+        match (is_in, self.cloud.host.is_unread()) {
+            (false, _) => CloudTaskGate::SignedOut,
+            (true, true) => CloudTaskGate::Recovering,
+            (true, false) => CloudTaskGate::Ready,
+        }
+    }
+
+    /// The forms of [`Self::shown_tasks`] as the page draws them.
+    pub(in crate::application) fn cloud_task_views(&self, window: WindowId) -> Vec<CloudTaskView> {
+        let Some(state) = self.windows.get(&window) else { return Vec::new() };
+        let shown = self.shown_tasks(window);
+        let (epoch, gate, blank) = (self.account.epoch(), self.task_gate(), TaskPage::default());
+        let runs = self.cloud.host.read().filter(|_| !shown.is_empty()).map(|jobs| jobs.activity(epoch));
+        let runs = runs.unwrap_or_default();
+        let is_one = shown.len() == 1;
+        let view = |ShownTask { key, form }: &ShownTask| {
+            let page = state.parts.cloud().tasks.get(key).unwrap_or(&blank);
+            let run = match &page.step {
+                TaskStep::Sent { request, epoch: own } if *own == epoch => {
+                    runs.iter().find(|run| run.request_id == *request)
+                }
+                _ => None,
+            };
+            let job = run.and_then(|run| run.job.as_ref());
+            binding::view(
+                &binding::Shown {
+                    form,
+                    page,
+                    gate,
+                    admission: self.cloud.admission(&form.kind, epoch),
+                    run,
+                    made: job.and_then(|job| self.cloud.made(job)),
+                    stop: job.map_or(Stop::No, |job| self.cloud.stop_of(job)),
+                    is_named: !is_one,
+                },
+                &I18nCatalog::new(self.kernel.locale),
+            )
+        };
+        shown.iter().map(view).collect()
+    }
+
+    /// The form that has the field at `index` of the page, with that field.
+    fn task_field(&self, window: WindowId, index: usize) -> Option<(TaskKey, codepuppy_cloud::TaskField)> {
+        let shown = self.shown_tasks(window).into_iter();
+        let mut fields =
+            shown.flat_map(|ShownTask { key, form }| form.fields.into_iter().map(move |field| (key.clone(), field)));
+        fields.nth(index)
+    }
+
+    /// The text field keyed `key` of a form `window` shows, with what is in it.
+    pub(in crate::application) fn cloud_task_text(
+        &self,
+        window: WindowId,
+        key: &str,
+    ) -> Option<(PageTextField, String)> {
+        let index = cloud_task_field(key)?;
+        let (task, field) = self.task_field(window, index)?;
+        let TaskControl::Text { is_long, .. } = field.control else { return None };
+        let page = self.windows.get(&window)?.parts.cloud().tasks.get(&task);
+        let text = page.and_then(|page| page.typed.get(&field.name)).cloned().unwrap_or_default();
+        Some((PageTextField::CloudTask { field: index, is_long }, text))
+    }
+
+    /// Changes what `window` has in the form `key`; `None` when it is closed.
+    fn on_task<T>(&mut self, window: WindowId, key: &TaskKey, change: impl FnOnce(&mut TaskPage) -> T) -> Option<T> {
+        let mut own = self.own::<CloudScope>();
+        own.window(window).map(|part| change(part.tasks.entry(key.clone()).or_default()))
+    }
+
+    /// Puts `text` in the field at `index` of the page of `window`.
+    pub(in crate::application) fn type_in_task(&mut self, window: WindowId, index: usize, text: String) {
+        if let Some((key, field)) = self.task_field(window, index) {
+            self.fill_in_task(window, &key, field.name, Some(text));
+        }
+    }
+
+    fn fill_in_task(&mut self, window: WindowId, key: &TaskKey, field: String, value: Option<String>) {
+        self.on_task(window, key, |page| {
+            match value {
+                Some(value) => page.typed.insert(field, value),
+                None => page.typed.remove(&field),
+            };
+            page.is_quiet = false;
+        });
+        self.windows.redraw(window);
+    }
+
+    /// Asks for the folder of the results of the task at `index`, and sends it then.
+    fn begin_task(&mut self, window: WindowId, index: usize) -> Result<(), HostError> {
+        let shown = self.shown_tasks(window).into_iter().nth(index);
+        let Some(ShownTask { key, form }) = shown.filter(|_| self.task_gate() == CloudTaskGate::Ready) else {
+            return Ok(());
+        };
+        let runs = self.cloud.host.read().map(|jobs| jobs.activity(self.account.epoch())).unwrap_or_default();
+        let is_begun = self.on_task(window, &key, |page| {
+            let is_busy = match &page.step {
+                TaskStep::Open => false,
+                TaskStep::Choosing { .. } | TaskStep::Sending => true,
+                TaskStep::Sent { request, .. } => {
+                    runs.iter().any(|run| run.request_id == *request && !binding::is_over(run))
+                }
+            };
+            let Some(task) = form.compose(&page.typed).filter(|_| !is_busy) else { return false };
+            let typed = std::mem::take(&mut page.typed);
+            *page =
+                TaskPage { typed, step: TaskStep::Choosing { task, kind: form.kind.clone() }, ..TaskPage::default() };
+            true
+        });
+        if is_begun == Some(true) {
+            self.windows.ask_system(window, SystemAsk::TaskFolder(key));
+        }
+        Ok(())
+    }
+
+    /// The folder for the results of the task `key` was chosen, or none was.
+    fn send_task(&mut self, window: WindowId, key: TaskKey, folder: Option<PathBuf>) -> Result<(), HostError> {
+        let step = self.on_task(window, &key, |page| std::mem::take(&mut page.step));
+        let (Some(TaskStep::Choosing { task, kind }), Some(folder)) = (step, folder) else { return Ok(()) };
+        let (desk, epoch) = (self.cloud_desk()?, self.account.epoch());
+        let catalog = I18nCatalog::new(self.kernel.locale);
+        let work = move |desk: &CloudDesk| {
+            let real = directory_identity(&folder).ok().map(|real| real.canonical);
+            let real = real.and_then(|real| CanonicalDirectory::new(real.to_str()?).ok());
+            let Some(folder) = real else {
+                return Sent::Failed(trouble(Message::CloudTaskNoFolder, None));
+            };
+            let order = TaskOrder { kind: Some(kind), folder, session: None };
+            let call = CloudToolCall { order: Some(order), ..CloudToolCall::new(FirstPartyCloudTool::Dispatch, task) };
+            sent(desk.send(&call), &catalog)
+        };
+        let (own_key, lost_key) = (key.clone(), key.clone());
+        let settle = move |own: &mut Own<'_, CloudScope>, effects: &mut Effects, came: Sent| {
+            own.admissions_are_old();
+            effects.look_again(CloudEffect::FollowTasks);
+            let page = own.window(window).and_then(|part| part.tasks.get_mut(&own_key))?;
+            if page.step != TaskStep::Sending {
+                return None;
+            }
+            let (step, failure, error) = match came {
+                Sent::Taken(request) => (TaskStep::Sent { request, epoch }, None, None),
+                Sent::Failed(failure) => (TaskStep::Open, Some(failure), None),
+                Sent::Left => (TaskStep::Open, None, None),
+                Sent::Error(error) => (TaskStep::Open, None, Some(error.into())),
+            };
+            (page.step, page.is_quiet, page.failure) = (step, failure.is_some(), failure);
+            error
+        };
+        let job = cloud_job(Some(window), desk, work, settle).within(&[Scope::Account]);
+        let job = job.if_lost(move |own, standing, effects| {
+            effects.look_again(CloudEffect::FollowTasks);
+            let Some(page) = own.window(window).and_then(|part| part.tasks.get_mut(&lost_key)) else { return };
+            // It may have left. The ledger keeps it, and pressed again it is asked for under its key.
+            let failure = standing.is_current().then(|| trouble(Message::CloudTaskUnknownSend, None));
+            (page.step, page.failure) = (TaskStep::Open, failure);
+        });
+        self.submit(job)?;
+        self.on_task(window, &key, |page| page.step = TaskStep::Sending);
+        Ok(())
+    }
+
+    /// Asks the platform about the kinds of work whose forms are shown. Returns whether it asked.
+    pub(super) fn ask_admissions(&mut self) -> bool {
+        let (epoch, now) = (self.account.epoch(), self.cloud.host.clock.monotonic());
+        self.cloud.admissions.retain(|_, known| known.epoch == epoch);
+        let is_ready = self.task_gate() == CloudTaskGate::Ready;
+        for window in self.windows.ids() {
+            let shown = if is_ready { self.shown_tasks(window) } else { Vec::new() };
+            let shown: BTreeSet<_> = shown.into_iter().map(|shown| shown.form.kind).collect();
+            let mut own = self.own::<CloudScope>();
+            let before = own.window(window).map(|part| std::mem::replace(&mut part.shown, shown.clone()));
+            let before = before.unwrap_or_default();
+            for kind in shown {
+                let is_new = !before.contains(&kind);
+                let known = self.cloud.admissions.entry(kind).or_insert_with(|| Admission {
+                    epoch,
+                    said: Said::Asked,
+                    last: None,
+                    at: now,
+                    is_due: true,
+                    is_asked: false,
+                });
+                known.is_due |= is_new && now.saturating_elapsed_since(known.at) > ADMISSION_NANOS;
+            }
+        }
+        let is_shown = |kind: &String| self.windows.values().any(|state| state.parts.cloud().shown.contains(kind));
+        let due =
+            self.cloud.admissions.iter().filter(|(kind, known)| known.is_due && !known.is_asked && is_shown(kind));
+        let due: Vec<String> = due.map(|(kind, _)| kind.clone()).collect();
+        due.into_iter().fold(false, |any, kind| self.ask_admission(kind, epoch) | any)
+    }
+
+    fn ask_admission(&mut self, kind: String, epoch: AccountEpoch) -> bool {
+        let Ok(desk) = self.free_cloud_desk() else { return false };
+        let call = CloudToolCall {
+            task: Some(kind.clone()),
+            ..CloudToolCall::new(FirstPartyCloudTool::AccountStatus, Vec::new())
+        };
+        let (answered, lost) = (kind.clone(), kind.clone());
+        let job = cloud_job(
+            None,
+            desk,
+            move |desk| (asked_of(desk.send(&call)), desk.clock.monotonic()),
+            move |own: &mut Own<'_, CloudScope>, _, (said, at)| {
+                let known = own.admissions.get_mut(&answered).filter(|known| known.epoch == epoch)?;
+                if let Said::Told(admission) = &said {
+                    known.last = Some(admission.clone());
+                }
+                (known.said, known.at, known.is_asked) = (said, at, false);
+                None
+            },
+        );
+        let job = job.within(&[Scope::Account]).lost_untold().if_lost(move |own, _, _| {
+            if let Some(known) = own.admissions.get_mut(&lost).filter(|known| known.epoch == epoch) {
+                (known.said, known.is_asked) = (Said::Nothing, false);
+            }
+        });
+        if self.submit(job).is_err() {
+            return false;
+        }
+        if let Some(known) = self.cloud.admissions.get_mut(&kind) {
+            (known.said, known.is_due, known.is_asked) = (Said::Asked, false, true);
+        }
+        true
+    }
+
+    /// The task the form at `index` of `window` sent.
+    fn task_run(&self, window: WindowId, index: usize) -> Option<(TaskKey, RunActivity)> {
+        let ShownTask { key, .. } = self.shown_tasks(window).into_iter().nth(index)?;
+        let page = self.windows.get(&window)?.parts.cloud().tasks.get(&key)?;
+        let TaskStep::Sent { request, epoch } = &page.step else { return None };
+        let runs = self.cloud.host.read()?.activity(*epoch);
+        let run = runs.into_iter().find(|run| run.request_id == *request)?;
+        (*epoch == self.account.epoch()).then_some((key, run))
+    }
+
+    /// Has the cloud stop the task of the form at `index`. The form says why it could not.
+    fn cancel_task(&mut self, window: WindowId, index: usize) -> Result<(), HostError> {
+        let Some((key, run)) = self.task_run(window, index) else { return Ok(()) };
+        let Some(job) = run.job else { return Ok(()) };
+        self.on_task(window, &key, |page| page.failure = None);
+        self.stop_job(Some(window), job, move |own, _, came| {
+            let failure = match came {
+                Stopping::Accepted => return,
+                Stopping::Ended => trouble(Message::CloudTaskCancelRejected, None),
+                Stopping::Unknown => trouble(Message::CloudTaskUnknownCancel, None),
+                Stopping::Refused(failure) => refused(&failure),
+            };
+            if let Some(page) = own.window(window).and_then(|part| part.tasks.get_mut(&key)) {
+                page.failure = Some(failure);
+            }
+        })
+    }
+
+    /// What the task of the form at `index` made, as long as it is there.
+    fn task_made(&self, window: WindowId, index: usize) -> Option<(TaskKey, &Made)> {
+        let (key, run) = self.task_run(window, index)?;
+        Some((key, self.cloud.made(run.job.as_ref()?)?))
+    }
+
+    fn copy_answer(&mut self, window: WindowId, index: usize) {
+        let made = self.task_made(window, index).and_then(|(key, made)| Some((key, made.answer.clone()?)));
+        let Some((key, text)) = made else { return };
+        self.windows.ask_system(window, SystemAsk::Copy { text, is_chat: false });
+        self.on_task(window, &key, |page| page.is_copied = true);
+    }
+
+    fn open_task_file(&mut self, window: WindowId, index: usize, file: usize) -> Result<(), HostError> {
+        let made = self.task_made(window, index);
+        let Some((folder, path)) =
+            made.and_then(|(_, made)| Some((made.folder.clone(), made.files.get(file)?.clone())))
+        else {
+            return Ok(());
+        };
+        self.open_file_of(window, folder, path)
+    }
+}
+
+impl DesktopHost {
+    /// A press on one of the forms the abilities page of `window` shows.
+    pub(in crate::application) fn cloud_task_action(
+        &self,
+        window: WindowId,
+        action: CloudTaskAction,
+    ) -> Result<(), HostError> {
+        if let CloudTaskAction::GoOn { way: CloudTaskWay::SignIn, .. } = action {
+            let edition = self.core.borrow().account.edition().unwrap_or_default();
+            return self.account_action(window, AccountAction::SignIn(edition));
+        }
+        let mut core = self.core.borrow_mut();
+        core.kernel.redraw();
+        match action {
+            CloudTaskAction::Choose { field, option } => {
+                if let Some((key, field)) = core.task_field(window, field)
+                    && let TaskControl::Choice { options, .. } = &field.control
+                {
+                    let value = option.and_then(|option| options.get(option)).map(|(value, _)| value.clone());
+                    core.fill_in_task(window, &key, field.name, value);
+                }
+                Ok(())
+            }
+            CloudTaskAction::Start(task) => core.begin_task(window, task),
+            CloudTaskAction::Cancel(task) => core.cancel_task(window, task),
+            CloudTaskAction::CopyAnswer(task) => {
+                core.copy_answer(window, task);
+                Ok(())
+            }
+            CloudTaskAction::OpenFile { task, file } => core.open_task_file(window, task, file),
+            CloudTaskAction::GoOn { way: CloudTaskWay::TopUp, .. } => core.open_web(window, WebPage::TopUp),
+            CloudTaskAction::GoOn { .. } => core.open_web(window, WebPage::Account),
+        }
+    }
+
+    /// The dialog [`SystemAsk::TaskFolder`] opened in `window` was closed: with a folder, without one, or it
+    /// never came.
+    pub(crate) fn task_folder_chosen(
+        &self,
+        window: WindowId,
+        key: TaskKey,
+        chosen: Result<Option<PathBuf>, SystemFailure>,
+    ) {
+        let mut core = self.core.borrow_mut();
+        let done = match chosen {
+            Ok(folder) => core.send_task(window, key, folder),
+            Err(_) => {
+                let failure = trouble(Message::CloudTaskNoFolder, None);
+                core.on_task(window, &key, |page| (page.step, page.failure) = (TaskStep::Open, Some(failure)));
+                Ok(())
+            }
+        };
+        if let Err(error) = done {
+            core.windows.tell(window, error);
+        }
+        core.kernel.redraw();
+    }
+}

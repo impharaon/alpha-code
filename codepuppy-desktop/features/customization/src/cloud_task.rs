@@ -126,6 +126,8 @@ pub enum CloudTaskCancel {
     Asked,
     /// The cloud stops it.
     Accepted,
+    /// It ended, and what it made is on its way: there is nothing to stop.
+    Over,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -261,8 +263,10 @@ fn beside(index: usize, task: &CloudTaskView) -> Vec<Node> {
         |words: Message| Text::new(format!("cloud-task/{index}:state"), words).size(TextSize::Small).secondary().into();
     match (&task.step, task.gate) {
         (CloudTaskStep::Running { said, cancel }, _) => {
-            if *cancel == CloudTaskCancel::Accepted {
-                return vec![words(Message::CloudTaskCancelling)];
+            match cancel {
+                CloudTaskCancel::Accepted => return vec![words(Message::CloudTaskCancelling)],
+                CloudTaskCancel::Over => return vec![words(*said)],
+                CloudTaskCancel::No | CloudTaskCancel::Asked => {}
             }
             let stop = Button::new(format!("{CANCEL}#{index}"), Message::CloudTaskCancel);
             let stop = stop.busy(*cancel == CloudTaskCancel::Asked).press((CANCEL, index));
@@ -338,6 +342,17 @@ pub fn view(index: usize, first: usize, task: &CloudTaskView) -> Node {
     let form = Stack::column(of("form")).gap(12).children(children);
     let title = task.name.clone().unwrap_or_else(|| Message::CloudTaskTitle.into());
     SettingGroup::new(of("group"), title).bare().children(nodes![form]).into()
+}
+
+/// The forms `tasks`, one after another.
+pub fn forms(tasks: &[CloudTaskView]) -> Vec<Node> {
+    let mut first = 0;
+    let form = |(index, task): (usize, &CloudTaskView)| {
+        let form = view(index, first, task);
+        first += task.fields.len();
+        form
+    };
+    tasks.iter().enumerate().map(form).collect()
 }
 
 /// What `intent` asks of `tasks`, the forms of the page.

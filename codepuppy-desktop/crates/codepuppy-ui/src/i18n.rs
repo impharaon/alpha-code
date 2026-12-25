@@ -996,6 +996,19 @@ messages! {
         zh: "平台现在不接受这项任务，请稍后再试。",
         en: "The platform isn’t accepting this task right now. Try again later."
     }
+    CloudTaskNoFolder = "cloud.task.no-folder" {
+        zh: "没能打开这个文件夹，请重新选择。",
+        en: "This folder could not be opened. Choose another one."
+    }
+    CloudKindResearch = "cloud.kind.research" { zh: "调研", en: "Research" }
+    CloudKindReview = "cloud.kind.review" { zh: "代码审查", en: "Code review" }
+    CloudKindDocs = "cloud.kind.docs" { zh: "写文档", en: "Documentation" }
+    CloudKindReport = "cloud.kind.report" { zh: "生成报告", en: "Report" }
+    CloudKindData = "cloud.kind.data" { zh: "数据分析", en: "Data analysis" }
+    CloudKindBugfix = "cloud.kind.bugfix" { zh: "修复问题", en: "Bug fix" }
+    CloudKindMigration = "cloud.kind.migration" { zh: "代码迁移", en: "Code migration" }
+    CloudKindVideo = "cloud.kind.video" { zh: "视频理解", en: "Video understanding" }
+    CloudKindOther = "cloud.kind.other" { zh: "云端任务", en: "Cloud task" }
     CloudTaskHold = "cloud.task.hold" {
         zh: "预留 ¥{}，按实际用量结算；失败时已产生的费用仍会结算。",
         en: "Reserves ¥{}; you are charged for actual usage. Costs already incurred are still charged if the task fails."
@@ -2051,20 +2064,22 @@ impl I18nCatalog {
         }
     }
 
+    /// All digits of `count`, in groups of three.
+    pub fn grouped(count: u64) -> String {
+        let digits = count.to_string();
+        let groups: Vec<&str> =
+            digits.as_bytes().rchunks(3).rev().filter_map(|of| std::str::from_utf8(of).ok()).collect();
+        groups.join(",")
+    }
+
     /// An amount of what goes to a model or comes from it, short enough to compare.
     pub fn amount(&self, amount: u64) -> String {
-        let grouped = || {
-            let digits = amount.to_string();
-            let groups: Vec<&str> =
-                digits.as_bytes().rchunks(3).rev().filter_map(|of| std::str::from_utf8(of).ok()).collect();
-            groups.join(",")
-        };
         let (unit, name) = match self.locale {
             Locale::ZhCn => (10_000, " 万"),
             Locale::EnUs => (1_000, "k"),
         };
         match amount {
-            0..10_000 => grouped(),
+            0..10_000 => Self::grouped(amount),
             _ if amount >= 100 * unit => format!("{}{name}", (amount + unit / 2) / unit),
             _ => format!("{:.1}{name}", amount as f64 / unit as f64),
         }

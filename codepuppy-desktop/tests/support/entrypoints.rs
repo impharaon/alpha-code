@@ -69,6 +69,10 @@ pub const ACCOUNT_STATUS: &str = include_str!(
     "../../../packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v1/fixtures/producer/account-status.json"
 );
 
+pub const JOB_CANCELLED: &str = include_str!(
+    "../../../packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v1/fixtures/producer/cloud-job-cancel-result.json"
+);
+
 pub const JOB_STATUS: &str = include_str!(
     "../../../packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v1/fixtures/producer/cloud-job-status.json"
 );
@@ -242,6 +246,9 @@ pub struct PlatformState {
     pub models: Vec<String>,
     /// The state of each job by its name, or the result of one that has ended with it.
     pub jobs: BTreeMap<String, Value>,
+    /// The job each dispatch got by the key it came with: it gets the same one again (alpha-platform
+    /// `packages/gateway/src/lib/cloud-core.ts`).
+    pub taken: BTreeMap<String, String>,
     /// What the cloud does by itself, and what becomes of the next changes of that.
     pub schedules: Schedules,
     /// What becomes of the next requests with a line; the ones after them are answered.
@@ -462,7 +469,9 @@ impl Platform {
         if let Some(gate) = gate {
             gate.pass();
         }
+        let is_dispatch = asked.line == "POST /v1/cloud/jobs";
         match fate {
+            Some(Fate::AnswerLost) if is_dispatch => {}
             Some(Fate::Lost | Fate::AnswerLost) => return Reply::Lost,
             Some(Fate::Refused(status, code)) => {
                 return Reply::Json(status, json!({ "error": "refused", "code": code }));
@@ -473,18 +482,28 @@ impl Platform {
             // It serves who signed in, and only the engine holds that credential.
             return Reply::Json(401, Value::Null);
         }
-        if asked.line == "POST /v1/cloud/jobs" {
+        if is_dispatch {
             // Decided before the wait: it is the account that asked, whoever is signed in by then.
             let job = {
                 let mut state = state.lock().unwrap();
-                state.dispatched.push(asked.body.clone());
-                if asked.body.is_null() {
-                    state.uploaded.push(asked.bytes.clone());
+                let key = asked.headers.get("idempotency-key").map(|key| format!("{subject} {key}"));
+                match key.as_ref().and_then(|key| state.taken.get(key)).cloned() {
+                    Some(job) => job,
+                    None => {
+                        state.dispatched.push(asked.body.clone());
+                        if asked.body.is_null() {
+                            state.uploaded.push(asked.bytes.clone());
+                        }
+                        let job = format!("job_{}_{}", subject, state.dispatched.len());
+                        state.jobs.insert(job.clone(), json!("queued"));
+                        state.taken.extend(key.map(|key| (key, job.clone())));
+                        job
+                    }
                 }
-                let job = format!("job_{}_{}", subject, state.dispatched.len());
-                state.jobs.insert(job.clone(), json!("queued"));
-                job
             };
+            if fate == Some(Fate::AnswerLost) {
+                return Reply::Lost;
+            }
             if let Some(gate) = dispatches {
                 gate.pass();
             }
@@ -562,6 +581,13 @@ impl Platform {
             "GET /v1/cloud/jobs" => Reply::Json(200, state.schedules.since(&asked.query)),
             _ if path.starts_with("/v1/cloud/jobs/") && path.ends_with("/artifacts") => {
                 Reply::Json(200, state.schedules.files_of(path.rsplit('/').nth(1).unwrap()))
+            }
+            _ if asked.line.starts_with("POST /v1/cloud/jobs/") && path.ends_with("/cancel") => {
+                let job = path.rsplit('/').nth(1).unwrap();
+                state.jobs.insert(job.to_owned(), json!("cancelling"));
+                let mut said = sample(JOB_CANCELLED);
+                said["job_id"] = json!(job);
+                Reply::Json(202, said)
             }
             _ if path.starts_with("/v1/cloud/artifacts/") => state.schedules.content(path.rsplit('/').nth(1).unwrap()),
             line if line.starts_with("GET /v1/cloud/jobs/") => {
@@ -1424,6 +1450,8 @@ pub struct World {
     pub keys: Arc<CountingKeys>,
     pub clock: Arc<ManualClock>,
     pub ids: Arc<SequentialIdMint>,
+    /// What opens the user's files; nothing does unless a test says so.
+    pub user_files: UserFiles,
 }
 
 impl World {
@@ -1462,6 +1490,7 @@ impl World {
             keys: Arc::new(keys),
             clock: Arc::new(ManualClock::starting_at(UtcTimestamp::from_epoch_millis(NOW))),
             ids: Arc::default(),
+            user_files: UserFiles::default(),
         }
     }
 
@@ -1508,7 +1537,7 @@ impl World {
                 cloud: service(),
                 ..ProcessEndpointOverrides::default()
             },
-            user_files: UserFiles::default(),
+            user_files: self.user_files.clone(),
         };
         let roots = EngineStorageRoots::IsolatedUnderDataRoot;
         compose_for_profile(CompositionProfile::Production, &self.root.layout(), &roots, seams, instance).unwrap()

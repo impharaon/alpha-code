@@ -196,9 +196,20 @@ impl HostCore {
     /// Opens the file at `path` with the user's editor when it is text, and with what the system has for it
     /// otherwise.
     pub(super) fn open_with(&mut self, window: WindowId, path: String) -> Result<(), HostError> {
+        let DraftKey { directory, path } = self.file_in(window, path)?;
+        self.open_file_of(window, directory, path)
+    }
+
+    /// The same for the file at `path` of `directory`, whichever folder `window` is in.
+    pub(in crate::application) fn open_file_of(
+        &mut self,
+        window: WindowId,
+        directory: CanonicalDirectory,
+        path: String,
+    ) -> Result<(), HostError> {
         let editor = ui_value(&self.settings.shared_snapshot()).general.open_files_with;
         let editor = Some(editor).filter(|editor| !editor.is_empty() && opens_in_editor(&path));
-        self.hand_on(self.file_in(window, path)?, window, HandOn::Open { editor })
+        self.hand_on(DraftKey { directory, path }, window, HandOn::Open { editor })
     }
 
     /// Opens a text file of the application itself with the user's editor, or with what the system has for it.

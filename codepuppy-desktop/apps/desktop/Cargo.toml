@@ -216,6 +216,10 @@ name = "engine_connectors"
 path = "../../tests/integration/engine_connectors.rs"
 
 [[test]]
+name = "cloud_tasks"
+path = "../../tests/scenarios/cloud_tasks.rs"
+
+[[test]]
 name = "cloud_schedules"
 path = "../../tests/scenarios/cloud_schedules.rs"
 

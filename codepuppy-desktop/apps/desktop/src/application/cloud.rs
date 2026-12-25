@@ -33,10 +33,15 @@ use codepuppy_session::MediaKind;
 use codepuppy_session::timeline::{AttachmentPart, MessageRole, PartContent, TimelineMessage};
 use feature_conversation::InlineApprovalView;
 
+use self::runs::Followed;
+use self::tasks::Admission;
 use super::receipts::nothing;
 use super::sidecar_answers::{AnswerGate, AnswerNotes, FencedCloudState};
 use super::use_cases::UseCase;
 use super::*;
+
+pub(crate) mod runs;
+pub(crate) mod tasks;
 
 /// The pending runs as read, and what their read-only reconciliation found.
 type RestoredCloud = (Result<CloudJobService, CloudError>, Option<codepuppy_cloud::RecoveryReport>);
@@ -990,6 +995,9 @@ pub(super) struct CloudScope {
     answered: Arc<AnswerNotes>,
     /// Keeps the answers to engines out while a data clear wipes.
     answering: Arc<AnswerGate>,
+    /// What the platform says before a task is sent, by the kind of work.
+    admissions: BTreeMap<String, Admission>,
+    followed: Followed,
 }
 
 /// What the cloud does for others, and for its own receipts.
@@ -1010,6 +1018,8 @@ pub(super) enum CloudEffect {
         runs: Box<RestoredCloud>,
         epoch: AccountEpoch,
     },
+    /// Something moved in the tasks: what is due for them now is done.
+    FollowTasks,
 }
 
 impl CloudScope {
@@ -1026,7 +1036,7 @@ impl CloudScope {
         let answering = Arc::<AnswerGate>::default();
         let storage = Arc::new(FencedCloudState { files: state, gate: Arc::clone(&answering) });
         let host = Arc::new(CloudHost::new(storage, transport, uploads, account, ids, clock));
-        Self { host, answered: Arc::default(), answering }
+        Self { host, answered: Arc::default(), answering, admissions: BTreeMap::new(), followed: Followed::default() }
     }
 
     /// Reads the pending runs under `epoch` on this thread. Before the first window only.
@@ -1123,6 +1133,11 @@ impl HostCore {
         match effect {
             CloudEffect::FollowAccount => {
                 self.follow_account_cloud().ok();
+                // The account was looked at because something about it may have changed.
+                self.cloud.admissions_are_old();
+            }
+            CloudEffect::FollowTasks => {
+                self.follow_cloud_tasks();
             }
             CloudEffect::TranscriptRead { key, call } => self.transcript_file_read(&key, call),
             CloudEffect::TranscriptHeard { key, news } => self.transcript_heard(&key, news),

@@ -28,6 +28,7 @@ pub mod windows;
 pub mod bindings {
     pub mod account;
     pub mod automation;
+    pub(crate) mod cloud_task;
     pub mod conversation;
     pub mod customization;
     pub mod dialog;

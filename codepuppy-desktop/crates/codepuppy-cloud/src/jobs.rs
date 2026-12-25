@@ -28,7 +28,7 @@ use codepuppy_contracts::storage::RawReadOutcome;
 use serde::{Deserialize, Serialize};
 
 use crate::activity::{JobPhase, JobStatus, RunActivity, RunPhase};
-use crate::delivery::{DueRun, Tries};
+use crate::delivery::{Delivery, DueRun, Tries};
 use crate::tasks::TaskOrder;
 use crate::tools::{CloudRequestPlanner, CloudToolCall, DirectCloudHttpRequest, FirstPartyCloudTool, IdempotencyKey};
 use crate::video_archive::request::{Question, failure_code};
@@ -287,6 +287,12 @@ impl Ledger {
         while self.recent.len() > RECENT_RUNS {
             self.recent.pop_front();
         }
+    }
+
+    /// Takes the run of `job` out, whose files were not to be had.
+    pub(crate) fn take_undelivered(&mut self, job: &CloudJobId) -> Option<RunActivity> {
+        let is_it = |run: &RunActivity| run.job.as_ref() == Some(job) && run.delivery == Some(Delivery::Failed);
+        self.recent.iter().position(is_it).and_then(|at| self.recent.remove(at))
     }
 
     fn position(&self, request_id: &RequestId) -> Option<usize> {
@@ -800,6 +806,19 @@ impl CloudJobService {
             DispatchOutcome::DiscardedStaleEpoch { .. } => Err(DomainError::StaleEpoch),
             _ => Err(DomainError::Unreachable),
         }
+    }
+
+    /// The cloud does not know `job` any more: the run is over, and what it made is not to be had.
+    pub fn lost(&self, job: &CloudJobId, ctx: &CloudContext<'_>) -> Result<(), DomainError> {
+        let known = self.runs().into_iter().find(|run| run.job() == Some(job)).ok_or(DomainError::UnknownJob)?;
+        self.settle(job, None, None, ctx)?;
+        let ended = RunActivity {
+            ended_at: Some(ctx.clock.now_utc()),
+            delivery: Some(Delivery::Failed),
+            ..RunActivity::of(&known, RunPhase::Job(JobPhase::Failed))
+        };
+        self.ledger().keep_recent(ended);
+        Ok(())
     }
 
     /// Stops `job` and takes in what the cloud says about it. Where that does not say how the job

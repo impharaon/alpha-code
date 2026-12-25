@@ -89,6 +89,36 @@ fn files_nobody_answered_for_are_asked_for_soon_then_seldom_and_at_once_when_the
 }
 
 #[test]
+fn files_that_were_not_to_be_had_are_fetched_again_when_the_user_says_so() {
+    let h = Harness::new(1);
+    let service = ended(&h, "completed", &Value::Null);
+    service.attempted(&job("job_1"), Attempt::Failed, h.clock.monotonic(), h.storage.as_ref());
+    assert_eq!(service.activity(epoch(1))[0].delivery, Some(Delivery::Failed));
+    assert!(service.due(epoch(1), h.clock.monotonic()).is_empty());
+    assert!(service.hurry(&job("job_1")));
+    let due = service.due(epoch(1), h.clock.monotonic());
+    assert_eq!((due.len(), &due[0].order), (1, &order()));
+    assert_eq!((service.activity(epoch(1)).len(), service.hurry(&job("job_2"))), (1, false));
+}
+
+#[test]
+fn a_task_the_cloud_does_not_know_any_more_is_over() {
+    let h = Harness::new(1);
+    let service = CloudJobService::load(h.storage.as_ref()).unwrap();
+    h.transport.answer(Ok(CloudAnswer::Accepted { job: job("job_1") }));
+    let call = CloudToolCall {
+        order: Some(order()),
+        ..CloudToolCall::new(FirstPartyCloudTool::Dispatch, br#"{"kind":"research"}"#.to_vec())
+    };
+    asks(|planner| service.dispatch(&call, planner, &h.ctx())).unwrap();
+    service.lost(&job("job_1"), &h.ctx()).unwrap();
+    assert!(service.pollable(epoch(1)).is_empty() && service.due(epoch(1), h.clock.monotonic()).is_empty());
+    let shown = &service.activity(epoch(1))[0];
+    assert_eq!((shown.phase, shown.delivery), (RunPhase::Job(JobPhase::Failed), Some(Delivery::Failed)));
+    assert_eq!(service.lost(&job("job_1"), &h.ctx()), Err(DomainError::UnknownJob));
+}
+
+#[test]
 fn a_failed_task_says_why_and_another_account_sees_none_of_it() {
     let h = Harness::new(1);
     let service = ended(&h, "failed", &json!({ "failure_code": "account_wallet_insufficient" }));

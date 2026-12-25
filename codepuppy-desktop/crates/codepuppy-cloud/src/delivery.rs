@@ -10,7 +10,7 @@ use codepuppy_contracts::primitives::UtcTimestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::activity::{JobPhase, RunActivity};
+use crate::activity::{JobPhase, RunActivity, RunPhase};
 use crate::artifact::ArtifactRef;
 use crate::jobs::{CloudContext, CloudJobService, PendingRun};
 use crate::schedules::{About, read};
@@ -101,13 +101,28 @@ impl DueRun {
         })
     }
 
+    /// The same after its files could not be fetched.
+    fn again(run: &RunActivity) -> Option<Self> {
+        let RunPhase::Job(phase) = run.phase else { return None };
+        Some(Self {
+            request_id: run.request_id.clone(),
+            epoch: run.epoch,
+            job: run.job.clone()?,
+            order: run.order.clone()?,
+            phase,
+            failure: run.failure.clone(),
+            created_at: run.created_at,
+            ended_at: run.ended_at?,
+        })
+    }
+
     pub(crate) fn activity(&self, delivery: Delivery) -> RunActivity {
         RunActivity {
             request_id: self.request_id.clone(),
             epoch: self.epoch,
             tool: FirstPartyCloudTool::Dispatch,
             job: Some(self.job.clone()),
-            phase: crate::RunPhase::Job(self.phase),
+            phase: RunPhase::Job(self.phase),
             created_at: self.created_at,
             order: Some(self.order.clone()),
             failure: self.failure.clone(),
@@ -132,10 +147,13 @@ impl CloudJobService {
         due.cloned().collect()
     }
 
-    /// The user wants the files of `job` now. Whether they still are on their way.
+    /// The user wants the files of `job` now, also those that were not to be had before. Whether they are on
+    /// their way.
     pub fn hurry(&self, job: &CloudJobId) -> bool {
         let mut ledger = self.ledger();
         ledger.tries.remove(job);
+        let failed = ledger.take_undelivered(job);
+        ledger.document.due.extend(failed.as_ref().and_then(DueRun::again));
         ledger.document.due.iter().any(|due| due.job == *job)
     }
 

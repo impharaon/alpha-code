@@ -174,6 +174,11 @@ pub(crate) enum PageTextField {
         field: usize,
         secret: bool,
     },
+    /// The field at this index of the forms the Customization Center shows for tasks in the cloud.
+    CloudTask {
+        field: usize,
+        is_long: bool,
+    },
     /// What the chat is to be called that the dialog asks about.
     ChatName,
     /// The search over everything.
@@ -192,6 +197,7 @@ impl PageTextField {
             Self::Elicitation(field) => feature_conversation::elicitation_input(field),
             Self::Import => feature_customization::IMPORT_INPUT_KEY,
             Self::Option { field, .. } => feature_customization::option_input(field),
+            Self::CloudTask { field, .. } => feature_customization::cloud_task::cloud_task_input(field),
             Self::ChatName => dialog::NAME_KEY,
             Self::Palette => palette::PALETTE,
         }
@@ -199,7 +205,11 @@ impl PageTextField {
 
     /// Whether Return begins another line in it.
     pub(crate) const fn is_multiline(self) -> bool {
-        matches!(self, Self::Automation(input) if input.is_multiline())
+        match self {
+            Self::Automation(input) => input.is_multiline(),
+            Self::CloudTask { is_long, .. } => is_long,
+            _ => false,
+        }
     }
 
     /// Whether what is typed into the field is shown as dots and never kept beside it.

@@ -30,7 +30,7 @@ use codepuppy_ui::host::{Env, Key, Mods, Runtime};
 use feature_conversation::{ApprovalAnswer, COMPOSER, FeatureAction, TIER_BUTTON};
 use feature_workspace::{TERMINAL_SCREEN_KEY, WorkspaceTab};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 
 /// What the application is started with, which is this program once more.
 const CHILD: &str = "CODEPUPPY_INSTALLS_CHILD";
@@ -614,10 +614,17 @@ impl Run<'_> {
         self.choose_tier(PermissionTier::Auto);
     }
 
-    /// The results of its calls, as the last request of this chat gave them to the model.
+    /// The last request of this chat to the model.
+    fn last_request(&self) -> ModelCall {
+        let session = self.session();
+        let mut turns = self.machine.gateway.turns();
+        turns.retain(|turn| turn.session.as_deref() == Some(session.as_str()));
+        turns.pop().expect("the model was asked")
+    }
+
+    /// The results of its calls, as the model was told them last.
     fn results(&self) -> Vec<String> {
-        let (session, turns) = (self.session(), self.machine.gateway.turns());
-        turns.iter().rfind(|turn| turn.session.as_deref() == Some(session.as_str())).unwrap().texts("tool")
+        self.last_request().texts("tool")
     }
 
     fn told(&self) -> String {
@@ -631,10 +638,31 @@ impl Run<'_> {
 
     /// Has the model call its shell with `command` on the next prompt.
     fn asks_for(&mut self, command: &str) {
+        self.has_the_shell_run(&json!({ "command": command, "description": "install or use a tool" }));
+    }
+
+    fn has_the_shell_run(&mut self, input: &Value) {
         self.calls += 1;
-        let input = json!({ "command": command, "description": "install or use a tool" });
-        self.machine.gateway.calls_next(&format!("call_{}", self.calls), "shell", &input);
+        self.machine.gateway.calls_next(&format!("call_{}", self.calls), "shell", input);
         fill(&mut self.rt, COMPOSER, &format!("go on {}", self.calls));
+    }
+
+    /// Runs `command`, which the user allows, in the background. The engine tells the model by itself once it has
+    /// ended: what it reads then.
+    pub fn runs_in_the_background(&mut self, command: &str) -> String {
+        self.has_the_shell_run(&json!({ "command": command, "description": "install", "background": true }));
+        let [begun, ended] = ["begun", "ended"].map(|what| format!("{what} {}", self.calls));
+        self.machine.gateway.says_next(&begun);
+        self.machine.gateway.says_next(&ended);
+        press_only(&mut self.rt, "conversation/send");
+        self.wait("the card", |rt| element(rt, &card(ONCE)).is_some());
+        self.is_about_this_computer(&self.card());
+        press(&mut self.rt, &card(ONCE));
+        self.wait(&ended, |rt| shows(rt, &ended));
+        self.becomes_idle();
+        let told = self.last_request().texts("user").pop().unwrap_or_default();
+        println!("{command}\n  in the background, told: {}", told.trim_end().replace('\n', "\n  | "));
+        told
     }
 
     /// Runs `command` in the chat and answers each card of it with `answer`.

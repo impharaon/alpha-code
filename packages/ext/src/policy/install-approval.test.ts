@@ -40,6 +40,7 @@ test("a declined install, one that was stopped and one in the background approve
   ran("ses_3", [install], "failed")
   ran("ses_3", [install], "stopped")
   expect(approvedBefore("ses_3", [install])).toBe(false)
+  // One in the background is settled when its result is there.
   ran("ses_3", [install], undefined)
   expect(approvedBefore("ses_3", [install])).toBe(false)
   // Nobody saw a card for it: 启用 let it run, and is there or not the next time.

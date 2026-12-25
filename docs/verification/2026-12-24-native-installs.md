@@ -62,8 +62,19 @@ last_reviewed: 2026-12-25
 | 23 | 引擎中途没了，它启动的安装也结束 | 场景 `engineRestart` | 围栏外的结束，围栏内的继续跑 | 同左，而且为它放开的目录一直开着 | 两端 | 宿主记下每次安装的 shell，引擎断开时连同它启动的全部进程一起结束。已经结束的命令留在后台的程序不动 | `an_installation_runs_once_…`，`an_installation_in_the_fence_ends_with_its_engine` |
 | 24 | 安装被打断以后，先看装上没有，再决定要不要重跑 | 22:35 补充 B，场景 `cancel`、`engineRestart` | 只写「Tool execution interrupted」 | 同左 | 两端 | 告诉模型不知道装到哪一步，先查看，缺了才再装，看到之前不要说装好了。用户停下的当场就说，随引擎一起没了的由下一个引擎在请求里补上。拒绝过的和不是安装的命令不加这句 | `register-policy.test.ts`「an install that was cut off…」，两条「停止」步骤 |
 | 25 | 用户停下的安装，再装要重新批准 | 场景 `cancel` | 没有保留，每次都问 | 停下被当成失败，批准保留，同一命令不弹卡就又跑起来 | 原生端（本任务前一次提交带进来的，当时的文档写反了） | 停下就收回批准，前面失败时留下的也一起收回 | `register-policy.test.ts`「an install that failed runs again…」，两条「停止」步骤 |
+| 26 | 转到后台的长安装，结束时同样说明装在哪里、能不能用，失败了再试不用再批 | 22:35 补充 B | 只有安装器自己的输出，再试要再批 | 同左。超过时限的命令会自动转到后台，大的 `brew install` 都走这里 | 两端 | 结果回到对话时才算这次安装结束，说明和保留批准的规则与前台相同 | `register-policy.test.ts` 同一条用例的后台步骤，`what_npm_installs_…` 的 `cp-seventh` 一步 |
+| 27 | 用户的账号本来就写不进的地方（如 `/usr/share`）不弹卡，但要说明原因 | 5 失败时读到真实原因 | 弹目录卡，批准后仍写不进 | 不弹卡，只写「系统拒绝了这次写入」，没有说是账号没有权限 | 两端 | 宿主对这种地方单独作答，模型和改文件工具的卡片都读到「这个账号在这台电脑上没有权限写那里，应用里批准也打不开」，并建议换一个自己的目录 | `register-policy.test.ts`「a folder the system keeps from this user…」，`production_composition_g6` 的 `a_starting_engine_is_answered_…`，`nobody_is_asked_to_open_a_folder_they_may_not_write` |
+| 28 | 用户自己的文件放在别人的目录里（如管理员目录下的一份配置），仍然可以批准写入 | 「没有少掉能力」 | 弹卡，批准后能写 | 不弹卡，写不进 | 原生端（本任务 `57c58ca016` 带进来的） | 文件或目录有一个写得进就照旧问 | `wave1_engine_security` 的 `a_running_engine_learns_…`，`of-others/theirs.conf` 一行 |
 
-第 19 至 25 条先红后绿：第 20、21 条在改动前的策略代码上六问错三问，第 25 条四问错两问，第 19、22 条见用例在改动前的宿主代码上的运行，第 23 条的进程在改动前等了 120 秒仍在运行。
+第 19 至 26 条先红后绿，红的是同一条用例：
+
+- 第 19 条在 `d792bbe304` 的宿主代码上：批准装一次 `cp-tiny` 之后，`npm uninstall -g` 不问就删掉了。
+- 第 20、21 条在改动前的策略代码上六问错三问，第 25 条四问错两问，第 26 条少了说明。
+- 第 22 条用改动前的引擎包：重开应用后 `zsh: command not found: cp-other`。
+- 第 23 条：引擎被强行结束后等了 120 秒，`npm i -g` 仍在运行。
+- 第 24 条去掉接入的那一行，模型只读到「Tool execution interrupted: shell」。
+
+4-02（场景 `directory`）在 `f15c9175ca` 之前的宿主代码上也是红的：`mkdir ~/newfolder` 的卡片写的是整个主目录 `home/*`，批准后还是写不进去。
 
 第 11 条是 2026-11-26 加遮蔽层（alpha-code#1758）时带进来的，两端共用这段代码。此前正式版打包实测，拒绝后 50 毫秒内就停（`2026-11-12-1669-packaged-regression`）。`secret-mask.ts` 只从扩展自己弹的卡认得「拒绝」这个类，别处来的被当成普通失败。候选旅程里有一步按错误的表现写着「拒绝后助手接着答」，与同一旅程里目录卡那一步的说法相反，已改正。
 
@@ -147,4 +158,5 @@ last_reviewed: 2026-12-25
 2. **port、mas 待证**，本机没有装。conda 同样没有装，上一条只在 pyenv 上测过。
 3. **yarn 第一次联网多一张网络卡。** `registry.yarnpkg.com` 不在随应用发布的已知站点里，`registry.npmjs.org` 在。
 4. **cargo 配置文件里的 `install.root` 没有读**，写在那里的目录仍是失败一次再弹目录卡。
-5. **候选检查还不跑这些用例。** 需要在 `scripts/native-package/verify-t22-t25.ts` 里带上 `CODEPUPPY_CANDIDATE_APP` 调用 `real_installs`。
+5. **三种情况没有测，待证。** 用户的系统代理指向一个关掉的端口（宿主读的是本机网络设置，用例不改它）；应用自己在安装中途崩溃；没有装苹果开发者工具的 Mac。
+6. **候选检查还不跑这些用例。** 需要在 `scripts/native-package/verify-t22-t25.ts` 里带上 `CODEPUPPY_CANDIDATE_APP` 调用 `real_installs`。

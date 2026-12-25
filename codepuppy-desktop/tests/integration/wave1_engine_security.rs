@@ -1214,6 +1214,11 @@ mod approvals {
         std::fs::create_dir_all(root.path.join("state")).unwrap();
         write(&home.path.join("work/file.txt"), b"x");
         std::os::unix::fs::symlink(&root.path, home.path.join("work/link")).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        // A folder this user may not write, and in it a file that is theirs.
+        let (of_others, theirs) = (home.path.join("of-others"), home.path.join("of-others/theirs.conf"));
+        write(&theirs, b"x");
+        std::fs::set_permissions(&of_others, std::fs::Permissions::from_mode(0o555)).unwrap();
         let host = start_host(&composition, config(Locale::ZhCn), &World::new(clock()));
         let real = |path: &std::path::Path| std::fs::canonicalize(path).unwrap().to_str().unwrap().to_owned();
         let (work, other) = (real(&home.path.join("work")), real(&home.path.join("other")));
@@ -1235,7 +1240,7 @@ mod approvals {
             }
         };
         let scope = |path: &str, fence| {
-            let directory = path.rsplit_once('/').unwrap().0.to_owned();
+            let directory = std::path::Path::new(path).parent().unwrap().to_str().unwrap().to_owned();
             let targets = vec![DirectoryAccessTarget { absolute: path.to_owned(), directory }];
             let request = WriteScopeRequest { access: DirectoryAccess::Write, targets };
             match ask(SidecarInbound::WriteScope(request), fence) {
@@ -1258,7 +1263,10 @@ mod approvals {
             (of_tools(".npmrc-other"), Probe::Denied, Scope::NeedsApproval),
             // It holds the data root: the folder may be approved, and the data root stays closed in it.
             (format!("{around}/new.txt"), Probe::Denied, Scope::NeedsApproval),
-            (String::from("/new.txt"), Probe::Denied, Scope::Ineligible),
+            // The system keeps it from this user, so there is nothing to ask them for.
+            (String::from("/new.txt"), Probe::Denied, Scope::NoRight),
+            (real(&of_others) + "/new.txt", Probe::Denied, Scope::NoRight),
+            (real(&theirs), Probe::Denied, Scope::NeedsApproval),
             (format!("{work}/file.txt/below"), Probe::Unknown, Scope::Ineligible),
         ] {
             assert_eq!(probe(&path, Some(&fence)), probed, "{path}");
@@ -1280,6 +1288,7 @@ mod approvals {
         }
         // The folder an approval would open is the real one.
         assert_eq!(scope(&format!("{work}/src/../../other/new.txt"), Some(&fence)).1.real_directory, other);
+        std::fs::set_permissions(&of_others, std::fs::Permissions::from_mode(0o755)).unwrap();
         let unfenced = format!("{work}/file.txt");
         assert_eq!((probe(&unfenced, None), scope(&unfenced, None).1.outcome), (Probe::Unknown, Scope::NoFence));
     }

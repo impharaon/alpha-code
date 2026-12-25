@@ -1319,7 +1319,8 @@ function refusedWritePaths(output: string): readonly string[]
 
 ```ts
 // codepuppy-sidecar-messages.ts 的 R6 回答（既有权威；parser/build 与 HubBridge 同一类型，同一提交）
-type WriteScopeOutcome = "fixed" | "writable" | "needs-approval" | "ineligible" | "protected" | "no-fence"
+// 2026-12-25 增 "no-right"：这台电脑不让用户的账号写这个位置（文件和所在目录都写不进）。与 "ineligible" 一样不出卡，说明里写明原因。
+type WriteScopeOutcome = "fixed" | "writable" | "needs-approval" | "ineligible" | "no-right" | "protected" | "no-fence"
 type WriteScopeReplyTarget = {
   absolute: string         // 请求里的原文，原样回显（顺序与请求相同）
   outcome: WriteScopeOutcome

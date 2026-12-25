@@ -1251,6 +1251,8 @@ pub enum WriteScopeOutcome {
     Writable,
     NeedsApproval,
     Ineligible,
+    /// The system does not let this user write there, so nothing they allow opens it.
+    NoRight,
     Protected,
     NoFence,
 }

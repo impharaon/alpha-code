@@ -973,11 +973,11 @@ impl SidecarWrites {
                     WriteStanding::Protected => WriteScopeOutcome::Protected,
                     _ if fence.is_free(&real) => WriteScopeOutcome::Fixed,
                     WriteStanding::Writable => WriteScopeOutcome::Writable,
-                    // The card opens it. A folder that holds a protected location opens without that. Where the user may not
-                    // write themselves nothing is opened by their word.
-                    WriteStanding::AroundProtected | WriteStanding::Outside
-                        if protected.may_open(directory) && may_write(Path::new(directory)) =>
-                    {
+                    // Where the user may not write themselves nothing is opened by their word. A file of theirs in the
+                    // folder of somebody else is one they may.
+                    _ if ![directory, &real].map(Path::new).into_iter().any(may_write) => WriteScopeOutcome::NoRight,
+                    // The card opens it. A folder that holds a protected location opens without that.
+                    WriteStanding::AroundProtected | WriteStanding::Outside if protected.may_open(directory) => {
                         WriteScopeOutcome::NeedsApproval
                     }
                     WriteStanding::AroundProtected | WriteStanding::Outside => WriteScopeOutcome::Ineligible,

@@ -31,7 +31,7 @@ import os from "node:os"
 import path from "node:path"
 import type { Plugin } from "@opencode/plugin"
 import { createCatalog } from "./catalog"
-import { attachCutOffInstalls, attachDirectoryDisplay, attachFailureGrounding, attachInstallOutcome, attachUnattendedDenial, attachNetFailure, attachTerminal, displaySnapshot, groundRefusal, refusedWriteNote, refusedWriteTargets, shellEnd, withDisplay, wrapForDisplay } from "./display"
+import { attachCutOffInstalls, attachDirectoryDisplay, attachFailureGrounding, attachInstallOutcome, attachUnattendedDenial, attachNetFailure, attachTerminal, backgroundShellEnd, displaySnapshot, groundRefusal, installNotes, refusedWriteNote, refusedWriteTargets, shellEnd, withDisplay, wrapForDisplay, type WriteDecision } from "./display"
 import { PACKAGE_INVOCATION_ALLOW, PACKAGE_HOOK_DECISION, packageCallAllows, confirm, decide, effectiveFor, gateWithoutToolCall, holdAsk, holdUnattendedDeny, isInstallAsk, deepFreeze, pin, type GateCall, type GateDecision, type GateDeps } from "./gate"
 import {
   codeModeFacts,
@@ -298,12 +298,14 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
   const refusedWriteCards = new Map<string, RefusedWriteCard>()
   // Owners whose card was withdrawn before the engine created its request: the evaluate hook denies that request.
   const withdrawnRefusedWrites = new Set<string>()
-  // Calls whose refused folders the user approved; read and dropped by execute.after (toolCallKey: ids repeat across sessions).
-  const approvedRefusedWrites = new Set<string>()
+  // What is known of the folders a call was refused at; read and dropped by execute.after (toolCallKey: ids repeat across sessions).
+  const refusedWrites = new Map<string, WriteDecision>()
   // Background shells (session + shell ID) whose result has not reached a request yet, and the decisions recorded for them.
-  const backgroundShells = new Map<string, RefusedWriteCall>()
+  const backgroundShells = new Map<string, RefusedWriteCall & { command: unknown }>()
   const backgroundDecisions = new Map<string, Promise<void>>()
-  const backgroundOutcomes = new Map<string, "approved" | "refused">()
+  const backgroundOutcomes = new Map<string, WriteDecision | "refused">()
+  // What is said of their installs.
+  const backgroundInstalls = new Map<string, readonly string[]>()
   const withdrawRefusedWriteCard = async (sessionID: string, card: RefusedWriteCard) => {
     for (const key of card.keys) if (refusedWriteCards.get(key) === card) refusedWriteCards.delete(key)
     const owner = toolCallKey({ sessionID, ...card.owner })
@@ -318,7 +320,8 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
   const approveRefusedWrites = async (call: RefusedWriteCall, output: string, signal?: AbortSignal) =>
     // The folder is the refused object's parent: creating, writing and renaming happen there.
     approveWrites(call, (await refusedWriteTargets(output)).map((absolute) => ({ absolute, directory: path.dirname(absolute) })), signal)
-  const approveWrites = async (call: RefusedWriteCall, targets: DirectoryAccessTarget[], signal?: AbortSignal): Promise<"approved" | "not-offered"> => {
+  /** `no-right`: the system keeps every one of them from this user, so there is nothing a card could open. */
+  const approveWrites = async (call: RefusedWriteCall, targets: DirectoryAccessTarget[], signal?: AbortSignal): Promise<WriteDecision | "not-offered"> => {
     if (!targets.length || !readWriteScope) return "not-offered"
     // Nobody can click a card in an unattended run: its result and note stay as they are.
     if (await profile(call.sessionID, call.agent) !== undefined) return "not-offered"
@@ -337,7 +340,7 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
       if (target.outcome !== "needs-approval" || offered.has(target.realDirectory)) return
       offered.set(target.realDirectory, target.kind === "new-path" ? { absolute: target.realDirectory, directory: path.dirname(target.realDirectory) } : { absolute: targets[index]!.absolute, directory: target.realDirectory })
     })
-    if (!offered.size) return "not-offered"
+    if (!offered.size) return keptBySystem(scope) ? "no-right" : "not-offered"
     const key = toolCallKey(call)
     const waiting = new Set<RefusedWriteCard>()
     const fresh = [...offered].filter(([real]) => {
@@ -403,24 +406,27 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
       if (message.role !== "user" || !Array.isArray(message.content)) continue
       const text = (message.content[0] as { type?: unknown; text?: unknown } | undefined)?.text
       if (typeof text !== "string") continue
-      const shellID = /^<background-result kind="shell" id="([^"]+)" state="/.exec(text)?.[1]
+      const [, shellID, state = ""] = /^<background-result kind="shell" id="([^"]+)" state="([^"]*)"/.exec(text) ?? []
       if (!shellID) continue
       const key = event.sessionID + "\0" + shellID
       const call = backgroundShells.get(key)
       if (call && !backgroundDecisions.has(key)) {
         backgroundShells.delete(key)
         const body = text.slice(text.indexOf("\n") + 1).replace(/\n<\/background-result>$/, "")
+        const end = backgroundShellEnd(state, body)
+        backgroundInstalls.set(key, installNotes(call.command, end, settleInstall({ sessionID: call.sessionID, messageID: call.messageID, callID: call.id }, end)))
         // The card belongs to the finished command, not to this request: it survives a stopped request (no signal).
         const decided = approveRefusedWrites(call, body).then(
-          (outcome) => { if (outcome === "approved") backgroundOutcomes.set(key, "approved") },
+          (outcome) => { if (outcome !== "not-offered") backgroundOutcomes.set(key, outcome) },
           // A refusal is caught here: throwing would fail this model request, and no tool call is running to end.
           () => { backgroundOutcomes.set(key, "refused") },
         ).finally(() => backgroundDecisions.delete(key))
         backgroundDecisions.set(key, decided)
       }
       await backgroundDecisions.get(key)
-      const note = refusedWriteNote(backgroundOutcomes.get(key))
-      if (note) event.messages[index] = new message.constructor({ ...message, content: [...message.content, { type: "text", text: note }] })
+      const refused = refusedWriteNote(backgroundOutcomes.get(key))
+      const notes = [...(refused ? [refused] : []), ...(backgroundInstalls.get(key) ?? [])]
+      if (notes.length) event.messages[index] = new message.constructor({ ...message, content: [...message.content, ...notes.map((note) => ({ type: "text", text: note }))] })
     }
   }
 
@@ -520,6 +526,7 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
     // #2000: a subagent's session takes the tier of the step that started it (execution.ts), as its fence decision does.
     const tier = executionBindings?.get(event.sessionID)?.tier ?? event.agent
     const directoryAsked = await evaluateDirectoryWrite(event, readWriteScope, tier)
+    if (directoryAsked === "no-right" && event.source?.type === "tool") refusedWrites.set(toolCallKey({ sessionID: event.sessionID, messageID: event.source.messageID, id: event.source.id }), "no-right")
     if (isCodePuppyPolicyRequest(event.metadata)) {
       // BR-10: an assistant-initiated install asks in every tier — no allow rule, saved approval or tier skips it.
       if (isInstallAsk(event.metadata) && event.effect !== "deny") event.effect = "ask"
@@ -749,8 +756,12 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
             const result = await inner(input, ctx) as { output?: { output?: unknown }; metadata?: { status?: unknown; shellID?: unknown } } | undefined
             const call = { sessionID: ctx.sessionID, agent: ctx.agent, messageID: ctx.messageID, id: ctx.id }
             // A background command returns at once; its result is read later (AB5).
-            if (result?.metadata?.status === "running" && typeof result.metadata.shellID === "string") backgroundShells.set(call.sessionID + "\0" + result.metadata.shellID, call)
-            else if (typeof result?.output?.output === "string" && await approveRefusedWrites(call, result.output.output, ctx.signal) === "approved") approvedRefusedWrites.add(toolCallKey(call))
+            if (result?.metadata?.status === "running" && typeof result.metadata.shellID === "string") backgroundShells.set(call.sessionID + "\0" + result.metadata.shellID, { ...call, command: (input as { command?: unknown }).command })
+            else if (typeof result?.output?.output === "string") {
+              const decided = await approveRefusedWrites(call, result.output.output, ctx.signal)
+              if (decided === "not-offered") refusedWrites.delete(toolCallKey(call))
+              else refusedWrites.set(toolCallKey(call), decided)
+            }
             return result
           }
           Object.defineProperty(wrapped, REFUSED_WRITE_WRAPPED, { value: true })
@@ -775,7 +786,8 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
           // A tool of the engine asks by itself. What the user says no to there is their stop, as at an ask of the extension.
           if (event.status === "error" && facts && facts.identity.source !== "plugin") secrets.engineDecline(event.error.error)
           // Design §4.12: one grounding sentence for a call that did not finish; the masking fallback keeps it (S6).
-          const grounding = attachFailureGrounding(event as never, approvedRefusedWrites.delete(toolCallKey(event)), facts)
+          const grounding = attachFailureGrounding(event as never, refusedWrites.get(toolCallKey(event)), facts)
+          refusedWrites.delete(toolCallKey(event))
           const notes = grounding === undefined ? [] : [grounding]
           if (event.tool === "shell") {
             const end = facts && shellEnd(event as never, facts)
@@ -805,8 +817,14 @@ export async function registerPolicy(context: Plugin.Context, unattended: Unatte
 
 
 
-/** Returns `"ask"` when the fence still has to grant the folder (the card must be answered; no saved rule answers it). */
-export async function evaluateDirectoryWrite(event: { agent?: string; action: string; effect: "allow" | "ask" | "deny"; metadata?: unknown }, readWriteScope?: HubBridge["readWriteScope"], tier = event.agent): Promise<"ask" | undefined> {
+/** Whether the system itself keeps every one of `targets` from this user. */
+const keptBySystem = (targets: readonly { outcome: string }[]) => targets.every((target) => target.outcome === "no-right")
+
+/**
+ * Returns `"ask"` when the fence still has to grant the folder (the card must be answered; no saved rule answers it), and
+ * `"no-right"` when no card could, because the system keeps the place from this user.
+ */
+export async function evaluateDirectoryWrite(event: { agent?: string; action: string; effect: "allow" | "ask" | "deny"; metadata?: unknown }, readWriteScope?: HubBridge["readWriteScope"], tier = event.agent): Promise<"ask" | "no-right" | undefined> {
   if (tier === UNSANDBOXED_AGENT) return
   if (event.action !== "external_directory" || event.effect === "deny") return
   const request = directoryAccessMetadata(event.metadata)
@@ -817,11 +835,12 @@ export async function evaluateDirectoryWrite(event: { agent?: string; action: st
   if (result.targets.every((target) => target.outcome === "no-fence")) return
   if (result.targets.some((target) => target.outcome === "protected")) { event.effect = "deny"; return }
   // BR-08: a folder R4 can grant asks. One it can never grant (`ineligible`: HOME itself, the data directory — the same
-  // eligibility BR-11 uses) offers no card, since approving it still fails; the write goes on to the fence's refusal and
-  // the BR-06 stop sentence (AC-08).
-  const grantable = result.targets.filter((target) => target.outcome !== "ineligible")
+  // eligibility BR-11 uses; `no-right`: the system's own) offers no card, since approving it still fails; the write goes on
+  // to the fence's refusal and the BR-06 stop sentence (AC-08).
+  const grantable = result.targets.filter((target) => target.outcome !== "ineligible" && target.outcome !== "no-right")
   if (grantable.some((target) => target.outcome === "needs-approval")) { event.effect = "ask"; return "ask" }
   // R6: only fixed global-install/user-config targets skip external_directory; for /tmp, caches and run-approved
   // folders the engine's own decision stands (BR-08).
   if (grantable.every((target) => target.outcome === "fixed")) event.effect = "allow"
+  if (keptBySystem(result.targets)) return "no-right"
 }

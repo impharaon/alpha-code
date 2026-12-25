@@ -61,11 +61,12 @@ export function recordInstallOutcome(call: Call, installs: readonly PackageInsta
 }
 
 /**
- * The call has ended. `end` is undefined for a command that goes on in the background. One that worked needs no approval any more, and
- * stopping one takes it back. An install that stayed in the fence did not work, whatever the shell says of the rest of the line.
+ * The call has ended. `end` is undefined for a command that goes on in the background: that one is settled once its result is there. One
+ * that worked needs no approval any more, and stopping one takes it back. An install that stayed in the fence did not work, whatever the shell says of the rest of the line.
  * Returns what main found where its installs go.
  */
 export function settleInstall(call: Call, end: CommandEnd | undefined): readonly PackageInstallOutcome[] {
+  if (end === undefined) return []
   const key = keyOf(call)
   const approval = started.get(key)
   const [place, requests] = [placeOf(call.sessionID, approval?.cwd ?? ""), (approval?.requests ?? []).map((request) => JSON.stringify(request))]
@@ -75,7 +76,7 @@ export function settleInstall(call: Call, end: CommandEnd | undefined): readonly
   if (end === "failed" || (end === "worked" && installs.some((install) => install.fenced))) {
     // The rule answers for the next try, for as long as the user lets it.
     if (requests.length && !approval?.isSaved()) keep(failed, place, new Map([...(failed.get(place) ?? []), ...requests.map((request) => [request, call] as const)]))
-  } else if (end) for (const request of requests) failed.get(place)?.delete(request)
+  } else for (const request of requests) failed.get(place)?.delete(request)
   return installs
 }
 

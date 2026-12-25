@@ -84,6 +84,10 @@ fn what_npm_installs_is_where_the_user_keeps_it_and_answers_to_its_name() {
         run.command("npm i -g cp-broken", DENY).is(0, &reason);
         run.command("npm i -g cp-unknown", ONCE).is(1, &["404"]);
 
+        // One that takes long goes on in the background, and the same is said of it at its end.
+        let told = run.runs_in_the_background("npm i -g cp-seventh");
+        assert!(told.contains("state=\"completed\"") && told.contains("cp-seventh: ready"), "{told}");
+
         // For good is for good, however the same is spelled, and the program may follow.
         run.command("npm i -g cp-third", ALWAYS).is(1, &["cp-third: ready"]);
         run.command("npm install --global cp-third", DENY).is(0, &["cp-third: ready"]);
@@ -166,6 +170,10 @@ fn nobody_is_asked_to_open_a_folder_they_may_not_write() {
         assert!(said.cards[0].contains("你的账号不能写入那里"), "{said:#?}");
         said.is(1, &["The user's account may not write to this folder."]);
         assert!(!said.told.contains("writable now"), "{said:#?}");
+        // Neither for any other command, and what it comes back with says why.
+        let said = run.command("touch /usr/share/cp-none.txt", ONCE);
+        said.is(0, &["account on this computer has no right to write there"]);
+        assert!(!said.told.contains("The system refused this write"), "{said:#?}");
     });
 }
 
@@ -772,7 +780,12 @@ fn installs_in_a_version_of(name: &str, manager: &str, folder: &str) {
             said.is(1, &["cp-tiny: ready, call it by its name."]);
         }
         run.everybody_finds("cp-tiny");
-        run.command("npm uninstall -g cp-tiny", DENY).is(0, &[]);
+        // The install opened a folder of their own for itself alone. The usual ones are always open.
+        let removed = run.command("npm uninstall -g cp-tiny", ONCE);
+        if !folder.starts_with('.') {
+            removed.asked_for(&[run.computer.home().join(folder)]);
+        }
+        removed.is(usize::from(!folder.starts_with('.')), &[]);
         assert_ne!(run.computer.own("cp-tiny").0, 0, "it is still there");
     });
 }

@@ -445,10 +445,11 @@ test("R6: only fixed global/user-config targets skip external_directory; other w
   const ask = () => ({ action: "external_directory", effect: "ask" as "allow" | "ask" | "deny", metadata: { directoryAccess: { access: "write" as const, targets } } })
   const scope = (first: string, second: string) => async () => ({ revision: 1, targets: [{ absolute: targets[0]!.absolute, outcome: first }, { absolute: targets[1]!.absolute, outcome: second }] }) as never
   // `ineligible` (a folder R4 can never grant) offers no card before the write either (AC-08); the fence's refusal and the stop sentence follow.
-  for (const [first, second, effect] of [["fixed", "fixed", "allow"], ["writable", "writable", "ask"], ["writable", "fixed", "ask"], ["needs-approval", "fixed", "ask"], ["ineligible", "fixed", "allow"], ["ineligible", "ineligible", "allow"], ["ineligible", "writable", "ask"], ["ineligible", "needs-approval", "ask"], ["ineligible", "protected", "deny"], ["protected", "fixed", "deny"]] as const) {
+  for (const [first, second, effect] of [["fixed", "fixed", "allow"], ["writable", "writable", "ask"], ["writable", "fixed", "ask"], ["needs-approval", "fixed", "ask"], ["ineligible", "fixed", "allow"], ["ineligible", "ineligible", "allow"], ["ineligible", "writable", "ask"], ["ineligible", "needs-approval", "ask"], ["ineligible", "protected", "deny"], ["protected", "fixed", "deny"], ["no-right", "no-right", "allow"], ["no-right", "needs-approval", "ask"], ["no-right", "protected", "deny"]] as const) {
     const event = ask()
-    await evaluateDirectoryWrite(event, scope(first, second))
+    const answer = await evaluateDirectoryWrite(event, scope(first, second))
     expect({ first, second, effect: event.effect }).toEqual({ first, second, effect })
+    expect(answer === "no-right").toBe(first === "no-right" && second === "no-right")
   }
 })
 

@@ -3109,10 +3109,10 @@ it.live("package PermissionRequest answers a Code Mode child's ask, and every ho
 // engine; main's R6 projection is a stand-in that resolves directories as given. The command prints the exact error line
 // `touch` prints under the fence (design §2 AB-P02); the real fence is the ui-mac scenario's job.
 describe("v7 BR-11: after-the-fact approval of a write refused mid-command", () => {
-  const { WRITE_APPROVED_RETRY_NOTE, WRITE_REFUSED_NOTE } = require("../context-injection") as typeof import("../context-injection")
+  const { WRITE_APPROVED_RETRY_NOTE, WRITE_NO_RIGHT_NOTE, WRITE_REFUSED_NOTE } = require("../context-injection") as typeof import("../context-injection")
   const refusedIn = (folder: string) => ({ command: `echo "touch: ${folder}/b.txt: Operation not permitted" >&2; exit 1` })
   // `"new-path"` marks a HOME stand-in: a path directly in it is approved as itself (v8 BR-08), as main's NP1 answers.
-  const fakeWriteScope = (outcomes: Record<string, "ineligible" | "protected" | "unavailable" | "new-path"> = {}) => {
+  const fakeWriteScope = (outcomes: Record<string, "ineligible" | "no-right" | "protected" | "unavailable" | "new-path"> = {}) => {
     const granted = new Set<string>()
     const queries: { targets: readonly { absolute: string; directory: string }[] }[] = []
     const scope = async (request: { access: "read" | "write"; targets: readonly { absolute: string; directory: string }[] }) => {
@@ -3121,7 +3121,7 @@ describe("v7 BR-11: after-the-fact approval of a write refused mid-command", () 
       return { revision: 1, targets: request.targets.map((target) => {
         const kind = outcomes[target.directory] === "new-path" ? "new-path" as const : "directory" as const
         const realDirectory = kind === "new-path" ? target.absolute : target.directory
-        const refused = kind === "directory" ? outcomes[target.directory] as "ineligible" | "protected" | undefined : undefined
+        const refused = kind === "directory" ? outcomes[target.directory] as "ineligible" | "no-right" | "protected" | undefined : undefined
         return { absolute: target.absolute, realDirectory, kind, outcome: granted.has(realDirectory) ? "writable" as const : refused ?? "needs-approval" as const }
       }) }
     }
@@ -3416,6 +3416,32 @@ describe("v7 BR-11: after-the-fact approval of a write refused mid-command", () 
     expect(texts(exit)).not.toContain(WRITE_APPROVED_RETRY_NOTE)
     expect(r6.queries.length).toBe(before)
     expect(yield* requests()).toEqual([])
+  }))
+
+  // `/usr/share` and the like: the system does not let this user write there, so no card could open it. The model is told
+  // that, and tells the user, whether a command met the refusal or a file tool.
+  it.live("a folder the system keeps from this user asks no card, and what comes back says that this is why", () => Effect.gen(function* () {
+    const r6 = fakeWriteScope({ "/usr/share": "no-right" })
+    // Asks as the engine's file tools do (ui-mac `file-access-transform`), then meets what the system says there.
+    const inside = async (ctx: any) => ctx.tool.transform((editor: any) => editor.add({ name: "write", description: "writes", input: { type: "object" }, options: { codemode: false }, execute: async (_: unknown, call: any) => {
+      const directoryAccess = { access: "write", targets: [{ absolute: "/usr/share/out.txt", directory: "/usr/share" }] }
+      await ctx.permission.assert({ sessionID: call.sessionID, agent: call.agent, action: "external_directory", resources: ["/usr/share/*"], save: ["/usr/share/*"], metadata: { directoryAccess }, source: { type: "tool", messageID: call.messageID, id: call.id } })
+      throw new Error("EPERM: operation not permitted, open '/usr/share/out.txt'")
+    } }))
+    const { session } = yield* setup({ internal: [ShellTool.Plugin], records: NEUTRAL, readWriteScope: r6.scope, inside })
+    const command = yield* shellCall(session.id, refusedIn("/usr/share"), "call_system").pipe(Effect.timeout("10 seconds"))
+    expect(texts(command).at(-1)).toBe(WRITE_NO_RIGHT_NOTE)
+    const snapshot = yield* (yield* Tool.Service).snapshot(PermissionPolicy.fromRules([ALLOW_ALL]))
+    const file = yield* snapshot.execute({ sessionID: session.id, agent: "build", messageID: "msg_1", call: { type: "tool-call", id: "call_system_file", name: "write", input: {} } } as never).pipe(Effect.exit, Effect.timeout("10 seconds"))
+    expect(JSON.stringify(file)).toContain(WRITE_NO_RIGHT_NOTE)
+    for (const exit of [command, file]) expect(JSON.stringify(exit)).not.toContain(WRITE_REFUSED_NOTE)
+    // A folder that a card can open is asked for as before, beside one that no card opens.
+    const both = yield* Effect.forkChild(shellCall(session.id, { command: `echo "touch: /usr/share/out.txt: Operation not permitted" >&2; echo "touch: /outside-both/b.txt: Operation not permitted" >&2; exit 1` }, "call_both"))
+    const [card] = yield* pending
+    expect(card).toMatchObject({ resources: ["/outside-both/*"] })
+    r6.granted.add("/outside-both")
+    yield* (yield* Permission.Service).reply({ requestID: card!.id, reply: "once" })
+    expect(texts(yield* E.Fiber.join(both)).at(-1)).toBe(WRITE_APPROVED_RETRY_NOTE)
   }))
 
   // The background command keeps running here (its completion would start a real model turn in this host); its result
@@ -3803,12 +3829,12 @@ describe("#2000 software installs ask once in 自动; a saved grant answers them
       }) })
       const other = yield* (yield* Session.Service).create({ location: { directory: (yield* Location.Service).directory }, agent: "build" } as never)
       /** Installs `./x` of `workdir` and answers the card, if there is one, once. Returns whether there was, its call, and what is said. */
-      const run = (sessionID: string, workdir: string, allowed = () => {}, cancel?: any) =>
+      const run = (sessionID: string, workdir: string, allowed = () => {}, cancel?: any, background?: true) =>
         Effect.gen(function* () {
           current = { sessionID, messageID: "msg_1", callID: `call_${randomUUID()}` }
           const { callID } = current
           const snapshot = yield* (yield* Tool.Service).snapshot(PermissionPolicy.fromRules([ALLOW_ALL]))
-          const input = { command: "npm i -g ./x", workdir, description: "install" }
+          const input = { command: "npm i -g ./x", workdir, description: "install", ...(background ? { background } : {}) }
           const fiber = yield* Effect.forkChild(snapshot.execute({ sessionID, agent: "build", messageID: "msg_1", call: { type: "tool-call", id: callID, name: "shell", input }, cancel } as never).pipe(Effect.exit))
           let card: { id: string } | undefined
           while (!card && !fiber.pollUnsafe()) {
@@ -3821,12 +3847,14 @@ describe("#2000 software installs ask once in 自动; a saved grant answers them
             yield* (yield* Permission.Service).reply({ requestID: card.id, reply: "once" } as never)
           }
           const exit = yield* E.Fiber.join(fiber)
-          return { asked: card !== undefined, callID, said: Exit.isFailure(exit) ? String((Cause.squash(exit.cause) as Error).message) : "" }
+          const shellID = Exit.isSuccess(exit) ? (exit.value as { metadata?: { shellID?: string } }).metadata?.shellID : undefined
+          return { asked: card !== undefined, callID, shellID, said: Exit.isFailure(exit) ? String((Cause.squash(exit.cause) as Error).message) : "" }
         })
       /** The same, which the user stops once it runs. */
+      const goes = Effect.gen(function* () { while (fs.existsSync(goesOn)) yield* Effect.sleep("10 millis") })
       const stopped = (sessionID: string) => {
         fs.writeFileSync(goesOn, "")
-        return run(sessionID, here, undefined, Effect.gen(function* () { while (fs.existsSync(goesOn)) yield* Effect.sleep("10 millis") }))
+        return run(sessionID, here, undefined, goes)
       }
       const workspaceKey = policyWorkspace((yield* Location.Service) as never)
       const save = () => {
@@ -3850,9 +3878,32 @@ describe("#2000 software installs ask once in 自动; a saved grant answers them
         const cut = yield* stopped(third.id)
         const after = [cut.asked, (yield* run(third.id, here)).asked, (yield* stopped(third.id)).asked, (yield* run(third.id, here)).asked]
         expect(after).toEqual([true, true, false, true])
-        const { INSTALL_CUT_OFF_NOTE } = yield* Effect.promise(() => import("../context-injection"))
+        const { INSTALL_CUT_OFF_NOTE, installOutcomeNote } = yield* Effect.promise(() => import("../context-injection"))
         expect(cut.said).toContain("Command interrupted by the user")
         expect(cut.said).toContain(INSTALL_CUT_OFF_NOTE)
+        // One that takes long goes on in the background. It ends when its result is told, with the same said of it, and the same kept.
+        const { recordInstallOutcome } = yield* Effect.promise(() => import("./install-approval"))
+        const { ShellResult } = yield* Effect.promise(() => import("../../../core/src/shell/result"))
+        const { Message } = yield* Effect.promise(() => import("../../../ai/src/schema/messages"))
+        const hooks = yield* PluginHooks.Service
+        const landed = { manager: "npm", folder: "/own/bin", isTheirs: true, found: ["x"], hidden: [], shadowed: [], fenced: false }
+        const long = (state: "completed" | "cancelled", text: string) =>
+          Effect.gen(function* () {
+            const { id: sessionID } = yield* (yield* Session.Service).create({ location: { directory: (yield* Location.Service).directory }, agent: "build" } as never)
+            fs.writeFileSync(goesOn, "")
+            const { shellID } = yield* run(sessionID, here, undefined, undefined, true)
+            yield* goes
+            recordInstallOutcome(current, [landed])
+            const told = () => hooks.trigger("session", "context", { sessionID, agent: "build", model: { providerID: "test", id: "test" }, system: [], options: {}, tools: {},
+              messages: [Message.make({ role: "user", content: ShellResult.notification({ jobID: shellID!, shellID: shellID!, command: "npm i -g ./x", state, text }).text })] } as never)
+            const notes = (event: any) => (event.messages[0].content as { text: string }[]).slice(1).map((part) => part.text)
+            const first = notes(yield* told())
+            expect(notes(yield* told())).toEqual(first)
+            return { notes: first, asked: (yield* run(sessionID, here)).asked }
+          })
+        expect(yield* long("completed", "added 1 package")).toEqual({ notes: [installOutcomeNote(landed)], asked: true })
+        expect(yield* long("completed", "npm error\n\nExit code: 1")).toEqual({ notes: [installOutcomeNote(landed)], asked: false })
+        expect(yield* long("cancelled", "Cancelled")).toEqual({ notes: [INSTALL_CUT_OFF_NOTE, installOutcomeNote(landed)], asked: true })
       } finally {
         fs.rmSync(rulesFile(), { force: true })
         fs.rmSync(bin, { recursive: true, force: true })

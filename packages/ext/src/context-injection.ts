@@ -625,6 +625,7 @@ function toolFailureFragments(): (TemplateFragment | TextFragment | WrapperFragm
     ),
     ...Object.entries(WEB_SEARCH_OFF_TEMPLATES).map(([id, template]) => defineTemplate({ id, sink: "tool-failure", template, maxBytes: CAP_DESCRIPTION })),
     defineText({ id: WRITE_REFUSED_ID, sink: "tool-failure", text: WRITE_REFUSED_NOTE, maxBytes: CAP_DESCRIPTION }),
+    defineText({ id: WRITE_NO_RIGHT_ID, sink: "tool-failure", text: WRITE_NO_RIGHT_NOTE, maxBytes: CAP_DESCRIPTION }),
     defineText({ id: OPERATION_REFUSED_ID, sink: "tool-failure", text: OPERATION_REFUSED_NOTE, maxBytes: CAP_DESCRIPTION }),
     defineText({ id: WRITE_APPROVED_RETRY_ID, sink: "tool-failure", text: WRITE_APPROVED_RETRY_NOTE, maxBytes: CAP_DESCRIPTION }),
     defineText({ id: NOTHING_PRODUCED_ID, sink: "tool-failure", text: NOTHING_PRODUCED_NOTE, maxBytes: CAP_DESCRIPTION }),
@@ -674,6 +675,10 @@ export function networkEgressNote(state: "waiting" | "denied" | "timed-out" | "u
 export const WRITE_REFUSED_ID = "sandbox.write-refused"
 export const WRITE_REFUSED_NOTE =
   "The system refused this write (operation not permitted). Do not try other ways to write it and do not look for workarounds; stop and tell the user which write was refused."
+/** The same where this user has no right to write, `/usr/share` for one: no card opens it (R6 `no-right`). */
+export const WRITE_NO_RIGHT_ID = "sandbox.write-no-right"
+export const WRITE_NO_RIGHT_NOTE =
+  "This write was refused because the user's own account on this computer has no right to write there, as with the folders of the system, and nothing they can allow in Code Puppy opens it. Do not try other ways to write it. Tell the user which place it is and that this is the reason, and offer a folder of their own instead."
 /**
  * #2018: a shell refusal the output shows is not a write (a set-id program such as `ps`, a script's interpreter, a `/dev/tcp`
  * connection): the same stop, without calling it a write (policy/display.ts `attachWriteDenied`).

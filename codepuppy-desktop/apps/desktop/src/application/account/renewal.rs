@@ -7,7 +7,7 @@ use super::*;
 impl HostCore {
     /// Renews the credentials if that is due, one renewal at a time.
     pub(in crate::application) fn follow_renewal(&mut self) {
-        if self.account.is_renewing || self.data_clear.is_running() || !self.start.account_known() {
+        if self.account.is_renewing || !self.start.account_known() {
             return;
         }
         let Some((service, gateway)) = self.account.connection() else { return };
@@ -21,7 +21,7 @@ impl HostCore {
                 None
             })
         };
-        let renewal = Job::on(LaneName::Renewal, renew).within(&[]).lost_untold();
+        let renewal = Job::on(LaneName::Renewal, renew).within(&[]).lost_untold().by_itself();
         self.account.is_renewing = self.submit(renewal.if_lost(|own, _, _| own.is_renewing = false)).is_ok();
     }
 }

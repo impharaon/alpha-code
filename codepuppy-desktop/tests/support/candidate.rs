@@ -896,9 +896,10 @@ pub fn engine_of(folder: &Path) -> (EngineInstall, &'static str) {
     (install, source)
 }
 
-/// The processes of this computer that run the engine of `install`, by their command lines.
+/// The processes of this computer that run the engine of `install`, each by its number and its command line: one that
+/// took the place of another is told from it.
 pub fn processes_of(install: &EngineInstall) -> Vec<String> {
-    let listed = Command::new("/bin/ps").args(["-Awwo", "command="]).output().unwrap();
+    let listed = Command::new("/bin/ps").args(["-Awwo", "pid=,command="]).output().unwrap();
     let entry = install.entry.to_str().unwrap().to_owned();
     let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
     listed.lines().filter(|line| line.contains(&entry)).map(str::to_owned).collect()

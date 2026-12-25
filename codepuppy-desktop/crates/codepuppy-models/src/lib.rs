@@ -37,7 +37,8 @@ pub use catalog_wire::{
 };
 pub use custom_providers::{
     BaseUrlRejection, CustomModelEntryV1, CustomProviderEdit, CustomProviderEntryV1, CustomProviderError,
-    CustomProviderProtocol, CustomProvidersV1, EngineProjectionTrigger, classify_base_url, is_reserved_provider_id,
+    CustomProviderProtocol, CustomProvidersV1, EndpointClash, EndpointPart, EngineProjectionTrigger, classify_base_url,
+    is_reserved_provider_id,
 };
 pub use recovery::{ModelRecoveryAction, RecoveryPage, preflight_recovery, selected_recovery, send_recovery};
 pub use refresh::{ListFailure, ListRefresh};

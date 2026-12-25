@@ -67,7 +67,7 @@ use codepuppy_desktop::application::AskingEngine;
 use codepuppy_desktop::composition::account_link::AccountLink;
 use codepuppy_desktop::composition::egress::EngineEgress;
 use codepuppy_desktop::composition::engine::{
-    EngineActivatorPort, EngineInstanceId, EngineLossWatcher, EngineRuntimePorts, EngineStart,
+    Aspect, EngineActivatorPort, EngineInstanceId, EngineLossWatcher, EngineRuntimePorts, EngineStart,
 };
 use codepuppy_desktop::runtime::{StartFailure, StopReport};
 use codepuppy_desktop::{
@@ -1539,6 +1539,31 @@ fn restarted(root: &TempRoot) -> (Arc<AccountLink>, DesktopHost) {
     (link, host)
 }
 
+/// The stored keys are there and cannot be read now. All of them are written at once, so a key that is saved then would
+/// cost every other.
+#[cfg(unix)]
+#[test]
+fn a_key_saved_while_the_stored_ones_cannot_be_read_costs_no_other() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = TempRoot::new("w1-byok-closed", BuildChannel::Dev);
+    let (link, host) = restarted(&root);
+    for (provider, key) in keys(&[("deepseek", "sk-w1-old"), ("zhipuai", "sk-w1-other")]) {
+        link.save_byok_key(provider, key).unwrap();
+    }
+    drop(host);
+    let path = sealed_composition(&root).layout.path(LayoutKey::ByokKeys).to_path_buf();
+    let allow = |mode| fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+    allow(0o000);
+    let (link, host) = restarted(&root);
+    let refused = link.save_byok_key(provider("minimax"), secret("sk-w1-new")).unwrap_err();
+    let denied = MutationFailure::definite(codepuppy_contracts::storage::StorageFailure::PermissionDenied);
+    assert_eq!(refused, codepuppy_desktop::HostError::Account(DomainError::CredentialStore(denied)));
+    allow(0o600);
+    link.save_byok_key(provider("minimax"), secret("sk-w1-new")).unwrap();
+    let all = [("deepseek", "sk-w1-old"), ("minimax", "sk-w1-new"), ("zhipuai", "sk-w1-other")];
+    assert_eq!(given(&link, &host), keys(&all));
+}
+
 /// A start over the `stored` keys that reads them after its first frame. The first to read them, the start
 /// or an edit, waits at the gate with what it read.
 fn started_over(root: &TempRoot, stored: &[(&str, &str)]) -> (Arc<AccountLink>, DesktopHost, Arc<StepGate>) {
@@ -2147,6 +2172,10 @@ impl EngineActivatorPort for CallingEngine {
 
     fn call_models_as(&self, account: Arc<AccountLink>) {
         self.account.set(account).ok();
+    }
+
+    fn is_behind(&self, instance: EngineInstanceId, aspect: Aspect) -> bool {
+        self.engine.is_behind(instance, aspect)
     }
 }
 

@@ -253,6 +253,15 @@ messages! {
         zh: "自定义节点文件已损坏，没有改动。修复会先备份原文件，再重新开始",
         en: "The endpoint file is damaged and was left as it was. Repair backs up the file first, then starts a new one."
     }
+    ModelsCustomClash = "models.custom.clash" {
+        zh: "同一处已在别处改动，没有保存。再次保存会用你填的",
+        en: "The same part was changed elsewhere, so nothing was saved. Saving again stores yours."
+    }
+    ModelsCustomGone = "models.custom.gone" {
+        zh: "这个服务商已在别处移除，没有保存。再次保存会重新添加",
+        en: "This provider was removed elsewhere, so nothing was saved. Saving again adds it."
+    }
+    ModelsCustomElsewhere = "models.custom.elsewhere" { zh: "已在别处改为 {}", en: "Changed elsewhere to {}" }
     ModelsCustomRepair = "models.custom.repair" { zh: "修复节点文件", en: "Repair endpoint file" }
     ModelsByokLabel = "models.byok.label" { zh: "内置服务商密钥", en: "Built-in provider keys" }
     ModelsByokConfigured = "models.byok.configured" { zh: "已配置", en: "Configured" }
@@ -544,6 +553,90 @@ messages! {
     BuildReleased = "build.origin.released" { zh: "正式发布", en: "released" }
     BuildLocal = "build.origin.local" { zh: "本机构建", en: "local build" }
     BuildUnknown = "build.unknown" { zh: "未知", en: "Unknown" }
+    SettingsDocuments = "settings.runtimes.documents" { zh: "文档转换组件", en: "Document conversion" }
+    SettingsDocumentsPurpose = "settings.runtimes.documents.purpose" {
+        zh: "生成与转换 Word、Excel、PPT、PDF",
+        en: "Makes and converts Word, Excel, PowerPoint and PDF files"
+    }
+    SettingsDocumentsNotHere = "settings.runtimes.documents.not-here" {
+        zh: "这个平台没有发布文档转换组件",
+        en: "There is no document conversion for this system"
+    }
+    SettingsSpeech = "settings.runtimes.speech" { zh: "本地语音识别模型", en: "Speech recognition model" }
+    SettingsSpeechPurpose = "settings.runtimes.speech.purpose" {
+        zh: "在本机把音视频里的说话转成文字",
+        en: "Writes down the speech in audio and video, on this computer"
+    }
+    SettingsCommandLine = "settings.runtimes.command-line" { zh: "命令行工具", en: "Command line tool" }
+    SettingsCommandLinePurpose = "settings.runtimes.command-line.purpose" {
+        zh: "在终端里使用 Code Puppy",
+        en: "Use Code Puppy in a terminal"
+    }
+    SettingsCommandLineOpens = "settings.runtimes.command-line.opens" {
+        zh: "终端里输入 codepuppy 打开（{}）",
+        en: "Type codepuppy in a terminal to open it ({})"
+    }
+    SettingsCommandLineNotOnPath = "settings.runtimes.command-line.not-on-path" {
+        zh: "已装到 {}；把 ~/.local/bin 加进 PATH 后可在终端里输入 codepuppy",
+        en: "It is at {}. Add ~/.local/bin to PATH to type codepuppy in a terminal"
+    }
+    SettingsCommandLineBroken = "settings.runtimes.command-line.broken" {
+        zh: "命令行入口指向的不是当前安装的 Code Puppy",
+        en: "The command opens another copy of Code Puppy than this one"
+    }
+    SettingsCommandLineTaken = "settings.runtimes.command-line.taken" {
+        zh: "{} 已被别的程序占用，没有覆盖",
+        en: "{} belongs to another program and was left as it is"
+    }
+    SettingsCommandLineOnlyMac = "settings.runtimes.command-line.only-mac" {
+        zh: "命令行入口只在 macOS 上提供",
+        en: "The command is there on macOS only"
+    }
+    SettingsCommandLineNotHere = "settings.runtimes.command-line.not-here" {
+        zh: "开发版不安装命令行入口",
+        en: "A development build installs no command"
+    }
+    SettingsCommandLineNotPermitted = "settings.runtimes.command-line.not-permitted" {
+        zh: "没有写入 ~/.local/bin 的权限",
+        en: "You may not write to ~/.local/bin"
+    }
+    SettingsCommandLineNotWritten = "settings.runtimes.command-line.not-written" {
+        zh: "没能写入 ~/.local/bin/codepuppy",
+        en: "~/.local/bin/codepuppy could not be written"
+    }
+    SettingsRuntimeReady = "settings.runtimes.ready" { zh: "就绪", en: "Ready" }
+    SettingsRuntimeMissing = "settings.runtimes.missing" { zh: "未安装", en: "Not installed" }
+    SettingsRuntimeFetching = "settings.runtimes.fetching" { zh: "正在下载", en: "Downloading" }
+    SettingsRuntimeFailed = "settings.runtimes.failed" { zh: "安装失败", en: "Not installed: failed" }
+    SettingsRuntimeInstall = "settings.runtimes.install" { zh: "安装", en: "Install" }
+    SettingsRuntimeUpdate = "settings.runtimes.update" { zh: "更新", en: "Update" }
+    SettingsRuntimeNewer = "settings.runtimes.newer" { zh: "可更新到 {}", en: "{} is available" }
+    SettingsRuntimeVersion = "settings.runtimes.version" { zh: "版本 {}", en: "Version {}" }
+    SettingsRuntimeProgress = "settings.runtimes.progress" { zh: "{}下载进度", en: "{}: download progress" }
+    SettingsRuntimeStop = "settings.runtimes.stop" { zh: "取消下载{}", en: "Cancel the download: {}" }
+    SettingsRuntimeIsReady = "settings.runtimes.is-ready" { zh: "{}已就绪", en: "Ready: {}" }
+    SettingsRuntimeStopped = "settings.runtimes.stopped" { zh: "已取消下载{}", en: "Download cancelled: {}" }
+    SettingsRuntimeNotInstalled = "settings.runtimes.not-installed" { zh: "没能安装{}", en: "Couldn’t install: {}" }
+    SettingsRuntimeUnreachable = "settings.runtimes.unreachable" {
+        zh: "连不上下载服务，请检查网络后重试",
+        en: "The download service can’t be reached. Check your connection and try again"
+    }
+    SettingsRuntimeTimedOut = "settings.runtimes.timed-out" {
+        zh: "下载服务没有及时回应，请稍后重试",
+        en: "The download service didn’t answer in time. Try again later"
+    }
+    SettingsRuntimeRefused = "settings.runtimes.refused" {
+        zh: "下载服务返回 HTTP {}",
+        en: "The download service answered HTTP {}"
+    }
+    SettingsRuntimeOtherContent = "settings.runtimes.other-content" {
+        zh: "下载的内容不完整或不对，请重试",
+        en: "What was downloaded is incomplete or not right. Try again"
+    }
+    SettingsRuntimeNotDeclared = "settings.runtimes.not-declared" {
+        zh: "这次安装的 Code Puppy 没有带它的下载信息",
+        en: "This installation of Code Puppy doesn’t say where to get it"
+    }
     SettingsWsl = "settings.runtimes.wsl" { zh: "WSL", en: "WSL" }
     SettingsWslOnlyThere = "settings.runtimes.wsl.only-there" { zh: "只在 Windows 上可用", en: "Only on Windows" }
     SettingsRuntimeUnsupported = "settings.runtimes.unsupported" { zh: "不适用", en: "Not applicable" }
@@ -581,6 +674,10 @@ messages! {
     SettingsCapabilityCountsNextStart = "settings.capability.counts.next-start" {
         zh: "已保存，重新打开应用后生效",
         en: "Saved. It takes effect the next time the app is opened."
+    }
+    SettingsCapabilityCountsNextMessage = "settings.capability.counts.next-message" {
+        zh: "已保存，但没能载入，下次发送消息时再试",
+        en: "Saved, but it couldn’t be loaded. It is tried again with your next message."
     }
     SettingsCapabilityBroken = "settings.capability.broken" {
         zh: "现有能力配置格式有误，没有生效，请在下面改好后保存",

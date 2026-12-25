@@ -887,7 +887,7 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
             .on_window_focus(|shell: &mut WindowShell, is_focused, _: &mut Tx| {
                 shell.host.window_in_front(shell.window, is_focused);
                 if is_focused {
-                    shell.host.window_focused();
+                    shell.host.window_focused(shell.window);
                 } else {
                     shell.host.follow_recording(shell.window, None);
                 }

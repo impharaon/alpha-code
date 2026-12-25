@@ -8,15 +8,15 @@
 use std::collections::BTreeMap;
 
 use codepuppy_contracts::session::PromptDelivery;
-use codepuppy_contracts::settings::CodePuppySettings;
+use codepuppy_contracts::settings::{CodePuppySettings, MemorySettings};
 use codepuppy_ui::components::{Banner, Button, InlineNotice, PageScaffold, Picture, SaveStatus, SettingRow, Stack};
 use codepuppy_ui::{Command, IconName, Locale, Message, Node, ShortcutReport, ThemeChoice, Tone, UiIntent, nodes};
 
 use crate::allowed::{AllowedView, SitesView};
 use crate::sections::{
-    AlertKind, FOLLOWUP_KEY, FONT_SIZE_KEY, GeneralToggle, LANGUAGE_KEY, MEMORY_MAX_ITEMS, OPEN_FILES_WITH_KEY,
-    ProblemView, ShortcutRecording, StartedView, TABS_KEY, VersionView, listed_commands, saving_rows,
-    shortcut_field_key,
+    AlertKind, ComponentId, ComponentView, FOLLOWUP_KEY, FONT_SIZE_KEY, GeneralToggle, LANGUAGE_KEY, MEMORY_MAX_ITEMS,
+    OPEN_FILES_WITH_KEY, ProblemView, ShortcutRecording, StartedView, TABS_KEY, VersionView, listed_commands,
+    saving_rows, shortcut_field_key,
 };
 use crate::tool_rules::{ToolsAction, ToolsView};
 use crate::{DocumentHealth, SettingsSectionTab};
@@ -218,6 +218,8 @@ pub struct ViewProps {
     pub restart: StartedView,
     /// What does not work where the window is.
     pub problems: Vec<ProblemView>,
+    /// The parts of this computer the user can have installed; `None` until somebody looked what is here.
+    pub components: Option<Vec<ComponentView>>,
     pub version: VersionView,
     /// Whether this is Windows, whose Linux subsystem the page of the runtimes knows nothing of yet.
     pub has_wsl: bool,
@@ -317,6 +319,10 @@ pub enum FeatureAction {
     RestartEngine,
     /// Does what the button of the problem with this key says.
     SolveProblem(String),
+    /// Has this part fetched or put in its place, or brought up to date.
+    InstallComponent(ComponentId),
+    /// Gives up the download of this part.
+    StopComponent(ComponentId),
     CheckForUpdates,
     /// Puts what the build says of itself on the clipboard.
     CopyVersion,
@@ -343,6 +349,17 @@ impl FeatureAction {
             Self::SetShortcut(command, _) => shortcut_field_key(*command),
             _ => None,
         }
+    }
+
+    /// Whether the change says what of the memory goes along with a message. [`Self::edit_ui`] knows: of two documents
+    /// that say it otherwise, such a change makes at least one say something else.
+    pub fn sets_memory(&self) -> bool {
+        let changes = |inject, max_items| {
+            let before = MemorySettings { inject, max_items };
+            let mut ui = CodePuppySettings { memory: before.clone(), ..CodePuppySettings::default() };
+            self.edit_ui(&mut ui) && ui.memory != before
+        };
+        *self == Self::Repair || changes(true, *MEMORY_MAX_ITEMS.start()) || changes(false, *MEMORY_MAX_ITEMS.end())
     }
 
     /// Applies this action to the `ui` candidate, touching only the field it names. Returns false
@@ -398,6 +415,8 @@ impl FeatureAction {
             | Self::ExportLogs
             | Self::RestartEngine
             | Self::SolveProblem(_)
+            | Self::InstallComponent(_)
+            | Self::StopComponent(_)
             | Self::CheckForUpdates
             | Self::CopyVersion
             | Self::Repair

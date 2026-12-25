@@ -14,6 +14,7 @@ use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_contracts::settings::SettingsAuthority;
 use codepuppy_session::DraftKey;
 use codepuppy_session::composer::Offer;
+use codepuppy_settings::DocumentState;
 use codepuppy_ui::{Column, Columns, DesktopTheme, Locale, Node, ThemeChoice};
 use codepuppy_workspace::DeepLinkRoute;
 use feature_customization::{PageDialog, Shown};
@@ -120,6 +121,8 @@ pub struct Presented {
     pub system_dark: bool,
     /// The settings authority the window showed: its edit base.
     pub settings: Option<SettingsAuthority>,
+    /// What the document of the settings was then.
+    pub document: DocumentState,
     /// The account epoch the window showed; its account presses carry it, so a press in a window
     /// still showing an earlier account is dropped.
     pub account_epoch: AccountEpoch,

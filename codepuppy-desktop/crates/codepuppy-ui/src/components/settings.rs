@@ -139,7 +139,7 @@ pub struct SettingRow {
     pub is_alert: bool,
     pub is_nested: bool,
     pub is_compact: bool,
-    pub places: Places<3>,
+    pub places: Places<4>,
 }
 
 impl SettingRow {
@@ -205,6 +205,8 @@ impl SettingRow {
         fn badge => 1;
         /// The control at the right.
         fn control => 2;
+        /// What stands under the description: a second line, how far something got.
+        fn below => 3;
     }
 
     /// How the last change went, for the right side.
@@ -285,7 +287,9 @@ impl Part for SettingRow {
             let words = draw.words(draw.say(words), TextSize::Caption, Weight::Regular, palette.text_muted);
             words.font(style.lh(style.size * leading::SNUG)).mt(2.0)
         });
-        let words = draw.beside_buttons(col()).child(title).children(description);
+        let below = self.places.at(3);
+        let below = (!below.is_empty()).then(|| col().w_full().mt(4.0).children(draw.nodes(below)));
+        let words = draw.beside_buttons(col()).child(title).children(description).children(below);
         let retry = self.retry.filter(|_| self.status == SaveStatus::Error).map(|retry| {
             let button = Button::new(format!("{}:retry", self.key), Message::CommonRetry).xs().icon(IconName::Refresh);
             button.drawn(draw, Some(draw.press(retry)))

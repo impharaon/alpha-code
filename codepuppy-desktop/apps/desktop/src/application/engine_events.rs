@@ -1217,7 +1217,7 @@ mod tests {
     use crate::application::input::tests::run_tool;
     use crate::application::kernel::LOOK_UPS;
     use crate::composition::engine::{
-        DirectoryOpened, EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineRuntimePorts, EngineSite,
+        Aspect, DirectoryOpened, EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineRuntimePorts, EngineSite,
         EngineStart, LazyRegistration,
     };
     use crate::runtime::resource_registry::DataRootKey;
@@ -1308,6 +1308,10 @@ mod tests {
         }
 
         fn disconnect_engine(&self, _: EngineInstanceId) {}
+
+        fn is_behind(&self, _: EngineInstanceId, _: Aspect) -> bool {
+            false
+        }
     }
 
     impl codepuppy_session::PromptTransportPort for Handle {

@@ -76,7 +76,7 @@ const fn file_refused(why: FileRefusal) -> Message {
     }
 }
 
-/// Key of what a window says of something that went well.
+/// Key of what a window says for a moment.
 pub const TOAST_KEY: &str = "app/toast";
 
 /// What a window says of something that went well and shows nowhere else.
@@ -84,9 +84,9 @@ pub fn done(message: Message) -> Toast {
     Toast::new(TOAST_KEY, ToastLook::Success, message)
 }
 
-/// [`done`] in the corner of the window.
-pub fn toasts(message: Message) -> Node {
-    Toasts::new("app/toasts", vec![done(message)]).into()
+/// `toast` in the corner of the window.
+pub fn toasts(toast: Toast) -> Node {
+    Toasts::new("app/toasts", vec![toast]).into()
 }
 
 /// Why a window's press failed, in words that name what to do next. Failures the user gets out of in the
@@ -101,7 +101,7 @@ pub(crate) fn window_error(error: &HostError) -> Message {
             Message::ConversationEngineOffline
         }
         // Nothing was accepted; what was typed or chosen is still there.
-        HostError::Busy(TaskSubmitError::QueueFull)
+        HostError::Busy(TaskSubmitError::QueueFull | TaskSubmitError::Clearing)
         | HostError::Session(SessionError::SubmissionInFlight)
         | HostError::DeepLink(DeepLinkError::QueueFull)
         | HostError::Clear(ClearError::AlreadyRunning) => Message::AppBusy,
@@ -223,6 +223,8 @@ const fn models_error(error: &ModelsError) -> Message {
             CustomProviderError::NotLoaded => Message::AppBusy,
             CustomProviderError::Unreadable => Message::ModelsCustomUnreadable,
             CustomProviderError::Damaged => Message::ModelsCustomDamaged,
+            CustomProviderError::Changed(clash) if clash.stored.is_none() => Message::ModelsCustomGone,
+            CustomProviderError::Changed(_) => Message::ModelsCustomClash,
             CustomProviderError::InvalidId
             | CustomProviderError::ReservedId(_)
             | CustomProviderError::MissingName

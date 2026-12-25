@@ -63,7 +63,7 @@ use codepuppy_desktop::application::system::SystemPorts;
 use codepuppy_desktop::composition::account_link::AccountLink;
 use codepuppy_desktop::composition::egress::EngineEgress;
 use codepuppy_desktop::composition::engine::{
-    EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineLossWatcher, EngineRuntimePorts, EngineStart,
+    Aspect, EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineLossWatcher, EngineRuntimePorts, EngineStart,
 };
 use codepuppy_desktop::composition::managed_engine::{EngineInstall, ManagedEngineActivator, ManagedEngineConfig};
 use codepuppy_desktop::runtime::resource_registry::CancelFlag;
@@ -405,8 +405,12 @@ impl EngineActivatorPort for Observed {
         self.activator.answer_with(answers);
     }
 
-    fn refresh_models(&self, instance: EngineInstanceId) -> bool {
-        self.activator.refresh_models(instance)
+    fn is_behind(&self, instance: EngineInstanceId, aspect: Aspect) -> bool {
+        self.activator.is_behind(instance, aspect)
+    }
+
+    fn refresh_models(&self, instance: EngineInstanceId) {
+        self.activator.refresh_models(instance);
     }
 }
 

@@ -21,6 +21,8 @@ pub enum InEffect {
     Now,
     /// Once nothing runs in the engines: they load it then.
     OnceIdle,
+    /// With the next message: the engine that runs could not load it, and another takes its place then.
+    NextMessage,
     /// With the next start: the engines that run could not be handed it.
     NextStart,
 }
@@ -35,6 +37,8 @@ enum Standing {
     Loaded,
     /// They were asked to load it, as the change of this number.
     Asked(u64),
+    /// One of them was asked for this change and could not load it.
+    NotLoaded(u64),
     NotHanded,
 }
 
@@ -45,7 +49,7 @@ impl ConfigurationUse {
         match (came_to, self.0) {
             (HandOver::NoneRuns, _) => self.0 = Standing::Loaded,
             (HandOver::Failed, _) => self.0 = Standing::NotHanded,
-            (HandOver::Same, Standing::Loaded | Standing::Asked(_)) => {}
+            (HandOver::Same, Standing::Loaded | Standing::Asked(_) | Standing::NotLoaded(_)) => {}
             // A copy whose write failed may be there all the same, and nobody was asked to load that.
             (HandOver::Changed, _) | (HandOver::Same, Standing::NotHanded) => return true,
         }
@@ -59,9 +63,18 @@ impl ConfigurationUse {
 
     /// Every engine that runs works by what there was with `change`. Returns whether that is news here.
     pub fn loaded(&mut self, change: u64) -> bool {
-        let is_news = matches!(self.0, Standing::Asked(wanted) if wanted <= change);
+        let is_news = matches!(self.0, Standing::Asked(wanted) | Standing::NotLoaded(wanted) if wanted <= change);
         if is_news {
             self.0 = Standing::Loaded;
+        }
+        is_news
+    }
+
+    /// An engine that runs could not load what there was with `change`. Returns whether that is news here.
+    pub fn not_loaded(&mut self, change: u64) -> bool {
+        let is_news = matches!(self.0, Standing::Asked(wanted) if wanted <= change);
+        if is_news {
+            self.0 = Standing::NotLoaded(change);
         }
         is_news
     }
@@ -70,6 +83,7 @@ impl ConfigurationUse {
         match self.0 {
             Standing::Loaded => InEffect::Now,
             Standing::Asked(_) => InEffect::OnceIdle,
+            Standing::NotLoaded(_) => InEffect::NextMessage,
             Standing::NotHanded => InEffect::NextStart,
         }
     }
@@ -108,8 +122,23 @@ mod tests {
     }
 
     #[test]
+    fn what_an_engine_could_not_load_waits_for_the_one_that_takes_its_place() {
+        let mut configuration = ConfigurationUse::default();
+        assert!(!configuration.not_loaded(1), "it was asked for nothing of the user");
+        assert!(configuration.handed(HandOver::Changed));
+        configuration.asked(Some(3));
+        assert!(!configuration.not_loaded(2), "that was before");
+        assert!(configuration.not_loaded(3));
+        assert_eq!(configuration.in_effect(), InEffect::NextMessage);
+        assert!(!configuration.handed(HandOver::Same) && !configuration.loaded(2));
+        assert_eq!(configuration.in_effect(), InEffect::NextMessage);
+        assert!(configuration.loaded(3), "the next engine began with it");
+        assert_eq!(configuration.in_effect(), InEffect::Now);
+    }
+
+    #[test]
     fn without_an_engine_there_is_nothing_to_wait_for() {
-        for before in [Standing::Asked(2), Standing::NotHanded] {
+        for before in [Standing::Asked(2), Standing::NotLoaded(2), Standing::NotHanded] {
             let mut configuration = ConfigurationUse(before);
             assert!(!configuration.handed(HandOver::NoneRuns));
             assert_eq!(configuration.in_effect(), InEffect::Now);

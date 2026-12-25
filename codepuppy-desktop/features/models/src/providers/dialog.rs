@@ -8,11 +8,10 @@ use codepuppy_ui::{ChoiceLabel, Message, Node, Tone, UiIntent, nodes};
 
 use super::ProvidersAction;
 use crate::form::{CustomProviderField, CustomProviderForm, EndpointProtocol, FormProblem};
+use crate::form::{DIALOG_PROTOCOL_KEY as PROTOCOL_KEY, IMAGES_KEY};
 
 /// Key of the choice of the provider a key is of.
 const PROVIDER_KEY: &str = "models/provider-choice";
-/// Key of the choice of the interface an endpoint has.
-const PROTOCOL_KEY: &str = "models/provider-protocol";
 const CLOSE_COMMAND: &str = "models.providers.close";
 const TEST_COMMAND: &str = "models.providers.test-typed";
 const SAVE_COMMAND: &str = "models.providers.save";
@@ -47,9 +46,16 @@ pub struct ProviderDialog {
     pub providers: Vec<ProviderName>,
     /// How the provider answered to what is typed now.
     pub test: Option<TestView>,
+    /// The keys of the fields that were changed elsewhere as well, and what each says of it.
+    pub elsewhere: Vec<(&'static str, String)>,
 }
 
 impl ProviderDialog {
+    /// What the field `key` says of a change that was made elsewhere.
+    fn changed_elsewhere(&self, key: &str) -> Option<ChoiceLabel> {
+        self.elsewhere.iter().find(|(field, _)| *field == key).map(|(_, words)| ChoiceLabel::Text(words.clone()))
+    }
+
     fn field(&self, field: CustomProviderField) -> TextField {
         let (label, example) = match field {
             CustomProviderField::Id | CustomProviderField::Name => {
@@ -63,15 +69,16 @@ impl ProviderDialog {
             CustomProviderField::ApiKey => (Message::ProvidersKey, Message::ProvidersKeyExample.into()),
         };
         // An id is made from the name, so what is wrong with it is said there.
-        let is_refused = match self.form.problem {
+        let is_refused = match &self.form.problem {
             Some(FormProblem::Refused(CustomProviderField::Id)) => field == CustomProviderField::Name,
-            Some(FormProblem::Refused(refused)) => field == refused,
+            Some(FormProblem::Refused(refused)) => field == *refused,
             _ => false,
         };
+        let refused = is_refused.then(|| Message::SettingsErrorInvalidInput.into());
         TextField::new(field.key(), label, self.form.shown(field))
             .placeholder(example)
             .label_aside()
-            .error(is_refused.then_some(Message::SettingsErrorInvalidInput))
+            .error(refused.or_else(|| self.changed_elsewhere(field.key())))
     }
 
     /// What is asked of the user, one under another.
@@ -88,9 +95,11 @@ impl ProviderDialog {
             let protocols = EndpointProtocol::ALL.map(|protocol| Item::new(protocol.label()));
             let chosen = EndpointProtocol::ALL.iter().position(|protocol| *protocol == self.form.protocol);
             let protocol = Select::new(PROTOCOL_KEY, Message::ProvidersApi, protocols, chosen).label_aside();
+            let protocol = protocol.error(self.changed_elsewhere(PROTOCOL_KEY));
             let images = Checkbox::new("models/custom-images", Message::ProvidersSeesImages, self.form.images);
             let images = images.press(IMAGES_COMMAND);
-            let images = FormField::new("models/custom-images-field", Message::ProvidersVision, images).label_aside();
+            let images = FormField::new(IMAGES_KEY, Message::ProvidersVision, images).label_aside();
+            let images = images.error(self.changed_elsewhere(IMAGES_KEY));
             fields.extend(nodes![
                 self.field(CustomProviderField::Name),
                 protocol,
@@ -111,6 +120,7 @@ impl ProviderDialog {
                 (Tone::Danger, Message::AppOperationUnconfirmed.into())
             }
             (Some(FormProblem::Unconfirmed), _) => (Tone::Danger, Message::ModelsCustomUnconfirmed.into()),
+            (Some(FormProblem::Changed(parts)), _) => (Tone::Danger, FormProblem::changed(parts).into()),
             (_, Some(TestView::Passed(says))) => (Tone::Success, ChoiceLabel::Text(says.clone())),
             (_, Some(TestView::Failed(why))) => (Tone::Danger, why.clone()),
             (_, Some(TestView::Running) | None) => return None,

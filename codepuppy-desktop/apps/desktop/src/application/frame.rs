@@ -33,7 +33,7 @@ impl HostCore {
                 Surface::Settings => Some(PresentedPage::Settings(Box::new(PresentedSettings {
                     rules: state.parts.approvals().saved_rules().cloned(),
                     tools: state.parts.tool_rules().of().cloned(),
-                    props: self.settings_props(state, settings),
+                    props: self.settings_props(window, state, settings),
                 }))),
                 Surface::Models if state.parts.models().shows_providers() => {
                     Some(PresentedPage::Providers(Box::new(self.providers_props(state, settings, &models))))
@@ -242,6 +242,7 @@ impl DesktopHost {
             theme,
             system_dark: env.system_dark,
             settings: settings.ui.clone(),
+            document: settings.state,
             account_epoch,
             followup: ui.general.followup,
             font_size: ui.appearance.font_size,

@@ -6,23 +6,23 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use codepuppy_contracts::settings::{CodePuppySettings, SettingsAuthority};
+use codepuppy_contracts::settings::CodePuppySettings;
 use codepuppy_engine::configuration::InEffect;
 use codepuppy_models::preferred_model_ref;
 use codepuppy_platform::system::editors::EDITORS;
 use codepuppy_platform::system::sound_player::SOUNDS;
 use codepuppy_settings::{
     CapabilityDocument, CapabilityEditError, ClashingPlace, DocumentState, DomainError as SettingsError,
-    SettingsService, Snapshot as SettingsSnapshot,
+    SettingsService, ShownTo, Snapshot as SettingsSnapshot,
 };
 use codepuppy_ui::host::KeyPlatform;
 use codepuppy_ui::{I18nCatalog, Locale, Message, ShortcutReport, ThemeChoice};
 use feature_settings::allowed::{AllowedView, SitesView};
 use feature_settings::tool_rules::ToolsView;
 use feature_settings::{
-    CapabilityDocumentStatus, CapabilityDocumentView, CapabilityProblemView, ClashView, DocumentHealth, EditorChoice,
-    FeatureAction as SettingsAction, MemoryCandidateView, MemoryProjectionStatus, MemoryProjectionView, ProblemView,
-    RowSave, SettingsSectionTab, SettingsTextField, ShortcutRecording, StartedView, VersionView,
+    CapabilityDocumentStatus, CapabilityDocumentView, CapabilityProblemView, ClashView, ComponentView, DocumentHealth,
+    EditorChoice, FeatureAction as SettingsAction, MemoryCandidateView, MemoryProjectionStatus, MemoryProjectionView,
+    ProblemView, RowSave, SettingsSectionTab, SettingsTextField, ShortcutRecording, StartedView, VersionView,
     ViewProps as SettingsProps,
 };
 
@@ -95,6 +95,7 @@ pub struct WindowSettings {
     pub export: StartedView,
     pub restart: StartedView,
     pub problems: Vec<ProblemView>,
+    pub components: Option<Vec<ComponentView>>,
     pub version: VersionView,
     /// The input method's open composition and the field it is in.
     pub composing: Option<(SettingsTextField, String)>,
@@ -131,6 +132,7 @@ pub fn capability_view(
     let counts = match in_effect {
         InEffect::Now => None,
         InEffect::OnceIdle => Some(Message::SettingsCapabilityCountsOnceIdle),
+        InEffect::NextMessage => Some(Message::SettingsCapabilityCountsNextMessage),
         InEffect::NextStart => Some(Message::SettingsCapabilityCountsNextStart),
     };
     // Of a text that is not stored, or has no effect at all, that says nothing.
@@ -180,14 +182,13 @@ pub fn restart_view(restart: EngineRestart) -> StartedView {
     StartedView { is_running: restart == EngineRestart::Running, outcome }
 }
 
-/// What the page says of the window's last edit, which `refused` kept from being made. The document it asks
-/// to repair may be whole again by now, repaired in another window: then it is one that changed.
-pub fn last_error(refused: &HostError, health: DocumentHealth) -> Message {
-    let needs_repair = matches!(refused, HostError::Settings(SettingsError::DocumentCorrupt));
-    if needs_repair && health == DocumentHealth::Healthy {
-        return Message::SettingsErrorRevisionConflict;
+/// What the page says of the window's last edit, which `refused` kept from being made, while the settings are in the
+/// state `now`.
+pub fn last_error(refused: &HostError, now: DocumentState) -> Message {
+    match refused {
+        HostError::Settings(refused) => status::window_error(&refused.while_it_is(now).into()),
+        other => status::window_error(other),
     }
-    status::window_error(refused)
 }
 
 /// `found`, and after them the one that is `chosen` and not there any more: a file is opened with what the system
@@ -230,9 +231,10 @@ pub fn props(settings: &SettingsSnapshot, window: WindowSettings) -> SettingsPro
         export: window.export,
         restart: window.restart,
         problems: window.problems,
+        components: window.components,
         version: window.version,
         has_wsl: codepuppy_platform::host_target() == codepuppy_platform::HostTarget::Windows,
-        last_error: window.refused.as_ref().map(|refused| last_error(refused, health)),
+        last_error: window.refused.as_ref().map(|refused| last_error(refused, settings.state)),
         unsaved_scheme: window.unsaved_scheme,
         sound_options: BUILT_IN_SOUNDS.iter().map(|sound| (*sound).to_owned()).collect(),
         can_try_sounds: window.can_try_sounds,
@@ -254,41 +256,31 @@ fn rebuilt(action: &SettingsAction) -> Option<CodePuppySettings> {
     (action.saving_row().is_some() && action.edit_ui(&mut anew)).then_some(anew)
 }
 
-/// Forwards a written settings action to the serial queue. `base` is the authority the window
-/// showed: the expected revision and, when another window committed meanwhile, the rebase base.
-/// Returns the effect and the authority the queue holds after an accepted request.
+/// Forwards a written settings action of the window to the serial queue, for the settings as `shown` there. Only a
+/// repair takes the place of a document nothing can be read from.
 pub fn apply(
     service: &DesktopSettings,
-    base: Option<&SettingsAuthority>,
+    shown: ShownTo<'_, SettingsPortsBox>,
     action: &SettingsAction,
-) -> (SettingsEffect, Option<SettingsAuthority>) {
+) -> SettingsEffect {
     match action {
-        SettingsAction::Repair => committed(service.repair(None)),
+        SettingsAction::Repair => committed(shown.repair(None)),
         SettingsAction::Reload => {
             // One that cannot be read is published as that.
             service.reload().ok();
-            (SettingsEffect::Read, None)
+            SettingsEffect::Read
         }
-        _ => {
-            let published = service.shared_snapshot();
-            if let Some(anew) = rebuilt(action).filter(|_| is_damaged(published.state)) {
-                return committed(service.repair(Some(anew)));
-            }
-            // A window that showed the defaults of a document that is whole by now changes what is stored.
-            let base = base.or(published.ui.as_ref());
-            committed(service.edit_ui(base, |ui| action.edit_ui(ui)))
-        }
+        _ => match rebuilt(action).filter(|_| is_damaged(service.shared_snapshot().state)) {
+            Some(anew) => committed(shown.repair(Some(anew))),
+            None => committed(shown.edit_ui(|ui| action.edit_ui(ui))),
+        },
     }
 }
 
 /// Like [`apply`] for the model new chats start on: `provider/model`, or empty for the recommendation of the
 /// platform. One the models domain cannot read back is no edit.
-pub fn set_new_chat_model(
-    service: &DesktopSettings,
-    base: Option<&SettingsAuthority>,
-    reference: &str,
-) -> (SettingsEffect, Option<SettingsAuthority>) {
-    committed(service.edit_ui(base, |ui| {
+pub fn set_new_chat_model(shown: ShownTo<'_, SettingsPortsBox>, reference: &str) -> SettingsEffect {
+    committed(shown.edit_ui(|ui| {
         let is_read_back = reference.is_empty() || preferred_model_ref(reference).is_some();
         if is_read_back {
             reference.clone_into(&mut ui.models.new_chat);
@@ -297,12 +289,10 @@ pub fn set_new_chat_model(
     }))
 }
 
-fn committed(
-    result: codepuppy_contracts::settings::SettingsWriteResult,
-) -> (SettingsEffect, Option<SettingsAuthority>) {
+fn committed(result: codepuppy_contracts::settings::SettingsWriteResult) -> SettingsEffect {
     match result {
-        Ok(success) => (SettingsEffect::Committed { changed: success.changed }, Some(success.authority)),
-        Err(rejection) => (SettingsEffect::Refused(SettingsError::from(rejection).into()), None),
+        Ok(success) => SettingsEffect::Committed { changed: success.changed },
+        Err(rejection) => SettingsEffect::Refused(SettingsError::from(rejection).into()),
     }
 }
 
@@ -342,9 +332,9 @@ mod tests {
     #[test]
     fn a_damaged_document_is_to_be_repaired_until_it_is() {
         let damaged = HostError::Settings(SettingsError::DocumentCorrupt);
-        for health in [DocumentHealth::UiInvalid, DocumentHealth::Corrupt] {
-            assert_eq!(last_error(&damaged, health), Message::SettingsErrorNeedsRepair, "{health:?}");
+        for state in [DocumentState::UiInvalid, DocumentState::Corrupt] {
+            assert_eq!(last_error(&damaged, state), Message::SettingsErrorNeedsRepair, "{state:?}");
         }
-        assert_eq!(last_error(&damaged, DocumentHealth::Healthy), Message::SettingsErrorRevisionConflict);
+        assert_eq!(last_error(&damaged, DocumentState::Valid), Message::SettingsErrorRevisionConflict);
     }
 }

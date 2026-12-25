@@ -579,11 +579,11 @@ impl HostCore {
         })
     }
 
-    /// What the automations have to do by themselves. While a clear removes what is stored it stays due.
+    /// What the automations have to do by themselves. What may not begin now stays due.
     fn poll_automations(&mut self, woke: bool) -> bool {
         self.keep_automations_current();
         self.automation.view.sign_in_is_unreadable(self.account.is_sign_in_unreadable());
-        !self.data_clear.is_running()
+        self.may_begin().is_ok()
             && (self.poll_schedule(woke)
                 | self.follow_awaited_jobs()
                 | self.follow_cloud_schedules()
@@ -953,9 +953,9 @@ impl DesktopHost {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use std::collections::{BTreeMap, VecDeque};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, AtomicUsize, Ordering};
-    use std::sync::{Condvar, Mutex};
+    use std::sync::{Condvar, Mutex, OnceLock};
     use std::time::Instant;
 
     use codepuppy_automation::{
@@ -1006,8 +1006,8 @@ mod tests {
     use crate::bindings::sidebar::{ALLOW_LOGIN_KEY, LOGIN_KEY, NEW_KEY, PAUSE_KEY, task_key};
     use crate::composition::StartOrder;
     use crate::composition::engine::{
-        DirectoryOpened, EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineLossWatcher, EngineRuntimePorts,
-        EngineSite, EngineStart,
+        Aspect, DirectoryOpened, EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineLossWatcher,
+        EngineRuntimePorts, EngineSite, EngineStart,
     };
     use crate::runtime::resource_registry::DataRootKey;
     use crate::runtime::{StartFailure, StopReport};
@@ -1439,6 +1439,8 @@ mod tests {
         inbox: Arc<Inbox>,
         state: Mutex<EnginesState>,
         changed: Condvar,
+        /// The document of the user's services, which each of them reads as it starts.
+        services: OnceLock<PathBuf>,
     }
 
     #[derive(Default)]
@@ -1453,12 +1455,18 @@ mod tests {
         taken_back_from: usize,
         /// How many had started when the user last replaced or removed a key.
         other_keys_from: usize,
+        /// What each read of the services of the user.
+        services: BTreeMap<EngineInstanceId, Option<Vec<u8>>>,
         /// The engine that started last.
         latest: Option<Running>,
         watcher: Option<Arc<dyn EngineLossWatcher>>,
     }
 
     impl Engines {
+        fn services(&self) -> Option<Vec<u8>> {
+            self.services.get().and_then(|document| std::fs::read(document).ok())
+        }
+
         /// The engine that runs ends by itself.
         fn crash(&self) {
             self.state.lock().unwrap().latest.as_ref().unwrap().end();
@@ -1510,6 +1518,7 @@ mod tests {
             let watcher = state.watcher.clone().unwrap();
             let running = Running { inbox: self.inbox.clone(), generation: start.generation, watcher };
             state.latest = Some(running.clone());
+            state.services.insert(instance, self.services());
             self.inbox.extension.known.lock().unwrap().clear();
             self.inbox.running.store(start.generation.get(), Ordering::SeqCst);
             let chat = Arc::new(Chat(running.clone()));
@@ -1536,17 +1545,21 @@ mod tests {
             self.state.lock().unwrap().watcher = Some(watcher);
         }
 
-        fn refresh_models(&self, instance: EngineInstanceId) -> bool {
-            let has_other_keys = instance.0 <= self.state.lock().unwrap().other_keys_from as u64;
-            !has_other_keys && !self.has_a_folder_taken_back(instance)
-        }
-
         fn folder_taken_back(&self) {
             let mut state = self.state.lock().unwrap();
             state.taken_back_from = state.starts.len();
         }
 
-        fn has_a_folder_taken_back(&self, instance: EngineInstanceId) -> bool {
+        fn is_behind(&self, instance: EngineInstanceId, aspect: Aspect) -> bool {
+            match aspect {
+                Aspect::Folders => {}
+                Aspect::Account => return instance.0 <= self.state.lock().unwrap().other_keys_from as u64,
+                Aspect::Files => {
+                    let state = self.state.lock().unwrap();
+                    return state.services.get(&instance).is_some_and(|read| *read != self.services());
+                }
+                Aspect::Packages => return false,
+            }
             if self.inbox.takes_back.swap(false, Ordering::SeqCst) {
                 self.folder_taken_back();
             }
@@ -1749,6 +1762,7 @@ mod tests {
             let data_root = DataRootKey::of_path(&root);
             let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(root).unwrap() };
             let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+            self.engines.services.get_or_init(|| composition.layout.path(LayoutKey::CustomProviders).to_path_buf());
             let mut environment = HostEnvironment::system(|_| None);
             environment.clock = self.clock.clone();
             environment.ids = self.ids.clone();
@@ -2141,6 +2155,23 @@ mod tests {
         world.clock.sleep_millis(HOUR / 2);
         drive(&host, "the end", has_ended);
         assert_eq!(world.inbox().counts(), (1, 1, 1));
+    }
+
+    /// A run that begins as the application ends would only be cut off. The next start finds it due.
+    #[test]
+    fn nothing_that_is_due_begins_as_the_application_ends() {
+        let world = World::new("ends-first").with_hourly();
+        let host = world.start_for_schedule();
+        rest(&host);
+        world.clock.advance_millis(HOUR);
+        host.core.borrow_mut().kernel.is_ending = true;
+        for _ in 0..20 {
+            assert!(!host.poll_automation_schedule());
+            rest(&host);
+        }
+        assert_eq!((runs(&host).len(), world.engines.starts().len()), (0, 0));
+        host.core.borrow_mut().kernel.is_ending = false;
+        drive(&host, "the run", runs_now);
     }
 
     #[test]

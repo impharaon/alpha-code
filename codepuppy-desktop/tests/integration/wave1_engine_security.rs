@@ -1650,8 +1650,8 @@ mod launch_inputs {
     use codepuppy_contracts::telemetry::StartupMilestone;
     use codepuppy_desktop::composition::egress::EngineEgress;
     use codepuppy_desktop::composition::engine::{
-        EngineActivatorPort, EngineDemand, EngineInstanceId, EngineLivePort, EngineReadiness, EngineRuntimePorts,
-        EngineSite, EngineStart, LazyEngine,
+        Aspect, EngineActivatorPort, EngineDemand, EngineInstanceId, EngineLivePort, EngineReadiness,
+        EngineRuntimePorts, EngineSite, EngineStart, LazyEngine,
     };
     use codepuppy_desktop::composition::managed_engine::{EngineInstall, ManagedEngineActivator, ManagedEngineConfig};
     use codepuppy_desktop::runtime::resource_registry::{CancelFlag, DataRootKey};
@@ -1720,6 +1720,12 @@ mod launch_inputs {
     impl Bench {
         fn new(name: &str) -> Self {
             Self::installed(name, false)
+        }
+
+        /// Whether `engine`, brought up to date as far as that goes while it runs, is what its account has now.
+        fn is_current(&self, engine: &EngineRuntimePorts) -> bool {
+            self.activator.refresh_models(engine.instance);
+            !self.activator.is_behind(engine.instance, Aspect::Account)
         }
 
         /// On an installation that has the extension or not.
@@ -2265,7 +2271,7 @@ mod launch_inputs {
             says(&identity, "cloud tools are ready for the signed-in account: `cloud_web_search`, "),
             "{identity:?}"
         );
-        assert!(bench.activator.refresh_models(engine.instance), "nothing changed");
+        assert!(bench.is_current(&engine), "nothing changed");
         bench.stop(&engine);
 
         sign_out(&host, window);
@@ -2284,7 +2290,7 @@ mod launch_inputs {
         let account = host.account_service().unwrap();
         let epoch = account.snapshot().epoch;
         let engine = bench.run(epoch);
-        assert!(bench.activator.refresh_models(engine.instance));
+        assert!(bench.is_current(&engine));
 
         let identity = AccountIdentity {
             account_id: AccountId::new("user-7").unwrap(),
@@ -2295,10 +2301,10 @@ mod launch_inputs {
         let stored = StoredAuth { epoch, identity, edition: None, table: CredentialTable::default() };
         account.restore_signed_in(RestoredAccount { auth: Some(stored), ..RestoredAccount::default() });
         assert_eq!(account.snapshot().epoch, epoch);
-        assert!(!bench.activator.refresh_models(engine.instance), "it works for nobody");
+        assert!(!bench.is_current(&engine), "it works for nobody");
         bench.stop(&engine);
         let engine = bench.run(epoch);
-        assert!(bench.activator.refresh_models(engine.instance), "the next one is up to date");
+        assert!(bench.is_current(&engine), "the next one is up to date");
         assert_eq!(bench.told(epoch).policy_account, partition("user-7"));
         bench.stop(&engine);
     }
@@ -2357,6 +2363,10 @@ mod launch_inputs {
         }
 
         fn disconnect_engine(&self, _: EngineInstanceId) {}
+
+        fn is_behind(&self, _: EngineInstanceId, _: Aspect) -> bool {
+            false
+        }
     }
 
     impl EngineLivePort for TimedLive {
@@ -2940,12 +2950,12 @@ mod launch_inputs {
             connectors.have(Some("two"));
             assert!(extension.pull() == Some(with("two")), "nobody told the engine before it asked");
             assert_eq!(pushed(), 0);
-            assert!(bench.activator.refresh_models(engine.instance));
+            assert!(bench.is_current(&engine));
             assert_eq!(pushed(), 0, "it has them");
             connectors.have(Some("three"));
             assert_eq!(engine.live.push_credentials(SOON), RevisionDelivery::Applied);
             connectors.have(Some("four"));
-            assert!(bench.activator.refresh_models(engine.instance), "a connector is no reason for another engine");
+            assert!(bench.is_current(&engine), "a connector is no reason for another engine");
             let four = extension.hears("credentials", |told| told["revision"] == 2);
             assert!(values(&four["credentials"]) == with("four"));
 
@@ -2978,7 +2988,7 @@ mod launch_inputs {
             let connectors = Connectors::new(Some("one"));
             bench.activator.connect_with(connectors.clone());
             let engine = bench.run(EPOCH);
-            let refresh = || assert!(bench.activator.refresh_models(engine.instance));
+            let refresh = || assert!(bench.is_current(&engine));
             // Everything it was told and said before is through once it has an answer over the same pipe.
             let pushed = || {
                 assert!(extension.pull().is_some());

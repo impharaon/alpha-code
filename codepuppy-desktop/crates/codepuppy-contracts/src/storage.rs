@@ -50,3 +50,15 @@ pub enum StorageFailure {
     #[error("the storage operation failed")]
     Other,
 }
+
+/// What becomes of a value that was `read`, is `typed` now and was `stored` by somebody else meanwhile: whatever one
+/// of the two made of it. `None` when both changed it, each in its own way: that is for the user to look at.
+pub fn joined<T: PartialEq>(read: T, typed: T, stored: T) -> Option<T> {
+    if typed == stored || stored == read {
+        Some(typed)
+    } else if typed == read {
+        Some(stored)
+    } else {
+        None
+    }
+}

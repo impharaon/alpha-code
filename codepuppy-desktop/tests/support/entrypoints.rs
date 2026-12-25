@@ -31,7 +31,7 @@ use codepuppy_desktop::application::{AskingEngine, SidecarAnswers};
 use codepuppy_desktop::bindings::dialog::{CLEAR_CONFIRM_KEY, CLEAR_CREDENTIALS_KEY, CLEAR_DATA_KEY};
 use codepuppy_desktop::composition::egress::{EngineEgress, WayOut};
 use codepuppy_desktop::composition::engine::{
-    EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineLossWatcher, EngineRuntimePorts, EngineStart,
+    Aspect, EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineLossWatcher, EngineRuntimePorts, EngineStart,
 };
 use codepuppy_desktop::runtime::{StartFailure, StopReport};
 use codepuppy_desktop::{
@@ -872,6 +872,8 @@ pub struct EngineState {
     pub starts: Vec<EngineStart>,
     /// The connections of the engines that run; dropping them closes them.
     pub open: BTreeMap<EngineInstanceId, EngineConnections>,
+    /// The document of the user's endpoints as each of them read it.
+    pub read: BTreeMap<EngineInstanceId, Option<Vec<u8>>>,
     /// Every request in order, without its query.
     pub served: Vec<String>,
     /// `(session, message, text)` of every prompt that was posted, repeats included.
@@ -1604,6 +1606,12 @@ impl EngineActivatorPort for Engine {
         ServerOwner::Managed
     }
 
+    fn is_behind(&self, instance: EngineInstanceId, aspect: Aspect) -> bool {
+        let state = self.state();
+        let read = state.read.get(&instance).filter(|_| aspect == Aspect::Files);
+        read.is_some_and(|read| *read != std::fs::read(&self.endpoints).ok())
+    }
+
     fn activate_engine(&self, start: &EngineStart) -> Result<EngineRuntimePorts, StartFailure> {
         let key = ServerConnectionKey {
             endpoint: ServerEndpoint::new(self.url.clone()).unwrap(),
@@ -1625,7 +1633,7 @@ impl EngineActivatorPort for Engine {
         let connections = EngineConnections::new();
         let handle = connections.open(ConnectionSpec::new(identity, None)).map_err(refused)?;
         handle.handshake().map_err(|_| StartFailure::clean("engine-not-answering"))?;
-        let own = self.own_models();
+        let (own, read) = (self.own_models(), std::fs::read(&self.endpoints).ok());
         {
             let mut state = self.state();
             state.models = state.platform.iter().cloned().chain(own).collect();
@@ -1640,6 +1648,7 @@ impl EngineActivatorPort for Engine {
         state.ways.extend(out);
         let instance = EngineInstanceId(state.starts.len() as u64);
         state.open.insert(instance, connections);
+        state.read.insert(instance, read);
         Ok(EngineRuntimePorts {
             instance,
             generation: start.generation,

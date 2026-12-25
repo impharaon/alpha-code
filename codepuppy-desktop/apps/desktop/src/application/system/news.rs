@@ -92,9 +92,8 @@ fn is_older(before: &str, now: &str) -> bool {
 impl HostCore {
     /// Reads once which version ran here last, and keeps this one.
     pub(super) fn read_last_version(&mut self) {
-        // What a clear removes is not written while it does that.
         let news = &self.system.news;
-        if news.is_read || news.changelog.is_empty() || self.data_clear.is_running() {
+        if news.is_read || news.changelog.is_empty() {
             return;
         }
         let is_wanted = ui_value(&self.settings.shared_snapshot()).general.release_notes;
@@ -111,7 +110,7 @@ impl HostCore {
                 None
             })
         };
-        let read = Job::on(LaneName::Host, read).within(&[]).lost_untold();
+        let read = Job::on(LaneName::Host, read).within(&[]).lost_untold().by_itself();
         self.system.news.is_read = self.submit(read).is_ok();
     }
 

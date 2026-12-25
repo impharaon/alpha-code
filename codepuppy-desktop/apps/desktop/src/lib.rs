@@ -34,6 +34,7 @@ pub mod bindings {
     pub mod broken;
     pub mod build_identity;
     pub(crate) mod cloud_task;
+    pub(crate) mod components;
     pub mod conversation;
     pub mod customization;
     pub mod dialog;

@@ -274,8 +274,7 @@ impl HostCore {
     /// Whether the message `text` of the chat `key`, which brought `asked` to the choice of its model, can go out
     /// by what is known now. `None` while that is still being found out.
     fn checked(&self, key: &DraftKey, asked: &ChatChoice, text: &str) -> Option<SendCheck> {
-        // A clear removes what an engine would be started on.
-        if self.data_clear.is_running() || !self.models.is_known() {
+        if self.may_begin().is_err() || !self.models.is_known() {
             return (text.trim().is_empty()).then_some(SendCheck::Nothing);
         }
         let mut asked = asked.clone();

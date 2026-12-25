@@ -10,13 +10,15 @@ use std::time::Instant;
 
 use codepuppy_contracts::settings::SettingsWriteError;
 use codepuppy_settings::{CapabilityDocument, CapabilityEditError, ClashingPlace};
+use codepuppy_ui::I18nCatalog;
 use codepuppy_workspace::{MemoryError, MemoryProjection};
-use feature_settings::EditorChoice;
+use feature_settings::{ComponentView, EditorChoice};
 
 use super::memory_worker::{MemoryDone, MemoryJob, MemoryPurpose, MemoryRequest, MemoryWorker};
 use super::settings_writer::{DesktopCapabilities, SettingsEdit, SettingsWriter, WriteDone, WriteJob};
 use super::*;
 use crate::bindings::build_identity::version_view;
+use crate::bindings::components;
 use crate::bindings::settings::SettingsEffect as WriteEffect;
 use crate::composition::local::MemoryContext;
 use crate::runtime::LastRefusal;
@@ -131,8 +133,7 @@ impl SettingsWindow {
 
     /// What the window says of its last edit when that was not made; `settings` as they are now.
     pub(super) fn refusal(&self, settings: &SettingsSnapshot) -> Option<Message> {
-        let health = settings_binding::health(settings.state);
-        self.refused.error().map(|refused| settings_binding::last_error(refused, health))
+        self.refused.error().map(|refused| settings_binding::last_error(refused, settings.state))
     }
 }
 
@@ -412,6 +413,9 @@ impl Own<'_, SettingsScope> {
     /// to.
     fn writes_ended(&mut self, ready: Vec<WriteDone>, published: &SettingsSnapshot, now: MonotonicInstant) {
         for WriteDone { window, seq, row, effect } in ready {
+            if effect != WriteEffect::Read {
+                self.redraw(window);
+            }
             let Some(part) = self.window(window) else { continue };
             if let Some(row) = row {
                 let refused = match &effect {
@@ -450,8 +454,8 @@ impl Own<'_, SettingsScope> {
             if is_saved {
                 // One that was not saved is over for every window: they all follow this one.
                 for other in self.windows() {
-                    if let Some(part) = self.window(other) {
-                        part.unsaved_scheme = None;
+                    if self.window(other).is_some_and(|part| part.unsaved_scheme.take().is_some()) {
+                        self.redraw(other);
                     }
                 }
             }
@@ -559,6 +563,7 @@ impl HostCore {
 
     pub(super) fn settings_props(
         &self,
+        window: WindowId,
         state: &WindowState,
         settings: &SettingsSnapshot,
     ) -> feature_settings::ViewProps {
@@ -567,12 +572,12 @@ impl HostCore {
         let tools = is_tools.then(|| self.tools_view(state));
         let allowed = tools.as_ref().map(|tools| self.allowed_view(state, tools.is_everywhere)).unwrap_or_default();
         let sites = if is_tools { self.sites_view(state) } else { None };
-        let (diagnosis, catalog) = (self.system.diagnosis(), codepuppy_ui::I18nCatalog::new(state.summary.locale));
-        let window = WindowSettings {
+        let (diagnosis, catalog) = (self.system.diagnosis(), I18nCatalog::new(state.summary.locale));
+        let own = WindowSettings {
             section: part.section,
             refused: part.refused.error().cloned(),
             unstored: part.rows.unstored(),
-            saves: part.rows.saves(settings_binding::health(settings.state)),
+            saves: part.rows.saves(settings.state),
             unsaved_scheme: part.unsaved_scheme,
             language: state.summary.locale,
             editors: self.settings.editors.clone(),
@@ -591,10 +596,18 @@ impl HostCore {
             export: settings_binding::export_view(diagnosis.export(), diagnosis.downloads(), &catalog),
             restart: settings_binding::restart_view(diagnosis.restart()),
             problems: self.problem_views(state),
+            components: self.component_views(window, &catalog),
             version: version_view(&catalog, state.parts.account().has_copied()),
             composing: part.composing.clone(),
         };
-        settings_binding::props(settings, window)
+        settings_binding::props(settings, own)
+    }
+
+    /// What of 运行环境 the user of `window` can have installed, once it is known what of all of it is here.
+    fn component_views(&self, window: WindowId, say: &I18nCatalog) -> Option<Vec<ComponentView>> {
+        let mut views = self.runtimes.views(window, say)?;
+        views.push(components::command_line_view(self.system.command_line(), say)?);
+        Some(views)
     }
 
     /// Hands an edit of `window` to the writer, which gives it a number. The window shows what became of it once
@@ -616,7 +629,7 @@ impl HostCore {
     /// The text of `field` in the settings of `window`, when the field takes typing now.
     pub(super) fn setting_text(&self, window: WindowId, field: SettingsTextField) -> Option<String> {
         let settings = self.settings.shared_snapshot();
-        let props = self.settings_props(self.windows.get(&window)?, &settings);
+        let props = self.settings_props(window, self.windows.get(&window)?, &settings);
         props.editable(field).then(|| props.field_text(field))?
     }
 
@@ -633,16 +646,36 @@ impl HostCore {
                 self.open_tool_rules(window);
                 self.follow_sites();
             }
+            section => self.look_for(section),
+        }
+    }
+
+    /// Looks what of this computer `section` shows is there now.
+    fn look_for(&mut self, section: SettingsSectionTab) {
+        match section {
             SettingsSectionTab::General => self.look_for_editors(),
+            SettingsSectionTab::Runtimes => {
+                // Where a lane takes nothing now, the next visit asks again.
+                self.look_at_runtimes().ok();
+                self.look_at_command_line().ok();
+            }
             _ => {}
         }
     }
 
-    /// `window` went to the settings page: it shows what is there now of what is looked up for its section.
+    /// The user is back in the application, in `window`: what they wrote with another one into the files of the settings
+    /// counts from here on.
+    pub(super) fn look_at_own_files(&mut self, window: WindowId) {
+        self.settings.writer.read_again(window);
+        self.observe_capability();
+        self.look_at_endpoints();
+    }
+
+    /// `window` went to the settings page: it shows what is there now, and of what is looked up for its section.
     pub(super) fn settings_page_opened(&mut self, window: WindowId) {
-        let section = self.windows.get(&window).map(|state| state.parts.settings().section);
-        if section == Some(SettingsSectionTab::General) {
-            self.look_for_editors();
+        self.settings.writer.read_again(window);
+        if let Some(section) = self.windows.get(&window).map(|state| state.parts.settings().section) {
+            self.look_for(section);
         }
     }
 
@@ -665,16 +698,14 @@ impl HostCore {
         true
     }
 
-    /// Applies finished settings writes to the windows that asked for them.
+    /// Applies finished settings writes to the windows that asked for them. What the settings are by then is no news
+    /// of theirs: every window is drawn again that showed others ([`DesktopHost::is_stale`]), whoever wrote them.
     fn absorb(&mut self, ready: Vec<WriteDone>) -> bool {
         if ready.is_empty() {
             return false;
         }
-        let published = self.settings.shared_snapshot();
-        let now = self.kernel.clock.monotonic();
+        let (published, now) = (self.settings.shared_snapshot(), self.kernel.clock.monotonic());
         self.own::<SettingsScope>().writes_ended(ready, &published, now);
-        self.sync_preference(&published);
-        self.kernel.redraw();
         true
     }
 
@@ -684,10 +715,9 @@ impl HostCore {
         self.submit_memory(MemoryPurpose::Observe(only), MemoryRequest::Read);
     }
 
-    /// What engines read of the memory follows the settings, the open projects and the files. While a clear
-    /// removes what is stored that waits for its end.
+    /// What engines read of the memory follows the settings, the open projects and the files.
     fn follow_memory(&mut self) {
-        if !self.data_clear.is_running() {
+        if self.may_begin().is_ok() {
             self.settings.memory.follow();
         }
     }
@@ -827,15 +857,6 @@ impl DesktopHost {
         core.settings.memory.connect(context);
     }
 
-    /// Re-reads the settings document (after a background requester committed) and republishes.
-    pub fn reload_settings(&self) -> Result<SettingsSnapshot, SettingsError> {
-        let mut core = self.core.borrow_mut();
-        let snapshot = core.settings.store.reload()?;
-        core.sync_preference(&snapshot);
-        core.kernel.redraw();
-        Ok(snapshot)
-    }
-
     /// The window's unsaved memory text, typed by the user.
     pub fn set_memory_draft(&self, window: WindowId, text: &str) -> Result<(), HostError> {
         let mut core = self.core.borrow_mut();
@@ -898,7 +919,7 @@ impl DesktopHost {
             let core = self.core.borrow();
             let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
             let settings = core.settings.shared_snapshot();
-            let mut props = core.settings_props(state, &settings);
+            let mut props = core.settings_props(window, state, &settings);
             let drawn = state.pressed(|drawn| drawn.page.as_ref()?.settings());
             let drawn = drawn.filter(|drawn| drawn.props.section == props.section);
             let waiting = props.memory.candidates.clone();
@@ -977,6 +998,22 @@ impl DesktopHost {
                 return self.core.borrow_mut().ask_for_updates(window);
             }
             SettingsAction::CopyVersion => return self.copy_version(window),
+            SettingsAction::InstallComponent(part) => {
+                self.is_open(window)?;
+                return match components::fetched(part) {
+                    Some(part) => {
+                        self.fetch_runtime(window, part);
+                        Ok(())
+                    }
+                    None => self.core.borrow_mut().install_command_line(window),
+                };
+            }
+            SettingsAction::StopComponent(part) => {
+                if let Some(part) = components::fetched(part) {
+                    self.stop_runtime(part);
+                }
+                return Ok(());
+            }
             other => other,
         };
         let mut guard = self.core.borrow_mut();
@@ -1066,7 +1103,7 @@ mod tests {
         ConnectorInstance, ConnectorLaunch, ConnectorLauncher, CustomizationServices,
     };
     use crate::composition::engine::{
-        EngineActivatorPort, EngineDemand, EngineInstanceId, EngineLivePort, EngineRuntimePorts, EngineSite,
+        Aspect, EngineActivatorPort, EngineDemand, EngineInstanceId, EngineLivePort, EngineRuntimePorts, EngineSite,
         EngineStart,
     };
     use crate::runtime::resource_registry::DataRootKey;
@@ -1228,6 +1265,10 @@ mod tests {
         }
 
         fn disconnect_engine(&self, _: EngineInstanceId) {}
+
+        fn is_behind(&self, _: EngineInstanceId, _: Aspect) -> bool {
+            false
+        }
     }
 
     /// The data root of one test of this checkout, empty before and after it.
@@ -1639,12 +1680,13 @@ mod tests {
         let loaded = |change| host.core.borrow_mut().extensions_inline(|host, _| host.engine_loaded(change));
         const ONCE_IDLE: &str = codepuppy_ui::Message::SettingsCapabilityCountsOnceIdle.key();
         const NEXT_START: &str = codepuppy_ui::Message::SettingsCapabilityCountsNextStart.key();
+        const NEXT_MESSAGE: &str = codepuppy_ui::Message::SettingsCapabilityCountsNextMessage.key();
 
         comes_to(HandOver::Changed);
         assert_eq!(save(&host, window, "{ \"model\": \"a/one\" }"), None);
         assert_eq!((says(), asked()), (ONCE_IDLE, 1));
         comes_to(HandOver::Same);
-        host.window_focused();
+        host.window_focused(window);
         host.flush_background();
         assert_eq!((says(), asked()), (ONCE_IDLE, 1), "it was asked already");
         typed(&host, window, "{ \"model\": ");
@@ -1658,21 +1700,31 @@ mod tests {
         assert_eq!(save(&host, window, "{ \"model\": \"b/two\" }"), None);
         assert_eq!((says(), asked()), (NEXT_START, 1));
         comes_to(HandOver::Same);
-        host.window_focused();
+        host.window_focused(window);
         host.flush_background();
         assert_eq!((says(), asked()), (ONCE_IDLE, 2));
         assert!(loaded(2));
 
+        // Nor does it work by one it could not load. The next message finds another engine, which has it.
+        let failed = |change| host.core.borrow_mut().extensions_inline(|host, _| host.engine_failed(change));
+        comes_to(HandOver::Changed);
+        assert_eq!(save(&host, window, "{ \"model\": \"b/three\" }"), None);
+        assert_eq!((says(), asked()), (ONCE_IDLE, 3));
+        assert!(failed(3));
+        assert_eq!(says(), NEXT_MESSAGE);
+        assert!(loaded(3));
+        assert_eq!(says(), "");
+
         // What the user breaks in another application is not handed over: the page says that it has no effect.
         comes_to(HandOver::Changed);
         root.0.capability_config.commit_config(b"[").unwrap();
-        host.window_focused();
+        host.window_focused(window);
         host.flush_background();
-        assert_eq!((says(), asked()), ("", 2));
+        assert_eq!((says(), asked()), ("", 3));
         assert!(node(&host, window, "settings/capability-problem").is_some());
         comes_to(HandOver::NoneRuns);
         assert_eq!(save(&host, window, "{ \"model\": \"c/three\" }"), None);
-        assert_eq!((says(), asked()), ("", 2), "the next engine starts with it");
+        assert_eq!((says(), asked()), ("", 3), "the next engine starts with it");
     }
 
     #[test]
@@ -1906,7 +1958,8 @@ mod tests {
         assert_eq!(carried_in(&root, "/work/open").as_deref(), Some(""));
 
         codepuppy_settings::Ports::commit_document(&root.0.settings, b"{ broken").unwrap();
-        host.reload_settings().unwrap();
+        host.settings_action(window, SettingsAction::Reload).unwrap();
+        host.flush_settings();
         host.refresh_memory();
         host.flush_background();
         assert!(host.settings_snapshot().ui.is_none());

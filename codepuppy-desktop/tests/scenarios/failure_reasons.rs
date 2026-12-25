@@ -31,7 +31,9 @@ use codepuppy_contracts::models::ProviderId;
 use codepuppy_contracts::runtime::RuntimeState;
 use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
 use codepuppy_desktop::composition::egress::EngineEgress;
-use codepuppy_desktop::composition::engine::{EngineActivatorPort, EngineInstanceId, EngineRuntimePorts, EngineStart};
+use codepuppy_desktop::composition::engine::{
+    Aspect, EngineActivatorPort, EngineInstanceId, EngineRuntimePorts, EngineStart,
+};
 use codepuppy_desktop::runtime::{ResourceKind, StartFailure, StopReport};
 use codepuppy_desktop::{Composition, DesktopHost, Surface, WindowShell};
 use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
@@ -870,6 +872,10 @@ impl EngineActivatorPort for Lingering {
 
     fn leave_through(&self, egress: Arc<EngineEgress>) {
         self.engine.leave_through(egress);
+    }
+
+    fn is_behind(&self, instance: EngineInstanceId, aspect: Aspect) -> bool {
+        self.engine.is_behind(instance, aspect)
     }
 }
 

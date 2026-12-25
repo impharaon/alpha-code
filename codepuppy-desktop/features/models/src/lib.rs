@@ -13,7 +13,7 @@ pub mod form;
 pub mod picker;
 pub mod providers;
 
-pub use form::{CustomProviderField, CustomProviderForm, EndpointProtocol, FormProblem};
+pub use form::{CustomProviderField, CustomProviderForm, EndpointProtocol, FormProblem, StoredPart};
 pub use picker::{
     ADD_CUSTOM_PROVIDER_COMMAND, ByokProviderRow, CustomProviderRow, PickerAction, PickerProps, PickerRow,
     RecoveryLink, SEARCH_KEY, SearchEdit, edit_search, matches_query,

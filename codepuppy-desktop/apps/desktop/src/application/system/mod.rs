@@ -16,6 +16,7 @@ use super::pages::Place;
 use super::receipts::{Job, Settle};
 use super::use_cases::WindowPart;
 use super::*;
+use crate::bindings::components::command_line_view;
 use crate::shell::{Placed, SystemAsk};
 
 pub mod alerts;
@@ -156,6 +157,8 @@ pub(super) enum SystemEffect {
     Done(WindowId, Message),
     /// The chats were copied to this file.
     BackedUp(PathBuf),
+    /// The installation of the command in a terminal ended, which the window asked for.
+    CommandLineInstalled(WindowId),
 }
 
 impl SystemScope {
@@ -188,6 +191,10 @@ impl HostCore {
             SystemEffect::Ask(window, ask) => self.windows.ask_system(window, ask),
             SystemEffect::Done(window, what) => self.say_done(window, what),
             SystemEffect::BackedUp(copy) => self.chats_backed_up(&copy),
+            SystemEffect::CommandLineInstalled(window) => {
+                let entry = self.system.command_line().cloned();
+                self.say_of_component(window, |say| command_line_view(entry.as_ref(), say));
+            }
         }
         Ok(())
     }

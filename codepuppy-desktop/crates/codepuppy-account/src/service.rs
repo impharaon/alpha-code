@@ -22,6 +22,7 @@ use codepuppy_contracts::models::ProviderId;
 use codepuppy_contracts::ports::{ClockPort, MonotonicInstant};
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, Redacted, UtcTimestamp};
 use codepuppy_contracts::settings::EndpointOverridesV1;
+use codepuppy_contracts::storage::StorageFailure;
 
 use crate::claims::{AccountIdentity, AccountStatusV1, AccountSummaryV1};
 use crate::credentials::{
@@ -306,8 +307,9 @@ impl State {
     }
 }
 
-/// Reads the stored provider keys back from the ports they are written through.
-pub type StoredKeysReader = fn(&dyn Ports) -> ByokKeyTable;
+/// Reads the stored provider keys back from the ports they are written through; an error when some may be stored that
+/// cannot be read now.
+pub type StoredKeysReader = fn(&dyn Ports) -> Result<ByokKeyTable, StorageFailure>;
 
 /// Owns the account state of one application instance.
 pub struct AccountService {
@@ -848,6 +850,9 @@ impl AccountService {
         // Read without the lock, which every frame takes. Of several edits that read, the first to get the
         // lock again brings the stored keys; the others find them there, edited.
         let stored = self.stored_keys.get().filter(|_| !known).map(|read| read(self.ports.as_ref()));
+        // The table is written as a whole: without the stored ones it would cost every other key.
+        let unread = |failure| DomainError::CredentialStore(MutationFailure::definite(failure));
+        let stored = stored.transpose().map_err(unread)?;
         let mut state = self.state();
         state.take_stored_keys(stored.unwrap_or_default());
         let mut next = state.byok.clone();

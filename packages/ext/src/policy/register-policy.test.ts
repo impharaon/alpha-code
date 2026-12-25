@@ -3366,6 +3366,50 @@ describe("v7 BR-11: after-the-fact approval of a write refused mid-command", () 
     expect(yield* cards(session.id)).toEqual([])
   }))
 
+  // The stop falls after the extension's own look at the request: a hook that runs later still holds it, then the engine lists the card.
+  it.live("a call stopped after the extension's look and before the engine lists its card: the engine's announcement withdraws it", () => Effect.gen(function* () {
+    const r6 = fakeWriteScope()
+    const asked = Promise.withResolvers<void>()
+    const answered = Promise.withResolvers<void>()
+    const { session } = yield* setup({ internal: [ShellTool.Plugin], records: NEUTRAL, readWriteScope: r6.scope, after: promisePlugin("later-hook", async (ctx: any) => {
+      await ctx.permission.hook("evaluate", async (event: any) => { if (event.source?.id === "call_l1" && event.action === "external_directory") { asked.resolve(); await answered.promise } })
+    }) })
+    const stopped = yield* Effect.forkChild(shellCall(session.id, refusedIn("/outside-l"), "call_l1"))
+    yield* Effect.promise(() => asked.promise)
+    yield* E.Fiber.interrupt(stopped)
+    answered.resolve()
+    const next = yield* Effect.forkChild(shellCall(session.id, refusedIn("/outside-l"), "call_l2"))
+    expect(yield* cards(session.id, "call_l2")).toEqual(["call_l2"])
+    yield* (yield* Permission.Service).reply({ requestID: (yield* requests(session.id))[0]!.id, reply: "reject" })
+    expect(Exit.isFailure(yield* E.Fiber.join(next))).toBe(true)
+    expect(yield* cards(session.id)).toEqual([])
+  }))
+
+  // Main never answers for the card, so its decision never comes: the withdrawal must not go on looking for it, nor outlive the extension.
+  it.live("a stopped call's card is looked for once, however long main takes; released meanwhile, the extension still shows none", () => Effect.gen(function* () {
+    const r6 = fakeWriteScope()
+    const asked = Promise.withResolvers<void>()
+    const answered = Promise.withResolvers<void>()
+    let looks = 0
+    const { session, release } = yield* setup({ internal: [ShellTool.Plugin], records: NEUTRAL, readWriteScope: async (request) => {
+      const answer = await r6.scope(request)
+      if (r6.queries.length === 2) { asked.resolve(); await answered.promise }
+      return answer
+    }, inside: async (ctx) => {
+      const list = ctx.permission.list
+      ctx.permission.list = (...input: unknown[]) => { looks += 1; return list(...input) }
+    } })
+    const stopped = yield* Effect.forkChild(shellCall(session.id, refusedIn("/outside-n"), "call_n1"))
+    yield* Effect.promise(() => asked.promise)
+    yield* E.Fiber.interrupt(stopped)
+    yield* Effect.sleep("300 millis")
+    expect(looks).toBe(1)
+    release()
+    answered.resolve()
+    yield* Effect.sleep("300 millis")
+    expect({ looks, open: yield* requests(session.id) }).toEqual({ looks: 1, open: [] })
+  }))
+
   it.live("no card where none can help: R6 unavailable, ineligible, protected, a relative path, an unattended session", () => Effect.gen(function* () {
     const r6 = fakeWriteScope({ "/outside-u": "unavailable", "/outside-i": "ineligible", "/outside-p": "protected" })
     const unattended = createUnattendedState()

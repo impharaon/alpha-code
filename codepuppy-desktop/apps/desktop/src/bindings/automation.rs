@@ -640,34 +640,37 @@ impl Shown<'_> {
                 result: self.cloud_result(run),
                 cloud_jobs: Vec::new(),
                 is_running: false,
-                has_result: !run.files.is_empty(),
+                has_result: !run.files.is_empty() || run.answer.as_ref().is_some_and(|answer| answer.text.is_some()),
                 has_chat: false,
                 fetches: run.awaits_files.then(|| self.view.is_looking_at_schedules()),
             },
         }
     }
 
-    /// What became of a run the cloud made by itself: the names of its files.
+    /// What became of a run the cloud made by itself: what it says, and the names of its files.
     fn cloud_result(&self, run: &CloudRun) -> String {
-        let names: Vec<&str> = run.files.iter().map(|file| file.rsplit('/').next().unwrap_or(file)).collect();
-        let names = names.join(if self.locale == Locale::ZhCn { "、" } else { ", " });
-        match (run.state, run.missing, names.is_empty()) {
-            (CloudJobState::Failed, ..) => self.said("没能完成", "It could not be completed"),
-            (CloudJobState::Cancelled, ..) => self.said("这次运行已停止", "This run was stopped"),
-            (CloudJobState::Completed, ..) if run.awaits_files => {
-                self.said("产出文件没能取回", "The files could not be fetched")
-            }
-            (CloudJobState::Completed, 0, true) => self.said("这次运行没有交付文件", "This run made no files"),
-            (CloudJobState::Completed, 0, false) => names,
-            (CloudJobState::Completed, missing, _) => {
-                let lost = match self.locale {
-                    Locale::ZhCn => format!("{missing} 个文件没能存入项目"),
-                    Locale::EnUs => format!("{missing} files could not be saved"),
-                };
-                if names.is_empty() { lost } else { format!("{names} · {lost}") }
-            }
-            _ => self.said("正在运行", "Running now"),
+        match run.state {
+            CloudJobState::Completed => {}
+            CloudJobState::Failed => return self.said("没能完成", "It could not be completed"),
+            CloudJobState::Cancelled => return self.said("这次运行已停止", "This run was stopped"),
+            _ => return self.said("正在运行", "Running now"),
         }
+        let is_first = run.answer.as_ref().is_some_and(|answer| answer.text.is_none());
+        let files = run.files.iter().skip(usize::from(is_first)).filter(|_| !run.awaits_files);
+        let names: Vec<&str> = files.map(|file| file.rsplit('/').next().unwrap_or(file)).collect();
+        let names = names.join(if self.locale == Locale::ZhCn { "、" } else { ", " });
+        let lost = match (run.awaits_files, run.missing, self.locale) {
+            (true, ..) => self.said("产出文件没能取回", "The files could not be fetched"),
+            (_, 0, _) => String::new(),
+            (_, missing, Locale::ZhCn) => format!("{missing} 个文件没能存入项目"),
+            (_, missing, Locale::EnUs) => format!("{missing} files could not be saved"),
+        };
+        let summary = run.answer.as_ref().map(|answer| answer.summary.clone()).unwrap_or_default();
+        let parts: Vec<String> = [summary, names, lost].into_iter().filter(|part| !part.is_empty()).collect();
+        if parts.is_empty() {
+            return self.said("这次运行没有交付文件", "This run made no files");
+        }
+        parts.join(" · ")
     }
 
     fn cloud_job(&self, linked: &LinkedCloudJob) -> CloudJobView {

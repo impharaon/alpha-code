@@ -5,7 +5,7 @@ use codepuppy_contracts::entities::{AccountId, AutomationId, CanonicalDirectory,
 use codepuppy_contracts::primitives::UtcTimestamp;
 use serde::{Deserialize, Serialize};
 
-use super::{AutomationService, CloudJobState, MAX_HISTORY_PER_AUTOMATION, TaskEntry, TaskOptions};
+use super::{AutomationService, CloudJobState, MAX_HISTORY_PER_AUTOMATION, TaskEntry, TaskOptions, first_line};
 use crate::{AutomationContext, AutomationTask, DomainError};
 
 /// How far back the cloud is asked for what ran while nobody looked, when nothing is known yet.
@@ -54,6 +54,24 @@ pub struct CloudTurn {
     pub on: bool,
 }
 
+/// What a run found out, in words.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudAnswer {
+    /// Its first line.
+    pub summary: String,
+    /// All of it, when that could not be saved in the project: then this record is where it is read. Otherwise it is
+    /// the first of the files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+impl CloudAnswer {
+    pub fn new(text: String, is_saved: bool) -> Option<Self> {
+        Some(Self { summary: first_line(&text)?, text: (!is_saved).then_some(text) })
+    }
+}
+
 /// A run the cloud made by itself.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -65,6 +83,8 @@ pub struct CloudRun {
     /// The project it began in, where its files are saved. Its task may have left that since.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<CanonicalDirectory>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<CloudAnswer>,
     /// The files it made, as paths below that project.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,

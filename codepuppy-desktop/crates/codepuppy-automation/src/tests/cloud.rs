@@ -36,6 +36,7 @@ fn run(job: &str, millis: i64, state: CloudJobState) -> CloudRun {
         at: at(millis),
         state,
         project: None,
+        answer: None,
         files: Vec::new(),
         missing: 0,
         awaits_files: false,

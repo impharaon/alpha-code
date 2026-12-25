@@ -183,9 +183,13 @@ fn a_task_is_started_from_its_form_and_what_it_made_comes_to_the_chosen_folder()
     assert_eq!(std::fs::read(run.join("artifacts/report.md")).unwrap(), REPORT);
     assert!(run.join("status.json").exists());
     assert!(reads(&rt, &run.display().to_string()) && reads(&rt, "Three things."), "{:?}", drawn(&rt));
+    let answer = std::fs::read_to_string(run.join("artifacts/answer.md")).unwrap();
+    assert!(answer.starts_with("Three things.") && answer.contains("https://example.com/news"), "{answer}");
     press(&mut rt, "cloud-task/file#0");
+    press(&mut rt, "cloud-task/file#1");
     settled(&mut rt);
-    assert_eq!(*applications.0.lock().unwrap(), [run.join("artifacts/report.md")]);
+    let opened = applications.0.lock().unwrap().clone();
+    assert_eq!(opened, ["artifacts/answer.md", "artifacts/report.md"].map(|file| run.join(file)));
 
     // The same question again is another task: the first one is over.
     start(&mut rt, START, Some(&folder));

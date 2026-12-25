@@ -7,19 +7,19 @@ use std::path::Path;
 use std::time::Duration;
 
 use codepuppy_automation::{
-    AutomationTask, CLOUD_ZONE, CloudJobState, CloudOwner, CloudPlace, CloudRun, CloudTurn, DomainError as LedgerError,
-    ScheduleSpec, TaskEdit, TaskOptions, cloud_cron,
+    AutomationTask, CLOUD_ZONE, CloudAnswer, CloudJobState, CloudOwner, CloudPlace, CloudRun, CloudTurn,
+    DomainError as LedgerError, ScheduleSpec, TaskEdit, TaskOptions, cloud_cron,
 };
 use codepuppy_cloud::schedules::{FiredJob, KeptSchedule, ScheduleForm};
 use codepuppy_cloud::{CloudFailure, DomainError as CloudError};
-use codepuppy_contracts::entities::{AutomationId, CloudJobId, CloudScheduleId};
+use codepuppy_contracts::entities::{ArtifactId, AutomationId, CloudJobId, CloudScheduleId, PreviewResourceRef};
 use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_extensions::encoding::format_iso_utc;
 use codepuppy_platform::network::cloud::output::ProjectFolder;
 use codepuppy_platform::network::cloud::runs::RunFolder;
 
 use super::*;
-use crate::application::cloud::runs::{SavedFiles, save_listed};
+use crate::application::cloud::runs::{SavedFiles, save_answer, save_listed};
 use crate::bindings::account::account_name;
 
 /// Characters the cloud takes for a name.
@@ -135,37 +135,46 @@ fn look(
                 at,
                 state: CloudJobState::Queued,
                 project: task.project.clone(),
+                answer: None,
                 files: Vec::new(),
                 missing: 0,
                 awaits_files: false,
             },
         };
-        let state = match desk.run(|jobs, plan, ctx| jobs.query(&job, plan, ctx)) {
+        let said = desk.run(|jobs, plan, ctx| jobs.query(&job, plan, ctx));
+        let state = match &said {
             _ if run.state.is_terminal() => run.state,
-            Ok(status) => linked(&status).state,
+            Ok(status) => linked(status).state,
             // The cloud keeps no job for ever, and what it made is gone with it.
             Err(CloudError::Refused(CloudFailure::NotFound)) => CloudJobState::Failed,
             Err(_) => run.state,
         };
-        runs.push(if state == CloudJobState::Completed { save_files(desk, run) } else { CloudRun { state, ..run } });
+        runs.push(if state == CloudJobState::Completed {
+            save_made(desk, run, said.ok().and_then(|status| status.document()))
+        } else {
+            CloudRun { state, ..run }
+        });
     }
     Ok(News { kept, runs, is_tidy })
 }
 
-/// Saves the files `run` made in its project. What the cloud does not hand over now it is asked for again, and
-/// until then that is said.
-fn save_files(desk: &CloudDesk, run: CloudRun) -> CloudRun {
+/// Saves what `run` `says` and the files it made in its project. What the cloud does not hand over now it is asked
+/// for again, and until then that is said.
+fn save_made(desk: &CloudDesk, run: CloudRun, says: Option<String>) -> CloudRun {
+    let project = run.project.as_ref().and_then(|project| ProjectFolder::open(Path::new(project.as_str())).ok());
+    let now = format_iso_utc(desk.clock.now_utc());
+    let mut folder = project.and_then(|project| RunFolder::open(project, run.job.as_str(), now).ok());
+    let saved = save_answer(folder.as_mut(), says.as_deref());
+    let answer = says.and_then(|says| CloudAnswer::new(says, saved.is_some())).or(run.answer);
+    let run = CloudRun { state: CloudJobState::Completed, answer, files: saved.into_iter().collect(), ..run };
     let listed = match desk.run(|jobs, plan, ctx| jobs.made(&run.job, plan, ctx)) {
         Ok(listed) => listed,
         // It keeps them no longer than the job.
         Err(CloudError::Refused(CloudFailure::NotFound)) => Vec::new(),
-        Err(_) => return CloudRun { state: CloudJobState::Completed, awaits_files: true, ..run },
+        Err(_) => return CloudRun { awaits_files: true, ..run },
     };
-    let project = run.project.as_ref().and_then(|project| ProjectFolder::open(Path::new(project.as_str())).ok());
-    let now = format_iso_utc(desk.clock.now_utc());
-    let mut folder = project.and_then(|project| RunFolder::open(project, run.job.as_str(), now).ok());
-    let SavedFiles { paths: files, missing, awaits: awaits_files } = save_listed(desk, folder.as_mut(), &listed);
-    CloudRun { state: CloudJobState::Completed, files, missing, awaits_files, ..run }
+    let SavedFiles { paths, missing, awaits: awaits_files } = save_listed(desk, folder.as_mut(), &listed);
+    CloudRun { files: run.files.into_iter().chain(paths).collect(), missing, awaits_files, ..run }
 }
 
 type AskCloud<T> = Box<dyn FnOnce(&CloudDesk) -> Said<T> + Send>;
@@ -594,14 +603,20 @@ impl HostCore {
         Ok(())
     }
 
-    /// Shows the first file the cloud made in the run `job`, in the project it was saved in.
+    /// Shows what the run `job` of the cloud found out, or else its first file, in the project that was saved in.
     pub(super) fn open_cloud_files(&mut self, window: WindowId, job: &CloudJobId) -> Result<(), HostError> {
-        let service = self.automations().service();
-        let known = service.and_then(|service| {
-            let run = service.cloud_run(job)?;
-            Some((run.project.clone()?, run.files.first()?.clone()))
-        });
-        let (project, file) = known.ok_or(AutomationError::Domain(codepuppy_automation::DomainError::NoReport))?;
+        let no_report = || AutomationError::Domain(LedgerError::NoReport);
+        let service = self.automations().service().ok_or_else(no_report)?;
+        let run = service.cloud_run(job).ok_or_else(no_report)?;
+        if let Some(text) = run.answer.as_ref().and_then(|answer| answer.text.clone()) {
+            let artifact_id = ArtifactId::new("answer").map_err(|_| no_report())?;
+            let report = PreviewResourceRef::RunArtifact { job_id: job.clone(), artifact_id };
+            if self.automation.report(&report).is_none() {
+                self.automation.reports.push((report.clone(), text));
+            }
+            return self.show_report(window, report);
+        }
+        let (project, file) = run.project.clone().zip(run.files.first().cloned()).ok_or_else(no_report)?;
         self.show_file_of(window, project, file);
         Ok(())
     }

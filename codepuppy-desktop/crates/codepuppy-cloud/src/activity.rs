@@ -73,12 +73,31 @@ impl JobStatus {
     }
 }
 
+/// Where the kinds of tasks have what they found out (`alpha-platform/packages/gateway/src/pipelines.ts`).
+const ANSWERS: [&str; 6] = ["finalAnswer", "docs", "findings", "patch", "result", "stdout"];
+
 impl JobStatus {
-    /// What the job says in words: what the released client shows of a result.
+    fn result(&self) -> Option<serde_json::Value> {
+        serde_json::from_slice(self.result.as_deref()?).ok()
+    }
+
+    /// What the job says in words.
     pub fn answer(&self) -> Option<String> {
-        let result: serde_json::Value = serde_json::from_slice(self.result.as_deref()?).ok()?;
-        let said = result.get("finalAnswer").or_else(|| result.get("docs")).unwrap_or(&result);
-        said.as_str().filter(|said| !said.is_empty()).map(str::to_owned)
+        let result = self.result()?;
+        let said = ANSWERS.iter().find_map(|answer| result.get(answer)).unwrap_or(&result);
+        said.as_str().filter(|said| !said.trim().is_empty()).map(str::to_owned)
+    }
+
+    /// [`Self::answer`] as a document of its own, with the sources it goes back to and does not name itself.
+    pub fn document(&self) -> Option<String> {
+        let (mut document, result) = (self.answer()?, self.result()?);
+        let sources = result.get("citations").and_then(serde_json::Value::as_array).into_iter().flatten();
+        let sources = sources.filter_map(serde_json::Value::as_str).filter(|source| !document.contains(source));
+        let listed: String = sources.map(|source| format!("\n- <{source}>")).collect();
+        if !listed.is_empty() {
+            document = format!("{}\n\n---\n{listed}\n", document.trim_end());
+        }
+        Some(document)
     }
 }
 

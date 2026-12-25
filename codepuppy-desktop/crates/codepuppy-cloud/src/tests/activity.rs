@@ -47,18 +47,28 @@ fn a_status_answer_is_decoded_from_the_contract_sample() {
 
 /// What a job says in words is its last answer, the document it wrote, or the result when that is a text.
 #[test]
-fn the_words_of_a_result_are_those_the_released_client_shows() {
-    let said = |result: serde_json::Value| {
+fn the_words_of_a_result_are_its_answer_with_the_sources_it_goes_back_to() {
+    let status = |result: serde_json::Value| {
         let value =
             serde_json::json!({ "schema_version": 1, "job_id": "job_1", "status": "completed", "result": result });
-        JobStatus::decode(value.to_string().as_bytes()).unwrap().answer()
+        JobStatus::decode(value.to_string().as_bytes()).unwrap()
     };
+    let said = |result| status(result).answer();
     assert_eq!(said(serde_json::json!({ "finalAnswer": "# 结论", "docs": "x" })).as_deref(), Some("# 结论"));
     assert_eq!(said(serde_json::json!({ "docs": "# 文档" })).as_deref(), Some("# 文档"));
     assert_eq!(said(serde_json::json!("只有一句话")).as_deref(), Some("只有一句话"));
     for silent in [serde_json::json!({ "summary": "ok" }), serde_json::json!({ "docs": "" }), serde_json::Value::Null] {
         assert_eq!(said(silent), None);
     }
+    for (kind, answer) in [("code-review", "findings"), ("bugfix", "patch"), ("migration", "result")] {
+        assert_eq!(said(serde_json::json!({ "kind": kind, (answer): "words" })).as_deref(), Some("words"));
+    }
+    let sources = serde_json::json!(["https://a.test/1", "https://a.test/2"]);
+    let found = |answer: &str| serde_json::json!({ "finalAnswer": answer, "citations": sources });
+    let document = status(found("See https://a.test/1.\n")).document();
+    assert_eq!(document.as_deref(), Some("See https://a.test/1.\n\n---\n\n- <https://a.test/2>\n"));
+    let named = "https://a.test/1 https://a.test/2";
+    assert_eq!(status(found(named)).document().as_deref(), Some(named));
 }
 
 /// The answers of the producer to `POST /v1/jobs/:id/cancel` (`fixtures/producer/cloud-job-cancel-result.json`), and

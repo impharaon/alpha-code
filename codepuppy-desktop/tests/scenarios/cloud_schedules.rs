@@ -712,6 +712,48 @@ fn a_schedule_nobody_heard_of_and_nobody_wants_any_more_ends() {
     assert_eq!((kept(&world).len(), tasks(&host).len()), (0, 1), "{:?}", changes(&world));
 }
 
+/// The user finds what a research found out, also when it made no file, after a restart, and when the project it
+/// was to be saved in was not there as it ended.
+#[test]
+fn the_answer_of_a_run_without_files_is_opened_from_its_run() {
+    for has_folder in [true, false] {
+        the_answer_is_opened(has_folder);
+    }
+}
+
+fn the_answer_is_opened(has_folder: bool) {
+    let world = World::new(&format!("cloud-answer-{has_folder}"));
+    let (host, mut rt) = opened_on(&world);
+    make(&mut rt, DAILY, true);
+    if !has_folder {
+        std::fs::remove_dir_all(&world.folder.path).unwrap();
+    }
+    {
+        let mut state = world.platform.state();
+        state.schedules.fired.push((String::from("sch_1"), String::from("job_1"), NOW + 60_000));
+        // What `researchRun` of alpha-platform `packages/gateway/src/pipelines.ts` returns (revision 47af5a3).
+        let result = json!({
+            "kind": "research", "question": "What is new?", "searchBackend": "native", "subQuestions": ["What?"],
+            "finalAnswer": "Three things.\n\nThe first is out ([news](https://example.com/news)).",
+            "citations": ["https://example.com/news", "https://example.com/more"],
+        });
+        state.jobs.insert(String::from("job_1"), result);
+    }
+    pass(&world, &mut rt, 120_000);
+    assert_eq!(text_of(&rt, "automation/run-0-result").as_deref(), Some("Three things."), "{:?}", page(&rt));
+    if !has_folder {
+        std::fs::create_dir(&world.folder.path).unwrap();
+    }
+    host.shutdown(PATIENCE);
+    drop((rt, host));
+    let (_host, mut rt) = opened_on(&world);
+    press(&mut rt, "automation/result#0");
+    until(&mut rt, "the answer", |rt| rail::reads(rt).is_some());
+    let read = rail::reads(&rt).unwrap();
+    assert!(read.starts_with("Three things.") && read.contains("https://example.com/more"), "{read}");
+    assert_eq!(read.matches("https://example.com/news").count(), 1, "{read}");
+}
+
 /// Every file has a name of its own, whatever the ones before it are called and on a disk that does not tell
 /// upper from lower case.
 #[test]

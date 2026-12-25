@@ -89,6 +89,21 @@ pub(in crate::application) fn save_listed(
     saved
 }
 
+/// What the record of a run calls its answer. No file of the cloud has such an id.
+const ANSWER: &str = "answer";
+
+/// Saves what a run `says` in `folder`, where it stays to be read. `None` when it cannot be saved there. Once saved
+/// it is found again although the cloud says nothing any more.
+pub(in crate::application) fn save_answer(folder: Option<&mut RunFolder>, says: Option<&str>) -> Option<String> {
+    let folder = folder?;
+    folder.saved(ANSWER).or_else(|| {
+        let (name, bytes) = ("answer.md", says?.as_bytes());
+        let descriptor =
+            serde_json::json!({ "id": ANSWER, "name": name, "mime": "text/markdown", "size": bytes.len() });
+        folder.save(NewFile { name, id: ANSWER, descriptor: &descriptor, bytes }).ok()
+    })
+}
+
 /// Whether asking again would bring the same.
 fn is_final(error: &CloudError) -> bool {
     let is_refused = |failure: &CloudFailure| {
@@ -134,8 +149,11 @@ fn fetch(desk: &CloudDesk, due: &DueRun) -> (Attempt, Option<Made>) {
         Err(error) if is_final(&error) => return (Attempt::Failed, None),
         Err(_) => return (Attempt::Unanswered, None),
     };
-    let saved = save_listed(desk, Some(&mut folder), &listed);
-    (made.files, made.answer) = (saved.paths, status.answer());
+    let says = status.document();
+    let answer = save_answer(Some(&mut folder), says.as_deref());
+    let mut saved = save_listed(desk, Some(&mut folder), &listed);
+    saved.missing += u32::from(says.is_some() && answer.is_none());
+    (made.files, made.answer) = (answer.into_iter().chain(saved.paths).collect(), status.answer());
     match saved {
         SavedFiles { awaits: true, .. } => (Attempt::Unanswered, None),
         SavedFiles { missing: 0, .. } if folder.close().is_ok() => (Attempt::Saved, Some(made)),

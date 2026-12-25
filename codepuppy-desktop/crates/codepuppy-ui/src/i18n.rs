@@ -869,6 +869,15 @@ messages! {
         zh: "这个版本读不懂云服务的回答，请更新应用",
         en: "This version doesn’t understand the cloud’s answer. Update the app."
     }
+    CloudKindResearch = "cloud.kind.research" { zh: "调研", en: "Research" }
+    CloudKindReview = "cloud.kind.review" { zh: "代码审查", en: "Code review" }
+    CloudKindDocs = "cloud.kind.docs" { zh: "写文档", en: "Documentation" }
+    CloudKindReport = "cloud.kind.report" { zh: "生成报告", en: "Report" }
+    CloudKindData = "cloud.kind.data" { zh: "数据分析", en: "Data analysis" }
+    CloudKindBugfix = "cloud.kind.bugfix" { zh: "修复问题", en: "Bug fix" }
+    CloudKindMigration = "cloud.kind.migration" { zh: "代码迁移", en: "Code migration" }
+    CloudKindVideo = "cloud.kind.video" { zh: "视频理解", en: "Video understanding" }
+    CloudKindOther = "cloud.kind.other" { zh: "云端任务", en: "Cloud task" }
     CustomizationEmpty = "customization.empty" { zh: "还没有安装扩展", en: "No extensions installed yet" }
     CustomizationPackagesLabel = "customization.packages.label" { zh: "已安装的扩展", en: "Installed extensions" }
     CustomizationChannelsLabel = "customization.channels.label" { zh: "扩展类型", en: "Extension types" }

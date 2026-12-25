@@ -670,7 +670,8 @@ impl CloudJobService {
             self.video().keep(run.epoch, source, run.body_digest, transcript);
         }
         let mut ledger = self.ledger();
-        ledger.recent.push_back(RunActivity::of(&run, RunPhase::Job(status.phase)));
+        let ended = RunActivity { kind: status.kind.clone(), ..RunActivity::of(&run, RunPhase::Job(status.phase)) };
+        ledger.recent.push_back(ended);
         while ledger.recent.len() > RECENT_RUNS {
             ledger.recent.pop_front();
         }

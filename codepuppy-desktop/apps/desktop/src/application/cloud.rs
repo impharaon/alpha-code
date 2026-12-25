@@ -2364,7 +2364,8 @@ mod tests {
         let made = Arc::new(AtomicUsize::new(0));
         let cloud = Cloud::start(move |line| {
             let status = |job: &str, status: &str| {
-                format!(r#"{{"schema_version":1,"job_id":"{job}","status":"{status}"}}"#).into_bytes()
+                let kind = if job == "job_1" { "a-kind-of-tomorrow" } else { "code-review" };
+                format!(r#"{{"schema_version":1,"job_id":"{job}","status":"{status}","kind":"{kind}"}}"#).into_bytes()
             };
             match line {
                 DISPATCH => (202, status(&format!("job_{}", made.fetch_add(1, Ordering::SeqCst)), "queued")),
@@ -2394,8 +2395,8 @@ mod tests {
         center.answer(NotificationPermission::Allowed);
         let told = center.shown();
         let mut said: Vec<_> = told.iter().map(|notice| (notice.title.as_str(), notice.body.as_str())).collect();
-        said.sort_unstable_by_key(|(_, job)| *job);
-        assert_eq!(said, [("云任务已完成", "job_0"), ("云任务失败", "job_1")]);
+        said.sort_unstable();
+        assert_eq!(said, [("云任务失败", "云端任务"), ("云任务已完成", "代码审查")]);
         look();
         assert_eq!(center.shown().len(), 2, "once");
 

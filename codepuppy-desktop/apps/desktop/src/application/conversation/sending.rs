@@ -168,6 +168,7 @@ impl HostCore {
             self.kernel.redraw();
             self.conversation.waiting.iter_mut().for_each(|send| send.prepared.follow(&started));
             let StartedChat { slot, session } = started;
+            self.chat_is_in(slot.window, &session);
             self.own::<ConversationScope>().chat_became(slot.clone(), session.clone());
             if self.draft_key(slot.window).as_ref() == Some(&slot) {
                 self.chat_becomes(slot.window, Some(session));
@@ -184,6 +185,7 @@ impl HostCore {
         let waiting = waiting.iter_mut().filter(|send| send.key() == &slot);
         let unsent = waiting.filter_map(|send| session.leave_unsent_chat(&mut send.prepared)).last();
         if let Some(session) = self.conversation.session.leave_unanswered_chat(&slot).or(unsent) {
+            self.chat_is_in(window, &session);
             self.own::<ConversationScope>().chat_became(slot, session);
         }
     }

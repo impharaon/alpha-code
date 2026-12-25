@@ -2806,6 +2806,7 @@
       "verificationTests": [
         "codepuppy-desktop/tests/scenarios/own_notices.rs::an_answer_a_failure_and_an_approval_are_told_as_the_switches_say",
         "codepuppy-desktop/tests/scenarios/own_notices.rs::what_the_user_sees_or_did_themselves_is_not_told",
+        "codepuppy-desktop/tests/scenarios/own_notices.rs::what_a_chat_comes_to_is_told_while_a_window_without_it_is_in_front",
         "codepuppy-desktop/tests/scenarios/own_notices.rs::what_ends_without_a_chat_is_always_told_and_sounds_as_the_user_chose",
         "codepuppy-desktop/tests/scenarios/own_notices.rs::a_click_opens_what_the_notice_is_about",
         "codepuppy-desktop/apps/desktop/src/application/cloud.rs::the_end_of_a_job_is_told_once_and_a_click_leads_to_where_the_cloud_is",

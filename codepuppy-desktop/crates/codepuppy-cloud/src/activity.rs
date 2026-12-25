@@ -34,6 +34,8 @@ impl JobPhase {
 pub struct JobStatus {
     pub job: CloudJobId,
     pub phase: JobPhase,
+    /// What kind of work it is, as far as the cloud says so.
+    pub kind: Option<String>,
     /// The job's result document, as the cloud sent it.
     pub result: Option<Vec<u8>>,
 }
@@ -44,6 +46,8 @@ struct StatusWire {
     schema_version: u32,
     job_id: String,
     status: JobPhase,
+    #[serde(default)]
+    kind: Option<String>,
     #[serde(default)]
     result: Option<serde_json::Value>,
 }
@@ -56,7 +60,7 @@ impl JobStatus {
             return Err(DomainError::ContractIncompatible);
         }
         let result = wire.result.map(|value| serde_json::to_vec(&value)).transpose().map_err(incompatible)?;
-        Ok(Self { job: CloudJobId::new(wire.job_id)?, phase: wire.status, result })
+        Ok(Self { job: CloudJobId::new(wire.job_id)?, phase: wire.status, kind: wire.kind, result })
     }
 }
 
@@ -81,6 +85,8 @@ pub struct RunActivity {
     pub tool: FirstPartyCloudTool,
     pub job: Option<CloudJobId>,
     pub phase: RunPhase,
+    /// What kind of work it is, once the cloud said so.
+    pub kind: Option<String>,
     pub created_at: UtcTimestamp,
 }
 
@@ -92,6 +98,7 @@ impl RunActivity {
             tool: run.tool,
             job: run.job().cloned(),
             phase,
+            kind: None,
             created_at: run.created_at,
         }
     }

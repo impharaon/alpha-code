@@ -229,3 +229,7 @@ path = "../../tests/scenarios/candidate_core_journey.rs"
 [[test]]
 name = "candidate_runtime_benchmarks"
 path = "../../tests/scenarios/candidate_runtime_benchmarks.rs"
+
+[[test]]
+name = "packaged_services"
+path = "../../tests/scenarios/packaged_services.rs"

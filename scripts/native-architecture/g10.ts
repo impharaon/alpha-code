@@ -232,6 +232,7 @@ function checkScripts(scripts: Map<string, string>, report: Report) {
     // What has to hold before anything of a candidate is unpacked or started.
     "detached.ts": ["releaseProblems(", "checkSbom(", "bundleDigest(", "runtimeManifest(", "refuse(manifestProblems(", "...versionProblems(", "...identityProblems(", "...missingContents(", "...forbiddenContents(", "...processorProblems(", "...tellingProblems("],
     "verify-t22-t25.ts": ["openCandidate(", "unpack(opened,"],
+    "verify-services.ts": ["openCandidate(", "unpack(opened,", "downloadBuildAsset("],
     "run-benchmarks.ts": ["openCandidate(", "unpack(opened,"],
     // Who is replaced and who takes the place, and what is seen before a released client is started and before it installs.
     "verify-upgrade.ts": ["unpack(opened,", "= replacementProblems(", `"a keychain is in reach"`, "untouched(when)", "flatMap(applicationsIn)", "arrived() &&", "= await offer(native, true)", "smokeProblems(", "request.targetBundleURL", "!request.launchAfterInstallation"],

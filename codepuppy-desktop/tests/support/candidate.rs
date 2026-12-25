@@ -5,7 +5,7 @@
 //! proxy. Each test binary uses part of it.
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -27,6 +27,7 @@ use codepuppy_engine::{ManagedLimits, ManagedNodeRuntime};
 use codepuppy_platform::proxy::{EgressProxyHost, ProxyFence};
 use codepuppy_storage::packages_db::PackageInstall;
 use codepuppy_ui::Locale;
+use codepuppy_ui::system::ScreenAccess;
 use serde_json::{Value, json};
 
 use crate::entrypoints::{Asked, NOW, Platform, PlatformState, Reply, World, exchange, serve};
@@ -132,6 +133,8 @@ struct Serving {
     /// Where the application's proxy of the engine started last listens.
     proxy: Mutex<Option<u16>>,
     platform: Arc<Mutex<PlatformState>>,
+    /// What servers at the far end of a tunnel have, by their name and the path.
+    stock: Mutex<HashMap<String, (&'static str, Vec<u8>)>>,
     accepted: AtomicU64,
     requests: AtomicU64,
     tunnels: AtomicU64,
@@ -212,7 +215,12 @@ impl Serving {
     fn answer(&self, asked: &Asked) -> Reply {
         self.requests.fetch_add(1, Ordering::SeqCst);
         if asked.line != "POST /v1/chat/completions" {
-            return Platform::answer(&self.platform, asked);
+            let (host, path) = (asked.headers.get("host"), asked.line.split_once(' ').unwrap().1);
+            let kept = host.and_then(|host| self.stock.lock().unwrap().get(&format!("{host}{path}")).cloned());
+            return match kept {
+                Some((kind, bytes)) => Reply::Raw(200, vec![("Content-Type", kind.to_owned())], bytes),
+                None => Platform::answer(&self.platform, asked),
+            };
         }
         let call = ModelCall {
             host: asked.headers.get("host").cloned().unwrap_or_default(),
@@ -300,6 +308,7 @@ impl Gateway {
             held: Mutex::default(),
             proxy: Mutex::default(),
             platform: Arc::clone(&platform.state),
+            stock: Mutex::default(),
             accepted: AtomicU64::default(),
             requests: AtomicU64::default(),
             tunnels: AtomicU64::default(),
@@ -342,6 +351,12 @@ impl Gateway {
     pub fn says_next(&self, text: &str) {
         let events: Vec<_> = [says(text)].into_iter().chain(ends("stop")).collect();
         self.reach.ask("answer", json!({ "events": events }));
+    }
+
+    /// The server at the far end of a tunnel to `address` has `bytes` there, which are of the type `kind`.
+    pub fn stocks(&self, address: &str, kind: &'static str, bytes: Vec<u8>) {
+        let Reach::Here(serving) = &self.reach else { panic!("another process serves it") };
+        serving.stock.lock().unwrap().insert(address.to_owned(), (kind, bytes));
     }
 
     /// The model says `text`, and that what it was asked with came to `tokens`.
@@ -506,6 +521,9 @@ impl EgressListener for BehindGateway {
     }
 }
 
+/// Hears what the user has to switch on for the driver of the computer.
+pub type HearsAccess = Arc<dyn Fn(ScreenAccess) + Send + Sync>;
+
 /// One data root with a real engine beside it, and everything outside it. It outlives a restart of
 /// the host.
 pub struct Machine {
@@ -519,6 +537,9 @@ pub struct Machine {
     starts: AtomicU64,
     /// What every engine on this data root carries on its command line, once the application was started.
     mark: OnceLock<String>,
+    /// What takes the place of the installation's computer driver, and who hears what the user has to switch on
+    /// for it. Unset: its own driver, and nobody.
+    pub driver: OnceLock<(PathBuf, HearsAccess)>,
 }
 
 impl Machine {
@@ -539,7 +560,7 @@ impl Machine {
     pub fn behind(gateway: Arc<Gateway>, world: World, folder: &Path, clock: Arc<dyn ClockPort>, starts: u64) -> Self {
         let (install, source) = engine_of(folder);
         let (home, starts, mark) = (folder.join("home"), AtomicU64::new(starts), OnceLock::new());
-        Self { gateway, install, source, home, clock, starts, mark, world }
+        Self { gateway, install, source, home, clock, starts, mark, world, driver: OnceLock::new() }
     }
 
     /// The Production host as the application starts it, with the activator it starts engines with. No
@@ -563,7 +584,11 @@ impl Machine {
         let layout = world.root.layout();
         let instance = world.root.claim();
         self.mark.get_or_init(|| instance.ownership().mark());
-        let activator = Arc::new(ManagedEngineActivator::new(&layout, &roots, config, instance.ownership()).unwrap());
+        let activator = ManagedEngineActivator::new(&layout, &roots, config, instance.ownership()).unwrap();
+        let activator = Arc::new(match self.driver.get() {
+            Some((program, shows)) => activator.driving_with(Some(program.clone()), Arc::clone(shows)),
+            None => activator,
+        });
         let (clock, ids) = (Arc::clone(&self.clock), world.ids.clone());
         let desk = EgressDesk::new(world.root.compose().policy, clock, ids, world.upstream.clone(), [7; 16]);
         // Two starts of one computer never mint the same id.

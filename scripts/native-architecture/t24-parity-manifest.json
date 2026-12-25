@@ -972,7 +972,7 @@
       "provenBy": "codepuppy-desktop/tests/scenarios/hc05_full_journey.rs::one_user_goes_from_the_first_start_to_a_scheduled_run",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "单次与本次会话的授权和立即停止可用。候选包没有随带电脑操作驱动，所以没有真的操作过屏幕。锁屏不会结束授权。"
+      "gap": "单次与本次会话的授权和立即停止可用。候选包随带电脑操作驱动，用到时才启动；在没有「辅助功能」和「屏幕录制」权限的电脑上，它说明缺哪一项，系统不会弹框。没有在给了权限的电脑上操作过屏幕。锁屏不会结束授权。"
     },
     {
       "id": "ipc.workspace",
@@ -1271,7 +1271,7 @@
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "macOS 上 Word、Excel、PowerPoint 和 PDF 按原来的版式画出，画不出时改为提取出来的文字。没有用 LibreOffice 的高保真预览。候选包没有随带还原版式的页面、Office 连接器和文档运行时，所以前三种在候选包上看到的仍是提取出来的文字，也只走过 Word 文档。"
+      "gap": "macOS 上 Word、Excel、PowerPoint 和 PDF 按原来的版式画出，画不出时改为提取出来的文字。没有用 LibreOffice 的高保真预览。候选包没有随带还原版式的页面，所以前三种在候选包上预览到的仍是提取出来的文字，也只走过 Word 文档。Office 连接器和文档运行时已经随带：对话里能读写 Word 和 Excel，用 LibreOffice 画出页面来检查、重算表格。网页和 HTML 设计稿不能这样画成图片。"
     },
     {
       "id": "ipc.raster",
@@ -1612,7 +1612,7 @@
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "登录、测试、凭据和跟随包的开关可用。登录只连过测试服务，没有真实的 OAuth 服务。没有 MCP 任务的查看与取消、工具图标、启动诊断和重置 OAuth 客户端。单独添加或删除连接器只能改配置原文，等待中的登录没有取消按钮。候选包上只走过本机进程连接器，没有走过登录、测试和停用。",
+      "gap": "登录、测试、凭据和跟随包的开关可用。登录只连过测试服务，没有真实的 OAuth 服务。没有 MCP 任务的查看与取消、工具图标、启动诊断和重置 OAuth 客户端。单独添加或删除连接器只能改配置原文，等待中的登录没有取消按钮。目录里用 `npx` 和 `uvx` 启动的连接器只用应用自带的 Node 和 Python 就能启动，用容器启动的不能。候选包上只走过本机进程连接器，没有走过登录、测试和停用。",
       "justification": "登录由宿主自己发起并等待，没有页面要回报结果。",
       "absentInNative": ["McpTask", "mcp_task"]
     },
@@ -2399,7 +2399,7 @@
       "provenBy": "codepuppy-desktop/crates/codepuppy-ui/src/commands.rs::the_menus_and_their_standard_entries_are_named_in_chinese",
       "evidenceLevel": "②",
       "status": "partial-with-gap",
-      "gap": "没有卸载说明和开源声明的入口，Windows 上也没有「关于」。候选包只带了 Node 的许可证文件。",
+      "gap": "没有卸载说明和开源声明的入口，Windows 上也没有「关于」。候选包里有 `NOTICE.txt` 和各组件的许可证文件，没有页面能打开它们。",
       "absentInNative": ["NOTICE"]
     },
     {
@@ -3888,8 +3888,8 @@
       "class": "previously-gapped",
       "proofSide": "engine-ts",
       "evidenceLevel": "②",
-      "closure": "没有关闭。候选包写入空的 `office-mcp/tools.json`，没有随带 Office 连接器，所以没有工具可以提前列出。",
-      "gap": "要先决定是否随包提供 Office 连接器，才能在原生上验证。"
+      "closure": "没有关闭。候选包随带 Office 连接器，`office-mcp/tools.json` 里有它的工具清单，但原生上没有用例核对过工具在连接之前就已列出。",
+      "gap": "要在候选包的引擎上核对：Office 连接器还在启动时，它的工具已经可以选用。"
     },
     {
       "id": "mcp-generation-changed-call",

@@ -1,6 +1,6 @@
 // A candidate away from the repository: checked against its signed release first, then taken out of its archive into a folder of its
 // own, and driven by test programs that were built from the same source, with nothing of a developer's in the environment.
-// `verify-candidate.ts`, `verify-t22-t25.ts` and `run-benchmarks.ts` share it: nothing else here unpacks a candidate.
+// `verify-candidate.ts`, `verify-services.ts`, `verify-t22-t25.ts` and `run-benchmarks.ts` share it: nothing else here unpacks a candidate.
 import { dlopen, FFIType, ptr, suffix } from "bun:ffi"
 import { execFileSync } from "node:child_process"
 import { createHash } from "node:crypto"

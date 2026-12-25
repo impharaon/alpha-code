@@ -30,9 +30,9 @@ mod wave2;
 
 use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::mpsc::channel;
-use std::sync::{Arc, Mutex};
 use std::thread;
 
 use codepuppy_account::PlatformPurposeScope;
@@ -647,12 +647,20 @@ fn the_customization_entry_installs_signs_in_quarantines_and_removes() {
         asked("disconnect") == 1
     });
     assert_eq!(world.engine.state().connectors["codepuppy-video"], "disabled");
-    assert!(!watched.last().answers());
     assert_eq!((asked("connect"), world.agreed()), (1, agreed));
     until(&mut rt, "the connector to be let go of", |_| stopped() == 1);
     try_it(&mut rt);
     assert_eq!((host.job_error(id_of(&rt)), page_says(&rt)), (None, healthy.clone()));
     assert_eq!((asked("connect"), started()), (2, 2), "the next use connected it once more");
+
+    // It ran a moment ago, and its program is gone since: it is started for the test, and the page says at what.
+    let gone = "[codepuppy:dependency_missing] ENOENT: no such file or directory, posix_spawn 'uvx'";
+    world.engine.state().breaks.insert("codepuppy-video".into(), gone);
+    assert_eq!(world.engine.state().connectors["codepuppy-video"], "connected");
+    try_it(&mut rt);
+    let because = "This test failed: A program it needs to start is missing";
+    assert_eq!((page_says(&rt).as_deref(), asked("connect")), (Some(because), 3));
+    assert_eq!(status(&rt), Message::CustomizationConnectorFailed.key());
     choose_in(&mut rt, DETAIL_MENU, Message::CustomizationTurnOn);
     assert_eq!(status(&rt), Message::CustomizationWordOff.key());
     choose_in(&mut rt, DETAIL_MENU, Message::CustomizationRemove);
@@ -754,7 +762,6 @@ struct Watched {
     launcher: Arc<dyn ConnectorLauncher>,
     started: AtomicUsize,
     stopped: Arc<AtomicUsize>,
-    last: Mutex<Option<Arc<dyn ConnectorInstance>>>,
 }
 
 struct WatchedConnector {
@@ -764,12 +771,7 @@ struct WatchedConnector {
 
 impl Watched {
     fn over(launcher: Arc<dyn ConnectorLauncher>) -> Watched {
-        Watched { launcher, started: AtomicUsize::new(0), stopped: Arc::default(), last: Mutex::default() }
-    }
-
-    /// The connector that was started last.
-    fn last(&self) -> Arc<dyn ConnectorInstance> {
-        self.last.lock().unwrap().clone().expect("a connector was started")
+        Watched { launcher, started: AtomicUsize::new(0), stopped: Arc::default() }
     }
 }
 
@@ -781,16 +783,11 @@ impl ConnectorLauncher for Watched {
     ) -> Result<Arc<dyn ConnectorInstance>, StartFailure> {
         let connector = self.launcher.launch(launch, start)?;
         self.started.fetch_add(1, SeqCst);
-        *self.last.lock().unwrap() = Some(Arc::clone(&connector));
         Ok(Arc::new(WatchedConnector { connector, stopped: Arc::clone(&self.stopped) }))
     }
 }
 
 impl ConnectorInstance for WatchedConnector {
-    fn answers(&self) -> bool {
-        self.connector.answers()
-    }
-
     fn stop(&self, within_ms: u32) -> StopReport {
         self.stopped.fetch_add(1, SeqCst);
         self.connector.stop(within_ms)

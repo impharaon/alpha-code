@@ -124,27 +124,22 @@ pub struct ExtensionRuntimeProjection {
 }
 
 impl ExtensionRuntimeProjection {
-    /// Packages the next engine generation loads: committed, enabled, unquarantined, trusted,
-    /// consented and authenticated. A `PendingReload` package is admitted so the reload can
-    /// pick up its committed content.
+    /// Packages the next engine generation loads: committed, enabled, unquarantined, trusted and
+    /// consented. A `PendingReload` package is admitted so the reload can pick up its committed content, and one
+    /// that waits for a sign-in or a key too: only the connector that waits for it does not run.
     pub fn runtime_packages(&self) -> Vec<&InstalledPackage> {
         self.packages
             .iter()
-            .filter(|row| matches!(row.state, PackageRuntimeState::Active | PackageRuntimeState::PendingReload))
+            .filter(|row| match row.state {
+                PackageRuntimeState::Active | PackageRuntimeState::PendingReload | PackageRuntimeState::NeedsAuth => {
+                    true
+                }
+                PackageRuntimeState::Disabled
+                | PackageRuntimeState::NeedsConsent
+                | PackageRuntimeState::Quarantined(_) => false,
+            })
             .map(|row| &row.package)
             .collect()
-    }
-
-    /// The packages whose connectors are on: those that run, and those that only wait for a sign-in or a key, which
-    /// their service is asked for.
-    pub fn connecting_packages(&self) -> impl Iterator<Item = &InstalledPackage> {
-        let connects = |row: &&ProjectedPackage| match row.state {
-            PackageRuntimeState::Active | PackageRuntimeState::PendingReload | PackageRuntimeState::NeedsAuth => true,
-            PackageRuntimeState::Disabled | PackageRuntimeState::NeedsConsent | PackageRuntimeState::Quarantined(_) => {
-                false
-            }
-        };
-        self.packages.iter().filter(connects).map(|row| &row.package)
     }
 
     pub fn state_of(&self, package: &InstalledPackage) -> Option<PackageRuntimeState> {

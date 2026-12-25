@@ -12,7 +12,8 @@
 //! * [`kept_catalog`]: the publication that is there without the network.
 //! * [`facts`]: what a page tells of a package and its parts.
 //! * [`connection`]: a connector's authorization record, apart from whether an instance runs.
-//! * [`probe`]: what a connector's answer to an MCP handshake says about its connection.
+//! * [`connector_failure`]: what the engine says a connector failed at.
+//! * [`connector_verdict`]: what a connector that was tested says of itself and of its package.
 //! * [`conversion`]: an external file made a package, and what must hold of any converted one (T08).
 //! * [`settings`]: what a package lets the user set, and what of the typed fits it.
 //! * [`process`]: what a connector is started as on this computer.
@@ -32,6 +33,8 @@ pub mod builtin;
 pub mod catalog;
 pub mod catalog_trust;
 pub mod connection;
+pub mod connector_failure;
+pub mod connector_verdict;
 pub mod conversion;
 pub mod decoder;
 pub mod definition;
@@ -41,7 +44,6 @@ pub mod governance;
 pub mod host_code;
 pub mod kept_catalog;
 pub mod package_validator;
-pub mod probe;
 pub mod process;
 pub mod reach;
 pub mod settings;

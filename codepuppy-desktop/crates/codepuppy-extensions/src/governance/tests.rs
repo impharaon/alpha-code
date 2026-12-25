@@ -96,13 +96,13 @@ fn each_gate_maps_to_one_state_in_a_fixed_precedence() {
 
     for (inputs, expected) in cases {
         assert_eq!(project_package_state(&inputs), Some(expected), "{inputs:?}");
-        // One that waits for a sign-in is on: its service is asked for it.
+        // One that waits for a sign-in runs: what of it does not wait is there, and its service is asked for it.
         let is_out_of_use = matches!(
             expected,
             PackageRuntimeState::Disabled | PackageRuntimeState::NeedsConsent | PackageRuntimeState::Quarantined(_)
         );
         let projection = project_runtime(std::slice::from_ref(&inputs));
-        assert_eq!(projection.connecting_packages().next().is_none(), is_out_of_use, "{inputs:?}");
+        assert_eq!(projection.runtime_packages().is_empty(), is_out_of_use, "{inputs:?}");
     }
 
     let global_ignores_project_trust =

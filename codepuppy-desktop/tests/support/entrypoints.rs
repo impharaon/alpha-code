@@ -744,6 +744,8 @@ pub struct EngineState {
     pub connectors: BTreeMap<String, &'static str>,
     /// Those of them that are a process on this computer: there is no service to sign in with.
     pub local: BTreeSet<String>,
+    /// Those that do not start, each with what it says of that.
+    pub breaks: BTreeMap<String, &'static str>,
     /// The engine does not come up.
     pub broken: bool,
     /// The repositories it knows, as it lists them.
@@ -934,6 +936,9 @@ impl Engine {
             ("GET", ["mcp"]) => {
                 let row = |(name, status): (&String, &&str)| {
                     let mut listed = json!({ "name": name, "status": { "status": status } });
+                    if *status == "failed" {
+                        listed["status"]["error"] = json!(state.breaks.get(name));
+                    }
                     if !state.local.contains(name) {
                         listed["integrationID"] = json!(name);
                     }
@@ -946,8 +951,9 @@ impl Engine {
                 Reply::Json(204, Value::Null)
             }
             ("POST", ["experimental", "mcp", name, "connect"]) => {
+                let is_broken = state.breaks.contains_key(*name);
                 if let Some(status) = state.connectors.get_mut(*name).filter(|status| **status != "needs_auth") {
-                    *status = "connected";
+                    *status = if is_broken { "failed" } else { "connected" };
                 }
                 Reply::Json(204, Value::Null)
             }

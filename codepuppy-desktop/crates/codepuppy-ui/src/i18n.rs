@@ -1147,6 +1147,58 @@ messages! {
     CustomizationTestConnection = "customization.connector.test" { zh: "连接测试", en: "Test connection" }
     CustomizationConnectorHealthy = "customization.connector.healthy" { zh: "连接正常", en: "Connection healthy" }
     CustomizationConnectorFailed = "customization.connector.failed" { zh: "连接失败", en: "Connection failed" }
+    CustomizationTestFailedBecause = "customization.test.failed-because" { zh: "本次测试失败：{}", en: "This test failed: {}" }
+    CustomizationFailurePolicy = "customization.failure.policy" {
+        zh: "这台电脑的网络策略没有放行对方服务器，批准该地址后再试",
+        en: "This computer’s network policy did not allow the server; approve the address and try again"
+    }
+    CustomizationFailureDns = "customization.failure.dns" {
+        zh: "解析不了对方服务器，检查网络或代理软件后重试",
+        en: "Couldn’t resolve the server; check your network or proxy app and try again"
+    }
+    CustomizationFailureTcp = "customization.failure.tcp" {
+        zh: "连不上对方服务器，稍后重试",
+        en: "Couldn’t reach the server; try again later"
+    }
+    CustomizationFailureConnectTimeout = "customization.failure.connect-timeout" {
+        zh: "与对方服务器建立连接超时，稍后重试",
+        en: "Connecting to the server timed out; try again later"
+    }
+    CustomizationFailureTlsSilent = "customization.failure.tls-silent" {
+        zh: "对方服务器的加密握手没有回应，切换网络或代理节点后重试",
+        en: "The server didn’t answer the secure handshake; switch network or proxy node and try again"
+    }
+    CustomizationFailureTlsFailed = "customization.failure.tls-failed" {
+        zh: "与对方服务器的加密握手失败，切换网络或代理节点后重试",
+        en: "The secure handshake with the server failed; switch network or proxy node and try again"
+    }
+    CustomizationFailureTlsCertificate = "customization.failure.tls-cert" {
+        zh: "对方服务器的证书校验失败，先检查系统时间和网络再继续",
+        en: "The server’s certificate couldn’t be verified; check the system clock and your network before continuing"
+    }
+    CustomizationFailureHttp = "customization.failure.http" { zh: "对方服务器返回了错误", en: "The server returned an error" }
+    CustomizationFailureTimeout = "customization.failure.timeout" {
+        zh: "等待对方服务器超时，稍后重试",
+        en: "Waiting for the server timed out; try again later"
+    }
+    CustomizationFailureNothingServes = "customization.failure.nothing-serves" {
+        zh: "本机地址上没有服务在运行",
+        en: "No service is running at this local address"
+    }
+    CustomizationFailureFolder = "customization.failure.folder" { zh: "工作目录不存在", en: "Working folder not found" }
+    CustomizationFailureRepository = "customization.failure.repository" {
+        zh: "这个文件夹不是 Git 仓库",
+        en: "This folder is not a Git repository"
+    }
+    CustomizationFailureProgram = "customization.failure.program" {
+        zh: "缺少启动它需要的程序",
+        en: "A program it needs to start is missing"
+    }
+    CustomizationFailureStart = "customization.failure.start" { zh: "未能启动", en: "Could not start" }
+    CustomizationFailureStartTimeout = "customization.failure.start-timeout" { zh: "启动超时", en: "Start timed out" }
+    CustomizationFailureSignIn = "customization.failure.sign-in" { zh: "需要重新登录", en: "Sign in again" }
+    CustomizationFailureProtocol = "customization.failure.protocol" { zh: "返回的内容无法识别", en: "Unrecognized response" }
+    CustomizationFailureBroken = "customization.failure.broken" { zh: "连接中断", en: "Connection dropped" }
     CustomizationImport = "customization.import" { zh: "导入外部配置", en: "Import external configuration" }
     CustomizationImportPath = "customization.import.path" {
         zh: "MCP 配置、SKILL.md 或助手 Markdown 文件的路径",
@@ -1185,8 +1237,8 @@ messages! {
         en: "This version can’t install this extension. Nothing was installed."
     }
     CustomizationCannotTest = "customization.cannot-test" {
-        zh: "这个连接器不能在这里测试",
-        en: "This connector can’t be tested here."
+        zh: "未取得本次测试结果，连接未确认",
+        en: "No result from this test; the connection is unconfirmed"
     }
     CustomizationOptionsSave = "customization.options.save" { zh: "保存选项", en: "Save options" }
     CustomizationInstallConfirm = "customization.install.confirm" { zh: "确认安装", en: "Confirm install" }

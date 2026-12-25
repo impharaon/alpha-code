@@ -7,20 +7,21 @@ use codepuppy_contracts::entities::{CanonicalDirectory, InstallScope, PackageId,
 use codepuppy_contracts::primitives::Redacted;
 use codepuppy_extensions::admission::LedgerEntryKind;
 use codepuppy_extensions::builtin::{AGENTS, BuiltinEdit, BuiltinPolicy, COMMANDS};
+use codepuppy_extensions::connector_failure::{ConnectorFailure, NetLayer};
 use codepuppy_extensions::conversion::ConversionNotice;
 use codepuppy_extensions::facts::{self, ComponentFacts, PackageFacts, SupportTier};
-use codepuppy_extensions::governance::PackageRuntimeState;
+use codepuppy_extensions::governance::{ConnectorHealth, PackageRuntimeState};
 use codepuppy_extensions::skill_consent::{AskedSkill, SkillKey, SkillScope};
 use codepuppy_storage::packages_db::{LedgerComponentKind, LedgerPackage};
 use codepuppy_ui::i18n::I18nCatalog;
 use codepuppy_ui::{ChoiceLabel, Locale, Message};
 use feature_customization::{
-    AboutPackage, Builtin, BuiltinChange, BuiltinView, ConnectorTransport, ConsentPrompt, CustomizationChannel,
+    AboutPackage, Builtin, BuiltinChange, BuiltinView, ConnectorView, ConsentPrompt, CustomizationChannel,
     InstallPrompt, InstalledPackage, ItemRef, NoticeView, Offer, PartKind, PartText, PartView, Reach, Reading,
-    RuleView, RuntimeStatus, Shown, SkillPrompt, SkillRef, Support, ToolRule, ViewProps,
+    RuleView, RuntimeStatus, Shown, SkillPrompt, SkillRef, Standing, Support, ToolRule, ViewProps,
 };
 
-use crate::application::extensions_host::{ConsentView, ExtensionsView, PackageView};
+use crate::application::extensions_host::{ConnectorWait, ConsentView, ExtensionsView, HeldConnector, PackageView};
 use crate::application::{CustomizationWindow, language};
 use crate::windows::dots;
 
@@ -155,7 +156,47 @@ fn part(facts: &ComponentFacts, is_on: bool) -> PartView {
             facts::Reach::Program(command) => Reach::Program(command.clone()),
             facts::Reach::Address(address) => Reach::Address(address.clone()),
         }),
+        connector: None,
     }
+}
+
+/// What the user reads about what a connector failed at, as the released client says it (`mcpFailureReason`).
+pub const fn failure_words(failure: ConnectorFailure) -> Option<Message> {
+    Some(match failure {
+        ConnectorFailure::Net(NetLayer::Policy) => Message::CustomizationFailurePolicy,
+        ConnectorFailure::Net(NetLayer::Dns) => Message::CustomizationFailureDns,
+        ConnectorFailure::Net(NetLayer::Tcp) => Message::CustomizationFailureTcp,
+        ConnectorFailure::Net(NetLayer::ConnectTimeout) => Message::CustomizationFailureConnectTimeout,
+        ConnectorFailure::Net(NetLayer::TlsSilent) => Message::CustomizationFailureTlsSilent,
+        ConnectorFailure::Net(NetLayer::TlsFailed) => Message::CustomizationFailureTlsFailed,
+        ConnectorFailure::Net(NetLayer::TlsCertificate) => Message::CustomizationFailureTlsCertificate,
+        ConnectorFailure::Net(NetLayer::Http) => Message::CustomizationFailureHttp,
+        ConnectorFailure::Net(NetLayer::Timeout) => Message::CustomizationFailureTimeout,
+        ConnectorFailure::NothingServes => Message::CustomizationFailureNothingServes,
+        ConnectorFailure::FolderMissing => Message::CustomizationFailureFolder,
+        ConnectorFailure::FolderNoRepository => Message::CustomizationFailureRepository,
+        ConnectorFailure::ProgramMissing => Message::CustomizationFailureProgram,
+        ConnectorFailure::NotStarted => Message::CustomizationFailureStart,
+        ConnectorFailure::StartTimeout => Message::CustomizationFailureStartTimeout,
+        ConnectorFailure::SignIn
+        | ConnectorFailure::ClientInvalid
+        | ConnectorFailure::ClientUnknown
+        | ConnectorFailure::Denied
+        | ConnectorFailure::Expired => Message::CustomizationFailureSignIn,
+        ConnectorFailure::Protocol => Message::CustomizationFailureProtocol,
+        ConnectorFailure::Broken => Message::CustomizationFailureBroken,
+        ConnectorFailure::Cancelled => return None,
+    })
+}
+
+fn connector(held: &HeldConnector) -> ConnectorView {
+    let standing = match (held.waits, held.health) {
+        (Some(ConnectorWait::Key), _) => Standing::NeedsKey,
+        (Some(ConnectorWait::SignIn), _) | (None, Some(ConnectorHealth::NeedsAuth)) => Standing::NeedsSignIn,
+        (None, Some(ConnectorHealth::Failed)) => Standing::Failed(held.failure.and_then(failure_words)),
+        (None, _) => Standing::Fine,
+    };
+    ConnectorView { transport: held.transport, standing }
 }
 
 fn about(facts: &PackageFacts, name: String, description: &str, is_on: impl Fn(&str) -> bool) -> AboutPackage {
@@ -181,13 +222,14 @@ fn about(facts: &PackageFacts, name: String, description: &str, is_on: impl Fn(&
 }
 
 fn installed(row: &PackageView, known: &Known<'_>, window: &CustomizationWindow) -> InstalledPackage {
-    let PackageView { package, connector, transport, .. } = row;
+    let package = &row.package;
     let language = language(known.locale);
     let description = package.texts.as_ref().map(|texts| texts.text(language).description.as_str());
     let is_on = |id: &str| package.components.iter().any(|part| part.entry_id == id && part.enabled);
-    let about = about(&package.facts, name_of(package, language), description.unwrap_or_default(), is_on);
-    let is_connector = about.parts.iter().any(|part| part.kind == PartKind::Connector);
-    let reached = transport.or(connector.map(|facts| facts.transport)).unwrap_or(ConnectorTransport::Stdio);
+    let mut about = about(&package.facts, name_of(package, language), description.unwrap_or_default(), is_on);
+    for part in &mut about.parts {
+        part.connector = row.connectors.iter().find(|held| held.entry_id == part.id).map(connector);
+    }
     let mut shelf = known.view.shelf.iter().flatten();
     InstalledPackage {
         item: ItemRef { id: package.key.id.clone(), scope: package.key.scope.clone() },
@@ -199,7 +241,6 @@ fn installed(row: &PackageView, known: &Known<'_>, window: &CustomizationWindow)
         is_from_catalog: package.is_from_catalog,
         is_withdrawn: row.is_withdrawn,
         place: shelf.position(|id| *id == package.key.id),
-        transport: is_connector.then_some(reached),
         is_busy: window.waits_for(&package.key.id),
     }
 }
@@ -305,7 +346,8 @@ pub fn props(known: &Known<'_>, window: &CustomizationWindow) -> ViewProps {
     let notice = window.notice().map(|said| NoticeView {
         look: said.look,
         words: match said.about {
-            Some(about) => say.filled(said.message, &about).into(),
+            Some(ChoiceLabel::Message(about)) => say.filled(said.message, say.text_or_key(about)).into(),
+            Some(ChoiceLabel::Text(about)) => say.filled(said.message, &about).into(),
             None => said.message.into(),
         },
     });

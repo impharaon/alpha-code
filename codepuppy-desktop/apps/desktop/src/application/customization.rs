@@ -13,12 +13,13 @@ use codepuppy_contracts::entities::{InstallScope, ToolOrigin};
 use codepuppy_contracts::primitives::{Redacted, UtcTimestamp};
 use codepuppy_engine::sidecar_wire::PackageLanguageOpen;
 use codepuppy_extensions::admission::InstallRefusal;
+use codepuppy_extensions::connector_verdict::Verdict;
 use codepuppy_extensions::conversion::{ConversionRefusal, ConvertedPlugin};
 use codepuppy_extensions::definition::PackageTexts;
 use codepuppy_preview::PreviewReadError;
 use codepuppy_storage::packages_db::{LedgerScope, PackageKey};
-use codepuppy_ui::Message;
 use codepuppy_ui::components::{Toast, ToastLook};
+use codepuppy_ui::{ChoiceLabel, Message};
 use feature_customization::{
     BUILTIN_TEXT_KEY, BuiltinChange, CustomizationChannel, IMPORT_INPUT_KEY, ItemRef, OptionKind, OptionRow,
     OptionValue, PageDialog, Reading, Shown, SkillRef, option_field,
@@ -26,11 +27,12 @@ use feature_customization::{
 
 use super::extensions_host::{
     AskedSkill, AwaitedInstall, ConnectorRuntime, ConnectorTurn, CustomizationServices, ExtensionsLook, InstallEnd,
-    InstallStep, PackageFetch, PackageView, ShownFile, Verdict,
+    InstallStep, PackageFetch, PackageView, ShownFile,
 };
 use super::local_import::read_import;
 use super::receipts::nothing;
 use super::*;
+use crate::bindings::customization::failure_words;
 use crate::bindings::sidebar::PackageList;
 use crate::windows::PageTextField;
 
@@ -95,7 +97,7 @@ pub struct Said {
     pub look: ToastLook,
     pub message: Message,
     /// What the message names or counts.
-    pub about: Option<String>,
+    pub about: Option<ChoiceLabel>,
 }
 
 impl Said {
@@ -105,7 +107,7 @@ impl Said {
 
     /// That `message` was done with the package called `name`.
     const fn done(message: Message, name: String) -> Said {
-        Said { look: ToastLook::Success, message, about: Some(name) }
+        Said { look: ToastLook::Success, message, about: Some(ChoiceLabel::Text(name)) }
     }
 }
 
@@ -1152,10 +1154,10 @@ impl HostCore {
         })
     }
 
-    /// Asks the user to sign in with a connector's service and records what they connected, for the account
-    /// that was signed in as they were asked.
-    fn authorize_connector(&mut self, press: Press, key: PackageKey) -> Job<ExtensionsScope> {
-        let ask = move |host: &mut ExtensionsHost, _: &dyn ClockPort| host.authorization(&key);
+    /// Asks the user to sign in with the service of the connector `part`, or of the first that waits for it, and
+    /// records what they connected, for the account that was signed in as they were asked.
+    fn authorize_connector(&mut self, press: Press, key: PackageKey, part: Option<String>) -> Job<ExtensionsScope> {
+        let ask = move |host: &mut ExtensionsHost, _: &dyn ClockPort| host.authorization(&key, part.as_deref());
         self.extensions.step(press, ask, move |_, pending, effects| {
             let sign_in = move || pending.run();
             effects.go_on(press.outside(LaneName::ConnectorSignIn, sign_in, move |own, granted, effects| {
@@ -1169,12 +1171,14 @@ impl HostCore {
         })
     }
 
-    /// Asks a connector whether it answers and says so in the window that pressed.
-    fn test_connection(&mut self, press: Press, key: PackageKey) -> Job<ExtensionsScope> {
+    /// Has the connector `part`, or all of the package, start and answer, and says what came of it in the window
+    /// that pressed.
+    fn test_connection(&mut self, press: Press, key: PackageKey, part: Option<String>) -> Job<ExtensionsScope> {
         let window = press.window;
         let project = self.chat_project(window).map(|(_, workspace, directory)| (workspace, directory));
-        let ask =
-            move |host: &mut ExtensionsHost, _: &dyn ClockPort| host.connection_test(&key, window, project.as_ref());
+        let ask = move |host: &mut ExtensionsHost, _: &dyn ClockPort| {
+            host.connection_test(&key, part.as_deref(), window, project.as_ref())
+        };
         self.extensions.step(press, ask, move |own, test, effects| {
             let lane = own.outside_lane(LaneName::Cloud);
             effects.go_on(press.outside(
@@ -1183,14 +1187,19 @@ impl HostCore {
                 move |own, outcome, effects| {
                     let record = move |host: &mut ExtensionsHost, _: &dyn ClockPort| host.record_test(outcome);
                     effects.go_on(own.step(press, record, |_, verdict, _| {
-                        let (look, message) = match verdict {
-                            Verdict::Healthy => (ToastLook::Success, Message::CustomizationConnectorHealthy),
-                            Verdict::NeedsAuth => (ToastLook::Warning, Message::CustomizationNeedsAuth),
-                            Verdict::Failed | Verdict::Unknown => {
-                                (ToastLook::Error, Message::CustomizationConnectorFailed)
-                            }
+                        let said = match verdict {
+                            Verdict::Healthy => Said::new(ToastLook::Success, Message::CustomizationConnectorHealthy),
+                            Verdict::NeedsAuth => Said::new(ToastLook::Warning, Message::CustomizationNeedsAuth),
+                            Verdict::Unknown => Said::new(ToastLook::Error, Message::CustomizationCannotTest),
+                            Verdict::Failed(failure) => match failure.and_then(failure_words) {
+                                Some(reason) => Said {
+                                    about: Some(reason.into()),
+                                    ..Said::new(ToastLook::Error, Message::CustomizationTestFailedBecause)
+                                },
+                                None => Said::new(ToastLook::Error, Message::CustomizationConnectorFailed),
+                            },
                         };
-                        Step::Ends(Some(Said::new(look, message)))
+                        Step::Ends(Some(said))
                     }));
                     Step::GoesOn
                 },
@@ -1374,7 +1383,7 @@ fn found_new(view: &ExtensionsView, project: Option<&ProjectId>) -> Said {
         (0, gone) => (ToastLook::Info, Message::CustomizationNotListed, Some(gone)),
         (newer, _) => (ToastLook::Info, Message::CustomizationUpdatesFound, Some(newer)),
     };
-    Said { look, message, about: about.map(|count| count.to_string()) }
+    Said { look, message, about: about.map(|count| count.to_string().into()) }
 }
 
 /// The install of a converted plugin, which is called what its author calls it.
@@ -1558,14 +1567,14 @@ impl DesktopHost {
                     Ok(())
                 })?;
             }
-            CustomizationAction::AuthorizeConnector(item) => {
+            CustomizationAction::AuthorizeConnector { item, part } => {
                 let press = core.press_in(window)?;
-                let sign_in = core.authorize_connector(press, key(item));
+                let sign_in = core.authorize_connector(press, key(item), part);
                 core.begin_press(press, Awaited::Other, sign_in)?;
             }
-            CustomizationAction::TestConnection(item) => {
+            CustomizationAction::TestConnection { item, part } => {
                 let press = core.press_in(window)?;
-                let test = core.test_connection(press, key(item));
+                let test = core.test_connection(press, key(item), part);
                 core.begin_press(press, Awaited::Other, test)?;
             }
         }
@@ -1677,11 +1686,6 @@ impl DesktopHost {
     pub fn manifest_scans(&self) -> u64 {
         self.core.borrow().extensions.lock().manifest_scans()
     }
-
-    /// What the engine adapter knows about a connector.
-    pub fn report_connector(&self, id: PackageId, facts: ConnectorFacts) {
-        self.core.borrow_mut().extensions_inline(|host, _| host.report_connector(id, facts));
-    }
 }
 
 #[cfg(test)]
@@ -1719,6 +1723,7 @@ mod tests {
     use codepuppy_extensions::connection::{
         AuthorizationFailure, AuthorizationRequest, AuthorizedAccount, ConnectorAuthorizerPort,
     };
+    use codepuppy_extensions::connector_failure::ConnectorFailure;
     use codepuppy_extensions::conversion::local::{LocalFile, convert};
     use codepuppy_extensions::conversion::verify_files;
     use codepuppy_extensions::definition::PackageDefinition;
@@ -1728,13 +1733,13 @@ mod tests {
     use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
     use codepuppy_platform::release_manifest::ManifestSignatureVerifier;
     use codepuppy_platform::{
-        CatalogSignatureVerifier, HttpExchangePort, HttpRequest, HttpResponse, HttpVerb, SystemClock, TransportFailure,
+        CatalogSignatureVerifier, HttpExchangePort, HttpRequest, HttpResponse, SystemClock, TransportFailure,
     };
     use codepuppy_storage::packages_db::ConnectionRecord;
     use codepuppy_storage::{PackagesDb, TxOp, read_raw, write_durable};
     use codepuppy_ui::ChoiceLabel;
     use codepuppy_ui::components::{
-        ConsentDialog, DirectoryRow, Menu, MenuEntry, SettingRow, StatusMark, TextArea, TextField, Toasts,
+        Button, ConsentDialog, DirectoryRow, Menu, MenuEntry, SettingRow, StatusMark, TextArea, TextField, Toasts,
         menu_item_key, open_key,
     };
     use codepuppy_ui::host::{Env, Ime, Key, KeyEvent, Mods, Runtime};
@@ -1746,7 +1751,8 @@ mod tests {
     use super::super::input::tests::system_ended;
     use super::*;
     use crate::application::extensions_host::{
-        CatalogSource, ConnectorInstance, ConnectorLaunch, ConnectorLauncher, ConnectorSignIns, applies,
+        CONNECTOR_NEEDS_SIGN_IN, CatalogSource, ConnectorInstance, ConnectorLaunch, ConnectorLauncher,
+        ConnectorSignIns, applies,
     };
     use crate::bindings::status::WINDOW_ERROR_KEY;
     use crate::composition::managed_engine::tests::ReportingEngine;
@@ -1757,8 +1763,6 @@ mod tests {
     const DAY: i64 = 86_400_000;
     const ORIGIN: &str = "https://codepuppy.cn";
     const SEED: &str = "codepuppy-desktop/tests/samples/catalog-v2";
-    const SERVER: &str = "https://mcp.supabase.com/mcp";
-    const TOKEN: &str = "held-by-the-authorizer";
     const GENERATION: EngineGeneration = EngineGeneration::new(1);
     const ACCOUNT: AccountEpoch = AccountEpoch::new(1);
     /// `idle_reaper.rs`: how long a connection may stay unused.
@@ -1916,7 +1920,6 @@ mod tests {
     #[derive(Default)]
     struct Web {
         files: Mutex<HashMap<String, Vec<u8>>>,
-        handshakes: AtomicUsize,
         /// The addresses that were asked, in order.
         asked: Mutex<Vec<String>>,
         /// The address that does not answer for as long as it is this one.
@@ -2032,23 +2035,6 @@ mod tests {
                 let headers = vec![(String::from("content-type"), String::from("application/json"))];
                 Ok(HttpResponse { status, headers, body })
             };
-            if request.url().as_str() == SERVER {
-                assert_eq!(request.verb(), HttpVerb::Post);
-                self.handshakes.fetch_add(1, Ordering::SeqCst);
-                if !request.has_bearer() {
-                    return answer(401, b"{}".to_vec());
-                }
-                let reply = json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "result": {
-                        "protocolVersion": "2025-06-18",
-                        "capabilities": { "tools": {} },
-                        "serverInfo": { "name": "cp-l5-mcp", "version": "1.0.0" }
-                    }
-                });
-                return answer(200, reply.to_string().into_bytes());
-            }
             let url = request.url().as_str();
             self.asked.lock().unwrap().push(url.to_owned());
             let asked = std::time::Instant::now();
@@ -2073,11 +2059,14 @@ mod tests {
         stays: std::sync::atomic::AtomicBool,
         turn: std::sync::atomic::AtomicU64,
         asked: AtomicUsize,
+        /// The connector and the address they were asked for last.
+        last: Mutex<Option<(String, String)>>,
     }
 
     impl ConnectorAuthorizerPort for SignIn {
         fn authorize(&self, request: &AuthorizationRequest) -> Result<AuthorizedAccount, AuthorizationFailure> {
             self.asked.fetch_add(1, Ordering::SeqCst);
+            *self.last.lock().unwrap() = Some((request.entry_id.clone(), request.login.server_url.clone()));
             if self.closes.load(Ordering::SeqCst) {
                 return Err(AuthorizationFailure::Cancelled);
             }
@@ -2088,10 +2077,6 @@ mod tests {
                 reuse_key: String::from("supabase:someone"),
                 expires_at: None,
             })
-        }
-
-        fn bearer(&self, _account: &AuthorizedAccount) -> Option<Redacted<String>> {
-            Some(Redacted::new(TOKEN.to_owned()))
         }
     }
 
@@ -2140,6 +2125,8 @@ mod tests {
     struct Launcher {
         started: AtomicUsize,
         stopped: Arc<AtomicUsize>,
+        /// What the start of a connector ends in, by its name; any other runs.
+        ends: Mutex<BTreeMap<&'static str, &'static str>>,
         /// The connectors that went on or off, as it was told.
         turned: Mutex<Vec<(String, bool)>>,
         /// The connectors that were on when it was told last, each with the credentials it is given.
@@ -2159,10 +2146,6 @@ mod tests {
     struct Instance(Arc<AtomicUsize>);
 
     impl ConnectorInstance for Instance {
-        fn answers(&self) -> bool {
-            true
-        }
-
         fn stop(&self, _within_ms: u32) -> StopReport {
             self.0.fetch_add(1, Ordering::SeqCst);
             StopReport::Released
@@ -2180,11 +2163,19 @@ mod tests {
     }
 
     impl ConnectorLauncher for Launcher {
-        fn launch(&self, _: &ConnectorLaunch, _: &StartContext) -> Result<Arc<dyn ConnectorInstance>, StartFailure> {
+        fn launch(
+            &self,
+            launch: &ConnectorLaunch,
+            _: &StartContext,
+        ) -> Result<Arc<dyn ConnectorInstance>, StartFailure> {
             self.started.fetch_add(1, Ordering::SeqCst);
             // Long enough for whoever asks at the same time to find it starting.
             std::thread::sleep(Duration::from_millis(80));
-            Ok(Arc::new(Instance(Arc::clone(&self.stopped))))
+            let name = launch.entry().unwrap().host_name.as_deref().unwrap();
+            match self.ends.lock().unwrap().get(name) {
+                Some(code) => Err(StartFailure::clean(code)),
+                None => Ok(Arc::new(Instance(Arc::clone(&self.stopped)))),
+            }
         }
 
         fn follow(&self, turned: &[ConnectorTurn], on: &[ConnectorLaunch]) -> Vec<ConnectorTurn> {
@@ -2477,7 +2468,7 @@ mod tests {
         let host = host(rt);
         let core = host.core.borrow();
         let row = core.extensions.view.packages.iter().find(|row| &row.package.key == key)?;
-        row.connector.map(|facts| facts.health)
+        row.connector
     }
 
     /// Refreshes the catalog on the page of the packages, installs its first entry and shows its page.
@@ -2518,7 +2509,7 @@ mod tests {
         // A connector that waits for its authorization is not asked, and is not called broken.
         choose(&mut rt, Message::CustomizationTestConnection);
         assert_eq!(failure(&rt), Some(Message::CustomizationNeedsAuth.key()));
-        assert_eq!((notice(&rt), desk.web.handshakes.load(Ordering::SeqCst)), (None, 0));
+        assert_eq!((notice(&rt), desk.launcher.started.load(Ordering::SeqCst)), (None, 0));
 
         // A sign-in the user closes authorizes nothing.
         desk.user.closes.store(true, Ordering::SeqCst);
@@ -2533,7 +2524,7 @@ mod tests {
         assert!(rt.find("customization/detail:authorize").is_none(), "nothing is left to authorize");
         let [connection] = &desk.connections()[..] else { panic!("one authorization") };
         assert_eq!(connection.package.as_ref(), Some(&key));
-        assert!(connection.record_json.contains("someone@example.com") && !connection.record_json.contains(TOKEN));
+        assert!(connection.record_json.contains("someone@example.com"));
 
         choose(&mut rt, Message::CustomizationTestConnection);
         assert_eq!((error(&rt), notice(&rt)), (None, says(Message::CustomizationConnectorHealthy)));
@@ -2720,15 +2711,17 @@ mod tests {
         desk.web.publish(1, std::slice::from_ref(&offer));
         let mut rt = desk.start();
         install_connector(&mut rt);
-        press(&mut rt, "customization/detail:authorize");
         let host = host(&rt);
         let turn = || {
             host.poll_background();
             host.flush_background();
             std::mem::take(&mut *desk.launcher.turned.lock().unwrap())
         };
-        let own = |is_on| vec![(String::from("supabase"), is_on), (String::from("codepuppy-video"), is_on)];
-        assert_eq!(turn(), own(true), "a newly installed package's connectors went on");
+        let video = |is_on| (String::from("codepuppy-video"), is_on);
+        assert_eq!(turn(), [video(true)], "what waits for nothing goes on without the sign-in of the other");
+        press(&mut rt, "customization/detail:authorize");
+        assert_eq!(turn(), [(String::from("supabase"), true)]);
+        let own = |is_on| vec![(String::from("supabase"), is_on), video(is_on)];
 
         let left =
             || host.pending_approvals().into_iter().map(|asked| asked.request.as_str().to_owned()).collect::<Vec<_>>();
@@ -3031,16 +3024,16 @@ mod tests {
             choose(&mut rt, Message::CustomizationTestConnection);
             assert_eq!((error(&rt), notice(&rt)), (None, says(Message::CustomizationConnectorHealthy)));
         }
-        assert_eq!((started(), stopped()), (1, 0), "a second test uses the instance that runs");
+        assert_eq!((started(), stopped()), (4, 2), "each test has both of its connectors start and answer anew");
         let authorized = desk.connections();
         let shown = status(&rt);
 
         desk.clock.advance_millis(IDLE_MS - 1);
         host(&rt).reclaim_idle_connectors();
-        assert_eq!((health(&rt, &key), stopped()), (Some(ConnectorHealth::Connected), 0));
+        assert_eq!((health(&rt, &key), stopped()), (Some(ConnectorHealth::Connected), 2));
         desk.clock.advance_millis(2);
         let waited = std::time::Instant::now();
-        while health(&rt, &key) != Some(ConnectorHealth::Dormant) || stopped() == 0 {
+        while health(&rt, &key) != Some(ConnectorHealth::Dormant) || stopped() < 4 {
             assert!(waited.elapsed() < PATIENCE, "the idle instance was not reclaimed");
             // The loop of the host looks again by itself.
             desk.clock.advance_millis(1_000);
@@ -3051,21 +3044,80 @@ mod tests {
         assert_eq!((status(&rt), desk.connections()), (shown, authorized), "it still is what it was");
         assert!(rt.find("customization/detail:authorize").is_none(), "nobody has to sign in again");
 
-        // Two ask at once: they share the one start.
+        // Two ask at once: they share the one start of each.
         let window = rt.state.window();
         let extensions = Arc::clone(&host(&rt).core.borrow().extensions.host);
         let asked: Vec<_> =
-            (0..2).map(|_| extensions.lock().unwrap().connection_test(&key, window, None).unwrap()).collect();
+            (0..2).map(|_| extensions.lock().unwrap().connection_test(&key, None, window, None).unwrap()).collect();
         let asking: Vec<_> = asked.into_iter().map(|test| std::thread::spawn(move || test.run())).collect();
         for asking in asking {
             let outcome = asking.join().unwrap();
             assert_eq!(extensions.lock().unwrap().record_test(outcome), Ok(Verdict::Healthy));
         }
-        assert_eq!((started(), stopped()), (2, 1));
+        assert_eq!((started(), stopped()), (6, 4));
         drop(rt);
 
         let rt = desk.start();
         assert_eq!(state(&rt, &key), Some(PackageRuntimeState::Active), "nor after a restart");
+    }
+
+    /// One package brings two services that announce no sign-in: one works, the other asks for one once it is
+    /// started.
+    #[test]
+    fn each_connector_of_a_package_is_tested_and_signed_in_to_by_itself() {
+        let desk = Desk::new("two-services");
+        let mut rt = desk.start();
+        press(&mut rt, "app/customize-packages");
+        let servers = json!({ "mcpServers": {
+            "docs": { "type": "http", "url": "https://docs.example/mcp" },
+            "notes": { "type": "http", "url": "https://notes.example/mcp" },
+        } });
+        let plugin = convert("/home/me/two.json", LocalFile::Servers(servers)).unwrap();
+        host(&rt).import_plugin(rt.state.window(), plugin, InstallScope::Global).unwrap();
+        settle(&mut rt);
+        press(&mut rt, &format!("{CONSENT_KEY}:allow"));
+        open_installed(&mut rt);
+        let package = host(&rt).core.borrow().extensions.view.packages[0].package.key.id.clone();
+        let package = package.as_str();
+        let row = |name: &str| format!("customization/installed/all/{package}/mcp:{name}");
+        let words = |rt: &Runtime<WindowShell>, name| {
+            let status = page(rt).component::<StatusMark>(&format!("{}:status", row(name))).cloned();
+            let ChoiceLabel::Message(word) = status.unwrap().label.unwrap() else { panic!("a word of ours") };
+            word
+        };
+        let offers = |rt: &Runtime<WindowShell>, name: &str, button: &str| {
+            page(rt).component::<Button>(&format!("{}:{button}", row(name))).is_some()
+        };
+        let (ready, sign_in) = (Message::CustomizationWordReady.key(), Message::CustomizationWordSignIn.key());
+        desk.launcher.ends.lock().unwrap().insert("notes", CONNECTOR_NEEDS_SIGN_IN);
+
+        press(&mut rt, &format!("{}:test", row("docs")));
+        assert_eq!(notice(&rt), says(Message::CustomizationConnectorHealthy));
+        assert_eq!(desk.launcher.started.load(Ordering::SeqCst), 1, "nobody asked for the other");
+        assert_eq!([words(&rt, "docs"), words(&rt, "notes")], [ready; 2]);
+
+        press(&mut rt, &format!("{}:test", row("notes")));
+        assert_eq!(notice(&rt), says(Message::CustomizationNeedsAuth));
+        assert_eq!([words(&rt, "docs"), words(&rt, "notes")], [ready, sign_in]);
+        assert!(offers(&rt, "docs", "test") && offers(&rt, "notes", "authorize"));
+
+        press(&mut rt, &format!("{}:authorize", row("notes")));
+        let asked = desk.user.last.lock().unwrap().clone().unwrap();
+        assert_eq!((asked.0.as_str(), asked.1.as_str()), ("mcp:notes", "https://notes.example/mcp"));
+        let [connection] = &desk.connections()[..] else { panic!("one sign-in") };
+        assert!(connection.record_json.contains("mcp:notes") && !connection.record_json.contains("mcp:docs"));
+        assert_eq!([words(&rt, "docs"), words(&rt, "notes")], [ready; 2]);
+
+        // The engine's own word for what is missing reaches the row and the message.
+        desk.launcher.ends.lock().unwrap().insert("notes", ConnectorFailure::ProgramMissing.code());
+        press(&mut rt, &format!("{}:test", row("notes")));
+        let because = "本次测试失败：缺少启动它需要的程序";
+        assert_eq!(notice(&rt).as_deref(), Some(because));
+        assert_eq!([words(&rt, "docs"), words(&rt, "notes")], [ready, Message::CustomizationConnectorFailed.key()]);
+        let shown = page(&rt);
+        let shown = shown.component::<SettingRow>(&row("notes")).unwrap();
+        assert_eq!(shown.description, Some(ChoiceLabel::Text(because.to_owned())));
+        assert_eq!(status(&rt), says(Message::CustomizationConnectorFailed), "nor is the package called ready");
     }
 
     /// The engine that asks the host in these tests.

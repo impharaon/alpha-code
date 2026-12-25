@@ -104,7 +104,7 @@ use self::conversation::{ConversationEffect, ConversationScope, ConversationWind
 use self::customization::{ExtensionsEffect, ExtensionsScope};
 use self::data_clear::{ClearDone, ClearScope, ClearWindow};
 use self::engine_events::{EngineEffect, ServerScope};
-use self::extensions_host::{ConnectorFacts, CustomizationError, ExtensionsHost, ExtensionsView, LedgerRecovery};
+use self::extensions_host::{CustomizationError, ExtensionsHost, ExtensionsView, LedgerRecovery};
 use self::kernel::{Kernel, LaneName};
 use self::models::{ModelsEffect, ModelsScope, ModelsStart, ModelsWindow};
 use self::notices::Notices;

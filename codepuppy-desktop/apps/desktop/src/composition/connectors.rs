@@ -22,7 +22,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use codepuppy_contracts::entities::{AccountEpoch, CanonicalDirectory, EngineGeneration};
-use codepuppy_contracts::primitives::{Redacted, Sha256Digest};
+use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason};
 use codepuppy_contracts::storage::RawReadOutcome;
 use codepuppy_engine::sidecar_wire::{CredentialRefEntry, CredentialUse};
@@ -33,6 +33,7 @@ use codepuppy_engine::{
 use codepuppy_extensions::connection::{
     AuthorizationFailure, AuthorizationRequest, AuthorizedAccount, ConnectorAuthorizerPort,
 };
+use codepuppy_extensions::connector_failure::ConnectorFailure;
 use codepuppy_extensions::definition::ConnectorEndpoint;
 use codepuppy_extensions::process::{LocalProcess, ProcessPackage, Surroundings, local_process};
 use codepuppy_extensions::reach::{ConnectorReach, ConnectorService};
@@ -683,11 +684,6 @@ impl ConnectorAuthorizerPort for EngineConnectors {
     fn authorize(&self, request: &AuthorizationRequest) -> Result<AuthorizedAccount, AuthorizationFailure> {
         self.authorize_in_turn(self.take_turn(), request)
     }
-
-    /// The engine keeps it and sends it.
-    fn bearer(&self, _account: &AuthorizedAccount) -> Option<Redacted<String>> {
-        None
-    }
 }
 
 impl ConnectorSignIns for EngineConnectors {
@@ -750,12 +746,6 @@ struct Connected {
 }
 
 impl ConnectorInstance for Connected {
-    fn answers(&self) -> bool {
-        let found =
-            self.connectors.on_engine(|engine| engine.connector(&self.listing.name, self.listing.project.as_ref()));
-        matches!(found, Some(Ok(Some(connector))) if connector.state == ConnectorState::Connected)
-    }
-
     /// What the user agreed to and signed in to stays: the next use connects it without asking. One
     /// the engine connected by itself its conversations use, so that goes when the engine does.
     fn stop(&self, _within_ms: u32) -> StopReport {
@@ -786,6 +776,7 @@ impl ConnectorLauncher for EngineConnectorLauncher {
         });
         // The engine does not know it yet, or cannot be asked: that says nothing about it.
         let Some(Ok(Some((found, just_now)))) = ended else { return Err(out_of_reach()) };
+        let failure = found.connector.why().and_then(ConnectorFailure::in_words);
         match found.connector.state {
             ConnectorState::Connected => {
                 let switched = self.0.use_also(found, just_now);
@@ -793,7 +784,7 @@ impl ConnectorLauncher for EngineConnectorLauncher {
             }
             ConnectorState::NeedsAuth => Err(StartFailure::clean(CONNECTOR_NEEDS_SIGN_IN)),
             ConnectorState::Failed | ConnectorState::Pending | ConnectorState::Disabled => {
-                Err(StartFailure::clean("connector-not-connected"))
+                Err(StartFailure::clean(failure.map_or("connector-not-connected", ConnectorFailure::code)))
             }
         }
     }
@@ -840,9 +831,9 @@ impl ConnectorLauncher for EngineConnectorLauncher {
     }
 }
 
-/// Has `engine` connect the connector and waits until it did or could not; says whether that switched
-/// it on. `None` when the engine does not have it. One with a service to sign in with is the engine's
-/// from then on: switching it off would sign the user out.
+/// Has `engine` start the connector now and waits until it answered or could not; says whether that switched it on.
+/// `None` when the engine does not have it, or nobody here saw how it ended. One with a service to sign in with is
+/// the engine's from then on: switching it off would sign the user out.
 fn connect(
     engine: &EngineConnectionHandle,
     listing: &Listing,
@@ -851,24 +842,21 @@ fn connect(
     let find = || engine.connector(&listing.name, listing.project.as_ref());
     let generation = engine.generation();
     let Some(connector) = find()? else { return Ok(None) };
-    if connector.state == ConnectorState::Connected {
-        return Ok(Some((SwitchedOn { generation, connector }, false)));
-    }
     let was_off = connector.state == ConnectorState::Disabled && !connector.signs_in();
-    if connector.state != ConnectorState::Pending {
-        // Its state says how this ends, also when the answer does not come.
-        engine.connect_connector(&connector).ok();
-    }
+    // One that waits for its first use is listed as connected too, by what it offered when it last ran: that it
+    // works now only shows once it was started, which is what the engine answers after.
+    let is_started = connector.state == ConnectorState::Pending || engine.connect_connector(&connector).is_ok();
     let until = Instant::now() + CONNECT_LIMIT;
     loop {
         let Some(connector) = find()? else { return Ok(None) };
         let is_connecting = connector.state == ConnectorState::Pending;
         if !is_connecting || withdrawn() || Instant::now() >= until {
-            if is_connecting && was_off {
+            let is_unseen = is_connecting || connector.state == ConnectorState::Connected && !is_started;
+            if is_unseen && was_off {
                 // Nobody waits for it any more.
                 engine.disconnect_connector(&connector).ok();
             }
-            return Ok(Some((SwitchedOn { generation, connector }, was_off)));
+            return Ok((!is_unseen).then_some((SwitchedOn { generation, connector }, was_off)));
         }
         thread::sleep(CONNECT_POLL);
     }

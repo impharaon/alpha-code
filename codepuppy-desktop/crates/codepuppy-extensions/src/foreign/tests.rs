@@ -1,0 +1,1180 @@
+//! Verification suite for `foreign`: covers Acceptance 1–7 with synthetic official-doc fixtures,
+//! end-to-end `ConvertedPlugin::accept` / `admission::admit` / `process::local_process` checks,
+//! and explicit counterexamples proving secret leaks and dropped entries turn red.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use codepuppy_contracts::entities::{InstallScope, PackageId, ProjectId};
+use codepuppy_contracts::primitives::Redacted;
+use serde_json::{Value, json};
+
+use super::*;
+use crate::admission::{ClaimedComponent, ClaimedMaterialization, PackageAdmissionInput, admit};
+use crate::definition::PackageDefinition;
+use crate::facts::PackageFacts;
+use crate::process::{AppPlaces, ProcessPackage, ProcessRefusal, Surroundings, local_process};
+
+const OPEN_PROJECT: &str = "/work/sample-app";
+
+const FIXTURE_MANIFEST: &str = include_str!("../../testdata/foreign/manifest.json");
+const CLAUDE_USER_JSON: &[u8] = include_bytes!("../../testdata/foreign/claude-user.json");
+const CLAUDE_PROJECT_MCP_JSON: &[u8] = include_bytes!("../../testdata/foreign/claude-project.mcp.json");
+const CLAUDE_AGENT_REVIEWER_MD: &[u8] = include_bytes!("../../testdata/foreign/claude-agent-reviewer.md");
+const CLAUDE_COMMAND_DEPLOY_MD: &[u8] = include_bytes!("../../testdata/foreign/claude-command-deploy.md");
+const CODEX_CONFIG_TOML: &[u8] = include_bytes!("../../testdata/foreign/codex-config.toml");
+const CODEX_PROMPT_REVIEW_MD: &[u8] = include_bytes!("../../testdata/foreign/codex-prompt-review.md");
+const CODEX_AGENT_SECURITY_TOML: &[u8] = include_bytes!("../../testdata/foreign/codex-agent-security.toml");
+
+/// Synthetic secret and private-data canaries embedded in the test fixtures.
+/// None of these may ever appear in `Debug` output, `ConvertedPlugin.definition`, or `ConvertedPlugin.files`.
+const ALL_CANARIES: &[&str] = &[
+    "CANARY_CLAUDE_UNRELATED_ACCOUNT_TOKEN",
+    "CANARY_CLAUDE_ENV_LITERAL_001",
+    "CANARY_CLAUDE_ENV_FALLBACK_002",
+    "CANARY_CLAUDE_HEADER_LITERAL_003",
+    "CANARY_CLAUDE_OAUTH_SECRET_004",
+    "CANARY_CLAUDE_ARG_TOKEN_005",
+    "CANARY_CLAUDE_DB_PASS_006",
+    "CANARY_PRIVATE_PROJECT_HISTORY_NEVER_COPY",
+    "CANARY_CLAUDE_PROJECT_BEARER_007",
+    "CANARY_CODEX_ENV_PAT_008",
+    "CANARY_CODEX_HEADER_SECRET_009",
+    "CANARY_CODEX_AGENT_INLINE_SECRET_010",
+];
+
+fn fixture_scan_input() -> ScanInput {
+    ScanInput {
+        open_project: Some(OPEN_PROJECT.to_owned()),
+        files: vec![
+            SourceFile {
+                place: PlaceId::ClaudeUserConfig,
+                relative_path: String::new(),
+                path: String::from("/home/example/.claude.json"),
+                content: FileContent::Bytes(CLAUDE_USER_JSON.to_vec()),
+            },
+            SourceFile {
+                place: PlaceId::ClaudeProjectMcp,
+                relative_path: String::new(),
+                path: format!("{OPEN_PROJECT}/.mcp.json"),
+                content: FileContent::Bytes(CLAUDE_PROJECT_MCP_JSON.to_vec()),
+            },
+            SourceFile {
+                place: PlaceId::ClaudeUserAgents,
+                relative_path: String::from("code-reviewer.md"),
+                path: String::from("/home/example/.claude/agents/code-reviewer.md"),
+                content: FileContent::Bytes(CLAUDE_AGENT_REVIEWER_MD.to_vec()),
+            },
+            SourceFile {
+                place: PlaceId::ClaudeProjectCommands,
+                relative_path: String::from("release/deploy.md"),
+                path: format!("{OPEN_PROJECT}/.claude/commands/release/deploy.md"),
+                content: FileContent::Bytes(CLAUDE_COMMAND_DEPLOY_MD.to_vec()),
+            },
+            SourceFile {
+                place: PlaceId::CodexUserConfig,
+                relative_path: String::new(),
+                path: String::from("/home/example/.codex/config.toml"),
+                content: FileContent::Bytes(CODEX_CONFIG_TOML.to_vec()),
+            },
+            SourceFile {
+                place: PlaceId::CodexUserPrompts,
+                relative_path: String::from("review.md"),
+                path: String::from("/home/example/.codex/prompts/review.md"),
+                content: FileContent::Bytes(CODEX_PROMPT_REVIEW_MD.to_vec()),
+            },
+            SourceFile {
+                place: PlaceId::CodexUserAgents,
+                relative_path: String::from("security_auditor.toml"),
+                path: String::from("/home/example/.codex/agents/security_auditor.toml"),
+                content: FileContent::Bytes(CODEX_AGENT_SECURITY_TOML.to_vec()),
+            },
+        ],
+        existing: Vec::new(),
+    }
+}
+
+fn find_entry<'a>(
+    report: &'a ScanReport,
+    tool: ForeignTool,
+    scope: ForeignScope,
+    kind: ForeignKind,
+    name: &str,
+) -> &'a ForeignEntry {
+    report
+        .entries
+        .iter()
+        .find(|e| e.tool == tool && e.scope == scope && e.kind == kind && e.name == name)
+        .unwrap_or_else(|| panic!("missing entry ({tool:?}, {scope:?}, {kind:?}, {name}) in {:?}", report.entries))
+}
+
+fn expect_importable(entry: &ForeignEntry) -> &ImportableItem {
+    match &entry.outcome {
+        EntryOutcome::Importable(item) => item,
+        EntryOutcome::Unimportable(reason) => panic!("expected {} to be importable, got {reason:?}", entry.name),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SecretLeak {
+    Debug { canary: String },
+    Definition { entry: String, canary: String },
+    File { entry: String, file: String, canary: String },
+}
+
+fn check_debug_for_secrets(debug_text: &str, canaries: &[&str]) -> Result<(), SecretLeak> {
+    for &canary in canaries {
+        if debug_text.contains(canary) {
+            return Err(SecretLeak::Debug { canary: canary.to_owned() });
+        }
+    }
+    Ok(())
+}
+
+fn check_definitions_for_secrets(report: &ScanReport, canaries: &[&str]) -> Result<(), SecretLeak> {
+    for entry in &report.entries {
+        let EntryOutcome::Importable(item) = &entry.outcome else { continue };
+        let def_json = item.plugin.definition.to_string();
+        for &canary in canaries {
+            if def_json.contains(canary) {
+                return Err(SecretLeak::Definition { entry: entry.name.clone(), canary: canary.to_owned() });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_files_for_secrets(report: &ScanReport, canaries: &[&str]) -> Result<(), SecretLeak> {
+    for entry in &report.entries {
+        let EntryOutcome::Importable(item) = &entry.outcome else { continue };
+        for &canary in canaries {
+            for (file_path, bytes) in &item.plugin.files {
+                if bytes.windows(canary.len()).any(|w| w == canary.as_bytes()) {
+                    return Err(SecretLeak::File {
+                        entry: entry.name.clone(),
+                        file: file_path.clone(),
+                        canary: canary.to_owned(),
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn assert_no_secret_leak(report: &ScanReport, canaries: &[&str]) -> Result<(), SecretLeak> {
+    check_debug_for_secrets(&format!("{report:?}"), canaries)?;
+    check_definitions_for_secrets(report, canaries)?;
+    check_files_for_secrets(report, canaries)?;
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct DroppedEntry {
+    tool: ForeignTool,
+    scope: ForeignScope,
+    kind: ForeignKind,
+    name: String,
+}
+
+fn assert_no_dropped_entries(
+    report: &ScanReport,
+    expected: &[(ForeignTool, ForeignScope, ForeignKind, &str)],
+) -> Result<(), DroppedEntry> {
+    for &(tool, scope, kind, name) in expected {
+        let present =
+            report.entries.iter().any(|e| e.tool == tool && e.scope == scope && e.kind == kind && e.name == name);
+        if !present {
+            return Err(DroppedEntry { tool, scope, kind, name: name.to_owned() });
+        }
+    }
+    Ok(())
+}
+
+fn admit_plugin(plugin: &ConvertedPlugin, scope: InstallScope) {
+    let accepted = plugin.clone().accept().unwrap_or_else(|err| panic!("accept failed: {err:?}"));
+    let def: &PackageDefinition = &accepted.definition;
+    let admitted = admit(&PackageAdmissionInput {
+        package_id: def.id.clone(),
+        target_scope: scope,
+        manifest_json: &def.json,
+        manifest_digest: def.digest,
+        materialization: ClaimedMaterialization::Copy { content: def.content },
+        source_key: None,
+        components: def
+            .entries
+            .iter()
+            .map(|entry| ClaimedComponent { entry_id: &entry.id, kind: entry.kind, runtime: None })
+            .collect(),
+        grants: Vec::new(),
+    });
+    assert!(admitted.is_ok(), "admission failed for {}: {:?}", def.id, admitted.err());
+}
+
+// ── AC 1: Places table & official documentation fixtures ─────────────────────────────────
+
+#[test]
+fn places_table_covers_all_user_and_project_locations_for_claude_and_codex() {
+    let user_only = places(false);
+    let with_project = places(true);
+    assert_eq!(user_only.len(), 6);
+    assert_eq!(with_project.len(), 12);
+    assert!(user_only.iter().all(|p| p.root == PlaceRoot::Home && p.scope == ForeignScope::User));
+
+    let paths: BTreeSet<(ForeignTool, ForeignScope, &str)> =
+        with_project.iter().map(|p| (p.tool, p.scope, p.relative_path)).collect();
+    for required in [
+        (ForeignTool::ClaudeCode, ForeignScope::User, ".claude.json"),
+        (ForeignTool::ClaudeCode, ForeignScope::Project, ".mcp.json"),
+        (ForeignTool::ClaudeCode, ForeignScope::User, ".claude/agents"),
+        (ForeignTool::ClaudeCode, ForeignScope::Project, ".claude/agents"),
+        (ForeignTool::ClaudeCode, ForeignScope::User, ".claude/commands"),
+        (ForeignTool::ClaudeCode, ForeignScope::Project, ".claude/commands"),
+        (ForeignTool::Codex, ForeignScope::User, ".codex/config.toml"),
+        (ForeignTool::Codex, ForeignScope::Project, ".codex/config.toml"),
+        (ForeignTool::Codex, ForeignScope::User, ".codex/prompts"),
+        (ForeignTool::Codex, ForeignScope::Project, ".codex/prompts"),
+        (ForeignTool::Codex, ForeignScope::User, ".codex/agents"),
+        (ForeignTool::Codex, ForeignScope::Project, ".codex/agents"),
+    ] {
+        assert!(paths.contains(&required), "missing required place {required:?}");
+    }
+    for spec in PLACES {
+        assert_eq!(spec.id.spec(), spec);
+        assert!(spec.max_bytes >= MAX_DEFINITION_BYTES);
+        assert!(!spec.kinds.is_empty());
+    }
+}
+
+#[test]
+fn synthetic_fixtures_carry_official_documentation_provenance_without_user_data() {
+    let manifest: Value = serde_json::from_str(FIXTURE_MANIFEST).unwrap();
+    assert_eq!(manifest["checkedDate"].as_str(), Some("2026-12-25"));
+    let fixtures = manifest["fixtures"].as_array().unwrap();
+    assert_eq!(fixtures.len(), 7);
+    let mut files = BTreeSet::new();
+    for entry in fixtures {
+        let file = entry["file"].as_str().unwrap();
+        let doc_page = entry["docPage"].as_str().unwrap();
+        let doc_version = entry["docVersion"].as_str().unwrap();
+        let checked_date = entry["checkedDate"].as_str().unwrap();
+        assert!(
+            doc_page.starts_with("https://code.claude.com/") || doc_page.starts_with("https://developers.openai.com/"),
+            "{file}: expected official doc URL, got {doc_page}"
+        );
+        assert!(!doc_version.is_empty(), "{file}: missing docVersion");
+        assert_eq!(checked_date, "2026-12-25", "{file}: missing checkedDate");
+        assert!(files.insert(file));
+    }
+    assert_eq!(
+        files,
+        BTreeSet::from([
+            "claude-user.json",
+            "claude-project.mcp.json",
+            "claude-agent-reviewer.md",
+            "claude-command-deploy.md",
+            "codex-config.toml",
+            "codex-prompt-review.md",
+            "codex-agent-security.toml",
+        ])
+    );
+}
+
+// ── AC 2 & AC 3: Pure conversion into ConvertedPlugin + typed outcomes ───────────────────
+
+#[test]
+fn every_importable_fixture_entry_becomes_an_admitted_plugin_package_v2() {
+    let report = scan(&fixture_scan_input());
+    let project_scope = InstallScope::Project { project_id: ProjectId::new("prj_sample").unwrap() };
+
+    let mut importable_count = 0;
+    for entry in &report.entries {
+        assert!(!entry.source_file.is_empty(), "{entry:?}");
+        assert!(!entry.name.is_empty(), "{entry:?}");
+        let EntryOutcome::Importable(item) = &entry.outcome else { continue };
+        importable_count += 1;
+        assert_eq!(item.plugin.definition["id"].as_str(), Some(entry.identity.package_id_str()));
+        admit_plugin(&item.plugin, InstallScope::Global);
+        admit_plugin(&item.plugin, project_scope.clone());
+
+        let facts = PackageFacts::of(&item.plugin.definition);
+        assert_eq!(facts.components.len(), 1, "each foreign entry becomes one package component: {}", entry.name);
+        assert_eq!(facts.components[0].name, entry.name);
+    }
+    // Importable in fixture bundle:
+    // Claude User MCP: github, docs-remote (2)
+    // Claude User->Project MCP (per-project in ~/.claude.json): local-db (1)
+    // Claude Project .mcp.json: github, events (2)
+    // Claude User Agent: code-reviewer (1)
+    // Claude Project Command: release/deploy (1)
+    // Codex User MCP: github, openai_docs (2)
+    // Codex User Agents: security_auditor (resolved via config_file!), inline_triage (2)
+    // Codex User Prompt (Command): review (1)
+    assert_eq!(importable_count, 12);
+
+    // Verify closed project's server in ~/.claude.json was NOT imported.
+    assert!(!report.entries.iter().any(|e| e.name == "other-project-server"));
+
+    // Verify per-project MCP in ~/.claude.json is omitted when no project is open,
+    // and matched even with a trailing slash on `open_project`.
+    let mut no_proj_input = fixture_scan_input();
+    no_proj_input.open_project = None;
+    let no_proj_report = scan(&no_proj_input);
+    assert!(!no_proj_report.entries.iter().any(|e| e.name == "local-db"));
+
+    let mut trailing_slash_input = fixture_scan_input();
+    trailing_slash_input.open_project = Some(format!("{OPEN_PROJECT}/"));
+    let trailing_report = scan(&trailing_slash_input);
+    let local_db = find_entry(
+        &trailing_report,
+        ForeignTool::ClaudeCode,
+        ForeignScope::Project,
+        ForeignKind::McpServer,
+        "local-db",
+    );
+    expect_importable(local_db);
+
+    // Verify Claude agent parsed `disallowedTools` (camelCase), `tools`, `model`, `effort`, `memory`, `maxTurns`, `skills`,
+    // and reported unsupported capabilities/settings without blocking import.
+    let reviewer =
+        find_entry(&report, ForeignTool::ClaudeCode, ForeignScope::User, ForeignKind::Agent, "code-reviewer");
+    let reviewer_item = expect_importable(reviewer);
+    let reviewer_entry = &reviewer_item.plugin.definition["entries"][0];
+    assert_eq!(reviewer_entry["kind"], "agent");
+    assert_eq!(reviewer_entry["invocation"]["deniedTools"], json!([{ "tool": "Write" }, { "tool": "Edit" }]));
+    assert_eq!(reviewer_entry["invocation"]["effort"], "high");
+    assert_eq!(reviewer_entry["invocation"]["memory"], "project");
+    assert_eq!(reviewer_entry["invocation"]["maxTurns"], 12);
+    assert!(
+        reviewer_item
+            .unmapped_fields
+            .contains(&UnmappedField { field: String::from("hooks"), kind: UnmappedFieldKind::UnsupportedCapability })
+    );
+    assert!(reviewer_item.unmapped_fields.contains(&UnmappedField {
+        field: String::from("permissionMode"),
+        kind: UnmappedFieldKind::UnsupportedSetting,
+    }));
+    assert!(
+        reviewer_item
+            .unmapped_fields
+            .contains(&UnmappedField { field: String::from("customTeam"), kind: UnmappedFieldKind::UnknownField })
+    );
+
+    // Verify Claude command and Codex prompt preserve their argument syntax (`claude` vs `codex`).
+    let deploy =
+        find_entry(&report, ForeignTool::ClaudeCode, ForeignScope::Project, ForeignKind::Command, "release/deploy");
+    assert_eq!(expect_importable(deploy).plugin.definition["entries"][0]["invocation"]["argumentSyntax"], "claude");
+    assert_eq!(expect_importable(deploy).plugin.definition["entries"][0]["invocation"]["implicitInvocation"], false);
+
+    let codex_review = find_entry(&report, ForeignTool::Codex, ForeignScope::User, ForeignKind::Command, "review");
+    assert_eq!(
+        expect_importable(codex_review).plugin.definition["entries"][0]["invocation"]["argumentSyntax"],
+        "codex"
+    );
+
+    // Verify Codex standalone agent resolved via config.toml `config_file` appears ONCE (not duplicated)
+    // and carries its model, effort, and instructions as Markdown.
+    let auditors: Vec<_> = report.entries.iter().filter(|e| e.name == "security_auditor").collect();
+    assert_eq!(auditors.len(), 1);
+    let auditor_item = expect_importable(auditors[0]);
+    assert_eq!(auditor_item.plugin.definition["entries"][0]["invocation"]["effort"], "high");
+    assert_eq!(auditor_item.plugin.definition["entries"][0]["invocation"]["model"]["alias"], "gpt-5.4");
+    assert!(auditor_item.unmapped_fields.contains(&UnmappedField {
+        field: String::from("mcp_servers"),
+        kind: UnmappedFieldKind::UnsupportedCapability,
+    }));
+    assert!(
+        auditor_item.unmapped_fields.contains(&UnmappedField {
+            field: String::from("sandbox_mode"),
+            kind: UnmappedFieldKind::UnsupportedSetting,
+        })
+    );
+
+    // Verify `codex_referenced_agent_files` extracts both `config_file` paths purely from bytes.
+    assert_eq!(
+        codex_referenced_agent_files(CODEX_CONFIG_TOML),
+        vec![String::from("agents/does_not_exist.toml"), String::from("agents/security_auditor.toml")]
+    );
+}
+
+#[test]
+fn stdio_mcp_package_starts_with_extracted_secrets_and_reports_unset_env_ref() {
+    let report = scan(&fixture_scan_input());
+    let gh = find_entry(&report, ForeignTool::ClaudeCode, ForeignScope::User, ForeignKind::McpServer, "github");
+    let item = expect_importable(gh);
+    let entry = &item.plugin.definition["entries"][0];
+    let needs = item.plugin.definition["secrets"].as_array().unwrap();
+    let credentials: BTreeMap<String, Redacted<String>> =
+        item.secrets.iter().map(|s| (s.need_id.clone(), s.value.to_redacted())).collect();
+    let package = ProcessPackage {
+        is_bundled: false,
+        root: "/packages/github",
+        data: "/data/github",
+        executables: None,
+        option_defs: None,
+        options: &BTreeMap::new(),
+        needs,
+    };
+
+    // When `${CLAUDE_ORG_SLUG}` is unset, `local_process` refuses by naming the missing env var.
+    let unset = Surroundings {
+        project: OPEN_PROJECT,
+        version: Some("2.0.0"),
+        credentials: &credentials,
+        variable: &|_| None,
+        app: &AppPlaces::default(),
+    };
+    assert_eq!(local_process(entry, package, &unset), Err(ProcessRefusal::NotHere(String::from("CLAUDE_ORG_SLUG"))));
+
+    // Once `${CLAUDE_ORG_SLUG}` is present (and `${BACKUP_API_KEY}` unset so it falls back to its parted secret),
+    // the server starts with the exact command, pinned version, and environment values.
+    let set = Surroundings {
+        project: OPEN_PROJECT,
+        version: Some("2.0.0"),
+        credentials: &credentials,
+        variable: &|name| (name == "CLAUDE_ORG_SLUG").then(|| String::from("acme-org")),
+        app: &AppPlaces::default(),
+    };
+    let process = local_process(entry, package, &set).unwrap();
+    assert_eq!(process.command, ["npx", "-y", "@example/github-mcp@2.0.0"]);
+    assert_eq!(process.environment.get("GITHUB_TOKEN").map(String::as_str), Some("CANARY_CLAUDE_ENV_LITERAL_001"));
+    assert_eq!(process.environment.get("ORG_SLUG").map(String::as_str), Some("acme-org"));
+    assert_eq!(process.environment.get("BACKUP_KEY").map(String::as_str), Some("CANARY_CLAUDE_ENV_FALLBACK_002"));
+}
+
+// ── AC 4: Secret separation and env reference preservation ───────────────────────────────
+
+#[test]
+fn secrets_are_parted_into_redacted_non_serializable_type_and_env_refs_stay_references() {
+    let report = scan(&fixture_scan_input());
+
+    // Zero canaries in Debug, definition JSON, or materialized package files.
+    assert_eq!(assert_no_secret_leak(&report, ALL_CANARIES), Ok(()));
+
+    // Verify `SecretValue` Debug output is always `[REDACTED]` while explicit store access works.
+    let gh = expect_importable(find_entry(
+        &report,
+        ForeignTool::ClaudeCode,
+        ForeignScope::User,
+        ForeignKind::McpServer,
+        "github",
+    ));
+    let gh_secrets: BTreeMap<&str, &str> =
+        gh.secrets.iter().map(|s| (s.label.as_str(), s.value.expose_secret())).collect();
+    assert_eq!(
+        gh_secrets,
+        BTreeMap::from([
+            ("BACKUP_API_KEY", "CANARY_CLAUDE_ENV_FALLBACK_002"),
+            ("GITHUB_TOKEN", "CANARY_CLAUDE_ENV_LITERAL_001"),
+        ])
+    );
+    for secret in &gh.secrets {
+        assert_eq!(format!("{:?}", secret.value), "[REDACTED]");
+        assert!(!format!("{secret:?}").contains(secret.value.expose_secret()));
+    }
+    // `${CLAUDE_ORG_SLUG}` stayed a pure environment reference, and `${BACKUP_API_KEY:-...}` kept its env ref
+    // with the literal fallback replaced by `{ "secret": ... }`.
+    let gh_env = &gh.plugin.definition["entries"][0]["environment"];
+    assert_eq!(gh_env["ORG_SLUG"], json!([{ "environment": { "name": "CLAUDE_ORG_SLUG" } }]));
+    assert_eq!(gh_env["BACKUP_KEY"][0]["environment"]["name"], "BACKUP_API_KEY");
+    assert!(gh_env["BACKUP_KEY"][0]["environment"]["default"][0]["secret"].is_string());
+    assert!(gh.env_references.contains(&EnvReference { name: String::from("CLAUDE_ORG_SLUG"), has_default: false }));
+    assert!(gh.env_references.contains(&EnvReference { name: String::from("BACKUP_API_KEY"), has_default: true }));
+
+    // Claude remote HTTP: `Bearer ${DOCS_BEARER_VAR}` stays a reference; `X-Team-Key` and `oauth.clientSecret` are parted.
+    let docs = expect_importable(find_entry(
+        &report,
+        ForeignTool::ClaudeCode,
+        ForeignScope::User,
+        ForeignKind::McpServer,
+        "docs-remote",
+    ));
+    assert_eq!(
+        docs.plugin.definition["entries"][0]["headers"]["Authorization"],
+        json!(["Bearer ", { "environment": { "name": "DOCS_BEARER_VAR" } }])
+    );
+    let docs_secrets: BTreeMap<&str, &str> =
+        docs.secrets.iter().map(|s| (s.label.as_str(), s.value.expose_secret())).collect();
+    assert_eq!(
+        docs_secrets,
+        BTreeMap::from([
+            ("X-Team-Key", "CANARY_CLAUDE_HEADER_LITERAL_003"),
+            ("clientSecret", "CANARY_CLAUDE_OAUTH_SECRET_004"),
+        ])
+    );
+    assert!(docs.env_references.contains(&EnvReference { name: String::from("DOCS_BEARER_VAR"), has_default: false }));
+
+    // Claude project `.mcp.json`: URL `${API_BASE_URL:-https://api.example.invalid}/mcp` keeps its non-secret default,
+    // while `Authorization: Bearer <secret>` preserves `"Bearer "` prefix and parts the token.
+    let proj_gh = expect_importable(find_entry(
+        &report,
+        ForeignTool::ClaudeCode,
+        ForeignScope::Project,
+        ForeignKind::McpServer,
+        "github",
+    ));
+    assert_eq!(
+        proj_gh.plugin.definition["entries"][0]["url"],
+        json!([
+            { "environment": { "name": "API_BASE_URL", "default": ["https://api.example.invalid"] } },
+            "/mcp"
+        ])
+    );
+    assert_eq!(proj_gh.plugin.definition["entries"][0]["headers"]["Authorization"][0], "Bearer ");
+    assert_eq!(proj_gh.secrets.len(), 1);
+    assert_eq!(proj_gh.secrets[0].value.expose_secret(), "CANARY_CLAUDE_PROJECT_BEARER_007");
+
+    // Claude per-project stdio: inline `--token` arg and `DATABASE_URL` env are parted; `--env-ref ${DB_MODE}` stays ref.
+    let local_db = expect_importable(find_entry(
+        &report,
+        ForeignTool::ClaudeCode,
+        ForeignScope::Project,
+        ForeignKind::McpServer,
+        "local-db",
+    ));
+    let db_secrets: BTreeSet<&str> = local_db.secrets.iter().map(|s| s.value.expose_secret()).collect();
+    assert!(db_secrets.contains("CANARY_CLAUDE_ARG_TOKEN_005"));
+    assert!(db_secrets.contains("postgres://app:CANARY_CLAUDE_DB_PASS_006@localhost:5432/sample"));
+    assert!(local_db.env_references.contains(&EnvReference { name: String::from("DB_MODE"), has_default: false }));
+
+    // Codex `openai_docs`: `bearer_token_env_var` and `env_http_headers` stay references; `http_headers` literal parted.
+    let codex_docs = expect_importable(find_entry(
+        &report,
+        ForeignTool::Codex,
+        ForeignScope::User,
+        ForeignKind::McpServer,
+        "openai_docs",
+    ));
+    let headers = &codex_docs.plugin.definition["entries"][0]["headers"];
+    assert_eq!(headers["Authorization"], json!(["Bearer ", { "environment": { "name": "CODEX_DOCS_BEARER_VAR" } }]));
+    assert_eq!(headers["X-Org-Token"], json!([{ "environment": { "name": "CODEX_ORG_HEADER_VAR" } }]));
+    assert_eq!(codex_docs.secrets.len(), 1);
+    assert_eq!(codex_docs.secrets[0].label, "X-Static-Secret");
+    assert_eq!(codex_docs.secrets[0].value.expose_secret(), "CANARY_CODEX_HEADER_SECRET_009");
+    assert!(
+        codex_docs
+            .env_references
+            .contains(&EnvReference { name: String::from("CODEX_DOCS_BEARER_VAR"), has_default: false })
+    );
+    assert!(
+        codex_docs
+            .env_references
+            .contains(&EnvReference { name: String::from("CODEX_ORG_HEADER_VAR"), has_default: false })
+    );
+
+    // Codex stdio `github`: `env_vars` stay forwarded env refs, `GH_API_URL = "${GH_API_URL}"` stays ref, `GH_PAT` parted.
+    let codex_gh = expect_importable(find_entry(
+        &report,
+        ForeignTool::Codex,
+        ForeignScope::User,
+        ForeignKind::McpServer,
+        "github",
+    ));
+    assert_eq!(
+        codex_gh.plugin.definition["entries"][0]["forwardEnvironment"],
+        json!([
+            { "name": "HOME_GH_HOST", "source": "local" },
+            { "name": "NODE_EXTRA_CA_CERTS", "source": "local" }
+        ])
+    );
+    assert_eq!(
+        codex_gh.plugin.definition["entries"][0]["environment"]["GH_API_URL"],
+        json!([{ "environment": { "name": "GH_API_URL" } }])
+    );
+    assert_eq!(
+        codex_gh.plugin.definition["entries"][0]["timeouts"],
+        json!({ "startupMs": 20_000, "executionMs": 45_000 })
+    );
+    assert_eq!(codex_gh.secrets.len(), 1);
+    assert_eq!(codex_gh.secrets[0].value.expose_secret(), "CANARY_CODEX_ENV_PAT_008");
+}
+
+// ── AC 3 & AC 5: Every typed refusal, fault isolation, and same-name reporting ───────────
+
+#[test]
+fn broken_oversized_unknown_fields_and_unknown_transports_leave_all_other_entries_importable() {
+    let mut input = fixture_scan_input();
+    input.files.extend([
+        // Broken JSON
+        SourceFile {
+            place: PlaceId::ClaudeProjectMcp,
+            relative_path: String::new(),
+            path: format!("{OPEN_PROJECT}/.mcp-broken.json"),
+            content: FileContent::Bytes(b"{ not valid json".to_vec()),
+        },
+        // Broken TOML
+        SourceFile {
+            place: PlaceId::CodexProjectConfig,
+            relative_path: String::new(),
+            path: format!("{OPEN_PROJECT}/.codex/config.toml"),
+            content: FileContent::Bytes(b"[mcp_servers.broken\ncommand = \"node\"\n".to_vec()),
+        },
+        // Invalid UTF-8
+        SourceFile {
+            place: PlaceId::ClaudeUserCommands,
+            relative_path: String::from("bad-utf8.md"),
+            path: String::from("/home/example/.claude/commands/bad-utf8.md"),
+            content: FileContent::Bytes(vec![0xff, 0xfe, 0x00]),
+        },
+        // Broken YAML frontmatter
+        SourceFile {
+            place: PlaceId::ClaudeProjectAgents,
+            relative_path: String::from("bad-fm.md"),
+            path: format!("{OPEN_PROJECT}/.claude/agents/bad-fm.md"),
+            content: FileContent::Bytes(b"---\nname: unclosed\n".to_vec()),
+        },
+        // Empty Markdown file
+        SourceFile {
+            place: PlaceId::CodexProjectPrompts,
+            relative_path: String::from("empty.md"),
+            path: format!("{OPEN_PROJECT}/.codex/prompts/empty.md"),
+            content: FileContent::Bytes(b"   \n\t\n".to_vec()),
+        },
+        // Unsafe relative path traversal
+        SourceFile {
+            place: PlaceId::ClaudeUserCommands,
+            relative_path: String::from("../escape.md"),
+            path: String::from("/home/example/.claude/commands/../escape.md"),
+            content: FileContent::Bytes(b"Do something.\n".to_vec()),
+        },
+        // File reported TooLarge by host
+        SourceFile {
+            place: PlaceId::CodexProjectAgents,
+            relative_path: String::from("huge-host.toml"),
+            path: format!("{OPEN_PROJECT}/.codex/agents/huge-host.toml"),
+            content: FileContent::TooLarge { bytes: MAX_DEFINITION_BYTES + 128 },
+        },
+        // Raw bytes exceeding MAX_DEFINITION_BYTES checked inside pure scanner
+        SourceFile {
+            place: PlaceId::ClaudeProjectCommands,
+            relative_path: String::from("huge-bytes.md"),
+            path: format!("{OPEN_PROJECT}/.claude/commands/huge-bytes.md"),
+            content: FileContent::Bytes(vec![b'a'; MAX_DEFINITION_BYTES + 1]),
+        },
+        // Codex agent missing developer_instructions
+        SourceFile {
+            place: PlaceId::CodexProjectAgents,
+            relative_path: String::from("no-instructions.toml"),
+            path: format!("{OPEN_PROJECT}/.codex/agents/no-instructions.toml"),
+            content: FileContent::Bytes(b"name = \"blank_agent\"\ndescription = \"No body\"\n".to_vec()),
+        },
+        // Server edge cases inside a single valid JSON file: missing endpoint, ambiguous endpoint, invalid field, ws:// url
+        SourceFile {
+            place: PlaceId::ClaudeProjectMcp,
+            relative_path: String::new(),
+            path: format!("{OPEN_PROJECT}/.mcp-edge.json"),
+            content: FileContent::Bytes(
+                br#"{
+                  "mcpServers": {
+                    "missing": { "env": { "A": "1" } },
+                    "ambiguous": { "command": "node", "url": "https://example.invalid/mcp" },
+                    "bad-args": { "command": "node", "args": "not-an-array" },
+                    "ws-url": { "url": "wss://user:CANARY_WS_PASS@ws.example.invalid/mcp" },
+                    "still-good": { "command": "node", "args": ["ok.js"], "futureFlag": 42 }
+                  }
+                }"#
+                .to_vec(),
+            ),
+        },
+    ]);
+
+    let report = scan(&input);
+
+    // Every original valid entry + `still-good` remained importable.
+    expect_importable(find_entry(
+        &report,
+        ForeignTool::ClaudeCode,
+        ForeignScope::Project,
+        ForeignKind::McpServer,
+        "still-good",
+    ));
+    expect_importable(find_entry(
+        &report,
+        ForeignTool::ClaudeCode,
+        ForeignScope::User,
+        ForeignKind::McpServer,
+        "github",
+    ));
+    expect_importable(find_entry(
+        &report,
+        ForeignTool::Codex,
+        ForeignScope::User,
+        ForeignKind::McpServer,
+        "openai_docs",
+    ));
+
+    // Check every typed UnimportableReason variant (not free-form text).
+    let reason_of = |tool, scope, kind, name| match &find_entry(&report, tool, scope, kind, name).outcome {
+        EntryOutcome::Unimportable(reason) => reason.clone(),
+        EntryOutcome::Importable(_) => panic!("expected {name} to be unimportable"),
+    };
+    assert_eq!(
+        reason_of(ForeignTool::ClaudeCode, ForeignScope::User, ForeignKind::McpServer, "legacy-ws"),
+        UnimportableReason::UnsupportedTransport { transport: String::from("websocket") }
+    );
+    assert_eq!(
+        reason_of(ForeignTool::Codex, ForeignScope::User, ForeignKind::McpServer, "disabled_local"),
+        UnimportableReason::Disabled
+    );
+    assert_eq!(
+        reason_of(ForeignTool::Codex, ForeignScope::User, ForeignKind::McpServer, "bad_transport"),
+        UnimportableReason::UnsupportedTransport { transport: String::from("grpc") }
+    );
+    assert_eq!(
+        reason_of(ForeignTool::Codex, ForeignScope::User, ForeignKind::Agent, "missing_role"),
+        UnimportableReason::MissingReferencedFile { path: String::from("agents/does_not_exist.toml") }
+    );
+    assert_eq!(
+        reason_of(ForeignTool::ClaudeCode, ForeignScope::Project, ForeignKind::McpServer, ".mcp.json"),
+        UnimportableReason::InvalidJson
+    );
+    assert_eq!(
+        reason_of(ForeignTool::Codex, ForeignScope::Project, ForeignKind::McpServer, ".codex/config.toml"),
+        UnimportableReason::InvalidToml
+    );
+    assert_eq!(
+        reason_of(ForeignTool::ClaudeCode, ForeignScope::User, ForeignKind::Command, "bad-utf8"),
+        UnimportableReason::InvalidUtf8
+    );
+    assert_eq!(
+        reason_of(ForeignTool::ClaudeCode, ForeignScope::Project, ForeignKind::Agent, "bad-fm"),
+        UnimportableReason::InvalidFrontmatter
+    );
+    assert_eq!(
+        reason_of(ForeignTool::Codex, ForeignScope::Project, ForeignKind::Command, "empty"),
+        UnimportableReason::EmptyDefinition
+    );
+    assert_eq!(
+        reason_of(ForeignTool::ClaudeCode, ForeignScope::User, ForeignKind::Command, "../escape"),
+        UnimportableReason::InvalidPath
+    );
+    assert_eq!(
+        reason_of(ForeignTool::Codex, ForeignScope::Project, ForeignKind::Agent, "huge-host"),
+        UnimportableReason::FileTooLarge { bytes: MAX_DEFINITION_BYTES + 128, limit: MAX_DEFINITION_BYTES }
+    );
+    assert_eq!(
+        reason_of(ForeignTool::ClaudeCode, ForeignScope::Project, ForeignKind::Command, "huge-bytes"),
+        UnimportableReason::FileTooLarge { bytes: MAX_DEFINITION_BYTES + 1, limit: MAX_DEFINITION_BYTES }
+    );
+    assert_eq!(
+        reason_of(ForeignTool::Codex, ForeignScope::Project, ForeignKind::Agent, "blank_agent"),
+        UnimportableReason::MissingInstructions
+    );
+    assert_eq!(
+        reason_of(ForeignTool::ClaudeCode, ForeignScope::Project, ForeignKind::McpServer, "missing"),
+        UnimportableReason::MissingEndpoint
+    );
+    assert_eq!(
+        reason_of(ForeignTool::ClaudeCode, ForeignScope::Project, ForeignKind::McpServer, "ambiguous"),
+        UnimportableReason::AmbiguousEndpoint
+    );
+    assert_eq!(
+        reason_of(ForeignTool::ClaudeCode, ForeignScope::Project, ForeignKind::McpServer, "bad-args"),
+        UnimportableReason::InvalidField { field: "args" }
+    );
+    // `wss://user:CANARY_WS_PASS@...` reports only the scheme `"wss"`, never the credential in the URL!
+    assert_eq!(
+        reason_of(ForeignTool::ClaudeCode, ForeignScope::Project, ForeignKind::McpServer, "ws-url"),
+        UnimportableReason::UnsupportedTransport { transport: String::from("wss") }
+    );
+    assert_eq!(check_debug_for_secrets(&format!("{report:?}"), &["CANARY_WS_PASS"]), Ok(()));
+}
+
+#[test]
+fn same_name_twice_across_sources_scopes_or_existing_is_told_not_decided() {
+    let mut input = fixture_scan_input();
+    let existing_events_pkg = PackageId::new("local:already-installed-events").unwrap();
+    input.existing.push(ExistingEntry {
+        kind: ForeignKind::McpServer,
+        name: String::from("events"),
+        scope: ForeignScope::User,
+        package_id: Some(existing_events_pkg.clone()),
+        fingerprint: None,
+    });
+    // Also add a project-scoped Claude agent with the same name `code-reviewer` as the user one.
+    input.files.push(SourceFile {
+        place: PlaceId::ClaudeProjectAgents,
+        relative_path: String::from("code-reviewer.md"),
+        path: format!("{OPEN_PROJECT}/.claude/agents/code-reviewer.md"),
+        content: FileContent::Bytes(b"---\nname: code-reviewer\n---\nProject reviewer.\n".to_vec()),
+    });
+
+    let report = scan(&input);
+
+    // 1. `github` appears THREE times: Claude User, Claude Project, Codex User — NONE dropped!
+    let githubs: Vec<&ForeignEntry> =
+        report.entries.iter().filter(|e| e.kind == ForeignKind::McpServer && e.name == "github").collect();
+    assert_eq!(githubs.len(), 3);
+
+    let claude_user_gh =
+        find_entry(&report, ForeignTool::ClaudeCode, ForeignScope::User, ForeignKind::McpServer, "github");
+    assert!(
+        claude_user_gh
+            .conflicts
+            .iter()
+            .any(|c| matches!(c, NameConflict::OtherSource { tool: ForeignTool::Codex, .. }))
+    );
+    assert!(
+        claude_user_gh
+            .conflicts
+            .iter()
+            .any(|c| matches!(c, NameConflict::UserAndProject { scope: ForeignScope::Project, .. }))
+    );
+
+    let claude_proj_gh =
+        find_entry(&report, ForeignTool::ClaudeCode, ForeignScope::Project, ForeignKind::McpServer, "github");
+    assert_eq!(
+        claude_proj_gh
+            .conflicts
+            .iter()
+            .filter(|c| matches!(c, NameConflict::UserAndProject { scope: ForeignScope::User, .. }))
+            .count(),
+        2
+    );
+
+    // 2. `code-reviewer` agent appears in both User and Project — BOTH kept and told!
+    let user_rev =
+        find_entry(&report, ForeignTool::ClaudeCode, ForeignScope::User, ForeignKind::Agent, "code-reviewer");
+    let proj_rev =
+        find_entry(&report, ForeignTool::ClaudeCode, ForeignScope::Project, ForeignKind::Agent, "code-reviewer");
+    assert!(
+        user_rev
+            .conflicts
+            .iter()
+            .any(|c| matches!(c, NameConflict::UserAndProject { scope: ForeignScope::Project, .. }))
+    );
+    assert!(
+        proj_rev.conflicts.iter().any(|c| matches!(c, NameConflict::UserAndProject { scope: ForeignScope::User, .. }))
+    );
+
+    // 3. `events` collides with an unrelated already-installed CodePuppy MCP server — kept and told!
+    let events = find_entry(&report, ForeignTool::ClaudeCode, ForeignScope::Project, ForeignKind::McpServer, "events");
+    expect_importable(events);
+    assert!(events.conflicts.contains(&NameConflict::AlreadyInstalled {
+        scope: ForeignScope::User,
+        package_id: Some(existing_events_pkg),
+    }));
+
+    // 4. Codex prompt `review` collides with built-in command `review` — kept and told!
+    let review = find_entry(&report, ForeignTool::Codex, ForeignScope::User, ForeignKind::Command, "review");
+    expect_importable(review);
+    assert!(review.conflicts.contains(&NameConflict::BuiltinCommand));
+}
+
+#[test]
+fn secret_value_and_containers_implement_neither_serialize_nor_display() {
+    use std::marker::PhantomData;
+
+    trait NotSerialize {
+        fn is_serialize(&self) -> bool {
+            false
+        }
+    }
+    impl<T: ?Sized> NotSerialize for &T {}
+
+    trait NotDisplay {
+        fn is_display(&self) -> bool {
+            false
+        }
+    }
+    impl<T: ?Sized> NotDisplay for &T {}
+
+    struct Probe<T>(PhantomData<T>);
+    impl<T: serde::Serialize> Probe<T> {
+        fn is_serialize(&self) -> bool {
+            true
+        }
+    }
+    impl<T: std::fmt::Display> Probe<T> {
+        fn is_display(&self) -> bool {
+            true
+        }
+    }
+
+    // Positive counterexamples: ordinary strings and `Redacted<String>` DO implement Serialize / Display.
+    assert!(Probe::<String>(PhantomData).is_serialize());
+    assert!(Probe::<String>(PhantomData).is_display());
+    assert!(Probe::<Redacted<String>>(PhantomData).is_serialize());
+    assert!(Probe::<Redacted<String>>(PhantomData).is_display());
+
+    // `SecretValue` and every carrier holding it cannot be serialized into a plain document or Display-printed.
+    assert!(!(&Probe::<SecretValue>(PhantomData)).is_serialize());
+    assert!(!(&Probe::<SecretValue>(PhantomData)).is_display());
+    assert!(!(&Probe::<ExtractedSecret>(PhantomData)).is_serialize());
+    assert!(!(&Probe::<ImportableItem>(PhantomData)).is_serialize());
+    assert!(!(&Probe::<ForeignEntry>(PhantomData)).is_serialize());
+    assert!(!(&Probe::<ScanReport>(PhantomData)).is_serialize());
+}
+
+// ── AC 6: Stable identity and change recognition ─────────────────────────────────────────
+
+#[test]
+fn reading_the_same_setup_twice_gives_identical_identity_and_recognizes_changes() {
+    let first_input = fixture_scan_input();
+    let first = scan(&first_input);
+
+    // Reverse file order to prove scan output and identities do not depend on directory read order.
+    let mut reversed_input = fixture_scan_input();
+    reversed_input.files.reverse();
+    let second = scan(&reversed_input);
+    assert_eq!(first, second);
+
+    // Feed all importable entries from the first scan back as already imported (`existing`).
+    let imported_records: Vec<ExistingEntry> = first
+        .entries
+        .iter()
+        .filter_map(|e| {
+            let EntryOutcome::Importable(item) = &e.outcome else { return None };
+            Some(ExistingEntry {
+                kind: e.kind,
+                name: e.name.clone(),
+                scope: e.scope,
+                package_id: e.identity.package_id(),
+                fingerprint: Some(item.content_fingerprint),
+            })
+        })
+        .collect();
+
+    let mut rerun_input = fixture_scan_input();
+    rerun_input.existing = imported_records.clone();
+    let rerun = scan(&rerun_input);
+    for entry in &rerun.entries {
+        if matches!(entry.outcome, EntryOutcome::Importable(_)) {
+            assert_eq!(entry.existing, ExistingMatch::Unchanged, "{} should be Unchanged", entry.name);
+            // Same identity must NOT be reported as an unrelated AlreadyInstalled clash with itself.
+            assert!(
+                !entry.conflicts.iter().any(|c| matches!(
+                    c,
+                    NameConflict::AlreadyInstalled { package_id: Some(id), .. }
+                    if id.as_str() == entry.identity.package_id_str()
+                )),
+                "{} reported self as conflict",
+                entry.name
+            );
+        }
+    }
+
+    // Now mutate THREE things:
+    // (a) Rotate ONLY the secret value inside `~/.claude.json` (`github` env token) — definition JSON stays identical!
+    // (b) Edit command body in `release/deploy.md`.
+    // (c) Edit `args` in Codex `github` server.
+    let mut modified_input = fixture_scan_input();
+    modified_input.existing = imported_records;
+    for file in &mut modified_input.files {
+        if file.place == PlaceId::ClaudeUserConfig {
+            let text = std::str::from_utf8(CLAUDE_USER_JSON)
+                .unwrap()
+                .replace("CANARY_CLAUDE_ENV_LITERAL_001", "CANARY_ROTATED_ENV_SECRET_999");
+            file.content = FileContent::Bytes(text.into_bytes());
+        } else if file.place == PlaceId::ClaudeProjectCommands {
+            let mut bytes = CLAUDE_COMMAND_DEPLOY_MD.to_vec();
+            bytes.extend_from_slice(b"\nAlso verify checksums.\n");
+            file.content = FileContent::Bytes(bytes);
+        } else if file.place == PlaceId::CodexUserConfig {
+            let text = std::str::from_utf8(CODEX_CONFIG_TOML)
+                .unwrap()
+                .replace("@example/github-mcp@1.2.0", "@example/github-mcp@1.3.0");
+            file.content = FileContent::Bytes(text.into_bytes());
+        }
+    }
+
+    let modified = scan(&modified_input);
+
+    // All three modified entries keep the EXACT SAME identity & package_id, and report `Changed`!
+    for (tool, scope, kind, name) in [
+        (ForeignTool::ClaudeCode, ForeignScope::User, ForeignKind::McpServer, "github"),
+        (ForeignTool::ClaudeCode, ForeignScope::Project, ForeignKind::Command, "release/deploy"),
+        (ForeignTool::Codex, ForeignScope::User, ForeignKind::McpServer, "github"),
+    ] {
+        let before = find_entry(&first, tool, scope, kind, name);
+        let after = find_entry(&modified, tool, scope, kind, name);
+        assert_eq!(after.identity, before.identity, "{name} must keep its identity across edits");
+        assert_eq!(after.identity.package_id(), before.identity.package_id());
+        let before_fp = expect_importable(before).content_fingerprint;
+        let after_fp = expect_importable(after).content_fingerprint;
+        assert_ne!(after_fp, before_fp, "{name} content_fingerprint must detect change");
+        assert_eq!(after.existing, ExistingMatch::Changed { previous: before_fp }, "{name}");
+    }
+
+    // Unmodified entries remain `Unchanged`!
+    let untouched =
+        find_entry(&modified, ForeignTool::Codex, ForeignScope::User, ForeignKind::McpServer, "openai_docs");
+    assert_eq!(untouched.existing, ExistingMatch::Unchanged);
+}
+
+// ── AC 7: Counterexamples — secret leaks and dropped entries MUST turn red ───────────────
+
+#[test]
+fn counterexample_a_leaked_key_in_debug_or_document_turns_red() {
+    let report = scan(&fixture_scan_input());
+    assert_eq!(assert_no_secret_leak(&report, ALL_CANARIES), Ok(()));
+
+    // Counterexample 1: a key leaking into `plugin.definition` turns red (both document check and overall check).
+    let mut leaked_def = report.clone();
+    let target = leaked_def
+        .entries
+        .iter_mut()
+        .find(|e| e.tool == ForeignTool::ClaudeCode && e.scope == ForeignScope::User && e.name == "github")
+        .unwrap();
+    if let EntryOutcome::Importable(item) = &mut target.outcome {
+        item.plugin.definition["entries"][0]["environment"]["LEAKED"] = json!(["CANARY_CLAUDE_ENV_LITERAL_001"]);
+    }
+    assert_eq!(
+        check_definitions_for_secrets(&leaked_def, ALL_CANARIES),
+        Err(SecretLeak::Definition {
+            entry: String::from("github"),
+            canary: String::from("CANARY_CLAUDE_ENV_LITERAL_001"),
+        })
+    );
+    assert!(assert_no_secret_leak(&leaked_def, ALL_CANARIES).is_err());
+
+    // Counterexample 2: a key leaking into a materialized file (`mcp.json`) turns red.
+    let mut leaked_file = report.clone();
+    let target =
+        leaked_file.entries.iter_mut().find(|e| e.tool == ForeignTool::Codex && e.name == "openai_docs").unwrap();
+    if let EntryOutcome::Importable(item) = &mut target.outcome {
+        item.plugin.files.get_mut("mcp.json").unwrap().extend_from_slice(b"CANARY_CODEX_HEADER_SECRET_009");
+    }
+    assert_eq!(
+        check_files_for_secrets(&leaked_file, ALL_CANARIES),
+        Err(SecretLeak::File {
+            entry: String::from("openai_docs"),
+            file: String::from("mcp.json"),
+            canary: String::from("CANARY_CODEX_HEADER_SECRET_009"),
+        })
+    );
+    assert!(assert_no_secret_leak(&leaked_file, ALL_CANARIES).is_err());
+
+    // Counterexample 3: a key leaking into `Debug` output turns red.
+    #[derive(Debug)]
+    struct UnredactedSecret {
+        #[allow(dead_code)]
+        raw: &'static str,
+    }
+    let bad_debug = format!("{:?}", UnredactedSecret { raw: "CANARY_CLAUDE_OAUTH_SECRET_004" });
+    assert_eq!(
+        check_debug_for_secrets(&bad_debug, ALL_CANARIES),
+        Err(SecretLeak::Debug { canary: String::from("CANARY_CLAUDE_OAUTH_SECRET_004") })
+    );
+}
+
+#[test]
+fn inline_shell_args_and_agent_frontmatter_mcp_servers_never_leak_secrets() {
+    let input = ScanInput {
+        open_project: Some(OPEN_PROJECT.to_owned()),
+        files: vec![
+            SourceFile {
+                place: PlaceId::ClaudeUserConfig,
+                relative_path: String::new(),
+                path: String::from("/home/example/.claude.json"),
+                content: FileContent::Bytes(
+                    br#"{
+                      "mcpServers": {
+                        "shell-wrapped": {
+                          "command": "sh",
+                          "args": ["-c", "SERVICE_TOKEN=CANARY_SHELL_ENV_111 npx tool --api-key CANARY_SHELL_FLAG_222"]
+                        },
+                        "bearer-arg": {
+                          "command": "node",
+                          "args": ["srv.js", "--custom", "Bearer CANARY_STANDALONE_BEARER_333"]
+                        }
+                      }
+                    }"#
+                    .to_vec(),
+                ),
+            },
+            SourceFile {
+                place: PlaceId::ClaudeUserAgents,
+                relative_path: String::from("with-mcp.md"),
+                path: String::from("/home/example/.claude/agents/with-mcp.md"),
+                content: FileContent::Bytes(
+                    b"---\nname: with-mcp\ndescription: Agent with inline MCP\nmcpServers:\n  - secret_srv:\n      command: node\n      env:\n        API_KEY: CANARY_AGENT_INLINE_MCP_444\n---\nHelp carefully.\n"
+                        .to_vec(),
+                ),
+            },
+            SourceFile {
+                place: PlaceId::CodexUserConfig,
+                relative_path: String::new(),
+                path: String::from("/home/example/.codex/config.toml"),
+                content: FileContent::Bytes(
+                    b"[mcp_servers.\"my.dotted.srv\"]\ncommand = \"node\"\nargs = [\"srv.js\"]\nenv.CUSTOM_SECRET = \"CANARY_DOTTED_TOML_555\"\n"
+                        .to_vec(),
+                ),
+            },
+        ],
+        existing: Vec::new(),
+    };
+    let canaries = [
+        "CANARY_SHELL_ENV_111",
+        "CANARY_SHELL_FLAG_222",
+        "CANARY_STANDALONE_BEARER_333",
+        "CANARY_AGENT_INLINE_MCP_444",
+        "CANARY_DOTTED_TOML_555",
+    ];
+    let report = scan(&input);
+    assert_eq!(assert_no_secret_leak(&report, &canaries), Ok(()));
+    assert_eq!(report.entries.len(), 4);
+    for entry in &report.entries {
+        let item = expect_importable(entry);
+        admit_plugin(&item.plugin, InstallScope::Global);
+    }
+    let shell_srv = expect_importable(find_entry(
+        &report,
+        ForeignTool::ClaudeCode,
+        ForeignScope::User,
+        ForeignKind::McpServer,
+        "shell-wrapped",
+    ));
+    let vals: BTreeSet<&str> = shell_srv.secrets.iter().map(|s| s.value.expose_secret()).collect();
+    assert!(vals.contains("CANARY_SHELL_ENV_111"));
+    assert!(vals.contains("CANARY_SHELL_FLAG_222"));
+
+    let dotted = expect_importable(find_entry(
+        &report,
+        ForeignTool::Codex,
+        ForeignScope::User,
+        ForeignKind::McpServer,
+        "my.dotted.srv",
+    ));
+    assert_eq!(dotted.secrets.len(), 1);
+    assert_eq!(dotted.secrets[0].value.expose_secret(), "CANARY_DOTTED_TOML_555");
+}
+
+#[test]
+fn counterexample_a_dropped_entry_turns_red() {
+    let report = scan(&fixture_scan_input());
+    let expected: &[(ForeignTool, ForeignScope, ForeignKind, &str)] = &[
+        (ForeignTool::ClaudeCode, ForeignScope::User, ForeignKind::McpServer, "github"),
+        (ForeignTool::ClaudeCode, ForeignScope::User, ForeignKind::McpServer, "docs-remote"),
+        (ForeignTool::ClaudeCode, ForeignScope::User, ForeignKind::McpServer, "legacy-ws"),
+        (ForeignTool::ClaudeCode, ForeignScope::Project, ForeignKind::McpServer, "local-db"),
+        (ForeignTool::ClaudeCode, ForeignScope::Project, ForeignKind::McpServer, "github"),
+        (ForeignTool::ClaudeCode, ForeignScope::Project, ForeignKind::McpServer, "events"),
+        (ForeignTool::ClaudeCode, ForeignScope::User, ForeignKind::Agent, "code-reviewer"),
+        (ForeignTool::ClaudeCode, ForeignScope::Project, ForeignKind::Command, "release/deploy"),
+        (ForeignTool::Codex, ForeignScope::User, ForeignKind::McpServer, "github"),
+        (ForeignTool::Codex, ForeignScope::User, ForeignKind::McpServer, "openai_docs"),
+        (ForeignTool::Codex, ForeignScope::User, ForeignKind::McpServer, "disabled_local"),
+        (ForeignTool::Codex, ForeignScope::User, ForeignKind::McpServer, "bad_transport"),
+        (ForeignTool::Codex, ForeignScope::User, ForeignKind::Agent, "security_auditor"),
+        (ForeignTool::Codex, ForeignScope::User, ForeignKind::Agent, "inline_triage"),
+        (ForeignTool::Codex, ForeignScope::User, ForeignKind::Agent, "missing_role"),
+        (ForeignTool::Codex, ForeignScope::User, ForeignKind::Command, "review"),
+    ];
+    assert_eq!(report.entries.len(), expected.len());
+    assert_eq!(assert_no_dropped_entries(&report, expected), Ok(()));
+
+    // Counterexamples: dropping any entry — disabled, unsupported transport, missing ref, or a duplicate name — turns red.
+    for &(tool, scope, kind, name) in &[
+        (ForeignTool::Codex, ForeignScope::User, ForeignKind::McpServer, "disabled_local"),
+        (ForeignTool::ClaudeCode, ForeignScope::User, ForeignKind::McpServer, "legacy-ws"),
+        (ForeignTool::Codex, ForeignScope::User, ForeignKind::Agent, "missing_role"),
+        (ForeignTool::ClaudeCode, ForeignScope::Project, ForeignKind::McpServer, "github"),
+    ] {
+        let mut dropped = report.clone();
+        dropped.entries.retain(|e| !(e.tool == tool && e.scope == scope && e.kind == kind && e.name == name));
+        assert_eq!(
+            assert_no_dropped_entries(&dropped, expected),
+            Err(DroppedEntry { tool, scope, kind, name: name.to_owned() })
+        );
+    }
+}

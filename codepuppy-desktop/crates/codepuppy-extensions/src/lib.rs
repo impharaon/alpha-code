@@ -15,6 +15,8 @@
 //! * [`connector_failure`]: what the engine says a connector failed at.
 //! * [`connector_verdict`]: what a connector that was tested says of itself and of its package.
 //! * [`conversion`]: an external file made a package, and what must hold of any converted one (T08).
+//! * [`foreign`]: reading and translating existing Claude Code and Codex setups (MCP servers,
+//!   agents, commands) with immediate secret separation (U-37).
 //! * [`settings`]: what a package lets the user set, and what of the typed fits it.
 //! * [`process`]: what a connector is started as on this computer.
 //! * [`container`]: a connector that is a container image, as Docker is asked for it.
@@ -45,6 +47,7 @@ pub mod decoder;
 pub mod definition;
 pub mod encoding;
 pub mod facts;
+pub mod foreign;
 pub mod governance;
 pub mod host_code;
 pub mod kept_catalog;

@@ -103,14 +103,25 @@ impl WriteHardening for PlatformWriteHardening {
     }
 }
 
-/// The files and the git of this computer, for the folders that are open.
-pub(crate) fn system_disk() -> FolderDisk {
+/// The files and the git of this computer, for the folders that are open. Pending commit records
+/// live in `<data root>/state/file-commits.json` and both save and Git restore share one executor.
+pub(crate) fn system_disk(layout: &ResolvedDataLayout) -> FolderDisk {
     let keep_permissions = codepuppy_platform::pty::keep_permissions;
-    FolderDisk {
-        files: Arc::new(codepuppy_platform::PlatformWorkspaceFs),
-        store: Arc::new(WorkspaceFileStore::new(Arc::new(PlatformWriteHardening), keep_permissions)),
-        git: Arc::new(codepuppy_platform::PlatformFolderGit),
-    }
+    let files: Arc<dyn codepuppy_workspace::FolderFilesPort> = Arc::new(codepuppy_platform::PlatformWorkspaceFs);
+    let store: Arc<dyn codepuppy_workspace::FileReplacePort> =
+        Arc::new(WorkspaceFileStore::new(layout, Arc::new(PlatformWriteHardening), keep_permissions));
+    let git = Arc::new(codepuppy_platform::PlatformFolderGit::new(Arc::clone(&store), Arc::clone(&files)));
+    FolderDisk { files, store, git }
+}
+
+#[cfg(test)]
+pub(crate) fn test_system_disk(record_file: PathBuf) -> FolderDisk {
+    let keep_permissions = codepuppy_platform::pty::keep_permissions;
+    let files: Arc<dyn codepuppy_workspace::FolderFilesPort> = Arc::new(codepuppy_platform::PlatformWorkspaceFs);
+    let store: Arc<dyn codepuppy_workspace::FileReplacePort> =
+        Arc::new(WorkspaceFileStore::in_record_file(record_file, Arc::new(PlatformWriteHardening), keep_permissions));
+    let git = Arc::new(codepuppy_platform::PlatformFolderGit::new(Arc::clone(&store), Arc::clone(&files)));
+    FolderDisk { files, store, git }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -373,7 +384,7 @@ impl Composition {
             preview_views,
             engine,
             workspace_fs: workspace_fs.unwrap_or_else(|| Arc::new(LexicalWorkspaces)),
-            workspace_disk: workspace_disk.unwrap_or_else(system_disk),
+            workspace_disk: workspace_disk.unwrap_or_else(|| system_disk(&self.layout)),
             user_files,
             system,
             pty,

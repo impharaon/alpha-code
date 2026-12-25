@@ -352,10 +352,30 @@ impl FileReplacePort for Late {
         happens(&self.folder.meanwhile, &self.folder);
         self.store.replace(root, place, expected, bytes)
     }
+
+    fn commit_file(
+        &self,
+        request: &mut codepuppy_workspace::FileCommitRequest<'_>,
+        files: &dyn FolderFilesPort,
+    ) -> codepuppy_workspace::CommitOutcome {
+        happens(&self.folder.meanwhile, &self.folder);
+        self.store.commit_file(request, files)
+    }
+
+    fn recover_pending(
+        &self,
+        files: &dyn FolderFilesPort,
+        closes: codepuppy_workspace::Closes<'_>,
+    ) -> Vec<codepuppy_workspace::RecoveryVerdict> {
+        self.store.recover_pending(files, closes)
+    }
 }
 
-/// Makes a rename durable, unless nobody is to hear of it.
-struct Syncing(Arc<AtomicBool>);
+/// Makes a workspace folder rename durable, unless nobody is to hear of it (does not fault data-root journal writes).
+struct Syncing {
+    root: PathBuf,
+    unheard: Arc<AtomicBool>,
+}
 
 impl WriteHardening for Syncing {
     fn restrict_to_owner(&self, path: &Path) -> std::io::Result<()> {
@@ -363,10 +383,14 @@ impl WriteHardening for Syncing {
     }
 
     fn sync_directory(&self, directory: &Path) -> std::io::Result<()> {
-        if self.0.swap(false, Ordering::SeqCst) {
+        if directory.starts_with(&self.root) && self.unheard.swap(false, Ordering::SeqCst) {
             return Err(std::io::Error::from(std::io::ErrorKind::Other));
         }
         codepuppy_platform::sync_directory(directory)
+    }
+
+    fn exchange(&self, one: &Path, other: &Path) -> std::io::Result<()> {
+        codepuppy_platform::exchange(one, other)
     }
 }
 
@@ -382,12 +406,18 @@ impl RealFolder {
     }
 
     fn disk(&self) -> FolderDisk {
-        let hardening = Arc::new(Syncing(Arc::clone(&self.unheard)));
-        let store = WorkspaceFileStore::new(hardening, codepuppy_platform::pty::keep_permissions);
+        let hardening = Arc::new(Syncing { root: self.root.clone(), unheard: Arc::clone(&self.unheard) });
+        let files: Arc<dyn FolderFilesPort> = Arc::new(codepuppy_platform::PlatformWorkspaceFs);
+        let store = WorkspaceFileStore::in_record_file(
+            self.root.with_extension("commits.json"),
+            hardening,
+            codepuppy_platform::pty::keep_permissions,
+        );
+        let git_store: Arc<dyn FileReplacePort> = Arc::new(store.clone());
         FolderDisk {
-            files: Arc::new(codepuppy_platform::PlatformWorkspaceFs),
+            files: Arc::clone(&files),
             store: Arc::new(Late { folder: self.clone(), store }),
-            git: Arc::new(codepuppy_platform::PlatformFolderGit),
+            git: Arc::new(codepuppy_platform::PlatformFolderGit::new(git_store, files)),
         }
     }
 }
@@ -618,4 +648,257 @@ fn a_change_between_the_decision_and_the_write_is_not_written_over() {
         let answer = told(&mut replay, "c.txt", false);
         assert!(answer.contains("(None, Saved"), "{answer}");
     }
+}
+
+/// OBS 3: real `commit_file` through `WorkspaceFileStore` + `PlatformWorkspaceFs` + APFS `exchange`
+/// preserves permissions, extended attributes, and resource fork together with the new content.
+#[cfg(target_os = "macos")]
+#[test]
+fn obs_3_real_commit_file_preserves_permissions_extended_attributes_and_resource_fork() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let data = TempRoot::new("obs3-data", BuildChannel::Dev);
+    let comp = data.compose();
+    let work = TempRoot::new("obs3-work", BuildChannel::Dev);
+    fs::create_dir_all(&work.path).unwrap();
+    let root = CanonicalDirectory::new(fs::canonicalize(&work.path).unwrap().to_str().unwrap()).unwrap();
+    let script = Path::new(root.as_str()).join("script.sh");
+    fs::write(&script, "echo old\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o750)).unwrap();
+    assert!(
+        std::process::Command::new("/usr/bin/xattr")
+            .args(["-w", "user.codepuppy.test", "kept"])
+            .arg(&script)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(format!("{}/..namedfork/rsrc", script.display()), b"rsrc-payload").unwrap();
+
+    let files = codepuppy_platform::PlatformWorkspaceFs;
+    let store = WorkspaceFileStore::new(
+        &comp.layout,
+        Arc::new(codepuppy_desktop::PlatformWriteHardening),
+        codepuppy_platform::pty::keep_permissions,
+    );
+    let mut req = codepuppy_workspace::FileCommitRequest {
+        root: &root,
+        place: "script.sh",
+        kind: codepuppy_workspace::CommitKind::Save,
+        expected: codepuppy_workspace::ExpectedTarget::present_digest(RevisionToken::of_bytes(b"echo old\n"), None),
+        source: codepuppy_workspace::CommitSource::Bytes { bytes: b"echo new\n", expected_bytes: Some(b"echo old\n") },
+    };
+    let outcome = store.commit_file(&mut req, &files);
+    assert!(matches!(outcome, codepuppy_workspace::CommitOutcome::Saved { .. }), "{outcome:?}");
+    assert_eq!(fs::read_to_string(&script).unwrap(), "echo new\n");
+    assert_eq!(fs::metadata(&script).unwrap().permissions().mode() & 0o777, 0o750, "permissions preserved");
+    let xattr =
+        std::process::Command::new("/usr/bin/xattr").args(["-p", "user.codepuppy.test"]).arg(&script).output().unwrap();
+    assert!(xattr.status.success(), "extended attribute preserved");
+    assert_eq!(String::from_utf8_lossy(&xattr.stdout).trim(), "kept");
+    assert_eq!(
+        fs::read(format!("{}/..namedfork/rsrc", script.display())).unwrap(),
+        b"rsrc-payload",
+        "resource fork preserved"
+    );
+    assert!(!store.record_file().exists(), "data-root commit record removed");
+}
+
+/// Finding 3: Git revert of a >64 MiB file through the ONE executor (`WorkspaceFileStore::commit_file`)
+/// never confuses a metadata stamp with a content digest and restores a concurrent writer's text.
+#[cfg(target_os = "macos")]
+#[test]
+fn finding_3_git_revert_over_64mib_through_single_executor_preserves_concurrent_writer() {
+    struct WriteTheirsBeforeFirstSwap(std::sync::atomic::AtomicUsize);
+    impl WriteHardening for WriteTheirsBeforeFirstSwap {
+        fn restrict_to_owner(&self, path: &Path) -> std::io::Result<()> {
+            codepuppy_platform::restrict_file_to_owner(path)
+        }
+        fn sync_directory(&self, dir: &Path) -> std::io::Result<()> {
+            codepuppy_platform::sync_directory(dir)
+        }
+        fn exchange(&self, one: &Path, other: &Path) -> std::io::Result<()> {
+            if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                let tmp = other.with_file_name(".prog-b");
+                fs::write(&tmp, "theirs\n")?;
+                fs::rename(&tmp, other)?;
+            }
+            codepuppy_platform::exchange(one, other)
+        }
+    }
+
+    let data = TempRoot::new("f3-data", BuildChannel::Dev);
+    let comp = data.compose();
+    let repo = TempRoot::new("f3-repo", BuildChannel::Dev);
+    fs::create_dir_all(&repo.path).unwrap();
+    let root_path = fs::canonicalize(&repo.path).unwrap();
+    let root = CanonicalDirectory::new(root_path.to_str().unwrap()).unwrap();
+    let big = root_path.join("big.bin");
+    fs::write(&big, vec![b'S'; 64 * 1024 * 1024 + 1]).unwrap();
+    let run_git = |args: &[&str]| {
+        let ok = std::process::Command::new("/usr/bin/env")
+            .arg("git")
+            .args(args)
+            .current_dir(&root_path)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git {args:?} failed");
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["add", "big.bin"]);
+    run_git(&["-c", "user.name=T", "-c", "user.email=t@e", "-c", "commit.gpgSign=false", "commit", "-qm", "big"]);
+    fs::write(&big, "mine\n").unwrap();
+
+    let files: Arc<dyn FolderFilesPort> = Arc::new(codepuppy_platform::PlatformWorkspaceFs);
+    let store: Arc<dyn FileReplacePort> = Arc::new(WorkspaceFileStore::new(
+        &comp.layout,
+        Arc::new(WriteTheirsBeforeFirstSwap(std::sync::atomic::AtomicUsize::new(0))),
+        codepuppy_platform::pty::keep_permissions,
+    ));
+    let git = codepuppy_platform::PlatformFolderGit::new(Arc::clone(&store), Arc::clone(&files));
+    let seen = git.changes(&root).unwrap().into_iter().find(|c| c.path == "big.bin").unwrap().seen;
+    assert_eq!(git.revert(&root, "big.bin", seen.as_ref()), Err(GitError::Changed));
+    let actual = fs::read(&big).unwrap();
+    assert_eq!(actual.len(), 7, "theirs must be restored over >64 MiB staged file, got {} bytes", actual.len());
+    assert_eq!(actual, b"theirs\n");
+    let left: Vec<_> = fs::read_dir(&root_path)
+        .unwrap()
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|name| name.starts_with(codepuppy_workspace::COMMIT_TEMP_PREFIX))
+        .collect();
+    assert!(left.is_empty(), "leftover temp files: {left:?}");
+}
+
+/// Real exFAT Git revert (single cat-file pass + tight 8 MB / 3 MB revert) and APFS rollback race
+/// executed through the single `WorkspaceFileStore` + `PlatformFolderGit` path.
+#[cfg(target_os = "macos")]
+#[test]
+fn git_revert_real_exfat_and_rollback_race_through_single_executor() {
+    struct Exfat {
+        dir: TempRoot,
+        dmg: PathBuf,
+        mount: PathBuf,
+    }
+    impl Exfat {
+        fn new(tag: &str) -> Self {
+            let dir = TempRoot::new(tag, BuildChannel::Dev);
+            let mount = dir.path.join("mnt");
+            let dmg = dir.path.join("disk.dmg");
+            fs::create_dir_all(&mount).unwrap();
+            assert!(
+                std::process::Command::new("/usr/bin/hdiutil")
+                    .args(["create", "-quiet", "-size", "8m", "-fs", "ExFAT", "-volname", "CPPS", "-ov"])
+                    .arg(&dmg)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert!(
+                std::process::Command::new("/usr/bin/hdiutil")
+                    .args(["attach", "-quiet", "-nobrowse", "-noautoopen", "-mountpoint"])
+                    .arg(&mount)
+                    .arg(&dmg)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            Self { dir, dmg, mount }
+        }
+    }
+    impl Drop for Exfat {
+        fn drop(&mut self) {
+            for force in [false, true] {
+                let mut cmd = std::process::Command::new("/usr/bin/hdiutil");
+                cmd.args(["detach", "-quiet"]);
+                if force {
+                    cmd.arg("-force");
+                }
+                if cmd.arg(&self.mount).status().is_ok_and(|s| s.success()) {
+                    break;
+                }
+            }
+            let _ = fs::remove_file(&self.dmg);
+            let _ = &self.dir;
+        }
+    }
+
+    let data = TempRoot::new("exfat-git-data", BuildChannel::Dev);
+    let comp = data.compose();
+    let vol = Exfat::new("port-swap-exfat");
+    let repo_dir = vol.mount.join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    let repo_dir = fs::canonicalize(&repo_dir).unwrap();
+    fs::write(repo_dir.join("a.txt"), "staged\n").unwrap();
+    fs::write(repo_dir.join(".gitattributes"), "*.txt filter=slow\n").unwrap();
+    let run_git = |args: &[&str]| {
+        assert!(
+            std::process::Command::new("/usr/bin/env")
+                .arg("git")
+                .args(args)
+                .current_dir(&repo_dir)
+                .status()
+                .unwrap()
+                .success(),
+            "{args:?}"
+        );
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["add", "-A"]);
+    run_git(&["-c", "user.name=T", "-c", "user.email=t@e", "-c", "commit.gpgSign=false", "commit", "-qm", "first"]);
+    fs::write(repo_dir.join("a.txt"), "mine\n").unwrap();
+
+    let root = CanonicalDirectory::new(repo_dir.to_str().unwrap()).unwrap();
+    let files: Arc<dyn FolderFilesPort> = Arc::new(codepuppy_platform::PlatformWorkspaceFs);
+    let store: Arc<dyn FileReplacePort> = Arc::new(WorkspaceFileStore::new(
+        &comp.layout,
+        Arc::new(codepuppy_desktop::PlatformWriteHardening),
+        codepuppy_platform::pty::keep_permissions,
+    ));
+    let git = codepuppy_platform::PlatformFolderGit::new(Arc::clone(&store), Arc::clone(&files));
+    let seen = git.changes(&root).unwrap().into_iter().find(|c| c.path == "a.txt").unwrap().seen;
+    let count = vol.dir.path.join("filter-count");
+    let filter = format!(
+        "printf x >> '{c}'; if [ \"$(wc -c < '{c}')\" -ge 2 ]; then printf 'theirs-lost\\n' > a.txt; fi; cat",
+        c = count.display()
+    );
+    run_git(&["config", "filter.slow.smudge", &filter]);
+    git.revert(&root, "a.txt", seen.as_ref()).unwrap();
+    assert_eq!(fs::read_to_string(&count).unwrap().len(), 1, "zero git checkout fallback on exFAT");
+    assert_eq!(fs::read_to_string(repo_dir.join("a.txt")).unwrap(), "staged\n");
+
+    // Concurrent writer during single cat-file pass on exFAT is preserved.
+    fs::write(repo_dir.join("a.txt"), "mine2\n").unwrap();
+    let seen2 = git.changes(&root).unwrap().into_iter().find(|c| c.path == "a.txt").unwrap().seen;
+    run_git(&["config", "filter.slow.smudge", "printf 'theirs-exfat\\n' > a.txt; cat"]);
+    assert_eq!(git.revert(&root, "a.txt", seen2.as_ref()), Err(GitError::Changed));
+    assert_eq!(fs::read_to_string(repo_dir.join("a.txt")).unwrap(), "theirs-exfat\n");
+
+    // Startup recovery uses ONLY `<data root>/state/file-commits.json` and ignores forged folder files.
+    let staged_name = String::from(".codepuppy-stage-f00d");
+    let aside_name = String::from(".codepuppy-aside-f00d");
+    fs::write(repo_dir.join("recover.txt"), "").unwrap(); // empty placeholder!
+    fs::write(repo_dir.join(&staged_name), "mine").unwrap();
+    fs::write(repo_dir.join(&aside_name), "theirs-whole").unwrap();
+    fs::write(repo_dir.join(".codepuppy-commit-0-99"), r#"{"v":1,"target_name":"../../escape"}"#).unwrap();
+    let record_file = comp.layout.path(LayoutKey::State).join("file-commits.json");
+    fs::create_dir_all(record_file.parent().unwrap()).unwrap();
+    let journal = codepuppy_workspace::CommitJournal::new(vec![codepuppy_workspace::CommitRecord {
+        id: String::from("f00d"),
+        root: root.clone(),
+        path: String::from("recover.txt"),
+        kind: codepuppy_workspace::CommitKind::Save,
+        staged_name,
+        aside_name,
+        expected: codepuppy_workspace::ExpectedTarget::present_digest(RevisionToken::of_bytes(b"one"), None),
+        desired: Some(RevisionToken::of_bytes(b"mine")),
+    }]);
+    fs::write(&record_file, journal.encode()).unwrap();
+
+    // Opening a fresh host runs startup recovery once from `<data root>/state/file-commits.json`.
+    let _host = file_host(&comp, None, config(Locale::ZhCn));
+    assert_eq!(fs::read_to_string(repo_dir.join("recover.txt")).unwrap(), "theirs-whole");
+    assert!(!record_file.exists(), "data-root record cleaned up at startup");
+    assert!(repo_dir.join(".codepuppy-commit-0-99").exists(), "forged folder file untouched");
+    assert!(!vol.dir.path.join("escape").exists(), "nothing touched outside project");
 }

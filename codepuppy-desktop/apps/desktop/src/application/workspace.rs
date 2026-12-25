@@ -3376,6 +3376,7 @@ mod tests {
 
     /// The disk of this computer, except for the next write and what it reads meanwhile.
     struct Faulty {
+        _records: Folder,
         disk: FolderDisk,
         writes: AtomicUsize,
         /// How the next write goes wrong.
@@ -3396,7 +3397,9 @@ mod tests {
     impl Faulty {
         fn new() -> Arc<Self> {
             let (writes, write, unreadable) = Default::default();
-            Arc::new(Self { disk: crate::composition::system_disk(), writes, write, unreadable })
+            let records = Folder::new("faulty-commits", &[]);
+            let disk = crate::composition::test_system_disk(records.0.join("file-commits.json"));
+            Arc::new(Self { _records: records, disk, writes, write, unreadable })
         }
 
         fn disk(self: &Arc<Self>) -> FolderDisk {
@@ -3929,7 +3932,7 @@ mod tests {
         // A name that says nothing of it, inside the folder.
         run_tool("/bin/ln", &["-s", ".git/config", "settings.txt"], &folder.0);
         let directory = folder.directory();
-        let disk = crate::composition::system_disk();
+        let disk = crate::composition::test_system_disk(outside.0.join("commits.json"));
         let refused = |path: &str, base: &str, protected: &ProtectedRoots| {
             let key = DraftKey { directory: directory.clone(), path: path.to_owned() };
             let draft = FileDraft::open(base.as_bytes().to_vec()).unwrap();

@@ -2437,24 +2437,35 @@ mod tests {
 
     /// Walks every regular file below `dir` and asserts none contains `secret` in plaintext.
     fn assert_no_plaintext_below(dir: &Path, secret: &str) {
-        let mut stack = vec![dir.to_path_buf()];
-        let mut checked = 0usize;
-        while let Some(at) = stack.pop() {
-            for entry in std::fs::read_dir(&at).into_iter().flatten().flatten() {
-                let path = entry.path();
-                if let Ok(meta) = std::fs::symlink_metadata(&path) {
-                    if meta.is_dir() {
-                        stack.push(path);
-                    } else if meta.is_file() {
-                        checked += 1;
-                        let bytes = std::fs::read(&path).unwrap();
-                        assert!(
-                            !bytes.windows(secret.len()).any(|window| window == secret.as_bytes()),
-                            "plaintext secret {secret:?} leaked into {}",
-                            path.display()
-                        );
-                    }
+        let canonical = codepuppy_platform::directory_identity(dir).unwrap().canonical;
+        let root = CanonicalDirectory::new(canonical.to_string_lossy()).unwrap();
+        let mut expanded = BTreeSet::new();
+        let mut limits = BTreeMap::from([(String::new(), usize::MAX)]);
+        let rows = loop {
+            let rows =
+                codepuppy_platform::filesystem::list_tree_with_limits(&root, &expanded, &limits, usize::MAX).unwrap();
+            let mut more = false;
+            for row in &rows {
+                if row.kind == codepuppy_workspace::TreeRowKind::Folder && expanded.insert(row.path.clone()) {
+                    limits.insert(row.path.clone(), usize::MAX);
+                    more = true;
                 }
+            }
+            if !more {
+                break rows;
+            }
+        };
+        let mut checked = 0usize;
+        for row in rows {
+            if row.kind == codepuppy_workspace::TreeRowKind::File {
+                checked += 1;
+                let path = canonical.join(&row.path);
+                let bytes = read(&path);
+                assert!(
+                    !bytes.windows(secret.len()).any(|window| window == secret.as_bytes()),
+                    "plaintext secret {secret:?} leaked into {}",
+                    path.display()
+                );
             }
         }
         assert!(checked > 0, "expected stored files under {}", dir.display());
@@ -5302,7 +5313,7 @@ mod tests {
         assert_eq!(secret_order.len(), 2);
         let second_ref = pkg["secretRefs"][&secret_order[1]].as_str().unwrap();
         let second_path = PathBuf::from(second_ref.strip_prefix("{file:").and_then(|p| p.strip_suffix('}')).unwrap());
-        std::fs::write(&second_path, b"FAKE-beta-val").unwrap();
+        write_durable(&second_path, b"FAKE-beta-val", Confidentiality::OwnerOnly, &PlatformWriteHardening).unwrap();
         drop(rt);
 
         // After restart, the unsealed file counts as unreadable: the engine never gets it, the

@@ -102,11 +102,15 @@ fn serve(mut stream: &TcpStream, asked: &Mutex<Vec<String>>, late: &Mutex<Vec<Tc
     }
 }
 
-/// The card of a connection in the chat of `chat`, if one waits.
+/// The cards of connections that wait in the chat of `chat`.
+fn all_held(chat: &packaged::Chat) -> Vec<PendingApproval> {
+    let (session, waiting) = (chat.session(), chat.host.pending_approvals());
+    let is_here = |one: &PendingApproval| one.asker == ApprovalAsker::Egress && Some(&one.session) == session.as_ref();
+    waiting.into_iter().filter(is_here).collect()
+}
+
 fn held(chat: &packaged::Chat) -> Option<PendingApproval> {
-    let session = chat.session()?;
-    let waiting = chat.host.pending_approvals();
-    waiting.into_iter().find(|one| one.asker == ApprovalAsker::Egress && one.session == session)
+    all_held(chat).into_iter().next()
 }
 
 /// How often the service `name` was asked for when the user saw a card, one entry for each card.
@@ -266,6 +270,7 @@ fn a_connection_is_asked_about_while_a_chat_that_asks_is_at_work() {
     });
     second.wait("the same card", |rt| element(rt, &card("allow-once")).is_some());
     let requests = chats.each_ref().map(|chat| held(chat).unwrap().request);
+    let cards = chats.iter().map(|chat| all_held(chat).len()).max();
     let titles = [&first.rt, &second.rt].map(|rt| text_of(rt, &card("title")));
     assert_eq!(titles[0], titles[1], "{requests:?}");
     let (before, decided) = (services.hits("site.example"), first.chat.host.permissions_snapshot().receipts.len());
@@ -277,7 +282,7 @@ fn a_connection_is_asked_about_while_a_chat_that_asks_is_at_work() {
     first.wait("the answer", |_| has_done(&gateway, &asks) && chat.is_idle());
     let passes = bench.machine.world.root.compose().policy.path(PolicyDocument::EgressPasses).to_owned();
     let facts = json!({
-        "cards": 1, "cards.shownIn": titles.len(), "hits.beforeAnswer": before,
+        "cards": cards, "cards.shownIn": titles.len(), "hits.beforeAnswer": before,
         "hits.afterAllow": services.hits("site.example"),
         "settlements": first.chat.host.permissions_snapshot().receipts.len() - decided, "records": lines_of(&passes),
     });
@@ -316,12 +321,14 @@ fn a_connection_that_belongs_to_no_step_is_asked_about_in_the_chat_the_user_look
     run.wait("the card", |rt| element(rt, &card("allow-once")).is_some());
     other.wait("the same card in the other chat", |rt| element(rt, &card("allow-once")).is_some());
     assert_eq!(services.hits("site.example"), 0, "nobody answered yet");
+    let of_the_step = chats.iter().map(|chat| all_held(chat).len()).max();
     press(&mut other.rt, &card("allow-once"));
     run.wait("its end in both chats", |rt| {
         element(rt, &card("allow-once")).is_none() && chats.iter().all(|chat| held(chat).is_none())
     });
     assert!(background.wait().unwrap().success(), "it was let through");
     let settled = run.chat.host.permissions_snapshot().receipts.len() - decided;
+    let of_site = services.hits("site.example");
 
     // Both chats go off the page: one window closes, and the other one is on a page without a chat.
     let host = run.chat.host.clone();
@@ -348,7 +355,7 @@ fn a_connection_that_belongs_to_no_step_is_asked_about_in_the_chat_the_user_look
     });
     assert!(has_ended && !end.borrow().unwrap().success(), "it was not let through");
     let facts = json!({
-        "cards": 1, "cards.shownIn": chats.len(), "settlements": settled, "hits.afterAllow": 1,
+        "cards": of_the_step, "cards.shownIn": chats.len(), "settlements": settled, "hits.afterAllow": of_site,
         "noChat.cards": cards.get(), "noChat.hits": services.hits("nobody.example"),
         "systemPrompts": keys.asked() - asked_the_system,
     });

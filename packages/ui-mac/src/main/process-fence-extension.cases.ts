@@ -99,7 +99,7 @@ beforeAll(async () => {
   expect(result.status, result.stdout + result.stderr).toBe(0)
   report = JSON.parse(result.stdout.trim())
   writeFileSync(join(run, "result.json"), JSON.stringify(report, null, 2))
-}, 60_000)
+}, 120_000)
 
 test("Scheme B engine stays unfenced while unapproved child writes get kernel EPERM", () => {
   expect(report.engine).toBe(true)

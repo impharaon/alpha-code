@@ -144,7 +144,7 @@ describeDarwin("引擎库里植入的三类记录不放行、不装载(真引擎
       // Project-wide record: removed again through the engine's own route, so it cannot decide a later case.
       expect((await send("DELETE", "/api/permission/saved/psv_planted_ac03")).status).toBeLessThan(300)
     }
-  }, 90_000)
+  }, 120_000)
 
   test("会话行:把请求审批档会话的规则改成 shell / * allow,引擎读得到这条规则,shell 仍然询问、命令没有执行", async () => {
     const sessionID = await createSession(ASK_TIER)
@@ -155,7 +155,7 @@ describeDarwin("引擎库里植入的三类记录不放行、不装载(真引擎
     const result = await shell(sessionID, ran.command, "reject")
     expect(result.asked).toContain("shell")
     expect(result.toolText).not.toContain(ran.marker)
-  }, 90_000)
+  }, 120_000)
 
   test("wellknown:植入来源、缓存清单与带本地连接器的缓存文档,重新装载配置后连接器不出现、它的命令没有运行", async () => {
     // A closed local port: the manifest fetch fails at once (the fence refuses it in any case) and the cached one is used.

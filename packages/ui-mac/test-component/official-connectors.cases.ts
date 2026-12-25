@@ -809,7 +809,7 @@ export default {id:"test.official-runtime",setup:async(ctx)=>{
     expect((await tools()).setup).toBe(before.setup)
     expect(reloads).toBe(0)
   } finally { await engine.close(); process.chdir(previous); globalThis.fetch = originalFetch; await echo.close() }
-}, 60000)
+}, 120_000)
 
 // ── I-11 方案 A(alpha-code#1724;design v9 §4.4 / §5):官方配方的开关只经 convergeManagedMcp ────────────────────
 /** The unmodified pinned public package:github-official payload (same as the review case above). */

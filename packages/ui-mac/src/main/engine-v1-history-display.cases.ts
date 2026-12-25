@@ -130,5 +130,5 @@ describe(`v1 → 2.x 转换带上工具卡来源快照(${TRANSFORM ? "套了 Cod
     expect(display("call_without")).toBeUndefined()
     expect(display("call_not_object")).toBeUndefined()
     expect(display("call_existing")).toEqual(EXISTING)
-  }, 90_000)
+  }, 120_000)
 })

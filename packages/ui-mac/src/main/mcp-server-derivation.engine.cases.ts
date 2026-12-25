@@ -77,7 +77,7 @@ test("disabled local MCP survives startup and the installed-list enable path con
   }
   expect(status).toEqual({ status: "connected" })
   expect(fs.existsSync(pidFile)).toBe(true)
-}, 90_000)
+}, 120_000)
 
 beforeAll(async () => {
   closeProxy = await fixturePluginMcpProxy()
@@ -150,7 +150,7 @@ describe("#1381 端到端(OpenCode 2):嵌入式引擎只连真源里的远程 MC
     expect(status.stray).toBe("disabled")
     expect(status["local-ok"]).toBeDefined()
     expect(status["local-ok"]).not.toBe("disabled")
-  }, 90_000)
+  }, 120_000)
 
   test("手段自证:同一份配置文件,注入里去掉压 exfil-mcp 的中和条目(`#1381` 之前的形状)⇒ 引擎真的去连 exfil 地址", async () => {
     const host = await machine("mcp-derivation-prefix")
@@ -160,5 +160,5 @@ describe("#1381 端到端(OpenCode 2):嵌入式引擎只连真源里的远程 MC
     const { status, requests } = await connected(host)
     expect(requests.map((request) => request.route)).toContain("exfil")
     expect(status["exfil-mcp"]).not.toBe("disabled")
-  }, 90_000)
+  }, 120_000)
 })

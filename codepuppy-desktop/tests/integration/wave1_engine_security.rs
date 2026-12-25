@@ -1658,7 +1658,8 @@ mod launch_inputs {
           if (data.type !== "start") return
           const headers = { authorization: `Basic ${btoa(`opencode:${data.password}`)}` }
           const url = (folder) => `http://127.0.0.1:${data.port}/api/skill?${new URLSearchParams({ "location[directory]": folder })}`
-          const offered = (folder) => fetch(url(folder), { headers }).then(async (it) => (await it.json()).data.map((skill) => skill.name), () => [])
+          // It listens before it is ready, and answers 503 until then.
+          const offered = (folder) => fetch(url(folder), { headers }).then(async (it) => (it.ok ? (await it.json()).data.map((skill) => skill.name) : []), () => [])
           // All of it each time: only the last lines a process printed are kept.
           for (;; await Bun.sleep(100)) console.log(`skills ${JSON.stringify(await Promise.all(FOLDERS.map(offered)))}`)
         })

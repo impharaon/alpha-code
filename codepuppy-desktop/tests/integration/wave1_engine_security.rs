@@ -1115,9 +1115,11 @@ mod approvals {
             poll_until(&host, "the card", |host| !pending(host).is_empty());
             refresh(&mut rt);
             press(&mut rt, &card(button));
-            for client in [first, engine.connect(&site)] {
-                let refused = refusal(client);
-                assert!(refused.starts_with("HTTP/1.1 403 ") && refused.contains("not a public address"), "{refused}");
+            for mut client in [first, engine.connect(&site)] {
+                let head = answer(&mut client);
+                assert!(head.starts_with("HTTP/1.1 403 "), "it leads to this computer: {head}");
+                let reason = refusal(client);
+                assert!(reason.contains("not a public address"), "{reason}");
             }
             assert!(engine.desk.held().is_empty(), "nobody can allow that");
         }

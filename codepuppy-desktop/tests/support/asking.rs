@@ -62,7 +62,7 @@ fn enters(machine: &Machine, chat: &mut Runtime<WindowShell>, account: &str) {
         fill(chat, "workspace/folder-input", machine.world.directory().as_str());
         press(chat, "workspace/open-folder");
     }
-    until_within(chat, ENGINE_PATIENCE, "the folder", |rt| offers(rt, "workspace/file", "notes.txt").is_some());
+    until_within(chat, ENGINE_PATIENCE, "the folder", |rt| element(rt, "workspace/files#notes.txt").is_some());
     go(chat, Surface::Conversation);
 }
 

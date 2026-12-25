@@ -1942,7 +1942,8 @@ fn an_engine_leaves_through_production_with_its_own_credential_and_the_user_is_a
 #[test]
 fn a_destination_allowed_before_a_data_clear_is_asked_about_again_after_it() {
     const ALWAYS: &str = "docs.example.test:443";
-    const ONCE: &str = "files.example.test:443";
+    // Allowed for good, a site is allowed with every name below it: this is another one.
+    const ONCE: &str = "files.elsewhere.test:443";
     let (root, outside) = (TempRoot::new("g6-sites", BuildChannel::Dev), Outside::new(CountingEngine::managed()));
     let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
     let dialer = Arc::new(ToTestServer { upstream, dialled: Mutex::default() });

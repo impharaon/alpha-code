@@ -1924,7 +1924,7 @@ impl PromptTransportPort for WatchedPrompts {
 
     fn call(&self, submission: &PromptSubmissionSnapshot, call: &SlashCall<'_>) -> PromptAdmission {
         // The engine names what a command makes.
-        let message = Some(&submission.message_id).filter(|_| call.kind != CallKind::Command);
+        let message = (call.kind != CallKind::Command).then_some(&submission.message_id);
         self.watch(submission, message, || self.connection.call(submission, call))
     }
 }

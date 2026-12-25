@@ -10,7 +10,6 @@ use codepuppy_ui::components::Toast;
 use codepuppy_workspace::LayoutChange::{self, ResizeSidebar};
 use codepuppy_workspace::{SidebarLayoutV1, ZoomStep};
 
-use super::workspace::store_app_state;
 use super::*;
 use crate::bindings::dialog::{ChatDialog, ChatQuestion};
 use crate::bindings::sidebar::{CHATS_SHOWN, chat_key};
@@ -297,21 +296,21 @@ impl HostCore {
     }
 
     /// Hands the changes of the arrangement to the lane that writes them; what it does not take is offered
-    /// again on the next poll.
+    /// again on the next poll. A failed write stays silent and is deferred inside [`AppStateFileStore`] until the
+    /// next successful save.
     fn write_arrangement(&mut self) {
         let is_due = self.shell.is_known && !self.shell.is_writing && !self.shell.unwritten.is_empty();
         if !is_due {
             return;
         }
         let (store, changes) = (self.shell.app_state.clone(), self.shell.unwritten.clone());
-        let write = move || {
-            for change in changes {
-                store_app_state(&store, &AppStateCommand::ChangeSidebar(change)).ok();
-            }
-            Box::new(|own: &mut Own<'_, ShellScope>, _, _: &mut Effects| {
+        let write = move || -> Settle<ShellScope> {
+            let commands: Vec<_> = changes.into_iter().map(AppStateCommand::ChangeSidebar).collect();
+            store.update_many_or_defer(&commands).ok();
+            Box::new(|own, _, _| {
                 own.is_writing = false;
                 None
-            }) as Settle<ShellScope>
+            })
         };
         let write = Job::on(LaneName::Host, write)
             .within(&[])

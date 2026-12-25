@@ -28,9 +28,9 @@ use codepuppy_engine::{KeepCause, LastGoodState, ProjectionOutcome};
 use codepuppy_settings::{CapabilityEdit, CapabilityEditError, CapabilityKey};
 use codepuppy_ui::components::Component;
 use codepuppy_ui::host::{Ime, Key, Mods};
-use codepuppy_ui::{ChoiceLabel, Node};
+use codepuppy_ui::{ChoiceLabel, Locale, Node};
 use codepuppy_workspace::{
-    AppStateCommand, ClearAbortReason, ClearError, ClearLevel, ClearPhase, ClearSubsystem, MemoryScope,
+    ClearAbortReason, ClearError, ClearLevel, ClearPhase, ClearSubsystem, InterfaceLanguage, MemoryScope,
 };
 use feature_conversation::COMPOSER;
 use feature_models::DRAFT_KEY;
@@ -361,14 +361,16 @@ fn app_state_applied_through_the_host_is_written_inside_the_data_root_and_read_a
     let composition = sealed_composition(&root);
     let gateway = Arc::new(ScriptedGateway::default());
     let host = start(&composition, &gateway, Extras::none());
-    assert!(!host.app_state().unwrap().state().onboarding_completed, "a first run");
-    host.apply_app_state(AppStateCommand::CompleteOnboarding).unwrap();
+    let window = host.open_window(Surface::Settings).window();
+    assert_eq!(host.app_state().unwrap().state().language, None, "a first run");
+    host.settings_action(window, SettingsAction::SetLanguage(Locale::ZhCn)).unwrap();
+    host.flush_background();
     let file = composition.layout.path(LayoutKey::App).to_path_buf();
     assert!(file.starts_with(&root.path) && file.is_file(), "{file:?}");
     drop(host);
 
     let restarted = start(&composition, &gateway, Extras::none());
-    assert!(restarted.app_state().unwrap().state().onboarding_completed);
+    assert_eq!(restarted.app_state().unwrap().state().language, Some(InterfaceLanguage::Chinese));
 }
 
 #[test]

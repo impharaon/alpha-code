@@ -242,6 +242,7 @@ impl EventProjector {
             "model.updated" | "provider.updated" | "integration.updated" | "models-dev.refreshed" => {
                 vec![EngineLiveNotification::ModelsChanged]
             }
+            "mcp.status.changed" => vec![EngineLiveNotification::ConnectorsChanged],
             "project.updated" => vec![EngineLiveNotification::ChatsChanged],
             _ => {
                 let Some(session_kind) = kind.strip_prefix("session.") else { return Vec::new() };

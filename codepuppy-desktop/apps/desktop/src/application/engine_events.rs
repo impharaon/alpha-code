@@ -565,6 +565,7 @@ impl HostCore {
                 self.workspace.service().folder_changed(&FolderChange { event, directory, file });
             }
             EngineLiveNotification::ModelsChanged => self.server.news.models.want(()),
+            EngineLiveNotification::ConnectorsChanged => self.connectors_changed(),
             EngineLiveNotification::ChatsChanged => self.server.chats_changed(),
             EngineLiveNotification::ChatRenamed { session, name } => self.chat_renamed(session, name),
             EngineLiveNotification::ChatGone { session, is_deleted } => self.chat_gone(session, is_deleted),

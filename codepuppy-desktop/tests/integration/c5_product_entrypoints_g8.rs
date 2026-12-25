@@ -65,6 +65,7 @@ use codepuppy_engine::sidecar_wire::{
     HostCodeRequestId,
 };
 use codepuppy_engine::{HostReply, ManagedLimits, ManagedNodeRuntime, ProjectionOutcome, SidecarInbound};
+use codepuppy_extensions::conversion::local::{LocalFile, convert};
 use codepuppy_extensions::standing::PackageRuntimeState;
 use codepuppy_extensions::supervisor::TripReason;
 use codepuppy_platform::web_surface::{EpochWipeReport, WalletOwner};
@@ -748,6 +749,46 @@ fn the_customization_entry_installs_signs_in_quarantines_and_removes() {
     assert_eq!(state_of(&host, &guard_id), Some(PackageRuntimeState::Active));
     assert!(element(&rt, "customization/detail-crashed").is_none());
     assert_eq!(host.job_error(id_of(&rt)), None);
+    world.nothing_left_this_computer();
+}
+
+/// A connector that drops out while its page is open is said to be broken there, and one that comes back to be ready:
+/// the engine tells that something changed, and nobody presses anything for it.
+#[test]
+fn a_connector_that_drops_out_changes_the_page_without_a_press() {
+    let world = World::new("g8-drops-out");
+    publish_catalog(&world.platform);
+    let host = world.start();
+    let mut rt = window(&host, Surface::Customization);
+    show_catalog(&mut rt);
+    // The test of another one starts the engine, which has the folder of the user open.
+    install_offered(&mut rt, "Audio and video", &pid("package:video"));
+    world.engine.offers_local("codepuppy-video");
+    world.engine.state().folders = vec![world.directory()];
+    choose_in(&mut rt, DETAIL_MENU, Message::CustomizationTestConnection);
+
+    let servers = json!({ "mcpServers": { "docs": { "type": "http", "url": "https://docs.example.test/mcp" } } });
+    let plugin = convert("/tmp/docs.json", LocalFile::Servers(servers)).unwrap();
+    let docs = pid(plugin.definition["id"].as_str().unwrap());
+    host.import_plugin(id_of(&rt), plugin, InstallScope::Global).unwrap();
+    until(&mut rt, "the question whether to install it", |rt| element(rt, "customization/consent:allow").is_some());
+    press(&mut rt, "customization/consent:allow");
+    open_installed(&mut rt, &docs);
+    let told = || world.engine.asked("PUT /api/experimental/mcp/docs") > 0;
+    until(&mut rt, "the engine to be told of it", |_| told() && !world.engine.state().streams.is_empty());
+
+    world.engine.state().breaks.insert("docs".to_owned(), "connect ECONNREFUSED 192.0.2.1:443");
+    for (status, says) in [
+        ("connected", Message::CustomizationWordReady),
+        ("failed", Message::CustomizationConnectorFailed),
+        ("connected", Message::CustomizationWordReady),
+    ] {
+        let mut engine = world.engine.state();
+        engine.connectors.insert("docs".to_owned(), status);
+        engine.publish("mcp.status.changed", &json!({ "server": "docs" }), "");
+        drop(engine);
+        until(&mut rt, says.key(), |rt| package_status(rt).as_deref() == Some(says.key()));
+    }
     world.nothing_left_this_computer();
 }
 

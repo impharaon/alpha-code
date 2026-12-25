@@ -141,6 +141,40 @@ fn the_page_shows_what_the_account_has_and_paid_for_and_saves_the_bills() {
     world.nothing_left_this_computer();
 }
 
+/// An amount held back while a chat runs is not money spent: it stays out of the summed column of the exported
+/// bills file, while its row says what it is.
+#[test]
+fn a_held_amount_is_not_in_the_summed_column_of_the_bills_file() {
+    let world = world("account-held-csv");
+    world.platform.state().ledger["transactions"]
+        .as_array_mut()
+        .unwrap()
+        .insert(0, line(10, "reservation_created", ("wallet", 40), 0, Some("model.invoke.chat")));
+    let host = world.start();
+    let mut rt = window(&host, Surface::Account);
+    sign_in(&world, &mut rt, "account/sign-in", "acct_a");
+
+    let place = world.folder.path.join("held.csv");
+    press(&mut rt, "account/bills-export");
+    refresh(&mut rt);
+    rt.resolve_file_dialog(Some(place.clone())).unwrap();
+    refresh(&mut rt);
+    until(&mut rt, "the file", |_| place.exists());
+    let saved = std::fs::read_to_string(&place).unwrap();
+    let lines: Vec<&str> = saved.trim_start_matches('\u{feff}').lines().collect();
+    assert_eq!(lines[0], "Time,What for,Kind,Amount,Unit");
+    assert_eq!(lines[1], "2026-12-22 12:00:00,Chat,Held (¥0.40),,CNY");
+    assert_eq!(lines[2], "2026-12-22 12:00:00,Chat,Usage,-12.5,CNY");
+    let cny_sum: f64 = lines[1..]
+        .iter()
+        .filter_map(|row| {
+            let cols: Vec<&str> = row.split(',').collect();
+            (cols[4] == "CNY" && !cols[3].is_empty()).then(|| cols[3].parse::<f64>().unwrap())
+        })
+        .sum();
+    assert_eq!(cny_sum, 187.2, "only settled/credited CNY rows sum up, never the held amount");
+}
+
 /// More lines than one page of the ledger holds: the costs of the seven days are the sum of all of them, however many
 /// pages they are on, and what lies before those days is not read. When the third (last) page is refused, no partial
 /// sum is shown on initial load, and a later refresh keeps the complete sum with an incomplete notice.

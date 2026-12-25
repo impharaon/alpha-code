@@ -242,7 +242,7 @@ fn amount(entry: &LedgerTransaction, locale: Locale) -> AmountView {
             (format!("{sign}{points_shown} {unit}"), points.saturating_mul(100), unit.to_owned(), points)
         }
     };
-    AmountView { shown, hundredths, unit, is_gain: !is_held && moved > 0 }
+    AmountView { shown, hundredths, unit, is_gain: !is_held && moved > 0, is_held }
 }
 
 /// What the menu of the picture shows of what the account service said last.

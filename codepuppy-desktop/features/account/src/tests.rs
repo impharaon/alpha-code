@@ -27,7 +27,13 @@ fn bill(at: i64, content: Message, kind: Option<Message>, shown: &str, hundredth
         full_time: format!("2026-12-{at} 09:30:05"),
         content,
         kind,
-        amount: AmountView { shown: shown.to_owned(), hundredths, unit: String::from("CNY"), is_gain: hundredths > 0 },
+        amount: AmountView {
+            shown: shown.to_owned(),
+            hundredths,
+            unit: String::from("CNY"),
+            is_gain: hundredths > 0,
+            is_held: false,
+        },
     }
 }
 
@@ -329,13 +335,17 @@ fn bills_are_saved_as_numbers_and_never_as_a_formula() {
     assert_eq!(asks(&props, "account/bills-export"), Some(FeatureAction::ExportBills { epoch: EPOCH }));
     let AccountViewState::SignedIn(shown) = &props.state else { panic!("signed in") };
     let Loaded::Ready(bills) = &shown.bills else { panic!("there are bills") };
+    let mut held = bill(22, Message::AccountSpendChat, Some(Message::LedgerHeld), "¥0.40", 40);
+    held.amount.is_held = true;
+    held.amount.is_gain = false;
     let mut allowance = bill(22, Message::AccountSpendChat, Some(Message::LedgerAllowanceUsed), "−8 额度", -800);
     allowance.amount.unit = String::from("额度");
-    let mixed = [bills[0].clone(), allowance, bills[1].clone()];
+    let mixed = [held, bills[0].clone(), allowance, bills[1].clone()];
     let file = bills_file(&mixed, &I18nCatalog::new(Locale::ZhCn));
     let lines: Vec<&str> = file.trim_start_matches('\u{feff}').lines().collect();
     let expected = [
         "时间,内容,类型,金额,单位",
+        "2026-12-22 09:30:05,对话,预扣冻结 (¥0.40),,CNY",
         "2026-12-22 09:30:05,对话,用量结算,-0.45,CNY",
         "2026-12-22 09:30:05,对话,额度使用,-8,额度",
         "2026-12-21 09:30:05,充值,—,1000,CNY",

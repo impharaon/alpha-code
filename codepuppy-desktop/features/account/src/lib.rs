@@ -112,6 +112,8 @@ pub struct AmountView {
     pub unit: String,
     /// Money or allowance the account got.
     pub is_gain: bool,
+    /// Held back while work runs: neither spent nor credited, so left out of the summed column of the exported file.
+    pub is_held: bool,
 }
 
 /// One line of the bills.
@@ -343,8 +345,18 @@ fn bills(found: &[BillView]) -> Node {
 pub fn bills_file(found: &[BillView], catalog: &I18nCatalog) -> String {
     let words = |message: Message| CsvField::Words(catalog.text(message).to_owned());
     let rows = found.iter().map(|bill| {
-        let kind = bill.kind.map_or_else(|| CsvField::Words(NO_KIND.to_owned()), words);
-        let amount = CsvField::Number(hundredths(bill.amount.hundredths));
+        let (kind, amount) = if bill.amount.is_held {
+            let label = bill.kind.unwrap_or(Message::LedgerHeld);
+            (
+                CsvField::Words(format!("{} ({})", catalog.text(label), bill.amount.shown)),
+                CsvField::Words(String::new()),
+            )
+        } else {
+            (
+                bill.kind.map_or_else(|| CsvField::Words(NO_KIND.to_owned()), words),
+                CsvField::Number(hundredths(bill.amount.hundredths)),
+            )
+        };
         let unit = CsvField::Words(bill.amount.unit.clone());
         vec![CsvField::Words(bill.full_time.clone()), words(bill.content), kind, amount, unit]
     });

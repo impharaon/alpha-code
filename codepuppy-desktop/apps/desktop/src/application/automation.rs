@@ -3707,6 +3707,8 @@ mod tests {
         let (window, _rt) = open(&host);
         rest(&host);
         assert_ne!(host.chat(window).map(|chat| chat.directory), Some(project.clone()));
+        // Those the windows went to are open as well.
+        world.inbox().opened.lock().unwrap().clear();
         world.clock.advance_millis(HOUR);
         drive(&host, "its run", runs_now);
         assert_eq!(world.inbox().counts(), (1, 1, 1));
@@ -3722,6 +3724,41 @@ mod tests {
         world.inbox().says.lock().unwrap().push_back(EngineLiveNotification::Connected);
         rest(&host);
         assert_eq!(*world.inbox().taken_back.lock().unwrap(), ["frm_1"]);
+    }
+
+    /// Whoever opens the chat of a run goes to its project by their own hand, so whatever works for them writes there
+    /// from then on (`child-process-write-fence` BR-03), also where they had closed the project everywhere.
+    #[test]
+    fn the_chat_of_a_run_opens_in_its_project_which_is_the_users_from_then_on() {
+        let world = World::new("chat-of-a-run");
+        let host = world.start();
+        let (window, mut rt) = open(&host);
+        let project = open_folder(&host, window, "cp-automation-project-of-a-chat");
+        host.set_surface(window, Surface::Automations);
+        type_into(&mut rt, SENTENCE, "每小时 summarise");
+        press(&mut rt, "automation/new-create");
+        drive(&host, "the task", |host| !tasks(host).is_empty());
+        host.workspace_action(window, WorkspaceAction::CloseWorkspace).unwrap();
+        rest(&host);
+        drop((rt, host));
+
+        let host = world.start();
+        let (window, mut rt) = open(&host);
+        world.clock.advance_millis(HOUR);
+        drive(&host, "its run", runs_now);
+        world.inbox().finish(&only_run(&host), completed());
+        world.pass(FOLLOW_EVERY);
+        drive(&host, "the end", has_ended);
+        rest(&host);
+        assert_ne!(host.chat(window).map(|chat| chat.directory), Some(project.clone()));
+        // The run had it opened for itself.
+        world.inbox().opened.lock().unwrap().clear();
+        choose(&mut rt, "automation/run-0-menu", 0);
+        drive(&host, "the chat", |host| host.chat(window).is_some_and(|chat| chat.directory == project));
+        rest(&host);
+        assert_eq!(host.chat(window).unwrap().session, Some(only_run(&host).staged.session_id));
+        let opened = world.inbox().opened.lock().unwrap().clone();
+        assert!(opened.iter().any(|(folder, _)| folder == project.as_str()), "{opened:?}");
     }
 
     /// A run is not sent while it is open whether it may write in its project. One the engine will not open

@@ -554,6 +554,28 @@ fn nothing_is_written_when_only_reading(run: &mut Run) {
     run.follow("read only", None, "call_shell");
 }
 
+/// What the user opened is theirs to have changed: in the automatic tier a file is written there and a program
+/// writes there, nobody is asked and the engine is the one that ran before.
+fn the_project_is_written(run: &mut Run, step: &str, call: &str) {
+    let (before, engine) = (run.tier(), run.connection().generation());
+    run.choose_tier(PermissionTier::Auto);
+    let project = run.machine.world.folder.path.clone();
+    let (written, touched) = (project.join(format!("{call}.md")), project.join(format!("{call}.txt")));
+    let write = json!({ "path": written, "content": "hello\n" });
+    run.asks_for("change the project", ("call_written", "write", write), "answer to a written file");
+    run.answered("answer to a written file");
+    assert_eq!(std::fs::read_to_string(&written).unwrap_or_else(|error| panic!("{error}: {}", run.told())), "hello\n");
+    let shell = json!({ "command": format!("touch {call}.txt"), "description": "touch it" });
+    run.asks_for("and with a program", (call, "shell", shell), "answer to a touched file");
+    run.answered("answer to a touched file");
+    assert!(touched.exists(), "{}", run.told());
+    run.follow(step, None, call);
+    assert_eq!(run.connection().generation(), engine, "it is the engine that ran before");
+    if before == Some(Message::permission_tier(PermissionTier::Ask).key()) {
+        run.choose_tier(PermissionTier::Ask);
+    }
+}
+
 /// The first prompt that is asked about takes a file along. The model asks for a command, which waits for
 /// the user: allowed once, it runs once.
 fn a_prompt_with_a_file(run: &mut Run) {
@@ -1206,6 +1228,7 @@ fn the_first_start(machine: &Machine, shared: &Shared) {
     an_account_and_models(&mut run);
     a_project_is_opened_and_looked_at(&mut run);
     nothing_is_written_when_only_reading(&mut run);
+    the_project_is_written(&mut run, "a change in the project", "call_touched");
     a_prompt_with_a_file(&mut run);
     a_command_is_allowed_for_good(&mut run);
     secrets_are_masked_in_every_tier(&mut run);
@@ -1298,6 +1321,7 @@ fn the_next_start(machine: &Machine, shared: &Shared) {
     let now = run.prompts();
     assert_eq!((now.len(), &now[..prompts.len()]), (prompts.len() + 1, prompts.as_slice()), "one prompt more");
     run.follow("a prompt after the restart", None, "call_later");
+    the_project_is_written(&mut run, "a change after the restart", "call_touched_later");
 
     let input = json!({ "command": "echo t22-new", "description": "something new" });
     run.asks_for("something new", ("call_new", "shell", input), "answer to something new");
@@ -1440,18 +1464,19 @@ fn the_world_around(name: &str) -> [Value; 2] {
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
     let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
     let folder = TempRoot::new("t22", BuildChannel::Dev);
-    for part in ["data", "project"] {
-        std::fs::create_dir_all(folder.path.join(part)).unwrap();
-    }
+    std::fs::create_dir_all(folder.path.join("data")).unwrap();
     let place = folder.path.canonicalize().unwrap();
-    // The temporary folders of a computer are open to every program: this one is not.
-    let outside = TempRoot::under(Path::new("/Users/Shared"), "t22-outside", BuildChannel::Dev);
-    std::fs::create_dir_all(&outside.path).unwrap();
-    let project = place.join("project");
+    // The temporary folders of a computer are open to every program: these are not, no more than the user's.
+    let [outside, project] = ["t22-outside", "t22-project"].map(|name| {
+        let root = TempRoot::under(Path::new("/Users/Shared"), name, BuildChannel::Dev);
+        std::fs::create_dir_all(&root.path).unwrap();
+        root
+    });
+    let worked_in = project.path.canonicalize().unwrap();
     for (file, content) in
         [("notes.txt", b"the notes say friday\n".as_slice()), ("chart.png", PICTURE), ("contract.docx", DOCUMENT)]
     {
-        write(&project.join(file), content);
+        write(&worked_in.join(file), content);
     }
 
     let (install, source) = engine_of(&place);
@@ -1461,7 +1486,7 @@ fn the_world_around(name: &str) -> [Value; 2] {
     let far_end = FarEnd::start(&place.join("far-end"), runtime_of(&install), &gateway, &[LAB.0, DEEPSEEK.0]);
     let mut shared = Shared {
         data_root: place.join("data"),
-        project,
+        project: worked_in.clone(),
         outside: outside.path.canonicalize().unwrap(),
         key_file: place.join("key-store"),
         platform: platform.url.clone(),
@@ -1487,7 +1512,8 @@ fn the_world_around(name: &str) -> [Value; 2] {
     platform.state().catalog.insert(".well-known/opencode".into(), planted.into_bytes());
 
     trace("engine", &json!({ "source": source, "entry": install.entry }));
-    let before = opencode_folders(&place);
+    let made = || [&place, &worked_in].map(|folder| opencode_folders(folder));
+    let before = made();
     let ends = [1, 2].map(|phase| {
         let end = started(name, &shared, phase, &far_end.certificate);
         assert_eq!(processes_of(&install), Vec::<String>::new(), "after start {phase}");
@@ -1497,7 +1523,7 @@ fn the_world_around(name: &str) -> [Value; 2] {
         assert_ne!(ends[0][id], ends[1][id], "{id}");
     }
     assert_ne!(ends[0]["desktopPid"], json!(std::process::id()));
-    assert_eq!(opencode_folders(&place), before, "nobody made a folder of settings");
+    assert_eq!(made(), before, "nobody made a folder of settings");
     ends
 }
 

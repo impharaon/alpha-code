@@ -80,7 +80,8 @@ use codepuppy_session::{
 use codepuppy_settings::runtimes::RuntimesPort;
 use codepuppy_storage::chats::{ChatsDatabase, EngineMigrations};
 use codepuppy_storage::{
-    ExtensionRuntimeSnapshotStore, PolicyJsonStores, read_raw, relative_path, resolve_data_layout, write_durable,
+    ExtensionRuntimeSnapshotStore, PolicyJsonStores, ProjectsFileStore, read_raw, relative_path, resolve_data_layout,
+    write_durable,
 };
 use codepuppy_ui::system::show_screen_access;
 use serde::Serialize;
@@ -1086,6 +1087,7 @@ pub struct ManagedEngineActivator {
     /// What its engines write the chats into.
     chats: ChatsDatabase,
     policy: PolicyJsonStores,
+    projects: ProjectsFileStore,
     user_config: EngineConfigFiles,
     /// What the engines read first of all.
     instructions: PerceptionFiles,
@@ -1127,7 +1129,7 @@ struct Plan {
 /// What the fence of one engine is compiled from, now and whenever the user opens another folder.
 struct FenceInputs {
     layout: ResolvedDataLayout,
-    /// The folders its account had opened for good as it started.
+    /// The folders its account had opened for good as it started, and the projects of the user.
     folders: Vec<CanonicalDirectory>,
     prepared: Prepared,
     /// The one way to the network.
@@ -1190,13 +1192,7 @@ impl LiveFence {
         if !wanted.iter().all(|directory| writes.writable.contains(directory)) {
             return DirectoryOpened::Refused;
         }
-        let is_open = |fence: &WriteFence| {
-            let within = |directory: &CanonicalDirectory, root: &CanonicalDirectory| {
-                Path::new(directory.as_str()).starts_with(root.as_str())
-            };
-            wanted.iter().all(|directory| fence.writable.iter().any(|root| within(directory, root)))
-        };
-        if lock(in_force).as_ref().is_some_and(is_open) {
+        if is_open(wanted, in_force) {
             return DirectoryOpened::Opened;
         }
         // Each attempt has a number of its own, so that a late answer to one says nothing about the next.
@@ -1214,6 +1210,16 @@ impl LiveFence {
             RevisionDelivery::Unanswered | RevisionDelivery::NotDelivered => DirectoryOpened::Unconfirmed,
         }
     }
+}
+
+/// Whether the fence `in_force` has every one of `wanted` open.
+fn is_open(wanted: &[CanonicalDirectory], in_force: &Mutex<Option<WriteFence>>) -> bool {
+    let within = |directory: &CanonicalDirectory, root: &CanonicalDirectory| {
+        Path::new(directory.as_str()).starts_with(root.as_str())
+    };
+    let is_open =
+        |fence: &WriteFence| wanted.iter().all(|directory| fence.writable.iter().any(|root| within(directory, root)));
+    lock(in_force).as_ref().is_some_and(is_open)
 }
 
 #[derive(Default)]
@@ -1561,6 +1567,7 @@ impl ManagedEngineActivator {
             storage: resolve_engine_storage(&layout, roots, None)?,
             chats: database_of(&layout, roots)?,
             policy: PolicyJsonStores::new(&layout, Arc::new(PlatformWriteHardening)),
+            projects: ProjectsFileStore::new(&layout, Arc::new(PlatformWriteHardening)),
             user_config: EngineConfigFiles::new(&layout, Arc::new(PlatformWriteHardening))?,
             instructions: PerceptionFiles::new(&layout, Arc::new(PlatformWriteHardening))?,
             files: Self::files(&config.install, &layout, None),
@@ -1771,7 +1778,7 @@ impl ManagedEngineActivator {
         let account = sources.policy_account(start.account_epoch);
         let fence = (host_target() == HostTarget::MacOs).then(|| FenceInputs {
             layout: self.layout.clone(),
-            folders: self.policy.folders_of(&account),
+            folders: [self.policy.folders_of(&account), self.projects.folders()].concat(),
             prepared: prepared.clone(),
             proxy_port,
         });
@@ -1984,6 +1991,13 @@ impl EngineLivePort for LiveConnection {
         fence.open(directories, &self.known.fence, |revision| {
             self.process.revise_fence(revision).map_or(RevisionDelivery::NotDelivered, |pushed| pushed.wait(limit))
         })
+    }
+
+    fn open_project(&self, project: &CanonicalDirectory, limit: Duration) {
+        // The extension is what changes the fence of an engine that runs.
+        if self.extension_active() && !is_open(std::slice::from_ref(project), &self.known.fence) {
+            self.open_directory(project, limit);
+        }
     }
 
     fn push_credentials(&self, limit: Duration) -> RevisionDelivery {

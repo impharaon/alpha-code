@@ -157,6 +157,11 @@ impl WorkspaceRegistry {
         Snapshot { open: open.map(|entry| entry.open.clone()).collect() }
     }
 
+    /// Whether a window is attached to `workspace`, shown or parked.
+    pub fn is_attached(&self, workspace: &WorkspaceId) -> bool {
+        self.entries.iter().any(|entry| entry.open.id == *workspace)
+    }
+
     /// Whether an open workspace holds `lease`.
     pub fn holds(&self, lease: LeaseId) -> bool {
         self.entries.iter().any(|entry| entry.open.terminals.iter().any(|held| held.lease_id == lease))

@@ -55,7 +55,7 @@ impl PtySupervisor for Programs {
     }
 
     fn write(&self, _: PtySessionHandle, input: &[u8]) -> Result<(), PtyError> {
-        if let Some(error) = self.write_error.lock().unwrap().clone() {
+        if let Some(error) = *self.write_error.lock().unwrap() {
             return Err(error);
         }
         let capacity = self.input_capacity.load(Ordering::SeqCst);

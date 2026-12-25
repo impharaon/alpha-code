@@ -401,7 +401,8 @@
         "codepuppy-desktop/apps/desktop/src/application/system/broken/tests.rs::a_page_that_goes_on_failing_leaves_a_way_out",
         "codepuppy-desktop/apps/desktop/src/application/system/broken/tests.rs::a_rail_that_fails_leaves_the_page_beside_it_alone",
         "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::every_failure_is_said_in_its_window_and_the_next_press_can_succeed",
-        "codepuppy-desktop/tests/scenarios/engine_on_demand.rs::an_engine_process_that_dies_is_replaced_when_something_needs_it_and_not_before"
+        "codepuppy-desktop/tests/scenarios/engine_on_demand.rs::an_engine_process_that_dies_is_replaced_when_something_needs_it_and_not_before",
+        "codepuppy-desktop/tests/scenarios/engine_lost.rs::an_engine_that_keeps_failing_is_given_up_and_a_press_brings_it_back"
       ],
       "provenBy": "codepuppy-desktop/apps/desktop/src/application/system/broken/tests.rs::a_page_that_fails_says_so_in_its_place_and_can_be_drawn_again",
       "evidenceLevel": "③",
@@ -2411,7 +2412,7 @@
       "provenBy": "codepuppy-desktop/tests/scenarios/engine_on_demand.rs::an_engine_process_that_dies_is_replaced_when_something_needs_it_and_not_before",
       "evidenceLevel": "③",
       "status": "partial-with-gap",
-      "gap": "没有重启应用的菜单项。引擎退出后会在下次需要时重新启动，应用要用户自己退出再打开。"
+      "gap": "没有重启应用的菜单项。引擎意外退出后，屏幕上的对话还要用它时会自动重新启动，其余情况在下次需要时启动；应用要用户自己退出再打开。"
     },
     {
       "id": "view.reload",
@@ -2785,6 +2786,8 @@
       "verificationTests": [
         "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::every_failure_is_said_in_its_window_and_the_next_press_can_succeed",
         "codepuppy-desktop/tests/scenarios/engine_on_demand.rs::an_engine_process_that_dies_is_replaced_when_something_needs_it_and_not_before",
+        "codepuppy-desktop/tests/scenarios/conversation_engine.rs::an_engine_that_is_gone_in_a_turn_is_replaced_and_the_chat_goes_on",
+        "codepuppy-desktop/tests/scenarios/engine_lost.rs::a_turn_its_engine_ended_in_is_named_without_a_press_and_the_next_message_goes_on",
         "codepuppy-desktop/crates/codepuppy-engine/src/managed/tests.rs::an_engine_that_crashes_is_reported_and_its_connection_closed"
       ],
       "provenBy": "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::every_failure_is_said_in_its_window_and_the_next_press_can_succeed",

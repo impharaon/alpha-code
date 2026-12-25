@@ -12,8 +12,8 @@ use crate::prompt::PromptOrigin;
 use crate::service::{SessionService, SubmitOutcome};
 use crate::timeline::{
     AttachmentPart, EventSeq, ExecutionStatus, HistoryExecution, HistoryMessage, HistoryPart, HistorySnapshot,
-    LiveEvent, LiveOutcome, MessageRole, PartContent, PartPayload, ResolvedAnchor, ScrollAnchor, TextPart,
-    TimelineEvent, ViewportKey,
+    LiveEvent, LiveOutcome, MessageRole, PartContent, PartPayload, ReasoningPart, ResolvedAnchor, ScrollAnchor,
+    TextPart, TimelineEvent, ViewportKey,
 };
 use crate::{AttachmentRef, Command, DomainError, ReconcileOutcome};
 
@@ -261,6 +261,62 @@ fn stale_generation_and_out_of_order_events_are_dropped() {
     assert_eq!(ids_of(&sessions, "ses_1"), ["msg_u0"]);
     assert_eq!(timeline.status(), &ExecutionStatus::Running { turn_id: None });
     assert_eq!(timeline.generation(), Some(generation(2)));
+}
+
+/// The engine stores a text once it is whole, so another one has nothing of what was written as the first one ended.
+#[test]
+fn what_was_written_of_an_answer_stays_when_its_engine_is_gone() {
+    let mut sessions = SessionService::new();
+    seed(&mut sessions);
+    let s = || session("ses_1");
+    let (thought, answer) = ("msg_a1:reasoning:0", "msg_a1:text:0");
+    let reasoning = |summary: &str| PartPayload::Reasoning(ReasoningPart { summary: summary.to_owned() });
+    let delta = |part: &str, delta: &str| TimelineEvent::TextDelta {
+        message_id: mid("msg_a1"),
+        part_id: pid(part),
+        delta: delta.to_owned(),
+    };
+    let events = [
+        TimelineEvent::ExecutionStarted { turn_id: None },
+        TimelineEvent::MessageStarted { message_id: mid("msg_a1"), role: MessageRole::Assistant, turn_id: None },
+        TimelineEvent::PartUpserted { message_id: mid("msg_a1"), part_id: pid(thought), part: reasoning("") },
+        delta(thought, "先看表格"),
+        delta(answer, "周报共"),
+    ];
+    for (seq, event) in (4..).zip(events) {
+        assert_eq!(sessions.apply_live_event(s(), live(1, seq, event)), LiveOutcome::Applied);
+    }
+    let shown = |sessions: &SessionService| {
+        let timeline = sessions.snapshot().timeline(&s()).unwrap();
+        let parts = timeline.message(&mid("msg_a1")).unwrap().parts.iter();
+        let texts = parts.map(|part| match &part.content {
+            PartContent::Text(part) => part.text.clone(),
+            PartContent::Reasoning(part) => part.summary.clone(),
+            other => panic!("{other:?}"),
+        });
+        (texts.collect::<Vec<_>>(), timeline.status().clone())
+    };
+
+    sessions.apply(Command::StreamDisconnected).unwrap();
+    sessions.apply(Command::StreamReconnected { generation: generation(2) }).unwrap();
+    // The places are there and empty at first. As the next turn begins the engine leaves them out.
+    let places = vec![HistoryPart { id: pid(thought), payload: reasoning("") }, text(answer, "")];
+    for (seq, parts) in [(0, places), (7, Vec::new())] {
+        let messages = vec![message("msg_u0", MessageRole::User, vec![text("prt_u0", "你好")])];
+        let cut = message("msg_a1", MessageRole::Assistant, parts);
+        let snapshot = history(2, seq, [messages, vec![cut]].concat(), HistoryExecution::CutOff);
+        sessions.apply_history(s(), snapshot).unwrap();
+        let kept = [String::from("先看表格"), String::from("周报共")];
+        assert_eq!(shown(&sessions), (kept.to_vec(), ExecutionStatus::CutOff));
+    }
+
+    // What the engine did store counts, and the next turn is another one.
+    let whole = message("msg_a1", MessageRole::Assistant, vec![text(answer, "周报共三个部分")]);
+    sessions.apply_history(s(), history(2, 9, vec![whole], HistoryExecution::CutOff)).unwrap();
+    assert_eq!(text_of(&sessions, "ses_1", "msg_a1", answer), "周报共三个部分");
+    let started = TimelineEvent::ExecutionStarted { turn_id: None };
+    assert_eq!(sessions.apply_live_event(s(), live(2, 10, started)), LiveOutcome::Applied);
+    assert_eq!(shown(&sessions).1, ExecutionStatus::Running { turn_id: None });
 }
 
 #[test]

@@ -1562,6 +1562,14 @@ messages! {
         zh: "对话读取失败，重新打开这个对话会再读一次",
         en: "Couldn’t load this conversation. Open it again to read it once more."
     }
+    ConversationCutOff = "conversation.cut-off" {
+        zh: "这一轮已中断，发条消息就能接着做",
+        en: "This turn was cut off. Send a message to go on."
+    }
+    ConversationOutOfReach = "conversation.out-of-reach" {
+        zh: "本地引擎没能恢复，对话都还在，可以再试一次",
+        en: "The local engine didn’t come back. Your chats are still there; try again."
+    }
     ConversationSessionsUnread = "conversation.sessions.unread" {
         zh: "历史对话读取失败，重新打开列表会再读一次",
         en: "Couldn’t load your past chats. Open the list again to read them once more."

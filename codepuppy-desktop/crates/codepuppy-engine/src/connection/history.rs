@@ -21,7 +21,7 @@ use super::EngineConnectionHandle;
 use crate::client::wire::lock;
 use crate::client::{EngineRequest, ExchangeFailure};
 use crate::ports::RUN_METADATA_KEY;
-use crate::session_shapes::{checkpoint, last_prompt, project_history, queued_prompt, text, writes_of};
+use crate::session_shapes::{checkpoint, end_calls, last_prompt, project_history, queued_prompt, text, writes_of};
 use crate::sse::{EngineApproval, EngineElicitation};
 
 /// Entries read per request; the engine allows no more messages.
@@ -225,7 +225,7 @@ fn read_all_messages(connection: &EngineConnectionHandle, session: &SessionId) -
 }
 
 /// What the engine keeps about a session besides its messages.
-fn read_info(connection: &EngineConnectionHandle, session: &SessionId) -> Result<Value, EngineReadError> {
+pub(crate) fn read_info(connection: &EngineConnectionHandle, session: &SessionId) -> Result<Value, EngineReadError> {
     let mut answer = read(connection, &EngineRequest::get(&["api", "session", session.as_str()]))?;
     answer.get_mut("data").map(Value::take).ok_or(EngineReadError::Malformed)
 }
@@ -311,6 +311,21 @@ fn listed_chat(connection: &EngineConnectionHandle, info: &Value) -> Option<List
     })
 }
 
+/// When the turn began that `info` of a session knows no end of.
+fn open_turn(info: &Value) -> Option<u64> {
+    let at = |moment: &str| info.get("time")?.get(moment)?.as_u64();
+    at("busy").filter(|began| at("idle").is_none_or(|ended| *began > ended))
+}
+
+/// Whether the last turn of `session` ended with an engine that is gone: `info` knows no end of it, and this engine
+/// does not run it. An engine notes the end of a turn before it calls the session inactive, so one that ended or
+/// began while this was read is told apart by a second look.
+pub(crate) fn was_cut_off(connection: &EngineConnectionHandle, session: &SessionId, info: &Value) -> bool {
+    let Some(began) = open_turn(info) else { return false };
+    matches!(read_active(connection, session), Ok(false))
+        && read_info(connection, session).is_ok_and(|info| open_turn(&info) == Some(began))
+}
+
 pub(super) fn fetch(
     connection: &EngineConnectionHandle,
     session: &SessionId,
@@ -318,7 +333,7 @@ pub(super) fn fetch(
     let seq = lock(connection.projector()).seq();
     let running = read_active(connection, session)?;
     let inbox = read_inbox(connection, session)?;
-    let stored = read_all_messages(connection, session)?;
+    let mut stored = read_all_messages(connection, session)?;
     let last = last_prompt(&stored, &inbox);
     // What the messages do not say the session does. Unread, it is unknown, and the history stays good.
     let info = last.as_ref().and_then(|_| read_info(connection, session).ok());
@@ -331,6 +346,10 @@ pub(super) fn fetch(
         };
         Some(LastAgent { message_id, agent })
     });
+    let is_cut_off = !running && info.as_ref().is_some_and(|info| was_cut_off(connection, session, info));
+    if is_cut_off {
+        end_calls(&mut stored);
+    }
 
     let mut projector = lock(connection.projector());
     let (messages, turns) = project_history(&stored, projector.displays());
@@ -343,7 +362,13 @@ pub(super) fn fetch(
         .filter_map(|item| queued_prompt(text(item, "id")?, item))
         .filter(|item| !delivered(item.id.as_str()))
         .collect();
-    let execution = if running { HistoryExecution::Running { turn_id } } else { HistoryExecution::Idle };
+    let execution = if running {
+        HistoryExecution::Running { turn_id }
+    } else if is_cut_off {
+        HistoryExecution::CutOff
+    } else {
+        HistoryExecution::Idle
+    };
     let generation = connection.generation();
     Ok(HistorySnapshot { generation, seq, messages, execution, inbox, checkpoint, last_agent, last_model })
 }

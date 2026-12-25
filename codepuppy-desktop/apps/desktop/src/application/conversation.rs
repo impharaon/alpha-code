@@ -225,6 +225,12 @@ impl ConversationScope {
         DraftKey { session: session.or_else(|| asked.session.clone()), ..asked.clone() }
     }
 
+    /// Whether an engine is taken to run a turn of any chat.
+    pub(super) fn runs_a_turn(&self) -> bool {
+        let mut chats = self.session.snapshot().timelines.values();
+        chats.any(|chat| matches!(chat.status(), ExecutionStatus::Running { .. } | ExecutionStatus::Stopping))
+    }
+
     /// Whether the chat `session` began here and the engine did not get it yet: it does with the first message it
     /// takes there.
     fn is_yet_to_begin(&self, session: &SessionId) -> bool {
@@ -694,7 +700,7 @@ impl HostCore {
         let timeline = self.conversation.snapshot().timelines.get(&session);
         match timeline.map(SessionTimeline::status) {
             Some(ExecutionStatus::Running { .. }) => self.follow_turn(&session, TurnChange::Started(generation)),
-            Some(ExecutionStatus::Idle) => {
+            Some(ExecutionStatus::Idle | ExecutionStatus::CutOff) => {
                 self.follow_turn(&session, TurnChange::Ended(generation));
                 self.archive_turns(&session);
             }
@@ -970,6 +976,9 @@ impl HostCore {
             Some(true) => props.submission = feature_conversation::SubmissionState::Follows,
             Some(false) => props.submission = feature_conversation::SubmissionState::Held,
             None => {}
+        }
+        if let feature_conversation::ExecutionView::Disconnected { pending_reconcile } = &mut props.execution {
+            *pending_reconcile &= !session.is_some_and(|session| self.server.is_out_of_reach(session));
         }
         props.choosing_tier = part.choosing_tier;
         props.os_sandbox = codepuppy_platform::host_target() == codepuppy_platform::HostTarget::MacOs;
@@ -1296,6 +1305,12 @@ impl DesktopHost {
                 let session = core.chat_session(window).ok_or(HostError::NoChatSession)?;
                 core.kernel.redraw();
                 return core.send_control(Some(window), EngineControl::CancelQueued { session, item });
+            }
+            ConversationAction::ReadAgain => {
+                let mut core = self.core.borrow_mut();
+                let session = core.chat_session(window).ok_or(HostError::NoChatSession)?;
+                core.kernel.redraw();
+                return core.open_history(window, &session);
             }
             ConversationAction::EditMessage(message) => return self.edit_message(window, &message),
             ConversationAction::UndoEdit => return self.undo_edit(window),

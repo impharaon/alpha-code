@@ -83,10 +83,13 @@ fn stop_is_idempotent_and_late_frames_of_the_stopped_turn_do_not_restart_it() {
     let late = TimelineEvent::ExecutionStarted { turn_id: Some(turn()) };
     assert_eq!(sessions.apply_live_event(session("ses_1"), live(1, 6, late)), LiveOutcome::DroppedOutOfOrder);
     assert_eq!(status(&sessions), ExecutionStatus::Idle);
-    // The next turn still runs.
+    // The next turn still runs, until its engine ends.
     let next = TimelineEvent::ExecutionStarted { turn_id: Some(TurnId::new("turn_10").unwrap()) };
     sessions.apply_live_event(session("ses_1"), live(1, 8, next));
     assert!(matches!(status(&sessions), ExecutionStatus::Running { .. }));
+    sessions.apply_live_event(session("ses_1"), live(1, 9, TimelineEvent::ExecutionCutOff));
+    assert_eq!(status(&sessions), ExecutionStatus::CutOff);
+    assert_eq!(sessions.apply(stop), Err(DomainError::Dock(DockRefusal::NotRunning)));
 }
 
 #[test]

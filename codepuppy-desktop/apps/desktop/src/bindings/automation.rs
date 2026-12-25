@@ -751,6 +751,9 @@ fn result_label(run: &RunRecord, locale: Locale) -> Option<String> {
                 said("到点时引擎没有准备好，这次没有运行", "The engine wasn’t ready when this was due, so nothing ran")
             }
             RunFailureReason::TooLong => said("超过了单次最长运行时间", "It took longer than one run may"),
+            RunFailureReason::EngineGone => {
+                said("引擎中途退出，这次没有做完", "The engine ended halfway, so this run wasn’t finished")
+            }
             RunFailureReason::BlockedByModeration => said("内容未通过安全审核", "The content was blocked"),
             RunFailureReason::UnsandboxedRefused => Some(unsandboxed_note(locale).to_owned()),
             RunFailureReason::EngineRefused

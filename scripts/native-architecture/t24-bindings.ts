@@ -1108,7 +1108,7 @@ export const CALLBACKS: Record<string, Binding> = {
         'until(&mut rt, "the turn", |_| world.engine.prompts_of("try this") == 1);',
       ],
     },
-    seen: ["LazyEngine", "AlreadyExited"],
+    seen: ["LazyEngine", "AlreadyExited", "CUT_OFF"],
     published: /^app:child-process-gone$/,
   },
   "renderer-process-gone": {

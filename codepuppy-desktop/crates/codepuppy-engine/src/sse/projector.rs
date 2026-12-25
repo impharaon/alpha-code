@@ -408,10 +408,11 @@ impl SessionState {
                 Some(events)
             }
             "execution.interrupted" => {
-                // After a shutdown the engine resumes the same turn.
-                if text(data, "reason") != Some("shutdown") {
-                    self.turns.idle();
+                // The turn is not over for an engine that is shut down: whoever goes on with it goes on with the same.
+                if text(data, "reason") == Some("shutdown") {
+                    return Some(vec![TimelineEvent::ExecutionCutOff]);
                 }
+                self.turns.idle();
                 Some(vec![TimelineEvent::ExecutionInterrupted])
             }
 

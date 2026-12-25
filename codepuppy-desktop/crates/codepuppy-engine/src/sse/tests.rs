@@ -352,7 +352,9 @@ fn the_first_delivered_prompt_names_the_running_turn_and_a_steered_one_joins_it(
         timeline.status()
     );
     let interrupted = event("evt_i", "session.execution.interrupted", json!({ "reason": "shutdown" }));
-    projector.project(&interrupted);
+    let ended = projector.project(&interrupted);
+    let [EngineLiveNotification::SessionEvent { event: cut_off, .. }] = ended.as_slice() else { panic!("{ended:?}") };
+    assert_eq!(cut_off.event, TimelineEvent::ExecutionCutOff, "the engine ends before the turn does");
     let resumed = projector.project(&event("evt_r", "session.execution.started", json!({})));
     let [EngineLiveNotification::SessionEvent { event, .. }] = resumed.as_slice() else { panic!("{resumed:?}") };
     assert!(

@@ -110,6 +110,8 @@ pub(super) struct EngineNews {
     /// The windows that opened a session whose history has not arrived yet, with what each was told
     /// about a read that failed.
     opened: BTreeMap<SessionId, BTreeMap<WindowId, Option<HostError>>>,
+    /// The sessions an engine that is gone left open: nobody knows what they are at until another one says so.
+    left_open: BTreeSet<SessionId>,
     /// The list of the projects and chats is due, it is read now, or the last try to read it failed. Something
     /// may have changed since a read began, so it is due again while one is under way.
     chats_wanted: bool,
@@ -212,8 +214,22 @@ impl ServerScope {
 
     /// Whether the history of `session` is on its way, or the engine that has it starts.
     pub(super) fn is_history_due(&self, session: &SessionId) -> bool {
+        self.is_asked_for(session) || (self.news.left_open.contains(session) && !self.stays_down())
+    }
+
+    fn is_asked_for(&self, session: &SessionId) -> bool {
         let news = &self.news;
         news.starting.contains(session) || [&news.wanted, &news.reading].into_iter().any(|due| due.contains(session))
+    }
+
+    fn stays_down(&self) -> bool {
+        self.engine.as_ref().is_some_and(|engine| engine.stays_down())
+    }
+
+    /// Whether the history of `session` waits for an engine that does not come any more unless somebody presses
+    /// for one.
+    pub(super) fn is_out_of_reach(&self, session: &SessionId) -> bool {
+        self.stays_down() && self.news.left_open.contains(session) && !self.is_asked_for(session)
     }
 
     /// Whether the projects and chats are on their way.
@@ -239,7 +255,7 @@ impl ServerScope {
     /// Something of `session` ended that may have asked for something: the engine says which of the requests in
     /// `shown` still wait, for it does not say that one was dropped.
     pub(super) fn requests_are_due(&mut self, session: &SessionId, shown: &ApprovalsView) {
-        if !shown.asked_by_engine(session).is_empty() {
+        if !shown.asked_by_engine(Some(session)).is_empty() {
             self.news.wanted.insert(session.clone());
         }
     }
@@ -272,7 +288,7 @@ impl HostCore {
                 // way there may have asked it as well: only the engine knows that.
                 let timeline = self.conversation.snapshot().timeline(&session);
                 if !timeline.is_some_and(SessionTimeline::is_running) {
-                    for request in self.approvals.view().asked_by_engine(&session) {
+                    for request in self.approvals.view().asked_by_engine(Some(&session)) {
                         self.approval_over(request);
                     }
                 }
@@ -377,6 +393,7 @@ impl HostCore {
         self.follow_warm_up(&engine);
         self.take_over_engine();
         self.follow_events(&engine);
+        self.follow_loss(&engine);
         self.report_viewed_folders(&engine);
         (self.kernel.generation, self.windows.changes()) != before
     }
@@ -384,18 +401,45 @@ impl HostCore {
     /// Takes over the generation of the engine that runs now, once, with what it registered.
     pub(super) fn take_over_engine(&mut self) {
         let running = self.server.engine.as_ref().and_then(|engine| engine.running_generation());
-        if running == self.server.registered {
+        let Some(generation) = running else { return };
+        if self.server.registered.replace(generation) == running {
             return;
         }
-        self.server.registered = running;
-        if let Some(generation) = running {
+        self.kernel.redraw();
+        self.server.news.engine_replaced();
+        self.advance_engine_generation(generation);
+        self.server.registrations += 1;
+        self.engine_registered();
+        self.server.chats_changed();
+        self.workspace.service().views_unknown();
+    }
+
+    /// Once the engine is gone nothing it ran goes on, however it ended, and nobody waits for what it asked. Another
+    /// one is brought back while a window shows a chat that was left open. One that was let go of when nothing ran
+    /// any more leaves none.
+    fn follow_loss(&mut self, engine: &Arc<LazyEngine>) {
+        // One that ended before it was heard of here is the last one just as well.
+        let is_lost = engine.take_loss().is_some_and(|lost| lost >= self.server.generation);
+        let is_gone = engine.running_generation().is_none() && self.server.registered.take().is_some();
+        if is_lost || is_gone && self.conversation.runs_a_turn() {
+            self.stream_changed(codepuppy_session::Command::StreamDisconnected);
+            let news = &mut self.server.news;
+            let opened = news.opened.keys().cloned();
+            news.left_open.extend(std::mem::take(&mut news.wanted).into_iter().chain(opened));
+            for request in self.approvals.view().asked_by_engine(None) {
+                self.approval_over(request);
+            }
+            let questions: Vec<_> = self.server.news.questions.keys().cloned().collect();
+            questions.into_iter().for_each(|id| self.question_over(id));
+            self.tell_desk();
+        }
+        let mut shown = self.windows.values().filter_map(|state| state.chat.as_ref()?.session.as_ref());
+        let is_missed =
+            shown.any(|session| self.server.news.left_open.contains(session)) && !self.data_clear.is_running();
+        let stayed_down = engine.stays_down();
+        engine.bring_back(is_missed);
+        if engine.stays_down() != stayed_down {
             self.kernel.redraw();
-            self.server.news.engine_replaced();
-            self.advance_engine_generation(generation);
-            self.server.registrations += 1;
-            self.engine_registered();
-            self.server.chats_changed();
-            self.workspace.service().views_unknown();
         }
     }
 
@@ -464,7 +508,10 @@ impl HostCore {
                 // Those of a run nobody attends are taken back, whether or not a window shows its project.
                 let runs = self.server.engine.as_ref().map(|engine| engine.unattended_folders(generation));
                 let due = asked.into_iter().chain(open).chain(runs.into_iter().flatten());
-                self.server.news.questions_wanted.extend(due);
+                let news = &mut self.server.news;
+                news.questions_wanted.extend(due);
+                // Also one of which no timeline is here yet.
+                news.wanted.extend(news.left_open.iter().cloned());
             }
             EngineLiveNotification::Disconnected { .. }
             | EngineLiveNotification::GapDetected { .. }
@@ -540,7 +587,7 @@ impl HostCore {
             let (engine, asked) = (Arc::clone(engine), session.clone());
             let unread = session.clone();
             // One that is asked while the engine is read may not be in what it says.
-            let known = self.approvals.view().asked_by_engine(&session);
+            let known = self.approvals.view().asked_by_engine(Some(&session));
             let read = move || -> Settle<ServerScope> {
                 let read = engine.read_session(&asked, generation).map(Box::new);
                 Box::new(move |own, standing, effects| {
@@ -713,6 +760,10 @@ impl HostCore {
         let Some(SessionRead { history, approvals }) = read else {
             return self.history_unread(&session, ControlFailure::EngineOffline.into());
         };
+        if !matches!(history, Err(EngineReadError::Unavailable(_) | EngineReadError::Opening)) {
+            // Whatever it said, another engine would say the same.
+            self.server.news.left_open.remove(&session);
+        }
         // It is there, and this build could not make a conversation of it.
         let unread = || HostError::OperationRefused(codepuppy_ui::Message::ConversationUnread);
         let merged = match history {
@@ -762,6 +813,7 @@ impl HostCore {
 
     /// No window waits any more for what it opened, nor shows that it could not be read.
     pub(super) fn nothing_is_awaited(&mut self) {
+        self.server.news.left_open.clear();
         for (window, told) in std::mem::take(&mut self.server.news.opened).into_values().flatten() {
             self.windows.take_back(window, told);
         }
@@ -1074,7 +1126,9 @@ impl TurnChange {
     pub(super) const fn of(event: &LiveEvent) -> Option<Self> {
         match event.event {
             TimelineEvent::ExecutionStarted { .. } => Some(Self::Started(event.generation)),
-            TimelineEvent::ExecutionIdle | TimelineEvent::ExecutionInterrupted => Some(Self::Ended(event.generation)),
+            TimelineEvent::ExecutionIdle | TimelineEvent::ExecutionInterrupted | TimelineEvent::ExecutionCutOff => {
+                Some(Self::Ended(event.generation))
+            }
             _ => None,
         }
     }

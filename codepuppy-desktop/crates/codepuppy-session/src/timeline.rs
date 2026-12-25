@@ -162,6 +162,8 @@ pub struct TimelineMessage {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExecutionStatus {
     Idle,
+    /// Nothing runs, and the last turn has no end: its engine was gone before it was done.
+    CutOff,
     Running {
         turn_id: Option<TurnId>,
     },
@@ -203,6 +205,8 @@ pub enum TimelineEvent {
     },
     ExecutionIdle,
     ExecutionInterrupted,
+    /// The engine ends, and the turn with it before it was done.
+    ExecutionCutOff,
     Inbox(InboxEvent),
     /// The chat goes on from before `message_id` with its next prompt, or from its end again.
     CheckpointMoved {
@@ -240,7 +244,11 @@ pub struct HistoryMessage {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HistoryExecution {
     Idle,
-    Running { turn_id: Option<TurnId> },
+    /// It ran none, and the last one has no end: its engine was gone before it was done.
+    CutOff,
+    Running {
+        turn_id: Option<TurnId>,
+    },
 }
 
 /// The engine's history of one session as of `seq` in `generation`.
@@ -558,8 +566,10 @@ impl SessionTimeline {
             match self.messages.place(&local.id) {
                 Some(place) => {
                     self.messages.edit(place, |message| {
+                        let is_answer = message.role == MessageRole::Assistant;
                         for part in local.parts {
-                            keep_local_part(&mut message.parts, part, same_generation, floor);
+                            let is_begun = is_answer && has_words(&part.content);
+                            keep_local_part(&mut message.parts, part, is_begun, same_generation, floor);
                         }
                     });
                 }
@@ -581,6 +591,7 @@ impl SessionTimeline {
         } else {
             let reported = match snapshot.execution {
                 HistoryExecution::Idle => ExecutionStatus::Idle,
+                HistoryExecution::CutOff => ExecutionStatus::CutOff,
                 HistoryExecution::Running { turn_id } => ExecutionStatus::Running { turn_id },
             };
             self.reported_status = reported.clone();
@@ -771,12 +782,9 @@ impl SessionTimeline {
             }
             TimelineEvent::ExecutionStarted { turn_id } => self.set_status(seq, ExecutionStatus::Running { turn_id }),
             TimelineEvent::ExecutionIdle | TimelineEvent::ExecutionInterrupted => {
-                let outcome = self.set_status(seq, ExecutionStatus::Idle);
-                if outcome == LiveOutcome::Applied {
-                    self.dock.settle_idle();
-                }
-                outcome
+                self.end_turn(seq, ExecutionStatus::Idle)
             }
+            TimelineEvent::ExecutionCutOff => self.end_turn(seq, ExecutionStatus::CutOff),
             TimelineEvent::CheckpointMoved { message_id } => self.move_checkpoint(seq, message_id),
             TimelineEvent::HistoryCut { message_id } => {
                 let outcome = self.move_checkpoint(seq, None);
@@ -814,6 +822,15 @@ impl SessionTimeline {
         }
         (self.checkpoint, self.checkpoint_seq) = (to, Some(seq));
         LiveOutcome::Applied
+    }
+
+    /// The turn does not run any more, which `status` says how.
+    fn end_turn(&mut self, seq: EventSeq, status: ExecutionStatus) -> LiveOutcome {
+        let outcome = self.set_status(seq, status);
+        if outcome == LiveOutcome::Applied {
+            self.dock.settle_idle();
+        }
+        outcome
     }
 
     fn set_status(&mut self, seq: EventSeq, status: ExecutionStatus) -> LiveOutcome {
@@ -876,9 +893,26 @@ fn upsert_part(parts: &mut Vec<TimelinePart>, part: TimelinePart) {
     }
 }
 
+/// Whether something was written of the text `content` is.
+fn has_words(content: &PartContent) -> bool {
+    match content {
+        PartContent::Text(part) => !part.text.trim().is_empty(),
+        PartContent::Reasoning(part) => !part.summary.trim().is_empty(),
+        _ => false,
+    }
+}
+
 /// A part the timeline had before a snapshot. Newer than the snapshot in the same generation, it
 /// wins; otherwise the snapshot's version stays, except that a tool card keeps its first provenance.
-fn keep_local_part(parts: &mut Vec<TimelinePart>, local: TimelinePart, same_generation: bool, floor: EventSeq) {
+/// The engine stores nothing of a text of an answer before it is whole, so what `is_begun` of one it
+/// ended in is known here only, and stays.
+fn keep_local_part(
+    parts: &mut Vec<TimelinePart>,
+    local: TimelinePart,
+    is_begun: bool,
+    same_generation: bool,
+    floor: EventSeq,
+) {
     let newer = same_generation && local.seq > floor;
     match parts.iter_mut().find(|part| part.id == local.id) {
         Some(snapshot) => match (&mut snapshot.content, local.content) {
@@ -895,9 +929,11 @@ fn keep_local_part(parts: &mut Vec<TimelinePart>, local: TimelinePart, same_gene
                 *slot = content;
                 snapshot.seq = local.seq;
             }
+            (slot, content) if is_begun && !has_words(slot) => *slot = content,
             _ => {}
         },
         None if newer => parts.push(local),
+        None if is_begun => parts.push(TimelinePart { seq: floor, ..local }),
         None => {}
     }
 }

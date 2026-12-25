@@ -1,7 +1,8 @@
 //! Scenario (§6.10, §6.14): a chat in a real window over the engine of this repository. What is written
 //! while an answer is on its way waits for its end or steers it, an answer is stopped, and a message of
-//! before is edited and sent again. The chat is measured, summed up and written into a file. What the model is
-//! told decides: nothing in the host is replaced for it.
+//! before is edited and sent again. The chat is measured, summed up and written into a file. An engine that is gone
+//! in the middle of a turn is replaced and the chat goes on. What the model is told decides: nothing in the host is
+//! replaced for it.
 #![cfg(target_os = "macos")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -20,13 +21,16 @@ mod support;
 #[path = "../support/wave2.rs"]
 mod wave2;
 
+use std::process::Command;
+use std::sync::Arc;
 use std::time::Instant;
 
 use candidate::*;
-use codepuppy_contracts::entities::SessionId;
+use codepuppy_contracts::entities::{EnginePurpose, SessionId};
 use codepuppy_contracts::layout::LayoutKey;
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
+use codepuppy_desktop::composition::managed_engine::ManagedEngineActivator;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_session::timeline::ExecutionStatus;
 use codepuppy_ui::components::StatusMark;
@@ -34,8 +38,8 @@ use codepuppy_ui::host::{Env, Runtime};
 use codepuppy_ui::{Message, action_list_key};
 use entrypoints::*;
 use feature_conversation::{
-    ATTACH, ATTACHMENT_INPUT, COMPACT, COMPOSER, CONTEXT_BUTTON, CONTEXT_GROUPS, CONTEXT_SOURCES, EXPORT_MARKDOWN,
-    EXPORTED, HELD, INFO_BUTTON, INFO_FIGURES, OFFERS_MARKED, REVERTED, STOP, TIER_BUTTON, UNDO_EDIT,
+    ATTACH, ATTACHMENT_INPUT, COMPACT, COMPOSER, CONTEXT_BUTTON, CONTEXT_GROUPS, CONTEXT_SOURCES, CUT_OFF,
+    EXPORT_MARKDOWN, EXPORTED, HELD, INFO_BUTTON, INFO_FIGURES, OFFERS_MARKED, REVERTED, STOP, TIER_BUTTON, UNDO_EDIT,
 };
 use feature_customization::{BUILTIN_SAVE_KEY, BUILTIN_TEXT_KEY};
 use production::poll_until;
@@ -55,14 +59,15 @@ fn told(machine: &Machine) -> Vec<Vec<String>> {
 struct Run<'a> {
     machine: &'a Machine,
     host: DesktopHost,
+    engine: Arc<ManagedEngineActivator>,
     rt: Runtime<WindowShell>,
 }
 
 impl<'a> Run<'a> {
     fn start(machine: &'a Machine) -> Self {
-        let (host, _) = machine.start();
+        let (host, engine) = machine.start();
         let rt = opened(host.open_window(Surface::Conversation).headless(VIEWPORT, Env::new(false, 2.0)));
-        Self { machine, host, rt }
+        Self { machine, host, engine, rt }
     }
 
     /// Signs in, picks a model and opens the folder: what a user does before the first message.
@@ -125,6 +130,26 @@ impl<'a> Run<'a> {
 
     fn queued(&self) -> Vec<String> {
         entries(&self.rt, QUEUE)
+    }
+
+    /// Ends the engine as a crash does, and returns its process.
+    fn kills_its_engine(&self) -> u32 {
+        let process = self.engine.process(EnginePurpose::Interactive).unwrap().pid();
+        assert!(Command::new("/bin/kill").args(["-9", &process.to_string()]).status().unwrap().success());
+        process
+    }
+
+    /// The engine is gone, and nobody presses anything until the chat says what became of its turn.
+    fn loses_its_engine(&mut self) {
+        let process = self.kills_its_engine();
+        let clock = Arc::clone(&self.machine.world.clock);
+        self.wait("what became of the turn", |rt| {
+            clock.advance_millis(10);
+            node(rt, CUT_OFF).is_some()
+        });
+        assert!(node(&self.rt, STOP).is_none() && node(&self.rt, "conversation/syncing").is_none());
+        assert!(element(&self.rt, WINDOW_ERROR_KEY).is_none());
+        assert_ne!(self.engine.process(EnginePurpose::Interactive).unwrap().pid(), process);
     }
 
     /// Ends the application and with it its engine.
@@ -527,5 +552,84 @@ fn a_chat_is_measured_summed_up_and_written_into_a_file() {
     let begin = "## 用户\n\nfriday\n\n## 助手\n\nthe report\n\n";
     assert!(written.contains(begin) && written.ends_with("## 助手\n\nthe slides\n"), "{written}");
     assert!(element(&run.rt, WINDOW_ERROR_KEY).is_none());
+    run.quits();
+}
+
+/// HC-04, HC-05, RT-10: whatever its turn was at, the engine that is gone is replaced without a press. What was
+/// written stays, a command that ran is over, a card nobody waits for any more goes, and what waited in the queue
+/// goes out with the next message. The model is told each message once.
+#[test]
+fn an_engine_that_is_gone_in_a_turn_is_replaced_and_the_chat_goes_on() {
+    let machine = machine("chat-lost");
+    let mut run = Run::start(&machine);
+    run.begins();
+    run.asks("the plan", "first");
+
+    let held = run.is_answered("a long story", "once upon");
+    run.send("later", "conversation/send-queue");
+    run.wait("the queue", |rt| !entries(rt, QUEUE).is_empty());
+    run.loses_its_engine();
+    drop(held);
+    assert_eq!(rows(&run.rt), ["the plan", "first", "a long story", "once upon"]);
+    assert_eq!((run.queued(), told(&machine).len()), (vec![String::from("later")], 2));
+    machine.gateway.says_next("second");
+    machine.gateway.says_next("third");
+    run.send("what now", SEND);
+    run.ends_with("third");
+    let shown = ["the plan", "first", "a long story", "once upon", "later", "second", "what now", "third"];
+    assert_eq!(rows(&run.rt), shown);
+    assert!(node(&run.rt, CUT_OFF).is_none());
+    let users = ["the plan", "a long story", "later", "what now"];
+    assert_eq!(told(&machine)[2..], [users[..3].to_vec(), users.to_vec()]);
+
+    // A command that runs, and one that waits to be allowed.
+    let calls = [("sleep 45; echo done", "conversation/tier-auto"), ("rm notes.txt", "conversation/tier-ask")];
+    for (at, (command, tier)) in calls.into_iter().enumerate() {
+        press(&mut run.rt, TIER_BUTTON);
+        press(&mut run.rt, tier);
+        let input = serde_json::json!({ "command": command, "description": "of the test" });
+        machine.gateway.calls_next(&format!("call_{at}"), "shell", &input);
+        let before = told(&machine).len();
+        run.send(command, SEND);
+        run.wait("the command", |rt| {
+            let asks = element(rt, &card("allow-once")).is_some();
+            told(&machine).len() > before && asks == (at == 1) && drawn(rt).iter().any(|(_, text)| text == "shell")
+        });
+        run.loses_its_engine();
+        assert!(element(&run.rt, &card("allow-once")).is_none(), "{command}");
+        run.asks("go on", &format!("after {command}"));
+        assert_eq!(told(&machine).len(), before + 2, "{command}");
+    }
+    assert!(std::path::Path::new(machine.world.directory().as_str()).join("notes.txt").exists());
+    run.quits();
+}
+
+/// The same of an automation: its run is over once the engine is, says so, and is not started a second time.
+#[test]
+fn a_run_of_an_automation_ends_with_its_engine_and_says_so() {
+    let machine = machine("run-lost");
+    let mut run = Run::start(&machine);
+    run.begins();
+    go(&mut run.rt, Surface::Automations);
+    fill(&mut run.rt, "automation/sentence", "每天 9 点汇总周报");
+    press(&mut run.rt, "automation/new-create");
+    run.wait("the automation", |rt| automation_row(rt, "汇总周报").is_some());
+    show_automation(&mut run.rt, "汇总周报");
+    let held = machine.gateway.holds_next();
+    press(&mut run.rt, "automation/run-now");
+    run.wait("the model is asked", |_| told(&machine).len() == 1);
+    held.say("once upon");
+    run.kills_its_engine();
+    drop(held);
+    let clock = Arc::clone(&machine.world.clock);
+    run.wait("the end of the run", |rt| {
+        clock.advance_millis(10);
+        host_of(rt).poll_automation_schedule();
+        runs_of(host_of(rt))[0].phase.is_terminal()
+    });
+    refresh(&mut run.rt);
+    let result = text_of(&run.rt, "automation/run-0-result");
+    assert_eq!(result, "The engine ended halfway, so this run wasn’t finished");
+    assert_eq!((runs_of(&run.host).len(), told(&machine).len()), (1, 1));
     run.quits();
 }

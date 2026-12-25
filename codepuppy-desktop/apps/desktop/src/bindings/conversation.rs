@@ -363,7 +363,9 @@ pub fn props(
     };
     if let Some(timeline) = id.as_ref().and_then(|id| session.timeline(id)) {
         props.execution = match timeline.status() {
-            ExecutionStatus::Idle => ExecutionView::Idle,
+            // A chat that was taken back says itself how it goes on.
+            ExecutionStatus::CutOff if timeline.checkpoint().is_none() => ExecutionView::CutOff,
+            ExecutionStatus::Idle | ExecutionStatus::CutOff => ExecutionView::Idle,
             ExecutionStatus::Running { .. } => ExecutionView::Running,
             ExecutionStatus::Stopping => ExecutionView::Stopping,
             ExecutionStatus::Disconnected { pending_reconcile } => {

@@ -208,6 +208,29 @@ fn a_message_that_waits_for_the_engine_says_so_and_can_be_taken_back() {
     assert_eq!(intent_action(&emptied, stop), Some(FeatureAction::Stop), "also with nothing left in the composer");
 }
 
+/// A turn that was cut off, and an engine that does not come back, are said with what to do next.
+#[test]
+fn a_chat_without_its_engine_says_how_it_goes_on() {
+    let state = |execution| ViewProps { execution, ..ViewProps::new(None) };
+    let (send, again) = (UiIntent::Command("conversation.send"), UiIntent::Command("conversation.read-again"));
+    let cut_off = ViewProps { draft: String::from("hi"), ..state(ExecutionView::CutOff) };
+    let mut rt = runtime(&cut_off, Locale::ZhCn);
+    assert_eq!(element(&rt, CUT_OFF).label.as_deref(), Some("这一轮已中断，发条消息就能接着做"));
+    assert_eq!(press(&mut rt, "conversation/send"), Some(send));
+    assert_eq!(intent_action(&cut_off, send), Some(FeatureAction::Send));
+    assert!(view(&cut_off).find(STOP).is_none() && view(&cut_off).find(READ_AGAIN).is_none());
+
+    // While another one is still tried there is nothing to press.
+    let tried = state(ExecutionView::Disconnected { pending_reconcile: true });
+    assert!(view(&tried).find("conversation/syncing").is_some() && view(&tried).find(READ_AGAIN).is_none());
+    let given_up = state(ExecutionView::Disconnected { pending_reconcile: false });
+    let mut rt = runtime(&given_up, Locale::ZhCn);
+    assert_eq!(element(&rt, OUT_OF_REACH).label.as_deref(), Some("本地引擎没能恢复，对话都还在，可以再试一次"));
+    assert!(view(&given_up).find("conversation/syncing").is_none());
+    assert_eq!(press(&mut rt, READ_AGAIN), Some(again));
+    assert_eq!(intent_action(&given_up, again), Some(FeatureAction::ReadAgain));
+}
+
 #[test]
 fn the_timeline_is_a_virtual_list_with_provenance_and_risk_badges() {
     let props = busy_with_approval();

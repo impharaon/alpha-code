@@ -296,6 +296,17 @@ fn tool_part(tool: &Value, displays: &ToolDisplays) -> Option<HistoryPart> {
     part(tool_part_id(&id), payload)
 }
 
+/// The calls in `messages` nobody works on any more are over. The engine itself says so only as the next turn begins
+/// (`settleStaleToolCalls` in `core/src/session/runner/llm.ts`).
+pub(crate) fn end_calls(messages: &mut [Value]) {
+    let content = messages.iter_mut().filter_map(|message| message.get_mut("content")?.as_array_mut());
+    for status in content.flatten().filter_map(|item| item.pointer_mut("/state/status")) {
+        if matches!(status.as_str(), Some("streaming" | "running")) {
+            *status = Value::from("error");
+        }
+    }
+}
+
 fn assistant_parts(id: &str, message: &Value, displays: &ToolDisplays) -> Vec<HistoryPart> {
     let content = message.get("content").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
     // A part still being written is stored empty; its text follows on the live stream.

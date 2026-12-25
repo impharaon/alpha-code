@@ -67,6 +67,12 @@ const DOCK: &str = "conversation/dock";
 pub const HELD: &str = "conversation/held";
 /// The button that ends the running answer, or takes a message back that still waits.
 pub const STOP: &str = "conversation/stop";
+/// Says that the last turn was cut off.
+pub const CUT_OFF: &str = "conversation/cut-off";
+/// Says that the engine did not come back, with the button that asks for the chat once more.
+pub const OUT_OF_REACH: &str = "conversation/out-of-reach";
+pub const READ_AGAIN: &str = "conversation/read-again";
+const READ_AGAIN_COMMAND: &str = "conversation.read-again";
 const REVERTED_BAR: &str = "conversation/reverted-bar";
 /// Says that the chat goes on from before one of its messages.
 pub const REVERTED: &str = "conversation/reverted";
@@ -149,10 +155,12 @@ pub enum SubmissionState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExecutionView {
     Idle,
+    /// The last turn was not done when its engine was gone. Nothing goes on with it by itself.
+    CutOff,
     Running,
     /// A stop was requested and the turn has not ended yet.
     Stopping,
-    /// The event stream is down; `pending_reconcile` while its history is being read again.
+    /// The event stream is down; `pending_reconcile` while its history is read again without a press.
     Disconnected {
         pending_reconcile: bool,
     },
@@ -592,6 +600,8 @@ pub enum FeatureAction {
     Stop,
     /// Check read-only whether the last send was accepted.
     ReconcileNow,
+    /// Ask for the history of the chat once more.
+    ReadAgain,
     SteerQueued(InboxItemId),
     /// Withdraw a queued follow-up before it is delivered.
     CancelQueued(InboxItemId),
@@ -1144,7 +1154,19 @@ pub fn view(props: &ViewProps) -> Node {
         ExecutionView::Disconnected { pending_reconcile: true } => {
             children.push(Node::Notice { key: "conversation/syncing", message: Message::CommonLoading.key() });
         }
-        ExecutionView::Idle | ExecutionView::Stopping | ExecutionView::Disconnected { pending_reconcile: false } => {}
+        ExecutionView::Disconnected { pending_reconcile: false } => {
+            children.push(Node::Alert { key: OUT_OF_REACH, message: Message::ConversationOutOfReach.key() });
+            children.push(Node::Button {
+                key: READ_AGAIN,
+                message: Message::ShellRetry.key(),
+                command: READ_AGAIN_COMMAND,
+                enabled: true,
+            });
+        }
+        ExecutionView::CutOff => {
+            children.push(Node::Notice { key: CUT_OFF, message: Message::ConversationCutOff.key() });
+        }
+        ExecutionView::Idle | ExecutionView::Stopping => {}
     }
     if !props.queued.is_empty() {
         children.push(Node::ActionList {
@@ -1218,6 +1240,7 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
             let detail = props.context.as_ref()?.detail.as_ref()?;
             detail.can_compact.then_some(FeatureAction::Compact)
         }
+        UiIntent::Command(READ_AGAIN_COMMAND) => Some(FeatureAction::ReadAgain),
         UiIntent::Command(INFO_COMMAND) => props.session.as_ref().map(|_| FeatureAction::ToggleInfo),
         UiIntent::Command(EXPORT_MARKDOWN_COMMAND) => can_export(props).then_some(FeatureAction::ExportMarkdown),
         UiIntent::Command(EXPORT_JSON_COMMAND) => can_export(props).then_some(FeatureAction::ExportJson),

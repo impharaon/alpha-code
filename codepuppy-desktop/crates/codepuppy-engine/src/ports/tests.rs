@@ -1129,6 +1129,29 @@ fn a_run_ends_with_what_it_left_in_the_background_and_not_at_its_first_idle_mark
     assert_eq!(external(&server).probe(&staged()), StagedProbe::Unreachable { cause: AmbiguousCause::Transport });
 }
 
+/// `Info.time` of `packages/schema/src/session.ts`: when the last turn began, and when the last one ended that did.
+#[test]
+fn a_run_whose_engine_was_gone_before_its_end_was_cut_off() {
+    let probe = |time: Value, runs| {
+        let messages = vec![prompt_message(), json!({ "id": "msg_2", "type": "assistant", "content": [] })];
+        let engine = holding(None, messages, runs);
+        let server = LoopbackServer::start(move |request| match request.target.as_str() {
+            "/api/session/ses_1" => Reply::Json(200, json!({ "data": { "id": "ses_1", "time": time } })),
+            _ => engine(request),
+        });
+        external(&server).probe(&staged())
+    };
+    let turn = TurnId::new("msg_1").unwrap();
+    let cut_off = StagedProbe::Finished { turn: turn.clone(), outcome: TurnOutcome::CutOff };
+    assert_eq!(probe(json!({ "busy": 5 }), StillRuns::default()), cut_off);
+    assert_eq!(probe(json!({ "idle": 4, "busy": 5 }), StillRuns::default()), cut_off, "an older turn ended");
+    let running = StagedProbe::Running { turn };
+    for runs in [StillRuns { session: true, job: false }, StillRuns { session: false, job: true }] {
+        assert_eq!(probe(json!({ "busy": 5 }), runs), running);
+    }
+    assert_eq!(probe(json!({ "busy": 5, "idle": 6 }), StillRuns::default()), running, "its end is told a moment later");
+}
+
 #[test]
 fn a_stopped_run_waits_for_nothing_it_left_in_the_background() {
     let idle = json!({ "id": "msg_2", "type": "idle", "outcome": "interrupted" });

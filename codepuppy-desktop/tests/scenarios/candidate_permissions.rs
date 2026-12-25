@@ -1,6 +1,6 @@
-//! Scenario (EP-04, EP-11) over the engine of the packaged application, which runs in its own fence
-//! (`tests/support/candidate.rs`): one question about several folders, and what an account allowed once another
-//! one signs in. Nothing is replaced for it but the model.
+//! Scenario (EP-04, EP-09, EP-11) over the engine of the packaged application, which runs in its own fence
+//! (`tests/support/candidate.rs`): one question about several folders, what an account allowed once another one signs
+//! in, and what only the proxy of the user leads to. Nothing is replaced for it but the model.
 #![cfg(target_os = "macos")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -12,6 +12,8 @@ mod candidate;
 mod entrypoints;
 #[path = "../support/wave1.rs"]
 mod fixtures;
+#[path = "../support/home.rs"]
+mod home;
 #[path = "../support/packages.rs"]
 mod packages;
 #[path = "../support/production.rs"]
@@ -21,7 +23,10 @@ mod support;
 #[path = "../support/wave2.rs"]
 mod wave2;
 
+use std::io::{BufRead, BufReader, Write};
+use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use asking::*;
 use codepuppy_contracts::layout::BuildChannel;
@@ -178,5 +183,101 @@ fn what_an_account_allowed_counts_for_no_other_and_no_longer_than_it_is_listed()
     let (asked, _) = run.runs("still-taken-back", FIRST, &["allow-once"]);
     assert_eq!(asked.len(), 1);
     assert!(!project.join("written-for-nobody").exists(), "nobody ever allowed it");
+    run.quits();
+}
+
+/// A name nobody can look up: only the proxy of the user knows where it leads.
+const INTRANET: &str = "wiki.only-by-proxy.test";
+const PAGE: &str = "the page of the intranet";
+
+/// Hands each connection to a port of this computer to `serve`, on a thread of its own. Returns the port.
+fn listens(serve: impl Fn(TcpStream) + Clone + Send + 'static) -> u16 {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let serve = serve.clone();
+            std::thread::spawn(move || serve(stream));
+        }
+    });
+    port
+}
+
+/// The head of the request that comes in on `stream`.
+fn head_of(stream: &TcpStream) -> Vec<String> {
+    let lines = BufReader::with_capacity(1, stream).lines().map_while(Result::ok);
+    lines.take_while(|line| !line.is_empty()).collect()
+}
+
+/// The server in the network of a company, and the proxy the user has set up, which leads there and nowhere else.
+fn proxy_into_the_intranet() -> u16 {
+    let server = listens(|mut stream| {
+        head_of(&stream);
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", PAGE.len());
+        stream.write_all(format!("{head}{PAGE}").as_bytes()).ok();
+    });
+    listens(move |mut client| {
+        let head = head_of(&client);
+        let words: Vec<&str> = head.first().map_or("", String::as_str).split(' ').collect();
+        let (tunnel, plain) = (format!("{INTRANET}:80"), format!("http://{INTRANET}/"));
+        let is_tunnel = match words.as_slice() {
+            ["CONNECT", to, _] if *to == tunnel => true,
+            ["GET", to, _] if *to == plain => false,
+            _ => return drop(client.write_all(b"HTTP/1.1 502 No\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")),
+        };
+        let mut far = TcpStream::connect((Ipv4Addr::LOCALHOST, server)).unwrap();
+        if is_tunnel {
+            client.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+            let asked = head_of(&client).join("\r\n");
+            far.write_all(format!("{asked}\r\n\r\n").as_bytes()).unwrap();
+        } else {
+            far.write_all(format!("{}\r\n\r\n", head.join("\r\n")).as_bytes()).unwrap();
+        }
+        std::io::copy(&mut far, &mut client).ok();
+        client.shutdown(Shutdown::Both).ok();
+    })
+}
+
+/// EP-09 (`proxyEnv`): what the user reaches only by their proxy, a command reaches once its chat is outside the
+/// fence, encrypted or not. It gets the page. In the fence, and past the proxy, there is no way there.
+#[test]
+fn a_command_outside_the_fence_gets_a_page_only_the_proxy_of_the_user_leads_to() {
+    const NAME: &str = "a_command_outside_the_fence_gets_a_page_only_the_proxy_of_the_user_leads_to";
+    const BEHIND: &str = "CODEPUPPY_TEST_PROXY_OF_THE_USER";
+    let Some(proxy) = std::env::var_os(BEHIND) else {
+        // The application takes the proxy from the variables it was started with.
+        let home = TempRoot::new("candidate-proxy-home", BuildChannel::Dev);
+        std::fs::create_dir_all(&home.path).unwrap();
+        let proxy = format!("http://127.0.0.1:{}", proxy_into_the_intranet());
+        let mut program = Command::new(std::env::current_exe().unwrap());
+        let ended = home::live_in(&mut program, &home.path.canonicalize().unwrap())
+            .args([NAME, "--exact", "--nocapture", "--test-threads=1"])
+            .envs([("HTTPS_PROXY", &proxy), (BEHIND, &proxy)])
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .stdin(Stdio::null())
+            .status();
+        assert!(ended.unwrap().success());
+        return;
+    };
+    let machine = machine("candidate-proxy");
+    if machine.source != "candidate" {
+        // From its sources the engine enters no fence, so nothing leaves it.
+        return;
+    }
+    let mut run = Run::start(&machine);
+    let gets = |more: &str| format!("curl -s -m 10 {more} http://{INTRANET}/; echo \" ended=$?\"");
+    let proxy = proxy.to_str().unwrap();
+    let (_, told) = run.runs("fenced", &gets(&format!("-p -x {proxy}")), &[]);
+    assert!(told.contains("ended=7") && !told.contains(PAGE), "the proxy of the user is shut for it: {told}");
+
+    press(&mut run.chat, TIER_BUTTON);
+    press(&mut run.chat, "conversation/tier-unsandboxed");
+    let (asked, told) = run.runs("past-it", &gets("--noproxy '*'"), &[]);
+    // A computer behind a VPN may have an address for every name, but no page there.
+    assert!(asked.is_empty() && !told.contains("ended=0") && !told.contains(PAGE), "{told}");
+    for (name, more) in [("plain", ""), ("tunnel", "-p")] {
+        let (asked, told) = run.runs(name, &gets(more), &[]);
+        assert!(asked.is_empty() && told.starts_with(&format!("{PAGE} ended=0")), "{name}: {told}");
+    }
     run.quits();
 }

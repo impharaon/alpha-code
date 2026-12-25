@@ -70,7 +70,9 @@ use codepuppy_session::timeline::HistorySnapshot;
 use codepuppy_session::{
     CallKind, CallsUnread, PromptReconcilePort, PromptTransportPort, ReconcileOutcome, SentCommand, SlashCall,
 };
-use codepuppy_storage::{PolicyJsonStores, read_raw, relative_path, resolve_data_layout, write_durable};
+use codepuppy_storage::{
+    ExtensionRuntimeSnapshotStore, PolicyJsonStores, read_raw, relative_path, resolve_data_layout, write_durable,
+};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
@@ -84,6 +86,7 @@ use super::engine::{
 use super::free_places::{HOMEBREW, tool_variables};
 use super::local::data_root_fence_of;
 use super::login_shell;
+use super::package_commands;
 use super::pinned_files::{PINNED_FILES_MANIFEST, PinnedFiles};
 use super::{CompositionError, PlatformWriteHardening, owned};
 use crate::application::approval_desk::WriteFence;
@@ -386,8 +389,9 @@ struct KnownEngine {
     provider_keys: Sha256Digest,
     /// Held from the moment a table is put together until it was sent, so none overtakes a later one.
     handed: Mutex<Handed>,
-    /// What its shells have run outside its fence; `None` where it has no fence or no proxy.
-    packages: Option<EnginePackageManagers>,
+    /// What its shells have run outside its fence, and the extensions whose commands count for that; `None` where
+    /// it has no fence or no proxy.
+    packages: Option<(EnginePackageManagers, ExtensionRuntimeSnapshotStore)>,
     /// Itself, once it runs.
     running: OnceLock<(ManagedEngineProcess, EngineConnectionHandle)>,
     /// It is being given the credentials it had to load without.
@@ -419,10 +423,11 @@ impl KnownEngine {
     /// Runs the package managers of a command of its shells outside the fence, or notes how that command goes.
     fn package_manager(&self, request: &PackageManagerControl) -> PackageManagerReply {
         const REFUSED: PackageManagerReply = PackageManagerReply::UNAVAILABLE;
-        let Some(packages) = &self.packages else { return REFUSED };
+        let Some((packages, extensions)) = &self.packages else { return REFUSED };
         match request {
             PackageManagerControl::Authorize { input } => {
-                let lease = packages.authorize(input.plan.clone()).ok();
+                let fence = lock(&self.fence).clone();
+                let lease = package_commands::authorize(packages, input, extensions, fence.as_ref());
                 lease.and_then(|lease| PackageManagerReply::leased(lease).ok()).unwrap_or(REFUSED)
             }
             PackageManagerControl::Bind { execution_id, pid } => {
@@ -445,13 +450,13 @@ impl KnownEngine {
 
     /// Ends what runs outside its fence. Nothing new is started for it.
     fn close_packages(&self) {
-        if let Some(packages) = &self.packages {
+        if let Some((packages, _)) = &self.packages {
             packages.close(PackageStop::EngineDisconnected);
         }
     }
 
     fn have_packages_ended(&self, within: Duration) -> bool {
-        self.packages.as_ref().is_none_or(|packages| packages.has_ended(within))
+        self.packages.as_ref().is_none_or(|(packages, _)| packages.has_ended(within))
     }
 
     fn asking(&self) -> AskingEngine {
@@ -1576,7 +1581,8 @@ impl ManagedEngineActivator {
                 own_variables: of_the_user,
                 user_proxy,
             });
-            known.packages = opened.ok();
+            let extensions = ExtensionRuntimeSnapshotStore::new(&self.layout, Arc::new(PlatformWriteHardening));
+            known.packages = opened.ok().map(|opened| (opened, extensions));
         }
         Ok(Plan { spec, known, fence })
     }

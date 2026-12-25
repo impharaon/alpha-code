@@ -58,6 +58,7 @@ mod free_places;
 pub mod local;
 mod login_shell;
 pub mod managed_engine;
+mod package_commands;
 mod pinned_files;
 pub mod production;
 pub mod profiles;

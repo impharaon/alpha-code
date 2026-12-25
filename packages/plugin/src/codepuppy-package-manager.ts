@@ -18,7 +18,7 @@ export type PackageManagerAuthorization = PreparedShellExecution & {
   approvedCommands: readonly (readonly string[])[]
   /**
    * What of the command this call may run outside the fence, as the engine's own scanner reads it (ext engine/package-manager-plan.ts).
-   * The native host goes by it, because it carries no second shell parser. The Electron host plans the command itself.
+   * The native host runs of it what the command itself says and the user approved. The Electron host plans the command itself.
    */
   plan?: readonly PackageManagerPlannedNode[]
 }

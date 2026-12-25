@@ -2941,7 +2941,7 @@ mod tests {
     fn what_is_new_right_in_the_home_is_named_and_opened_and_the_home_is_not() {
         let (host, engine, window) = chat("home-write");
         let home = codepuppy_platform::user_home().unwrap().canonicalize().unwrap().to_str().unwrap().to_owned();
-        let new = format!("{home}/cp-test-never-made-{}.txt", std::process::id());
+        let new = format!("{home}/cp-test-never-made-7f3c2d9e.txt");
         let [of_home, of_new] = [&home, &new].map(|path| format!("{path}/*"));
         for (request, resource) in [("per_engine", &of_home), ("per_command", &of_new)] {
             ask_to_write(&host, &engine, request, "write", (&[resource], &[(&new, &home)]));

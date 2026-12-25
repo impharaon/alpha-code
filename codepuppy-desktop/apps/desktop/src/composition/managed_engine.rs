@@ -2040,7 +2040,7 @@ mod tests {
         }
 
         // One that may not be opened keeps the others closed, wherever it stands; nothing is sent.
-        std::fs::write(format!("{}/file", parent.as_str()), b"").unwrap();
+        sh("touch \"$1/file\"", Path::new(parent.as_str()));
         let never = CanonicalDirectory::new(format!("{}/file/never", parent.as_str())).unwrap();
         for wanted in [[&three, &fence.inputs.prepared.data_root], [&never, &three]] {
             assert_eq!(open(&wanted, RevisionDelivery::Applied), DirectoryOpened::Refused, "{wanted:?}");

@@ -114,11 +114,11 @@ impl ProtectedRoots {
         self
     }
 
-    /// The same with the settings of an OpenCode the user installed themselves in `config`, the folder they name for
-    /// settings (CF-8).
+    /// The same with what of it lies in `config`, the folder the user names for settings in place of `.config` (CF-8).
     #[must_use]
     pub fn with_config(mut self, config: &CanonicalDirectory) -> Self {
-        self.configuration.push(ProtectedLocation::Subtree(below(config, "opencode")));
+        let in_config = |(kind, name): &(Kind, &str)| Some(kind(below(config, name.strip_prefix(".config/")?)));
+        self.configuration.extend(CONFIGURATION_IN_HOME.iter().filter_map(in_config));
         self
     }
 

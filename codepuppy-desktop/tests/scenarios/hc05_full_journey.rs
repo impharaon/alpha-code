@@ -33,9 +33,9 @@ use codepuppy_contracts::entities::{InstallScope, SessionId};
 use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_engine::sidecar_wire::{CloudCallReply, CloudCallTool};
-use codepuppy_ui::host::{Env, Key, Mods, Runtime};
+use codepuppy_ui::host::{A11yRole, Env, Key, Mods, Runtime};
 use codepuppy_ui::{Message, action_list_key, list_item_key};
-use codepuppy_workspace::ClearPhase;
+use codepuppy_workspace::{ClearLevel, ClearPhase};
 use entrypoints::*;
 use feature_conversation::{ATTACH, ATTACHMENT_INPUT, COMPOSER};
 use packages::{pid, repo};
@@ -78,8 +78,8 @@ fn project(world: &World) {
 fn a_setting_outlives_the_first_start(world: &World) {
     let host = world.compose().desktop_host(world.config(None));
     let mut rt = window(&host, Surface::Settings);
-    press(&mut rt, "settings/tab-appearance");
-    assert_text_fields(&rt, "settings/font-size");
+    let size = a11y_node(&rt, "settings/font-size").unwrap();
+    assert_eq!((size.role(), size.numeric_value()), (A11yRole::SpinButton, Some(14.0)));
     type_font_size(&mut rt, 17);
     refresh(&mut rt);
     assert_eq!(host.presented(id_of(&rt)).unwrap().font_size, 17);
@@ -122,19 +122,18 @@ fn a_project_is_opened_and_looked_at(world: &World, rt: &mut Runtime<WindowShell
     let pages = a11y_node(rt, "workspace/preview-pages").unwrap();
     assert!(pages.value().is_some_and(|text| text.contains("First bold & plain text")), "{pages:?}");
     rail::enter(rt, "chart.png");
-    until(rt, "the picture", |rt| node(rt, "workspace/preview-image").is_some());
-    let facts = text_of(rt, "workspace/preview-image").unwrap();
+    until(rt, "the picture", |rt| node(rt, feature_workspace::PICTURE_KEY).is_some());
+    let facts = label_of(rt, feature_workspace::PICTURE_KEY).unwrap();
     assert!(facts.starts_with("image/png · 48 × 32 · "), "{facts}");
 
     rail::enter(rt, "long");
     let more = format!("… +{}", FILES - BATCH);
     rail::finds(rt, &more);
     let last = format!("f{:04}.txt", FILES - 1);
-    assert_eq!(offers(rt, "workspace/file", &last), None, "not all of them are listed");
+    assert!(!rail::lists(rt, &last), "not all of them are listed");
     // That row is far below the window; the keyboard gets there from the end of the list.
-    let row = offers(rt, "workspace/file", &more).unwrap();
-    let first = offers(rt, "workspace/file", "f0000.txt").unwrap();
-    tab_to(rt, &first);
+    let row = rail::file(&more);
+    tab_to(rt, &rail::file("f0000.txt"));
     key(rt, Key::End, Mods::NONE);
     for _ in 0..10 {
         if focused(rt).as_ref() == Some(&row) {
@@ -144,7 +143,7 @@ fn a_project_is_opened_and_looked_at(world: &World, rt: &mut Runtime<WindowShell
     }
     assert_eq!(focused(rt), Some(row));
     key(rt, Key::Enter, Mods::NONE);
-    until(rt, "the other files", |rt| offers(rt, "workspace/file", &last).is_some());
+    until(rt, "the other files", |rt| rail::lists(rt, &last));
     // The way back stands above the list, which is scrolled to its end.
     tab_to(rt, &list_item_key(feature_workspace::WAY_KEY, 0));
     key(rt, Key::Enter, Mods::NONE);
@@ -336,9 +335,9 @@ fn the_task_runs_and_shows_its_report(world: &World, host: &DesktopHost, rt: &mu
     show_automation(rt, "巡检项目");
     assert_eq!(text_of(rt, "automation/run-0-status"), Some(said(rt, Message::AutomationRunSucceeded)));
     press(rt, "automation/result#0");
-    until(rt, "the report", |rt| node(rt, "workspace/preview-text").is_some());
+    until(rt, "the report", |rt| rail::reads(rt).is_some());
     assert!(host.shows(id_of(rt), Surface::Workspace), "the window goes where the report is");
-    assert_eq!(value(rt, "workspace/preview-text"), "一切正常");
+    assert_eq!(rail::reads(rt).as_deref(), Some("一切正常"));
     assert_eq!((world.engine.prompts_of("巡检项目"), runs_of(host).len()), (1, 1), "nothing ran twice");
 }
 
@@ -358,10 +357,7 @@ fn a_clear_waits_for_the_cloud_and_leaves_a_first_start(
         let review = r#"{"kind":"code-review"}"#;
         let late = scope.spawn(move || cloud_tool(&answers, epoch, session, CloudCallTool::CloudDispatch, review));
         held.wait_entered(1);
-        go(rt, Surface::Settings);
-        press(rt, "settings/tab-general");
-        press_only(rt, "settings/clear-data");
-        until(rt, "the question", |rt| element(rt, "app/clear-dialog:confirm").is_some());
+        ask_to_clear(rt, ClearLevel::Data);
         press_only(rt, "app/clear-dialog:confirm");
         // The answer is all it can wait for once the last engine has ended.
         until(rt, "the end of the engines", |_| world.engine.state().open.is_empty());

@@ -1,14 +1,18 @@
 //! The package managers that install what the user approved outside of the fence a shell is in
 //! (`package-manager-execution.ts`).
 //!
-//! The engine asks before each command of a shell, and names what of it may leave. Where a package manager would
-//! run, the shell then runs our helper, still in the fence: with a proof only that shell was given it asks this
-//! process for its command, which this process starts, and passes on what goes in and comes out. So nothing a fenced
-//! process says decides what runs. It is what the engine named before, once, for a helper that is ours, below that
-//! very shell, and only with a program the fence protects.
+//! The engine asks before each command of a shell, and names what of it may leave. This process reads the command
+//! itself, and lets out only what stands in it and the user agreed to. Where a package manager would run, the shell
+//! then runs our helper, still in the fence: with a proof only that shell was given it asks this process for its
+//! command, which this process starts, and passes on what goes in and comes out. So nothing a fenced process says
+//! decides what runs. It is what the command named before, once, for a helper that is ours, below that very shell,
+//! and only with a program the fence protects.
 
+mod asked;
+mod command;
 mod homebrew;
 mod installer;
+mod installs;
 mod run;
 
 #[cfg(target_os = "macos")]
@@ -32,9 +36,12 @@ use std::time::{Duration, Instant};
 use codepuppy_contracts::primitives::{Redacted, Sha256Digest};
 use serde::{Deserialize, Serialize};
 
+use crate::addon_runners::{AddonLaunch, AddonRunners};
 use crate::crypto::{OsSecretSource, constant_time_eq, mint_token, sha256};
+use crate::fs_identity::canonical_path;
 use crate::network::UserProxy;
 use crate::proxy::{LOOPBACK_HOSTS, NO_PROXY_VARIABLES, PROXY_VARIABLES};
+pub use asked::ShellCommand;
 use claims::{ClaimService, Peer, ProcessIdentity};
 pub use homebrew::HomebrewInstallation;
 use run::Run;
@@ -45,7 +52,7 @@ pub(crate) const PROCESS_REQUEST: &[u8] = b"POST /codepuppy/package-manager/proc
 /// The environment of a process.
 pub type Variables = BTreeMap<OsString, OsString>;
 
-/// What of a shell command may leave the fence, as the engine read it.
+/// What a program of a shell command is, for which it may leave the fence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PlannedKind {
@@ -63,7 +70,7 @@ pub struct Assignment {
     pub value: String,
 }
 
-/// One program of a shell command (`PackageManagerPlannedNode`).
+/// One program of a shell command, as the engine read it (`PackageManagerPlannedNode`).
 #[derive(Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PlannedCommand {
@@ -110,6 +117,8 @@ pub struct PackageManagerSetup {
     pub own_variables: Variables,
     /// The proxy the user leaves through, asked for each time.
     pub user_proxy: fn() -> Option<UserProxy>,
+    /// The programs of the application that run an add-on, asked for each time: `None` when it has none.
+    pub addons: Arc<dyn Fn() -> Option<AddonRunners> + Send + Sync>,
 }
 
 /// What the engine writes the shell command with (`PackageManagerHelperLease`).
@@ -206,11 +215,12 @@ impl Drop for EnginePackageManagers {
 }
 
 impl EnginePackageManagers {
-    /// Takes on what of `plan` this process can start with a program the fence protects. The rest stays in the
-    /// fence, so a lease may name nothing. An error when there is no service.
-    pub fn authorize(&self, plan: Vec<PlannedCommand>) -> io::Result<PackageLease> {
+    /// Takes on what of `plan` stands in `command`, may leave, and starts with a program the fence protects. The
+    /// rest stays in the fence, so a lease may name nothing. An error when there is no service.
+    pub fn authorize(&self, command: &ShellCommand<'_>, plan: Vec<PlannedCommand>) -> io::Result<PackageLease> {
         let engine = &self.0;
-        let is_ours = |command: &PlannedCommand| command.kind == PlannedKind::Addon || engine.can_start(command);
+        let confirmed = command.confirmed(plan, &engine.setup.variables).into_iter();
+        let ours = confirmed.filter_map(|told| engine.bound(told, command.is_open));
         let mut lease = PackageLease {
             execution_id: fresh_id()?,
             nodes: Vec::new(),
@@ -220,7 +230,7 @@ impl EnginePackageManagers {
         };
         let mut nodes = BTreeMap::new();
         let mut proofs = String::new();
-        for command in plan.into_iter().filter(is_ours) {
+        for command in ours {
             let proof = mint_token(&OsSecretSource)?;
             proofs.push_str(proof.expose_secret());
             proofs.push('\n');
@@ -432,6 +442,26 @@ impl Engine {
         Grant::Delegated { port: self.setup.port, authorization }
     }
 
+    /// `command` with the program it starts, `None` when that is not one the fence protects. `is_open` says whether
+    /// a program in the fence may write a real path.
+    fn bound(&self, mut command: PlannedCommand, is_open: &dyn Fn(&Path) -> bool) -> Option<PlannedCommand> {
+        if command.kind != PlannedKind::Addon {
+            return self.can_start(&command).then_some(command);
+        }
+        let is_named_alone = !Path::new(&command.program).is_absolute() && !AddonRunners::are_for(&command.program);
+        if is_named_alone {
+            // What the shell finds first may have been put there by anybody in the fence.
+            let variables = self.variables(&command, None);
+            let found = homebrew::first_executable(&command.program, &command.cwd, &variables)?;
+            let place = canonical_path(found.parent()?).ok()?.join(found.file_name()?);
+            if is_open(&place) || is_open(&canonical_path(&found).ok()?) {
+                return None;
+            }
+            command.program = found.to_str()?.to_owned();
+        }
+        Some(command)
+    }
+
     fn can_start(&self, command: &PlannedCommand) -> bool {
         self.launch(command, None).is_some()
     }
@@ -444,8 +474,11 @@ impl Engine {
         let executable = match command.kind {
             PlannedKind::Install => return installer::installer(program, argv, cwd, &variables, installations),
             PlannedKind::Homebrew => homebrew::brew(program, cwd, &variables, installations)?,
-            // The runners of the application would run these two, and there are none.
-            PlannedKind::Addon if program == "uvx" || program == "npx" => return None,
+            PlannedKind::Addon if AddonRunners::are_for(program) => {
+                let AddonLaunch { executable, args, variables } =
+                    (self.setup.addons)()?.launch(program, argv, variables)?;
+                return Some(Launch { executable, args, variables });
+            }
             PlannedKind::Addon => PathBuf::from(program),
         };
         Some(Launch { executable, args: argv.iter().map(OsString::from).collect(), variables })

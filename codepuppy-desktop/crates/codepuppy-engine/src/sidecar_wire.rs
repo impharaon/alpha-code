@@ -1,4 +1,4 @@
-//! Typed codecs and correlation for the three sidecar message families (design §4.3, T11;
+//! Typed codecs and correlation for the sidecar message families (design §4.3, T11;
 //! contracts `SidecarControlMessage`, `CodePuppySidecarInbound`, `ConnectorLaunchSidecarMessage`).
 //!
 //! Every message travels in one control frame built by [`PipeMultiplexer`]; the envelope header
@@ -24,7 +24,10 @@
 //!   envelope's.
 //! - `codepuppy.execution.unfence` correlates by a string `id`. The envelope has an integer id of
 //!   its own beside it, and the reply repeats the string exactly.
-//! - Family 3 (connector launch and pinned files) carries native bodies.
+//! - Family 3 (connector launch and pinned files) carries the TypeScript body too, which names its generation as a
+//!   string of its own (`sidecarGeneration`). What the host tells about a request before it answers it goes under
+//!   the id of that request.
+//! - Family 4 (the document tools) is like it, with a number for the generation.
 //!
 //! Requests the sidecar sends are admitted into an [`InboundRequestLedger`] and answered at most
 //! once, by the generation that received them. No public type exposes an untyped JSON value.
@@ -44,18 +47,36 @@ use serde::{Deserialize, Serialize};
 
 use crate::multiplexer::{InboundControl, MuxError, PipeMultiplexer, scrub_diagnostic_line};
 
+mod connectors;
+mod documents;
 mod execution;
 mod launch;
 mod packages;
 
+pub use connectors::{
+    AppEndpoints, ComputerHostGrant, ConfiguredCommand, ConnectorApp, ConnectorLaunchFailure, ConnectorLaunchReply,
+    ConnectorLaunchRequest, ConnectorLaunchState, ConnectorWayOut, ContainerStart, ContainerStarted, DockerFault,
+    EgressEvidence, FirstPartyBinding, LaunchHolding, LaunchIdentity, LaunchSnapshot, PinnedFileDelivery,
+    PinnedFileError, PinnedFileFailure, PinnedFileKey, PinnedFileProgress, PinnedFileRequest, PinnedFileSource,
+    PreparationPhase, PreparationProgress, PreparationStage, RuntimeDependencies, WorkspaceFault,
+};
+pub use documents::{
+    CheckAdmission, CheckRecord, DeferredCheckState, DeferredDocumentCheck, DocumentAnswer, DocumentArtifact,
+    DocumentCaller, DocumentCheckReport, DocumentEnvironment, DocumentIssue, DocumentKind, DocumentNotice,
+    DocumentPlace, DocumentPythonEnvironment, DocumentReader, DocumentRenderRequest, DocumentRequest,
+    DocumentRuntimeStage, DocumentRuntimeState, DocumentUserFile, DocumentViewport, FormulaCheck, FormulaError,
+    OfficeTrial, OfficeTrialFault, OfficeTrialOutcome, OfficeTrialReceipt, OfficeTrialRef, PageRender, RenderFault,
+    UninspectedPage, UserFilesQuestion,
+};
 pub use execution::{
     CredentialsPublished, CredentialsReply, EngineReload, EngineSessionRef, FenceRevision, FenceRevisionAnswer,
     NetworkActivityReply, NetworkActivityReport, ReloadOutcome, ReloadReport, ToolPolicyWriteReply,
     ToolPolicyWriteRequest, UnfenceReply, UnfenceRequest,
 };
 pub use launch::{
-    BOOTSTRAP_VERSION, BootstrapInput, BootstrapPaths, BootstrapSwitches, CodePuppyBootstrap, EngineLaunch,
-    ExtPluginPaths, FenceRuntime, ModelTimeouts, PackageManagerEnvironment, PlatformBootstrap,
+    BOOTSTRAP_VERSION, BootstrapInput, BootstrapPaths, BootstrapSwitches, CodePuppyBootstrap, DocumentBootstrap,
+    EngineLaunch, ExtPluginPaths, FenceRuntime, LauncherEnvironment, LauncherPaths, LauncherPlatform, ModelTimeouts,
+    PackageManagerEnvironment, PinnedArchive, PlatformBootstrap,
 };
 pub use packages::{
     ConnectorDeclaration, DynamicResources, HubInstallRef, HubInstallRefusal, HubInstallReply, HubInstallRequest,
@@ -66,13 +87,17 @@ pub use packages::{
     VideoUnderstandReply, VideoUnderstandRequest, WireBytes,
 };
 
+use connectors::{
+    ConnectorLaunchBody, LaunchChangedBody, LaunchEndedBody, PinnedFileCancelBody, PinnedFileRequestBody,
+};
+use documents::{CheckAdmissionBody, DocumentCancelBody, DocumentRequestBody, TrialReceiptBody};
 use execution::{
     FenceRevisionAckBody, FenceRevisionFailedBody, NetworkActivityBody, NetworkAttachedMessage, NetworkSnapshotBody,
     ToolPolicyWriteBody,
 };
 use packages::{PackageManagerBody, SkillConsentBody};
 
-/// Envelope kinds of every message of the three families.
+/// Envelope kinds of every message of the families.
 pub mod kind {
     // Family 1, host → sidecar.
     pub const START: &str = "start";
@@ -139,9 +164,27 @@ pub mod kind {
     pub const VIDEO_UNDERSTAND: &str = "codepuppy.video.understand";
     pub const VIDEO_UNDERSTAND_REPLY: &str = "codepuppy.video.understand.reply";
     // Family 3.
-    pub const CONNECTOR_LAUNCH_CONTEXT: &str = "codepuppy.connector.launch-context";
+    pub const CONNECTOR_LAUNCH_REQUEST: &str = "codepuppy.connector-launch.request";
+    pub const CONNECTOR_LAUNCH_REPLY: &str = "codepuppy.connector-launch.reply";
+    pub const CONNECTOR_LAUNCH_CHANGED: &str = "codepuppy.connector-launch.changed";
+    pub const END_EGRESS: &str = "codepuppy.connector-launch.end-egress";
+    pub const EGRESS_EVIDENCE: &str = "codepuppy.connector-launch.egress-evidence";
+    pub const CONTAINER_RELEASE: &str = "codepuppy.connector-launch.container-release";
+    pub const COMPUTER_HOST_REVOKE: &str = "codepuppy.connector-launch.cua-host-revoke";
     pub const PINNED_FILE_ENSURE: &str = "codepuppy.pinned-file.ensure";
+    pub const PINNED_FILE_CANCEL: &str = "codepuppy.pinned-file.cancel";
+    pub const PINNED_FILE_PROGRESS: &str = "codepuppy.pinned-file.progress";
     pub const PINNED_FILE_RESULT: &str = "codepuppy.pinned-file.result";
+    // Family 4.
+    pub const DOCUMENT_REQUEST: &str = "codepuppy.document.host.request";
+    pub const DOCUMENT_REPLY: &str = "codepuppy.document.host.reply";
+    pub const DOCUMENT_CANCEL: &str = "codepuppy.document.host.cancel";
+    pub const DOCUMENT_RUNTIME_CHANGED: &str = "codepuppy.document.runtime.changed";
+    pub const DOCUMENT_VERIFY: &str = "codepuppy.document.runtime.verify";
+    pub const DOCUMENT_VERIFY_CANCEL: &str = "codepuppy.document.runtime.verify.cancel";
+    pub const DOCUMENT_VERIFY_RECEIPT: &str = "codepuppy.document.runtime.verify.receipt";
+    pub const DOCUMENT_CHECK_READY: &str = "codepuppy.document.check-ready";
+    pub const DOCUMENT_CHECK_ADMISSION: &str = "codepuppy.document.check-admission";
 }
 
 /// Why a message could not be built, decoded or answered.
@@ -575,6 +618,9 @@ pub enum HostNotice {
     /// See [`EngineReload`].
     Reload(EngineReload),
     PackageLanguageOpen(PackageLanguageOpen),
+    /// What became of a connection of a connector that starts.
+    EgressEvidence(EgressEvidence),
+    Document(DocumentNotice),
     /// Close the engine and exit.
     Stop,
 }
@@ -602,6 +648,14 @@ impl HostNotice {
             }
             Self::Reload(reload) => mux.notify(kind::RELOAD_REQUEST, &Whole { message: reload.message() })?,
             Self::PackageLanguageOpen(open) => mux.notify(kind::PACKAGE_LSP_OPEN, &open.body())?,
+            Self::EgressEvidence(evidence) => {
+                let generation = mux.generation().ok_or(LedgerError::NoGeneration)?;
+                mux.notify(kind::EGRESS_EVIDENCE, &evidence.body(generation))?
+            }
+            Self::Document(notice) => {
+                let generation = mux.generation().ok_or(LedgerError::NoGeneration)?;
+                mux.notify(notice.kind(), &notice.body(generation))?
+            }
             Self::Stop => mux.notify(kind::STOP, &StopBody { message_type: ControlType::Stop })?,
         })
     }
@@ -1527,246 +1581,6 @@ impl UnattendedLedger {
     }
 }
 
-// ── Family 3: connector launch and pinned files ─────────────────────────────────────────────
-
-/// Logical key of a pinned file in the bundle manifest, such as `speech-model/any/silero-vad`.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
-pub struct PinnedFileKey(String);
-
-impl PinnedFileKey {
-    pub fn new(value: impl Into<String>) -> Result<Self, IdError> {
-        let value = value.into();
-        if value.is_empty() {
-            return Err(IdError::Empty);
-        }
-        let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '@');
-        let named = |part: &str| !part.is_empty() && !part.starts_with('.') && part.chars().all(allowed);
-        if !value.split('/').all(named) {
-            return Err(IdError::Malformed);
-        }
-        Ok(Self(value))
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl TryFrom<String> for PinnedFileKey {
-    type Error = IdError;
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        Self::new(value)
-    }
-}
-
-impl From<PinnedFileKey> for String {
-    fn from(value: PinnedFileKey) -> Self {
-        value.0
-    }
-}
-
-/// The integrity a pinned file must have (`PinnedFileIntegrityRecord`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PinnedFileIntegrityRecord {
-    pub logical_key: PinnedFileKey,
-    pub sha256: Sha256Digest,
-    pub size_bytes: u64,
-}
-
-/// A pinned file whose bytes do not match its record.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum IntegrityMismatch {
-    #[error("the file has {observed} bytes, {expected} expected")]
-    Size { expected: u64, observed: u64 },
-    #[error("the file digest differs from the pinned digest")]
-    Digest,
-}
-
-impl PinnedFileIntegrityRecord {
-    /// Checks observed bytes against the record: size first, then digest.
-    pub fn verify(&self, observed_sha256: &Sha256Digest, observed_size: u64) -> Result<(), IntegrityMismatch> {
-        if observed_size != self.size_bytes {
-            return Err(IntegrityMismatch::Size { expected: self.size_bytes, observed: observed_size });
-        }
-        if observed_sha256 != &self.sha256 {
-            return Err(IntegrityMismatch::Digest);
-        }
-        Ok(())
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PinnedFileRequest {
-    pub file_id: PinnedFileKey,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PinnedFileRequestBody {
-    file_id: PinnedFileKey,
-    #[serde(default)]
-    entry_for: Option<IgnoredMember>,
-}
-
-/// Why a pinned file could not be delivered.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum PinnedFileFailure {
-    Connect,
-    Timeout,
-    Http,
-    Resolution,
-    Integrity,
-    Disk,
-    Other,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(untagged)]
-pub enum PinnedFileResult {
-    Delivered { record: PinnedFileIntegrityRecord },
-    Failed { failure: PinnedFileFailure, detail: String },
-}
-
-/// How a package-manager launch passed the frozen package-manager gate.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PackageManagerGate {
-    /// The gate is frozen: no package-manager launch is admitted.
-    Frozen,
-    /// The gate admitted this execution.
-    Admitted { execution_id: String },
-}
-
-/// Package runners a connector may launch through (`PackageRunner`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum PackageRunner {
-    UvTool,
-    NpmExec,
-}
-
-/// What runs a connector.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(tag = "kind", rename_all = "kebab-case")]
-pub enum ConnectorCommand {
-    /// A first-party runtime from the bundle whose executable matched its pinned record.
-    BundledRuntime { runtime: PinnedFileIntegrityRecord, args: Vec<String> },
-    /// A package-manager launch the gate admitted.
-    PackageManager {
-        runner: PackageRunner,
-        #[serde(rename = "packageKey")]
-        package_key: String,
-        #[serde(rename = "executionId")]
-        execution_id: String,
-    },
-}
-
-/// Why a connector command could not be built.
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum ConnectorCommandError {
-    #[error(transparent)]
-    Integrity(#[from] IntegrityMismatch),
-    #[error("the package-manager gate is frozen")]
-    GateFrozen,
-    #[error("the package key is empty")]
-    EmptyPackageKey,
-}
-
-impl ConnectorCommand {
-    /// A bundled runtime, only when its executable's observed bytes match the pinned record.
-    pub fn bundled(
-        runtime: PinnedFileIntegrityRecord,
-        observed_sha256: &Sha256Digest,
-        observed_size: u64,
-        args: Vec<String>,
-    ) -> Result<Self, ConnectorCommandError> {
-        runtime.verify(observed_sha256, observed_size)?;
-        Ok(Self::BundledRuntime { runtime, args })
-    }
-
-    /// A package-manager launch, only through an admission of the gate.
-    pub fn package_manager(
-        runner: PackageRunner,
-        package_key: impl Into<String>,
-        gate: &PackageManagerGate,
-    ) -> Result<Self, ConnectorCommandError> {
-        let package_key = package_key.into();
-        if package_key.is_empty() {
-            return Err(ConnectorCommandError::EmptyPackageKey);
-        }
-        match gate {
-            PackageManagerGate::Frozen => Err(ConnectorCommandError::GateFrozen),
-            PackageManagerGate::Admitted { execution_id } => {
-                Ok(Self::PackageManager { runner, package_key, execution_id: execution_id.clone() })
-            }
-        }
-    }
-}
-
-/// Names of the environment a launch provides and lacks; never values.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ConnectorEnvironmentDiagnostics {
-    provided: Vec<String>,
-    missing: Vec<String>,
-}
-
-impl ConnectorEnvironmentDiagnostics {
-    /// Every entry must be a bare variable name; a `NAME=value` pair is refused so a value
-    /// cannot leak into diagnostics.
-    pub fn new(provided: Vec<String>, missing: Vec<String>) -> Result<Self, WireError> {
-        let is_name = |name: &String| !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-        if !provided.iter().chain(&missing).all(is_name) {
-            return Err(WireError::InvalidField("environment variable name"));
-        }
-        Ok(Self { provided, missing })
-    }
-}
-
-/// Transport of a connector's container or process stream.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ConnectorStreamTransport {
-    Stdio,
-    DockerAttach,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ConnectorStreamBinding {
-    pub channel_id: u32,
-    pub transport: ConnectorStreamTransport,
-}
-
-/// Everything the sidecar needs to launch one connector.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ConnectorLaunchContext {
-    pub server: String,
-    pub command: ConnectorCommand,
-    pub environment: ConnectorEnvironmentDiagnostics,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub stream: Option<ConnectorStreamBinding>,
-}
-
-impl ConnectorLaunchContext {
-    /// Sends the context; a bound stream must already be open on the multiplexer.
-    pub fn encode(&self, mux: &mut PipeMultiplexer) -> Result<PipeFrame, WireError> {
-        if self.server.is_empty() {
-            return Err(WireError::InvalidField("connector server"));
-        }
-        if let Some(binding) = self.stream
-            && !mux.has_channel(binding.channel_id)
-        {
-            return Err(WireError::StreamNotOpen(binding.channel_id));
-        }
-        Ok(mux.notify(kind::CONNECTOR_LAUNCH_CONTEXT, self)?)
-    }
-}
-
 // ── Opaque JSON documents ───────────────────────────────────────────────────────────────────
 
 /// A JSON document whose shape belongs to another owner (a tool's input or output). It is
@@ -1808,7 +1622,9 @@ pub enum RequestMethod {
     CloudAccess,
     CloudCall,
     PackageSource,
+    ConnectorLaunch,
     PinnedFile,
+    Document,
     Credentials,
     Unfence,
     NetworkActivity,
@@ -1836,7 +1652,31 @@ pub enum SidecarInbound {
     CloudCall(CloudCallRequest),
     PackageSource(NativeFileSync),
     UnattendedAck(UnattendedAck),
+    ConnectorLaunch(ConnectorLaunchRequest),
+    /// Where the start of a connector stands.
+    LaunchChanged(Box<LaunchSnapshot>),
+    /// A start gave back what it held.
+    LaunchEnded {
+        holding: LaunchHolding,
+        identity: LaunchIdentity,
+    },
     PinnedFile(PinnedFileRequest),
+    /// Nobody waits any more for the file asked for by the request of this id.
+    PinnedFileCancelled {
+        request: u64,
+    },
+    Document(DocumentRequest),
+    /// Nobody waits any more for the answer to the [`Self::Document`] of this id.
+    DocumentCancelled {
+        request: u64,
+    },
+    /// What became of the office program the engine tried out.
+    OfficeTried(Box<OfficeTrialReceipt>),
+    /// Whether a chat goes on with the check the engine was told of.
+    CheckAdmitted {
+        location: DocumentPlace,
+        admission: CheckAdmission,
+    },
     /// The engine loads its configuration and wants the credentials that count now.
     Credentials,
     /// It got none in time and loaded without.
@@ -1869,7 +1709,9 @@ impl SidecarInbound {
             Self::CloudAccess => RequestMethod::CloudAccess,
             Self::CloudCall(_) => RequestMethod::CloudCall,
             Self::PackageSource(_) => RequestMethod::PackageSource,
+            Self::ConnectorLaunch(_) => RequestMethod::ConnectorLaunch,
             Self::PinnedFile(_) => RequestMethod::PinnedFile,
+            Self::Document(_) => RequestMethod::Document,
             Self::Credentials => RequestMethod::Credentials,
             Self::Unfence(_) => RequestMethod::Unfence,
             Self::NetworkActivity(_) => RequestMethod::NetworkActivity,
@@ -1881,6 +1723,12 @@ impl SidecarInbound {
             | Self::Heartbeat(_)
             | Self::FatalStartup(_)
             | Self::UnattendedAck(_)
+            | Self::LaunchChanged(_)
+            | Self::LaunchEnded { .. }
+            | Self::PinnedFileCancelled { .. }
+            | Self::DocumentCancelled { .. }
+            | Self::OfficeTried(_)
+            | Self::CheckAdmitted { .. }
             | Self::CredentialsUnavailable
             | Self::CredentialsPublished(_)
             | Self::Reloaded(_)
@@ -2055,12 +1903,42 @@ pub fn decode_inbound(control: &InboundControl) -> Result<DecodedInbound, WireEr
         kind::VIDEO_UNDERSTAND => {
             SidecarInbound::VideoUnderstand(Box::new(whole::<VideoUnderstandRequest>(control)?.check()?))
         }
+        kind::CONNECTOR_LAUNCH_REQUEST => {
+            SidecarInbound::ConnectorLaunch(family2::<ConnectorLaunchBody>(control)?.check(control.generation)?)
+        }
+        kind::CONNECTOR_LAUNCH_CHANGED => SidecarInbound::LaunchChanged(Box::new(
+            uncorrelated::<LaunchChangedBody>(control)?.check(control.generation)?,
+        )),
+        kind::END_EGRESS | kind::CONTAINER_RELEASE | kind::COMPUTER_HOST_REVOKE => {
+            let holding = match kind {
+                kind::END_EGRESS => LaunchHolding::Egress,
+                kind::CONTAINER_RELEASE => LaunchHolding::Container,
+                _ => LaunchHolding::ComputerHost,
+            };
+            let identity = uncorrelated::<LaunchEndedBody>(control)?.check(control.generation)?;
+            SidecarInbound::LaunchEnded { holding, identity }
+        }
         kind::PINNED_FILE_ENSURE => {
-            let body: PinnedFileRequestBody = family2(control)?;
-            if body.entry_for.is_some() {
-                return Err(WireError::Unsupported("a pinned-file first-party entry binding"));
-            }
-            SidecarInbound::PinnedFile(PinnedFileRequest { file_id: body.file_id })
+            SidecarInbound::PinnedFile(family2::<PinnedFileRequestBody>(control)?.check(control.generation)?)
+        }
+        kind::PINNED_FILE_CANCEL => {
+            family2::<PinnedFileCancelBody>(control)?.check(control.generation)?;
+            SidecarInbound::PinnedFileCancelled { request: control.request_id }
+        }
+        kind::DOCUMENT_REQUEST => {
+            SidecarInbound::Document(family2::<DocumentRequestBody>(control)?.check(control.generation)?)
+        }
+        kind::DOCUMENT_CANCEL => {
+            family2::<DocumentCancelBody>(control)?.check(control.generation)?;
+            SidecarInbound::DocumentCancelled { request: control.request_id }
+        }
+        kind::DOCUMENT_VERIFY_RECEIPT => {
+            let receipt = uncorrelated::<TrialReceiptBody>(control)?.check(control.generation)?;
+            SidecarInbound::OfficeTried(Box::new(receipt))
+        }
+        kind::DOCUMENT_CHECK_ADMISSION => {
+            let (location, admission) = uncorrelated::<CheckAdmissionBody>(control)?.check(control.generation)?;
+            SidecarInbound::CheckAdmitted { location, admission }
         }
         other => return Err(WireError::UnknownKind(other.to_owned())),
     };
@@ -2112,7 +1990,7 @@ impl ReplyTicket {
         self.correlation.as_ref()
     }
 
-    pub fn request_id(&self) -> u64 {
+    pub const fn request_id(&self) -> u64 {
         self.request_id
     }
 
@@ -2184,12 +2062,8 @@ impl InboundRequestLedger {
         Ok(ReplyTicket { generation: inbound.generation, request_id: inbound.request_id, method, correlation })
     }
 
-    /// Releases the ticket's request and returns the correlation id its reply must echo.
-    fn settle(
-        &mut self,
-        ticket: &ReplyTicket,
-        method: RequestMethod,
-    ) -> Result<Option<HostCodeRequestId>, LedgerError> {
+    /// Whether the request of `ticket` still waits for an answer of `method`.
+    fn awaits(&self, ticket: &ReplyTicket, method: RequestMethod) -> Result<(), LedgerError> {
         self.fence(ticket.request_id, ticket.generation)?;
         let open = self.open.get(&ticket.request_id).ok_or(LedgerError::UnknownRequest(ticket.request_id))?;
         if open.method != method || ticket.method != method {
@@ -2202,6 +2076,16 @@ impl InboundRequestLedger {
         if open.correlation != ticket.correlation {
             return Err(LedgerError::UnknownRequest(ticket.request_id));
         }
+        Ok(())
+    }
+
+    /// Releases the ticket's request and returns the correlation id its reply must echo.
+    fn settle(
+        &mut self,
+        ticket: &ReplyTicket,
+        method: RequestMethod,
+    ) -> Result<Option<HostCodeRequestId>, LedgerError> {
+        self.awaits(ticket, method)?;
         Ok(self.open.remove(&ticket.request_id).and_then(|open| open.correlation))
     }
 }
@@ -2220,7 +2104,9 @@ pub enum HostReply {
     CloudAccess(CloudAccessReply),
     CloudCall(CloudCallReply),
     PackageSource(NativeFileSyncReply),
-    PinnedFile(PinnedFileResult),
+    ConnectorLaunch(ConnectorLaunchReply),
+    PinnedFile(PinnedFileDelivery),
+    Document(DocumentAnswer),
     Credentials(CredentialsReply),
     Unfence(UnfenceReply),
     NetworkActivity(NetworkActivityReply),
@@ -2244,7 +2130,9 @@ impl HostReply {
             Self::CloudAccess(_) => RequestMethod::CloudAccess,
             Self::CloudCall(_) => RequestMethod::CloudCall,
             Self::PackageSource(_) => RequestMethod::PackageSource,
+            Self::ConnectorLaunch(_) => RequestMethod::ConnectorLaunch,
             Self::PinnedFile(_) => RequestMethod::PinnedFile,
+            Self::Document(_) => RequestMethod::Document,
             Self::Credentials(_) => RequestMethod::Credentials,
             Self::Unfence(_) => RequestMethod::Unfence,
             Self::NetworkActivity(_) => RequestMethod::NetworkActivity,
@@ -2296,6 +2184,17 @@ fn family2_reply<B: Serialize>(
     Ok(mux.reply(ticket.generation, ticket.request_id, reply_kind, &out)?)
 }
 
+/// Tells how the request of `ticket` for a file goes on, which stays unanswered.
+pub fn send_progress(
+    mux: &mut PipeMultiplexer,
+    ledger: &InboundRequestLedger,
+    ticket: &ReplyTicket,
+    progress: &PinnedFileProgress,
+) -> Result<PipeFrame, WireError> {
+    ledger.awaits(ticket, RequestMethod::PinnedFile)?;
+    family2_reply(mux, ticket, kind::PINNED_FILE_PROGRESS, &progress.body(ticket.generation))
+}
+
 /// Answers one admitted sidecar request. The ledger refuses a reply to an unknown or already
 /// answered request, to a request of another generation, or of the wrong method; the
 /// multiplexer refuses a reply once the generation has moved on.
@@ -2343,7 +2242,13 @@ pub fn send_reply(
         HostReply::PackageSource(body) => {
             Ok(mux.reply(generation, id, kind::PACKAGE_SOURCE_REPLY, &body.to_wire(id))?)
         }
-        HostReply::PinnedFile(body) => family2_reply(mux, &ticket, kind::PINNED_FILE_RESULT, body),
+        HostReply::ConnectorLaunch(reply) => {
+            family2_reply(mux, &ticket, kind::CONNECTOR_LAUNCH_REPLY, &reply.body(generation))
+        }
+        HostReply::PinnedFile(delivery) => {
+            family2_reply(mux, &ticket, kind::PINNED_FILE_RESULT, &delivery.body(generation))
+        }
+        HostReply::Document(answer) => family2_reply(mux, &ticket, kind::DOCUMENT_REPLY, &answer.body(generation)),
         HostReply::Credentials(reply) => {
             let message = reply.message(ticket.request_id);
             Ok(mux.reply(ticket.generation, ticket.request_id, kind::CREDENTIALS_REPLY, &message)?)

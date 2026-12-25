@@ -188,7 +188,9 @@ impl HostCore {
             | LaneName::Terminal
             | LaneName::Engine
             | LaneName::ConnectorSignIn
-            | LaneName::ExtensionIo => Ok(()),
+            | LaneName::ExtensionIo
+            | LaneName::Models
+            | LaneName::Update => Ok(()),
         }
     }
 
@@ -398,7 +400,7 @@ impl HostCore {
     /// Applies what every lane finishes by `deadline`.
     fn finish_lanes(&mut self, deadline: Instant) {
         self.finish_settings_until(deadline);
-        for lane in LaneName::ALL {
+        for lane in LaneName::ALL.into_iter().filter(|lane| *lane != LaneName::Update) {
             let ended = self.lane(lane).finish_until(deadline);
             self.absorb_jobs(ended);
         }
@@ -431,7 +433,9 @@ impl HostCore {
         }
         self.settings.stop_until(deadline);
         for lane in LaneName::ALL {
-            self.lane(lane).stop_until(deadline);
+            // Whatever an update is at, the next start goes on from there.
+            let soon = deadline.min(Instant::now() + DROP_GRACE);
+            self.lane(lane).stop_until(if lane == LaneName::Update { soon } else { deadline });
         }
     }
 
@@ -564,7 +568,7 @@ impl DesktopHost {
     pub(crate) fn wake_on_launch(&self, wake: impl Fn() + Send + Sync + 'static) {
         let core = self.core.borrow();
         let wake = Arc::new(wake);
-        if let Some(notices) = core.automation.notices() {
+        if let Some(notices) = core.system.notices() {
             let wake = Arc::clone(&wake);
             notices.clicks.on_click(move || wake());
         }
@@ -592,7 +596,7 @@ impl DesktopHost {
             let mut core = self.core.borrow_mut();
             let arrived = core.kernel.instance.as_ref().map(RunningInstance::take_launches);
             let mut launches = std::mem::take(&mut core.kernel.kept_launches);
-            launches.extend(core.automation.notices().map(|notices| notices.clicks.take()).unwrap_or_default());
+            launches.extend(core.system.notices().map(|notices| notices.clicks.take()).unwrap_or_default());
             (launches, arrived.unwrap_or_default())
         };
         for arrived in arrived {
@@ -621,6 +625,8 @@ impl DesktopHost {
         }
         // Nothing due starts any more.
         core.kernel.ticker = None;
+        core.system.updates().stop();
+        core.runtimes.stop();
         core.take_back_sends(|_| true);
         core.store_unsent();
         // Engines go first: a lane may be waiting for one. The lanes keep working meanwhile.
@@ -695,7 +701,7 @@ mod tests {
         let host = runtime.state.host();
         assert_eq!(host.pending_deep_links(), 2, "a refused link takes no other with it");
         let project = CanonicalDirectory::new(project.to_string_lossy().into_owned()).unwrap();
-        assert_eq!(host.core.borrow().workspace.default_directory(), Some(&project));
+        assert_eq!(host.core.borrow().workspace.first_folder(), Some((project, true)), "the user named it");
         drop(runtime);
         // The place stays taken until the process has ended.
         assert!(claim_root(&root).unwrap().is_none());

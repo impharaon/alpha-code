@@ -50,6 +50,7 @@ use codepuppy_contracts::runtime::{
     ActivationPolicy, ActivationReason, ActivationRecord, LifecycleScope, RuntimeState,
 };
 use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome, StorageFailure};
+use codepuppy_engine::configuration::{ConfigurationUse, HandOver, InEffect};
 use codepuppy_engine::sidecar_wire::{
     HostCodeBeginReply, HostCodeBeginRequest, HostCodeDigest, HostCodeError, HostCodeLoadFailure, HostCodeOutcome,
     HostCodeSettleReply, HostCodeSettleRequest, HubInstallRef, HubInstallRefusal, HubInstallRequest,
@@ -137,10 +138,12 @@ use crate::runtime::{
     StartContext, StartFailure, StopReport, ThreadExecutor,
 };
 
+mod preinstalled;
+
 /// Version of the project trust prompt this host asks; older answers are not carried.
 const TRUST_PROMPT_VERSION: u32 = 1;
 
-/// The global packages this app seeds (`packages/ui-mac/resources/catalog-v2/preinstall-seed.json`).
+/// The global packages this app seeds (`packages/ext/resources/catalog-v2/preinstall-seed.json`).
 /// Installing one marks its row as the seed does, so removing it leaves the tombstone.
 const PREINSTALL_SEED: [&str; 5] =
     ["package:computer-use", "package:core-skills", "package:dev-kit", "package:office", "package:video"];
@@ -239,12 +242,27 @@ pub struct LedgerRecovery {
     pub republished: usize,
 }
 
+/// What keeps an installed package that is on from working, as the released client tells them apart
+/// (`extension-status-projection.ts`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackageTrouble {
+    NeedsKey,
+    NeedsSignIn,
+    /// Its host code failed again and again and is not started any more.
+    Paused,
+    /// It is signed in, and its connector does not answer.
+    Disconnected,
+    Failed,
+}
+
 /// One installed package as pages and readers see it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PackageView {
     pub package: LedgerPackage,
     /// The effective state every channel shows.
     pub state: PackageRuntimeState,
+    /// Why it does not work, when it is on and does not.
+    pub trouble: Option<PackageTrouble>,
     /// How its connectors are by the last tests of them; `None` while nobody tested any.
     pub connector: Option<ConnectorHealth>,
     /// Its connectors, those that are switched off among them.
@@ -255,14 +273,19 @@ pub struct PackageView {
     pub quarantined: bool,
     /// Whether the project of a project-scoped package has not answered the trust prompt yet.
     pub awaits_project_trust: bool,
-    /// Whether what it waits for is a key and not a sign-in.
-    pub needs_key: bool,
     /// The options its definition declares, with what they are set to.
     pub options: Vec<OptionRow>,
     /// The version the catalog has of it that is newer than this one.
     pub update: Option<String>,
     /// The catalog it came from does not offer it any more. It goes on as it is.
     pub is_withdrawn: bool,
+}
+
+impl PackageView {
+    /// Whether what it waits for first is a key and not a sign-in.
+    pub const fn needs_key(&self) -> bool {
+        matches!(self.trouble, Some(PackageTrouble::NeedsKey))
+    }
 }
 
 /// An install a window was asked to agree to. Agreeing covers exactly `definition`.
@@ -307,6 +330,8 @@ pub struct ExtensionsView {
     pub requested: Vec<RequestedView>,
     /// The skills of connectors that wait for the user's consent.
     pub skills: Vec<AskedSkill>,
+    /// From when the user's own configuration counts as it is stored.
+    pub configuration: InEffect,
     /// The connectors that went on or off since the engine that runs was told.
     pub turned: Vec<ConnectorTurn>,
     /// What the user changed about the abilities the engine brings itself.
@@ -463,6 +488,12 @@ pub trait ConnectorLauncher: Send + Sync {
         None
     }
 
+    /// Hands the user's own configuration, as it is stored now, to whatever runs the packages, with `builtin`
+    /// as in [`Self::load_packages`], which has it loaded.
+    fn hand_over_configuration(&self, _builtin: Map<String, Value>) -> HandOver {
+        HandOver::NoneRuns
+    }
+
     /// Whether what runs in `folder` under the name of `turn` is that connector, and not one of the user's own
     /// or of another package. Waits for nothing.
     fn runs(&self, turn: &ConnectorTurn, folder: &CanonicalDirectory) -> bool {
@@ -519,12 +550,20 @@ pub struct CustomizationServices {
     pub catalog: Option<CatalogSource>,
     pub authorizer: Option<Arc<dyn ConnectorSignIns>>,
     pub launcher: Option<Arc<dyn ConnectorLauncher>>,
+    /// The folder of the packages this app comes with.
+    pub preinstalled: Option<PathBuf>,
 }
 
 impl Default for CustomizationServices {
     /// Connectors on this computer's loopback can be tested; nothing else is connected.
     fn default() -> Self {
-        Self { http: Arc::new(LoopbackHttpClient::default()), catalog: None, authorizer: None, launcher: None }
+        Self {
+            http: Arc::new(LoopbackHttpClient::default()),
+            catalog: None,
+            authorizer: None,
+            launcher: None,
+            preinstalled: None,
+        }
     }
 }
 
@@ -1110,6 +1149,8 @@ pub struct ExtensionsHost {
     snapshot: ExtensionRuntimeSnapshotStore,
     /// `None` when the snapshot store lies outside a data root layout, and then nothing is published.
     roots: Option<PackageRoots>,
+    /// Whether the engines that run work by the user's own configuration, which they load with the packages.
+    configuration: ConfigurationUse,
     supervisor: HostCodeSupervisor,
     /// Quarantines the supervisor tripped that the ledger has not recorded yet; retried before the
     /// next change so a crashing package never stays live in the snapshot by accident.
@@ -1157,6 +1198,8 @@ pub struct ExtensionsHost {
     /// Pages and projections read this copy, so drawing a frame never queries the database (R5).
     committed: Committed,
     recovery: LedgerRecovery,
+    /// The packages of this app that could not be installed, each with the reason.
+    not_preinstalled: Vec<(String, CustomizationError)>,
     /// How many manifests [`Self::read_committed`] read so far.
     manifest_scans: Cell<u64>,
     /// How often [`Self::look`] was asked.
@@ -1436,6 +1479,7 @@ impl ExtensionsHost {
             create,
             snapshot,
             roots,
+            configuration: ConfigurationUse::default(),
             supervisor,
             unsaved: Vec::new(),
             manifest_scans: Cell::new(0),
@@ -1464,6 +1508,7 @@ impl ExtensionsHost {
             attempts: HashMap::new(),
             committed: Committed::default(),
             recovery: LedgerRecovery::default(),
+            not_preinstalled: Vec::new(),
         };
         host.recover(now, true);
         host
@@ -1563,6 +1608,16 @@ impl ExtensionsHost {
         }
     }
 
+    /// Has the engines that run load the user's own configuration, where it says something else by now.
+    pub fn follow_configuration(&mut self) {
+        let Some(launcher) = self.services.launcher.clone() else { return };
+        let builtin = self.committed.builtin.engine_config();
+        if self.configuration.handed(launcher.hand_over_configuration(builtin.clone())) {
+            // It is no other code of a package, so the engine that runs can load it.
+            self.configuration.asked(launcher.load_packages(builtin, false));
+        }
+    }
+
     /// Decides anew which packages may run, and hands out their credentials. Returns the connectors that were on.
     fn decide_usable(&mut self) -> Vec<ConnectorTurn> {
         // What was last seen of a connector takes it from nobody: only by running it is it seen to ask for a
@@ -1652,6 +1707,12 @@ impl ExtensionsHost {
     /// The connectors that are on, with what each is started from.
     pub fn launches(&self) -> Vec<ConnectorLaunch> {
         self.connectors_on().map(|(package, connector)| self.launch_of(package, connector, None)).collect()
+    }
+
+    /// The programs of the user the installed `package` says it needs.
+    pub fn programs_needed_by(&self, package: &RuntimePackage) -> Vec<String> {
+        let read = |key| self.existing().ok()??.programs_needed_by(&key).ok();
+        key_of(package).and_then(read).unwrap_or_default()
     }
 
     fn launch_of(
@@ -1889,22 +1950,27 @@ impl ExtensionsHost {
     /// A copy of the committed packages and their states for reading.
     pub fn view(&self) -> ExtensionsView {
         let projection = self.projection();
-        let packages = self.committed.packages.iter().map(|package| PackageView {
-            state: projection
+        let packages = self.committed.packages.iter().map(|package| {
+            let state = projection
                 .packages
                 .iter()
                 .find(|row| row.package.id == package.key.id && row.package.scope == package.key.scope)
-                .map_or(PackageRuntimeState::Disabled, |row| row.state),
-            connector: self.connector_health(&package.key),
-            connectors: self.held_connectors(&package.key),
-            failed_to_load: self.failed_to_load(&package.key),
-            quarantined: matches!(self.supervisor.quarantine_state(&package.key.id), QuarantineState::Tripped { .. }),
-            awaits_project_trust: self.trust_of(package) == ProjectTrustState::Undecided,
-            needs_key: self.needs_key(&package.key),
-            options: self.runtime_package(&package.key).map(options_of).unwrap_or_default(),
-            update: self.update_of(package),
-            is_withdrawn: self.is_withdrawn(package),
-            package: package.clone(),
+                .map_or(PackageRuntimeState::Disabled, |row| row.state);
+            let connector = self.connector_health(&package.key);
+            let quarantine = self.supervisor.quarantine_state(&package.key.id);
+            PackageView {
+                state,
+                trouble: self.trouble(&package.key, state, connector),
+                connector,
+                connectors: self.held_connectors(&package.key),
+                failed_to_load: self.failed_to_load(&package.key),
+                quarantined: matches!(quarantine, QuarantineState::Tripped { .. }),
+                awaits_project_trust: self.trust_of(package) == ProjectTrustState::Undecided,
+                options: self.runtime_package(&package.key).map(options_of).unwrap_or_default(),
+                update: self.update_of(package),
+                is_withdrawn: self.is_withdrawn(package),
+                package: package.clone(),
+            }
         });
         let consents = self.consents.iter().map(|(window, waiting)| {
             let key = PackageKey { id: waiting.definition.id.clone(), scope: waiting.scope.install_scope() };
@@ -1927,6 +1993,7 @@ impl ExtensionsHost {
             consents: consents.collect(),
             requested: requested.collect(),
             skills: self.asked_skills.clone(),
+            configuration: self.configuration.in_effect(),
             turned: self.turned.clone(),
             builtin: self.committed.builtin.clone(),
             is_not_loaded: self.not_loaded.is_some(),
@@ -1944,6 +2011,16 @@ impl ExtensionsHost {
         // What cannot be removed now is with the next change.
         db.sweep_skills(snapshot);
         Ok(())
+    }
+
+    /// Says to the engine that starts that nothing is installed, where there is no ledger: nothing was published
+    /// then, and without any snapshot it runs none of the connectors of the user's own configuration either.
+    pub fn tell_nothing_installed(&self) {
+        if matches!(self.ledger, Ledger::NotCreated) {
+            // A folder it cannot be written to takes the configuration of the engine no more either, which ends
+            // that start.
+            self.snapshot.publish_nothing_installed().ok();
+        }
     }
 
     /// Republishes from `committed` and finishes it. A read or publication that fails leaves the
@@ -2074,6 +2151,28 @@ impl ExtensionsHost {
         self.settle(committed, at)
     }
 
+    /// Ends the sign-in that waits for the user as cancelled. Returns the number of this turn, each one more than the
+    /// one before; a sign-in the user asks for takes one as well.
+    pub(super) fn end_sign_in(&self) -> u64 {
+        self.services.authorizer.as_ref().map_or(0, |authorizer| authorizer.take_turn())
+    }
+
+    /// Takes back every credential the packages were given and every sign-in of their connectors the ledger
+    /// knows of. A sign-in that still waits for the user ends as cancelled.
+    pub(super) fn forget_credentials(&mut self, at: UtcTimestamp) -> Result<(), CustomizationError> {
+        self.observe(at);
+        if self.signing_in.take().is_some()
+            && let Some(authorizer) = &self.services.authorizer
+        {
+            authorizer.take_turn();
+        }
+        // Whatever was observed of a connector was observed with them.
+        self.forget_connectors(|_, _| true);
+        let Some(db) = self.existing()? else { return Ok(()) };
+        let committed = db.forget_credentials_tx(at)?;
+        self.settle(committed, at)
+    }
+
     /// Uninstalls a package; a preinstalled one leaves a tombstone so it is never reinstalled
     /// behind the user's back.
     pub fn uninstall(&mut self, key: &PackageKey, at: UtcTimestamp) -> Result<(), CustomizationError> {
@@ -2110,6 +2209,22 @@ impl ExtensionsHost {
     /// stops loading the package now and after a restart.
     pub fn host_code_crashed(&mut self, report: &CrashReport, clock: &dyn ClockPort) -> Vec<SupervisorEvent> {
         self.record_crash(report, clock, None)
+    }
+
+    /// The computer goes to sleep: the code of a package is not held to what it does not do meanwhile.
+    pub fn system_sleeps(&mut self) {
+        self.supervisor.notify_system_sleep();
+    }
+
+    /// The computer woke, and the code of the packages has some time to find its feet.
+    pub fn system_woke(&mut self, clock: &dyn ClockPort) {
+        self.supervisor.notify_system_wake(clock);
+    }
+
+    /// What the supervisor makes of the attempts now.
+    #[cfg(test)]
+    pub(super) fn judge_attempts(&mut self, clock: &dyn ClockPort) -> Vec<SupervisorEvent> {
+        self.supervisor.tick(clock)
     }
 
     /// [`Self::host_code_crashed`], recorded as `reason` when the engine named it itself.
@@ -2181,10 +2296,11 @@ impl ExtensionsHost {
     /// Every engine that runs works by the packages as they were with `change`. Returns whether one waited for
     /// that.
     pub fn engine_loaded(&mut self, change: u64) -> bool {
+        let is_configured = self.configuration.loaded(change);
         let waited = self.unloaded.len();
         self.unloaded.retain(|_, wanted| *wanted > change);
         let failed = self.not_loaded.take_if(|failed| *failed <= change);
-        self.unloaded.len() < waited || failed.is_some()
+        is_configured || self.unloaded.len() < waited || failed.is_some()
     }
 
     /// An engine that runs could not load the packages as they were with `change`. Returns whether that is news.
@@ -2975,14 +3091,35 @@ impl ExtensionsHost {
         HubStatusReply::Items { items: items.collect() }
     }
 
+    /// What keeps the package `key` in `state` from working, with a connector that is as `connector` says.
+    fn trouble(
+        &self,
+        key: &PackageKey,
+        state: PackageRuntimeState,
+        connector: Option<ConnectorHealth>,
+    ) -> Option<PackageTrouble> {
+        match state {
+            PackageRuntimeState::Quarantined(_) => Some(PackageTrouble::Paused),
+            PackageRuntimeState::NeedsConsent => Some(PackageTrouble::Failed),
+            PackageRuntimeState::NeedsAuth => {
+                let needs_key = self.unmet(key).iter().any(|(_, needs)| !needs.secrets.is_empty());
+                Some(if needs_key { PackageTrouble::NeedsKey } else { PackageTrouble::NeedsSignIn })
+            }
+            PackageRuntimeState::Active if connector? == ConnectorHealth::Failed => {
+                let is_authorized = !self.connections_of(key).is_empty();
+                Some(if is_authorized { PackageTrouble::Disconnected } else { PackageTrouble::Failed })
+            }
+            PackageRuntimeState::Active | PackageRuntimeState::Disabled | PackageRuntimeState::PendingReload => None,
+        }
+    }
+
     fn status_words(&self, row: &PackageView) -> (&'static str, &'static [&'static str]) {
-        let key = &row.package.key;
-        let authorized = !self.connections_of(key).is_empty();
+        let authorized = !self.connections_of(&row.package.key).is_empty();
         match row.state {
             PackageRuntimeState::Disabled => ("disabled", &["details"]),
             PackageRuntimeState::Quarantined(_) => ("startup_isolated", &["details", "retry"]),
             PackageRuntimeState::NeedsConsent => ("error", &["details", "retry"]),
-            PackageRuntimeState::NeedsAuth if self.unmet(key).iter().any(|(_, needs)| !needs.secrets.is_empty()) => {
+            PackageRuntimeState::NeedsAuth if row.trouble == Some(PackageTrouble::NeedsKey) => {
                 ("needs_config", &["configure", "get_api_key"])
             }
             PackageRuntimeState::NeedsAuth => ("needs_auth", &["authorize"]),

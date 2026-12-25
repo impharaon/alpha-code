@@ -6,24 +6,32 @@ use std::path::PathBuf;
 
 use codepuppy_contracts::entities::AccountEpoch;
 
+pub mod addon_runners;
+pub mod assets;
 pub mod clock;
 pub mod credentials;
 pub mod crypto;
 pub mod data_root;
+pub mod disk_image;
 mod ed25519;
 pub mod fence;
 pub mod filesystem;
 pub mod fs_identity;
 pub mod hardening;
+pub mod line_server;
+pub mod login_shell;
 pub mod network;
+pub mod own_files;
 pub mod package_managers;
 pub mod packaging;
 pub mod process;
+pub mod programs;
 pub mod proxy;
 pub mod pty;
 pub mod redaction;
 pub mod release_manifest;
 pub mod repository;
+pub mod rpc_child;
 pub mod signature;
 pub mod single_instance;
 mod subprocess;
@@ -39,7 +47,7 @@ pub use credentials::{
 pub use crypto::{OsSecretSource, SecretSource};
 pub use data_root::{
     ELECTRON_DATA_DIRS, PlatformError, RootPreparationError, UserFolders, default_data_root, native_data_dir,
-    prepare_channel_root, user_folders, user_home,
+    prepare_channel_root, updates_dir, user_folders, user_home,
 };
 pub use ed25519::Ed25519Verifier;
 pub use fence::{
@@ -58,26 +66,28 @@ pub use hardening::{
     make_executable, owner_only_effective, restrict_directory_to_owner, restrict_file_to_owner, sync_directory,
     windows_owner_only_acl_args,
 };
+pub use login_shell::{LoginShell, ShellExports, user_variable};
 pub use network::{
     BrowserError, BrowserOpener, CatalogFetchError, CloudCredentialPort, CloudEndpoint, CloudPath, CloudRouteTable,
-    CurlHttpsClient, EndpointSource, HttpExchangePort, HttpRequest, HttpResponse, HttpUrl, HttpVerb,
-    LoopbackHttpClient, PlatformAccountGateway, PlatformCloudTransport, PlatformModelCatalog, ReconcileEndpoint,
-    SignInClient, SystemBrowserOpener, SystemHttpClient, TransportFailure, UploadSourcePort, user_proxy,
+    CurlFileFetcher, CurlHttpsClient, EndpointSource, FileFetch, FileFetchFailure, FileFetchPort, HttpExchangePort,
+    HttpRequest, HttpResponse, HttpUrl, HttpVerb, LoopbackHttpClient, ModelApi, PlatformAccountGateway,
+    PlatformCloudTransport, PlatformModelCatalog, ProbeFailure, ProbeTarget, ReconcileEndpoint, RequestError,
+    ServiceProbe, SignInClient, SystemBrowserOpener, SystemHttpClient, TransportFailure, UploadSourcePort, user_proxy,
 };
 pub use package_managers::{
     EnginePackageManagers, HomebrewInstallation, PackageLease, PackageManagerSetup, PackageManagers, PackageStop,
     PlannedCommand, PlannedKind,
 };
 pub use packaging::{
-    LauncherDescriptorError, WINDOWS_LAUNCHER_DESCRIPTOR, WindowsLauncherDescriptor, installed_program, own_executable,
-    packaged_resources,
+    LauncherDescriptorError, WINDOWS_LAUNCHER_DESCRIPTOR, WindowsLauncherDescriptor, bundle_identifier,
+    installed_program, own_executable, packaged_resources,
 };
 pub use process::{
     ExitCode, ManagedChild, ProcessSpec, ProcessSupervisor, ReleaseOutcome, StopOutcome, SuperviseError, SupervisedId,
 };
 pub use proxy::{
-    EgressDecision, EgressDecisionPort, EgressProxyHost, EgressTarget, GateRefusal, GateVerdict, LoopbackEndpoint,
-    PluginMcpConnector, ProxyFence, parse_request_head,
+    EgressDecision, EgressDecisionPort, EgressOutcome, EgressProxyHost, EgressTarget, GateRefusal, GateVerdict,
+    LoopbackEndpoint, PluginMcpConnector, ProxyFence, parse_request_head,
 };
 pub use pty::{PtyError, PtyOutputChunk, PtySessionHandle, PtySessionSpec, PtySize, PtySupervisor};
 pub use release_manifest::{

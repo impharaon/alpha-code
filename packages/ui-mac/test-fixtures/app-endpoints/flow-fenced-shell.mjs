@@ -18,6 +18,8 @@ const out = []
 const err = []
 shell.stdout.on("data", (chunk) => out.push(chunk))
 shell.stderr.on("data", (chunk) => err.push(chunk))
+// A source that never reads its input may be over before it is written (EPIPE). What it printed and its exit are judged, not that.
+shell.stdio[3].on("error", () => {})
 shell.stdio[3].end(Buffer.from(dataHex, "hex"))
 const [exit] = await once(shell, "close")
 console.log(JSON.stringify({ exit, stdout: Buffer.concat(out).toString(), stderr: Buffer.concat(err).toString() }))

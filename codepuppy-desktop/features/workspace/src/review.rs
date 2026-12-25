@@ -1,12 +1,14 @@
 //! What changed: in the last turn of the chat, or everything git says of the folder with what can be done about
 //! it.
 
-use codepuppy_ui::components::{EmptyState, IconButton, Menu, MenuItem};
-use codepuppy_ui::{ActionListButton, IconName, Message, Node};
+use std::sync::Arc;
+
+use codepuppy_ui::components::{IconButton, Menu, MenuItem, RailEmpty, RailPage};
+use codepuppy_ui::{ActionListButton, DiffLine, DiffLineTint, DiffRow, IconName, Message, Node, nodes};
 
 use crate::{
-    CHANGES_KEY, ChangeAction, ChangedFileView, DiffLineKind, DiffLineView, FeatureAction, HUNKS_KEY, REVIEW_MENU_KEY,
-    REVIEW_SHOWN_KEY, ReviewShown, ViewProps, turn,
+    CHANGES_KEY, ChangeAction, ChangedFileView, DiffLineKind, FeatureAction, HUNKS_KEY, REVIEW_MENU_KEY,
+    REVIEW_SHOWN_KEY, ReviewShown, UnifiedDiffHunkView, ViewProps, turn,
 };
 
 /// The buttons every changed file carries, in [`ChangeAction`] order.
@@ -25,6 +27,14 @@ pub(crate) fn menu(props: &ViewProps) -> Node {
     Menu::new(button).items(ReviewShown::ALL.into_iter().enumerate().map(item)).into()
 }
 
+/// Whether the page only says that there is nothing, which takes the height of the page.
+pub(crate) fn is_empty(props: &ViewProps) -> bool {
+    match props.review_shown {
+        ReviewShown::Turn => turn::is_empty(&props.turn),
+        ReviewShown::All => props.changes.as_ref().is_some_and(Vec::is_empty),
+    }
+}
+
 pub(crate) fn view(props: &ViewProps) -> Vec<Node> {
     match props.review_shown {
         ReviewShown::Turn => turn::view(&props.turn),
@@ -37,28 +47,50 @@ pub(crate) fn change_at(props: &ViewProps, index: usize) -> Option<FeatureAction
     let width = CHANGE_BUTTONS.len();
     let change = props.changes.as_ref()?.get(index / width)?;
     let action = ChangeAction::ALL.get(index % width).copied()?;
-    Some(FeatureAction::Change { path: change.path.clone(), action })
+    Some(FeatureAction::Change { path: change.path.clone(), seen: change.seen.clone(), action })
 }
 
 fn change_entry(change: &ChangedFileView) -> String {
     format!("{} {}  +{} −{}", change.kind.letter(), change.path, change.additions, change.deletions)
 }
 
-pub(crate) fn diff_line(line: &DiffLineView) -> String {
-    let prefix = match line.kind {
-        DiffLineKind::Context => ' ',
-        DiffLineKind::Added => '+',
-        DiffLineKind::Removed => '-',
-    };
-    format!("{prefix}{}", line.text)
+/// The lines `hunks` begin with, before and after: what stands in `@@ -12,7 +12,9 @@`.
+fn begins(header: &str) -> Option<[u32; 2]> {
+    let mut sides = header.strip_prefix("@@ -")?.split(" +");
+    let mut number = || sides.next()?.split([',', ' ']).next()?.parse().ok();
+    Some([number()?, number()?])
+}
+
+/// The lines of a change with their numbers, and how many there are between them that did not change.
+pub(crate) fn rows(hunks: &[UnifiedDiffHunkView]) -> Arc<[DiffRow]> {
+    let mut rows = Vec::new();
+    let [mut old, mut new] = [1_u32; 2];
+    for hunk in hunks {
+        let [from_old, from_new] = begins(&hunk.header).unwrap_or([old, new]);
+        let count = from_new.saturating_sub(new) as usize;
+        if count > 0 {
+            rows.push(DiffRow::Fold { count, opens: false });
+        }
+        [old, new] = [from_old, from_new];
+        for line in &hunk.lines {
+            let (kind, number) = match line.kind {
+                DiffLineKind::Context => (DiffLineTint::Same, new),
+                DiffLineKind::Added => (DiffLineTint::Added, new),
+                DiffLineKind::Removed => (DiffLineTint::Removed, old),
+            };
+            old += u32::from(line.kind != DiffLineKind::Added);
+            new += u32::from(line.kind != DiffLineKind::Removed);
+            rows.push(DiffRow::Line(DiffLine { kind, number: Some(number), text: Arc::from(&*line.text) }));
+        }
+    }
+    rows.into()
 }
 
 fn changes(props: &ViewProps) -> Vec<Node> {
     // What git says is not known yet, or git gave no answer: the window said why.
     let Some(changes) = &props.changes else { return Vec::new() };
     if changes.is_empty() {
-        let none = EmptyState::new("workspace/changes-none", Message::WorkspaceReviewNone).icon(IconName::Check);
-        return vec![none.into()];
+        return nodes![RailEmpty::new("workspace/changes-none", RailPage::Changes, Message::WorkspaceReviewNone)];
     }
     let mut nodes = vec![Node::ActionList {
         key: CHANGES_KEY,
@@ -70,18 +102,8 @@ fn changes(props: &ViewProps) -> Vec<Node> {
     let shows_selected =
         props.selected_change.as_ref().is_some_and(|path| changes.iter().any(|change| &change.path == path));
     if shows_selected && !props.hunks.is_empty() {
-        let entries = props
-            .hunks
-            .iter()
-            .flat_map(|hunk| std::iter::once(hunk.header.clone()).chain(hunk.lines.iter().map(diff_line)))
-            .collect();
-        nodes.push(Node::ActionList {
-            key: HUNKS_KEY,
-            label_message: Message::WorkspaceDiffLabel.key(),
-            buttons: Vec::new(),
-            entries,
-            enabled: false,
-        });
+        let label_message = Message::WorkspaceDiffLabel.key();
+        nodes.push(Node::Diff { key: HUNKS_KEY, label_message, rows: rows(&props.hunks), notes: None });
     }
     nodes
 }

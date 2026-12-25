@@ -8,7 +8,7 @@
 //! refused by the sidecar as `invalid-start`. Fields the bootstrap derives from another field
 //! (`paths.database`, `paths.engineConfigDirectory`) are written from that field, so they cannot
 //! disagree. The optional `cloudMcp` member is not modelled: the desktop host no longer writes it
-//! (ADR-055). `documents` and `launchers` belong to their own owners and are not modelled yet.
+//! (ADR-055).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -17,9 +17,10 @@ use std::path::Path;
 use codepuppy_contracts::entities::{EngineGeneration, EnginePurpose, ReleaseChannel};
 use codepuppy_contracts::layout::EngineStoragePaths;
 use codepuppy_contracts::primitives::Redacted;
+use codepuppy_platform::addon_runners::AddonRunners;
 use serde::Serialize;
 
-use super::WireError;
+use super::{PinnedFileKey, WireError};
 
 /// Bootstrap document version this codec writes (`CODEPUPPY_BOOTSTRAP_VERSION`).
 pub const BOOTSTRAP_VERSION: u8 = 3;
@@ -162,6 +163,208 @@ pub struct ModelTimeouts {
     pub chunk_ms: u64,
 }
 
+/// Where the launchers of an installation are, and where they work (`LauncherEnvironment`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LauncherPaths {
+    pub uv: String,
+    pub uvx: String,
+    pub node: String,
+    pub npm_cli: String,
+    pub npx_cli: String,
+    /// The folder of the data root the packages of the connectors are prepared in.
+    pub runtime_root: String,
+}
+
+/// The platforms launchers are packed for (`LauncherPlatform`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum LauncherPlatform {
+    #[serde(rename = "darwin-arm64")]
+    MacOsArm64,
+    #[serde(rename = "win32-x64")]
+    WindowsX64,
+}
+
+impl LauncherPlatform {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MacOsArm64 => "darwin-arm64",
+            Self::WindowsX64 => "win32-x64",
+        }
+    }
+}
+
+/// The launchers that run the connectors which come as packages: uv, npm and the one Node of the installation.
+/// The engine is told them as it starts and hears the very same again before it uses them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LauncherEnvironment {
+    platform: LauncherPlatform,
+    pin_set: String,
+    uv: AbsolutePath,
+    uvx: AbsolutePath,
+    node: AbsolutePath,
+    npm_cli: AbsolutePath,
+    npx_cli: AbsolutePath,
+    runtime_root: AbsolutePath,
+    python_file_id: PinnedFileKey,
+    package_manager_env: PackageManagerEnvironment,
+    environment: BTreeMap<String, String>,
+    first_party_cache_roots: BTreeMap<String, AbsolutePath>,
+}
+
+impl LauncherEnvironment {
+    /// `pin_set` names the versions the launchers were packed from. `cache_roots` are the folders of the
+    /// connectors of this application that keep files of their own, by what the installation calls them.
+    pub fn new(
+        platform: LauncherPlatform,
+        pin_set: &str,
+        paths: &LauncherPaths,
+        python: PinnedFileKey,
+        package_manager_env: PackageManagerEnvironment,
+        environment: BTreeMap<String, String>,
+        cache_roots: BTreeMap<String, String>,
+    ) -> Result<Self, WireError> {
+        let at = |path: &str, field| AbsolutePath::new(path, field);
+        if !is_sha256(pin_set) {
+            return Err(WireError::InvalidField("launchers.pinSet"));
+        }
+        let of_platform = |rest: &str| !rest.is_empty() && !rest.contains('/');
+        let python_of = format!("python/{}/", platform.as_str());
+        if !python.as_str().strip_prefix(&python_of).is_some_and(of_platform) {
+            return Err(WireError::InvalidField("launchers.pythonFileId"));
+        }
+        let plain = |name: &str| {
+            !matches!(name, "" | "." | "..")
+                && !name.contains(|c: char| c.is_control() || matches!(c, '/' | '\\' | ':'))
+        };
+        let cache_roots = cache_roots.into_iter().map(|(name, path)| {
+            let field = "launchers.firstPartyCacheRoots";
+            if plain(&name) { Ok((name, at(&path, field)?)) } else { Err(WireError::InvalidField(field)) }
+        });
+        Ok(Self {
+            platform,
+            pin_set: pin_set.to_owned(),
+            uv: at(&paths.uv, "launchers.uv")?,
+            uvx: at(&paths.uvx, "launchers.uvx")?,
+            node: at(&paths.node, "launchers.node")?,
+            npm_cli: at(&paths.npm_cli, "launchers.npmCli")?,
+            npx_cli: at(&paths.npx_cli, "launchers.npxCli")?,
+            runtime_root: at(&paths.runtime_root, "launchers.runtimeRoot")?,
+            python_file_id: python,
+            package_manager_env,
+            environment,
+            first_party_cache_roots: cache_roots.collect::<Result<_, _>>()?,
+        })
+    }
+
+    /// The Node that runs the connectors of this application.
+    pub fn node(&self) -> &str {
+        &self.node.0
+    }
+
+    pub fn runtime_root(&self) -> &Path {
+        Path::new(&self.runtime_root.0)
+    }
+
+    pub const fn python(&self) -> &PinnedFileKey {
+        &self.python_file_id
+    }
+
+    pub const fn platform(&self) -> LauncherPlatform {
+        self.platform
+    }
+
+    /// The variables every program of a connector gets.
+    pub const fn environment(&self) -> &BTreeMap<String, String> {
+        &self.environment
+    }
+
+    /// The same programs for the installation an extension declares, which runs outside the fence.
+    pub fn for_addons(&self) -> AddonRunners {
+        AddonRunners {
+            uvx: Path::new(&self.uvx.0).to_path_buf(),
+            node: Path::new(&self.node.0).to_path_buf(),
+            npx_cli: Path::new(&self.npx_cli.0).to_path_buf(),
+            python: self.environment.get("UV_PYTHON").cloned(),
+            pythons: self.runtime_root().join("addon-python"),
+        }
+    }
+
+    /// The folder the connector called `name` keeps its files in.
+    pub fn cache_root(&self, name: &str) -> Option<&str> {
+        self.first_party_cache_roots.get(name).map(|path| path.0.as_str())
+    }
+}
+
+/// A file of the manifest of an installation that the document tools may ask for (`PinnedFiles["files"][number]`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PinnedArchive {
+    pub id: PinnedFileKey,
+    pub family: &'static str,
+    pub target: LauncherPlatform,
+    pub version: String,
+    pub origin_url: String,
+    pub sha256: String,
+    pub bytes: u64,
+    pub provenance_url: String,
+}
+
+/// What the document tools work with (`DocumentBootstrap`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentBootstrap {
+    python: AbsolutePath,
+    assets: AbsolutePath,
+    templates: AbsolutePath,
+    document_runtime_root: AbsolutePath,
+    verify: AbsolutePath,
+    render: AbsolutePath,
+    recalculate: AbsolutePath,
+    libreoffice: Vec<PinnedArchive>,
+}
+
+impl DocumentBootstrap {
+    /// `python` runs the document tools, `assets` holds their templates and fonts, `runtime` the scripts that
+    /// check, draw and calculate; `runtime_root` is the folder of the data root they work in.
+    pub fn new(
+        python: &Path,
+        assets: &Path,
+        runtime: &Path,
+        runtime_root: &Path,
+        libreoffice: Vec<PinnedArchive>,
+    ) -> Result<Self, WireError> {
+        let https = |url: &str| url.starts_with("https://");
+        let whole = |pin: &PinnedArchive| {
+            let of_target = format!("libreoffice/{}/", pin.target.as_str());
+            pin.family == "libreoffice"
+                && pin.id.as_str().strip_prefix(&of_target).is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
+                && !pin.version.is_empty()
+                && https(&pin.origin_url)
+                && https(&pin.provenance_url)
+                && is_sha256(&pin.sha256)
+                && positive_safe(pin.bytes, "documents.libreoffice").is_ok()
+        };
+        if !libreoffice.iter().all(whole) {
+            return Err(WireError::InvalidField("documents.libreoffice"));
+        }
+        Ok(Self {
+            python: AbsolutePath::of(python, "documents.python")?,
+            assets: AbsolutePath::of(assets, "documents.assets")?,
+            templates: AbsolutePath::of(&assets.join("templates"), "documents.templates")?,
+            document_runtime_root: AbsolutePath::of(runtime_root, "documents.documentRuntimeRoot")?,
+            verify: AbsolutePath::of(&runtime.join("verify_runtime.py"), "documents.verify")?,
+            render: AbsolutePath::of(&runtime.join("render_document.py"), "documents.render")?,
+            recalculate: AbsolutePath::of(&runtime.join("recalculate_document.py"), "documents.recalculate")?,
+            libreoffice,
+        })
+    }
+}
+
+pub(super) fn is_sha256(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// Everything the host decides for one bootstrap document.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BootstrapInput {
@@ -182,6 +385,10 @@ pub struct BootstrapInput {
     pub sidecar_generation: Option<EngineGeneration>,
     pub model_timeouts: Option<ModelTimeouts>,
     pub memory_inject_disabled: bool,
+    /// Absent: the installation carries none, and package connectors run what the user has.
+    pub launchers: Option<LauncherEnvironment>,
+    /// Absent: the installation carries no document tools.
+    pub documents: Option<DocumentBootstrap>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -286,6 +493,10 @@ pub struct CodePuppyBootstrap {
     #[serde(skip_serializing_if = "Option::is_none")]
     sidecar_generation: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    documents: Option<DocumentBootstrap>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    launchers: Option<LauncherEnvironment>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     model_timeouts: Option<ModelTimeouts>,
     #[serde(skip_serializing_if = "Option::is_none")]
     memory: Option<MemoryWire>,
@@ -336,7 +547,7 @@ fn credential_free_url(raw: &str, field: &'static str) -> Result<String, WireErr
 
 fn account(value: &str) -> Result<String, WireError> {
     let hex = value.strip_prefix("acct:").unwrap_or_default();
-    if hex.len() != 64 || !hex.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) {
+    if !is_sha256(hex) {
         return Err(WireError::InvalidField("policy.account"));
     }
     Ok(value.to_owned())
@@ -363,6 +574,8 @@ impl CodePuppyBootstrap {
             sidecar_generation,
             model_timeouts,
             memory_inject_disabled,
+            launchers,
+            documents,
         } = input;
         let storage = StorageWire::new(&paths.engine_storage)?;
         let (ext_plugin, ext_bundled_manifest) = match &paths.ext {
@@ -448,6 +661,8 @@ impl CodePuppyBootstrap {
             network: NetworkWire { egress_proxy: egress_proxy_port.map(|port| format!("http://127.0.0.1:{port}")) },
             switches,
             sidecar_generation,
+            documents,
+            launchers,
             model_timeouts,
             memory: memory_inject_disabled.then_some(MemoryWire { inject_disabled: true }),
         })

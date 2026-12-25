@@ -22,7 +22,7 @@ import { existsSync, readFileSync, readdirSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
 import { RELEASE_CHANNELS, verifyReleaseManifestBytes, type ReleaseManifestV1 } from "../native-package/release-manifest"
 import { receiptOf } from "./records"
-import { APP_IDS, BILL_NAME, DATA_ROOTS, ENGINE_DIRECTORY, ENGINE_FILES, PRODUCT_NAMES, RUNTIME_MANIFEST, SBOM_FILE, forbiddenContents, missingContents } from "../native-package/candidate"
+import { APP_IDS, BILL_NAME, DATA_ROOTS, ENGINE_DIRECTORY, ENGINE_FILES, NOTICE_FILE, PRODUCT_NAMES, RUNTIME_MANIFEST, SBOM_FILE, SERVICES, SERVICE_PROGRAMS, forbiddenContents, missingContents } from "../native-package/candidate"
 import { reportProblems } from "../native-package/benchmarks"
 import { EVIDENCE_FILE, MANIFEST_FILE, SAMPLES, TRUST_FILE, UPGRADE_FILE, feedBridgeProblems } from "../native-package/release"
 import { buildSbom, checkSbom, type RuntimeManifest } from "../native-package/sbom"
@@ -48,6 +48,7 @@ export const G10_EVIDENCE = dirname(receiptOf("g10-evidence.json"))
 export const G10_BENCHMARKS = receiptOf("t25-benchmarks.json")
 const SCRIPTS = "scripts/native-package"
 const APP = "apps/desktop"
+const PRODUCTION = `${APP}/src/composition/production.rs`
 const DATA_ROOT = "crates/codepuppy-platform/src/data_root.rs"
 const ENGINE = "apps/desktop/src/composition/managed_engine.rs"
 
@@ -171,9 +172,13 @@ function checkBundleRules(report: Report) {
   for (const { subject, path, text } of REFUSED) {
     if (forbiddenContents([{ path, bytes: Buffer.from(text) }], machine).length === 0) report("bundle-rule", subject, location, `a candidate with ${path} (${subject}) is not refused`)
   }
+  // One that names no file is there when anything lies in its place.
+  const services = SERVICES.filter(service => service.destination !== NOTICE_FILE)
+    .flatMap(({ destination, requiredFiles }) => (requiredFiles.length > 0 ? requiredFiles.map(file => `${destination}/${file}`) : [destination]))
+    .filter((path, _, all) => !all.some(other => other.startsWith(`${path}/`)) && !Object.values(SERVICE_PROGRAMS).some(program => program.startsWith(`${path}/`)))
   const names = [
-    "Contents/Info.plist", "Contents/PkgInfo", "Contents/_CodeSignature/CodeResources", `Contents/MacOS/${PRODUCT_NAMES.prod}`, `Contents/Resources/${SBOM_FILE}`, "Contents/Resources/icon.icns",
-    ...[...Object.values(ENGINE_FILES), RUNTIME_MANIFEST, "node/LICENSE", "assets/web-tree-sitter/tree-sitter.wasm"].map(engine),
+    "Contents/Info.plist", "Contents/PkgInfo", "Contents/_CodeSignature/CodeResources", `Contents/MacOS/${PRODUCT_NAMES.prod}`, `Contents/Resources/${SBOM_FILE}`, `Contents/Resources/${NOTICE_FILE}`, "Contents/Resources/icon.icns",
+    ...new Set([...Object.values(ENGINE_FILES), RUNTIME_MANIFEST, "node/LICENSE", "assets/web-tree-sitter/tree-sitter.wasm", ...Object.values(SERVICE_PROGRAMS), ...services].map(engine)),
   ]
   // The engine takes the variable out of what its children inherit; that is no use of Electron.
   const plain = names.map(path => ({ path, bytes: Buffer.from(path.endsWith(".js") ? "delete env.ELECTRON_RUN_AS_NODE" : "") }))
@@ -217,17 +222,20 @@ function checkLayout(files: Map<string, string>, report: Report) {
   for (const path of ["engine", ENGINE_FILES.node, ENGINE_FILES.entry, ENGINE_FILES.fence, dirname(ENGINE_FILES.ext), ENGINE_FILES.office]) {
     if (!install.includes(path.split("/").map(part => `.join("${part}")`).join(""))) report("package-layout", path, ENGINE + ":1", `the desktop does not look for ${path} in an installed engine`)
   }
+  const page = dirname(ENGINE_FILES.officePage)
+  if (!files.get(PRODUCTION)?.includes(`.join("engine").join("${page}")`)) report("package-layout", page, PRODUCTION + ":1", `the desktop does not look for ${page} in an installed engine`)
 }
 
 function checkScripts(scripts: Map<string, string>, report: Report) {
   const uses = {
     "build-candidate.ts": ["forbiddenContents(", "missingContents(", "processorProblems(", "tellingProblems(", "checkSbom(", "releaseProblems(", "buildEngineRuntime(", `"codesign"`, "chooseBuild(", "= clientVersion()", "= versionProblems(", "...identityProblems(", "await holding(out,", "exchange(made, out)"],
-    "engine-runtime.ts": ["placeNode(", "askNode("],
+    "engine-runtime.ts": ["placeNode(", "askNode(", "await placeServices(", "signPrograms(", "await checkServices("],
     "engine-drive.ts": ["= runningProblems(", "= turnProblems("],
-    "verify-candidate.ts": ["openCandidate(", "unpack(opened,", "...links.problems", "driveEngine(", `"--headless-smoke"`, `"--engine-smoke"`, "lsof", `"otool"`, "ownedChildrenAfterExit", "smokeProblems(", "strayEngine("],
+    "verify-candidate.ts": ["openCandidate(", "unpack(opened,", "...links.problems", "driveEngine(", `"--headless-smoke"`, `"--engine-smoke"`, "await checkServices(", "lsof", `"otool"`, "ownedChildrenAfterExit", "smokeProblems(", "strayEngine("],
     // What has to hold before anything of a candidate is unpacked or started.
     "detached.ts": ["releaseProblems(", "checkSbom(", "bundleDigest(", "runtimeManifest(", "refuse(manifestProblems(", "...versionProblems(", "...identityProblems(", "...missingContents(", "...forbiddenContents(", "...processorProblems(", "...tellingProblems("],
     "verify-t22-t25.ts": ["openCandidate(", "unpack(opened,"],
+    "verify-services.ts": ["openCandidate(", "unpack(opened,", "downloadBuildAsset("],
     "run-benchmarks.ts": ["openCandidate(", "unpack(opened,"],
     // Who is replaced and who takes the place, and what is seen before a released client is started and before it installs.
     "verify-upgrade.ts": ["unpack(opened,", "= replacementProblems(", `"a keychain is in reach"`, "untouched(when)", "flatMap(applicationsIn)", "arrived() &&", "= await offer(native, true)", "smokeProblems(", "request.targetBundleURL", "!request.launchAfterInstallation"],
@@ -245,7 +253,7 @@ function checkScripts(scripts: Map<string, string>, report: Report) {
     // Only the coexistence run builds the older client; a candidate has no input there, whatever its comments speak of.
     const older = electron || name === "verify-coexistence.ts" ? undefined : text.replace(/^\s*(?:\/\/|\/?\*).*$/gm, "").match(/packages\/ui-mac[^"`]*/)?.[0]
     if (older) report("packaging-script", name, `${SCRIPTS}/${name}:1`, `${name} takes ${older} from the older client`)
-    const makes = ["build-candidate.ts", "builds.ts", "engine-runtime.ts", "node-runtime.ts"].includes(name)
+    const makes = ["build-candidate.ts", "builds.ts", "engine-runtime.ts", "node-runtime.ts", "services.ts"].includes(name)
     const developers = !makes ? undefined : text.match(/which\("node"\)|\bvalues\.(node|version)\b|\benv\.\w*(NODE|SDK|BUILD)\w*/)?.[0]
     if (developers) report("packaging-script", name, `${SCRIPTS}/${name}:1`, `${name} takes ${developers} from whoever runs it`)
     const home = text.match(/\/Users\/(?!<)[a-z][\w.-]*\//)?.[0]
@@ -286,7 +294,8 @@ function checkRelease(files: Map<string, string>, inputs: G10Inputs, report: Rep
   const bill = buildSbom(input)
   if (bill !== buildSbom({ ...input, runtime: { ...runtime, files: runtime.files.toReversed() } })) report("sbom", "determinism", SCRIPTS + "/sbom.ts:1", "the bill depends on the order of its inputs")
   for (const problem of checkSbom(bill, input)) report("sbom", "content", SCRIPTS + "/sbom.ts:1", problem)
-  if (checkSbom(bill.replace(runtime.files[0]!.sha256, "0".repeat(64)), input).length === 0) report("sbom", "digest", SCRIPTS + "/sbom.ts:1", "a bill with another digest is accepted")
+  const listed = runtime.files.flatMap(file => ("link" in file ? [] : [file.sha256]))
+  if (checkSbom(bill.replace(listed[0]!, "0".repeat(64)), input).length === 0) report("sbom", "digest", SCRIPTS + "/sbom.ts:1", "a bill with another digest is accepted")
   if (manifest.sbom.filename !== SBOM_FILE || manifest.sbom.format !== "CycloneDX-1.6") report("sbom", "format", at(MANIFEST_FILE), "the manifest names no CycloneDX 1.6 bill")
   if (sha256(bill) !== manifest.sbom.sha256) report("sbom", "candidate", at(MANIFEST_FILE), "the bill the signed manifest names is not the one the inputs of the candidate give")
   return manifest

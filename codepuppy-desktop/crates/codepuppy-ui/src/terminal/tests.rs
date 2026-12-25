@@ -34,10 +34,12 @@ fn page_view(page: &Page, cx: &mut Cx<Page>) -> El {
         has_focus: page.has_focus,
         foot: TerminalFoot { is_running: true, shell: Some(String::from("zsh")), is_fenced: page.is_fenced },
     };
-    render_node(&node, context, |page: &mut Page, intent| match intent {
+    let terminal = render_node(&node, context, |page: &mut Page, intent| match intent {
         UiIntent::Terminal { terminal: TERMINAL, act } => page.acts.push(act),
         other => panic!("{other:?}"),
-    })
+    });
+    // The page it is on takes what the window has left, and is as high as what is on it at least.
+    col().w_full().h_full().child(col().w_full().grow(1.0).child(terminal))
 }
 
 /// A page with a terminal of three rows that has scrolled by 100 lines.
@@ -82,6 +84,30 @@ fn a_terminal_is_read_row_by_row_and_says_how_much_room_there_is() {
     assert!(f32::from(rows) * height / 3.0 >= height, "{rows}");
     let foot = nodes.values().find(|node| node.author_id() == Some(&terminal_foot_key(TERMINAL))).unwrap();
     assert_eq!(foot.label().or(foot.value()), Some("运行中 · zsh · 80×3"), "the line under it is read as one");
+}
+
+/// The terminal gets the size the page has room for. Were there more room with more rows, the size would go
+/// back and forth between the two.
+#[test]
+fn the_room_does_not_depend_on_how_many_rows_are_shown() {
+    let mut rt = page();
+    let mut fits = |rows: u16| {
+        let view = Arc::make_mut(&mut rt.state.view);
+        (view.rows, view.lines) = (rows, vec![line("a row", TerminalLook::default()); usize::from(rows)]);
+        for height in [600.0, 900.0] {
+            rt.state.acts.clear();
+            rt.set_viewport((900.0, height), 2.0);
+            rt.invalidate();
+            rt.frame(0.0);
+            rt.frame(0.0);
+        }
+        match rt.state.acts[..] {
+            [TerminalAct::Fits { rows, .. }] => rows,
+            ref acts => panic!("{acts:?}"),
+        }
+    };
+    let room = fits(3);
+    assert_eq!([room - 1, room, room + 1].map(&mut fits), [room; 3]);
 }
 
 /// The words of the line under the screen that are drawn.

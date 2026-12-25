@@ -4,8 +4,8 @@ import { StdioClientTransport } from "@modelcontextprotocol/client/stdio"
 import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
-import { buildVideoMcp } from "../../scripts/build-video-mcp"
-import { createVideoServer } from "../../resources/video-mcp/server"
+import { buildVideoMcp } from "../../../ext/scripts/build-video-mcp"
+import { createVideoServer } from "../../../ext/resources/video-mcp/server"
 import { videoToolDefinitions } from "../../../ext/host/video-mcp/contracts"
 import { videoServerDefinition } from "./codepuppy-video"
 import { VIDEO_SERVICE_COMMAND } from "../../../ext/host/shared/video-service"
@@ -65,11 +65,11 @@ test("bundled video discovers its actual definitions without preparing models an
 
 test("local video progress carries full processing facts over the actual SDK before the original call completes", async () => {
   const { VIDEO_PROGRESS_KEY } = await import("../../../schema/src/codepuppy-video-progress")
-  const { fail } = await import("../../resources/video-mcp/runtime")
+  const { fail } = await import("../../../ext/resources/video-mcp/runtime")
   const observed = Promise.withResolvers<void>()
   const received: unknown[] = []
   const directory = await mkdtemp(path.join(tmpdir(), "video-progress-"))
-  const runtime: import("../../resources/video-mcp/runtime").VideoRuntime = {
+  const runtime: import("../../../ext/resources/video-mcp/runtime").VideoRuntime = {
     directory, cacheRoot: directory, recipe: {speech:"wire-only",frames:"wire-only",media:"wire-only"}, platform: "darwin-arm64", signal: new AbortController().signal, progress: () => {},
     async component() {
       await this.progress({ phase: "decoding", completed: 1500, total: 9000, unit: "ms" })

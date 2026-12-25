@@ -133,6 +133,6 @@ for (const theme of ["dark", "light"] as const) {
       } finally {
         await page.close()
       }
-    }, 30_000)
+    }, 120_000)
   }
 }

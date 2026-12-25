@@ -19,7 +19,8 @@ import { cpSync, mkdirSync, rmSync, writeFileSync } from "node:fs"
 import { basename, join, resolve } from "node:path"
 import { parseArgs } from "node:util"
 import { ENGINE_SPANS, POPULATIONS, SPANS, cell, cellName, contract, ranOf, reportProblems, subjectOf, summary, type Measured, type Population, type Run, type Start } from "./benchmarks"
-import { buildReleaseTest, bundleFiles } from "./build-candidate"
+import { buildReleaseTest } from "./build-candidate"
+import { bundleFiles } from "./bundle-files"
 import { executable } from "./candidate"
 import { detachedEnvironment, detachedFolder, dropFromMemory, machineFacts, madeFrom, openCandidate, place, sourceProblems, unpack } from "./detached"
 
@@ -79,7 +80,7 @@ async function main() {
     for (let run = 0; run < runs; run++) {
       const copies = join(folder, `${run}-copies`)
       mkdirSync(copies, { recursive: true })
-      cpSync(unpacked, join(copies, basename(unpacked)), { recursive: true })
+      cpSync(unpacked, join(copies, basename(unpacked)), { recursive: true, verbatimSymlinks: true })
       const nothing = {
         candidate: [executable(join(copies, basename(unpacked))), "--headless-smoke", "--data-root", join(copies, "data")],
         testProgram: [place(built, join(copies, "driver")).path, "--list"],
@@ -102,7 +103,7 @@ async function main() {
           CODEPUPPY_BENCHMARK_RUN: JSON.stringify({ step, folder: here, ...population, starts, spawnedAtMs }),
         })
         mkdirSync(join(here, "app"), { recursive: true })
-        cpSync(unpacked, join(here, "app", basename(unpacked)), { recursive: true })
+        cpSync(unpacked, join(here, "app", basename(unpacked)), { recursive: true, verbatimSymlinks: true })
         const copy = bundleFiles(join(here, "app", basename(unpacked)))
         const filled = await start([filler.path, "--exact", RUN_TEST], here, order("fill", 0))
         if (filled.code !== 0 || !filled.out.includes(" 1 passed;")) throw new Error(`the data root of ${cellName(population)} was not filled:\n${filled.out}${filled.err}`)

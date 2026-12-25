@@ -1,0 +1,160 @@
+//! Whether a model service answers with a key: the smallest question there is, one word to one model
+//! (`packages/ui-mac/src/main/provider-test.ts`). It goes straight to the service the user has set up,
+//! never through the platform, and nothing of the answer is kept.
+
+use std::fmt;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use codepuppy_contracts::primitives::Redacted;
+use serde_json::json;
+
+use crate::network::http::{HttpExchangePort, HttpRequest, HttpUrl, HttpVerb, RequestError, TransportFailure};
+
+/// How long a service has to answer.
+pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(12);
+/// The version of its interface a service of the Anthropic kind is asked in.
+const ANTHROPIC_VERSION: &str = "2023-06-01";
+/// How much of what a service said is told, in characters.
+const SAID_MAX: usize = 160;
+
+/// The interface a model service has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ModelApi {
+    OpenAi,
+    Anthropic,
+}
+
+/// The service that is asked, and with what.
+#[derive(Clone, Debug)]
+pub struct ProbeTarget {
+    pub api: ModelApi,
+    pub base_url: String,
+    pub model: String,
+    pub key: Redacted<String>,
+}
+
+/// Why a service did not answer as it should.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ProbeFailure {
+    #[error("the address is not one a key is sent to: {0}")]
+    Address(RequestError),
+    #[error("the key cannot stand in a request")]
+    Key,
+    #[error("the service did not answer in time")]
+    Timeout,
+    #[error("the service could not be reached")]
+    Unreachable,
+    /// What it answered instead, as much of it as is told.
+    #[error("the service answered with status {status}")]
+    Refused { status: u16, said: String },
+}
+
+/// Asks model services.
+pub struct ServiceProbe {
+    http: Arc<dyn HttpExchangePort>,
+    timeout: Duration,
+}
+
+impl fmt::Debug for ServiceProbe {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServiceProbe").finish_non_exhaustive()
+    }
+}
+
+impl ServiceProbe {
+    pub fn new(http: Arc<dyn HttpExchangePort>) -> Self {
+        Self { http, timeout: DEFAULT_PROBE_TIMEOUT }
+    }
+
+    pub const fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// How long the service took to answer.
+    pub fn ask(&self, target: ProbeTarget) -> Result<Duration, ProbeFailure> {
+        let ProbeTarget { api, base_url, model, key } = target;
+        let path = match api {
+            ModelApi::OpenAi => "chat/completions",
+            ModelApi::Anthropic => "messages",
+        };
+        let url =
+            HttpUrl::parse(&format!("{}/{path}", base_url.trim_end_matches('/'))).map_err(ProbeFailure::Address)?;
+        let question = json!({ "model": model, "max_tokens": 1, "messages": [{ "role": "user", "content": "ping" }] });
+        let request = HttpRequest::new(HttpVerb::Post, url, self.timeout)
+            .header("Content-Type", "application/json")
+            .and_then(|request| match api {
+                ModelApi::OpenAi => request.bearer(key),
+                ModelApi::Anthropic => request.header("anthropic-version", ANTHROPIC_VERSION)?.api_key(key),
+            })
+            .map_err(|_| ProbeFailure::Key)?
+            .body(question.to_string().into_bytes());
+        let asked = Instant::now();
+        let response = self.http.exchange(&request).map_err(|failure| match failure {
+            TransportFailure::Timeout => ProbeFailure::Timeout,
+            _ => ProbeFailure::Unreachable,
+        })?;
+        if (200..300).contains(&response.status) {
+            return Ok(asked.elapsed());
+        }
+        let said = String::from_utf8_lossy(&response.body).chars().take(SAID_MAX).collect();
+        Err(ProbeFailure::Refused { status: response.status, said })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use serde_json::Value;
+
+    use super::*;
+    use crate::network::SystemHttpClient;
+    use crate::network::test_server::{Reply, TestServer, closed_port};
+
+    /// The two requests, answers and addresses of `packages/ui-mac/src/main/provider-test.fast.test.ts`.
+    #[test]
+    fn a_service_is_asked_one_word_in_its_own_interface_and_its_answer_is_told() {
+        let server = TestServer::start(vec![
+            Reply::json(200, "{}"),
+            Reply::json(200, "{}"),
+            Reply::json(401, "err"),
+            Reply::json(500, ""),
+            Reply::Hang,
+        ]);
+        let probe = ServiceProbe::new(Arc::new(SystemHttpClient::default())).with_timeout(Duration::from_millis(300));
+        let target = |api, base_url: String| ProbeTarget {
+            api,
+            base_url,
+            model: String::from("deepseek-chat"),
+            key: Redacted::new(String::from("sk-raw")),
+        };
+        probe.ask(target(ModelApi::OpenAi, format!("{}/v1", server.base()))).unwrap();
+        let received = server.next_request();
+        assert_eq!(received.request_line(), "POST /v1/chat/completions HTTP/1.1");
+        assert_eq!(received.header("authorization").as_deref(), Some("Bearer sk-raw"));
+        assert_eq!(received.header("content-type").as_deref(), Some("application/json"));
+        let question: Value = serde_json::from_slice(&received.body).unwrap();
+        let expected =
+            json!({ "model": "deepseek-chat", "max_tokens": 1, "messages": [{ "role": "user", "content": "ping" }] });
+        assert_eq!(question, expected);
+
+        probe.ask(target(ModelApi::Anthropic, format!("{}/v1//", server.base()))).unwrap();
+        let received = server.next_request();
+        assert_eq!(received.request_line(), "POST /v1/messages HTTP/1.1");
+        assert_eq!(received.header("x-api-key").as_deref(), Some("sk-raw"));
+        assert_eq!(received.header("anthropic-version").as_deref(), Some("2023-06-01"));
+        assert_eq!(received.header("authorization"), None);
+
+        let ask = || probe.ask(target(ModelApi::OpenAi, server.base()));
+        assert_eq!(ask(), Err(ProbeFailure::Refused { status: 401, said: String::from("err") }));
+        assert_eq!(ask(), Err(ProbeFailure::Refused { status: 500, said: String::new() }));
+        assert_eq!(ask(), Err(ProbeFailure::Timeout));
+        let nobody = target(ModelApi::OpenAi, format!("http://127.0.0.1:{}", closed_port()));
+        assert_eq!(probe.ask(nobody), Err(ProbeFailure::Unreachable));
+        let plain = target(ModelApi::OpenAi, String::from("http://llm.corp.example/v1"));
+        assert_eq!(probe.ask(plain), Err(ProbeFailure::Address(RequestError::InsecureScheme)));
+        let open = target(ModelApi::Anthropic, server.base());
+        assert!(!format!("{open:?}").contains("sk-raw"), "a target never shows its key");
+    }
+}

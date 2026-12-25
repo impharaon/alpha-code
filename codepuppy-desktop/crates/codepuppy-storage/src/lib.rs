@@ -6,6 +6,7 @@ pub mod account_store;
 pub mod app_store;
 pub mod approval_journal;
 pub mod capability_store;
+pub mod chats;
 pub mod custom_providers_document;
 pub mod data_wipe;
 pub mod domain_stores;
@@ -16,6 +17,7 @@ pub mod layout;
 pub mod memory_store;
 pub mod packages_db;
 pub mod policy_repository;
+pub mod projects_store;
 mod quarantine;
 pub mod runtime_snapshot;
 pub mod settings_store;
@@ -43,13 +45,14 @@ pub use domain_stores::{
 };
 pub use engine_inputs::{EngineInputFiles, PublishedRoute};
 pub use engine_paths::{EngineStorageError, EngineStorageInput, resolve_engine_storage_paths};
-pub use io::{WriteHardening, classify, read_raw, write_durable};
+pub use io::{WriteHardening, classify, read_raw, write_durable, written_at};
 pub use layout::{cloud_state_path, is_retired_in_native, relative_path, resolve_data_layout, writable_path};
 pub use memory_store::{MemoryFileStore, data_root_memory_dir, user_memory_dir};
 pub use packages_db::{
     AfterCommit, Cleanup, CommittedTx, EntryKey, LedgerCommit, PACKAGES_TABLES, PackagesDb, PackagesDbError,
     PreparedTx, RecoveryReport, RuntimeSnapshotInputs, TxId, TxOp,
 };
+pub use projects_store::ProjectsFileStore;
 pub use runtime_snapshot::{
     EnabledSkillDir, ExtensionRuntimeSnapshotV1, HostCodeBinding, RUNTIME_SNAPSHOT_VERSION, RuntimeEntry,
     RuntimePackage, RuntimeProjectTrust, RuntimeScope, SkillDirScope, TargetPlatform,

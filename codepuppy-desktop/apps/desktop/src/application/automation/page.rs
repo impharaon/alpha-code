@@ -781,12 +781,12 @@ impl HostCore {
         Ok(())
     }
 
-    /// Has `window` work in `folder`, in the chat `session` or a new one.
+    /// Has `window` work in `folder`, where the user went from the page, in the chat `session` or a new one.
     pub(super) fn go_to_folder(&mut self, window: WindowId, folder: CanonicalDirectory, session: Option<SessionId>) {
         let directory = Some(folder.as_str().to_owned());
         let route = DeepLinkRoute::OpenChat { directory, session_id: session, prompt: None };
         if let Some(state) = self.windows.get_mut(&window) {
-            state.opening.push_back(Opening::Link(route));
+            state.opening.push_back(Opening::Link { route, by_user: true });
         }
         self.open_waiting(window);
     }

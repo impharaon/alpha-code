@@ -12,14 +12,15 @@ alpha-code 的**后端隔离扩展**:零改 opencode 源码的 server plugin + �
 - 产物:`dist/server.js`(`bun build --target node --format esm`,见 `scripts/build.ts`)
 - `package.json` 的 `exports`:`types` 走源码、`default`(运行时)走 `dist/server.js`
 
-## 本包的四处源码
+## 本包的五处源码
 
 - `src/`:扩展与自有工具,打成 `dist/server.js`,在引擎里运行。
 - `host/`:引擎宿主。`host/main/sidecar.ts` 是引擎进程的入口,`host/main/execution-file-worker.ts` 是它的围栏文件工人;桌面端与它共用的线格式在 `host/shared/`。
 - `engine/`:引擎包的入口与接缝,由 `scripts/build-engine.ts --out <目录>` 用上游自己的 Node 构建配置打包。
 - `native/`:围栏插件的 C 源码,由 `scripts/build-fence-addon.ts --out <文件>` 编译。
+- `office-page/`:画出 Word、Excel、PowerPoint 原版式的预览页,由 `scripts/build-office-page.ts --out <目录>` 打包;与宿主的约定在 `wire.ts`。
 
-四处都是原生候选包的产品输入(`scripts/native-package/engine-runtime.ts`);旧端 `packages/ui-mac` 只是它们的使用者,这里的生产代码不得反过来引用旧端(`src/ext-imports.test.ts`)。
+五处都是原生候选包的产品输入(`scripts/native-package/engine-runtime.ts`);旧端 `packages/ui-mac` 只是它们的使用者,这里的生产代码不得反过来引用旧端(`src/ext-imports.test.ts`)。
 
 ## 构建
 

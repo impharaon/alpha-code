@@ -2,9 +2,12 @@
 
 use std::sync::Arc;
 
-use codepuppy_ui::{Choice, DiffPress, DiffRow, Message, Node, UiIntent};
+use codepuppy_contracts::session::{ChangeSide, CommentId};
+use codepuppy_ui::components::{Button, ChangesHead, InlineNotice, RailEmpty, RailPage, Skeleton};
+use codepuppy_ui::{DiffPress, DiffRow, Message, Node, Tone, UiIntent, nodes};
 
 use crate::FeatureAction;
+use crate::comments::{self, TurnNote};
 
 /// Key of the changed files and their lines.
 pub const TURN_KEY: &str = "workspace/turn-rows";
@@ -38,8 +41,9 @@ impl TurnState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TurnChangesView {
     pub files: usize,
-    /// How many files, and how many lines came and went.
-    pub summary: String,
+    /// How many lines came, and how many went.
+    pub additions: u32,
+    pub deletions: u32,
     /// The two sides stand beside each other.
     pub split: bool,
     /// There is room for that.
@@ -49,6 +53,8 @@ pub struct TurnChangesView {
     pub rows: Arc<[DiffRow]>,
     /// What each of `rows` is a row of.
     pub places: Arc<[TurnPlace]>,
+    /// What the rows say is written under the lines.
+    pub notes: Vec<TurnNote>,
 }
 
 /// The file a row belongs to, and the run of lines or the changed block it is part of.
@@ -80,56 +86,51 @@ pub enum TurnAction {
         path: Arc<str>,
         onwards: bool,
     },
+    /// Write about the line with this number.
+    Comment {
+        path: Arc<str>,
+        side: ChangeSide,
+        line: u32,
+    },
+    EditComment(CommentId),
+    RemoveComment(CommentId),
+    /// What is being written is a comment now.
+    SaveComment,
+    /// Give up what is being written.
+    CancelComment,
+}
+
+/// Whether the page has the height of the rail: it says that there is nothing.
+pub(crate) const fn is_empty(turn: &TurnState) -> bool {
+    matches!(turn, TurnState::Clean | TurnState::NoRepository)
 }
 
 pub(crate) fn view(turn: &TurnState) -> Vec<Node> {
-    let says = |title: Message, next: Message| {
-        vec![
-            Node::Notice { key: "workspace/turn-state", message: title.key() },
-            Node::Notice { key: "workspace/turn-next", message: next.key() },
-        ]
+    let says = |page, title: Message, next: Message| {
+        nodes![RailEmpty::new("workspace/turn-state", page, title).description(next)]
     };
     let shown = match turn {
-        TurnState::Reading => {
-            return vec![Node::Notice { key: "workspace/turn-state", message: Message::CommonLoading.key() }];
-        }
+        TurnState::Reading => return nodes![Skeleton::new("workspace/turn-state").lines(6)],
         TurnState::NoRepository => {
-            return says(Message::WorkspaceTurnNoRepository, Message::WorkspaceTurnNoRepositoryNext);
+            let next = Message::WorkspaceTurnNoRepositoryNext;
+            return says(RailPage::NoRepository, Message::WorkspaceTurnNoRepository, next);
         }
-        TurnState::Clean => return says(Message::WorkspaceTurnClean, Message::WorkspaceTurnCleanNext),
+        TurnState::Clean => {
+            return says(RailPage::Changes, Message::WorkspaceTurnClean, Message::WorkspaceTurnCleanNext);
+        }
         TurnState::Failed => {
-            return vec![
-                Node::Alert { key: "workspace/turn-state", message: Message::WorkspaceTurnFailed.key() },
-                Node::Button {
-                    key: "workspace/turn-read",
-                    message: Message::WorkspacePreviewReload.key(),
-                    command: TURN_READ_COMMAND,
-                    enabled: true,
-                },
-            ];
+            let again = Button::new("workspace/turn-read", Message::CommonRetry).sm().press(TURN_READ_COMMAND);
+            let said = InlineNotice::new("workspace/turn-state", Tone::Danger, Message::WorkspaceTurnFailed);
+            return nodes![said.actions(nodes![again])];
         }
         TurnState::Changed(shown) => shown,
     };
-    let layout = |key, message: Message, split: bool| {
-        Choice::message(key, message.key(), shown.split == split, !split || shown.can_split)
-    };
-    let all = if shown.all_open { Message::WorkspaceTurnCollapseAll } else { Message::WorkspaceTurnExpandAll };
-    let head = vec![
-        Node::Text { key: "workspace/turn-summary", text: shown.summary.clone() },
-        Node::Tabs {
-            key: TURN_LAYOUT_KEY,
-            label_message: Message::WorkspaceTurnLayout.key(),
-            tabs: vec![
-                layout("workspace/turn-unified", Message::WorkspaceTurnUnified, false),
-                layout("workspace/turn-split", Message::WorkspaceTurnSplit, true),
-            ],
-        },
-        Node::Button { key: "workspace/turn-all", message: all.key(), command: TURN_ALL_COMMAND, enabled: true },
-    ];
-    vec![
-        Node::Row { key: "workspace/turn-head", children: head },
-        Node::Diff { key: TURN_KEY, label_message: Message::WorkspaceTurnLabel.key(), rows: Arc::clone(&shown.rows) },
-    ]
+    let head = ChangesHead::new("workspace/turn-head", shown.files, shown.additions, shown.deletions)
+        .sides(TURN_LAYOUT_KEY, shown.split, shown.can_split)
+        .all(TURN_ALL_COMMAND, shown.all_open);
+    let rows = Arc::clone(&shown.rows);
+    let notes = Some(comments::nodes_of(&shown.notes));
+    nodes![head, Node::Diff { key: TURN_KEY, label_message: Message::WorkspaceTurnLabel.key(), rows, notes }]
 }
 
 /// What a press on [`view`] asks for.
@@ -159,10 +160,11 @@ pub(crate) fn intent_action(turn: &TurnState, intent: UiIntent) -> Option<Featur
                 }
                 (DiffRow::Blocks { .. }, DiffPress::PreviousBlock) => TurnAction::GoOn { path, onwards: false },
                 (DiffRow::Blocks { .. }, DiffPress::NextBlock) => TurnAction::GoOn { path, onwards: true },
+                (row, DiffPress::Comment(side)) => comments::comment_on(row, path, side)?,
                 _ => return None,
             }
         }
-        _ => return None,
+        _ => comments::intent_action(&shown.notes, intent)?,
     };
     Some(FeatureAction::Review(action))
 }

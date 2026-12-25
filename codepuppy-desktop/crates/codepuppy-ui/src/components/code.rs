@@ -9,6 +9,7 @@ use rune::{AnimExt, ColorSpan, Curve, Easing, El, SpanStyle, TextStyle, TxHandle
 
 use super::button::IconButton;
 use super::draw::{Draw, outlined, raised};
+use super::layout::{TextSize, Weight};
 use crate::i18n::Message;
 use crate::icons::IconName;
 use crate::theme::{Palette, Swatch};
@@ -19,7 +20,7 @@ mod view;
 
 pub(crate) use tokens::{Token, tokens};
 pub use view::CodeView;
-pub(crate) use view::{Document, coloured_line, columns_of, pages};
+pub(crate) use view::{Document, Lines, coloured_line, columns_of, look, pages};
 
 /// How many seconds the copy button says that it copied.
 const COPIED_FOR: f32 = 1.5;
@@ -44,31 +45,55 @@ impl Token {
 }
 
 /// `code` as it stands in an answer: every line on one line, and what is too wide scrolls in its own frame.
-/// The button that copies it shows under the pointer and while the keyboard is on it.
-pub(super) fn code_block(draw: &Draw<'_>, key: &str, code: &str, language: &str) -> El {
+/// The button that copies it, and the one that has it opened by itself, show under the pointer and while the
+/// keyboard is on them.
+pub(super) fn code_block(draw: &Draw<'_>, key: &str, code: &str, language: &str, open: Option<TxHandler>) -> El {
+    let palette = draw.palette();
+    let float = row().pin(None, Some(5.0), Some(5.0), None).padding(2.0).radius(radius::MD);
+    let float =
+        outlined(raised(float.fill(palette.panel_background.color()), draw.theme.shadows.xs), palette.border_faint);
+    let float = float.group_opacity(0.0, 1.0).child(copy_button(draw, format!("{key}:copy"), Message::CodeCopy, code));
+    let float = float.children(open.map(|open| {
+        let button = IconButton::new(format!("{key}:open"), IconName::Maximize, Message::AnswerOpenBlock);
+        button.sm().drawn(draw, Some(open))
+    }));
+
+    let frame = col().w_full().radius(radius::MD).clip_rounded(radius::MD).hover_group().role("code");
+    outlined(frame.fill(palette.subtle_background.color()), palette.border_faint)
+        .padding(1.0)
+        .child(lines(draw, key, code, language, 1.6))
+        .child(float)
+}
+
+/// `code` as it stands in a file (`.ui-code`): its language and the button that copies it are over it.
+pub(super) fn code_in_file(draw: &Draw<'_>, key: &str, code: &str, language: &str) -> El {
+    let palette = draw.palette();
+    let name = if language.is_empty() { draw.word(Message::CodeUnnamed) } else { language };
+    let name = draw.line(name, TextSize::Caption, Weight::Regular, palette.text_muted);
+    let head = row().w_full().h(34.0).shrink_by(0.0).items_center().gap(8.0).pl(12.0).pr(6.0);
+    let head = head.border_sides([0.0, 0.0, 1.0, 0.0], palette.border_faint.color());
+    let head = head.child(row().min_w(0.0).grow(1.0).shrink().child(name));
+    let head = head.child(copy_button(draw, format!("{key}:copy"), Message::CodeCopy, code));
+
+    let frame = col().w_full().radius(radius::LG).clip_rounded(radius::LG).role("code");
+    let frame = outlined(frame.fill(palette.code_background.color()), palette.border_faint).padding(1.0);
+    frame.child(head).child(lines(draw, key, code, language, 1.65))
+}
+
+/// The lines of `code` in their colours, `leading` times as high as its letters.
+fn lines(draw: &Draw<'_>, key: &str, code: &str, language: &str, leading: f32) -> El {
     let palette = draw.palette();
     let size = draw.theme.typography.caption;
     let colours: Rc<[ColorSpan]> = tokens(code, language)
         .into_iter()
         .map(|(place, token)| ColorSpan::new(place.start as u32, place.end as u32, token.ink(palette).color()))
         .collect();
-    let style = draw.theme.typography.code(size).lh(size * 1.6).features(LETTERS);
+    let style = draw.theme.typography.code(size).lh(size * leading).features(LETTERS);
     let lines = text(code).font(style).color(palette.text_primary.color()).nowrap().by_line();
     let lines = lines.color_spans_shared(colours).span_styles(tabs(code, style, TAB));
     let lines = lines.selectable(true).copy_breaks(2, 2);
     let scroller = col().key(format!("{key}:lines")).w_full().scroll_x();
-    let scroller = scroller.child(col().items_start().px(12.0).py(10.0).child(lines));
-
-    let float = row().pin(None, Some(5.0), Some(5.0), None).padding(2.0).radius(radius::MD);
-    let float =
-        outlined(raised(float.fill(palette.panel_background.color()), draw.theme.shadows.xs), palette.border_faint);
-    let float = float.group_opacity(0.0, 1.0).child(copy_button(draw, format!("{key}:copy"), Message::CodeCopy, code));
-
-    let frame = col().w_full().radius(radius::MD).clip_rounded(radius::MD).hover_group().role("code");
-    outlined(frame.fill(palette.subtle_background.color()), palette.border_faint)
-        .padding(1.0)
-        .child(scroller)
-        .child(float)
+    scroller.child(col().items_start().px(12.0).py(10.0).child(lines))
 }
 
 /// The room of every tab in `code` beyond that of a space: it goes on to the next stop, one every `columns`,

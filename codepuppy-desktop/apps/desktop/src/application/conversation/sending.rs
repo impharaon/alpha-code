@@ -13,7 +13,7 @@
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use codepuppy_contracts::models::{PreflightBlockReason, SendBlockReason};
-use codepuppy_contracts::session::PromptSubmissionSnapshot;
+use codepuppy_contracts::session::{CommentedLine, PromptPartSnapshotV1, PromptSubmissionSnapshot};
 use codepuppy_models::{ChatChoice, SessionBinding};
 use codepuppy_session::{HeldBack, PreparedPrompt, SentCommand, StartedChat};
 
@@ -22,7 +22,7 @@ use crate::application::engine_events::EngineEffect;
 use crate::application::models::DISCOVERY;
 use crate::application::receipts::nothing;
 use crate::composition::engine::{EngineAnswer, EnginePoll, StartingEngine};
-use crate::composition::managed_engine::{MissingEngine, predecessor_may_run};
+use crate::composition::managed_engine::{MissingEngine, chats_were_not_copied, predecessor_may_run};
 use crate::runtime::AcquireError;
 
 /// A message that waits. It goes out as it was when send was pressed, whatever the window shows by then.
@@ -60,6 +60,18 @@ impl WaitingSend {
 /// Whether the message `submission` may be a command: the engine says what it is once it is asked.
 fn may_call(submission: &PromptSubmissionSnapshot) -> bool {
     codepuppy_session::slash_call(&submission.text).is_some()
+}
+
+/// What `submission` says: its text, or without any the comments that went along.
+fn said(submission: &PromptSubmissionSnapshot) -> &str {
+    if !submission.text.trim().is_empty() {
+        return &submission.text;
+    }
+    let text = submission.parts.iter().rev().find_map(|part| match part {
+        PromptPartSnapshotV1::Text { text } => Some(text.as_str()),
+        _ => None,
+    });
+    text.unwrap_or_default()
 }
 
 /// Whether an engine started now could offer what stops a send. One that runs may have started before the
@@ -225,7 +237,7 @@ impl HostCore {
         // What waits goes first, and what is known of its model by now is what this one is compared with.
         self.follow_waiting_sends();
         let asked = self.chat_choice(&key, settings);
-        let (model, variant, is_decided) = match self.checked(&key, &asked, self.message_written(&key)) {
+        let (model, variant, is_decided) = match self.checked(&key, &asked, &self.draft_words(&key)) {
             Some(SendCheck::Nothing) => return Ok(()),
             Some(SendCheck::Ready { model, variant }) => (model, variant, true),
             Some(SendCheck::Blocked(reason)) if !(an_engine_may_help(reason) && self.server.engine().is_some()) => {
@@ -238,11 +250,14 @@ impl HostCore {
             }
         };
         self.conversation.unsent.remove(&key);
+        let outdated = self.outdated_lines(&key);
         let ConversationScope { session, waiting, .. } = &mut self.conversation;
         session.apply(codepuppy_session::Command::SetDraftModel { key: key.clone(), model, variant })?;
         let before = waiting.iter().rfind(|send| send.key() == &key).map(|send| &send.prepared);
         let origin = PromptOrigin::for_followup(delivery);
-        let prepared = match session.prepare_after(before, &key, directory, origin, self.kernel.ids.as_ref()) {
+        let is_outdated = |line: &CommentedLine| outdated.contains(line);
+        let ids = self.kernel.ids.as_ref();
+        let prepared = match session.prepare_after(before, &key, directory, origin, ids, &is_outdated) {
             Ok(prepared) => prepared,
             // Pressed again while this very prompt waits or is on its way.
             Err(SessionError::SubmissionInFlight) => return Ok(()),
@@ -284,12 +299,12 @@ impl HostCore {
         if let Some(model) = submission.model.clone().filter(|_| send.is_decided) {
             let (session, variant) = (Some(SessionBinding::Model(model)), submission.variant.clone());
             let decided = ChatChoice { session, variant, ..ChatChoice::default() };
-            let checked = self.checked(send.key(), &decided, &submission.text);
+            let checked = self.checked(send.key(), &decided, said(submission));
             if !matches!(checked, Some(SendCheck::Blocked(_))) {
                 return checked;
             }
         }
-        self.checked(send.key(), &send.asked, &submission.text)
+        self.checked(send.key(), &send.asked, said(submission))
     }
 
     /// Checks the last submission of `key` read-only, on the prompt lane. Never resends.
@@ -588,6 +603,7 @@ fn engine_notice(error: &AcquireError) -> SendNotice {
         (None, AcquireError::Quarantined | AcquireError::StopTimedOut) => SendNotice::EngineStuck,
         (None, AcquireError::StartFailed(failure)) if !failure.cleaned_up => SendNotice::EngineStuck,
         (None, _) if predecessor_may_run(error) => SendNotice::EngineUnconfirmed,
+        (None, _) if chats_were_not_copied(error) => SendNotice::ChatsNotCopied,
         (None, _) => SendNotice::EngineOffline,
     }
 }

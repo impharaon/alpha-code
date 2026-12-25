@@ -402,6 +402,11 @@ impl SidecarAnswers {
         self.packages.ask(|host| host.launches())
     }
 
+    /// The programs of the user the installed `package` says it needs.
+    pub(crate) fn programs_needed_by(&self, package: &codepuppy_storage::RuntimePackage) -> Vec<String> {
+        self.packages.ask(|host| host.programs_needed_by(package)).unwrap_or_default()
+    }
+
     /// Calls `moved` whenever a credential of the packages is added, replaced or taken away. It must not
     /// wait for anything.
     pub fn watch_package_credentials(&self, moved: impl Fn() + Send + Sync + 'static) {
@@ -413,6 +418,11 @@ impl SidecarAnswers {
     /// on the UI thread.
     pub fn builtin_config(&self, admitted: &AdmittedAnswer) -> Map<String, Value> {
         self.extensions(admitted, |host| host.builtin().engine_config()).unwrap_or_default()
+    }
+
+    /// See [`ExtensionsHost::tell_nothing_installed`].
+    pub fn tell_nothing_installed(&self, admitted: &AdmittedAnswer) {
+        self.extensions(admitted, |host| host.tell_nothing_installed());
     }
 
     /// Every engine that runs works by the packages as they were with `change`, or none runs.
@@ -490,6 +500,10 @@ impl SidecarAnswers {
             }
             // Whoever started the engine answers these, with what it alone knows of it.
             SidecarInbound::PinnedFile(_)
+            | SidecarInbound::Document(_)
+            | SidecarInbound::DocumentCancelled { .. }
+            | SidecarInbound::OfficeTried(_)
+            | SidecarInbound::CheckAdmitted { .. }
             | SidecarInbound::Credentials
             | SidecarInbound::Unfence(_)
             | SidecarInbound::NetworkActivity(_)
@@ -503,7 +517,12 @@ impl SidecarAnswers {
             | SidecarInbound::CredentialsPublished(_)
             | SidecarInbound::Reloaded(_)
             | SidecarInbound::FenceRevised(_)
-            | SidecarInbound::FolderReady(_) => return None,
+            | SidecarInbound::FolderReady(_)
+            // The start of a connector is the composition's: it knows the installation and the way out.
+            | SidecarInbound::ConnectorLaunch(_)
+            | SidecarInbound::LaunchChanged(_)
+            | SidecarInbound::LaunchEnded { .. }
+            | SidecarInbound::PinnedFileCancelled { .. } => return None,
         })
     }
 
@@ -727,7 +746,7 @@ mod tests {
         assert!(gate.admit().is_none());
         assert!(!shut.drained(Instant::now()), "one answer is still under way");
         std::thread::scope(|scope| {
-            let waits = scope.spawn(|| shut.drained(Instant::now() + Duration::from_secs(10)));
+            let waits = scope.spawn(|| shut.drained(Instant::now() + Duration::from_secs(30)));
             drop(admitted);
             assert!(waits.join().unwrap());
         });

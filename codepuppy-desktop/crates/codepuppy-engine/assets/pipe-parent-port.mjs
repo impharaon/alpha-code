@@ -42,6 +42,10 @@ const entry = process.argv.at(-1)
 
 // How this process was started is no setting for the shells and servers the engine starts.
 delete process.env.ELECTRON_RUN_AS_NODE
+// Nor are the options the user has for their own programs one of this process, which some would keep from
+// starting: those it starts get them back.
+if (process.env.CODEPUPPY_NODE_OPTIONS !== undefined) process.env.NODE_OPTIONS = process.env.CODEPUPPY_NODE_OPTIONS
+delete process.env.CODEPUPPY_NODE_OPTIONS
 
 // Everything printed goes to stderr: one stray byte on stdout would break the frame stream.
 Object.defineProperty(process, "stdout", { configurable: true, get: () => process.stderr })

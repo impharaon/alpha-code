@@ -93,10 +93,13 @@ impl Part for Tabs {
                 draw.label(name.clone(), TextSize::Label, weight, ink)
             };
             let count = item.count.map(|count| {
-                super::badge::drawn_badge(draw, &count.to_string(), super::BadgeLook::Tone(Tone::Neutral), true, false)
-                    .a11y_hidden()
+                let look = super::BadgeLook::Tone(Tone::Neutral);
+                super::badge::drawn_badge(draw, &count.to_string(), None, look, true, false).a11y_hidden()
             });
+            // Under the whole tab, and with the button that closes it under that as well.
             let line = el().pin(Some(0.0), None, Some(0.0), Some(0.0)).h(2.0).radius(1.0);
+            let line = is_on.then(|| line.fill(palette.primary.color()));
+            let (line, whole_line) = if item.close.is_some() { (None, line) } else { (line, None) };
             let tab = row()
                 .key(item.key_in(self.key.as_str(), index))
                 .role(Role::Tab.aria())
@@ -114,7 +117,7 @@ impl Part for Tabs {
                 .child(hovered(words))
                 .children(item.is_running.then(|| status_dot(draw, &Status::Running)))
                 .children(count)
-                .children(is_on.then(|| line.fill(palette.primary.color())));
+                .children(line);
             let said: Vec<String> = [
                 item.is_running.then(|| draw.word(Message::CommonRunning).to_owned()),
                 item.count.map(|count| count.to_string()),
@@ -146,7 +149,7 @@ impl Part for Tabs {
                 .hover_fill(hover)
                 .child(icon(IconName::X, 12.0, palette.text_muted).group_color(palette.text_primary.color()))
                 .on_press(draw.press(close));
-            row().items_center().gap(4.0).shrink().child(tab.shrink()).child(button)
+            row().items_center().gap(4.0).shrink().child(tab.shrink()).child(button).children(whole_line)
         });
         let list = row()
             .key(self.key.as_str())
@@ -181,6 +184,7 @@ pub struct Segmented {
     pub chosen: Option<usize>,
     pub is_small: bool,
     pub is_wide: bool,
+    pub is_repeating: bool,
     pub(crate) is_quiet: bool,
 }
 
@@ -195,7 +199,7 @@ impl Segmented {
     ) -> Segmented {
         let (items, chosen) = (super::item::items(items), chosen.into().0);
         let (key, label) = (key.into(), label.into());
-        Segmented { key, label, items, chosen, is_small: false, is_wide: false, is_quiet: false }
+        Segmented { key, label, items, chosen, is_small: false, is_wide: false, is_repeating: false, is_quiet: false }
     }
 
     /// As the review of changes has it: small, the chosen one neither heavier nor with a line around it.
@@ -209,6 +213,8 @@ impl Segmented {
         fn sm() => is_small = true;
         /// As wide as the column, each segment as wide as the others.
         fn wide() => is_wide = true;
+        /// A press on the chosen one arrives too, where it does more than choose.
+        fn repeating() => is_repeating = true;
     }
 }
 
@@ -287,7 +293,7 @@ impl Part for Segmented {
             match &item.gate.reason {
                 Some(reason) => segment.aria_disabled(true).help(draw.say(reason)),
                 None if !is_usable => segment.disabled(true),
-                None if is_on => segment,
+                None if is_on && !self.is_repeating => segment,
                 None => segment.press_on_return().on_press(draw.press(self.key.choice(index, self.items.len()))),
             }
         });

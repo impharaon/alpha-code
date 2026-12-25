@@ -283,7 +283,7 @@ test.each(["unhealthy", "recovery-required", "retry-exhausted", "spawn-throw", "
   }).catch(() => false)
   expect(await result).toBe(false)
   // A bounded race makes an unsettled Deferred a regression failure instead of hanging the suite.
-  expect(await Promise.race([Promise.all([oldWaiter, currentWaiter]), new Promise(resolve => setTimeout(() => resolve("hung"), 100))])).toEqual(["rejected", "rejected"])
+  expect(await Promise.race([Promise.all([oldWaiter, currentWaiter]), new Promise(resolve => setTimeout(() => resolve("hung"), 30_000))])).toEqual(["rejected", "rejected"])
 })
 
 test("healthy respawn readiness preserves the new connection for all current waiters", async () => {

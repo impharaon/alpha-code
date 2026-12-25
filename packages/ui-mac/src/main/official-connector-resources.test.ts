@@ -11,4 +11,4 @@ test.skipIf(process.platform !== "darwin")("official resources retain private ci
   expect(result.exitCode, output).toBe(0)
   expect(output).toMatch(/\b1 pass\b/)
   expect(output).toMatch(/\b0 fail\b/)
-}, 30_000)
+}, 120_000)

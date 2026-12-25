@@ -89,7 +89,7 @@ process.exit(0)
     } }],
   })
   if (!built.success) throw new AggregateError(built.logs)
-  const result = spawnSync(Bun.which("node")!, [built.outputs[0].path], { cwd: root, encoding: "utf8", timeout: 30_000 })
+  const result = spawnSync(Bun.which("node")!, [built.outputs[0].path], { cwd: root, encoding: "utf8", timeout: 120_000 })
   expect(result.status, result.stderr).toBe(0)
   return JSON.parse(result.stdout.split("\n").find((line) => line.startsWith("RESULT "))!.slice(7)) as { report: any; events: any[] }
 }

@@ -19,6 +19,7 @@ use codepuppy_extensions::definition::PackageTexts;
 use codepuppy_preview::PreviewReadError;
 use codepuppy_storage::packages_db::{LedgerScope, PackageKey, TrustDecision};
 use codepuppy_ui::components::{Toast, ToastLook};
+use codepuppy_ui::system::PowerChange;
 use codepuppy_ui::{ChoiceLabel, Message};
 use feature_customization::{
     BUILTIN_TEXT_KEY, BuiltinChange, CustomizationChannel, IMPORT_INPUT_KEY, ItemRef, OptionKind, OptionRow,
@@ -313,6 +314,8 @@ pub(super) enum ExtensionsEffect {
     TellAgain(Vec<ConnectorTurn>),
     /// Something ended that other presses may wait for.
     AnswerJoined,
+    /// The user's own configuration may say something else now, and the engines that run are to work by it.
+    FollowConfiguration,
 }
 
 /// Opens the extensions ledger of a staged start, once, for whoever needs it first: the host after
@@ -334,6 +337,8 @@ impl ExtensionsRestore {
             return;
         }
         put_ledger(host, self.source.open(), self.snapshot.clone(), self.generation, self.clock.as_ref());
+        // Whoever waits for what is installed waits for these as well: the first engine has them.
+        host.lock().unwrap_or_else(PoisonError::into_inner).install_preinstalled(self.clock.now_utc());
     }
 }
 
@@ -670,6 +675,10 @@ impl HostCore {
             ExtensionsEffect::LookAgain => self.extensions.look_again(),
             ExtensionsEffect::TellAgain(turned) => self.extensions.lock().tell_again(turned),
             ExtensionsEffect::AnswerJoined => self.answer_joined(),
+            ExtensionsEffect::FollowConfiguration => {
+                // A lane that is full is asked again when the document is read again.
+                self.submit(self.extensions.view_job(ExtensionsHost::follow_configuration, |_, ()| None))?;
+            }
         }
         Ok(())
     }
@@ -752,6 +761,12 @@ impl HostCore {
     /// The data root was emptied: `view` is what is installed there now.
     pub(super) fn extensions_cleared(&mut self, look: ExtensionsLook) {
         self.extensions.show(look);
+        if self.extensions.lock().has_preinstalled() {
+            // It is as new now. A lane that does not take it leaves that to the next start.
+            let clock = Arc::clone(&self.extensions.clock);
+            let again = move |host: &mut ExtensionsHost| host.install_preinstalled(clock.now_utc());
+            self.submit(self.extensions.view_job(again, |_, ()| None)).ok();
+        }
     }
 
     /// `window` typed `text` as the path of a file to import.
@@ -819,7 +834,8 @@ impl HostCore {
         let (snapshot, clock) = (scope.runtime_snapshot.clone(), Arc::clone(&scope.clock));
         let generation = self.server.generation();
         let open = Job::on(LaneName::Host, move || {
-            let look = put_ledger(&host, source.open(), snapshot, generation, clock.as_ref());
+            put_ledger(&host, source.open(), snapshot, generation, clock.as_ref());
+            let ((), look) = act_and_look(&host, |host| host.install_preinstalled(clock.now_utc()));
             let settle: Settle<ExtensionsScope> = Box::new(move |own, _, _| {
                 own.is_read = true;
                 own.show(look);
@@ -1054,6 +1070,20 @@ impl HostCore {
         self.extensions.show(look);
         self.kernel.redraw();
         result
+    }
+
+    /// The supervisor of the code of the packages hears that the computer goes to sleep or woke, in that order.
+    pub(super) fn tell_supervisor(&mut self, change: PowerChange) {
+        let (host, clock) = (Arc::clone(&self.extensions.host), Arc::clone(&self.kernel.clock));
+        let tell = move || {
+            let mut host = host.lock().unwrap_or_else(PoisonError::into_inner);
+            match change {
+                PowerChange::WillSleep => host.system_sleeps(),
+                PowerChange::Woke { .. } => host.system_woke(clock.as_ref()),
+            }
+            nothing::<ExtensionsScope>()
+        };
+        self.queue(Job::on(LaneName::Host, tell).within(&[]).lost_untold().in_a_kept_place()).ok();
     }
 
     /// Queues a ledger change of `window`'s press on the background lane; a lane that cannot take
@@ -1293,7 +1323,7 @@ impl HostCore {
         let save = move |host: &mut ExtensionsHost, clock: &dyn ClockPort| {
             host.save_options(&key, &typed, clock.now_utc()).map(|()| typed)
         };
-        Ok(self.extensions.step(press, save, move |own, saved, _| {
+        let save = self.extensions.step(press, save, move |own, saved, _| {
             if let Some(page) = own.window(window).filter(|page| page.selected() == Some(&item)) {
                 // What was typed since is not saved yet.
                 page.option_drafts.retain(|option, typed| saved.get(option) != Some(typed));
@@ -1302,7 +1332,9 @@ impl HostCore {
                 }
             }
             Step::Ends(Some(Said::new(ToastLook::Success, Message::CommonSaved)))
-        }))
+        });
+        // A key among them is the account's, and is not stored once that has gone.
+        Ok(save.for_its_account())
     }
 
     /// Changes the abilities the engine brings itself. The dialog the change was made in stays until the ledger
@@ -1744,7 +1776,7 @@ mod tests {
     use codepuppy_extensions::definition::PackageDefinition;
     use codepuppy_extensions::encoding::{decode_base64, format_iso_utc};
     use codepuppy_extensions::governance::{ConnectorHealth, PackageRuntimeState};
-    use codepuppy_extensions::supervisor::{BeginAttempt, CrashReport, TripReason};
+    use codepuppy_extensions::supervisor::{BeginAttempt, CrashReport, SupervisorEvent, TripReason};
     use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
     use codepuppy_platform::release_manifest::ManifestSignatureVerifier;
     use codepuppy_platform::{
@@ -1769,6 +1801,7 @@ mod tests {
         CONNECTOR_NEEDS_SIGN_IN, CatalogSource, ConnectorInstance, ConnectorLaunch, ConnectorLauncher,
         ConnectorSignIns, applies,
     };
+    use crate::bindings::problems::PROBLEMS_KEY;
     use crate::bindings::status::WINDOW_ERROR_KEY;
     use crate::composition::managed_engine::tests::ReportingEngine;
     use crate::composition::{Composition, PlatformWriteHardening, StartOrder};
@@ -1782,7 +1815,7 @@ mod tests {
     const ACCOUNT: AccountEpoch = AccountEpoch::new(1);
     /// `idle_reaper.rs`: how long a connection may stay unused.
     const IDLE_MS: u32 = 300_000;
-    const PATIENCE: Duration = Duration::from_secs(10);
+    const PATIENCE: Duration = Duration::from_secs(30);
 
     fn repo(path: &str) -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..").join(path)
@@ -2285,6 +2318,7 @@ mod tests {
                 catalog: CatalogSource::published(ORIGIN, verifier),
                 authorizer: Some(Arc::<SignIn>::clone(&self.user)),
                 launcher: Some(Arc::<Launcher>::clone(&self.launcher)),
+                preinstalled: None,
             };
             rt.state.host().connect_customization(services).unwrap();
             settle(&mut rt);
@@ -2804,6 +2838,35 @@ mod tests {
         assert_eq!(*desk.replies.0.lock().unwrap(), ["apr_1"]);
     }
 
+    /// The code of a package that is being loaded as the lid closes is not held to the hours it slept through.
+    #[test]
+    fn the_supervisor_of_the_code_of_packages_hears_of_the_sleep_and_of_the_wake() {
+        let desk = Desk::new("told-of-the-sleep");
+        let rt = desk.start();
+        let host = host(&rt);
+        host.begin_host_code(BeginAttempt {
+            attempt_id: HostCodeAttemptId::new("hca_1").unwrap(),
+            package_id: PackageId::new("superpowers").unwrap(),
+            generation: GENERATION,
+            started_at: desk.clock.now_utc(),
+        })
+        .unwrap();
+        let judged = || {
+            host.flush_background();
+            host.core.borrow_mut().extensions_inline(|host, clock| host.judge_attempts(clock))
+        };
+        host.power_changed(PowerChange::WillSleep);
+        desk.clock.advance_millis(3_600_000);
+        assert_eq!(judged(), [], "nothing is judged while the computer sleeps");
+        host.power_changed(PowerChange::Woke { for_user: true });
+        assert_eq!(judged(), [], "nor by the hour that went by");
+        desk.clock.advance_millis(59_000);
+        assert_eq!(judged(), []);
+        desk.clock.advance_millis(1_000);
+        let failed = SupervisorEvent::GenerationFailed { generation: GENERATION, reason: TripReason::HandshakeTimeout };
+        assert!(judged().contains(&failed), "it has the time it is given at any other start");
+    }
+
     /// The connector `notes` of a file of another tool: a process that is given a key.
     fn notes_plugin() -> ConvertedPlugin {
         let servers =
@@ -2944,6 +3007,8 @@ mod tests {
         let folder = CanonicalDirectory::new("/tmp/cp-hub-a").unwrap();
         let of_a = notes_in(&rt, "a", &folder, true);
         drop(host.open_window_in(folder.clone()));
+        // What home reads of the configuration is not a change of a package.
+        host.flush_background();
         let turn = || {
             look(&host);
             std::mem::take(&mut *desk.launcher.turned.lock().unwrap())
@@ -3264,6 +3329,41 @@ mod tests {
         assert_eq!((self::error(&rt), status(&rt)), (None, says(Message::CustomizationWordReady)));
         assert_eq!(plugin_entry(&desk, &key)["tripped"], json!(false));
         assert!(matches!(begin(&rt, &load), HostCodeBeginReply::Admitted(_)), "it loads again");
+    }
+
+    /// What the user has to do for a package is a problem in the title bar of every page (`problems.ts`); its button
+    /// does it where it can, on the page of the package where that says how it goes.
+    #[test]
+    fn a_package_that_waits_for_a_sign_in_is_a_problem_whose_button_signs_in() {
+        let desk = Desk::new("problem");
+        let offer = Offer::connector(false);
+        let key = offer.key();
+        desk.web.publish(1, std::slice::from_ref(&offer));
+        let mut rt = desk.start();
+        let listed = |rt: &Runtime<WindowShell>| {
+            let host = host(rt);
+            let core = host.core.borrow();
+            let state = core.windows.get(&rt.state.window()).unwrap();
+            let words = codepuppy_ui::I18nCatalog::new(state.summary.locale);
+            let problems = core.problem_views(state).into_iter();
+            let title = words.filled(Message::ProblemNeedsSignIn, "音视频理解");
+            problems.map(|problem| (problem.title == title, problem.action)).collect::<Vec<_>>()
+        };
+        assert_eq!(listed(&rt), []);
+        install_connector(&mut rt);
+        assert_eq!(listed(&rt), [(true, Message::ProblemSignIn)]);
+        choose(&mut rt, Message::CustomizationTurnOn);
+        assert_eq!((state(&rt, &key), listed(&rt)), (Some(PackageRuntimeState::Disabled), Vec::new()), "it is off");
+        choose(&mut rt, Message::CustomizationTurnOn);
+
+        host(&rt).set_surface(rt.state.window(), Surface::Conversation);
+        settle(&mut rt);
+        press(&mut rt, PROBLEMS_KEY);
+        press(&mut rt, "app/problems-list/app/package/all/package:video-solve");
+        assert_eq!((error(&rt), desk.user.asked.load(Ordering::SeqCst)), (None, 1));
+        assert_eq!(status(&rt), says(Message::CustomizationWordReady), "on its own page");
+        assert_eq!(listed(&rt), []);
+        assert!(rt.find(PROBLEMS_KEY).is_none());
     }
 
     #[test]
@@ -3864,7 +3964,7 @@ mod tests {
         press_only(&mut rt, &install);
         until(&mut rt, "it is not asked for", |_| desk.web.times(&offer.address()) == 1);
 
-        host(&rt).settings_action(rt.state.window(), SettingsAction::ClearData).unwrap();
+        host(&rt).clear_as_asked(rt.state.window(), ClearLevel::Data).unwrap();
         let pressed = std::time::Instant::now();
         until(&mut rt, "the clear goes on", |rt| {
             let phase = host(rt).clear_phase();

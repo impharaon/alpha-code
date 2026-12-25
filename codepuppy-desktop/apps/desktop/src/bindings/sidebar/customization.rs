@@ -8,7 +8,7 @@ use feature_customization::{CustomizationChannel, ItemRef};
 
 use super::*;
 use crate::application::extensions_host::PackageView;
-use crate::bindings::customization::{name_of, status_of};
+use crate::bindings::customization::{is_here, name_of, status_of};
 
 /// Key of the button that reads the installed packages again.
 pub const REREAD_KEY: &str = "app/packages-reread";
@@ -74,12 +74,9 @@ pub fn customization(
             (None, vec![SidePart::Page(state.actions(nodes![again]).into())])
         }
         PackageList::Known(packages) => {
-            let is_here = |view: &&PackageView| match &view.package.key.scope {
-                InstallScope::Global => true,
-                InstallScope::Project { project_id } => Some(project_id) == project,
-            };
+            let here = packages.iter().filter(|view| is_here(&view.package, project));
             let mut here: Vec<(String, &PackageView)> =
-                packages.iter().filter(is_here).map(|view| (name_of(&view.package, language), view)).collect();
+                here.map(|view| (name_of(&view.package, language), view)).collect();
             // In a Chinese window the names in Latin letters come last, as in the released client.
             let is_last = |name: &str| language == "zh" && name.starts_with(|first: char| first.is_ascii());
             here.sort_by_cached_key(|(name, _)| (is_last(name), name.to_lowercase()));
@@ -101,7 +98,7 @@ fn row(sidebar: &mut Sidebar, name: &str, view: &PackageView) -> SideRow {
     let item = ItemRef { id: key.id.clone(), scope: key.scope.clone() };
     let brand = BrandName::of(name).or_else(|| BrandName::of(key.id.as_str()));
     let mark = brand.map_or(SideMark::Icon(IconName::Package), SideMark::Brand);
-    let (word, state) = status_of(view).word(view.needs_key);
+    let (word, state) = status_of(view).word(view.needs_key());
     let state = match state {
         // Nothing to say but that it works.
         Status::Success => SideMark::Dot(state, says(word)),

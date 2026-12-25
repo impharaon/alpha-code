@@ -112,12 +112,6 @@ impl ExtensionsHost {
         connectors.collect()
     }
 
-    /// Whether the package waits for a key and for no sign-in.
-    pub(super) fn needs_key(&self, key: &PackageKey) -> bool {
-        let unmet = self.unmet(key);
-        !unmet.is_empty() && unmet.iter().all(|(_, needs)| needs.login.is_none())
-    }
-
     /// How the connector `entry` of the package `key` is by its last test. One that answered through an instance
     /// which was reclaimed since is dormant, not failed and not unauthorized (ADR-059#runtime).
     fn health_of(&self, key: &PackageKey, entry: &str) -> Option<ConnectorHealth> {

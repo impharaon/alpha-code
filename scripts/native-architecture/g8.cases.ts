@@ -539,6 +539,28 @@ test("a page of unkeyed or foreign nodes fails", () => {
     [edit(file, "pub fn view(props: &ViewProps) -> Node", "pub fn view(props: &ViewProps) -> String"), "accessible-view: feature-models has no view that answers a codepuppy-ui Node"],
   ]
   for (const [apply, expected] of cases) expect(messagesOf(apply(complete())), expected).toContainEqual(expect.stringContaining(expected))
+  // A page of components only: what makes one is given its key first.
+  const component = append(UI + "/lib.rs", `
+pub struct Stack;
+
+impl Stack {
+    pub fn of(key: impl Into<NodeKey>) -> Stack {
+        Stack
+    }
+
+    pub fn spaced(gap: u8) -> Stack {
+        Stack
+    }
+}
+`)
+  const built = (made: string, from = "use codepuppy_ui::Stack;") => messagesOf(chain(component,
+    edit(file, "    column(props)", "    " + made + ".into()"), edit(file, "use crate::*;", "use crate::*;\n" + from))(complete()))
+  const none = expect.stringContaining("accessible-view: the view of feature-models builds no keyed Node")
+  expect(built('Stack::of("models/root")')).toEqual([])
+  expect(built("Stack::of(ROOT_KEY)")).toEqual([])
+  expect(built('Stack::of("")')).toEqual([expect.stringContaining("page.rs:12: accessible-view: Stack::of of feature-models has no key"), none])
+  expect(built("Stack::spaced(4)")).toEqual([none])
+  expect(built('Stack::of("models/root")', "use elsewhere::Stack;")).toEqual([none])
   const matched = append(file, "\npub fn is_open(node: &Node) -> bool {\n    matches!(node, Node::Column { children, .. } if children.is_empty())\n}\n")
   expect(messagesOf(matched(complete()))).toEqual([])
 })
@@ -591,6 +613,38 @@ test("each control a page draws is taken by its intent_action, and each action i
   expect(messagesOf(left(complete()))).toEqual([])
   const again = edit("features/conversation/src/lib.rs", "UiIntent::Choose { .. } => None,", "UiIntent::Choose { .. } => Some(FeatureAction::EditDraft),")
   expect(messagesOf(chain(left, again)(complete()))).toEqual([expect.stringContaining("FeatureAction::EditDraft of feature-conversation is asked for again: take it from UNOFFERED")])
+})
+
+test("a row of the sidebar asks for an action of a page, and only what a press there comes to does", () => {
+  const file = HOST + "/sidebar.rs"
+  const sidebar = `use super::*;
+use feature_account::FeatureAction as AccountAction;
+
+impl DesktopHost {
+    pub fn sidebar_intent(&self, window: u64, intent: UiIntent) -> Result<(), HostError> {
+        self.pressed(window, intent).map_or(Ok(()), |target| self.go_to(window, target))
+    }
+
+    fn go_to(&self, window: u64, target: Target) -> Result<(), HostError> {
+        match target {
+            Target::Renew => self.account_action(window, AccountAction::Renew),
+        }
+    }
+}
+`
+  const beside = chain(
+    edit("features/account/src/lib.rs", "    Press,", "    Press,\n    Renew,"),
+    edit(HOST + "/account.rs", "Action::Press => self.start(window),", "Action::Press | Action::Renew => self.start(window),"),
+    edit(HOST + "/mod.rs", "mod input;", "mod input;\nmod sidebar;"),
+    tree => new Map(tree).set(file, sidebar))
+  expect(messagesOf(beside(complete()))).toEqual([])
+  const unasked = [expect.stringMatching(/account\/src\/lib\.rs:\d+: feature-action: no control and no key asks for FeatureAction::Renew of feature-account$/)]
+  const cases: Array<[string, Mutation]> = [
+    ["the row does nothing", edit(file, "self.account_action(window, AccountAction::Renew)", "Ok(())")],
+    ["no press comes to it", edit(file, "self.go_to(window, target)", "Ok(())")],
+    ["it is no use case of the sidebar", edit(file, "pub fn sidebar_intent", "pub fn renew_at_midnight")],
+  ]
+  for (const [name, apply] of cases) expect(messagesOf(chain(beside, apply)(complete())), name).toEqual(unasked)
 })
 
 test("an arm that does nothing acts on nothing, whatever stands around it", () => {

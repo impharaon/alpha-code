@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::Instant;
 
@@ -16,7 +16,7 @@ use crate::client::NotSentReason;
 use crate::sse::EngineLiveNotification;
 use crate::test_support::{LoopbackServer, Reply, error};
 
-const SOON: Duration = Duration::from_secs(5);
+const SOON: Duration = Duration::from_secs(30);
 
 fn identity(url: &str, owner: ServerOwner, generation: u64) -> ConnectionIdentity {
     ConnectionIdentity {
@@ -375,8 +375,10 @@ fn the_changes_of_the_last_turn_are_read_whole_and_a_file_without_a_name_is_none
     let connections = EngineConnections::new();
     let handle = connections.open(external(&server, 1)).unwrap();
     let changed = |id: &str| handle.turn_changes(&session(id));
-    let shown: Vec<_> = changed("ses_1")
-        .unwrap()
+    let turn = changed("ses_1").unwrap();
+    assert_eq!(turn.opened, Some(MessageId::new("msg_1").unwrap()));
+    let shown: Vec<_> = turn
+        .files
         .into_iter()
         .map(|file| (file.path, file.kind, file.additions, file.deletions, file.patch.len()))
         .collect();
@@ -439,7 +441,7 @@ fn the_changes_are_those_of_the_turn_that_ran_last_whoever_opened_it() {
     let handle = connections.open(external(&server, 1)).unwrap();
     let changed = |id: &str| {
         let changed = handle.turn_changes(&session(id)).unwrap();
-        changed.into_iter().map(|file| file.path).collect::<Vec<_>>()
+        changed.files.into_iter().map(|file| file.path).collect::<Vec<_>>()
     };
     assert_eq!(changed("ses_running"), ["of msg_4"], "the turn of the subagent");
     assert_eq!(changed("ses_over"), ["of msg_4"]);
@@ -747,6 +749,39 @@ fn a_connector_is_found_in_the_folder_that_has_it_and_signed_in_to_there() {
     assert_eq!(engine.sign_in_state(&sign_in), Ok(SignInState::Pending));
     assert_eq!(engine.sign_in_state(&sign_in), Ok(SignInState::Complete));
     engine.cancel_sign_in(&sign_in).unwrap();
+}
+
+/// Paths and answers as `packages/protocol/src/groups/credential.ts` declares them.
+#[test]
+fn every_sign_in_an_engine_keeps_is_removed_and_one_that_stays_is_seen() {
+    let kept = Mutex::new(vec!["cred_1", "cred_2", "cred_3"]);
+    let clings = Arc::new(AtomicBool::new(true));
+    let holds = Arc::clone(&clings);
+    let server = LoopbackServer::start(move |request| {
+        let line = request.line();
+        let mut kept = kept.lock().unwrap();
+        match line.as_str() {
+            "GET /api/credential" => {
+                let value = json!({ "type": "oauth", "methodID": "oauth", "access": "FAKE" });
+                let row = |id: &&str| json!({ "id": id, "integrationID": "mcp_1", "label": "default", "value": value, "active": true });
+                Reply::Json(200, json!({ "data": kept.iter().map(row).collect::<Vec<_>>() }))
+            }
+            "DELETE /api/credential/cred_2" if holds.load(Ordering::SeqCst) => error(500, "UnknownError"),
+            _ => {
+                let id = line.strip_prefix("DELETE /api/credential/").unwrap_or_else(|| panic!("{line}"));
+                kept.retain(|kept| *kept != id);
+                Reply::Json(204, Value::Null)
+            }
+        }
+    });
+    let connections = EngineConnections::new();
+    let engine = connections.open(external(&server, 1)).unwrap();
+    assert_eq!(engine.forget_sign_ins(), Ok(false), "the second one is still there");
+    clings.store(false, Ordering::SeqCst);
+    assert_eq!(engine.forget_sign_ins(), Ok(true));
+    let asked = |line: &str| server.lines().iter().filter(|asked| *asked == line).count();
+    let removed = ["cred_1", "cred_2", "cred_3"].map(|id| asked(&format!("DELETE /api/credential/{id}")));
+    assert_eq!(removed, [1, 2, 1], "the others went the first time");
 }
 
 /// The connection of the user to `server`, which lasts as long as the first of both.

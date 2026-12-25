@@ -5,6 +5,7 @@
 mod attached;
 pub mod catalog;
 pub mod client;
+pub mod configuration;
 pub mod connection;
 pub mod instructions;
 pub mod jsonc;

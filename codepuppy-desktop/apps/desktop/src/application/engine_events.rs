@@ -1736,7 +1736,7 @@ mod tests {
         host.scroll_conversation(window, TimelineScroll::Older).unwrap();
         let anchor = |host: &DesktopHost| {
             let core = host.core.borrow();
-            core.conversation_props(window, core.windows.get(&window).unwrap(), &core.settings.shared_snapshot()).anchor
+            core.conversation_props(window, core.windows.get(&window).unwrap()).anchor
         };
         let scrolled = anchor(&host);
         assert_ne!(scrolled, feature_conversation::TimelineAnchor::FollowTail);
@@ -1759,8 +1759,7 @@ mod tests {
         assert_eq!(host.chat(window).unwrap().session, Some(first.clone()));
         assert_eq!((anchor(&host), host.draft(window).as_str()), (scrolled, "还有"));
         let core = host.core.borrow();
-        let page =
-            core.conversation_props(window, core.windows.get(&window).unwrap(), &core.settings.shared_snapshot());
+        let page = core.conversation_props(window, core.windows.get(&window).unwrap());
         assert_eq!(page.attachments.iter().map(|chip| chip.name.as_str()).collect::<Vec<_>>(), ["报价.csv"]);
         assert_eq!((page.total_rows, page.timeline.len()), (41, feature_conversation::VIEWPORT_ROWS));
         drop(core);
@@ -2196,7 +2195,7 @@ mod tests {
     // ── tool cards ──────────────────────────────────────────────────────────────────────────
 
     #[test]
-    fn commands_and_edits_open_as_the_settings_say_and_each_card_can_be_turned_over() {
+    fn a_card_of_a_command_or_an_edit_is_folded_until_it_is_turned_over_in_its_window() {
         let (host, engine, window) = chat("tool-cards");
         for (seq, call, tool) in [
             (2, "call_1", "builtin:opencode:shell"),
@@ -2212,7 +2211,7 @@ mod tests {
         let open = |window: WindowId| -> Vec<Option<bool>> {
             let core = host.core.borrow();
             let state = core.windows.get(&window).unwrap();
-            let cards = core.conversation_props(window, state, &core.settings.shared_snapshot()).timeline;
+            let cards = core.conversation_props(window, state).timeline;
             let card = |item| match item {
                 feature_conversation::TimelineItemView::ToolCard(card) => Some(card.expanded),
                 _ => None,
@@ -2225,14 +2224,9 @@ mod tests {
         let other = host.open_window(Surface::Conversation).window();
         host.open_chat_session(other, Some(session("ses_1"))).unwrap();
         assert_eq!(open(other), [Some(false), Some(false), None], "each window turns its own");
-
-        let on = SettingsAction::SetGeneral(feature_settings::GeneralToggle::EditToolPartsExpanded, true);
-        host.settings_action(window, on).unwrap();
-        settle(&host);
-        assert_eq!(open(window), [Some(true), Some(true), None]);
         turn_over("call_1");
         turn_over("call_2");
-        assert_eq!(open(window), [Some(false), Some(false), None]);
+        assert_eq!(open(window), [Some(false), Some(true), None]);
         assert!(engine.answers.lock().unwrap().is_empty());
     }
 
@@ -2587,6 +2581,8 @@ mod tests {
         ask_to_write_from(&host, &engine, ("ses_1", &here), "per_1", &sound);
         settle(&host);
         assert_eq!(waits(&host), ["per_gone", "per_1"]);
+        // The engine heard of the project itself as the window went there.
+        engine.opened.lock().unwrap().clear();
         let answers = silence(&host, &[&gone]);
         host.run_command(other, Command::ApprovalAllowAlways).unwrap();
         host.poll_background();
@@ -2677,7 +2673,7 @@ mod tests {
         let answers = silence(&host, &[&gone]);
         ask_to_write_from(&host, &engine, ("ses_2", &gone), "per_1", &gone);
         until(&host, "nobody looks", || looks(&host) == 1);
-        host.settings_action(window, SettingsAction::ClearData).unwrap();
+        host.clear_as_asked(window, crate::application::ClearLevel::Data).unwrap();
         let is_running = || matches!(host.clear_phase(), ClearPhase::Quiescing { .. } | ClearPhase::Wiping { .. });
         until(&host, "it waits for the folder", || !is_running());
         assert!(matches!(host.clear_phase(), ClearPhase::Completed { .. }), "{:?}", host.clear_phase());
@@ -2912,19 +2908,6 @@ mod tests {
 
     // ── who answers ─────────────────────────────────────────────────────────────────────────
 
-    /// Settings of an earlier version, with permissions approved automatically.
-    fn approve_automatically(host: &DesktopHost) {
-        let current = host.settings_snapshot().ui;
-        let service = host.settings_service();
-        let on = |ui: &mut codepuppy_contracts::settings::CodePuppySettings| {
-            ui.permissions.auto_approve = true;
-            true
-        };
-        service.edit_ui(current.as_ref(), on).unwrap();
-        settle(host);
-        assert_eq!(host.settings_snapshot().ui.map(|ui| ui.value.permissions.auto_approve), Some(true));
-    }
-
     /// The requests the engine got an answer to, and those that wait for the user.
     fn answered_and_waiting(host: &DesktopHost, engine: &Engine) -> (Vec<(String, bool)>, Vec<String>) {
         let waiting = host.pending_approvals().iter().map(|card| card.request.to_string()).collect();
@@ -2934,9 +2917,8 @@ mod tests {
     /// What a chat may do without asking is its tier, which the engine goes by before it asks at all
     /// (EP-08): what reaches this host is the user's to answer.
     #[test]
-    fn what_an_earlier_version_approved_automatically_waits_for_the_user() {
-        let (host, engine, window) = chat("auto-approve");
-        approve_automatically(&host);
+    fn whatever_the_engine_asks_waits_for_the_user() {
+        let (host, engine, window) = chat("who-answers");
         call_tool(&host, 2, "call_cloud", "plugin:codepuppy-cloud:cloud_dispatch", ToolOrigin::Plugin);
         let asks: [(&str, &[&str], Option<&str>); 8] = [
             ("shell", &["cargo build"], None),
@@ -2956,7 +2938,5 @@ mod tests {
             settle(&host);
             engine.answers.lock().unwrap().clear();
         }
-        let kept = host.settings_snapshot().ui.map(|ui| ui.value.permissions.auto_approve);
-        assert_eq!(kept, Some(true), "the document stays as it was written");
     }
 }

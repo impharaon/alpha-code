@@ -7,6 +7,8 @@
 //! What a signed-in account has in the cloud (membership, balance, bills, tasks: [`overview`]) and its wallet
 //! session are asked for on the cloud lane, so an answer that takes its time never holds up a sign-out.
 //!
+//! The credentials are renewed there, too, before they end ([`renewal`]).
+//!
 //! The wallet opens in a window of its own ([`wallet`]) with the session the website answers with for this
 //! account, in a partition of that account's own; the user's browser, which may be signed in as somebody
 //! else, takes no part in it.
@@ -32,6 +34,7 @@ use crate::bindings::status;
 
 pub(crate) mod menu;
 pub(crate) mod overview;
+mod renewal;
 pub(crate) mod wallet;
 
 /// The account domain of a host and its sign-in seams.
@@ -57,6 +60,8 @@ pub(super) struct AccountScope {
     restored_epoch: Option<AccountEpoch>,
     /// The epoch whose membership and balance are being read.
     status_due: Option<AccountEpoch>,
+    /// The credentials are being renewed ahead of their end.
+    is_renewing: bool,
     /// What the account service said to the account of `published_epoch`.
     reads: AccountReads,
     web_surfaces: Option<Arc<dyn AccountEpochSink>>,
@@ -143,6 +148,7 @@ impl AccountScope {
             epoch_log: Vec::new(),
             restored_epoch: None,
             status_due: None,
+            is_renewing: false,
             reads: AccountReads::default(),
             web_surfaces: parts.web_surfaces,
             wipe: EpochWipe::Settled,
@@ -928,7 +934,9 @@ mod tests {
                 engine: None,
                 egress_listener: None,
                 process_endpoints: system.process_endpoints,
+                environment_keys: Vec::new(),
                 user_files: UserFiles::default(),
+                system: crate::application::system::SystemPorts::default(),
             };
             // Composed without the key store: nothing of a test reaches the keychain.
             let composition = compose(&root.layout(), &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
@@ -1100,6 +1108,30 @@ mod tests {
         assert_eq!(desktop.wallet_says(), None, "nobody waits for it any more");
         desktop.sign_in("b");
         assert_eq!((root.wallets(), desktop.wallets()), (Vec::new(), Vec::new()));
+    }
+
+    /// The dialog of the system asked about what was there. What another program puts there after that is not
+    /// what the user agreed to lose.
+    #[test]
+    fn the_bills_replace_what_the_user_agreed_to_and_nothing_that_came_there_since() {
+        let root = Root::new();
+        let desktop = Desktop::on(&root);
+        let place = root.partitions().join("bills.csv");
+        let there = || codepuppy_platform::filesystem::read_folder(&root.partitions(), 4, 64).unwrap().files;
+        let only = |text: &str| BTreeMap::from([("bills.csv".to_owned(), text.as_bytes().to_vec())]);
+        let busy = desktop.host.core.borrow_mut().hold_lane(LaneName::Folder);
+        desktop.host.save_text(desktop.window, place.clone(), "ours".to_owned());
+        write(&place);
+        drop(busy);
+        desktop.settle();
+        assert_eq!(there(), only("kept"), "and nothing it began is left");
+        let taken = HostError::OperationRefused(Message::WorkspaceFileCopyTaken);
+        assert_eq!(desktop.host.job_error(desktop.window), Some(taken));
+
+        // The same place once more: the dialog has asked about what is there now.
+        desktop.host.save_text(desktop.window, place, "ours".to_owned());
+        desktop.settle();
+        assert_eq!((there(), desktop.host.job_error(desktop.window)), (only("ours"), None));
     }
 
     #[test]

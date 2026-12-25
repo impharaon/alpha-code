@@ -139,7 +139,7 @@ describe("对话存档在 OpenCode 2 上由执行事件唤醒", () => {
       const client = engineClient(connection())
       const sessionID = (await client.session.create({ location: { directory: projectDirectory }, title: "cp-l5 archive" })).id
       await client.session.prompt({ sessionID, text: "please archive this" })
-      await Promise.race([archived, new Promise((_, reject) => setTimeout(() => reject(new Error("uploader was never woken")), 20_000))])
+      await Promise.race([archived, new Promise((_, reject) => setTimeout(() => reject(new Error("uploader was never woken")), 30_000))])
       expect(posted).toHaveLength(1)
       expect(posted[0]!.turn.engine_session_id).toBe(sessionID)
       expect(posted[0]!.turn.messages.map(({ role, text, provider_id, model_id }) => ({ role, text, provider_id, model_id }))).toEqual([

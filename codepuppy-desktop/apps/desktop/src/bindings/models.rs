@@ -20,6 +20,7 @@ use codepuppy_session::{
     Command as SessionCommand, DomainError, DraftKey, SessionService, Snapshot as SessionSnapshot, SubmissionState,
 };
 use codepuppy_storage::{CustomProviderCompat, CustomProviderRecordV1, CustomProvidersDocumentV1};
+use codepuppy_ui::components::Checked;
 use feature_models::{
     ByokProviderRow, CustomProviderField, CustomProviderForm, EndpointProtocol, ModelRow, Readiness, RecoveryLink,
     SendNotice, ViewProps,
@@ -200,6 +201,11 @@ pub fn form_of(entry: &CustomProviderEntryV1) -> CustomProviderForm {
         },
         base_url: entry.base_url.clone(),
         model: models.join(", "),
+        images: match entry.models.iter().filter(|model| model.image_input).count() {
+            0 => Checked::Off,
+            seeing if seeing == entry.models.len() => Checked::On,
+            _ => Checked::Mixed,
+        },
         ..CustomProviderForm::default()
     }
 }
@@ -226,21 +232,32 @@ const fn refused_field(error: &CustomProviderError) -> CustomProviderField {
     }
 }
 
-/// `list` with what `form` holds, and the endpoint it is about; or the field that is not admitted.
-/// What the form does not show stays as it is stored: the switch, the key and which models take
-/// images.
+/// The model ids typed into `form`, separated like in the published editor.
+pub fn typed_models(form: &CustomProviderForm) -> impl Iterator<Item = &str> {
+    form.model.split(|c: char| matches!(c, ',' | '，') || c.is_whitespace()).filter(|id| !id.is_empty())
+}
+
+/// `list` with what `form` holds, and the endpoint it is about; or the field that is not admitted. A new
+/// endpoint without an id gets one from its name. What the form does not change stays as it is stored: the
+/// switch, the key and, while only some of the models take images, which of them do.
 pub fn list_with(
     list: &CustomProvidersV1,
     form: &CustomProviderForm,
 ) -> Result<(ProviderId, CustomProvidersV1), CustomProviderField> {
-    let provider_id = ProviderId::new(form.id.trim()).map_err(|_| CustomProviderField::Id)?;
+    let provider_id = match form.id.trim() {
+        "" => ProviderId::new(list.new_id(&form.name)),
+        id => ProviderId::new(id),
+    };
+    let provider_id = provider_id.map_err(|_| CustomProviderField::Id)?;
     let stored = form.editing.as_ref().and_then(|editing| list.get(editing));
     let mut models = Vec::new();
-    // Separated like in the published editor.
-    let typed = form.model.split(|c: char| matches!(c, ',' | '，') || c.is_whitespace());
-    for id in typed.filter(|id| !id.is_empty()) {
+    for id in typed_models(form) {
         let id = ModelId::new(id).map_err(|_| CustomProviderField::Model)?;
-        let image_input = stored.and_then(|entry| entry.model(&id)).is_some_and(|model| model.image_input);
+        let image_input = match form.images {
+            Checked::On => true,
+            Checked::Off => false,
+            Checked::Mixed => stored.and_then(|entry| entry.model(&id)).is_some_and(|model| model.image_input),
+        };
         models.push(CustomModelEntryV1 { id, image_input });
     }
     let entry = CustomProviderEntryV1 {
@@ -398,6 +415,32 @@ mod tests {
     }
 
     #[test]
+    fn what_the_models_of_an_endpoint_can_do_is_said_of_all_of_them_or_left_as_it_is() {
+        let list = custom_list_of(&stored(), &[]).unwrap();
+        let mut form = form_of(&list.entries()[0]);
+        assert_eq!(form.images, Checked::Mixed, "one of the two reads images");
+        let seeing = |form: &CustomProviderForm| -> Vec<bool> {
+            let (provider, next) = list_with(&list, form).unwrap();
+            next.get(&provider).unwrap().models.iter().map(|model| model.image_input).collect()
+        };
+        form.set_images(true);
+        assert_eq!(seeing(&form), [true, true]);
+        form.set_images(false);
+        assert_eq!(seeing(&form), [false, false]);
+    }
+
+    #[test]
+    fn a_new_endpoint_without_an_id_gets_one_from_its_name() {
+        let list = custom_list_of(&stored(), &[]).unwrap();
+        let mut form = CustomProviderForm { name: String::from("Relay"), ..form_of(&list.entries()[0]) };
+        (form.editing, form.id) = (None, String::new());
+        let (provider, next) = list_with(&list, &form).unwrap();
+        assert_eq!((provider.as_str(), next.entries().len()), ("relay-2", 2));
+        form.id = String::from("mine");
+        assert_eq!(list_with(&list, &form).unwrap().0.as_str(), "mine", "one that was typed is the user's");
+    }
+
+    #[test]
     fn a_refused_form_names_the_field_that_has_to_change() {
         use CustomProviderField::{BaseUrl, Id, Model, Name};
         let list = custom_list_of(&stored(), &[]).unwrap();
@@ -409,7 +452,6 @@ mod tests {
         }
         assert_eq!(list_with(&list, &form).unwrap().1.entries().len(), 2);
         for (field, text) in [
-            (Id, "  "),
             (Id, "relay"),
             (Id, "codepuppy"),
             (Name, " "),

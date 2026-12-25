@@ -55,6 +55,7 @@ fn catalog_facts(configured: &[&str], local_keyed: &[&str]) -> CatalogFacts {
         catalog: Some(catalog()),
         configured_providers: configured.iter().map(|p| pid(p)).collect(),
         local_keyed_byok_providers: local_keyed.iter().map(|p| pid(p)).collect(),
+        ..CatalogFacts::default()
     }
 }
 

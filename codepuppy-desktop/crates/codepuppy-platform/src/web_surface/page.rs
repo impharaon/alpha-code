@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::{Arc, mpsc};
 
 use codepuppy_contracts::entities::WebSurfaceProfile;
-use codepuppy_preview::{OfficeFormat, PageZoom};
+use codepuppy_preview::{PageFormat, PageZoom};
 
 use super::partitioned::app_origin_of;
 use super::{CaptureFrame, SessionCookie, SurfacePlacement, SurfacePolicy, WebSurfaceHandle, url_parts};
@@ -109,8 +109,8 @@ pub(super) fn store_id(partitions: &Path, name: &str) -> StoreId {
 pub(super) struct Page {
     pub(super) url: String,
     pub(super) answers: Vec<Answer>,
-    /// The format of a document that is laid out. Its view is seen once that is done.
-    pub(super) format: Option<OfficeFormat>,
+    /// The format of a document that is laid out or played. Its view is seen once that is done.
+    pub(super) format: Option<PageFormat>,
     /// What a wallet is signed in with before it is loaded.
     pub(super) cookie: Option<SessionCookie>,
     /// Where the pixels go once the page is loaded. Dropped without them, there are none.
@@ -126,9 +126,12 @@ pub(super) struct Answer {
 }
 
 impl Page {
-    /// The document at `url`. A page has its own documents and no other file beside them.
+    /// The document at `url`. A page has its own documents and no other file beside them. What a page of the
+    /// application is asked to show is in the query of its own address.
     pub(super) fn answer(&self, url: &str) -> Option<Answer> {
         let asked = without_fragment(url).trim_end_matches('/');
+        let asked =
+            if self.format.is_some() && url == self.url { asked.split('?').next().unwrap_or(asked) } else { asked };
         self.answers.iter().find(|answer| answer.url.trim_end_matches('/') == asked).cloned()
     }
 }

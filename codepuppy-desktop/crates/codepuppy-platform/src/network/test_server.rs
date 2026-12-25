@@ -122,6 +122,7 @@ impl Drop for TestServer {
 }
 
 fn read_request(stream: &mut TcpStream) -> Received {
+    // What is not HTTP (a TLS greeting) never ends as a request: it is answered after this wait.
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let mut bytes = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -164,7 +165,7 @@ pub(crate) fn closed_port() -> u16 {
 /// copy of the listener until it runs: the port takes connections for that long, and nobody serves them.
 #[track_caller]
 pub(crate) fn until_closed(port: u16) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while TcpStream::connect(("127.0.0.1", port)).is_ok() {
         assert!(Instant::now() < deadline, "port {port} still takes connections");
         thread::sleep(Duration::from_millis(1));

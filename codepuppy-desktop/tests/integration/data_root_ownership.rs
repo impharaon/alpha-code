@@ -40,6 +40,7 @@ use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots};
 use codepuppy_contracts::ports::{ClockPort, IdMintPort};
 use codepuppy_contracts::primitives::{LeaseId, Sha256Digest};
 use codepuppy_contracts::system::SystemFailure;
+use codepuppy_desktop::bootstrap::FirstWindow;
 use codepuppy_desktop::composition::engine::{EngineActivatorPort, EngineStart};
 use codepuppy_desktop::composition::managed_engine::{ManagedEngineActivator, ManagedEngineConfig};
 use codepuppy_desktop::runtime::resource_registry::CancelFlag;
@@ -57,9 +58,9 @@ use codepuppy_platform::{
     directory_identity,
 };
 use codepuppy_ui::host::{App, Env};
-use codepuppy_workspace::AppStateCommand;
-use feature_settings::{FeatureAction as SettingsAction, SettingsSectionTab};
-use processes::{ENDS_WITHIN, Started, open_application};
+use codepuppy_workspace::{AppStateCommand, ClearLevel};
+use feature_settings::SettingsSectionTab;
+use processes::{ENDS_WITHIN, NO_SCREEN, Started, open_application};
 use production::*;
 use serde_json::{Value, json};
 use support::*;
@@ -200,7 +201,7 @@ impl Played {
                     self.clears.set(true);
                     let host = self.host.borrow();
                     let host = host.as_ref().unwrap();
-                    host.settings_action(host.open_windows()[0].window(), SettingsAction::ClearData).unwrap();
+                    host.clear_as_asked(host.open_windows()[0].window(), ClearLevel::Data).unwrap();
                 }
                 Ok(link) if link.starts_with("codepuppy:") => opened(&link),
                 Ok(_) => self.outside.clock.advance_millis(3_600_000),
@@ -256,16 +257,21 @@ impl Played {
             }
             InstanceClaim::HandedOver => return self.say(json!({ "ended": "handed over" })),
             InstanceClaim::Unanswered(pending) => {
-                let opens = Box::new(|instance, launch, later| Ok(opens(instance, launch, later)));
+                let opens = Box::new(|instance, launch, later| Ok(FirstWindow::Ok(opens(instance, launch, later))));
                 let waiting = WaitingWindow::new(self.root.path.clone(), self.launch(), pending, opens);
                 let waiting = waiting.app("Code Puppy (test)");
                 let arrives = waiting.on_open_url.unwrap();
                 let mut waiting = waiting.headless_runtime(VIEWPORT, Env::new(false, 2.0));
+                let mut links = 0;
                 let host = loop {
-                    if !self.obeys(|link| waiting.update(|window, tx| arrives(window, link, tx))) {
+                    let goes_on = self.obeys(|link| {
+                        waiting.update(|window, tx| arrives(window, link, tx));
+                        links += 1;
+                    });
+                    if !goes_on {
                         return;
                     }
-                    self.say(json!({ "waits": true, "hosts": self.hosts.get() }));
+                    self.say(json!({ "waits": true, "hosts": self.hosts.get(), "links": links }));
                     waiting.frame(0.1);
                     if let Some(host) = self.host.borrow().clone() {
                         break host;
@@ -277,7 +283,7 @@ impl Played {
             }
         };
         if std::env::var_os(TASK).is_some() {
-            let (schedule, catch_up) = (hourly_but_not_now(), CatchUpPolicy::RunOnceOnWake);
+            let (schedule, catch_up) = (self.hourly_but_not_now(), CatchUpPolicy::RunOnceOnWake);
             let is_known = std::env::var_os(JOBS).is_some();
             let task = if is_known { AutomationTask { schedule, catch_up, ..self.hourly() } } else { self.hourly() };
             host.upsert_automation(task).unwrap();
@@ -355,12 +361,16 @@ impl Played {
             queued: None,
         }
     }
-}
 
-/// Once an hour, half an hour from now: the system itself starts nothing while a test runs.
-fn hourly_but_not_now() -> ScheduleSpec {
-    let minutes = SystemClock::new().now_utc().epoch_millis() / 60_000;
-    ScheduleSpec::cron(&format!("{} * * * *", (minutes + 30) % 60)).unwrap()
+    /// Once an hour, at the minute that is the farthest ahead of the system, which starts nothing by itself while a
+    /// test runs, and of the clock of the test: whoever is started for one time has ended before the next.
+    fn hourly_but_not_now(&self) -> ScheduleSpec {
+        let clocks: [&dyn ClockPort; 2] = [&SystemClock::new(), &*self.outside.clock];
+        let minutes = clocks.map(|clock| clock.now_utc().epoch_millis() / 60_000);
+        let ahead = |minute: &i64| minutes.iter().map(|now| (minute - now).rem_euclid(60)).min();
+        let minute = (0..60).max_by_key(ahead).unwrap();
+        ScheduleSpec::cron(&format!("{minute} * * * *")).unwrap()
+    }
 }
 
 // ── the same, seen by the test ──────────────────────────────────────────────────────────────
@@ -640,7 +650,7 @@ fn a_waiting_launch_takes_the_place_of_a_process_that_died() {
     next.until("the window that says so", |said| said["waits"] == true);
     // Its clock is where the one of the other was.
     next.an_hour_passes();
-    assert_eq!(next.settled(), json!({ "waits": true, "hosts": 0 }));
+    assert_eq!(next.settled(), json!({ "waits": true, "hosts": 0, "links": 0 }));
     owner.dies();
     next.until("the application in its place", |said| {
         said["hosts"] == 1 && opened_on(said, &asked) == 1 && shows_memory(said) && said["runs"] == 1
@@ -683,6 +693,8 @@ fn a_waiting_launch_that_takes_the_place_acts_on_what_was_not_taken_yet() {
     next.until("the window that says so", |said| said["waits"] == true);
     arrived.recv_timeout(PATIENCE).expect("its folder is on its way");
     next.opens(MEMORY);
+    // The window ends with what is acted on, unless it has something else to bring by then.
+    next.until("its link", |said| said["links"] == 1);
     let taken = owner.take_launches().pop().expect("it arrived");
     assert_eq!(taken.launch, HandedLaunch { workspace: Some(asked.clone()), deep_links: Vec::new() });
     taken.receipt.acted();
@@ -941,6 +953,19 @@ fn the_engine_of_a_process_that_died_ends_before_its_data_is_cleared() {
     next.quits();
 }
 
+/// Opens the program on `root`, which it refuses, and returns what it says of it at once. It goes on running,
+/// for its window tells whoever opened it, too, and is left by them.
+fn refused_with_a_window(root: &Path) -> String {
+    let mut confined = Command::new("/usr/bin/sandbox-exec");
+    confined.args(["-p", NO_SCREEN, PROGRAM, "--data-root"]).arg(root);
+    confined.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    let mut program = Started(confined.spawn().unwrap());
+    let mut said = BufReader::new(program.0.stderr.take().unwrap()).lines();
+    let line = said.next().expect("it ended without a word").unwrap();
+    assert_eq!(program.ended(Duration::ZERO, || {}), None, "nobody saw the window: {line}");
+    line
+}
+
 /// The data of the released client is not this application's. It is refused with a window and without one, by
 /// its name and through a link, before anything there is taken over, and stays as it is.
 #[test]
@@ -968,9 +993,8 @@ fn the_data_root_of_the_released_client_is_never_taken_over() {
             assert_eq!(run.status.code(), Some(1), "{mode} on {}: {error}", root.display());
             assert!(error.contains("the data root lies inside the live Electron client's root"), "{mode}: {error}");
         }
-        let mut window = open_application(Path::new(PROGRAM), root.to_str().unwrap(), &[]);
-        let ended = window.ended(ENDS_WITHIN, || {}).expect("it opened on the data of the released client");
-        assert_eq!(ended.code(), Some(1), "{}", root.display());
+        let said = refused_with_a_window(root);
+        assert!(said.contains("the data root lies inside the live Electron client's root"), "{said}");
         assert_eq!(seen(), before, "{} was changed", root.display());
     }
 }
@@ -982,9 +1006,8 @@ fn a_data_root_that_cannot_be_told_from_another_does_not_open() {
     std::fs::create_dir_all(&folder.path).unwrap();
     std::fs::write(folder.path.join("file"), "not a folder").unwrap();
     let below = folder.path.join("file/data");
-    let mut window = open_application(Path::new(PROGRAM), below.to_str().unwrap(), &[]);
-    let ended = window.ended(ENDS_WITHIN, || {}).expect("it opened an application that nobody can find");
-    assert_eq!(ended.code(), Some(1));
+    let said = refused_with_a_window(&below);
+    assert!(said.contains("the data root cannot be used: "), "{said}");
     for mode in ["--headless-smoke", "--engine-smoke"] {
         let run = without_a_window(&below, mode);
         let error = String::from_utf8_lossy(&run.stderr);

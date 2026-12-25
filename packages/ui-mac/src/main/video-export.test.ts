@@ -2,9 +2,9 @@ import { afterAll, expect, test, spyOn } from "bun:test"
 import { copyFile, mkdtemp, readFile, readdir, rm, symlink } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
-import { subtitleText, transcriptText, writeProjectOutput } from "../../resources/video-mcp/export"
-import { sourceOf } from "../../resources/video-mcp/source"
-import { fail, mediaFailure, type VideoRuntime } from "../../resources/video-mcp/runtime"
+import { subtitleText, transcriptText, writeProjectOutput } from "../../../ext/resources/video-mcp/export"
+import { sourceOf } from "../../../ext/resources/video-mcp/source"
+import { fail, mediaFailure, type VideoRuntime } from "../../../ext/resources/video-mcp/runtime"
 
 const root = await mkdtemp(path.join(tmpdir(), "video-export-"))
 afterAll(() => rm(root, { recursive: true, force: true }))

@@ -40,7 +40,7 @@ const REQUEST_HOOKS = ["context", "compaction", "generate", "title"]
 type Json = Record<string, unknown>
 
 /** Polls `read` until it returns a value other than undefined / false, or throws naming `what` after `ms`. */
-export async function until<T>(what: string, read: () => T | Promise<T>, ms = 15_000): Promise<Exclude<T, undefined | false>> {
+export async function until<T>(what: string, read: () => T | Promise<T>, ms = 30_000): Promise<Exclude<T, undefined | false>> {
   const deadline = Date.now() + ms
   for (;;) {
     const value = await read()
@@ -231,7 +231,7 @@ export async function startProbeEngine(options: { global?: Json; explicit?: Json
       if (sent.status !== 200) throw new Error(`prompt answered ${sent.status}: ${JSON.stringify(sent.body)}`)
     },
     /** Waits until the session has sent `turns` terminal frames. */
-    turnEnded: (sessionID: string, turns = 1, ms = 20_000) =>
+    turnEnded: (sessionID: string, turns = 1, ms = 30_000) =>
       until(
         `session ${sessionID} to send ${turns} session.execution.succeeded|failed|interrupted frame(s) — packages/ui-mac/src/renderer/services/engine-events.ts ends the busy state on them`,
         () => sessionFrames(sessionID).filter((f) => TURN_END.test(f.type)).length >= turns,

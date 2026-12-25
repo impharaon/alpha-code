@@ -28,47 +28,57 @@ mod support;
 #[path = "../support/wave2.rs"]
 mod wave2;
 
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use candidate::*;
 use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, ScheduleSpec};
-use codepuppy_contracts::entities::{AutomationId, InstallScope};
-use codepuppy_contracts::layout::BuildChannel;
+use codepuppy_contracts::entities::AutomationId;
+use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
 use codepuppy_contracts::ports::ClockPort;
+use codepuppy_contracts::session::ChangeSide;
 use codepuppy_contracts::system::SystemFailure;
-use codepuppy_desktop::bindings::dialog::{CLEAR_CONFIRM_KEY, CONFIRM_KEY};
+use codepuppy_desktop::bindings::dialog::CONFIRM_KEY;
 use codepuppy_desktop::bindings::gone::GONE_KEY;
 use codepuppy_desktop::bindings::palette::PALETTE;
+use codepuppy_desktop::bindings::problems::PROBLEMS_KEY;
 use codepuppy_desktop::bindings::project_trust::PROJECT_TRUST;
 use codepuppy_desktop::bindings::sidebar::NEW_KEY;
 use codepuppy_desktop::{DesktopHost, Surface, WALLET_SIZE, WindowShell};
 use codepuppy_storage::packages_db::DesiredState;
-use codepuppy_ui::components::{open_key, palette_row_key};
+use codepuppy_ui::components::{menu_item_key, open_key, palette_row_key};
 use codepuppy_ui::frame::ACCOUNT_KEY;
 use codepuppy_ui::host::{ElementInfo, Env, Key, Mods, Runtime, write_png};
 use codepuppy_ui::system::{LoginItemPort, LoginItemState};
-use codepuppy_ui::{Command, DiffPress, Locale, Message, diff_part_key};
+use codepuppy_ui::{Command, DiffPress, Locale, Message, diff_part_key, list_item_key};
+use codepuppy_workspace::ClearLevel;
 use entrypoints::*;
 use feature_automation::{FeatureAction as AutomationAction, TextInput};
 use feature_conversation::{COMPOSER, TIER_BUTTON};
 use feature_customization::{BUILTIN_SAVE_KEY, BUILTIN_TEXT_KEY, SEARCH_KEY};
-use feature_workspace::{TURN_KEY, WorkspaceTab};
+use feature_settings::FeatureAction as SettingsAction;
+use feature_workspace::{MARKDOWN_KEY, TURN_COMMENT_KEY, TURN_KEY, WorkspaceTab};
 use production::CountingKeys;
 use serde_json::{Value, json};
 use support::*;
 
 /// `clear-credentials`, `clear-data`, `project-trust` and `tooltip` are not among those of `shot.ts`: the released
 /// client asks the first three in a box of the system, which no page has.
-const PAGES: [&str; 59] = [
+const PAGES: [&str; 76] = [
     "home",
     "chat",
     "composer",
     "model-picker",
     "approval",
     "settings",
+    "settings-appearance",
+    "settings-notifications",
+    "settings-keybinds",
+    "settings-memory",
+    "settings-runtimes",
+    "settings-diagnostics",
+    "settings-problems",
     "account",
     "account-signed-out",
     "account-used-up",
@@ -79,6 +89,14 @@ const PAGES: [&str; 59] = [
     "wallet-loading",
     "wallet-failed",
     "wallet-sign-in",
+    "models",
+    "models-keys",
+    "models-refused",
+    "models-more",
+    "models-add",
+    "models-service",
+    "models-key",
+    "models-failed",
     "extensions",
     "ext-skills",
     "ext-agents",
@@ -115,9 +133,11 @@ const PAGES: [&str; 59] = [
     "zoomed",
     "files",
     "changes",
+    "comments",
     "terminal",
     "preview",
     "code",
+    "block",
     "clear-credentials",
     "clear-data",
     "project-trust",
@@ -141,10 +161,18 @@ const PROJECT_SETTINGS: &str = r#"{
 }"#;
 
 /// The pages of the rail, beside a chat whose model changed two files.
-const RAIL_PAGES: [&str; 5] = ["files", "changes", "terminal", "preview", "code"];
+const RAIL_PAGES: [&str; 7] = ["files", "changes", "comments", "terminal", "preview", "code", "block"];
 
-/// The size of a new window of the released client.
-const SIZE: (f32, f32) = (1280.0, 800.0);
+/// The size of a new window of the released client, or one as wide as `SHOT_WIDTH` says.
+fn size() -> (f32, f32) {
+    (asked_for("SHOT_WIDTH").unwrap_or(1280.0), 800.0)
+}
+
+/// What `scripts/native-pages/shot.ts` was given as `name`.
+fn asked_for<T: std::str::FromStr>(name: &str) -> Option<T> {
+    std::env::var(name).ok()?.parse().ok()
+}
+
 const SCALE: f32 = 2.0;
 
 const FLASH: &str = "DeepSeek V4 Flash";
@@ -155,6 +183,8 @@ const WRITTEN: [&str; 2] = ["把三件事改成一段话，语气平实一点，
 const DAILY: &str = "每天汇总周报";
 /// The menu of an agent of the engine.
 const PLAN: &str = "customization/builtin/agent:plan:menu";
+/// The table of `TABLE` in `packages/ui-mac/test-visual/released/rail.ts`.
+const TABLE: &str = r#"{"columns":[{"key":"what","label":"事情"},{"key":"who","label":"谁"},{"key":"days","label":"天数","align":"right"}],"rows":[{"what":"右栏照正式版改","who":"小王","days":3},{"what":"写验收记录","who":"小李","days":1}]}"#;
 /// What `account-used-up` and `account-bills` paid for: how many days ago, the kind, the action and the amount.
 const SPENT: [(i64, &str, Option<&str>, i64); 12] = [
     (0, "usage_settled", Some("model.invoke.chat"), -1250),
@@ -171,6 +201,12 @@ const SPENT: [(i64, &str, Option<&str>, i64); 12] = [
     (6, "payment_credited", None, 10_000),
 ];
 
+/// The model services of `models-keys` and its like, with the key each takes, and the key in `models-refused`
+/// that is none of them.
+const DEEPSEEK: (&str, &str) = ("api.deepseek.com", "sk-first-0001");
+const GATEWAY: (&str, &str) = ("llm.example.com", "sk-own-0002");
+/// The pages with a key of the user and an endpoint of theirs.
+const KEYED: [&str; 4] = ["models-keys", "models-refused", "models-more", "models-key"];
 /// What the model changed in `src/summary.ts`: a line begins with ` `, `-` or `+`. It and the files are those of
 /// `packages/ui-mac/test-visual/released/rail.ts`.
 const SUMMARY: &str = r#" import { readFileSync } from "node:fs"
@@ -242,24 +278,32 @@ fn main() {
     if is_of_rail {
         let files = [("docs/模板.md", "# 模板\n"), ("src/summary.ts", &summary('-')), (LONG_NAME, "# 联合周报\n")];
         repository(&folder.join("weekly-report"), &files);
+        let git = |args: &[&str]| {
+            let ran = std::process::Command::new("git").args(args).current_dir(folder.join("weekly-report")).status();
+            assert!(ran.unwrap().success(), "{args:?}");
+        };
+        git(&["-c", "user.name=page", "-c", "user.email=page@localhost", "commit", "-qm", "before"]);
+        git(&["config", "core.quotepath", "off"]);
+        git(&["config", "color.ui", "never"]);
     }
     let at = |name: &str| TempRoot::borrowed(folder.join(name), BuildChannel::Dev);
     let world = World::over(at("data"), at("weekly-report"), CountingKeys::kept_in(folder.join("key-store")));
     // The time zone of the released side.
     world.clock.move_to_offset(480);
     has_the_account_of_the_released_side(&world, page);
+    has_the_providers_of_the_released_side(&world, page);
     let catalog = publish_catalog(&world.platform);
     let clock = world.clock.clone();
     let machine = Machine::behind(Gateway::start(&world.platform), world, &folder, clock, 0);
     let (host, _) = machine.start_in(Locale::ZhCn);
     let shell = host.open_window_with(Surface::Workspace, Locale::ZhCn, None);
-    let mut app = App { rt: opened(shell.headless(SIZE, Env::new(false, SCALE))), machine: &machine, catalog };
+    let mut app = App { rt: opened(shell.headless(size(), Env::new(false, SCALE))), machine: &machine, catalog };
 
-    app.begins(look == "dark");
+    app.begins(look == "dark", page);
     app.shows(page);
     // The pointer goes where nothing answers to it, and what it left has the time to fade.
     if page != "tooltip" {
-        app.rt.pointer_move(SIZE.0 / 2.0, 2.0);
+        app.rt.pointer_move(size().0 / 2.0, 2.0);
     }
     for _ in 0..30 {
         app.rt.frame(1.0 / 30.0);
@@ -278,7 +322,7 @@ fn main() {
         wallet.settle_all();
         draw(&mut wallet, WALLET_SIZE, Path::new(out));
     } else {
-        draw(&mut app.rt, SIZE, Path::new(out));
+        draw(&mut app.rt, size(), Path::new(out));
     }
     machine.world.nothing_left_this_computer();
     host.shutdown(Duration::from_secs(20));
@@ -324,6 +368,33 @@ fn has_the_account_of_the_released_side(world: &World, page: &str) {
         line
     });
     state.ledger["transactions"] = lines.collect();
+}
+
+/// The endpoints on the disk of `world`, still without a key, and what the model services take.
+fn has_the_providers_of_the_released_side(world: &World, page: &str) {
+    let mut state = world.platform.state();
+    let fails = match page {
+        "models-failed" => Some(0),
+        "settings-problems" => Some(503),
+        _ => None,
+    };
+    state.account_errors.extend(fails.map(|status| ("GET /v1/models".to_owned(), status)));
+    if !KEYED.contains(&page) {
+        return;
+    }
+    let deepseek = if page == "models-refused" { "sk-another" } else { DEEPSEEK.1 };
+    let takes = [(DEEPSEEK.0, deepseek), GATEWAY].map(|(host, key)| (host.to_owned(), vec![key.to_owned()]));
+    state.services = takes.into();
+    let endpoint = |id: &str, name: &str| {
+        let url = format!("https://{}/v1", GATEWAY.0);
+        json!({ "id": id, "name": name, "compat": "openai", "baseURL": url, "models": ["gpt-5-mini"] })
+    };
+    let mut endpoints = vec![endpoint("gateway", "公司内网网关")];
+    if page == "models-refused" {
+        endpoints.push(endpoint("lab", "实验室"));
+    }
+    let document = serde_json::to_vec(&json!({ "v": 1, "providers": endpoints })).unwrap();
+    write(&world.root.path.join(codepuppy_storage::relative_path(LayoutKey::CustomProviders)), &document);
 }
 
 /// Where an element is that says something or can be used, its role, its key and what it says.
@@ -382,17 +453,27 @@ impl App<'_> {
         until_within(&mut self.rt, ENGINE_PATIENCE, what, done);
     }
 
-    /// The folder, the look, the account and the model of somebody who has used the application before.
-    fn begins(&mut self, dark: bool) {
+    /// The folder, the look, the font size, the account and the model of somebody who has used the application
+    /// before. For the page with a problem the platform never told its models.
+    fn begins(&mut self, dark: bool, page: &str) {
         fill(&mut self.rt, "workspace/folder-input", self.machine.world.directory().as_str());
         self.press("workspace/open-folder");
         self.until("the folder", |rt| rail::lists(rt, "notes.txt"));
         go(&mut self.rt, Surface::Settings);
         self.press("settings/tab-appearance");
-        self.press(if dark { "settings/theme-option#2" } else { "settings/theme-option#1" });
+        self.press(if dark { "settings/theme#1" } else { "settings/theme#0" });
         self.press("settings/tab-general");
+        if let Some(font) = asked_for("SHOT_FONT") {
+            self.host().settings_action(id_of(&self.rt), SettingsAction::SetFontSize(font)).unwrap();
+            self.host().flush_settings();
+            refresh(&mut self.rt);
+        }
         go(&mut self.rt, Surface::Account);
         sign_in(&self.machine.world, &mut self.rt, "account/sign-in", "acct_screen");
+        if ["models-failed", "settings-problems"].contains(&page) {
+            // There is none to choose.
+            return;
+        }
         go(&mut self.rt, Surface::Models);
         self.press("models/picker");
         self.until("the models", |rt| offers(rt, "models/picker-option-platform", FLASH).is_some());
@@ -429,6 +510,21 @@ impl App<'_> {
                 self.until("the models", |rt| offers(rt, "models/picker-option-platform", FLASH).is_some());
             }
             "settings" => go(&mut self.rt, Surface::Settings),
+            "settings-appearance"
+            | "settings-notifications"
+            | "settings-keybinds"
+            | "settings-memory"
+            | "settings-runtimes"
+            | "settings-diagnostics" => {
+                go(&mut self.rt, Surface::Settings);
+                self.press(&page.replace("settings-", "settings/tab-"));
+            }
+            "settings-problems" => {
+                gives_up_on_the_models(&self.machine.world, &mut self.rt);
+                go(&mut self.rt, Surface::Settings);
+                self.press("settings/tab-diagnostics");
+                press(&mut self.rt, PROBLEMS_KEY);
+            }
             "account" | "account-used-up" => go(&mut self.rt, Surface::Account),
             "account-bills" => {
                 go(&mut self.rt, Surface::Account);
@@ -516,9 +612,9 @@ impl App<'_> {
             "gone" => self.goes_back_to_a_deleted_chat(),
             "clear-credentials" | "clear-data" => {
                 go(&mut self.rt, Surface::Settings);
-                self.press(&format!("settings/{page}"));
-                self.until("the question", |rt| element(rt, CLEAR_CONFIRM_KEY).is_some());
-                self.until("how much it is", |rt| page == "clear-credentials" || says(rt, "将删除约"));
+                let is_all = page == "clear-data";
+                ask_to_clear(&mut self.rt, if is_all { ClearLevel::Data } else { ClearLevel::Credentials });
+                self.until("how much it is", |rt| !is_all || says(rt, "将删除约"));
             }
             "tooltip" => {
                 let (x, y) = self.rt.find(Surface::Conversation.tab_key()).unwrap();
@@ -540,6 +636,7 @@ impl App<'_> {
                     self.until("the file", |rt| label_of(rt, &found).is_some_and(|name| name.starts_with("notes.txt")));
                 }
             }
+            _ if page.starts_with("models") => self.brings_providers(page),
             _ => self.looks_beside(page),
         }
     }
@@ -608,20 +705,41 @@ impl App<'_> {
             let input = json!({ "path": format!("{}/{name}", folder.as_str()), "content": text });
             self.machine.gateway.calls_next(id, "write", &input);
         }
-        self.machine.gateway.says_next(ANSWER);
+        let table = format!("谁在哪天做完：\n\n```datatable\n{TABLE}\n```");
+        let (answer, has) =
+            if page == "block" { (&*table, "谁在哪天做完：") } else { (ANSWER, "输入法可以组字") };
+        self.machine.gateway.says_next(answer);
         fill(&mut self.rt, COMPOSER, ASKED);
         self.press("conversation/send");
-        self.until("the answer", |rt| says(rt, "输入法可以组字") && element(rt, "conversation/stop").is_none());
+        self.until("the answer", |rt| says(rt, has) && element(rt, "conversation/stop").is_none());
         go(&mut self.rt, Surface::Workspace);
         match page {
-            "changes" => {
+            "changes" | "comments" => {
                 rail::turn_to(&mut self.rt, WorkspaceTab::Review);
                 self.until("the changes", |rt| says(rt, "summary.ts"));
                 self.press(&diff_part_key(TURN_KEY, 0, DiffPress::Open));
+                if page == "comments" {
+                    self.comments("summary(names = FILES)", "为什么要留一个默认值？");
+                    self.press("workspace/turn-comment-save");
+                    self.comments("const said", "换个名字，叫 things");
+                }
+            }
+            "block" => {
+                let button = |rt: &Runtime<WindowShell>| {
+                    let keys = rt.elements().into_iter().filter_map(|info| info.key);
+                    keys.map(|key| key.to_string()).find(|key| key.ends_with(":block1:open"))
+                };
+                let open = button(&self.rt).unwrap();
+                self.press(&open);
+                let there = |rt: &Runtime<WindowShell>| node(rt, MARKDOWN_KEY).is_some();
+                self.until("the block", there);
             }
             "terminal" => {
                 terminal(&mut self.rt);
-                told(&mut self.rt, "clear && git status --short", |line| line.contains(REPORT_NAME));
+                told(&mut self.rt, "PS1='$ '; echo begun", |line| line == "begun");
+                told(&mut self.rt, "clear", |line| line == "$");
+                self.until("the empty screen", |rt| screen(rt).trim() == "$");
+                told(&mut self.rt, "git status --short", |line| line.contains(REPORT_NAME));
                 told(&mut self.rt, "ls", |line| line.starts_with("notes.txt"));
             }
             "preview" => rail::enter(&mut self.rt, REPORT_NAME),
@@ -646,6 +764,61 @@ impl App<'_> {
     fn chats(&mut self) {
         self.asks();
         self.until("the answer", |rt| says(rt, "输入法可以组字") && element(rt, "conversation/stop").is_none());
+    }
+
+    /// The page of the models and providers. The keys are typed in, as a user would.
+    fn brings_providers(&mut self, page: &str) {
+        show_providers(&mut self.rt);
+        if KEYED.contains(&page) {
+            self.press("models/providers-add");
+            fill(&mut self.rt, "models/custom-key", DEEPSEEK.1);
+            self.press("models/provider-save");
+            self.until("the key", |rt| element(rt, "models/provider/deepseek:test").is_some());
+            self.presses_entry("gateway", 0);
+            fill(&mut self.rt, "models/custom-key", GATEWAY.1);
+            self.press("models/provider-save");
+            self.until("the endpoint", |rt| element(rt, "models/provider/gateway:test").is_some());
+        }
+        match page {
+            "models-keys" | "models-refused" => self.is_answered("models/provider/deepseek:test"),
+            "models-more" => self.press("models/provider/gateway:more"),
+            "models-add" => self.press("models/providers-add"),
+            "models-service" => {
+                self.press("models/providers-add");
+                pick_option(&mut self.rt, "models/provider-choice", "其它服务（OpenAI / Anthropic 兼容）");
+            }
+            "models-key" => {
+                self.presses_entry("deepseek", 0);
+                fill(&mut self.rt, "models/custom-key", DEEPSEEK.1);
+                self.is_answered("models/provider-test");
+            }
+            "models-failed" => {
+                gives_up_on_the_models(&self.machine.world, &mut self.rt);
+                self.until("the failure", |rt| element(rt, "models/platform-retry").is_some());
+            }
+            _ => {}
+        }
+    }
+
+    /// Presses the entry `at` of what else can be done with `provider`.
+    fn presses_entry(&mut self, provider: &str, at: usize) {
+        let more = format!("models/provider/{provider}:more");
+        self.press(&more);
+        self.press(&menu_item_key(&more, at));
+    }
+
+    /// Presses `test`, which a model service answers after twelve milliseconds.
+    fn is_answered(&mut self, test: &str) {
+        let world = &self.machine.world;
+        let held = Arc::new(StepGate::default());
+        let asked = world.platform.state().service_asked.len();
+        world.platform.state().service_answers = Some(held.clone());
+        press_only(&mut self.rt, test);
+        until(&mut self.rt, "the question", |_| world.platform.state().service_asked.len() > asked);
+        world.clock.advance_millis(12);
+        held.release(1);
+        world.platform.state().service_answers = None;
+        self.until("the answer", |rt| host_of(rt).pending_background_jobs() == 0);
     }
 
     /// The list `channel` of the extensions, with what the catalog has.
@@ -687,6 +860,21 @@ impl App<'_> {
             }
             self.host().install_package(&install).unwrap();
         }
+    }
+
+    /// Writes `note` about the line of the changes that has `words`.
+    fn comments(&mut self, words: &str, note: &str) {
+        let line = |row: &usize| {
+            let row = format!("{}/", element(&self.rt, &list_item_key(TURN_KEY, *row))?.path);
+            let of_row = |info: &ElementInfo| {
+                info.path.starts_with(&row) && info.text.as_deref().is_some_and(|text| text.contains(words))
+            };
+            self.rt.elements().iter().any(of_row).then_some(())
+        };
+        let row = (0..40).find(|row| line(row).is_some()).unwrap();
+        // It stands out of the rail a little, as in the released client.
+        press(&mut self.rt, &diff_part_key(TURN_KEY, row, DiffPress::Comment(ChangeSide::New)));
+        fill(&mut self.rt, TURN_COMMENT_KEY, note);
     }
 
     /// Two automations, one of them paused, and a run of the other that has ended. The program is one the system

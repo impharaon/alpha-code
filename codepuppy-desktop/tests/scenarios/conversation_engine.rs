@@ -20,6 +20,7 @@ mod support;
 #[path = "../support/wave2.rs"]
 mod wave2;
 
+use std::collections::BTreeSet;
 use std::os::unix::fs::PermissionsExt;
 use std::time::Instant;
 
@@ -35,7 +36,7 @@ use codepuppy_extensions::encoding::decode_base64;
 use codepuppy_session::timeline::ExecutionStatus;
 use codepuppy_ui::components::StatusMark;
 use codepuppy_ui::host::{Env, Runtime};
-use codepuppy_ui::{Message, action_list_key};
+use codepuppy_ui::{Message, Node, action_list_key};
 use entrypoints::*;
 use feature_conversation::{
     ATTACH, ATTACHMENT_INPUT, COMPACT, COMPOSER, CONTEXT_BUTTON, CONTEXT_GROUPS, CONTEXT_SOURCES, EXPORT_MARKDOWN,
@@ -50,6 +51,21 @@ use support::*;
 const SEND: &str = "conversation/send";
 const QUEUE: &str = "conversation/queue";
 const RECONCILE: &str = "conversation/reconcile";
+
+/// What stands before the id of a package in the key of its card.
+const PACKAGES: &str = "customization/installed/all/";
+
+/// The keys of the cards of the packages the user brought. A packaged application brings some of its own along, which
+/// stand in the same list.
+fn own_cards(rt: &Runtime<WindowShell>) -> Vec<String> {
+    let all = cards(rt, PACKAGES).into_iter().map(|(key, _)| key);
+    all.filter(|key| !key[PACKAGES.len()..].starts_with("package:")).collect()
+}
+
+/// Whether Enter would take `name` from the open list of the composer. The list also finds what only speaks of it.
+fn is_marked(rt: &Runtime<WindowShell>, name: &str) -> bool {
+    matches!(node(rt, OFFERS_MARKED), Some(Node::Text { text, .. }) if text == format!("↵ {name}"))
+}
 
 /// The user's messages the model was told, for every turn it was asked for.
 fn told(machine: &Machine) -> Vec<Vec<String>> {
@@ -81,7 +97,7 @@ impl<'a> Run<'a> {
         go(&mut self.rt, Surface::Workspace);
         fill(&mut self.rt, "workspace/folder-input", self.machine.world.directory().as_str());
         press(&mut self.rt, "workspace/open-folder");
-        self.wait("the folder", |rt| offers(rt, "workspace/file", "notes.txt").is_some());
+        self.wait("the folder", |rt| element(rt, "workspace/files#notes.txt").is_some());
         go(&mut self.rt, Surface::Conversation);
     }
 
@@ -437,9 +453,7 @@ fn what_is_changed_about_the_extensions_counts_without_a_new_start() {
         press(&mut run.rt, "customization/consent:allow");
         press(&mut run.rt, "app/customize-packages");
         let status = |rt: &Runtime<WindowShell>| {
-            let [(key, _)] = &cards(rt, "customization/installed/all/")[..] else {
-                return Some(String::from("absent"));
-            };
+            let [key] = &own_cards(rt)[..] else { return Some(String::from("absent")) };
             let status = node(rt, &format!("{key}:status"))?;
             Some(words_of(<&StatusMark>::try_from(&status).unwrap().label.as_ref()?))
         };
@@ -448,7 +462,7 @@ fn what_is_changed_about_the_extensions_counts_without_a_new_start() {
     };
     let is_offered = |run: &mut Run, asked: &str| {
         fill(&mut run.rt, COMPOSER, asked);
-        let is_there = node(&run.rt, OFFERS_MARKED).is_some();
+        let is_there = is_marked(&run.rt, asked);
         empty(&mut run.rt, COMPOSER);
         is_there
     };
@@ -566,7 +580,7 @@ fn the_model_works_with_a_skill_and_its_files_as_long_as_it_is_installed() {
     };
     let applies = |run: &mut Run| {
         run.wait("what is installed counts", |rt| {
-            let marks = cards(rt, "customization/installed/all/").into_iter().map(|(key, _)| format!("{key}:status"));
+            let marks = cards(rt, PACKAGES).into_iter().map(|(key, _)| format!("{key}:status"));
             let words = marks
                 .filter_map(|key| words_of(<&StatusMark>::try_from(&node(rt, &key)?).unwrap().label.as_ref()?).into());
             words.into_iter().all(|word| word != Message::CustomizationWordApplies.key())
@@ -580,6 +594,12 @@ fn the_model_works_with_a_skill_and_its_files_as_long_as_it_is_installed() {
         machine.gateway.turns().last().unwrap().texts("tool").pop().unwrap()
     };
     assert!(!loads(&mut run, "call_before").contains("<skill_files>"));
+    let found = || -> BTreeSet<_> {
+        let folders = machine.world.root.compose().layout.path(LayoutKey::EngineSkills).read_dir();
+        folders.into_iter().flatten().map(|folder| folder.unwrap().file_name()).collect()
+    };
+    let brought_along = found();
+    assert_eq!(brought_along.is_empty(), machine.source != "candidate", "{brought_along:?}");
 
     go(&mut run.rt, Surface::Customization);
     press(&mut run.rt, "app/customize-skills");
@@ -597,14 +617,13 @@ fn the_model_works_with_a_skill_and_its_files_as_long_as_it_is_installed() {
     assert!(counted.trim_start().starts_with('1'), "{counted}");
 
     packages(&mut run);
-    let package = cards(&run.rt, "customization/installed/all/")[0].0.clone();
+    let package = own_cards(&run.rt)[0].clone();
     press(&mut run.rt, &package);
     choose_in(&mut run.rt, "customization/detail:menu", Message::CustomizationTurnOn);
     packages(&mut run);
     applies(&mut run);
     assert!(!loads(&mut run, "call_off").contains("<skill_files>"));
-    let found = machine.world.root.compose().layout.path(LayoutKey::EngineSkills).read_dir().unwrap();
-    assert_eq!(found.count(), 0, "where the engine finds skills");
+    assert_eq!(found(), brought_along, "where the engine finds skills");
     assert!(element(&run.rt, WINDOW_ERROR_KEY).is_none());
     run.quits();
 }
@@ -620,7 +639,6 @@ fn an_agent_of_a_package_goes_without_the_others_of_its_name() {
     run.begins();
     run.asks("hello", "hello there");
     let folder = machine.world.root.path.join("other-tool");
-    let row = "customization/installed/all/";
     let packages = |run: &mut Run| {
         go(&mut run.rt, Surface::Customization);
         press(&mut run.rt, "app/customize-packages");
@@ -634,15 +652,14 @@ fn an_agent_of_a_package_goes_without_the_others_of_its_name() {
         import_from(&mut run.rt, folder.join(file).to_str().unwrap());
         press(&mut run.rt, "customization/consent:allow");
         packages(&mut run);
-        let there: Vec<_> = cards(&run.rt, row).into_iter().map(|(key, _)| key).collect();
-        rows.push(there.into_iter().find(|key| !rows.contains(key)).unwrap());
+        rows.push(own_cards(&run.rt).into_iter().find(|key| !rows.contains(key)).unwrap());
     }
     let is_offered = |run: &mut Run, name: &str, is_there: bool| {
         let deadline = Instant::now() + ENGINE_PATIENCE;
         go(&mut run.rt, Surface::Conversation);
         loop {
             fill(&mut run.rt, COMPOSER, name);
-            let is_offered = node(&run.rt, OFFERS_MARKED).is_some();
+            let is_offered = is_marked(&run.rt, name);
             empty(&mut run.rt, COMPOSER);
             if is_offered == is_there {
                 return;
@@ -662,7 +679,7 @@ fn an_agent_of_a_package_goes_without_the_others_of_its_name() {
     is_offered(&mut run, "@marker", false);
     let is_there = |run: &mut Run, name: &str| {
         fill(&mut run.rt, COMPOSER, name);
-        let is_there = node(&run.rt, OFFERS_MARKED).is_some();
+        let is_there = is_marked(&run.rt, name);
         empty(&mut run.rt, COMPOSER);
         is_there
     };
@@ -748,9 +765,8 @@ fn the_code_of_a_package_counts_once_nothing_runs_that_was_started_without_it() 
     run.host.import_plugin(window, superpowers(), InstallScope::Global).unwrap();
     settle_writes(&mut run.rt);
     press(&mut run.rt, "customization/consent:allow");
-    let row = "customization/installed/all/";
     let status = |rt: &Runtime<WindowShell>| {
-        let [(key, _)] = &cards(rt, row)[..] else { return Some(String::from("absent")) };
+        let [key] = &own_cards(rt)[..] else { return Some(String::from("absent")) };
         let status = node(rt, &format!("{key}:status"))?;
         Some(words_of(<&StatusMark>::try_from(&status).unwrap().label.as_ref()?))
     };
@@ -766,7 +782,7 @@ fn the_code_of_a_package_counts_once_nothing_runs_that_was_started_without_it() 
     assert!(is_told());
     go(&mut run.rt, Surface::Customization);
     press(&mut run.rt, "app/customize-packages");
-    let package = cards(&run.rt, row)[0].0.clone();
+    let package = own_cards(&run.rt)[0].clone();
     press(&mut run.rt, &package);
     choose_in(&mut run.rt, "customization/detail:menu", Message::CustomizationTurnOn);
     go(&mut run.rt, Surface::Conversation);

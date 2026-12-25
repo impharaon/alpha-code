@@ -484,6 +484,13 @@ pub enum PreviewResourceRef {
         #[serde(rename = "partId")]
         part_id: PartId,
     },
+    /// A block of an answer by itself, as it was when it was opened. Whoever opened it keeps its text.
+    AnswerBlock {
+        /// The words after its fence: its language, and what else is said there.
+        info: String,
+        #[serde(rename = "contentHash")]
+        digest: Sha256Digest,
+    },
 }
 
 // ── web-carrier ──────────────────────────────────────────────────────────────────────────

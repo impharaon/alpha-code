@@ -44,6 +44,7 @@ use codepuppy_ui::{I18nCatalog, Locale, Message, Node, action_list_key};
 use entrypoints::*;
 use feature_conversation::{ApprovalAnswer, COMPOSER, FeatureAction};
 use feature_customization::{FeatureAction as CustomizationAction, ItemRef};
+use feature_settings::CAPABILITY_CLASHES;
 use feature_workspace::WorkspaceTab;
 use packages::pid;
 use production::account_of;
@@ -81,10 +82,7 @@ fn a_file_that_is_gone_or_closed_to_the_user_says_so_and_loads_again_from_there(
     write(&folder.join("closed/plan.md"), b"the plan\n");
     let host = world.start();
     let mut rt = window(&host, Surface::Workspace);
-    let text = |rt: &Runtime<WindowShell>| match node(rt, "workspace/preview-text")? {
-        Node::TextInput { value, .. } => Some(value),
-        other => panic!("{other:?}"),
-    };
+    let text = rail::reads;
     let reason = |rt: &Runtime<WindowShell>| {
         ["workspace/preview-failed", "workspace/preview-blocked"].iter().find_map(|key| says(rt, key))
     };
@@ -92,7 +90,7 @@ fn a_file_that_is_gone_or_closed_to_the_user_says_so_and_loads_again_from_there(
     let (kept, away) = (folder.join("notes.md"), folder.join("notes.away"));
     rail::finds(&mut rt, "notes.md");
     std::fs::rename(&kept, &away).unwrap();
-    choose(&mut rt, feature_workspace::FILE_OPTION_KEY, "notes.md");
+    press(&mut rt, &rail::file("notes.md"));
     assert_eq!(reason(&rt), Some(Message::WorkspaceFileGone.key()));
     assert_eq!(text(&rt), None);
     std::fs::rename(&away, &kept).unwrap();
@@ -109,7 +107,7 @@ fn a_file_that_is_gone_or_closed_to_the_user_says_so_and_loads_again_from_there(
     press(&mut rt, "workspace/files-read");
     rail::finds(&mut rt, "plan.md");
     allow(&folder.join("closed"), 0o000);
-    choose(&mut rt, feature_workspace::FILE_OPTION_KEY, "plan.md");
+    press(&mut rt, &rail::file("plan.md"));
     let closed = reason(&rt);
     allow(&folder.join("closed"), 0o700);
     assert_eq!(closed, Some(Message::WorkspaceFileNoPermission.key()));
@@ -119,7 +117,7 @@ fn a_file_that_is_gone_or_closed_to_the_user_says_so_and_loads_again_from_there(
 
     // Back at the notes they are what is loaded again, not the file that was chosen last.
     std::fs::rename(&kept, &away).unwrap();
-    rail::of_file(&mut rt, Message::WorkspacePreviewBack);
+    rail::of_file(&mut rt, Message::WorkspaceFilePrevious);
     assert_eq!(reason(&rt), Some(Message::WorkspaceFileGone.key()));
     std::fs::rename(&away, &kept).unwrap();
     press(&mut rt, "workspace/preview-reload");
@@ -152,7 +150,7 @@ fn an_edit_whose_file_is_written_here_no_more_is_kept_and_offers_another_file_in
     ];
     for (happens, reason) in becomes {
         rail::enter(&mut rt, "notes.md");
-        until(&mut rt, "the text", |rt| node(rt, "workspace/preview-text").is_some());
+        until(&mut rt, "the text", |rt| rail::reads(rt).is_some());
         rail::of_file(&mut rt, Message::WorkspaceFileEdit);
         until(&mut rt, "the line", |rt| line(rt).as_deref() == Some("one"));
         press(&mut rt, feature_workspace::FOLDER_INPUT_KEY);
@@ -173,8 +171,8 @@ fn an_edit_whose_file_is_written_here_no_more_is_kept_and_offers_another_file_in
 
         // Another file is a way out, and the text is there when the window comes back to it.
         rail::enter(&mut rt, "other.md");
-        until(&mut rt, "the other file", |rt| node(rt, "workspace/preview-text").is_some());
-        rail::of_file(&mut rt, Message::WorkspacePreviewBack);
+        until(&mut rt, "the other file", |rt| rail::reads(rt).is_some());
+        rail::of_file(&mut rt, Message::WorkspaceFilePrevious);
         until(&mut rt, "the edit again", |rt| offers(rt, "workspace/draft-line", "1  one mine").is_some());
         choose(&mut rt, "workspace/draft-line", "1  one mine");
         until(&mut rt, "its line", |rt| line(rt).as_deref() == Some("one mine"));
@@ -199,67 +197,44 @@ fn an_edit_whose_file_is_written_here_no_more_is_kept_and_offers_another_file_in
 
 // ── the settings file ───────────────────────────────────────────────────────────────────────
 
-/// Trying again never helps a settings file that cannot be used. Every section says so, with the repair
-/// right below the reason. It keeps the old file, and what was typed can be applied after it.
+/// A settings file that cannot be used takes no change. Every section says so, with the repair beside the
+/// reason. It keeps the old file, and what was picked can be saved after it.
 #[test]
 fn a_damaged_settings_file_is_named_and_repaired_from_any_section() {
-    const EDITOR: &str = "dev.zed.Zed";
+    const ROW: &str = "settings/followup:row";
     let damaged: [&[u8]; 2] = [br#"{"v":1,"ui":{"appear"#, br#"{"v":1,"ui":{"general":{"followup":"later"}}}"#];
     for bytes in damaged {
         let world = World::new("reasons-settings");
         let path = stored(&world, LayoutKey::Settings);
         let host = world.start();
         let mut rt = window(&host, Surface::Settings);
-        fill(&mut rt, "settings/open-files-with", EDITOR);
         write(&path, bytes);
-        press(&mut rt, "settings/open-files-with-apply");
-        until(&mut rt, "the refusal", |rt| says(rt, "settings/error").is_some());
-        assert_eq!(says(&rt, "settings/error"), Some(Message::SettingsErrorNeedsRepair.key()));
+        press(&mut rt, "settings/followup#1");
+        until(&mut rt, "the refusal", |rt| says(rt, ROW).is_some());
+        assert_eq!(says(&rt, ROW), Some(Message::SettingsErrorNeedsRepair.key()));
         assert_eq!(std::fs::read(&path).unwrap(), bytes, "the refused save wrote nothing");
-        for tab in ["appearance", "keybinds", "permissions", "general"] {
+        for tab in ["appearance", "keybinds", "tools", "general"] {
             press(&mut rt, &format!("settings/tab-{tab}"));
             let [reason, repair] = ["settings/health", "settings/repair"].map(|key| element(&rt, key).unwrap().rect);
-            let gap = repair[1] - (reason[1] + reason[3]);
-            assert!((0.0..40.0).contains(&gap), "{tab}: the repair is not beside the reason: {reason:?} {repair:?}");
+            let is_in_it = reason[1] <= repair[1] && repair[1] + repair[3] <= reason[1] + reason[3];
+            assert!(is_in_it, "{tab}: the repair is not beside the reason: {reason:?} {repair:?}");
             assert_eq!(out_of_view(&rt, &["settings/health", "settings/repair"]), [""; 0], "{tab}");
         }
         press(&mut rt, "settings/repair");
         until(&mut rt, "the repair", |rt| host_of(rt).settings_snapshot().ui.is_some());
         assert_eq!((says(&rt, "settings/health"), says(&rt, "settings/error")), (None, None));
-        assert_eq!(value(&rt, "settings/open-files-with"), EDITOR, "what was typed is still there");
-        press(&mut rt, "settings/open-files-with-apply");
-        until(&mut rt, "the save", |_| std::fs::read_to_string(&path).is_ok_and(|text| text.contains(EDITOR)));
+        // What was picked is still there, and its row has it saved.
+        press(&mut rt, &format!("{ROW}:retry"));
+        until(&mut rt, "the save", |_| std::fs::read_to_string(&path).is_ok_and(|text| text.contains("\"steer\"")));
+        assert_eq!(says(&rt, ROW), None);
         let backups = std::fs::read_dir(stored(&world, LayoutKey::Backups)).unwrap();
         let kept: Vec<Vec<u8>> = backups.map(|entry| std::fs::read(entry.unwrap().path()).unwrap()).collect();
         assert_eq!(kept, [bytes], "the old file is kept as it was");
     }
 }
 
-/// The addresses go to the file on a way of their own. Over a damaged one they ask for the repair as well,
-/// and are applied after it.
-#[test]
-fn an_address_applied_over_a_damaged_settings_file_asks_for_its_repair() {
-    let world = World::new("reasons-address");
-    let path = stored(&world, LayoutKey::Settings);
-    let host = world.start();
-    let mut rt = window(&host, Surface::Settings);
-    press(&mut rt, "settings/tab-endpoints");
-    fill(&mut rt, "settings/endpoint-web", "https://a.test");
-    write(&path, br#"{"v":1,"ui":"#);
-    press(&mut rt, "settings/endpoints-apply");
-    until(&mut rt, "the refusal", |rt| says(rt, "settings/error").is_some());
-    assert_eq!(says(&rt, "settings/error"), Some(Message::SettingsErrorNeedsRepair.key()));
-    assert_eq!(std::fs::read(&path).unwrap(), br#"{"v":1,"ui":"#);
-    press(&mut rt, "settings/repair");
-    until(&mut rt, "the repair", |rt| host_of(rt).settings_snapshot().ui.is_some());
-    assert_eq!(value(&rt, "settings/endpoint-web"), "https://a.test", "what was typed is still there");
-    press(&mut rt, "settings/endpoints-apply");
-    until(&mut rt, "the save", |_| std::fs::read_to_string(&path).is_ok_and(|text| text.contains("https://a.test")));
-    assert_eq!(says(&rt, "settings/error"), None);
-}
-
-/// The settings file is whole and the disk stands in the way of it: what does is named, in the section of the
-/// addresses as in every other, and the same press works once that is mended.
+/// The settings file is whole and the disk stands in the way of it: the row that was not saved names what does,
+/// and the same press works once that is mended.
 #[test]
 fn a_settings_file_the_disk_does_not_give_or_take_names_what_stands_in_the_way() {
     let world = World::new("reasons-settings-disk");
@@ -267,7 +242,7 @@ fn a_settings_file_the_disk_does_not_give_or_take_names_what_stands_in_the_way()
     let away = path.with_extension("away");
     let host = world.start();
     let mut rt = window(&host, Surface::Settings);
-    press(&mut rt, "settings/auto-save");
+    press(&mut rt, "settings/release-notes");
     until(&mut rt, "a settings file", |_| path.exists());
 
     let unreadable = |is_so| allow(&path, if is_so { 0o000 } else { 0o600 });
@@ -287,27 +262,21 @@ fn a_settings_file_the_disk_does_not_give_or_take_names_what_stands_in_the_way()
         (Message::AppDataNoPermission, &read_only),
         (Message::AppDataBlocked, &occupied),
     ];
-    let fields = [
-        ("settings/tab-general", "settings/open-files-with", "dev.zed.Zed", "settings/open-files-with-apply"),
-        ("settings/tab-endpoints", "settings/endpoint-web", "https://a.test", "settings/endpoints-apply"),
-    ];
-    for (tab, field, typed, apply) in fields {
-        press(&mut rt, tab);
-        for (at, (reason, happens)) in ways.iter().enumerate() {
-            // Each save has another value to write.
-            fill(&mut rt, field, [typed, "b", "c"][at]);
-            happens(true);
-            press(&mut rt, apply);
-            until(&mut rt, "a reason", |rt| says(rt, "settings/error").is_some());
-            let said = says(&rt, "settings/error");
-            happens(false);
-            assert_eq!(said, Some(reason.key()), "{field}");
-            press(&mut rt, apply);
-            until(&mut rt, "the save", |rt| says(rt, "settings/error").is_none());
-        }
+    const ROW: &str = "settings/followup:row";
+    press(&mut rt, "settings/tab-general");
+    // Each save has another value to write.
+    for (at, (reason, happens)) in ways.iter().enumerate() {
+        happens(true);
+        press(&mut rt, ["settings/followup#1", "settings/followup#0"][at % 2]);
+        until(&mut rt, "a reason", |rt| says(rt, ROW).is_some());
+        let said = says(&rt, ROW);
+        happens(false);
+        assert_eq!(said, Some(reason.key()));
+        press(&mut rt, "settings/followup:row:retry");
+        until(&mut rt, "the save", |rt| says(rt, ROW).is_none());
     }
     let kept = std::fs::read_to_string(&path).unwrap();
-    assert!(kept.contains("dev.zed.Zedbc") && kept.contains("https://a.testbc"), "{kept}");
+    assert!(kept.contains("\"steer\""), "{kept}");
 }
 
 // ── the capability configuration ────────────────────────────────────────────────────────────
@@ -327,7 +296,7 @@ fn a_capability_configuration_with_a_mistake_in_it_is_called_that_and_mended_in_
         write(&path, broken.as_bytes());
         let host = world.start();
         let mut rt = window(&host, Surface::Settings);
-        press(&mut rt, "settings/tab-permissions");
+        press(&mut rt, "settings/tab-tools");
         until(&mut rt, "the configuration", shown);
         assert_eq!(says(&rt, CAPABILITY_PROBLEM), Some(Message::SettingsCapabilityBroken.key()), "{broken}");
         assert_eq!(value(&rt, CAPABILITY), broken);
@@ -370,7 +339,7 @@ fn a_capability_configuration_that_cannot_be_shown_names_its_file_and_the_reason
     for (reason, happens) in ways {
         happens();
         press(&mut rt, "settings/tab-general");
-        press(&mut rt, "settings/tab-permissions");
+        press(&mut rt, "settings/tab-tools");
         until(&mut rt, "a reason", |rt| says(rt, CAPABILITY_PROBLEM).is_some());
         assert_eq!(says(&rt, CAPABILITY_PROBLEM), Some(reason.key()));
         let file = text_of(&rt, CAPABILITY_FILE);
@@ -381,28 +350,30 @@ fn a_capability_configuration_that_cannot_be_shown_names_its_file_and_the_reason
     }
     std::fs::remove_dir(&path).unwrap();
     press(&mut rt, "settings/tab-general");
-    press(&mut rt, "settings/tab-permissions");
+    press(&mut rt, "settings/tab-tools");
     until(&mut rt, "the text", |rt| says(rt, CAPABILITY_PROBLEM).is_none());
     assert!(element(&rt, CAPABILITY_FILE).is_none());
 }
 
-/// Broken by hand while a window was typing: its text is not written over that, and it hears that the
-/// configuration changed. Saving once more is its decision.
+/// Broken by hand while a window was typing: its text is not written over that, and the page shows what is
+/// there now. Saving once more is its decision.
 #[test]
 fn a_capability_configuration_broken_meanwhile_is_a_change_elsewhere_and_no_unreadable_file() {
     let world = World::new("reasons-capability-meanwhile");
     let path = stored(&world, LayoutKey::Config);
     let host = world.start();
     let mut rt = window(&host, Surface::Settings);
-    press(&mut rt, "settings/tab-permissions");
+    press(&mut rt, "settings/tab-tools");
     until(&mut rt, "the configuration", |rt| node(rt, CAPABILITY).is_some());
     empty(&mut rt, CAPABILITY);
     fill(&mut rt, CAPABILITY, r#"{"permission":"ask"}"#);
     write(&path, br#"{"mcp":"#);
     press(&mut rt, "settings/capability-save");
     until(&mut rt, "the refusal", |rt| says(rt, "settings/error").is_some());
-    assert_eq!(says(&rt, "settings/error"), Some(Message::SettingsErrorRevisionConflict.key()));
+    assert_eq!(says(&rt, "settings/error"), Some(Message::SettingsCapabilityClash.key()));
     assert_eq!(std::fs::read(&path).unwrap(), br#"{"mcp":"#);
+    let Some(Node::Code { text, .. }) = node(&rt, CAPABILITY_CLASHES) else { panic!("nothing to compare") };
+    assert_eq!((text.as_str(), value(&rt, CAPABILITY).as_str()), (r#"- {"mcp":"#, r#"{"permission":"ask"}"#));
     press(&mut rt, "settings/capability-save");
     until(&mut rt, "the save", |rt| says(rt, "settings/error").is_none());
     assert_eq!(std::fs::read(&path).unwrap(), br#"{"permission":"ask"}"#);
@@ -454,7 +425,7 @@ fn a_rule_that_could_not_be_taken_back_names_what_keeps_it() {
     let whole = std::fs::read(&path).unwrap();
     let host = world.start();
     let mut rt = window(&host, Surface::Settings);
-    press(&mut rt, "settings/tab-permissions");
+    press(&mut rt, "settings/tab-tools");
     until(&mut rt, "the rule", |rt| !entries(rt, feature_settings::SAVED_RULES).is_empty());
     let folder = path.parent().unwrap();
     let ways: [(Message, &dyn Fn(bool)); 2] = [
@@ -470,7 +441,7 @@ fn a_rule_that_could_not_be_taken_back_names_what_keeps_it() {
         happens(false);
         assert_eq!(said, Some(reason));
         press(&mut rt, "settings/tab-general");
-        press(&mut rt, "settings/tab-permissions");
+        press(&mut rt, "settings/tab-tools");
         until(&mut rt, "the rule again", |rt| !entries(rt, feature_settings::SAVED_RULES).is_empty());
     }
     press(&mut rt, &take_back);

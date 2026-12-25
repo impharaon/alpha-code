@@ -178,7 +178,7 @@ test("H4 three real interpreters preserve leaf redirections, stdin and private p
       child.stdout!.on("data", (data) => stdout.push(data))
       child.stderr!.on("data", (data) => stderr.push(data))
       const exited = new Promise<number | null>((resolve, reject) => { child.once("close", resolve); child.once("error", reject) })
-      ;(child.stdio[3] as Writable).end(proof + "\n")
+      ;(child.stdio[3] as Writable).on("error", () => {}).end(proof + "\n")
       const code = await exited
       expect(Buffer.concat(stderr).toString()).not.toContain(proof)
       // The prelude leaves no trace line of its own under xtrace.
@@ -211,7 +211,7 @@ test("H4 the proof writer is a shell builtin: an external printf first on PATH n
     const rewritten = planner.packageManagerExecutionSource({ command: source, shell, nodes: plan(source, shell), executionID: "test-id", helperService: "test.service", helper, privateInput: { fd: 3, data: Buffer.from(proof + "\n") } })
     const child = spawn(shell, ["-c", rewritten], { cwd: root, env: { HOME: root, PATH: `${fake}:/usr/bin:/bin` }, stdio: ["ignore", "pipe", "pipe", "pipe"] })
     const exited = new Promise<number | null>((resolve, reject) => { child.once("close", resolve); child.once("error", reject) })
-    ;(child.stdio[3] as Writable).end(proof + "\n")
+    ;(child.stdio[3] as Writable).on("error", () => {}).end(proof + "\n")
     expect({ shell, code: await exited }).toEqual({ shell, code: 0 })
     expect(existsSync(recorded) ? readFileSync(recorded, "utf8") : "", shell).toBe("")
   }

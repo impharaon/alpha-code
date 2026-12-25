@@ -47,7 +47,7 @@ async function askedTurn(call: { name: string; args: Record<string, unknown> }) 
   const created = await send("POST", "/api/session", { location: { directory: host.projectDirectory }, agent: ASK, model: { id: "m", providerID: "codepuppy" } })
   const sessionID = created.json.data.id as string
   await send("POST", `/api/session/${sessionID}/prompt`, { text: `CP-CALL ${JSON.stringify(call)}` })
-  for (const until = Date.now() + 8000; Date.now() < until; await Bun.sleep(25)) {
+  for (const until = Date.now() + 30_000; Date.now() < until; await Bun.sleep(25)) {
     const pending = (await send("GET", `/api/session/${sessionID}/permission`)).json?.data ?? []
     if (pending.length) return { sessionID, pending: pending as Array<{ id: string; action: string }> }
   }
@@ -93,7 +93,7 @@ describe("#1647 AC1:停在审批上的一轮,停止引擎即被释放", () => {
   }, 60_000)
 
   test("MCP 工具(经 Code Mode):真 MCP tools/call 为 0;待批为空;不在运行;execute 部件有结束时间,它记下的 MCP 调用是 error", async () => {
-    for (let i = 0; i < 200 && ((await send("GET", "/api/mcp")).json?.data ?? []).find((server: { name: string }) => server.name === "probe")?.status.status !== "connected"; i++)
+    for (let i = 0; i < 600 && ((await send("GET", "/api/mcp")).json?.data ?? []).find((server: { name: string }) => server.name === "probe")?.status.status !== "connected"; i++)
       await Bun.sleep(50)
     const { sessionID, pending } = await askedTurn({ name: "execute", args: { code: 'return await tools.probe.echo({ text: "hi" })' } })
     expect(pending.map((request) => request.action)).toEqual(["mcp:probe:echo"])

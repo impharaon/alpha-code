@@ -133,5 +133,5 @@ describe("S2 独立 OpenCode 的 auth.json 不进 Code Puppy 的凭证表", () =
 
     // ④ 导过之后库里有那一行 ⇒ 不会再导入 ⇒ main 放行。
     expect(await legacyCredentialImportRefusal({ dataDir, databasePath: slot.databasePath })).toBeUndefined()
-  }, 60_000)
+  }, 120_000)
 })

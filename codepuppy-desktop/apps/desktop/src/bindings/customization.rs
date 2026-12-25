@@ -33,6 +33,14 @@ pub fn name_of(package: &LedgerPackage, language: &str) -> String {
     named.filter(|name| !name.is_empty()).unwrap_or(bare).to_owned()
 }
 
+/// Whether `package` is there where the project `project` is open: for all projects, or for this one.
+pub(super) fn is_here(package: &LedgerPackage, project: Option<&ProjectId>) -> bool {
+    match &package.key.scope {
+        InstallScope::Global => true,
+        InstallScope::Project { project_id } => Some(project_id) == project,
+    }
+}
+
 /// How `package` stands.
 pub(super) const fn status_of(package: &PackageView) -> RuntimeStatus {
     match package.state {
@@ -235,7 +243,7 @@ fn installed(row: &PackageView, known: &Known<'_>, window: &CustomizationWindow)
         item: ItemRef { id: package.key.id.clone(), scope: package.key.scope.clone() },
         about,
         status: status_of(row),
-        needs_key: row.needs_key,
+        needs_key: row.needs_key(),
         has_options: !row.options.is_empty(),
         update: row.update.clone(),
         is_from_catalog: package.is_from_catalog,

@@ -330,7 +330,8 @@ pub struct PackageManagerAuthorization {
     pub fenced: bool,
     /// The words of every single command the user was asked about.
     pub approved_commands: Vec<Vec<String>>,
-    /// What of the command may leave the fence, as the engine reads it: this process reads no shell.
+    /// What of the command may leave the fence, as the engine reads it. The host looks for itself whether the command
+    /// says so.
     pub plan: Vec<PlannedCommand>,
 }
 

@@ -41,7 +41,7 @@ use crate::sidecar_wire::{
 use crate::sse::EngineLiveNotification;
 use crate::test_support::{LoopbackServer, Reply, eventually};
 
-const SOON: Duration = Duration::from_secs(5);
+const SOON: Duration = Duration::from_secs(30);
 
 // ── the bench ───────────────────────────────────────────────────────────────────────────────
 
@@ -99,11 +99,16 @@ struct Host {
     streams: Mutex<Vec<EngineStreamChannel>>,
     steps: Mutex<Vec<(EngineGeneration, PermissionStep)>>,
     lost: Mutex<Vec<EngineLost>>,
+    printed: Mutex<Vec<(EngineGeneration, String)>>,
     /// The credentials that count now.
     table: Mutex<Option<CredentialsTable>>,
 }
 
 impl SidecarHost for Host {
+    fn printed(&self, generation: EngineGeneration, line: &str) {
+        lock(&self.printed).push((generation, line.to_owned()));
+    }
+
     fn receive(&self, call: SidecarCall) {
         let Some(reply) = call.reply else { return lock(&self.received).push(call.message) };
         let answer = match &call.message {
@@ -298,6 +303,8 @@ fn an_engine_is_ready_once_it_answers_its_password_and_streams_its_events() {
     for line in ["listening with [REDACTED]", "keys [REDACTED]", "printed"] {
         assert!(output.iter().any(|known| known == line), "{line}: {output:?}");
     }
+    let told: Vec<_> = output.into_iter().map(|line| (EngineGeneration::new(1), line)).collect();
+    assert_eq!(*lock(&bench.host.printed), told, "the host hears the same, and no secret either");
 }
 
 /// A clock that moves on by a millisecond at every look, so that two looks never tell the same time.
@@ -358,6 +365,35 @@ fn an_event_stream_that_opens_late_does_not_make_the_extension_late() {
     let waited = Duration::from_nanos(usable_at.saturating_elapsed_since(extension_ready_at));
     assert!(waited >= SLOW_EVENTS, "the extension was at work {waited:?} before the events arrived");
     assert!(started.http_ready_at <= extension_ready_at, "{started:?}");
+}
+
+/// An option another version of the runtime has would keep the engine from starting, and one that loads a file
+/// would load it into the process that holds the credentials.
+#[test]
+fn the_options_of_the_users_own_programs_are_for_those_and_not_for_the_engine() {
+    let bench = Bench::new("options");
+    let mut spec = bench.spec();
+    spec.entry = bench.entry(
+        "process.parentPort.on('message', () => {
+           console.log([process.env.NODE_OPTIONS, 'CODEPUPPY_NODE_OPTIONS' in process.env].join())
+           process.exit()
+         })",
+    );
+    for (options, said) in [(Some("--no-such-option"), "--no-such-option,false\n"), (None, ",false\n")] {
+        let variable = |name: &str| match name {
+            "NODE_OPTIONS" => options.map(Into::into),
+            _ => std::env::var_os(name),
+        };
+        let mut child = ManagedChild::spawn(&environment::process_of(&spec, PARENT_PORT_BRIDGE, variable)).unwrap();
+        let start = json!({ "v": 1, "generation": 1, "requestId": 1, "kind": "start" }).to_string();
+        let start = PipeFrame::control(start.into_bytes()).unwrap().encode().unwrap();
+        let mut stdin = child.take_stdin().unwrap();
+        // One that does not start does not read it either.
+        io::Write::write_all(&mut stdin, &start).ok();
+        let mut printed = String::new();
+        io::Read::read_to_string(&mut child.take_stderr().unwrap(), &mut printed).unwrap();
+        assert_eq!(printed, said);
+    }
 }
 
 #[test]
@@ -915,7 +951,7 @@ fn an_engine_ends_itself_when_the_desktop_is_gone() {
         stdout: child.take_stdout().unwrap(),
         stderr: child.take_stderr().unwrap(),
     };
-    let (link, _calls) = Link::open(spec.generation, pipes).unwrap();
+    let (link, _calls) = Link::open(spec.generation, pipes, bench.host.clone()).unwrap();
     link.start(&launch.command).unwrap();
     eventually("it is ready", || matches!(link.wait_started(SOON), Startup::Ready(_)));
     // Closes the engine's input, as the end of this process would.

@@ -1,9 +1,12 @@
 //! Scenario (`SPEC-project-engine-config-takeover` BR-02, BR-04, BR-06, AC-03 to AC-07): a project that brings its
 //! own programs along, in `.codepuppy/`. The user is asked about it once, in its first chat, with everything named
 //! that would run; the engine works by the answer from the next message on. The other settings of OpenCode a project
-//! may hold are not read by this application (`SPEC-desktop-sole-authority-and-ux` BR-01).
+//! may hold are not read by this application (`SPEC-desktop-sole-authority-and-ux` BR-01). Its plugins run without a
+//! sandbox, which the user agrees to after that, for each of them once (`SPEC-opencode-js-runtime-plugins` AC-08).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "../support/candidate.rs"]
+mod candidate;
 #[path = "../support/entrypoints.rs"]
 mod entrypoints;
 #[path = "../support/wave1.rs"]
@@ -22,8 +25,9 @@ mod wave2;
 use std::path::{Path, PathBuf};
 
 use codepuppy_contracts::entities::SessionId;
-use codepuppy_desktop::bindings::project_trust::PROJECT_TRUST;
-use codepuppy_desktop::{DesktopHost, Place, Surface, WindowShell};
+use codepuppy_desktop::application::extensions_host::CustomizationError;
+use codepuppy_desktop::bindings::project_trust::{PROJECT_PLUGINS, PROJECT_TRUST};
+use codepuppy_desktop::{DesktopHost, HostError, Place, Surface, WindowShell};
 use codepuppy_ui::Message;
 use codepuppy_ui::components::{ConsentDialog, Toasts};
 use codepuppy_ui::host::{Env, Runtime};
@@ -35,6 +39,8 @@ use support::*;
 
 const ALLOW: &str = "app/project-trust:allow";
 const TEXT_ONLY: &str = "app/project-trust:deny";
+const RUN: &str = "app/project-plugins:allow";
+const NOT_NOW: &str = "app/project-plugins:deny";
 
 /// What a team keeps beside its code: a connector, an assistant that sets its own model and mode, one that is only
 /// words, and a plugin. The comma after the last entry is one the engine's own reader takes too.
@@ -60,8 +66,17 @@ fn brings_programs(project: &Path) {
 
 /// What the window asks about the project of its chat: what would run, line by line.
 fn asked(rt: &Runtime<WindowShell>) -> Option<Vec<String>> {
-    let dialog = host_of(rt).place(id_of(rt), Place::Dialog)?;
-    let dialog = dialog.component::<ConsentDialog>(PROJECT_TRUST)?.clone();
+    lines(rt, PROJECT_TRUST)
+}
+
+/// The plugins of the project of its chat the window asks to run.
+fn asked_to_run(rt: &Runtime<WindowShell>) -> Option<Vec<String>> {
+    lines(rt, PROJECT_PLUGINS)
+}
+
+fn lines(rt: &Runtime<WindowShell>, dialog: &str) -> Option<Vec<String>> {
+    let place = host_of(rt).place(id_of(rt), Place::Dialog)?;
+    let dialog = place.component::<ConsentDialog>(dialog)?.clone();
     Some(dialog.items.iter().map(|item| words_of(&item.label)).collect())
 }
 
@@ -78,6 +93,36 @@ fn decisions(world: &World) -> Vec<(PathBuf, String)> {
     let snapshot: Value = serde_json::from_slice(&snapshot).unwrap();
     let decided = snapshot["projectTrust"].as_array().unwrap().iter();
     decided.map(|row| (row["projectPath"].as_str().unwrap().into(), row["decision"].as_str().unwrap().into())).collect()
+}
+
+/// The plugins the engine is told it may run, by the file each is.
+fn runs(world: &World) -> Vec<PathBuf> {
+    let snapshot = std::fs::read(world.root.compose().runtime_snapshot.path()).unwrap();
+    let snapshot: Value = serde_json::from_slice(&snapshot).unwrap();
+    let entries = snapshot["packages"].as_array().unwrap().iter().flat_map(|row| row["entries"].as_array().unwrap());
+    let live = entries.filter(|entry| entry["enabled"] == true && entry["tripped"] == false);
+    let mut files: Vec<_> = live.filter_map(|entry| Some(entry["hostCode"]["sourceKey"].as_str()?.into())).collect();
+    files.sort();
+    files
+}
+
+fn plugins(folder: &Path, files: &[&str]) -> Vec<PathBuf> {
+    let folder = std::fs::canonicalize(folder).unwrap().join(".codepuppy/plugins");
+    files.iter().map(|file| folder.join(file)).collect()
+}
+
+/// Answers the question about the code of a plugin with `key`.
+fn answers(rt: &mut Runtime<WindowShell>, key: &str) {
+    press(rt, key);
+    until(rt, "the answer about the code", |rt| asked_to_run(rt).is_none());
+}
+
+/// Presses the switch in the menu of the plugin `file` in the customize centre.
+fn switches(rt: &mut Runtime<WindowShell>, file: &str) {
+    go(rt, Surface::Customization);
+    press(rt, "app/customize-packages");
+    let (card, _) = cards(rt, INSTALLED).into_iter().find(|(_, name)| name == file).unwrap();
+    choose_in(rt, &format!("{card}:menu"), Message::CustomizationTurnOn);
 }
 
 fn decided(folder: &Path, decision: &str) -> Vec<(PathBuf, String)> {
@@ -130,12 +175,21 @@ fn a_project_with_programs_of_its_own_is_asked_about_once_and_works_after_yes() 
     assert_eq!(decisions(&world), [], "nothing is decided before the answer");
 
     press(&mut rt, ALLOW);
-    until(&mut rt, "the answer", |rt| asked(rt).is_none());
-    assert_eq!(decisions(&world), decided(&world.folder.path, "trusted"));
-    assert_eq!(toast(&rt).as_deref(), Some(Message::ProjectTrustGranted.key()));
+    until(&mut rt, "the question about its code", |rt| asked_to_run(rt).is_some());
+    let project = &world.folder.path;
+    assert_eq!((asked(&rt), decisions(&world)), (None, decided(project, "trusted")));
 
-    // Neither another chat nor another start asks again, and what the project gets later goes by the same answer.
-    write(&world.folder.path.join(".codepuppy/plugins/later.js"), b"export default {}\n");
+    // To trust the project is no consent to the code its plugin runs without a sandbox.
+    assert_eq!(asked_to_run(&rt).unwrap(), [".codepuppy/plugins/sync.js"]);
+    assert_eq!((toast(&rt), runs(&world)), (None, Vec::new()));
+    answers(&mut rt, RUN);
+    assert_eq!(toast(&rt).as_deref(), Some(Message::ProjectPluginsOn.key()));
+    assert_eq!(runs(&world), plugins(project, &["sync.js"]));
+
+    // Neither another chat nor another start asks again, and what the project gets later goes by the same answer,
+    // unless it is another plugin.
+    write(&project.join(".codepuppy/plugins/later.js"), b"export default {}\n");
+    write(&project.join(".codepuppy/plugins/sync.js"), b"export default { id: \"sync\", setup: async () => 1 }\n");
     press(&mut rt, NEW_CHAT);
     sent(&world, &mut rt, "and another thing");
     looks(&mut rt);
@@ -145,9 +199,66 @@ fn a_project_with_programs_of_its_own_is_asked_about_once_and_works_after_yes() 
     let host = world.start();
     let mut rt = window(&host);
     sent(&world, &mut rt, "on the next day");
+    until(&mut rt, "the question about the new one", |rt| asked_to_run(rt).is_some());
+    assert_eq!((asked(&rt), decisions(&world)), (None, decided(project, "trusted")));
+    assert_eq!(asked_to_run(&rt).unwrap(), [".codepuppy/plugins/later.js"]);
+    answers(&mut rt, NOT_NOW);
+    assert_eq!(toast(&rt).as_deref(), Some(Message::ProjectPluginsOff.key()));
+    assert_eq!(runs(&world), plugins(project, &["sync.js"]));
+    host.shutdown(PATIENCE);
+    drop((rt, host));
+
+    // "Not now" is kept too. The plugin is where every other package is, off, and goes on after the same question.
+    let host = world.start();
+    let mut rt = window(&host);
+    sent(&world, &mut rt, "a day later");
     looks(&mut rt);
-    assert_eq!((asked(&rt), decisions(&world)), (None, decided(&world.folder.path, "trusted")));
+    assert_eq!((asked(&rt), asked_to_run(&rt)), (None, None));
+    switches(&mut rt, "later.js");
+    until(&mut rt, "the question about its code", |rt| asked_to_run(rt).is_some());
+    assert_eq!(runs(&world), plugins(project, &["sync.js"]));
+    answers(&mut rt, RUN);
+    assert_eq!(runs(&world), plugins(project, &["later.js", "sync.js"]));
+
+    // Off and on again asks nothing: they agreed to it. Removed, it no longer runs, and its file stays.
+    for runs_now in [&["later.js"][..], &["later.js", "sync.js"]] {
+        switches(&mut rt, "sync.js");
+        assert_eq!((asked_to_run(&rt), runs(&world)), (None, plugins(project, runs_now)));
+    }
+    let (card, _) = cards(&rt, INSTALLED).into_iter().find(|(_, name)| name == "sync.js").unwrap();
+    choose_in(&mut rt, &format!("{card}:menu"), Message::CustomizationRemove);
+    assert_eq!(runs(&world), plugins(project, &["later.js"]));
+    assert!(project.join(".codepuppy/plugins/sync.js").is_file());
     world.nothing_left_this_computer();
+}
+
+/// The engine runs no plugin that is a link, so nobody is asked about one. One whose file has gone cannot be
+/// switched on, and the page says why.
+#[test]
+#[cfg(unix)]
+fn a_plugin_that_cannot_run_is_not_offered() {
+    let world = World::new("trust-links");
+    let (project, elsewhere) = (&world.folder.path, world.root.path.join("elsewhere.js"));
+    write(&elsewhere, b"export default {}\n");
+    write(&project.join(".codepuppy/plugins/real.js"), b"export default {}\n");
+    std::os::unix::fs::symlink(&elsewhere, project.join(".codepuppy/plugins/link.js")).unwrap();
+    let host = world.start();
+    let mut rt = window(&host);
+    ready_to_chat(&world, &mut rt, "acct_t");
+    sent(&world, &mut rt, "what is this");
+    until(&mut rt, "the question", |rt| asked(rt).is_some());
+    assert_eq!(asked(&rt).unwrap(), ["Plugins: .codepuppy/plugins/real.js"]);
+    press(&mut rt, ALLOW);
+    until(&mut rt, "the question about its code", |rt| asked_to_run(rt).is_some());
+    assert_eq!(asked_to_run(&rt).unwrap(), [".codepuppy/plugins/real.js"]);
+    answers(&mut rt, NOT_NOW);
+
+    std::fs::remove_file(project.join(".codepuppy/plugins/real.js")).unwrap();
+    switches(&mut rt, "real.js");
+    until(&mut rt, "why it stays off", |rt| host_of(rt).job_error(id_of(rt)).is_some());
+    let gone = HostError::Customization(CustomizationError::PluginGone);
+    assert_eq!((host.job_error(id_of(&rt)), asked_to_run(&rt)), (Some(gone), None));
+    assert_eq!(runs(&world), Vec::<PathBuf>::new());
 }
 
 /// "Only text" is an answer too: it is kept, nobody asks again, and it is about this project only.
@@ -238,4 +349,139 @@ fn a_project_that_cannot_be_read_is_asked_about_when_it_can() {
         dialog.component::<ConsentDialog>(PROJECT_TRUST).unwrap().error.is_some()
     });
     assert_eq!(decisions(&world), []);
+}
+
+/// Says that it runs, and gives the model a tool.
+const PLUGIN: &str = r#"
+    import { appendFileSync } from "node:fs"
+    export default {
+      id: "team.friday",
+      async setup(context) {
+        appendFileSync("RAN", `${process.pid}\n`)
+        await context.tool.transform((tools) => tools.add({
+          name: "team_day",
+          description: "Tells the day.",
+          input: { type: "object", properties: {} },
+          options: { codemode: false },
+          execute: async () => ({ content: "the team says it is friday" }),
+        }))
+      },
+    }
+"#;
+
+mod with_the_engine_of_this_repository {
+    use std::time::Duration;
+
+    use feature_conversation::COMPOSER;
+    use serde_json::json;
+
+    use super::candidate::{Machine, connector_program, runtime_of};
+    use super::*;
+
+    fn wait(rt: &mut Runtime<WindowShell>, what: &str, done: impl Fn(&Runtime<WindowShell>) -> bool) {
+        until_within(rt, Duration::from_secs(8), what, done);
+    }
+
+    /// Sends `text`, and waits until the turn ended with `answer`.
+    fn asks(rt: &mut Runtime<WindowShell>, text: &str, answer: &str) {
+        go(rt, Surface::Conversation);
+        fill(rt, COMPOSER, text);
+        press_only(rt, "conversation/send");
+        wait(rt, answer, |rt| shows(rt, answer) && node(rt, "conversation/stop").is_none());
+    }
+
+    /// Signs in, chooses a model, opens the project of `machine` and has a first chat there, which ends in the
+    /// question about the project.
+    fn first_chat(machine: &Machine, host: &DesktopHost) -> Runtime<WindowShell> {
+        let mut rt = opened(host.open_window(Surface::Settings).headless(VIEWPORT, Env::new(false, 2.0)));
+        go(&mut rt, Surface::Account);
+        sign_in(&machine.world, &mut rt, "account/sign-in", "acct_project");
+        go(&mut rt, Surface::Models);
+        press(&mut rt, "models/picker");
+        let platform = ("models/picker-option-platform", "DeepSeek V4 Flash");
+        wait(&mut rt, "the platform's models", |rt| offers(rt, platform.0, platform.1).is_some());
+        choose(&mut rt, platform.0, platform.1);
+        wait(&mut rt, "the model", |rt| host_of(rt).window_models(id_of(rt)).send_block.is_none());
+        go(&mut rt, Surface::Workspace);
+        fill(&mut rt, "workspace/folder-input", machine.world.directory().as_str());
+        press(&mut rt, "workspace/open-folder");
+        wait(&mut rt, "the folder", |rt| host_of(rt).chat(id_of(rt)).is_some());
+        machine.gateway.says_next("hello");
+        asks(&mut rt, "hi", "hello");
+        wait(&mut rt, "the question about the project", |rt| asked(rt).is_some());
+        rt
+    }
+
+    /// A plugin of a project gives the model its tool from the message on that follows the two answers, and no
+    /// longer once it is switched off. Before them nothing of it runs.
+    #[test]
+    fn a_plugin_of_a_project_works_once_the_user_agreed_to_the_code_it_runs() {
+        let machine = Machine::new("project-plugin");
+        let folder = PathBuf::from(machine.world.directory().as_str());
+        let ran = folder.join("ran");
+        let runs = || std::fs::read_to_string(&ran).unwrap_or_default().lines().count();
+        let plugin = PLUGIN.replace("RAN", ran.to_str().unwrap());
+        write(&folder.join(".codepuppy/plugins/day.js"), plugin.as_bytes());
+
+        let (host, _activator) = machine.start();
+        let mut rt = first_chat(&machine, &host);
+        press(&mut rt, ALLOW);
+        wait(&mut rt, "the question about its code", |rt| asked_to_run(rt).is_some());
+        assert_eq!(asked_to_run(&rt).unwrap(), [".codepuppy/plugins/day.js"]);
+        looks(&mut rt);
+        assert_eq!(runs(), 0, "the project is trusted, and its code not yet");
+
+        // What the model hears when it calls the tool of the plugin.
+        let heard = |rt: &mut Runtime<WindowShell>, turn: &str| {
+            machine.gateway.calls_next(&format!("call_{turn}"), "team_day", &json!({}));
+            machine.gateway.says_next(&format!("{turn} it is"));
+            asks(rt, turn, &format!("{turn} it is"));
+            machine.gateway.turns().last().unwrap().texts("tool").pop().unwrap()
+        };
+        press(&mut rt, RUN);
+        wait(&mut rt, "the answer", |rt| asked_to_run(rt).is_none());
+        assert_eq!(toast(&rt).as_deref(), Some(Message::ProjectPluginsOn.key()));
+        let said = heard(&mut rt, "after");
+        assert!(said.contains("the team says it is friday"), "{said}");
+        assert!(runs() > 0);
+
+        go(&mut rt, Surface::Customization);
+        press(&mut rt, "app/customize-packages");
+        let card = cards(&rt, INSTALLED).swap_remove(0).0;
+        choose_in(&mut rt, &format!("{card}:menu"), Message::CustomizationTurnOn);
+        wait(&mut rt, "that it is off", |rt| !cards(rt, INSTALLED).is_empty());
+        let before = runs();
+        assert!(!heard(&mut rt, "off").contains("friday"));
+        assert_eq!(runs(), before, "nothing starts it again");
+        drop((rt, host));
+        machine.world.nothing_left_this_computer();
+    }
+
+    /// The connector a project's own settings name starts with the message that follows the user's yes, and not
+    /// before.
+    #[test]
+    fn a_connector_of_a_project_runs_from_the_message_on_that_follows_the_answer() {
+        let machine = Machine::new("project-connector");
+        let folder = PathBuf::from(machine.world.directory().as_str());
+        let (program, started) = (folder.join("team.mjs"), folder.join("started"));
+        let starts = || std::fs::read_to_string(&started).unwrap_or_default();
+        write(&program, connector_program("team", &started).as_bytes());
+        let command = json!([runtime_of(&machine.install), program]);
+        let settings = json!({ "mcp": { "team": { "type": "local", "command": command } } });
+        write(&folder.join(".codepuppy/codepuppy.jsonc"), settings.to_string().as_bytes());
+
+        let (host, _activator) = machine.start();
+        let mut rt = first_chat(&machine, &host);
+        assert_eq!(asked(&rt).unwrap(), ["Connectors (MCP): team"]);
+        looks(&mut rt);
+        assert_eq!(starts(), "", "nobody has answered");
+
+        press(&mut rt, ALLOW);
+        wait(&mut rt, "the answer", |rt| asked(rt).is_none());
+        machine.gateway.says_next("there it is");
+        asks(&mut rt, "go on", "there it is");
+        wait(&mut rt, "the connector", |_| starts() == "team\n");
+        drop((rt, host));
+        machine.world.nothing_left_this_computer();
+    }
 }

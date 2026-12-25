@@ -43,7 +43,7 @@ use codepuppy_desktop::bindings::dialog::CONFIRM_KEY;
 use codepuppy_desktop::bindings::gone::GONE_KEY;
 use codepuppy_desktop::bindings::palette::PALETTE;
 use codepuppy_desktop::bindings::problems::PROBLEMS_KEY;
-use codepuppy_desktop::bindings::project_trust::PROJECT_TRUST;
+use codepuppy_desktop::bindings::project_trust::{PROJECT_PLUGINS, PROJECT_TRUST};
 use codepuppy_desktop::bindings::sidebar::NEW_KEY;
 use codepuppy_desktop::{DesktopHost, Surface, WALLET_SIZE, WindowShell};
 use codepuppy_storage::packages_db::DesiredState;
@@ -63,9 +63,10 @@ use production::CountingKeys;
 use serde_json::{Value, json};
 use support::*;
 
-/// `clear-credentials`, `clear-data`, `project-trust` and `tooltip` are not among those of `shot.ts`: the released
-/// client asks the first three in a box of the system, which no page has.
-const PAGES: [&str; 76] = [
+/// `clear-credentials`, `clear-data`, `project-trust`, `project-plugins`, `ext-plugin` and `tooltip` are not among
+/// those of `shot.ts`: the released client asks the first three in a box of the system, which no page has, and is
+/// not drawn with a plugin of a project.
+const PAGES: [&str; 78] = [
     "home",
     "chat",
     "composer",
@@ -141,6 +142,8 @@ const PAGES: [&str; 76] = [
     "clear-credentials",
     "clear-data",
     "project-trust",
+    "project-plugins",
+    "ext-plugin",
     "tooltip",
 ];
 
@@ -483,6 +486,20 @@ impl App<'_> {
         self.until("the models", |rt| host_of(rt).window_models(id_of(rt)).send_block.is_none());
     }
 
+    fn asks_about_the_project(&mut self) {
+        let own = Path::new(self.machine.world.directory().as_str()).join(".codepuppy");
+        write(&own.join("codepuppy.jsonc"), PROJECT_SETTINGS.as_bytes());
+        write(&own.join("plugins/sync.js"), b"export default { id: \"sync\", setup: async () => {} }\n");
+        self.chats();
+        self.until("the question", |rt| element(rt, PROJECT_TRUST).is_some());
+    }
+
+    fn asks_about_its_plugins(&mut self) {
+        self.asks_about_the_project();
+        self.press("app/project-trust:allow");
+        self.until("the question about the code", |rt| element(rt, PROJECT_PLUGINS).is_some());
+    }
+
     fn shows(&mut self, page: &str) {
         match page {
             "home" => {}
@@ -493,12 +510,16 @@ impl App<'_> {
                 self.until("the card", |rt| element(rt, &card("allow-once")).is_some());
             }
             "chat" => self.chats(),
-            "project-trust" => {
-                let own = Path::new(self.machine.world.directory().as_str()).join(".codepuppy");
-                write(&own.join("codepuppy.jsonc"), PROJECT_SETTINGS.as_bytes());
-                write(&own.join("plugins/sync.js"), b"export default {}\n");
-                self.chats();
-                self.until("the question", |rt| element(rt, PROJECT_TRUST).is_some());
+            "project-trust" => self.asks_about_the_project(),
+            "project-plugins" => self.asks_about_its_plugins(),
+            "ext-plugin" => {
+                self.asks_about_its_plugins();
+                self.press("app/project-plugins:allow");
+                self.until("the answer", |rt| element(rt, PROJECT_PLUGINS).is_none());
+                go(&mut self.rt, Surface::Customization);
+                self.press("app/customize-packages");
+                let mine = cards(&self.rt, INSTALLED).into_iter().find(|(_, name)| name == "sync.js");
+                self.press(&mine.unwrap().0);
             }
             "composer" => {
                 self.chats();

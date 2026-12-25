@@ -353,7 +353,10 @@ const fn customization_error(error: &CustomizationError) -> Message {
             Message::CustomizationNeedsAuth
         }
         CustomizationError::Setting(SettingRefusal::Invalid(_)) => Message::SettingsErrorInvalidInput,
-        CustomizationError::ImportUnread(PreviewReadError::NotFound) => Message::WorkspaceFileGone,
+        CustomizationError::ImportUnread(PreviewReadError::NotFound) | CustomizationError::PluginGone => {
+            Message::WorkspaceFileGone
+        }
+        CustomizationError::CodeNotAllowed => Message::CustomizationCodeNotAllowed,
         CustomizationError::ImportUnread(PreviewReadError::NoPermission) => Message::WorkspaceFileNoPermission,
         CustomizationError::ImportUnread(_) | CustomizationError::Import(_) | CustomizationError::ImportUnfit(_) => {
             Message::CustomizationImportFailed
@@ -642,6 +645,7 @@ mod tests {
                 CustomizationError::ImportUnread(PreviewReadError::Io).into(),
                 CustomizationError::ImportUnread(PreviewReadError::NotFound).into(),
                 CustomizationError::Untestable.into(),
+                CustomizationError::CodeNotAllowed.into(),
             ],
             vec![
                 HostError::OperationRefused(clear_error(&ClearAbortReason::Cancelled)),

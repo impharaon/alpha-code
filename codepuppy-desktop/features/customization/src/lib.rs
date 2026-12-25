@@ -314,6 +314,8 @@ pub struct InstalledPackage {
     pub is_from_catalog: bool,
     /// The catalog it came from does not offer it any more.
     pub is_withdrawn: bool,
+    /// It runs its own code inside the engine, which no sandbox holds (ADR-040#host-code).
+    pub runs_code: bool,
     /// Where it stands in the catalog, if it is there.
     pub place: Option<usize>,
     /// A press on it is on its way.

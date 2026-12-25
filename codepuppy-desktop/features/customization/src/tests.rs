@@ -68,6 +68,7 @@ fn installed(id: &str, name: &str, parts: Vec<PartView>) -> InstalledPackage {
         update: None,
         is_from_catalog: true,
         is_withdrawn: false,
+        runs_code: false,
         place: None,
         is_busy: false,
     }
@@ -442,6 +443,22 @@ fn an_installed_package_is_managed_from_its_card() {
 }
 
 /// A card says what is wrong and has the button that helps; one that works says nothing.
+/// A package that runs its own code says so wherever it is listed and on its page, and no other does.
+#[test]
+fn a_package_that_runs_code_without_a_sandbox_is_labelled() {
+    let mut props = full();
+    props.installed[0].runs_code = true;
+    let label = |of: &str| format!("{of}:runs-code");
+    let keys: Vec<_> = props.installed.iter().map(|package| installed_key(&package.item)).collect();
+    let rt = runtime(props.clone());
+    assert_eq!(a11y(&rt, &label(&keys[0])).label(), Some("运行代码 · 无沙盒"));
+    assert!(keys[1..].iter().all(|key| absent(&rt, &label(key))));
+    for (at, runs) in [(0, true), (1, false)] {
+        props.shown = Shown::Package(props.installed[at].item.clone());
+        assert_eq!(!absent(&runtime(props.clone()), &label("customization/detail")), runs, "{at}");
+    }
+}
+
 #[test]
 fn a_card_says_what_its_package_waits_for_and_how_to_go_on() {
     let key = installed_key(&item("mcp:git"));

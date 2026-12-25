@@ -1749,7 +1749,7 @@ export const AUTHORITIES: Record<string, Binding & { crate?: string }> = {
       says: [
         "brings_programs(&world.folder.path);",
         "assert_eq!(asked(&rt).unwrap(), ASKED);",
-        'assert_eq!(decisions(&world), decided(&world.folder.path, "trusted"));',
+        'assert_eq!((asked(&rt), decisions(&world)), (None, decided(project, "trusted")));',
       ],
     },
     says: { gap: "只读代理" },

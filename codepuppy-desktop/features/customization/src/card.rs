@@ -133,12 +133,20 @@ pub(crate) fn source(key: String, words: impl Into<ChoiceLabel>) -> Node {
     Badge::new(key, words).look(BadgeLook::Source).into()
 }
 
+/// The label of a package that runs its own code (`SPEC-opencode-js-runtime-plugins` BR-02).
+pub(crate) fn runs_code(key: &str) -> Node {
+    source(format!("{key}:runs-code"), Message::CustomizationRunsCodeShort)
+}
+
 pub(crate) fn installed(props: &ViewProps, at: usize) -> Option<Node> {
     let package = props.installed.get(at)?;
     let key = installed_key(&package.item);
     let mut badges = Vec::new();
     if package.is_of_project() {
         badges.push(source(format!("{key}:scope"), Message::CustomizationScopeProject));
+    }
+    if package.runs_code {
+        badges.push(runs_code(&key));
     }
     // One that works says nothing about it.
     let (word, status) = package.word();

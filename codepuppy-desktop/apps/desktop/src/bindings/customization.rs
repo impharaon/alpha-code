@@ -248,6 +248,7 @@ fn installed(row: &PackageView, known: &Known<'_>, window: &CustomizationWindow)
         update: row.update.clone(),
         is_from_catalog: package.is_from_catalog,
         is_withdrawn: row.is_withdrawn,
+        runs_code: package.components.iter().any(|part| part.kind == LedgerComponentKind::HostPlugin),
         place: shelf.position(|id| *id == package.key.id),
         is_busy: window.waits_for(&package.key.id),
     }

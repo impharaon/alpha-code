@@ -3350,7 +3350,7 @@
       "provenBy": "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_customization_entry_installs_signs_in_quarantines_and_removes",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "崩溃由测试引擎报告。没有让真实的第三方插件在原生启动的引擎里崩溃过。插件代码卡住、引擎不再有心跳时没有人发现，正式版会重启引擎。"
+      "gap": "崩溃由测试引擎报告。项目里的插件已在原生启动的引擎里装载并被模型用过，没有让真实的第三方插件在里面崩溃过。插件代码卡住、引擎不再有心跳时没有人发现，正式版会重启引擎。"
     },
     {
       "id": "session-history-persistence",
@@ -4283,7 +4283,7 @@
       "class": "previously-static",
       "proofSide": "native",
       "evidenceLevel": "②",
-      "gap": "项目里代理自定的权限、模型和模式会逐项列给用户，允许后才写进引擎读的信任记录。引擎由测试提供，已信任项目的只读代理不能改文件，只有引擎侧用例。",
+      "gap": "项目里代理自定的权限、模型和模式会逐项列给用户，允许后才写进引擎读的信任记录，引擎按项目文件夹认得这条记录。已信任项目的只读代理不能改文件，只有引擎侧用例。",
       "nativeSourceFiles": [
         "codepuppy-desktop/apps/desktop/src/application/customization/project_trust.rs",
         "codepuppy-desktop/crates/codepuppy-extensions/src/project_extensions.rs"
@@ -4324,7 +4324,7 @@
       "class": "other",
       "proofSide": "native",
       "evidenceLevel": "③",
-      "gap": "引擎由测试提供。项目自己的单个插件文件还要在定制中心单独确认，原生端还没有这个入口，允许项目后它仍不运行。",
+      "gap": "项目的连接器在允许后运行、插件在单独确认后运行，已用真实引擎验证。拒绝、读不出配置和重启后不再问，引擎由测试提供。",
       "nativeSourceFiles": [
         "codepuppy-desktop/apps/desktop/src/application/extensions_host/project_trust.rs",
         "codepuppy-desktop/apps/desktop/src/application/customization/project_trust.rs"
@@ -4333,6 +4333,8 @@
       "verificationTests": [
         "codepuppy-desktop/tests/scenarios/project_trust.rs::no_is_kept_and_each_project_has_its_own_answer",
         "codepuppy-desktop/tests/scenarios/project_trust.rs::a_project_that_cannot_be_read_is_asked_about_when_it_can",
+        "codepuppy-desktop/tests/scenarios/project_trust.rs::a_connector_of_a_project_runs_from_the_message_on_that_follows_the_answer",
+        "codepuppy-desktop/tests/scenarios/project_trust.rs::a_plugin_of_a_project_works_once_the_user_agreed_to_the_code_it_runs",
         "codepuppy-desktop/apps/desktop/src/application/customization.rs::a_project_package_and_the_projects_own_settings_wait_for_the_users_trust",
         "codepuppy-desktop/apps/desktop/src/application/customization.rs::an_engine_that_runs_takes_up_a_project_once_the_user_allowed_it"
       ],

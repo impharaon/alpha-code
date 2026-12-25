@@ -125,6 +125,7 @@ use feature_customization::{ConnectorTransport, OptionKind, OptionRow, OptionVal
 use serde_json::{Map, Value, json};
 
 mod connectors;
+mod project_plugins;
 mod project_trust;
 
 pub use self::connectors::{
@@ -231,6 +232,10 @@ pub enum CustomizationError {
     ConnectionRecord(#[from] ConnectionRefusal),
     #[error("the connector cannot be tested from here")]
     Untestable,
+    #[error("the user has not agreed to the code this plugin of a project runs")]
+    CodeNotAllowed,
+    #[error("the project has no such plugin any more")]
+    PluginGone,
 }
 
 /// What startup recovery found.
@@ -273,6 +278,8 @@ pub struct PackageView {
     pub quarantined: bool,
     /// Whether the project of a project-scoped package has not answered the trust prompt yet.
     pub awaits_project_trust: bool,
+    /// It is a plugin of the project whose code the user has not agreed to: it goes on once they do.
+    pub awaits_code_consent: bool,
     /// The options its definition declares, with what they are set to.
     pub options: Vec<OptionRow>,
     /// The version the catalog has of it that is newer than this one.
@@ -1977,6 +1984,7 @@ impl ExtensionsHost {
                 failed_to_load: self.failed_to_load(&package.key),
                 quarantined: matches!(quarantine, QuarantineState::Tripped { .. }),
                 awaits_project_trust: self.trust_of(package) == ProjectTrustState::Undecided,
+                awaits_code_consent: self.awaits_code_consent(package),
                 options: self.runtime_package(&package.key).map(options_of).unwrap_or_default(),
                 update: self.update_of(package),
                 is_withdrawn: self.is_withdrawn(package),
@@ -2131,6 +2139,10 @@ impl ExtensionsHost {
     ) -> Result<(), CustomizationError> {
         self.observe(at);
         self.save_quarantines(at).ok();
+        let mut rows = self.committed.packages.iter();
+        if enabled && rows.any(|row| row.key == *key && self.awaits_code_consent(row)) {
+            return Err(CustomizationError::CodeNotAllowed);
+        }
         let db = self.db(at)?;
         apply_command(&mut db.extension_snapshot()?, command, db)?;
         for owed in db.recover_incomplete_transactions(at)?.pending {

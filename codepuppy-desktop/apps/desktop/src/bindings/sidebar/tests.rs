@@ -223,6 +223,7 @@ fn package(id: &str, name: Option<&str>, scope: InstallScope, state: PackageRunt
         failed_to_load: false,
         quarantined: false,
         awaits_project_trust: false,
+        awaits_code_consent: false,
         options: Vec::new(),
         update: None,
         is_withdrawn: false,

@@ -17,7 +17,7 @@ use codepuppy_extensions::connector_verdict::Verdict;
 use codepuppy_extensions::conversion::{ConversionRefusal, ConvertedPlugin};
 use codepuppy_extensions::definition::PackageTexts;
 use codepuppy_preview::PreviewReadError;
-use codepuppy_storage::packages_db::{LedgerScope, PackageKey, TrustDecision};
+use codepuppy_storage::packages_db::{LedgerScope, PackageKey};
 use codepuppy_ui::components::{Toast, ToastLook};
 use codepuppy_ui::system::PowerChange;
 use codepuppy_ui::{ChoiceLabel, Message};
@@ -40,7 +40,7 @@ use crate::windows::PageTextField;
 mod project_trust;
 
 use self::project_trust::ProjectAsked;
-pub(crate) use self::project_trust::ProjectQuestion;
+pub(crate) use self::project_trust::{ProjectAnswer, ProjectQuestion};
 
 /// The extensions ledger and where it opens from; page presses change it on the background lane.
 pub(super) struct ExtensionsScope {
@@ -477,6 +477,12 @@ impl ExtensionsScope {
     /// some package are on their way, which can take minutes.
     const fn outside_lane(&self, beside: LaneName) -> LaneName {
         if self.fetching == 0 { LaneName::ExtensionIo } else { beside }
+    }
+
+    /// Whether `item` is a plugin of a project that goes on only once the user agrees to its code.
+    fn awaits_code_consent(&self, item: &ItemRef) -> bool {
+        let is_it = |row: &PackageView| row.package.key.id == item.id && row.package.key.scope == item.scope;
+        self.view.packages.iter().any(|row| is_it(row) && row.awaits_code_consent)
     }
 
     /// A look at the ledger as it is, for the host lane.
@@ -1538,6 +1544,12 @@ impl DesktopHost {
                 let read = core.import_file(press)?;
                 core.begin_press(press, Awaited::Other, read)?;
             }
+            CustomizationAction::ToggleEnabled { item, enabled: true }
+            | CustomizationAction::TogglePart { item, enabled: true, .. }
+                if core.extensions.awaits_code_consent(&item) =>
+            {
+                core.ask_to_run(window, item.id)?;
+            }
             CustomizationAction::ToggleEnabled { item, enabled } => {
                 let key = key(item);
                 core.extensions_job(window, None, move |host, now| host.set_enabled(&key, enabled, now))?;
@@ -1555,10 +1567,7 @@ impl DesktopHost {
             CustomizationAction::GrantProjectTrust(project) => {
                 let directory =
                     core.chat_project(window).map(|(_, _, directory)| directory).ok_or(HostError::NoWorkspace)?;
-                let trust = move |host: &mut ExtensionsHost, now| {
-                    host.decide_project_trust(project, directory, TrustDecision::Trusted, now)
-                };
-                core.extensions_job(window, None, trust)?;
+                core.trust_project(window, project, directory)?;
             }
             CustomizationAction::ResetQuarantine(item) => {
                 core.extensions_job(window, None, move |host, _| host.reset_quarantine(&item.id))?;
@@ -1795,7 +1804,7 @@ mod tests {
     use codepuppy_platform::{
         CatalogSignatureVerifier, HttpExchangePort, HttpRequest, HttpResponse, SystemClock, TransportFailure,
     };
-    use codepuppy_storage::packages_db::ConnectionRecord;
+    use codepuppy_storage::packages_db::{ConnectionRecord, TrustDecision};
     use codepuppy_storage::{PackagesDb, TxOp, read_raw, write_durable};
     use codepuppy_ui::ChoiceLabel;
     use codepuppy_ui::components::{

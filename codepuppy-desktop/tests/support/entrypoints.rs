@@ -781,7 +781,8 @@ pub struct EngineState {
     pub models: Vec<(String, String)>,
     /// It does not read out what was said in a session.
     pub mute: bool,
-    /// The next command that is run falls silent about it: its answer is lost, and it is [`Self::mute`] from then on.
+    /// The next command that is run falls silent about it: its answer is lost, no stream tells of its message, and
+    /// it is [`Self::mute`] from then on.
     pub falls_silent: bool,
     /// It does not say which commands there are.
     pub hides_commands: bool,
@@ -883,6 +884,10 @@ impl EngineState {
     /// Runs the command `body` names in the chat `id`: what it makes is a message.
     fn run(&mut self, id: &str, body: &Value) -> Reply {
         self.commanded.push(body.clone());
+        if self.falls_silent {
+            // Who listens again hears what comes after it.
+            self.streams.clear();
+        }
         let known = self.has.get("command").and_then(Value::as_array).cloned().unwrap_or_default();
         let is_there = self.vanishing.take().is_none_or(|gone| body["name"] != gone);
         let Some(command) = known.iter().find(|known| is_there && known["name"] == body["name"]) else {

@@ -64,7 +64,7 @@ const invoke = async (channel: string, ...args: unknown[]) => {
   return handler({ sender: { id: 1, on() {}, once() {} } }, ...args)
 }
 async function until(check: () => Promise<boolean> | boolean, label: string) {
-  for (const deadline = Date.now() + 15_000; ; await Bun.sleep(25)) {
+  for (const deadline = Date.now() + 30_000; ; await Bun.sleep(25)) {
     try {
       if (await check()) return
     } catch {

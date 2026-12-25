@@ -7,7 +7,7 @@ const mac = { platform: "darwin", arch: "arm64" } as const
 const packageDir = "/nonexistent/ui-mac"
 
 test("source-only reads tracked resources only: no Office declaration, no generated assets", () => {
-  expect(resolveDesktopResources({ source: { kind: "source-only", packageDir }, target: mac })).toEqual({ resourcesRoot: join(packageDir, "resources") })
+  expect(resolveDesktopResources({ source: { kind: "source-only", packageDir }, target: mac })).toEqual({ resourcesRoot: join(packageDir, "../ext/resources") })
 })
 
 test("development-build, packaged and fixture all resolve the packaged layout under their own root", () => {

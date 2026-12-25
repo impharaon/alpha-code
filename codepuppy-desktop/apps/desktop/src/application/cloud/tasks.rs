@@ -11,12 +11,14 @@ use codepuppy_contracts::system::SystemFailure;
 use codepuppy_platform::directory_identity;
 use codepuppy_ui::{ChoiceLabel, I18nCatalog, Message};
 use feature_account::WebPage;
+use feature_customization::Shown;
 use feature_customization::cloud_task::{
     CloudTaskAction, CloudTaskFailure, CloudTaskGate, CloudTaskView, CloudTaskWay, cloud_task_field,
 };
 
 use super::runs::{Made, Stop};
 use super::*;
+use crate::application::extensions_host::PackageView;
 use crate::bindings::cloud_task as binding;
 use crate::shell::SystemAsk;
 use crate::windows::PageTextField;
@@ -196,18 +198,23 @@ impl HostCore {
     /// a project and has no fields.
     pub(super) fn shown_tasks(&self, window: WindowId) -> Vec<ShownTask> {
         let state = self.windows.get(&window).filter(|state| state.shows(Surface::Customization));
-        let Some(selected) = state.and_then(|state| state.parts.extensions().selected()) else { return Vec::new() };
+        let Some(shown) = state.map(|state| state.parts.extensions().shown()) else { return Vec::new() };
         let view = self.extensions.view();
-        let installed = view
-            .packages
-            .iter()
-            .find(|row| (&row.package.key.id, &row.package.key.scope) == (&selected.id, &selected.scope));
-        let offered = || view.catalog.iter().find(|offer| offer.definition.id == selected.id);
-        let entries = installed.map(|row| &row.cloud).or_else(|| Some(&offered()?.definition.cloud));
-        let package = selected.id.as_str();
+        let (package, only, entries) = match shown {
+            Shown::Package(item) => {
+                let of = |row: &&PackageView| (&row.package.key.id, &row.package.key.scope) == (&item.id, &item.scope);
+                (&item.id, None, view.packages.iter().find(of).map(|row| &row.cloud))
+            }
+            Shown::Offer { package, part } => {
+                let offered = view.catalog.iter().find(|offer| offer.definition.id == *package);
+                (package, part.as_deref(), offered.map(|offer| &offer.definition.cloud))
+            }
+            Shown::List | Shown::Part { .. } => return Vec::new(),
+        };
         let shown = entries.into_iter().flatten().filter_map(|entry| {
             let form = TaskForm::of(entry).filter(|form| form.kind != codepuppy_cloud::tasks::CODE_REVIEW)?;
-            let key = TaskKey { package: package.to_owned(), entry: entry.get("id")?.as_str()?.to_owned() };
+            let id = entry.get("id")?.as_str().filter(|id| only.is_none_or(|only| only == *id))?;
+            let key = TaskKey { package: package.as_str().to_owned(), entry: id.to_owned() };
             Some(ShownTask { key, form })
         });
         shown.collect()
@@ -237,6 +244,7 @@ impl HostCore {
         let runs = self.cloud.host.read().filter(|_| !shown.is_empty()).map(|jobs| jobs.activity(epoch));
         let runs = runs.unwrap_or_default();
         let is_one = shown.len() == 1;
+        let is_told = matches!(state.parts.extensions().shown(), Shown::Offer { .. });
         let view = |ShownTask { key, form }: &ShownTask| {
             let page = state.parts.cloud().tasks.get(key).unwrap_or(&blank);
             let run = match &page.step {
@@ -256,6 +264,7 @@ impl HostCore {
                     made: job.and_then(|job| self.cloud.made(job)),
                     stop: job.map_or(Stop::No, |job| self.cloud.stop_of(job)),
                     is_named: !is_one,
+                    is_told,
                 },
                 &I18nCatalog::new(self.kernel.locale),
             )

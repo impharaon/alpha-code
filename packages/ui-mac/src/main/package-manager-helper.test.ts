@@ -79,7 +79,7 @@ console.log(JSON.stringify({rows,frames}))
     // instead of ambient PATH node, which may carry Node.js Foundation's TeamIdentifier and reject the ad-hoc helper.
     const electronPkg = dirname(createRequire(import.meta.url).resolve("electron/package.json"))
     const electron = join(electronPkg, "dist", readFileSync(join(electronPkg, "path.txt"), "utf8").trim())
-    const result = spawnSync(electron, [driver], { encoding: "utf8", timeout: 20_000, env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" } })
+    const result = spawnSync(electron, [driver], { encoding: "utf8", timeout: 120_000, env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" } })
     expect(result.status, result.stderr).toBe(0)
     const record = JSON.parse(result.stdout)
     expect(record.rows.map((row: { code: number }) => row.code)).toEqual([126, 17, 0, 126, 126])

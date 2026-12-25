@@ -88,13 +88,25 @@ const LOOK = [
   "packages/ui-mac/src/renderer/design-system/icon-paths.ts",
   "packages/ui-mac/src/renderer/design-system/provider-marks.ts",
   "packages/ui-mac/src/renderer/design-system/tokens.css",
+  "packages/ui-mac/src/renderer/extensions/ext-presentation.tsx",
 ]
 
 test("the look the native client was given is the one of this client", () => {
   const samples = join(root, "codepuppy-desktop/tests/samples")
-  const sources: { file: string; path: string }[] = JSON.parse(readFileSync(join(samples, "sources.json"), "utf8"))
+  const sources: { file: string; path: string; part?: string }[] = JSON.parse(readFileSync(join(samples, "sources.json"), "utf8"))
   const given = sources.filter(({ file }) => file.startsWith("look/"))
   expect(given.map(({ path }) => path).sort()).toEqual(LOOK)
   // One that is not the same: copy it anew with its commit and digest, and the tests of codepuppy-ui name what is different there.
-  expect(given.filter(({ file, path }) => !readFileSync(join(samples, file)).equals(readFileSync(join(root, path)))).map(({ path }) => path)).toEqual([])
+  // Of one it was given a part of, that part is still in it.
+  const isSame = ({ file, path, part }: (typeof given)[number]) => {
+    const [sample, own] = [join(samples, file), join(root, path)].map((it) => readFileSync(it, "utf8"))
+    return part ? own!.includes(sample!) : own === sample
+  }
+  expect(given.filter((it) => !isSame(it)).map(({ path }) => path)).toEqual([])
+})
+
+test("the catalog the native client comes with is the one this client comes with", () => {
+  const [native, own] = ["codepuppy-desktop/apps/desktop/assets/catalog.json", "packages/ext/resources/catalog-v2/snapshot.json"].map((it) => readFileSync(join(root, it)))
+  // One that is not the same: `bun scripts/sync-catalog-snapshot.mjs` writes both.
+  expect(native!.equals(own!)).toBe(true)
 })

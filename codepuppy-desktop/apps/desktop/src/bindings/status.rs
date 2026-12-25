@@ -199,6 +199,7 @@ pub(super) const fn capability_error(error: &CapabilityEditError) -> Message {
         | CapabilityEditError::AmbiguousKey { .. } => Message::SettingsCapabilityInvalid,
         CapabilityEditError::PluginAdditionRefused { .. } => Message::SettingsCapabilityNoPlugins,
         CapabilityEditError::RevisionConflict { .. } => Message::SettingsErrorRevisionConflict,
+        CapabilityEditError::Clash(_) => Message::SettingsCapabilityClash,
         CapabilityEditError::WriteFailed { failure: Some(failure), .. } => write_error(failure),
         CapabilityEditError::WriteFailed { failure: None, .. } => Message::SettingsErrorWriteFailed,
     }
@@ -391,7 +392,7 @@ pub const fn clear_error(reason: &ClearAbortReason) -> Message {
 }
 
 /// Nothing was stored.
-const fn storage_error(failure: StorageFailure) -> Message {
+pub(crate) const fn storage_error(failure: StorageFailure) -> Message {
     match failure {
         StorageFailure::StorageFull => Message::WorkspaceDiskFull,
         StorageFailure::PermissionDenied => Message::AppDataNoPermission,
@@ -594,6 +595,7 @@ mod tests {
                 git(GitError::Refused),
                 git(GitError::TimedOut),
                 git(GitError::TooLarge),
+                git(GitError::Changed),
                 WorkspaceError::TerminalNotStarted.into(),
                 WorkspaceError::UnknownLease.into(),
                 WorkspaceError::ReleaseFailed.into(),

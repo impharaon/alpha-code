@@ -613,6 +613,73 @@ fn a_recording_is_played_by_the_view_and_read_only_where_there_is_one() {
     assert_eq!(status(&service), PreviewStatus::Unsupported);
 }
 
+/// A menu over a player leaves it as it is. Whoever goes to another page or chat has stopped it: nothing is held of
+/// it any more, and it is read again on the way back.
+#[test]
+fn a_recording_is_over_once_its_page_is_left_and_there_again_on_the_way_back() {
+    let adapter = Adapter::default();
+    let mut service = service_in_workspace(&adapter);
+    service.lay_out_documents(PageFormat::all().collect());
+    let page = |shown| Command::ShowPage { window: WINDOW, shown };
+    let region = |shown| Command::ShowRegion { window: WINDOW, shown };
+    let place = || Command::PlaceNative { window: WINDOW, mode: SurfaceMode::Chat, bounds: bounds() };
+    let recordings: [(&str, &[u8]); 2] =
+        [("demo.mp4", b"\0\0\0\x18ftypmp42"), ("spin.gif", b"GIF89a\x01\0\x01\0\x80\0\0")];
+    for (name, bytes) in recordings {
+        let file = artifact("job_1", &format!("art_job_1_0_{}", name.replace('.', "0")));
+        let chunks = serve_artifact(&adapter, &file, name, bytes, 1);
+        let digest = Sha256Digest::hash_bytes(bytes);
+        let held = |service: &PreviewService| {
+            let pane = service.pane(WINDOW).unwrap();
+            (pane.native.placement.is_some(), service.document(&digest).is_some())
+        };
+        let opened = open(&mut service, &adapter, file.clone());
+        deliver(&mut service, &adapter, fetch_of(&opened).0, &chunks);
+        service.apply(place(), &adapter).unwrap();
+        service.apply(region(false), &adapter).unwrap();
+        assert_eq!(held(&service), (true, true), "{name}: a menu covers it");
+        service.apply(region(true), &adapter).unwrap();
+        assert!(service.apply(page(true), &adapter).unwrap().effects.is_empty(), "{name}: it was not left");
+
+        let left = service.apply(page(false), &adapter).unwrap();
+        assert_eq!(left.effects, [Effect::HideNative { window: WINDOW }], "{name}");
+        assert_eq!((held(&service), service.has_native_views()), ((false, false), false), "{name}");
+        assert_eq!(service.page_is_shown(WINDOW), Some(false));
+        // What the view that is gone still had to say, and where the layout has its place, brings nothing back.
+        let late = Command::LayoutEnded { window: WINDOW, source_digest: digest, is_drawn: false };
+        service.apply(late, &adapter).unwrap();
+        assert!(!service.wants_place(WINDOW, bounds()));
+        service.apply(place(), &adapter).unwrap();
+        assert_eq!(held(&service), (false, false), "{name}");
+        let pane = service.pane(WINDOW).unwrap();
+        assert_eq!(
+            (pane.current().unwrap().resource.clone(), pane.laying_out),
+            (file.clone(), None),
+            "{name} is still open"
+        );
+
+        let back = service.apply(page(true), &adapter).unwrap();
+        // It is left once more before all of it was read.
+        service.apply(page(false), &adapter).unwrap();
+        deliver(&mut service, &adapter, fetch_of(&back).0, &chunks);
+        assert_eq!(held(&service), (false, false), "{name}: read for nobody");
+        let back = service.apply(page(true), &adapter).unwrap();
+        deliver(&mut service, &adapter, fetch_of(&back).0, &chunks);
+        service.apply(place(), &adapter).unwrap();
+        assert_eq!(held(&service), (true, true), "{name} is there again");
+    }
+
+    // Where the user reads in a document is kept.
+    let plan = artifact("job_1", "art_job_1_0_eeeeeeee");
+    let chunks = office_document(&adapter, &plan, b"PK\x03\x04docx-bytes");
+    let opened = open(&mut service, &adapter, plan);
+    deliver(&mut service, &adapter, fetch_of(&opened).0, &chunks);
+    service.apply(place(), &adapter).unwrap();
+    service.apply(page(false), &adapter).unwrap();
+    assert!(service.pane(WINDOW).unwrap().native.placement.is_some());
+    assert!(service.apply(page(true), &adapter).unwrap().effects.is_empty(), "nothing is read again");
+}
+
 #[test]
 fn a_picture_that_moves_or_is_drawn_is_shown_by_the_view() {
     let adapter = Adapter::default();

@@ -21,9 +21,11 @@ use std::sync::{Arc, Mutex};
 
 use codepuppy_contracts::system::SystemFailure;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
+use codepuppy_platform::system::editors::InstalledEditor;
 use codepuppy_platform::system::files::{CopyPlace, Handed, SystemFilesPort};
+use codepuppy_ui::Message;
+use codepuppy_ui::components::open_key;
 use codepuppy_ui::host::{Env, Runtime};
-use codepuppy_ui::{Message, action_list_key};
 use serde_json::{Value, json};
 
 use entrypoints::*;
@@ -31,6 +33,8 @@ use support::*;
 
 /// High enough that the page of a package with its forms fits.
 const WINDOW: (f32, f32) = (1280.0, 2600.0);
+/// What stands before the name of a cloud task in the key of its card.
+const ABILITY: &str = "customization/offer/package:cloud-tasks/";
 /// The forms of `package:cloud-tasks`, in the order of the page: a question, then code and the type of a document.
 const QUESTION: &str = "cloud-task/field-00";
 const CODE: &str = "cloud-task/field-01";
@@ -46,6 +50,10 @@ const REPORT: &[u8] = "# 结论\n三件事".as_bytes();
 struct Opened(Mutex<Vec<PathBuf>>);
 
 impl SystemFilesPort for Opened {
+    fn editors(&self) -> Vec<InstalledEditor> {
+        Vec::new()
+    }
+
     fn open(&self, handed: Handed<'_>, _: Option<&str>) -> Result<(), SystemFailure> {
         let file = match handed {
             Handed::OfWorkspace { workspace, file } => workspace.join(file),
@@ -76,16 +84,11 @@ fn opened_on(world: &World) -> (DesktopHost, Runtime<WindowShell>) {
     settled(&mut rt);
     sign_in(world, &mut rt, "account/sign-in", "acct_a");
     go(&mut rt, Surface::Customization);
-    press(&mut rt, "customization/tab-packages");
-    press(&mut rt, "customization/refresh");
-    let offered = entries(&rt, "customization/catalog");
-    let at = offered.iter().position(|offer| offer == "Cloud tasks").unwrap_or_else(|| panic!("{offered:?}"));
-    press(&mut rt, &action_list_key("customization/catalog", at, "install"));
-    settled(&mut rt);
-    let own = drawn(&rt).into_iter().filter(|(key, _)| !key.starts_with("customization/catalog")).collect::<Vec<_>>();
-    let trouble = host.job_error(id_of(&rt));
-    assert!(offers(&rt, "customization/installed-item", "package:cloud-tasks").is_some(), "{trouble:?} {own:?}");
-    choose(&mut rt, "customization/installed-item", "package:cloud-tasks");
+    until(&mut rt, "the catalog", |rt| !cards(rt, ABILITY).is_empty());
+    let ability = cards(&rt, ABILITY).remove(0).0;
+    press(&mut rt, &open_key(&ability));
+    // What it sends is read before it is enabled, and then its package is shown.
+    press(&mut rt, "customization/offer-start");
     settled(&mut rt);
     (host, rt)
 }

@@ -33,6 +33,14 @@ impl Locale {
         }
     }
 
+    /// What it is called in itself.
+    pub const fn own_name(self) -> &'static str {
+        match self {
+            Self::ZhCn => "简体中文",
+            Self::EnUs => "English",
+        }
+    }
+
     /// The locale for a BCP 47 tag (`zh`, `zh-CN`, `zh-Hans-CN`, `en`, `en-GB`, …), ignoring case
     /// and `_` separators. Traditional Chinese and other languages have no catalog yet.
     pub fn from_tag(tag: &str) -> Option<Locale> {
@@ -49,9 +57,9 @@ impl Locale {
         }
     }
 
-    /// The first supported locale among the system's preferred languages, else Simplified Chinese.
-    pub fn negotiate<'a>(preferred: impl IntoIterator<Item = &'a str>) -> Locale {
-        preferred.into_iter().find_map(Locale::from_tag).unwrap_or_default()
+    /// The locale for the languages the system prefers: that of the first, and English for one without a catalog.
+    pub fn of_system<'a>(preferred: impl IntoIterator<Item = &'a str>) -> Locale {
+        preferred.into_iter().next().and_then(Locale::from_tag).unwrap_or(Locale::EnUs)
     }
 }
 
@@ -92,7 +100,7 @@ macro_rules! messages {
 messages! {
     // ── navigation ──────────────────────────────────────────────────────────────────────
     NavConversation = "nav.conversation" { zh: "对话", en: "Chat" }
-    NavModels = "nav.models" { zh: "模型与服务商", en: "Models and providers" }
+    NavModels = "nav.models" { zh: "模型", en: "Models" }
     NavSettings = "nav.settings" { zh: "设置", en: "Settings" }
     NavCustomization = "nav.customization" { zh: "定制中心", en: "Customize" }
     NavAutomations = "nav.automations" { zh: "自动化", en: "Automations" }
@@ -249,15 +257,84 @@ messages! {
     ModelsByokSave = "models.byok.save" { zh: "保存密钥", en: "Save key" }
     ModelsByokRemove = "models.byok.remove" { zh: "删除密钥", en: "Remove key" }
 
+    // ── models and providers ────────────────────────────────────────────────────────────
+    ProvidersOwnKeys = "providers.own-keys" { zh: "自带密钥", en: "Your own keys" }
+    ProvidersAdd = "providers.add" { zh: "添加服务商", en: "Add provider" }
+    ProvidersEmpty = "providers.empty" { zh: "还没有接入自己的服务商", en: "No provider of your own yet" }
+    ProvidersEmptyHint = "providers.empty.hint" {
+        zh: "添加后，对话里就能选它的模型",
+        en: "Add one to choose its models in a chat"
+    }
+    ProvidersUsable = "providers.usable" { zh: "可用", en: "Works" }
+    ProvidersUsableIn = "providers.usable-in" { zh: "可用 · {} 毫秒", en: "Works · {} ms" }
+    ProvidersNoAnswer = "providers.no-answer" { zh: "连不上", en: "Can’t connect" }
+    ProvidersNeedsKey = "providers.needs-key" { zh: "密钥需要重新输入", en: "Enter the key again" }
+    ProvidersKeyFromEnvironment = "providers.key.environment" { zh: "来自环境变量", en: "From the environment" }
+    ProvidersKeyUnusable = "providers.key.unusable" { zh: "保存的密钥已不能使用", en: "The saved key can’t be used" }
+    ProvidersTest = "providers.test" { zh: "测试", en: "Test" }
+    ProvidersUpdateKey = "providers.update-key" { zh: "更新密钥", en: "Update key" }
+    ProvidersMore = "providers.more" { zh: "{} 更多操作", en: "More actions for {}" }
+    ProvidersRemoveKey = "providers.remove-key" { zh: "移除密钥", en: "Remove key" }
+    ProvidersRemove = "providers.remove" { zh: "移除", en: "Remove" }
+    ProvidersPlatform = "providers.platform" { zh: "平台模型", en: "Code Puppy models" }
+    ProvidersNoPrices = "providers.no-prices" {
+        zh: "暂时拿不到平台价格，价格列不显示",
+        en: "Prices aren’t available right now"
+    }
+    ProvidersPlatformFailed = "providers.platform.failed" {
+        zh: "平台模型清单暂时取不到",
+        en: "The Code Puppy model list isn’t available right now"
+    }
+    ProvidersPlatformKept = "providers.platform.kept" { zh: "当前使用 {} 同步的清单", en: "Using the list from {}" }
+    ProvidersReasonNetwork = "providers.reason.network" { zh: "网络连接失败", en: "No connection" }
+    ProvidersReasonServer = "providers.reason.server" { zh: "服务器出错", en: "The server had a problem" }
+    ProvidersReasonUpdate = "providers.reason.update" { zh: "需要更新 Code Puppy", en: "Code Puppy needs an update" }
+    ProvidersModel = "providers.model" { zh: "模型", en: "Model" }
+    ProvidersContext = "providers.context" { zh: "上下文", en: "Context" }
+    ProvidersOutput = "providers.output" { zh: "单次输出", en: "Output" }
+    ProvidersVision = "providers.vision" { zh: "识图", en: "Images" }
+    ProvidersSeesImages = "providers.sees-images" { zh: "支持识图", en: "Reads images" }
+    ProvidersPrice = "providers.price" { zh: "价格", en: "Price" }
+    ProvidersPrices = "providers.prices" { zh: "价格（输入 / 输出）", en: "Price (in / out)" }
+    ProvidersPriceBasis = "providers.price-basis" { zh: "基准", en: "Basis" }
+    ProvidersKeyOf = "providers.key-of" { zh: "{} 密钥", en: "{} key" }
+    ProvidersEditOf = "providers.edit-of" { zh: "编辑 {}", en: "Edit {}" }
+    ProvidersProvider = "providers.provider" { zh: "服务商", en: "Provider" }
+    ProvidersOther = "providers.other" {
+        zh: "其它服务（OpenAI / Anthropic 兼容）",
+        en: "Another service (OpenAI / Anthropic compatible)"
+    }
+    ProvidersName = "providers.name" { zh: "名称", en: "Name" }
+    ProvidersNameExample = "providers.name.example" { zh: "例如：公司内网网关", en: "For example: company gateway" }
+    ProvidersApi = "providers.api" { zh: "接口类型", en: "Interface" }
+    ProvidersAddress = "providers.address" { zh: "地址", en: "Address" }
+    ProvidersModels = "providers.models" { zh: "模型", en: "Models" }
+    ProvidersModelsExample = "providers.models.example" { zh: "多个用逗号隔开", en: "Separate several with commas" }
+    ProvidersKey = "providers.key" { zh: "密钥", en: "Key" }
+    ProvidersKeyExample = "providers.key.example" {
+        zh: "粘贴服务商给你的密钥",
+        en: "Paste the key your provider gave you"
+    }
+    ProvidersKeyKept = "providers.key.kept" { zh: "不填就用已保存的", en: "Leave empty to keep the saved one" }
+    ProvidersFillName = "providers.fill.name" { zh: "先填写名称", en: "Enter a name first" }
+    ProvidersFillAddress = "providers.fill.address" { zh: "先填写地址", en: "Enter an address first" }
+    ProvidersFillModels = "providers.fill.models" { zh: "先填写模型名", en: "Enter a model first" }
+    ProvidersFillKey = "providers.fill.key" { zh: "先填写密钥", en: "Enter a key first" }
+    ProvidersAnswered = "providers.answered" { zh: "连通，{} 毫秒", en: "Connected in {} ms" }
+    ProvidersNotAnswered = "providers.not-answered" { zh: "连不上：{}", en: "Can’t connect: {}" }
+    ProvidersTestTimeout = "providers.test.timeout" { zh: "连接超时", en: "It took too long" }
+    ProvidersTestUnreachable = "providers.test.unreachable" { zh: "连接失败", en: "The connection failed" }
+    ProvidersTestNoKey = "providers.test.no-key" { zh: "还没有保存密钥", en: "No key is saved yet" }
+    ProvidersTestAddress = "providers.test.address" { zh: "地址不能用", en: "The address can’t be used" }
+    ProvidersTestKey = "providers.test.key" { zh: "密钥里有不能用的字符", en: "The key has characters it can’t have" }
+    ProvidersTestUnfinished = "providers.test.unfinished" { zh: "测试没有完成", en: "The test didn’t finish" }
+
     // ── settings ────────────────────────────────────────────────────────────────────────
     SettingsTitle = "settings.title" { zh: "设置", en: "Settings" }
     SettingsFollowupLabel = "settings.followup.label" { zh: "回答进行中继续发送", en: "Send while answering" }
     SettingsFollowupQueue = "settings.followup.queue" { zh: "排队", en: "Queue" }
     SettingsFollowupSteer = "settings.followup.steer" { zh: "插入", en: "Steer" }
     SettingsFontSizeLabel = "settings.font-size.label" { zh: "字号", en: "Font size" }
-    SettingsFontSizeRange = "settings.font-size.range" { zh: "8 到 72", en: "8 to 72" }
-    SettingsFontSizeDecrease = "settings.font-size.decrease" { zh: "减小字号", en: "Decrease font size" }
-    SettingsFontSizeIncrease = "settings.font-size.increase" { zh: "增大字号", en: "Increase font size" }
     SettingsThemeLabel = "settings.theme.label" { zh: "浅色与深色", en: "Light and dark" }
     SettingsThemeSystem = "settings.theme.system" { zh: "跟随系统", en: "Match system" }
     SettingsThemeLight = "settings.theme.light" { zh: "浅色", en: "Light" }
@@ -266,42 +343,26 @@ messages! {
         zh: "没有保存，只在这个窗口生效",
         en: "Not saved. Applies to this window only."
     }
-    SettingsAutoSaveLabel = "settings.auto-save.label" { zh: "自动保存", en: "Auto-save" }
     SettingsNewChatModelLabel = "settings.new-chat-model.label" { zh: "新对话默认模型", en: "Default model for new chats" }
     SettingsNewChatModelAutomatic = "settings.new-chat-model.automatic" { zh: "自动", en: "Automatic" }
-    SettingsRepair = "settings.repair" { zh: "修复设置文件", en: "Repair settings file" }
-    SettingsHealthUiInvalid = "settings.health.ui-invalid" {
-        zh: "设置文件里的界面偏好无效，其余设置照常可用。修复会先备份原文件，再恢复默认偏好",
-        en: "The interface preferences in the settings file are invalid; other settings still work. Repair backs up the file first, then restores the default preferences."
-    }
+    SettingsRepair = "settings.repair" { zh: "恢复默认设置", en: "Restore default settings" }
     SettingsHealthCorrupt = "settings.health.corrupt" {
-        zh: "设置文件已损坏，暂时使用默认值。修复会先备份原文件，再重建设置文件",
-        en: "The settings file is damaged and defaults are in use. Repair backs up the file first, then rebuilds it."
+        zh: "本地设置已损坏,下面显示的是默认值",
+        en: "Local settings are damaged; the defaults are shown below."
     }
-    SettingsErrorInvalidInput = "settings.error.invalid-input" {
-        zh: "这个值无效，没有保存",
-        en: "That value is invalid and wasn’t saved."
-    }
-    SettingsErrorReadFailed = "settings.error.read-failed" {
-        zh: "读不到当前设置，没有保存，请稍后重试",
-        en: "Couldn’t read the current settings, so nothing was saved. Try again."
-    }
-    SettingsErrorNeedsRepair = "settings.error.needs-repair" {
-        zh: "设置文件已损坏，没有保存，请先在设置里修复",
-        en: "The settings file is damaged, so nothing was saved. Repair it in Settings first."
-    }
+    SettingsHealthUnread = "settings.health.unread" { zh: "读不到本地设置", en: "Couldn’t read local settings" }
+    SettingsErrorInvalidInput = "settings.error.invalid-input" { zh: "这个值无法保存", en: "This value can’t be saved" }
+    SettingsErrorReadFailed = "settings.error.read-failed" { zh: "读不到当前设置", en: "Couldn’t read the current settings" }
+    SettingsErrorNeedsRepair = "settings.error.needs-repair" { zh: "本地设置已损坏", en: "Local settings are damaged" }
     SettingsErrorNoReadPermission = "settings.error.no-read-permission" {
         zh: "无法读取现有设置，请检查设置文件的读取权限后重试",
         en: "Existing settings could not be read. Check read permissions for the settings file and try again."
     }
     SettingsErrorRevisionConflict = "settings.error.revision-conflict" {
-        zh: "设置已在其他窗口修改，请确认后重新保存",
-        en: "Settings changed in another window. Review and save again."
+        zh: "设置刚被别处改过,请重试",
+        en: "Settings were just changed elsewhere. Try again."
     }
-    SettingsErrorWriteFailed = "settings.error.write-failed" {
-        zh: "没有保存下来，请重试",
-        en: "Couldn’t save. Try again."
-    }
+    SettingsErrorWriteFailed = "settings.error.write-failed" { zh: "写入失败", en: "Couldn’t write" }
     SettingsGroupGeneral = "settings.group.general" { zh: "通用", en: "General" }
     SettingsGroupAccount = "settings.group.account" { zh: "账户", en: "Account" }
     SettingsGroupSafety = "settings.group.safety" { zh: "安全", en: "Safety" }
@@ -309,58 +370,44 @@ messages! {
     SettingsTabGeneral = "settings.tab.general" { zh: "常规", en: "General" }
     SettingsTabAppearance = "settings.tab.appearance" { zh: "外观", en: "Appearance" }
     SettingsTabKeybinds = "settings.tab.keybinds" { zh: "快捷键", en: "Shortcuts" }
-    SettingsTabPermissions = "settings.tab.permissions" { zh: "权限", en: "Permissions" }
-    SettingsTabMemory = "settings.tab.memory" { zh: "记忆", en: "Memory" }
-    SettingsTabModels = "settings.tab.models" { zh: "模型", en: "Models" }
+    SettingsTabModels = "settings.tab.models" { zh: "模型与服务商", en: "Models and providers" }
     SettingsTabNotifications = "settings.tab.notifications" { zh: "通知", en: "Notifications" }
-    SettingsTabSounds = "settings.tab.sounds" { zh: "声音", en: "Sounds" }
-    SettingsTabEndpoints = "settings.tab.endpoints" { zh: "服务地址", en: "Service endpoints" }
-    SettingsReleaseNotes = "settings.release-notes" { zh: "更新后显示新版说明", en: "Show release notes after updates" }
-    SettingsShowFileTree = "settings.show-file-tree" { zh: "显示文件树", en: "Show file tree" }
-    SettingsShowNavigation = "settings.show-navigation" { zh: "显示导航栏", en: "Show navigation" }
-    SettingsShowSearch = "settings.show-search" { zh: "显示搜索", en: "Show search" }
-    SettingsShowStatus = "settings.show-status" { zh: "显示状态栏", en: "Show status bar" }
-    SettingsShowTerminal = "settings.show-terminal" { zh: "显示终端", en: "Show terminal" }
-    SettingsShowReasoningSummaries = "settings.show-reasoning-summaries" {
-        zh: "显示思考摘要",
-        en: "Show reasoning summaries"
-    }
-    SettingsShellToolExpanded = "settings.shell-tool-expanded" {
-        zh: "默认展开命令行步骤",
-        en: "Expand command steps by default"
-    }
-    SettingsEditToolExpanded = "settings.edit-tool-expanded" {
-        zh: "默认展开文件编辑步骤",
-        en: "Expand file edit steps by default"
-    }
-    SettingsShowSessionProgress = "settings.show-session-progress" { zh: "显示会话进度条", en: "Show session progress bar" }
+    SettingsTabTools = "settings.tab.tools" { zh: "工具与网络", en: "Tools and network" }
+    SettingsTabMemory = "settings.tab.memory" { zh: "存储与记忆", en: "Storage and memory" }
+    SettingsTabRuntimes = "settings.tab.runtimes" { zh: "运行环境", en: "Runtimes" }
+    SettingsTabDiagnostics = "settings.tab.diagnostics" { zh: "诊断与恢复", en: "Diagnostics and recovery" }
+    SettingsSectionLoading = "settings.section.loading" { zh: "这一节的内容还在加载", en: "This section is still loading" }
+    SettingsGroupBehaviour = "settings.group.behaviour" { zh: "行为", en: "Behavior" }
+    SettingsGroupInterface = "settings.group.interface" { zh: "界面", en: "Interface" }
+    SettingsGroupNotifications = "settings.group.notifications" { zh: "系统通知", en: "System notifications" }
+    SettingsGroupSounds = "settings.group.sounds" { zh: "提示音", en: "Sounds" }
+    SettingsReleaseNotes = "settings.release-notes" { zh: "更新后显示版本说明", en: "Show release notes after updates" }
     SettingsShowCustomAgents = "settings.show-custom-agents" { zh: "显示自定义助手", en: "Show custom agents" }
-    SettingsTabsToast = "settings.tabs-toast" { zh: "显示标签页使用提示", en: "Show the tabs tip" }
-    SettingsOpenFilesWith = "settings.open-files-with" { zh: "打开文件使用的编辑器", en: "Open files with" }
+    SettingsShowCustomAgentsHint = "settings.show-custom-agents.hint" {
+        zh: "在助手选择里列出你创建或导入的助手",
+        en: "List the agents you made or imported when you pick one"
+    }
+    SettingsLanguage = "settings.language" { zh: "语言", en: "Language" }
+    SettingsLanguageNotSaved = "settings.language.not-saved" {
+        zh: "没有记下来,下次打开会回到原来的语言",
+        en: "Not saved. The earlier language is back the next time you open the app."
+    }
+    SettingsOpenFilesWith = "settings.open-files-with" { zh: "打开文件用", en: "Open files with" }
     SettingsOpenFilesWithDefault = "settings.open-files-with.default" { zh: "系统默认", en: "System default" }
-    SettingsTitlebarLabel = "settings.titlebar.label" { zh: "移动端标题栏位置", en: "Mobile title bar position" }
-    SettingsTitlebarTop = "settings.titlebar.top" { zh: "顶部", en: "Top" }
-    SettingsTitlebarBottom = "settings.titlebar.bottom" { zh: "底部", en: "Bottom" }
-    SettingsFontSans = "settings.font.sans" { zh: "界面字体", en: "Interface font" }
-    SettingsFontMono = "settings.font.mono" { zh: "代码字体", en: "Code font" }
-    SettingsFontTerminal = "settings.font.terminal" { zh: "终端字体", en: "Terminal font" }
-    SettingsFontDefault = "settings.font.default" { zh: "默认字体", en: "Default font" }
-    SettingsKeybindsLabel = "settings.keybinds.label" { zh: "快捷键列表", en: "Shortcut list" }
-    SettingsKeybindUnbound = "settings.keybinds.unbound" { zh: "未绑定", en: "Not bound" }
-    SettingsKeybindsValid = "settings.keybinds.valid" { zh: "所有快捷键均有效", en: "All shortcuts are valid" }
-    SettingsKeybindsInvalid = "settings.keybinds.invalid" {
-        zh: "有快捷键写法无效，已沿用默认快捷键",
-        en: "Some shortcuts aren’t valid, so their defaults are in use."
-    }
-    SettingsKeybindsConflict = "settings.keybinds.conflict" {
-        zh: "有快捷键被两个命令同时使用，只有排在前面的命令会响应",
-        en: "Some shortcuts are shared by two commands; only the first one runs."
-    }
-    SettingsKeybindsReset = "settings.keybinds.reset" { zh: "恢复默认快捷键", en: "Restore default shortcuts" }
-    SettingsFontReset = "settings.font.reset" { zh: "恢复默认字体", en: "Restore default fonts" }
-    SettingsOpenFilesWithReset = "settings.open-files-with.reset" { zh: "改用系统默认", en: "Use the system default" }
-    SettingsOpenFilesWithApply = "settings.open-files-with.apply" { zh: "应用编辑器", en: "Apply editor" }
-    SettingsFontsApply = "settings.fonts.apply" { zh: "应用字体", en: "Apply fonts" }
+    SettingsKeybindsReset = "settings.keybinds.reset" { zh: "全部恢复默认", en: "Restore all defaults" }
+    SettingsKeybindReset = "settings.keybinds.reset-one" { zh: "恢复默认", en: "Restore default" }
+    SettingsKeybindsChats = "settings.keybinds.chats" { zh: "对话", en: "Chats" }
+    SettingsKeybindsWindow = "settings.keybinds.window" { zh: "窗口", en: "Window" }
+    SettingsKeybindsNavigation = "settings.keybinds.navigation" { zh: "导航", en: "Navigation" }
+    SettingsKeybindSessionNew = "settings.keybinds.session-new" { zh: "新建对话快捷键", en: "New chat shortcut" }
+    SettingsKeybindSearch = "settings.keybinds.search" { zh: "搜索与命令快捷键", en: "Search and commands shortcut" }
+    SettingsKeybindStop = "settings.keybinds.stop" { zh: "停止回答快捷键", en: "Stop shortcut" }
+    SettingsKeybindProject = "settings.keybinds.project" { zh: "打开项目快捷键", en: "Open project shortcut" }
+    SettingsKeybindSettings = "settings.keybinds.settings" { zh: "打开设置快捷键", en: "Open settings shortcut" }
+    SettingsKeybindRail = "settings.keybinds.rail" { zh: "显示或隐藏右栏快捷键", en: "Show or hide right sidebar shortcut" }
+    SettingsKeybindTaken = "settings.keybinds.taken" { zh: "已被「{}」使用", en: "Already used by “{}”" }
+    SettingsKeybindNotChanged = "settings.keybinds.not-changed" { zh: "没改:已被「{}」使用", en: "Not changed: already used by “{}”" }
+    SettingsKeybindUnusable = "settings.keybinds.unusable" { zh: "这个键不能用,换一个", en: "That key can’t be used. Try another." }
     SettingsMemoryInject = "settings.memory.inject" { zh: "在对话中带入记忆", en: "Bring memory into conversations" }
     SettingsMemoryMaxItems = "settings.memory.max-items" { zh: "每次最多带入条数", en: "Most memory items per conversation" }
     SettingsMemoryText = "settings.memory.text" { zh: "记忆内容", en: "Memory" }
@@ -381,38 +428,34 @@ messages! {
     SettingsMemoryCandidates = "settings.memory.candidates" { zh: "待确认的记忆", en: "Memory waiting for your confirmation" }
     SettingsMemoryCandidateConfirm = "settings.memory.candidate.confirm" { zh: "确认", en: "Confirm" }
     SettingsMemoryCandidateDismiss = "settings.memory.candidate.dismiss" { zh: "忽略并删除", en: "Dismiss and delete" }
-    SettingsNotifyAgent = "settings.notify.agent" { zh: "回答完成时通知", en: "Notify when an answer finishes" }
+    SettingsNotifyAgent = "settings.notify.agent" { zh: "助手完成时通知", en: "Notify when the assistant finishes" }
     SettingsNotifyPermissions = "settings.notify.permissions" { zh: "需要批准时通知", en: "Notify when approval is needed" }
     SettingsNotifyErrors = "settings.notify.errors" { zh: "出错时通知", en: "Notify on errors" }
-    SettingsSoundAgentEnabled = "settings.sound.agent-enabled" { zh: "回答完成时播放提示音", en: "Play a sound when an answer finishes" }
+    SettingsSoundAgentEnabled = "settings.sound.agent-enabled" { zh: "助手完成时播放提示音", en: "Play a sound when the assistant finishes" }
+    SettingsSoundTry = "settings.sound.try" { zh: "试听", en: "Try it" }
+    SettingsSoundNotPlayed = "settings.sound.not-played" { zh: "没有播放出来", en: "The sound didn’t play" }
     SettingsSoundPermissionsEnabled = "settings.sound.permissions-enabled" {
         zh: "需要批准时播放提示音",
         en: "Play a sound when approval is needed"
     }
     SettingsSoundErrorsEnabled = "settings.sound.errors-enabled" { zh: "出错时播放提示音", en: "Play a sound on errors" }
-    SettingsSoundAgent = "settings.sound.agent" { zh: "回答完成提示音", en: "Answer finished sound" }
+    SettingsSoundAgent = "settings.sound.agent" { zh: "助手完成提示音", en: "Assistant finished sound" }
     SettingsSoundPermissions = "settings.sound.permissions" { zh: "需要批准提示音", en: "Approval needed sound" }
     SettingsSoundErrors = "settings.sound.errors" { zh: "出错提示音", en: "Error sound" }
     SettingsFolderRuleHint = "settings.folder-rule.hint" {
         zh: "收回的文件夹从下一轮对话、新开的终端起不能再写入；正在进行的不受影响",
         en: "A folder you take back is closed from the next turn and in new terminals. What is running keeps it."
     }
-    SettingsEndpointsIntro = "settings.endpoints.intro" {
-        zh: "手动服务地址仅用于排查问题；留空即使用默认地址",
-        en: "Manual endpoints are for troubleshooting only. Leave one blank to use its default."
+    SettingsClearTitle = "settings.clear.title" { zh: "清除数据", en: "Clear data" }
+    SettingsClearDetail = "settings.clear.detail" {
+        zh: "选择清除级别\n\n仅凭证:删除登录 token 与全部密钥并登出,会话数据保留。\n全部数据:删除本应用产生的全部数据(为卸载做准备)。",
+        en: "Choose what to clear\n\nCredentials only: deletes your sign-in and every key and signs you out. Your chats are kept.\nAll data: deletes everything this app has stored, before you uninstall it."
     }
-    SettingsEndpointWeb = "settings.endpoint.web" { zh: "官网地址", en: "Website endpoint" }
-    SettingsEndpointPlatform = "settings.endpoint.platform" { zh: "平台地址", en: "Platform endpoint" }
-    SettingsEndpointAccount = "settings.endpoint.account" { zh: "账户服务地址", en: "Account endpoint" }
-    SettingsEndpointCloud = "settings.endpoint.cloud" { zh: "云服务地址", en: "Cloud endpoint" }
-    SettingsEndpointMcp = "settings.endpoint.mcp" { zh: "工具服务地址", en: "Tool service endpoint" }
-    SettingsEndpointDefault = "settings.endpoint.default" { zh: "默认地址", en: "Default" }
-    SettingsEndpointsManual = "settings.endpoints.manual" { zh: "正在使用手动服务地址", en: "Manual endpoints are in use" }
-    SettingsEndpointsDefault = "settings.endpoints.default" { zh: "正在使用默认服务地址", en: "Default endpoints are in use" }
-    SettingsEndpointsReset = "settings.endpoints.reset" { zh: "恢复默认地址", en: "Restore default endpoints" }
-    SettingsEndpointsApply = "settings.endpoints.apply" { zh: "应用服务地址", en: "Apply endpoints" }
-    SettingsClearCredentials = "settings.clear.credentials" { zh: "清除登录凭据", en: "Clear sign-in credentials" }
-    SettingsClearData = "settings.clear.data" { zh: "重置本地应用数据", en: "Reset local app data" }
+    SettingsClearCredentialsOnly = "settings.clear.credentials.only" {
+        zh: "仅凭证(登出并删除密钥)",
+        en: "Credentials only"
+    }
+    SettingsClearAllData = "settings.clear.data.everything" { zh: "全部数据(为卸载做准备)…", en: "All data…" }
     SettingsClearNotStarted = "settings.clear.not-started" {
         zh: "还有任务没停下来，没有清除任何内容，请稍后重试",
         en: "Something is still running, so nothing was cleared. Try again shortly."
@@ -427,8 +470,8 @@ messages! {
     }
     SettingsClearCredentialsTitle = "settings.clear.credentials.title" { zh: "清除凭证", en: "Clear credentials" }
     SettingsClearCredentialsDetail = "settings.clear.credentials.detail" {
-        zh: "将删除登录凭证与密钥,并退出登录。\n\n会话数据不受影响。连接器(MCP)的密钥与登录仍会保留。",
-        en: "This deletes your sign-in credentials and keys and signs you out.\n\nYour chats aren’t affected. The keys and sign-ins of connectors (MCP) stay."
+        zh: "将删除登录凭证与密钥,并退出登录。\n\n会话数据不受影响。连接器(MCP)的密钥将一并删除,再次使用需在定制中心重新填写;连接器的登录也将清除,需重新授权。",
+        en: "This deletes your sign-in credentials and keys and signs you out.\n\nYour chats aren’t affected. The keys of connectors (MCP) go too, and you enter them again in Customize to use them. Their sign-ins are cleared as well, so sign in to them again."
     }
     SettingsClearCredentialsConfirm = "settings.clear.credentials.confirm" { zh: "清除并登出", en: "Clear and sign out" }
     SettingsClearDataTitle = "settings.clear.data.title" { zh: "永久删除全部数据?", en: "Permanently delete all data?" }
@@ -449,11 +492,87 @@ messages! {
         zh: "没有清完，剩下的内容还在这台电脑上，请再清一次",
         en: "Not everything was cleared. The rest is still on this computer. Clear again."
     }
+    SettingsClearConnectorsStay = "settings.clear.connectors-stay" {
+        zh: "连接器的密钥或登录没有清完，还在这台电脑上，请再清一次",
+        en: "Some keys or sign-ins of connectors are still on this computer. Clear again."
+    }
+    SettingsClearWalletStays = "settings.clear.wallet-stays" {
+        zh: "钱包网页的登录信息没有清完，还在这台电脑上，请再清一次",
+        en: "The sign-in of the wallet pages is still on this computer. Clear again."
+    }
+    SettingsClearConnectorsAndWalletStay = "settings.clear.connectors-and-wallet-stay" {
+        zh: "连接器的密钥或登录、钱包网页的登录信息没有清完，还在这台电脑上，请再清一次",
+        en: "Some keys or sign-ins of connectors and the sign-in of the wallet pages are still on this computer. Clear again."
+    }
+    SettingsClearCredentialsStay = "settings.clear.credentials-stay" {
+        zh: "登录凭证或密钥没有清完，还在这台电脑上，请再清一次",
+        en: "Some sign-ins or keys are still on this computer. Clear again."
+    }
+    SettingsClearCredentialsAndWalletStay = "settings.clear.credentials-and-wallet-stay" {
+        zh: "登录凭证或密钥、钱包网页的登录信息没有清完，还在这台电脑上，请再清一次",
+        en: "Some sign-ins or keys and the sign-in of the wallet pages are still on this computer. Clear again."
+    }
+    SettingsGroupDiagnostics = "settings.group.diagnostics" { zh: "诊断", en: "Diagnostics" }
+    SettingsLogsExport = "settings.logs.export" { zh: "导出诊断日志", en: "Export diagnostic logs" }
+    SettingsLogsExportNow = "settings.logs.export-now" { zh: "导出", en: "Export" }
+    SettingsLogsSavedIn = "settings.logs.saved-in" { zh: "已存到「{}」文件夹：", en: "Saved in the {} folder: " }
+    SettingsDownloads = "settings.logs.downloads" { zh: "下载", en: "Downloads" }
+    SettingsEngineRestart = "settings.engine.restart" { zh: "重启本地引擎", en: "Restart the local engine" }
+    SettingsEngineRestartNow = "settings.engine.restart-now" { zh: "重启", en: "Restart" }
+    SettingsEngineRestarted = "settings.engine.restarted" { zh: "已重启", en: "Restarted" }
+    SettingsEngineNotRestarted = "settings.engine.not-restarted" {
+        zh: "重启没有成功，可以再试一次",
+        en: "It didn’t restart. You can try again"
+    }
+    SettingsGroupVersion = "settings.group.version" { zh: "版本", en: "Version" }
+    SettingsVersionBuild = "settings.version.build" { zh: "构建", en: "Build" }
+    SettingsVersionEngine = "settings.version.engine" { zh: "内核", en: "Engine" }
+    SettingsVersionRelease = "settings.version.release" { zh: "正式版", en: "Release" }
+    SettingsVersionDevelopment = "settings.version.development" { zh: "开发版", en: "Development" }
+    BuildProd = "build.channel.prod" { zh: "正式", en: "release" }
+    BuildDev = "build.channel.dev" { zh: "开发", en: "dev" }
+    BuildBeta = "build.channel.beta" { zh: "beta", en: "beta" }
+    BuildReleased = "build.origin.released" { zh: "正式发布", en: "released" }
+    BuildLocal = "build.origin.local" { zh: "本机构建", en: "local build" }
+    BuildUnknown = "build.unknown" { zh: "未知", en: "Unknown" }
+    SettingsWsl = "settings.runtimes.wsl" { zh: "WSL", en: "WSL" }
+    SettingsWslOnlyThere = "settings.runtimes.wsl.only-there" { zh: "只在 Windows 上可用", en: "Only on Windows" }
+    SettingsRuntimeUnsupported = "settings.runtimes.unsupported" { zh: "不适用", en: "Not applicable" }
+    ProblemsTitle = "problems.title" { zh: "未恢复问题", en: "Unresolved problems" }
+    ProblemsNone = "problems.none" { zh: "当前没有未恢复的问题", en: "There are no unresolved problems" }
+    ProblemsAllWell = "problems.all-well" { zh: "正常", en: "All well" }
+    ProblemsCount = "problems.count" { zh: "{} 个问题未恢复", en: "{} unresolved problems" }
+    ProblemsUnsolved = "problems.unsolved" { zh: "{} 个未恢复问题", en: "{} unresolved problems" }
+    ProblemsOpen = "problems.open" { zh: "问题 {}", en: "Problems {}" }
+    ProblemNeedsKey = "problem.package.needs-key" { zh: "{} 缺少密钥", en: "{} needs a key" }
+    ProblemNeedsSignIn = "problem.package.needs-sign-in" { zh: "{} 需要登录", en: "{} needs you to sign in" }
+    ProblemPaused = "problem.package.paused" {
+        zh: "{} 启动异常，已暂停",
+        en: "{} didn’t start properly and is paused"
+    }
+    ProblemNotEnabled = "problem.package.not-enabled" { zh: "{} 未能启用", en: "{} couldn’t be enabled" }
+    ProblemDisconnected = "problem.package.disconnected" { zh: "{} 工具未连接", en: "{} isn’t connected" }
+    ProblemEnterKey = "problem.action.enter-key" { zh: "填写密钥", en: "Enter the key" }
+    ProblemSignIn = "problem.action.sign-in" { zh: "登录", en: "Sign in" }
+    ProblemReconnect = "problem.action.reconnect" { zh: "重连", en: "Reconnect" }
+    ProblemView = "problem.action.view" { zh: "查看", en: "View" }
+    ProblemModels = "problem.models" { zh: "平台模型清单暂时取不到", en: "The platform’s model list is out of reach" }
+    ProblemNetwork = "problem.reason.network" { zh: "网络连接失败", en: "Network error" }
+    ProblemServer = "problem.reason.server" { zh: "服务器出错", en: "Server error" }
+    ProblemOutdated = "problem.reason.outdated" { zh: "需要更新 Code Puppy", en: "Update Code Puppy" }
     SettingsCapabilityLabel = "settings.capability.label" {
         zh: "引擎与扩展能力配置",
         en: "Engine and capability configuration"
     }
     SettingsCapabilityApply = "settings.capability.apply" { zh: "保存能力配置", en: "Save capability configuration" }
+    SettingsCapabilityCountsOnceIdle = "settings.capability.counts.once-idle" {
+        zh: "已保存，正在运行的任务结束后生效",
+        en: "Saved. It takes effect once the tasks that are running have ended."
+    }
+    SettingsCapabilityCountsNextStart = "settings.capability.counts.next-start" {
+        zh: "已保存，重新打开应用后生效",
+        en: "Saved. It takes effect the next time the app is opened."
+    }
     SettingsCapabilityBroken = "settings.capability.broken" {
         zh: "现有能力配置格式有误，没有生效，请在下面改好后保存",
         en: "The capability configuration has an invalid format and isn’t in effect. Correct it below and save it."
@@ -465,6 +584,10 @@ messages! {
     SettingsCapabilityInvalid = "settings.capability.invalid" {
         zh: "能力配置格式有误，没有保存，请修正格式后再保存",
         en: "The capability configuration has an invalid format and wasn’t saved. Correct the format and save it again."
+    }
+    SettingsCapabilityClash = "settings.capability.clash" {
+        zh: "同一处已在别处改动，没有保存，请比较已保存的（-）和你的（+）后再保存",
+        en: "The same place was changed elsewhere, so nothing was saved. Compare what is stored (-) with yours (+), then save again."
     }
     SettingsCapabilityNoPlugins = "settings.capability.no-plugins" {
         zh: "这里不能新增插件，没有保存，请去掉新增的插件后再保存",
@@ -499,6 +622,12 @@ messages! {
     WorkspaceDiffLabel = "workspace.diff.label" { zh: "改动", en: "Changes" }
     WorkspaceTerminalTab = "workspace.terminal.tab" { zh: "终端", en: "Terminal" }
     WorkspacePreviewLabel = "workspace.preview.label" { zh: "预览", en: "Preview" }
+    WorkspaceBlockDiagram = "workspace.preview.block.diagram" { zh: "流程图", en: "Diagram" }
+    WorkspaceBlockChart = "workspace.preview.block.chart" { zh: "图表", en: "Chart" }
+    WorkspaceBlockTable = "workspace.preview.block.table" { zh: "数据表", en: "Table" }
+    WorkspaceBlockCallout = "workspace.preview.block.callout" { zh: "提示", en: "Note" }
+    WorkspaceBlockFormula = "workspace.preview.block.formula" { zh: "公式", en: "Formula" }
+    WorkspaceBlockOther = "workspace.preview.block.other" { zh: "回答内容", en: "From the answer" }
     WorkspacePreviewEmpty = "workspace.preview.empty" { zh: "选择文件后在此预览", en: "Choose a file to preview it here" }
     WorkspaceIntegrityMismatch = "workspace.preview.integrity-mismatch" {
         zh: "文件内容与记录不一致，没有显示预览",
@@ -635,6 +764,18 @@ messages! {
         zh: "助手在回合中修改文件后，改动会显示在这里。",
         en: "When the assistant edits files in a turn, the changes show up here."
     }
+    WorkspaceTurnComment = "workspace.turn.comment" { zh: "添加评论", en: "Add comment" }
+    WorkspaceTurnCommentLabel = "workspace.turn.comment.label" { zh: "评论第 {line} 行", en: "Comment on line {line}" }
+    WorkspaceTurnCommentPlaceholder = "workspace.turn.comment.placeholder" {
+        zh: "写下你对这一行的意见",
+        en: "What should change on this line?"
+    }
+    WorkspaceTurnCommentConfirm = "workspace.turn.comment.confirm" { zh: "评论", en: "Comment" }
+    WorkspaceTurnCommentSave = "workspace.turn.comment.save" { zh: "保存", en: "Save" }
+    WorkspaceTurnCommentCancel = "workspace.turn.comment.cancel" { zh: "取消", en: "Cancel" }
+    WorkspaceTurnCommentEmpty = "workspace.turn.comment.empty" { zh: "先写点内容", en: "Write something first" }
+    WorkspaceTurnCommentEdit = "workspace.turn.comment.edit" { zh: "编辑评论", en: "Edit comment" }
+    WorkspaceTurnCommentRemove = "workspace.turn.comment.remove" { zh: "删除评论", en: "Delete comment" }
     WorkspaceTurnFailed = "workspace.turn.failed" { zh: "没有读到本回合的改动", en: "The changes of this turn couldn’t be read" }
     WorkspaceTerminalNew = "workspace.terminal.new" { zh: "新建终端", en: "New terminal" }
     WorkspaceTerminalNone = "workspace.terminal.none" { zh: "还没有终端", en: "No terminals yet" }
@@ -727,6 +868,10 @@ messages! {
     }
     WorkspaceGitMissing = "workspace.git.missing" { zh: "没有找到 Git，请先安装", en: "Git wasn’t found. Install it first." }
     WorkspaceGitRefused = "workspace.git.refused" { zh: "Git 没有执行这次操作，文件没有改动", en: "Git didn’t do this. Nothing was changed." }
+    WorkspaceGitChanged = "workspace.git.changed" {
+        zh: "这个文件刚才又变了，没有动它，列表已经更新",
+        en: "This file changed again, so it was left as it is. The list is up to date."
+    }
     WorkspaceGitTimedOut = "workspace.git.timed-out" {
         zh: "Git 没有及时完成，请先核对改动列表",
         en: "Git didn’t finish in time. Check the list of changes first."
@@ -871,6 +1016,7 @@ messages! {
     AccountMenuAppearance = "account.menu.appearance" { zh: "外观", en: "Appearance" }
     AccountMenuNotCopied = "account.menu.not-copied" { zh: "没能复制", en: "It couldn’t be copied" }
     AccountMenuFollowsSystem = "account.menu.follows-system" { zh: "系统", en: "System" }
+    AccountMenuUpdates = "account.menu.updates" { zh: "检查更新", en: "Check for updates" }
     AccountMenuHelp = "account.menu.help" { zh: "帮助与反馈", en: "Help and feedback" }
     AccountMenuCopied = "account.menu.copied" { zh: "已复制", en: "Copied" }
     CloudUnreachable = "cloud.unreachable" {
@@ -1013,22 +1159,16 @@ messages! {
         zh: "预留 ¥{}，按实际用量结算；失败时已产生的费用仍会结算。",
         en: "Reserves ¥{}; you are charged for actual usage. Costs already incurred are still charged if the task fails."
     }
-    CustomizationEmpty = "customization.empty" { zh: "还没有安装扩展", en: "No extensions installed yet" }
-    CustomizationPackagesLabel = "customization.packages.label" { zh: "已安装的扩展", en: "Installed extensions" }
-    CustomizationChannelsLabel = "customization.channels.label" { zh: "扩展类型", en: "Extension types" }
     CustomizationSkills = "customization.skills" { zh: "技能", en: "Skills" }
     CustomizationAgents = "customization.agents" { zh: "助手", en: "Agents" }
     CustomizationConnectors = "customization.connectors" { zh: "连接器", en: "Connectors" }
     CustomizationPackages = "customization.packages" { zh: "扩展包", en: "Packages" }
-    CustomizationSearchLabel = "customization.search.label" { zh: "搜索扩展", en: "Search extensions" }
-    CustomizationSearchPlaceholder = "customization.search.placeholder" { zh: "输入名称或描述", en: "Name or description" }
     CustomizationInstall = "customization.install" { zh: "安装", en: "Install" }
     CustomizationEnable = "customization.enable" { zh: "启用", en: "Enable" }
     CustomizationDisable = "customization.disable" { zh: "停用", en: "Disable" }
-    CustomizationUninstall = "customization.uninstall" { zh: "卸载", en: "Uninstall" }
     CustomizationNeedsAuth = "customization.needs-auth" { zh: "需要授权后才能使用", en: "Needs authorization before use" }
     CustomizationNeedsConsent = "customization.needs-consent" { zh: "需要确认权限后才能使用", en: "Needs permission confirmation before use" }
-    CustomizationAuthorize = "customization.authorize" { zh: "去授权", en: "Authorize" }
+    CustomizationAuthorize = "customization.authorize" { zh: "登录", en: "Sign in" }
     CustomizationProjectTrust = "customization.project-trust" {
         zh: "这个项目自带扩展，你允许后才会加载",
         en: "This project includes its own extensions. They load only after you allow them."
@@ -1043,13 +1183,250 @@ messages! {
     }
     CustomizationQuarantineReset = "customization.quarantine.reset" { zh: "重新启用", en: "Turn it back on" }
     CustomizationRefresh = "customization.refresh" { zh: "刷新", en: "Refresh" }
-    CustomizationScopeGlobal = "customization.scope.global" { zh: "全局", en: "Global" }
     CustomizationScopeProject = "customization.scope.project" { zh: "当前项目", en: "This project" }
     CustomizationStatusEnabled = "customization.status.enabled" { zh: "已启用", en: "Enabled" }
     CustomizationStatusDisabled = "customization.status.disabled" { zh: "已停用", en: "Disabled" }
-    CustomizationStatusPendingReload = "customization.status.pending-reload" { zh: "待生效", en: "Takes effect after reload" }
+    CustomizationSearchConnectors = "customization.search.connectors" { zh: "搜索连接器", en: "Search connectors" }
+    CustomizationSearchSkills = "customization.search.skills" { zh: "搜索技能", en: "Search skills" }
+    CustomizationSearchAgents = "customization.search.agents" { zh: "搜索助手", en: "Search agents" }
+    CustomizationSearchPackages = "customization.search.packages" { zh: "搜索扩展包", en: "Search packages" }
+    CustomizationNoMatch = "customization.no-match" {
+        zh: "没有找到匹配的扩展，请换个关键词试试。",
+        en: "No matching extensions found. Try another search term."
+    }
+    CustomizationCheck = "customization.check" { zh: "检查更新", en: "Check for updates" }
+    CustomizationChecking = "customization.checking" { zh: "检查中…", en: "Checking…" }
+    CustomizationUpdateAll = "customization.update-all" { zh: "全部更新", en: "Update all" }
+    CustomizationAdd = "customization.add" { zh: "添加", en: "Add" }
+    CustomizationInstalled = "customization.installed" { zh: "已安装", en: "Installed" }
+    CustomizationOfProject = "customization.of-project" { zh: "本项目 · {}", en: "This project · {}" }
+    CustomizationNone = "customization.none" { zh: "你还没有安装扩展", en: "You have not installed any extensions yet" }
+    CustomizationShelfDev = "customization.shelf.dev" { zh: "研发", en: "Development" }
+    CustomizationShelfOffice = "customization.shelf.office" { zh: "办公文档", en: "Office" }
+    CustomizationShelfResearch = "customization.shelf.research" { zh: "研究", en: "Research" }
+    CustomizationShelfChinaOffice = "customization.shelf.china-office" { zh: "中国办公", en: "China Office" }
+    CustomizationShelfDesign = "customization.shelf.design" { zh: "设计", en: "Design" }
+    CustomizationShelfOther = "customization.shelf.other" { zh: "其它", en: "Other" }
+    CustomizationShelfCloud = "customization.shelf.cloud" { zh: "Code Puppy 云", en: "Code Puppy Cloud" }
+    CustomizationCloudNeedsAccount = "customization.cloud.needs-account" {
+        zh: "需要 Code Puppy 账户",
+        en: "Requires a Code Puppy account"
+    }
+    CustomizationCloudReview = "customization.cloud.review" { zh: "云端代码审查", en: "Cloud code review" }
+    CustomizationCloudReviewDetail = "customization.cloud.review.detail" {
+        zh: "将 Git 代码改动交给云端检查正确性、安全、性能和风格；必要时会联网查证依赖库行为和已知漏洞（CVE）。只发送代码改动，不上传整个仓库。",
+        en: "Sends Git changes to the cloud to be checked for correctness, security, performance and style. It may look up how a dependency behaves and known vulnerabilities (CVE). Only the changes are sent, never the whole repository."
+    }
+    CustomizationCloudResearch = "customization.cloud.research" { zh: "云端深度调研", en: "Cloud deep research" }
+    CustomizationCloudResearchDetail = "customization.cloud.research.detail" {
+        zh: "提供调研问题，云端会分解问题、联网检索，并整理带来源的回答。",
+        en: "Give it a question. The cloud breaks it down, searches the web and puts together an answer with its sources."
+    }
+    CustomizationCloudDocs = "customization.cloud.docs" { zh: "云端开发文档生成", en: "Cloud developer docs" }
+    CustomizationCloudDocsDetail = "customization.cloud.docs.detail" {
+        zh: "提供代码片段，让云端先拟大纲，再生成 README、API 说明等文档。",
+        en: "Give it code. The cloud drafts an outline and then writes a README, API notes and other documents."
+    }
+    CustomizationCloudSends = "customization.cloud.sends" { zh: "发送到云端的内容", en: "What is sent to the cloud" }
+    CustomizationForSkills = "customization.for-skills" { zh: "推荐技能", en: "Recommended skills" }
+    CustomizationForAgents = "customization.for-agents" { zh: "推荐助手", en: "Recommended agents" }
+    CustomizationForPackages = "customization.for-packages" { zh: "推荐扩展包", en: "Recommended packages" }
+    CustomizationInstallNamed = "customization.install.named" { zh: "安装 {}", en: "Install {}" }
+    CustomizationEnableNamed = "customization.enable.named" { zh: "启用 {}", en: "Enable {}" }
+    CustomizationManageNamed = "customization.manage.named" { zh: "管理 {}", en: "Manage {}" }
+    CustomizationViewNamed = "customization.view.named" { zh: "查看 {}", en: "Show {}" }
+    CustomizationInstalling = "customization.installing" { zh: "正在安装", en: "Installing" }
+    CustomizationUpdateTo = "customization.update-to" { zh: "更新到 {}", en: "Update to {}" }
+    CustomizationNotLoaded = "customization.not-loaded" {
+        zh: "引擎没能重新载入，还在用原来的内容。发下一条消息时会换一个新的引擎。",
+        en: "The engine could not reload and still uses what was there before. Your next message starts a new one."
+    }
+    CustomizationTurnOn = "customization.turn-on" { zh: "开启", en: "Turn on" }
+    CustomizationManage = "customization.manage" { zh: "管理", en: "Manage" }
+    CustomizationRemove = "customization.remove" { zh: "移除", en: "Remove" }
+    CustomizationDetails = "customization.details" { zh: "查看详情", en: "Show details" }
+    CustomizationShowPackage = "customization.show-package" { zh: "查看所属扩展包", en: "Show its package" }
+    CustomizationFrom = "customization.from" { zh: "来自 {}", en: "From {}" }
+    CustomizationGone = "customization.gone" { zh: "目录里已没有这个包的说明", en: "The catalog no longer describes this package" }
+    CustomizationAdded = "customization.added" { zh: "已添加『{}』", en: "Added “{}”" }
+    CustomizationUpdated = "customization.updated" { zh: "已更新 {}", en: "Updated {}" }
+    CustomizationRemoved = "customization.removed" { zh: "已移除『{}』", en: "Removed “{}”" }
+    CustomizationUpdatesFound = "customization.updates.found" { zh: "发现 {} 个可更新", en: "Updates available: {}" }
+    CustomizationUpToDate = "customization.updates.none" { zh: "已是最新", en: "Everything is up to date" }
+    CustomizationNotListed = "customization.updates.not-listed" {
+        zh: "有 {} 个扩展包目录里已下架，没有新版本可装",
+        en: "No longer in the catalog, so nothing newer to install: {}"
+    }
+    CustomizationCatalogFailed = "customization.catalog.failed" {
+        zh: "暂时读不到扩展目录",
+        en: "The catalog can’t be read right now"
+    }
+    CustomizationListFailed = "customization.list.failed" {
+        zh: "暂时无法读取已安装列表，请重试。",
+        en: "The installed list could not be loaded. Try again."
+    }
+    CustomizationVersion = "customization.version" { zh: "版本", en: "Version" }
+    CustomizationDeveloper = "customization.developer" { zh: "开发者", en: "Developer" }
+    CustomizationCategory = "customization.category" { zh: "分类", en: "Category" }
+    CustomizationAbout = "customization.about" { zh: "简介", en: "About" }
+    CustomizationLicence = "customization.licence" { zh: "许可证", en: "License" }
+    CustomizationPrograms = "customization.programs" { zh: "运行环境", en: "Needs" }
+    CustomizationTools = "customization.tools" { zh: "工具", en: "Tools" }
+    CustomizationKeys = "customization.keys" { zh: "所需密钥", en: "Keys" }
+    CustomizationTransport = "customization.transport" { zh: "传输方式", en: "Transport" }
+    CustomizationTransportProgram = "customization.transport.program" { zh: "本机程序（stdio）", en: "Local program (stdio)" }
+    CustomizationTransportRemote = "customization.transport.remote" { zh: "远程（HTTP）", en: "Remote (HTTP)" }
+    CustomizationCommand = "customization.command" { zh: "启动命令", en: "Command" }
+    CustomizationAddress = "customization.address" { zh: "远程端点", en: "Endpoint" }
+    CustomizationBoundary = "customization.boundary" { zh: "数据边界", en: "Your data" }
+    CustomizationBoundaryProgram = "customization.boundary.program" {
+        zh: "程序在你的电脑上运行。是否发送数据到网络，取决于此连接器使用的服务。",
+        en: "The program runs on your computer. Whether it sends data over the network depends on the service it uses."
+    }
+    CustomizationBoundaryRemote = "customization.boundary.remote" {
+        zh: "此功能连接远程服务，数据会发送到 {}。",
+        en: "It uses a remote service: data is sent to {}."
+    }
+    CustomizationCloudLongest = "customization.cloud.longest" { zh: "最长运行", en: "Runs for" }
+    CustomizationMinutes = "customization.minutes" { zh: "约 {} 分钟", en: "up to about {} minutes" }
+    CustomizationCloudResult = "customization.cloud.result" { zh: "结果", en: "Result" }
+    CustomizationCloudResultPlace = "customization.cloud.result.place" { zh: "存到所选文件夹", en: "Saved to the folder you choose" }
+    CustomizationCloudCost = "customization.cloud.cost" { zh: "费用", en: "Cost" }
+    CustomizationCloudCostByUse = "customization.cloud.cost.by-use" { zh: "按用量结算", en: "Charged by use" }
+    CustomizationParts = "customization.parts" { zh: "包含", en: "Includes" }
+    CustomizationSupport = "customization.support" { zh: "来源", en: "Source" }
+    CustomizationFirstParty = "customization.support.first-party" { zh: "官方内置", en: "Built in" }
+    CustomizationCurated = "customization.support.curated" { zh: "官方精选", en: "Curated" }
+    CustomizationCommunity = "customization.support.community" { zh: "社区维护", en: "Community-maintained" }
+    CustomizationReviewed = "customization.support.reviewed" {
+        zh: "Code Puppy 精选目录收录",
+        en: "In the Code Puppy curated catalog"
+    }
+    CustomizationForAll = "customization.scope.for-all" { zh: "生效范围：我的所有项目", en: "Applies to all my projects" }
+    CustomizationForThis = "customization.scope.for-this" { zh: "生效范围：仅当前项目", en: "Applies to this project only" }
+    CustomizationOptionsOpen = "customization.options.open" { zh: "包选项与密钥", en: "Options and keys" }
+    CustomizationInstructions = "customization.part.instructions" { zh: "指令说明", en: "Instructions" }
+    CustomizationRole = "customization.part.role" { zh: "角色设定", en: "Role" }
+    CustomizationRules = "customization.part.rules" { zh: "工具与权限", en: "Tools and permissions" }
+    CustomizationNeeds = "customization.part.needs" { zh: "工具与依赖", en: "Tools it needs" }
+    CustomizationEveryTool = "customization.part.every-tool" { zh: "全部工具", en: "Every tool" }
+    CustomizationPreloaded = "customization.part.preloaded" { zh: "预载技能", en: "Preloaded skills" }
+    CustomizationSize = "customization.part.size" { zh: "大小", en: "Size" }
+    CustomizationOfPackage = "customization.part.of-package" { zh: "来自扩展包：", en: "From the package" }
+    CustomizationModel = "customization.part.model" { zh: "模型：{}", en: "Model: {}" }
+    CustomizationModelOfChat = "customization.part.model.of-chat" { zh: "模型：跟随当前对话", en: "Model: that of the chat" }
+    CustomizationEffort = "customization.part.effort" { zh: "推理：{}", en: "Reasoning: {}" }
+    CustomizationEffortMinimal = "customization.part.effort.minimal" { zh: "很低", en: "minimal" }
+    CustomizationEffortLow = "customization.part.effort.low" { zh: "低", en: "low" }
+    CustomizationEffortMedium = "customization.part.effort.medium" { zh: "中", en: "medium" }
+    CustomizationEffortHigh = "customization.part.effort.high" { zh: "高", en: "high" }
+    CustomizationEffortXhigh = "customization.part.effort.xhigh" { zh: "很高", en: "very high" }
+    CustomizationEffortMax = "customization.part.effort.max" { zh: "最高", en: "highest" }
+    CustomizationMemoryUser = "customization.part.memory.user" { zh: "记忆：跨项目共享记忆", en: "Memory: shared by all projects" }
+    CustomizationMemoryProject = "customization.part.memory.project" { zh: "记忆：项目级独立记忆", en: "Memory: one for each project" }
+    CustomizationMemoryLocal = "customization.part.memory.local" { zh: "记忆：仅本机记忆", en: "Memory: on this computer only" }
+    CustomizationTurns = "customization.part.turns" { zh: "最多 {} 轮", en: "At most {} turns" }
+    CustomizationToolRead = "customization.tool.read" { zh: "读取文件", en: "Read files" }
+    CustomizationToolWrite = "customization.tool.write" { zh: "写入文件", en: "Write files" }
+    CustomizationToolEdit = "customization.tool.edit" { zh: "编辑文件", en: "Edit files" }
+    CustomizationToolPatch = "customization.tool.patch" { zh: "应用补丁", en: "Apply patches" }
+    CustomizationToolGlob = "customization.tool.glob" { zh: "查找文件", en: "Find files" }
+    CustomizationToolGrep = "customization.tool.grep" { zh: "搜索文件内容", en: "Search in files" }
+    CustomizationToolList = "customization.tool.list" { zh: "列出目录", en: "List folders" }
+    CustomizationToolShell = "customization.tool.shell" { zh: "运行命令", en: "Run commands" }
+    CustomizationToolFetch = "customization.tool.fetch" { zh: "读取网页", en: "Read web pages" }
+    CustomizationToolSearch = "customization.tool.search" { zh: "联网搜索", en: "Search the web" }
+    CustomizationToolTodo = "customization.tool.todo" { zh: "管理待办", en: "Keep a to-do list" }
+    CustomizationToolQuestion = "customization.tool.question" { zh: "向你提问", en: "Ask you questions" }
+    CustomizationToolAgent = "customization.tool.agent" { zh: "调用子助手", en: "Use other agents" }
+    CustomizationToolSkill = "customization.tool.skill" { zh: "使用技能", en: "Use skills" }
+    CustomizationFiles = "customization.part.files" { zh: "附带文件", en: "Files" }
+    CustomizationFile = "customization.part.file" { zh: "文件", en: "File" }
+    CustomizationTool = "customization.part.tool" { zh: "工具", en: "Tool" }
+    CustomizationPermission = "customization.part.permission" { zh: "权限", en: "Permission" }
+    CustomizationAsked = "customization.part.asked" { zh: "每次询问", en: "Ask each time" }
+    CustomizationDenied = "customization.part.denied" { zh: "禁止", en: "Not allowed" }
+    CustomizationNoInstructions = "customization.part.no-instructions" {
+        zh: "这个技能没有写指令说明",
+        en: "This skill has no instructions"
+    }
+    CustomizationNoRole = "customization.part.no-role" { zh: "这个助手没有写角色设定", en: "This agent has no role" }
+    CustomizationCalledBy = "customization.part.called-by" { zh: "调用方式：/{} 或自动调用", en: "Runs with /{} or by itself" }
+    CustomizationWordKey = "customization.word.key" { zh: "待配置", en: "Needs setup" }
+    CustomizationFillKey = "customization.fill-key" { zh: "填写密钥", en: "Enter key" }
+    CustomizationGoneShort = "customization.gone.short" { zh: "已下架", en: "No longer offered" }
+    CustomizationRunsCode = "customization.runs-code" {
+        zh: "它会在这台电脑上运行自己的代码",
+        en: "It runs its own code on this computer"
+    }
+    CustomizationBuiltin = "customization.builtin" { zh: "系统内置", en: "Built in" }
+    CustomizationCommandKind = "customization.builtin.command" { zh: "命令", en: "Command" }
+    CustomizationAgentBuild = "customization.builtin.agent.build" {
+        zh: "默认助手，按你选的权限使用工具",
+        en: "The default agent. It uses tools within the permissions you choose"
+    }
+    CustomizationAgentExplore = "customization.builtin.agent.explore" {
+        zh: "快速查找文件、搜索代码并回答相关问题",
+        en: "Finds files, searches the code and answers questions about it"
+    }
+    CustomizationAgentGeneral = "customization.builtin.agent.general" {
+        zh: "研究复杂问题，完成有多个步骤的任务",
+        en: "Researches complex questions and carries out tasks of several steps"
+    }
+    CustomizationAgentPlan = "customization.builtin.agent.plan" {
+        zh: "先看代码、定计划，不改文件",
+        en: "Reads the code and plans the work. It changes no files"
+    }
+    CustomizationHide = "customization.builtin.hide" { zh: "隐藏", en: "Hide" }
+    CustomizationUnhide = "customization.builtin.unhide" { zh: "取消隐藏", en: "Unhide" }
+    CustomizationBan = "customization.builtin.disable" { zh: "禁用", en: "Disable" }
+    CustomizationRewrite = "customization.builtin.rewrite" { zh: "自定义", en: "Customize" }
+    CustomizationRewriteAgain = "customization.builtin.rewrite.again" { zh: "编辑自定义内容", en: "Edit custom content" }
+    CustomizationRewriteNamed = "customization.builtin.rewrite.named" { zh: "自定义 {}", en: "Customize {}" }
+    CustomizationDefaults = "customization.builtin.defaults" { zh: "恢复默认设置", en: "Restore default settings" }
+    CustomizationIsHidden = "customization.builtin.is-hidden" { zh: "已隐藏", en: "Hidden" }
+    CustomizationIsBanned = "customization.builtin.is-disabled" { zh: "已禁用", en: "Disabled" }
+    CustomizationIsRewritten = "customization.builtin.is-rewritten" { zh: "已自定义", en: "Customized" }
+    CustomizationTemplate = "customization.builtin.template" {
+        zh: "命令模板（留空恢复默认）",
+        en: "Command template (leave empty to restore the default)"
+    }
+    CustomizationTemplateHint = "customization.builtin.template.hint" {
+        zh: "输入你的模板，将完整替换此斜杠命令的行为…",
+        en: "Enter your template to fully replace this slash command’s behavior…"
+    }
+    CustomizationAgentText = "customization.builtin.agent-text" {
+        zh: "助手指令（留空恢复默认）",
+        en: "Agent instructions (leave empty to restore the default)"
+    }
+    CustomizationAgentTextHint = "customization.builtin.agent-text.hint" {
+        zh: "输入新的助手指令，仅替换指令，其它设置不变…",
+        en: "Enter new agent instructions. Only the instructions change; other settings stay the same…"
+    }
+    CustomizationRewriteSave = "customization.builtin.save" { zh: "保存并生效", en: "Save & apply" }
+    CustomizationBanDefault = "customization.builtin.disable-default" { zh: "禁用 build？", en: "Disable build?" }
+    CustomizationBanDefaultDetail = "customization.builtin.disable-default.detail" {
+        zh: "build 是默认助手。禁用后会改用 plan，或导致报错。",
+        en: "build is the default agent. Without it the app falls back to plan or reports an error."
+    }
+    CustomizationDefaultsAsk = "customization.builtin.defaults.ask" {
+        zh: "恢复全部内置功能的默认设置？",
+        en: "Restore the default settings for all built-in features?"
+    }
+    CustomizationDefaultsDetail = "customization.builtin.defaults.detail" {
+        zh: "Code Puppy 保存的自定义设置会被清除，你自己创建的内容不会受影响。",
+        en: "Custom settings saved by Code Puppy will be cleared. Content you created will not be affected."
+    }
+    CustomizationBuiltinSaved = "customization.builtin.saved" {
+        zh: "设置已保存，当前会话的下一条消息起生效。",
+        en: "Settings saved. They take effect from the next message in this conversation."
+    }
+    CustomizationBuiltinRestored = "customization.builtin.restored" { zh: "已恢复默认设置", en: "Default settings restored" }
+    CustomizationWordReady = "customization.word.ready" { zh: "已就绪", en: "Ready" }
+    CustomizationFromFolder = "customization.from-folder" { zh: "本地文件夹", en: "A folder on this computer" }
     CustomizationWordOff = "customization.word.off" { zh: "已关闭", en: "Off" }
     CustomizationWordApplies = "customization.word.applies" { zh: "正在生效", en: "Applying" }
+    CustomizationWordNotLoaded = "customization.word.not-loaded" { zh: "上次未能生效", en: "Didn't take effect last time" }
     CustomizationWordSignIn = "customization.word.sign-in" { zh: "需要登录", en: "Sign in needed" }
     CustomizationWordConfirm = "customization.word.confirm" { zh: "需要确认", en: "Needs your approval" }
     CustomizationWordCrashed = "customization.word.crashed" { zh: "启动异常", en: "Failed to start" }
@@ -1057,7 +1434,6 @@ messages! {
     CustomizationTestConnection = "customization.connector.test" { zh: "连接测试", en: "Test connection" }
     CustomizationConnectorHealthy = "customization.connector.healthy" { zh: "连接正常", en: "Connection healthy" }
     CustomizationConnectorFailed = "customization.connector.failed" { zh: "连接失败", en: "Connection failed" }
-    CustomizationCatalogLabel = "customization.catalog.label" { zh: "可安装的扩展", en: "Extensions you can install" }
     CustomizationImport = "customization.import" { zh: "导入外部配置", en: "Import external configuration" }
     CustomizationImportPath = "customization.import.path" {
         zh: "MCP 配置、SKILL.md 或助手 Markdown 文件的路径",
@@ -1099,7 +1475,6 @@ messages! {
         zh: "这个连接器不能在这里测试",
         en: "This connector can’t be tested here."
     }
-    CustomizationOptionsLabel = "customization.options.label" { zh: "扩展选项", en: "Extension options" }
     CustomizationOptionsSave = "customization.options.save" { zh: "保存选项", en: "Save options" }
     CustomizationInstallConfirm = "customization.install.confirm" { zh: "确认安装", en: "Confirm install" }
     CustomizationInstallDecline = "customization.install.decline" { zh: "拒绝安装", en: "Decline install" }
@@ -1341,6 +1716,10 @@ messages! {
         zh: "应用缺少引擎文件，没有发送，草稿已保留，请重新安装",
         en: "The app is missing engine files, so nothing was sent. Your draft is kept. Install the app again."
     }
+    ConversationChatsNotCopied = "conversation.chats-not-copied" {
+        zh: "引擎更新前没能备份对话，没有发送，草稿已保留，请确认磁盘还有空间后再发一次",
+        en: "Your chats couldn’t be backed up before the engine update, so nothing was sent. Your draft is kept. Check that there is free disk space and send again."
+    }
     ConversationCommandUnread = "conversation.command-unread" {
         zh: "没有读到命令列表，这条消息没有发送，草稿已保留，请再发一次",
         en: "The command list couldn’t be read, so this message wasn’t sent. Your draft is kept; send it again."
@@ -1575,6 +1954,7 @@ messages! {
         en: "“{}” couldn’t be read. Try again."
     }
     ConversationAttach = "conversation.attachment.add" { zh: "添加附件", en: "Add attachment" }
+    ConversationCommentOutdated = "conversation.comment.outdated" { zh: "旧版本", en: "Older version" }
     ConversationRemoveAttachment = "conversation.attachment.remove" { zh: "移除附件", en: "Remove attachment" }
     ConversationAttachmentLoading = "conversation.attachment.loading" { zh: "正在读取附件…", en: "Reading the attachment…" }
     ConversationTranscriptLoading = "conversation.transcript.loading" { zh: "正在生成文字稿…", en: "Making a transcript…" }
@@ -1651,6 +2031,9 @@ messages! {
         en: "It may have been deleted, or it is on another engine."
     }
     ShellGoneHome = "shell.gone.home" { zh: "回到首页", en: "Go to home" }
+    ShellBrokenTitle = "shell.broken.title" { zh: "这一块界面出错了", en: "This part of the app ran into a problem" }
+    ShellBrokenDetail = "shell.broken.detail" { zh: "其他部分不受影响。", en: "Everything else is unaffected." }
+    ShellBrokenReload = "shell.broken.reload" { zh: "重新加载此区域", en: "Reload this area" }
     PaletteTitle = "palette.title" { zh: "搜索与命令", en: "Search and commands" }
     PaletteHint = "palette.hint" {
         zh: "搜索对话、文件、扩展、设置与操作",
@@ -1767,6 +2150,15 @@ messages! {
     CommandRailToggle = "command.rail.toggle" { zh: "显示或隐藏右栏", en: "Show or hide the right sidebar" }
     CommandGoBack = "command.go.back" { zh: "后退", en: "Back" }
     CommandGoForward = "command.go.forward" { zh: "前进", en: "Forward" }
+    CommandCheckForUpdates = "command.updates.check" { zh: "检查更新…", en: "Check for Updates…" }
+    CommandExportLogs = "command.logs.export" { zh: "导出日志...", en: "Export Logs..." }
+    CommandRelaunch = "command.relaunch" { zh: "重启", en: "Restart" }
+    CommandChatsBackUp = "command.chats.backup" { zh: "立即备份会话数据库", en: "Back Up Chats Now" }
+    CommandChatsExport = "command.chats.export" { zh: "导出会话数据库…", en: "Export Chats…" }
+    CommandBackupsOpen = "command.chats.backups" { zh: "打开备份文件夹", en: "Open Backups Folder" }
+    CommandDataClear = "command.data.clear" { zh: "清除数据…", en: "Clear Data…" }
+    CommandUninstallHelp = "command.help.uninstall" { zh: "卸载与数据残留说明", en: "Uninstalling and What Stays" }
+    CommandLicences = "command.help.licences" { zh: "开源声明(NOTICE)", en: "Open Source Notices" }
     CommandZoomReset = "command.zoom.reset" { zh: "实际大小", en: "Actual Size" }
     CommandZoomIn = "command.zoom.in" { zh: "放大", en: "Zoom In" }
     CommandZoomOut = "command.zoom.out" { zh: "缩小", en: "Zoom Out" }
@@ -1776,7 +2168,9 @@ messages! {
     MenuFile = "menu.file" { zh: "文件", en: "File" }
     MenuEdit = "menu.edit" { zh: "编辑", en: "Edit" }
     MenuView = "menu.view" { zh: "视图", en: "View" }
+    MenuData = "menu.data" { zh: "数据", en: "Data" }
     MenuWindow = "menu.window" { zh: "窗口", en: "Window" }
+    MenuHelp = "menu.help" { zh: "帮助", en: "Help" }
     MenuAbout = "menu.app.about" { zh: "关于 Code Puppy", en: "About Code Puppy" }
     MenuServices = "menu.app.services" { zh: "服务", en: "Services" }
     MenuHide = "menu.app.hide" { zh: "隐藏 Code Puppy", en: "Hide Code Puppy" }
@@ -1798,6 +2192,109 @@ messages! {
 
     // ── words of the components ─────────────────────────────────────────────────────────
     CommonCancel = "common.cancel" { zh: "取消", en: "Cancel" }
+    // Updates of the application itself.
+    UpdateChecking = "update.checking" { zh: "正在检查更新…", en: "Checking for updates…" }
+    UpdateDownloading = "update.downloading" { zh: "正在下载更新 {}…", en: "Downloading update {}…" }
+    UpdateReady = "update.ready" { zh: "更新 {} 已就绪", en: "Update {} is ready" }
+    UpdateInstall = "update.install" { zh: "重启安装", en: "Restart to install" }
+    UpdateLatest = "update.latest" { zh: "已是最新版本", en: "You're on the latest version" }
+    AboutLicences = "app.about.licences" {
+        zh: "完整许可与归属见「帮助 → 开源声明(NOTICE)」。",
+        en: "The full licences are in Help → Open Source Notices."
+    }
+    LicencesMissing = "app.licences-missing" {
+        zh: "这个版本没有附带开源声明",
+        en: "This build doesn't carry its open source notices"
+    }
+    RelaunchFailed = "app.relaunch-failed" {
+        zh: "没有重启成功，请退出后再打开",
+        en: "Couldn't restart. Quit the app and open it again"
+    }
+    AlertAnswered = "alert.answered" { zh: "助手已完成回答", en: "The assistant finished answering" }
+    AlertFailed = "alert.failed" { zh: "对话出错了", en: "A chat ran into an error" }
+    AlertWaits = "alert.waits" { zh: "有操作等待你批准", en: "Something waits for your approval" }
+    AlertToUseTool = "alert.to-use-tool" { zh: "使用工具", en: "Use a tool" }
+    AlertToInstall = "alert.to-install" { zh: "安装", en: "Install" }
+    AlertToRun = "alert.to-run" { zh: "运行命令", en: "Run a command" }
+    AlertToWrite = "alert.to-write" { zh: "改文件", en: "Edit files" }
+    AlertToRead = "alert.to-read" { zh: "读文件", en: "Read files" }
+    AlertToConnect = "alert.to-connect" { zh: "打开网页", en: "Open a web page" }
+    AlertToControl = "alert.to-control" { zh: "操作电脑", en: "Use the computer" }
+    AlertJobDone = "alert.job-done" { zh: "云任务已完成", en: "A cloud job is done" }
+    AlertJobFailed = "alert.job-failed" { zh: "云任务失败", en: "A cloud job failed" }
+    ChatsBackedUp = "chats.backed-up" { zh: "备份完成", en: "Backup finished" }
+    ChatsNothingToCopy = "chats.nothing-to-copy" { zh: "当前没有可操作的会话数据库", en: "There are no chats to copy yet" }
+    ChatsNotBackedUp = "chats.not-backed-up" {
+        zh: "备份没有完成：副本没有通过检查，没有保留",
+        en: "The backup didn't finish: the copy didn't pass its check and wasn't kept"
+    }
+    ChatsNotExported = "chats.not-exported" {
+        zh: "导出没有完成：副本没有通过检查，没有保留",
+        en: "The export didn't finish: the copy didn't pass its check and wasn't kept"
+    }
+    LogsNotExported = "logs.not-exported" {
+        zh: "导出没有完成，可以再试一次",
+        en: "The export didn't finish. You can try again"
+    }
+    UpdateInstalling = "update.installing" { zh: "正在安装更新 {}…", en: "Installing update {}…" }
+    UpdateFailed = "update.failed" { zh: "更新没成功", en: "The update didn't go through" }
+    UpdateUnsupported = "update.unsupported" {
+        zh: "这一份 Code Puppy 不能自动更新",
+        en: "This copy of Code Puppy can't update itself"
+    }
+    UpdateNews = "update.news" { zh: "已更新到 {}", en: "Updated to {}" }
+    UpdateNewsShow = "update.news.show" { zh: "更新内容", en: "What's new" }
+    RecoveryKicker = "recovery.kicker" { zh: "恢复", en: "RECOVERY" }
+    RecoveryRunning = "recovery.running" { zh: "正在执行恢复操作…", en: "Running recovery action…" }
+    RecoveryNotDone = "recovery.not-done" {
+        zh: "操作未完成，请选择其他安全选项。",
+        en: "The action did not finish. Choose another safe option."
+    }
+    RecoveryPrivacy = "recovery.privacy" {
+        zh: "出错记录里没有文件路径和密钥。",
+        en: "The error record contains no file paths or keys."
+    }
+    RecoveryDamagedTitle = "recovery.damaged.title" { zh: "会话数据需要恢复", en: "Session data needs recovery" }
+    RecoveryDamagedSummary = "recovery.damaged.summary" {
+        zh: "启动时发现本机的对话记录读不出来。为了不弄坏数据，已先暂停启动。",
+        en: "Your local conversation history could not be read at startup. Startup is paused so nothing gets damaged."
+    }
+    RecoveryDamagedCard = "recovery.damaged.card" { zh: "对话记录损坏", en: "Conversation history damaged" }
+    RecoveryDamagedBackup = "recovery.damaged.backup" {
+        zh: "可以从最近一次可用备份恢复；损坏的数据会保留，不会被静默删除。",
+        en: "Restore the latest available backup. Corrupt data is preserved and never silently deleted."
+    }
+    RecoveryDamagedNoBackup = "recovery.damaged.no-backup" {
+        zh: "没有可确认的备份。建议退出应用并处理数据；仍可明确选择继续启动。",
+        en: "No verified backup is available. Exit and repair the data, or explicitly continue startup."
+    }
+    RecoveryNewerTitle = "recovery.newer.title" { zh: "数据版本高于当前应用", en: "Data is newer than this app" }
+    RecoveryNewerSummary = "recovery.newer.summary" {
+        zh: "此数据由更新版本的 Code Puppy 创建。继续运行可能造成不兼容写入。",
+        en: "This data was created by a newer Code Puppy version. Continuing may write incompatible data."
+    }
+    RecoveryNewerCard = "recovery.newer.card" { zh: "版本不兼容", en: "Incompatible version" }
+    RecoveryNewerDetail = "recovery.newer.detail" {
+        zh: "建议退出并升级应用。若必须继续，可以先创建已验证备份。",
+        en: "Exit and upgrade the app. If you must continue, create a verified backup first."
+    }
+    RecoveryFailedTitle = "recovery.failed.title" {
+        zh: "Code Puppy 启动准备没有完成",
+        en: "Code Puppy could not get ready to start"
+    }
+    RecoveryFailedSummary = "recovery.failed.summary" {
+        zh: "应用没有打开，你的数据都还在。",
+        en: "The app was not opened. Your data is safe."
+    }
+    RecoveryFailedCard = "recovery.failed.card" { zh: "没能启动", en: "Not started" }
+    RecoveryFailedDetail = "recovery.failed.detail" {
+        zh: "退出后再打开一次。还是不行时，把下面这句话发给我们。",
+        en: "Exit and open the app again. If that doesn’t help, send us the line below."
+    }
+    RecoveryRestore = "recovery.restore" { zh: "从最近备份恢复", en: "Restore latest backup" }
+    RecoveryBackUp = "recovery.back-up" { zh: "备份后继续", en: "Back up and continue" }
+    RecoveryContinue = "recovery.continue" { zh: "仍要继续启动", en: "Continue startup anyway" }
+    RecoveryQuit = "recovery.quit" { zh: "退出应用（推荐）", en: "Exit app (recommended)" }
     CommonClose = "common.close" { zh: "关闭", en: "Close" }
     CommonClear = "common.clear" { zh: "清除", en: "Clear" }
     CommonExpand = "common.expand" { zh: "展开", en: "Expand" }
@@ -1816,6 +2313,7 @@ messages! {
     CommonCopy = "common.copy" { zh: "复制", en: "Copy" }
     CommonCopied = "common.copied" { zh: "已复制", en: "Copied" }
     CodeCopy = "code.copy" { zh: "复制代码", en: "Copy code" }
+    AnswerOpenBlock = "answer.block.open" { zh: "在预览中打开", en: "Open in the preview" }
     CodeUnnamed = "code.unnamed" { zh: "代码", en: "Code" }
     AnswerCut = "answer.cut" { zh: "内容过长，已截断展示", en: "Content too large, truncated" }
     RiskUnknown = "risk.unknown" { zh: "风险未知", en: "Unknown risk" }
@@ -2090,6 +2588,30 @@ impl I18nCatalog {
         }
     }
 
+    /// How many tokens fit into something, as a table compares them.
+    pub fn window_size(&self, tokens: u64) -> String {
+        let (unit, name) = match self.locale {
+            Locale::ZhCn => (10_000, " 万"),
+            Locale::EnUs => (1_000, "k"),
+        };
+        match tokens {
+            0..10_000 => self.amount(tokens),
+            _ if tokens.is_multiple_of(unit) => format!("{}{name}", tokens / unit),
+            _ => format!("{:.1}{name}", tokens as f64 / unit as f64),
+        }
+    }
+
+    /// When something was, on a clock on the wall that shows `month`, `day` and `time`; `None` for the day
+    /// means today.
+    pub fn moment(&self, day: Option<(i64, i64)>, time: &str) -> String {
+        match (self.locale, day) {
+            (Locale::ZhCn, None) => format!("今天 {time}"),
+            (Locale::EnUs, None) => format!("today at {time}"),
+            (Locale::ZhCn, Some((month, day))) => format!("{month}月{day}日 {time}"),
+            (Locale::EnUs, Some((month, day))) => format!("{month}/{day} at {time}"),
+        }
+    }
+
     /// How much of `window` is `used`; `None` when it is not known how much there is.
     pub fn used_of(&self, used: u64, window: Option<u64>) -> String {
         let (used, window) = (self.amount(used), window.map(|window| self.amount(window)));
@@ -2306,7 +2828,6 @@ mod tests {
             (Message::WorkspaceFileSave, "保存文件", "Save file"),
             (Message::WorkspaceFileDiscard, "放弃修改", "Discard changes"),
             (Message::CustomizationImport, "导入外部配置", "Import external configuration"),
-            (Message::CustomizationOptionsLabel, "扩展选项", "Extension options"),
             (Message::CustomizationOptionsSave, "保存选项", "Save options"),
             (Message::CustomizationInstallConfirm, "确认安装", "Confirm install"),
             (Message::CustomizationInstallDecline, "拒绝安装", "Decline install"),
@@ -2398,11 +2919,9 @@ mod tests {
         let en = I18nCatalog::new(Locale::EnUs);
         for (message, key, chinese) in [
             (Message::ModelsCustomAdd, "models.custom.add", "添加自定义节点"),
-            (Message::CustomizationScopeGlobal, "customization.scope.global", "全局"),
             (Message::CustomizationScopeProject, "customization.scope.project", "当前项目"),
             (Message::CustomizationStatusEnabled, "customization.status.enabled", "已启用"),
             (Message::CustomizationStatusDisabled, "customization.status.disabled", "已停用"),
-            (Message::CustomizationStatusPendingReload, "customization.status.pending-reload", "待生效"),
             (Message::CustomizationNeedsConsent, "customization.needs-consent", "需要确认权限后才能使用"),
             (Message::CustomizationTestConnection, "customization.connector.test", "连接测试"),
             (Message::AutomationRunBlocked, "automation.run.blocked", "未通过审核"),
@@ -2451,8 +2970,6 @@ mod tests {
             (Message::CustomizationConnectorHealthy, "连接正常", "Connection healthy"),
             (Message::CustomizationConnectorFailed, "连接失败", "Connection failed"),
             (Message::AutomationResultShow, "查看结果", "View result"),
-            (Message::SettingsClearCredentials, "清除登录凭据", "Clear sign-in credentials"),
-            (Message::SettingsClearData, "重置本地应用数据", "Reset local app data"),
             (Message::SettingsCapabilityLabel, "引擎与扩展能力配置", "Engine and capability configuration"),
             (Message::SettingsCapabilityApply, "保存能力配置", "Save capability configuration"),
         ] {
@@ -2461,12 +2978,14 @@ mod tests {
     }
 
     #[test]
-    fn locale_negotiation_prefers_supported_tags() {
+    fn the_first_language_of_the_system_decides() {
         assert_eq!(Locale::from_tag("zh-Hans-CN"), Some(Locale::ZhCn));
         assert_eq!(Locale::from_tag("zh_TW"), None);
         assert_eq!(Locale::from_tag("EN-gb"), Some(Locale::EnUs));
-        assert_eq!(Locale::negotiate(["fr-FR", "en-US", "zh-CN"]), Locale::EnUs);
-        assert_eq!(Locale::negotiate(["ja"]), Locale::ZhCn);
+        assert_eq!(Locale::of_system(["zh-Hans-CN", "en-US"]), Locale::ZhCn);
+        for preferred in [&["en-US", "zh-Hans-CN"][..], &["ja-JP", "zh-Hans-CN"], &["zh-Hant-TW"], &[]] {
+            assert_eq!(Locale::of_system(preferred.iter().copied()), Locale::EnUs, "{preferred:?}");
+        }
     }
 
     #[test]
@@ -2485,8 +3004,7 @@ mod tests {
             "settings.error.read-failed",
             "settings.error.revision-conflict",
             "settings.error.write-failed",
-            "customization.empty",
-            "customization.packages.label",
+            "customization.none",
             "workspace.choose",
             "account.sign-in",
             "conversation.composer.label",

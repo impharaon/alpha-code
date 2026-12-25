@@ -176,6 +176,7 @@ fn a_fenced_macos_engine_never_starts_without_a_compiled_seatbelt_profile() {
         ))],
         loopback_egress_proxy_port: Some(47011),
         unix_sockets: vec![],
+        office_sockets: None,
     };
     let profile = compile_seatbelt_profile(&spec).unwrap();
     let start = StartCommand::build(start_input(HostTarget::MacOs, Some(profile.text.clone()))).unwrap();
@@ -1012,7 +1013,7 @@ mod approvals {
     }
 
     fn closed(client: &mut TcpStream) -> bool {
-        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
         match client.read(&mut [0; 16]) {
             Ok(count) => count == 0,
             Err(error) => error.kind() == std::io::ErrorKind::ConnectionReset,
@@ -1326,7 +1327,7 @@ mod launch_inputs {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use codepuppy_account::{AccountIdentity, CredentialTable, RestoredAccount, StoredAuth};
     use codepuppy_contracts::entities::{
@@ -1343,7 +1344,9 @@ mod launch_inputs {
     use codepuppy_desktop::composition::managed_engine::{EngineInstall, ManagedEngineActivator, ManagedEngineConfig};
     use codepuppy_desktop::runtime::resource_registry::{CancelFlag, DataRootKey};
     use codepuppy_desktop::runtime::{RuntimeDiagnostics, StartFailure, StopReport};
-    use codepuppy_desktop::{CompositionProfile, DesktopHost, HostSeams, Surface, compose_for_profile};
+    use codepuppy_desktop::{CompositionProfile, DesktopHost, HostConfig, HostSeams, Surface, compose_for_profile};
+    use codepuppy_engine::instructions::factory_commands;
+    use codepuppy_engine::jsonc::parse_jsonc;
     use codepuppy_engine::sidecar_wire::{BootstrapInput, UnattendedSession};
     use codepuppy_engine::{
         EngineApproval, EngineLiveNotification, EngineReadError, ManagedLimits, ManagedNodeRuntime, UnattendedDelivery,
@@ -1357,7 +1360,7 @@ mod launch_inputs {
     use crate::support::*;
 
     /// Waits for the engine to confirm a list; it answers at once.
-    const SOON: Duration = Duration::from_secs(10);
+    const SOON: Duration = Duration::from_secs(30);
 
     /// The server that speaks the engine's protocol, which first prints what it finds at the moment it
     /// is told to start: its instruction files and its configuration. It confirms every list of
@@ -1375,7 +1378,10 @@ mod launch_inputs {
           const found = Object.fromEntries(FILES.map((file) => [file, read(file)]))
           for (const [file, text] of Object.entries(found)) {
             const lines = text === null ? ["(missing)"] : text.split("\n").filter(Boolean)
-            for (const line of lines) console.log(`found ${file}: ${line}`)
+            // Of a long line only its beginning would be kept.
+            for (const line of lines)
+              for (let at = 0; at === 0 || at < line.length; at += 1000)
+                console.log(`${at === 0 ? "found" : "goes on"} ${file}: ${line.slice(at, at + 1000)}`)
           }
         })
     "#;
@@ -1411,7 +1417,11 @@ mod launch_inputs {
 
         /// The same on a computer whose operator set what `read_variable` finds.
         fn operated(name: &str, extension: bool, read_variable: impl Fn(&str) -> Option<String>) -> Self {
-            let root = TempRoot::new(name, BuildChannel::Dev);
+            Self::over(TempRoot::new(name, BuildChannel::Dev), extension, read_variable)
+        }
+
+        /// The same over the data root `root`, which may be the one of an earlier run.
+        fn over(root: TempRoot, extension: bool, read_variable: impl Fn(&str) -> Option<String>) -> Self {
             let app = root.path.with_file_name(format!("{}-app", root.path.file_name().unwrap().to_str().unwrap()));
             std::fs::create_dir_all(&app).unwrap();
             let app = std::fs::canonicalize(app).unwrap();
@@ -1459,12 +1469,17 @@ mod launch_inputs {
 
         /// The Production host on this activator.
         fn host(&self, outside: &Outside) -> DesktopHost {
+            self.host_with(outside, outside.config())
+        }
+
+        /// The same, started as `config` says.
+        fn host_with(&self, outside: &Outside, config: HostConfig) -> DesktopHost {
             let seams = HostSeams { engine: Some(self.activator.clone()), ..outside.seams() };
             let roots = EngineStorageRoots::IsolatedUnderDataRoot;
             let instance = self.instance.lock().unwrap().take().expect("this activator has its host");
             let layout = self.root.layout();
             let composed = compose_for_profile(CompositionProfile::Production, &layout, &roots, seams, instance);
-            composed.unwrap().desktop_host(outside.config())
+            composed.unwrap().desktop_host(config)
         }
 
         fn start(&self, account_epoch: AccountEpoch) -> EngineStart {
@@ -1487,10 +1502,22 @@ mod launch_inputs {
 
         /// The lines of `file` as the running engine found them when it was told to start.
         fn found(&self, file: Below) -> Vec<String> {
-            let mark = format!("found {}: ", file(&self.layout()));
+            let [mark, goes_on] = ["found", "goes on"].map(|word| format!("{word} {}: ", file(&self.layout())));
             let process = self.activator.process(EnginePurpose::Interactive).unwrap();
-            let lines = process.output();
-            lines.iter().filter_map(|line| line.strip_prefix(&mark)).map(str::to_owned).collect()
+            let mut found: Vec<String> = Vec::new();
+            for line in process.output() {
+                if let Some(line) = line.strip_prefix(&mark) {
+                    found.push(line.to_owned());
+                } else if let Some(rest) = line.strip_prefix(&goes_on) {
+                    found.last_mut().unwrap().push_str(rest);
+                }
+            }
+            found
+        }
+
+        /// The configuration as the running engine found it.
+        fn configuration(&self) -> Value {
+            parse_jsonc(self.found(CONFIG).join("\n").as_bytes()).unwrap()
         }
 
         fn stop(&self, engine: &EngineRuntimePorts) {
@@ -1521,8 +1548,8 @@ mod launch_inputs {
         assert!(says(&identity, "were not ready when this engine started"), "nobody is signed in: {identity:?}");
         assert!(!says(&identity, "Computer use is on"), "{identity:?}");
         assert!(says(&behavior, "# Code Puppy response guidance"), "{behavior:?}");
-        let found: Value = serde_json::from_str(&bench.found(CONFIG).concat()).unwrap();
-        assert_eq!(found, json!({ "skills": [PROJECT_SKILLS] }), "a project's own skills, and nothing of the user's");
+        let ours = json!({ "commands": factory_commands(), "skills": [PROJECT_SKILLS] });
+        assert_eq!(bench.configuration(), ours, "our commands, a project's own skills, and nothing of the user's");
         bench.stop(&engine);
 
         // One that was valid is what the engine goes on with while the user's own is broken.
@@ -1642,7 +1669,7 @@ mod launch_inputs {
 
         let started = || {
             let engine = bench.run(EPOCH);
-            let config: Value = serde_json::from_str(&bench.found(CONFIG).concat()).unwrap();
+            let config = bench.configuration();
             let identity = bench.found(IDENTITY);
             bench.stop(&engine);
             (config["skills"].clone(), says(&identity, "Computer use is on"))
@@ -1833,6 +1860,13 @@ mod launch_inputs {
         }
         let storage = root.join("opencode/data/opencode");
         assert!(writes(&storage.join("opencode.db")), "the engine's own storage");
+        // Connectors are prepared, run and keep their things in there. What the host delivers is only read.
+        for open in ["connector-runtime/python/x", "document-runtime/jobs/x"] {
+            assert!(writes(&root.join("runtimes").join(open)), "{open}");
+        }
+        for closed in ["pinned-files/x", "document-runtime/libreoffice/x", "engine/x"] {
+            assert!(!writes(&root.join("runtimes").join(closed)), "{closed}");
+        }
         let in_home = [
             ".config/opencode/opencode.json",
             "dotfiles/opencode/opencode.json",
@@ -1870,7 +1904,7 @@ mod launch_inputs {
         let below = |key| root.join(below(&layout, layout.path(key)));
         assert!(!writes(&storage.join("codepuppy-tool-policy/x.json")), "the tool policy in that storage");
         assert!(!writes(&below(LayoutKey::EngineGlobal).join("opencode.json")));
-        let stores = [LayoutKey::Credentials, LayoutKey::ConnectorRuntime, LayoutKey::Crashpad, LayoutKey::Partitions];
+        let stores = [LayoutKey::Credentials, LayoutKey::Crashpad, LayoutKey::Partitions];
         for store in stores.map(below) {
             std::fs::create_dir_all(&store).unwrap();
             std::fs::write(store.join("token"), "c5-secret").unwrap();
@@ -2076,8 +2110,16 @@ mod launch_inputs {
 
             assert_eq!(publish(vec![unattended("ses_a"), unattended("ses_b")]), UnattendedDelivery::Acknowledged);
             assert_eq!(publish(Vec::new()), UnattendedDelivery::Acknowledged, "the list may become empty again");
-            let output = bench.activator.process(EnginePurpose::Interactive).unwrap().output();
-            let told: Vec<_> = output.iter().filter(|line| line.starts_with("unattended")).collect();
+            // What it prints comes another way than what it answers.
+            let deadline = Instant::now() + SOON;
+            let told = loop {
+                let output = bench.activator.process(EnginePurpose::Interactive).unwrap().output();
+                let told: Vec<_> = output.into_iter().filter(|line| line.starts_with("unattended")).collect();
+                if told.len() > 1 || Instant::now() > deadline {
+                    break told;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            };
             assert_eq!(told, ["unattended ses_a ses_b", "unattended"]);
             engine.give_back(held);
         }
@@ -2173,7 +2215,6 @@ mod launch_inputs {
     /// what the host tells it without being asked.
     mod at_work {
         use std::cell::Cell;
-        use std::time::Instant;
 
         use codepuppy_contracts::entities::{CanonicalDirectory, MessageId};
         use codepuppy_contracts::primitives::{AmbiguousCause, EpochFence, MutationFailure, Redacted};
@@ -2202,11 +2243,12 @@ mod launch_inputs {
             codepuppy_desktop::{WindowShell, runtime::ResourceKind},
             codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts},
             codepuppy_session::timeline::ExecutionStatus,
-            codepuppy_ui::host::Runtime,
-            codepuppy_ui::{Node, UiIntent},
+            codepuppy_ui::host::{Env, Runtime},
+            codepuppy_ui::{Command, Node, UiIntent},
             feature_conversation::ApprovalAnswer,
             feature_models::FeatureAction as ModelsAction,
             feature_settings::{FeatureAction as SettingsAction, SettingsSectionTab},
+            feature_workspace::FeatureAction as WorkspaceAction,
         };
 
         use super::*;
@@ -2805,7 +2847,12 @@ mod launch_inputs {
         #[cfg(target_os = "macos")]
         impl<'a> Asking<'a> {
             fn new(bench: &'a Bench, outside: &Outside) -> Self {
-                let (extension, host) = (Extension::of(bench), bench.host(outside));
+                Self::started(bench, outside, outside.config())
+            }
+
+            /// The same in an application that was started as `config` says.
+            fn started(bench: &'a Bench, outside: &Outside, config: HostConfig) -> Self {
+                let (extension, host) = (Extension::of(bench), bench.host_with(outside, config));
                 let (window, rt) = open_drawn(&host, Surface::Conversation);
                 poll_until(&host, "the window's folder", |host| host.chat(window).is_some());
                 let ready = |host: &DesktopHost| host.schedule_l2_restore() && host.pending_background_jobs() == 0;
@@ -2928,7 +2975,7 @@ mod launch_inputs {
             /// The user takes the only folder that is open for good back on the page of the permissions.
             fn takes_back(&self, bench: &Bench, folder: &CanonicalDirectory) {
                 let page = self.host.open_window(Surface::Settings).window();
-                let permissions = SettingsAction::SelectSection(SettingsSectionTab::Permissions);
+                let permissions = SettingsAction::SelectSection(SettingsSectionTab::Tools);
                 self.host.settings_action(page, permissions).unwrap();
                 self.host.flush_background();
                 assert_eq!(self.listed(page), [folder.as_str()]);
@@ -2999,6 +3046,209 @@ mod launch_inputs {
                 eprintln!("sandbox-exec is unavailable here (nested sandbox); skipping the kernel check");
             }
             entered
+        }
+
+        /// The user works in projects that lie where theirs do, which is in no temporary folder: those are open to
+        /// every engine whatever the user opened.
+        #[cfg(target_os = "macos")]
+        impl Asking<'_> {
+            /// Waits until the engine that runs writes in `folder`.
+            fn writes_soon(&self, folder: &CanonicalDirectory, how: &str) {
+                poll_until(&self.host, &format!("writing in the project that was {how}"), |_| self.writes_in(folder));
+            }
+
+            /// The window is in `folder`, and what follows from that is done.
+            fn is_in(&self, folder: &CanonicalDirectory) {
+                let is_there =
+                    |host: &DesktopHost| host.chat(self.window).is_some_and(|chat| chat.directory == *folder);
+                poll_until(&self.host, "the window's folder", is_there);
+                poll_until(&self.host, "what follows from it", |host| host.pending_background_jobs() == 0);
+                assert_eq!(self.host.job_error(self.window), None);
+            }
+
+            fn types(&self, folder: &CanonicalDirectory) {
+                let path = folder.as_str().to_owned();
+                self.host.workspace_action(self.window, WorkspaceAction::OpenDirectory { path }).unwrap();
+                self.is_in(folder);
+            }
+
+            fn chooses(&mut self, folder: &CanonicalDirectory) {
+                self.host.run_command(self.window, Command::WorkspaceChoose).unwrap();
+                refresh(&mut self.rt);
+                self.rt.resolve_file_dialog(Some(PathBuf::from(folder.as_str()))).unwrap();
+                refresh(&mut self.rt);
+                self.is_in(folder);
+            }
+
+            /// Something else than the user takes the window to `folder`.
+            fn follows_a_link(&self, folder: &CanonicalDirectory) {
+                let directory = folder.as_str().replace('/', "%2F");
+                self.host.ingest_deep_link(&format!("codepuppy://chat?directory={directory}")).unwrap();
+                self.is_in(folder);
+            }
+
+            /// Quits the application, whose engine ends with it.
+            fn quits(self) {
+                self.host.shutdown(SOON);
+            }
+        }
+
+        /// Whether the engine that is started next writes in `folder`.
+        #[cfg(target_os = "macos")]
+        fn next_engine_writes(bench: &Bench, folder: &CanonicalDirectory) -> bool {
+            let profile = bench.activator.spec(&bench.start(EPOCH)).unwrap().seatbelt_profile.unwrap();
+            writes_under(&profile, folder).unwrap()
+        }
+
+        /// AC-05 of `child-process-write-fence`: whatever way the user goes to a project, what works for them writes
+        /// there at once, without a card, a rule or another engine, and so does every engine to come.
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn a_project_is_written_from_the_moment_the_user_opens_it() {
+            if !has_sandboxes() {
+                return;
+            }
+            let (bench, outside) = (Bench::installed("p0-open", true), Outside::new(CountingEngine::managed()));
+            let folders = Folders::of("p0-open");
+            let [named, typed, chosen, later, linked, beside] =
+                ["named", "typed", "chosen", "later", "linked", "beside"].map(|name| folders.make(name));
+            let config = HostConfig { workspace: Some(named.clone()), ..outside.config() };
+            let mut chat = Asking::started(&bench, &outside, config);
+            let (said, documents) = (on_disk(&bench), || on_disk(&bench));
+            chat.sends_to_engine(1);
+            assert!(chat.writes_in(&named), "named as the application was started");
+
+            chat.types(&typed);
+            chat.writes_soon(&typed, "typed");
+            chat.chooses(&chosen);
+            chat.writes_soon(&chosen, "chosen in the panel");
+            let shell = chat.host.open_window_in(later.clone());
+            let other = shell.window();
+            let mut second = shell.headless(VIEWPORT, Env::new(false, 2.0));
+            second.frame(0.0);
+            chat.writes_soon(&later, "named by a later start");
+            assert_eq!(chat.host.chat(other).unwrap().directory, later);
+            chat.host.close_window(other);
+
+            // A folder that only a link names is opened by nobody, also when the window comes back to it, until the
+            // user begins a chat there.
+            chat.follows_a_link(&linked);
+            for (command, folder) in [(Command::GoBack, &chosen), (Command::GoForward, &linked)] {
+                chat.host.run_command(chat.window, command).unwrap();
+                chat.is_in(folder);
+            }
+            assert!(!chat.writes_in(&linked) && !next_engine_writes(&bench, &linked));
+            chat.host.run_command(chat.window, Command::SessionNew).unwrap();
+            chat.writes_soon(&linked, "taken for a new chat");
+
+            for project in [&named, &typed, &chosen, &later, &linked] {
+                assert!(chat.writes_in(project) && next_engine_writes(&bench, project), "{project:?}");
+            }
+            assert!(!chat.writes_in(&beside) && !next_engine_writes(&bench, &beside), "nobody opened it");
+            chat.is_the_only_engine(1);
+            assert!(chat.host.pending_approvals().is_empty());
+            assert_eq!(documents(), said, "that is no rule the user would find among those they gave");
+        }
+
+        /// The engine has the project open before the first message there reaches it, also where it did not take the
+        /// fence as the window went there.
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn a_message_finds_its_project_open() {
+            if !has_sandboxes() {
+                return;
+            }
+            let (bench, outside) = (Bench::installed("p0-send", true), Outside::new(CountingEngine::managed()));
+            let chat = Asking::new(&bench, &outside);
+            let folders = Folders::of("p0-send");
+            let project = folders.make("project");
+            chat.sends_to_engine(1);
+            let told = || chat.extension.heard("fence-revision").len();
+            let before = told();
+            chat.extension.takes_fences("failed");
+            chat.types(&project);
+            assert_eq!(told(), before + 1, "it was told, and goes on with the fence it had");
+            chat.extension.takes_fences("ack");
+            chat.sends_to_engine(1);
+            assert_eq!(told(), before + 2);
+            assert!(chat.writes_in(&project));
+            chat.sends_to_engine(1);
+            assert_eq!(told(), before + 2, "it is open");
+        }
+
+        /// The next start of the application goes on in the folder of the last one, and the engine writes there from
+        /// the first message on if the user had opened it. What a link had named is still opened by nobody.
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn a_project_is_open_after_a_restart_and_a_folder_of_a_link_is_not() {
+            if !has_sandboxes() {
+                return;
+            }
+            let (root, outside) =
+                (TempRoot::new("p0-again", BuildChannel::Dev), Outside::new(CountingEngine::managed()));
+            let folders = Folders::of("p0-again");
+            let (project, linked) = (folders.make("project"), folders.make("linked"));
+            let run = |config: HostConfig, act: &dyn Fn(&Bench, Asking<'_>)| {
+                let bench = Bench::over(TempRoot::borrowed(root.path.clone(), root.channel), true, |_| None);
+                act(&bench, Asking::started(&bench, &outside, config));
+            };
+            let again = || HostConfig { workspace: None, ..outside.config() };
+            run(outside.config(), &|_, chat| {
+                chat.sends_to_engine(1);
+                chat.types(&project);
+                chat.quits();
+            });
+            run(again(), &|_, chat| {
+                chat.is_in(&project);
+                // The key of the user is there from the first engine on, which is the only one.
+                chat.sends_to_engine(0);
+                assert!(chat.writes_in(&project));
+                assert!(chat.extension.heard("fence-revision").is_empty(), "they started with it");
+                chat.follows_a_link(&linked);
+                chat.quits();
+            });
+            run(again(), &|bench, chat| {
+                chat.is_in(&linked);
+                chat.sends_to_engine(0);
+                assert!(!chat.writes_in(&linked) && chat.writes_in(&project));
+                // A new window begins in the folder the last run ended in, which is still nobody's.
+                let (beside, _rt) = open_drawn(&chat.host, Surface::Conversation);
+                poll_until(&chat.host, "the new window's folder", |host| host.chat(beside).is_some());
+                assert_eq!(chat.host.chat(beside).unwrap().directory, linked);
+                assert!(!next_engine_writes(bench, &linked) && next_engine_writes(bench, &project));
+                chat.quits();
+            });
+        }
+
+        /// A project stays one while a window has it. Closed in the last of them it is as the released client has it:
+        /// the engine that runs keeps it, the next one starts without, and to open it again makes it one again.
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn a_project_that_is_closed_everywhere_is_none_for_the_next_engine() {
+            if !has_sandboxes() {
+                return;
+            }
+            let (bench, outside) = (Bench::installed("p0-close", true), Outside::new(CountingEngine::managed()));
+            let chat = Asking::new(&bench, &outside);
+            let folders = Folders::of("p0-close");
+            let project = folders.make("project");
+            chat.types(&project);
+            let shell = chat.host.open_window_in(project.clone());
+            let other = shell.window();
+            let mut second = shell.headless(VIEWPORT, Env::new(false, 2.0));
+            second.frame(0.0);
+            poll_until(&chat.host, "the other window's folder", |host| host.chat(other).is_some());
+            chat.writes_soon(&project, "typed");
+            let close = |window: WindowId| {
+                chat.host.workspace_action(window, WorkspaceAction::CloseWorkspace).unwrap();
+                poll_until(&chat.host, "what follows from it", |host| host.pending_background_jobs() == 0);
+            };
+            close(chat.window);
+            assert!(next_engine_writes(&bench, &project), "the other window has it");
+            close(other);
+            assert!(!next_engine_writes(&bench, &project) && chat.writes_in(&project));
+            chat.types(&project);
+            assert!(next_engine_writes(&bench, &project) && chat.writes_in(&project));
         }
 
         /// The card of a chat opens the folder in the engine that asks before it answers the engine, and

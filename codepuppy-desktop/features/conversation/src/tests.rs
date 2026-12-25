@@ -159,7 +159,6 @@ fn every_state_validates_and_resolves_in_both_locales() {
         ViewProps { submission: SubmissionState::Reconciling, draft: String::from("hi"), ..ViewProps::new(None) },
         ViewProps {
             execution: ExecutionView::Disconnected { pending_reconcile: true },
-            show_reasoning_summaries: true,
             ..page(timeline(true), TimelineAnchor::FollowTail)
         },
         ViewProps { execution: ExecutionView::Stopping, ..busy_with_approval() },
@@ -231,7 +230,7 @@ fn the_timeline_is_a_virtual_list_with_provenance_and_risk_badges() {
     // The media attachment says its transcript is ready (#233).
     assert_eq!(element(&rt, "conversation/item-01:detail").label.as_deref(), Some("文字稿已就绪"));
 
-    let shown = ViewProps { show_reasoning_summaries: true, ..page(timeline(true), TimelineAnchor::FollowTail) };
+    let shown = page(timeline(true), TimelineAnchor::FollowTail);
     let rt = runtime(&shown, Locale::EnUs);
     assert_eq!(element(&rt, "conversation/item-02:body").text.as_deref(), Some("先读文字稿，再按议题归纳"));
     assert_eq!(element(&rt, "conversation/item-04:provenance").label.as_deref(), Some("Third-party extension"));

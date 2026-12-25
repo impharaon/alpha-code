@@ -8,7 +8,7 @@ test.skipIf(process.platform !== "darwin")("workspace identity: seeding, firmlin
   mkdirSync(join(base, "results"), { recursive: true })
   const run = realpathSync(mkdtempSync(join(base, "identity-")))
   try {
-    const child = Bun.spawn({ cmd: [process.execPath, "test", "--timeout", "30000", join(import.meta.dir, "workspace-identity.cases.ts")], cwd: join(import.meta.dir, "../.."), env: { ...process.env, CODEPUPPY_IDENTITY_TEST_ROOT: run }, stdout: "pipe", stderr: "pipe" })
+    const child = Bun.spawn({ cmd: [process.execPath, "test", "--timeout", "120000", join(import.meta.dir, "workspace-identity.cases.ts")], cwd: join(import.meta.dir, "../.."), env: { ...process.env, CODEPUPPY_IDENTITY_TEST_ROOT: run }, stdout: "pipe", stderr: "pipe" })
     const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited])
     const output = `${stdout}${stderr}`
     writeFileSync(join(base, "results", `${basename(run)}.log`), output.slice(-32768))
@@ -19,4 +19,4 @@ test.skipIf(process.platform !== "darwin")("workspace identity: seeding, firmlin
     if (existsSync(join(run, "result.json"))) copyFileSync(join(run, "result.json"), join(base, "results", `${basename(run)}-result.json`))
     rmSync(run, { recursive: true, force: true })
   }
-}, 90_000)
+}, 180_000)

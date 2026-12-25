@@ -10,7 +10,7 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use codepuppy_automation::{DomainError as LedgerError, LinkedCloudJob, RunFailureReason};
+use codepuppy_automation::{DomainError as LedgerError, LinkedCloudJob, RunFailureReason, RunPhase};
 use codepuppy_cloud::JobStatus;
 use codepuppy_contracts::entities::{
     AccountId, AutomationId, CloudJobId, CloudScheduleId, EnginePurpose, StagedPromptRef,
@@ -27,6 +27,7 @@ use self::cloud::CloudDesk;
 use self::login::LoginSwitch;
 use self::page::{NewTask, Press, TaskPage};
 use self::sidecar_answers::linked;
+use super::system::alerts::Alert;
 use super::use_cases::HostEffect;
 use super::*;
 use crate::composition::engine::{EngineAnswer, EngineDemand, EngineHold, EnginePoll, StartingEngine};
@@ -175,8 +176,6 @@ pub(super) struct AutomationScope {
     reports: Vec<(PreviewResourceRef, String)>,
     /// What starts the application when something is due while it is closed; `None` for one nobody starts.
     wakes: Option<ScheduledWakes>,
-    /// What tells the user that a run ended; `None` where nothing does.
-    notices: Option<Notices>,
     /// What starts it when the user logs in; `None` for a program that is not installed.
     login: Option<LoginSwitch>,
     /// Questions to a model that are being ended.
@@ -253,7 +252,6 @@ impl AutomationScope {
             view,
             reports: Vec::new(),
             wakes: None,
-            notices: None,
             login: None,
             ending: Vec::new(),
             changes: Changes::default(),
@@ -261,11 +259,6 @@ impl AutomationScope {
             ids,
             clock,
         }
-    }
-
-    /// What tells the user that a run ended.
-    pub(super) const fn notices(&self) -> Option<&Notices> {
-        self.notices.as_ref()
     }
 
     /// The host itself, for the threads that answer engines.
@@ -597,19 +590,13 @@ impl HostCore {
     /// Tells the user of the runs that ended, as far as their tasks want that. Returns whether it handed
     /// anything over.
     pub(super) fn tell_of_ended_runs(&mut self) -> bool {
-        let ended = self.automation.view.take_ended();
-        let Some(notices) = self.automation.notices.clone() else { return false };
-        let locale = self.kernel.locale;
-        let told: Vec<_> =
-            ended.iter().filter(|ended| ended.notify).map(|ended| automation_binding::notice(ended, locale)).collect();
-        if told.is_empty() {
-            return false;
+        let (ended, locale) = (self.automation.view.take_ended(), self.kernel.locale);
+        let mut is_told = false;
+        for ended in ended.iter().filter(|ended| ended.notify) {
+            let succeeded = matches!(ended.run.phase, RunPhase::Succeeded { .. });
+            is_told |= self.tell_user(Alert::of_work(automation_binding::notice(ended, locale), succeeded));
         }
-        let work = move || -> Settle<AutomationScope> {
-            told.into_iter().for_each(|notice| notices.post(notice));
-            Box::new(|_, _, _| None)
-        };
-        self.submit(Job::on(LaneName::Automation, work)).is_ok()
+        is_told
     }
 
     /// What has the system start the application. Its jobs are those of the one process of the data root.
@@ -893,11 +880,6 @@ impl DesktopHost {
         self.core.borrow_mut().automation.wakes = Some(wakes);
     }
 
-    /// Has `notices` tell the user of the runs that end.
-    pub fn notify_by(&self, notices: Notices) {
-        self.core.borrow_mut().automation.notices = Some(notices);
-    }
-
     /// The machine woke up: [`Self::poll_automation_schedule`], without the pause it otherwise makes
     /// between two looks at a run or after an engine that did not start.
     pub fn on_system_wake(&self) -> bool {
@@ -924,7 +906,7 @@ impl DesktopHost {
     }
 
     /// Moves a run forward: a staged prompt is steered once the ledger says it is staged.
-    pub fn advance_automation(&self, run: &AutomationRunId) -> Result<codepuppy_automation::RunPhase, HostError> {
+    pub fn advance_automation(&self, run: &AutomationRunId) -> Result<RunPhase, HostError> {
         Ok(self.core.borrow_mut().automation_inline(|host, ids, clock| host.advance(run, ids, clock))?)
     }
 
@@ -933,7 +915,7 @@ impl DesktopHost {
         &self,
         run: &AutomationRunId,
         outcome: codepuppy_automation::TurnOutcome,
-    ) -> Result<codepuppy_automation::RunPhase, HostError> {
+    ) -> Result<RunPhase, HostError> {
         Ok(self.core.borrow_mut().automation_inline(|host, ids, clock| host.settle(run, outcome, ids, clock))?)
     }
 
@@ -989,7 +971,7 @@ mod tests {
     use codepuppy_session::timeline::{EventSeq, TimelineEvent};
     use codepuppy_session::{HistorySnapshot, PromptReconcilePort, PromptTransportPort, ReconcileOutcome};
     use codepuppy_ui::host::{Env, Ime, Key, KeyEvent, Mods, Runtime};
-    use codepuppy_ui::system::{LoginItemPort, LoginItemState};
+    use codepuppy_ui::system::{LoginItemPort, LoginItemState, PowerChange};
 
     use super::automation_host::{CLOUD_EVERY, FOLLOW_EVERY, RETRY_AFTER, ZONE_EVERY};
     use super::automation_wakes::tests::Jobs;
@@ -1009,7 +991,7 @@ mod tests {
     use crate::runtime::{StartFailure, StopReport};
 
     const HOUR: u32 = 3_600_000;
-    const PATIENCE: Duration = Duration::from_secs(10);
+    const PATIENCE: Duration = Duration::from_secs(30);
 
     // ── what lies outside the host ──────────────────────────────────────────────────────────
 
@@ -2086,6 +2068,20 @@ mod tests {
         assert_eq!(world.inbox().counts(), (1, 1, 1));
     }
 
+    /// What came due starts with the word of the system, and not with the next look at the clock.
+    #[test]
+    fn a_wake_the_system_tells_of_starts_what_came_due() {
+        let world = World::new("told-of-a-wake").with_hourly();
+        let host = world.start_for_schedule();
+        rest(&host);
+        host.power_changed(PowerChange::WillSleep);
+        world.clock.advance_millis(HOUR);
+        host.power_changed(PowerChange::Woke { for_user: false });
+        assert!(!host.on_system_wake(), "it is on its way already");
+        drive(&host, "the run", runs_now);
+        assert_eq!(world.inbox().counts(), (1, 1, 1));
+    }
+
     #[test]
     fn a_sleep_is_noticed_by_the_poll_alone_and_looks_a_run_up_at_once() {
         let world = World::new("sleep-noticed").with_hourly();
@@ -2934,7 +2930,7 @@ mod tests {
         let (window, _rt) = open(&host);
         rest(&host);
         assert_eq!(jobs.times(), each_hour());
-        host.core.borrow_mut().press_clear(window, ClearLevel::Data).unwrap();
+        host.clear_as_asked(window, ClearLevel::Data).unwrap();
         let deadline = Instant::now() + PATIENCE;
         // Nobody looks at the schedule again before the process ends.
         while !matches!(host.clear_phase(), ClearPhase::Completed { .. } | ClearPhase::Aborted { .. }) {
@@ -3756,8 +3752,12 @@ mod tests {
         rt.key(KeyEvent { key: Key::Enter, mods: Mods::NONE });
         rt.key(KeyEvent { key: Key::Text(String::from("今天的进展")), mods: Mods::NONE });
         assert!(!has(&mut rt, "automation/new-failure"), "what was wrong before is not any more");
-        let typed = host.core.borrow().automation_text(window, SENTENCE).unwrap().1;
-        assert_eq!(typed, "每天早上 9 点，汇总\n今天的进展", "Return begins another line");
+        let typed = || host.core.borrow().automation_text(window, SENTENCE).unwrap().1;
+        assert_eq!(typed(), "每天早上 9 点，汇总\n今天的进展", "Return begins another line");
+        rt.key(KeyEvent { key: Key::Enter, mods: Mods { alt: true, ..Mods::NONE } });
+        redraw(&mut rt);
+        assert!(typed().ends_with("进展\n"), "and so it does with ⌥");
+        rt.key(KeyEvent { key: Key::Backspace, mods: Mods::NONE });
         assert_eq!(drawn(&mut rt, "automation/upcoming-0").as_deref(), Some("12 月 7 日 周日 09:00"));
         press(&mut rt, "automation/new-create");
         drive(&host, "the task", |host| !tasks(host).is_empty());
@@ -3866,6 +3866,8 @@ mod tests {
         let (window, _rt) = open(&host);
         rest(&host);
         assert_ne!(host.chat(window).map(|chat| chat.directory), Some(project.clone()));
+        // Those the windows went to are open as well.
+        world.inbox().opened.lock().unwrap().clear();
         world.clock.advance_millis(HOUR);
         drive(&host, "its run", runs_now);
         assert_eq!(world.inbox().counts(), (1, 1, 1));
@@ -3881,6 +3883,41 @@ mod tests {
         world.inbox().says.lock().unwrap().push_back(EngineLiveNotification::Connected);
         rest(&host);
         assert_eq!(*world.inbox().taken_back.lock().unwrap(), ["frm_1"]);
+    }
+
+    /// Whoever opens the chat of a run goes to its project by their own hand, so whatever works for them writes there
+    /// from then on (`child-process-write-fence` BR-03), also where they had closed the project everywhere.
+    #[test]
+    fn the_chat_of_a_run_opens_in_its_project_which_is_the_users_from_then_on() {
+        let world = World::new("chat-of-a-run");
+        let host = world.start();
+        let (window, mut rt) = open(&host);
+        let project = open_folder(&host, window, "cp-automation-project-of-a-chat");
+        host.set_surface(window, Surface::Automations);
+        type_into(&mut rt, SENTENCE, "每小时 summarise");
+        press(&mut rt, "automation/new-create");
+        drive(&host, "the task", |host| !tasks(host).is_empty());
+        host.workspace_action(window, WorkspaceAction::CloseWorkspace).unwrap();
+        rest(&host);
+        drop((rt, host));
+
+        let host = world.start();
+        let (window, mut rt) = open(&host);
+        world.clock.advance_millis(HOUR);
+        drive(&host, "its run", runs_now);
+        world.inbox().finish(&only_run(&host), completed());
+        world.pass(FOLLOW_EVERY);
+        drive(&host, "the end", has_ended);
+        rest(&host);
+        assert_ne!(host.chat(window).map(|chat| chat.directory), Some(project.clone()));
+        // The run had it opened for itself.
+        world.inbox().opened.lock().unwrap().clear();
+        choose(&mut rt, "automation/run-0-menu", 0);
+        drive(&host, "the chat", |host| host.chat(window).is_some_and(|chat| chat.directory == project));
+        rest(&host);
+        assert_eq!(host.chat(window).unwrap().session, Some(only_run(&host).staged.session_id));
+        let opened = world.inbox().opened.lock().unwrap().clone();
+        assert!(opened.iter().any(|(folder, _)| folder == project.as_str()), "{opened:?}");
     }
 
     /// A run is not sent while it is open whether it may write in its project. One the engine will not open

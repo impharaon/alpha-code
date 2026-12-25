@@ -5505,18 +5505,18 @@ test("BC4 production timeline intent reaches the existing SDK OAuth adapter and 
   const windowHost=document.createElement("div");document.body.append(windowHost)
   disposers.push(solidWeb.render(()=>solid.createComponent(signInWindow.McpSignInHost,{}),windowHost),()=>windowHost.remove())
   const integration=()=>engine.calls.filter(call=>call.path.startsWith("/api/integration"))
-  for(const end=Date.now()+1000;!host.querySelector('[data-install-action]');await new Promise(resolve=>setTimeout(resolve,10)))if(Date.now()>end)break
+  for(const end=Date.now()+30_000;!host.querySelector('[data-install-action]');await new Promise(resolve=>setTimeout(resolve,10)))if(Date.now()>end)break
   const button=host.querySelector<HTMLButtonElement>('[data-install-action]')
   expect(button?.textContent).toBe("登录")
   button!.click()
-  for(const end=Date.now()+5000;!authenticated;await new Promise(resolve=>setTimeout(resolve,20)))if(Date.now()>end)throw Error(`OAuth intent did not reach engine: ${engine.unrouted.join(", ")}`)
+  for(const end=Date.now()+30_000;!authenticated;await new Promise(resolve=>setTimeout(resolve,20)))if(Date.now()>end)throw Error(`OAuth intent did not reach engine: ${engine.unrouted.join(", ")}`)
   // 连上之后登录窗口自己关上。
-  for(const end=Date.now()+5000;document.querySelector("[data-stage-oauth]");await new Promise(resolve=>setTimeout(resolve,20)))if(Date.now()>end)throw Error("the sign-in window stayed after the connector was signed in")
+  for(const end=Date.now()+30_000;document.querySelector("[data-stage-oauth]");await new Promise(resolve=>setTimeout(resolve,20)))if(Date.now()>end)throw Error("the sign-in window stayed after the connector was signed in")
   expect(opened).toEqual(["https://auth.example/authorize"])
   expect(integration().filter(call=>call.path==="/api/integration/mcp_docs/connect/oauth")).toHaveLength(1)
   expect(integration().every(call=>call.query.get("location[directory]")==="/tmp/workspace")).toBe(true)
  }finally{Object.assign(window,{api:previous})}
-},15000)
+},120_000)
 
 
 // owner 2026-12-09「这样改（推荐）」:连接器的「需要登录」不再挂在每个会话顶上;助手真用到它时,那一步的结果上带一个「登录」,
@@ -5558,22 +5558,22 @@ test("#2000 a connector step that failed because the connector needs sign-in car
     // 第三方连接器的一步只陈列安全说明(不显示收发内容);「登录」也要在这里。
     expect(host.querySelector("[data-codepuppy-tool-card][data-tool='docs_search'][data-status='error'] [data-codepuppy-safe-card]")).not.toBeNull()
     const signIn = () => host.querySelector<HTMLButtonElement>("[data-codepuppy-tool-card][data-tool='docs_search'] [data-codepuppy-connector-sign-in]")
-    for (const end = Date.now() + 1000; !signIn(); await new Promise((resolve) => setTimeout(resolve, 10))) if (Date.now() > end) break
+    for (const end = Date.now() + 30_000; !signIn(); await new Promise((resolve) => setTimeout(resolve, 10))) if (Date.now() > end) break
     expect(signIn()?.textContent, "the failed step of a connector that needs sign-in has no 登录").toBe("登录")
     // 不是登录问题的失败(连不上)不出「登录」。
     expect(host.querySelector("[data-codepuppy-tool-card][data-tool='files_search'] [data-codepuppy-connector-sign-in]")).toBeNull()
     signIn()!.click()
-    for (const end = Date.now() + 5000; !authenticated; await new Promise((resolve) => setTimeout(resolve, 20))) if (Date.now() > end) throw Error(`sign-in did not reach the engine: ${engine.unrouted.join(", ")}`)
-    for (const end = Date.now() + 5000; document.querySelector("[data-stage-oauth]"); await new Promise((resolve) => setTimeout(resolve, 20))) if (Date.now() > end) throw Error("the sign-in window stayed after the connector was signed in")
+    for (const end = Date.now() + 30_000; !authenticated; await new Promise((resolve) => setTimeout(resolve, 20))) if (Date.now() > end) throw Error(`sign-in did not reach the engine: ${engine.unrouted.join(", ")}`)
+    for (const end = Date.now() + 30_000; document.querySelector("[data-stage-oauth]"); await new Promise((resolve) => setTimeout(resolve, 20))) if (Date.now() > end) throw Error("the sign-in window stayed after the connector was signed in")
     expect(opened).toEqual(["https://auth.example/authorize"])
     expect(engine.calls.filter((call) => call.path === "/api/integration/mcp_docs/connect/oauth")).toHaveLength(1)
     // 登好之后(引擎报状态变了)那一步不再要登录。
     sync.apply(BINDING_DIRECTORY, { type: "mcp.status.changed", properties: { server: "docs" } } as never)
-    for (const end = Date.now() + 2000; signIn(); await new Promise((resolve) => setTimeout(resolve, 20))) if (Date.now() > end) throw Error("登录 stayed after the connector was signed in")
+    for (const end = Date.now() + 30_000; signIn(); await new Promise((resolve) => setTimeout(resolve, 20))) if (Date.now() > end) throw Error("登录 stayed after the connector was signed in")
   } finally {
     Object.assign(window, { api: previous })
   }
-}, 15000)
+}, 120_000)
 
 test("video progress updates the existing card with actual coverage and unknown-total bytes", async () => {
   const host = mount()

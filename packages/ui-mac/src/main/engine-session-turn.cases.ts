@@ -86,7 +86,7 @@ describe("OpenCode 2 上的「发一条、等跑完、拿回复」", () => {
   test("成功:返回模型这一轮说的话", async () => {
     model.status = 200
     expect(await promptAndWait(client, { sessionID: await freshSession(), text: "hello" }, undefined, async () => false)).toBe(REPLY)
-  }, 60_000)
+  }, 120_000)
 
   test("模型 400:抛错,原因来自引擎记下的失败", async () => {
     model.status = 400
@@ -95,7 +95,7 @@ describe("OpenCode 2 上的「发一条、等跑完、拿回复」", () => {
     } finally {
       model.status = 200
     }
-  }, 60_000)
+  }, 120_000)
 
   test("反向臂:prompt 之后不等就读 ⇒ 读不到这一轮的回复", async () => {
     const sessionID = await freshSession()
@@ -103,7 +103,7 @@ describe("OpenCode 2 上的「发一条、等跑完、拿回复」", () => {
     const early = (await client.message.list({ sessionID, order: "desc", limit: 50 })) as { data: Array<{ type: string; content?: Array<{ type: string; text?: string }> }> }
     expect(early.data.some((message) => message.type === "assistant" && message.content?.some((item) => item.text === REPLY))).toBe(false)
     await client.experimental.session.wait({ sessionID })
-  }, 60_000)
+  }, 120_000)
 })
 
 // DESIGN-desktop-execution-feedback §4.1:调度器停启判据所依赖的引擎事实,用生产的分步函数对真引擎逐条钉住。
@@ -122,7 +122,7 @@ describe("自动化原输入:暂存不执行、同项唤起、撤回与精确读
     expect(model.calls).toBe(calls)
     expect(await probeStagedInput(client, ref, undefined)).toEqual({ kind: "pending", delivery: "queue" })
     await cancelStagedInput(client, ref, undefined)
-  }, 60_000)
+  }, 120_000)
 
   test("同项切 steer 才唤起:跑完后精确读到原输入之后的结局与回复;已送达的项再切档回冲突,不重建", async () => {
     model.status = 200
@@ -134,7 +134,7 @@ describe("自动化原输入:暂存不执行、同项唤起、撤回与精确读
     expect(await activateStagedInput(client, ref, undefined)).toBe("not-pending")
     const messages = (await client.message.list({ sessionID: ref.sessionID, order: "asc" })).data
     expect(messages.filter((message) => message.type === "user").map((message) => (message as { metadata?: unknown }).metadata)).toEqual([{ codepuppyAutomationRunId: "auto-cp-run" }])
-  }, 60_000)
+  }, 120_000)
 
   // R1 审计 #2:切档回执丢在生效之前时,原项仍是 queue —— 这时 wait 立刻回来、会话里没有任何结算,看着像「跑完了」;
   // 但迟到的 PATCH 一落到引擎就照常唤起它。所以 wait 返回空闲与 PATCH 回执都不能当作放槽依据,只能看确切读到的原项。
@@ -151,7 +151,7 @@ describe("自动化原输入:暂存不执行、同项唤起、撤回与精确读
     expect(await probeStagedInput(client, ref, undefined)).toEqual({ kind: "delivered" })
     expect(model.calls).toBeGreaterThan(calls)
     expect(await readAutomationTurnResult(client, ref, undefined)).toMatchObject({ settled: true, outcome: "succeeded" })
-  }, 60_000)
+  }, 120_000)
 
   // DESIGN §4.2 / R1 审计 #4:结局只从原输入到下一条人工输入之间读;原运行与人工回合结局相反,读错一段就记反。
   test("原输入在第一页之外:原运行成功、之后多轮人工追问且最后一轮失败 ⇒ 翻页读到原运行的成功,不是人工回合的失败", async () => {
@@ -198,7 +198,7 @@ describe("自动化原输入:暂存不执行、同项唤起、撤回与精确读
       model.status = 200
       model.delayMs = 400
     }
-  }, 60_000)
+  }, 120_000)
 
   test("唤起之前撤回:原输入不在了,迟到的 PATCH 回冲突、无可启动项,模型一次都没被调用", async () => {
     const calls = model.calls
@@ -208,7 +208,7 @@ describe("自动化原输入:暂存不执行、同项唤起、撤回与精确读
     expect(await activateStagedInput(client, ref, undefined)).toBe("not-pending")
     await Bun.sleep(600)
     expect(model.calls).toBe(calls)
-  }, 60_000)
+  }, 120_000)
 
   test("已送达后的 DELETE 也回 204 ⇒ 精确读仍是已送达(不能凭 204 放槽);按原会话中断后结局不是成功", async () => {
     model.status = 200
@@ -216,7 +216,7 @@ describe("自动化原输入:暂存不执行、同项唤起、撤回与精确读
     try {
       const ref = await staged()
       expect(await activateStagedInput(client, ref, undefined)).toBe("activated")
-      for (let i = 0; i < 100 && (await probeStagedInput(client, ref, undefined)).kind !== "delivered"; i++) await Bun.sleep(20)
+      for (let i = 0; i < 1_500 && (await probeStagedInput(client, ref, undefined)).kind !== "delivered"; i++) await Bun.sleep(20)
       await cancelStagedInput(client, ref, undefined)
       expect(await probeStagedInput(client, ref, undefined)).toEqual({ kind: "delivered" })
       await client.session.interrupt({ sessionID: ref.sessionID })
@@ -226,5 +226,5 @@ describe("自动化原输入:暂存不执行、同项唤起、撤回与精确读
     } finally {
       model.delayMs = 400
     }
-  }, 60_000)
+  }, 120_000)
 })

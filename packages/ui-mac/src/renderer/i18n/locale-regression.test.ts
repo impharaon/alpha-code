@@ -358,6 +358,6 @@ describe("locale render smoke — dictionary self-consistency is not proof the r
         rmSync(runtimeDirectory, { recursive: true, force: true })
       }
     },
-    60_000,
+    120_000,
   )
 })

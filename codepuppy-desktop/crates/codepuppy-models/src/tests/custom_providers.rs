@@ -158,6 +158,7 @@ fn service(registered: Vec<EngineModelRef>, local_keyed: &[&str]) -> Chat {
             catalog: Some(catalog()),
             configured_providers: Vec::new(),
             local_keyed_byok_providers: local_keyed.iter().map(|p| pid(p)).collect(),
+            ..CatalogFacts::default()
         }))
         .unwrap();
     models.apply(Command::AccountFactsArrived(signed_out())).unwrap();
@@ -273,4 +274,45 @@ fn a_registered_usable_endpoint_is_an_automatic_default_and_keeps_the_custom_sou
         .unwrap();
     assert_eq!(keyless.default, DefaultResolution::None);
     assert_eq!(keyless.preflight, Some(PreflightBlockReason::NothingUsable));
+}
+
+/// The rule of `newProviderId` in `ModelsProvidersPage.tsx`.
+#[test]
+fn a_new_endpoint_is_called_by_its_name_and_never_like_something_that_is_there() {
+    let list = CustomProvidersV1::new(vec![entry("gateway", &["a"]), entry("gateway-2", &["a"])]).unwrap();
+    for (name, id) in [
+        ("Company LLM", "company-llm"),
+        ("  Lab / GPU #3  ", "lab-gpu-3"),
+        ("公司内网网关", "custom"),
+        ("gateway", "gateway-3"),
+        ("DeepSeek", "deepseek-2"),
+        ("deepseek byok", "deepseek-byok-2"),
+        ("codepuppy", "codepuppy-2"),
+        (".hidden", "hidden"),
+    ] {
+        assert_eq!(list.new_id(name), id, "{name}");
+    }
+    assert_eq!(list.new_id(&"x".repeat(200)).len(), 60);
+    let mut added = entry(&list.new_id("公司内网网关"), &["a"]);
+    added.display_name = String::from("公司内网网关");
+    let list = list.apply(CustomProviderEdit::Add(added)).unwrap();
+    assert_eq!(list.new_id("测试环境"), "custom-2");
+}
+
+#[test]
+fn the_switches_that_were_kept_come_back_and_an_endpoint_is_told_by_its_host() {
+    let list = CustomProvidersV1::new(vec![entry("lab", &["a"]), entry("gateway", &["a"])]).unwrap();
+    let list = list.switched(&[pid("lab"), pid("gone")].into());
+    assert_eq!(list.entries().iter().map(|entry| entry.enabled).collect::<Vec<_>>(), [false, true]);
+    assert!(list.switched(&[].into()).entries().iter().all(|entry| entry.enabled));
+
+    let mut endpoint = entry("lab", &["a"]);
+    for (base, host) in [
+        ("https://llm.example.com/v1", "llm.example.com"),
+        ("https://llm.example.com:8443", "llm.example.com:8443"),
+        ("https://llm.example.com?key=1", "llm.example.com"),
+    ] {
+        endpoint.base_url = base.to_owned();
+        assert_eq!(endpoint.host(), host);
+    }
 }

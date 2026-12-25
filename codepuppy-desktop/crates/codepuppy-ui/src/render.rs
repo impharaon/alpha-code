@@ -231,6 +231,57 @@ where
         let send: Dispatch<S> = Rc::new(move |state, intent| dispatch(state, intent));
         text_box(shown, Some(&send), self.context.theme)
     }
+
+    fn later(&self) -> Rc<dyn Host> {
+        Rc::new(LaterPage {
+            catalog: *self.context.catalog,
+            theme: *self.context.theme,
+            selected: self.parts.selected.map(str::to_owned),
+            slots: self.parts.slots.cloned(),
+            dispatch: Rc::clone(self.dispatch),
+            state: PhantomData,
+        })
+    }
+}
+
+/// A [`Page`] as it was, for what is made of it as it comes into view.
+struct LaterPage<S, F> {
+    catalog: I18nCatalog,
+    theme: DesktopTheme,
+    selected: Option<String>,
+    slots: Option<NativeSlots>,
+    dispatch: Rc<F>,
+    state: PhantomData<fn(&mut S)>,
+}
+
+impl<S, F> LaterPage<S, F> {
+    fn page<T>(&self, asked: impl FnOnce(&Page<'_, S, F>) -> T) -> T {
+        let context = RenderContext { catalog: &self.catalog, theme: &self.theme };
+        let parts = WindowParts { selected: self.selected.as_deref(), slots: self.slots.as_ref() };
+        asked(&Page { context: &context, parts, dispatch: &self.dispatch, state: PhantomData })
+    }
+}
+
+impl<S, F> Host for LaterPage<S, F>
+where
+    S: 'static,
+    F: Fn(&mut S, UiIntent) + 'static,
+{
+    fn node(&self, node: &Node) -> El {
+        self.page(|page| page.node(node))
+    }
+
+    fn node_in_popup(&self, node: &Node, popup: &str) -> El {
+        self.page(|page| page.node_in_popup(node, popup))
+    }
+
+    fn text_box(&self, shown: &TextBox<'_>) -> El {
+        self.page(|page| page.text_box(shown))
+    }
+
+    fn later(&self) -> Rc<dyn Host> {
+        self.page(|page| page.later())
+    }
 }
 
 /// What `drawn` makes of the page: its words, its colours, what a press sends.
@@ -295,8 +346,8 @@ where
             })
             .color(palette.text_primary.color())
             .wrap(),
-        Node::Diff { key, label_message, rows } => {
-            on_page(context, parts, dispatch, |draw| diff_rows(draw, key, say(label_message), rows))
+        Node::Diff { key, label_message, rows, notes } => {
+            on_page(context, parts, dispatch, |draw| diff_rows(draw, key, say(label_message), rows, notes.as_deref()))
         }
         Node::RasterImage { key, alt, width, height, rgba, open } => {
             let picture = el()

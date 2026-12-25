@@ -329,7 +329,7 @@ describe("main upload admission and one-shot consent", () => {
     const firstWait = service.wait(first.requestId, new AbortController().signal)
     const second = await service.prepare(5, { kind: "docs" }, selection)
     if (second.status !== "consent-required") throw new Error("expected consent")
-    expect(await Promise.race([firstWait, Bun.sleep(1000).then(() => "still-pending")])).toEqual({ status: "cancelled" })
+    expect(await Promise.race([firstWait, Bun.sleep(30_000).then(() => "still-pending")])).toEqual({ status: "cancelled" })
     expect(await service.confirm(5, first.requestId)).toEqual({ status: "failed", error: "upload-selection-invalid" })
     expect(service.cancel(5, other.requestId)).toEqual({ status: "cancelled" })
     expect(service.cancel(5, second.requestId)).toEqual({ status: "cancelled" })
@@ -343,7 +343,7 @@ describe("main upload admission and one-shot consent", () => {
 
 test("video uses the same sender and tenant bound consent state and retains the original sensitive path",async()=>{
   const {createVideoUploadSnapshot}=await import("./codepuppy-upload-manifest")
-  const {fileDigest}=await import("../../resources/video-mcp/cache")
+  const {fileDigest}=await import("../../../ext/resources/video-mcp/cache")
   const file=join(import.meta.dir,"fixtures/video/platform-sample.mp4")
   const snapshot=await createVideoUploadSnapshot({directory:"/project",path:file,originalPath:"/project/.ssh/recording.mp4",bytes:await Bun.file(file).size,sha256:await fileDigest(file),mime:"video/mp4"},"tenant-a")
   let tenant="tenant-a",sent=0

@@ -593,6 +593,7 @@ fn t22_the_core_path_runs_end_to_end_through_the_production_host() {
             kind: ChangeKind::Modified,
             additions: 1,
             deletions: 1,
+            seen: None,
         }]),
         is_git_asked: true,
         hunks: [(

@@ -192,7 +192,7 @@ impl DesktopHost {
     pub(crate) fn present_wallet(&self, window: WindowId) -> WalletFrame {
         let mut core = self.core.borrow_mut();
         let look = ui_value(&core.settings.shared_snapshot()).appearance;
-        let theme = DesktopTheme::resolve(ThemeChoice::Light, false, look.font_size).with_fonts(&look);
+        let theme = DesktopTheme::resolve(ThemeChoice::Light, false, look.font_size);
         let mut locale = core.kernel.locale;
         if let Some(wallet) = core.account.wallet_in(window) {
             wallet.is_changed = false;

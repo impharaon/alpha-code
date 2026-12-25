@@ -2,7 +2,7 @@
 // world.ts 顶替。不碰装好的应用、它的数据、钥匙串或网络。
 // 运行:`bun test-visual/released/shot.ts <page> <light|dark> <out.png>`(在 packages/ui-mac 下;平时经
 // `bun scripts/native-pages/shot.ts released …`)。旁边的 `.txt` 是画出来的每个控件与每段
-// 文字的尺寸与样式。`RELEASED_SHOT_DEBUG=1` 列出页面要而 world.ts 没有的数据。
+// 文字的尺寸与样式。`RELEASED_SHOT_DEBUG=1` 列出页面要而 world.ts 没有的数据;`SHOT_WIDTH`、`SHOT_FONT` 见 native-pages/shot.ts。
 import { mkdirSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, resolve } from "node:path"
@@ -33,12 +33,42 @@ const rail = (tab: string, then?: (view: Page) => Promise<unknown>) => async (vi
   await then?.(view)
   await view.evaluate(() => (document.activeElement as HTMLElement | null)?.blur())
 }
+/** 审查里打开 summary.ts,给一行写好评论,再给另一行打开输入框。 */
+const comment = rail("审查", async (view) => {
+  await view.getByRole("tabpanel").getByRole("button", { name: "summary.ts" }).first().click()
+  const write = async (line: string, note: string) => {
+    const at = view.locator(".a-rvw-dl", { hasText: line }).first()
+    await at.hover()
+    await at.getByRole("button", { name: "添加评论" }).click()
+    await view.locator(".a-rvw-cmtedit textarea").fill(note)
+  }
+  await write("summary(names = FILES)", "为什么要留一个默认值？")
+  await view.locator(".a-rvw-cmtedit").getByRole("button", { name: "评论", exact: true }).click()
+  await write("const said", "换个名字，叫 things")
+})
 /** 工作区文件列表里的一行。 */
 const row = (name: string) => (view: Page) => view.getByRole("treeitem", { name }).first().click()
 /** 设置里的一节。 */
 const section = (name: string) => async (view: Page) => {
   await button("设置")(view)
   await view.getByRole("button", { name, exact: true }).first().click()
+}
+
+/** 定制中心的一个频道,再点 `then` 里的一张卡。 */
+const hub = (channel: string, then?: string) => async (view: Page) => {
+  await button("定制中心")(view)
+  await button(channel)(view)
+  if (then) await view.locator("main, [role=region]").getByText(then, { exact: true }).first().click()
+}
+/** 内置能力 `name` 的「⋯」,再点 `then` 里的一项。 */
+const builtin = (channel: string, name: string, then?: string) => async (view: Page) => {
+  await hub(channel)(view)
+  await view.getByRole("button", { name: `系统内置 ${name} 更多` }).click()
+  if (then) await view.getByRole("menuitem", { name: then, exact: true }).click()
+}
+const searchHub = (text: string) => async (view: Page) => {
+  await hub("连接器")(view)
+  await view.getByPlaceholder("搜索连接器").fill(text)
 }
 
 /** 自动化里那条任务的一个标签页。 */
@@ -48,12 +78,35 @@ const taskTab = (name: string) => async (view: Page) => {
   await view.evaluate(() => (document.activeElement as HTMLElement | null)?.blur())
 }
 
+/** 有未恢复问题时的「诊断与恢复」,顶栏的「问题 N」展开着。 */
+const problems = async (view: Page) => {
+  await section("诊断与恢复")(view)
+  await view.getByRole("button", { name: "1 个未恢复问题" }).click()
+}
+
 /** 设置里的一节,滚到最下面。 */
 const toTheEnd = (name: string) => async (view: Page) => {
   await section(name)(view)
   await view.getByRole("row").last().scrollIntoViewIfNeeded({ timeout: 15_000 })
   await view.mouse.move(800, 500)
   await view.mouse.wheel(0, 4000)
+}
+
+/** 「模型与服务商」,再依次按下这些按钮。 */
+const models = (...names: string[]) => async (view: Page) => {
+  await section("模型与服务商")(view)
+  for (const name of names) await button(name)(view)
+}
+const addsOwn = async (view: Page) => {
+  await models("添加服务商")(view)
+  await view.getByRole("alertdialog").locator("button").filter({ hasText: "DeepSeek" }).click()
+  await view.getByRole("option").last().click()
+}
+const typesKey = async (view: Page) => {
+  await models("DeepSeek 更多操作")(view)
+  await view.getByRole("menuitem").first().click()
+  await view.getByRole("alertdialog").locator("input").first().fill("sk-first-0001")
+  await view.getByRole("alertdialog").getByRole("button", { name: "测试", exact: true }).click()
 }
 
 /** 左栏里那段对话的菜单,和菜单里的一项。 */
@@ -82,6 +135,13 @@ const PAGES: Record<string, { go?: (view: Page) => Promise<unknown>; sees: strin
   "model-picker": { go: (view) => view.getByRole("button", { name: "DeepSeek V4 Flash" }).first().click(), sees: ["DeepSeek V4 Pro"] },
   approval: { go: openChat, sees: ["ls -la", "始终允许"] },
   settings: { go: button("设置"), sees: ["语言"] },
+  "settings-appearance": { go: section("外观"), sees: ["浅色与深色"] },
+  "settings-notifications": { go: section("通知"), sees: ["系统通知"] },
+  "settings-keybinds": { go: section("快捷键"), sees: ["全部恢复默认"] },
+  "settings-memory": { go: section("存储与记忆"), sees: ["记忆"] },
+  "settings-runtimes": { go: section("运行环境"), sees: ["WSL", "内核"] },
+  "settings-diagnostics": { go: section("诊断与恢复"), sees: ["未恢复问题"] },
+  "settings-problems": { go: problems, sees: ["平台模型清单暂时取不到", "问题 1"] },
   account: { go: section("账户与用量"), sees: ["账单", "¥1,000.00"] },
   "account-signed-out": { go: section("账户与用量"), sees: ["登录后可以查看账户与用量"] },
   "account-used-up": { go: section("账户与用量"), sees: ["账单", "17:00"] },
@@ -89,8 +149,37 @@ const PAGES: Record<string, { go?: (view: Page) => Promise<unknown>; sees: strin
   "account-loading": { go: section("账户与用量"), sees: ["最近 7 日花费"] },
   "account-failed": { go: section("账户与用量"), sees: ["最近 7 日花费", "重试"] },
   "account-menu": { go: button("账户与偏好"), sees: ["退出登录", "今日用量"] },
+  models: { go: models(), sees: ["还没有接入自己的服务商", "DeepSeek V4 Pro"] },
+  "models-keys": { go: models("测试"), sees: ["可用 · 12 毫秒", "llm.example.com"] },
+  "models-refused": { go: models("测试"), sees: ["连不上", "密钥需要重新输入"] },
+  "models-more": { go: models("公司内网网关 更多操作"), sees: ["移除"] },
+  "models-add": { go: models("添加服务商"), sees: ["粘贴服务商给你的密钥"] },
+  "models-service": { go: addsOwn, sees: ["接口类型", "多个用逗号隔开"] },
+  "models-key": { go: typesKey, sees: ["DeepSeek 密钥", "连通,12 毫秒"] },
+  "models-failed": { go: models(), sees: ["暂时拿不到平台价格"] },
   extensions: { go: button("定制中心"), sees: ["搜索连接器"] },
-  "extensions-installed": { go: button("定制中心"), sees: ["搜索连接器", "开发工具包"] },
+  "ext-reached": { go: hub("连接器"), sees: ["搜索连接器", "云端任务"] },
+  "ext-skills": { go: hub("技能"), sees: ["搜索技能", "MCP 服务开发指南"] },
+  "ext-agents": { go: hub("助手"), sees: ["搜索助手"] },
+  "ext-packages": { go: hub("扩展包"), sees: ["搜索扩展包", "开发工具包"] },
+  "ext-search": { go: searchHub("git"), sees: ["Git 版本管理"] },
+  "ext-no-match": { go: searchHub("没有这样的"), sees: [] },
+  "ext-offer": { go: hub("连接器", "音视频理解"), sees: ["音视频理解"] },
+  "ext-offer-package": { go: hub("扩展包", "开发工具包"), sees: ["conventional-commits"] },
+  "ext-cloud": { go: hub("连接器", "云端代码审查"), sees: ["代码审查"] },
+  "ext-installed": { go: hub("连接器"), sees: ["Git 版本管理"] },
+  "ext-packages-installed": { go: hub("扩展包"), sees: ["开发工具包"] },
+  "ext-skills-installed": { go: hub("技能"), sees: ["conventional-commits"] },
+  "ext-agents-installed": { go: hub("助手"), sees: ["code-reviewer"] },
+  "ext-menu": { go: async (view) => (await hub("连接器")(view), await view.getByRole("button", { name: /管理.*Git 版本管理|Git 版本管理.*(更多|操作)/ }).first().click()), sees: ["移除"] },
+  "ext-package": { go: hub("扩展包", "开发工具包"), sees: ["safe-refactor"] },
+  "ext-package-connector": { go: hub("连接器", "GitHub（官方，完整）"), sees: ["部分就绪"] },
+  "ext-skill": { go: hub("技能", "conventional-commits"), sees: ["指令说明"] },
+  "ext-agent": { go: hub("助手", "code-reviewer"), sees: ["角色设定"] },
+  "ext-builtin-menu": { go: builtin("助手", "plan"), sees: ["恢复默认设置"] },
+  "ext-builtin-text": { go: builtin("技能", "/init", "自定义"), sees: ["保存并生效"] },
+  "ext-builtin-ask": { go: builtin("助手", "build", "禁用"), sees: ["禁用 build？"] },
+  "ext-builtin-changed": { go: hub("助手"), sees: ["已隐藏"] },
   automations: { go: button("自动化"), sees: ["每天汇总周报"] },
   "automations-new": {
     go: async (view) => {
@@ -111,6 +200,8 @@ const PAGES: Record<string, { go?: (view: Page) => Promise<unknown>; sees: strin
   zoomed: { go: openChat, sees: ["输入法可以组字", "DeepSeek V4 Flash"] },
   files: { go: rail("文件"), sees: ["notes.txt", "本次产出"] },
   changes: { go: rail("审查", (view) => view.getByRole("tabpanel").getByRole("button", { name: "summary.ts" }).first().click()), sees: ["linesOf"] },
+  comments: { go: comment, sees: ["summary.ts:14 ·"] },
+  block: { go: async (view) => (await openChat(view), await button("在预览中打开")(view), await view.getByRole("tab", { name: "数据表" }).waitFor()), sees: ["右栏照正式版改"] },
   terminal: { go: rail("终端", (view) => view.getByRole("button", { name: "新建终端" }).first().click()), sees: ["运行中"] },
   preview: { go: rail("文件", row("周报.md")), sees: ["写验收记录"] },
   code: { go: rail("文件", async (view) => (await row("src")(view), await row("summary.ts")(view))), sees: ["readFileSync"] },
@@ -127,7 +218,7 @@ if (!wanted || (look !== "light" && look !== "dark") || !out || rest.length) {
 }
 
 /** 与正式版窗口的出厂尺寸相同(src/main/windows.ts createMainWindow),原生端截图用同一个。 */
-const SIZE = { width: 1280, height: 800 }
+const SIZE = { width: Number(process.env.SHOT_WIDTH ?? 1280), height: 800 }
 /** 放大一档就是主进程的 setZoomFactor(1.2):窗口里的点数变少、像素变密,图片大小不变。 */
 const ZOOM = page === "zoomed" ? 1.2 : 1
 const VIEWPORT = { width: Math.round(SIZE.width / ZOOM), height: Math.round(SIZE.height / ZOOM) }
@@ -149,7 +240,7 @@ if (BLANK.includes(page!)) {
 process.env.NODE_ENV = "production"
 const world = await Bun.build({ entrypoints: [resolve(here, "world.ts")], target: "browser", format: "iife" })
 if (!world.success) throw new AggregateError(world.logs, "world.ts does not build")
-const script = `window.__released = ${JSON.stringify({ page, look })};\n${await world.outputs[0]!.text()}`
+const script = `window.__released = ${JSON.stringify({ page, look, font: Number(process.env.SHOT_FONT ?? 14) })};\n${await world.outputs[0]!.text()}`
 
 const server = await createServer({
   configFile: false,

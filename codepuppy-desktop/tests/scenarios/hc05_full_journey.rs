@@ -33,9 +33,9 @@ use codepuppy_contracts::entities::{InstallScope, SessionId};
 use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_engine::sidecar_wire::{CloudCallReply, CloudCallTool};
-use codepuppy_ui::host::{Env, Key, Mods, Runtime};
+use codepuppy_ui::host::{A11yRole, Env, Key, Mods, Runtime};
 use codepuppy_ui::{Message, action_list_key, list_item_key};
-use codepuppy_workspace::ClearPhase;
+use codepuppy_workspace::{ClearLevel, ClearPhase};
 use entrypoints::*;
 use feature_conversation::{ATTACH, ATTACHMENT_INPUT, COMPOSER};
 use packages::{pid, repo};
@@ -78,8 +78,8 @@ fn project(world: &World) {
 fn a_setting_outlives_the_first_start(world: &World) {
     let host = world.compose().desktop_host(world.config(None));
     let mut rt = window(&host, Surface::Settings);
-    press(&mut rt, "settings/tab-appearance");
-    assert_text_fields(&rt, "settings/font-size");
+    let size = a11y_node(&rt, "settings/font-size").unwrap();
+    assert_eq!((size.role(), size.numeric_value()), (A11yRole::SpinButton, Some(14.0)));
     type_font_size(&mut rt, 17);
     refresh(&mut rt);
     assert_eq!(host.presented(id_of(&rt)).unwrap().font_size, 17);
@@ -268,28 +268,28 @@ fn a_chat_about_a_clip_that_may_use_the_computer(world: &World, rt: &mut Runtime
 /// A package of the catalog, whose connector is really disconnected when nobody uses it and connected
 /// again by the next use.
 fn a_connector_is_let_go_and_comes_back(world: &World, rt: &mut Runtime<WindowShell>) {
-    go(rt, Surface::Customization);
-    press(rt, "customization/tab-connectors");
     world.platform.state().offline = true;
-    press(rt, "customization/refresh");
-    assert!(alert(rt), "no catalog could be had");
+    go(rt, Surface::Customization);
+    show_catalog(rt);
+    let install = install_key(rt, "Audio and video");
+    press(rt, &install);
+    assert!(alert(rt), "no package could be had");
     world.platform.state().offline = false;
-    press(rt, "customization/refresh");
-    assert!(!alert(rt));
     install_offered(rt, "Audio and video", &pid("package:video"));
+    assert!(!alert(rt));
     world.engine.offers_local("codepuppy-video");
     let asked = |what: &str| world.engine.asked(&format!("POST /api/experimental/mcp/codepuppy-video/{what}"));
-    let healthy = Some(Message::CustomizationConnectorHealthy.key());
-    press(rt, "customization/detail-test");
-    assert_eq!((says(rt, "customization/notice"), asked("connect"), asked("disconnect")), (healthy, 1, 0));
+    let healthy = Some(Message::CustomizationConnectorHealthy.key().to_owned());
+    choose_in(rt, DETAIL_MENU, Message::CustomizationTestConnection);
+    assert_eq!((page_says(rt), asked("connect"), asked("disconnect")), (healthy.clone(), 1, 0));
     world.clock.advance_millis(300_000);
     until(rt, "the end of the idle connector", |_| {
         world.clock.advance_millis(1_000);
         asked("disconnect") == 1
     });
     assert_eq!(world.engine.state().connectors["codepuppy-video"], "disabled");
-    press(rt, "customization/detail-test");
-    assert_eq!((says(rt, "customization/notice"), asked("connect")), (healthy, 2));
+    choose_in(rt, DETAIL_MENU, Message::CustomizationTestConnection);
+    assert_eq!((page_says(rt), asked("connect")), (healthy, 2));
 }
 
 /// The first task, written on the page itself.
@@ -357,10 +357,7 @@ fn a_clear_waits_for_the_cloud_and_leaves_a_first_start(
         let review = r#"{"kind":"code-review"}"#;
         let late = scope.spawn(move || cloud_tool(&answers, epoch, session, CloudCallTool::CloudDispatch, review));
         held.wait_entered(1);
-        go(rt, Surface::Settings);
-        press(rt, "settings/tab-general");
-        press_only(rt, "settings/clear-data");
-        until(rt, "the question", |rt| element(rt, "app/clear-dialog:confirm").is_some());
+        ask_to_clear(rt, ClearLevel::Data);
         press_only(rt, "app/clear-dialog:confirm");
         // The answer is all it can wait for once the last engine has ended.
         until(rt, "the end of the engines", |_| world.engine.state().open.is_empty());

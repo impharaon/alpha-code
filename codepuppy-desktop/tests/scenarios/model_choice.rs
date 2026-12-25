@@ -31,7 +31,7 @@ use entrypoints::*;
 use feature_automation::{FeatureAction as AutomationAction, TextInput};
 use feature_conversation::{COMPOSER, FeatureAction as ConversationAction, NEW_CHAT};
 use feature_models::FeatureAction as ModelsAction;
-use feature_settings::FeatureAction as SettingsAction;
+use feature_models::providers::ProvidersAction;
 use production::account_of;
 use serde_json::json;
 use support::*;
@@ -56,11 +56,10 @@ fn sent_on(world: &World, rt: &mut Runtime<WindowShell>, text: &str) -> (String,
     (session, model)
 }
 
-/// Saves `name` as the model of new chats on the settings page and goes back to the chat.
+/// Saves `name` as the model of new chats and goes back to the chat.
 fn save_default(rt: &mut Runtime<WindowShell>, name: &str) {
-    go(rt, Surface::Settings);
-    press(rt, "settings/tab-models");
-    choose(rt, "settings/new-chat-option", name);
+    show_providers(rt);
+    pick_option(rt, NEW_CHAT_MODEL, name);
     go(rt, Surface::Conversation);
 }
 
@@ -235,8 +234,8 @@ fn a_message_sent_as_soon_as_a_default_is_saved_runs_on_it() {
     assert_eq!(shown(&host, &mut second), FLASH_NAME);
 
     let saved = || host.settings_snapshot().ui.map(|ui| ui.value.models.new_chat);
-    let pro = SettingsAction::SetNewChatModel(format!("{PLATFORM}/{PRO}"));
-    host.settings_action(id_of(&first), pro).unwrap();
+    let pro = ProvidersAction::SetNewChatModel(format!("{PLATFORM}/{PRO}"));
+    host.providers_action(id_of(&first), pro).unwrap();
     // The writer thread has saved it. No window looked again, so its receipt is still to be read.
     let deadline = Instant::now() + PATIENCE;
     while saved() != Some(format!("{PLATFORM}/{PRO}")) {
@@ -270,9 +269,9 @@ fn a_default_that_could_not_be_saved_changes_no_chat() {
     let allow = |mode| std::fs::set_permissions(&world.root.path, std::fs::Permissions::from_mode(mode)).unwrap();
     allow(0o500);
     save_default(&mut rt, FLASH_NAME);
-    go(&mut rt, Surface::Settings);
-    let refused = Some(Message::AppDataNoPermission.key());
-    until(&mut rt, "the refusal", |rt| says(rt, "settings/error") == refused);
+    show_providers(&mut rt);
+    let refused = I18nCatalog::new(Locale::EnUs).text(Message::AppDataNoPermission);
+    until(&mut rt, "the refusal", |rt| rt.elements().iter().any(|info| info.text.as_deref() == Some(refused)));
     allow(0o700);
     go(&mut rt, Surface::Conversation);
     press(&mut rt, NEW_CHAT);

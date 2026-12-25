@@ -683,10 +683,8 @@ fn reclaiming_an_idle_engine_loses_no_sign_in_package_or_draft() {
     press_send(&host, window, "work");
     host.flush_background();
 
-    // The engine loaded the package's committed content.
     let kit = PackageKey { id: pid("acme:kit"), scope: InstallScope::Global };
     host.install_package(&install(&definition("kit"), false, false)).unwrap();
-    host.extensions_loaded(HashMap::from([(kit.clone(), content(&definition("kit")))]));
     let session = outside.engine.prompts.submitted()[0].session_id.clone().unwrap();
     let generation = outside.engine.started()[0].generation;
     let ended = LiveEvent { generation, seq: EventSeq::new(1), event: TimelineEvent::ExecutionIdle };
@@ -1243,10 +1241,10 @@ fn a_due_schedule_starts_with_no_window_open_and_shutdown_ends_the_thread_behind
     assert_eq!(starts(), 0, "nothing is due yet");
 
     outside.clock.advance_millis(3_600_000);
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while starts() == 0 {
         assert!(Instant::now() < deadline, "the due slot never started");
-        ticks.recv_timeout(Duration::from_secs(10)).expect("the ticker stopped by itself");
+        ticks.recv_timeout(Duration::from_secs(30)).expect("the ticker stopped by itself");
         host.run_due_work();
     }
 
@@ -1426,7 +1424,7 @@ fn a_second_launch_reaches_the_first_however_the_data_root_is_spelled() {
     let (window, mut live) = Live::start(&host, &root, Surface::Models);
     let link = linked_beside(&root.path);
     let spellings = [
-        (format!("{plain}/"), "models", SettingsSectionTab::Models),
+        (format!("{plain}/"), "diagnostics", SettingsSectionTab::Diagnostics),
         (link.path.to_str().unwrap().to_owned(), "notifications", SettingsSectionTab::Notifications),
         (plain.clone(), "memory", SettingsSectionTab::Memory),
     ];

@@ -435,7 +435,7 @@ pub fn plain(chosen: usize, is_on: bool) -> Vec<Node> {
             children: vec![
                 Node::Switch {
                     key: "gallery/plain-switch",
-                    message: Message::SettingsAutoSaveLabel.key(),
+                    message: Message::SettingsReleaseNotes.key(),
                     on: is_on,
                     command: PRESS,
                 },

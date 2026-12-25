@@ -3,12 +3,18 @@
 use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
 
 use super::*;
+use crate::components::markdown::blocks_made;
 use crate::theme::Palette;
 
 const FILE: &str = "test/file";
 
+/// Reads the file as the host does, on another thread than the one that draws.
+fn read(words: &str) -> MarkdownFile {
+    std::thread::scope(|scope| scope.spawn(|| MarkdownFile::read(words)).join().unwrap())
+}
+
 fn file(words: &str) -> Runtime<Window> {
-    window(nodes![Markdown::new(FILE, words).file()])
+    window(nodes![Markdown::of_file(FILE, read(words))])
 }
 
 fn with_role(rt: &Runtime<Window>, role: &str) -> Vec<ElementInfo> {
@@ -138,7 +144,7 @@ fn a_note_is_read_without_its_mark_and_html_as_it_is_written() {
     for (number, address) in [(0, "https://example.com"), (1, "https://example.org")] {
         press_at(&mut rt, &format!("{FILE}:link{number}"));
         assert_eq!(sent(&mut rt), [choose(FILE, number)]);
-        assert_eq!(markdown_file_link(words, number).as_deref(), Some(address));
+        assert_eq!(MarkdownFile::read(words).link(number).as_deref(), Some(address));
     }
 }
 
@@ -148,6 +154,26 @@ fn a_long_file_is_shown_to_its_end_and_one_with_too_many_blocks_says_that_it_is_
     let long = format!("{}\n\n[末](https://example.org)", "字 ".repeat(40_000));
     let rt = file(&long);
     assert!(rt.find(&format!("{FILE}:link0")).is_some() && !cut(&rt));
-    assert_eq!(markdown_file_link(&long, 0).as_deref(), Some("https://example.org"));
+    assert_eq!(MarkdownFile::read(&long).link(0).as_deref(), Some("https://example.org"));
     assert!(cut(&file(&"段\n\n".repeat(2001))));
+}
+
+/// A file of some megabytes takes longer to read than a frame may take: that is done before, by whoever has the
+/// file, and no further than what is drawn.
+#[test]
+fn a_page_is_drawn_without_reading_its_file() {
+    let text = "# x\n\n".repeat(700_000);
+    let made = std::thread::scope(|scope| {
+        let reader = scope.spawn(|| {
+            drop(MarkdownFile::read(&text));
+            blocks_made()
+        });
+        reader.join().unwrap()
+    });
+    assert_eq!(made, 2000);
+    let before = blocks_made();
+    let mut rt = file(&text);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(blocks_made() - before, 0, "the thread that draws reads nothing");
+    assert!(with_role(&rt, "note").into_iter().any(|info| info.text.is_some()), "it says that there is more");
 }

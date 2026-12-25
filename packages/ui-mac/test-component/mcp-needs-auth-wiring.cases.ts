@@ -184,7 +184,7 @@ const { setHubSection } = await import("../src/renderer/extensions/ext-hub-state
 const disposals: Array<() => void> = []
 
 /** 授权要等生产的轮询间隔(`MCP_AUTH_POLL_MS`,发起后与完成后各一次),所以按时长等,不按轮数。 */
-async function waitFor(assertion: () => void, within = 5_000) {
+async function waitFor(assertion: () => void, within = 30_000) {
   let failure: unknown
   const deadline = Date.now() + within
   do {

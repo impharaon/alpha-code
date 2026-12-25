@@ -3,13 +3,13 @@ import { Client, InMemoryTransport } from "@modelcontextprotocol/client"
 import { mkdtemp, rm, mkdir, copyFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
-import { cachePath, publish, writeJson, digest, readPublished } from "../../resources/video-mcp/cache"
-import { callVideoTool } from "../../resources/video-mcp/tools"
-import { createVideoServer } from "../../resources/video-mcp/server"
-import { sourceOf } from "../../resources/video-mcp/source"
-import { preparedVideoPath } from "../../resources/video-mcp/prepare"
-import { transcriptRecipe } from "../../resources/video-mcp/transcript"
-import { fail, type VideoRuntime } from "../../resources/video-mcp/runtime"
+import { cachePath, publish, writeJson, digest, readPublished } from "../../../ext/resources/video-mcp/cache"
+import { callVideoTool } from "../../../ext/resources/video-mcp/tools"
+import { createVideoServer } from "../../../ext/resources/video-mcp/server"
+import { sourceOf } from "../../../ext/resources/video-mcp/source"
+import { preparedVideoPath } from "../../../ext/resources/video-mcp/prepare"
+import { transcriptRecipe } from "../../../ext/resources/video-mcp/transcript"
+import { fail, type VideoRuntime } from "../../../ext/resources/video-mcp/runtime"
 
 const root = await mkdtemp(path.join(tmpdir(), "video-tools-"))
 afterAll(() => rm(root, { recursive: true, force: true }))
@@ -122,13 +122,13 @@ test("understand's real MCP executor publishes its local prepared clip without a
 })
 
 test("site download keeps yt-dlp cache inside the trusted persistent root",async()=>{
- const {videoDownloadArgs}=await import("../../resources/video-mcp/download")
+ const {videoDownloadArgs}=await import("../../../ext/resources/video-mcp/download")
  const args=videoDownloadArgs("https://example.invalid/video",{ytdlp:"wheel",ejs:"ejs",node:"node",ffmpeg:"ffmpeg",directory:"output",proxy:"http://proxy.invalid",cacheRoot:root})
  expect(args.slice(args.indexOf("--cache-dir"),args.indexOf("--cache-dir")+2)).toEqual(["--cache-dir",path.join(root,"yt-dlp")])
 })
 
 test("site download prefers a codec supported by the pinned software decoder",async()=>{
- const {videoDownloadArgs}=await import("../../resources/video-mcp/download")
+ const {videoDownloadArgs}=await import("../../../ext/resources/video-mcp/download")
  const args=videoDownloadArgs("https://example.invalid/video",{ytdlp:"wheel",ejs:"ejs",node:"node",ffmpeg:"ffmpeg",directory:"output",proxy:"http://proxy.invalid",cacheRoot:root})
  expect(args.slice(args.indexOf("-S"),args.indexOf("-S")+2)).toEqual(["-S","vcodec:h264"])
 })

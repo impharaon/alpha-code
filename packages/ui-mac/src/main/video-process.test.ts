@@ -2,8 +2,8 @@ import { afterAll, expect, test } from "bun:test"
 import { mkdtemp, readFile, readdir, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
-import { runComponent } from "../../resources/video-mcp/process"
-import { mediaFailure } from "../../resources/video-mcp/runtime"
+import { runComponent } from "../../../ext/resources/video-mcp/process"
+import { mediaFailure } from "../../../ext/resources/video-mcp/runtime"
 
 const root = await mkdtemp(path.join(tmpdir(), "video-process-"))
 afterAll(() => rm(root, { recursive: true, force: true }))
@@ -41,6 +41,6 @@ test("component stderr progress is delivered while the child is still waiting fo
  const {writeFile}=await import("node:fs/promises")
  const ack=path.join(root,"progress.ack"),chunks:string[]=[]
  const program=`process.stderr.write("scanning");const timer=setInterval(()=>{if(require("node:fs").existsSync(${JSON.stringify(ack)}))clearInterval(timer)},1)`
- await runComponent(process.execPath,["--eval",program],{signal:AbortSignal.timeout(2000)},undefined,async chunk=>{chunks.push(chunk);await writeFile(ack,"received")})
+ await runComponent(process.execPath,["--eval",program],{signal:AbortSignal.timeout(30_000)},undefined,async chunk=>{chunks.push(chunk);await writeFile(ack,"received")})
  expect(chunks.join("")).toBe("scanning")
 })

@@ -20,6 +20,7 @@
 //! a recording.
 #![forbid(unsafe_code)]
 
+mod answer;
 mod content;
 mod convert;
 mod image;
@@ -31,12 +32,13 @@ mod read;
 mod service;
 mod sheet;
 
+pub use answer::{answer_block, answer_language};
 pub use content::{
     Carrier, ContentFacts, ContentKind, MediaFormat, OfficeFormat, PageFormat, RichBlockKind, classify, is_document,
     kind_of_extension, kind_of_media_type, opens_in_editor,
 };
 pub use convert::{ConversionError, ConvertedDocument, convert_office};
-pub use image::{ImageSummary, Picture, PictureJob, PictureState, decode_picture};
+pub use image::{ImageSummary, Picture, PictureJob, PictureState, decode_icon, decode_picture};
 pub use integrity::{
     ChunkProgress, ExpectedIntegrity, IntegrityStatus, IntegrityVerifier, MAX_PREVIEW_BYTES, VerifiedContent,
 };
@@ -289,6 +291,13 @@ pub enum Command {
         window: WindowId,
         shown: bool,
     },
+    /// Whether `window` is on the page of its preview now. When it goes to another page or chat, what is played
+    /// there ends and nothing is held of it; it is read again on the way back. Something over the page is
+    /// [`Command::ShowRegion`] alone.
+    ShowPage {
+        window: WindowId,
+        shown: bool,
+    },
     SetMinimized {
         window: WindowId,
         minimized: bool,
@@ -322,6 +331,7 @@ impl Command {
             | Self::CloseOverlay { window, .. }
             | Self::SetMode { window, .. }
             | Self::ShowRegion { window, .. }
+            | Self::ShowPage { window, .. }
             | Self::SetMinimized { window, .. }
             | Self::CloseWindow { window } => Some(*window),
         }

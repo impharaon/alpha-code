@@ -3,7 +3,7 @@
 import { readFile } from "node:fs/promises"
 import path from "node:path"
 import { z } from "zod"
-import { fileDigest } from "../resources/video-mcp/cache"
+import { fileDigest } from "../../ext/resources/video-mcp/cache"
 import { outputs } from "../../ext/host/video-mcp/contracts"
 
 const evidenceFile = z.strictObject({ path: z.string(), sha256: z.string().regex(/^[a-f0-9]{64}$/) })

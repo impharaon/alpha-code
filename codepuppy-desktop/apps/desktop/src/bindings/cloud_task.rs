@@ -28,6 +28,8 @@ pub(crate) struct Shown<'a> {
     pub(crate) stop: Stop,
     /// The page has more than one form.
     pub(crate) is_named: bool,
+    /// The page says itself what goes to the cloud.
+    pub(crate) is_told: bool,
 }
 
 /// What the work of `kind` is called; the platform may know more of them than this build.
@@ -201,7 +203,7 @@ pub(crate) fn view(shown: &Shown<'_>, catalog: &I18nCatalog) -> CloudTaskView {
     });
     CloudTaskView {
         name: shown.is_named.then(|| kind_name(Some(&form.kind)).into()),
-        sends: form.sends.clone(),
+        sends: if shown.is_told { Vec::new() } else { form.sends.clone() },
         fields: form.fields.iter().map(|own| field(own, page)).collect(),
         gate,
         account: told.map(account).unwrap_or_default(),

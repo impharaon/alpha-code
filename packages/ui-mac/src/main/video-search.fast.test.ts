@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { searchTranscript } from "../../resources/video-mcp/search"
+import { searchTranscript } from "../../../ext/resources/video-mcp/search"
 import type { TranscriptSegment } from "../../../ext/host/video-mcp/contracts"
 
 const segments: TranscriptSegment[] = ["before", "Ｕnique word", "after"].map((text, index) => ({ id: String(index), text, startMs: index * 1000, endMs: index * 1000 + 900, language: "en", speaker: null }))

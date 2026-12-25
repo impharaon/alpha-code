@@ -6,11 +6,11 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { existsSync, mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
-import { buildOfficeRuntime, createOfficeReaderSamples } from "../../scripts/build-office-runtime"
+import { buildOfficeRuntime, createOfficeReaderSamples } from "../../../ext/scripts/build-office-runtime"
 import { CODEPUPPY_OFFICE_PYTHON_SLOT, CODEPUPPY_OFFICE_SERVER_SLOT, WORKSPACE_MARKER, codepuppyOfficeInstallCommand, type CodePuppyOfficeFormat } from "../../../ext/host/shared/office-advisories"
 
 const darwin = process.platform === "darwin"
-const server = resolve(import.meta.dir, "../../resources/office-mcp/server.py")
+const server = resolve(import.meta.dir, "../../../ext/resources/office-mcp/server.py")
 /** 随包解释器;beforeAll 里由生产构建脚本给出。 */
 let python: string
 const enabledFormats = new Set(

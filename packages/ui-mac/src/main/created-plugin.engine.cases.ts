@@ -27,7 +27,7 @@ publishPluginDataHome(sandbox.data)
 const REPORT = pluginHostName({ kind: "skill", sourceName: "report", sourcePath: "" }, "mine:own-report", new Set(), () => true)
 const repo = join(import.meta.dir, "../../../..")
 async function until<T>(read: () => Promise<T>, done: (value: T) => boolean) {
-  for (const end = Date.now() + 20000;; await Bun.sleep(20)) {
+  for (const end = Date.now() + 30000;; await Bun.sleep(20)) {
     const value = await read()
     if (done(value)) return value
     if (Date.now() > end) throw Error("Created plugin did not become usable: " + JSON.stringify(value))

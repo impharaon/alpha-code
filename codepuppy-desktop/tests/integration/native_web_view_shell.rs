@@ -533,7 +533,15 @@ fn a_document(window: &Window) -> bool {
         seen = shows("what is no document is said", || window.page_has("workspace/preview-failed"));
         seen = seen && shows("and has no view", || !window.draws_in(REGION));
         open("film.mp4");
-        seen = seen && shows("the film is there", || window.draws_in(REGION) && !window.page_has(LAYING_OUT));
+        let is_there = || window.draws_in(REGION) && !window.page_has(LAYING_OUT);
+        seen = seen && shows("the film is there", is_there);
+        // It ends with its page and begins anew on the way back.
+        window.go(Surface::Account);
+        until("no player is left", || {
+            window.ask(|shell| shell.host().preview_pane(shell.window()).unwrap().native.placement.is_none())
+        });
+        window.go(Surface::Workspace);
+        seen = seen && shows("the film is there again", is_there);
         open("none.mp4");
         seen = seen && shows("what cannot be played is said", || window.page_has("workspace/preview-unsupported"));
     }

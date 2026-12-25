@@ -22,7 +22,7 @@ fn main() {
 #[cfg(target_os = "macos")]
 mod macos {
     use std::collections::{BTreeMap, BTreeSet};
-    use std::ffi::{CStr, c_char, c_int, c_void};
+    use std::ffi::{CStr, CString, c_char, c_int, c_void};
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::path::{Path, PathBuf};
@@ -292,6 +292,30 @@ mod macos {
                 let proxies: *mut AnyObject = msg_send![store, proxyConfigurations];
                 let count: usize = msg_send![proxies, count];
                 count == 1 && !nw_proxy_config_get_failover_allowed(msg_send![proxies, firstObject])
+            })
+        }
+
+        /// Has the page in it run `script`, as if the user had done that. A page of this test says what became of
+        /// it in its title.
+        fn runs(self, script: &str) {
+            let script = CString::new(script).unwrap();
+            on_main(move || unsafe {
+                let views: *mut AnyObject = msg_send![self.0 as *mut AnyObject, subviews];
+                let view: *mut AnyObject = msg_send![views, firstObject];
+                let text: *mut AnyObject =
+                    msg_send![objc_getClass(c"NSString".as_ptr()), stringWithUTF8String: script.as_ptr()];
+                let nothing: *mut AnyObject = std::ptr::null_mut();
+                let (): () = msg_send![view, evaluateJavaScript: text, completionHandler: nothing];
+            });
+        }
+
+        fn title(self) -> String {
+            on_main(move || unsafe {
+                let views: *mut AnyObject = msg_send![self.0 as *mut AnyObject, subviews];
+                let view: *mut AnyObject = msg_send![views, firstObject];
+                let title: *mut AnyObject = msg_send![view, title];
+                let title: *const c_char = msg_send![title, UTF8String];
+                CStr::from_ptr(title).to_string_lossy().into_owned()
             })
         }
 
@@ -1049,6 +1073,14 @@ mod macos {
 
     /// What the application makes no pixels of itself is shown by its own page: a drawing whose script never
     /// runs, a picture that moves, a film and a recording. One the system cannot play is said.
+    /// Presses the button of the player and says so once its time goes on.
+    const PLAYS: &str = "(() => {
+        const media = document.querySelector('audio, video');
+        document.title = 'it stands';
+        media.addEventListener('timeupdate', () => { if (media.currentTime > 0) document.title = 'it plays' });
+        document.querySelector('.bar button').click();
+    })()";
+
     fn recordings(desk: &Desk) {
         let site = Site::start(|_| String::new());
         let host = Host::new(desk, "recordings", None);
@@ -1086,6 +1118,11 @@ mod macos {
                 until(|| desk.width_of(GREEN) > 100).expect("the drawing is there");
             }
             assert_eq!(host.heard.not_laid_out.lock().unwrap().len(), 0, "{format:?}");
+            if matches!(format, MediaFormat::Mp4 | MediaFormat::Wav) {
+                host.container.runs(PLAYS);
+                let title = || host.container.title();
+                until(|| title() == "it plays").unwrap_or_else(|| panic!("{format:?} is {:?}", title()));
+            }
             let processes = BTreeSet::from_iter(host.container.process());
             host.carrier.close(view).unwrap();
             host.is_closed(&processes);

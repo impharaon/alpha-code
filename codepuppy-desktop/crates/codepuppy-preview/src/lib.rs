@@ -289,6 +289,13 @@ pub enum Command {
         window: WindowId,
         shown: bool,
     },
+    /// Whether `window` is on the page of its preview now. When it goes to another page or chat, what is played
+    /// there ends and nothing is held of it; it is read again on the way back. Something over the page is
+    /// [`Command::ShowRegion`] alone.
+    ShowPage {
+        window: WindowId,
+        shown: bool,
+    },
     SetMinimized {
         window: WindowId,
         minimized: bool,
@@ -322,6 +329,7 @@ impl Command {
             | Self::CloseOverlay { window, .. }
             | Self::SetMode { window, .. }
             | Self::ShowRegion { window, .. }
+            | Self::ShowPage { window, .. }
             | Self::SetMinimized { window, .. }
             | Self::CloseWindow { window } => Some(*window),
         }

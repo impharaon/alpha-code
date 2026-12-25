@@ -1204,8 +1204,12 @@ impl HostCore {
     /// Tells the preview pane of `window` whether the window draws the region of its native view now, not
     /// on another page, under a menu, nor while the file is edited in its place, and where that is.
     fn follow_region(&mut self, window: WindowId) {
+        let is_there = self.rail_page(window) == Some(WorkspaceTab::Preview);
+        if self.workspace.previews.service.page_is_shown(window) == Some(!is_there) {
+            self.preview(codepuppy_preview::Command::ShowPage { window, shown: is_there }).ok();
+        }
         let is_covered = self.windows.get(&window).is_none_or(|state| state.parts.workspace().is_covered);
-        let is_on_page = self.rail_page(window) == Some(WorkspaceTab::Preview) && !is_covered;
+        let is_on_page = is_there && !is_covered;
         let file = self.file_shown_in(window).filter(|_| is_on_page);
         let is_edited =
             file.is_some_and(|key| self.workspace.service.with_work(window, |work| work.drafts.contains_key(&key)));
@@ -1292,8 +1296,13 @@ impl HostCore {
     ) {
         let Some(current) = self.windows.get(&window).map(|state| state.chat.clone()) else { return };
         if current.as_ref().is_some_and(|chat| chat.workspace == workspace) {
+            let is_left = current.as_ref().is_some_and(|chat| chat.session != session);
             if let Some(state) = self.windows.get_mut(&window) {
                 state.chat = Some(ChatSlot { workspace, directory, session });
+            }
+            if is_left {
+                // What was played beside the chat ends with it; its file is there again with the next poll.
+                self.preview(codepuppy_preview::Command::ShowPage { window, shown: false }).ok();
             }
             self.show_unsent(window);
             return;
@@ -4369,13 +4378,16 @@ mod tests {
         shown: Mutex<Option<codepuppy_preview::PageZoom>>,
         ended: Mutex<Vec<(WindowId, Sha256Digest, bool)>>,
         opens_none: AtomicBool,
+        /// How often there was no view any more.
+        closed: AtomicUsize,
     }
 
     impl PreviewViewsPort for SilentViews {
         fn serve_documents(&self, _: Arc<dyn PreviewDocumentSource>) {}
 
         fn laid_out_formats(&self) -> Vec<codepuppy_preview::PageFormat> {
-            vec![codepuppy_preview::PageFormat::Office(codepuppy_preview::OfficeFormat::Docx)]
+            use codepuppy_preview::{MediaFormat, OfficeFormat, PageFormat};
+            vec![PageFormat::Office(OfficeFormat::Docx), PageFormat::Media(MediaFormat::Mp4)]
         }
 
         fn layouts_ended(&self) -> Vec<(WindowId, Sha256Digest, bool)> {
@@ -4384,7 +4396,11 @@ mod tests {
 
         fn follow_panes(&self, panes: &codepuppy_preview::Snapshot) -> Vec<(WindowId, WebSurfaceError)> {
             let placed = panes.panes.iter().find_map(|pane| Some((pane.window, pane.native.placement.as_ref()?)));
-            *self.shown.lock().unwrap() = placed.as_ref().map(|(_, native)| native.zoom);
+            let was =
+                std::mem::replace(&mut *self.shown.lock().unwrap(), placed.as_ref().map(|(_, native)| native.zoom));
+            if was.is_some() && placed.is_none() {
+                self.closed.fetch_add(1, Ordering::SeqCst);
+            }
             let fails = self.opens_none.load(Ordering::SeqCst);
             let failure = WebSurfaceError::Backend(codepuppy_platform::web_surface::BackendOperation::Create);
             placed.into_iter().filter(|_| fails).map(|(window, _)| (window, failure.clone())).collect()
@@ -4458,6 +4474,53 @@ mod tests {
         // What the views do not lay out at all is read as text without a word about it.
         open(&mut rt, "openpyxl.xlsx");
         assert!(rt.find("workspace/preview-pages").is_some() && !stands_in(&rt));
+    }
+
+    /// A film is over once its page or its chat is left, and nothing of it is held. It is there again where the
+    /// window comes back to it. What hangs over it, and a chat that begins, leave it alone.
+    #[test]
+    fn a_film_is_over_when_its_page_or_its_chat_is_left() {
+        let folder = Folder::new("film", &[("notes.md", "# notes")]);
+        let film = include_bytes!("../../../../tests/samples/platform-sample.mp4");
+        std::fs::write(folder.0.join("film.mp4"), film).unwrap();
+        let digest = Sha256Digest::hash_bytes(film);
+        let views = Arc::new(SilentViews::default());
+        let ours = Arc::clone(&views);
+        let host = real_host(Some(&folder), |environment| {
+            environment.preview_views = Some(ours);
+            environment.preview_reader = Some(Arc::new(codepuppy_platform::PlatformPreviewReader::default()));
+        });
+        let shell = host.open_window(Surface::Workspace);
+        let window = shell.window();
+        let mut rt = shell.headless((1280.0, 1000.0), Env::new(false, 2.0));
+        draw(&mut rt);
+        open_row(&mut rt, window, "film.mp4");
+        let seen = |rt: &mut Runtime<WindowShell>| {
+            // It is read and has its place after the first of them.
+            (0..3).for_each(|_| draw(rt));
+            let is_shown = views.shown.lock().unwrap().is_some();
+            (is_shown, host.preview_document(&digest).is_some(), views.closed.load(Ordering::SeqCst))
+        };
+        assert_eq!(seen(&mut rt), (true, true, 0));
+        for is_covered in [true, false] {
+            host.core.borrow_mut().cover_page(window, is_covered);
+            assert_eq!(seen(&mut rt), (true, true, 0), "covered: {is_covered}");
+        }
+        host.core.borrow_mut().chat_becomes(window, Some(SessionId::new("ses_1").unwrap()));
+        assert_eq!(seen(&mut rt), (true, true, 0), "the chat beside it has begun");
+
+        press(&mut rt, WorkspaceTab::Files.key());
+        assert_eq!(seen(&mut rt), (false, false, 1), "another page of the rail");
+        press(&mut rt, WorkspaceTab::Preview.key());
+        assert_eq!(seen(&mut rt), (true, true, 1));
+        host.set_surface(window, Surface::Account);
+        assert_eq!(seen(&mut rt), (false, false, 2), "another page of the window");
+        host.set_surface(window, Surface::Workspace);
+        assert_eq!(seen(&mut rt), (true, true, 2));
+        host.open_chat_session(window, Some(SessionId::new("ses_2").unwrap())).ok();
+        assert_eq!(seen(&mut rt), (true, true, 3), "another chat of the folder: it begins anew");
+        host.close_window(window);
+        assert_eq!(host.preview_document(&digest), None);
     }
 
     fn ready_document(body: PreviewBodyView) -> PreviewPaneState {

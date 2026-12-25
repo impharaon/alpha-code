@@ -12,7 +12,7 @@ use codepuppy_session::composer::{Asked, FolderOffers};
 use codepuppy_session::record::RecordFormat;
 use codepuppy_session::timeline::{ExecutionStatus, TimelineEvent};
 use codepuppy_session::{
-    Elicitation, ElicitationEdit, ElicitationReply, ElicitationVerdict, FileRefusal, RefusedFile, StartedChat,
+    Elicitation, ElicitationEdit, ElicitationReply, ElicitationVerdict, FileRefusal, RefusedFile, SendNow, StartedChat,
     SubmissionRecord, UnsentTexts, classify_attachment,
 };
 use codepuppy_ui::Message;
@@ -308,6 +308,11 @@ impl ConversationScope {
             // Progress of a transcript no draft holds any more changes nothing.
             self.session.apply(codepuppy_session::Command::TranscriptProgress { prefetch: key.clone(), state }).ok();
         }
+        if let EngineControl::SendNow(request) = &control {
+            let answered = codepuppy_session::Command::SendNowAnswered { request: request.clone(), result };
+            // Hearing back cannot fail.
+            self.session.apply(answered).ok();
+        }
         self.controls.push((control, result));
     }
 
@@ -323,7 +328,7 @@ impl ConversationScope {
             Err(_),
             EngineControl::Interrupt { session, .. }
             | EngineControl::StopCommand { session, .. }
-            | EngineControl::SetDelivery { session, .. }
+            | EngineControl::SendNow(SendNow { session, .. })
             | EngineControl::CancelQueued { session, .. }
             | EngineControl::Revert { session, .. }
             | EngineControl::Unrevert { session },
@@ -732,6 +737,7 @@ impl HostCore {
     /// blind.
     pub(super) fn drain_session_effects(&mut self, window: Option<WindowId>) -> Result<(), HostError> {
         self.follow_started_chats();
+        self.look_for_lost();
         let effects = self.conversation.session.take_effects();
         let sent = approval_desk::controls_of(effects).into_iter().map(|control| self.send_control(window, control));
         sent.fold(Ok(()), Result::and)
@@ -1000,6 +1006,18 @@ impl HostCore {
         }
         props.choosing_tier = part.choosing_tier;
         props.os_sandbox = codepuppy_platform::host_target() == codepuppy_platform::HostTarget::MacOs;
+        if let (Some(card), Some(asked)) = (props.approval.as_mut(), approval)
+            && !asked.installs.is_empty()
+        {
+            // What is allowed: which folder is written, and by whom.
+            let catalog = codepuppy_ui::I18nCatalog::new(self.kernel.locale);
+            let goes = asked.installs.iter().map(|to| {
+                let folder = to.folder.display().to_string();
+                catalog.install_goes_to(to.manager, &to.packages, &folder, to.is_theirs)
+            });
+            let lines: Vec<_> = [card.scope_detail.clone()].into_iter().chain(goes).collect();
+            card.scope_detail = lines.join("\n").trim().to_owned();
+        }
         if let Some(card) = props.approval.as_mut()
             && approval.is_some_and(|asked| matches!(asked.facts.action, ApprovalAction::ComputerUse { .. }))
         {
@@ -1197,7 +1215,7 @@ fn control_job(engine: Arc<LazyEngine>, window: Option<WindowId>, control: Engin
             (LaneName::Prompt, false)
         }
         EngineControl::Interrupt { .. } | EngineControl::StopCommand { .. } => (LaneName::Control, true),
-        EngineControl::SetDelivery { .. } | EngineControl::CancelQueued { .. } => (LaneName::Control, false),
+        EngineControl::SendNow(_) | EngineControl::CancelQueued { .. } => (LaneName::Control, false),
         // They may start the engine first, which no stop waits for.
         EngineControl::Rename { .. } | EngineControl::Delete { .. } => (LaneName::Engine, false),
     };
@@ -1312,10 +1330,10 @@ impl DesktopHost {
             }
             ConversationAction::SteerQueued(item) => {
                 let mut core = self.core.borrow_mut();
-                let session = core.chat_session(window).ok_or(HostError::NoChatSession)?;
+                let key = core.draft_key(window).ok_or(HostError::NoChatSession)?;
                 core.control_ready(false)?;
                 core.kernel.redraw();
-                core.conversation.session.apply(codepuppy_session::Command::RequestSteer { session, item })?;
+                core.conversation.session.apply(codepuppy_session::Command::SendNow { key, item })?;
                 return core.drain_session_effects(Some(window));
             }
             ConversationAction::CancelQueued(item) => {
@@ -1425,7 +1443,9 @@ impl DesktopHost {
         let is_running =
             |session| core.conversation.snapshot().timeline(session).is_some_and(SessionTimeline::is_running);
         let stops = key.session.as_ref().is_some_and(is_running);
-        let Some(control) = core.conversation.session.edit_message(&key, message) else { return Ok(()) };
+        let folder = core.chat_folder(window).cloned().ok_or(HostError::NoWorkspace)?;
+        let address = |path: &str| conversation_binding::address_in(&folder, path);
+        let Some(control) = core.conversation.session.edit_message(&key, message, address) else { return Ok(()) };
         // What a command would still say has no place after a message that is taken back. Where it cannot be stopped
         // the edit is refused for the same reason.
         core.stop_call(window).ok();

@@ -103,8 +103,8 @@ pub struct HostSeams {
 
 impl HostSeams {
     /// The seams of this computer: its key store (the macOS keychain, DPAPI on Windows), its
-    /// browser and its network. Nothing is opened yet. Process endpoint pins come from
-    /// `read_variable`.
+    /// browser and its network. Nothing is opened yet. Process endpoint pins and the keys the user has in the
+    /// environment come from `read_variable`.
     pub fn system(
         layout: &DataRootLayout,
         engine: Arc<dyn EngineActivatorPort>,
@@ -814,13 +814,6 @@ pub fn production_ports(
     let fence = ProxyFence { account_epoch: FIRST_EPOCH, engine_generation: FIRST_GENERATION };
     let proxy = Arc::new(EgressProxyHost::new(Box::new(OsSecretSource), fence));
     let egress = Arc::new(EngineEgress::new(proxy, egress_listener));
-    if let Some(desk) = egress.desk() {
-        desk.send_engines_to(Arc::new(EngineDestinations {
-            account: Arc::clone(&link),
-            custom_providers: composition.custom_providers.clone(),
-            extensions: composition.runtime_snapshot.clone(),
-        }));
-    }
     let engine = engine.map(|activator| {
         activator.leave_through(Arc::clone(&egress));
         activator.call_models_as(Arc::clone(&link));
@@ -857,6 +850,13 @@ pub fn production_ports(
     let connectors = engine.clone().map(|engine| {
         Arc::new(EngineConnectors::new(engine, Arc::clone(&browser), composition.runtime_snapshot.clone()))
     });
+    if let Some(desk) = egress.desk() {
+        desk.send_engines_to(Arc::new(EngineDestinations {
+            account: Arc::clone(&link),
+            custom_providers: composition.custom_providers.clone(),
+            connectors: connectors.as_ref().map(Arc::downgrade).unwrap_or_default(),
+        }));
+    }
     let customization = CustomizationServices {
         http,
         catalog: web.and_then(|origin| {

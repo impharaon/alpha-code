@@ -990,17 +990,27 @@ fn the_previewed_file_is_edited_line_by_line_and_saved_or_given_up() {
         changed: true,
         saving: false,
         problem: None,
-        diff: vec![
-            DiffLineView { kind: DiffLineKind::Removed, text: String::from("three") },
-            DiffLineView { kind: DiffLineKind::Added, text: String::from("3") },
-        ],
+        diff: vec![UnifiedDiffHunkView {
+            header: String::from("@@ -4 +4 @@"),
+            lines: vec![
+                DiffLineView { kind: DiffLineKind::Removed, text: String::from("three") },
+                DiffLineView { kind: DiffLineKind::Added, text: String::from("3") },
+            ],
+        }],
+        incomparable: false,
     };
     let edited = ViewProps { typed: String::from("3"), draft: Some(draft.clone()), ..shown };
     let mut rt = runtime(view(&edited), Locale::ZhCn);
     assert!(!has(&rt, "workspace/preview-text"));
     assert_eq!(a11y(&rt, FOLDER_INPUT_KEY).label(), Some("编辑文件"));
-    let code = rt.elements().into_iter().find(|info| info.key.as_deref() == Some("workspace/draft-diff"));
-    assert_eq!(code.unwrap().text.as_deref(), Some("-three\n+3"));
+    let line = |kind, text: &str| DiffRow::Line(DiffLine { kind, number: Some(4), text: Arc::from(text) });
+    let diff = [
+        DiffRow::Fold { count: 3, opens: false },
+        line(DiffLineTint::Removed, "three"),
+        line(DiffLineTint::Added, "3"),
+    ];
+    assert!(matches!(view(&edited).find(DRAFT_DIFF_KEY), Some(Node::Diff { rows, .. }) if rows[..] == diff));
+    assert!(rt.elements().iter().any(|info| info.text.as_deref() == Some("three")));
 
     let expected = [
         ("… −2", FeatureAction::ListLines { from: 0 }),

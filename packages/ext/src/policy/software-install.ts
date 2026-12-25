@@ -10,7 +10,7 @@
 // (`bash -c "…"`, `eval "…"`) is scanned the same way and judged by the same rules.
 import { ShellScan } from "../../../core/src/shell/scan"
 import { addonCommandText } from "../../host/shared/extension-runtime-snapshot"
-import { isGlobalPackageInstall, programIndex, staticWord } from "../../host/shared/software-install-command"
+import { isGlobalPackageInstall, isSameInstall, programIndex, staticWord } from "../../host/shared/software-install-command"
 
 type Command = { resource: string; words: string[] }
 
@@ -131,11 +131,28 @@ export function isSoftwareInstall(resources: readonly string[]): boolean {
  */
 export function approvedInstallCommands(resources: readonly string[], addons: ReadonlyMap<string, string>): string[][] {
   return resources.flatMap((resource) => {
-    if (!addons.has(resource) && !isSoftwareInstall([resource])) return []
-    const scanned = ShellScan.scan(resource, "bash")
-    const words = scanned.kind === "scanned" && scanned.commands.length === 1 ? scanned.commands[0]!.rawWords.map(staticWord) : undefined
-    return words?.every((word): word is string => word !== undefined) && words.length ? [words] : []
+    if (!installsHere(resource, addons)) return []
+    const words = staticWords(resource)
+    return words ? [words] : []
   })
+}
+
+/** Whether this command by itself is what asks: a software install, or a connector's declared add-on command. */
+export function installsHere(resource: string, addons: ReadonlyMap<string, string>): boolean {
+  return addons.has(resource) || isSoftwareInstall([resource])
+}
+
+/** The words of a single command, when each means what it says. */
+function staticWords(resource: string): string[] | undefined {
+  const scanned = ShellScan.scan(resource, "bash")
+  const words = scanned.kind === "scanned" && scanned.commands.length === 1 ? scanned.commands[0]!.rawWords.map(staticWord) : undefined
+  return words?.length && words.every((word): word is string => word !== undefined) ? words : undefined
+}
+
+/** Whether `resource` is the install `allowed` names, in another spelling of it (`npm i -g x`, `npm install --global x`). */
+export function sameInstall(allowed: string, resource: string): boolean {
+  const [one, other] = [staticWords(allowed), staticWords(resource)]
+  return one !== undefined && other !== undefined && isSameInstall(one, other)
 }
 
 /**

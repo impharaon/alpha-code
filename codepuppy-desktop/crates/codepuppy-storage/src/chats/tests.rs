@@ -121,7 +121,7 @@ fn a_copy_that_is_not_whole_is_not_kept_and_replaces_nothing() {
     bytes[middle..middle + 20_000].fill(0xAB);
     fs::write(&database.database, bytes).unwrap();
     assert_eq!(database.standing(Some(&known(&["1"]))), ChatsStanding::Usable, "its beginning can be read");
-    assert_eq!(database.export(&target), Err(ChatsError::NotWhole));
+    assert_eq!(database.export(&target, true), Err(ChatsError::NotWhole));
     assert_eq!(database.back_up(at(0)), Err(ChatsError::NotWhole));
     assert_eq!(
         (fs::read_to_string(&target).unwrap().as_str(), names(database.backups()).len()),
@@ -141,10 +141,19 @@ fn a_copy_that_is_not_whole_is_not_kept_and_replaces_nothing() {
 
     let (_root, database, _) = chats("chats-export", &["1"]);
     fs::write(&target, "what the user has there").unwrap();
-    database.export(&target).unwrap();
+    database.export(&target, true).unwrap();
     assert_eq!(sessions(&target), ["ses_a"]);
+    // Another program was faster at a place that was free, and one beside it is nothing of this copy.
+    fs::write(&target, "theirs").unwrap();
+    fs::write(root.0.join("mine.db.tmp"), "theirs too").unwrap();
+    assert_eq!(database.export(&target, false), Err(ChatsError::Taken));
+    let read = |name: &str| fs::read_to_string(root.0.join(name)).unwrap();
+    assert_eq!((read("mine.db"), read("mine.db.tmp")), ("theirs".into(), "theirs too".into()));
+    fs::remove_file(&target).unwrap();
+    database.export(&target, false).unwrap();
+    assert_eq!((sessions(&target), names(&root.0).len()), (vec![String::from("ses_a")], 4), "nothing else is left");
     fs::remove_file(&database.database).unwrap();
-    assert_eq!(database.export(&target), Err(ChatsError::Nothing));
+    assert_eq!(database.export(&target, true), Err(ChatsError::Nothing));
 }
 
 /// What the engine wrote after the copy stands in the log beside it and must not come back into the copy.

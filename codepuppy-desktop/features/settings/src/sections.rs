@@ -18,7 +18,7 @@ mod runtimes;
 mod shortcuts;
 mod tools;
 
-pub use diagnostics::{EndpointKind, ProblemView, StartedView};
+pub use diagnostics::{ProblemView, StartedView};
 pub use general::GeneralToggle;
 pub(crate) use general::{FOLLOWUP_KEY, FONT_SIZE_KEY, LANGUAGE_KEY, OPEN_FILES_WITH_KEY};
 pub use memory::MEMORY_MAX_ITEMS;
@@ -27,7 +27,7 @@ pub use runtimes::VersionView;
 pub(crate) use shortcuts::listed_commands;
 pub use shortcuts::{ShortcutProblem, ShortcutRecording, shortcut_field_key, shortcut_taken_by};
 pub(crate) use tools::FOLDER_RULE;
-pub use tools::{NO_OS_SANDBOX, SAVED_RULES};
+pub use tools::{CAPABILITY_CLASHES, NO_OS_SANDBOX, SAVED_RULES};
 
 use codepuppy_ui::{Message, Node, UiIntent};
 

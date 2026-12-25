@@ -42,29 +42,40 @@ pub const COMMAND_KEY: u64 = 1 << 20;
 /// `one_pixel` its windows have one pixel to a point on every display: the system draws a program that says
 /// it knows no other scale that way, and enlarges what it drew.
 pub fn program(home: &Path, one_pixel: bool) -> Command {
+    make_driver(home);
+    let own = std::env::current_exe().unwrap();
+    let program = if one_pixel { one_pixel_bundle(home, &own) } else { own };
+    driven(home, "driver", program)
+}
+
+/// Makes the driver in `home`.
+pub fn make_driver(home: &Path) {
     let source = home.join("window-driver.m");
     std::fs::write(&source, DRIVER).unwrap();
     let made = Command::new("/usr/bin/clang")
         .args(["-dynamiclib", "-fobjc-arc", "-O1", "-Wall", "-Werror"])
         .args(["-framework", "AppKit", "-framework", "ApplicationServices", "-framework", "Security"])
-        .args(["-framework", "Metal", "-framework", "QuartzCore", "-o"])
+        .args(["-framework", "Metal", "-framework", "QuartzCore", "-framework", "CoreAudio"])
+        .args(["-framework", "UserNotifications", "-o"])
         .args([&home.join(LIBRARY), &source])
         .output()
         .unwrap();
     assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
-    let own = std::env::current_exe().unwrap();
-    driven(home, "driver", if one_pixel { one_pixel_bundle(home, &own) } else { own })
 }
 
 /// `program` with the driver that lies in `home` in it, which listens at `socket` there.
-fn driven(home: &Path, socket: &str, program: PathBuf) -> Command {
+pub fn driven(home: &Path, socket: &str, program: PathBuf) -> Command {
     let mut program = Command::new(program);
-    program.env("DYLD_INSERT_LIBRARIES", home.join(LIBRARY));
-    program.env(SOCKET, home.join(socket)).env("RUNE_OPEN_INACTIVE", "1");
+    program.envs(driver_at(home, socket)).env("RUNE_OPEN_INACTIVE", "1");
     for own in ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "OPENCODE_TEST_HOME"] {
         program.env(own, home.join(own));
     }
     program
+}
+
+/// The variables that put the driver of `home` into a program and have it listen at `socket` there.
+pub fn driver_at(home: &Path, socket: &str) -> [(&'static str, PathBuf); 2] {
+    [("DYLD_INSERT_LIBRARIES", home.join(LIBRARY)), (SOCKET, home.join(socket))]
 }
 
 /// The same program beside this one, in the same home.
@@ -74,18 +85,26 @@ pub fn another(home: &Path) -> Command {
 
 /// The program `own` in a bundle that says it draws one pixel to a point.
 fn one_pixel_bundle(home: &Path, own: &Path) -> PathBuf {
-    let contents = home.join("OnScreen.app/Contents");
+    let app = home.join("OnScreen.app");
+    bundle(&app, own, "com.tide.codepuppy.on-screen-check", "<key>NSHighResolutionCapable</key><false/>")
+}
+
+/// The program `own` as the application `identifier` at `app`, with no Dock icon and what `more` says of it.
+pub fn bundle(app: &Path, own: &Path, identifier: &str, more: &str) -> PathBuf {
+    let contents = app.join("Contents");
     std::fs::create_dir_all(contents.join("MacOS")).unwrap();
-    let list = r#"<?xml version="1.0" encoding="UTF-8"?>
+    let list = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>CFBundleExecutable</key><string>on-screen</string>
-<key>CFBundleIdentifier</key><string>com.tide.codepuppy.on-screen-check</string>
+<key>CFBundleIdentifier</key><string>{identifier}</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>LSUIElement</key><true/>
-<key>NSHighResolutionCapable</key><false/>
+{more}
 </dict></plist>
-"#;
+"#
+    );
     std::fs::write(contents.join("Info.plist"), list).unwrap();
     let program = contents.join("MacOS/on-screen");
     std::fs::copy(own, &program).unwrap();
@@ -121,7 +140,22 @@ pub fn verdict() -> &'static str {
 impl Screen {
     pub fn reach() -> Self {
         let socket = std::env::var_os(SOCKET).expect("the driver was loaded into this program");
-        let stream = UnixStream::connect(socket).expect("the driver listens");
+        Self::of(UnixStream::connect(socket).expect("the driver listens"))
+    }
+
+    /// The driver of another program, which listens at `socket` in `home` as soon as that one runs.
+    pub fn of_another(home: &Path, socket: &str) -> Self {
+        let deadline = Instant::now() + 3 * PATIENCE;
+        loop {
+            match UnixStream::connect(home.join(socket)) {
+                Ok(stream) => return Self::of(stream),
+                Err(error) => assert!(Instant::now() < deadline, "{socket} does not listen: {error}"),
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn of(stream: UnixStream) -> Self {
         Self(Arc::new(Mutex::new(BufReader::new(stream))))
     }
 
@@ -151,7 +185,7 @@ impl Screen {
         assert_eq!(facts["activations"], json!(0), "{facts}");
     }
 
-    fn facts(&self) -> Value {
+    pub fn facts(&self) -> Value {
         self.ask("facts", json!({}))
     }
 
@@ -182,6 +216,18 @@ impl Screen {
             .collect();
         shown.sort_by_key(|window| window.number);
         shown
+    }
+
+    /// The first window of the program once it is open, wherever that is: nobody has to see it.
+    pub fn first_window(&self) -> Shown {
+        let deadline = Instant::now() + 3 * PATIENCE;
+        loop {
+            if let Some(first) = self.windows().into_iter().next() {
+                return first;
+            }
+            assert!(Instant::now() < deadline, "no window opened");
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// Presses the middle of what is to be seen of `element` in `window`, with the mouse.

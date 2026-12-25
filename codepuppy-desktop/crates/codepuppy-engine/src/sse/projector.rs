@@ -48,6 +48,8 @@ struct SessionState {
     shells: BTreeMap<String, String>,
     /// Assistant messages showing an error, which a retried step takes back.
     failed: BTreeSet<String>,
+    /// Its own: every session numbers its calls as its model does.
+    displays: ToolDisplays,
 }
 
 /// The one projection of a connection's events.
@@ -60,7 +62,6 @@ pub(crate) struct EventProjector {
     sessions: BTreeMap<String, SessionState>,
     /// Every session this engine was seen to have, deleted ones included.
     seen: BTreeSet<SessionId>,
-    displays: ToolDisplays,
     /// The session each waiting approval belongs to; a reply must name both.
     approvals: BTreeMap<ApprovalRequestId, SessionId>,
     /// The folder each waiting question that belongs to no session was asked in, as the engine names it; an
@@ -97,7 +98,6 @@ impl EventProjector {
             seq: 0,
             sessions: BTreeMap::new(),
             seen: BTreeSet::new(),
-            displays: ToolDisplays::default(),
             approvals: BTreeMap::new(),
             elicitations: BTreeMap::new(),
         }
@@ -108,8 +108,9 @@ impl EventProjector {
         EventSeq::new(self.seq)
     }
 
-    pub const fn displays(&self) -> &ToolDisplays {
-        &self.displays
+    /// Whose tool each running call of `session` is.
+    pub fn displays(&self, session: &SessionId) -> ToolDisplays {
+        self.sessions.get(session.as_str()).map(|state| state.displays.clone()).unwrap_or_default()
     }
 
     /// Whether the engine had this session once, so its absence means it was deleted.
@@ -260,7 +261,7 @@ impl EventProjector {
             "inbox.delivered" => {
                 let Some(id) = text(data, "inboxID") else { return Vec::new() };
                 if let Some(item) = state.inbox.remove(id) {
-                    state.deliver(id, &item, &self.displays)
+                    state.deliver(id, &item)
                 } else {
                     // Queued before this connection saw it: only the history has its content.
                     notifications.push(history_required());
@@ -294,7 +295,7 @@ impl EventProjector {
                 self.sessions.remove(session.as_str());
                 return vec![EngineLiveNotification::ChatGone { session: session.clone(), is_deleted: true }];
             }
-            _ => state.apply(kind, event, data, &mut self.displays),
+            _ => state.apply(kind, event, data),
         };
         if events.is_empty() && notifications.is_empty() {
             return notifications;
@@ -321,18 +322,18 @@ fn inbox_event(id: &str, event: impl FnOnce(InboxItemId) -> InboxEvent) -> Optio
 
 impl SessionState {
     /// A queued item became a message, or did its work without one.
-    fn deliver(&mut self, id: &str, item: &Value, displays: &ToolDisplays) -> Vec<TimelineEvent> {
+    fn deliver(&mut self, id: &str, item: &Value) -> Vec<TimelineEvent> {
         let mut events = Vec::new();
         if let Some(message) = delivered_message(id, item) {
-            events.extend(self.prompt_message(id, &message, displays));
+            events.extend(self.prompt_message(id, &message));
         }
         events.extend(inbox_event(id, |id| InboxEvent::Delivered { id }));
         events
     }
 
     /// A prompt in the timeline. The first one of a turn names the turn that runs.
-    fn prompt_message(&mut self, id: &str, message: &Value, displays: &ToolDisplays) -> Vec<TimelineEvent> {
-        let projected = project_message(message, None, displays);
+    fn prompt_message(&mut self, id: &str, message: &Value) -> Vec<TimelineEvent> {
+        let projected = project_message(message, None, &self.displays);
         if projected.is_empty() {
             return Vec::new();
         }
@@ -347,24 +348,18 @@ impl SessionState {
     }
 
     /// The card of a call once its provenance is known; the first one shown is final.
-    fn tool(&self, data: &Value, call: &str, status: ToolCallStatus, displays: &ToolDisplays) -> Option<TimelineEvent> {
+    fn tool(&self, data: &Value, call: &str, status: ToolCallStatus) -> Option<TimelineEvent> {
         let tool = self.tools.get(call)?;
-        let payload = tool_payload(&tool.name, displays.get(call), Some(&tool.input), status, data.get("error"))?;
+        let payload = tool_payload(&tool.name, self.displays.get(call), Some(&tool.input), status, data.get("error"))?;
         upsert(text(data, "assistantMessageID")?, tool_part_id(call), payload)
     }
 
-    fn apply(&mut self, kind: &str, event: &Value, data: &Value, displays: &mut ToolDisplays) -> Vec<TimelineEvent> {
-        self.apply_one(kind, event, data, displays).unwrap_or_default()
+    fn apply(&mut self, kind: &str, event: &Value, data: &Value) -> Vec<TimelineEvent> {
+        self.apply_one(kind, event, data).unwrap_or_default()
     }
 
     /// `None` for an event that lacks what it needs.
-    fn apply_one(
-        &mut self,
-        kind: &str,
-        event: &Value,
-        data: &Value,
-        displays: &mut ToolDisplays,
-    ) -> Option<Vec<TimelineEvent>> {
+    fn apply_one(&mut self, kind: &str, event: &Value, data: &Value) -> Option<Vec<TimelineEvent>> {
         let own_message = || text(event, "id").and_then(message_id_of_event);
         let assistant = text(data, "assistantMessageID");
         let ordinal = || data.get("ordinal").and_then(Value::as_u64);
@@ -402,7 +397,7 @@ impl SessionState {
                     && let Some(id) = own_message()
                 {
                     let marker = json!({ "id": id, "type": "idle", "error": data.get("error") });
-                    events.extend(message_events(project_message(&marker, turn.as_ref(), displays)));
+                    events.extend(message_events(project_message(&marker, turn.as_ref(), &self.displays)));
                 }
                 events.push(TimelineEvent::ExecutionIdle);
                 Some(events)
@@ -466,33 +461,35 @@ impl SessionState {
 
             // ── tool calls ──
             "tool.input.started" => {
-                let name = text(data, "name")?.to_owned();
-                self.tools.insert(text(data, "id")?.to_owned(), OpenTool { name, input: Value::Null });
+                let (call, name) = (text(data, "id")?, text(data, "name")?.to_owned());
+                // A call of before under this number may have been left without an end.
+                self.displays.forget(call);
+                self.tools.insert(call.to_owned(), OpenTool { name, input: Value::Null });
                 None
             }
             "tool.called" => {
                 let call = text(data, "id")?;
                 self.tools.get_mut(call)?.input = data.get("input").cloned().unwrap_or_default();
                 // Shown now only if its provenance is known already; the extension states it next.
-                displays.get(call)?;
-                one(self.tool(data, call, ToolCallStatus::Running, displays))
+                self.displays.get(call)?;
+                one(self.tool(data, call, ToolCallStatus::Running))
             }
             "tool.progress" => {
                 let call = text(data, "id")?;
-                if displays.get(call).is_none()
+                if self.displays.get(call).is_none()
                     && let Some(display) = ToolDisplay::of_metadata(data.get("metadata"))
                 {
-                    displays.remember(call, display);
-                    return one(self.tool(data, call, ToolCallStatus::Running, displays));
+                    self.displays.remember(call, display);
+                    return one(self.tool(data, call, ToolCallStatus::Running));
                 }
                 None
             }
             "tool.success" | "tool.failed" => {
                 let call = text(data, "id")?;
-                if displays.get(call).is_none()
+                if self.displays.get(call).is_none()
                     && let Some(display) = ToolDisplay::of_metadata(data.get("metadata"))
                 {
-                    displays.remember(call, display);
+                    self.displays.remember(call, display);
                 }
                 let status = if kind == "tool.success" {
                     ToolCallStatus::Completed
@@ -500,9 +497,9 @@ impl SessionState {
                     // One that is still written has no input yet.
                     failed(self.tools.get(call).is_some_and(|tool| !tool.input.is_null()), data.get("error"))
                 };
-                let card = self.tool(data, call, status, displays);
+                let card = self.tool(data, call, status);
                 self.tools.remove(call);
-                displays.forget(call);
+                self.displays.forget(call);
                 one(card)
             }
 
@@ -512,7 +509,7 @@ impl SessionState {
                 let mut message = data.as_object()?.clone();
                 message.insert(String::from("id"), Value::from(id.as_str()));
                 message.insert(String::from("type"), Value::from("synthetic"));
-                Some(self.prompt_message(&id, &Value::Object(message), displays))
+                Some(self.prompt_message(&id, &Value::Object(message)))
             }
             "shell.started" | "shell.ended" => {
                 let shell = data.get("shell")?;
@@ -527,7 +524,7 @@ impl SessionState {
                 let message = json!({
                     "id": id, "type": "shell", "command": shell.get("command"), "output": data.get("output"),
                 });
-                Some(message_events(project_message(&message, self.turns.current(), displays)).collect())
+                Some(message_events(project_message(&message, self.turns.current(), &self.displays)).collect())
             }
             "compaction.started" => {
                 self.compaction = text(data, "inputID").map(str::to_owned).or_else(own_message);

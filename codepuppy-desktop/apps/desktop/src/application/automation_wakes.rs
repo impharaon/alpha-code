@@ -210,7 +210,7 @@ pub(super) mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    use codepuppy_automation::{CatchUpPolicy, LocalTime, OverlapPolicy};
+    use codepuppy_automation::{CatchUpPolicy, LocalTime};
     use codepuppy_contracts::entities::AutomationId;
     use codepuppy_platform::system::scheduled_wake::{RegisteredWake, WakeState};
 
@@ -228,10 +228,8 @@ pub(super) mod tests {
             enabled: true,
             next_due: schedule.next_after(MADE, MADE, &SHANGHAI),
             schedule,
-            overlap: OverlapPolicy::Skip,
             catch_up: CatchUpPolicy::RunOnceOnWake,
             anchor: MADE,
-            queued: None,
         }
     }
 

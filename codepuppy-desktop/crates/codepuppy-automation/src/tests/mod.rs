@@ -105,6 +105,7 @@ pub(crate) struct ModelEngine {
     unreachable_probes: AtomicUsize,
     steer_ignored: AtomicBool,
     steer_receipt_lost: AtomicBool,
+    cancel_lost: AtomicBool,
     /// The runs it knows as unattended.
     known: Mutex<Vec<UnattendedRun>>,
     /// How many engines ended before this one.
@@ -137,6 +138,11 @@ impl ModelEngine {
     /// The next steer takes effect but its receipt is lost.
     pub fn lose_next_steer_receipt(&self) {
         self.steer_receipt_lost.store(true, Ordering::SeqCst);
+    }
+
+    /// The next cancel is lost before it takes effect.
+    pub fn lose_next_cancel(&self) {
+        self.cancel_lost.store(true, Ordering::SeqCst);
     }
 
     /// The next `count` lists of unattended runs are not confirmed, and not taken in.
@@ -313,6 +319,9 @@ impl AutomationEnginePort for ModelEngine {
 
     fn cancel(&self, staged: &StagedPromptRef) -> Result<(), MutationFailure<EngineRefusal>> {
         self.cancels.fetch_add(1, Ordering::SeqCst);
+        if self.cancel_lost.swap(false, Ordering::SeqCst) {
+            return Err(lost());
+        }
         let mut items = self.items.lock().unwrap();
         match items.get(&staged.message_id) {
             Some(Item::Pending(_)) => {
@@ -370,7 +379,15 @@ impl Harness {
 
     pub fn ctx(&self) -> AutomationContext<'_> {
         let (engine, storage) = (&self.engine, &self.storage);
-        AutomationContext { engine, unattended: engine, storage, ids: &self.ids, clock: &self.clock, zone: &self.zone }
+        AutomationContext {
+            engine,
+            unattended: engine,
+            storage,
+            ids: &self.ids,
+            clock: &self.clock,
+            zone: &self.zone,
+            is_sign_in_unreadable: false,
+        }
     }
 }
 

@@ -104,7 +104,6 @@ pub mod kind {
     pub const FENCE_REVISION: &str = "fence-revision";
     pub const CREDENTIALS_SNAPSHOT: &str = "credentials.snapshot";
     pub const EGRESS_PROXY: &str = "egress-proxy";
-    pub const PROJECT_CONFIG_VIEW_REPLY: &str = "project-config-view-reply";
     pub const WRITE_PROBE_RESULT: &str = "write-probe-result";
     pub const STOP: &str = "stop";
     pub const CREDENTIALS_REPLY: &str = "credentials.reply";
@@ -119,7 +118,6 @@ pub mod kind {
     /// Only from an engine that has it, and only because `assets/pipe-parent-port.mjs` names it.
     pub const PERMISSION_STEP: &str = "engine.permission.v1";
     pub const WRITE_PROBE: &str = "write-probe";
-    pub const PROJECT_CONFIG_VIEW: &str = "project-config-view";
     pub const FATAL_STARTUP_ERROR: &str = "fatal-startup-error";
     // Family 2.
     pub const HOST_CODE_BEGIN: &str = "host-code.begin";
@@ -212,8 +210,6 @@ pub enum WireError {
     Unsupported(&'static str),
     #[error("the field {0} is invalid")]
     InvalidField(&'static str),
-    #[error("an untrusted project view would carry executable definitions")]
-    UntrustedExecutable,
     #[error("channel {0} is not an open stream")]
     StreamNotOpen(u32),
 }
@@ -590,106 +586,6 @@ struct StopBody {
     message_type: ControlType,
 }
 
-/// Kind of a project-config entry withheld from an untrusted project (`WITHHELD_KINDS`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum WithheldKind {
-    Mcp,
-    Plugin,
-    CommandRun,
-}
-
-/// An entry the view withholds: its name and file, never its value.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-pub struct WithheldItem {
-    pub kind: WithheldKind,
-    pub name: String,
-    pub file: String,
-}
-
-/// An executable project definition (MCP server, plugin target or command).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct ExecutableDefinition {
-    pub name: String,
-    pub file: String,
-    pub definition: JsonDocument,
-}
-
-/// The project's config sections as read, before the trust decision applies.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ProjectConfigSections {
-    pub instructions: Vec<String>,
-    pub skills: Vec<String>,
-    pub agents: Vec<String>,
-    pub mcp: Vec<ExecutableDefinition>,
-    pub plugins: Vec<ExecutableDefinition>,
-    pub commands: Vec<ExecutableDefinition>,
-}
-
-/// What the engine may load from one project (`project-opencode-config-trust`). An untrusted
-/// project never receives MCP, plugin or command definitions; they are listed as withheld.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProjectConfigTrustView {
-    instructions: Vec<String>,
-    skills: Vec<String>,
-    agents: Vec<String>,
-    mcp: Vec<ExecutableDefinition>,
-    plugins: Vec<ExecutableDefinition>,
-    commands: Vec<ExecutableDefinition>,
-    withheld: Vec<WithheldItem>,
-}
-
-impl ProjectConfigTrustView {
-    pub fn project(trusted: bool, sections: ProjectConfigSections) -> Self {
-        let ProjectConfigSections { instructions, skills, agents, mcp, plugins, commands } = sections;
-        if trusted {
-            return Self { instructions, skills, agents, mcp, plugins, commands, withheld: Vec::new() };
-        }
-        let withhold = |kind: WithheldKind, items: Vec<ExecutableDefinition>| {
-            items.into_iter().map(move |item| WithheldItem { kind, name: item.name, file: item.file })
-        };
-        let mut withheld: Vec<WithheldItem> = withhold(WithheldKind::Mcp, mcp)
-            .chain(withhold(WithheldKind::Plugin, plugins))
-            .chain(withhold(WithheldKind::CommandRun, commands))
-            .collect();
-        withheld.sort();
-        withheld.dedup();
-        Self { instructions, skills, agents, mcp: Vec::new(), plugins: Vec::new(), commands: Vec::new(), withheld }
-    }
-
-    fn carries_executables(&self) -> bool {
-        !(self.mcp.is_empty() && self.plugins.is_empty() && self.commands.is_empty())
-    }
-
-    pub fn withheld(&self) -> &[WithheldItem] {
-        &self.withheld
-    }
-}
-
-/// Reply to a [`ProjectConfigViewRequest`]; its request id is the envelope's.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProjectConfigViewReply {
-    directory: CanonicalDirectory,
-    trusted: bool,
-    allowed_sections: ProjectConfigTrustView,
-}
-
-impl ProjectConfigViewReply {
-    pub fn new(directory: CanonicalDirectory, trusted: bool, sections: ProjectConfigSections) -> Self {
-        Self { directory, trusted, allowed_sections: ProjectConfigTrustView::project(trusted, sections) }
-    }
-
-    pub fn trusted(&self) -> bool {
-        self.trusted
-    }
-
-    pub fn allowed_sections(&self) -> &ProjectConfigTrustView {
-        &self.allowed_sections
-    }
-}
-
 /// Outcome of a workspace write probe.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -862,12 +758,6 @@ impl PermissionStepBody {
 pub struct WorkspaceWriteProbe {
     pub directory: CanonicalDirectory,
     pub target_path: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProjectConfigViewRequest {
-    pub directory: CanonicalDirectory,
 }
 
 /// The engine could not start. The message is scrubbed of credentials when decoded.
@@ -1722,7 +1612,6 @@ impl fmt::Debug for JsonDocument {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum RequestMethod {
     WriteProbe,
-    ProjectConfigView,
     HostCodeBegin,
     HostCodeSettle,
     HubView,
@@ -1751,7 +1640,6 @@ pub enum SidecarInbound {
     Ready(SidecarReady),
     Heartbeat(EngineHeartbeat),
     WriteProbe(WorkspaceWriteProbe),
-    ProjectConfigView(ProjectConfigViewRequest),
     FatalStartup(FatalStartupError),
     HostCodeBegin(HostCodeBeginRequest),
     HostCodeSettle(HostCodeSettleRequest),
@@ -1811,7 +1699,6 @@ impl SidecarInbound {
     pub fn method(&self) -> Option<RequestMethod> {
         Some(match self {
             Self::WriteProbe(_) => RequestMethod::WriteProbe,
-            Self::ProjectConfigView(_) => RequestMethod::ProjectConfigView,
             Self::HostCodeBegin(_) => RequestMethod::HostCodeBegin,
             Self::HostCodeSettle(_) => RequestMethod::HostCodeSettle,
             Self::HubView(_) => RequestMethod::HubView,
@@ -1935,7 +1822,6 @@ pub fn decode_inbound(control: &InboundControl) -> Result<DecodedInbound, WireEr
         kind::READY => SidecarInbound::Ready(decode_body(kind, payload)?),
         kind::HEARTBEAT => SidecarInbound::Heartbeat(decode_body(kind, payload)?),
         kind::WRITE_PROBE => SidecarInbound::WriteProbe(decode_body(kind, payload)?),
-        kind::PROJECT_CONFIG_VIEW => SidecarInbound::ProjectConfigView(decode_body(kind, payload)?),
         kind::FATAL_STARTUP_ERROR => {
             let body: FatalStartupBody = decode_body(kind, payload)?;
             SidecarInbound::FatalStartup(FatalStartupError {
@@ -2208,7 +2094,6 @@ impl InboundRequestLedger {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostReply {
     WriteProbe(WorkspaceWriteProbeReply),
-    ProjectConfigView(ProjectConfigViewReply),
     HostCodeBegin(HostCodeBeginReply),
     HostCodeSettle(HostCodeSettleReply),
     HubView(HubViewReply),
@@ -2235,7 +2120,6 @@ impl HostReply {
     pub fn method(&self) -> RequestMethod {
         match self {
             Self::WriteProbe(_) => RequestMethod::WriteProbe,
-            Self::ProjectConfigView(_) => RequestMethod::ProjectConfigView,
             Self::HostCodeBegin(_) => RequestMethod::HostCodeBegin,
             Self::HostCodeSettle(_) => RequestMethod::HostCodeSettle,
             Self::HubView(_) => RequestMethod::HubView,
@@ -2256,15 +2140,6 @@ impl HostReply {
             Self::HubInstall(_) => RequestMethod::HubInstall,
             Self::SkillConsent(_) => RequestMethod::SkillConsent,
             Self::VideoUnderstand(_) => RequestMethod::VideoUnderstand,
-        }
-    }
-
-    fn validate(&self) -> Result<(), WireError> {
-        match self {
-            Self::ProjectConfigView(reply) if !reply.trusted && reply.allowed_sections.carries_executables() => {
-                Err(WireError::UntrustedExecutable)
-            }
-            _ => Ok(()),
         }
     }
 }
@@ -2329,7 +2204,6 @@ pub fn send_reply(
     ticket: ReplyTicket,
     reply: &HostReply,
 ) -> Result<PipeFrame, WireError> {
-    reply.validate()?;
     if mux.generation() != Some(ticket.generation) {
         return Err(WireError::Ledger(LedgerError::StaleGeneration {
             request_id: ticket.request_id,
@@ -2342,7 +2216,6 @@ pub fn send_reply(
     let correlation_id = || correlation.as_ref().ok_or(WireError::InvalidField("string correlation id"));
     match reply {
         HostReply::WriteProbe(body) => Ok(mux.reply(generation, id, kind::WRITE_PROBE_RESULT, body)?),
-        HostReply::ProjectConfigView(body) => Ok(mux.reply(generation, id, kind::PROJECT_CONFIG_VIEW_REPLY, body)?),
         HostReply::HostCodeBegin(body) => {
             let message = HostCodeBeginReplyMessage {
                 message_type: kind::HOST_CODE_BEGIN_REPLY,

@@ -12,10 +12,15 @@
 //! * [`kept_catalog`]: the publication that is there without the network.
 //! * [`facts`]: what a page tells of a package and its parts.
 //! * [`connection`]: a connector's authorization record, apart from whether an instance runs.
-//! * [`probe`]: what a connector's answer to an MCP handshake says about its connection.
+//! * [`connector_failure`]: what the engine says a connector failed at.
+//! * [`connector_verdict`]: what a connector that was tested says of itself and of its package.
 //! * [`conversion`]: an external file made a package, and what must hold of any converted one (T08).
 //! * [`settings`]: what a package lets the user set, and what of the typed fits it.
 //! * [`process`]: what a connector is started as on this computer.
+//! * [`container`]: a connector that is a container image, as Docker is asked for it.
+//! * [`local_app`]: what a connector that works in an application of this computer finds of it.
+//! * [`project_extensions`]: what a project brings along that waits for the user, and when they are asked.
+//! * [`reach`]: which services a connector that is on opens the way to.
 //! * [`host_code`]: the source a host-code consent is bound to and the runtime tree it loads from.
 //! * [`skill_consent`]: the user's consent to the exact content of a connector's skill.
 //! * [`supervisor`]: host-code crash quarantine and the sleep/wake grace window.
@@ -31,6 +36,9 @@ pub mod builtin;
 pub mod catalog;
 pub mod catalog_trust;
 pub mod connection;
+pub mod connector_failure;
+pub mod connector_verdict;
+pub mod container;
 pub mod conversion;
 pub mod decoder;
 pub mod definition;
@@ -39,9 +47,11 @@ pub mod facts;
 pub mod governance;
 pub mod host_code;
 pub mod kept_catalog;
+pub mod local_app;
 pub mod package_validator;
-pub mod probe;
 pub mod process;
+pub mod project_extensions;
+pub mod reach;
 pub mod settings;
 mod sha256;
 pub mod skill_consent;

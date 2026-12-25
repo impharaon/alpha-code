@@ -102,7 +102,7 @@ impl HostCore {
         let read = move || -> Settle<SystemScope> {
             let before = store.read().ok().and_then(|document| document.state().last_version);
             if before.as_deref() != Some(&version) {
-                store_app_state(&store, &AppStateCommand::SetLastVersion(version.clone()));
+                store_app_state(&store, &AppStateCommand::SetLastVersion(version.clone())).ok();
             }
             let is_newer = before.is_some_and(|before| is_older(&before, &version));
             Box::new(move |own, _, _| {

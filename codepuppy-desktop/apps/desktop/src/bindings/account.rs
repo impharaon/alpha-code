@@ -15,7 +15,7 @@ use codepuppy_cloud::{LedgerAmount, LedgerKind, LedgerTransaction, SpendSource, 
 use codepuppy_contracts::models::ProviderId;
 use codepuppy_contracts::primitives::{Redacted, UtcTimestamp};
 use codepuppy_models::{AccountFacts, BYOK_ADAPTERS, ByokAdapter};
-use codepuppy_ui::{ChoiceLabel, Locale, Message, format_change, format_money, grouped, yuan};
+use codepuppy_ui::{ChoiceLabel, I18nCatalog, Locale, Message, format_change, format_money, grouped, yuan};
 use feature_account::menu::{MenuSummary, TrendView};
 use feature_account::{
     AccountEditionChoice, AccountViewState, AmountView, BillView, Loaded, OverviewView, PlanView, QuotaView,
@@ -77,8 +77,10 @@ pub(crate) fn state(
             name: account_name(snapshot),
             reauth_required: snapshot.auth_state == AuthState::ReauthRequired,
             overview: loaded(&reads.overview, locale, |said| overview(said, locale)),
+            overview_old: not_refreshed(&reads.overview, locale),
             spend: loaded(&reads.ledger, locale, spend),
             bills: loaded(&reads.ledger, locale, |said| bills(said, locale)),
+            ledger_old: not_refreshed(&reads.ledger, locale),
         })),
         Some(snapshot) if snapshot.sign_in_pending => AccountViewState::SigningInPkce {
             state_hint: state_hint.map(|nonce| nonce.chars().take(STATE_HINT_CHARS).collect()).unwrap_or_default(),
@@ -91,13 +93,29 @@ fn loaded<T, V>(reading: &Reading<T>, locale: Locale, view: impl FnOnce(&Said<T>
     match (&reading.said, &reading.failed) {
         (Some(said), _) => Loaded::Ready(view(said)),
         (None, None) => Loaded::Loading,
-        (None, Some(ReadFailure::SignInOver)) => Loaded::Failed(Message::AccountReauthRequired.into()),
-        (None, Some(ReadFailure::NoAnswer)) => Loaded::Failed(Message::AccountServiceUnreachable.into()),
-        (None, Some(ReadFailure::Refused(name))) => Loaded::Failed(ChoiceLabel::Text(match locale {
-            Locale::ZhCn => format!("账户服务返回了错误({name})"),
-            Locale::EnUs => format!("The account service answered with an error ({name})"),
-        })),
+        (None, Some(failure)) => Loaded::Failed(ChoiceLabel::Text(why(failure, locale))),
     }
+}
+
+/// Why the account service did not say what it was asked.
+fn why(failure: &ReadFailure, locale: Locale) -> String {
+    let words = |message| I18nCatalog::new(locale).text(message).to_owned();
+    match (failure, locale) {
+        (ReadFailure::SignInOver, _) => words(Message::AccountReauthRequired),
+        (ReadFailure::NoAnswer, _) => words(Message::AccountServiceUnreachable),
+        (ReadFailure::Refused(name), Locale::ZhCn) => format!("账户服务返回了错误({name})"),
+        (ReadFailure::Refused(name), Locale::EnUs) => format!("The account service answered with an error ({name})"),
+    }
+}
+
+/// What is said beside an answer that is there while the last question got none.
+fn not_refreshed<T>(reading: &Reading<T>, locale: Locale) -> Option<ChoiceLabel> {
+    let failure = reading.failed.as_ref().filter(|_| reading.said.is_some())?;
+    let why = why(failure, locale);
+    Some(ChoiceLabel::Text(match locale {
+        Locale::ZhCn => format!("刷新失败：{why}"),
+        Locale::EnUs => format!("Not refreshed: {why}"),
+    }))
 }
 
 fn overview(said: &Said<AccountOverview>, locale: Locale) -> OverviewView {
@@ -105,12 +123,26 @@ fn overview(said: &Said<AccountOverview>, locale: Locale) -> OverviewView {
     OverviewView { balance: format_money(&said.what.balance), plan: plan.map(|plan| plan_view(plan, said, locale)) }
 }
 
+/// When the seven days of `plan` begin anew, as the account service said it at `at`.
+fn resets_at(plan: &ActivePlan, at: UtcTimestamp) -> UtcTimestamp {
+    let in_millis = plan.week.resets_in_min.saturating_mul(60_000);
+    UtcTimestamp::from_epoch_millis(at.epoch_millis().saturating_add_unsigned(in_millis))
+}
+
+/// The moments the page tells of what an account has, which was said at `at`.
+pub(crate) fn moments_of_overview(overview: &AccountOverview, at: UtcTimestamp) -> Vec<UtcTimestamp> {
+    overview.plan.iter().map(|plan| resets_at(plan, at)).collect()
+}
+
+/// Those it tells of the bills.
+pub(crate) fn moments_of_bills(ledger: &[LedgerTransaction]) -> Vec<UtcTimestamp> {
+    ledger.iter().take(BILL_LINES).map(|entry| entry.created_at).collect()
+}
+
 fn plan_view(plan: &ActivePlan, said: &Said<AccountOverview>, locale: Locale) -> PlanView {
     let week = &plan.week;
     let left = grouped(week.left());
-    let resets_at = said.at.epoch_millis().saturating_add_unsigned(week.resets_in_min.saturating_mul(60_000));
-    let WallTime { month, day, hour, minute, .. } =
-        WallTime::at(UtcTimestamp::from_epoch_millis(resets_at), said.offset);
+    let WallTime { month, day, hour, minute, .. } = said.clock.at(resets_at(plan, said.at));
     let is_within_a_day = week.resets_in_min < 24 * 60;
     let (left, reset) = match locale {
         Locale::ZhCn if is_within_a_day => (format!("剩余 {left} 额度"), format!("{hour:02}:{minute:02} 重置")),
@@ -173,7 +205,7 @@ const fn kind_name(kind: LedgerKind) -> Message {
 fn bills(said: &Said<Vec<LedgerTransaction>>, locale: Locale) -> Vec<BillView> {
     let lines = said.what.iter().zip(spend_sources(&said.what)).take(BILL_LINES);
     let bill = |(entry, source): (&LedgerTransaction, Option<SpendSource>)| {
-        let WallTime { year, month, day, hour, minute, second } = WallTime::at(entry.created_at, said.offset);
+        let WallTime { year, month, day, hour, minute, second } = said.clock.at(entry.created_at);
         let kind = kind_name(entry.kind);
         BillView {
             at: entry.created_at.epoch_millis(),

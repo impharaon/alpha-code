@@ -11,6 +11,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use super::homebrew::{HomebrewInstallation, first_executable};
+use super::managers::{Manager, Runner};
 use super::{Launch, Variables};
 use crate::fs_identity::canonical_path;
 
@@ -38,7 +39,8 @@ pub(super) fn installer(
     installations: &[HomebrewInstallation],
 ) -> Option<Launch> {
     let manager = Path::new(program).file_name()?.to_str()?;
-    if !["pipx", "gem", "port", "mas"].contains(&manager) {
+    // The table knows brew by another way.
+    if manager == "brew" || Manager::called(manager)?.runner != Runner::Host {
         return None;
     }
     let kegs: Vec<_> = installations.iter().flat_map(HomebrewInstallation::kept_kegs).collect();

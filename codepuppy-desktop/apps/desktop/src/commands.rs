@@ -58,7 +58,7 @@ pub enum CommandRoute {
     BackUpChats,
     ExportChats,
     OpenBackups,
-    /// Go to where the user clears what this computer keeps.
+    /// Ask how much of what this computer keeps is to be cleared.
     ClearData,
     /// Read how the application is removed.
     UninstallHelp,

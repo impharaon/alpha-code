@@ -1,5 +1,6 @@
 //! Installations, skills, package managers and videos, against the parsers of the sidecar.
 
+use codepuppy_platform::package_managers::{Called, Destination, Landed};
 use codepuppy_platform::{PackageLease, PlannedKind};
 
 use super::*;
@@ -151,15 +152,44 @@ fn a_package_manager_request_is_read_whole_and_may_be_answered_with_a_lease() {
     let lease = PackageLease {
         execution_id: "e".into(),
         nodes: vec!["n".into()],
+        awaited: true,
         helper_service: "com.example.helper".into(),
         helper: "/app/helper".into(),
         proofs: Redacted::new("secret".into()),
     };
-    let leased = PackageManagerReply::leased(lease).unwrap();
+    let leased = PackageManagerReply::leased(lease, Some("(version 1)".into())).unwrap();
     assert!(!format!("{leased:?}").contains("736563726574"), "{leased:?}");
-    let replies = [leased, PackageManagerReply::NOTED, PackageManagerReply::UNAVAILABLE];
+    let landed = |programs: Vec<(String, Called)>| Landed {
+        destination: Destination {
+            manager: "npm",
+            words: Vec::new(),
+            packages: vec!["a".into()],
+            folder: "/n".into(),
+            programs: "/n/bin".into(),
+            writes: Vec::new(),
+            is_theirs: true,
+        },
+        is_kept: programs.is_empty(),
+        programs,
+    };
+    let programs = vec![
+        ("a".into(), Called::ByItsName),
+        ("b".into(), Called::ByItsPath),
+        ("c".into(), Called::AnotherOne("/usr/bin/c".into())),
+    ];
+    let finished = PackageManagerReply::finished(vec![landed(programs), landed(Vec::new())]);
+    let replies = [leased, PackageManagerReply::NOTED, PackageManagerReply::UNAVAILABLE, finished];
     let sent = replies.map(|reply| answered(KIND, authorize.clone(), &HostReply::PackageManager(reply)));
     assert_eq!(sent[0]["result"]["lease"]["shellPrivateInput"], json!({ "fd": 3, "data": "736563726574" }));
+    assert_eq!(sent[0]["result"]["lease"]["fence"], "(version 1)");
+    let outcome = json!({
+        "manager": "npm", "folder": "/n/bin", "isTheirs": true, "found": ["a"], "hidden": ["b"],
+        "shadowed": [{ "name": "c", "by": "/usr/bin/c" }],
+    });
+    let kept = json!({
+        "manager": "npm", "folder": "/n/bin", "isTheirs": true, "found": [], "hidden": [], "shadowed": [], "fenced": true,
+    });
+    assert_eq!(sent[3]["result"], json!({ "ok": true, "installs": [outcome, kept] }));
     // The bridge hands the extension the bytes themselves, which its parser insists on.
     let read = in_typescript(
         "import { parsePackageManagerControlReply } from './host/main/codepuppy-sidecar-messages'\n\
@@ -169,7 +199,7 @@ fn a_package_manager_request_is_read_whole_and_may_be_answered_with_a_lease() {
          console.log(JSON.stringify([refused, ...input.map((reply) => parsePackageManagerControlReply(reply)?.result.ok)]))",
         &json!(sent),
     );
-    assert_eq!(read, [json!(true), json!(true), json!(true), json!(false)]);
+    assert_eq!(read, [json!(true), json!(true), json!(true), json!(false), json!(true)]);
 }
 
 #[test]

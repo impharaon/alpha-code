@@ -1,5 +1,7 @@
 //! What a clock on the wall shows: the date and the time of day where the user is.
 
+use std::collections::BTreeMap;
+
 use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::primitives::UtcTimestamp;
 
@@ -44,6 +46,22 @@ impl WallTime {
             minute: seconds / 60 % 60,
             second: seconds % 60,
         }
+    }
+}
+
+/// How many minutes the clock on the wall was, or will be, ahead of UTC at the moments that are shown.
+#[derive(Clone, Debug, Default)]
+pub struct WallClock(BTreeMap<UtcTimestamp, i16>);
+
+impl WallClock {
+    /// Asks `clock` about `moments`, off the thread that draws.
+    pub fn read(clock: &dyn ClockPort, moments: Vec<UtcTimestamp>) -> Self {
+        Self(moments.into_iter().map(|moment| (moment, offset_at(clock, moment))).collect())
+    }
+
+    /// What it shows at `moment`, one of those it was read for.
+    pub fn at(&self, moment: UtcTimestamp) -> WallTime {
+        WallTime::at(moment, self.0.get(&moment).copied().unwrap_or_default())
     }
 }
 

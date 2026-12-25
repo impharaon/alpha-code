@@ -453,6 +453,16 @@ impl SessionTimeline {
         Some(texts.collect::<Vec<_>>().join("\n")).filter(|text| !text.trim().is_empty())
     }
 
+    /// The files that went along with the message `id` and have a name, each with its address.
+    pub fn sent_with(&self, id: &MessageId) -> Vec<(&str, &str)> {
+        let parts = self.message(id).into_iter().flat_map(|message| &message.parts);
+        let named = parts.filter_map(|part| match &part.content {
+            PartContent::Attachment(file) => Some((file.url.as_str(), file.filename.as_deref()?)),
+            _ => None,
+        });
+        named.collect()
+    }
+
     /// The highest sequence applied in the current generation; it never moves back within one.
     pub const fn last_seq(&self) -> Option<EventSeq> {
         self.last_seq
@@ -466,8 +476,8 @@ impl SessionTimeline {
         &self.dock
     }
 
-    pub(crate) fn dock_and_status_mut(&mut self) -> (&mut SessionDock, &ExecutionStatus) {
-        (&mut self.dock, &self.status)
+    pub(crate) fn dock_mut(&mut self) -> &mut SessionDock {
+        &mut self.dock
     }
 
     pub const fn awaiting_snapshot(&self) -> bool {
@@ -804,9 +814,9 @@ impl SessionTimeline {
             }
             TimelineEvent::ExecutionStarted { turn_id } => self.set_status(seq, ExecutionStatus::Running { turn_id }),
             TimelineEvent::ExecutionIdle | TimelineEvent::ExecutionInterrupted => {
-                self.end_turn(seq, ExecutionStatus::Idle)
+                self.set_status(seq, ExecutionStatus::Idle)
             }
-            TimelineEvent::ExecutionCutOff => self.end_turn(seq, ExecutionStatus::CutOff),
+            TimelineEvent::ExecutionCutOff => self.set_status(seq, ExecutionStatus::CutOff),
             TimelineEvent::CheckpointMoved { message_id } => self.move_checkpoint(seq, message_id),
             TimelineEvent::HistoryCut { message_id } => {
                 let outcome = self.move_checkpoint(seq, None);
@@ -847,14 +857,6 @@ impl SessionTimeline {
     }
 
     /// The turn does not run any more, which `status` says how.
-    fn end_turn(&mut self, seq: EventSeq, status: ExecutionStatus) -> LiveOutcome {
-        let outcome = self.set_status(seq, status);
-        if outcome == LiveOutcome::Applied {
-            self.dock.settle_idle();
-        }
-        outcome
-    }
-
     fn set_status(&mut self, seq: EventSeq, status: ExecutionStatus) -> LiveOutcome {
         if self.status_seq.is_some_and(|last| last >= seq) {
             return LiveOutcome::DroppedOutOfOrder;

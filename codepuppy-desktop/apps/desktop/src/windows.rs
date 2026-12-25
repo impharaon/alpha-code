@@ -151,6 +151,8 @@ pub(crate) enum Opening {
     Folder { directory: CanonicalDirectory, by_user: bool },
     /// The page a link names. A chat of another folder the user goes to themselves (`by_user`) is one too.
     Link { route: DeepLinkRoute, by_user: bool },
+    /// The file at `path` of `folder`, which the user has the window go to work in.
+    File { folder: CanonicalDirectory, path: String },
 }
 
 /// What is shown of `typed` in a field for a key: a dot for each character.
@@ -185,6 +187,11 @@ pub(crate) enum PageTextField {
         field: usize,
         secret: bool,
     },
+    /// The field at this index of the forms the Customization Center shows for tasks in the cloud.
+    CloudTask {
+        field: usize,
+        is_long: bool,
+    },
     /// The words the user puts in place of those of an ability of the engine.
     Builtin,
     /// What the chat is to be called that the dialog asks about.
@@ -208,6 +215,7 @@ impl PageTextField {
             Self::Import => feature_customization::IMPORT_INPUT_KEY,
             Self::PackageSearch => feature_customization::SEARCH_KEY,
             Self::Option { field, .. } => feature_customization::option_input(field),
+            Self::CloudTask { field, .. } => feature_customization::cloud_task::cloud_task_input(field),
             Self::Builtin => feature_customization::BUILTIN_TEXT_KEY,
             Self::ChatName => dialog::NAME_KEY,
             Self::Palette => palette::PALETTE,
@@ -218,6 +226,7 @@ impl PageTextField {
     pub(crate) const fn is_multiline(self) -> bool {
         match self {
             Self::Automation(input) => input.is_multiline(),
+            Self::CloudTask { is_long, .. } => is_long,
             Self::Builtin | Self::LineComment => true,
             _ => false,
         }

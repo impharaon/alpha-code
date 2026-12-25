@@ -39,7 +39,7 @@ use codepuppy_contracts::session::{
 pub use chats::{ChatEntry, KnownChat, ListedChat};
 pub use comments::ReviewComment;
 pub use composer::{CallKind, SentCommand, SlashCall, slash_call};
-pub use dock::{CancelQueuedRequest, DockEffect, DockRefusal, InboxEvent, QueuedPrompt, SessionDock};
+pub use dock::{CancelQueuedRequest, DockEffect, DockRefusal, InboxEvent, QueuedPrompt, SendNow, SessionDock};
 pub use elicitation::{Elicitation, ElicitationEdit, ElicitationReply, ElicitationState, ElicitationVerdict};
 pub use engine_control::{ControlFailure, EngineControl, EngineControlPort, controls_of};
 pub use media_prefetch::{
@@ -85,11 +85,44 @@ pub struct Draft {
     pub agent: Option<String>,
     pub model: Option<EngineModelRef>,
     pub variant: Option<ReasoningVariantId>,
-    /// What was picked from the list for the text. It goes along while the text still says it.
+    /// What was picked from the list for the text, the last pick at the end. It goes along where the text says it,
+    /// so what the user takes out and brings back goes along again.
     pub mentions: Vec<composer::Mention>,
 }
 
 impl Draft {
+    /// Whether the user sees nothing in it that they wrote or chose.
+    pub fn is_blank(&self) -> bool {
+        let Self { text, attachments, agent, model, variant, mentions: _ } = self;
+        text.is_empty() && attachments.is_empty() && agent.is_none() && model.is_none() && variant.is_none()
+    }
+
+    /// `mention` was picked.
+    pub(crate) fn mention(&mut self, mention: composer::Mention) {
+        self.mentions.retain(|known| *known != mention);
+        self.mentions.push(mention);
+    }
+
+    /// What was written before goes before what is here, once.
+    pub(crate) fn put_before(
+        &mut self,
+        text: String,
+        attachments: Vec<AttachmentRef>,
+        mentions: Vec<composer::Mention>,
+    ) {
+        if self.text.trim().is_empty() {
+            self.text = text;
+        } else if !self.text.starts_with(&text) && !self.text.ends_with(&text) {
+            self.text = format!("{text}\n\n{}", self.text);
+        }
+        for file in attachments {
+            if !self.attachments.iter().any(|kept| kept.url == file.url) {
+                self.attachments.push(file);
+            }
+        }
+        mentions.into_iter().for_each(|mention| self.mention(mention));
+    }
+
     /// The attachments as submission file parts, in draft order.
     pub fn parts(&self) -> Vec<PromptPartSnapshotV1> {
         self.attachments
@@ -181,9 +214,9 @@ pub struct StartedChat {
 pub struct MovingChat {
     /// The draft of the window that asked for it.
     pub key: DraftKey,
-    /// The text that takes the place of that draft once the engine did it, and the draft it is meant to take the
-    /// place of. `None` leaves the draft.
-    pub edited: Option<(String, Draft)>,
+    /// The text that takes the place of that draft once the engine did it, with the files it mentions, and the draft
+    /// it is meant to take the place of. `None` leaves the draft.
+    pub edited: Option<(String, Vec<composer::Mention>, Draft)>,
 }
 
 /// Immutable view published to windows.
@@ -432,10 +465,16 @@ pub enum Command {
         viewport: ViewportKey,
         anchor: ScrollAnchor,
     },
-    /// Lets a queued follow-up steer the running turn.
-    RequestSteer {
-        session: SessionId,
+    /// Sends a queued follow-up of the chat `key` at once, in the tier that shows: what the engine does now is
+    /// ended for it.
+    SendNow {
+        key: DraftKey,
         item: InboxItemId,
+    },
+    /// The engine was asked for `request` and answered, or cannot any more.
+    SendNowAnswered {
+        request: SendNow,
+        result: Result<(), ControlFailure>,
     },
     /// Stops the running turn; a second request while stopping sends nothing.
     RequestStop {
@@ -531,9 +570,14 @@ pub struct CallsUnread;
 /// Sends one submission to the engine and reports its admission.
 pub trait PromptTransportPort: Send + Sync {
     fn submit(&self, submission: &PromptSubmissionSnapshot) -> PromptAdmission;
-    /// What a message in `directory` calls by `name`. `None` when nothing there is called so: it is sent as it
-    /// was written then.
-    fn called(&self, _directory: &CanonicalDirectory, _name: &str) -> Result<Option<CallKind>, CallsUnread> {
+    /// What a message in `directory` calls by `name`, of several things what the user `picked`. `None` when nothing
+    /// there is called so: it is sent as it was written then.
+    fn called(
+        &self,
+        _directory: &CanonicalDirectory,
+        _name: &str,
+        _picked: Option<CallKind>,
+    ) -> Result<Option<CallKind>, CallsUnread> {
         Ok(None)
     }
     /// Sends `submission` as `call`.

@@ -11,6 +11,8 @@ mod fixtures;
 mod packages;
 #[path = "../support/production.rs"]
 mod production;
+#[path = "../support/rail.rs"]
+mod rail;
 #[path = "../support/desktop.rs"]
 mod support;
 #[path = "../support/wave2.rs"]
@@ -27,9 +29,11 @@ use codepuppy_ui::Message;
 use codepuppy_ui::components::menu_item_key;
 use codepuppy_ui::host::{Env, Runtime};
 use feature_automation::TextInput;
+use feature_workspace::WorkspaceTab;
 use serde_json::{Value, json};
 
 use entrypoints::*;
+use production::account_of;
 use support::*;
 
 /// High enough that the page of a new automation fits.
@@ -40,6 +44,8 @@ const PLACE_CLOUD: &str = "automation/place#1";
 const PLACE_HERE: &str = "automation/place#0";
 /// What tries to move it again when that did not work.
 const AGAIN_PLACE: &str = "automation/place-row:retry";
+const LIST: &str = "GET /v1/cloud/schedules";
+const JOB_FILES: &str = "GET /v1/cloud/jobs/job_1/artifacts";
 
 /// The desktop of somebody signed in, on the automations page.
 fn opened_on(world: &World) -> (DesktopHost, Runtime<WindowShell>) {
@@ -334,14 +340,17 @@ fn what_the_cloud_ran_is_on_the_page_once_with_its_files_in_the_project() {
     let below = folder.join(".codepuppy/runs/job_1/artifacts");
     let read = |name: &str| std::fs::read(below.join(name)).unwrap_or_default();
     assert_eq!(read("report.md"), REPORT, "{:?} {:?}", ran(), page(&rt));
-    assert_eq!((read("2-report.md"), read("outside.md")), (ANOTHER.to_vec(), ESCAPED.to_vec()));
+    assert_eq!((read("art_report_2-report.md"), read("outside.md")), (ANOTHER.to_vec(), ESCAPED.to_vec()));
     assert_eq!(std::fs::read_dir(&below).unwrap().count(), 3);
     let known = ran();
     assert_eq!((known.len(), known[0]["files"].as_array().unwrap().len()), (1, 3), "{known:?}");
 
     // The user finds the first of them, and looking again brings nothing twice.
     press(&mut rt, "automation/result#0");
-    until(&mut rt, "the file", |rt| host_of(rt).preview_pane(id_of(rt)).is_some_and(|pane| pane.current().is_some()));
+    until(&mut rt, "the file", |rt| rail::reads(rt).is_some());
+    assert_eq!(rail::reads(&rt).as_deref(), std::str::from_utf8(REPORT).ok(), "{:?}", drawn(&rt));
+    let is_chosen = |tab: WorkspaceTab| a11y_node(&rt, tab.key()).and_then(|node| node.is_selected());
+    assert_eq!((is_chosen(WorkspaceTab::Preview), is_chosen(WorkspaceTab::Files)), (Some(true), Some(false)));
     let read_once = world.platform.count("GET /v1/cloud/artifacts/art_report/content");
     host.shutdown(PATIENCE);
     drop((rt, host));
@@ -350,6 +359,55 @@ fn what_the_cloud_ran_is_on_the_page_once_with_its_files_in_the_project() {
     assert_eq!(ran(), known);
     assert_eq!((read_once, world.platform.count("GET /v1/cloud/artifacts/art_report/content")), (1, 1));
     world.nothing_left_this_computer();
+}
+
+/// The files of a run lie in the project it had then. A window in another folder goes there; once that folder is
+/// gone it says so and shows no file of its own folder in the place of it.
+#[test]
+fn a_file_the_cloud_made_is_opened_in_its_own_project_or_not_at_all() {
+    let world = World::new("cloud-ran-elsewhere");
+    let here = std::fs::canonicalize(&world.folder.path).unwrap();
+    let project = here.join("reports");
+    let below = ".codepuppy/runs/job_1/artifacts/report.md";
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(here.join(below).parent().unwrap()).unwrap();
+    std::fs::write(here.join(below), "# 这里").unwrap();
+    let (host, mut rt) = opened_on(&world);
+    let go_to = |rt: &mut Runtime<WindowShell>, folder: &std::path::Path| {
+        let link = format!("codepuppy://chat?directory={}", folder.to_str().unwrap().replace('/', "%2F"));
+        host_of(rt).ingest_deep_link(&link).unwrap();
+        until(rt, "the folder", |rt| is_in(rt, folder));
+        go(rt, Surface::Automations);
+    };
+    go_to(&mut rt, &project);
+    make(&mut rt, DAILY, true);
+    {
+        let mut state = world.platform.state();
+        state.schedules.fired.push((String::from("sch_1"), String::from("job_1"), NOW + 60_000));
+        state.schedules.files.insert(String::from("job_1"), vec![("art_report", "report.md", REPORT)]);
+        state.jobs.insert(String::from("job_1"), json!("completed"));
+    }
+    pass(&world, &mut rt, 120_000);
+    go_to(&mut rt, &here);
+    let reads_file = |rt: &Runtime<WindowShell>| rail::reads(rt);
+    press(&mut rt, "automation/result#0");
+    until(&mut rt, "the file", |rt| reads_file(rt).is_some());
+    assert_eq!(reads_file(&rt).as_deref(), std::str::from_utf8(REPORT).ok());
+    assert!(is_in(&rt, &project));
+
+    go_to(&mut rt, &here);
+    std::fs::rename(&project, here.join("gone")).unwrap();
+    press(&mut rt, "automation/result#0");
+    until(&mut rt, "that it is gone", |rt| host_of(rt).job_error(id_of(rt)).is_some());
+    host.run_due_work();
+    settled(&mut rt);
+    refresh(&mut rt);
+    assert!(is_in(&rt, &here));
+    assert_eq!(host.window(id_of(&rt)).unwrap().surface, Surface::Automations, "{:?}", reads_file(&rt));
+}
+
+fn is_in(rt: &Runtime<WindowShell>, folder: &std::path::Path) -> bool {
+    host_of(rt).chat(id_of(rt)).is_some_and(|chat| std::path::Path::new(chat.directory.as_str()) == folder)
 }
 
 /// One that was ended elsewhere says so, and is made again when the user switches it on.
@@ -380,4 +438,518 @@ fn a_schedule_the_cloud_does_not_have_any_more_says_so_and_is_made_again_on_requ
     pass(&world, &mut rt, 61_000);
     assert_eq!(asked(), before, "nobody is signed in to ask for");
     assert!(place(&world).is_some() && !reads(&rt, &said(&rt, Message::AutomationCloudGone)));
+}
+
+/// Removes the automation on the page.
+fn remove(rt: &mut Runtime<WindowShell>) {
+    press(rt, "automation/more");
+    press(rt, &menu_item_key("automation/more", 0));
+    settled(rt);
+}
+
+/// The schedule goes on in the cloud of whoever made it. Under another account nothing can be done about it, and
+/// nothing says that something was: the task stays and names its account, until that one ends it.
+#[test]
+fn a_task_in_the_cloud_of_another_account_stays_until_that_one_ends_it() {
+    const WHOSE: &str = "Cloud tasks of acct_a@example.test can only be changed while signed in to that account.";
+    let world = World::new("cloud-of-another");
+    let (host, mut rt) = opened_on(&world);
+    make(&mut rt, DAILY, true);
+    make(&mut rt, "每小时看一次邮件", false);
+    let ids: Vec<_> = tasks(&host).into_iter().map(|task| task.id).collect();
+    account_becomes(&world, &mut rt, "acct_b");
+    settled(&mut rt);
+    go(&mut rt, Surface::Automations);
+    pass(&world, &mut rt, 61_000);
+    changes(&world);
+    press(&mut rt, &task_key(&ids[0]));
+    assert!(!reads(&rt, &said(&rt, Message::AutomationCloudGone)), "{:?}", page(&rt));
+    remove(&mut rt);
+    assert_eq!((tasks(&host).len(), kept(&world).len()), (2, 1), "{:?}", page(&rt));
+    assert!(reads(&rt, WHOSE), "{:?}", page(&rt));
+
+    // Neither is it switched off, moved or told something else.
+    press(&mut rt, "automation/enabled");
+    settled(&mut rt);
+    press(&mut rt, "automation/tab#2");
+    press(&mut rt, PLACE_HERE);
+    settled(&mut rt);
+    let first = || tasks(&host).into_iter().find(|task| task.id == ids[0]).unwrap();
+    assert_eq!((first().enabled, first().next_due, place(&world).as_deref()), (true, None, Some("sch_1")));
+    assert_eq!(changes(&world), [] as [&str; 0], "nobody is asked for what is not theirs");
+
+    // Paused with all the others it goes on as well, which is said. What is here is paused.
+    press(&mut rt, PAUSE_KEY);
+    settled(&mut rt);
+    assert!(host.automation_snapshot().unwrap().paused && kept(&world)[0]["enabled"] == true);
+    assert!(reads(&rt, WHOSE), "{:?}", drawn(&rt));
+    press(&mut rt, "automation/tab#0");
+    assert_ne!(text_of(&rt, "automation/state").as_deref(), Some("Paused"), "{:?}", page(&rt));
+
+    // Back with its own account it is ended there and gone here.
+    account_becomes(&world, &mut rt, "acct_a");
+    settled(&mut rt);
+    go(&mut rt, Surface::Automations);
+    pass(&world, &mut rt, 61_000);
+    press(&mut rt, &task_key(&ids[0]));
+    assert!(!reads(&rt, WHOSE), "{:?}", page(&rt));
+    remove(&mut rt);
+    assert_eq!((tasks(&host).len(), kept(&world).len()), (1, 0), "{:?}", page(&rt));
+}
+
+/// Another window on the settings of the first automation.
+fn another_window(host: &DesktopHost) -> Runtime<WindowShell> {
+    let mut rt = opened(host.open_window(Surface::Automations).headless(WINDOW, Env::new(false, 2.0)));
+    settled(&mut rt);
+    press(&mut rt, "automation/tab#2");
+    rt
+}
+
+/// Holds the next changes the cloud is asked for until the gate opens.
+fn holds_changes(world: &World) -> Arc<StepGate> {
+    let gate = Arc::new(StepGate::default());
+    world.platform.state().schedules.gate = Some(Arc::clone(&gate));
+    gate
+}
+
+/// A schedule more would go on in the cloud with nobody here who knows of it.
+#[test]
+fn two_windows_that_move_one_automation_make_one_schedule() {
+    let world = World::new("cloud-two-windows");
+    let (host, mut rt) = opened_on(&world);
+    make(&mut rt, DAILY, false);
+    press(&mut rt, "automation/tab#2");
+    let mut other = another_window(&host);
+    let gate = holds_changes(&world);
+    press_only(&mut rt, PLACE_CLOUD);
+    gate.wait_entered(1);
+    press_only(&mut other, PLACE_CLOUD);
+    gate.open();
+    settled(&mut rt);
+    assert_eq!((kept(&world).len(), gate.overstayed()), (1, 0), "{:?}", changes(&world));
+    for rt in [&mut rt, &mut other] {
+        refresh(rt);
+        assert_eq!((place(&world).as_deref(), element(rt, AGAIN_PLACE).is_some()), (Some("sch_1"), false));
+    }
+    press(&mut rt, "automation/more");
+    press(&mut rt, &menu_item_key("automation/more", 0));
+    settled(&mut rt);
+    assert_eq!((kept(&world).len(), tasks(&host).len()), (0, 0), "{:?}", page(&rt));
+}
+
+/// What is chosen while an automation moves goes by where it is afterwards, whichever window says it.
+#[test]
+fn what_is_changed_while_an_automation_moves_reaches_the_cloud() {
+    let world = World::new("cloud-changed-meanwhile");
+    let (host, mut rt) = opened_on(&world);
+    make(&mut rt, DAILY, false);
+    press(&mut rt, "automation/tab#2");
+    let mut other = another_window(&host);
+    let gate = holds_changes(&world);
+    press_only(&mut rt, PLACE_CLOUD);
+    gate.wait_entered(1);
+    press_only(&mut other, "automation/repeat");
+    press_only(&mut other, "automation/repeat#1");
+    press_only(&mut other, "automation/enabled");
+    gate.open();
+    settled(&mut rt);
+    let there = kept(&world);
+    assert_eq!((there.len(), &there[0]["cron"]), (1, &json!("0 9 * * 1-5")), "{:?}", changes(&world));
+    assert_eq!(there[0]["enabled"], json!(false), "switched off, it does not go on there");
+    let task = tasks(&host).remove(0);
+    assert_eq!(
+        (task.enabled, task.schedule.clone()),
+        (false, codepuppy_automation::ScheduleSpec::cron("0 9 * * 1-5").unwrap())
+    );
+
+    // The same for a new one and the button that stops all of them.
+    world.platform.state().schedules.gate = None;
+    press(&mut other, NEW_KEY);
+    fill(&mut other, TextInput::Sentence.key(), "每天 20 点检查备份");
+    press(&mut other, PLACE_CLOUD);
+    let gate = holds_changes(&world);
+    press_only(&mut other, "automation/new-create");
+    gate.wait_entered(1);
+    press_only(&mut rt, PAUSE_KEY);
+    gate.open();
+    settled(&mut rt);
+    let on = kept(&world).iter().filter(|kept| kept["enabled"] == true).count();
+    assert_eq!((kept(&world).len(), on), (2, 0), "{:?}", changes(&world));
+    assert!(host.automation_snapshot().unwrap().paused);
+
+    // A window that has gone holds up nobody.
+    refresh(&mut other);
+    press(&mut other, "automation/tab#2");
+    let gate = holds_changes(&world);
+    press_only(&mut other, "automation/repeat");
+    press_only(&mut other, "automation/repeat#1");
+    gate.wait_entered(1);
+    press_only(&mut rt, PAUSE_KEY);
+    host.close_window(id_of(&other));
+    gate.open();
+    settled(&mut rt);
+    assert_eq!(kept(&world)[1]["cron"], json!("0 20 * * 1-5"), "{:?}", changes(&world));
+    assert!(!host.automation_snapshot().unwrap().paused, "{:?}", page(&rt));
+}
+
+/// `subject` signs in while the cloud still owes somebody else an answer, which nobody here waits for.
+fn account_becomes(world: &World, rt: &mut Runtime<WindowShell>, subject: &str) {
+    subject.clone_into(&mut world.platform.state().signing_in);
+    let opened = world.browser.opened().len();
+    start_sign_in(rt, OTHER_ACCOUNT);
+    until(rt, "the page to sign in on", |_| world.browser.opened().len() > opened);
+    let link = format!("codepuppy://auth/callback?state={}&code=code-{subject}", world.browser.last_state());
+    host_of(rt).ingest_deep_link(&link).unwrap();
+    until(rt, "the sign-in", |rt| account_of(host_of(rt)).as_deref() == Some(subject));
+    rt.invalidate();
+    rt.frame(0.0);
+}
+
+/// Who asked the cloud for `line`, in order.
+fn asked_by(world: &World, line: &str) -> Vec<String> {
+    let asked = world.platform.state().asked.clone();
+    asked.into_iter().filter(|(known, _)| known.starts_with(line)).map(|(_, by)| by.unwrap()).collect()
+}
+
+/// What the cloud does is for the account that asked, and what is not on the record of that one does not go on.
+#[test]
+fn what_an_account_asked_for_is_made_for_nobody_else_and_does_not_go_on_without_it() {
+    const MAKES: &str = "POST /v1/cloud/schedules";
+    let world = World::new("cloud-account-left");
+    let (host, mut rt) = opened_on(&world);
+    make(&mut rt, DAILY, true);
+    let mut other = another_window(&host);
+    press(&mut rt, NEW_KEY);
+    fill(&mut rt, TextInput::Sentence.key(), "每天 20 点检查备份");
+    press(&mut rt, PLACE_CLOUD);
+
+    // It waits for another change while the account leaves: the next one did not ask for it.
+    let gate = holds_changes(&world);
+    press_only(&mut other, PAUSE_KEY);
+    gate.wait_entered(1);
+    press_only(&mut rt, "automation/new-create");
+    account_becomes(&world, &mut rt, "acct_b");
+    gate.open();
+    assert_eq!(gate.overstayed(), 0);
+    settled(&mut rt);
+    assert_eq!((asked_by(&world, MAKES), tasks(&host).len()), (vec![String::from("acct_a")], 1));
+    assert!(reads(&rt, &said(&rt, Message::AccountChanged)), "{:?}", page(&rt));
+
+    // It is made while the account leaves.
+    let gate = holds_changes(&world);
+    press_only(&mut rt, "automation/new-create");
+    gate.wait_entered(1);
+    account_becomes(&world, &mut rt, "acct_c");
+    gate.open();
+    assert_eq!(gate.overstayed(), 0);
+    settled(&mut rt);
+    assert_eq!(asked_by(&world, MAKES), ["acct_a", "acct_b"]);
+    assert_eq!(asked_by(&world, "DELETE /v1/cloud/schedules/sch_2"), ["acct_b"]);
+    assert_eq!((kept(&world).len(), tasks(&host).len()), (1, 1), "{:?}", changes(&world));
+    assert!(reads(&rt, &said(&rt, Message::AccountChanged)), "{:?}", page(&rt));
+}
+
+/// The cloud makes the next schedule, and for a while nobody hears of it: neither the answer nor what it has.
+fn unheard(world: &World) {
+    fates(world, &[Fate::AnswerLost]);
+    world.platform.state().next.insert(LIST.to_owned(), [Fate::Done, Fate::Lost, Fate::Lost].into());
+}
+
+/// Nobody heard whether it was made, and nobody could look. The next attempt looks first and has it do what the
+/// page says by then.
+#[test]
+fn an_attempt_nobody_heard_of_is_found_by_the_next_one() {
+    let world = World::new("cloud-never-heard");
+    let (host, mut rt) = opened_on(&world);
+    unheard(&world);
+    make(&mut rt, DAILY, true);
+    assert_eq!((kept(&world).len(), tasks(&host).len()), (1, 0));
+    assert!(reads(&rt, &said(&rt, Message::AutomationCloudNoAnswer)), "{:?}", page(&rt));
+    fill(&mut rt, TextInput::Sentence.key(), "，每条一句");
+    press(&mut rt, "automation/new-create");
+    settled(&mut rt);
+    assert_eq!((kept(&world).len(), tasks(&host).len()), (1, 1), "{:?}", changes(&world));
+    let prompt = tasks(&host)[0].prompt.clone();
+    assert!(prompt.ends_with("，每条一句"), "{prompt}");
+    assert_eq!(
+        (&kept(&world)[0]["envelope"]["input"]["question"], place(&world).as_deref()),
+        (&json!(prompt), Some("sch_1"))
+    );
+
+    // One that is moved there, also when the application was started again in between.
+    press(&mut rt, "automation/tab#2");
+    press(&mut rt, PLACE_HERE);
+    settled(&mut rt);
+    assert_eq!((kept(&world).len(), place(&world)), (0, None));
+    unheard(&world);
+    press(&mut rt, PLACE_CLOUD);
+    settled(&mut rt);
+    assert_eq!((kept(&world).len(), place(&world)), (1, None), "{:?}", page(&rt));
+    world.platform.state().next.clear();
+    host.shutdown(PATIENCE);
+    drop((rt, host));
+    let (_host, mut rt) = opened_on(&world);
+    press(&mut rt, "automation/tab#2");
+    press(&mut rt, PLACE_CLOUD);
+    settled(&mut rt);
+    let there: Vec<_> = kept(&world).iter().map(|kept| kept["id"].as_str().unwrap().to_owned()).collect();
+    assert_eq!((there.len(), place(&world)), (1, there.first().cloned()), "{:?}", changes(&world));
+}
+
+/// Whoever gives up after that has none that goes on by itself.
+#[test]
+fn a_schedule_nobody_heard_of_and_nobody_wants_any_more_ends() {
+    let world = World::new("cloud-given-up");
+    let (host, mut rt) = opened_on(&world);
+    unheard(&world);
+    make(&mut rt, DAILY, true);
+    assert_eq!((kept(&world).len(), tasks(&host).len()), (1, 0));
+    press(&mut rt, PLACE_HERE);
+    press(&mut rt, "automation/new-create");
+    settled(&mut rt);
+    assert_eq!((tasks(&host).len(), place(&world)), (1, None));
+    pass(&world, &mut rt, 120_000);
+    assert_eq!((kept(&world).len(), tasks(&host).len()), (0, 1), "{:?}", changes(&world));
+}
+
+/// The user finds what a research found out, also when it made no file, after a restart, and when the project it
+/// was to be saved in was not there as it ended.
+#[test]
+fn the_answer_of_a_run_without_files_is_opened_from_its_run() {
+    for has_folder in [true, false] {
+        the_answer_is_opened(has_folder);
+    }
+}
+
+fn the_answer_is_opened(has_folder: bool) {
+    let world = World::new(&format!("cloud-answer-{has_folder}"));
+    let (host, mut rt) = opened_on(&world);
+    make(&mut rt, DAILY, true);
+    if !has_folder {
+        std::fs::remove_dir_all(&world.folder.path).unwrap();
+    }
+    {
+        let mut state = world.platform.state();
+        state.schedules.fired.push((String::from("sch_1"), String::from("job_1"), NOW + 60_000));
+        // What `researchRun` of alpha-platform `packages/gateway/src/pipelines.ts` returns (revision 47af5a3).
+        let result = json!({
+            "kind": "research", "question": "What is new?", "searchBackend": "native", "subQuestions": ["What?"],
+            "finalAnswer": "Three things.\n\nThe first is out ([news](https://example.com/news)).",
+            "citations": ["https://example.com/news", "https://example.com/more"],
+        });
+        state.jobs.insert(String::from("job_1"), result);
+    }
+    pass(&world, &mut rt, 120_000);
+    assert_eq!(text_of(&rt, "automation/run-0-result").as_deref(), Some("Three things."), "{:?}", page(&rt));
+    if !has_folder {
+        std::fs::create_dir(&world.folder.path).unwrap();
+    }
+    host.shutdown(PATIENCE);
+    drop((rt, host));
+    let (_host, mut rt) = opened_on(&world);
+    press(&mut rt, "automation/result#0");
+    until(&mut rt, "the answer", |rt| rail::reads(rt).is_some());
+    let read = rail::reads(&rt).unwrap();
+    assert!(read.starts_with("Three things.") && read.contains("https://example.com/more"), "{read}");
+    assert_eq!(read.matches("https://example.com/news").count(), 1, "{read}");
+}
+
+/// A time the cloud came and started nothing is in the history with the reason it gives, once.
+#[test]
+fn what_the_cloud_did_not_run_is_in_the_history_with_its_reason() {
+    const REASONS: [(&str, &str); 4] = [
+        ("skipped_quota", "Today’s cloud runs are used up, so this one was skipped"),
+        ("skipped_overlap", "The run before it hadn’t ended, so this one was skipped"),
+        ("skipped_suspended", "The account is suspended, so this one was skipped"),
+        ("something_new", "The cloud skipped this run"),
+    ];
+    let world = World::new("cloud-passed-over");
+    let (host, mut rt) = opened_on(&world);
+    make(&mut rt, DAILY, true);
+    {
+        let mut state = world.platform.state();
+        state.schedules.fired.push((String::from("sch_1"), String::from("job_1"), NOW + 60_000));
+        state.jobs.insert(String::from("job_1"), json!("completed"));
+        let hours = REASONS.iter().zip(1i64..);
+        let passed = hours.map(|((outcome, _), hour)| (String::from("sch_1"), NOW + hour * 3_600_000, *outcome));
+        state.schedules.passed_over = passed.collect();
+    }
+    let read = |rt: &Runtime<WindowShell>| -> Vec<String> {
+        let rows = (0..).map_while(|row| text_of(rt, &format!("automation/run-{row}-result")));
+        rows.collect()
+    };
+    let mut wanted: Vec<_> = REASONS.iter().rev().map(|(_, words)| (*words).to_owned()).collect();
+    wanted.push(String::from("This run made no files"));
+    pass(&world, &mut rt, DAY / 4);
+    assert_eq!(read(&rt), wanted, "{:?}", page(&rt));
+    assert!(reads(&rt, "1 ended, 4 skipped"), "{:?}", drawn(&rt));
+    assert_eq!(text_of(&rt, "automation/ended").as_deref(), Some("1 / 1"), "they are neither done nor failed");
+    host.shutdown(PATIENCE);
+    drop((rt, host));
+    let (_host, mut rt) = opened_on(&world);
+    pass(&world, &mut rt, 61_000);
+    assert_eq!(read(&rt), wanted, "{:?}", page(&rt));
+}
+
+/// Nine is nine on the wall of whoever made the task, wherever it is started from, and stays that as long as
+/// nobody chooses another time.
+#[test]
+fn a_task_that_moves_to_the_cloud_runs_at_the_time_it_ran_at_here() {
+    let world = World::new("cloud-new-york");
+    world.clock.move_to_zone("America/New_York", -300);
+    let (_host, mut rt) = opened_on(&world);
+    make(&mut rt, DAILY, false);
+    press(&mut rt, "automation/tab#2");
+    press(&mut rt, PLACE_CLOUD);
+    settled(&mut rt);
+    let told = || (kept(&world)[0]["cron"].clone(), kept(&world)[0]["tz"].clone());
+    assert_eq!(told(), (json!("0 9 * * *"), json!("America/New_York")));
+
+    // On a journey another name moves nothing, and another time is one of the wall there.
+    world.clock.move_to_zone("Europe/Paris", 60);
+    pass(&world, &mut rt, 601_000);
+    press(&mut rt, "automation/tab#1");
+    fill(&mut rt, TextInput::Name.key(), " (news)");
+    press(&mut rt, "automation/tab#2");
+    settled(&mut rt);
+    assert!(kept(&world)[0]["name"].as_str().unwrap().ends_with("(news)"), "{:?}", changes(&world));
+    assert_eq!(told(), (json!("0 9 * * *"), json!("America/New_York")));
+    press(&mut rt, "automation/clock");
+    press(&mut rt, "automation/clock#0");
+    settled(&mut rt);
+    assert_eq!(told().1, json!("Europe/Paris"), "{:?}", told());
+}
+
+/// Every file has a name of its own, whatever the ones before it are called and on a disk that does not tell
+/// upper from lower case.
+#[test]
+fn files_of_one_name_never_take_each_others_place() {
+    let world = World::new("cloud-names");
+    let (_host, mut rt) = opened_on(&world);
+    make(&mut rt, DAILY, true);
+    let files: Vec<MadeFile> = vec![
+        ("art_1", "3-report.md", b"one"),
+        ("art_2", "report.md", b"two"),
+        ("art_3", "out/report.md", b"three"),
+        ("art_4", "REPORT.md", b"four"),
+        ("art_6", "art_5-report.md", b"six"),
+        ("art_5", "report.md", b"five"),
+    ];
+    {
+        let mut state = world.platform.state();
+        state.schedules.fired.push((String::from("sch_1"), String::from("job_1"), NOW + 60_000));
+        state.schedules.files.insert(String::from("job_1"), files.clone());
+        state.jobs.insert(String::from("job_1"), json!("completed"));
+    }
+    pass(&world, &mut rt, 120_000);
+    let folder = std::fs::canonicalize(&world.folder.path).unwrap();
+    let saved = written(&world)["cloudRuns"][0]["files"].as_array().cloned().unwrap_or_default();
+    let read = |path: &Value| std::fs::read(folder.join(path.as_str().unwrap())).unwrap_or_default();
+    let read: Vec<_> = saved.iter().map(read).collect();
+    assert_eq!(read, files.iter().map(|(.., bytes)| bytes.to_vec()).collect::<Vec<_>>(), "{saved:?}");
+}
+
+/// A run that began in one project ends there, whatever its automation was given meanwhile.
+#[test]
+fn a_run_ends_in_the_project_it_began_in() {
+    let world = World::new("cloud-project-left");
+    let here = std::fs::canonicalize(&world.folder.path).unwrap();
+    let next = here.join("next");
+    std::fs::create_dir_all(&next).unwrap();
+    let (_host, mut rt) = opened_on(&world);
+    make(&mut rt, DAILY, true);
+    {
+        let mut state = world.platform.state();
+        state.schedules.fired.push((String::from("sch_1"), String::from("job_1"), NOW + 60_000));
+        state.schedules.files.insert(String::from("job_1"), vec![("art_report", "report.md", REPORT)]);
+        state.jobs.insert(String::from("job_1"), json!("running"));
+    }
+    pass(&world, &mut rt, 120_000);
+    press(&mut rt, "automation/tab#2");
+    press(&mut rt, "automation/project");
+    until(&mut rt, "the dialog", |rt| rt.file_dialog().is_some());
+    rt.resolve_file_dialog(Some(next.clone())).unwrap();
+    refresh(&mut rt);
+    settled(&mut rt);
+    assert_eq!(written(&world)["tasks"][0]["workspaceDirectory"], json!(next.to_str().unwrap()), "{:?}", page(&rt));
+    world.platform.state().jobs.insert(String::from("job_1"), json!("completed"));
+    pass(&world, &mut rt, 61_000);
+    let run = written(&world)["cloudRuns"][0].clone();
+    let below = ".codepuppy/runs/job_1/artifacts/report.md";
+    assert_eq!((&run["project"], &run["files"]), (&json!(here.to_str().unwrap()), &json!([below])), "{run}");
+    assert_eq!(std::fs::read(here.join(below)).unwrap_or_default(), REPORT);
+    assert!(!next.join(".codepuppy").exists());
+}
+
+/// Files nobody could fetch are no files that were never made: the page says so, and they come later.
+#[test]
+fn a_list_of_files_that_was_refused_is_asked_for_again() {
+    let world = World::new("cloud-files-refused");
+    let (_host, mut rt) = opened_on(&world);
+    make(&mut rt, DAILY, true);
+    {
+        let mut state = world.platform.state();
+        state.schedules.fired.push((String::from("sch_1"), String::from("job_1"), NOW + 60_000));
+        state.schedules.files.insert(String::from("job_1"), vec![("art_report", "report.md", REPORT)]);
+        state.jobs.insert(String::from("job_1"), json!("completed"));
+        state.next.insert(JOB_FILES.to_owned(), [Fate::Refused(429, "rate_limited"); 2].into());
+    }
+    pass(&world, &mut rt, 120_000);
+    let says = |rt: &Runtime<WindowShell>| text_of(rt, "automation/run-0-result").unwrap_or_default();
+    assert_eq!(says(&rt), "The files could not be fetched", "{:?}", page(&rt));
+    assert_eq!(text_of(&rt, "automation/run-0-status").as_deref(), Some("Succeeded"), "{:?}", page(&rt));
+    press(&mut rt, "automation/fetch#0");
+    settled(&mut rt);
+    assert_eq!((says(&rt).as_str(), world.platform.count(JOB_FILES)), ("The files could not be fetched", 2));
+    press(&mut rt, "automation/fetch#0");
+    settled(&mut rt);
+    assert_eq!(says(&rt), "report.md", "{:?}", page(&rt));
+    assert!(element(&rt, "automation/fetch#0").is_none());
+    // One file of several the same way.
+    let two: Vec<MadeFile> = vec![("art_a", "a.md", REPORT), ("art_b", "b.md", ANOTHER)];
+    {
+        let mut state = world.platform.state();
+        state.schedules.fired.push((String::from("sch_1"), String::from("job_2"), NOW + 200_000));
+        state.schedules.files.insert(String::from("job_2"), two);
+        state.jobs.insert(String::from("job_2"), json!("completed"));
+        let content = String::from("GET /v1/cloud/artifacts/art_b/content");
+        state.next.insert(content, [Fate::Refused(429, "rate_limited")].into());
+    }
+    pass(&world, &mut rt, 61_000);
+    assert_eq!(says(&rt), "The files could not be fetched", "{:?}", page(&rt));
+    pass(&world, &mut rt, 61_000);
+    assert_eq!(says(&rt), "a.md, b.md", "{:?}", page(&rt));
+    assert_eq!(world.platform.count("GET /v1/cloud/artifacts/art_a/content"), 1, "what is there is not fetched again");
+}
+
+/// The page says when the cloud really comes: at the times of what it was sent, by the clock on the wall here.
+#[test]
+fn what_comes_next_is_what_the_cloud_goes_by() {
+    let world = World::new("cloud-upcoming");
+    // One o'clock and seven minutes on the wall here.
+    world.clock.advance_millis(7 * 60_000);
+    world.clock.move_to_offset(540);
+    let (_host, mut rt) = opened_on(&world);
+    let times = |rt: &Runtime<WindowShell>| {
+        let at = |at: usize| text_of(rt, &format!("automation/upcoming-{at}")).unwrap_or_default();
+        [at(0), at(1)].map(|said| said.rsplit(' ').next().unwrap().to_owned())
+    };
+    press(&mut rt, "automation/repeat");
+    press(&mut rt, "automation/repeat#4");
+    press(&mut rt, "automation/every");
+    press(&mut rt, "automation/every#1");
+    press(&mut rt, PLACE_HERE);
+    assert_eq!(times(&rt), ["13:37", "14:07"], "from now on");
+    press(&mut rt, PLACE_CLOUD);
+    assert_eq!(times(&rt), ["13:30", "14:00"], "twice an hour by the clock of the cloud");
+    press(&mut rt, "automation/repeat");
+    press(&mut rt, "automation/repeat#0");
+    assert_eq!(times(&rt), ["09:00", "09:00"], "nine there is nine here");
+    press(&mut rt, PLACE_HERE);
+    assert_eq!(times(&rt), ["09:00", "09:00"]);
+    press(&mut rt, PLACE_CLOUD);
+    fill(&mut rt, TextInput::Sentence.key(), "总结昨天的新闻");
+    press(&mut rt, "automation/new-create");
+    settled(&mut rt);
+    assert_eq!(kept(&world)[0]["cron"], json!("0 9 * * *"), "{:?}", page(&rt));
 }

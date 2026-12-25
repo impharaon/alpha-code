@@ -376,7 +376,7 @@ pub(super) fn fetch(
     }
 
     let mut projector = lock(connection.projector());
-    let (messages, turns) = project_history(&stored, projector.displays());
+    let (messages, turns) = project_history(&stored, &projector.displays(session));
     let turn_id = turns.current().cloned();
     projector.adopt_history(session, &inbox, running.then_some(turns));
     drop(projector);

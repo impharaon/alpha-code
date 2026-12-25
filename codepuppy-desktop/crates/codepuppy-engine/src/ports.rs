@@ -20,9 +20,11 @@ use codepuppy_contracts::session::{
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
 use codepuppy_permissions::{ApprovalReplyPort, DomainError as PermissionError};
 use codepuppy_platform::network::cloud::attachment::attachment_path;
+use codepuppy_session::composer::ENGINE_AGENT;
+use codepuppy_session::prompt::{agent_of_tier, agent_to_select};
 use codepuppy_session::{
     CallKind, CallsUnread, ControlFailure, ElicitationReply, EngineControl, EngineControlPort, PromptReconcilePort,
-    PromptTransportPort, ReconcileOutcome, SentCommand, SlashCall,
+    PromptTransportPort, ReconcileOutcome, SendNow, SentCommand, SlashCall,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -113,6 +115,11 @@ enum SessionRefusal {
 fn names(entry: &Value, session: &SessionId, message: &MessageId) -> bool {
     let of_session = |key| entry.get(key).is_none_or(|named| named.as_str() == Some(session.as_str()));
     text(entry, "id") == Some(message.as_str()) && of_session("sessionID") && of_session("sessionId")
+}
+
+/// `model` as the engine takes it for a session.
+fn model_body(model: &EngineModelRef) -> Value {
+    json!({ "id": model.model_id.as_str(), "providerID": model.provider_id.as_str() })
 }
 
 impl EngineConnectionHandle {
@@ -263,13 +270,15 @@ impl EngineConnectionHandle {
         }
     }
 
-    /// Puts the agent and model of a submission in force, unless they are already.
+    /// Puts the model and the agent of a submission in force, unless they are already. The agent comes last, for
+    /// it says what the session may do: with a model that is refused nothing of that changes. Says whether the
+    /// session got another agent.
     fn select(
         &self,
         session: &SessionId,
         info: &Value,
         submission: &PromptSubmissionSnapshot,
-    ) -> Result<(), DefiniteSendError> {
+    ) -> Result<bool, DefiniteSendError> {
         let apply = |route: &str, body: Value| match self
             .effect(&EngineRequest::post(&["api", "session", session.as_str(), route], &body))
         {
@@ -280,11 +289,8 @@ impl EngineConnectionHandle {
             // The prompt was not sent, whatever became of the selection.
             _ => Err(DefiniteSendError::SelectionFailed),
         };
-        if let Some(agent) = submission.agent.as_deref().filter(|agent| text(info, "agent") != Some(agent)) {
-            apply("agent", json!({ "agent": agent }))?;
-        }
         if let Some(model) = &submission.model {
-            let mut wanted = json!({ "id": model.model_id.as_str(), "providerID": model.provider_id.as_str() });
+            let mut wanted = model_body(model);
             if let Some(variant) = &submission.variant {
                 wanted["variant"] = json!(variant.as_str());
             }
@@ -292,7 +298,16 @@ impl EngineConnectionHandle {
                 apply("model", json!({ "model": wanted }))?;
             }
         }
-        Ok(())
+        let agent = agent_to_select(submission, text(info, "agent"));
+        agent.map_or(Ok(()), |agent| apply("agent", json!({ "agent": agent })))?;
+        Ok(agent.is_some())
+    }
+
+    /// The prompt `session` was given another agent for was refused: what goes on there goes on as before. Says
+    /// nothing when that fails, for the next prompt looks at the agent again.
+    fn take_back_agent(&self, session: &SessionId, info: &Value) {
+        let before = json!({ "agent": text(info, "agent").unwrap_or(ENGINE_AGENT) });
+        self.effect(&EngineRequest::post(&["api", "session", session.as_str(), "agent"], &before));
     }
 
     /// The prompt body: text parts follow the user's text, files keep their order. Of a `call` it has what is
@@ -335,10 +350,11 @@ impl EngineConnectionHandle {
                     }
                     agents.push(agent);
                 }
+                // By what it is it goes out.
+                PromptPartSnapshotV1::Call { .. } => {}
             }
         }
-        let delivery = if call.is_some() { PromptDelivery::Queue } else { submission.delivery };
-        let mut body = json!({ "text": texts.join("\n"), "delivery": delivery_name(delivery) });
+        let mut body = json!({ "text": texts.join("\n"), "delivery": delivery_name(submission.delivery) });
         match call {
             Some(SlashCall { kind: CallKind::Command, name, .. }) => body["name"] = json!(name),
             Some(SlashCall { kind: CallKind::Skill, name, .. }) => body["skills"] = json!([{ "id": name }]),
@@ -471,7 +487,7 @@ impl EngineConnectionHandle {
                     SendFailure::Ambiguous { correlation_id: submission.message_id.as_str().to_owned(), cause }
                 }
             })?;
-            self.select(session, &info, submission).map_err(definite)?;
+            let is_switched = self.select(session, &info, submission).map_err(definite)?;
             // What it does not hear of now keeps no message back.
             if self.tell_of_left_work(session, &info).unwrap_or(false) {
                 body["delivery"] = json!(delivery_name(PromptDelivery::Steer));
@@ -482,7 +498,12 @@ impl EngineConnectionHandle {
                 self.post_prompt(session, &body)
             };
             sent.map_err(|failure| match failure {
-                MutationFailure::Definite { error } => definite(error.into()),
+                MutationFailure::Definite { error } => {
+                    if is_switched {
+                        self.take_back_agent(session, &info);
+                    }
+                    definite(error.into())
+                }
                 MutationFailure::Ambiguous { correlation_id, cause } => {
                     SendFailure::Ambiguous { correlation_id, cause }
                 }
@@ -521,9 +542,14 @@ impl PromptTransportPort for EngineConnectionHandle {
         self.admit(submission, None)
     }
 
-    fn called(&self, directory: &CanonicalDirectory, name: &str) -> Result<Option<CallKind>, CallsUnread> {
+    fn called(
+        &self,
+        directory: &CanonicalDirectory,
+        name: &str,
+        picked: Option<CallKind>,
+    ) -> Result<Option<CallKind>, CallsUnread> {
         let folder = self.directories().to_engine(directory).map_err(|_| CallsUnread)?;
-        self.called_in(&folder, name).map_err(|_| CallsUnread)
+        self.called_in(&folder, name, picked).map_err(|_| CallsUnread)
     }
 
     fn call(&self, submission: &PromptSubmissionSnapshot, call: &SlashCall<'_>) -> PromptAdmission {
@@ -604,6 +630,48 @@ impl EngineConnectionHandle {
         effect
     }
 
+    /// Sends a waiting message at once, in the tier it was asked for in. One that goes on waiting changes nothing.
+    fn send_now(&self, SendNow { session, item, tier, .. }: &SendNow) -> Effect {
+        let Some(tier) = tier else { return self.go_on_with(session, item) };
+        let read = self.effect(&EngineRequest::get(&["api", "session", session.as_str()]));
+        let Effect::Done(answer) = read else { return read };
+        let info = answer.json::<Value>().and_then(|mut answer| answer.get_mut("data").map(Value::take));
+        let info = info.unwrap_or_default();
+        let current = text(&info, "agent");
+        let Some(agent) = agent_of_tier(*tier, current).filter(|agent| current != Some(*agent)) else {
+            return self.go_on_with(session, item);
+        };
+        let route = ["api", "session", session.as_str(), "agent"];
+        let is_switched = self.effect(&EngineRequest::post(&route, &json!({ "agent": agent })));
+        if !matches!(is_switched, Effect::Done(_)) {
+            return is_switched;
+        }
+        let sent = self.go_on_with(session, item);
+        if !matches!(sent, Effect::Done(_)) {
+            self.take_back_agent(session, &info);
+        }
+        sent
+    }
+
+    /// Ends what the session does and goes on with `item`. First the end: a turn that `item` began, or that took it
+    /// in, would be ended with it. The engine refuses to change one that steers already or is in the chat by now,
+    /// and both go on as it is, so its inbox says what became of `item`.
+    fn go_on_with(&self, session: &SessionId, item: &InboxItemId) -> Effect {
+        let route = ["api", "session", session.as_str(), "interrupt"];
+        let ended = self.effect(&EngineRequest::post(&route, &json!({})).query("resume", "true"));
+        if !matches!(ended, Effect::Done(_)) {
+            return ended;
+        }
+        let steered = self.set_delivery(session, item.as_str(), PromptDelivery::Steer);
+        let steers = |entry: &Value| text(entry, "delivery") == Some(delivery_name(PromptDelivery::Steer));
+        let waits = |entry: &Value| text(entry, "id") == Some(item.as_str()) && !steers(entry);
+        match &steered {
+            Effect::Done(_) => steered,
+            _ if read_inbox(self, session).is_ok_and(|waiting| !waiting.iter().any(waits)) => ended,
+            _ => steered,
+        }
+    }
+
     fn set_delivery(&self, session: &SessionId, item: &str, delivery: PromptDelivery) -> Effect {
         let body = json!({ "delivery": delivery_name(delivery) });
         self.effect(&EngineRequest::patch(&["api", "session", session.as_str(), "inbox", item], &body))
@@ -639,9 +707,7 @@ impl EngineControlPort for EngineConnectionHandle {
         let effect = match request {
             EngineControl::Interrupt { session, .. } => self.interrupt(session),
             EngineControl::StopCommand { session, message } => self.stop_command(session, message),
-            EngineControl::SetDelivery { session, item, delivery } => {
-                self.set_delivery(session, InboxItemId::as_str(item), *delivery)
-            }
+            EngineControl::SendNow(request) => self.send_now(request),
             EngineControl::CancelQueued { session, item } => self.cancel_item(session, item.as_str()),
             EngineControl::Rename { session, name } => self.rename(session, name),
             EngineControl::Delete { session } => self.delete(session),

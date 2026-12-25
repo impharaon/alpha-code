@@ -42,10 +42,10 @@ use std::time::Duration;
 use codepuppy_account::{
     AuthState, ByokKeyStatus, CredentialSealer, DomainError, Edition, EndpointInputs, EndpointSource, EnvironmentTier,
     EnvironmentsV1, PkceExchange, PlatformPurposeScope, ProcessEndpointOverrides, RenewalAction, RenewalOutcome,
-    RenewalSettlement, RouteMode, SealError, SignInGrant, WalletSession,
+    RenewalSettlement, RouteMode, SealError, ServiceAt, SignInGrant, WalletSession,
 };
 use codepuppy_automation::{
-    AutomationTask, CatchUpPolicy, CloudJobState, LinkedCloudJob, OverlapPolicy, RunPhase, ScheduleSpec, TurnOutcome,
+    AutomationTask, CatchUpPolicy, CloudJobState, LinkedCloudJob, RunPhase, ScheduleSpec, TurnOutcome,
 };
 use codepuppy_cloud::{
     CloudAnswer, CloudFailure, CloudRoute, CloudToolCall, CloudTransportPort, ContentBlockSource,
@@ -88,10 +88,10 @@ use codepuppy_platform::{
 use codepuppy_ui::frame::ACCOUNT_KEY;
 use codepuppy_ui::host::{Env, Runtime};
 use codepuppy_ui::{I18nCatalog, Message, format_money};
-use codepuppy_workspace::ClearPhase;
+use codepuppy_workspace::{ClearLevel, ClearPhase};
 use entrypoints::{Platform, Reply, World, access_token};
 use feature_automation::FeatureAction as AutomationAction;
-use feature_settings::{EndpointKind, FeatureAction as SettingsAction};
+use feature_settings::FeatureAction as SettingsAction;
 use fixtures::*;
 use serde_json::{Value, json};
 use support::*;
@@ -155,18 +155,18 @@ fn a_browser_sign_in_completes_from_the_callback_link_and_routes_follow_the_four
     assert!(composition.layout.path(LayoutKey::DiscoveredEndpoints).exists());
 
     // A manual pin in the settings document beats the discovery, key by key.
-    host.settings_action(
-        window,
-        SettingsAction::SetEndpoint(EndpointKind::Platform, Some("https://manual-gw.test".into())),
-    )
-    .unwrap();
-    host.flush_settings();
+    let pinned = |endpoints: serde_json::Value| {
+        let document = serde_json::json!({ "v": 1, "ui": {}, "endpoints": endpoints });
+        write(composition.layout.path(LayoutKey::Settings), document.to_string().as_bytes());
+        host.settings_action(window, SettingsAction::Reload).unwrap();
+        host.flush_settings();
+    };
+    pinned(serde_json::json!({ "platform": "https://manual-gw.test" }));
     let route = host.resolve_endpoints().unwrap();
     assert_eq!(route.source, EndpointSource::Manual);
     assert_eq!(route.preferred.platform.as_str(), "https://manual-gw.test");
     assert_eq!(route.preferred.account.as_str(), "https://found-account.test", "unpinned keys keep the discovery");
-    host.settings_action(window, SettingsAction::ResetEndpoints).unwrap();
-    host.flush_settings();
+    pinned(serde_json::json!({}));
     assert_eq!(host.resolve_endpoints().unwrap().source, EndpointSource::Discovery);
 
     // Sign-out ends the account but keeps the discovery, like the desktop baseline.
@@ -940,11 +940,9 @@ fn a_job_an_engine_starts_belongs_to_the_run_whose_session_asked_for_it() {
         prompt: String::from("review the changes"),
         enabled: true,
         schedule: ScheduleSpec::Interval { every_minutes: 60 },
-        overlap: OverlapPolicy::Skip,
         catch_up: CatchUpPolicy::SkipMissed,
         anchor,
         next_due: None,
-        queued: None,
     };
     host.upsert_automation(task).unwrap();
     host.automation_action(rt.state.window(), AutomationAction::RunNow(id)).unwrap();
@@ -1110,7 +1108,7 @@ fn a_sign_in_brings_the_platform_catalog_of_that_account_and_a_refused_read_is_r
 /// account were found nor which models it was offered. A credentials clear leaves both, as a sign-out does.
 #[test]
 fn a_data_clear_forgets_where_the_account_was_served_and_what_it_was_offered() {
-    for (action, is_data) in [(SettingsAction::ClearCredentials, false), (SettingsAction::ClearData, true)] {
+    for level in [ClearLevel::Credentials, ClearLevel::Data] {
         let root = TempRoot::new("w1-traces", BuildChannel::Dev);
         let composition = sealed_composition(&root);
         let website = Arc::new(Website::default());
@@ -1132,7 +1130,7 @@ fn a_data_clear_forgets_where_the_account_was_served_and_what_it_was_offered() {
         assert_eq!(of_account.0.source, EndpointSource::Discovery);
         assert!(first.0 != of_account.0 && first.1 != of_account.1, "{first:?} {of_account:?}");
 
-        host.settings_action(rt.state.window(), action).unwrap();
+        host.clear_as_asked(rt.state.window(), level).unwrap();
         let deadline = std::time::Instant::now() + StepGate::PATIENCE;
         while !matches!(host.clear_phase(), ClearPhase::Completed { .. } | ClearPhase::Aborted { .. }) {
             assert!(std::time::Instant::now() < deadline, "{:?}", host.clear_phase());
@@ -1142,7 +1140,7 @@ fn a_data_clear_forgets_where_the_account_was_served_and_what_it_was_offered() {
         host.flush_background();
         assert!(matches!(host.clear_phase(), ClearPhase::Completed { .. }), "{:?}", host.clear_phase());
         assert_eq!(host.account_snapshot().unwrap().auth_state, AuthState::SignedOut);
-        assert_eq!(known(&host), if is_data { first } else { of_account });
+        assert_eq!(known(&host), if level == ClearLevel::Data { first } else { of_account });
     }
 }
 
@@ -1163,6 +1161,55 @@ fn a_sign_in_that_could_not_be_stored_says_so() {
     refresh(&mut rt);
     assert_eq!(notice(&rt), Some(HostNotice::Says(Message::AccountNotKeptKeychain)));
     assert!(!composition.layout.path(LayoutKey::Auth).exists());
+}
+
+/// Another program holds the folder of the credentials when the user signs out, a backup say: the stored sign-in
+/// stays there, and no later run takes it up. The user is told, and it goes as soon as it can.
+#[cfg(unix)]
+#[test]
+fn who_signed_out_stays_signed_out_in_later_runs_although_the_stored_sign_in_could_not_be_removed() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = TempRoot::new("w1-signed-out", BuildChannel::Dev);
+    let composition = sealed_composition(&root);
+    let stored = composition.layout.path(LayoutKey::Auth).to_path_buf();
+    let hold = |is_held| {
+        let mode = if is_held { 0o500 } else { 0o700 };
+        fs::set_permissions(stored.parent().unwrap(), fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let is_in = |host: &DesktopHost| {
+        let account = host.account_snapshot().unwrap();
+        (account.auth_state, account.account.map(|account| account.as_str().to_owned()))
+    };
+    let out = (AuthState::SignedOut, None);
+
+    let mut rt = signed_in(&composition, &Arc::new(Website::default()), false);
+    assert!(stored.exists());
+    hold(true);
+    let window = rt.state.window();
+    let epoch = host_of(&rt).account_snapshot().unwrap().epoch;
+    let pressed = host_of(&rt).account_action(window, feature_account::FeatureAction::SignOut { epoch });
+    refresh(&mut rt);
+    assert_eq!(is_in(host_of(&rt)), out);
+    assert!(stored.exists());
+    let said = codepuppy_desktop::HostError::OperationRefused(Message::AccountSignInLeft);
+    assert_eq!(pressed, Err(said));
+    drop(rt);
+
+    // The next start finds it held still, and the one after it does not.
+    for is_held in [true, false] {
+        hold(is_held);
+        let host = connected(&composition, &Arc::new(Website::default()), StartOrder::AfterFirstFrame, false);
+        let _rt = runtime(host.open_window(Surface::Account), false);
+        host.poll_background();
+        host.flush_background();
+        assert_eq!(is_in(&host), out, "held: {is_held}");
+        assert_eq!(stored.exists(), is_held);
+    }
+
+    // Whoever signs in then is signed in in the next run.
+    drop(signed_in(&composition, &Arc::new(Website::default()), false));
+    let host = connected(&composition, &Arc::new(Website::default()), StartOrder::BeforeFirstFrame, false);
+    assert_eq!(is_in(&host), (AuthState::SignedIn, Some(String::from("acct_a"))));
 }
 
 // ── the user's own provider keys (EP-06) ────────────────────────────────────────────────────
@@ -1462,6 +1509,13 @@ const OWN_ENDPOINTS: &str = r#"{"v":1,"providers":[{"id":"my-openai","name":"My 
 "#;
 const OWN_ADDRESS: &str = "https://api.openai.com/v1";
 
+/// Saves `key` as the key of the endpoint of [`OWN_ENDPOINTS`].
+fn save_own_key(host: &DesktopHost, key: &str) {
+    let service = ServiceAt { provider: provider("my-openai"), address: OWN_ADDRESS.to_owned() };
+    let save = codepuppy_account::Command::SetServiceKey { service, api_key: secret(key) };
+    host.account_service().unwrap().apply(save).unwrap();
+}
+
 /// An engine nobody may start: whoever reads its registration fails the test.
 struct Asleep;
 
@@ -1491,9 +1545,8 @@ fn rt01_a_cold_start_has_the_stored_models_and_says_what_each_lacks_without_an_e
     let mut environment = outside(&website, StartOrder::BeforeFirstFrame, false);
     environment.account_link = Some(Arc::clone(&first));
     let rt = signed_in_at(&composition.desktop_host(signed_out_config(), environment), &website);
-    for own in ["deepseek", "my-openai"] {
-        first.save_byok_key(provider(own), secret("sk-w1-cold")).unwrap();
-    }
+    first.save_byok_key(provider("deepseek"), secret("sk-w1-cold")).unwrap();
+    save_own_key(host_of(&rt), "sk-w1-cold");
     drop(rt);
     let direct = serde_json::from_str::<Value>(BYOK_CATALOG).unwrap()["value"].take().to_string().into_bytes();
     write(layout.path(LayoutKey::ByokCatalog), &direct);
@@ -1845,8 +1898,14 @@ impl CallingEngine {
             return Some((platform.base_url.to_string(), platform.credential.expose_secret().clone()));
         }
         let display = provider.strip_suffix("-byok").unwrap_or(provider);
-        let (_, key) = access.provider_keys.into_iter().find(|(keyed, _)| keyed.as_str() == display)?;
-        let address = byok_adapter(display).map_or(OWN_ADDRESS, |adapter| adapter.base_url);
+        let (address, key) = if let Some(adapter) = byok_adapter(display) {
+            let (_, key) = access.provider_keys.into_iter().find(|(keyed, _)| keyed.as_str() == display)?;
+            (adapter.base_url.to_owned(), key)
+        } else {
+            let (service, key) =
+                access.service_keys.into_iter().find(|(keyed, _)| keyed.provider.as_str() == display)?;
+            (service.address, key)
+        };
         let (_, here) = self.elsewhere.iter().find(|(there, _)| *there == address)?;
         Some((here.clone(), key.expose_secret().clone()))
     }
@@ -2012,7 +2071,7 @@ fn p0_03_each_of_the_three_routes_streams_a_whole_answer_and_a_missing_key_never
     // The keys are saved, and an engine that has them registers the provider.
     let link = engine.account.get().unwrap();
     link.save_byok_key(provider("deepseek"), secret("sk-w1-direct")).unwrap();
-    link.save_byok_key(provider("my-openai"), secret("sk-w1-own")).unwrap();
+    save_own_key(host_of(&rt), "sk-w1-own");
     world.engine.state().platform.push((BYOK.to_owned(), String::from("deepseek-v4-pro")));
     drop((engine, rt));
     let (engine, mut rt) = life();

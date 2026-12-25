@@ -94,7 +94,7 @@ impl HostCore {
             }
             _ => match link {
                 Opening::Link { route, by_user } => self.land(window, &route, by_user),
-                Opening::Folder { .. } => LinkOutcome::Refused(window),
+                Opening::Folder { .. } | Opening::File { .. } => LinkOutcome::Refused(window),
             },
         }
     }
@@ -106,10 +106,28 @@ impl DesktopHost {
     /// (in the background of a staged start);
     /// every other link goes to the newest ready window, or waits for the first one.
     pub fn ingest_deep_link(&self, link: &str) -> Result<LinkOutcome, HostError> {
+        self.ingest_link(link, false)
+    }
+
+    /// The link a notice stands for, which was clicked. The notice of a chat leads to the window that has it.
+    pub(crate) fn follow_notice(&self, link: &str) -> Result<LinkOutcome, HostError> {
+        self.ingest_link(link, true)
+    }
+
+    fn ingest_link(&self, link: &str, is_clicked: bool) -> Result<LinkOutcome, HostError> {
         let ingested = self.core.borrow_mut().links.ingest(link)?;
         match ingested {
             Ingested::Queued => Ok(LinkOutcome::Queued),
-            Ingested::Deliver { window, route } => Ok(self.core.borrow_mut().deliver(window, route, false)),
+            Ingested::Deliver { window, route } => {
+                let mut core = self.core.borrow_mut();
+                let has_it = match &route {
+                    DeepLinkRoute::OpenChat { session_id: Some(session), .. } if is_clicked => {
+                        core.windows_with(session).pop()
+                    }
+                    _ => None,
+                };
+                Ok(core.deliver(has_it.unwrap_or(window), route, false))
+            }
             Ingested::Auth(route) => self.complete_sign_in(route),
         }
     }

@@ -32,6 +32,7 @@ use codepuppy_session::timeline::{
 };
 use codepuppy_ui::Locale;
 use codepuppy_ui::host::Runtime;
+use codepuppy_workspace::{ClearLevel, ClearPhase};
 use feature_settings::{AlertKind, FeatureAction as SettingsAction};
 use production::*;
 use support::*;
@@ -257,6 +258,70 @@ fn a_turn_that_is_cut_off_is_told_once_as_one_that_failed() {
     chat.says(&session, TimelineEvent::ExecutionStarted { turn_id: None });
     chat.says(&session, TimelineEvent::ExecutionCutOff);
     assert_eq!(chat.hears(), (vec![], sound("nope-03")), "whoever looks sees it");
+}
+
+/// Whose window the user looks at decides: the chat goes on in the one it was begun in, also after that went to
+/// another chat, and a second window in front of it shows nothing of it until it goes there itself. The click leads
+/// to the window that has the chat, and the other one stays where the user was.
+#[test]
+fn what_a_chat_comes_to_is_told_while_a_window_without_it_is_in_front() {
+    let mut chat = Chat::begun("notices-two-windows");
+    let (other, mut second) = open_drawn(&chat.host, Surface::Conversation);
+    let mut looks_at = |chat: &mut Chat, is_second: bool| {
+        chat.looks(!is_second);
+        second.window_focus(is_second);
+        second.frame(0.0);
+    };
+    let told = |chat: &mut Chat| {
+        chat.answers(None);
+        chat.asks(&format!("per_{}", chat.seq), "edit", "notes.md");
+        let (notices, sounds) = chat.hears();
+        assert_eq!(sounds, ["staplebops-01", "staplebops-02"], "it is heard wherever the user is");
+        notices.into_iter().map(|(title, _)| title).collect::<Vec<_>>()
+    };
+    let both = ["助手已完成回答", "有操作等待你批准"];
+
+    looks_at(&mut chat, true);
+    assert_eq!(told(&mut chat), both, "nobody sees the first window");
+    looks_at(&mut chat, false);
+    assert!(told(&mut chat).is_empty(), "the user looks at it");
+
+    // The first window begins a new chat.
+    chat.host.open_chat_session(chat.window, None).unwrap();
+    assert!(told(&mut chat).is_empty(), "its sidebar says how the chat is");
+    looks_at(&mut chat, true);
+    assert_eq!(told(&mut chat), both);
+
+    let session = chat.session.clone();
+    let shown = |chat: &Chat, window| chat.host.chat(window).unwrap().session;
+    chat.clicks.on(&NotificationTarget::Chat { session: session.clone(), folder: chat.outside.config().workspace });
+    chat.redraw();
+    assert_eq!((shown(&chat, chat.window), shown(&chat, other)), (Some(session.clone()), None));
+
+    chat.host.open_chat_session(other, Some(session)).unwrap();
+    chat.settles();
+    assert!(told(&mut chat).is_empty(), "the window in front has it now");
+}
+
+/// The user looks at the application after they cleared the data as they did before.
+#[test]
+fn a_window_in_front_is_so_after_the_data_was_cleared() {
+    let mut chat = Chat::begun("notices-cleared");
+    let tell = |chat: &Chat| {
+        let target = NotificationTarget::Chat { session: SessionId::new("ses_new").unwrap(), folder: None };
+        let (id, title, body) = (String::from("turn-ses_new"), String::from("助手已完成回答"), String::new());
+        let notice = Notice { id, title, body, group: None, sound: false, target };
+        chat.host.tell(Alert { kind: AlertKind::Agent, notice, is_always_shown: false });
+        chat.hears().0.len()
+    };
+    chat.looks(true);
+    assert_eq!(tell(&chat), 0);
+    chat.host.clear_as_asked(chat.window, ClearLevel::Data).unwrap();
+    let is_over = |host: &DesktopHost| matches!(host.clear_phase(), ClearPhase::Completed { .. });
+    poll_until(&chat.host, "the clear", is_over);
+    assert_eq!(tell(&chat), 0);
+    chat.looks(false);
+    assert_eq!(tell(&chat), 1);
 }
 
 /// The end of an automation is told by the switch of its task, whatever is in front; how it sounds is what the user

@@ -119,8 +119,10 @@ pub struct CustomProviderForm {
     pub model: String,
     /// Whether the models read images: the stored ones, and [`Checked::Mixed`] says it of some of them.
     pub images: Checked,
-    /// A new key. Blank keeps the one that is stored.
+    /// A new key. Blank keeps the one that is stored, which goes along to another address.
     pub api_key: Redacted<String>,
+    /// The endpoint got another key since the form was opened. That one was not given for an address typed here.
+    pub is_behind: bool,
     /// The save that has exactly this text on its way; none once the text changed since.
     pub saving: Option<u64>,
     pub problem: Option<FormProblem>,

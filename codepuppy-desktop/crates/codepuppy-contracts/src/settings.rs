@@ -1,5 +1,5 @@
 //! `UserSettingsV1` and the settings submission contract (design §4.7). Field names and
-//! defaults mirror `CODEPUPPY_SETTINGS_DEFAULTS` and `settings.example.json` exactly.
+//! defaults are those of `settings.example.json` exactly.
 
 use std::collections::BTreeMap;
 
@@ -9,41 +9,15 @@ use crate::primitives::{MutationFailure, RevisionToken};
 use crate::session::PromptDelivery;
 use crate::storage::StorageFailure;
 
-const fn yes() -> bool {
-    true
-}
-
-/// Where the mobile title bar sits.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum TitlebarPosition {
-    Top,
-    Bottom,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GeneralSettings {
-    pub auto_save: bool,
     pub release_notes: bool,
     /// Delivery used when sending while an answer is still running.
     pub followup: PromptDelivery,
-    pub show_file_tree: bool,
-    pub show_navigation: bool,
-    pub show_search: bool,
-    pub show_status: bool,
-    pub show_terminal: bool,
-    pub show_reasoning_summaries: bool,
-    pub shell_tool_parts_expanded: bool,
-    pub edit_tool_parts_expanded: bool,
-    #[serde(default = "yes")]
-    pub show_session_progress_bar: bool,
     pub show_custom_agents: bool,
     /// Editor bundle id used to open files; empty means the system default.
     pub open_files_with: String,
-    pub mobile_titlebar_position: TitlebarPosition,
-    #[serde(default)]
-    pub should_display_tabs_toast: bool,
 }
 
 /// Light or dark, as the user picked it; `System` follows the operating system.
@@ -78,17 +52,8 @@ impl ColorScheme {
 #[serde(rename_all = "camelCase")]
 pub struct AppearanceSettings {
     pub font_size: u32,
-    pub mono: String,
-    pub sans: String,
-    pub terminal: String,
     #[serde(default)]
     pub color_scheme: ColorScheme,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PermissionSettings {
-    pub auto_approve: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,14 +89,13 @@ pub struct SoundSettings {
     pub errors: String,
 }
 
-/// The eight preference groups of the `ui` section.
+/// The seven preference groups of the `ui` section.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CodePuppySettings {
     pub general: GeneralSettings,
     pub appearance: AppearanceSettings,
     pub keybinds: BTreeMap<String, String>,
-    pub permissions: PermissionSettings,
     pub memory: MemorySettings,
     pub models: ModelSettings,
     pub notifications: NotificationSettings,
@@ -142,32 +106,13 @@ impl Default for CodePuppySettings {
     fn default() -> Self {
         Self {
             general: GeneralSettings {
-                auto_save: true,
                 release_notes: true,
                 followup: PromptDelivery::Queue,
-                show_file_tree: false,
-                show_navigation: false,
-                show_search: false,
-                show_status: false,
-                show_terminal: false,
-                show_reasoning_summaries: false,
-                shell_tool_parts_expanded: false,
-                edit_tool_parts_expanded: false,
-                show_session_progress_bar: true,
                 show_custom_agents: false,
                 open_files_with: String::new(),
-                mobile_titlebar_position: TitlebarPosition::Top,
-                should_display_tabs_toast: false,
             },
-            appearance: AppearanceSettings {
-                font_size: 14,
-                mono: String::new(),
-                sans: String::new(),
-                terminal: String::new(),
-                color_scheme: ColorScheme::System,
-            },
+            appearance: AppearanceSettings { font_size: 14, color_scheme: ColorScheme::System },
             keybinds: BTreeMap::new(),
-            permissions: PermissionSettings { auto_approve: false },
             memory: MemorySettings { inject: true, max_items: 5 },
             models: ModelSettings { new_chat: String::new() },
             notifications: NotificationSettings { agent: true, permissions: true, errors: false },

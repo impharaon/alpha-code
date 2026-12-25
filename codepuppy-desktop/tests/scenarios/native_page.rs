@@ -33,16 +33,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use candidate::*;
-use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, ScheduleSpec};
+use codepuppy_automation::{AutomationTask, CatchUpPolicy, ScheduleSpec};
 use codepuppy_contracts::entities::AutomationId;
 use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
 use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::session::ChangeSide;
 use codepuppy_contracts::system::SystemFailure;
-use codepuppy_desktop::bindings::dialog::{CLEAR_CONFIRM_KEY, CONFIRM_KEY};
+use codepuppy_desktop::bindings::dialog::CONFIRM_KEY;
 use codepuppy_desktop::bindings::gone::GONE_KEY;
 use codepuppy_desktop::bindings::palette::PALETTE;
 use codepuppy_desktop::bindings::problems::PROBLEMS_KEY;
+use codepuppy_desktop::bindings::project_trust::PROJECT_TRUST;
 use codepuppy_desktop::bindings::sidebar::NEW_KEY;
 use codepuppy_desktop::{DesktopHost, Surface, WALLET_SIZE, WindowShell};
 use codepuppy_storage::packages_db::DesiredState;
@@ -51,18 +52,21 @@ use codepuppy_ui::frame::ACCOUNT_KEY;
 use codepuppy_ui::host::{ElementInfo, Env, Key, Mods, Runtime, write_png};
 use codepuppy_ui::system::{LoginItemPort, LoginItemState};
 use codepuppy_ui::{Command, DiffPress, Locale, Message, diff_part_key, list_item_key};
+use codepuppy_workspace::ClearLevel;
 use entrypoints::*;
 use feature_automation::{FeatureAction as AutomationAction, TextInput};
 use feature_conversation::{COMPOSER, TIER_BUTTON};
 use feature_customization::{BUILTIN_SAVE_KEY, BUILTIN_TEXT_KEY, SEARCH_KEY};
+use feature_settings::FeatureAction as SettingsAction;
 use feature_workspace::{MARKDOWN_KEY, TURN_COMMENT_KEY, TURN_KEY, WorkspaceTab};
 use production::CountingKeys;
 use serde_json::{Value, json};
 use support::*;
 
-/// `clear-credentials`, `clear-data` and `tooltip` are not among those of `shot.ts`: the released client asks the
-/// first two in a box of the system, which no page has.
-const PAGES: [&str; 74] = [
+/// `clear-credentials`, `clear-data`, `project-trust`, `tooltip` and `account-old` are not among those of `shot.ts`:
+/// the released client asks the first three in a box of the system, which no page has, and drops what it could not
+/// refresh.
+const PAGES: [&str; 77] = [
     "home",
     "chat",
     "composer",
@@ -72,6 +76,7 @@ const PAGES: [&str; 74] = [
     "settings-appearance",
     "settings-notifications",
     "settings-keybinds",
+    "settings-memory",
     "settings-runtimes",
     "settings-diagnostics",
     "settings-problems",
@@ -81,6 +86,7 @@ const PAGES: [&str; 74] = [
     "account-bills",
     "account-loading",
     "account-failed",
+    "account-old",
     "account-menu",
     "wallet-loading",
     "wallet-failed",
@@ -136,6 +142,7 @@ const PAGES: [&str; 74] = [
     "block",
     "clear-credentials",
     "clear-data",
+    "project-trust",
     "tooltip",
 ];
 
@@ -149,11 +156,25 @@ const HAS: [(&str, Option<&str>, bool); 5] = [
     ("package:supabase", None, true),
 ];
 
+/// What the project of `project-trust` keeps beside its code.
+const PROJECT_SETTINGS: &str = r#"{
+  "mcp": { "github": { "type": "local", "command": ["npx"] }, "linear": { "type": "remote", "url": "https://l.test" } },
+  "agent": { "reviewer": { "permission": { "edit": "deny" }, "model": "test/m" } }
+}"#;
+
 /// The pages of the rail, beside a chat whose model changed two files.
 const RAIL_PAGES: [&str; 7] = ["files", "changes", "comments", "terminal", "preview", "code", "block"];
 
-/// The size of a new window of the released client.
-const SIZE: (f32, f32) = (1280.0, 800.0);
+/// The size of a new window of the released client, or one as wide as `SHOT_WIDTH` says.
+fn size() -> (f32, f32) {
+    (asked_for("SHOT_WIDTH").unwrap_or(1280.0), 800.0)
+}
+
+/// What `scripts/native-pages/shot.ts` was given as `name`.
+fn asked_for<T: std::str::FromStr>(name: &str) -> Option<T> {
+    std::env::var(name).ok()?.parse().ok()
+}
+
 const SCALE: f32 = 2.0;
 
 const FLASH: &str = "DeepSeek V4 Flash";
@@ -278,13 +299,13 @@ fn main() {
     let machine = Machine::behind(Gateway::start(&world.platform), world, &folder, clock, 0);
     let (host, _) = machine.start_in(Locale::ZhCn);
     let shell = host.open_window_with(Surface::Workspace, Locale::ZhCn, None);
-    let mut app = App { rt: opened(shell.headless(SIZE, Env::new(false, SCALE))), machine: &machine, catalog };
+    let mut app = App { rt: opened(shell.headless(size(), Env::new(false, SCALE))), machine: &machine, catalog };
 
     app.begins(look == "dark", page);
     app.shows(page);
     // The pointer goes where nothing answers to it, and what it left has the time to fade.
     if page != "tooltip" {
-        app.rt.pointer_move(SIZE.0 / 2.0, 2.0);
+        app.rt.pointer_move(size().0 / 2.0, 2.0);
     }
     for _ in 0..30 {
         app.rt.frame(1.0 / 30.0);
@@ -303,7 +324,7 @@ fn main() {
         wallet.settle_all();
         draw(&mut wallet, WALLET_SIZE, Path::new(out));
     } else {
-        draw(&mut app.rt, SIZE, Path::new(out));
+        draw(&mut app.rt, size(), Path::new(out));
     }
     machine.world.nothing_left_this_computer();
     host.shutdown(Duration::from_secs(20));
@@ -321,7 +342,7 @@ fn draw<S: 'static>(rt: &mut Runtime<S>, size: (f32, f32), out: &Path) {
 /// What the account service of `world` says of the account `page` is about.
 fn has_the_account_of_the_released_side(world: &World, page: &str) {
     let mut state = world.platform.state();
-    let is_used_up = ["account-used-up", "account-bills"].contains(&page);
+    let is_used_up = ["account-used-up", "account-bills", "account-old"].contains(&page);
     let (used, resets_in) = if is_used_up { (100, 300) } else { (38, 5000) };
     state.summary["plan"]["name"] = json!("专业版");
     state.summary["plan"]["window7d"] = json!({ "usedCredits": used, "limitCredits": 100, "resetsInMin": resets_in });
@@ -434,7 +455,8 @@ impl App<'_> {
         until_within(&mut self.rt, ENGINE_PATIENCE, what, done);
     }
 
-    /// The folder, the look, the account and the model of somebody who has used the application before.
+    /// The folder, the look, the font size, the account and the model of somebody who has used the application
+    /// before. For the page with a problem the platform never told its models.
     fn begins(&mut self, dark: bool, page: &str) {
         fill(&mut self.rt, "workspace/folder-input", self.machine.world.directory().as_str());
         self.press("workspace/open-folder");
@@ -443,6 +465,11 @@ impl App<'_> {
         self.press("settings/tab-appearance");
         self.press(if dark { "settings/theme#1" } else { "settings/theme#0" });
         self.press("settings/tab-general");
+        if let Some(font) = asked_for("SHOT_FONT") {
+            self.host().settings_action(id_of(&self.rt), SettingsAction::SetFontSize(font)).unwrap();
+            self.host().flush_settings();
+            refresh(&mut self.rt);
+        }
         go(&mut self.rt, Surface::Account);
         sign_in(&self.machine.world, &mut self.rt, "account/sign-in", "acct_screen");
         if ["models-failed", "settings-problems"].contains(&page) {
@@ -468,6 +495,13 @@ impl App<'_> {
                 self.until("the card", |rt| element(rt, &card("allow-once")).is_some());
             }
             "chat" => self.chats(),
+            "project-trust" => {
+                let own = Path::new(self.machine.world.directory().as_str()).join(".codepuppy");
+                write(&own.join("codepuppy.jsonc"), PROJECT_SETTINGS.as_bytes());
+                write(&own.join("plugins/sync.js"), b"export default {}\n");
+                self.chats();
+                self.until("the question", |rt| element(rt, PROJECT_TRUST).is_some());
+            }
             "composer" => {
                 self.chats();
                 compose(&mut self.rt, COMPOSER, "ba san jian shi", &WRITTEN.join("\n"));
@@ -481,6 +515,7 @@ impl App<'_> {
             "settings-appearance"
             | "settings-notifications"
             | "settings-keybinds"
+            | "settings-memory"
             | "settings-runtimes"
             | "settings-diagnostics" => {
                 go(&mut self.rt, Surface::Settings);
@@ -493,6 +528,12 @@ impl App<'_> {
                 press(&mut self.rt, PROBLEMS_KEY);
             }
             "account" | "account-used-up" => go(&mut self.rt, Surface::Account),
+            "account-old" => {
+                go(&mut self.rt, Surface::Account);
+                let lost = ["GET /v1/account/summary", "GET /v1/billing/transactions"].map(|line| (line.to_owned(), 0));
+                self.machine.world.platform.state().account_errors.extend(lost);
+                look_at_account_again(&mut self.rt);
+            }
             "account-bills" => {
                 go(&mut self.rt, Surface::Account);
                 self.rt.wheel(800.0, 500.0, -4000.0);
@@ -579,9 +620,9 @@ impl App<'_> {
             "gone" => self.goes_back_to_a_deleted_chat(),
             "clear-credentials" | "clear-data" => {
                 go(&mut self.rt, Surface::Settings);
-                self.press(&format!("settings/{page}"));
-                self.until("the question", |rt| element(rt, CLEAR_CONFIRM_KEY).is_some());
-                self.until("how much it is", |rt| page == "clear-credentials" || says(rt, "将删除约"));
+                let is_all = page == "clear-data";
+                ask_to_clear(&mut self.rt, if is_all { ClearLevel::Data } else { ClearLevel::Credentials });
+                self.until("how much it is", |rt| !is_all || says(rt, "将删除约"));
             }
             "tooltip" => {
                 let (x, y) = self.rt.find(Surface::Conversation.tab_key()).unwrap();
@@ -860,11 +901,9 @@ impl App<'_> {
             prompt: name.to_owned(),
             enabled,
             schedule,
-            overlap: OverlapPolicy::Skip,
             catch_up: CatchUpPolicy::SkipMissed,
             anchor: self.machine.world.clock.now_utc(),
             next_due: None,
-            queued: None,
         };
         // It stays in the folder it was made in.
         let daily = task(made.id.as_str(), DAILY, true, made.schedule);

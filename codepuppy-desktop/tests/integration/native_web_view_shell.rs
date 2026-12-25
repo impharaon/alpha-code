@@ -48,11 +48,10 @@ use codepuppy_platform::{HostTarget, RootOwnership, host_target};
 use codepuppy_preview::{Command as PreviewCommand, PageZoom, PreviewBody, PreviewStatus, ReadyPreview};
 use codepuppy_ui::host::{App, AppHandle, Env};
 use codepuppy_ui::{Message, UiIntent};
-use codepuppy_workspace::ClearPhase;
+use codepuppy_workspace::{ClearLevel, ClearPhase};
 use entrypoints::{LOST_PAGE, PATIENCE, World, opened, sign_in};
 use feature_account::wallet::{AGAIN_COMMAND, WALLET_VIEW_KEY};
 use feature_account::{FeatureAction, WebPage};
-use feature_settings::FeatureAction as SettingsAction;
 use supervised::is_screen_locked;
 use support::VIEWPORT;
 
@@ -60,6 +59,7 @@ const PREVIEW: &str = "a_preview_is_drawn_in_its_place_while_its_page_is_shown";
 const DOCUMENT: &str = "a_document_is_laid_out_in_its_place_at_the_size_the_user_wants";
 const WALLET: &str = "the_wallet_is_drawn_in_a_window_of_its_own_and_goes_with_that_and_its_account";
 const QUITS: &str = "quitting_right_after_the_sign_out_leaves_nothing_of_the_wallet";
+const STAYS: &str = "a_wallet_the_system_did_not_give_up_goes_while_the_application_stays_open";
 const FAILS: &str = "a_wallet_that_does_not_load_says_so_and_loads_when_it_is_asked_for_again";
 const CLEARS: &str = "a_clear_leaves_nothing_the_system_keeps_of_the_wallet_or_says_that_it_does";
 /// The button of the window of the wallet that asks for its page again.
@@ -91,14 +91,15 @@ fn main() {
         return;
     }
     let (mut chosen, home) =
-        supervised::begin_as(&[QUITS, FAILS, CLEARS, PREVIEW, DOCUMENT, WALLET], as_an_application);
+        supervised::begin_as(&[QUITS, STAYS, FAILS, CLEARS, PREVIEW, DOCUMENT, WALLET], as_an_application);
     match std::env::var(ALONE).as_deref() {
         Ok(QUITS) => return signs_out_and_quits(&home),
+        Ok(STAYS) => return signs_out_and_stays(&home),
         Ok(FAILS) => return opens_a_wallet_twice(),
         Ok(CLEARS) => return clears_the_data(&home),
         _ => {}
     }
-    for alone in [QUITS, FAILS, CLEARS] {
+    for alone in [QUITS, STAYS, FAILS, CLEARS] {
         if !chosen.contains(&alone) {
             continue;
         }
@@ -216,6 +217,38 @@ fn signs_out_and_quits(home: &Path) {
     });
 }
 
+/// The system cannot remove what it keeps of the wallet as the user signs out. The application stays open, and
+/// some seconds after the system can it is gone, though nobody touches anything.
+fn signs_out_and_stays(home: &Path) {
+    let Started { world, app, window, partitions, .. } = Started::now();
+    let library = home.join("Library");
+    run_while(app, move || {
+        window.press(WebPage::TopUp.command());
+        until("the page was loaded", || !beats(&world).is_empty());
+        until("and keeps something on the disk", || files_with(&library, KEPT) > 0);
+        let stores = web_view_stores(&partitions).unwrap();
+        assert!(stores.len() == 1 && stores[0].starts_with(&library), "{stores:?}");
+        let allow = |mode| std::fs::set_permissions(&stores[0], Permissions::from_mode(mode)).unwrap();
+        allow(0o500);
+        window
+            .ask(|shell| {
+                let epoch = shell.host().account_snapshot().unwrap().epoch;
+                shell.host().account_action(shell.window(), FeatureAction::SignOut { epoch })
+            })
+            .unwrap();
+        until("nobody could remove it", || {
+            window.ask(|shell| !shell.host().epoch_log().last().unwrap().wiped.failures.is_empty())
+        });
+        assert_eq!(web_view_stores(&partitions).unwrap(), stores);
+        allow(0o700);
+        // The clock of the application is one of the test.
+        world.clock.advance_millis(10_000);
+        until("it goes by itself", || web_view_stores(&partitions).unwrap().is_empty());
+        assert_eq!((files_with(&library, KEPT), storages_in(&library)), (0, Vec::new()));
+        std::process::exit(0);
+    });
+}
+
 /// The connection ends before the page is there; the user reads that and has it asked for again.
 fn opens_a_wallet_twice() {
     let Started { world, app, window, .. } = Started::now();
@@ -275,7 +308,7 @@ fn clears_the_data(home: &Path) {
         let allow = |mode| std::fs::set_permissions(&stores[0], Permissions::from_mode(mode)).unwrap();
         // What became of the clear and what is on the disk at that moment.
         let clear = || {
-            window.ask(|shell| shell.host().settings_action(shell.window(), SettingsAction::ClearData)).unwrap();
+            window.ask(|shell| shell.host().clear_as_asked(shell.window(), ClearLevel::Data)).unwrap();
             let mut ended = None;
             until("the end of the clear", || {
                 let partitions = partitions.clone();

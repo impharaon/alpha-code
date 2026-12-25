@@ -22,14 +22,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use codepuppy_account::AuthState;
-use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, ScheduleSpec};
+use codepuppy_automation::{AutomationTask, CatchUpPolicy, ScheduleSpec};
 use codepuppy_contracts::entities::{AccountEpoch, AutomationId, CanonicalDirectory, SessionId, WindowId};
 use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
-use codepuppy_contracts::models::ModelSource;
+use codepuppy_contracts::models::{EngineModelFacts, ModelSource};
 use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::primitives::ResourceLease;
 use codepuppy_contracts::runtime::RuntimeState;
+use codepuppy_desktop::bindings::dialog::{CLEAR_CONFIRM_KEY, CLEAR_CREDENTIALS_KEY};
 use codepuppy_desktop::runtime::ResourceKind;
 use codepuppy_desktop::{AccountEpochSink, CompositionProfile, DesktopHost, HostError, LinkOutcome, Surface};
 use codepuppy_platform::web_surface::{BackendOperation, EpochWipeReport, WalletOwner};
@@ -38,7 +39,9 @@ use codepuppy_session::AttachmentRef;
 use codepuppy_ui::Message;
 use codepuppy_ui::frame::{SIDEBAR_EDGE_KEY, SIDEBAR_KEY};
 use codepuppy_ui::host::{Ime, Key, Mods};
-use codepuppy_workspace::{ClearAbortReason, ClearPhase, ClearSubsystem, MEMORY_CONTEXT_DIR, MemoryPorts, MemoryScope};
+use codepuppy_workspace::{
+    ClearAbortReason, ClearLevel, ClearPhase, ClearSubsystem, MEMORY_CONTEXT_DIR, MemoryPorts, MemoryScope,
+};
 use feature_account::{AccountEditionChoice, FeatureAction as AccountAction};
 use feature_automation::FeatureAction as AutomationAction;
 use feature_conversation::{ATTACHMENT_INPUT, FeatureAction as ConversationAction};
@@ -61,11 +64,9 @@ fn hourly_brief(outside: &Outside) -> AutomationTask {
         prompt: String::from("写一份晨报"),
         enabled: true,
         schedule: ScheduleSpec::Interval { every_minutes: 60 },
-        overlap: OverlapPolicy::Skip,
         catch_up: CatchUpPolicy::SkipMissed,
         anchor: outside.clock.now_utc(),
         next_due: None,
-        queued: None,
     }
 }
 
@@ -172,7 +173,11 @@ fn unheard_wipe(host: &DesktopHost) -> bool {
 
 /// Presses for a data clear in `window` and waits for its end, which it returns.
 fn clear(host: &DesktopHost, window: WindowId) -> ClearPhase {
-    host.settings_action(window, SettingsAction::ClearData).unwrap();
+    clear_of(host, window, ClearLevel::Data)
+}
+
+fn clear_of(host: &DesktopHost, window: WindowId, level: ClearLevel) -> ClearPhase {
+    host.clear_as_asked(window, level).unwrap();
     poll_until(host, "the clear", is_over);
     host.clear_phase()
 }
@@ -180,16 +185,28 @@ fn clear(host: &DesktopHost, window: WindowId) -> ClearPhase {
 /// Presses for a data clear in `window` and stops it as it begins to remove. It goes on once what this
 /// returns was told.
 fn hold_the_wipe(host: &DesktopHost, window: WindowId, terminals: &Terminals) -> Sender<()> {
+    hold_the_wipe_behind(host, window, terminals, || {})
+}
+
+/// The same with `meanwhile`, which is done while the clear still ends what runs.
+fn hold_the_wipe_behind(
+    host: &DesktopHost,
+    window: WindowId,
+    terminals: &Terminals,
+    meanwhile: impl FnOnce(),
+) -> Sender<()> {
+    let mut meanwhile = Some(meanwhile);
     let (mut tell, told) = channel();
     *terminals.told.lock().unwrap() = Some(told);
     let before = terminals.looks.load(Ordering::SeqCst);
-    host.settings_action(window, SettingsAction::ClearData).unwrap();
+    host.clear_as_asked(window, ClearLevel::Data).unwrap();
     // It may look at the terminals more than once before it removes anything, and does as it begins to.
     for looks in before + 1.. {
         poll_until(host, "the next step of the clear", |_| terminals.looks.load(Ordering::SeqCst) == looks);
         if matches!(host.clear_phase(), ClearPhase::Wiping { .. }) {
             break;
         }
+        meanwhile.take().into_iter().for_each(|meanwhile| meanwhile());
         let (next, told) = channel();
         *terminals.told.lock().unwrap() = Some(told);
         tell.send(()).unwrap();
@@ -316,7 +333,7 @@ fn a_clear_that_finds_something_running_again_removes_nothing_and_can_be_repeate
 /// An engine that did not come up runs nothing. Whoever clears because of that is not kept waiting for its end.
 #[test]
 fn an_engine_that_could_not_start_holds_up_no_clear() {
-    for level in [SettingsAction::ClearCredentials, SettingsAction::ClearData] {
+    for level in [ClearLevel::Credentials, ClearLevel::Data] {
         let root = TempRoot::new("clear-no-engine", BuildChannel::Dev);
         let outside = Outside::new(CountingEngine::managed());
         let (host, window, _rt) = start(&outside, &root, &Arc::default());
@@ -327,7 +344,7 @@ fn an_engine_that_could_not_start_holds_up_no_clear() {
         poll_until(&host, "the refusal", |host| host.pending_background_jobs() == 0);
         assert_eq!(host.resource_states(ResourceKind::Engine), [RuntimeState::Degraded]);
 
-        host.settings_action(window, level).unwrap();
+        host.clear_as_asked(window, level).unwrap();
         poll_until(&host, "the clear", is_over);
         assert!(matches!(host.clear_phase(), ClearPhase::Completed { .. }), "{:?}", host.clear_phase());
         assert_eq!(account_of(&host), None);
@@ -383,8 +400,8 @@ fn an_engine_left_behind_that_cannot_be_ended_keeps_everything_until_it_has_gone
     host.flush_settings();
     let before = files(&root.path);
 
-    for level in [SettingsAction::ClearData, SettingsAction::ClearCredentials] {
-        host.settings_action(window, level).unwrap();
+    for level in [ClearLevel::Data, ClearLevel::Credentials] {
+        host.clear_as_asked(window, level).unwrap();
         // It is given the time every engine has to end.
         let deadline = Instant::now() + Duration::from_secs(60);
         while !is_over(&host) {
@@ -470,7 +487,7 @@ fn an_account_that_signs_in_while_the_data_root_is_emptied_is_gone_with_it() {
             std::thread::sleep(Duration::from_millis(1));
         }
     };
-    host.settings_action(window, SettingsAction::ClearData).unwrap();
+    host.clear_as_asked(window, ClearLevel::Data).unwrap();
     poll_until(&host, "the wipe", |host| matches!(host.clear_phase(), ClearPhase::Wiping { .. }));
     // The step that empties the data root ends; the host hears of it once it looks again, which it does
     // not before the account is signed in.
@@ -509,7 +526,7 @@ fn what_is_typed_after_the_data_root_was_emptied_stays() {
         poll_until(&host, "the project", |host| host.chat(other).is_some());
         let type_in = |text: &str| host.conversation_action(other, ConversationAction::EditDraft(text.to_owned()));
         type_in("before the wipe").unwrap();
-        host.settings_action(window, SettingsAction::ClearData).unwrap();
+        host.clear_as_asked(window, ClearLevel::Data).unwrap();
         poll_until(&host, "the wipe", |host| matches!(host.clear_phase(), ClearPhase::Wiping { .. }));
         let deadline = Instant::now() + Duration::from_secs(10);
         while !unheard_wipe(&host) {
@@ -547,7 +564,7 @@ fn a_run_a_wake_was_starting_is_recorded_before_the_data_root_is_emptied_and_goe
     assert!(host.on_system_wake(), "the run is due");
     poll_until(&host, "the hand-over", |_| handing_over.entered() == 1);
 
-    host.settings_action(window, SettingsAction::ClearData).unwrap();
+    host.clear_as_asked(window, ClearLevel::Data).unwrap();
     let pressed = Instant::now();
     poll_until(&host, "the clear goes on", |host| {
         let phase = host.clear_phase();
@@ -577,7 +594,7 @@ fn a_clear_that_could_not_finish_says_so_after_an_account_change_and_finishes_th
     host.flush_background();
 
     *terminals.told.lock().unwrap() = Some(told);
-    host.settings_action(window, SettingsAction::ClearData).unwrap();
+    host.clear_as_asked(window, ClearLevel::Data).unwrap();
     sign_out(&host, window);
     assert!(matches!(host.clear_phase(), ClearPhase::Quiescing { .. }), "{:?}", host.clear_phase());
     tell.send(()).unwrap();
@@ -807,6 +824,8 @@ fn goes_with_the_clear(
             load.is_held || load.held() == 0
         });
     }
+    // A page that shows the models asks an engine for them again once the clear is over, and what that says is kept.
+    let starts = outside.engine.hold_starts();
     wipe.send(()).unwrap();
     poll_until(&host, "the clear", is_over);
     assert!(matches!(host.clear_phase(), ClearPhase::Completed { .. }), "{name}: {:?}", host.clear_phase());
@@ -822,7 +841,7 @@ fn goes_with_the_clear(
         }
         _ => assert!(is_empty(&root) && text.is_empty(), "{name}: {left:?}"),
     }
-    // A page that shows the models asks an engine for them again once the clear is over.
+    starts.release(usize::MAX);
     poll_until(&host, "the engine that was asked for", |host| {
         !host.resource_states(ResourceKind::Engine).contains(&RuntimeState::Starting)
     });
@@ -891,36 +910,60 @@ fn the_last_folder_opened_while_a_clear_removes_goes_with_it() {
     );
 }
 
-#[test]
-fn an_endpoint_saved_while_a_clear_removes_goes_with_it() {
-    let fields = [
+/// `window` adds a service of its own on the models page.
+fn save_an_endpoint(host: &DesktopHost, window: WindowId) {
+    host.set_surface(window, Surface::Models);
+    host.picker_action(window, PickerAction::AddCustomProvider).unwrap();
+    for (field, text) in [
         (CustomProviderField::Id, "acme"),
         (CustomProviderField::Name, "Acme"),
         (CustomProviderField::BaseUrl, "https://api.acme.test/v1"),
         (CustomProviderField::Model, "acme-large"),
-    ];
-    goes_with_the_clear(
-        "endpoint",
-        "host",
-        |_, _| {},
-        |host, window| {
-            host.set_surface(window, Surface::Models);
-            host.picker_action(window, PickerAction::AddCustomProvider).unwrap();
-            for (field, text) in fields {
-                type_into(host, window, field.key(), text);
-            }
-            host.picker_action(window, PickerAction::SaveCustomProvider).unwrap();
-        },
-        |host| host.models_snapshot().custom_providers.is_some_and(|list| !list.entries().is_empty()),
-    );
+    ] {
+        type_into(host, window, field.key(), text);
+    }
+    host.picker_action(window, PickerAction::SaveCustomProvider).unwrap();
 }
 
-/// The sign-in pages of the wallet are not in the data root. They go before it does; when the system keeps one,
-/// the window hears that something is left, and the next clear removes it.
+fn has_an_endpoint(host: &DesktopHost) -> bool {
+    host.models_snapshot().custom_providers.is_some_and(|list| !list.entries().is_empty())
+}
+
 #[test]
-fn a_clear_removes_what_the_wallet_stored_with_the_system_and_says_when_it_could_not() {
-    let root = TempRoot::new("clear-wallet", BuildChannel::Dev);
+fn an_endpoint_saved_while_a_clear_removes_goes_with_it() {
+    goes_with_the_clear("endpoint", "host", |_, _| {}, save_an_endpoint, has_an_endpoint);
+}
+
+/// An engine that is to register the models of an endpoint starts on the data root. While a clear runs nobody
+/// starts one; when the clear could not remove anything it starts behind it.
+#[test]
+fn an_endpoint_saved_while_a_clear_fails_is_registered_behind_it() {
+    let root = TempRoot::new("clear-endpoint-stays", BuildChannel::Dev);
     let outside = Outside::new(CountingEngine::managed());
+    outside.engine.registers(&[("deepseek", "deepseek-chat")]);
+    let terminals = Arc::<Terminals>::default();
+    let (host, window, _rt) = start(&outside, &root, &terminals);
+    let (other, _drawn) = window_beside(&host, &outside, "other", Surface::Models);
+    // The page has what it asks an engine for by itself.
+    poll_until(&host, "the models", |host| host.models_snapshot().engine.facts != EngineModelFacts::NotReady);
+    let before = outside.engine.start_count();
+    let wipe = hold_the_wipe_behind(&host, window, &terminals, || {
+        save_an_endpoint(&host, other);
+        // Only the step of the clear is still to come.
+        poll_until(&host, "the endpoint", |host| has_an_endpoint(host) && host.pending_background_jobs() == 1);
+    });
+    assert_eq!(outside.engine.start_count(), before, "an engine started meanwhile");
+    terminals.left.store(1, Ordering::SeqCst);
+    wipe.send(()).unwrap();
+    poll_until(&host, "the clear", is_over);
+    assert!(matches!(host.clear_phase(), ClearPhase::Aborted { .. }), "{:?}", host.clear_phase());
+    poll_until(&host, "the engine that registers it", |_| outside.engine.start_count() == before + 1);
+    assert!(has_an_endpoint(&host));
+}
+
+/// The Production host of `root` with a window on the settings, and what the pages of the wallet stored with the
+/// system, which does not let go of it yet.
+fn start_with_wallet(outside: &Outside, root: &TempRoot) -> (DesktopHost, WindowId, Drawn, Arc<WalletPages>) {
     let partitions = root.path.join("Partitions");
     fs::create_dir_all(partitions.join("wallet-epoch-1-a")).unwrap();
     let pages = Arc::new(WalletPages {
@@ -930,12 +973,22 @@ fn a_clear_removes_what_the_wallet_stored_with_the_system_and_says_when_it_could
         is_owned: true.into(),
         refuses: true.into(),
     });
-    let mut composed = outside.compose(&root, CompositionProfile::Production).unwrap();
+    let mut composed = outside.compose(root, CompositionProfile::Production).unwrap();
     composed.environment.pty = Some(Arc::<Terminals>::default());
     composed.environment.web_surfaces = Some(pages.clone());
     let host = composed.desktop_host(outside.config());
-    let (window, _rt) = open_drawn(&host, Surface::Settings);
+    let (window, rt) = open_drawn(&host, Surface::Settings);
     poll_until(&host, "the restore", |host| host.schedule_l2_restore() && host.pending_background_jobs() == 0);
+    (host, window, rt, pages)
+}
+
+/// The sign-in pages of the wallet are not in the data root. They go before it does; when the system keeps one,
+/// the window hears that something is left, and the next clear removes it.
+#[test]
+fn a_clear_removes_what_the_wallet_stored_with_the_system_and_says_when_it_could_not() {
+    let root = TempRoot::new("clear-wallet", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let (host, window, _rt, pages) = start_with_wallet(&outside, &root);
 
     let kept = clear(&host, window);
     host.flush_background();
@@ -950,4 +1003,34 @@ fn a_clear_removes_what_the_wallet_stored_with_the_system_and_says_when_it_could
     assert!(pages.stored.lock().unwrap().is_empty(), "nothing is left as it says so");
     host.flush_background();
     assert_eq!(host.job_error(window), None);
+}
+
+/// The credentials are all that is cleared, and those of the pages of the wallet are among them: they have gone when
+/// the clear is over, or the window names them as what is left. The next clear removes them.
+#[test]
+fn a_clear_of_the_credentials_takes_what_the_wallet_stored_with_the_system() {
+    let root = TempRoot::new("clear-wallet-credentials", BuildChannel::Dev);
+    let outside = Outside::new(CountingEngine::managed());
+    let (host, window, mut rt, pages) = start_with_wallet(&outside, &root);
+    host.settings_action(window, SettingsAction::SetFontSize(19)).unwrap();
+    host.flush_background();
+
+    let kept = clear_of(&host, window, ClearLevel::Credentials);
+    assert!(matches!(kept, ClearPhase::Aborted { reason: ClearAbortReason::WipeFailed, .. }), "{kept:?}");
+    assert_eq!(host.job_error(window), Some(HostError::OperationRefused(Message::SettingsClearWalletStays)));
+    assert_eq!(pages.stored.lock().unwrap().len(), 1);
+
+    pages.refuses.store(false, Ordering::SeqCst);
+    host.run_command(window, codepuppy_ui::Command::ClearData).unwrap();
+    rt.invalidate();
+    rt.frame(0.0);
+    press_only(&mut rt, CLEAR_CREDENTIALS_KEY);
+    press_only(&mut rt, CLEAR_CONFIRM_KEY);
+    poll_until(&host, "the clear", is_over);
+    let cleared = host.clear_phase();
+    assert!(matches!(cleared, ClearPhase::Completed { .. }), "{cleared:?}");
+    assert!(pages.stored.lock().unwrap().is_empty(), "nothing is left as it says so");
+    host.flush_background();
+    assert_eq!(host.job_error(window), None);
+    assert_eq!(host.settings_snapshot().ui.map(|ui| ui.value.appearance.font_size), Some(19), "the rest stays");
 }

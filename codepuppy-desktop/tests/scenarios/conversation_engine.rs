@@ -21,6 +21,7 @@ mod support;
 #[path = "../support/wave2.rs"]
 mod wave2;
 
+use std::collections::BTreeSet;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
@@ -31,7 +32,7 @@ use candidate::*;
 use codepuppy_automation::RunPhase;
 use codepuppy_contracts::entities::{EnginePurpose, InstallScope, SessionId};
 use codepuppy_contracts::layout::LayoutKey;
-use codepuppy_contracts::session::PromptDelivery;
+use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
 use codepuppy_desktop::composition::managed_engine::ManagedEngineActivator;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
@@ -41,11 +42,12 @@ use codepuppy_extensions::encoding::decode_base64;
 use codepuppy_session::timeline::ExecutionStatus;
 use codepuppy_ui::components::StatusMark;
 use codepuppy_ui::host::{Env, Runtime};
-use codepuppy_ui::{Message, action_list_key};
+use codepuppy_ui::{Message, Node, action_list_key};
 use entrypoints::*;
 use feature_conversation::{
     ATTACH, ATTACHMENT_INPUT, COMPACT, COMPOSER, CONTEXT_BUTTON, CONTEXT_GROUPS, CONTEXT_SOURCES, CUT_OFF,
-    EXPORT_MARKDOWN, EXPORTED, HELD, INFO_BUTTON, INFO_FIGURES, OFFERS_MARKED, REVERTED, STOP, TIER_BUTTON, UNDO_EDIT,
+    EXPORT_MARKDOWN, EXPORTED, HELD, INFO_BUTTON, INFO_FIGURES, OFFERS_MARKED, REVERTED, STOP, TIER_BADGE, TIER_BUTTON,
+    UNDO_EDIT,
 };
 use feature_customization::{BUILTIN_SAVE_KEY, BUILTIN_TEXT_KEY};
 use feature_workspace::FeatureAction as WorkspaceAction;
@@ -56,6 +58,21 @@ use support::*;
 const SEND: &str = "conversation/send";
 const QUEUE: &str = "conversation/queue";
 const RECONCILE: &str = "conversation/reconcile";
+
+/// What stands before the id of a package in the key of its card.
+const PACKAGES: &str = "customization/installed/all/";
+
+/// The keys of the cards of the packages the user brought. A packaged application brings some of its own along, which
+/// stand in the same list.
+fn own_cards(rt: &Runtime<WindowShell>) -> Vec<String> {
+    let all = cards(rt, PACKAGES).into_iter().map(|(key, _)| key);
+    all.filter(|key| !key[PACKAGES.len()..].starts_with("package:")).collect()
+}
+
+/// Whether Enter would take `name` from the open list of the composer. The list also finds what only speaks of it.
+fn is_marked(rt: &Runtime<WindowShell>, name: &str) -> bool {
+    matches!(node(rt, OFFERS_MARKED), Some(Node::Text { text, .. }) if text == format!("↵ {name}"))
+}
 
 /// The user's messages the model was told, for every turn it was asked for.
 fn told(machine: &Machine) -> Vec<Vec<String>> {
@@ -135,6 +152,13 @@ impl<'a> Run<'a> {
         held
     }
 
+    /// Picks a tier next to the composer. The next message is sent in it.
+    fn chooses(&mut self, tier: &str) {
+        for control in [TIER_BUTTON, tier] {
+            press(&mut self.rt, control);
+        }
+    }
+
     fn queued(&self) -> Vec<String> {
         entries(&self.rt, QUEUE)
     }
@@ -180,11 +204,13 @@ fn machine(name: &str) -> Machine {
     machine
 }
 
-/// What is queued is told after the answer, what steers is told within its turn, a queued message can still
-/// steer or be withdrawn, and each goes out once.
+/// What is queued is told after the answer, what steers is told within its turn, a command like any other message, a
+/// queued message can still be withdrawn, and each goes out once.
 #[test]
 fn a_message_waits_for_the_answer_or_steers_it() {
     let machine = machine("chat-follow");
+    let commands = machine.world.root.compose().layout.path(LayoutKey::EngineGlobal).join("commands");
+    write(&commands.join("note.md"), b"Note $ARGUMENTS\n");
     let mut run = Run::start(&machine);
     run.begins();
     let held = run.is_answered("the plan", "first");
@@ -192,8 +218,10 @@ fn a_message_waits_for_the_answer_or_steers_it() {
     run.wait("the queue", |rt| entries(rt, QUEUE) == ["later"]);
     run.send("not at all", "conversation/send-queue");
     run.wait("the queue", |rt| entries(rt, QUEUE) == ["later", "not at all"]);
-    run.send("now", "conversation/send-steer");
-    run.wait("the empty field", |rt| value(rt, COMPOSER).is_empty());
+    for steers in ["now", "/note it down"] {
+        run.send(steers, "conversation/send-steer");
+        run.wait("the empty field", |rt| value(rt, COMPOSER).is_empty());
+    }
     let withdraw = action_list_key(QUEUE, run.queued().iter().position(|text| text == "not at all").unwrap(), "cancel");
     press(&mut run.rt, &withdraw);
     run.wait("it is withdrawn", |rt| !entries(rt, QUEUE).iter().any(|text| text == "not at all"));
@@ -203,28 +231,100 @@ fn a_message_waits_for_the_answer_or_steers_it() {
     machine.gateway.says_next("third");
     held.end();
     run.ends_with("third");
-    assert_eq!(told(&machine)[1..], [vec!["the plan", "now"], vec!["the plan", "now", "later"]]);
-    assert_eq!(rows(&run.rt), ["the plan", "first", "now", "second", "later", "third"]);
+    let within = ["the plan", "now", "Note it down"];
+    assert_eq!(told(&machine)[1..], [within.to_vec(), [&within[..], &["later"]].concat()]);
+    assert_eq!(rows(&run.rt), ["the plan", "first", "now", "Note it down", "second", "later", "third"]);
     assert_eq!(run.queued(), Vec::<String>::new());
+    assert!(element(&run.rt, WINDOW_ERROR_KEY).is_none());
+    run.quits();
+}
+
+/// A queued message sent at once does not wait for the answer on its way: that one ends, what it said stays, and
+/// only the message that was picked goes out. The other is told after it. One that a stop left waiting goes out
+/// the same way.
+#[test]
+fn a_queued_message_is_told_at_once_when_the_user_says_so() {
+    let machine = machine("chat-now");
+    let mut run = Run::start(&machine);
+    run.begins();
+    let slow = run.is_answered("again", "fourth");
+    for (text, waiting) in [("later", &["later"][..]), ("in between", &["later", "in between"][..])] {
+        run.send(text, "conversation/send-queue");
+        run.wait("the queue", |rt| entries(rt, QUEUE) == waiting);
+    }
+    let held = machine.gateway.holds_next();
+    press(&mut run.rt, &action_list_key(QUEUE, 1, "steer"));
+    run.wait("it is told", |_| told(&machine).len() == 2);
+    assert_eq!(told(&machine)[1], ["again", "in between"]);
+    poll_until(&run.host, "the model is let go", |_| slow.hung_up());
+    held.say("fifth");
+    run.wait("fifth", |rt| shows(rt, "fifth") && node(rt, STOP).is_some());
+    assert_eq!(run.queued(), ["later"]);
+
+    press(&mut run.rt, STOP);
+    run.wait("the turn is over", |rt| node(rt, STOP).is_none());
+    assert_eq!((run.queued().as_slice(), told(&machine).len()), (&[String::from("later")][..], 2));
+    machine.gateway.says_next("sixth");
+    press(&mut run.rt, &action_list_key(QUEUE, 0, "steer"));
+    run.ends_with("sixth");
+    assert_eq!(told(&machine)[2..], [["again", "in between", "later"]]);
+    assert_eq!(rows(&run.rt), ["again", "fourth", "in between", "fifth", "later", "sixth"]);
+    assert_eq!(run.queued(), Vec::<String>::new());
+    assert!(element(&run.rt, WINDOW_ERROR_KEY).is_none());
+    run.quits();
+}
+
+/// What starts runs in the tier something was sent in last, also a message that waited since before that. A tier
+/// that was only chosen counts for nothing: it is gone after a restart. The scenes `steps` and `restore`.
+#[test]
+fn a_message_that_waited_runs_in_the_tier_that_was_sent_in_last() {
+    let machine = machine("chat-tiers");
+    let folder = std::path::PathBuf::from(machine.world.directory().as_str());
+    let writes = |call: &str, file: &str| {
+        let input = json!({ "command": format!("echo kept > {file}"), "description": "keep it" });
+        machine.gateway.calls_next(call, "shell", &input);
+    };
+    let asks = |rt: &Runtime<WindowShell>| element(rt, &card("allow-once")).is_some();
+    let mut run = Run::start(&machine);
+    run.begins();
+
+    let held = run.is_answered("the plan", "first");
+    run.send("keep it", "conversation/send-queue");
+    run.wait("the queue", |rt| entries(rt, QUEUE) == ["keep it"]);
+    run.chooses("conversation/tier-ask");
+    run.send("and then", "conversation/send-queue");
+    run.wait("the queue", |rt| entries(rt, QUEUE) == ["keep it", "and then"]);
+    writes("call_asked", "asked.txt");
+    machine.gateway.says_next("second");
+    machine.gateway.says_next("third");
+    held.end();
+    run.wait("the card", asks);
+    assert!(!folder.join("asked.txt").exists());
+    press(&mut run.rt, &card("allow-once"));
+    run.ends_with("third");
+    assert!(folder.join("asked.txt").exists());
 
     let held = run.is_answered("again", "fourth");
-    run.send("in between", "conversation/send-queue");
-    run.wait("the queue", |rt| entries(rt, QUEUE) == ["in between"]);
-    press(&mut run.rt, &action_list_key(QUEUE, 0, "steer"));
-    let session = run.session();
-    run.wait("the engine lets it steer", |rt| {
-        let snapshot = host_of(rt).session_snapshot();
-        let queue = snapshot.timeline(&session).map(|timeline| timeline.dock().queue());
-        queue.is_some_and(|queue| queue.iter().all(|queued| queued.delivery == PromptDelivery::Steer))
-    });
+    run.send("keep that", "conversation/send-queue");
+    run.wait("the queue", |rt| entries(rt, QUEUE) == ["keep that"]);
+    run.chooses("conversation/tier-auto");
+    run.send("and the end", "conversation/send-queue");
+    run.wait("the queue", |rt| entries(rt, QUEUE) == ["keep that", "and the end"]);
+    writes("call_unasked", "unasked.txt");
     machine.gateway.says_next("fifth");
+    machine.gateway.says_next("sixth");
     held.end();
-    run.ends_with("fifth");
-    assert_eq!(run.queued(), Vec::<String>::new());
-    let turns = told(&machine);
-    assert_eq!(turns.len(), 5, "{turns:?}");
-    assert_eq!(turns[4][3..], ["again", "in between"]);
-    assert!(element(&run.rt, WINDOW_ERROR_KEY).is_none());
+    run.wait("the command", |rt| folder.join("unasked.txt").exists() || asks(rt));
+    assert!(!asks(&run.rt));
+    run.ends_with("sixth");
+
+    let session = run.session();
+    run.chooses("conversation/tier-read-only");
+    run.quits();
+    let mut run = Run::start(&machine);
+    run.host.open_chat_session(id_of(&run.rt), Some(session)).unwrap();
+    run.wait("the chat of before", |rt| rows(rt).last().is_some_and(|last| last == "sixth"));
+    assert_eq!(badge(&run.rt, TIER_BADGE), Some(Message::permission_tier(PermissionTier::Auto).key()));
     run.quits();
 }
 
@@ -337,9 +437,7 @@ fn a_command_that_asks_first_is_stopped_or_allowed() {
     write(&commands.join("ship.md"), b"---\nagent: plan\n---\n\nShip $ARGUMENTS\n");
     let mut run = Run::start(&machine);
     run.begins();
-    for control in [TIER_BUTTON, "conversation/tier-ask"] {
-        press(&mut run.rt, control);
-    }
+    run.chooses("conversation/tier-ask");
     run.send("/ship to staging", SEND);
     let asks = |rt: &Runtime<WindowShell>| element(rt, &card("allow-once")).is_some();
     run.wait("the card", asks);
@@ -464,9 +562,7 @@ fn what_is_changed_about_the_extensions_counts_without_a_new_start() {
         press(&mut run.rt, "customization/consent:allow");
         press(&mut run.rt, "app/customize-packages");
         let status = |rt: &Runtime<WindowShell>| {
-            let [(key, _)] = &cards(rt, "customization/installed/all/")[..] else {
-                return Some(String::from("absent"));
-            };
+            let [key] = &own_cards(rt)[..] else { return Some(String::from("absent")) };
             let status = node(rt, &format!("{key}:status"))?;
             Some(words_of(<&StatusMark>::try_from(&status).unwrap().label.as_ref()?))
         };
@@ -475,7 +571,7 @@ fn what_is_changed_about_the_extensions_counts_without_a_new_start() {
     };
     let is_offered = |run: &mut Run, asked: &str| {
         fill(&mut run.rt, COMPOSER, asked);
-        let is_there = node(&run.rt, OFFERS_MARKED).is_some();
+        let is_there = is_marked(&run.rt, asked);
         empty(&mut run.rt, COMPOSER);
         is_there
     };
@@ -593,7 +689,7 @@ fn the_model_works_with_a_skill_and_its_files_as_long_as_it_is_installed() {
     };
     let applies = |run: &mut Run| {
         run.wait("what is installed counts", |rt| {
-            let marks = cards(rt, "customization/installed/all/").into_iter().map(|(key, _)| format!("{key}:status"));
+            let marks = cards(rt, PACKAGES).into_iter().map(|(key, _)| format!("{key}:status"));
             let words = marks
                 .filter_map(|key| words_of(<&StatusMark>::try_from(&node(rt, &key)?).unwrap().label.as_ref()?).into());
             words.into_iter().all(|word| word != Message::CustomizationWordApplies.key())
@@ -607,6 +703,12 @@ fn the_model_works_with_a_skill_and_its_files_as_long_as_it_is_installed() {
         machine.gateway.turns().last().unwrap().texts("tool").pop().unwrap()
     };
     assert!(!loads(&mut run, "call_before").contains("<skill_files>"));
+    let found = || -> BTreeSet<_> {
+        let folders = machine.world.root.compose().layout.path(LayoutKey::EngineSkills).read_dir();
+        folders.into_iter().flatten().map(|folder| folder.unwrap().file_name()).collect()
+    };
+    let brought_along = found();
+    assert_eq!(brought_along.is_empty(), machine.source != "candidate", "{brought_along:?}");
 
     go(&mut run.rt, Surface::Customization);
     press(&mut run.rt, "app/customize-skills");
@@ -624,14 +726,13 @@ fn the_model_works_with_a_skill_and_its_files_as_long_as_it_is_installed() {
     assert!(counted.trim_start().starts_with('1'), "{counted}");
 
     packages(&mut run);
-    let package = cards(&run.rt, "customization/installed/all/")[0].0.clone();
+    let package = own_cards(&run.rt)[0].clone();
     press(&mut run.rt, &package);
     choose_in(&mut run.rt, "customization/detail:menu", Message::CustomizationTurnOn);
     packages(&mut run);
     applies(&mut run);
     assert!(!loads(&mut run, "call_off").contains("<skill_files>"));
-    let found = machine.world.root.compose().layout.path(LayoutKey::EngineSkills).read_dir().unwrap();
-    assert_eq!(found.count(), 0, "where the engine finds skills");
+    assert_eq!(found(), brought_along, "where the engine finds skills");
     assert!(element(&run.rt, WINDOW_ERROR_KEY).is_none());
     run.quits();
 }
@@ -647,7 +748,6 @@ fn an_agent_of_a_package_goes_without_the_others_of_its_name() {
     run.begins();
     run.asks("hello", "hello there");
     let folder = machine.world.root.path.join("other-tool");
-    let row = "customization/installed/all/";
     let packages = |run: &mut Run| {
         go(&mut run.rt, Surface::Customization);
         press(&mut run.rt, "app/customize-packages");
@@ -661,15 +761,14 @@ fn an_agent_of_a_package_goes_without_the_others_of_its_name() {
         import_from(&mut run.rt, folder.join(file).to_str().unwrap());
         press(&mut run.rt, "customization/consent:allow");
         packages(&mut run);
-        let there: Vec<_> = cards(&run.rt, row).into_iter().map(|(key, _)| key).collect();
-        rows.push(there.into_iter().find(|key| !rows.contains(key)).unwrap());
+        rows.push(own_cards(&run.rt).into_iter().find(|key| !rows.contains(key)).unwrap());
     }
     let is_offered = |run: &mut Run, name: &str, is_there: bool| {
         let deadline = Instant::now() + ENGINE_PATIENCE;
         go(&mut run.rt, Surface::Conversation);
         loop {
             fill(&mut run.rt, COMPOSER, name);
-            let is_offered = node(&run.rt, OFFERS_MARKED).is_some();
+            let is_offered = is_marked(&run.rt, name);
             empty(&mut run.rt, COMPOSER);
             if is_offered == is_there {
                 return;
@@ -689,7 +788,7 @@ fn an_agent_of_a_package_goes_without_the_others_of_its_name() {
     is_offered(&mut run, "@marker", false);
     let is_there = |run: &mut Run, name: &str| {
         fill(&mut run.rt, COMPOSER, name);
-        let is_there = node(&run.rt, OFFERS_MARKED).is_some();
+        let is_there = is_marked(&run.rt, name);
         empty(&mut run.rt, COMPOSER);
         is_there
     };
@@ -775,9 +874,8 @@ fn the_code_of_a_package_counts_once_nothing_runs_that_was_started_without_it() 
     run.host.import_plugin(window, superpowers(), InstallScope::Global).unwrap();
     settle_writes(&mut run.rt);
     press(&mut run.rt, "customization/consent:allow");
-    let row = "customization/installed/all/";
     let status = |rt: &Runtime<WindowShell>| {
-        let [(key, _)] = &cards(rt, row)[..] else { return Some(String::from("absent")) };
+        let [key] = &own_cards(rt)[..] else { return Some(String::from("absent")) };
         let status = node(rt, &format!("{key}:status"))?;
         Some(words_of(<&StatusMark>::try_from(&status).unwrap().label.as_ref()?))
     };
@@ -793,7 +891,7 @@ fn the_code_of_a_package_counts_once_nothing_runs_that_was_started_without_it() 
     assert!(is_told());
     go(&mut run.rt, Surface::Customization);
     press(&mut run.rt, "app/customize-packages");
-    let package = cards(&run.rt, row)[0].0.clone();
+    let package = own_cards(&run.rt)[0].clone();
     press(&mut run.rt, &package);
     choose_in(&mut run.rt, "customization/detail:menu", Message::CustomizationTurnOn);
     go(&mut run.rt, Surface::Conversation);

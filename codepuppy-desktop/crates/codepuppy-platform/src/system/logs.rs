@@ -30,12 +30,13 @@ const BEGINNING: usize = 8 * 1024;
 /// Hands the logs on. Used on a lane.
 pub trait LogArchivePort: Send + Sync {
     /// Packs the logs of `folders`, each under its name, and `about` into the file `to`, in the place of
-    /// what is there. A folder that does not exist has no logs.
+    /// what was there. A folder that does not exist has no logs. `Taken`: something came there since the user
+    /// chose, and stays.
     fn export(
         &self,
         folders: &[(&str, &Path)],
         about: &BTreeMap<&str, String>,
-        to: &Path,
+        to: &CopyPlace,
     ) -> Result<ExportedLogs, SystemFailure>;
 }
 
@@ -44,7 +45,7 @@ pub trait LogArchivePort: Send + Sync {
 #[serde(rename_all = "camelCase")]
 pub struct ExportedLogs {
     pub files: Vec<String>,
-    /// Those that are no text, and the files and folders that could not be read.
+    /// Those that are no text or too large, and the files and folders that could not be read.
     pub left_out: Vec<String>,
 }
 
@@ -74,7 +75,7 @@ impl SystemLogArchive {
         own: &Path,
         folders: &[(&str, &Path)],
         about: &BTreeMap<&str, String>,
-        to: &Path,
+        to: &CopyPlace,
     ) -> Result<ExportedLogs, SystemFailure> {
         let staged = own.join("staged");
         fs::create_dir(&staged)?;
@@ -87,8 +88,8 @@ impl SystemLogArchive {
                 inner.map_or_else(|| PathBuf::from(name), |inner| Path::new(name).join(inner))
             };
             let shown = |found: &Path| place_of(found).to_string_lossy().replace('\\', "/");
-            let Recent { files, unreadable } = recent_below(folder, since);
-            logs.left_out.extend(unreadable.iter().map(|folder| shown(folder)));
+            let Recent { files, left_out } = recent_below(folder, since);
+            logs.left_out.extend(left_out.iter().map(|left| shown(left)));
             for file in files {
                 let (place, shown) = (place_of(&file), shown(&file));
                 match File::open(&file).and_then(open_text) {
@@ -105,7 +106,7 @@ impl SystemLogArchive {
         fs::write(staged.join("manifest.json"), manifest.map_err(|_| SystemFailure::Unknown)?)?;
         let archive = own.join("packed.zip");
         archive_folder(&staged, &archive)?;
-        files::copy_to(&archive, &CopyPlace::chosen_now(to.to_path_buf()))?;
+        files::copy_to(&archive, to)?;
         Ok(logs)
     }
 }
@@ -115,7 +116,7 @@ impl LogArchivePort for SystemLogArchive {
         &self,
         folders: &[(&str, &Path)],
         about: &BTreeMap<&str, String>,
-        to: &Path,
+        to: &CopyPlace,
     ) -> Result<ExportedLogs, SystemFailure> {
         fs::create_dir_all(&self.scratch)?;
         restrict_directory_to_owner(&self.scratch)?;
@@ -156,8 +157,8 @@ fn scrubbed(text: &str) -> String {
 #[derive(Default)]
 struct Recent {
     files: Vec<PathBuf>,
-    /// The folders nobody may look into, and what cannot be asked how old it is.
-    unreadable: Vec<PathBuf>,
+    /// The logs above [`LARGEST`], the folders nobody may look into, and what cannot be asked how old it is.
+    left_out: Vec<PathBuf>,
 }
 
 /// The logs below `folder` that were written after `since`, by name. A link is not followed: it may lead to
@@ -169,7 +170,7 @@ fn recent_below(folder: &Path, since: std::time::SystemTime) -> Recent {
         let entries = match fs::read_dir(&folder).and_then(Iterator::collect::<io::Result<Vec<_>>>) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(_) => {
-                found.unreadable.push(folder);
+                found.left_out.push(folder);
                 continue;
             }
             Ok(entries) => entries,
@@ -178,7 +179,7 @@ fn recent_below(folder: &Path, since: std::time::SystemTime) -> Recent {
             let about = match fs::symlink_metadata(&path) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(_) => {
-                    found.unreadable.push(path);
+                    found.left_out.push(path);
                     continue;
                 }
                 Ok(about) => about,
@@ -187,13 +188,13 @@ fn recent_below(folder: &Path, since: std::time::SystemTime) -> Recent {
             let is_snapshot = path.extension().is_some_and(|extension| extension == "heapsnapshot");
             if about.is_dir() {
                 folders.push(path);
-            } else if about.is_file() && is_recent && !is_snapshot && about.len() <= LARGEST {
-                found.files.push(path);
+            } else if about.is_file() && is_recent && !is_snapshot {
+                if about.len() <= LARGEST { &mut found.files } else { &mut found.left_out }.push(path);
             }
         }
     }
     found.files.sort();
-    found.unreadable.sort();
+    found.left_out.sort();
     found
 }
 
@@ -270,7 +271,8 @@ mod tests {
             let (host, none) = (self.0.join("host"), self.0.join("none"));
             let about = BTreeMap::from([("version", String::from("0.4.0")), ("user", String::from("13800138000"))]);
             let archive = SystemLogArchive::new(self.0.join("scratch"), Arc::new(SystemClock::new()));
-            let exported = archive.export(&[("host", &host), ("engine", &none)], &about, to);
+            let to = CopyPlace::chosen_now(to.to_owned());
+            let exported = archive.export(&[("host", &host), ("engine", &none)], &about, &to);
             assert_eq!(fs::read_dir(self.0.join("scratch")).unwrap().count(), 0, "nothing is left behind");
             exported
         }
@@ -300,7 +302,7 @@ mod tests {
         fs::write(&to, "an older one").unwrap();
         let exported = root.export(&to).unwrap();
         assert_eq!(exported.files, ["host/main.log", "host/run-1/engine.log"]);
-        assert_eq!(exported.left_out, ["host/closed.log", "host/dump.dmp"]);
+        assert_eq!(exported.left_out, ["host/endless.log", "host/closed.log", "host/dump.dmp"]);
 
         let opened = root.0.join("opened");
         let ditto = Command::new("/usr/bin/ditto").args(["-x", "-k"]).args([&to, &opened]).status();
@@ -311,7 +313,7 @@ mod tests {
         assert_eq!(engine, "GET https://[REDACTED]@a.example/v1 failed: Bearer [REDACTED]");
         let manifest: serde_json::Value = serde_json::from_str(&read("manifest.json")).unwrap();
         assert_eq!(manifest["about"], serde_json::json!({ "version": "0.4.0", "user": "[REDACTED]" }));
-        assert_eq!(manifest["leftOut"], serde_json::json!(["host/closed.log", "host/dump.dmp"]));
+        assert_eq!(manifest["leftOut"], serde_json::json!(exported.left_out));
         let mut names: Vec<_> = fs::read_dir(&opened).unwrap().map(|entry| entry.unwrap().file_name()).collect();
         names.sort();
         assert_eq!(names, ["host", "manifest.json"]);
@@ -342,7 +344,7 @@ mod tests {
         let exported: Vec<ExportedLogs> = std::thread::scope(|scope| {
             let started = roots.each_ref().map(|root| {
                 let archive = SystemLogArchive::new(scratch.clone(), Arc::new(SystemClock::new()));
-                let (host, to) = (root.0.join("host"), root.0.join("logs.zip"));
+                let (host, to) = (root.0.join("host"), CopyPlace::chosen_now(root.0.join("logs.zip")));
                 scope.spawn(move || archive.export(&[("host", host.as_path())], &BTreeMap::new(), &to).unwrap())
             });
             started.into_iter().map(|one| one.join().unwrap()).collect()
@@ -388,7 +390,8 @@ mod tests {
         let key = "seen:\n-----BEGIN PRIVATE KEY-----\nMIIEvgIBADAN\n-----END PRIVATE KEY-----\nend";
         let about = BTreeMap::from([("diagnosis", key.to_owned())]);
         let to = root.0.join("logs.zip");
-        SystemLogArchive::new(root.0.join("scratch"), Arc::new(SystemClock::new())).export(&[], &about, &to).unwrap();
+        let archive = SystemLogArchive::new(root.0.join("scratch"), Arc::new(SystemClock::new()));
+        archive.export(&[], &about, &CopyPlace::chosen_now(to.clone())).unwrap();
         let opened = root.0.join("opened");
         let ditto = Command::new("/usr/bin/ditto").args(["-x", "-k"]).args([&to, &opened]).status();
         assert!(ditto.unwrap().success());

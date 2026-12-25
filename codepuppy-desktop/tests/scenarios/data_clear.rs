@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use codepuppy_account::AuthState;
-use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, ScheduleSpec};
+use codepuppy_automation::{AutomationTask, CatchUpPolicy, ScheduleSpec};
 use codepuppy_contracts::entities::{AccountEpoch, AutomationId, CanonicalDirectory, SessionId, WindowId};
 use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
 use codepuppy_contracts::models::ModelSource;
@@ -61,11 +61,9 @@ fn hourly_brief(outside: &Outside) -> AutomationTask {
         prompt: String::from("写一份晨报"),
         enabled: true,
         schedule: ScheduleSpec::Interval { every_minutes: 60 },
-        overlap: OverlapPolicy::Skip,
         catch_up: CatchUpPolicy::SkipMissed,
         anchor: outside.clock.now_utc(),
         next_due: None,
-        queued: None,
     }
 }
 

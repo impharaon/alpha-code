@@ -18,25 +18,25 @@ use crate::runner::{
     AutomationTask, BeginOutcome, CloudJobState, CloudJobSteps, DueWork, LinkedCloudJob, RunFailureReason, RunPhase,
     TaskEdit, TaskOptions, TickReport, run_id_for,
 };
-use crate::schedule::{CatchUpPolicy, DueSlot, OverlapPolicy, ScheduleSpec};
+use crate::schedule::{CatchUpPolicy, DueSlot, ScheduleSpec};
 use crate::{AutomationService, Command, DomainError, TurnOutcome};
 
 const HOUR: u32 = 3_600_000;
+/// How long a run may work when its task says nothing.
+const LIMIT: u32 = 60_000 * crate::runner::DEFAULT_LIMIT_MINUTES as u32;
 /// Monday 2026-12-21 01:00 UTC.
 const START: i64 = 1_797_814_800_000;
 
-fn hourly(id: &str, catch_up: CatchUpPolicy, overlap: OverlapPolicy) -> AutomationTask {
+fn hourly(id: &str, catch_up: CatchUpPolicy) -> AutomationTask {
     AutomationTask {
         id: automation(id),
         name: String::from("每小时整理"),
         prompt: String::from("整理今天的提交并写一份简报"),
         enabled: true,
         schedule: ScheduleSpec::Interval { every_minutes: 60 },
-        overlap,
         catch_up,
         anchor: at(START),
         next_due: None,
-        queued: None,
     }
 }
 
@@ -82,7 +82,7 @@ fn run_ids_are_deterministic_per_slot() {
 #[test]
 fn a_run_stages_queued_without_resume_then_steers_the_same_item() {
     let harness = Harness::at(START);
-    let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed, OverlapPolicy::Skip));
+    let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed));
     let outcome = service.begin(&slot("auto_brief", START), &harness.ctx()).unwrap();
     let (run_id, phase) = started(&outcome);
     let record = service.run(run_id).unwrap().clone();
@@ -101,7 +101,7 @@ fn a_run_stages_queued_without_resume_then_steers_the_same_item() {
 #[test]
 fn a_duplicate_wakeup_for_one_slot_starts_one_run() {
     let harness = Harness::at(START);
-    let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed, OverlapPolicy::QueueOne));
+    let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed));
     let first = service.begin(&slot("auto_brief", START), &harness.ctx()).unwrap();
     let calls = harness.engine.calls();
     let second = service.begin(&slot("auto_brief", START), &harness.ctx()).unwrap();
@@ -121,7 +121,7 @@ fn a_duplicate_wakeup_for_one_slot_starts_one_run() {
 #[test]
 fn duplicate_ticks_for_the_same_due_slot_start_one_run() {
     let harness = Harness::at(START);
-    let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed, OverlapPolicy::QueueOne));
+    let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed));
     harness.clock.advance_millis(HOUR);
     let first = service.tick(&harness.ctx()).unwrap();
     assert_eq!(first.started.len(), 1);
@@ -140,7 +140,7 @@ fn duplicate_ticks_for_the_same_due_slot_start_one_run() {
 #[test]
 fn a_crash_between_staged_and_running_recovers_read_only_with_one_execution() {
     let harness = Harness::at(START);
-    let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed, OverlapPolicy::Skip));
+    let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed));
     // The steer takes effect but its receipt is lost and the follow-up probe gets no answer:
     // the ledger still says Staged when the process dies.
     harness.engine.lose_next_steer_receipt();
@@ -176,7 +176,7 @@ fn a_crash_between_staged_and_running_recovers_read_only_with_one_execution() {
 #[test]
 fn a_lost_staging_receipt_follows_the_admitted_item_and_never_stages_again() {
     let harness = Harness::at(START);
-    let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed, OverlapPolicy::Skip));
+    let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed));
     harness.engine.script_stage(StageScript::LoseReceiptAdmitted);
     harness.engine.unreachable_for(1);
     let outcome = service.begin(&slot("auto_brief", START), &harness.ctx()).unwrap();
@@ -197,7 +197,7 @@ fn a_lost_staging_receipt_follows_the_admitted_item_and_never_stages_again() {
 #[test]
 fn a_staging_that_never_arrived_is_reported_not_retried() {
     let harness = Harness::at(START);
-    let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed, OverlapPolicy::Skip));
+    let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed));
     harness.engine.script_stage(StageScript::LoseReceiptNotAdmitted);
     let outcome = service.begin(&slot("auto_brief", START), &harness.ctx()).unwrap();
     assert_eq!(started(&outcome).1, &RunPhase::Failed { reason: RunFailureReason::NotAdmitted });
@@ -214,7 +214,7 @@ fn a_staging_that_never_arrived_is_reported_not_retried() {
 #[test]
 fn a_lost_steer_is_switched_once_more_on_the_probe() {
     let harness = Harness::at(START);
-    let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed, OverlapPolicy::Skip));
+    let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed));
     harness.engine.ignore_next_steer();
     let outcome = service.begin(&slot("auto_brief", START), &harness.ctx()).unwrap();
     // The probe after the lost steer reads the item still queued; it is switched again and the
@@ -231,7 +231,7 @@ fn a_lost_steer_is_switched_once_more_on_the_probe() {
 #[test]
 fn a_run_steered_after_recovery_is_running_at_once() {
     let harness = Harness::at(START);
-    let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed, OverlapPolicy::Skip));
+    let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed));
     harness.engine.script_stage(StageScript::LoseReceiptAdmitted);
     harness.engine.unreachable_for(1);
     let outcome = service.begin(&slot("auto_brief", START), &harness.ctx()).unwrap();
@@ -250,7 +250,7 @@ fn a_run_steered_after_recovery_is_running_at_once() {
 #[test]
 fn a_due_slot_whose_run_cannot_be_recorded_fires_on_the_next_tick() {
     let harness = Harness::at(START);
-    let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed, OverlapPolicy::Skip));
+    let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed));
     let due = at(START + i64::from(HOUR));
     harness.clock.advance_millis(HOUR);
     harness.storage.fail_next_write(MutationFailure::definite(StorageFailure::StorageFull));
@@ -278,7 +278,7 @@ fn a_slot_that_got_no_engine_is_on_record_until_its_run_starts() {
     let reason = RunFailureReason::NotStarted;
     for (catch_up, late) in [(CatchUpPolicy::SkipMissed, 60_000), (CatchUpPolicy::RunOnceOnWake, 5 * 60_000)] {
         let harness = Harness::at(START);
-        let mut service = service_with(&harness, hourly("auto_brief", catch_up, OverlapPolicy::Skip));
+        let mut service = service_with(&harness, hourly("auto_brief", catch_up));
         service.record_unstarted(harness.clock.now_utc(), reason, &harness.ctx()).unwrap();
         assert!(service.history(&automation("auto_brief")).is_empty(), "nothing is due yet");
         harness.clock.advance_millis(HOUR);
@@ -310,7 +310,7 @@ fn a_slot_that_got_no_engine_is_on_record_until_its_run_starts() {
 #[test]
 fn a_slot_that_got_no_engine_is_over_once_its_task_does_not_make_up_for_it() {
     let harness = Harness::at(START);
-    let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed, OverlapPolicy::Skip));
+    let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed));
     harness.clock.advance_millis(HOUR);
     service.record_unstarted(harness.clock.now_utc(), RunFailureReason::NotReady, &harness.ctx()).unwrap();
     assert!(service.take_ended().is_empty(), "it may still start");
@@ -327,34 +327,34 @@ fn a_slot_that_got_no_engine_is_over_once_its_task_does_not_make_up_for_it() {
 }
 
 #[test]
-fn a_queued_slot_whose_run_cannot_be_recorded_stays_queued() {
+fn a_waiting_run_whose_start_cannot_be_recorded_goes_on_waiting() {
     let harness = Harness::at(START);
-    let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed, OverlapPolicy::QueueOne));
+    let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed));
     harness.clock.advance_millis(HOUR);
     let first = service.tick(&harness.ctx()).unwrap();
     let first_run = started(&first.started[0]).0.clone();
     harness.clock.advance_millis(HOUR);
-    assert_eq!(service.tick(&harness.ctx()).unwrap().queued, 1);
-    let waiting = service.task(&automation("auto_brief")).unwrap().queued;
-    assert!(waiting.is_some());
+    let waits = service.tick(&harness.ctx()).unwrap();
+    let (waiting, phase) = started(&waits.started[0]);
+    assert_eq!(phase, &RunPhase::Queued);
     service.settle(&first_run, TurnOutcome::Failed, &harness.ctx()).unwrap();
 
     harness.storage.fail_next_write(MutationFailure::definite(StorageFailure::Other));
     assert!(service.tick(&harness.ctx()).is_err());
-    assert_eq!(service.task(&automation("auto_brief")).unwrap().queued, waiting, "the queued slot is kept");
+    assert_eq!(service.run(waiting).unwrap().phase, RunPhase::Queued);
     assert_eq!(harness.engine.stage_count(), 1);
 
     let report = service.tick(&harness.ctx()).unwrap();
     assert_eq!(report.started.len(), 1);
-    assert_eq!(service.history(&automation("auto_brief"))[1].slot, at(START + 2 * i64::from(HOUR)));
-    assert_eq!(service.task(&automation("auto_brief")).unwrap().queued, None);
+    let run = service.run(waiting).unwrap();
+    assert!(matches!(run.phase, RunPhase::Running { .. }) && run.slot == at(START + 2 * i64::from(HOUR)), "{run:?}");
     assert_eq!(harness.engine.stage_count(), 2);
 }
 
 #[test]
 fn nothing_is_staged_when_the_run_cannot_be_recorded() {
     let harness = Harness::at(START);
-    let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed, OverlapPolicy::Skip));
+    let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed));
     harness.storage.fail_next_write(MutationFailure::definite(StorageFailure::Other));
     assert!(matches!(
         service.begin(&slot("auto_brief", START), &harness.ctx()),
@@ -367,7 +367,7 @@ fn nothing_is_staged_when_the_run_cannot_be_recorded() {
 #[test]
 fn five_hours_of_sleep_with_run_once_on_wake_fire_once() {
     let harness = Harness::at(START);
-    let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::RunOnceOnWake, OverlapPolicy::Skip));
+    let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::RunOnceOnWake));
     // The lid closes, five slots pass, and on wake the OS delivers several timer wakeups.
     harness.clock.advance_millis(5 * HOUR + 10 * 60_000);
     let first = service.tick(&harness.ctx()).unwrap();
@@ -386,7 +386,7 @@ fn five_hours_of_sleep_with_run_once_on_wake_fire_once() {
 #[test]
 fn five_hours_of_sleep_with_skip_missed_start_nothing() {
     let harness = Harness::at(START);
-    let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed, OverlapPolicy::Skip));
+    let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed));
     harness.clock.advance_millis(5 * HOUR + 10 * 60_000);
     let report = service.tick(&harness.ctx()).unwrap();
     assert!(report.started.is_empty());
@@ -394,40 +394,86 @@ fn five_hours_of_sleep_with_skip_missed_start_nothing() {
     assert_eq!(harness.engine.calls(), (0, 0, 0, 0));
 }
 
+/// The slots of a task that come while its run waits are that run.
 #[test]
-fn an_overlapping_slot_is_skipped_or_queued_once() {
+fn a_task_waits_in_line_once() {
     let harness = Harness::at(START);
-    let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed, OverlapPolicy::QueueOne));
+    let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed));
     harness.clock.advance_millis(HOUR);
-    let first = service.tick(&harness.ctx()).unwrap();
-    let (first_run, _) = started(&first.started[0]);
-    let first_run = first_run.clone();
-
+    let first = started(&service.tick(&harness.ctx()).unwrap().started[0]).0.clone();
     harness.clock.advance_millis(HOUR);
-    let queued = service.tick(&harness.ctx()).unwrap();
-    assert_eq!((queued.started.len(), queued.queued), (0, 1));
+    let second = started(&service.tick(&harness.ctx()).unwrap().started[0]).0.clone();
     harness.clock.advance_millis(HOUR);
-    let full = service.tick(&harness.ctx()).unwrap();
-    assert_eq!((full.started.len(), full.skipped_overlap), (0, 1), "only one slot waits");
+    let merged = BeginOutcome::Duplicate { run_id: second.clone(), phase: RunPhase::Queued };
+    assert_eq!(service.tick(&harness.ctx()).unwrap().started, std::slice::from_ref(&merged));
+    assert_eq!((service.snapshot().runs.len(), harness.engine.stage_count()), (2, 1));
 
-    service.apply(Command::RunSettled { run: first_run, outcome: TurnOutcome::Failed }, &harness.ctx()).unwrap();
-    let resumed = service.tick(&harness.ctx()).unwrap();
-    assert_eq!(resumed.started.len(), 1);
-    assert_eq!(harness.engine.stage_count(), 2);
+    service.apply(Command::RunSettled { run: first, outcome: TurnOutcome::Failed }, &harness.ctx()).unwrap();
+    assert_eq!(service.run_now(&automation("auto_brief"), &harness.ctx()), Ok(merged), "it is the next one anyway");
+    let report = service.tick(&harness.ctx()).unwrap();
+    assert_eq!((report.started.len(), started(&report.started[0]).0), (1, &second));
+    assert_eq!((service.snapshot().runs.len(), harness.engine.stage_count()), (2, 2));
+}
 
-    let skip_harness = Harness::at(START);
-    let mut skip = service_with(&skip_harness, hourly("auto_brief", CatchUpPolicy::SkipMissed, OverlapPolicy::Skip));
-    skip_harness.clock.advance_millis(HOUR);
-    skip.tick(&skip_harness.ctx()).unwrap();
-    skip_harness.clock.advance_millis(HOUR);
-    let skipped = skip.tick(&skip_harness.ctx()).unwrap();
-    assert_eq!((skipped.started.len(), skipped.queued, skipped.skipped_overlap), (0, 0, 1));
+/// Whichever task they are of, in the order they came: each finds what the one before it left.
+#[test]
+fn runs_begin_one_after_the_other() {
+    let harness = Harness::at(START);
+    let mut service = AutomationService::load(&harness.storage).unwrap();
+    // The last of the list is due first.
+    for (id, every_minutes) in [("auto_c", 60), ("auto_a", 65), ("auto_b", 30)] {
+        let schedule = ScheduleSpec::Interval { every_minutes };
+        let task = AutomationTask { schedule, ..hourly(id, CatchUpPolicy::RunOnceOnWake) };
+        service.upsert_task(task, &harness.ctx()).unwrap();
+    }
+    harness.clock.advance_millis(HOUR + 10 * 60_000);
+    let begun = service.tick(&harness.ctx()).unwrap().started;
+    let phases: Vec<_> = begun.iter().map(|outcome| started(outcome).1.clone()).collect();
+    assert!(matches!(phases[0], RunPhase::Running { .. }) && phases[1..] == [RunPhase::Queued, RunPhase::Queued]);
+    for next in ["auto_b", "auto_c", "auto_a"] {
+        let runs = service.snapshot().runs;
+        let [at_work] = runs.iter().filter(|run| run.phase.is_sent()).collect::<Vec<_>>().try_into().unwrap();
+        assert_eq!(at_work.automation, automation(next));
+        harness.engine.finish(&at_work.staged, TurnOutcome::Failed);
+        service.follow(&BTreeSet::new(), &harness.ctx());
+        service.tick(&harness.ctx()).unwrap();
+    }
+    assert_eq!(harness.engine.execution_count(), 3);
+}
+
+/// The turn of `run` is over, and something it started in the cloud is not.
+fn only_waits_for_the_cloud(service: &mut AutomationService, run: &AutomationRunId, harness: &Harness) {
+    let staged = service.run(run).unwrap().staged.clone();
+    let job = LinkedCloudJob { job: CloudJobId::new("job_1").unwrap(), state: CloudJobState::Running, steps: None };
+    service.record_cloud_job(&staged.session_id, job, &harness.ctx()).unwrap();
+    harness.engine.finish(&staged, TurnOutcome::Completed { report: report() });
+}
+
+/// A run whose turn is over waits for what it started in the cloud. The others wait with it as long as its task
+/// lets a run work, and no longer; it goes on waiting for itself.
+#[test]
+fn a_run_that_only_waits_for_the_cloud_holds_the_others_up_no_longer_than_it_may_work() {
+    let harness = Harness::at(START);
+    let mut service = service_with(&harness, brief());
+    let second = AutomationTask { id: automation("auto_second"), enabled: false, ..brief() };
+    service.upsert_task(second, &harness.ctx()).unwrap();
+    let run = started(&service.run_now(&brief().id, &harness.ctx()).unwrap()).0.clone();
+    only_waits_for_the_cloud(&mut service, &run, &harness);
+    let waits = started(&service.run_now(&automation("auto_second"), &harness.ctx()).unwrap()).0.clone();
+    let mut goes_on = |after: u32| {
+        harness.clock.advance_millis(after);
+        service.follow(&BTreeSet::new(), &harness.ctx());
+        service.tick(&harness.ctx()).unwrap();
+        (service.run(&run).unwrap().phase.is_sent(), service.run(&waits).unwrap().phase.is_sent())
+    };
+    assert_eq!(goes_on(LIMIT - 1), (true, false));
+    assert_eq!(goes_on(1), (true, true));
 }
 
 #[test]
 fn opening_a_report_reads_the_ledger_and_dispatches_nothing() {
     let harness = Harness::at(START);
-    let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed, OverlapPolicy::Skip));
+    let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed));
     let outcome = service.begin(&slot("auto_brief", START), &harness.ctx()).unwrap();
     let run_id = started(&outcome).0.clone();
     assert_eq!(service.open_report(&run_id), Err(DomainError::NoReport));
@@ -449,7 +495,7 @@ fn opening_a_report_reads_the_ledger_and_dispatches_nothing() {
 #[test]
 fn a_moderation_block_is_a_distinct_failure() {
     let harness = Harness::at(START);
-    let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed, OverlapPolicy::Skip));
+    let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed));
     let outcome = service.begin(&slot("auto_brief", START), &harness.ctx()).unwrap();
     let run_id = started(&outcome).0.clone();
     let phase = service.settle(&run_id, TurnOutcome::BlockedByModeration, &harness.ctx()).unwrap();
@@ -487,7 +533,7 @@ fn the_wish_to_stop_a_run_outlasts_whoever_does_not_answer() {
 #[test]
 fn cancelling_stops_the_turn_and_reads_the_outcome() {
     let harness = Harness::at(START);
-    let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed, OverlapPolicy::Skip));
+    let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed));
     let outcome = service.begin(&slot("auto_brief", START), &harness.ctx()).unwrap();
     let run_id = started(&outcome).0.clone();
     assert_eq!(stopped(&mut service, &run_id, &harness), RunPhase::Cancelled);
@@ -498,7 +544,7 @@ fn cancelling_stops_the_turn_and_reads_the_outcome() {
 #[test]
 fn run_now_is_refused_while_a_run_is_active() {
     let harness = Harness::at(START);
-    let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed, OverlapPolicy::Skip));
+    let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed));
     let outcome = service.run_now(&automation("auto_brief"), &harness.ctx()).unwrap();
     assert_eq!(started(&outcome).0, &run_id_for(&automation("auto_brief"), harness.clock.now_utc()).unwrap());
     assert_eq!(service.run_now(&automation("auto_brief"), &harness.ctx()), Err(DomainError::AlreadyRunning));
@@ -508,7 +554,7 @@ fn run_now_is_refused_while_a_run_is_active() {
 #[test]
 fn disabling_clears_the_schedule_and_enabling_skips_the_gap() {
     let harness = Harness::at(START);
-    let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::RunOnceOnWake, OverlapPolicy::Skip));
+    let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::RunOnceOnWake));
     service.apply(Command::SetEnabled { id: automation("auto_brief"), enabled: false }, &harness.ctx()).unwrap();
     assert_eq!(service.task(&automation("auto_brief")).unwrap().next_due, None);
     harness.clock.advance_millis(3 * HOUR + 1);
@@ -526,7 +572,7 @@ fn disabling_clears_the_schedule_and_enabling_skips_the_gap() {
 fn an_invalid_schedule_is_refused_on_save() {
     let harness = Harness::at(START);
     let mut service = AutomationService::load(&harness.storage).unwrap();
-    let mut task = hourly("auto_brief", CatchUpPolicy::SkipMissed, OverlapPolicy::Skip);
+    let mut task = hourly("auto_brief", CatchUpPolicy::SkipMissed);
     task.schedule = ScheduleSpec::Interval { every_minutes: 0 };
     assert_eq!(service.upsert_task(task, &harness.ctx()), Err(DomainError::InvalidSchedule));
     assert!(harness.storage.get().is_none());
@@ -545,7 +591,7 @@ fn an_unreadable_state_file_is_refused_and_left_untouched() {
 #[test]
 fn a_state_write_failure_after_staging_is_remembered_and_flushed() {
     let harness = Harness::at(START);
-    let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed, OverlapPolicy::Skip));
+    let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed));
     let outcome = service.begin(&slot("auto_brief", START), &harness.ctx()).unwrap();
     let run_id = started(&outcome).0.clone();
     harness.storage.fail_next_write(MutationFailure::definite(StorageFailure::Other));
@@ -561,7 +607,7 @@ fn a_state_write_failure_after_staging_is_remembered_and_flushed() {
 #[test]
 fn history_keeps_the_latest_runs_per_automation() {
     let harness = Harness::at(START);
-    let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed, OverlapPolicy::Skip));
+    let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed));
     let total = i64::try_from(crate::runner::MAX_HISTORY_PER_AUTOMATION).unwrap() + 3;
     for index in 0..total {
         let outcome = service.begin(&slot("auto_brief", START + index), &harness.ctx()).unwrap();
@@ -590,7 +636,7 @@ fn following_reads_each_end_by_the_original_ids_and_sends_nothing_again() {
         (TurnOutcome::Cancelled, RunPhase::Cancelled),
     ] {
         let harness = Harness::at(START);
-        let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed, OverlapPolicy::Skip));
+        let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed));
         let begun = service.begin(&slot("auto_brief", START), &harness.ctx()).unwrap();
         let run_id = started(&begun).0.clone();
         let (stages, steers, cancels, _) = harness.engine.calls();
@@ -615,7 +661,7 @@ fn following_reads_each_end_by_the_original_ids_and_sends_nothing_again() {
 #[test]
 fn following_completes_a_run_a_crash_left_staged_with_one_execution() {
     let harness = Harness::at(START);
-    let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed, OverlapPolicy::Skip));
+    let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed));
     harness.engine.script_stage(StageScript::LoseReceiptAdmitted);
     harness.engine.unreachable_for(1);
     let run_id = started(&service.begin(&slot("auto_brief", START), &harness.ctx()).unwrap()).0.clone();
@@ -639,7 +685,7 @@ fn a_staged_run_is_only_steered_again_when_the_engine_says_it_still_waits() {
         let harness = Harness::at(START);
         let ctx = harness.ctx();
         let none = BTreeSet::new();
-        let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed, OverlapPolicy::Skip));
+        let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed));
         if took {
             harness.engine.lose_next_steer_receipt();
         } else {
@@ -678,7 +724,7 @@ fn what_is_due_is_known_before_an_engine_is_asked_for() {
     let harness = Harness::at(START);
     let ctx = harness.ctx();
     let due = |service: &AutomationService| service.due_at(harness.clock.now_utc(), &harness.zone);
-    let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed, OverlapPolicy::QueueOne));
+    let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed));
     assert_eq!(due(&service), DueWork::Nothing);
     harness.clock.advance_millis(HOUR);
     assert_eq!(due(&service), DueWork::Start);
@@ -686,11 +732,11 @@ fn what_is_due_is_known_before_an_engine_is_asked_for() {
     assert_eq!(due(&service), DueWork::Nothing, "the slot is used up");
 
     harness.clock.advance_millis(HOUR);
-    assert_eq!(due(&service), DueWork::Passed, "the slot only waits for the active run");
-    assert_eq!(service.tick(&ctx).unwrap().queued, 1);
-    assert_eq!(due(&service), DueWork::Nothing);
+    assert_eq!(due(&service), DueWork::Passed, "it only takes its place behind the active run");
+    assert_eq!(started(&service.tick(&ctx).unwrap().started[0]).1, &RunPhase::Queued);
+    assert_eq!(due(&service), DueWork::Waits);
     service.settle(&run_id, TurnOutcome::Failed, &ctx).unwrap();
-    assert_eq!(due(&service), DueWork::Start, "the waiting slot is free to run");
+    assert_eq!(due(&service), DueWork::Start, "it is its turn");
     assert_eq!(service.tick(&ctx).unwrap().started.len(), 1);
 
     harness.clock.advance_millis(5 * HOUR);
@@ -703,7 +749,7 @@ fn a_completed_turn_is_not_the_end_while_its_cloud_job_goes_on() {
     let harness = Harness::at(START);
     let ctx = harness.ctx();
     let none = BTreeSet::new();
-    let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed, OverlapPolicy::Skip));
+    let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed));
     let run_id = started(&service.begin(&slot("auto_brief", START), &ctx).unwrap()).0.clone();
     let staged = service.run(&run_id).unwrap().staged.clone();
     let session = &staged.session_id;
@@ -740,7 +786,7 @@ fn a_run_stops_waiting_for_a_cloud_job_that_is_cancelled_with_it_or_abandoned() 
     for cancelled in [true, false] {
         let harness = Harness::at(START);
         let ctx = harness.ctx();
-        let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed, OverlapPolicy::Skip));
+        let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::SkipMissed));
         let run_id = started(&service.begin(&slot("auto_brief", START), &ctx).unwrap()).0.clone();
         let staged = service.run(&run_id).unwrap().staged.clone();
         service.record_cloud_job(&staged.session_id, reported("job_7", CloudJobState::Running), &ctx).unwrap();
@@ -760,7 +806,7 @@ fn a_run_stops_waiting_for_a_cloud_job_that_is_cancelled_with_it_or_abandoned() 
 // ── nobody attends a run ────────────────────────────────────────────────────────────────────────
 
 fn brief() -> AutomationTask {
-    hourly("auto_brief", CatchUpPolicy::SkipMissed, OverlapPolicy::QueueOne)
+    hourly("auto_brief", CatchUpPolicy::SkipMissed)
 }
 
 #[test]
@@ -798,11 +844,12 @@ fn a_run_waits_on_record_until_an_engine_without_what_was_taken_back_takes_it() 
     // A slot that comes due meanwhile starts no second run, and asking again writes nothing.
     harness.clock.advance_millis(HOUR);
     assert_eq!(service.due_at(harness.clock.now_utc(), &harness.zone), DueWork::Waits);
-    assert_eq!(service.tick(&harness.ctx()), Ok(TickReport { queued: 1, ..TickReport::default() }));
+    let merged = BeginOutcome::Duplicate { run_id: run_id.clone(), phase: RunPhase::WaitsForEngine };
+    assert_eq!(service.tick(&harness.ctx()).unwrap().started, std::slice::from_ref(&merged));
     harness.storage.fail_next_write(MutationFailure::definite(StorageFailure::StorageFull));
     assert_eq!(service.tick(&harness.ctx()), Ok(TickReport::default()));
     assert!(harness.storage.was_left_alone());
-    assert_eq!(service.run_now(&brief().id, &harness.ctx()), Err(DomainError::AlreadyRunning));
+    assert_eq!(service.run_now(&brief().id, &harness.ctx()), Ok(merged));
     assert_eq!(service.follow(&BTreeSet::new(), &harness.ctx()), []);
     assert_eq!((harness.engine.calls(), harness.engine.unattended()), ((0, 0, 0, 0), Vec::new()));
 
@@ -861,7 +908,7 @@ fn a_run_that_waits_can_be_cancelled_and_one_nobody_confirms_goes_on_waiting() {
     };
     let run = begin(&mut service);
     assert_eq!(service.stop(&run, &harness.ctx()), Ok(RunPhase::Cancelled));
-    // It waited for its turn, like a queued slot, and neither outlives the switch.
+    // What waits for its turn does not outlive the switch.
     let run = begin(&mut service);
     service.set_enabled(&brief().id, false, &harness.ctx()).unwrap();
     assert_eq!(service.run(&run).unwrap().phase, RunPhase::Cancelled);
@@ -915,14 +962,18 @@ fn a_run_is_unattended_from_before_its_turn_until_it_ended() {
     let second = AutomationTask { id: automation("auto_second"), ..brief() };
     service.upsert_task(second, &harness.ctx()).unwrap();
     let runs = ["auto_brief", "auto_second"].map(|id| {
-        let outcome = service.begin(&slot(id, START), &harness.ctx()).unwrap();
-        service.run(started(&outcome).0).unwrap().staged.clone()
+        let run = started(&service.begin(&slot(id, START), &harness.ctx()).unwrap()).0.clone();
+        if id == "auto_brief" {
+            only_waits_for_the_cloud(&mut service, &run, &harness);
+            harness.clock.advance_millis(LIMIT);
+            service.follow(&BTreeSet::new(), &harness.ctx());
+        }
+        service.run(&run).unwrap().staged.clone()
     });
     assert_eq!(harness.engine.unattended(), runs, "the list is whole, never one run alone");
     assert_eq!(harness.engine.execution_count(), 2);
 
-    harness.engine.finish(&runs[0], TurnOutcome::Failed);
-    service.follow(&BTreeSet::new(), &harness.ctx());
+    stopped(&mut service, &runs[0].run_id, &harness);
     assert_eq!(harness.engine.unattended(), [runs[1].clone()]);
     stopped(&mut service, &runs[1].run_id, &harness);
     assert_eq!(harness.engine.unattended(), []);
@@ -938,9 +989,11 @@ fn a_run_works_in_the_project_its_task_was_made_in_and_the_engine_hears_where_be
     service.upsert_task(AutomationTask { name: String::from("evening"), ..brief() }, &harness.ctx()).unwrap();
 
     let mut service = AutomationService::load(&harness.storage).unwrap();
-    for id in ["auto_brief", "auto_anywhere"] {
-        started(&service.begin(&slot(id, START), &harness.ctx()).unwrap());
-    }
+    let first = started(&service.begin(&slot("auto_brief", START), &harness.ctx()).unwrap()).0.clone();
+    only_waits_for_the_cloud(&mut service, &first, &harness);
+    harness.clock.advance_millis(LIMIT);
+    service.follow(&BTreeSet::new(), &harness.ctx());
+    started(&service.begin(&slot("auto_anywhere", START), &harness.ctx()).unwrap());
     let staged: Vec<_> =
         harness.engine.stages.lock().unwrap().iter().map(|request| request.workspace_directory.clone()).collect();
     assert_eq!(staged, [Some(project.clone()), None]);
@@ -1091,14 +1144,13 @@ fn a_changed_task_keeps_its_switch_and_runs_and_a_new_schedule_counts_from_now()
     assert_eq!((task.next_due, task.anchor), (Some(at(START + i64::from(HOUR))), at(START)));
     assert!(service.run(started(&outcome).0).is_some_and(|run| !run.phase.is_terminal()), "its run goes on");
 
-    // A slot that waited for that run belongs to the schedule before.
+    // A run that has yet to begin keeps its place, and is told what the task says then.
     harness.clock.advance_millis(HOUR / 2);
-    service.tick(&harness.ctx()).unwrap();
-    assert!(service.task(&id).unwrap().queued.is_some());
+    let waits = started(&service.tick(&harness.ctx()).unwrap().started[0]).0.clone();
     service.apply(change(ScheduleSpec::Interval { every_minutes: 30 }), &harness.ctx()).unwrap();
     let now = START + i64::from(HOUR);
     let task = service.task(&id).unwrap().clone();
-    assert_eq!((task.queued, task.anchor), (None, at(now)));
+    assert_eq!((&service.run(&waits).unwrap().phase, task.anchor), (&RunPhase::Queued, at(now)));
     assert_eq!(task.next_due, Some(at(now + i64::from(HOUR / 2))));
 
     // One that is off stays off, and what is stored is what is shown.
@@ -1315,16 +1367,13 @@ fn the_staged_run_of_a_removed_task_never_starts_its_turn() {
 }
 
 fn at_nine(id: &str) -> AutomationTask {
-    AutomationTask {
-        schedule: ScheduleSpec::cron("0 9 * * *").unwrap(),
-        ..hourly(id, CatchUpPolicy::default(), OverlapPolicy::Skip)
-    }
+    AutomationTask { schedule: ScheduleSpec::cron("0 9 * * *").unwrap(), ..hourly(id, CatchUpPolicy::default()) }
 }
 
 #[test]
 fn while_all_are_paused_none_is_due_and_what_passed_is_not_made_up_for() {
     let harness = Harness::at(START);
-    let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::RunOnceOnWake, OverlapPolicy::Skip));
+    let mut service = service_with(&harness, hourly("auto_brief", CatchUpPolicy::RunOnceOnWake));
     service.apply(Command::SetPaused { paused: true }, &harness.ctx()).unwrap();
     assert!(service.paused() && service.snapshot().paused);
     // Neither a task that is switched on, made or changed meanwhile comes due.
@@ -1365,7 +1414,7 @@ fn a_pause_that_cannot_be_written_changes_nothing() {
 fn in_another_time_zone_nine_is_nine_there_and_what_is_due_stays_due() {
     let mut harness = Harness::at(START);
     let mut service = service_with(&harness, at_nine("auto_nine"));
-    service.upsert_task(hourly("auto_hourly", CatchUpPolicy::default(), OverlapPolicy::Skip), &harness.ctx()).unwrap();
+    service.upsert_task(hourly("auto_hourly", CatchUpPolicy::default()), &harness.ctx()).unwrap();
     let due = |service: &AutomationService, id: &str| service.task(&automation(id)).unwrap().next_due.unwrap();
     let wall = |harness: &Harness, at| (harness.zone.local(at).hour, harness.zone.local(at).minute);
     let (nine, hour) = (due(&service, "auto_nine"), due(&service, "auto_hourly"));

@@ -201,7 +201,7 @@ impl AutomationService {
     ) -> Result<(), DomainError> {
         task.schedule.validate()?;
         let id = task.id.clone();
-        let task = AutomationTask { next_due: None, queued: None, ..task };
+        let task = AutomationTask { next_due: None, ..task };
         self.document.tasks.push(TaskEntry {
             task,
             agent: None,
@@ -229,7 +229,7 @@ impl AutomationService {
         let entry = self.entry_mut(id).ok_or(DomainError::UnknownAutomation)?;
         let before = entry.clone();
         entry.cloud = place.map(|place| place.after(before.cloud.as_ref(), now));
-        (entry.task.next_due, entry.task.queued) = (entry.next_from(now, ctx.zone, paused), None);
+        entry.task.next_due = entry.next_from(now, ctx.zone, paused);
         let written = self.persist(ctx);
         if let (Err(_), Some(entry)) = (&written, self.entry_mut(id)) {
             *entry = before;

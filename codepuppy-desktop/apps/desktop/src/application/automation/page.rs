@@ -6,8 +6,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use codepuppy_automation::{
-    AutomationTask, CatchUpPolicy, OverlapPolicy, Plan, SaidTime, ScheduleSpec, TaskEdit, TaskOptions, limits,
-    read_schedule,
+    AutomationTask, CatchUpPolicy, Plan, SaidTime, ScheduleSpec, TaskEdit, TaskOptions, limits, read_schedule,
 };
 use codepuppy_contracts::entities::{AutomationId, StagedPromptRef};
 use codepuppy_contracts::system::SystemFailure;
@@ -641,11 +640,9 @@ impl HostCore {
             prompt,
             enabled: true,
             schedule,
-            overlap: OverlapPolicy::default(),
             catch_up: CatchUpPolicy::default(),
             anchor: self.kernel.clock.now_utc(),
             next_due: None,
-            queued: None,
         };
         let project = new.project.or_else(|| self.chat_folder(window).cloned());
         // Its runs stay with the model that new chats have now, whichever is chosen later.

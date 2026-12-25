@@ -34,7 +34,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use candidate::*;
-use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, ScheduleSpec};
+use codepuppy_automation::{AutomationTask, CatchUpPolicy, ScheduleSpec};
 use codepuppy_contracts::entities::{AutomationId, InstallScope};
 use codepuppy_contracts::layout::BuildChannel;
 use codepuppy_contracts::ports::ClockPort;
@@ -610,11 +610,9 @@ impl App<'_> {
             prompt: name.to_owned(),
             enabled,
             schedule,
-            overlap: OverlapPolicy::Skip,
             catch_up: CatchUpPolicy::SkipMissed,
             anchor: self.machine.world.clock.now_utc(),
             next_due: None,
-            queued: None,
         };
         // It stays in the folder it was made in.
         let daily = task(made.id.as_str(), DAILY, true, made.schedule);

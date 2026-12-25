@@ -33,7 +33,7 @@ pub use runner::{
     CloudPlace, CloudRun, CloudTurn, DueWork, EndedRun, GONE, LinkedCloudJob, MAX_LIMIT_MINUTES, RecoveredRun,
     RunFailureReason, RunPhase, RunRecord, TaskEdit, TaskOptions, TickReport, run_id_for,
 };
-pub use schedule::{Busy, CatchUpPolicy, DueAction, DueDecision, DueSlot, OverlapPolicy, ScheduleSpec, evaluate};
+pub use schedule::{CatchUpPolicy, DueAction, DueDecision, DueSlot, ScheduleSpec, evaluate};
 pub use words::{Said, SaidTime, read_schedule};
 
 use codepuppy_contracts::entities::{

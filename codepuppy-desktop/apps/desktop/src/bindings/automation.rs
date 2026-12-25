@@ -294,9 +294,11 @@ pub fn failed(view: &AutomationView) -> usize {
     service.tasks().filter(has_failed).count()
 }
 
-/// The run of an automation that has not ended.
+/// The run of an automation that has not ended: the one at work before one that waits for its turn.
 fn running<'a>(service: &'a AutomationService, id: &AutomationId) -> Option<&'a RunRecord> {
-    service.history(id).into_iter().rev().find(|run| !run.phase.is_terminal())
+    let runs = service.history(id);
+    let last = |of: fn(&RunPhase) -> bool| runs.iter().rev().find(|run| of(&run.phase)).copied();
+    last(RunPhase::is_sent).or_else(|| last(RunPhase::is_waiting))
 }
 
 /// The runs of an automation, the newest first.
@@ -380,7 +382,7 @@ impl Shown<'_> {
 
     /// What a run does that has not ended: `运行中 · 02:14`, or it has yet to begin.
     fn goes_on(&self, run: &RunRecord) -> String {
-        if run.phase == RunPhase::WaitsForEngine {
+        if run.phase.is_waiting() {
             return self.said("等待运行", "Pending");
         }
         format!("{} · {}", self.said("运行中", "Running"), self.elapsed(run))
@@ -738,7 +740,7 @@ impl Shown<'_> {
 
 /// Whether nobody was asked to begin it yet.
 fn is_waiting(run: LastRun<'_>) -> bool {
-    matches!(run, LastRun::Here(run) if run.phase == RunPhase::WaitsForEngine)
+    matches!(run, LastRun::Here(run) if run.phase.is_waiting())
 }
 
 fn is_over(run: LastRun<'_>) -> bool {
@@ -775,7 +777,7 @@ fn run_status(run: &RunRecord) -> Status {
 
 const fn standing(phase: &RunPhase) -> Standing {
     let (status, word) = match phase {
-        RunPhase::WaitsForEngine => (Status::Pending, Message::AutomationRunPending),
+        RunPhase::Queued | RunPhase::WaitsForEngine => (Status::Pending, Message::AutomationRunPending),
         RunPhase::PendingStage | RunPhase::Staged => (Status::Running, Message::AutomationRunPending),
         RunPhase::Running { .. } => (Status::Running, Message::AutomationRunRunning),
         RunPhase::Succeeded { .. } => (Status::Success, Message::AutomationRunSucceeded),
@@ -819,6 +821,7 @@ pub fn notice(EndedRun { run, name, .. }: &EndedRun, locale: Locale) -> Notice {
 fn result_label(run: &RunRecord, locale: Locale) -> Option<String> {
     let said = |zh: &str, en: &str| Some(String::from(if locale == Locale::ZhCn { zh } else { en }));
     match &run.phase {
+        RunPhase::Queued => said("等前面的任务结束", "Waiting for the run before it to end"),
         RunPhase::WaitsForEngine => said("等新的文件夹权限生效", "Waiting for the new folder permissions"),
         RunPhase::PendingStage | RunPhase::Staged | RunPhase::Running { .. } => None,
         RunPhase::Succeeded { .. } => run.summary.clone().or_else(|| said("已完成", "Done")),

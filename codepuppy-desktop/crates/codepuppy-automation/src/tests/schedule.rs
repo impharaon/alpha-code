@@ -8,7 +8,7 @@ use super::{at, automation};
 use crate::DomainError;
 use crate::cron::{CronDays, CronLimits};
 use crate::local_time::{LocalTime, LocalZone};
-use crate::schedule::{Busy, CatchUpPolicy, DueAction, DueSlot, OverlapPolicy, ScheduleSpec, ScheduleState, evaluate};
+use crate::schedule::{CatchUpPolicy, DueAction, DueSlot, ScheduleSpec, ScheduleState, evaluate};
 
 const HOUR: i64 = 3_600_000;
 const MINUTE: i64 = 60_000;
@@ -193,16 +193,11 @@ fn a_cron_expression_names_what_it_is_limited_to() {
     }
 }
 
-fn state<'a>(
-    id: &'a codepuppy_contracts::entities::AutomationId,
-    catch_up: CatchUpPolicy,
-    overlap: OverlapPolicy,
-) -> ScheduleState<'a> {
+fn state<'a>(id: &'a codepuppy_contracts::entities::AutomationId, catch_up: CatchUpPolicy) -> ScheduleState<'a> {
     ScheduleState {
         automation: id,
         enabled: true,
         spec: &HOURLY,
-        overlap,
         catch_up,
         anchor: at(MON_0100Z),
         next_due: Some(at(MON_0100Z + HOUR)),
@@ -212,9 +207,9 @@ fn state<'a>(
 #[test]
 fn an_on_time_wakeup_fires_its_slot() {
     let id = automation("auto_hourly");
-    let state = state(&id, CatchUpPolicy::SkipMissed, OverlapPolicy::Skip);
-    assert_eq!(evaluate(&state, at(MON_0100Z + HOUR - 1), &SHANGHAI, Busy::Idle).action, DueAction::Wait);
-    let decision = evaluate(&state, at(MON_0100Z + HOUR + 30_000), &SHANGHAI, Busy::Idle);
+    let state = state(&id, CatchUpPolicy::SkipMissed);
+    assert_eq!(evaluate(&state, at(MON_0100Z + HOUR - 1), &SHANGHAI).action, DueAction::Wait);
+    let decision = evaluate(&state, at(MON_0100Z + HOUR + 30_000), &SHANGHAI);
     assert_eq!(
         decision.action,
         DueAction::Fire(DueSlot { automation: id.clone(), slot: at(MON_0100Z + HOUR), catch_up: false, coalesced: 1 })
@@ -228,7 +223,7 @@ fn five_hours_of_sleep_fire_once_on_wake_or_not_at_all() {
     // The lid closes just before the 02:00 slot and opens 5 h 10 min later: slots at
     // 02:00, 03:00, 04:00, 05:00 and 06:00 UTC were missed.
     let wake = at(MON_0100Z + HOUR + 5 * HOUR - 50 * MINUTE);
-    let once = evaluate(&state(&id, CatchUpPolicy::RunOnceOnWake, OverlapPolicy::Skip), wake, &SHANGHAI, Busy::Idle);
+    let once = evaluate(&state(&id, CatchUpPolicy::RunOnceOnWake), wake, &SHANGHAI);
     assert_eq!(
         once.action,
         DueAction::Fire(DueSlot {
@@ -240,45 +235,22 @@ fn five_hours_of_sleep_fire_once_on_wake_or_not_at_all() {
     );
     assert_eq!(once.next_due, Some(at(MON_0100Z + 6 * HOUR)));
 
-    let skipped = evaluate(&state(&id, CatchUpPolicy::SkipMissed, OverlapPolicy::Skip), wake, &SHANGHAI, Busy::Idle);
+    let skipped = evaluate(&state(&id, CatchUpPolicy::SkipMissed), wake, &SHANGHAI);
     assert_eq!(skipped.action, DueAction::SkipMissed { missed: 5 });
     assert_eq!(skipped.next_due, Some(at(MON_0100Z + 6 * HOUR)));
 
     // One slot, but woken long after it: catch-up as well, not an on-time fire.
-    let late = evaluate(
-        &state(&id, CatchUpPolicy::SkipMissed, OverlapPolicy::Skip),
-        at(MON_0100Z + HOUR + 10 * MINUTE),
-        &SHANGHAI,
-        Busy::Idle,
-    );
+    let late = evaluate(&state(&id, CatchUpPolicy::SkipMissed), at(MON_0100Z + HOUR + 10 * MINUTE), &SHANGHAI);
     assert_eq!(late.action, DueAction::SkipMissed { missed: 1 });
-}
-
-#[test]
-fn overlapping_slots_are_skipped_or_queued_once() {
-    let id = automation("auto_hourly");
-    let now = at(MON_0100Z + HOUR);
-    let skip = evaluate(&state(&id, CatchUpPolicy::SkipMissed, OverlapPolicy::Skip), now, &SHANGHAI, Busy::Running);
-    assert_eq!(skip.action, DueAction::SkipOverlap { slot: now });
-    let queue =
-        evaluate(&state(&id, CatchUpPolicy::SkipMissed, OverlapPolicy::QueueOne), now, &SHANGHAI, Busy::Running);
-    assert!(matches!(queue.action, DueAction::Queue(DueSlot { slot, .. }) if slot == now));
-    let full = evaluate(
-        &state(&id, CatchUpPolicy::SkipMissed, OverlapPolicy::QueueOne),
-        now,
-        &SHANGHAI,
-        Busy::RunningWithQueued,
-    );
-    assert_eq!(full.action, DueAction::SkipOverlap { slot: now });
 }
 
 #[test]
 fn disabled_or_finished_schedules_never_fire() {
     let id = automation("auto_hourly");
-    let mut disabled = state(&id, CatchUpPolicy::RunOnceOnWake, OverlapPolicy::Skip);
+    let mut disabled = state(&id, CatchUpPolicy::RunOnceOnWake);
     disabled.enabled = false;
-    assert_eq!(evaluate(&disabled, at(MON_0100Z + 10 * HOUR), &SHANGHAI, Busy::Idle).action, DueAction::Wait);
-    let mut done = state(&id, CatchUpPolicy::RunOnceOnWake, OverlapPolicy::Skip);
+    assert_eq!(evaluate(&disabled, at(MON_0100Z + 10 * HOUR), &SHANGHAI).action, DueAction::Wait);
+    let mut done = state(&id, CatchUpPolicy::RunOnceOnWake);
     done.next_due = None;
-    assert_eq!(evaluate(&done, at(MON_0100Z + 10 * HOUR), &SHANGHAI, Busy::Idle).action, DueAction::Wait);
+    assert_eq!(evaluate(&done, at(MON_0100Z + 10 * HOUR), &SHANGHAI).action, DueAction::Wait);
 }

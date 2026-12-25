@@ -39,7 +39,7 @@ use serde::{Deserialize, Serialize};
 
 pub use self::cloud::{CloudAnswer, CloudOwner, CloudPass, CloudPlace, CloudRun, CloudTurn, GONE};
 use crate::local_time::LocalZone;
-use crate::schedule::{Busy, CatchUpPolicy, DueAction, DueSlot, OverlapPolicy, ScheduleSpec, ScheduleState, evaluate};
+use crate::schedule::{CatchUpPolicy, DueAction, DueSlot, ScheduleSpec, ScheduleState, evaluate};
 use crate::{
     AutomationContext, AutomationStoragePort, Command, DomainError, Snapshot, StageRequest, StagedProbe, TurnOutcome,
     UnattendedRun,
@@ -65,15 +65,6 @@ pub fn run_id_for(automation: &AutomationId, slot: UtcTimestamp) -> Result<Autom
     AutomationRunId::new(format!("run_{}", Sha256Digest::hash_bytes(identity.as_bytes()).to_hex()))
 }
 
-/// A slot waiting for the active run to end (`OverlapPolicy::QueueOne`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct QueuedSlot {
-    pub slot: UtcTimestamp,
-    pub catch_up: bool,
-    pub coalesced: u32,
-}
-
 /// One automation the user defined.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -84,15 +75,11 @@ pub struct AutomationTask {
     pub enabled: bool,
     pub schedule: ScheduleSpec,
     #[serde(default)]
-    pub overlap: OverlapPolicy,
-    #[serde(default)]
     pub catch_up: CatchUpPolicy,
     /// Aligns interval schedules; normally the creation instant.
     pub anchor: UtcTimestamp,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_due: Option<UtcTimestamp>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub queued: Option<QueuedSlot>,
 }
 
 impl AutomationTask {
@@ -101,7 +88,6 @@ impl AutomationTask {
             automation: &self.id,
             enabled: self.enabled,
             spec: &self.schedule,
-            overlap: self.overlap,
             catch_up: self.catch_up,
             anchor: self.anchor,
             next_due: self.next_due,
@@ -119,7 +105,7 @@ impl AutomationTask {
 }
 
 /// What the user changes of a task; what is `None` stays as it is. So does whether it is switched on, how
-/// it treats slots that were missed or overlap, and the runs it had.
+/// it treats slots that were missed, and the runs it had.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TaskEdit {
     pub name: Option<String>,
@@ -191,11 +177,11 @@ impl TaskEntry {
 pub enum DueWork {
     /// No slot has come.
     Nothing,
-    /// Slots have passed, and none of them needs an engine (missed, a run is active, or the task's
+    /// Slots have passed, and none of them needs an engine now (missed, another run is at work, or the task's
     /// runs are refused).
     Passed,
-    /// Runs on record wait for another engine ([`RunPhase::WaitsForEngine`]). Whether they may start is to be
-    /// asked again now and then.
+    /// Runs on record wait for the end of another one or for another engine ([`RunPhase::is_waiting`]). Whether
+    /// they may start is to be asked again now and then.
     Waits,
     /// A run starts.
     Start,
@@ -268,6 +254,8 @@ pub enum RunFailureReason {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum RunPhase {
+    /// On record and sent to nobody: another run is at work or came before it.
+    Queued,
     /// On record and sent to nobody: the engine that runs still has a permission the user took back. The run
     /// starts on the one that takes its place.
     WaitsForEngine,
@@ -298,7 +286,12 @@ impl RunPhase {
 
     /// Whether an engine may have it and has not ended it.
     pub const fn is_sent(&self) -> bool {
-        !self.is_terminal() && !matches!(self, Self::WaitsForEngine)
+        !self.is_terminal() && !self.is_waiting()
+    }
+
+    /// Whether it is on record and nobody was asked to begin it yet.
+    pub const fn is_waiting(&self) -> bool {
+        matches!(self, Self::Queued | Self::WaitsForEngine)
     }
 
     fn settled(outcome: TurnOutcome) -> Self {
@@ -399,7 +392,8 @@ impl Default for AutomationsDocument {
 pub enum BeginOutcome {
     /// A new run was recorded; `phase` is where it stands after the engine calls.
     Started { run_id: AutomationRunId, phase: RunPhase },
-    /// The slot already has a run; nothing was sent.
+    /// The slot already has a run, or one of its task still waits and stands for this slot as well; nothing was
+    /// sent.
     Duplicate { run_id: AutomationRunId, phase: RunPhase },
 }
 
@@ -426,8 +420,6 @@ enum Standing {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TickReport {
     pub started: Vec<BeginOutcome>,
-    pub queued: usize,
-    pub skipped_overlap: usize,
     pub skipped_missed: u32,
 }
 
@@ -524,15 +516,19 @@ impl AutomationService {
         self.document.tasks.iter().any(|TaskEntry { task, .. }| task.next_due.is_some() && task.is_on_the_wall())
     }
 
-    /// Whether `automation` has an unfinished run (and a queued slot).
-    pub fn busy(&self, automation: &AutomationId) -> Busy {
-        let running = self.document.runs.iter().any(|run| &run.automation == automation && !run.phase.is_terminal());
-        let queued = self.task(automation).is_some_and(|task| task.queued.is_some());
-        match (running, queued) {
-            (false, _) => Busy::Idle,
-            (true, false) => Busy::Running,
-            (true, true) => Busy::RunningWithQueued,
-        }
+    /// The run of `automation` that waits to begin. It stands for every slot that comes meanwhile.
+    fn in_line(&self, automation: &AutomationId) -> Option<&RunRecord> {
+        self.document.runs.iter().find(|run| &run.automation == automation && run.phase.is_waiting())
+    }
+
+    /// Whether a run is at work, so the next one has to wait: it is to find what that one leaves. One whose turn
+    /// is over and that only waits for the cloud is waited for as long as its task lets a run work.
+    fn is_taken(&self, now: UtcTimestamp) -> bool {
+        self.document.runs.iter().filter(|run| run.phase.is_sent()).any(|run| {
+            let is_at_work = !run.waits_for_cloud(&BTreeSet::new()) || self.at_work.contains_key(&run.run_id);
+            let since = now.epoch_millis().saturating_sub(run.started_at.epoch_millis());
+            is_at_work || u128::try_from(since).unwrap_or(0) < self.options(&run.automation).limit().as_millis()
+        })
     }
 
     /// Whether a run that was sent has not ended.
@@ -551,20 +547,21 @@ impl AutomationService {
 
     /// What a tick at `now` has to do. Changes nothing.
     pub fn due_at(&self, now: UtcTimestamp, zone: &LocalZone) -> DueWork {
-        let waits = self.document.runs.iter().any(|run| run.phase == RunPhase::WaitsForEngine);
-        let mut due = if waits { DueWork::Waits } else { DueWork::Nothing };
-        for entry in &self.document.tasks {
+        let is_taken = self.is_taken(now);
+        let mut due = match self.document.runs.iter().map(|run| &run.phase).find(|phase| phase.is_waiting()) {
+            Some(RunPhase::Queued) if !is_taken => return DueWork::Start,
+            Some(_) => DueWork::Waits,
+            None => DueWork::Nothing,
+        };
+        for entry in self.document.tasks.iter().filter(|entry| entry.task.next_due.is_some_and(|next| next <= now)) {
             let task = &entry.task;
-            if task.queued.is_none() && task.next_due.is_none_or(|next| next > now) {
-                continue;
-            }
-            let busy = self.busy(&task.id);
-            let unqueues = task.queued.is_some() && busy == Busy::Idle;
-            let action = evaluate(&task.schedule_state(), now, zone, busy).action;
-            if (unqueues || matches!(action, DueAction::Fire(_))) && !entry.asks_for_no_sandbox() {
+            let starts = matches!(evaluate(&task.schedule_state(), now, zone).action, DueAction::Fire(_))
+                && !entry.asks_for_no_sandbox()
+                && self.in_line(&task.id).is_none();
+            if starts && !is_taken {
                 return DueWork::Start;
             }
-            if !waits && (unqueues || action != DueAction::Wait) {
+            if due == DueWork::Nothing {
                 due = DueWork::Passed;
             }
         }
@@ -607,7 +604,6 @@ impl AutomationService {
         let (cloud, cloud_passes) = (self.cloud_place(&task.id).cloned(), self.cloud_passes(&task.id).to_vec());
         let mut entry = TaskEntry { task, agent: None, workspace_directory: project, options, cloud, cloud_passes };
         entry.task.next_due = entry.next_from(ctx.clock.now_utc(), ctx.zone, self.document.paused);
-        entry.task.queued = None;
         let before = self.document.clone();
         match self.document.tasks.iter_mut().find(|existing| existing.task.id == entry.task.id) {
             Some(existing) => *existing = entry,
@@ -616,9 +612,9 @@ impl AutomationService {
         self.persist_or_restore(before, ctx)
     }
 
-    /// Changes a task. A run it already has goes on with what it was told. A new schedule counts from
-    /// now, and a slot that waited for a run to end was one of the schedule before. When the change
-    /// cannot be written the task stays as it was.
+    /// Changes a task. A run it already has goes on with what it was told, and one that has yet to begin is told
+    /// what the task says then. A new schedule counts from now. When the change cannot be written the task stays
+    /// as it was.
     pub fn update_task(
         &mut self,
         id: &AutomationId,
@@ -637,7 +633,7 @@ impl AutomationService {
         task.name = name.unwrap_or_else(|| std::mem::take(&mut task.name));
         task.prompt = prompt.unwrap_or_else(|| std::mem::take(&mut task.prompt));
         if let Some(schedule) = schedule.filter(|schedule| *schedule != task.schedule) {
-            (task.schedule, task.anchor, task.queued) = (schedule, now, None);
+            (task.schedule, task.anchor) = (schedule, now);
             entry.task.next_due = entry.next_from(now, ctx.zone, paused);
         }
         entry.workspace_directory = project.or_else(|| entry.workspace_directory.take());
@@ -690,7 +686,6 @@ impl AutomationService {
         let entry = self.entry_mut(id).ok_or(DomainError::UnknownAutomation)?;
         entry.task.enabled = enabled;
         entry.task.next_due = entry.next_from(now, ctx.zone, paused);
-        entry.task.queued = None;
         if !enabled {
             self.cancel_waiting(now, |automation| automation == id);
         }
@@ -700,7 +695,7 @@ impl AutomationService {
     /// The runs of the tasks `of` that wait for their turn do not begin.
     fn cancel_waiting(&mut self, now: UtcTimestamp, of: impl Fn(&AutomationId) -> bool) {
         let runs = self.document.runs.iter_mut().filter(|run| of(&run.automation));
-        for run in runs.filter(|run| run.phase == RunPhase::WaitsForEngine) {
+        for run in runs.filter(|run| run.phase.is_waiting()) {
             (run.phase, run.updated_at) = (RunPhase::Cancelled, now);
         }
     }
@@ -716,7 +711,7 @@ impl AutomationService {
         let now = ctx.clock.now_utc();
         self.document.paused = paused;
         for entry in &mut self.document.tasks {
-            (entry.task.next_due, entry.task.queued) = (entry.next_from(now, ctx.zone, paused), None);
+            entry.task.next_due = entry.next_from(now, ctx.zone, paused);
         }
         if paused {
             self.cancel_waiting(now, |_| true);
@@ -742,17 +737,19 @@ impl AutomationService {
         }
     }
 
-    /// Evaluates every schedule at the clock's instant and starts what is due. A slot is used up
-    /// only together with its recorded run: when the run cannot be recorded, the task's due
-    /// cursor and queued slot stay as they were and the next tick starts the same slot.
+    /// Evaluates every schedule at the clock's instant and starts what is due, one after the other in the order
+    /// it came: a run that finds another one at work waits on record. A slot is used up only together with its
+    /// recorded run: when the run cannot be recorded, the task's due cursor stays as it was and the next tick
+    /// starts the same slot.
     pub fn tick(&mut self, ctx: &AutomationContext<'_>) -> Result<TickReport, DomainError> {
         let now = ctx.clock.now_utc();
         let before = self.document.clone();
         let mut report = TickReport::default();
         self.start_waiting(&mut report, ctx)?;
-        let ids: Vec<AutomationId> = self.document.tasks.iter().map(|entry| entry.task.id.clone()).collect();
-        for id in ids {
-            self.start_queued(&id, &mut report, ctx)?;
+        let tasks = self.document.tasks.iter().map(|entry| &entry.task);
+        let mut due: Vec<_> = tasks.map(|task| (task.next_due, task.id.clone())).collect();
+        due.sort_by_key(|(due, _)| *due);
+        for (_, id) in due {
             self.apply_due(&id, now, &mut report, ctx)?;
         }
         // Looking whether a run still has to wait changes nothing.
@@ -762,12 +759,13 @@ impl AutomationService {
         Ok(report)
     }
 
-    /// Starts a run now, on the user's request. Refused while a run is active.
+    /// Starts a run on the user's request: now, or once the runs before it have ended. One of the task that waits
+    /// already is that run. Refused while the task has one at work.
     pub fn run_now(&mut self, id: &AutomationId, ctx: &AutomationContext<'_>) -> Result<BeginOutcome, DomainError> {
         if self.task(id).is_none() {
             return Err(DomainError::UnknownAutomation);
         }
-        if self.busy(id) != Busy::Idle {
+        if self.document.runs.iter().any(|run| &run.automation == id && run.phase.is_sent()) {
             return Err(DomainError::AlreadyRunning);
         }
         let slot = DueSlot { automation: id.clone(), slot: ctx.clock.now_utc(), catch_up: false, coalesced: 1 };
@@ -784,13 +782,15 @@ impl AutomationService {
     ) -> Result<(), DomainError> {
         let mut unstarted = Vec::new();
         for entry in self.document.tasks.iter().filter(|entry| !entry.asks_for_no_sandbox()) {
-            let (task, busy) = (&entry.task, self.busy(&entry.task.id));
-            let queued = task.queued.as_ref().filter(|_| busy == Busy::Idle);
-            let (slot, catch_up) = match (queued, evaluate(&task.schedule_state(), at, ctx.zone, busy).action) {
-                (Some(queued), _) => (queued.slot, queued.catch_up),
-                (None, DueAction::Fire(slot)) => (slot.slot, slot.catch_up),
-                (None, _) => continue,
+            let task = &entry.task;
+            let has_one = self.document.runs.iter().any(|run| run.automation == task.id && !run.phase.is_terminal());
+            let DueAction::Fire(DueSlot { slot, catch_up, .. }) = evaluate(&task.schedule_state(), at, ctx.zone).action
+            else {
+                continue;
             };
+            if has_one {
+                continue;
+            }
             let run_id = run_id_for(&task.id, slot)?;
             if self.run(&run_id).is_some() {
                 continue;
@@ -826,38 +826,44 @@ impl AutomationService {
         self.persist(ctx)
     }
 
-    /// Starts the run of `slot` unless the slot already has one. The run is recorded before
-    /// staging; if it cannot be recorded, or the engine does not confirm that it is unattended,
-    /// nothing is sent and the slot has no run. While the engine takes no run, it is only recorded and
-    /// waits. One of a task that asks for no sandbox is recorded as refused, and nothing else happens.
+    /// Starts the run of `slot` unless the slot already has one or a run of its task still waits. The run is
+    /// recorded before staging; if it cannot be recorded, or the engine does not confirm that it is unattended,
+    /// nothing is sent and the slot has no run. While another run is at work or waits, and while the engine
+    /// takes no run, it is only recorded and waits. One of a task that asks for no sandbox is recorded as
+    /// refused, and nothing else happens.
     pub fn begin(&mut self, slot: &DueSlot, ctx: &AutomationContext<'_>) -> Result<BeginOutcome, DomainError> {
         let run_id = run_id_for(&slot.automation, slot.slot)?;
-        if let Some(existing) = self.run(&run_id).filter(|run| !run.is_unstarted()) {
-            return Ok(BeginOutcome::Duplicate { run_id, phase: existing.phase.clone() });
+        let known = self.run(&run_id).filter(|run| !run.is_unstarted());
+        if let Some(existing) = known.or_else(|| self.in_line(&slot.automation)) {
+            return Ok(BeginOutcome::Duplicate { run_id: existing.run_id.clone(), phase: existing.phase.clone() });
         }
         let entry = self.entry(&slot.automation).ok_or(DomainError::UnknownAutomation)?;
         let refused = entry.asks_for_no_sandbox();
-        let waits = !refused && !ctx.unattended.takes_runs();
         let staged = StagedPromptRef {
             run_id: run_id.clone(),
             session_id: ctx.ids.mint_session_id()?,
             message_id: ctx.ids.mint_message_id()?,
         };
         let now = ctx.clock.now_utc();
+        let phase = if refused {
+            RunPhase::Failed { reason: RunFailureReason::UnsandboxedRefused }
+        } else if self.is_taken(now) || self.document.runs.iter().any(|run| run.phase.is_waiting()) {
+            RunPhase::Queued
+        } else if ctx.unattended.takes_runs() {
+            RunPhase::PendingStage
+        } else {
+            RunPhase::WaitsForEngine
+        };
         let run = RunRecord {
             run_id: run_id.clone(),
             automation: slot.automation.clone(),
             slot: slot.slot,
             catch_up: slot.catch_up,
-            waited_for_engine: waits,
+            waited_for_engine: phase == RunPhase::WaitsForEngine,
             was_sent: false,
             project: None,
             staged,
-            phase: match (refused, waits) {
-                (true, _) => RunPhase::Failed { reason: RunFailureReason::UnsandboxedRefused },
-                (_, true) => RunPhase::WaitsForEngine,
-                _ => RunPhase::PendingStage,
-            },
+            phase,
             stop_wanted: false,
             started_at: now,
             updated_at: now,
@@ -880,17 +886,18 @@ impl AutomationService {
         Ok(BeginOutcome::Started { run_id, phase })
     }
 
-    /// Starts the runs that waited for an engine, once there is one that takes them. One that cannot be
-    /// started goes on waiting.
+    /// Starts the run that waits longest once none is at work and an engine takes it, and the one after it when
+    /// that has ended by then. One that cannot be started goes on waiting.
     fn start_waiting(&mut self, report: &mut TickReport, ctx: &AutomationContext<'_>) -> Result<(), DomainError> {
-        let waiting = |run: &&RunRecord| run.phase == RunPhase::WaitsForEngine;
-        let waiting: Vec<RunRecord> = self.document.runs.iter().filter(waiting).cloned().collect();
-        if waiting.is_empty() || !ctx.unattended.takes_runs() {
-            return Ok(());
-        }
-        for run in waiting {
+        while !self.is_taken(ctx.clock.now_utc()) {
+            let Some(next) = self.document.runs.iter_mut().find(|run| run.phase.is_waiting()) else { break };
+            if !ctx.unattended.takes_runs() {
+                (next.phase, next.waited_for_engine) = (RunPhase::WaitsForEngine, true);
+                break;
+            }
+            let run = RunRecord { phase: RunPhase::PendingStage, ..next.clone() };
             let run_id = run.run_id.clone();
-            let phase = self.start(RunRecord { phase: RunPhase::PendingStage, ..run }, ctx)?;
+            let phase = self.start(run, ctx)?;
             report.started.push(BeginOutcome::Started { run_id, phase });
         }
         Ok(())
@@ -990,7 +997,7 @@ impl AutomationService {
         if run.phase.is_terminal() {
             return Err(DomainError::InvalidState);
         }
-        if run.phase == RunPhase::WaitsForEngine {
+        if run.phase.is_waiting() {
             self.set_phase(run_id, RunPhase::Cancelled, ctx);
         } else {
             run.stop_wanted = true;
@@ -1168,38 +1175,6 @@ impl AutomationService {
         if self.unsaved { self.persist(ctx) } else { Ok(()) }
     }
 
-    /// Starts the slot queued behind `id`'s last run once that run has ended. The slot leaves
-    /// the queue in the same write that records its run; if that write fails it stays queued.
-    fn start_queued(
-        &mut self,
-        id: &AutomationId,
-        report: &mut TickReport,
-        ctx: &AutomationContext<'_>,
-    ) -> Result<(), DomainError> {
-        if self.busy(id) != Busy::Idle {
-            return Ok(());
-        }
-        let Some(queued) = self.task_mut(id).and_then(|task| task.queued.take()) else { return Ok(()) };
-        let slot = DueSlot {
-            automation: id.clone(),
-            slot: queued.slot,
-            catch_up: queued.catch_up,
-            coalesced: queued.coalesced,
-        };
-        match self.begin(&slot, ctx) {
-            Ok(outcome) => {
-                report.started.push(outcome);
-                Ok(())
-            }
-            Err(error) => {
-                if let Some(task) = self.task_mut(id) {
-                    task.queued = Some(queued);
-                }
-                Err(error)
-            }
-        }
-    }
-
     /// Applies `id`'s schedule decision at `now`. The due cursor moves in the same write that
     /// records a fired slot's run; if that write fails the cursor is put back, so the slot is
     /// still due on the next tick.
@@ -1210,10 +1185,9 @@ impl AutomationService {
         report: &mut TickReport,
         ctx: &AutomationContext<'_>,
     ) -> Result<(), DomainError> {
-        let busy = self.busy(id);
         let Some(task) = self.task(id) else { return Ok(()) };
         let previous_due = task.next_due;
-        let decision = evaluate(&task.schedule_state(), now, ctx.zone, busy);
+        let decision = evaluate(&task.schedule_state(), now, ctx.zone);
         if let Some(task) = self.task_mut(id) {
             task.next_due = decision.next_due;
         }
@@ -1228,14 +1202,6 @@ impl AutomationService {
                     return Err(error);
                 }
             },
-            DueAction::Queue(slot) => {
-                if let Some(task) = self.task_mut(id) {
-                    task.queued =
-                        Some(QueuedSlot { slot: slot.slot, catch_up: slot.catch_up, coalesced: slot.coalesced });
-                }
-                report.queued += 1;
-            }
-            DueAction::SkipOverlap { .. } => report.skipped_overlap += 1,
             DueAction::SkipMissed { missed } => {
                 report.skipped_missed = report.skipped_missed.saturating_add(missed);
                 // It is too late now for one that could not start, which is the end of it.

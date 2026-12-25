@@ -43,7 +43,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use codepuppy_account::{Command as AccountCommand, ProcessEndpointOverrides, RenewalAction, RenewalOutcome};
-use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, RunPhase, RunRecord, ScheduleSpec};
+use codepuppy_automation::{AutomationTask, CatchUpPolicy, RunPhase, RunRecord, ScheduleSpec};
 use codepuppy_contracts::entities::{
     AccountId, ApprovalRequestId, ApprovalScope, AutomationId, CanonicalDirectory, EngineGeneration, EnginePurpose,
     MessageId, ServerOwner, SessionId, WindowId,
@@ -1538,11 +1538,9 @@ fn a_chat_and_the_run_beside_it_share_the_engine_of_this_repository_and_only_the
         prompt: String::from("write the brief"),
         enabled: true,
         schedule: ScheduleSpec::Interval { every_minutes: 5 },
-        overlap: OverlapPolicy::Skip,
         catch_up: CatchUpPolicy::SkipMissed,
         anchor: machine.outside.clock.now_utc(),
         next_due: None,
-        queued: None,
     };
     desk.host.upsert_automation(task).unwrap();
     machine.outside.clock.advance_millis(5 * 60_000);

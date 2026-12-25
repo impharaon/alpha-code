@@ -9,7 +9,7 @@ use super::{Harness, at, automation};
 use crate::runner::{
     AutomationTask, CloudJobState, CloudOwner, CloudPass, CloudPlace, CloudRun, CloudTurn, DueWork, GONE, TaskEdit,
 };
-use crate::schedule::{CatchUpPolicy, OverlapPolicy, ScheduleSpec};
+use crate::schedule::{CatchUpPolicy, ScheduleSpec};
 use crate::{AutomationService, DomainError};
 
 const HOUR: u32 = 3_600_000;
@@ -52,11 +52,9 @@ fn hourly_in_the_cloud(harness: &Harness) -> AutomationService {
         prompt: String::from("整理"),
         enabled: true,
         schedule: ScheduleSpec::Interval { every_minutes: 60 },
-        overlap: OverlapPolicy::default(),
         catch_up: CatchUpPolicy::default(),
         anchor: at(START),
         next_due: None,
-        queued: None,
     };
     service.upsert_task(task, &harness.ctx()).unwrap();
     service.move_task(&automation("auto_1"), Some(place("sch_1")), &harness.ctx()).unwrap();

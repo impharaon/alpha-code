@@ -958,8 +958,8 @@ mod tests {
 
     use codepuppy_automation::{
         AutomationEnginePort, AutomationStoragePort, AutomationTask, CatchUpPolicy, CloudJobState, CloudJobSteps,
-        EndedRun, EngineRefusal, LocalZone, OverlapPolicy, Question, RunPhase, RunRecord, ScheduleSpec, StageRequest,
-        StagedProbe, TaskEdit, TurnOutcome,
+        EndedRun, EngineRefusal, LocalZone, Question, RunPhase, RunRecord, ScheduleSpec, StageRequest, StagedProbe,
+        TaskEdit, TurnOutcome,
     };
     use codepuppy_cloud::{
         CloudAnswer, CloudFailure, CloudRoute, CloudStoragePorts, CloudToolCall, CloudTransportPort,
@@ -1780,11 +1780,9 @@ mod tests {
                 prompt: String::from("write the brief"),
                 enabled: true,
                 schedule: ScheduleSpec::Interval { every_minutes: 60 },
-                overlap: OverlapPolicy::Skip,
                 catch_up: CatchUpPolicy::SkipMissed,
                 anchor: self.clock.now_utc(),
                 next_due: None,
-                queued: None,
             }
         }
 
@@ -3378,6 +3376,52 @@ mod tests {
             drive(&host, "the end", |host| has_ended(host) || runs_now(host));
             assert_eq!((only_run(&host).phase, world.inbox().counts()), (RunPhase::Cancelled, (1, 0, 0)));
         }
+    }
+
+    /// One after the other in the order they came, also those started by hand: each finds what the one before it
+    /// left. One that waits already is not put in line again, and an end of the application changes nothing of it.
+    #[test]
+    fn automations_run_one_after_the_other() {
+        let world = World::new("in-line").with_hourly();
+        let named = |name: &str| AutomationTask {
+            id: AutomationId::new(name).unwrap(),
+            name: name.to_owned(),
+            prompt: format!("write the {name}"),
+            ..world.hourly()
+        };
+        let host = world.start();
+        let (window, mut rt) = open(&host);
+        world.clock.advance_millis(60_000);
+        host.upsert_automation(named("digest")).unwrap();
+        host.upsert_automation(AutomationTask { enabled: false, ..named("letter") }).unwrap();
+        world.clock.advance_millis(HOUR - 60_000);
+        drive(&host, "the first", runs_now);
+        world.clock.advance_millis(60_000);
+        drive(&host, "the second in line", |host| runs(host).len() == 2);
+        for name in ["letter", "digest"] {
+            host.automation_action(window, AutomationAction::RunNow(named(name).id)).unwrap();
+            rest(&host);
+        }
+        assert_eq!((runs(&host).len(), world.inbox().counts()), (3, (1, 1, 1)), "{:?}", runs(&host));
+        assert_eq!(host.job_error(window), None);
+        host.core.borrow_mut().select_automation(window, Some(named("digest").id));
+        redraw(&mut rt);
+        assert_eq!(drawn(&mut rt, "automation/run-0-status"), Some(said(Message::AutomationRunPending)));
+        assert_eq!(drawn(&mut rt, "automation/run-0-result").as_deref(), Some("等前面的任务结束"));
+        host.shutdown(PATIENCE);
+        drop((rt, host));
+
+        let host = world.start_for_schedule();
+        for done in 1..=3 {
+            drive(&host, "the next run", |_| world.inbox().counts() == (done, done, done));
+            rest(&host);
+            assert_eq!(world.inbox().counts(), (done, done, done), "one at a time: {:?}", runs(&host));
+            let run = runs(&host).into_iter().find(|run| matches!(run.phase, RunPhase::Running { .. })).unwrap();
+            world.inbox().finish(&run, completed());
+            world.pass(FOLLOW_EVERY);
+        }
+        let told = world.inbox().prompts.lock().unwrap().clone();
+        assert_eq!(told, ["write the brief", "write the digest", "write the letter"]);
     }
 
     /// The user takes the folder back while the engine is asked about the run. That is on record at once, and the

@@ -31,7 +31,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
-use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, ScheduleSpec, TurnOutcome};
+use codepuppy_automation::{AutomationTask, CatchUpPolicy, ScheduleSpec, TurnOutcome};
 use codepuppy_contracts::entities::{
     AccountEpoch, AutomationId, EngineGeneration, EnginePurpose, IdError, MessageId, PartId, PreviewResourceRef,
     RequestId, SessionId, WindowId, WorkspaceId,
@@ -353,11 +353,9 @@ impl Played {
             prompt: String::from("写一份晨报"),
             enabled: true,
             schedule: ScheduleSpec::Interval { every_minutes: 60 },
-            overlap: OverlapPolicy::Skip,
             catch_up: CatchUpPolicy::SkipMissed,
             anchor: self.outside.clock.now_utc(),
             next_due: None,
-            queued: None,
         }
     }
 

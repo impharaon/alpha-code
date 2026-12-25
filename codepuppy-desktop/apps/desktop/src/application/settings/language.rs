@@ -5,7 +5,6 @@
 use codepuppy_workspace::InterfaceLanguage;
 
 use super::*;
-use crate::application::workspace::store_app_state;
 
 const NOT_STORED: HostError = HostError::OperationRefused(Message::SettingsLanguageNotSaved);
 
@@ -57,7 +56,7 @@ impl Own<'_, SettingsScope> {
         }
         let (store, now) = (self.app_state.clone(), clock.monotonic());
         let write = move || -> Settle<SettingsScope> {
-            let is_stored = store_app_state(&store, &AppStateCommand::SetLanguage(language_of(locale))).is_ok();
+            let is_stored = store.update(AppStateCommand::SetLanguage(language_of(locale))).is_ok();
             let now = clock.monotonic();
             Box::new(move |own, _, _| {
                 own.language_stored(window, edit, is_stored, now);

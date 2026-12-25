@@ -262,8 +262,6 @@ pub trait PreviewViewsPort: Send + Sync {
 const NOTHING_TO_EDIT: HostError = HostError::Workspace(DomainError::File(FileError::NoText));
 /// How long what runs in a terminal may take to end once the host gives the terminal back itself.
 const TERMINAL_GRACE: Duration = Duration::from_secs(2);
-/// How often the last folder is stored again when another change of the application state came first.
-const STORE_ATTEMPTS: usize = 3;
 
 /// Names what nobody writes, as it is at the time.
 type Protected = Arc<dyn Fn() -> ProtectedRoots + Send + Sync>;
@@ -308,28 +306,6 @@ impl Look {
             LookAt::Changes { selected } => Found::Changes(self.disk.changes(root, &selected)),
         }
     }
-}
-
-/// Writes one thing down for the next start. The lanes write to the same document, so one that was
-/// changed meanwhile is read again. A document that cannot be read is kept as it is. Returns what is stored
-/// then, or why it is not. Off the frame only.
-pub(super) fn store_app_state(
-    store: &AppStateFileStore,
-    command: &AppStateCommand,
-) -> Result<AppStateV1, AppStateWriteError> {
-    for _ in 0..STORE_ATTEMPTS {
-        let document = store.read().map_err(AppStateWriteError::Read)?;
-        let state = document.state();
-        let next = state.apply(command.clone());
-        if next == state {
-            return Ok(state);
-        }
-        match store.apply(app_state_revision(&document), command.clone()) {
-            Err(AppStateWriteError::Conflict) => {}
-            written => return written.map(|_| next),
-        }
-    }
-    Err(AppStateWriteError::Conflict)
 }
 
 impl WorkspaceScope {
@@ -862,7 +838,7 @@ impl HostCore {
         let (store, stored) = (self.workspace.app_state.clone(), folder.clone());
         let write = move || -> Settle<WorkspaceScope> {
             // One that cannot be stored leaves the next start without a folder.
-            let state = store_app_state(&store, &AppStateCommand::SetLastActiveWorkspace(stored));
+            let state = store.update(AppStateCommand::SetLastActiveWorkspace(stored));
             Box::new(move |own, _, _| {
                 if let Ok(state) = state {
                     own.folders.know(state.recent_workspaces);
@@ -3190,13 +3166,180 @@ mod tests {
                     let (store, together) = (store.clone(), &together);
                     scope.spawn(move || {
                         together.wait();
-                        store_app_state(&store, &command).unwrap();
+                        store.update(command).unwrap();
                     });
                 }
             });
             let state = store.read().unwrap().state();
             assert_eq!((state.last_active_workspace, state.window.selected_model), (Some(folder), Some(model)));
         }
+    }
+
+    #[test]
+    fn many_threads_saving_different_app_state_fields_at_once_lose_nothing_after_restart() {
+        use codepuppy_contracts::models::ProviderId;
+        use codepuppy_workspace::{InterfaceLanguage, LayoutChange};
+
+        let data = Arc::new(Folder::new("many-writers", &[]));
+        let host = host_over(&data, None, |_| {});
+        let store = host.core.borrow().workspace.app_state.clone();
+        let together = std::sync::Barrier::new(6);
+        for round in 0..10 {
+            let folder = CanonicalDirectory::new(format!("/work/round-{round}")).unwrap();
+            let model = platform_model(&format!("fable-{round}"));
+            let service = ProviderId::new(format!("svc-{round}")).unwrap();
+            let language = if round % 2 == 0 { InterfaceLanguage::Chinese } else { InterfaceLanguage::English };
+            let width = 260 + round as u16;
+            let version = format!("0.4.{round}");
+            let commands = [
+                AppStateCommand::ChangeSidebar(LayoutChange::ResizeSidebar(width)),
+                AppStateCommand::SetLanguage(language),
+                AppStateCommand::SetLastActiveWorkspace(Some(folder.clone())),
+                AppStateCommand::SetSelectedModel(Some(model.clone())),
+                AppStateCommand::SetServiceOff { service: service.clone(), is_off: true },
+                AppStateCommand::SetLastVersion(version.clone()),
+            ];
+            std::thread::scope(|scope| {
+                for command in commands {
+                    let (store, together) = (store.clone(), &together);
+                    scope.spawn(move || {
+                        together.wait();
+                        store.update(command).unwrap();
+                    });
+                }
+            });
+            let restarted = host_over(&data, None, |_| {});
+            let state = restarted.app_state().unwrap().state();
+            assert_eq!(state.sidebar.width, Some(width), "round {round}: sidebar");
+            assert_eq!(state.language, Some(language), "round {round}: language");
+            assert_eq!(state.last_active_workspace, Some(folder), "round {round}: folder");
+            assert_eq!(state.window.selected_model, Some(model), "round {round}: model");
+            assert!(state.services_off.contains(&service), "round {round}: service off");
+            assert_eq!(state.last_version, Some(version), "round {round}: version");
+        }
+    }
+
+    #[test]
+    fn two_independent_stores_on_the_same_root_keep_both_changes() {
+        use codepuppy_workspace::{InterfaceLanguage, LayoutChange};
+
+        let data = Arc::new(Folder::new("two-stores", &[]));
+        let one = host_over(&data, None, |_| {}).core.borrow().workspace.app_state.clone();
+        let other = host_over(&data, None, |_| {}).core.borrow().workspace.app_state.clone();
+        let together = std::sync::Barrier::new(2);
+        for round in 0..15 {
+            let folder = CanonicalDirectory::new(format!("/work/proc-{round}")).unwrap();
+            let language = if round % 2 == 0 { InterfaceLanguage::Chinese } else { InterfaceLanguage::English };
+            let width = 250 + round as u16;
+            std::thread::scope(|scope| {
+                let (one, b1, folder) = (one.clone(), &together, folder.clone());
+                scope.spawn(move || {
+                    b1.wait();
+                    one.update(AppStateCommand::SetLastActiveWorkspace(Some(folder))).unwrap();
+                });
+                let (other, b2) = (other.clone(), &together);
+                scope.spawn(move || {
+                    b2.wait();
+                    other
+                        .update_many(&[
+                            AppStateCommand::SetLanguage(language),
+                            AppStateCommand::ChangeSidebar(LayoutChange::ResizeSidebar(width)),
+                        ])
+                        .unwrap();
+                });
+            });
+            let restarted = host_over(&data, None, |_| {});
+            let state = restarted.app_state().unwrap().state();
+            assert_eq!(state.last_active_workspace, Some(folder), "round {round}");
+            assert_eq!(state.language, Some(language), "round {round}");
+            assert_eq!(state.sidebar.width, Some(width), "round {round}");
+        }
+    }
+
+    #[test]
+    fn a_chosen_model_that_cannot_be_saved_to_disk_reports_the_failure_to_its_window() {
+        let data = Arc::new(Folder::new("model-readonly", &[]));
+        let host = host_over(&data, None, |_| {});
+        let window = host.open_window(Surface::Workspace).window();
+        settle(&host);
+        let state_dir = data.0.join("root/state").to_string_lossy().into_owned();
+        run_tool("/bin/sh", &["-c", "mkdir -p \"$1\" && chmod 500 \"$1\"", "sh", &state_dir], &data.0);
+        let model = platform_model("fable");
+        let blocking_before = host.runtime_diagnostics().frame().blocking_io();
+        host.models_action(window, feature_models::FeatureAction::Select(model)).unwrap();
+        assert_eq!(host.runtime_diagnostics().frame().blocking_io(), blocking_before, "no lock or I/O on frame");
+        settle(&host);
+        let error = host.job_error(window);
+        run_tool("/bin/chmod", &["700", &state_dir], &data.0);
+        assert_eq!(
+            error,
+            Some(HostError::AppState(AppStateWriteError::Write(MutationFailure::Definite {
+                error: StorageFailure::PermissionDenied,
+            })))
+        );
+    }
+
+    #[test]
+    fn a_sidebar_change_that_could_not_be_saved_stays_silent_and_the_next_change_writes_the_whole_wish() {
+        let data = Arc::new(Folder::new("sidebar-readonly", &[]));
+        let host = host_over(&data, None, |environment| environment.start = StartOrder::AfterFirstFrame);
+        let shell = host.open_window(Surface::Workspace);
+        let window = shell.window();
+        shell.headless((1280.0, 900.0), Env::new(false, 2.0)).frame(0.0);
+        host.schedule_l2_restore();
+        settle(&host);
+
+        let state_dir = data.0.join("root/state").to_string_lossy().into_owned();
+        run_tool("/bin/sh", &["-c", "mkdir -p \"$1\" && chmod 500 \"$1\"", "sh", &state_dir], &data.0);
+        host.show_column(window, Column::Sidebar, false);
+        settle(&host);
+        // Polling again while disk is unwritable must not spin-retry failed sidebar writes.
+        host.poll_background();
+        assert_eq!(host.pending_background_jobs(), 0);
+        let silent = host.job_error(window);
+        run_tool("/bin/chmod", &["700", &state_dir], &data.0);
+        assert_eq!(silent, None, "sidebar write failure stays silent");
+
+        host.run_command(window, Command::ZoomIn).unwrap();
+        settle(&host);
+        drop(host);
+
+        let restarted = host_over(&data, None, |_| {});
+        let sidebar = restarted.app_state().unwrap().state().sidebar;
+        assert!(sidebar.is_closed, "the earlier sidebar close is written with the next change: {sidebar:?}");
+        assert_eq!(sidebar.zoom, Some(120), "and the next change is written too: {sidebar:?}");
+    }
+
+    #[test]
+    fn a_damaged_app_state_file_is_kept_as_it_is_and_reported_for_model_choice() {
+        let data = Arc::new(Folder::new("damaged-app-state", &[]));
+        data.put("root/state/app.json", "{\"v\":1,\"pendingRuns\":[]}");
+        let host = host_over(&data, None, |environment| environment.start = StartOrder::AfterFirstFrame);
+        let shell = host.open_window(Surface::Workspace);
+        let window = shell.window();
+        shell.headless((1280.0, 900.0), Env::new(false, 2.0)).frame(0.0);
+        host.schedule_l2_restore();
+        settle(&host);
+
+        host.show_column(window, Column::Sidebar, false);
+        settle(&host);
+        assert_eq!(host.job_error(window), None);
+        assert_eq!(data.read("root/state/app.json"), "{\"v\":1,\"pendingRuns\":[]}");
+
+        host.models_action(window, feature_models::FeatureAction::Select(platform_model("fable"))).unwrap();
+        settle(&host);
+        assert_eq!(host.job_error(window), Some(HostError::AppState(AppStateWriteError::Corrupt)));
+        assert_eq!(data.read("root/state/app.json"), "{\"v\":1,\"pendingRuns\":[]}");
+
+        // An unreadable file (mode 000) is also kept as it is and reported for model choice.
+        let app_file = data.0.join("root/state/app.json").to_string_lossy().into_owned();
+        run_tool("/bin/chmod", &["000", &app_file], &data.0);
+        host.models_action(window, feature_models::FeatureAction::Select(platform_model("opus"))).unwrap();
+        settle(&host);
+        let unreadable = host.job_error(window);
+        run_tool("/bin/chmod", &["600", &app_file], &data.0);
+        assert_eq!(unreadable, Some(HostError::AppState(AppStateWriteError::Read(StorageFailure::PermissionDenied))));
+        assert_eq!(data.read("root/state/app.json"), "{\"v\":1,\"pendingRuns\":[]}");
     }
 
     #[test]

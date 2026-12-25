@@ -34,7 +34,6 @@ use super::account::AccountEffect;
 use super::cloud::renewed;
 use super::engine_events::not_started;
 use super::receipts::nothing;
-use super::workspace::store_app_state;
 use super::*;
 use crate::composition::PlatformWriteHardening;
 use crate::composition::engine::EngineDemand;
@@ -746,7 +745,7 @@ impl HostCore {
         let variant = self.models.service.snapshot_for(&asked).variant;
         self.pick_model(window, ModelPick { model: model.clone(), variant });
         self.windows.show_picker(window, false);
-        self.keep_last_used(model);
+        self.keep_last_used(window, model);
     }
 
     /// The user asked for `variant` of the model the chat of `window` is on, which picks the two together.
@@ -775,14 +774,17 @@ impl HostCore {
     }
 
     /// Writes `model` down on the host lane as the one used last, for the list of the next run. A disk that
-    /// refuses it changes nothing in this run.
-    fn keep_last_used(&mut self, model: ModelKey) {
+    /// refuses it changes nothing in this run, and `window` hears why.
+    fn keep_last_used(&mut self, window: WindowId, model: ModelKey) {
         let store = self.models.app_state.clone();
-        let keep = Job::on(LaneName::Host, move || {
-            store_app_state(&store, &AppStateCommand::SetSelectedModel(Some(model))).ok();
-            nothing::<ModelsScope>()
-        });
-        self.submit(keep).ok();
+        let keep = Job::on(LaneName::Host, move || -> Settle<ModelsScope> {
+            let kept = store.update(AppStateCommand::SetSelectedModel(Some(model)));
+            Box::new(move |_, _, _| kept.err().map(HostError::AppState))
+        })
+        .asked_in(window);
+        if let Err(refused) = self.submit(keep) {
+            self.windows.tell(window, refused.into());
+        }
     }
 
     /// Takes over from the account which built-in providers have a key: the pages list them by it, and the
@@ -1289,7 +1291,7 @@ impl HostCore {
         }
         let store = self.models.app_state.clone();
         let keep = move || -> Settle<ModelsScope> {
-            let kept = store_app_state(&store, &AppStateCommand::SetServiceOff { service, is_off: !enabled });
+            let kept = store.update(AppStateCommand::SetServiceOff { service, is_off: !enabled });
             let off = switched_off(&store);
             Box::new(move |_, _, effects| {
                 effects.settle(ModelsEffect::SwitchStored(Some(off)));

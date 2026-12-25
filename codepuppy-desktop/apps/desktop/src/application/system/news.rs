@@ -4,7 +4,6 @@
 use codepuppy_platform::release_manifest::ReleaseVersion;
 
 use super::super::receipts::{Job, Settle};
-use super::super::workspace::store_app_state;
 use super::*;
 
 pub(in crate::application) struct News {
@@ -102,7 +101,7 @@ impl HostCore {
         let read = move || -> Settle<SystemScope> {
             let before = store.read().ok().and_then(|document| document.state().last_version);
             if before.as_deref() != Some(&version) {
-                store_app_state(&store, &AppStateCommand::SetLastVersion(version.clone())).ok();
+                store.update(AppStateCommand::SetLastVersion(version.clone())).ok();
             }
             let is_newer = before.is_some_and(|before| is_older(&before, &version));
             Box::new(move |own, _, _| {

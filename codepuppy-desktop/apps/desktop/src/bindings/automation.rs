@@ -610,6 +610,7 @@ impl Shown<'_> {
                     is_running,
                     has_result: matches!(run.phase, RunPhase::Succeeded { .. }),
                     has_chat: !is_running && has_project && was_admitted(run),
+                    fetches: None,
                 }
             }
             LastRun::InCloud(run) => RunView {
@@ -622,6 +623,7 @@ impl Shown<'_> {
                 is_running: false,
                 has_result: !run.files.is_empty(),
                 has_chat: false,
+                fetches: run.awaits_files.then(|| self.view.is_looking_at_schedules()),
             },
         }
     }
@@ -633,6 +635,9 @@ impl Shown<'_> {
         match (run.state, run.missing, names.is_empty()) {
             (CloudJobState::Failed, ..) => self.said("没能完成", "It could not be completed"),
             (CloudJobState::Cancelled, ..) => self.said("这次运行已停止", "This run was stopped"),
+            (CloudJobState::Completed, ..) if run.awaits_files => {
+                self.said("产出文件没能取回", "The files could not be fetched")
+            }
             (CloudJobState::Completed, 0, true) => self.said("这次运行没有交付文件", "This run made no files"),
             (CloudJobState::Completed, 0, false) => names,
             (CloudJobState::Completed, missing, _) => {

@@ -44,6 +44,7 @@ const PLACE_HERE: &str = "automation/place#0";
 /// What tries to move it again when that did not work.
 const AGAIN_PLACE: &str = "automation/place-row:retry";
 const LIST: &str = "GET /v1/cloud/schedules";
+const JOB_FILES: &str = "GET /v1/cloud/jobs/job_1/artifacts";
 
 /// The desktop of somebody signed in, on the automations page.
 fn opened_on(world: &World) -> (DesktopHost, Runtime<WindowShell>) {
@@ -709,4 +710,45 @@ fn a_run_ends_in_the_project_it_began_in() {
     assert_eq!((&run["project"], &run["files"]), (&json!(here.to_str().unwrap()), &json!([below])), "{run}");
     assert_eq!(std::fs::read(here.join(below)).unwrap_or_default(), REPORT);
     assert!(!next.join(".codepuppy").exists());
+}
+
+/// Files nobody could fetch are no files that were never made: the page says so, and they come later.
+#[test]
+fn a_list_of_files_that_was_refused_is_asked_for_again() {
+    let world = World::new("cloud-files-refused");
+    let (_host, mut rt) = opened_on(&world);
+    make(&mut rt, DAILY, true);
+    {
+        let mut state = world.platform.state();
+        state.schedules.fired.push((String::from("sch_1"), String::from("job_1"), NOW + 60_000));
+        state.schedules.files.insert(String::from("job_1"), vec![("art_report", "report.md", REPORT)]);
+        state.jobs.insert(String::from("job_1"), json!("completed"));
+        state.next.insert(JOB_FILES.to_owned(), [Fate::Refused(429, "rate_limited"); 2].into());
+    }
+    pass(&world, &mut rt, 120_000);
+    let says = |rt: &Runtime<WindowShell>| text_of(rt, "automation/run-0-result").unwrap_or_default();
+    assert_eq!(says(&rt), "The files could not be fetched", "{:?}", page(&rt));
+    assert_eq!(text_of(&rt, "automation/run-0-status").as_deref(), Some("Succeeded"), "{:?}", page(&rt));
+    press(&mut rt, "automation/fetch#0");
+    settled(&mut rt);
+    assert_eq!((says(&rt).as_str(), world.platform.count(JOB_FILES)), ("The files could not be fetched", 2));
+    press(&mut rt, "automation/fetch#0");
+    settled(&mut rt);
+    assert_eq!(says(&rt), "report.md", "{:?}", page(&rt));
+    assert!(element(&rt, "automation/fetch#0").is_none());
+    // One file of several the same way.
+    let two: Vec<MadeFile> = vec![("art_a", "a.md", REPORT), ("art_b", "b.md", ANOTHER)];
+    {
+        let mut state = world.platform.state();
+        state.schedules.fired.push((String::from("sch_1"), String::from("job_2"), NOW + 200_000));
+        state.schedules.files.insert(String::from("job_2"), two);
+        state.jobs.insert(String::from("job_2"), json!("completed"));
+        let content = String::from("GET /v1/cloud/artifacts/art_b/content");
+        state.next.insert(content, [Fate::Refused(429, "rate_limited")].into());
+    }
+    pass(&world, &mut rt, 61_000);
+    assert_eq!(says(&rt), "The files could not be fetched", "{:?}", page(&rt));
+    pass(&world, &mut rt, 61_000);
+    assert_eq!(says(&rt), "a.md, b.md", "{:?}", page(&rt));
+    assert_eq!(world.platform.count("GET /v1/cloud/artifacts/art_a/content"), 1, "what is there is not fetched again");
 }

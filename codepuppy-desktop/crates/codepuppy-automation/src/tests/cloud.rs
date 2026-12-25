@@ -31,6 +31,7 @@ fn run(job: &str, millis: i64, state: CloudJobState) -> CloudRun {
         project: None,
         files: Vec::new(),
         missing: 0,
+        awaits_files: false,
     }
 }
 
@@ -132,6 +133,13 @@ fn the_runs_of_the_cloud_are_kept_once_and_asked_for_until_they_end() {
     assert_eq!(service.cloud_history(&id).collect::<Vec<_>>(), [&first, &second]);
     assert_eq!(service.cloud_runs_since(now), at(START + 1), "that one goes on");
 
+    // One whose files are not here yet is asked for again, for as long as the cloud may still have them.
+    let ended = CloudRun { awaits_files: true, ..run("job_2", START + 1, CloudJobState::Completed) };
+    service.record_cloud_runs(vec![run("job_4", START + 2, CloudJobState::Failed), ended], &harness.ctx()).unwrap();
+    assert_eq!(service.cloud_runs_since(now), at(START + 1));
+    let later = at(START + 1 + 7 * 24 * 3_600_000 + 1);
+    assert_eq!(service.cloud_runs_since(later), at(START + 2), "it does not hold up the later ones for ever");
+
     // One that ended stays as it ended.
     let late = run("job_1", START, CloudJobState::Running);
     let done = CloudRun {
@@ -140,7 +148,7 @@ fn the_runs_of_the_cloud_are_kept_once_and_asked_for_until_they_end() {
     };
     service.record_cloud_runs(vec![late, done.clone()], &harness.ctx()).unwrap();
     let service_again = AutomationService::load(&harness.storage).unwrap();
-    assert_eq!(service_again.cloud_history(&id).collect::<Vec<_>>(), [&first, &done]);
+    assert_eq!(service_again.cloud_history(&id).take(2).collect::<Vec<_>>(), [&first, &done]);
     assert_eq!(service_again.cloud_run(&done.job), Some(&done));
 
     service.delete_task(&id, &harness.ctx()).unwrap();

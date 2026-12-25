@@ -100,6 +100,8 @@ pub enum FeatureAction {
     CancelRun(AutomationRunId),
     /// Show what a run that ended made; starts nothing.
     ShowResult(RunRef),
+    /// Fetch the files that the cloud did not hand over yet.
+    FetchFiles,
     /// Go to the chat of a run.
     OpenRunChat(AutomationRunId),
     ShowTab(DetailTab),

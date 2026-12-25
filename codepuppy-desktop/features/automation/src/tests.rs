@@ -52,6 +52,7 @@ fn run(value: &str, status: Status, word: Message) -> RunView {
         is_running,
         has_result: status == Status::Success,
         has_chat: !is_running,
+        fetches: None,
         standing: Standing { status, word },
     }
 }
@@ -273,6 +274,7 @@ fn a_run_of_the_table_offers_what_can_be_done_with_it() {
     let cloud = RunView {
         run: RunRef::InCloud(CloudJobId::new("job_1").unwrap()),
         has_chat: false,
+        fetches: Some(false),
         ..run("run_0", Status::Success, Message::AutomationRunSucceeded)
     };
     shown.runs.rows.push(cloud);
@@ -289,8 +291,10 @@ fn a_run_of_the_table_offers_what_can_be_done_with_it() {
     assert_eq!(pressed(&props, "automation/result#1"), [FeatureAction::ShowResult(RunRef::Here(run_id("run_2")))]);
     let made = RunRef::InCloud(CloudJobId::new("job_1").unwrap());
     assert_eq!(pressed(&props, "automation/result#3"), [FeatureAction::ShowResult(made)]);
+    assert_eq!(pressed(&props, "automation/fetch#3"), [FeatureAction::FetchFiles]);
     let rt = runtime(view(&props));
     assert!(rt.find("automation/result#0").is_none() && rt.find("automation/result#2").is_none());
+    assert!(rt.find("automation/fetch#1").is_none());
     assert_eq!(from_menu(1, 2), [], "one run at a time");
 
     // The list that stayed open is that of the next page too.

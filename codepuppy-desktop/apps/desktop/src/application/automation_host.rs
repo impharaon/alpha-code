@@ -1060,6 +1060,15 @@ impl AutomationView {
         Some(ScheduleLook(Arc::clone(&self.watch)))
     }
 
+    /// The next look does not wait for a pause.
+    pub(crate) fn look_at_schedules_now(&self) {
+        self.watch.watched().looked = None;
+    }
+
+    pub(crate) fn is_looking_at_schedules(&self) -> bool {
+        self.watch.watched().looking
+    }
+
     /// The next question to the cloud about them, unless one is on its way or was asked a moment ago.
     pub(crate) fn take_cloud_turn(&self, clock: &dyn ClockPort) -> Option<CloudTurn> {
         let now = clock.monotonic();

@@ -856,6 +856,7 @@ impl DesktopHost {
             }
             AutomationAction::ShowResult(RunRef::Here(run)) => begun = core.open_run_report(window, &run),
             AutomationAction::ShowResult(RunRef::InCloud(job)) => begun = core.open_cloud_files(window, &job),
+            AutomationAction::FetchFiles => begun = core.fetch_cloud_files(),
             AutomationAction::OpenRunChat(run) => begun = core.open_run_chat(window, &run),
             AutomationAction::Delete(id) => {
                 begun = core.remove_automation(window, id);

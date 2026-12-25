@@ -132,7 +132,7 @@ fn look(
     for FiredJob { schedule, job, at } in fired {
         let Some(task) = tasks.get(&schedule) else { continue };
         let run = match known.get(&job) {
-            Some(run) if run.state.is_terminal() => continue,
+            Some(run) if run.is_settled() => continue,
             Some(run) => run.clone(),
             None => CloudRun {
                 job: job.clone(),
@@ -142,9 +142,11 @@ fn look(
                 project: task.project.clone(),
                 files: Vec::new(),
                 missing: 0,
+                awaits_files: false,
             },
         };
         let state = match desk.run(|jobs, plan, ctx| jobs.query(&job, plan, ctx)) {
+            _ if run.state.is_terminal() => run.state,
             Ok(status) => linked(&status).state,
             // The cloud keeps no job for ever, and what it made is gone with it.
             Err(CloudError::Refused(CloudFailure::NotFound)) => CloudJobState::Failed,
@@ -155,18 +157,19 @@ fn look(
     Ok(News { places: kept.iter().map(place_of).collect(), runs, is_tidy })
 }
 
-/// Saves the files `run` made in its project. Without an answer the run has not ended for this computer, so it
-/// is asked about again.
+/// Saves the files `run` made in its project. What the cloud does not hand over now it is asked for again, and
+/// until then that is said.
 fn save_files(desk: &CloudDesk, run: CloudRun) -> CloudRun {
     let listed = match desk.run(|jobs, plan, ctx| jobs.made(&run.job, plan, ctx)) {
         Ok(listed) => listed,
-        Err(CloudError::Refused(_)) => Vec::new(),
-        Err(_) => return CloudRun { state: CloudJobState::Running, ..run },
+        // It keeps them no longer than the job.
+        Err(CloudError::Refused(CloudFailure::NotFound)) => Vec::new(),
+        Err(_) => return CloudRun { state: CloudJobState::Completed, awaits_files: true, ..run },
     };
     let project = run.project.as_ref().and_then(|project| ProjectFolder::open(Path::new(project.as_str())).ok());
     let now = format_iso_utc(desk.clock.now_utc());
     let mut folder = project.and_then(|project| RunFolder::open(project, run.job.as_str(), now).ok());
-    let (mut files, mut missing) = (Vec::new(), 0);
+    let (mut files, mut missing, mut awaits_files) = (Vec::new(), 0, false);
     for MadeFile { name, descriptor, artifact } in &listed {
         let (Some(folder), Some(artifact)) = (&mut folder, artifact) else {
             missing += 1;
@@ -181,11 +184,15 @@ fn save_files(desk: &CloudDesk, run: CloudRun) -> CloudRun {
                 Ok(path) => files.push(path),
                 Err(_) => missing += 1,
             },
-            Err(CloudError::Unreachable) => return CloudRun { state: CloudJobState::Running, ..run },
-            Err(_) => missing += 1,
+            Err(CloudError::Refused(CloudFailure::NotFound | CloudFailure::InvalidRequest { .. })) => missing += 1,
+            Err(CloudError::ContractIncompatible) => missing += 1,
+            Err(_) => {
+                awaits_files = true;
+                break;
+            }
         }
     }
-    CloudRun { state: CloudJobState::Completed, files, missing, ..run }
+    CloudRun { state: CloudJobState::Completed, files, missing, awaits_files, ..run }
 }
 
 type AskCloud<T> = Box<dyn FnOnce(&CloudDesk) -> Said<T> + Send>;
@@ -584,6 +591,16 @@ impl HostCore {
             })
         };
         self.submit(Job::on(LaneName::Cloud, work).within(&[Scope::Account])).is_ok()
+    }
+
+    /// Asks the cloud now for the files it did not hand over before. A look that is on its way does that.
+    pub(super) fn fetch_cloud_files(&mut self) -> Result<(), HostError> {
+        if self.account.service().is_some() && self.account.signed_in().is_none() {
+            return Err(refusal(CloudError::Refused(CloudFailure::Unauthorized)));
+        }
+        self.automations().look_at_schedules_now();
+        self.follow_cloud_schedules();
+        Ok(())
     }
 
     /// Shows the first file the cloud made in the run `job`, in the project it was saved in.

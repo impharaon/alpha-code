@@ -42,6 +42,16 @@ pub struct CloudRun {
     /// How many of its files could not be saved.
     #[serde(default, skip_serializing_if = "is_none")]
     pub missing: u32,
+    /// It ended, and the cloud did not hand over all of its files yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub awaits_files: bool,
+}
+
+impl CloudRun {
+    /// Whether nothing more is to be heard of it.
+    pub const fn is_settled(&self) -> bool {
+        self.state.is_terminal() && !self.awaits_files
+    }
 }
 
 const fn is_none(count: &u32) -> bool {
@@ -125,12 +135,13 @@ impl AutomationService {
         changed
     }
 
-    /// From when on the cloud is asked for the runs it made: the first that has not ended, or behind the last.
+    /// From when on the cloud is asked for the runs it made: the first that is not settled, or behind the last.
+    /// It names only so many at a time, so one that never will be holds up the later ones for some days at most.
     pub fn cloud_runs_since(&self, now: UtcTimestamp) -> UtcTimestamp {
         let runs = || self.document.cloud_runs.iter();
-        let open = runs().filter(|run| !run.state.is_terminal()).map(|run| run.at).min();
-        let last = runs().map(|run| run.at).max();
         let back = UtcTimestamp::from_epoch_millis(now.epoch_millis().saturating_sub(LOOKS_BACK_MILLIS));
+        let open = runs().filter(|run| !run.is_settled() && run.at >= back).map(|run| run.at).min();
+        let last = runs().map(|run| run.at).max();
         open.or(last).unwrap_or(back)
     }
 
@@ -149,7 +160,7 @@ impl AutomationService {
         for run in runs.into_iter().filter(|run| self.task(&run.automation).is_some()).collect::<Vec<_>>() {
             let known = self.document.cloud_runs.iter_mut().find(|known| known.job == run.job);
             changed |= match known {
-                Some(known) if known.state.is_terminal() || *known == run => false,
+                Some(known) if known.is_settled() || *known == run => false,
                 Some(known) => {
                     *known = run;
                     true

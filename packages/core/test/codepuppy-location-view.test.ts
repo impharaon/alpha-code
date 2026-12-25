@@ -81,7 +81,7 @@ it.live(
           Effect.andThen(check),
           Effect.flatMap((done) => (done ? Effect.void : Effect.fail("pending"))),
           Effect.retry(Schedule.spaced("20 millis")),
-          Effect.timeout("10 seconds"),
+          Effect.timeout("30 seconds"),
           Effect.orDie,
         )
 

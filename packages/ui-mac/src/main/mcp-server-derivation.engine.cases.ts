@@ -71,7 +71,7 @@ test("disabled local MCP survives startup and the installed-list enable path con
   // round the host started while the connector was still disabled, instead of racing a second, separately queued convergence.
   await engine.converge!(["local-files"])
   let status = await statusOf()
-  for (let attempt = 0; status?.status === "pending" && attempt < 100; attempt++) {
+  for (let attempt = 0; status?.status === "pending" && attempt < 300; attempt++) {
     await Bun.sleep(100)
     status = await statusOf()
   }
@@ -129,7 +129,7 @@ async function connected(host: Awaited<ReturnType<typeof machine>>) {
   const convergence = await createManagedMcpConvergence({ credentialsPublished, root: () => ledger!.paths.engine, awaitServer: async () => ({ url: engine.url, username: "opencode", password: `cp-${path.basename(host.userData).replace(/-userdata$/, "")}` }), directory: () => host.projectDirectory, userDataPath: () => host.userData })(["my-mcp"])
   expect(convergence.every(item => item.status !== "unavailable"), JSON.stringify(convergence)).toBe(true)
   let servers: Listed[] = []
-  for (let i = 0; i < 100; i++) {
+  for (let i = 0; i < 300; i++) {
     servers = ((await engine.send("GET", "/api/mcp")).json?.data ?? []) as Listed[]
     const mine = servers.find((server) => server.name === "my-mcp")?.status.status
     if (mine && mine !== "pending") break

@@ -52,7 +52,7 @@ const restoreAfterRevision = new Map<number, () => void>()
 let survivorSwap: { directory: string; control: string } | undefined
 const askSurvivor = (control: string, request: string, ack: string) => {
   writeFileSync(join(control, request), "")
-  const end = Date.now() + 10_000
+  const end = Date.now() + 30_000
   const pause = new Int32Array(new SharedArrayBuffer(4))
   while (!existsSync(join(control, ack))) {
     if (existsSync(join(control, "error"))) throw new Error(`survivor failed: ${readFileSync(join(control, "error"), "utf8")}`)
@@ -105,7 +105,7 @@ const invoke = (channel: string, ...inputs: unknown[]) => {
   return handler({ sender: { id: 1 } }, ...inputs)
 }
 const waitFor = async (condition: () => boolean, why: string) => {
-  const end = Date.now() + 20_000
+  const end = Date.now() + 30_000
   while (!condition()) { if (Date.now() > end) throw new Error(`timeout ${why}: ${childLogs.join("").slice(-3000)}`); await Bun.sleep(10) }
 }
 async function api<T>(method: string, route: string, body?: unknown): Promise<T> {

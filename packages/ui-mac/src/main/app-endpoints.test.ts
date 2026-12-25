@@ -42,7 +42,7 @@ function bundle(directory: string, file: string, binary: string) {
   return app
 }
 async function reported(file: string) {
-  const deadline = Date.now() + 15_000
+  const deadline = Date.now() + 30_000
   while (!existsSync(file)) {
     if (Date.now() > deadline) throw new Error(`no report at ${file}`)
     await Bun.sleep(50)

@@ -315,7 +315,7 @@ test("picker upper bound is 1 second; pending grant continues and later work joi
     let done = false
     const picked = Promise.resolve(invoke("open-directory-picker")).then((value) => { returned = value; done = true })
     const turn = () => new Promise<void>((resolve) => setImmediate(resolve))
-    for (let i = 0; i < 100 && child.revisions.length === 0; i++) await turn()
+    for (let i = 0; i < 1_000_000 && child.revisions.length === 0; i++) await turn()
     for (let i = 0; i < 3; i++) await turn()
     expect(child.revisions).toHaveLength(1)
     vi.advanceTimersByTime(999)

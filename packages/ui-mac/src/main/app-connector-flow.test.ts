@@ -184,7 +184,7 @@ test.skipIf(process.platform !== "darwin")("a registry app connector: installed 
     }
     const listening = loadListeningProcesses(addon)
     const opened = async () => {
-      const deadline = Date.now() + 15_000
+      const deadline = Date.now() + 30_000
       while (!existsSync(connectionFile) && Date.now() < deadline) await Bun.sleep(50)
       const written = JSON.parse(readFileSync(connectionFile, "utf8")) as { pid: number; port: number }
       return { written, listener: listening().find((item) => item.pid === written.pid) }

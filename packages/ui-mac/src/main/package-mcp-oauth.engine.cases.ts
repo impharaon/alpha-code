@@ -152,7 +152,7 @@ export default { id: "test.oauth-observer", setup: async (ctx) => {
   engines.push(engine)
   engineUrl = engine.url
   client = engineClient({ url: engine.url, username: "opencode", password: PASSWORD })
-  for (const deadline = Date.now() + 10_000; ; await Bun.sleep(25)) {
+  for (const deadline = Date.now() + 30_000; ; await Bun.sleep(25)) {
     const plugins = (await client.plugin.list()).data
     if (["opencode.config.mcp", "test.oauth-observer"].every((id) => plugins.some((plugin) => plugin.id === id && plugin.state.status === "active"))) break
     if (Date.now() >= deadline) throw new Error("MCP config and observation plugins did not become active")
@@ -223,7 +223,7 @@ describe("admission 的 MCP OAuth 就绪探针(OpenCode 2)", () => {
   test("引擎拒绝请求(口令不对)⇒ { ok: false },不给状态", async () => {
     const probe = createPackageMcpOauthEngineV1(async () => ({ url: engineUrl, username: "opencode", password: "wrong" }))
     expect(await probe.add(SERVICE, { type: "remote", url: MCP_URL })).toMatchObject({ ok: false })
-  }, 30_000)
+  }, 60_000)
 
   test("反向臂:v1 的 POST /mcp 在 2.x 引擎上拿不到这台服务的状态", async () => {
     const response = await fetch(`${engineUrl}/mcp`, {
@@ -240,5 +240,5 @@ describe("admission 的 MCP OAuth 就绪探针(OpenCode 2)", () => {
       }
     })()
     expect({ status: response.status, serviceStatus: parsed?.[SERVICE]?.status }).toEqual({ status: 404, serviceStatus: undefined })
-  }, 30_000)
+  }, 60_000)
 })

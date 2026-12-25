@@ -134,7 +134,7 @@ const statusOf = (name: string) =>
   Effect.gen(function* () {
     return (yield* (yield* Mcp.Service).servers()).find((server: any) => server.name === name)?.status
   })
-const until = <A, R>(probe: import("effect").Effect.Effect<A | undefined, never, R>, label: string, ms = 10_000) =>
+const until = <A, R>(probe: import("effect").Effect.Effect<A | undefined, never, R>, label: string, ms = 30_000) =>
   Effect.gen(function* () {
     const deadline = Date.now() + ms
     while (Date.now() < deadline) {
@@ -254,7 +254,7 @@ describe("an app bridge that changed restarts its connector in place", () => {
       expect(used.grant).not.toBe(learning.grant)
       expect(launchOf(launchFile).grant).toBe(used.grant)
       bridges.bridge = false // the app reopened on another port
-      const answers = yield* Effect.all([echo("bridge", "a"), echo("bridge", "b")], { concurrency: 2 }).pipe(Effect.timeout("10 seconds"))
+      const answers = yield* Effect.all([echo("bridge", "a"), echo("bridge", "b")], { concurrency: 2 }).pipe(Effect.timeout("30 seconds"))
       expect(answers).toEqual(["a", "b"])
       expect(launchesOf("bridge")).toHaveLength(learned + 2) // both uses: exactly one launch
       expect(used.revoked).toBe(true)

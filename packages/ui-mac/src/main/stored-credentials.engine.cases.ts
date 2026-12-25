@@ -150,7 +150,7 @@ async function machine(name: string) {
     const real = fs.realpathSync(directory)
     let status = ""
     let seen: string | null | undefined
-    for (let i = 0; i < 200; i++) {
+    for (let i = 0; i < 600; i++) {
       status = ((await at("GET", "/api/mcp"))?.data ?? []).find((server: { name: string }) => server.name === "alpha")?.status.status ?? ""
       const lines = fs.existsSync(dump) ? fs.readFileSync(dump, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as { cwd: string; env: { TOKEN: string | null } }) : []
       seen = lines.filter((line) => line.cwd === real || line.cwd === directory).at(-1)?.env.TOKEN

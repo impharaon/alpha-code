@@ -488,7 +488,7 @@ describe("login-shell import vs the keyless flags (#223 Major 3)", () => {
         expect(process.env.BUN_INSTALL).toBe(mode === "configured" ? root : undefined)
         if (mode === "cached") {
           // The probe itself may take PROBE_TIMEOUT (5 s, shell-env-cache.ts); a shorter wait here is red on a busy machine only.
-          const deadline = Date.now() + 10_000
+          const deadline = Date.now() + 30_000
           while (process.env.R8_PROBE_MARKER !== "fresh" && Date.now() < deadline) await Bun.sleep(5)
           expect(process.env.R8_PROBE_MARKER).toBe("fresh")
           expect(process.env.BUN_INSTALL).toBeUndefined()

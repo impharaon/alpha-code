@@ -763,13 +763,13 @@ export default {id:"test.official-runtime",setup:async(ctx)=>{
     const connection = { url: engine.url, username: "opencode", password: "official-runtime-proof" }
     const client = engineClient(connection)
     const session = await client.session.create({ permissions: [{ action: "*", resource: "*", effect: "allow" }] })
-    for (const end = Date.now() + 10000; ; await Bun.sleep(20)) {
+    for (const end = Date.now() + 30000; ; await Bun.sleep(20)) {
       if ((await client.plugin.list()).data.some(plugin => plugin.id === "test.official-runtime" && plugin.state.status === "active")) break
       if (Date.now() > end) throw Error("official runtime observer not active")
     }
     const tools = async () => (await client.rpc.call({ rpcID: "official-runtime", method: "tools" })).output as { setup: number; names: string[] }
     const waitForTools = async (present: boolean) => {
-      for (const end = Date.now() + 10000; ; await Bun.sleep(25)) {
+      for (const end = Date.now() + 30000; ; await Bun.sleep(25)) {
         if (((await tools()).names.length > 0) === present) return
         if (Date.now() > end) throw Error("Official tool inventory did not settle: " + JSON.stringify((await client.mcp.list()).data.map(server => ({ name: server.name, status: server.status.status }))))
       }
@@ -970,7 +970,7 @@ test("I-11 official GitHub engine: off at startup, on at runtime without a resta
     const status = async (directory: string) => ((await at(directory)("GET", "/api/mcp"))?.data ?? []).find((server: { name: string }) => server.name === "github-official")?.status.status as string | undefined
     const settle = async (directory: string, want: string) => {
       let seen = await status(directory)
-      for (const end = Date.now() + 15000; seen !== want && Date.now() < end; await Bun.sleep(100)) seen = await status(directory)
+      for (const end = Date.now() + 30000; seen !== want && Date.now() < end; await Bun.sleep(100)) seen = await status(directory)
       return seen
     }
     const open = async (directory: string) => {

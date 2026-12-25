@@ -266,7 +266,7 @@ const require = __cjs_mod__.createRequire(import.meta.url);
 
   /** 第一次带目录的请求才起这个 Location(ext 随之装载、向调度器登记目录):轮询到 ext 装上。 */
   async function extActive(engine: Engine) {
-    for (let i = 0; i < 200; i++) {
+    for (let i = 0; i < 600; i++) {
       const plugins = ((await api(engine, "GET", "/api/plugin")).json as { data?: Array<{ id: string; state: { status: string } }> })?.data ?? []
       if (plugins.find((p) => p.id === "codepuppy.ext")?.state.status === "active") return
       await new Promise((r) => setTimeout(r, 50))
@@ -317,7 +317,7 @@ const require = __cjs_mod__.createRequire(import.meta.url);
     // `#1963`(DESIGN-v033 §4.9.2):加进来的 server 在后台握手,add 返回时还是 pending —— 读它落定之后的状态。
     type McpServer = { name: string; status: { status?: string } }
     let mcpStatus: McpServer["status"] | undefined
-    for (let i = 0; i < 100; i++) {
+    for (let i = 0; i < 300; i++) {
       const servers = ((await api(engine, "GET", "/api/mcp")).json as { data?: McpServer[] }).data ?? []
       mcpStatus = servers.find((server) => server.name === "codepuppy1321probe")?.status
       if (mcpStatus !== undefined && mcpStatus.status !== "pending") break

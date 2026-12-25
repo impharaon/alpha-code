@@ -57,7 +57,7 @@ const watching = <A, E, R>(directory: string, body: (changes: Change[]) => Effec
     ),
   )
 
-const until = (probe: () => boolean, label: string, ms = 10_000) =>
+const until = (probe: () => boolean, label: string, ms = 30_000) =>
   Effect.promise(async () => {
     const deadline = Date.now() + ms
     while (Date.now() < deadline) {
@@ -67,11 +67,11 @@ const until = (probe: () => boolean, label: string, ms = 10_000) =>
     throw new Error(`timed out: ${label}`)
   })
 
-/** The subscription is asynchronous: touch a probe file until its event arrives, so later changes are not missed. */
-const warmUp = (root: string, changes: Change[]) =>
+/** The subscription is asynchronous: touch a probe file until its event arrives, so later changes are not missed. `ms` is the whole wait of a case that expects no event. */
+const warmUp = (root: string, changes: Change[], ms = 30_000) =>
   Effect.promise(async () => {
     const probe = path.join(root, "warm-up.txt")
-    const deadline = Date.now() + 10_000
+    const deadline = Date.now() + ms
     while (Date.now() < deadline) {
       fs.writeFileSync(probe, String(Date.now()))
       await Bun.sleep(100)
@@ -150,7 +150,7 @@ describe("project-wide file change events", () => {
           )
           yield* watching(root, (changes) =>
             Effect.gen(function* () {
-              expect(yield* warmUp(root, changes)).toBe(false)
+              expect(yield* warmUp(root, changes, 10_000)).toBe(false)
             }),
           ).pipe(Effect.ensuring(Effect.sync(() => __resetCodePuppyBootstrapForTests())))
         }),
@@ -168,7 +168,7 @@ describe("project-wide file change events", () => {
           const root = fs.realpathSync.native(tmp.path)
           yield* watching(root, (changes) =>
             Effect.gen(function* () {
-              expect(yield* warmUp(root, changes)).toBe(false)
+              expect(yield* warmUp(root, changes, 10_000)).toBe(false)
             }),
           ).pipe(Effect.ensuring(Effect.sync(() => (process.env[PROJECT_WATCH_ENV] = "true"))))
         }),

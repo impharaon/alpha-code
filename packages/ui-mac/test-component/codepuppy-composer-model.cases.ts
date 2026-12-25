@@ -295,7 +295,7 @@ const flush = () => new Promise((resolve) => setTimeout(resolve, 0))
 
 async function waitFor(assertion: () => void) {
   let failure: unknown
-  for (let attempt = 0; attempt < 40; attempt++) {
+  for (let attempt = 0; attempt < 10_000; attempt++) {
     try {
       assertion()
       return

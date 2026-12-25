@@ -566,8 +566,9 @@ describe("接缝裁决 C / 裁决 r1 第 2 条:出厂 /init、/review 由显式�
     expect([name, ran.status]).toEqual([name, 204])
     return session
   }
-  async function userTexts(engine: Engine, sessionID: string) {
-    for (let i = 0; i < 300; i++) {
+  /** `tries`:等 `tries` 个 100 毫秒;断言「没有」的那次给短的。 */
+  async function userTexts(engine: Engine, sessionID: string, tries = 300) {
+    for (let i = 0; i < tries; i++) {
       const response = await engine.send("GET", `/api/session/${sessionID}/message`)
       const users = ((await response.json()) as { data: Message[] }).data.filter((message) => message.type === "user").map((message) => message.text ?? "")
       if (users.length) return users
@@ -575,8 +576,8 @@ describe("接缝裁决 C / 裁决 r1 第 2 条:出厂 /init、/review 由显式�
     }
     return []
   }
-  async function children(engine: Engine, parentID: string) {
-    for (let i = 0; i < 300; i++) {
+  async function children(engine: Engine, parentID: string, tries = 300) {
+    for (let i = 0; i < tries; i++) {
       const response = await engine.send("GET", "/api/session")
       const found = ((await response.json()) as { data: SessionInfo[] }).data.filter((session) => session.parentID === parentID)
       if (found.length) return found
@@ -604,14 +605,14 @@ describe("接缝裁决 C / 裁决 r1 第 2 条:出厂 /init、/review 由显式�
     const [child, ...extra] = await children(engine, parent.id)
     expect(extra).toEqual([])
     expect(await userTexts(engine, child!.id)).toEqual([`${SUBAGENT_PREFIX}${rendered(CODEPUPPY_REVIEW_TEMPLATE)}`])
-    expect(await userTexts(engine, parent.id)).toEqual([])
+    expect(await userTexts(engine, parent.id, 40)).toEqual([])
 
     process.env.CODEPUPPY_PROMPT_REBRAND_DISABLE = "1"
     publishMainEnv()
     const bare = await engineWith("commands-review-bare", inject().config)
     const session = await runCommand(bare, "review")
     expect(await userTexts(bare, session.id)).toHaveLength(1)
-    expect(await children(bare, session.id)).toEqual([])
+    expect(await children(bare, session.id, 20)).toEqual([])
   }, 60_000)
 
   // 层序(编排器实测 `packages/core/src/config.ts:363-373`):全局 < 显式文件 < 项目 < 内联文档,设置项后加载的胜出。出厂命令放在

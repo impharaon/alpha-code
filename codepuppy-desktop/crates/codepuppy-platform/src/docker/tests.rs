@@ -109,7 +109,7 @@ fn what_a_container_writes_is_told_from_what_it_complains_of_and_its_end_says_ho
     input.write(b"you\n").unwrap();
     input.write(b"stop\n").unwrap();
     let (mut out, mut errors) = (Vec::new(), Vec::new());
-    while let Some(written) = attached.next().unwrap() {
+    while let Some(written) = attached.read().unwrap() {
         match written {
             ContainerOutput::Out(bytes) => out.extend(bytes),
             ContainerOutput::Errors(bytes) => errors.extend(bytes),
@@ -143,14 +143,14 @@ fn either_end_of_a_container_can_end_it() {
     };
     let (id, mut attached) = start(&engine);
     attached.input().unwrap().finish();
-    assert_eq!(attached.next().unwrap(), None);
+    assert_eq!(attached.read().unwrap(), None);
     assert_eq!(exit_code(&engine.ask(&DockerCall::wait(&id), ON).unwrap().body), Some(0));
 
     let (_, mut attached) = start(&engine);
     let (input, is_over) = (attached.input().unwrap(), AtomicBool::new(false));
     std::thread::scope(|scope| {
         scope.spawn(|| {
-            assert_eq!(attached.next().unwrap(), None);
+            assert_eq!(attached.read().unwrap(), None);
             is_over.store(true, Ordering::SeqCst);
         });
         input.cut();

@@ -511,10 +511,16 @@ fn a_connector_in_a_container_is_used_whenever_docker_is_there() {
         "transport": "stdio", "container": { "image": image }, "command": [["docker"], [image], ["--stdio"]],
         "environment": { "KEY": ["FAKE-key"] },
     }]);
+    let declared = b"{}";
+    definition["tree"] = json!([packages::file_node(".mcp.json", declared)]);
     reseal(&mut definition);
     let id = definition["id"].as_str().unwrap().to_owned();
 
     let mut run = Run::start(&bench.machine);
+    // A start takes away what no package it knows of has.
+    let layout = bench.machine.world.root.compose().layout;
+    let digest = Sha256Digest::parse_prefixed(definition["treeDigest"].as_str().unwrap()).unwrap();
+    write(&layout.path(LayoutKey::Packages).join(digest.to_hex()).join(".mcp.json"), declared);
     run.host.install_package(&install(&definition, false, false)).unwrap();
     run.sends("hi", "hello");
     assert_ne!(run.tests(&id), HEALTHY, "there is no Docker");
@@ -538,13 +544,15 @@ fn a_connector_in_a_container_is_used_whenever_docker_is_there() {
     assert_eq!(run.tests(&id), HEALTHY);
 
     // The user quits Docker and opens it again later.
-    drop(docker);
+    let kept = docker.quits();
     let gone = run.calls("calendar", "ask_day", &json!({}));
     assert!(!gone.contains("Thursday"), "{gone}");
     assert_ne!(run.tests(&id), HEALTHY);
     let docker = PlayedDocker::at(&socket, calendar);
+    docker.change(|state| *state = kept);
     run.finds_again("calendar");
     assert!(run.calls("calendar", "ask_day", &json!({})).contains("Thursday"));
+    docker.until("what it had when it was quit is gone", |state| state.containers.len() == 2);
 
     run.switches(&id);
     docker
@@ -566,13 +574,12 @@ fn a_connector_of_an_application_reaches_it_wherever_it_listens() {
     let (identifier, applications) = (LocalApps::identifier("scene"), apps.folder.join("Applications"));
     let around = Around { docker: apps.folder.join("none"), opens: Arc::new(|| false), applications };
     bench.machine.around.set(around).ok().unwrap();
+    let mut run = Run::start(&bench.machine);
     let layout = bench.machine.world.root.compose().layout;
     let (runtime, started) = (runtime_of(&bench.machine.install), bench.project().join("started"));
     let more = json!({ "appEndpoints": { "bundleId": identifier } });
     let package = connector_package_with(&layout, runtime, "drawing", &started, more);
     let id = package.package_id.as_str().to_owned();
-
-    let mut run = Run::start(&bench.machine);
     run.host.install_package(&package).unwrap();
     run.sends("hi", "hello");
     // It answers all the same, and its tools would come to nothing.
@@ -584,9 +591,8 @@ fn a_connector_of_an_application_reaches_it_wherever_it_listens() {
     let elsewhere = other.local_addr().unwrap().port();
     let connects = |run: &mut Run<'_>, port: u16| {
         let told = run.calls("drawing", "reach", &json!({ "writes": [], "read": "/etc/hosts", "port": port }));
-        let answers = ["done", "EPERM", "ECONNREFUSED"].into_iter();
-        let found = answers.filter(|answer| told.contains(&format!("connects\\\":\\\"{answer}"))).collect::<Vec<_>>();
-        found.first().map_or(told, |answer| (*answer).to_owned())
+        let said: Value = serde_json::from_str(&told).unwrap_or_else(|_| panic!("{told}"));
+        said["connects"].as_str().unwrap().to_owned()
     };
     let first = apps.open(&bundle, "first", "0");
     assert_eq!(connects(&mut run, first.port), "done");

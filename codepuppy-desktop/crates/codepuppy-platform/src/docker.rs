@@ -227,8 +227,8 @@ mod unix {
             self.stream.try_clone().map(ContainerInput)
         }
 
-        /// What it wrote next. `None` once it writes nothing more, which waits for it.
-        pub fn next(&mut self) -> io::Result<Option<ContainerOutput>> {
+        /// Waits for what it writes next. `None` once it writes nothing more.
+        pub fn read(&mut self) -> io::Result<Option<ContainerOutput>> {
             loop {
                 let mut head = [0; FRAME_HEAD];
                 match self.output.read_exact(&mut head) {
@@ -283,7 +283,7 @@ mod without {
             match self.0 {}
         }
 
-        pub fn next(&mut self) -> io::Result<Option<ContainerOutput>> {
+        pub fn read(&mut self) -> io::Result<Option<ContainerOutput>> {
             match self.0 {}
         }
     }

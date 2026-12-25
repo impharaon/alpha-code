@@ -716,6 +716,7 @@ impl ConnectorSignIns for EngineConnectors {
 /// A connector the engine runs.
 struct Connected {
     connectors: Arc<EngineConnectors>,
+    launch: ConnectorLaunch,
     listing: Listing,
     /// Set when it is only on for those who use it here.
     switched: Option<SwitchedOn>,
@@ -725,7 +726,9 @@ impl ConnectorInstance for Connected {
     fn answers(&self) -> bool {
         let found =
             self.connectors.on_engine(|engine| engine.connector(&self.listing.name, self.listing.project.as_ref()));
-        matches!(found, Some(Ok(Some(connector))) if connector.state == ConnectorState::Connected)
+        let is_connected = matches!(found, Some(Ok(Some(connector))) if connector.state == ConnectorState::Connected);
+        let missed = |runs| self.connectors.missed_app(runs, &self.launch);
+        is_connected && self.connectors.engine.running_generation().and_then(missed).is_none()
     }
 
     /// What the user agreed to and signed in to stays: the next use connects it without asking. One
@@ -773,7 +776,8 @@ impl ConnectorLauncher for EngineConnectorLauncher {
                     switched.map(|switched| self.0.switch_off(&switched, &listing));
                     return Err(StartFailure::clean(missed));
                 }
-                Ok(Arc::new(Connected { connectors: Arc::clone(&self.0), listing, switched }))
+                let (connectors, launch) = (Arc::clone(&self.0), launch.clone());
+                Ok(Arc::new(Connected { connectors, launch, listing, switched }))
             }
             ConnectorState::NeedsAuth => Err(StartFailure::clean(CONNECTOR_NEEDS_SIGN_IN)),
             ConnectorState::Failed | ConnectorState::Pending | ConnectorState::Disabled => {

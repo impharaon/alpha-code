@@ -49,6 +49,8 @@ pub struct State {
     pub is_starting: bool,
     ended: bool,
     count: u32,
+    /// Where the containers that run are attached to.
+    attached: Vec<UnixStream>,
 }
 
 pub struct PlayedDocker {
@@ -99,6 +101,18 @@ impl PlayedDocker {
     pub fn is_empty(&self) -> bool {
         let state = self.state();
         state.containers.is_empty() && state.networks.is_empty()
+    }
+}
+
+impl PlayedDocker {
+    /// The user quits it: what runs ends. The one they open later at the same place still has it all.
+    pub fn quits(self) -> State {
+        let mut state = std::mem::take(&mut *self.state());
+        for stream in state.attached.drain(..) {
+            hang_up(&stream);
+        }
+        state.containers.values_mut().for_each(|container| container.is_running = false);
+        state
     }
 }
 
@@ -257,6 +271,7 @@ fn serve(mut stream: UnixStream, shared: &(Mutex<State>, Condvar), program: &Pro
             "attach" => {
                 stream.write_all(b"HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n").unwrap();
                 let (of, body) = ((*id).to_owned(), state.containers[*id].body.clone());
+                state.attached.push(stream.try_clone().unwrap());
                 drop(state);
                 return play(stream, reader, shared, &of, &body, program);
             }
@@ -309,7 +324,14 @@ fn play(
         (container.is_running, container.code) = (false, Some(code));
     }
     shared.1.notify_all();
-    stream.shutdown(std::net::Shutdown::Both).ok();
+    hang_up(&stream);
+}
+
+/// Ends both halves one by one: macOS refuses to end them together once the other side ended its own.
+fn hang_up(stream: &UnixStream) {
+    for half in [std::net::Shutdown::Write, std::net::Shutdown::Read] {
+        stream.shutdown(half).ok();
+    }
 }
 
 /// A connector that has one tool, `ask_day`, which answers with the day. `state` is asked before each line.

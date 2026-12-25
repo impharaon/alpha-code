@@ -76,7 +76,7 @@ pub(super) fn processes() -> io::Result<Vec<i32>> {
     let written = unsafe { proc_listpids(OF_A_USER, user, place, bytes) };
     let written = usize::try_from(written).ok().filter(|bytes| *bytes > 0).ok_or_else(io::Error::last_os_error)?;
     let listed = taken(&buffer, written);
-    Ok(listed.chunks_exact(4).filter_map(|id| Some(i32::from_ne_bytes(id.try_into().ok()?))).collect())
+    Ok(listed.as_chunks().0.iter().map(|id| i32::from_ne_bytes(*id)).collect())
 }
 
 /// `None` for a process that is gone, and for one of somebody else.

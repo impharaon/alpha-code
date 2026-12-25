@@ -32,6 +32,12 @@ pub fn born_at(id: u32) -> Option<u64> {
     }
 }
 
+/// The number of this process, and [when it was born](born_at).
+pub fn this_process() -> (u32, Option<u64>) {
+    let id = std::process::id();
+    (id, born_at(id))
+}
+
 #[cfg(target_os = "macos")]
 mod libproc;
 
@@ -147,7 +153,7 @@ mod macos {
 
     /// Notes in `program` where the process `id` listens.
     fn listens(id: i32, program: &mut RunningProgram) {
-        for file in libproc::open_files(id).chunks_exact(OPEN_FILE_BYTES) {
+        for file in libproc::open_files(id).as_chunks::<OPEN_FILE_BYTES>().0 {
             let (Some(number), Some(IS_SOCKET)) = (u32_at(file, 0), u32_at(file, 4)) else { continue };
             let Some(socket) = i32::try_from(number).ok().and_then(|number| libproc::socket(id, number)) else {
                 continue;

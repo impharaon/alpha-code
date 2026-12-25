@@ -175,7 +175,7 @@ mod tests {
         let other = program("/usr/local/bin/node", &[9876]);
 
         assert_eq!(state(&[], &[], false), AppState::Missing);
-        assert_eq!(state(&[other.clone()], &[], true), AppState::Closed);
+        assert_eq!(state(std::slice::from_ref(&other), &[], true), AppState::Closed);
         assert_eq!(state(&[own(&[])], &[], true), AppState::Silent);
         assert_eq!(state(&[own(&[]), own(&[5, 4, 0]), own(&[4])], &[], true), listens(&[4, 5]));
         // Another program is where the connector goes, and the application is nowhere, or has gone to the next port.
@@ -187,7 +187,7 @@ mod tests {
         assert_eq!(state(&[ours], &[], true), AppState::Closed);
         let at_a_socket = RunningProgram { sockets: vec!["/tmp/drawing.sock".to_owned()], ..own(&[]) };
         let sockets = BTreeSet::from(["/tmp/drawing.sock".to_owned()]);
-        assert_eq!(state(&[at_a_socket.clone()], &[9876], true), AppState::Silent);
+        assert_eq!(state(std::slice::from_ref(&at_a_socket), &[9876], true), AppState::Silent);
         assert_eq!(
             state(&[at_a_socket], &[], true),
             AppState::Listens(AppPlacesNow { ports: BTreeSet::new(), sockets })

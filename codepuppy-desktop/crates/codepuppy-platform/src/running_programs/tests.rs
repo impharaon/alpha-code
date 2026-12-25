@@ -69,7 +69,7 @@ fn an_installed_application_is_the_one_its_own_description_names() {
     let known = Applications::only_in(apps.folder.join("Applications"));
     assert_eq!(known.installed(&identifier, "Played"), Vec::<std::path::PathBuf>::new());
     let bundle = apps.bundle("Applications", "Played", &identifier);
-    assert_eq!(known.installed(&identifier, "Played"), [bundle.clone()]);
+    assert_eq!(known.installed(&identifier, "Played"), std::slice::from_ref(&bundle));
     assert!(known.installed(&identifier, "Another").is_empty());
     assert!(known.installed("app.codepuppy.test.other", "Played").is_empty());
     assert!(known.installed("x\" || kMDItemCFBundleIdentifier != \"", "Played").is_empty());

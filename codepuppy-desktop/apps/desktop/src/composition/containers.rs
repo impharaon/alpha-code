@@ -30,7 +30,7 @@ use codepuppy_platform::docker::{
     AttachedContainer, ContainerInput, ContainerOutput, DockerAnswer, DockerEngine, docker_places, socket_at,
 };
 use codepuppy_platform::proxy::proxy_address;
-use codepuppy_platform::running_programs::born_at;
+use codepuppy_platform::running_programs::{born_at, this_process};
 use serde::Serialize;
 
 /// A Docker that runs answers at once.
@@ -169,6 +169,8 @@ pub(super) struct Containers {
     opening: Mutex<Option<Instant>>,
     /// What is left of earlier processes was looked for, or is being looked for.
     is_swept: AtomicBool,
+    /// What a Docker that was gone could not take away any more.
+    left: Mutex<Vec<ContainerRun>>,
     held: Mutex<Vec<(LaunchIdentity, Arc<Held>)>>,
     /// One of them is gone.
     fewer: Condvar,
@@ -180,14 +182,14 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Containers {
     pub fn new(plan: DockerPlan) -> Arc<Self> {
-        let process = std::process::id();
-        let born = born_at(process);
+        let (process, born) = this_process();
         Arc::new(Self {
             plan,
             owner: ContainerOwner { process, born: born.unwrap_or_default() },
             opening: Mutex::default(),
             // Where no process can be told from a later one of its number, one that runs would lose its own.
             is_swept: AtomicBool::new(born.is_none()),
+            left: Mutex::default(),
             held: Mutex::default(),
             fewer: Condvar::new(),
         })
@@ -262,15 +264,19 @@ impl Containers {
             let pipe = (around.opens)().ok_or_else(|| NotMade::unknown("the engine takes no container"))?;
             Ok((running, pipe))
         });
-        let (running, pipe) = ended.inspect_err(|_| {
-            clear(&docker, &run.whats_left(), |made| made);
-        })?;
+        let (running, pipe) = match ended {
+            Ok(made) => made,
+            Err(why) => {
+                self.take_away(&docker, run);
+                return Err(why);
+            }
+        };
         let started = ContainerStarted { key: format!("container:{}", asked.image) };
         let channel = pipe.channel();
         let (of, held) = (Arc::clone(self), Arc::clone(held));
         thread::spawn(move || {
             hand_on(&docker, &held, running, &*pipe);
-            clear(&docker, &run.whats_left(), |made| made);
+            of.take_away(&docker, run);
             of.is_gone(&held);
         });
         Ok((started, channel))
@@ -332,7 +338,7 @@ impl Containers {
         };
         let docker = own.iter().map(|(_, socket)| DockerEngine::at(socket.clone())).find(answers);
         if let Some(docker) = &docker {
-            self.sweep_once(docker);
+            self.sweep(docker);
         } else if let ([], Some((place, _))) = (&*own, reached.first()) {
             // Whoever answers there may be anybody, and would be handed the secrets of the connector.
             let why = "Docker listens where commands of the assistant may write";
@@ -345,15 +351,28 @@ impl Containers {
         Ok((DockerState::of(docker.is_some(), !own.is_empty(), is_installed), docker))
     }
 
-    /// Takes away what processes left behind that are gone, once in the life of this one.
-    fn sweep_once(self: &Arc<Self>, docker: &DockerEngine) {
-        if self.is_swept.swap(true, Ordering::SeqCst) {
+    /// Takes away what was made for one start, now or as soon as Docker answers again.
+    fn take_away(&self, docker: &DockerEngine, run: ContainerRun) {
+        if !clear(docker, &run.whats_left(), |made| made) {
+            lock(&self.left).push(run);
+        }
+    }
+
+    /// Takes away what could not be before, and what processes left behind that are gone, which is looked for
+    /// once in the life of this one.
+    fn sweep(self: &Arc<Self>, docker: &DockerEngine) {
+        let left = std::mem::take(&mut *lock(&self.left));
+        let is_swept = self.is_swept.swap(true, Ordering::SeqCst);
+        if is_swept && left.is_empty() {
             return;
         }
         let (of, docker) = (Arc::clone(self), docker.clone());
         thread::spawn(move || {
-            let is_done = clear(&docker, &ContainerOwner::whats_left_of_all(), |made| left_behind(made, &born_at));
-            of.is_swept.store(is_done, Ordering::SeqCst);
+            left.into_iter().for_each(|run| of.take_away(&docker, run));
+            if !is_swept {
+                let is_done = clear(&docker, &ContainerOwner::whats_left_of_all(), |made| left_behind(made, &born_at));
+                of.is_swept.store(is_done, Ordering::SeqCst);
+            }
         });
     }
 }
@@ -364,9 +383,9 @@ fn clear(docker: &DockerEngine, asked: &[DockerCall; 2], chosen: impl FnOnce(Vec
     let listed = asked.each_ref().map(ask);
     let [Some(containers), Some(networks)] = listed else { return false };
     let Some(made) = made(&containers.body, &networks.body) else { return false };
+    let is_gone = |call: DockerCall| ask(&call).is_some_and(|said| matches!(said.status, 200 | 204 | 404));
     // All are tried, also behind one that did not go.
-    let gone = remove(chosen(made)).into_iter().map(|call| ask(&call));
-    gone.fold(true, |all, said| all && said.is_some_and(|said| matches!(said.status, 200 | 204 | 404)))
+    remove(chosen(made)).into_iter().map(is_gone).filter(|is_gone| !is_gone).count() == 0
 }
 
 /// One start while its containers are made.
@@ -471,7 +490,7 @@ fn hand_on(docker: &DockerEngine, held: &Held, running: Running, pipe: &dyn Line
             // The engine has let it go, or it is gone: neither has a use for what it still does.
             held.give_back();
         });
-        while let Ok(Some(written)) = output.next() {
+        while let Ok(Some(written)) = output.read() {
             match written {
                 ContainerOutput::Out(mut bytes) => {
                     bytes.retain(|byte| *byte != HOST_LINE);

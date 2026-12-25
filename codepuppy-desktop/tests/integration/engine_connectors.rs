@@ -588,7 +588,10 @@ fn a_connector_works_only_when_the_application_it_works_in_can_be_reached() {
     // The user opens it: nothing else has to be started anew.
     is_now(AppState::Listens(AppPlacesNow { ports: [9876].into(), ..AppPlacesNow::default() }));
     *engine.said.lock().unwrap() = Said { state: "disabled", connects_to: "connected", local: true, ..Said::default() };
-    assert!(launcher.launch(&launch, &context).unwrap().answers());
+    let instance = launcher.launch(&launch, &context).unwrap();
+    assert!(instance.answers());
+    is_now(AppState::Closed);
+    assert!(!instance.answers(), "it was closed since");
 }
 
 #[test]

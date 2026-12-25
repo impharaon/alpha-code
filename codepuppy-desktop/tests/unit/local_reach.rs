@@ -1,5 +1,6 @@
 //! The connectors that reach something on this computer, asked for as the engine asks: a played Docker on a socket
 //! of the test, and a small application in a folder of the test, which macOS starts as it does any other.
+#![cfg(target_os = "macos")]
 
 use std::fs;
 use std::path::PathBuf;
@@ -410,6 +411,31 @@ fn a_start_is_asked_for_again_once_its_container_was_given_back() {
     assert_eq!(second.hears_out(), "");
     assert!(docker.is_empty());
     assert!(!launches.contains("/work", "calendar"));
+}
+
+/// Docker keeps the containers it had when it was quit.
+#[test]
+fn what_was_running_when_docker_was_quit_goes_once_it_answers_again() {
+    let bench = Bench::new("quit");
+    let docker = PlayedDocker::at(&bench.socket(), calendar);
+    docker.change(has_image);
+    let launches = bench.launches(bench.reach(|| false));
+    let engine = Engine::new();
+    assert!(is_started(&contain(&launches, "one", &engine)));
+    let kept = docker.quits();
+    assert_eq!((kept.containers.len(), kept.networks.len()), (1, 1));
+    engine.hears_out();
+    let until = Instant::now() + Duration::from_secs(20);
+    while launches.contains("/work", "calendar") {
+        assert!(Instant::now() < until, "the engine still waits for it");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let docker = PlayedDocker::at(&bench.socket(), calendar);
+    docker.change(|state| *state = kept);
+    assert!(is_started(&contain(&launches, "two", &Engine::new())));
+    docker.until("only the new one is there", |state| state.containers.len() == 1 && state.networks.len() == 1);
+    launches.close();
+    assert!(docker.is_empty());
 }
 
 #[test]

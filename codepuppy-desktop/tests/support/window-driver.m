@@ -224,7 +224,7 @@ static id perform(NSDictionary *ask) {
         @"height" : @(size.height),
         @"scale" : @(window.backingScaleFactor),
         @"visible" : @(window.isVisible),
-        @"onScreen" : @((occlusion(window) & NSWindowOcclusionStateVisible) != 0),
+        @"onScreen" : (occlusion(window) & NSWindowOcclusionStateVisible) ? @YES : @NO,
         @"key" : @(window.isKeyWindow),
       }];
     }

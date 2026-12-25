@@ -44,7 +44,7 @@ test("the conclusion is what the corpus gives, of each consumer by itself", () =
     ["跳过 3 份，读入 3 份", "全部跳过"],
     ["整份语料：89 份定义", "整份语料：86 份定义"],
     ["与前两者不等价", "与前两者等价"],
-    ["10 处具名差异除外", "没有例外"],
+    ["9 处具名差异除外", "没有例外"],
   ] as const)
     expect(rewritten(PAGE, (text) => text.replace(from, to)), to).toContain("does not hold the conclusion that follows from the receipt")
 })

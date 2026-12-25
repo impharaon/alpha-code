@@ -1,11 +1,19 @@
-//! Owner-only permissions and directory durability for durable writes (E2, R4).
+//! Owner-only permissions, directory durability, extended-attribute preservation, and platform
+//! file-exchange primitives (E2, R4, I-45).
 
 use std::ffi::OsString;
-use std::io;
-use std::path::Path;
+use std::fs::OpenOptions;
+use std::io::{self, ErrorKind};
+use std::path::{Path, PathBuf};
+
+use codepuppy_workspace::COMMIT_WINBAK_PREFIX;
 
 /// Owner Rights well-known SID: grants full control to the file owner only.
 const OWNER_RIGHTS_GRANT: &str = "*S-1-3-4:(F)";
+
+/// `REPLACEFILE_IGNORE_MERGE_ERRORS | REPLACEFILE_IGNORE_ACL_ERRORS` for Windows `ReplaceFileW`.
+const WINDOWS_REPLACEFILE_IGNORE_MERGE_ERRORS: u32 = 0x0000_0002;
+const WINDOWS_REPLACEFILE_IGNORE_ACL_ERRORS: u32 = 0x0000_0004;
 
 /// `icacls` arguments that remove inherited entries and leave the owner as the only grantee.
 /// Built on every target so the command shape is testable away from Windows.
@@ -16,6 +24,46 @@ pub fn windows_owner_only_acl_args(path: &Path) -> Vec<OsString> {
         OsString::from("/grant:r"),
         OsString::from(OWNER_RIGHTS_GRANT),
     ]
+}
+
+/// Flags passed to Windows `ReplaceFileW`: merge metadata/ACLs on NTFS while not failing on volumes
+/// or security contexts that do not permit ACL rewrites.
+pub const fn windows_replace_flags() -> u32 {
+    WINDOWS_REPLACEFILE_IGNORE_MERGE_ERRORS | WINDOWS_REPLACEFILE_IGNORE_ACL_ERRORS
+}
+
+/// Sibling backup path given to Windows `ReplaceFileW` so it never drops the displaced target and
+/// hands us the exact replaced bytes to inspect. Derived deterministically from `replacement`.
+pub fn windows_backup_path(replacement: &Path) -> Option<PathBuf> {
+    let name = replacement.file_name()?.to_str()?;
+    Some(replacement.parent()?.join(format!("{COMMIT_WINBAK_PREFIX}{name}")))
+}
+
+/// Classification of a Win32 error code returned by `ReplaceFileW`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowsReplaceError {
+    TargetMissing,
+    Unsupported,
+    Occupied,
+    /// `ERROR_UNABLE_TO_REMOVE_REPLACED` (1175) or `ERROR_UNABLE_TO_MOVE_REPLACEMENT` (1176):
+    /// with a backup name provided, both target and replacement retain their original names.
+    UnchangedFailure,
+    /// `ERROR_UNABLE_TO_MOVE_REPLACEMENT_2` (1177): target was renamed to backup while replacement
+    /// was not moved into place; caller must attempt exclusive restore from backup.
+    MovedToBackupOnly,
+    Other,
+}
+
+/// Classifies a Win32 `GetLastError()` code from `ReplaceFileW`. Built on every target for testing.
+pub const fn classify_windows_replace_error(code: u32) -> WindowsReplaceError {
+    match code {
+        2 | 3 => WindowsReplaceError::TargetMissing,
+        1 | 50 | 120 => WindowsReplaceError::Unsupported,
+        5 | 32 | 33 => WindowsReplaceError::Occupied,
+        1175 | 1176 => WindowsReplaceError::UnchangedFailure,
+        1177 => WindowsReplaceError::MovedToBackupOnly,
+        _ => WindowsReplaceError::Other,
+    }
 }
 
 /// Restricts a file to the current user (`0600` on Unix, owner-only DACL on Windows).
@@ -32,7 +80,7 @@ pub fn restrict_file_to_owner(path: &Path) -> io::Result<()> {
     #[cfg(not(any(unix, windows)))]
     {
         let _ = path;
-        Err(io::Error::from(io::ErrorKind::Unsupported))
+        Err(io::Error::from(ErrorKind::Unsupported))
     }
 }
 
@@ -81,7 +129,7 @@ pub fn restrict_directory_to_owner(directory: &Path) -> io::Result<()> {
     #[cfg(not(any(unix, windows)))]
     {
         let _ = directory;
-        Err(io::Error::from(io::ErrorKind::Unsupported))
+        Err(io::Error::from(ErrorKind::Unsupported))
     }
 }
 
@@ -92,20 +140,187 @@ fn apply_windows_owner_only(path: &Path) -> io::Result<()> {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()?;
-    if status.success() { Ok(()) } else { Err(io::Error::from(io::ErrorKind::PermissionDenied)) }
+    if status.success() { Ok(()) } else { Err(io::Error::from(ErrorKind::PermissionDenied)) }
 }
 
-/// Has the files `one` and `other` of one volume change places in one step, so that whoever takes one's place holds
-/// what it had until then. Not every file system can.
-pub fn exchange(one: &Path, other: &Path) -> io::Result<()> {
+/// Creates an empty regular file exclusively at `path` (`O_CREAT | O_EXCL`), never overwriting an
+/// existing entry (`AlreadyExists`).
+pub(crate) fn create_empty_exclusive(path: &Path) -> io::Result<()> {
+    OpenOptions::new().write(true).create_new(true).open(path).map(drop)
+}
+
+/// Copies extended attributes (including Darwin resource forks `com.apple.ResourceFork`) from `from`
+/// to `to` without altering `to`'s data or following symlinks. Unsupported volumes are ignored.
+pub(crate) fn copy_extended_attributes(from: &Path, to: &Path) {
     #[cfg(target_os = "macos")]
+    #[allow(unsafe_code)]
     {
-        rune_update::tx::macos::renamex_swap(one, other)
+        use std::ffi::{CString, c_char, c_int, c_void};
+        use std::os::unix::ffi::OsStrExt;
+
+        // Darwin `<copyfile.h>`: COPYFILE_XATTR (1<<2) | COPYFILE_NOFOLLOW_SRC (1<<18) | COPYFILE_NOFOLLOW_DST (1<<19).
+        const COPYFILE_XATTR: u32 = 1 << 2;
+        const COPYFILE_NOFOLLOW: u32 = (1 << 18) | (1 << 19);
+
+        unsafe extern "C" {
+            fn copyfile(from: *const c_char, to: *const c_char, state: *mut c_void, flags: u32) -> c_int;
+        }
+        let (Ok(from_c), Ok(to_c)) =
+            (CString::new(from.as_os_str().as_bytes()), CString::new(to.as_os_str().as_bytes()))
+        else {
+            return;
+        };
+        // SAFETY: both pointers are NUL-terminated POSIX path strings; `state` may be null per copyfile(3).
+        let _ = unsafe {
+            copyfile(from_c.as_ptr(), to_c.as_ptr(), std::ptr::null_mut(), COPYFILE_XATTR | COPYFILE_NOFOLLOW)
+        };
     }
     #[cfg(not(target_os = "macos"))]
     {
+        let _ = (from, to);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn is_macos_rename_unsupported(error: &io::Error) -> bool {
+    // Darwin `<sys/errno.h>`: EINVAL=22, ENOTSUP=45, ENOSYS=78, EOPNOTSUPP=102.
+    matches!(error.raw_os_error(), Some(22 | 45 | 78 | 102))
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod windows_replace {
+    use std::ffi::c_void;
+    use std::io::{self, ErrorKind};
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+    use std::time::Duration;
+
+    use super::{WindowsReplaceError, classify_windows_replace_error, windows_backup_path, windows_replace_flags};
+
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    const ERROR_LOCK_VIOLATION: i32 = 33;
+    const ERROR_ALREADY_EXISTS: i32 = 183;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn ReplaceFileW(
+            lp_replaced_file_name: *const u16,
+            lp_replacement_file_name: *const u16,
+            lp_backup_file_name: *const u16,
+            dw_replace_flags: u32,
+            lp_exclude: *const c_void,
+            lp_reserved: *const c_void,
+        ) -> i32;
+        fn MoveFileExW(lp_existing_file_name: *const u16, lp_new_file_name: *const u16, dw_flags: u32) -> i32;
+    }
+
+    fn wide(path: &Path) -> Vec<u16> {
+        path.as_os_str().encode_wide().chain([0]).collect()
+    }
+
+    fn move_exclusive(from: &Path, to: &Path) -> io::Result<()> {
+        let (from_w, to_w) = (wide(from), wide(to));
+        // SAFETY: both pointers are NUL-terminated UTF-16 strings; flags=0 refuses to overwrite `to`.
+        if unsafe { MoveFileExW(from_w.as_ptr(), to_w.as_ptr(), 0) } != 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_ALREADY_EXISTS) {
+            return Err(io::Error::new(ErrorKind::AlreadyExists, error));
+        }
+        Err(error)
+    }
+
+    pub(super) fn exchange(one: &Path, other: &Path) -> io::Result<()> {
+        let backup = windows_backup_path(one)
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "replacement path has no parent or UTF-8 name"))?;
+        let (other_w, one_w, backup_w) = (wide(other), wide(one), wide(&backup));
+        // SAFETY: all three path pointers are NUL-terminated UTF-16 strings; excluded/reserved are null.
+        let ok = unsafe {
+            ReplaceFileW(
+                other_w.as_ptr(),
+                one_w.as_ptr(),
+                backup_w.as_ptr(),
+                windows_replace_flags(),
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        };
+        if ok != 0 {
+            let mut last_error = io::Error::other("replace backup retry exhausted");
+            for attempt in 0..8 {
+                match move_exclusive(&backup, one) {
+                    Ok(()) => return Ok(()),
+                    Err(error)
+                        if attempt < 7
+                            && matches!(
+                                error.raw_os_error(),
+                                Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION | ERROR_ACCESS_DENIED)
+                            ) =>
+                    {
+                        last_error = error;
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    Err(error) => {
+                        last_error = error;
+                        break;
+                    }
+                }
+            }
+            return Err(io::Error::other(format!(
+                "file-commit-uncertain: replaced target but could not reclaim backup {}: {last_error}",
+                backup.display()
+            )));
+        }
+        let error = io::Error::last_os_error();
+        let code = error.raw_os_error().and_then(|raw| u32::try_from(raw).ok()).unwrap_or(0);
+        match classify_windows_replace_error(code) {
+            WindowsReplaceError::TargetMissing => Err(io::Error::new(ErrorKind::NotFound, error)),
+            WindowsReplaceError::Unsupported => Err(io::Error::new(ErrorKind::Unsupported, error)),
+            WindowsReplaceError::Occupied => Err(io::Error::new(ErrorKind::PermissionDenied, error)),
+            WindowsReplaceError::UnchangedFailure => {
+                let _ = std::fs::remove_file(&backup);
+                Err(error)
+            }
+            WindowsReplaceError::MovedToBackupOnly => match move_exclusive(&backup, other) {
+                Ok(()) => Err(error),
+                Err(restore_err) if restore_err.kind() == ErrorKind::AlreadyExists => {
+                    let _ = std::fs::remove_file(&backup);
+                    Err(io::Error::new(ErrorKind::AlreadyExists, error))
+                }
+                Err(restore_err) => Err(io::Error::other(format!(
+                    "file-commit-uncertain: ReplaceFileW 1177 ({error}); restore failed ({restore_err})"
+                ))),
+            },
+            WindowsReplaceError::Other => Err(error),
+        }
+    }
+}
+
+/// Has the files `one` and `other` of one volume change places in one step, so that whoever takes
+/// one's place holds what it had until then. Unsupported volumes return [`ErrorKind::Unsupported`].
+///
+/// - macOS: `renamex_np(RENAME_SWAP)`.
+/// - Windows: `ReplaceFileW` with sibling backup moved into `one` (not run on Windows in this repo).
+pub fn exchange(one: &Path, other: &Path) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        match rune_update::tx::macos::renamex_swap(one, other) {
+            Ok(()) => Ok(()),
+            Err(error) if is_macos_rename_unsupported(&error) => Err(io::Error::new(ErrorKind::Unsupported, error)),
+            Err(error) => Err(error),
+        }
+    }
+    #[cfg(windows)]
+    {
+        windows_replace::exchange(one, other)
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
         let _ = (one, other);
-        Err(io::Error::from(io::ErrorKind::Unsupported))
+        Err(io::Error::from(ErrorKind::Unsupported))
     }
 }
 
@@ -129,7 +344,7 @@ pub fn sync_directory(directory: &Path) -> io::Result<()> {
     #[cfg(not(any(unix, windows)))]
     {
         let _ = directory;
-        Err(io::Error::from(io::ErrorKind::Unsupported))
+        Err(io::Error::from(ErrorKind::Unsupported))
     }
 }
 
@@ -162,6 +377,20 @@ mod tests {
     }
 
     #[test]
+    fn windows_replace_helpers_classify_errors_and_build_sibling_backup_path() {
+        assert_eq!(windows_replace_flags(), 0x0000_0006);
+        assert_eq!(
+            windows_backup_path(Path::new("/repo/.codepuppy-stage-1-2")),
+            Some(PathBuf::from("/repo/.codepuppy-winbak-.codepuppy-stage-1-2"))
+        );
+        assert_eq!(classify_windows_replace_error(2), WindowsReplaceError::TargetMissing);
+        assert_eq!(classify_windows_replace_error(50), WindowsReplaceError::Unsupported);
+        assert_eq!(classify_windows_replace_error(32), WindowsReplaceError::Occupied);
+        assert_eq!(classify_windows_replace_error(1176), WindowsReplaceError::UnchangedFailure);
+        assert_eq!(classify_windows_replace_error(1177), WindowsReplaceError::MovedToBackupOnly);
+    }
+
+    #[test]
     fn file_restriction_leaves_owner_only_access() {
         let dir = std::env::temp_dir().join(format!("cp-platform-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -175,11 +404,15 @@ mod tests {
         drop(file);
         if cfg!(target_os = "macos") {
             let other = dir.join("other.tmp");
-            assert_eq!(exchange(&path, &other).unwrap_err().kind(), io::ErrorKind::NotFound);
+            assert_eq!(exchange(&path, &other).unwrap_err().kind(), ErrorKind::NotFound);
             std::fs::write(&other, "other").unwrap();
             exchange(&path, &other).unwrap();
             let now = [&path, &other].map(|file| std::fs::read_to_string(file).unwrap());
             assert_eq!(now, ["other", ""], "they have changed places");
+            assert_eq!(create_empty_exclusive(&other).unwrap_err().kind(), ErrorKind::AlreadyExists);
+            let free = dir.join("free.tmp");
+            create_empty_exclusive(&free).unwrap();
+            assert_eq!(std::fs::metadata(&free).unwrap().len(), 0);
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

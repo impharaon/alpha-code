@@ -16,6 +16,7 @@ use std::ffi::OsStr;
 use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
 use std::process::{ChildStdout, ExitStatus};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -25,17 +26,18 @@ use codepuppy_contracts::storage::StorageFailure;
 use codepuppy_permissions::directory_fence::{DirectoryStat, DirectoryStatFailure};
 use codepuppy_preview::{MAX_PREVIEW_BYTES, PreviewReadError, PreviewReadPort, ReadGrant};
 use codepuppy_workspace::{
-    FOLDER_ENTRIES, FileFailure, FolderFilesPort, FolderGitPort, GitChange, GitChangeKind, GitError, GitHunk,
-    GitLineKind, TREE_ROWS, TreeLimits, TreeRow, TreeRowKind, WorkspaceFsPorts,
+    CommitKind, CommitOutcome, CommitSource, ExpectedTarget, FOLDER_ENTRIES, FileCommitRequest, FileFailure,
+    FileReplacePort, FileVersion, FolderFilesPort, FolderGitPort, GitChange, GitChangeKind, GitError, GitHunk,
+    GitLineKind, ObjectFacts, ObjectIdentity, ObjectKind, TREE_ROWS, TreeLimits, TreeRow, TreeRowKind,
+    WorkspaceFsPorts,
 };
 
 use crate::fs_identity::{
     ContainedFile, ContainmentError, canonical_path, directory_identity, identity_of, open_contained_file,
     resolve_contained_file,
 };
-use crate::hardening::{exchange, is_executable, make_executable};
+use crate::hardening::{copy_extended_attributes, create_empty_exclusive, is_executable, make_executable};
 use crate::process::{ManagedChild, ProcessSpec};
-use crate::system::new_file::with_own_name;
 use crate::{HostTarget, host_target};
 
 /// Default bytes per preview chunk.
@@ -88,6 +90,26 @@ const fn file_failure(refusal: ContainmentError) -> FileFailure {
     }
 }
 
+/// Object identity suitable for file commits: `(dev, ino)` on Unix (moves with the object across swap),
+/// `(0, creation_time)` on Windows (invariant across `ReplaceFileW` moving a file to backup in the same folder).
+fn commit_identity_of(metadata: &std::fs::Metadata) -> Option<ObjectIdentity> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(ObjectIdentity { volume: metadata.dev(), object: metadata.ino() })
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        Some(ObjectIdentity { volume: 0, object: metadata.creation_time() })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = metadata;
+        None
+    }
+}
+
 impl FolderFilesPort for PlatformWorkspaceFs {
     fn list(
         &self,
@@ -107,34 +129,143 @@ impl FolderFilesPort for PlatformWorkspaceFs {
     }
 
     fn read(&self, root: &CanonicalDirectory, path: &str) -> Result<Vec<u8>, FileFailure> {
-        let (mut file, _) =
+        self.read_observed(root, path).map(|(bytes, _)| bytes)
+    }
+
+    fn read_observed(
+        &self,
+        root: &CanonicalDirectory,
+        path: &str,
+    ) -> Result<(Vec<u8>, Option<ObjectIdentity>), FileFailure> {
+        let (mut file, meta) =
             open_contained_file(&pinned_file(root, path).map_err(file_failure)?).map_err(file_failure)?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes).map_err(|error| failure_of(error.kind()))?;
-        Ok(bytes)
+        Ok((bytes, commit_identity_of(&meta)))
+    }
+
+    fn object_facts(&self, path: &Path) -> Option<ObjectFacts> {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        let kind = if meta.file_type().is_symlink() {
+            ObjectKind::Symlink
+        } else if meta.is_dir() {
+            ObjectKind::Directory
+        } else if meta.is_file() {
+            ObjectKind::RegularFile
+        } else {
+            ObjectKind::Other
+        };
+        Some(ObjectFacts { kind, identity: commit_identity_of(&meta), bytes: meta.len() })
+    }
+
+    fn identity_moves_with_object(&self) -> bool {
+        cfg!(unix)
+    }
+
+    fn copy_attributes(&self, from: &Path, to: &Path) {
+        copy_extended_attributes(from, to);
+    }
+
+    fn create_exclusive(&self, path: &Path) -> Option<Result<Option<ObjectIdentity>, FileFailure>> {
+        Some(match create_empty_exclusive(path) {
+            Ok(()) => Ok(self.object_facts(path).and_then(|facts| facts.identity)),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => Err(FileFailure::Changed),
+            Err(error) => Err(failure_of(error.kind())),
+        })
+    }
+
+    fn git_stamp(&self, slot: &Path, target_place: &Path) -> Option<RevisionToken> {
+        let stat = std::fs::symlink_metadata(slot).ok()?;
+        let stamp =
+            format!("a file {:?} {} {:?}", identity_of(target_place, &stat).ok(), stat.len(), stat.modified().ok());
+        Some(RevisionToken::of_bytes(stamp.as_bytes()))
     }
 }
 
-/// Where `relative` really lies below the workspace `root`. What is not there yet, or not any more, lies
-/// below the nearest folder that is.
+/// Maximum symlink hops followed while resolving a workspace target inside its root.
+const MAX_SYMLINK_HOPS: usize = 40;
+
+/// Normalizes `.` and `..` lexically, then canonicalizes the deepest existing prefix so comparisons
+/// against `root` are consistent across platform symlinks (such as `/var` -> `/private/var`).
+fn normalize_prefix(path: &Path) -> Result<PathBuf, ContainmentError> {
+    let mut stack: Vec<Component<'_>> = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => match stack.last() {
+                Some(Component::Normal(_)) => {
+                    stack.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => return Err(ContainmentError::Outside),
+            },
+            other => stack.push(other),
+        }
+    }
+    let normalized: PathBuf = stack.iter().collect();
+    for ancestor in normalized.ancestors() {
+        match canonical_path(ancestor) {
+            Ok(real) => {
+                let tail = normalized.strip_prefix(ancestor).map_err(|_| ContainmentError::Outside)?;
+                return Ok(if tail.as_os_str().is_empty() { real } else { real.join(tail) });
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(normalized)
+}
+
+/// Where `relative` really lies below the workspace `root`. Follows symlinks (including dangling
+/// symlinks) inside `root` so a link stays a link and its target gets the write, while any link
+/// escaping `root` is refused.
 fn place_below(root: &CanonicalDirectory, relative: &str) -> Result<PathBuf, ContainmentError> {
     let names = contained_names(relative).filter(|names| names.file_name().is_some());
     let names = names.ok_or(ContainmentError::Outside)?;
     let root = contained_folder(root, "")?;
-    let mut there = names.as_path();
-    loop {
-        match canonical_path(&root.join(there)) {
-            Ok(real) => {
-                let below = real.strip_prefix(&root).map_err(|_| ContainmentError::Outside)?;
-                let missing = names.strip_prefix(there).map_err(|_| ContainmentError::Outside)?;
-                // Joining nothing would end the path with a separator.
-                return Ok(if missing.as_os_str().is_empty() { below.to_path_buf() } else { below.join(missing) });
-            }
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                there = there.parent().ok_or(ContainmentError::Missing)?;
-            }
-            Err(error) => return Err(error.into()),
+    let mut current = root.join(names);
+    let mut hops = 0usize;
+    'resolve: loop {
+        let suffix = current.strip_prefix(&root).map_err(|_| ContainmentError::Outside)?.to_path_buf();
+        if suffix.as_os_str().is_empty() {
+            return Err(ContainmentError::Outside);
         }
+        let parts: Vec<std::ffi::OsString> = suffix
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(part) => Some(part.to_os_string()),
+                _ => None,
+            })
+            .collect();
+        let mut cursor = root.clone();
+        for (idx, part) in parts.iter().enumerate() {
+            cursor.push(part);
+            match std::fs::symlink_metadata(&cursor) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    hops += 1;
+                    if hops > MAX_SYMLINK_HOPS {
+                        return Err(ContainmentError::Outside);
+                    }
+                    let target = std::fs::read_link(&cursor)?;
+                    let base = cursor.parent().unwrap_or(&root);
+                    let mut next = if target.is_absolute() { target } else { base.join(target) };
+                    for tail in &parts[idx + 1..] {
+                        next.push(tail);
+                    }
+                    let normalized = normalize_prefix(&next)?;
+                    if !normalized.starts_with(&root) || normalized == root {
+                        return Err(ContainmentError::Outside);
+                    }
+                    current = normalized;
+                    continue 'resolve;
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == ErrorKind::NotFound => break,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let below = current.strip_prefix(&root).map_err(|_| ContainmentError::Outside)?;
+        return if below.as_os_str().is_empty() { Err(ContainmentError::Outside) } else { Ok(below.to_path_buf()) };
     }
 }
 
@@ -578,9 +709,15 @@ impl WorkspaceGit {
         if self.is_as_seen(&path, seen) { Ok(()) } else { Err(GitError::Changed) }
     }
 
-    /// Puts back what is staged at `relative` in place of the file that was `seen` there. Git refuses a file
-    /// it does not know, which is not deleted.
-    pub fn revert(&self, relative: &str, seen: Option<&RevisionToken>) -> Result<(), GitError> {
+    /// Puts back what is staged at `relative` in place of the file that was `seen` there, handing
+    /// regular-file commits to the single `FileReplacePort::commit_file` executor in `codepuppy-storage`.
+    pub fn revert_with(
+        &self,
+        relative: &str,
+        seen: Option<&RevisionToken>,
+        store: &dyn FileReplacePort,
+        files: &dyn FolderFilesPort,
+    ) -> Result<(), GitError> {
         let path = self.contained(relative)?;
         self.inside_a_repository()?;
         let staged = self.read(&["ls-files", "-s", "-z", "--", &path])?;
@@ -593,16 +730,23 @@ impl WorkspaceGit {
         }
         match staged.get(..7) {
             Some(mode @ (b"100644 " | b"100755 ")) if seen.is_none() || !is_folder => {
-                self.put_back(&path, seen, mode == b"100755 ")
+                self.put_back(&path, seen, mode == b"100755 ", store, files)
             }
             // What git keeps of a link or a repository of its own is not the content of a file.
             _ => self.change(&path, seen, "checkout"),
         }
     }
 
-    /// Writes what is staged at `path` beside the file that was `seen` there and gives it its place. What another
-    /// program saves meanwhile, however long the filters of the repository take, goes back to that place.
-    fn put_back(&self, path: &str, seen: Option<&RevisionToken>, runs: bool) -> Result<(), GitError> {
+    /// Declares the expected target state and index-byte writer, then hands execution to the single
+    /// `store.commit_file` executor (no duplicated commit loop or recovery in platform).
+    fn put_back(
+        &self,
+        path: &str,
+        seen: Option<&RevisionToken>,
+        runs: bool,
+        store: &dyn FileReplacePort,
+        files: &dyn FolderFilesPort,
+    ) -> Result<(), GitError> {
         if !self.is_as_seen(path, seen) {
             return Err(GitError::Changed);
         }
@@ -611,38 +755,76 @@ impl WorkspaceGit {
             kind => GitError::NotRun(failure_of(kind)),
         };
         let place = self.place(path);
-        let folder = place.parent().ok_or(GitError::Outside)?;
-        std::fs::create_dir_all(folder).map_err(failed)?;
-        let create = |beside: &Path| std::fs::File::options().write(true).create_new(true).open(beside);
-        let (beside, file) = with_own_name(folder, create).map_err(failed)?;
-        let staged = format!(":./{path}");
-        let done = self.write_out(&["cat-file", "--filters", &staged], file).and_then(|()| {
-            if runs {
-                make_executable(&beside).map_err(failed)?;
-            }
-            // Unlike a rename, neither of these ends a file nobody has looked at.
-            let placed = if seen.is_some() {
-                exchange(&beside, &place)
-            } else {
-                if place.is_dir() {
-                    // Git keeps no folders: an empty one in the place of the file is nothing.
+        let expected = match seen {
+            None => {
+                if place.symlink_metadata().is_ok_and(|stat| stat.is_dir()) {
+                    // Git keeps no folders: an empty one in the place of a deleted file is removed before creating.
                     std::fs::remove_dir(&place).map_err(failed)?;
                 }
-                std::fs::hard_link(&beside, &place)
-            };
-            let was = Path::new(path).with_file_name(beside.file_name().unwrap_or_default());
-            match placed {
-                Ok(()) if seen.is_none() || self.is_as_seen(&was.to_string_lossy(), seen) => Ok(()),
-                Ok(()) => std::fs::rename(&beside, &place).map_err(failed).and(Err(GitError::Changed)),
-                Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::AlreadyExists) => {
-                    Err(GitError::Changed)
-                }
-                // Not every file system can: here git does it, right after another look.
-                Err(_) => self.change(path, seen, "checkout"),
+                ExpectedTarget::Absent
             }
-        });
-        std::fs::remove_file(&beside).ok();
-        done
+            Some(token) => self.expected_for(&place, token),
+        };
+
+        let staged_ref = format!(":./{path}");
+        let mut git_error: Option<GitError> = None;
+        let mut write_staged = |staged: &Path| -> Result<(), FileFailure> {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(staged)
+                .map_err(|err| failure_of(err.kind()))?;
+            if let Err(err) = self.write_out(&["cat-file", "--filters", &staged_ref], file) {
+                git_error = Some(err);
+                return Err(FileFailure::Device);
+            }
+            if runs {
+                make_executable(staged).map_err(|err| failure_of(err.kind()))?;
+            }
+            Ok(())
+        };
+
+        let mut request = FileCommitRequest {
+            root: &self.root,
+            place: path,
+            kind: CommitKind::GitRestore,
+            expected,
+            source: CommitSource::WriteToPath(&mut write_staged),
+        };
+        let outcome = store.commit_file(&mut request, files);
+        if let Some(err) = git_error {
+            return Err(err);
+        }
+        match outcome {
+            CommitOutcome::Saved { .. } => Ok(()),
+            CommitOutcome::Changed { .. } => Err(GitError::Changed),
+            CommitOutcome::Failed(err) => Err(GitError::NotRun(err)),
+            CommitOutcome::Unknown(_) => Err(GitError::NotRun(FileFailure::Device)),
+        }
+    }
+
+    fn expected_for(&self, place: &Path, token: &RevisionToken) -> ExpectedTarget {
+        let Ok(stat) = std::fs::symlink_metadata(place) else {
+            return ExpectedTarget::present_digest(token.clone(), None);
+        };
+        if stat.is_dir() {
+            return ExpectedTarget::SeenObject {
+                kind: ObjectKind::Directory,
+                version: FileVersion::Digest(token.clone()),
+            };
+        }
+        if stat.file_type().is_symlink() {
+            return ExpectedTarget::SeenObject {
+                kind: ObjectKind::Symlink,
+                version: FileVersion::Digest(token.clone()),
+            };
+        }
+        let stamp = format!("a file {:?} {} {:?}", identity_of(place, &stat).ok(), stat.len(), stat.modified().ok());
+        if stat.len() > SEEN_BYTES || RevisionToken::of_bytes(stamp.as_bytes()) == *token {
+            ExpectedTarget::Present { version: FileVersion::Stamp(token.clone()), identity: None }
+        } else {
+            ExpectedTarget::present_digest(token.clone(), None)
+        }
     }
 
     /// Has git do `command` to the file that was `seen` at `path`.
@@ -805,9 +987,25 @@ impl WorkspaceGit {
     }
 }
 
-/// The git the user installed, run in the folder it is asked about.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct PlatformFolderGit;
+/// The git the user installed, run in the folder it is asked about; hands file restores to the
+/// single `FileReplacePort` executor in `codepuppy-storage`.
+#[derive(Clone)]
+pub struct PlatformFolderGit {
+    store: Arc<dyn FileReplacePort>,
+    files: Arc<dyn FolderFilesPort>,
+}
+
+impl std::fmt::Debug for PlatformFolderGit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlatformFolderGit").finish_non_exhaustive()
+    }
+}
+
+impl PlatformFolderGit {
+    pub fn new(store: Arc<dyn FileReplacePort>, files: Arc<dyn FolderFilesPort>) -> Self {
+        Self { store, files }
+    }
+}
 
 impl FolderGitPort for PlatformFolderGit {
     fn changes(&self, root: &CanonicalDirectory) -> Result<Vec<GitChange>, GitError> {
@@ -823,7 +1021,7 @@ impl FolderGitPort for PlatformFolderGit {
     }
 
     fn revert(&self, root: &CanonicalDirectory, path: &str, seen: Option<&RevisionToken>) -> Result<(), GitError> {
-        WorkspaceGit::new(root.clone())?.revert(path, seen)
+        WorkspaceGit::new(root.clone())?.revert_with(path, seen, self.store.as_ref(), self.files.as_ref())
     }
 
     fn prefix(&self, root: &CanonicalDirectory) -> Result<String, GitError> {

@@ -66,6 +66,8 @@ struct Leaving {
     credential: Redacted<String>,
     /// Its connections are reported while it stands.
     is_reported: Arc<AtomicBool>,
+    /// It is that of a container.
+    is_contained: bool,
 }
 
 /// The starts of the connectors of one engine, from before the engine runs until it is gone.
@@ -158,7 +160,7 @@ impl Launches {
             LaunchHolding::Egress => {
                 let left = lock(&self.leaving).remove(identity);
                 if let Some(leaving) = left {
-                    self.leaves_no_more(identity, &leaving);
+                    self.leaves_no_more(&leaving);
                 }
             }
             LaunchHolding::ComputerHost => {
@@ -174,12 +176,11 @@ impl Launches {
         }
     }
 
-    /// The connections of the start `identity` are nobody's any more. One in a container gives its way out back when
+    /// The connections of a start are nobody's any more. One in a container gives its way out back when
     /// it ends, so nothing leaves by it from here on, and what it holds open is closed.
-    fn leaves_no_more(&self, identity: &LaunchIdentity, leaving: &Leaving) {
+    fn leaves_no_more(&self, leaving: &Leaving) {
         leaving.is_reported.store(false, Ordering::SeqCst);
-        if let Some(Proxied { proxy, .. }) = self.proxied.as_ref().filter(|_| lock(&self.contained).contains(identity))
-        {
+        if let Some(Proxied { proxy, .. }) = self.proxied.as_ref().filter(|_| leaving.is_contained) {
             proxy.revoke_lease(leaving.lease);
         }
     }
@@ -189,6 +190,9 @@ impl Launches {
         let mut contained = lock(&self.contained);
         contained.retain(|known| self.reach.containers.holds(|of| of == known));
         contained.insert(identity.clone());
+        if let Some(leaving) = lock(&self.leaving).get_mut(identity) {
+            leaving.is_contained = true;
+        }
         self.reach.containers.awaits(identity);
     }
 
@@ -226,9 +230,8 @@ impl Launches {
         for flag in lock(&self.wanted).drain().map(|(_, flag)| flag) {
             flag.store(false, Ordering::SeqCst);
         }
-        let left: Vec<_> = lock(&self.leaving).drain().collect();
-        for (identity, leaving) in &left {
-            self.leaves_no_more(identity, leaving);
+        for (_, leaving) in lock(&self.leaving).drain() {
+            self.leaves_no_more(&leaving);
         }
         // Also those that were given back and are not gone yet.
         let contained = std::mem::take(&mut *lock(&self.contained));
@@ -318,8 +321,10 @@ impl Launches {
         match minted {
             Ok(minted) => {
                 let way_out = ConnectorWayOut::through(*port, &minted.token);
-                lock(&self.leaving)
-                    .insert(identity.clone(), Leaving { lease: minted.lease, credential: minted.token, is_reported });
+                lock(&self.leaving).insert(
+                    identity.clone(),
+                    Leaving { lease: minted.lease, credential: minted.token, is_reported, is_contained: false },
+                );
                 ConnectorLaunchReply::WayOut(way_out)
             }
             Err(error) => ConnectorLaunchReply::Failed(error.to_string()),

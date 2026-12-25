@@ -240,16 +240,17 @@ impl EgressDecisionPort for Open {
     }
 }
 
-/// The network of a connector leads nowhere but to the proxy, under the credential of its own start, which ends with it.
-#[test]
-fn a_connector_in_a_container_leaves_as_every_other_does() {
-    let bench = Bench::new("leaves");
-    let docker = PlayedDocker::at(&bench.socket(), calendar);
+/// A proxy on this computer, and the connectors that leave by it.
+fn proxied(bench: &Bench) -> (Arc<EgressProxyHost>, Launches) {
     let fence = ProxyFence { account_epoch: AccountEpoch::new(1), engine_generation: EngineGeneration::new(1) };
     let proxy = Arc::new(EgressProxyHost::new(Box::new(OsSecretSource), fence));
-    let launches =
-        bench.launches_through(Some(Proxied { proxy: Arc::clone(&proxy), port: 4711, fence }), bench.reach(|| false));
-    let begin = ConnectorLaunchRequest::BeginEgress { identity: identity("one") };
+    let by = Proxied { proxy: Arc::clone(&proxy), port: 4711, fence };
+    (proxy, bench.launches_through(Some(by), bench.reach(|| false)))
+}
+
+/// Begins the start `attempt`: where its container leaves, and what it asks the proxy for there.
+fn way_out_of(launches: &Launches, attempt: &str) -> (String, String) {
+    let begin = ConnectorLaunchRequest::BeginEgress { identity: identity(attempt) };
     let by = AskingLaunch { programs: &|_| None, report: Arc::new(|_| {}), may_write: &|_| false, opens: &|| None };
     let ConnectorLaunchReply::WayOut(way_out) = launches.answer(&begin, &by) else { panic!() };
     let way_out = serde_json::to_value(way_out).unwrap();
@@ -258,6 +259,16 @@ fn a_connector_in_a_container_leaves_as_every_other_does() {
     assert!(own.starts_with("http://cp:"));
     let user = encode_base64(own.strip_prefix("http://").unwrap().split_once('@').unwrap().0.as_bytes());
     let head = format!("CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: Basic {user}\r\n\r\n");
+    (own, head)
+}
+
+/// The network of a connector leads nowhere but to the proxy, under the credential of its own start, which ends with it.
+#[test]
+fn a_connector_in_a_container_leaves_as_every_other_does() {
+    let bench = Bench::new("leaves");
+    let docker = PlayedDocker::at(&bench.socket(), calendar);
+    let (proxy, launches) = proxied(&bench);
+    let (own, head) = way_out_of(&launches, "one");
     let leaves = || proxy.admit(head.as_bytes(), &Open);
 
     assert!(is_started(&contain(&launches, "one", &Engine::new())));
@@ -291,6 +302,28 @@ fn a_connector_in_a_container_leaves_as_every_other_does() {
     let gone: Vec<_> = docker.state().log.iter().filter(|asked| asked.starts_with("DELETE")).cloned().collect();
     let [connector, relay, network] = &*gone else { panic!("{gone:?}") };
     assert!(connector.contains("container") && relay.contains("container") && network.contains("networks"));
+}
+
+/// Also when its container was gone and another had started before the engine gave the way out back.
+#[test]
+fn the_way_out_of_a_container_that_is_gone_ends_whatever_started_since() {
+    let bench = Bench::new("gone-first");
+    let docker = PlayedDocker::at(&bench.socket(), calendar);
+    let (proxy, launches) = proxied(&bench);
+    let (_, head) = way_out_of(&launches, "one");
+    assert!(is_started(&contain(&launches, "one", &Engine::new())));
+    launches.ended(LaunchHolding::Container, &identity("one"));
+    docker.until("it is gone", |state| state.containers.is_empty() && state.networks.is_empty());
+    let until = Instant::now() + Duration::from_secs(20);
+    while launches.contains("/work", "calendar") {
+        assert!(Instant::now() < until, "it is still held");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let (_, of_the_next) = way_out_of(&launches, "two");
+    assert!(is_started(&contain(&launches, "two", &Engine::new())));
+    launches.ended(LaunchHolding::Egress, &identity("one"));
+    let leaves = |head: &str| matches!(proxy.admit(head.as_bytes(), &Open), GateVerdict::Tunnel { .. });
+    assert_eq!((leaves(&head), leaves(&of_the_next)), (false, true));
 }
 
 #[test]

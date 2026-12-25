@@ -511,7 +511,7 @@ const BESIDE: &str = "/Users/Shared";
 
 /// AC-18 and AC-19 of a connector that is an image: its container is made outside the fence by a Docker that is
 /// there, and one that comes later needs no new start of the application. Docker is played on a socket of its own;
-/// the real one of this computer is not looked at.
+/// the real one of this computer is not looked at. Of the permission scene `container` it holds the reconnect.
 #[test]
 #[ignore = "needs a packaged application and the files it pins"]
 fn a_connector_in_a_container_is_used_whenever_docker_is_there() {

@@ -753,13 +753,13 @@ impl HostCore {
 
     /// The user picked `model` for the chat `window` shows, and for no other. A reasoning variant the chat
     /// had stays only if the model lists it.
-    fn choose_model(&mut self, window: WindowId, model: ModelKey) {
+    fn choose_model(&mut self, window: WindowId, model: ModelKey) -> Result<(), HostError> {
         let settings = self.settings.shared_snapshot();
         let asked = ChatChoice { explicit: Some(model.clone()), ..self.window_choice(window, &settings) };
         let variant = self.models.service.snapshot_for(&asked).variant;
         self.pick_model(window, ModelPick { model: model.clone(), variant });
         self.windows.show_picker(window, false);
-        self.keep_last_used(window, model);
+        self.keep_last_used(window, model)
     }
 
     /// The user asked for `variant` of the model the chat of `window` is on, which picks the two together.
@@ -789,7 +789,7 @@ impl HostCore {
 
     /// Writes `model` down on the host lane as the one used last, for the list of the next run. A disk that
     /// refuses it changes nothing in this run, and `window` hears why.
-    fn keep_last_used(&mut self, window: WindowId, model: ModelKey) {
+    fn keep_last_used(&mut self, window: WindowId, model: ModelKey) -> Result<(), HostError> {
         let store = self.models.app_state.clone();
         let keep = Job::on(LaneName::Host, move || -> Settle<ModelsScope> {
             let kept = store.update(AppStateCommand::SetSelectedModel(Some(model)));
@@ -797,9 +797,7 @@ impl HostCore {
         })
         .asked_in(window)
         .across_engine();
-        if let Err(refused) = self.submit(keep) {
-            self.windows.tell(window, refused.into());
-        }
+        self.submit(keep).map_err(HostError::from)
     }
 
     /// Takes over from the account which built-in providers have a key: the pages list them by it, and the
@@ -1632,7 +1630,7 @@ impl DesktopHost {
         let part = own.window(window).ok_or(HostError::UnknownWindow)?;
         match action {
             PickerAction::SetSearchQuery(query) => part.picker_query = query,
-            PickerAction::Select(model) => core.choose_model(window, model),
+            PickerAction::Select(model) => core.choose_model(window, model)?,
             PickerAction::SelectVariant(variant) => core.choose_variant(window, variant),
             PickerAction::ToggleCustomProvider { provider_id, enabled } => {
                 core.toggle_custom(Some(window), provider_id, enabled)?;
@@ -1724,10 +1722,7 @@ impl DesktopHost {
                 core.discover_models();
                 return Ok(());
             }
-            ModelsAction::Select(model) => {
-                core.choose_model(window, model);
-                return Ok(());
-            }
+            ModelsAction::Select(model) => return core.choose_model(window, model),
             _ => {}
         }
         let key = core.draft_key(window).ok_or(HostError::NoWorkspace)?;

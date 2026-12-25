@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 mod app_state;
+pub mod commit;
 mod deeplink;
 mod files;
 mod identity;
@@ -35,14 +36,21 @@ pub use app_state::{
     ClearLevel, ClearPhase, ClearSubsystem, DataClearCoordinator, InterfaceLanguage, UnsupportedAppStateVersion,
     WipeAuthorization, decode_app_state, encode_app_state,
 };
+pub use commit::{
+    COMMIT_ASIDE_PREFIX, COMMIT_INTENT_PREFIX, COMMIT_STAGE_PREFIX, COMMIT_TEMP_PREFIX, COMMIT_WINBAK_PREFIX,
+    CommitAction, CommitIntent, CommitMachine, CommitOutcome, CommitSlot, CommitStepResult, ExchangeResult,
+    ExpectedTarget, FreePlaceKind, MAX_ROLLBACK_SWAPS, MoveAsideResult, ObjectFacts, ObjectIdentity, ObjectKind,
+    PlaceFreeResult, RecoveryAction, RecoveryMachine, RecoveryVerdict, TargetMatch, TargetState, UnknownCommit,
+    UnprovenWindow, compare_target,
+};
 pub use deeplink::{
     DEEP_LINK_QUEUE_CAPACITY, DeepLinkError, DeepLinkQueue, DeepLinkRoute, ExtensionDeepLinkTab, Ingested,
     MAX_DEEP_LINK_BYTES, SettingsSectionId, link_to_chat, link_to_run, parse_deep_link,
 };
 pub use files::{
-    ChangesFound, Closes, FOLDER_ENTRIES, FileError, FileFailure, FileRecoveryAction, FileReplacePort, FileSave,
-    FolderDisk, FolderFilesPort, FolderGitPort, GitChange, GitChangeKind, GitError, GitHunk, GitLineKind, SaveOutcome,
-    TREE_ROWS, TreeFound, TreeLimits, TreeRow, TreeRowKind,
+    ChangesFound, Closes, FOLDER_ENTRIES, FileCommitRequest, FileError, FileFailure, FileRecoveryAction,
+    FileReplacePort, FileSave, FolderDisk, FolderFilesPort, FolderGitPort, GitChange, GitChangeKind, GitError, GitHunk,
+    GitLineKind, SaveOutcome, TREE_ROWS, TreeFound, TreeLimits, TreeRow, TreeRowKind,
 };
 pub use identity::{
     DirectoryKey, DirectoryRequest, IdentityError, IdentityOptions, MAX_DISTRO_BYTES, PathNamespace, ServerTarget,
@@ -470,6 +478,7 @@ mod work {
     use codepuppy_contracts::entities::{CanonicalDirectory, WorkspaceId};
     use codepuppy_contracts::primitives::LeaseId;
 
+    use crate::commit::ObjectIdentity;
     use crate::files::{FileError, FileRecoveryAction, FileSave, SaveOutcome};
     use crate::line_diff::changed;
 
@@ -556,30 +565,43 @@ mod work {
             let save = match &draft.problem {
                 Some(SaveProblem::Unconfirmed(save)) => FileSave { sent: true, ..save.clone() },
                 problem => {
-                    if let Some(SaveProblem::Conflict { now }) = problem.clone().filter(|_| knowingly) {
+                    if let Some(SaveProblem::Conflict { now, identity }) = problem.clone().filter(|_| knowingly) {
                         draft.base = now;
+                        draft.base_identity = identity;
                         draft.problem = None;
                     }
-                    FileSave { file: key.clone(), expected: draft.base.clone(), bytes: draft.bytes(), sent: false }
+                    FileSave {
+                        file: key.clone(),
+                        expected: draft.base.clone(),
+                        expected_identity: draft.base_identity,
+                        bytes: draft.bytes(),
+                        sent: false,
+                    }
                 }
             };
+            draft.in_flight = Some(save.clone());
             self.save = SaveState::Saving;
             Some(save)
         }
 
         /// The save that was begun never left the window: everything is as before it.
         pub fn save_not_sent(&mut self, key: &DraftKey) {
+            if let Some(draft) = self.drafts.get_mut(key) {
+                draft.in_flight = None;
+            }
             let unknown = self.drafts.get(key).is_some_and(|draft| draft.error() == Some(FileError::Unconfirmed));
             self.save = if unknown { SaveState::Unconfirmed } else { SaveState::Failed };
         }
 
         /// Keeps how `save` ended. Whatever was typed stays, and so does why it is not in the file.
         pub fn settle_save(&mut self, save: FileSave, outcome: SaveOutcome) -> Option<FileError> {
-            let problem = match outcome {
-                SaveOutcome::Saved => None,
-                SaveOutcome::Conflict { now } => Some(SaveProblem::Conflict { now }),
-                SaveOutcome::Refused(error) => Some(SaveProblem::Refused(error)),
-                SaveOutcome::Unconfirmed => Some(SaveProblem::Unconfirmed(FileSave { sent: true, ..save.clone() })),
+            let (saved_identity, problem) = match outcome {
+                SaveOutcome::Saved { identity, .. } => (identity, None),
+                SaveOutcome::Conflict { now, identity, .. } => (None, Some(SaveProblem::Conflict { now, identity })),
+                SaveOutcome::Refused(error) => (None, Some(SaveProblem::Refused(error))),
+                SaveOutcome::Unconfirmed => {
+                    (None, Some(SaveProblem::Unconfirmed(FileSave { sent: true, ..save.clone() })))
+                }
             };
             let error = problem.as_ref().map(SaveProblem::error);
             self.save = match error {
@@ -588,9 +610,11 @@ mod work {
                 Some(_) => SaveState::Failed,
             };
             if let Some(draft) = self.drafts.get_mut(&save.file) {
+                draft.in_flight = None;
                 draft.problem = problem;
                 if error.is_none() {
                     draft.base = Some(save.bytes);
+                    draft.base_identity = saved_identity;
                 }
             }
             error
@@ -603,6 +627,7 @@ mod work {
         /// The file holds this instead of what the draft was made of; `None` when it is gone.
         Conflict {
             now: Option<Vec<u8>>,
+            identity: Option<ObjectIdentity>,
         },
         Refused(FileError),
         Unconfirmed(FileSave),
@@ -611,8 +636,8 @@ mod work {
     impl SaveProblem {
         const fn error(&self) -> FileError {
             match self {
-                Self::Conflict { now: Some(_) } => FileError::ChangedOutside,
-                Self::Conflict { now: None } => FileError::Gone,
+                Self::Conflict { now: Some(_), .. } => FileError::ChangedOutside,
+                Self::Conflict { now: None, .. } => FileError::Gone,
                 Self::Refused(error) => *error,
                 Self::Unconfirmed(_) => FileError::Unconfirmed,
             }
@@ -633,6 +658,10 @@ mod work {
         /// What the file held when the draft was made of it, last saved or knowingly written over; `None`
         /// for one that was gone by then.
         base: Option<Vec<u8>>,
+        /// Platform object identity bound to `base`.
+        base_identity: Option<ObjectIdentity>,
+        /// Save currently in flight on the folder lane (persisted as unconfirmed if the app is killed mid-save).
+        in_flight: Option<FileSave>,
         problem: Option<SaveProblem>,
         /// Never empty.
         lines: Vec<Line>,
@@ -651,24 +680,72 @@ mod work {
     impl FileDraft {
         /// A draft of a file that holds `base` now; `None` when that is no text.
         pub fn open(base: Vec<u8>) -> Option<Self> {
+            Self::open_with_identity(base, None)
+        }
+
+        /// [`Self::open`] bound to the file's platform object identity.
+        pub fn open_with_identity(base: Vec<u8>, base_identity: Option<ObjectIdentity>) -> Option<Self> {
             let lines = lines_of(text_in(&base)?);
-            Some(Self { base: Some(base), problem: None, lines, selected: 0, first: 0 })
+            Some(Self { base: Some(base), base_identity, in_flight: None, problem: None, lines, selected: 0, first: 0 })
         }
 
         /// What was typed in an earlier run in a file that held `base` then: `text`, last in its line `selected`.
-        pub(crate) fn of_an_earlier_run(base: Option<Vec<u8>>, text: &str, selected: usize) -> Self {
+        pub(crate) fn of_an_earlier_run(
+            base: Option<Vec<u8>>,
+            base_identity: Option<ObjectIdentity>,
+            text: &str,
+            selected: usize,
+        ) -> Self {
             let mut lines = lines_of(text);
             if selected == lines.len() && text.ends_with('\n') {
                 // The empty line below the last one was typed in.
                 lines.push(Line::default());
             }
             let selected = selected.min(lines.len() - 1);
-            Self { base, problem: None, first: selected.saturating_sub(DRAFT_ROWS / 2), lines, selected }
+            Self {
+                base,
+                base_identity,
+                in_flight: None,
+                problem: None,
+                first: selected.saturating_sub(DRAFT_ROWS / 2),
+                lines,
+                selected,
+            }
+        }
+
+        pub(crate) fn mark_unconfirmed_from_earlier_run(
+            &mut self,
+            file: DraftKey,
+            expected: Option<Vec<u8>>,
+            expected_identity: Option<ObjectIdentity>,
+            bytes: Vec<u8>,
+        ) {
+            self.problem =
+                Some(SaveProblem::Unconfirmed(FileSave { file, expected, expected_identity, bytes, sent: true }));
         }
 
         /// What the file held as the draft was made of it, as far as that is text.
         pub(crate) fn base_text(&self) -> Option<&str> {
             std::str::from_utf8(self.base.as_deref()?).ok()
+        }
+
+        pub(crate) const fn base_identity(&self) -> Option<ObjectIdentity> {
+            self.base_identity
+        }
+
+        /// Unconfirmed or in-flight save as text for persistence across restarts.
+        pub(crate) fn pending_save_text(&self) -> Option<(Option<&str>, Option<ObjectIdentity>, &str)> {
+            let save = match (&self.problem, &self.in_flight) {
+                (Some(SaveProblem::Unconfirmed(save)), _) => save,
+                (_, Some(save)) => save,
+                _ => return None,
+            };
+            let text = std::str::from_utf8(&save.bytes).ok()?;
+            let expected = match save.expected.as_deref() {
+                Some(bytes) => Some(std::str::from_utf8(bytes).ok()?),
+                None => None,
+            };
+            Some((expected, save.expected_identity, text))
         }
 
         /// Why the last save of it did not work; `None` when it did or there was none.
@@ -679,7 +756,7 @@ mod work {
         /// What the file holds as far as is known; nothing when it is gone.
         fn in_file(&self) -> Option<&[u8]> {
             match &self.problem {
-                Some(SaveProblem::Conflict { now }) => now.as_deref(),
+                Some(SaveProblem::Conflict { now, .. }) => now.as_deref(),
                 _ => self.base.as_deref(),
             }
         }
@@ -876,6 +953,7 @@ mod work {
     #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     mod tests {
         use super::*;
+        use crate::commit::TargetMatch;
 
         fn draft(text: &str) -> FileDraft {
             FileDraft::open(text.as_bytes().to_vec()).unwrap()
@@ -898,7 +976,7 @@ mod work {
         /// The file `theirs` became another one while the draft of `file` was typed in: what `drafted` would change
         /// in it.
         fn against(theirs: &[u8], mut drafted: FileDraft) -> Option<Vec<ChangedPart>> {
-            drafted.problem = Some(SaveProblem::Conflict { now: Some(theirs.to_vec()) });
+            drafted.problem = Some(SaveProblem::Conflict { now: Some(theirs.to_vec()), identity: None });
             drafted.changed_parts()
         }
 
@@ -1012,7 +1090,7 @@ mod work {
             let save = work.start_save(&key, false).unwrap();
             assert_eq!((work.save, work.start_save(&key, true)), (SaveState::Saving, None), "one at a time");
             work.drafts.get_mut(&key).unwrap().type_line("three");
-            assert_eq!(work.settle_save(save, SaveOutcome::Saved), None);
+            assert_eq!(work.settle_save(save, SaveOutcome::saved()), None);
             let edited = &work.drafts[&key];
             assert_eq!((edited.is_changed(), work.save), (true, SaveState::Saved));
             assert_eq!(changed_lines(edited), (vec!["two".to_owned()], vec!["three".to_owned()]));
@@ -1029,31 +1107,48 @@ mod work {
         #[test]
         fn a_version_of_somebody_else_is_shown_and_only_that_one_is_written_over() {
             let (mut work, key) = working("one\n", "mine");
-            let theirs = |text: &str| SaveOutcome::Conflict { now: Some(text.as_bytes().to_vec()) };
+            let id = |n| Some(ObjectIdentity { volume: 1, object: n });
+            let theirs = |text: &str, obj| SaveOutcome::Conflict {
+                now: Some(text.as_bytes().to_vec()),
+                identity: id(obj),
+                reason: TargetMatch::OtherContent,
+            };
             let save = work.start_save(&key, false).unwrap();
-            assert_eq!(work.settle_save(save, theirs("theirs\n")), Some(FileError::ChangedOutside));
+            assert_eq!(work.settle_save(save, theirs("theirs\n", 2)), Some(FileError::ChangedOutside));
             assert_eq!(work.save, SaveState::Failed);
             let shown = changed_lines(&work.drafts[&key]);
             assert_eq!(shown, (vec!["theirs".to_owned()], vec!["mine".to_owned()]), "the two versions");
 
             // An ordinary save does not write over what it was not asked to.
             let save = work.start_save(&key, false).unwrap();
-            assert_eq!(save.expected.as_deref(), Some(&b"one\n"[..]));
-            work.settle_save(save, theirs("theirs\n"));
+            assert_eq!((save.expected.as_deref(), save.expected_identity), (Some(&b"one\n"[..]), None));
+            work.settle_save(save, theirs("theirs\n", 2));
             let save = work.start_save(&key, true).unwrap();
-            assert_eq!(save.expected.as_deref(), Some(&b"theirs\n"[..]));
+            assert_eq!(
+                (save.expected.as_deref(), save.expected_identity),
+                (Some(&b"theirs\n"[..]), id(2)),
+                "overwrite binds both the content and the identity the user saw"
+            );
             // A save that met another reason keeps what the user agreed to.
             assert_eq!(work.settle_save(save, SaveOutcome::Refused(FileError::Full)), Some(FileError::Full));
-            assert_eq!(work.start_save(&key, false).unwrap().expected.as_deref(), Some(&b"theirs\n"[..]));
+            let retry = work.start_save(&key, false).unwrap();
+            assert_eq!((retry.expected.as_deref(), retry.expected_identity), (Some(&b"theirs\n"[..]), id(2)));
         }
 
         #[test]
         fn a_file_that_is_gone_is_written_anew_only_when_asked_and_what_was_typed_counts_as_a_change() {
             let (mut work, key) = working("one\n", "one");
             let save = work.start_save(&key, false).unwrap();
-            assert_eq!(work.settle_save(save, SaveOutcome::Conflict { now: None }), Some(FileError::Gone));
+            assert_eq!(
+                work.settle_save(
+                    save,
+                    SaveOutcome::Conflict { now: None, identity: None, reason: TargetMatch::Absent }
+                ),
+                Some(FileError::Gone)
+            );
             assert!(work.is_changed(&key), "the file does not have it any more");
-            assert_eq!(work.start_save(&key, true).unwrap().expected, None);
+            let overwrite = work.start_save(&key, true).unwrap();
+            assert_eq!((overwrite.expected, overwrite.expected_identity), (None, None));
         }
 
         #[test]
@@ -1070,7 +1165,7 @@ mod work {
                 assert_eq!(work.save, SaveState::Unconfirmed, "it is still not known");
             }
             let look = work.start_save(&key, false).unwrap();
-            assert_eq!(work.settle_save(look, SaveOutcome::Saved), None);
+            assert_eq!(work.settle_save(look, SaveOutcome::saved()), None);
             assert_eq!(changed_lines(&work.drafts[&key]), (vec!["two".to_owned()], vec!["three".to_owned()]));
         }
 
@@ -1263,7 +1358,7 @@ mod tests {
     #[test]
     fn a_save_that_ends_after_its_window_closed_leaves_only_what_is_not_in_the_file() {
         let key = DraftKey { directory: CanonicalDirectory::new("/repo").unwrap(), path: String::from("a.txt") };
-        for (outcome, is_kept) in [(SaveOutcome::Saved, false), (SaveOutcome::Refused(FileError::Full), true)] {
+        for (outcome, is_kept) in [(SaveOutcome::saved(), false), (SaveOutcome::Refused(FileError::Full), true)] {
             let service = WorkspaceService::new(Adapter::default(), IdentityOptions::default());
             let window = WindowId::new(1);
             let mut draft = FileDraft::open(b"a".to_vec()).unwrap();

@@ -836,7 +836,8 @@ impl HostCore {
     /// Attaches the picture `png` that was pasted into the composer of `window`.
     pub(super) fn attach_picture(&mut self, window: WindowId, png: &[u8]) -> Result<(), HostError> {
         let key = self.draft_key(window).ok_or(HostError::NoWorkspace)?;
-        let name = codepuppy_ui::I18nCatalog::new(self.kernel.locale).text(Message::ComposerCopyImage);
+        let locale = self.windows.get(&window).ok_or(HostError::UnknownWindow)?.summary.locale;
+        let name = codepuppy_ui::I18nCatalog::new(locale).text(Message::ComposerCopyImage);
         let attachment = conversation_binding::pasted_picture(png, name);
         self.kernel.redraw();
         self.conversation.session.apply(codepuppy_session::Command::AttachToDraft {
@@ -973,6 +974,7 @@ impl HostCore {
 
     pub(super) fn conversation_props(&self, window: WindowId, state: &WindowState) -> feature_conversation::ViewProps {
         let (key, part) = (self.draft_key(window), state.parts.conversation());
+        let catalog = codepuppy_ui::I18nCatalog::new(state.summary.locale);
         let session = state.chat.as_ref().and_then(|chat| chat.session.as_ref());
         let approval = self.approvals.view().shown_in(state);
         let snapshot = self.conversation.snapshot();
@@ -989,7 +991,6 @@ impl HostCore {
             && !asked.installs.is_empty()
         {
             // What is allowed: which folder is written, and by whom.
-            let catalog = codepuppy_ui::I18nCatalog::new(self.kernel.locale);
             let goes = asked.installs.iter().map(|to| {
                 let folder = to.folder.display().to_string();
                 catalog.install_goes_to(to.manager, &to.packages, &folder, to.is_theirs)
@@ -1001,7 +1002,6 @@ impl HostCore {
             && approval.is_some_and(|asked| matches!(asked.facts.action, ApprovalAction::ComputerUse { .. }))
         {
             // It is allowed for the session at most, which the card says next to the button.
-            let catalog = codepuppy_ui::I18nCatalog::new(self.kernel.locale);
             let [always, session] =
                 [Message::ApprovalAllowAlways, Message::ApprovalAllowSession].map(|message| catalog.text(message));
             card.allow_always = true;
@@ -1013,7 +1013,6 @@ impl HostCore {
         }
         if let Some(checkpoint) = props.checkpoint.as_mut() {
             let discards = checkpoint.discards.filter(|discards| *discards > 0);
-            let catalog = codepuppy_ui::I18nCatalog::new(self.kernel.locale);
             checkpoint.detail = discards.map(|discards| catalog.discarded_messages(discards));
         }
         props.attachment_input.clone_from(&part.attachment_input);
@@ -1022,7 +1021,6 @@ impl HostCore {
         props.offers = self.open_offers(window).map(|open| {
             let tier = props.tier.unwrap_or_default();
             let query = Asked::of(&props.draft).map(|asked| asked.query()).unwrap_or_default();
-            let catalog = codepuppy_ui::I18nCatalog::new(self.kernel.locale);
             conversation_binding::offers_view(&open.groups, open.marked, query, tier, &catalog)
         });
         props.chats = self.past_chats(state);
@@ -1067,7 +1065,7 @@ impl HostCore {
     /// while it lists none.
     pub(super) fn past_chats(&self, state: &WindowState) -> Option<Vec<feature_conversation::ChatView>> {
         let query = state.parts.conversation().chat_search()?;
-        let untitled = codepuppy_ui::I18nCatalog::new(self.kernel.locale).text(Message::ConversationUntitled);
+        let untitled = codepuppy_ui::I18nCatalog::new(state.summary.locale).text(Message::ConversationUntitled);
         let listed = |chat: &ChatSlot| {
             conversation_binding::past_chats(self.conversation.snapshot(), &chat.directory, query, untitled)
         };

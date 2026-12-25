@@ -1448,7 +1448,7 @@ impl HostCore {
         })?;
         let files = &session.drafts.get(&draft)?.attachments;
         let name = files.iter().find(|file| file.url == url).and_then(|file| file.filename.as_deref()).unwrap_or(url);
-        let title = match self.kernel.locale {
+        let title = match self.windows.get(&window)?.summary.locale {
             Locale::ZhCn => format!("把 {name} 上传到云端生成文字稿？会计入账号用量。"),
             Locale::EnUs => format!("Upload {name} to the cloud to make its transcript? It counts as account usage."),
         };

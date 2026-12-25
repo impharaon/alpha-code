@@ -292,8 +292,8 @@ impl HostCore {
     /// What `window` shows of its chat as a whole.
     pub(super) fn show_record(&self, window: WindowId, props: &mut feature_conversation::ViewProps) {
         let Some((session, _)) = self.chat_shown(window) else { return };
-        let Some(part) = self.windows.get(&window).map(|state| state.parts.conversation()) else { return };
-        let catalog = I18nCatalog::new(self.kernel.locale);
+        let Some(state) = self.windows.get(&window) else { return };
+        let (part, catalog) = (state.parts.conversation(), I18nCatalog::new(state.summary.locale));
         let is_open = part.context_of.as_ref() == Some(&session);
         let usage = self.conversation.usages.known.get(&session);
         props.context = usage.map(|usage| conversation_binding::context_view(usage, is_open, own_rule, &catalog));

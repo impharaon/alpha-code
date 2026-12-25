@@ -2520,6 +2520,20 @@ mod tests {
         assert_eq!(asked("per_5", 6, other), uses("cloud_tidy", theirs()));
     }
 
+    /// What the application adds to a request is said in the language of the window that shows it.
+    #[test]
+    fn a_card_speaks_the_language_of_its_window_in_every_line() {
+        let (host, engine, window) = chat("card-language");
+        ask(&host, &engine, "per_1", "computer", None);
+        for locale in [Locale::ZhCn, Locale::EnUs] {
+            host.core.borrow_mut().windows.get_mut(&window).unwrap().summary.locale = locale;
+            let catalog = codepuppy_ui::I18nCatalog::new(locale);
+            let page = format!("{:?}", host.page(window).unwrap().find("conversation/approval:scope"));
+            let session = catalog.text(Message::ApprovalAllowSession);
+            assert!(page.contains(session), "{locale:?}: {page}");
+        }
+    }
+
     /// Commands that run side by side, and the engine asks about the second. Its step waits for the user and the
     /// first one goes on, also while the card is put aside in this window. What the turn is at is said alike over
     /// the steps and in the title.

@@ -93,6 +93,11 @@ fn says(text: &str) -> String {
     chunk(&json!({ "role": "assistant", "content": text }), &Value::Null)
 }
 
+fn calls(id: &str, tool: &str, input: &Value) -> String {
+    let function = json!({ "name": tool, "arguments": input.to_string() });
+    chunk(&json!({ "tool_calls": [{ "index": 0, "id": id, "type": "function", "function": function }] }), &Value::Null)
+}
+
 fn ends(reason: &str) -> [String; 2] {
     [chunk(&json!({}), &json!(reason)), String::from("[DONE]")]
 }
@@ -109,7 +114,16 @@ impl HeldAnswer {
     }
 
     pub fn end(self) {
-        for event in ends("stop") {
+        self.end_with(ends("stop"));
+    }
+
+    /// Ends with a call of `tool`, which this step knew when it began.
+    pub fn call(self, id: &str, tool: &str, input: &Value) {
+        self.end_with([calls(id, tool, input)].into_iter().chain(ends("tool_calls")));
+    }
+
+    fn end_with(self, events: impl IntoIterator<Item = String>) {
+        for event in events {
             assert_eq!(self.reach.ask("say", json!({ "held": self.id, "event": event })), json!(true));
         }
         self.reach.ask("end", json!({ "held": self.id }));
@@ -380,9 +394,7 @@ impl Gateway {
 
     /// The model asks for `tool` under the call id `id`.
     pub fn calls_next(&self, id: &str, tool: &str, input: &Value) {
-        let function = json!({ "name": tool, "arguments": input.to_string() });
-        let call = json!({ "tool_calls": [{ "index": 0, "id": id, "type": "function", "function": function }] });
-        let events: Vec<_> = [chunk(&call, &Value::Null)].into_iter().chain(ends("tool_calls")).collect();
+        let events: Vec<_> = [calls(id, tool, input)].into_iter().chain(ends("tool_calls")).collect();
         self.reach.ask("answer", json!({ "events": events }));
     }
 

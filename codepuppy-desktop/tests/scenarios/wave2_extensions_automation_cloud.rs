@@ -1583,6 +1583,14 @@ mod with_the_engine_of_this_repository {
         let note = format!("the note says friday with 8 letters of a key for {}", other.as_str());
         assert!(heard().contains(&note), "{}", heard());
 
+        // A step is on its way that knows the tool.
+        let held = machine.gateway.holds_next();
+        go(&mut rt, Surface::Conversation);
+        fill(&mut rt, COMPOSER, "once more");
+        press_only(&mut rt, "conversation/send");
+        held.say("let me look");
+        wait(&mut rt, "the first piece", |rt| shows(rt, "let me look"));
+
         // Switched off, its processes end and the tool is gone. The engine closes its folders for that. One it has opened
         // again since knows the name of the installed package, switched off (`is_free` of `composition/connectors.rs`).
         go(&mut rt, Surface::Customization);
@@ -1595,6 +1603,15 @@ mod with_the_engine_of_this_repository {
             programs().1 == 0 && is_off(&folder) && is_off(&other)
         });
         let before = programs();
+        machine.gateway.says_next("it went away");
+        held.call("call_late", "execute", &read);
+        go(&mut rt, Surface::Conversation);
+        wait(&mut rt, "the end of that turn", |rt| {
+            shows(rt, "it went away") && node(rt, "conversation/stop").is_none()
+        });
+        assert!(!heard().contains("friday"), "{}", heard());
+        assert_eq!(programs(), before, "the running turn does not start it again");
+
         machine.gateway.calls_next("call_gone", "execute", &read);
         machine.gateway.says_next("it is gone");
         asks(&mut rt, "and now?", "it is gone");

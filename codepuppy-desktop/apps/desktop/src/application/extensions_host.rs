@@ -512,11 +512,17 @@ pub trait ConnectorLauncher: Send + Sync {
     fn prepare(&self, _folder: &CanonicalDirectory, _on: &[ConnectorLaunch]) {}
 
     /// The services of the connectors that are on. From now on nothing is let through to any other for the sake of
-    /// a connector.
+    /// a connector, and what is open to one ends. Not from a frame.
     fn serve(&self, _on: Vec<ConnectorService>) {}
 
-    /// The folders the user has open now.
-    fn show(&self, _folders: BTreeSet<CanonicalDirectory>) {}
+    /// The folders the user has open now. Returns whether a service was let through before that is not any more:
+    /// what is open to it ends with [`Self::end_unreached`].
+    fn show(&self, _folders: BTreeSet<CanonicalDirectory>) -> bool {
+        false
+    }
+
+    /// Ends every connection that is open to a service that is no longer let through. Not from a frame.
+    fn end_unreached(&self) {}
 }
 
 /// A start failed because the connector's service wants the user to sign in.
@@ -1665,11 +1671,16 @@ impl ExtensionsHost {
         services.collect()
     }
 
-    /// Lets the connectors of the projects in `folders`, which the user has open, reach their services.
-    pub(super) fn show(&self, folders: BTreeSet<CanonicalDirectory>) {
-        if let Some(launcher) = &self.services.launcher {
-            launcher.show(folders);
-        }
+    /// Lets the connectors of the projects in `folders`, which the user has open, reach their services. Returns
+    /// whether those of another project no longer do.
+    pub(super) fn show(&self, folders: BTreeSet<CanonicalDirectory>) -> bool {
+        self.services.launcher.as_ref().is_some_and(|launcher| launcher.show(folders))
+    }
+
+    /// Ends what is open to the services of connectors that no longer reach them, without the ledger.
+    pub(super) fn end_unreached(&self) -> impl FnOnce() + Send + use<> {
+        let launcher = self.services.launcher.clone();
+        move || launcher.iter().for_each(|launcher| launcher.end_unreached())
     }
 
     /// Notes which connectors are on now that were not before, and the other way round. Of one that turned more

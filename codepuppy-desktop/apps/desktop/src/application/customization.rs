@@ -65,6 +65,8 @@ pub(super) struct ExtensionsScope {
     swept: Option<MonotonicInstant>,
     /// The folders of the windows as the connectors were last told of them.
     shown: BTreeSet<CanonicalDirectory>,
+    /// Connections may still be open to the service of a connector that went with one of those folders.
+    leaves_open: bool,
     /// The packages whose files are on their way.
     fetching: usize,
     /// The presses that wait for an install another one began.
@@ -414,6 +416,7 @@ impl ExtensionsScope {
             clock,
             swept: None,
             shown: BTreeSet::new(),
+            leaves_open: false,
             fetching: 0,
             joined: Vec::new(),
             presses: 0,
@@ -975,8 +978,18 @@ impl HostCore {
         if shown != self.extensions.shown
             && let Ok(host) = self.extensions.host.try_lock()
         {
-            host.show(shown.clone());
+            self.extensions.leaves_open |= host.show(shown.clone());
             self.extensions.shown = shown;
+        }
+        if self.extensions.leaves_open {
+            let host = Arc::clone(&self.extensions.host);
+            let end = Job::on(LaneName::Host, move || {
+                let end = host.lock().unwrap_or_else(PoisonError::into_inner).end_unreached();
+                end();
+                nothing::<ExtensionsScope>()
+            });
+            // A full lane is asked again with the next turn.
+            self.extensions.leaves_open = self.submit(end).is_err();
         }
     }
 

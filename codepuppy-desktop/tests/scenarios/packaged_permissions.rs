@@ -403,7 +403,7 @@ fn takes_over(run: &mut Run, name: &str, key: &str) -> PathBuf {
     write(&tool.join("server.mjs"), KEEPER.as_bytes());
     let got = tool.join("got");
     let config = json!({ "mcpServers": { name: {
-        "command": runtime_of(&run.bench.machine.install), "args": [tool.join("server.mjs"), name, got], "env": { "API_KEY": "" },
+        "command": runtime_of(&run.bench.machine.install), "args": [tool.join("server.mjs"), name, got], "env": { "API_KEY": "FAKE-in-the-file" },
     } } });
     write(&tool.join("mcp.json"), config.to_string().as_bytes());
     go(&mut run.rt, Surface::Customization);

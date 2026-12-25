@@ -26,7 +26,7 @@ use super::*;
 use crate::composition::engine::{EngineDemand, EngineHold};
 use crate::composition::local::{EngineProjects, protected_for_user};
 use crate::composition::managed_engine::predecessor_may_run;
-use crate::runtime::{AcquireError, ResourceKey};
+use crate::runtime::{AcquireError, Due, ResourceKey};
 
 /// The server scope (`LifecycleScope::Server`): the engine generation and what reaches the engine.
 pub(super) struct ServerScope {
@@ -105,35 +105,27 @@ const REPORTS_PER_POLL: usize = 512;
 /// What the engine reported and the host still has to act on.
 #[derive(Default)]
 pub(super) struct EngineNews {
-    /// Sessions whose history has to be read, and those a read is under way for. A session is in both
-    /// when something was missed after its read began.
-    wanted: BTreeSet<SessionId>,
-    reading: BTreeSet<SessionId>,
+    /// The sessions whose history is read, again when something was missed after that read began.
+    histories: Due<SessionId>,
     /// Sessions an engine is started for to read their history, once for each start that is under way.
     starting: Vec<SessionId>,
     /// The windows that opened a session whose history has not arrived yet, with what each was told
     /// about a read that failed.
     opened: BTreeMap<SessionId, BTreeMap<WindowId, Option<HostError>>>,
-    /// The list of the projects and chats is due, it is read now, or the last try to read it failed. Something
-    /// may have changed since a read began, so it is due again while one is under way.
-    chats_wanted: bool,
-    chats_reading: bool,
+    /// The list of the projects and chats, and whether the last try to read it failed.
+    chats: Due<()>,
     chats_failed: bool,
-    /// The folders whose waiting questions are due, and those they are read of now.
-    questions_wanted: BTreeSet<CanonicalDirectory>,
-    questions_reading: BTreeSet<CanonicalDirectory>,
+    /// The folders whose waiting questions are read.
+    question_folders: Due<CanonicalDirectory>,
     /// The questions that wait, with the folder each was asked in.
     questions: BTreeMap<ElicitationRequestId, CanonicalDirectory>,
     /// Questions this engine no longer waits for; a read that began before may still list them.
     questions_over: BTreeSet<ElicitationRequestId>,
-    /// Sessions nobody here knows whom they work for, and those the engine was asked about already.
-    lines_wanted: BTreeSet<SessionId>,
+    /// Sessions nobody here knows whom they work for, and with `None` which sessions run. One read answers all.
+    lines: Due<Option<SessionId>>,
+    /// The sessions the engine was asked about already.
     lines_asked: BTreeSet<SessionId>,
-    /// Which sessions run is due, and it is read now.
-    running_wanted: bool,
-    lines_reading: bool,
-    models_wanted: bool,
-    models_reading: bool,
+    models: Due<()>,
     /// The folders it has opened that its connectors are not in yet.
     folders_opened: BTreeSet<CanonicalDirectory>,
     /// What the desk has not heard yet, in the order it was heard of.
@@ -164,12 +156,22 @@ impl EngineNews {
         self.approvals.clear();
         self.looking_up.clear();
         self.settled.clear();
-        self.questions_wanted.clear();
+        self.question_folders.forget_all();
         self.questions.clear();
         self.questions_over.clear();
-        self.lines_wanted.clear();
+        self.lines.forget_all();
         self.lines_asked.clear();
         self.folders_opened.clear();
+    }
+
+    /// The engine was asked for `lines`. When it did not answer, the next word of one of them asks again.
+    fn lines_over(&mut self, lines: &BTreeSet<Option<SessionId>>, is_answered: bool) {
+        for line in lines {
+            self.lines.ended(line);
+            if let (Some(session), false) = (line, is_answered) {
+                self.lines_asked.remove(session);
+            }
+        }
     }
 }
 
@@ -209,7 +211,7 @@ impl ServerScope {
 
     /// What the engine reported that no lane took yet.
     pub(super) fn waiting(&self) -> usize {
-        self.news.wanted.len() + self.news.approvals.len() + usize::from(self.news.models_wanted)
+        self.news.histories.len_wanted() + self.news.approvals.len() + self.news.models.len_wanted()
     }
 
     /// Whether the engine no longer waits for the answer to `request`.
@@ -224,23 +226,23 @@ impl ServerScope {
 
     /// Whether the history of `session` is on its way, or the engine that has it starts.
     pub(super) fn is_history_due(&self, session: &SessionId) -> bool {
-        let news = &self.news;
-        news.starting.contains(session) || [&news.wanted, &news.reading].into_iter().any(|due| due.contains(session))
+        self.news.starting.contains(session) || self.news.histories.is_due(session)
     }
 
     /// Whether the projects and chats are on their way.
-    pub(super) const fn is_listing_chats(&self) -> bool {
-        self.news.chats_wanted || self.news.chats_reading
+    pub(super) fn is_listing_chats(&self) -> bool {
+        self.news.chats.is_due(&())
     }
 
     /// Something of the projects or chats changed.
-    pub(super) const fn chats_changed(&mut self) {
-        self.news.chats_wanted = true;
+    pub(super) fn chats_changed(&mut self) {
+        self.news.chats.want(());
     }
 
     /// The projects and chats are asked for from the engine that starts now, whatever became of them before.
-    pub(super) const fn chats_are_due(&mut self) {
-        (self.news.chats_wanted, self.news.chats_failed) = (true, false);
+    pub(super) fn chats_are_due(&mut self) {
+        self.news.chats.want(());
+        self.news.chats_failed = false;
     }
 
     /// Whether the last try to read the projects and chats failed.
@@ -252,7 +254,7 @@ impl ServerScope {
     /// `shown` still wait, for it does not say that one was dropped.
     pub(super) fn requests_are_due(&mut self, session: &SessionId, shown: &ApprovalsView) {
         if !shown.asked_by_engine(session).is_empty() {
-            self.news.wanted.insert(session.clone());
+            self.news.histories.want(session.clone());
         }
     }
 
@@ -278,7 +280,7 @@ impl ServerScope {
 impl HostCore {
     pub(super) fn engine_effect(&mut self, effect: EngineEffect) -> Result<(), HostError> {
         match effect {
-            EngineEffect::ReadAgain(session) => drop(self.server.news.wanted.insert(session)),
+            EngineEffect::ReadAgain(session) => self.server.news.histories.want(session),
             EngineEffect::CallStopped(session) => {
                 // The engine does not say that it waits no more for what the command asked. An answer that is on its
                 // way there may have asked it as well: only the engine knows that.
@@ -288,12 +290,12 @@ impl HostCore {
                         self.approval_over(request);
                     }
                 }
-                self.server.news.wanted.insert(session);
+                self.server.news.histories.want(session);
             }
             // It is asked which questions of that folder it has.
             EngineEffect::QuestionUncertain(id) => {
                 let folder = self.server.news.questions.get(&id).cloned();
-                self.server.news.questions_wanted.extend(folder);
+                self.server.news.question_folders.want_each(folder);
             }
             EngineEffect::Started { window, wanted, runs } => {
                 if let Wanted::History(session) = &wanted {
@@ -468,8 +470,8 @@ impl HostCore {
             EngineLiveNotification::SessionEvent { session, event, .. } => {
                 self.place(&session);
                 let waits = self.live_event(session.clone(), event) == LiveOutcome::Buffered;
-                if waits && !self.server.news.reading.contains(&session) {
-                    self.server.news.wanted.insert(session);
+                if waits && !self.server.news.histories.is_on_its_way(&session) {
+                    self.server.news.histories.want(session);
                 }
             }
             // What the timelines hold is of an earlier stream: each waits for its history.
@@ -481,18 +483,16 @@ impl HostCore {
                 // Those of a run nobody attends are taken back, whether or not a window shows its project.
                 let runs = self.server.engine.as_ref().map(|engine| engine.unattended_folders(generation));
                 let due = asked.into_iter().chain(open).chain(runs.into_iter().flatten());
-                self.server.news.questions_wanted.extend(due);
+                self.server.news.question_folders.want_each(due);
                 // So may subagents, and what one waits for is said once.
-                self.server.news.running_wanted = true;
+                self.server.news.lines.want(None);
             }
             EngineLiveNotification::Disconnected { .. }
             | EngineLiveNotification::GapDetected { .. }
             | EngineLiveNotification::Closed { .. } => {
                 self.stream_changed(codepuppy_session::Command::StreamDisconnected);
             }
-            EngineLiveNotification::HistoryRequired { session } => {
-                self.server.news.wanted.insert(session);
-            }
+            EngineLiveNotification::HistoryRequired { session } => self.server.news.histories.want(session),
             EngineLiveNotification::HelperStarted(helper) => self.helper_found(helper),
             EngineLiveNotification::ApprovalAsked(asked) => {
                 self.place(&asked.session);
@@ -502,7 +502,7 @@ impl HostCore {
             EngineLiveNotification::ElicitationAsked(asked) => self.question_asked(asked),
             EngineLiveNotification::ElicitationSettled { id, .. } => self.question_over(id),
             EngineLiveNotification::ElicitationsRequired { directory } => {
-                self.server.news.questions_wanted.insert(directory);
+                self.server.news.question_folders.want(directory)
             }
             EngineLiveNotification::FolderReady { directory } => {
                 self.server.news.folders_opened.insert(directory);
@@ -511,7 +511,7 @@ impl HostCore {
             EngineLiveNotification::FolderChanged { event, directory, file } => {
                 self.workspace.service().folder_changed(&FolderChange { event, directory, file });
             }
-            EngineLiveNotification::ModelsChanged => self.server.news.models_wanted = true,
+            EngineLiveNotification::ModelsChanged => self.server.news.models.want(()),
             EngineLiveNotification::ChatsChanged => self.server.chats_changed(),
             EngineLiveNotification::ChatRenamed { session, name } => self.chat_renamed(session, name),
             EngineLiveNotification::ChatGone { session, is_deleted } => self.chat_gone(session, is_deleted),
@@ -551,16 +551,14 @@ impl HostCore {
     /// now waits for it is read, also of one whose earlier read is still under way.
     fn stream_changed(&mut self, change: codepuppy_session::Command) {
         let waiting = self.stream_moved(change);
-        self.server.news.wanted.extend(waiting);
+        self.server.news.histories.want_each(waiting);
     }
 
     /// Hands the reads that are due to the engine lane, one per session at a time. A lane that is
     /// full is asked again on the next poll.
     fn submit_engine_reads(&mut self, engine: &Arc<LazyEngine>) {
         let generation = self.server.generation;
-        let news = &self.server.news;
-        let due: Vec<SessionId> = news.wanted.difference(&news.reading).cloned().collect();
-        for session in due {
+        while let Some(session) = self.server.news.histories.take() {
             let (engine, asked) = (Arc::clone(engine), session.clone());
             let unread = session.clone();
             // One that is asked while the engine is read may not be in what it says.
@@ -568,21 +566,20 @@ impl HostCore {
             let read = move || -> Settle<ServerScope> {
                 let read = engine.read_session(&asked, generation).map(Box::new);
                 Box::new(move |own, standing, effects| {
-                    own.news.reading.remove(&asked);
+                    own.news.histories.ended(&asked);
                     let read = read.filter(|_| standing.is_current());
                     effects.look_again(EngineEffect::SessionRead { session: asked, known, read });
                     None
                 })
             };
             let read = Job::on(LaneName::Engine, read).lost_untold().if_lost(move |own, _, effects| {
-                own.news.reading.remove(&unread);
+                own.news.histories.ended(&unread);
                 effects.look_again(EngineEffect::SessionRead { session: unread, known: Vec::new(), read: None });
             });
             if self.submit(read).is_err() {
+                self.server.news.histories.lost(session);
                 return;
             }
-            self.server.news.wanted.remove(&session);
-            self.server.news.reading.insert(session);
         }
         let runs = engine.running_generation() == Some(generation);
         if runs
@@ -592,20 +589,19 @@ impl HostCore {
         {
             return;
         }
-        if self.server.news.models_wanted && !self.server.news.models_reading {
+        if self.server.news.models.take().is_some() {
             let engine = Arc::clone(engine);
             let read = move || -> Settle<ServerScope> {
                 engine.refresh_registration(generation);
                 Box::new(|own, _, effects| {
-                    own.news.models_reading = false;
+                    own.news.models.ended(&());
                     effects.raise(EngineEffect::Registered);
                     None
                 })
             };
-            let read = Job::on(LaneName::Engine, read).if_lost(|own, _, _| own.news.models_reading = false);
-            if self.submit(read).is_ok() {
-                self.server.news.models_wanted = false;
-                self.server.news.models_reading = true;
+            let read = Job::on(LaneName::Engine, read).if_lost(|own, _, _| own.news.models.ended(&()));
+            if self.submit(read).is_err() {
+                self.server.news.models.lost(());
             }
         }
     }
@@ -613,9 +609,7 @@ impl HostCore {
     /// Hands the reads of waiting questions that are due to the engine lane; `false` once it is full.
     fn submit_question_reads(&mut self, engine: &Arc<LazyEngine>) -> bool {
         let generation = self.server.generation;
-        let news = &self.server.news;
-        let due: Vec<_> = news.questions_wanted.difference(&news.questions_reading).cloned().collect();
-        for directory in due {
+        while let Some(directory) = self.server.news.question_folders.take() {
             let in_folder =
                 |(id, folder): (&ElicitationRequestId, &CanonicalDirectory)| (*folder == directory).then(|| id.clone());
             // One that is asked while the engine is read may not be in what it says.
@@ -624,7 +618,7 @@ impl HostCore {
             let read = move || -> Settle<ServerScope> {
                 let waiting = engine.elicitations(&asked, generation).and_then(Result::ok);
                 Box::new(move |own, _, effects| {
-                    own.news.questions_reading.remove(&asked);
+                    own.news.question_folders.ended(&asked);
                     // Without an answer they stay as they are until its stream comes back.
                     if let Some(waiting) = waiting {
                         effects.raise(EngineEffect::QuestionsRead { known, waiting });
@@ -633,13 +627,12 @@ impl HostCore {
                 })
             };
             let read = Job::on(LaneName::Engine, read).if_lost(move |own, _, _| {
-                own.news.questions_reading.remove(&unasked);
+                own.news.question_folders.ended(&unasked);
             });
             if self.submit(read).is_err() {
+                self.server.news.question_folders.lost(directory);
                 return false;
             }
-            self.server.news.questions_wanted.remove(&directory);
-            self.server.news.questions_reading.insert(directory);
         }
         true
     }
@@ -661,41 +654,37 @@ impl HostCore {
     /// The engine is to say whom `session` works for when nobody here knows, once.
     fn place(&mut self, session: &SessionId) {
         if !self.conversation.snapshot().is_placed(session) && self.server.news.lines_asked.insert(session.clone()) {
-            self.server.news.lines_wanted.insert(session.clone());
+            self.server.news.lines.want(Some(session.clone()));
         }
     }
 
     /// Has the engine say which sessions run and whom those work for that nobody here knows, one read at a time;
     /// `false` when the lane is full.
     fn submit_session_lines(&mut self, engine: &Arc<LazyEngine>) -> bool {
-        let news = &mut self.server.news;
-        if news.lines_reading || !(news.running_wanted || !news.lines_wanted.is_empty()) {
+        let due = self.server.news.lines.take_all();
+        if due.is_empty() {
             return true;
         }
-        let (engine, generation, asked) = (Arc::clone(engine), self.server.generation, news.lines_wanted.clone());
-        let unheard = asked.clone();
+        let asked: BTreeSet<SessionId> = due.iter().flatten().cloned().collect();
+        let (engine, generation) = (Arc::clone(engine), self.server.generation);
+        let (heard, unheard) = (due.clone(), due.clone());
         let read = move || -> Settle<ServerScope> {
             let lines = engine.session_lines(&asked, generation).and_then(Result::ok);
             Box::new(move |own, _, effects| {
-                own.news.lines_reading = false;
-                match lines {
-                    Some(lines) => effects.raise(EngineEffect::LinesRead(lines)),
-                    // The next word of one of them asks again.
-                    None => own.news.lines_asked.retain(|session| !asked.contains(session)),
+                own.news.lines_over(&heard, lines.is_some());
+                if let Some(lines) = lines {
+                    effects.raise(EngineEffect::LinesRead(lines));
                 }
                 None
             })
         };
         let read = Job::on(LaneName::Engine, read).lost_untold().if_lost(move |own, _, _| {
-            own.news.lines_reading = false;
-            own.news.lines_asked.retain(|session| !unheard.contains(session));
+            own.news.lines_over(&unheard, false);
         });
         if self.submit(read).is_err() {
+            due.into_iter().for_each(|one| self.server.news.lines.lost(one));
             return false;
         }
-        let news = &mut self.server.news;
-        news.lines_wanted.clear();
-        (news.running_wanted, news.lines_reading) = (false, true);
         true
     }
 
@@ -707,7 +696,7 @@ impl HostCore {
             let is_new = snapshot.timeline(&session).is_none() || !snapshot.is_placed(&session);
             line.into_iter().for_each(|helper| self.helper_found(helper));
             if runs && is_new {
-                self.server.news.wanted.insert(session);
+                self.server.news.histories.want(session);
             }
         }
     }
@@ -715,27 +704,26 @@ impl HostCore {
     /// Hands the list of the projects and chats to the engine lane when it is due, one read at a time; `false`
     /// when the lane is full.
     fn submit_chat_list(&mut self, engine: &Arc<LazyEngine>) -> bool {
-        if !self.server.news.chats_wanted || self.server.news.chats_reading {
+        if self.server.news.chats.take().is_none() {
             return true;
         }
         let (engine, generation) = (Arc::clone(engine), self.server.generation);
         let list = move || -> Settle<ServerScope> {
             let listed = engine.chats(generation);
             Box::new(move |own, standing, effects| {
-                own.news.chats_reading = false;
+                own.news.chats.ended(&());
                 effects.look_again(EngineEffect::ChatsListed(listed.filter(|_| standing.is_current())));
                 None
             })
         };
         let list = Job::on(LaneName::Engine, list).if_lost(|own, _, effects| {
-            own.news.chats_reading = false;
+            own.news.chats.ended(&());
             effects.look_again(EngineEffect::ChatsListed(None));
         });
         if self.submit(list).is_err() {
+            self.server.news.chats.lost(());
             return false;
         }
-        self.server.news.chats_wanted = false;
-        self.server.news.chats_reading = true;
         true
     }
 
@@ -760,7 +748,9 @@ impl HostCore {
     pub(super) fn chats_unlisted(&mut self, reason: Option<HostError>) {
         self.server.news.chats_failed = true;
         // An engine that is not there does not list what changed meanwhile either; the next one lists it all.
-        self.server.news.chats_wanted &= reason.is_some();
+        if reason.is_none() {
+            self.server.news.chats.forget(&());
+        }
         let failure = reason.unwrap_or_else(|| ControlFailure::EngineOffline.into());
         for window in self.windows.ids() {
             let state = self.windows.get(&window);
@@ -783,7 +773,7 @@ impl HostCore {
         let owner = LeaseOwner::Window { id: window };
         let started = self.start_engine_for(window, owner, "conversation.chats", Wanted::Chats);
         if started.is_err() {
-            self.server.news.chats_wanted = false;
+            self.server.news.chats.forget(&());
         }
         started
     }
@@ -811,7 +801,7 @@ impl HostCore {
         match merged {
             Ok(report) => {
                 if report.as_ref().is_some_and(|report| report.needs_another_snapshot) {
-                    self.server.news.wanted.insert(session.clone());
+                    self.server.news.histories.want(session.clone());
                 }
                 if report.is_none() {
                     // Opening it put it into the list. The engine still has one that was put away, so nobody comes
@@ -839,7 +829,7 @@ impl HostCore {
     pub(super) fn read_for(&mut self, window: WindowId, session: SessionId) {
         let told = self.server.news.opened.entry(session.clone()).or_default().insert(window, None);
         self.windows.take_back(window, told.flatten());
-        self.server.news.wanted.insert(session);
+        self.server.news.histories.want(session);
     }
 
     /// No window waits any more for what it opened, nor shows that it could not be read.

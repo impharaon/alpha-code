@@ -816,7 +816,7 @@ mod tests {
             let wallets = self.wallets();
             assert_eq!(wallets.len(), 1, "{wallets:?}");
             let partition = self.partitions().join(&wallets[0]);
-            codepuppy_platform::filesystem::read_folder(&partition, 16, 64 * 1024).unwrap()
+            codepuppy_platform::filesystem::read_folder(&partition, 16, 64 * 1024).unwrap().files
         }
     }
 
@@ -1111,7 +1111,7 @@ mod tests {
         let root = Root::new();
         let desktop = Desktop::on(&root);
         let place = root.partitions().join("bills.csv");
-        let there = || codepuppy_platform::filesystem::read_folder(&root.partitions(), 4, 64).unwrap();
+        let there = || codepuppy_platform::filesystem::read_folder(&root.partitions(), 4, 64).unwrap().files;
         let only = |text: &str| BTreeMap::from([("bills.csv".to_owned(), text.as_bytes().to_vec())]);
         let busy = desktop.host.core.borrow_mut().hold_lane(LaneName::Folder);
         desktop.host.save_text(desktop.window, place.clone(), "ours".to_owned());

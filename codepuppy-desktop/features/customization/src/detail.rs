@@ -165,6 +165,9 @@ pub(crate) fn package(props: &ViewProps) -> Option<Vec<Node>> {
     if package.is_withdrawn {
         children.push(InlineNotice::new("customization/detail-gone", Tone::Warning, Message::CustomizationGone).into());
     }
+    if package.status == RuntimeStatus::NotLoaded {
+        children.push(prompt::not_loaded());
+    }
     if package.status == RuntimeStatus::NeedsProjectTrust && props.project_trust.is_some() {
         children.push(prompt::project_trust());
     }

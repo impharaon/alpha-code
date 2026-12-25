@@ -1091,6 +1091,10 @@ messages! {
     CustomizationViewNamed = "customization.view.named" { zh: "查看 {}", en: "Show {}" }
     CustomizationInstalling = "customization.installing" { zh: "正在安装", en: "Installing" }
     CustomizationUpdateTo = "customization.update-to" { zh: "更新到 {}", en: "Update to {}" }
+    CustomizationNotLoaded = "customization.not-loaded" {
+        zh: "引擎没能重新载入，还在用原来的内容。发下一条消息时会换一个新的引擎。",
+        en: "The engine could not reload and still uses what was there before. Your next message starts a new one."
+    }
     CustomizationTurnOn = "customization.turn-on" { zh: "开启", en: "Turn on" }
     CustomizationManage = "customization.manage" { zh: "管理", en: "Manage" }
     CustomizationRemove = "customization.remove" { zh: "移除", en: "Remove" }
@@ -1276,6 +1280,7 @@ messages! {
     CustomizationFromFolder = "customization.from-folder" { zh: "本地文件夹", en: "A folder on this computer" }
     CustomizationWordOff = "customization.word.off" { zh: "已关闭", en: "Off" }
     CustomizationWordApplies = "customization.word.applies" { zh: "正在生效", en: "Applying" }
+    CustomizationWordNotLoaded = "customization.word.not-loaded" { zh: "上次未能生效", en: "Didn't take effect last time" }
     CustomizationWordSignIn = "customization.word.sign-in" { zh: "需要登录", en: "Sign in needed" }
     CustomizationWordConfirm = "customization.word.confirm" { zh: "需要确认", en: "Needs your approval" }
     CustomizationWordCrashed = "customization.word.crashed" { zh: "启动异常", en: "Failed to start" }

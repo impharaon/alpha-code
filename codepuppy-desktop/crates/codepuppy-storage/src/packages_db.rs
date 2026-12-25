@@ -10,6 +10,7 @@
 
 mod records;
 mod schema;
+mod skills;
 mod snapshot;
 #[cfg(test)]
 mod tests;
@@ -957,13 +958,14 @@ impl PackagesDb {
         })
     }
 
-    /// Turns the component `entry` of a package on or off, and the package on with it. Host code follows its
-    /// consent and its crashes: it goes on here only with both in order.
+    /// Turns the component `entry` of a package on or off, and the package as `package_enabled` says. Host code
+    /// follows its consent and its crashes: it goes on here only with both in order.
     pub fn set_component_enabled_tx(
         &self,
         package: &PackageKey,
         entry: &str,
         enabled: bool,
+        package_enabled: bool,
         at: UtcTimestamp,
     ) -> Result<CommittedTx, PackagesDbError> {
         self.commit_with_projection(TxOp::SetState, AfterCommit::SNAPSHOT_ONLY, at, |transaction| {
@@ -978,11 +980,9 @@ impl PackagesDb {
             if changed == 0 {
                 return Err(PackagesDbError::NotInstalled);
             }
-            if enabled {
-                let state = DesiredState::Enabled.column();
-                let set = "UPDATE packages SET desired_state = ?2, updated_at = ?3 WHERE pkg = ?1";
-                transaction.execute(set, params![pkg, state, iso_utc(at)])?;
-            }
+            let state = DesiredState::from_enabled(package_enabled).column();
+            let set = "UPDATE packages SET desired_state = ?2, updated_at = ?3 WHERE pkg = ?1 AND desired_state <> ?2";
+            transaction.execute(set, params![pkg, state, iso_utc(at)])?;
             Ok(())
         })
     }
@@ -1523,9 +1523,10 @@ impl codepuppy_extensions::Ports for PackagesDb {
         scope: &InstallScope,
         entry: &str,
         enabled: bool,
+        package_enabled: bool,
     ) -> Result<(), MutationFailure<StorageFailure>> {
         let package = PackageKey { id: id.clone(), scope: scope.clone() };
-        self.set_component_enabled_tx(&package, entry, enabled, now())
+        self.set_component_enabled_tx(&package, entry, enabled, package_enabled, now())
             .map(|_owed| ())
             .map_err(|error| MutationFailure::definite(error.storage_failure()))
     }

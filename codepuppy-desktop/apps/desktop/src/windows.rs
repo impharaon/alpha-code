@@ -16,6 +16,7 @@ use codepuppy_session::DraftKey;
 use codepuppy_session::composer::Offer;
 use codepuppy_ui::{Column, Columns, DesktopTheme, Locale, Node, ThemeChoice};
 use codepuppy_workspace::DeepLinkRoute;
+use feature_customization::{PageDialog, Shown};
 use feature_models::CustomProviderField;
 use feature_models::providers::PLATFORM_SEARCH_KEY;
 use feature_settings::ProblemView;
@@ -232,6 +233,8 @@ impl PageTextField {
 pub(crate) enum TextOwner {
     Question(ElicitationRequestId),
     Automation(AutomationId),
+    /// Of this dialog of the Customization Center, about what it shows there.
+    Dialog(Shown, PageDialog),
 }
 
 /// What the input method composes in a text field that is no draft and no setting.

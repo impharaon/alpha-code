@@ -32,7 +32,11 @@ impl HostCore {
             TextInput::Name | TextInput::Prompt => self.shown_automation(window).map(TextOwner::Automation),
             TextInput::Sentence => None,
         };
-        self.question_at(window, key).map(TextOwner::Question).or_else(automation)
+        let dialog = || {
+            let (shown, dialog) = self.windows.get(&window)?.parts.extensions().dialog_of(key)?;
+            Some(TextOwner::Dialog(shown.clone(), dialog))
+        };
+        self.question_at(window, key).map(TextOwner::Question).or_else(automation).or_else(dialog)
     }
 }
 
@@ -431,9 +435,11 @@ impl DesktopHost {
         match open.owner {
             Some(TextOwner::Question(asked)) => return core.type_answer(asked, open.field, &open.shown),
             Some(TextOwner::Automation(id)) => return core.finish_automation_text(window, id, open.field, &open.shown),
-            None => {}
+            // What was typed in a dialog went with it.
+            Some(TextOwner::Dialog(..)) if core.text_owner(window, open.field) != open.owner => return,
+            Some(TextOwner::Dialog(..)) | None => {}
         }
-        let option = core.option_text(window, open.field);
+        let option = core.kept_option_text(window, open.field);
         let automation = || core.kept_automation_text(window, open.field);
         let kept = || {
             let (field, text) = core.windows.get(&window)?.kept_text(open.field)?;

@@ -129,13 +129,14 @@ pub trait Ports: Send + Sync {
         enabled: bool,
     ) -> Result<(), MutationFailure<StorageFailure>>;
 
-    /// Switches the component `entry` of an installed package, and the package on with it.
+    /// Switches the component `entry` of an installed package, and the package as `package_enabled` says.
     fn commit_component_enabled(
         &self,
         id: &PackageId,
         scope: &InstallScope,
         entry: &str,
         enabled: bool,
+        package_enabled: bool,
     ) -> Result<(), MutationFailure<StorageFailure>>;
 }
 
@@ -154,8 +155,10 @@ pub fn apply_command(snapshot: &mut Snapshot, command: Command, ports: &dyn Port
         }
         Command::SetComponentEnabled { id, scope, entry, enabled } => {
             let package = snapshot.find(&id, &scope)?;
-            ports.commit_component_enabled(&id, &scope, &entry, enabled)?;
-            package.enabled |= enabled;
+            // A part that is switched on switches its package on.
+            let package_enabled = package.enabled || enabled;
+            ports.commit_component_enabled(&id, &scope, &entry, enabled, package_enabled)?;
+            package.enabled = package_enabled;
             Ok(())
         }
         Command::HostCodeSettled { .. } => Err(DomainError::HostCodeSupervised),
@@ -206,10 +209,11 @@ mod tests {
             id: &PackageId,
             scope: &InstallScope,
             entry: &str,
-            enabled: bool,
+            _: bool,
+            package_enabled: bool,
         ) -> Result<(), MutationFailure<StorageFailure>> {
             assert_eq!(entry, "skill:slides");
-            self.commit_enabled(id, scope, enabled)
+            self.commit_enabled(id, scope, package_enabled)
         }
     }
 
@@ -254,7 +258,7 @@ mod tests {
     }
 
     #[test]
-    fn a_component_is_switched_in_the_ledger_and_its_package_stays_as_it_is() {
+    fn a_component_is_switched_in_the_ledger_with_what_becomes_of_its_package() {
         let ledger = Ledger::answering(Ok(()));
         let mut snapshot = installed();
         let scope = project("prj_1");
@@ -262,12 +266,14 @@ mod tests {
             let (scope, entry) = (scope.clone(), String::from("skill:slides"));
             Command::SetComponentEnabled { id: id("codepuppy:office"), scope, entry, enabled }
         };
-        assert_eq!(apply_command(&mut snapshot, switch(false), &ledger), Ok(()));
-        assert_eq!(ledger.commits(), [(id("codepuppy:office"), project("prj_1"), false)]);
+        for (package, part, becomes) in [(true, false, true), (false, false, false), (false, true, true)] {
+            snapshot.installed[1].enabled = package;
+            assert_eq!(apply_command(&mut snapshot, switch(part), &ledger), Ok(()));
+            let told = ledger.commits().pop();
+            assert_eq!(told, Some((id("codepuppy:office"), project("prj_1"), becomes)), "{package} {part}");
+            assert_eq!(snapshot.installed[1].enabled, becomes, "one that goes on takes its package with it");
+        }
         assert_eq!(snapshot, installed());
-        snapshot.installed[1].enabled = false;
-        assert_eq!(apply_command(&mut snapshot, switch(true), &ledger), Ok(()));
-        assert_eq!(snapshot, installed(), "one that goes on takes its package with it");
     }
 
     #[test]

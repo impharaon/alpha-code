@@ -30,6 +30,8 @@ use crate::client::{
 use crate::sse::projector::EventProjector;
 use crate::sse::{EngineApproval, EngineElicitation, EngineEventStream, EngineSubscription};
 
+mod connector_calls;
+mod connector_tools;
 pub(crate) mod connectors;
 pub(crate) mod directories;
 mod files;
@@ -37,8 +39,10 @@ pub(crate) mod history;
 mod offers;
 mod records;
 
+pub use self::connector_calls::{CallEnd, ConnectorCall, ConnectorCalls};
+pub use self::connector_tools::ConnectorTool;
 pub use self::connectors::{
-    ConnectorSignIn, ConnectorState, ConnectorTimeouts, EngineConnector, LocalConnector, SignInState,
+    ConnectorSignIn, ConnectorState, ConnectorTimeouts, EngineConnector, LocalConnector, SignInRefusal, SignInState,
 };
 pub use self::directories::{DirectoryRefusal, DirectoryTranslator};
 pub use self::history::EngineReadError;

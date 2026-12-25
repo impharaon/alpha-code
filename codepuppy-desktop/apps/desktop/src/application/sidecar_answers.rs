@@ -422,6 +422,13 @@ impl SidecarAnswers {
         }
     }
 
+    /// An engine that runs could not load the packages as they were with `change`.
+    pub fn packages_not_loaded(&self, admitted: &AdmittedAnswer, change: u64) {
+        if self.extensions(admitted, |host| host.engine_failed(change)) == Some(true) {
+            self.notes.extensions.store(true, Ordering::SeqCst);
+        }
+    }
+
     /// The leave to answer a question that arrives now; `None` while the data root is cleared.
     pub fn admit(&self) -> Option<AdmittedAnswer> {
         self.gate.admit()

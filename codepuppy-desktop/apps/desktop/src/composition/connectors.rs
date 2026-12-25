@@ -28,7 +28,7 @@ use codepuppy_contracts::storage::RawReadOutcome;
 use codepuppy_engine::sidecar_wire::{CredentialRefEntry, CredentialUse};
 use codepuppy_engine::{
     ConnectorSignIn, ConnectorState, ConnectorTimeouts, EngineConnectionHandle, EngineConnector, EngineReadError,
-    ExchangeFailure, LocalConnector, NotSentReason, SignInState, prepare_engine_directory,
+    ExchangeFailure, LocalConnector, NotSentReason, SignInRefusal, SignInState, prepare_engine_directory,
 };
 use codepuppy_extensions::connection::{
     AuthorizationFailure, AuthorizationRequest, AuthorizedAccount, ConnectorAuthorizerPort,
@@ -152,8 +152,13 @@ fn counts(launch: &ConnectorLaunch, folder: &CanonicalDirectory, on: &[Connector
 }
 
 /// The connector of `launch` as a process that works in `folder`. `None` when it is none, or when
-/// something it needs was not entered or is not on this computer.
-fn process_of(launch: &ConnectorLaunch, folder: &CanonicalDirectory) -> Option<LocalConnector> {
+/// something it needs was not entered or is not on this computer. `variable` reads what it may have of the
+/// environment.
+fn process_of(
+    launch: &ConnectorLaunch,
+    folder: &CanonicalDirectory,
+    variable: &dyn Fn(&str) -> Option<String>,
+) -> Option<LocalConnector> {
     let ConnectorLaunch { package, connector, credentials, .. } = launch;
     let data = package.data_folder();
     let of = ProcessPackage {
@@ -173,7 +178,7 @@ fn process_of(launch: &ConnectorLaunch, folder: &CanonicalDirectory) -> Option<L
             .and_then(|versions| versions.get(&connector.entry_id))
             .map(String::as_str),
         credentials,
-        variable: &|name| std::env::var(name).ok(),
+        variable,
     };
     let LocalProcess { command, folder, environment, timeouts } =
         local_process(&launch.entry()?.entry, of, &around).ok()?;
@@ -359,7 +364,9 @@ impl EngineConnectors {
             engine.add_remote_connector(name, address, Some(folder))?;
         } else if is_remote(launch) {
             return Ok(());
-        } else if let Some(process) = process_of(launch, folder) {
+        } else if let Some(process) =
+            process_of(launch, folder, &|name| self.engine.variable_of(engine.generation(), name))
+        {
             if self.engine.has_a_folder_taken_back_in(engine.generation()) {
                 // It could still write there. The engine that follows is told of it.
                 return Err(EngineReadError::Unavailable(ExchangeFailure::NotSent(NotSentReason::Closed)));
@@ -607,7 +614,7 @@ impl EngineConnectors {
             match engine.sign_in_state(sign_in).map_err(unanswered)? {
                 SignInState::Pending => thread::sleep(SIGN_IN_POLL),
                 SignInState::Complete => return Ok(()),
-                SignInState::Failed => return Err(AuthorizationFailure::Refused),
+                SignInState::Failed(_) => return Err(AuthorizationFailure::Refused),
                 SignInState::Expired => break,
             }
         }
@@ -661,7 +668,10 @@ impl ConnectorSignIns for EngineConnectors {
         self.on_engine(|engine| {
             let found = self.to_sign_in(engine, &listing, &request.login.server_url).map_err(unanswered)?;
             let (connector, was_off_at) = found;
-            let sign_in = engine.start_sign_in(&connector).map_err(unanswered);
+            let sign_in = engine.start_sign_in(&connector).map_err(|refused| match refused {
+                SignInRefusal::Read(error) => unanswered(error),
+                SignInRefusal::NotBegun(_) => AuthorizationFailure::Refused,
+            });
             let ended = sign_in.and_then(|sign_in| {
                 let ended = self.wait_for_user(engine, &sign_in, turn);
                 if ended.is_err() {
@@ -754,8 +764,8 @@ impl ConnectorLauncher for EngineConnectorLauncher {
         left.unwrap_or_else(|| if is_gone() { Vec::new() } else { turned.to_vec() })
     }
 
-    fn load_packages(&self, builtin: serde_json::Map<String, serde_json::Value>) -> Option<u64> {
-        self.0.engine.load_packages(builtin)
+    fn load_packages(&self, builtin: serde_json::Map<String, serde_json::Value>, is_new: bool) -> Option<u64> {
+        self.0.engine.load_packages(builtin, is_new)
     }
 
     fn runs(&self, turn: &ConnectorTurn, folder: &CanonicalDirectory) -> bool {

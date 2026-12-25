@@ -160,6 +160,13 @@ impl EngineApproval {
         })
     }
 
+    /// Whether a shell is to run what this names: the engine asks for its own action, the gate of the extension
+    /// by the name of the tool.
+    pub fn is_of_a_shell(&self) -> bool {
+        self.action == "shell"
+            || matches!(self.tool(), Some((ToolOrigin::Builtin, tool)) if tool.as_str().ends_with(":shell"))
+    }
+
     fn gate(&self, field: &str) -> Option<&str> {
         self.metadata.get("policy")?.get(field)?.as_str()
     }

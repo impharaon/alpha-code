@@ -62,8 +62,6 @@ const UNOFFERED: Partial<Record<Area, string[]>> = {
   // The composer edits the draft both pages share, through the actions of the models page. A file is picked in the
   // dialog of the system instead of being named, and the past chats are listed in the side bar.
   conversation: ["EditDraft", "Attach", "ToggleChats"],
-  // The endpoint fields arrive together as `ApplyText`.
-  settings: ["SetEndpoint"],
 }
 /** The parts of the application crate a press, a key or an input method event runs through on the UI thread. */
 const FRAME_PATH = /\/src\/(?:shell|windows|commands|navigation)\.rs$|\/src\/(?:application|bindings)(?:\/|\.rs$)/

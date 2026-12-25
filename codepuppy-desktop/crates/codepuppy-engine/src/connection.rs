@@ -38,6 +38,7 @@ mod files;
 pub(crate) mod history;
 mod offers;
 mod records;
+mod user_files;
 
 pub use self::connector_calls::{CallEnd, ConnectorCall, ConnectorCalls};
 pub use self::connector_tools::ConnectorTool;

@@ -35,16 +35,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use candidate::*;
-use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, ScheduleSpec};
+use codepuppy_automation::{AutomationTask, CatchUpPolicy, ScheduleSpec};
 use codepuppy_contracts::entities::AutomationId;
 use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
 use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::session::ChangeSide;
 use codepuppy_contracts::system::SystemFailure;
-use codepuppy_desktop::bindings::dialog::{CLEAR_CONFIRM_KEY, CONFIRM_KEY};
+use codepuppy_desktop::bindings::dialog::CONFIRM_KEY;
 use codepuppy_desktop::bindings::gone::GONE_KEY;
 use codepuppy_desktop::bindings::palette::PALETTE;
 use codepuppy_desktop::bindings::problems::PROBLEMS_KEY;
+use codepuppy_desktop::bindings::project_trust::PROJECT_TRUST;
 use codepuppy_desktop::bindings::sidebar::NEW_KEY;
 use codepuppy_desktop::{DesktopHost, Surface, WALLET_SIZE, WindowShell};
 use codepuppy_storage::packages_db::DesiredState;
@@ -53,18 +54,20 @@ use codepuppy_ui::frame::ACCOUNT_KEY;
 use codepuppy_ui::host::{ElementInfo, Env, Key, Mods, Runtime, write_png};
 use codepuppy_ui::system::{LoginItemPort, LoginItemState};
 use codepuppy_ui::{Command, DiffPress, Locale, Message, diff_part_key, list_item_key};
+use codepuppy_workspace::ClearLevel;
 use entrypoints::*;
 use feature_automation::{FeatureAction as AutomationAction, TextInput};
 use feature_conversation::{COMPOSER, MODEL_BUTTON, MODELS, TIER_BUTTON, TIERS};
 use feature_customization::{BUILTIN_SAVE_KEY, BUILTIN_TEXT_KEY, SEARCH_KEY};
+use feature_settings::FeatureAction as SettingsAction;
 use feature_workspace::{MARKDOWN_KEY, TURN_COMMENT_KEY, TURN_KEY, WorkspaceTab};
 use production::CountingKeys;
 use serde_json::{Value, json};
 use support::*;
 
-/// `clear-credentials`, `clear-data` and `tooltip` are not among those of `shot.ts`: the released client asks the
-/// first two in a box of the system, which no page has.
-const PAGES: [&str; 74] = [
+/// `clear-credentials`, `clear-data`, `project-trust` and `tooltip` are not among those of `shot.ts`: the released
+/// client asks the first three in a box of the system, which no page has.
+const PAGES: [&str; 76] = [
     "home",
     "chat",
     "composer",
@@ -74,6 +77,7 @@ const PAGES: [&str; 74] = [
     "settings-appearance",
     "settings-notifications",
     "settings-keybinds",
+    "settings-memory",
     "settings-runtimes",
     "settings-diagnostics",
     "settings-problems",
@@ -138,6 +142,7 @@ const PAGES: [&str; 74] = [
     "block",
     "clear-credentials",
     "clear-data",
+    "project-trust",
     "tooltip",
 ];
 
@@ -151,11 +156,26 @@ const HAS: [(&str, Option<&str>, bool); 5] = [
     ("package:supabase", None, true),
 ];
 
+/// What the project of `project-trust` keeps beside its code.
+const PROJECT_SETTINGS: &str = r#"{
+  "mcp": { "github": { "type": "local", "command": ["npx"] }, "linear": { "type": "remote", "url": "https://l.test" } },
+  "agent": { "reviewer": { "permission": { "edit": "deny" }, "model": "test/m" } }
+}"#;
+
 /// The pages of the rail, beside a chat whose model changed two files.
 const RAIL_PAGES: [&str; 7] = ["files", "changes", "comments", "terminal", "preview", "code", "block"];
 
-/// The size of a new window of the released client.
-const SIZE: (f32, f32) = (1280.0, 800.0);
+/// The size of the window `page` is drawn in: that of a new one of the released client, or one as wide as
+/// `SHOT_WIDTH` says.
+fn size_of(page: &str) -> (f32, f32) {
+    chats::size_of(page).unwrap_or((asked_for("SHOT_WIDTH").unwrap_or(1280.0), 800.0))
+}
+
+/// What `scripts/native-pages/shot.ts` was given as `name`.
+fn asked_for<T: std::str::FromStr>(name: &str) -> Option<T> {
+    std::env::var(name).ok()?.parse().ok()
+}
+
 const SCALE: f32 = 2.0;
 
 const FLASH: &str = "DeepSeek V4 Flash";
@@ -254,7 +274,7 @@ fn main() {
     if !is_known || !["light", "dark"].contains(&look.as_str()) {
         return usage();
     }
-    let size = chats::size_of(page).unwrap_or(SIZE);
+    let size = size_of(page);
 
     let home = TempRoot::new("page", BuildChannel::Dev);
     std::fs::create_dir_all(home.path.join("data")).unwrap();
@@ -441,7 +461,8 @@ impl App<'_> {
         until_within(&mut self.rt, ENGINE_PATIENCE, what, done);
     }
 
-    /// The folder, the look, the account and the model of somebody who has used the application before.
+    /// The folder, the look, the font size, the account and the model of somebody who has used the application
+    /// before. For the page with a problem the platform never told its models.
     fn begins(&mut self, dark: bool, page: &str) {
         fill(&mut self.rt, "workspace/folder-input", self.machine.world.directory().as_str());
         self.press("workspace/open-folder");
@@ -450,6 +471,11 @@ impl App<'_> {
         self.press("settings/tab-appearance");
         self.press(if dark { "settings/theme#1" } else { "settings/theme#0" });
         self.press("settings/tab-general");
+        if let Some(font) = asked_for("SHOT_FONT") {
+            self.host().settings_action(id_of(&self.rt), SettingsAction::SetFontSize(font)).unwrap();
+            self.host().flush_settings();
+            refresh(&mut self.rt);
+        }
         go(&mut self.rt, Surface::Account);
         sign_in(&self.machine.world, &mut self.rt, "account/sign-in", "acct_screen");
         if ["models-failed", "settings-problems"].contains(&page) {
@@ -478,6 +504,13 @@ impl App<'_> {
                 self.until("the card", |rt| element(rt, &card("allow-once")).is_some());
             }
             "chat" => self.chats(),
+            "project-trust" => {
+                let own = Path::new(self.machine.world.directory().as_str()).join(".codepuppy");
+                write(&own.join("codepuppy.jsonc"), PROJECT_SETTINGS.as_bytes());
+                write(&own.join("plugins/sync.js"), b"export default {}\n");
+                self.chats();
+                self.until("the question", |rt| element(rt, PROJECT_TRUST).is_some());
+            }
             "composer" => {
                 self.chats();
                 compose(&mut self.rt, COMPOSER, "ba san jian shi", &WRITTEN.join("\n"));
@@ -490,6 +523,7 @@ impl App<'_> {
             "settings-appearance"
             | "settings-notifications"
             | "settings-keybinds"
+            | "settings-memory"
             | "settings-runtimes"
             | "settings-diagnostics" => {
                 go(&mut self.rt, Surface::Settings);
@@ -588,9 +622,9 @@ impl App<'_> {
             "gone" => self.goes_back_to_a_deleted_chat(),
             "clear-credentials" | "clear-data" => {
                 go(&mut self.rt, Surface::Settings);
-                self.press(&format!("settings/{page}"));
-                self.until("the question", |rt| element(rt, CLEAR_CONFIRM_KEY).is_some());
-                self.until("how much it is", |rt| page == "clear-credentials" || says(rt, "将删除约"));
+                let is_all = page == "clear-data";
+                ask_to_clear(&mut self.rt, if is_all { ClearLevel::Data } else { ClearLevel::Credentials });
+                self.until("how much it is", |rt| !is_all || says(rt, "将删除约"));
             }
             "tooltip" => {
                 let (x, y) = self.rt.find(Surface::Conversation.tab_key()).unwrap();
@@ -869,11 +903,9 @@ impl App<'_> {
             prompt: name.to_owned(),
             enabled,
             schedule,
-            overlap: OverlapPolicy::Skip,
             catch_up: CatchUpPolicy::SkipMissed,
             anchor: self.machine.world.clock.now_utc(),
             next_due: None,
-            queued: None,
         };
         // It stays in the folder it was made in.
         let daily = task(made.id.as_str(), DAILY, true, made.schedule);

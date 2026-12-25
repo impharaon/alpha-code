@@ -784,7 +784,8 @@ impl HostCore {
         self.edit_provider_key(edit, codepuppy_account::Command::RemoveByokKey { provider })
     }
 
-    /// Hands `command`, the change `edit` makes to the key table, to the account lane.
+    /// Hands `command`, the change `edit` makes to the key table, to the account lane. It is one of the account that
+    /// was there as it was asked for, and comes to nothing once that has gone.
     fn edit_provider_key(&mut self, edit: KeyEdit, command: codepuppy_account::Command) -> Result<(), HostError> {
         let service = self.account.service().cloned().ok_or(HostError::AccountUnavailable)?;
         let (window, unheard) = (edit.window, edit.clone());
@@ -798,7 +799,7 @@ impl HostCore {
         let store = Job::on(LaneName::Account, store).asked_in(window).if_lost(move |_, _, effects| {
             effects.look_again(ModelsEffect::KeyEdited { edit: unheard, stored: Err(HostError::Interrupted) });
         });
-        Ok(self.submit(store)?)
+        Ok(self.submit(store.for_its_account())?)
     }
 
     /// The key table was changed, or not. From here on the pages, the checks before a send and the engine
@@ -1361,7 +1362,7 @@ impl HostCore {
 }
 
 /// The model of new chats `settings` have.
-fn saved_default(settings: &SettingsSnapshot) -> SavedDefault {
+pub(super) fn saved_default(settings: &SettingsSnapshot) -> SavedDefault {
     settings.ui.as_ref().and_then(|ui| codepuppy_models::saved_default(&ui.value.models))
 }
 

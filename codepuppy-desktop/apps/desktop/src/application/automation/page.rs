@@ -6,15 +6,16 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use codepuppy_automation::{
-    AutomationTask, CatchUpPolicy, OverlapPolicy, Plan, SaidTime, ScheduleSpec, TaskEdit, TaskOptions, limits,
-    read_schedule,
+    AutomationTask, CatchUpPolicy, Plan, SaidTime, ScheduleSpec, TaskEdit, TaskOptions, limits, read_schedule,
 };
 use codepuppy_contracts::entities::{AutomationId, StagedPromptRef};
 use codepuppy_contracts::system::SystemFailure;
 use codepuppy_ui::ChoiceLabel;
 use feature_automation::{DetailTab, PlanPart, Row, Setting, TaskFilter, TextInput};
 
+use super::changes::{Making, Wish};
 use super::*;
+use crate::application::models::saved_default;
 use crate::windows::PageTextField;
 
 /// How long a row says that it was saved.
@@ -78,23 +79,23 @@ impl Change {
         }
     }
 
-    /// Adds it to `edit`. Where the automation runs is not of the task.
-    pub(super) fn add_to(&self, edit: &mut TaskEdit) {
-        match self.clone() {
-            Self::When(plan) => edit.schedule = plan.schedule(),
-            Self::InCloud(_) => {}
-            Self::Project(project) => edit.project = Some(project),
-            Self::Notify(notify) => edit.notify = Some(notify),
-            Self::Limit(minutes) => edit.max_minutes = Some(minutes),
-            Self::Name(name) => edit.name = Some(name),
-            Self::Prompt(prompt) => edit.prompt = Some(prompt),
-        }
+    /// Whether the cloud hears of it when it keeps the automation.
+    const fn is_told_to_the_cloud(&self) -> bool {
+        matches!(self, Self::When(_) | Self::InCloud(_) | Self::Name(_) | Self::Prompt(_))
     }
 
-    pub(super) fn edit(&self) -> TaskEdit {
-        let mut edit = TaskEdit::default();
-        self.add_to(&mut edit);
-        edit
+    /// What it changes of the task. Where that runs is not of it.
+    fn edit(&self) -> TaskEdit {
+        let edit = TaskEdit::default();
+        match self.clone() {
+            Self::When(plan) => TaskEdit { schedule: plan.schedule(), ..edit },
+            Self::InCloud(_) => edit,
+            Self::Project(project) => TaskEdit { project: Some(project), ..edit },
+            Self::Notify(notify) => TaskEdit { notify: Some(notify), ..edit },
+            Self::Limit(minutes) => TaskEdit { max_minutes: Some(minutes), ..edit },
+            Self::Name(name) => TaskEdit { name: Some(name), ..edit },
+            Self::Prompt(prompt) => TaskEdit { prompt: Some(prompt), ..edit },
+        }
     }
 }
 
@@ -103,7 +104,7 @@ impl Change {
 pub(crate) enum Saving {
     UnderWay,
     Done(MonotonicInstant),
-    Failed(ChoiceLabel),
+    Failed(HostError),
 }
 
 /// The last change of a row.
@@ -146,11 +147,6 @@ impl TaskPage {
         self.rows.get(&row).filter(|edit| !edit.is_over(now)).map(|edit| &edit.change)
     }
 
-    /// The changes that are on their way.
-    pub(super) fn under_way(&self) -> impl Iterator<Item = &Change> {
-        self.rows.values().filter(|edit| edit.saving == Saving::UnderWay).map(|edit| &edit.change)
-    }
-
     fn typed(&mut self, row: Row) -> &mut Option<String> {
         if row == Row::Name { &mut self.name } else { &mut self.prompt }
     }
@@ -182,6 +178,8 @@ pub(crate) struct ModelSaid {
 /// The automation a window is about to make.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct NewTask {
+    /// Every attempt to make it is for the same one, so that the cloud never has two of it.
+    id: Option<AutomationId>,
     pub(crate) sentence: String,
     /// The schedule that was heard in it last, with the time that does not exist. What is chosen by hand stays
     /// as long as the sentence says the same.
@@ -190,6 +188,8 @@ pub(crate) struct NewTask {
     pub(super) model: Option<(String, ModelSaid)>,
     /// The sentence a model reads now.
     pub(super) question: Option<Asked>,
+    /// What was chosen by hand since a model was asked, which its answer leaves alone.
+    pub(super) chosen: Vec<PlanPart>,
     pub(crate) plan: Plan,
     pub(crate) in_cloud: bool,
     /// `None` is the folder of the window's chat.
@@ -219,10 +219,12 @@ impl NewTask {
 impl Default for NewTask {
     fn default() -> Self {
         Self {
+            id: None,
             sentence: String::new(),
             heard: None,
             model: None,
             question: None,
+            chosen: Vec::new(),
             plan: Plan::default(),
             in_cloud: false,
             project: None,
@@ -354,7 +356,7 @@ impl AutomationWindow {
             && let Some(edit) = self.page.rows.values_mut().find(|edit| edit.ticket == *ticket)
             && edit.saving == Saving::UnderWay
         {
-            edit.saving = Saving::Failed(Message::CommonSaveFailed.into());
+            edit.saving = Saving::Failed(HostError::OperationRefused(Message::CommonSaveFailed));
         }
     }
 
@@ -385,10 +387,27 @@ pub(super) fn words(error: &HostError) -> ChoiceLabel {
     status_binding::window_error(error).into()
 }
 
+/// `plan`, where `parts` are as in `own`.
+pub(super) fn with_own(mut plan: Plan, own: &Plan, parts: &[PlanPart]) -> Plan {
+    for part in parts {
+        match part {
+            PlanPart::Repeat => (plan.repeat, plan.other) = (own.repeat, own.other.clone().or(plan.other)),
+            PlanPart::Weekday => plan.weekday = own.weekday,
+            PlanPart::Day => plan.day = own.day,
+            PlanPart::Every => plan.minutes = own.minutes,
+            PlanPart::Clock => plan.clock = own.clock,
+        }
+    }
+    plan
+}
+
 impl Own<'_, AutomationScope> {
     /// `press` of `window` came to its end, however it ended.
     pub(super) fn end_press(&mut self, window: Option<WindowId>, press: Option<&Press>) {
-        if let (Some(part), Some(press)) = (window.and_then(|window| self.window(window)), press) {
+        let (Some(window), Some(press)) = (window, press) else { return };
+        // The window may be gone, and what it asked for has ended all the same.
+        self.changes.ended(window, press);
+        if let Some(part) = self.window(window) {
             part.end(press);
         }
     }
@@ -399,7 +418,7 @@ impl Own<'_, AutomationScope> {
         let part = self.window(window)?;
         let Some(edit) = part.page.rows.values_mut().find(|edit| edit.ticket == ticket) else { return result.err() };
         if let Err(error) = result {
-            edit.saving = Saving::Failed(words(&error));
+            edit.saving = Saving::Failed(error);
             return None;
         }
         edit.saving = Saving::Done(now);
@@ -419,7 +438,6 @@ impl Own<'_, AutomationScope> {
         id: AutomationId,
         result: Result<(), HostError>,
     ) -> Option<HostError> {
-        // One that could not be written is part of the state all the same, and written with the next change.
         let service = self.view.service();
         let is_made = service.is_some_and(|service| service.task(&id).is_some());
         let in_cloud = service.is_some_and(|service| service.cloud_place(&id).is_some());
@@ -591,7 +609,7 @@ impl HostCore {
         begun: Result<(), HostError>,
     ) -> Result<(), HostError> {
         if begun.is_err() {
-            self.on_automation_page(window, |part| part.end(press));
+            self.own::<AutomationScope>().end_press(Some(window), Some(press));
         }
         begun
     }
@@ -602,10 +620,11 @@ impl HostCore {
         self.automations().readable()?;
         let minted =
             self.kernel.ids.mint_request_id().and_then(|id| AutomationId::new(format!("auto_{}", id.as_str())));
-        let id = minted.map_err(|_| HostError::RandomSource)?;
+        let minted = minted.map_err(|_| HostError::RandomSource)?;
         let state = self.windows.get(&window).ok_or(HostError::UnknownWindow)?;
         let locale = state.summary.locale;
         let new = state.parts.automation().new.clone().unwrap_or_default();
+        let id = new.id.clone().unwrap_or(minted);
         // Without a time there is nothing to make, and the page says so.
         let Some(schedule) = new.plan.schedule() else { return Ok(()) };
         let templates = automation_binding::templates(locale).map(|template| (template.name, template.sentence));
@@ -622,19 +641,26 @@ impl HostCore {
             prompt,
             enabled: true,
             schedule,
-            overlap: OverlapPolicy::default(),
             catch_up: CatchUpPolicy::default(),
             anchor: self.kernel.clock.now_utc(),
             next_due: None,
-            queued: None,
         };
         let project = new.project.or_else(|| self.chat_folder(window).cloned());
-        let options = TaskOptions { notify: new.notify, ..TaskOptions::default() };
+        // Its runs stay with the model that new chats have now, whichever is chosen later.
+        let model = saved_default(&self.settings.shared_snapshot());
+        let options = TaskOptions { notify: new.notify, model, ..TaskOptions::default() };
         self.on_automation_page(window, |part| part.new_task().failure = None);
         if !self.begins(window, &Press::Make)? {
             return Ok(());
         }
-        let begun = if new.in_cloud {
+        self.on_automation_page(window, |part| part.new_task().id = Some(id.clone()));
+        self.in_turn(window, Wish::Make(Box::new(Making { task, project, options, in_cloud: new.in_cloud })))
+    }
+
+    pub(super) fn make_where_it_starts(&mut self, window: WindowId, making: Making) -> Result<(), HostError> {
+        let Making { task, project, options, in_cloud } = making;
+        let id = task.id.clone();
+        let begun = if in_cloud {
             self.make_in_cloud(window, task, project, options)
         } else {
             self.automation_job(AutomationJob {
@@ -666,7 +692,8 @@ impl HostCore {
                 let new = part.new_task();
                 match setting {
                     Setting::When(part, index) => {
-                        new.plan = planned(&new.plan, part, index).unwrap_or(new.plan.clone())
+                        new.plan = planned(&new.plan, part, index).unwrap_or(new.plan.clone());
+                        new.chosen.push(part);
                     }
                     Setting::InCloud(in_cloud) => new.in_cloud = in_cloud,
                     Setting::Notify(notify) => new.notify = notify,
@@ -719,7 +746,7 @@ impl HostCore {
             _ => (Change::Prompt(typed.clone()), Message::AutomationPromptBlank),
         };
         if typed.is_empty() {
-            part.save(&id, change, Saving::Failed(blank.into()));
+            part.save(&id, change, Saving::Failed(HostError::OperationRefused(blank)));
             return Ok(());
         }
         self.save_automation(window, id, change)
@@ -742,17 +769,32 @@ impl HostCore {
     /// Saves `change` of the automation `id`. Its row says how that goes, and why it did not.
     fn save_automation(&mut self, window: WindowId, id: AutomationId, change: Change) -> Result<(), HostError> {
         self.automations().readable()?;
-        let place = self.automations().service().and_then(|service| service.cloud_place(&id)).cloned();
         let mut own = self.own::<AutomationScope>();
         let part = own.window(window).ok_or(HostError::UnknownWindow)?;
         let ticket = part.save(&id, change.clone(), Saving::UnderWay);
+        // Every change has a ticket of its own, so the control that made one never waits.
+        part.begin(Press::Save(ticket));
+        if change.is_told_to_the_cloud() {
+            return self.in_turn(window, Wish::Save { id, change, ticket });
+        }
+        self.save(window, id, change, ticket)
+    }
+
+    /// Saves the change `ticket` where the automation is kept now.
+    pub(super) fn save(
+        &mut self,
+        window: WindowId,
+        id: AutomationId,
+        change: Change,
+        ticket: u64,
+    ) -> Result<(), HostError> {
         let press = Press::Save(ticket);
-        // Every change has a ticket of its own, so none waits for another.
-        part.begin(press.clone());
+        let place = if change.is_told_to_the_cloud() { self.cloud_place_now(&id) } else { Ok(None) };
         let begun = match (&change, place) {
-            (Change::InCloud(true), None) => self.move_to_cloud(window, id, ticket),
-            (Change::InCloud(false), Some(place)) => self.move_home(window, id, place, ticket),
-            (Change::When(_) | Change::Name(_) | Change::Prompt(_), Some(place)) => {
+            (_, Err(error)) => Err(error),
+            (Change::InCloud(true), Ok(None)) => self.move_to_cloud(window, id, ticket),
+            (Change::InCloud(false), Ok(Some(place))) => self.move_home(window, id, place, ticket),
+            (Change::When(_) | Change::Name(_) | Change::Prompt(_), Ok(Some(place))) => {
                 self.change_in_cloud(window, id, place, change.edit(), ticket)
             }
             _ => self.automation_job(AutomationJob {
@@ -774,55 +816,39 @@ impl HostCore {
         let service = self.automations().service();
         let known = service.and_then(|service| {
             let record = service.run(run)?;
-            Some((record.staged.session_id.clone(), service.workspace_directory(&record.automation)?.clone()))
+            Some((record.staged.session_id.clone(), record.project.clone()?))
         });
         let (session, project) = known.ok_or(AutomationError::Domain(codepuppy_automation::DomainError::UnknownRun))?;
         self.go_to_folder(window, project, Some(session));
         Ok(())
     }
 
-    /// Has `window` work in `folder`, in the chat `session` or a new one.
+    /// Has `window` work in `folder`, where the user went from the page, in the chat `session` or a new one.
     pub(super) fn go_to_folder(&mut self, window: WindowId, folder: CanonicalDirectory, session: Option<SessionId>) {
         let directory = Some(folder.as_str().to_owned());
         let route = DeepLinkRoute::OpenChat { directory, session_id: session, prompt: None };
         if let Some(state) = self.windows.get_mut(&window) {
-            state.opening.push_back(Opening::Link(route));
+            state.opening.push_back(Opening::Link { route, by_user: true });
         }
         self.open_waiting(window);
     }
 
     /// Has the windows that show automations drawn again when a run went on for another second or a row was
-    /// saved a while ago, and opens the file one was waiting for its folder with.
+    /// saved a while ago.
     pub(super) fn keep_automations_current(&mut self) {
         let (now, utc) = (self.kernel.clock.monotonic(), self.kernel.clock.now_utc());
         let counts = self.automations().has_unfinished().then(|| utc.epoch_millis() / 1000);
         for window in self.windows.ids() {
             let Some(state) = self.windows.get(&window) else { continue };
             let is_shown = state.shows(Surface::Automations);
-            let has_arrived = state.opening.is_empty() && !state.looking_up;
             let mut own = self.own::<AutomationScope>();
             let Some(part) = own.window(window) else { continue };
-            if has_arrived && let Some(file) = part.awaited_file.take() {
-                self.show_project_file(window, file);
-                continue;
-            }
             let rows = part.page.rows.len();
             part.page.rows.retain(|_, edit| !edit.is_over(now));
             let counted = std::mem::replace(&mut part.counted, counts);
             if is_shown && (counted != counts || part.page.rows.len() != rows) {
                 self.windows.redraw(window);
             }
-        }
-    }
-
-    /// Opens the file at `path` of the folder `window` is in.
-    pub(super) fn show_project_file(&mut self, window: WindowId, path: String) {
-        let chat = self.windows.get(&window).and_then(|state| state.chat.as_ref());
-        let Some(workspace_id) = chat.map(|chat| chat.workspace.clone()) else { return };
-        let resource = PreviewResourceRef::WorkspaceFile { workspace_id, relative_path: path };
-        match self.preview(codepuppy_preview::Command::Open { window, resource }) {
-            Ok(_) => self.switch_surface(window, Surface::Workspace),
-            Err(error) => self.windows.tell(window, error),
         }
     }
 }

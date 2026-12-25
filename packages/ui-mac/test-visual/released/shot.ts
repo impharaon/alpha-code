@@ -2,7 +2,7 @@
 // world.ts 顶替。不碰装好的应用、它的数据、钥匙串或网络。
 // 运行:`bun test-visual/released/shot.ts <page> <light|dark> <out.png>`(在 packages/ui-mac 下;平时经
 // `bun scripts/native-pages/shot.ts released …`)。旁边的 `.txt` 是画出来的每个控件与每段
-// 文字的尺寸与样式。`RELEASED_SHOT_DEBUG=1` 列出页面要而 world.ts 没有的数据。
+// 文字的尺寸与样式。`RELEASED_SHOT_DEBUG=1` 列出页面要而 world.ts 没有的数据;`SHOT_WIDTH`、`SHOT_FONT` 见 native-pages/shot.ts。
 import { mkdirSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, resolve } from "node:path"
@@ -163,6 +163,7 @@ const PAGES: Record<string, { go?: (view: Page) => Promise<unknown>; sees: strin
   "settings-appearance": { go: section("外观"), sees: ["浅色与深色"] },
   "settings-notifications": { go: section("通知"), sees: ["系统通知"] },
   "settings-keybinds": { go: section("快捷键"), sees: ["全部恢复默认"] },
+  "settings-memory": { go: section("存储与记忆"), sees: ["记忆"] },
   "settings-runtimes": { go: section("运行环境"), sees: ["WSL", "内核"] },
   "settings-diagnostics": { go: section("诊断与恢复"), sees: ["未恢复问题"] },
   "settings-problems": { go: problems, sees: ["平台模型清单暂时取不到", "问题 1"] },
@@ -242,7 +243,7 @@ if (!wanted || (look !== "light" && look !== "dark") || !out || rest.length) {
 }
 
 /** 与正式版窗口的出厂尺寸相同(src/main/windows.ts createMainWindow),原生端截图用同一个。 */
-const SIZE = { width: page === "chat-narrow" ? NARROW : 1280, height: 800 }
+const SIZE = { width: page === "chat-narrow" ? NARROW : Number(process.env.SHOT_WIDTH ?? 1280), height: 800 }
 /** 放大一档就是主进程的 setZoomFactor(1.2):窗口里的点数变少、像素变密,图片大小不变。 */
 const ZOOM = page === "zoomed" ? 1.2 : 1
 const VIEWPORT = { width: Math.round(SIZE.width / ZOOM), height: Math.round(SIZE.height / ZOOM) }
@@ -264,7 +265,7 @@ if (BLANK.includes(page!)) {
 process.env.NODE_ENV = "production"
 const world = await Bun.build({ entrypoints: [resolve(here, "world.ts")], target: "browser", format: "iife" })
 if (!world.success) throw new AggregateError(world.logs, "world.ts does not build")
-const script = `window.__released = ${JSON.stringify({ page, look })};\n${await world.outputs[0]!.text()}`
+const script = `window.__released = ${JSON.stringify({ page, look, font: Number(process.env.SHOT_FONT ?? 14) })};\n${await world.outputs[0]!.text()}`
 
 const server = await createServer({
   configFile: false,

@@ -32,14 +32,13 @@ use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_ui::components::{offer_row_key, palette_row_key};
 use codepuppy_ui::host::{ClipboardContent, ClipboardImage, Env, Key, Mods, Runtime};
 use codepuppy_ui::{I18nCatalog, Locale, Message};
-use codepuppy_workspace::ClearPhase;
+use codepuppy_workspace::{ClearLevel, ClearPhase};
 use entrypoints::*;
 use feature_conversation::{
     ADD, ADD_ROWS, COMPACT, COMPOSER, CONTEXT_AMOUNT, CONTEXT_BUTTON, CONTEXT_GROUPS, CONTEXT_SOURCES, EXPORT_JSON,
     EXPORT_MARKDOWN, EXPORTED, HELD, INFO_BUTTON, INFO_FIGURES, OFFERS, PLAN, REVERTED, REVERTED_DETAIL, STOP,
     UNDO_EDIT, elicitation_page,
 };
-use feature_settings::FeatureAction as SettingsAction;
 use production::poll_until;
 use serde_json::{Value, json};
 use support::*;
@@ -228,7 +227,7 @@ fn damaged_and_cleared_texts_are_none() {
     let world = World::new("chat-drafts-damaged");
     let kept = kept_texts(&world);
     std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
-    std::fs::write(&kept, b"{\"v\":1,\"newChat\":").unwrap();
+    std::fs::write(&kept, b"{\"v\":2,\"newChat\":").unwrap();
     let host = world.start();
     let mut rt = window(&host);
     assert_eq!(value(&rt, COMPOSER), "");
@@ -239,7 +238,7 @@ fn damaged_and_cleared_texts_are_none() {
     let rt = window(&host);
     assert_eq!(value(&rt, COMPOSER), "a new idea");
     assert!(kept.is_file());
-    host.settings_action(id_of(&rt), SettingsAction::ClearData).unwrap();
+    host.clear_as_asked(id_of(&rt), ClearLevel::Data).unwrap();
     poll_until(&host, "the clear", |host| matches!(host.clear_phase(), ClearPhase::Completed { .. }));
     quit(host, vec![rt]);
     assert!(!kept.exists(), "the clear leaves nothing behind");
@@ -430,11 +429,6 @@ fn furnish(world: &World) {
     state.files = ["src/report.rs", "src/main.rs", "notes/report.md"].map(String::from).to_vec();
 }
 
-/// The line Return picks.
-fn marked(rt: &Runtime<WindowShell>) -> Option<String> {
-    composer_offers(rt).into_iter().nth(composer_list(rt)?.marked)
-}
-
 /// The control that picks the line `name`.
 fn picks(rt: &Runtime<WindowShell>, name: &str) -> Option<String> {
     composer_offers(rt).iter().position(|line| line == name).map(|index| offer_row_key(OFFERS, index))
@@ -463,16 +457,16 @@ fn a_command_is_picked_from_the_list_and_run() {
     assert_eq!(composer_offers(&rt), ["/agents", "/init", "/pdf", "/deploy"]);
 
     // The mark goes round, and Escape closes the list until something is typed.
-    assert_eq!(marked(&rt).as_deref(), Some("/agents"));
+    assert_eq!(marked_offer(&rt).as_deref(), Some("/agents"));
     hit(&mut rt, Key::Up);
-    assert_eq!(marked(&rt).as_deref(), Some("/deploy"));
+    assert_eq!(marked_offer(&rt).as_deref(), Some("/deploy"));
     hit(&mut rt, Key::Down);
     hit(&mut rt, Key::Down);
-    assert_eq!(marked(&rt).as_deref(), Some("/init"));
+    assert_eq!(marked_offer(&rt).as_deref(), Some("/init"));
     hit(&mut rt, Key::Escape);
     assert!(node(&rt, OFFERS).is_none());
     fill(&mut rt, COMPOSER, "dep");
-    assert_eq!(marked(&rt).as_deref(), Some("/deploy"));
+    assert_eq!(marked_offer(&rt).as_deref(), Some("/deploy"));
     hit(&mut rt, Key::Enter);
     assert_eq!(value(&rt, COMPOSER), "/deploy ");
     assert!(node(&rt, OFFERS).is_none());
@@ -694,7 +688,7 @@ fn a_command_at_work_holds_up_neither_the_end_nor_a_clear() {
         until(&mut rt, "the card", |rt| element(rt, &card("allow-once")).is_some());
         let session = host.chat(id_of(&rt)).unwrap().session.unwrap();
         if is_cleared {
-            host.settings_action(id_of(&rt), SettingsAction::ClearData).unwrap();
+            host.clear_as_asked(id_of(&rt), ClearLevel::Data).unwrap();
             poll_until(&host, "the clear", |host| matches!(host.clear_phase(), ClearPhase::Completed { .. }));
         }
         let report = host.shutdown(PATIENCE);
@@ -799,6 +793,77 @@ fn what_an_at_sign_names_goes_along() {
     assert_eq!(body["agents"], json!([{ "name": "general", "mention": mention }]));
     let uri = format!("file://{}/src/report.rs", world.directory().as_str());
     assert_eq!(body["files"], json!([{ "uri": uri, "name": "report.rs" }]));
+    quit(host, vec![rt]);
+}
+
+/// The files the last prompt took along.
+fn went_along(world: &World) -> Vec<String> {
+    let files = last_prompt(world)["files"].as_array().cloned().unwrap_or_default();
+    files.iter().map(|file| file["name"].as_str().unwrap().to_owned()).collect()
+}
+
+/// The files that go along are those the text names as it is sent: not one whose name another one begins with, and one
+/// that was taken out and brought back again. That holds in another window and after a
+/// restart, where the text is there again too.
+#[test]
+fn a_file_goes_along_exactly_where_the_text_names_it() {
+    let world = World::new("chat-mentioned");
+    furnish(&world);
+    world.engine.state().files = ["notes.md", "notes.md.txt"].map(String::from).to_vec();
+    let folder = PathBuf::from(world.directory().as_str());
+    ["notes.md", "notes.md.txt"].iter().for_each(|name| std::fs::write(folder.join(name), name).unwrap());
+    let host = world.start();
+    let mut rt = window(&host);
+    ready_to_chat(&world, &mut rt, "acct_a");
+    let chat = sent(&world, &mut rt, "the first message");
+    let mention = |rt: &mut Runtime<WindowShell>, name: &str| {
+        fill(rt, COMPOSER, "@notes");
+        until(rt, name, |rt| picks(rt, name).is_some());
+        let file = picks(rt, name).unwrap();
+        press(rt, &file);
+    };
+    let sends = |rt: &mut Runtime<WindowShell>, text: &str| {
+        assert_eq!(value(rt, COMPOSER), text);
+        press(rt, "conversation/send");
+        until(rt, text, |_| world.engine.prompts_of(text) > 0);
+        world.engine.end_turn(&chat);
+        until(rt, "the end of the turn", |rt| node(rt, "conversation/stop").is_none());
+        went_along(&world)
+    };
+    mention(&mut rt, "notes.md");
+    mention(&mut rt, "notes.md.txt");
+    assert_eq!(sends(&mut rt, "@notes.md @notes.md.txt "), ["notes.md", "notes.md.txt"]);
+
+    // The name of the one was made that of the other by hand.
+    mention(&mut rt, "notes.md");
+    hit(&mut rt, Key::Backspace);
+    fill(&mut rt, COMPOSER, ".txt please");
+    assert_eq!(sends(&mut rt, "@notes.md.txt please"), [""; 0], "nobody picked that one");
+
+    // Taken out and brought back.
+    mention(&mut rt, "notes.md");
+    fill(&mut rt, COMPOSER, "is mine");
+    key(&mut rt, Key::Command('a'), Mods::CMD);
+    hit(&mut rt, Key::Backspace);
+    assert_eq!(value(&rt, COMPOSER), "");
+    key(&mut rt, Key::Command('z'), Mods::CMD);
+    assert_eq!(sends(&mut rt, "@notes.md is mine"), ["notes.md"]);
+
+    mention(&mut rt, "notes.md");
+    fill(&mut rt, COMPOSER, "again");
+    let mut other = window(&host);
+    go_back_to(&host, &mut other, &chat);
+    assert_eq!(sends(&mut other, "@notes.md again"), ["notes.md"], "the other window shows the same text");
+    empty(&mut rt, COMPOSER);
+    mention(&mut rt, "notes.md");
+    fill(&mut rt, COMPOSER, "after a restart");
+    quit(host, vec![rt, other]);
+
+    let host = world.start();
+    let mut rt = window(&host);
+    go_back_to(&host, &mut rt, &chat);
+    until(&mut rt, "the text again", |rt| !value(rt, COMPOSER).is_empty());
+    assert_eq!(sends(&mut rt, "@notes.md after a restart"), ["notes.md"]);
     quit(host, vec![rt]);
 }
 

@@ -139,7 +139,9 @@ impl DesktopHost {
     pub(super) fn go_home(&self, window: WindowId) -> Result<(), HostError> {
         let folder = self.core.borrow().workspace.default_folder().cloned();
         self.set_surface(window, Surface::Conversation);
-        self.go_to_chat_in(window, folder, None)
+        // The default folder is open to whatever works for the user without being a project.
+        let is_project = folder.is_none();
+        self.enter_chat_in(window, folder, None, is_project)
     }
 
     /// Shows a new chat in `window`, in the folder it is in.
@@ -155,7 +157,7 @@ impl DesktopHost {
     pub(super) fn go_along(&self, window: WindowId, step: TrailStep) -> Result<(), HostError> {
         let Some((folder, session)) = self.core.borrow_mut().stop_beside(window, step) else { return Ok(()) };
         self.set_surface(window, Surface::Conversation);
-        self.go_to_chat_in(window, Some(folder), session)
+        self.enter_chat_in(window, Some(folder), session, false)
     }
 
     /// Takes a press on the page that stands for a chat that is gone.
@@ -174,8 +176,23 @@ impl DesktopHost {
         folder: Option<CanonicalDirectory>,
         session: Option<SessionId>,
     ) -> Result<(), HostError> {
+        self.enter_chat_in(window, folder, session, true)
+    }
+
+    /// [`Self::go_to_chat_in`], where the user went there `by_user`: the folder is a project of theirs then. Whoever
+    /// only goes back or on finds each folder as it was.
+    fn enter_chat_in(
+        &self,
+        window: WindowId,
+        folder: Option<CanonicalDirectory>,
+        session: Option<SessionId>,
+        by_user: bool,
+    ) -> Result<(), HostError> {
         let current = self.chat(window).map(|chat| chat.directory);
         let Some(folder) = folder.filter(|folder| current.as_ref() != Some(folder)) else {
+            if by_user {
+                self.core.borrow_mut().takes_folder(window);
+            }
             return self.conversation_action(
                 window,
                 session.map_or(ConversationAction::NewChat, ConversationAction::OpenChat),
@@ -183,7 +200,7 @@ impl DesktopHost {
         };
         let route =
             DeepLinkRoute::OpenChat { directory: Some(folder.as_str().to_owned()), session_id: session, prompt: None };
-        match self.core.borrow_mut().deliver(window, route) {
+        match self.core.borrow_mut().deliver(window, route, by_user) {
             LinkOutcome::Refused(_) => Err(HostError::NoWorkspace),
             _ => Ok(()),
         }

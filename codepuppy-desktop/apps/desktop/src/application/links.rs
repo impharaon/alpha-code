@@ -5,10 +5,11 @@ use super::*;
 impl HostCore {
     /// Opens the page a delivered link asks for in `window`. The folder of a chat link is looked up
     /// on this thread; one that is not a canonical absolute path changes nothing.
-    pub(super) fn land(&mut self, window: WindowId, route: &DeepLinkRoute) -> LinkOutcome {
+    pub(super) fn land(&mut self, window: WindowId, route: &DeepLinkRoute, by_user: bool) -> LinkOutcome {
         let folder = match route {
             DeepLinkRoute::OpenChat { directory: Some(raw), .. } if self.windows.contains_key(&window) => {
-                CanonicalDirectory::new(raw.as_str()).ok().and_then(|directory| self.attach(&directory, window).ok())
+                let directory = CanonicalDirectory::new(raw.as_str()).ok();
+                directory.and_then(|directory| self.attach(&directory, window, by_user).ok())
             }
             _ => None,
         };
@@ -81,9 +82,10 @@ impl HostCore {
         LinkOutcome::Delivered(window)
     }
 
-    /// Lands a link in a ready window, after whatever the window is still opening.
-    pub(super) fn deliver(&mut self, window: WindowId, route: DeepLinkRoute) -> LinkOutcome {
-        let link = Opening::Link(route);
+    /// Lands a link in a ready window, after whatever the window is still opening. `by_user` says that they went
+    /// there by their own hand: the folder is a project of theirs then.
+    pub(super) fn deliver(&mut self, window: WindowId, route: DeepLinkRoute, by_user: bool) -> LinkOutcome {
+        let link = Opening::Link { route, by_user };
         match self.windows.get_mut(&window) {
             Some(state) if self.start.is_staged() && (!state.opening.is_empty() || link.folder().is_some()) => {
                 state.opening.push_back(link);
@@ -91,8 +93,8 @@ impl HostCore {
                 LinkOutcome::Opening(window)
             }
             _ => match link {
-                Opening::Link(route) => self.land(window, &route),
-                Opening::Folder(_) => LinkOutcome::Refused(window),
+                Opening::Link { route, by_user } => self.land(window, &route, by_user),
+                Opening::Folder { .. } | Opening::File { .. } => LinkOutcome::Refused(window),
             },
         }
     }
@@ -104,10 +106,28 @@ impl DesktopHost {
     /// (in the background of a staged start);
     /// every other link goes to the newest ready window, or waits for the first one.
     pub fn ingest_deep_link(&self, link: &str) -> Result<LinkOutcome, HostError> {
+        self.ingest_link(link, false)
+    }
+
+    /// The link a notice stands for, which was clicked. The notice of a chat leads to the window that has it.
+    pub(crate) fn follow_notice(&self, link: &str) -> Result<LinkOutcome, HostError> {
+        self.ingest_link(link, true)
+    }
+
+    fn ingest_link(&self, link: &str, is_clicked: bool) -> Result<LinkOutcome, HostError> {
         let ingested = self.core.borrow_mut().links.ingest(link)?;
         match ingested {
             Ingested::Queued => Ok(LinkOutcome::Queued),
-            Ingested::Deliver { window, route } => Ok(self.core.borrow_mut().deliver(window, route)),
+            Ingested::Deliver { window, route } => {
+                let mut core = self.core.borrow_mut();
+                let has_it = match &route {
+                    DeepLinkRoute::OpenChat { session_id: Some(session), .. } if is_clicked => {
+                        core.windows_with(session).pop()
+                    }
+                    _ => None,
+                };
+                Ok(core.deliver(has_it.unwrap_or(window), route, false))
+            }
             Ingested::Auth(route) => self.complete_sign_in(route),
         }
     }

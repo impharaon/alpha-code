@@ -1,6 +1,7 @@
 //! The places the tools of the user write outside of every project without a question, for the fences of this
-//! data root: the list of [`codepuppy_permissions::free_writes`], where each of them is, and the variables that
-//! keep the caches of the package managers in this data root (BR-07, BR-09 and BR-10).
+//! data root: the files they are configured with and where the package managers install unless they are told
+//! otherwise, where each of them is, and the variables that keep the caches of the package managers in this data root
+//! (BR-07, BR-09 and BR-10). Beside them the folders a card named for an installation, each open for that alone.
 //!
 //! What runs in a fence may write a place, and so put a link in its stead. A place therefore stays bound to where
 //! it was when it was first seen: one that leads elsewhere by now is closed (`planWritableLocations`).
@@ -12,12 +13,11 @@ use std::time::Duration;
 use codepuppy_contracts::entities::CanonicalDirectory;
 use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
 use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome};
-use codepuppy_permissions::free_writes::{
-    FreeWrite, OpenPlace, ToolHomes, cargo_caches, free_writes, package_manager_variables,
-};
+use codepuppy_permissions::free_writes::{FreeWrite, OpenPlace, ToolHomes, configuration_files};
 use codepuppy_permissions::protected::{COMMAND_FOLDER_IN_HOME, ProtectedRoots};
 use codepuppy_platform::fence::real_path;
-use codepuppy_platform::{FoundPlace, PlacesSought, user_folders, user_variable};
+use codepuppy_platform::package_managers::{cargo_caches, package_manager_variables, usual_places};
+use codepuppy_platform::{FoundPlace, PlacesSought, find_place, user_folders, user_variable};
 use codepuppy_storage::{read_raw, relative_path, write_durable};
 use serde::{Deserialize, Serialize};
 
@@ -38,6 +38,61 @@ pub(super) struct FreePlaces {
 #[derive(Default, Serialize, Deserialize)]
 struct Bindings {
     places: Vec<Binding>,
+    /// Where an installation the user agreed to went, by the real places its card stood for.
+    #[serde(default)]
+    installs: Vec<OpenPlace>,
+}
+
+/// Two may change them at once, and each binds what it is the first to see.
+static BINDING: Mutex<()> = Mutex::new(());
+
+/// What is bound in the data root of `layout`; `None` when it cannot be read.
+fn bindings(layout: &ResolvedDataLayout) -> Option<Bindings> {
+    match read_raw(layout.path(LayoutKey::WriteLocations)) {
+        Ok(RawReadOutcome::Bytes(bytes)) => Some(serde_json::from_slice(&bytes).unwrap_or_default()),
+        Ok(_) => Some(Bindings::default()),
+        Err(_) => None,
+    }
+}
+
+/// Keeps `bound` for the fences to come. Returns whether it is kept.
+fn bind(layout: &ResolvedDataLayout, bound: &Bindings) -> bool {
+    let path = layout.path(LayoutKey::WriteLocations);
+    serde_json::to_vec(bound)
+        .is_ok_and(|bytes| write_durable(path, &bytes, Confidentiality::Ordinary, &PlatformWriteHardening).is_ok())
+}
+
+/// The places `installs` stands for as they are now, when an approval may open each of them around what is `listed`
+/// as protected for the user whose home is `home`. With them comes what has to be made on the way to one.
+pub(super) fn places_for(installs: &[OpenPlace], listed: &ProtectedRoots, home: &Path) -> Option<Vec<OpenPlace>> {
+    let home = home.to_str()?;
+    let real_home = real_path(home).unwrap_or_else(|| home.to_owned());
+    let mut open = Vec::new();
+    for place in installs {
+        let FoundPlace { real, missing, .. } =
+            find_place(place).filter(|at| listed.may_be_free(&at.real, &real_home))?;
+        open.extend(missing.into_iter().map(OpenPlace::File));
+        open.push(real);
+    }
+    Some(open)
+}
+
+/// The places a card named for an installation the user agreed to.
+pub(super) fn agreed(layout: &ResolvedDataLayout) -> Vec<OpenPlace> {
+    bindings(layout).map(|bound| bound.installs).unwrap_or_default()
+}
+
+/// Remembers `places`, which a card named and the user agreed to: an installation they allowed for good goes there
+/// again.
+pub(super) fn agree(layout: &ResolvedDataLayout, places: &[OpenPlace]) {
+    let _one = BINDING.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(mut bound) = bindings(layout) else { return };
+    let new: Vec<_> = places.iter().filter(|place| !bound.installs.contains(place)).cloned().collect();
+    if !new.is_empty() {
+        bound.installs.extend(new);
+        // One that is not kept is named on the next card again.
+        bind(layout, &bound);
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -71,7 +126,8 @@ impl ToolPlaces {
     /// Begins to look for them beside the caller.
     pub fn seek(homes: ToolHomes) -> Self {
         let looked_at = cargo_caches(&homes.home).into_iter().chain(kept_by_cargo(&homes.home));
-        let list = free_writes(&homes).into_iter().chain(looked_at.map(FreeWrite::Place)).collect();
+        let own = configuration_files(&homes).into_iter().chain(usual_places(&homes));
+        let list = own.chain(looked_at.map(FreeWrite::Place)).collect();
         let above = [homes.config.clone(), format!("{}/{COMMAND_FOLDER_IN_HOME}", homes.home)];
         Self { sought: PlacesSought::begin(&homes.home, above, list), homes }
     }
@@ -83,16 +139,9 @@ impl ToolPlaces {
     }
 
     fn open(&self, found: Option<Vec<FoundPlace>>, layout: &ResolvedDataLayout, listed: &ProtectedRoots) -> FreePlaces {
-        /// Two fences may be made at once, and each binds what it is the first to see.
-        static BINDING: Mutex<()> = Mutex::new(());
         let _one = BINDING.lock().unwrap_or_else(PoisonError::into_inner);
-        let path = layout.path(LayoutKey::WriteLocations);
-        let mut bound = match read_raw(path) {
-            Ok(RawReadOutcome::Bytes(bytes)) => serde_json::from_slice::<Bindings>(&bytes).unwrap_or_default(),
-            Ok(_) => Bindings::default(),
-            // Nobody knows now where they were.
-            Err(_) => return FreePlaces::default(),
-        };
+        // Otherwise nobody knows now where they were.
+        let Some(mut bound) = bindings(layout) else { return FreePlaces::default() };
         let found = found.unwrap_or_else(|| {
             let known = bound.places.iter().cloned();
             known.map(|Binding { listed, real, missing }| FoundPlace { listed, real, missing }).collect()
@@ -132,9 +181,7 @@ impl ToolPlaces {
         }
         let new: Vec<_> = seen.iter().map(|binding| binding.real.clone()).collect();
         bound.places.extend(seen);
-        let written = serde_json::to_vec(&bound)
-            .is_ok_and(|bytes| write_durable(path, &bytes, Confidentiality::Ordinary, &PlatformWriteHardening).is_ok());
-        if !written {
+        if !bind(layout, &bound) {
             // Nobody would know the next time where these were.
             open.places.retain(|place| !new.contains(place));
             open.caches.retain(|cache| !new.iter().any(|place| place.path() == cache.as_str()));

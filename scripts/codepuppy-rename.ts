@@ -54,7 +54,7 @@ const NEVER = [
 const KEEP_BYTES = new Set([
   "packages/ui-mac/src/renderer/extensions/alpha-catalog.json",
   "packages/ui-mac/src/renderer/extensions/alpha-catalog.snapshot.json",
-  "packages/ui-mac/resources/office-mcp/server.py",
+  "packages/ext/resources/office-mcp/server.py",
 ])
 const OWNED_PACKAGES = ["ext", "ui-mac", "alpha-contracts-consumer"]
 const ROOT_FILES = new Set([".gitattributes", ".gitignore", ".githooks/pre-push", "bun.lock", "package.json"])

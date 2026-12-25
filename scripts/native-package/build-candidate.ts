@@ -10,11 +10,12 @@
 // another. Nothing is published here, and the manifest is signed with a key that is made for this one build and kept nowhere.
 import { execFileSync } from "node:child_process"
 import { createHash, generateKeyPairSync } from "node:crypto"
-import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
 import { dirname, join, relative, resolve } from "node:path"
 import { parseArgs } from "node:util"
 import { parseMacSigningOutputs } from "./release-manifest"
+import { bundleFiles } from "./bundle-files"
 import { BUILDS, chooseBuild, type BuildId, type SourceTree } from "./builds"
 import {
   APP_IDS,
@@ -23,6 +24,7 @@ import {
   ENGINE_DIRECTORY,
   ENGINE_FILES,
   DESKTOP_CRATE,
+  NOTICE_FILE,
   PRODUCT_NAMES,
   RUNTIME_MANIFEST,
   SBOM_FILE,
@@ -39,13 +41,13 @@ import {
   releaseFile,
   tellingProblems,
   versionProblems,
-  type BundleFile,
   type Channel,
 } from "./candidate"
 import { buildEngineRuntime, repository } from "./engine-runtime"
 import { exchange, holding, strangers } from "./place"
 import { MANIFEST_FILE, TRUST_FILE, artifact, releaseProblems, testTrust, writeRelease } from "./release"
 import { billedLocks, buildSbom, checkSbom, type RuntimeManifest } from "./sbom"
+import { serviceComponents } from "./services"
 
 const workspace = join(repository, "codepuppy-desktop")
 const readJson = (path: string) => JSON.parse(readFileSync(join(repository, path), "utf8"))
@@ -58,21 +60,6 @@ const sourceTree = (): SourceTree => ({
   engine: readJson("packages/core/package.json").version,
   rustSdk: readJson("scripts/native-architecture/baseline/rust-workspaces.json").classes.engineNative.registered,
 })
-
-/** The files below `folder`, by path. What is a link is left out. */
-export function filesBelow(folder: string): BundleFile[] {
-  return [...new Bun.Glob("**/*").scanSync({ cwd: folder, dot: true, onlyFiles: true, followSymlinks: false })]
-    .sort()
-    .map((path) => ({ path, bytes: readFileSync(join(folder, path)) }))
-}
-
-/** The files of a bundle, by path. It holds nothing else: a link would lead out of what its digest speaks of. */
-export function bundleFiles(bundle: string): BundleFile[] {
-  const others = readdirSync(bundle, { recursive: true, withFileTypes: true }).filter((entry) => !entry.isFile() && !entry.isDirectory())
-  const named = others.map((entry) => `${relative(bundle, join(entry.parentPath, entry.name))}: is ${entry.isSymbolicLink() ? "a link" : "no file"}, and an application has files only`)
-  if (named.length > 0) throw new Error(named.sort().join("\n"))
-  return filesBelow(bundle)
-}
 
 /** `folder` as whoever names it may write it: as it was given, by its real path, and with or without the link macOS has in front. */
 export function spellings(folder: string) {
@@ -100,12 +87,14 @@ export function changedFiles(status: string) {
   return known.length === lines.length ? known : [...known, `(${lines.length - known.length} files in no commit)`]
 }
 
-export function runtimeManifest(engine: string, facts: Pick<RuntimeManifest, "version" | "buildId" | "sourceCommit" | "node" | "engine">): RuntimeManifest {
-  const files = bundleFiles(engine)
+/** What the engine in the folder `engine` is. `read` reads the sources it was built from. */
+export function runtimeManifest(engine: string, facts: Pick<RuntimeManifest, "version" | "buildId" | "sourceCommit" | "node" | "engine">, read: (path: string) => string): RuntimeManifest {
+  const found = bundleFiles(engine)
+  const files = found
     .filter((file) => file.path !== RUNTIME_MANIFEST)
-    .map((file) => ({ path: file.path, bytes: file.bytes.length, sha256: createHash("sha256").update(file.bytes).digest("hex") }))
+    .map(({ path, bytes, link }) => (link === undefined ? { path, bytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") } : { path, link }))
   const { version, buildId, sourceCommit, node, engine: opencode } = facts
-  return { schemaVersion: 2, version, buildId, sdkMode: BUILDS[buildId], sourceCommit, node, engine: opencode, files }
+  return { schemaVersion: 2, version, buildId, sdkMode: BUILDS[buildId], sourceCommit, node, engine: opencode, files, components: serviceComponents(found, read) }
 }
 
 export const infoPlist = (channel: Channel, version: string) => `<?xml version="1.0" encoding="UTF-8"?>
@@ -132,6 +121,8 @@ export const infoPlist = (channel: Channel, version: string) => `<?xml version="
   </array>
   <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
   <key>LSMinimumSystemVersion</key><string>13.5</string>
+  <key>NSAccessibilityUsageDescription</key><string>Code Puppy 需要「辅助功能」权限,才能在你让它操作电脑时读取并点按应用窗口里的内容。</string>
+  <key>NSAppleEventsUsageDescription</key><string>Code Puppy 需要控制这个应用,才能在你让它操作浏览器或应用时完成点击和输入。</string>
   <key>NSHighResolutionCapable</key><true/>
 </dict>
 </plist>
@@ -265,11 +256,12 @@ async function build(out: string, channel: Channel, buildId: BuildId) {
       }),
     ])
     assembleApplication(bundle, desktop, channel, version)
+    renameSync(join(engineDirectory(bundle), NOTICE_FILE), join(bundle, "Contents/Resources", NOTICE_FILE))
 
-    const runtime = runtimeManifest(engineDirectory(bundle), { version, buildId, sourceCommit, node: facts.nodeVersion, engine: facts.engineVersion })
+    const source = (path: string) => readFileSync(join(repository, path), "utf8")
+    const runtime = runtimeManifest(engineDirectory(bundle), { version, buildId, sourceCommit, node: facts.nodeVersion, engine: facts.engineVersion }, source)
     writeFileSync(join(engineDirectory(bundle), RUNTIME_MANIFEST), `${JSON.stringify(runtime, null, 2)}\n`)
-    const locks = billedLocks(runtime, (path) => readFileSync(join(repository, path), "utf8"))
-    const billed = { name: BILL_NAME, version, channel, timestamp, ...locks, runtime }
+    const billed = { name: BILL_NAME, version, channel, timestamp, ...billedLocks(runtime, source), runtime }
     const sbom = buildSbom(billed)
     writeFileSync(join(bundle, "Contents/Resources", SBOM_FILE), sbom)
     run("codesign", ["--force", "--sign", "-", "--identifier", APP_IDS[channel], bundle])

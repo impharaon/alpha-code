@@ -1,6 +1,8 @@
 //! The kernel of the host: its lanes, clock, ids and what counts for every use case alike. A use case
 //! keeps its own state in its own file; nothing here knows any of them.
 
+use codepuppy_platform::RootOwnership;
+
 use super::look_ups::LookUps;
 use super::receipts::Ticket;
 use super::use_cases::HostReceipt;
@@ -101,6 +103,13 @@ impl LaneName {
             self,
             Self::Files | Self::Folder | Self::Terminal | Self::Engine | Self::Models | Self::Request(_) | Self::Update
         )
+    }
+
+    /// Whether a clear waits until nothing is on it: on those that [may write](Self::may_write), and on those that
+    /// read files, folders and the engine. A look-up may take however long, what draws the screens of the terminals
+    /// or asks a provider of models writes nothing, and an update nowhere near the data root.
+    const fn holds_up_a_clear(self) -> bool {
+        self.may_write() || matches!(self, Self::Files | Self::Folder | Self::Engine)
     }
 
     /// What the lane is called where its load is reported.
@@ -283,6 +292,43 @@ impl Kernel {
             has_ended: false,
             asked: BTreeMap::new(),
         }
+    }
+
+    pub(super) const fn lane(&mut self, name: LaneName) -> &mut HostLane {
+        match name {
+            LaneName::Host => &mut self.lanes.host,
+            LaneName::Request(at) => &mut self.lanes.request[at as usize],
+            LaneName::Decision => &mut self.lanes.decision,
+            LaneName::Automation => &mut self.lanes.automation,
+            LaneName::Prompt => &mut self.lanes.prompt,
+            LaneName::Command(at) => &mut self.lanes.command[at as usize],
+            LaneName::Control => &mut self.lanes.control,
+            LaneName::Account => &mut self.lanes.account,
+            LaneName::Cloud => &mut self.lanes.cloud,
+            LaneName::Files => &mut self.lanes.files,
+            LaneName::Folder => &mut self.lanes.folder,
+            LaneName::Terminal => &mut self.lanes.terminal,
+            LaneName::Engine => &mut self.lanes.engine,
+            LaneName::ConnectorSignIn => &mut self.lanes.connector_sign_in,
+            LaneName::ExtensionIo => &mut self.lanes.extension_io,
+            LaneName::Models => &mut self.lanes.models,
+            LaneName::Update => &mut self.lanes.update,
+        }
+    }
+
+    /// Whether anything of the account is on its way, or what came of it is not kept yet.
+    pub(super) fn is_fetching(&self) -> bool {
+        [&self.lanes.account, &self.lanes.cloud, &self.lanes.host].into_iter().any(|lane| lane.pending() > 0)
+    }
+
+    /// Whether anything is on its way that a clear waits for.
+    pub(super) fn holds_up_a_clear(&mut self) -> bool {
+        LaneName::ALL.into_iter().filter(|lane| lane.holds_up_a_clear()).any(|lane| self.lane(lane).pending() > 0)
+    }
+
+    /// The proof that this process is the one of the data root; `None` for a host that only looks at it.
+    pub(super) fn root_ownership(&self) -> Option<RootOwnership> {
+        self.instance.as_ref().map(|instance| instance.ownership().clone())
     }
 
     /// Something was handed to a lane, whichever kind of lane it is.

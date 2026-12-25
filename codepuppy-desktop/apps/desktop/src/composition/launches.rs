@@ -1,0 +1,434 @@
+//! The host's part in the start of a connector (family 3 of the sidecar pipe): the launchers of the
+//! installation, the programs of the user a package says it needs, a way out of the fence whose connections are
+//! told apart from every other's, the pinned files, where the application of the user listens that a connector
+//! works in, and the container another one runs in. The engine does the rest itself, inside its fence.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use codepuppy_contracts::primitives::Redacted;
+use codepuppy_engine::sidecar_wire::{
+    AppEndpoints, ConnectorLaunchReply, ConnectorLaunchRequest, ConnectorWayOut, EgressEvidence, LaunchHolding,
+    LaunchIdentity, LaunchSnapshot, LauncherEnvironment, PinnedFileDelivery, PinnedFileProgress, PinnedFileRequest,
+    PinnedFileSource, PreparationPhase, RuntimeDependencies,
+};
+use codepuppy_extensions::local_app::{AppPlacesNow, AppState, NeededApp};
+use codepuppy_extensions::process::AppPlaces;
+use codepuppy_platform::addon_runners::AddonRunners;
+use codepuppy_platform::programs::locate_program;
+use codepuppy_platform::proxy::{EgressHost, EgressProxyHost, ProxyFence};
+
+use super::computer::ComputerDriver;
+use super::containers::{ContainerSurroundings, LinePipe};
+use super::local_reach::LocalReach;
+use super::pinned_files::{NotThere, PinnedFiles};
+use super::services::{Declared, Services};
+
+/// The programs the launchers bring themselves, by what runs a package. What the user has of them never counts.
+const OF_UV: [&str; 4] = ["uv", "uvx", "python", "python3"];
+const OF_NPM: [&str; 3] = ["node", "npm", "npx"];
+
+/// What an installed package says of a connector of its own.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct ConnectorPrograms {
+    /// The programs of the user it needs.
+    pub needed: Vec<String>,
+    pub command: Vec<Option<String>>,
+    /// It runs in a container.
+    pub is_contained: bool,
+}
+
+/// The proxy the connectors of an engine leave through.
+pub(super) struct Proxied {
+    pub proxy: Arc<EgressProxyHost>,
+    pub port: u16,
+    /// Of the engine.
+    pub fence: ProxyFence,
+}
+
+/// What an answer needs of the engine that asks.
+pub(super) struct AskingLaunch<'a> {
+    /// What its package says of a connector.
+    pub programs: &'a dyn Fn(&LaunchIdentity) -> Option<ConnectorPrograms>,
+    /// Hears what became of each connection of a start.
+    pub report: Arc<dyn Fn(EgressEvidence) + Send + Sync>,
+    /// Whether what runs in its fence may put something at a place.
+    pub may_write: &'a dyn Fn(&Path) -> bool,
+    /// Opens a stream to it.
+    pub opens: &'a dyn Fn() -> Option<Arc<dyn LinePipe>>,
+}
+
+/// The way out of one start.
+struct Leaving {
+    credential: Redacted<String>,
+    /// Its connections are reported while it stands.
+    is_reported: Arc<AtomicBool>,
+}
+
+/// The starts of the connectors of one engine, from before the engine runs until it is gone.
+pub(super) struct Launches {
+    files: Arc<PinnedFiles>,
+    /// `None` for an installation without launchers: its packages run with what the user has.
+    services: Option<Services>,
+    home: PathBuf,
+    /// `None` where connectors leave as the user set up.
+    proxied: Option<Proxied>,
+    computer: Arc<ComputerDriver>,
+    /// The starts that may call the computer driver.
+    drives: Mutex<HashSet<LaunchIdentity>>,
+    reach: Arc<LocalReach>,
+    /// The starts in a container.
+    contained: Mutex<HashSet<LaunchIdentity>>,
+    /// Where the last start of each connector stands, by its folder and its name.
+    rows: Mutex<BTreeMap<(String, String), LaunchSnapshot>>,
+    /// The starts whose connections are reported.
+    leaving: Mutex<HashMap<LaunchIdentity, Leaving>>,
+    /// The requests for files that are not answered, each while its flag stands.
+    wanted: Mutex<HashMap<u64, Arc<AtomicBool>>>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Launches {
+    pub fn new(
+        files: Arc<PinnedFiles>,
+        services: Option<Services>,
+        home: PathBuf,
+        proxied: Option<Proxied>,
+        computer: Arc<ComputerDriver>,
+        reach: Arc<LocalReach>,
+    ) -> Self {
+        Self {
+            files,
+            services,
+            home,
+            proxied,
+            computer,
+            drives: Mutex::default(),
+            reach,
+            contained: Mutex::default(),
+            rows: Mutex::default(),
+            leaving: Mutex::default(),
+            wanted: Mutex::default(),
+        }
+    }
+
+    /// The launchers the engine is started with.
+    pub fn launchers(&self) -> Option<&LauncherEnvironment> {
+        self.services.as_ref().map(Services::launchers)
+    }
+
+    /// The same programs for the installation an extension declares, once they were found to be what was packed.
+    pub fn addon_runners(&self) -> Option<AddonRunners> {
+        self.services.as_ref().and_then(Services::checked).map(LauncherEnvironment::for_addons)
+    }
+
+    /// What the installation has for the process of `connector`.
+    pub fn app_places(&self, connector: &str) -> AppPlaces {
+        self.services.as_ref().map(|services| services.app_places(connector)).unwrap_or_default()
+    }
+
+    /// Notes where a start stands. What arrives late says nothing.
+    pub fn changed(&self, snapshot: LaunchSnapshot) {
+        let mut rows = lock(&self.rows);
+        let of = (snapshot.identity.directory.clone(), snapshot.identity.server.clone());
+        let is_late = |known: &LaunchSnapshot| {
+            known.identity.attempt == snapshot.identity.attempt && known.sequence >= snapshot.sequence
+        };
+        if !rows.get(&of).is_some_and(is_late) {
+            rows.insert(of, snapshot);
+        }
+    }
+
+    /// Whether `identity` is the last start of its connector.
+    fn is_current(&self, identity: &LaunchIdentity) -> bool {
+        let of = (identity.directory.clone(), identity.server.clone());
+        lock(&self.rows).get(&of).is_some_and(|row| row.identity == *identity)
+    }
+
+    /// A start gave back what it had. A connector that runs goes on leaving the way it was started with, and
+    /// only its connections are nobody's any more.
+    pub fn ended(&self, holding: LaunchHolding, identity: &LaunchIdentity) {
+        match holding {
+            LaunchHolding::Egress => {
+                if let Some(leaving) = lock(&self.leaving).remove(identity) {
+                    leaving.is_reported.store(false, Ordering::SeqCst);
+                }
+            }
+            LaunchHolding::ComputerHost => {
+                if lock(&self.drives).remove(identity) {
+                    self.computer.take_back([identity]).aside();
+                }
+            }
+            LaunchHolding::Container => {
+                if lock(&self.contained).contains(identity) {
+                    self.reach.containers.give_back(|of| of == identity);
+                }
+            }
+        }
+    }
+
+    /// The engine waits for the container of `identity` from here on, and may give it back.
+    pub fn awaits_container(&self, identity: &LaunchIdentity) {
+        let mut contained = lock(&self.contained);
+        contained.retain(|known| self.reach.containers.holds(|of| of == known));
+        contained.insert(identity.clone());
+        self.reach.containers.awaits(identity);
+    }
+
+    /// Whether a container is made or runs for the connector `name` in `folder`.
+    pub fn contains(&self, folder: &str, name: &str) -> bool {
+        let contained = lock(&self.contained);
+        let is_it = |of: &LaunchIdentity| of.directory == folder && of.server == name && contained.contains(of);
+        self.reach.containers.holds(is_it)
+    }
+
+    /// How it is with the application a connector works in.
+    pub fn app_state(&self, app: &NeededApp<'_>, may_write: &dyn Fn(&Path) -> bool) -> Option<AppState> {
+        self.reach.app_state(app, may_write)
+    }
+
+    /// The engine waits for the answer to its `request` for a file from here on.
+    pub fn awaits(&self, request: u64) {
+        lock(&self.wanted).insert(request, Arc::new(AtomicBool::new(true)));
+    }
+
+    /// It does not any more.
+    pub fn cancelled(&self, request: u64) {
+        if let Some(wanted) = lock(&self.wanted).get(&request) {
+            wanted.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// The engine is gone: nobody waits for anything.
+    pub fn close(&self) {
+        for flag in lock(&self.wanted).drain().map(|(_, flag)| flag) {
+            flag.store(false, Ordering::SeqCst);
+        }
+        for leaving in lock(&self.leaving).drain().map(|(_, leaving)| leaving) {
+            leaving.is_reported.store(false, Ordering::SeqCst);
+        }
+        // Also those that were given back and are not gone yet.
+        let contained = std::mem::take(&mut *lock(&self.contained));
+        self.reach.containers.give_back(|of| contained.contains(of));
+        let drives = std::mem::take(&mut *lock(&self.drives));
+        self.computer.take_back(&drives).wait();
+        self.reach.containers.wait_gone(|of| contained.contains(of));
+    }
+
+    /// Answers what the start of a connector asks.
+    pub fn answer(&self, asked: &ConnectorLaunchRequest, by: &AskingLaunch<'_>) -> ConnectorLaunchReply {
+        match asked {
+            ConnectorLaunchRequest::ResolveAssets => match self.services.as_ref().and_then(Services::checked) {
+                Some(launchers) => ConnectorLaunchReply::Assets(Box::new(launchers.clone())),
+                None => ConnectorLaunchReply::Failed(String::from("the bundled launchers are not what was packed")),
+            },
+            ConnectorLaunchRequest::RuntimeDependencies { identity } => ConnectorLaunchReply::Dependencies(
+                (by.programs)(identity).map_or_else(RuntimeDependencies::default, |of| {
+                    dependencies(&of, |program| locate_program(program, &self.home))
+                }),
+            ),
+            ConnectorLaunchRequest::BeginEgress { identity } => self.begin_egress(identity, Arc::clone(&by.report)),
+            ConnectorLaunchRequest::AppEndpoints { identity, app } => {
+                // What a container waits for is a Docker that answers, whichever application that is.
+                if (by.programs)(identity).is_some_and(|of| of.is_contained) {
+                    let unix_sockets = self.reach.containers.answers_at(by.may_write).into_iter().collect();
+                    return ConnectorLaunchReply::AppEndpoints(AppEndpoints {
+                        unix_sockets,
+                        ..AppEndpoints::default()
+                    });
+                }
+                let Some(state) = self.reach.listens(&app.bundle_id, by.may_write) else {
+                    return ConnectorLaunchReply::Failed(String::from("this system does not say what runs"));
+                };
+                // One that listens nowhere is let to nothing, and the connector says so itself.
+                let AppPlacesNow { ports, sockets } =
+                    if let AppState::Listens(places) = state { places } else { AppPlacesNow::default() };
+                ConnectorLaunchReply::AppEndpoints(AppEndpoints {
+                    loopback_ports: ports.into_iter().collect(),
+                    unix_sockets: sockets.into_iter().collect(),
+                })
+            }
+            ConnectorLaunchRequest::ContainerStart { identity, start } => {
+                let leaving = lock(&self.leaving).get(identity).map(|leaving| leaving.credential.clone());
+                let leaves_by = self.proxied.as_ref().map(|proxied| proxied.port).zip(leaving);
+                let around = ContainerSurroundings { may_write: by.may_write, leaves_by, opens: by.opens };
+                match self.reach.containers.start(identity, start, &around) {
+                    Ok((started, channel_id)) => ConnectorLaunchReply::Container { started, channel_id },
+                    Err(why) => ConnectorLaunchReply::Failed(serde_json::to_string(&why).unwrap_or_default()),
+                }
+            }
+            ConnectorLaunchRequest::CuaHostGrant { identity } => match self.computer.grant(identity) {
+                Ok(grant) => {
+                    lock(&self.drives).insert(identity.clone());
+                    ConnectorLaunchReply::ComputerHost(grant)
+                }
+                Err(why) => ConnectorLaunchReply::Failed(why),
+            },
+        }
+    }
+
+    fn begin_egress(
+        &self,
+        identity: &LaunchIdentity,
+        report: Arc<dyn Fn(EgressEvidence) + Send + Sync>,
+    ) -> ConnectorLaunchReply {
+        let Some(Proxied { proxy, port, fence }) = &self.proxied else {
+            return ConnectorLaunchReply::WayOut(ConnectorWayOut::default());
+        };
+        self.ended(LaunchHolding::Egress, identity);
+        let is_reported = Arc::new(AtomicBool::new(true));
+        let (of, starts) = (identity.clone(), Arc::clone(&is_reported));
+        let minted = proxy.mint_watched_lease(
+            *fence,
+            Arc::new(move |target, outcome| {
+                if starts.load(Ordering::SeqCst) {
+                    let host = match &target.host {
+                        EgressHost::Name(name) => name.clone(),
+                        EgressHost::Ipv4(address) => address.to_string(),
+                        EgressHost::Ipv6(address) => address.to_string(),
+                    };
+                    report(EgressEvidence { identity: of.clone(), host, port: target.port, outcome });
+                }
+            }),
+        );
+        match minted {
+            Ok(minted) => {
+                let way_out = ConnectorWayOut::through(*port, &minted.token);
+                lock(&self.leaving).insert(identity.clone(), Leaving { credential: minted.token, is_reported });
+                ConnectorLaunchReply::WayOut(way_out)
+            }
+            Err(error) => ConnectorLaunchReply::Failed(error.to_string()),
+        }
+    }
+
+    /// Answers the `request` for a file, or for what is in it; `progress` hears how it goes. It takes as long as
+    /// the file is on its way.
+    pub fn file(
+        &self,
+        request: u64,
+        asked: &PinnedFileRequest,
+        progress: &dyn Fn(PinnedFileProgress),
+    ) -> PinnedFileDelivery {
+        let Some(wanted) = lock(&self.wanted).get(&request).cloned() else { return failed(NotThere::CANCELLED) };
+        let is_wanted = || wanted.load(Ordering::SeqCst);
+        let ended = match &asked.entry_for {
+            Some(binding) => {
+                let declared = self.services.as_ref().filter(|_| self.is_current(&binding.identity));
+                let declared = declared.and_then(|services| services.declared(&binding.entry));
+                let declared = declared.filter(|declared| declared.recipe_sha256 == binding.recipe_sha256);
+                self.content(asked, declared.as_ref(), &is_wanted, progress)
+            }
+            None => self.whole(asked, &is_wanted, progress),
+        };
+        lock(&self.wanted).remove(&request);
+        let delivered = ended.and_then(|(path, via)| {
+            let path = path.into_os_string().into_string();
+            path.map(|path| PinnedFileDelivery::Delivered { path, via })
+                .map_err(|_| NotThere::unknown("the path of the file cannot be written down"))
+        });
+        delivered.unwrap_or_else(failed)
+    }
+
+    fn whole(
+        &self,
+        asked: &PinnedFileRequest,
+        is_wanted: &dyn Fn() -> bool,
+        progress: &dyn Fn(PinnedFileProgress),
+    ) -> Result<(PathBuf, PinnedFileSource), NotThere> {
+        let mut received = |received, total| progress(PinnedFileProgress::Received { received, total });
+        let (path, via) = self.files.ensure(&asked.file, is_wanted, &mut received)?;
+        let file = self.files.named(&asked.file);
+        let mirror = self.services.as_ref().zip(file.as_ref());
+        if let Some(place) = mirror.and_then(|(services, file)| services.python_mirror(file)) {
+            // `uv` finds it by the place alone.
+            file.map(|file| self.files.copy_to(&file, &path, &place)).transpose()?;
+        }
+        Ok((path, via))
+    }
+
+    fn content(
+        &self,
+        asked: &PinnedFileRequest,
+        declared: Option<&Declared>,
+        is_wanted: &dyn Fn() -> bool,
+        progress: &dyn Fn(PinnedFileProgress),
+    ) -> Result<(PathBuf, PinnedFileSource), NotThere> {
+        let mut sequence = 0;
+        let mut say = |phase, received, fault| {
+            sequence += 1;
+            let file = asked.file.clone();
+            progress(PinnedFileProgress::Preparation { file, phase, sequence, received, fault });
+        };
+        let platform = self.launchers().map(|launchers| launchers.platform().as_str()).unwrap_or_default();
+        let is_for = |file: &super::pinned_files::PinnedFile| file.is_for(platform);
+        let recipe = declared.and_then(|declared| {
+            let recipe = declared.recipe.iter().find(|recipe| recipe.id == asked.file)?;
+            self.files.named(&asked.file).is_some_and(|file| is_for(&file)).then_some((recipe, declared))
+        });
+        let ended = match recipe {
+            Some((recipe, declared)) => {
+                let of = declared.recipe_sha256.as_str();
+                let mut phase = |phase, received| say(phase, received, None);
+                self.files.prepare(recipe, of, platform, is_wanted, &mut phase)
+            }
+            None => Err(NotThere::unknown("Managed pinned-file binding, declaration or recipe is not current")),
+        };
+        if let (Err(NotThere { error, failure }), true) = (&ended, is_wanted()) {
+            say(PreparationPhase::Failed, None, Some((*error, failure.clone())));
+        }
+        ended
+    }
+}
+
+fn failed(NotThere { error, failure }: NotThere) -> PinnedFileDelivery {
+    PinnedFileDelivery::Failed { error, failure }
+}
+
+/// The programs of `of` as `find` has them. Those what runs the package brings itself are left to it.
+fn dependencies(of: &ConnectorPrograms, find: impl Fn(&str) -> Option<PathBuf>) -> RuntimeDependencies {
+    let brought = brought_along(&of.command);
+    let mut found = RuntimeDependencies::default();
+    for program in &of.needed {
+        if found.runtime_dep.contains(program) {
+            continue;
+        }
+        found.runtime_dep.push(program.clone());
+        if brought.contains(&program.as_str()) {
+            continue;
+        }
+        match find(program).and_then(|path| path.into_os_string().into_string().ok()) {
+            Some(path) => drop(found.executables.insert(program.clone(), path)),
+            None => found.missing.push(program.clone()),
+        }
+    }
+    found
+}
+
+/// The programs that come with what runs the package of `command`; none when it runs none
+/// (`connectorPackageRunner`).
+fn brought_along(command: &[Option<String>]) -> &'static [&'static str] {
+    let Some(words) = command.iter().map(Option::as_deref).collect::<Option<Vec<_>>>() else { return &[] };
+    let Some((program, words)) = words.split_first() else { return &[] };
+    let program = Path::new(program).file_name().and_then(|name| name.to_str()).unwrap_or_default();
+    // What is behind `--` is the connector's own.
+    let words: Vec<_> = words.iter().take_while(|word| **word != "--").collect();
+    match program {
+        "uvx" => &OF_UV,
+        "npx" => &OF_NPM,
+        "uv" if words.windows(2).any(|pair| *pair[0] == "tool" && *pair[1] == "run") => &OF_UV,
+        "npm" if words.iter().find(|word| !word.starts_with('-')).is_some_and(|word| ["exec", "x"].contains(word)) => {
+            &OF_NPM
+        }
+        _ => &[],
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#[path = "../../../../tests/unit/connector_launches.rs"]
+mod tests;

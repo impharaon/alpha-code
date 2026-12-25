@@ -122,7 +122,7 @@ describe("#1115 频道图标是生成物,不进版本控制", () => {
 
     // 反证:同一把尺子对**不该被忽略**的兄弟资源必须答 false,否则一个「恒答 true」的
     // 实现(比如仓根多了一条 `*`)也能让上面全绿。
-    expect(ignored("packages/ui-mac/resources/NOTICE.txt")).toBe(false)
+    expect(ignored("packages/ext/resources/NOTICE.txt")).toBe(false)
     expect(ignored(`${CHANNEL_SRC}/prod/icon.icns`)).toBe(false)
   })
 

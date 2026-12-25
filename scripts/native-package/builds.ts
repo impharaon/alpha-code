@@ -85,13 +85,14 @@ export function turnProblems(bodies: readonly string[], told: Told): string[] {
 /** Why `manifest` is none that says which build an engine is. */
 export function manifestProblems(manifest: Partial<RuntimeManifest> | null | undefined): string[] {
   if (manifest?.schemaVersion !== 2) return [`the runtime manifest has the version ${manifest?.schemaVersion}, and only version 2 names its build`]
-  const { buildId, sdkMode, version, node, engine, files } = manifest
+  const { buildId, sdkMode, version, node, engine, files, components } = manifest
   if (!buildId || !(buildId in BUILDS)) return [`the runtime manifest names the build ${buildId}`]
   return [
     ...(sdkMode === BUILDS[buildId] ? [] : [`the runtime manifest says that ${buildId} asks models through ${sdkMode}`]),
     ...(engine === ENGINE_VERSION ? [] : [`the runtime manifest says that ${buildId} is made of OpenCode ${engine}`]),
     ...(node === NODE_VERSION ? [] : [`the runtime manifest says that ${buildId} runs on Node ${node}, and Node ${NODE_VERSION} is the one of the product`]),
     ...(version ? [] : ["the runtime manifest names no version of the application"]),
+    ...(components?.length ? [] : ["the runtime manifest does not say what the services beside the engine are made of"]),
     // Said by the files too, so a build without its module is known before it runs.
     ...((files ?? []).filter((file) => RUST_SDK.test(file.path)).map((file) => file.path).join() === (BUILDS[buildId] === "rust" ? RUST_SDK_MODULE : "") ? [] : [`the files of ${buildId} ${BUILDS[buildId] === "rust" ? "lack" : "hold"} the module of the Rust AI SDK`]),
   ]

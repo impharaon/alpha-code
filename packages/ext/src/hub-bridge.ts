@@ -31,10 +31,10 @@ import { PLUGIN_SOURCE_SEARCH_REPLY_TIMEOUT_MS } from "../host/shared/plugin-sou
 import { createUnattendedState } from "./policy/unattended"
 import { parseDocumentHostReply, isDeferredDocumentCheck, type DocumentHostRequest, type DocumentHostReplyMessage, type DeferredDocumentCheck, type DocumentCheckAdmission } from "../../util/src/codepuppy-document"
 import type { ToolPolicyWriter } from "./policy/resolver"
-import type { PackageManagerAuthorization, PackageManagerExecutionLease, PackageManagerHelperLease, PreparedShellExecution, PreparedShellDelegate } from "@opencode/plugin/codepuppy-package-manager"
+import type { PackageManagerAuthorization, PackageManagerExecutionLease, PackageManagerHelperLease, PackageInstallOutcome, PreparedShellExecution, PreparedShellDelegate } from "@opencode/plugin/codepuppy-package-manager"
 import type { PackageManagerCommand, packageManagerExecutionSource } from "../engine/package-manager-plan"
 import { mayLeaveFence } from "../host/shared/software-install-command"
-import { takeInstallApproval } from "./policy/install-approval"
+import { recordInstallOutcome, takeInstallApproval } from "./policy/install-approval"
 import {
   buildPackageManagerControlRequest,
   parsePackageManagerControlReply,
@@ -105,7 +105,7 @@ type VideoAction = VideoBridgeRequest extends infer Request ? Request extends Vi
 export type HubBridge = {
   authorizePackageManagerExecution(input: PackageManagerAuthorization): Promise<PackageManagerExecutionLease | PackageManagerHelperLease>
   bindPackageManagerShell(input: { executionID: string; pid: number }): Promise<void>
-  finishPackageManagerExecution(input: { executionID: string }): Promise<void>
+  finishPackageManagerExecution(input: { executionID: string }): Promise<readonly PackageInstallOutcome[]>
   cancelPackageManagerExecution(input: Omit<Extract<PackageManagerControl, { op: "cancel" }>, "op">): Promise<void>
   video(input: VideoAction): Promise<VideoBridgeReply | BridgeFailure>
   /** #1897:原生云工具交给 main 执行;`timeoutMs` 按工具给(生图 / 识图远超默认的 20 秒)。 */
@@ -389,7 +389,7 @@ export function createHubBridge(
       return result.lease
     },
     bindPackageManagerShell: async (input) => { await packageManagerControl({ op: "bind", ...input }) },
-    finishPackageManagerExecution: async (input) => { await packageManagerControl({ op: "finish", ...input }) },
+    finishPackageManagerExecution: async (input) => (await packageManagerControl({ op: "finish", ...input })).installs ?? [],
     cancelPackageManagerExecution: async (input) => { await packageManagerControl({ op: "cancel", ...input }) },
     video: (input) =>
       ask(
@@ -566,7 +566,7 @@ export type PackageManagerPlanner = {
 
 let authorizationFailureLogged = false
 export async function delegatePackageManagerShell(shell: { delegatePreparedShell(handler: (input: PreparedShellExecution) => Promise<PreparedShellDelegate | undefined>): Promise<void> }, bridge: HubBridge, planner: PackageManagerPlanner) {
-  const authorize = async (input: PreparedShellExecution) => {
+  const authorize = async (input: PreparedShellExecution): Promise<PackageManagerExecutionLease & Pick<PackageManagerHelperLease, "awaited" | "fence">> => {
     // #2000 C1 review: with this call's install approval, taken once (policy/install-approval.ts).
     const approvedCommands = takeInstallApproval(input)
     const commands = planner.plan(input).filter((command) => mayLeaveFence(command, approvedCommands))
@@ -588,14 +588,14 @@ export async function delegatePackageManagerShell(shell: { delegatePreparedShell
       }
       return undefined
     })
-    if (!lease || lease.nodes.length === 0) return
+    if (!lease || (lease.nodes.length === 0 && !lease.awaited)) return
     return {
-      executionSource: lease.executionSource,
-      privateInput: lease.shellPrivateInput,
+      ...(lease.nodes.length ? { executionSource: lease.executionSource, privateInput: lease.shellPrivateInput } : {}),
+      ...(lease.fence === undefined ? {} : { fence: lease.fence }),
       bindProcess: (input) => bridge.bindPackageManagerShell({ executionID: lease.executionID, ...input }),
       // Notifications to main: a failure must not stop the Shell's own timeout kill, removal or completion.
       cancel: (reason) => bridge.cancelPackageManagerExecution({ executionID: lease.executionID, reason }).catch(() => {}),
-      finish: () => bridge.finishPackageManagerExecution({ executionID: lease.executionID }).catch(() => {}),
+      finish: () => bridge.finishPackageManagerExecution({ executionID: lease.executionID }).then((installs) => recordInstallOutcome(input, installs), () => {}),
     }
   })
 }

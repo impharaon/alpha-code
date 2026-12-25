@@ -9,8 +9,8 @@ use codepuppy_contracts::primitives::LeaseId;
 use codepuppy_contracts::storage::StorageFailure;
 use codepuppy_ui::Message;
 use codepuppy_workspace::{
-    DomainError, DraftKey, FileError, FileFailure, FileRecoveryAction, GitChange, GitChangeKind, GitError, GitHunk,
-    GitLineKind, IdentityError, SaveState, TreeRow, TreeRowKind, TypedLine, WindowWork,
+    ChangedPart, DomainError, DraftKey, FileError, FileFailure, FileRecoveryAction, GitChange, GitChangeKind, GitError,
+    GitHunk, GitLineKind, IdentityError, LineChange, SaveState, TreeRow, TreeRowKind, TypedLine, WindowWork,
 };
 use feature_workspace::{
     AutoSaveStatus, ChangeKind, ChangedFileView, DiffLineKind, DiffLineView, DraftProblemView, DraftStep, DraftView,
@@ -360,9 +360,6 @@ pub fn page_props(
     props
 }
 
-/// Lines of what a save changes that a page shows, of each kind.
-const DRAFT_DIFF_LINES: usize = 200;
-
 /// Whether what `pane` shows is the text of a file, which can be edited.
 pub fn shows_text(pane: &codepuppy_preview::PaneSnapshot) -> bool {
     use codepuppy_preview::{ContentKind, PreviewBody, PreviewStatus};
@@ -375,6 +372,19 @@ pub fn shows_text(pane: &codepuppy_preview::PaneSnapshot) -> bool {
         }
         _ => false,
     }
+}
+
+fn changed_part(part: ChangedPart) -> UnifiedDiffHunkView {
+    let line = |(change, text)| {
+        let kind = match change {
+            LineChange::Stays => DiffLineKind::Context,
+            LineChange::Goes => DiffLineKind::Removed,
+            LineChange::Comes => DiffLineKind::Added,
+        };
+        DiffLineView { kind, text }
+    };
+    let [old, new] = part.begins;
+    UnifiedDiffHunkView { header: format!("@@ -{old} +{new} @@"), lines: part.lines.into_iter().map(line).collect() }
 }
 
 /// Adds to `props` what the window is in the middle of: the folder it chooses, the files it changed and
@@ -401,8 +411,8 @@ pub fn show_work(
         }
     }
     props.draft = shown.and_then(|key| Some((key, work.drafts.get(key)?))).map(|(key, draft)| {
-        let (gone, new) = draft.changed_lines(DRAFT_DIFF_LINES);
-        let line = |kind| move |text| DiffLineView { kind, text };
+        let parts = draft.changed_parts();
+        let incomparable = parts.is_none();
         DraftView {
             path: key.path.clone(),
             lines: draft.listed().map(|(index, text)| (index, text.to_owned())).collect(),
@@ -411,11 +421,8 @@ pub fn show_work(
             changed: draft.is_changed(),
             saving: work.save == SaveState::Saving,
             problem: draft.error().map(draft_problem),
-            diff: gone
-                .into_iter()
-                .map(line(DiffLineKind::Removed))
-                .chain(new.into_iter().map(line(DiffLineKind::Added)))
-                .collect(),
+            diff: parts.unwrap_or_default().into_iter().map(changed_part).collect(),
+            incomparable,
         }
     });
 }

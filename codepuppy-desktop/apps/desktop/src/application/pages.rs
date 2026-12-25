@@ -8,7 +8,7 @@ use super::*;
 use crate::bindings::dialog::{self as dialog_binding, DialogPress};
 use crate::bindings::problems as problems_binding;
 use crate::bindings::updates::{self as updates_binding, UpdatePress};
-use crate::bindings::{about as about_binding, broken, gone};
+use crate::bindings::{about as about_binding, broken, gone, project_trust as project_trust_binding};
 use crate::windows::{PresentedPage, PresentedWorkspace};
 
 /// A place of the window frame.
@@ -85,13 +85,15 @@ impl HostCore {
                 let keychain = codepuppy_platform::host_target() == codepuppy_platform::HostTarget::MacOs;
                 let clear =
                     || parts.data_clear().question().map(|asked| dialog_binding::clear_view(asked, keychain, &catalog));
+                let project =
+                    || parts.extensions().project_question().map(|asked| project_trust_binding::view(asked, &catalog));
                 let news = || {
                     let text = self.system.news().text(drawing.state.summary.locale);
                     text.filter(|_| parts.system().reads_news()).map(updates_binding::news_dialog)
                 };
                 let chat = parts.shell().dialog().map(|asked| dialog_binding::view(asked, &catalog));
                 let about = || parts.system().reads_about().then(|| about_binding::view(self.system.news().version()));
-                chat.or_else(clear).or_else(news).or_else(about)
+                chat.or_else(clear).or_else(news).or_else(about).or_else(project)
             }
             Place::Palette => drawing.state.parts.palette().view(),
             Place::Tools => {
@@ -190,11 +192,15 @@ impl DesktopHost {
             },
             Place::Dialog if updates_binding::press(intent).is_some() => self.update_intent(window, intent),
             Place::Dialog if about_binding::leaves(intent) => self.core.borrow_mut().show_about(window, false),
+            Place::Dialog if let Some(decision) = project_trust_binding::press(intent) => {
+                self.core.borrow_mut().answer_project_question(window, decision)
+            }
             Place::Dialog => match dialog_binding::press(intent) {
                 Some(DialogPress::Confirm) => self.core.borrow_mut().answer_dialog(window),
                 Some(DialogPress::Cancel) => self.core.borrow_mut().leave_dialog(window),
-                Some(DialogPress::Clear(level)) => self.core.borrow_mut().clear_as_asked(window, level),
-                Some(DialogPress::ClearNothing) => self.core.borrow_mut().clear_nothing(window),
+                Some(DialogPress::AskToClear(level)) => self.core.borrow_mut().ask_to_clear(window, level),
+                Some(DialogPress::Clear(level)) => self.clear_as_asked(window, level),
+                Some(DialogPress::ClearNothing) => self.core.borrow_mut().own::<ClearScope>().clear_nothing(window),
                 None => Ok(()),
             },
             Place::Palette => self.palette_intent(window, intent),

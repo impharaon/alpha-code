@@ -4,8 +4,11 @@
 
 use codepuppy_contracts::entities::{CanonicalDirectory, IdError, SessionId};
 use codepuppy_contracts::models::{EngineModelRef, ReasoningVariantId};
+use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::IdMintPort;
 use codepuppy_contracts::session::{PromptDelivery, PromptPartSnapshotV1, PromptSubmissionSnapshot};
+
+use crate::composer::ENGINE_AGENT;
 
 /// Where a submission comes from; it fixes the queue delivery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -44,12 +47,14 @@ pub struct PromptInput {
     pub text: String,
     pub parts: Vec<PromptPartSnapshotV1>,
     pub agent: Option<String>,
+    /// What the chat shows as the tier of this submission.
+    pub tier: Option<PermissionTier>,
     pub model: Option<EngineModelRef>,
     pub variant: Option<ReasoningVariantId>,
 }
 
 /// Same destination and content. A new-session input matches the previous submission of the
-/// same draft, whose session id was minted for it. Delivery is not content.
+/// same draft, whose session id was minted for it. Delivery and tier are not content.
 fn same_content(previous: &PromptSubmissionSnapshot, next: &PromptInput) -> bool {
     let same_session = match &next.session_id {
         Some(session) => previous.session_id.as_ref() == Some(session),
@@ -65,8 +70,8 @@ fn same_content(previous: &PromptSubmissionSnapshot, next: &PromptInput) -> bool
 }
 
 /// Assigns the submission ids. `previous` must be the last submission prepared for the same
-/// draft. Unchanged content reuses its session and message ids (only the delivery follows the
-/// new origin); any change mints a new message id. A new session keeps the id minted for it
+/// draft. Unchanged content reuses its session and message ids (only the delivery and the tier are
+/// those of now); any change mints a new message id. A new session keeps the id minted for it
 /// while the directory is unchanged, so an unconfirmed creation is never duplicated.
 pub fn prepare_submission(
     previous: Option<&PromptSubmissionSnapshot>,
@@ -75,7 +80,7 @@ pub fn prepare_submission(
 ) -> Result<PromptSubmissionSnapshot, IdError> {
     let delivery = next.origin.delivery();
     if let Some(previous) = previous.filter(|previous| same_content(previous, &next)) {
-        return Ok(PromptSubmissionSnapshot { delivery, ..previous.clone() });
+        return Ok(PromptSubmissionSnapshot { delivery, tier: next.tier, ..previous.clone() });
     }
     let pending_session = previous
         .filter(|previous| previous.directory == next.directory)
@@ -92,7 +97,20 @@ pub fn prepare_submission(
         text: next.text,
         parts: next.parts,
         agent: next.agent,
+        tier: next.tier,
         model: next.model,
         variant: next.variant,
     })
+}
+
+/// The agent to put in force before `submission` goes to a session that has `current`. The tier the user sees is
+/// the one their message runs in, whatever an earlier message that was not sent after all left behind. `None`:
+/// the session has the right one, or nobody knows which that is.
+pub fn agent_to_select<'a>(submission: &'a PromptSubmissionSnapshot, current: Option<&str>) -> Option<&'a str> {
+    let of_tier = || {
+        let tier = submission.tier?;
+        // A session that was never given an agent works as the engine's own.
+        tier.agent_name().or_else(|| current.map(|_| ENGINE_AGENT))
+    };
+    submission.agent.as_deref().or_else(of_tier).filter(|agent| current != Some(*agent))
 }

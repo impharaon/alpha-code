@@ -95,9 +95,6 @@ impl HostCore {
     }
 }
 
-/// The section of the settings where the user clears what this computer keeps.
-const CLEARS_DATA: SettingsSectionTab = SettingsSectionTab::Diagnostics;
-
 impl DesktopHost {
     /// Opens a window on `surface` in the host's locale and the look of the settings.
     pub fn open_window(&self, surface: Surface) -> WindowShell {
@@ -109,22 +106,23 @@ impl DesktopHost {
     pub fn open_window_with(&self, surface: Surface, locale: Locale, theme: Option<ThemeChoice>) -> WindowShell {
         // A new window composes in the workspace named on the command line; without one it begins in the
         // default folder once it is polled (`begin_in_a_folder`). The data root is never a workspace.
-        let folder = self.core.borrow().workspace.default_directory().cloned();
+        let folder = self.core.borrow().workspace.first_folder();
         self.add_window(surface, locale, theme, folder)
     }
 
     /// Opens a window that composes in `folder`, whatever the others are in.
     pub fn open_window_in(&self, folder: CanonicalDirectory) -> WindowShell {
         let locale = self.core.borrow().kernel.locale;
-        self.add_window(FIRST_PAGE, locale, None, Some(folder))
+        self.add_window(FIRST_PAGE, locale, None, Some((folder, true)))
     }
 
+    /// Opens a window in `folder`, and whether the user named that.
     fn add_window(
         &self,
         surface: Surface,
         locale: Locale,
         theme: Option<ThemeChoice>,
-        folder: Option<CanonicalDirectory>,
+        folder: Option<(CanonicalDirectory, bool)>,
     ) -> WindowShell {
         let mut core = self.core.borrow_mut();
         let window = core.kernel.ids.mint_window_id();
@@ -141,10 +139,10 @@ impl DesktopHost {
             chosen => (chosen, None),
         };
         let chat = now
-            .and_then(|directory| core.attach(&directory, window).ok())
+            .and_then(|(directory, by_user)| core.attach(&directory, window, by_user).ok())
             .map(|(workspace, directory)| ChatSlot { workspace, directory, session: None });
         let mut state = WindowState::new(summary, chat);
-        state.opening.extend(later.map(Opening::Folder));
+        state.opening.extend(later.map(|(directory, by_user)| Opening::Folder { directory, by_user }));
         arrange_columns(core.shell.layout(), &mut state.columns);
         core.windows.insert(window, state);
         core.show_unsent(window);
@@ -292,7 +290,7 @@ impl DesktopHost {
                 return self.automation_action(window, AutomationAction::RunNow(id));
             }
             CommandRoute::ToggleTheme => {
-                self.core.borrow_mut().switch_scheme(window)?;
+                self.core.borrow_mut().own::<SettingsScope>().switch_scheme(window)?;
             }
             CommandRoute::SignIn => {
                 let edition = self.core.borrow().account.edition();
@@ -316,7 +314,7 @@ impl DesktopHost {
                 let WindowSummary { locale, .. } = self.window(window).ok_or(HostError::UnknownWindow)?;
                 // It looks like what is saved; the switch of the window it was opened from is of that one only.
                 let opened = self.open_window_with(FIRST_PAGE, locale, None).window();
-                self.core.borrow_mut().keep_unsaved_scheme(window, opened);
+                self.core.borrow_mut().own::<SettingsScope>().keep_unsaved_scheme(window, opened);
             }
             CommandRoute::NewChat => return self.go_to_new_chat(window),
             CommandRoute::Trail(step) => return self.go_along(window, step),
@@ -331,10 +329,7 @@ impl DesktopHost {
             CommandRoute::UninstallHelp => self.core.borrow_mut().open_uninstall_help(window),
             CommandRoute::Licences => return self.core.borrow_mut().open_licences(window),
             CommandRoute::About => return self.core.borrow_mut().show_about(window, true),
-            CommandRoute::ClearData => {
-                self.set_surface(window, Surface::Settings);
-                self.settings_action(window, SettingsAction::SelectSection(CLEARS_DATA))?;
-            }
+            CommandRoute::ClearData => return self.core.borrow_mut().own::<ClearScope>().ask_what_to_clear(window),
         }
         Ok(())
     }

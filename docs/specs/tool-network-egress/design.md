@@ -11,15 +11,18 @@ coverage:
   - {spec_version: 4, clauses: [BR-02, BR-05, AC-01, AC-06], by: DESIGN-safety-4tier-scheme-b, evidence: "四档设计 §4.1、§4.5、§4.6、§4.8、§4.12、§6"}
   - {spec_version: 4, clauses: [BR-08, AC-08], unaffected: "只改档位名称，机制不变"}
   - {spec_version: 4, clauses: [BR-04, BR-06, BR-07, BR-11], unaffected: "只把引用补成跨仓全名，要求未变"}
+  - {spec_version: 5, clauses: [BR-01, BR-12, BR-13, BR-14, AC-02, AC-15, AC-16, AC-17, AC-18], evidence: "§4.10 授权对象、当前路线与实际目标。AC-15 同根步骤快照、AC-17 有效映射与终点可见性，修订 §4.2、§4.7"}
 review:
-  rounds: 1
-  reviewed_sha: "18cd91b67f"
-  verdict: "FIX-THEN-MERGE; v2.1 (§4.9, I-46) R1 1 Major 2 Minor accepted and corrected (v2 base: R1 at 85b4f6c8e5, 3 Major 4 Minor corrected)"
+  rounds: 2
+  reviewed_sha: "d9022f96febc30ed39d8adb6b2fe56d7bf39fa28"
+  verdict: pass-with-notes
 owners: [owner]
-last_reviewed: 2026-11-27
+last_reviewed: 2026-12-25
 ---
 
 # DESIGN-tool-network-egress｜对话内联网批准与站点记忆技术设计
+
+> **现行增量（2026-12-25）**　规格 v5 的有效差量见 §4.10。v3 冻结基线、v4 四档差量及 §10 历史审查仍可追溯。下文旧实现中的 main 职责在原生端按[共享设计 §3、§4.1](https://github.com/impharaon/alpha-work/blob/main/docs/specs/codepuppy-native-upgrade/execution-permissions.md#41-权限生命周期)分配。没有改变 DNS 解析权或扩大代理覆盖范围。
 
 > **状态与适用范围（2026-12-23 登记）**　原状态 `frozen` 指「技术设计审查后由编排器冻结」，契约 1.1 不再使用这个词，改记为 `approved`，含义不变，也不是新的 owner 批准。
 >
@@ -125,9 +128,9 @@ type EgressDecisionReceipt = {
 
 ### 4.2 main 的活动工具与档位
 
-**新增接缝 N1：main 持有交互会话的联网档位，ext 只报告工具生命周期。** 将当前 `PermMode`、`PERM_AGENT`、`tierAgent` 的纯定义移到桌面 shared 合同，原 UI 与 main 共用同一份，不复制 carrier 名单；配置注入消费同一份 carrier 常量。档位值仍为 `"allow" | "ask" | "readonly"`，无新增用户档位。
+**新增接缝 N1：main 持有交互会话的联网档位，ext 只报告工具生命周期。** 将当前 `PermMode`、`PERM_AGENT`、`tierAgent` 的纯定义移到桌面 shared 合同，原 UI 与 main 共用同一份，不复制 carrier 名单；配置注入消费同一份 carrier 常量。以下是冻结时的三档示例，现行档位按四档设计 §4.15 绑定执行来源。冻结时档位值为 `"allow" | "ask" | "readonly"`，该示例不含后续引入的无沙盒档。
 
-renderer 在现有提交/显式继续入口把实际 `submittedPerm` 通过可信 preload IPC 交给 main，然后才按现有路径切换 agent、发送 prompt/command/shell；覆盖首页、会话、编辑重发、斜杠命令和用户输入的 `!command`（`POST /session/:sessionID/shell`）等同一提交能力的消费者，不在 engine adapter 里作策略决定。切 chip 未提交不改变执行档。联网档位与现有会话级切档一样，在提交时生效；同 session 的在途工具在此刻改读新档位，不从输入文字、引擎数据库 metadata 或工具自报的 tier 学到权限。一次提交失败不自行推断或回滚用户刚提交的档位。
+renderer 在现有提交/显式继续入口把实际 `submittedPerm` 通过可信 preload IPC 交给 main，然后才按现有路径切换 agent、发送 prompt/command/shell；覆盖首页、会话、编辑重发、斜杠命令和用户输入的 `!command`（`POST /session/:sessionID/shell`）等同一提交能力的消费者，不在 engine adapter 里作策略决定。切 chip 未提交不改变执行档。按 v5，新步骤取当时已提交的档位。每个活动工具和 shell 绑定来源步骤快照，在途工具不得改读会话最新值。不从输入文字、引擎数据库 metadata 或工具自报的 tier 学到权限。一次提交失败不自行推断或回滚用户刚提交的档位。
 
 ```ts
 type RuntimeTier = "allow" | "ask" | "readonly"
@@ -184,17 +187,17 @@ main 维护的活动项、可信档位绑定和集合完整性是唯一运行快
 
 1. 沿用 `parseConnectAuthority` 和现有静态/配置授权权威。
 2. 其它目的地先过 `admitUserEgressGrant` 的既有准入；它失败就拒，不能被 allow/remembered 绕过。
-3. 命中临时精确授权或记住站点则放行；否则读**本次**完整快照。活动集合非空且每一 session 的可信档位都是 allow，才进入下述 allow-all 专用公网检查，检查通过后按 §4.5 逐次记账。一次混入 ask/readonly/unknown 就走 §4.1；不把这个放行写成全局临时授权。
+3. 命中临时精确授权或记住站点仍按 §4.10 核对授权范围和目标；否则读**本次**完整快照。活动集合非空且每一活动项来源步骤的可信快照均为自动或无沙盒，才进入下述 allow-all 专用公网检查，检查通过后按 §4.5 逐次记账。合成映射适用 §4.10。一次混入 ask/readonly/unknown 就走 §4.1；不把这个放行写成全局临时授权。
 4. 集合不完整时不能使用全 allow 推论：向仍已知及等待窗口内新出现的活动 session 发卡；空集合也保持 pending 到原期限。调用方/代理不可用不回退直连。
 
 **allow-all 专用公网检查（R1 Major-3，落实 AC-08 第三条）：** 先用 WHATWG IPv4 解析归一数字 host，再用现有 `admitUserEgressGrant` 检查；`127.1`、`10.1`、`169.254.43518` 因此不能自动通放。main 的既有 grants 权威新增纯合同 `admitEgressPass(target: Destination): Destination | undefined` 承载这一步，保留原 CONNECT 地址供卡片和日志显示，不改卡片/记住路径的准入或历史授权语义。
 
-N7 的 allow-all 拨号路径通过目标 lookup 钩子检查本次解析返回的全部 IPv4/IPv6 地址；任一为非公网则返回政策拒绝 403/non-public，不选另一地址掩盖结果，也不回退卡片或直连。数字字面量在调用 net.connect 前也经过同一检查，避免 Node 对字面量跳过 lookup。新增 `isNonPublicEgressAddress(address: string): boolean` 与既有 IPv4 私网判定同属 main grants 权威：复用原 IPv4 规则，IPv4-mapped IPv6 先还原 IPv4；拒回环、未指定、链路本地、ULA、组播和保留地址；特殊用途地址按 [IANA IPv4](https://www.iana.org/assignments/iana-ipv4-special-registry) / [IPv6](https://www.iana.org/assignments/iana-ipv6-special-registry) 的最长前缀 Globally Reachable=false 判定，使用本次读取的 2025-10-09 表及其更具体例外，作为随包固定规则，不增加运行时下载/配置。**`198.18.0.0/15`（含 mapped 表达）明确放行**，与 `network-egress-grants.ts:86-90` 的 fake-IP 前提一致。这些检查只在 allow-all 分支执行；卡片路径原有短写和 DNS 别名处置不变。
+N7 的 allow-all 拨号路径通过目标 lookup 钩子检查本次解析返回的全部 IPv4/IPv6 地址；任一为非公网则返回政策拒绝 403/non-public，不选另一地址掩盖结果，也不回退卡片或直连。数字字面量在调用 net.connect 前也经过同一检查，避免 Node 对字面量跳过 lookup。新增 `isNonPublicEgressAddress(address: string): boolean` 与既有 IPv4 私网判定同属 main grants 权威：复用原 IPv4 规则，IPv4-mapped IPv6 先还原 IPv4；拒回环、未指定、链路本地、ULA、组播和保留地址；特殊用途地址按 [IANA IPv4](https://www.iana.org/assignments/iana-ipv4-special-registry) / [IPv6](https://www.iana.org/assignments/iana-ipv6-special-registry) 的最长前缀 Globally Reachable=false 判定，使用本次读取的 2025-10-09 表及其更具体例外，作为随包固定规则，不增加运行时下载/配置。v5 按 §4.10 识别合成映射。旧版按网段统一放行、仅在此分支核对目标的做法已退役。公网自动放行条件仍只用于本分支。
 
 ```ts
 declare function admitEgressPass(target: Destination): Destination | undefined
 declare function isNonPublicEgressAddress(address: string): boolean
-// 无法识别为 IP 的 lookup 结果按非公网拒绝；198.18/15 例外优先于保留地址规则。
+// 无法识别为 IP 的 lookup 结果按非公网拒绝；v5 合成映射由 §4.10 依据当前路线单独核实。
 ```
 
 ### 4.3 主进程公开给 renderer 的 API
@@ -325,7 +328,7 @@ declare function dialEgressUpstream(
 
 HTTP 以 Node `http.request({method:"CONNECT",host:<代理>,port:<代理>,path:<目标 authority>})` 的 connect 事件取 socket；HTTPS 用 `https.request`，校验代理 TLS，目标 TLS 仍端到端由客户端完成；HTTP 200 才是上游隧道就绪。SOCKS4 使用其 IPv4 目标解析/握手，SOCKS5 使用协议的目标地址握手、代理端解析域名；握手由 main 内部实现，不把 Node `net.connect({host:<代理>})` 的 TCP connect 误认为目标已连通。不需要 Electron raw socket API，也不通过 `net.fetch` 读取/重发目标 HTTP 内容。
 
-`policy.kind === "allow-all"` 时执行 §4.2 的目标 lookup 检查并固定本次通过检查的地址集：直接路由的 net.connect 使用该 lookup 返回的已校验地址，不能二次解析；HTTP(S)/SOCKS 路由也先在 main 调用同一目标 lookup，再把已校验目标 IP 交给 CONNECT/SOCKS 握手，不只检查代理地址、不把未经检查的目标域名交给代理再次解析。目标 TLS SNI/HTTP 内容仍由客户端使用原域名，fake-IP 例外仍按 §4.2 放行。地址字面量直接校验；非公网结果产生 `ENONPUBLIC`，代理将其转为 403/non-public 与结构化 notice，不归到普通 dial-failed。只有完成这些检查才调用 onPass。`existing-authorization` 保持原目标解析/代理端解析语义，不把新增过滤施加到卡片或已有授权路径。
+`policy.kind === "allow-all"` 时执行 §4.2 的目标 lookup 检查并固定本次通过检查的地址集：直接路由的 net.connect 使用该 lookup 返回的已校验地址，不能二次解析；HTTP(S)/SOCKS 路由也先在 main 调用同一目标 lookup，再把已校验目标 IP 交给 CONNECT/SOCKS 握手，不只检查代理地址、不把未经检查的目标域名交给代理再次解析。目标 TLS SNI/HTTP 内容仍由客户端使用原域名，合成映射按 §4.10 复核。地址字面量直接校验；非公网结果产生 `ENONPUBLIC`，代理将其转为 403/non-public 与结构化 notice，不归到普通 dial-failed。只有完成这些检查才调用 onPass。合成映射及终点可见性按 §4.10 判断。`existing-authorization` 保持原目标解析/代理端解析分工。v5 对卡片与已有批准同样复核授权范围，不套用“只限公网”的自动放行规则。
 
 本地 CONNECT 200 只在上述隧道就绪后发出，既有 `head` 与上游握手多读的字节原样送回数据流，保留背压、客户端关闭和隧道统计。当前同步 `dial` 合同升为异步 Promise 就绪合同；代理的 10 秒拨号计时覆盖解析系统路由和上游握手，不计用户等待；客户端关闭或期限触发时通过 signal 取消后续工作并销毁已经创建的上游 socket，迟到的 resolveProxy 结果不得再拨号；原有 TLS 静默计时从本地 200 开始。路由失败可尝试系统给出的下一项，不擅自追加 direct；全部失败仍按已有 dial-failed 的 DNS/TCP/timeout 分层返回 503/502/504。代理解析/握手/认证/循环分别使用错误 code `EPROXYCONFIG` / `EPROXYCONNECT` / `EPROXYAUTH` / `EPROXYLOOP`，按 TCP 层 502 描述，ETIMEDOUT 仍为 504。代理返回 407 是上游代理认证失败，记录该层，不触发联网批准或新增登录对话框。上游口令不进日志。
 
@@ -409,6 +412,29 @@ type ApprovalGroup = {
 - 显示在「未恢复的问题」入口：owner 在 U-43 选了显示在当前对话里。
 - 没有在看任何对话时回退到系统对话框：v2 的 BR-04 已移除系统对话框，规格 v3 保留等待后失败。
 
+### 4.10 谁批准了哪个目标
+
+承接[联网规格 v5](spec.md) BR-01、12～14 与 AC-02、15～18。适用于桌面可管的出口。既有围栏、受管代理、进程内约定与实际无沙盒执行分别举证。不能宣称能拦截未经过代理的全部流量。
+
+**活动归因。** N1 确认的提交与 N2 的活动项按引擎代次、步骤和调用关联。不能用提交的最新值回填正在运行的工具，也不能让一个会话 ID 折叠同根不同档位的并发活动。重载恢复的活动快照同样核对原绑定，来源不完整不作全自动推论。询问档步骤尚未结束时提交自动档，旧步骤的名单外联网仍依原规则询问。反向切档同样保留原快照，混档无法归因沿用 BR-04。工具不得自报档位。
+
+**复核顺序**　先确定主体、活动工具与原始请求（协议、规范主机、端口），再匹配登记、有效临时决定或站点记忆。站点沿用 §4 原有公共后缀、托管例外与精确主机规则，不能由地址反推站点。名单外沿用 BR-04、05、11。无活动不视为全自动，多档无法归因沿用现有卡片。审批返回后、真正拨号或复用前，重核授权有效性与当前路线。规范化数字字面量、映射 IPv6，保留请求名，区分别名链与实际发起的新请求。跨站重定向按新请求重新匹配。对所有可选地址复核，拨号、重试和回退只用本轮已核准目标，不能靠第二次解析换目标。
+
+| 场景 | 原决定能否继续使用 | 应观察的结果 |
+|---|---|---|
+| 名单外自动路径 | §4.2 的活动条件成立且可证明为公网才可自动通过，原先受支持的有效合成映射按下段专项判据。普通混合结果中含非公网仍按原规则拒绝 | 不挑一个公网答案跳过检查，不转卡片或直连。按 §4.5 在政策放行时记一次，拨号结果另记。记录不授予下次访问权 |
+| 已批准站点的公网或普通企业私网 | 在原作用域内继续使用，含 IP 轮换、VPN 或企业 DNS 切换。批准一站不批准整段地址 | GitLab、内部 API、私有模型服务、内部 MCP、开发环境和软件源在原有合法入口可达，零附加确认。无权由此开放未支持的本机模型入口 |
+| 目标落到本机服务 | 普通站点授权不涵盖本机服务，含回环、可确认的本机接口、别名及映射形式。独立有效的本机许可只覆盖原对象与端口 | 无依据时按既有保护拒绝并说明，本机无命中。显式获准的本地开发服务及合法代理第一跳正例须通过。代理端口可用不代表其转发目标获准 |
+| 其它特殊地址、多种结果、不可见终点 | 未指定、链路本地、保留、组播等不自动等同公网或普通企业站点。既有授权逐个核对，未覆盖的候选不得借已覆盖者拨通 | 按既有规则处理，记录可见层级。无法判定的兼容性差异登记待决，不发明一律允许、一律禁用或额外确认的策略 |
+
+**网络环境由事实描述。** [IANA IPv4 地址登记](https://www.iana.org/assignments/iana-ipv4-special-registry/iana-ipv4-special-registry.xhtml)将 `198.18.0.0/15` 列为基准测试用途。它覆盖 198.18 与 198.19。另核对 [IPv6 登记](https://www.iana.org/assignments/iana-ipv6-special-registry/iana-ipv6-special-registry.xhtml)。[Mihomo DNS 配置](https://wiki.metacubex.one/config/dns/)示例为 `198.18.0.1/16`，池与过滤可变。按实际生效的解析方式、当前请求名与地址的映射以及实际承接流量的路线核对。单看进程名、配置、地址段或工具自报均不足。映射有效时把它当传输信息，沿用原站点和可验证目标的判据，不因假地址误弹卡，也不能凭映射证明目标是公网。只有池前缀、显式 IP、过滤命中、映射过期、代理已停或路线变化均不能借旧映射放行。无映射证据按真实可观察地址的既有分类核对。自定义池、IPv6 映射、真私网同段与假地址作成对测试，不按代理品牌写分支。
+
+**有效合成映射但上游终点不可见。** 仅对原自动路径已支持的正常请求，在当前请求名、有效映射和实际承接路线一致、符合原自动条件且无相反目标证据时保留既有通行，按 §4.5 记一笔，不加卡。真实终点仍记待证，不推断公网，不生成记忆。能确认落到本机、普通内网或其它不符合条件的目标时不能用这条例外。不得推广给普通未知地址、过期映射或新增的未证路线。用受控公网服务及代理侧记录验证兼容性，缺少终点证据时不能签收终点正确性。保持 I-48 暂缓。
+
+**连接与授权分开失效。** 账号或项目切换按原作用域重核，用户级站点保持 BR-07。网络、解析或代理变化使受影响的地址证据与池中路线失效，不能据此删除用户批准。新请求及可管理的连接复用检查当前决定和路线，不复用旧隧道绕过撤销。既有长连接内部不可见的请求不宣称逐次可控。多窗口对同一请求只接受一次有效决定，等待时撤销、取消、超时或代次变化后丢弃失效回包。记录来源、原范围、目标类别、路由、原因及可观察结果，脱敏处理，禁止记录令牌、代理口令或请求正文。
+
+**I-48 仍暂缓。** 按 [U-43](https://github.com/impharaon/alpha-work/blob/main/docs/intents/originals/INT-safety.chat.md#u-43)，§4.7 的自动路径仍由本机核验并绑定目标，含 HTTP(S) 与 SOCKS。已有授权原来由上游解析的路径不强制改成本机解析，也不把代理地址或本地旁查当最终目标证明。用受控代理和终点独立日志验证，缺少终点证据标待证。若只有代理可解析或按名过滤使合法链路失败，保留可复现对照，排除环境传递与映射错误后再单独提请决定。禁止借迁移切换解析方、绕过代理或把暂缓当作已解决。
+
 ## 5. 数据与失败
 
 main 单一服务串行处理批准、撤销与 store 更新。同一决定不跨两个写者；临时批准在内存中，记住批准先原子替换 sites 文件再切换内存快照和 revision，成功后才回复 remembered=true。持久化失败仍允许本次运行、返回 remembered=false/io 并在卡片显示“已允许，但未能记住”，不静默冒充已保存。
@@ -433,7 +459,7 @@ v2.1：只有 `listApprovals`（`network-egress-approval.ts:126`）、`decide`�
 
 引用[模块地图](../../architecture/modules.md)和[约束 K1/K2](../../architecture/constraints.md)：本次没有新包/顶层目录；§4 的 N1 消除被触及的 UI/main 档位映射重复风险，自动化权威保持不变；N4 只有一份站点计算，N7 的地址判断留在既有 grants 权威。N2 的同进程来源认证残留按 R1 裁决在 §10 记录，不冒称已隔离。既有其它 carrier/工具策略偏离不扩项治理。依赖方向仍为 Schema→Core/Protocol→Server，Client 无 Core/Server 运行时依赖；本增量不改引擎权限合同、不切换生产引擎代次，遵守 ADR-037。
 
-**L 安全面：** OS 围栏仍覆盖 sidecar 整棵进程树，main/renderer 在其外。真实授权目标只能来自 CONNECT；永久/临时允许只能来自可信 renderer 对 main 已存在请求的点击。main 的档位值取实际提交，N2 不接受 tier 字段，但活动事实不是可认证的插件身份：已获项目 consent 的插件与 ext 同进程，可经 `process.parentPort` 伪造 N2 enter/snapshot，借用已有 allow 绑定影响通放判断。校验 child/generation 不能区分这两种发送者；UI 默认本来就是 allow（`composer-state.ts:66`），不能把绑定描述成用户必曾主动放宽，也不能声称 ext 无法影响通放。该残留按 R1 记录，未设计进程隔离或新的许可步骤。普通 shell 子进程不能改站点文件、铸造 UI 点击或绕过 OS 网络出口；项目插件同进程可执行 JS 的风险不能以“只有宿主被替换才可能”掩盖。用户点击本次允许仍授权整棵树的该目的地，记住授权站点所有子域和端口，allow-all 专用分支须通过 §4.2 的公网检查。隧道不解密，不记录正文或凭据。
+**L 安全面。** 按四档方案 B，macOS 围栏只覆盖受围栏执行单元，不能宣称整个引擎均已隔离。CONNECT 给出申请对象，按 §4.10 核对授权范围与实际目标。永久/临时允许只能来自可信 renderer 对 main 已存在请求的点击。main 的档位值取实际提交，N2 不接受 tier 字段，但活动事实不是可认证的插件身份：已获项目 consent 的插件与 ext 同进程，可经 `process.parentPort` 伪造 N2 enter/snapshot，借用已有 allow 绑定影响通放判断。校验 child/generation 不能区分这两种发送者；UI 默认本来就是 allow（`composer-state.ts:66`），不能把绑定描述成用户必曾主动放宽，也不能声称 ext 无法影响通放。该残留按 R1 记录，未设计进程隔离或新的许可步骤。普通 shell 子进程不能改站点文件、铸造 UI 点击或绕过 OS 网络出口；项目插件同进程可执行 JS 的风险不能以“只有宿主被替换才可能”掩盖。用户临时批准和站点记忆按原范围及 §4.10 复核，自动分支按 §4.2、§4.10 判定。隧道不解密，不记录正文或凭据。
 
 被否决的替代：每会话端口/凭据不能覆盖共享 MCP、不能证明同进程隔离且不如已批准回退便宜；SSE/窗口焦点不能在工具首个 CONNECT 前提供完整活动集合；用引擎权限卡的 always 写授权会错写项目范围且将围栏内声称的 URL 变成授权真源；PSL 只取 ICANN 会合并托管租户；从 sidecar 的代理 env 建上游会回到自身；用 Electron fetch 替代原始隧道会拆掉端到端协议边界。
 
@@ -446,6 +472,8 @@ v2.1：只有 `listApprovals`（`network-egress-approval.ts:126`）、`decide`�
 不适用。新增用户真源没有旧记录迁移；本增量不设计兼容期、旧行为开关或回退通路。
 
 ## 10. 裁决与审查结论
+
+2026-12-25 · §4.10 替代按会话最新档覆盖在途工具、“卡片路径不变”和整段 Fake-IP 例外三项旧取舍。保留活动归因、既有批准范围与上游解析分工。以下旧记录仅说明当时裁决。
 
 2026-11-26 编排器 r2 裁决：tldts 精确版本由 7.6.0 改为 7.5.5，以满足仓库 minimumReleaseAge；库与 PSL 语义不变，不添加发布年龄豁免。
 
@@ -490,3 +518,11 @@ R0 已有文件围栏正反探针继续沿用，见 §2。R1 的数字归一探�
 **留档：** 旧基线已接受的 inet_aton 短写/DNS 别名边界只保留在原卡片授权路径；新增 allow-all 分支按 R1 实现规格既有的公网边界，不继承该缺口。约束 K1 已登记的其它 carrier 偏离保持原处置，不扩项修复。当前规格缺少标题为「体验约定」的小节，仍按 brief 给定约定消费，不改写规格。
 
 OPTIONAL：`docs/README.md:282` 等既有索引行与当前元数据有漂移；R0 已记录全量生成会连带改动 28 行。本轮只更新本设计索引行的 frozen 状态，不接手其它索引修复；全量索引 current 检查不作为本设计内容通过的证明。
+
+### 2026-12-25 权限增量审查
+
+输入为 alpha-work 7e5b465 和 alpha-code d9022f96fe，沿用原规格冻结点。Claude Opus 指出有效映射但终点不可见时可能误拦、残留子会话绑定可能继续解围。AGY 超时且恢复未返回报告，同轮由独立 Codex 会话补审，发现联网活动可能被同根会话新档覆盖。三项在原稿均可复现。已明确适用条件与不可见边界，按步骤、工具与调用核对，并补齐三个矩阵反例。七项观察留在 INT-safety I-96～102。仅核对文档，真实结果归 #366。
+
+上轮冻结审查 18cd91b67f 的原记录保留如下。
+
+> FIX-THEN-MERGE; v2.1 (§4.9, I-46) R1 1 Major 2 Minor accepted and corrected (v2 base: R1 at 85b4f6c8e5, 3 Major 4 Minor corrected)

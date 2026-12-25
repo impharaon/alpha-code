@@ -985,6 +985,18 @@ impl HostCore {
         }
         props.choosing_tier = part.choosing_tier;
         props.os_sandbox = codepuppy_platform::host_target() == codepuppy_platform::HostTarget::MacOs;
+        if let (Some(card), Some(asked)) = (props.approval.as_mut(), approval)
+            && !asked.installs.is_empty()
+        {
+            // What is allowed: which folder is written, and by whom.
+            let catalog = codepuppy_ui::I18nCatalog::new(self.kernel.locale);
+            let goes = asked.installs.iter().map(|to| {
+                let folder = to.folder.display().to_string();
+                catalog.install_goes_to(to.manager, &to.packages, &folder, to.is_theirs)
+            });
+            let lines: Vec<_> = [card.scope_detail.clone()].into_iter().chain(goes).collect();
+            card.scope_detail = lines.join("\n").trim().to_owned();
+        }
         if let Some(card) = props.approval.as_mut()
             && approval.is_some_and(|asked| matches!(asked.facts.action, ApprovalAction::ComputerUse { .. }))
         {

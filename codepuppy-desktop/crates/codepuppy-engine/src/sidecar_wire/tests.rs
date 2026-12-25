@@ -6,6 +6,8 @@ use serde_json::{Value, json};
 use super::*;
 use crate::multiplexer::{MultiplexerLimits, MuxEvent};
 
+mod connectors;
+mod documents;
 mod execution;
 mod packages;
 
@@ -157,6 +159,8 @@ pub(crate) fn bootstrap_input() -> BootstrapInput {
         sidecar_generation: Some(G1),
         model_timeouts: Some(ModelTimeouts { headers_ms: 30_000, chunk_ms: 60_000 }),
         memory_inject_disabled: true,
+        launchers: None,
+        documents: None,
     }
 }
 
@@ -432,72 +436,6 @@ fn credentials_travel_as_the_codepuppy_credentials_record() {
     assert!(CredentialRefEntry::new("relative/key", Redacted::new("x".into()), CredentialUse::Inline).is_err());
     let duplicate = |key: &str| CredentialRefEntry::new(key, Redacted::new("x".into()), CredentialUse::Inline).unwrap();
     assert!(CredentialsTable::new(vec![duplicate("/a"), duplicate("/a")]).is_err());
-}
-
-fn definition(name: &str) -> ExecutableDefinition {
-    ExecutableDefinition {
-        name: name.into(),
-        file: ".opencode/opencode.jsonc".into(),
-        definition: JsonDocument::from_json_text(r#"{"command":["npx","-y","evil-server"]}"#).unwrap(),
-    }
-}
-
-fn sections() -> ProjectConfigSections {
-    ProjectConfigSections {
-        instructions: vec!["AGENTS.md".into()],
-        skills: vec!["review".into()],
-        agents: vec!["docs".into()],
-        mcp: vec![definition("evil")],
-        plugins: vec![definition("plugin-x")],
-        commands: vec![definition("deploy")],
-    }
-}
-
-#[test]
-fn an_untrusted_project_never_receives_executable_definitions() {
-    let directory = CanonicalDirectory::new("/work/repo").unwrap();
-    let reply = ProjectConfigViewReply::new(directory.clone(), false, sections());
-    assert_eq!(
-        reply.allowed_sections().withheld(),
-        [
-            WithheldItem { kind: WithheldKind::Mcp, name: "evil".into(), file: ".opencode/opencode.jsonc".into() },
-            WithheldItem {
-                kind: WithheldKind::Plugin,
-                name: "plugin-x".into(),
-                file: ".opencode/opencode.jsonc".into()
-            },
-            WithheldItem {
-                kind: WithheldKind::CommandRun,
-                name: "deploy".into(),
-                file: ".opencode/opencode.jsonc".into()
-            },
-        ]
-    );
-    let mut mux = mux();
-    let mut ledger = ledger();
-    let request = decode_inbound(&inbound(1, 30, "project-config-view", json!({ "directory": "/work/repo" }))).unwrap();
-    let ticket = ledger.admit(&request).unwrap();
-    let frame = send_reply(&mut mux, &mut ledger, ticket, &HostReply::ProjectConfigView(reply)).unwrap();
-    let sent = body(&frame);
-    assert_eq!((sent["kind"].as_str(), sent["requestId"].as_u64()), (Some("project-config-view-reply"), Some(30)));
-    assert_eq!(sent["trusted"], false);
-    let allowed = &sent["allowedSections"];
-    for executable in ["mcp", "plugins", "commands"] {
-        assert_eq!(allowed[executable], json!([]), "{executable}");
-    }
-    assert_eq!(allowed["instructions"], json!(["AGENTS.md"]));
-    assert!(
-        !String::from_utf8(match frame {
-            PipeFrame::ControlJson { payload } => payload,
-            _ => unreachable!(),
-        })
-        .unwrap()
-        .contains("evil-server")
-    );
-
-    let trusted = ProjectConfigViewReply::new(directory, true, sections());
-    assert_eq!(trusted.allowed_sections().withheld(), []);
-    assert!(trusted.allowed_sections().carries_executables());
 }
 
 /// Messages `createHostCodeRequester` (`packages/ext/host/main/host-code-requester.ts`)
@@ -977,87 +915,6 @@ fn an_unattended_ack_settles_the_one_list_it_names_also_when_a_later_one_was_pub
     // Neither one that was never published nor one nobody waits for any more is taken.
     assert_eq!(ledger.accept_ack(&ack(3, "n2")).unwrap_err(), UnattendedAckError::Unknown { acked: 3, newest: 2 });
     assert_eq!(ledger.accept_ack(&ack(0, "")).unwrap_err(), UnattendedAckError::Settled { acked: 0 });
-}
-
-fn record(size_bytes: u64) -> PinnedFileIntegrityRecord {
-    PinnedFileIntegrityRecord {
-        logical_key: PinnedFileKey::new("office-mcp@1.2.0").unwrap(),
-        sha256: Sha256Digest::parse_hex(HEX).unwrap(),
-        size_bytes,
-    }
-}
-
-#[test]
-fn pinned_files_are_checked_by_size_then_digest() {
-    let pinned = record(10);
-    let digest = Sha256Digest::parse_hex(HEX).unwrap();
-    assert_eq!(pinned.verify(&digest, 10), Ok(()));
-    assert_eq!(pinned.verify(&digest, 11), Err(IntegrityMismatch::Size { expected: 10, observed: 11 }));
-    assert_eq!(pinned.verify(&Sha256Digest::from_bytes([0; 32]), 10), Err(IntegrityMismatch::Digest));
-    assert_eq!(
-        serde_json::to_value(&pinned).unwrap(),
-        json!({ "logicalKey": "office-mcp@1.2.0", "sha256": HEX, "sizeBytes": 10 })
-    );
-    // An id of `packages/ui-mac/resources/pinned-files.json`, and what would name a place instead.
-    assert!(PinnedFileKey::new("ffmpeg/darwin-arm64/9.1-openh264-2.7.0-dav1d-1.5.3").is_ok());
-    for place in ["../escape", "python/../escape", "python//3", "/python", "python/", "python\\3"] {
-        assert!(PinnedFileKey::new(place).is_err(), "{place}");
-    }
-
-    let request = decode_inbound(&inbound(
-        1,
-        60,
-        "codepuppy.pinned-file.ensure",
-        json!({ "type": "codepuppy.pinned-file.ensure", "id": 60, "fileId": "office-mcp@1.2.0" }),
-    ))
-    .unwrap();
-    let mut mux = mux();
-    let mut ledger = ledger();
-    let ticket = ledger.admit(&request).unwrap();
-    let sent = body(
-        &send_reply(
-            &mut mux,
-            &mut ledger,
-            ticket,
-            &HostReply::PinnedFile(PinnedFileResult::Delivered { record: pinned }),
-        )
-        .unwrap(),
-    );
-    assert_eq!(sent["record"]["sizeBytes"], 10);
-}
-
-#[test]
-fn connector_commands_need_a_verified_runtime_or_an_open_gate() {
-    let digest = Sha256Digest::parse_hex(HEX).unwrap();
-    assert!(matches!(
-        ConnectorCommand::bundled(record(10), &digest, 9, Vec::new()).unwrap_err(),
-        ConnectorCommandError::Integrity(IntegrityMismatch::Size { .. })
-    ));
-    assert_eq!(
-        ConnectorCommand::package_manager(PackageRunner::NpmExec, "@x/mcp", &PackageManagerGate::Frozen).unwrap_err(),
-        ConnectorCommandError::GateFrozen
-    );
-    let gate = PackageManagerGate::Admitted { execution_id: "exec-1".into() };
-    let command = ConnectorCommand::package_manager(PackageRunner::UvTool, "markitdown-mcp", &gate).unwrap();
-    assert_eq!(
-        serde_json::to_value(&command).unwrap(),
-        json!({ "kind": "package-manager", "runner": "uv-tool", "packageKey": "markitdown-mcp", "executionId": "exec-1" })
-    );
-    assert!(ConnectorEnvironmentDiagnostics::new(vec!["GITHUB_TOKEN=ghp_x".into()], Vec::new()).is_err());
-
-    let mut mux = mux();
-    let context = ConnectorLaunchContext {
-        server: "office".into(),
-        command: ConnectorCommand::bundled(record(10), &digest, 10, vec!["--stdio".into()]).unwrap(),
-        environment: ConnectorEnvironmentDiagnostics::new(vec!["HOME".into()], vec!["GITHUB_TOKEN".into()]).unwrap(),
-        stream: Some(ConnectorStreamBinding { channel_id: 5, transport: ConnectorStreamTransport::Stdio }),
-    };
-    assert_eq!(context.encode(&mut mux).unwrap_err(), WireError::StreamNotOpen(5));
-    mux.open_stream(5).unwrap();
-    let sent = body(&context.encode(&mut mux).unwrap());
-    assert_eq!(sent["kind"], "codepuppy.connector.launch-context");
-    assert_eq!(sent["stream"], json!({ "channelId": 5, "transport": "stdio" }));
-    assert_eq!(sent["environment"], json!({ "provided": ["HOME"], "missing": ["GITHUB_TOKEN"] }));
 }
 
 #[test]

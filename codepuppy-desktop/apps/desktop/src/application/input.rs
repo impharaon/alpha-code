@@ -311,27 +311,22 @@ impl DesktopHost {
     }
 
     /// Replaces the text of a settings field with what the user typed: the memory editor's text
-    /// is the window's memory draft, every other field's is the window's text draft.
+    /// is the window's memory draft, the other one's is the window's text draft.
     pub(super) fn edit_settings_field(&self, window: WindowId, field: SettingsTextField, text: String) {
         if field == SettingsTextField::Memory {
             // A memory that cannot be read takes no typing; the key is still consumed.
             self.set_memory_draft(window, &text).ok();
             return;
         }
-        self.core.borrow_mut().type_setting(window, field, text);
-    }
-
-    /// Text arriving in a settings field: a single-line field takes no line breaks.
-    pub(super) fn typed_into(field: SettingsTextField, current: &str, typed: &str) -> String {
-        let typed = if field.multiline() { typed.to_owned() } else { single_line(typed) };
-        format!("{current}{typed}")
+        self.core.borrow_mut().own::<SettingsScope>().type_setting(window, field, text);
     }
 
     /// The page text field `focused` names in `window`, with its current text.
     fn focused_page_text(&self, window: WindowId, focused: Option<&str>) -> Option<(PageTextField, String)> {
         let core = self.core.borrow();
         let asked = core.elicitation_text(window, focused?).or_else(|| core.option_text(window, focused?));
-        if let Some(asked) = asked.or_else(|| core.automation_text(window, focused?)) {
+        let asked = asked.or_else(|| core.automation_text(window, focused?));
+        if let Some(asked) = asked.or_else(|| core.cloud_task_text(window, focused?)) {
             return Some(asked);
         }
         let (field, text) = core.windows.get(&window)?.page_text(focused?)?;
@@ -356,6 +351,7 @@ impl DesktopHost {
             PageTextField::Builtin => core.type_builtin(window, text),
             PageTextField::PackageSearch => core.type_package_search(window, text),
             PageTextField::Option { field, .. } => core.type_option(window, field, text),
+            PageTextField::CloudTask { field, .. } => core.type_in_task(window, field, text),
             PageTextField::ChatName => core.type_chat_name(window, text),
             PageTextField::Palette => core.type_palette(window, text),
         }
@@ -409,11 +405,11 @@ impl DesktopHost {
             core.append_draft(&key, &text).ok();
             return false;
         }
-        if let Some((field, text)) = core.leave_setting(window, setting) {
+        if let Some((field, text)) = core.own::<SettingsScope>().leave_setting(window, setting) {
             let current = core.setting_text(window, field);
             drop(core);
             if let Some(current) = current {
-                self.edit_settings_field(window, field, Self::typed_into(field, &current, &text));
+                self.edit_settings_field(window, field, current + &text);
             }
             return false;
         }
@@ -509,10 +505,10 @@ impl DesktopHost {
             let Some(composing) = composing else { return false };
             let mut core = self.core.borrow_mut();
             core.drop_composition(window);
-            core.compose_setting(window, composing);
+            core.own::<SettingsScope>().compose_setting(window, composing);
             drop(core);
             if let Ime::Commit(text) = event {
-                self.edit_settings_field(window, field, Self::typed_into(field, &current, text));
+                self.edit_settings_field(window, field, current + text);
             }
             return true;
         }
@@ -546,8 +542,7 @@ impl DesktopHost {
         true
     }
 
-    /// Routes a key typed into a settings text field: text and backspace edit the field, Return
-    /// starts a new line in the memory editor and applies a single-line field.
+    /// Routes a key typed into a text of the settings: text and backspace edit it, Return starts a new line.
     pub(super) fn handle_settings_key(
         &self,
         window: WindowId,
@@ -556,21 +551,14 @@ impl DesktopHost {
         key: &Key,
     ) -> bool {
         match key {
-            Key::Text(typed) => self.edit_settings_field(window, field, Self::typed_into(field, &current, typed)),
+            Key::Text(typed) => self.edit_settings_field(window, field, current + typed),
             Key::Backspace => {
                 let mut text = current;
                 if text.pop().is_some() {
                     self.edit_settings_field(window, field, text);
                 }
             }
-            Key::Enter if field.multiline() => self.edit_settings_field(window, field, format!("{current}\n")),
-            Key::Enter => {
-                if let Some(action) = field.apply(current) {
-                    // A refused apply is shown in the window; the key is still consumed.
-                    let taken = self.settings_action(window, action);
-                    self.record_intent_result(window, taken);
-                }
-            }
+            Key::Enter => self.edit_settings_field(window, field, format!("{current}\n")),
             _ => return false,
         }
         true
@@ -1397,16 +1385,17 @@ pub(super) mod tests {
         };
         host.models_action(window, ModelsAction::TogglePicker).unwrap();
         leaves(Surface::Conversation, MODEL_SEARCH, Surface::Settings);
-        let diagnostics = SettingsSectionTab::Diagnostics;
-        host.settings_action(window, feature_settings::FeatureAction::SelectSection(diagnostics)).unwrap();
-        let address = SettingsTextField::from_key("settings/endpoint-web").unwrap();
-        let before = host.focused_settings_field(window, Some(address.key())).unwrap().1;
-        leaves(Surface::Settings, address.key(), Surface::Models);
+        let tools = SettingsSectionTab::Tools;
+        host.settings_action(window, feature_settings::FeatureAction::SelectSection(tools)).unwrap();
+        host.flush_background();
+        let capability = SettingsTextField::Capability;
+        let before = host.focused_settings_field(window, Some(capability.key())).unwrap().1;
+        leaves(Surface::Settings, capability.key(), Surface::Models);
         host.picker_action(window, PickerAction::AddCustomProvider).unwrap();
         let form = [CustomProviderField::Name, CustomProviderField::ApiKey];
         form.iter().for_each(|field| leaves(Surface::Models, field.key(), Surface::Settings));
 
-        let after = host.focused_settings_field(window, Some(address.key())).unwrap().1;
+        let after = host.focused_settings_field(window, Some(capability.key())).unwrap().1;
         assert_eq!(after, format!("{before}zi ti"));
         assert_eq!(read(&host, window, |state| state.parts.models().picker_query().to_owned()), "zi ti");
         let filled = |field| read(&host, window, |state| state.parts.models().form().unwrap().text(field).to_owned());

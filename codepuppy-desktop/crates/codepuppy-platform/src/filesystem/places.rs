@@ -52,25 +52,26 @@ impl PlacesSought {
 
 fn places_of(line: &FreeWrite) -> Vec<FoundPlace> {
     match line {
-        FreeWrite::Place(place) => find(place).into_iter().collect(),
+        FreeWrite::Place(place) => find_place(place).into_iter().collect(),
         FreeWrite::IfThere(folder) if Path::new(folder).is_dir() => {
-            find(&OpenPlace::Folder(folder.clone())).into_iter().collect()
+            find_place(&OpenPlace::Folder(folder.clone())).into_iter().collect()
         }
         FreeWrite::IfThere(_) => Vec::new(),
         FreeWrite::EachVersion { versions, holds } => {
             let each = fs::read_dir(versions).into_iter().flatten().flatten();
             let each = each.filter_map(|version| version.file_name().into_string().ok());
             let held = each.flat_map(|version| holds.iter().map(move |held| format!("{versions}/{version}/{held}")));
-            held.filter_map(|folder| find(&OpenPlace::Folder(folder))).collect()
+            held.filter_map(|folder| find_place(&OpenPlace::Folder(folder))).collect()
         }
     }
 }
 
-fn find(listed: &OpenPlace) -> Option<FoundPlace> {
+/// Where `listed` is now.
+pub fn find_place(listed: &OpenPlace) -> Option<FoundPlace> {
     if let OpenPlace::NamePrefix(path) = listed {
         // What begins like this lies in one folder, and that is what can be somewhere else.
         let (folder, name) = path.rsplit_once('/')?;
-        let FoundPlace { real, missing, .. } = find(&OpenPlace::Entries(folder.to_owned()))?;
+        let FoundPlace { real, missing, .. } = find_place(&OpenPlace::Entries(folder.to_owned()))?;
         return Some(FoundPlace {
             listed: listed.clone(),
             real: listed.at(format!("{}/{name}", real.path())),
@@ -134,7 +135,7 @@ mod tests {
         let (file, folder) = (|name| OpenPlace::File(own(name)), |name| OpenPlace::Folder(own(name)));
         let place = |real: OpenPlace, missing: &[&str]| Some((real, missing.iter().map(|name| own(name)).collect()));
         let found = |listed: OpenPlace| {
-            let found = find(&listed)?;
+            let found = find_place(&listed)?;
             assert_eq!(found.listed, listed);
             Some((found.real, found.missing))
         };

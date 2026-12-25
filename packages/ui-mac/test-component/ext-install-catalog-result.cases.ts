@@ -2,7 +2,7 @@ import { catalogFixture } from "../test-fixtures/catalog-v2/fixture"
 import { readPreinstallSeed } from "../src/main/first-party-seed"
 import { evaluateCatalogPackagesForHost } from "../src/main/package-installability"
 import { verifyCatalogSnapshot, type SignedCatalogSnapshot } from "../src/main/catalog-channels"
-import signedSnapshot from "../resources/catalog-v2/snapshot.json"
+import signedSnapshot from "../../ext/resources/catalog-v2/snapshot.json"
 import { DatabaseSync } from "node:sqlite"
 import { restoreWritable } from "../src/main/packages-store"
 import { closePackagesStore, initializePackagesStore } from "../src/main/packages-store/service"
@@ -91,7 +91,7 @@ for (const fixture of [entry, disabledEntry, agentEntry, projectEntry, canaryEnt
   defaultCatalog.usable.push({ ...base, manifest })
 }
 // `#1889`: the shipped preinstall seed replaces the retired bundled-packages declarations.
-for (const item of readPreinstallSeed(new URL("../resources", import.meta.url).pathname).packages) defaultCatalog.usable.push({ manifest: item.manifest })
+for (const item of readPreinstallSeed(new URL("../../ext/resources", import.meta.url).pathname).packages) defaultCatalog.usable.push({ manifest: item.manifest })
 const nativeFetch = globalThis.fetch
 globalThis.fetch = (async (input, init) => String(input).includes("/catalog/v2/") ? (await import("../test-fixtures/source-fetch")).fixtureFetch(input) : nativeFetch(input, init)) as typeof fetch
 

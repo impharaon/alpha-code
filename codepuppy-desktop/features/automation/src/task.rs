@@ -17,6 +17,7 @@ const STOP: &str = "automation/stop-run";
 const DELETE: &str = "automation/delete";
 const TAB: &str = "automation/tab";
 const RESULT: &str = "automation/result";
+const FETCH: &str = "automation/fetch";
 const RUN_STOP: &str = "automation/run-stop";
 const RUN_CHAT: &str = "automation/run-chat";
 const RUN_AGAIN: &str = "automation/run-again";
@@ -80,7 +81,8 @@ pub struct CloudJobView {
 /// One run of the table.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunView {
-    pub run: RunRef,
+    /// `None` for a time that started none.
+    pub run: Option<RunRef>,
     pub started: String,
     pub standing: Standing,
     pub time: String,
@@ -91,6 +93,8 @@ pub struct RunView {
     pub is_running: bool,
     pub has_result: bool,
     pub has_chat: bool,
+    /// The cloud did not hand over all of its files yet: whether it is being asked for them now.
+    pub fetches: Option<bool>,
 }
 
 /// The runs, the newest first.
@@ -247,6 +251,10 @@ fn run_row(task: &TaskView, index: usize, run: &RunView) -> [DataCell; 5] {
     if run.has_result {
         actions.push(show.into());
     }
+    if let Some(is_busy) = run.fetches {
+        let again = Button::ghost(format!("{FETCH}#{index}"), Message::CommonRetry).xs().press((FETCH, index));
+        actions.push(again.busy(is_busy).into());
+    }
     actions.push(menu.into());
     [
         DataCell::nodes(nodes![Text::new(key("started"), run.started.clone())]),
@@ -297,7 +305,7 @@ fn content(task: &TaskView) -> Node {
 pub(crate) fn view(task: &TaskView) -> Node {
     let mut children = nodes![head(task)];
     if let Some(remark) = &task.remark {
-        children.push(InlineNotice::new("automation/remark", remark.tone, remark.words).into());
+        children.push(InlineNotice::new("automation/remark", remark.tone, remark.words.clone()).into());
     }
     let chosen = DetailTab::ALL.iter().position(|tab| *tab == task.tab);
     let tabs = Tabs::new(TAB, Message::AutomationTabsLabel, DetailTab::ALL.map(DetailTab::label), chosen);
@@ -314,7 +322,7 @@ pub(crate) fn view(task: &TaskView) -> Node {
 
 pub(crate) fn action(task: &TaskView, intent: UiIntent) -> Option<FeatureAction> {
     let id = || task.id.clone();
-    let run = |index: usize| task.runs.rows.get(index).map(|run| run.run.clone());
+    let run = |index: usize| task.runs.rows.get(index).and_then(|run| run.run.clone());
     let here = |index: usize| match run(index) {
         Some(RunRef::Here(run)) => Some(run),
         _ => None,
@@ -332,6 +340,7 @@ pub(crate) fn action(task: &TaskView, intent: UiIntent) -> Option<FeatureAction>
         UiIntent::Command(PROMPT_DONE) => Some(FeatureAction::SavePrompt(id())),
         UiIntent::Choose { listbox: TAB, index } => DetailTab::ALL.get(index).copied().map(FeatureAction::ShowTab),
         UiIntent::Choose { listbox: RESULT, index } => run(index).map(FeatureAction::ShowResult),
+        UiIntent::Choose { listbox: FETCH, .. } => Some(FeatureAction::FetchFiles),
         UiIntent::Choose { listbox: RUN_STOP, index } => here(index).map(FeatureAction::CancelRun),
         UiIntent::Choose { listbox: RUN_CHAT, index } => here(index).map(FeatureAction::OpenRunChat),
         UiIntent::Choose { listbox: RUN_AGAIN, .. } => Some(FeatureAction::RunNow(id())),

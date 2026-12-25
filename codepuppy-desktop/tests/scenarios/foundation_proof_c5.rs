@@ -43,7 +43,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use codepuppy_account::{Command as AccountCommand, ProcessEndpointOverrides, RenewalAction, RenewalOutcome};
-use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, RunPhase, RunRecord, ScheduleSpec};
+use codepuppy_automation::{AutomationTask, CatchUpPolicy, RunPhase, RunRecord, ScheduleSpec};
 use codepuppy_contracts::entities::{
     AccountId, ApprovalRequestId, ApprovalScope, AutomationId, CanonicalDirectory, EngineGeneration, EnginePurpose,
     MessageId, ServerOwner, SessionId, WindowId,
@@ -88,7 +88,7 @@ use codepuppy_ui::host::{Ime, Key, KeyEvent, Mods, Runtime};
 use codepuppy_workspace::{MemoryPorts, MemoryScope};
 use feature_automation::FeatureAction as AutomationAction;
 use feature_conversation::{COMPOSER, TIER_BUTTON, TIERS};
-use feature_settings::{EndpointKind, FeatureAction as SettingsAction};
+use feature_settings::FeatureAction as SettingsAction;
 use production::*;
 use serde_json::{Value, json};
 use sockets::*;
@@ -1183,8 +1183,12 @@ fn a_renewed_credential_and_a_moved_route_reach_the_next_turn_of_the_same_accoun
     let window = desk.open(Surface::Models);
     desk.settle();
     let platform_at = |desk: &mut Desk, model: &Model| {
-        let action = SettingsAction::SetEndpoint(EndpointKind::Platform, Some(model.origin()));
-        desk.host.settings_action(desk.id(window), action).unwrap();
+        let settings = machine.root.compose().layout.path(LayoutKey::Settings).to_path_buf();
+        let stored = std::fs::read(&settings).ok().map(|stored| serde_json::from_slice(&stored).unwrap());
+        let mut document: serde_json::Value = stored.unwrap_or_else(|| json!({ "v": 1, "ui": {} }));
+        document["endpoints"] = json!({ "platform": model.origin() });
+        write(&settings, document.to_string().as_bytes());
+        desk.host.settings_action(desk.id(window), SettingsAction::Reload).unwrap();
         desk.until("the endpoint", |desk| desk.host.pending_settings_writes() == 0);
         assert_eq!(desk.host.resolve_endpoints().unwrap().preferred.platform.as_str(), model.origin());
     };
@@ -1536,11 +1540,9 @@ fn a_chat_and_the_run_beside_it_share_the_engine_of_this_repository_and_only_the
         prompt: String::from("write the brief"),
         enabled: true,
         schedule: ScheduleSpec::Interval { every_minutes: 5 },
-        overlap: OverlapPolicy::Skip,
         catch_up: CatchUpPolicy::SkipMissed,
         anchor: machine.outside.clock.now_utc(),
         next_due: None,
-        queued: None,
     };
     desk.host.upsert_automation(task).unwrap();
     machine.outside.clock.advance_millis(5 * 60_000);

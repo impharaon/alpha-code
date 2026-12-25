@@ -78,7 +78,7 @@ impl HostCore {
         let (snapshot, catalog) = (self.conversation.snapshot(), I18nCatalog::new(state.summary.locale));
         let mut props = self.conversation_props(window, state);
         props.locale = state.summary.locale;
-        props.is_unconfigured = self.is_configuration_broken();
+        props.is_unconfigured = self.settings.is_configuration_broken();
         if let Some(timeline) = props.session.as_ref().and_then(|session| snapshot.timeline(session)) {
             let hour = |at| conversation_binding::hour(at, self.shell.offset_at(at), &catalog);
             props.turns = conversation_binding::turns(&props, timeline, models, hour);

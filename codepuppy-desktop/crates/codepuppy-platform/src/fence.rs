@@ -19,6 +19,10 @@ use codepuppy_permissions::protected::ProtectedLocation;
 use crate::crypto::sha256;
 use crate::hardening::windows_owner_only_acl_args;
 
+mod office;
+
+pub use office::OfficeSockets;
+
 /// A location named by a fence rule: a whole subtree or one directory entry.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum FenceTarget {
@@ -118,6 +122,8 @@ pub struct FencePolicySpec {
     pub loopback_egress_proxy_port: Option<u16>,
     /// Unix-domain sockets fenced processes may connect to.
     pub unix_sockets: Vec<String>,
+    /// Lets office programs listen where they have to.
+    pub office_sockets: Option<OfficeSockets>,
 }
 
 /// Which input a compile error refers to.
@@ -164,7 +170,7 @@ pub struct CompiledSeatbeltProfile {
     pub profile_digest: Sha256Digest,
 }
 
-fn unsafe_character(character: char) -> bool {
+pub(crate) fn unsafe_character(character: char) -> bool {
     character == '"' || character == '\\' || character.is_control()
 }
 
@@ -313,6 +319,7 @@ pub fn compile_seatbelt_profile(spec: &FencePolicySpec) -> Result<CompiledSeatbe
             .iter()
             .map(|socket| format!("(allow network-outbound (remote unix-socket (path-literal \"{socket}\")))")),
     );
+    lines.extend(spec.office_sockets.iter().map(OfficeSockets::rules).collect::<Result<Vec<_>, _>>()?.concat());
 
     let mut denied_rules: Vec<String> = Vec::new();
     if let Some(root) = data_root {
@@ -523,6 +530,7 @@ mod tests {
             credential_stores: vec![FenceTarget::Subtree(String::from("/Users/a/Library/Application Support/U/creds"))],
             loopback_egress_proxy_port: Some(47011),
             unix_sockets: vec![],
+            office_sockets: None,
         }
     }
 
@@ -845,6 +853,7 @@ mod seatbelt_integration {
             credential_stores: vec![FenceTarget::Subtree(creds.to_string_lossy().into_owned())],
             loopback_egress_proxy_port: Some(1),
             unix_sockets: vec![],
+            office_sockets: None,
         };
         let profile = compile_seatbelt_profile(&spec).unwrap();
         let touch = |path: &Path| format!("echo x > '{}'", path.display());
@@ -864,6 +873,52 @@ mod seatbelt_integration {
         );
         assert!(!repo.join(".git").join("hooks").join("pre-commit").exists());
         assert!(!outside.join("o").exists());
+    }
+
+    /// An office program in the fence listens where it looks for another one, and at nothing else. What the user's
+    /// own one listens at is not taken from it.
+    #[test]
+    fn the_kernel_lets_an_office_program_listen_but_not_in_place_of_the_users_own() {
+        if !sandbox_exec_available() {
+            eprintln!("sandbox-exec is unavailable here (nested sandbox); skipping the kernel check");
+            return;
+        }
+        let base = scratch("office");
+        let sockets = OfficeSockets::of(&base.0, &base.0).unwrap();
+        let spec = |office_sockets| FencePolicySpec {
+            writable_roots: vec![CanonicalDirectory::new("/private/tmp").unwrap()],
+            free_places: Vec::new(),
+            engine_storage: Vec::new(),
+            scratch: canonical(&base.0),
+            protected: Vec::new(),
+            desktop_data_root: None,
+            credential_stores: Vec::new(),
+            loopback_egress_proxy_port: None,
+            unix_sockets: vec![],
+            office_sockets,
+        };
+        let rules = sockets.rules().unwrap();
+        let own = rules[2].split('"').nth(1).unwrap().to_owned();
+        let another = format!("/private/tmp/OSL_PIPE_{}_SingleOfficeIPC_{:x}", sockets.user, std::process::id());
+        let other = format!("{another}-other");
+        let profile = compile_seatbelt_profile(&spec(Some(sockets))).unwrap();
+        let closed = compile_seatbelt_profile(&spec(None)).unwrap();
+        // The file stays when the program ends, like that of one that runs.
+        let listens = |profile: &CompiledSeatbeltProfile, at: &str| {
+            let program =
+                "socket(S, AF_UNIX, SOCK_STREAM, 0) && bind(S, sockaddr_un($ARGV[0])) && listen(S, 1) || exit 1";
+            let script = format!("/usr/bin/perl -MSocket -e '{program}' '{at}'");
+            let listens = run(profile, &script);
+            assert_eq!(std::fs::remove_file(at).is_ok(), listens, "{at}");
+            listens
+        };
+        assert!(listens(&profile, &another));
+        assert!(!listens(&closed, &another), "it is this rule that lets it");
+        assert!(!listens(&profile, &own) && !listens(&profile, &other));
+        std::fs::write(&own, "").unwrap();
+        let removed = run(&profile, &format!("rm '{own}'"));
+        std::fs::remove_file(&own).unwrap();
+        assert!(!removed, "the one of the user stays");
     }
 
     /// The whole home is granted. What the list names stays closed in it, everything beside it opens,
@@ -911,6 +966,7 @@ mod seatbelt_integration {
             credential_stores,
             loopback_egress_proxy_port: None,
             unix_sockets: vec![],
+            office_sockets: None,
         };
         let all = |of: &[ProtectedLocation]| of.iter().map(FenceTarget::from).collect::<Vec<_>>();
         let (configuration, stores) = (all(list.configuration()), all(list.credentials()));
@@ -986,6 +1042,7 @@ mod seatbelt_integration {
             credential_stores: vec![],
             loopback_egress_proxy_port: Some(proxy_port),
             unix_sockets: vec![],
+            office_sockets: None,
         };
         let profile = compile_seatbelt_profile(&spec).unwrap();
         let probe = |port: u16| format!("/usr/bin/nc -z -G 2 127.0.0.1 {port}");

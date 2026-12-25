@@ -3,30 +3,34 @@
 //!
 //! Every section of the document goes through one serial queue: each commit re-reads the
 //! parent document, applies only the requested section or fields and keeps the others.
+//!
+//! [`runtimes`] is what the page 运行环境 says of the parts the application fetches.
 #![forbid(unsafe_code)]
+
+/// What `tests/support` plays names this crate as others do.
+#[cfg(test)]
+extern crate self as codepuppy_settings;
 
 mod capability;
 mod document;
-mod endpoints;
 mod jsonc;
 mod merge;
+pub mod runtimes;
 mod service;
 mod sha256;
 mod validate;
 
 pub use capability::{
-    CapabilityConfigPorts, CapabilityConfigView, CapabilityDocument, CapabilityEdit, CapabilityEditError,
-    CapabilityEditService, CapabilityEditSuccess, CapabilityKey,
+    CapabilityClash, CapabilityConfigPorts, CapabilityConfigView, CapabilityDocument, CapabilityEdit,
+    CapabilityEditError, CapabilityEditService, CapabilityEditSuccess, CapabilityKey, ClashingPlace,
 };
 
 pub use document::{
-    RawUiJson, Sections, SettingsDocument, UiPayload, UnknownSections, decode_settings_document,
-    encode_settings_document, ui_revision,
+    RawUiJson, Sections, SettingsDocument, UiPayload, decode_settings_document, encode_settings_document, ui_revision,
 };
-pub use endpoints::{InvalidEndpoint, MAX_ENDPOINT_BYTES, apply_endpoint_patch, normalize_endpoint};
 pub use merge::rebase;
 pub use service::{SettingsReadError, SettingsService};
-pub use validate::{FONT_SIZE, InvalidSetting, MEMORY_MAX_ITEMS, checked_ui, decode_ui, normalize_ui, validate_ui};
+pub use validate::{FONT_SIZE, InvalidSetting, MEMORY_MAX_ITEMS, checked_ui, decode_ui, validate_ui};
 
 use codepuppy_contracts::primitives::{MutationFailure, RevisionToken};
 use codepuppy_contracts::settings::{
@@ -89,9 +93,6 @@ pub enum Command {
     /// Exactly one `desktop` field.
     PatchDesktopField(DesktopFieldPatch),
     PatchUpdater(UpdaterPersistentStateV1),
-    /// An explicit user edit of the pinned endpoints: absent fields are kept, blank fields clear
-    /// their pin, present fields must be `http`/`https` origins.
-    PatchEndpoints(EndpointOverridesV1),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]

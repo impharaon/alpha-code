@@ -46,6 +46,7 @@ use codepuppy_desktop::runtime::{
 };
 use codepuppy_engine::{EngineConnectionHandle, EngineReadError};
 use codepuppy_extensions::connection::{AuthorizationFailure, AuthorizationRequest, ConnectorAuthorizerPort};
+use codepuppy_extensions::local_app::{AppPlacesNow, AppState, NeededApp};
 use codepuppy_platform::{BrowserOpener, HttpUrl};
 use codepuppy_storage::runtime_snapshot::RuntimeScope;
 use serde_json::Value;
@@ -61,8 +62,10 @@ const NOWHERE: &str = "http://127.0.0.1:1/codepuppy-mcp-disabled";
 struct Said {
     /// The connector's state; empty while the engine does not list it.
     state: &'static str,
-    /// The state a request to connect leads to.
+    /// The state a request to connect leads to; empty where the engine refuses one.
     connects_to: &'static str,
+    /// What the engine says about a connector that is not connected.
+    why: &'static str,
     /// The states of the sign-in, one for each time it is asked; the last one stays.
     sign_in: Vec<&'static str>,
     /// The connector is a process of the engine's: there is no service to sign in with.
@@ -173,7 +176,7 @@ impl Said {
             "GET /api/plugin" => json!({ "data": [{ "id": "codepuppy.ext" }] }),
             "GET /api/mcp" if self.state.is_empty() => json!({ "data": [] }),
             "GET /api/mcp" => {
-                let status = json!({ "status": self.state, "error": "said by the engine" });
+                let status = json!({ "status": self.state, "error": self.why });
                 let mut listed = json!({ "name": "notes", "status": status });
                 if !self.local {
                     listed["integrationID"] = json!("mcp_1");
@@ -198,6 +201,7 @@ impl Said {
                 self.address = address.to_owned();
                 Value::Null
             }
+            "POST /api/experimental/mcp/notes/connect" if self.connects_to.is_empty() => return None,
             "POST /api/experimental/mcp/notes/connect" => {
                 self.state = self.connects_to;
                 Value::Null
@@ -236,6 +240,8 @@ struct Engine {
     stale: AtomicU64,
     /// How often somebody who can wait for a later one asked for it.
     looks: AtomicU64,
+    /// How it is with every application of this computer.
+    app: Mutex<Option<AppState>>,
 }
 
 impl Engine {
@@ -250,6 +256,7 @@ impl Engine {
             starts: AtomicU64::new(0),
             stale: AtomicU64::new(0),
             looks: AtomicU64::new(0),
+            app: Mutex::default(),
         });
         let served = Arc::downgrade(&engine);
         thread::spawn(move || {
@@ -289,6 +296,13 @@ impl Engine {
 
     fn done(&self) -> Vec<String> {
         std::mem::take(&mut self.said.lock().unwrap().done)
+    }
+
+    /// Whether the connector `name` is connected somewhere.
+    fn runs_one(&self, name: &str) -> bool {
+        let said = self.said.lock().unwrap();
+        let Some(runs) = &said.runs else { return said.state == "connected" };
+        runs.held.iter().any(|((_, own), (_, state))| own == name && *state == "connected")
     }
 }
 
@@ -347,6 +361,10 @@ impl EngineActivatorPort for Engine {
     fn refresh_models(&self, instance: EngineInstanceId) -> bool {
         self.looks.fetch_add(1, Ordering::SeqCst);
         !self.has_a_folder_taken_back(instance)
+    }
+
+    fn app_state(&self, _: EngineInstanceId, _: &NeededApp<'_>) -> Option<AppState> {
+        self.app.lock().unwrap().clone()
     }
 
     fn folder_taken_back(&self) {
@@ -421,7 +439,6 @@ fn the_engine_signs_in_to_a_connector_it_did_not_know_yet_and_keeps_the_credenti
     let desk = desk("sign-in", &engine);
     let account = desk.connectors.authorize(&request()).unwrap();
     assert_eq!((account.service_id.as_str(), account.account_label.as_str()), ("notes", "Notes"));
-    assert_eq!(desk.connectors.bearer(&account), None);
     assert_eq!(*engine.pages.lock().unwrap(), ["https://notes.example/authorize?state=s"]);
     let asked = ["PUT /api/experimental/mcp/notes", "POST /api/integration/mcp_1/connect/oauth"];
     assert_eq!(engine.done(), asked, "a finished sign-in is not given up");
@@ -514,11 +531,31 @@ fn a_connection_test_is_what_the_engine_that_runs_the_connector_says() {
         assert_eq!(refused().as_deref(), Some(code));
     }
     *engine.said.lock().unwrap() = Said { state: "failed", connects_to: "connected", ..Said::default() };
-    let instance = launcher.launch(&launch, &context).unwrap();
-    assert!(instance.answers());
-    engine.said.lock().unwrap().state = "failed";
-    assert!(!instance.answers());
-    assert_eq!(engine.done(), ["POST /api/experimental/mcp/notes/connect"]);
+    launcher.launch(&launch, &context).unwrap();
+    assert_eq!((engine.runs_one("notes"), engine.done()), (true, vec![CONNECT.to_owned()]));
+
+    // What it lists may be from the last time it ran; without an answer to this start nobody knows.
+    *engine.said.lock().unwrap() = Said { state: "connected", ..Said::default() };
+    assert_eq!(refused().as_deref(), Some(CONNECTOR_OUT_OF_REACH));
+}
+
+/// An engine lists a program that waits for its first use as connected, and says what became of it only once it was
+/// started (`mcp-first-use.engine.cases.ts` of the desktop client; the words are what the engine lists there).
+#[test]
+fn a_test_starts_a_connector_that_waits_for_its_first_use_and_says_why_it_does_not_run() {
+    let engine = Engine::start(Said::default());
+    let desk = desk("first-use", &engine);
+    let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+    let (launch, context) = launch_of(&desk);
+    for (why, code) in [
+        ("[codepuppy:spawn_failed] MCP server process exited with code 3", "spawn_failed"),
+        ("[codepuppy:dependency_missing] ENOENT: no such file or directory, posix_spawn '/x'", "dependency_missing"),
+    ] {
+        *engine.said.lock().unwrap() =
+            Said { state: "connected", connects_to: "failed", why, local: true, ..Said::default() };
+        let failed = launcher.launch(&launch, &context).err().map(|failure| failure.code.as_str().to_owned());
+        assert_eq!((failed.as_deref(), engine.done()), (Some(code), vec![CONNECT.to_owned()]));
+    }
 }
 
 const CONNECT: &str = "POST /api/experimental/mcp/notes/connect";
@@ -534,22 +571,56 @@ fn a_connector_that_was_switched_on_to_be_used_is_switched_off_when_nobody_uses_
     let (launch, context) = launch_of(&desk);
     let use_it = || launcher.launch(&launch, &context).unwrap();
     let first = use_it();
-    assert!(first.answers());
+    assert!(engine.runs_one("notes"));
     assert_eq!(first.stop(STOP_WITHIN_MS), StopReport::Released);
     assert_eq!(engine.done(), [CONNECT, DISCONNECT]);
-    assert!(!first.answers(), "its transport is gone");
+    assert!(!engine.runs_one("notes"), "its transport is gone");
 
     // The next use connects it again; it goes with the last of those who use it.
     let (second, third) = (use_it(), use_it());
-    assert!(second.answers() && third.answers());
+    assert!(engine.runs_one("notes"));
     assert_eq!(second.stop(STOP_WITHIN_MS), StopReport::Released);
-    assert!(third.answers(), "somebody still uses it");
-    assert_eq!(engine.done(), [CONNECT]);
+    assert!(engine.runs_one("notes"), "somebody still uses it");
+    assert_eq!(engine.done(), [CONNECT, CONNECT], "each use has it answer");
 
     // An engine that is there and does not end it leaves it running, and that is said.
     engine.said.lock().unwrap().keeps = true;
     assert_eq!(third.stop(STOP_WITHIN_MS), StopReport::Unconfirmed);
-    assert!(third.answers());
+    assert!(engine.runs_one("notes"));
+}
+
+/// It answers without the application it works in, too: only its tools fail then, once somebody uses them.
+#[test]
+fn a_connector_works_only_when_the_application_it_works_in_can_be_reached() {
+    let engine = Engine::start(Said { state: "disabled", connects_to: "connected", local: true, ..Said::default() });
+    let desk = desk("application", &engine);
+    let launcher = EngineConnectorLauncher(Arc::clone(&desk.connectors));
+    let (mut launch, context) = launch_of(&desk);
+    launch.package.entries[0].entry = json!({ "kind": "mcp", "id": "mcp:notes", "sourceName": "Notes",
+        "transport": "stdio", "command": [["uvx"], ["notes"]], "appEndpoints": { "bundleId": "org.example.notes" } });
+    let refused = || launcher.launch(&launch, &context).err().map(|failure| failure.code.as_str().to_owned());
+    let is_now = |state| *engine.app.lock().unwrap() = Some(state);
+    for (state, code) in [
+        (AppState::Missing, "app_missing"),
+        (AppState::Closed, "app_closed"),
+        (AppState::Silent, "app_silent"),
+        (AppState::Displaced { port: 9876 }, "app_displaced"),
+    ] {
+        is_now(state);
+        assert_eq!(refused().as_deref(), Some(code));
+        assert_eq!(engine.done(), [CONNECT, DISCONNECT], "it is as it was before");
+    }
+    // What the engine says of one that did not start is no help while the application is not open.
+    is_now(AppState::Closed);
+    engine.said.lock().unwrap().connects_to = "failed";
+    assert_eq!(refused().as_deref(), Some("app_closed"));
+    // The user opens it: nothing else has to be started anew.
+    is_now(AppState::Listens(AppPlacesNow { ports: [9876].into(), ..AppPlacesNow::default() }));
+    *engine.said.lock().unwrap() = Said { state: "disabled", connects_to: "connected", local: true, ..Said::default() };
+    launcher.launch(&launch, &context).unwrap();
+    assert!(engine.runs_one("notes"));
+    is_now(AppState::Closed);
+    assert_eq!(refused().as_deref(), Some("app_closed"), "it was closed since");
 }
 
 #[test]
@@ -560,14 +631,11 @@ fn a_connector_the_engine_runs_by_itself_or_is_signed_in_to_stays_connected() {
     let (launch, context) = launch_of(&desk);
     // Its conversations have the tools of the first two. The engine signs out of the last one when
     // it is disconnected (`packages/core/src/mcp/index.ts`).
-    for (state, local, asked) in
-        [("connected", true, &[][..]), ("failed", true, &[CONNECT][..]), ("disabled", false, &[CONNECT][..])]
-    {
+    for (state, local) in [("connected", true), ("failed", true), ("disabled", false)] {
         *engine.said.lock().unwrap() = Said { state, connects_to: "connected", local, ..Said::default() };
         let instance = launcher.launch(&launch, &context).unwrap();
         assert_eq!(instance.stop(STOP_WITHIN_MS), StopReport::Released);
-        assert!(instance.answers(), "{state}");
-        assert_eq!(engine.done(), asked, "{state}");
+        assert_eq!((engine.runs_one("notes"), engine.done()), (true, vec![CONNECT.to_owned()]), "{state}");
     }
 }
 
@@ -709,10 +777,10 @@ fn a_connector_that_is_a_process_runs_wherever_its_package_applies_and_nowhere_o
     let (_, context) = launch_of(&desk);
     let used = ConnectorLaunch { directory: Some(site.clone()), ..global(Some("FAKE-1")) };
     let instance = launcher.launch(&used, &context).unwrap();
-    assert!(instance.answers() && told("/work/site", "FAKE-1") && !told("/other", "FAKE-1"));
+    assert!(told("/work/site", "FAKE-1") && !told("/other", "FAKE-1"));
     assert_eq!(instance.stop(STOP_WITHIN_MS), StopReport::Released);
-    assert!(instance.answers(), "the conversations of that folder use it");
-    assert_eq!(engine.done(), ["PUT notes in /work/site"]);
+    assert!(engine.runs_one("notes"), "the conversations of that folder use it");
+    assert_eq!(engine.done(), ["PUT notes in /work/site", "connect notes in /work/site"]);
 
     // Now everywhere, and with another key.
     launcher.follow(&[turn_of(&global(Some("FAKE-1")), true)], &[global(Some("FAKE-1"))]);
@@ -1016,7 +1084,8 @@ fn the_place_an_engine_holds_for_a_connector_of_a_package_is_taken_by_it() {
     let [site, other] = folders.map(|folder| CanonicalDirectory::new(folder).unwrap());
     for launch in [&remote, &tracker] {
         let used = ConnectorLaunch { directory: Some(site.clone()), ..launch.clone() };
-        assert!(launcher.launch(&used, &context).unwrap().answers());
+        launcher.launch(&used, &context).unwrap();
+        assert!(engine.runs_one(launch.entry().unwrap().host_name.as_deref().unwrap()));
     }
     launcher.opened(&[other], &[remote, tracker]);
     for folder in folders {
@@ -1097,7 +1166,7 @@ fn a_connector_that_is_a_process_starts_in_the_engine_without_the_folder_that_wa
 
     let used = ConnectorLaunch { directory: Some(site.clone()), ..notes.clone() };
     let (_, context) = launch_of(&desk);
-    let instance = thread::scope(|scope| {
+    thread::scope(|scope| {
         engine.looks.store(0, Ordering::SeqCst);
         let test = scope.spawn(|| launcher.launch(&used, &context));
         // Asked for the second time it waits.
@@ -1108,8 +1177,8 @@ fn a_connector_that_is_a_process_starts_in_the_engine_without_the_folder_that_wa
         desk.engine.give_back(chat);
         test.join().unwrap().unwrap()
     });
-    assert!(instance.answers());
-    assert_eq!((engine.done(), engine.starts.load(Ordering::SeqCst)), (vec!["PUT notes in /work/site".into()], 2));
+    let started = ["PUT notes in /work/site", "connect notes in /work/site"].map(str::to_owned);
+    assert_eq!((engine.done(), engine.starts.load(Ordering::SeqCst)), (started.to_vec(), 2));
 }
 
 /// A service elsewhere writes in no folder of this computer: nobody waits to use it.
@@ -1120,8 +1189,8 @@ fn a_connector_that_is_a_service_is_tested_on_the_engine_that_works() {
     let _chat = desk.engine.request_blocking(LeaseOwner::Application, EngineDemand::user("chat")).unwrap();
     desk.engine.folder_taken_back();
     let (launch, context) = launch_of(&desk);
-    let instance = EngineConnectorLauncher(Arc::clone(&desk.connectors)).launch(&launch, &context).unwrap();
-    assert!(instance.answers() && engine.starts.load(Ordering::SeqCst) == 1);
+    EngineConnectorLauncher(Arc::clone(&desk.connectors)).launch(&launch, &context).unwrap();
+    assert!(engine.runs_one("notes") && engine.starts.load(Ordering::SeqCst) == 1);
 }
 
 /// What runs in its fence ends with it, and nobody has to send something first.

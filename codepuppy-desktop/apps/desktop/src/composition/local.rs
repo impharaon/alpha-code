@@ -31,7 +31,7 @@ use codepuppy_permissions::directory_fence::{
 use codepuppy_permissions::partitions::{partition_of, partitions_of};
 use codepuppy_permissions::protected::{ProtectedRoots, TOOL_POLICY_FOLDER};
 use codepuppy_permissions::rules::CapabilityRule;
-use codepuppy_platform::fence::{is_there, real_path};
+use codepuppy_platform::fence::{OfficeSockets, is_there, real_path};
 use codepuppy_platform::system::scheduled_wake::jobs_in_home;
 use codepuppy_platform::web_surface::web_view_storage;
 use codepuppy_platform::{
@@ -184,14 +184,11 @@ impl EngineProjects {
 /// and W12 of `packages/ext/host/main/process-fence-profile.ts`).
 const TEMPORARY_ROOTS: [&str; 2] = ["/private/tmp", "/private/var/folders"];
 
-/// What nobody a fence holds may read of a data root. Users export keys in the files of their shell.
-const CREDENTIAL_STORES: [LayoutKey; 5] = [
-    LayoutKey::Credentials,
-    LayoutKey::ConnectorRuntime,
-    LayoutKey::Crashpad,
-    LayoutKey::Partitions,
-    LayoutKey::ShellEnv,
-];
+/// What nobody a fence holds may read of a data root. Users export keys in the files of their shell. The runtime of
+/// the connectors is none of them: they are prepared and run in there, and nothing secret is kept in it
+/// (`plugin-package-v2-and-config-4layer`, §4.1).
+const CREDENTIAL_STORES: [LayoutKey; 4] =
+    [LayoutKey::Credentials, LayoutKey::Crashpad, LayoutKey::Partitions, LayoutKey::ShellEnv];
 
 /// `protected` with what the home of the user who runs this process keeps. It looks at the disk, so
 /// never from a frame.
@@ -218,6 +215,21 @@ fn protected_for(protected: ProtectedRoots, home: Option<&Path>, homebrew: &[&st
     });
     let pages = web_view_storage().and_then(|folder| CanonicalDirectory::new(folder.to_str()?).ok());
     pages.iter().fold(listed, ProtectedRoots::with_credentials).followed(real_path)
+}
+
+/// What is protected in a fence of the data root of `layout`, whose real folder is `data_root`, for the user whose
+/// home is `home` and around an engine that keeps its data in `engine_data`.
+pub(super) fn protected_in(
+    layout: &ResolvedDataLayout,
+    data_root: &CanonicalDirectory,
+    home: Option<&Path>,
+    engine_data: Option<&CanonicalDirectory>,
+) -> Option<ProtectedRoots> {
+    // A data root that is spelled another way still is this one.
+    let spelled = CanonicalDirectory::new(layout.root().to_str()?).ok();
+    let roots = [Some(data_root.clone()), spelled.filter(|spelled| spelled != data_root)];
+    let listed = ProtectedRoots::new(roots.into_iter().flatten().collect());
+    Some(protected_for(engine_data.into_iter().fold(listed, ProtectedRoots::with_engine_data), home, &HOMEBREW))
 }
 
 /// How long a fence waits for the folders the user granted.
@@ -262,11 +274,7 @@ pub(super) fn data_root_fence_of(
     home: Option<&Path>,
     engine_data: Option<&CanonicalDirectory>,
 ) -> Option<FencePolicySpec> {
-    // A data root that is spelled another way still is this one.
-    let spelled = CanonicalDirectory::new(layout.root().to_str()?).ok();
-    let roots = [Some(data_root.clone()), spelled.filter(|spelled| *spelled != data_root)];
-    let listed = ProtectedRoots::new(roots.into_iter().flatten().collect());
-    let listed = protected_for(engine_data.into_iter().fold(listed, ProtectedRoots::with_engine_data), home, &HOMEBREW);
+    let listed = protected_in(layout, &data_root, home, engine_data)?;
     let temporary = TEMPORARY_ROOTS.into_iter().map(CanonicalDirectory::new);
     let mut writable_roots = temporary.collect::<Result<Vec<_>, _>>().ok()?;
     // Both looks begin here, so that no drive is waited for longer than once.
@@ -280,6 +288,7 @@ pub(super) fn data_root_fence_of(
     let open = tools.map(|tools| tools.open_in(layout, &listed, FOLDERS_ANSWER)).unwrap_or_default();
     writable_roots.extend(open.caches);
     let caches = own_folder(&data_root, relative_path(LayoutKey::PackageManagers));
+    let office_sockets = home.and_then(|home| OfficeSockets::of(Path::new(data_root.as_str()), home));
     Some(FencePolicySpec {
         writable_roots,
         free_places: open.places,
@@ -290,6 +299,7 @@ pub(super) fn data_root_fence_of(
         credential_stores: listed.credentials().iter().map(FenceTarget::from).collect(),
         loopback_egress_proxy_port: None,
         unix_sockets: Vec::new(),
+        office_sockets,
     })
 }
 
@@ -653,13 +663,7 @@ mod tests {
             listed.sort_unstable();
             listed
         };
-        let stores = [
-            LayoutKey::Credentials,
-            LayoutKey::ConnectorRuntime,
-            LayoutKey::Crashpad,
-            LayoutKey::Partitions,
-            LayoutKey::ShellEnv,
-        ];
+        let stores = [LayoutKey::Credentials, LayoutKey::Crashpad, LayoutKey::Partitions, LayoutKey::ShellEnv];
         let pages = web_view_storage();
         assert_eq!(pages.is_some(), codepuppy_platform::host_target() == codepuppy_platform::HostTarget::MacOs);
         let mut closed: Vec<_> =

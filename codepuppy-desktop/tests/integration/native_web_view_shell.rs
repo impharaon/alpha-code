@@ -48,11 +48,10 @@ use codepuppy_platform::{HostTarget, RootOwnership, host_target};
 use codepuppy_preview::{Command as PreviewCommand, PageZoom, PreviewBody, PreviewStatus, ReadyPreview};
 use codepuppy_ui::host::{App, AppHandle, Env};
 use codepuppy_ui::{Message, UiIntent};
-use codepuppy_workspace::ClearPhase;
+use codepuppy_workspace::{ClearLevel, ClearPhase};
 use entrypoints::{LOST_PAGE, PATIENCE, World, opened, sign_in};
 use feature_account::wallet::{AGAIN_COMMAND, WALLET_VIEW_KEY};
 use feature_account::{FeatureAction, WebPage};
-use feature_settings::FeatureAction as SettingsAction;
 use supervised::is_screen_locked;
 use support::VIEWPORT;
 
@@ -275,7 +274,7 @@ fn clears_the_data(home: &Path) {
         let allow = |mode| std::fs::set_permissions(&stores[0], Permissions::from_mode(mode)).unwrap();
         // What became of the clear and what is on the disk at that moment.
         let clear = || {
-            window.ask(|shell| shell.host().settings_action(shell.window(), SettingsAction::ClearData)).unwrap();
+            window.ask(|shell| shell.host().clear_as_asked(shell.window(), ClearLevel::Data)).unwrap();
             let mut ended = None;
             until("the end of the clear", || {
                 let partitions = partitions.clone();

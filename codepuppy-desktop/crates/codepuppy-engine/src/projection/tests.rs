@@ -413,26 +413,33 @@ fn file_store_projects_without_touching_the_user_config() {
     let layout = root.layout();
     let files = EngineConfigFiles::new(&layout, Arc::new(NoHardening)).unwrap();
 
+    let of_the_engine = files.clone();
+    assert!(of_the_engine.is_written_since(), "nothing was projected yet");
     let missing = project_user_engine_config(&files, None);
     assert_eq!(missing.outcome, ProjectionOutcome::Written);
+    assert!(!of_the_engine.is_written_since(), "a file that is not there was projected as that");
     assert!(!layout.path(LayoutKey::Config).exists(), "the user config is never created");
     assert_eq!(fs::read(files.last_good_path()).unwrap(), b"{}\n");
 
     let source = "{ // keep me\n  \"share\": \"on\",\n}\n";
     fs::create_dir_all(layout.root()).unwrap();
     fs::write(layout.path(LayoutKey::Config), source).unwrap();
+    assert!(of_the_engine.is_written_since());
     assert_eq!(project_user_engine_config(&files, None).outcome, ProjectionOutcome::Written);
+    assert!(!of_the_engine.is_written_since());
     let stored: Value = serde_json::from_slice(&fs::read(files.last_good_path()).unwrap()).unwrap();
     assert_eq!(stored, json!({ "share": "on" }));
     assert_eq!(fs::read_to_string(layout.path(LayoutKey::Config)).unwrap(), source);
 
     fs::write(layout.path(LayoutKey::Config), "{ broken").unwrap();
+    assert!(of_the_engine.is_written_since());
     let good = fs::read(files.last_good_path()).unwrap();
     assert!(matches!(
         project_user_engine_config(&files, None).outcome,
         ProjectionOutcome::KeptLastGood { last_good: LastGoodState::Present, .. }
     ));
     assert_eq!(fs::read(files.last_good_path()).unwrap(), good);
+    assert!(!of_the_engine.is_written_since(), "it is not handed over once more for what it cannot be read for");
 }
 
 #[test]

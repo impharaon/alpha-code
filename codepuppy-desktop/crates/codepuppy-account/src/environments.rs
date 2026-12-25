@@ -19,6 +19,9 @@ use serde::{Deserialize, Serialize};
 pub const MODEL_API_PATH: &str = "/v1";
 /// Path of the cloud MCP facade below the cloud endpoint.
 pub const MCP_PATH: &str = "/mcp";
+/// Hands on what GitHub serves, by the same path, to where GitHub itself is hard to reach
+/// (`githubContentRelayHost`).
+pub const GITHUB_RELAY_HOST: &str = "github-hk.codepuppy.cn";
 
 /// Deployment tier selected by the build (`ALPHA_ENV`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]

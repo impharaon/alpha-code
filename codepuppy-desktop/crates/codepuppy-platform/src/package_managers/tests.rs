@@ -117,6 +117,11 @@ impl Bench {
 
     /// An engine whose programs are looked for in `path`.
     fn engine_finding(&self, path: &str) -> EnginePackageManagers {
+        self.engine_with(path, None)
+    }
+
+    /// The same of an application that brings `addons`.
+    fn engine_with(&self, path: &str, addons: Option<AddonRunners>) -> EnginePackageManagers {
         let proxy = || {
             let url = Redacted::new(String::from("http://127.0.0.1:9"));
             Some(UserProxy { url, bypass: vec![String::from("intranet.example")] })
@@ -129,6 +134,7 @@ impl Bench {
             variables: variables(&engines),
             own_variables: variables(&[("PATH", path), ("SET", "user")]),
             user_proxy: proxy,
+            addons: Arc::new(move || addons.clone()),
         };
         self.proxy.package_managers().open(setup).unwrap()
     }
@@ -178,7 +184,7 @@ fn ask_where(
     let cwd = command.cwd.clone();
     let text = format!("{before}'{}'", words.join("' '"));
     let asked = ShellCommand { text: &text, shell: "/bin/sh", cwd: &cwd, approved: &[words], declared, is_open };
-    engine.authorize(&asked, vec![command])
+    engine.authorize(&asked, vec![command], Vec::new())
 }
 
 fn proof(lease: &PackageLease, at: usize) -> String {
@@ -244,7 +250,7 @@ fn what_was_planned_runs_once_outside_with_its_words_its_input_and_its_exit_code
         (said.as_str(), complaint.as_str(), code),
         ("", "codepuppy package-manager: node-consumed\n", Some(126))
     );
-    engine.finish(&lease.execution_id, PackageStop::Cancelled);
+    engine.finish(&lease.execution_id);
     let (_, complaint, _) = ended(shell(&lease, &proof(&lease, 0), &["brew", "install"]));
     assert_eq!(complaint, "codepuppy package-manager: inactive-execution\n");
 }
@@ -342,7 +348,7 @@ fn a_folder_is_known_by_every_name_it_has() {
         let command = PlannedCommand { node_id, cwd: told.to_path_buf(), ..bench.command("brew", &["list"]) };
         let asked =
             ShellCommand { text: "brew list", shell: "/bin/sh", cwd, approved: &[], declared: &[], is_open: &is_open };
-        !engine.authorize(&asked, vec![command]).unwrap().nodes.is_empty()
+        !engine.authorize(&asked, vec![command], Vec::new()).unwrap().nodes.is_empty()
     };
     assert!(leaves(&link, &bench.folder) && leaves(&bench.folder, &link));
     assert!(!leaves(&link, &bench.folder.join("prefix")));
@@ -360,7 +366,7 @@ fn a_plan_the_command_does_not_bear_out_starts_nothing() {
         let command = PlannedCommand { node_id: String::from("node-0"), kind, ..bench.command(words[0], &words[1..]) };
         let (cwd, is_open) = (command.cwd.clone(), |_: &Path| false);
         let asked = ShellCommand { text, shell: "/bin/sh", cwd: &cwd, approved: &[], declared: &[], is_open: &is_open };
-        engine.authorize(&asked, vec![command]).unwrap().nodes.len()
+        engine.authorize(&asked, vec![command], Vec::new()).unwrap().nodes.len()
     };
     let touch = ["/bin/sh", "-c", "touch x"];
     for kind in [PlannedKind::Addon, PlannedKind::Install, PlannedKind::Homebrew] {
@@ -401,6 +407,37 @@ fn the_command_of_an_extension_runs_no_program_a_fence_could_have_put_there() {
     assert_eq!(program_of(&words, &words), None);
 }
 
+/// `uvx` and `npx` are those of the application, so that an extension installs on a computer that has neither.
+#[test]
+fn the_installation_an_extension_declares_runs_on_the_programs_of_the_application() {
+    let bench = Bench::new("runners", TELLS);
+    let [uvx, node, npx_cli, pythons] =
+        ["uvx", "node", "npx-cli.js", "pythons"].map(|name| bench.folder.join("application").join(name));
+    program(&uvx, TELLS);
+    program(&node, TELLS);
+    let from_uvx = ["uvx", "sketchpad-mcp==1.0.0", "install-addon", "My Add-ons"];
+    let from_npx = ["npx", "-y", "sketchpad-addon@1.0.0", "install"];
+    let runs = |engine: &EnginePackageManagers, words: &[&str]| {
+        let declared = [words.iter().map(|word| (*word).to_owned()).collect()];
+        // Nobody looks for them, so it says nothing that a program in the fence may write everywhere.
+        let lease = ask_where(engine, bench.command(words[0], &words[1..]), &declared, &|_| true).unwrap();
+        let shell = shell(&lease, &proof(&lease, 0), words);
+        assert!(engine.bind(&lease.execution_id, shell.id()));
+        let (said, _, code) = ended(shell);
+        (said.lines().next().unwrap_or_default().to_owned(), code)
+    };
+    let expected = [
+        format!("args {}", from_uvx[1..].join(" ")),
+        format!("args {} {}", npx_cli.display(), from_npx[1..].join(" ")),
+    ];
+    let runners = AddonRunners { uvx, node, npx_cli, python: None, pythons };
+    let engine = bench.engine_with("/usr/bin:/bin", Some(runners));
+    assert_eq!([&from_uvx, &from_npx].map(|words| runs(&engine, words)), expected.map(|said| (said, Some(7))));
+    // Without them the shell looks for its own, in the fence, and has none here.
+    let engine = bench.engine();
+    assert_eq!([&from_uvx, &from_npx].map(|words| runs(&engine, words).1), [Some(127); 2]);
+}
+
 #[test]
 fn a_program_that_a_signal_ends_ends_the_command_the_same_way() {
     let bench = Bench::new("signal", "#!/bin/sh\nkill -TERM $$\n");
@@ -421,7 +458,7 @@ fn a_command_that_is_given_up_ends_with_everything_it_started() {
         let (lease, shell, pids) = bench.staying(&engine);
         assert!(pids.iter().all(|pid| runs(pid)));
         assert!(!engine.has_ended(Duration::ZERO));
-        engine.finish(&lease.execution_id, reason);
+        engine.cancel(&lease.execution_id, reason);
         assert!(engine.has_ended(LONG));
         assert_eq!(pids.iter().filter(|pid| runs(pid)).count(), 0);
         let (_, complaint, code) = ended(shell);

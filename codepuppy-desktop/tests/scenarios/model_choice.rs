@@ -19,22 +19,26 @@ mod wave2;
 
 use std::time::{Duration, Instant};
 
-use codepuppy_contracts::entities::SessionId;
+use codepuppy_contracts::entities::{AutomationId, SessionId};
 use codepuppy_contracts::layout::LayoutKey;
 use codepuppy_contracts::models::{SelectedInvalidReason, SendBlockReason};
-use codepuppy_desktop::bindings::sidebar::NEW_CHAT_KEY;
+use codepuppy_contracts::permissions::{PermissionTier, UNSANDBOXED_AGENT};
+use codepuppy_desktop::bindings::sidebar::{NEW_CHAT_KEY, NEW_KEY};
 use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_models::BYOK_ADAPTERS;
 use codepuppy_ui::host::{Env, Runtime};
 use codepuppy_ui::{I18nCatalog, Locale, Message};
 use entrypoints::*;
+use feature_automation::{FeatureAction as AutomationAction, TextInput};
 use feature_conversation::{COMPOSER, FeatureAction as ConversationAction, MODEL_BUTTON, MODELS};
 use feature_models::FeatureAction as ModelsAction;
 use feature_models::providers::ProvidersAction;
 use production::account_of;
+use serde_json::json;
 use support::*;
 
+const SENTENCE: &str = TextInput::Sentence.key();
 const FLASH: &str = "deepseek-v4-flash";
 const PRO: &str = "deepseek-v4-pro";
 const FLASH_NAME: &str = "DeepSeek V4 Flash";
@@ -167,6 +171,45 @@ fn a_pick_belongs_to_one_chat_and_waits_with_its_draft_while_other_windows_send_
     until(&mut first, "the turn", |_| world.engine.prompts_of("waits with its pick") > 0);
     let session = world.engine.session_of("waits with its pick");
     assert_eq!(world.engine.state().chats[&session].model["id"], FLASH);
+    world.nothing_left_this_computer();
+}
+
+/// Another window sends without a sandbox and with another model, and the engine does not take that model: the
+/// message did not go out. The chat still shows the automatic tier in this window, so what is sent here runs in the
+/// sandbox, also where the session was left without one after all.
+#[test]
+fn a_message_that_failed_half_way_leaves_the_chat_in_the_tier_it_shows() {
+    let world = World::new("choice-tier");
+    let host = world.start();
+    let mut first = window(&host, Surface::Conversation);
+    ready_to_chat(&world, &mut first, "acct_a");
+    let (chat, _) = sent_on(&world, &mut first, "an automatic one");
+    let mut second = window(&host, Surface::Conversation);
+    go_back_to(&host, &mut second, &chat);
+    assert_eq!(tier(&second), Some(PermissionTier::Auto));
+    let works_as = || world.engine.state().chats[&chat].agent.clone();
+
+    choose_tier(&mut first, PermissionTier::FullUnsandboxed);
+    pick(&mut first, PRO_NAME);
+    world.engine.state().refuses_next_model = true;
+    fill(&mut first, COMPOSER, "does not go out");
+    press(&mut first, "conversation/send");
+    until(&mut first, "the refusal", |_| !world.engine.state().refuses_next_model);
+    until(&mut first, "the text again", |rt| value(rt, COMPOSER) == "does not go out");
+    assert_eq!(world.engine.prompts_of("does not go out"), 0);
+    assert_ne!(works_as(), UNSANDBOXED_AGENT, "a turn that goes on there keeps its sandbox");
+
+    refresh(&mut second);
+    assert_eq!(tier(&second), Some(PermissionTier::Auto));
+    sent_on(&world, &mut second, "from the other window");
+    assert_ne!(works_as(), UNSANDBOXED_AGENT);
+
+    // An application that ended half way through left it so.
+    world.engine.state().chats.get_mut(&chat).unwrap().agent = json!(UNSANDBOXED_AGENT);
+    refresh(&mut second);
+    assert_eq!(tier(&second), Some(PermissionTier::Auto));
+    sent_on(&world, &mut second, "once more");
+    assert_ne!(works_as(), UNSANDBOXED_AGENT, "it runs in the tier it shows");
     world.nothing_left_this_computer();
 }
 
@@ -454,4 +497,43 @@ fn a_key_that_could_not_go_with_its_endpoint_says_why() {
     allow(&credentials, 0o700);
     assert_eq!(failure(&rt), Some(Message::AppDataNoPermission.key()));
     assert_eq!(entries(&rt, "models/custom-enabled"), [""; 0]);
+}
+
+/// An automation runs on the model that was the default as it was made, whatever is chosen later, and one made
+/// without a default names none.
+#[test]
+fn an_automation_keeps_the_model_that_was_the_default_as_it_was_made() {
+    let world = World::new("choice-automation");
+    let host = world.start();
+    let mut rt = opened(host.open_window(Surface::Conversation).headless((1280.0, 2000.0), Env::new(false, 2.0)));
+    ready_to_chat(&world, &mut rt, "acct_a");
+    let make = |rt: &mut Runtime<WindowShell>, sentence: &str| {
+        go(rt, Surface::Automations);
+        if element(rt, SENTENCE).is_none() {
+            press(rt, NEW_KEY);
+        }
+        fill(rt, SENTENCE, sentence);
+        press(rt, "automation/new-create");
+        until(rt, "the automation", |rt| element(rt, SENTENCE).is_none());
+        host.automation_snapshot().unwrap().tasks.last().unwrap().id.clone()
+    };
+    let by_itself = make(&mut rt, "每天 9 点总结昨天的新闻");
+    save_default(&mut rt, PRO_NAME);
+    let on_pro = make(&mut rt, "每天 10 点检查备份");
+    save_default(&mut rt, FLASH_NAME);
+    go(&mut rt, Surface::Automations);
+    let runs_on = |rt: &mut Runtime<WindowShell>, id: &AutomationId| {
+        host.automation_action(id_of(rt), AutomationAction::RunNow(id.clone())).unwrap();
+        let of = |host: &DesktopHost| runs_of(host).into_iter().find(|run| run.automation == *id && run.was_sent);
+        until(rt, "the run", |_| of(&host).is_some_and(|run| run.phase.is_sent()));
+        let run = of(&host).unwrap();
+        // The next one begins once this one has ended.
+        host.automation_action(id_of(rt), AutomationAction::CancelRun(run.run_id)).unwrap();
+        until(rt, "its end", |_| of(&host).is_some_and(|run| run.phase.is_terminal()));
+        let (session, state) = (run.staged.session_id, world.engine.state());
+        assert_eq!(state.served.iter().filter(|line| line.ends_with(&format!("{session}/model"))).count(), 0);
+        state.chats[session.as_str()].model.clone()
+    };
+    assert_eq!(runs_on(&mut rt, &by_itself), json!(null), "the engine chooses, as for every chat without one");
+    assert_eq!(runs_on(&mut rt, &on_pro)["id"], json!(PRO));
 }

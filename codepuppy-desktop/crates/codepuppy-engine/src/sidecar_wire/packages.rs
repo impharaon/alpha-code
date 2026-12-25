@@ -2,8 +2,11 @@
 //! user opens (`packages/ext/host/main/codepuppy-sidecar-messages.ts`, `skill-consent-message.ts`,
 //! `packages/ext/host/shared/video-understanding.ts`).
 
+use std::path::PathBuf;
+
 use codepuppy_contracts::primitives::{Redacted, Sha256Digest, sha256_prefixed};
 pub use codepuppy_platform::PackageStop as PackageManagerCancelReason;
+use codepuppy_platform::package_managers::{Called, Destination, Landed};
 use codepuppy_platform::{PackageLease, PlannedCommand};
 use serde::{Deserialize, Serialize};
 
@@ -432,6 +435,53 @@ struct PackageManagerLease {
     helper_service: String,
     helper: String,
     shell_private_input: ShellPrivateInput,
+    /// The host waits for its end, also without a node.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    awaited: bool,
+    /// The profile this one command runs under, when it is another than that of the engine.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fence: Option<String>,
+}
+
+/// What came of an installation of the command (`PackageInstallOutcome`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InstallOutcome {
+    manager: &'static str,
+    /// Where its programs are.
+    folder: PathBuf,
+    /// Whether the user may write there.
+    is_theirs: bool,
+    found: Vec<String>,
+    hidden: Vec<String>,
+    shadowed: Vec<Shadowed>,
+    /// Whether it stayed in the fence, where it cannot work.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    fenced: bool,
+}
+
+/// A program whose name calls the one `by`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+struct Shadowed {
+    name: String,
+    by: PathBuf,
+}
+
+impl From<Landed> for InstallOutcome {
+    fn from(landed: Landed) -> Self {
+        let Landed { destination, programs, is_kept: fenced } = landed;
+        let Destination { manager, programs: folder, is_theirs, .. } = destination;
+        let mut told =
+            Self { manager, folder, is_theirs, found: Vec::new(), hidden: Vec::new(), shadowed: Vec::new(), fenced };
+        for (name, called) in programs {
+            match called {
+                Called::ByItsName => told.found.push(name),
+                Called::ByItsPath => told.hidden.push(name),
+                Called::AnotherOne(by) => told.shadowed.push(Shadowed { name, by }),
+            }
+        }
+        told
+    }
 }
 
 /// Reply to a [`PackageManagerControl`]. The engine waits twenty seconds for a host that says nothing;
@@ -448,6 +498,8 @@ enum PackageManagerResult {
         ok: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         lease: Option<Box<PackageManagerLease>>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        installs: Vec<InstallOutcome>,
     },
     Refused {
         ok: bool,
@@ -458,21 +510,32 @@ enum PackageManagerResult {
 impl PackageManagerReply {
     pub const UNAVAILABLE: Self = Self { result: PackageManagerResult::Refused { ok: false, error: "unavailable" } };
     /// The host noted what it was told.
-    pub const NOTED: Self = Self { result: PackageManagerResult::Served { ok: true, lease: None } };
+    pub const NOTED: Self =
+        Self { result: PackageManagerResult::Served { ok: true, lease: None, installs: Vec::new() } };
 
-    /// The host runs the package managers of the command that was asked about.
-    pub fn leased(lease: PackageLease) -> Result<Self, WireError> {
+    /// The command has ended, and this came of its installations.
+    pub fn finished(installs: Vec<Landed>) -> Self {
+        let installs = installs.into_iter().map(InstallOutcome::from).collect();
+        Self { result: PackageManagerResult::Served { ok: true, lease: None, installs } }
+    }
+
+    /// The host runs the package managers of the command that was asked about. What it does not run stays in the
+    /// fence, which is `fence` for this command when there is one.
+    pub fn leased(lease: PackageLease, fence: Option<String>) -> Result<Self, WireError> {
         /// The descriptor a shell reads the proofs from (`packageManagerExecutionSource`).
         const PROOFS: u8 = 3;
-        let PackageLease { execution_id, nodes, helper_service, helper, proofs } = lease;
+        let PackageLease { execution_id, nodes, awaited, helper_service, helper, proofs } = lease;
         let lease = PackageManagerLease {
             execution_id,
             nodes: nodes.into_iter().map(|node_id| PackageManagerNode { node_id }).collect(),
             helper_service,
             helper: helper.into_os_string().into_string().map_err(|_| WireError::InvalidField("helper"))?,
             shell_private_input: ShellPrivateInput::new(PROOFS, proofs.expose_secret().as_bytes())?,
+            awaited,
+            fence,
         };
-        Ok(Self { result: PackageManagerResult::Served { ok: true, lease: Some(Box::new(lease)) } })
+        let lease = Some(Box::new(lease));
+        Ok(Self { result: PackageManagerResult::Served { ok: true, lease, installs: Vec::new() } })
     }
 }
 

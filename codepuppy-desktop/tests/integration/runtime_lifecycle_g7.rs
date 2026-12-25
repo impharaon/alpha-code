@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use codepuppy_account::Command as AccountCommand;
-use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, RunPhase, ScheduleSpec, TurnOutcome};
+use codepuppy_automation::{AutomationTask, CatchUpPolicy, RunPhase, ScheduleSpec, TurnOutcome};
 
 use codepuppy_contracts::entities::{
     AccountEpoch, ApprovalRequestId, AutomationId, EngineGeneration, EnginePurpose, InstallScope, MessageId, RequestId,
@@ -1003,6 +1003,7 @@ fn submission(session: &SessionId) -> PromptSubmissionSnapshot {
         text: String::from("asked under the earlier account"),
         parts: Vec::new(),
         agent: None,
+        tier: None,
         model: None,
         variant: None,
     }
@@ -1198,6 +1199,42 @@ fn an_engine_of_scheduled_work_is_replaced_between_its_runs() {
     assert_eq!(engine.registry().shutdown_and_drain(Duration::from_secs(5)).owned_children_remaining, 0);
 }
 
+/// The user's own configuration was written by another program. A turn, of the user or of an automation, begins on
+/// an engine that knows it, unless others still run on the one there is; whatever else asks takes no engine away.
+#[test]
+fn a_turn_begins_by_the_configuration_as_it_is_now_unless_the_engine_is_at_work() {
+    let scheduled = || EngineDemand::automation(ActivationPolicy::OnSchedule, ActivationReason::ScheduledTask);
+    for demand in [scheduled(), EngineDemand::user("conversation.send")] {
+        let activator = CountingEngine::managed();
+        let engine = lazy(&activator);
+        let request = |demand| {
+            let held = engine.request_blocking(window(1), demand).unwrap();
+            let generation = held.ports().generation;
+            engine.give_back(held);
+            generation
+        };
+        let first = request(demand);
+        let written = |is_written| activator.is_configured_anew.store(is_written, Ordering::SeqCst);
+        written(true);
+        assert_eq!(request(EngineDemand::user("conversation.open")), first, "nothing begins");
+        let running = SessionId::new("ses_run").unwrap();
+        assert!(engine.turn_started_in(&running, first));
+        let EngineAnswer::Ready(joined) = engine.request(window(1), demand).unwrap() else {
+            panic!("it waited for a turn that has nothing to do with it")
+        };
+        assert_eq!(joined.ports().generation, first);
+        engine.give_back(joined);
+        engine.work_settled(&running);
+        engine.turn_ended_in(&running, first);
+        let second = request(demand);
+        assert!(second > first);
+        // That one was started with it.
+        written(false);
+        assert_eq!((request(demand), activator.start_count(), activator.stop_count()), (second, 2, 1));
+        assert_eq!(engine.registry().shutdown_and_drain(Duration::from_secs(5)).owned_children_remaining, 0);
+    }
+}
+
 // ── a live application: its ticker, its links and its windows ──────────────────────────────
 
 /// An automation that is due every hour from now on.
@@ -1208,11 +1245,9 @@ fn hourly_brief(outside: &Outside) -> AutomationTask {
         prompt: String::from("写一份晨报"),
         enabled: true,
         schedule: ScheduleSpec::Interval { every_minutes: 60 },
-        overlap: OverlapPolicy::Skip,
         catch_up: CatchUpPolicy::SkipMissed,
         anchor: outside.clock.now_utc(),
         next_due: None,
-        queued: None,
     }
 }
 

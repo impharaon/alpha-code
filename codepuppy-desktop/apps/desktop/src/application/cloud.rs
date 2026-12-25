@@ -6,6 +6,8 @@
 //! account it was taken under: work that starts after the account changed sends nothing, and an
 //! answer that arrives after it is the ledger's to freeze, never the new account's to see.
 
+use std::time::Duration;
+
 use codepuppy_account::{AccountStatusV1, CredentialGeneration, PlatformPurposeScope, TokenPurpose};
 use codepuppy_cloud::video_archive::{ArchiveAttachment, ArchiveMessage, ArchiveMime, MAX_CLIP_BYTES};
 use codepuppy_cloud::{
@@ -15,7 +17,7 @@ use codepuppy_cloud::{
     ModerationRefresh, ModerationVerdict, ReconcileFinding, UploadIntent, VideoAction, VideoAnswer, VideoFailure,
     VideoStanding, VideoState, VideoTranscript,
 };
-use codepuppy_contracts::entities::{AccountId, CloudAuthMode, CloudJobId, RiskClassification};
+use codepuppy_contracts::entities::{AccountId, CloudAuthMode, CloudJobId, CloudScheduleId, RiskClassification};
 use codepuppy_contracts::ports::MonotonicInstant;
 use codepuppy_contracts::primitives::{AmbiguousCause, UtcTimestamp};
 use codepuppy_engine::sidecar_wire::{
@@ -31,10 +33,15 @@ use codepuppy_session::MediaKind;
 use codepuppy_session::timeline::{AttachmentPart, MessageRole, PartContent, TimelineMessage};
 use feature_conversation::InlineApprovalView;
 
+use self::runs::Followed;
+use self::tasks::Admission;
 use super::receipts::nothing;
 use super::sidecar_answers::{AnswerGate, AnswerNotes, FencedCloudState};
 use super::use_cases::UseCase;
 use super::*;
+
+pub(crate) mod runs;
+pub(crate) mod tasks;
 
 /// The pending runs as read, and what their read-only reconciliation found.
 type RestoredCloud = (Result<CloudJobService, CloudError>, Option<codepuppy_cloud::RecoveryReport>);
@@ -236,7 +243,13 @@ struct AccountLine {
     transport: Arc<dyn CloudTransportPort>,
     account: Option<(Arc<AccountService>, Arc<dyn AccountGateway>)>,
     epoch: AccountEpoch,
+    /// What the account was allowed as a schedule was asked for: with this it is taken back when the account
+    /// leaves meanwhile, and nothing else is sent.
+    kept: Mutex<Vec<(CloudRoute, Redacted<String>)>>,
 }
+
+/// How a schedule is found and ended.
+const TAKES_BACK: [CloudRoute; 2] = [CloudRoute::Schedules, CloudRoute::ScheduleEnd];
 
 /// What a renewal for `route` is coalesced by. The issuer renews every platform token together, so
 /// two platform routes that fail at once share one renewal and never spend the refresh credential
@@ -251,6 +264,18 @@ const fn renewed_with(route: CloudRoute) -> TokenPurpose {
 }
 
 impl AccountLine {
+    /// Keeps what a schedule that `route` makes could be taken back with.
+    fn keep(&self, route: CloudRoute) {
+        if matches!(route, CloudRoute::ScheduleMake | CloudRoute::ScheduleChange) {
+            let credential = |route| Some((route, self.transport.credential(self.epoch, route)?));
+            *self.kept() = TAKES_BACK.into_iter().filter_map(credential).collect();
+        }
+    }
+
+    fn kept(&self) -> MutexGuard<'_, Vec<(CloudRoute, Redacted<String>)>> {
+        self.kept.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// The account whose turns the archive keeps; `None` when it was not granted that.
     fn archive_account(&self) -> Option<AccountId> {
         let (service, _) = self.account.as_ref()?;
@@ -282,23 +307,28 @@ impl AccountLine {
     }
 }
 
+/// How often a task is sent where the cloud can only be asked about it that way, as the released client does it
+/// (`main-cloud-http-client.ts`), and the pause before the second time; the one before the third is twice that.
+const TASK_ATTEMPTS: u32 = 3;
+const TASK_PAUSE: Duration = Duration::from_millis(250);
+
 impl CloudTransportPort for AccountLine {
+    /// A task whose answer was lost is sent again as it was: the cloud knows it by its key and starts it once.
     fn send(&self, request: &DirectCloudHttpRequest) -> Result<CloudAnswer, MutationFailure<CloudFailure>> {
-        let refused = MutationFailure::definite(CloudFailure::Unauthorized);
-        if request.epoch() != self.epoch {
-            return Err(refused);
+        let is_known_by_key = request.route() == CloudRoute::JobDispatch && !self.transport.looks_up_requests();
+        let mut answer = self.send_once(request);
+        for attempt in 1..TASK_ATTEMPTS {
+            if !is_known_by_key || !matches!(answer, Err(MutationFailure::Ambiguous { .. })) {
+                break;
+            }
+            std::thread::sleep(TASK_PAUSE * attempt);
+            match self.send_once(request) {
+                // Nobody looked whether it had arrived before.
+                Err(MutationFailure::Definite { error }) if error.leaves_open() => break,
+                next => answer = next,
+            }
         }
-        let Some((service, gateway)) = &self.account else { return self.transport.send(request) };
-        let used = service.snapshot().credential_generation;
-        let answer = self.transport.send(request);
-        if answer != Err(refused) {
-            return answer;
-        }
-        if renewed(service, gateway.as_ref(), self.epoch, renewed_with(request.route()), used) {
-            self.transport.send(request)
-        } else {
-            answer
-        }
+        answer
     }
 
     fn looks_up_requests(&self) -> bool {
@@ -311,6 +341,33 @@ impl CloudTransportPort for AccountLine {
             return ReconcileFinding::Unreachable { cause: AmbiguousCause::Transport };
         }
         self.transport.reconcile_by_request_id(epoch, request)
+    }
+}
+
+impl AccountLine {
+    fn send_once(&self, request: &DirectCloudHttpRequest) -> Result<CloudAnswer, MutationFailure<CloudFailure>> {
+        let refused = MutationFailure::definite(CloudFailure::Unauthorized);
+        if request.epoch() != self.epoch {
+            return Err(refused);
+        }
+        let Some((service, gateway)) = &self.account else { return self.transport.send(request) };
+        if service.current_epoch() != self.epoch {
+            let kept =
+                self.kept().iter().find(|(route, _)| *route == request.route()).map(|(_, bearer)| bearer.clone());
+            return kept.map_or(Err(refused), |bearer| self.transport.send_with(request, bearer));
+        }
+        self.keep(request.route());
+        let used = service.snapshot().credential_generation;
+        let answer = self.transport.send(request);
+        if answer != Err(refused) {
+            return answer;
+        }
+        if renewed(service, gateway.as_ref(), self.epoch, renewed_with(request.route()), used) {
+            self.keep(request.route());
+            self.transport.send(request)
+        } else {
+            answer
+        }
     }
 }
 
@@ -334,17 +391,35 @@ impl CloudDesk {
         &self,
         work: impl FnOnce(&CloudJobService, &CloudRequestPlanner<'_>, &CloudContext<'_>) -> Result<T, CloudError>,
     ) -> Result<T, CloudError> {
-        use codepuppy_cloud::AccountEpochPort;
-        if self.live.current_epoch() != self.line.epoch {
+        if !self.is_current() {
             return Err(CloudError::StaleEpoch);
         }
+        self.run_for(&self.live, work)
+    }
+
+    /// Whether the account the desk was taken under is still signed in.
+    pub(super) fn is_current(&self) -> bool {
+        codepuppy_cloud::AccountEpochPort::current_epoch(&self.live) == self.line.epoch
+    }
+
+    /// Ends `schedule`, which was made at this desk, also when its account has left since. Without an answer
+    /// it stays, and the cloud goes on with it.
+    pub(super) fn take_back(&self, schedule: &CloudScheduleId) {
+        self.run_for(&self.line.epoch, |jobs, planner, ctx| jobs.end_schedule(schedule, planner, ctx)).ok();
+    }
+
+    fn run_for<T>(
+        &self,
+        account: &dyn codepuppy_cloud::AccountEpochPort,
+        work: impl FnOnce(&CloudJobService, &CloudRequestPlanner<'_>, &CloudContext<'_>) -> Result<T, CloudError>,
+    ) -> Result<T, CloudError> {
         let planner = CloudRequestPlanner::new(&self.limits, &self.consents);
         let ctx = CloudContext {
             transport: &self.line,
             storage: self.storage.as_ref(),
             ids: self.ids.as_ref(),
             clock: self.clock.as_ref(),
-            account: &self.live,
+            account,
         };
         work(&self.jobs, &planner, &ctx)
     }
@@ -571,7 +646,7 @@ impl CloudHost {
                         storage: storage.as_ref(),
                         ids: ids.as_ref(),
                         clock: clock.as_ref(),
-                        account: &CurrentEpoch(epoch),
+                        account: &epoch,
                     };
                     Some(service.recover_on_startup(&ctx))
                 }
@@ -643,6 +718,7 @@ impl CloudHost {
                 transport: self.transport.clone().ok_or(HostError::CloudNotConnected)?,
                 account: self.account.clone(),
                 epoch,
+                kept: Mutex::default(),
             },
             storage: Arc::clone(&self.storage),
             limits: self.limits.map_err(CloudError::from)?,
@@ -919,6 +995,9 @@ pub(super) struct CloudScope {
     answered: Arc<AnswerNotes>,
     /// Keeps the answers to engines out while a data clear wipes.
     answering: Arc<AnswerGate>,
+    /// What the platform says before a task is sent, by the kind of work.
+    admissions: BTreeMap<String, Admission>,
+    followed: Followed,
 }
 
 /// What the cloud does for others, and for its own receipts.
@@ -928,7 +1007,7 @@ pub(super) enum CloudEffect {
     /// The file of the transcript `key` was read; `call` asks for it.
     TranscriptRead {
         key: PrefetchKey,
-        call: Option<CloudToolCall>,
+        call: Option<Box<CloudToolCall>>,
     },
     TranscriptHeard {
         key: PrefetchKey,
@@ -939,6 +1018,8 @@ pub(super) enum CloudEffect {
         runs: Box<RestoredCloud>,
         epoch: AccountEpoch,
     },
+    /// Something moved in the tasks: what is due for them now is done.
+    FollowTasks,
 }
 
 impl CloudScope {
@@ -955,7 +1036,7 @@ impl CloudScope {
         let answering = Arc::<AnswerGate>::default();
         let storage = Arc::new(FencedCloudState { files: state, gate: Arc::clone(&answering) });
         let host = Arc::new(CloudHost::new(storage, transport, uploads, account, ids, clock));
-        Self { host, answered: Arc::default(), answering }
+        Self { host, answered: Arc::default(), answering, admissions: BTreeMap::new(), followed: Followed::default() }
     }
 
     /// Reads the pending runs under `epoch` on this thread. Before the first window only.
@@ -973,15 +1054,6 @@ impl CloudScope {
 
     pub(super) const fn answering(&self) -> &Arc<AnswerGate> {
         &self.answering
-    }
-}
-
-/// The account epoch the cloud domain fences its runs with.
-struct CurrentEpoch(AccountEpoch);
-
-impl codepuppy_cloud::AccountEpochPort for CurrentEpoch {
-    fn current_epoch(&self) -> AccountEpoch {
-        self.0
     }
 }
 
@@ -1047,7 +1119,7 @@ impl HostCore {
                 storage: cloud.storage.as_ref(),
                 ids: cloud.ids.as_ref(),
                 clock: cloud.clock.as_ref(),
-                account: &CurrentEpoch(current),
+                account: &current,
             };
             // A write that fails leaves the ledger marked unsaved: the next one saves this too.
             service.apply(codepuppy_cloud::Command::AccountChanged(current), &ctx).ok();
@@ -1061,8 +1133,13 @@ impl HostCore {
         match effect {
             CloudEffect::FollowAccount => {
                 self.follow_account_cloud().ok();
+                // The account was looked at because something about it may have changed.
+                self.cloud.admissions_are_old();
             }
-            CloudEffect::TranscriptRead { key, call } => self.transcript_file_read(&key, call),
+            CloudEffect::FollowTasks => {
+                self.follow_cloud_tasks();
+            }
+            CloudEffect::TranscriptRead { key, call } => self.transcript_file_read(&key, call.map(|call| *call)),
             CloudEffect::TranscriptHeard { key, news } => self.transcript_heard(&key, news),
             CloudEffect::Restored { runs, epoch } => {
                 self.cloud.host.restored(*runs);
@@ -1095,7 +1172,13 @@ impl HostCore {
 
     /// The desk for what is only asked and not ledgered: it is there even when the runs are not.
     pub(super) fn free_cloud_desk(&self) -> Result<CloudDesk, HostError> {
-        self.cloud.host.desk_with(self.cloud.host.read().unwrap_or_default(), self.account.epoch())
+        self.free_cloud_desk_of(self.account.epoch())
+    }
+
+    /// The same for what was asked for under `epoch`. An account that has left has nothing sent any more.
+    pub(super) fn free_cloud_desk_of(&self, epoch: AccountEpoch) -> Result<CloudDesk, HostError> {
+        let epoch = if self.account.is_still(epoch) { self.account.epoch() } else { epoch };
+        self.cloud.host.desk_with(self.cloud.host.read().unwrap_or_default(), epoch)
     }
 
     /// Runs `work` on the cloud lane, and has the use case that asked settle what it found.
@@ -1202,7 +1285,7 @@ impl HostCore {
         }
         let (asked, lost, file) = (key.clone(), key.clone(), url.to_owned());
         let read = move || -> Settle<CloudScope> {
-            let call = transcript_call(&file, asked.digest);
+            let call = transcript_call(&file, asked.digest).map(Box::new);
             Box::new(move |_, _, effects| {
                 effects.settle(CloudEffect::TranscriptRead { key: asked, call });
                 None
@@ -1702,7 +1785,7 @@ fn lost(code: &str, message: &str, id: &RequestId, retryable: bool) -> CloudCall
 fn refused(id: &RequestId, refusal: &CloudFailure) -> CloudCallReply {
     let (code, status) = match refusal {
         CloudFailure::Unauthorized => ("not-authenticated", Some(401)),
-        CloudFailure::PaymentRequired => ("payment-required", Some(402)),
+        CloudFailure::PaymentRequired { .. } => ("payment-required", Some(402)),
         CloudFailure::Forbidden => ("forbidden", Some(403)),
         CloudFailure::NotFound => ("not-found", Some(404)),
         CloudFailure::Conflict => ("conflict", Some(409)),
@@ -1712,7 +1795,7 @@ fn refused(id: &RequestId, refusal: &CloudFailure) -> CloudCallReply {
     };
     let next = match refusal {
         CloudFailure::Unauthorized => CloudFailureNext::CodepuppyAccess,
-        CloudFailure::PaymentRequired => CloudFailureNext::CloudAccountStatus,
+        CloudFailure::PaymentRequired { .. } => CloudFailureNext::CloudAccountStatus,
         _ if code.starts_with("account_") => CloudFailureNext::CloudAccountStatus,
         _ => CloudFailureNext::None,
     };
@@ -1739,6 +1822,9 @@ fn sidecar_reply(
             "outcome-unknown",
             if looked_up {
                 "the cloud did not answer and may have run this call; it is looked up, so do not send it again"
+            } else if tool == FirstPartyCloudTool::Dispatch {
+                "the cloud did not answer and may have started this task. Its outcome cannot be looked up; asking for \
+                 exactly the same task again returns the one that is there and never starts a second one"
             } else {
                 "the cloud did not answer and may have run and charged this call. Its outcome cannot be looked up \
                  and it is not sent again; ask the user to check the account's usage before asking for it anew"
@@ -2338,7 +2424,7 @@ mod tests {
     const DISPATCH: &str = "POST /v1/cloud/jobs";
 
     #[test]
-    fn a_charged_call_without_an_answer_is_left_to_the_user_and_is_neither_sent_nor_looked_up_again() {
+    fn a_task_without_an_answer_is_asked_for_under_its_key_and_then_left_to_the_user() {
         let cloud = Cloud::start(|_| (500, Vec::new()));
         let (host, project) = (connected(&cloud), Folder::new("unknown"));
         let input = r#"{"kind":"code-review"}"#;
@@ -2355,7 +2441,47 @@ mod tests {
         let (followed, heard) = host.0.desk(host.1).unwrap().follow_runs();
         assert_eq!((followed, heard, runs()[0].state.clone()), (Ok(()), Vec::new(), state));
         let asked: Vec<String> = cloud.asked().into_iter().map(|(line, _)| line).collect();
-        assert_eq!(asked, [DISPATCH], "one charge, and nothing claims to follow it");
+        assert_eq!(asked, [DISPATCH; 3], "nothing claims to follow it");
+
+        // Whoever wants the same afterwards asks for the task that may be there.
+        called(&host, &project.0, CloudCallTool::CloudDispatch, input);
+        let keys: BTreeSet<_> = cloud.bodies(DISPATCH).iter().map(|body| key_of(body)).collect();
+        assert_eq!((cloud.bodies(DISPATCH).len(), keys.len(), runs().len()), (6, 1, 1), "one charge");
+        called(&host, &project.0, CloudCallTool::CloudDispatch, r#"{"kind":"doc-gen"}"#);
+        assert_eq!(runs().len(), 2, "another task is another one");
+    }
+
+    /// The key the cloud knows the task `body` by.
+    fn key_of(body: &str) -> String {
+        let task: serde_json::Value = serde_json::from_str(body).unwrap();
+        task["idempotency_key"].as_str().unwrap().to_owned()
+    }
+
+    /// A task that came to the cloud although its answer was lost is there, and the second time says so. One that
+    /// the cloud then refuses to talk about may be there as well.
+    #[test]
+    fn a_lost_answer_is_asked_for_and_a_refusal_after_it_settles_nothing() {
+        let accepted = br#"{"schema_version":1,"job_id":"job_1","status":"queued"}"#;
+        for (at, (second, is_there)) in
+            [((202, accepted.to_vec()), true), ((403, Vec::new()), false)].into_iter().enumerate()
+        {
+            let count = AtomicUsize::new(0);
+            let cloud = Cloud::start(move |_| match count.fetch_add(1, Ordering::SeqCst) {
+                0 => (503, Vec::new()),
+                1 => second.clone(),
+                _ => (202, accepted.to_vec()),
+            });
+            let (host, project) = (connected(&cloud), Folder::new(&format!("asked-again-{at}")));
+            let ask = || called(&host, &project.0, CloudCallTool::CloudDispatch, r#"{"kind":"code-review"}"#);
+            let first = ask();
+            assert_eq!(matches!(first, CloudCallReply::Succeeded { .. }), is_there, "{first:?}");
+            if !is_there {
+                assert_eq!(failure(first).code, "outcome-unknown");
+                assert!(matches!(ask(), CloudCallReply::Succeeded { .. }));
+            }
+            let keys: BTreeSet<_> = cloud.bodies(DISPATCH).iter().map(|body| key_of(body)).collect();
+            assert_eq!((keys.len(), host.0.read().unwrap().runs().len()), (1, 1));
+        }
     }
 
     #[test]
@@ -2380,7 +2506,8 @@ mod tests {
         let made = Arc::new(AtomicUsize::new(0));
         let cloud = Cloud::start(move |line| {
             let status = |job: &str, status: &str| {
-                format!(r#"{{"schema_version":1,"job_id":"{job}","status":"{status}"}}"#).into_bytes()
+                let kind = if job == "job_1" { "a-kind-of-tomorrow" } else { "code-review" };
+                format!(r#"{{"schema_version":1,"job_id":"{job}","status":"{status}","kind":"{kind}"}}"#).into_bytes()
             };
             match line {
                 DISPATCH => (202, status(&format!("job_{}", made.fetch_add(1, Ordering::SeqCst)), "queued")),
@@ -2410,14 +2537,52 @@ mod tests {
         center.answer(NotificationPermission::Allowed);
         let told = center.shown();
         let mut said: Vec<_> = told.iter().map(|notice| (notice.title.as_str(), notice.body.as_str())).collect();
-        said.sort_unstable_by_key(|(_, job)| *job);
-        assert_eq!(said, [("云任务已完成", "job_0"), ("云任务失败", "job_1")]);
+        said.sort_unstable();
+        assert_eq!(said, [("云任务失败", "云端任务"), ("云任务已完成", "代码审查")]);
         look();
         assert_eq!(center.shown().len(), 2, "once");
 
         center.click(&told[0]);
         let links: Vec<_> = host.later_launches().into_iter().flat_map(|launch| launch.links).collect();
         assert_eq!(links, ["codepuppy://extensions"]);
+    }
+
+    /// The files of a job may come much later than its end, also after a restart; the user heard of the end when it was.
+    #[test]
+    fn a_job_that_ended_in_an_earlier_run_of_the_application_is_not_told_of_again() {
+        let cloud = Cloud::start(|line| {
+            let status = |status: &str| {
+                format!(r#"{{"schema_version":1,"job_id":"job_1","status":"{status}","kind":"docs"}}"#).into_bytes()
+            };
+            match line {
+                DISPATCH => (202, status("queued")),
+                "GET /v1/cloud/jobs/job_1" => (200, status("completed")),
+                // Its files are not to be had for now.
+                _ => (503, Vec::new()),
+            }
+        });
+        let (files, project) = (Arc::new(Files::default()), Folder::new("told-before"));
+        let starts = || connected_with(&cloud, files.clone(), clock());
+        let told = |name: &str, connected| {
+            let (host, _engine) = application(name, connected);
+            let center = Center::with(NotificationPermission::Allowed);
+            host.notify_by(center.notices());
+            host.core.borrow_mut().follow_account_cloud().unwrap();
+            for _ in 0..2 {
+                host.flush_background();
+                host.poll_background();
+            }
+            center.shown().into_iter().map(|notice| notice.body).collect::<Vec<_>>()
+        };
+        let first = starts();
+        let folder = CanonicalDirectory::new(project.0.to_str().unwrap()).unwrap();
+        let order = codepuppy_cloud::TaskOrder { kind: Some(String::from("docs")), folder, session: None };
+        let task = CloudToolCall::new(FirstPartyCloudTool::Dispatch, br#"{"kind":"docs"}"#.to_vec());
+        first.0.desk(first.1).unwrap().send(&CloudToolCall { order: Some(order), ..task }).unwrap();
+        assert_eq!(told("jobs-told-first", first), ["写文档"]);
+        let second = starts();
+        assert_eq!(second.0.read().unwrap().activity(second.1).len(), 1, "its files are still to come");
+        assert!(told("jobs-told-later", second).is_empty());
     }
 
     #[test]
@@ -2467,7 +2632,7 @@ mod tests {
             }
         }
         let (finds, epoch) = (Arc::new(Finds(Mutex::default())), AccountEpoch::new(2));
-        let line = AccountLine { transport: finds.clone(), account: None, epoch };
+        let line = AccountLine { transport: finds.clone(), account: None, epoch, kept: Mutex::default() };
         let request = RequestId::new("req_1").unwrap();
         let found = line.reconcile_by_request_id(AccountEpoch::new(1), &request);
         assert!(matches!(found, ReconcileFinding::Unreachable { .. }), "{found:?}: it could be sent again");
@@ -3278,7 +3443,7 @@ mod tests {
         host.conversation_action(window, ConversationAction::Send).unwrap();
         {
             let mut core = host.core.borrow_mut();
-            let ended = core.lane(LaneName::Prompt).finish();
+            let ended = core.kernel.lane(LaneName::Prompt).finish();
             assert!(core.absorb_jobs(ended));
         }
         let prompt = engine.0.lock().unwrap()[0].clone();

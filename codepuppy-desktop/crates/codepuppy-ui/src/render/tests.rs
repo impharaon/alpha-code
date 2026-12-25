@@ -535,7 +535,7 @@ fn a_text_box_in_a_row_takes_the_width_its_neighbours_leave() {
         key: "settings/font-size",
         label_message: Message::SettingsFontSizeLabel.key(),
         value: String::from("14"),
-        placeholder_message: Message::SettingsEndpointDefault.key(),
+        placeholder_message: Message::ModelsSearchPlaceholder.key(),
         editable: true,
     };
     let row = Node::Row {
@@ -599,7 +599,7 @@ fn large_text_moves_to_another_line_instead_of_out_of_the_window() {
                         key: "settings/font-size",
                         label_message: Message::SettingsFontSizeLabel.key(),
                         value: String::from("72"),
-                        placeholder_message: Message::SettingsEndpointDefault.key(),
+                        placeholder_message: Message::ModelsSearchPlaceholder.key(),
                         editable: true,
                     },
                     button("settings/font-size-increase", Message::CommandZoomIn),

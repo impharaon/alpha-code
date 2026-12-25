@@ -172,7 +172,7 @@ impl DesktopHost {
         let had_room = review.has_room();
         review.width = Some(width);
         if review.has_room() != had_room {
-            core.kernel.redraw();
+            core.windows.redraw(window);
         }
     }
 }

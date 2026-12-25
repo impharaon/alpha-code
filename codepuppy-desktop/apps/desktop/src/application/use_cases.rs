@@ -95,6 +95,11 @@ impl<S: UseCase> Own<'_, S> {
     pub(super) fn chat(&self, window: WindowId) -> Option<&ChatSlot> {
         self.windows.get(&window)?.chat.as_ref()
     }
+
+    /// Something of the chat `session` is new: the windows that are in it are drawn again.
+    pub(super) fn redraw_chat(&mut self, session: &SessionId) {
+        self.windows.redraw_chat(session);
+    }
 }
 
 macro_rules! use_cases {

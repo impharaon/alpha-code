@@ -15,6 +15,7 @@ use codepuppy_ui::ChoiceLabel;
 use feature_automation::{DetailTab, PlanPart, Row, Setting, TaskFilter, TextInput};
 
 use super::*;
+use crate::application::models::saved_default;
 use crate::windows::PageTextField;
 
 /// How long a row says that it was saved.
@@ -647,7 +648,9 @@ impl HostCore {
             queued: None,
         };
         let project = new.project.or_else(|| self.chat_folder(window).cloned());
-        let options = TaskOptions { notify: new.notify, ..TaskOptions::default() };
+        // Its runs stay with the model that new chats have now, whichever is chosen later.
+        let model = saved_default(&self.settings.shared_snapshot());
+        let options = TaskOptions { notify: new.notify, model, ..TaskOptions::default() };
         self.on_automation_page(window, |part| part.new_task().failure = None);
         if !self.begins(window, &Press::Make)? {
             return Ok(());

@@ -39,6 +39,7 @@ pub use words::{Said, SaidTime, read_schedule};
 use codepuppy_contracts::entities::{
     AutomationId, AutomationRunId, CanonicalDirectory, IdError, PreviewResourceRef, StagedPromptRef, TurnId,
 };
+use codepuppy_contracts::models::EngineModelRef;
 use codepuppy_contracts::ports::{ClockPort, IdMintPort};
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure};
 use codepuppy_contracts::session::PromptDelivery;
@@ -177,6 +178,8 @@ pub struct StageRequest {
     /// The project the run works in; `None` for the engine's own folder.
     pub workspace_directory: Option<CanonicalDirectory>,
     pub prompt: String,
+    /// The model it is for; `None` for the engine's own choice.
+    pub model: Option<EngineModelRef>,
     pub delivery: PromptDelivery,
     pub resume: bool,
 }

@@ -30,6 +30,7 @@ use codepuppy_contracts::entities::{
     AutomationId, AutomationRunId, CanonicalDirectory, CloudJobId, IdError, PreviewResourceRef, SessionId,
     StagedPromptRef, TurnId,
 };
+use codepuppy_contracts::models::EngineModelRef;
 use codepuppy_contracts::ports::MonotonicInstant;
 use codepuppy_contracts::primitives::{MutationFailure, Sha256Digest, UtcTimestamp};
 use codepuppy_contracts::session::PromptDelivery;
@@ -133,23 +134,26 @@ pub struct TaskEdit {
 }
 
 /// How the runs of a task are handled.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct TaskOptions {
     /// The user hears of the end of a run.
     pub notify: bool,
     /// How long one may work.
     pub max_minutes: u16,
+    /// The model they ask; `None` leaves it to the engine, as a chat without one does.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<EngineModelRef>,
 }
 
 impl Default for TaskOptions {
     fn default() -> Self {
-        Self { notify: true, max_minutes: DEFAULT_LIMIT_MINUTES }
+        Self { notify: true, max_minutes: DEFAULT_LIMIT_MINUTES, model: None }
     }
 }
 
 impl TaskOptions {
-    fn limit(self) -> Duration {
+    fn limit(&self) -> Duration {
         Duration::from_secs(60 * u64::from(self.max_minutes.clamp(1, MAX_LIMIT_MINUTES)))
     }
 }
@@ -478,7 +482,7 @@ impl AutomationService {
 
     /// How the runs of a task are handled.
     pub fn options(&self, id: &AutomationId) -> TaskOptions {
-        self.entry(id).map(|entry| entry.options).unwrap_or_default()
+        self.entry(id).map(|entry| entry.options.clone()).unwrap_or_default()
     }
 
     /// The runs that ended since the last time this was asked, oldest first. One the user stopped, or whose
@@ -628,8 +632,9 @@ impl AutomationService {
             entry.task.next_due = entry.next_from(now, ctx.zone, paused);
         }
         entry.workspace_directory = project.or_else(|| entry.workspace_directory.take());
-        let TaskOptions { notify: heard, max_minutes: most } = entry.options;
-        entry.options = TaskOptions { notify: notify.unwrap_or(heard), max_minutes: max_minutes.unwrap_or(most) };
+        let options = &mut entry.options;
+        options.notify = notify.unwrap_or(options.notify);
+        options.max_minutes = max_minutes.unwrap_or(options.max_minutes);
         let written = self.persist(ctx);
         if let (Err(_), Some(entry)) = (&written, self.entry_mut(id)) {
             *entry = before;
@@ -887,6 +892,7 @@ impl AutomationService {
             automation: run.automation.clone(),
             workspace_directory: workspace_directory.clone(),
             prompt: entry.task.prompt.clone(),
+            model: entry.options.model.clone(),
             delivery: PromptDelivery::Queue,
             resume: false,
         };

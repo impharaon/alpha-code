@@ -935,6 +935,7 @@ impl Engine {
                 let chat = state.chats.entry(id.to_owned()).or_default();
                 if chat.location.is_null() {
                     chat.location = asked.body["location"].clone();
+                    chat.model = asked.body["model"].clone();
                 }
                 data(json!({ "id": id, "location": chat.location }))
             }

@@ -18,7 +18,9 @@ fn schedule(id: &str) -> CloudScheduleId {
 
 fn form() -> ScheduleForm {
     let zone = String::from("Asia/Shanghai");
-    ScheduleForm { name: String::from("周报"), cron: String::from("0 9 * * 1"), zone, question: String::from("写周报") }
+    ScheduleForm {
+        name: String::from("周报"), cron: String::from("0 9 * * 1"), zone, question: String::from("写周报")
+    }
 }
 
 fn weekly() -> AutomationId {
@@ -75,10 +77,7 @@ fn a_schedule_is_made_changed_switched_and_ended() {
     let envelope = json!({ "schema_version": 1, "idempotency_key": key(), "autonomy": "pipeline", "kind": "research",
                            "input": { "question": "写周报" } });
     let zone = "Asia/Shanghai";
-    assert_eq!(
-        sent,
-        json!({ "name": "周报", "cron": "0 9 * * 1", "tz": zone, "envelope": envelope, "enabled": true })
-    );
+    assert_eq!(sent, json!({ "name": "周报", "cron": "0 9 * * 1", "tz": zone, "envelope": envelope, "enabled": true }));
 
     // A change does not say whether it is on: the cloud may have switched it off meanwhile.
     let mut stopped = view("sch_1", "key");

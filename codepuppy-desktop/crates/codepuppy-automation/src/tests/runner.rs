@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
 
 use codepuppy_contracts::entities::{CanonicalDirectory, CloudJobId, PreviewResourceRef, SessionId, WorkspaceId};
+use codepuppy_contracts::models::{EngineModelRef, ModelId, ProviderId};
 use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::primitives::{MutationFailure, UtcTimestamp};
 use codepuppy_contracts::session::PromptDelivery;
@@ -1078,7 +1079,13 @@ fn a_change_of_one_thing_leaves_the_others_and_is_there_after_a_restart() {
     let mut service = service_with(&harness, brief());
     let id = automation("auto_brief");
     let project = CanonicalDirectory::new("/work/project-b").unwrap();
-    let options = TaskOptions { notify: false, max_minutes: 60 };
+    let model = EngineModelRef {
+        provider_id: ProviderId::new("codepuppy").unwrap(),
+        model_id: ModelId::new("deepseek-v4-pro").unwrap(),
+    };
+    let made = TaskOptions { model: Some(model.clone()), ..TaskOptions::default() };
+    service.upsert_task_in(brief(), None, made, &harness.ctx()).unwrap();
+    let options = TaskOptions { notify: false, max_minutes: 60, model: Some(model.clone()) };
     let ctx = harness.ctx();
     let mut change = |edit| service.update_task(&id, edit, &ctx).unwrap();
     change(TaskEdit { notify: Some(false), ..TaskEdit::default() });
@@ -1088,11 +1095,13 @@ fn a_change_of_one_thing_leaves_the_others_and_is_there_after_a_restart() {
     change(TaskEdit { prompt: Some(String::from("写一份晨报")), ..TaskEdit::default() });
     // One that is recorded again is handled as before.
     service.upsert_task(service.task(&id).unwrap().clone(), &harness.ctx()).unwrap();
-    let service = AutomationService::load(&harness.storage).unwrap();
+    let mut service = AutomationService::load(&harness.storage).unwrap();
     let task = service.task(&id).unwrap();
     assert_eq!((task.name.as_str(), task.prompt.as_str()), ("晨报", "写一份晨报"));
     assert_eq!((&task.schedule, task.next_due), (&brief().schedule, Some(at(START + i64::from(HOUR)))));
     assert_eq!((service.options(&id), service.workspace_directory(&id)), (options, Some(&project)));
+    service.run_now(&id, &harness.ctx()).unwrap();
+    assert_eq!(harness.engine.stages.lock().unwrap().last().unwrap().model, Some(model));
 }
 
 // ── the end of a run ────────────────────────────────────────────────────────────────────────────

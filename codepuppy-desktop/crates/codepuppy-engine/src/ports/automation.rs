@@ -13,7 +13,7 @@ use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure};
 use codepuppy_contracts::session::PromptDelivery;
 use serde_json::{Value, json};
 
-use super::{Effect, Located, PromptRefusal, SessionRefusal};
+use super::{Effect, Located, PromptRefusal, SessionRefusal, model_body};
 use crate::client::{EngineRequest, ExchangeFailure, NotSentReason};
 use crate::connection::EngineConnectionHandle;
 use crate::connection::history::{EngineReadError, read_active, read_background, read_messages};
@@ -212,7 +212,8 @@ impl AutomationEnginePort for EngineConnectionHandle {
         let staged = &request.staged;
         // The run minted its session's id, and a repeated create returns the same session. Everything the
         // engine does for a session it does in the folder that was named here.
-        self.create_run_session(staged, request.workspace_directory.as_ref(), &[])?;
+        let model = request.model.as_ref().map(|model| ("model", model_body(model)));
+        self.create_run_session(staged, request.workspace_directory.as_ref(), model.as_slice())?;
         let body = json!({
             "id": staged.message_id.as_str(),
             "text": request.prompt,

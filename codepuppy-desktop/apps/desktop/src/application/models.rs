@@ -1257,7 +1257,7 @@ impl HostCore {
 }
 
 /// The model of new chats `settings` have.
-fn saved_default(settings: &SettingsSnapshot) -> SavedDefault {
+pub(super) fn saved_default(settings: &SettingsSnapshot) -> SavedDefault {
     settings.ui.as_ref().and_then(|ui| codepuppy_models::saved_default(&ui.value.models))
 }
 

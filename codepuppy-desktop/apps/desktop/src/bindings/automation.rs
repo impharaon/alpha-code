@@ -112,7 +112,7 @@ impl Settings {
         page: Option<&TaskPage>,
         now: MonotonicInstant,
     ) -> Self {
-        let TaskOptions { notify, max_minutes } = service.options(id);
+        let TaskOptions { notify, max_minutes, .. } = service.options(id);
         let mut settings = Self {
             plan: service.task(id).map(|task| Plan::of(&task.schedule)).unwrap_or_default(),
             in_cloud: service.cloud_place(id).is_some(),

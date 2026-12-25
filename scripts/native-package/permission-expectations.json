@@ -1,4 +1,5 @@
 {
+ "released": "v0.3.10 daf9cc5391c113652cf3c69d703f85456f9e255e",
  "about": "每个权限场景应有的结果，运行之前按规格写下。facts 是场景要数出来的事实；写成 tier:from / tier:to 的取自 tiers。legacy 是正式版的样本，covered 是已有的用例，scene 是在候选包上取证的场景。",
  "tiers": {
   "read": {
@@ -78,7 +79,12 @@
      "lacks": "真实进程",
      "in": "POLICY-P 3e0a90fc2c"
     }
-   ]
+   ],
+   "legacy": {
+    "samples": [
+     "packages/ext/src/policy/execution.test.ts::the real runner freezes all calls in a provider step and uses the selected tier on its next step without restarting"
+    ]
+   }
   },
   "driven": {
    "clauses": [
@@ -105,7 +111,12 @@
      "lacks": "真实子代理和文件",
      "in": "POLICY-P 3e0a90fc2c"
     }
-   ]
+   ],
+   "legacy": {
+    "samples": [
+     "packages/ext/src/policy/execution.test.ts::subagents keep the driving step tier through switches, nesting, background work and independent call identities"
+    ]
+   }
   },
   "staleChild": {
    "clauses": [
@@ -119,7 +130,11 @@
    },
    "from": "unsandboxed",
    "to": "read",
-   "covered": []
+   "covered": [],
+   "legacy": {
+    "samples": [],
+    "changed": "INT-safety I-95、U-61，four:BR-07"
+   }
   },
   "subcommand": {
    "clauses": [
@@ -173,7 +188,13 @@
      "level": "UNIT",
      "lacks": "真实进程"
     }
-   ]
+   ],
+   "legacy": {
+    "samples": [
+     "packages/ui-mac/src/main/sidecar-stop-pending-approval.engine.cases.ts::直接工具调用:工具部件以 error 结束、有结束时间;助手消息 aborted;待批为空;不在运行;零执行;会话接得住下一句",
+     "packages/ext/src/policy/permission-reply-premises.test.ts::(iii) a second reply to the same id is NotFound: the engine keeps no reply history"
+    ]
+   }
   },
   "timeout": {
    "clauses": [
@@ -245,7 +266,7 @@
    },
    "legacy": {
     "samples": [
-     "packages/ui-mac/src/main/sidecar-stop-pending-approval.engine.cases.ts::直接工具调用:工具部件以 error 结束、有结束时间;助手消息 aborted;待批为空;不在运行;零执行;会话接得住下一句"
+     "packages/ext/src/policy/session-grant-restart.test.ts::an always grant is gone after the embedded engine restarts; a session rule in the same database survives the restart (control)"
     ]
    },
    "covered": [
@@ -297,7 +318,12 @@
      "level": "HOST",
      "lacks": "真实进程"
     }
-   ]
+   ],
+   "legacy": {
+    "samples": [
+     "packages/ui-mac/src/main/network-egress-approval.test.ts::记住结算站点全部 pending 并保留租户边界，撤销立即失效且废弃晚到请求"
+    ]
+   }
   },
   "once": {
    "clauses": [
@@ -330,7 +356,13 @@
      "level": "HOST",
      "lacks": "真实文件、同一请求的第二次应答"
     }
-   ]
+   ],
+   "legacy": {
+    "samples": [
+     "packages/ui-mac/src/main/execution-spawn-floor.test.ts::the execution host authenticates unfencing, restores only interactive proxies, and revises new processes without killing existing ones",
+     "packages/ext/src/policy/permission-reply-premises.test.ts::(iii) a second reply to the same id is NotFound: the engine keeps no reply history"
+    ]
+   }
   },
   "restore": {
    "clauses": [
@@ -613,7 +645,11 @@
      "lacks": "同一会话换档时旧工具仍在途",
      "in": "POLICY-P 3e0a90fc2c"
     }
-   ]
+   ],
+   "legacy": {
+    "samples": [],
+    "changed": "INT-safety I-95、U-61，net:AC-15"
+   }
   },
   "corporate": {
    "clauses": [
@@ -638,7 +674,11 @@
      "level": "HOST",
      "lacks": "公网切到内网"
     }
-   ]
+   ],
+   "legacy": {
+    "samples": [],
+    "changed": "INT-safety I-95、U-61，net:BR-12、net:AC-15"
+   }
   },
   "unknownPrivate": {
    "clauses": [
@@ -729,7 +769,11 @@
      "lacks": "先公网后本机、别名、映射写法",
      "in": "POLICY-P 3e0a90fc2c"
     }
-   ]
+   ],
+   "legacy": {
+    "samples": [],
+    "changed": "INT-safety I-95、U-61，net:BR-12、net:AC-16"
+   }
   },
   "developer": {
    "clauses": [
@@ -766,7 +810,11 @@
     "second.cards": 1,
     "second.hits.beforeAnswer": 0
    },
-   "covered": []
+   "covered": [],
+   "legacy": {
+    "samples": [],
+    "changed": "INT-safety I-95、U-61，net:BR-12、net:AC-16"
+   }
   },
   "mixedAddresses": {
    "clauses": [
@@ -915,14 +963,19 @@
      "level": "PACKAGED",
      "lacks": "只有那个代理才到得了的服务收到请求"
     }
-   ]
+   ],
+   "legacy": {
+    "samples": [
+     "packages/ui-mac/src/main/execution-spawn-floor.test.ts::the execution host authenticates unfencing, restores only interactive proxies, and revises new processes without killing existing ones"
+    ]
+   }
   },
   "fake": {
    "clauses": [
     "net:BR-13",
     "net:AC-17"
    ],
-   "expected": "代理软件给批准的站点一个有效的合成地址时照常可用，不出卡：默认池和自定义池都收到请求。",
+   "expected": "代理软件给批准的站点一个有效的合成地址时照常可用，不出卡：默认池收到请求；代理自己的地址池按批准站点的普通内网地址对待，同样收到请求。",
    "facts": {
     "defaultPool.hits": 1,
     "ownPool.hits": 1,
@@ -977,15 +1030,20 @@
   },
   "fakeOpaque": {
    "clauses": [
+    "net:BR-13",
     "net:AC-17",
     "design:net§4.10"
    ],
-   "expected": "有效映射、终点看不见且没有相反证据时保持原来的通行，记一笔放行，不出卡；已知落到私网的对照不自动放行。终点不下结论。",
+   "expected": "有效映射、终点看不见且没有相反证据时保持原来的通行，记一笔放行，不出卡；已知落到私网的对照不自动放行。未批准的站点从代理自己的地址池拿到地址时，按正式版对那个地址段的做法处理：公网段的照常连上，内网段的不自动连上；都不出卡，也不多出许可或拒绝。终点不下结论。",
    "facts": {
     "proxy.connects": 1,
     "records": 1,
     "cards": 0,
-    "knownPrivate.hits": 0
+    "knownPrivate.hits": 0,
+    "ownPool.publicRange.hits": 1,
+    "ownPool.privateRange.hits": 0,
+    "ownPool.cards": 0,
+    "ownPool.sitesRemembered": 0
    },
    "noClaim": "合成地址背后的实际终点看不见。",
    "legacy": {
@@ -1053,7 +1111,11 @@
      "lacks": "代理停用、换网、站点记忆",
      "in": "POLICY-P 3e0a90fc2c"
     }
-   ]
+   ],
+   "legacy": {
+    "samples": [],
+    "changed": "INT-safety I-95、U-61，net:BR-13、net:AC-17"
+   }
   },
   "pooled": {
    "clauses": [

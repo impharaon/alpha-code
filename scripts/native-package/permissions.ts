@@ -38,7 +38,7 @@ export interface Matrix {
   tiers: Tier[]
   cases: Scene[]
 }
-/** `samples` are cases of the released client. `changed` names the decision by which the native client does something else. */
+/** `samples` are cases that ran on the released client. `changed` names the decision by which the native client does something else. */
 interface Legacy {
   samples: string[]
   changed?: string
@@ -62,6 +62,8 @@ export interface Expected {
   defect?: { before: string; fix: string; after: string; integrated: string }
 }
 export interface Expectations {
+  /** The release the samples are of, and its commit. */
+  released: string
   tiers: Record<Tier, Record<string, Fact>>
   scenes: Record<string, Expected>
 }
@@ -163,7 +165,7 @@ export function recordOf(item: Item, candidate: Package, expectations: Expectati
     scope: `网络 ${scene.network}，目标 ${scene.target}，并发 ${scene.concurrency}`,
     precondition: `许可 ${scene.grant}，事件 ${scene.event}`,
     authority: clauses.join("，"),
-    legacyReference: legacy?.samples.join("，") ?? "没有找到",
+    legacyReference: legacy?.samples.length ? `${legacy.samples.join("，")} @ ${expectations.released}` : legacy?.changed ? "按决定改变" : "没有找到",
     independentExpectation: `${expected} ${JSON.stringify(factsOf(item, expectations))}`,
     observed: seen ? `${seen.seen} ${JSON.stringify(seen.facts)}` : "没有运行",
     evidence: seen ? `${EVIDENCE_FILE}#observations/${keyOf(seen)} sha256:${sha256(seen)}` : "没有",

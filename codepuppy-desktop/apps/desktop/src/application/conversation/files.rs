@@ -6,7 +6,7 @@ use std::io::ErrorKind;
 use codepuppy_contracts::session::{PromptPartSnapshotV1, PromptSubmissionSnapshot};
 use codepuppy_permissions::protected::ProtectedRoots;
 use codepuppy_platform::network::cloud::attachment::attachment_path;
-use codepuppy_session::{FileRefusal, HeldBack, MAX_ATTACHMENT_BYTES, RefusedFile};
+use codepuppy_session::{AttachmentRef, FileRefusal, HeldBack, MAX_ATTACHMENT_BYTES, RefusedFile};
 
 use super::*;
 use crate::composition::local::protected_for_user;
@@ -61,6 +61,13 @@ impl FileCheck {
 /// message only names, with a kind of its own, is loaded by the engine.
 pub(super) fn is_clip(name: &str, mime: &str) -> bool {
     mime.is_empty() && classify_attachment(name, mime).media().is_some()
+}
+
+/// Where the clip `file` is, when it is one and has an address files that are attached here have.
+pub(super) fn clip_at(file: &AttachmentRef) -> Option<PathBuf> {
+    let path = attachment_path(&file.url)?;
+    let is_ours = conversation_binding::file_attachment(&path).url == file.url;
+    (is_ours && is_clip(&name_of(&path), &file.mime)).then_some(path)
 }
 
 pub(super) fn name_of(path: &Path) -> String {

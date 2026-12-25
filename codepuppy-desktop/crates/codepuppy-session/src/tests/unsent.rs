@@ -42,7 +42,7 @@ fn a_text_is_there_again_the_first_time_its_chat_is_shown() {
     write(&mut before, &key(1, Some("ses_2")), "gone");
     write(&mut before, &key(1, Some("ses_2")), "");
     // The end of a window is no end of what was typed in it.
-    before.apply(Command::DiscardDraft { key: key(1, None) }).unwrap();
+    before.apply(Command::WindowClosed { window: key(1, None).window }).unwrap();
 
     let mut sessions = run_with(kept(&before));
     assert_eq!(shown(&mut sessions, &key(7, Some("ses_1"))), "半句话 🚀");
@@ -166,7 +166,7 @@ fn what_becomes_of_a_message_ends_no_newer_text() {
 #[test]
 fn the_same_words_typed_again_outlive_the_message_that_had_them() {
     let ids = SequentialIdMint::default();
-    let prepare = |sessions: &SessionService, chat: &DraftKey| {
+    let prepare = |sessions: &mut SessionService, chat: &DraftKey| {
         sessions.prepare_prompt_submission(chat, dir(), PromptOrigin::Composer, &ids).unwrap()
     };
     let type_again = |sessions: &mut SessionService, chat: &DraftKey| {
@@ -177,7 +177,7 @@ fn the_same_words_typed_again_outlive_the_message_that_had_them() {
         let mut sessions = run_with(UnsentTexts::default());
         let chat = key(1, slot);
         write(&mut sessions, &chat, "go on");
-        let sent = prepare(&sessions, &chat);
+        let sent = prepare(&mut sessions, &chat);
         let submission = sent.submission().clone();
         if before_it_is_sent {
             type_again(&mut sessions, &chat);
@@ -188,12 +188,12 @@ fn the_same_words_typed_again_outlive_the_message_that_had_them() {
         }
         assert_eq!(kept(&sessions).of(chat.session.as_ref()), Some("go on"), "a restart now would lose it");
         let outcome = sessions.settle_prompt_submission(&submission.message_id, PromptAdmission::Admitted.into());
-        assert!(matches!(outcome, Ok(SubmitOutcome::Admitted { draft_cleared: false, .. })), "{outcome:?}");
+        assert!(matches!(outcome, Ok(SubmitOutcome::Admitted { .. })), "{outcome:?}");
 
         let chat = DraftKey { session: submission.session_id.clone(), ..chat };
         assert_eq!(sessions.snapshot().drafts[&chat].text, "go on");
         assert_eq!(kept(&sessions).of(chat.session.as_ref()), Some("go on"));
-        let next = prepare(&sessions, &chat);
+        let next = prepare(&mut sessions, &chat);
         let message = next.submission().message_id.clone();
         assert_ne!(message, submission.message_id);
         sessions.begin_prompt_submission(next);

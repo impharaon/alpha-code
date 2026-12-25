@@ -2,9 +2,9 @@
 //! folder. They outlive the application and are there again where a chat is shown for the first time in a
 //! window, with what they mention. An attached file, which only the draft shows, is chosen again.
 //!
-//! A text is kept until it is on its way to the engine and again when the engine did not take it, so what
-//! was sent never comes back. The last window that typed in a chat has the say: what becomes of a message
-//! counts for the text it was sent from and for nothing that was typed later.
+//! A text is kept until it is handed to the engine, also while its message waits for that, and again when the engine
+//! did not take it, so what was sent never comes back. The last window that typed in a chat has the say: what
+//! becomes of a message changes nothing about what was typed later in another one.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -12,7 +12,8 @@ use codepuppy_contracts::entities::SessionId;
 use serde::{Deserialize, Serialize};
 
 use crate::composer::{Mention, mentioned_in};
-use crate::{Draft, DraftKey, Snapshot, SubmissionState};
+use crate::on_its_way::since;
+use crate::{Draft, DraftKey, Snapshot};
 
 /// `v` of the document this build reads and writes.
 const VERSION: u32 = 2;
@@ -103,6 +104,13 @@ pub(crate) struct TypedTexts {
     chats: BTreeMap<Option<SessionId>, u64>,
 }
 
+impl ShownChats {
+    /// A draft among those `of` names whose window showed its chat.
+    pub(crate) fn find(&self, of: impl Fn(&DraftKey) -> bool) -> Option<&DraftKey> {
+        self.shown.iter().find(|key| of(key))
+    }
+}
+
 impl TypedTexts {
     /// The user typed what is in the draft of `key`.
     pub(crate) fn typed(&mut self, key: &DraftKey) {
@@ -127,6 +135,12 @@ impl TypedTexts {
         self.drafts.remove(key);
     }
 
+    /// The draft among those `of` names that was typed in last.
+    pub(crate) fn last_typed(&self, of: impl Fn(&DraftKey) -> bool) -> Option<&DraftKey> {
+        let typed = self.drafts.iter().filter(|(key, _)| of(key));
+        typed.max_by_key(|(_, number)| **number).map(|(key, _)| key)
+    }
+
     /// The number of the text in the draft of `key`, if one was ever typed there.
     pub(crate) fn of(&self, key: &DraftKey) -> Option<u64> {
         self.drafts.get(key).copied()
@@ -134,24 +148,18 @@ impl TypedTexts {
 }
 
 impl Snapshot {
-    /// Keeps what is typed and not on its way in the draft of `key` as the unsent text of its chat.
+    /// Keeps what is typed in the draft of `key` as the unsent text of its chat, behind what was sent from it and waits
+    /// to be handed to the engine.
     pub(crate) fn keep_unsent(&mut self, key: &DraftKey, typed: &mut TypedTexts) {
-        let number = typed.of(key);
-        let is_sending = self
-            .latest_submission(key)
-            .is_some_and(|sent| sent.state == SubmissionState::Sending && sent.typed == number);
-        let draft = self.drafts.get(key).filter(|_| !is_sending).cloned().unwrap_or_default();
-        self.keep_text(&key.session, number, &draft, typed);
+        let mut draft = self.drafts.get(key).cloned().unwrap_or_default();
+        for sent in self.waiting.values().rev().filter(|sent| &sent.key == key) {
+            draft.put_before(&sent.draft.text, Vec::new(), sent.draft.mentions.clone());
+        }
+        self.keep_text(&key.session, typed.of(key), &draft, typed);
     }
 
     /// The text `number` of `chat` is that of `draft` now, unless a newer one is kept there. A chat that is gone gets none.
-    pub(crate) fn keep_text(
-        &mut self,
-        chat: &Option<SessionId>,
-        number: Option<u64>,
-        draft: &Draft,
-        typed: &mut TypedTexts,
-    ) {
+    fn keep_text(&mut self, chat: &Option<SessionId>, number: Option<u64>, draft: &Draft, typed: &mut TypedTexts) {
         let Some(number) = number.filter(|number| typed.chats.get(chat).is_none_or(|kept| kept <= number)) else {
             return;
         };
@@ -170,7 +178,8 @@ impl Snapshot {
     }
 
     /// The unsent text for the draft of `key`, whose window shows its chat now: only the first time, and
-    /// only while nothing is typed there. The one of the new chat goes to one new chat at a time.
+    /// only while nothing is typed there. The one of the new chat goes to one new chat at a time, and what waits in
+    /// another window to be handed to the engine stays there.
     pub(crate) fn unsent_for(&self, key: &DraftKey, shown: &mut ShownChats) -> Option<UnsentText> {
         if !shown.is_read || !shown.shown.insert(key.clone()) {
             return None;
@@ -180,6 +189,10 @@ impl Snapshot {
         if is_typed(key) || is_elsewhere {
             return None;
         }
-        self.unsent.0.get(&key.session).cloned()
+        let mut unsent = self.unsent.0.get(&key.session).cloned()?;
+        for sent in self.waiting.values().filter(|sent| sent.key.session == key.session) {
+            unsent.text = since(&unsent.text, &sent.draft.text)?.to_owned();
+        }
+        Some(unsent).filter(|unsent| !unsent.text.is_empty())
     }
 }

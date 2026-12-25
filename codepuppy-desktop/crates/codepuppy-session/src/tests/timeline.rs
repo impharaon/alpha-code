@@ -291,7 +291,7 @@ fn ac06_scroll_anchors_are_kept_per_window_and_session_across_switches() {
 
     // Switching surfaces, editing drafts and reconnecting leave the anchor where the user left it.
     sessions.apply(Command::EditDraft { key: key(1, Some("ses_1")), text: String::from("x") }).unwrap();
-    sessions.apply(Command::DiscardDraft { key: key(1, Some("ses_1")) }).unwrap();
+    sessions.apply(Command::WindowClosed { window: WindowId::new(1) }).unwrap();
     sessions.apply(Command::StreamDisconnected).unwrap();
     sessions.apply(Command::StreamReconnected { generation: generation(1) }).unwrap();
     let again = history(

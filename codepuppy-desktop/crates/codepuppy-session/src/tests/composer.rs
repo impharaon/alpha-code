@@ -471,7 +471,8 @@ fn a_stopped_command_gives_its_text_back_unless_it_ran() {
         assert_eq!((sessions.stop_call(&session("ses_1")), sessions.stop_call(&session("ses_1"))), (Some(stop), None));
         assert_eq!(sessions.settle_stopped(&sent, &receipt), is_taken_back, "{receipt:?}");
         assert_eq!(sessions.snapshot().submissions.is_empty(), is_taken_back);
-        assert_eq!(sessions.snapshot().drafts[&chat].text, "/deploy now");
+        let in_composer = sessions.snapshot().drafts.get(&chat).map(|draft| draft.text.as_str());
+        assert_eq!(in_composer, is_taken_back.then_some("/deploy now"));
     }
     let (mut sessions, _) = on_its_way(&chat, "deploy now");
     assert_eq!(sessions.stop_call(&session("ses_1")), None, "it calls nothing");
@@ -490,7 +491,8 @@ fn a_chat_begins_with_what_its_first_command_asks() {
     assert_eq!(started, [(slot, begun.clone())]);
     let chat = key(1, Some(begun.as_str()));
     assert_eq!(sessions.snapshot().latest_submission(&chat).map(|record| &record.submission.message_id), Some(&sent));
-    assert_eq!(sessions.snapshot().drafts[&chat].text, "/deploy now");
+    let on_its_way = sessions.snapshot().on_its_way(&chat);
+    assert_eq!(on_its_way.iter().map(|(_, said)| said.text.as_str()).collect::<Vec<_>>(), ["/deploy now"]);
 }
 
 /// A prompt that is held back before the engine is no submission, unless it went out before: that it may have

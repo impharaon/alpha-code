@@ -34,7 +34,7 @@ use codepuppy_models::custom_providers::CustomProviderEdit;
 use codepuppy_models::{CatalogError, EngineModelsSnapshot, RegistrationSource};
 use codepuppy_session::timeline::{EventSeq, HistoryExecution, HistorySnapshot};
 use codepuppy_session::{AttachmentRef, LastModel};
-use codepuppy_ui::host::Runtime;
+use codepuppy_ui::host::{Ime, Runtime};
 use codepuppy_ui::{Message, Node};
 use feature_conversation::{FeatureAction as ConversationAction, HELD, STOP};
 use feature_models::FeatureAction as ModelsAction;
@@ -506,6 +506,62 @@ fn a_message_that_waits_goes_out_with_what_it_was_pressed_with() {
     });
     assert_eq!(names.collect::<Vec<_>>(), ["before.md"]);
     assert_eq!(run.draft(), "as it was pressed, and more", "what was typed since is still there");
+}
+
+/// Two windows are in one chat and in both the input method still composes as send is pressed in the first. What it
+/// writes then is the next message there, and the other window keeps its own. A message that does not arrive is
+/// before what was typed since, in the window it was sent from.
+#[test]
+fn what_is_composed_as_send_is_pressed_is_the_next_message() {
+    let root = TempRoot::new("send-composed", BuildChannel::Dev);
+    let outside = computer(&[CHAT]);
+    run_with_a_key(&outside, &root);
+    let run = begin(&outside, &root, Surface::Conversation);
+    run.pick(CHAT);
+    press_send(&run.host, run.window, "begins the chat");
+    run.has_sent(&outside, &["begins the chat"]);
+    let chat = run.host.chat(run.window).unwrap().session.expect("it is a session now");
+    run.ends();
+
+    for (is_refused, sent) in [(false, "said"), (true, "said again")] {
+        let starts = outside.engine.hold_starts();
+        let mut run = begin_held(&outside, &root, Surface::Conversation);
+        let (other, other_rt) = open_drawn(&run.host, Surface::Conversation);
+        let composes = |window, event| {
+            assert!(run.host.handle_ime(window, &event, Some(feature_conversation::COMPOSER)));
+        };
+        for (window, writes) in [(run.window, sent), (other, "mine")] {
+            poll_until(&run.host, "the window's folder", |host| host.chat(window).is_some());
+            run.host.open_chat_session(window, Some(chat.clone())).unwrap();
+            run.host.conversation_action(window, ConversationAction::EditDraft(writes.to_owned())).unwrap();
+            composes(window, Ime::Preedit(String::from("ni hao"), None, Vec::new()));
+        }
+        run.pick(CHAT);
+        run.converse(ConversationAction::Send);
+        for window in [run.window, other] {
+            composes(window, Ime::Commit(String::from("你好")));
+        }
+        assert_eq!((run.draft().as_str(), run.host.draft(other).as_str()), ("你好", "mine你好"));
+        if is_refused {
+            run.host.poll_background();
+            run.rt.invalidate();
+            run.rt.frame(0.1);
+            press_only(&mut run.rt, STOP);
+            starts.open();
+            run.stops_waiting();
+            assert_eq!(run.draft(), format!("{sent}\n\n你好"));
+        } else {
+            starts.open();
+            poll_until(&run.host, "the message", |_| outside.engine.prompts.submitted().len() == 2);
+            run.stops_waiting();
+            assert_eq!(outside.engine.prompts.submitted()[1].text, sent);
+            assert_eq!(run.draft(), "你好");
+        }
+        assert_eq!(run.host.draft(other), "mine你好");
+        drop(other_rt);
+        run.ends();
+    }
+    assert_eq!(outside.engine.prompts.submitted().len(), 2, "what was taken back is not sent");
 }
 
 /// A chat of an earlier run is opened and sent into before its history is back. What its model is, is not

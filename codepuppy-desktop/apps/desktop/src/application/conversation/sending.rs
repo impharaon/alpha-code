@@ -1,10 +1,10 @@
 //! The way of a prompt from its draft to the engine and back (ADR-059, design §4.9 RT-04).
 //!
-//! A press is one send. The prompt is prepared as it is pressed, and what it still lacks is asked for without
-//! waiting: which models there are, the history of its chat, an engine. Until then it waits and nothing is
-//! recorded: the draft stays as it is, the window says that the message waits, and it can be taken back. Once
-//! an engine runs the prompt goes the way every prompt goes. One that cannot go out was never sent: the window
-//! says why, and its text is in the draft.
+//! A press is one send. The prompt is prepared as it is pressed, which leaves the composer to the next one, and what
+//! it still lacks is asked for without waiting: which models there are, the history of its chat, an engine. Until
+//! then it waits: the window says so, and it can be taken back. Once an engine runs the prompt goes the way every
+//! prompt goes. One that cannot go out was never sent: the window says why, and its text is in the draft again,
+//! before what was typed since.
 //!
 //! What was sent is settled by its message id, under the account it was sent for, whichever engine runs by
 //! then. A prompt nobody heard of is looked for and never sent again by itself. Sent again by the user it is the
@@ -30,7 +30,7 @@ pub(super) struct WaitingSend {
     window: WindowId,
     /// Whose message it is: it goes out for nobody else.
     epoch: AccountEpoch,
-    prepared: PreparedPrompt,
+    pub(super) prepared: PreparedPrompt,
     /// What its chat brought to the choice of the model.
     asked: ChatChoice,
     /// Whether it has the model it goes out on, by what was known of the models then.
@@ -213,18 +213,16 @@ impl HostCore {
     /// The new chat of `window` goes on in the folder of `workspace`, unless its message is on its way or waits.
     pub(in crate::application) fn move_new_chat(&mut self, window: WindowId, workspace: &WorkspaceId) {
         let from = self.draft_key(window).filter(|from| from.session.is_none() && &from.workspace != workspace);
-        let ConversationScope { session, waiting, .. } = &mut self.conversation;
-        if let Some(from) = from.filter(|from| !waiting.iter().any(|send| send.key() == from)) {
+        if let Some(from) = from {
             let to = DraftKey { workspace: workspace.clone(), ..from.clone() };
             // Moving a draft cannot fail.
-            session.apply(codepuppy_session::Command::NewChatMoved { from, to }).ok();
+            self.conversation.session.apply(codepuppy_session::Command::NewChatMoved { from, to }).ok();
         }
     }
 
     /// Sends the draft of `key` as it is now, on the model its chat is on by `settings`. A press is a send: while
     /// it is not known which model that is, or no engine runs, the message waits and goes out by itself, or
-    /// comes back with its reason. The engine is called on the prompt lane, once. The draft stays until the
-    /// engine admitted it.
+    /// comes back with its reason. The engine is called on the prompt lane, once.
     pub(in crate::application) fn submit_prompt(
         &mut self,
         window: WindowId,
@@ -234,7 +232,7 @@ impl HostCore {
         settings: &SettingsSnapshot,
     ) -> Result<(), HostError> {
         self.draft_passes(&key)?;
-        // What waits goes first, and what is known of its model by now is what this one is compared with.
+        // What waits goes first.
         self.follow_waiting_sends();
         let asked = self.chat_choice(&key, settings);
         let (model, variant, is_decided) = match self.checked(&key, &asked, &self.draft_words(&key)) {
@@ -251,18 +249,12 @@ impl HostCore {
         };
         self.conversation.unsent.remove(&key);
         let outdated = self.outdated_lines(&key);
-        let ConversationScope { session, waiting, .. } = &mut self.conversation;
+        let session = &mut self.conversation.session;
         session.apply(codepuppy_session::Command::SetDraftModel { key: key.clone(), model, variant })?;
-        let before = waiting.iter().rfind(|send| send.key() == &key).map(|send| &send.prepared);
         let origin = PromptOrigin::for_followup(delivery);
         let is_outdated = |line: &CommentedLine| outdated.contains(line);
         let ids = self.kernel.ids.as_ref();
-        let prepared = match session.prepare_after(before, &key, directory, origin, ids, &is_outdated) {
-            Ok(prepared) => prepared,
-            // Pressed again while this very prompt waits or is on its way.
-            Err(SessionError::SubmissionInFlight) => return Ok(()),
-            Err(error) => return Err(error.into()),
-        };
+        let prepared = session.prepare_with_comments(&key, directory, origin, ids, &is_outdated)?;
         let epoch = self.account.epoch();
         let (starting, is_answered, follows) = (None, false, false);
         let send = WaitingSend { window, epoch, prepared, asked, is_decided, starting, is_answered, follows };
@@ -426,7 +418,7 @@ impl HostCore {
                 );
                 match checked {
                     Some(SendCheck::Ready { model, variant }) => {
-                        self.conversation.session.decide_model(&mut send.prepared, model, variant);
+                        send.prepared.decide_model(model, variant);
                         send.is_decided = true;
                     }
                     // Nothing is said against what was decided.
@@ -515,7 +507,7 @@ impl HostCore {
     }
 
     /// Hands the message of `send` to its lane, which looks at its files and has `call` send it. What the
-    /// lane refuses is in the draft as it was.
+    /// lane refuses is in the draft again.
     fn hand_over(
         &mut self,
         send: WaitingSend,
@@ -523,18 +515,19 @@ impl HostCore {
     ) -> Result<(), HostError> {
         let WaitingSend { window, prepared, .. } = send;
         self.kernel.redraw();
-        let (submission, earlier) = (prepared.submission().clone(), prepared.command().cloned());
-        let message = submission.message_id.clone();
+        let (sent, prompts) = (prepared.clone(), self.server.prompts().cloned());
+        let message = prepared.submission().message_id.clone();
         let check = self.file_check();
-        let queued = self.way_out(&submission).and_then(|(lane, turn)| {
+        let queued = self.way_out(prepared.submission()).and_then(|(lane, turn)| {
             let job = send_job(lane, window, message.clone(), move || {
                 // Its turn is there once the lane let go of the other end.
                 if let Some(turn) = turn {
                     turn.recv().ok();
                 }
-                match check.holds_back(&submission) {
-                    Some(why) => PromptReceipt::held_back(why),
-                    None => call(&submission, earlier.as_ref()),
+                match (check.holds_back(sent.submission()), &prompts) {
+                    (Some(why), _) => PromptReceipt::held_back(why),
+                    (None, Some(prompts)) => codepuppy_session::send_what_did_not_arrive(prompts.as_ref(), &sent, call),
+                    (None, None) => call(sent.submission(), sent.command()),
                 }
             });
             Ok(self.submit(job)?)
@@ -545,7 +538,7 @@ impl HostCore {
                 // The engine may have it before the host looks again.
                 self.note_send(&message);
             }
-            Err(_) => self.give_back(window, prepared),
+            Err(_) => self.conversation.session.give_back(prepared),
         }
         queued
     }
@@ -554,18 +547,11 @@ impl HostCore {
     fn come_back(&mut self, send: WaitingSend, why: SendNotice) {
         self.kernel.redraw();
         self.own::<ConversationScope>().say_unsent(send.key().clone(), Some(Unsent::Stopped(why)));
-        self.give_back(send.window, send.prepared);
+        self.conversation.session.give_back(send.prepared);
     }
 
-    /// What `window` wrote in `prepared` is in the draft of its chat again. A closed window threw its drafts away.
-    fn give_back(&mut self, window: WindowId, prepared: PreparedPrompt) {
-        if self.windows.contains_key(&window) {
-            self.conversation.session.give_back(prepared);
-        }
-    }
-
-    /// Takes back the messages that wait and are of a chat `of` names: they were never sent, and their drafts
-    /// are as they were. The start of the engine goes on only while somebody else waits for it. Returns whether
+    /// Takes back the messages that wait and are of a chat `of` names: they were never sent, and what they said is in
+    /// their drafts again. The start of the engine goes on only while somebody else waits for it. Returns whether
     /// there were any.
     pub(in crate::application) fn take_back_sends(&mut self, of: impl Fn(&DraftKey) -> bool) -> bool {
         let waiting = std::mem::take(&mut self.conversation.waiting);
@@ -576,7 +562,7 @@ impl HostCore {
             if let (Some(engine), Some(starting)) = (self.server.engine(), &send.starting) {
                 engine.cancel(starting);
             }
-            self.give_back(send.window, send.prepared);
+            self.conversation.session.give_back(send.prepared);
             self.windows.redraw(send.window);
         }
         any

@@ -392,10 +392,11 @@ pub fn props(
         if !matches!(props.execution, ExecutionView::Running | ExecutionView::Stopping) {
             props.execution = if call.is_stopped { ExecutionView::Stopping } else { ExecutionView::Running };
         }
-        let is_shown = session.drafts.get(key).is_none_or(|draft| *draft == call.confirmed);
-        if props.submission == SubmissionState::Sending && !is_shown {
-            props.submission = SubmissionState::Idle;
-        }
+    }
+    // What is written while a message is on its way is the next one, which can be sent as well.
+    if props.submission == SubmissionState::Sending && !(props.draft.trim().is_empty() && props.attachments.is_empty())
+    {
+        props.submission = SubmissionState::Idle;
     }
     props.approval = approval.map(|pending| InlineApprovalView {
         title: pending.title.clone(),

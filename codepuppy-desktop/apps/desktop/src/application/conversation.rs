@@ -19,7 +19,7 @@ use codepuppy_ui::Message;
 use feature_account::AccountRead;
 
 use self::composer::ComposerList;
-use self::files::{FileCheck, is_clip, name_of};
+use self::files::{FileCheck, clip_at, is_clip, name_of};
 pub(crate) use self::inspect::Export;
 use self::inspect::{ChatInfo, ChatUsages};
 use self::sending::WaitingSend;
@@ -165,6 +165,8 @@ pub(super) enum ConversationEffect {
     UnsentRead(UnsentTexts),
     /// A search for files is over, and more may have been typed since.
     LookForFiles(WindowId),
+    /// A message of a chat is edited: the files that went along with it are attached again.
+    AttachedAgain(SessionId),
     /// More happened in a chat while the engine said how full it is.
     UsageDue(SessionId),
 }
@@ -247,11 +249,14 @@ impl ConversationScope {
     /// written for new chats stays when it was `written_since`: it is of no chat that goes. Returns all there
     /// was.
     pub(super) fn cleared(&mut self, written_since: bool) -> LeftChats {
-        self.waiting.retain(|send| written_since && send.key().session.is_none());
+        let waiting = std::mem::take(&mut self.waiting).into_iter();
+        let (stay, go): (Vec<_>, Vec<_>) = waiting.partition(|send| written_since && send.key().session.is_none());
+        self.waiting = stay;
+        go.into_iter().for_each(|send| self.session.give_back(send.prepared));
         let usages = self.usages.forget();
         let unsent = self.unsent.clone();
         self.unsent.retain(|key, _| written_since && key.session.is_none());
-        let before = std::mem::replace(&mut self.session, SessionService::new());
+        let mut before = std::mem::replace(&mut self.session, SessionService::new());
         // There are none left, which nobody has to be asked for.
         self.session.apply(codepuppy_session::Command::ChatsListed(codepuppy_session::ChatListing::default())).ok();
         if let Some(bindings) = self.trusted.clone() {
@@ -275,6 +280,9 @@ impl ConversationScope {
         }
         for (key, tier) in chosen_tiers {
             keep(&key, codepuppy_session::Command::SelectTier { key: key.clone(), tier });
+        }
+        for send in &self.waiting {
+            self.session.waits_here(&send.prepared, &mut before);
         }
         LeftChats { session: before, usages, unsent }
     }
@@ -340,6 +348,9 @@ impl ConversationScope {
             (EngineControl::Compact { .. }, Err(_)) => Some(HostError::OperationRefused(Message::ContextCompactFailed)),
             _ => result.err().map(HostError::from),
         };
+        if let (EngineControl::Revert { session, .. }, Ok(())) = (&control, result) {
+            effects.raise(ConversationEffect::AttachedAgain(session.clone()));
+        }
         self.keep_control(control, result);
         told
     }
@@ -448,6 +459,7 @@ impl HostCore {
                 self.windows.redraw(window);
                 self.look_for_files(window);
             }
+            ConversationEffect::AttachedAgain(session) => self.read_clips_again(&session),
             ConversationEffect::UsageDue(session) => self.usage_due(&session),
         }
         Ok(())
@@ -466,11 +478,14 @@ impl HostCore {
 
     /// Adds `typed` to the draft of `key`.
     pub(super) fn append_draft(&mut self, key: &DraftKey, typed: &str) -> Result<(), HostError> {
-        Ok(models_binding::append_draft(&mut self.conversation.session, key, typed)?)
+        let (key, typed) = (key.clone(), typed.to_owned());
+        self.conversation.session.apply(codepuppy_session::Command::AppendToDraft { key, typed })?;
+        Ok(())
     }
 
     pub(super) fn delete_backward(&mut self, key: &DraftKey) -> Result<(), HostError> {
-        Ok(models_binding::delete_backward(&mut self.conversation.session, key)?)
+        self.conversation.session.apply(codepuppy_session::Command::DeleteBackward { key: key.clone() })?;
+        Ok(())
     }
 
     /// The chat of `key` goes on with `pick`.
@@ -481,12 +496,8 @@ impl HostCore {
 
     /// Throws away every draft `window` composed.
     pub(super) fn discard_drafts(&mut self, window: WindowId) {
-        let drafts = self.conversation.snapshot().drafts.keys();
-        let keys: Vec<DraftKey> = drafts.filter(|key| key.window == window).cloned().collect();
-        for key in keys {
-            // Discarding a draft cannot fail.
-            self.conversation.session.apply(codepuppy_session::Command::DiscardDraft { key }).ok();
-        }
+        // Discarding drafts cannot fail.
+        self.conversation.session.apply(codepuppy_session::Command::WindowClosed { window }).ok();
         self.conversation.unsent.retain(|key, _| key.window != window);
     }
 
@@ -890,6 +901,25 @@ impl HostCore {
             self.with_own::<ConversationScope, _>(|own, effects| own.attachment_refused(&reading, effects)).1.ok();
             busy.into()
         })
+    }
+
+    /// Reads the clips an edited message of `session` brought along, as if they had just been attached: the message goes
+    /// out with what is said in them again.
+    fn read_clips_again(&mut self, session: &SessionId) {
+        let snapshot = self.conversation.snapshot();
+        let drafts = snapshot.drafts.iter().filter(|(key, _)| key.session.as_ref() == Some(session));
+        let files = drafts.flat_map(|(key, draft)| draft.attachments.iter().map(move |file| (key, file)));
+        let clips: Vec<(DraftKey, PathBuf)> = files
+            .filter(|(key, file)| {
+                let is_known = snapshot.media.held_by(key, &file.url).is_some();
+                !is_known && !snapshot.media.is_reading(key, &file.url)
+            })
+            .filter_map(|(key, file)| Some((key.clone(), clip_at(file)?)))
+            .collect();
+        for (key, path) in clips {
+            // One the lane has no room for goes along without it, as one nobody makes a transcript of.
+            self.attach_file(key.window, key, path, String::new()).ok();
+        }
     }
 
     /// Looks at the file at `path` that was just named in `window`. One that does not go along is told at once;

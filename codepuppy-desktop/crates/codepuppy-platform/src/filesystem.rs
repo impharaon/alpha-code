@@ -20,6 +20,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use codepuppy_contracts::entities::CanonicalDirectory;
+use codepuppy_contracts::primitives::RevisionToken;
 use codepuppy_contracts::storage::StorageFailure;
 use codepuppy_permissions::directory_fence::{DirectoryStat, DirectoryStatFailure};
 use codepuppy_preview::{MAX_PREVIEW_BYTES, PreviewReadError, PreviewReadPort, ReadGrant};
@@ -29,7 +30,8 @@ use codepuppy_workspace::{
 };
 
 use crate::fs_identity::{
-    ContainedFile, ContainmentError, canonical_path, directory_identity, open_contained_file, resolve_contained_file,
+    ContainedFile, ContainmentError, canonical_path, directory_identity, identity_of, open_contained_file,
+    resolve_contained_file,
 };
 use crate::process::{ManagedChild, ProcessSpec};
 use crate::{HostTarget, host_target};
@@ -447,6 +449,9 @@ const DIFF_LINES: usize = 2_000;
 const DIFF_LINE_CHARS: usize = 2_000;
 /// Bytes of new files read to count their lines, over one listing.
 const NEW_FILE_BYTES: u64 = 8 * 1024 * 1024;
+/// Bytes of changed files read to know them again, over one listing. A file beyond it is known by its size and
+/// by when it was written.
+const SEEN_BYTES: u64 = 64 * 1024 * 1024;
 
 /// The git changes of one workspace: what the working tree holds against what is staged.
 ///
@@ -467,8 +472,17 @@ impl WorkspaceGit {
     /// Every changed file of the workspace, by path.
     pub fn changes(&self) -> Result<Vec<GitChange>, GitError> {
         self.inside_a_repository()?;
-        let compared = ["diff", "--raw", "--numstat", "-z", "--no-renames", "--relative", "--no-ext-diff"];
-        let mut found = tracked_changes(&self.read(&compared)?);
+        let compared = |shown| self.read(&["diff", shown, "-z", "--no-renames", "--relative", "--no-ext-diff"]);
+        let mut found = tracked_changes(&compared("--raw")?);
+        // Before the lines are counted: what is written meanwhile is then another file than the one that is
+        // shown, and stays.
+        let mut unread = SEEN_BYTES;
+        for change in found.values_mut().filter(|change| change.kind != GitChangeKind::Deleted) {
+            change.seen = self.seen(&change.path, &mut unread).0;
+        }
+        if !found.is_empty() {
+            count_lines(&mut found, &compared("--numstat")?);
+        }
         let listed = self.read(&["ls-files", "--others", "--exclude-standard", "-z"])?;
         let mut budget = NEW_FILE_BYTES;
         for path in records(&listed).map(str::to_owned) {
@@ -476,12 +490,13 @@ impl WorkspaceGit {
             if path.ends_with('/') {
                 continue;
             }
-            let content = read_pinned_file(&self.root, &path, budget).unwrap_or_default();
-            budget = budget.saturating_sub(content.len() as u64);
+            let (seen, content) = self.seen(&path, &mut unread);
+            let content = if content.len() as u64 > budget { Vec::new() } else { content };
+            budget -= content.len() as u64;
             let ends = content.iter().filter(|byte| **byte == b'\n').count();
             let lines = ends + usize::from(content.last().is_some_and(|last| *last != b'\n'));
             let additions = if content.contains(&0) { 0 } else { u32::try_from(lines).unwrap_or(u32::MAX) };
-            let change = GitChange { path: path.clone(), kind: GitChangeKind::Added, additions, deletions: 0 };
+            let change = GitChange { path: path.clone(), kind: GitChangeKind::Added, additions, deletions: 0, seen };
             found.insert(path, change);
         }
         Ok(found.into_values().collect())
@@ -505,22 +520,67 @@ impl WorkspaceGit {
         }
     }
 
-    /// Stages what the working tree holds at `relative`, a deletion included.
-    pub fn stage(&self, relative: &str) -> Result<(), GitError> {
-        self.change(relative, &["add", "--"])
+    /// Stages the file that was `seen` at `relative`, a deletion included.
+    pub fn stage(&self, relative: &str, seen: Option<&RevisionToken>) -> Result<(), GitError> {
+        self.change(relative, seen, &["add", "--"])
     }
 
-    /// Puts back what is staged at `relative`. Git refuses a file it does not know, which is not
-    /// deleted.
-    pub fn revert(&self, relative: &str) -> Result<(), GitError> {
-        self.change(relative, &["checkout", "--"])
+    /// Puts back what is staged at `relative` in place of the file that was `seen` there. Git refuses a file
+    /// it does not know, which is not deleted.
+    pub fn revert(&self, relative: &str, seen: Option<&RevisionToken>) -> Result<(), GitError> {
+        // Git takes a folder that lies in the place of a deleted file away with all it holds.
+        let place = self.place(&self.contained(relative)?);
+        let is_empty = || place.read_dir().is_ok_and(|mut entries| entries.next().is_none());
+        if seen.is_none() && place.symlink_metadata().is_ok_and(|stat| stat.is_dir()) && !is_empty() {
+            return Err(GitError::Changed);
+        }
+        self.change(relative, seen, &["checkout", "--"])
     }
 
-    fn change(&self, relative: &str, command: &[&str]) -> Result<(), GitError> {
+    fn change(&self, relative: &str, seen: Option<&RevisionToken>, command: &[&str]) -> Result<(), GitError> {
         let path = self.contained(relative)?;
         self.inside_a_repository()?;
+        if !self.is_as_seen(&path, seen) {
+            return Err(GitError::Changed);
+        }
         let (status, _) = self.run(&[command, &[&path]].concat(), GIT_WRITE_TIMEOUT)?;
         if status.success() { Ok(()) } else { Err(GitError::Refused) }
+    }
+
+    fn place(&self, path: &str) -> PathBuf {
+        Path::new(self.root.as_str()).join(path)
+    }
+
+    /// Whether the file at `path` still is the one that was `seen` there.
+    fn is_as_seen(&self, path: &str, seen: Option<&RevisionToken>) -> bool {
+        if seen.is_none() {
+            // The deletion of a file is staged also when a folder has taken its place.
+            return self.place(path).symlink_metadata().map_or(true, |stat| stat.is_dir());
+        }
+        // It may have been listed after so many others that it was not read.
+        [SEEN_BYTES, 0].iter_mut().any(|unread| self.seen(path, unread).0.as_ref() == seen)
+    }
+
+    /// What lies at `path` now, and its bytes while `unread` lasts. A link counts as what it says, as for git.
+    fn seen(&self, path: &str, unread: &mut u64) -> (Option<RevisionToken>, Vec<u8>) {
+        let place = self.place(path);
+        let Ok(stat) = place.symlink_metadata() else { return (None, Vec::new()) };
+        // A repository of its own.
+        if stat.is_dir() {
+            return (Some(RevisionToken::of_bytes(b"a folder")), Vec::new());
+        }
+        if let Ok(target) = place.read_link() {
+            let says = target.into_os_string().into_encoded_bytes();
+            return (Some(RevisionToken::of_bytes(&[b"a link to ", &*says].concat())), says);
+        }
+        if stat.len() <= *unread
+            && let Ok(bytes) = read_pinned_file(&self.root, path, *unread)
+        {
+            *unread -= bytes.len() as u64;
+            return (Some(RevisionToken::of_bytes(&bytes)), bytes);
+        }
+        let stamp = format!("a file {:?} {} {:?}", identity_of(&place, &stat).ok(), stat.len(), stat.modified().ok());
+        (Some(RevisionToken::of_bytes(stamp.as_bytes())), Vec::new())
     }
 
     /// `relative` once it is sure to name something inside the workspace. The file may be missing or
@@ -630,12 +690,12 @@ impl FolderGitPort for PlatformFolderGit {
         WorkspaceGit::new(root.clone())?.hunks(path)
     }
 
-    fn stage(&self, root: &CanonicalDirectory, path: &str) -> Result<(), GitError> {
-        WorkspaceGit::new(root.clone())?.stage(path)
+    fn stage(&self, root: &CanonicalDirectory, path: &str, seen: Option<&RevisionToken>) -> Result<(), GitError> {
+        WorkspaceGit::new(root.clone())?.stage(path, seen)
     }
 
-    fn revert(&self, root: &CanonicalDirectory, path: &str) -> Result<(), GitError> {
-        WorkspaceGit::new(root.clone())?.revert(path)
+    fn revert(&self, root: &CanonicalDirectory, path: &str, seen: Option<&RevisionToken>) -> Result<(), GitError> {
+        WorkspaceGit::new(root.clone())?.revert(path, seen)
     }
 
     fn prefix(&self, root: &CanonicalDirectory) -> Result<String, GitError> {
@@ -694,32 +754,35 @@ fn records(printed: &[u8]) -> impl Iterator<Item = &str> {
         .filter(|text| !text.is_empty())
 }
 
-/// The files of `git diff --raw --numstat -z --no-renames`: `:mode mode id id STATUS`, then the
-/// path, for each file and after those `added TAB deleted TAB path` (`-` for bytes that are no text).
+/// The files of `git diff --raw -z --no-renames`: `:mode mode id id STATUS`, then the path, for each.
 fn tracked_changes(printed: &[u8]) -> BTreeMap<String, GitChange> {
     let mut found: BTreeMap<String, GitChange> = BTreeMap::new();
     let mut records = records(printed);
-    while let Some(record) = records.next() {
-        if let Some(raw) = record.strip_prefix(':') {
-            let Some(path) = records.next() else { break };
-            let kind = match raw.rsplit(' ').next().and_then(|status| status.chars().next()) {
-                Some('A') => GitChangeKind::Added,
-                Some('D') => GitChangeKind::Deleted,
-                _ => GitChangeKind::Modified,
-            };
-            let change = GitChange { path: path.to_owned(), kind, additions: 0, deletions: 0 };
-            // A conflicted file is reported a second time.
-            found.entry(path.to_owned()).or_insert(change);
-        } else {
-            let mut fields = record.splitn(3, '\t');
-            let mut count = || fields.next().and_then(|count| count.parse().ok()).unwrap_or(0);
-            let (additions, deletions) = (count(), count());
-            if let Some(change) = fields.next().and_then(|path| found.get_mut(path)) {
-                (change.additions, change.deletions) = (additions, deletions);
-            }
-        }
+    while let Some(raw) = records.next() {
+        let Some(path) = records.next() else { break };
+        let kind = match raw.rsplit(' ').next().and_then(|status| status.chars().next()) {
+            Some('A') => GitChangeKind::Added,
+            Some('D') => GitChangeKind::Deleted,
+            _ => GitChangeKind::Modified,
+        };
+        let change = GitChange { path: path.to_owned(), kind, additions: 0, deletions: 0, seen: None };
+        // A conflicted file is reported a second time.
+        found.entry(path.to_owned()).or_insert(change);
     }
     found
+}
+
+/// Enters what `git diff --numstat -z --no-renames` says about the files in `found`: `added TAB deleted TAB path`
+/// for each, with `-` for bytes that are no text.
+fn count_lines(found: &mut BTreeMap<String, GitChange>, printed: &[u8]) {
+    for record in records(printed) {
+        let mut fields = record.splitn(3, '\t');
+        let mut count = || fields.next().and_then(|count| count.parse().ok()).unwrap_or(0);
+        let (additions, deletions) = (count(), count());
+        if let Some(change) = fields.next().and_then(|path| found.get_mut(path)) {
+            (change.additions, change.deletions) = (additions, deletions);
+        }
+    }
 }
 
 /// The hunks of the unified diff of one file.

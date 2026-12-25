@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use codepuppy_contracts::entities::{
-    AccountEpoch, CanonicalDirectory, ElicitationRequestId, SessionId, SurfaceMode, WindowId, WorkspaceId,
+    AccountEpoch, AutomationId, CanonicalDirectory, ElicitationRequestId, SessionId, SurfaceMode, WindowId, WorkspaceId,
 };
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_contracts::settings::SettingsAuthority;
@@ -17,6 +17,8 @@ use codepuppy_session::composer::Offer;
 use codepuppy_ui::{Column, Columns, DesktopTheme, Locale, Node, ThemeChoice};
 use codepuppy_workspace::DeepLinkRoute;
 use feature_models::CustomProviderField;
+use feature_models::providers::PLATFORM_SEARCH_KEY;
+use feature_settings::ProblemView;
 
 use crate::application::approval_desk::PresentedApproval;
 use crate::application::approvals::SavedRules;
@@ -26,6 +28,7 @@ use crate::application::{HostError, WindowParts, WorkspacePart};
 use crate::bindings::sidebar::Sidebar;
 use crate::bindings::{dialog, palette};
 use crate::navigation::Surface;
+use crate::runtime::RuntimeDiagnostics;
 use crate::shell::SystemAsk;
 
 /// Window size of a real window, in points.
@@ -56,7 +59,10 @@ pub struct PresentedWorkspace {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PresentedPage {
     Settings(Box<PresentedSettings>),
-    Models(Box<PresentedModels>),
+    /// The page of the models with the picker.
+    Models(Box<feature_models::ViewProps>),
+    /// The page 「模型与服务商」, in the same place.
+    Providers(Box<feature_models::providers::ProvidersProps>),
     Customization(Box<feature_customization::ViewProps>),
     Automations(Box<feature_automation::ViewProps>),
 }
@@ -66,7 +72,7 @@ impl PresentedPage {
         if let Self::Settings(page) = self { Some(page) } else { None }
     }
 
-    pub(crate) fn models(&self) -> Option<&PresentedModels> {
+    pub(crate) fn models(&self) -> Option<&feature_models::ViewProps> {
         if let Self::Models(page) = self { Some(page) } else { None }
     }
 
@@ -87,14 +93,6 @@ pub struct PresentedSettings {
     /// Whose rules of the tools it showed.
     pub(crate) tools: Option<RulesOf>,
     pub props: feature_settings::ViewProps,
-}
-
-/// The page of the models a window drew.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PresentedModels {
-    /// The model of new chats, a preference whose row stands on this page.
-    pub new_chat: feature_settings::new_chat::NewChatModel,
-    pub props: feature_models::ViewProps,
 }
 
 /// What a window showed in its last frame.
@@ -122,6 +120,8 @@ pub struct Presented {
     pub draft: Option<DraftKey>,
     /// Where the entries of the sidebar led.
     pub sidebar: Sidebar,
+    /// What does not work, as the title bar listed it: a press finds its problem by position.
+    pub problems: Vec<ProblemView>,
     /// The lines of the list the composer had open: a press finds its line by position.
     pub offers: Option<Vec<Offer>>,
     /// What the rail beside the chat was drawn from while it was open.
@@ -159,13 +159,18 @@ pub(crate) fn dots(typed: &str) -> String {
     "•".repeat(typed.chars().count())
 }
 
-/// A single-line text field of a page whose text is the window's own draft.
+/// A text field of a page whose text is the window's own draft.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PageTextField {
     CustomProvider(CustomProviderField),
+    /// The search over the models of the platform.
+    PlatformSearch,
     WorkspaceFolder,
+    /// What is written about a line of the changes.
+    LineComment,
     Attachment,
-    AutomationPrompt,
+    /// What a window writes for an automation.
+    Automation(feature_automation::TextInput),
     /// The search of the past chats.
     ChatSearch,
     /// The field at this index of the question the conversation page shows. Its text is kept with the
@@ -173,12 +178,16 @@ pub(crate) enum PageTextField {
     Elicitation(usize),
     /// The path of a file to import into the extensions.
     Import,
+    /// The search of the Customization Center.
+    PackageSearch,
     /// The option at this index of the entry the Customization Center shows; `secret` for one whose value
     /// is never shown.
     Option {
         field: usize,
         secret: bool,
     },
+    /// The words the user puts in place of those of an ability of the engine.
+    Builtin,
     /// What the chat is to be called that the dialog asks about.
     ChatName,
     /// The search over everything.
@@ -192,16 +201,29 @@ impl PageTextField {
     pub(crate) const fn key(self) -> &'static str {
         match self {
             Self::CustomProvider(field) => field.key(),
+            Self::PlatformSearch => PLATFORM_SEARCH_KEY,
             Self::WorkspaceFolder => feature_workspace::FOLDER_INPUT_KEY,
+            Self::LineComment => feature_workspace::TURN_COMMENT_KEY,
             Self::Attachment => feature_conversation::ATTACHMENT_INPUT,
-            Self::AutomationPrompt => feature_automation::INSTRUCTIONS_INPUT_KEY,
+            Self::Automation(input) => input.key(),
             Self::ChatSearch => feature_conversation::CHAT_SEARCH,
             Self::Elicitation(field) => feature_conversation::elicitation_input(field),
             Self::Import => feature_customization::IMPORT_INPUT_KEY,
+            Self::PackageSearch => feature_customization::SEARCH_KEY,
             Self::Option { field, .. } => feature_customization::option_input(field),
+            Self::Builtin => feature_customization::BUILTIN_TEXT_KEY,
             Self::ChatName => dialog::NAME_KEY,
             Self::Palette => palette::PALETTE,
             Self::ToolSearch => feature_settings::tool_rules::TOOL_SEARCH,
+        }
+    }
+
+    /// Whether Return begins another line in it.
+    pub(crate) const fn is_multiline(self) -> bool {
+        match self {
+            Self::Automation(input) => input.is_multiline(),
+            Self::Builtin | Self::LineComment => true,
+            _ => false,
         }
     }
 
@@ -211,14 +233,20 @@ impl PageTextField {
     }
 }
 
+/// What the text of a field is of, where that of another one stands under the same key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TextOwner {
+    Question(ElicitationRequestId),
+    Automation(AutomationId),
+}
+
 /// What the input method composes in a text field that is no draft and no setting.
 pub(crate) struct PageComposition {
     /// The key of the field.
     pub(crate) field: &'static str,
     /// The composition as it shows.
     pub(crate) shown: String,
-    /// The question the field is of: those of other chats have their fields under the same keys.
-    pub(crate) asked: Option<ElicitationRequestId>,
+    pub(crate) owner: Option<TextOwner>,
 }
 
 /// Everything one window owns.
@@ -319,10 +347,16 @@ impl WindowState {
 
     fn text_on(&self, page: Surface, key: &str) -> Option<(PageTextField, &str)> {
         match page {
+            Surface::Models if key == PLATFORM_SEARCH_KEY => {
+                Some((PageTextField::PlatformSearch, self.parts.models().platform_query()))
+            }
             Surface::Models => {
                 let form = self.parts.models().form()?;
                 let field = CustomProviderField::from_key(key)?;
                 Some((PageTextField::CustomProvider(field), form.text(field)))
+            }
+            Surface::Workspace if key == feature_workspace::TURN_COMMENT_KEY => {
+                self.parts.workspace().comment_text().map(|text| (PageTextField::LineComment, text))
             }
             Surface::Workspace => (key == feature_workspace::FOLDER_INPUT_KEY)
                 .then_some((PageTextField::WorkspaceFolder, self.parts.workspace().typed())),
@@ -331,13 +365,21 @@ impl WindowState {
             }
             Surface::Conversation => (key == feature_conversation::ATTACHMENT_INPUT)
                 .then_some((PageTextField::Attachment, self.parts.conversation().attachment_input())),
-            Surface::Automations => (key == feature_automation::INSTRUCTIONS_INPUT_KEY)
-                .then_some((PageTextField::AutomationPrompt, self.parts.automation().instructions())),
-            Surface::Customization => (key == feature_customization::IMPORT_INPUT_KEY)
-                .then_some((PageTextField::Import, self.parts.extensions().import_input())),
             Surface::Settings => (key == feature_settings::tool_rules::TOOL_SEARCH)
                 .then_some((PageTextField::ToolSearch, self.parts.tool_rules().query())),
-            Surface::Account => None,
+            Surface::Customization => match key {
+                feature_customization::IMPORT_INPUT_KEY => {
+                    Some((PageTextField::Import, self.parts.extensions().import_input()))
+                }
+                feature_customization::SEARCH_KEY => {
+                    Some((PageTextField::PackageSearch, self.parts.extensions().search()))
+                }
+                feature_customization::BUILTIN_TEXT_KEY => {
+                    Some((PageTextField::Builtin, self.parts.extensions().builtin_text()))
+                }
+                _ => None,
+            },
+            Surface::Automations | Surface::Account => None,
         }
     }
 
@@ -404,14 +446,19 @@ impl LeftInWindow {
 }
 
 /// The open windows.
-#[derive(Default)]
 pub(crate) struct WindowManager {
     windows: BTreeMap<WindowId, WindowState>,
     /// How often something changed that not every window shows.
     changes: u64,
+    /// Has the log of what the windows said.
+    diagnostics: Arc<RuntimeDiagnostics>,
 }
 
 impl WindowManager {
+    pub(crate) fn new(diagnostics: Arc<RuntimeDiagnostics>) -> Self {
+        Self { windows: BTreeMap::new(), changes: 0, diagnostics }
+    }
+
     pub(crate) fn insert(&mut self, window: WindowId, state: WindowState) {
         self.windows.insert(window, state);
     }
@@ -475,8 +522,22 @@ impl WindowManager {
     /// `window` says why something failed, until a later press of it is accepted.
     pub(crate) fn tell(&mut self, window: WindowId, error: HostError) {
         if let Some(state) = self.windows.get_mut(&window) {
+            self.diagnostics.note(|| format!("window {} says: {error}", window.get()));
             state.job_error = Some(error);
             self.redraw(window);
+        }
+    }
+
+    /// `window` says why a press of it failed; a press that was taken takes back what an earlier one said.
+    pub(crate) fn answer(&mut self, window: WindowId, result: Result<(), HostError>) {
+        let Some(state) = self.windows.get_mut(&window) else { return };
+        match result.err() {
+            error if error == state.job_error => {}
+            Some(error) => self.tell(window, error),
+            None => {
+                state.job_error = None;
+                self.redraw(window);
+            }
         }
     }
 

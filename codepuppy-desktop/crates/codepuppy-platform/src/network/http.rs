@@ -30,6 +30,8 @@ const MAX_HEAD_BYTES: usize = 64 * 1024;
 pub enum HttpVerb {
     Get,
     Post,
+    Patch,
+    Delete,
 }
 
 impl HttpVerb {
@@ -37,6 +39,8 @@ impl HttpVerb {
         match self {
             Self::Get => "GET",
             Self::Post => "POST",
+            Self::Patch => "PATCH",
+            Self::Delete => "DELETE",
         }
     }
 }
@@ -166,26 +170,30 @@ fn split_authority(authority: &str) -> Result<(&str, Option<u16>), RequestError>
     Ok((host, port))
 }
 
-/// One HTTP request. Headers carry no secret; the bearer token travels separately.
+/// The header a service of the Anthropic kind reads its key from.
+const API_KEY_HEADER: &str = "x-api-key";
+
+/// One HTTP request. Headers carry no secret; the bearer token and the key travel separately.
 #[derive(Clone)]
 pub struct HttpRequest {
     verb: HttpVerb,
     url: HttpUrl,
     headers: Vec<(String, String)>,
     bearer: Option<Redacted<String>>,
+    api_key: Option<Redacted<String>>,
     body: Vec<u8>,
     timeout: Duration,
 }
 
 impl HttpRequest {
     pub fn new(verb: HttpVerb, url: HttpUrl, timeout: Duration) -> Self {
-        Self { verb, url, headers: Vec::new(), bearer: None, body: Vec::new(), timeout }
+        Self { verb, url, headers: Vec::new(), bearer: None, api_key: None, body: Vec::new(), timeout }
     }
 
-    /// Adds a header. `Authorization`, `Host`, `Content-Length`, `Connection` and
+    /// Adds a header. `Authorization`, `x-api-key`, `Host`, `Content-Length`, `Connection` and
     /// `Transfer-Encoding` are owned by the client and refused here.
     pub fn header(mut self, name: &str, value: &str) -> Result<Self, RequestError> {
-        let reserved = ["authorization", "host", "content-length", "connection", "transfer-encoding"]
+        let reserved = ["authorization", API_KEY_HEADER, "host", "content-length", "connection", "transfer-encoding"]
             .iter()
             .any(|reserved| name.eq_ignore_ascii_case(reserved));
         let name_ok = !name.is_empty()
@@ -200,16 +208,31 @@ impl HttpRequest {
 
     /// Sends `Authorization: Bearer <token>`; the token is exposed only when it is written out.
     pub fn bearer(mut self, token: Redacted<String>) -> Result<Self, RequestError> {
-        if token.expose_secret().bytes().any(|byte| byte < 0x21 || byte == 0x7f) {
-            return Err(RequestError::InvalidHeader);
-        }
-        self.bearer = Some(token);
+        self.bearer = Some(credential(token)?);
         Ok(self)
+    }
+
+    /// Sends `x-api-key: <key>`, on the terms of [`Self::bearer`].
+    pub fn api_key(mut self, key: Redacted<String>) -> Result<Self, RequestError> {
+        self.api_key = Some(credential(key)?);
+        Ok(self)
+    }
+
+    /// The header lines that carry a secret, as they are written out.
+    fn credential_lines(&self) -> impl Iterator<Item = String> + '_ {
+        let bearer = self.bearer.iter().map(|token| format!("Authorization: Bearer {}", token.expose_secret()));
+        bearer.chain(self.api_key.iter().map(|key| format!("{API_KEY_HEADER}: {}", key.expose_secret())))
     }
 
     pub fn body(mut self, body: Vec<u8>) -> Self {
         self.body = body;
         self
+    }
+
+    /// The same request for `url` in its place: for a network that answers for an address itself.
+    #[must_use]
+    pub fn answered_at(&self, url: HttpUrl) -> Self {
+        Self { url, ..self.clone() }
     }
 
     pub const fn verb(&self) -> HttpVerb {
@@ -237,6 +260,12 @@ impl HttpRequest {
     }
 }
 
+/// `secret` when it can stand in a header.
+fn credential(secret: Redacted<String>) -> Result<Redacted<String>, RequestError> {
+    let fits = secret.expose_secret().bytes().all(|byte| byte >= 0x21 && byte != 0x7f);
+    if fits { Ok(secret) } else { Err(RequestError::InvalidHeader) }
+}
+
 impl fmt::Debug for HttpRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HttpRequest")
@@ -244,6 +273,7 @@ impl fmt::Debug for HttpRequest {
             .field("url", &self.url)
             .field("headers", &self.headers)
             .field("bearer", &self.bearer)
+            .field("api_key", &self.api_key)
             .field("body_bytes", &self.body.len())
             .field("timeout", &self.timeout)
             .finish()
@@ -351,9 +381,8 @@ impl HttpExchangePort for LoopbackHttpClient {
             head.push_str(&format!("{name}: {value}\r\n"));
         }
         let mut wire = head.into_bytes();
-        if let Some(token) = &request.bearer {
-            wire.extend_from_slice(b"Authorization: Bearer ");
-            wire.extend_from_slice(token.expose_secret().as_bytes());
+        for line in request.credential_lines() {
+            wire.extend_from_slice(line.as_bytes());
             wire.extend_from_slice(b"\r\n");
         }
         wire.extend_from_slice(b"\r\n");
@@ -582,8 +611,8 @@ fn curl_config(request: &HttpRequest, file: Option<&BodyFile>) -> Result<String,
     for (name, header) in &request.headers {
         config.push_str(&format!("header = {}\n", value(&format!("{name}: {header}"))?));
     }
-    if let Some(token) = &request.bearer {
-        config.push_str(&format!("header = {}\n", value(&format!("Authorization: Bearer {}", token.expose_secret()))?));
+    for line in request.credential_lines() {
+        config.push_str(&format!("header = {}\n", value(&line)?));
     }
     if let Some(BodyFile(path)) = file {
         config.push_str(&format!("data-binary = {}\n", value(&format!("@{}", path.display()))?));

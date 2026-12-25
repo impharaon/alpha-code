@@ -69,6 +69,8 @@ impl HostCore {
             LaneName::Engine => &mut self.kernel.lanes.engine,
             LaneName::ConnectorSignIn => &mut self.kernel.lanes.connector_sign_in,
             LaneName::ExtensionIo => &mut self.kernel.lanes.extension_io,
+            LaneName::Models => &mut self.kernel.lanes.models,
+            LaneName::Update => &mut self.kernel.lanes.update,
         }
     }
 
@@ -79,9 +81,12 @@ impl HostCore {
     }
 
     /// Whether a lane has work that may write something. A look-up does not, however long it takes, nor does
-    /// what draws the screens of the terminals.
+    /// what draws the screens of the terminals or asks a provider of models, and an update writes nowhere near the
+    /// data root.
     pub(super) fn has_writes(&mut self) -> bool {
-        let writes = |lane: &LaneName| !matches!(lane, LaneName::Request(_) | LaneName::Terminal);
+        let writes = |lane: &LaneName| {
+            !matches!(lane, LaneName::Request(_) | LaneName::Terminal | LaneName::Models | LaneName::Update)
+        };
         LaneName::ALL.into_iter().filter(writes).any(|lane| self.lane(lane).pending() > 0)
     }
 
@@ -183,6 +188,7 @@ impl DesktopHost {
             core.follow_tool_rules();
             core.follow_sites();
             core.wipe_ended_epochs();
+            core.follow_lists();
             for window in core.windows.ids() {
                 if core.windows.get(&window).is_some_and(|state| state.links_ready) {
                     core.open_waiting(window);
@@ -201,6 +207,8 @@ impl DesktopHost {
         changed |= core.forget_copied();
         changed |= core.follow_engine();
         changed |= core.follow_shell();
+        changed |= core.follow_updates();
+        core.forget_outcomes();
         core.follow_palette();
         core.follow_preview_views();
         core.store_unsent();
@@ -272,6 +280,8 @@ impl DesktopHost {
             &core.kernel.lanes.terminal,
             &core.kernel.lanes.connector_sign_in,
             &core.kernel.lanes.extension_io,
+            &core.kernel.lanes.models,
+            &core.kernel.lanes.update,
         ];
         let several = core.kernel.lanes.command.iter().chain(&core.kernel.lanes.request);
         let queued: usize = kept.into_iter().chain(engine).chain(outside).chain(several).map(SerialLane::pending).sum();
@@ -282,14 +292,7 @@ impl DesktopHost {
     /// Keeps how a press of `window` was taken: a refused one is shown in the window that made it
     /// until a later press is accepted. The press itself changed nothing.
     pub(crate) fn record_intent_result(&self, window: WindowId, result: Result<(), HostError>) {
-        let mut guard = self.core.borrow_mut();
-        let core = &mut *guard;
-        let Some(state) = core.windows.get_mut(&window) else { return };
-        let error = result.err();
-        if state.job_error != error {
-            state.job_error = error;
-            core.windows.redraw(window);
-        }
+        self.core.borrow_mut().windows.answer(window, result);
     }
 
     /// Why the last press of `window`, or the background work it queued, failed; `None` once a later

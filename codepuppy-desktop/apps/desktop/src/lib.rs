@@ -19,6 +19,7 @@ pub mod bootstrap;
 pub mod commands;
 pub mod composition;
 pub mod navigation;
+pub mod recovery;
 pub mod runtime;
 pub mod shell;
 pub mod waiting;
@@ -29,30 +30,38 @@ pub mod bindings {
     pub mod account;
     pub(crate) mod allowed;
     pub mod automation;
+    pub mod broken;
+    pub mod build_identity;
     pub mod conversation;
     pub mod customization;
     pub mod dialog;
     pub mod gone;
     pub mod models;
     pub mod palette;
+    pub mod problems;
+    pub(crate) mod providers;
     pub mod review;
     pub mod settings;
     pub mod sidebar;
     pub mod status;
     pub(crate) mod tool_rules;
+    pub mod updates;
     pub(crate) mod wall_time;
     pub mod workspace;
 }
 
+pub use application::automation_wakes::ScheduledWakes;
+pub use application::notices::{NoticeClicks, Notices};
 pub use application::pages::Place;
 pub use application::{
-    BackgroundPlan, BackgroundResume, CustomListState, DesktopHost, EpochPropagation, HostError, LinkOutcome, UserFiles,
+    BackgroundPlan, BackgroundResume, CustomListState, DesktopHost, EpochPropagation, HostError, LinkOutcome,
+    UpdateState, UserFiles, Woken,
 };
 pub use bindings::account::{AccountGateway, GatewayError, UnavailableAccountGateway};
 pub use bootstrap::{
     ArgumentError, BUILD_CHANNEL, EngineSummary, HeadlessSummary, LaunchError, LaunchMode, LaunchOptions, WINDOW_TITLE,
     claim_data_root, desktop_host, engine_smoke, headless_smoke, launch, launch_config, parse_arguments,
-    production_host, run, run_at,
+    production_host, run, run_at, wake,
 };
 pub use composition::account_link::CatalogFeedPort;
 pub use composition::engine::{
@@ -65,6 +74,7 @@ pub use composition::{
     SettingsPortsBox, StartOrder, WalletPagePort, compose, compose_with_sealer,
 };
 pub use navigation::Surface;
+pub use recovery::{RecoveryAction, RecoveryWindow, Trouble};
 pub use runtime::TaskSubmitError;
 pub use shell::{WALLET_SIZE, WalletShell, WindowShell};
 pub use waiting::WaitingWindow;

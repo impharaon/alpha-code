@@ -19,7 +19,7 @@ use codepuppy_contracts::entities::{
 };
 use codepuppy_contracts::primitives::{EpochFence, Redacted};
 use codepuppy_session::{ChatListing, HistorySnapshot};
-use codepuppy_workspace::{ToolWrite, TurnPatch};
+use codepuppy_workspace::{ToolWrite, TurnPatches};
 use serde_json::json;
 
 use crate::client::wire::lock;
@@ -275,7 +275,7 @@ impl EngineConnectionHandle {
     }
 
     /// What the last turn of `session` changed in the files of its folder.
-    pub fn turn_changes(&self, session: &SessionId) -> Result<Vec<TurnPatch>, EngineReadError> {
+    pub fn turn_changes(&self, session: &SessionId) -> Result<TurnPatches, EngineReadError> {
         history::turn_changes(self, session)
     }
 

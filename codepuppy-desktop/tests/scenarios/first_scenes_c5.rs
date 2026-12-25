@@ -354,14 +354,14 @@ impl<'a> Run<'a> {
         go(&mut self.rt, Surface::Workspace);
         fill(&mut self.rt, "workspace/folder-input", self.machine.world.directory().as_str());
         press(&mut self.rt, "workspace/open-folder");
-        self.wait("the folder", |rt| offers(rt, "workspace/file", "notes.txt").is_some());
+        self.wait("the folder", |rt| element(rt, "workspace/files#notes.txt").is_some());
         go(&mut self.rt, Surface::Conversation);
     }
 
     /// Saves `name` as the model of new chats.
     fn saves_model(&mut self, name: &str) {
-        go(&mut self.rt, Surface::Models);
-        choose_in(&mut self.rt, "settings/new-chat", name);
+        show_providers(&mut self.rt);
+        pick_option(&mut self.rt, NEW_CHAT_MODEL, name);
     }
 
     /// Opens `session` from the list of the past chats, where it is number `at` from the latest one.

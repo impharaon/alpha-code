@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 
 use codepuppy_contracts::entities::CommandId;
-use rune::{KeyEvent, KeyPlatform, Keybind, Label, MenuItem, Shortcut, Tx, set_labels};
+use rune::{Chord, Key, KeyEvent, KeyPlatform, Keybind, Label, MenuItem, Mods, Shortcut, Tx, set_labels};
 
 use crate::i18n::{I18nCatalog, Locale, Message};
 
@@ -48,11 +48,13 @@ pub enum Command {
     ZoomIn,
     ZoomOut,
     FullScreen,
+    CheckForUpdates,
+    ExportLogs,
 }
 
 impl Command {
     /// Every command; earlier entries win when two share a chord.
-    pub const ALL: [Command; 35] = [
+    pub const ALL: [Command; 37] = [
         Command::SurfaceConversation,
         Command::SurfaceModels,
         Command::SurfaceSettings,
@@ -88,6 +90,8 @@ impl Command {
         Command::ZoomIn,
         Command::ZoomOut,
         Command::FullScreen,
+        Command::CheckForUpdates,
+        Command::ExportLogs,
     ];
 
     /// Wire id (`CommandId` text) used in view trees and as the `keybinds` settings key.
@@ -128,6 +132,8 @@ impl Command {
             Self::ZoomIn => "view.zoomIn",
             Self::ZoomOut => "view.zoomOut",
             Self::FullScreen => "view.toggleFullscreen",
+            Self::CheckForUpdates => "app.checkForUpdates",
+            Self::ExportLogs => "logs.export",
         }
     }
 
@@ -184,7 +190,9 @@ impl Command {
             | Self::AccountSignOut
             | Self::ModelsCustomAdd
             | Self::GoBack
-            | Self::GoForward => "",
+            | Self::GoForward
+            | Self::CheckForUpdates
+            | Self::ExportLogs => "",
         }
     }
 
@@ -226,62 +234,45 @@ impl Command {
             Self::ZoomIn => Message::CommandZoomIn,
             Self::ZoomOut => Message::CommandZoomOut,
             Self::FullScreen => Message::CommandFullScreen,
+            Self::CheckForUpdates => Message::CommandCheckForUpdates,
+            Self::ExportLogs => Message::CommandExportLogs,
         }
     }
-}
-
-/// A user override in `keybinds` that does not parse; the default stays in effect.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct InvalidKeybind {
-    pub command: Command,
-    pub spec: String,
-}
-
-/// Two commands bound to the same chord on a platform; the first one in [`Command::ALL`] runs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct KeybindConflict {
-    pub winner: Command,
-    pub shadowed: Command,
 }
 
 /// One command's effective shortcut as the shortcut list shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShortcutRow {
     pub command: Command,
-    /// Platform-styled chord label; empty when unbound.
-    pub chord: String,
+    /// The chord the list shows, as it is written to the settings; `None` when nothing is bound. A command may
+    /// have more than this first one.
+    pub combo: Option<String>,
     /// The user's `keybinds` names this command (a valid override or an unparsable one).
-    pub overridden: bool,
+    pub is_overridden: bool,
 }
 
-/// The shortcut list of one platform: every command's effective chord, the overrides that do not
-/// parse and the chords two commands share. The composition root builds it for the platform it
-/// runs on; pages only show it.
+/// The shortcut list of one platform: every command with the chord it has now. The composition root builds it
+/// for the platform it runs on; pages only show it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ShortcutReport {
     pub rows: Vec<ShortcutRow>,
-    pub invalid: Vec<InvalidKeybind>,
-    pub conflicts: Vec<KeybindConflict>,
 }
 
 impl ShortcutReport {
     /// The report for `keybinds` (command id → chord text) on `platform`.
     pub fn new(keybinds: &BTreeMap<String, String>, platform: KeyPlatform) -> ShortcutReport {
         let registry = CommandRegistry::from_overrides(keybinds);
-        let rows = Command::ALL
-            .into_iter()
-            .map(|command| ShortcutRow {
-                command,
-                chord: registry.shortcut_label(command, platform),
-                overridden: keybinds.get(command.id_str()).is_some_and(|spec| !spec.trim().is_empty()),
-            })
-            .collect();
-        ShortcutReport { rows, invalid: registry.invalid().to_vec(), conflicts: registry.conflicts(platform) }
+        let row = |command: Command| ShortcutRow {
+            command,
+            combo: registry.keybind(command).chords_on(platform).first().map(Chord::to_string),
+            is_overridden: keybinds.get(command.id_str()).is_some_and(|spec| !spec.trim().is_empty()),
+        };
+        ShortcutReport { rows: Command::ALL.into_iter().map(row).collect() }
     }
 
-    /// Whether any shown command carries a user override.
-    pub fn has_overrides(&self) -> bool {
-        self.rows.iter().any(|row| row.overridden)
+    /// The row of `command`.
+    pub fn row(&self, command: Command) -> Option<&ShortcutRow> {
+        self.rows.iter().find(|row| row.command == command)
     }
 }
 
@@ -289,7 +280,6 @@ impl ShortcutReport {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommandRegistry {
     bindings: Vec<(Command, Keybind)>,
-    invalid: Vec<InvalidKeybind>,
 }
 
 impl Default for CommandRegistry {
@@ -305,25 +295,28 @@ impl CommandRegistry {
     }
 
     /// Defaults merged with `keybinds` (command id → chord text). A non-blank override replaces
-    /// the default (`none` unbinds the command); blank entries and ids of other surfaces are
-    /// ignored; an override that does not parse keeps the default and is reported.
+    /// the default (`none` unbinds the command), and a chord of it that is a default of another command
+    /// is no longer that one's; blank entries and ids of other surfaces are ignored; an override that does
+    /// not parse keeps the default.
     pub fn from_overrides(keybinds: &BTreeMap<String, String>) -> Self {
-        let mut invalid = Vec::new();
-        let bindings = Command::ALL
+        let chosen: BTreeMap<Command, Keybind> = Command::ALL
             .into_iter()
-            .map(|command| {
-                let default = command.default_keybind().parse::<Keybind>().unwrap_or_default();
-                let keybind = match keybinds.get(command.id_str()).map(|spec| spec.trim()) {
-                    Some(spec) if !spec.is_empty() => spec.parse::<Keybind>().unwrap_or_else(|_| {
-                        invalid.push(InvalidKeybind { command, spec: spec.to_owned() });
-                        default
-                    }),
-                    _ => default,
-                };
-                (command, keybind)
+            .filter_map(|command| {
+                let spec = keybinds.get(command.id_str()).map(|spec| spec.trim()).filter(|spec| !spec.is_empty())?;
+                Some((command, spec.parse().ok()?))
             })
             .collect();
-        Self { bindings, invalid }
+        let is_taken = |chord: &Chord| {
+            let mut taken = chosen.values().flat_map(Keybind::chords);
+            taken.any(|taken| taken.same_keys(chord, KeyPlatform::current()))
+        };
+        let default = |command: Command| {
+            let mut chords = command.default_keybind().parse::<Keybind>().unwrap_or_default().chords().to_vec();
+            chords.retain(|chord| !is_taken(chord));
+            Keybind::from(&chords[..])
+        };
+        let binding = |command| (command, chosen.get(&command).cloned().unwrap_or_else(|| default(command)));
+        Self { bindings: Command::ALL.into_iter().map(binding).collect() }
     }
 
     /// The effective keybind of `command` (empty when unbound).
@@ -349,28 +342,85 @@ impl CommandRegistry {
     pub fn lookup(&self, event: &KeyEvent, platform: KeyPlatform) -> Option<Command> {
         self.bindings.iter().find(|(_, keybind)| keybind.matches_on(event, platform)).map(|(command, _)| *command)
     }
+}
 
-    /// Overrides that did not parse.
-    pub fn invalid(&self) -> &[InvalidKeybind] {
-        &self.invalid
-    }
-
-    /// Commands that share a chord on `platform`.
-    pub fn conflicts(&self, platform: KeyPlatform) -> Vec<KeybindConflict> {
-        let mut conflicts = Vec::new();
-        for (index, (winner, first)) in self.bindings.iter().enumerate() {
-            for (shadowed, second) in self.bindings.iter().skip(index + 1) {
-                let shared = first
-                    .chords_on(platform)
-                    .iter()
-                    .any(|chord| second.chords_on(platform).iter().any(|other| chord.same_keys(other, platform)));
-                if shared {
-                    conflicts.push(KeybindConflict { winner: *winner, shadowed: *shadowed });
-                }
-            }
+/// The chord `event` is, as it is written to the settings: what a shortcut that is being recorded becomes. The
+/// key is the character it typed, or, when that is none of ASCII (Option on a Mac, a layout of another script),
+/// the one it types without modifiers, `base`, and after that the one in its `place` on a US keyboard. `None`
+/// for a key no shortcut can have: a lock, a dead key, one of an input method.
+pub fn recorded_chord(event: &KeyEvent, base: Option<char>, place: Option<char>) -> Option<String> {
+    let of_char = |letter: char| match letter {
+        ' ' => Some(String::from("space")),
+        ',' => Some(String::from("comma")),
+        '+' => Some(String::from("plus")),
+        letter => letter.is_ascii_graphic().then(|| letter.to_string()),
+    };
+    let key = match &event.key {
+        Key::Command(letter) => of_char(*letter).or_else(|| base.or(place).and_then(of_char))?,
+        Key::Text(typed) => {
+            let mut letters = typed.chars();
+            let typed = letters.next().filter(|_| letters.next().is_none()).and_then(of_char);
+            typed.or_else(|| base.and_then(of_char)).or_else(|| place.and_then(of_char))?
         }
-        conflicts
+        Key::Function(number) => format!("f{number}"),
+        Key::Enter => String::from("enter"),
+        Key::Tab => String::from("tab"),
+        Key::Backspace => String::from("backspace"),
+        Key::Delete => String::from("delete"),
+        Key::Insert => String::from("insert"),
+        Key::Left => String::from("left"),
+        Key::Right => String::from("right"),
+        Key::Up => String::from("up"),
+        Key::Down => String::from("down"),
+        Key::Home => String::from("home"),
+        Key::End => String::from("end"),
+        Key::PageUp => String::from("pageup"),
+        Key::PageDown => String::from("pagedown"),
+        _ => return None,
+    };
+    let held = held_modifiers(event.mods).map(|held| held + "+").unwrap_or_default();
+    Chord::parse(&(held + &key)).ok().map(|chord| chord.to_string())
+}
+
+/// The character a US keyboard has where the key of a handler sits, for [`recorded_chord`].
+pub fn key_in_place(tx: &Tx) -> Option<char> {
+    let key = Shortcut::from_physical_key(tx.physical_key()?, Mods::NONE).ok()?.to_string();
+    let mut letters = key.chars();
+    match (letters.next(), letters.next(), key.as_str()) {
+        (letter, None, _) => letter,
+        (_, _, "minus") => Some('-'),
+        (_, _, "equal") => Some('='),
+        (_, _, "comma") => Some(','),
+        (_, _, "period") => Some('.'),
+        (_, _, "slash") => Some('/'),
+        (_, _, "semicolon") => Some(';'),
+        (_, _, "quote") => Some('\''),
+        (_, _, "bracketleft") => Some('['),
+        (_, _, "bracketright") => Some(']'),
+        (_, _, "backslash") => Some('\\'),
+        (_, _, "backquote") => Some('`'),
+        _ => None,
     }
+}
+
+/// Whether a press of `one` is one of `other` as well.
+pub fn same_chord(one: &str, other: &str, platform: KeyPlatform) -> bool {
+    let (one, other) = (Chord::parse(one), Chord::parse(other));
+    one.is_ok_and(|one| other.is_ok_and(|other| one.same_keys(&other, platform)))
+}
+
+/// The modifiers that are held, as a chord is written; `None` for none.
+pub fn held_modifiers(mods: Mods) -> Option<String> {
+    let is_mac = KeyPlatform::current() == KeyPlatform::Mac;
+    let held = [
+        (mods.cmd, "mod"),
+        (mods.ctrl && (is_mac || !mods.cmd), "ctrl"),
+        (mods.alt, "alt"),
+        (mods.shift, "shift"),
+        (mods.logo && !is_mac, "super"),
+    ];
+    let held: Vec<&str> = held.into_iter().filter_map(|(is_held, name)| is_held.then_some(name)).collect();
+    (!held.is_empty()).then(|| held.join("+"))
 }
 
 /// What a chord asks of the text field that has the focus. The chords are those of the platform and
@@ -401,17 +451,22 @@ pub enum DesktopMenu {
     Application,
     File,
     View,
+    /// macOS has what is in it in the menu of the application.
+    Help,
 }
 
 impl DesktopMenu {
-    pub const ALL: [DesktopMenu; 3] = [Self::Application, Self::File, Self::View];
+    pub const ALL: [DesktopMenu; 4] = [Self::Application, Self::File, Self::View, Self::Help];
 
     /// What the menu offers on `platform`, in order. macOS keeps the settings in the application
     /// menu, the others list them with the pages.
     pub const fn commands(self, platform: KeyPlatform) -> &'static [Command] {
         match (self, platform) {
-            (Self::Application, KeyPlatform::Mac) => &[Command::SurfaceSettings],
-            (Self::Application, KeyPlatform::Windows | KeyPlatform::Linux) => &[],
+            (Self::Application, KeyPlatform::Mac) => {
+                &[Command::CheckForUpdates, Command::SurfaceSettings, Command::ExportLogs]
+            }
+            (Self::Application, KeyPlatform::Windows | KeyPlatform::Linux) | (Self::Help, KeyPlatform::Mac) => &[],
+            (Self::Help, KeyPlatform::Windows | KeyPlatform::Linux) => &[Command::CheckForUpdates, Command::ExportLogs],
             (Self::File, _) => &[Command::SessionNew, Command::WorkspaceChoose, Command::WindowNew],
             (Self::View, KeyPlatform::Mac) => &[
                 Command::SurfaceConversation,
@@ -452,6 +507,7 @@ impl DesktopMenu {
             Self::Application => None,
             Self::File => Some("File"),
             Self::View => Some("View"),
+            Self::Help => Some("Help"),
         }
     }
 
@@ -522,6 +578,7 @@ const fn menu_label(label: Label<'_>) -> Option<Message> {
             b"Edit" => Some(Message::MenuEdit),
             b"View" => Some(Message::MenuView),
             b"Window" => Some(Message::MenuWindow),
+            b"Help" => Some(Message::MenuHelp),
             _ => None,
         },
         _ => None,
@@ -537,7 +594,7 @@ pub fn name_menus(locale: Locale) {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use rune::{Key, MenuLocation, Mods};
+    use rune::MenuLocation;
 
     use super::*;
 
@@ -571,10 +628,6 @@ mod tests {
             Some(Command::ModelPickerToggle)
         );
         assert_eq!(Command::from_id_str("session.none"), None);
-        let registry = CommandRegistry::with_defaults();
-        for platform in [KeyPlatform::Mac, KeyPlatform::Windows, KeyPlatform::Linux] {
-            assert_eq!(registry.conflicts(platform), Vec::new());
-        }
     }
 
     #[test]
@@ -626,35 +679,79 @@ mod tests {
     }
 
     #[test]
-    fn shortcut_report_lists_every_command_with_its_diagnostics() {
+    fn shortcut_report_lists_every_command_with_the_chord_it_has() {
+        let combo = |report: &ShortcutReport, command| report.row(command).unwrap().combo.clone();
+        let is_overridden = |report: &ShortcutReport| -> Vec<Command> {
+            report.rows.iter().filter(|row| row.is_overridden).map(|row| row.command).collect()
+        };
         let report = ShortcutReport::new(&BTreeMap::new(), KeyPlatform::Mac);
         assert_eq!(report.rows.len(), Command::ALL.len());
-        assert!(report.invalid.is_empty() && report.conflicts.is_empty() && !report.has_overrides());
-        let settings = report.rows.iter().find(|row| row.command == Command::SurfaceSettings).unwrap();
-        assert_eq!(
-            settings.chord,
-            CommandRegistry::default().shortcut_label(Command::SurfaceSettings, KeyPlatform::Mac)
-        );
-        let repair = report.rows.iter().find(|row| row.command == Command::SettingsRepair).unwrap();
-        assert_eq!(repair.chord, "", "repair is unbound by default");
+        assert_eq!(is_overridden(&report), []);
+        assert_eq!(combo(&report, Command::SurfaceSettings).as_deref(), Some("mod+comma"));
+        assert_eq!(combo(&report, Command::SessionNew).as_deref(), Some("mod+shift+s"), "the first of the two");
+        assert_eq!(combo(&report, Command::SettingsRepair), None, "repair is unbound by default");
         let keybinds = BTreeMap::from([
-            (String::from("account.sign-in"), String::from("mod+1")),
+            (String::from("account.sign-in"), String::from("mod+shift+p")),
             (String::from("theme.toggle"), String::from("mod+shift+")),
             (String::from("mode.models"), String::from("  ")),
             (String::from("session.new"), String::from("mod+n")),
+            (String::from("rail.toggle"), String::from("none")),
         ]);
         let report = ShortcutReport::new(&keybinds, KeyPlatform::Windows);
-        assert!(report.has_overrides());
-        let overridden: Vec<Command> = report.rows.iter().filter(|row| row.overridden).map(|row| row.command).collect();
-        assert_eq!(overridden, [Command::ThemeToggle, Command::AccountSignIn, Command::SessionNew]);
+        let overridden = [Command::ThemeToggle, Command::AccountSignIn, Command::RailToggle, Command::SessionNew];
+        assert_eq!(is_overridden(&report), overridden);
+        assert_eq!(combo(&report, Command::AccountSignIn).as_deref(), Some("mod+shift+p"));
+        assert_eq!(combo(&report, Command::ThemeToggle).as_deref(), Some("mod+shift+l"), "nobody can press the other");
+        assert_eq!(combo(&report, Command::RailToggle), None);
+    }
+
+    /// The chord a user set is that of the command they set it for, though another one has it by default.
+    #[test]
+    fn a_chord_the_user_set_leaves_the_command_that_has_it_by_default() {
+        let keybinds = BTreeMap::from([(String::from("workspace.choose"), String::from("mod+n"))]);
+        let registry = CommandRegistry::from_overrides(&keybinds);
+        let runs = |key, mods| registry.lookup(&press(Key::Command(key), mods), KeyPlatform::current());
+        assert_eq!(runs('n', Mods::CMD), Some(Command::WorkspaceChoose));
         assert_eq!(
-            report.invalid,
-            [InvalidKeybind { command: Command::ThemeToggle, spec: String::from("mod+shift+") }]
+            runs('s', Mods::CMD.union(Mods::SHIFT)),
+            Some(Command::SessionNew),
+            "its other chord is still its own"
         );
-        assert_eq!(
-            report.conflicts,
-            [KeybindConflict { winner: Command::SurfaceConversation, shadowed: Command::AccountSignIn }]
-        );
+        assert_eq!(runs('o', Mods::CMD), None);
+        assert_eq!(registry.spec(Command::SessionNew, KeyPlatform::current()), "mod+shift+s");
+    }
+
+    #[test]
+    fn a_recorded_key_press_is_written_as_the_chord_it_is() {
+        let of = |key, mods| recorded_chord(&press(key, mods), None, None);
+        let typed = |text: &str| Key::Text(text.to_owned());
+        let both = Mods::CMD.union(Mods::SHIFT);
+        for (chord, key, mods) in [
+            ("mod+shift+s", Key::Command('s'), both),
+            ("mod+comma", Key::Command(','), Mods::CMD),
+            ("mod+plus", Key::Command('+'), Mods::CMD),
+            ("mod+space", typed(" "), Mods::CMD),
+            ("shift+k", typed("K"), Mods::SHIFT),
+            ("f5", Key::Function(5), Mods::NONE),
+            ("mod+left", Key::Left, Mods::CMD),
+        ] {
+            let recorded = of(key.clone(), mods).unwrap();
+            assert_eq!(recorded, chord);
+            let platform = KeyPlatform::current();
+            assert!(recorded.parse::<Keybind>().unwrap().matches_on(&press(key, mods), platform), "{chord} runs");
+        }
+        // Option types another character, and a Cyrillic key none of ASCII: the key is meant.
+        let alt = Mods { alt: true, ..Mods::NONE };
+        assert_eq!(recorded_chord(&press(typed("å"), alt), Some('a'), None).as_deref(), Some("alt+a"));
+        assert_eq!(recorded_chord(&press(typed("ф"), alt), Some('ф'), Some('a')).as_deref(), Some("alt+a"));
+        assert_eq!(of(typed("ф"), alt), None);
+        assert_eq!(of(typed("你好"), Mods::NONE), None);
+        assert_eq!(of(Key::CapsLock, Mods::NONE), None);
+        assert_eq!(held_modifiers(both).as_deref(), Some("mod+shift"));
+        assert_eq!(held_modifiers(Mods::NONE), None);
+        assert!(same_chord("mod+shift+s", "shift+cmd+s", KeyPlatform::Mac));
+        assert!(!same_chord("mod+s", "mod+shift+s", KeyPlatform::Mac));
+        assert!(!same_chord("", "mod+s", KeyPlatform::Mac));
     }
 
     #[test]
@@ -700,18 +797,11 @@ mod tests {
         assert_eq!(registry.lookup(&theme, KeyPlatform::Mac), None);
         assert_eq!(registry.spec(Command::SurfaceCustomization, KeyPlatform::Mac), "mod+2");
         assert_eq!(registry.spec(Command::SurfaceConversation, KeyPlatform::Mac), "mod+1");
-        assert_eq!(
-            registry.invalid(),
-            [InvalidKeybind { command: Command::SurfaceConversation, spec: String::from("mod+shift+") }]
-        );
-        let clash = BTreeMap::from([(String::from("account.sign-in"), String::from("mod+1"))]);
-        let registry = CommandRegistry::from_overrides(&clash);
-        assert_eq!(
-            registry.conflicts(KeyPlatform::Mac),
-            [KeybindConflict { winner: Command::SurfaceConversation, shadowed: Command::AccountSignIn }]
-        );
-        let one = press(Key::Command('1'), Mods::CMD);
-        assert_eq!(registry.lookup(&one, KeyPlatform::Mac), Some(Command::SurfaceConversation));
+        // Of two that were given one chord the first in the list runs.
+        let clash = ["account.sign-in", "mode.models"].map(|id| (id.to_owned(), String::from("mod+shift+1")));
+        let registry = CommandRegistry::from_overrides(&BTreeMap::from(clash));
+        let one = press(Key::Command('1'), Mods::CMD.union(Mods::SHIFT));
+        assert_eq!(registry.lookup(&one, KeyPlatform::Mac), Some(Command::SurfaceModels));
     }
 
     /// What the menu ran, in the order it ran it, and `None` for the about panel.
@@ -807,8 +897,8 @@ mod tests {
     fn the_menus_and_their_standard_entries_are_named_in_chinese() {
         let zh = I18nCatalog::new(Locale::ZhCn);
         let named = |label| menu_label(label).map(|message| zh.text(message));
-        let menus = ["File", "Edit", "View", "Window"].map(|name| named(Label::Menu(name)));
-        assert_eq!(menus, [Some("文件"), Some("编辑"), Some("视图"), Some("窗口")]);
+        let menus = ["File", "Edit", "View", "Window", "Help"].map(|name| named(Label::Menu(name)));
+        assert_eq!(menus, [Some("文件"), Some("编辑"), Some("视图"), Some("窗口"), Some("帮助")]);
         let edit = [Label::Undo, Label::Redo, Label::Cut, Label::Copy, Label::Paste, Label::SelectAll].map(named);
         assert_eq!(edit, [Some("撤销"), Some("重做"), Some("剪切"), Some("复制"), Some("粘贴"), Some("全选")]);
         assert_eq!([Label::OpenLink, Label::CopyLink].map(named), [Some("打开链接"), Some("复制链接")]);
@@ -819,7 +909,7 @@ mod tests {
         let words = ["关于 Code Puppy", "服务", "隐藏 Code Puppy", "隐藏其他", "全部显示"];
         assert_eq!(own.map(named), words.map(Some));
         assert_eq!(named(Label::Quit(app)), Some("退出 Code Puppy"));
-        assert_eq!(named(Label::Menu("Help")), None, "a menu that is not ours keeps its name");
+        assert_eq!(named(Label::Menu("History")), None, "a menu that is not ours keeps its name");
         for menu in DesktopMenu::ALL {
             assert!(menu.name().is_none_or(|name| named(Label::Menu(name)).is_some()), "{menu:?} has no name");
         }

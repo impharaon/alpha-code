@@ -136,6 +136,7 @@ pub struct SettingRow {
     pub key: NodeKey,
     pub title: ChoiceLabel,
     pub description: Option<ChoiceLabel>,
+    pub is_code: bool,
     pub icon: Option<IconName>,
     pub value: Option<ChoiceLabel>,
     pub status: SaveStatus,
@@ -155,6 +156,7 @@ impl SettingRow {
             key,
             title: title.into(),
             description: None,
+            is_code: false,
             icon: None,
             value: None,
             status: SaveStatus::default(),
@@ -183,6 +185,8 @@ impl SettingRow {
     with! {
         /// What it does, under the title.
         fn description(words: impl Into<OptionalLabel>) => description = words.into().0;
+        /// The description is in the font of code: a key.
+        fn code() => is_code = true;
         /// A small quiet icon before the title.
         fn icon(name: IconName) => icon = Some(name);
         /// What it is now, for a setting that is only read here.
@@ -283,6 +287,7 @@ impl Part for SettingRow {
         let title = row().items_center().gap(8.0).flex_wrap().child(title).children(draw.nodes(self.places.at(1)));
         let description = self.description.as_ref().map(|words| {
             let style = draw.style(TextSize::Caption, Weight::Regular);
+            let style = if self.is_code { draw.theme.typography.as_code(style) } else { style };
             let words = draw.words(draw.say(words), TextSize::Caption, Weight::Regular, palette.text_muted);
             words.font(style.lh(style.size * leading::SNUG)).mt(2.0)
         });

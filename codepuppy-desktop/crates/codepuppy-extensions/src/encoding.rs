@@ -45,6 +45,20 @@ pub fn decode_base64(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Padded standard base64 of `bytes`, which [`decode_base64`] reads back.
+pub fn encode_base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for group in bytes.chunks(3) {
+        let word = (0..3).fold(0_u32, |word, at| (word << 8) | u32::from(group.get(at).copied().unwrap_or_default()));
+        for at in 0..4 {
+            let sextet = (word >> (18 - 6 * at)) & 63;
+            out.push(if at > group.len() { '=' } else { char::from(ALPHABET[sextet as usize]) });
+        }
+    }
+    out
+}
+
 /// Lowercase hexadecimal of `bytes`.
 pub fn encode_lower_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()

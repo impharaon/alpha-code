@@ -59,6 +59,7 @@ use codepuppy_contracts::runtime::{ActivationReason, RuntimeState, StartupPhase}
 use codepuppy_contracts::session::{PromptAdmission, PromptDelivery, PromptSubmissionSnapshot};
 use codepuppy_contracts::settings::CodePuppySettings;
 use codepuppy_desktop::application::SidecarAnswers;
+use codepuppy_desktop::application::system::SystemPorts;
 use codepuppy_desktop::composition::account_link::AccountLink;
 use codepuppy_desktop::composition::egress::EngineEgress;
 use codepuppy_desktop::composition::engine::{
@@ -573,6 +574,7 @@ impl Machine {
             Arc::new(ManagedEngineActivator::new(&self.root.layout(), &roots, config, instance.ownership()).unwrap());
         let observed = Observed { activator: Arc::clone(&activator), traffic: Arc::clone(&self.traffic) };
         let seams = HostSeams {
+            system: SystemPorts::default(),
             engine: Some(Arc::new(observed)),
             // The ids the application mints; the engine takes them as they are.
             ids: Arc::new(TimestampedIdMint::new(fixtures::NOW_MS, 0xc5)),
@@ -850,8 +852,7 @@ fn a_preference_pressed_in_one_window_is_on_disk_in_every_window_and_in_the_next
     // The settings window: follow-up Queue → Steer, font size 14 → 17, by way of the smallest and the
     // largest one. A press waits for no file, and no size is one the window cannot leave again.
     desk.press(settings, "settings/followup#1");
-    desk.press(settings, "settings/tab-appearance");
-    assert_eq!(out_of_view(&desk.windows[settings].1, &APPEARANCE_CONTROLS), Vec::<&str>::new());
+    assert_eq!(out_of_view(&desk.windows[settings].1, &GENERAL_CONTROLS), Vec::<&str>::new());
     for size in [8, 72, 17] {
         scroll_to(desk.rt(settings), "settings/font-size");
         type_font_size(desk.rt(settings), size);
@@ -860,8 +861,8 @@ fn a_preference_pressed_in_one_window_is_on_disk_in_every_window_and_in_the_next
         desk.turn();
         assert_eq!(shown_settings(&desk, settings).2, size);
     }
-    scroll_to(desk.rt(settings), "settings/font-size-decrease");
-    assert_eq!(out_of_view(&desk.windows[settings].1, &APPEARANCE_CONTROLS), Vec::<&str>::new());
+    scroll_to(desk.rt(settings), "settings/font-size:less");
+    assert_eq!(out_of_view(&desk.windows[settings].1, &GENERAL_CONTROLS), Vec::<&str>::new());
 
     let mut expected = CodePuppySettings::default();
     expected.general.followup = PromptDelivery::Steer;
@@ -884,6 +885,11 @@ fn a_preference_pressed_in_one_window_is_on_disk_in_every_window_and_in_the_next
         let presented = desk.host.presented(desk.id(window)).unwrap();
         assert_eq!(presented.theme.tokens.body_font_size, 17, "window {window}");
     }
+    let says_saved = |drawn: &Drawn| drawn.text.as_deref() == Some("Saved");
+    machine.outside.clock.advance_millis(2_000);
+    desk.until("the end of what the rows say about their change", |desk| {
+        !rendered(&desk.windows[settings].1).iter().any(says_saved)
+    });
     let pages = preference_pages(&mut desk, settings);
 
     // What was a window's own still is.
@@ -1408,7 +1414,6 @@ fn a_memory_removed_in_another_program_is_not_told_to_the_model_again() {
 /// very conversation that runs. The settings page has no switch for it.
 #[test]
 fn reasoning_of_a_running_conversation_follows_the_settings_page_and_its_approvals_the_tier_of_the_composer() {
-    const REASONING: (&str, &str) = ("settings/tab-general", "settings/show-reasoning-summaries");
     let machine = Machine::new("c5-switches");
     machine.ran_before();
     let layout = machine.root.compose().layout;
@@ -1423,16 +1428,13 @@ fn reasoning_of_a_running_conversation_follows_the_settings_page_and_its_approva
     desk.begin_chat(&machine, chat);
     let shown = |desk: &Desk, text: &str| desk.rows(chat).iter().any(|row| row == text);
 
-    // Reasoning: the engine reports it either way, the page shows it while the switch is on.
+    // What the model thinks is shown beside what it says. The settings have no switch for that.
     machine.model.answers_next(Answer::Thought { reasoning: "weighing it up", text: "reply-thought" });
     desk.send(chat, "think");
     desk.replied(chat, "reply-thought");
-    let reasoning = |desk: &Desk| (shown(desk, "weighing it up"), shown(desk, "reply-thought"));
-    assert_eq!(reasoning(&desk), (false, true));
-    for on in [true, false] {
-        desk.set(settings, REASONING.0, REASONING.1);
-        assert_eq!(reasoning(&desk), (on, true));
-    }
+    assert!(shown(&desk, "weighing it up") && shown(&desk, "reply-thought"));
+    desk.press(settings, "settings/tab-general");
+    assert!(!desk.drawn(settings, "settings/show-reasoning-summaries"), "the retired switch is on no page");
     let process = activator.process(EnginePurpose::Interactive).unwrap().pid();
 
     let card = |part: &str| approval_part_key("conversation/approval", part);

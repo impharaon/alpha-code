@@ -754,6 +754,10 @@ impl ConnectorLauncher for EngineConnectorLauncher {
         left.unwrap_or_else(|| if is_gone() { Vec::new() } else { turned.to_vec() })
     }
 
+    fn load_packages(&self, builtin: serde_json::Map<String, serde_json::Value>) -> Option<u64> {
+        self.0.engine.load_packages(builtin)
+    }
+
     fn runs(&self, turn: &ConnectorTurn, folder: &CanonicalDirectory) -> bool {
         self.0.engine.running_generation().is_some_and(|generation| {
             let place = Place { generation: generation.get(), name: turn.name.clone(), folder: folder.clone() };

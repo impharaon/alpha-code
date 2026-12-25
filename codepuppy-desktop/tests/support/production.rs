@@ -19,6 +19,7 @@ use codepuppy_contracts::models::{EngineModelFacts, ModelSource};
 use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
 use codepuppy_contracts::primitives::{EpochFence, MutationFailure};
 use codepuppy_contracts::runtime::RuntimeState;
+use codepuppy_desktop::application::system::SystemPorts;
 use codepuppy_desktop::composition::CompositionError;
 use codepuppy_desktop::composition::account_link::AccountLink;
 use codepuppy_desktop::composition::engine::{
@@ -325,6 +326,9 @@ pub struct ScriptedHttp {
     always: Mutex<Vec<(&'static str, String)>>,
     answers: Mutex<VecDeque<Result<HttpResponse, TransportFailure>>>,
     pub sent: Mutex<Vec<SentRequest>>,
+    /// The requests for the list of the providers a user can bring a key of. Every start sends one without a
+    /// credential, whoever is signed in, and no answer that was scripted is for it: it finds no network.
+    pub public: Mutex<Vec<SentRequest>>,
     /// While set, every request waits its turn here before it is answered.
     gate: Mutex<Option<Arc<StepGate>>>,
 }
@@ -356,11 +360,16 @@ impl ScriptedHttp {
 
 impl HttpExchangePort for ScriptedHttp {
     fn exchange(&self, request: &HttpRequest) -> Result<HttpResponse, TransportFailure> {
-        self.sent.lock().unwrap().push(SentRequest {
+        let sent = SentRequest {
             verb: request.verb().as_str(),
             url: request.url().as_str().to_owned(),
             bearer: request.has_bearer(),
-        });
+        };
+        if sent.url.contains("/v1/byok-catalog?") {
+            self.public.lock().unwrap().push(sent);
+            return Err(TransportFailure::Unreachable);
+        }
+        self.sent.lock().unwrap().push(sent);
         let always = self.always.lock().unwrap();
         if let Some((_, body)) = always.iter().find(|(path, _)| request.url().as_str().ends_with(path)) {
             return Ok(HttpResponse { status: 200, headers: Vec::new(), body: body.clone().into_bytes() });
@@ -511,13 +520,16 @@ pub struct Outside {
     pub browser: Arc<RecordingBrowser>,
     pub keys: Arc<CountingKeys>,
     pub clock: Arc<ManualClock>,
+    /// The release that runs, and what it does for itself: nothing unless a test gives it.
+    pub system: SystemPorts,
 }
 
 impl Outside {
     pub fn new(engine: Arc<CountingEngine>) -> Self {
         let folder = TempRoot::new("folder", BuildChannel::Dev);
         std::fs::create_dir_all(&folder.path).unwrap();
-        Self { folder, engine, http: Arc::default(), browser: Arc::default(), keys: Arc::default(), clock: clock() }
+        let (http, browser, keys) = Default::default();
+        Self { folder, engine, http, browser, keys, clock: clock(), system: SystemPorts::default() }
     }
 
     /// A first start in [`Self::folder`] with nobody signed in.
@@ -538,7 +550,9 @@ impl Outside {
             engine: Some(self.engine.clone()),
             egress_listener: None,
             process_endpoints: ProcessEndpointOverrides::default(),
+            environment_keys: Vec::new(),
             user_files: UserFiles::default(),
+            system: self.system.clone(),
         }
     }
 

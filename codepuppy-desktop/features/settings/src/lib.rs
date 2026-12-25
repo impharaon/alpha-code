@@ -4,21 +4,22 @@
 //! [`view`] draws one page over [`ViewProps`]: a title over cards ([`codepuppy_ui::components::SettingGroup`])
 //! with a row ([`codepuppy_ui::components::SettingRow`]) for everything that can be set. Every page has a file
 //! of its own in `sections`. [`intent_action`] maps a rendered control to its [`FeatureAction`]. The model of
-//! new chats stands on the page of the models: [`new_chat`].
+//! new chats stands on the page of the models, which `feature-models` draws.
 #![forbid(unsafe_code)]
 
 pub mod allowed;
 mod full;
-pub mod new_chat;
 mod sections;
 pub mod tool_rules;
 
 pub use full::{
-    CapabilityDocumentStatus, CapabilityDocumentView, CapabilityProblemView, FeatureAction, MemoryCandidateView,
-    MemoryProjectionStatus, MemoryProjectionView, SavedRuleView, SettingsTextField, ViewProps, intent_action, view,
+    CapabilityDocumentStatus, CapabilityDocumentView, CapabilityProblemView, EditorChoice, FeatureAction,
+    MemoryCandidateView, MemoryProjectionStatus, MemoryProjectionView, RowSave, SavedRuleView, SettingsTextField,
+    ViewProps, intent_action, view,
 };
 pub use sections::{
-    AlertKind, EndpointKind, FontSlot, GeneralToggle, MEMORY_MAX_ITEMS, NO_OS_SANDBOX, SettingsSectionTab,
+    AlertKind, EndpointKind, GeneralToggle, MEMORY_MAX_ITEMS, NO_OS_SANDBOX, ProblemView, SettingsSectionTab,
+    ShortcutProblem, ShortcutRecording, StartedView, VersionView, shortcut_field_key, shortcut_taken_by,
 };
 
 /// Font sizes offered by the page: every size the document accepts.
@@ -27,8 +28,8 @@ pub const FONT_SIZES: std::ops::RangeInclusive<u32> = 8..=72;
 /// The state of the preferences document as the settings domain classified it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DocumentHealth {
-    /// Not read yet.
-    Loading,
+    /// It could not be read: nothing of it can be shown.
+    Unread,
     /// Valid, or absent (defaults in effect, nothing written yet).
     Healthy,
     /// The document parses but its `ui` section is invalid; other sections are kept.

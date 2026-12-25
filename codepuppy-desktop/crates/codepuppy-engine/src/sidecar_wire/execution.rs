@@ -281,12 +281,42 @@ pub struct CredentialsPublished {
     pub revision: u64,
 }
 
-/// Asks the engine to load its configuration again as soon as nothing runs in it (`ReloadRequestMessage`
-/// of origin `credential-recovery`), after it had to load without credentials.
+/// Asks the engine to load its configuration again as soon as nothing runs in it (`ReloadRequestMessage`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum EngineReload {
+    /// It had to load without credentials, and has the table of this revision now.
+    Credentials { revision: u64 },
+    /// What is installed, or what the user changed about its own abilities, is not what it loaded any more.
+    Packages { change: u64 },
+}
+
+/// How the extension did what an [`EngineReload`] asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CredentialReload {
-    /// Names the request. The extension takes two of one name for the same.
-    pub generation: u64,
+pub struct ReloadReport {
+    pub request: EngineReload,
+    pub outcome: ReloadOutcome,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReloadOutcome {
+    Reloaded,
+    /// It tries again a few times by itself.
+    Failed,
+    /// Something runs in it.
+    Waiting,
+}
+
+#[derive(Deserialize)]
+pub(super) struct ReloadReportBody {
+    generation: u64,
+    outcome: ReloadOutcome,
+}
+
+impl From<ReloadReportBody> for ReloadReport {
+    fn from(body: ReloadReportBody) -> Self {
+        Self { request: EngineReload::of(body.generation), outcome: body.outcome }
+    }
 }
 
 #[derive(Serialize)]
@@ -300,16 +330,32 @@ pub(super) struct ReloadRequestMessage {
     reason: &'static str,
 }
 
-impl CredentialReload {
-    pub(super) fn message(self) -> ReloadRequestMessage {
-        ReloadRequestMessage {
-            message_type: kind::RELOAD_REQUEST,
-            generation: self.generation,
-            origin: "credential-recovery",
-            scope: "global",
-            items: [],
-            reason: "credential recovery",
+impl EngineReload {
+    /// The number the extension tells the requests by. It takes two of one number for the same, so those for the
+    /// packages are above any revision.
+    const PACKAGES: u64 = 1 << 32;
+
+    const fn generation(self) -> u64 {
+        match self {
+            Self::Credentials { revision } => revision,
+            Self::Packages { change } => Self::PACKAGES + change,
         }
+    }
+
+    const fn of(generation: u64) -> Self {
+        match generation.checked_sub(Self::PACKAGES) {
+            Some(change) => Self::Packages { change },
+            None => Self::Credentials { revision: generation },
+        }
+    }
+
+    pub(super) fn message(self) -> ReloadRequestMessage {
+        let (origin, reason) = match self {
+            Self::Credentials { .. } => ("credential-recovery", "credential recovery"),
+            Self::Packages { .. } => ("ledger-commit", "package ledger committed"),
+        };
+        let (message_type, generation) = (kind::RELOAD_REQUEST, self.generation());
+        ReloadRequestMessage { message_type, generation, origin, scope: "global", items: [], reason }
     }
 }
 

@@ -440,6 +440,24 @@ impl CloudDesk {
         }
     }
 
+    /// The bytes of `file`, once they are what the cloud said they would be.
+    pub(super) fn file(&self, file: &ArtifactRef) -> Result<Vec<u8>, CloudError> {
+        let lost = |_| CloudError::ContractIncompatible;
+        file.check_size().map_err(lost)?;
+        let read = self.line.read(file).map_err(|failure| match failure {
+            MutationFailure::Definite { error } => CloudError::Refused(error),
+            MutationFailure::Ambiguous { .. } => CloudError::Unreachable,
+        });
+        let bytes = read?;
+        file.verify(&bytes).map_err(lost)?;
+        Ok(bytes)
+    }
+
+    /// The credentials held when the desk was taken.
+    pub(super) const fn credentials(&self) -> Option<CredentialGeneration> {
+        self.credentials
+    }
+
     /// Whether the credentials the desk was taken with are not the account's any more.
     fn credentials_moved(&self) -> bool {
         let Some((service, _)) = &self.line.account else { return false };
@@ -1076,7 +1094,7 @@ impl HostCore {
     }
 
     /// The desk for what is only asked and not ledgered: it is there even when the runs are not.
-    pub(super) fn account_desk(&self) -> Result<CloudDesk, HostError> {
+    pub(super) fn free_cloud_desk(&self) -> Result<CloudDesk, HostError> {
         self.cloud.host.desk_with(self.cloud.host.read().unwrap_or_default(), self.account.epoch())
     }
 
@@ -1095,31 +1113,29 @@ impl HostCore {
     /// says of the balance and the plan itself what it could not get.
     pub(super) fn read_account_status(&mut self) -> Result<(), HostError> {
         let epoch = self.account.epoch();
-        let desk = self.account_desk()?;
+        let desk = self.free_cloud_desk()?;
         self.submit_cloud(None, desk, CloudDesk::account_status, move |_: &mut Own<'_, CloudScope>, effects, found| {
             let reached = found != Err(CloudError::Unreachable);
             effects.settle(AccountEffect::StatusFound { epoch, found });
             // The runs were read before this on the same lane.
             effects.look_again(CloudEffect::FollowAccount);
-            if reached {
-                // A network that just gave no answer is not asked for more; the next status asks again.
-                effects.look_again(ModelsEffect::FetchCatalog);
-            }
+            // A network that just gave no answer is not asked for more now, but in a moment.
+            effects.look_again(if reached { ModelsEffect::FetchCatalog } else { ModelsEffect::Unreached });
             None
         })
     }
 
-    /// Whether the keywords read for the current account let the draft of `key` be sent; without a
-    /// list they let everything. A refused draft stays as it is, so it can be changed and sent.
+    /// Whether the keywords read for the current account let the draft of `key` be sent, with the comments that
+    /// go along; without a list they let everything. A refused draft stays as it is, so it can be changed and sent.
     pub(super) fn draft_passes(&self, key: &DraftKey) -> Result<(), HostError> {
-        let text = models_binding::draft_text(self.conversation.snapshot(), key);
-        let verdict = self.cloud.host.read().unwrap_or_default().moderate(self.account.epoch(), text, None);
-        match verdict {
-            ModerationVerdict::Clear => Ok(()),
-            ModerationVerdict::BlockedByModeration { .. } => {
-                Err(HostError::OperationRefused(codepuppy_ui::Message::AutomationRunBlocked))
-            }
-        }
+        let refused = HostError::OperationRefused(codepuppy_ui::Message::AutomationRunBlocked);
+        if self.text_passes(&self.draft_words(key)) { Ok(()) } else { Err(refused) }
+    }
+
+    /// Whether the keywords read for the current account let `text` go to a model.
+    pub(super) fn text_passes(&self, text: &str) -> bool {
+        let jobs = self.cloud.host.read().unwrap_or_default();
+        jobs.moderate(self.account.epoch(), text, None) == ModerationVerdict::Clear
     }
 
     /// Keeps who sent the prompt `message`, which was just handed over, and its model: once the engine has it,

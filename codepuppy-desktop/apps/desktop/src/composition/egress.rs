@@ -20,7 +20,7 @@ use codepuppy_extensions::definition::{ConnectorEndpoint, connector_definitions}
 use codepuppy_models::classify_base_url;
 use codepuppy_permissions::egress_cua::EgressDestination;
 use codepuppy_platform::proxy::{EgressProxyHost, ProxyBindError, ProxyFence};
-use codepuppy_platform::{HostTarget, OsSecretSource, host_target};
+use codepuppy_platform::{HostTarget, OsSecretSource, PackageManagers, host_target};
 use codepuppy_storage::{CustomProvidersFileStore, ExtensionRuntimeSnapshotStore};
 use serde_json::Value;
 
@@ -117,6 +117,11 @@ impl EngineEgress {
     /// What asks the user about the connections of the engine.
     pub fn desk(&self) -> Option<Arc<EgressDesk>> {
         self.listener.as_ref()?.desk()
+    }
+
+    /// What the shells of the engines may have run outside their fence, reached over the proxy they leave through.
+    pub fn package_managers(&self) -> &PackageManagers {
+        self.engine.package_managers()
     }
 
     /// How the engine of `start` leaves: its proxy accepts connections, under the identity of that

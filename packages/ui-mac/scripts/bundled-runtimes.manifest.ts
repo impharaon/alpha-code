@@ -110,7 +110,7 @@ export const bundledRuntimes: BundledRuntimeManifest = {
     build("icons", ["bun", "./scripts/copy-icons.ts"]),
     build("metainfo", ["bun", "./scripts/copy-metainfo.ts"]),
     build("db-expected", ["bun", "./scripts/gen-db-expected.ts"]),
-    build("office-preview", ["bun", "./scripts/build-office-preview.ts"]),
+    build("office-preview", ["bun", "../ext/scripts/build-office-page.ts", "--out", "out/office-preview"]),
     build("fence-addon", ["bun", "../ext/scripts/build-fence-addon.ts", "--out", "native/codepuppy-fence/build/codepuppy_fence.node"]),
     build("package-manager-helper", ["bun", "./scripts/build-package-manager-helper.ts"], ["fence-addon"]),
     build("office-runtime", ["bun", "./scripts/build-office-runtime.ts"]),

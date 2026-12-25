@@ -184,32 +184,16 @@ pub fn offers_view(
     OffersView { groups: groups.iter().map(group).collect(), marked }
 }
 
-/// Which tool cards of a window are open: what the settings say of commands and file edits, but for the
-/// cards the window turned over.
-#[derive(Clone, Copy, Debug)]
-pub struct ToolCardFolds<'a> {
-    pub shell_expanded: bool,
-    pub edit_expanded: bool,
-    pub turned: &'a BTreeSet<PartId>,
+/// Whether a tool's cards fold: those of commands and of file edits do.
+fn folds(tool: &ToolDisplaySnapshotV1) -> bool {
+    let foldable = ["shell", "bash", "edit", "write", "patch", "apply_patch", "multiedit"];
+    let name = tool.canonical_id.as_str().rsplit(':').next();
+    tool.origin == ToolOrigin::Builtin && name.is_some_and(|name| foldable.contains(&name))
 }
 
-impl ToolCardFolds<'_> {
-    /// Whether the card of the call `id` is open; `None` for a tool whose cards do not fold.
-    fn expanded(&self, id: &PartId, tool: &ToolDisplaySnapshotV1) -> Option<bool> {
-        if tool.origin != ToolOrigin::Builtin {
-            return None;
-        }
-        let by_default = match tool.canonical_id.as_str().rsplit(':').next()? {
-            "shell" | "bash" => self.shell_expanded,
-            "edit" | "write" | "patch" | "apply_patch" | "multiedit" => self.edit_expanded,
-            _ => return None,
-        };
-        Some(by_default != self.turned.contains(id))
-    }
-}
-
-/// What a page shows of `row`, which the turn that runs still writes if `is_writing`.
-fn timeline_item(row: TimelineRow<'_>, folds: ToolCardFolds<'_>, is_writing: bool) -> TimelineItemView {
+/// What a page shows of `row`, which the turn that runs still writes if `is_writing`. A card that folds is open
+/// in a window that is among those that `opened` it.
+fn timeline_item(row: TimelineRow<'_>, opened: &BTreeSet<PartId>, is_writing: bool) -> TimelineItemView {
     match &row.part.content {
         PartContent::Text(text) => match row.message.role {
             MessageRole::User => {
@@ -228,7 +212,7 @@ fn timeline_item(row: TimelineRow<'_>, folds: ToolCardFolds<'_>, is_writing: boo
             provenance: provenance(call.display.provenance()),
             risk: call.display.risk,
             status: tool_status(call.display.status),
-            expanded: folds.expanded(&row.part.id, &call.display),
+            expanded: folds(&call.display).then(|| opened.contains(&row.part.id)),
         }),
         PartContent::Attachment(attachment) => TimelineItemView::Attachment(AttachmentChipView {
             name: attachment.filename.clone().unwrap_or_else(|| attachment.url.clone()),
@@ -244,15 +228,15 @@ fn timeline_item(row: TimelineRow<'_>, folds: ToolCardFolds<'_>, is_writing: boo
     }
 }
 
-/// Puts the rows `viewport` has in view on `page`, where its window scrolled to in the chat.
-pub fn show_rows(page: &mut ViewProps, session: &SessionSnapshot, viewport: &ViewportKey, folds: ToolCardFolds<'_>) {
+/// Puts the rows `viewport` has in view on `page`, where its window scrolled to in the chat. `opened` are the
+/// tool cards it opened.
+pub fn show_rows(page: &mut ViewProps, session: &SessionSnapshot, viewport: &ViewportKey, opened: &BTreeSet<PartId>) {
     let Some(timeline) = session.timeline(&viewport.session) else { return };
-    let reasoning = page.show_reasoning_summaries;
-    let first = timeline.first_row(&session.scroll_anchor(viewport), reasoning);
+    let first = timeline.first_row(&session.scroll_anchor(viewport));
     page.anchor = first.map_or(TimelineAnchor::FollowTail, |item| TimelineAnchor::Pinned { item });
-    page.total_rows = timeline.row_count(reasoning);
+    page.total_rows = timeline.row_count();
     let in_view = feature_conversation::viewport(page.total_rows, page.anchor);
-    let rows = timeline.rows(in_view.clone(), reasoning);
+    let rows = timeline.rows(in_view.clone());
     let running = match timeline.status() {
         ExecutionStatus::Running { turn_id } => Some(turn_id),
         _ => None,
@@ -261,7 +245,7 @@ pub fn show_rows(page: &mut ViewProps, session: &SessionSnapshot, viewport: &Vie
     let shown = in_view.zip(rows).map(|(place, row)| {
         // A turn writes at the end. Before its first word the last row is one of the turn before.
         let is_writing = Some(place) == last && running == Some(&row.message.turn_id);
-        timeline_item(row, folds, is_writing)
+        timeline_item(row, opened, is_writing)
     });
     page.timeline = shown.collect();
 }
@@ -274,7 +258,7 @@ pub fn anchor_after(
     scroll: TimelineScroll,
 ) -> ScrollAnchor {
     match (page.scrolled(scroll), session.timeline(id)) {
-        (TimelineAnchor::Pinned { item }, Some(timeline)) => timeline.anchor_at(item, page.show_reasoning_summaries),
+        (TimelineAnchor::Pinned { item }, Some(timeline)) => timeline.anchor_at(item),
         _ => ScrollAnchor::FollowTail,
     }
 }
@@ -349,11 +333,9 @@ pub fn props(
     key: Option<&DraftKey>,
     approval: Option<&PendingApproval>,
     preedit: Option<String>,
-    show_reasoning: bool,
 ) -> ViewProps {
     let id = key.and_then(|key| key.session.clone());
     let mut props = ViewProps::new(id.clone());
-    props.show_reasoning_summaries = show_reasoning;
     props.preedit = preedit;
     props.tier = key.map_or(Some(PermissionTier::default()), |key| session.tier(key));
     props.elicitation = session.elicitation_in(id.as_ref()).map(elicitation);

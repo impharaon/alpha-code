@@ -2,6 +2,7 @@
 //! own the files, leases and panes; this binding only projects them.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use codepuppy_contracts::entities::{CanonicalDirectory, PreviewResourceRef};
 use codepuppy_contracts::primitives::LeaseId;
@@ -37,6 +38,7 @@ pub const fn error_message(error: &DomainError) -> Message {
         DomainError::Git(GitError::Missing) => Message::WorkspaceGitMissing,
         DomainError::Git(GitError::TimedOut) => Message::WorkspaceGitTimedOut,
         DomainError::Git(GitError::TooLarge) => Message::WorkspaceGitTooLarge,
+        DomainError::Git(GitError::Changed) => Message::WorkspaceGitChanged,
         DomainError::Git(GitError::NoRepository | GitError::Outside | GitError::Refused | GitError::NotRun(_)) => {
             Message::WorkspaceGitRefused
         }
@@ -109,6 +111,8 @@ const fn preview_format(kind: &codepuppy_preview::ContentKind) -> feature_worksp
         ContentKind::OfficeDocument { format: OfficeFormat::Xlsx } => PreviewFormat::Office(OfficeKindView::Xlsx),
         ContentKind::OfficeDocument { format: OfficeFormat::Pptx } => PreviewFormat::Office(OfficeKindView::Pptx),
         ContentKind::OfficeDocument { format: OfficeFormat::Pdf } => PreviewFormat::Office(OfficeKindView::Pdf),
+        ContentKind::Recording { format } if format.is_film() => PreviewFormat::Film,
+        ContentKind::Recording { .. } => PreviewFormat::Sound,
         ContentKind::SandboxedHtml | ContentKind::RichBlock { .. } => PreviewFormat::HtmlSandbox,
         ContentKind::McpInteractiveApp => PreviewFormat::McpApp,
     }
@@ -143,11 +147,17 @@ fn picture_view(picture: &codepuppy_preview::PictureState) -> feature_workspace:
     }
 }
 
-/// How large what the native view shows stands there; an application in it has no size to change.
+/// How large what the native view shows stands there. An application in it has no size to change, and neither
+/// has a player.
 fn zoom_view(pane: &codepuppy_preview::PaneSnapshot) -> Option<feature_workspace::ZoomView> {
-    use codepuppy_preview::{NativeTarget, PageZoom, PreviewBody, PreviewStatus};
+    use codepuppy_preview::{NativeTarget, PageFormat, PageZoom, PreviewBody, PreviewStatus};
     let PreviewStatus::Ready(ready) = &pane.status else { return None };
-    let is_document = matches!(&ready.body, PreviewBody::Web { target: NativeTarget::Document { .. }, .. });
+    let is_document = match &ready.body {
+        PreviewBody::Web { target: NativeTarget::Document { format, .. }, .. } => {
+            !matches!(format, Some(PageFormat::Media(_)))
+        }
+        _ => false,
+    };
     is_document.then(|| feature_workspace::ZoomView {
         percent: match pane.zoom {
             PageZoom::FitWidth => None,
@@ -156,6 +166,31 @@ fn zoom_view(pane: &codepuppy_preview::PaneSnapshot) -> Option<feature_workspace
         can_shrink: pane.zoom.smaller().is_some(),
         can_grow: pane.zoom.larger().is_some(),
     })
+}
+
+/// How the words of a text stand on the page.
+fn laid_out(laid: &codepuppy_preview::TextLayout) -> feature_workspace::TextLaid {
+    use codepuppy_preview::{JsonLine, JsonValue, TextLayout};
+    use codepuppy_ui::components::{JsonRow, JsonWords};
+    use feature_workspace::TextLaid;
+    let row = |JsonLine { depth, key, value }: &JsonLine| JsonRow {
+        depth: *depth,
+        name: key.clone(),
+        value: match value {
+            JsonValue::Object { count } => JsonWords::Object(*count),
+            JsonValue::List { count } => JsonWords::List(*count),
+            JsonValue::Text { words, more } => JsonWords::Text { words: words.clone(), more: *more },
+            JsonValue::Number(number) => JsonWords::Number(number.clone()),
+            JsonValue::Bool(is_so) => JsonWords::Word(if *is_so { "true" } else { "false" }),
+            JsonValue::Null => JsonWords::Word("null"),
+        },
+    };
+    match laid {
+        TextLayout::Lines => TextLaid::Lines,
+        TextLayout::Table(table) => TextLaid::Table { rows: Arc::clone(&table.rows), more: table.more },
+        TextLayout::Tree(tree) => TextLaid::Tree { rows: tree.lines.iter().map(row).collect(), more: tree.more },
+        TextLayout::NoJson => TextLaid::NoJson,
+    }
 }
 
 /// The preview pane of one window, from the preview domain's pane.
@@ -167,14 +202,19 @@ pub fn preview_pane(pane: Option<&codepuppy_preview::PaneSnapshot>) -> feature_w
         PreviewResourceRef::WorkspaceFile { relative_path, .. } => Some(relative_path.clone()),
         _ => None,
     });
+    let answer = pane.current().and_then(|entry| match &entry.resource {
+        PreviewResourceRef::AnswerBlock { info, .. } => Some(codepuppy_preview::answer_language(info)),
+        _ => None,
+    });
     let state = match &pane.status {
         PreviewStatus::Empty => PreviewPaneState::Empty,
         PreviewStatus::Loading { kind, progress, .. } => {
-            PreviewPaneState::Loading { format: Some(preview_format(kind)), percent: progress.percent() }
+            let read = (progress.received_bytes > 0).then_some((progress.received_bytes, progress.total_bytes));
+            PreviewPaneState::Loading { format: Some(preview_format(kind)), read }
         }
         PreviewStatus::Converting { format, .. } => PreviewPaneState::Loading {
             format: Some(preview_format(&codepuppy_preview::ContentKind::OfficeDocument { format: *format })),
-            percent: None,
+            read: None,
         },
         PreviewStatus::Ready(ready) => PreviewPaneState::Ready {
             format: preview_format(&ready.kind),
@@ -183,7 +223,9 @@ pub fn preview_pane(pane: Option<&codepuppy_preview::PaneSnapshot>) -> feature_w
                 IntegrityStatus::Unverified => IntegrityBadge::Unverified,
             }),
             body: match &ready.body {
-                PreviewBody::Text { text, .. } => PreviewBodyView::Text { text: text.clone() },
+                PreviewBody::Text { text, truncated, laid } => {
+                    PreviewBodyView::Text { text: Arc::clone(text), more: *truncated, laid: laid_out(laid) }
+                }
                 PreviewBody::Office(rendition) => document_body(rendition),
                 PreviewBody::Image { summary, picture } => PreviewBodyView::Image(feature_workspace::ImageView {
                     media_type: summary.media_type,
@@ -209,6 +251,7 @@ pub fn preview_pane(pane: Option<&codepuppy_preview::PaneSnapshot>) -> feature_w
         can_back: pane.can_go_back(),
         can_forward: pane.can_go_forward(),
         file,
+        answer,
         zoom: zoom_view(pane),
         laying_out: pane.laying_out.is_some(),
         state,
@@ -272,6 +315,7 @@ pub fn change_items(changes: Vec<GitChange>) -> Vec<ChangedFileView> {
         },
         additions: change.additions,
         deletions: change.deletions,
+        seen: change.seen,
     };
     changes.into_iter().map(item).collect()
 }
@@ -335,6 +379,8 @@ pub fn page_props(
     props.selected_terminal = selected_terminal(window, terminals.iter().map(|terminal| terminal.lease.lease_id));
     props.terminals = terminals;
     props.preview = preview_pane(pane);
+    let shown = pane.and_then(|pane| pane.current()).map(|shown| &shown.resource);
+    props.shows_source = shown.is_some() && window.source_of.as_ref() == shown;
     props
 }
 

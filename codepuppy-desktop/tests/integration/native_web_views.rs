@@ -22,7 +22,7 @@ fn main() {
 #[cfg(target_os = "macos")]
 mod macos {
     use std::collections::{BTreeMap, BTreeSet};
-    use std::ffi::{CStr, c_char, c_int, c_void};
+    use std::ffi::{CStr, CString, c_char, c_int, c_void};
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::path::{Path, PathBuf};
@@ -45,7 +45,7 @@ mod macos {
         ManagedWebSurfaceCarrier, PlatformWebSurfaceBackend, PreviewDocumentSource, SurfaceSpec, WalletOwner,
         WebOrigin, WebSurfaceCarrier, WebSurfaceHandle,
     };
-    use codepuppy_preview::{OfficeFormat, PageZoom};
+    use codepuppy_preview::{MediaFormat, OfficeFormat, PageFormat, PageZoom};
     use raw_window_handle::{AppKitWindowHandle, HandleError, HasWindowHandle, RawWindowHandle, WindowHandle};
     use rune_objc::runtime::objc_getClass;
     use rune_objc::{AnyObject, NIL, NO, NSPoint, NSRect, NSSize, autoreleasepool, msg_send};
@@ -55,7 +55,7 @@ mod macos {
 
     type Case = (&'static str, fn(&Desk));
 
-    const CASES: [Case; 15] = [
+    const CASES: [Case; 16] = [
         ("a_wallet_is_signed_in_stays_at_its_origin_and_leaves_nothing", wallet),
         ("a_storage_nobody_could_remove_is_not_taken_for_removed", not_removed),
         ("a_storage_is_gone_once_nobody_writes_to_it_any_more", written_late),
@@ -65,6 +65,7 @@ mod macos {
         ("a_preview_is_drawn_without_script_or_network", preview),
         ("documents_are_drawn_as_they_are_laid_out_and_at_any_size", documents),
         ("the_page_that_lays_out_documents_reaches_nothing", layout_page),
+        ("recordings_films_and_moving_pictures_are_shown", recordings),
         ("an_mcp_app_has_its_origins_its_bridge_and_no_storage", mcp_app),
         ("a_capture_has_the_pixels_it_was_asked_for", capture),
         ("a_page_that_cannot_be_loaded_is_told_and_loads_when_it_is_asked_for_again", unreachable),
@@ -291,6 +292,30 @@ mod macos {
                 let proxies: *mut AnyObject = msg_send![store, proxyConfigurations];
                 let count: usize = msg_send![proxies, count];
                 count == 1 && !nw_proxy_config_get_failover_allowed(msg_send![proxies, firstObject])
+            })
+        }
+
+        /// Has the page in it run `script`, as if the user had done that. A page of this test says what became of
+        /// it in its title.
+        fn runs(self, script: &str) {
+            let script = CString::new(script).unwrap();
+            on_main(move || unsafe {
+                let views: *mut AnyObject = msg_send![self.0 as *mut AnyObject, subviews];
+                let view: *mut AnyObject = msg_send![views, firstObject];
+                let text: *mut AnyObject =
+                    msg_send![objc_getClass(c"NSString".as_ptr()), stringWithUTF8String: script.as_ptr()];
+                let nothing: *mut AnyObject = std::ptr::null_mut();
+                let (): () = msg_send![view, evaluateJavaScript: text, completionHandler: nothing];
+            });
+        }
+
+        fn title(self) -> String {
+            on_main(move || unsafe {
+                let views: *mut AnyObject = msg_send![self.0 as *mut AnyObject, subviews];
+                let view: *mut AnyObject = msg_send![views, firstObject];
+                let title: *mut AnyObject = msg_send![view, title];
+                let title: *const c_char = msg_send![title, UTF8String];
+                CStr::from_ptr(title).to_string_lossy().into_owned()
             })
         }
 
@@ -601,10 +626,12 @@ mod macos {
 
         /// Opens a document that is laid out, as the pane of a window does.
         fn open_document(&self, format: OfficeFormat, bytes: &[u8]) -> WebSurfaceHandle {
+            self.open_page(PageFormat::Office(format), bytes)
+        }
+
+        fn open_page(&self, format: PageFormat, bytes: &[u8]) -> WebSurfaceHandle {
             let url = preview_page_url(&self.documents.keep(bytes), Some(format));
-            let spec =
-                if format == OfficeFormat::Pdf { SurfaceSpec::HtmlPreviewSandbox } else { SurfaceSpec::OfficeLayout };
-            let handle = self.carrier.open_surface(&spec, FIRST).unwrap();
+            let handle = self.carrier.open_surface(&SurfaceSpec::of_document(Some(format)), FIRST).unwrap();
             self.carrier.navigate(handle, &url).unwrap();
             handle
         }
@@ -925,7 +952,7 @@ mod macos {
     fn documents(desk: &Desk) {
         const RED: [u8; 3] = [200, 0, 0];
         let host = Host::new(desk, "documents", None);
-        let laid_out = || OfficeFormat::ALL.map(|format| host.carrier.backend().lays_out(format));
+        let laid_out = || OfficeFormat::ALL.map(|format| host.carrier.backend().lays_out(PageFormat::Office(format)));
         assert_eq!(laid_out(), [false, false, false, true], "without the page the system has a PDF");
         host.carrier.backend().lay_out_with(office_page());
         assert_eq!(laid_out(), [true; 4]);
@@ -1042,6 +1069,77 @@ mod macos {
         assert_eq!(host.heard.left.lock().unwrap().len(), 0, "nor does it send the user there");
         assert_eq!(storages(&desk.home), Vec::<PathBuf>::new(), "and it keeps nothing");
         host.carrier.close(shown).unwrap();
+    }
+
+    /// What the application makes no pixels of itself is shown by its own page: a drawing whose script never
+    /// runs, a picture that moves, a film and a recording. One the system cannot play is said.
+    /// Presses the button of the player and says so once its time goes on.
+    const PLAYS: &str = "(() => {
+        const media = document.querySelector('audio, video');
+        document.title = 'it stands';
+        media.addEventListener('timeupdate', () => { if (media.currentTime > 0) document.title = 'it plays' });
+        document.querySelector('.bar button').click();
+    })()";
+
+    fn recordings(desk: &Desk) {
+        let site = Site::start(|_| String::new());
+        let host = Host::new(desk, "recordings", None);
+        assert!(
+            PageFormat::all()
+                .filter(|of| matches!(of, PageFormat::Media(_)))
+                .all(|of| { host.carrier.backend().lays_out(of) })
+        );
+        let [red, green, blue] = GREEN;
+        let away = site.url("/leave");
+        let drawing = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='300' height='200'>\
+             <rect width='300' height='200' fill='rgb({red},{green},{blue})'/><image href='{away}'/>\
+             <script>document.documentElement.remove(); fetch('{away}')</script></svg>"
+        );
+        // One pixel of a table of two colours.
+        let mut picture = b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff".to_vec();
+        picture.extend(b"\x2c\0\0\0\0\x01\0\x01\0\0\x02\x02\x44\x01\0\x3b");
+        let mut sound =
+            b"RIFF\xa4\x1f\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x40\x1f\0\0\x01\0\x08\0data\x80\x1f\0\0"
+                .to_vec();
+        sound.extend([128; 8064]);
+        let film: &[u8] = include_bytes!("../samples/platform-sample.mp4");
+        let shown: [(MediaFormat, &[u8]); 4] = [
+            (MediaFormat::Svg, drawing.as_bytes()),
+            (MediaFormat::Gif, &picture),
+            (MediaFormat::Mp4, film),
+            (MediaFormat::Wav, &sound),
+        ];
+        for (format, bytes) in shown {
+            let view = host.open_page(PageFormat::Media(format), bytes);
+            host.show(view);
+            host.heard.is_loaded(view, 1);
+            if format == MediaFormat::Svg && !supervised::is_out_of_sight() {
+                until(|| desk.width_of(GREEN) > 100).expect("the drawing is there");
+            }
+            assert_eq!(host.heard.not_laid_out.lock().unwrap().len(), 0, "{format:?}");
+            if matches!(format, MediaFormat::Mp4 | MediaFormat::Wav) {
+                host.container.runs(PLAYS);
+                let title = || host.container.title();
+                until(|| title() == "it plays").unwrap_or_else(|| panic!("{format:?} is {:?}", title()));
+            }
+            let processes = BTreeSet::from_iter(host.container.process());
+            host.carrier.close(view).unwrap();
+            host.is_closed(&processes);
+        }
+        for (format, bytes) in
+            [(MediaFormat::Mp4, &film[..64]), (MediaFormat::Mp3, b"no sound"), (MediaFormat::Svg, b"<svg")]
+        {
+            let view = host.open_page(PageFormat::Media(format), bytes);
+            host.show(view);
+            let said = || host.heard.not_laid_out.lock().unwrap().contains(&view);
+            until(said).unwrap_or_else(|| panic!("{format:?} was shown"));
+            assert!(!host.heard.loaded.lock().unwrap().contains_key(&view));
+            host.carrier.close(view).unwrap();
+        }
+        assert_eq!(site.connections(), 0, "it reaches no network: {:?}", site.requests("/"));
+        assert_eq!(host.heard.left.lock().unwrap().len(), 0);
+        assert_eq!(storages(&desk.home), Vec::<PathBuf>::new(), "and nothing is kept");
     }
 
     /// Connects every destination to a server of this test and notes which one was asked for.

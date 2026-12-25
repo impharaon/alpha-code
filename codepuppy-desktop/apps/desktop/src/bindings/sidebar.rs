@@ -21,7 +21,7 @@ use crate::navigation::Surface;
 mod automations;
 mod customization;
 
-pub use automations::{FILTER_KEY, NEW_KEY, automations, task_key};
+pub use automations::{ALLOW_LOGIN_KEY, FILTER_KEY, LOGIN_KEY, NEW_KEY, PAUSE_KEY, automations, task_key};
 pub use customization::{PackageList, REREAD_KEY, channel_key, customization, package_key};
 
 /// Key of the sidebar, and of the list a press in it names.
@@ -93,6 +93,12 @@ pub enum SidebarTarget {
     NewAutomation,
     /// Which automations are listed.
     Automations(TaskFilter),
+    /// All automations rest, or go on.
+    PauseAutomations(bool),
+    /// Whether the application starts when the user logs in.
+    StartAtLogin(bool),
+    /// The page of the system where the user allows that.
+    AllowLogin,
 }
 
 /// What stands left of a page, with where everything in it leads.
@@ -346,8 +352,9 @@ const SETTINGS: [(&str, Message, &[SidebarTarget]); 4] = [
 ];
 
 /// The settings: their sections, and the account and the models between them. `surface` is the page the
-/// window shows and `section` where its settings page is.
-pub fn settings(surface: Surface, section: SettingsSectionTab) -> Sidebar {
+/// window shows and `section` where its settings page is. The page that lists the `problems` says how many there
+/// are.
+pub fn settings(surface: Surface, section: SettingsSectionTab, problems: usize, catalog: &I18nCatalog) -> Sidebar {
     let mut sidebar = Sidebar::named(Message::SettingsTitle);
     let back = sidebar.to(SidebarTarget::Back);
     sidebar.drawn.back = Some(SideButton::new(BACK_KEY, IconName::ArrowLeft, says(Message::ShellBack), back));
@@ -359,7 +366,11 @@ pub fn settings(surface: Surface, section: SettingsSectionTab) -> Sidebar {
                 SidebarTarget::Section(tab) => surface == Surface::Settings && section == *tab,
                 target => *target == SidebarTarget::Page(surface),
             };
-            let row = SideRow::new(key, says(label), sidebar.to(target.clone()));
+            let mut row = SideRow::new(key, says(label), sidebar.to(target.clone()));
+            if problems > 0 && *target == SidebarTarget::Section(SettingsSectionTab::Diagnostics) {
+                let words = catalog.filled(Message::ProblemsCount, &problems.to_string());
+                row.end.push(SideMark::Count(problems, words.into()));
+            }
             rows.push(SidePart::Row(row.lead(SideMark::Icon(icon)).selected(is_selected)));
         }
         sidebar.drawn.parts.push(SidePart::Section(SideSection::new(key, says(label), rows)));

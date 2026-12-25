@@ -49,9 +49,9 @@ mod launch;
 mod packages;
 
 pub use execution::{
-    CredentialReload, CredentialsPublished, CredentialsReply, EngineSessionRef, FenceRevision, FenceRevisionAnswer,
-    NetworkActivityReply, NetworkActivityReport, ToolPolicyWriteReply, ToolPolicyWriteRequest, UnfenceReply,
-    UnfenceRequest,
+    CredentialsPublished, CredentialsReply, EngineReload, EngineSessionRef, FenceRevision, FenceRevisionAnswer,
+    NetworkActivityReply, NetworkActivityReport, ReloadOutcome, ReloadReport, ToolPolicyWriteReply,
+    ToolPolicyWriteRequest, UnfenceReply, UnfenceRequest,
 };
 pub use launch::{
     BOOTSTRAP_VERSION, BootstrapInput, BootstrapPaths, BootstrapSwitches, CodePuppyBootstrap, EngineLaunch,
@@ -60,11 +60,10 @@ pub use launch::{
 pub use packages::{
     ConnectorDeclaration, DynamicResources, HubInstallRef, HubInstallRefusal, HubInstallReply, HubInstallRequest,
     PackageLanguageOpen, PackageManagerAuthorization, PackageManagerCancelReason, PackageManagerControl,
-    PackageManagerLease, PackageManagerNode, PackageManagerReply, RemoteSkill, RemoteSkillRef, RemoteSkillScope,
-    ShellPrivateInput, SkillConsentAction, SkillConsentCommand, SkillConsentFailure, SkillConsentReply,
-    SkillConsentRequest, SkillConsentResult, SkillFile, SkillFrontmatter, SkillMismatch, SkillObservation,
-    SkillResources, VideoAction, VideoClip, VideoCloudRequest, VideoSensitivity, VideoUnderstandReply,
-    VideoUnderstandRequest, WireBytes,
+    PackageManagerReply, RemoteSkill, RemoteSkillRef, RemoteSkillScope, SkillConsentAction, SkillConsentCommand,
+    SkillConsentFailure, SkillConsentReply, SkillConsentRequest, SkillConsentResult, SkillFile, SkillFrontmatter,
+    SkillMismatch, SkillObservation, SkillResources, VideoAction, VideoClip, VideoCloudRequest, VideoSensitivity,
+    VideoUnderstandReply, VideoUnderstandRequest, WireBytes,
 };
 
 use execution::{
@@ -131,6 +130,8 @@ pub mod kind {
     pub const TOOL_POLICY_WRITE: &str = "codepuppy.tool-policy.write.request";
     pub const TOOL_POLICY_WRITE_REPLY: &str = "codepuppy.tool-policy.write.reply";
     pub const RELOAD_REQUEST: &str = "codepuppy.reload.request";
+    /// Answers a [`RELOAD_REQUEST`], more than once while it cannot be done.
+    pub const RELOAD_REPORT: &str = "codepuppy.reload.report";
     pub const HUB_INSTALL_REQUEST: &str = "codepuppy.hub.install.request";
     pub const HUB_INSTALL_REPLY: &str = "codepuppy.hub.install.reply";
     pub const SKILL_CONSENT_REQUEST: &str = "codepuppy.skill-consent.request";
@@ -675,8 +676,8 @@ pub enum HostNotice {
     EgressProxy(EgressProxyEnv),
     /// The host knows this engine from here on, under the generation of the pipe.
     NetworkAttached,
-    /// See [`CredentialReload`].
-    Reload(CredentialReload),
+    /// See [`EngineReload`].
+    Reload(EngineReload),
     PackageLanguageOpen(PackageLanguageOpen),
     /// Close the engine and exit.
     Stop,
@@ -1953,6 +1954,7 @@ pub enum SidecarInbound {
     /// It got none in time and loaded without.
     CredentialsUnavailable,
     CredentialsPublished(CredentialsPublished),
+    Reloaded(ReloadReport),
     FenceRevised(FenceRevisionAnswer),
     /// The engine has opened a folder and works in it: its packages' connectors can be added there.
     FolderReady(FolderReady),
@@ -1994,6 +1996,7 @@ impl SidecarInbound {
             | Self::UnattendedAck(_)
             | Self::CredentialsUnavailable
             | Self::CredentialsPublished(_)
+            | Self::Reloaded(_)
             | Self::FenceRevised(_)
             | Self::FolderReady(_) => return None,
         })
@@ -2035,8 +2038,9 @@ fn check_type(control: &InboundControl, body_type: Option<String>) -> Result<(),
     }
 }
 
-/// Checks the TypeScript message's `type` against the envelope kind and decodes it.
-fn host_code<M: DeserializeOwned>(control: &InboundControl) -> Result<M, WireError> {
+/// Decodes a message that travels whole and has no integer id, after its `type` was checked against the
+/// envelope kind.
+fn named_whole<M: DeserializeOwned>(control: &InboundControl) -> Result<M, WireError> {
     let Whole { message } = decode_body::<Whole<TypeHeader>>(&control.kind, &control.payload)?;
     let body_type = message.message_type.ok_or_else(|| malformed(&control.kind))?;
     check_type(control, Some(body_type))?;
@@ -2091,9 +2095,9 @@ pub fn decode_inbound(control: &InboundControl) -> Result<DecodedInbound, WireEr
                 message: scrub_diagnostic_line(&body.message),
             })
         }
-        kind::HOST_CODE_BEGIN => SidecarInbound::HostCodeBegin(host_code(control)?),
+        kind::HOST_CODE_BEGIN => SidecarInbound::HostCodeBegin(named_whole(control)?),
         kind::HOST_CODE_SETTLE => {
-            let mut request: HostCodeSettleRequest = host_code(control)?;
+            let mut request: HostCodeSettleRequest = named_whole(control)?;
             if let HostCodeOutcome::LoadFailed { detail: Some(detail), .. } = &mut request.outcome {
                 *detail = scrub_diagnostic_line(detail);
             }
@@ -2136,6 +2140,7 @@ pub fn decode_inbound(control: &InboundControl) -> Result<DecodedInbound, WireEr
             SidecarInbound::CredentialsUnavailable
         }
         kind::CREDENTIALS_PUBLISHED => SidecarInbound::CredentialsPublished(uncorrelated(control)?),
+        kind::RELOAD_REPORT => SidecarInbound::Reloaded(named_whole::<execution::ReloadReportBody>(control)?.into()),
         kind::FENCE_REVISION_ACK => {
             let FenceRevisionAckBody { revision } = uncorrelated(control)?;
             SidecarInbound::FenceRevised(FenceRevisionAnswer { revision, failure: None })

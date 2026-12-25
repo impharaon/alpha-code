@@ -122,25 +122,25 @@ export const SURFACES: Record<string, Binding> = {
     action: "CustomizationChannel",
     proof: {
       says: [
-        'press(&mut rt, "customization/tab-connectors");',
-        'press(&mut rt, "customization/refresh");',
-        'assert!(offered.len() > 10, "{offered:?}");',
+        "show_catalog(&mut rt);",
+        'assert!(offered(&rt).len() > 10, "nobody pressed anything for it:',
+        'install_offered(&mut rt, "Audio and video", &video);',
       ],
     },
     seen: ["customization/"],
     says: { gap: "定制中心" },
   },
   "overlay.automations": {
-    action: "CREATE_COMMAND",
+    action: "CREATE",
     proof: {
       in: "a_first_task_is_made_on_its_page",
       says: [
         'press(rt, "automation/new-create");',
-        'until(rt, "the task", |rt| offers(rt, "automation/task", "巡检项目").is_some());',
+        'until(rt, "the task", |rt| automation_row(rt, "巡检项目").is_some());',
       ],
     },
-    seen: ["automation/task"],
-    says: { gap: "每日定时" },
+    seen: ["app/automation/", "task_key"],
+    says: { gap: "设置页里的开关" },
   },
   "inline.composer": {
     action: "COMPOSER",
@@ -182,7 +182,7 @@ export const SURFACES: Record<string, Binding> = {
     proof: {
       in: "a_larger_font",
       says: [
-        'press(&mut run.rt, "settings/tab-appearance");',
+        'element(&run.rt, "settings/show-custom-agents:row")',
         "type_font_size(&mut run.rt, FONT_SIZE);",
         "assert!(height(run) > drawn,",
       ],
@@ -226,28 +226,27 @@ export const SURFACES: Record<string, Binding> = {
     says: { gap: "对话框" },
   },
   "boot.recovery": {
-    action: "repair",
+    action: "RecoveryWindow",
     proof: {
       says: [
-        'press(&mut rt, "settings/repair");',
-        '.ends_with(".corrupt-1.bak"));',
-        "assert_eq!(repaired.state, DocumentState::Valid);",
+        "shown.press(RecoveryAction::Restore);",
+        "assert_eq!(*shown.opened.borrow(), 1);",
+        '"what was there is kept"',
       ],
     },
-    seen: ["Repair"],
-    says: { gap: "恢复窗口" },
+    seen: ["FirstWindow", "opencode-backup", "state/backups", "settings/repair"],
+    says: { gap: "扩展账本" },
   },
   "inline.surface-recovery": {
-    action: "window_error",
+    action: "unless_it_fails",
     proof: {
       says: [
-        "world.platform.state().offline = true;",
-        "assert!(alert(&rt) && host.job_error(id_of(&rt)).is_some(),",
-        'assert!(!alert(&rt) && !entries(&rt, "customization/catalog").is_empty());',
+        "break_at(Some((Place::Page, step)));",
+        "press(&mut rt, broken::RELOAD_KEY);",
+        "assert!(shows(&rt, OF_THE_MODELS) && !shows(&rt, broken::BROKEN_KEY)",
       ],
     },
-    seen: ["LazyEngine"],
-    says: { gap: "页面恢复" },
+    seen: ["LazyEngine", "break_at", "job_error"],
   },
   "dev.surface-map": {
     action: "Surface",
@@ -274,7 +273,7 @@ export const IPC: Record<string, Binding> = {
     proof: {
       says: [
         "let reply = cloud_tool(&host.sidecar_answers(), epoch, &session, CloudCallTool::CloudDispatch, review);",
-        'assert_eq!(badge(&rt, "automation/cloud-0-status"), Some(Message::AutomationRunSucceeded.key()));',
+        'assert_eq!(text_of(&rt, "automation/run-0-cloud-0-status"), succeeded);',
       ],
     },
     seen: ["DispatchOutcome", "cloud_dispatch", "GENERATE"],
@@ -300,7 +299,6 @@ export const IPC: Record<string, Binding> = {
   },
   "ipc.models": {
     action: "decode_model_catalog_v4",
-    unserved: 2,
     proof: {
       in: "an_account_and_models",
       says: [
@@ -309,13 +307,12 @@ export const IPC: Record<string, Binding> = {
         "assert_eq!(run.host.window_models(id_of(&run.rt)).send_block, None);",
       ],
     },
-    seen: ["catalog_bytes", "platform_catalog", "check_send"],
-    says: { gap: "保留旧目录" },
+    seen: ["catalog_bytes", "platform_catalog", "check_send", "PLATFORM_LIST", "PROVIDER_LIST_LINE"],
+    says: { gap: "旧清单的时间" },
     published: /^(models-.+|codepuppy-catalog-.+)$/,
   },
   "ipc.byok": {
     action: "ByokKeyTable",
-    unserved: 1,
     proof: {
       in: "an_account_and_models",
       says: [
@@ -324,14 +321,12 @@ export const IPC: Record<string, Binding> = {
         'run.wait("the key", |rt| offers(rt, "models/byok-configured", "deepseek").is_some());',
       ],
     },
-    seen: ["models/byok-", "ByokKeyStatus"],
-    absent: ["test_provider", "provider_test"],
+    seen: ["models/byok-", "ByokKeyStatus", "TYPED_KEY"],
     says: { gap: "末四位" },
     published: /^providers-(set-key|remove-key|key-status|test-saved)$/,
   },
   "ipc.custom-providers": {
     action: "CustomProvidersV1",
-    unserved: 1,
     proof: {
       in: "an_account_and_models",
       says: [
@@ -339,8 +334,7 @@ export const IPC: Record<string, Binding> = {
         'run.wait("the own model", |rt| offers(rt, "models/picker-option-custom", LARGE).is_some());',
       ],
     },
-    seen: ["models/custom-", "CustomProviderEdit"],
-    absent: ["probe_provider"],
+    seen: ["models/custom-", "CustomProviderEdit", "models/custom-images"],
     says: { gap: "自定义端点" },
     published: /^providers-(add|list-custom|remove|test)$/,
   },
@@ -489,7 +483,8 @@ export const IPC: Record<string, Binding> = {
   },
   "ipc.files": {
     action: "PlatformPreviewReader",
-    unserved: 4,
+    unserved: 3,
+    absent: ["resolve_app_path"],
     proof: {
       says: [
         'rail::enter(&mut rt, "main.rs");',
@@ -498,7 +493,6 @@ export const IPC: Record<string, Binding> = {
       ],
     },
     seen: ["FILES_KEY", "PRODUCED_KEY", "SaveFile", "rail::enter", "workspace/preview-text"],
-    absent: ["installed_editors"],
     says: { gap: "编辑器" },
     published:
       /^(workspace-file-.+|save-file-picker|check-app-exists|resolve-app-path|installed-editors|open-(path|link))$/,
@@ -508,12 +502,12 @@ export const IPC: Record<string, Binding> = {
     proof: {
       says: [
         'rail::of_folder(&mut rt, Message::WorkspaceReviewAll);',
-        '["-one", "+two"]',
+        'assert!(is_in(&rt, "one") && is_in(&rt, "two"), "what went and what came");',
         'press(&mut rt, &change(0, "stage"));',
         '"git has it staged"',
       ],
     },
-    seen: ["porcelain", "workspace/turn-state"],
+    seen: ["porcelain", "workspace/turn-state", "TURN_COMMENT_KEY"],
     says: { gap: "Git 改动" },
     published: /\/review-turn-diffs\.ts$/,
   },
@@ -575,11 +569,11 @@ export const IPC: Record<string, Binding> = {
     proof: {
       in: "a_project_is_opened_and_looked_at",
       says: [
-        'let Some(Node::RasterImage { width, height, rgba, .. }) = node(&run.rt, "workspace/preview-picture")',
+        'let Picture { width, height, rgba } = <&PreviewPicture>::try_from(&shown).unwrap().picture.clone();',
         '"it is not black");',
       ],
     },
-    seen: ["RasterImage", "workspace/preview-picture"],
+    seen: ["PreviewPicture", "RasterImage", "workspace/preview-picture"],
     says: { gap: "GIF" },
     published: /^(image-action|write-clipboard)$/,
   },
@@ -600,16 +594,16 @@ export const IPC: Record<string, Binding> = {
   },
   "ipc.extensions": {
     action: "HostCodeSupervisor",
-    unserved: 19,
+    unserved: 16,
     proof: {
       says: [
         "answers.engine_broke(EngineGeneration::new(11), TripReason::SidecarUnexpectedExit);",
         "Some(PackageRuntimeState::Quarantined(_))",
-        'press(&mut rt, "customization/detail-reset");',
-        "assert_eq!(state_of(&host, &guard_id), Some(PackageRuntimeState::PendingReload));",
+        'press(&mut rt, "customization/detail:reset");',
+        "assert_eq!(state_of(&host, &guard_id), Some(PackageRuntimeState::Active));",
       ],
     },
-    seen: ["customization/", "PackagesDb", "unserved_shell", "PackageManagerReply"],
+    seen: ["customization/", "PackagesDb", "authorize(vec![command])", "lease.nodes"],
     absent: ["residuals_check", "list_generations"],
     says: { gap: "代次回滚", justification: "ext-factory-skill-ids" },
     published:
@@ -617,12 +611,12 @@ export const IPC: Record<string, Binding> = {
   },
   "ipc.hub-install": {
     action: "CatalogTrustV1",
-    unserved: 4,
+    unserved: 1,
     proof: {
       in: "an_extension_is_installed_from_the_chat",
       says: [
-        'press(&mut run.rt, "customization/refresh");',
-        'run.wait("the catalog", |rt| !entries(rt, "customization/catalog").is_empty());',
+        "show_packages(&mut run.rt);",
+        'run.wait("the catalog", |rt| !offered(rt).is_empty());',
         'installed(machine) == ["package:dev-kit"]',
       ],
     },
@@ -637,9 +631,9 @@ export const IPC: Record<string, Binding> = {
     proof: {
       in: "a_connector_is_imported",
       says: [
-        'fill(&mut run.rt, "customization/import-path", config.to_str().unwrap());',
-        'press(&mut run.rt, "customization/import-start");',
-        'run.wait("the connector", |rt| element(rt, "customization/installed-item").is_some());',
+        "import_from(&mut run.rt, config.to_str().unwrap());",
+        'press(&mut run.rt, "customization/consent:allow");',
+        'run.wait("the connector", |rt| !cards(rt, INSTALLED).is_empty());',
       ],
     },
     seen: ["import_file", "IMPORT_KEY"],
@@ -680,29 +674,27 @@ export const IPC: Record<string, Binding> = {
     action: "SkillConsents",
     proof: {
       says: [
-        'press(&mut rt, &action_list_key("customization/skill-consents", 0, "allow"));',
+        'press(&mut rt, "customization/skill0:allow");',
         'assert_eq!(consent(&rt, read()), "approved");',
         'assert_eq!(consent(&rt, observe(b"three")), "changed");',
       ],
     },
-    seen: ["SkillPrompt"],
+    seen: ["AllowSkill"],
     says: { justification: "状态直接从领域快照取" },
     published: /^mcp-skill-consent/,
   },
   "ipc.automations": {
     action: "ScheduleSpec",
-    unserved: 4,
     proof: {
       in: "a_first_task_is_made_on_its_page",
       says: [
-        'press(rt, "automation/new-schedule-choice#0");',
+        'compose(rt, "automation/sentence", "mei xiao shi xun jian xiang mu", "每小时巡检项目");',
         'press(rt, "automation/new-create");',
-        'until(rt, "the task", |rt| offers(rt, "automation/task", "巡检项目").is_some());',
+        'until(rt, "the task", |rt| automation_row(rt, "巡检项目").is_some());',
       ],
     },
-    seen: ["automation/new-", "automation/task"],
-    absent: ["pause_all", "CloudSchedule", "SMAppService"],
-    says: { gap: "cron", justification: "状态直接从领域快照取" },
+    seen: ["automation/", "LoginItemState"],
+    says: { gap: "云端日程", justification: "状态直接从领域快照取" },
     published: /^(automations-(list|save|edit|delete|toggle|pause-all|login-item|nl-llm|cloud-sync)|automation-event)$/,
   },
   "ipc.runner": {
@@ -715,16 +707,16 @@ export const IPC: Record<string, Binding> = {
       ],
     },
     seen: ["run_due_work", "poll_automation_schedule", "start_background_schedule_ticker"],
-    absent: ["SMAppService", "schtasks", "LaunchdWakes::new"],
+    absent: ["schtasks"],
     says: { gap: "launchd", justification: "共用一个引擎" },
     published: /^(automations-(run-now|stop|recheck)|automation-engine-connection)$/,
   },
   "ipc.settings": {
     action: "SettingsService",
-    unserved: 15,
+    unserved: 6,
     proof: { in: "a_larger_font", says: ["type_font_size(&mut run.rt, FONT_SIZE);", ".font_size == FONT_SIZE);"] },
-    seen: ["settings/tab-", "patch_updater", "codepuppy://settings"],
-    absent: ["check_for_updates", "pinch_zoom"],
+    seen: ["settings/tab-", "patch_updater", "codepuppy://settings", "INSTALL_KEY", "RecoveryAction"],
+    absent: ["pinch_zoom"],
     says: { gap: "设置读写", justification: "键值桥" },
     published:
       /^(settings-.+|consume-initial-deep-links|deep-link|acknowledge-deep-links|menu-command|popup-app-menu|run-desktop-menu-action|recovery-.+|STARTUP_TIMELINE_CHANNEL|kill-sidecar|sidecar-generation.*|await-initialization|[gs]et-(default-server-url|display-backend|zoom-factor|pinch-zoom-enabled)|store-.+|get-window-.+|set-window-focus|show-window|set-(titlebar|background-color)|relaunch|codepuppy-(environment|surface-failure|recovery-incident|contract-.+)|record-fatal-renderer-error|updater-.+|app-version|build-identity|(pinch-)?zoom-.+-changed|zoom-factor-changed)$/,
@@ -746,9 +738,9 @@ export const IPC: Record<string, Binding> = {
   },
   "ipc.feedback": {
     action: "submit_feedback",
-    unserved: 2,
-    seen: ["RuntimeInvariantReport"],
-    absent: ["submit_feedback", "export_debug_logs"],
+    unserved: 1,
+    seen: ["FEEDBACK_URL", "codepuppy.cn/feedback", "account/menu-help", "logs_export"],
+    absent: ["submit_feedback"],
     says: { gap: "反馈入口" },
     published: /^(feedback-submit|export-debug-logs)$|\/feedback-ipc\.ts$/,
   },
@@ -917,21 +909,24 @@ export const COMMANDS: Record<string, Binding> = {
     seen: EVERY_PAGE,
   },
   "app.checkForUpdates": {
-    action: "ReleaseManifestV1",
+    action: "CheckForUpdates",
     proof: {
       says: [
-        "manifest.admit_update(&expected(BuildChannel::Dev)).unwrap();",
-        "Err(ReleaseVerifyError::SignatureInvalid)",
+        "host.run_command(window, Command::CheckForUpdates).unwrap();",
+        'says(&mut rt, "已是最新版本", &[DISMISS_KEY]);',
       ],
     },
-    absent: ["check_for_updates", "CheckForUpdates"],
-    says: { gap: "检查更新" },
   },
   "logs.export": {
-    action: "export_logs",
-    seen: ["RuntimeInvariantReport"],
-    absent: ["export_debug_logs", "export_logs"],
-    says: { gap: "导出日志" },
+    action: "ExportLogs",
+    proof: {
+      says: [
+        "asks_for_a_place(&host, window, &mut rt);",
+        "assert_eq!(host.logs_export(), LogsExport::Done { place: place.clone() });",
+        "apiKey=[REDACTED], for [REDACTED]",
+      ],
+    },
+    seen: ["ExportLogs", "LogFiles", "logs_export"],
   },
   "app.relaunch": {
     action: "LazyEngine",
@@ -984,7 +979,7 @@ export const COMMANDS: Record<string, Binding> = {
   },
   "help.static": {
     action: "menu_label",
-    proof: { says: ['assert_eq!(named(Label::Menu("Help")), None,'] },
+    proof: { says: ['assert_eq!(named(Label::Menu("History")), None,'] },
     absent: ["NOTICE"],
     says: { gap: "开源声明" },
     published: /^label:(卸载|关于|开源声明)/,
@@ -994,7 +989,7 @@ export const COMMANDS: Record<string, Binding> = {
     proof: {
       in: "journey",
       says: [
-        "press(&mut rt1, Surface::Models.tab_key());",
+        "show_models(&mut rt1);",
         "assert_eq!(host.window(id1).unwrap().surface, Surface::Models);",
       ],
     },
@@ -1093,7 +1088,7 @@ export const CALLBACKS: Record<string, Binding> = {
     action: "WakeDetector",
     proof: { says: ["world.clock.sleep_millis(HOUR / 2);", 'drive(&host, "the end", has_ended);'] },
     seen: ["CatchUpPolicy", "catch_up", "notify_system_wake"],
-    absent: ["SMAppService", "schtasks", "LaunchdWakes::new"],
+    absent: ["schtasks"],
     says: { gap: "睡眠通知" },
     published: /^power:/,
   },
@@ -1131,34 +1126,32 @@ export const CALLBACKS: Record<string, Binding> = {
   notifications: {
     action: "SetSound",
     proof: { says: ['let option = format!("settings/sound-agent#{index}");', '.sounds.agent, "yup-02");'] },
-    absent: ["UNUserNotificationCenter", "NSUserNotification", "show_notification"],
+    seen: ["NotificationTarget"],
     says: { gap: "系统通知" },
     published: /^notification$/,
   },
   "login-item": {
-    action: "start_background_schedule_ticker",
+    action: "LoginSwitch",
     proof: {
       says: [
-        "host.start_background_schedule_ticker(Duration::from_millis(2), move || {",
-        "while starts() == 0 {",
-        "assert!(!host.is_ticking());",
+        "press(&mut rt, LOGIN_KEY);",
+        "assert_eq!((shown(), entry.is()), (Some((true, false)), LoginItemState::On));",
       ],
     },
-    absent: ["SMAppService", "dyn LoginItemPort"],
+    seen: ["LoginItemPort"],
     says: { gap: "登录时启动" },
     published: /^app:setLoginItemSettings$/,
   },
   updater: {
-    action: "ReleaseManifestV1",
+    action: "install_after_quit",
     proof: {
       says: [
-        "manifest.verify_staged_artifact(zip, ArtifactPlatform::Darwin, &staged).unwrap();",
-        "assert!(manifest.verify_staged_artifact(zip, ArtifactPlatform::Darwin, &swapped).is_err());",
+        'assert_eq!(installed.releases.calls(), ["check", "fetch 0.5.0"], "nothing is put in place by itself");',
+        'assert_eq!(installed.releases.calls(), ["install 0.5.0"]);',
       ],
     },
-    seen: ["NotNewer"],
-    absent: ["check_for_updates"],
-    says: { gap: "安装更新" },
+    seen: ["UpdateState::", "--stage-warm", "ReleaseManifestV1", "NotNewer"],
+    says: { gap: "候选包" },
     published: /^autoUpdater$/,
   },
 }
@@ -1370,7 +1363,7 @@ export const UPSTREAM: Record<Group, UpstreamBinding> = {
         "assert_eq!(begin(12), HostCodeBeginReply::Refused(HostCodeError::Quarantined));",
       ],
     },
-    seen: ["allow_consent", "begin_host_code", "customization/quarantined", "SupervisorEvent"],
+    seen: ["allow_consent", "begin_host_code", "customization/detail-crashed", "SupervisorEvent"],
     says: { hold: "host-code-supervisor", gap: "第三方插件" },
     component: "插件接口",
     consumers: [
@@ -1696,7 +1689,7 @@ export const AUTHORITIES: Record<string, Binding & { crate?: string }> = {
       in: "an_extension_is_installed_from_the_chat",
       says: [
         '("call_install", "codepuppy_hub_install", install)',
-        'press_only(&mut run.rt, "customization/request-confirm");',
+        'press_only(&mut run.rt, "customization/request:allow");',
         'installed(machine) == ["package:dev-kit"]',
       ],
     },
@@ -1762,7 +1755,7 @@ export const AUTHORITIES: Record<string, Binding & { crate?: string }> = {
     action: "set_enabled",
     proof: {
       says: [
-        'press(&mut rt, "customization/detail-enabled");',
+        "choose(&mut rt, Message::CustomizationTurnOn);",
         'assert_eq!(denied(), ["apr_1", "apr_2"]);',
         '"each is settled once"',
       ],
@@ -1777,7 +1770,7 @@ export const AUTHORITIES: Record<string, Binding & { crate?: string }> = {
       in: "a_connector_is_imported",
       says: [
         'let file = json!({ "mcpServers": { "calendar": { "command": runtime, "args": [program] } } });',
-        'run.wait("the connector", |rt| element(rt, "customization/installed-item").is_some());',
+        'run.wait("the connector", |rt| !cards(rt, INSTALLED).is_empty());',
         'assert!(run.told().contains("the user said friday"),',
       ],
     },
@@ -1850,7 +1843,7 @@ export const AUTHORITIES: Record<string, Binding & { crate?: string }> = {
     action: "prepare_runtime",
     proof: {
       says: [
-        'press(&mut rt, "customization/consent-allow");',
+        'press(&mut rt, "customization/consent:allow");',
         "HostCodeBeginReply::Refused(HostCodeError::IntegrityMismatch)",
         "HostCodeBeginReply::Refused(HostCodeError::Quarantined)",
       ],

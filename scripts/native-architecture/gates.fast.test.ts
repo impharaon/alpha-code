@@ -1345,6 +1345,7 @@ const modelReaders: Array<{ name: string; at?: string; code: string }> = [
   { name: "the saved default for the resolver", code: "use codepuppy_models::Command as ModelsCommand;\nfn sync(ui: &codepuppy_contracts::settings::CodePuppySettings) -> ModelsCommand {\n    ModelsCommand::PreferenceChanged(codepuppy_models::preferred_model_ref(&ui.models.new_chat))\n}" },
   { name: "the resolver's answer", code: `fn sent(models: &codepuppy_models::Snapshot) -> Option<${KEY}> {\n    models.chat_model().cloned()\n}` },
   { name: "a macro whose words are no Rust", code: "fn listens(object: &Object) {\n    object.add(sel!(webView:type:fn:mod:decisionHandler:), 1);\n    known!(struct Row);\n    let _by: fn(u8) = const { |_| () };\n}" },
+  { name: "the address of something, which is no constant", code: "fn addresses(first: &u8, last: &u8) -> [*const u8; 2] {\n    [&raw const *first, both(&raw const first.0, &raw const last.0)]\n}" },
   { name: "the model a waiting prompt goes with", code: `struct Waiting {\n    text: String,\n    model: ${KEY},\n}\nfn next(queue: &mut Vec<Waiting>) -> Option<(String, ${KEY})> {\n    let waiting = queue.pop()?;\n    Some((waiting.text, waiting.model))\n}` },
 ]
 // The engine is listened to once.
@@ -1403,7 +1404,7 @@ test.if(existsSync(join(realWorkspaceRoot, "Cargo.toml")))("G5: in the real tree
     ["apps/desktop/src/bindings/settings.rs", "pub fn chosen_by_the_saved_default(ui: &codepuppy_contracts::settings::CodePuppySettings) -> Option<codepuppy_contracts::models::EngineModelRef> {\n    codepuppy_models::preferred_model_ref(&ui.models.new_chat)\n}"],
     [COMPOSITION, `pub fn chosen_in_the_composition(text: &str) -> Option<${KEY}> {\n    serde_json::from_str(text).ok()\n}\npub fn heard_in_the_composition(engine: &codepuppy_engine::EngineConnectionHandle) {\n    drop(engine.subscription().subscribe());\n}`],
     ["features/models/src/lib.rs", "pub fn chosen_on_a_page(props: &ViewProps) -> FeatureAction {\n    FeatureAction::Select(props.rows[0].key.clone())\n}"],
-    ["features/settings/src/new_chat.rs", "pub fn chosen_for_new_chats(options: &[ModelOption]) -> Option<String> {\n    options.first().map(|option| option.reference.clone())\n}"],
+    ["features/models/src/providers.rs", "pub fn chosen_for_new_chats(options: &[NewChatOption]) -> Option<String> {\n    options.first().map(|option| option.reference.clone())\n}"],
   ]
   const tree = added.reduce((current, [file, code]) => appendSource(file, code)(current), realSources())
   const found = collectG5Violations(tree, rules, moduleStandards)
@@ -1456,11 +1457,13 @@ test("G5: re-exported ports, private helpers, storage records, implementations a
   expect(collectG5Violations(asked, rules, moduleStandards)).toEqual([])
 })
 
-test.if(existsSync(join(realWorkspaceRoot, "Cargo.toml")))("G5: the real conversation page shows reasoning by the committed preference, and a literal in its place fails", () => {
+test.if(existsSync(join(realWorkspaceRoot, "Cargo.toml")))("G5: a switch of the settings the real conversation page would show by has to be the committed one", () => {
   const tree = realSources()
   expect(collectG5Violations(tree, rules, moduleStandards)).toEqual([])
-  const fixed = edit("apps/desktop/src/application/conversation.rs", "approval, preedit, show_reasoning)", "approval, preedit, false)")(tree)
-  expect(collectG5Violations(fixed, rules, moduleStandards).map(item => item.rule)).toEqual(["preference-bypass"])
+  const shown = edit("features/conversation/src/lib.rs", "    pub total_rows: usize,\n", "    pub total_rows: usize,\n    pub show_custom_agents: bool,\n")(tree)
+  const fixed = edit("apps/desktop/src/bindings/conversation.rs", "    props.preedit = preedit;\n", "    props.preedit = preedit;\n    props.show_custom_agents = false;\n")(shown)
+  for (const bypassed of [shown, fixed])
+    expect(collectG5Violations(bypassed, rules, moduleStandards).map(item => item.rule)).toEqual(["preference-bypass"])
   const decided = edit("apps/desktop/src/application/conversation/sending.rs", "self.come_back(send, SendNotice::EngineOffline)",
     "self.come_back(send, SendNotice::Blocked(SendBlockReason::Preflight(PreflightBlockReason::NotReady)))")(tree)
   expect(collectG5Violations(decided, rules, moduleStandards).map(item => item.rule)).toEqual(["application-policy"])
@@ -1865,7 +1868,7 @@ test.if(hasRealWorkspace)("G6: building the Production host is not enough, the w
     ["another window beside it", edit(BOOTSTRAP, shown, `${other}.open_window(Surface::Models);\n    ${shown}`)],
     ["another host beside it", edit(BOOTSTRAP, shown, `let _second = ${other};\n    ${shown}`)],
     ["a host of the composition beside it", edit(BOOTSTRAP, shown, `let _second = run()?.desktop_host(launch_config(None)?, HostEnvironment::default());\n    ${shown}`)],
-    ["opened and never run", edit(BOOTSTRAP, "application(options, &[], instance)?.run(),", "drop(application(options, &[], instance)?),")],
+    ["opened and never run", edit(BOOTSTRAP, "Ok(app) => app.run(),", "Ok(app) => drop(app),")],
     ["run on a window of another host", edit(BOOTSTRAP, shown, `host.open_window(Surface::Models);\n    let mut window = ${other}.open_window(Surface::Models);`)],
     ["a host the gate cannot follow", edit(BOOTSTRAP, built, "let host = choose_host!(options);")],
     ["a window beside it the gate cannot follow", edit(BOOTSTRAP, shown, `choose_host!(options).open_window(Surface::Models);\n    ${shown}`)],
@@ -1878,7 +1881,8 @@ test.if(hasRealWorkspace)("G6: building the Production host is not enough, the w
   }
   const renamed = chain(
     edit(BOOTSTRAP, built, `use self::production_host as build;\n    let app = build(options.workspace.as_deref(), instance)?;\n    let kept = app;`),
-    edit(BOOTSTRAP, "hand_over_links(&host, &options.deep_links);\n    hand_over_links(&host, later);\n    " + shown, "hand_over_links(&kept, &options.deep_links);\n    let mut window = kept.open_window(Surface::Models);"))
+    edit(BOOTSTRAP, "hand_over_links(&host, &options.deep_links);\n    hand_over_links(&host, later);\n    Ok(window_of(&host, ownership))", "hand_over_links(&kept, &options.deep_links);\n    Ok(window_of(&kept, ownership))"),
+    edit(BOOTSTRAP, shown, "let same = host;\n    let mut window = same.open_window(Surface::Models);"))
   expect(g6Of(renamed(realSources())).map(item => item.message), "the same host under other names").toEqual([])
 }, 20_000)
 
@@ -2154,12 +2158,12 @@ test.if(hasRealWorkspace)("G8: a real press, key or text box that is cut off on 
     ["the bills cannot be asked for again", rewrite(accountPage, /^ *READ_OVERVIEW_COMMAND => Some\(.*\n/m, ""), /the page of feature-account draws a control for READ_OVERVIEW_COMMAND, which its intent_action answers with nothing/],
     ["the way out of the menu is mapped to nothing", rewrite(accountMenu, /MenuAction::Account\(FeatureAction::SignOut \{ epoch \}\)/, "MenuAction::Help"), /no control and no key asks for FeatureAction::SignOut of feature-account/],
     ["the menu draws what only the page answers", rewrite(accountMenu, /Message::AccountMenuHelp, HELP_COMMAND/, "Message::AccountMenuHelp, crate::READ_OVERVIEW_COMMAND"), /menu\.rs:\d+: feature-action: the page of feature-account draws a control for READ_OVERVIEW_COMMAND, which its intent_action answers with nothing/],
-    ["a part of a page draws what the page does not take", rewrite("features/workspace/src/turn.rs", /command: TURN_READ_COMMAND/, 'command: "workspace.turn.other"'),
+    ["a part of a page draws what the page does not take", rewrite("features/workspace/src/turn.rs", /press\(TURN_READ_COMMAND\)/, 'press("workspace.turn.other")'),
       /turn\.rs:\d+: feature-action: the page of feature-workspace draws a control for workspace\.turn\.other, which its intent_action answers with nothing/],
     ["the help of the menu does nothing", rewrite(HOST_USE_CASES + "/account/menu.rs", /MenuAction::Help => ask\(.*\),/, "MenuAction::Help => Ok(()),"),
       /application\/account\/menu\.rs:\d+: feature-action: MenuAction::Help of feature-account is answered with Ok and nothing is done/],
     ["nobody takes the presses of the menu", rewrite(HOST_USE_CASES + "/account/menu.rs", /feature_account::menu::intent_action\(/, "nothing("), /the application has no use case that takes the presses of menu of feature-account/],
-    ["the models surface draws another page", rewrite(HOST_USE_CASES + "/pages.rs", /(&models\.new_chat, )feature_models::view\(/, "$1feature_account::view("), /surface-route: Surface::Models is answered with view of feature-account/],
+    ["the models surface draws another page", rewrite(HOST_USE_CASES + "/pages.rs", /feature_models::providers::view\(/, "feature_account::view("), /surface-route: Surface::Models is answered with view of feature-account/],
     ["the models surface is pressed into another page", rewrite(HOST_USE_CASES + "/pages.rs", /self\.models_intent\(/, "self.settings_intent("), /surface-route: Surface::Models is answered with settings_intent of feature-settings/],
     ["the composer drops what was chosen", rewrite(input, /Ime::Commit\(text\) => self\.write_composed\(window, text\),/, "Ime::Commit(_) => {}"), /handle_ime does nothing with Ime::Commit in the text draft_focused finds/],
     ["the composer shows no composition", rewrite(input, /Ime::Preedit\(text, \.\.\) => \{[^}]*compose_draft\(window, text\);\s*\}/, "Ime::Preedit(..) => {}"), /handle_ime does nothing with Ime::Preedit in the text draft_focused finds/],
@@ -2172,6 +2176,15 @@ test.if(hasRealWorkspace)("G8: a real press, key or text box that is cut off on 
   // Turning away what is no press of the page is not an action without effect.
   const foreign = rewrite(HOST_USE_CASES + "/account.rs", /(Some\(action\) => self\.account_action\(window, action\),\s*None => )Ok\(\(\)\)/, "$1Err(HostError::NotConnected(window))")
   expect(g8Failures(foreign(realSources()))).toEqual([])
+}, 20_000)
+
+test.if(hasRealWorkspace)("G8: a real row of the sidebar that asks for nothing and a real page without a key fail", () => {
+  const page = "features/customization/src/lib.rs"
+  const cases: Array<[Mutation, RegExp]> = [
+    [rewrite(HOST_USE_CASES + "/sidebar.rs", /return self\.customization_action\(window, CustomizationAction::SelectChannel\(channel\)\);/, "return Ok(());"), /no control and no key asks for FeatureAction::SelectChannel of feature-customization$/],
+    [edit(page, 'Stack::column("customization/root")', 'Stack::column("")'), /customization\/src\/lib\.rs:\d+: accessible-view: Stack::column of feature-customization has no key/],
+  ]
+  for (const [apply, expected] of cases) expect(g8Failures(apply(realSources()))).toEqual([expect.stringMatching(expected)])
 }, 20_000)
 
 test.if(hasRealWorkspace)("G8: the real journeys count only while their target runs, no test is skipped and each one asserts", () => {

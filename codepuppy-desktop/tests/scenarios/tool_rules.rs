@@ -30,7 +30,7 @@ use codepuppy_contracts::layout::LayoutKey;
 use codepuppy_desktop::WindowShell;
 use codepuppy_permissions::protected::TOOL_POLICY_FOLDER;
 use codepuppy_ui::components::{SaveStatus, Select, SettingRow, Text};
-use codepuppy_ui::host::Runtime;
+use codepuppy_ui::host::{ElementInfo, Runtime};
 use codepuppy_ui::{ChoiceLabel, I18nCatalog, Locale, Message, Node, list_item_key};
 use entrypoints::*;
 use feature_conversation::TIER_BUTTON;
@@ -67,11 +67,21 @@ fn is(state: Message) -> (Option<ChoiceLabel>, SaveStatus, bool) {
     (Some(state.into()), SaveStatus::Idle, false)
 }
 
+/// Opens the select `key` and presses the option that shows `text`.
+#[track_caller]
+fn pick(rt: &mut Runtime<WindowShell>, key: &str, text: &str) {
+    press(rt, key);
+    let of_it = |info: &ElementInfo| info.key.as_deref().is_some_and(|own| own.starts_with(&format!("{key}#")));
+    let option = rt.elements().into_iter().find(|info| of_it(info) && info.label.as_deref() == Some(text));
+    let option = option.and_then(|info| info.key).unwrap_or_else(|| panic!("{key} does not offer {text}"));
+    press(rt, &option);
+}
+
 impl Run<'_> {
     /// The user chooses `state` for `rule`, and the page has it back from the engine.
     fn chooses(&mut self, rule: &str, state: &str, shows: Message) {
         let key = control(&self.tools, rule).0;
-        choose_in(&mut self.tools, &key, state);
+        pick(&mut self.tools, &key, state);
         until_within(&mut self.tools, ENGINE_PATIENCE, "the choice", |rt| shown(rt, rule) == is(shows));
     }
 
@@ -148,7 +158,7 @@ fn the_engine_goes_by_the_rule_of_a_tool_at_once_and_after_a_restart() {
     let words = I18nCatalog::new(Locale::EnUs);
     let ChoiceLabel::Text(inherited) = select.items.last().unwrap().label.clone() else { panic!("{select:?}") };
     assert!(inherited.contains(words.text(Message::SettingsToolsStateEnabled)), "{inherited}");
-    choose_in(&mut run.tools, &key, &inherited);
+    pick(&mut run.tools, &key, &inherited);
     until_within(&mut run.tools, ENGINE_PATIENCE, "the end of the choice", |rt| {
         shown(rt, SHELL) == is(Message::SettingsToolsStateEnabled)
     });
@@ -185,7 +195,7 @@ fn no_change_of_two_windows_is_lost_and_one_that_is_not_written_says_so() {
     let may = |mode| std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode)).unwrap();
     may(0o500);
     let key = at(&run.tools, READ);
-    choose_in(&mut run.tools, &key, "Disable");
+    pick(&mut run.tools, &key, "Disable");
     until_within(&mut run.tools, ENGINE_PATIENCE, "the refusal", |rt| shown(rt, READ).2);
     may(0o700);
     let ask = Some(ChoiceLabel::from(Message::SettingsToolsStateAsk));

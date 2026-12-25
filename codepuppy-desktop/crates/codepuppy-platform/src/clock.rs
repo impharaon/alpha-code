@@ -10,11 +10,20 @@ use codepuppy_contracts::primitives::UtcTimestamp;
 #[derive(Clone, Copy, Debug)]
 pub struct SystemClock {
     origin: Instant,
+    /// How many seconds the clock on the wall is ahead of UTC at a time.
+    offset: Option<fn(UtcTimestamp) -> i32>,
 }
 
 impl SystemClock {
     pub fn new() -> Self {
-        Self { origin: Instant::now() }
+        Self { origin: Instant::now(), offset: None }
+    }
+
+    /// The same clock on a wall where `offset` says how many seconds it is ahead of UTC at a time. The
+    /// standard library does not know that; what draws the windows asks the operating system for it.
+    #[must_use]
+    pub const fn on_a_wall(self, offset: fn(UtcTimestamp) -> i32) -> Self {
+        Self { offset: Some(offset), ..self }
     }
 }
 
@@ -37,8 +46,8 @@ impl ClockPort for SystemClock {
         MonotonicInstant::from_nanos(u64::try_from(self.origin.elapsed().as_nanos()).unwrap_or(u64::MAX))
     }
 
-    fn read_local_offset(&self) -> Option<i16> {
-        crate::local_time::local_offset_minutes()
+    fn local_offset_seconds(&self, at: UtcTimestamp) -> i32 {
+        self.offset.map_or(0, |offset| offset(at))
     }
 }
 

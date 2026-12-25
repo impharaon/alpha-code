@@ -17,8 +17,7 @@ use codepuppy_ui::{
     render_node,
 };
 
-use crate::bootstrap::LaunchError;
-use crate::shell::WindowShell;
+use crate::bootstrap::{FirstWindow, LaunchError, WINDOW_TITLE};
 
 /// Size of the window, in points.
 const WAITING_SIZE: (f32, f32) = (400.0, 160.0);
@@ -32,9 +31,9 @@ pub const QUIT: &str = "app/waiting-quit";
 /// How long the launch goes on between two looks whether anybody still waits for it.
 const GOES_ON_FOR: Duration = Duration::from_secs(60);
 
-/// Makes the application out of the place this process has now, the launch nobody took yet and the links that
+/// Makes the first window out of the place this process has now, the launch nobody took yet and the links that
 /// came since.
-pub type Opens = Box<dyn FnOnce(RunningInstance, HandedLaunch, Vec<String>) -> Result<App<WindowShell>, LaunchError>>;
+pub type Opens = Box<dyn FnOnce(RunningInstance, HandedLaunch, Vec<String>) -> Result<FirstWindow, LaunchError>>;
 
 /// What became of the launch, from the thread it goes on.
 type Heard = io::Result<InstanceClaim>;
@@ -127,8 +126,14 @@ impl WaitingWindow {
             Ok(InstanceClaim::First(instance)) => {
                 let Some(opens) = self.opens.take() else { return };
                 match opens(instance, std::mem::take(&mut self.on_its_way), std::mem::take(&mut self.links)) {
-                    Ok(app) => {
-                        open_window(WindowSpec::from_app("application", app));
+                    Ok(first) => {
+                        match first {
+                            Ok(app) => open_window(WindowSpec::from_app("application", app)),
+                            Err(window) => {
+                                let window = window.ends_with(&self.failed).app(WINDOW_TITLE);
+                                open_window(WindowSpec::from_app("recovery", window))
+                            }
+                        };
                         tx.close_window();
                     }
                     Err(error) => self.fail(error),

@@ -2,7 +2,9 @@
 
 use std::ops::Range;
 
-use rune_markdown::{CodeBlockKind, Event, LinkType, OffsetIter, Options, Parser, Tag};
+use rune_markdown::{Alignment, CodeBlockKind, Event, LinkType, OffsetIter, Options, Parser, Tag};
+
+use crate::theme::Tone;
 
 /// The dialect of the released client: GitHub's, with formulas. An address without brackets is found here,
 /// for the parser knows none that follows a Chinese word.
@@ -20,6 +22,8 @@ pub(super) enum Block {
     /// A heading of a level from 1 to 6.
     Heading(u8, Words),
     Quote(Vec<Block>),
+    /// A quote that says what kind of note it is, in a file.
+    Note(Tone, Vec<Block>),
     List {
         /// The number of the first item, if they have numbers.
         start: Option<u64>,
@@ -32,8 +36,20 @@ pub(super) enum Block {
     Table {
         head: Vec<Words>,
         rows: Vec<Vec<Words>>,
+        /// At which side the words of each column stand.
+        sides: Vec<Alignment>,
     },
     Rule,
+}
+
+impl Block {
+    /// The language and the text of a drawing, a chart or a table written as data. The released client has a
+    /// button on those that opens them by themselves.
+    pub fn figure(&self) -> Option<(&str, &str)> {
+        let Block::Code { language, code } = self else { return None };
+        let is_figure = ["mermaid", "chart", "datatable"].iter().any(|name| language.eq_ignore_ascii_case(name));
+        is_figure.then_some((language, code))
+    }
 }
 
 /// How a piece of the words looks.
@@ -66,6 +82,18 @@ impl Words {
         self.text.is_empty()
     }
 
+    /// These words without their first `length` bytes.
+    pub fn after(&self, length: usize) -> Words {
+        let moved = |place: &Range<usize>| place.start.saturating_sub(length)..place.end.saturating_sub(length);
+        let looks = self.looks.iter().map(|(place, look)| (moved(place), *look));
+        let links = self.links.iter().map(|link| Link { place: moved(&link.place), ..link.clone() });
+        Words {
+            text: self.text[length..].to_owned(),
+            looks: looks.filter(|(place, _)| !place.is_empty()).collect(),
+            links: links.filter(|link| !link.place.is_empty()).collect(),
+        }
+    }
+
     fn look(&mut self, start: usize, look: Look) {
         if start < self.text.len() {
             self.looks.push((start..self.text.len(), look));
@@ -78,17 +106,31 @@ pub(super) fn blocks(text: &str) -> Vec<Block> {
     Reader::new(text).blocks()
 }
 
+/// The first `most` [`blocks`] of `text`, and whether there are more. The HTML is as it is written, for the
+/// released client shows that of a file so. The links have the same numbers.
+pub(super) fn first_blocks(text: &str, most: usize) -> (Vec<Block>, bool) {
+    let mut reader = Reader { keeps_html: true, ..Reader::new(text) };
+    let blocks = reader.blocks_up_to(most);
+    (blocks, reader.events.next().is_some())
+}
+
 /// The words of `blocks` and of all blocks in them, in order.
 pub(super) fn each_words(blocks: &[Block], tell: &mut dyn FnMut(&Words)) {
     for block in blocks {
         match block {
             Block::Line(words) | Block::Paragraph(words) | Block::Heading(_, words) => tell(words),
-            Block::Quote(blocks) => each_words(blocks, tell),
+            Block::Quote(blocks) | Block::Note(_, blocks) => each_words(blocks, tell),
             Block::List { items, .. } => items.iter().for_each(|item| each_words(item, tell)),
-            Block::Table { head, rows } => head.iter().chain(rows.iter().flatten()).for_each(&mut *tell),
+            Block::Table { head, rows, .. } => head.iter().chain(rows.iter().flatten()).for_each(&mut *tell),
             Block::Code { .. } | Block::Rule => {}
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many blocks this thread made.
+    pub(super) static MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 struct Reader<'a> {
@@ -99,6 +141,7 @@ struct Reader<'a> {
     /// The mark of a footnote, before the first words of what it says.
     footnote: Option<String>,
     is_in_link: bool,
+    keeps_html: bool,
 }
 
 /// The words of one line or paragraph while they are read.
@@ -112,21 +155,27 @@ struct Line {
 impl<'a> Reader<'a> {
     fn new(source: &'a str) -> Reader<'a> {
         let events = Parser::new_ext(source, DIALECT).into_offset_iter();
-        Reader { source, events, links: 0, footnote: None, is_in_link: false }
+        Reader { source, events, links: 0, footnote: None, is_in_link: false, keeps_html: false }
     }
 
     /// The blocks up to the end of what holds them.
     fn blocks(&mut self) -> Vec<Block> {
+        self.blocks_up_to(usize::MAX)
+    }
+
+    fn blocks_up_to(&mut self, most: usize) -> Vec<Block> {
         let mut blocks = Vec::new();
         let mut line = Line::default();
-        while let Some((event, place)) = self.events.next() {
+        while blocks.len() < most
+            && let Some((event, place)) = self.events.next()
+        {
             let block = match event {
                 Event::Start(Tag::Paragraph) => Block::Paragraph(self.words()),
                 Event::Start(Tag::Heading { level, .. }) => Block::Heading(level as u8, self.words()),
                 Event::Start(Tag::BlockQuote(_)) => Block::Quote(self.blocks()),
                 Event::Start(Tag::List(start)) => Block::List { start, items: self.items() },
                 Event::Start(Tag::CodeBlock(kind)) => self.code(&kind),
-                Event::Start(Tag::Table(_)) => self.table(),
+                Event::Start(Tag::Table(sides)) => self.table(sides),
                 Event::Start(Tag::HtmlBlock) => self.html_block(),
                 Event::Start(Tag::FootnoteDefinition(label)) => {
                     self.footnote = Some(format!("[^{label}] "));
@@ -143,6 +192,8 @@ impl<'a> Reader<'a> {
             };
             blocks.extend(self.take_line(&mut line));
             blocks.push(block);
+            #[cfg(test)]
+            MADE.set(MADE.get() + 1);
         }
         blocks.extend(self.take_line(&mut line));
         blocks.retain(|block| match block {
@@ -184,7 +235,7 @@ impl<'a> Reader<'a> {
         if raw.contains('\r') { raw.replace("\r\n", "\n").replace('\r', "\n") } else { raw }
     }
 
-    fn table(&mut self) -> Block {
+    fn table(&mut self, sides: Vec<Alignment>) -> Block {
         let mut rows = Vec::new();
         while let Some((Event::Start(_), _)) = self.events.next() {
             let mut cells = Vec::new();
@@ -194,14 +245,18 @@ impl<'a> Reader<'a> {
             rows.push(cells);
         }
         let head = if rows.is_empty() { Vec::new() } else { rows.remove(0) };
-        Block::Table { head, rows }
+        Block::Table { head, rows, sides }
     }
 
     /// The words of a block of HTML, each line of it on a line.
     fn html_block(&mut self) -> Block {
         let mut line = Line::default();
-        line.html(&self.raw(), true);
+        let raw = self.raw();
+        line.html(&raw, true);
         let mut words = self.finish(line);
+        if self.keeps_html {
+            return Block::Code { language: String::from("HTML"), code: raw.trim_end_matches('\n').to_owned() };
+        }
         let length = words.text.trim_end().len();
         words.text.truncate(length);
         words.looks.iter_mut().for_each(|(place, _)| place.end = place.end.min(length));
@@ -252,6 +307,7 @@ impl<'a> Reader<'a> {
             }
             Event::DisplayMath(formula) => line.words.text.extend(["$$", &*formula, "$$"]),
             Event::FootnoteReference(label) => line.words.text.extend(["[^", &*label, "]"]),
+            Event::InlineHtml(tag) if self.keeps_html => line.words.text.push_str(&tag),
             Event::InlineHtml(tag) => line.html(&tag, false),
             Event::SoftBreak => line.words.text.push(' '),
             Event::HardBreak => line.words.text.push('\n'),
@@ -298,6 +354,7 @@ impl<'a> Reader<'a> {
             links: self.links,
             footnote: None,
             is_in_link: self.is_in_link,
+            keeps_html: self.keeps_html,
         };
         while let Some((event, place)) = inner.events.next() {
             inner.read(event, place, line);
@@ -508,7 +565,7 @@ mod tests {
     #[test]
     fn a_table_may_follow_a_line_of_text_and_every_row_has_all_cells() {
         let text = "合计如下：\n| 名称 | 数量 |\n| --- | ---: |\n| **梨** | 7 |\n| 苹果 |";
-        let [Block::Paragraph(words), Block::Table { head, rows }] = &blocks(text)[..] else {
+        let [Block::Paragraph(words), Block::Table { head, rows, .. }] = &blocks(text)[..] else {
             panic!("{:?}", blocks(text));
         };
         assert_eq!(words.text, "合计如下：");

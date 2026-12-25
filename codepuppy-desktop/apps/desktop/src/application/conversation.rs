@@ -31,6 +31,7 @@ use crate::composition::engine::{EngineDemand, EngineHold};
 use crate::shell::DropTarget;
 use crate::windows::PageTextField;
 
+mod comments;
 mod composer;
 mod files;
 mod inspect;
@@ -84,8 +85,8 @@ pub(crate) struct ConversationWindow {
     choosing_tier: bool,
     /// What the window searches the past chats for; `None` while their list is closed.
     chat_search: Option<String>,
-    /// The tool cards this window opened or folded against what the settings say.
-    turned_cards: BTreeSet<PartId>,
+    /// The tool cards this window opened.
+    opened_cards: BTreeSet<PartId>,
     /// The list over the composer.
     list: ComposerList,
     /// The user wants to choose files for this chat in the dialog of the system.
@@ -119,7 +120,7 @@ impl WindowPart for ConversationWindow {
         put_back(&mut self.attachment_input, left.attachment_input);
         self.choosing_tier |= left.choosing_tier;
         self.chat_search = self.chat_search.take().or(left.chat_search);
-        self.turned_cards.extend(left.turned_cards);
+        self.opened_cards.extend(left.opened_cards);
         self.list.take_back(left.list);
         self.chooses_files = self.chooses_files.take().or(left.chooses_files);
         self.context_of = self.context_of.take().or(left.context_of);
@@ -158,8 +159,6 @@ pub(super) enum ConversationEffect {
     GiveUp(WindowId),
     /// The session domain has work for the engine that no press waits for.
     Drain,
-    /// `text` belongs to the draft of `key` again, unless something was typed there since.
-    GiveBack { key: DraftKey, text: String },
     /// A message of the chat `key` was refused, and its draft holds another one by now.
     Refused { key: DraftKey, error: HostError },
     /// What an earlier run kept of what was typed and not sent.
@@ -438,11 +437,6 @@ impl HostCore {
             ConversationEffect::Admitted => self.prompt_admitted(),
             ConversationEffect::GiveUp(window) => self.give_up_unconfirmed(window),
             ConversationEffect::Drain => drop(self.drain_session_effects(None)),
-            ConversationEffect::GiveBack { key, text } => {
-                if self.message_written(&key).is_empty() {
-                    self.write_draft(key, text)?;
-                }
-            }
             ConversationEffect::Refused { key, error } => self.tell_of_send(key, error),
             ConversationEffect::UnsentRead(texts) => self.unsent_texts_read(texts),
             ConversationEffect::LookForFiles(window) => {
@@ -817,10 +811,13 @@ impl HostCore {
         taken
     }
 
-    /// Whether the chat of `window` has anything to send: a text or a file.
+    /// Whether the chat of `window` has anything to send: a text, a file or a comment.
     pub(super) fn has_a_draft(&self, window: WindowId) -> bool {
-        let draft = self.draft_key(window).and_then(|key| self.conversation.snapshot().drafts.get(&key));
-        draft.is_some_and(|draft| !draft.text.trim().is_empty() || !draft.attachments.is_empty())
+        let Some(key) = self.draft_key(window) else { return false };
+        let snapshot = self.conversation.snapshot();
+        let is_written =
+            |draft: &codepuppy_session::Draft| !draft.text.trim().is_empty() || !draft.attachments.is_empty();
+        snapshot.drafts.get(&key).is_some_and(is_written) || !snapshot.comments_of(&key).is_empty()
     }
 
     /// The chat `window` wants to choose files for, once for every press.
@@ -966,21 +963,13 @@ impl HostCore {
         self.start_engine_for(window, owner, "conversation.open", Wanted::History(session.clone()))
     }
 
-    pub(super) fn conversation_props(
-        &self,
-        window: WindowId,
-        state: &WindowState,
-        settings: &SettingsSnapshot,
-    ) -> feature_conversation::ViewProps {
+    pub(super) fn conversation_props(&self, window: WindowId, state: &WindowState) -> feature_conversation::ViewProps {
         let (key, part) = (self.draft_key(window), state.parts.conversation());
         let session = state.chat.as_ref().and_then(|chat| chat.session.as_ref());
         let approval = self.approvals.view().shown_in(state);
         let snapshot = self.conversation.snapshot();
-        // The committed preference: an edit applies once it landed.
-        let general = ui_value(settings).general;
-        let show_reasoning = general.show_reasoning_summaries;
         let preedit = part.preedit(key.as_ref()).map(str::to_owned);
-        let mut props = conversation_binding::props(snapshot, key.as_ref(), approval, preedit, show_reasoning);
+        let mut props = conversation_binding::props(snapshot, key.as_ref(), approval, preedit);
         match self.waiting_send(window) {
             Some(true) => props.submission = feature_conversation::SubmissionState::Follows,
             Some(false) => props.submission = feature_conversation::SubmissionState::Held,
@@ -1014,6 +1003,7 @@ impl HostCore {
             checkpoint.detail = discards.map(|discards| catalog.discarded_messages(discards));
         }
         props.attachment_input.clone_from(&part.attachment_input);
+        props.comments = self.comment_chips(key.as_ref());
         self.show_record(window, &mut props);
         props.offers = self.open_offers(window).map(|open| {
             let tier = props.tier.unwrap_or_default();
@@ -1027,12 +1017,7 @@ impl HostCore {
         // Where this window scrolled in this session: it outlives a switch to another page.
         if let Some(session) = session {
             let viewport = ViewportKey { window, session: session.clone() };
-            let folds = conversation_binding::ToolCardFolds {
-                shell_expanded: general.shell_tool_parts_expanded,
-                edit_expanded: general.edit_tool_parts_expanded,
-                turned: &part.turned_cards,
-            };
-            conversation_binding::show_rows(&mut props, snapshot, &viewport, folds);
+            conversation_binding::show_rows(&mut props, snapshot, &viewport, &part.opened_cards);
         }
         props
     }
@@ -1232,7 +1217,7 @@ impl DesktopHost {
         let (scroll, action) = {
             let core = self.core.borrow();
             let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-            let mut props = core.conversation_props(window, state, &core.settings.shared_snapshot());
+            let mut props = core.conversation_props(window, state);
             if state.presented.is_some() {
                 // The press was made on the list as it was drawn.
                 props.chats = state.pressed(|drawn| drawn.chats.as_ref()).cloned();
@@ -1256,7 +1241,7 @@ impl DesktopHost {
         let mut core = self.core.borrow_mut();
         let session = core.chat_session(window).ok_or(HostError::NoChatSession)?;
         let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-        let page = core.conversation_props(window, state, &core.settings.shared_snapshot());
+        let page = core.conversation_props(window, state);
         let anchor = conversation_binding::anchor_after(&page, core.conversation.snapshot(), &session, scroll);
         let viewport = ViewportKey { window, session };
         core.conversation.session.apply(codepuppy_session::Command::SetScrollAnchor { viewport, anchor })?;
@@ -1326,6 +1311,10 @@ impl DesktopHost {
             ConversationAction::EditMessage(message) => return self.edit_message(window, &message),
             ConversationAction::UndoEdit => return self.undo_edit(window),
             ConversationAction::OpenPreview(resource) => return self.open_preview(window, resource),
+            ConversationAction::OpenBlock { info, source } => {
+                let mut core = self.core.borrow_mut();
+                return core.open_answer_block(window, info, &source);
+            }
             ConversationAction::OpenLink(link) => return self.core.borrow_mut().follow_link(window, &link),
             // A press queues the decision; its policy rule, journal and reply are written off the
             // frame and the card leaves at once.
@@ -1352,6 +1341,11 @@ impl DesktopHost {
             ConversationAction::ExportJson => return self.core.borrow_mut().export_chat(window, RecordFormat::Json),
             ConversationAction::RemoveAttachment(index) => {
                 return self.core.borrow_mut().remove_attachment(window, index);
+            }
+            ConversationAction::ShowComment(id) => return self.show_comment(window, id),
+            ConversationAction::RemoveComment(id) => {
+                self.core.borrow_mut().remove_comment(window, id);
+                return Ok(());
             }
             ConversationAction::ToggleTiers => {
                 let mut core = self.core.borrow_mut();
@@ -1391,8 +1385,8 @@ impl DesktopHost {
                 let mut core = self.core.borrow_mut();
                 let mut own = core.own::<ConversationScope>();
                 let part = own.window(window).ok_or(HostError::UnknownWindow)?;
-                if !part.turned_cards.remove(&card) {
-                    part.turned_cards.insert(card);
+                if !part.opened_cards.remove(&card) {
+                    part.opened_cards.insert(card);
                 }
                 core.windows.redraw(window);
                 return Ok(());

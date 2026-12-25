@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod chats;
+pub mod comments;
 pub mod composer;
 pub mod dock;
 pub mod elicitation;
@@ -36,6 +37,7 @@ use codepuppy_contracts::session::{
 };
 
 pub use chats::{ChatEntry, KnownChat, ListedChat};
+pub use comments::ReviewComment;
 pub use composer::{CallKind, SentCommand, SlashCall, slash_call};
 pub use dock::{CancelQueuedRequest, DockEffect, DockRefusal, InboxEvent, QueuedPrompt, SessionDock};
 pub use elicitation::{Elicitation, ElicitationEdit, ElicitationReply, ElicitationState, ElicitationVerdict};
@@ -128,6 +130,8 @@ pub struct SubmissionRecord {
     typed: Option<u64>,
     /// The user stopped it while it was on its way.
     pub is_stopped: bool,
+    /// The comments on lines that went along.
+    comments: comments::Claim,
 }
 
 impl SubmissionRecord {
@@ -186,6 +190,8 @@ pub struct MovingChat {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
     pub drafts: BTreeMap<DraftKey, Draft>,
+    /// What was written on lines of the changes and goes along with the next message, by the draft of that.
+    comments: BTreeMap<DraftKey, Vec<ReviewComment>>,
     /// What was typed in each chat and is not sent, as it outlives the application.
     pub unsent: UnsentTexts,
     /// Submissions not admitted (on their way, refused or unconfirmed), keyed by message id.

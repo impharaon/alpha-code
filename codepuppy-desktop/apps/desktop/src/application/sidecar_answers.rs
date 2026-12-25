@@ -25,13 +25,13 @@ use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 use codepuppy_engine::managed::write_tool_policy;
 use codepuppy_engine::sidecar_wire::{
     CloudCallReply, CloudCallRequest, HubInstallRefusal, HubInstallReply, HubInstallRequest, JsonDocument,
-    PackageManagerControl, PackageManagerReply, ProjectConfigSections, SkillConsentFailure, SkillConsentReply,
-    SkillConsentRequest, ToolPolicyWriteReply, ToolPolicyWriteRequest, UnfenceReply, UnfenceRequest, VideoAction,
-    VideoUnderstandReply, VideoUnderstandRequest,
+    ProjectConfigSections, SkillConsentFailure, SkillConsentReply, SkillConsentRequest, ToolPolicyWriteReply,
+    ToolPolicyWriteRequest, UnfenceReply, UnfenceRequest, VideoAction, VideoUnderstandReply, VideoUnderstandRequest,
 };
 use codepuppy_engine::{HostReply, SidecarInbound};
 use codepuppy_extensions::supervisor::{CrashReport, TripReason};
 use codepuppy_permissions::unfence::{EngineSessions, UnfenceRefusal};
+use serde_json::{Map, Value};
 
 use super::approval_desk::{SidecarWrites, WriteFence};
 use super::cloud::{EngineCloudCall, EngineVideoAnswer, JobNews};
@@ -213,11 +213,6 @@ pub trait DelegatedAnswers: Send + Sync {
         None
     }
 
-    /// Whether the host runs the package managers of a command, or notes how that command goes.
-    fn package_manager(&self, _engine: &AskingEngine, _request: &PackageManagerControl) -> Option<PackageManagerReply> {
-        None
-    }
-
     /// What the platform makes of a video.
     fn video(&self, _engine: &AskingEngine, _request: &VideoUnderstandRequest) -> Option<VideoUnderstandReply> {
         None
@@ -292,14 +287,6 @@ impl DelegatedAnswers for HostDomains {
         let at = self.clock.now_utc();
         let reply = self.packages(|host| host.skill_consent(command, at))?;
         self.notes.extensions.store(true, Ordering::SeqCst);
-        Some(reply)
-    }
-
-    fn package_manager(&self, _engine: &AskingEngine, request: &PackageManagerControl) -> Option<PackageManagerReply> {
-        let reply = self.packages(|host| host.package_manager(request))?;
-        if matches!(request, PackageManagerControl::Authorize { .. }) {
-            self.notes.extensions.store(true, Ordering::SeqCst);
-        }
         Some(reply)
     }
 
@@ -435,10 +422,18 @@ impl SidecarAnswers {
         self.projects.directories()
     }
 
-    /// Opens the ledger of the packages for an engine that starts before the host needed it. Reads the
-    /// disk, so never on the UI thread.
-    pub fn read_packages(&self, admitted: &AdmittedAnswer) {
-        self.extensions(admitted, |_| ());
+    /// What the user changed about the abilities the engine brings itself, as its configuration says it. Opens
+    /// the ledger of the packages for an engine that starts before the host needed it. Reads the disk, so never
+    /// on the UI thread.
+    pub fn builtin_config(&self, admitted: &AdmittedAnswer) -> Map<String, Value> {
+        self.extensions(admitted, |host| host.builtin().engine_config()).unwrap_or_default()
+    }
+
+    /// Every engine that runs works by the packages as they were with `change`, or none runs.
+    pub fn packages_loaded(&self, admitted: &AdmittedAnswer, change: u64) {
+        if self.extensions(admitted, |host| host.engine_loaded(change)) == Some(true) {
+            self.notes.extensions.store(true, Ordering::SeqCst);
+        }
     }
 
     /// The leave to answer a question that arrives now; `None` while the data root is cleared.
@@ -504,9 +499,6 @@ impl SidecarAnswers {
             SidecarInbound::SkillConsent(request) => {
                 HostReply::SkillConsent(admitted.answering(|| self.delegated.skill_consent(engine, request))?)
             }
-            SidecarInbound::PackageManager(request) => {
-                HostReply::PackageManager(admitted.answering(|| self.delegated.package_manager(engine, request))?)
-            }
             SidecarInbound::VideoUnderstand(request) => {
                 HostReply::VideoUnderstand(admitted.answering(|| self.delegated.video(engine, request))?)
             }
@@ -515,6 +507,7 @@ impl SidecarAnswers {
             | SidecarInbound::Credentials
             | SidecarInbound::Unfence(_)
             | SidecarInbound::NetworkActivity(_)
+            | SidecarInbound::PackageManager(_)
             | SidecarInbound::ToolPolicyWrite(_)
             | SidecarInbound::Ready(_)
             | SidecarInbound::Heartbeat(_)
@@ -522,6 +515,7 @@ impl SidecarAnswers {
             | SidecarInbound::UnattendedAck(_)
             | SidecarInbound::CredentialsUnavailable
             | SidecarInbound::CredentialsPublished(_)
+            | SidecarInbound::Reloaded(_)
             | SidecarInbound::FenceRevised(_)
             | SidecarInbound::FolderReady(_) => return None,
         })
@@ -818,10 +812,6 @@ mod tests {
             self.1.lock().unwrap().push(ANSWERING.get());
             Some(HubInstallReply::ACCEPTED)
         }
-
-        fn package_manager(&self, _: &AskingEngine, request: &PackageManagerControl) -> Option<PackageManagerReply> {
-            matches!(request, PackageManagerControl::Finish { .. }).then_some(PackageManagerReply::NOTED)
-        }
     }
 
     fn install() -> SidecarInbound {
@@ -830,10 +820,6 @@ mod tests {
             "ref": { "kind": "id", "id": "package:video" }, "scope": "all-projects",
         });
         SidecarInbound::HubInstall(serde_json::from_value(request).unwrap())
-    }
-
-    fn package_manager(request: serde_json::Value) -> SidecarInbound {
-        SidecarInbound::PackageManager(serde_json::from_value(request).unwrap())
     }
 
     fn video(action: serde_json::Value) -> SidecarInbound {
@@ -862,16 +848,9 @@ mod tests {
     #[test]
     fn what_belongs_to_another_domain_is_answered_by_it_for_the_data_root_it_was_asked_about() {
         let host = host(&place("delegated"));
-        let finish = package_manager(serde_json::json!({ "op": "finish", "executionID": "x" }));
-        let bind = package_manager(serde_json::json!({ "op": "bind", "executionID": "x", "pid": 7 }));
         let packages = Arc::<Packages>::default();
         let answers = host.sidecar_answers().delegating_to(packages.clone());
         assert_eq!(answers.answer(&engine(), &install()), Some(HostReply::HubInstall(HubInstallReply::ACCEPTED)));
-        assert_eq!(
-            answers.clone().answer(&engine(), &finish),
-            Some(HostReply::PackageManager(PackageManagerReply::NOTED))
-        );
-        assert_eq!(answers.answer(&engine(), &bind), None);
         assert_eq!(*packages.0.lock().unwrap(), ["install_0001 for 3"]);
         answers.gate.shut().data_root_emptied();
         answers.answer(&engine(), &install()).unwrap();
@@ -902,44 +881,6 @@ mod tests {
         answers.gate.shut().data_root_emptied();
         assert_eq!(answers.answer_admitted(&before, &engine(), &video(cut(|_| ()))), None);
         assert_eq!(answers.answer_admitted(&before, &engine(), &install()), None);
-    }
-
-    #[test]
-    fn a_shell_command_keeps_its_fence_and_one_the_user_approved_for_outside_is_named() {
-        let host = host(&place("package-manager"));
-        let answers = host.sidecar_answers();
-        // `PackageManagerAuthorization` of `packages/plugin/src/codepuppy-package-manager.ts`.
-        let authorize = |approved: serde_json::Value| {
-            package_manager(serde_json::json!({ "op": "authorize", "input": {
-                "shellID": "sh_1", "sessionID": "ses_1", "messageID": "msg_1", "callID": "call_1", "fenced": true,
-                "command": "npm install -g typescript", "cwd": "/work/repo", "shell": "/bin/zsh",
-                "approvedCommands": approved,
-            } }))
-        };
-        let answer = |asked: &SidecarInbound| match answers.answer(&engine(), asked) {
-            Some(HostReply::PackageManager(reply)) => reply,
-            other => panic!("{other:?}"),
-        };
-        let shown = || {
-            host.flush_background();
-            host.core.borrow().extensions.view().unserved_shell.clone()
-        };
-        assert_eq!(answer(&authorize(serde_json::json!([]))), PackageManagerReply::UNAVAILABLE);
-        assert_eq!(shown(), None, "nothing was to run outside");
-        let approved = serde_json::json!([["npm", "install", "-g", "typescript"]]);
-        assert_eq!(answer(&authorize(approved)), PackageManagerReply::UNAVAILABLE);
-        assert_eq!(shown().as_deref(), Some("npm install -g typescript"));
-        let window = host.open_window(Surface::Customization).window();
-        host.customization_action(window, CustomizationAction::DismissUnserved).unwrap();
-        assert_eq!(shown(), None, "the user read it");
-        let bind = package_manager(serde_json::json!({ "op": "bind", "executionID": "x", "pid": 7 }));
-        assert_eq!(answer(&bind), PackageManagerReply::UNAVAILABLE, "nothing was handed out to bind to");
-        for ended in [
-            serde_json::json!({ "op": "finish", "executionID": "x" }),
-            serde_json::json!({ "op": "cancel", "executionID": "x", "reason": "timeout" }),
-        ] {
-            assert_eq!(answer(&package_manager(ended)), PackageManagerReply::NOTED);
-        }
     }
 
     #[test]

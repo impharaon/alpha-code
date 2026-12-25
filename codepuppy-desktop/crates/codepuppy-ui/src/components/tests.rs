@@ -14,6 +14,7 @@ mod code;
 mod controls;
 mod fields;
 mod markdown;
+mod markdown_file;
 mod overlays;
 mod patterns;
 mod preview;

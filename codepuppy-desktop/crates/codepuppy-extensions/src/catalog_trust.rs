@@ -743,9 +743,10 @@ impl CatalogTrustState {
         &self,
         signed: &SignedDocument,
         now: UtcTimestamp,
+        policy: DocPolicy,
         verifier: &dyn SignatureVerifierPort,
     ) -> Result<VerifiedTrust, CatalogTrustError> {
-        let committed = self.trust.iter().flat_map(|trust| usable_keys(&trust.document, now, FRESH));
+        let committed = self.trust.iter().flat_map(|trust| usable_keys(&trust.document, now, policy));
         let signer = self
             .roots
             .iter()
@@ -770,8 +771,8 @@ impl CatalogTrustState {
         if document.key_id != signer {
             return Err(CatalogTrustError::SignerMismatch { document: CatalogDocument::Trust });
         }
-        lookup_key(&document, &document.key_id, now, FRESH)?;
-        check_expiry(CatalogDocument::Trust, document.expires_at, now, FRESH)?;
+        lookup_key(&document, &document.key_id, now, policy)?;
+        check_expiry(CatalogDocument::Trust, document.expires_at, now, policy)?;
         let committed = self.trust.as_ref().map(|trust| (trust.document.sequence, trust.signed.digest()));
         check_monotonic(CatalogDocument::Trust, committed, document.sequence, &signed.digest())?;
         Ok(VerifiedTrust { document, signed: signed.clone() })
@@ -782,15 +783,16 @@ impl CatalogTrustState {
         candidate: &CatalogCandidate,
         trust: &VerifiedTrust,
         now: UtcTimestamp,
+        policy: DocPolicy,
         verifier: &dyn SignatureVerifierPort,
     ) -> Result<CatalogSnapshotV1, CatalogTrustError> {
         let snapshot: CatalogSnapshotV1 =
-            verify_routed(&candidate.snapshot, CatalogDocument::Snapshot, &trust.document, now, FRESH, verifier)?;
+            verify_routed(&candidate.snapshot, CatalogDocument::Snapshot, &trust.document, now, policy, verifier)?;
         check_sequence(CatalogDocument::Snapshot, snapshot.sequence)?;
         if snapshot.pins().any(|pin| pin.sequence == 0) {
             return Err(CatalogTrustError::SchemaInvalid { document: CatalogDocument::Snapshot });
         }
-        check_expiry(CatalogDocument::Snapshot, snapshot.expires_at, now, FRESH)?;
+        check_expiry(CatalogDocument::Snapshot, snapshot.expires_at, now, policy)?;
         let committed = self.committed_channel(candidate.channel).and_then(|channel| channel.snapshot);
         check_monotonic(CatalogDocument::Snapshot, committed, snapshot.sequence, &candidate.snapshot.digest())?;
         let trust_digest = trust.signed.digest();
@@ -804,15 +806,16 @@ impl CatalogTrustState {
         trust: &VerifiedTrust,
         snapshot: &CatalogSnapshotV1,
         now: UtcTimestamp,
+        policy: DocPolicy,
         verifier: &dyn SignatureVerifierPort,
     ) -> Result<VerifiedAdvisories, CatalogTrustError> {
         let document: CatalogAdvisoriesV1 =
-            verify_routed(&candidate.advisories, CatalogDocument::Advisories, &trust.document, now, FRESH, verifier)?;
+            verify_routed(&candidate.advisories, CatalogDocument::Advisories, &trust.document, now, policy, verifier)?;
         check_sequence(CatalogDocument::Advisories, document.sequence)?;
         if !advisories_form(&document) {
             return Err(CatalogTrustError::SchemaInvalid { document: CatalogDocument::Advisories });
         }
-        check_expiry(CatalogDocument::Advisories, document.expires_at, now, FRESH)?;
+        check_expiry(CatalogDocument::Advisories, document.expires_at, now, policy)?;
         if !advisories_consistent(&document) {
             return Err(CatalogTrustError::AdvisoriesInconsistent);
         }
@@ -832,10 +835,11 @@ impl CatalogTrustState {
         trust: &VerifiedTrust,
         snapshot: &CatalogSnapshotV1,
         now: UtcTimestamp,
+        policy: DocPolicy,
         verifier: &dyn SignatureVerifierPort,
     ) -> Result<CatalogChannelMetadataV1, CatalogTrustError> {
         let metadata: CatalogChannelMetadataV1 =
-            verify_routed(&candidate.metadata, CatalogDocument::Channel, &trust.document, now, FRESH, verifier)?;
+            verify_routed(&candidate.metadata, CatalogDocument::Channel, &trust.document, now, policy, verifier)?;
         check_sequence(CatalogDocument::Channel, metadata.sequence)?;
         if !target_form(&metadata.target) {
             return Err(CatalogTrustError::SchemaInvalid { document: CatalogDocument::Channel });
@@ -843,7 +847,7 @@ impl CatalogTrustState {
         if metadata.channel != candidate.channel {
             return Err(CatalogTrustError::ChannelMismatch { requested: candidate.channel, found: metadata.channel });
         }
-        check_expiry(CatalogDocument::Channel, metadata.expires_at, now, FRESH)?;
+        check_expiry(CatalogDocument::Channel, metadata.expires_at, now, policy)?;
         let digest = candidate.metadata.digest();
         check_pin(snapshot, candidate.channel, PinnedDocument::Channel, &digest, metadata.sequence)?;
         let committed = self.committed_channel(candidate.channel);
@@ -905,15 +909,16 @@ impl CatalogTrustState {
         &self,
         candidate: &CatalogCandidate,
         now: UtcTimestamp,
+        policy: DocPolicy,
         verifier: &dyn SignatureVerifierPort,
     ) -> Result<VerifiedTrust, CatalogTrustError> {
         match &candidate.trust {
-            Some(signed) => self.verify_trust(signed, now, verifier),
+            Some(signed) => self.verify_trust(signed, now, policy, verifier),
             None => {
                 let committed = self.trust.clone().ok_or(CatalogTrustError::NoTrust)?;
                 // A committed trust anchors new state only while unexpired and self-consistent (R4).
-                lookup_key(&committed.document, &committed.document.key_id, now, FRESH)?;
-                check_expiry(CatalogDocument::Trust, committed.document.expires_at, now, FRESH)?;
+                lookup_key(&committed.document, &committed.document.key_id, now, policy)?;
+                check_expiry(CatalogDocument::Trust, committed.document.expires_at, now, policy)?;
                 Ok(committed)
             }
         }
@@ -927,10 +932,10 @@ impl CatalogTrustState {
         verifier: &dyn SignatureVerifierPort,
     ) -> Result<CoherentCatalogSet, CatalogTrustError> {
         let now = clock.now_utc();
-        let trust = self.effective_trust(candidate, now, verifier)?;
-        let snapshot = self.verify_snapshot(candidate, &trust, now, verifier)?;
-        self.verify_advisories(candidate, &trust, &snapshot, now, verifier)?;
-        self.coherent_set(candidate, &trust, snapshot, now, verifier)
+        let trust = self.effective_trust(candidate, now, FRESH, verifier)?;
+        let snapshot = self.verify_snapshot(candidate, &trust, now, FRESH, verifier)?;
+        self.verify_advisories(candidate, &trust, &snapshot, now, FRESH, verifier)?;
+        self.coherent_set(candidate, &trust, snapshot, now, FRESH, verifier)
     }
 
     /// Where the signed channel document says the payload of `candidate` is, once every document
@@ -943,10 +948,10 @@ impl CatalogTrustState {
         verifier: &dyn SignatureVerifierPort,
     ) -> Result<ChannelTargetV1, CatalogTrustError> {
         let now = clock.now_utc();
-        let trust = self.effective_trust(candidate, now, verifier)?;
-        let snapshot = self.verify_snapshot(candidate, &trust, now, verifier)?;
-        self.verify_advisories(candidate, &trust, &snapshot, now, verifier)?;
-        Ok(self.verify_metadata(candidate, &trust, &snapshot, now, verifier)?.target)
+        let trust = self.effective_trust(candidate, now, FRESH, verifier)?;
+        let snapshot = self.verify_snapshot(candidate, &trust, now, FRESH, verifier)?;
+        self.verify_advisories(candidate, &trust, &snapshot, now, FRESH, verifier)?;
+        Ok(self.verify_metadata(candidate, &trust, &snapshot, now, FRESH, verifier)?.target)
     }
 
     fn coherent_set(
@@ -955,10 +960,11 @@ impl CatalogTrustState {
         trust: &VerifiedTrust,
         snapshot: CatalogSnapshotV1,
         now: UtcTimestamp,
+        policy: DocPolicy,
         verifier: &dyn SignatureVerifierPort,
     ) -> Result<CoherentCatalogSet, CatalogTrustError> {
-        let metadata = self.verify_metadata(candidate, trust, &snapshot, now, verifier)?;
-        Self::verify_payload(&candidate.payload, &metadata.target, &trust.document, now, FRESH, verifier)?;
+        let metadata = self.verify_metadata(candidate, trust, &snapshot, now, policy, verifier)?;
+        Self::verify_payload(&candidate.payload, &metadata.target, &trust.document, now, policy, verifier)?;
         Ok(CoherentCatalogSet {
             channel: candidate.channel,
             snapshot,
@@ -981,24 +987,46 @@ impl CatalogTrustState {
         store: &dyn CatalogStorePort,
     ) -> Result<CoherentCatalogSet, CatalogTrustError> {
         let now = clock.now_utc();
-        let trust = self.effective_trust(candidate, now, verifier)?;
+        let trust = self.effective_trust(candidate, now, FRESH, verifier)?;
         if candidate.trust.is_some() && self.trust.as_ref() != Some(&trust) {
             persist(store.persist_trust(&trust.signed), PersistStage::Trust)?;
             self.trust = Some(trust.clone());
         }
-        let snapshot = self.verify_snapshot(candidate, &trust, now, verifier)?;
-        let advisories = self.verify_advisories(candidate, &trust, &snapshot, now, verifier)?;
+        let snapshot = self.verify_snapshot(candidate, &trust, now, FRESH, verifier)?;
+        let advisories = self.verify_advisories(candidate, &trust, &snapshot, now, FRESH, verifier)?;
         if self.advisories.as_ref() != Some(&advisories) {
             // Never serve content newer than an unpersisted deny-list: persist, then commit.
             persist(store.persist_advisories(&advisories.signed), PersistStage::Advisories)?;
             self.advisories = Some(advisories.clone());
         }
-        let set = self.coherent_set(candidate, &trust, snapshot, now, verifier)?;
+        let set = self.coherent_set(candidate, &trust, snapshot, now, FRESH, verifier)?;
         persist(store.persist_coherent_set(&set), PersistStage::CoherentSet)?;
-        let entry = self.channels.entry(channel_key(candidate.channel)).or_default();
+        self.commit(&set);
+        Ok(set)
+    }
+
+    fn commit(&mut self, set: &CoherentCatalogSet) {
+        let entry = self.channels.entry(channel_key(set.channel)).or_default();
         entry.snapshot = Some((set.snapshot.sequence, set.snapshot_signed.digest()));
         entry.metadata = Some((set.metadata.sequence, set.metadata_signed.digest()));
         entry.last_known_good = Some(set.clone());
+    }
+
+    /// Takes up a publication that was verified and kept before, or came with the app: every signature, pin
+    /// and revocation holds as for a fetched one, and only the expiry and the windows of the keys do not count.
+    /// It is all of it or nothing, and nothing is written.
+    pub fn restore(
+        &mut self,
+        kept: &CatalogCandidate,
+        now: UtcTimestamp,
+        verifier: &dyn SignatureVerifierPort,
+    ) -> Result<CoherentCatalogSet, CatalogTrustError> {
+        let trust = self.effective_trust(kept, now, CACHED, verifier)?;
+        let snapshot = self.verify_snapshot(kept, &trust, now, CACHED, verifier)?;
+        let advisories = self.verify_advisories(kept, &trust, &snapshot, now, CACHED, verifier)?;
+        let set = self.coherent_set(kept, &trust, snapshot, now, CACHED, verifier)?;
+        (self.trust, self.advisories) = (Some(trust), Some(advisories));
+        self.commit(&set);
         Ok(set)
     }
 

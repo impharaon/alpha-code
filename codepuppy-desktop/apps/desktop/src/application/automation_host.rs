@@ -15,27 +15,30 @@
 //! [`ScheduleWatch`] is what the schedule's poll remembers. The poll reads the published copy of the
 //! state and never the host itself, which a worker may be holding while it talks to the engine.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use codepuppy_automation::{
     AUTOMATIC_AGENT, AutomationContext, AutomationEnginePort, AutomationService, AutomationStoragePort, AutomationTask,
-    BeginOutcome, DomainError, DueWork, EngineRefusal, LinkedCloudJob, RecoveredRun, RunPhase, RunRecord, ScheduleSpec,
-    Snapshot, StageRequest, StagedProbe, TaskEdit, TurnOutcome, UnattendedRun, UnattendedRunsPort,
+    BeginOutcome, DomainError, DueWork, EndedRun, EngineRefusal, LinkedCloudJob, LocalZone, Question, RecoveredRun,
+    RunFailureReason, RunPhase, RunRecord, Snapshot, StageRequest, StagedProbe, TaskEdit, TaskOptions, TurnOutcome,
+    UnattendedRun, UnattendedRunsPort,
 };
 use codepuppy_contracts::entities::{
-    AutomationId, AutomationRunId, CanonicalDirectory, CloudJobId, PreviewResourceRef, SessionId, StagedPromptRef,
-    WindowId,
+    AccountEpoch, AutomationId, AutomationRunId, CanonicalDirectory, CloudJobId, PreviewResourceRef, SessionId,
+    StagedPromptRef,
 };
 use codepuppy_contracts::ports::{ClockPort, IdMintPort, MonotonicInstant};
+use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_contracts::primitives::{AmbiguousCause, LeaseGeneration, LeaseOwner, MutationFailure};
 use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason, RuntimeState};
+use codepuppy_contracts::system::SystemFailure;
 use codepuppy_engine::UnattendedDelivery;
 use codepuppy_engine::sidecar_wire::UnattendedSession;
 use codepuppy_platform::{RootOwnership, WakeDetector};
-use feature_automation::TaskField;
 
+use super::automation_wakes::WakePlan;
 use crate::composition::engine::{EngineDemand, EngineRuntimePorts, HeldEngine, LazyEngine, ProjectOpened};
 use crate::composition::local::FENCE_REVISION;
 use crate::runtime::{IdleBlocker, ResourceKey};
@@ -47,62 +50,11 @@ pub(crate) const FOLLOW_EVERY: Duration = Duration::from_secs(5);
 pub(crate) const RETRY_AFTER: Duration = Duration::from_secs(30);
 /// How often the cloud is asked about the jobs a run waits for.
 pub(crate) const CLOUD_EVERY: Duration = Duration::from_secs(15);
+/// How often the time zone of the computer is read while a time of the day has to come: whoever travels finds
+/// nine o'clock where the clock on the wall has it.
+pub(crate) const ZONE_EVERY: Duration = Duration::from_secs(600);
 /// How long an engine may take to say that it knows which runs nobody attends.
 const UNATTENDED_WITHIN: Duration = Duration::from_secs(10);
-
-/// The schedules a new automation can be made with: every hour, every day and every week from the
-/// moment it is made. They need no time zone, which the host does not know.
-pub(crate) const NEW_SCHEDULES: [ScheduleSpec; 3] = [
-    ScheduleSpec::Interval { every_minutes: 60 },
-    ScheduleSpec::Interval { every_minutes: 24 * 60 },
-    ScheduleSpec::Interval { every_minutes: 7 * 24 * 60 },
-];
-
-/// The automation a window is about to make.
-pub struct NewAutomation {
-    /// What it is told to do: what was typed for it, or the message of the window's chat while
-    /// nothing was.
-    pub(crate) typed: String,
-    pub(crate) message: String,
-    /// Index of its schedule in [`NEW_SCHEDULES`].
-    pub(crate) schedule: usize,
-}
-
-/// A change of an automation a window writes and has not saved.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TaskDraft {
-    pub(crate) id: AutomationId,
-    pub(crate) name: String,
-    pub(crate) prompt: String,
-    /// Which of the two the page's text field holds now.
-    pub(crate) field: TaskField,
-    /// The schedules on offer: the one it has, then those of a new automation.
-    pub(crate) schedules: Vec<ScheduleSpec>,
-    /// Index of the chosen one.
-    pub(crate) schedule: usize,
-    /// What the text field held for a new automation, given back when the change is done.
-    pub(crate) set_aside: String,
-}
-
-impl TaskDraft {
-    fn of(task: &AutomationTask, set_aside: String) -> Self {
-        let mut schedules = NEW_SCHEDULES.to_vec();
-        let schedule = schedules.iter().position(|offered| *offered == task.schedule).unwrap_or_else(|| {
-            schedules.insert(0, task.schedule);
-            0
-        });
-        let (id, name, prompt) = (task.id.clone(), task.name.clone(), task.prompt.clone());
-        Self { id, name, prompt, field: TaskField::Instructions, schedules, schedule, set_aside }
-    }
-
-    /// The text the page's field stands for.
-    pub(crate) fn text(&mut self) -> &mut String {
-        match self.field {
-            TaskField::Name => &mut self.name,
-            TaskField::Instructions => &mut self.prompt,
-        }
-    }
-}
 
 /// Why an automation action did not take effect.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -163,9 +115,16 @@ struct UnattendedList<'a> {
     on_demand: Option<&'a Arc<LazyEngine>>,
     demand: EngineDemand,
     told: &'a ToldLast,
+    /// What the desktop itself asks a model, beside the runs of the ledger.
+    questions: &'a [UnattendedRun],
 }
 
 impl UnattendedList<'_> {
+    /// `runs` and the questions: nobody attends those either.
+    fn with_questions(&self, runs: &[UnattendedRun]) -> Vec<UnattendedRun> {
+        runs.iter().chain(self.questions).cloned().collect()
+    }
+
     /// From here on no window hears of `runs`, and of every other session as ever.
     fn keep_from_windows(&self, runs: &[UnattendedRun]) {
         if let Some(engine) = self.on_demand {
@@ -265,18 +224,20 @@ impl UnattendedRunsPort for UnattendedList<'_> {
     }
 
     fn confirm(&self, runs: &[UnattendedRun]) -> Option<Box<dyn AutomationEnginePort + '_>> {
-        self.keep_from_windows(runs);
+        let runs = self.with_questions(runs);
+        self.keep_from_windows(&runs);
         if let Some(on_demand) = self.on_demand {
-            self.on_confirmed(on_demand, runs, |_| ())?;
+            self.on_confirmed(on_demand, &runs, |_| ())?;
         }
         // It may have been taken back just now, or from the engine a run was sent to and has not begun on.
         if !self.takes_runs() {
             return None;
         }
-        Some(Box::new(ConfirmedEngine { list: self, runs: runs.to_vec() }))
+        Some(Box::new(ConfirmedEngine { list: self, runs }))
     }
 
     fn tell(&self, runs: &[UnattendedRun]) {
+        let runs = &self.with_questions(runs);
         self.keep_from_windows(runs);
         let Some(engine) = self.on_demand else { return };
         let purpose = self.demand.purpose;
@@ -311,6 +272,18 @@ impl AutomationEnginePort for ConfirmedEngine<'_> {
             staged
         });
         staged.unwrap_or_else(|| Err(unanswered()))
+    }
+
+    fn ask(&self, question: &Question) -> Result<(), MutationFailure<EngineRefusal>> {
+        let Some(engine) = self.list.on_demand else { return self.list.engine.ask(question) };
+        let asked = self.list.on_confirmed(engine, &self.runs, |ports| {
+            let asked = ports.automation.ask(question);
+            if !matches!(asked, Err(MutationFailure::Definite { .. })) {
+                engine.turn_started_in(&question.staged.session_id, ports.generation);
+            }
+            asked
+        });
+        asked.unwrap_or_else(|| Err(unanswered()))
     }
 
     fn steer(&self, staged: &StagedPromptRef) -> Result<(), MutationFailure<EngineRefusal>> {
@@ -351,6 +324,21 @@ struct Watched {
     asking: bool,
     /// When it was last asked.
     asked: Option<MonotonicInstant>,
+    /// When the time zone was last read.
+    zone_read: Option<MonotonicInstant>,
+    /// Since when a run is due that cannot ask for an engine yet, or when it was last put on record that it
+    /// does not start.
+    waits: Option<MonotonicInstant>,
+    /// The system is being asked to start the application when something is due.
+    registering: bool,
+    /// What it was last asked for, and what it said.
+    registered: Option<(Arc<WakePlan>, Result<(), SystemFailure>)>,
+    /// Runs that ended and that the user has not been told of.
+    ended: Vec<EndedRun>,
+    /// The cloud is being asked how it keeps the automations.
+    looking: bool,
+    /// When it was last asked, and for which account.
+    looked: Option<(AccountEpoch, MonotonicInstant)>,
 }
 
 impl ScheduleWatch {
@@ -362,6 +350,8 @@ impl ScheduleWatch {
 /// What a turn of the schedule needs the engine for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ScheduleNeed {
+    /// Only a look at the time zone.
+    Zone,
     /// Nothing: slots have passed that start no run.
     Ledger,
     /// Unfinished runs are looked up.
@@ -379,6 +369,22 @@ impl ScheduleTurn {
     /// The turn failed: a due slot stays due and is tried again after [`RETRY_AFTER`].
     pub(crate) fn failed(&self, at: MonotonicInstant) {
         self.0.watched().failed = Some(at);
+    }
+
+    /// The run that is due waits for what an engine needs to know. Whether it has for so long that whoever
+    /// looks should read of it.
+    pub(crate) fn waits(&self, at: MonotonicInstant) -> bool {
+        let mut watched = self.0.watched();
+        let is_long = rested(at, Some(*watched.waits.get_or_insert(at)), RETRY_AFTER);
+        if is_long {
+            watched.waits = Some(at);
+        }
+        is_long
+    }
+
+    /// It has all that and asks for its engine.
+    pub(crate) fn asks(&self) {
+        self.0.watched().waits = None;
     }
 }
 
@@ -398,6 +404,35 @@ impl Drop for CloudTurn {
     }
 }
 
+/// One look at how the cloud keeps the automations, on its way. The next one waits until this is dropped.
+pub(crate) struct ScheduleLook(Arc<ScheduleWatch>);
+
+impl Drop for ScheduleLook {
+    fn drop(&mut self) {
+        self.0.watched().looking = false;
+    }
+}
+
+/// The system on its way to be told when to start the application. The next plan waits until this is dropped.
+pub(crate) struct WakeTurn {
+    pub(crate) plan: Arc<WakePlan>,
+    watch: Arc<ScheduleWatch>,
+}
+
+impl WakeTurn {
+    /// The system answered. A refusal stands until there is another plan or another start: whoever turned
+    /// the jobs off in the settings of the system is not asked again and again.
+    pub(crate) fn answered(&self, said: Result<(), SystemFailure>) {
+        self.watch.watched().registered = Some((Arc::clone(&self.plan), said));
+    }
+}
+
+impl Drop for WakeTurn {
+    fn drop(&mut self) {
+        self.watch.watched().registering = false;
+    }
+}
+
 /// Whether `pause` is over since then.
 fn rested(now: MonotonicInstant, since: Option<MonotonicInstant>, pause: Duration) -> bool {
     since.is_none_or(|since| u128::from(now.saturating_elapsed_since(since)) >= pause.as_nanos())
@@ -414,9 +449,15 @@ pub struct AutomationHost {
     /// The engine behind it when it starts on demand.
     on_demand: Option<Arc<LazyEngine>>,
     told: ToldLast,
+    /// What the desktop itself asks a model now.
+    questions: Vec<UnattendedRun>,
     recovered: Vec<RecoveredRun>,
+    /// The clock on the wall, as it was read last.
+    zone: LocalZone,
+    /// When the application has to be there; `None` while the ledger was not read or cannot be: nobody knows
+    /// then what is due.
+    wakes: Option<Arc<WakePlan>>,
     watch: Arc<ScheduleWatch>,
-    writing: WindowsWriting,
 }
 
 /// What a scheduled run needs its engine for.
@@ -424,26 +465,30 @@ const SCHEDULED: EngineDemand = EngineDemand::automation(ActivationPolicy::OnSch
 /// What a run the user starts needs it for.
 const BY_HAND: EngineDemand = EngineDemand::automation(ActivationPolicy::OnDemand, ActivationReason::UserAction);
 
-/// What a window writes on the automations page.
-#[derive(Debug, Default)]
-struct Writing {
-    /// The schedule of the automation it is about to make, as an index into [`NEW_SCHEDULES`].
-    schedule: usize,
-    change: Option<TaskDraft>,
-}
-
-/// What each window writes. Every copy of the state shares it.
-type WindowsWriting = Arc<Mutex<BTreeMap<WindowId, Writing>>>;
-
 /// A copy of the automation state for reading: pages and snapshots read it while a change may be
 /// running on the host's background worker, so drawing never waits for the ledger.
 #[derive(Clone, Debug)]
 pub struct AutomationView {
     service: Result<AutomationService, DomainError>,
+    questions: Vec<StagedPromptRef>,
     is_read: bool,
     recovered: Vec<RecoveredRun>,
+    zone: LocalZone,
+    wakes: Option<Arc<WakePlan>>,
     watch: Arc<ScheduleWatch>,
-    writing: WindowsWriting,
+}
+
+/// What became of a question to a model.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Answer {
+    Said(String),
+    /// Its provider ended the turn because of what it is about.
+    Blocked,
+    Failed,
+    /// The model is at it.
+    Pending,
+    /// Nobody can tell.
+    Unheard,
 }
 
 impl AutomationHost {
@@ -474,9 +519,11 @@ impl AutomationHost {
             engine,
             on_demand,
             told: ToldLast::default(),
+            questions: Vec::new(),
             recovered: Vec::new(),
+            zone: LocalZone::default(),
+            wakes: None,
             watch: Arc::default(),
-            writing: Arc::default(),
         }
     }
 
@@ -485,36 +532,51 @@ impl AutomationHost {
     pub(crate) fn restore(&mut self, ids: &dyn IdMintPort, clock: &dyn ClockPort) {
         self.service = AutomationService::load(self.storage.as_ref());
         self.is_read = true;
-        if let (Ok(service), Some(engine)) = (self.service.as_mut(), self.engine.as_ref()) {
-            let (engine, storage) = (engine.as_ref(), self.storage.as_ref());
-            let on_demand = self.on_demand.as_ref();
-            let unattended = UnattendedList { engine, on_demand, demand: SCHEDULED, told: &self.told };
-            let ctx = AutomationContext { engine, unattended: &unattended, storage, ids, clock };
-            self.recovered = service.recover_on_startup(&ctx);
-        }
+        self.zone = LocalZone::default();
+        let recovers = self.engine.is_some();
+        let recovered = self.with(false, ids, clock, |service, ctx| {
+            Ok(if recovers { service.recover_on_startup(ctx) } else { Vec::new() })
+        });
+        self.recovered = recovered.unwrap_or_default();
+        self.plan_wakes();
     }
 
-    /// Whether an automation is switched on, so the schedule has something to run.
+    /// Works out when the application has to be there, after the automations or the clock on the wall
+    /// changed.
+    fn plan_wakes(&mut self) {
+        self.wakes = self.service.as_ref().ok().map(|service| Arc::new(WakePlan::of(service.tasks(), &self.zone)));
+    }
+
+    /// Reads the time zone of the computer. In another one, what has a time of the day moves with it.
+    pub(crate) fn read_zone(&mut self, ids: &dyn IdMintPort, clock: &dyn ClockPort) -> Result<(), AutomationError> {
+        self.with(false, ids, clock, |_, _| Ok(()))
+    }
+
+    /// Whether an automation is switched on that is started here, so the schedule has something to run.
     pub(crate) fn has_enabled_schedule(&self) -> bool {
-        self.service.as_ref().is_ok_and(|service| service.snapshot().tasks.iter().any(|task| task.enabled))
+        let is_ours = |service: &AutomationService, task: &AutomationTask| service.cloud_place(&task.id).is_none();
+        self.service.as_ref().is_ok_and(|service| service.tasks().any(|task| task.enabled && is_ours(service, task)))
     }
 
     /// Reads the ledger again after the data root was emptied: whatever it holds now is the state,
-    /// and nothing is written. No change of an automation that was there before survives.
+    /// and nothing is written.
     pub fn reload(&mut self) {
         self.service = AutomationService::load(self.storage.as_ref());
-        self.writing.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        self.is_read = true;
         self.recovered.clear();
+        self.plan_wakes();
     }
 
     /// A copy of the current state for readers.
     pub fn view(&self) -> AutomationView {
         AutomationView {
             service: self.service.clone(),
+            questions: self.questions.iter().map(|question| question.staged.clone()).collect(),
             is_read: self.is_read,
             recovered: self.recovered.clone(),
+            zone: self.zone.clone(),
+            wakes: self.wakes.clone(),
             watch: Arc::clone(&self.watch),
-            writing: Arc::clone(&self.writing),
         }
     }
 
@@ -531,6 +593,16 @@ impl AutomationHost {
         self.service.as_ref().ok().and_then(|service| service.run(run).cloned())
     }
 
+    /// Changes what the ledger says, which needs no engine.
+    pub(crate) fn in_ledger<T>(
+        &mut self,
+        ids: &dyn IdMintPort,
+        clock: &dyn ClockPort,
+        act: impl FnOnce(&mut AutomationService, &AutomationContext<'_>) -> Result<T, DomainError>,
+    ) -> Result<T, AutomationError> {
+        self.with(false, ids, clock, act)
+    }
+
     fn with<T>(
         &mut self,
         needs_engine: bool,
@@ -545,9 +617,23 @@ impl AutomationHost {
             None => &NoEngine,
         };
         let on_demand = self.on_demand.as_ref();
-        let unattended = UnattendedList { engine, on_demand, demand: SCHEDULED, told: &self.told };
-        let ctx = AutomationContext { engine, unattended: &unattended, storage: self.storage.as_ref(), ids, clock };
-        Ok(act(service, &ctx)?)
+        let (told, questions) = (&self.told, self.questions.as_slice());
+        let unattended = UnattendedList { engine, on_demand, demand: SCHEDULED, told, questions };
+        let zone = LocalZone::read(clock);
+        self.watch.watched().zone_read = Some(clock.monotonic());
+        let storage = self.storage.as_ref();
+        let ctx = AutomationContext { engine, unattended: &unattended, storage, ids, clock, zone: &zone };
+        if zone != self.zone {
+            service.moved_to_zone(&ctx);
+        }
+        let done = act(service, &ctx);
+        self.zone = zone;
+        self.watch.watched().ended.extend(service.take_ended());
+        // Of a ledger nobody read yet nobody knows what is due.
+        if self.is_read {
+            self.plan_wakes();
+        }
+        Ok(done?)
     }
 
     /// Adds or replaces a task. One that is replaced stays in its project.
@@ -560,15 +646,27 @@ impl AutomationHost {
         self.with(false, ids, clock, |service, ctx| service.upsert_task(task, ctx))
     }
 
-    /// Adds a task whose runs work in `project`; `None` for the engine's own folder.
+    /// Adds a task whose runs work in `project`, `None` for the engine's own folder, and are handled as
+    /// `options` say.
     pub(crate) fn create(
         &mut self,
         task: AutomationTask,
         project: Option<CanonicalDirectory>,
+        options: TaskOptions,
         ids: &dyn IdMintPort,
         clock: &dyn ClockPort,
     ) -> Result<(), AutomationError> {
-        self.with(false, ids, clock, |service, ctx| service.upsert_task_in(task, project, ctx))
+        self.with(false, ids, clock, |service, ctx| service.upsert_task_in(task, project, options, ctx))
+    }
+
+    /// Pauses all tasks or lets them go on.
+    pub(crate) fn set_paused(
+        &mut self,
+        paused: bool,
+        ids: &dyn IdMintPort,
+        clock: &dyn ClockPort,
+    ) -> Result<(), AutomationError> {
+        self.with(false, ids, clock, |service, ctx| service.set_paused(paused, ctx))
     }
 
     pub fn set_enabled(
@@ -589,17 +687,89 @@ impl AutomationHost {
         ids: &dyn IdMintPort,
         clock: &dyn ClockPort,
     ) -> Result<BeginOutcome, AutomationError> {
-        let Some(on_demand) = self.on_demand.clone() else {
-            return self.with(true, ids, clock, |service, ctx| service.run_now(id, ctx));
-        };
-        let by_hand = on_demand.automation(BY_HAND.policy, BY_HAND.reason);
-        let told = Arc::clone(&self.told);
-        let unattended = UnattendedList { engine: &by_hand, on_demand: Some(&on_demand), demand: BY_HAND, told: &told };
-        let begun = self.with(true, ids, clock, |service, ctx| {
-            service.run_now(id, &AutomationContext { engine: &by_hand, unattended: &unattended, ..*ctx })
-        });
+        let begun = self.by_hand(ids, clock, |service, ctx| service.run_now(id, ctx));
         self.close_ended(ids, clock);
         begun
+    }
+
+    /// [`Self::with`] on the engine the user asks for something now.
+    fn by_hand<T>(
+        &mut self,
+        ids: &dyn IdMintPort,
+        clock: &dyn ClockPort,
+        act: impl FnOnce(&mut AutomationService, &AutomationContext<'_>) -> Result<T, DomainError>,
+    ) -> Result<T, AutomationError> {
+        let Some(on_demand) = self.on_demand.clone() else { return self.with(true, ids, clock, act) };
+        let by_hand = on_demand.automation(BY_HAND.policy, BY_HAND.reason);
+        let (told, questions) = (Arc::clone(&self.told), self.questions.clone());
+        let unattended = UnattendedList {
+            engine: &by_hand,
+            on_demand: Some(&on_demand),
+            demand: BY_HAND,
+            told: &told,
+            questions: &questions,
+        };
+        self.with(true, ids, clock, |service, ctx| {
+            act(service, &AutomationContext { engine: &by_hand, unattended: &unattended, ..*ctx })
+        })
+    }
+
+    /// Asks a model `question`. An engine that starts on demand is held by the caller already. One it could
+    /// not be asked leaves nothing behind.
+    pub(crate) fn ask(
+        &mut self,
+        question: &Question,
+        ids: &dyn IdMintPort,
+        clock: &dyn ClockPort,
+    ) -> Result<(), AutomationError> {
+        let Question { staged, workspace_directory, .. } = question.clone();
+        self.questions.push(UnattendedRun { staged, workspace_directory });
+        let asked = self.by_hand(ids, clock, |service, ctx| {
+            let engine = ctx.unattended.confirm(&service.unattended()).ok_or(DomainError::UnattendedUnconfirmed)?;
+            match engine.ask(question) {
+                Err(MutationFailure::Definite { .. }) => Err(DomainError::InvalidState),
+                // Without an answer it is looked up.
+                Ok(()) | Err(MutationFailure::Ambiguous { .. }) => Ok(()),
+            }
+        });
+        if asked.is_err() {
+            self.end_question(&question.staged, ids, clock);
+        }
+        asked
+    }
+
+    /// What became of the question `staged`.
+    pub(crate) fn answer(&self, staged: &StagedPromptRef) -> Answer {
+        let Some(engine) = &self.engine else { return Answer::Failed };
+        match engine.probe(staged) {
+            StagedProbe::Pending { .. } | StagedProbe::Running { .. } => Answer::Pending,
+            StagedProbe::Unreachable { .. } => Answer::Unheard,
+            StagedProbe::Finished { outcome: TurnOutcome::Completed { report }, .. } => {
+                engine.report_text(staged, &report).map_or(Answer::Failed, Answer::Said)
+            }
+            StagedProbe::Finished { outcome: TurnOutcome::BlockedByModeration, .. } => Answer::Blocked,
+            StagedProbe::Absent | StagedProbe::Finished { .. } => Answer::Failed,
+        }
+    }
+
+    /// Ends the question `staged`, answered or not, and takes its session away.
+    pub(crate) fn end_question(&mut self, staged: &StagedPromptRef, ids: &dyn IdMintPort, clock: &dyn ClockPort) {
+        if let Some(engine) = &self.engine {
+            if self.answer(staged) == Answer::Pending {
+                engine.cancel(staged).ok();
+            }
+            // One that stays is on no list either, and what is said in it reaches nobody.
+            let _gone = engine.remove(staged) || engine.remove(staged);
+        }
+        self.questions.retain(|question| question.staged != *staged);
+        if let Some(on_demand) = &self.on_demand {
+            on_demand.work_settled(&staged.session_id);
+        }
+        self.with(false, ids, clock, |service, ctx| {
+            ctx.unattended.tell(&service.unattended());
+            Ok(())
+        })
+        .ok();
     }
 
     /// Changes a task as the user asked. A run it already has goes on.
@@ -638,6 +808,17 @@ impl AutomationHost {
         self.with(true, ids, clock, |service, ctx| Ok(service.follow(abandoned, ctx)))?;
         self.watch.watched().followed = Some(clock.monotonic());
         self.tick(owner, ids, clock).map(|_| ())
+    }
+
+    /// Puts on record that what was due at `at` got no engine because of `reason`. It stays due.
+    pub(crate) fn record_unstarted(
+        &mut self,
+        at: UtcTimestamp,
+        reason: RunFailureReason,
+        ids: &dyn IdMintPort,
+        clock: &dyn ClockPort,
+    ) -> Result<(), AutomationError> {
+        self.with(false, ids, clock, |service, ctx| service.record_unstarted(at, reason, ctx))
     }
 
     /// Records what the cloud reported about a job the run of `session` started.
@@ -749,6 +930,11 @@ impl AutomationHost {
 }
 
 impl AutomationView {
+    /// What the desktop itself asks a model now.
+    pub(crate) fn questions(&self) -> &[StagedPromptRef] {
+        &self.questions
+    }
+
     /// Unfinished runs the start reconciled, with what each became.
     pub fn recovered(&self) -> &[RecoveredRun] {
         &self.recovered
@@ -774,36 +960,9 @@ impl AutomationView {
         self.is_read
     }
 
-    /// The schedule `window` chose for the automation it is about to make; the first one until it did.
-    pub(crate) fn chosen_schedule(&self, window: WindowId) -> usize {
-        self.writing().get(&window).map(|writing| writing.schedule).unwrap_or_default()
-    }
-
-    /// `window` chose the schedule at `index` of [`NEW_SCHEDULES`].
-    pub(crate) fn choose_schedule(&self, window: WindowId, index: usize) {
-        self.writing().entry(window).or_default().schedule = index;
-    }
-
-    fn writing(&self) -> MutexGuard<'_, BTreeMap<WindowId, Writing>> {
-        self.writing.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// `window` starts to change `task`. `typed` is what its text field holds now.
-    pub(crate) fn start_change(&self, window: WindowId, task: &AutomationTask, typed: String) {
-        let mut writing = self.writing();
-        let change = &mut writing.entry(window).or_default().change;
-        let set_aside = change.take().map_or(typed, |earlier| earlier.set_aside);
-        *change = Some(TaskDraft::of(task, set_aside));
-    }
-
-    /// The change `window` writes, as it was left when its text field was last put away.
-    pub(crate) fn change(&self, window: WindowId) -> Option<TaskDraft> {
-        self.writing().get(&window)?.change.clone()
-    }
-
-    /// Goes on with `change`, or with none.
-    pub(crate) fn put_change(&self, window: WindowId, change: Option<TaskDraft>) {
-        self.writing().entry(window).or_default().change = change;
+    /// Why the system does not start the application when something is due, if it does not.
+    pub(crate) fn wakes_refused(&self) -> Option<SystemFailure> {
+        self.watch.watched().registered.as_ref().and_then(|(_, said)| said.err())
     }
 
     /// Why nothing can run while the ledger is unreadable.
@@ -821,11 +980,12 @@ impl AutomationView {
         if watched.wake.observe(clock).is_some() || woke {
             watched.followed = None;
             watched.failed = None;
+            watched.zone_read = None;
         }
         if watched.under_way || !rested(now, watched.failed, RETRY_AFTER) {
             return None;
         }
-        let due = service.due_at(clock.now_utc());
+        let due = service.due_at(clock.now_utc(), &self.zone);
         let looks_again = rested(now, watched.followed, FOLLOW_EVERY);
         let need = match due {
             DueWork::Start => ScheduleNeed::Start,
@@ -834,15 +994,68 @@ impl AutomationView {
             DueWork::Passed if service.has_unfinished() => ScheduleNeed::LookUp,
             DueWork::Passed => ScheduleNeed::Ledger,
             DueWork::Nothing if looks_again && service.has_unfinished() => ScheduleNeed::LookUp,
+            DueWork::Nothing if service.goes_by_the_wall() && rested(now, watched.zone_read, ZONE_EVERY) => {
+                ScheduleNeed::Zone
+            }
             DueWork::Waits | DueWork::Nothing => return None,
         };
         watched.under_way = true;
         Some((ScheduleTurn(Arc::clone(&self.watch)), need))
     }
 
+    /// The system to be told when to start the application, when that is something else than it was told last.
+    pub(crate) fn take_wakes(&self) -> Option<WakeTurn> {
+        let plan = self.wakes.as_ref()?;
+        let mut watched = self.watch.watched();
+        if watched.registering || watched.registered.as_ref().is_some_and(|(told, _)| told == plan) {
+            return None;
+        }
+        watched.registering = true;
+        Some(WakeTurn { plan: Arc::clone(plan), watch: Arc::clone(&self.watch) })
+    }
+
+    /// The runs that ended since this was asked last.
+    pub(crate) fn take_ended(&self) -> Vec<EndedRun> {
+        std::mem::take(&mut self.watch.watched().ended)
+    }
+
+    /// Whether nothing is left to do now: no run is on its way and nothing is due.
+    pub(crate) fn is_at_rest(&self, clock: &dyn ClockPort) -> bool {
+        let Ok(service) = &self.service else { return true };
+        !service.has_unfinished() && service.due_at(clock.now_utc(), &self.zone) == DueWork::Nothing
+    }
+
+    /// Whether a run that was sent has not ended.
+    pub(crate) fn has_unfinished(&self) -> bool {
+        self.service.as_ref().is_ok_and(AutomationService::has_unfinished)
+    }
+
+    /// The clock on the wall, as it was read last.
+    pub(crate) const fn zone(&self) -> &LocalZone {
+        &self.zone
+    }
+
     /// The cloud jobs unfinished runs wait for.
     pub(crate) fn awaited_cloud_jobs(&self) -> Vec<CloudJobId> {
         self.service.as_ref().map_or_else(|_| Vec::new(), |service| service.awaited_cloud_jobs().cloned().collect())
+    }
+
+    /// The next look at how the cloud keeps the automations of the account of `epoch`, unless one is on its way
+    /// or was taken less than `pause` ago.
+    pub(crate) fn take_schedule_look(
+        &self,
+        clock: &dyn ClockPort,
+        epoch: AccountEpoch,
+        pause: Duration,
+    ) -> Option<ScheduleLook> {
+        let now = clock.monotonic();
+        let mut watched = self.watch.watched();
+        let last = watched.looked.filter(|(of, _)| *of == epoch).map(|(_, at)| at);
+        if watched.looking || !rested(now, last, pause) {
+            return None;
+        }
+        (watched.looking, watched.looked) = (true, Some((epoch, now)));
+        Some(ScheduleLook(Arc::clone(&self.watch)))
     }
 
     /// The next question to the cloud about them, unless one is on its way or was asked a moment ago.

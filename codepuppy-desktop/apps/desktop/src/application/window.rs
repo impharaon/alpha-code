@@ -22,17 +22,33 @@ impl HostCore {
             surface
         };
         state.summary.surface = surface;
+        if before == Surface::Models {
+            self.providers_left(window);
+        }
         if surface == Surface::Conversation && before != surface {
             // Coming back to the conversation shows the requests that still wait.
             self.unfold_approvals(window);
+            self.observe_home(window);
         }
         if surface == Surface::Account && before != surface {
             self.account_page_opened();
+        }
+        if surface == Surface::Settings && before != surface {
+            self.settings_page_opened(window);
         }
         self.windows.redraw(window);
         if before.mode() != surface.mode() {
             // A native preview view belongs to its mode: leaving the mode hides it, returning shows it.
             self.preview(codepuppy_preview::Command::SetMode { window, mode: surface.mode(), focus: None }).ok();
+        }
+    }
+
+    /// Switches `window` to the page that an entry of the sidebar or a link names `surface`. Of the models that is
+    /// the page of the settings; the one with the picker has a command of its own.
+    pub(super) fn enter_page(&mut self, window: WindowId, surface: Surface) {
+        match surface {
+            Surface::Models => self.show_providers(window),
+            surface => self.switch_surface(window, surface),
         }
     }
 }
@@ -254,15 +270,12 @@ impl DesktopHost {
             CommandRoute::Conversation(action) => return self.conversation_action(window, action),
             CommandRoute::Models(action) => return self.models_action(window, action),
             CommandRoute::Picker(action) => return self.picker_action(window, action),
+            CommandRoute::AddEndpoint => return self.add_endpoint(window),
             CommandRoute::Settings(action) => self.settings_action(window, action)?,
             CommandRoute::Workspace(action) => return self.workspace_action(window, action),
             CommandRoute::Customization(action) => return self.customization_action(window, action),
             CommandRoute::RunSelectedAutomation => {
-                let selected = {
-                    let core = self.core.borrow();
-                    let state = core.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-                    core.automation_props(state).selected
-                };
+                let selected = self.core.borrow().shown_automation(window);
                 let id =
                     selected.ok_or(AutomationError::Domain(codepuppy_automation::DomainError::UnknownAutomation))?;
                 return self.automation_action(window, AutomationAction::RunNow(id));
@@ -298,6 +311,8 @@ impl DesktopHost {
             CommandRoute::Trail(step) => return self.go_along(window, step),
             CommandRoute::Zoom(step) => self.core.borrow_mut().zoom(step),
             CommandRoute::FullScreen => self.core.borrow_mut().windows.ask_system(window, SystemAsk::FullScreen),
+            CommandRoute::CheckForUpdates => return self.core.borrow_mut().ask_for_updates(window),
+            CommandRoute::ExportLogs => return self.core.borrow_mut().export_logs(window),
         }
         Ok(())
     }

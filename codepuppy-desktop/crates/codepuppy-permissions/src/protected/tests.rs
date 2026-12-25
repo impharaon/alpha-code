@@ -95,6 +95,24 @@ fn a_folder_around_a_protected_location_opens_without_it() {
 }
 
 #[test]
+fn of_a_folder_of_jobs_only_those_of_the_application_are_protected() {
+    let own = [String::from("Library/LaunchAgents/com.tide.codepuppy.wake.")];
+    for there in [true, false] {
+        let protected = ProtectedRoots::default().with_own_files(&dir("/Users/a"), &own, |folder| {
+            assert_eq!(folder, "/Users/a/Library/LaunchAgents");
+            there
+        });
+        let folder = "/Users/a/Library/LaunchAgents";
+        let standing = |name: &str| protected.standing(&format!("{folder}/{name}"), &[dir(folder)]);
+        assert_eq!(standing("com.tide.codepuppy.wake.automations.plist") == WriteStanding::Protected, there);
+        for another in ["com.example.sync.plist", "com.tide.codepuppy.plist", "com.tide.codepuppy.wakeful.plist"] {
+            assert_eq!(standing(another), WriteStanding::Writable, "{another}");
+        }
+        assert!(protected.may_open(folder), "the folder itself is granted like any other");
+    }
+}
+
+#[test]
 fn the_command_of_the_application_is_protected_and_what_is_installed_beside_it_is_not() {
     let protected = ProtectedRoots::default().with_home(&dir("/Users/a"));
     let standing =

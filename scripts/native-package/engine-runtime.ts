@@ -125,6 +125,12 @@ function installExtension(built: string, out: string) {
   for (const file of new Bun.Glob("*.wasm").scanSync(built)) cpSync(join(built, file), join(out, file))
 }
 
+/** The migrations this engine runs on the database of the chats, under the ids it notes there. */
+export async function engineMigrations() {
+  const { migrations } = await import("../../packages/core/src/database/migration.gen")
+  return migrations.map((migration) => migration.id)
+}
+
 export interface EngineRuntimeInput {
   /** The folder to fill, `…/runtimes/engine`. */
   out: string
@@ -157,13 +163,18 @@ export async function buildEngineRuntime(input: EngineRuntimeInput) {
     buildFenceAddon({ out: at(ENGINE_FILES.fence), buildId: input.marker })
     // The linker signs the half for Apple silicon only.
     await run(["codesign", "--force", "--sign", "-", at(ENGINE_FILES.fence)])
+    const { buildPackageManagerHelper } = await import("../../packages/ext/scripts/build-package-manager-helper")
+    buildPackageManagerHelper(at(ENGINE_FILES.packages))
     await Promise.all([
       bundle(sidecar, input.out, "sidecar", node),
       bundle(join(ext, "host/main/execution-file-worker.ts"), input.out, "execution-file-worker", node),
     ])
+    const { buildOfficePage } = await import("../../packages/ext/scripts/build-office-page")
+    await buildOfficePage(at(dirname(ENGINE_FILES.officePage)))
     // Declares what is there: this candidate carries no Office, video or computer-use server.
     mkdirSync(dirname(at(ENGINE_FILES.office)), { recursive: true })
     writeFileSync(at(ENGINE_FILES.office), `${JSON.stringify({ formats: {} }, null, 2)}\n`)
+    writeFileSync(at(ENGINE_FILES.migrations), `${JSON.stringify({ ids: await engineMigrations() }, null, 2)}\n`)
     const engineVersion = JSON.parse(readFileSync(join(repository, "packages/core/package.json"), "utf8")).version as string
     return { nodeVersion: placed.version, engineVersion }
   } finally {

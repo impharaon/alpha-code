@@ -24,6 +24,8 @@ pub enum CommandRoute {
     Conversation(ConversationAction),
     Models(ModelsAction),
     Picker(PickerAction),
+    /// Go to the page of the providers with the dialog that adds an endpoint of the user.
+    AddEndpoint,
     Settings(SettingsAction),
     Workspace(WorkspaceAction),
     Customization(CustomizationAction),
@@ -47,6 +49,9 @@ pub enum CommandRoute {
     Zoom(ZoomStep),
     /// Take the window full screen, or bring it back.
     FullScreen,
+    /// Look for a newer release of the application.
+    CheckForUpdates,
+    ExportLogs,
 }
 
 /// The route of `command`.
@@ -70,7 +75,7 @@ pub const fn route(command: Command) -> CommandRoute {
         }
         Command::ApprovalDeny => CommandRoute::Conversation(ConversationAction::AnswerApproval(ApprovalAnswer::Deny)),
         Command::AutomationRunNow => CommandRoute::RunSelectedAutomation,
-        Command::ModelsCustomAdd => CommandRoute::Picker(PickerAction::AddCustomProvider),
+        Command::ModelsCustomAdd => CommandRoute::AddEndpoint,
         Command::ThemeToggle => CommandRoute::ToggleTheme,
         Command::ModelPickerToggle => CommandRoute::Models(ModelsAction::TogglePicker),
         Command::ConversationSend => CommandRoute::Models(ModelsAction::Send),
@@ -91,6 +96,8 @@ pub const fn route(command: Command) -> CommandRoute {
         Command::ZoomIn => CommandRoute::Zoom(ZoomStep::In),
         Command::ZoomOut => CommandRoute::Zoom(ZoomStep::Out),
         Command::FullScreen => CommandRoute::FullScreen,
+        Command::CheckForUpdates => CommandRoute::CheckForUpdates,
+        Command::ExportLogs => CommandRoute::ExportLogs,
     }
 }
 

@@ -564,8 +564,6 @@ fn a_command_whose_answer_is_lost_runs_once() {
     until(&mut rt, "the end of the turn", |rt| node(rt, STOP).is_none());
 
     world.engine.state().falls_silent = true;
-    // Nor does it say that the message is there, which would be as good as its answer.
-    world.engine.cut_streams();
     give(&mut rt, "to production");
     until(&mut rt, "nobody knows", |rt| node(rt, "conversation/reconcile").is_some());
     assert_eq!(
@@ -747,7 +745,6 @@ fn the_message_of_a_command_confirms_it() {
     until(&mut rt, "the end of the turn", |rt| node(rt, STOP).is_none());
 
     world.engine.state().falls_silent = true;
-    world.engine.cut_streams();
     fill(&mut rt, COMPOSER, "/deploy to production");
     press(&mut rt, "conversation/send");
     until(&mut rt, "nobody knows", |rt| node(rt, "conversation/reconcile").is_some());

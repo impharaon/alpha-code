@@ -30,8 +30,6 @@ pub(super) struct ShellScope {
     /// Changes no lane took yet, or that were made before the stored arrangement was read.
     unwritten: Vec<LayoutChange>,
     is_writing: bool,
-    /// The last write failed; the next change writes what was left together with itself.
-    write_failed: bool,
     /// The clock on the wall, and when the system was asked for it.
     zone: LocalZone,
     zone_asked: Option<MonotonicInstant>,
@@ -134,7 +132,6 @@ impl ShellScope {
             is_reading: false,
             unwritten: Vec::new(),
             is_writing: false,
-            write_failed: false,
             zone: LocalZone::default(),
             zone_asked: None,
             minute: 0,
@@ -162,7 +159,6 @@ impl ShellScope {
     fn cleared(&mut self) {
         self.layout = SidebarLayoutV1::default();
         self.unwritten.clear();
-        self.write_failed = false;
     }
 }
 
@@ -243,7 +239,6 @@ impl HostCore {
             self.shell.unwritten.pop();
         }
         self.shell.unwritten.push(change);
-        self.shell.write_failed = false;
         self.write_arrangement();
         self.kernel.redraw();
     }
@@ -301,42 +296,23 @@ impl HostCore {
 
     /// Hands the changes of the arrangement to the lane that writes them; what it does not take is offered
     /// again on the next poll, and so it is once a clear is over: until then it may remove what is stored.
-    /// A real disk failure stays silent, keeps the unwritten changes and lets the next change write the whole wish.
+    /// A failed write stays silent and is deferred inside [`AppStateFileStore`] until the next successful save.
     fn write_arrangement(&mut self) {
-        let is_due = self.shell.is_known
-            && !self.shell.is_writing
-            && !self.shell.write_failed
-            && !self.shell.unwritten.is_empty();
+        let is_due = self.shell.is_known && !self.shell.is_writing && !self.shell.unwritten.is_empty();
         if !is_due || self.data_clear.is_running() {
             return;
         }
         let (store, changes) = (self.shell.app_state.clone(), self.shell.unwritten.clone());
-        let lost = changes.clone();
         let write = move || -> Settle<ShellScope> {
-            let commands: Vec<_> = changes.iter().cloned().map(AppStateCommand::ChangeSidebar).collect();
-            let is_stored = store.update_many(&commands).is_ok();
-            Box::new(move |own, standing, _| {
+            let commands: Vec<_> = changes.into_iter().map(AppStateCommand::ChangeSidebar).collect();
+            store.update_many_or_defer(&commands).ok();
+            Box::new(|own, _, _| {
                 own.is_writing = false;
-                if !is_stored && standing.is_current() {
-                    let has_newer = !own.unwritten.is_empty();
-                    let mut retry = changes;
-                    retry.append(&mut own.unwritten);
-                    own.unwritten = retry;
-                    own.write_failed = !has_newer;
-                }
                 None
             })
         };
-        let write = Job::on(LaneName::Host, write).within(&[]).lost_untold().if_lost(move |own, standing, _| {
-            own.is_writing = false;
-            if standing.is_current() {
-                let has_newer = !own.unwritten.is_empty();
-                let mut retry = lost;
-                retry.append(&mut own.unwritten);
-                own.unwritten = retry;
-                own.write_failed = !has_newer;
-            }
-        });
+        let write =
+            Job::on(LaneName::Host, write).within(&[]).lost_untold().if_lost(|own, _, _| own.is_writing = false);
         if self.submit(write).is_ok() {
             self.shell.unwritten.clear();
             self.shell.is_writing = true;

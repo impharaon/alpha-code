@@ -314,6 +314,10 @@ impl WorkspaceScope {
         self.folders.system()
     }
 
+    pub(super) fn app_state(&self) -> AppStateFileStore {
+        self.app_state.clone()
+    }
+
     /// The data root was emptied, and which folder the windows went to last goes with it, as do the projects.
     pub(super) fn forget_last_folder(&self) {
         self.service.take_unstored_folder();
@@ -3340,6 +3344,78 @@ mod tests {
         run_tool("/bin/chmod", &["600", &app_file], &data.0);
         assert_eq!(unreadable, Some(HostError::AppState(AppStateWriteError::Read(StorageFailure::PermissionDenied))));
         assert_eq!(data.read("root/state/app.json"), "{\"v\":1,\"pendingRuns\":[]}");
+    }
+
+    #[test]
+    fn failed_version_and_sidebar_writes_land_with_the_next_language_save_and_drop_on_clear() {
+        use codepuppy_workspace::InterfaceLanguage;
+
+        const CHANGELOG: &str = "# Changelog\n\n## [0.5.0] - 2027-01-01\n\n- new\n";
+        let data = Arc::new(Folder::new("deferred-app-state", &[]));
+        let seed = host_over(&data, None, |_| {});
+        seed.core.borrow().workspace.app_state.update(AppStateCommand::SetLastVersion(String::from("0.4.0"))).unwrap();
+        drop(seed);
+
+        let state_dir = data.0.join("root/state").to_string_lossy().into_owned();
+        run_tool("/bin/chmod", &["500", &state_dir], &data.0);
+        let host = host_over(&data, None, |environment| {
+            environment.start = StartOrder::AfterFirstFrame;
+            environment.system.version = String::from("0.5.0");
+            environment.system.changelog = CHANGELOG;
+        });
+        let shell = host.open_window(Surface::Workspace);
+        let window = shell.window();
+        shell.headless((1280.0, 900.0), Env::new(false, 2.0)).frame(0.0);
+        host.schedule_l2_restore();
+        settle(&host);
+        host.show_column(window, Column::Sidebar, false);
+        settle(&host);
+        run_tool("/bin/chmod", &["700", &state_dir], &data.0);
+
+        host.settings_action(window, SettingsAction::SetLanguage(Locale::ZhCn)).unwrap();
+        settle(&host);
+        drop(host);
+
+        let restarted = host_over(&data, None, |_| {});
+        let state = restarted.app_state().unwrap().state();
+        assert_eq!(state.last_version.as_deref(), Some("0.5.0"), "failed version write must land with language");
+        assert!(state.sidebar.is_closed, "failed sidebar write must land with language");
+        assert_eq!(state.language, Some(InterfaceLanguage::Chinese));
+        drop(restarted);
+
+        // Clearing the data root drops deferred silent writes so they never reappear afterwards.
+        let data_clear = Arc::new(Folder::new("deferred-clear", &[]));
+        let state_clear = data_clear.0.join("root/state").to_string_lossy().into_owned();
+        run_tool("/bin/sh", &["-c", "mkdir -p \"$1\" && chmod 500 \"$1\"", "sh", &state_clear], &data_clear.0);
+        let host = host_over(&data_clear, None, |environment| {
+            environment.start = StartOrder::AfterFirstFrame;
+            environment.system.version = String::from("0.5.0");
+            environment.system.changelog = CHANGELOG;
+        });
+        let shell = host.open_window(Surface::Workspace);
+        let window = shell.window();
+        shell.headless((1280.0, 900.0), Env::new(false, 2.0)).frame(0.0);
+        host.schedule_l2_restore();
+        settle(&host);
+        host.show_column(window, Column::Sidebar, false);
+        settle(&host);
+        run_tool("/bin/chmod", &["700", &state_clear], &data_clear.0);
+
+        host.clear_as_asked(window, ClearLevel::Data).unwrap();
+        let deadline = Instant::now() + LONG;
+        while !matches!(host.clear_phase(), ClearPhase::Completed { .. }) {
+            assert!(Instant::now() < deadline, "clear did not finish: {:?}", host.clear_phase());
+            host.poll_background();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        host.settings_action(window, SettingsAction::SetLanguage(Locale::EnUs)).unwrap();
+        settle(&host);
+        drop(host);
+
+        let after_clear = host_over(&data_clear, None, |_| {}).app_state().unwrap().state();
+        assert_eq!(after_clear.language, Some(InterfaceLanguage::English));
+        assert!(!after_clear.sidebar.is_closed, "pre-clear sidebar wish must be dropped");
+        assert_eq!(after_clear.last_version, None, "pre-clear version wish must be dropped");
     }
 
     #[test]

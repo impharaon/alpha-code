@@ -1,6 +1,7 @@
 //! App-shell state (`AppStateV1`) of one channel data root, committed atomically with a file and
 //! a directory sync. This store is the sole writer in this process: updates run one after the
-//! other under one lock and re-read if another process changes the file meanwhile.
+//! other under one lock, re-read if another process changes the file meanwhile, and carry any
+//! deferred silent changes forward into the next successful commit.
 
 use std::fs;
 use std::io::{self, ErrorKind};
@@ -10,7 +11,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use codepuppy_contracts::layout::{LayoutKey, ResolvedDataLayout};
 use codepuppy_contracts::primitives::{MutationFailure, RevisionToken};
 use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome, StorageFailure};
-use codepuppy_workspace::{AppStateCommand, AppStateDocument, AppStateV1, decode_app_state, encode_app_state};
+use codepuppy_workspace::{
+    AppStateCommand, AppStateDocument, AppStateV1, LayoutChange, decode_app_state, encode_app_state,
+};
 
 use crate::io::{WriteHardening, classify, read_raw, write_durable_by};
 
@@ -46,7 +49,9 @@ impl From<StorageFailure> for PutError {
 pub struct AppStateFileStore {
     path: PathBuf,
     hardening: Arc<dyn WriteHardening>,
-    queue: Arc<Mutex<()>>,
+    /// Serializes writes in this process and holds silent changes whose earlier write failed so
+    /// the next successful write commits them together.
+    queue: Arc<Mutex<Vec<AppStateCommand>>>,
 }
 
 impl std::fmt::Debug for AppStateFileStore {
@@ -63,9 +68,31 @@ pub fn app_state_revision(document: &AppStateDocument) -> Option<&RevisionToken>
     }
 }
 
+fn push_deferred(pending: &mut Vec<AppStateCommand>, command: AppStateCommand) {
+    pending.retain(|earlier| {
+        !matches!(
+            (earlier, &command),
+            (AppStateCommand::SetLastVersion(_), AppStateCommand::SetLastVersion(_))
+                | (
+                    AppStateCommand::ChangeSidebar(LayoutChange::ResizeSidebar(_)),
+                    AppStateCommand::ChangeSidebar(LayoutChange::ResizeSidebar(_)),
+                )
+                | (
+                    AppStateCommand::ChangeSidebar(LayoutChange::CloseSidebar(_)),
+                    AppStateCommand::ChangeSidebar(LayoutChange::CloseSidebar(_)),
+                )
+                | (
+                    AppStateCommand::ChangeSidebar(LayoutChange::Zoom(_)),
+                    AppStateCommand::ChangeSidebar(LayoutChange::Zoom(_)),
+                )
+        )
+    });
+    pending.push(command);
+}
+
 impl AppStateFileStore {
     pub fn new(layout: &ResolvedDataLayout, hardening: Arc<dyn WriteHardening>) -> Self {
-        Self { path: layout.path(LayoutKey::App).to_path_buf(), hardening, queue: Arc::new(Mutex::new(())) }
+        Self { path: layout.path(LayoutKey::App).to_path_buf(), hardening, queue: Arc::new(Mutex::new(Vec::new())) }
     }
 
     pub fn path(&self) -> &Path {
@@ -77,18 +104,62 @@ impl AppStateFileStore {
         read_raw(&self.path).map(|raw| decode_app_state(&raw))
     }
 
-    /// Applies `command` to what is stored now and commits the result. Clones in this process run one
-    /// after the other under one lock; a change made by another process meanwhile is read again so both
-    /// changes stay. A corrupt or unreadable file is kept as is.
+    /// Applies `command` to what is stored now (along with any earlier deferred silent changes) and
+    /// commits the result. On failure `command` is not deferred.
     pub fn update(&self, command: AppStateCommand) -> Result<AppStateV1, AppStateWriteError> {
-        self.update_many(std::slice::from_ref(&command))
+        self.commit_commands(std::slice::from_ref(&command), false)
     }
 
-    /// Applies `commands` in order to what is stored now in one atomic commit. Clones in this process
-    /// run one after the other under one lock; a change made by another process meanwhile is read again
-    /// so both changes stay. A corrupt or unreadable file is kept as is.
+    /// Applies `commands` in order to what is stored now (along with any earlier deferred silent
+    /// changes) in one atomic commit. On failure `commands` are not deferred.
     pub fn update_many(&self, commands: &[AppStateCommand]) -> Result<AppStateV1, AppStateWriteError> {
-        let _serial = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        self.commit_commands(commands, false)
+    }
+
+    /// Like [`Self::update`], but keeps `command` if the write fails so the next successful update
+    /// writes it along with itself. For silent updates (sidebar layout, last version).
+    pub fn update_or_defer(&self, command: AppStateCommand) -> Result<AppStateV1, AppStateWriteError> {
+        self.commit_commands(std::slice::from_ref(&command), true)
+    }
+
+    /// Like [`Self::update_many`], but keeps `commands` if the write fails so the next successful
+    /// update writes them along with itself. For silent updates (sidebar layout, last version).
+    pub fn update_many_or_defer(&self, commands: &[AppStateCommand]) -> Result<AppStateV1, AppStateWriteError> {
+        self.commit_commands(commands, true)
+    }
+
+    /// Drops deferred changes that have not reached disk (used when the data root is cleared).
+    pub fn forget_pending(&self) {
+        self.queue.lock().unwrap_or_else(PoisonError::into_inner).clear();
+    }
+
+    fn commit_commands(
+        &self,
+        commands: &[AppStateCommand],
+        defer_on_failure: bool,
+    ) -> Result<AppStateV1, AppStateWriteError> {
+        let mut pending = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        match self.commit_with_pending(&pending, commands) {
+            Ok(state) => {
+                pending.clear();
+                Ok(state)
+            }
+            Err(error) => {
+                if defer_on_failure {
+                    for command in commands {
+                        push_deferred(&mut pending, command.clone());
+                    }
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn commit_with_pending(
+        &self,
+        pending: &[AppStateCommand],
+        commands: &[AppStateCommand],
+    ) -> Result<AppStateV1, AppStateWriteError> {
         for _ in 0..EXTERNAL_ATTEMPTS {
             let current = read_raw(&self.path).map_err(AppStateWriteError::Read)?;
             let document = decode_app_state(&current);
@@ -96,7 +167,7 @@ impl AppStateFileStore {
                 AppStateDocument::Corrupt { .. } => return Err(AppStateWriteError::Corrupt),
                 AppStateDocument::Missing { state } | AppStateDocument::Valid { state, .. } => state,
             };
-            let next = commands.iter().fold(state.clone(), |acc, command| acc.apply(command.clone()));
+            let next = pending.iter().chain(commands).fold(state.clone(), |acc, command| acc.apply(command.clone()));
             if next == state {
                 return Ok(next);
             }
@@ -453,5 +524,57 @@ mod tests {
         assert_eq!(hardening.synced.load(Ordering::SeqCst), 1, "all changes committed in one durable write");
         let restarted = AppStateFileStore::new(&layout, hardening);
         assert_eq!(restarted.read().unwrap().state(), state);
+    }
+
+    #[test]
+    fn deferred_silent_updates_land_with_the_next_successful_update_and_clear_on_forget() {
+        struct ToggleDisk {
+            fail: AtomicBool,
+        }
+
+        impl WriteHardening for ToggleDisk {
+            fn restrict_to_owner(&self, _path: &Path) -> io::Result<()> {
+                Ok(())
+            }
+
+            fn sync_directory(&self, _directory: &Path) -> io::Result<()> {
+                Ok(())
+            }
+
+            fn exchange(&self, _one: &Path, _other: &Path) -> io::Result<()> {
+                if self.fail.load(Ordering::SeqCst) {
+                    Err(io::Error::from(ErrorKind::PermissionDenied))
+                } else {
+                    Err(io::Error::from(ErrorKind::Unsupported))
+                }
+            }
+        }
+
+        let (_root, layout, hardening) = root("app-deferred");
+        let disk = Arc::new(ToggleDisk { fail: AtomicBool::new(false) });
+        let store = AppStateFileStore::new(&layout, disk.clone());
+        store.update(AppStateCommand::SetLastVersion(String::from("0.4.0"))).unwrap();
+
+        disk.fail.store(true, Ordering::SeqCst);
+        assert!(store.update_or_defer(AppStateCommand::SetLastVersion(String::from("0.5.0"))).is_err());
+        assert!(
+            store.update_many_or_defer(&[AppStateCommand::ChangeSidebar(LayoutChange::CloseSidebar(true))]).is_err()
+        );
+
+        disk.fail.store(false, Ordering::SeqCst);
+        let after = store.update(AppStateCommand::SetLanguage(InterfaceLanguage::Chinese)).unwrap();
+        assert_eq!(after.last_version.as_deref(), Some("0.5.0"));
+        assert!(after.sidebar.is_closed);
+        assert_eq!(after.language, Some(InterfaceLanguage::Chinese));
+        assert_eq!(AppStateFileStore::new(&layout, hardening.clone()).read().unwrap().state(), after);
+
+        // `forget_pending` drops deferred updates before the next successful write.
+        disk.fail.store(true, Ordering::SeqCst);
+        assert!(store.update_or_defer(AppStateCommand::SetLastVersion(String::from("0.6.0"))).is_err());
+        store.forget_pending();
+        disk.fail.store(false, Ordering::SeqCst);
+        let kept = store.update(AppStateCommand::SetLanguage(InterfaceLanguage::English)).unwrap();
+        assert_eq!(kept.last_version.as_deref(), Some("0.5.0"));
+        assert_eq!(kept.language, Some(InterfaceLanguage::English));
     }
 }

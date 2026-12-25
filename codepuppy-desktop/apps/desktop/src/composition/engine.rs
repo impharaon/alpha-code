@@ -295,6 +295,11 @@ pub trait EngineActivatorPort: Send + Sync {
     fn has_a_folder_taken_back(&self, _instance: EngineInstanceId) -> bool {
         false
     }
+    /// The variable `name` as the engine has it. A connector it runs is given no other of this process's own
+    /// (`publishPluginEnvironment` of `packages/ui-mac/src/main/plugin-package-data.ts`).
+    fn variable(&self, _instance: EngineInstanceId, _name: &str) -> Option<String> {
+        None
+    }
 }
 
 /// Hears that the engine of a generation ended by itself. Called from the activator's own threads.
@@ -1025,6 +1030,12 @@ impl LazyEngine {
     pub(crate) fn has_a_folder_taken_back_in(&self, generation: EngineGeneration) -> bool {
         let engine = self.generations.instances().get(&generation).and_then(|instance| instance.engine);
         engine.is_some_and(|engine| self.activator.has_a_folder_taken_back(engine))
+    }
+
+    /// The variable `name` as the engine of `generation` has it.
+    pub(crate) fn variable_of(&self, generation: EngineGeneration, name: &str) -> Option<String> {
+        let engine = self.generations.instances().get(&generation).and_then(|instance| instance.engine);
+        engine.and_then(|engine| self.activator.variable(engine, name))
     }
 
     /// Stops the engine of `key` if it would call models the way the account did before, write where the user no

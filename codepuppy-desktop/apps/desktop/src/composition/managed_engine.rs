@@ -13,6 +13,7 @@
 //! at once.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -60,7 +61,7 @@ use codepuppy_permissions::partitions::account_partition;
 use codepuppy_permissions::protected::TOOL_POLICY_FOLDER;
 use codepuppy_permissions::rules::AccountPartition;
 use codepuppy_permissions::unfence::{EngineSessions, UnfenceRefusal};
-use codepuppy_platform::package_managers::helper_beside;
+use codepuppy_platform::package_managers::{Variables, helper_beside};
 use codepuppy_platform::{
     EnginePackageManagers, HomebrewInstallation, HostTarget, PackageManagerSetup, PackageStop, RootOwnership,
     SystemClock, compile_seatbelt_profile, host_target, own_executable, packaged_resources, prepare_channel_root,
@@ -385,6 +386,8 @@ struct KnownEngine {
     provider_keys: Sha256Digest,
     /// Held from the moment a table is put together until it was sent, so none overtakes a later one.
     handed: Mutex<Handed>,
+    /// The variables it was started with, and those of its shells.
+    variables: Variables,
     /// What its shells have run outside its fence; `None` where it has no fence or no proxy.
     packages: Option<EnginePackageManagers>,
     /// Itself, once it runs.
@@ -1569,6 +1572,7 @@ impl ManagedEngineActivator {
             endpoint: given.platform.clone(),
             provider_keys,
             handed: Mutex::new(Handed { last: given, revision: 0, receipt: None }),
+            variables: Variables::new(),
             packages: None,
             running: OnceLock::new(),
             recovering: AtomicBool::new(false),
@@ -1596,8 +1600,9 @@ impl ManagedEngineActivator {
             limits: self.config.limits,
             home: prepared.home,
         };
+        let OutsideVariables { of_the_engine, of_the_user } = outside_variables(&spec);
+        known.variables.clone_from(&of_the_engine);
         if let (Some(_), Some(port), Some(egress)) = (&fence, proxy_port, self.egress.get()) {
-            let OutsideVariables { of_the_engine, of_the_user } = outside_variables(&spec);
             // Without a service of their own the package managers stay in the fence, and the engine starts all the same.
             let opened = egress.package_managers().open(PackageManagerSetup {
                 helper: helper_beside(&install.fence_addon),
@@ -1968,6 +1973,10 @@ impl EngineActivatorPort for ManagedEngineActivator {
     fn has_a_folder_taken_back(&self, instance: EngineInstanceId) -> bool {
         lock(&self.running).get(&instance).is_some_and(|engine| self.keeps_a_folder(&engine.known))
     }
+
+    fn variable(&self, instance: EngineInstanceId, name: &str) -> Option<String> {
+        lock(&self.running).get(&instance)?.known.variables.get(OsStr::new(name))?.to_str().map(str::to_owned)
+    }
 }
 
 #[cfg(test)]
@@ -2012,6 +2021,7 @@ pub(crate) mod tests {
             endpoint: None,
             provider_keys: Sha256Digest::from_bytes([0; 32]),
             handed: Mutex::new(Handed { last: Given { platform: None, table: None }, revision: 0, receipt: None }),
+            variables: Variables::new(),
             packages: None,
             running: OnceLock::new(),
             recovering: AtomicBool::new(false),

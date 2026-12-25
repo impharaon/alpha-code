@@ -700,6 +700,34 @@ fn an_agent_of_a_package_goes_without_the_others_of_its_name() {
     run.quits();
 }
 
+/// A connector that asks for a variable of this computer gets what the engine has of it, and nothing else of what this
+/// application was started with.
+#[test]
+fn a_connector_is_given_the_variables_of_the_engine_and_no_others() {
+    let machine = machine("chat-variables");
+    let mut run = Run::start(&machine);
+    run.begins();
+    run.asks("hello", "hello there");
+    // Cargo tells this program the name of its package. Nobody tells the engine.
+    assert!(std::env::var("CARGO_PKG_NAME").is_ok());
+    let server = json!({
+        "command": "/bin/sh",
+        "args": ["-c", "printf '%s %s' \"$PACKAGE\" \"$PLACES\" > seen.part && mv seen.part seen.txt"],
+        "env": { "PACKAGE": "${CARGO_PKG_NAME:-none}", "PLACES": "${PATH}" },
+    });
+    let file = machine.world.root.path.join("other-tool/servers.json");
+    write(&file, json!({ "mcpServers": { "notes": server } }).to_string().as_bytes());
+    go(&mut run.rt, Surface::Customization);
+    press(&mut run.rt, "app/customize-connectors");
+    import_from(&mut run.rt, file.to_str().unwrap());
+    press(&mut run.rt, "customization/consent:allow");
+    let seen = std::path::Path::new(machine.world.directory().as_str()).join("seen.txt");
+    run.wait("the connector runs", |_| seen.exists());
+    let seen = std::fs::read_to_string(seen).unwrap();
+    assert!(seen.starts_with("none /"), "{seen}");
+    run.quits();
+}
+
 /// What the plugin of `obra/superpowers` has the model told before the first message of a chat.
 const OF_THE_PLUGIN: &str = "You have superpowers.";
 

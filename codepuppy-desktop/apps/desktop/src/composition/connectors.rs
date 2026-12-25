@@ -152,8 +152,13 @@ fn counts(launch: &ConnectorLaunch, folder: &CanonicalDirectory, on: &[Connector
 }
 
 /// The connector of `launch` as a process that works in `folder`. `None` when it is none, or when
-/// something it needs was not entered or is not on this computer.
-fn process_of(launch: &ConnectorLaunch, folder: &CanonicalDirectory) -> Option<LocalConnector> {
+/// something it needs was not entered or is not on this computer. `variable` reads what it may have of the
+/// environment.
+fn process_of(
+    launch: &ConnectorLaunch,
+    folder: &CanonicalDirectory,
+    variable: &dyn Fn(&str) -> Option<String>,
+) -> Option<LocalConnector> {
     let ConnectorLaunch { package, connector, credentials, .. } = launch;
     let data = package.data_folder();
     let of = ProcessPackage {
@@ -173,7 +178,7 @@ fn process_of(launch: &ConnectorLaunch, folder: &CanonicalDirectory) -> Option<L
             .and_then(|versions| versions.get(&connector.entry_id))
             .map(String::as_str),
         credentials,
-        variable: &|name| std::env::var(name).ok(),
+        variable,
     };
     let LocalProcess { command, folder, environment, timeouts } =
         local_process(&launch.entry()?.entry, of, &around).ok()?;
@@ -359,7 +364,9 @@ impl EngineConnectors {
             engine.add_remote_connector(name, address, Some(folder))?;
         } else if is_remote(launch) {
             return Ok(());
-        } else if let Some(process) = process_of(launch, folder) {
+        } else if let Some(process) =
+            process_of(launch, folder, &|name| self.engine.variable_of(engine.generation(), name))
+        {
             if self.engine.has_a_folder_taken_back_in(engine.generation()) {
                 // It could still write there. The engine that follows is told of it.
                 return Err(EngineReadError::Unavailable(ExchangeFailure::NotSent(NotSentReason::Closed)));

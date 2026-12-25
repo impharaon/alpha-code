@@ -80,7 +80,9 @@ impl EgressDesk {
             known.first = known.first.clone().min(at.clone());
             known.last = known.last.clone().max(at.clone());
         }
-        let current = |served: &'_ ServedProxy| served.policy.fence() == &identity(served.proxy.current_fence());
+        let current = |served: &'_ ServedProxy| {
+            served.policy.fence().account_epoch == served.proxy.current_fence().account_epoch
+        };
         let granted = state.served.iter().filter(|served| current(served)).flat_map(|served| served.policy.passes());
         let granted = granted.filter(|pass| matches!(pass.basis, PassBasis::Approval { .. }));
         EgressListing {

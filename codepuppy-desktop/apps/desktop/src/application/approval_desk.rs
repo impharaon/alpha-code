@@ -1135,6 +1135,9 @@ struct Question {
 struct ServedProxy {
     proxy: Arc<EgressProxyHost>,
     server: LoopbackEgressServer,
+    /// Latest `(account_epoch, engine_generation)` accepted on this proxy (rejects stale engines).
+    seen_fence: ProxyFence,
+    /// Site rules and "for this run" leases; scoped to `account_epoch` so leases outlive engine restarts.
     policy: EgressPolicy,
 }
 
@@ -1211,6 +1214,12 @@ const fn identity(fence: ProxyFence) -> EpochFence {
     EpochFence { account_epoch: fence.account_epoch, engine_generation: fence.engine_generation, workspace_id: None }
 }
 
+/// The account-scoped fence for "for this run" egress leases (SPEC-tool-network-egress BR-04/BR-14/AC-18):
+/// leases survive engine generation replacements and clear only on account change, explicit revoke, or quit.
+const fn account_identity(fence: ProxyFence) -> EpochFence {
+    EpochFence { account_epoch: fence.account_epoch, engine_generation: EngineGeneration::new(0), workspace_id: None }
+}
+
 fn destination_of(target: &EgressTarget) -> Option<EgressDestination> {
     let host = match &target.host {
         EgressHost::Name(name) => name.clone(),
@@ -1229,13 +1238,16 @@ impl EgressState {
     fn judge(&mut self, proxy: usize, fence: ProxyFence, destination: &EgressDestination) -> EgressDecision {
         let vouched = self.basis.is_some();
         let Some(served) = self.served.get_mut(proxy) else { return denied(EgressDenyReason::Unregistered) };
-        let order = |fence: &EpochFence| (fence.account_epoch, fence.engine_generation);
-        let asked = identity(fence);
-        if order(&asked) > order(served.policy.fence()) {
-            served.policy.advance_fence(asked.clone());
+        let order = |fence: ProxyFence| (fence.account_epoch, fence.engine_generation);
+        if order(fence) > order(served.seen_fence) {
+            served.seen_fence = fence;
         }
-        if served.policy.fence() != &asked {
+        if served.seen_fence != fence {
             return denied(EgressDenyReason::Unregistered);
+        }
+        let run_fence = account_identity(fence);
+        if run_fence.account_epoch > served.policy.fence().account_epoch {
+            served.policy.advance_fence(run_fence);
         }
         match served.policy.effective_effect(destination) {
             Some(RuleEffect::Allow) => EgressDecision::Approved,
@@ -1419,8 +1431,8 @@ impl EgressDesk {
         // Brings the policy to the identity of the question, which is the current one.
         state.judge(proxy, fence, destination);
         let approved = state.served.get_mut(proxy).is_some_and(|served| {
-            let fence = identity(fence);
-            served.policy.approve_once(lease, destination, decision, &fence, self.clock.as_ref()).is_ok()
+            let run_fence = account_identity(fence);
+            served.policy.approve_once(lease, destination, decision, &run_fence, self.clock.as_ref()).is_ok()
         });
         if approved && let Some(question) = state.questions.get_mut(index) {
             question.allowed = Some(true);
@@ -1632,9 +1644,9 @@ impl EgressListener for EgressDesk {
         let port = server.port();
         let sites = state.sites.iter().flat_map(|sites| sites.sites());
         let rules: Vec<_> = sites.filter_map(|record| record.site.rule().ok()).collect();
-        // An answer holds as long as the identity it was given under, not for a time of its own.
-        let policy = EgressPolicy::new(identity(fence), rules, u32::MAX).map_err(|_| NotListening)?;
-        state.served.push(ServedProxy { proxy: Arc::clone(proxy), server, policy });
+        // An answer holds for this application run under the same account, surviving engine replacements.
+        let policy = EgressPolicy::new(account_identity(fence), rules, u32::MAX).map_err(|_| NotListening)?;
+        state.served.push(ServedProxy { proxy: Arc::clone(proxy), server, seen_fence: fence, policy });
         Ok(port)
     }
 }
@@ -1760,7 +1772,7 @@ mod tests {
         fn new() -> Self {
             let clock = Arc::new(ManualClock::starting_at(UtcTimestamp::from_epoch_millis(1_765_000_000_000)));
             let ids = Arc::new(SequentialIdMint::default());
-            let desk = EgressDesk::new(documents(), clock.clone(), ids, Arc::new(DirectDialer::default()), [7; 16]);
+            let desk = EgressDesk::new(written("egress"), clock.clone(), ids, Arc::new(DirectDialer::default()), [7; 16]);
             let proxy = Arc::new(EgressProxyHost::new(Box::new(OsSecretSource), T1));
             let port = desk.listen(&proxy, T1).unwrap();
             assert_eq!(desk.listen(&proxy, T1), Ok(port), "a served proxy keeps its port");
@@ -1872,8 +1884,43 @@ mod tests {
         assert_eq!(egress.decide(&target), ALLOWED, "the same engine is not asked twice");
         assert!(asks(&egress.decide(&to("api.example.com", 80))), "another port was never shown");
         let next = EgressRequestContext { lease: egress.lease, fence: T2 };
-        assert!(asks(&egress.gate().decide(&next, &target)), "the next engine asks again");
+        assert_eq!(egress.gate().decide(&next, &target), ALLOWED, "the next engine under the same account keeps ThisRun");
         assert_eq!(egress.decide(&target), denied(EgressDenyReason::Unregistered), "and the earlier one is over");
+    }
+
+    #[test]
+    fn this_run_network_lease_survives_engine_replacement_and_clears_on_account_change() {
+        let egress = Egress::new();
+        let target = to("run-lease.example.com", 443);
+        let connection = egress.connect(&target);
+        egress.held(1);
+        let mut desk = egress.cards();
+        let card = desk.pending()[0].presented();
+        egress.answer(&mut desk, &card, ApprovalChoice::Once).unwrap().unwrap();
+        assert_eq!(connection.join().unwrap(), ALLOWED);
+
+        // Replacing the engine under the same account must keep the "for this run" lease.
+        egress.proxy.advance_fence(T2);
+        let next_engine = EgressRequestContext { lease: egress.lease, fence: T2 };
+        assert_eq!(
+            egress.gate().decide(&next_engine, &target),
+            ALLOWED,
+            "for-this-run lease must survive engine generation replacement"
+        );
+        assert_eq!(egress.desk.listing().this_run.len(), 1, "settings still lists active ThisRun lease");
+        assert_eq!(
+            egress.decide(&target),
+            denied(EgressDenyReason::Unregistered),
+            "stale engine generation is still refused"
+        );
+
+        // Switching accounts clears all ThisRun leases.
+        let other_account =
+            ProxyFence { account_epoch: AccountEpoch::new(2), engine_generation: EngineGeneration::new(3) };
+        egress.proxy.advance_fence(other_account);
+        let next_account = EgressRequestContext { lease: egress.lease, fence: other_account };
+        assert!(asks(&egress.gate().decide(&next_account, &target)), "account change must clear ThisRun lease");
+        assert!(egress.desk.listing().this_run.is_empty());
     }
 
     #[test]
@@ -2116,8 +2163,11 @@ mod tests {
 
     /// A folder of its own for the documents `name` writes.
     fn written(name: &str) -> PolicyJsonStores {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
         let started = codepuppy_platform::SystemClock::new().now_utc().epoch_millis();
-        let root = DataRoot::new(std::env::temp_dir().join(format!("cp-desk-{started}-{name}"))).unwrap();
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let root = DataRoot::new(std::env::temp_dir().join(format!("cp-desk-{started}-{n}-{name}"))).unwrap();
         let layout = DataRootLayout { channel: BuildChannel::Dev, root };
         crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap().policy
     }

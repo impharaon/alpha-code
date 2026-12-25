@@ -5,6 +5,7 @@
 import catalogJson from "../../../ext/host/main/codepuppy-models.json"
 import { BYOK_ADAPTERS } from "../../../ext/host/main/byok-adapters"
 import { CODEPUPPY_SETTINGS_DEFAULTS } from "../../src/shared/settings-adapters"
+import { chatOf } from "./chat"
 
 export type Released = { page: string; look: "light" | "dark" }
 declare const window: Window & { __released: Released; __missing: string[]; __unrouted: string[]; api: unknown }
@@ -162,7 +163,8 @@ const api = {
   providers: { keyStatus: async () => Object.fromEntries(catalog.byokProviders.map((provider) => [provider.id, { configured: false, source: "none" }])), listCustom: async () => [] },
   moderation: { check: async () => false },
   sessionInspector: {
-    contextBreakdown: async () => ({ ok: false, code: "unavailable", message: "" }),
+    // 答完一轮才有水位;1% 与原生端截图里那段对话相同。
+    contextBreakdown: async () => (chat.isRunning || waits ? { ok: false, code: "unavailable", message: "" } : { ok: true, usedTokens: 1_310, windowTokens: 131_072 }),
     contextDetail: async () => ({ ok: false, code: "unavailable", message: "" }),
     stats: async () => ({ ok: false, code: "unavailable", message: "" }),
   },
@@ -246,6 +248,8 @@ const messages = {
     ? [asked, answered([{ type: "text", text: "我先看看文件夹里有什么。" }, tool("running")], false)]
     : [asked, answered([{ type: "text", text: "我先看看文件夹里有什么。" }, tool("completed"), { type: "text", text: "文件夹里只有一份 **notes.txt**。这份周报说明了三件事：\n\n1. 原生窗口已经画出来\n2. 输入法可以组字\n3. 明暗两种外观都看过\n\n```bash\ncat notes.txt\n```" }], true)],
 } as Record<string, unknown[]>
+const chat = chatOf(page, { now: NOW, session: CHAT, agent, model })
+if (chat.messages) messages[CHAT] = chat.messages
 const sessions = [session(CHAT, "看看周报文件夹", 1), session("ses_2", "把周报改成三段", 60 * 5), session("ses_3", "整理上周的会议记录", 60 * 26, DEFAULT_FOLDER)]
 const permissions = waits ? [{ id: "per_1", sessionID: CHAT, action: "shell", resources: [COMMAND], save: ["ls *"], source: { type: "tool", messageID: "msg_02", id: "call_1" }, metadata: { command: COMMAND } }] : []
 const directoryOf = (url: URL) => url.searchParams.get("location[directory]") ?? DEFAULT_FOLDER
@@ -273,18 +277,18 @@ const routes: Array<[string, RegExp, (url: URL, match: RegExpMatchArray) => unkn
     const search = url.searchParams.get("search")
     return { data: sessions.filter((item) => (!id || item.projectID === id) && (!directory || item.location.directory === directory) && (!search || item.title.includes(search))), cursor: {} }
   }],
-  ["GET", /^\/api\/session\/active$/, () => ({ data: waits ? { [CHAT]: {} } : {} })],
+  ["GET", /^\/api\/session\/active$/, () => ({ data: waits || chat.isRunning ? { [CHAT]: {} } : {} })],
   ["GET", /^\/api\/session\/([^/]+)$/, (_, m) => ({ data: sessions.find((item) => item.id === m[1]) })],
   ["GET", /^\/api\/session\/([^/]+)\/message$/, (url, m) => ({ data: url.searchParams.get("order") === "asc" ? (messages[m[1]!] ?? []) : [...(messages[m[1]!] ?? [])].reverse(), cursor: {} })],
-  ["GET", /^\/api\/session\/([^/]+)\/inbox$/, () => ({ data: [] })],
+  ["GET", /^\/api\/session\/([^/]+)\/inbox$/, () => ({ data: chat.inbox })],
   ["GET", /^\/api\/session\/([^/]+)\/diff$/, () => ({ data: [] })],
   ["GET", /^\/api\/session\/([^/]+)\/permission$/, () => ({ data: permissions })],
   ["GET", /^\/api\/permission\/request$/, () => ({ data: permissions })],
-  ["GET", /^\/api\/form$/, () => ({ data: [] })],
+  ["GET", /^\/api\/form$/, () => ({ data: chat.forms })],
   ["GET", /^\/api\/mcp$/, () => ({ data: [] })],
   ["GET", /^\/api\/mcp\/resource$/, () => ({ data: { resources: [], templates: [] } })],
-  ["GET", /^\/api\/agent$/, () => ({ data: ["build", "codepuppy-ask"].map((id) => ({ id, name: id, mode: "primary", hidden: false, request: { settings: {} }, permissions: [] })) })],
-  ["GET", /^\/api\/(command|skill)$/, () => ({ data: [] })],
+  ["GET", /^\/api\/agent$/, () => ({ data: [...["build", "codepuppy-ask"].map((id) => ({ id, mode: "primary" })), ...chat.agents].map((one) => ({ name: one.id, hidden: false, request: { settings: {} }, permissions: [], ...one })) })],
+  ["GET", /^\/api\/(command|skill)$/, (_, m) => ({ data: m[1] === "command" ? chat.commands : [] })],
   ["GET", /^\/api\/provider\/([^/]+)$/, (_, m) => ({ data: { id: m[1], name: "Code Puppy", settings: {} } })],
   ["GET", /^\/api\/provider$/, () => ({ data: [{ id: model.providerID, name: "Code Puppy", settings: {} }] })],
   ["GET", /^\/api\/model$/, () => ({ data: listed })],

@@ -11,6 +11,8 @@
 
 #[path = "../support/candidate.rs"]
 mod candidate;
+#[path = "../support/chats.rs"]
+mod chats;
 #[path = "../support/entrypoints.rs"]
 mod entrypoints;
 #[path = "../support/wave1.rs"]
@@ -39,7 +41,7 @@ use codepuppy_ui::Locale;
 use codepuppy_ui::host::{ElementInfo, Env, Runtime, write_png};
 use entrypoints::*;
 use feature_automation::FeatureAction as AutomationAction;
-use feature_conversation::{COMPOSER, TIER_BUTTON};
+use feature_conversation::{COMPOSER, MODEL_BUTTON, MODELS, TIER_BUTTON, TIERS};
 use production::CountingKeys;
 use serde_json::json;
 use support::*;
@@ -61,9 +63,11 @@ const DAILY: &str = "每天汇总周报";
 fn main() {
     let words: Vec<String> = std::env::args().skip(1).collect();
     let [page, look, out] = &words[..] else { return usage() };
-    if !PAGES.contains(&page.as_str()) || !["light", "dark"].contains(&look.as_str()) {
+    let is_known = PAGES.contains(&page.as_str()) || chats::PAGES.contains(&page.as_str());
+    if !is_known || !["light", "dark"].contains(&look.as_str()) {
         return usage();
     }
+    let size = chats::size_of(page).unwrap_or(SIZE);
 
     let home = TempRoot::new("page", BuildChannel::Dev);
     std::fs::create_dir_all(home.path.join("data")).unwrap();
@@ -76,12 +80,16 @@ fn main() {
     let machine = Machine::behind(Gateway::start(&world.platform), world, &folder, clock, 0);
     let (host, _) = machine.start_in(Locale::ZhCn);
     let shell = host.open_window_with(Surface::Workspace, Locale::ZhCn, None);
-    let mut app = App { rt: opened(shell.headless(SIZE, Env::new(false, SCALE))), machine: &machine };
+    let mut app = App { rt: opened(shell.headless(size, Env::new(false, SCALE))), machine: &machine };
 
     app.begins(look == "dark");
     app.shows(page);
-    refresh(&mut app.rt);
-    let (width, height, rgba) = picture::pixels(&mut app.rt, SIZE, SCALE);
+    // The pointer goes where nothing answers to it, and what it left has the time to fade.
+    app.rt.pointer_move(size.0 / 2.0, 2.0);
+    for _ in 0..30 {
+        app.rt.frame(1.0 / 30.0);
+    }
+    let (width, height, rgba) = picture::pixels(&mut app.rt, size, SCALE);
     write_png(Path::new(out), width, height, &rgba).unwrap();
     let drawn: Vec<String> = app.rt.elements().iter().filter_map(measured).collect();
     std::fs::write(Path::new(out).with_extension("txt"), drawn.join("\n") + "\n").unwrap();
@@ -99,7 +107,8 @@ fn measured(info: &ElementInfo) -> Option<String> {
 }
 
 fn usage() {
-    eprintln!("usage: native_page <{}> <light|dark> <out.png>", PAGES.join("|"));
+    let pages = [&PAGES[..], &chats::PAGES[..]].concat().join("|");
+    eprintln!("usage: native_page <{pages}> <light|dark> <out.png>");
     std::process::exit(2);
 }
 
@@ -146,14 +155,17 @@ impl App<'_> {
         self.press(&model);
         go(&mut self.rt, Surface::Conversation);
         self.until("the models", |rt| host_of(rt).window_models(id_of(rt)).send_block.is_none());
+        // The folder was chosen in the rail, which is closed on the released side.
+        press(&mut self.rt, Surface::Workspace.tab_key());
     }
 
     fn shows(&mut self, page: &str) {
         match page {
+            page if chats::PAGES.contains(&page) => chats::shows(&mut self.rt, self.machine, page),
             "home" => {}
             "approval" => {
                 self.press(TIER_BUTTON);
-                self.press("conversation/tier-ask");
+                self.press(&format!("{TIERS}#1"));
                 self.asks();
                 self.until("the card", |rt| element(rt, &card("allow-once")).is_some());
             }
@@ -163,9 +175,8 @@ impl App<'_> {
                 compose(&mut self.rt, COMPOSER, "ba san jian shi", &WRITTEN.join("\n"));
             }
             "model-picker" => {
-                go(&mut self.rt, Surface::Models);
-                self.press("models/picker");
-                self.until("the models", |rt| offers(rt, "models/picker-option-platform", FLASH).is_some());
+                self.press(MODEL_BUTTON);
+                self.until("the models", |rt| element(rt, &format!("{MODELS}#0")).is_some());
             }
             "settings" => go(&mut self.rt, Surface::Settings),
             "account" => go(&mut self.rt, Surface::Account),

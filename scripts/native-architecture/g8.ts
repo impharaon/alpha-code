@@ -556,9 +556,10 @@ export function collectG8Violations(
         for (const expr of below(one.body)) {
           const helper = expr.kind === "call" && expr.callee.kind === "path" ? listHelpers.get(expr.callee.segments.at(-1)!) : undefined
           if (helper !== undefined && expr.kind === "call" && expr.args[helper]) keys.add(expr.args[helper])
-          const literal = expr.kind === "struct" ? expr.fields.filter(field => /^command$|_cmd$/.test(field.name) && field.value.kind === "text") : []
+          const given = expr.kind === "struct" ? expr.fields.filter(field => /^command$|_cmd$/.test(field.name)).map(field => field.value)
+            : expr.kind === "method" && expr.name === "press" ? expr.args : []
           const names = expr.kind === "path" ? [keys.has(expr) ? constantOf(file, expr.offset, expr.segments) : commandOf(file, expr.offset, expr.segments)]
-            : [readCommand(expr), ...literal.map(field => field.value.kind === "text" ? field.value.value : undefined)]
+            : [readCommand(expr), ...given.map(value => value.kind === "text" ? value.value : undefined)]
           for (const name of names) {
             if (!name || taken.has(name) || missed.has(name)) continue
             missed.add(name)

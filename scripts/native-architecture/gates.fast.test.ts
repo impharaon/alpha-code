@@ -1878,7 +1878,8 @@ test.if(hasRealWorkspace)("G6: building the Production host is not enough, the w
   }
   const renamed = chain(
     edit(BOOTSTRAP, built, `use self::production_host as build;\n    let app = build(options.workspace.as_deref(), instance)?;\n    let kept = app;`),
-    edit(BOOTSTRAP, "hand_over_links(&host, &options.deep_links);\n    hand_over_links(&host, later);\n    " + shown, "hand_over_links(&kept, &options.deep_links);\n    let mut window = kept.open_window(Surface::Models);"))
+    edit(BOOTSTRAP, "hand_over_links(&host, &options.deep_links);\n    hand_over_links(&host, later);\n    Ok(first_window(&host, ownership))", "hand_over_links(&kept, &options.deep_links);\n    Ok(first_window(&kept, ownership))"),
+    edit(BOOTSTRAP, shown, "let same = host;\n    let mut window = same.open_window(Surface::Models);"))
   expect(g6Of(renamed(realSources())).map(item => item.message), "the same host under other names").toEqual([])
 }, 20_000)
 
@@ -2154,7 +2155,7 @@ test.if(hasRealWorkspace)("G8: a real press, key or text box that is cut off on 
     ["the bills cannot be asked for again", rewrite(accountPage, /^ *READ_OVERVIEW_COMMAND => Some\(.*\n/m, ""), /the page of feature-account draws a control for READ_OVERVIEW_COMMAND, which its intent_action answers with nothing/],
     ["the way out of the menu is mapped to nothing", rewrite(accountMenu, /MenuAction::Account\(FeatureAction::SignOut \{ epoch \}\)/, "MenuAction::Help"), /no control and no key asks for FeatureAction::SignOut of feature-account/],
     ["the menu draws what only the page answers", rewrite(accountMenu, /Message::AccountMenuHelp, HELP_COMMAND/, "Message::AccountMenuHelp, crate::READ_OVERVIEW_COMMAND"), /menu\.rs:\d+: feature-action: the page of feature-account draws a control for READ_OVERVIEW_COMMAND, which its intent_action answers with nothing/],
-    ["a part of a page draws what the page does not take", rewrite("features/workspace/src/turn.rs", /command: TURN_READ_COMMAND/, 'command: "workspace.turn.other"'),
+    ["a part of a page draws what the page does not take", rewrite("features/workspace/src/turn.rs", /press\(TURN_READ_COMMAND\)/, 'press("workspace.turn.other")'),
       /turn\.rs:\d+: feature-action: the page of feature-workspace draws a control for workspace\.turn\.other, which its intent_action answers with nothing/],
     ["the help of the menu does nothing", rewrite(HOST_USE_CASES + "/account/menu.rs", /MenuAction::Help => ask\(.*\),/, "MenuAction::Help => Ok(()),"),
       /application\/account\/menu\.rs:\d+: feature-action: MenuAction::Help of feature-account is answered with Ok and nothing is done/],

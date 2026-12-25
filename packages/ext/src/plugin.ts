@@ -73,6 +73,7 @@ import { inProcessEngine } from "../host/main/in-process-engine"
 import { PROJECT_HIDDEN_DIR } from "../host/shared/project-hidden-dir"
 import { memoryContextSegment } from "./memory-context"
 import { registerLocationView } from "./location-view"
+import { awaitStop } from "./stopped-subagents"
 import { documentPythonEnvironmentRequest } from "./document-python-request"
 
 // ── `#1665` I2:进程级对象(定制中心桥 + 重载调度器)──────────────────────────────────────────────
@@ -424,6 +425,7 @@ export const CodePuppyExt: Plugin.Plugin = {
         // `#1669` R17:点名过助手的用户消息后面追加登记过的派发指令(绝不抛)。
         await mentions.context(event)
       }
+      await context.session.hook("context", (event, call) => awaitStop(event, call.signal))
       await context.session.hook("context", (event) => {
         if (bootstrap.network.egressProxy) processState().hubBridge.network.context(context.location.directory, event)
       })

@@ -79,6 +79,7 @@ pub(super) struct Job<S: UseCase> {
     has_kept_place: bool,
     is_for_account: bool,
     draws_all: bool,
+    ignores_engine: bool,
 }
 
 impl<S: UseCase> Job<S> {
@@ -96,6 +97,7 @@ impl<S: UseCase> Job<S> {
             has_kept_place: false,
             is_for_account: false,
             draws_all: true,
+            ignores_engine: false,
         }
     }
 
@@ -169,6 +171,13 @@ impl<S: UseCase> Job<S> {
         self.draws_all = false;
         self
     }
+
+    /// Settles and reports by data root, account and window, not by the engine generation.
+    pub(super) const fn across_engine(mut self) -> Self {
+        self.within = &[Scope::Account, Scope::Window];
+        self.ignores_engine = true;
+        self
+    }
 }
 
 fn told<S: UseCase>(end: impl FnOnce(&mut Own<'_, S>, Standing, &mut Effects) + Send + 'static) -> Settle<S> {
@@ -191,6 +200,7 @@ pub(super) struct HostWork {
     has_kept_place: bool,
     is_for_account: bool,
     draws_all: bool,
+    ignores_engine: bool,
 }
 
 impl<S: UseCase> From<Job<S>> for HostWork {
@@ -203,6 +213,7 @@ impl<S: UseCase> From<Job<S>> for HostWork {
             request,
             is_for_account: job.is_for_account,
             draws_all: job.draws_all,
+            ignores_engine: job.ignores_engine,
             work: Box::new(move || S::receipt(work())),
             lost: lost.map(S::receipt),
             not_begun: not_begun.map(S::receipt),
@@ -220,6 +231,7 @@ pub(super) struct Origin {
     root: u64,
     account: AccountEpoch,
     engine: EngineGeneration,
+    ignores_engine: bool,
     /// The folder and the chat of the window.
     chat: Option<(WorkspaceId, Option<SessionId>)>,
     request: Option<(&'static str, u64)>,
@@ -316,8 +328,9 @@ impl HostCore {
 
     /// `job` as a lane takes it, asked for now.
     pub(super) fn ticketed(&mut self, job: HostWork, is_next: bool) -> (Ticket, LaneWork<Option<HostReceipt>>) {
-        let HostWork { window, within, request, work, lost, not_begun, is_told, is_for_account, draws_all, .. } = job;
-        let ticket = Ticket { origin: self.origin(window, within, request), lost, not_begun, is_told, draws_all };
+        let origin = self.origin(&job);
+        let HostWork { within, work, lost, not_begun, is_told, is_for_account, draws_all, .. } = job;
+        let ticket = Ticket { origin, lost, not_begun, is_told, draws_all };
         let is_bound = is_next && within.contains(&Scope::Account) || is_for_account;
         let is_bound = is_bound && self.start.account_known();
         let account = self.account.service().filter(|_| is_bound).cloned();
@@ -335,16 +348,17 @@ impl HostCore {
         self.standing(&ticket.origin).is_current()
     }
 
-    fn origin(&mut self, window: Option<WindowId>, within: &'static [Scope], what: Option<&'static str>) -> Origin {
-        let chat = window.and_then(|window| self.windows.get(&window)).and_then(|state| state.chat.as_ref());
+    fn origin(&mut self, job: &HostWork) -> Origin {
+        let chat = job.window.and_then(|window| self.windows.get(&window)).and_then(|state| state.chat.as_ref());
         Origin {
-            window,
-            within,
+            window: job.window,
+            within: job.within,
             root: self.kernel.root(),
             account: self.account.epoch(),
             engine: self.server.generation(),
+            ignores_engine: job.ignores_engine,
             chat: chat.map(|chat| (chat.workspace.clone(), chat.session.clone())),
-            request: what.map(|what| (what, self.kernel.asked(window, what))),
+            request: job.request.map(|what| (what, self.kernel.asked(job.window, what))),
         }
     }
 
@@ -399,7 +413,8 @@ impl HostCore {
     fn end(&mut self, origin: &Origin, receipt: Option<HostReceipt>, why: Option<HostError>) {
         let standing = self.standing(origin);
         // An identity that has gone reports nothing, whatever the job was within.
-        let is_same = (origin.account, origin.engine) == (self.account.epoch(), self.server.generation());
+        let is_same = origin.account == self.account.epoch()
+            && (origin.ignores_engine || origin.engine == self.server.generation());
         let failure = self.settle(receipt, standing).or(why);
         // A failure is shown until a later press of the window is accepted: older work finishing
         // well says nothing about it.

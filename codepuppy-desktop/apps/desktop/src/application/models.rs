@@ -781,7 +781,8 @@ impl HostCore {
             let kept = store.update(AppStateCommand::SetSelectedModel(Some(model)));
             Box::new(move |_, _, _| kept.err().map(HostError::AppState))
         })
-        .asked_in(window);
+        .asked_in(window)
+        .across_engine();
         if let Err(refused) = self.submit(keep) {
             self.windows.tell(window, refused.into());
         }
@@ -1298,7 +1299,7 @@ impl HostCore {
                 kept.err().map(HostError::AppState)
             })
         };
-        let keep = Job::on(LaneName::Host, keep).asked_in(window);
+        let keep = Job::on(LaneName::Host, keep).asked_in(window).across_engine();
         let keep = keep.if_lost(|_, _, effects| effects.settle(ModelsEffect::SwitchStored(None)));
         if let Err(refused) = self.submit(keep) {
             self.models.show_switches(before);
@@ -3099,5 +3100,63 @@ mod tests {
         let catalog = host.core.borrow().models.catalog.catalog.clone().unwrap();
         let ids: Vec<&str> = catalog.platform_models.iter().map(|model| model.id.as_str()).collect();
         assert_eq!(ids, ["qwen4-max"]);
+    }
+
+    #[test]
+    fn a_model_or_switch_save_failure_is_still_reported_after_engine_replacement() {
+        let root = Root::new();
+        let engine = Engine::over(&root, &["glm-5.3"]);
+        let host = start(&root, &engine, account(true, true, true), StartOrder::BeforeFirstFrame);
+        let entry = codepuppy_models::custom_providers::CustomProviderEntryV1 {
+            provider_id: ProviderId::new("lab").unwrap(),
+            display_name: String::from("Lab"),
+            protocol: codepuppy_models::catalog_wire::ProviderProtocol::OpenAiCompatible,
+            base_url: String::from("https://lab.example.com/v1"),
+            models: vec![codepuppy_models::custom_providers::CustomModelEntryV1 {
+                id: ModelId::new("lab-large").unwrap(),
+                image_input: false,
+            }],
+            enabled: true,
+            has_credential: false,
+        };
+        host.edit_custom_providers(CustomProviderEdit::Add(entry)).unwrap();
+
+        let app_path = root.0.join(codepuppy_storage::relative_path(LayoutKey::App));
+        write(&app_path, b"{not valid json");
+        let expected = Some(HostError::AppState(AppStateWriteError::Corrupt));
+
+        // 1. Model choice write fails after the engine generation advances: the original window hears of it.
+        let mut page = Page::open(&host);
+        let release = host.core.borrow_mut().hold_lane(LaneName::Host);
+        let model = model_key(ModelSource::Platform, PLATFORM, "glm-5.3");
+        host.models_action(page.window, ModelsAction::Select(model.clone())).unwrap();
+        let next_gen = EngineGeneration::new(host.core.borrow().server.generation().get() + 1);
+        host.session_stream_reconnected(next_gen);
+        drop(release);
+        page.settle();
+        assert_eq!(host.job_error(page.window), expected, "model choice failure survives engine replacement");
+
+        // 2. Service switch write fails after the engine generation advances: the original window hears of it.
+        let mut page2 = Page::open(&host);
+        let release = host.core.borrow_mut().hold_lane(LaneName::Host);
+        host.picker_action(
+            page2.window,
+            PickerAction::ToggleCustomProvider { provider_id: ProviderId::new("lab").unwrap(), enabled: false },
+        )
+        .unwrap();
+        let next_gen = EngineGeneration::new(host.core.borrow().server.generation().get() + 1);
+        host.session_stream_reconnected(next_gen);
+        drop(release);
+        page2.settle();
+        assert_eq!(host.job_error(page2.window), expected, "service switch failure survives engine replacement");
+
+        // 3. An account change still suppresses stale failures.
+        let mut page3 = Page::open(&host);
+        let release = host.core.borrow_mut().hold_lane(LaneName::Host);
+        host.models_action(page3.window, ModelsAction::Select(model)).unwrap();
+        host.core.borrow_mut().account.set_epoch(AccountEpoch::new(99));
+        drop(release);
+        page3.settle();
+        assert_eq!(host.job_error(page3.window), None, "account change still suppresses stale failure");
     }
 }

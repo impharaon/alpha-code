@@ -4,18 +4,18 @@
 //! Whatever asks the network runs on the cloud lane with handles taken on the host's thread
 //! ([`CloudDesk`]), so no window, automation or engine caller waits for it. The desk belongs to the
 //! account it was taken under: work that starts after the account changed sends nothing, and an
-//! answer that arrives after it is the ledger's to freeze, never the new account's to see.
+//! answer that arrives after it goes on the record of the account that asked, never to the new one.
 
 use std::time::Duration;
 
 use codepuppy_account::{AccountStatusV1, CredentialGeneration, PlatformPurposeScope, TokenPurpose};
 use codepuppy_cloud::video_archive::{ArchiveAttachment, ArchiveMessage, ArchiveMime, MAX_CLIP_BYTES};
 use codepuppy_cloud::{
-    ArchiveResponseClass, ArchiveTurnOutcome, ArtifactRef, ChatArchiveCoordinator, ChatArchiveTurn, CloudAnswer,
-    CloudContext, CloudFailure, CloudJobService, CloudRequestPlanner, CloudRoute, CloudToolCall, CloudTransportPort,
-    DirectCloudHttpRequest, DispatchOutcome, DomainError as CloudError, FirstPartyCloudTool, GeneratedImage, JobStatus,
-    ModerationRefresh, ModerationVerdict, ReconcileFinding, UploadIntent, VideoAction, VideoAnswer, VideoFailure,
-    VideoStanding, VideoState, VideoTranscript,
+    AccountNow, ArchiveResponseClass, ArchiveTurnOutcome, ArtifactRef, ChatArchiveCoordinator, ChatArchiveTurn,
+    CloudAnswer, CloudContext, CloudFailure, CloudJobService, CloudRequestPlanner, CloudRoute, CloudToolCall,
+    CloudTransportPort, DirectCloudHttpRequest, DispatchOutcome, DomainError as CloudError, FirstPartyCloudTool,
+    GeneratedImage, JobStatus, ModerationRefresh, ModerationVerdict, ReconcileFinding, UploadIntent, VideoAction,
+    VideoAnswer, VideoFailure, VideoStanding, VideoState, VideoTranscript,
 };
 use codepuppy_contracts::entities::{AccountId, CloudAuthMode, CloudJobId, CloudScheduleId, RiskClassification};
 use codepuppy_contracts::ports::MonotonicInstant;
@@ -35,7 +35,6 @@ use feature_conversation::InlineApprovalView;
 
 use self::runs::Followed;
 use self::tasks::Admission;
-use super::receipts::nothing;
 use super::sidecar_answers::{AnswerGate, AnswerNotes, FencedCloudState};
 use super::use_cases::UseCase;
 use super::*;
@@ -203,18 +202,21 @@ impl FinishedTurn {
     }
 }
 
-/// The account epoch as it is right now, on whichever thread asks.
+/// Who is signed in right now, on whichever thread asks.
 enum LiveEpoch {
     Account(Arc<AccountService>),
-    /// A build without an account domain has one epoch.
+    /// A build without an account domain has one account.
     Fixed(AccountEpoch),
 }
 
 impl codepuppy_cloud::AccountEpochPort for LiveEpoch {
-    fn current_epoch(&self) -> AccountEpoch {
+    fn current(&self) -> AccountNow {
         match self {
-            Self::Account(service) => service.current_epoch(),
-            Self::Fixed(epoch) => *epoch,
+            Self::Account(service) => {
+                let now = service.snapshot();
+                AccountNow { epoch: now.epoch, id: now.account.clone() }
+            }
+            Self::Fixed(epoch) => AccountNow { epoch: *epoch, id: AccountId::new("local").ok() },
         }
     }
 }
@@ -380,6 +382,8 @@ pub(super) struct CloudDesk {
     consents: codepuppy_cloud::UploadConsentLedger,
     ids: Arc<dyn IdMintPort>,
     pub(super) clock: Arc<dyn ClockPort>,
+    /// Whose runs it is about.
+    account: Option<AccountId>,
     live: LiveEpoch,
     /// The credentials held when the desk was taken.
     credentials: Option<CredentialGeneration>,
@@ -471,7 +475,8 @@ impl CloudDesk {
     /// asked again later: the job goes on without it.
     fn follow_transcript(&self, call: &CloudToolCall, job: CloudJobId) -> TranscriptNews {
         let asked = self.run(|jobs, planner, ctx| jobs.query(&job, planner, ctx));
-        match (self.jobs.answer_to(self.line.epoch, call), asked) {
+        let known = self.account.as_ref().and_then(|account| self.jobs.answer_to(account, call));
+        match (known, asked) {
             (Some(transcript), _) => TranscriptNews::Ready(transcript),
             (None, Ok(status)) if !status.phase.is_terminal() => TranscriptNews::Running(job),
             (None, Err(CloudError::Unreachable)) => TranscriptNews::Running(job),
@@ -568,17 +573,18 @@ impl CloudDesk {
     /// Looks up every run whose outcome is unknown, as far as the cloud answers that, and asks about
     /// every job that may still run. No request is sent again; a job nobody waits for is stopped.
     fn follow_runs(&self) -> (Result<(), CloudError>, Vec<JobStatus>) {
+        let Some(account) = &self.account else { return (Ok(()), Vec::new()) };
         let looked_up = self.run(|jobs, _, ctx| {
             let mut looked_up = Ok(());
-            for request in jobs.unknown(self.line.epoch) {
+            for request in jobs.unknown(account) {
                 looked_up = looked_up.and(jobs.reconcile(&request, ctx).map(|_| ()));
             }
             looked_up
         });
-        let running = self.jobs.pollable(self.line.epoch);
+        let running = self.jobs.pollable(account);
         let running: Vec<CloudJobId> = running.iter().filter_map(codepuppy_cloud::PendingRun::job).cloned().collect();
         let (followed, heard) = self.follow_jobs(&running);
-        for job in self.jobs.unwanted(self.line.epoch) {
+        for job in self.jobs.unwanted(account) {
             // The cloud did not hear that nobody waits for it any more.
             self.cancel(&job);
         }
@@ -632,11 +638,11 @@ impl CloudHost {
         self.held.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The work that reads the pending runs and, with a transport, reconciles them read-only under
-    /// `epoch`. Nothing is sent again.
+    /// The work that reads the pending runs and, with a transport, reconciles those of whoever is signed in
+    /// by then. Nothing is sent again.
     pub(super) fn restore(&self, epoch: AccountEpoch) -> impl FnOnce() -> RestoredCloud + Send + use<> {
         let (storage, transport) = (Arc::clone(&self.storage), self.transport.clone());
-        let (ids, clock) = (Arc::clone(&self.ids), Arc::clone(&self.clock));
+        let (ids, clock, account) = (Arc::clone(&self.ids), Arc::clone(&self.clock), self.live(epoch));
         move || {
             let service = CloudJobService::load(storage.as_ref());
             let recovery = match (service.as_ref(), transport) {
@@ -646,7 +652,7 @@ impl CloudHost {
                         storage: storage.as_ref(),
                         ids: ids.as_ref(),
                         clock: clock.as_ref(),
-                        account: &epoch,
+                        account: &account,
                     };
                     Some(service.recover_on_startup(&ctx))
                 }
@@ -702,7 +708,13 @@ impl CloudHost {
         }
     }
 
-    /// The epoch as it is whenever it is asked for; `epoch` in a build without an account domain.
+    /// Whose sign-in `epoch` is, as long as that account is there. What it runs in the cloud is found by this.
+    pub(super) fn whose(&self, epoch: AccountEpoch) -> Option<AccountId> {
+        let now = codepuppy_cloud::AccountEpochPort::current(&self.live(epoch));
+        now.id.filter(|_| now.epoch == epoch)
+    }
+
+    /// The account as it is whenever it is asked for; `epoch` in a build without an account domain.
     fn live(&self, epoch: AccountEpoch) -> LiveEpoch {
         match &self.account {
             Some((service, _)) => LiveEpoch::Account(Arc::clone(service)),
@@ -725,6 +737,7 @@ impl CloudHost {
             consents: self.held().consents.clone(),
             ids: Arc::clone(&self.ids),
             clock: Arc::clone(&self.clock),
+            account: self.whose(epoch),
             live: self.live(epoch),
             credentials: self.account.as_ref().map(|(service, _)| service.snapshot().credential_generation),
         })
@@ -1013,11 +1026,8 @@ pub(super) enum CloudEffect {
         key: PrefetchKey,
         news: TranscriptNews,
     },
-    /// The pending runs were read under `epoch`.
-    Restored {
-        runs: Box<RestoredCloud>,
-        epoch: AccountEpoch,
-    },
+    /// The pending runs were read.
+    Restored(Box<RestoredCloud>),
     /// Something moved in the tasks: what is due for them now is done.
     FollowTasks,
 }
@@ -1057,30 +1067,6 @@ impl CloudScope {
     }
 }
 
-/// A cloud transport that never connects; used only to fence runs, which sends nothing.
-struct NoCloud;
-
-impl codepuppy_cloud::CloudTransportPort for NoCloud {
-    fn send(
-        &self,
-        _request: &codepuppy_cloud::DirectCloudHttpRequest,
-    ) -> Result<
-        codepuppy_cloud::CloudAnswer,
-        codepuppy_contracts::primitives::MutationFailure<codepuppy_cloud::CloudFailure>,
-    > {
-        Err(codepuppy_contracts::primitives::MutationFailure::Ambiguous {
-            correlation_id: String::new(),
-            cause: codepuppy_contracts::primitives::AmbiguousCause::Transport,
-        })
-    }
-
-    fn reconcile_by_request_id(&self, _epoch: AccountEpoch, _request: &RequestId) -> codepuppy_cloud::ReconcileFinding {
-        codepuppy_cloud::ReconcileFinding::Unreachable {
-            cause: codepuppy_contracts::primitives::AmbiguousCause::Transport,
-        }
-    }
-}
-
 /// `work` for the cloud lane, after which the use case that asked settles what it found.
 pub(super) fn cloud_job<S: UseCase, T: Send + 'static>(
     window: Option<WindowId>,
@@ -1099,34 +1085,23 @@ pub(super) fn cloud_job<S: UseCase, T: Send + 'static>(
 }
 
 impl HostCore {
-    pub(super) fn cloud_frozen(&self) -> usize {
-        self.cloud.host.read().map_or(0, |service| service.runs().iter().filter(|run| run.is_frozen()).count())
+    /// Whose tasks in the cloud are shown, followed and changed now.
+    pub(super) fn cloud_account(&self) -> Option<AccountId> {
+        self.cloud.host.whose(self.account.epoch())
     }
 
-    /// Freezes the runs of every account but the one of `epoch`, drops the questions they were
-    /// answered, and saves that on the cloud lane: an account change waits for no disk. Sends nothing.
-    pub(super) fn fence_cloud(&mut self, epoch: AccountEpoch) {
-        let Some(service) = self.cloud.host.read() else { return };
-        if !service.account_changed(epoch).changed {
-            return;
+    /// How many runs wait until their own account signs in again.
+    pub(super) fn cloud_waiting(&self) -> usize {
+        let (Some(jobs), account) = (self.cloud.host.read(), self.cloud_account()) else { return 0 };
+        jobs.runs().iter().filter(|run| Some(&run.account) != account.as_ref()).count()
+    }
+
+    /// The account is the one of `epoch` now. What is on record of the cloud stays; it is each account's own.
+    pub(super) fn cloud_follows(&self, epoch: AccountEpoch) {
+        self.cloud.host.retain_consents(epoch);
+        if let Some(jobs) = self.cloud.host.read() {
+            jobs.account_changed(epoch);
         }
-        let cloud = Arc::clone(&self.cloud.host);
-        let save = move || {
-            // The account may have changed again since: what counts is the one signed in now.
-            let current = codepuppy_cloud::AccountEpochPort::current_epoch(&cloud.live(epoch));
-            let ctx = CloudContext {
-                transport: &NoCloud,
-                storage: cloud.storage.as_ref(),
-                ids: cloud.ids.as_ref(),
-                clock: cloud.clock.as_ref(),
-                account: &current,
-            };
-            // A write that fails leaves the ledger marked unsaved: the next one saves this too.
-            service.apply(codepuppy_cloud::Command::AccountChanged(current), &ctx).ok();
-            nothing::<CloudScope>()
-        };
-        // A lane that takes nothing leaves it unsaved as well, and the next start freezes them again.
-        self.submit(Job::on(LaneName::Cloud, save)).ok();
     }
 
     pub(super) fn cloud_effect(&mut self, effect: CloudEffect) -> Result<(), HostError> {
@@ -1141,26 +1116,19 @@ impl HostCore {
             }
             CloudEffect::TranscriptRead { key, call } => self.transcript_file_read(&key, call.map(|call| *call)),
             CloudEffect::TranscriptHeard { key, news } => self.transcript_heard(&key, news),
-            CloudEffect::Restored { runs, epoch } => {
-                self.cloud.host.restored(*runs);
-                if epoch != self.account.epoch() {
-                    // The account changed while they were read.
-                    self.fence_cloud(self.account.epoch());
-                }
-            }
+            CloudEffect::Restored(runs) => self.cloud.host.restored(*runs),
         }
         Ok(())
     }
 
-    /// Reads the pending runs of the account that is signed in now, on the cloud lane. When its worker ends
+    /// Reads the pending runs on the cloud lane. When its worker ends
     /// first they stay unread, and a dispatch says that the cloud is not available.
     pub(super) fn read_cloud_runs(&mut self) -> Result<(), TaskSubmitError> {
-        let epoch = self.account.epoch();
-        let restore = self.cloud.host.restore(epoch);
+        let restore = self.cloud.host.restore(self.account.epoch());
         self.queue(Job::on(LaneName::Cloud, move || -> Settle<CloudScope> {
             let runs = Box::new(restore());
             Box::new(move |_, _, effects| {
-                effects.look_again(CloudEffect::Restored { runs, epoch });
+                effects.look_again(CloudEffect::Restored(runs));
                 None
             })
         }))
@@ -1307,7 +1275,8 @@ impl HostCore {
             return self.transcript_heard(key, TranscriptNews::Failed(reason));
         };
         let epoch = self.account.epoch();
-        if let Some(known) = self.cloud.host.read().and_then(|jobs| jobs.answer_to(epoch, &call)) {
+        let known = self.cloud.host.read().zip(self.cloud_account());
+        if let Some(known) = known.and_then(|(jobs, account)| jobs.answer_to(&account, &call)) {
             return self.transcript_heard(key, TranscriptNews::Ready(known));
         }
         let allowed = {
@@ -1877,7 +1846,7 @@ impl CloudScope {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod tests {
+pub(super) mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -2070,15 +2039,8 @@ mod tests {
         }
     }
 
-    /// Someone who signed in, with one credential per purpose.
-    fn signed_in(now: UtcTimestamp) -> Arc<AccountService> {
-        let service = AccountService::new(
-            Box::new(Forgets),
-            Box::new(ManualClock::starting_at(now)),
-            EnvironmentsV1::locked().unwrap(),
-            EnvironmentTier::Dev,
-            AccountEpoch::new(1),
-        );
+    /// The sign-in of somebody at `now`, with one credential per purpose.
+    pub(in crate::application) fn grant(now: UtcTimestamp) -> SignInGrant {
         let expires = UtcTimestamp::from_epoch_millis(now.epoch_millis() + 3_600_000);
         let token = |name: &str| AccessToken::new(Redacted::new(name.to_owned()), expires).unwrap();
         let credentials = IssuedCredentials {
@@ -2094,8 +2056,18 @@ mod tests {
             display_name: String::from("a"),
             masked_phone_or_email: String::from("a@example.test"),
         };
-        let grant = SignInGrant { identity, edition: None, credentials, discovery: None };
-        service.complete_sign_in(AccountEpoch::new(1), grant).unwrap();
+        SignInGrant { identity, edition: None, credentials, discovery: None }
+    }
+
+    fn signed_in(now: UtcTimestamp) -> Arc<AccountService> {
+        let service = AccountService::new(
+            Box::new(Forgets),
+            Box::new(ManualClock::starting_at(now)),
+            EnvironmentsV1::locked().unwrap(),
+            EnvironmentTier::Dev,
+            AccountEpoch::new(1),
+        );
+        service.complete_sign_in(AccountEpoch::new(1), grant(now)).unwrap();
         Arc::new(service)
     }
 
@@ -2624,56 +2596,6 @@ mod tests {
             assert_eq!((refused.code.as_str(), refused.message), (code, says));
         }
         assert_eq!(cloud.asked(), Vec::new());
-    }
-
-    #[test]
-    fn an_account_change_freezes_the_runs_at_once_and_saves_them_off_the_host_thread() {
-        let cloud = Cloud::start(|_| (202, br#"{"schema_version":1,"job_id":"job_1","status":"queued"}"#.to_vec()));
-        let files = Arc::new(Files::default());
-        let connected = connected_with(&cloud, Arc::clone(&files), clock());
-        let epoch = connected.1;
-        let dispatch = CloudToolCall::new(FirstPartyCloudTool::Dispatch, br#"{"kind":"code-review"}"#.to_vec());
-        connected.0.desk(epoch).unwrap().send(&dispatch).unwrap();
-        let (host, _) = application("fenced", connected);
-        let before = files.0.lock().unwrap().len();
-
-        host.core.borrow_mut().fence_cloud(epoch.next());
-        assert_eq!(host.core.borrow().cloud_frozen(), 1, "at once, whenever it is saved");
-        host.core.borrow_mut().fence_cloud(epoch.next());
-        host.flush_background();
-        let written = files.0.lock().unwrap();
-        let [(file, bytes, writer)] = &written[before..] else { panic!("saved {} times", written.len() - before) };
-        assert_eq!(*file, CloudStateFile::PendingRuns);
-        assert!(String::from_utf8_lossy(bytes).contains("\"frozen\""));
-        assert_ne!(*writer, std::thread::current().id(), "no frame waits for the disk");
-    }
-
-    #[test]
-    fn an_account_change_takes_answered_questions_off_the_disk_although_nothing_runs() {
-        let cloud = Cloud::start(|line| match line {
-            DISPATCH => (202, clip_job("queued", &serde_json::Value::Null)),
-            CLIP_JOB => (200, clip_job("completed", &part_answer())),
-            _ => (404, Vec::new()),
-        });
-        let (files, media) = (Arc::new(Files::default()), Folder::new("signs-out"));
-        write(&media.0.join("a.mp4"), CLIP);
-        let connected = connected_with(&cloud, Arc::clone(&files), clock());
-        let epoch = connected.1;
-        let id = step(&connected, &media, "call_1", start_of("a.mp4")).unwrap().request_id;
-        let answered = step(&connected, &media, "call_1", VideoAction::Query(id)).unwrap();
-        assert!(matches!(answered.state, VideoState::Answered { .. }), "{answered:?}");
-        let (host, _) = application("signs-out", connected);
-        let before = files.0.lock().unwrap().len();
-
-        // Once per account: the same one again changes nothing.
-        host.core.borrow_mut().fence_cloud(epoch.next());
-        host.core.borrow_mut().fence_cloud(epoch.next());
-        host.flush_background();
-        let written = files.0.lock().unwrap();
-        let [(file, bytes, writer)] = &written[before..] else { panic!("saved {} times", written.len() - before) };
-        assert_eq!((*file, host.core.borrow().cloud_frozen()), (CloudStateFile::PendingRuns, 0));
-        assert!(!String::from_utf8_lossy(bytes).contains("job_clip"));
-        assert_ne!(*writer, std::thread::current().id(), "no frame waits for the disk");
     }
 
     // ── questions about a clip ──────────────────────────────────────────────────────────────

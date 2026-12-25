@@ -5,7 +5,7 @@ use codepuppy_contracts::layout::CloudStateFile;
 use codepuppy_contracts::ports::ClockPort;
 use codepuppy_contracts::primitives::{CurrencyCode, MoneyMinor, Redacted, Sha256Digest, UtcTimestamp};
 
-use super::{FakeAccount, Harness, epoch, job};
+use super::{FakeAccount, Harness, account, epoch, job};
 use crate::DomainError;
 use crate::jobs::{CloudAnswer, CloudJobService, DispatchOutcome, ReconcileFinding};
 use crate::limits::{CheckedLimits, PayloadRejection};
@@ -84,10 +84,10 @@ fn video_jobs_resume_after_a_restart_and_finished_footage_is_not_paid_for_twice(
 
     let mut recovery = VideoCloudRecovery::new(8);
     let restarted = CloudJobService::load(h.storage.as_ref()).unwrap();
-    let resumable = recovery.resumable(&restarted, epoch(1));
+    let resumable = recovery.resumable(&restarted, &account(1));
     assert_eq!(resumable.len(), 1);
     assert_eq!((resumable[0].job.clone(), resumable[0].source), (job("job_video"), clip()));
-    assert_eq!(recovery.plan(&restarted, epoch(1), &clip()), VideoPlan::AttachInflight { job: job("job_video") });
+    assert_eq!(recovery.plan(&restarted, &account(1), &clip()), VideoPlan::AttachInflight { job: job("job_video") });
 
     let other_range = VideoSource { range: SourceRange::new(0, 1000).unwrap(), ..clip() };
     let mismatched = VIDEO_RESULT.replace("\"end_ms\": 3000", "\"end_ms\": 1000");
@@ -100,8 +100,8 @@ fn video_jobs_resume_after_a_restart_and_finished_footage_is_not_paid_for_twice(
     let transcript = recovery.complete(&restarted, &job("job_video"), VIDEO_RESULT.as_bytes(), &h.ctx()).unwrap();
     assert_eq!(transcript.text, "仅用于平台 wire 序列化校验");
     assert!(restarted.runs().is_empty());
-    assert_eq!(recovery.plan(&restarted, epoch(1), &clip()), VideoPlan::UseCached(transcript));
-    assert_eq!(recovery.plan(&restarted, epoch(1), &other_range), VideoPlan::Dispatch);
+    assert_eq!(recovery.plan(&restarted, &account(1), &clip()), VideoPlan::UseCached(transcript));
+    assert_eq!(recovery.plan(&restarted, &account(1), &other_range), VideoPlan::Dispatch);
     assert_eq!(h.transport.send_count(), 1);
 }
 
@@ -119,14 +119,14 @@ fn another_accounts_video_job_is_never_resumed() {
     let mut recovery = VideoCloudRecovery::new(1);
     let restarted = CloudJobService::load(h.storage.as_ref()).unwrap();
     restarted.recover_on_startup(&h.ctx());
-    assert!(recovery.resumable(&restarted, epoch(2)).is_empty());
-    assert_eq!(recovery.plan(&restarted, epoch(2), &clip()), VideoPlan::Dispatch);
+    assert!(recovery.resumable(&restarted, &account(2)).is_empty());
+    assert_eq!(recovery.plan(&restarted, &account(2), &clip()), VideoPlan::Dispatch);
     assert_eq!(
         recovery.complete(&restarted, &job("job_video"), VIDEO_RESULT.as_bytes(), &h.ctx()),
         Err(DomainError::StaleEpoch)
     );
-    assert!(recovery.cached(epoch(1), &clip()).is_none());
-    assert!(recovery.cached(epoch(2), &clip()).is_none());
+    assert!(recovery.cached(&account(1), &clip()).is_none());
+    assert!(recovery.cached(&account(2), &clip()).is_none());
 }
 
 fn ambiguous_timeout() -> Result<CloudAnswer, codepuppy_contracts::primitives::MutationFailure<crate::CloudFailure>> {
@@ -157,12 +157,16 @@ fn an_unconfirmed_video_request_is_looked_up_by_its_request_id_and_never_dispatc
         VideoPlan::ReconcileByRequestId { request_id: request_id.clone(), idempotency_key: idempotency_key.clone() };
 
     let recovery = VideoCloudRecovery::new(8);
-    assert_eq!(recovery.plan(&jobs, epoch(1), &clip()), reconcile, "asking again never mints a billable request");
+    assert_eq!(recovery.plan(&jobs, &account(1), &clip()), reconcile, "asking again never mints a billable request");
     let restarted = CloudJobService::load(h.storage.as_ref()).unwrap();
-    assert_eq!(VideoCloudRecovery::new(8).plan(&restarted, epoch(1), &clip()), reconcile, "nor after a restart");
+    assert_eq!(VideoCloudRecovery::new(8).plan(&restarted, &account(1), &clip()), reconcile, "nor after a restart");
     let other_range = VideoSource { range: SourceRange::new(0, 1000).unwrap(), ..clip() };
-    assert_eq!(recovery.plan(&restarted, epoch(1), &other_range), VideoPlan::Dispatch);
-    assert_eq!(recovery.plan(&restarted, epoch(2), &clip()), VideoPlan::Dispatch, "another account owns nothing here");
+    assert_eq!(recovery.plan(&restarted, &account(1), &other_range), VideoPlan::Dispatch);
+    assert_eq!(
+        recovery.plan(&restarted, &account(2), &clip()),
+        VideoPlan::Dispatch,
+        "another account owns nothing here"
+    );
 
     // Only a read-only lookup proving the platform never received the request allows a resend,
     // and the resend keeps the request id and the idempotency key.
@@ -172,14 +176,14 @@ fn an_unconfirmed_video_request_is_looked_up_by_its_request_id_and_never_dispatc
         DispatchOutcome::NotReceived { request_id: request_id.clone() }
     );
     assert_eq!(
-        recovery.plan(&restarted, epoch(1), &clip()),
+        recovery.plan(&restarted, &account(1), &clip()),
         VideoPlan::ResendNotReceived { request_id: request_id.clone(), idempotency_key: idempotency_key.clone() }
     );
     h.transport.answer(Ok(CloudAnswer::Accepted { job: job("job_video") }));
     restarted.send_again(&request_id, &video_call(clip()), &planner, &h.ctx()).unwrap();
     let resent = h.transport.sent(1);
     assert_eq!((resent.request_id(), resent.idempotency_key()), (&request_id, Some(&idempotency_key)));
-    assert_eq!(recovery.plan(&restarted, epoch(1), &clip()), VideoPlan::AttachInflight { job: job("job_video") });
+    assert_eq!(recovery.plan(&restarted, &account(1), &clip()), VideoPlan::AttachInflight { job: job("job_video") });
     assert_eq!(h.transport.send_count(), 2);
     assert_eq!(h.transport.lookup_count(), 2);
 }
@@ -192,7 +196,7 @@ fn a_video_request_ledgered_before_a_crash_is_looked_up_not_dispatched() {
     let document = PendingRunsDocument {
         runs: vec![PendingRun {
             request_id: request_id.clone(),
-            epoch: epoch(1),
+            account: account(1),
             tool: FirstPartyCloudTool::VideoUnderstand,
             idempotency_key: IdempotencyKey::for_request(&request_id),
             created_at: UtcTimestamp::from_epoch_millis(1),
@@ -207,7 +211,7 @@ fn a_video_request_ledgered_before_a_crash_is_looked_up_not_dispatched() {
     h.storage.put(CloudStateFile::PendingRuns, &serde_json::to_vec(&document).unwrap());
     let jobs = CloudJobService::load(h.storage.as_ref()).unwrap();
     assert_eq!(
-        VideoCloudRecovery::new(1).plan(&jobs, epoch(1), &clip()),
+        VideoCloudRecovery::new(1).plan(&jobs, &account(1), &clip()),
         VideoPlan::ReconcileByRequestId {
             request_id: request_id.clone(),
             idempotency_key: IdempotencyKey::for_request(&request_id)
@@ -228,18 +232,14 @@ fn a_transcript_is_only_served_to_the_account_that_paid_for_it() {
     let mut recovery = VideoCloudRecovery::new(8);
     let transcript = recovery.complete(&jobs, &job("job_video"), VIDEO_RESULT.as_bytes(), &h.ctx()).unwrap();
 
-    assert_eq!(recovery.plan(&jobs, epoch(1), &clip()), VideoPlan::UseCached(transcript.clone()));
+    assert_eq!(recovery.plan(&jobs, &account(1), &clip()), VideoPlan::UseCached(transcript.clone()));
     assert_eq!(
-        recovery.plan(&jobs, epoch(2), &clip()),
+        recovery.plan(&jobs, &account(2), &clip()),
         VideoPlan::Dispatch,
         "account B never sees account A's footage"
     );
-    assert!(recovery.cached(epoch(2), &clip()).is_none());
-    assert_eq!(recovery.cached(epoch(1), &clip()), Some(&transcript));
-
-    h.account.switch_to(2);
-    recovery.account_changed(epoch(2));
-    assert!(recovery.cached(epoch(1), &clip()).is_none(), "an earlier account's transcripts are dropped");
+    assert!(recovery.cached(&account(2), &clip()).is_none());
+    assert_eq!(recovery.cached(&account(1), &clip()), Some(&transcript));
 }
 
 fn turn(text: &str) -> ChatArchiveTurn {
@@ -621,15 +621,12 @@ fn a_video_job_that_outlived_the_app_is_followed_to_its_transcript_and_never_pai
     assert_eq!(jobs.runs().len(), 1);
 
     jobs.record_status(&video_status("completed", VIDEO_JOB_RESULT), &h.ctx()).unwrap();
-    let transcript = jobs.transcript(epoch(1), &clip()).unwrap();
+    let transcript = jobs.transcript(&account(1), &clip()).unwrap();
     assert_eq!(transcript.text, "仅用于平台 wire 序列化校验");
     let again = jobs.ask_video(&call, clip_bytes, &planner, &h.ctx()).unwrap();
     assert_eq!(again, VideoAnswer::Transcript(transcript));
     assert_eq!((h.transport.send_count(), jobs.runs().len()), (1, 0));
-
-    h.account.switch_to(2);
-    jobs.apply(crate::Command::AccountChanged(epoch(2)), &h.ctx()).unwrap();
-    assert_eq!(jobs.transcript(epoch(1), &clip()), None, "an earlier account's transcript is dropped");
+    assert_eq!(jobs.transcript(&account(2), &clip()), None);
 }
 
 #[test]

@@ -71,12 +71,12 @@ pub(crate) struct Admission {
 pub(crate) enum TaskStep {
     #[default]
     Open,
-    /// The user chooses the folder for the results of this `task`.
-    Choosing { task: Vec<u8>, kind: String },
+    /// The user chooses the folder for the results of this `task`, which `account` pays for.
+    Choosing { task: Vec<u8>, kind: String, account: AccountId },
     /// The task is on its way.
     Sending,
-    /// The cloud took the task under this request of the account `epoch`.
-    Sent { request: RequestId, epoch: AccountEpoch },
+    /// The cloud took the task under this request of `account`.
+    Sent { request: RequestId, account: AccountId },
 }
 
 /// What a window has in one form.
@@ -193,7 +193,21 @@ impl CloudScope {
     }
 }
 
+impl TaskPage {
+    /// The task it sent, when that is one of `runs`.
+    fn run_among<'a>(&self, runs: &'a [RunActivity]) -> Option<&'a RunActivity> {
+        let TaskStep::Sent { request, account } = &self.step else { return None };
+        runs.iter().find(|run| (&run.request_id, &run.account) == (request, account))
+    }
+}
+
 impl HostCore {
+    /// What the account that is signed in runs or ran in the cloud.
+    fn runs_of_mine(&self) -> Vec<RunActivity> {
+        let known = self.cloud.host.read().zip(self.cloud_account());
+        known.map(|(jobs, account)| jobs.activity(&account)).unwrap_or_default()
+    }
+
     /// The forms the abilities page of `window` shows, in their order. The one that checks code takes it from
     /// a project and has no fields.
     pub(super) fn shown_tasks(&self, window: WindowId) -> Vec<ShownTask> {
@@ -241,18 +255,12 @@ impl HostCore {
         let Some(state) = self.windows.get(&window) else { return Vec::new() };
         let shown = self.shown_tasks(window);
         let (epoch, gate, blank) = (self.account.epoch(), self.task_gate(), TaskPage::default());
-        let runs = self.cloud.host.read().filter(|_| !shown.is_empty()).map(|jobs| jobs.activity(epoch));
-        let runs = runs.unwrap_or_default();
+        let runs = if shown.is_empty() { Vec::new() } else { self.runs_of_mine() };
         let is_one = shown.len() == 1;
         let is_told = matches!(state.parts.extensions().shown(), Shown::Offer { .. });
         let view = |ShownTask { key, form }: &ShownTask| {
             let page = state.parts.cloud().tasks.get(key).unwrap_or(&blank);
-            let run = match &page.step {
-                TaskStep::Sent { request, epoch: own } if *own == epoch => {
-                    runs.iter().find(|run| run.request_id == *request)
-                }
-                _ => None,
-            };
+            let run = page.run_among(&runs);
             let job = run.and_then(|run| run.job.as_ref());
             binding::view(
                 &binding::Shown {
@@ -324,19 +332,15 @@ impl HostCore {
         let Some(ShownTask { key, form }) = shown.filter(|_| self.task_gate() == CloudTaskGate::Ready) else {
             return Ok(());
         };
-        let runs = self.cloud.host.read().map(|jobs| jobs.activity(self.account.epoch())).unwrap_or_default();
+        let Some(account) = self.cloud_account() else { return Ok(()) };
+        let runs = self.runs_of_mine();
         let is_begun = self.on_task(window, &key, |page| {
-            let is_busy = match &page.step {
-                TaskStep::Open => false,
-                TaskStep::Choosing { .. } | TaskStep::Sending => true,
-                TaskStep::Sent { request, .. } => {
-                    runs.iter().any(|run| run.request_id == *request && !binding::is_over(run))
-                }
-            };
+            let is_busy = matches!(page.step, TaskStep::Choosing { .. } | TaskStep::Sending)
+                || page.run_among(&runs).is_some_and(|run| !binding::is_over(run));
             let Some(task) = form.compose(&page.typed).filter(|_| !is_busy) else { return false };
             let typed = std::mem::take(&mut page.typed);
-            *page =
-                TaskPage { typed, step: TaskStep::Choosing { task, kind: form.kind.clone() }, ..TaskPage::default() };
+            let step = TaskStep::Choosing { task, kind: form.kind.clone(), account };
+            *page = TaskPage { typed, step, ..TaskPage::default() };
             true
         });
         if is_begun == Some(true) {
@@ -348,8 +352,12 @@ impl HostCore {
     /// The folder for the results of the task `key` was chosen, or none was.
     fn send_task(&mut self, window: WindowId, key: TaskKey, folder: Option<PathBuf>) -> Result<(), HostError> {
         let step = self.on_task(window, &key, |page| std::mem::take(&mut page.step));
-        let (Some(TaskStep::Choosing { task, kind }), Some(folder)) = (step, folder) else { return Ok(()) };
-        let (desk, epoch) = (self.cloud_desk()?, self.account.epoch());
+        let (Some(TaskStep::Choosing { task, kind, account }), Some(folder)) = (step, folder) else { return Ok(()) };
+        // Whoever signed in meanwhile did not ask for it.
+        if self.cloud_account().as_ref() != Some(&account) {
+            return Err(CloudError::StaleEpoch.into());
+        }
+        let desk = self.cloud_desk()?;
         let catalog = I18nCatalog::new(self.kernel.locale);
         let work = move |desk: &CloudDesk| {
             let real = directory_identity(&folder).ok().map(|real| real.canonical);
@@ -370,7 +378,7 @@ impl HostCore {
                 return None;
             }
             let (step, failure, error) = match came {
-                Sent::Taken(request) => (TaskStep::Sent { request, epoch }, None, None),
+                Sent::Taken(request) => (TaskStep::Sent { request, account }, None, None),
                 Sent::Failed(failure) => (TaskStep::Open, Some(failure), None),
                 Sent::Left => (TaskStep::Open, None, None),
                 Sent::Error(error) => (TaskStep::Open, None, Some(error.into())),
@@ -460,10 +468,8 @@ impl HostCore {
     fn task_run(&self, window: WindowId, index: usize) -> Option<(TaskKey, RunActivity)> {
         let ShownTask { key, .. } = self.shown_tasks(window).into_iter().nth(index)?;
         let page = self.windows.get(&window)?.parts.cloud().tasks.get(&key)?;
-        let TaskStep::Sent { request, epoch } = &page.step else { return None };
-        let runs = self.cloud.host.read()?.activity(*epoch);
-        let run = runs.into_iter().find(|run| run.request_id == *request)?;
-        (*epoch == self.account.epoch()).then_some((key, run))
+        let run = page.run_among(&self.runs_of_mine())?.clone();
+        Some((key, run))
     }
 
     /// Has the cloud stop the task of the form at `index`. The form says why it could not.

@@ -8,19 +8,20 @@
 //! nobody knows whether it arrived: the cloud knows it by that key and starts it once, so whoever
 //! asks for the same task again gets the one there is. A new call never
 //! takes a request id a ledgered run holds, and an answer never rebinds a run to another job.
-//! When the account changes, runs of the earlier epoch are frozen: they are never polled,
-//! resent or allowed to attach artifacts under the new account.
+//! Everything on record is of one account, by its identity: the number of a sign-in is used again
+//! after a restart. Under another account a run is never polled, resent, stopped or fetched, and
+//! nothing is deleted. It waits, and goes on when its own account signs in again.
 //!
 //! The ledger is one shared handle: a clone is the same ledger. A submission, a lookup or a status
-//! read runs on whichever thread may wait for the network, while windows read the runs and an
-//! account change freezes them. No lock is held while the network answers, and one request id is
-//! only ever worked on by one caller at a time.
+//! read runs on whichever thread may wait for the network, while windows read the runs and the
+//! account changes. No lock is held while the network answers, and one request id is only ever
+//! worked on by one caller at a time.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use codepuppy_contracts::entities::{AccountEpoch, CloudJobId, RequestId};
+use codepuppy_contracts::entities::{AccountEpoch, AccountId, CloudJobId, RequestId};
 use codepuppy_contracts::layout::CloudStateFile;
 use codepuppy_contracts::ports::{ClockPort, IdMintPort, MonotonicInstant};
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, Sha256Digest, UtcTimestamp};
@@ -35,7 +36,7 @@ use crate::video_archive::request::{Question, failure_code};
 use crate::video_archive::{
     EndedVideo, ModerationKeywordStore, VideoAsk, VideoCloudRecovery, VideoSource, decode_video_result,
 };
-use crate::{AccountEpochPort, CloudStoragePorts, CloudTransportPort, Command, DomainError, Snapshot};
+use crate::{AccountEpochPort, AccountNow, CloudStoragePorts, CloudTransportPort, Command, DomainError, Snapshot};
 
 /// Version of the pending-runs document this build writes and reads.
 pub const PENDING_RUNS_SCHEMA_VERSION: u32 = 1;
@@ -121,11 +122,6 @@ pub enum PendingState {
     Unconfirmed { cause: AmbiguousCause },
     /// The cloud confirmed it never received the request.
     NotReceived,
-    /// The account changed; the run belongs to an earlier epoch and is never resumed.
-    Frozen {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        job: Option<CloudJobId>,
-    },
 }
 
 impl PendingState {
@@ -133,7 +129,6 @@ impl PendingState {
     pub const fn job(&self) -> Option<&CloudJobId> {
         match self {
             Self::Accepted { job, .. } => Some(job),
-            Self::Frozen { job } => job.as_ref(),
             _ => None,
         }
     }
@@ -149,7 +144,8 @@ impl PendingState {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PendingRun {
     pub request_id: RequestId,
-    pub epoch: AccountEpoch,
+    /// Whose it is.
+    pub account: AccountId,
     pub tool: FirstPartyCloudTool,
     pub idempotency_key: IdempotencyKey,
     pub created_at: UtcTimestamp,
@@ -171,10 +167,6 @@ impl PendingRun {
     pub const fn job(&self) -> Option<&CloudJobId> {
         self.state.job()
     }
-
-    pub const fn is_frozen(&self) -> bool {
-        matches!(self.state, PendingState::Frozen { .. })
-    }
 }
 
 /// The pending-runs file.
@@ -183,9 +175,9 @@ impl PendingRun {
 pub struct PendingRunsDocument {
     pub schema_version: u32,
     pub runs: Vec<PendingRun>,
-    /// The video questions of the account whose jobs ended, newest last. Their answers are not kept
-    /// here: the jobs have them. Each stays until the account changes or its job is gone, so its
-    /// request id finds it however many came after it.
+    /// The video questions whose jobs ended, newest last. Their answers are not kept here: the jobs
+    /// have them. Each stays until its job is gone, so its request id finds it however many came
+    /// after it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ended: Vec<EndedVideo>,
     /// The jobs that ended and whose files are not saved yet, oldest first.
@@ -214,7 +206,8 @@ pub enum DispatchOutcome {
     NotReceived { request_id: RequestId },
     /// The cloud ran the synchronous call but its answer was lost.
     ReceivedWithoutResult { request_id: RequestId },
-    /// The account changed while the request was in flight; nothing was attached.
+    /// The account changed while the request was in flight. What the cloud said is on record for the
+    /// account that asked, and nobody else hears it.
     DiscardedStaleEpoch { request_id: RequestId },
 }
 
@@ -230,9 +223,7 @@ pub struct SettledRun {
 /// Result of the startup pass over the ledger.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RecoveryReport {
-    /// Runs of earlier epochs frozen by this pass.
-    pub frozen: usize,
-    /// Runs of the current epoch looked up read-only, with their new standing.
+    /// Runs of the current account looked up read-only, with their new standing.
     pub reconciled: Vec<DispatchOutcome>,
     /// Lookups whose answer contradicted the job a run is bound to; those runs were left as
     /// they were.
@@ -249,20 +240,10 @@ pub struct CloudContext<'a> {
     pub account: &'a dyn AccountEpochPort,
 }
 
-/// Finished runs of the current account kept in memory, newest last.
+/// Finished runs kept in memory, newest last.
 const RECENT_RUNS: usize = 20;
 /// Finished video transcripts kept in memory. The answer to an older question is read from its job.
 const TRANSCRIPTS: usize = 64;
-
-/// What an account change closed off.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Fenced {
-    /// How many runs were frozen.
-    pub frozen: usize,
-    /// Whether the ledger changed, so that it is to be saved. That is also so when nothing ran any
-    /// more and only questions that had ended were taken off the record.
-    pub changed: bool,
-}
 
 /// The pending-runs file as it is in memory, and what the cloud said about its runs since.
 #[derive(Debug, Default)]
@@ -277,7 +258,7 @@ pub(crate) struct Ledger {
     pub(crate) asked: BTreeMap<CloudJobId, MonotonicInstant>,
     /// The attempts at the files of jobs that ended.
     pub(crate) tries: BTreeMap<CloudJobId, Tries>,
-    /// Runs of the current account that left the ledger in this process.
+    /// Runs that left the ledger in this process.
     recent: VecDeque<RunActivity>,
 }
 
@@ -301,35 +282,16 @@ impl Ledger {
 
     /// The run of the task `call` asks for, when the same chat or form asked for it before and nobody knows
     /// whether that arrived.
-    fn unheard(&self, epoch: AccountEpoch, call: &CloudToolCall) -> Option<usize> {
+    fn unheard(&self, account: &AccountId, call: &CloudToolCall) -> Option<usize> {
         let (is_task, body) = (call.tool == FirstPartyCloudTool::Dispatch, Sha256Digest::hash_bytes(&call.body));
         let session = |order: &Option<TaskOrder>| order.as_ref().and_then(|order| order.session.clone());
         self.document.runs.iter().position(|run| {
             is_task
-                && (run.tool, run.epoch, run.body_digest) == (call.tool, epoch, body)
+                && (run.tool, &run.account, run.body_digest) == (call.tool, account, body)
                 && run.state.is_unheard()
                 && session(&run.order) == session(&call.order)
                 && !self.busy.contains(&run.request_id)
         })
-    }
-
-    /// Freezes every run of an epoch other than `current` and drops what ended under one.
-    fn freeze(&mut self, current: AccountEpoch) -> Fenced {
-        let mut frozen = 0;
-        for run in self.document.runs.iter_mut().filter(|run| run.epoch != current && !run.is_frozen()) {
-            if let Some(job) = run.job() {
-                self.phases.remove(job);
-                self.asked.remove(job);
-            }
-            run.state = PendingState::Frozen { job: run.job().cloned() };
-            frozen += 1;
-        }
-        self.recent.retain(|run| run.epoch == current);
-        let ended = self.document.ended.len();
-        self.document.ended.retain(|ended| ended.epoch == current);
-        let changed = frozen > 0 || self.document.ended.len() != ended;
-        self.unsaved |= changed;
-        Fenced { frozen, changed }
     }
 
     /// Keeps `run`, whose `job` ended with an answer unless there is a `failure`, on record if it asked
@@ -338,7 +300,7 @@ impl Ledger {
         let Some(video) = run.video else { return };
         self.document.ended.push(EndedVideo {
             request_id: run.request_id.clone(),
-            epoch: run.epoch,
+            account: run.account.clone(),
             job: job.clone(),
             video,
             body_digest: run.body_digest,
@@ -393,6 +355,20 @@ struct Shared {
 
 fn held<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
     lock.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What the caller of a request of `epoch` hears of its `outcome`: nothing once that account has left.
+fn heard(
+    outcome: DispatchOutcome,
+    request_id: &RequestId,
+    epoch: AccountEpoch,
+    ctx: &CloudContext<'_>,
+) -> DispatchOutcome {
+    if ctx.account.current_epoch() == epoch {
+        outcome
+    } else {
+        DispatchOutcome::DiscardedStaleEpoch { request_id: request_id.clone() }
+    }
 }
 
 /// One request id a caller is working on; released when the caller is done, however it ends.
@@ -489,11 +465,10 @@ impl CloudJobService {
         ledger.position(request_id).map(|index| ledger.document.runs[index].clone())
     }
 
-    /// What `epoch`'s account runs or ran in the cloud, newest first. Runs of an earlier account
-    /// are not its own and are left out.
-    pub fn activity(&self, epoch: AccountEpoch) -> Vec<RunActivity> {
+    /// What `account` runs or ran in the cloud, newest first. Runs of another one are left out.
+    pub fn activity(&self, account: &AccountId) -> Vec<RunActivity> {
         let ledger = self.ledger();
-        let running = ledger.document.runs.iter().filter(|run| run.epoch == epoch && !run.is_frozen()).map(|run| {
+        let running = ledger.document.runs.iter().filter(|run| run.account == *account).map(|run| {
             let phase = match &run.state {
                 PendingState::Accepted { job, .. } => {
                     ledger.phases.get(job).copied().map_or(RunPhase::Accepted, RunPhase::Job)
@@ -503,10 +478,10 @@ impl CloudJobService {
             };
             RunActivity::of(run, phase)
         });
-        let due = ledger.document.due.iter().filter(|due| due.epoch == epoch);
+        let due = ledger.document.due.iter().filter(|due| due.account == *account);
         let due = due.map(|due| due.activity(due.delivery(&ledger.tries)));
         let mut activity: Vec<RunActivity> =
-            ledger.recent.iter().filter(|run| run.epoch == epoch).cloned().chain(due).chain(running).collect();
+            ledger.recent.iter().filter(|run| run.account == *account).cloned().chain(due).chain(running).collect();
         activity.sort_by_key(|run| std::cmp::Reverse(run.created_at));
         activity
     }
@@ -514,24 +489,9 @@ impl CloudJobService {
     /// Applies a state change from the composition root.
     pub fn apply(&self, command: Command, ctx: &CloudContext<'_>) -> Result<Snapshot, DomainError> {
         match command {
-            Command::AccountChanged(epoch) => {
-                self.fence(epoch, ctx.storage);
-                // Also what an earlier change left in memory only.
-                self.flush(ctx.storage).ok();
-            }
+            Command::AccountChanged(epoch) => self.account_changed(epoch),
             Command::JobSettled { job } => {
                 self.settle_job(&job, ctx)?;
-            }
-            Command::DiscardFrozen => {
-                let discarded = {
-                    let mut ledger = self.ledger();
-                    let before = ledger.document.runs.len();
-                    ledger.document.runs.retain(|run| !run.is_frozen());
-                    ledger.document.runs.len() != before
-                };
-                if discarded {
-                    self.persist(ctx.storage)?;
-                }
             }
         }
         Ok(self.snapshot())
@@ -540,7 +500,7 @@ impl CloudJobService {
     /// Sends one tool call. Billable calls are ledgered first; if the ledger cannot be
     /// written the call is not sent. A video question that is on record already, on its way or
     /// answered, is refused. A task that was asked for before, and nobody knows whether that arrived, is
-    /// asked for under the key it had.
+    /// asked for under the key it had. What is billable is not sent while nobody is signed in to pay.
     pub fn dispatch(
         &self,
         call: &CloudToolCall,
@@ -558,18 +518,17 @@ impl CloudJobService {
         planner: &CloudRequestPlanner<'_>,
         ctx: &CloudContext<'_>,
     ) -> Result<DispatchOutcome, DomainError> {
-        let epoch = ctx.account.current_epoch();
-        self.fence(epoch, ctx.storage);
-        let question = Question::of(epoch, call);
+        let AccountNow { epoch, id: account } = ctx.account.current();
+        let question = account.as_ref().and_then(|account| Question::of(account, call));
         let (request, _claim) = {
             // The id, the plan and the ledger entry are one step: no other call can take the id, and
             // two that ask the same about the same footage do not both pay for it, also when the
             // other one got its answer since this one looked.
             let mut ledger = self.ledger();
-            if question.is_some_and(|question| question.is_on_record(&ledger.document)) {
+            if question.as_ref().is_some_and(|question| question.is_on_record(&ledger.document)) {
                 return Err(DomainError::InvalidState);
             }
-            if let Some(index) = ledger.unheard(epoch, call) {
+            if let Some(index) = account.as_ref().and_then(|account| ledger.unheard(account, call)) {
                 let run = &mut ledger.document.runs[index];
                 run.order.clone_from(&call.order);
                 let request_id = run.request_id.clone();
@@ -578,13 +537,19 @@ impl CloudJobService {
             }
             let request_id = ledger.mint_free_request_id(ctx.ids)?;
             let request = planner.plan_tool_call(epoch, request_id.clone(), call)?;
+            let payer = match account {
+                None if call.tool.is_billable() => {
+                    return Ok(DispatchOutcome::Refused { request_id, failure: CloudFailure::Unauthorized });
+                }
+                account => account.filter(|_| call.tool.is_billable()),
+            };
             ledger.busy.insert(request_id.clone());
             let claim = Claim { service: self, request_id: request_id.clone() };
-            if call.tool.is_billable() {
+            if let Some(account) = payer {
                 let idempotency_key = IdempotencyKey::for_request(&request_id);
                 ledger.document.runs.push(PendingRun {
                     request_id,
-                    epoch,
+                    account,
                     tool: call.tool,
                     idempotency_key,
                     created_at: ctx.clock.now_utc(),
@@ -659,21 +624,21 @@ impl CloudJobService {
         if let Err(MutationFailure::Definite { error }) = &answer
             && is_unknown
             && error.leaves_open()
-            && ctx.account.current_epoch() == epoch
         {
             self.set_state(request_id, run.state, ctx.storage)?;
-            return Ok(DispatchOutcome::Refused { request_id: request_id.clone(), failure: error.clone() });
+            let refused = DispatchOutcome::Refused { request_id: request_id.clone(), failure: error.clone() };
+            return Ok(heard(refused, request_id, epoch, ctx));
         }
         self.settle_answer(&request, answer, ctx)
     }
 
-    /// Startup pass: freezes runs of earlier epochs and looks up, read-only, every run of the
-    /// current epoch whose outcome is unknown. Nothing is resent.
+    /// Startup pass: looks up, read-only, every run of the current account whose outcome is unknown.
+    /// Nothing is resent, and those of other accounts wait for theirs.
     pub fn recover_on_startup(&self, ctx: &CloudContext<'_>) -> RecoveryReport {
-        let epoch = ctx.account.current_epoch();
-        let Fenced { frozen, .. } = self.fence(epoch, ctx.storage);
-        let mut report = RecoveryReport { frozen, ..RecoveryReport::default() };
-        let unknown = if ctx.transport.looks_up_requests() { self.unknown(epoch) } else { Vec::new() };
+        let AccountNow { epoch, id: account } = ctx.account.current();
+        let mut report = RecoveryReport::default();
+        let account = account.filter(|_| ctx.transport.looks_up_requests());
+        let unknown = account.map(|account| self.unknown(&account)).unwrap_or_default();
         for request_id in unknown {
             // One a caller works on right now is settled by that caller.
             let Ok(_claim) = self.claim(&request_id) else { continue };
@@ -686,25 +651,25 @@ impl CloudJobService {
         report
     }
 
-    /// Runs of `epoch` whose outcome is unknown.
-    pub fn unknown(&self, epoch: AccountEpoch) -> Vec<RequestId> {
+    /// Runs of `account` whose outcome is unknown.
+    pub fn unknown(&self, account: &AccountId) -> Vec<RequestId> {
         self.ledger()
             .document
             .runs
             .iter()
-            .filter(|run| run.epoch == epoch)
+            .filter(|run| run.account == *account)
             .filter(|run| matches!(run.state, PendingState::PreCommitted | PendingState::Unconfirmed { .. }))
             .map(|run| run.request_id.clone())
             .collect()
     }
 
-    /// Accepted runs of `epoch`, the only ones that may be polled.
-    pub fn pollable(&self, epoch: AccountEpoch) -> Vec<PendingRun> {
+    /// Accepted runs of `account`, the only ones that may be polled.
+    pub fn pollable(&self, account: &AccountId) -> Vec<PendingRun> {
         self.ledger()
             .document
             .runs
             .iter()
-            .filter(|run| run.epoch == epoch && matches!(run.state, PendingState::Accepted { .. }))
+            .filter(|run| run.account == *account && matches!(run.state, PendingState::Accepted { .. }))
             .cloned()
             .collect()
     }
@@ -713,14 +678,14 @@ impl CloudJobService {
     /// shows its new phase. One that ended leaves the ledger; a finished video job's transcript is
     /// kept first, and an answer that does not decode leaves the run as it was. A job the ledger
     /// does not hold changes nothing, except that a video question that ended before gets its answer
-    /// back. One of an earlier account is refused.
+    /// back. One of another account is refused.
     pub fn record_status(&self, answer: &[u8], ctx: &CloudContext<'_>) -> Result<JobStatus, DomainError> {
         let status = JobStatus::decode(answer)?;
         let Some(run) = self.runs().into_iter().find(|run| run.job() == Some(&status.job)) else {
             self.record_ended(&status, ctx)?;
             return Ok(status);
         };
-        if run.is_frozen() || run.epoch != ctx.account.current_epoch() {
+        if !ctx.account.current().is(&run.account) {
             return Err(DomainError::StaleEpoch);
         }
         // Shown until the run leaves the ledger, so a finished job whose result cannot be read yet
@@ -740,7 +705,7 @@ impl CloudJobService {
         let failure = failed.then(|| failure_code(status.phase, status.result.as_deref()));
         self.settle(&status.job, Some(&status), failure, ctx)?;
         if let Some((source, transcript)) = transcript {
-            self.video().keep(run.epoch, source, run.body_digest, transcript);
+            self.video().keep(&run.account, source, run.body_digest, transcript);
         }
         if run.order.is_none() {
             let ended = RunActivity {
@@ -760,7 +725,7 @@ impl CloudJobService {
         let ended = {
             let mut ledger = self.ledger();
             let Some(ended) = ledger.document.ended.iter_mut().find(answered) else { return Ok(()) };
-            if ended.epoch != ctx.account.current_epoch() {
+            if !ctx.account.current().is(&ended.account) {
                 return Err(DomainError::StaleEpoch);
             }
             if status.phase.is_terminal() && status.phase != JobPhase::Completed {
@@ -773,7 +738,7 @@ impl CloudJobService {
         } else if status.phase == JobPhase::Completed {
             let result = status.result.as_deref().ok_or(DomainError::ContractIncompatible)?;
             let transcript = decode_video_result(result, ended.video.range)?;
-            self.video().keep(ended.epoch, ended.video, ended.body_digest, transcript);
+            self.video().keep(&ended.account, ended.video, ended.body_digest, transcript);
         }
         Ok(())
     }
@@ -851,18 +816,18 @@ impl CloudJobService {
         }
     }
 
-    /// Allows attaching `job`'s artifacts only for an accepted run of the current epoch.
+    /// Allows attaching `job`'s artifacts only for an accepted run of the current account.
     pub fn authorize_artifacts(&self, job: &CloudJobId, ctx: &CloudContext<'_>) -> Result<RequestId, DomainError> {
         let ledger = self.ledger();
         let run = ledger.document.runs.iter().find(|run| run.job() == Some(job)).ok_or(DomainError::UnknownJob)?;
-        if run.is_frozen() || run.epoch != ctx.account.current_epoch() {
+        if !ctx.account.current().is(&run.account) {
             return Err(DomainError::StaleEpoch);
         }
         Ok(run.request_id.clone())
     }
 
-    /// Removes the run of a job that reached a terminal state. A run of another epoch stays
-    /// frozen and is not settled into the current account.
+    /// Removes the run of a job that reached a terminal state. One of another account stays as it is
+    /// until that one asks about it.
     pub fn settle_job(&self, job: &CloudJobId, ctx: &CloudContext<'_>) -> Result<SettledRun, DomainError> {
         self.settle(job, None, None, ctx)
     }
@@ -876,12 +841,12 @@ impl CloudJobService {
         failure: Option<String>,
         ctx: &CloudContext<'_>,
     ) -> Result<SettledRun, DomainError> {
-        self.fence(ctx.account.current_epoch(), ctx.storage);
+        let now = ctx.account.current();
         let run = {
             let mut ledger = self.ledger();
             let index =
                 ledger.document.runs.iter().position(|run| run.job() == Some(job)).ok_or(DomainError::UnknownJob)?;
-            if ledger.document.runs[index].is_frozen() {
+            if !now.is(&ledger.document.runs[index].account) {
                 return Err(DomainError::StaleEpoch);
             }
             ledger.phases.remove(job);
@@ -903,23 +868,10 @@ impl CloudJobService {
         if unsaved { self.persist(storage) } else { Ok(()) }
     }
 
-    /// The account is `current` now: runs, transcripts and keywords of every other one are closed
-    /// off, in memory only, so this waits for no disk. A ledger that changed is to be saved
-    /// ([`Self::flush`]).
-    pub fn account_changed(&self, current: AccountEpoch) -> Fenced {
-        let fenced = self.ledger().freeze(current);
-        self.video().account_changed(current);
+    /// The sign-in is `current` now. What an earlier one runs, ran or was answered stays on record for its
+    /// account; the keywords read for it are dropped.
+    pub fn account_changed(&self, current: AccountEpoch) {
         self.keywords().account_changed(current);
-        fenced
-    }
-
-    /// [`Self::account_changed`], saved at once.
-    pub(crate) fn fence(&self, current: AccountEpoch, storage: &dyn CloudStoragePorts) -> Fenced {
-        let fenced = self.account_changed(current);
-        if fenced.changed {
-            self.persist_best_effort(storage);
-        }
-        fenced
     }
 
     /// Takes `request_id` for one caller. Refused while another caller sends or looks it up: that
@@ -937,12 +889,12 @@ impl CloudJobService {
         request_id: &RequestId,
         ctx: &CloudContext<'_>,
     ) -> Result<(AccountEpoch, PendingRun), DomainError> {
-        let current = ctx.account.current_epoch();
-        self.fence(current, ctx.storage);
+        let now = ctx.account.current();
         let run = self.run(request_id).ok_or(DomainError::UnknownRequest)?;
-        if run.is_frozen() { Err(DomainError::StaleEpoch) } else { Ok((current, run)) }
+        if now.is(&run.account) { Ok((now.epoch, run)) } else { Err(DomainError::StaleEpoch) }
     }
 
+    /// Takes in what became of `request`, whoever is signed in by now: it is about the account that sent it.
     fn settle_answer(
         &self,
         request: &DirectCloudHttpRequest,
@@ -950,15 +902,7 @@ impl CloudJobService {
         ctx: &CloudContext<'_>,
     ) -> Result<DispatchOutcome, DomainError> {
         let request_id = request.request_id().clone();
-        if ctx.account.current_epoch() != request.epoch() {
-            let job = match &answer {
-                Ok(CloudAnswer::Accepted { job }) => Some(job.clone()),
-                _ => None,
-            };
-            self.freeze_late(&request_id, job, ctx.storage)?;
-            return Ok(DispatchOutcome::DiscardedStaleEpoch { request_id });
-        }
-        match answer {
+        let settled = match answer {
             Ok(CloudAnswer::Accepted { job }) => {
                 let accepted_at = ctx.clock.now_utc();
                 self.set_state(&request_id, PendingState::Accepted { job: job.clone(), accepted_at }, ctx.storage)?;
@@ -977,16 +921,19 @@ impl CloudJobService {
                     // A free read: nothing was charged and there is nothing to look up.
                     return Ok(DispatchOutcome::Unconfirmed { request_id, cause });
                 }
-                let finding = if ctx.transport.looks_up_requests() {
+                let is_here = ctx.account.current_epoch() == request.epoch();
+                let finding = if is_here && ctx.transport.looks_up_requests() {
                     ctx.transport.reconcile_by_request_id(request.epoch(), &request_id)
                 } else {
                     ReconcileFinding::Unreachable { cause }
                 };
                 self.apply_finding(&request_id, request.epoch(), finding, ctx)
             }
-        }
+        };
+        Ok(heard(settled?, request.request_id(), request.epoch(), ctx))
     }
 
+    /// Takes in what a lookup under `epoch` found, whoever is signed in by now.
     fn apply_finding(
         &self,
         request_id: &RequestId,
@@ -994,16 +941,9 @@ impl CloudJobService {
         finding: ReconcileFinding,
         ctx: &CloudContext<'_>,
     ) -> Result<DispatchOutcome, DomainError> {
+        let about = request_id;
         let request_id = request_id.clone();
-        if ctx.account.current_epoch() != epoch {
-            let job = match &finding {
-                ReconcileFinding::Received { job } => job.clone(),
-                _ => None,
-            };
-            self.freeze_late(&request_id, job, ctx.storage)?;
-            return Ok(DispatchOutcome::DiscardedStaleEpoch { request_id });
-        }
-        match finding {
+        let settled: Result<_, DomainError> = match finding {
             ReconcileFinding::Received { job: Some(job) } => {
                 let accepted_at = ctx.clock.now_utc();
                 self.set_state(&request_id, PendingState::Accepted { job: job.clone(), accepted_at }, ctx.storage)?;
@@ -1021,19 +961,8 @@ impl CloudJobService {
                 self.set_state(&request_id, PendingState::Unconfirmed { cause }, ctx.storage)?;
                 Ok(DispatchOutcome::Unconfirmed { request_id, cause })
             }
-        }
-    }
-
-    /// An answer that arrived after the account changed: the run is frozen and learns its job, so
-    /// the record says what the earlier account started. The change may have frozen it already.
-    fn freeze_late(
-        &self,
-        request_id: &RequestId,
-        job: Option<CloudJobId>,
-        storage: &dyn CloudStoragePorts,
-    ) -> Result<(), DomainError> {
-        let known = self.run(request_id).and_then(|run| run.job().cloned());
-        self.set_state(request_id, PendingState::Frozen { job: job.or(known) }, storage)
+        };
+        Ok(heard(settled?, about, epoch, ctx))
     }
 
     fn replace_state(&self, request_id: &RequestId, state: PendingState) {
@@ -1053,10 +982,7 @@ impl CloudJobService {
             let mut ledger = self.ledger();
             let Some(index) = ledger.position(request_id) else { return Ok(()) };
             ledger.check_binding(index, state.job())?;
-            // An account change that came in between froze the run: it learns its job, no more.
-            let frozen = ledger.document.runs[index].is_frozen();
-            ledger.document.runs[index].state =
-                if frozen { PendingState::Frozen { job: state.job().cloned() } } else { state };
+            ledger.document.runs[index].state = state;
         }
         self.persist_best_effort(storage);
         Ok(())

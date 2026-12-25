@@ -1689,6 +1689,10 @@ messages! {
         zh: "账户 {} 的云端任务，登录那个账户后才能改动",
         en: "Cloud tasks of {} can only be changed while signed in to that account."
     }
+    AutomationCloudFilesElsewhere = "automation.cloud.files-elsewhere" {
+        zh: "文件在账户 {} 的云端，登录那个账户后才能取回",
+        en: "The files are in the cloud of {}. Sign in to that account to get them."
+    }
     AutomationCloudStopped = "automation.cloud.stopped" {
         zh: "云端已暂停这个任务，可关掉再打开开关",
         en: "Paused by the cloud. Switch it off and on."

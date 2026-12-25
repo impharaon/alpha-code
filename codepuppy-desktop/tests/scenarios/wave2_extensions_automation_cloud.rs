@@ -655,6 +655,9 @@ fn an_ambiguous_billable_cloud_dispatch_is_reconciled_by_request_id_after_a_rest
     world.cloud = Some(cloud.clone());
 
     let host = start_host(&composition, config(), &world);
+    let account = host.account_service().unwrap();
+    account.complete_sign_in(account.snapshot().epoch, grant("a", codepuppy_account::Edition::Cn, None)).unwrap();
+    host.account_changed();
     cloud.answer(ambiguous_answer(AmbiguousCause::Timeout));
     cloud.find(ReconcileFinding::Unreachable { cause: AmbiguousCause::Transport });
     let call = CloudToolCall::new(FirstPartyCloudTool::Dispatch, br#"{"kind":"code-review"}"#.to_vec());

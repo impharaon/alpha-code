@@ -735,7 +735,8 @@ impl HostCore {
     /// or has not read its runs yet.
     fn cloud_job_followed(&self, job: &CloudJobId) -> bool {
         let Some(jobs) = self.cloud.host().read() else { return true };
-        jobs.runs().iter().any(|run| !run.is_frozen() && run.job() == Some(job))
+        let account = self.cloud_account();
+        jobs.runs().iter().any(|run| Some(&run.account) == account.as_ref() && run.job() == Some(job))
     }
 
     /// The page of the automations in the window of `state`.
@@ -845,7 +846,7 @@ impl DesktopHost {
             }
             AutomationAction::ShowResult(RunRef::Here(run)) => begun = core.open_run_report(window, &run),
             AutomationAction::ShowResult(RunRef::InCloud(job)) => begun = core.open_cloud_files(window, &job),
-            AutomationAction::FetchFiles => begun = core.fetch_cloud_files(),
+            AutomationAction::FetchFiles(job) => begun = core.fetch_cloud_files(&job),
             AutomationAction::OpenRunChat(run) => begun = core.open_run_chat(window, &run),
             AutomationAction::Delete(id) => {
                 begun = core.remove_automation(window, id);
@@ -4162,6 +4163,15 @@ mod tests {
         CloudJobId::new(name).unwrap()
     }
 
+    /// Somebody signs in, whose the jobs are.
+    fn somebody_is_in(host: &DesktopHost) {
+        let account = host.account_service().unwrap();
+        let now = host.core.borrow().kernel.clock.now_utc();
+        account.complete_sign_in(account.snapshot().epoch, super::cloud::tests::grant(now)).unwrap();
+        host.account_changed();
+        rest(host);
+    }
+
     #[test]
     fn a_cloud_job_of_the_run_shows_its_progress_and_its_end_and_the_report_reopens_without_a_rerun() {
         const STATUS: &str = "automation/run-0-cloud-0-status";
@@ -4172,6 +4182,7 @@ mod tests {
             let world = World::new(&format!("cloud-{end:?}")).with_hourly();
             let host = world.start();
             let (window, mut rt) = open(&host);
+            somebody_is_in(&host);
             press(&mut rt, "automation/run-now");
             drive(&host, "the run", runs_now);
             let run = only_run(&host);
@@ -4219,6 +4230,7 @@ mod tests {
     fn a_run_waits_for_its_cloud_job_until_the_cloud_says_it_ended_with_no_window_open() {
         let world = World::new("cloud-followed").with_hourly();
         let host = world.start_for_schedule();
+        somebody_is_in(&host);
         world.clock.advance_millis(HOUR);
         drive(&host, "the run", runs_now);
         rest(&host);

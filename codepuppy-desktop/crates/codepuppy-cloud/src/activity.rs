@@ -1,7 +1,7 @@
 //! What the cloud reports about a job (`CloudJobStatusV1`) and how a run of the current account
 //! is shown: its tool, its job and how far it got.
 
-use codepuppy_contracts::entities::{AccountEpoch, CloudJobId, RequestId};
+use codepuppy_contracts::entities::{AccountId, CloudJobId, RequestId};
 use codepuppy_contracts::primitives::UtcTimestamp;
 use serde::{Deserialize, Serialize};
 
@@ -153,7 +153,7 @@ pub enum RunPhase {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunActivity {
     pub request_id: RequestId,
-    pub epoch: AccountEpoch,
+    pub account: AccountId,
     pub tool: FirstPartyCloudTool,
     pub job: Option<CloudJobId>,
     pub phase: RunPhase,
@@ -171,7 +171,7 @@ impl RunActivity {
     pub(crate) fn of(run: &PendingRun, phase: RunPhase) -> Self {
         Self {
             request_id: run.request_id.clone(),
-            epoch: run.epoch,
+            account: run.account.clone(),
             tool: run.tool,
             job: run.job().cloned(),
             phase,

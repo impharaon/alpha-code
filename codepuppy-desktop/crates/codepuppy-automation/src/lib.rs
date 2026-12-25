@@ -118,6 +118,9 @@ pub enum DomainError {
     /// Only the account called so can change it in the cloud.
     #[error("the automation is in the cloud of another account")]
     OfAnotherAccount(String),
+    /// Only the account called so has them.
+    #[error("the files are in the cloud of another account")]
+    FilesOfAnotherAccount(String),
     #[error("the automation state could not be stored")]
     Storage(StorageFailure),
     #[error("the automation state may not have been stored")]

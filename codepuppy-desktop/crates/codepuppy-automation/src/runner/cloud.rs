@@ -101,6 +101,8 @@ impl CloudAnswer {
 pub struct CloudRun {
     pub job: CloudJobId,
     pub automation: AutomationId,
+    /// In whose cloud it ran. Only for this account the cloud has it, wherever its task is by now.
+    pub owner: CloudOwner,
     pub at: UtcTimestamp,
     pub state: CloudJobState,
     /// The project it began in, where its files are saved. Its task may have left that since.
@@ -261,13 +263,26 @@ impl AutomationService {
     /// the last. It names only so many at a time, so one that never will be holds up the later ones for some days
     /// at most.
     pub fn cloud_runs_since(&self, account: &AccountId, now: UtcTimestamp) -> UtcTimestamp {
-        let is_theirs =
-            |run: &&CloudRun| self.cloud_place(&run.automation).is_some_and(|place| place.is_of(Some(account)));
-        let runs = || self.document.cloud_runs.iter().filter(is_theirs);
+        let runs = || self.cloud_runs_of(account);
         let back = UtcTimestamp::from_epoch_millis(now.epoch_millis().saturating_sub(LOOKS_BACK_MILLIS));
         let open = runs().filter(|run| !run.is_settled() && run.at >= back).map(|run| run.at).min();
         let last = runs().map(|run| run.at).max();
         open.or(last).unwrap_or(back)
+    }
+
+    /// The runs the cloud made for `account`, oldest first, also of tasks that have left it since.
+    pub fn cloud_runs_of(&self, account: &AccountId) -> impl Iterator<Item = &CloudRun> {
+        self.document.cloud_runs.iter().filter(move |run| run.owner.account == *account)
+    }
+
+    /// The run `job`, whose files `asker` wants. Only the account it ran for has them.
+    pub fn cloud_run_for(&self, job: &CloudJobId, asker: Option<&AccountId>) -> Result<&CloudRun, DomainError> {
+        let run = self.cloud_run(job).ok_or(DomainError::UnknownRun)?;
+        if asker == Some(&run.owner.account) {
+            Ok(run)
+        } else {
+            Err(DomainError::FilesOfAnotherAccount(run.owner.name.clone()))
+        }
     }
 
     /// The runs the cloud made of a task, oldest first.

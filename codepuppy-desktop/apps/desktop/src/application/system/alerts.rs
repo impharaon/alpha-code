@@ -173,8 +173,8 @@ impl HostCore {
 
     /// Tells of the jobs of the cloud that ended since the last look. One the user stopped is none of them.
     pub(in crate::application) fn tell_of_jobs(&mut self) {
-        let Some(jobs) = self.cloud.host().read() else { return };
-        let ended = jobs.activity(self.account.epoch()).into_iter().filter_map(|run| {
+        let (Some(jobs), Some(account)) = (self.cloud.host().read(), self.cloud_account()) else { return };
+        let ended = jobs.activity(&account).into_iter().filter_map(|run| {
             let succeeded = match run.phase {
                 RunPhase::Job(JobPhase::Completed) => true,
                 RunPhase::Job(JobPhase::Failed) => false,
@@ -183,10 +183,10 @@ impl HostCore {
             // What a tool waits for itself is told of with the answer it is for.
             (run.tool == FirstPartyCloudTool::Dispatch).then_some((run.job?, succeeded))
         });
-        let ended: Vec<_> = ended.collect();
-        let named = ended.iter().map(|(job, _)| job.clone()).collect();
-        let told = std::mem::replace(&mut self.system.alerts.jobs, named);
-        for (job, succeeded) in ended.into_iter().filter(|(job, _)| !told.contains(job)) {
+        // Once each, also when its account left and is back.
+        let told = &mut self.system.alerts.jobs;
+        let ended: Vec<_> = ended.filter(|(job, _)| told.insert(job.clone())).collect();
+        for (job, succeeded) in ended {
             let notice = Notice {
                 id: job.as_str().to_owned(),
                 title: self.said(if succeeded { Message::AlertJobDone } else { Message::AlertJobFailed }),

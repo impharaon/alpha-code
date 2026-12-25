@@ -4,7 +4,7 @@
 //!
 //! - [`video`]: resumes in-flight video understanding jobs after a restart, looks up unconfirmed
 //!   requests by request id instead of sending new ones, and caches finished transcripts per
-//!   account epoch by source content digest and question, so no answer is paid for twice.
+//!   account by source content digest and question, so no answer is paid for twice.
 //! - [`request`]: a video question of an engine's tool call, started, followed and stopped by its
 //!   request id.
 //! - [`archive`]: the per-account, per-session monotonic upload cursor and the archive upload,

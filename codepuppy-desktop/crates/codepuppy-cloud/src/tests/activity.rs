@@ -6,7 +6,7 @@ use std::sync::mpsc;
 use codepuppy_contracts::layout::CloudStateFile;
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure};
 
-use super::{Harness, epoch, job};
+use super::{Harness, account, epoch, job};
 use crate::activity::{JobPhase, JobStatus, RunPhase, Stopping};
 use crate::jobs::{CloudAnswer, CloudFailure, CloudJobService, DispatchOutcome, PendingState, ReconcileFinding};
 use crate::limits::CheckedLimits;
@@ -104,20 +104,20 @@ fn a_running_job_shows_its_phase_and_a_finished_one_leaves_the_ledger_but_stays_
     let (limits, consents) = (CheckedLimits::locked().unwrap(), UploadConsentLedger::new());
     let planner = CloudRequestPlanner::new(&limits, &consents);
     accepted(&h, &service, "job_1");
-    assert_eq!(service.activity(epoch(1))[0].phase, RunPhase::Accepted);
+    assert_eq!(service.activity(&account(1))[0].phase, RunPhase::Accepted);
 
     h.transport.answer(Ok(CloudAnswer::Body(status("job_1", "running"))));
     assert_eq!(service.query(&job("job_1"), &planner, &h.ctx()).unwrap().phase, JobPhase::Running);
-    assert_eq!(service.activity(epoch(1))[0].phase, RunPhase::Job(JobPhase::Running));
+    assert_eq!(service.activity(&account(1))[0].phase, RunPhase::Job(JobPhase::Running));
     assert_eq!(service.runs().len(), 1);
 
     h.transport.answer(Ok(CloudAnswer::Body(status("job_1", "completed"))));
     service.query(&job("job_1"), &planner, &h.ctx()).unwrap();
     assert!(service.runs().is_empty());
     assert!(!h.storage.text(CloudStateFile::PendingRuns).contains("job_1"));
-    let shown = service.activity(epoch(1));
+    let shown = service.activity(&account(1));
     assert_eq!((shown.len(), shown[0].phase), (1, RunPhase::Job(JobPhase::Completed)));
-    assert!(service.activity(epoch(2)).is_empty(), "another account sees none of it");
+    assert!(service.activity(&account(2)).is_empty(), "another account sees none of it");
 
     h.transport.answer(Err(MutationFailure::definite(CloudFailure::NotFound)));
     let gone = service.query(&job("job_9"), &planner, &h.ctx());
@@ -131,10 +131,12 @@ fn a_status_that_arrives_after_an_account_switch_changes_nothing() {
     accepted(&h, &service, "job_a");
     h.account.switch_to(2);
     assert_eq!(service.record_status(&status("job_a", "completed"), &h.ctx()), Err(DomainError::StaleEpoch));
-    service.apply(Command::AccountChanged(epoch(2)), &h.ctx()).unwrap();
-    assert_eq!(service.record_status(&status("job_a", "completed"), &h.ctx()), Err(DomainError::StaleEpoch));
-    assert_eq!(service.runs()[0].state, PendingState::Frozen { job: Some(job("job_a")) });
-    assert!(service.activity(epoch(2)).is_empty() && service.activity(epoch(1)).is_empty());
+    assert_eq!(service.runs()[0].job(), Some(&job("job_a")));
+    assert_eq!((service.activity(&account(2)).len(), service.activity(&account(1)).len()), (0, 1));
+    // Back, its account hears it.
+    h.account.becomes(3, Some(account(1)));
+    service.record_status(&status("job_a", "completed"), &h.ctx()).unwrap();
+    assert_eq!(service.activity(&account(1))[0].phase, RunPhase::Job(JobPhase::Completed));
 }
 
 /// Holds every send and lookup until the test lets it go.
@@ -192,20 +194,19 @@ fn a_dispatch_that_waits_for_the_network_blocks_neither_readers_nor_an_account_c
         // The request is on its way. Its run is already listed, and nobody else may take it up.
         let run = service.runs().remove(0);
         assert_eq!(run.state, PendingState::PreCommitted);
-        assert_eq!(service.activity(epoch(1))[0].phase, RunPhase::Unconfirmed);
+        assert_eq!(service.activity(&account(1))[0].phase, RunPhase::Unconfirmed);
         assert_eq!(service.reconcile(&run.request_id, &h.ctx()), Err(DomainError::InvalidState));
         assert_eq!(service.recover_on_startup(&h.ctx()).reconciled, []);
         // The account changes while the cloud has not answered.
         h.account.switch_to(2);
         service.apply(Command::AccountChanged(epoch(2)), &h.ctx()).unwrap();
-        assert!(service.runs()[0].is_frozen());
         release.send(()).unwrap();
         sending.join().unwrap()
     });
 
     assert!(matches!(outcome, Ok(DispatchOutcome::DiscardedStaleEpoch { .. })), "{outcome:?}");
-    assert_eq!(service.runs()[0].state, PendingState::Frozen { job: Some(job("job_a")) }, "it says what A started");
-    assert!(service.activity(epoch(2)).is_empty());
+    assert_eq!(service.runs()[0].job(), Some(&job("job_a")), "it says what A started");
+    assert!(service.activity(&account(2)).is_empty());
     assert_eq!((h.transport.send_count(), h.transport.lookup_count()), (1, 0));
 }
 
@@ -220,9 +221,9 @@ fn an_ambiguous_dispatch_is_charged_once_however_often_it_is_looked_up() {
         h.transport.find(ReconcileFinding::Unreachable { cause: AmbiguousCause::Timeout });
     }
     service.dispatch(&review(), &CloudRequestPlanner::new(&limits, &consents), &h.ctx()).unwrap();
-    for request in service.unknown(epoch(1)).into_iter().cycle().take(2) {
+    for request in service.unknown(&account(1)).into_iter().cycle().take(2) {
         assert!(matches!(service.reconcile(&request, &h.ctx()), Ok(DispatchOutcome::Unconfirmed { .. })));
     }
     assert_eq!((h.transport.send_count(), h.transport.lookup_count()), (1, 3));
-    assert_eq!(service.activity(epoch(1))[0].phase, RunPhase::Unconfirmed);
+    assert_eq!(service.activity(&account(1))[0].phase, RunPhase::Unconfirmed);
 }

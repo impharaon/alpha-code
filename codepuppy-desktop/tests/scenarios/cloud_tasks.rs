@@ -300,4 +300,78 @@ fn a_task_belongs_to_the_account_that_wrote_it() {
     pass(&world, &mut rt, 11_000);
     let of_a = "GET /v1/cloud/jobs/job_acct_a_1";
     assert!(!world.platform.askers(of_a).contains(&String::from("acct_b")), "{:?}", world.platform.askers(of_a));
+
+    // Another account pays for nothing this one began, whoever closes the dialog.
+    press(&mut rt, START);
+    refresh(&mut rt);
+    assert!(rt.file_dialog().is_some(), "{:?}", page(&rt));
+    sign_in(&world, &mut rt, OTHER_ACCOUNT, "acct_a");
+    rt.resolve_file_dialog(Some(world.folder.path.clone())).unwrap();
+    settled(&mut rt);
+    assert_eq!((dispatched(&world).len(), value(&rt, QUESTION).as_str()), (1, "What is new?"), "{:?}", drawn(&rt));
+    assert!(tells(&rt, Message::AccountChanged), "{:?}", drawn(&rt));
+}
+
+/// A window on the page of the account, where somebody signs in.
+fn at_the_account(host: &DesktopHost) -> Runtime<WindowShell> {
+    let mut rt = opened(host.open_window(Surface::Account).headless(WINDOW, Env::new(false, 2.0)));
+    settled(&mut rt);
+    rt
+}
+
+/// A task and what it made are its account's, however often the application was started since. Whoever signs in next
+/// sees nothing of it and asks for nothing of it. Its own account gets both back, also the one that ended meanwhile.
+#[test]
+fn the_tasks_and_files_of_an_account_wait_until_it_is_back() {
+    for restarts in [true, false] {
+        wait_until_it_is_back(restarts);
+    }
+}
+
+fn wait_until_it_is_back(restarts: bool) {
+    let world = World::new(&format!("cloud-task-back-{restarts}"));
+    let (mut host, mut rt) = opened_on(&world);
+    let folder = world.folder.path.clone();
+    fill(&mut rt, CODE, "fn main() {}");
+    start(&mut rt, START_DOCS, Some(&folder));
+    fill(&mut rt, QUESTION, "What is new?");
+    start(&mut rt, START, Some(&folder));
+    // The first is done, and the account leaves before the cloud handed over what it made.
+    let listed = "GET /v1/cloud/jobs/job_acct_a_1/artifacts";
+    world.platform.state().next.insert(listed.into(), vec![Fate::Lost].into());
+    done(&world, "job_acct_a_1", vec![("art_readme", "readme.md", REPORT)]);
+    pass(&world, &mut rt, 6_100);
+    assert_eq!(world.platform.count(listed), 1);
+    go(&mut rt, Surface::Account);
+    sign_out_by_menu(&mut rt);
+    settled(&mut rt);
+    if restarts {
+        host.shutdown(PATIENCE);
+        drop((rt, host));
+        host = world.start();
+        rt = at_the_account(&host);
+    }
+
+    sign_in(&world, &mut rt, "account/sign-in", "acct_b");
+    done(&world, "job_acct_a_2", vec![("art_report", "report.md", REPORT)]);
+    go(&mut rt, Surface::Customization);
+    for _ in 0..3 {
+        pass(&world, &mut rt, 130_000);
+    }
+    let made = |file: &str| std::fs::read(folder.join(".codepuppy/runs").join(file)).ok();
+    let both = || [made("job_acct_a_1/artifacts/readme.md"), made("job_acct_a_2/artifacts/report.md")];
+    let asked = world.platform.state().asked.clone();
+    let is_theirs = |(line, by): &&(String, _)| line.contains("job_acct_a") && *by == Some(String::from("acct_b"));
+    assert_eq!(asked.iter().filter(is_theirs).collect::<Vec<_>>(), [] as [&(String, Option<String>); 0]);
+    assert!(!is_running(&rt) && !reads(&rt, "Three things."), "{:?}", drawn(&rt));
+    assert_eq!(both(), [None, None]);
+
+    go(&mut rt, Surface::Account);
+    sign_in(&world, &mut rt, OTHER_ACCOUNT, "acct_a");
+    for _ in 0..3 {
+        pass(&world, &mut rt, 11_000);
+    }
+    assert_eq!(both(), [Some(REPORT.to_vec()), Some(REPORT.to_vec())], "restarts: {restarts}");
+    assert_eq!(dispatched(&world).len(), 2);
+    host.shutdown(PATIENCE);
 }

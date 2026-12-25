@@ -530,11 +530,7 @@ impl HostCore {
             if self.windows.values().any(|state| state.summary.picker_open) {
                 self.models.ask_again();
             }
-            self.cloud.host().retain_consents(snapshot.epoch);
-            let frozen_before = self.cloud_frozen();
-            // Runs not read yet are fenced when they are.
-            self.fence_cloud(snapshot.epoch);
-            let frozen_cloud_runs = self.cloud_frozen().saturating_sub(frozen_before);
+            self.cloud_follows(snapshot.epoch);
             let changed = codepuppy_preview::Command::FenceChanged {
                 account_epoch: snapshot.epoch,
                 engine_generation: self.server.generation(),
@@ -546,7 +542,7 @@ impl HostCore {
                 wiped,
                 revoked_tunnels,
                 withdrawn_approvals,
-                frozen_cloud_runs,
+                waiting_cloud_runs: self.cloud_waiting(),
                 preview_effects,
             });
             self.wallet_follows(snapshot.epoch, snapshot.auth_state);

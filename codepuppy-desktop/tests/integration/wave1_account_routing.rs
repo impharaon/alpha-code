@@ -725,13 +725,15 @@ fn what_account_a_asked_for_never_reaches_account_b() {
     assert_eq!(queued.recv().unwrap(), Err(stale), "work that had not started is not account b's");
     assert_eq!(cloud.sent(CloudRoute::JobDispatch).len(), 1, "nor sent");
     assert_eq!(gate.overstayed(), 0);
-    let epoch_b = host_of(&rt).account_snapshot().unwrap().epoch;
+    let now = host_of(&rt).account_snapshot().unwrap();
+    let (epoch_b, account_b) = (now.epoch, now.account);
     assert!(epoch_b > epoch_a);
     let asked: Vec<_> = cloud.sent(CloudRoute::AccountStatus).iter().map(DirectCloudHttpRequest::epoch).collect();
     assert_eq!(asked, vec![epoch_a, epoch_b], "the look of account a was never sent");
     assert_eq!(balance(&rt), yuan(700), "account b shows its own balance");
     let runs = host_of(&rt).cloud_snapshot().unwrap().pending;
-    assert!(runs.iter().all(codepuppy_cloud::PendingRun::is_frozen) && runs.len() == 1, "{runs:?}");
+    let is_of_a = |run: &codepuppy_cloud::PendingRun| Some(&run.account) != account_b.as_ref() && run.job().is_some();
+    assert!(runs.iter().all(is_of_a) && runs.len() == 1, "it waits for account a: {runs:?}");
     assert_eq!(notice(&rt), None, "nobody waits for account a's answers any more");
 }
 
@@ -1703,9 +1705,11 @@ fn l1r_telemetry_credential_a_managed_request_carries_its_purpose_and_account_an
     entrypoints::until(&mut rt, "account b's own facts", |rt| settled(rt));
     assert!(matches!(late.recv().unwrap(), Ok(DispatchOutcome::DiscardedStaleEpoch { .. })));
     refresh(&mut rt);
-    let epoch_b = host_of(&rt).account_snapshot().unwrap().epoch;
-    let of_b = host_of(&rt).cloud_snapshot().unwrap().pending.into_iter().filter(|run| run.epoch == epoch_b).count();
-    assert_eq!(of_b, 0, "the task of account a is not account b's");
+    let of_a = |run: &codepuppy_cloud::PendingRun| run.account.as_str() == "acct_a";
+    assert!(
+        host_of(&rt).cloud_snapshot().unwrap().pending.iter().all(of_a),
+        "the task of account a is not account b's"
+    );
     assert!(host_of(&rt).cloud_dispatch(&search()).is_ok());
     let asked = every_request_is_of("acct_b", 2);
     assert!(asked.contains("GET /v1/cloud/account-status") && asked.contains("POST /v1/tools/web_search"), "{asked:?}");

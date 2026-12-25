@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use codepuppy_contracts::entities::{AccountEpoch, CloudJobId, RequestId};
+use codepuppy_contracts::entities::{AccountId, CloudJobId, RequestId};
 use codepuppy_contracts::ports::MonotonicInstant;
 use codepuppy_contracts::primitives::UtcTimestamp;
 use serde::{Deserialize, Serialize};
@@ -28,7 +28,8 @@ const SECOND: u64 = 1_000_000_000;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DueRun {
     pub request_id: RequestId,
-    pub epoch: AccountEpoch,
+    /// Whose it is. Nobody else has its files.
+    pub account: AccountId,
     pub job: CloudJobId,
     pub order: TaskOrder,
     pub phase: JobPhase,
@@ -91,7 +92,7 @@ impl DueRun {
     pub(crate) fn of(run: &PendingRun, phase: JobPhase, failure: Option<String>, now: UtcTimestamp) -> Option<Self> {
         Some(Self {
             request_id: run.request_id.clone(),
-            epoch: run.epoch,
+            account: run.account.clone(),
             job: run.job()?.clone(),
             order: run.order.clone()?,
             phase,
@@ -106,7 +107,7 @@ impl DueRun {
         let RunPhase::Job(phase) = run.phase else { return None };
         Some(Self {
             request_id: run.request_id.clone(),
-            epoch: run.epoch,
+            account: run.account.clone(),
             job: run.job.clone()?,
             order: run.order.clone()?,
             phase,
@@ -119,7 +120,7 @@ impl DueRun {
     pub(crate) fn activity(&self, delivery: Delivery) -> RunActivity {
         RunActivity {
             request_id: self.request_id.clone(),
-            epoch: self.epoch,
+            account: self.account.clone(),
             tool: FirstPartyCloudTool::Dispatch,
             job: Some(self.job.clone()),
             phase: RunPhase::Job(self.phase),
@@ -139,10 +140,10 @@ impl DueRun {
 }
 
 impl CloudJobService {
-    /// The jobs of `epoch` that ended and whose files are to be fetched `now`.
-    pub fn due(&self, epoch: AccountEpoch, now: MonotonicInstant) -> Vec<DueRun> {
+    /// The jobs of `account` that ended and whose files are to be fetched `now`.
+    pub fn due(&self, account: &AccountId, now: MonotonicInstant) -> Vec<DueRun> {
         let ledger = self.ledger();
-        let due = ledger.document.due.iter().filter(|due| due.epoch == epoch);
+        let due = ledger.document.due.iter().filter(|due| due.account == *account);
         let due = due.filter(|due| ledger.tries.get(&due.job).is_none_or(|tries| tries.is_over(now)));
         due.cloned().collect()
     }

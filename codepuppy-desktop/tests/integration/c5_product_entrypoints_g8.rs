@@ -189,14 +189,14 @@ fn the_account_entry_signs_in_renews_once_and_hands_over_to_another_account() {
     assert_eq!((kept(), wallet()), (0, None), "account b has opened none");
     assert!(host.open_wallet().is_none(), "and the window of account a is gone with it");
     assert_eq!(change.revoked_tunnels, 1);
-    assert_eq!(change.frozen_cloud_runs, 2, "the task it had and the one it asked for");
+    assert_eq!(change.waiting_cloud_runs, 2, "the task it had and the one it asked for");
     assert!(!carries(&mut tunnel), "the tunnel of account a is closed");
     assert_eq!(proxy_status(&mut connect(&out, "registry.npmjs.org:443")), "HTTP/1.1 407");
     let late = late.recv().unwrap();
     assert!(matches!(late, Ok(DispatchOutcome::DiscardedStaleEpoch { .. })), "{late:?}");
     assert_eq!(balance(&rt), yuan(700), "account b sees its own balance");
-    let of_b = |run: &&codepuppy_cloud::PendingRun| run.epoch == change.epoch;
-    assert_eq!(host.cloud_snapshot().unwrap().pending.iter().filter(of_b).count(), 0, "and no task of account a");
+    let of_a = |run: &codepuppy_cloud::PendingRun| run.account.as_str() == "acct_a";
+    assert!(host.cloud_snapshot().unwrap().pending.iter().all(of_a), "and no task of account a");
     assert_eq!(host.job_error(id_of(&rt)), None);
     world.nothing_left_this_computer();
 }

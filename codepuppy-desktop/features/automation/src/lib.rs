@@ -10,7 +10,7 @@ mod plan;
 mod side;
 mod task;
 
-use codepuppy_contracts::entities::{AutomationId, AutomationRunId};
+use codepuppy_contracts::entities::{AutomationId, AutomationRunId, CloudJobId};
 use codepuppy_ui::components::Status;
 use codepuppy_ui::{ChoiceLabel, Command, Message, Node, Tone, UiIntent};
 
@@ -100,8 +100,8 @@ pub enum FeatureAction {
     CancelRun(AutomationRunId),
     /// Show what a run that ended made; starts nothing.
     ShowResult(RunRef),
-    /// Fetch the files that the cloud did not hand over yet.
-    FetchFiles,
+    /// Fetch the files of this job that the cloud did not hand over yet.
+    FetchFiles(CloudJobId),
     /// Go to the chat of a run.
     OpenRunChat(AutomationRunId),
     ShowTab(DetailTab),

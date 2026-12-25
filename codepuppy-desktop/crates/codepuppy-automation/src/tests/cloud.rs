@@ -19,10 +19,14 @@ fn account(id: &str) -> AccountId {
     AccountId::new(id).unwrap()
 }
 
+fn owner() -> CloudOwner {
+    CloudOwner { account: account("acct_a"), name: String::from("a@example.test") }
+}
+
 fn place(id: &str) -> CloudPlace {
     CloudPlace {
         schedule: CloudScheduleId::new(id).unwrap(),
-        owner: CloudOwner { account: account("acct_a"), name: String::from("a@example.test") },
+        owner: owner(),
         enabled: true,
         next_due: Some(at(START + 60_000)),
         stopped_by: None,
@@ -34,6 +38,7 @@ fn run(job: &str, millis: i64, state: CloudJobState) -> CloudRun {
     CloudRun {
         job: CloudJobId::new(job).unwrap(),
         automation: automation("auto_1"),
+        owner: owner(),
         at: at(millis),
         state,
         project: None,
@@ -226,6 +231,19 @@ fn the_runs_of_the_cloud_are_kept_once_and_asked_for_until_they_end() {
     let service_again = AutomationService::load(&harness.storage).unwrap();
     assert_eq!(service_again.cloud_history(&id).take(2).collect::<Vec<_>>(), [&first, &done]);
     assert_eq!(service_again.cloud_run(&done.job), Some(&done));
+
+    // Its files are had by the account it ran for, wherever its task is by now.
+    let other = CloudOwner { account: account("acct_b"), name: String::from("b@example.test") };
+    service.move_task(&id, Some(CloudPlace { owner: other.clone(), ..place("sch_2") }), &harness.ctx()).unwrap();
+    assert_eq!(service.cloud_run_for(&done.job, Some(&owner().account)), Ok(&done));
+    for asker in [Some(&other.account), None] {
+        let refused = DomainError::FilesOfAnotherAccount(String::from("a@example.test"));
+        assert_eq!(service.cloud_run_for(&done.job, asker), Err(refused));
+    }
+    assert_eq!(
+        (service.cloud_runs_of(&other.account).count(), service.cloud_runs_since(&other.account, now)),
+        (0, week)
+    );
 
     service.delete_task(&id, &harness.ctx()).unwrap();
     assert_eq!(service.cloud_run(&done.job), None);

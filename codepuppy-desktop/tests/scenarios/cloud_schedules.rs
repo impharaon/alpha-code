@@ -922,6 +922,59 @@ fn a_list_of_files_that_was_refused_is_asked_for_again() {
     assert_eq!(world.platform.count("GET /v1/cloud/artifacts/art_a/content"), 1, "what is there is not fetched again");
 }
 
+/// What a run made is in the cloud of the account it ran for. Whoever else wants it is told which account has it, and
+/// that one gets it, also when its automation has left the cloud since.
+#[test]
+fn the_files_of_a_run_are_had_by_the_account_it_ran_for() {
+    const WHOSE: &str = "The files are in the cloud of acct_a@example.test. Sign in to that account to get them.";
+    const LOST: &str = "The files could not be fetched";
+    let world = World::new("cloud-files-of-another");
+    let (host, mut rt) = opened_on(&world);
+    make(&mut rt, DAILY, true);
+    let id = tasks(&host).remove(0).id;
+    {
+        let mut state = world.platform.state();
+        state.schedules.fired.push((String::from("sch_1"), String::from("job_1"), NOW + 60_000));
+        state.schedules.files.insert(String::from("job_1"), vec![("art_report", "report.md", REPORT)]);
+        state.jobs.insert(String::from("job_1"), json!("completed"));
+        state.next.insert(JOB_FILES.to_owned(), [Fate::Refused(429, "rate_limited"); 9].into());
+    }
+    pass(&world, &mut rt, 120_000);
+    let says = |rt: &Runtime<WindowShell>| text_of(rt, "automation/run-0-result").unwrap_or_default();
+    assert_eq!(says(&rt), LOST, "{:?}", page(&rt));
+    for leaves in ["acct_b", ""] {
+        if leaves.is_empty() {
+            sign_out_by_menu(&mut rt);
+        } else {
+            account_becomes(&world, &mut rt, leaves);
+        }
+        settled(&mut rt);
+        go(&mut rt, Surface::Automations);
+        press(&mut rt, &task_key(&id));
+        assert!(!reads(&rt, WHOSE), "{:?}", page(&rt));
+        press(&mut rt, "automation/fetch#0");
+        settled(&mut rt);
+        assert!(reads(&rt, WHOSE) && says(&rt) == LOST, "{leaves}: {:?}", page(&rt));
+    }
+    assert!(!asked_by(&world, "GET /v1/cloud/jobs/job_1").contains(&String::from("acct_b")));
+
+    go(&mut rt, Surface::Account);
+    sign_in(&world, &mut rt, "account/sign-in", "acct_a");
+    go(&mut rt, Surface::Automations);
+    press(&mut rt, &task_key(&id));
+    press(&mut rt, "automation/tab#2");
+    press(&mut rt, PLACE_HERE);
+    settled(&mut rt);
+    assert_eq!((kept(&world).len(), place(&world)), (0, None), "{:?}", page(&rt));
+    press(&mut rt, "automation/tab#0");
+    world.platform.state().next.remove(JOB_FILES);
+    press(&mut rt, "automation/fetch#0");
+    settled(&mut rt);
+    assert_eq!(says(&rt), "report.md", "{:?}", page(&rt));
+    let saved = world.folder.path.join(".codepuppy/runs/job_1/artifacts/report.md");
+    assert_eq!(std::fs::read(saved).unwrap(), REPORT);
+}
+
 /// The page says when the cloud really comes: at the times of what it was sent, by the clock on the wall here.
 #[test]
 fn what_comes_next_is_what_the_cloud_goes_by() {

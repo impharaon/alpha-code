@@ -199,9 +199,10 @@ impl HostCore {
     }
 
     fn look_at_tasks(&mut self, jobs: &CloudJobService) -> bool {
-        let (epoch, clock) = (self.account.epoch(), Arc::clone(&self.cloud.host.clock));
-        let running: Vec<_> = jobs.pollable(epoch).into_iter().filter(|run| run.order.is_some()).collect();
-        let known: BTreeSet<_> = jobs.activity(epoch).into_iter().filter_map(|run| run.job).collect();
+        let Some(account) = self.cloud_account() else { return false };
+        let clock = Arc::clone(&self.cloud.host.clock);
+        let running: Vec<_> = jobs.pollable(&account).into_iter().filter(|run| run.order.is_some()).collect();
+        let known: BTreeSet<_> = jobs.activity(&account).into_iter().filter_map(|run| run.job).collect();
         let followed = &mut self.cloud.followed;
         followed.stops.retain(|job, _| known.contains(job));
         followed.made.retain(|job, _| known.contains(job));
@@ -236,8 +237,8 @@ impl HostCore {
 
     /// Fetches what the first of the ended tasks made that is due.
     fn fetch_due(&mut self, jobs: &CloudJobService) -> bool {
-        let now = self.cloud.host.clock.monotonic();
-        let due = jobs.due(self.account.epoch(), now).into_iter().next();
+        let (account, now) = (self.cloud_account(), self.cloud.host.clock.monotonic());
+        let due = account.and_then(|account| jobs.due(&account, now).into_iter().next());
         let Some(due) = due.filter(|_| !self.cloud.followed.is_fetching) else { return false };
         let Ok(desk) = self.cloud_desk() else { return false };
         let (jobs, storage) = (jobs.clone(), Arc::clone(&self.cloud.host.storage));

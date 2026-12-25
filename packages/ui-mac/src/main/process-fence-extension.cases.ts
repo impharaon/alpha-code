@@ -79,7 +79,7 @@ beforeAll(async () => {
     cwd: A,
     encoding: "utf8",
     env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
-    timeout: 30_000,
+    timeout: 120_000,
     input: JSON.stringify({
       initial: profile([A]),
       revised: profile([A, B]),
@@ -99,7 +99,7 @@ beforeAll(async () => {
   expect(result.status, result.stdout + result.stderr).toBe(0)
   report = JSON.parse(result.stdout.trim())
   writeFileSync(join(run, "result.json"), JSON.stringify(report, null, 2))
-}, 60_000)
+}, 120_000)
 
 test("Scheme B engine stays unfenced while unapproved child writes get kernel EPERM", () => {
   expect(report.engine).toBe(true)

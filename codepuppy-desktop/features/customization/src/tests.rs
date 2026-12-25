@@ -3,7 +3,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use codepuppy_ui::components::{
-    Button, CollapsibleGroup, ConsentDialog, DirectoryRow, KeyValueList, Text, clear_key, menu_item_key, open_key,
+    Button, CollapsibleGroup, ConsentDialog, DirectoryRow, KeyValueList, SettingRow, Text, clear_key, menu_item_key,
+    open_key,
 };
 use codepuppy_ui::host::{A11yNode, A11yRole, Cx, El, Env, Runtime};
 use codepuppy_ui::{DesktopTheme, RenderContext, ThemeChoice, render_node};
@@ -36,6 +37,8 @@ fn part(kind: PartKind, name: &str) -> PartView {
         sends: if kind == PartKind::Cloud { vec![String::from("你写的问题")] } else { Vec::new() },
         minutes: (kind == PartKind::Cloud).then_some(10),
         reach: (kind == PartKind::Connector).then(|| Reach::Program(format!("npx {name}"))),
+        connector: (kind == PartKind::Connector)
+            .then_some(ConnectorView { transport: ConnectorTransport::Stdio, standing: Standing::Fine }),
     }
 }
 
@@ -56,7 +59,6 @@ fn about(name: &str, category: &str, parts: Vec<PartView>) -> AboutPackage {
 }
 
 fn installed(id: &str, name: &str, parts: Vec<PartView>) -> InstalledPackage {
-    let is_connector = parts.iter().any(|part| part.kind == PartKind::Connector);
     InstalledPackage {
         item: item(id),
         about: about(name, "dev", parts),
@@ -67,7 +69,6 @@ fn installed(id: &str, name: &str, parts: Vec<PartView>) -> InstalledPackage {
         is_from_catalog: true,
         is_withdrawn: false,
         place: None,
-        transport: is_connector.then_some(ConnectorTransport::Stdio),
         is_busy: false,
     }
 }
@@ -288,6 +289,7 @@ fn every_state_validates_and_resolves_in_both_locales() {
         RuntimeStatus::Enabled,
         RuntimeStatus::Disabled,
         RuntimeStatus::PendingReload,
+        RuntimeStatus::NotLoaded,
         RuntimeStatus::NeedsAuth,
         RuntimeStatus::NeedsConsent,
         RuntimeStatus::NeedsProjectTrust,
@@ -430,7 +432,7 @@ fn an_installed_package_is_managed_from_its_card() {
     for (at, action) in [
         (1, FeatureAction::RefreshCatalog),
         (2, FeatureAction::Show(Shown::Package(item("mcp:git")))),
-        (3, FeatureAction::TestConnection(item("mcp:git"))),
+        (3, FeatureAction::TestConnection { item: item("mcp:git"), part: None }),
         (5, FeatureAction::Uninstall(item("mcp:git"))),
     ] {
         tap(&mut rt, &menu);
@@ -449,6 +451,7 @@ fn a_card_says_what_its_package_waits_for_and_how_to_go_on() {
     for (status, word) in [
         (RuntimeStatus::Disabled, "已关闭"),
         (RuntimeStatus::PendingReload, "正在生效"),
+        (RuntimeStatus::NotLoaded, "上次未能生效"),
         (RuntimeStatus::NeedsAuth, "需要登录"),
         (RuntimeStatus::NeedsConsent, "需要确认"),
         (RuntimeStatus::NeedsProjectTrust, "需要确认"),
@@ -457,7 +460,8 @@ fn a_card_says_what_its_package_waits_for_and_how_to_go_on() {
         assert_eq!(says(&shown(of(status)), &format!("{key}:status")).1, word, "{status:?}");
     }
     let mut rt = shown(of(RuntimeStatus::NeedsAuth));
-    assert_eq!(press(&mut rt, &format!("{key}:authorize")), Some(FeatureAction::AuthorizeConnector(item("mcp:git"))));
+    let sign_in = FeatureAction::AuthorizeConnector { item: item("mcp:git"), part: None };
+    assert_eq!(press(&mut rt, &format!("{key}:authorize")), Some(sign_in));
     let mut rt = shown(of(RuntimeStatus::Quarantined));
     assert_eq!(press(&mut rt, &format!("{key}:reset")), Some(FeatureAction::ResetQuarantine(item("mcp:git"))));
     let waits_for_key = InstalledPackage { needs_key: true, has_options: true, ..of(RuntimeStatus::NeedsAuth) };
@@ -616,7 +620,8 @@ fn the_page_of_a_package_switches_updates_and_removes_it_and_leads_back() {
     let (kit, part) = (item("package:kit"), String::from("mcp:库"));
     assert_eq!(press(&mut rt, switch), Some(FeatureAction::TogglePart { item: kit.clone(), part, enabled: false }));
     let tested = "customization/installed/all/package:kit/mcp:库:test";
-    assert_eq!(press(&mut rt, tested), Some(FeatureAction::TestConnection(kit.clone())));
+    let test = FeatureAction::TestConnection { item: kit.clone(), part: Some(String::from("mcp:库")) };
+    assert_eq!(press(&mut rt, tested), Some(test));
     let menu = "customization/detail:menu";
     assert_eq!(opened_menu(&mut rt, menu), ["开启", "检查更新", "连接测试", "移除"], "it does not lead to itself");
     assert_eq!(press(&mut rt, &menu_item_key(menu, 4)), Some(FeatureAction::Uninstall(kit.clone())));
@@ -631,6 +636,56 @@ fn the_page_of_a_package_switches_updates_and_removes_it_and_leads_back() {
     // One that is gone meanwhile leaves the list.
     let gone = showing(Shown::Package(item("mcp:removed")));
     assert_eq!(groups(&gone), groups(&full()));
+}
+
+/// Of several connectors each says how it is itself, and its button is for that one.
+#[test]
+fn each_connector_of_a_package_says_how_it_is_and_offers_what_gets_it_going() {
+    let of = |name: &str, standing| PartView {
+        connector: Some(ConnectorView { transport: ConnectorTransport::Http, standing }),
+        ..part(PartKind::Connector, name)
+    };
+    let missing = Standing::Failed(Some(Message::CustomizationFailureProgram));
+    let parts = vec![
+        of("库", Standing::Fine),
+        of("笔记", Standing::NeedsSignIn),
+        of("地图", Standing::NeedsKey),
+        of("视频", missing),
+        PartView { is_on: false, ..of("旧的", missing) },
+    ];
+    let shown = |status, parts: &[PartView]| {
+        let package =
+            InstalledPackage { status, has_options: true, ..installed("package:kit", "工具箱", parts.to_vec()) };
+        let shown = Shown::Package(item("package:kit"));
+        runtime(ViewProps { shown, installed: vec![package], ..ViewProps::default() })
+    };
+    let key = |name: &str| format!("customization/installed/all/package:kit/mcp:{name}");
+    let mut rt = shown(RuntimeStatus::NeedsAuth, &parts);
+    for (name, word) in
+        [("库", "已就绪"), ("笔记", "需要登录"), ("地图", "待配置"), ("视频", "连接失败"), ("旧的", "已关闭")]
+    {
+        assert_eq!(says(&rt, &format!("{}:status", key(name))).1, word, "{name}");
+    }
+    let (kit, of) = (item("package:kit"), |name: &str| Some(format!("mcp:{name}")));
+    for (name, button, action) in [
+        ("库", "test", FeatureAction::TestConnection { item: kit.clone(), part: of("库") }),
+        ("笔记", "authorize", FeatureAction::AuthorizeConnector { item: kit.clone(), part: of("笔记") }),
+        ("地图", "fill", FeatureAction::OpenOptions(kit.clone())),
+        ("视频", "test", FeatureAction::TestConnection { item: kit.clone(), part: of("视频") }),
+    ] {
+        assert_eq!(press(&mut rt, &format!("{}:{button}", key(name))), Some(action), "{name}");
+    }
+    assert!(absent(&rt, &format!("{}:test", key("旧的"))), "one that is off is not tested");
+    let because = "本次测试失败：缺少启动它需要的程序";
+    let told = |name: &str| view(&rt.state.props).component::<SettingRow>(&key(name)).unwrap().description.clone();
+    assert_eq!(told("视频"), Some(because.to_owned().into()));
+    assert_eq!(told("旧的"), Some(String::from("旧的 的用途").into()));
+
+    // The package is not called ready over a connector that does not work.
+    let rt = shown(RuntimeStatus::Enabled, &parts);
+    assert_eq!(says(&rt, "customization/detail-status").1, "连接失败");
+    let rt = shown(RuntimeStatus::Enabled, &parts[..1]);
+    assert_eq!(says(&rt, "customization/detail-status").1, "已就绪");
 }
 
 /// The only part of a package is switched with it: a package that is on and does nothing would say it works.

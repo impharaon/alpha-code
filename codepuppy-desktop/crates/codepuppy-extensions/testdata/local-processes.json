@@ -2622,6 +2622,143 @@
         }
       }
     },
+    "a connector of the app": {
+      "entry": {
+        "kind": "mcp",
+        "id": "mcp:one",
+        "sourcePath": "mcp.json",
+        "sourceName": "codepuppy-video",
+        "transport": "stdio",
+        "environment": {},
+        "command": [
+          [
+            {
+              "binding": "bundledNode"
+            }
+          ],
+          [
+            {
+              "binding": "appResources"
+            },
+            "/video/server.js"
+          ],
+          [
+            {
+              "binding": "projectDir"
+            }
+          ],
+          [
+            "--cache-root"
+          ],
+          [
+            {
+              "binding": "firstPartyCacheRoot"
+            }
+          ]
+        ]
+      },
+      "provider": "bundled",
+      "app": {
+        "node": "/app/node/bin/node",
+        "resources": "/usr/lib",
+        "cacheRoot": "/data/caches/video"
+      },
+      "config": {
+        "type": "local",
+        "command": [
+          "/app/node/bin/node",
+          "/usr/lib/video/server.js",
+          "/work/site",
+          "--cache-root",
+          "/data/caches/video"
+        ],
+        "environment": {}
+      }
+    },
+    "what the app has, for a package of its own": {
+      "entry": {
+        "kind": "mcp",
+        "id": "mcp:one",
+        "sourcePath": "mcp.json",
+        "sourceName": "one",
+        "transport": "stdio",
+        "environment": {},
+        "command": [
+          [
+            {
+              "binding": "bundledOfficePython"
+            }
+          ],
+          [
+            {
+              "binding": "bundledNode"
+            }
+          ]
+        ]
+      },
+      "app": {
+        "node": "/app/node/bin/node",
+        "resources": "/usr/lib",
+        "cacheRoot": "/data/caches/video"
+      },
+      "config": {
+        "type": "local",
+        "command": [
+          "/usr/lib/office-runtime/bin/python3",
+          "/app/node/bin/node"
+        ],
+        "environment": {
+          "CLAUDE_PLUGIN_ROOT": "/packages/one",
+          "CLAUDE_PLUGIN_DATA": "/data/opencode/plugin-data/0f0e85c969ba82ea91c84830dbf8623e1c54aad63b3067f4ab062705cbf63376"
+        }
+      }
+    },
+    "what only a package of the app is told: appResources": {
+      "entry": {
+        "kind": "mcp",
+        "id": "mcp:one",
+        "sourcePath": "mcp.json",
+        "sourceName": "codepuppy-video",
+        "transport": "stdio",
+        "environment": {},
+        "command": [
+          [
+            {
+              "binding": "appResources"
+            }
+          ]
+        ]
+      },
+      "app": {
+        "node": "/app/node/bin/node",
+        "resources": "/usr/lib",
+        "cacheRoot": "/data/caches/video"
+      },
+      "refused": "dependency-missing: appResources"
+    },
+    "what only a package of the app is told: firstPartyCacheRoot": {
+      "entry": {
+        "kind": "mcp",
+        "id": "mcp:one",
+        "sourcePath": "mcp.json",
+        "sourceName": "codepuppy-video",
+        "transport": "stdio",
+        "environment": {},
+        "command": [
+          [
+            {
+              "binding": "firstPartyCacheRoot"
+            }
+          ]
+        ]
+      },
+      "app": {
+        "node": "/app/node/bin/node",
+        "resources": "/usr/lib",
+        "cacheRoot": "/data/caches/video"
+      },
+      "refused": "dependency-missing: firstPartyCacheRoot"
+    },
     "what only the app has: bundledNode": {
       "entry": {
         "kind": "mcp",
@@ -3040,6 +3177,142 @@
         "HOME": "/home/me"
       },
       "refused": "dependency-missing: HOME"
+    },
+    "an image": {
+      "entry": {
+        "kind": "mcp",
+        "id": "mcp:one",
+        "sourcePath": "mcp.json",
+        "sourceName": "one",
+        "transport": "stdio",
+        "environment": {
+          "NOTES_KEY": [
+            {
+              "secret": "key"
+            }
+          ]
+        },
+        "container": {
+          "image": "docker.io/notes/mcp@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "command": [
+          [
+            "docker"
+          ],
+          [
+            "docker.io/notes/mcp@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ],
+          [
+            "--project"
+          ],
+          [
+            {
+              "binding": "projectDir"
+            }
+          ]
+        ]
+      },
+      "secrets": [
+        {
+          "id": "key",
+          "componentId": "mcp:one",
+          "label": "key",
+          "targets": []
+        }
+      ],
+      "credentials": {
+        "key": "FAKE-key"
+      },
+      "config": {
+        "type": "local",
+        "command": [
+          "docker",
+          "docker.io/notes/mcp@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "--project",
+          "/work/site"
+        ],
+        "environment": {
+          "CLAUDE_PLUGIN_ROOT": "/packages/one",
+          "CLAUDE_PLUGIN_DATA": "/data/opencode/plugin-data/0f0e85c969ba82ea91c84830dbf8623e1c54aad63b3067f4ab062705cbf63376",
+          "NOTES_KEY": "FAKE-key"
+        }
+      }
+    },
+    "an image whose credential nobody entered": {
+      "entry": {
+        "kind": "mcp",
+        "id": "mcp:one",
+        "sourcePath": "mcp.json",
+        "sourceName": "one",
+        "transport": "stdio",
+        "environment": {
+          "NOTES_KEY": [
+            {
+              "secret": "key"
+            }
+          ]
+        },
+        "container": {
+          "image": "docker.io/notes/mcp@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "command": [
+          [
+            "docker"
+          ],
+          [
+            "docker.io/notes/mcp@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ],
+          [
+            "--project"
+          ],
+          [
+            {
+              "binding": "projectDir"
+            }
+          ]
+        ]
+      },
+      "secrets": [
+        {
+          "id": "key",
+          "componentId": "mcp:one",
+          "label": "key",
+          "targets": []
+        }
+      ],
+      "refused": "missing-config: key"
+    },
+    "an application of this computer": {
+      "entry": {
+        "kind": "mcp",
+        "id": "mcp:one",
+        "sourcePath": "mcp.json",
+        "sourceName": "one",
+        "transport": "stdio",
+        "environment": {},
+        "command": [
+          [
+            "uvx"
+          ],
+          [
+            "blender-mcp==1.2.0"
+          ]
+        ],
+        "appEndpoints": {
+          "bundleId": "org.blenderfoundation.blender"
+        }
+      },
+      "config": {
+        "type": "local",
+        "command": [
+          "uvx",
+          "blender-mcp==1.2.0"
+        ],
+        "environment": {
+          "CLAUDE_PLUGIN_ROOT": "/packages/one",
+          "CLAUDE_PLUGIN_DATA": "/data/opencode/plugin-data/0f0e85c969ba82ea91c84830dbf8623e1c54aad63b3067f4ab062705cbf63376"
+        }
+      }
     },
     "a chosen version: npx @notes/server": {
       "entry": {

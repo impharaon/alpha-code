@@ -46,6 +46,15 @@ impl CopyPlace {
         let was_taken = fs::symlink_metadata(&path).is_ok();
         CopyPlace { path, was_taken }
     }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Whether what is there may be replaced.
+    pub const fn was_taken(&self) -> bool {
+        self.was_taken
+    }
 }
 
 /// Files and folders in the hands of the system. Used on a lane. `NotPermitted`: a workspace has no such

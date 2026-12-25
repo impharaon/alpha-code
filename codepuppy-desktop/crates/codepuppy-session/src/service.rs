@@ -38,7 +38,7 @@ use crate::timeline::{
     HistorySnapshot, LiveEvent, LiveOutcome, MergeReport, MessageRole, SessionTimeline, TimelineEvent,
 };
 use crate::tool_display::TrustedBindingSet;
-use crate::unsent::{ShownChats, TypedTexts};
+use crate::unsent::{ShownChats, TypedTexts, UnsentText};
 use crate::{
     AttachmentRef, CallsUnread, Command, DomainError, Draft, DraftKey, LastAgent, LastModel, MovingChat, Ports,
     PromptReconcilePort, ReconcileOutcome, SessionEffect, Snapshot, StartedChat, SubmissionRecord, SubmissionState,
@@ -301,9 +301,11 @@ impl SessionService {
             }
             Command::UnsentRead { texts } => self.snapshot.unsent_read(texts, &mut self.shown),
             Command::ChatShown { key } => {
-                if let Some(text) = self.snapshot.unsent_for(&key, &mut self.shown) {
+                if let Some(UnsentText { text, mentions }) = self.snapshot.unsent_for(&key, &mut self.shown) {
                     // It is the text that was typed there, and no newer one.
-                    self.snapshot.drafts.entry(key.clone()).or_default().text = text;
+                    let draft = self.snapshot.drafts.entry(key.clone()).or_default();
+                    draft.text = text;
+                    mentions.into_iter().for_each(|mention| draft.mention(mention));
                     self.typed.given(key);
                 }
             }
@@ -497,6 +499,7 @@ impl SessionService {
             text: draft.text.clone(),
             parts,
             agent: self.agent_to_name(key, &draft),
+            tier: self.snapshot.tier(key),
             model: draft.model.clone(),
             variant: draft.variant.clone(),
         };
@@ -547,11 +550,7 @@ impl SessionService {
                     draft.attachments.push(file);
                 }
             }
-            for mention in mentions {
-                if !draft.mentions.contains(&mention) {
-                    draft.mentions.push(mention);
-                }
-            }
+            mentions.into_iter().for_each(|mention| draft.mention(mention));
         });
     }
 
@@ -585,13 +584,13 @@ impl SessionService {
         let record =
             SubmissionRecord { key, submission, confirmed, state, unconfirmed, command, typed, is_stopped, comments };
         self.snapshot.submissions.insert(message_id, record);
-        self.snapshot.keep_text(&chat, typed, "", &mut self.typed);
+        self.snapshot.keep_text(&chat, typed, &Draft::default(), &mut self.typed);
     }
 
     /// The text of a message sent from the draft of `key` that did not arrive, as far as anybody knows, is unsent
     /// again.
-    fn keep_unsent_again(&mut self, key: &DraftKey, text: &str, typed: Option<u64>) {
-        self.snapshot.keep_text(&key.session, typed, text, &mut self.typed);
+    fn keep_unsent_again(&mut self, key: &DraftKey, sent: &Draft, typed: Option<u64>) {
+        self.snapshot.keep_text(&key.session, typed, sent, &mut self.typed);
         self.snapshot.keep_unsent(key, &mut self.typed);
     }
 
@@ -603,7 +602,7 @@ impl SessionService {
         if record.state != SubmissionState::Sending {
             return;
         }
-        let (key, text, typed) = (record.key.clone(), record.confirmed.text.clone(), record.typed);
+        let (key, sent, typed) = (record.key.clone(), record.confirmed.clone(), record.typed);
         match record.unconfirmed {
             Some(cause) => record.state = SubmissionState::Unconfirmed { cause },
             None => {
@@ -615,7 +614,7 @@ impl SessionService {
                 }
             }
         }
-        self.keep_unsent_again(&key, &text, typed);
+        self.keep_unsent_again(&key, &sent, typed);
     }
 
     /// The user stops what a message on its way to `session` calls. `None` when there is none, or it was stopped
@@ -675,7 +674,7 @@ impl SessionService {
                 record.state = SubmissionState::Unconfirmed { cause };
                 record.command = command.or(record.command.take());
                 // The files may have reached the engine.
-                self.keep_unsent_again(&key, &confirmed.text, typed);
+                self.keep_unsent_again(&key, &confirmed, typed);
                 self.mark_files_sent(&key, &message_id, &confirmed);
                 return Ok(SubmitOutcome::Unconfirmed { message_id, cause, recovery: ambiguous_recovery(cause) });
             }
@@ -687,7 +686,7 @@ impl SessionService {
         if self.snapshot.latest.get(&key) != Some(&message_id) {
             self.snapshot.submissions.remove(&message_id);
         }
-        self.keep_unsent_again(&key, &confirmed.text, typed);
+        self.keep_unsent_again(&key, &confirmed, typed);
         Ok(SubmitOutcome::Rejected { message_id, error, recovery: definite_recovery(error) })
     }
 
@@ -794,7 +793,7 @@ impl SessionService {
         if let Some(pick) = self.snapshot.picked_models.remove(from) {
             self.snapshot.picked_models.entry(to.clone()).or_insert(pick);
         }
-        if !self.snapshot.drafts.contains_key(to)
+        if self.snapshot.drafts.get(to).is_none_or(Draft::is_blank)
             && let Some(draft) = self.snapshot.drafts.remove(from)
         {
             self.snapshot.media.rebind(from, to);
@@ -856,11 +855,7 @@ impl SessionService {
                         had.attachments.push(file);
                     }
                 }
-                for mention in draft.mentions {
-                    if !had.mentions.contains(&mention) {
-                        had.mentions.push(mention);
-                    }
-                }
+                draft.mentions.into_iter().for_each(|mention| had.mention(mention));
                 had.agent = draft.agent.or(had.agent.take());
                 if draft.model.is_some() {
                     (had.model, had.variant) = (draft.model, draft.variant);
@@ -882,10 +877,6 @@ impl SessionService {
         let before = draft.text.clone();
         edit(&mut draft);
         let is_typed = draft.text != before;
-        if is_typed {
-            let Draft { text, mentions, .. } = &mut draft;
-            mentions.retain(|mention| text.contains(&mention.written));
-        }
         if draft != Draft::default() {
             self.snapshot.drafts.insert(key.clone(), draft);
         }
@@ -901,8 +892,8 @@ impl SessionService {
         let Picked { text, mention, then } = picked;
         self.edit_draft(key, |draft| {
             draft.text = text;
-            if let Some(mention) = mention.filter(|mention| !draft.mentions.contains(mention)) {
-                draft.mentions.push(mention);
+            if let Some(mention) = mention {
+                draft.mention(mention);
             }
             if let Then::WorkAs(agent) = then {
                 draft.agent = Some(agent);
@@ -1065,8 +1056,8 @@ impl SessionService {
             PromptAdmission::Rejected { failure: SendFailure::Definite { error } } => {
                 let record = self.snapshot.submissions.get_mut(message_id).ok_or(DomainError::UnknownSubmission)?;
                 record.state = SubmissionState::Rejected { error };
-                let (key, text, typed) = (record.key.clone(), record.confirmed.text.clone(), record.typed);
-                self.keep_unsent_again(&key, &text, typed);
+                let (key, sent, typed) = (record.key.clone(), record.confirmed.clone(), record.typed);
+                self.keep_unsent_again(&key, &sent, typed);
             }
             PromptAdmission::Rejected { failure: SendFailure::Ambiguous { .. } } => {
                 if !self.snapshot.submissions.contains_key(message_id) {
@@ -1175,7 +1166,7 @@ impl SessionService {
         }
         self.mark_files_sent(key, message_id, confirmed);
         self.comments_sent(message_id, key, comments.clone());
-        self.snapshot.keep_text(&key.session, *typed, "", &mut self.typed);
+        self.snapshot.keep_text(&key.session, *typed, &Draft::default(), &mut self.typed);
         let cleared = self.typed.of(key) == *typed && self.snapshot.drafts.get(key) == Some(confirmed);
         if cleared {
             self.snapshot.drafts.remove(key);

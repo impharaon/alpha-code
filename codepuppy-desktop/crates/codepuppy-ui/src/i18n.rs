@@ -381,8 +381,6 @@ messages! {
     SettingsGroupInterface = "settings.group.interface" { zh: "界面", en: "Interface" }
     SettingsGroupNotifications = "settings.group.notifications" { zh: "系统通知", en: "System notifications" }
     SettingsGroupSounds = "settings.group.sounds" { zh: "提示音", en: "Sounds" }
-    SettingsGroupLocalData = "settings.group.local-data" { zh: "本机数据", en: "Data on this computer" }
-    SettingsGroupEndpoints = "settings.group.endpoints" { zh: "服务地址", en: "Service endpoints" }
     SettingsReleaseNotes = "settings.release-notes" { zh: "更新后显示版本说明", en: "Show release notes after updates" }
     SettingsShowCustomAgents = "settings.show-custom-agents" { zh: "显示自定义助手", en: "Show custom agents" }
     SettingsShowCustomAgentsHint = "settings.show-custom-agents.hint" {
@@ -448,22 +446,16 @@ messages! {
         zh: "收回的文件夹从下一轮对话、新开的终端起不能再写入；正在进行的不受影响",
         en: "A folder you take back is closed from the next turn and in new terminals. What is running keeps it."
     }
-    SettingsEndpointsIntro = "settings.endpoints.intro" {
-        zh: "手动服务地址仅用于排查问题；留空即使用默认地址",
-        en: "Manual endpoints are for troubleshooting only. Leave one blank to use its default."
+    SettingsClearTitle = "settings.clear.title" { zh: "清除数据", en: "Clear data" }
+    SettingsClearDetail = "settings.clear.detail" {
+        zh: "选择清除级别\n\n仅凭证:删除登录 token 与全部密钥并登出,会话数据保留。\n全部数据:删除本应用产生的全部数据(为卸载做准备)。",
+        en: "Choose what to clear\n\nCredentials only: deletes your sign-in and every key and signs you out. Your chats are kept.\nAll data: deletes everything this app has stored, before you uninstall it."
     }
-    SettingsEndpointWeb = "settings.endpoint.web" { zh: "官网地址", en: "Website endpoint" }
-    SettingsEndpointPlatform = "settings.endpoint.platform" { zh: "平台地址", en: "Platform endpoint" }
-    SettingsEndpointAccount = "settings.endpoint.account" { zh: "账户服务地址", en: "Account endpoint" }
-    SettingsEndpointCloud = "settings.endpoint.cloud" { zh: "云服务地址", en: "Cloud endpoint" }
-    SettingsEndpointMcp = "settings.endpoint.mcp" { zh: "工具服务地址", en: "Tool service endpoint" }
-    SettingsEndpointDefault = "settings.endpoint.default" { zh: "默认地址", en: "Default" }
-    SettingsEndpointsManual = "settings.endpoints.manual" { zh: "正在使用手动服务地址", en: "Manual endpoints are in use" }
-    SettingsEndpointsDefault = "settings.endpoints.default" { zh: "正在使用默认服务地址", en: "Default endpoints are in use" }
-    SettingsEndpointsReset = "settings.endpoints.reset" { zh: "恢复默认地址", en: "Restore default endpoints" }
-    SettingsEndpointsApply = "settings.endpoints.apply" { zh: "应用服务地址", en: "Apply endpoints" }
-    SettingsClearCredentials = "settings.clear.credentials" { zh: "清除登录凭据", en: "Clear sign-in credentials" }
-    SettingsClearData = "settings.clear.data" { zh: "重置本地应用数据", en: "Reset local app data" }
+    SettingsClearCredentialsOnly = "settings.clear.credentials.only" {
+        zh: "仅凭证(登出并删除密钥)",
+        en: "Credentials only"
+    }
+    SettingsClearAllData = "settings.clear.data.everything" { zh: "全部数据(为卸载做准备)…", en: "All data…" }
     SettingsClearNotStarted = "settings.clear.not-started" {
         zh: "还有任务没停下来，没有清除任何内容，请稍后重试",
         en: "Something is still running, so nothing was cleared. Try again shortly."
@@ -504,10 +496,27 @@ messages! {
         zh: "连接器的密钥或登录没有清完，还在这台电脑上，请再清一次",
         en: "Some keys or sign-ins of connectors are still on this computer. Clear again."
     }
+    SettingsClearWalletStays = "settings.clear.wallet-stays" {
+        zh: "钱包网页的登录信息没有清完，还在这台电脑上，请再清一次",
+        en: "The sign-in of the wallet pages is still on this computer. Clear again."
+    }
+    SettingsClearConnectorsAndWalletStay = "settings.clear.connectors-and-wallet-stay" {
+        zh: "连接器的密钥或登录、钱包网页的登录信息没有清完，还在这台电脑上，请再清一次",
+        en: "Some keys or sign-ins of connectors and the sign-in of the wallet pages are still on this computer. Clear again."
+    }
+    SettingsClearCredentialsStay = "settings.clear.credentials-stay" {
+        zh: "登录凭证或密钥没有清完，还在这台电脑上，请再清一次",
+        en: "Some sign-ins or keys are still on this computer. Clear again."
+    }
+    SettingsClearCredentialsAndWalletStay = "settings.clear.credentials-and-wallet-stay" {
+        zh: "登录凭证或密钥、钱包网页的登录信息没有清完，还在这台电脑上，请再清一次",
+        en: "Some sign-ins or keys and the sign-in of the wallet pages are still on this computer. Clear again."
+    }
     SettingsGroupDiagnostics = "settings.group.diagnostics" { zh: "诊断", en: "Diagnostics" }
     SettingsLogsExport = "settings.logs.export" { zh: "导出诊断日志", en: "Export diagnostic logs" }
     SettingsLogsExportNow = "settings.logs.export-now" { zh: "导出", en: "Export" }
     SettingsLogsSavedIn = "settings.logs.saved-in" { zh: "已存到「{}」文件夹：", en: "Saved in the {} folder: " }
+    SettingsLogsLeftOut = "settings.logs.left-out" { zh: "；没能放进去的：{}", en: ". Left out: {}" }
     SettingsDownloads = "settings.logs.downloads" { zh: "下载", en: "Downloads" }
     SettingsEngineRestart = "settings.engine.restart" { zh: "重启本地引擎", en: "Restart the local engine" }
     SettingsEngineRestartNow = "settings.engine.restart-now" { zh: "重启", en: "Restart" }
@@ -557,6 +566,14 @@ messages! {
         en: "Engine and capability configuration"
     }
     SettingsCapabilityApply = "settings.capability.apply" { zh: "保存能力配置", en: "Save capability configuration" }
+    SettingsCapabilityCountsOnceIdle = "settings.capability.counts.once-idle" {
+        zh: "已保存，正在运行的任务结束后生效",
+        en: "Saved. It takes effect once the tasks that are running have ended."
+    }
+    SettingsCapabilityCountsNextStart = "settings.capability.counts.next-start" {
+        zh: "已保存，重新打开应用后生效",
+        en: "Saved. It takes effect the next time the app is opened."
+    }
     SettingsCapabilityBroken = "settings.capability.broken" {
         zh: "现有能力配置格式有误，没有生效，请在下面改好后保存",
         en: "The capability configuration has an invalid format and isn’t in effect. Correct it below and save it."
@@ -568,6 +585,10 @@ messages! {
     SettingsCapabilityInvalid = "settings.capability.invalid" {
         zh: "能力配置格式有误，没有保存，请修正格式后再保存",
         en: "The capability configuration has an invalid format and wasn’t saved. Correct the format and save it again."
+    }
+    SettingsCapabilityClash = "settings.capability.clash" {
+        zh: "同一处已在别处改动，没有保存，请比较已保存的（-）和你的（+）后再保存",
+        en: "The same place was changed elsewhere, so nothing was saved. Compare what is stored (-) with yours (+), then save again."
     }
     SettingsCapabilityNoPlugins = "settings.capability.no-plugins" {
         zh: "这里不能新增插件，没有保存，请去掉新增的插件后再保存",
@@ -855,19 +876,6 @@ messages! {
         en: "Code Puppy needs your permission to open this folder."
     }
     WorkspaceAuthorize = "workspace.authorize" { zh: "授权访问", en: "Grant access" }
-    WorkspaceReadOnly = "workspace.read-only" { zh: "只读", en: "Read-only" }
-    WorkspaceReadOnlyHome = "workspace.read-only.home" {
-        zh: "主目录和 Code Puppy 自己的数据目录不能整个作为项目写入，请打开里面的具体文件夹。",
-        en: "Your home folder and Code Puppy’s own data folder can’t be written as a whole project — open a specific folder inside instead."
-    }
-    WorkspaceReadOnlyConfiguration = "workspace.read-only.configuration" {
-        zh: "这个文件夹是 Code Puppy 或引擎存放配置的位置，对话里不能写入。",
-        en: "This folder is where Code Puppy or the engine keeps its configuration, so conversations can’t write to it."
-    }
-    WorkspaceReadOnlyNotNow = "workspace.read-only.not-now" {
-        zh: "这个文件夹暂时写不进去，下次打开 Code Puppy 后即可写入。",
-        en: "This folder can’t be written to right now; it will be writable the next time you open Code Puppy."
-    }
     WorkspacePreviewMode = "workspace.preview.mode" { zh: "显示模式", en: "Display mode" }
     WorkspacePreviewSource = "workspace.preview.source" { zh: "源码", en: "Source" }
     WorkspacePreviewRowsCut = "workspace.preview.rows-cut" {
@@ -1054,6 +1062,10 @@ messages! {
     WorkspaceFileOutside = "workspace.file.outside" {
         zh: "这个文件不在工作目录内，不能编辑",
         en: "This file is outside the open folder and can’t be edited."
+    }
+    WorkspaceFileIncomparable = "workspace.file.incomparable" {
+        zh: "磁盘上的文件已不是文本，无法比较",
+        en: "The file on disk is no longer text, so the two versions can’t be compared."
     }
     WorkspaceFileElsewhere = "workspace.file.elsewhere" {
         zh: "修改还在，可以放弃修改或选择其他文件",
@@ -1263,6 +1275,132 @@ messages! {
         zh: "这个版本读不懂云服务的回答，请更新应用",
         en: "This version doesn’t understand the cloud’s answer. Update the app."
     }
+    CloudTaskTitle = "cloud.task.title" { zh: "发送云端任务", en: "Send a cloud task" }
+    CloudTaskSends = "cloud.task.sends" { zh: "发送到云端的内容", en: "What is sent to the cloud" }
+    CloudTaskCost = "cloud.task.cost" {
+        zh: "按实际用量结算；失败时已产生的费用仍会结算。",
+        en: "You are charged for actual usage. Costs already incurred are still charged if the task fails."
+    }
+    CloudTaskQuestion = "cloud.task.question" { zh: "调研问题", en: "Research question" }
+    CloudTaskCode = "cloud.task.code" { zh: "需要生成文档的代码片段", en: "Code to document" }
+    CloudTaskTopic = "cloud.task.topic" { zh: "文件内容与要求", en: "File content and requirements" }
+    CloudTaskDocType = "cloud.task.doc-type" { zh: "文档类型", en: "Document type" }
+    CloudTaskFillFirst = "cloud.task.fill-first" { zh: "请先填写「{}」", en: "Fill in “{}” first" }
+    CloudTaskUnfit = "cloud.task.unfit" { zh: "请先改好「{}」", en: "Correct “{}” first" }
+    CloudTaskFolder = "cloud.task.folder" { zh: "选择结果保存目录", en: "Choose a results folder" }
+    CloudTaskStart = "cloud.task.start" { zh: "发起任务", en: "Start task" }
+    CloudTaskSending = "cloud.task.sending" { zh: "正在发送…", en: "Sending…" }
+    CloudTaskRunning = "cloud.task.running" { zh: "云端执行中…", en: "Running in the cloud…" }
+    CloudTaskCancel = "cloud.task.cancel" { zh: "取消任务", en: "Cancel task" }
+    CloudTaskCancelling = "cloud.task.cancelling" {
+        zh: "正在取消…（等待云端确认）",
+        en: "Canceling… (waiting for cloud confirmation)"
+    }
+    CloudTaskCancelRejected = "cloud.task.cancel-rejected" {
+        zh: "任务已经结束，无法再取消。请查看最终结果。",
+        en: "The task has already ended and cannot be canceled. Check its final result."
+    }
+    CloudTaskDone = "cloud.task.done" { zh: "已完成", en: "Completed" }
+    CloudTaskRunFailed = "cloud.task.run-failed" {
+        zh: "任务失败或已取消，状态已保存到本地。请查看任务文件夹中的记录。",
+        en: "The task failed or was canceled. Its status has been saved locally. See the records in the task folder."
+    }
+    CloudTaskSaveFailed = "cloud.task.save-failed" {
+        zh: "任务状态已返回，但结果未能保存到本机。请检查目标文件夹的写入权限和磁盘空间；不要因此重复发送同一任务。",
+        en: "The task status was received, but its results could not be saved locally. Check write permissions for the destination folder and available disk space. Do not resend the same task because of this error."
+    }
+    CloudTaskSignInFirst = "cloud.task.sign-in-first" {
+        zh: "尚未登录或登录已过期。请登录平台账号后重试。",
+        en: "You are signed out or your sign-in has expired. Sign in to a platform account and try again."
+    }
+    CloudTaskAllowance = "cloud.task.allowance" {
+        zh: "会员额度已用完。默认不会自动扣钱包余额，充值也不能恢复；可以等额度窗口重置，或到网站账户页打开「额度用完后用余额付」。",
+        en: "Your membership allowance is used up. Wallet payments are off by default, and recharging will not restore the allowance. Wait for the allowance window to reset, or enable “Pay with wallet after allowance runs out” on the website account page."
+    }
+    CloudTaskWallet = "cloud.task.wallet" {
+        zh: "钱包余额不够这次任务要预留的金额。请先充值，或等在途任务结算后再试。",
+        en: "Your wallet balance is below the amount this task needs to reserve. Recharge first, or retry after ongoing tasks settle."
+    }
+    CloudTaskSuspended = "cloud.task.suspended" {
+        zh: "账户已被停用，请联系我们。",
+        en: "Your account has been suspended. Please contact us."
+    }
+    CloudTaskRetired = "cloud.task.retired" {
+        zh: "这项云端功能已停用，请在本机生成。",
+        en: "This cloud feature has been retired. Generate it locally instead."
+    }
+    CloudTaskChanged = "cloud.task.changed" {
+        zh: "这项云能力的要求已更新，请刷新定制中心或更新 Code Puppy。",
+        en: "This cloud capability’s requirements have changed. Refresh the customization center or update Code Puppy."
+    }
+    CloudTaskUnreachable = "cloud.task.unreachable" {
+        zh: "暂时连不上云端服务，稍后重试",
+        en: "Can’t reach the cloud service right now — try again later"
+    }
+    CloudTaskUnknownSend = "cloud.task.unknown-send" {
+        zh: "未能确认云端是否接收了任务。请先查看任务状态，避免重复发送。",
+        en: "It could not be confirmed whether the cloud received the task. Check the task status before sending again."
+    }
+    CloudTaskUnknownCancel = "cloud.task.unknown-cancel" {
+        zh: "未能确认任务是否取消。它可能仍在运行，请先查看任务状态。",
+        en: "Task cancellation could not be confirmed. It may still be running; check its status."
+    }
+    CloudTaskQueued = "cloud.task.queued" { zh: "任务正在排队…", en: "Task queued…" }
+    CloudTaskProgress = "cloud.task.progress" {
+        zh: "正在等待任务进度更新…",
+        en: "Waiting for a task progress update…"
+    }
+    CloudTaskCompleted = "cloud.task.completed" { zh: "任务已完成。", en: "Task completed." }
+    CloudTaskTooLarge = "cloud.task.too-large" {
+        zh: "任务请求超过 256 KiB，尚未发送。请减少发送的内容后重试。",
+        en: "The task request exceeds 256 KiB and has not been sent. Reduce its content and try again."
+    }
+    CloudTaskSecrets = "cloud.task.secrets" {
+        zh: "以下内容中发现疑似密钥：{}。任务尚未发送，请移除密钥后重试。",
+        en: "Possible secrets were found in: {}. The task has not been sent. Remove them and try again."
+    }
+    CloudTaskNeedsAccount = "cloud.task.needs-account" {
+        zh: "请先登录平台账号并切换到平台模式，再开启或发送云端任务。",
+        en: "Sign in to a platform account and switch to platform mode before enabling or sending cloud tasks."
+    }
+    CloudTaskRecovering = "cloud.task.recovering" {
+        zh: "正在恢复登录凭据，暂时无法开启云端功能或发送任务。应用会自动重试。",
+        en: "Sign-in credentials are being restored. Cloud features cannot be enabled and tasks cannot be sent yet. The app will retry automatically."
+    }
+    CloudTaskSignIn = "cloud.task.sign-in" { zh: "去登录", en: "Sign in" }
+    CloudTaskTopUp = "cloud.task.top-up" { zh: "去充值", en: "Recharge" }
+    CloudTaskOverflow = "cloud.task.overflow" { zh: "打开余额支付", en: "Enable wallet payments" }
+    CloudTaskAccount = "cloud.task.account" { zh: "你的账户", en: "Your account" }
+    CloudTaskBalance = "cloud.task.balance" { zh: "可用余额", en: "Available balance" }
+    CloudTaskPaysOver = "cloud.task.pays-over" {
+        zh: "额度用完后用余额付",
+        en: "Pay with wallet after allowance runs out"
+    }
+    CloudTaskOn = "cloud.task.on" { zh: "开", en: "On" }
+    CloudTaskOff = "cloud.task.off" { zh: "关", en: "Off" }
+    CloudTaskReady = "cloud.task.ready" { zh: "现在可以发起", en: "Ready to start" }
+    CloudTaskBlocked = "cloud.task.blocked" { zh: "现在发不了", en: "Can’t start now" }
+    CloudTaskRefused = "cloud.task.refused" {
+        zh: "平台现在不接受这项任务，请稍后再试。",
+        en: "The platform isn’t accepting this task right now. Try again later."
+    }
+    CloudTaskNoFolder = "cloud.task.no-folder" {
+        zh: "没能打开这个文件夹，请重新选择。",
+        en: "This folder could not be opened. Choose another one."
+    }
+    CloudKindResearch = "cloud.kind.research" { zh: "调研", en: "Research" }
+    CloudKindReview = "cloud.kind.review" { zh: "代码审查", en: "Code review" }
+    CloudKindDocs = "cloud.kind.docs" { zh: "写文档", en: "Documentation" }
+    CloudKindReport = "cloud.kind.report" { zh: "生成报告", en: "Report" }
+    CloudKindData = "cloud.kind.data" { zh: "数据分析", en: "Data analysis" }
+    CloudKindBugfix = "cloud.kind.bugfix" { zh: "修复问题", en: "Bug fix" }
+    CloudKindMigration = "cloud.kind.migration" { zh: "代码迁移", en: "Code migration" }
+    CloudKindVideo = "cloud.kind.video" { zh: "视频理解", en: "Video understanding" }
+    CloudKindOther = "cloud.kind.other" { zh: "云端任务", en: "Cloud task" }
+    CloudTaskHold = "cloud.task.hold" {
+        zh: "预留 ¥{}，按实际用量结算；失败时已产生的费用仍会结算。",
+        en: "Reserves ¥{}; you are charged for actual usage. Costs already incurred are still charged if the task fails."
+    }
     CustomizationSkills = "customization.skills" { zh: "技能", en: "Skills" }
     CustomizationAgents = "customization.agents" { zh: "助手", en: "Agents" }
     CustomizationConnectors = "customization.connectors" { zh: "连接器", en: "Connectors" }
@@ -1280,6 +1418,33 @@ messages! {
     CustomizationProjectTrustAllow = "customization.project-trust.allow" {
         zh: "允许这个项目的扩展",
         en: "Allow this project’s extensions"
+    }
+    ProjectTrustTitle = "project-trust.title" {
+        zh: "此项目自带可执行扩展，是否允许加载？",
+        en: "This project includes extensions that run programs. Load them?"
+    }
+    ProjectTrustDetail = "project-trust.detail" {
+        zh: "允许加载 = 在本机运行该项目提供的程序代码。若这不是你信任的项目，请选择「仅文本扩展」——技能 / Agent / 命令等文本类扩展不受影响，仍正常生效。\n\n本决定按项目记录一次，之后不再重复询问。",
+        en: "Loading them runs this project’s programs on your computer. If you don’t trust this project, choose “Text only”: its skills, agents and commands keep working.\n\nYou are asked once for each project."
+    }
+    ProjectTrustAllow = "project-trust.allow" { zh: "允许加载", en: "Load extensions" }
+    ProjectTrustTextOnly = "project-trust.text-only" { zh: "仅文本扩展(不加载)", en: "Text only" }
+    ProjectTrustConnectors = "project-trust.connectors" { zh: "连接器(MCP)：{}", en: "Connectors (MCP): {}" }
+    ProjectTrustPlugins = "project-trust.plugins" { zh: "插件：{}", en: "Plugins: {}" }
+    ProjectTrustAgents = "project-trust.agents" { zh: "Agent 的权限与模型设置：{}", en: "Agent permissions and models: {}" }
+    ProjectTrustPackages = "project-trust.packages" { zh: "仅用于此项目的扩展包：{}", en: "Packages for this project only: {}" }
+    ProjectTrustPermissions = "project-trust.permissions" { zh: "权限", en: "permissions" }
+    ProjectTrustModel = "project-trust.model" { zh: "模型", en: "model" }
+    ProjectTrustMode = "project-trust.mode" { zh: "模式", en: "mode" }
+    ProjectTrustSteps = "project-trust.steps" { zh: "步数", en: "steps" }
+    ProjectTrustDisabled = "project-trust.disabled" { zh: "停用", en: "disabled" }
+    ProjectTrustGranted = "project-trust.granted" {
+        zh: "已允许此项目的扩展，下一条消息起可用。",
+        en: "Extensions for this project are allowed and available from your next message."
+    }
+    ProjectTrustUnsaved = "project-trust.unsaved" {
+        zh: "未能保存此项目的扩展选择，请重试。",
+        en: "Your extension choice for this project could not be saved. Try again."
     }
     CustomizationQuarantined = "customization.quarantined" {
         zh: "有扩展多次崩溃，已暂时停用",
@@ -1341,6 +1506,10 @@ messages! {
     CustomizationViewNamed = "customization.view.named" { zh: "查看 {}", en: "Show {}" }
     CustomizationInstalling = "customization.installing" { zh: "正在安装", en: "Installing" }
     CustomizationUpdateTo = "customization.update-to" { zh: "更新到 {}", en: "Update to {}" }
+    CustomizationNotLoaded = "customization.not-loaded" {
+        zh: "引擎没能重新载入，还在用原来的内容。发下一条消息时会换一个新的引擎。",
+        en: "The engine could not reload and still uses what was there before. Your next message starts a new one."
+    }
     CustomizationTurnOn = "customization.turn-on" { zh: "开启", en: "Turn on" }
     CustomizationManage = "customization.manage" { zh: "管理", en: "Manage" }
     CustomizationRemove = "customization.remove" { zh: "移除", en: "Remove" }
@@ -1526,6 +1695,7 @@ messages! {
     CustomizationFromFolder = "customization.from-folder" { zh: "本地文件夹", en: "A folder on this computer" }
     CustomizationWordOff = "customization.word.off" { zh: "已关闭", en: "Off" }
     CustomizationWordApplies = "customization.word.applies" { zh: "正在生效", en: "Applying" }
+    CustomizationWordNotLoaded = "customization.word.not-loaded" { zh: "上次未能生效", en: "Didn't take effect last time" }
     CustomizationWordSignIn = "customization.word.sign-in" { zh: "需要登录", en: "Sign in needed" }
     CustomizationWordConfirm = "customization.word.confirm" { zh: "需要确认", en: "Needs your approval" }
     CustomizationWordCrashed = "customization.word.crashed" { zh: "启动异常", en: "Failed to start" }
@@ -1533,6 +1703,86 @@ messages! {
     CustomizationTestConnection = "customization.connector.test" { zh: "连接测试", en: "Test connection" }
     CustomizationConnectorHealthy = "customization.connector.healthy" { zh: "连接正常", en: "Connection healthy" }
     CustomizationConnectorFailed = "customization.connector.failed" { zh: "连接失败", en: "Connection failed" }
+    CustomizationTestFailedBecause = "customization.test.failed-because" { zh: "本次测试失败：{}", en: "This test failed: {}" }
+    CustomizationFailurePolicy = "customization.failure.policy" {
+        zh: "这台电脑的网络策略没有放行对方服务器，批准该地址后再试",
+        en: "This computer’s network policy did not allow the server; approve the address and try again"
+    }
+    CustomizationFailureDns = "customization.failure.dns" {
+        zh: "解析不了对方服务器，检查网络或代理软件后重试",
+        en: "Couldn’t resolve the server; check your network or proxy app and try again"
+    }
+    CustomizationFailureTcp = "customization.failure.tcp" {
+        zh: "连不上对方服务器，稍后重试",
+        en: "Couldn’t reach the server; try again later"
+    }
+    CustomizationFailureConnectTimeout = "customization.failure.connect-timeout" {
+        zh: "与对方服务器建立连接超时，稍后重试",
+        en: "Connecting to the server timed out; try again later"
+    }
+    CustomizationFailureTlsSilent = "customization.failure.tls-silent" {
+        zh: "对方服务器的加密握手没有回应，切换网络或代理节点后重试",
+        en: "The server didn’t answer the secure handshake; switch network or proxy node and try again"
+    }
+    CustomizationFailureTlsFailed = "customization.failure.tls-failed" {
+        zh: "与对方服务器的加密握手失败，切换网络或代理节点后重试",
+        en: "The secure handshake with the server failed; switch network or proxy node and try again"
+    }
+    CustomizationFailureTlsCertificate = "customization.failure.tls-cert" {
+        zh: "对方服务器的证书校验失败，先检查系统时间和网络再继续",
+        en: "The server’s certificate couldn’t be verified; check the system clock and your network before continuing"
+    }
+    CustomizationFailureHttp = "customization.failure.http" { zh: "对方服务器返回了错误", en: "The server returned an error" }
+    CustomizationFailureTimeout = "customization.failure.timeout" {
+        zh: "等待对方服务器超时，稍后重试",
+        en: "Waiting for the server timed out; try again later"
+    }
+    CustomizationFailureNothingServes = "customization.failure.nothing-serves" {
+        zh: "本机地址上没有服务在运行",
+        en: "No service is running at this local address"
+    }
+    CustomizationFailureFolder = "customization.failure.folder" { zh: "工作目录不存在", en: "Working folder not found" }
+    CustomizationFailureRepository = "customization.failure.repository" {
+        zh: "这个文件夹不是 Git 仓库",
+        en: "This folder is not a Git repository"
+    }
+    CustomizationFailureProgram = "customization.failure.program" {
+        zh: "缺少启动它需要的程序",
+        en: "A program it needs to start is missing"
+    }
+    CustomizationFailureDockerMissing = "customization.failure.docker-missing" {
+        zh: "需要先安装 Docker",
+        en: "Install Docker first"
+    }
+    CustomizationFailureDockerStopped = "customization.failure.docker-stopped" {
+        zh: "需要先打开 Docker",
+        en: "Open Docker first"
+    }
+    CustomizationFailureDownload = "customization.failure.download" {
+        zh: "下载没有完成，检查网络后重试",
+        en: "The download didn’t finish; check your network and try again"
+    }
+    CustomizationFailureAppMissing = "customization.failure.app-missing" {
+        zh: "没有找到它要连接的应用，先安装再试",
+        en: "The app it connects to isn’t installed; install it and try again"
+    }
+    CustomizationFailureAppClosed = "customization.failure.app-closed" {
+        zh: "它要连接的应用没有打开，打开后再试",
+        en: "The app it connects to isn’t open; open it and try again"
+    }
+    CustomizationFailureAppSilent = "customization.failure.app-silent" {
+        zh: "它要连接的应用没有开放连接，在那个应用里启用后再试",
+        en: "The app it connects to accepts no connections; turn that on in the app and try again"
+    }
+    CustomizationFailureAppDisplaced = "customization.failure.app-displaced" {
+        zh: "它要连接的端口被另一个程序占用，关掉那个程序后再试",
+        en: "Another program is using the port it connects to; quit that program and try again"
+    }
+    CustomizationFailureStart = "customization.failure.start" { zh: "未能启动", en: "Could not start" }
+    CustomizationFailureStartTimeout = "customization.failure.start-timeout" { zh: "启动超时", en: "Start timed out" }
+    CustomizationFailureSignIn = "customization.failure.sign-in" { zh: "需要重新登录", en: "Sign in again" }
+    CustomizationFailureProtocol = "customization.failure.protocol" { zh: "返回的内容无法识别", en: "Unrecognized response" }
+    CustomizationFailureBroken = "customization.failure.broken" { zh: "连接中断", en: "Connection dropped" }
     CustomizationImport = "customization.import" { zh: "导入外部配置", en: "Import external configuration" }
     CustomizationImportPath = "customization.import.path" {
         zh: "MCP 配置、SKILL.md 或助手 Markdown 文件的路径",
@@ -1571,8 +1821,8 @@ messages! {
         en: "This version can’t install this extension. Nothing was installed."
     }
     CustomizationCannotTest = "customization.cannot-test" {
-        zh: "这个连接器不能在这里测试",
-        en: "This connector can’t be tested here."
+        zh: "未取得本次测试结果，连接未确认",
+        en: "No result from this test; the connection is unconfirmed"
     }
     CustomizationOptionsSave = "customization.options.save" { zh: "保存选项", en: "Save options" }
     CustomizationInstallConfirm = "customization.install.confirm" { zh: "确认安装", en: "Confirm install" }
@@ -1657,6 +1907,7 @@ messages! {
     AutomationColumnResult = "automation.column.result" { zh: "结果", en: "Result" }
     AutomationColumnActions = "automation.column.actions" { zh: "操作", en: "Actions" }
     AutomationRunStopped = "automation.run.stopped" { zh: "已停止", en: "Stopped" }
+    AutomationRunSkipped = "automation.run.skipped" { zh: "已跳过", en: "Skipped" }
     AutomationRunWaits = "automation.run.waits" {
         zh: "你收回了一个文件夹权限，正在进行的任务结束后，这次运行会按新的权限开始",
         en: "You took back access to a folder. This run starts with the new permissions once the work in progress has ended."
@@ -1782,6 +2033,10 @@ messages! {
     AutomationCloudGone = "automation.cloud.gone" {
         zh: "云端已没有这条计划，关掉再打开开关会重新建立",
         en: "The cloud no longer has this schedule. Switch it off and on to make it again."
+    }
+    AutomationCloudElsewhere = "automation.cloud.elsewhere" {
+        zh: "账户 {} 的云端任务，登录那个账户后才能改动",
+        en: "Cloud tasks of {} can only be changed while signed in to that account."
     }
     AutomationCloudStopped = "automation.cloud.stopped" {
         zh: "云端已暂停这个任务，可关掉再打开开关",
@@ -2248,6 +2503,13 @@ messages! {
     CommandGoForward = "command.go.forward" { zh: "前进", en: "Forward" }
     CommandCheckForUpdates = "command.updates.check" { zh: "检查更新…", en: "Check for Updates…" }
     CommandExportLogs = "command.logs.export" { zh: "导出日志...", en: "Export Logs..." }
+    CommandRelaunch = "command.relaunch" { zh: "重启", en: "Restart" }
+    CommandChatsBackUp = "command.chats.backup" { zh: "立即备份会话数据库", en: "Back Up Chats Now" }
+    CommandChatsExport = "command.chats.export" { zh: "导出会话数据库…", en: "Export Chats…" }
+    CommandBackupsOpen = "command.chats.backups" { zh: "打开备份文件夹", en: "Open Backups Folder" }
+    CommandDataClear = "command.data.clear" { zh: "清除数据…", en: "Clear Data…" }
+    CommandUninstallHelp = "command.help.uninstall" { zh: "卸载与数据残留说明", en: "Uninstalling and What Stays" }
+    CommandLicences = "command.help.licences" { zh: "开源声明(NOTICE)", en: "Open Source Notices" }
     CommandZoomReset = "command.zoom.reset" { zh: "实际大小", en: "Actual Size" }
     CommandZoomIn = "command.zoom.in" { zh: "放大", en: "Zoom In" }
     CommandZoomOut = "command.zoom.out" { zh: "缩小", en: "Zoom Out" }
@@ -2257,6 +2519,7 @@ messages! {
     MenuFile = "menu.file" { zh: "文件", en: "File" }
     MenuEdit = "menu.edit" { zh: "编辑", en: "Edit" }
     MenuView = "menu.view" { zh: "视图", en: "View" }
+    MenuData = "menu.data" { zh: "数据", en: "Data" }
     MenuWindow = "menu.window" { zh: "窗口", en: "Window" }
     MenuHelp = "menu.help" { zh: "帮助", en: "Help" }
     MenuAbout = "menu.app.about" { zh: "关于 Code Puppy", en: "About Code Puppy" }
@@ -2286,9 +2549,47 @@ messages! {
     UpdateReady = "update.ready" { zh: "更新 {} 已就绪", en: "Update {} is ready" }
     UpdateInstall = "update.install" { zh: "重启安装", en: "Restart to install" }
     UpdateLatest = "update.latest" { zh: "已是最新版本", en: "You're on the latest version" }
+    AboutLicences = "app.about.licences" {
+        zh: "完整许可与归属见「帮助 → 开源声明(NOTICE)」。",
+        en: "The full licences are in Help → Open Source Notices."
+    }
+    LicencesMissing = "app.licences-missing" {
+        zh: "这个版本没有附带开源声明",
+        en: "This build doesn't carry its open source notices"
+    }
+    RelaunchFailed = "app.relaunch-failed" {
+        zh: "没有重启成功，请退出后再打开",
+        en: "Couldn't restart. Quit the app and open it again"
+    }
+    AlertAnswered = "alert.answered" { zh: "助手已完成回答", en: "The assistant finished answering" }
+    AlertFailed = "alert.failed" { zh: "对话出错了", en: "A chat ran into an error" }
+    AlertWaits = "alert.waits" { zh: "有操作等待你批准", en: "Something waits for your approval" }
+    AlertToUseTool = "alert.to-use-tool" { zh: "使用工具", en: "Use a tool" }
+    AlertToInstall = "alert.to-install" { zh: "安装", en: "Install" }
+    AlertToRun = "alert.to-run" { zh: "运行命令", en: "Run a command" }
+    AlertToWrite = "alert.to-write" { zh: "改文件", en: "Edit files" }
+    AlertToRead = "alert.to-read" { zh: "读文件", en: "Read files" }
+    AlertToConnect = "alert.to-connect" { zh: "打开网页", en: "Open a web page" }
+    AlertToControl = "alert.to-control" { zh: "操作电脑", en: "Use the computer" }
+    AlertJobDone = "alert.job-done" { zh: "云任务已完成", en: "A cloud job is done" }
+    AlertJobFailed = "alert.job-failed" { zh: "云任务失败", en: "A cloud job failed" }
+    ChatsBackedUp = "chats.backed-up" { zh: "备份完成", en: "Backup finished" }
+    ChatsNothingToCopy = "chats.nothing-to-copy" { zh: "当前没有可操作的会话数据库", en: "There are no chats to copy yet" }
+    ChatsNotBackedUp = "chats.not-backed-up" {
+        zh: "备份没有完成：副本没有通过检查，没有保留",
+        en: "The backup didn't finish: the copy didn't pass its check and wasn't kept"
+    }
+    ChatsNotExported = "chats.not-exported" {
+        zh: "导出没有完成：副本没有通过检查，没有保留",
+        en: "The export didn't finish: the copy didn't pass its check and wasn't kept"
+    }
     LogsNotExported = "logs.not-exported" {
         zh: "导出没有完成，可以再试一次",
         en: "The export didn't finish. You can try again"
+    }
+    LogsIncomplete = "logs.incomplete" {
+        zh: "日志已导出，但有一部分没能放进去，压缩包里的清单列出了是哪些",
+        en: "The logs were exported, but some couldn't be included. The list in the archive names them"
     }
     UpdateInstalling = "update.installing" { zh: "正在安装更新 {}…", en: "Installing update {}…" }
     UpdateFailed = "update.failed" { zh: "更新没成功", en: "The update didn't go through" }
@@ -2363,6 +2664,8 @@ messages! {
     CommonNotSet = "common.not-set" { zh: "未设置", en: "Not set" }
     CommonPressKeys = "common.press-keys" { zh: "按下新的组合", en: "Press the new keys" }
     CommonChoose = "common.choose" { zh: "请选择", en: "Choose" }
+    /// Between the names of a list in a sentence.
+    CommonListSeparator = "common.list-separator" { zh: "、", en: ", " }
     CommonLocation = "common.location" { zh: "位置", en: "Location" }
     CommonCopy = "common.copy" { zh: "复制", en: "Copy" }
     CommonCopied = "common.copied" { zh: "已复制", en: "Copied" }
@@ -2612,6 +2915,22 @@ impl I18nCatalog {
         }
     }
 
+    /// Where `manager` installs `packages` when the user allows it. `is_theirs` says whether they may write there.
+    pub fn install_goes_to(&self, manager: &str, packages: &[String], folder: &str, is_theirs: bool) -> String {
+        match self.locale {
+            Locale::ZhCn => {
+                let what = if packages.is_empty() { String::new() } else { format!("把 {} ", packages.join("、")) };
+                let refused = if is_theirs { "" } else { "，但你的账号不能写入那里" };
+                format!("{manager} 会{what}装到 {folder}{refused}")
+            }
+            Locale::EnUs => {
+                let what = if packages.is_empty() { String::new() } else { format!(" {}", packages.join(", ")) };
+                let refused = if is_theirs { "" } else { ", where your account may not write" };
+                format!("{manager} will install{what} in {folder}{refused}")
+            }
+        }
+    }
+
     /// Why a chat cannot plan while its `tier` works as an agent of its own.
     pub fn tier_has_its_agent(&self, tier: PermissionTier) -> String {
         let tier = self.text(Message::permission_tier(tier));
@@ -2621,20 +2940,22 @@ impl I18nCatalog {
         }
     }
 
+    /// All digits of `count`, in groups of three.
+    pub fn grouped(count: u64) -> String {
+        let digits = count.to_string();
+        let groups: Vec<&str> =
+            digits.as_bytes().rchunks(3).rev().filter_map(|of| std::str::from_utf8(of).ok()).collect();
+        groups.join(",")
+    }
+
     /// An amount of what goes to a model or comes from it, short enough to compare.
     pub fn amount(&self, amount: u64) -> String {
-        let grouped = || {
-            let digits = amount.to_string();
-            let groups: Vec<&str> =
-                digits.as_bytes().rchunks(3).rev().filter_map(|of| std::str::from_utf8(of).ok()).collect();
-            groups.join(",")
-        };
         let (unit, name) = match self.locale {
             Locale::ZhCn => (10_000, " 万"),
             Locale::EnUs => (1_000, "k"),
         };
         match amount {
-            0..10_000 => grouped(),
+            0..10_000 => Self::grouped(amount),
             _ if amount >= 100 * unit => format!("{}{name}", (amount + unit / 2) / unit),
             _ => format!("{:.1}{name}", amount as f64 / unit as f64),
         }
@@ -3022,8 +3343,6 @@ mod tests {
             (Message::CustomizationConnectorHealthy, "连接正常", "Connection healthy"),
             (Message::CustomizationConnectorFailed, "连接失败", "Connection failed"),
             (Message::AutomationResultShow, "查看结果", "View result"),
-            (Message::SettingsClearCredentials, "清除登录凭据", "Clear sign-in credentials"),
-            (Message::SettingsClearData, "重置本地应用数据", "Reset local app data"),
             (Message::SettingsCapabilityLabel, "引擎与扩展能力配置", "Engine and capability configuration"),
             (Message::SettingsCapabilityApply, "保存能力配置", "Save capability configuration"),
         ] {

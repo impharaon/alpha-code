@@ -79,8 +79,6 @@ fn below(root: &CanonicalDirectory, relative: &str) -> String {
 pub struct ProtectedRoots {
     /// Data roots: closed, except where the fence opens the engine's own storage inside them.
     data_roots: Vec<CanonicalDirectory>,
-    /// The homes `configuration` lies in.
-    homes: Vec<CanonicalDirectory>,
     /// Closed whatever is opened around or in them.
     configuration: Vec<ProtectedLocation>,
     /// Closed for reading too.
@@ -109,7 +107,6 @@ impl ProtectedRoots {
     #[must_use]
     pub fn with_home(mut self, home: &CanonicalDirectory) -> Self {
         self.configuration.extend(CONFIGURATION_IN_HOME.iter().map(|(kind, name)| kind(below(home, name))));
-        self.homes.push(home.clone());
         self
     }
 
@@ -235,36 +232,21 @@ impl ProtectedRoots {
     /// Whether `place`, a real place of the tools of the user whose real home is `home`, may be open without a
     /// question: one that a link led to the home, to a data root or to what is protected is not.
     pub fn may_be_free(&self, place: &OpenPlace, home: &str) -> bool {
-        let holds_data = self.data_roots.iter().any(|root| path_within(root.as_str(), place.path()));
-        self.may_open(place.path()) && !path_within(home, place.path()) && !holds_data
+        self.may_be_project(place.path(), home)
     }
 
-    /// Why no engine writes in `project`, a real folder the user opened as one, which it otherwise does without a
-    /// question; `None` when it does. A home or what holds a data root is no project as a whole
-    /// (`checkWorkspaceDirectory` of `process-fence-profile.ts`), though an approval may open it.
-    pub fn closes_project(&self, project: &CanonicalDirectory) -> Option<ClosedProject> {
-        let path = project.as_str();
-        let around = |own: &CanonicalDirectory| path_within(own.as_str(), path);
-        let is_data = self.data_roots.iter().any(|root| path_within(path, root.as_str()));
-        if is_data || is_file_system(path) || self.data_roots.iter().chain(&self.homes).any(around) {
-            return Some(ClosedProject::HomeOrData);
-        }
-        self.closes(project).then_some(ClosedProject::Configuration)
+    /// Whether the folder `dir`, a real path, is open for writing because the user, whose real home is `home`,
+    /// opened it as a project. The home itself, a data root and whatever holds one of them are not, nor is what
+    /// is protected (`child-process-write-fence` BR-06): there each folder is asked about.
+    pub fn may_be_project(&self, dir: &str, home: &str) -> bool {
+        let holds_data = self.data_roots.iter().any(|root| path_within(root.as_str(), dir));
+        self.may_open(dir) && !path_within(home, dir) && !holds_data
     }
 
     /// Whether `directory` is a protected location or lies in one.
     pub fn closes(&self, directory: &CanonicalDirectory) -> bool {
         self.standing(directory.as_str(), &[]) == WriteStanding::Protected
     }
-}
-
-/// Why no engine writes in a folder the user opened as a project.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ClosedProject {
-    /// It is or holds the home or a data root, or lies in a data root.
-    HomeOrData,
-    /// It is another protected location or lies in one.
-    Configuration,
 }
 
 /// Whether `dir` is `/` or the root of a drive.

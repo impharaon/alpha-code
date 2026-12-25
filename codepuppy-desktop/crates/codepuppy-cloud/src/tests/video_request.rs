@@ -315,7 +315,7 @@ fn a_refused_question_is_not_kept_and_its_code_is_one_an_engine_reads() {
     let named = |code: &str| CloudFailure::InvalidRequest { code: Some(code.to_owned()) };
     for (refusal, code) in [
         (CloudFailure::Unauthorized, "unauthorized"),
-        (CloudFailure::PaymentRequired, "payment-required"),
+        (CloudFailure::PaymentRequired { code: None }, "payment-required"),
         (named("video_input_exceeds_upstream"), "video_input_exceeds_upstream"),
         (named("Not.A:Code"), "cloud_failed"),
         (CloudFailure::InvalidRequest { code: None }, "cloud_failed"),

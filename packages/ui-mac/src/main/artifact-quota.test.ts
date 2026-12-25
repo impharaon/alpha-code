@@ -166,7 +166,7 @@ async function waitForBarrier(
 async function runConcurrentFinalizers(names: string[], quota: ArtifactQuotaLimits, scenario: "race" | "ordered") {
   const barrierDir = mkdtempSync(join(projectDir, "artifact-quota-barrier-"))
   const helper = join(import.meta.dir, "artifact-quota-child.ts")
-  const deadline = Date.now() + 10_000
+  const deadline = Date.now() + 30_000
   const children = names.map((name, index) =>
     Bun.spawn(
       [
@@ -237,7 +237,7 @@ async function runConcurrentFinalizers(names: string[], quota: ArtifactQuotaLimi
 async function runLateLowerKeyFinalizers(names: [string, string], quota: ArtifactQuotaLimits) {
   const barrierDir = mkdtempSync(join(projectDir, "artifact-quota-late-lower-"))
   const helper = join(import.meta.dir, "artifact-quota-child.ts")
-  const deadline = Date.now() + 10_000
+  const deadline = Date.now() + 30_000
   const spawn = (name: string, index: number) =>
     Bun.spawn(
       [

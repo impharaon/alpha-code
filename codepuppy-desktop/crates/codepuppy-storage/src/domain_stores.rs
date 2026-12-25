@@ -25,21 +25,21 @@ use crate::runtime_snapshot::ExtensionRuntimeSnapshotV1;
 
 /// One owner-only document at a fixed path.
 #[derive(Clone)]
-struct DocumentFile {
+pub(crate) struct DocumentFile {
     path: PathBuf,
     hardening: Arc<dyn WriteHardening>,
 }
 
 impl DocumentFile {
-    fn new(path: &Path, hardening: Arc<dyn WriteHardening>) -> Self {
+    pub(crate) fn new(path: &Path, hardening: Arc<dyn WriteHardening>) -> Self {
         Self { path: path.to_path_buf(), hardening }
     }
 
-    fn read(&self) -> Result<RawReadOutcome, StorageFailure> {
+    pub(crate) fn read(&self) -> Result<RawReadOutcome, StorageFailure> {
         read_raw(&self.path)
     }
 
-    fn commit(&self, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
+    pub(crate) fn commit(&self, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
         write_durable(&self.path, bytes, Confidentiality::OwnerOnly, self.hardening.as_ref())
     }
 }
@@ -50,9 +50,9 @@ impl std::fmt::Debug for DocumentFile {
     }
 }
 
-/// The engine's only installation and trust input (`ExtensionRuntimeSnapshotV1`). It is published only
-/// from committed ledger rows: every publication needs a [`LedgerCommit`], which only a committed
-/// `packages.db` transaction or a completed recovery hands out.
+/// The engine's only installation and trust input (`ExtensionRuntimeSnapshotV1`). Whatever is installed is published
+/// only from committed ledger rows: that needs a [`LedgerCommit`], which only a committed `packages.db` transaction
+/// or a completed recovery hands out.
 #[derive(Clone, Debug)]
 pub struct ExtensionRuntimeSnapshotStore {
     file: DocumentFile,
@@ -86,6 +86,22 @@ impl ExtensionRuntimeSnapshotStore {
         _committed: &LedgerCommit,
         snapshot: &ExtensionRuntimeSnapshotV1,
     ) -> Result<(), MutationFailure<StorageFailure>> {
+        self.write(snapshot)
+    }
+
+    /// Atomically replaces the snapshot with one that says that nothing is installed, for a data root without a
+    /// ledger. The first change of a ledger that is created counts more than it. An engine without any snapshot
+    /// starts no connector but a project's, not those of the user's own configuration either.
+    pub fn publish_nothing_installed(&self) -> Result<(), MutationFailure<StorageFailure>> {
+        self.write(&ExtensionRuntimeSnapshotV1 {
+            revision: 0,
+            project_trust: Vec::new(),
+            enabled_skill_dirs: Vec::new(),
+            packages: Vec::new(),
+        })
+    }
+
+    fn write(&self, snapshot: &ExtensionRuntimeSnapshotV1) -> Result<(), MutationFailure<StorageFailure>> {
         let bytes = snapshot.encode().map_err(|_| MutationFailure::definite(StorageFailure::Other))?;
         self.file.commit(&bytes)
     }
@@ -520,7 +536,9 @@ mod tests {
         let store = UnsentTextsFileStore::new(&layout, hardening.clone());
         assert_eq!(store.read(), UnsentTexts::default());
         assert!(!root.0.exists(), "reading makes nothing");
-        let texts = UnsentTexts::decode(br#"{"v":1,"newChat":"a new idea","chats":{"ses_1":"half a thought"}}"#);
+        let texts = UnsentTexts::decode(
+            br#"{"v":2,"newChat":{"text":"a new idea"},"chats":{"ses_1":{"text":"half a thought"}}}"#,
+        );
         store.commit(&texts).unwrap();
         assert_eq!(store.path(), root.0.join("state").join("drafts.json"));
         assert_eq!((store.read(), hardening.restricted() > 0), (texts, true));

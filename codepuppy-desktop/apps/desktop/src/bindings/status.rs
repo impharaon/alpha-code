@@ -27,7 +27,7 @@ use codepuppy_storage::packages_db::PackagesDbError;
 use codepuppy_storage::{AppStateWriteError, CustomProvidersDocumentError};
 use codepuppy_ui::components::{Banner, Button, InlineNotice, Toast, ToastLook, Toasts};
 use codepuppy_ui::theme::Tone;
-use codepuppy_ui::{I18nCatalog, Message, Node};
+use codepuppy_ui::{ChoiceLabel, I18nCatalog, Message, Node};
 use codepuppy_workspace::{ClearAbortReason, ClearError, DeepLinkError, MemoryError};
 
 use crate::application::HostError;
@@ -42,11 +42,25 @@ pub const WINDOW_ERROR_KEY: &str = "app/window-error";
 
 /// What a window says of `failure`.
 pub fn view(failure: &HostError, catalog: &I18nCatalog) -> Node {
-    let message = window_error(failure);
-    if let HostError::FileRefused(file) = failure {
-        return InlineNotice::new(WINDOW_ERROR_KEY, Tone::Danger, catalog.filled(message, &file.name)).into();
+    match failure_words(failure, catalog) {
+        ChoiceLabel::Message(message) => Node::Alert { key: WINDOW_ERROR_KEY, message },
+        named => InlineNotice::new(WINDOW_ERROR_KEY, Tone::Danger, named).into(),
     }
-    Node::Alert { key: WINDOW_ERROR_KEY, message: message.key() }
+}
+
+/// [`window_error`] with the name it is about, when it is about one.
+pub(crate) fn failure_words(failure: &HostError, catalog: &I18nCatalog) -> ChoiceLabel {
+    let message = window_error(failure);
+    let name = if let HostError::FileRefused(file) = failure {
+        &file.name
+    } else if let HostError::Automation(AutomationError::Domain(AutomationDomainError::OfAnotherAccount(name))) =
+        failure
+    {
+        name
+    } else {
+        return message.into();
+    };
+    ChoiceLabel::Text(catalog.filled(message, name))
 }
 
 /// Why a file does not go along with a message, in words around its name.
@@ -185,6 +199,7 @@ pub(super) const fn capability_error(error: &CapabilityEditError) -> Message {
         | CapabilityEditError::AmbiguousKey { .. } => Message::SettingsCapabilityInvalid,
         CapabilityEditError::PluginAdditionRefused { .. } => Message::SettingsCapabilityNoPlugins,
         CapabilityEditError::RevisionConflict { .. } => Message::SettingsErrorRevisionConflict,
+        CapabilityEditError::Clash(_) => Message::SettingsCapabilityClash,
         CapabilityEditError::WriteFailed { failure: Some(failure), .. } => write_error(failure),
         CapabilityEditError::WriteFailed { failure: None, .. } => Message::SettingsErrorWriteFailed,
     }
@@ -377,7 +392,7 @@ pub const fn clear_error(reason: &ClearAbortReason) -> Message {
 }
 
 /// Nothing was stored.
-const fn storage_error(failure: StorageFailure) -> Message {
+pub(crate) const fn storage_error(failure: StorageFailure) -> Message {
     match failure {
         StorageFailure::StorageFull => Message::WorkspaceDiskFull,
         StorageFailure::PermissionDenied => Message::AppDataNoPermission,
@@ -456,7 +471,7 @@ const fn cloud_error(error: &CloudError) -> Message {
     match error {
         CloudError::Unreachable => Message::CloudUnreachable,
         CloudError::Refused(CloudFailure::Unauthorized) => Message::AccountReauthRequired,
-        CloudError::Refused(CloudFailure::PaymentRequired) => Message::ModelsSelectedNeedsCredit,
+        CloudError::Refused(CloudFailure::PaymentRequired { .. }) => Message::ModelsSelectedNeedsCredit,
         CloudError::Refused(CloudFailure::RateLimited) => Message::CloudRateLimited,
         CloudError::Payload(_) => Message::CloudOverLimit,
         // The limits this build was made with contradict each other.
@@ -497,6 +512,7 @@ const fn automation_error(error: &AutomationDomainError) -> Message {
         AutomationDomainError::Storage(failure) => storage_error(*failure),
         AutomationDomainError::StorageUnconfirmed => Message::AppOperationUnconfirmed,
         AutomationDomainError::CorruptState => Message::AppRecordUnreadable,
+        AutomationDomainError::OfAnotherAccount(_) => Message::AutomationCloudElsewhere,
         AutomationDomainError::UnknownAutomation
         | AutomationDomainError::UnknownRun
         | AutomationDomainError::InvalidState
@@ -663,7 +679,7 @@ mod tests {
             vec![
                 CloudError::Unreachable.into(),
                 CloudError::Refused(CloudFailure::Unauthorized).into(),
-                CloudError::Refused(CloudFailure::PaymentRequired).into(),
+                CloudError::Refused(CloudFailure::PaymentRequired { code: None }).into(),
                 CloudError::Refused(CloudFailure::RateLimited).into(),
                 CloudError::Refused(CloudFailure::Forbidden).into(),
                 CloudError::StaleEpoch.into(),
@@ -681,6 +697,7 @@ mod tests {
                 AutomationDomainError::StorageUnconfirmed.into_host(),
                 AutomationDomainError::CorruptState.into_host(),
                 AutomationDomainError::UnknownAutomation.into_host(),
+                AutomationDomainError::OfAnotherAccount(String::from("138****0000")).into_host(),
             ],
             [
                 FileRefusal::Gone,

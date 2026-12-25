@@ -517,7 +517,7 @@ fn what_was_picked_goes_along_with_the_text_that_says_it() {
     assert_eq!(text, "请 🚀 @general 看 @src/a.rs 和 @src/a.rs 不看 @b.rs ");
     let text = text.replace("不看 @b.rs ", "吧");
     sessions.apply(Command::EditDraft { key: chat.clone(), text: text.clone() }).unwrap();
-    // Said again by hand, it is a word.
+    // Taken out and put back, it is mentioned as before.
     sessions.apply(Command::EditDraft { key: chat.clone(), text: text + " @b.rs" }).unwrap();
     sessions.submit_prompt(&chat, dir(), PromptOrigin::Composer, &engine, &ids).unwrap();
     sessions.apply(Command::EditDraft { key: chat.clone(), text: String::from("@general again") }).unwrap();
@@ -530,12 +530,44 @@ fn what_was_picked_goes_along_with_the_text_that_says_it() {
         end: 13,
         text: String::from("@general"),
     };
-    let file = PromptPartSnapshotV1::File {
+    let file = |path: &str, name: &str| PromptPartSnapshotV1::File {
         mime: String::from("text/plain"),
-        url: String::from("file:///work/src/a.rs"),
-        filename: Some(String::from("a.rs")),
+        url: format!("file:///work/{path}"),
+        filename: Some(name.to_owned()),
     };
-    assert_eq!((sent[0].parts.clone(), sent[1].parts.clone()), (vec![agent, file], Vec::new()));
+    let first = vec![agent, file("src/a.rs", "a.rs"), file("b.rs", "b.rs")];
+    assert_eq!((sent[0].parts.clone(), sent[1].parts.clone()), (first, Vec::new()));
+}
+
+/// What goes along is what the reader of the text sees in it: nothing by the beginning of another name, and of two
+/// things of one name no more than are there.
+#[test]
+fn a_text_mentions_what_it_names_whole() {
+    let file = |name: &str| {
+        let of = Mentioned::File { url: format!("file:///work/{name}"), name: name.to_owned() };
+        Mention { written: format!("@{name}"), of }
+    };
+    let general = |of| Mention { written: String::from("@general"), of };
+    let agent = general(Mentioned::Subagent { name: String::from("general") });
+    let folder = general(Mentioned::File { url: String::from("file:///work/general"), name: String::from("general") });
+    let picked = [file("notes.md"), file("notes.md.txt"), file("笔记 一.md"), agent.clone(), folder.clone()];
+    let seen = |text: &str| -> Vec<(usize, Mention)> {
+        mentioned_in(text, &picked).into_iter().map(|(at, mention)| (at, mention.clone())).collect()
+    };
+    let notes = |at: usize| vec![(at, file("notes.md"))];
+    assert_eq!(seen("@notes.md.txt "), [(0, file("notes.md.txt"))]);
+    assert_eq!(seen("@notes.md.txt and @notes.md"), [(18, file("notes.md")), (0, file("notes.md.txt"))]);
+    for text in ["@notes.md", "@notes.md.", "@notes.md, then", "@notes.md看看", "@notes.md. Then", "(@notes.md)"] {
+        assert_eq!(seen(text), notes(text.find('@').unwrap()), "{text}");
+    }
+    for text in
+        ["@notes.md2", "@notes.md_old", "@notes.md.bak", "@notes.md/x", "@notes.md-1", "notes.md", "@Notes.md", "@"]
+    {
+        assert_eq!(seen(text), [], "{text}");
+    }
+    assert_eq!(seen("读 @笔记 一.md 吧"), [(4, file("笔记 一.md"))]);
+    assert_eq!(seen("@general"), [(0, folder.clone())], "the last pick is the one that is left");
+    assert_eq!(seen("@general @general"), [(0, agent), (9, folder)]);
 }
 
 /// The chat works as the agent that was picked for it, in every message from then on.

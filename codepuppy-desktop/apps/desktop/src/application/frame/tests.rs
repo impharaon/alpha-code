@@ -473,15 +473,12 @@ fn thinking(messages: usize) -> Vec<HistoryMessage> {
     (0..messages).map(with_thoughts).collect()
 }
 
-/// What the model thinks has a row beside what it says, in every chat: no setting takes it away, as in the
-/// released client.
+/// What the model thinks has a row beside what it says, in every chat, as in the released client.
 #[test]
-fn what_the_model_thinks_is_a_row_of_the_chat_whatever_is_stored() {
+fn what_the_model_thinks_is_a_row_of_the_chat() {
     let host = host("reasoning");
     let window = window_on(&host, "ses_1");
     host.session_history(session("ses_1"), history(1, thinking(60))).unwrap();
-    let general = host.settings_snapshot().ui.unwrap().value.general;
-    assert!(!general.show_reasoning_summaries, "as it is stored on a new computer");
     let both = |number| [format!("想 {number}"), said(number)];
     assert_eq!(rows(&draw(&host, window)), (96, 120, (48..60).flat_map(both).collect()));
     host.scroll_conversation(window, TimelineScroll::Older).unwrap();

@@ -10,9 +10,11 @@ mod deeplink;
 mod files;
 mod identity;
 mod layout;
+mod line_diff;
 mod links;
 mod memory;
 mod produced;
+mod projects;
 mod registry;
 mod review;
 mod review_lines;
@@ -23,7 +25,9 @@ mod terminal_input;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-pub use work::{DRAFT_ROWS, DraftKey, FileDraft, ParkedPage, SaveState, TypedLine, WindowWork};
+pub use work::{
+    ChangedPart, DRAFT_ROWS, DraftKey, FileDraft, LineChange, ParkedPage, SaveState, TypedLine, WindowWork,
+};
 
 pub use app_state::{
     AppStateCommand, AppStateDocument, AppStateV1, AppStateVersion, ClearAbortReason, ClearError, ClearGeneration,
@@ -32,7 +36,7 @@ pub use app_state::{
 };
 pub use deeplink::{
     DEEP_LINK_QUEUE_CAPACITY, DeepLinkError, DeepLinkQueue, DeepLinkRoute, ExtensionDeepLinkTab, Ingested,
-    MAX_DEEP_LINK_BYTES, SettingsSectionId, link_to_run, parse_deep_link,
+    MAX_DEEP_LINK_BYTES, SettingsSectionId, link_to_chat, link_to_run, parse_deep_link,
 };
 pub use files::{
     ChangesFound, Closes, FOLDER_ENTRIES, FileError, FileFailure, FileRecoveryAction, FileReplacePort, FileSave,
@@ -53,6 +57,7 @@ pub use memory::{
     encode_memory, memory_context_limit, memory_revision,
 };
 pub use produced::{FinishedFile, ToolWrite, WriteKind};
+pub use projects::{OpenedProjects, ProjectChange};
 pub use registry::{Attached, FolderChange, FolderNews, Released, VIEW_RENEW_MS, VIEW_RETRY_MS, WorkspaceRegistry};
 pub use review::{
     REVIEW_SPLIT_WIDTH, ReviewBody, ReviewFile, ReviewLine, ReviewRow, ReviewSegment, ReviewShown, ReviewView,
@@ -272,6 +277,11 @@ impl<P: Ports + WorkspaceFsPorts> WorkspaceService<P> {
         self.work.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Whether a window has `workspace` still, be it that it shows another one now.
+    pub fn is_attached(&self, workspace: &WorkspaceId) -> bool {
+        self.registry().is_attached(workspace)
+    }
+
     /// Lets `act` read or change what `window` is in the middle of.
     pub fn with_work<R>(&self, window: WindowId, act: impl FnOnce(&mut WindowWork) -> R) -> R {
         act(self.work().entry(window).or_default())
@@ -380,6 +390,7 @@ mod work {
     use codepuppy_contracts::primitives::LeaseId;
 
     use crate::files::{FileError, FileRecoveryAction, FileSave, SaveOutcome};
+    use crate::line_diff::changed;
 
     /// Lines of a draft a page lists at a time.
     pub const DRAFT_ROWS: usize = 400;
@@ -552,12 +563,8 @@ mod work {
     impl FileDraft {
         /// A draft of a file that holds `base` now; `None` when that is no text.
         pub fn open(base: Vec<u8>) -> Option<Self> {
-            let text = std::str::from_utf8(&base).ok().filter(|text| !text.contains('\0'))?;
-            let line = |line: &str| {
-                let end = ["\r\n", "\n"].into_iter().find(|end| line.ends_with(end)).unwrap_or_default();
-                Line { text: line.strip_suffix(end).unwrap_or(line).to_owned(), end }
-            };
-            let mut lines: Vec<Line> = text.split_inclusive('\n').map(line).collect();
+            let line = |(text, end): (&str, _)| Line { text: text.to_owned(), end };
+            let mut lines: Vec<Line> = text_lines(&base)?.map(line).collect();
             if lines.is_empty() {
                 lines.push(Line::default());
             }
@@ -669,20 +676,77 @@ mod work {
             self.first = self.first.min(self.selected);
         }
 
-        /// What a save would change in the file as it is known now, as one hunk without its surroundings: the lines of the file that go
-        /// and those that come instead, `limit` of each at most.
-        pub fn changed_lines(&self, limit: usize) -> (Vec<String>, Vec<String>) {
-            let before = String::from_utf8_lossy(self.in_file().unwrap_or_default());
-            let before: Vec<&str> = before.lines().collect();
-            let after: Vec<&str> = self.lines.iter().map(|line| line.text.as_str()).collect();
-            let head = before.iter().zip(&after).take_while(|(one, other)| one == other).count();
-            let ends = before[head..].iter().rev().zip(after[head..].iter().rev());
-            let tail = ends.take_while(|(one, other)| one == other).count();
-            let part = |lines: &[&str]| {
-                lines[head..lines.len() - tail].iter().take(limit).map(|line| (*line).to_owned()).collect()
-            };
-            (part(&before), part(&after))
+        /// Everything a save would change in the file as it is known now, from the top. `None` when the file holds no
+        /// text any more: nobody can say what of it changes.
+        pub fn changed_parts(&self) -> Option<Vec<ChangedPart>> {
+            let before: Vec<(&str, &str)> = text_lines(self.in_file().unwrap_or_default())?.collect();
+            let mut after: Vec<(&str, &str)> = self.lines.iter().map(|line| (&*line.text, line.end)).collect();
+            // An empty last line that is not ended is nothing in the file.
+            after.pop_if(|line| *line == ("", ""));
+            let mut parts: Vec<ChangedPart> = Vec::new();
+            let (mut stays, mut follows) = (0, 0);
+            for place in changed(&before, &after) {
+                let between = place.before.start - stays;
+                let is_near = between <= follows + LINES_AROUND;
+                let around = if is_near { between } else { LINES_AROUND };
+                let first = place.before.start - around;
+                if !is_near || parts.is_empty() {
+                    if let Some(part) = parts.last_mut() {
+                        part.lines.extend(staying(&before[stays..stays + follows]));
+                    }
+                    parts.push(ChangedPart { begins: [first + 1, place.after.start - around + 1], lines: Vec::new() });
+                }
+                let Some(part) = parts.last_mut() else { break };
+                part.lines.extend(staying(&before[first..place.before.start]));
+                let (goes, comes) = (&before[place.before.clone()], &after[place.after.clone()]);
+                // Only the end of a line is another one, which its text does not show.
+                let is_end = goes.len() == comes.len() && goes.iter().zip(comes).all(|(old, new)| old.0 == new.0);
+                let written = |(text, end): &(&str, &str)| match *end {
+                    "\r\n" if is_end => format!("{text}␍␊"),
+                    "\n" if is_end => format!("{text}␊"),
+                    _ => (*text).to_owned(),
+                };
+                part.lines.extend(goes.iter().map(|line| (LineChange::Goes, written(line))));
+                part.lines.extend(comes.iter().map(|line| (LineChange::Comes, written(line))));
+                (stays, follows) = (place.before.end, LINES_AROUND);
+            }
+            if let Some(part) = parts.last_mut() {
+                part.lines.extend(staying(&before[stays..before.len().min(stays + follows)]));
+            }
+            Some(parts)
         }
+    }
+
+    /// Lines that stay shown above and below what changes.
+    const LINES_AROUND: usize = 3;
+
+    /// What a save makes of a line.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum LineChange {
+        Stays,
+        Goes,
+        Comes,
+    }
+
+    /// Lines that change together, with a few around them that stay.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct ChangedPart {
+        /// Which line of the file it begins with and which one of the draft, counted from 1.
+        pub begins: [usize; 2],
+        pub lines: Vec<(LineChange, String)>,
+    }
+
+    fn staying<'a>(lines: &'a [(&str, &str)]) -> impl Iterator<Item = (LineChange, String)> + 'a {
+        lines.iter().map(|(text, _)| (LineChange::Stays, (*text).to_owned()))
+    }
+
+    /// The lines of `bytes`, each with the characters that end it. `None` when it is no text.
+    fn text_lines(bytes: &[u8]) -> Option<impl Iterator<Item = (&str, &'static str)>> {
+        let text = std::str::from_utf8(bytes).ok().filter(|text| !text.contains('\0'))?;
+        Some(text.split_inclusive('\n').map(|line| {
+            let end = ["\r\n", "\n"].into_iter().find(|end| line.ends_with(end)).unwrap_or_default();
+            (line.strip_suffix(end).unwrap_or(line), end)
+        }))
     }
 
     #[cfg(test)]
@@ -696,6 +760,64 @@ mod work {
 
         fn text(draft: &FileDraft) -> String {
             String::from_utf8(draft.bytes()).unwrap()
+        }
+
+        /// The lines a save takes out of the file, and those it puts there.
+        fn changed_lines(draft: &FileDraft) -> (Vec<String>, Vec<String>) {
+            let lines: Vec<_> = draft.changed_parts().unwrap().into_iter().flat_map(|part| part.lines).collect();
+            let of = |wanted| {
+                let those = lines.iter().filter(|(change, _)| *change == wanted);
+                those.map(|(_, text)| text.clone()).collect()
+            };
+            (of(LineChange::Goes), of(LineChange::Comes))
+        }
+
+        /// The file `theirs` became another one while the draft of `file` was typed in: what `drafted` would change
+        /// in it.
+        fn against(theirs: &[u8], mut drafted: FileDraft) -> Option<Vec<ChangedPart>> {
+            drafted.problem = Some(SaveProblem::Conflict { now: Some(theirs.to_vec()) });
+            drafted.changed_parts()
+        }
+
+        /// Nothing of what a save takes back or brings is left out, wherever it is, and nothing else is said to
+        /// change.
+        #[test]
+        fn a_draft_is_compared_in_parts_and_as_a_whole() {
+            let file: String = (1..=300).map(|line| format!("line {line}\n")).collect();
+            let mut mine = draft(&file);
+            mine.type_line("mine");
+            let theirs =
+                file.replace("line 300\n", "theirs\n").replace("line 150\n", "").replace("line 154\n", "154\n");
+            let parts = against(theirs.as_bytes(), mine).unwrap();
+            let shown: Vec<_> = parts.iter().map(|part| (part.begins, part.lines.len())).collect();
+            // One line of each kind and three below; four that stay between two places that are near; three above.
+            assert_eq!(shown, [([1, 1], 5), ([147, 147], 3 + 1 + 3 + 2 + 3), ([296, 297], 5)]);
+            let change = |change, text: &str| (change, text.to_owned());
+            assert_eq!(parts[0].lines[..2], [change(LineChange::Goes, "line 1"), change(LineChange::Comes, "mine")]);
+            assert_eq!(parts[1].lines[3], change(LineChange::Comes, "line 150"));
+            assert_eq!(
+                parts[2].lines[2..],
+                [
+                    change(LineChange::Stays, "line 299"),
+                    change(LineChange::Goes, "theirs"),
+                    change(LineChange::Comes, "line 300"),
+                ]
+            );
+
+            // More than any page shows at once is all there.
+            let other: String = (1..=5_000).map(|line| format!("other {line}\n")).collect();
+            let lines: usize =
+                against(other.as_bytes(), draft(&file)).unwrap().iter().map(|part| part.lines.len()).sum();
+            assert_eq!(lines, 5_300);
+
+            // Lines that only end otherwise say so.
+            let ends = against(b"one\r\ntwo\r\n", draft("one\ntwo\n")).unwrap();
+            let ends: Vec<&str> = ends[0].lines.iter().map(|(_, text)| text.as_str()).collect();
+            assert_eq!(ends, ["one␍␊", "two␍␊", "one␊", "two␊"]);
+            assert_eq!(against(b"one", draft("one\n")).unwrap()[0].lines.len(), 2);
+
+            assert_eq!(against(b"\0\xff", draft("one\n")), None, "it is no text any more");
+            assert_eq!((draft("").changed_parts(), draft("a\n").changed_parts()), (Some(Vec::new()), Some(Vec::new())));
         }
 
         #[test]
@@ -714,7 +836,7 @@ mod work {
             edited.select(1);
             edited.type_line("2");
             assert_eq!((text(&edited).as_str(), edited.is_changed()), ("one\r\n2\r\nthree", true));
-            assert_eq!(edited.changed_lines(10), (vec!["two".to_owned()], vec!["2".to_owned()]));
+            assert_eq!(changed_lines(&edited), (vec!["two".to_owned()], vec!["2".to_owned()]));
             edited.type_line("two");
             assert!(!edited.is_changed(), "typed back is no change");
 
@@ -723,7 +845,7 @@ mod work {
             edited.insert_below();
             edited.type_line("two and a half");
             assert_eq!(text(&edited), "one\r\ntwo\r\ntwo and a half\r\nthree");
-            assert_eq!(edited.changed_lines(10), (Vec::new(), vec!["two and a half".to_owned()]));
+            assert_eq!(changed_lines(&edited), (Vec::new(), vec!["two and a half".to_owned()]));
             edited.remove_line();
             assert_eq!((text(&edited).as_str(), edited.line()), ("one\r\ntwo\r\nthree", "three"));
 
@@ -770,7 +892,7 @@ mod work {
             assert_eq!(work.settle_save(save, SaveOutcome::Saved), None);
             let edited = &work.drafts[&key];
             assert_eq!((edited.is_changed(), work.save), (true, SaveState::Saved));
-            assert_eq!(edited.changed_lines(10), (vec!["two".to_owned()], vec!["three".to_owned()]));
+            assert_eq!(changed_lines(edited), (vec!["two".to_owned()], vec!["three".to_owned()]));
         }
 
         /// A window that opened `file` and typed `typed` in its first line.
@@ -788,7 +910,7 @@ mod work {
             let save = work.start_save(&key, false).unwrap();
             assert_eq!(work.settle_save(save, theirs("theirs\n")), Some(FileError::ChangedOutside));
             assert_eq!(work.save, SaveState::Failed);
-            let shown = work.drafts[&key].changed_lines(10);
+            let shown = changed_lines(&work.drafts[&key]);
             assert_eq!(shown, (vec!["theirs".to_owned()], vec!["mine".to_owned()]), "the two versions");
 
             // An ordinary save does not write over what it was not asked to.
@@ -826,7 +948,7 @@ mod work {
             }
             let look = work.start_save(&key, false).unwrap();
             assert_eq!(work.settle_save(look, SaveOutcome::Saved), None);
-            assert_eq!(work.drafts[&key].changed_lines(10), (vec!["two".to_owned()], vec!["three".to_owned()]));
+            assert_eq!(changed_lines(&work.drafts[&key]), (vec!["two".to_owned()], vec!["three".to_owned()]));
         }
 
         /// The same text would be refused again. Another one may meet a file that is one of the folder by then.

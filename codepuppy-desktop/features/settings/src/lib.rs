@@ -13,12 +13,12 @@ mod sections;
 pub mod tool_rules;
 
 pub use full::{
-    CapabilityDocumentStatus, CapabilityDocumentView, CapabilityProblemView, EditorChoice, FeatureAction,
+    CapabilityDocumentStatus, CapabilityDocumentView, CapabilityProblemView, ClashView, EditorChoice, FeatureAction,
     MemoryCandidateView, MemoryProjectionStatus, MemoryProjectionView, RowSave, SavedRuleView, SettingsTextField,
     ViewProps, intent_action, view,
 };
 pub use sections::{
-    AlertKind, EndpointKind, GeneralToggle, MEMORY_MAX_ITEMS, NO_OS_SANDBOX, ProblemView, SettingsSectionTab,
+    AlertKind, CAPABILITY_CLASHES, GeneralToggle, MEMORY_MAX_ITEMS, NO_OS_SANDBOX, ProblemView, SettingsSectionTab,
     ShortcutProblem, ShortcutRecording, StartedView, VersionView, shortcut_field_key, shortcut_taken_by,
 };
 

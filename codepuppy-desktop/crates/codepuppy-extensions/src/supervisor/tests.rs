@@ -275,6 +275,84 @@ fn without_the_grace_window_the_same_sleep_would_have_tripped() {
     assert!(events.contains(&SupervisorEvent::GenerationFailed { generation, reason: TripReason::HeartbeatStall }));
 }
 
+impl Rig {
+    /// The host looks `after` some time and finds that the engines gave so many signs of life by then.
+    fn look(&mut self, after: u32, engines: &[(EngineGeneration, u64)]) -> Vec<SupervisorEvent> {
+        self.advance(after);
+        self.supervisor.look(&engines.iter().copied().collect(), &self.clock)
+    }
+}
+
+#[test]
+fn a_host_that_looks_again_and_again_finds_the_engine_that_fell_silent() {
+    let mut rig = Rig::new();
+    let (silent, lively) = (EngineGeneration::new(1), EngineGeneration::new(2));
+    rig.activate("a1", "quiet", silent);
+    rig.activate("a2", "good", lively);
+    // They took long to start, and have lived until they are seen for the first time.
+    assert_eq!(rig.look(31_000, &[(silent, 0), (lively, 0)]), []);
+    for beat in 1..=5 {
+        assert_eq!(rig.look(5_000, &[(silent, 0), (lively, beat)]), [], "{beat}");
+    }
+    let mut events = rig.look(5_000, &[(silent, 0), (lively, 6)]);
+    events.retain(|event| !matches!(event, SupervisorEvent::AttemptHealthy { .. }));
+    let reason = TripReason::HeartbeatStall;
+    assert_eq!(
+        events,
+        [
+            SupervisorEvent::AttemptFailed { attempt: attempt("a1"), package: package("quiet"), reason },
+            SupervisorEvent::GenerationFailed { generation: silent, reason },
+        ],
+        "the other goes on"
+    );
+}
+
+#[test]
+fn code_that_hangs_while_it_is_loaded_is_held_back_as_soon_as_its_engine_counts_as_silent() {
+    for bystander in [None, Some("bystander")] {
+        let mut rig = Rig::new();
+        let generation = EngineGeneration::new(1);
+        if let Some(bystander) = bystander {
+            rig.activate("ok", bystander, generation);
+        }
+        rig.begin("hang", "hanger", generation).unwrap();
+        for _ in 0..6 {
+            assert_eq!(rig.look(5_000, &[(generation, 1)]), []);
+        }
+        rig.look(5_000, &[(generation, 1)]);
+        let held = rig.supervisor.quarantine_state(&package("hanger"));
+        assert!(matches!(held, QuarantineState::Tripped { reason: TripReason::HeartbeatStall, .. }), "{held:?}");
+        assert_eq!(rig.supervisor.excluded_packages().len(), 1, "nobody else is");
+    }
+}
+
+#[test]
+fn an_engine_that_does_not_run_any_more_is_not_held_to_anything() {
+    let mut rig = Rig::new();
+    let generation = EngineGeneration::new(1);
+    rig.activate("a1", "good", generation);
+    rig.begin("a2", "slow", generation).unwrap();
+    rig.look(5_000, &[(generation, 1)]);
+    for _ in 0..20 {
+        assert_eq!(rig.look(5_000, &[]), []);
+    }
+}
+
+/// As after a sleep of the computer that nobody told of.
+#[test]
+fn the_time_in_which_nobody_looked_is_not_silence() {
+    let mut rig = Rig::new();
+    let generation = EngineGeneration::new(1);
+    rig.activate("a1", "good", generation);
+    rig.look(5_000, &[(generation, 1)]);
+    assert_eq!(rig.look(3_600_000, &[(generation, 1)]), []);
+    for _ in 0..11 {
+        assert_eq!(rig.look(5_000, &[(generation, 1)]), [], "it finds its feet first");
+    }
+    let failed = SupervisorEvent::GenerationFailed { generation, reason: TripReason::HeartbeatStall };
+    assert!(rig.look(5_000, &[(generation, 1)]).contains(&failed), "and is held to it from then on");
+}
+
 #[test]
 fn active_attempts_become_healthy_after_the_healthy_period() {
     let mut rig = Rig::new();

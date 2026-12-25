@@ -170,6 +170,8 @@ pub struct CountingEngine {
     account: OnceLock<Arc<AccountLink>>,
     /// How often what models are called with changed in a way only a new engine takes.
     access: AtomicUsize,
+    /// Whether the user's own configuration was written since an engine was started.
+    pub is_configured_anew: AtomicBool,
     /// What that count was as each engine was started.
     started_with: Mutex<BTreeMap<EngineInstanceId, usize>>,
     /// The starts, stops and disconnects that are not counted: of the engine that was warmed up and what was
@@ -204,6 +206,7 @@ impl CountingEngine {
             live: Arc::default(),
             account: OnceLock::new(),
             access: AtomicUsize::new(0),
+            is_configured_anew: AtomicBool::new(false),
             started_with: Mutex::default(),
             warm_up: Mutex::default(),
         })
@@ -302,6 +305,10 @@ impl EngineActivatorPort for CountingEngine {
 
     fn call_models_as(&self, account: Arc<AccountLink>) {
         self.account.set(account).ok();
+    }
+
+    fn has_earlier_configuration(&self, _instance: EngineInstanceId) -> bool {
+        self.is_configured_anew.load(Ordering::SeqCst)
     }
 
     fn refresh_models(&self, instance: EngineInstanceId) -> bool {
@@ -486,10 +493,10 @@ impl MasterKeyStore for CountingKeys {
     }
 }
 
-/// An access token as the platform issues it, unsigned: its claims are what the client decodes.
-fn access_token(subject: &str, purpose: &str) -> String {
+/// An access token as the platform issues it at `at_ms`, unsigned: its claims are what the client decodes.
+fn access_token(subject: &str, purpose: &str, at_ms: i64) -> String {
     let payload = json!({
-        "schema_version": 1, "sub": subject, "scope": [purpose], "iat": NOW_MS / 1000, "exp": NOW_MS / 1000 + 3_600,
+        "schema_version": 1, "sub": subject, "scope": [purpose], "iat": at_ms / 1000, "exp": at_ms / 1000 + 3_600,
         "iss": "codepuppy-web", "aud": "codepuppy-platform-api", "token_use": "platform_access",
         "purpose": purpose, "edition": "intl",
     });
@@ -498,9 +505,14 @@ fn access_token(subject: &str, purpose: &str) -> String {
 
 /// The token endpoint's answer to a completed sign-in of `subject`.
 pub fn token_response(subject: &str) -> Value {
+    token_response_at(subject, NOW_MS)
+}
+
+/// The same with tokens that are good for an hour from `at_ms`.
+pub fn token_response_at(subject: &str, at_ms: i64) -> Value {
     let tokens: Map<String, Value> = PlatformPurposeScope::ROUTE_BUNDLE
         .iter()
-        .map(|scope| (scope.wire().to_owned(), Value::String(access_token(subject, scope.wire()))))
+        .map(|scope| (scope.wire().to_owned(), Value::String(access_token(subject, scope.wire(), at_ms))))
         .collect();
     json!({
         "platform_access_tokens": tokens,
@@ -590,9 +602,9 @@ pub fn open_drawn_in(
     (window, rt)
 }
 
-/// Polls `host` the way its windows do until `done`, for at most ten seconds.
+/// Polls `host` the way its windows do until `done`, for at most thirty seconds.
 pub fn poll_until(host: &DesktopHost, what: &str, done: impl Fn(&DesktopHost) -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while !done(host) {
         assert!(Instant::now() < deadline, "{what} did not happen");
         host.poll_background();

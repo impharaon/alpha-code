@@ -6,21 +6,23 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use codepuppy_contracts::settings::{CodePuppySettings, EndpointOverridesV1, SettingsAuthority};
+use codepuppy_contracts::settings::{CodePuppySettings, SettingsAuthority};
+use codepuppy_engine::configuration::InEffect;
 use codepuppy_models::preferred_model_ref;
 use codepuppy_platform::system::editors::EDITORS;
+use codepuppy_platform::system::sound_player::SOUNDS;
 use codepuppy_settings::{
-    CapabilityDocument, CapabilityEditError, DocumentState, DomainError as SettingsError, SettingsService,
-    Snapshot as SettingsSnapshot,
+    CapabilityDocument, CapabilityEditError, ClashingPlace, DocumentState, DomainError as SettingsError,
+    SettingsService, Snapshot as SettingsSnapshot,
 };
 use codepuppy_ui::host::KeyPlatform;
 use codepuppy_ui::{I18nCatalog, Locale, Message, ShortcutReport, ThemeChoice};
 use feature_settings::allowed::{AllowedView, SitesView};
 use feature_settings::tool_rules::ToolsView;
 use feature_settings::{
-    CapabilityDocumentStatus, CapabilityDocumentView, CapabilityProblemView, DocumentHealth, EditorChoice,
-    EndpointKind, FeatureAction as SettingsAction, MemoryCandidateView, MemoryProjectionStatus, MemoryProjectionView,
-    ProblemView, RowSave, SettingsSectionTab, SettingsTextField, ShortcutRecording, StartedView, VersionView,
+    CapabilityDocumentStatus, CapabilityDocumentView, CapabilityProblemView, ClashView, DocumentHealth, EditorChoice,
+    FeatureAction as SettingsAction, MemoryCandidateView, MemoryProjectionStatus, MemoryProjectionView, ProblemView,
+    RowSave, SettingsSectionTab, SettingsTextField, ShortcutRecording, StartedView, VersionView,
     ViewProps as SettingsProps,
 };
 
@@ -32,53 +34,15 @@ use crate::composition::SettingsPortsBox;
 /// The notification sounds that ship with the desktop, in the order the page offers them. The
 /// same ids and order as the current desktop's `SOUND_OPTIONS`
 /// (`packages/app/src/shell/notifications/sound.ts`), so a stored choice keeps its meaning.
-pub const BUILT_IN_SOUNDS: [&str; 45] = [
-    "alert-01",
-    "alert-02",
-    "alert-03",
-    "alert-04",
-    "alert-05",
-    "alert-06",
-    "alert-07",
-    "alert-08",
-    "alert-09",
-    "alert-10",
-    "bip-bop-01",
-    "bip-bop-02",
-    "bip-bop-03",
-    "bip-bop-04",
-    "bip-bop-05",
-    "bip-bop-06",
-    "bip-bop-07",
-    "bip-bop-08",
-    "bip-bop-09",
-    "bip-bop-10",
-    "staplebops-01",
-    "staplebops-02",
-    "staplebops-03",
-    "staplebops-04",
-    "staplebops-05",
-    "staplebops-06",
-    "staplebops-07",
-    "nope-01",
-    "nope-02",
-    "nope-03",
-    "nope-04",
-    "nope-05",
-    "nope-06",
-    "nope-07",
-    "nope-08",
-    "nope-09",
-    "nope-10",
-    "nope-11",
-    "nope-12",
-    "yup-01",
-    "yup-02",
-    "yup-03",
-    "yup-04",
-    "yup-05",
-    "yup-06",
-];
+pub const BUILT_IN_SOUNDS: [&str; SOUNDS.len()] = {
+    let mut ids = [""; SOUNDS.len()];
+    let mut at = 0;
+    while at < ids.len() {
+        ids[at] = SOUNDS[at].0;
+        at += 1;
+    }
+    ids
+};
 
 /// The settings serial queue of one channel data root.
 pub type DesktopSettings = SettingsService<SettingsPortsBox>;
@@ -128,33 +92,32 @@ pub struct WindowSettings {
     pub sites: Option<SitesView>,
     /// Whether this system confines what the assistant runs.
     pub os_sandbox: bool,
-    /// Whether what opens the stored credentials is in the keychain of the system, where a clear leaves it.
-    pub keychain: bool,
     pub export: StartedView,
     pub restart: StartedView,
     pub problems: Vec<ProblemView>,
-    pub clearing: bool,
     pub version: VersionView,
-    /// What the window typed into text fields and has not applied.
-    pub text_drafts: BTreeMap<SettingsTextField, String>,
     /// The input method's open composition and the field it is in.
     pub composing: Option<(SettingsTextField, String)>,
 }
 
 /// The capability document in `file` as one window shows it: `stored` as last read, and the window's own
-/// `typed` text, which may be on its way to the disk.
+/// `typed` text, which may be on its way to the disk or say something else in `clashes`. What is stored counts from
+/// `in_effect` on.
 pub fn capability_view(
     stored: &Result<CapabilityDocument, CapabilityEditError>,
     typed: Option<&String>,
     saving: bool,
+    clashes: &[ClashingPlace],
     file: &Path,
+    in_effect: InEffect,
 ) -> CapabilityDocumentView {
     let problem = |reason| Some(CapabilityProblemView { reason, file: file.display().to_string() });
     let stored = match stored {
         Ok(stored) => stored,
         Err(error) => {
             let (status, text) = (CapabilityDocumentStatus::Unavailable, String::new());
-            return CapabilityDocumentView { status, text, problem: problem(status::capability_error(error)) };
+            let problem = problem(status::capability_error(error));
+            return CapabilityDocumentView { status, text, counts: None, problem, clashes: Vec::new() };
         }
     };
     let text = typed.unwrap_or(&stored.text).clone();
@@ -165,22 +128,43 @@ pub fn capability_view(
     } else {
         CapabilityDocumentStatus::Edited
     };
+    let counts = match in_effect {
+        InEffect::Now => None,
+        InEffect::OnceIdle => Some(Message::SettingsCapabilityCountsOnceIdle),
+        InEffect::NextStart => Some(Message::SettingsCapabilityCountsNextStart),
+    };
+    // Of a text that is not stored, or has no effect at all, that says nothing.
+    let counts = counts.filter(|_| status == CapabilityDocumentStatus::Stored && stored.is_usable);
     // It is the text of this page that mends it.
     let problem = if stored.is_usable { None } else { problem(Message::SettingsCapabilityBroken) };
-    CapabilityDocumentView { status, text, problem }
+    // Taken back to what is stored, the text meets nothing.
+    let clashes = clashes.iter().filter(|_| status == CapabilityDocumentStatus::Edited).map(|place| ClashView {
+        place: place.name.clone(),
+        stored: place.stored.clone(),
+        typed: place.typed.clone(),
+    });
+    CapabilityDocumentView { status, text, counts, problem, clashes: clashes.collect() }
 }
 
 /// What the page says of the export of the logs; `downloads` is the folder the words have a name for.
 pub fn export_view(export: &LogsExport, downloads: Option<&Path>, catalog: &I18nCatalog) -> StartedView {
     let outcome = match export {
         LogsExport::Idle | LogsExport::Exporting => None,
-        LogsExport::Failed => Some(Message::LogsNotExported.into()),
-        LogsExport::Done { place } => {
+        LogsExport::Failed { why } => Some((*why).into()),
+        LogsExport::Done { place, left_out } => {
             let folder = place.parent().filter(|folder| Some(*folder) != downloads).and_then(Path::file_name);
             let folder = folder.map(|folder| folder.to_string_lossy().into_owned());
             let folder = folder.unwrap_or_else(|| catalog.text(Message::SettingsDownloads).to_owned());
             let name = place.file_name().unwrap_or_default().to_string_lossy();
-            Some(format!("{}{name}", catalog.filled(Message::SettingsLogsSavedIn, &folder)).into())
+            let mut said = format!("{}{name}", catalog.filled(Message::SettingsLogsSavedIn, &folder));
+            if !left_out.is_empty() {
+                let and = match catalog.locale() {
+                    Locale::ZhCn => "、",
+                    Locale::EnUs => ", ",
+                };
+                said += &catalog.filled(Message::SettingsLogsLeftOut, &left_out.join(and));
+            }
+            Some(said.into())
         }
     };
     StartedView { is_running: *export == LogsExport::Exporting, outcome }
@@ -237,18 +221,15 @@ pub fn props(settings: &SettingsSnapshot, window: WindowSettings) -> SettingsPro
         saves: window.saves,
         language: window.language,
         editors,
-        endpoints: settings.endpoints.clone(),
         memory: window.memory,
         capability: window.capability,
         tools: window.tools,
         allowed: window.allowed,
         sites: window.sites,
         os_sandbox: window.os_sandbox,
-        keychain: window.keychain,
         export: window.export,
         restart: window.restart,
         problems: window.problems,
-        clearing: window.clearing,
         version: window.version,
         has_wsl: codepuppy_platform::host_target() == codepuppy_platform::HostTarget::Windows,
         last_error: window.refused.as_ref().map(|refused| last_error(refused, health)),
@@ -257,33 +238,8 @@ pub fn props(settings: &SettingsSnapshot, window: WindowSettings) -> SettingsPro
         can_try_sounds: window.can_try_sounds,
         shortcuts,
         recording: window.recording,
-        text_drafts: window.text_drafts,
         composing: window.composing,
     }
-}
-
-/// The endpoint patch that turns `current` into the result of `action`: changed endpoints only,
-/// a cleared pin as a blank value. `None` when the action does not edit endpoints.
-fn endpoint_patch(current: &EndpointOverridesV1, action: &SettingsAction) -> Option<EndpointOverridesV1> {
-    let mut next = current.clone();
-    if !action.edit_endpoints(&mut next) {
-        return None;
-    }
-    let mut patch = EndpointOverridesV1::default();
-    for kind in EndpointKind::ALL {
-        let (before, after) = (kind.get(current), kind.get(&next));
-        if before != after {
-            let value = Some(after.cloned().unwrap_or_default());
-            match kind {
-                EndpointKind::Web => patch.web = value,
-                EndpointKind::Platform => patch.platform = value,
-                EndpointKind::Account => patch.account = value,
-                EndpointKind::Cloud => patch.cloud = value,
-                EndpointKind::Mcp => patch.mcp = value,
-            }
-        }
-    }
-    Some(patch)
 }
 
 /// Whether there is a document that nothing can be read from.
@@ -320,13 +276,7 @@ pub fn apply(
             }
             // A window that showed the defaults of a document that is whole by now changes what is stored.
             let base = base.or(published.ui.as_ref());
-            let Some(patch) = endpoint_patch(&published.endpoints.clone().unwrap_or_default(), action) else {
-                return committed(service.edit_ui(base, |ui| action.edit_ui(ui)));
-            };
-            match service.patch_endpoints(&patch) {
-                Ok(snapshot) => (SettingsEffect::Committed { changed: true }, snapshot.ui),
-                Err(error) => (SettingsEffect::Refused(error.into()), None),
-            }
+            committed(service.edit_ui(base, |ui| action.edit_ui(ui)))
         }
     }
 }
@@ -387,19 +337,6 @@ pub fn memory_view(memory: &WindowMemory) -> MemoryProjectionView {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn an_endpoint_patch_names_only_what_changed_and_clears_with_a_blank() {
-        let current = EndpointOverridesV1 { platform: Some(String::from("https://p.test")), ..Default::default() };
-        let set = SettingsAction::SetEndpoint(EndpointKind::Account, Some(String::from("https://a.test")));
-        assert_eq!(
-            endpoint_patch(&current, &set),
-            Some(EndpointOverridesV1 { account: Some(String::from("https://a.test")), ..Default::default() })
-        );
-        let reset = endpoint_patch(&current, &SettingsAction::ResetEndpoints).unwrap();
-        assert_eq!(reset, EndpointOverridesV1 { platform: Some(String::new()), ..Default::default() });
-        assert_eq!(endpoint_patch(&current, &SettingsAction::SetFontSize(14)), None);
-    }
 
     /// Trying again never helps a damaged document, and it is no matter of this window alone who repairs it.
     #[test]

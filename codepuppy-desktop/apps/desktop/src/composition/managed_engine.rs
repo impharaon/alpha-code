@@ -13,6 +13,7 @@
 //! at once.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -31,70 +32,86 @@ use codepuppy_contracts::primitives::{Sha256Digest, Sha256Hasher, UtcTimestamp};
 use codepuppy_contracts::runtime::RuntimeState;
 use codepuppy_contracts::session::{PromptAdmission, PromptSubmissionSnapshot, SendFailure};
 use codepuppy_contracts::storage::{Confidentiality, RawReadOutcome};
+use codepuppy_engine::configuration::HandOver;
 use codepuppy_engine::managed::{OutsideVariables, PushedRevision, RevisionDelivery, outside_variables};
 use codepuppy_engine::sidecar_wire::{
     BootstrapInput, BootstrapPaths, BootstrapSwitches, CloudAccessReply, CloudAccessState, CloudCallReply,
-    CloudFailureNext, CloudToolFailure, CredentialRefEntry, CredentialUse, CredentialsReply, CredentialsSnapshot,
-    CredentialsTable, EgressProxyEnv, EngineReload, EngineSessionRef, ExtPluginPaths, FenceRevision, FenceRuntime,
-    HostCodeBeginReply, HostCodeError, HostCodeSettleReply, HostNotice, HubInstallRefusal, HubInstallReply,
-    HubInstallSubjectReply, HubStatusReply, HubViewReply, InstallSubjectFailure, NativeFileSyncFailure,
-    NativeFileSyncReply, NetworkActivityReply, NetworkActivityReport, PackageLanguageOpen, PackageManagerControl,
-    PackageManagerEnvironment, PackageManagerReply, PermissionStep, PinnedFileFailure, PinnedFileResult,
-    PlatformBootstrap, ProjectConfigSections, ProjectConfigViewReply, ReloadOutcome, SkillConsentFailure,
-    SkillConsentReply, ToolPolicyWriteReply, UnattendedSession, UnfenceReply, VideoUnderstandReply,
-    WorkspaceWriteProbeReply, WriteProbeOutcome, WriteScopeReply, WriteScopeResult, WriteScopeUnavailable,
+    CloudFailureNext, CloudToolFailure, ConnectorLaunchReply, ConnectorLaunchRequest, CredentialRefEntry,
+    CredentialUse, CredentialsReply, CredentialsSnapshot, CredentialsTable, DocumentAnswer, DocumentRequest,
+    EgressProxyEnv, EngineReload, EngineSessionRef, ExtPluginPaths, FenceRevision, FenceRuntime, HostCodeBeginReply,
+    HostCodeError, HostCodeSettleReply, HostNotice, HubInstallRefusal, HubInstallReply, HubInstallSubjectReply,
+    HubStatusReply, HubViewReply, InstallSubjectFailure, NativeFileSyncFailure, NativeFileSyncReply,
+    NetworkActivityReply, NetworkActivityReport, PackageLanguageOpen, PackageManagerControl, PackageManagerEnvironment,
+    PackageManagerReply, PermissionStep, PinnedFileDelivery, PlatformBootstrap, ReloadOutcome, SkillConsentFailure,
+    SkillConsentReply, ToolPolicyWriteReply, UnattendedSession, UnfenceReply, UserFilesQuestion, VideoUnderstandReply,
+    WorkspaceWriteProbe, WorkspaceWriteProbeReply, WriteProbeOutcome, WriteScopeReply, WriteScopeResult,
+    WriteScopeUnavailable,
 };
 use codepuppy_engine::{
-    ClientTimeouts, EngineApproval, EngineConfigFiles, EngineConnectionHandle, EngineConnections, EngineEventStream,
-    EngineLiveNotification, EngineLost, EngineReadError, HostReply, LiveEngineRegistrationSource, ManagedEngineProcess,
-    ManagedEngineSpec, ManagedEngineSupervisor, ManagedLimits, ManagedNodeRuntime, PerceptionFiles, ProjectionOutcome,
-    SessionCapabilities, SidecarCall, SidecarHost, SidecarInbound, SidecarReply, StartError, StartedEngine,
-    UnattendedDelivery, plan_instructions, prepare_engine_directory, project_user_engine_config,
-    resolve_engine_storage,
+    ClientTimeouts, ConfigLayers, EngineApproval, EngineConfigFiles, EngineConnectionHandle, EngineConnections,
+    EngineEventStream, EngineLiveNotification, EngineLost, EngineReadError, HostReply, LiveEngineRegistrationSource,
+    ManagedEngineProcess, ManagedEngineSpec, ManagedEngineSupervisor, ManagedLimits, ManagedNodeRuntime,
+    PerceptionFiles, ProjectionOutcome, SessionCapabilities, SidecarCall, SidecarHost, SidecarInbound, SidecarReply,
+    StartError, StartedEngine, UnattendedDelivery, factory_commands, plan_instructions, prepare_engine_directory,
+    project_user_engine_config, resolve_engine_storage,
 };
 use codepuppy_extensions::decoder::{KernelError, KernelErrorCode, decode_package};
 use codepuppy_extensions::encoding::format_iso_utc;
+use codepuppy_extensions::local_app::{AppState, NeededApp};
+use codepuppy_extensions::process::AppPlaces;
 use codepuppy_extensions::supervisor::TripReason;
 use codepuppy_models::{
     applied_platform_catalog, byok_adapter, decode_byok_catalog_v2, decode_model_catalog_v4, packaged_byok_catalog,
 };
+use codepuppy_permissions::free_writes::OpenPlace;
 use codepuppy_permissions::network_activity::{EngineWork, RunningWork};
 use codepuppy_permissions::partitions::account_partition;
-use codepuppy_permissions::protected::{ProtectedRoots, TOOL_POLICY_FOLDER, WriteStanding};
+use codepuppy_permissions::protected::TOOL_POLICY_FOLDER;
 use codepuppy_permissions::rules::AccountPartition;
 use codepuppy_permissions::unfence::{EngineSessions, UnfenceRefusal};
-use codepuppy_platform::package_managers::helper_beside;
+use codepuppy_platform::package_managers::{Destination, Variables, helper_beside};
+use codepuppy_platform::proxy::ProxyFence;
 use codepuppy_platform::system::log_files::rotate_engine_log;
 use codepuppy_platform::{
-    EnginePackageManagers, HomebrewInstallation, HostTarget, LoginShell, PackageManagerSetup, PackageStop,
-    RootOwnership, SystemClock, compile_seatbelt_profile, host_target, own_executable, packaged_resources,
-    prepare_channel_root, restat_within, user_home, user_proxy,
+    CurlFileFetcher, FenceTarget, FileFetchPort, HomebrewInstallation, HostTarget, LoginShell, PackageManagerSetup,
+    RootOwnership, SystemClock, compile_seatbelt_profile, host_target, own_executable, own_folder, packaged_resources,
+    prepare_channel_root, user_home, user_proxy,
 };
 use codepuppy_session::timeline::{HistoryExecution, HistorySnapshot, TimelineEvent};
 use codepuppy_session::{
     CallKind, CallsUnread, InboxEvent, PromptReconcilePort, PromptTransportPort, ReconcileOutcome, SentCommand,
     SlashCall,
 };
+use codepuppy_settings::runtimes::RuntimesPort;
 use codepuppy_storage::chats::{ChatsDatabase, EngineMigrations};
 use codepuppy_storage::{
-    ExtensionRuntimeSnapshotStore, PolicyJsonStores, read_raw, relative_path, resolve_data_layout, write_durable,
+    ExtensionRuntimeSnapshotStore, PolicyJsonStores, ProjectsFileStore, read_raw, relative_path, resolve_data_layout,
+    write_durable,
 };
+use codepuppy_ui::system::show_screen_access;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use super::account_link::AccountLink;
 use super::chats::{copy_before_change, database_of};
-use super::connectors::PackagedCredentials;
+use super::computer::{ComputerDriver, DriverPlan, ShowsAccess};
+use super::connectors::{PackagedCredentials, programs_of};
+use super::containers::{DockerPlan, LinePipe};
+use super::documents::{Asking, DocumentKit, Documents, InUse};
 use super::egress::EngineEgress;
 use super::engine::{
     ConnectorCredentials, ConnectorCredentialsUnavailable, DirectoryOpened, EngineActivatorPort, EngineInstanceId,
-    EngineLivePort, EngineLossWatcher, EngineReadiness, EngineRuntimePorts, EngineStart, ProjectOpened,
+    EngineLivePort, EngineLossWatcher, EngineReadiness, EngineRuntimePorts, EngineStart,
 };
-use super::free_places::{HOMEBREW, tool_variables};
-use super::local::{FENCE_REVISION, FOLDERS_ANSWER, data_root_fence_of, protected_in};
+use super::free_places::{HOMEBREW, agree, agreed, places_for, tool_variables};
+use super::launches::{AskingLaunch, Launches, Proxied};
+use super::local::{data_root_fence_of, protected_in};
+use super::local_reach::LocalReach;
 use super::login_shell;
-use super::package_commands;
-use super::pinned_files::{PINNED_FILES_MANIFEST, PinnedFiles};
+use super::package_commands::PackageCommands;
+use super::pinned_files::{NotThere, PINNED_FILES_MANIFEST, PinnedFiles};
+use super::runtimes::PinnedRuntimes;
+use super::services::{Installed, Services};
 use super::system::engine_logs;
 use super::{CompositionError, PlatformWriteHardening, owned};
 use crate::application::approval_desk::{EgressDesk, WriteFence};
@@ -217,10 +234,11 @@ impl EngineInstall {
         Some(self.entry.with_file_name("skills")).filter(|skills| skills.is_dir())
     }
 
-    /// The pinned files this installation names, as the data root has them.
-    fn pinned_files(&self, layout: &ResolvedDataLayout) -> PinnedFiles {
-        let manifest = self.entry.with_file_name(PINNED_FILES_MANIFEST);
-        PinnedFiles::new(manifest, layout.path(LayoutKey::PinnedFiles).to_path_buf())
+    /// The Node that runs the engine and every connector that needs one, and what the installation has for them.
+    fn services(&self) -> Option<Installed<'_>> {
+        let (ManagedNodeRuntime::Node(node) | ManagedNodeRuntime::ElectronAsNode(node)) = &self.runtime;
+        // The engine finds its connectors from there too.
+        Some(Installed { node, resources: self.office_manifest.parent()?.parent()? })
     }
 }
 
@@ -407,8 +425,10 @@ struct KnownEngine {
     policy_account: AccountPartition,
     /// How many folders the user had taken back by then.
     taken_back: u64,
-    /// The files its installation pins.
-    pinned: PinnedFiles,
+    /// The starts of its connectors, and the files it asks for.
+    launches: Arc<Launches>,
+    /// `None` for an installation that makes no documents.
+    documents: Option<Arc<Documents>>,
     /// Where its extension reads the user's tool settings.
     tool_policy: PathBuf,
     /// What it writes under now; `None` where this system has no fence.
@@ -425,15 +445,20 @@ struct KnownEngine {
     provider_keys: Sha256Digest,
     /// Held from the moment a table is put together until it was sent, so none overtakes a later one.
     handed: Mutex<Handed>,
-    /// What its shells have run outside its fence, and the extensions whose commands count for that; `None` where
-    /// it has no fence or no proxy.
-    packages: Option<(EnginePackageManagers, ExtensionRuntimeSnapshotStore)>,
+    /// The variables it was started with, and those of its shells.
+    variables: Variables,
+    /// What its shells install; `None` where it has no fence or no proxy.
+    packages: Option<PackageCommands>,
     /// Itself, once it runs.
     running: OnceLock<(ManagedEngineProcess, EngineConnectionHandle)>,
     /// It is being given the credentials it had to load without.
     recovering: AtomicBool,
     /// The last change of the packages it works by, as [`EngineDesk::changes`] counts them.
     loaded: AtomicU64,
+    /// It had nothing to do when it was asked to take up a change that only another engine does.
+    waits_for_another: AtomicBool,
+    /// It could not load its configuration again the last time it was to.
+    failed_to_load: AtomicBool,
     gone: AtomicBool,
 }
 
@@ -473,43 +498,22 @@ impl Handed {
 }
 
 impl KnownEngine {
-    /// Runs the package managers of a command of its shells outside the fence, or notes how that command goes.
+    /// Runs the package managers of a command of its shells, or notes how that command goes.
     fn package_manager(&self, request: &PackageManagerControl) -> PackageManagerReply {
-        const REFUSED: PackageManagerReply = PackageManagerReply::UNAVAILABLE;
-        let Some((packages, extensions)) = &self.packages else { return REFUSED };
-        match request {
-            PackageManagerControl::Authorize { input } => {
-                let fence = lock(&self.fence).clone();
-                let lease = package_commands::authorize(packages, input, extensions, fence.as_ref());
-                lease.and_then(|lease| PackageManagerReply::leased(lease).ok()).unwrap_or(REFUSED)
-            }
-            PackageManagerControl::Bind { execution_id, pid } => {
-                if packages.bind(execution_id, *pid) {
-                    PackageManagerReply::NOTED
-                } else {
-                    REFUSED
-                }
-            }
-            PackageManagerControl::Finish { execution_id } => {
-                packages.finish(execution_id, PackageStop::Cancelled);
-                PackageManagerReply::NOTED
-            }
-            PackageManagerControl::Cancel { execution_id, reason } => {
-                packages.finish(execution_id, *reason);
-                PackageManagerReply::NOTED
-            }
-        }
+        let writes = lock(&self.fence).clone();
+        let answer = self.packages.as_ref().map(|packages| packages.answer(request, writes.as_ref()));
+        answer.unwrap_or(PackageManagerReply::UNAVAILABLE)
     }
 
     /// Ends what runs outside its fence. Nothing new is started for it.
     fn close_packages(&self) {
-        if let Some((packages, _)) = &self.packages {
-            packages.close(PackageStop::EngineDisconnected);
+        if let Some(packages) = &self.packages {
+            packages.close();
         }
     }
 
     fn have_packages_ended(&self, within: Duration) -> bool {
-        self.packages.as_ref().is_none_or(|(packages, _)| packages.has_ended(within))
+        self.packages.as_ref().is_none_or(|packages| packages.have_ended(within))
     }
 
     fn asking(&self) -> AskingEngine {
@@ -519,6 +523,32 @@ impl KnownEngine {
 
     fn is_gone(&self) -> bool {
         self.gone.load(Ordering::SeqCst)
+    }
+
+    /// Whether it may write at `path` itself, as it is told when it asks that.
+    fn may_write(&self, answers: &SidecarAnswers, admitted: &AdmittedAnswer, path: &Path) -> bool {
+        let (asking, target_path) = (self.asking(), path.to_string_lossy().into_owned());
+        let Ok(directory) = CanonicalDirectory::new(&*target_path) else { return false };
+        let asked = SidecarInbound::WriteProbe(WorkspaceWriteProbe { directory, target_path });
+        let told = asking.fence.is_some().then(|| answers.answer_admitted(admitted, &asking, &asked));
+        // Without a fence it writes where the user does.
+        told.is_none_or(
+            |told| matches!(told, Some(HostReply::WriteProbe(told)) if told.outcome == WriteProbeOutcome::Writable),
+        )
+    }
+
+    /// Whether its commands may have a part in what is at `place`. Without a fence they are the user's own.
+    fn reaches(&self, place: &Path) -> bool {
+        lock(&self.fence).as_ref().is_some_and(|fence| fence.reaches(place))
+    }
+
+    /// A stream to it. Its connectors start as it does, and one may be ready before it is known to run.
+    fn open_stream(&self) -> Option<Arc<dyn LinePipe>> {
+        while self.running.get().is_none() && !self.is_gone() {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let (process, _) = self.running.get()?;
+        Some(Arc::new(process.open_stream().ok()?))
     }
 
     /// The table that counts for it now. What goes with one endpoint is never handed to an engine that
@@ -731,6 +761,8 @@ struct EngineDesk {
     engines: Mutex<HashMap<EngineGeneration, Arc<KnownEngine>>>,
     /// How often the packages changed in a way an engine that runs has to load its configuration again for.
     changes: AtomicU64,
+    /// Those of the changes that were of the code of a package. An engine takes it as it starts, and only then.
+    code_changes: Mutex<BTreeSet<u64>>,
 }
 
 /// One question on its way, with everything its answer needs.
@@ -752,7 +784,23 @@ impl Question {
                 return engine.tell_credentials(&self.credentials, self.reply);
             }
             (SidecarInbound::PinnedFile(asked), _, Some(engine)) => {
-                Some(HostReply::PinnedFile(engine.pinned.deliver(&asked.file_id)))
+                let progress = |progress| drop(self.reply.progress(&progress));
+                Some(HostReply::PinnedFile(engine.launches.file(self.reply.request(), asked, &progress)))
+            }
+            (SidecarInbound::ConnectorLaunch(asked), answers, Some(engine)) => {
+                let of = Arc::downgrade(engine);
+                let report = move |evidence| {
+                    if let Some((process, _)) = of.upgrade().as_ref().and_then(|engine| engine.running.get()) {
+                        process.notify(&HostNotice::EgressEvidence(evidence)).ok();
+                    }
+                };
+                let by = AskingLaunch {
+                    programs: &|of| programs_of(&answers.as_ref()?.0, &of.server, &of.directory),
+                    report: Arc::new(report),
+                    may_write: &|place| engine.reaches(place),
+                    opens: &|| engine.open_stream(),
+                };
+                Some(HostReply::ConnectorLaunch(engine.launches.answer(asked, &by)))
             }
             (SidecarInbound::NetworkActivity(report), _, Some(engine)) => {
                 Some(HostReply::NetworkActivity(engine.confirm(report.clone())))
@@ -762,6 +810,16 @@ impl Question {
             }
             (SidecarInbound::ToolPolicyWrite(asked), Some((answers, admitted)), Some(engine)) => {
                 Some(HostReply::ToolPolicyWrite(answers.write_tool_policy(admitted, &engine.tool_policy, asked)))
+            }
+            (SidecarInbound::Document(asked), Some((answers, admitted)), Some(engine)) => {
+                engine.documents.as_ref().map(|documents| {
+                    let writes = |path: &Path| engine.may_write(answers, admitted, path);
+                    let files = |asked: &UserFilesQuestion| {
+                        let (_, connection) = engine.running.get().ok_or(NOT_READY)?;
+                        connection.user_files(asked).map_err(|error| error.to_string())
+                    };
+                    HostReply::Document(documents.answer(asked, &Asking { may_write: &writes, user_files: &files }))
+                })
             }
             (SidecarInbound::Unfence(asked), Some((answers, admitted)), Some(engine)) => {
                 let lineage = || engine.lineage(&asked.session);
@@ -806,7 +864,14 @@ fn aside<T: Send + 'static>(given: T, work: impl FnOnce(T) + Send + 'static) -> 
     }
 }
 
+/// Among the runtimes of a data root: what the computer driver keeps.
+const COMPUTER_DRIVER: &str = "computer-use";
+
+/// The folder of the packages an installation comes with, beside its entry.
+const PREINSTALLED_PACKAGES: &str = "catalog-v2";
+
 const NOT_SERVED: &str = "this host does not serve the request";
+const NOT_READY: &str = "the engine is still starting";
 
 fn not_served(message: &SidecarInbound) -> Option<HostReply> {
     let error = || NOT_SERVED.to_owned();
@@ -815,12 +880,6 @@ fn not_served(message: &SidecarInbound) -> Option<HostReply> {
             outcome: WriteProbeOutcome::Unknown,
             detail: Some(error()),
         }),
-        // Untrusted: nothing executable of a project is let through unasked (ADR-049#project-trust).
-        SidecarInbound::ProjectConfigView(asked) => HostReply::ProjectConfigView(ProjectConfigViewReply::new(
-            asked.directory.clone(),
-            false,
-            ProjectConfigSections::default(),
-        )),
         SidecarInbound::HostCodeBegin(_) => {
             HostReply::HostCodeBegin(HostCodeBeginReply::refused(HostCodeError::RuntimeUnavailable))
         }
@@ -846,8 +905,11 @@ fn not_served(message: &SidecarInbound) -> Option<HostReply> {
             message: error(),
         }),
         SidecarInbound::PinnedFile(_) => {
-            HostReply::PinnedFile(PinnedFileResult::Failed { failure: PinnedFileFailure::Other, detail: error() })
+            let NotThere { error, failure } = NotThere::unknown(NOT_SERVED);
+            HostReply::PinnedFile(PinnedFileDelivery::Failed { error, failure })
         }
+        SidecarInbound::ConnectorLaunch(_) => HostReply::ConnectorLaunch(ConnectorLaunchReply::Failed(error())),
+        SidecarInbound::Document(_) => HostReply::Document(DocumentAnswer::Failed(error())),
         SidecarInbound::Credentials => HostReply::Credentials(CredentialsReply::Unavailable),
         // Whatever nobody knows stays in the fence.
         SidecarInbound::Unfence(_) => HostReply::Unfence(UnfenceReply(Err(UnfenceRefusal::UnknownSession))),
@@ -870,7 +932,13 @@ fn not_served(message: &SidecarInbound) -> Option<HostReply> {
         | SidecarInbound::CredentialsPublished(_)
         | SidecarInbound::Reloaded(_)
         | SidecarInbound::FenceRevised(_)
-        | SidecarInbound::FolderReady(_) => return None,
+        | SidecarInbound::FolderReady(_)
+        | SidecarInbound::LaunchChanged(_)
+        | SidecarInbound::LaunchEnded { .. }
+        | SidecarInbound::PinnedFileCancelled { .. }
+        | SidecarInbound::DocumentCancelled { .. }
+        | SidecarInbound::OfficeTried(_)
+        | SidecarInbound::CheckAdmitted { .. } => return None,
     })
 }
 
@@ -886,6 +954,13 @@ impl EngineDesk {
     /// packages of the host.
     fn builtin_config(&self) -> Map<String, Value> {
         self.admitted().map(|(answers, admitted)| answers.builtin_config(&admitted)).unwrap_or_default()
+    }
+
+    /// Has the packages of the host say so to an engine that starts when none was ever installed.
+    fn tell_nothing_installed(&self) {
+        if let Some((answers, admitted)) = self.admitted() {
+            answers.tell_nothing_installed(&admitted);
+        }
     }
 
     /// Whether the cloud tools would answer `engine` now: what it is told when it asks that itself.
@@ -912,7 +987,44 @@ impl EngineDesk {
             engine.gone.store(true, Ordering::SeqCst);
             engine.vouch();
             engine.close_packages();
-            self.tell_loaded();
+            engine.launches.close();
+            if let Some(documents) = &engine.documents {
+                documents.close();
+            }
+        }
+    }
+
+    /// Notes that the packages changed: the number of that, and the engines it is a change for.
+    fn note_change(&self, is_new: bool) -> (u64, Vec<Arc<KnownEngine>>) {
+        let change = self.changes.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+        if is_new {
+            lock(&self.code_changes).insert(change);
+        }
+        (change, lock(&self.engines).values().cloned().collect())
+    }
+
+    /// The first change `engine` did not take and never will.
+    fn missed_by(&self, engine: &KnownEngine) -> Option<u64> {
+        let next = engine.loaded.load(Ordering::SeqCst).saturating_add(1);
+        lock(&self.code_changes).range(next..).next().copied()
+    }
+
+    /// `engine` loaded its configuration again for `change`, as nothing ran in it. It has the code of the packages
+    /// that it started with.
+    fn loaded(&self, engine: &KnownEngine, change: u64) {
+        let missed = self.missed_by(engine).filter(|missed| *missed <= change);
+        engine.loaded.fetch_max(missed.map_or(change, |missed| missed.saturating_sub(1)), Ordering::SeqCst);
+        engine.waits_for_another.fetch_or(missed.is_some(), Ordering::SeqCst);
+        engine.failed_to_load.store(false, Ordering::SeqCst);
+        self.tell_loaded();
+    }
+
+    /// `engine` could not load its configuration again for `change`. It may try a few times more by itself; the
+    /// next message has another engine in its place at the latest.
+    fn not_loaded(&self, engine: &KnownEngine, change: u64) {
+        engine.failed_to_load.store(true, Ordering::SeqCst);
+        if let Some(admitted) = self.admitted() {
+            aside(admitted, move |(answers, admitted)| answers.packages_not_loaded(&admitted, change)).ok();
         }
     }
 
@@ -931,6 +1043,7 @@ impl EngineDesk {
     /// find out.
     fn broke(&self, generation: EngineGeneration, reason: TripReason) {
         self.forget(generation);
+        self.tell_loaded();
         if let Some(admitted) = self.admitted() {
             aside(admitted, move |(answers, admitted)| answers.engine_broke_admitted(&admitted, generation, reason))
                 .ok();
@@ -956,19 +1069,63 @@ impl SidecarHost for EngineDesk {
                 (SidecarInbound::FolderReady(ready), Some(engine)) => {
                     lock(&engine.opened).push_back(ready.directory);
                 }
-                (SidecarInbound::Reloaded(report), Some(engine)) => {
-                    if let (EngineReload::Packages { change }, ReloadOutcome::Reloaded) =
-                        (report.request, report.outcome)
-                    {
-                        engine.loaded.fetch_max(change, Ordering::SeqCst);
-                        self.tell_loaded();
+                (SidecarInbound::Reloaded(report), Some(engine)) => match (report.request, report.outcome) {
+                    (EngineReload::Packages { change }, ReloadOutcome::Reloaded) => self.loaded(&engine, change),
+                    (EngineReload::Packages { change }, ReloadOutcome::Failed) => self.not_loaded(&engine, change),
+                    (EngineReload::Packages { .. }, ReloadOutcome::Waiting) | (EngineReload::Credentials { .. }, _) => {
+                    }
+                },
+                (SidecarInbound::LaunchChanged(snapshot), Some(engine)) => engine.launches.changed(*snapshot),
+                (SidecarInbound::LaunchEnded { holding, identity }, Some(engine)) => {
+                    engine.launches.ended(holding, &identity);
+                }
+                (SidecarInbound::PinnedFileCancelled { request }, Some(engine)) => engine.launches.cancelled(request),
+                (SidecarInbound::OfficeTried(receipt), Some(engine)) => {
+                    if let Some(documents) = &engine.documents {
+                        documents.tried(*receipt);
+                    }
+                }
+                (SidecarInbound::CheckAdmitted { location, admission }, Some(engine)) => {
+                    let write = move |(engine, _admitted): (Arc<KnownEngine>, _)| {
+                        if let Some(documents) = &engine.documents {
+                            documents.admitted(&location, &admission);
+                        }
+                    };
+                    if let Some(admitted) = self.admitted() {
+                        aside((engine, admitted), write).ok();
                     }
                 }
                 _ => {}
             }
             return;
         };
-        let (answers, asked_at) = (self.admitted(), Instant::now());
+        let (mut answers, asked_at) = (self.admitted(), Instant::now());
+        let documents = engine.as_ref().and_then(|engine| engine.documents.clone());
+        if let (SidecarInbound::Document(asked), Some(documents), Some(_)) = (&message, &documents, &answers) {
+            // Here, so that a folder that is closed and opened again is open in the end.
+            if let Some(answer) = documents.at_once(asked) {
+                reply.send(&HostReply::Document(answer)).ok();
+                if matches!(asked, DocumentRequest::ReadyRegister { .. }) {
+                    aside((Arc::clone(documents), answers), |(documents, _)| documents.go_on_with_checks()).ok();
+                }
+                return;
+            }
+        }
+        if let (SidecarInbound::PinnedFile(_), Some(engine)) = (&message, &engine) {
+            // Here, so that nothing that takes it back is read before it.
+            engine.launches.awaits(reply.request());
+            // It may be on its way for minutes, which nothing of the host waits for.
+            answers = None;
+        }
+        if let (
+            SidecarInbound::ConnectorLaunch(ConnectorLaunchRequest::ContainerStart { identity, .. }),
+            Some(engine),
+        ) = (&message, &engine)
+        {
+            // So is an image, and a Docker that has to be opened first.
+            engine.launches.awaits_container(identity);
+            answers = None;
+        }
         let question = Question { answers, engine, credentials, asked_at, message, reply };
         if let Err(question) = aside(question, Question::answer) {
             question.send(None);
@@ -1012,6 +1169,7 @@ pub struct ManagedEngineActivator {
     /// What its engines write the chats into.
     chats: ChatsDatabase,
     policy: PolicyJsonStores,
+    projects: ProjectsFileStore,
     user_config: EngineConfigFiles,
     /// What the engines read first of all.
     instructions: PerceptionFiles,
@@ -1020,6 +1178,14 @@ pub struct ManagedEngineActivator {
     homebrew: Vec<PathBuf>,
     /// Whether the login shell of the user is asked what they have in a terminal.
     asks_login_shell: bool,
+    /// The files the installation pins, for all of its engines.
+    files: Arc<PinnedFiles>,
+    /// The one computer driver of every engine.
+    computer: Arc<ComputerDriver>,
+    /// What the connectors of every engine reach on this computer.
+    reach: Arc<LocalReach>,
+    /// The folders its engines make documents in now.
+    documents: Arc<InUse>,
     /// The proxies its engines leave through, once the composition handed them over.
     egress: OnceLock<Arc<EngineEgress>>,
     /// The one its supervisor tells the time by.
@@ -1041,13 +1207,13 @@ struct Plan {
     spec: ManagedEngineSpec,
     known: KnownEngine,
     /// `None` where this system has no fence.
-    fence: Option<FenceInputs>,
+    fence: Option<Arc<LiveFence>>,
 }
 
 /// What the fence of one engine is compiled from, now and whenever the user opens another folder.
 struct FenceInputs {
     layout: ResolvedDataLayout,
-    /// The folders its account had opened for good as it started, and those it had open then.
+    /// The folders its account had opened for good as it started, and the projects of the user.
     folders: Vec<CanonicalDirectory>,
     prepared: Prepared,
     /// The one way to the network.
@@ -1060,20 +1226,12 @@ impl FenceInputs {
     /// read-only and the credential files are out of reach (ADR-051#sandbox). With it comes what the engine
     /// is told of where it may write. Every folder is looked at each time, those that are open already
     /// included: what is no longer what the user opened is closed.
-    /// What stays closed whatever is opened.
-    fn protected(&self) -> Option<ProtectedRoots> {
-        let Prepared { data_root, home, data, .. } = &self.prepared;
-        protected_in(&self.layout, data_root, Some(home), Some(data))
-    }
-
-    /// Adds `projects`, the folders the user has open, to the ones it starts with.
-    fn with_projects(mut self, projects: Vec<CanonicalDirectory>) -> Option<Self> {
-        let protected = self.protected()?;
-        self.folders.extend(projects.into_iter().filter(|project| protected.closes_project(project).is_none()));
-        Some(self)
-    }
-
     fn compile(&self, opened: &[CanonicalDirectory]) -> Option<(String, WriteFence)> {
+        self.compile_with(opened, &[])
+    }
+
+    /// The same with `places` open beside those of the list.
+    fn compile_with(&self, opened: &[CanonicalDirectory], places: &[OpenPlace]) -> Option<(String, WriteFence)> {
         let Self { layout, folders, prepared, proxy_port } = self;
         let folders = [folders, opened].concat();
         let (data_root, scratch) = (prepared.data_root.clone(), prepared.scratch.clone());
@@ -1081,6 +1239,13 @@ impl FenceInputs {
         let mut spec = data_root_fence_of(layout, &folders, data_root, scratch, home, data)?;
         spec.writable_roots.push(prepared.workspace.clone());
         spec.engine_storage.extend_from_slice(&prepared.storage);
+        // The programs in there are delivered, and only what works with them is written.
+        spec.protected.push(FenceTarget::Subtree(format!(
+            "{}/{}",
+            prepared.data_root.as_str(),
+            relative_path(LayoutKey::Libreoffice)
+        )));
+        spec.free_places.extend_from_slice(places);
         spec.loopback_egress_proxy_port = *proxy_port;
         let profile = compile_seatbelt_profile(&spec).ok()?;
         let own = spec.engine_storage.into_iter().chain([spec.scratch]);
@@ -1090,13 +1255,47 @@ impl FenceInputs {
 }
 
 /// The fence of a running engine, which opens with every folder the user grants while it runs.
-struct LiveFence {
+pub(super) struct LiveFence {
     inputs: FenceInputs,
     /// Held while the engine takes a revision: each holds everything the ones before it opened.
     opened: Mutex<Opened>,
 }
 
 impl LiveFence {
+    /// The profile a program is started under now.
+    pub fn profile(&self) -> Option<String> {
+        self.profile_with(&[])
+    }
+
+    /// The same with `places` open too, for one command. What is protected stays closed in them.
+    pub fn profile_with(&self, places: &[OpenPlace]) -> Option<String> {
+        let opened = lock(&self.opened).directories.clone();
+        self.inputs.compile_with(&opened, places).map(|(profile, _)| profile)
+    }
+
+    /// The places an installation that writes `writes` needs, `None` when one of them never opens.
+    pub fn places_for(&self, writes: &[OpenPlace]) -> Option<Vec<OpenPlace>> {
+        let Prepared { home, data, data_root, .. } = &self.inputs.prepared;
+        let listed = protected_in(&self.inputs.layout, data_root, Some(home), Some(data))?;
+        places_for(writes, &listed, home)
+    }
+
+    /// Whether the user agreed to an installation that writes `places`: its card named them, or that of an earlier
+    /// one, which they allowed for good.
+    pub fn is_agreed(&self, places: &[OpenPlace], named: &[OpenPlace]) -> bool {
+        if places.iter().all(|place| named.contains(place)) {
+            agree(&self.inputs.layout, places);
+            return true;
+        }
+        let agreed = self.agreed();
+        places.iter().all(|place| agreed.contains(place))
+    }
+
+    /// The places that were ever open to an installation.
+    pub fn agreed(&self) -> Vec<OpenPlace> {
+        agreed(&self.inputs.layout)
+    }
+
     /// Opens every one of `wanted` by one revision, which `revise` hands to the engine and hears back
     /// about; `in_force` is the fence the engine works under. One that may not be opened keeps the others
     /// closed too: the user agreed to all of them at once. Nothing is sent for folders that are open.
@@ -1117,13 +1316,7 @@ impl LiveFence {
         if !wanted.iter().all(|directory| writes.writable.contains(directory)) {
             return DirectoryOpened::Refused;
         }
-        let is_open = |fence: &WriteFence| {
-            let within = |directory: &CanonicalDirectory, root: &CanonicalDirectory| {
-                Path::new(directory.as_str()).starts_with(root.as_str())
-            };
-            wanted.iter().all(|directory| fence.writable.iter().any(|root| within(directory, root)))
-        };
-        if lock(in_force).as_ref().is_some_and(is_open) {
+        if is_open(wanted, in_force) {
             return DirectoryOpened::Opened;
         }
         // Each attempt has a number of its own, so that a late answer to one says nothing about the next.
@@ -1143,38 +1336,14 @@ impl LiveFence {
     }
 }
 
-/// Where the folders the user opens while an engine runs come in.
-struct Door {
-    fence: LiveFence,
-    known: Arc<KnownEngine>,
-    process: ManagedEngineProcess,
-    /// The extension is what changes the fence of an engine that runs.
-    is_answered: bool,
-}
-
-impl Door {
-    fn open(&self, directories: &[CanonicalDirectory], limit: Duration) -> DirectoryOpened {
-        self.fence.open(directories, &self.known.fence, |revision| {
-            self.process.revise_fence(revision).map_or(RevisionDelivery::NotDelivered, |pushed| pushed.wait(limit))
-        })
-    }
-
-    /// Opens `project` without a question, because the user opened it. It costs nothing where it is open
-    /// already, also as a part of what the user granted.
-    fn open_project(&self, project: &CanonicalDirectory, limit: Duration) -> ProjectOpened {
-        let Some(protected) = self.fence.inputs.protected() else { return ProjectOpened::Refused };
-        let stands = |fence: &WriteFence| protected.standing(project.as_str(), &fence.writable);
-        if lock(&self.known.fence).as_ref().map(stands) == Some(WriteStanding::Writable) {
-            return ProjectOpened::Opened;
-        }
-        if let Some(why) = protected.closes_project(project) {
-            return ProjectOpened::Closed(why);
-        }
-        if matches!(restat_within(&[project.as_str()], FOLDERS_ANSWER).pop(), Some(Some(Err(_)))) {
-            return ProjectOpened::Missing;
-        }
-        if self.is_answered { self.open(std::slice::from_ref(project), limit).into() } else { ProjectOpened::Refused }
-    }
+/// Whether the fence `in_force` has every one of `wanted` open.
+fn is_open(wanted: &[CanonicalDirectory], in_force: &Mutex<Option<WriteFence>>) -> bool {
+    let within = |directory: &CanonicalDirectory, root: &CanonicalDirectory| {
+        Path::new(directory.as_str()).starts_with(root.as_str())
+    };
+    let is_open =
+        |fence: &WriteFence| wanted.iter().all(|directory| fence.writable.iter().any(|root| within(directory, root)));
+    lock(in_force).as_ref().is_some_and(is_open)
 }
 
 #[derive(Default)]
@@ -1268,6 +1437,14 @@ impl LivePackages {
 
 /// `Number.MAX_SAFE_INTEGER`.
 const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+
+/// What the installed packages mean now. Without a readable snapshot there are none, as for the extension.
+fn live_packages(layout: &ResolvedDataLayout) -> LivePackages {
+    let Ok(RawReadOutcome::Bytes(bytes)) = read_raw(layout.path(LayoutKey::RuntimeSnapshot)) else {
+        return LivePackages::default();
+    };
+    serde_json::from_slice(&bytes).map_or_else(|_| LivePackages::default(), |snapshot| LivePackages::of(&snapshot))
+}
 
 /// The text at `at`; nothing of a package that [`is_whole`] is read as empty when it is not.
 fn string_at<'a>(of: &'a Value, at: &str) -> &'a str {
@@ -1423,7 +1600,23 @@ impl ManagedEngineActivator {
         let data = resolve_data_layout(layout)?;
         let mut config = ManagedEngineConfig::bundled(&data).switched_by(read_variable);
         config.install = EngineInstall::of_this_application(&data);
-        Ok(Self::new(layout, roots, config, ownership)?.asking_the_login_shell())
+        let own = Self::new(layout, roots, config, ownership)?.asking_the_login_shell();
+        let own = own.fetching_with(Arc::new(CurlFileFetcher::default()));
+        let docker = DockerPlan::of(&own.home().unwrap_or_default());
+        Ok(Self { reach: LocalReach::new(docker), ..own.driving_with(None, Arc::new(show_screen_access)) })
+    }
+
+    /// The same, whose connectors run in the containers of the Docker that listens at one of `places`. `opens`
+    /// opens it, and says no when that did not begin. Installed are the applications in `folder`. Without this
+    /// there are neither, and nothing opens one.
+    #[must_use]
+    pub fn containing_with(
+        self,
+        places: Vec<PathBuf>,
+        opens: Box<dyn Fn() -> bool + Send + Sync>,
+        folder: PathBuf,
+    ) -> Self {
+        Self { reach: LocalReach::new(DockerPlan::at(places, opens, folder)), ..self }
     }
 
     /// The same for a user who has in a chat what they have in a terminal: their login shell is asked for it
@@ -1435,6 +1628,45 @@ impl ManagedEngineActivator {
     /// The same on a computer whose Homebrew is in one of `prefixes`.
     pub fn with_homebrew(self, prefixes: Vec<PathBuf>) -> Self {
         Self { homebrew: prefixes, ..self }
+    }
+
+    /// The same, which shows the user by `shows` what its computer driver may do only once they switched it on.
+    /// `program` takes the place of the driver of the installation. Without this the user is shown nothing.
+    #[must_use]
+    pub fn driving_with(self, program: Option<PathBuf>, shows: ShowsAccess) -> Self {
+        let computer = Self::computer(&self.config, &self.layout, program, Some(shows));
+        Self { computer, ..self }
+    }
+
+    fn computer(
+        config: &ManagedEngineConfig,
+        layout: &ResolvedDataLayout,
+        program: Option<PathBuf>,
+        shows: Option<ShowsAccess>,
+    ) -> Arc<ComputerDriver> {
+        // Beside what the engine and its connectors keep, which run in the fence.
+        let keeps = layout.path(LayoutKey::Runtimes).join(COMPUTER_DRIVER);
+        let resources = config.install.services().map(|own| own.resources.to_owned());
+        let mut plan = DriverPlan::of(resources.unwrap_or_default(), keeps, config.home.clone());
+        plan.program = program.unwrap_or(plan.program);
+        let layout = layout.clone();
+        ComputerDriver::new(plan, move || live_packages(&layout).computer_use, shows)
+    }
+
+    /// The same, which has the pinned files its connectors need fetched by `fetcher`. Without one only those that
+    /// are there already count.
+    #[must_use]
+    pub fn fetching_with(self, fetcher: Arc<dyn FileFetchPort>) -> Self {
+        let files = Self::files(&self.config.install, &self.layout, Some(fetcher));
+        Self { files, ..self }
+    }
+
+    fn files(
+        install: &EngineInstall,
+        layout: &ResolvedDataLayout,
+        fetcher: Option<Arc<dyn FileFetchPort>>,
+    ) -> Arc<PinnedFiles> {
+        Arc::new(PinnedFiles::new(install.entry.with_file_name(PINNED_FILES_MANIFEST), layout, fetcher))
     }
 
     /// The activator of an explicitly configured installation, and of no other. Only the one process of
@@ -1460,6 +1692,7 @@ impl ManagedEngineActivator {
             diagnostics: OnceLock::new(),
             engines: Mutex::default(),
             changes: AtomicU64::default(),
+            code_changes: Mutex::default(),
         });
         let clock: Arc<dyn ClockPort> = Arc::new(SystemClock::new());
         let supervisor = ManagedEngineSupervisor::new(
@@ -1473,8 +1706,13 @@ impl ManagedEngineActivator {
             storage: resolve_engine_storage(&layout, roots, None)?,
             chats: database_of(&layout, roots)?,
             policy: PolicyJsonStores::new(&layout, Arc::new(PlatformWriteHardening)),
+            projects: ProjectsFileStore::new(&layout, Arc::new(PlatformWriteHardening)),
             user_config: EngineConfigFiles::new(&layout, Arc::new(PlatformWriteHardening))?,
             instructions: PerceptionFiles::new(&layout, Arc::new(PlatformWriteHardening))?,
+            files: Self::files(&config.install, &layout, None),
+            computer: Self::computer(&config, &layout, None, None),
+            reach: LocalReach::new(DockerPlan::at(Vec::new(), Box::new(|| false), PathBuf::new())),
+            documents: Arc::default(),
             layout,
             config,
             homebrew: HOMEBREW.map(PathBuf::from).to_vec(),
@@ -1492,17 +1730,24 @@ impl ManagedEngineActivator {
         self.supervisor.process(purpose).filter(|process| process.state() != RuntimeState::Dormant)
     }
 
+    /// The engine that runs as `instance`.
+    fn known(&self, instance: EngineInstanceId) -> Option<Arc<KnownEngine>> {
+        lock(&self.running).get(&instance).map(|engine| Arc::clone(&engine.known))
+    }
+
     /// The installation a start of now uses.
     fn installed(&self) -> Result<&EngineInstall, StartFailure> {
         let install = &self.config.install;
         install.missing().map_or(Ok(install), |missing| Err(StartFailure::clean(missing.code())))
     }
 
+    /// The home of the user its engines work for.
+    fn home(&self) -> Option<PathBuf> {
+        self.config.home.clone().or_else(|| user_home().ok())
+    }
+
     fn prepare(&self) -> Result<Prepared, StartFailure> {
-        let home = match &self.config.home {
-            Some(home) => home.clone(),
-            None => user_home().map_err(|_| StartFailure::clean("engine-home-unknown"))?,
-        };
+        let home = self.home().ok_or_else(|| StartFailure::clean("engine-home-unknown"))?;
         prepare_channel_root(self.layout.layout()).map_err(|_| StartFailure::clean("engine-data-root-refused"))?;
         let directory = |path: &Path| {
             prepare_engine_directory(path).map_err(|_| StartFailure::clean("engine-directory-unavailable"))
@@ -1511,26 +1756,21 @@ impl ManagedEngineActivator {
         for own in [&storage.data, &storage.cache, &storage.state, &storage.config] {
             directory(own)?;
         }
+        // What runs in the fence may have put a link there, which is not followed.
+        let data_root = directory(self.layout.root())?;
+        let own = [LayoutKey::ConnectorRuntime, LayoutKey::DocumentRuntime].map(|key| {
+            let folder = own_folder(&data_root, relative_path(key));
+            folder.ok_or_else(|| StartFailure::clean("engine-directory-unavailable"))
+        });
+        let homes = [&storage.data_home, &storage.cache_home, &storage.state_home];
         Ok(Prepared {
-            data_root: directory(self.layout.root())?,
+            data_root,
             data: directory(&storage.data)?,
-            storage: [&storage.data_home, &storage.cache_home, &storage.state_home]
-                .into_iter()
-                .map(|home| directory(home))
-                .collect::<Result<_, _>>()?,
+            storage: homes.into_iter().map(|home| directory(home)).chain(own).collect::<Result<_, _>>()?,
             scratch: directory(self.layout.path(LayoutKey::EngineScratchCwd))?,
             workspace: directory(&home.join(USER_WORKSPACE))?,
             home,
         })
-    }
-
-    /// What the installed packages mean for an engine started now. Without a readable snapshot there are
-    /// none, as for the extension.
-    fn live_packages(&self) -> LivePackages {
-        let Ok(RawReadOutcome::Bytes(bytes)) = read_raw(self.layout.path(LayoutKey::RuntimeSnapshot)) else {
-            return LivePackages::default();
-        };
-        serde_json::from_slice(&bytes).map_or_else(|_| LivePackages::default(), |snapshot| LivePackages::of(&snapshot))
     }
 
     /// Writes the instruction files an engine reads first. It cannot write them itself, so one without
@@ -1541,25 +1781,34 @@ impl ManagedEngineActivator {
         self.instructions.materialize(&plan, None).map(drop).map_err(|_| unwritten())
     }
 
-    /// Hands the user's own configuration to the engine, which reads a copy of it: with the skills it
-    /// comes with and `installed` too, and with what of `builtin` the user's own does not say otherwise.
-    /// Without one the copy names nothing else; one that is broken leaves the copy of the last one that
-    /// was not.
+    /// Hands the user's own configuration to the engine, which reads a copy of it: with the skills and the
+    /// commands the application comes with and the skills in `installed` below it, and `builtin` above it,
+    /// which is what the user decided on the pages. One that is broken leaves what the last one that was not
+    /// said.
     fn hand_over_user_config(
         &self,
         installed: BTreeSet<String>,
         builtin: Map<String, Value>,
-    ) -> Result<(), StartFailure> {
+    ) -> Result<HandOver, StartFailure> {
         let factory = self.config.install.factory_skills().iter().map(|skills| text(skills)).collect::<Vec<_>>();
         let factory = factory.into_iter().collect::<Result<Vec<_>, _>>()?;
         let skills: Vec<_> = factory.into_iter().chain(installed).chain([PROJECT_SKILLS.to_owned()]).collect();
-        let mut overlay = builtin;
-        overlay.insert(String::from("skills"), Value::from(skills));
-        match project_user_engine_config(&self.user_config, Some(&overlay)).outcome {
+        let commands = Value::Object(factory_commands());
+        let below = [(String::from("skills"), Value::from(skills)), (String::from("commands"), commands)];
+        let layers = ConfigLayers { below: below.into_iter().collect(), above: builtin };
+        match project_user_engine_config(&self.user_config, Some(&layers)).outcome {
             ProjectionOutcome::WriteFailed(_) => Err(StartFailure::clean("engine-config-unwritable")),
-            ProjectionOutcome::Written | ProjectionOutcome::Unchanged | ProjectionOutcome::KeptLastGood { .. } => {
-                Ok(())
-            }
+            ProjectionOutcome::Written => Ok(HandOver::Changed),
+            ProjectionOutcome::Unchanged | ProjectionOutcome::KeptLastGood { .. } => Ok(HandOver::Same),
+        }
+    }
+
+    /// Has `engine` load its configuration again for `change`, once that was `handed` over. When it was not, the
+    /// engine would take up the one it has and call that a success.
+    fn have_loaded(&self, engine: &KnownEngine, change: u64, handed: &Result<HandOver, StartFailure>) {
+        match handed {
+            Ok(_) => engine.load_packages(change),
+            Err(_) => self.desk.not_loaded(engine, change),
         }
     }
 
@@ -1642,6 +1891,9 @@ impl ManagedEngineActivator {
             sidecar_generation: None,
             model_timeouts: None,
             memory_inject_disabled: self.config.memory_inject_disabled,
+            // Said once it is known what the installation carries.
+            launchers: None,
+            documents: None,
         })
     }
 
@@ -1670,20 +1922,17 @@ impl ManagedEngineActivator {
         let taken_back = self.taken_back.load(Ordering::SeqCst);
         // The fence and the rules are one account's, also when a sign-in is restored meanwhile.
         let account = sources.policy_account(start.account_epoch);
-        let refused = || StartFailure::clean("engine-fence-refused");
-        let fence = (host_target() == HostTarget::MacOs).then(|| FenceInputs {
-            layout: self.layout.clone(),
-            folders: self.policy.folders_of(&account),
-            prepared: prepared.clone(),
-            proxy_port,
+        let fence = (host_target() == HostTarget::MacOs).then(|| {
+            let folders = [self.policy.folders_of(&account), self.projects.folders()].concat();
+            let inputs = FenceInputs { layout: self.layout.clone(), folders, prepared: prepared.clone(), proxy_port };
+            Arc::new(LiveFence { inputs, opened: Mutex::default() })
         });
-        let projects = self.desk.admitted().map(|(answers, _)| answers.projects()).unwrap_or_default();
-        let fence = fence.map(|fence| fence.with_projects(projects).ok_or_else(refused)).transpose()?;
+        let refused = || StartFailure::clean("engine-fence-refused");
         let fence_runtime = match fence {
             Some(_) => Some(FenceRuntime::new(&text(&install.fence_addon)?, BTreeMap::new()).map_err(|_| refused())?),
             None => None,
         };
-        let compiled = fence.as_ref().map(|fence| fence.compile(&[]).ok_or_else(refused)).transpose()?;
+        let compiled = fence.as_ref().map(|fence| fence.inputs.compile(&[]).ok_or_else(refused)).transpose()?;
         let (seatbelt_profile, writes) = compiled.unzip();
         // Before anything below is made of the variables of the user. It is held by the fence of the engine and
         // leaves as that does.
@@ -1700,7 +1949,30 @@ impl ManagedEngineActivator {
         // Without a fence every tool writes where it always did.
         let tools = fence.as_ref().map(|_| tool_variables(&prepared.data_root, &prepared.home)).unwrap_or_default();
         let tools = PackageManagerEnvironment::new(tools.into_iter().collect()).map_err(|_| refused())?;
-        let bootstrap = self.bootstrap(start, install, &prepared, proxy_port, &models, &account)?;
+        let mut bootstrap = self.bootstrap(start, install, &prepared, proxy_port, &models, &account)?;
+        let services = install.services();
+        let services =
+            services.and_then(|own| Services::of(own, &self.files, &prepared.data_root, &prepared.home, tools.clone()));
+        let documents = services.as_ref().and_then(|services| {
+            let kit = DocumentKit::of(services, &self.files, &prepared.data_root, &prepared.home)?;
+            Some(Arc::new(Documents::new(kit, start.generation, Arc::clone(&self.documents))))
+        });
+        bootstrap.documents = documents.as_ref().map(|documents| documents.bootstrap());
+        let fence_of = ProxyFence { account_epoch: start.account_epoch, engine_generation: start.generation };
+        let proxied = self.egress.get().zip(proxy_port).map(|(egress, port)| Proxied {
+            proxy: Arc::clone(egress.proxy()),
+            port,
+            fence: fence_of,
+        });
+        let launches = Arc::new(Launches::new(
+            Arc::clone(&self.files),
+            services,
+            prepared.home.clone(),
+            proxied,
+            Arc::clone(&self.computer),
+            Arc::clone(&self.reach),
+        ));
+        bootstrap.launchers = launches.launchers().cloned();
         // Without those of the connectors it starts all the same: a chat needs none of them, and they
         // follow as soon as they can be told.
         let connectors = sources.connectors(start.account_epoch);
@@ -1713,7 +1985,8 @@ impl ManagedEngineActivator {
             account_epoch: start.account_epoch,
             policy_account: account,
             taken_back,
-            pinned: install.pinned_files(&self.layout),
+            launches,
+            documents,
             tool_policy: Path::new(prepared.data.as_str()).join(TOOL_POLICY_FOLDER),
             fence: Mutex::new(writes),
             sessions: Mutex::default(),
@@ -1723,10 +1996,13 @@ impl ManagedEngineActivator {
             endpoint: given.platform.clone(),
             provider_keys,
             handed: Mutex::new(Handed { last: given, revision: 0, receipt: None }),
+            variables: Variables::new(),
             packages: None,
             running: OnceLock::new(),
             recovering: AtomicBool::new(false),
             loaded: AtomicU64::default(),
+            waits_for_another: AtomicBool::new(false),
+            failed_to_load: AtomicBool::new(false),
             gone: AtomicBool::new(false),
         };
         let spec = ManagedEngineSpec {
@@ -1748,8 +2024,10 @@ impl ManagedEngineActivator {
             limits: self.config.limits,
             home: prepared.home,
         };
-        if let (Some(_), Some(port), Some(egress)) = (&fence, proxy_port, self.egress.get()) {
-            let OutsideVariables { of_the_engine, of_the_user } = outside_variables(&spec);
+        let OutsideVariables { of_the_engine, of_the_user } = outside_variables(&spec);
+        known.variables.clone_from(&of_the_engine);
+        if let (Some(fence), Some(port), Some(egress)) = (&fence, proxy_port, self.egress.get()) {
+            let launches = Arc::clone(&known.launches);
             // Without a service of their own the package managers stay in the fence, and the engine starts all the same.
             let opened = egress.package_managers().open(PackageManagerSetup {
                 helper: helper_beside(&install.fence_addon),
@@ -1758,9 +2036,10 @@ impl ManagedEngineActivator {
                 variables: of_the_engine,
                 own_variables: of_the_user,
                 user_proxy,
+                addons: Arc::new(move || launches.addon_runners()),
             });
             let extensions = ExtensionRuntimeSnapshotStore::new(&self.layout, Arc::new(PlatformWriteHardening));
-            known.packages = opened.ok().map(|opened| (opened, extensions));
+            known.packages = opened.ok().map(|opened| PackageCommands::new(opened, extensions, Arc::clone(fence)));
         }
         Ok(Plan { spec, known, fence })
     }
@@ -1804,8 +2083,7 @@ struct LiveConnection {
     connection: EngineConnectionHandle,
     known: Arc<KnownEngine>,
     credentials: Arc<CredentialSources>,
-    /// `None` where this system has no fence.
-    door: Option<Arc<Door>>,
+    fence: Option<Arc<LiveFence>>,
     events: EngineEventStream,
     /// On `clock`, the supervisor's own.
     http_ready_at: MonotonicInstant,
@@ -1865,11 +2143,21 @@ impl EngineLivePort for LiveConnection {
     }
 
     fn open_directories(&self, directories: &[CanonicalDirectory], limit: Duration) -> DirectoryOpened {
-        self.door.as_ref().map_or(DirectoryOpened::NoFence, |door| door.open(directories, limit))
+        let Some(fence) = &self.fence else { return DirectoryOpened::NoFence };
+        fence.open(directories, &self.known.fence, |revision| {
+            self.process.revise_fence(revision).map_or(RevisionDelivery::NotDelivered, |pushed| pushed.wait(limit))
+        })
     }
 
-    fn open_project(&self, project: &CanonicalDirectory, limit: Duration) -> ProjectOpened {
-        self.door.as_ref().map_or(ProjectOpened::Opened, |door| door.open_project(project, limit))
+    fn open_project(&self, project: &CanonicalDirectory, limit: Duration) {
+        // The extension is what changes the fence of an engine that runs.
+        if self.extension_active() && !is_open(std::slice::from_ref(project), &self.known.fence) {
+            self.open_directory(project, limit);
+        }
+    }
+
+    fn destinations(&self, asked: &EngineApproval, cwd: &CanonicalDirectory) -> Vec<Destination> {
+        self.known.packages.as_ref().map(|packages| packages.destinations(asked, cwd)).unwrap_or_default()
     }
 
     fn push_credentials(&self, limit: Duration) -> RevisionDelivery {
@@ -1882,11 +2170,10 @@ impl EngineLivePort for LiveConnection {
 }
 
 /// Sends the prompts of the user, and knows by the time the engine has one whether the chat works
-/// outside the fence. The folder of the chat is open by then.
+/// outside the fence.
 struct WatchedPrompts {
     connection: Arc<EngineConnectionHandle>,
     known: Arc<KnownEngine>,
-    door: Option<Arc<Door>>,
 }
 
 impl WatchedPrompts {
@@ -1897,10 +2184,6 @@ impl WatchedPrompts {
         message: Option<&MessageId>,
         send: impl FnOnce() -> PromptAdmission,
     ) -> PromptAdmission {
-        if let Some(door) = &self.door {
-            // One that stays closed keeps no prompt back: the turn finds out what it may do there.
-            door.open_project(&submission.directory, FENCE_REVISION);
-        }
         let Some(session) = &submission.session_id else { return send() };
         let is_first = lock(&self.known.sessions).prompted(session, submission.agent.as_deref(), message);
         self.known.vouch();
@@ -1952,12 +2235,13 @@ impl EngineActivatorPort for ManagedEngineActivator {
         let changes = self.desk.changes.load(Ordering::SeqCst);
         // The first start may come before the host needed its packages, and this one needs their credentials.
         let builtin = self.desk.builtin_config();
+        self.desk.tell_nothing_installed();
         if !self.desk.ownership.end_left_behind(self.config.limits.drain) {
             return Err(StartFailure::clean(failure_code(&StartError::PredecessorRunning)));
         }
         let Plan { spec, mut known, fence } = self.plan(start)?;
         known.loaded = AtomicU64::new(changes);
-        let LivePackages { skills, computer_use } = self.live_packages();
+        let LivePackages { skills, computer_use } = live_packages(&self.layout);
         self.hand_over_user_config(skills, builtin)?;
         self.write_instructions(SessionCapabilities {
             web_search_killed: spec.bootstrap.web_search_kill_switch,
@@ -1974,10 +2258,17 @@ impl EngineActivatorPort for ManagedEngineActivator {
         let known = Arc::new(known);
         lock(&self.desk.engines).insert(start.generation, Arc::clone(&known));
         let started = self.start_unless_cancelled(&spec, start);
-        let StartedEngine { process, connection, events, http_ready_at, extension_ready_at, .. } =
-            started.inspect_err(|_| self.desk.forget(start.generation))?;
+        let StartedEngine { process, connection, events, http_ready_at, extension_ready_at, .. } = started
+            .inspect_err(|_| {
+                self.desk.forget(start.generation);
+                self.desk.tell_loaded();
+            })?;
         // From here on the host answers for its sessions, and its extension may ask about them.
         known.running.set((process.clone(), connection.clone())).ok();
+        if let Some(documents) = &known.documents {
+            let process = process.clone();
+            documents.speak_by(Box::new(move |notice| drop(process.notify(&HostNotice::Document(notice)))));
+        }
         process.notify(&HostNotice::NetworkAttached).ok();
         if lock(&known.handed).last.table.is_none() {
             known.recover(&self.desk.credentials);
@@ -1985,24 +2276,20 @@ impl EngineActivatorPort for ManagedEngineActivator {
         let changed = self.desk.changes.load(Ordering::SeqCst);
         if changed > changes {
             // While it started, so what it read may be older.
-            self.hand_over_user_config(self.live_packages().skills, self.desk.builtin_config()).ok();
-            known.load_packages(changed);
+            self.have_loaded(
+                &known,
+                changed,
+                &self.hand_over_user_config(live_packages(&self.layout).skills, self.desk.builtin_config()),
+            );
         }
+        self.desk.tell_loaded();
         let clock = Arc::clone(&self.clock);
-        let door = fence.map(|inputs| {
-            Arc::new(Door {
-                fence: LiveFence { inputs, opened: Mutex::default() },
-                known: Arc::clone(&known),
-                process: process.clone(),
-                is_answered: extension_ready_at.is_some(),
-            })
-        });
         let live = LiveConnection {
             process,
             connection: connection.clone(),
             known: Arc::clone(&known),
             credentials: Arc::clone(&self.desk.credentials),
-            door: door.clone(),
+            fence,
             events,
             http_ready_at,
             extension_ready_at,
@@ -2021,7 +2308,7 @@ impl EngineActivatorPort for ManagedEngineActivator {
         Ok(EngineRuntimePorts {
             instance,
             generation: start.generation,
-            prompts: Arc::new(WatchedPrompts { connection: Arc::clone(&connection), known, door }),
+            prompts: Arc::new(WatchedPrompts { connection: Arc::clone(&connection), known }),
             control: connection.clone(),
             approvals: connection.clone(),
             registration: Arc::new(registration),
@@ -2043,6 +2330,10 @@ impl EngineActivatorPort for ManagedEngineActivator {
         if have_ended && stopped.is_none_or(|report| report.is_released()) {
             lock(&self.running).remove(&instance);
             self.desk.forget(known.generation);
+            // The one that takes its place says so once it runs.
+            if !known.waits_for_another.load(Ordering::SeqCst) {
+                self.desk.tell_loaded();
+            }
             StopReport::Released
         } else {
             StopReport::Unconfirmed
@@ -2052,6 +2343,16 @@ impl EngineActivatorPort for ManagedEngineActivator {
     /// Never asked of a managed engine; there is no connection to someone else's here.
     fn disconnect_engine(&self, instance: EngineInstanceId) {
         lock(&self.running).remove(&instance);
+    }
+
+    fn signs_of_life(&self, instance: EngineInstanceId) -> Option<u64> {
+        Some(self.known(instance)?.running.get()?.0.heartbeats())
+    }
+
+    fn end_hung(&self, instance: EngineInstanceId) {
+        if let Some((process, _)) = self.known(instance).as_ref().and_then(|known| known.running.get()) {
+            process.give_up();
+        }
     }
 
     fn watch_losses(&self, watcher: Arc<dyn EngineLossWatcher>) {
@@ -2088,15 +2389,24 @@ impl EngineActivatorPort for ManagedEngineActivator {
         self.desk.credentials.connectors.set(connectors).ok();
     }
 
+    fn hand_over_configuration(&self, builtin: Map<String, Value>) -> HandOver {
+        if lock(&self.desk.engines).is_empty() {
+            return HandOver::NoneRuns;
+        }
+        self.hand_over_user_config(live_packages(&self.layout).skills, builtin).unwrap_or(HandOver::Failed)
+    }
+
+    fn has_earlier_configuration(&self, _: EngineInstanceId) -> bool {
+        self.user_config.is_written_since()
+    }
+
     /// The engine reads the platform's credential for every call. The keys of the providers it reads
     /// as it loads the configuration of a folder, and keeps them with it: those it is handed later
     /// reach the folders it opens from then on, and the others only in an engine started anew. Its
     /// endpoint it reads as it starts, and whom it works for: a sign-in restored under the epoch the
     /// engine was started in makes it another's. Its fence never gets narrower.
     fn refresh_models(&self, instance: EngineInstanceId) -> bool {
-        let Some(engine) = lock(&self.running).get(&instance).map(|engine| Arc::clone(&engine.known)) else {
-            return true;
-        };
+        let Some(engine) = self.known(instance) else { return true };
         let sources = &self.desk.credentials;
         let Some(models) = sources.models(engine.account_epoch) else { return false };
         if self.keeps_a_folder(&engine) || sources.policy_account(engine.account_epoch) != engine.policy_account {
@@ -2120,16 +2430,25 @@ impl EngineActivatorPort for ManagedEngineActivator {
         same_keys
     }
 
-    fn load_packages(&self, builtin: Map<String, Value>) -> Option<u64> {
-        let change = self.desk.changes.fetch_add(1, Ordering::SeqCst).saturating_add(1);
-        let engines: Vec<_> = lock(&self.desk.engines).values().cloned().collect();
+    fn load_packages(&self, builtin: Map<String, Value>, is_new: bool) -> Option<u64> {
+        let (change, engines) = self.desk.note_change(is_new);
         if engines.is_empty() {
             return None;
         }
-        // What of it is in the packages themselves an engine loads all the same.
-        self.hand_over_user_config(self.live_packages().skills, builtin).ok();
-        engines.iter().for_each(|engine| engine.load_packages(change));
+        let handed = self.hand_over_user_config(live_packages(&self.layout).skills, builtin);
+        engines.iter().for_each(|engine| self.have_loaded(engine, change, &handed));
         Some(change)
+    }
+
+    fn has_earlier_code(&self, instance: EngineInstanceId) -> bool {
+        lock(&self.running).get(&instance).is_some_and(|Running { known, .. }| {
+            self.desk.missed_by(known).is_some() || known.failed_to_load.load(Ordering::SeqCst)
+        })
+    }
+
+    fn waits_for_another(&self, instance: EngineInstanceId) -> bool {
+        let running = lock(&self.running);
+        running.get(&instance).is_some_and(|engine| engine.known.waits_for_another.load(Ordering::SeqCst))
     }
 
     fn folder_taken_back(&self) {
@@ -2137,18 +2456,130 @@ impl EngineActivatorPort for ManagedEngineActivator {
     }
 
     fn has_a_folder_taken_back(&self, instance: EngineInstanceId) -> bool {
-        lock(&self.running).get(&instance).is_some_and(|engine| self.keeps_a_folder(&engine.known))
+        self.known(instance).is_some_and(|engine| self.keeps_a_folder(&engine))
+    }
+
+    fn variable(&self, instance: EngineInstanceId, name: &str) -> Option<String> {
+        lock(&self.running).get(&instance)?.known.variables.get(OsStr::new(name))?.to_str().map(str::to_owned)
+    }
+
+    fn preinstalled_packages(&self) -> Option<PathBuf> {
+        let folder = self.config.install.entry.with_file_name(PREINSTALLED_PACKAGES);
+        folder.is_dir().then_some(folder)
+    }
+
+    fn runtimes(&self) -> Option<Arc<dyn RuntimesPort>> {
+        let resources = self.config.install.entry.parent()?;
+        Some(Arc::new(PinnedRuntimes::of(&self.files, resources, &self.layout)))
+    }
+
+    fn app_places(&self, instance: EngineInstanceId, connector: &str) -> AppPlaces {
+        let running = lock(&self.running);
+        running.get(&instance).map(|engine| engine.known.launches.app_places(connector)).unwrap_or_default()
+    }
+
+    fn app_state(&self, instance: EngineInstanceId, app: &NeededApp<'_>) -> Option<AppState> {
+        // It looks at all that runs, which nothing else waits for.
+        let known = lock(&self.running).get(&instance).map(|engine| Arc::clone(&engine.known))?;
+        known.launches.app_state(app, &|place| known.reaches(place))
+    }
+
+    fn contains(&self, instance: EngineInstanceId, folder: &str, connector: &str) -> bool {
+        lock(&self.running).get(&instance).is_some_and(|engine| engine.known.launches.contains(folder, connector))
     }
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod tests {
+pub(crate) mod tests {
     use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
-    use codepuppy_engine::sidecar_wire::{PermissionCache, PermissionOutcome};
+    use codepuppy_engine::sidecar_wire::{PermissionCache, PermissionOutcome, ReloadReport};
 
     use super::super::terminals::tests::sh;
     use super::*;
+
+    /// What answers the engines of a data root of its own at `root`, before the host took over.
+    fn desk(root: &Path) -> EngineDesk {
+        EngineDesk {
+            ownership: codepuppy_platform::claim_root(root).unwrap().unwrap(),
+            watcher: Mutex::default(),
+            answers: OnceLock::new(),
+            credentials: Arc::new(CredentialSources {
+                secrets: PathBuf::new(),
+                account: OnceLock::new(),
+                connectors: OnceLock::new(),
+            }),
+            diagnostics: OnceLock::new(),
+            engines: Mutex::default(),
+            changes: AtomicU64::default(),
+            code_changes: Mutex::default(),
+        }
+    }
+
+    /// An engine that starts.
+    fn engine(generation: EngineGeneration) -> KnownEngine {
+        let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new("/nowhere").unwrap() };
+        let files = Arc::new(PinnedFiles::new(PathBuf::new(), &resolve_data_layout(&layout).unwrap(), None));
+        let computer = ComputerDriver::new(DriverPlan::of(PathBuf::new(), PathBuf::new(), None), || false, None);
+        let reach = LocalReach::new(DockerPlan::at(Vec::new(), Box::new(|| false), PathBuf::new()));
+        KnownEngine {
+            generation,
+            account_epoch: AccountEpoch::new(0),
+            policy_account: AccountPartition::Anonymous,
+            taken_back: 0,
+            launches: Arc::new(Launches::new(files, None, PathBuf::new(), None, computer, reach)),
+            documents: None,
+            tool_policy: PathBuf::new(),
+            fence: Mutex::default(),
+            sessions: Mutex::default(),
+            work: Mutex::default(),
+            egress: None,
+            opened: Mutex::default(),
+            endpoint: None,
+            provider_keys: Sha256Digest::from_bytes([0; 32]),
+            handed: Mutex::new(Handed { last: Given { platform: None, table: None }, revision: 0, receipt: None }),
+            variables: Variables::new(),
+            packages: None,
+            running: OnceLock::new(),
+            recovering: AtomicBool::new(false),
+            loaded: AtomicU64::default(),
+            waits_for_another: AtomicBool::new(false),
+            failed_to_load: AtomicBool::new(false),
+            gone: AtomicBool::new(false),
+        }
+    }
+
+    /// An engine that runs for the host of `answers`, whose extension says what the test does.
+    pub(crate) struct ReportingEngine(EngineDesk);
+
+    impl ReportingEngine {
+        const GENERATION: EngineGeneration = EngineGeneration::new(1);
+
+        pub(crate) fn new(root: &Path, answers: SidecarAnswers) -> Self {
+            let root = prepare_engine_directory(root).unwrap();
+            let desk = desk(Path::new(root.as_str()));
+            desk.answers.set(answers).ok();
+            lock(&desk.engines).insert(Self::GENERATION, Arc::new(engine(Self::GENERATION)));
+            Self(desk)
+        }
+
+        /// The packages changed; it is asked to load them again.
+        pub(crate) fn is_asked(&self, is_new: bool) -> u64 {
+            self.0.note_change(is_new).0
+        }
+
+        pub(crate) fn reports(&self, change: u64, outcome: ReloadOutcome) {
+            let report = ReloadReport { request: EngineReload::Packages { change }, outcome };
+            let message = SidecarInbound::Reloaded(report);
+            self.0.receive(SidecarCall { generation: Self::GENERATION, message, reply: None });
+        }
+
+        /// It ended, and none has taken its place.
+        pub(crate) fn ends(&self) {
+            self.0.forget(Self::GENERATION);
+            self.0.tell_loaded();
+        }
+    }
 
     /// The folder `name` of `root`, made and by its real path.
     fn folder(root: &Path, name: &str) -> CanonicalDirectory {
@@ -2243,42 +2674,9 @@ mod tests {
     #[test]
     fn what_an_engine_measured_counts_only_while_the_host_knows_that_engine() {
         let root = folder(&own_executable().unwrap().with_extension("measured-steps"), "data");
-        let desk = EngineDesk {
-            ownership: codepuppy_platform::claim_root(Path::new(root.as_str())).unwrap().unwrap(),
-            watcher: Mutex::default(),
-            answers: OnceLock::new(),
-            credentials: Arc::new(CredentialSources {
-                secrets: PathBuf::new(),
-                account: OnceLock::new(),
-                connectors: OnceLock::new(),
-            }),
-            diagnostics: OnceLock::new(),
-            engines: Mutex::default(),
-            changes: AtomicU64::default(),
-        };
+        let desk = desk(Path::new(root.as_str()));
         let [known, other] = [1, 2].map(EngineGeneration::new);
-        let engine = KnownEngine {
-            generation: known,
-            account_epoch: AccountEpoch::new(0),
-            policy_account: AccountPartition::Anonymous,
-            taken_back: 0,
-            pinned: PinnedFiles::new(PathBuf::new(), PathBuf::new()),
-            tool_policy: PathBuf::new(),
-            fence: Mutex::default(),
-            sessions: Mutex::default(),
-            work: Mutex::default(),
-            egress: None,
-            opened: Mutex::default(),
-            endpoint: None,
-            provider_keys: Sha256Digest::from_bytes([0; 32]),
-            handed: Mutex::new(Handed { last: Given { platform: None, table: None }, revision: 0, receipt: None }),
-            packages: None,
-            running: OnceLock::new(),
-            recovering: AtomicBool::new(false),
-            loaded: AtomicU64::default(),
-            gone: AtomicBool::new(false),
-        };
-        lock(&desk.engines).insert(known, Arc::new(engine));
+        lock(&desk.engines).insert(known, Arc::new(engine(known)));
         let step = PermissionStep {
             request_id: 1,
             step_id: "msg_one".to_owned(),

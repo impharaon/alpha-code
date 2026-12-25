@@ -124,13 +124,20 @@ pub struct ExtensionRuntimeProjection {
 }
 
 impl ExtensionRuntimeProjection {
-    /// Packages the next engine generation loads: committed, enabled, unquarantined, trusted,
-    /// consented and authenticated. A `PendingReload` package is admitted so the reload can
-    /// pick up its committed content.
+    /// Packages the next engine generation loads: committed, enabled, unquarantined, trusted and
+    /// consented. A `PendingReload` package is admitted so the reload can pick up its committed content, and one
+    /// that waits for a sign-in or a key too: only the connector that waits for it does not run.
     pub fn runtime_packages(&self) -> Vec<&InstalledPackage> {
         self.packages
             .iter()
-            .filter(|row| matches!(row.state, PackageRuntimeState::Active | PackageRuntimeState::PendingReload))
+            .filter(|row| match row.state {
+                PackageRuntimeState::Active | PackageRuntimeState::PendingReload | PackageRuntimeState::NeedsAuth => {
+                    true
+                }
+                PackageRuntimeState::Disabled
+                | PackageRuntimeState::NeedsConsent
+                | PackageRuntimeState::Quarantined(_) => false,
+            })
             .map(|row| &row.package)
             .collect()
     }

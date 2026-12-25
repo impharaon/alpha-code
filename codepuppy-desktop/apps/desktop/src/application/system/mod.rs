@@ -7,18 +7,29 @@ use std::sync::Arc;
 
 use codepuppy_contracts::system::SystemFailure;
 use codepuppy_platform::system::app_update::AppUpdatePort;
+use codepuppy_platform::system::command_line::CommandLinePort;
 use codepuppy_platform::system::files::SystemFilesPort;
+use codepuppy_platform::system::relaunch::RelaunchPort;
 
+use self::command_line::CommandLine;
 use super::pages::Place;
+use super::receipts::{Job, Settle};
 use super::use_cases::WindowPart;
 use super::*;
-use crate::shell::Placed;
+use crate::shell::{Placed, SystemAsk};
 
+pub mod alerts;
 pub(crate) mod broken;
+pub mod chats;
+pub mod command_line;
 pub mod diagnosis;
 mod news;
+mod papers;
+mod sleep;
 pub mod updates;
 
+use self::alerts::Alerts;
+use self::chats::Chats;
 use self::diagnosis::{Diagnosis, Logs};
 use self::news::News;
 use self::updates::Updates;
@@ -34,19 +45,42 @@ pub struct SystemPorts {
     /// Replaces the application by a newer release; `None` in a development build, which is not replaced.
     pub updates: Option<Arc<dyn AppUpdatePort>>,
     pub logs: Option<Logs>,
+    pub chats: Option<Chats>,
+    pub relaunch: Option<Arc<dyn RelaunchPort>>,
+    /// The licences of what is in the application, where it carries them.
+    pub licences: Option<PathBuf>,
+    /// The command in a terminal, on a system that has one.
+    pub command_line: Option<Arc<dyn CommandLinePort>>,
 }
 
 impl Default for SystemPorts {
     fn default() -> Self {
-        Self { version: env!("CARGO_PKG_VERSION").to_owned(), changelog: "", updates: None, logs: None }
+        let version = env!("CARGO_PKG_VERSION").to_owned();
+        Self {
+            version,
+            changelog: "",
+            updates: None,
+            logs: None,
+            chats: None,
+            relaunch: None,
+            licences: None,
+            command_line: None,
+        }
     }
 }
 
 /// What the host keeps of it.
 pub(super) struct SystemScope {
     updates: Updates,
+    alerts: Alerts,
     news: News,
     diagnosis: Diagnosis,
+    chats: Option<Chats>,
+    relaunch: Option<Arc<dyn RelaunchPort>>,
+    licences: Option<PathBuf>,
+    command_line: CommandLine,
+    /// Opens and shows files.
+    files: Option<Arc<dyn SystemFilesPort>>,
 }
 
 impl SystemScope {
@@ -72,8 +106,14 @@ pub(crate) struct SystemWindow {
     listens: bool,
     /// What is new in this release is open to read.
     reads_news: bool,
+    /// So is what this application is.
+    reads_about: bool,
     /// The pages that failed, by their place and the page the window showed.
     broken: Vec<(Place, Surface)>,
+    /// Nothing else on the screen is in front of it.
+    is_in_front: bool,
+    /// The chats it showed or began, also those it left again.
+    chats: BTreeSet<SessionId>,
 }
 
 impl SystemWindow {
@@ -85,18 +125,37 @@ impl SystemWindow {
     pub(crate) const fn reads_news(&self) -> bool {
         self.reads_news
     }
+
+    pub(crate) const fn reads_about(&self) -> bool {
+        self.reads_about
+    }
 }
 
 impl WindowPart for SystemWindow {
-    fn take_back(&mut self, left: Self, _: bool) {
-        *self = left;
+    fn forget(&mut self) -> Self {
+        // No clear changes what is in front.
+        let kept = Self { is_in_front: self.is_in_front, ..Self::default() };
+        std::mem::replace(self, kept)
+    }
+
+    fn take_back(&mut self, mut left: Self, _: bool) {
+        left.chats.append(&mut self.chats);
+        *self = Self { is_in_front: self.is_in_front, ..left };
     }
 }
 
 /// What ended on a lane and goes on at the host.
 pub(super) enum SystemEffect {
-    /// The release that is ready is put in place as soon as the application has quit.
+    /// What waits for the end of the application goes on then: a release that is ready, or a new start.
     Quit,
+    /// The user of the window wants the newest release put in place, which is not on the disk.
+    InstallNewest(WindowId),
+    /// The window asks the user something with a dialog of the system.
+    Ask(WindowId, SystemAsk),
+    /// The window says that this went well.
+    Done(WindowId, Message),
+    /// The chats were copied to this file.
+    BackedUp(PathBuf),
 }
 
 impl SystemScope {
@@ -106,11 +165,17 @@ impl SystemScope {
         files: Option<Arc<dyn SystemFilesPort>>,
         app_state: AppStateFileStore,
     ) -> Self {
-        let SystemPorts { version, changelog, updates, logs } = ports;
+        let SystemPorts { version, changelog, updates, logs, chats, relaunch, licences, command_line } = ports;
         Self {
             updates: Updates::new(updates),
+            alerts: Alerts::default(),
             news: News::new(version, changelog, app_state),
-            diagnosis: Diagnosis::new(logs, files),
+            diagnosis: Diagnosis::new(logs),
+            chats,
+            relaunch,
+            licences,
+            command_line: CommandLine::new(command_line),
+            files,
         }
     }
 }
@@ -119,6 +184,10 @@ impl HostCore {
     pub(super) fn system_effect(&mut self, effect: SystemEffect) -> Result<(), HostError> {
         match effect {
             SystemEffect::Quit => self.quit(),
+            SystemEffect::InstallNewest(window) => self.look_and_install(window),
+            SystemEffect::Ask(window, ask) => self.windows.ask_system(window, ask),
+            SystemEffect::Done(window, what) => self.say_done(window, what),
+            SystemEffect::BackedUp(copy) => self.chats_backed_up(&copy),
         }
         Ok(())
     }
@@ -132,15 +201,38 @@ impl HostCore {
     ) -> Result<(), HostError> {
         match wanted {
             Placed::Logs => self.logs_placed(window, place),
+            Placed::Chats => self.chats_placed(window, place),
         }
+    }
+
+    /// The application quits and opens again. What it works on ends with it, as with any other end.
+    pub(super) fn relaunch(&mut self, window: WindowId) -> Result<(), HostError> {
+        const NOT_OPENED: HostError = HostError::OperationRefused(Message::RelaunchFailed);
+        let again = self.system.relaunch.clone().ok_or(NOT_OPENED)?;
+        let arrange = move || -> Settle<SystemScope> {
+            let arranged = again.once_ended();
+            Box::new(move |_, _, effects| match arranged {
+                Ok(()) => {
+                    effects.settle(SystemEffect::Quit);
+                    None
+                }
+                Err(_) => Some(NOT_OPENED),
+            })
+        };
+        Ok(self.submit(Job::on(LaneName::Files, arrange).asked_in(window).within(&[]))?)
     }
 
     /// Has the application quit, as its menu does.
     fn quit(&mut self) {
         if let Some(window) = self.windows.ids().last() {
-            self.windows.ask_system(*window, crate::shell::SystemAsk::Quit);
+            self.windows.ask_system(*window, SystemAsk::Quit);
         }
     }
+}
+
+/// The time `iso` says in the name of a file.
+fn stamp(iso: &str) -> String {
+    iso.split('.').next().unwrap_or(iso).replace(['-', ':'], "")
 }
 
 impl DesktopHost {

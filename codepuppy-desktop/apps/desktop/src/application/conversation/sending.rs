@@ -21,7 +21,7 @@ use super::*;
 use crate::application::engine_events::EngineEffect;
 use crate::application::models::DISCOVERY;
 use crate::application::receipts::nothing;
-use crate::composition::engine::{EngineAnswer, EnginePoll, StartingEngine};
+use crate::composition::engine::{CONVERSATION_SEND, EngineAnswer, EnginePoll, StartingEngine};
 use crate::composition::managed_engine::{MissingEngine, chats_were_not_copied, predecessor_may_run};
 use crate::runtime::AcquireError;
 
@@ -180,6 +180,7 @@ impl HostCore {
             self.kernel.redraw();
             self.conversation.waiting.iter_mut().for_each(|send| send.prepared.follow(&started));
             let StartedChat { slot, session } = started;
+            self.chat_is_in(slot.window, &session);
             self.own::<ConversationScope>().chat_became(slot.clone(), session.clone());
             if self.draft_key(slot.window).as_ref() == Some(&slot) {
                 self.chat_becomes(slot.window, Some(session));
@@ -196,6 +197,7 @@ impl HostCore {
         let waiting = waiting.iter_mut().filter(|send| send.key() == &slot);
         let unsent = waiting.filter_map(|send| session.leave_unsent_chat(&mut send.prepared)).last();
         if let Some(session) = self.conversation.session.leave_unanswered_chat(&slot).or(unsent) {
+            self.chat_is_in(window, &session);
             self.own::<ConversationScope>().chat_became(slot, session);
         }
     }
@@ -435,7 +437,7 @@ impl HostCore {
                 });
             };
             self.retire_outdated_engine();
-            let demand = EngineDemand::user("conversation.send");
+            let demand = EngineDemand::user(CONVERSATION_SEND);
             // Before it is known what the message goes out on, the engine is asked for that first.
             let demand = if send.is_decided { demand } else { EngineDemand { subject: demand.subject, ..DISCOVERY } };
             match engine.request(LeaseOwner::Window { id: send.window }, demand) {

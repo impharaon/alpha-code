@@ -45,7 +45,7 @@ impl ReadFailure {
                 CloudFailure::Unauthorized => return Self::SignInOver,
                 CloudFailure::InvalidRequest { code: Some(code) } => return Self::Refused(code),
                 CloudFailure::InvalidRequest { code: None } => "http-4xx",
-                CloudFailure::PaymentRequired => "http-402",
+                CloudFailure::PaymentRequired { .. } => "http-402",
                 CloudFailure::Forbidden => "http-403",
                 CloudFailure::NotFound => "http-404",
                 CloudFailure::Conflict => "http-409",
@@ -278,6 +278,9 @@ impl HostCore {
 impl DesktopHost {
     /// The user comes back to a window.
     pub(crate) fn window_focused(&self) {
-        self.core.borrow_mut().account_seen_again();
+        let mut core = self.core.borrow_mut();
+        core.account_seen_again();
+        // They may have edited its document in another application.
+        core.observe_capability();
     }
 }

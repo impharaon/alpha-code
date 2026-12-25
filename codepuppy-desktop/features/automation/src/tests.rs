@@ -44,7 +44,7 @@ fn settings() -> SettingsView {
 fn run(value: &str, status: Status, word: Message) -> RunView {
     let is_running = status == Status::Running;
     RunView {
-        run: RunRef::Here(run_id(value)),
+        run: Some(RunRef::Here(run_id(value))),
         started: String::from("今天 09:00"),
         time: String::from("02:14"),
         result: String::from("合并了三个请求"),
@@ -52,6 +52,7 @@ fn run(value: &str, status: Status, word: Message) -> RunView {
         is_running,
         has_result: status == Status::Success,
         has_chat: !is_running,
+        fetches: None,
         standing: Standing { status, word },
     }
 }
@@ -199,7 +200,7 @@ fn every_state_is_well_formed_and_has_words_in_both_languages() {
                 rows: [Row::When, Row::Place, Row::Name, Row::Prompt].map(failed).to_vec(),
                 ..if tab == DetailTab::Runs { cloud.clone() } else { settings() }
             };
-            let remark = Some(Remark { tone: Tone::Warning, words: Message::AutomationWakesRefused });
+            let remark = Some(Remark { tone: Tone::Warning, words: Message::AutomationWakesRefused.into() });
             let job = CloudJobView {
                 words: String::from("job_1 · 3/5"),
                 standing: Some(Standing { status: Status::Running, word: Message::AutomationRunRunning }),
@@ -271,8 +272,9 @@ fn a_run_of_the_table_offers_what_can_be_done_with_it() {
     shown.runs.rows.insert(0, run("run_3", Status::Running, Message::AutomationRunRunning));
     shown.state = goes_on("run_3", "运行中 00:04");
     let cloud = RunView {
-        run: RunRef::InCloud(CloudJobId::new("job_1").unwrap()),
+        run: Some(RunRef::InCloud(CloudJobId::new("job_1").unwrap())),
         has_chat: false,
+        fetches: Some(false),
         ..run("run_0", Status::Success, Message::AutomationRunSucceeded)
     };
     shown.runs.rows.push(cloud);
@@ -289,8 +291,10 @@ fn a_run_of_the_table_offers_what_can_be_done_with_it() {
     assert_eq!(pressed(&props, "automation/result#1"), [FeatureAction::ShowResult(RunRef::Here(run_id("run_2")))]);
     let made = RunRef::InCloud(CloudJobId::new("job_1").unwrap());
     assert_eq!(pressed(&props, "automation/result#3"), [FeatureAction::ShowResult(made)]);
+    assert_eq!(pressed(&props, "automation/fetch#3"), [FeatureAction::FetchFiles]);
     let rt = runtime(view(&props));
     assert!(rt.find("automation/result#0").is_none() && rt.find("automation/result#2").is_none());
+    assert!(rt.find("automation/fetch#1").is_none());
     assert_eq!(from_menu(1, 2), [], "one run at a time");
 
     // The list that stayed open is that of the next page too.

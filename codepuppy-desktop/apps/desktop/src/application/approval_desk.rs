@@ -48,6 +48,7 @@ use codepuppy_permissions::rules::{ExecutionContext, RuleEffect, SavedAt, persis
 use codepuppy_permissions::{
     Command as PermissionsCommand, DecisionState, DomainError as PermissionsError, PermissionsService, RequestKind,
 };
+use codepuppy_platform::package_managers::{Destination, may_write};
 use codepuppy_platform::proxy::{
     DialScope, EgressDecision, EgressDecisionPort, EgressDenyReason, EgressDialer, EgressHost, EgressProxyHost,
     EgressRequestContext, EgressServerLimits, EgressTarget, LoopbackEgressServer, ProxyFence,
@@ -102,6 +103,8 @@ pub struct PendingApproval {
     pub fence: EpochFence,
     /// The workspace the request came from; `None` when nothing names a single one.
     pub origin: Option<ApprovalOrigin>,
+    /// Where what it installs goes. Allowing it opens these folders for this one command.
+    pub installs: Vec<Destination>,
     pub asker: ApprovalAsker,
     /// The user allowed this very call for good, in the project it came from.
     pub remembered: bool,
@@ -371,6 +374,7 @@ impl ApprovalDesk {
             fingerprint,
             fence,
             origin: None,
+            installs: Vec::new(),
             asker: ApprovalAsker::Engine,
             remembered: false,
         });
@@ -421,6 +425,7 @@ impl ApprovalDesk {
                     fingerprint,
                     fence: fence.clone(),
                     origin: None,
+                    installs: Vec::new(),
                     asker: ApprovalAsker::Egress,
                     remembered: false,
                 });
@@ -453,6 +458,13 @@ impl ApprovalDesk {
     pub fn bind_origin(&mut self, request: &ApprovalRequestId, origin: Option<ApprovalOrigin>) {
         if let Some(pending) = self.pending.iter_mut().find(|pending| &pending.request == request) {
             pending.origin = origin;
+        }
+    }
+
+    /// Records where what the pending `request` installs goes.
+    pub fn bind_installs(&mut self, request: &ApprovalRequestId, installs: Vec<Destination>) {
+        if let Some(pending) = self.pending.iter_mut().find(|pending| &pending.request == request) {
+            pending.installs = installs;
         }
     }
 
@@ -871,9 +883,27 @@ pub struct WriteFence {
 }
 
 impl WriteFence {
+    /// Whether everything of `place` is open.
+    pub fn opens(&self, place: &OpenPlace) -> bool {
+        let lies_in = |folder: &str| Path::new(place.path()).starts_with(folder);
+        let is_open = |free: &OpenPlace| matches!(free, OpenPlace::Folder(folder) if lies_in(folder)) || free == place;
+        self.writable.iter().any(|folder| lies_in(folder.as_str())) || self.free.iter().any(is_open)
+    }
+
     /// Whether `real` is one of the places nobody is asked about.
     fn is_free(&self, real: &str) -> bool {
         self.free.iter().any(|place| place.holds(real))
+    }
+
+    /// Whether what runs in it may have a part in what is at `place`: it writes there, in it, or at a folder above
+    /// it, which can be exchanged for another then. So it is with a place that cannot be told, too.
+    pub fn reaches(&self, place: &Path) -> bool {
+        // What is there may be a link, which counts as itself here.
+        let folder = place.parent().and_then(Path::to_str).and_then(planned_path);
+        let Some((folder, name)) = folder.zip(place.file_name().and_then(|name| name.to_str())) else { return true };
+        let real = format!("{}/{name}", folder.trim_end_matches('/'));
+        let roots = self.writable.iter().map(|root| OpenPlace::Folder(root.as_str().to_owned()));
+        roots.chain(self.free.iter().cloned()).any(|place| place.reaches(&real))
     }
 }
 
@@ -946,8 +976,11 @@ impl SidecarWrites {
                     WriteStanding::Protected => WriteScopeOutcome::Protected,
                     _ if fence.is_free(&real) => WriteScopeOutcome::Fixed,
                     WriteStanding::Writable => WriteScopeOutcome::Writable,
-                    // The card opens the folder. One that holds a protected location opens without it.
-                    WriteStanding::AroundProtected | WriteStanding::Outside if protected.may_open(directory) => {
+                    // The card opens the folder. One that holds a protected location opens without it. Where the user may
+                    // not write themselves nothing is opened by their word.
+                    WriteStanding::AroundProtected | WriteStanding::Outside
+                        if protected.may_open(directory) && may_write(Path::new(directory)) =>
+                    {
                         WriteScopeOutcome::NeedsApproval
                     }
                     WriteStanding::AroundProtected | WriteStanding::Outside => WriteScopeOutcome::Ineligible,

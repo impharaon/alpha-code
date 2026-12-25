@@ -8,7 +8,7 @@ use feature_customization::{CustomizationChannel, ItemRef};
 
 use super::*;
 use crate::application::extensions_host::PackageView;
-use crate::bindings::customization::{is_here, name_of, status};
+use crate::bindings::customization::{is_here, name_of, status_of};
 
 /// Key of the button that reads the installed packages again.
 pub const REREAD_KEY: &str = "app/packages-reread";
@@ -98,7 +98,7 @@ fn row(sidebar: &mut Sidebar, name: &str, view: &PackageView) -> SideRow {
     let item = ItemRef { id: key.id.clone(), scope: key.scope.clone() };
     let brand = BrandName::of(name).or_else(|| BrandName::of(key.id.as_str()));
     let mark = brand.map_or(SideMark::Icon(IconName::Package), SideMark::Brand);
-    let (word, state) = status(view.state, view.awaits_project_trust).word(view.needs_key());
+    let (word, state) = status_of(view).word(view.needs_key());
     let state = match state {
         // Nothing to say but that it works.
         Status::Success => SideMark::Dot(state, says(word)),

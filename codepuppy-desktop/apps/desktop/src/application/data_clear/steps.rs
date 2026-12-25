@@ -17,7 +17,7 @@ use crate::application::*;
 use crate::composition::PackagesLedger;
 use crate::composition::engine::EngineDemand;
 use crate::composition::managed_engine::end_engines_left_behind;
-use crate::runtime::ResourceKind;
+use crate::runtime::{ResourceKind, Shut};
 
 /// What still runs as a clear begins and could write to the data root.
 #[derive(Default)]
@@ -104,17 +104,14 @@ pub(super) fn forget_account(account: &AccountService, level: ClearLevel) -> boo
 
 impl Wipe {
     /// Ends what was started since, forgets the credentials of the account and, for a data clear, empties
-    /// `root`; a clear of nothing else takes those of the connectors with them. Whoever signed in beside an
-    /// earlier wipe of this clear is forgotten with the rest. Nothing goes while something still runs, and
-    /// nothing is written behind `writes` before this is over.
+    /// `root`; a clear of nothing else takes those of the connectors and of the wallet pages with them. Whoever
+    /// signed in beside an earlier wipe of this clear is forgotten with the rest. Nothing goes while something
+    /// still runs, and nothing is written behind `writes` before this is over.
     pub(super) fn run(self, root: &ClearedRoot, writes: &WriteGate) -> ClearReceipt {
         std::thread::sleep(self.pause);
         let is_data = self.level == ClearLevel::Data;
-        // An engine starts for whoever is signed in, so before that account goes, and while the gate is open:
-        // it may wait for what goes through there.
-        let signed_out = if is_data { None } else { root.sign_out_of_connectors(self.running.engine.as_deref()) };
-        let until = if signed_out.is_some() { Instant::now() + CLEAR_WITHIN } else { self.until };
-        let alone = writes.shut(until);
+        let (signed_out, until, alone) =
+            if is_data { (None, self.until, writes.shut(self.until)) } else { self.sign_out(root, writes) };
         let runs = if alone.is_none() {
             Some(ClearSubsystem::BackgroundWriters)
         } else {
@@ -123,7 +120,8 @@ impl Wipe {
         if let Some(subsystem) = runs {
             let ended = if signed_out.is_some() {
                 let extensions = root.look();
-                StepEnded::Forgotten(Box::new(Forgotten { account: false, connectors: false, extensions }))
+                let kept = Forgotten { account: false, connectors: false, wallets: false, extensions };
+                StepEnded::Forgotten(Box::new(kept))
             } else {
                 StepEnded::Kept { subsystem, domains: self.again.then(|| root.read()) }
             };
@@ -139,10 +137,45 @@ impl Wipe {
             leave => StepEnded::Forgotten(Box::new(Forgotten {
                 account: credentials_gone,
                 connectors: leave.is_some_and(|leave| root.forget_keys(leave)) && signed_out.unwrap_or(true),
+                wallets: root.forget_wallets(),
                 extensions: root.look(),
             })),
         };
         ClearReceipt { ticket: self.ticket, ended }
+    }
+
+    /// Has the engine remove the sign-ins of the connectors and lets nobody write behind that: whether none is left
+    /// ([`ClearedRoot::sign_out_of_connectors`]), how long the rest has, and nobody else when nobody writes any more.
+    /// The user can still ask for another sign-in meanwhile, which the engine may keep after it answered; then all of
+    /// it is done again, and what is not over in time counts as left.
+    fn sign_out<'gate>(
+        &self,
+        root: &ClearedRoot,
+        writes: &'gate WriteGate,
+    ) -> (Option<bool>, Instant, Option<Shut<'gate>>) {
+        let (last_try, mut until, mut is_gone) = (Instant::now() + CLEAR_WITHIN, self.until, None);
+        loop {
+            let turn = root.end_sign_in();
+            // It may be answered as it ends, so it is over before the engine is asked what it keeps.
+            if writes.shut(until).is_none() {
+                return (is_gone, until, None);
+            }
+            // An engine starts for whoever is signed in, so before that account goes, and while the gate is open: it
+            // may wait for what goes through there.
+            is_gone = root.sign_out_of_connectors(self.running.engine.as_deref());
+            if is_gone.is_some() {
+                until = Instant::now() + CLEAR_WITHIN;
+            }
+            root.end_sign_in();
+            let alone = writes.shut(until);
+            let is_last = root.end_sign_in() <= turn + 2;
+            if is_last || alone.is_none() {
+                return (is_gone, until, alone);
+            }
+            if Instant::now() >= last_try {
+                return (Some(false), until, alone);
+            }
+        }
     }
 }
 
@@ -152,6 +185,8 @@ pub(super) struct Forgotten {
     pub(super) account: bool,
     /// The keys and the sign-ins of the connectors did.
     pub(super) connectors: bool,
+    /// What the pages of the wallet stored with the system did.
+    pub(super) wallets: bool,
     /// The installed packages as they are now.
     pub(super) extensions: ExtensionsLook,
 }
@@ -159,10 +194,13 @@ pub(super) struct Forgotten {
 impl Forgotten {
     /// What a window says is still there, if anything is.
     pub(super) const fn stays(&self) -> Option<Message> {
-        match (self.account, self.connectors) {
-            (true, true) => None,
-            (true, false) => Some(Message::SettingsClearConnectorsStay),
-            (false, _) => Some(Message::SettingsClearIncomplete),
+        match (self.account, self.connectors, self.wallets) {
+            (true, true, true) => None,
+            (true, false, true) => Some(Message::SettingsClearConnectorsStay),
+            (true, true, false) => Some(Message::SettingsClearWalletStays),
+            (true, false, false) => Some(Message::SettingsClearConnectorsAndWalletStay),
+            (false, _, true) => Some(Message::SettingsClearCredentialsStay),
+            (false, _, false) => Some(Message::SettingsClearCredentialsAndWalletStay),
         }
     }
 }
@@ -225,6 +263,12 @@ impl ClearedRoot {
         Some(matches!(forgotten, Some(Ok(true))))
     }
 
+    /// Ends the sign-in with the service of a connector that waits for the user, as cancelled. Returns its number:
+    /// the user asked for none in between when the next one follows it.
+    fn end_sign_in(&self) -> u64 {
+        self.extensions().end_sign_in()
+    }
+
     /// Removes the keys of the installed packages, and what the ledger knows of the sign-ins of their connectors.
     /// Whether all of it went.
     pub(super) fn forget_keys(&self, authorization: &WipeAuthorization) -> bool {
@@ -255,8 +299,8 @@ impl ClearedRoot {
     }
 
     /// Ends the wallet of whoever was signed in and has what its pages stored with the system removed, which the
-    /// data root still names. Whether nothing is left.
-    fn forget_wallets(&self) -> bool {
+    /// data root still names. Whether nothing is left. The account was forgotten before.
+    pub(super) fn forget_wallets(&self) -> bool {
         let Some(sink) = &self.web_surfaces else { return true };
         if let Some(epoch) = self.account.as_ref().map(|account| account.snapshot().epoch) {
             sink.account_epoch_changed(epoch, WalletOwner::Nobody);

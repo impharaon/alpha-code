@@ -173,7 +173,8 @@ impl DesktopHost {
             && !state.links_ready
         {
             state.links_ready = true;
-            state.opening.extend(core.links.mark_ready(window).into_iter().map(Opening::Link));
+            let links = core.links.mark_ready(window).into_iter();
+            state.opening.extend(links.map(|route| Opening::Link { route, by_user: false }));
             core.open_waiting(window);
             core.observe_home(window);
         }

@@ -8,28 +8,27 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
-use std::sync::{PoisonError, RwLock, mpsc};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::sync::{PoisonError, RwLock};
+use std::time::Duration;
 
 use codepuppy_contracts::primitives::Redacted;
 use serde::{Deserialize, Serialize};
 
 use crate::fence::SANDBOX_EXEC;
-use crate::process::{ManagedChild, ProcessSpec};
+use crate::process::ProcessSpec;
 use crate::proxy::proxy_variables;
-use crate::subprocess::{ToolRun, run};
+use crate::subprocess::{Silent, ToolRun, printed_by, run};
 use crate::{HostTarget, host_target};
 
 /// How long it may take to say it once.
 const ANSWER: Duration = Duration::from_secs(5);
-/// How long the rest of what it said is waited for once it has ended: a program it left running may hold the
-/// pipe for good.
-const REST: Duration = Duration::from_millis(200);
 /// More than the system lets a program export.
 const ANSWER_BYTES: usize = 1024 * 1024;
+/// What the files of a shell may do that is only asked where it finds its programs: they write nothing and reach
+/// nobody.
+const WRITES_NOTHING: &str =
+    "(version 1)(allow default)(deny network*)(deny file-write*)(allow file-write* (subpath \"/dev\"))";
 /// Where every program of the system is. The files of the shell add the rest.
 const PATH_OF_THE_SYSTEM: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 /// What a shell of a terminal has before it reads its files. Nothing else is told to it: it would say it again,
@@ -58,6 +57,12 @@ static OF_THE_USER: RwLock<ShellExports> = RwLock::new(ShellExports(BTreeMap::ne
 pub fn user_variable(name: &str) -> Option<OsString> {
     let exported = OF_THE_USER.read().unwrap_or_else(PoisonError::into_inner).0.get(name).map(OsString::from);
     exported.or_else(|| std::env::var_os(name))
+}
+
+/// The folders a new terminal of the user whose home is `home` looks for programs in, as their shell says it now;
+/// `None` when it adds none to those of the system or does not say. Used on a lane.
+pub fn search_path(home: &Path) -> Option<String> {
+    LoginShell::of_the_user(home)?.search_path()
 }
 
 /// Whether the files of a shell have no say about `name`: where this application and the engine keep what is
@@ -172,6 +177,10 @@ impl LoginShell {
         &self.program
     }
 
+    fn search_path(self) -> Option<String> {
+        self.fenced(WRITES_NOTHING, None).ask(|| true)?.0.remove("PATH")
+    }
+
     /// What it exports: as the shell of a terminal that reads all of its files, or else as one that reads those
     /// of a login alone. `None` when it does not say so in time, and as soon as `is_waited_for` says no more.
     pub fn ask(&self, is_waited_for: impl Fn() -> bool) -> Option<ShellExports> {
@@ -193,51 +202,12 @@ impl LoginShell {
             None => ProcessSpec::new(&self.program, &self.home),
         };
         let spec = self.given.iter().fold(spec, |spec, (name, value)| spec.env(name, value));
-        let Ok(mut child) = ManagedChild::spawn(&spec.arg(mode).arg("-c").arg("env -0")) else { return Said::Nothing };
-        let deadline = Instant::now() + self.limit;
-        drop(child.take_stdin());
-        // What it complains about is read so that it never waits for that, and kept nowhere.
-        let complaints = child.take_stderr().map(|pipe| follow(pipe, usize::MAX));
-        let Some(printed) = child.take_stdout().map(|pipe| follow(pipe, ANSWER_BYTES)) else { return Said::Nothing };
-        drop(complaints);
-        let status = loop {
-            match child.try_status() {
-                Ok(Some(status)) => break status,
-                Ok(None) if is_waited_for() && Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
-                Ok(None) => {
-                    child.stop(Duration::ZERO);
-                    return Said::TooLate;
-                }
-                Err(_) => return Said::Nothing,
-            }
-        };
-        let mut said = Vec::new();
-        while let Ok(part) = printed.recv_timeout(REST) {
-            said.extend(part);
+        match printed_by(&spec.arg(mode).arg("-c").arg("env -0"), self.limit, ANSWER_BYTES, is_waited_for) {
+            Ok(said) if said.contains(&0) => Said::Exports(ShellExports::of(&said, &self.given)),
+            Ok(_) | Err(Silent::Failed) => Said::Nothing,
+            Err(Silent::TooLate) => Said::TooLate,
         }
-        let exports = ShellExports::of(&said, &self.given);
-        if status.success() && said.contains(&0) { Said::Exports(exports) } else { Said::Nothing }
     }
-}
-
-/// Reads `pipe` on a thread of its own up to its end, or until it told more than `cap` bytes.
-fn follow(mut pipe: impl Read + Send + 'static, cap: usize) -> mpsc::Receiver<Vec<u8>> {
-    let (tell, told) = mpsc::channel();
-    thread::spawn(move || {
-        let (mut chunk, mut left) = ([0_u8; 16 * 1024], cap);
-        loop {
-            match pipe.read(&mut chunk) {
-                Ok(read) if read > 0 && read <= left => {
-                    left -= read;
-                    // Nobody listens to what it complains about.
-                    tell.send(chunk[..read].to_vec()).ok();
-                }
-                Err(error) if error.kind() == ErrorKind::Interrupted => {}
-                _ => return,
-            }
-        }
-    });
-    told
 }
 
 /// The shell the system has on record for this user.
@@ -263,6 +233,7 @@ mod tests {
     use std::fs::{Permissions, create_dir_all, read_to_string, set_permissions, write};
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::Instant;
 
     use super::*;
 
@@ -327,6 +298,18 @@ mod tests {
             }
             assert!(!format!("{exports:?} {shell:?}").contains("de_DE"));
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn where_a_terminal_finds_its_programs_is_asked_and_nothing_is_written() {
+        let home = Home::new();
+        let text = "echo hello; echo x >\"$HOME/written\"\nexport PATH=\"$HOME/.local/bin:$PATH\"\n";
+        write(home.0.join(".zshrc"), text).unwrap();
+        let said = home.shell("/bin/zsh", &[]).search_path().unwrap();
+        assert!(said.starts_with(&format!("{}/.local/bin:", home.0.display())), "{said}");
+        assert!(!home.0.join("written").exists(), "a file was written");
+        assert_eq!(home.made("exit 1").search_path(), None);
     }
 
     #[test]

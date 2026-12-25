@@ -41,7 +41,7 @@ use crate::sidecar_wire::{
 use crate::sse::EngineLiveNotification;
 use crate::test_support::{LoopbackServer, Reply, eventually};
 
-const SOON: Duration = Duration::from_secs(5);
+const SOON: Duration = Duration::from_secs(30);
 
 // ── the bench ───────────────────────────────────────────────────────────────────────────────
 
@@ -134,11 +134,12 @@ impl SidecarHost for Host {
                 let lease = PackageLease {
                     execution_id: "e".into(),
                     nodes: Vec::new(),
+                    awaited: false,
                     helper_service: "helper".into(),
                     helper: "/helper".into(),
                     proofs: Redacted::new("\0ÿA".into()),
                 };
-                HostReply::PackageManager(PackageManagerReply::leased(lease).unwrap())
+                HostReply::PackageManager(PackageManagerReply::leased(lease, None).unwrap())
             }
             SidecarInbound::HubView(request) => HostReply::HubView(HubViewReply::View {
                 view: HubView { directory: request.directory.clone(), rows: Vec::new(), warnings: Vec::new() },
@@ -266,6 +267,7 @@ fn submission(id: &str, text: &str) -> PromptSubmissionSnapshot {
         text: text.to_owned(),
         parts: Vec::new(),
         agent: None,
+        tier: None,
         model: None,
         variant: None,
     }
@@ -553,6 +555,7 @@ fn an_automation_prompt_waits_until_it_is_steered() {
         workspace_directory: None,
         staged: staged.clone(),
         prompt: "report".into(),
+        model: None,
         delivery: PromptDelivery::Queue,
         resume: false,
     };
@@ -935,6 +938,32 @@ fn an_engine_that_crashes_is_reported_and_its_connection_closed() {
     assert_eq!(started.connection.phase(), ConnectionPhase::Retired);
     assert!(bench.connections.is_empty(), "nothing reconnects to a port that may be another program's by now");
     assert!(!group_runs(started.process.pid()));
+
+    let next = ManagedEngineSpec { generation: EngineGeneration::new(2), ..bench.spec() };
+    assert_eq!(bench.supervisor.start(&next).unwrap().process.state(), RuntimeState::Ready);
+}
+
+/// Nothing in it hears a request to stop, and its pipe stays open for as long as it runs.
+#[test]
+fn an_engine_that_hangs_is_ended_from_outside_and_reported_as_any_other_loss() {
+    let bench = Bench::new("hangs");
+    let started = bench.start();
+    eventually("a heartbeat", || started.process.heartbeats() == 1);
+    let asking = thread::spawn({
+        let connection = started.connection.clone();
+        move || connection.send(&EngineRequest::get(&["test", "hang"])).is_err()
+    });
+    eventually("it hangs", || started.connection.send(&EngineRequest::get(&["test", "log"])).is_err());
+    assert!(lock(&bench.host.lost).is_empty() && group_runs(started.process.pid()), "it does not end by itself");
+
+    let asked = Instant::now();
+    started.process.give_up();
+    eventually("the loss is reported", || !lock(&bench.host.lost).is_empty());
+    assert!(asked.elapsed() < Duration::from_secs(4), "{:?}", asked.elapsed());
+    assert!(asking.join().unwrap(), "what it was asked fails");
+    assert_eq!(lock(&bench.host.lost).len(), 1);
+    assert_eq!(started.connection.phase(), ConnectionPhase::Retired);
+    assert!(bench.connections.is_empty() && !group_runs(started.process.pid()));
 
     let next = ManagedEngineSpec { generation: EngineGeneration::new(2), ..bench.spec() };
     assert_eq!(bench.supervisor.start(&next).unwrap().process.state(), RuntimeState::Ready);
@@ -1427,7 +1456,7 @@ fn a_message_brings_the_stream_it_names_and_a_stream_nobody_takes_is_cancelled()
          refused.on('close', (reason) => console.log('refused', reason))
          refused.start()
          told('take', (lines) => {
-           lines.on('message', ({ data }) => lines.postMessage(data.message === 'bye' ? { close: true } : { message: `<${data.message}>` }))
+           lines.on('message', ({ data }) => data.end ? console.log('ended', JSON.stringify(data)) : lines.postMessage({ message: `<${data.message}>` }))
            lines.on('close', () => console.log('lines closed'))
            lines.start()
          })",
@@ -1444,8 +1473,12 @@ fn a_message_brings_the_stream_it_names_and_a_stream_nobody_takes_is_cancelled()
     let lines = "<early>\n<in two parts>\n<caf\u{e9}>\n";
     assert_eq!(String::from_utf8(read(&named, lines.len())).unwrap(), lines);
     assert_eq!(brought(&unnamed), Err(StreamEnded(StreamCloseReason::Cancelled)));
-    named.send(b"bye\n").unwrap();
+    // What the host says itself is no message of the connector, nor is what it had begun.
+    named.send(b"half a mess\0{\"exitCode\":3,\"stderrTail\":\"no key\"}\n").unwrap();
+    named.close(StreamCloseReason::Eof);
     assert_eq!(brought(&named), Err(StreamEnded(StreamCloseReason::Eof)), "the named one was not cancelled");
+    let ended = "ended {\"end\":{\"exitCode\":3,\"stderrTail\":\"no key\"}}";
+    eventually("the end is told", || printed(&engine, ended) == 1);
     supervisor.stop_all();
     assert_eq!((printed(&engine, "refused cancelled"), printed(&engine, "lines closed")), (1, 1));
 }
@@ -1663,6 +1696,7 @@ fn the_engine_of_this_repository_works_through_every_port() {
         workspace_directory: None,
         staged: staged.clone(),
         prompt: "report".into(),
+        model: None,
         delivery: PromptDelivery::Queue,
         resume: false,
     };

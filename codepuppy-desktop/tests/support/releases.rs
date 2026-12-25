@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use codepuppy_platform::crypto::{encode_base64, sha256};
 use codepuppy_platform::release_manifest::ReleaseVersion;
+use codepuppy_platform::system::SystemFailure;
 use codepuppy_platform::system::app_update::{
     AppUpdatePort, FailedInstallation, HowItFailed, OfferedRelease, UpdateFailure,
 };
@@ -60,6 +61,8 @@ struct Said {
     installs: Result<(), UpdateFailure>,
     ready: Option<String>,
     failed: Option<FailedInstallation>,
+    /// What was fetched is gone from the disk when it is to be put in place.
+    loses: bool,
     calls: Vec<String>,
     checks: Option<Arc<StepGate>>,
     downloads: Option<Arc<StepGate>>,
@@ -76,6 +79,7 @@ impl Releases {
             installs: Ok(()),
             ready: None,
             failed: None,
+            loses: false,
             calls: Vec::new(),
             checks: None,
             downloads: None,
@@ -104,6 +108,16 @@ impl Releases {
     /// An earlier run left `version` ready.
     pub fn left_ready(&self, version: &str) {
         self.0.lock().unwrap().ready = Some(version.to_owned());
+    }
+
+    /// Somebody removes the files of the release that is ready.
+    pub fn loses_the_files(&self) {
+        self.0.lock().unwrap().ready = None;
+    }
+
+    /// Somebody removes them however often they are fetched.
+    pub fn loses_the_files_each_time(&self) {
+        self.0.lock().unwrap().loses = true;
     }
 
     /// An earlier run was to be replaced, and was not.
@@ -170,6 +184,12 @@ impl AppUpdatePort for Releases {
         let mut said = self.0.lock().unwrap();
         let ready = said.ready.clone().unwrap_or_default();
         said.calls.push(format!("install {ready}"));
+        if said.loses {
+            said.ready = None;
+        }
+        if said.ready.is_none() {
+            return Err(SystemFailure::Gone.into());
+        }
         said.installs.clone()
     }
 

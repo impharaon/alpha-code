@@ -15,6 +15,8 @@ type Grant =
   | { command: string; argsHash: string; rootSessionID: string; callID: string }
   /** A connector launch that stays fenced but may reach its local reach (DESIGN-connector-local-reach §4.3). */
   | { command: string; argsHash: string; reach: LocalReach }
+  /** A command that stays fenced, under this profile in place of the engine's. */
+  | { command: string; argsHash: string; fence: string }
 type Pty = { spawn: (file: string, args: string[], options: SpawnOptions) => unknown }
 
 /**
@@ -60,9 +62,11 @@ export function withLocalReach(profile: string, reach: LocalReach) {
 export function installExecutionSpawnFloor(initialProfile: string, options: { nodeExecutable?: string } = {}) {
   if (process.platform !== "darwin") throw new ProcessFenceError("seatbelt is darwin-only")
   if (!existsSync(SANDBOX_EXEC)) throw new ProcessFenceError("sandbox-exec missing")
-  if (!initialProfile.includes("(deny file-write*)"))
-    throw new ProcessFenceError("refusing a profile without (deny file-write*)")
-  let profile = initialProfile
+  const checked = (next: string) => {
+    if (!next.includes("(deny file-write*)")) throw new ProcessFenceError("refusing a profile without (deny file-write*)")
+    return next
+  }
+  let profile = checked(initialProfile)
   const launcher = options.nodeExecutable
   const node = launcher ?? process.execPath
   const nodeEnv = (): NodeJS.ProcessEnv => {
@@ -81,13 +85,13 @@ export function installExecutionSpawnFloor(initialProfile: string, options: { no
     const grant = token && grants.get(token)
     if (token) grants.delete(token)
     const granted = !terminal && grant && grant.command === file && grant.argsHash === hash(args) ? grant : undefined
-    if (granted && !("reach" in granted)) return { file, args, options: { ...options, env } }
+    if (granted && "rootSessionID" in granted) return { file, args, options: { ...options, env } }
     if (token && !granted) console.warn("execution fence: invalid or consumed spawn grant; using sandbox")
     if (options.argv0 !== undefined) console.warn("execution fence: sandbox wrapper uses target path as argv[0]")
     const target = options.shell
       ? [typeof options.shell === "string" ? options.shell : "/bin/sh", "-c", [file, ...args].join(" ")]
       : [file, ...args]
-    const applied = granted ? withLocalReach(profile, granted.reach) : profile
+    const applied = !granted ? profile : "reach" in granted ? withLocalReach(profile, granted.reach) : granted.fence
     return { file: SANDBOX_EXEC, args: ["-p", applied, "--", ...target], options: { ...options, env, shell: false } }
   }
 
@@ -250,6 +254,17 @@ export function installExecutionSpawnFloor(initialProfile: string, options: { no
     grant(command: string, args: readonly string[], rootSessionID: string, callID: string) {
       const token = randomBytes(32).toString("hex")
       grants.set(token, { command, argsHash: hash(args), rootSessionID, callID })
+      return {
+        environment: { [GRANT]: token },
+        revoke: () => {
+          grants.delete(token)
+        },
+      }
+    },
+    /** This exact command, spawned once, runs under `fence` in place of the engine's own profile. */
+    fence(command: string, args: readonly string[], fence: string) {
+      const token = randomBytes(32).toString("hex")
+      grants.set(token, { command, argsHash: hash(args), fence: checked(fence) })
       return {
         environment: { [GRANT]: token },
         revoke: () => {

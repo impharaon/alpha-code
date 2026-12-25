@@ -107,7 +107,7 @@ mod tests {
     fn converging_on_the_same_value_is_not_a_conflict() {
         let base = CodePuppySettings::default();
         let mut both = base.clone();
-        both.general.show_search = true;
+        both.general.show_custom_agents = true;
         assert_eq!(rebase(&base, &both, &both), Some(both));
     }
 

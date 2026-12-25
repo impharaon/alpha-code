@@ -27,11 +27,13 @@ pub mod windows;
 
 /// Per-feature read-only projections and action forwarding.
 pub mod bindings {
+    pub mod about;
     pub mod account;
     pub(crate) mod allowed;
     pub mod automation;
     pub mod broken;
     pub mod build_identity;
+    pub(crate) mod cloud_task;
     pub mod conversation;
     pub mod customization;
     pub mod dialog;
@@ -39,6 +41,7 @@ pub mod bindings {
     pub mod models;
     pub mod palette;
     pub mod problems;
+    pub mod project_trust;
     pub(crate) mod providers;
     pub mod review;
     pub mod settings;

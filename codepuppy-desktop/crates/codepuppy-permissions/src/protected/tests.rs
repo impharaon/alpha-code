@@ -2,7 +2,7 @@ use super::*;
 use crate::tests::support::{dir, target};
 
 const DATA: &str = "/Users/a/Library/Application Support/U";
-const CREDENTIALS: [&str; 3] = ["credentials", "runtimes/connector-runtime", "Crashpad"];
+const CREDENTIALS: [&str; 3] = ["credentials", "Crashpad", "Partitions"];
 
 fn listed() -> ProtectedRoots {
     let configuration = ["state/engine/engine-global", "opencode/data/opencode/codepuppy-tool-policy"];
@@ -27,25 +27,6 @@ fn a_path_stands_where_the_nearest_root_around_it_puts_it() {
         ("/Users/ab", WriteStanding::Outside),
     ] {
         assert_eq!(protected.standing(path, &writable), standing, "{path}");
-    }
-}
-
-/// What the user opens as a project is written without a question, but for a home and what this application or
-/// the engine keeps, each for the reason the user is told.
-#[test]
-fn a_project_is_open_unless_it_is_the_home_or_what_the_application_keeps() {
-    let protected = listed().with_homebrew("/opt/homebrew", "/opt/homebrew/bin/brew", |_| true);
-    let data = |relative: &str| format!("{DATA}/{relative}");
-    let home = ["/", "/Users", "/Users/a", "/Users/a/Library", "/Users/a/Library/Application Support", DATA];
-    let home = home.map(str::to_owned).into_iter().chain([data("credentials"), data("anything")]);
-    for closed in home {
-        assert_eq!(protected.closes_project(&dir(&closed)), Some(ClosedProject::HomeOrData), "{closed}");
-    }
-    for closed in ["/Users/a/.config/opencode", "/Users/a/.opencode/plugins", "/opt/homebrew/Cellar"] {
-        assert_eq!(protected.closes_project(&dir(closed)), Some(ClosedProject::Configuration), "{closed}");
-    }
-    for open in ["/Users/a/work", "/Users/a/.config", "/Users/ab", "/opt/homebrew", "/Volumes/disk/work"] {
-        assert_eq!(protected.closes_project(&dir(open)), None, "{open}");
     }
 }
 
@@ -191,6 +172,24 @@ fn a_place_that_leads_to_the_home_or_to_something_protected_is_not_free() {
         (folder("/Users/a/.config"), true),
     ] {
         assert_eq!(protected.may_be_free(&place, "/Users/a"), free, "{place:?}");
+    }
+}
+
+/// Limits of `child-process-write-fence`: the home and the data of Code Puppy are no projects as a whole.
+#[test]
+fn a_folder_of_the_user_is_a_project_and_their_home_or_the_data_root_is_none() {
+    let protected = listed();
+    for (folder, project) in [
+        ("/Users/a/work/shop", true),
+        ("/Volumes/disk", true),
+        ("/Users/a", false),
+        ("/Users", false),
+        ("/", false),
+        (DATA, false),
+        ("/Users/a/Library", false),
+        ("/Users/a/.config/opencode/plugins", false),
+    ] {
+        assert_eq!(protected.may_be_project(folder, "/Users/a"), project, "{folder}");
     }
 }
 

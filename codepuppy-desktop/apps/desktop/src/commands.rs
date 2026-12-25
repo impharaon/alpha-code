@@ -52,6 +52,19 @@ pub enum CommandRoute {
     /// Look for a newer release of the application.
     CheckForUpdates,
     ExportLogs,
+    /// Quit the application and open it again.
+    Relaunch,
+    /// Copy the chats into the folder of the backups.
+    BackUpChats,
+    ExportChats,
+    OpenBackups,
+    /// Ask how much of what this computer keeps is to be cleared.
+    ClearData,
+    /// Read how the application is removed.
+    UninstallHelp,
+    /// Read the licences of what is in the application.
+    Licences,
+    About,
 }
 
 /// The route of `command`.
@@ -98,6 +111,14 @@ pub const fn route(command: Command) -> CommandRoute {
         Command::FullScreen => CommandRoute::FullScreen,
         Command::CheckForUpdates => CommandRoute::CheckForUpdates,
         Command::ExportLogs => CommandRoute::ExportLogs,
+        Command::Relaunch => CommandRoute::Relaunch,
+        Command::BackUpChats => CommandRoute::BackUpChats,
+        Command::ExportChats => CommandRoute::ExportChats,
+        Command::OpenBackups => CommandRoute::OpenBackups,
+        Command::ClearData => CommandRoute::ClearData,
+        Command::UninstallHelp => CommandRoute::UninstallHelp,
+        Command::Licences => CommandRoute::Licences,
+        Command::About => CommandRoute::About,
     }
 }
 

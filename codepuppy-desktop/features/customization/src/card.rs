@@ -121,7 +121,7 @@ pub(crate) fn package_menu(props: &ViewProps, package: &InstalledPackage, key: &
     if props.shown == Shown::List {
         menu = menu.item(MenuItem::new(Message::CustomizationManage).press((INSTALLED_OPEN, at)));
     }
-    if package.transport.is_some() {
+    if package.has_connector() {
         menu = menu.item(MenuItem::new(Message::CustomizationTestConnection).press((INSTALLED_TEST, at)));
     }
     let remove = MenuItem::new(Message::CustomizationRemove).danger().enabled(!package.is_busy);
@@ -141,8 +141,8 @@ pub(crate) fn installed(props: &ViewProps, at: usize) -> Option<Node> {
         badges.push(source(format!("{key}:scope"), Message::CustomizationScopeProject));
     }
     // One that works says nothing about it.
-    if package.status != RuntimeStatus::Enabled {
-        let (word, status) = package.word();
+    let (word, status) = package.word();
+    if status != Status::Success {
         badges.push(StatusMark::new(format!("{key}:status"), status).label(word).into());
     }
     if package.is_withdrawn {

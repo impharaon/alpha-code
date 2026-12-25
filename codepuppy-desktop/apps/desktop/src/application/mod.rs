@@ -99,18 +99,21 @@ use self::approvals::{ApprovalHost, ApprovalsEffect, ApprovalsWindow};
 use self::automation::{AutomationEffect, AutomationScope, AutomationWindow};
 use self::automation_host::{AutomationError, AutomationHost, AutomationView};
 use self::background::ScheduleTicker;
+use self::cloud::tasks::CloudWindow;
 use self::cloud::{CloudEffect, CloudHost, CloudScope};
 use self::conversation::{ConversationEffect, ConversationScope, ConversationWindow, LeftChats, Unsent};
+pub(crate) use self::customization::ProjectQuestion;
 use self::customization::{ExtensionsEffect, ExtensionsScope};
 use self::data_clear::{ClearDone, ClearScope, ClearWindow};
 use self::engine_events::{EngineEffect, ServerScope};
-use self::extensions_host::{ConnectorFacts, CustomizationError, ExtensionsHost, ExtensionsView, LedgerRecovery};
+use self::extensions_host::{CustomizationError, ExtensionsHost, ExtensionsView, LedgerRecovery};
 use self::kernel::{Kernel, LaneName};
 use self::models::{ModelsEffect, ModelsScope, ModelsStart, ModelsWindow};
 use self::notices::Notices;
 use self::pages::{Drawing, Place};
 use self::palette::{PaletteEffect, PaletteScope, PaletteWindow};
 use self::receipts::{Effects, Job, Scope, Settle, Standing};
+use self::runtimes::{RuntimesEffect, RuntimesScope};
 use self::settings::{SettingsEffect, SettingsScope, SettingsWindow};
 use self::shell::{ShellEffect, ShellScope, ShellWindow};
 use self::sites::{SitesEffect, SitesScope, SitesWindow};
@@ -128,7 +131,7 @@ pub(crate) mod automation;
 pub mod automation_host;
 pub mod automation_wakes;
 pub(crate) mod background;
-mod cloud;
+pub(crate) mod cloud;
 mod conversation;
 mod customization;
 mod data_clear;
@@ -147,6 +150,7 @@ pub(crate) mod pages;
 mod palette;
 mod problems;
 mod receipts;
+mod runtimes;
 mod settings;
 pub(crate) mod settings_writer;
 mod shell;
@@ -320,6 +324,7 @@ struct HostCore {
     tool_rules: ToolRulesScope,
     data_clear: ClearScope,
     system: SystemScope,
+    runtimes: RuntimesScope,
 }
 
 /// The desktop host of one channel data root. Cloning shares the same services.
@@ -369,6 +374,7 @@ impl DesktopHost {
             runtime_snapshot,
             custom_providers,
             policy,
+            projects,
             approval_journal,
             protected,
             roots,
@@ -383,6 +389,7 @@ impl DesktopHost {
             system,
             pty,
             account_link,
+            runtimes,
             diagnostics,
             start: order,
         } = parts;
@@ -472,6 +479,7 @@ impl DesktopHost {
             default_directory,
             disk: workspace_disk,
             app_state,
+            projects,
             user_files,
             authority: preview_authority,
             reader: preview_reader,
@@ -498,6 +506,7 @@ impl DesktopHost {
             tool_rules: ToolRulesScope::default(),
             data_clear: ClearScope::start(wiper, engine_database),
             system,
+            runtimes: RuntimesScope::start(runtimes),
         };
         if !is_staged {
             core.load_custom_providers();

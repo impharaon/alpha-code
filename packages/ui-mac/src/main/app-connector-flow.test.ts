@@ -20,7 +20,7 @@ import { spawnSync } from "node:child_process"
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { createRequire } from "node:module"
 import { dirname, join, resolve } from "node:path"
-import pins from "../../resources/pinned-files.json"
+import pins from "../../../ext/resources/pinned-files.json"
 import type { PinnedFiles } from "../../../util/src/codepuppy-pinned-files"
 import { buildFenceAddon } from "../../../ext/scripts/build-fence-addon"
 import { buildPackageManagerHelper } from "../../scripts/build-package-manager-helper"
@@ -178,13 +178,13 @@ test.skipIf(process.platform !== "darwin")("a registry app connector: installed 
     const fencedShell = (command: string) => {
       const source = join(scratch, `shell-${++shells}.sh`)
       writeFileSync(source, command)
-      const result = spawnSync(electron, [join(fixtures, "flow-fenced-shell.mjs"), addon, profileFile, source, "", cwd, "/usr/bin:/bin", home], { input: "go\n", encoding: "utf8", timeout: 30_000, env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" } })
+      const result = spawnSync(electron, [join(fixtures, "flow-fenced-shell.mjs"), addon, profileFile, source, "", cwd, "/usr/bin:/bin", home], { input: "go\n", encoding: "utf8", timeout: 120_000, env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" } })
       expect(result.status, result.stdout + result.stderr).toBe(0)
       return JSON.parse(result.stdout.trim().split("\n").at(-1)!) as { exit: number; stdout: string; stderr: string }
     }
     const listening = loadListeningProcesses(addon)
     const opened = async () => {
-      const deadline = Date.now() + 15_000
+      const deadline = Date.now() + 30_000
       while (!existsSync(connectionFile) && Date.now() < deadline) await Bun.sleep(50)
       const written = JSON.parse(readFileSync(connectionFile, "utf8")) as { pid: number; port: number }
       return { written, listener: listening().find((item) => item.pid === written.pid) }

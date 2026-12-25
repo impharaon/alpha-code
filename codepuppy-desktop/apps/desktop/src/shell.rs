@@ -22,9 +22,10 @@ use codepuppy_session::DraftKey;
 use codepuppy_ui::frame::{RAIL_KEY, TITLE_BAR_HEIGHT, TRAFFIC_LIGHTS};
 use codepuppy_ui::host::{
     AboutPanel, App, AppHandle, AppSpec, ClipboardContent, CloseResponse, Cx, El, Env, FileDialogOptions, Ime, Key,
-    KeyEvent, KeyPlatform, MenuItem, Mods, PasteContentHandler, Runtime, Titlebar, Tx, WindowSpec, col, open_window,
+    KeyEvent, KeyPlatform, MenuItem, Mods, PasteContentHandler, PowerEvent, Runtime, Titlebar, Tx, WindowSpec, col,
+    open_window,
 };
-use codepuppy_ui::system::{FailureKind, choose_files, choose_place, copy_png, open_page};
+use codepuppy_ui::system::{FailureKind, choose_files, choose_place, copy_png, open_page, power_change};
 use codepuppy_ui::{
     ApprovalEscapeOutcome, Column, ColumnSlot, Command, CommandRegistry, DesktopMenu, I18nCatalog, IconName, Locale,
     Message, ModeButton, NativeSlots, Node, NoticeSlot, PageSlot, RailToggle, RenderContext, UiIntent, WindowFrame,
@@ -33,9 +34,10 @@ use codepuppy_ui::{
 use feature_settings::SettingsTextField;
 
 use crate::application::background::TICK_EVERY;
+use crate::application::cloud::tasks::TaskKey;
 use crate::application::pages::Place;
 use crate::application::system::broken::{Step, holds_a_page, instead_of, unless_it_fails};
-use crate::application::{DesktopHost, Frame, LinkOutcome, OpenFrame};
+use crate::application::{DesktopHost, Frame, HostError, LinkOutcome, OpenFrame};
 use crate::bindings::gone;
 use crate::bootstrap::LaterLaunch;
 use crate::navigation::Surface;
@@ -68,6 +70,8 @@ pub(crate) enum SystemAsk {
     CopyPicture(Vec<u8>),
     /// The user chooses a folder, beginning in `start`.
     ChooseFolder { start: Option<PathBuf> },
+    /// The user chooses the folder for what this task in the cloud makes.
+    TaskFolder(TaskKey),
     /// The user says where a copy of `file` goes, which is called `name` to begin with.
     SaveCopy { file: codepuppy_workspace::DraftKey, name: String },
     /// The user says where a file called `name` goes, and it holds `text`.
@@ -82,6 +86,8 @@ pub(crate) enum SystemAsk {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Placed {
     Logs,
+    /// A copy of the database of the chats.
+    Chats,
 }
 
 /// How long quitting waits for the host's background work and the engines it started.
@@ -506,6 +512,7 @@ impl WindowShell {
             .standard_menus()
             .on_open_url(window_link)
             .on_reopen(window_reopen)
+            .on_power(window_power)
             .on_close_request(window_close_request)
             .on_close(window_closed);
         let app = menu.into_iter().fold(app, App::menu_item);
@@ -602,7 +609,10 @@ impl WindowShell {
     /// A link that arrived while the application runs. It lands at once, and the window it landed in
     /// comes forward: whoever opened it is looking at another application (ADR-017).
     fn take_link(&self, link: &str) {
-        let landed = self.host.ingest_deep_link(link);
+        self.link_landed(self.host.ingest_deep_link(link));
+    }
+
+    fn link_landed(&self, landed: Result<LinkOutcome, HostError>) {
         let own = match &landed {
             Ok(
                 LinkOutcome::Delivered(window)
@@ -625,14 +635,15 @@ impl WindowShell {
 
     /// The application was started again: the folder that launch names opens in a window of its own,
     /// its links land, and without either the application comes forward. Whoever started it hears so then.
-    fn take_launch(&self, LaterLaunch { workspace, links, receipt }: LaterLaunch) {
+    fn take_launch(&self, LaterLaunch { workspace, links, is_click, receipt }: LaterLaunch) {
         let nothing_asked = workspace.is_none() && links.is_empty();
         if let Some(folder) = workspace {
             self.host.open_window_in(folder);
             self.show_new_windows();
         }
+        let land = if is_click { DesktopHost::follow_notice } else { DesktopHost::ingest_deep_link };
         for link in &links {
-            self.take_link(link);
+            self.link_landed(land(&self.host, link));
         }
         if nothing_asked && let Some(screen) = &self.screen {
             screen.bring_forward(screen.front().unwrap_or(self.window));
@@ -685,13 +696,20 @@ fn about_panel() -> AboutPanel {
         .name("Code Puppy")
         .version(env!("CARGO_PKG_VERSION"))
         .build("")
-        .copyright("© 2025 opencode (MIT). Code Puppy fork build.")
+        .copyright(crate::bindings::about::COPYRIGHT)
         .credits("Built on OpenCode (MIT) — https://github.com/anomalyco/opencode")
 }
 
 fn window_about(_: &mut WindowShell, _: &mut Tx) {
     // Only a platform that has no such panel, and there is no such entry, refuses.
     about_panel().show().ok();
+}
+
+/// The computer sleeps or wakes. Every window hears of it.
+fn window_power(shell: &mut WindowShell, event: PowerEvent, _: &mut Tx) {
+    if let Some(change) = power_change(event) {
+        shell.host.power_changed(change);
+    }
 }
 
 /// The Dock icon was clicked, or the application opened again. Rune brings the window forward itself; one
@@ -859,6 +877,7 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
                 shell.host.drop_paths(shell.window, paths, &shell.dropped);
             })
             .on_window_focus(|shell: &mut WindowShell, is_focused, _: &mut Tx| {
+                shell.host.window_in_front(shell.window, is_focused);
                 if is_focused {
                     shell.host.window_focused();
                 } else {
@@ -940,6 +959,19 @@ impl WindowShell {
             }
             SystemAsk::Reveal(key) => tx.scroll_into_view(key),
             SystemAsk::FullScreen => tx.toggle_full_screen(),
+            // The form it is for goes on as if none was chosen.
+            SystemAsk::TaskFolder(task) if self.has_dialog => {
+                self.host.task_folder_chosen(self.window, task, Ok(None));
+            }
+            SystemAsk::TaskFolder(task) => {
+                let title = I18nCatalog::new(locale).text(Message::CloudTaskFolder).to_owned();
+                self.has_dialog = true;
+                let options = FileDialogOptions { title, ..FileDialogOptions::default() };
+                tx.open_folder(options, move |shell: &mut Self, chosen, _| {
+                    shell.has_dialog = false;
+                    shell.host.task_folder_chosen(shell.window, task, chosen.map_err(|error| error.kind()));
+                });
+            }
             SystemAsk::Quit => tx.quit(),
             SystemAsk::ChooseFolder { .. }
             | SystemAsk::SaveCopy { .. }

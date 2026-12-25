@@ -31,7 +31,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
-use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, ScheduleSpec, TurnOutcome};
+use codepuppy_automation::{AutomationTask, CatchUpPolicy, ScheduleSpec, TurnOutcome};
 use codepuppy_contracts::entities::{
     AccountEpoch, AutomationId, EngineGeneration, EnginePurpose, IdError, MessageId, PartId, PreviewResourceRef,
     RequestId, SessionId, WindowId, WorkspaceId,
@@ -58,8 +58,8 @@ use codepuppy_platform::{
     directory_identity,
 };
 use codepuppy_ui::host::{App, Env};
-use codepuppy_workspace::AppStateCommand;
-use feature_settings::{FeatureAction as SettingsAction, SettingsSectionTab};
+use codepuppy_workspace::{AppStateCommand, ClearLevel};
+use feature_settings::SettingsSectionTab;
 use processes::{ENDS_WITHIN, NO_SCREEN, Started, open_application};
 use production::*;
 use serde_json::{Value, json};
@@ -201,7 +201,7 @@ impl Played {
                     self.clears.set(true);
                     let host = self.host.borrow();
                     let host = host.as_ref().unwrap();
-                    host.settings_action(host.open_windows()[0].window(), SettingsAction::ClearData).unwrap();
+                    host.clear_as_asked(host.open_windows()[0].window(), ClearLevel::Data).unwrap();
                 }
                 Ok(link) if link.starts_with("codepuppy:") => opened(&link),
                 Ok(_) => self.outside.clock.advance_millis(3_600_000),
@@ -354,11 +354,9 @@ impl Played {
             prompt: String::from("写一份晨报"),
             enabled: true,
             schedule: ScheduleSpec::Interval { every_minutes: 60 },
-            overlap: OverlapPolicy::Skip,
             catch_up: CatchUpPolicy::SkipMissed,
             anchor: self.outside.clock.now_utc(),
             next_due: None,
-            queued: None,
         }
     }
 

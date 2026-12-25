@@ -7,9 +7,11 @@
 // the calls that could show a prompt are answered here instead, for the whole program: see `refusals`.
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
+#import <CoreAudio/CoreAudio.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #import <Security/Security.h>
+#import <UserNotifications/UserNotifications.h>
 #import <dlfcn.h>
 #import <objc/runtime.h>
 #import <sys/socket.h>
@@ -17,6 +19,8 @@
 
 static NSMutableArray<NSString *> *asked;
 static NSUInteger activations;
+/// Set for a program that is to reach no other computer, nor this one: `CODEPUPPY_WINDOW_OFFLINE`.
+static BOOL offline;
 
 // ── what must not reach the operating system ────────────────────────────────────────────────
 
@@ -50,6 +54,11 @@ static Boolean refuse_trust(CFDictionaryRef options) {
   note(@"AXIsProcessTrustedWithOptions");
   return false;
 }
+static int refuse_connect(int from, const struct sockaddr *to, socklen_t length) {
+  if (!offline || to->sa_family == AF_UNIX) return connect(from, to, length);
+  errno = ENETUNREACH;
+  return -1;
+}
 
 typedef struct {
   const void *replacement;
@@ -64,6 +73,8 @@ __attribute__((used, section("__DATA,__interpose"))) static const Refusal refusa
     {(const void *)refuse_capture, (const void *)CGRequestScreenCaptureAccess},
     {(const void *)refuse_trust, (const void *)AXIsProcessTrustedWithOptions},
 };
+__attribute__((used, section("__DATA,__interpose"))) static const Refusal connection = {(const void *)refuse_connect,
+                                                                                        (const void *)connect};
 
 /// Whether the loader put the refusals in place: it answers with them when it is asked for those names.
 static BOOL refuses(void) {
@@ -73,6 +84,113 @@ static BOOL refuses(void) {
     if (dlsym(RTLD_DEFAULT, names[at]) != refusals[at].replacement) return NO;
   }
   return YES;
+}
+
+// ── what the system has of this program ─────────────────────────────────────────────────────
+
+/// What the system says on a queue of its own.
+static id heard(void (^ask)(void (^say)(id))) {
+  __block id said;
+  dispatch_semaphore_t done = dispatch_semaphore_create(0);
+  ask(^(id what) {
+    said = what;
+    dispatch_semaphore_signal(done);
+  });
+  if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC)) != 0)
+    [NSException raise:@"Silent" format:@"the system did not answer"];
+  return said;
+}
+
+/// The notices of this program that lie in the notification center.
+static NSArray<UNNotification *> *notices(void) {
+  return heard(^(void (^say)(id)) {
+    [UNUserNotificationCenter.currentNotificationCenter
+        getDeliveredNotificationsWithCompletionHandler:^(NSArray<UNNotification *> *there) { say(there); }];
+  });
+}
+
+/// A click on a notice as the system hands it to the program. The system makes one only for a hand.
+@interface Clicked : NSObject
+@property(strong) UNNotification *notification;
+@property(copy) NSString *actionIdentifier;
+@end
+@implementation Clicked
+@end
+
+static id click_notice(NSString *name) {
+  for (UNNotification *notice in notices()) {
+    if (![notice.request.identifier isEqual:name]) continue;
+    Clicked *click = [Clicked new];
+    click.notification = notice;
+    click.actionIdentifier = UNNotificationDefaultActionIdentifier;
+    UNUserNotificationCenter *center = UNUserNotificationCenter.currentNotificationCenter;
+    [center.delegate userNotificationCenter:center
+             didReceiveNotificationResponse:(UNNotificationResponse *)click
+                      withCompletionHandler:^{}];
+    return @YES;
+  }
+  return @NO;
+}
+
+static UInt32 number_of(AudioObjectID object, AudioObjectPropertySelector what) {
+  AudioObjectPropertyAddress at = {what, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+  UInt32 number = 0, size = sizeof number;
+  // A program that has just ended has none.
+  return AudioObjectGetPropertyData(object, &at, 0, NULL, &size, &number) == noErr ? number : 0;
+}
+
+/// The processes that play on an output of this computer now, whoever they belong to.
+static NSArray<NSNumber *> *players(void) {
+  AudioObjectPropertyAddress all = {kAudioHardwarePropertyProcessObjectList, kAudioObjectPropertyScopeGlobal,
+                                    kAudioObjectPropertyElementMain};
+  AudioObjectID known[1024];
+  UInt32 size = sizeof known;
+  if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &all, 0, NULL, &size, known) != noErr)
+    [NSException raise:@"Silent" format:@"the system does not say who plays"];
+  NSMutableArray *playing = [NSMutableArray array];
+  for (UInt32 at = 0; at < size / sizeof *known; at++) {
+    if (number_of(known[at], kAudioProcessPropertyIsRunningOutput))
+      [playing addObject:@(number_of(known[at], kAudioProcessPropertyPID))];
+  }
+  return playing;
+}
+
+/// What the system is asked beside the main thread, which may have to go on meanwhile. Nil: nothing of that kind.
+static id ask_system(NSString *what) {
+  if ([what isEqual:@"allow"]) {
+    // Notices that go to the notification center and nowhere else: for those nobody is asked.
+    UNAuthorizationOptions quietly = UNAuthorizationOptionProvisional | UNAuthorizationOptionAlert;
+    return heard(^(void (^say)(id)) {
+      [UNUserNotificationCenter.currentNotificationCenter
+          requestAuthorizationWithOptions:quietly
+                        completionHandler:^(BOOL may, NSError *_) { say(@(may)); }];
+    });
+  }
+  if ([what isEqual:@"notices"]) {
+    NSMutableArray *said = [NSMutableArray array];
+    for (UNNotification *notice in notices()) {
+      UNNotificationContent *content = notice.request.content;
+      [said addObject:@{@"id" : notice.request.identifier, @"title" : content.title, @"body" : content.body}];
+    }
+    return said;
+  }
+  if ([what isEqual:@"forget"]) {
+    [UNUserNotificationCenter.currentNotificationCenter removeAllDeliveredNotifications];
+    return @YES;
+  }
+  if ([what isEqual:@"players"]) return players();
+  return nil;
+}
+
+/// The entry `title` of `menu` or of one below it.
+static NSMenuItem *entry(NSMenu *menu, NSString *title) {
+  [menu update];
+  for (NSMenuItem *item in menu.itemArray) {
+    if ([item.title isEqual:title]) return item;
+    NSMenuItem *below = item.submenu ? entry(item.submenu, title) : nil;
+    if (below) return below;
+  }
+  return nil;
 }
 
 // ── the windows ─────────────────────────────────────────────────────────────────────────────
@@ -203,6 +321,8 @@ static id perform(NSDictionary *ask) {
       calls = [asked copy];
     }
     return @{
+      @"process" : @(getpid()),
+      @"offline" : @(offline && dlsym(RTLD_DEFAULT, "connect") == (void *)refuse_connect),
       @"home" : NSHomeDirectory(),
       @"program" : NSProcessInfo.processInfo.arguments.firstObject,
       @"bundle" : NSBundle.mainBundle.bundlePath,
@@ -252,6 +372,14 @@ static id perform(NSDictionary *ask) {
     CFRelease(wheel);
     // It names no window, so it goes to the view under the pointer as the window would hand it on.
     [window.contentView scrollWheel:event];
+    return @YES;
+  }
+  if ([what isEqual:@"click notice"]) return click_notice(ask[@"id"]);
+  if ([what isEqual:@"menu"]) {
+    // Chooses the entry of the menu bar with that title. No, if there is none that can be chosen.
+    NSMenuItem *item = entry(NSApp.mainMenu, ask[@"title"]);
+    if (!item.enabled) return @NO;
+    [item.menu performActionForItemAtIndex:[item.menu indexOfItem:item]];
     return @YES;
   }
   if ([what isEqual:@"resize"]) {
@@ -319,20 +447,25 @@ static id perform(NSDictionary *ask) {
 
 // ── the socket ──────────────────────────────────────────────────────────────────────────────
 
+static NSDictionary *tried(id (^ask)(void)) {
+  @try {
+    return @{@"said" : ask()};
+  } @catch (NSException *problem) {
+    return @{@"error" : [NSString stringWithFormat:@"%@: %@", problem.name, problem.reason]};
+  }
+}
+
 static NSDictionary *answer(NSData *line) {
   NSDictionary *ask = [NSJSONSerialization JSONObjectWithData:line options:0 error:nil];
   // Asked before there is a window, when the main thread serves nobody yet.
   if ([ask[@"do"] isEqual:@"facts"]) return @{@"said" : perform(ask)};
+  __block id own;
+  NSDictionary *of_system = tried(^{ return (own = ask_system(ask[@"do"])) ?: @NO; });
+  if (own || of_system[@"error"]) return of_system;
   __block NSDictionary *said = @{@"error" : @"the main thread did not answer"};
   dispatch_semaphore_t done = dispatch_semaphore_create(0);
   dispatch_async(dispatch_get_main_queue(), ^{
-    NSDictionary *mine;
-    @try {
-      mine = @{@"said" : perform(ask)};
-    } @catch (NSException *problem) {
-      mine = @{@"error" : [NSString stringWithFormat:@"%@: %@", problem.name, problem.reason]};
-    }
-    said = mine;
+    said = tried(^{ return perform(ask); });
     dispatch_semaphore_signal(done);
   });
   dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC));
@@ -359,6 +492,7 @@ static void serve(int client) {
 
 __attribute__((constructor)) static void start(void) {
   asked = [NSMutableArray array];
+  offline = getenv("CODEPUPPY_WINDOW_OFFLINE") != NULL;
   // Only this program is driven, none that it starts.
   unsetenv("DYLD_INSERT_LIBRARIES");
   const char *path = getenv("CODEPUPPY_WINDOW_DRIVER");

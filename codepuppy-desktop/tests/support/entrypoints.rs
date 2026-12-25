@@ -22,11 +22,12 @@ use codepuppy_contracts::entities::{
     ServerOwner, SessionId, WindowId,
 };
 use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
-use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
+use codepuppy_contracts::ports::{ClockPort, ManualClock, SequentialIdMint};
 use codepuppy_contracts::primitives::{ResourceLease, UtcTimestamp};
 use codepuppy_desktop::application::approval_desk::EgressDesk;
 use codepuppy_desktop::application::system::SystemPorts;
 use codepuppy_desktop::application::{AskingEngine, SidecarAnswers};
+use codepuppy_desktop::bindings::dialog::{CLEAR_CONFIRM_KEY, CLEAR_CREDENTIALS_KEY, CLEAR_DATA_KEY};
 use codepuppy_desktop::composition::egress::{EngineEgress, WayOut};
 use codepuppy_desktop::composition::engine::{
     EngineActivatorPort, EngineInstanceId, EngineLivePort, EngineLossWatcher, EngineRuntimePorts, EngineStart,
@@ -52,6 +53,7 @@ use codepuppy_storage::{PackagesDb, RuntimeSnapshotInputs};
 use codepuppy_ui::components::{Component, DirectoryRow, Menu, MenuEntry, StatusMark, Toasts, menu_item_key, open_key};
 use codepuppy_ui::host::{A11yRole, ElementInfo, Ime, Key, Mods, Runtime};
 use codepuppy_ui::{ChoiceLabel, I18nCatalog, Locale, Message, Node, approval_part_key};
+use codepuppy_workspace::ClearLevel;
 use feature_conversation::COMPOSER;
 use feature_customization::{ADD_KEY, IMPORT_INPUT_KEY, IMPORT_KEY, ItemRef, installed_key};
 use feature_workspace::TERMINAL_SCREEN_KEY;
@@ -65,10 +67,14 @@ use crate::support::*;
 /// 2026-12-22T04:00:00Z: inside the validity of the shipped signed catalog.
 pub const NOW: i64 = 1_797_912_000_000;
 
-pub const PATIENCE: Duration = Duration::from_secs(10);
+pub const PATIENCE: Duration = Duration::from_secs(30);
 
 pub const ACCOUNT_STATUS: &str = include_str!(
     "../../../packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v1/fixtures/producer/account-status.json"
+);
+
+pub const JOB_CANCELLED: &str = include_str!(
+    "../../../packages/codepuppy-contracts-consumer/vendor/alpha-platform/contracts/v1/fixtures/producer/cloud-job-cancel-result.json"
 );
 
 pub const JOB_STATUS: &str = include_str!(
@@ -228,6 +234,8 @@ pub struct PlatformState {
     pub signing_in: String,
     /// Tokens issued so far; the last token of a subject is the one in force.
     pub issued: usize,
+    /// When the tokens end that are issued now, in seconds; a day after [`NOW`] unless a test says so.
+    pub tokens_end: Option<i64>,
     /// Tokens the platform does not take any more, although they have not expired.
     pub expired: BTreeSet<String>,
     /// How many refused requests have to be in flight before the first one is told.
@@ -258,8 +266,13 @@ pub struct PlatformState {
     pub service_answers: Option<Arc<StepGate>>,
     /// The state of each job by its name, or the result of one that has ended with it.
     pub jobs: BTreeMap<String, Value>,
+    /// The job each dispatch got by the key it came with: it gets the same one again (alpha-platform
+    /// `packages/gateway/src/lib/cloud-core.ts`).
+    pub taken: BTreeMap<String, String>,
     /// What the cloud does by itself, and what becomes of the next changes of that.
     pub schedules: Schedules,
+    /// What becomes of the next requests with a line; the ones after them are answered.
+    pub next: BTreeMap<String, VecDeque<Fate>>,
     /// Files of the published catalog by their path below `/catalog/`.
     pub catalog: BTreeMap<String, Vec<u8>>,
     /// The page of the wallet, as HTML. Empty: there is none. [`LOST_PAGE`]: its connection ends.
@@ -287,21 +300,58 @@ pub type MadeFile = (&'static str, &'static str, &'static [u8]);
 /// `routes/cloud-schedules.ts` keep them (revision 1bb0924).
 #[derive(Default)]
 pub struct Schedules {
-    /// Each as `ScheduleView` shows it.
+    /// Each as `ScheduleView` shows it, with whose it is ([`OWNER`]).
     pub kept: Vec<Value>,
     /// What becomes of the next changes; the ones after them are done.
     pub fates: VecDeque<Fate>,
+    /// While set, a change waits here before it arrives.
+    pub gate: Option<Arc<StepGate>>,
     /// Every change that arrived: its line and what it said.
     pub changes: Vec<(String, Value)>,
     /// What they started: the schedule, the job and when.
     pub fired: Vec<(String, String, i64)>,
+    /// The times they started nothing: the schedule, when and what `schedule_runs.outcome` says of it.
+    pub passed_over: Vec<(String, i64, &'static str)>,
     /// The files of the jobs.
     pub files: BTreeMap<String, Vec<MadeFile>>,
     made: usize,
 }
 
+/// Whose a schedule is. The platform finds one only for that account, and never shows this.
+pub const OWNER: &str = "tenant";
+
 impl Schedules {
-    pub fn change(&mut self, asked: &Asked) -> Reply {
+    fn is_of(kept: &Value, subject: &str) -> bool {
+        kept[OWNER] == json!(subject)
+    }
+
+    fn view(kept: &Value) -> Value {
+        let mut view = kept.clone();
+        view.as_object_mut().unwrap().remove(OWNER);
+        view
+    }
+
+    /// Those of `subject`.
+    fn of(&self, subject: &str) -> Value {
+        json!({ "schedules": self.kept.iter().filter(|kept| Self::is_of(kept, subject)).map(Self::view).collect::<Vec<_>>() })
+    }
+
+    /// Every time the schedule at `path` came, the last one first.
+    fn runs(&self, path: &str, subject: &str) -> Reply {
+        let id = path.rsplit('/').nth(1).unwrap();
+        if !self.kept.iter().any(|kept| kept["id"] == json!(id) && Self::is_of(kept, subject)) {
+            return Reply::Json(404, json!({ "error": "schedule not found" }));
+        }
+        let fired = self.fired.iter().filter(|(of, ..)| of == id);
+        let fired = fired.map(|(_, job, at)| (*at, json!(job), "dispatched"));
+        let passed = self.passed_over.iter().filter(|(of, ..)| of == id);
+        let mut runs: Vec<_> = fired.chain(passed.map(|(_, at, outcome)| (*at, Value::Null, *outcome))).collect();
+        runs.sort_by_key(|(at, ..)| std::cmp::Reverse(*at));
+        let row = |(at, job, outcome)| json!({ "schedule_id": id, "job_id": job, "fired_at": at, "outcome": outcome });
+        Reply::Json(200, json!({ "runs": runs.into_iter().take(50).map(row).collect::<Vec<_>>() }))
+    }
+
+    pub fn change(&mut self, asked: &Asked, subject: &str) -> Reply {
         let fate = self.fates.pop_front().unwrap_or(Fate::Done);
         if fate == Fate::Lost {
             return Reply::Lost;
@@ -312,18 +362,19 @@ impl Schedules {
         }
         let (verb, path) = asked.line.split_once(' ').unwrap();
         let id = path.strip_prefix("/v1/cloud/schedules/");
-        let at = self.kept.iter().position(|kept| Some(kept["id"].as_str().unwrap()) == id);
+        let is_it = |kept: &Value| Some(kept["id"].as_str().unwrap()) == id && Self::is_of(kept, subject);
+        let at = self.kept.iter().position(is_it);
         let answer = match (verb, at) {
             ("POST", _) => {
                 self.made += 1;
                 self.kept.push(json!({
                     "id": format!("sch_{}", self.made), "name": asked.body["name"], "cron": asked.body["cron"],
-                    "tz": "Asia/Shanghai", "envelope": asked.body["envelope"],
+                    "tz": asked.body.get("tz").unwrap_or(&json!("Asia/Shanghai")), "envelope": asked.body["envelope"],
                     "enabled": asked.body.get("enabled").unwrap_or(&json!(true)), "next_fire_at": NOW + 3_600_000,
                     "last_job_id": null, "consecutive_failures": 0, "disabled_reason": null, "created_at": NOW,
-                    "updated_at": NOW,
+                    "updated_at": NOW, OWNER: subject,
                 }));
-                Reply::Json(201, self.kept.last().unwrap().clone())
+                Reply::Json(201, Self::view(self.kept.last().unwrap()))
             }
             (_, None) => Reply::Json(404, json!({ "error": "schedule not found" })),
             ("DELETE", Some(at)) => {
@@ -339,18 +390,20 @@ impl Schedules {
                     kept["consecutive_failures"] = json!(0);
                     kept["disabled_reason"] = Value::Null;
                 }
-                Reply::Json(200, self.kept[at].clone())
+                Reply::Json(200, Self::view(&self.kept[at]))
             }
         };
         if fate == Fate::AnswerLost { Reply::Lost } else { answer }
     }
 
-    /// The jobs since the time the query names.
-    fn since(&self, query: &str) -> Value {
+    /// The jobs of `subject` since the time the query names.
+    fn since(&self, query: &str, subject: &str) -> Value {
         let named = |name: &str| query.split('&').find_map(|part| part.strip_prefix(name)?.strip_prefix('='));
         assert_eq!(named("origin"), Some("schedule"));
         let since: i64 = named("since").unwrap().parse().unwrap();
-        let jobs = self.fired.iter().filter(|(.., at)| *at >= since);
+        let is_anothers =
+            |id: &String| self.kept.iter().any(|kept| kept["id"] == json!(id) && !Self::is_of(kept, subject));
+        let jobs = self.fired.iter().filter(|(of, _, at)| *at >= since && !is_anothers(of));
         let jobs = jobs.map(|(schedule, job, at)| json!({ "schedule_id": schedule, "job_id": job, "fired_at": at }));
         json!({ "jobs": jobs.collect::<Vec<_>>() })
     }
@@ -396,8 +449,12 @@ pub fn subject_of(token: &str) -> String {
 
 /// An access token as the platform issues it, unsigned: its claims are what the client decodes.
 pub fn access_token(subject: &str, purpose: &str, serial: usize) -> String {
+    access_token_until(subject, purpose, serial, NOW / 1000 + 86_400)
+}
+
+fn access_token_until(subject: &str, purpose: &str, serial: usize, end: i64) -> String {
     let payload = json!({
-        "schema_version": 1, "sub": subject, "scope": [purpose], "iat": NOW / 1000, "exp": NOW / 1000 + 86_400,
+        "schema_version": 1, "sub": subject, "scope": [purpose], "iat": NOW / 1000, "exp": end,
         "iss": "codepuppy-web", "aud": "codepuppy-platform-api", "token_use": "platform_access",
         "purpose": purpose, "edition": "intl",
     });
@@ -409,8 +466,9 @@ impl PlatformState {
     pub fn grant(&mut self, subject: &str) -> Value {
         self.issued += 1;
         let serial = self.issued;
+        let end = self.tokens_end.unwrap_or(NOW / 1000 + 86_400);
         let token = |scope: &PlatformPurposeScope| {
-            (scope.wire().to_owned(), Value::String(access_token(subject, scope.wire(), serial)))
+            (scope.wire().to_owned(), Value::String(access_token_until(subject, scope.wire(), serial, end)))
         };
         let tokens: Map<String, Value> = PlatformPurposeScope::ROUTE_BUNDLE.iter().map(token).collect();
         json!({
@@ -491,22 +549,50 @@ impl Platform {
             let file = state.lock().unwrap().catalog.get(file).cloned();
             return file.map_or(Reply::Json(404, Value::Null), |bytes| Reply::Raw(200, Vec::new(), bytes));
         }
+        let (gate, fate) = {
+            let mut state = state.lock().unwrap();
+            let is_change = path.starts_with("/v1/cloud/schedules") && !asked.line.starts_with("GET ");
+            let fate = state.next.get_mut(&asked.line).and_then(VecDeque::pop_front);
+            (state.schedules.gate.clone().filter(|_| is_change), fate)
+        };
+        if let Some(gate) = gate {
+            gate.pass();
+        }
+        let is_dispatch = asked.line == "POST /v1/cloud/jobs";
+        match fate {
+            Some(Fate::AnswerLost) if is_dispatch => {}
+            Some(Fate::Lost | Fate::AnswerLost) => return Reply::Lost,
+            Some(Fate::Refused(status, code)) => {
+                return Reply::Json(status, json!({ "error": "refused", "code": code }));
+            }
+            Some(Fate::Done) | None => {}
+        }
         if path.starts_with("/connector/") {
             // It serves who signed in, and only the engine holds that credential.
             return Reply::Json(401, Value::Null);
         }
-        if asked.line == "POST /v1/cloud/jobs" {
+        if is_dispatch {
             // Decided before the wait: it is the account that asked, whoever is signed in by then.
             let job = {
                 let mut state = state.lock().unwrap();
-                state.dispatched.push(asked.body.clone());
-                if asked.body.is_null() {
-                    state.uploaded.push(asked.bytes.clone());
+                let key = asked.headers.get("idempotency-key").map(|key| format!("{subject} {key}"));
+                match key.as_ref().and_then(|key| state.taken.get(key)).cloned() {
+                    Some(job) => job,
+                    None => {
+                        state.dispatched.push(asked.body.clone());
+                        if asked.body.is_null() {
+                            state.uploaded.push(asked.bytes.clone());
+                        }
+                        let job = format!("job_{}_{}", subject, state.dispatched.len());
+                        state.jobs.insert(job.clone(), json!("queued"));
+                        state.taken.extend(key.map(|key| (key, job.clone())));
+                        job
+                    }
                 }
-                let job = format!("job_{}_{}", subject, state.dispatched.len());
-                state.jobs.insert(job.clone(), json!("queued"));
-                job
             };
+            if fate == Some(Fate::AnswerLost) {
+                return Reply::Lost;
+            }
             if let Some(gate) = dispatches {
                 gate.pass();
             }
@@ -584,11 +670,19 @@ impl Platform {
                 state.archive_forms.push(asked.bytes.clone());
                 Reply::Json(200, json!({}))
             }
-            "GET /v1/cloud/schedules" => Reply::Json(200, json!({ "schedules": state.schedules.kept })),
-            _ if path.starts_with("/v1/cloud/schedules") => state.schedules.change(asked),
-            "GET /v1/cloud/jobs" => Reply::Json(200, state.schedules.since(&asked.query)),
+            "GET /v1/cloud/schedules" => Reply::Json(200, state.schedules.of(&subject)),
+            line if line.starts_with("GET /v1/cloud/schedules/") => state.schedules.runs(path, &subject),
+            _ if path.starts_with("/v1/cloud/schedules") => state.schedules.change(asked, &subject),
+            "GET /v1/cloud/jobs" => Reply::Json(200, state.schedules.since(&asked.query, &subject)),
             _ if path.starts_with("/v1/cloud/jobs/") && path.ends_with("/artifacts") => {
                 Reply::Json(200, state.schedules.files_of(path.rsplit('/').nth(1).unwrap()))
+            }
+            _ if asked.line.starts_with("POST /v1/cloud/jobs/") && path.ends_with("/cancel") => {
+                let job = path.rsplit('/').nth(1).unwrap();
+                state.jobs.insert(job.to_owned(), json!("cancelling"));
+                let mut said = sample(JOB_CANCELLED);
+                said["job_id"] = json!(job);
+                Reply::Json(202, said)
             }
             _ if path.starts_with("/v1/cloud/artifacts/") => state.schedules.content(path.rsplit('/').nth(1).unwrap()),
             line if line.starts_with("GET /v1/cloud/jobs/") => {
@@ -797,6 +891,8 @@ pub struct EngineState {
     /// The next command is not answered once its message is there. The answer stays with the test.
     pub holds_answer: bool,
     pub held: Vec<Sender<Reply>>,
+    /// It does not take the next model a chat is given.
+    pub refuses_next_model: bool,
     /// It cannot say what a turn changed.
     pub compares_nothing: bool,
     /// The answer to the next prompt is lost on its way, after the engine took it.
@@ -805,14 +901,26 @@ pub struct EngineState {
     pub connectors: BTreeMap<String, &'static str>,
     /// Those of them that are a process on this computer: there is no service to sign in with.
     pub local: BTreeSet<String>,
+    /// Those that do not start, each with what it says of that.
+    pub breaks: BTreeMap<String, &'static str>,
     /// Where an engine keeps its sign-ins. Those of this one are below, and the file only says that it has some.
     pub database: PathBuf,
     /// The sign-ins it keeps, each with the connector it is for.
     pub sign_ins: BTreeMap<String, String>,
     /// It does not let go of a sign-in.
     pub clings: bool,
+    /// While set, its answers to what sign-ins it keeps wait here: what it says was so as it was asked.
+    pub lists: Option<Arc<StepGate>>,
+    /// The user agrees to a sign-in only as it is being given up.
+    pub agrees_late: bool,
     /// The engine does not come up.
     pub broken: bool,
+    /// Something in the engine does not return: it answers nobody and gives no sign of life until it is ended.
+    pub hung: bool,
+    /// How often it gave one.
+    pub beats: u64,
+    /// The engines the host ended because they gave none any more.
+    pub ended_hung: Vec<EngineGeneration>,
     /// The repositories it knows, as it lists them.
     pub projects: Vec<Value>,
     /// It does not say which chats it keeps.
@@ -940,7 +1048,13 @@ impl Engine {
         let held = Arc::clone(&state);
         let url = serve(move |asked| {
             let mut state = held.lock().unwrap();
-            let gate = state.renames.clone().filter(|_| asked.line.starts_with("PATCH "));
+            while state.hung {
+                drop(state);
+                thread::sleep(Duration::from_millis(5));
+                state = held.lock().unwrap();
+            }
+            let renames = state.renames.clone().filter(|_| asked.line.starts_with("PATCH "));
+            let gate = renames.or_else(|| state.lists.clone().filter(|_| asked.line == "GET /api/credential"));
             let reply = Self::answer(&mut state, asked);
             drop(state);
             gate.iter().for_each(|gate| gate.pass());
@@ -989,6 +1103,7 @@ impl Engine {
                 let chat = state.chats.entry(id.to_owned()).or_default();
                 if chat.location.is_null() {
                     chat.location = asked.body["location"].clone();
+                    chat.model = asked.body["model"].clone();
                 }
                 data(json!({ "id": id, "location": chat.location }))
             }
@@ -1007,6 +1122,9 @@ impl Engine {
             ("GET", ["mcp"]) => {
                 let row = |(name, status): (&String, &&str)| {
                     let mut listed = json!({ "name": name, "status": { "status": status } });
+                    if *status == "failed" {
+                        listed["status"]["error"] = json!(state.breaks.get(name));
+                    }
                     if !state.local.contains(name) {
                         listed["integrationID"] = json!(name);
                     }
@@ -1019,8 +1137,9 @@ impl Engine {
                 Reply::Json(204, Value::Null)
             }
             ("POST", ["experimental", "mcp", name, "connect"]) => {
+                let is_broken = state.breaks.contains_key(*name);
                 if let Some(status) = state.connectors.get_mut(*name).filter(|status| **status != "needs_auth") {
-                    *status = "connected";
+                    *status = if is_broken { "failed" } else { "connected" };
                 }
                 Reply::Json(204, Value::Null)
             }
@@ -1032,7 +1151,10 @@ impl Engine {
             ("POST", ["integration", id, "connect", "oauth"]) => {
                 data(json!({ "attemptID": "con_1", "url": format!("https://{id}.example.test/authorize?state=s") }))
             }
-            ("GET", ["integration", id, "connect", "oauth", _]) => {
+            ("GET", ["integration", _, "connect", "oauth", _]) if state.agrees_late => {
+                data(json!({ "status": "pending" }))
+            }
+            ("GET" | "DELETE", ["integration", id, "connect", "oauth", _]) => {
                 // The user agreed on the page: the engine holds the token from now on.
                 state.connectors.insert((*id).to_owned(), "disabled");
                 state.sign_ins.insert(format!("cred_{id}"), (*id).to_owned());
@@ -1098,8 +1220,10 @@ impl Engine {
         match (method, rest) {
             ("GET", []) => {
                 let mut info = json!({ "id": id, "location": chat.location });
-                if !chat.model.is_null() {
-                    info["model"] = chat.model.clone();
+                for (name, value) in [("model", &chat.model), ("agent", &chat.agent)] {
+                    if !value.is_null() {
+                        info[name] = value.clone();
+                    }
                 }
                 if !chat.revert.is_null() {
                     info["revert"] = chat.revert.clone();
@@ -1134,6 +1258,7 @@ impl Engine {
                 state.compacted.push(id.to_owned());
                 data(json!({ "id": state.mint("msg"), "sessionID": id, "type": "compaction" }))
             }
+            ("POST", ["model"]) if std::mem::take(&mut state.refuses_next_model) => refused(500, "UnknownError"),
             ("POST", ["model"]) => {
                 chat.model = asked.body["model"].clone();
                 done()
@@ -1373,7 +1498,9 @@ impl Engine {
             state.asking.clear();
             state.chats.values_mut().for_each(|chat| chat.running = false);
             let (at, start) = state.starts.iter().enumerate().next_back().unwrap();
-            (EngineInstanceId(at as u64 + 1), start.generation)
+            let ended = (EngineInstanceId(at as u64 + 1), start.generation);
+            state.hung = false;
+            ended
         };
         self.disconnect_engine(instance);
         let watcher = self.watcher.lock().unwrap().clone();
@@ -1469,6 +1596,23 @@ impl EngineActivatorPort for Engine {
         drop(connections);
     }
 
+    fn signs_of_life(&self, _: EngineInstanceId) -> Option<u64> {
+        let mut state = self.state();
+        state.beats += u64::from(!state.hung);
+        Some(state.beats)
+    }
+
+    fn end_hung(&self, instance: EngineInstanceId) {
+        let hung = {
+            let mut state = self.state();
+            let generation = state.starts[instance.0 as usize - 1].generation;
+            state.ended_hung.push(generation);
+            state.starts.len() as u64 == instance.0
+        };
+        assert!(hung, "only the last one can hang");
+        self.crash();
+    }
+
     fn watch_losses(&self, watcher: Arc<dyn EngineLossWatcher>) {
         *self.watcher.lock().unwrap() = Some(watcher);
     }
@@ -1493,6 +1637,8 @@ pub struct World {
     pub keys: Arc<CountingKeys>,
     pub clock: Arc<ManualClock>,
     pub ids: Arc<SequentialIdMint>,
+    /// What opens the user's files; nothing does unless a test says so.
+    pub user_files: UserFiles,
 }
 
 impl World {
@@ -1531,6 +1677,7 @@ impl World {
             keys: Arc::new(keys),
             clock: Arc::new(ManualClock::starting_at(UtcTimestamp::from_epoch_millis(NOW))),
             ids: Arc::default(),
+            user_files: UserFiles::default(),
         }
     }
 
@@ -1557,8 +1704,18 @@ impl World {
 
     /// The same for the claim the engine was made for.
     pub fn compose_on(&self, engine: Arc<dyn EngineActivatorPort>, instance: RunningInstance) -> ComposedHost {
+        self.compose_by(self.clock.clone(), engine, instance)
+    }
+
+    /// The same by another clock.
+    pub fn compose_by(
+        &self,
+        clock: Arc<dyn ClockPort>,
+        engine: Arc<dyn EngineActivatorPort>,
+        instance: RunningInstance,
+    ) -> ComposedHost {
         let service = || Some(self.platform.url.clone());
-        let (clock, ids) = (self.clock.clone(), self.ids.clone());
+        let ids = self.ids.clone();
         let desk =
             EgressDesk::new(self.root.compose().policy, clock.clone(), ids.clone(), self.upstream.clone(), [7; 16]);
         let seams = HostSeams {
@@ -1579,7 +1736,7 @@ impl World {
                 ..ProcessEndpointOverrides::default()
             },
             environment_keys: Vec::new(),
-            user_files: UserFiles::default(),
+            user_files: self.user_files.clone(),
         };
         let roots = EngineStorageRoots::IsolatedUnderDataRoot;
         compose_for_profile(CompositionProfile::Production, &self.root.layout(), &roots, seams, instance).unwrap()
@@ -1686,6 +1843,20 @@ pub fn value(rt: &Runtime<WindowShell>, key: &str) -> String {
         Some(Node::Component(Component::NumberStepper(number))) => number.value.to_string(),
         other => panic!("{key}: {other:?}"),
     }
+}
+
+/// Asks for a clear of `level` as the user does: 「清除数据…」 of the menu, and what is to go. The question whether it
+/// is to go waits for its answer.
+#[track_caller]
+pub fn ask_to_clear(rt: &mut Runtime<WindowShell>, level: ClearLevel) {
+    host_of(rt).run_command(id_of(rt), codepuppy_ui::Command::ClearData).unwrap();
+    let key = match level {
+        ClearLevel::Credentials => CLEAR_CREDENTIALS_KEY,
+        ClearLevel::Data => CLEAR_DATA_KEY,
+    };
+    until(rt, "what is to go", |rt| element(rt, key).is_some());
+    press_only(rt, key);
+    until(rt, "the question", |rt| element(rt, CLEAR_CONFIRM_KEY).is_some());
 }
 
 /// Shows `surface` in the window by its tab.

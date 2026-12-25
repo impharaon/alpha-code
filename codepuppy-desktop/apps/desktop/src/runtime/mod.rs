@@ -21,4 +21,4 @@ pub use task_supervisor::{
     DEFAULT_CAPACITY, DROP_GRACE, LaneGauge, LaneLoad, LaneOutcome, LaneWork, LeftWork, Refused, SerialLane,
     TaskSubmitError, Waker,
 };
-pub use write_gate::WriteGate;
+pub use write_gate::{Shut, WriteGate};

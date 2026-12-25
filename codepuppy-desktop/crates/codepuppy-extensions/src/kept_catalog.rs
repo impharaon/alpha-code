@@ -36,6 +36,8 @@ struct ChannelsWire {
 struct KeptWire {
     state_version: u32,
     trust: SignedWire,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trust_anchor: Option<SignedWire>,
     advisories: SignedWire,
     channels: ChannelsWire,
 }
@@ -51,28 +53,39 @@ impl SignedWire {
     }
 }
 
+/// A publication that was kept.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeptCatalog {
+    pub publication: CatalogCandidate,
+    /// The last trust document the app's own key signed: it names the key that signed a later one.
+    pub anchor: Option<SignedDocument>,
+}
+
 /// Reads a kept publication. `None` for a file that is none; whether it holds is for its signatures to say.
-pub fn read(file: &[u8]) -> Option<CatalogCandidate> {
-    let KeptWire { state_version, trust, advisories, channels } = serde_json::from_slice(file).ok()?;
+pub fn read(file: &[u8]) -> Option<KeptCatalog> {
+    let KeptWire { state_version, trust, trust_anchor, advisories, channels } = serde_json::from_slice(file).ok()?;
     let ChannelWire { doc, payload, snapshot } = channels.stable;
     if state_version != STATE_VERSION {
         return None;
     }
-    Some(CatalogCandidate {
+    let publication = CatalogCandidate {
         channel: ReleaseChannel::Stable,
         trust: Some(trust.signed()?),
         snapshot: snapshot.signed()?,
         advisories: advisories.signed()?,
         metadata: doc.signed()?,
         payload: payload.signed()?,
-    })
+    };
+    Some(KeptCatalog { publication, anchor: trust_anchor.and_then(SignedWire::signed) })
 }
 
-/// The file that keeps `publication`; `None` for one without the trust document it was verified against.
-pub fn write(publication: &CatalogCandidate) -> Option<Vec<u8>> {
+/// The file that keeps `publication` with the `anchor` its trust hangs on; `None` for one without the trust
+/// document it was verified against.
+pub fn write(publication: &CatalogCandidate, anchor: Option<&SignedDocument>) -> Option<Vec<u8>> {
     let kept = KeptWire {
         state_version: STATE_VERSION,
         trust: SignedWire::of(publication.trust.as_ref()?)?,
+        trust_anchor: anchor.and_then(SignedWire::of),
         advisories: SignedWire::of(&publication.advisories)?,
         channels: ChannelsWire {
             stable: ChannelWire {
@@ -95,8 +108,12 @@ mod tests {
 
     #[test]
     fn a_publication_is_kept_byte_for_byte() {
-        let shipped = read(SHIPPED).unwrap();
-        assert_eq!(read(&write(&shipped).unwrap()), Some(shipped));
+        let mut shipped = read(SHIPPED).unwrap();
+        for anchor in [None, shipped.publication.trust.clone()] {
+            shipped.anchor = anchor;
+            let file = write(&shipped.publication, shipped.anchor.as_ref()).unwrap();
+            assert_eq!(read(&file).as_ref(), Some(&shipped));
+        }
     }
 
     #[test]

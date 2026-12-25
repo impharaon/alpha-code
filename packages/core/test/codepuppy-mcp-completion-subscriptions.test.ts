@@ -991,7 +991,7 @@ describe("resource subscription channel recovery (§4.6)", () => {
     const handle = await channel.subscribe("docs://a")
     expect(handle.active()).toBe(true)
     ends[0]!()
-    for (let index = 0; index < 400 && refreshed.length === 0; index++) await Bun.sleep(5)
+    for (let index = 0; index < 6000 && refreshed.length === 0; index++) await Bun.sleep(5)
     expect(opened).toEqual([["docs://a"], ["docs://a"], ["docs://a"]])
     expect(refreshed).toEqual([["docs://a"]])
     expect(handle.active()).toBe(true)

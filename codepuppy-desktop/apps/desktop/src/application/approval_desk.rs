@@ -24,7 +24,7 @@ use codepuppy_contracts::entities::{
     AccountId, ApprovalReceipt, ApprovalRequestId, ApprovalScope, CanonicalDirectory, CanonicalToolId, DecisionId,
     EngineGeneration, IdError, PartId, PermissionFingerprint, ProjectId, SessionId, ToolOrigin, WorkspaceId,
 };
-use codepuppy_contracts::ports::{ClockPort, IdMintPort, MonotonicInstant};
+use codepuppy_contracts::ports::{ClockPort, IdMintPort};
 use codepuppy_contracts::primitives::{EpochFence, LeaseId, MutationFailure};
 use codepuppy_contracts::storage::{RawReadOutcome, StorageFailure};
 use codepuppy_engine::sidecar_wire::{
@@ -1127,15 +1127,8 @@ struct Question {
     told: EgressTold,
     proxy: usize,
     fence: ProxyFence,
-    asked: MonotonicInstant,
     waiting: usize,
     allowed: Option<bool>,
-}
-
-impl Question {
-    fn expired(&self, now: MonotonicInstant) -> bool {
-        now.saturating_elapsed_since(self.asked) >= HELD_CONNECTION_MILLIS * 1_000_000
-    }
 }
 
 /// A proxy this desk serves on a port of this computer, and what is allowed through it.
@@ -1256,9 +1249,11 @@ impl EgressState {
     }
 
     /// Whether the question still waits for the user under the identity it was asked for.
-    fn is_open(&self, question: &Question, now: MonotonicInstant) -> bool {
+    /// An unanswered question stays open after its waiting connection times out or disconnects
+    /// so the user's answer counts for the next try (matching `network-egress-approval.ts`).
+    fn is_open(&self, question: &Question) -> bool {
         let current = self.served.get(question.proxy).map(|served| served.proxy.current_fence());
-        question.allowed.is_none() && !question.expired(now) && current == Some(question.fence)
+        question.allowed.is_none() && current == Some(question.fence)
     }
 
     /// Has the engine hear what became of the question `request`.
@@ -1269,12 +1264,17 @@ impl EgressState {
         }
     }
 
-    /// One connection stops waiting for `request`; the question goes with the last.
+    /// One connection stops waiting for `request`. An unanswered question stays open for the user
+    /// even when no connection is currently waiting on it; answered or stale ones leave once empty.
     fn leave(&mut self, request: &ApprovalRequestId) {
         for question in self.questions.iter_mut().filter(|question| &question.held.request == request) {
             question.waiting = question.waiting.saturating_sub(1);
         }
-        self.questions.retain(|question| question.waiting > 0);
+        let open_fences: Vec<_> = self.served.iter().map(|served| served.proxy.current_fence()).collect();
+        self.questions.retain(|question| {
+            question.waiting > 0
+                || (question.allowed.is_none() && open_fences.get(question.proxy).copied() == Some(question.fence))
+        });
     }
 
     /// `sites` are the ones that hold now. What a site that went had allowed ends with it.
@@ -1331,8 +1331,7 @@ impl EgressDesk {
     }
 
     fn open_questions(&self, state: &EgressState) -> Vec<HeldConnection> {
-        let now = self.clock.monotonic();
-        let open = state.questions.iter().filter(|question| state.is_open(question, now));
+        let open = state.questions.iter().filter(|question| state.is_open(question));
         open.map(|question| question.held.clone()).collect()
     }
 
@@ -1394,16 +1393,22 @@ impl EgressDesk {
         Ok(())
     }
 
-    /// Lets the connections of `request` through. Returns whether they are: a request whose deadline
-    /// passed, or whose engine or account is gone, is not, unless its site was remembered in time.
+    /// Lets the connections of `request` through, and grants the destination for subsequent tries
+    /// even if the original connection already timed out or disconnected.
     fn allow(&self, request: &ApprovalRequestId, destination: &EgressDestination, decision: DecisionId) -> bool {
-        let (mut state, now) = (lock(&self.state), self.clock.monotonic());
-        // Its site lets it through already, so nothing is allowed for this run.
+        let mut state = lock(&self.state);
+        // Its site lets it through already, so nothing is allowed for this run; close any open card for it.
         if state.served.iter().any(|served| served.policy.effective_effect(destination) == Some(RuleEffect::Allow)) {
+            for question in state.questions.iter_mut().filter(|question| &question.held.request == request) {
+                question.allowed = Some(true);
+            }
+            state.questions.retain(|question| question.waiting > 0 || question.allowed.is_none());
+            state.revision += 1;
+            self.changed.notify_all();
             return true;
         }
         let held = state.questions.iter().position(|question| &question.held.request == request);
-        let open = held.filter(|index| state.questions.get(*index).is_some_and(|held| state.is_open(held, now)));
+        let open = held.filter(|index| state.questions.get(*index).is_some_and(|held| state.is_open(held)));
         let Some((index, proxy, fence)) =
             open.and_then(|index| state.questions.get(index).map(|held| (index, held.proxy, held.fence)))
         else {
@@ -1419,6 +1424,7 @@ impl EgressDesk {
         });
         if approved && let Some(question) = state.questions.get_mut(index) {
             question.allowed = Some(true);
+            state.questions.retain(|question| question.waiting > 0 || question.allowed.is_none());
             state.revision += 1;
             self.changed.notify_all();
         }
@@ -1431,6 +1437,8 @@ impl EgressDesk {
         for question in state.questions.iter_mut().filter(|question| &question.held.request == request) {
             question.allowed.get_or_insert(false);
         }
+        state.questions.retain(|question| question.waiting > 0 || question.allowed.is_none());
+        state.revision += 1;
         self.changed.notify_all();
     }
 
@@ -1493,12 +1501,13 @@ impl EgressDesk {
         destination: &EgressDestination,
         waiting: &dyn Fn() -> bool,
     ) -> EgressDecision {
+        let started = self.clock.monotonic();
         let request = {
-            let (mut state, asked) = (lock(&self.state), self.clock.monotonic());
+            let mut state = lock(&self.state);
             let same = |question: &Question| {
                 question.proxy == proxy && question.fence == fence && question.held.destination == *destination
             };
-            let open = state.questions.iter().position(|held| same(held) && state.is_open(held, asked));
+            let open = state.questions.iter().position(|held| same(held) && state.is_open(held));
             let request = if let Some(question) = open.and_then(|index| state.questions.get_mut(index)) {
                 question.waiting += 1;
                 question.held.request.clone()
@@ -1508,7 +1517,7 @@ impl EgressDesk {
                 };
                 let held = HeldConnection { request: request.clone(), destination: destination.clone() };
                 let told = EgressTold::new(request.clone(), destination.clone());
-                state.questions.push(Question { held, told, proxy, fence, asked, waiting: 1, allowed: None });
+                state.questions.push(Question { held, told, proxy, fence, waiting: 1, allowed: None });
                 request
             };
             // It is told before its client can give up.
@@ -1520,8 +1529,8 @@ impl EgressDesk {
             let wanted = waiting();
             let mut state = lock(&self.state);
             let question = state.questions.iter().find(|question| question.held.request == request);
-            let (answer, expired) = question
-                .map_or((Some(false), true), |question| (question.allowed, question.expired(self.clock.monotonic())));
+            let expired = self.clock.monotonic().saturating_elapsed_since(started) >= HELD_CONNECTION_MILLIS * 1_000_000;
+            let answer = question.map_or(Some(false), |question| question.allowed);
             let is_last = question.is_none_or(|question| question.waiting == 1);
             let judged = state.judge(proxy, fence, destination);
             let decision = match (answer, judged) {
@@ -1868,7 +1877,7 @@ mod tests {
     }
 
     #[test]
-    fn a_held_connection_is_refused_at_its_deadline_and_no_later_answer_lets_it_through() {
+    fn a_held_connection_is_refused_at_its_deadline_while_the_card_remains_answerable() {
         let egress = Egress::new();
         let target = to("late.example.com", 443);
         let connection = egress.connect(&target);
@@ -1878,21 +1887,59 @@ mod tests {
         egress.clock.advance_millis(44_999);
         assert_eq!(egress.desk.held().len(), 1);
         egress.clock.advance_millis(1);
-        for choice in [ApprovalChoice::AlwaysEverywhere, ApprovalChoice::Once] {
-            assert_eq!(egress.answer(&mut desk, &card, choice), Err(ApprovalError::Unknown));
-        }
-        assert_eq!(connection.join().unwrap(), TIMED_OUT);
-        assert!(desk.pending().is_empty(), "the card goes from every chat");
-        assert!(egress.remembers_nothing(), "a site is not remembered for a refused connection");
+        assert_eq!(connection.join().unwrap(), TIMED_OUT, "the timed-out connection itself is still refused");
+        assert_eq!(egress.desk.held().len(), 1, "the unanswered card stays for the user");
+        // Denying after timeout dismisses the card cleanly without remembering anything.
+        assert_eq!(egress.answer(&mut desk, &card, ApprovalChoice::Deny), Ok(None));
+        assert!(desk.pending().is_empty(), "the card goes from every chat once answered");
+        assert!(egress.remembers_nothing(), "a denial remembers nothing");
 
-        // The next connection asks anew, and its card goes when nobody answers.
+        // The next connection asks anew, and reuses the open card if it times out while unanswered.
         let connection = egress.connect(&target);
         egress.held(1);
         assert!(egress.follow(&mut desk));
         assert_ne!(desk.pending()[0].request, card.request);
+        let next_card = desk.pending()[0].presented();
         egress.clock.advance_millis(45_000);
-        assert!(egress.follow(&mut desk) && desk.pending().is_empty());
         assert_eq!(connection.join().unwrap(), TIMED_OUT);
+        assert!(!egress.follow(&mut desk) && desk.pending().len() == 2, "unanswered card stays in both chats");
+        assert!(egress.answer(&mut desk, &next_card, ApprovalChoice::AlwaysEverywhere).is_ok());
+        assert_eq!(egress.decide(&target), ALLOWED, "remembered site counts for the next try");
+    }
+
+    #[test]
+    fn timed_out_or_disconnected_network_question_stays_answerable_for_the_next_try() {
+        let egress = Egress::new();
+        let target = to("late-retry.example.com", 443);
+        let connection = egress.connect(&target);
+        egress.held(1);
+        let mut desk = egress.cards();
+        let card = desk.pending()[0].presented();
+
+        // First connection times out at 45s, but the unanswered card stays and approving lets the next try through.
+        egress.clock.advance_millis(45_000);
+        assert_eq!(connection.join().unwrap(), TIMED_OUT);
+        assert_eq!(egress.desk.held().len(), 1, "unanswered card stays after 45s timeout");
+        assert!(!egress.follow(&mut desk), "card does not vanish from chats");
+        assert!(egress.answer(&mut desk, &card, ApprovalChoice::Once).is_ok());
+        assert_eq!(egress.decide(&target), ALLOWED, "answer counts for the next try");
+
+        // Short client disconnect (`waiting == 0`, e.g. curl --connect-timeout 3) also keeps the card answerable.
+        let short = to("short-timeout.example.com", 443);
+        let is_open = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (gate, open, wanted) = (egress.gate(), Arc::clone(&is_open), short.clone());
+        let context = EgressRequestContext { lease: egress.lease, fence: T1 };
+        let client = std::thread::spawn(move || {
+            gate.await_decision(&context, &wanted, &|| open.load(std::sync::atomic::Ordering::SeqCst))
+        });
+        egress.held(1);
+        egress.follow(&mut desk);
+        let card = desk.pending()[0].presented();
+        is_open.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(client.join().unwrap(), denied(EgressDenyReason::Unregistered));
+        assert_eq!(egress.desk.held().len(), 1, "unanswered card stays after client disconnect");
+        assert!(egress.answer(&mut desk, &card, ApprovalChoice::AlwaysEverywhere).is_ok());
+        assert_eq!(egress.decide(&short), ALLOWED, "remembered site lets the next try through");
     }
 
     #[test]

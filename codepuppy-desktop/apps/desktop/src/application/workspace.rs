@@ -312,21 +312,24 @@ impl Look {
 
 /// Writes one thing down for the next start. The lanes write to the same document, so one that was
 /// changed meanwhile is read again. A document that cannot be read is kept as it is. Returns what is stored
-/// then, `None` when that is not known. Off the frame only.
-pub(super) fn store_app_state(store: &AppStateFileStore, command: &AppStateCommand) -> Option<AppStateV1> {
+/// then, or why it is not. Off the frame only.
+pub(super) fn store_app_state(
+    store: &AppStateFileStore,
+    command: &AppStateCommand,
+) -> Result<AppStateV1, AppStateWriteError> {
     for _ in 0..STORE_ATTEMPTS {
-        let document = store.read().ok()?;
+        let document = store.read().map_err(AppStateWriteError::Read)?;
         let state = document.state();
         let next = state.apply(command.clone());
         if next == state {
-            return Some(state);
+            return Ok(state);
         }
         match store.apply(app_state_revision(&document), command.clone()) {
             Err(AppStateWriteError::Conflict) => {}
-            written => return written.is_ok().then_some(next),
+            written => return written.map(|_| next),
         }
     }
-    None
+    Err(AppStateWriteError::Conflict)
 }
 
 impl WorkspaceScope {
@@ -547,9 +550,22 @@ impl Own<'_, WorkspaceScope> {
         self.type_for(window, TypedLine::Page, String::new());
     }
 
+    /// What `window` typed in the file `key` and did not save.
+    fn unsaved(&mut self, window: WindowId, key: &DraftKey) -> Option<Vec<u8>> {
+        let (scope, part) = self.both(window)?;
+        scope.service.with_work(window, |work| {
+            follow_typing(work, &part.typed);
+            work.unsaved(key)
+        })
+    }
+
     /// Gives the typed line back to the page once the preview is on something else than the file it is
-    /// typed in, whatever took it there.
+    /// typed in, whatever took it there. What was typed in the file it shows, in a window that closed since, is
+    /// there again.
     fn follow_preview(&mut self, window: WindowId) {
+        if let Some(shown) = self.file_in(window) {
+            self.service.take_up(window, &shown);
+        }
         let line = self.service.with_work(window, |work| work.line.clone());
         if matches!(&line, TypedLine::File(key) if self.file_in(window).as_ref() != Some(key)) {
             self.type_for_page(window);
@@ -605,6 +621,11 @@ impl Own<'_, WorkspaceScope> {
     ) -> Option<HostError> {
         let in_view = self.shows(window, Surface::Workspace);
         let key = save.file().clone();
+        if !self.is_open(window) {
+            self.service.settle_closed(window, save, outcome);
+            effects.look_again(WorkspaceEffect::FilesChanged { workspace, changed: ChangedFiles::One(key.path) });
+            return None;
+        }
         let (scope, part) = self.both(window)?;
         let (error, done) = scope.service.with_work(window, |work| {
             follow_typing(work, &part.typed);
@@ -792,6 +813,11 @@ impl HostCore {
         held.into_iter().map(|held| held.lease).collect()
     }
 
+    /// `window` is about to close: the line that is typed in goes to what it was typed for.
+    pub(super) fn end_typing(&mut self, window: WindowId) {
+        self.own::<WorkspaceScope>().type_for_page(window);
+    }
+
     /// Takes a closed `window` out of every workspace.
     pub(super) fn leave_workspaces(&mut self, window: WindowId) {
         self.workspace.leave(window);
@@ -835,7 +861,7 @@ impl HostCore {
             // One that cannot be stored leaves the next start without a folder.
             let state = store_app_state(&store, &AppStateCommand::SetLastActiveWorkspace(stored));
             Box::new(move |own, _, _| {
-                if let Some(state) = state {
+                if let Ok(state) = state {
                     own.folders.know(state.recent_workspaces);
                 }
                 None
@@ -969,8 +995,15 @@ impl HostCore {
             let Some(next) = state.opening.front() else { return };
             let projects = next.is_by_user().then(|| self.workspace.projects.clone());
             let Some(directory) = next.folder().filter(|_| staged) else {
-                if let Some(Opening::Link { route, by_user }) = state.opening.pop_front() {
-                    self.land(window, &route, by_user);
+                match state.opening.pop_front() {
+                    Some(Opening::Link { route, by_user }) => {
+                        self.land(window, &route, by_user);
+                    }
+                    Some(Opening::File { folder, path }) => {
+                        let found = self.attach(&folder, window, true);
+                        self.file_folder_found(window, path, found);
+                    }
+                    Some(Opening::Folder { .. }) | None => {}
                 }
                 continue;
             };
@@ -1019,6 +1052,7 @@ impl HostCore {
             (Some(Opening::Link { route, .. }), Ok(folder)) => {
                 self.arrive(window, &route, Some(folder));
             }
+            (Some(Opening::File { path, .. }), found) => self.file_folder_found(window, path, found),
             // Nothing was waiting for the answer of a link any more, so the window says it.
             (Some(Opening::Link { .. }), Err(error)) => {
                 self.windows.tell(window, error);
@@ -1235,9 +1269,10 @@ impl HostCore {
                 }
                 _ => FileEdit::No,
             };
+            let left = self.workspace.service.left_in(&directory);
             self.workspace.service.with_work(window, |work| {
                 follow_typing(work, &part.typed);
-                workspace_binding::show_work(&mut props, &directory, work, shown.as_ref());
+                workspace_binding::show_work(&mut props, &directory, work, left, shown.as_ref());
             });
         }
         props
@@ -1366,6 +1401,9 @@ impl HostCore {
         session: Option<SessionId>,
     ) {
         let Some(current) = self.windows.get(&window).map(|state| state.chat.clone()) else { return };
+        if let Some(session) = &session {
+            self.chat_is_in(window, session);
+        }
         if current.as_ref().is_some_and(|chat| chat.workspace == workspace) {
             let is_left = current.as_ref().is_some_and(|chat| chat.session != session);
             if let Some(state) = self.windows.get_mut(&window) {
@@ -2078,13 +2116,14 @@ impl Opening {
     const fn is_by_user(&self) -> bool {
         match self {
             Self::Folder { by_user, .. } | Self::Link { by_user, .. } => *by_user,
+            Self::File { .. } => true,
         }
     }
 
     /// The folder that has to be looked up before this can be opened.
     pub(super) fn folder(&self) -> Option<CanonicalDirectory> {
         match self {
-            Self::Folder { directory, .. } => Some(directory.clone()),
+            Self::Folder { directory, .. } | Self::File { folder: directory, .. } => Some(directory.clone()),
             Self::Link { route: DeepLinkRoute::OpenChat { directory, .. }, .. } => {
                 CanonicalDirectory::new(directory.as_deref()?).ok()
             }
@@ -2293,7 +2332,7 @@ mod tests {
     use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure};
     use codepuppy_platform::{ManagedChild, ProcessSpec, PtyOutputChunk};
     use codepuppy_ui::Message;
-    use codepuppy_ui::host::{Mods, Runtime};
+    use codepuppy_ui::host::{Ime, Mods, Runtime};
     use codepuppy_workspace::{FileFailure, FileReplacePort, FolderFilesPort, GitError, TreeRow};
     use feature_workspace::{FOLDER_INPUT_KEY, IntegrityBadge, PreviewBodyView, PreviewPaneState};
 
@@ -3140,7 +3179,7 @@ mod tests {
                     let (store, together) = (store.clone(), &together);
                     scope.spawn(move || {
                         together.wait();
-                        store_app_state(&store, &command);
+                        store_app_state(&store, &command).unwrap();
                     });
                 }
             });
@@ -3222,8 +3261,13 @@ mod tests {
         type_text(&mut rt, "echo added");
         let edited = "#!/bin/sh\necho one more\necho added\necho two\n";
         assert_eq!(folder.read("src.sh"), "#!/bin/sh\necho one\necho two\n", "nothing is written before it is saved");
-        let diff: Vec<String> = draft(&host).unwrap().diff.iter().map(|line| line.text.clone()).collect();
-        assert_eq!(diff, ["echo one", "echo one more", "echo added"]);
+        let parts = draft(&host).unwrap().diff;
+        let diff = parts[0]
+            .lines
+            .iter()
+            .filter(|line| line.kind != feature_workspace::DiffLineKind::Context)
+            .map(|line| &line.text);
+        assert_eq!(diff.collect::<Vec<_>>(), ["echo one", "echo one more", "echo added"]);
 
         // Another file, and back: what was typed is still there and marked.
         open(&mut rt, "other.md");
@@ -3413,10 +3457,23 @@ mod tests {
 
     impl<'a> Editing<'a> {
         fn new(folder: &'a Folder, disk: Option<FolderDisk>) -> Self {
+            Self::as_high_as(3200.0, folder, disk)
+        }
+
+        fn as_high_as(height: f32, folder: &'a Folder, disk: Option<FolderDisk>) -> Self {
             let host = real_host(Some(folder), |environment| environment.workspace_disk = disk);
+            Self::in_a_window(height, folder, host)
+        }
+
+        /// One more window on the same folder.
+        fn beside(other: &Self) -> Self {
+            Self::in_a_window(3200.0, other.folder, other.host.clone())
+        }
+
+        fn in_a_window(height: f32, folder: &'a Folder, host: DesktopHost) -> Self {
             let shell = host.open_window(Surface::Workspace);
             let window = shell.window();
-            let mut rt = shell.headless((1280.0, 3200.0), Env::new(false, 2.0));
+            let mut rt = shell.headless((1280.0, height), Env::new(false, 2.0));
             draw(&mut rt);
             Self { folder, host, window, rt }
         }
@@ -3480,7 +3537,7 @@ mod tests {
         page.press("workspace/file-save");
         let changed = Message::WorkspaceFileChangedOutside;
         let versions = |draft: feature_workspace::DraftView| -> Vec<String> {
-            draft.diff.into_iter().map(|line| line.text).collect()
+            draft.diff.into_iter().flat_map(|part| part.lines).map(|line| line.text).collect()
         };
         assert_eq!(versions(page.stays_for(changed, FAILED)), ["theirs", "one mine"], "both are there to compare");
         assert_eq!(folder.read("a.txt"), "theirs\n");
@@ -3501,6 +3558,41 @@ mod tests {
         page.stays_for(changed, FAILED);
         page.press("workspace/file-discard");
         page.holds("b.txt", "theirs\n");
+    }
+
+    /// Whoever saves over somebody else's version has seen all that goes with it, however far below what they typed.
+    #[test]
+    fn a_long_file_changed_elsewhere_shows_every_place_that_differs() {
+        let lines: String = (2..300).map(|line| format!("line {line}\n")).collect();
+        let folder = Folder::new("changed-long", &[("a.txt", &format!("one\n{lines}last\n"))]);
+        let mut page = Editing::as_high_as(16_000.0, &folder, None);
+        page.edit("a.txt");
+        page.outside("sed -i '' 's/^last$/theirs/' a.txt");
+        page.press("workspace/file-save");
+        page.stays_for(Message::WorkspaceFileChangedOutside, FAILED);
+        let drawn = |page: &Editing, words: &str| {
+            let elements = page.rt.elements();
+            elements
+                .iter()
+                .any(|info| info.key.as_deref() != Some(FOLDER_INPUT_KEY) && info.text.as_deref() == Some(words))
+        };
+        for words in ["one", "one mine", "theirs", "last"] {
+            assert!(drawn(&page, words), "{words}");
+        }
+        for (words, near) in
+            [("line 2", true), ("line 4", true), ("line 299", true), ("line 100", false), ("line 200", false)]
+        {
+            assert_eq!(drawn(&page, words), near, "{words} did not change");
+        }
+
+        // What is there now is no text: it says so, and both ways out are there.
+        page.outside("printf 'theirs\\0' >a.txt");
+        page.press("workspace/file-overwrite");
+        let draft = page.stays_for(Message::WorkspaceFileChangedOutside, FAILED);
+        assert!(draft.incomparable && draft.diff.is_empty());
+        assert!(page.rt.find("workspace/draft-incomparable").is_some());
+        page.press("workspace/file-overwrite");
+        page.holds("a.txt", &format!("one mine\n{lines}last\n"));
     }
 
     #[test]
@@ -3673,6 +3765,46 @@ mod tests {
         assert_eq!(host.chat(window).unwrap().directory, next.directory());
         assert_eq!(folder.read("a.txt"), "one mine\n");
         assert_eq!(shown_text(&host, other).as_deref(), Some("one mine\n"));
+    }
+
+    /// Two windows, one of which closes with a file that is not saved. Nobody is asked anything.
+    #[test]
+    fn what_was_typed_in_a_window_that_closed_is_there_again_when_the_file_is_opened() {
+        let folder = Folder::new("closed-window", &[("a.txt", "one\n"), ("b.txt", "b\n")]);
+        let faulty = Faulty::new();
+        let mut page = Editing::new(&folder, Some(faulty.disk()));
+        let host = page.host.clone();
+        page.edit("a.txt");
+        let mut other = Editing::beside(&page);
+        // The last word is not drawn any more.
+        assert!(host.handle_ime(page.window, &Ime::Commit(String::from(" too")), Some(FOLDER_INPUT_KEY)));
+        host.close_window(page.window);
+        draw(&mut other.rt);
+        let FilesState::Listed(files) = props(&host, other.window).files else { panic!("the files") };
+        let marked: Vec<&str> = files.iter().filter(|file| file.dirty).map(|file| file.path.as_str()).collect();
+        assert_eq!((marked, folder.read("a.txt").as_str()), (vec!["a.txt"], "one\n"));
+        assert_eq!(said(&host, other.window), [""; 0]);
+        other.open("b.txt");
+        assert!(props(&host, other.window).draft.is_none());
+        other.open("a.txt");
+        let row = line_row(&host, other.window, "one mine too");
+        choose(&mut other.rt, other.window, feature_workspace::DRAFT_KEY, row);
+        type_text(&mut other.rt, " still");
+        other.press("workspace/file-save");
+        other.holds("a.txt", "one mine too still\n");
+
+        // It closes while a save is on its way that the disk refuses.
+        let mut page = Editing::beside(&other);
+        page.edit("b.txt");
+        faulty.next_write(Fault::Refused(FileFailure::Full));
+        host.workspace_action(page.window, WorkspaceAction::SaveFile).unwrap();
+        host.close_window(page.window);
+        draw(&mut other.rt);
+        other.open("b.txt");
+        let draft = props(&host, other.window).draft.unwrap();
+        assert_eq!((draft.changed, draft.problem.unwrap().message), (true, Message::WorkspaceDiskFull));
+        other.press("workspace/file-save");
+        other.holds("b.txt", "b mine\n");
     }
 
     #[test]
@@ -4110,6 +4242,7 @@ mod tests {
             id: codepuppy_contracts::entities::MessageId::new("msg_report").unwrap(),
             role: codepuppy_session::timeline::MessageRole::Assistant,
             turn_id: None,
+            facts: codepuppy_session::timeline::MessageFacts::default(),
             parts: vec![codepuppy_session::timeline::HistoryPart {
                 id: codepuppy_contracts::entities::PartId::new("msg_report:text:0").unwrap(),
                 payload: text,

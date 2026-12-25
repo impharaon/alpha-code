@@ -21,8 +21,8 @@ pub enum EndpointPart {
 pub struct EndpointClash {
     /// As it is stored; `None` when it was removed.
     pub stored: Option<CustomProviderEntryV1>,
-    /// It with every change that was typed: in [`Self::parts`] it says what was typed. Typed over [`Self::stored`],
-    /// it is the answer to them.
+    /// It with every change that was typed: in [`Self::parts`] it says what was typed, if anything was. Typed over
+    /// [`Self::stored`], it is the answer to them.
     pub typed: CustomProviderEntryV1,
     pub parts: Vec<EndpointPart>,
 }
@@ -85,6 +85,25 @@ impl CustomProvidersV1 {
             return Err(CustomProviderError::Changed(Box::new(clash)));
         };
         self.apply(CustomProviderEdit::Replace(over(read, &typed, stored)?))
+    }
+
+    /// The same for an endpoint that is saved with a key. The key was given for the address that was typed or read: at
+    /// another one, which the endpoint got meanwhile, it is for the user to say whether it goes there.
+    pub fn with_its_key(
+        &self,
+        read: Option<&CustomProviderEntryV1>,
+        typed: CustomProviderEntryV1,
+    ) -> Result<Self, CustomProviderError> {
+        let (id, address) = (typed.provider_id.clone(), typed.base_url.clone());
+        let next = self.with(read, typed)?;
+        match (self.get(&id), next.get(&id)) {
+            (Some(stored), Some(moved)) if moved.base_url != address => {
+                let (stored, typed) = (Some(stored.clone()), moved.clone());
+                let clash = EndpointClash { stored, typed, parts: vec![EndpointPart::BaseUrl] };
+                Err(CustomProviderError::Changed(Box::new(clash)))
+            }
+            _ => Ok(next),
+        }
     }
 }
 
@@ -189,5 +208,21 @@ mod tests {
     fn a_new_one_takes_no_id_that_is_stored() {
         let refused = list(&[lab()]).with(None, lab());
         assert!(matches!(refused, Err(CustomProviderError::DuplicateProvider(_))), "{refused:?}");
+    }
+
+    #[test]
+    fn a_key_goes_to_no_address_the_user_did_not_see() {
+        let moved = CustomProviderEntryV1 { base_url: String::from("https://moved.example.com/v1"), ..lab() };
+        let named = CustomProviderEntryV1 { display_name: String::from("My lab"), ..lab() };
+        let stored = list(std::slice::from_ref(&moved));
+        assert!(stored.with(Some(&lab()), named.clone()).is_ok(), "without a key it goes along");
+        let clash = clash(stored.with_its_key(Some(&lab()), named.clone()));
+        assert_eq!((clash.stored.as_ref(), clash.parts.as_slice()), (Some(&moved), [EndpointPart::BaseUrl].as_slice()));
+        let both = CustomProviderEntryV1 { display_name: named.display_name.clone(), ..moved };
+        assert_eq!(clash.typed, both, "the form shows the address it has now");
+        let answer = stored.with_its_key(clash.stored.as_ref(), clash.typed).unwrap();
+        assert_eq!(answer.entries(), [both], "and who saves that means it");
+        assert_eq!(list(&[lab()]).with_its_key(Some(&lab()), named.clone()).unwrap().entries(), [named]);
+        assert_eq!(list(&[]).with_its_key(None, lab()).unwrap().entries(), [lab()], "a new one");
     }
 }

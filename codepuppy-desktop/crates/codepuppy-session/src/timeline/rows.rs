@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use codepuppy_contracts::entities::MessageId;
 
-use super::{ResolvedAnchor, ScrollAnchor, SessionTimeline, TimelineMessage, TimelinePart};
+use super::{MessageRole, PartContent, ResolvedAnchor, ScrollAnchor, SessionTimeline, TimelineMessage, TimelinePart};
 
 /// Nominal height of one row. A scroll position is kept as a message and a pixel offset from its top,
 /// and a page moves by whole rows: a row inside a message is as many rows of this height below its top.
@@ -23,6 +23,13 @@ const ROW_PX: i32 = 24;
 pub struct TimelineRow<'a> {
     pub message: &'a TimelineMessage,
     pub part: &'a TimelinePart,
+}
+
+impl TimelineRow<'_> {
+    /// Whether a turn begins with it.
+    pub fn begins_turn(&self) -> bool {
+        begins_turn(self.message) && self.message.parts.first().is_some_and(|first| first.id == self.part.id)
+    }
 }
 
 /// How much was looked at. It is no part of what a timeline says, so timelines are equal without it.
@@ -48,6 +55,12 @@ impl PartialEq for Visits {
 }
 
 impl Eq for Visits {}
+
+/// Whether a turn begins with `message`: with what the user said, or with what a shortened chat goes on from.
+fn begins_turn(message: &TimelineMessage) -> bool {
+    let is_summary = |part: &TimelinePart| matches!(part.content, PartContent::CompactionSummary(_));
+    message.role == MessageRole::User || message.parts.first().is_some_and(is_summary)
+}
 
 /// The messages in timeline order, each once, with the index of their rows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -170,6 +183,14 @@ impl SessionTimeline {
     /// The messages, the first one first. Only those that are taken are looked at.
     pub fn from_the_first(&self) -> impl Iterator<Item = &TimelineMessage> {
         self.messages.list.iter().inspect(|_| self.messages.visits.count(1))
+    }
+
+    /// The messages of the turn from `id` on. Only those that are taken are looked at.
+    pub fn turn_from(&self, id: &MessageId) -> impl Iterator<Item = &TimelineMessage> {
+        let place = self.messages.place(id).unwrap_or(self.messages.list.len());
+        let messages = self.messages.list.iter().skip(place).inspect(|_| self.messages.visits.count(1));
+        let of_turn = messages.enumerate().take_while(|(index, message)| *index == 0 || !begins_turn(message));
+        of_turn.map(|(_, message)| message)
     }
 
     pub fn row_count(&self) -> usize {

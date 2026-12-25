@@ -33,6 +33,7 @@ import "../native-package/builds.cases"
 import "../native-package/prove-candidates.cases"
 import "../native-package/verify-cases.cases"
 import "../native-package/services.cases"
+import "../native-package/permissions.cases"
 import {
   analyzeModule,
   analyzePort,
@@ -657,12 +658,12 @@ const foundation: FoundationInputs = {
   },
 }
 
-test("§6.8: all 12 architecture and runtime inputs are locked to one merged documentation commit", () => {
-  expect(snapshotNames.length).toBe(12)
+test("§6.8: all 14 architecture, runtime and permission inputs are locked to one merged documentation commit", () => {
+  expect(snapshotNames.length).toBe(14)
   expect(Object.keys(lock.files).sort()).toEqual([...snapshotNames].sort())
-  expect(lock.commit).toBe("5b2d256acbd871acaab0599e3fb9766219b69ced")
+  expect(lock.commit).toBe("c4d0ee1cca955f999ddfa9ebaeaaf944687d4ede")
   expect(verifySnapshot()).toBe(lock.commit)
-  for (const name of ["module-standards.json", "capability-wiring.json", "rust-workspaces.json", "runtime-resources.json"]) {
+  for (const name of ["module-standards.json", "capability-wiring.json", "rust-workspaces.json", "runtime-resources.json", "permission-acceptance.json", "permission-evidence.schema.json"]) {
     const copy = mkdtempSync(join(tmpdir(), "native-baseline-"))
     cpSync(baselineDir, copy, { recursive: true })
     expect(verifySnapshot(copy)).toBe(lock.commit)

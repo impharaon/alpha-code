@@ -624,9 +624,15 @@ pub(crate) const PROXY_USER: &str = "cp";
 /// The variables that send a process and everything it starts through the loopback proxy on `port`
 /// and nowhere else. Every client that reads them shows `credential` as Basic.
 pub fn proxy_variables(port: u16, credential: Option<&Redacted<String>>) -> Vec<(&'static str, String)> {
-    let shown = credential.map_or_else(String::new, |token| format!("{PROXY_USER}:{}@", token.expose_secret()));
-    let proxied = PROXY_VARIABLES.iter().map(|name| (*name, format!("http://{shown}127.0.0.1:{port}")));
+    let address = proxy_address("127.0.0.1", port, credential);
+    let proxied = PROXY_VARIABLES.iter().map(|name| (*name, address.expose_secret().clone()));
     proxied.chain(NO_PROXY_VARIABLES.iter().map(|name| (*name, LOOPBACK_HOSTS.to_owned()))).collect()
+}
+
+/// The proxy at `host`, as those variables name it.
+pub fn proxy_address(host: &str, port: u16, credential: Option<&Redacted<String>>) -> Redacted<String> {
+    let shown = credential.map_or_else(String::new, |token| format!("{PROXY_USER}:{}@", token.expose_secret()));
+    Redacted::new(format!("http://{shown}{host}:{port}"))
 }
 
 /// Context the egress policy sees for one request.

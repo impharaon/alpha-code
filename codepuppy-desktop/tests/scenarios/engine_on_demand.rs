@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use codepuppy_account::{Command as AccountCommand, PlatformPurposeScope, TokenPurpose};
-use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, RunPhase, ScheduleSpec, TurnOutcome};
+use codepuppy_automation::{AutomationTask, CatchUpPolicy, RunPhase, ScheduleSpec, TurnOutcome};
 use codepuppy_contracts::entities::{
     AccountEpoch, ApprovalRequestId, AutomationId, CanonicalDirectory, EngineGeneration, EnginePurpose, InboxItemId,
     ServerOwner, SessionId, WindowId,
@@ -119,11 +119,9 @@ fn hourly(name: &str) -> AutomationTask {
         prompt: String::from("brief"),
         enabled: true,
         schedule: ScheduleSpec::Interval { every_minutes: 60 },
-        overlap: OverlapPolicy::Skip,
         catch_up: CatchUpPolicy::SkipMissed,
         anchor: clock().now_utc(),
         next_due: None,
-        queued: None,
     }
 }
 
@@ -298,9 +296,8 @@ fn credentials_are_renewed_before_they_end_and_at_once_after_a_sleep_past_their_
             host.flush_background();
         }
     };
-    // Nobody does anything. These are good for the first hour of the test.
-    let until = i64::from(54 * MINUTE) - (outside.clock.now_utc().epoch_millis() - clock().now_utc().epoch_millis());
-    outside.clock.advance_millis(until.try_into().unwrap());
+    // Nobody does anything. These are good for an hour.
+    outside.clock.advance_millis(54 * MINUTE);
     rests();
     assert_eq!(asked(), 1, "the sign-in");
     outside.clock.advance_millis(MINUTE);
@@ -328,6 +325,62 @@ fn credentials_are_renewed_before_they_end_and_at_once_after_a_sleep_past_their_
     rests();
     assert!(are_good());
     assert_eq!((asked(), account_of(&host).as_deref()), (3, Some(SUBJECT)));
+}
+
+/// The clock of the machine is wrong, and is set while the application runs. What the issuer gives for an hour is good
+/// for an hour from its receipt, and is renewed five minutes before.
+#[test]
+fn credentials_last_as_long_as_they_were_given_for_whatever_the_clock_of_the_machine_shows() {
+    const MINUTE: u32 = 60_000;
+    let minutes = |count: i64| count * i64::from(MINUTE);
+    for wrong in [70, -70] {
+        let root = TempRoot::new("wrong-clock", BuildChannel::Dev);
+        let outside = Outside::new(CountingEngine::managed());
+        let shows = |by: i64| outside.clock.now_utc().checked_add_millis(minutes(by)).unwrap();
+        outside.clock.set_wall(shows(wrong));
+        // The issuer goes by its own clock.
+        let (host, _window, rt) = signed_in_host(&root, &outside);
+        let since = outside.clock.monotonic();
+        let passed = || i64::try_from(outside.clock.monotonic().saturating_elapsed_since(since) / 1_000_000).unwrap();
+        let renews = || outside.http.answer(200, &token_response_at(SUBJECT, fixtures::NOW_MS + passed()));
+        let asked = || outside.http.sent().iter().filter(|sent| sent.url.ends_with("/auth/token")).count();
+        let calls_models = TokenPurpose::platform(PlatformPurposeScope::ModelInvoke);
+        let are_good = || host.account_service().unwrap().credential_for(calls_models).is_ok();
+        let rests = || {
+            for _ in 0..3 {
+                host.poll_background();
+                host.flush_background();
+            }
+        };
+        assert!(are_good(), "{wrong}: they were received this moment");
+        outside.clock.advance_millis(50 * MINUTE);
+        rests();
+        assert_eq!((asked(), are_good()), (1, true), "{wrong}: only the sign-in");
+        renews();
+        outside.clock.advance_millis(5 * MINUTE + 1_000);
+        rests();
+        assert_eq!((asked(), are_good()), (2, true), "{wrong}: renewed before they end");
+
+        // The clock is set right, or back by hours: these are as old as they are.
+        outside.clock.set_wall(shows(-180));
+        rests();
+        assert_eq!((asked(), are_good()), (2, true), "{wrong}: no time has passed");
+        renews();
+        outside.clock.advance_millis(55 * MINUTE + 1_000);
+        rests();
+        assert_eq!((asked(), are_good()), (3, true), "{wrong}: renewed in time all the same");
+
+        // Before the next start it is set back once more: nobody can tell any more how old these are.
+        drop((host, rt));
+        outside.clock.set_wall(shows(-180));
+        let next = outside.start(&root);
+        renews();
+        for _ in 0..3 {
+            next.poll_background();
+            next.flush_background();
+        }
+        assert_eq!(asked(), 4, "{wrong}: so there are new ones");
+    }
 }
 
 /// ADR-059#runtime: the engine hears every few minutes that a window has a folder open, which keeps the

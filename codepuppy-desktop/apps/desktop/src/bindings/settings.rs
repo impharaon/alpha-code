@@ -148,13 +148,21 @@ pub fn capability_view(
 pub fn export_view(export: &LogsExport, downloads: Option<&Path>, catalog: &I18nCatalog) -> StartedView {
     let outcome = match export {
         LogsExport::Idle | LogsExport::Exporting => None,
-        LogsExport::Failed => Some(Message::LogsNotExported.into()),
-        LogsExport::Done { place } => {
+        LogsExport::Failed { why } => Some((*why).into()),
+        LogsExport::Done { place, left_out } => {
             let folder = place.parent().filter(|folder| Some(*folder) != downloads).and_then(Path::file_name);
             let folder = folder.map(|folder| folder.to_string_lossy().into_owned());
             let folder = folder.unwrap_or_else(|| catalog.text(Message::SettingsDownloads).to_owned());
             let name = place.file_name().unwrap_or_default().to_string_lossy();
-            Some(format!("{}{name}", catalog.filled(Message::SettingsLogsSavedIn, &folder)).into())
+            let mut said = format!("{}{name}", catalog.filled(Message::SettingsLogsSavedIn, &folder));
+            if !left_out.is_empty() {
+                let and = match catalog.locale() {
+                    Locale::ZhCn => "、",
+                    Locale::EnUs => ", ",
+                };
+                said += &catalog.filled(Message::SettingsLogsLeftOut, &left_out.join(and));
+            }
+            Some(said.into())
         }
     };
     StartedView { is_running: *export == LogsExport::Exporting, outcome }

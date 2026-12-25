@@ -27,18 +27,19 @@ pub mod words;
 
 pub use cron::{Cron, CronDays, CronLimits};
 pub use local_time::{LocalTime, LocalZone};
-pub use plan::{Plan, Repeat, cloud_cron, limits, upcoming};
+pub use plan::{Plan, Repeat, cloud_cron, limits, upcoming, upcoming_in_cloud};
 pub use runner::{
-    AutomationService, AutomationTask, BeginOutcome, CloudJobState, CloudJobSteps, CloudPlace, CloudRun, DueWork,
-    EndedRun, GONE, LinkedCloudJob, MAX_LIMIT_MINUTES, RecoveredRun, RunFailureReason, RunPhase, RunRecord, TaskEdit,
-    TaskOptions, TickReport, run_id_for,
+    AutomationService, AutomationTask, BeginOutcome, CloudAnswer, CloudJobState, CloudJobSteps, CloudOwner, CloudPass,
+    CloudPlace, CloudRun, CloudTurn, DueWork, EndedRun, GONE, LinkedCloudJob, MAX_LIMIT_MINUTES, RecoveredRun,
+    RunFailureReason, RunPhase, RunRecord, TaskEdit, TaskOptions, TickReport, run_id_for,
 };
-pub use schedule::{Busy, CatchUpPolicy, DueAction, DueDecision, DueSlot, OverlapPolicy, ScheduleSpec, evaluate};
+pub use schedule::{CatchUpPolicy, DueAction, DueDecision, DueSlot, ScheduleSpec, evaluate};
 pub use words::{Said, SaidTime, read_schedule};
 
 use codepuppy_contracts::entities::{
     AutomationId, AutomationRunId, CanonicalDirectory, IdError, PreviewResourceRef, StagedPromptRef, TurnId,
 };
+use codepuppy_contracts::models::EngineModelRef;
 use codepuppy_contracts::ports::{ClockPort, IdMintPort};
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure};
 use codepuppy_contracts::session::PromptDelivery;
@@ -114,6 +115,9 @@ pub enum DomainError {
     InvalidState,
     #[error("the run has no report")]
     NoReport,
+    /// Only the account called so can change it in the cloud.
+    #[error("the automation is in the cloud of another account")]
+    OfAnotherAccount(String),
     #[error("the automation state could not be stored")]
     Storage(StorageFailure),
     #[error("the automation state may not have been stored")]
@@ -151,6 +155,8 @@ pub enum TurnOutcome {
     /// The provider or the moderation list blocked the content.
     BlockedByModeration,
     Cancelled,
+    /// The engine it ran on was gone before it was done.
+    CutOff,
 }
 
 /// The engine definitely refused a staging, steering or cancel request.
@@ -177,6 +183,8 @@ pub struct StageRequest {
     /// The project the run works in; `None` for the engine's own folder.
     pub workspace_directory: Option<CanonicalDirectory>,
     pub prompt: String,
+    /// The model it is for; `None` for the engine's own choice.
+    pub model: Option<EngineModelRef>,
     pub delivery: PromptDelivery,
     pub resume: bool,
 }
@@ -278,6 +286,8 @@ pub struct AutomationContext<'a> {
     pub clock: &'a dyn ClockPort,
     /// The clock on the user's wall, by which times of the day are meant.
     pub zone: &'a LocalZone,
+    /// Nobody is signed in, because what is stored of the sign-in cannot be read.
+    pub is_sign_in_unreadable: bool,
 }
 
 #[cfg(test)]

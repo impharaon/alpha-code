@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use codepuppy_account::Edition;
-use codepuppy_automation::{AutomationTask, CatchUpPolicy, CloudJobState, LinkedCloudJob, OverlapPolicy, ScheduleSpec};
+use codepuppy_automation::{AutomationTask, CatchUpPolicy, CloudJobState, LinkedCloudJob, ScheduleSpec};
 use codepuppy_contracts::entities::{
     ApprovalRequestId, AutomationId, CanonicalDirectory, CanonicalToolId, CloudJobId, EngineGeneration, SessionId,
     ToolOrigin,
@@ -92,11 +92,9 @@ fn hourly(name: &str) -> AutomationTask {
         prompt: String::from("brief"),
         enabled: true,
         schedule: ScheduleSpec::Interval { every_minutes: 60 },
-        overlap: OverlapPolicy::Skip,
         catch_up: CatchUpPolicy::SkipMissed,
         anchor: clock().now_utc(),
         next_due: None,
-        queued: None,
     }
 }
 

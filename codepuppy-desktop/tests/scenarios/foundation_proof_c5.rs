@@ -43,7 +43,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use codepuppy_account::{Command as AccountCommand, ProcessEndpointOverrides, RenewalAction, RenewalOutcome};
-use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, RunPhase, RunRecord, ScheduleSpec};
+use codepuppy_automation::{AutomationTask, CatchUpPolicy, RunPhase, RunRecord, ScheduleSpec};
 use codepuppy_contracts::entities::{
     AccountId, ApprovalRequestId, ApprovalScope, AutomationId, CanonicalDirectory, EngineGeneration, EnginePurpose,
     MessageId, ServerOwner, SessionId, WindowId,
@@ -87,7 +87,7 @@ use codepuppy_ui::approval_part_key;
 use codepuppy_ui::host::{Ime, Key, KeyEvent, Mods, Runtime};
 use codepuppy_workspace::{MemoryPorts, MemoryScope};
 use feature_automation::FeatureAction as AutomationAction;
-use feature_conversation::{COMPOSER, TIER_BUTTON};
+use feature_conversation::{COMPOSER, TIER_BUTTON, TIERS};
 use feature_settings::FeatureAction as SettingsAction;
 use production::*;
 use serde_json::{Value, json};
@@ -724,17 +724,12 @@ impl Desk {
 
     /// Picks `tier` next to the composer of `window`. The next prompt goes out in it.
     fn choose_tier(&mut self, window: usize, tier: PermissionTier) {
-        let choice = match tier {
-            PermissionTier::ReadOnly => "conversation/tier-read-only",
-            PermissionTier::Ask => "conversation/tier-ask",
-            PermissionTier::Auto => "conversation/tier-auto",
-            PermissionTier::FullUnsandboxed => "conversation/tier-unsandboxed",
-        };
+        let choice = format!("{TIERS}#{}", PermissionTier::ALL.iter().position(|offered| *offered == tier).unwrap());
         self.press(window, TIER_BUTTON);
         self.turn();
-        self.press(window, choice);
+        press_only(self.rt(window), &choice);
         self.turn();
-        assert!(!self.drawn(window, choice), "the selector closes with the choice");
+        assert!(!self.drawn(window, &choice), "the selector closes with the choice");
     }
 
     /// Signs in, waits for the folder, picks the platform's model in `window` and turns it to its
@@ -766,8 +761,9 @@ impl Desk {
             |key: &str| key.starts_with("conversation/item-") && key.trim_end_matches(":block0").ends_with(":body");
         let elements = self.windows[window].1.elements().into_iter();
         let rows = elements.filter(|info| info.key.as_deref().is_some_and(row) && !info.exiting);
-        let rows: BTreeMap<_, _> = rows.filter_map(|info| Some((info.key, info.text.or(info.label)?))).collect();
-        rows.into_values().collect()
+        let mut rows: Vec<_> = rows.filter_map(|info| Some((info.key, info.text.or(info.label)?))).collect();
+        rows.dedup_by(|row, before| row.0 == before.0);
+        rows.into_iter().map(|(_, text)| text).collect()
     }
 
     fn frame_waits(&self) -> (u64, u64) {
@@ -1219,7 +1215,7 @@ fn a_renewed_credential_and_a_moved_route_reach_the_next_turn_of_the_same_accoun
 
     // The credential is renewed: the engine that runs sends the new one.
     let generation = account.snapshot().credential_generation;
-    let renewal = account.begin_or_join_renewal(epoch, fixtures::MODEL_INVOKE, generation).unwrap();
+    let renewal = account.begin_or_join_renewal(epoch, generation).unwrap();
     let RenewalAction::Initiate { ticket_id, .. } = renewal else { panic!("{renewal:?}") };
     let renewed = RenewalOutcome::Renewed { credentials: fixtures::issued("renewed"), discovery: None };
     account.settle_renewal(ticket_id, epoch, renewed).unwrap();
@@ -1434,12 +1430,15 @@ fn reasoning_of_a_running_conversation_follows_the_settings_page_and_its_approva
     desk.press(settings, "settings/tab-tools");
     assert!(!desk.drawn(settings, "settings/auto-approve"), "the retired switch is on no page");
     desk.begin_chat(&machine, chat);
-    let shown = |desk: &Desk, text: &str| desk.rows(chat).iter().any(|row| row == text);
+    let shown = |desk: &Desk, text: &str| {
+        desk.windows[chat].1.elements().into_iter().any(|info| info.text.as_deref() == Some(text))
+    };
 
     // What the model thinks is shown beside what it says. The settings have no switch for that.
     machine.model.answers_next(Answer::Thought { reasoning: "weighing it up", text: "reply-thought" });
     desk.send(chat, "think");
     desk.replied(chat, "reply-thought");
+    unfold_steps(desk.rt(chat));
     assert!(shown(&desk, "weighing it up") && shown(&desk, "reply-thought"));
     desk.press(settings, "settings/tab-general");
     assert!(!desk.drawn(settings, "settings/show-reasoning-summaries"), "the retired switch is on no page");
@@ -1545,11 +1544,9 @@ fn a_chat_and_the_run_beside_it_share_the_engine_of_this_repository_and_only_the
         prompt: String::from("write the brief"),
         enabled: true,
         schedule: ScheduleSpec::Interval { every_minutes: 5 },
-        overlap: OverlapPolicy::Skip,
         catch_up: CatchUpPolicy::SkipMissed,
         anchor: machine.outside.clock.now_utc(),
         next_due: None,
-        queued: None,
     };
     desk.host.upsert_automation(task).unwrap();
     machine.outside.clock.advance_millis(5 * 60_000);

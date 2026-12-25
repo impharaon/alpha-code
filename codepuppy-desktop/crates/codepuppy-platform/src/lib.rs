@@ -7,12 +7,14 @@ use std::path::PathBuf;
 use codepuppy_contracts::entities::AccountEpoch;
 
 pub mod addon_runners;
+pub mod applications;
 pub mod assets;
 pub mod clock;
 pub mod credentials;
 pub mod crypto;
 pub mod data_root;
 pub mod disk_image;
+pub mod docker;
 mod ed25519;
 pub mod fence;
 pub mod filesystem;
@@ -32,6 +34,7 @@ pub mod redaction;
 pub mod release_manifest;
 pub mod repository;
 pub mod rpc_child;
+pub mod running_programs;
 pub mod signature;
 pub mod single_instance;
 mod subprocess;
@@ -56,15 +59,15 @@ pub use fence::{
 };
 pub use filesystem::{
     DEFAULT_PREVIEW_CHUNK_BYTES, FoundPlace, PlacesSought, PlatformFolderGit, PlatformPreviewReader,
-    PlatformWorkspaceFs, own_folder, restat_directory, restat_within,
+    PlatformWorkspaceFs, find_place, own_folder, restat_directory, restat_within,
 };
 pub use fs_identity::{
     ContainedFile, ContainmentError, DirectoryIdentity, contained_file, digest_contained_file, directory_identity,
     resolve_contained_file,
 };
 pub use hardening::{
-    make_executable, owner_only_effective, restrict_directory_to_owner, restrict_file_to_owner, sync_directory,
-    windows_owner_only_acl_args,
+    exchange, make_executable, owner_only_effective, restrict_directory_to_owner, restrict_file_to_owner,
+    sync_directory, windows_owner_only_acl_args,
 };
 pub use login_shell::{LoginShell, ShellExports, user_variable};
 pub use network::{

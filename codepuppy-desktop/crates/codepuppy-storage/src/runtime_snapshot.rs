@@ -65,21 +65,41 @@ fn trust_column<S: Serializer>(decision: &TrustDecision, serializer: S) -> Resul
     serializer.serialize_str(decision.column())
 }
 
-/// Where a package is installed: `"global"` or the project's key and folder.
+/// Where a package is installed: `"global"` or the project's key and folder. `scope_key` is the ledger's; the engine
+/// is told [`Self::engine_key`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RuntimeScope {
     Global,
     Project { scope_key: String, project_path: String },
 }
 
+/// The key the engine knows the project at `project_path` by, and compares with that of the folder it runs in
+/// (`directoryKey` of `codepuppy-runtime-plugins.ts`, `readProjectTrustEntry` of `project-trust-truth.ts`). The
+/// ledger's own key for a project is another one, and means nothing to it.
+pub fn engine_project_key(project_path: &str) -> String {
+    Sha256Digest::hash_bytes(project_path.as_bytes()).to_hex()
+}
+
+impl RuntimeScope {
+    /// What the engine calls it (`scopeKey` of `packages/plugin/src/codepuppy-runtime-plugins.ts`): nothing where it
+    /// is global, else [`engine_project_key`] of the project's folder.
+    pub fn engine_key(&self) -> String {
+        match self {
+            Self::Global => String::new(),
+            Self::Project { project_path, .. } => engine_project_key(project_path),
+        }
+    }
+}
+
 impl Serialize for RuntimeScope {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
             Self::Global => serializer.serialize_str("global"),
-            Self::Project { scope_key, project_path } => {
+            Self::Project { project_path, .. } => {
+                let key = self.engine_key();
                 let mut scope = BTreeMap::new();
                 scope.insert("projectPath", project_path);
-                scope.insert("scopeKey", scope_key);
+                scope.insert("scopeKey", &key);
                 scope.serialize(serializer)
             }
         }

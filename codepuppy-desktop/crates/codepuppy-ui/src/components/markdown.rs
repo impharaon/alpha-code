@@ -4,29 +4,36 @@
 use std::borrow::Cow;
 use std::hash::Hash;
 use std::rc::Rc;
+use std::sync::Arc;
 
-use rune::{Beat, Easing, El, LinkHandler, LoopSpec, Sequence, TxHandler, col, el, memo, row};
+use rune::{Beat, Easing, El, LinkHandler, LoopSpec, Sequence, col, el, memo, row};
 
 use super::code::code_block;
-use super::draw::Draw;
+use super::draw::{Draw, Picture, copied_words};
 use super::layout::{TextSize, Weight};
-use super::{Fact, Part};
+use super::{Fact, NodeKey, Part};
 use crate::Role;
 use crate::i18n::Message;
 use crate::render::UiIntent;
 
 mod blocks;
+mod data;
 mod file;
+mod json;
 mod measures;
 mod parse;
+mod pictures;
 
 pub use file::MarkdownFile;
 
 use blocks::Page;
-use measures::{ANSWER, FILE};
+use data::Data;
+use measures::{ANSWER, FILE, QUIET};
 use parse::{Block, blocks, each_words};
+use pictures::{Known, Pictures, addresses};
 
-/// The longest text that is drawn, in letters. What is longer is cut there and counts as finished.
+/// The longest text that is drawn, in letters. What is longer is cut there and counts as finished. No text has
+/// as many blocks.
 const LONGEST: usize = 60_000;
 
 /// The widest an answer gets, and a file: longer lines are hard to read.
@@ -42,25 +49,46 @@ const BLINK: &[Beat] = &[
 ];
 
 /// A text in Markdown: paragraphs, headings, lists, tables, quotes, code in colours with a button that copies
-/// it, and links. A selection goes over all of it, and is copied as text.
+/// it, links and pictures. A selection goes over all of it, and is copied as text.
 ///
 /// While the text grows only its last block is made again: those before it stay as they are, at their place.
 ///
+/// A block of code in the language `datatable` is a table written as data, and drawn as a
+/// [`DataTable`](super::DataTable) once all of it is there.
+///
 /// A press on a link arrives as [`UiIntent::Choose`] with the key of the text and the number of the link;
-/// [`markdown_link`] tells its address, and [`MarkdownFile::link`] that of one in a file.
+/// [`markdown_link`] tells its address, and [`MarkdownFile::link`] that of one in a file. [`markdown_pictures`]
+/// tells which pictures the page loads. Many texts on one page send under one name and are told apart by their
+/// numbers: [`Markdown::among`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Markdown {
-    pub key: &'static str,
+    pub key: NodeKey,
+    pub list: &'static str,
+    pub first: usize,
     pub text: String,
     pub is_streaming: bool,
+    pub is_quiet: bool,
     pub file: Option<MarkdownFile>,
     pub opens: Option<&'static str>,
+    pub export: Option<&'static str>,
+    pub pictures: Option<(&'static str, Known)>,
 }
 
 impl Markdown {
     pub fn new(key: &'static str, text: impl Into<String>) -> Markdown {
-        Markdown { key, text: text.into(), is_streaming: false, file: None, opens: None }
+        Markdown {
+            key: key.into(),
+            list: key,
+            first: 0,
+            text: text.into(),
+            is_streaming: false,
+            is_quiet: false,
+            file: None,
+            opens: None,
+            export: None,
+            pictures: None,
+        }
     }
 
     /// What a file says: set as a page that is read, with its notes, and its HTML as it is written.
@@ -68,13 +96,43 @@ impl Markdown {
         Markdown { file: Some(file), ..Markdown::new(key, "") }
     }
 
+    /// One of many that send as this one does: `key` is its own, and `first` is added to the numbers it sends,
+    /// which are below 2^32.
+    #[must_use]
+    pub fn among(self, key: impl Into<NodeKey>, first: usize) -> Markdown {
+        Markdown { key: key.into(), first, ..self }
+    }
+
     with! {
         /// Whether it is still being written: a cursor stands under it.
         fn streaming(is_streaming: bool) => is_streaming = is_streaming;
+        /// It stands back behind an answer: what was said between two steps, what a shortened history keeps.
+        fn quiet() => is_quiet = true;
         /// The blocks that are drawings, charts and tables written as data have a button that opens them by
         /// themselves. A press on it arrives as [`UiIntent::Choose`] with `list` and a number;
         /// [`markdown_block`] tells which block that is.
         fn opens(list: &'static str) => opens = Some(list);
+        /// The tables written as data have a button that saves them. A press on it arrives as
+        /// [`UiIntent::Choose`] with `list` and a number; [`markdown_table`] tells what the file holds.
+        fn export(list: &'static str) => export = Some(list);
+        /// The pictures that came, by their addresses, and `None` for one that cannot be shown. One of
+        /// [`markdown_pictures`] that is not among them is on its way, and nothing stands in its place yet.
+        /// Without a page that loads them there are only their words.
+        ///
+        /// A right click on a picture offers to copy it, and to save its file: that arrives as
+        /// [`UiIntent::Choose`] with `list` and its place in [`markdown_pictures`].
+        fn pictures(list: &'static str, known: impl IntoIterator<Item = (String, Option<Picture>)>)
+            => pictures = Some((list, known.into_iter().collect()));
+    }
+
+    /// What there is of the pictures, to see when one came.
+    fn seen(&self) -> impl Hash + use<> {
+        let known = self.pictures.iter().flat_map(|(_, known)| known);
+        let seen = known.map(|(address, picture)| {
+            let pixels = picture.as_ref().map(|Picture { rgba, .. }| Arc::as_ptr(rgba).cast::<u8>() as usize);
+            (address.clone(), pixels)
+        });
+        (self.pictures.is_some(), seen.collect::<Vec<_>>())
     }
 }
 
@@ -98,6 +156,29 @@ pub fn markdown_block(text: &str, number: usize) -> Option<(String, String)> {
     let blocks = blocks(shown(text));
     let (language, source) = blocks.get(number)?.figure()?;
     Some((language.to_owned(), source.to_owned()))
+}
+
+/// The addresses of the pictures in `text` that are shown, each once and in their order. The released client
+/// loads them without asking as soon as they are written: `https:` from the web, `data:` from the text itself.
+/// Any other address is never loaded.
+pub fn markdown_pictures(text: &str) -> Vec<String> {
+    addresses(&blocks(shown(text))).into_iter().map(str::to_owned).collect()
+}
+
+/// The content of the file for the button with this number of a table in `text`: CSV, the rows as they were
+/// sorted when it was pressed. The released client asks where to save it, as 「数据表.csv」
+/// ([`Message::AnswerTable`]).
+pub fn markdown_table(text: &str, number: usize) -> Option<String> {
+    let order = (number / LONGEST).checked_sub(1);
+    let blocks = blocks(shown(text));
+    let source = blocks.get(number % LONGEST)?.data()?;
+    Some(Data::read(source).ok()?.file(order.map(|order| (order / 2, order % 2 == 1))))
+}
+
+/// The number that stands for the table in the block `index`, sorted by a column, from the last to the first or
+/// not.
+fn table_number(index: usize, sorted: Option<(usize, bool)>) -> usize {
+    index + LONGEST * sorted.map_or(0, |(column, is_down)| 1 + 2 * column + usize::from(is_down))
 }
 
 /// The key of the link with this number in the text `key`.
@@ -128,7 +209,7 @@ pub(super) fn blocks_made() -> usize {
 
 impl Part for Markdown {
     fn key(&self) -> &str {
-        self.key
+        &self.key
     }
 
     fn role(&self) -> Role {
@@ -136,70 +217,97 @@ impl Part for Markdown {
     }
 
     fn facts(&self, tell: &mut dyn FnMut(Fact<'_>)) {
-        for listbox in [Some(self.key), self.opens] {
-            tell(Fact::Sends(listbox.map(|listbox| UiIntent::Choose { listbox, index: 0 })));
+        for list in [Some(self.list), self.opens, self.export, self.pictures.as_ref().map(|(list, _)| *list)] {
+            tell(Fact::Sends(list.map(|listbox| UiIntent::Choose { listbox, index: 0 })));
         }
     }
 
     fn draw(&self, draw: &Draw<'_>) -> El {
-        let key = self.key;
-        let send = draw.memory.sender(key, &draw.send);
+        let key = &*self.key;
+        let later = draw.lasting(key);
+        let version = (
+            (&self.text, self.file.as_ref().map(MarkdownFile::mark), self.list, self.first),
+            (self.is_streaming, self.is_quiet),
+            (self.opens, self.export, self.seen()),
+            look(draw),
+            draw.memory.digest_in(key),
+        );
+        memo(key.to_owned(), version, || later.draw(|draw| self.page(draw)))
+    }
+}
+
+impl Markdown {
+    /// All of the text, on a page that lasts.
+    fn page(&self, draw: &Draw<'_>) -> El {
+        let (key, list, first) = (&*self.key, self.list, self.first);
+        let words = shown(&self.text);
+        let (blocks, is_cut) = match &self.file {
+            Some(file) => (Cow::Borrowed(file.blocks()), file.is_cut()),
+            None => (Cow::Owned(blocks(words)), words.len() < self.text.len()),
+        };
+        let is_growing = self.is_streaming && !is_cut;
         let is_file = self.file.is_some();
-        let form = (self.is_streaming, self.file.as_ref().map(MarkdownFile::mark), self.opens);
-        let version = (&self.text, form, look(draw), draw.memory.copied_in(key));
-        memo(key, version, || {
-            let words = shown(&self.text);
-            let (blocks, is_cut) = match &self.file {
-                Some(file) => (Cow::Borrowed(file.blocks()), file.is_cut()),
-                None => (Cow::Owned(blocks(words)), words.len() < self.text.len()),
-            };
-            let opens = Rc::clone(&send);
-            let press = LinkHandler::from_erased(move |state, link, _| {
-                if let Some(index) = number_of(link) {
-                    send(state, UiIntent::Choose { listbox: key, index });
-                }
-            });
-            let ends = blocks.len();
-            let page = Page::new(draw, key, if is_file { &FILE } else { &ANSWER }, press);
-            let mut last: Option<f32> = None;
-            let drawn = blocks.iter().enumerate().map(|(index, block)| {
-                let (above, under) = page.room(block, 0);
-                // Whatever the first block of a file asks for, the page has its own edge.
-                let first = if is_file { 0.0 } else { above };
-                let gap = last.replace(under).map_or(first, |last| last.max(above));
-                let key = format!("{key}:block{index}");
-                // What is still being written cannot be drawn yet.
-                let is_whole = !self.is_streaming || index + 1 < ends;
-                let figure = self.opens.filter(|_| is_whole).zip(block.figure());
-                let version =
-                    (block, is_file, figure.is_some(), gap.to_bits(), look(draw), draw.memory.copied_in(&key));
-                memo(key.clone(), version, || {
-                    let Some((listbox, (language, source))) = figure else {
-                        return page.block(&key, block, 0).mt(gap);
-                    };
-                    let send = Rc::clone(&opens);
-                    let open = TxHandler::from_erased(move |state, _| {
-                        send(state, UiIntent::Choose { listbox, index });
-                    });
-                    code_block(draw, &key, source, language, Some(open)).mt(gap)
-                })
-            });
-            let widest = if is_file { WIDEST_FILE } else { WIDEST };
-            let mut whole = col().w_full().max_w(widest).role(Role::Group.aria()).selection_group(true).children(drawn);
-            let under = last.unwrap_or_default();
-            if self.is_streaming && !is_cut {
-                let accent = draw.palette().accent.color();
-                let blink = LoopSpec::sequence(Sequence::new(BLINK).repeating().fps(20.0));
-                let cursor = el().size(6.0, 15.0).ml(2.0).mt(5.0).radius(1.0).fill(accent).looping(blink);
-                whole = whole.child(row().mt(under).h(page.line()).items_start().a11y_hidden().child(cursor));
-            } else if is_cut {
-                let ink = draw.palette().text_muted;
-                let words = draw.words(draw.word(Message::AnswerCut), TextSize::Caption, Weight::Regular, ink);
-                whole = whole.child(words.mt(under.max(6.0)).role("note"));
-            } else {
-                whole = whole.pb(under);
+        let measures = match self.is_quiet {
+            _ if is_file => &FILE,
+            true => &QUIET,
+            false => &ANSWER,
+        };
+        let send = Rc::clone(&draw.send);
+        let press = LinkHandler::from_erased(move |state, link, _| {
+            if let Some(number) = number_of(link) {
+                send(state, UiIntent::Choose { listbox: list, index: first + number });
             }
-            whole
-        })
+        });
+        let pictures = self.pictures.as_ref();
+        let pictures = pictures.map(|(list, known)| Pictures { list, known, addresses: addresses(&blocks) });
+        let page = Page::new(draw, (key, list, first), measures, press, pictures);
+        let seen = self.seen();
+        let mut last: Option<f32> = None;
+        let drawn = blocks.iter().enumerate().map(|(index, block)| {
+            let (above, under) = page.room(block, 0);
+            // Whatever the first block of a file asks for, the page has its own edge.
+            let top = if is_file { 0.0 } else { above };
+            let gap = last.replace(under).map_or(top, |last| last.max(above));
+            let key = format!("{key}:block{index}");
+            // What is still being written cannot be drawn yet.
+            let figure = block.figure().filter(|_| !is_file && !(is_growing && block.is_open()));
+            let version = (
+                (block, figure.is_some()),
+                (is_file, self.is_quiet),
+                (self.opens, self.export, &seen),
+                gap.to_bits(),
+                look(draw),
+                draw.memory.digest_in(&key),
+            );
+            memo(key.clone(), version, || {
+                let Some((language, source)) = figure else { return page.block(&key, block, 0).mt(gap) };
+                let sent = |list: Option<&'static str>, number: usize| {
+                    list.map(|listbox| UiIntent::Choose { listbox, index: first + number })
+                };
+                let open = sent(self.opens, index);
+                let drawn = if block.data().is_some() {
+                    page.data(&key, source, open, |sorted| sent(self.export, table_number(index, sorted)))
+                } else {
+                    code_block(draw, &key, source, language, open.map(|open| draw.press(open)))
+                };
+                drawn.mt(gap)
+            })
+        });
+        let whole = col().w_full().max_w(if is_file { WIDEST_FILE } else { WIDEST }).role(Role::Group.aria());
+        let mut whole = whole.selection_group(true).selection_copy(copied_words).children(drawn);
+        let under = last.unwrap_or_default();
+        if is_growing {
+            let accent = draw.palette().accent.color();
+            let blink = LoopSpec::sequence(Sequence::new(BLINK).repeating().fps(20.0));
+            let cursor = el().size(6.0, 15.0).ml(2.0).mt(5.0).radius(1.0).fill(accent).looping(blink);
+            whole = whole.child(row().mt(under).h(page.line()).items_start().a11y_hidden().child(cursor));
+        } else if is_cut {
+            let ink = draw.palette().text_muted;
+            let words = draw.words(draw.word(Message::AnswerCut), TextSize::Caption, Weight::Regular, ink);
+            whole = whole.child(words.mt(under.max(6.0)).role("note"));
+        } else {
+            whole = whole.pb(under);
+        }
+        whole
     }
 }

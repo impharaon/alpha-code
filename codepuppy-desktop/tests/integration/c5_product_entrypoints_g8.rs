@@ -31,13 +31,13 @@ mod wave2;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::mpsc::channel;
-use std::sync::{Arc, Mutex};
 use std::thread;
 
 use codepuppy_account::PlatformPurposeScope;
-use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, RunPhase, ScheduleSpec};
+use codepuppy_automation::{AutomationTask, CatchUpPolicy, RunPhase, ScheduleSpec};
 use codepuppy_cloud::{CloudToolCall, DispatchOutcome, FirstPartyCloudTool, ModerationVerdict};
 use codepuppy_contracts::entities::{
     AccountEpoch, AutomationId, CanonicalDirectory, EngineGeneration, EnginePurpose, InstallScope, PackageId,
@@ -69,6 +69,7 @@ use codepuppy_extensions::governance::PackageRuntimeState;
 use codepuppy_extensions::supervisor::TripReason;
 use codepuppy_platform::web_surface::{EpochWipeReport, WalletOwner};
 use codepuppy_storage::packages_db::{ComponentRecord, LedgerComponentKind, PackageInstall};
+use codepuppy_ui::components::Component;
 use codepuppy_ui::host::{A11yRole, Env, Ime, Key, Mods, Runtime};
 use codepuppy_ui::{I18nCatalog, Locale, Message, Node, ThemeChoice, action_list_key, list_item_key};
 use codepuppy_workspace::{ClearAbortReason, ClearLevel, ClearPhase};
@@ -213,9 +214,9 @@ fn assert_blocked(rt: &mut Runtime<WindowShell>, reason: SelectedInvalidReason, 
         fill(rt, "models/draft", draft);
     }
     press(rt, "models/send");
-    assert_eq!(says(rt, "models/send-blocked"), Some(Message::send_block(blocked).key()));
+    assert_eq!(says(rt, "models/send-blocked"), Some(Message::send_block(blocked, false).key()));
     press(rt, "models/picker");
-    assert_eq!(says(rt, "models/picker-send-blocked"), Some(Message::send_block(blocked).key()));
+    assert_eq!(says(rt, "models/picker-send-blocked"), Some(Message::send_block(blocked, false).key()));
 }
 
 /// AC-03, AC-07: an endpoint of the user's own is typed in, partly with an input method, chosen, and
@@ -326,10 +327,9 @@ fn the_conversation_entry_settles_one_answer_and_never_sends_twice() {
     // the chip says, and the file goes out as it is.
     let film = b"not really a film";
     std::fs::write(world.folder.path.join("会议.mp4"), film).unwrap();
-    fill(&mut rt, "conversation/attachment-input", "会议.mp4");
-    press(&mut rt, "conversation/attach");
+    attach(&mut rt, &world.folder.path.join("会议.mp4"));
     let failed = Some(Message::ConversationTranscriptFailed.key());
-    until(&mut rt, "the chip", |rt| badge(rt, "conversation/chip-0:status") == failed);
+    until(&mut rt, "the chip", |rt| said_of_file(rt, 0) == failed);
     let asked = host.engine_controls();
     let digest = Sha256Digest::hash_bytes(film);
     let of_film =
@@ -650,12 +650,20 @@ fn the_customization_entry_installs_signs_in_quarantines_and_removes() {
         asked("disconnect") == 1
     });
     assert_eq!(world.engine.state().connectors["codepuppy-video"], "disabled");
-    assert!(!watched.last().answers());
     assert_eq!((asked("connect"), world.agreed()), (1, agreed));
     until(&mut rt, "the connector to be let go of", |_| stopped() == 1);
     try_it(&mut rt);
     assert_eq!((host.job_error(id_of(&rt)), page_says(&rt)), (None, healthy.clone()));
     assert_eq!((asked("connect"), started()), (2, 2), "the next use connected it once more");
+
+    // It ran a moment ago, and its program is gone since: it is started for the test, and the page says at what.
+    let gone = "[codepuppy:dependency_missing] ENOENT: no such file or directory, posix_spawn 'uvx'";
+    world.engine.state().breaks.insert("codepuppy-video".into(), gone);
+    assert_eq!(world.engine.state().connectors["codepuppy-video"], "connected");
+    try_it(&mut rt);
+    let because = "This test failed: A program it needs to start is missing";
+    assert_eq!((page_says(&rt).as_deref(), asked("connect")), (Some(because), 3));
+    assert_eq!(status(&rt), Message::CustomizationConnectorFailed.key());
     choose_in(&mut rt, DETAIL_MENU, Message::CustomizationTurnOn);
     assert_eq!(status(&rt), Message::CustomizationWordOff.key());
     choose_in(&mut rt, DETAIL_MENU, Message::CustomizationRemove);
@@ -948,7 +956,6 @@ struct Watched {
     launcher: Arc<dyn ConnectorLauncher>,
     started: AtomicUsize,
     stopped: Arc<AtomicUsize>,
-    last: Mutex<Option<Arc<dyn ConnectorInstance>>>,
 }
 
 struct WatchedConnector {
@@ -958,12 +965,7 @@ struct WatchedConnector {
 
 impl Watched {
     fn over(launcher: Arc<dyn ConnectorLauncher>) -> Watched {
-        Watched { launcher, started: AtomicUsize::new(0), stopped: Arc::default(), last: Mutex::default() }
-    }
-
-    /// The connector that was started last.
-    fn last(&self) -> Arc<dyn ConnectorInstance> {
-        self.last.lock().unwrap().clone().expect("a connector was started")
+        Watched { launcher, started: AtomicUsize::new(0), stopped: Arc::default() }
     }
 }
 
@@ -975,16 +977,11 @@ impl ConnectorLauncher for Watched {
     ) -> Result<Arc<dyn ConnectorInstance>, StartFailure> {
         let connector = self.launcher.launch(launch, start)?;
         self.started.fetch_add(1, SeqCst);
-        *self.last.lock().unwrap() = Some(Arc::clone(&connector));
         Ok(Arc::new(WatchedConnector { connector, stopped: Arc::clone(&self.stopped) }))
     }
 }
 
 impl ConnectorInstance for WatchedConnector {
-    fn answers(&self) -> bool {
-        self.connector.answers()
-    }
-
     fn stop(&self, within_ms: u32) -> StopReport {
         self.stopped.fetch_add(1, SeqCst);
         self.connector.stop(within_ms)
@@ -1029,11 +1026,9 @@ fn hourly(world: &World, id: &str, prompt: &str) -> AutomationTask {
         prompt: prompt.to_owned(),
         enabled: true,
         schedule: ScheduleSpec::Interval { every_minutes: 60 },
-        overlap: OverlapPolicy::Skip,
         catch_up: CatchUpPolicy::SkipMissed,
         anchor: world.clock.now_utc(),
         next_due: None,
-        queued: None,
     }
 }
 
@@ -1127,8 +1122,8 @@ fn the_automation_entry_runs_each_slot_once_with_and_without_a_window() {
     assert_eq!(text_of(&rt, "automation/run-0-cloud-0-status"), succeeded);
     assert_eq!(world.platform.state().dispatched.len(), 1);
 
-    // The engine takes the next one, and its answer is lost before the application ends. The next
-    // start finds that very run by its own id and lets it go on; nothing is sent again.
+    // The engine takes the next one, its answer is lost, and the application ends, which ends the engine and the
+    // turn. The next start finds that very run by its own id and says that it was not done; nothing is sent again.
     world.engine.state().lose_next_answer = true;
     press(&mut rt, "automation/run-now");
     until(&mut rt, "the run", |rt| sent() == 3 && runs_of(host_of(rt)).len() == 3);
@@ -1137,15 +1132,14 @@ fn the_automation_entry_runs_each_slot_once_with_and_without_a_window() {
     drop((rt, host));
     let host = world.start();
     let mut rt = window(&host, Surface::Automations);
-    let session = lost.staged.session_id.as_str();
-    keep_going(&world, &host, "the run that was found", |_| world.engine.is_running(session));
-    world.engine.end_turn(session);
-    keep_going(&world, &host, "the end of the run", |host| has_ended(host, 2));
+    keep_going(&world, &host, "the end of the run", |host| runs_of(host)[2].phase.is_terminal());
     let runs = runs_of(&host);
     assert_eq!((runs.len(), sent()), (3, 3), "every run was sent once: {runs:?}");
     assert_eq!((&runs[2].run_id, &runs[2].staged), (&lost.run_id, &lost.staged));
     show_automation(&mut rt, "brief");
-    assert_eq!(last_run(&rt), succeeded);
+    assert_eq!(last_run(&rt), Some(said(&rt, Message::AutomationRunFailed)));
+    let result = text_of(&rt, "automation/run-0-result");
+    assert_eq!(result.as_deref(), Some("The engine ended halfway, so this run wasn’t finished"));
     world.nothing_left_this_computer();
 }
 
@@ -1294,7 +1288,7 @@ fn chinese_is_composed_chosen_given_up_and_sent_as_it_was_written() {
     let mut rt = window(&host, Surface::Conversation);
     ready_to_chat(&world, &mut rt, "acct_i");
     let composing = |rt: &Runtime<WindowShell>| match node(rt, COMPOSER) {
-        Some(Node::Textbox { preedit, .. }) => preedit,
+        Some(Node::Component(Component::ComposerSurface(field))) => field.preedit,
         other => panic!("{other:?}"),
     };
     press(&mut rt, COMPOSER);

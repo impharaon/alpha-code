@@ -65,6 +65,22 @@ fn a_chat_goes_on_in_the_tier_of_its_last_message_in_every_window_and_no_other_c
     assert_eq!(send(&mut sessions, &elsewhere, "three", &engine, &ids).as_deref(), Some(ASK_AGENT));
 }
 
+/// Whoever puts the agent of a prompt in force has to know which tier the chat showed: the session may have been
+/// left with another one.
+#[test]
+fn a_prompt_says_which_tier_its_chat_showed() {
+    let (mut sessions, engine, ids) = (SessionService::new(), engine(), SequentialIdMint::default());
+    let shown = |engine: &ScriptedEngine| engine.sent.lock().unwrap().last().unwrap().tier;
+    let (new, unknown) = (key(1, None), key(1, Some("ses_9")));
+    send(&mut sessions, &new, "hi", &engine, &ids);
+    assert_eq!(shown(&engine), Some(PermissionTier::Auto));
+    send(&mut sessions, &unknown, "hi", &engine, &ids);
+    assert_eq!(shown(&engine), None);
+    choose(&mut sessions, &unknown, PermissionTier::Ask);
+    send(&mut sessions, &unknown, "hi", &engine, &ids);
+    assert_eq!(shown(&engine), Some(PermissionTier::Ask));
+}
+
 /// The engine keeps the agent of a chat until a prompt names another one, so going back to automatic
 /// names one.
 #[test]
@@ -134,6 +150,25 @@ fn a_chat_from_before_this_start_goes_on_in_the_tier_its_history_says() {
     let own = key(1, Some("ses_own"));
     sessions.apply_history(session("ses_own"), history("msg_z", Some("build"))).unwrap();
     assert_eq!(send(&mut sessions, &own, "three", &engine, &ids), None);
+}
+
+/// `restore` (AC-12 of the four tiers): what waits in a chat goes on in the tier it was sent in, not in the one that
+/// was picked since and never sent.
+#[test]
+fn the_tier_a_chat_was_sent_in_is_not_the_one_picked_for_the_next_prompt() {
+    let (mut sessions, engine, ids) = (SessionService::new(), engine(), SequentialIdMint::default());
+    let chat = key(1, Some("ses_1"));
+    assert_eq!(sessions.snapshot().submitted_tier(&chat), None);
+    for (sent, picked) in [
+        (PermissionTier::FullUnsandboxed, PermissionTier::ReadOnly),
+        (PermissionTier::Ask, PermissionTier::FullUnsandboxed),
+    ] {
+        choose(&mut sessions, &chat, sent);
+        send(&mut sessions, &chat, "one", &engine, &ids);
+        choose(&mut sessions, &chat, picked);
+        let tiers = (sessions.snapshot().tier(&chat), sessions.snapshot().submitted_tier(&chat));
+        assert_eq!(tiers, (Some(picked), Some(sent)));
+    }
 }
 
 /// The first prompt may be learned to be admitted only after the second one was.

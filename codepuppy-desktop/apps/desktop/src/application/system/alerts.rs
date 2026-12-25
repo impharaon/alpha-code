@@ -3,8 +3,8 @@
 //! one place that decides, by the switches of the settings, whether a notice is shown and which sound is
 //! heard; whoever has something to tell says only what happened.
 //!
-//! As in the released client the two are decided apart: the sound is heard in front of the application as
-//! well, and a notice about a chat is not shown there. What happens without a chat is always told: an
+//! As in the released client the two are decided apart: the sound is heard wherever the user is, and a notice
+//! about a chat is left out only in front of a window that has it. What happens without a chat is always told: an
 //! automation has a switch of its own, and a job of the cloud and a copy of the chats have none.
 
 use std::path::Path;
@@ -14,10 +14,11 @@ use codepuppy_contracts::entities::CloudJobId;
 use codepuppy_permissions::fingerprint::ApprovalAction;
 use codepuppy_platform::system::notifications::{Notice, NotificationPage, NotificationTarget};
 use codepuppy_platform::system::sounds::SoundPort;
-use codepuppy_session::timeline::PartContent;
+use codepuppy_session::timeline::{ExecutionStatus, PartContent};
 use feature_settings::AlertKind;
 
 use super::*;
+use crate::bindings::cloud_task::kind_name;
 
 /// Something the user is told of.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -88,7 +89,7 @@ impl HostCore {
         let ui = settings.ui.as_ref().map(|ui| &ui.value);
         let sounds = ui.map(|ui| &ui.sounds).filter(|sounds| kind.sound_enabled(sounds));
         let sound = sounds.map(|sounds| kind.sound(sounds).to_owned());
-        let is_wanted = || ui.is_some_and(|ui| kind.notified(&ui.notifications)) && !self.is_in_front();
+        let is_wanted = || ui.is_some_and(|ui| kind.notified(&ui.notifications)) && !self.is_seen(&notice.target);
         let is_shown = is_always_shown || is_wanted();
         notice.sound = sound.is_some() && self.system.alerts.sounds.is_none();
         let played = self.system.alerts.sounds.clone().zip(sound);
@@ -109,23 +110,51 @@ impl HostCore {
         self.submit(Job::on(LaneName::Host, tell)).is_ok()
     }
 
-    /// Whether the user looks at a window of the application.
-    fn is_in_front(&self) -> bool {
-        self.windows.values().any(|state| state.parts.system().is_in_front)
+    /// Whether the user looks at a window that has what `target` is about. Of what no window had, as of a chat that
+    /// works for another one, any window may.
+    fn is_seen(&self, target: &NotificationTarget) -> bool {
+        let has_it = match target {
+            NotificationTarget::Chat { session, .. } => self.windows_with(session),
+            _ => Vec::new(),
+        };
+        let is_seen =
+            |window: &WindowId| self.windows.get(window).is_some_and(|state| state.parts.system().is_in_front);
+        if has_it.is_empty() { self.windows.ids().iter().any(is_seen) } else { has_it.iter().any(is_seen) }
     }
 
-    /// The turn of the chat `session` ended by itself. A chat that works for another one, or for an automation,
-    /// is none of those the user knows: whoever it works for has something to tell.
+    /// The windows that have the chat `session`, the oldest first: those that show it, or else those that did.
+    pub(in crate::application) fn windows_with(&self, session: &SessionId) -> Vec<WindowId> {
+        let had = |window: &WindowId| {
+            self.windows.get(window).is_some_and(|state| state.parts.system().chats.contains(session))
+        };
+        let shows = |window: &WindowId| self.chat_session(*window).as_ref() == Some(session);
+        let windows = self.windows.ids();
+        let showing: Vec<_> = windows.iter().copied().filter(shows).collect();
+        if showing.is_empty() { windows.into_iter().filter(had).collect() } else { showing }
+    }
+
+    /// `window` shows the chat `session`, or began it: what becomes of it is that window's to show.
+    pub(in crate::application) fn chat_is_in(&mut self, window: WindowId, session: &SessionId) {
+        if let Some(part) = self.own::<SystemScope>().window(window) {
+            part.chats.insert(session.clone());
+        }
+    }
+
+    /// The turn of the chat `session` ended by itself, or was cut off. A chat that works for another one, or for an
+    /// automation, is none of those the user knows: whoever it works for has something to tell.
     pub(in crate::application) fn turn_over(&mut self, session: &SessionId) {
         let chats = self.conversation.snapshot();
         let Some(folder) = chats.own_chat_folder(session).cloned() else { return };
-        let last = chats.timeline(session).and_then(|timeline| timeline.messages().last());
+        let timeline = chats.timeline(session);
+        let is_cut_off = timeline.is_some_and(|timeline| *timeline.status() == ExecutionStatus::CutOff);
+        let last = timeline.and_then(|timeline| timeline.messages().last()).filter(|_| !is_cut_off);
         let failure = last.and_then(|message| {
             message.parts.iter().find_map(|part| match &part.content {
                 PartContent::TurnError(error) => Some(error.message.clone()),
                 _ => None,
             })
         });
+        let failure = is_cut_off.then(|| self.said(Message::ConversationCutOff)).or(failure);
         let (kind, title) = match failure {
             Some(_) => (AlertKind::Errors, Message::AlertFailed),
             None => (AlertKind::Agent, Message::AlertAnswered),
@@ -171,7 +200,8 @@ impl HostCore {
         }
     }
 
-    /// Tells of the jobs of the cloud that ended since the last look. One the user stopped is none of them.
+    /// Tells of the jobs of the cloud that ended since the last look. One the user stopped is none of them, and
+    /// neither is one that had ended when the application started and whose files are still to come.
     pub(in crate::application) fn tell_of_jobs(&mut self) {
         let Some(jobs) = self.cloud.host().read() else { return };
         let ended = jobs.activity(self.account.epoch()).into_iter().filter_map(|run| {
@@ -181,16 +211,17 @@ impl HostCore {
                 _ => return None,
             };
             // What a tool waits for itself is told of with the answer it is for.
-            (run.tool == FirstPartyCloudTool::Dispatch).then_some((run.job?, succeeded))
+            (run.tool == FirstPartyCloudTool::Dispatch).then_some((run.job?, run.kind, succeeded))
         });
         let ended: Vec<_> = ended.collect();
-        let named = ended.iter().map(|(job, _)| job.clone()).collect();
+        let named = ended.iter().map(|(job, ..)| job.clone()).collect();
         let told = std::mem::replace(&mut self.system.alerts.jobs, named);
-        for (job, succeeded) in ended.into_iter().filter(|(job, _)| !told.contains(job)) {
+        let is_news = |job: &CloudJobId| !told.contains(job) && !jobs.ended_earlier(job);
+        for (job, kind, succeeded) in ended.into_iter().filter(|(job, ..)| is_news(job)) {
             let notice = Notice {
                 id: job.as_str().to_owned(),
                 title: self.said(if succeeded { Message::AlertJobDone } else { Message::AlertJobFailed }),
-                body: job.as_str().to_owned(),
+                body: self.said(kind_name(kind.as_deref())),
                 group: None,
                 sound: false,
                 target: NotificationTarget::Page(NotificationPage::Customization),

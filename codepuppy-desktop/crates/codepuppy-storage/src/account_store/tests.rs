@@ -75,7 +75,8 @@ fn table() -> CredentialTable {
         AccessToken::new(Redacted::new(String::from("archive-secret")), UtcTimestamp::from_epoch_millis(9_000))
             .unwrap(),
     );
-    CredentialTable::from_stored(tokens, Redacted::new(String::from(REFRESH))).unwrap()
+    let received_at = Some(UtcTimestamp::from_epoch_millis(5_000));
+    CredentialTable::from_stored(tokens, Redacted::new(String::from(REFRESH)), received_at).unwrap()
 }
 
 fn identity() -> AccountIdentity {
@@ -142,6 +143,11 @@ fn byok_keys_pkce_env_and_discovery_round_trip() {
     let (store, _, root) = store("round-trip", Arc::new(FlipSealer));
     let mut keys = ByokKeyTable::default();
     keys.set(ProviderId::new("deepseek").unwrap(), Redacted::new(String::from("sk-byok"))).unwrap();
+    // A service that is about to move has a key at each of its addresses.
+    for (address, key) in [("https://a.test/v1", "sk-a"), ("https://b.test/v1", "sk-b")] {
+        let service = ServiceAt { provider: ProviderId::new("relay").unwrap(), address: address.to_owned() };
+        keys.set_service(service, Redacted::new(key.to_owned())).unwrap();
+    }
     store.store(CredentialRecord::ByokKeys(&keys)).unwrap();
     let pending = PkceChallengeState::new(
         String::from("nonce-1"),
@@ -223,4 +229,30 @@ fn base64_round_trips_every_length() {
     assert_eq!(encode_base64(b"foobar"), "Zm9vYmFy");
     assert_eq!(decode_base64("Zg=="), Some(b"f".to_vec()));
     assert_eq!(decode_base64("Zg="), None);
+}
+
+/// The note lies elsewhere: a folder that lets nothing be removed takes no other file either.
+#[test]
+fn a_note_that_a_sign_in_is_over_goes_with_it_or_with_the_next_one() {
+    let (store, _, root) = store("over", Arc::new(FlipSealer));
+    let (table, identity) = (table(), identity());
+    let sign_in = |epoch| {
+        let epoch = AccountEpoch::new(epoch);
+        let record = CredentialRecord::Auth { epoch, identity: Some(&identity), edition: None, table: &table };
+        store.store(record).unwrap();
+    };
+    let noted = || store.read_restored().restored.over_before;
+    sign_in(7);
+    assert_eq!(noted(), None);
+    store.note_sign_in_over(AccountEpoch::new(8)).unwrap();
+    assert_eq!(noted(), Some(AccountEpoch::new(8)));
+    let note = root.0.join("state").join("signed-out.json");
+    assert_eq!(fs::read_to_string(&note).unwrap(), r#"{"epoch":8,"v":1}"#);
+    store.clear(CredentialSlot::ByokKeys).unwrap();
+    assert!(noted().is_some());
+    sign_in(9);
+    assert_eq!((noted(), note.exists()), (None, false));
+    store.note_sign_in_over(AccountEpoch::new(10)).unwrap();
+    store.clear(CredentialSlot::Auth).unwrap();
+    assert_eq!((noted(), note.exists()), (None, false));
 }

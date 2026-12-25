@@ -174,13 +174,13 @@ fn label(choice: &codepuppy_ui::Choice) -> String {
 /// settings with their editor. Mended, home is quiet again.
 #[test]
 fn a_configuration_without_effect_is_named_on_home_and_opened() {
-    use codepuppy_desktop::bindings::status::CONFIGURATION_KEY;
+    use feature_conversation::CONFIGURATION;
     let desktop = Desktop::new("files-configuration");
     let path = desktop.world.root.compose().layout.path(codepuppy_contracts::layout::LayoutKey::Config).to_owned();
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(&path, r#"{"mcp":"#).unwrap();
     let (_host, mut rt) = desktop.start(true, Surface::Conversation);
-    let is_named = |rt: &Runtime<WindowShell>| element(rt, CONFIGURATION_KEY).is_some();
+    let is_named = |rt: &Runtime<WindowShell>| element(rt, CONFIGURATION).is_some();
     until(&mut rt, "the line on home", is_named);
     let opened = |rt: &mut Runtime<WindowShell>, button: &str, by: &[&str]| {
         press(rt, button);
@@ -364,6 +364,43 @@ fn the_file_of_the_preview_goes_to_an_application_to_its_folder_and_to_a_copy() 
     fs::remove_dir_all(copy.parent().unwrap()).unwrap();
 }
 
+/// A copy is of what the page shows: the text that is typed there, saved or not, and also when the file is gone.
+#[test]
+fn a_copy_holds_the_text_of_the_page_and_the_file_stays_as_it_is() {
+    let desktop = Desktop::new("files-copy-typed");
+    let file = desktop.world.folder.path.join("notes.txt");
+    fs::write(&file, "one\ntwo\n").unwrap();
+    let (_host, mut rt) = desktop.start(true, Surface::Workspace);
+    rail::enter(&mut rt, "notes.txt");
+    until(&mut rt, "the text", |rt| rail::reads(rt).is_some());
+    let place = desktop.default_folder().parent().unwrap().to_owned();
+    fs::create_dir_all(&place).unwrap();
+    let save = |rt: &mut Runtime<WindowShell>, copy: &Path| {
+        rail::of_file(rt, Message::WorkspaceFileSaveCopy);
+        assert_eq!(dialog(rt), (FileDialogKind::Save, None, Some(String::from("notes.txt"))));
+        answer(rt, Some(copy));
+        refresh(rt);
+        assert_eq!(error(rt), None);
+        fs::read_to_string(copy).unwrap()
+    };
+    let copy = |name: &str| place.join(name);
+    assert_eq!(save(&mut rt, &copy("as it was.txt")), "one\ntwo\n");
+    rail::of_file(&mut rt, Message::WorkspaceFileEdit);
+    until(&mut rt, "the lines", |rt| element(rt, feature_workspace::FOLDER_INPUT_KEY).is_some());
+    fill(&mut rt, feature_workspace::FOLDER_INPUT_KEY, " mine");
+    assert_eq!(save(&mut rt, &copy("typed.txt")), "one mine\ntwo\n");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "one\ntwo\n", "a copy saves nothing");
+    // The dialog has asked about the one that is there.
+    fs::write(copy("old.txt"), "old").unwrap();
+    assert_eq!(save(&mut rt, &copy("old.txt")), "one mine\ntwo\n");
+
+    fs::remove_file(&file).unwrap();
+    assert_eq!(save(&mut rt, &copy("gone.txt")), "one mine\ntwo\n");
+    assert_eq!(fs::read_dir(&place).unwrap().count(), 4, "nothing it began is left");
+    assert!(!file.exists());
+    fs::remove_dir_all(&place).unwrap();
+}
+
 /// The user chooses where a copy goes, and the dialog of the system asks when something is there. What another
 /// program puts there after that is not what they agreed to lose.
 #[test]
@@ -480,6 +517,76 @@ fn a_link_of_an_answer_opens_the_browser_or_a_file_of_the_folder_and_nothing_els
     until(&mut rt, "that it is gone", |rt| {
         says(rt, "workspace/preview-failed") == Some(Message::WorkspaceFileGone.key())
     });
+    assert!(desktop.applications.given().is_empty());
+}
+
+/// The report of a run names files of the project the run worked in, whichever folder the window is in: the
+/// window goes there with the file. Once that folder is gone the window says so, stays where it is and opens
+/// nothing, also when a file of that name lies in its own folder.
+#[test]
+fn a_link_in_the_report_of_a_run_leads_to_the_project_the_run_worked_in() {
+    let desktop = Desktop::new("files-report");
+    let world = &desktop.world;
+    let here = PathBuf::from(world.directory().as_str());
+    let project = here.join("reports");
+    for (folder, words) in [(&here, "# 这里\n"), (&project, "# 那里\n")] {
+        fs::create_dir_all(folder.join("docs")).unwrap();
+        fs::write(folder.join("docs/list.md"), words).unwrap();
+    }
+    let (host, mut rt) = desktop.start(true, Surface::Account);
+    sign_in(world, &mut rt, "account/sign-in", "acct_report");
+    go(&mut rt, Surface::Automations);
+    let settled = |rt: &mut Runtime<WindowShell>| {
+        until(rt, "the end of the press", |rt| host_of(rt).pending_background_jobs() == 0);
+    };
+    fill(&mut rt, "automation/sentence", "每天 9 点写日报");
+    press(&mut rt, "automation/project");
+    dialog(&mut rt);
+    answer(&mut rt, Some(&project));
+    press(&mut rt, "automation/new-create");
+    settled(&mut rt);
+    press(&mut rt, "automation/run-now");
+    until(&mut rt, "the prompt", |_| world.engine.prompts_of("写日报") == 1);
+    let session = world.engine.session_of("写日报");
+    keep_going(world, &host, "the turn", |_| world.engine.is_running(&session));
+    world.engine.say(&session, "见 [清单](docs/list.md) 和 [别处](../secret.md)");
+    world.engine.end_turn(&session);
+    keep_going(world, &host, "the end of the run", |host| has_ended(host, 0));
+
+    let show_report = |rt: &mut Runtime<WindowShell>| {
+        go(rt, Surface::Automations);
+        press(rt, "automation/result#0");
+        until(rt, "the report", |rt| rail::reads(rt).is_some_and(|text| text.starts_with("见 ")));
+    };
+    let link = |rt: &mut Runtime<WindowShell>, index: usize| {
+        press(rt, &format!("{}:link{index}", feature_workspace::MARKDOWN_KEY));
+        settled(rt);
+        refresh(rt);
+    };
+    show_report(&mut rt);
+    assert_eq!(directory(&rt).as_ref(), Some(&here), "a report is read where the window is");
+    link(&mut rt, 1);
+    assert_eq!(error(&rt), refused(Message::WorkspaceLinkOutside));
+    assert_eq!(directory(&rt).as_ref(), Some(&here));
+    link(&mut rt, 0);
+    until(&mut rt, "the file", |rt| rail::reads(rt).is_some_and(|text| !text.starts_with("见 ")));
+    assert_eq!((rail::reads(&rt).as_deref(), error(&rt)), (Some("# 那里\n"), None));
+    assert_eq!(directory(&rt).as_ref(), Some(&project), "the window is in the project of the file");
+
+    // The same from the folder the window works in, once the project of the run is gone.
+    let folder = here.to_str().unwrap().replace('/', "%2F");
+    host.ingest_deep_link(&format!("codepuppy://chat?directory={folder}")).unwrap();
+    until(&mut rt, "the first folder", |rt| directory(rt).as_ref() == Some(&here));
+    fs::rename(&project, here.join("gone")).unwrap();
+    show_report(&mut rt);
+    link(&mut rt, 0);
+    until(&mut rt, "that it is gone", |rt| error(rt).is_some());
+    host.run_due_work();
+    settled(&mut rt);
+    refresh(&mut rt);
+    assert!(matches!(error(&rt), Some(HostError::Workspace(_))), "{:?}", error(&rt));
+    assert_eq!(directory(&rt).as_ref(), Some(&here));
+    assert!(rail::reads(&rt).is_some_and(|text| text.starts_with("见 ")), "{:?}", rail::reads(&rt));
     assert!(desktop.applications.given().is_empty());
 }
 

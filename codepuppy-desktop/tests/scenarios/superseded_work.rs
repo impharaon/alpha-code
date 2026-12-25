@@ -206,9 +206,8 @@ fn no_key_of_an_endpoint_is_written_after_the_sign_out() {
     let epoch = host.account_snapshot().unwrap().epoch;
     host.account_action(id_of(&rt), AccountAction::SignOut { epoch }).unwrap();
     // Both are done before the host looks again.
-    let ended = |lane| host.runtime_diagnostics().lane_loads()[lane].unread == 1;
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !(ended("host") && ended("account")) {
+    while host.runtime_diagnostics().lane_loads()["account"].unread != 2 {
         assert!(Instant::now() < deadline, "{:?}", host.runtime_diagnostics().lane_loads());
         std::thread::yield_now();
     }

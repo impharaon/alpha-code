@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use codepuppy_account::{KeyMark, PlatformPurposeScope, ProcessEndpointOverrides, base64url};
+use codepuppy_account::{KeyMark, PlatformPurposeScope, ProcessEndpointOverrides, ServiceAt, base64url};
 use codepuppy_contracts::entities::{
     ApprovalRequestId, CanonicalDirectory, EngineGeneration, ServerOwner, SessionId, WindowId,
 };
@@ -181,11 +181,14 @@ pub struct CountingEngine {
     warm_up: Mutex<[usize; 3]>,
 }
 
+/// Which key each provider has, and each service of the user at its address.
+type KeyMarks = (BTreeMap<ProviderId, KeyMark>, BTreeMap<ServiceAt, KeyMark>);
+
 /// The count of the ways models are called, the user's own keys and the document of his endpoints, as an engine was
 /// started.
 struct StartedWith {
     access: usize,
-    keys: BTreeMap<ProviderId, KeyMark>,
+    keys: KeyMarks,
     endpoints: Option<Vec<u8>>,
 }
 
@@ -229,8 +232,9 @@ impl CountingEngine {
     }
 
     /// The keys the user has now, by their marks.
-    fn keys(&self) -> BTreeMap<ProviderId, KeyMark> {
-        self.account.get().map(|account| account.byok_status().marks).unwrap_or_default()
+    fn keys(&self) -> KeyMarks {
+        let status = self.account.get().map(|account| account.byok_status()).unwrap_or_default();
+        (status.marks, status.services)
     }
 
     /// From now on models are called in a way that no engine started before knows.

@@ -7,10 +7,9 @@
       "nativeSourceFiles": [
         "codepuppy-desktop/apps/desktop/src/navigation.rs",
         "codepuppy-desktop/apps/desktop/src/bootstrap.rs",
-        "codepuppy-desktop/apps/desktop/src/application/pages.rs",
-        "codepuppy-desktop/apps/desktop/src/bindings/status.rs"
+        "codepuppy-desktop/features/conversation/src/lib.rs"
       ],
-      "requiredSymbols": ["FIRST_PAGE", "GREETING_KEY", "greeted"],
+      "requiredSymbols": ["FIRST_PAGE", "GREETING", "is_first"],
       "verificationTests": [
         "codepuppy-desktop/tests/scenarios/shell.rs::the_first_page_is_home",
         "codepuppy-desktop/tests/scenarios/shell.rs::a_chat_needs_no_folder_to_be_chosen_first",
@@ -59,20 +58,20 @@
       "id": "route.new-session",
       "nativeOwnerCrate": "codepuppy-desktop",
       "nativeSourceFiles": [
-        "codepuppy-desktop/features/conversation/src/lib.rs",
+        "codepuppy-desktop/apps/desktop/src/bindings/sidebar.rs",
         "codepuppy-desktop/apps/desktop/src/windows.rs"
       ],
-      "requiredSymbols": ["NEW_CHAT", "ChatSlot"],
+      "requiredSymbols": ["NEW_CHAT_KEY", "ChatSlot"],
       "verificationTests": [
-        "codepuppy-desktop/apps/desktop/src/application/engine_events.rs::a_chat_is_started_found_and_gone_back_to_from_the_page_alone",
+        "codepuppy-desktop/apps/desktop/src/application/engine_events.rs::a_chat_is_started_found_and_gone_back_to_from_the_sidebar_alone",
         "codepuppy-desktop/tests/scenarios/shell.rs::a_chat_needs_no_folder_to_be_chosen_first",
         "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::a_conversation_runs_on_the_engine_of_this_repository_from_the_press_to_the_model_and_back",
-        "codepuppy-desktop/features/conversation/src/tests.rs::a_new_chat_and_every_past_one_is_a_press_away"
+        "codepuppy-desktop/tests/scenarios/shell.rs::a_new_chat_is_one_shortcut_away_on_every_page"
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::a_conversation_runs_on_the_engine_of_this_repository_from_the_press_to_the_model_and_back",
       "evidenceLevel": "⑤",
       "status": "partial-with-gap",
-      "gap": "新建对话时，输入框里不能切换目录，也没有草稿标签页。"
+      "gap": "新建对话后，第一条消息之前可以在输入框里换文件夹。没有草稿标签页。"
     },
     {
       "id": "route.session",
@@ -81,7 +80,7 @@
         "codepuppy-desktop/features/conversation/src/lib.rs",
         "codepuppy-desktop/features/workspace/src/lib.rs"
       ],
-      "requiredSymbols": ["timeline_node", "dock_node", "WorkspaceTab"],
+      "requiredSymbols": ["HistoryView", "approval_card", "WorkspaceTab"],
       "verificationTests": [
         "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
         "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::a_conversation_runs_on_the_engine_of_this_repository_from_the_press_to_the_model_and_back",
@@ -90,7 +89,7 @@
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "文件、改动、终端和预览在对话右边的一栏里，和对话并排；这一栏没有在候选包上走过。没有产物面板和会话标题栏。"
+      "gap": "文件、改动、终端和预览在对话右边的一栏里，和对话并排；这一栏没有在候选包上走过。标题栏写出文件夹、对话名和正在做什么。没有产物面板。"
     },
     {
       "id": "shell.sidebar",
@@ -195,14 +194,16 @@
       "nativeOwnerCrate": "feature-conversation",
       "nativeSourceFiles": [
         "codepuppy-desktop/features/conversation/src/lib.rs",
+        "codepuppy-desktop/features/conversation/src/composer.rs",
+        "codepuppy-desktop/features/conversation/src/models.rs",
         "codepuppy-desktop/apps/desktop/src/application/conversation.rs",
         "codepuppy-desktop/apps/desktop/src/application/conversation/composer.rs"
       ],
       "requiredSymbols": [
         "COMPOSER",
-        "tier_nodes",
-        "ATTACHMENT_INPUT",
-        "attach_typed_file",
+        "TIER_BUTTON",
+        "ATTACHED_FILES",
+        "MODEL_BUTTON",
         "CHOOSE_FILES_COMMAND",
         "CONTEXT_COMMAND",
         "open_offers",
@@ -212,7 +213,7 @@
         "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
         "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::reasoning_of_a_running_conversation_follows_the_settings_page_and_its_approvals_the_tier_of_the_composer",
         "codepuppy-desktop/apps/desktop/src/application/input.rs::dropped_files_are_attached_to_the_chat_and_what_was_typed_stays",
-        "codepuppy-desktop/features/conversation/src/tests.rs::the_tier_of_the_chat_shows_by_the_composer_and_another_can_be_picked",
+        "codepuppy-desktop/features/conversation/src/tests.rs::the_tier_of_the_chat_stands_in_the_composer_and_another_can_be_picked",
         "codepuppy-desktop/tests/scenarios/conversation_page.rs::a_command_is_picked_from_the_list_and_run",
         "codepuppy-desktop/tests/scenarios/conversation_page.rs::a_command_that_waits_for_the_user_is_at_work_until_it_is_stopped_or_allowed",
         "codepuppy-desktop/tests/scenarios/conversation_engine.rs::a_command_is_at_work_until_it_is_done_and_can_be_stopped",
@@ -226,7 +227,7 @@
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "发送、排队、插入、附件和四档权限可用，斜杠命令、@ 提及、先规划、粘贴图片、系统文件选择框和上下文用量也可用。输入框旁不能选模型，要到模型页选。候选包上只走过发送、附件和权限；排队、插入、斜杠命令和上下文用量走到仓内的真实引擎（⑤），其余只走过测试引擎（④）。"
+      "gap": "发送、排队、插入、附件和四档权限可用，斜杠命令、@ 提及、先规划、粘贴图片、系统文件选择框和上下文用量也可用，模型和文件夹就在输入框里选。候选包上只走过发送、附件和权限；排队、插入、斜杠命令和上下文用量走到仓内的真实引擎（⑤），其余只走过测试引擎（④）。"
     },
     {
       "id": "overlay.model-picker",
@@ -240,25 +241,28 @@
         "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
         "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_models_entry_keeps_a_custom_endpoint_and_an_explicit_choice",
         "codepuppy-desktop/tests/scenarios/host_convergence.rs::two_windows_pick_their_own_model_and_each_sends_on_the_one_it_shows",
-        "codepuppy-desktop/features/models/src/picker/tests.rs::search_matches_name_reference_and_group_name_in_either_language"
+        "codepuppy-desktop/features/models/src/picker/tests.rs::search_matches_name_reference_and_group_name_in_either_language",
+        "codepuppy-desktop/tests/scenarios/model_choice.rs::the_composer_offers_the_models_and_the_providers_that_need_a_key"
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "选择器只在模型页打开，模型页只有命令能到，对话页既不显示也不能更换模型。"
+      "gap": "选择器在对话的输入框里和模型页都能打开，模型页只有命令能到。候选包上只走过模型页的，输入框里的只走过测试引擎（④）。列表里还没有价格倍数，内置供应商只有代号。"
     },
     {
       "id": "inline.timeline",
       "nativeOwnerCrate": "feature-conversation",
       "nativeSourceFiles": [
         "codepuppy-desktop/features/conversation/src/lib.rs",
+        "codepuppy-desktop/features/conversation/src/turns.rs",
+        "codepuppy-desktop/features/conversation/src/steps.rs",
         "codepuppy-desktop/crates/codepuppy-session/src/timeline.rs"
       ],
-      "requiredSymbols": ["timeline_node", "TimelineItemView", "SessionTimeline", "Markdown", "markdown_link"],
+      "requiredSymbols": ["Markdown", "TimelineItemView", "SessionTimeline", "TurnSteps", "markdown_link"],
       "verificationTests": [
         "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
         "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::a_conversation_runs_on_the_engine_of_this_repository_from_the_press_to_the_model_and_back",
-        "codepuppy-desktop/features/conversation/src/tests.rs::the_timeline_is_a_virtual_list_with_provenance_and_risk_badges",
+        "codepuppy-desktop/features/conversation/src/tests.rs::what_a_turn_did_stands_behind_one_line_over_its_answer",
         "codepuppy-desktop/tests/integration/native_files.rs::a_link_of_an_answer_opens_the_browser_or_a_file_of_the_folder_and_nothing_else",
         "codepuppy-desktop/crates/codepuppy-ui/src/components/tests/markdown.rs::the_button_of_code_copies_it_and_says_so_for_a_moment",
         "codepuppy-desktop/tests/scenarios/conversation_page.rs::an_old_message_is_edited_and_sent_again",
@@ -267,7 +271,7 @@
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "回答按 Markdown 排版，链接能点开，代码块能复制，旧消息能编辑后重发。没有复制整条消息的按钮。公式、示意图、图表、数据表和提示框按原文显示，图片只是一个链接，录音里的时间点不能点。",
+      "gap": "回答按 Markdown 排版，链接能点开，代码块和整条消息能复制，数据表画成表格，步骤折成一行并写出用时，回答末尾写谁答的，旧消息能编辑后重发。公式、示意图、图表和提示框按原文显示，图片只留了位置、还没有下载，录音里的时间点不能点。",
       "absentInNative": ["DiagramFrame"]
     },
     {
@@ -328,7 +332,7 @@
         "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
         "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::reasoning_of_a_running_conversation_follows_the_settings_page_and_its_approvals_the_tier_of_the_composer",
         "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::what_a_signed_in_user_always_allows_is_kept_under_the_name_their_engine_looks_it_up_by",
-        "codepuppy-desktop/features/conversation/src/tests.rs::approval_bar_is_non_modal_so_timeline_composer_and_dock_stay_usable"
+        "codepuppy-desktop/features/conversation/src/tests.rs::an_approval_stands_over_the_composer_and_holds_nothing_up"
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
@@ -401,7 +405,8 @@
         "codepuppy-desktop/apps/desktop/src/application/system/broken/tests.rs::a_page_that_goes_on_failing_leaves_a_way_out",
         "codepuppy-desktop/apps/desktop/src/application/system/broken/tests.rs::a_rail_that_fails_leaves_the_page_beside_it_alone",
         "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::every_failure_is_said_in_its_window_and_the_next_press_can_succeed",
-        "codepuppy-desktop/tests/scenarios/engine_on_demand.rs::an_engine_process_that_dies_is_replaced_when_something_needs_it_and_not_before"
+        "codepuppy-desktop/tests/scenarios/engine_on_demand.rs::an_engine_process_that_dies_is_replaced_when_something_needs_it_and_not_before",
+        "codepuppy-desktop/tests/scenarios/engine_lost.rs::an_engine_that_keeps_failing_is_given_up_and_a_press_brings_it_back"
       ],
       "provenBy": "codepuppy-desktop/apps/desktop/src/application/system/broken/tests.rs::a_page_that_fails_says_so_in_its_place_and_can_be_drawn_again",
       "evidenceLevel": "③",
@@ -761,7 +766,7 @@
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "能列出、搜索、重开、改名、删除和导出对话，能看上下文用量与统计，能退回到某条消息。还有三个通道没有对应：插件的会话开始与结束、系统通知。候选包上只走过列出、搜索和重开。",
+      "gap": "能列出、重开、改名、删除和导出对话，能看上下文用量与统计，能退回到某条消息。还有三个通道没有对应：插件的会话开始与结束、系统通知。候选包上只走过列出和重开。",
       "justification": "回答由原生界面自己排版，不用请另一个进程解析 Markdown。",
       "absentInNative": ["UNUserNotificationCenter"]
     },
@@ -831,7 +836,7 @@
         "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
         "codepuppy-desktop/apps/desktop/src/application/engine_events.rs::a_question_is_answered_once_and_one_that_is_over_leaves_the_page",
         "codepuppy-desktop/apps/desktop/src/application/engine_events.rs::a_question_of_the_engine_that_runs_is_answered_there_and_a_broken_stream_hides_none",
-        "codepuppy-desktop/features/conversation/src/tests.rs::a_question_is_filled_in_and_answered_while_the_chat_stays_usable",
+        "codepuppy-desktop/features/conversation/src/tests.rs::what_the_assistant_asks_is_answered_while_the_chat_stays_usable",
         "codepuppy-desktop/tests/scenarios/conversation_page.rs::a_question_opens_the_page_it_points_to"
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
@@ -932,7 +937,7 @@
         "codepuppy-desktop/features/conversation/src/lib.rs",
         "codepuppy-desktop/apps/desktop/src/application/conversation.rs"
       ],
-      "requiredSymbols": ["PermissionTier", "FullUnsandboxed", "tier_nodes", "select_tier"],
+      "requiredSymbols": ["PermissionTier", "FullUnsandboxed", "TIER_BUTTON", "select_tier"],
       "verificationTests": [
         "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
         "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::reasoning_of_a_running_conversation_follows_the_settings_page_and_its_approvals_the_tier_of_the_composer",
@@ -1527,13 +1532,14 @@
         "codepuppy-desktop/crates/codepuppy-extensions/src/supervisor.rs",
         "codepuppy-desktop/crates/codepuppy-storage/src/packages_db.rs",
         "codepuppy-desktop/apps/desktop/src/application/extensions_host.rs",
+        "codepuppy-desktop/apps/desktop/src/application/extensions_host/project_trust.rs",
         "codepuppy-desktop/features/customization/src/lib.rs",
         "codepuppy-desktop/crates/codepuppy-platform/src/package_managers.rs"
       ],
       "requiredSymbols": [
         "PackageView",
         "ExtensionsView",
-        "grant_project_trust",
+        "decide_project_trust",
         "reset_quarantine",
         "InstalledPackage",
         "BuiltinPolicy",
@@ -1690,8 +1696,12 @@
       "nativeSourceFiles": [
         "codepuppy-desktop/crates/codepuppy-extensions/src/connection.rs",
         "codepuppy-desktop/crates/codepuppy-extensions/src/process.rs",
+        "codepuppy-desktop/crates/codepuppy-extensions/src/container.rs",
+        "codepuppy-desktop/crates/codepuppy-extensions/src/local_app.rs",
         "codepuppy-desktop/crates/codepuppy-engine/src/connection/connectors.rs",
         "codepuppy-desktop/apps/desktop/src/composition/connectors.rs",
+        "codepuppy-desktop/apps/desktop/src/composition/containers.rs",
+        "codepuppy-desktop/apps/desktop/src/composition/local_reach.rs",
         "codepuppy-desktop/features/customization/src/lib.rs"
       ],
       "requiredSymbols": [
@@ -1700,19 +1710,22 @@
         "authorize_in_turn",
         "ConnectorState",
         "ConnectionState",
-        "LocalProcess"
+        "LocalProcess",
+        "PinnedImage",
+        "NeededApp"
       ],
       "verificationTests": [
         "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
         "codepuppy-desktop/tests/scenarios/wave2_extensions_automation_cloud.rs::a_program_of_another_tool_is_imported_used_by_the_model_and_ended_when_it_is_switched_off",
         "codepuppy-desktop/tests/integration/engine_connectors.rs::the_engine_signs_in_to_a_connector_it_did_not_know_yet_and_keeps_the_credential",
         "codepuppy-desktop/tests/integration/engine_connectors.rs::a_connection_test_is_what_the_engine_that_runs_the_connector_says",
+        "codepuppy-desktop/tests/integration/engine_connectors.rs::a_connector_works_only_when_the_application_it_works_in_can_be_reached",
         "codepuppy-desktop/tests/scenarios/wave2_extensions_automation_cloud.rs::the_credentials_of_packages_and_account_reach_the_engine_in_one_table_and_follow_every_change"
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "登录、测试、凭据和跟随包的开关可用。登录只连过测试服务，没有真实的 OAuth 服务。没有 MCP 任务的查看与取消、工具图标、启动诊断和重置 OAuth 客户端。单独添加或删除连接器只能改配置原文，等待中的登录没有取消按钮。目录里用 `npx` 和 `uvx` 启动的连接器只用应用自带的 Node 和 Python 就能启动，用容器启动的不能。候选包上只走过本机进程连接器，没有走过登录、测试和停用。",
+      "gap": "登录、测试、凭据和跟随包的开关可用。登录只连过测试服务，没有真实的 OAuth 服务。没有 MCP 任务的查看与取消、工具图标、启动诊断和重置 OAuth 客户端。单独添加或删除连接器只能改配置原文，等待中的登录没有取消按钮。目录里用 `npx` 和 `uvx` 启动的连接器只用应用自带的 Node 和 Python 就能启动；用容器启动的和连接本机应用的在打包应用里用替身走过，没有用真实的 Docker 和真实应用走过。候选包上只走过本机进程连接器，没有走过登录、测试和停用。",
       "justification": "登录由宿主自己发起并等待，没有页面要回报结果。",
       "absentInNative": ["McpTask", "mcp_task"]
     },
@@ -2406,6 +2419,7 @@
       "verificationTests": [
         "codepuppy-desktop/tests/scenarios/diagnosis.rs::the_logs_become_one_file_where_the_user_says_and_nothing_secret_is_in_it",
         "codepuppy-desktop/tests/scenarios/diagnosis.rs::an_export_that_does_not_finish_says_so_where_it_was_asked_for_and_can_be_asked_for_again",
+        "codepuppy-desktop/tests/scenarios/diagnosis.rs::an_export_says_which_logs_are_missing_and_replaces_nothing_the_user_was_not_asked_about",
         "codepuppy-desktop/tests/scenarios/diagnosis.rs::a_clear_of_the_data_leaves_nothing_of_the_logs_and_the_log_goes_on_after_it",
         "codepuppy-desktop/crates/codepuppy-platform/src/system/log_files.rs::every_part_has_a_file_of_its_own_and_no_secret_in_it",
         "codepuppy-desktop/crates/codepuppy-platform/src/system/log_files.rs::a_full_file_makes_way_for_a_new_one_and_what_is_a_week_old_goes"
@@ -2434,7 +2448,7 @@
       "provenBy": "codepuppy-desktop/tests/scenarios/own_program.rs::a_new_start_is_arranged_before_the_application_quits",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "菜单「重启」会退出并重新打开应用，没能安排好就不退出并说明。还没有在打好的安装包上真的重启过一次。Windows 上不能重启，只提示失败。"
+      "gap": "菜单「重启」会退出并重新打开应用，没能安排好就不退出并说明。还没有在打好的安装包上真的重启过一次，这一条的真机用例已写好待跑。Windows 上不能重启，只提示失败。"
     },
     {
       "id": "view.reload",
@@ -2489,6 +2503,7 @@
       "verificationTests": [
         "codepuppy-desktop/tests/scenarios/kept_chats.rs::the_menu_copies_the_chats_into_the_folder_of_the_backups_and_opens_that",
         "codepuppy-desktop/tests/scenarios/kept_chats.rs::an_export_goes_where_the_user_says_and_is_shown_there",
+        "codepuppy-desktop/tests/scenarios/kept_chats.rs::an_export_leaves_what_another_program_put_there_meanwhile",
         "codepuppy-desktop/tests/scenarios/kept_chats.rs::a_copy_that_is_not_whole_is_not_kept_and_said"
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/kept_chats.rs::the_menu_copies_the_chats_into_the_folder_of_the_backups_and_opens_that",
@@ -2586,7 +2601,8 @@
       "verificationTests": [
         "codepuppy-desktop/apps/desktop/src/commands.rs::page_commands_run_the_action_of_their_page_and_sends_keep_their_delivery",
         "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_conversation_entry_settles_one_answer_and_never_sends_twice",
-        "codepuppy-desktop/tests/scenarios/conversation_engine.rs::a_message_waits_for_the_answer_or_steers_it"
+        "codepuppy-desktop/tests/scenarios/conversation_engine.rs::a_message_waits_for_the_answer_or_steers_it",
+        "codepuppy-desktop/tests/scenarios/conversation_engine.rs::a_queued_message_is_told_at_once_when_the_user_says_so"
       ],
       "provenBy": "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_conversation_entry_settles_one_answer_and_never_sends_twice",
       "evidenceLevel": "④",
@@ -2787,7 +2803,7 @@
       "provenBy": "codepuppy-desktop/apps/desktop/src/application/automation.rs::a_sleep_is_noticed_by_the_poll_alone_and_looks_a_run_up_at_once",
       "evidenceLevel": "③",
       "status": "partial-with-gap",
-      "gap": "系统的睡眠和唤醒已经接上：一唤醒就补上到点的定时、续上到期的登录凭证，睡过去的时间不算在插件代码头上。没有让真实机器睡眠后验过。应用退出后由 `launchd` 到点启动，任务计划程序没有接。",
+      "gap": "系统的睡眠和唤醒已经接上：一唤醒就补上到点的定时、续上到期的登录凭证，睡过去的时间不算在插件代码头上。没有让真实机器睡眠后验过，这一条的真机用例已写好待跑，机器要有人或管理员叫醒。应用退出后由 `launchd` 到点启动，任务计划程序没有接。",
       "absentInNative": ["schtasks"]
     },
     {
@@ -2825,6 +2841,8 @@
       "verificationTests": [
         "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::every_failure_is_said_in_its_window_and_the_next_press_can_succeed",
         "codepuppy-desktop/tests/scenarios/engine_on_demand.rs::an_engine_process_that_dies_is_replaced_when_something_needs_it_and_not_before",
+        "codepuppy-desktop/tests/scenarios/conversation_engine.rs::an_engine_that_is_gone_in_a_turn_is_replaced_and_the_chat_goes_on",
+        "codepuppy-desktop/tests/scenarios/engine_lost.rs::a_turn_its_engine_ended_in_is_named_without_a_press_and_the_next_message_goes_on",
         "codepuppy-desktop/crates/codepuppy-engine/src/managed/tests.rs::an_engine_that_crashes_is_reported_and_its_connection_closed"
       ],
       "provenBy": "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::every_failure_is_said_in_its_window_and_the_next_press_can_succeed",
@@ -2864,6 +2882,9 @@
       "verificationTests": [
         "codepuppy-desktop/tests/scenarios/own_notices.rs::an_answer_a_failure_and_an_approval_are_told_as_the_switches_say",
         "codepuppy-desktop/tests/scenarios/own_notices.rs::what_the_user_sees_or_did_themselves_is_not_told",
+        "codepuppy-desktop/tests/scenarios/own_notices.rs::a_turn_that_is_cut_off_is_told_once_as_one_that_failed",
+        "codepuppy-desktop/tests/scenarios/engine_lost.rs::a_turn_that_is_cut_off_behind_the_users_back_is_told_once",
+        "codepuppy-desktop/tests/scenarios/own_notices.rs::what_a_chat_comes_to_is_told_while_a_window_without_it_is_in_front",
         "codepuppy-desktop/tests/scenarios/own_notices.rs::what_ends_without_a_chat_is_always_told_and_sounds_as_the_user_chose",
         "codepuppy-desktop/tests/scenarios/own_notices.rs::a_click_opens_what_the_notice_is_about",
         "codepuppy-desktop/apps/desktop/src/application/cloud.rs::the_end_of_a_job_is_told_once_and_a_click_leads_to_where_the_cloud_is",
@@ -2873,7 +2894,7 @@
       "provenBy": "codepuppy-desktop/tests/scenarios/own_notices.rs::an_answer_a_failure_and_an_approval_are_told_as_the_switches_say",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "回答完成、出错、等待许可、自动化、云端任务和备份完成都会通知，声音和开关按设置，点通知打开对应的对话或页面。只在替身上验过，没有让真实系统弹过通知，也没有真的响过。"
+      "gap": "回答完成、出错、等待许可、自动化、云端任务和备份完成都会通知，声音和开关按设置，点通知打开对应的对话或页面。只在替身上验过，没有让真实系统弹过通知，也没有真的响过，真机用例已写好待跑。"
     },
     {
       "id": "login-item",
@@ -3337,19 +3358,28 @@
       "nativeSourceFiles": [
         "codepuppy-desktop/crates/codepuppy-extensions/src/supervisor.rs",
         "codepuppy-desktop/crates/codepuppy-extensions/src/host_code.rs",
-        "codepuppy-desktop/apps/desktop/src/application/extensions_host.rs"
+        "codepuppy-desktop/apps/desktop/src/application/extensions_host.rs",
+        "codepuppy-desktop/apps/desktop/src/application/customization.rs"
       ],
-      "requiredSymbols": ["HostCodeSupervisor", "reset_quarantine", "HostCode", "prepare_runtime"],
+      "requiredSymbols": [
+        "HostCodeSupervisor",
+        "reset_quarantine",
+        "HostCode",
+        "prepare_runtime",
+        "follow_plugin_code"
+      ],
       "verificationTests": [
         "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_customization_entry_installs_signs_in_quarantines_and_removes",
         "codepuppy-desktop/apps/desktop/src/application/customization.rs::an_imported_plugin_waits_for_consent_and_one_that_keeps_crashing_stays_out_until_let_back_in",
         "codepuppy-desktop/tests/scenarios/wave2_extensions_automation_cloud.rs::crashing_host_code_stays_quarantined_and_out_of_the_snapshot_across_restarts_until_let_back_in",
+        "codepuppy-desktop/tests/scenarios/plugin_code.rs::plugin_code_that_does_not_return_ends_its_engine_and_is_held_back_the_second_time",
+        "codepuppy-desktop/tests/integration/production_composition_g6.rs::an_engine_process_that_hangs_in_the_code_of_a_plugin_is_ended_and_the_chat_goes_on_in_another",
         "codepuppy-desktop/crates/codepuppy-extensions/src/supervisor/tests.rs::repeated_crashes_inside_the_window_trip_and_only_the_user_can_reset"
       ],
       "provenBy": "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_customization_entry_installs_signs_in_quarantines_and_removes",
       "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "崩溃由测试引擎报告。没有让真实的第三方插件在原生启动的引擎里崩溃过。插件代码卡住、引擎不再有心跳时没有人发现，正式版会重启引擎。"
+      "gap": "崩溃和卡住都由测试造出来：卡住的是一个真实的引擎进程，里面跑的不是第三方插件。项目里的插件已在原生启动的引擎里装载并被模型用过，没有让真实的第三方插件在里面崩溃或卡住过。"
     },
     {
       "id": "session-history-persistence",
@@ -3796,7 +3826,7 @@
         "codepuppy-desktop/features/conversation/src/lib.rs",
         "codepuppy-desktop/apps/desktop/src/application/conversation.rs"
       ],
-      "requiredSymbols": ["PermissionTier", "FullUnsandboxed", "tier_nodes", "select_tier"],
+      "requiredSymbols": ["PermissionTier", "FullUnsandboxed", "TIER_BUTTON", "select_tier"],
       "verificationTests": [
         "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
         "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::reasoning_of_a_running_conversation_follows_the_settings_page_and_its_approvals_the_tier_of_the_composer",
@@ -4281,17 +4311,17 @@
       "id": "project-agent-permissions",
       "class": "previously-static",
       "proofSide": "native",
-      "evidenceLevel": "②",
-      "gap": "未信任项目的定义不会交给引擎。已信任项目的只读代理不能改文件，只有引擎侧用例。",
+      "evidenceLevel": "④",
+      "gap": "项目里代理自定的权限、模型和模式会逐项列给用户，允许后才写进引擎读的信任记录，引擎按项目文件夹认得这条记录。已信任项目的只读代理不能改文件，只有引擎侧用例。",
       "nativeSourceFiles": [
-        "codepuppy-desktop/apps/desktop/src/application/sidecar_answers.rs",
-        "codepuppy-desktop/crates/codepuppy-engine/src/sidecar_wire.rs"
+        "codepuppy-desktop/apps/desktop/src/application/customization/project_trust.rs",
+        "codepuppy-desktop/crates/codepuppy-extensions/src/project_extensions.rs"
       ],
-      "requiredSymbols": ["ProjectConfigViewReply", "ProjectConfigView"],
+      "requiredSymbols": ["ask_about_projects", "ProjectExtensions"],
       "verificationTests": [
-        "codepuppy-desktop/tests/integration/wave1_engine_security.rs::an_untrusted_project_receives_no_executable_definition_and_learns_only_what_was_withheld"
+        "codepuppy-desktop/tests/scenarios/project_trust.rs::a_project_with_programs_of_its_own_is_asked_about_once_and_works_after_yes"
       ],
-      "provenBy": "codepuppy-desktop/tests/integration/wave1_engine_security.rs::an_untrusted_project_receives_no_executable_definition_and_learns_only_what_was_withheld"
+      "provenBy": "codepuppy-desktop/tests/scenarios/project_trust.rs::a_project_with_programs_of_its_own_is_asked_about_once_and_works_after_yes"
     },
     {
       "id": "provider-allowlist",
@@ -4322,17 +4352,22 @@
       "id": "project-opencode-config-trust",
       "class": "other",
       "proofSide": "native",
-      "evidenceLevel": "③",
+      "evidenceLevel": "④",
+      "gap": "项目的连接器在允许后运行、插件在单独确认后运行，已用真实引擎验证。拒绝、读不出配置和重启后不再问，引擎由测试提供。",
       "nativeSourceFiles": [
-        "codepuppy-desktop/apps/desktop/src/application/extensions_host.rs",
-        "codepuppy-desktop/apps/desktop/src/application/customization.rs"
+        "codepuppy-desktop/apps/desktop/src/application/extensions_host/project_trust.rs",
+        "codepuppy-desktop/apps/desktop/src/application/customization/project_trust.rs"
       ],
-      "requiredSymbols": ["grant_project_trust"],
+      "requiredSymbols": ["decide_project_trust", "answer_project_question"],
       "verificationTests": [
+        "codepuppy-desktop/tests/scenarios/project_trust.rs::no_is_kept_and_each_project_has_its_own_answer",
+        "codepuppy-desktop/tests/scenarios/project_trust.rs::a_project_that_cannot_be_read_is_asked_about_when_it_can",
+        "codepuppy-desktop/tests/scenarios/project_trust.rs::a_connector_of_a_project_runs_from_the_message_on_that_follows_the_answer",
+        "codepuppy-desktop/tests/scenarios/project_trust.rs::a_plugin_of_a_project_works_once_the_user_agreed_to_the_code_it_runs",
         "codepuppy-desktop/apps/desktop/src/application/customization.rs::a_project_package_and_the_projects_own_settings_wait_for_the_users_trust",
-        "codepuppy-desktop/tests/integration/wave1_engine_security.rs::an_untrusted_project_receives_no_executable_definition_and_learns_only_what_was_withheld"
+        "codepuppy-desktop/apps/desktop/src/application/customization.rs::an_engine_that_runs_takes_up_a_project_once_the_user_allowed_it"
       ],
-      "provenBy": "codepuppy-desktop/apps/desktop/src/application/customization.rs::a_project_package_and_the_projects_own_settings_wait_for_the_users_trust"
+      "provenBy": "codepuppy-desktop/tests/scenarios/project_trust.rs::no_is_kept_and_each_project_has_its_own_answer"
     },
     {
       "id": "package-disable-pending-mcp-requests",
@@ -4623,7 +4658,7 @@
       "proofSide": "native",
       "evidenceLevel": "⑥",
       "nativeSourceFiles": [
-        "codepuppy-desktop/apps/desktop/src/application/extensions_host.rs",
+        "codepuppy-desktop/apps/desktop/src/application/extensions_host/connectors.rs",
         "codepuppy-desktop/apps/desktop/src/composition/connectors.rs"
       ],
       "requiredSymbols": ["reclaim_idle_connectors", "EngineConnectors"],

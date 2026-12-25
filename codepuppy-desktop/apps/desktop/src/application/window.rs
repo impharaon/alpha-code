@@ -22,6 +22,8 @@ impl HostCore {
             surface
         };
         state.summary.surface = surface;
+        // What is open over the composer closes with the chat.
+        state.summary.composer_picker_open &= surface == Surface::Conversation;
         if before == Surface::Models {
             self.providers_left(window);
         }
@@ -78,13 +80,15 @@ impl HostCore {
         };
         let catalog = codepuppy_ui::I18nCatalog::new(state.summary.locale);
         let is_shown = |failure: HostError| status_binding::view(&failure, &catalog) == *shown;
+        // The key of the model may have come or gone since it was drawn.
+        let is_said = |why: &Unsent| [false, true].into_iter().filter_map(|misses| why.notice(misses)).any(is_shown);
         let chat = picture.and_then(|drawn| drawn.draft.clone());
         if state.job_error.clone().is_some_and(is_shown) {
             if let Some(state) = self.windows.get_mut(&window) {
                 state.job_error = None;
             }
         } else if let Some(chat) = chat
-            && self.conversation.unsent(&chat).and_then(Unsent::notice).is_some_and(is_shown)
+            && self.conversation.unsent(&chat).is_some_and(is_said)
         {
             self.conversation.unsent_read(&chat);
         }
@@ -124,7 +128,13 @@ impl DesktopHost {
     ) -> WindowShell {
         let mut core = self.core.borrow_mut();
         let window = core.kernel.ids.mint_window_id();
-        let summary = WindowSummary { surface: Surface::Conversation, theme, locale, picker_open: false };
+        let summary = WindowSummary {
+            surface: Surface::Conversation,
+            theme,
+            locale,
+            picker_open: false,
+            composer_picker_open: false,
+        };
         // A staged start looks the folder up once the window drew its first frame.
         let (now, later) = match folder {
             Some(chosen) if core.start.is_staged() => (None, Some(chosen)),
@@ -151,9 +161,10 @@ impl DesktopHost {
     }
 
     /// Closes `window`: the workspace domain takes back the leases it held (and no other
-    /// window's) as it detaches, and every draft it composed is discarded.
+    /// window's) as it detaches and keeps the files it did not save, and every draft it composed is discarded.
     pub fn close_window(&self, window: WindowId) {
         let mut core = self.core.borrow_mut();
+        core.end_typing(window);
         core.windows.remove(window);
         core.links.window_gone(window);
         core.kernel.window_gone(window);

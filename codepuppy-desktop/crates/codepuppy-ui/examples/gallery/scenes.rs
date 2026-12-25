@@ -4,24 +4,38 @@
 use codepuppy_ui::components::{
     AlertDialog, Badge, BadgeLook, Button, ButtonLook, Checkbox, Checked, CommandPalette, ConsentDialog, ConsentItem,
     ContextMenu, Dialog, Divider, Figure, Glyph, IconButton, Ink, InlineEdit, Item, KeyHints, Loader, LogoSize, Mark,
-    Markdown, Menu, MenuItem, Meter, NumberStepper, PaletteGroup, PaletteItem, PaletteSends, Place, Popover, Pressable,
-    RadioGroup, Risk, RiskTag, SearchField, Segmented, Select, Sheet, ShortcutField, Skeleton, Slider, Spacer, Stack,
-    StackedMeter, Status, StatusMark, Switch, Tabs, TerminalTabs, Text, TextArea, TextField, TextSize, Toast,
-    ToastLook, Toasts, Tooltip, UploadRing,
+    Markdown, Menu, MenuItem, Meter, NumberStepper, PaletteGroup, PaletteItem, PaletteSends, Picture, Place, Popover,
+    Pressable, RadioGroup, Risk, RiskTag, SearchField, Segmented, Select, Sheet, ShortcutField, Skeleton, Slider,
+    Spacer, Stack, StackedMeter, Status, StatusMark, Switch, Tabs, TerminalTabs, Text, TextArea, TextField, TextSize,
+    Toast, ToastLook, Toasts, Tooltip, UploadRing,
 };
 use codepuppy_ui::{BrandName, IconName, Node, Tone, UiIntent, nodes};
 
+#[path = "chat.rs"]
+mod chat;
 #[path = "patterns.rs"]
 mod patterns;
 #[path = "rail.rs"]
 mod rail;
 
 /// The names of the pages.
-pub const SCENES: [&str; 31] = [
+pub const SCENES: [&str; 44] = [
     "buttons", "status", "choices", "fields", "popups", "ranges", "dialog", "alert", "consent", "sheet", "notices",
-    "settings", "form", "catalog", "process", "approval", "page", "table", "answer", "edges", "written", "nodes",
-    "changes", "split", "tree", "code", "excerpt", "cards", "picture", "empty", "palette",
+    "settings", "form", "catalog", "process", "approval", "page", "table", "answer", "edges", "written", "data",
+    "pictures", "nodes", "changes", "split", "tree", "code", "excerpt", "cards", "picture", "empty", "palette",
+    "composer", "add", "tiers", "models", "offers", "first", "chat", "running", "waiting", "asked", "begins",
 ];
+
+/// A picture of stripes in a frame.
+fn striped(width: u32, height: u32) -> Picture {
+    let pixel = |x: u32, y: u32| match (x + y) / 20 % 2 {
+        _ if x < 4 || y < 4 || width - x <= 4 || height - y <= 4 => [200, 40, 40, 255],
+        0 => [90, 120, 230, 255],
+        _ => [225, 230, 250, 255],
+    };
+    let rgba = (0..height).flat_map(|y| (0..width).flat_map(move |x| pixel(x, y))).collect::<Vec<u8>>().into();
+    Picture { width, height, rgba }
+}
 
 /// An answer that is being written.
 const WRITTEN: &str = "先看目录里有什么：\n\n```sh\nls -la\n";
@@ -49,6 +63,14 @@ impl Gallery {
     pub fn page(&self) -> Node {
         // What stands in the right rail goes to its edges.
         let rows = match self.scene {
+            "composer" => return chat::states(self.chosen),
+            "add" | "tiers" | "models" => return chat::panel(self.scene, self.chosen),
+            "offers" => return chat::offers(self.chosen),
+            "first" => return chat::first(self.chosen),
+            "chat" => return chat::over(self.chosen),
+            "running" | "waiting" => return chat::goes_on(self.scene == "waiting", self.chosen),
+            "asked" => return chat::asked(self.chosen),
+            "begins" => return chat::begins(self.chosen),
             "changes" => return rail::changes(false),
             "split" => return rail::changes(true),
             "tree" => return rail::tree(self.chosen),
@@ -78,6 +100,13 @@ impl Gallery {
             "answer" => nodes![Markdown::new("gallery/answer", include_str!("answer.txt"))],
             "edges" => nodes![Markdown::new("gallery/edges", include_str!("edges.txt"))],
             "written" => nodes![Markdown::new("gallery/written", WRITTEN).streaming(true)],
+            "data" => nodes![Markdown::new("gallery/data", include_str!("data.txt")).export("gallery/tables")],
+            "pictures" => {
+                let known = [("small", Some(striped(240, 150))), ("wide", Some(striped(1600, 500))), ("none", None)];
+                let known = known.map(|(name, picture)| (format!("https://pictures.test/{name}.png"), picture));
+                let answer = Markdown::new("gallery/pictures", include_str!("pictures.txt"));
+                nodes![answer.pictures("gallery/saved", known)]
+            }
             "nodes" => patterns::plain(self.chosen, self.is_on),
             "palette" => nodes![behind(), palette(self.chosen)],
             _ => Vec::new(),

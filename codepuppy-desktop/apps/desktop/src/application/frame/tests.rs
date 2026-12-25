@@ -3,21 +3,24 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, UNIX_EPOCH};
 
 use codepuppy_contracts::entities::{
     CanonicalToolId, PartId, RiskClassification, ToolAuthority, ToolLocation, ToolOrigin,
 };
 use codepuppy_contracts::layout::{BuildChannel, DataRoot, DataRootLayout, EngineStorageRoots};
-use codepuppy_contracts::ports::ManualClock;
+use codepuppy_contracts::ports::{ClockPort, ManualClock, MonotonicInstant};
 use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_session::timeline::{
-    EventSeq, HistoryExecution, HistoryMessage, HistoryPart, MessageRole, PartPayload, ReasoningPart, TextPart,
-    TimelineEvent,
+    EventSeq, HistoryExecution, HistoryMessage, HistoryPart, MessageFacts, MessageRole, PartPayload, ReasoningPart,
+    Span, TextPart, TimelineEvent, TurnPhase,
 };
-use codepuppy_session::tool_display::{ReportedToolCall, ToolCallStatus};
+use codepuppy_session::tool_display::{CallFacts, ReportedToolCall, ToolCallStatus};
 use codepuppy_session::{ChatListing, ListedChat};
-use codepuppy_ui::components::Markdown;
+use codepuppy_ui::components::{ComposerSurface, Markdown, QuestionBubble, StepDetail, TurnStep};
+use codepuppy_ui::frame::{NARROW_WINDOW, TITLE_KEY, TITLE_STATUS_KEY, TITLE_WITHIN_KEY};
+use codepuppy_ui::host::Runtime;
 use feature_conversation::{ATTACHMENT_INPUT, COMPOSER, VIEWPORT_ROWS};
 use feature_settings::GeneralToggle;
 
@@ -35,13 +38,13 @@ fn host(name: &str) -> DesktopHost {
     host_at(name, &Arc::new(ManualClock::starting_at(UtcTimestamp::from_epoch_millis(NOW))))
 }
 
-fn host_at(name: &str, clock: &Arc<ManualClock>) -> DesktopHost {
+fn host_at<C: ClockPort + 'static>(name: &str, clock: &Arc<C>) -> DesktopHost {
     let started = codepuppy_platform::SystemClock::new().now_utc().epoch_millis();
     let root = std::env::temp_dir().join(format!("cp-frame-{name}-{started}"));
     let layout = DataRootLayout { channel: BuildChannel::Dev, root: DataRoot::new(root).unwrap() };
     let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
     let mut environment = HostEnvironment::system(|_| None);
-    environment.clock = Arc::<ManualClock>::clone(clock);
+    environment.clock = Arc::<C>::clone(clock);
     composition.desktop_host(crate::bootstrap::launch_config(None).unwrap(), environment)
 }
 
@@ -95,6 +98,7 @@ fn message(number: usize) -> HistoryMessage {
         id: MessageId::new(format!("msg_{number:06}")).unwrap(),
         role: if number.is_multiple_of(2) { MessageRole::User } else { MessageRole::Assistant },
         turn_id: None,
+        facts: MessageFacts::default(),
         parts: vec![text(&format!("prt_{number:06}"), &format!("{number:0128}"))],
     }
 }
@@ -139,6 +143,7 @@ fn shell_call(message: usize, call: &str) -> TimelineEvent {
             status: ToolCallStatus::Completed,
             title: String::from("运行命令"),
             summary: String::from("bun test"),
+            facts: CallFacts::default(),
         }),
     }
 }
@@ -169,7 +174,7 @@ fn composing(typed: &str) -> Ime {
 fn what_one_window_alone_shows_is_drawn_in_no_other() {
     let acts: [Act; 18] = [
         ("look", |host, window| host.run_command(window, Command::ThemeToggle).unwrap()),
-        ("scroll", |host, window| host.scroll_conversation(window, TimelineScroll::Older).unwrap()),
+        ("scroll", |host, window| host.scroll_conversation(window, TimelineScroll::Around(0)).unwrap()),
         ("scroll back", |host, window| host.scroll_conversation(window, TimelineScroll::Latest).unwrap()),
         ("compose", |host, window| assert!(host.handle_ime(window, &composing("ni"), Some(COMPOSER)))),
         ("compose and take", |host, window| {
@@ -209,8 +214,9 @@ fn what_one_window_alone_shows_is_drawn_in_no_other() {
         act(&host, mine);
         assert_eq!(stale(&host, &[mine, other]), [true, false], "{what}");
         let read = visits(&host, "ses_1");
-        // As each window does with every poll.
+        // As each window does with every poll, and when what it handed on is done.
         host.run_due_work();
+        host.flush_background();
         assert!(!host.is_stale(other), "{what}: a poll changes nothing of that");
         assert_eq!(visits(&host, "ses_1"), read, "{what}: a window that is not drawn reads nothing");
         assert_eq!(draw(&host, other), before, "{what}: it shows what it showed");
@@ -373,23 +379,218 @@ fn a_frame_reads_the_settings_once_whatever_page_it_draws() {
     }
 }
 
+/// A clock on a wall in Berlin, which was put back an hour on the 25th of October 2026.
+struct Berlin(ManualClock);
+
+impl ClockPort for Berlin {
+    fn now_utc(&self) -> UtcTimestamp {
+        self.0.now_utc()
+    }
+
+    fn monotonic(&self) -> MonotonicInstant {
+        self.0.monotonic()
+    }
+
+    fn local_offset_seconds(&self, at: UtcTimestamp) -> i32 {
+        if at.epoch_millis() < 1_792_890_000_000 { 7200 } else { 3600 }
+    }
+}
+
+/// A question of the summer is looked at in winter: both were asked at 08:00 UTC, and the clock on the wall did not
+/// show the same then.
+#[test]
+fn a_turn_says_the_time_the_clock_on_the_wall_showed_on_its_day() {
+    const JULY: i64 = 1_784_102_400_000;
+    let winter = UtcTimestamp::from_epoch_millis(NOW);
+    let host = host_at("berlin", &Arc::new(Berlin(ManualClock::starting_at(winter))));
+    let window = window_on(&host, "ses_1");
+    let asked = |number: usize, at: i64| {
+        let facts = MessageFacts { time: Span::begun(UtcTimestamp::from_epoch_millis(at)), ..MessageFacts::default() };
+        HistoryMessage { facts, ..message(number) }
+    };
+    host.session_history(session("ses_1"), history(1, vec![asked(0, JULY), asked(2, NOW)])).unwrap();
+    settle(&host, &[window]);
+    let drawn = host.presented(window).unwrap();
+    let page = drawn.page.as_ref().and_then(PresentedPage::conversation).unwrap();
+    let hours: Vec<Option<&str>> = page.turns.values().map(|turn| turn.hour.as_deref()).collect();
+    assert_eq!(hours, [Some("10:00"), Some("09:00")]);
+}
+
+// ── what goes on by the second ──────────────────────────────────────────────────────────────────
+
+/// A real window on the chat `id`, `width` points wide, at `now`.
+fn seen(host: &DesktopHost, id: &str, width: f32, now: UtcTimestamp) -> Runtime<WindowShell> {
+    let folder = CanonicalDirectory::new(std::env::temp_dir().to_string_lossy().trim_end_matches('/')).unwrap();
+    let shell = host.open_window_in(folder);
+    let window = shell.window();
+    host.set_surface(window, Surface::Conversation);
+    host.open_chat_session(window, Some(session(id))).unwrap();
+    let mut rt = shell.headless((width, 800.0), Env::new(false, 1.0));
+    // Its check of what only paints draws a window once more.
+    rt.check_live_only(false);
+    rt.set_wall_time(UNIX_EPOCH + Duration::from_millis(now.epoch_millis().unsigned_abs()));
+    rt.frame(0.0);
+    rt
+}
+
+/// What is written under `key`.
+fn words(rt: &Runtime<WindowShell>, key: &str) -> Option<String> {
+    rt.elements().into_iter().find(|info| info.key.as_deref() == Some(key) && !info.exiting).and_then(|info| info.text)
+}
+
+/// Seconds until `rt` is woken for its clock.
+fn wakes(rt: &Runtime<WindowShell>) -> Option<f64> {
+    rt.wake_deadline().map(|at| ((at - rt.clock) * 1000.0).round() / 1000.0)
+}
+
+const STATUS_CLOCK: &str = "app/title-status:clock";
+/// A moment that is not the beginning of a second.
+const HALFWAY: i64 = 1_768_435_200_400;
+
+/// Finding ⑦ of 2026-12-24: every window was drawn again when a thing changed in one. The seconds of a turn that
+/// runs pass in the two windows that show it: neither is drawn for them, nothing of the chat is read, and a window
+/// on another chat is not even woken.
+#[test]
+fn the_seconds_of_a_turn_pass_without_a_window_being_drawn_for_them() {
+    let host = host("seconds");
+    let now = UtcTimestamp::from_epoch_millis(HALFWAY);
+    host.session_history(session("ses_1"), history(1, vec![message(0)])).unwrap();
+    host.session_history(session("ses_2"), history(1, vec![message(0), message(1)])).unwrap();
+    live(&host, "ses_1", 2, TimelineEvent::ExecutionStarted { turn_id: None });
+    let since = now.checked_add_millis(-44_400).unwrap();
+    live(&host, "ses_1", 3, TimelineEvent::PhaseChanged { phase: TurnPhase::UsesTool, since });
+    let mut call = shell_call(1, "call_1");
+    if let TimelineEvent::PartUpserted { part: PartPayload::ToolCall(call), .. } = &mut call {
+        call.status = ToolCallStatus::Running;
+        call.facts.time = Span::begun(since);
+    }
+    live(&host, "ses_1", 4, call);
+
+    let mut windows = ["ses_1", "ses_1", "ses_2"].map(|id| seen(&host, id, 1280.0, now));
+    let ids = windows.each_ref().map(|rt| rt.state.window());
+    let turn_all = |windows: &mut [Runtime<WindowShell>], seconds| {
+        for rt in windows {
+            rt.frame(seconds);
+        }
+    };
+    for _ in 0..3 {
+        host.run_due_work();
+        host.flush_background();
+        turn_all(&mut windows, 0.0);
+    }
+    assert_eq!(stale(&host, &ids), [false; 3], "nothing is left to draw");
+    let call_clock = "conversation/item-call_1:clock";
+    let clocks = |windows: &[Runtime<WindowShell>; 3]| {
+        windows.each_ref().map(|rt| [STATUS_CLOCK, call_clock].map(|key| words(rt, key)))
+    };
+    let both = |seconds: i64| {
+        let call = format!("已等 {}:{:02}", seconds / 60, seconds % 60);
+        [I18nCatalog::new(Locale::ZhCn).duration(seconds * 1000), call].map(Some)
+    };
+    let none = || [None, None];
+    assert_eq!(both(44), ["44 秒", "已等 0:44"].map(|words| Some(words.to_owned())));
+    assert_eq!(clocks(&windows), [both(44), both(44), none()]);
+    let next = Some(0.6);
+    assert_eq!(windows.each_ref().map(wakes), [next, next, None], "nothing goes on in the third");
+
+    let spent = |windows: &[Runtime<WindowShell>; 3]| {
+        (windows.each_ref().map(|rt| rt.stats.commits), visits(&host, "ses_1"), visits(&host, "ses_2"))
+    };
+    let before = spent(&windows);
+    for second in 45..62 {
+        turn_all(&mut windows, 1.0);
+        assert_eq!(clocks(&windows), [both(second), both(second), none()]);
+    }
+    assert_eq!(spent(&windows), before, "no window was drawn and no message read");
+    assert_eq!(stale(&host, &ids), [false; 3]);
+
+    // One of them is hidden: it is not woken, and right when it is seen again.
+    windows[1].set_live_visible(false);
+    turn_all(&mut windows, 1.0);
+    assert_eq!(windows.each_ref().map(wakes), [next, None, None]);
+    turn_all(&mut windows, 8.0);
+    windows[1].set_live_visible(true);
+    turn_all(&mut windows, 0.0);
+    assert_eq!(clocks(&windows), [both(70), both(70), none()]);
+
+    // The turn is over: there is nothing to say in the title, and nobody is woken.
+    live(&host, "ses_1", 5, TimelineEvent::ExecutionIdle);
+    for _ in 0..2 {
+        turn_all(&mut windows, 0.0);
+    }
+    assert_eq!(windows.each_ref().map(|rt| words(rt, STATUS_CLOCK)), [None, None, None]);
+    assert_eq!(windows.each_ref().map(wakes), [None; 3]);
+}
+
+/// What stands in the title bar of `rt`: what the chat is in, its name, and what it is at.
+fn title(rt: &Runtime<WindowShell>) -> [Option<String>; 3] {
+    let heard = rt.elements().into_iter().find(|info| info.key.as_deref() == Some(TITLE_STATUS_KEY) && !info.exiting);
+    let status = heard.and_then(|info| info.label.or(info.accessible_name));
+    [words(rt, TITLE_WITHIN_KEY), words(rt, TITLE_KEY), status]
+}
+
+/// The title of a chat says the folder it is in, its name, and while it runs what it is at; that it waits for the
+/// user goes before everything else. A window that is too narrow for it keeps the names.
+#[test]
+fn the_title_bar_says_where_a_chat_is_and_what_it_is_at() {
+    let host = host("title");
+    let now = UtcTimestamp::from_epoch_millis(HALFWAY);
+    let mut asked = message(0);
+    asked.parts = vec![text("prt_000000", "看看周报文件夹")];
+    host.session_history(session("ses_1"), history(1, vec![asked])).unwrap();
+    let mut windows = [NARROW_WINDOW, NARROW_WINDOW + 1.0].map(|width| seen(&host, "ses_1", width, now));
+    let folder = std::env::temp_dir().file_name().unwrap().to_string_lossy().into_owned();
+    let mut says = |status: Option<&str>| {
+        host.flush_background();
+        for (rt, status) in windows.iter_mut().zip([None, status]) {
+            rt.frame(0.0);
+            rt.frame(0.0);
+            let name = String::from("看看周报文件夹");
+            assert_eq!(title(rt), [Some(folder.clone()), Some(name), status.map(String::from)]);
+        }
+        windows.each_ref().map(|rt| wakes(rt).is_some())
+    };
+    says(None);
+    live(&host, "ses_1", 2, TimelineEvent::ExecutionStarted { turn_id: None });
+    assert_eq!(says(Some("正在生成")), [false, false], "nobody said since when");
+    live(&host, "ses_1", 3, TimelineEvent::PhaseChanged { phase: TurnPhase::AwaitsReply, since: now });
+    assert_eq!(says(Some("等待回复")), [false, true], "what is not shown has no clock");
+    live(&host, "ses_1", 4, TimelineEvent::ExecutionIdle);
+    assert_eq!(says(None), [false, false]);
+
+    // A new chat is in no folder yet, and not at anything.
+    let [mut rt, _] = windows;
+    host.open_chat_session(rt.state.window(), None).unwrap();
+    rt.frame(0.0);
+    rt.frame(0.0);
+    assert_eq!(title(&rt), [None, Some(String::from("对话")), None]);
+}
+
 // ── the rows in view ────────────────────────────────────────────────────────────────────────────
 
-/// The rows `page` shows: the place of the first among how many, and what each says.
-fn rows(page: &Node) -> (usize, usize, Vec<String>) {
-    let Some(Node::VirtualList { viewport_start, total_count, items, .. }) = page.find("conversation/timeline") else {
-        panic!("no timeline")
-    };
-    let said = |row: &Node| {
-        let Node::Column { children, .. } = row else { panic!("{row:?}") };
-        let text = children.iter().find_map(|child| match child {
-            Node::Text { text, .. } => Some(text.clone()),
-            Node::ActionList { entries, .. } => entries.first().cloned(),
-            other => <&Markdown>::try_from(other).ok().map(|answer| answer.text.clone()),
+/// The rows the page of `window` has: the place of the first among how many.
+fn place(host: &DesktopHost, window: WindowId) -> (usize, usize) {
+    let core = host.core.borrow();
+    let page = core.conversation_props(window, core.windows.get(&window).unwrap());
+    (page.first_row, page.total_rows)
+}
+
+/// What the turns on `page` say in the order they are drawn: the questions, what was done and the answers.
+fn turns(page: &Node) -> Vec<String> {
+    if let Ok(question) = <&QuestionBubble>::try_from(page) {
+        return vec![question.text.clone()];
+    }
+    if let Ok(answer) = <&Markdown>::try_from(page) {
+        return vec![answer.text.clone()];
+    }
+    if let Ok(step) = <&TurnStep>::try_from(page) {
+        let thought = step.detail.iter().find_map(|detail| match detail {
+            StepDetail::Thought(thought) => Some(thought.clone()),
+            _ => None,
         });
-        text.unwrap()
-    };
-    (*viewport_start, *total_count, items.iter().map(said).collect())
+        return step.object.clone().or(thought).into_iter().collect();
+    }
+    page.children().iter().flat_map(turns).collect()
 }
 
 /// What message `number` says.
@@ -398,81 +599,79 @@ fn said(number: usize) -> String {
 }
 
 /// Somebody reads an older part of a chat and writes there while the chat goes on, gets the history before
-/// it and loses messages: the rows in view, the open card and the composition stay as they are.
+/// it and loses messages: the turns on the page, the open card and the composition stay as they are.
 #[test]
 fn the_rows_in_view_stay_while_the_chat_goes_on_around_them() {
     let host = host("around");
     let (reader, follower) = (window_on(&host, "ses_1"), window_on(&host, "ses_1"));
-    host.session_history(session("ses_1"), history(1, (100..160).map(message).collect())).unwrap();
-    live(&host, "ses_1", 2, shell_call(120, "call_1"));
+    host.session_history(session("ses_1"), history(1, (100..400).map(message).collect())).unwrap();
+    live(&host, "ses_1", 2, shell_call(361, "call_1"));
     settle(&host, &[reader, follower]);
-    for _ in 0..2 {
-        host.scroll_conversation(reader, TimelineScroll::Older).unwrap();
-    }
+    assert_eq!(place(&host, reader), (236, 301), "from the question of the row that is 64 from the end");
+    host.scroll_conversation(reader, TimelineScroll::Around(0)).unwrap();
     let card = PartId::new("call_1").unwrap();
     host.conversation_action(reader, ConversationAction::ToggleToolCard(card)).unwrap();
     assert!(host.handle_ime(reader, &Ime::Commit(String::from("再看")), Some(COMPOSER)));
     assert!(host.handle_ime(reader, &composing("yi xia"), Some(COMPOSER)));
 
-    // Row 13 of 61: the messages 113 to 135 and the card of 120.
+    // Around message 336, which is first in view: the messages 312 to 375 and the call of 361.
     let in_view: Vec<String> =
-        (113..=120).map(said).chain([String::from("运行命令")]).chain((121..=135).map(said)).collect();
-    let mut written = draw(&host, reader);
-    assert_eq!(rows(&written), (13, 61, in_view.clone()));
-    let unchanged = |page: &Node| {
-        let card = format!("{:?}", page.find("conversation/timeline"));
-        assert!(card.contains("bun test"), "its card stays open");
-        let composer = page.find(COMPOSER).unwrap();
-        assert!(
-            matches!(composer, Node::Textbox { value, preedit: Some(open), .. } if value == "再看" && open == "yi xia")
-        );
+        (312..=360).map(said).chain([String::from("bun test")]).chain((361..=375).map(said)).collect();
+    let is_open = |page: &Node| page.component::<TurnStep>("conversation/item-call_1").unwrap().is_open;
+    let unchanged = || {
+        let page = draw(&host, reader);
+        assert_eq!(turns(&page), in_view);
+        assert_eq!(is_open(&page), Some(true), "its card stays open");
+        let composer = page.component::<ComposerSurface>(COMPOSER).unwrap();
+        assert_eq!((composer.value.as_str(), composer.preedit.as_deref()), ("再看", Some("yi xia")));
     };
-    unchanged(&written);
+    unchanged();
+    assert_eq!(place(&host, reader), (212, 301));
 
     // The answer grows and the next ones come: the reader stays, the other window follows them.
     let mut seq = 2;
-    for number in 160..170 {
+    for number in 400..410 {
         for _ in 0..3 {
             seq += 1;
             live(&host, "ses_1", seq, grows(number));
         }
         assert_eq!(stale(&host, &[reader, follower]), [true, true]);
-        written = draw(&host, reader);
-        assert_eq!(rows(&written), (13, 61 + number - 159, in_view.clone()), "{number}");
-        unchanged(&written);
-        let (start, total, newest) = rows(&draw(&host, follower));
-        assert_eq!((start + VIEWPORT_ROWS, newest.last().unwrap().as_str()), (total, "接着说接着说接着说"));
+        unchanged();
+        let total = 301 + number - 399;
+        assert_eq!(place(&host, reader), (212, total), "{number}");
+        assert_eq!(turns(&draw(&host, follower)).last().unwrap(), "接着说接着说接着说");
+        assert!((VIEWPORT_ROWS..=VIEWPORT_ROWS + 1).contains(&(total - place(&host, follower).0)), "{number}");
         assert_eq!(host.conversation_action(follower, ConversationAction::ToggleTiers), Ok(()));
     }
-    let closed = draw(&host, follower);
-    assert!(!format!("{closed:?}").contains("bun test"), "the card is open where it was opened");
+    assert_eq!(is_open(&draw(&host, follower)), Some(false), "the card is open where it was opened");
 
     // The history before it arrives. What was reported since stays after it.
-    host.session_history(session("ses_1"), history(1, (40..160).map(message).collect())).unwrap();
-    written = draw(&host, reader);
-    assert_eq!(rows(&written), (13 + 60, 131, in_view.clone()), "each row says its new place");
-    unchanged(&written);
+    host.session_history(session("ses_1"), history(1, (40..400).map(message).collect())).unwrap();
+    unchanged();
+    assert_eq!(place(&host, reader), (212 + 60, 371), "the rows have a new place");
 
-    // A message above goes, then the one the window is held by: it shows the newest rows again.
+    // A message above goes, then the one the window is held by: it shows the end again.
     let removed = |number: usize| TimelineEvent::MessageRemoved { message_id: message(number).id };
     live(&host, "ses_1", seq + 1, removed(50));
-    assert_eq!(rows(&draw(&host, reader)), (12 + 60, 130, in_view));
-    live(&host, "ses_1", seq + 2, removed(113));
-    let (start, total, _) = rows(&draw(&host, reader));
-    assert_eq!((start, total), (129 - VIEWPORT_ROWS, 129));
+    unchanged();
+    assert_eq!(place(&host, reader), (212 + 59, 370));
+    live(&host, "ses_1", seq + 2, removed(336));
+    assert_eq!(turns(&draw(&host, reader)).last().unwrap(), "接着说接着说接着说");
+    assert_eq!(place(&host, reader), place(&host, follower));
 }
 
-/// A chat of `(reasoning, text)` in each message.
-fn thinking(messages: usize) -> Vec<HistoryMessage> {
+/// A chat that begins with an answer, of `(reasoning, text)` in each of them.
+fn thinking(messages: std::ops::Range<usize>) -> Vec<HistoryMessage> {
     let think = |number| HistoryPart {
         id: PartId::new(format!("thk_{number:06}")).unwrap(),
-        payload: PartPayload::Reasoning(ReasoningPart { summary: format!("想 {number}") }),
+        payload: PartPayload::Reasoning(ReasoningPart { summary: format!("想 {number}"), ..ReasoningPart::default() }),
     };
     let with_thoughts = |number| {
         let said = message(number);
-        HistoryMessage { parts: [think(number)].into_iter().chain(said.parts).collect(), ..said }
+        let thought = (said.role == MessageRole::Assistant).then(|| think(number));
+        HistoryMessage { parts: thought.into_iter().chain(said.parts).collect(), ..said }
     };
-    (0..messages).map(with_thoughts).collect()
+    messages.map(with_thoughts).collect()
 }
 
 /// What the model thinks has a row beside what it says, in every chat, as in the released client.
@@ -480,11 +679,23 @@ fn thinking(messages: usize) -> Vec<HistoryMessage> {
 fn what_the_model_thinks_is_a_row_of_the_chat() {
     let host = host("reasoning");
     let window = window_on(&host, "ses_1");
-    host.session_history(session("ses_1"), history(1, thinking(60))).unwrap();
-    let both = |number| [format!("想 {number}"), said(number)];
-    assert_eq!(rows(&draw(&host, window)), (96, 120, (48..60).flat_map(both).collect()));
-    host.scroll_conversation(window, TimelineScroll::Older).unwrap();
-    assert_eq!(rows(&draw(&host, window)), (84, 120, (42..54).flat_map(both).collect()));
+    host.session_history(session("ses_1"), history(1, thinking(1..201))).unwrap();
+    let with_thoughts = |number: usize| {
+        let thought = (!number.is_multiple_of(2)).then(|| format!("想 {number}"));
+        thought.into_iter().chain([said(number)])
+    };
+    let page = || (place(&host, window), turns(&draw(&host, window)));
+    // Of three rows for two messages the one that is 64 from the end is a question.
+    assert_eq!(page(), ((236, 300), (158..=200).flat_map(with_thoughts).collect()));
+    let scroll = || host.scroll_conversation(window, TimelineScroll::Around(0)).unwrap();
+    scroll();
+    assert_eq!(page(), ((212, 300), (142..=185).flat_map(with_thoughts).collect()), "around message 158");
+    // The first row of the chat is a thought.
+    while place(&host, window).0 > 0 {
+        scroll();
+    }
+    scroll();
+    assert_eq!(page(), ((0, 300), (1..=43).flat_map(with_thoughts).collect()));
 }
 
 // ── what a frame reads of a history ─────────────────────────────────────────────────────────────
@@ -519,11 +730,12 @@ fn costs(messages: usize) -> Costs {
     let arrives = |seq, count| {
         host.session_history(session("ses_1"), history(seq, (0..count).map(message).collect())).unwrap();
     };
-    // The reader stays at the message in the middle, which was near the end when it scrolled there.
+    // The reader stays at a message in the middle, which was near the end when it scrolled there.
     arrives(1, messages / 2 + 2 * VIEWPORT_ROWS);
     draw(&host, reader);
-    host.scroll_conversation(reader, TimelineScroll::Older).unwrap();
-    host.scroll_conversation(reader, TimelineScroll::Older).unwrap();
+    for _ in 0..3 {
+        host.scroll_conversation(reader, TimelineScroll::Around(0)).unwrap();
+    }
 
     let first_index = spent(&|| arrives(2, messages));
     let first_frame = spent(&|| drop(draw(&host, window)));
@@ -535,14 +747,8 @@ fn costs(messages: usize) -> Costs {
         live(&host, "ses_1", 4, grows(1));
         draw(&host, window);
     });
-    let jump = spent(&|| {
-        let page = draw(&host, reader);
-        let Some(Node::VirtualList { viewport_start, total_count, items, .. }) = page.find("conversation/timeline")
-        else {
-            panic!("no timeline")
-        };
-        assert_eq!((*viewport_start, items.len(), *total_count), (messages / 2, VIEWPORT_ROWS, messages));
-    });
+    let jump = spent(&|| drop(draw(&host, reader)));
+    assert_eq!(place(&host, reader), (messages / 2 - 8, messages));
     let search = spent(&|| {
         host.conversation_action(window, ConversationAction::ToggleChats).unwrap();
         let typed = Ime::Commit(String::from("对话"));
@@ -562,8 +768,9 @@ fn a_frame_reads_the_rows_in_view_however_long_the_history_is() {
         // Every message is put in its place once, not looked for among all the others.
         assert!(first_index <= 32 * messages as u64, "{messages}: {first_index}");
         for (what, spent) in [("first", first_frame), ("refresh", refresh), ("elsewhere", elsewhere), ("jump", jump)] {
-            // A row in view is a message and a part. Its place is found in as many steps as a tree is deep.
-            assert!(spent <= 2 * view + 6 * 16, "{messages} messages, {what}: {spent}");
+            // A row in view is a message and a part. Each turn on the page is found and its messages are looked at
+            // once more, with the one after them. Its place is found in as many steps as a tree is deep.
+            assert!(spent <= 4 * view + 6 * 16, "{messages} messages, {what}: {spent}");
         }
         assert_eq!((search, copied), (0, VIEWPORT_ROWS), "{messages}");
     }

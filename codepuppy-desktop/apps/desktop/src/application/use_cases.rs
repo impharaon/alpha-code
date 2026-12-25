@@ -224,7 +224,7 @@ use_cases! {
     Approvals(ApprovalHost, ApprovalsWindow, ApprovalsEffect): approvals, approvals_effect;
     Extensions(ExtensionsScope, CustomizationWindow, ExtensionsEffect): extensions, extensions_effect;
     Automation(AutomationScope, AutomationWindow, AutomationEffect): automation, automation_effect;
-    Cloud(CloudScope, (), CloudEffect): cloud, cloud_effect;
+    Cloud(CloudScope, CloudWindow, CloudEffect): cloud, cloud_effect;
     Workspace(WorkspaceScope, WorkspacePart, WorkspaceEffect): workspace, workspace_effect;
     /// Changes a chat of the sidebar, or takes in how the windows were arranged.
     Shell(ShellScope, ShellWindow, ShellEffect): shell, shell_effect;

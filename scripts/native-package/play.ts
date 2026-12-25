@@ -1,5 +1,6 @@
 // Runs a test program of the repository beside an unpacked candidate, away from the repository, and says what it touched. Which
-// program that is, and what its tests are, is the matter of the script that asks (`verify-t22-t25.ts`, `verify-services.ts`).
+// program that is, and what its tests are, is the matter of the script that asks (`verify-t22-t25.ts`, `verify-services.ts`,
+// `verify-permissions.ts`).
 import { mkdirSync } from "node:fs"
 import { join } from "node:path"
 import { detachedEnvironment, developerFolders, place } from "./detached"

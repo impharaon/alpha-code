@@ -18,6 +18,9 @@ const ANTHROPIC_VERSION: &str = "2023-06-01";
 /// How much of what a service said is told, in characters.
 const SAID_MAX: usize = 160;
 
+/// What stands where a service repeated the key.
+const KEY_DOTS: &str = "••••";
+
 /// The interface a model service has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ModelApi {
@@ -45,7 +48,7 @@ pub enum ProbeFailure {
     Timeout,
     #[error("the service could not be reached")]
     Unreachable,
-    /// What it answered instead, as much of it as is told.
+    /// What it answered instead, as much of it as is told, without the key it was asked with.
     #[error("the service answered with status {status}")]
     Refused { status: u16, said: String },
 }
@@ -75,6 +78,7 @@ impl ServiceProbe {
     /// How long the service took to answer.
     pub fn ask(&self, target: ProbeTarget) -> Result<Duration, ProbeFailure> {
         let ProbeTarget { api, base_url, model, key } = target;
+        let sent = key.clone();
         let path = match api {
             ModelApi::OpenAi => "chat/completions",
             ModelApi::Anthropic => "messages",
@@ -98,9 +102,17 @@ impl ServiceProbe {
         if (200..300).contains(&response.status) {
             return Ok(asked.elapsed());
         }
-        let said = String::from_utf8_lossy(&response.body).chars().take(SAID_MAX).collect();
-        Err(ProbeFailure::Refused { status: response.status, said })
+        let said = without_key(&String::from_utf8_lossy(&response.body), sent.expose_secret());
+        Err(ProbeFailure::Refused { status: response.status, said: said.chars().take(SAID_MAX).collect() })
     }
+}
+
+/// `said` without `key`, as it is or as it stands in JSON.
+fn without_key(said: &str, key: &str) -> String {
+    let quoted = json!(key).to_string();
+    let quoted = quoted.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')).unwrap_or(key);
+    let ways = [quoted.replace('/', "\\/"), quoted.to_owned(), key.to_owned()];
+    ways.iter().filter(|way| !way.is_empty()).fold(said.to_owned(), |said, way| said.replace(way.as_str(), KEY_DOTS))
 }
 
 #[cfg(test)]
@@ -156,5 +168,26 @@ mod tests {
         assert_eq!(probe.ask(plain), Err(ProbeFailure::Address(RequestError::InsecureScheme)));
         let open = target(ModelApi::Anthropic, server.base());
         assert!(!format!("{open:?}").contains("sk-raw"), "a target never shows its key");
+    }
+
+    /// Some services repeat the key they refuse. It is taken out before what they said is cut to its length.
+    #[test]
+    fn a_service_that_repeats_the_key_is_told_without_it() {
+        let long = "x".repeat(SAID_MAX - 4);
+        let server = TestServer::start(vec![
+            Reply::json(401, r#"{"error":"invalid api key: sk/raw\"1"}"#),
+            Reply::json(403, r#"{"error":"sk\/raw\"1 and Bearer sk/raw\"1"}"#),
+            Reply::json(400, format!("{long}sk/raw\"1").leak()),
+        ]);
+        let probe = ServiceProbe::new(Arc::new(SystemHttpClient::default()));
+        let cut = format!("{long}••••");
+        for told in [r#"{"error":"invalid api key: ••••"}"#, r#"{"error":"•••• and Bearer ••••"}"#, &cut]
+        {
+            let key = Redacted::new(String::from("sk/raw\"1"));
+            let target = ProbeTarget { api: ModelApi::OpenAi, base_url: server.base(), model: String::from("m"), key };
+            let refused = probe.ask(target).unwrap_err();
+            assert!(!format!("{refused:?}").contains("raw"), "{refused:?}");
+            assert!(matches!(&refused, ProbeFailure::Refused { said, .. } if said == told), "{refused:?}");
+        }
     }
 }

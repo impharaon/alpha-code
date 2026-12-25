@@ -174,8 +174,12 @@ impl DesktopHost {
         }
         core.poll_workspaces();
         changed |= may_begin && core.sweep_connectors();
+        if may_begin {
+            core.follow_plugin_code();
+        }
         changed |= core.show_answered();
         changed |= core.forget_copied();
+        changed |= core.follow_cloud_tasks();
         changed |= core.follow_engine();
         changed |= core.follow_shell();
         changed |= core.follow_updates();
@@ -239,26 +243,8 @@ impl DesktopHost {
     /// Jobs of every host lane accepted and not yet absorbed, prompts waiting for the engine and
     /// what it reported that no lane took yet.
     pub fn pending_background_jobs(&self) -> usize {
-        let core = self.core.borrow();
-        let kept = [
-            &core.kernel.lanes.host,
-            &core.kernel.lanes.decision,
-            &core.kernel.lanes.automation,
-            &core.kernel.lanes.account,
-        ];
-        let engine = [&core.kernel.lanes.prompt, &core.kernel.lanes.control, &core.kernel.lanes.engine];
-        let outside = [
-            &core.kernel.lanes.cloud,
-            &core.kernel.lanes.files,
-            &core.kernel.lanes.folder,
-            &core.kernel.lanes.terminal,
-            &core.kernel.lanes.connector_sign_in,
-            &core.kernel.lanes.extension_io,
-            &core.kernel.lanes.models,
-            &core.kernel.lanes.update,
-        ];
-        let several = core.kernel.lanes.command.iter().chain(&core.kernel.lanes.request);
-        let queued: usize = kept.into_iter().chain(engine).chain(outside).chain(several).map(SerialLane::pending).sum();
+        let mut core = self.core.borrow_mut();
+        let queued: usize = LaneName::ALL.into_iter().map(|lane| core.kernel.lane(lane).pending()).sum();
         let starting = core.conversation.waiting() + usize::from(core.start.is_warming_up());
         queued + core.kernel.look_ups.waiting() + starting + core.server.waiting()
     }

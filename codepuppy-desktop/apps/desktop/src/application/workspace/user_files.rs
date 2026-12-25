@@ -4,7 +4,7 @@
 //! the system runs on the folder lane.
 
 use codepuppy_contracts::system::SystemFailure;
-use codepuppy_platform::system::files::{CopyPlace, Handed, SystemFilesPort, make_folder};
+use codepuppy_platform::system::files::{CopyPlace, Handed, SystemFilesPort, make_folder, save_bytes};
 use codepuppy_preview::opens_in_editor;
 use codepuppy_workspace::{LinkTarget, link_target};
 use feature_workspace::FolderChoiceView;
@@ -201,9 +201,20 @@ impl HostCore {
     /// Opens the file at `path` with the user's editor when it is text, and with what the system has for it
     /// otherwise.
     pub(super) fn open_with(&mut self, window: WindowId, path: String) -> Result<(), HostError> {
+        let DraftKey { directory, path } = self.file_in(window, path)?;
+        self.open_file_of(window, directory, path)
+    }
+
+    /// The same for the file at `path` of `directory`, whichever folder `window` is in.
+    pub(in crate::application) fn open_file_of(
+        &mut self,
+        window: WindowId,
+        directory: CanonicalDirectory,
+        path: String,
+    ) -> Result<(), HostError> {
         let editor = ui_value(&self.settings.shared_snapshot()).general.open_files_with;
         let editor = Some(editor).filter(|editor| !editor.is_empty() && opens_in_editor(&path));
-        self.hand_on(self.file_in(window, path)?, window, HandOn::Open { editor })
+        self.hand_on(DraftKey { directory, path }, window, HandOn::Open { editor })
     }
 
     /// Opens a text file of the application itself with the user's editor, or with what the system has for it.
@@ -234,13 +245,15 @@ impl HostCore {
         self.hand_on(self.file_in(window, path)?, window, HandOn::Reveal)
     }
 
-    /// Asks where a copy of the file at `path` goes, when there is one to copy.
+    /// Asks where a copy of the file at `path` goes, when there is one to copy: the file, or what `window`
+    /// typed in it and did not save.
     pub(super) fn save_copy(&mut self, window: WindowId, path: String) -> Result<(), HostError> {
         let (file, disk) = (self.file_in(window, path)?, self.workspace.disk.clone());
+        let is_typed = self.own::<WorkspaceScope>().unsaved(window, &file).is_some();
         let look = move || -> Settle<WorkspaceScope> {
-            let found = real_file(&disk, &file);
+            let found = if is_typed { Ok(()) } else { real_file(&disk, &file).map(drop) };
             Box::new(move |_, _, effects| match found {
-                Ok(_) => {
+                Ok(()) => {
                     let name = file.path.rsplit('/').next().unwrap_or(&file.path).to_owned();
                     effects.raise(HostEffect::AskSystem { window, ask: SystemAsk::SaveCopy { file, name } });
                     None
@@ -251,14 +264,34 @@ impl HostCore {
         Ok(self.submit(Job::on(LaneName::Folder, look).asked_in(window))?)
     }
 
+    /// Puts a copy of `file` where the user wants it, with what `window` shows of it.
+    fn copy_to(&mut self, window: WindowId, file: DraftKey, place: CopyPlace) -> Result<(), HostError> {
+        let Some(text) = self.own::<WorkspaceScope>().unsaved(window, &file) else {
+            return self.hand_on(file, window, HandOn::CopyTo(place));
+        };
+        let write = move || -> Settle<WorkspaceScope> {
+            let written = save_bytes(&text, &place).err();
+            let refusal = written.map(|failure| HostError::OperationRefused(HandOn::CopyTo(place).refusal(failure)));
+            Box::new(move |_, _, _| refusal)
+        };
+        Ok(self.submit(Job::on(LaneName::Folder, write).asked_in(window))?)
+    }
+
     /// Opens what the link in a chat of `window` names: the browser, the preview or nothing.
     pub(in crate::application) fn follow_link(&mut self, window: WindowId, link: &str) -> Result<(), HostError> {
         self.follow_link_from(window, link, "")
     }
 
-    /// [`Self::follow_link`] in the file the preview of `window` shows.
+    /// [`Self::follow_link`] in what the preview of `window` shows: a file, or the report of a run, which names
+    /// files of the project the run worked in.
     pub(super) fn follow_link_of_file(&mut self, window: WindowId, link: &str) -> Result<(), HostError> {
         let shown = self.shown_resource(window);
+        let run = shown.as_ref().and_then(|shown| self.automations().service()?.run_of_report(shown));
+        if let Some(project) = run.map(|run| run.project.clone()) {
+            let Some(path) = self.go_to(window, link_target(link, project.as_ref(), ""))? else { return Ok(()) };
+            self.show_file_of(window, project.ok_or(HostError::NoWorkspace)?, path);
+            return Ok(());
+        }
         let folder = match &shown {
             Some(PreviewResourceRef::WorkspaceFile { relative_path, .. }) => relative_path.rsplit_once('/'),
             _ => None,
@@ -269,19 +302,49 @@ impl HostCore {
     /// Opens what a link names that is relative to `folder` of the open one.
     fn follow_link_from(&mut self, window: WindowId, link: &str, folder: &str) -> Result<(), HostError> {
         let chat = self.windows.get(&window).ok_or(HostError::UnknownWindow)?.chat.clone();
-        match link_target(link, chat.as_ref().map(|chat| &chat.directory), folder) {
+        let target = link_target(link, chat.as_ref().map(|chat| &chat.directory), folder);
+        let Some(path) = self.go_to(window, target)? else { return Ok(()) };
+        let workspace = chat.ok_or(HostError::NoWorkspace)?.workspace;
+        self.switch_surface(window, Surface::Workspace);
+        self.show_file(window, workspace, path)
+    }
+
+    /// Goes where a link leads. Returns the path of a file, which is left to the caller to show.
+    fn go_to(&mut self, window: WindowId, target: LinkTarget) -> Result<Option<String>, HostError> {
+        match target {
             LinkTarget::Address(address) => self.windows.ask_system(window, SystemAsk::OpenLink(address)),
             LinkTarget::Place => {}
-            LinkTarget::File(path) => {
-                let workspace = chat.ok_or(HostError::NoWorkspace)?.workspace;
-                self.switch_surface(window, Surface::Workspace);
-                self.show_file(window, workspace, path)?;
-            }
+            LinkTarget::File(path) => return Ok(Some(path)),
             LinkTarget::Outside => {
                 return Err(HostError::OperationRefused(codepuppy_ui::Message::WorkspaceLinkOutside));
             }
         }
-        Ok(())
+        Ok(None)
+    }
+
+    /// Shows the file at `path` of `folder` in `window`, which goes to work there. When that folder is gone the
+    /// window says so and stays where it is.
+    pub(in crate::application) fn show_file_of(&mut self, window: WindowId, folder: CanonicalDirectory, path: String) {
+        if let Some(state) = self.windows.get_mut(&window) {
+            state.opening.push_back(Opening::File { folder, path });
+        }
+        self.open_waiting(window);
+    }
+
+    /// The folder of the file at `path` that `window` opens was looked up.
+    pub(super) fn file_folder_found(&mut self, window: WindowId, path: String, found: FolderFound) {
+        let shown = found.and_then(|(workspace, directory)| {
+            // It keeps the chat it is in there.
+            if self.chat_folder(window) != Some(&directory) {
+                self.leave_started_chat(window, workspace.clone());
+                self.enter_chat(window, workspace.clone(), directory, None);
+            }
+            self.switch_surface(window, Surface::Workspace);
+            self.show_file(window, workspace, path)
+        });
+        if let Err(error) = shown {
+            self.windows.tell(window, error);
+        }
     }
 }
 
@@ -325,7 +388,7 @@ impl DesktopHost {
         let mut core = self.core.borrow_mut();
         let done = match place {
             Ok(None) => return,
-            Ok(Some(place)) => core.hand_on(file, window, HandOn::CopyTo(CopyPlace::chosen_now(place))),
+            Ok(Some(place)) => core.copy_to(window, file, CopyPlace::chosen_now(place)),
             Err(_) => Err(HostError::OperationRefused(codepuppy_ui::Message::WorkspaceFileCopyFailed)),
         };
         if let Err(error) = done {

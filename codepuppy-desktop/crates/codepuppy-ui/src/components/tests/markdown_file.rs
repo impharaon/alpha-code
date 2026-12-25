@@ -148,6 +148,19 @@ fn a_note_is_read_without_its_mark_and_html_as_it_is_written() {
     }
 }
 
+/// The pictures of a file are not loaded: their words open them.
+#[test]
+fn a_picture_in_a_file_is_a_link_to_it() {
+    let words = "看 ![流程](images/flow.png)、![](b.png) 和 [![徽标](c.png) 主页](https://example.com)";
+    let mut rt = file(words);
+    of_words(&rt, "看 流程、b.png 和 徽标 主页");
+    for (number, address) in [(0, "images/flow.png"), (1, "b.png"), (2, "https://example.com")] {
+        press_at(&mut rt, &format!("{FILE}:link{number}"));
+        assert_eq!(sent(&mut rt), [choose(FILE, number)]);
+        assert_eq!(MarkdownFile::read(words).link(number).as_deref(), Some(address));
+    }
+}
+
 #[test]
 fn a_long_file_is_shown_to_its_end_and_one_with_too_many_blocks_says_that_it_is_cut() {
     let cut = |rt: &Runtime<Window>| with_role(rt, "note").into_iter().any(|info| info.text.is_some());

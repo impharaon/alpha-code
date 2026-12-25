@@ -37,10 +37,11 @@ impl ApprovalsView {
         Self { pending: desk.pending().to_vec(), snapshot: desk.service().snapshot().clone() }
     }
 
-    /// The requests the engine asked for in `session`.
-    pub(super) fn asked_by_engine(&self, session: &SessionId) -> Vec<ApprovalRequestId> {
-        let asked = |card: &&PendingApproval| &card.session == session && card.asker == ApprovalAsker::Engine;
-        self.pending.iter().filter(asked).map(|card| card.request.clone()).collect()
+    /// The requests the engine asked for in `session`, or in any.
+    pub(super) fn asked_by_engine(&self, session: Option<&SessionId>) -> Vec<ApprovalRequestId> {
+        let of_session = |card: &PendingApproval| session.is_none_or(|session| &card.session == session);
+        let asked = self.pending.iter().filter(|card| card.asker == ApprovalAsker::Engine && of_session(card));
+        asked.map(|card| card.request.clone()).collect()
     }
 
     /// The card a window shows: the oldest request of its chat that it has not collapsed.
@@ -316,7 +317,7 @@ impl DirectoryApprovalPorts for LookedAt<'_> {
 }
 
 /// Where a card that waits for the user stands.
-const CARD: &str = "conversation/approval";
+const CARD: &str = feature_conversation::APPROVAL;
 
 /// The saved rules a window lists are those of its account and of the folder it is in.
 const RULES: &[Scope] = &[Scope::Account, Scope::Window, Scope::Workspace];
@@ -609,12 +610,11 @@ impl HostCore {
         let state = self.windows.get(&window)?;
         let (key, card) = self.upload_card(window)?;
         let shown = match &state.presented {
-            Some(_) => match state.pressed(|drawn| drawn.find(CARD)) {
-                Some(Node::ApprovalBanner { title, scope_detail, .. }) => {
-                    (title, scope_detail) == (&card.title, &card.scope_detail)
-                }
-                _ => false,
-            },
+            Some(_) => {
+                let catalog = codepuppy_ui::I18nCatalog::new(state.summary.locale);
+                let drawn = state.pressed(|drawn| drawn.find(CARD));
+                drawn.is_some_and(|drawn| feature_conversation::is_card_of(drawn, &card, &catalog))
+            }
             None => self.approvals.view.shown_in(state).is_none(),
         };
         shown.then_some(key)
@@ -987,6 +987,8 @@ pub(super) mod tests {
     use crate::shell::WindowShell;
     use crate::windows::ChatSlot;
 
+    const TARGET: &str = "conversation/approval:target";
+
     /// A conversation window of `host` that shows the chat `session`.
     fn chat_window(host: &DesktopHost, session: &SessionId) -> Runtime<WindowShell> {
         let shell = host.open_window(Surface::Conversation);
@@ -1004,7 +1006,7 @@ pub(super) mod tests {
             origin: ToolOrigin::Builtin,
             namespace: None,
             action: ApprovalAction::Shell { program: String::from("cargo") },
-            normalized_resources: vec![String::from("cargo")],
+            normalized_resources: vec![request.to_owned()],
             binding_evidence_digest: None,
             workspace_directory: None,
             target_identity: None,
@@ -1012,14 +1014,12 @@ pub(super) mod tests {
         host.approval_asked(ApprovalRequestId::new(request).unwrap(), session.clone(), facts, request).unwrap();
     }
 
-    /// The title of the approval card on screen.
+    /// What the approval card on screen is to allow.
     fn card(rt: &mut Runtime<WindowShell>) -> Option<String> {
         rt.invalidate();
         rt.frame(0.0);
-        match rt.state.host().page(rt.state.window()).unwrap().find(CARD) {
-            Some(Node::ApprovalBanner { title, .. }) => Some(title.clone()),
-            _ => None,
-        }
+        let page = rt.state.host().page(rt.state.window()).unwrap();
+        page.component::<codepuppy_ui::components::ApprovalTarget>(TARGET).and_then(|asked| asked.target.clone())
     }
 
     /// Presses `key` as the window drew it last. The next frame polls and draws first, and only then hands

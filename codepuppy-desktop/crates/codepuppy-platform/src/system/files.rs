@@ -46,6 +46,15 @@ impl CopyPlace {
         let was_taken = fs::symlink_metadata(&path).is_ok();
         CopyPlace { path, was_taken }
     }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Whether what is there may be replaced.
+    pub const fn was_taken(&self) -> bool {
+        self.was_taken
+    }
 }
 
 /// Files and folders in the hands of the system. Used on a lane. `NotPermitted`: a workspace has no such
@@ -192,9 +201,14 @@ impl SystemFilesPort for SystemFiles {
 
 /// Writes `text` to `to` under the same terms as [`SystemFilesPort::save_copy`]. Used on a lane.
 pub fn save_text(text: &str, to: &CopyPlace) -> Result<(), SystemFailure> {
+    save_bytes(text.as_bytes(), to)
+}
+
+/// Writes `bytes` to `to` under the same terms as [`SystemFilesPort::save_copy`]. Used on a lane.
+pub fn save_bytes(bytes: &[u8], to: &CopyPlace) -> Result<(), SystemFailure> {
     Ok(put_at(to, |_, mut file| {
         file.set_len(0)?;
-        file.write_all(text.as_bytes())
+        file.write_all(bytes)
     })?)
 }
 

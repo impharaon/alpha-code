@@ -10,7 +10,7 @@ use codepuppy_contracts::runtime::{ActivationPolicy, ActivationReason};
 use serde_json::Value;
 
 use super::automation_host::Answer;
-use super::page::{Asked, ModelSaid};
+use super::page::{Asked, ModelSaid, with_own};
 use super::*;
 
 /// How often a question is looked up.
@@ -75,7 +75,7 @@ impl Own<'_, AutomationScope> {
         new.question = None;
         match said {
             Ok(said) => {
-                new.plan = Plan::of(&said.schedule);
+                new.plan = with_own(Plan::of(&said.schedule), &new.plan, &new.chosen);
                 new.model = Some((new.sentence.clone(), said));
             }
             Err(why) => new.failure = Some(why.into()),
@@ -106,6 +106,7 @@ impl HostCore {
         if !self.begins(window, &Press::Ask)? {
             return Ok(());
         }
+        self.on_automation_page(window, |part| part.new_task().chosen.clear());
         let job = AutomationJob {
             window: Some(window),
             press: Some(Press::Ask),

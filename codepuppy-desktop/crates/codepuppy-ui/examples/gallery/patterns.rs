@@ -1,6 +1,5 @@
 //! The pages of the gallery that show the patterns: what a page is put together from.
 
-use codepuppy_contracts::entities::RiskClassification;
 use codepuppy_ui::components::{
     ApprovalDecision, ApprovalDockCard, ApprovalProvenance, ApprovalTarget, Badge, BadgeLook, Banner, Breadcrumb,
     Button, CatalogCard, Checkbox, CollapsibleGroup, DataCell, DataColumn, DataTable, DirectoryRow, EmptyState,
@@ -488,15 +487,6 @@ pub fn plain(chosen: usize, is_on: bool) -> Vec<Node> {
                     enabled: true,
                 },
             ],
-        },
-        Node::ApprovalBanner {
-            key: "gallery/plain-approval",
-            title: "运行命令：cargo test".to_owned(),
-            scope_detail: "在当前工作区内执行".to_owned(),
-            risk: RiskClassification::Mid,
-            allow_once_cmd: "approval.allow-once",
-            allow_always_cmd: Some("approval.allow-always"),
-            deny_cmd: "approval.deny",
         },
     ]
 }

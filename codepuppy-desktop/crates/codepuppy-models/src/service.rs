@@ -26,7 +26,7 @@ use crate::catalog_wire::{
 use crate::custom_providers::{CustomProviderError, CustomProvidersV1, PLATFORM_PROVIDER_ID};
 use crate::resolve::{
     ModelCatalog, ModelResolveCtx, PreflightCtx, keyed_byok_providers, missing_byok_key, model_choices, model_source,
-    model_variants, preflight_block_reason, resolve_default_model, selection_verdict, send_verdict,
+    model_variants, own_default, preflight_block_reason, resolve_default_model, selection_verdict, send_verdict,
 };
 use crate::variants::resolve_active_variant;
 use crate::{
@@ -191,7 +191,10 @@ impl ModelsService {
             (Some(picked), _) => (Some(picked.clone()), Some(ChoiceSource::Explicit)),
             (None, Some(SessionBinding::Model(model))) => (Some(self.key_of(model)), Some(ChoiceSource::Session)),
             (None, Some(SessionBinding::Unknown)) => (None, Some(ChoiceSource::Session)),
-            (None, None) => (None, None),
+            (None, None) => match own_default(saved) {
+                Some(own) => (Some(self.key_of(own)), Some(ChoiceSource::SavedDefault)),
+                None => (None, None),
+            },
         };
         let reference = selected.as_ref().map(ModelKey::engine_ref);
         let missing_key = reference.as_ref().and_then(|reference| self.missing_key(&reference.provider_id));
@@ -201,7 +204,7 @@ impl ModelsService {
         };
         // Nothing account-dependent is decided before the facts of this epoch arrive.
         let default = account.map_or(DefaultResolution::Wait, |_| resolve_default_model(&ctx));
-        // The default is a new chat's alone.
+        // The automatic default is a new chat's alone.
         let target = reference.or_else(|| default_ref(&default).filter(|_| bound.is_none()));
         let preflight = match account {
             None => Some(PreflightBlockReason::NotReady),

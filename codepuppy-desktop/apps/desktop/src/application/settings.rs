@@ -1062,9 +1062,7 @@ mod tests {
     use std::sync::mpsc::{Receiver, Sender, channel};
     use std::time::{Duration, Instant};
 
-    use codepuppy_automation::{
-        AutomationTask, CatchUpPolicy, EngineRefusal, OverlapPolicy, ScheduleSpec, StageRequest, StagedProbe,
-    };
+    use codepuppy_automation::{AutomationTask, CatchUpPolicy, EngineRefusal, ScheduleSpec, StageRequest, StagedProbe};
     use codepuppy_contracts::entities::{
         AccountEpoch, ApprovalRequestId, AutomationId, EnginePurpose, MessageId, ServerOwner, StagedPromptRef,
     };
@@ -1508,11 +1506,9 @@ mod tests {
             prompt: String::from("brief"),
             enabled: true,
             schedule: ScheduleSpec::Interval { every_minutes: 60 },
-            overlap: OverlapPolicy::Skip,
             catch_up: CatchUpPolicy::SkipMissed,
             anchor,
             next_due: None,
-            queued: None,
         }
     }
 

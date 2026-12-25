@@ -74,7 +74,8 @@ impl Part for PageScaffold {
         let actions = (!actions.is_empty())
             .then(|| row().items_center().gap(8.0).flex_wrap().max_w_full().children(draw.nodes(actions)));
         let title = draw.beside_buttons(col()).child(draw.heading(&self.title, TextSize::Display, 1));
-        let head = wrapping_row().gap(12.0).min_h(36.0).child(title).children(actions);
+        let head = wrapping_row().key(format!("{}:head", self.key)).role("none").gap(12.0).min_h(36.0);
+        let head = head.child(title).children(actions);
         let head = if self.is_sticky {
             // It reaches over the page's own room above it, so that it is as far from the edge when it stays.
             let head = head.mt(-24.0).pt(24.0).pb(12.0).mb(8.0).fill(draw.palette().subtle_background.color());

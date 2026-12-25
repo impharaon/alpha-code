@@ -184,6 +184,7 @@ impl HostCore {
             | LaneName::Prompt
             | LaneName::Command(_)
             | LaneName::Control
+            | LaneName::Renewal
             | LaneName::Cloud
             | LaneName::Files
             | LaneName::Folder

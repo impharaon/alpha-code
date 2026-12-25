@@ -15,6 +15,7 @@
 //! events wrote: the execution status, a dequeued or newly queued inbox item, a removed message or
 //! part, or a part's newer content. A snapshot of a newer generation replaces the timeline.
 
+mod facts;
 mod rows;
 
 use std::collections::BTreeMap;
@@ -22,12 +23,14 @@ use std::collections::BTreeMap;
 use codepuppy_contracts::entities::{
     EngineGeneration, InboxItemId, MessageId, PartId, PreviewResourceRef, SessionId, TurnId, WindowId,
 };
+use codepuppy_contracts::primitives::UtcTimestamp;
 
 use crate::dock::{InboxEvent, QueuedPrompt, SessionDock};
 use crate::media_prefetch::{AttachmentClass, classify_attachment};
 use crate::tool_display::{ReportedToolCall, ToolDisplaySnapshotV1, TrustedBindingSet};
 use crate::{LastAgent, LastModel};
 
+pub use facts::{MessageFacts, Span, TokenCount, TurnFacts, TurnPhase};
 pub use rows::TimelineRow;
 
 /// Most live events kept while a snapshot is awaited. Beyond it the snapshot cannot be completed
@@ -59,9 +62,10 @@ pub struct TextPart {
     pub text: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReasoningPart {
     pub summary: String,
+    pub time: Span,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -155,13 +159,24 @@ pub struct TimelineMessage {
     pub turn_id: Option<TurnId>,
     /// Sequence at which the message was first reported, in the timeline's generation.
     pub seq: EventSeq,
+    pub facts: MessageFacts,
+    /// Sequence of the last write of `facts`.
+    facts_seq: EventSeq,
     pub parts: Vec<TimelinePart>,
+}
+
+impl TimelineMessage {
+    fn new(id: MessageId, role: MessageRole, turn_id: Option<TurnId>, seq: EventSeq) -> Self {
+        Self { id, role, turn_id, seq, facts: MessageFacts::default(), facts_seq: seq, parts: Vec::new() }
+    }
 }
 
 /// Whether the session runs a turn, as far as the desktop knows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExecutionStatus {
     Idle,
+    /// Nothing runs, and the last turn has no end: its engine was gone before it was done.
+    CutOff,
     Running {
         turn_id: Option<TurnId>,
     },
@@ -173,6 +188,13 @@ pub enum ExecutionStatus {
     },
 }
 
+impl ExecutionStatus {
+    /// Whether nothing runs, however the last turn ended.
+    const fn rests(&self) -> bool {
+        matches!(self, Self::Idle | Self::CutOff)
+    }
+}
+
 /// One change reported on the live stream.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TimelineEvent {
@@ -180,6 +202,11 @@ pub enum TimelineEvent {
         message_id: MessageId,
         role: MessageRole,
         turn_id: Option<TurnId>,
+    },
+    /// What became known of the message besides its parts.
+    MessageFacts {
+        message_id: MessageId,
+        facts: MessageFacts,
     },
     PartUpserted {
         message_id: MessageId,
@@ -201,8 +228,15 @@ pub enum TimelineEvent {
     ExecutionStarted {
         turn_id: Option<TurnId>,
     },
+    /// What the turn that runs is at from now on.
+    PhaseChanged {
+        phase: TurnPhase,
+        since: UtcTimestamp,
+    },
     ExecutionIdle,
     ExecutionInterrupted,
+    /// The engine ends, and the turn with it before it was done.
+    ExecutionCutOff,
     Inbox(InboxEvent),
     /// The chat goes on from before `message_id` with its next prompt, or from its end again.
     CheckpointMoved {
@@ -233,6 +267,7 @@ pub struct HistoryMessage {
     pub id: MessageId,
     pub role: MessageRole,
     pub turn_id: Option<TurnId>,
+    pub facts: MessageFacts,
     pub parts: Vec<HistoryPart>,
 }
 
@@ -240,7 +275,11 @@ pub struct HistoryMessage {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HistoryExecution {
     Idle,
-    Running { turn_id: Option<TurnId> },
+    /// It ran none, and the last one has no end: its engine was gone before it was done.
+    CutOff,
+    Running {
+        turn_id: Option<TurnId>,
+    },
 }
 
 /// The engine's history of one session as of `seq` in `generation`.
@@ -305,6 +344,9 @@ pub struct MergeReport {
     pub dropped_buffered: usize,
     /// The buffer overflowed while waiting: events may be missing, so another snapshot is needed.
     pub needs_another_snapshot: bool,
+    /// What the chat was at when it was last heard of is over: its turn ended, or it was cut off, which is also what
+    /// waited for work in the background. Neither what the user stopped nor a chat first heard of now is news.
+    pub has_ended: bool,
 }
 
 /// What a window scrolled to in one session.
@@ -346,6 +388,8 @@ pub struct SessionTimeline {
     /// The execution status the engine last reported (at `status_seq`), without the local
     /// `Stopping` and `Disconnected` overlays.
     reported_status: ExecutionStatus,
+    /// What was said last of where its turn is, and since when.
+    phase: Option<(TurnPhase, UtcTimestamp)>,
     /// The highest sequence applied in the current generation, by a live event or a snapshot.
     last_seq: Option<EventSeq>,
     /// Events up to this sequence are covered by a history snapshot.
@@ -357,6 +401,8 @@ pub struct SessionTimeline {
     checkpoint: Option<MessageId>,
     checkpoint_seq: Option<EventSeq>,
     awaiting_snapshot: bool,
+    /// The user had asked for the end of the turn that ran as the stream broke.
+    was_stopping: bool,
     /// The generation a reconnect announced, before its snapshot arrived.
     pending_generation: Option<EngineGeneration>,
     buffer: Vec<LiveEvent>,
@@ -372,6 +418,7 @@ impl SessionTimeline {
             status: ExecutionStatus::Idle,
             status_seq: None,
             reported_status: ExecutionStatus::Idle,
+            phase: None,
             last_seq: None,
             floor: None,
             removed: BTreeMap::new(),
@@ -380,6 +427,7 @@ impl SessionTimeline {
             checkpoint: None,
             checkpoint_seq: None,
             awaiting_snapshot: false,
+            was_stopping: false,
             pending_generation: None,
             buffer: Vec::new(),
             buffer_overflowed: false,
@@ -412,6 +460,23 @@ impl SessionTimeline {
         matches!(self.status, ExecutionStatus::Running { .. })
     }
 
+    /// What the turn that runs, or is about to, is at and since when. `None` without one, and for a turn nothing
+    /// was heard of since the stream is up.
+    pub fn phase(&self) -> Option<(&TurnPhase, UtcTimestamp)> {
+        let (phase, since) = self.phase.as_ref()?;
+        let is_at_it = match self.status {
+            ExecutionStatus::Idle | ExecutionStatus::CutOff => *phase == TurnPhase::Admitted,
+            ExecutionStatus::Running { .. } | ExecutionStatus::Stopping => true,
+            ExecutionStatus::Disconnected { .. } => false,
+        };
+        is_at_it.then_some((phase, *since))
+    }
+
+    /// Whether a turn runs, also one that is being stopped.
+    pub const fn is_at_work(&self) -> bool {
+        matches!(self.status, ExecutionStatus::Running { .. } | ExecutionStatus::Stopping)
+    }
+
     /// The message the chat was taken back to: its next prompt goes on from before that one.
     pub const fn checkpoint(&self) -> Option<&MessageId> {
         self.checkpoint.as_ref()
@@ -434,6 +499,16 @@ impl SessionTimeline {
         Some(texts.collect::<Vec<_>>().join("\n")).filter(|text| !text.trim().is_empty())
     }
 
+    /// The files that went along with the message `id` and have a name, each with its address.
+    pub fn sent_with(&self, id: &MessageId) -> Vec<(&str, &str)> {
+        let parts = self.message(id).into_iter().flat_map(|message| &message.parts);
+        let named = parts.filter_map(|part| match &part.content {
+            PartContent::Attachment(file) => Some((file.url.as_str(), file.filename.as_deref()?)),
+            _ => None,
+        });
+        named.collect()
+    }
+
     /// The highest sequence applied in the current generation; it never moves back within one.
     pub const fn last_seq(&self) -> Option<EventSeq> {
         self.last_seq
@@ -447,8 +522,8 @@ impl SessionTimeline {
         &self.dock
     }
 
-    pub(crate) fn dock_and_status_mut(&mut self) -> (&mut SessionDock, &ExecutionStatus) {
-        (&mut self.dock, &self.status)
+    pub(crate) fn dock_mut(&mut self) -> &mut SessionDock {
+        &mut self.dock
     }
 
     pub const fn awaiting_snapshot(&self) -> bool {
@@ -472,7 +547,9 @@ impl SessionTimeline {
 
     /// The stream dropped: live events are buffered from now on until a history snapshot.
     pub fn disconnect(&mut self) {
+        self.was_stopping |= self.status == ExecutionStatus::Stopping;
         self.status = ExecutionStatus::Disconnected { pending_reconcile: true };
+        self.phase = None;
         self.awaiting_snapshot = true;
         self.buffer.clear();
         self.buffer_overflowed = false;
@@ -527,6 +604,8 @@ impl SessionTimeline {
             return None;
         }
         let same_generation = self.generation == Some(snapshot.generation);
+        let was_stopping = std::mem::take(&mut self.was_stopping) || self.status == ExecutionStatus::Stopping;
+        let before = self.generation.map(|_| self.reported_status.clone());
         let floor = snapshot.seq;
         if !same_generation {
             self.removed.clear();
@@ -550,16 +629,22 @@ impl SessionTimeline {
                     parts.into_iter().for_each(|part| upsert_part(&mut message.parts, part));
                 });
             } else {
-                let HistoryMessage { id, role, turn_id, .. } = history;
-                self.messages.push(TimelineMessage { id, role, turn_id, seq: floor, parts });
+                let HistoryMessage { id, role, turn_id, facts, .. } = history;
+                self.messages.push(TimelineMessage { facts, parts, ..TimelineMessage::new(id, role, turn_id, floor) });
             }
         }
         for local in previous {
             match self.messages.place(&local.id) {
                 Some(place) => {
                     self.messages.edit(place, |message| {
+                        let is_answer = message.role == MessageRole::Assistant;
                         for part in local.parts {
-                            keep_local_part(&mut message.parts, part, same_generation, floor);
+                            let is_begun = is_answer && has_words(&part.content);
+                            keep_local_part(&mut message.parts, part, is_begun, same_generation, floor);
+                        }
+                        if same_generation && local.facts_seq > floor {
+                            message.facts = std::mem::take(&mut message.facts).then(local.facts);
+                            message.facts_seq = local.facts_seq;
                         }
                     });
                 }
@@ -581,8 +666,13 @@ impl SessionTimeline {
         } else {
             let reported = match snapshot.execution {
                 HistoryExecution::Idle => ExecutionStatus::Idle,
+                HistoryExecution::CutOff => ExecutionStatus::CutOff,
                 HistoryExecution::Running { turn_id } => ExecutionStatus::Running { turn_id },
             };
+            // A history does not say what its turn is at. What was heard of it still holds.
+            let goes_on =
+                |phase: &TurnPhase| !reported.rests() || *phase == TurnPhase::Admitted && !snapshot.inbox.is_empty();
+            self.phase = self.phase.take().filter(|(phase, _)| same_generation && goes_on(phase));
             self.reported_status = reported.clone();
             self.status = reported;
             self.status_seq = Some(floor);
@@ -627,6 +717,14 @@ impl SessionTimeline {
             .filter(|message| message.role == MessageRole::User)
             .map(|message| message.id.clone())
             .collect();
+        report.has_ended = !was_stopping
+            && match before {
+                Some(ExecutionStatus::Running { .. }) => {
+                    matches!(self.reported_status, ExecutionStatus::Idle | ExecutionStatus::CutOff)
+                }
+                Some(ExecutionStatus::Idle) => self.reported_status == ExecutionStatus::CutOff,
+                _ => false,
+            };
         if std::mem::take(&mut self.buffer_overflowed) {
             report.needs_another_snapshot = true;
             self.status = ExecutionStatus::Disconnected { pending_reconcile: true };
@@ -706,10 +804,20 @@ impl SessionTimeline {
                         });
                     }
                     None => {
-                        self.messages.push(TimelineMessage { id: message_id, role, turn_id, seq, parts: Vec::new() });
+                        self.messages.push(TimelineMessage::new(message_id, role, turn_id, seq));
                     }
                 }
                 LiveOutcome::Applied
+            }
+            TimelineEvent::MessageFacts { message_id, facts } => {
+                let known = self.messages.place(&message_id).and_then(|place| {
+                    self.messages.edit(place, |message| {
+                        message.facts = std::mem::take(&mut message.facts).then(facts);
+                        message.facts_seq = seq;
+                    })
+                });
+                // Nothing is said of a message that is gone.
+                known.map_or(LiveOutcome::DroppedOutOfOrder, |()| LiveOutcome::Applied)
             }
             TimelineEvent::PartUpserted { message_id, part_id, part } => {
                 if self.removed_since(&message_id, Some(&part_id), seq) {
@@ -770,13 +878,19 @@ impl SessionTimeline {
                 LiveOutcome::Applied
             }
             TimelineEvent::ExecutionStarted { turn_id } => self.set_status(seq, ExecutionStatus::Running { turn_id }),
-            TimelineEvent::ExecutionIdle | TimelineEvent::ExecutionInterrupted => {
-                let outcome = self.set_status(seq, ExecutionStatus::Idle);
-                if outcome == LiveOutcome::Applied {
-                    self.dock.settle_idle();
+            TimelineEvent::PhaseChanged { phase, since } => {
+                // A message that waits behind a turn does not change what that one is at.
+                let waits = phase == TurnPhase::Admitted && !self.reported_status.rests();
+                if waits || self.status_seq.is_some_and(|last| last >= seq) {
+                    return LiveOutcome::DroppedOutOfOrder;
                 }
-                outcome
+                self.phase = Some((phase, since));
+                LiveOutcome::Applied
             }
+            TimelineEvent::ExecutionIdle | TimelineEvent::ExecutionInterrupted => {
+                self.turn_over(seq, ExecutionStatus::Idle)
+            }
+            TimelineEvent::ExecutionCutOff => self.turn_over(seq, ExecutionStatus::CutOff),
             TimelineEvent::CheckpointMoved { message_id } => self.move_checkpoint(seq, message_id),
             TimelineEvent::HistoryCut { message_id } => {
                 let outcome = self.move_checkpoint(seq, None);
@@ -803,6 +917,10 @@ impl SessionTimeline {
                 }
                 self.inbox_seq.insert(id.clone(), seq);
                 self.dock.apply(inbox);
+                // Nothing is about to run any more once the last message that waited was taken back.
+                if self.reported_status.rests() && self.dock.queue().is_empty() {
+                    self.phase = None;
+                }
                 LiveOutcome::Applied
             }
         }
@@ -814,6 +932,15 @@ impl SessionTimeline {
         }
         (self.checkpoint, self.checkpoint_seq) = (to, Some(seq));
         LiveOutcome::Applied
+    }
+
+    /// The turn does not run any more, which `status` says how.
+    fn turn_over(&mut self, seq: EventSeq, status: ExecutionStatus) -> LiveOutcome {
+        let outcome = self.set_status(seq, status);
+        if outcome == LiveOutcome::Applied {
+            self.phase = None;
+        }
+        outcome
     }
 
     fn set_status(&mut self, seq: EventSeq, status: ExecutionStatus) -> LiveOutcome {
@@ -836,13 +963,7 @@ impl SessionTimeline {
     ) -> LiveOutcome {
         let place = match self.messages.place(&message_id) {
             Some(place) => place,
-            None => self.messages.push(TimelineMessage {
-                id: message_id,
-                role: MessageRole::Assistant,
-                turn_id: None,
-                seq,
-                parts: Vec::new(),
-            }),
+            None => self.messages.push(TimelineMessage::new(message_id, MessageRole::Assistant, None, seq)),
         };
         // The message was found or put there just now.
         self.messages.edit(place, |message| write(&mut message.parts)).unwrap_or(LiveOutcome::DroppedOutOfOrder)
@@ -870,15 +991,41 @@ fn upsert_part(parts: &mut Vec<TimelinePart>, part: TimelinePart) {
                 existing.seq = part.seq;
                 return;
             }
+            let part = match (&existing.content, part) {
+                (PartContent::Reasoning(before), mut part) => {
+                    if let PartContent::Reasoning(later) = &mut part.content {
+                        later.time = before.time.then(later.time);
+                    }
+                    part
+                }
+                (_, part) => part,
+            };
             *existing = part;
         }
         None => parts.push(part),
     }
 }
 
+/// Whether something was written of the text `content` is.
+fn has_words(content: &PartContent) -> bool {
+    match content {
+        PartContent::Text(part) => !part.text.trim().is_empty(),
+        PartContent::Reasoning(part) => !part.summary.trim().is_empty(),
+        _ => false,
+    }
+}
+
 /// A part the timeline had before a snapshot. Newer than the snapshot in the same generation, it
 /// wins; otherwise the snapshot's version stays, except that a tool card keeps its first provenance.
-fn keep_local_part(parts: &mut Vec<TimelinePart>, local: TimelinePart, same_generation: bool, floor: EventSeq) {
+/// The engine stores nothing of a text of an answer before it is whole, so what `is_begun` of one it
+/// ended in is known here only, and stays.
+fn keep_local_part(
+    parts: &mut Vec<TimelinePart>,
+    local: TimelinePart,
+    is_begun: bool,
+    same_generation: bool,
+    floor: EventSeq,
+) {
     let newer = same_generation && local.seq > floor;
     match parts.iter_mut().find(|part| part.id == local.id) {
         Some(snapshot) => match (&mut snapshot.content, local.content) {
@@ -895,9 +1042,11 @@ fn keep_local_part(parts: &mut Vec<TimelinePart>, local: TimelinePart, same_gene
                 *slot = content;
                 snapshot.seq = local.seq;
             }
+            (slot, content) if is_begun && !has_words(slot) => *slot = content,
             _ => {}
         },
         None if newer => parts.push(local),
+        None if is_begun => parts.push(TimelinePart { seq: floor, ..local }),
         None => {}
     }
 }

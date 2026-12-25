@@ -11,6 +11,8 @@
 
 #[path = "../support/candidate.rs"]
 mod candidate;
+#[path = "../support/chats.rs"]
+mod chats;
 #[path = "../support/entrypoints.rs"]
 mod entrypoints;
 #[path = "../support/wave1.rs"]
@@ -33,7 +35,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use candidate::*;
-use codepuppy_automation::{AutomationTask, CatchUpPolicy, OverlapPolicy, ScheduleSpec};
+use codepuppy_automation::{AutomationTask, CatchUpPolicy, ScheduleSpec};
 use codepuppy_contracts::entities::AutomationId;
 use codepuppy_contracts::layout::{BuildChannel, LayoutKey};
 use codepuppy_contracts::ports::ClockPort;
@@ -43,6 +45,7 @@ use codepuppy_desktop::bindings::dialog::CONFIRM_KEY;
 use codepuppy_desktop::bindings::gone::GONE_KEY;
 use codepuppy_desktop::bindings::palette::PALETTE;
 use codepuppy_desktop::bindings::problems::PROBLEMS_KEY;
+use codepuppy_desktop::bindings::project_trust::{PROJECT_PLUGINS, PROJECT_TRUST};
 use codepuppy_desktop::bindings::sidebar::NEW_KEY;
 use codepuppy_desktop::{DesktopHost, Surface, WALLET_SIZE, WindowShell};
 use codepuppy_storage::packages_db::DesiredState;
@@ -54,7 +57,7 @@ use codepuppy_ui::{Command, DiffPress, Locale, Message, diff_part_key, list_item
 use codepuppy_workspace::ClearLevel;
 use entrypoints::*;
 use feature_automation::{FeatureAction as AutomationAction, TextInput};
-use feature_conversation::{COMPOSER, TIER_BUTTON};
+use feature_conversation::{COMPOSER, MODEL_BUTTON, MODELS, TIER_BUTTON, TIERS};
 use feature_customization::{BUILTIN_SAVE_KEY, BUILTIN_TEXT_KEY, SEARCH_KEY};
 use feature_settings::FeatureAction as SettingsAction;
 use feature_workspace::{MARKDOWN_KEY, TURN_COMMENT_KEY, TURN_KEY, WorkspaceTab};
@@ -62,9 +65,10 @@ use production::CountingKeys;
 use serde_json::{Value, json};
 use support::*;
 
-/// `clear-credentials`, `clear-data` and `tooltip` are not among those of `shot.ts`: the released client asks the
-/// first two in a box of the system, which no page has.
-const PAGES: [&str; 75] = [
+/// `clear-credentials`, `clear-data`, `project-trust`, `project-plugins`, `ext-plugin`, `tooltip` and `account-old`
+/// are not among those of `shot.ts`: the released client asks the first three in a box of the system, which no page
+/// has, is not drawn with a plugin of a project, and drops what it could not refresh.
+const PAGES: [&str; 79] = [
     "home",
     "chat",
     "composer",
@@ -84,6 +88,7 @@ const PAGES: [&str; 75] = [
     "account-bills",
     "account-loading",
     "account-failed",
+    "account-old",
     "account-menu",
     "wallet-loading",
     "wallet-failed",
@@ -139,6 +144,9 @@ const PAGES: [&str; 75] = [
     "block",
     "clear-credentials",
     "clear-data",
+    "project-trust",
+    "project-plugins",
+    "ext-plugin",
     "tooltip",
 ];
 
@@ -152,12 +160,19 @@ const HAS: [(&str, Option<&str>, bool); 5] = [
     ("package:supabase", None, true),
 ];
 
+/// What the project of `project-trust` keeps beside its code.
+const PROJECT_SETTINGS: &str = r#"{
+  "mcp": { "github": { "type": "local", "command": ["npx"] }, "linear": { "type": "remote", "url": "https://l.test" } },
+  "agent": { "reviewer": { "permission": { "edit": "deny" }, "model": "test/m" } }
+}"#;
+
 /// The pages of the rail, beside a chat whose model changed two files.
 const RAIL_PAGES: [&str; 7] = ["files", "changes", "comments", "terminal", "preview", "code", "block"];
 
-/// The size of a new window of the released client, or one as wide as `SHOT_WIDTH` says.
-fn size() -> (f32, f32) {
-    (asked_for("SHOT_WIDTH").unwrap_or(1280.0), 800.0)
+/// The size of the window `page` is drawn in: that of a new one of the released client, or one as wide as
+/// `SHOT_WIDTH` says.
+fn size_of(page: &str) -> (f32, f32) {
+    chats::size_of(page).unwrap_or((asked_for("SHOT_WIDTH").unwrap_or(1280.0), 800.0))
 }
 
 /// What `scripts/native-pages/shot.ts` was given as `name`.
@@ -168,6 +183,7 @@ fn asked_for<T: std::str::FromStr>(name: &str) -> Option<T> {
 const SCALE: f32 = 2.0;
 
 const FLASH: &str = "DeepSeek V4 Flash";
+const CHAT: &str = "看看周报文件夹";
 const ASKED: &str = "看看这个文件夹里有什么，再用一句话说明这份周报";
 const COMMAND: &str = "ls -la";
 const ANSWER: &str = "文件夹里只有一份 **notes.txt**。这份周报说明了三件事：\n\n1. 原生窗口已经画出来\n2. 输入法可以组字\n3. 明暗两种外观都看过\n\n```bash\ncat notes.txt\n```";
@@ -258,9 +274,11 @@ fn summary(side: char) -> String {
 fn main() {
     let words: Vec<String> = std::env::args().skip(1).collect();
     let [page, look, out] = &words[..] else { return usage() };
-    if !PAGES.contains(&page.as_str()) || !["light", "dark"].contains(&look.as_str()) {
+    let is_known = PAGES.contains(&page.as_str()) || chats::PAGES.contains(&page.as_str());
+    if !is_known || !["light", "dark"].contains(&look.as_str()) {
         return usage();
     }
+    let size = size_of(page);
 
     let home = TempRoot::new("page", BuildChannel::Dev);
     std::fs::create_dir_all(home.path.join("data")).unwrap();
@@ -287,15 +305,16 @@ fn main() {
     let catalog = publish_catalog(&world.platform);
     let clock = world.clock.clone();
     let machine = Machine::behind(Gateway::start(&world.platform), world, &folder, clock, 0);
+    machine.gateway.names_sessions(CHAT);
     let (host, _) = machine.start_in(Locale::ZhCn);
     let shell = host.open_window_with(Surface::Workspace, Locale::ZhCn, None);
-    let mut app = App { rt: opened(shell.headless(size(), Env::new(false, SCALE))), machine: &machine, catalog };
+    let mut app = App { rt: opened(shell.headless(size, Env::new(false, SCALE))), machine: &machine, catalog };
 
     app.begins(look == "dark", page);
     app.shows(page);
     // The pointer goes where nothing answers to it, and what it left has the time to fade.
     if page != "tooltip" {
-        app.rt.pointer_move(size().0 / 2.0, 2.0);
+        app.rt.pointer_move(size.0 / 2.0, 2.0);
     }
     for _ in 0..30 {
         app.rt.frame(1.0 / 30.0);
@@ -314,7 +333,7 @@ fn main() {
         wallet.settle_all();
         draw(&mut wallet, WALLET_SIZE, Path::new(out));
     } else {
-        draw(&mut app.rt, size(), Path::new(out));
+        draw(&mut app.rt, size, Path::new(out));
     }
     machine.world.nothing_left_this_computer();
     host.shutdown(Duration::from_secs(20));
@@ -332,7 +351,7 @@ fn draw<S: 'static>(rt: &mut Runtime<S>, size: (f32, f32), out: &Path) {
 /// What the account service of `world` says of the account `page` is about.
 fn has_the_account_of_the_released_side(world: &World, page: &str) {
     let mut state = world.platform.state();
-    let is_used_up = ["account-used-up", "account-bills"].contains(&page);
+    let is_used_up = ["account-used-up", "account-bills", "account-old"].contains(&page);
     let (used, resets_in) = if is_used_up { (100, 300) } else { (38, 5000) };
     state.summary["plan"]["name"] = json!("专业版");
     state.summary["plan"]["window7d"] = json!({ "usedCredits": used, "limitCredits": 100, "resetsInMin": resets_in });
@@ -398,7 +417,8 @@ fn measured(info: &ElementInfo) -> Option<String> {
 }
 
 fn usage() {
-    eprintln!("usage: native_page <{}> <light|dark> <out.png>", PAGES.join("|"));
+    let pages = [&PAGES[..], &chats::PAGES[..]].concat().join("|");
+    eprintln!("usage: native_page <{pages}> <light|dark> <out.png>");
     std::process::exit(2);
 }
 
@@ -473,26 +493,53 @@ impl App<'_> {
         self.press(&model);
         go(&mut self.rt, Surface::Conversation);
         self.until("the models", |rt| host_of(rt).window_models(id_of(rt)).send_block.is_none());
+        // The folder was chosen in the rail, which is closed on the released side.
+        press(&mut self.rt, Surface::Workspace.tab_key());
+    }
+
+    fn asks_about_the_project(&mut self) {
+        let own = Path::new(self.machine.world.directory().as_str()).join(".codepuppy");
+        write(&own.join("codepuppy.jsonc"), PROJECT_SETTINGS.as_bytes());
+        write(&own.join("plugins/sync.js"), b"export default { id: \"sync\", setup: async () => {} }\n");
+        self.chats();
+        self.until("the question", |rt| element(rt, PROJECT_TRUST).is_some());
+    }
+
+    fn asks_about_its_plugins(&mut self) {
+        self.asks_about_the_project();
+        self.press("app/project-trust:allow");
+        self.until("the question about the code", |rt| element(rt, PROJECT_PLUGINS).is_some());
     }
 
     fn shows(&mut self, page: &str) {
         match page {
+            page if chats::PAGES.contains(&page) => chats::shows(&mut self.rt, self.machine, page),
             "home" => {}
             "approval" => {
                 self.press(TIER_BUTTON);
-                self.press("conversation/tier-ask");
+                self.press(&format!("{TIERS}#1"));
                 self.asks();
                 self.until("the card", |rt| element(rt, &card("allow-once")).is_some());
             }
             "chat" => self.chats(),
+            "project-trust" => self.asks_about_the_project(),
+            "project-plugins" => self.asks_about_its_plugins(),
+            "ext-plugin" => {
+                self.asks_about_its_plugins();
+                self.press("app/project-plugins:allow");
+                self.until("the answer", |rt| element(rt, PROJECT_PLUGINS).is_none());
+                go(&mut self.rt, Surface::Customization);
+                self.press("app/customize-packages");
+                let mine = cards(&self.rt, INSTALLED).into_iter().find(|(_, name)| name == "sync.js");
+                self.press(&mine.unwrap().0);
+            }
             "composer" => {
                 self.chats();
                 compose(&mut self.rt, COMPOSER, "ba san jian shi", &WRITTEN.join("\n"));
             }
             "model-picker" => {
-                go(&mut self.rt, Surface::Models);
-                self.press("models/picker");
-                self.until("the models", |rt| offers(rt, "models/picker-option-platform", FLASH).is_some());
+                self.press(MODEL_BUTTON);
+                self.until("the models", |rt| element(rt, &format!("{MODELS}#0")).is_some());
             }
             "settings" => go(&mut self.rt, Surface::Settings),
             "settings-appearance"
@@ -511,6 +558,12 @@ impl App<'_> {
                 press(&mut self.rt, PROBLEMS_KEY);
             }
             "account" | "account-used-up" => go(&mut self.rt, Surface::Account),
+            "account-old" => {
+                go(&mut self.rt, Surface::Account);
+                let lost = ["GET /v1/account/summary", "GET /v1/billing/transactions"].map(|line| (line.to_owned(), 0));
+                self.machine.world.platform.state().account_errors.extend(lost);
+                look_at_account_again(&mut self.rt);
+            }
             "account-bills" => {
                 go(&mut self.rt, Surface::Account);
                 self.rt.wheel(800.0, 500.0, -4000.0);
@@ -878,11 +931,9 @@ impl App<'_> {
             prompt: name.to_owned(),
             enabled,
             schedule,
-            overlap: OverlapPolicy::Skip,
             catch_up: CatchUpPolicy::SkipMissed,
             anchor: self.machine.world.clock.now_utc(),
             next_due: None,
-            queued: None,
         };
         // It stays in the folder it was made in.
         let daily = task(made.id.as_str(), DAILY, true, made.schedule);

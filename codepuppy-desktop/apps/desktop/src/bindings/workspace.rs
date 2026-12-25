@@ -9,8 +9,8 @@ use codepuppy_contracts::primitives::LeaseId;
 use codepuppy_contracts::storage::StorageFailure;
 use codepuppy_ui::Message;
 use codepuppy_workspace::{
-    DomainError, DraftKey, FileError, FileFailure, FileRecoveryAction, GitChange, GitChangeKind, GitError, GitHunk,
-    GitLineKind, IdentityError, SaveState, TreeRow, TreeRowKind, TypedLine, WindowWork,
+    ChangedPart, DomainError, DraftKey, FileError, FileFailure, FileRecoveryAction, GitChange, GitChangeKind, GitError,
+    GitHunk, GitLineKind, IdentityError, LineChange, SaveState, TreeRow, TreeRowKind, TypedLine, WindowWork,
 };
 use feature_workspace::{
     AutoSaveStatus, ChangeKind, ChangedFileView, DiffLineKind, DiffLineView, DraftProblemView, DraftStep, DraftView,
@@ -360,9 +360,6 @@ pub fn page_props(
     props
 }
 
-/// Lines of what a save changes that a page shows, of each kind.
-const DRAFT_DIFF_LINES: usize = 200;
-
 /// Whether what `pane` shows is the text of a file, which can be edited.
 pub fn shows_text(pane: &codepuppy_preview::PaneSnapshot) -> bool {
     use codepuppy_preview::{ContentKind, PreviewBody, PreviewStatus};
@@ -377,12 +374,26 @@ pub fn shows_text(pane: &codepuppy_preview::PaneSnapshot) -> bool {
     }
 }
 
+fn changed_part(part: ChangedPart) -> UnifiedDiffHunkView {
+    let line = |(change, text)| {
+        let kind = match change {
+            LineChange::Stays => DiffLineKind::Context,
+            LineChange::Goes => DiffLineKind::Removed,
+            LineChange::Comes => DiffLineKind::Added,
+        };
+        DiffLineView { kind, text }
+    };
+    let [old, new] = part.begins;
+    UnifiedDiffHunkView { header: format!("@@ -{old} +{new} @@"), lines: part.lines.into_iter().map(line).collect() }
+}
+
 /// Adds to `props` what the window is in the middle of: the folder it chooses, the files it changed and
-/// has not saved, and the edit of `shown`, the file its preview is on.
+/// has not saved with those `left` so by a window that closed, and the edit of `shown`, the file its preview is on.
 pub fn show_work(
     props: &mut feature_workspace::ViewProps,
     directory: &CanonicalDirectory,
     work: &WindowWork,
+    left: BTreeSet<String>,
     shown: Option<&DraftKey>,
 ) {
     props.switching = work.line == TypedLine::Folder;
@@ -394,15 +405,15 @@ pub fn show_work(
         SaveState::Unconfirmed => AutoSaveStatus::Unconfirmed,
     };
     let of_folder = work.drafts.iter().filter(|(key, draft)| key.directory == *directory && draft.is_changed());
-    let changed: BTreeSet<&str> = of_folder.map(|(key, _)| key.path.as_str()).collect();
+    let changed: BTreeSet<String> = of_folder.map(|(key, _)| key.path.clone()).chain(left).collect();
     if let FilesState::Listed(files) = &mut props.files {
         for file in files {
-            file.dirty = changed.contains(file.path.as_str());
+            file.dirty = changed.contains(&file.path);
         }
     }
     props.draft = shown.and_then(|key| Some((key, work.drafts.get(key)?))).map(|(key, draft)| {
-        let (gone, new) = draft.changed_lines(DRAFT_DIFF_LINES);
-        let line = |kind| move |text| DiffLineView { kind, text };
+        let parts = draft.changed_parts();
+        let incomparable = parts.is_none();
         DraftView {
             path: key.path.clone(),
             lines: draft.listed().map(|(index, text)| (index, text.to_owned())).collect(),
@@ -411,11 +422,8 @@ pub fn show_work(
             changed: draft.is_changed(),
             saving: work.save == SaveState::Saving,
             problem: draft.error().map(draft_problem),
-            diff: gone
-                .into_iter()
-                .map(line(DiffLineKind::Removed))
-                .chain(new.into_iter().map(line(DiffLineKind::Added)))
-                .collect(),
+            diff: parts.unwrap_or_default().into_iter().map(changed_part).collect(),
+            incomparable,
         }
     });
 }

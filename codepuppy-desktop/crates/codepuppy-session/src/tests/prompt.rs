@@ -3,6 +3,7 @@
 
 use codepuppy_contracts::entities::{CanonicalDirectory, IdError, MessageId, PartId, RequestId, SessionId, WindowId};
 use codepuppy_contracts::models::{EngineModelRef, ModelId, ProviderId, ReasoningVariantId};
+use codepuppy_contracts::permissions::PermissionTier;
 use codepuppy_contracts::ports::{IdMintPort, SequentialIdMint};
 use codepuppy_contracts::primitives::LeaseId;
 use codepuppy_contracts::session::{PromptDelivery, PromptPartSnapshotV1};
@@ -22,6 +23,7 @@ fn input(session_id: Option<&str>) -> PromptInput {
             filename: Some(String::from("截图.png")),
         }],
         agent: Some(String::from("build")),
+        tier: Some(PermissionTier::Auto),
         model: Some(EngineModelRef {
             provider_id: ProviderId::new("deepseek-byok").unwrap(),
             model_id: ModelId::new("v4").unwrap(),
@@ -88,6 +90,16 @@ fn every_content_field_change_mints_a_new_message_id() {
         let next = prepare_submission(Some(&first), changed, &ids).unwrap();
         assert_ne!(next.message_id, first.message_id, "{field}");
     }
+}
+
+/// The message may be there already, so it stays the same one, and runs in the tier its chat shows by now.
+#[test]
+fn a_repeated_message_says_the_tier_of_now() {
+    let ids = SequentialIdMint::default();
+    let unknown = PromptInput { tier: None, ..input(Some("ses_a")) };
+    let first = prepare_submission(None, unknown, &ids).unwrap();
+    let next = prepare_submission(Some(&first), input(Some("ses_a")), &ids).unwrap();
+    assert_eq!((next.message_id, next.tier), (first.message_id, Some(PermissionTier::Auto)));
 }
 
 #[test]

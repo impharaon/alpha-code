@@ -318,6 +318,53 @@ test("a container launch is checked against the installed entry before main star
   mainPort!.close()
 })
 
+// An image takes minutes and Docker may be missing: the user can switch such a connector off meanwhile, and what was missing
+// is noticed once it is there.
+test("a container nobody waits for is given back while main makes it, and one Docker was missing for comes back with Docker", async () => {
+  const image = "docker.io/aliengiraffe/spotdb:0.1.0@sha256:" + "a".repeat(64)
+  const containerItem = item({ id: "mcp:spotdb", sourceName: "spotdb", container: { image }, loopbackPorts: undefined, command: [["docker"], [image]], environment: {} }, { hostName: "git" })
+  const released: unknown[] = []
+  const made = Promise.withResolvers<void>()
+  const asked = Promise.withResolvers<void>()
+  let closed = 0
+  let missing = false
+  let docker = { loopbackPorts: [] as number[], unixSockets: [] as string[] }
+  const p = pair({
+    appEndpoints: async (_who, app) => { expect(app).toEqual({ bundleId: "com.docker.docker" }); return docker },
+    containerStart: async (who) => {
+      if (missing) throw { kind: "docker", state: "not-running" }
+      asked.resolve()
+      await made.promise
+      return { started: { key: "container:" + who.attempt }, port: { postMessage() {}, start() {}, close: () => void closed++, on() {} } }
+    },
+    containerRelease: (who) => void released.push(who),
+  }, "4", { snapshot: () => snapshotOf({ scopeKey: "k", projectPath: "/project" }, containerItem) })
+  const requested = { command: ["docker", image], environment: {} }
+  const switched = new AbortController()
+  const starting = p.sidecar.host.container!(identity, requested, { signal: switched.signal, asked: true }).catch((error: unknown) => error)
+  await asked.promise
+  switched.abort()
+  await tick()
+  expect(released).toEqual([identity])
+  expect(p.ended).toEqual([identity])
+  made.resolve()
+  expect(await starting).toEqual({ kind: "unknown", detail: "container given back while it started" })
+  expect(closed).toBe(1)
+
+  missing = true
+  const again = { ...identity, attempt: "attempt-2" }
+  await expect(p.sidecar.host.container!(again, requested)).rejects.toEqual({ kind: "docker", state: "not-running" })
+  expect(await p.sidecar.host.bridgeCurrent!(again)).toBe(true)
+  docker = { loopbackPorts: [], unixSockets: ["/Users/u/.docker/run/docker.sock"] }
+  expect(await p.sidecar.host.bridgeCurrent!(again)).toBe(false)
+  missing = false
+  const started = await p.sidecar.host.container!({ ...identity, attempt: "attempt-3" }, requested)
+  docker = { loopbackPorts: [2375], unixSockets: [] }
+  // One that runs does not care where else Docker listens.
+  expect(await p.sidecar.host.bridgeCurrent!(again)).toBe(true)
+  started!.release()
+})
+
 // DESIGN-computer-use §4.2: only the bundled computer-use bridge — the installed package:computer-use entry, launched as it
 // declares, matching this generation's first-party declaration and protected files — receives the host's endpoint and token;
 // on Darwin the fence lets it reach that one socket and nothing else. Main revokes the token when the launch ends.

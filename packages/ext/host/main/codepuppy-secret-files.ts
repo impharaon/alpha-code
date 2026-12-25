@@ -46,8 +46,11 @@ export function secretEnvVars(): string[] {
  * from the ALL-CAPS catalog var names above. Main writes them from the keychain store (never env) via
  * `extra`; the sidecar gates the `{file:}` ref on the file's presence exactly like a catalog var. */
 export const CUSTOM_PROVIDER_SECRET_PREFIX = "custom-provider--"
-export function customProviderSecretName(providerId: string): string {
-  return `${CUSTOM_PROVIDER_SECRET_PREFIX}${providerId}`
+/** The native host keeps a key per address and names it by both, so a service that moved finds no key of its address
+ * before (`service_credential` in `codepuppy-desktop`). The Electron host has one key per id and gives no `address`. */
+export function customProviderSecretName(providerId: string, address?: string): string {
+  const name = `${CUSTOM_PROVIDER_SECRET_PREFIX}${providerId}`
+  return address === undefined ? name : `${name}@${createHash("sha256").update(address).digest("hex")}`
 }
 
 export function secretFilePath(userDataPath: string, varName: string): string {

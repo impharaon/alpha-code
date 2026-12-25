@@ -11,6 +11,7 @@ import type { Page } from "playwright-core"
 import { createServer } from "vite"
 import { rendererPlugins } from "../../scripts/renderer-vite"
 import { launch } from "./browser"
+import { NARROW } from "./chat"
 
 const here = fileURLToPath(new URL(".", import.meta.url))
 const [page, look, out, ...rest] = process.argv.slice(2)
@@ -24,6 +25,18 @@ const openChat = async (view: Page) => {
 const write = async (view: Page) => {
   await openChat(view)
   await view.locator("textarea").first().fill("把三件事改成一段话，语气平实一点，\n最后补一句下周要做什么。")
+}
+/** 对话开着,输入框里是 `words`。 */
+const type = (words: string) => async (view: Page) => {
+  await openChat(view)
+  await view.locator("textarea").first().click()
+  await view.keyboard.type(words)
+}
+/** 做过的步骤摊开,第一步也点开。 */
+const unfold = async (view: Page) => {
+  await openChat(view)
+  await view.locator(".a-tl-pf-sum").first().click()
+  await view.locator(".a-tl-pf-step").first().click()
 }
 /** 对话开着,右栏停在 `tab` 上。 */
 const rail = (tab: string, then?: (view: Page) => Promise<unknown>) => async (view: Page) => {
@@ -134,6 +147,18 @@ const PAGES: Record<string, { go?: (view: Page) => Promise<unknown>; sees: strin
   composer: { go: write, sees: ["输入法可以组字", "DeepSeek V4 Flash"] },
   "model-picker": { go: (view) => view.getByRole("button", { name: "DeepSeek V4 Flash" }).first().click(), sees: ["DeepSeek V4 Pro"] },
   approval: { go: openChat, sees: ["ls -la", "始终允许"] },
+  "chat-working": { go: openChat, sees: ["数一数周报有几个字"] },
+  "chat-answering": { go: openChat, sees: ["原声窗口"] },
+  "chat-steps": { go: unfold, sees: ["要我补上吗", "weekly.md"] },
+  "chat-error": { go: openChat, sees: ["把周报里的错字改掉"] },
+  "chat-queue": { go: openChat, sees: ["改完给我看看全文"] },
+  "chat-question": { go: openChat, sees: ["部门负责人"] },
+  "chat-long": { go: async (view) => (await openChat(view), await view.getByText("第 12 件事先写结果").waitFor(), await view.mouse.move(780, 300), await view.mouse.wheel(0, -900)), sees: ["到底部"] },
+  "chat-narrow": { go: openChat, sees: ["要我补上吗"] },
+  "composer-tiers": { go: async (view) => (await openChat(view), await view.locator(".a-chip-perm").click()), sees: ["请求审批"] },
+  "composer-add": { go: async (view) => (await openChat(view), await button("添加附件、计划模式或助手")(view)), sees: ["计划模式"] },
+  "composer-commands": { go: type("/"), sees: ["审查代码改动", "keep working"] },
+  "composer-files": { go: type("@"), sees: ["notes.txt"] },
   settings: { go: button("设置"), sees: ["语言"] },
   "settings-appearance": { go: section("外观"), sees: ["浅色与深色"] },
   "settings-notifications": { go: section("通知"), sees: ["系统通知"] },
@@ -218,7 +243,7 @@ if (!wanted || (look !== "light" && look !== "dark") || !out || rest.length) {
 }
 
 /** 与正式版窗口的出厂尺寸相同(src/main/windows.ts createMainWindow),原生端截图用同一个。 */
-const SIZE = { width: Number(process.env.SHOT_WIDTH ?? 1280), height: 800 }
+const SIZE = { width: page === "chat-narrow" ? NARROW : Number(process.env.SHOT_WIDTH ?? 1280), height: 800 }
 /** 放大一档就是主进程的 setZoomFactor(1.2):窗口里的点数变少、像素变密,图片大小不变。 */
 const ZOOM = page === "zoomed" ? 1.2 : 1
 const VIEWPORT = { width: Math.round(SIZE.width / ZOOM), height: Math.round(SIZE.height / ZOOM) }

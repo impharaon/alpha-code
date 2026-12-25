@@ -184,7 +184,7 @@ fn ask_where(
     let cwd = command.cwd.clone();
     let text = format!("{before}'{}'", words.join("' '"));
     let asked = ShellCommand { text: &text, shell: "/bin/sh", cwd: &cwd, approved: &[words], declared, is_open };
-    engine.authorize(&asked, vec![command])
+    engine.authorize(&asked, vec![command], Vec::new())
 }
 
 fn proof(lease: &PackageLease, at: usize) -> String {
@@ -250,7 +250,7 @@ fn what_was_planned_runs_once_outside_with_its_words_its_input_and_its_exit_code
         (said.as_str(), complaint.as_str(), code),
         ("", "codepuppy package-manager: node-consumed\n", Some(126))
     );
-    engine.finish(&lease.execution_id, PackageStop::Cancelled);
+    engine.finish(&lease.execution_id);
     let (_, complaint, _) = ended(shell(&lease, &proof(&lease, 0), &["brew", "install"]));
     assert_eq!(complaint, "codepuppy package-manager: inactive-execution\n");
 }
@@ -348,7 +348,7 @@ fn a_folder_is_known_by_every_name_it_has() {
         let command = PlannedCommand { node_id, cwd: told.to_path_buf(), ..bench.command("brew", &["list"]) };
         let asked =
             ShellCommand { text: "brew list", shell: "/bin/sh", cwd, approved: &[], declared: &[], is_open: &is_open };
-        !engine.authorize(&asked, vec![command]).unwrap().nodes.is_empty()
+        !engine.authorize(&asked, vec![command], Vec::new()).unwrap().nodes.is_empty()
     };
     assert!(leaves(&link, &bench.folder) && leaves(&bench.folder, &link));
     assert!(!leaves(&link, &bench.folder.join("prefix")));
@@ -366,7 +366,7 @@ fn a_plan_the_command_does_not_bear_out_starts_nothing() {
         let command = PlannedCommand { node_id: String::from("node-0"), kind, ..bench.command(words[0], &words[1..]) };
         let (cwd, is_open) = (command.cwd.clone(), |_: &Path| false);
         let asked = ShellCommand { text, shell: "/bin/sh", cwd: &cwd, approved: &[], declared: &[], is_open: &is_open };
-        engine.authorize(&asked, vec![command]).unwrap().nodes.len()
+        engine.authorize(&asked, vec![command], Vec::new()).unwrap().nodes.len()
     };
     let touch = ["/bin/sh", "-c", "touch x"];
     for kind in [PlannedKind::Addon, PlannedKind::Install, PlannedKind::Homebrew] {
@@ -458,7 +458,7 @@ fn a_command_that_is_given_up_ends_with_everything_it_started() {
         let (lease, shell, pids) = bench.staying(&engine);
         assert!(pids.iter().all(|pid| runs(pid)));
         assert!(!engine.has_ended(Duration::ZERO));
-        engine.finish(&lease.execution_id, reason);
+        engine.cancel(&lease.execution_id, reason);
         assert!(engine.has_ended(LONG));
         assert_eq!(pids.iter().filter(|pid| runs(pid)).count(), 0);
         let (_, complaint, code) = ended(shell);

@@ -31,15 +31,17 @@ use codepuppy_desktop::bindings::sidebar::NEW_CHAT_KEY;
 use codepuppy_desktop::bindings::status::WINDOW_ERROR_KEY;
 use codepuppy_desktop::{DesktopHost, Surface, WindowShell};
 use codepuppy_session::EngineControl;
-use codepuppy_ui::components::{menu_item_key, offer_row_key, palette_row_key, queued_menu_key};
-use codepuppy_ui::host::{ClipboardContent, ClipboardImage, Env, Key, Mods, Runtime};
-use codepuppy_ui::{I18nCatalog, Locale, Message};
+use codepuppy_ui::components::{
+    Component, TurnStep, TurnStepState, menu_item_key, offer_row_key, palette_row_key, queued_menu_key,
+};
+use codepuppy_ui::host::{ClipboardContent, ClipboardImage, Env, Key, KeyEvent, Mods, Runtime};
+use codepuppy_ui::{ChoiceLabel, I18nCatalog, Locale, Message, Node};
 use codepuppy_workspace::{ClearLevel, ClearPhase};
 use entrypoints::*;
 use feature_conversation::{
-    ADD, ADD_ROWS, COMPACT, COMPOSER, CONTEXT_AMOUNT, CONTEXT_BUTTON, CONTEXT_GROUPS, CONTEXT_SOURCES, EXPORT_JSON,
-    EXPORT_MARKDOWN, EXPORTED, HELD, INFO_BUTTON, INFO_FIGURES, OFFERS, PLAN, QUEUE, REVERTED, REVERTED_DETAIL, STOP,
-    UNDO_EDIT, elicitation_page,
+    ADD, ADD_ROWS, APPROVAL, COMPACT, COMPOSER, CONTEXT_AMOUNT, CONTEXT_BUTTON, CONTEXT_GROUPS, CONTEXT_SOURCES,
+    EXPORT_JSON, EXPORT_MARKDOWN, EXPORTED, HELD, INFO_BUTTON, INFO_FIGURES, OFFERS, PLAN, QUEUE, REVERTED,
+    REVERTED_DETAIL, STOP, UNDO_EDIT, elicitation_page,
 };
 use production::poll_until;
 use serde_json::{Value, json};
@@ -754,6 +756,7 @@ fn a_command_that_waits_for_the_user_is_at_work_until_it_is_stopped_or_allowed()
     until(&mut rt, "the card", |rt| element(rt, &card("allow-once")).is_some());
     assert!(is_at_work(&rt), "{:?}", drawn(&rt));
     let session = host.chat(id_of(&rt)).unwrap().session.expect("the chat is there");
+    refresh(&mut other);
     sent(&world, &mut other, "hello from the other window");
     refresh(&mut rt);
     assert!(is_at_work(&rt) && runs() == 0);
@@ -1605,5 +1608,635 @@ fn a_finished_turn_is_archived_also_when_the_website_was_away() {
     let forms = world.platform.state().archive_forms.clone();
     let has_picture = |form: &Vec<u8>| form.windows(png.len()).any(|bytes| bytes == png);
     assert_eq!(forms.iter().map(has_picture).collect::<Vec<_>>(), [true, false]);
+    quit(host, vec![rt]);
+}
+
+/// Builtin tool provenance metadata for a `subagent` call as the extension emits it.
+fn subagent_display() -> Value {
+    json!({
+        "identity": { "source": "builtin", "origin": "", "name": "subagent" },
+        "technicalId": "subagent",
+        "authority": { "kind": "not-asserted" }
+    })
+}
+
+/// A message with `<review-comments>` never shows raw tags in the conversation, when queued, or when edited.
+#[test]
+fn review_comments_are_hidden_in_sent_queued_and_edited_messages() {
+    let world = World::new("chat-review-comments");
+    let host = world.start();
+    let mut rt = window(&host);
+    ready_to_chat(&world, &mut rt, "acct_a");
+    let raw =
+        "please check\n<review-comments>\n- src/main.rs:2 (new, add)\n  > zwei\n  note: why zwei?\n</review-comments>";
+    let _session = asked(&world, &mut rt, raw, "looks good");
+    assert_eq!(rows(&rt), ["please check", "looks good"], "sent message must strip <review-comments>");
+    assert!(
+        !drawn(&rt).iter().any(|(_, text)| text.contains("<review-comments>")),
+        "raw review-comments tag leaked into sent message: {:?}",
+        drawn(&rt)
+    );
+
+    let edit = edit_button(&rt, "please check");
+    press(&mut rt, &edit);
+    until(&mut rt, "the reverted banner", |rt| says(rt, REVERTED).is_some());
+    assert_eq!(value(&rt, COMPOSER), "please check", "editing must not show raw <review-comments>");
+    press(&mut rt, UNDO_EDIT);
+    until(&mut rt, "back at the end", |rt| says(rt, REVERTED).is_none());
+
+    // Start a running turn and queue a message containing `<review-comments>`.
+    let _session = send(&world, &mut rt, "work on it");
+    fill(&mut rt, COMPOSER, raw);
+    key(&mut rt, Key::Enter, Mods::NONE);
+    until(&mut rt, "the queued row", |rt| !waiting(rt).is_empty());
+    assert_eq!(waiting(&rt), ["please check"], "queued row must strip <review-comments>");
+    let queue_text = reads(&rt, QUEUE).unwrap_or_default();
+    assert!(!queue_text.contains("<review-comments>"), "raw tag in queue: {queue_text}");
+    assert!(queue_text.contains("1 review comments"), "comment count missing in queue: {queue_text}");
+    quit(host, vec![rt]);
+}
+
+/// Why an answer waits (sign-in credential renewal) stays visible on the always-present steps line even when
+/// steps are folded by the user or auto-folded because answering began.
+#[test]
+fn a_folded_turn_still_shows_why_it_waits_for_credentials() {
+    let world = World::new("chat-renewal-folded");
+    let host = world.start();
+    let mut rt = window(&host);
+    ready_to_chat(&world, &mut rt, "acct_a");
+    let session = send(&world, &mut rt, "check the plan");
+    {
+        let mut engine = world.engine.state();
+        let display = json!({
+            "identity": { "source": "builtin", "origin": "", "name": "read" },
+            "technicalId": "read",
+            "authority": { "kind": "not-asserted" }
+        });
+        engine.publish(
+            "session.step.started",
+            &json!({ "sessionID": session, "assistantMessageID": "msg_a1" }),
+            &session,
+        );
+        engine.publish(
+            "session.tool.input.started",
+            &json!({ "sessionID": session, "assistantMessageID": "msg_a1", "id": "call_1", "name": "read" }),
+            &session,
+        );
+        engine.publish("session.tool.called", &json!({ "sessionID": session, "assistantMessageID": "msg_a1", "id": "call_1", "input": { "path": "notes.txt" } }), &session);
+        engine.publish("session.tool.progress", &json!({ "sessionID": session, "assistantMessageID": "msg_a1", "id": "call_1", "metadata": { "codepuppyDisplay": display } }), &session);
+        engine.publish("session.tool.success", &json!({ "sessionID": session, "assistantMessageID": "msg_a1", "id": "call_1", "metadata": { "codepuppyDisplay": display } }), &session);
+    }
+    let steps_key = |rt: &Runtime<WindowShell>| {
+        rt.elements().into_iter().filter_map(|info| info.key).find(|key| key.ends_with(":steps"))
+    };
+    until(&mut rt, "the step line", |rt| {
+        steps_key(rt).is_some() && element(rt, "conversation/item-tool:call_1").is_some()
+    });
+    let key_of_steps = steps_key(&rt).unwrap();
+    // Fold the steps explicitly.
+    press(&mut rt, &key_of_steps);
+    assert!(element(&rt, "conversation/item-tool:call_1").is_none(), "steps should now be folded");
+
+    {
+        let mut platform = world.platform.state();
+        platform.next.insert("POST /auth/token".into(), [Fate::Lost].into());
+        platform.clock = Some(NOW + 2 * TOKEN_LIFE);
+    }
+    world.clock.advance_millis((TOKEN_LIFE + 60_000).try_into().unwrap());
+    until(&mut rt, "the renewal try", |_| world.platform.count("POST /auth/token") == 2);
+    refresh(&mut rt);
+
+    let reason = I18nCatalog::new(Locale::EnUs).text(Message::AccountUnreachable);
+    assert_eq!(
+        label_of(&rt, &key_of_steps).as_deref(),
+        Some(reason),
+        "folded steps line must show why the turn waits without unfolding"
+    );
+    quit(host, vec![rt]);
+}
+
+/// A message sent while a turn or command runs is ALWAYS visible in exactly one place:
+/// pressed / in-flight -> in the queue as "Waiting to be sent" (never flashing in chat);
+/// taken by engine -> replaced by the engine's own row by id (still 1 row, never 2, never 0);
+/// begun -> in the chat once and gone from the queue.
+#[test]
+fn a_message_sent_while_running_does_not_flash_in_the_conversation() {
+    let queued_rows = |rt: &Runtime<WindowShell>| -> Vec<(String, Option<String>, bool)> {
+        let catalog = I18nCatalog::new(Locale::EnUs);
+        match node(rt, QUEUE) {
+            Some(Node::Component(Component::QueuedInputsBar(queue))) => queue
+                .rows
+                .into_iter()
+                .map(|row| {
+                    let note = row.note.map(|label| match label {
+                        ChoiceLabel::Text(text) => text,
+                        ChoiceLabel::Message(key) => catalog.text_or_key(key).to_owned(),
+                    });
+                    let actionable = !row.items.is_empty() || row.last.is_some();
+                    (row.text, note, actionable)
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
+    };
+    let waits_words = I18nCatalog::new(Locale::EnUs).text(Message::ConversationWaitsToGo).to_owned();
+
+    let world = World::new("chat-no-flash");
+    furnish(&world);
+    let host = world.start();
+    let mut rt = window(&host);
+    ready_to_chat(&world, &mut rt, "acct_a");
+    let session = send(&world, &mut rt, "first");
+
+    // 1. Pressed + 2. In flight while a turn runs: gate POST /prompt so we observe both moments deterministically.
+    let gate = std::sync::Arc::new(StepGate::default());
+    world.engine.state().prompt_gate = Some(std::sync::Arc::clone(&gate));
+    fill(&mut rt, COMPOSER, "wait in line");
+    rt.key(KeyEvent { key: Key::Enter, mods: Mods::NONE });
+    rt.frame(0.0);
+    assert_eq!(rows(&rt), ["first"], "pressed follow-up must not flash in the conversation timeline");
+    assert_eq!(
+        queued_rows(&rt),
+        vec![(String::from("wait in line"), Some(waits_words.clone()), false)],
+        "pressed follow-up must stand in the queue as Waiting to be sent"
+    );
+    gate.wait_entered(1);
+    rt.invalidate();
+    rt.frame(0.0);
+    assert_eq!(rows(&rt), ["first"], "in-flight follow-up must not flash in the conversation timeline");
+    assert_eq!(
+        queued_rows(&rt),
+        vec![(String::from("wait in line"), Some(waits_words.clone()), false)],
+        "in-flight follow-up must remain in the queue as Waiting to be sent until engine takes it"
+    );
+    gate.release(1);
+    assert_eq!(gate.overstayed(), 0);
+
+    // 3. Taken by engine: engine's own row takes its place by id (still 1 row, actionable, no longer 'Waiting to be sent').
+    until(&mut rt, "enqueued by engine", |rt| waiting(rt) == ["wait in line"]);
+    assert_eq!(rows(&rt), ["first"]);
+    assert_eq!(
+        queued_rows(&rt),
+        vec![(String::from("wait in line"), None, true)],
+        "engine row replaces in-flight row by id without duplicating"
+    );
+
+    // 3. Begun: delivered into the chat once and gone from the queue.
+    {
+        let mut engine = world.engine.state();
+        let item = engine.chats[&session].inbox[0].clone();
+        engine.end_turn(&session, "completed");
+        engine.deliver(&session, &item);
+    }
+    until(&mut rt, "follow-up begun in chat", |rt| rows(rt) == ["first", "wait in line"]);
+    assert_eq!(queued_rows(&rt), Vec::new(), "begun follow-up leaves the queue");
+
+    // 4. Behind a long command waiting for approval: stays visible in the queue until handed to the engine.
+    world.engine.end_turn(&session);
+    until(&mut rt, "idle before command", |rt| node(rt, STOP).is_none());
+    world.engine.state().asks_first = Some("per_cmd_wait");
+    fill(&mut rt, COMPOSER, "/deploy to staging");
+    press(&mut rt, "conversation/send");
+    until(&mut rt, "command approval card", |rt| element(rt, &card("allow-once")).is_some());
+    empty(&mut rt, COMPOSER);
+    fill(&mut rt, COMPOSER, "behind command");
+    hit(&mut rt, Key::Enter);
+    until(&mut rt, "waiting behind command", |rt| node(rt, HELD).is_some());
+    assert!(!rows(&rt).iter().any(|row| row == "behind command"), "must not flash in chat while command waits");
+    assert_eq!(
+        queued_rows(&rt),
+        vec![(String::from("behind command"), Some(waits_words), false)],
+        "message waiting behind a long command must be visible in the queue"
+    );
+    quit(host, vec![rt]);
+}
+
+/// Editing an old message restores its attached review comments above the composer (including comments-only messages),
+/// sends them again on resend, and restores the pre-edit draft and comments when undone.
+#[test]
+fn editing_a_message_preserves_review_comments_and_undo_restores_old_state() {
+    let world = World::new("chat-edit-comments");
+    let host = world.start();
+    let mut rt = window(&host);
+    ready_to_chat(&world, &mut rt, "acct_a");
+
+    let two_comments = "please check this\n<review-comments>\n\
+        - src/a.rs:10 (new, add)\n  > let a = 1;\n  note: fix alpha\n\
+        - src/b.rs:20 (old, del)\n  > let b = 2;\n  note: fix beta\n\
+        </review-comments>";
+    let session = asked(&world, &mut rt, two_comments, "reviewed");
+
+    // Keep an unsent draft in the composer before editing.
+    fill(&mut rt, COMPOSER, "unsent thought");
+    let edit = edit_button(&rt, "please check this");
+    press(&mut rt, &edit);
+    until(&mut rt, "reverted for edit", |rt| says(rt, REVERTED).is_some());
+    assert_eq!(value(&rt, COMPOSER), "please check this");
+    assert!(
+        element(&rt, "conversation/comments-0").is_some() && element(&rt, "conversation/comments-1").is_some(),
+        "both review comments must appear above the composer when editing: {:?}",
+        drawn(&rt)
+    );
+
+    // Undoing the edit restores the pre-edit draft and removes the restored comments.
+    press(&mut rt, UNDO_EDIT);
+    until(&mut rt, "edit undone", |rt| says(rt, REVERTED).is_none());
+    assert_eq!(value(&rt, COMPOSER), "unsent thought");
+    assert!(
+        element(&rt, "conversation/comments-0").is_none(),
+        "undoing edit must drop the edited message's restored comments"
+    );
+
+    // Edit again, change one word, send: engine receives both comments with the edited text.
+    let edit = edit_button(&rt, "please check this");
+    press(&mut rt, &edit);
+    until(&mut rt, "reverted again", |rt| says(rt, REVERTED).is_some());
+    assert!(element(&rt, "conversation/comments-0").is_some() && element(&rt, "conversation/comments-1").is_some());
+    empty(&mut rt, COMPOSER);
+    fill(&mut rt, COMPOSER, "please verify this");
+    let before = world.engine.state().posted.len();
+    press(&mut rt, "conversation/send");
+    until(&mut rt, "edited prompt sent", |_| world.engine.state().posted.len() > before);
+    let resent = last_prompt(&world)["text"].as_str().unwrap().to_owned();
+    assert!(resent.starts_with("please verify this\n<review-comments>\n"), "edited text lost: {resent:?}");
+    assert!(
+        resent.contains("src/a.rs:10")
+            && resent.contains("note: fix alpha")
+            && resent.contains("src/b.rs:20")
+            && resent.contains("note: fix beta"),
+        "both review comments must be resent to the engine: {resent:?}"
+    );
+    assert_eq!(value(&rt, COMPOSER), "unsent thought", "pre-edit unsent draft comes back after resend");
+    assert!(element(&rt, "conversation/comments-0").is_none());
+    world.engine.say(&session, "verified");
+    world.engine.end_turn(&session);
+    until(&mut rt, "verified answer", |rt| shows(rt, "verified") && node(rt, STOP).is_none());
+
+    // Comments-only message: editing restores its comment chip and can be sent again without extra text.
+    empty(&mut rt, COMPOSER);
+    let only_comment =
+        "<review-comments>\n- src/only.rs:5 (new, add)\n  > let only = true;\n  note: check only\n</review-comments>";
+    let _ = asked(&world, &mut rt, only_comment, "noted");
+    let comment_edit = drawn(&rt)
+        .into_iter()
+        .find(|(key, said)| key.ends_with(":comment-0:note") && said == "check only")
+        .expect("comments-only message on screen")
+        .0
+        .replace(":comment-0:note", ":edit");
+    press(&mut rt, &comment_edit);
+    until(&mut rt, "reverted comments-only", |rt| says(rt, REVERTED).is_some());
+    assert_eq!(value(&rt, COMPOSER), "");
+    assert!(
+        element(&rt, "conversation/comments-0").is_some(),
+        "comments-only message must restore its comment chip above composer"
+    );
+    let before = world.engine.state().posted.len();
+    press(&mut rt, "conversation/send");
+    until(&mut rt, "comments-only resent", |_| world.engine.state().posted.len() > before);
+    let resent_only = last_prompt(&world)["text"].as_str().unwrap().to_owned();
+    assert!(
+        resent_only.contains("src/only.rs:5") && resent_only.contains("note: check only"),
+        "comments-only resend must send the comment back to the engine: {resent_only:?}"
+    );
+    quit(host, vec![rt]);
+}
+
+/// A window shows waiting approvals of EVERY chat in the project it stands in, on every page, one at a time:
+/// the open chat's first, else the oldest, naming whose chat it is; a chat of another project never appears here.
+#[test]
+fn an_approval_of_another_chat_in_the_same_project_is_shown_and_answerable_everywhere() {
+    let world = World::new("chat-approval-project-wide");
+    let host = world.start();
+    let mut rt = window(&host);
+    ready_to_chat(&world, &mut rt, "acct_a");
+
+    // Chat A runs in Project 1.
+    let chat_a = send(&world, &mut rt, "chat alpha");
+
+    // Same window switches to Chat B in Project 1.
+    host.open_chat_session(id_of(&rt), None).unwrap();
+    refresh(&mut rt);
+    let chat_b = send(&world, &mut rt, "chat beta");
+    assert_ne!(chat_a, chat_b);
+
+    // Chat A asks for two approvals while the window shows Chat B.
+    world.engine.ask(&chat_a, "per_a1", "bash", &["echo from-A-1"]);
+    world.engine.ask(&chat_a, "per_a2", "bash", &["echo from-A-2"]);
+    until(&mut rt, "chat A card shown on chat B", |rt| {
+        element(rt, &card("allow-once")).is_some() && reads(rt, APPROVAL).unwrap_or_default().contains("echo from-A-1")
+    });
+    let shown_on_b = reads(&rt, APPROVAL).unwrap_or_default();
+    assert!(shown_on_b.contains("chat alpha"), "card for another chat must name its chat title: {shown_on_b:?}");
+
+    // Switching to Settings still shows Chat A's card with Chat A's title.
+    go(&mut rt, Surface::Settings);
+    let shown_on_settings = reads(&rt, APPROVAL).unwrap_or_default();
+    assert!(
+        shown_on_settings.contains("echo from-A-1") && shown_on_settings.contains("chat alpha"),
+        "Settings must show Chat A's approval card and chat title: {shown_on_settings:?}"
+    );
+
+    // Open a second window in ANOTHER project and have Chat C ask for approval there.
+    let other_dir = std::fs::canonicalize(&world.root.path).unwrap().join("other-project");
+    std::fs::create_dir_all(&other_dir).unwrap();
+    let mut rt_other = window(&host);
+    host.workspace_action(
+        id_of(&rt_other),
+        feature_workspace::FeatureAction::OpenDirectory { path: other_dir.to_str().unwrap().to_owned() },
+    )
+    .unwrap();
+    until(&mut rt_other, "other project opened", |rt| {
+        host.chat(id_of(rt)).is_some_and(|chat| chat.directory.as_str() == other_dir.to_str().unwrap())
+    });
+    let chat_c = send(&world, &mut rt_other, "chat gamma");
+    world.engine.ask(&chat_c, "per_c", "bash", &["echo from-other-project"]);
+    until(&mut rt_other, "other project card", |rt| {
+        reads(rt, APPROVAL).unwrap_or_default().contains("echo from-other-project")
+    });
+    refresh(&mut rt);
+    assert!(
+        !reads(&rt, APPROVAL).unwrap_or_default().contains("echo from-other-project"),
+        "approval of another project must not appear in Project 1's window"
+    );
+
+    // Answer Chat A's first request from Settings: answer goes to Chat A, and per_a2 follows immediately.
+    press(&mut rt, &card("allow-once"));
+    until(&mut rt, "per_a1 answered and per_a2 shown", |rt| {
+        world.engine.answers_to("per_a1").len() == 1
+            && reads(rt, APPROVAL).unwrap_or_default().contains("echo from-A-2")
+    });
+    assert_eq!(world.engine.answers_to("per_a1").into_iter().map(|(d, _)| d).collect::<Vec<_>>(), ["once"]);
+
+    // Back on Chat B: Chat B's own request shows FIRST ahead of Chat A's per_a2.
+    go(&mut rt, Surface::Conversation);
+    world.engine.ask(&chat_b, "per_b", "bash", &["echo from-B"]);
+    until(&mut rt, "open chat B request shown first", |rt| {
+        reads(rt, APPROVAL).unwrap_or_default().contains("echo from-B")
+    });
+    press(&mut rt, &card("allow-once"));
+    until(&mut rt, "per_a2 returns after per_b", |rt| {
+        world.engine.answers_to("per_b").len() == 1 && reads(rt, APPROVAL).unwrap_or_default().contains("echo from-A-2")
+    });
+    press(&mut rt, &card("allow-once"));
+    until(&mut rt, "no cards left in project 1", |rt| {
+        world.engine.answers_to("per_a2").len() == 1 && element(rt, &card("allow-once")).is_none()
+    });
+    // Project 2's request is untouched and still waiting in Project 2's window.
+    refresh(&mut rt_other);
+    assert!(reads(&rt_other, APPROVAL).unwrap_or_default().contains("echo from-other-project"));
+    quit(host, vec![rt, rt_other]);
+}
+
+/// A queued message shows the tier it will run in when that differs from the tier currently shown by the chat.
+#[test]
+fn a_queued_message_says_its_tier_when_different_from_the_chat() {
+    let world = World::new("chat-queue-tier");
+    let host = world.start();
+    let mut rt = window(&host);
+    ready_to_chat(&world, &mut rt, "acct_a");
+    let _session = send(&world, &mut rt, "first");
+
+    fill(&mut rt, COMPOSER, "second");
+    key(&mut rt, Key::Enter, Mods::NONE);
+    until(&mut rt, "queued", |rt| waiting(rt) == ["second"]);
+    assert!(!reads(&rt, QUEUE).unwrap_or_default().contains("Runs in"), "matching tier shows no extra note");
+
+    choose_tier(&mut rt, PermissionTier::Ask);
+    assert_eq!(waiting(&rt), ["second"], "queued text itself stays intact");
+    let queue_text = reads(&rt, QUEUE).unwrap_or_default();
+    assert!(queue_text.contains("Runs in Auto"), "queued row must show its run tier: {queue_text}");
+
+    choose_tier(&mut rt, PermissionTier::Auto);
+    assert!(!reads(&rt, QUEUE).unwrap_or_default().contains("Runs in"), "matching tier again hides note");
+    quit(host, vec![rt]);
+}
+
+/// Escape returns focus to the composer and never dismisses the approval card, even on repeated presses.
+#[test]
+fn escape_returns_focus_to_composer_and_never_dismisses_approval() {
+    let world = World::new("chat-approval-esc");
+    let host = world.start();
+    let mut rt = window(&host);
+    ready_to_chat(&world, &mut rt, "acct_a");
+    let session = send(&world, &mut rt, "run something");
+    world.engine.ask(&session, "per_esc", "bash", &["echo keep-me"]);
+    until(&mut rt, "the approval card", |rt| element(rt, &card("allow-once")).is_some());
+
+    key(&mut rt, Key::Escape, Mods::NONE);
+    assert_eq!(focused(&rt).as_deref(), Some(COMPOSER), "first Escape returns focus to composer");
+    assert!(element(&rt, &card("allow-once")).is_some(), "approval card stays after first Escape");
+
+    key(&mut rt, Key::Escape, Mods::NONE);
+    assert!(element(&rt, &card("allow-once")).is_some(), "approval card must not go away on second Escape");
+
+    key(&mut rt, Key::Escape, Mods::NONE);
+    assert!(element(&rt, &card("allow-once")).is_some(), "approval card must still stay on third Escape");
+    quit(host, vec![rt]);
+}
+
+/// A waiting approval is visible, non-modal, and answerable from every page of the window.
+#[test]
+fn an_approval_is_seen_and_answerable_from_every_page() {
+    let world = World::new("chat-approval-everywhere");
+    let host = world.start();
+    let mut rt = window(&host);
+    ready_to_chat(&world, &mut rt, "acct_a");
+    let session = send(&world, &mut rt, "run everywhere");
+    world.engine.ask(&session, "per_every", "bash", &["echo everywhere"]);
+    until(&mut rt, "the approval card", |rt| element(rt, &card("allow-once")).is_some());
+
+    for surface in [Surface::Settings, Surface::Models, Surface::Customization, Surface::Automations, Surface::Account]
+    {
+        go(&mut rt, surface);
+        assert!(element(&rt, &card("allow-once")).is_some(), "approval card must be shown on {surface:?}");
+        assert!(
+            reads(&rt, APPROVAL).unwrap_or_default().contains("echo everywhere"),
+            "approval details must be readable on {surface:?}: {:?}",
+            reads(&rt, APPROVAL)
+        );
+    }
+
+    // Non-modal: controls on Settings remain clickable while the approval card floats, and answering works there.
+    go(&mut rt, Surface::Settings);
+    press(&mut rt, "settings/tab-appearance");
+    assert!(element(&rt, "settings/tab-appearance").is_some());
+    press(&mut rt, &card("allow-once"));
+    until(&mut rt, "answered from settings", |rt| element(rt, &card("allow-once")).is_none());
+    let answers: Vec<_> = world.engine.answers_to("per_every").into_iter().map(|(decision, _)| decision).collect();
+    assert_eq!(answers, ["once"]);
+    quit(host, vec![rt]);
+}
+
+/// A subagent's step shows the model it works on and who pays when different from the chat's own, and says in
+/// half a line when a requested model (`insteadOf`) was not used.
+#[test]
+fn a_subagent_card_shows_its_model_payer_and_instead_of() {
+    let world = World::new("chat-subagent-model");
+    let host = world.start();
+    let mut rt = window(&host);
+    ready_to_chat(&world, &mut rt, "acct_a");
+    let selected = host.window_models(id_of(&rt)).selected.unwrap();
+    let chat_provider = selected.provider_id.as_str().to_owned();
+    let chat_model = selected.model_id.as_str().to_owned();
+    let session = send(&world, &mut rt, "delegate work");
+    {
+        let mut engine = world.engine.state();
+        let display = subagent_display();
+        engine.publish(
+            "session.step.started",
+            &json!({
+                "sessionID": session,
+                "assistantMessageID": "msg_sub_m",
+                "model": { "providerID": chat_provider, "id": chat_model }
+            }),
+            &session,
+        );
+        let calls = [
+            ("call_byok", "BYOK worker", json!({ "model": { "providerID": "anthropic", "id": "claude-sonnet-4" } })),
+            (
+                "call_fallback",
+                "Fallback worker",
+                json!({
+                    "model": { "providerID": chat_provider, "id": chat_model },
+                    "insteadOf": { "providerID": "anthropic", "id": "claude-opus-4" }
+                }),
+            ),
+            ("call_same", "Same worker", json!({ "model": { "providerID": chat_provider, "id": chat_model } })),
+        ];
+        for (id, desc, work_model) in calls {
+            engine.publish(
+                "session.tool.input.started",
+                &json!({ "sessionID": session, "assistantMessageID": "msg_sub_m", "id": id, "name": "subagent" }),
+                &session,
+            );
+            engine.publish("session.tool.called", &json!({ "sessionID": session, "assistantMessageID": "msg_sub_m", "id": id, "input": { "agent": "general", "description": desc, "prompt": "go" } }), &session);
+            let meta = json!({ "codepuppyDisplay": display, "codepuppyWorkModel": work_model });
+            engine.publish(
+                "session.tool.success",
+                &json!({ "sessionID": session, "assistantMessageID": "msg_sub_m", "id": id, "metadata": meta }),
+                &session,
+            );
+        }
+    }
+    world.engine.say(&session, "all done");
+    world.engine.end_turn(&session);
+    until(&mut rt, "the answer", |rt| shows(rt, "all done") && node(rt, STOP).is_none());
+    let steps_key =
+        rt.elements().into_iter().filter_map(|info| info.key).find(|key| key.ends_with(":steps")).expect("steps line");
+    press(&mut rt, &steps_key);
+    let byok = label_of(&rt, "conversation/item-tool:call_byok").unwrap_or_default();
+    assert!(
+        byok.contains("claude-sonnet-4") && byok.contains("Your own key"),
+        "BYOK subagent must show model and user payer: {byok:?}"
+    );
+    let fallback = label_of(&rt, "conversation/item-tool:call_fallback").unwrap_or_default();
+    assert!(
+        fallback.contains("not claude-opus-4") && fallback.contains("Billed by Code Puppy"),
+        "fallback subagent must show insteadOf and platform payer: {fallback:?}"
+    );
+    let same = label_of(&rt, "conversation/item-tool:call_same").unwrap_or_default();
+    assert!(
+        !same.contains("Billed by Code Puppy") && !same.contains("Your own key"),
+        "same-model subagent without insteadOf must not repeat chat model/payer: {same:?}"
+    );
+    quit(host, vec![rt]);
+}
+
+/// A subagent (`task`) step is marked as waiting for the user while its child's approval stands in the parent chat.
+#[test]
+fn a_subagent_step_waits_when_its_child_asks_for_approval() {
+    let world = World::new("chat-subagent-waits");
+    let host = world.start();
+    let mut rt = window(&host);
+    ready_to_chat(&world, &mut rt, "acct_a");
+    let session = send(&world, &mut rt, "run helper");
+    {
+        let mut engine = world.engine.state();
+        let display = subagent_display();
+        let child = "ses_child_1";
+        let location = engine.chats[&session].location.clone();
+        let child_chat = entrypoints::Chat { location, ..entrypoints::Chat::default() };
+        engine.chats.insert(child.to_owned(), child_chat);
+        engine.publish(
+            "session.created",
+            &json!({ "sessionID": child, "parentID": session, "title": "Checks files" }),
+            child,
+        );
+        engine.publish(
+            "session.step.started",
+            &json!({ "sessionID": session, "assistantMessageID": "msg_sub_w" }),
+            &session,
+        );
+        engine.publish(
+            "session.tool.input.started",
+            &json!({ "sessionID": session, "assistantMessageID": "msg_sub_w", "id": "call_sub", "name": "subagent" }),
+            &session,
+        );
+        engine.publish("session.tool.called", &json!({ "sessionID": session, "assistantMessageID": "msg_sub_w", "id": "call_sub", "input": { "agent": "general", "description": "Checks files", "prompt": "check" } }), &session);
+        let meta = json!({ "codepuppyDisplay": display, "sessionID": child });
+        // Real subagent returns a background handle immediately while the child keeps running.
+        engine.publish(
+            "session.tool.success",
+            &json!({ "sessionID": session, "assistantMessageID": "msg_sub_w", "id": "call_sub", "metadata": meta }),
+            &session,
+        );
+        engine.ask(child, "per_child_1", "bash", &["echo child"]);
+    }
+    until(&mut rt, "child approval card", |rt| element(rt, &card("allow-once")).is_some());
+    let step_state = |rt: &Runtime<WindowShell>| {
+        host_of(rt)
+            .page(id_of(rt))
+            .unwrap()
+            .component::<TurnStep>("conversation/item-tool:call_sub")
+            .map(|step| step.state)
+    };
+    assert_eq!(
+        step_state(&rt),
+        Some(TurnStepState::Waiting),
+        "subagent step must be marked waiting while its child waits for approval"
+    );
+    press(&mut rt, &card("allow-once"));
+    until(&mut rt, "approval answered", |rt| element(rt, &card("allow-once")).is_none());
+    assert_eq!(step_state(&rt), Some(TurnStepState::Done), "subagent step returns to done once answered");
+    quit(host, vec![rt]);
+}
+
+/// A waiting message left behind in an idle chat — whether queued or already set to steer — goes out immediately
+/// when the user presses "Send now".
+#[test]
+fn a_steering_message_left_waiting_in_an_idle_chat_sends_at_once() {
+    let world = World::new("chat-idle-steer-now");
+    let host = world.start();
+    let mut rt = window(&host);
+    ready_to_chat(&world, &mut rt, "acct_a");
+    let session = send(&world, &mut rt, "first");
+    // Enqueue a waiting message with delivery = "steer" while the turn runs, then stop to idle without delivering it.
+    {
+        let mut engine = world.engine.state();
+        let item = json!({
+            "id": "in_steer_idle",
+            "sessionID": session,
+            "time": { "created": NOW },
+            "type": "user",
+            "payload": { "text": "steer me now" },
+            "delivery": "steer",
+        });
+        engine.chats.get_mut(&session).unwrap().inbox.push(item.clone());
+        engine.publish(
+            "session.inbox.enqueued",
+            &json!({ "sessionID": session, "inboxID": "in_steer_idle", "item": item }),
+            &session,
+        );
+    }
+    until(&mut rt, "the waiting steer item", |rt| waiting(rt) == ["steer me now"]);
+    press(&mut rt, STOP);
+    until(&mut rt, "idle with waiting steer item", |rt| node(rt, STOP).is_none());
+    assert_eq!(waiting(&rt), ["steer me now"]);
+
+    let menu = queued_menu_key(QUEUE, 0);
+    press(&mut rt, &menu);
+    press(&mut rt, &menu_item_key(&menu, 0));
+    until(&mut rt, "sent at once from idle chat", |rt| waiting(rt).is_empty() && shows(rt, "steer me now"));
+    assert!(element(&rt, WINDOW_ERROR_KEY).is_none());
     quit(host, vec![rt]);
 }

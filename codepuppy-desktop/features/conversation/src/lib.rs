@@ -254,6 +254,14 @@ impl TimeView {
     }
 }
 
+/// Which model a subagent worked on, who pays for it, and the one asked for that was not used.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubagentModelView {
+    pub model: String,
+    pub payer: Message,
+    pub instead_of: Option<String>,
+}
+
 /// One call of a tool.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolCardView {
@@ -266,6 +274,9 @@ pub struct ToolCardView {
     pub purpose: Option<String>,
     /// Why it failed.
     pub error: Option<String>,
+    /// Which model a subagent works on and who pays when different from the chat's own (or when a
+    /// requested model was not used).
+    pub work_model: Option<Box<SubagentModelView>>,
     /// Whether it ran somewhere else than on this computer.
     pub is_remote: bool,
     pub status: ToolStatusView,
@@ -400,6 +411,12 @@ pub struct QueuedPromptView {
     pub id: InboxItemId,
     pub text: String,
     pub delivery: PromptDelivery,
+    /// How many review comments go along with this queued message.
+    pub comments: usize,
+    /// The tier this message will run in when different from the chat's current tier.
+    pub tier: Option<PermissionTier>,
+    /// Still on its way to the engine (not yet taken into the engine's inbox).
+    pub is_on_its_way: bool,
 }
 
 /// A message that is on its way to the engine. The page shows it as a question of the chat at once.
@@ -886,6 +903,15 @@ pub fn is_card_of(card: &Node, approval: &InlineApprovalView, catalog: &I18nCata
     <&ApprovalDockCard>::try_from(card).is_ok_and(|card| *card == approval_card(approval, None, catalog))
 }
 
+/// The approval card node, shared by the conversation dock and the cross-page overlay.
+pub fn approval_card_node(
+    approval: &InlineApprovalView,
+    subject: Option<&ApprovalSubjectView>,
+    locale: Locale,
+) -> Node {
+    approval_card(approval, subject, &I18nCatalog::new(locale)).into()
+}
+
 /// The approval the engine or the application waits for.
 fn approval_card(
     approval: &InlineApprovalView,
@@ -1050,7 +1076,7 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
             _ => None,
         },
         UiIntent::Choose { listbox: QUEUE, index } => {
-            let queued = props.queued.get(index / 2)?;
+            let queued = props.queued.get(index / 2).filter(|queued| !queued.is_on_its_way)?;
             Some(if index % 2 == 0 {
                 FeatureAction::SteerQueued(queued.id.clone())
             } else {

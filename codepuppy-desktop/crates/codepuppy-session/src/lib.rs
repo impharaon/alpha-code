@@ -49,7 +49,7 @@ pub use media_prefetch::{
     AttachmentClass, MAX_ATTACHMENT_BYTES, MediaKind, MediaPrefetchCoordinator, PrefetchEffect, PrefetchKey,
     TranscriptBinding, TranscriptPrefetchState, classify_attachment,
 };
-pub use on_its_way::{OnItsWay, send_what_did_not_arrive};
+pub use on_its_way::{OnItsWay, OnItsWayPlace, send_what_did_not_arrive};
 pub use projects::{ChatAge, ChatDay, ChatListing, ListedProject, ProjectChat, ProjectEntry, Projects};
 pub use prompt::{PreviousSubmission, PromptInput, PromptOrigin, prepare_submission};
 pub use recovery::{PromptRecoveryAction, ambiguous_recovery, definite_recovery};
@@ -194,6 +194,13 @@ impl SubmissionRecord {
             SubmissionState::Unconfirmed { cause } => ambiguous_recovery(cause),
         }
     }
+
+    /// The tier this message runs in if the engine has it. An attempt before under the same id may have arrived: that
+    /// one comes first until it is known.
+    pub(crate) fn went_out_in(&self) -> Option<PermissionTier> {
+        let went = self.sent_before.as_ref().unwrap_or(&self.submission);
+        went.tier.or_else(|| went.agent.as_deref().map(|agent| PermissionTier::from_agent_name(Some(agent))))
+    }
 }
 
 /// The agent a session works with since one of its user messages.
@@ -235,6 +242,10 @@ pub struct MovingChat {
     /// What takes the place of that draft once the engine did it, which is what the message said and took along, and
     /// the draft it is meant to take the place of. `None` leaves the draft.
     pub edited: Option<(Draft, Draft)>,
+    /// Review comments restored from the edited message.
+    pub(crate) edited_comments: Vec<comments::RestoredComment>,
+    /// Review comments that were over the composer when the edit was requested.
+    pub(crate) before_comments: Vec<ReviewComment>,
 }
 
 /// Immutable view published to windows.
@@ -345,16 +356,20 @@ impl Snapshot {
         self.chosen_tiers.get(key).copied().or_else(|| self.submitted_tier(key))
     }
 
-    /// The permission tier the last prompt of `key` went out in, whatever was chosen for the next one since.
+    /// The permission tier the last non-refused prompt of `key` went out in, whatever was chosen for the next one
+    /// since. A prompt that the engine definitely refused does not count, nor does one the chat went on from since.
     pub fn submitted_tier(&self, key: &DraftKey) -> Option<PermissionTier> {
         let last = key.session.as_ref().and_then(|session| self.last_agents.get(session));
-        let latest = self
+        let counts = |record: &&SubmissionRecord| {
+            !matches!(record.state, SubmissionState::Rejected { .. })
+                && last.is_none_or(|last| record.submission.message_id >= last.message_id)
+        };
+        let sent = self
             .latest_submission(key)
-            .filter(|record| last.is_none_or(|last| record.submission.message_id >= last.message_id));
-        if let Some(agent) =
-            latest.and_then(|record| record.sent_before.as_ref().unwrap_or(&record.submission).agent.as_deref())
-        {
-            return Some(PermissionTier::from_agent_name(Some(agent)));
+            .filter(counts)
+            .or_else(|| self.submissions.values().rev().find(|record| &record.key == key && counts(record)));
+        if let Some(tier) = sent.and_then(SubmissionRecord::went_out_in) {
+            return Some(tier);
         }
         match &key.session {
             None => Some(PermissionTier::Auto),

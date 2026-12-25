@@ -27,10 +27,11 @@ use super::look_ups::LookUpOf;
 use super::*;
 use crate::bindings::{allowed, status};
 use crate::composition::local::{EngineProjects, ProjectDirectoryApprovals, protected_for_user};
+use crate::windows::ChatSlot;
 
 /// What the approval desk held after its last change.
 #[derive(Clone, Debug, Default)]
-pub(super) struct ApprovalsView {
+pub(in crate::application) struct ApprovalsView {
     pub(super) pending: Vec<PendingApproval>,
     pub(super) snapshot: codepuppy_permissions::Snapshot,
 }
@@ -58,17 +59,34 @@ impl ApprovalsView {
         calls
     }
 
+    fn belongs_to_chat(&self, chats: &SessionSnapshot, pending: &PendingApproval, session: &SessionId) -> bool {
+        match pending.asker {
+            ApprovalAsker::Engine => chats.is_in_chat(&pending.session, session),
+            // It has a card for every chat on screen.
+            ApprovalAsker::Egress => &pending.session == session,
+        }
+    }
+
     /// The requests the chat `session` or a subagent of it waits for, the oldest first.
     pub(super) fn of_chat<'a>(
         &'a self,
         chats: &'a SessionSnapshot,
         session: &'a SessionId,
     ) -> impl Iterator<Item = &'a PendingApproval> {
-        self.pending.iter().filter(move |pending| match pending.asker {
-            ApprovalAsker::Engine => chats.is_in_chat(&pending.session, session),
-            // It has a card for every chat on screen.
-            ApprovalAsker::Egress => &pending.session == session,
-        })
+        self.pending.iter().filter(move |pending| self.belongs_to_chat(chats, pending, session))
+    }
+
+    /// Whether `pending` belongs to the project `chat` stands in.
+    fn is_in_project(&self, chats: &SessionSnapshot, pending: &PendingApproval, chat: &ChatSlot) -> bool {
+        if let Some(origin) = &pending.origin {
+            return origin.workspace == chat.workspace || origin.directory == chat.directory;
+        }
+        if let Some(directory) = &pending.facts.workspace_directory {
+            return directory == &chat.directory;
+        }
+        let root = chats.chat_of(&pending.session);
+        chats.chat_folder(root).is_some_and(|folder| folder == &chat.directory)
+            || chats.place_of_chat(root).is_some_and(|(folder, _)| folder == &chat.directory)
     }
 
     /// What the chat `session` or a subagent of it waits for the user for, whether or not a window shows the card.
@@ -86,15 +104,49 @@ impl ApprovalsView {
         self.pending.iter().filter(|card| &card.session == session).filter_map(|card| card.call.as_ref()).collect()
     }
 
-    /// The card a window shows: the oldest request of its chat that it has not collapsed.
-    pub(super) fn shown_in<'a>(
+    /// All non-collapsed pending requests of `state`'s window in presentation order:
+    /// the open chat's first (oldest first), then any other chat (or subagent) of the project the window stands in
+    /// (oldest first).
+    fn queue_in<'a>(
+        &'a self,
+        chats: &'a SessionSnapshot,
+        state: &'a WindowState,
+    ) -> impl Iterator<Item = &'a PendingApproval> {
+        let chat = state.chat.as_ref();
+        let collapsed = &state.parts.approvals().collapsed;
+        let visible = move |pending: &&PendingApproval| !collapsed.contains(&pending.request);
+        let open = chat.and_then(|chat| chat.session.as_ref());
+        let own = open.into_iter().flat_map(move |session| self.of_chat(chats, session)).filter(visible);
+        let others = chat.into_iter().flat_map(move |chat| {
+            self.pending
+                .iter()
+                .filter(move |pending| {
+                    open.is_none_or(|session| !self.belongs_to_chat(chats, pending, session))
+                        && self.is_in_project(chats, pending, chat)
+                })
+                .filter(visible)
+        });
+        own.chain(others)
+    }
+
+    /// Which pending approval request `state`'s window shows right now: the open chat's oldest non-collapsed
+    /// request, else the oldest non-collapsed request of any chat in the project the window stands in.
+    pub(in crate::application) fn shown_in<'a>(
         &'a self,
         chats: &'a SessionSnapshot,
         state: &'a WindowState,
     ) -> Option<&'a PendingApproval> {
-        let session = state.chat.as_ref()?.session.as_ref()?;
-        let mut waiting = self.of_chat(chats, session);
-        waiting.find(|pending| !state.parts.approvals().collapsed.contains(&pending.request))
+        self.queue_in(chats, state).next()
+    }
+
+    /// Whether `request` is in `state`'s window's visible approval queue (either shown now or queued behind it).
+    pub(in crate::application) fn is_visible_in(
+        &self,
+        chats: &SessionSnapshot,
+        state: &WindowState,
+        request: &ApprovalRequestId,
+    ) -> bool {
+        self.queue_in(chats, state).any(|pending| &pending.request == request)
     }
 }
 
@@ -256,7 +308,7 @@ impl ApprovalHost {
     }
 
     /// What waits for the user, and the receipts.
-    pub(super) const fn view(&self) -> &ApprovalsView {
+    pub(in crate::application) const fn view(&self) -> &ApprovalsView {
         &self.view
     }
 
@@ -705,22 +757,26 @@ impl HostCore {
         self.approvals.view.shown_in(self.conversation.snapshot(), state)
     }
 
-    /// The card `window` drew, or the oldest request of its chat when it never drew one, and the chat.
-    fn presented_card(&self, window: WindowId) -> Result<(SessionId, PresentedApproval), HostError> {
-        let session = self.chat_session(window).ok_or(HostError::NoChatSession)?;
+    /// The card `window` drew, or what [`ApprovalsView::shown_in`] shows for it when it never drew one.
+    fn presented_card(&self, window: WindowId) -> Result<PresentedApproval, HostError> {
         let state = self.windows.get(&window).ok_or(HostError::UnknownWindow)?;
         // Other cards stand in the same place.
         let drawn = state.pressed(|drawn| (drawn.approval.is_some() || drawn.find(CARD).is_some()).then_some(drawn));
         let target = match &state.presented {
             Some(_) => drawn.and_then(|drawn| drawn.approval.clone()),
             None => self.shown_approval(state).map(PendingApproval::presented),
-        }
-        .ok_or(ApprovalError::Unknown)?;
+        };
+        let Some(target) = target else {
+            if self.chat_session(window).is_none() {
+                return Err(HostError::NoChatSession);
+            }
+            return Err(ApprovalError::Unknown.into());
+        };
         // A card drawn under an identity that has gone decides nothing, wherever the desk is by now.
         if !target.fence.admits(&self.fence()) {
             return Err(ApprovalError::Permissions(codepuppy_permissions::DomainError::StaleFence).into());
         }
-        Ok((session, target))
+        Ok(target)
     }
 
     /// The video whose upload the card on screen in `window` asks about. A page that showed no such
@@ -889,18 +945,18 @@ impl HostCore {
         Ok(())
     }
 
-    /// The open workspace a request of `session` came from: the one its facts name, else the one
-    /// every window showing the session agrees on. What the engine calls its project is not looked up yet.
+    /// The open workspace a request of `session` came from: the one its facts name, else the folder of its chat,
+    /// else the one every window showing the session agrees on. What the engine calls its project is not looked up yet.
     pub(super) fn approval_origin(
         &self,
         session: &SessionId,
         directory: Option<&CanonicalDirectory>,
     ) -> Option<ApprovalOrigin> {
         let open = self.workspace.snapshot().open;
-        let from = match directory {
+        let chats = self.conversation.snapshot();
+        let from = match directory.or_else(|| chats.chat_folder(chats.chat_of(session))) {
             Some(directory) => open.into_iter().find(|open| &open.directory == directory),
             None => {
-                let chats = self.conversation.snapshot();
                 let mut shown = self
                     .windows
                     .values()
@@ -919,16 +975,15 @@ impl HostCore {
 
     /// The project and workspace an "always" answer to `target` is remembered for: the ones the
     /// request came from, as long as that workspace is open. Only a request that names none is
-    /// remembered for the chat answering it, which must be the chat of its own session.
+    /// remembered for the window's project, provided [`ApprovalsView::shown_in`] shows it there.
     fn remembered_in(
         &self,
         window: WindowId,
-        session: &SessionId,
         target: &PresentedApproval,
     ) -> Result<(ProjectId, WorkspaceId), HostError> {
         let Some(origin) = &target.origin else {
-            let pending = self.approvals.view.pending.iter().find(|pending| pending.request == target.request);
-            if !self.conversation.snapshot().is_in_chat(&pending.ok_or(ApprovalError::Unknown)?.session, session) {
+            let state = self.windows.get(&window).ok_or(HostError::UnknownWindow)?;
+            if !self.shown_approval(state).is_some_and(|pending| pending.request == target.request) {
                 return Err(ApprovalError::Unknown.into());
             }
             let (project, workspace, _) = self.chat_project(window).ok_or(HostError::NoWorkspace)?;
@@ -976,7 +1031,7 @@ impl DesktopHost {
             core.answer_upload(&video, answer != ApprovalAnswer::Deny);
             return Ok(());
         }
-        let (session, target) = core.presented_card(window)?;
+        let target = core.presented_card(window)?;
         let choice = match answer {
             ApprovalAnswer::AllowOnce => ApprovalChoice::Once,
             ApprovalAnswer::Deny => ApprovalChoice::Deny,
@@ -985,7 +1040,7 @@ impl DesktopHost {
             // The computer is never anybody's for good.
             ApprovalAnswer::AllowAlways if core.asks_for_computer(&target) => ApprovalChoice::Session,
             ApprovalAnswer::AllowAlways => {
-                let (project, workspace) = core.remembered_in(window, &session, &target)?;
+                let (project, workspace) = core.remembered_in(window, &target)?;
                 ApprovalChoice::Always { project, workspace_key: workspace.as_str().to_owned() }
             }
         };
@@ -998,7 +1053,7 @@ impl DesktopHost {
     /// has passed, the screen is locked, or the account or engine changes. Queued like a press.
     pub fn allow_computer_use_session(&self, window: WindowId) -> Result<(), HostError> {
         let core = &mut *self.core.borrow_mut();
-        let (_, target) = core.presented_card(window)?;
+        let target = core.presented_card(window)?;
         if !core.asks_for_computer(&target) {
             return Err(ApprovalError::Unknown.into());
         }
@@ -1174,11 +1229,13 @@ pub(super) mod tests {
         ask(&host, &session, "apr_2");
         assert_eq!(card(&mut rt).as_deref(), Some("apr_1"));
 
-        // Escape first returns to the composer; from there it collapses the card, then the next one.
+        // Escape returns focus to the composer and never collapses the approval card.
         escape(&mut rt);
         assert_eq!(card(&mut rt).as_deref(), Some("apr_1"));
         assert!(rt.elements().iter().any(|info| info.focused && info.key.as_deref() == Some("conversation/composer")));
         escape(&mut rt);
+        assert_eq!(card(&mut rt).as_deref(), Some("apr_1"));
+        collapse().unwrap();
         assert_eq!(card(&mut rt).as_deref(), Some("apr_2"));
         collapse().unwrap();
         assert_eq!(card(&mut rt), None);

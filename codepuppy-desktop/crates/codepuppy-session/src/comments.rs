@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use codepuppy_contracts::entities::MessageId;
+use codepuppy_contracts::primitives::Sha256Digest;
 use codepuppy_contracts::session::{
     ChangeSide, CommentId, CommentedLine, PromptPartSnapshotV1, PromptSubmissionSnapshot, SentComment,
 };
@@ -35,6 +36,17 @@ impl ReviewComment {
         let more = if begins.len() < note.len() { "…" } else { "" };
         format!("{file}:{} · \"{}{more}\"", self.line.line, begins.trim_end())
     }
+
+    pub(crate) fn is_same_revision(&self, other: &ReviewComment) -> bool {
+        (self.id, self.revision) == (other.id, other.revision)
+    }
+}
+
+/// A comment restored from a sent message so it can return above the composer during an edit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RestoredComment {
+    pub(crate) line: CommentedLine,
+    pub(crate) note: String,
 }
 
 /// The comments a message takes along, each as it was then.
@@ -50,6 +62,10 @@ pub(crate) struct Claim {
 impl Claim {
     pub fn is_empty(&self) -> bool {
         self.taken.is_empty()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.taken.len()
     }
 
     /// It without what went along with `other`.
@@ -103,18 +119,50 @@ fn told(ReviewComment { line, note, .. }: &ReviewComment, is_outdated: bool) -> 
     told.join("\n")
 }
 
+/// One comment parsed from a `<review-comments>` block with all metadata needed to display or restore it.
+struct ParsedComment {
+    sent: SentComment,
+    side: ChangeSide,
+    is_changed: bool,
+    excerpt: Option<String>,
+}
+
 /// The comments [`told`] wrote as `block`. `None` for anything else.
-fn read(block: &str) -> Option<Vec<SentComment>> {
+fn read_parsed(block: &str) -> Option<Vec<ParsedComment>> {
     let mut lines = block.split('\n').peekable();
     let mut comments = Vec::new();
     while let Some(place) = lines.next() {
         let (place, kind) = place.strip_prefix("- ")?.strip_suffix(')')?.rsplit_once(" (")?;
         let (path, number) = place.rsplit_once(':')?;
+        let (kind_head, is_outdated) = match kind.strip_suffix(", outdated") {
+            Some(head) => (head, true),
+            None => (kind, false),
+        };
+        let (side, is_changed) = match kind_head {
+            "new, add" => (ChangeSide::New, true),
+            "old, del" => (ChangeSide::Old, true),
+            "new, context" => (ChangeSide::New, false),
+            "old, context" => (ChangeSide::Old, false),
+            _ => (ChangeSide::New, true),
+        };
         let text = lines.next()?.strip_prefix("  > ")?;
         let mut said = lines.next()?;
+        let mut excerpt = None;
         if said == "  hunk:" {
             let fence = lines.next()?.strip_suffix("diff")?;
-            lines.by_ref().find(|line| *line == fence)?;
+            let mut hunk = Vec::new();
+            let mut closed = false;
+            for line in lines.by_ref() {
+                if line == fence {
+                    closed = true;
+                    break;
+                }
+                hunk.push(line.strip_prefix("  ").unwrap_or(line));
+            }
+            if !closed {
+                return None;
+            }
+            excerpt = Some(hunk.join("\n"));
             said = lines.next()?;
         }
         let mut note = said.strip_prefix("  note: ")?.to_owned();
@@ -122,25 +170,56 @@ fn read(block: &str) -> Option<Vec<SentComment>> {
             note.extend(["\n", &more[4..]]);
         }
         let (path, text) = (path.to_owned(), text.to_owned());
-        let is_outdated = kind.ends_with(", outdated");
-        comments.push(SentComment { path, line: number.parse().ok()?, text, note, is_outdated });
+        let sent = SentComment { path, line: number.parse().ok()?, text, note, is_outdated };
+        comments.push(ParsedComment { sent, side, is_changed, excerpt });
     }
     Some(comments)
+}
+
+fn split_comments(text: &str) -> Option<(&str, Vec<ParsedComment>)> {
+    let block = text.strip_suffix(CLOSES)?.strip_suffix('\n')?;
+    // No line of a comment begins like the block does: the last one that does begins it.
+    let (before, block) = match block.rsplit_once(&format!("\n{OPENS}\n")) {
+        Some(parted) => parted,
+        None => ("", block.strip_prefix(OPENS)?.strip_prefix('\n')?),
+    };
+    Some((before, read_parsed(block)?))
 }
 
 /// What the user wrote in the message `text`, and the comments that went behind it. What only looks like those is
 /// something the user wrote.
 pub fn said(text: &str) -> (&str, Vec<SentComment>) {
-    let comments = || {
-        let block = text.strip_suffix(CLOSES)?.strip_suffix('\n')?;
-        // No line of a comment begins like the block does: the last one that does begins it.
-        let (before, block) = match block.rsplit_once(&format!("\n{OPENS}\n")) {
-            Some(parted) => parted,
-            None => ("", block.strip_prefix(OPENS)?.strip_prefix('\n')?),
-        };
-        Some((before, read(block)?))
-    };
-    comments().unwrap_or_else(|| (text, Vec::new()))
+    match split_comments(text) {
+        Some((before, parsed)) => (before, parsed.into_iter().map(|c| c.sent).collect()),
+        None => (text, Vec::new()),
+    }
+}
+
+/// Like [`said`], restoring the [`CommentedLine`] details so the comments can return above the composer during edit.
+pub(crate) fn said_with_lines<'a>(text: &'a str, turn: &MessageId) -> (&'a str, Vec<RestoredComment>) {
+    match split_comments(text) {
+        Some((before, parsed)) => {
+            let restored = parsed
+                .into_iter()
+                .map(|ParsedComment { sent, side, is_changed, excerpt }| {
+                    let patch = Sha256Digest::hash_bytes(excerpt.as_deref().unwrap_or(&sent.text).as_bytes());
+                    let line = CommentedLine {
+                        path: sent.path,
+                        side,
+                        line: sent.line,
+                        is_changed,
+                        text: sent.text,
+                        excerpt,
+                        turn: turn.clone(),
+                        patch,
+                    };
+                    RestoredComment { line, note: sent.note }
+                })
+                .collect();
+            (before, restored)
+        }
+        None => (text, Vec::new()),
+    }
 }
 
 /// `submission` as it goes to what it calls: without the comments.
@@ -198,7 +277,11 @@ impl Snapshot {
         });
     }
 
-    fn change_comments(&mut self, key: &DraftKey, change: impl FnOnce(&mut Vec<ReviewComment>)) {
+    pub(crate) fn clear_comments(&mut self, key: &DraftKey) {
+        self.comments.remove(key);
+    }
+
+    pub(crate) fn change_comments(&mut self, key: &DraftKey, change: impl FnOnce(&mut Vec<ReviewComment>)) {
         let mut comments = self.comments.remove(key).unwrap_or_default();
         change(&mut comments);
         if !comments.is_empty() {

@@ -63,6 +63,7 @@ fn card(name: &str, source: ToolSourceView, about: Option<&str>, status: ToolSta
         summary: about.map(text),
         purpose: None,
         error: None,
+        work_model: None,
         is_remote: source == ToolSourceView::Cloud,
         source,
         status,
@@ -144,7 +145,14 @@ fn answered() -> Vec<TimelineRowView> {
 }
 
 fn queued(id: &str, words: &str, delivery: PromptDelivery) -> QueuedPromptView {
-    QueuedPromptView { id: InboxItemId::new(id).unwrap(), text: text(words), delivery }
+    QueuedPromptView {
+        id: InboxItemId::new(id).unwrap(),
+        text: text(words),
+        delivery,
+        comments: 0,
+        tier: None,
+        is_on_its_way: false,
+    }
 }
 
 /// A turn that runs a command only after the user allows it, while more is typed and waits.
@@ -829,6 +837,15 @@ fn a_running_turn_that_is_held_up_says_why_until_it_is_stopped() {
     let held = ViewProps { execution: ExecutionView::Running, held_up_by: why, ..chat(rows) };
     let says = |props: &ViewProps| label(&runtime(props), "conversation/turn-msg_1:steps");
     assert_eq!(says(&held), "账户服务暂时连不上，请检查网络后重试");
+    // Folding the steps (or auto-folding once answering starts) must still show why the turn waits.
+    let mut folded = runtime(&held);
+    press(&mut folded, "conversation/turn-msg_1:steps");
+    assert_eq!(label(&folded, "conversation/turn-msg_1:steps"), "账户服务暂时连不上，请检查网络后重试");
+    let answering = ViewProps {
+        timeline: vec![asked("msg_1", "查一查"), used("a", "read", "/a/b.md"), said("ans", "正在写")],
+        ..held.clone()
+    };
+    assert_eq!(says(&answering), "账户服务暂时连不上，请检查网络后重试");
     assert_eq!(says(&ViewProps { held_up_by: None, ..held.clone() }), "正在思考 第 1 步");
     assert_eq!(says(&ViewProps { execution: ExecutionView::Stopping, ..held.clone() }), "正在思考 第 1 步");
     assert_eq!(says(&ViewProps { execution: ExecutionView::Idle, ..held }), "已处理 1 步");
@@ -1835,4 +1852,53 @@ fn subagents_at_work_are_named_opened_and_stopped() {
     let mut rt = runtime(&of_a_helper);
     assert!(shows(&rt, "月度核对"));
     assert_eq!(does(&mut rt, &of_a_helper, TO_PARENT), Some(FeatureAction::OpenChat(session("ses_1"))));
+}
+
+#[test]
+fn subagent_step_shows_work_model_payer_and_instead_of_without_collapsing_distinct_models() {
+    let byok = ToolCardView {
+        work_model: Some(Box::new(SubagentModelView {
+            model: text("Claude Sonnet 4"),
+            payer: Message::StepPayerUser,
+            instead_of: None,
+        })),
+        ..card("subagent", ToolSourceView::Builtin, Some("查代码"), ToolStatusView::Done)
+    };
+    let fallback = ToolCardView {
+        work_model: Some(Box::new(SubagentModelView {
+            model: text("DeepSeek V4 Flash"),
+            payer: Message::AccountMenuPlatform,
+            instead_of: Some(text("Claude Opus 4")),
+        })),
+        ..card("subagent", ToolSourceView::Builtin, Some("写总结"), ToolStatusView::Done)
+    };
+    let rows = vec![
+        asked("msg_1", "分工处理"),
+        row("call_1", TimelineItemView::ToolCard(byok)),
+        row("call_2", TimelineItemView::ToolCard(fallback)),
+    ];
+    let props = chat(rows);
+    assert_eq!(view(&props).validate(), Ok(()));
+    let mut rt = runtime(&props);
+    press(&mut rt, "conversation/turn-msg_1:steps");
+    let first = label(&rt, "conversation/item-call_1");
+    let second = label(&rt, "conversation/item-call_2");
+    assert!(first.contains("Claude Sonnet 4 · 自带密钥"), "{first:?}");
+    assert!(second.contains("DeepSeek V4 Flash · 平台计费 · 未用 Claude Opus 4"), "{second:?}");
+}
+
+#[test]
+fn queued_row_shows_run_tier_and_review_comments_count_without_changing_text() {
+    let mut first = queued("in_1", "顺便改下标题", PromptDelivery::Queue);
+    first.tier = Some(PermissionTier::Auto);
+    first.comments = 2;
+    let mut only_comments = queued("in_2", "", PromptDelivery::Queue);
+    only_comments.comments = 1;
+    only_comments.tier = Some(PermissionTier::Ask);
+    let props = ViewProps { execution: ExecutionView::Running, queued: vec![first, only_comments], ..chat(vec![]) };
+    assert_eq!(view(&props).validate(), Ok(()));
+    let rt = runtime(&props);
+    assert!(label(&rt, "conversation/queue#0").contains("2 条审查评论 · 按「自动」运行"));
+    assert!(label(&rt, "conversation/queue#1").contains("1 条审查评论"));
+    assert!(label(&rt, "conversation/queue#1").contains("按「请求审批」运行"));
 }

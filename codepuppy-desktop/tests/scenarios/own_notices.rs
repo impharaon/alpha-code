@@ -318,18 +318,46 @@ fn what_a_chat_comes_to_is_told_while_a_window_without_it_is_in_front() {
         assert_eq!(sounds, ["staplebops-01", "staplebops-02"], "it is heard wherever the user is");
         notices.into_iter().map(|(title, _)| title).collect::<Vec<_>>()
     };
+    // Another window in the same project shows the approval card, so only the answer is notified;
+    // a window in another project sees neither, so both are notified.
+    let answer_only = ["助手已完成回答"];
     let both = ["助手已完成回答", "有操作等待你批准"];
 
     looks_at(&mut chat, true);
-    assert_eq!(told(&mut chat), both, "nobody sees the first window");
+    assert_eq!(told(&mut chat), answer_only, "a focused window in the same project sees the approval card");
     looks_at(&mut chat, false);
     assert!(told(&mut chat).is_empty(), "the user looks at it");
 
-    // The first window begins a new chat.
+    // The first window begins a new chat (still in the same project).
     chat.host.open_chat_session(chat.window, None).unwrap();
     assert!(told(&mut chat).is_empty(), "its sidebar says how the chat is");
     looks_at(&mut chat, true);
-    assert_eq!(told(&mut chat), both);
+    assert_eq!(told(&mut chat), answer_only);
+
+    // Move the second window to another project: now it sees neither the answer nor the approval card.
+    let other_dir = TempRoot::new("notices-other-project", BuildChannel::Dev);
+    std::fs::create_dir_all(&other_dir.path).unwrap();
+    let other_canon = std::fs::canonicalize(&other_dir.path).unwrap();
+    chat.host
+        .workspace_action(
+            other,
+            feature_workspace::FeatureAction::OpenDirectory { path: other_canon.to_str().unwrap().to_owned() },
+        )
+        .unwrap();
+    chat.settles();
+    assert_eq!(chat.host.chat(other).unwrap().directory.as_str(), other_canon.to_str().unwrap());
+    assert_eq!(told(&mut chat), both, "a window in another project sees neither the answer nor the approval");
+
+    // Move the second window back to the original project before clicking the notice and opening the session there.
+    let original_dir = chat.outside.config().workspace.unwrap();
+    chat.host
+        .workspace_action(
+            other,
+            feature_workspace::FeatureAction::OpenDirectory { path: original_dir.as_str().to_owned() },
+        )
+        .unwrap();
+    chat.settles();
+    assert_eq!(chat.host.chat(other).unwrap().directory, original_dir);
 
     let session = chat.session.clone();
     let shown = |chat: &Chat, window| chat.host.chat(window).unwrap().session;

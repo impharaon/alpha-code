@@ -1039,15 +1039,67 @@ impl HostCore {
         self.start_engine_for(window, owner, "conversation.open", Wanted::History(session.clone()))
     }
 
+    /// The pending approval card `state` should display (via [`ApprovalsView::shown_in`] ->
+    /// [`ApprovalsView::of_chat`]), shared by the conversation dock and the cross-page overlay.
+    pub(super) fn pending_approval_card(
+        &self,
+        state: &WindowState,
+    ) -> Option<(feature_conversation::InlineApprovalView, feature_conversation::ApprovalSubjectView)> {
+        let catalog = codepuppy_ui::I18nCatalog::new(state.summary.locale);
+        let asked = self.shown_approval(state)?;
+        let chat = state.chat.as_ref().and_then(|chat| chat.session.as_ref());
+        let (mut card, subject) =
+            conversation_binding::approval_view(self.conversation.snapshot(), chat, asked, &catalog);
+        if !asked.installs.is_empty() {
+            // What is allowed: which folder is written, and by whom.
+            let goes = asked.installs.iter().map(|to| {
+                let folders: Vec<_> = to.folders.iter().map(|folder| folder.display().to_string()).collect();
+                let is_new = to.work == Work::Installs;
+                catalog.install_goes_to(to.manager, is_new, &to.packages, &folders, to.is_theirs)
+            });
+            let lines: Vec<_> = [card.scope_detail.clone()].into_iter().chain(goes).collect();
+            card.scope_detail = lines.join("\n").trim().to_owned();
+        }
+        match &asked.facts.action {
+            ApprovalAction::ComputerUse { .. } => {
+                // It is allowed for the session at most, which the card says next to the button.
+                let [always, session] =
+                    [Message::ApprovalAllowAlways, Message::ApprovalAllowSession].map(|message| catalog.text(message));
+                card.allow_always = true;
+                card.scope_detail = format!("{}\n{always}：{session}", card.scope_detail).trim().to_owned();
+            }
+            ApprovalAction::NetworkTunnel { destination } => {
+                card.scope_detail = conversation_binding::site_words(destination.host(), &catalog);
+            }
+            _ => {}
+        }
+        Some((card, subject))
+    }
+
     pub(super) fn conversation_props(&self, window: WindowId, state: &WindowState) -> feature_conversation::ViewProps {
+        self.conversation_props_with(window, state, self.models.snapshot())
+    }
+
+    pub(super) fn conversation_props_with(
+        &self,
+        window: WindowId,
+        state: &WindowState,
+        models: &ModelsSnapshot,
+    ) -> feature_conversation::ViewProps {
         let (key, part) = (self.draft_key(window), state.parts.conversation());
         let catalog = codepuppy_ui::I18nCatalog::new(state.summary.locale);
         let session = state.chat.as_ref().and_then(|chat| chat.session.as_ref());
-        let approval = self.shown_approval(state);
         let snapshot = self.conversation.snapshot();
         let preedit = part.preedit(key.as_ref()).map(str::to_owned);
-        let mut props = conversation_binding::props(snapshot, key.as_ref(), approval, preedit);
-        conversation_binding::show_helpers(&mut props, snapshot, approval, &catalog);
+        let mut props = conversation_binding::props(snapshot, key.as_ref(), preedit);
+        conversation_binding::show_helpers(&mut props, snapshot, &catalog);
+        if let Some((card, subject)) = self.pending_approval_card(state) {
+            props.approval = Some(card);
+            props.approval_subject = Some(subject);
+        } else {
+            // What the engine waits for comes first.
+            props.approval = self.upload_card(window).map(|(_, card)| card);
+        }
         match self.waiting_send(window) {
             Some(true) => props.submission = feature_conversation::SubmissionState::Follows,
             Some(false) => props.submission = feature_conversation::SubmissionState::Held,
@@ -1063,35 +1115,6 @@ impl HostCore {
         }
         props.choosing_tier = part.choosing_tier;
         props.os_sandbox = codepuppy_platform::host_target() == codepuppy_platform::HostTarget::MacOs;
-        if let Some((card, asked)) = props.approval.as_mut().zip(approval) {
-            if !asked.installs.is_empty() {
-                // What is allowed: which folder is written, and by whom.
-                let goes = asked.installs.iter().map(|to| {
-                    let folders: Vec<_> = to.folders.iter().map(|folder| folder.display().to_string()).collect();
-                    let is_new = to.work == Work::Installs;
-                    catalog.install_goes_to(to.manager, is_new, &to.packages, &folders, to.is_theirs)
-                });
-                let lines: Vec<_> = [card.scope_detail.clone()].into_iter().chain(goes).collect();
-                card.scope_detail = lines.join("\n").trim().to_owned();
-            }
-            match &asked.facts.action {
-                ApprovalAction::ComputerUse { .. } => {
-                    // It is allowed for the session at most, which the card says next to the button.
-                    let [always, session] = [Message::ApprovalAllowAlways, Message::ApprovalAllowSession]
-                        .map(|message| catalog.text(message));
-                    card.allow_always = true;
-                    card.scope_detail = format!("{}\n{always}：{session}", card.scope_detail).trim().to_owned();
-                }
-                ApprovalAction::NetworkTunnel { destination } => {
-                    card.scope_detail = conversation_binding::site_words(destination.host(), &catalog);
-                }
-                _ => {}
-            }
-        }
-        if props.approval.is_none() {
-            // What the engine waits for comes first.
-            props.approval = self.upload_card(window).map(|(_, card)| card);
-        }
         if let Some(checkpoint) = props.checkpoint.as_mut() {
             let discards = checkpoint.discards.filter(|discards| *discards > 0);
             checkpoint.detail = discards.map(|discards| catalog.discarded_messages(discards));
@@ -1110,8 +1133,13 @@ impl HostCore {
         // Where this window scrolled in this session: it outlives a switch to another page.
         if let Some(session) = session {
             let viewport = ViewportKey { window, session: session.clone() };
-            let asked = &self.approvals.view().calls_in(session);
-            let calls = conversation_binding::Calls { opened: &part.opened_cards, asked };
+            let approvals = self.approvals.view();
+            let asked = &approvals.calls_in(session);
+            let child_waits = |child: &SessionId| {
+                snapshot.is_in_chat(child, session) && approvals.waits_for(child, snapshot).is_some()
+            };
+            let calls =
+                conversation_binding::Calls { opened: &part.opened_cards, asked, models, child_waits: &child_waits };
             conversation_binding::show_rows(&mut props, snapshot, &viewport, calls);
         }
         props

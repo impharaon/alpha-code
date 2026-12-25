@@ -89,7 +89,13 @@ impl HostCore {
         let ui = settings.ui.as_ref().map(|ui| &ui.value);
         let sounds = ui.map(|ui| &ui.sounds).filter(|sounds| kind.sound_enabled(sounds));
         let sound = sounds.map(|sounds| kind.sound(sounds).to_owned());
-        let is_wanted = || ui.is_some_and(|ui| kind.notified(&ui.notifications)) && !self.is_seen(&notice.target);
+        let is_seen = match kind {
+            AlertKind::Permissions => ApprovalRequestId::new(&notice.id)
+                .ok()
+                .map_or_else(|| self.is_seen(&notice.target), |request| self.is_approval_seen(&request)),
+            _ => self.is_seen(&notice.target),
+        };
+        let is_wanted = || ui.is_some_and(|ui| kind.notified(&ui.notifications)) && !is_seen;
         let is_shown = is_always_shown || is_wanted();
         notice.sound = sound.is_some() && self.system.alerts.sounds.is_none();
         let played = self.system.alerts.sounds.clone().zip(sound);
@@ -108,6 +114,19 @@ impl HostCore {
             Box::new(|_, _, _| None)
         };
         self.submit(Job::on(LaneName::Host, tell)).is_ok()
+    }
+
+    /// Whether a focused window currently shows (or queues right behind its open card) the approval request `request`
+    /// via [`crate::application::approvals::ApprovalsView::shown_in`].
+    fn is_approval_seen(&self, request: &ApprovalRequestId) -> bool {
+        let chats = self.conversation.snapshot();
+        let approvals = self.approvals.view();
+        self.windows.values().any(|state| {
+            state.parts.system().is_in_front
+                && approvals
+                    .shown_in(chats, state)
+                    .is_some_and(|shown| &shown.request == request || approvals.is_visible_in(chats, state, request))
+        })
     }
 
     /// Whether the user looks at a window that has what `target` is about. Of what no window had any window may.

@@ -295,3 +295,50 @@ fn what_is_written_while_the_chats_are_put_aside_joins_what_there_was() {
     let ids: std::collections::BTreeSet<_> = before.snapshot().comments_of(&chat).iter().map(|one| one.id).collect();
     assert_eq!((notes(&before, &chat), ids.len()), (vec![String::from("one"), String::from("two")], 2));
 }
+
+/// Editing a message with review comments restores them onto the composer (preserving pre-edit comments across undo).
+#[test]
+fn editing_a_message_restores_its_comments_and_undo_brings_back_prior_comments() {
+    use super::session;
+    use super::timeline::{history, live, message, mid, pid};
+    use crate::timeline::{HistoryExecution, HistoryPart, MessageRole, PartPayload, TextPart, TimelineEvent};
+
+    let (mut sessions, chat, ids) = (SessionService::new(), key(1, Some("ses_1")), SequentialIdMint::default());
+    let raw = "check this\n<review-comments>\n\
+        - src/a.rs:10 (new, add)\n  > let a = 1;\n  note: alpha\n\
+        - src/b.rs:20 (old, del)\n  > let b = 2;\n  note: beta\n\
+        </review-comments>";
+    let msg_id = mid("msg_edit_1");
+    let part = HistoryPart { id: pid("prt_edit_1"), payload: PartPayload::Text(TextPart { text: raw.to_owned() }) };
+    let msg = message("msg_edit_1", MessageRole::User, vec![part]);
+    sessions.apply_history(session("ses_1"), history(1, 1, vec![msg], HistoryExecution::Idle)).unwrap();
+
+    // Put a pre-edit draft + pre-edit comment in the composer.
+    write(&mut sessions, &chat, "before draft");
+    sessions.comment(&chat, line("src/prior.rs", ChangeSide::New, 3, true, "prior"), String::from("keep prior"));
+
+    assert!(sessions.edit_message(&chat, &msg_id, |p| format!("file:///{p}")).is_some());
+    sessions.apply(Command::CheckpointAnswered { session: session("ses_1"), result: Ok(()) }).unwrap();
+    assert_eq!(sessions.snapshot().drafts.get(&chat).map(|d| d.text.as_str()), Some("check this"));
+    assert_eq!(notes(&sessions, &chat), ["alpha", "beta"]);
+
+    // Simulate checkpoint set by engine, then undo edit: old draft & prior comment come back.
+    sessions.apply_live_event(
+        session("ses_1"),
+        live(1, 2, TimelineEvent::CheckpointMoved { message_id: Some(msg_id.clone()) }),
+    );
+    assert!(sessions.undo_edit(&chat).is_some());
+    sessions.apply(Command::CheckpointAnswered { session: session("ses_1"), result: Ok(()) }).unwrap();
+    assert_eq!(sessions.snapshot().drafts.get(&chat).map(|d| d.text.as_str()), Some("before draft"));
+    assert_eq!(notes(&sessions, &chat), ["keep prior"]);
+
+    // Edit again, rewrite draft, send -> submission includes both restored comments, and prior comment returns.
+    assert!(sessions.edit_message(&chat, &msg_id, |p| format!("file:///{p}")).is_some());
+    sessions.apply(Command::CheckpointAnswered { session: session("ses_1"), result: Ok(()) }).unwrap();
+    write(&mut sessions, &chat, "check that");
+    let sent = send(&mut sessions, &chat, &ids, PromptAdmission::Admitted.into());
+    assert_eq!(sent.text, "check that");
+    assert!(texts(&sent).iter().any(|t| t.contains("note: alpha") && t.contains("note: beta")));
+    assert_eq!(sessions.snapshot().drafts.get(&chat).map(|d| d.text.as_str()), Some("before draft"));
+    assert_eq!(notes(&sessions, &chat), ["keep prior"]);
+}

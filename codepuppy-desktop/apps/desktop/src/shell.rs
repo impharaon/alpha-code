@@ -29,7 +29,8 @@ use codepuppy_ui::system::{FailureKind, choose_files, choose_place, copy_png, op
 use codepuppy_ui::{
     ApprovalEscapeOutcome, Column, ColumnSlot, Command, CommandRegistry, DesktopMenu, I18nCatalog, IconName, Locale,
     Message, ModeButton, NativeSlots, Node, NoticeSlot, PageSlot, RailToggle, RenderContext, UiIntent, WindowFrame,
-    WindowParts, dress_app, key_in_place, name_menus, press_scope, render_node, render_node_in, window_frame,
+    WindowParts, dress_app, floating_bottom, key_in_place, name_menus, press_scope, render_node, render_node_in,
+    window_frame,
 };
 use feature_settings::SettingsTextField;
 
@@ -869,9 +870,13 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
                     close_label: catalog.text(Message::FrameNoticeClose),
                     focus_return: shell.writes_beside(Place::Notices, &places),
                 }),
-                over: [Place::Dialog, Place::Palette, Place::Toasts]
-                    .iter()
-                    .filter_map(|place| drawn.remove(place))
+                over: drawn
+                    .remove(&Place::Approval)
+                    .map(|card| floating_bottom("app/approval", card))
+                    .into_iter()
+                    .chain(
+                        [Place::Dialog, Place::Palette, Place::Toasts].iter().filter_map(|place| drawn.remove(place)),
+                    )
                     .collect(),
             };
             window_frame(frame, &theme, |shell: &mut WindowShell, intent| {
@@ -1131,19 +1136,15 @@ fn typed_key(shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx) -> bool {
 
 /// What a key does that no focused control and no text took, or any key while nothing has the focus.
 fn window_key(shell: &mut WindowShell, event: &KeyEvent, tx: &mut Tx) -> bool {
-    // Escape never answers a waiting request: it returns to the composer, and there collapses the card. Then
-    // it closes the notice.
+    // Escape never answers or dismisses a waiting request: it only returns focus to the composer.
+    // When no approval card is on the conversation page, Escape closes a notice.
     if event.key == Key::Escape && event.mods == Mods::NONE {
         match shell.host.approval_escape(shell.window, tx.focused()) {
             Some(ApprovalEscapeOutcome::ReturnFocusToComposer) => {
                 tx.focus(feature_conversation::COMPOSER, true);
                 return true;
             }
-            Some(ApprovalEscapeOutcome::Dismiss) => {
-                let taken = shell.host.run_command(shell.window, Command::ApprovalDismiss);
-                shell.host.record_intent_result(shell.window, taken);
-                return true;
-            }
+            Some(ApprovalEscapeOutcome::Dismiss) => return true,
             None if shell.host.close_notice(shell.window) => return true,
             None => {}
         }

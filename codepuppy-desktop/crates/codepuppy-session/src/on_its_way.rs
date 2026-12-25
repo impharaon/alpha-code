@@ -12,7 +12,8 @@
 use std::collections::BTreeSet;
 
 use codepuppy_contracts::entities::{CanonicalDirectory, MessageId, SessionId, WindowId};
-use codepuppy_contracts::session::{PromptPartSnapshotV1, PromptSubmissionSnapshot};
+use codepuppy_contracts::permissions::PermissionTier;
+use codepuppy_contracts::session::{PromptDelivery, PromptPartSnapshotV1, PromptSubmissionSnapshot};
 
 use crate::comments::{Claim, is_comments};
 use crate::composer::{SentCommand, mention_parts};
@@ -32,12 +33,23 @@ pub(crate) struct WaitingMessage {
     pub(crate) session: Option<SessionId>,
     pub(crate) directory: CanonicalDirectory,
     pub(crate) draft: Draft,
+    pub(crate) delivery: PromptDelivery,
+    pub(crate) tier: Option<PermissionTier>,
+    pub(crate) comments: usize,
 }
 
 impl WaitingMessage {
-    fn of(PreparedPrompt { key, submission, confirmed, .. }: &PreparedPrompt) -> Self {
+    fn of(PreparedPrompt { key, submission, confirmed, comments, .. }: &PreparedPrompt) -> Self {
         let (session, directory) = (submission.session_id.clone(), submission.directory.clone());
-        Self { key: key.clone(), session, directory, draft: confirmed.clone() }
+        Self {
+            key: key.clone(),
+            session,
+            directory,
+            draft: confirmed.clone(),
+            delivery: submission.delivery,
+            tier: submission.tier,
+            comments: comments.len(),
+        }
     }
 }
 
@@ -183,40 +195,79 @@ impl SubmissionRecord {
     }
 }
 
+/// Where a message that left the composer stands before the engine reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OnItsWayPlace {
+    /// As a user message at the end of the chat.
+    InChat,
+    /// As a row of the queue while a turn or command runs.
+    InQueue,
+}
+
 /// A message that left the composer and is not the engine's yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OnItsWay<'a> {
     pub message: &'a MessageId,
     /// The draft as it was sent.
     pub said: &'a Draft,
+    /// How it joins the queue when one waits.
+    pub delivery: PromptDelivery,
+    /// The tier it runs in once the engine has it, if known ([`SubmissionRecord::went_out_in`]).
+    pub tier: Option<PermissionTier>,
+    /// How many review comments went along with it.
+    pub comments: usize,
+    /// Where it stands now: in the chat, or in the queue while a turn or command runs.
+    pub place: OnItsWayPlace,
     /// Something comes before it: an engine that starts, the turn that runs or a message sent before.
     pub waits: bool,
 }
 
 impl Snapshot {
     /// The messages that left the composer in the chat of `key`, in whatever window, and that the engine did not
-    /// report yet, in the order they were sent.
+    /// report yet, in the order they were sent. Each carries where it stands ([`OnItsWayPlace`]): in the queue while
+    /// a turn or command runs in the chat, else in the chat.
     pub fn on_its_way(&self, key: &DraftKey) -> Vec<OnItsWay<'_>> {
         let is_here = |of: &DraftKey, session: Option<&SessionId>| {
             of == key || key.session.as_ref().is_some_and(|chat| session == Some(chat))
         };
-        let chat = self.session_of(key).and_then(|session| self.timeline(&session));
+        let session = self.session_of(key);
+        let chat = session.as_ref().and_then(|session| self.timeline(session));
         let runs = chat.is_some_and(SessionTimeline::is_running);
+        let at_work = chat.is_some_and(SessionTimeline::is_at_work);
+        let active_call = session.as_ref().and_then(|id| self.call_in(id)).map(|call| &call.submission.message_id);
         // The engine answers a command when that is done, and gives its message another id.
         let is_the_turn = |sent: &SubmissionRecord| runs && slash_call(&sent.submission.text).is_some();
+        let is_unknown = |sent: &&SubmissionRecord| matches!(sent.state, SubmissionState::Unconfirmed { .. });
+        let before = |message| self.submissions.get(message).filter(is_unknown).and_then(SubmissionRecord::went_out_in);
         let waiting = self
             .waiting
             .iter()
             .filter(|(id, sent)| is_here(&sent.key, sent.session.as_ref()) && !self.is_admitted(id))
-            .map(|(message, sent)| OnItsWay { message, said: &sent.draft, waits: true });
+            .map(|(message, sent)| OnItsWay {
+                message,
+                said: &sent.draft,
+                delivery: sent.delivery,
+                tier: before(message).or(sent.tier),
+                comments: sent.comments,
+                place: OnItsWayPlace::InChat,
+                waits: true,
+            });
         let going = self
             .submissions
             .iter()
             .filter(|(_, sent)| sent.is_on_its_way() && is_here(&sent.key, sent.submission.session_id.as_ref()))
             .filter(|(_, sent)| !is_the_turn(sent))
-            .map(|(message, sent)| OnItsWay { message, said: &sent.confirmed, waits: false });
+            .map(|(message, sent)| OnItsWay {
+                message,
+                said: &sent.confirmed,
+                delivery: sent.submission.delivery,
+                tier: sent.went_out_in(),
+                comments: sent.comments.len(),
+                place: OnItsWayPlace::InChat,
+                waits: false,
+            });
         let is_reported = |message: &MessageId| {
-            let queue = chat.filter(|_| runs).map(|chat| chat.dock().queue()).unwrap_or_default();
+            let queue = chat.map(|chat| chat.dock().queue()).unwrap_or_default();
             chat.is_some_and(|chat| chat.message(message).is_some())
                 || queue.iter().any(|queued| queued.id.as_str() == message.as_str())
         };
@@ -224,7 +275,9 @@ impl Snapshot {
         // An id says when it was made.
         messages.sort_by_key(|sent| sent.message);
         for (index, sent) in messages.iter_mut().enumerate() {
-            sent.waits |= runs || index > 0;
+            let in_queue = at_work || active_call.is_some_and(|call| call != sent.message);
+            sent.place = if in_queue { OnItsWayPlace::InQueue } else { OnItsWayPlace::InChat };
+            sent.waits |= in_queue || index > 0;
         }
         messages
     }

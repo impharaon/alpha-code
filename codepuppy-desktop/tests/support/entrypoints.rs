@@ -972,6 +972,8 @@ pub struct EngineState {
     pub obstinate: bool,
     /// Its answers to a new name for a chat wait here, once it took that.
     pub renames: Option<Arc<StepGate>>,
+    /// If set, the next `POST .../prompt` waits here BEFORE taking the message into the engine's inbox.
+    pub prompt_gate: Option<Arc<StepGate>>,
 }
 
 /// An engine that speaks its own HTTP protocol, as `protocol-engine.mjs` does, and leaves it to the
@@ -1097,6 +1099,14 @@ impl Engine {
             while state.hung {
                 drop(state);
                 thread::sleep(Duration::from_millis(5));
+                state = held.lock().unwrap();
+            }
+            if asked.line.starts_with("POST ")
+                && asked.line.ends_with("/prompt")
+                && let Some(gate) = state.prompt_gate.take()
+            {
+                drop(state);
+                gate.pass();
                 state = held.lock().unwrap();
             }
             let renames = state.renames.clone().filter(|_| asked.line.starts_with("PATCH "));
@@ -2282,12 +2292,15 @@ pub fn chats(rt: &Runtime<WindowShell>) -> Vec<(String, String)> {
     .collect()
 }
 
-/// The texts of the messages that wait for the running answer.
+/// The texts of the messages that wait in the engine's queue for the running answer.
 pub fn waiting(rt: &Runtime<WindowShell>) -> Vec<String> {
     match node(rt, QUEUE) {
-        Some(Node::Component(Component::QueuedInputsBar(queue))) => {
-            queue.rows.into_iter().map(|row| row.text).collect()
-        }
+        Some(Node::Component(Component::QueuedInputsBar(queue))) => queue
+            .rows
+            .into_iter()
+            .filter(|row| !row.items.is_empty() || row.last.is_some())
+            .map(|row| row.text)
+            .collect(),
         _ => Vec::new(),
     }
 }

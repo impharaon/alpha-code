@@ -151,7 +151,7 @@ fn visits(host: &DesktopHost, id: &str) -> u64 {
 /// The rows of the page of `window` with their text: what the frame copied.
 fn copied(host: &DesktopHost, window: WindowId) -> usize {
     let core = host.core.borrow();
-    core.conversation_props(window, core.windows.get(&window).unwrap(), &core.settings.shared_snapshot()).timeline.len()
+    core.conversation_props(window, core.windows.get(&window).unwrap()).timeline.len()
 }
 
 #[test]
@@ -292,7 +292,6 @@ fn a_shared_change_is_drawn_in_every_window_that_shows_it() {
     assert!(format!("{:?}", draw(&host, elsewhere)).contains("接着说接着说"));
     settle(&host, &all);
 
-    let reasoning = SettingsAction::SetGeneral(GeneralToggle::ShowReasoningSummaries, true);
     let shared: [Act; 3] = [
         ("a scheme", |host, window| {
             host.settings_action(window, SettingsAction::SetTheme(ThemeChoice::Dark)).unwrap();
@@ -301,7 +300,7 @@ fn a_shared_change_is_drawn_in_every_window_that_shows_it() {
         ("the stream breaks", |host, _| host.session_stream_disconnected()),
         ("it is back", |host, _| host.session_stream_reconnected(GENERATION)),
     ];
-    host.settings_action(one, reasoning).unwrap();
+    host.settings_action(one, SettingsAction::SetGeneral(GeneralToggle::ReleaseNotes, false)).unwrap();
     host.flush_background();
     assert_eq!(stale(&host, &all), [true; 4], "a preference");
     settle(&host, &all);
@@ -496,32 +495,19 @@ fn thinking(messages: usize) -> Vec<HistoryMessage> {
     (0..messages).map(with_thoughts).collect()
 }
 
-/// Reasoning has rows only where the settings show it. Turning it on or off keeps the message in view.
+/// What the model thinks has a row beside what it says, in every chat: no setting takes it away, as in the
+/// released client.
 #[test]
-fn reasoning_comes_and_goes_with_the_settings_around_the_row_in_view() {
+fn what_the_model_thinks_is_a_row_of_the_chat_whatever_is_stored() {
     let host = host("reasoning");
     let window = window_on(&host, "ses_1");
     host.session_history(session("ses_1"), history(1, thinking(60))).unwrap();
-    let show = |shown| {
-        let toggle = SettingsAction::SetGeneral(GeneralToggle::ShowReasoningSummaries, shown);
-        host.settings_action(window, toggle).unwrap();
-        host.flush_background();
-    };
-    show(false);
-    assert_eq!(rows(&draw(&host, window)), (36, 60, (36..60).map(said).collect()));
-    host.scroll_conversation(window, TimelineScroll::Older).unwrap();
-    assert_eq!(rows(&draw(&host, window)), (24, 60, (24..48).map(said).collect()));
-    show(true);
+    let general = host.settings_snapshot().ui.unwrap().value.general;
+    assert!(!general.show_reasoning_summaries, "as it is stored on a new computer");
     let both = |number| [format!("想 {number}"), said(number)];
-    let from_24: Vec<String> = [said(24)].into_iter().chain((25..48).flat_map(both)).take(VIEWPORT_ROWS).collect();
-    assert_eq!(rows(&draw(&host, window)), (49, 120, from_24));
-    // Half a page up is a thought. Without them the message it belongs to is first.
-    host.scroll_conversation(window, TimelineScroll::Newer).unwrap();
+    assert_eq!(rows(&draw(&host, window)), (96, 120, (48..60).flat_map(both).collect()));
     host.scroll_conversation(window, TimelineScroll::Older).unwrap();
-    host.scroll_conversation(window, TimelineScroll::Older).unwrap();
-    assert_eq!(rows(&draw(&host, window)).0, 37);
-    show(false);
-    assert_eq!(rows(&draw(&host, window)), (18, 60, (18..42).map(said).collect()));
+    assert_eq!(rows(&draw(&host, window)), (84, 120, (42..54).flat_map(both).collect()));
 }
 
 // ── what a frame reads of a history ─────────────────────────────────────────────────────────────

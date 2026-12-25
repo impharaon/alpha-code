@@ -1408,7 +1408,6 @@ fn a_memory_removed_in_another_program_is_not_told_to_the_model_again() {
 /// very conversation that runs. The settings page has no switch for it.
 #[test]
 fn reasoning_of_a_running_conversation_follows_the_settings_page_and_its_approvals_the_tier_of_the_composer() {
-    const REASONING: (&str, &str) = ("settings/tab-general", "settings/show-reasoning-summaries");
     let machine = Machine::new("c5-switches");
     machine.ran_before();
     let layout = machine.root.compose().layout;
@@ -1423,16 +1422,13 @@ fn reasoning_of_a_running_conversation_follows_the_settings_page_and_its_approva
     desk.begin_chat(&machine, chat);
     let shown = |desk: &Desk, text: &str| desk.rows(chat).iter().any(|row| row == text);
 
-    // Reasoning: the engine reports it either way, the page shows it while the switch is on.
+    // What the model thinks is shown beside what it says. The settings have no switch for that.
     machine.model.answers_next(Answer::Thought { reasoning: "weighing it up", text: "reply-thought" });
     desk.send(chat, "think");
     desk.replied(chat, "reply-thought");
-    let reasoning = |desk: &Desk| (shown(desk, "weighing it up"), shown(desk, "reply-thought"));
-    assert_eq!(reasoning(&desk), (false, true));
-    for on in [true, false] {
-        desk.set(settings, REASONING.0, REASONING.1);
-        assert_eq!(reasoning(&desk), (on, true));
-    }
+    assert!(shown(&desk, "weighing it up") && shown(&desk, "reply-thought"));
+    desk.press(settings, "settings/tab-general");
+    assert!(!desk.drawn(settings, "settings/show-reasoning-summaries"), "the retired switch is on no page");
     let process = activator.process(EnginePurpose::Interactive).unwrap().pid();
 
     let card = |part: &str| approval_part_key("conversation/approval", part);

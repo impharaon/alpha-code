@@ -407,8 +407,6 @@ pub struct ViewProps {
     pub anchor: TimelineAnchor,
     /// The rows in view: those of [`viewport`].
     pub timeline: Vec<TimelineItemView>,
-    /// Whether reasoning is among the rows.
-    pub show_reasoning_summaries: bool,
     pub execution: ExecutionView,
     pub queued: Vec<QueuedPromptView>,
     /// Where the chat goes on from when that is not its end.
@@ -453,7 +451,6 @@ impl ViewProps {
             total_rows: 0,
             anchor: TimelineAnchor::FollowTail,
             timeline: Vec::new(),
-            show_reasoning_summaries: false,
             execution: ExecutionView::Idle,
             queued: Vec::new(),
             checkpoint: None,

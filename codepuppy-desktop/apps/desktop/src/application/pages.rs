@@ -71,8 +71,8 @@ impl HostCore {
     /// What `place` shows under `settings`; `None` leaves it out of the window.
     pub(super) fn draw(&self, place: Place, drawing: &Drawing<'_>, settings: &SettingsSnapshot) -> Option<Node> {
         match place {
-            Place::Page => self.draw_page(drawing.state.summary.surface, drawing, settings),
-            Place::Rail => self.draw_page(Surface::Workspace, drawing, settings),
+            Place::Page => self.draw_page(drawing.state.summary.surface, drawing),
+            Place::Rail => self.draw_page(Surface::Workspace, drawing),
             Place::Sidebar => Some(sidebar_binding::view(drawing.sidebar)),
             Place::Account => Some(feature_account::menu::view(&self.account_menu(drawing.state, settings))),
             Place::Notices => {
@@ -96,12 +96,12 @@ impl HostCore {
     }
 
     /// The page `surface`.
-    fn draw_page(&self, surface: Surface, drawing: &Drawing<'_>, settings: &SettingsSnapshot) -> Option<Node> {
+    fn draw_page(&self, surface: Surface, drawing: &Drawing<'_>) -> Option<Node> {
         let Drawing { window, state, page, .. } = *drawing;
         Some(match surface {
             Surface::Conversation if state.misses_chat() => gone::view(),
             Surface::Conversation => {
-                let props = self.conversation_props(window, state, settings);
+                let props = self.conversation_props(window, state);
                 let is_home = props.session.is_none()
                     && props.total_rows == 0
                     && matches!(props.submission, SubmissionState::Idle | SubmissionState::Refused);

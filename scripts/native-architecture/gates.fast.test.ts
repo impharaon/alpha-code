@@ -1456,11 +1456,13 @@ test("G5: re-exported ports, private helpers, storage records, implementations a
   expect(collectG5Violations(asked, rules, moduleStandards)).toEqual([])
 })
 
-test.if(existsSync(join(realWorkspaceRoot, "Cargo.toml")))("G5: the real conversation page shows reasoning by the committed preference, and a literal in its place fails", () => {
+test.if(existsSync(join(realWorkspaceRoot, "Cargo.toml")))("G5: a switch of the settings the real conversation page would show by has to be the committed one", () => {
   const tree = realSources()
   expect(collectG5Violations(tree, rules, moduleStandards)).toEqual([])
-  const fixed = edit("apps/desktop/src/application/conversation.rs", "approval, preedit, show_reasoning)", "approval, preedit, false)")(tree)
-  expect(collectG5Violations(fixed, rules, moduleStandards).map(item => item.rule)).toEqual(["preference-bypass"])
+  const shown = edit("features/conversation/src/lib.rs", "    pub total_rows: usize,\n", "    pub total_rows: usize,\n    pub show_custom_agents: bool,\n")(tree)
+  const fixed = edit("apps/desktop/src/bindings/conversation.rs", "    props.preedit = preedit;\n", "    props.preedit = preedit;\n    props.show_custom_agents = false;\n")(shown)
+  for (const bypassed of [shown, fixed])
+    expect(collectG5Violations(bypassed, rules, moduleStandards).map(item => item.rule)).toEqual(["preference-bypass"])
   const decided = edit("apps/desktop/src/application/conversation/sending.rs", "self.come_back(send, SendNotice::EngineOffline)",
     "self.come_back(send, SendNotice::Blocked(SendBlockReason::Preflight(PreflightBlockReason::NotReady)))")(tree)
   expect(collectG5Violations(decided, rules, moduleStandards).map(item => item.rule)).toEqual(["application-policy"])

@@ -20,13 +20,12 @@ pub use capability::{
 };
 
 pub use document::{
-    RawUiJson, Sections, SettingsDocument, UiPayload, UnknownSections, decode_settings_document,
-    encode_settings_document, ui_revision,
+    RawUiJson, Sections, SettingsDocument, UiPayload, decode_settings_document, encode_settings_document, ui_revision,
 };
 pub use endpoints::{InvalidEndpoint, MAX_ENDPOINT_BYTES, apply_endpoint_patch, normalize_endpoint};
 pub use merge::rebase;
 pub use service::{SettingsReadError, SettingsService};
-pub use validate::{FONT_SIZE, InvalidSetting, MEMORY_MAX_ITEMS, checked_ui, decode_ui, normalize_ui, validate_ui};
+pub use validate::{FONT_SIZE, InvalidSetting, MEMORY_MAX_ITEMS, checked_ui, decode_ui, validate_ui};
 
 use codepuppy_contracts::primitives::{MutationFailure, RevisionToken};
 use codepuppy_contracts::settings::{

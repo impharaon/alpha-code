@@ -2903,19 +2903,6 @@ mod tests {
 
     // ── who answers ─────────────────────────────────────────────────────────────────────────
 
-    /// Settings of an earlier version, with permissions approved automatically.
-    fn approve_automatically(host: &DesktopHost) {
-        let current = host.settings_snapshot().ui;
-        let service = host.settings_service();
-        let on = |ui: &mut codepuppy_contracts::settings::CodePuppySettings| {
-            ui.permissions.auto_approve = true;
-            true
-        };
-        service.edit_ui(current.as_ref(), on).unwrap();
-        settle(host);
-        assert_eq!(host.settings_snapshot().ui.map(|ui| ui.value.permissions.auto_approve), Some(true));
-    }
-
     /// The requests the engine got an answer to, and those that wait for the user.
     fn answered_and_waiting(host: &DesktopHost, engine: &Engine) -> (Vec<(String, bool)>, Vec<String>) {
         let waiting = host.pending_approvals().iter().map(|card| card.request.to_string()).collect();
@@ -2925,9 +2912,8 @@ mod tests {
     /// What a chat may do without asking is its tier, which the engine goes by before it asks at all
     /// (EP-08): what reaches this host is the user's to answer.
     #[test]
-    fn what_an_earlier_version_approved_automatically_waits_for_the_user() {
-        let (host, engine, window) = chat("auto-approve");
-        approve_automatically(&host);
+    fn whatever_the_engine_asks_waits_for_the_user() {
+        let (host, engine, window) = chat("who-answers");
         call_tool(&host, 2, "call_cloud", "plugin:codepuppy-cloud:cloud_dispatch", ToolOrigin::Plugin);
         let asks: [(&str, &[&str], Option<&str>); 8] = [
             ("shell", &["cargo build"], None),
@@ -2947,7 +2933,5 @@ mod tests {
             settle(&host);
             engine.answers.lock().unwrap().clear();
         }
-        let kept = host.settings_snapshot().ui.map(|ui| ui.value.permissions.auto_approve);
-        assert_eq!(kept, Some(true), "the document stays as it was written");
     }
 }

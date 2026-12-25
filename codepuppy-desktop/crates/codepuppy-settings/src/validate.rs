@@ -1,6 +1,6 @@
-//! Strict `CodePuppySettings` rules, mirroring `decodeSettings` in
-//! `packages/ui-mac/src/main/settings-adapters.ts`. Lengths are counted in UTF-16 code units,
-//! as the reference counts `String.length`.
+//! `CodePuppySettings` rules. The value of a field is checked as `decodeSettings` in
+//! `packages/ui-mac/src/main/settings-adapters.ts` does; a field nobody knows is ignored (design §4.7).
+//! Lengths are counted in UTF-16 code units, as the reference counts `String.length`.
 
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
@@ -8,7 +8,7 @@ use std::ops::RangeInclusive;
 use codepuppy_contracts::session::PromptDelivery;
 use codepuppy_contracts::settings::{
     AppearanceSettings, CodePuppySettings, ColorScheme, GeneralSettings, MemorySettings, ModelSettings,
-    NotificationSettings, PermissionSettings, SoundSettings, TitlebarPosition,
+    NotificationSettings, SoundSettings,
 };
 use serde_json::{Map, Value};
 
@@ -16,32 +16,11 @@ pub const FONT_SIZE: RangeInclusive<u32> = 8..=72;
 /// `MEMORY_CONTEXT_MAX_ITEMS` caps the upper bound.
 pub const MEMORY_MAX_ITEMS: RangeInclusive<u32> = 1..=40;
 const MAX_MODEL_REF_UNITS: usize = 300;
-const MAX_FONT_UNITS: usize = 256;
 const MAX_KEYBINDS: usize = 1_000;
 const MAX_KEYBIND_UNITS: usize = 256;
 const MAX_SOUND_ID_UNITS: usize = 64;
 const MAX_BUNDLE_ID_UNITS: usize = 255;
 const UNSAFE_KEYS: [&str; 3] = ["__proto__", "prototype", "constructor"];
-
-const GROUPS: [&str; 8] =
-    ["general", "appearance", "keybinds", "permissions", "memory", "models", "notifications", "sounds"];
-const GENERAL_BOOLEANS: [&str; 12] = [
-    "autoSave",
-    "releaseNotes",
-    "showFileTree",
-    "showNavigation",
-    "showSearch",
-    "showStatus",
-    "showTerminal",
-    "showReasoningSummaries",
-    "shellToolPartsExpanded",
-    "editToolPartsExpanded",
-    "showSessionProgressBar",
-    "showCustomAgents",
-];
-/// Upstream layout flags the reference accepts but the native document does not carry.
-const GENERAL_LEGACY_FLAGS: [&str; 3] = ["newLayoutDesigns", "layoutTransitionEligible", "newInterfaceNoticeDismissed"];
-const GENERAL_OTHERS: [&str; 4] = ["followup", "openFilesWith", "mobileTitlebarPosition", "shouldDisplayTabsToast"];
 
 /// The first field that breaks a rule, named by its camelCase document path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -110,15 +89,6 @@ pub fn validate_ui(settings: &CodePuppySettings) -> Result<(), InvalidSetting> {
     if !FONT_SIZE.contains(&appearance.font_size) {
         return Err(invalid("appearance.fontSize"));
     }
-    for (font, field) in [
-        (&appearance.mono, "appearance.mono"),
-        (&appearance.sans, "appearance.sans"),
-        (&appearance.terminal, "appearance.terminal"),
-    ] {
-        if units(font) > MAX_FONT_UNITS {
-            return Err(invalid(field));
-        }
-    }
     if settings.keybinds.len() > MAX_KEYBINDS
         || !settings.keybinds.iter().all(|(key, binding)| keybind_key_ok(key) && keybind_binding_ok(binding))
     {
@@ -144,22 +114,14 @@ pub fn validate_ui(settings: &CodePuppySettings) -> Result<(), InvalidSetting> {
     Ok(())
 }
 
-/// Applies the values the domain pins regardless of input (#1476: the tabs promo stays off).
-pub fn normalize_ui(mut settings: CodePuppySettings) -> CodePuppySettings {
-    settings.general.should_display_tabs_toast = false;
-    settings
-}
-
-/// Normalizes then validates a candidate value.
+/// `settings`, when its values are valid.
 pub fn checked_ui(settings: CodePuppySettings) -> Result<CodePuppySettings, InvalidSetting> {
-    let settings = normalize_ui(settings);
     validate_ui(&settings)?;
     Ok(settings)
 }
 
 struct Fields<'a> {
     map: &'a Map<String, Value>,
-    group: &'static str,
 }
 
 impl<'a> Fields<'a> {
@@ -200,10 +162,6 @@ impl<'a> Fields<'a> {
             });
         whole.ok_or(invalid(field))
     }
-
-    fn allow_only(&self, allowed: &[&str]) -> Result<(), InvalidSetting> {
-        if self.map.keys().all(|key| allowed.contains(&key.as_str())) { Ok(()) } else { Err(invalid(self.group)) }
-    }
 }
 
 fn group<'a>(
@@ -212,75 +170,32 @@ fn group<'a>(
     empty: &'a Map<String, Value>,
 ) -> Result<Fields<'a>, InvalidSetting> {
     match root.get(key) {
-        None => Ok(Fields { map: empty, group: key }),
-        Some(Value::Object(map)) => Ok(Fields { map, group: key }),
+        None => Ok(Fields { map: empty }),
+        Some(Value::Object(map)) => Ok(Fields { map }),
         Some(_) => Err(invalid(key)),
     }
 }
 
 fn decode_general(fields: &Fields<'_>, defaults: &GeneralSettings) -> Result<GeneralSettings, InvalidSetting> {
-    let allowed: Vec<&str> =
-        GENERAL_BOOLEANS.iter().chain(&GENERAL_LEGACY_FLAGS).chain(&GENERAL_OTHERS).copied().collect();
-    fields.allow_only(&allowed)?;
-    for flag in GENERAL_LEGACY_FLAGS.iter().chain(["shouldDisplayTabsToast"].iter()) {
-        if fields.get(flag).is_some_and(|value| !value.is_boolean()) {
-            return Err(invalid("general"));
-        }
-    }
     let followup = match fields.get("followup") {
         None => defaults.followup,
         Some(Value::String(text)) if text == "queue" => PromptDelivery::Queue,
         Some(Value::String(text)) if text == "steer" => PromptDelivery::Steer,
         Some(_) => return Err(invalid("general.followup")),
     };
-    let mobile_titlebar_position = match fields.get("mobileTitlebarPosition") {
-        None => defaults.mobile_titlebar_position,
-        Some(Value::String(text)) if text == "top" => TitlebarPosition::Top,
-        Some(Value::String(text)) if text == "bottom" => TitlebarPosition::Bottom,
-        Some(_) => return Err(invalid("general.mobileTitlebarPosition")),
-    };
     Ok(GeneralSettings {
-        auto_save: fields.boolean("autoSave", defaults.auto_save, "general.autoSave")?,
         release_notes: fields.boolean("releaseNotes", defaults.release_notes, "general.releaseNotes")?,
         followup,
-        show_file_tree: fields.boolean("showFileTree", defaults.show_file_tree, "general.showFileTree")?,
-        show_navigation: fields.boolean("showNavigation", defaults.show_navigation, "general.showNavigation")?,
-        show_search: fields.boolean("showSearch", defaults.show_search, "general.showSearch")?,
-        show_status: fields.boolean("showStatus", defaults.show_status, "general.showStatus")?,
-        show_terminal: fields.boolean("showTerminal", defaults.show_terminal, "general.showTerminal")?,
-        show_reasoning_summaries: fields.boolean(
-            "showReasoningSummaries",
-            defaults.show_reasoning_summaries,
-            "general.showReasoningSummaries",
-        )?,
-        shell_tool_parts_expanded: fields.boolean(
-            "shellToolPartsExpanded",
-            defaults.shell_tool_parts_expanded,
-            "general.shellToolPartsExpanded",
-        )?,
-        edit_tool_parts_expanded: fields.boolean(
-            "editToolPartsExpanded",
-            defaults.edit_tool_parts_expanded,
-            "general.editToolPartsExpanded",
-        )?,
-        show_session_progress_bar: fields.boolean(
-            "showSessionProgressBar",
-            defaults.show_session_progress_bar,
-            "general.showSessionProgressBar",
-        )?,
         show_custom_agents: fields.boolean(
             "showCustomAgents",
             defaults.show_custom_agents,
             "general.showCustomAgents",
         )?,
         open_files_with: fields.string("openFilesWith", &defaults.open_files_with, "general.openFilesWith")?,
-        mobile_titlebar_position,
-        should_display_tabs_toast: false,
     })
 }
 
 fn decode_appearance(fields: &Fields<'_>, defaults: &AppearanceSettings) -> Result<AppearanceSettings, InvalidSetting> {
-    fields.allow_only(&["fontSize", "mono", "sans", "terminal", "colorScheme"])?;
     let color_scheme = match fields.get("colorScheme") {
         None => defaults.color_scheme,
         Some(Value::String(text)) if text == "system" => ColorScheme::System,
@@ -290,9 +205,6 @@ fn decode_appearance(fields: &Fields<'_>, defaults: &AppearanceSettings) -> Resu
     };
     Ok(AppearanceSettings {
         font_size: fields.integer("fontSize", defaults.font_size, "appearance.fontSize")?,
-        mono: fields.string("mono", &defaults.mono, "appearance.mono")?,
-        sans: fields.string("sans", &defaults.sans, "appearance.sans")?,
-        terminal: fields.string("terminal", &defaults.terminal, "appearance.terminal")?,
         color_scheme,
     })
 }
@@ -309,7 +221,6 @@ fn decode_keybinds(fields: &Fields<'_>) -> Result<BTreeMap<String, String>, Inva
 }
 
 fn decode_sounds(fields: &Fields<'_>, defaults: &SoundSettings) -> Result<SoundSettings, InvalidSetting> {
-    fields.allow_only(&["agentEnabled", "agent", "permissionsEnabled", "permissions", "errorsEnabled", "errors"])?;
     Ok(SoundSettings {
         agent_enabled: fields.boolean("agentEnabled", defaults.agent_enabled, "sounds.agentEnabled")?,
         agent: fields.string("agent", &defaults.agent, "sounds.agent")?,
@@ -325,37 +236,22 @@ fn decode_sounds(fields: &Fields<'_>, defaults: &SoundSettings) -> Result<SoundS
 }
 
 /// Decodes a stored `ui` section: missing groups and fields take their defaults, every
-/// present value must have the right type and range, unknown keys are refused.
+/// present value must have the right type and range, a field nobody knows is ignored.
 pub fn decode_ui(value: &Value) -> Result<CodePuppySettings, InvalidSetting> {
     let Value::Object(root) = value else { return Err(invalid("ui")) };
-    if !root.keys().all(|key| GROUPS.contains(&key.as_str())) {
-        return Err(invalid("ui"));
-    }
     let defaults = CodePuppySettings::default();
     let empty = Map::new();
     let general = decode_general(&group(root, "general", &empty)?, &defaults.general)?;
     let appearance = decode_appearance(&group(root, "appearance", &empty)?, &defaults.appearance)?;
     let keybinds = decode_keybinds(&group(root, "keybinds", &empty)?)?;
-    let permissions = group(root, "permissions", &empty)?;
-    permissions.allow_only(&["autoApprove"])?;
     let memory = group(root, "memory", &empty)?;
-    memory.allow_only(&["inject", "maxItems"])?;
     let models = group(root, "models", &empty)?;
-    models.allow_only(&["newChat"])?;
     let notifications = group(root, "notifications", &empty)?;
-    notifications.allow_only(&["agent", "permissions", "errors"])?;
     let sounds = decode_sounds(&group(root, "sounds", &empty)?, &defaults.sounds)?;
     let settings = CodePuppySettings {
         general,
         appearance,
         keybinds,
-        permissions: PermissionSettings {
-            auto_approve: permissions.boolean(
-                "autoApprove",
-                defaults.permissions.auto_approve,
-                "permissions.autoApprove",
-            )?,
-        },
         memory: MemorySettings {
             inject: memory.boolean("inject", defaults.memory.inject, "memory.inject")?,
             max_items: memory.integer("maxItems", defaults.memory.max_items, "memory.maxItems")?,
@@ -476,10 +372,9 @@ mod tests {
     #[test]
     fn every_group_of_a_stored_ui_is_checked() {
         let cases = [
-            (json!({ "general": { "autoSave": 1 } }), "general.autoSave"),
+            (json!({ "general": { "releaseNotes": 1 } }), "general.releaseNotes"),
             (json!({ "appearance": { "fontSize": 7 } }), "appearance.fontSize"),
             (json!({ "keybinds": { "": "cmd+k" } }), "keybinds"),
-            (json!({ "permissions": { "autoApprove": "yes" } }), "permissions.autoApprove"),
             (json!({ "memory": { "maxItems": 0 } }), "memory.maxItems"),
             (json!({ "memory": { "inject": "on" } }), "memory.inject"),
             (json!({ "models": { "newChat": "a/b/" } }), "models.newChat"),
@@ -492,10 +387,7 @@ mod tests {
     }
 
     #[test]
-    fn fonts_and_editor_ids_are_bounded() {
-        let mut font = valid();
-        font.appearance.mono = "f".repeat(257);
-        assert_eq!(field_of(font), Some("appearance.mono"));
+    fn editor_ids_are_bundle_ids() {
         for editor in ["com.microsoft.VSCode", "com.todesktop.230313mzl4w4u92", "dev.zed.Zed"] {
             let mut settings = valid();
             settings.general.open_files_with = editor.into();
@@ -509,24 +401,33 @@ mod tests {
     }
 
     #[test]
-    fn partial_sections_take_defaults_and_the_tabs_promo_is_pinned_off() {
-        let decoded = decode_ui(&json!({
-            "general": { "newLayoutDesigns": true, "showCustomAgents": true, "shouldDisplayTabsToast": true }
-        }))
-        .unwrap();
+    fn partial_sections_take_defaults() {
+        let decoded = decode_ui(&json!({ "general": { "showCustomAgents": true } })).unwrap();
         let mut expected = valid();
         expected.general.show_custom_agents = true;
         assert_eq!(decoded, expected);
-        assert!(!decoded.general.should_display_tabs_toast);
         assert_eq!(decode_ui(&json!({})).unwrap(), valid());
         assert_eq!(decode_ui(&json!({ "appearance": { "fontSize": 16.0 } })).unwrap().appearance.font_size, 16);
     }
 
+    /// Whatever its value is, and in every group.
     #[test]
-    fn stored_values_with_wrong_types_ranges_or_unknown_keys_are_refused() {
+    fn a_field_nobody_knows_is_ignored() {
+        for value in [
+            json!({ "secret": "must-not-become-a-setting", "permissions": { "autoApprove": "yes" } }),
+            json!({ "general": { "showSearch": "/Users/alice/secret", "newLayoutDesigns": "yes" } }),
+            json!({ "appearance": { "mono": 3, "theme": "dark" } }),
+            json!({ "memory": { "extra": true }, "models": { "extra": true } }),
+            json!({ "notifications": { "extra": true }, "sounds": { "extra": true } }),
+        ] {
+            assert_eq!(decode_ui(&value), Ok(valid()), "{value}");
+        }
+    }
+
+    #[test]
+    fn stored_values_with_wrong_types_or_ranges_are_refused() {
         let cases = [
             (json!([]), "ui"),
-            (json!({ "secret": "must-not-become-a-setting" }), "ui"),
             (json!({ "appearance": { "fontSize": "14" } }), "appearance.fontSize"),
             (json!({ "appearance": { "fontSize": 99 } }), "appearance.fontSize"),
             (json!({ "appearance": { "fontSize": 14.5 } }), "appearance.fontSize"),
@@ -534,15 +435,11 @@ mod tests {
             (json!({ "appearance": { "colorScheme": "sepia" } }), "appearance.colorScheme"),
             (json!({ "appearance": { "colorScheme": "Dark" } }), "appearance.colorScheme"),
             (json!({ "appearance": { "colorScheme": null } }), "appearance.colorScheme"),
-            (json!({ "appearance": { "theme": "dark" } }), "appearance"),
             (json!({ "memory": { "inject": true, "maxItems": 41 } }), "memory.maxItems"),
             (json!({ "memory": { "maxItems": null } }), "memory.maxItems"),
             (json!({ "models": { "newChat": "claude" } }), "models.newChat"),
-            (json!({ "models": { "newChat": "", "extra": true } }), "models"),
             (json!({ "general": { "followup": "later" } }), "general.followup"),
-            (json!({ "general": { "showSearch": "/Users/alice/secret" } }), "general.showSearch"),
-            (json!({ "general": { "mobileTitlebarPosition": "left" } }), "general.mobileTitlebarPosition"),
-            (json!({ "general": { "newLayoutDesigns": "yes" } }), "general"),
+            (json!({ "general": { "releaseNotes": "/Users/alice/secret" } }), "general.releaseNotes"),
             (json!({ "notifications": { "errors": "yes" } }), "notifications.errors"),
             (json!({ "sounds": { "agent": "Bad Id" } }), "sounds.agent"),
             (json!({ "keybinds": { "palette": 3 } }), "keybinds"),

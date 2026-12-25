@@ -111,7 +111,6 @@ fn two_windows_edit_disjoint_groups_on_every_section_and_every_edit_lands_once()
         "the reset drops listed commands only"
     );
     assert_eq!(ui.general.release_notes, !before.general.release_notes);
-    assert_eq!(ui.permissions, before.permissions, "no control of any page edits them (U-27)");
     assert_eq!(ui.memory.inject, !before.memory.inject);
     assert_eq!(ui.memory.max_items, before.memory.max_items + 1);
     assert_eq!(ui.notifications.agent, !before.notifications.agent);

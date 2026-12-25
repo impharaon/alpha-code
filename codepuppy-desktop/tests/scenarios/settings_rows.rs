@@ -405,6 +405,48 @@ fn a_change_makes_damaged_settings_anew_from_the_defaults_and_is_kept() {
     assert_eq!(kept, [damaged]);
 }
 
+/// The file the released client 0.3.10 stored (see `codepuppy-settings/testdata`). The window shows its size and its
+/// shortcut and says nothing of damage; the theme, which that client keeps elsewhere, is picked here. That save
+/// leaves out what this application does not know.
+#[test]
+fn the_settings_of_the_released_client_are_read_and_the_next_change_leaves_the_rest_out() {
+    const RELEASED: &[u8] = include_bytes!("../../crates/codepuppy-settings/testdata/released-0.3.10-settings.json");
+    let world = World::new("rows-released");
+    let layout = world.root.compose().layout;
+    let path = layout.path(LayoutKey::Settings).to_path_buf();
+    write(&path, RELEASED);
+    let host = start(&world, &Editors::of(&[]));
+    let mut rt = window(&host);
+    let mut expected = CodePuppySettings::default();
+    expected.appearance.font_size = 18;
+    expected.general.followup = PromptDelivery::Steer;
+    expected.memory.max_items = 8;
+    expected.keybinds.insert(String::from("session.new"), String::from("mod+shift+n"));
+    assert_eq!(settings(&host), expected);
+    for tab in SettingsSectionTab::ALL {
+        host.settings_action(id_of(&rt), SettingsAction::SelectSection(tab)).unwrap();
+        refresh(&mut rt);
+        assert_eq!((says(&rt, "settings/health"), element(&rt, "settings/repair").is_some()), (None, false), "{tab:?}");
+    }
+    host.settings_action(id_of(&rt), SettingsAction::SelectSection(SettingsSectionTab::General)).unwrap();
+    refresh(&mut rt);
+    assert_eq!(value(&rt, "settings/font-size"), "18");
+    assert_eq!(fs::read(&path).unwrap(), RELEASED, "nothing is written before something is changed");
+
+    host.settings_action(id_of(&rt), SettingsAction::SelectSection(SettingsSectionTab::Appearance)).unwrap();
+    refresh(&mut rt);
+    press(&mut rt, "settings/theme#1");
+    expected.appearance.color_scheme = ThemeChoice::Dark;
+    assert_eq!(settings(&host), expected);
+    let stored = fs::read_to_string(&path).unwrap();
+    for left_out in ["autoApprove", "mono", "showReasoningSummaries", "mobileTitlebarPosition"] {
+        assert!(!stored.contains(left_out), "{left_out}: {stored}");
+    }
+    assert!(!layout.path(LayoutKey::Backups).exists(), "there was nothing to put aside");
+    drop((rt, host));
+    assert_eq!(settings(&start(&world, &Editors::of(&[]))), expected);
+}
+
 /// Settings that are not read say so and are read again on request. The language, which is no part of them, can
 /// be picked meanwhile.
 #[test]

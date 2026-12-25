@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 
 use codepuppy_contracts::session::PromptDelivery;
-use codepuppy_contracts::settings::{CodePuppySettings, EndpointOverridesV1, TitlebarPosition};
+use codepuppy_contracts::settings::{CodePuppySettings, EndpointOverridesV1};
 use codepuppy_ui::components::{
     Banner, Button, Component, IconButton, InlineNotice, Mark, NumberStepper, Segmented, Select, SettingRow,
     ShortcutField, Status, StatusMark, Switch,
@@ -24,7 +24,6 @@ const FOLDER_RULE_HINT: &str = "settings/folder-rule-hint";
 
 fn settings() -> CodePuppySettings {
     let mut ui = CodePuppySettings::default();
-    ui.appearance.mono = String::from("JetBrains Mono");
     ui.general.open_files_with = String::from("com.example.editor");
     ui.models.new_chat = String::from("gone-byok/old");
     ui.keybinds = BTreeMap::from([
@@ -39,33 +38,12 @@ fn settings() -> CodePuppySettings {
 /// edit that writes a sibling field shows up against one of the two.
 fn inverted() -> CodePuppySettings {
     let mut ui = settings();
-    let general = &mut ui.general;
-    for on in [
-        &mut general.auto_save,
-        &mut general.release_notes,
-        &mut general.show_file_tree,
-        &mut general.show_navigation,
-        &mut general.show_search,
-        &mut general.show_status,
-        &mut general.show_terminal,
-        &mut general.show_reasoning_summaries,
-        &mut general.shell_tool_parts_expanded,
-        &mut general.edit_tool_parts_expanded,
-        &mut general.show_session_progress_bar,
-        &mut general.show_custom_agents,
-        &mut general.should_display_tabs_toast,
-    ] {
-        *on = !*on;
-    }
+    ui.general.release_notes = !ui.general.release_notes;
+    ui.general.show_custom_agents = !ui.general.show_custom_agents;
     ui.general.followup = PromptDelivery::Steer;
-    ui.general.mobile_titlebar_position = TitlebarPosition::Bottom;
     ui.general.open_files_with = String::from("org.other.editor");
     ui.appearance.font_size = 20;
-    ui.appearance.mono = String::new();
-    ui.appearance.sans = String::from("Inter");
-    ui.appearance.terminal = String::from("Menlo");
     ui.keybinds = BTreeMap::from([(String::from("mode.chat"), String::from("mod+shift+1"))]);
-    ui.permissions.auto_approve = !ui.permissions.auto_approve;
     ui.memory.inject = !ui.memory.inject;
     ui.memory.max_items = 30;
     ui.models.new_chat = String::new();
@@ -144,27 +122,11 @@ fn changed_fields(a: &CodePuppySettings, b: &CodePuppySettings) -> Vec<&'static 
         )+};
     }
     diff!(
-        general.auto_save,
         general.release_notes,
         general.followup,
-        general.show_file_tree,
-        general.show_navigation,
-        general.show_search,
-        general.show_status,
-        general.show_terminal,
-        general.show_reasoning_summaries,
-        general.shell_tool_parts_expanded,
-        general.edit_tool_parts_expanded,
-        general.show_session_progress_bar,
         general.show_custom_agents,
         general.open_files_with,
-        general.mobile_titlebar_position,
-        general.should_display_tabs_toast,
         appearance.font_size,
-        appearance.mono,
-        appearance.sans,
-        appearance.terminal,
-        permissions.auto_approve,
         memory.inject,
         memory.max_items,
         models.new_chat,
@@ -357,7 +319,7 @@ fn every_enabled_control_dispatches_an_action_that_edits_only_its_own_field() {
                 continue;
             }
             let action = action.unwrap_or_else(|| panic!("{tab:?}: {intent:?} does nothing"));
-            assert_eq!(changed_fields(&settings(), &inverted()).len(), 34, "the inverted fixture differs everywhere");
+            assert_eq!(changed_fields(&settings(), &inverted()).len(), 18, "the inverted fixture differs everywhere");
             for before in [props.settings.clone().unwrap(), inverted()] {
                 let mut after = before.clone();
                 let edited = action.edit_ui(&mut after);
@@ -1114,15 +1076,12 @@ fn a_section_that_is_not_shown_is_neither_drawn_nor_read_nor_reached_by_keyboard
 /// What a chat may do without asking is its own tier; the switch that approved everything is gone (U-27).
 #[test]
 fn the_permissions_section_has_no_switch_that_approves_everything() {
-    let mut props = props(SettingsSectionTab::Tools);
-    for on in [false, true] {
-        props.settings.as_mut().unwrap().permissions.auto_approve = on;
-        let mut found = Vec::new();
-        intents(&view(&props), &mut found);
-        let switches = found.iter().filter(|(intent, _)| *intent == UiIntent::Command("settings.auto-approve"));
-        assert_eq!(switches.count(), 0);
-        assert_eq!(intent_action(&props, UiIntent::Command("settings.auto-approve")), None);
-    }
+    let props = props(SettingsSectionTab::Tools);
+    let mut found = Vec::new();
+    intents(&view(&props), &mut found);
+    let switches = found.iter().filter(|(intent, _)| *intent == UiIntent::Command("settings.auto-approve"));
+    assert_eq!(switches.count(), 0);
+    assert_eq!(intent_action(&props, UiIntent::Command("settings.auto-approve")), None);
 }
 
 #[test]

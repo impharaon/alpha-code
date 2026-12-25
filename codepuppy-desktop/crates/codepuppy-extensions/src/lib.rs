@@ -13,6 +13,8 @@
 //! * [`conversion`]: an external file made a package, and what must hold of any converted one (T08).
 //! * [`settings`]: what a package lets the user set, and what of the typed fits it.
 //! * [`process`]: what a connector is started as on this computer.
+//! * [`container`]: a connector that is a container image, as Docker is asked for it.
+//! * [`local_app`]: what a connector that works in an application of this computer finds of it.
 //! * [`host_code`]: the source a host-code consent is bound to and the runtime tree it loads from.
 //! * [`skill_consent`]: the user's consent to the exact content of a connector's skill.
 //! * [`supervisor`]: host-code crash quarantine and the sleep/wake grace window.
@@ -27,12 +29,14 @@ pub mod archive;
 pub mod catalog;
 pub mod catalog_trust;
 pub mod connection;
+pub mod container;
 pub mod conversion;
 pub mod decoder;
 pub mod definition;
 pub mod encoding;
 pub mod governance;
 pub mod host_code;
+pub mod local_app;
 pub mod package_validator;
 pub mod probe;
 pub mod process;

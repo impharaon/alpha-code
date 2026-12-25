@@ -22,8 +22,8 @@ pub const DEFAULT_RESPONSE_CAP: usize = 64 * 1024 * 1024;
 /// Largest request body `curl` receives inline in its stdin configuration; a larger one travels in a
 /// [`BodyFile`].
 const CURL_INLINE_BODY_MAX: usize = 4 * 1024 * 1024;
-/// Largest response head the loopback client parses.
-const MAX_HEAD_BYTES: usize = 64 * 1024;
+/// Largest response head a client of this computer's own services parses.
+pub(crate) const MAX_HEAD_BYTES: usize = 64 * 1024;
 
 /// Request method.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -394,14 +394,25 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 /// A response's status line and headers, and where its body starts.
-struct ResponseHead {
-    status: u16,
+pub(crate) struct ResponseHead {
+    pub status: u16,
     headers: Vec<(String, String)>,
-    body_start: usize,
+    pub body_start: usize,
+}
+
+impl ResponseHead {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value.as_str())
+    }
+
+    /// Its body comes in parts, and nobody knows how long it is before the last of them.
+    pub fn is_in_parts(&self) -> bool {
+        self.header("transfer-encoding").is_some_and(|value| value.eq_ignore_ascii_case("chunked"))
+    }
 }
 
 /// Parses one response head: status and headers. `None` when the head is not complete yet.
-fn parse_head(bytes: &[u8]) -> Result<Option<ResponseHead>, TransportFailure> {
+pub(crate) fn parse_head(bytes: &[u8]) -> Result<Option<ResponseHead>, TransportFailure> {
     let Some(end) = find(bytes, b"\r\n\r\n") else {
         return if bytes.len() > MAX_HEAD_BYTES { Err(TransportFailure::TlsOrProtocol) } else { Ok(None) };
     };
@@ -428,19 +439,18 @@ fn parse_head(bytes: &[u8]) -> Result<Option<ResponseHead>, TransportFailure> {
 
 /// Parses a whole response once its body is complete. `at_eof` accepts a body delimited by the
 /// connection close. `None` while more bytes are needed.
-fn parse_response(bytes: &[u8], at_eof: bool) -> Result<Option<HttpResponse>, TransportFailure> {
-    let Some(ResponseHead { status, headers, body_start }) = parse_head(bytes)? else {
+pub(crate) fn parse_response(bytes: &[u8], at_eof: bool) -> Result<Option<HttpResponse>, TransportFailure> {
+    let Some(head) = parse_head(bytes)? else {
         return if at_eof { Err(TransportFailure::ConnectionLost) } else { Ok(None) };
     };
-    let rest = &bytes[body_start..];
-    let header = |name: &str| headers.iter().find(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str());
-    let body = if header("transfer-encoding").is_some_and(|value| value.eq_ignore_ascii_case("chunked")) {
+    let (status, rest) = (head.status, &bytes[head.body_start..]);
+    let body = if head.is_in_parts() {
         match decode_chunked(rest)? {
             Some(body) => body,
             None if at_eof => return Err(TransportFailure::ConnectionLost),
             None => return Ok(None),
         }
-    } else if let Some(length) = header("content-length") {
+    } else if let Some(length) = head.header("content-length") {
         let length: usize = length.parse().map_err(|_| TransportFailure::TlsOrProtocol)?;
         if rest.len() < length {
             return if at_eof { Err(TransportFailure::ConnectionLost) } else { Ok(None) };
@@ -453,7 +463,7 @@ fn parse_response(bytes: &[u8], at_eof: bool) -> Result<Option<HttpResponse>, Tr
     } else {
         return Ok(None);
     };
-    Ok(Some(HttpResponse { status, headers, body }))
+    Ok(Some(HttpResponse { status, headers: head.headers, body }))
 }
 
 /// Decodes a chunked body; `None` while incomplete.

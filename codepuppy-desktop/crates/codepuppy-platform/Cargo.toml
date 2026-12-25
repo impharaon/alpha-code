@@ -34,7 +34,8 @@ name = "native_web_views"
 path = "../../tests/integration/native_web_views.rs"
 harness = false
 
-# The lints of the workspace, but for `unsafe_code`: `web_surface::webkit` alone may call the system's web view.
+# The lints of the workspace, but for `unsafe_code`: `web_surface::webkit` alone may call the system's web view, and
+# `running_programs::libproc` ask it for what runs.
 [lints.rust]
 unsafe_code = "deny"
 

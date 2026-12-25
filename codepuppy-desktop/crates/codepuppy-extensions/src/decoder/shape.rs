@@ -850,7 +850,7 @@ fn container_entry<'a>(entry: &'a Object, container: &'a Value, command: &[Value
     if !keys(container, &["image"])? {
         return Ok(false);
     }
-    let Some(image) = string(container.get("image")).filter(|image| pinned_image(image)) else { return Ok(false) };
+    let Some(image) = string(container.get("image")).filter(|image| pinned_image(image).is_some()) else { return Ok(false) };
     let host_only =
         ["loopbackPorts", "appEndpoints", "setup", "cwd", "floatingVersion", "forwardEnvironment", "officialRecipe"];
     Ok(is_literal(command.first(), "docker")
@@ -863,14 +863,15 @@ fn container_entry<'a>(entry: &'a Object, container: &'a Value, command: &[Value
         && host_only.iter().all(|field| !entry.contains_key(*field)))
 }
 
-/// An OCI image reference with a `sha256` digest (the distribution reference grammar).
-fn pinned_image(reference: &str) -> bool {
+/// The registry, the name and the digest of an OCI image reference with a `sha256` digest (the distribution
+/// reference grammar).
+pub(crate) fn pinned_image(reference: &str) -> Option<(&str, &str, &str)> {
     if units(reference) > 512 {
-        return false;
+        return None;
     }
-    let Some((name, pinned)) = reference.split_once('@') else { return false };
+    let (name, pinned) = reference.split_once('@')?;
     if !digest(Some(&Value::String(pinned.to_owned()))) {
-        return false;
+        return None;
     }
     let word = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
     let name = match name.rsplit_once(':') {
@@ -884,7 +885,9 @@ fn pinned_image(reference: &str) -> bool {
     };
     let registry = name.split_once('/').filter(|(first, _)| first.contains(['.', ':']) || *first == "localhost");
     let (registry, path) = registry.map_or(("docker.io", name), |(registry, path)| (registry, path));
-    registry.len() + path.len() <= 255 && path.split('/').all(image_component) && image_registry(registry)
+    let is_one =
+        registry.len() + path.len() <= 255 && path.split('/').all(image_component) && image_registry(registry);
+    is_one.then_some((registry, path, pinned))
 }
 
 /// `[a-z0-9]+` runs joined by `.`, `_`, `__` or dashes.

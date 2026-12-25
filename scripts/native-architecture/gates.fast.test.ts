@@ -32,6 +32,7 @@ import "../native-package/benchmarks.cases"
 import "../native-package/builds.cases"
 import "../native-package/prove-candidates.cases"
 import "../native-package/verify-cases.cases"
+import "../native-package/services.cases"
 import {
   analyzeModule,
   analyzePort,

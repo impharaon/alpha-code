@@ -360,8 +360,8 @@ impl HostCore {
 
     /// Follows the engine without waiting: the milestones it reached join the timeline, prompts it
     /// became ready for go out, a new generation is taken over with what it registered, what it
-    /// reported is applied, and what is idle for long enough is stopped. Returns whether anything
-    /// shown changed.
+    /// reported is applied, what is idle for long enough is stopped and what runs earlier code of the packages
+    /// makes room for the next. Returns whether anything shown changed.
     pub(super) fn follow_engine(&mut self) -> bool {
         let before = (self.kernel.generation, self.windows.changes());
         let Some(engine) = self.server.engine.clone() else {
@@ -369,6 +369,9 @@ impl HostCore {
             return (self.kernel.generation, self.windows.changes()) != before;
         };
         engine.registry().tick();
+        if engine.end_with_earlier_code() {
+            self.start_next_engine();
+        }
         for (milestone, at) in self.kernel.diagnostics.milestones() {
             // One the timeline has already stays as it is.
             self.kernel.timeline.mark(milestone, at, None).ok();
@@ -2578,6 +2581,8 @@ mod tests {
         ask_to_write_from(&host, &engine, ("ses_1", &here), "per_1", &sound);
         settle(&host);
         assert_eq!(waits(&host), ["per_gone", "per_1"]);
+        // The engine heard of the project itself as the window went there.
+        engine.opened.lock().unwrap().clear();
         let answers = silence(&host, &[&gone]);
         host.run_command(other, Command::ApprovalAllowAlways).unwrap();
         host.poll_background();

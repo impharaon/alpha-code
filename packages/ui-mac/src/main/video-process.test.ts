@@ -2,8 +2,8 @@ import { afterAll, expect, test } from "bun:test"
 import { mkdtemp, readFile, readdir, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
-import { runComponent } from "../../resources/video-mcp/process"
-import { mediaFailure } from "../../resources/video-mcp/runtime"
+import { runComponent } from "../../../ext/resources/video-mcp/process"
+import { mediaFailure } from "../../../ext/resources/video-mcp/runtime"
 
 const root = await mkdtemp(path.join(tmpdir(), "video-process-"))
 afterAll(() => rm(root, { recursive: true, force: true }))

@@ -1295,6 +1295,7 @@ mod tests {
                     credential_stores: Vec::new(),
                     loopback_egress_proxy_port: None,
                     unix_sockets: Vec::new(),
+                    office_sockets: None,
                 };
                 let fence = compile_seatbelt_profile(&spec);
                 let fence = fence.map_err(|_| PtyError::Spawn(io::ErrorKind::InvalidInput))?;

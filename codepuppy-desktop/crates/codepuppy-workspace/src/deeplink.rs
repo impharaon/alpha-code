@@ -17,7 +17,9 @@
 
 use std::collections::VecDeque;
 
-use codepuppy_contracts::entities::{AutomationId, AutomationRunId, IdError, PackageId, SessionId, WindowId};
+use codepuppy_contracts::entities::{
+    AutomationId, AutomationRunId, CanonicalDirectory, IdError, PackageId, SessionId, WindowId,
+};
 use codepuppy_contracts::primitives::Redacted;
 use serde::Deserialize;
 use serde::de::IntoDeserializer;
@@ -269,6 +271,12 @@ impl<'a, P: Copy + PartialEq + Deserialize<'a>> Query<'a, P> {
     }
 }
 
+/// The link to the chat `session` in `folder`, or in the folder of the window it lands in.
+pub fn link_to_chat(session: &SessionId, folder: Option<&CanonicalDirectory>) -> String {
+    let folder = folder.map(|folder| format!("directory={}&", percent_encode(folder.as_str()))).unwrap_or_default();
+    format!("{SCHEME}://chat?{folder}session={}", percent_encode(session.as_str()))
+}
+
 /// Parses one link into its route.
 pub fn parse_deep_link(link: &str) -> Result<DeepLinkRoute, DeepLinkError> {
     if link.len() > MAX_DEEP_LINK_BYTES {
@@ -420,6 +428,18 @@ mod tests {
         let link = link_to_run(&automation, &run);
         let route = DeepLinkRoute::OpenAutomations { automation_id: Some(automation), run_id: Some(run) };
         assert_eq!(parse_deep_link(&link).unwrap(), route, "{link}");
+    }
+
+    #[test]
+    fn the_link_to_a_chat_leads_to_it_in_its_folder() {
+        let session = SessionId::new("ses_1").unwrap();
+        let folder = CanonicalDirectory::new("/Users/me/日报 & 100%").unwrap();
+        for folder in [Some(folder), None] {
+            let link = link_to_chat(&session, folder.as_ref());
+            let directory = folder.map(|folder| folder.as_str().to_owned());
+            let route = DeepLinkRoute::OpenChat { directory, session_id: Some(session.clone()), prompt: None };
+            assert_eq!(parse_deep_link(&link).unwrap(), route, "{link}");
+        }
     }
 
     #[test]

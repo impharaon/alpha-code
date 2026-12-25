@@ -1814,16 +1814,16 @@ export const T24_MUTATIONS: Mutation[] = [
   {
     name: "a missing feature is given a native level",
     change: (manifest) => {
-      entryOf(manifest.systemCallbacks, "cli-installer").evidenceLevel = "④"
+      entryOf(manifest.systemCallbacks, "feedback-report").evidenceLevel = "④"
     },
-    expects: "system callback cli-installer has no native counterpart and claims more than a gap at ②",
+    expects: "system callback feedback-report has no native counterpart and claims more than a gap at ②",
   },
   {
     name: "a missing feature is there after all",
     change: (manifest) => {
-      entryOf(manifest.systemCallbacks, "cli-installer").absentInNative!.push("launch_config")
+      entryOf(manifest.systemCallbacks, "feedback-report").absentInNative!.push("launch_config")
     },
-    expects: "system callback cli-installer says the native desktop has no `launch_config`, and",
+    expects: "system callback feedback-report says the native desktop has no `launch_config`, and",
   },
   ...UPSTREAM_GROUPS.map((id) => ({
     name: `upstream group ${id} is deleted`,

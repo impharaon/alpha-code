@@ -16,7 +16,9 @@ pub mod log_files;
 pub mod logs;
 mod new_file;
 pub mod notifications;
+pub mod relaunch;
 pub mod scheduled_wake;
+pub mod sound_player;
 pub mod sounds;
 pub mod version;
 

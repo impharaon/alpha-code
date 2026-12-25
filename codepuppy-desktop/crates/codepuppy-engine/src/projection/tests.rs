@@ -167,12 +167,97 @@ fn an_unreadable_user_config_is_not_mistaken_for_a_missing_one() {
     assert_eq!(fresh.writes.get(), 0, "an unreadable config never becomes `{{}}`");
 }
 
+/// What the application puts below and above the configuration of the user.
+fn layers(below: &Value, above: &Value) -> ConfigLayers {
+    let object = |layer: &Value| layer.as_object().unwrap().clone();
+    ConfigLayers { below: object(below), above: object(above) }
+}
+
+/// What the engine reads of the last-good document.
+fn read(store: &Memory) -> Value {
+    parse_jsonc(store.last_good.borrow().as_ref().unwrap()).unwrap()
+}
+
 #[test]
-fn the_projection_carries_the_overlay() {
-    let store = Memory::user(r#"{ "share": "on" }"#);
-    let overlay = json!({ "providers": { "platform": { "name": "Platform" } } });
-    project_user_engine_config(&store, overlay.as_object());
-    assert_eq!(store.stored().unwrap(), json!({ "share": "on", "providers": { "platform": { "name": "Platform" } } }));
+fn what_was_decided_on_a_page_counts_over_the_file_of_the_user_and_that_over_what_the_application_brings() {
+    let user = r#"{
+        "share": "on",
+        "agents": { "build": { "system": "from the file", "steps": 9 } },
+        "commands": { "review": { "template": "mine" }, "init": null },
+    }"#;
+    let below = json!({
+        "skills": ["/factory"],
+        "commands": { "init": { "template": "ours" }, "review": { "template": "ours", "subagent": true } },
+    });
+    let above = json!({
+        "agents": { "build": { "system": "from the page" } },
+        "commands": { "review": { "template": "from the page" } },
+    });
+    let store = Memory::user(user);
+    project_user_engine_config(&store, Some(&layers(&below, &json!({}))));
+    let of_the_file = json!({
+        "share": "on",
+        "skills": ["/factory"],
+        "agents": { "build": { "system": "from the file", "steps": 9 } },
+        // The whole of the user's own command: theirs is no work of another agent.
+        "commands": { "init": { "template": "ours" }, "review": { "template": "mine" } },
+    });
+    assert_eq!(read(&store), of_the_file);
+    project_user_engine_config(&store, Some(&layers(&below, &above)));
+    let mut on_the_page = of_the_file;
+    on_the_page["agents"]["build"]["system"] = json!("from the page");
+    on_the_page["commands"]["review"]["template"] = json!("from the page");
+    assert_eq!(read(&store), on_the_page);
+    // Without one of the user, the text of the page takes the place of ours and leaves the rest.
+    let store = Memory::user("{}");
+    project_user_engine_config(&store, Some(&layers(&below, &above)));
+    assert_eq!(read(&store)["commands"]["review"], json!({ "template": "from the page", "subagent": true }));
+}
+
+#[test]
+fn what_was_decided_on_a_page_counts_also_when_the_file_of_the_user_cannot_be_read() {
+    let page = |text: &str| {
+        layers(&json!({ "skills": ["/factory"] }), &json!({ "commands": { "init": { "template": text } } }))
+    };
+    let says = |text: &str| json!({ "skills": ["/factory"], "commands": { "init": { "template": text } } });
+    let is_kept = |report: &ProjectionReport, state: LastGoodState| {
+        let ProjectionOutcome::KeptLastGood { last_good, .. } = &report.outcome else { panic!("{report:?}") };
+        assert_eq!(*last_good, state);
+    };
+    // From the first start on.
+    let mut store = Memory::user("{ \"agents\": ");
+    is_kept(&project_user_engine_config(&store, Some(&page("one"))), LastGoodState::Absent);
+    assert_eq!(read(&store), says("one"));
+
+    // The user's part stays what it was, whatever was above it, and with it what the engine fills in itself.
+    let users = r#"{ "model": "p/m", "commands": { "init": { "template": "{env:HOME}{file:/k}" } } }"#;
+    store.user = Ok(RawReadOutcome::Bytes(users.as_bytes().to_vec()));
+    assert_eq!(project_user_engine_config(&store, Some(&page("two"))).outcome, ProjectionOutcome::Written);
+    let first_line = String::from_utf8(store.last_good.borrow().clone().unwrap()).unwrap();
+    assert!(!first_line.contains("{env:") && !first_line.contains("{file:"), "{first_line}");
+    for broken in [Ok(RawReadOutcome::Bytes(b"[1".to_vec())), Err(StorageFailure::PermissionDenied)] {
+        store.user = broken;
+        for text in ["three", "four"] {
+            is_kept(&project_user_engine_config(&store, Some(&page(text))), LastGoodState::Present);
+            let mut expected = says(text);
+            expected["model"] = json!("p/m");
+            assert_eq!(read(&store), expected);
+        }
+        project_user_engine_config(&store, Some(&layers(&json!({}), &json!({}))));
+        assert_eq!(read(&store), serde_json::from_str::<Value>(users).unwrap());
+    }
+    // A document without layers is the user's as a whole, and one nobody can read is nobody's.
+    let store = Memory::user("[1").seeded(br#"{ "model": "p/m" }"#);
+    project_user_engine_config(&store, Some(&page("five")));
+    assert_eq!(read(&store)["model"], "p/m");
+    let store = Memory::user("[1").seeded(b"PRIOR");
+    project_user_engine_config(&store, Some(&page("six")));
+    assert_eq!(read(&store), says("six"));
+
+    let mut store = Memory::user("[1");
+    store.write_fails = true;
+    let report = project_user_engine_config(&store, Some(&page("seven")));
+    assert_eq!(report.outcome, ProjectionOutcome::WriteFailed(MutationFailure::definite(StorageFailure::StorageFull)));
 }
 
 #[test]

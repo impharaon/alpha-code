@@ -82,6 +82,7 @@ use codepuppy_platform::{
 };
 use codepuppy_preview::{PreviewBody, PreviewStatus};
 use codepuppy_session::timeline::{EventSeq, ExecutionStatus, HistoryExecution, HistorySnapshot};
+use codepuppy_settings::runtimes::{self, RuntimeId};
 use codepuppy_storage::{CredentialSealer, UnavailableSealer};
 use codepuppy_ui::host::{Key, Mods, Runtime};
 use codepuppy_workspace::{ClearLevel, ClearPhase, WorkspaceFsPorts};
@@ -1267,6 +1268,11 @@ fn a_prompt_starts_the_real_engine_process_once_and_the_end_of_the_host_ends_it(
     assert_eq!(served(&format!("POST /api/session/{}/prompt", session.as_str())), 1, "{output:?}");
     assert_eq!(served("GET /api/event"), 1, "{output:?}");
     assert!(served("GET /api/info") >= 1, "{output:?}");
+    // This installation pins none of the large parts, and the page says so.
+    host.look_at_runtimes().unwrap();
+    host.flush_background();
+    let parts: Vec<_> = host.runtimes().into_iter().map(|part| (part.id, part.state)).collect();
+    assert_eq!(parts, RuntimeId::ALL.map(|id| (id, runtimes::RuntimeState::Unsupported)));
     let diagnostics = host.runtime_diagnostics();
     assert_eq!(diagnostics.unintended_activations(), 0);
     assert_eq!((diagnostics.frame().sync_network(), diagnostics.frame().blocking_io()), (0, 0));
@@ -1357,8 +1363,15 @@ fn asking_engine(questions: &Value) -> String {
     let script = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(fixture)).unwrap();
     let ready = r#"port.postMessage({ type: "ready", prewarmOutcome: "ready", prewarmMs: 1 })"#;
     assert_eq!(script.matches(ready).count(), 1);
+    // What it hears while an answer is on its way is no answer.
+    let hears = "const round = waiting[0]";
+    assert_eq!(script.matches(hears).count(), 1);
+    let script = script.replace(hears, &format!(r#"if (message.type?.endsWith(".progress")) return; {hears}"#));
     let asks = format!(
         r#"const asked = {questions}
+        for (const message of asked) if ("sidecarGeneration" in message) {{
+          message.sidecarGeneration = String(started.bootstrap.sidecarGeneration)
+        }}
         const answers = Promise.withResolvers()
         waiting.push({{ left: asked.length, received: [], answers }})
         asked.forEach((message) => port.postMessage(message))
@@ -1388,7 +1401,18 @@ fn a_starting_engine_is_answered_from_what_production_holds() {
         body["id"] = json!(id);
         body
     };
-    let ensure = |id: u32, file: &str| of("codepuppy.pinned-file.ensure", id, json!({ "fileId": file }));
+    // The engine puts its own generation there.
+    let ensure = |id: u32, file: &str| {
+        of("codepuppy.pinned-file.ensure", id, json!({ "fileId": file, "sidecarGeneration": "" }))
+    };
+    let launch = |id: u32, operation: &str| {
+        let identity = json!({ "directory": folder, "server": "nobody", "attempt": "attempt-1" });
+        let request = match operation {
+            "resolve-assets" => json!({ "operation": operation }),
+            _ => json!({ "operation": operation, "identity": identity }),
+        };
+        of("codepuppy.connector-launch.request", id, json!({ "request": request, "sidecarGeneration": "" }))
+    };
     let questions = json!([
         of("project-config-view", 1, json!({ "directory": folder })),
         of("write-probe", 2, json!({ "directory": workspace, "targetPath": inside })),
@@ -1412,6 +1436,9 @@ fn a_starting_engine_is_answered_from_what_production_holds() {
             "shellID": "sh_1", "sessionID": "ses_1", "messageID": "msg_1", "callID": "call_1", "command": "npm i -g x",
             "cwd": folder, "shell": "/bin/bash", "fenced": true, "approvedCommands": [], "plan": [],
         } } })),
+        launch(15, "resolve-assets"),
+        launch(16, "runtime-dependencies"),
+        launch(17, "begin-egress"),
         {
             "type": "host-code.begin", "requestId": "begin-1", "packageId": guard["id"], "scopeKey": "",
             "entryId": PLUGIN_ENTRY, "directory": folder,
@@ -1429,6 +1456,7 @@ fn a_starting_engine_is_answered_from_what_production_holds() {
             "id": format!("model/any/{name}"), "family": "model", "target": "any", "version": "1",
             "originUrl": format!("https://files.example.test/releases/{name}%20file.bin"),
             "sha256": Sha256Digest::hash_bytes(b"model").to_hex(), "bytes": 5,
+            "provenanceUrl": "https://files.example.test/releases",
         })
     };
     let manifest = json!({ "schemaVersion": 1, "files": [pinned("kept"), pinned("changed"), pinned("absent")] });
@@ -1501,12 +1529,19 @@ fn a_starting_engine_is_answered_from_what_production_holds() {
     assert_eq!(answer(7)["state"], "ready");
     assert_eq!(answer(8)["output"], json!({ "results": [{ "title": "found" }] }), "{}", answer(8));
     assert_eq!(answer(9)["message"], "this host keeps no native file bindings");
-    let checked =
-        json!({ "logicalKey": "model/any/kept", "sha256": Sha256Digest::hash_bytes(b"model"), "sizeBytes": 5 });
-    assert_eq!(answer(10)["record"], checked, "{}", answer(10));
-    for (id, failure) in [(11, "integrity"), (12, "resolution"), (13, "resolution")] {
-        assert_eq!(answer(id)["failure"], failure, "{}", answer(id));
+    let kept = std::fs::canonicalize(root.compose().layout.path(LayoutKey::PinnedFiles)).unwrap();
+    let kept = kept.join("model/any/kept/kept file.bin");
+    let delivered = json!({ "result": { "ok": true, "path": kept, "via": "cache" } });
+    assert_eq!(answer(10)["delivery"], delivered, "{}", answer(10));
+    // Nothing fetches any here, and what was changed on disk is never handed out.
+    for (id, error) in [(11, "network"), (12, "network"), (13, "unknown-file")] {
+        assert_eq!(answer(id)["delivery"]["result"], json!({ "ok": false, "error": error }), "{}", answer(id));
     }
+    assert_eq!(answer(15)["ok"], json!(false), "this installation carries no launchers: {}", answer(15));
+    let none = json!({ "runtimeDep": [], "executables": {}, "missing": [] });
+    assert_eq!(answer(16)["value"], none, "{}", answer(16));
+    let free = json!({ "proxyEnvironment": {} });
+    assert_eq!(answer(17)["value"], free, "nothing serves a proxy here: {}", answer(17));
     let unserved = json!({ "type": "codepuppy.package-manager.reply", "id": 14,
         "result": { "ok": false, "error": "unavailable" } });
     assert_eq!(answer(14), &unserved, "the engine runs the command in its fence at once");

@@ -106,7 +106,7 @@ test("the look the native client was given is the one of this client", () => {
 })
 
 test("the catalog the native client comes with is the one this client comes with", () => {
-  const [native, own] = ["codepuppy-desktop/apps/desktop/assets/catalog.json", "packages/ui-mac/resources/catalog-v2/snapshot.json"].map((it) => readFileSync(join(root, it)))
+  const [native, own] = ["codepuppy-desktop/apps/desktop/assets/catalog.json", "packages/ext/resources/catalog-v2/snapshot.json"].map((it) => readFileSync(join(root, it)))
   // One that is not the same: `bun scripts/sync-catalog-snapshot.mjs` writes both.
   expect(native!.equals(own!)).toBe(true)
 })

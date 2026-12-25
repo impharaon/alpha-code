@@ -32,12 +32,13 @@ use codepuppy_platform::{
 };
 use codepuppy_preview::PreviewReadPort;
 use codepuppy_settings::CapabilityEditService;
+use codepuppy_settings::runtimes::RuntimesPort;
 use codepuppy_storage::{
     AppStateFileStore, ApprovalDecisionJournalStore, AutomationsFileStore, CapabilityConfigFileStore,
     CloudStateFileStore, CredentialFileStore, CredentialSealer, CustomProvidersFileStore, DataRootWiper,
     EngineInputFiles, EngineStorageError, ExtensionRuntimeSnapshotStore, MemoryFileStore, PackagesDb, PackagesDbError,
-    PolicyJsonStores, SettingsFileStore, UnavailableSealer, UnsentTextsFileStore, WorkspaceFileStore, WriteHardening,
-    data_root_memory_dir, resolve_data_layout,
+    PolicyJsonStores, ProjectsFileStore, SettingsFileStore, UnavailableSealer, UnsentTextsFileStore,
+    WorkspaceFileStore, WriteHardening, data_root_memory_dir, resolve_data_layout,
 };
 use codepuppy_ui::Locale;
 use codepuppy_workspace::{FolderDisk, MemoryPorts, WorkspaceFsPorts};
@@ -53,10 +54,13 @@ use crate::bindings::account::{AccountGateway, GatewayError, UnavailableAccountG
 
 pub mod account_link;
 pub mod chats;
+mod computer;
 pub mod connectors;
+mod documents;
 pub mod egress;
 pub mod engine;
 mod free_places;
+mod launches;
 pub mod local;
 mod login_shell;
 pub mod managed_engine;
@@ -64,6 +68,9 @@ mod package_commands;
 mod pinned_files;
 pub mod production;
 pub mod profiles;
+pub mod projects;
+mod runtimes;
+mod services;
 pub(crate) mod system;
 mod terminals;
 pub mod uploads;
@@ -72,6 +79,7 @@ use self::account_link::{AccountLink, CatalogFeedPort};
 use self::egress::EngineEgress;
 use self::engine::LazyEngine;
 use self::local::{LexicalWorkspaces, LocalPreviewAuthority, WorkspaceRoots, workspace_file_reader};
+use self::projects::UserProjects;
 use self::uploads::UploadShelf;
 use crate::runtime::RuntimeDiagnostics;
 
@@ -152,6 +160,8 @@ pub struct Composition {
     pub custom_providers: CustomProvidersFileStore,
     /// Saved capability rules, write locations and egress documents.
     pub policy: PolicyJsonStores,
+    /// The projects the user opened.
+    pub projects: ProjectsFileStore,
     /// Automation definitions, run files and the tasks-and-runs ledger.
     pub automations: AutomationsFileStore,
     /// Pending cloud runs and the chat archive cursor.
@@ -202,6 +212,7 @@ pub fn compose_with_sealer(
     let runtime_snapshot = ExtensionRuntimeSnapshotStore::new(&resolved, hardening.clone());
     let custom_providers = CustomProvidersFileStore::new(&resolved, hardening.clone());
     let policy = PolicyJsonStores::new(&resolved, hardening.clone());
+    let projects = ProjectsFileStore::new(&resolved, hardening.clone());
     let automations = AutomationsFileStore::new(&resolved, hardening.clone());
     let cloud_state = CloudStateFileStore::new(&resolved, hardening.clone());
     let unsent_texts = UnsentTextsFileStore::new(&resolved, hardening.clone());
@@ -221,6 +232,7 @@ pub fn compose_with_sealer(
         runtime_snapshot,
         custom_providers,
         policy,
+        projects,
         automations,
         cloud_state,
         unsent_texts,
@@ -230,6 +242,11 @@ pub fn compose_with_sealer(
 }
 
 impl Composition {
+    /// Where the extensions ledger of this data root opens from.
+    pub(crate) fn packages_source(&self) -> PackagesLedgerSource {
+        PackagesLedgerSource { layout: self.layout.clone(), hardening: self.hardening.clone() }
+    }
+
     /// Projects the user capability config into the last-good input of the engine, which a broken
     /// config leaves as it was.
     pub fn project_engine_config(&self) -> ProjectionReport {
@@ -261,7 +278,7 @@ impl Composition {
     /// changing them. The binary and every test build their host here: there is no second way to
     /// assemble one.
     pub fn desktop_host(&self, config: HostConfig, environment: HostEnvironment) -> DesktopHost {
-        let packages_source = PackagesLedgerSource { layout: self.layout.clone(), hardening: self.hardening.clone() };
+        let packages_source = self.packages_source();
         // Only an existing extensions ledger is opened (and recovered) at startup; a fresh data root
         // gets its ledger from the first install.
         let (report, packages) = match environment.start {
@@ -300,6 +317,7 @@ impl Composition {
             preview_reader,
             preview_views,
             account_link,
+            runtimes,
             diagnostics,
             start,
         } = environment;
@@ -310,6 +328,7 @@ impl Composition {
         });
         let egress_desk = egress.as_ref().and_then(|egress| egress.desk());
         let engines = engine.clone();
+        let projects = UserProjects::new(self.projects.clone(), self.protected_roots());
         let parts = HostParts {
             settings: settings.unwrap_or_else(|| Box::new(self.settings.clone())),
             registration: registration
@@ -350,11 +369,13 @@ impl Composition {
             system,
             pty,
             account_link,
+            runtimes,
             diagnostics,
             start,
             runtime_snapshot: self.runtime_snapshot.clone(),
             custom_providers: self.custom_providers.clone(),
             policy: self.policy.clone(),
+            projects: projects.clone(),
             automations: Box::new(self.automations.clone()),
             approval_journal: self.approval_journal.clone(),
             protected: Arc::new(self.protected_roots()),
@@ -365,6 +386,7 @@ impl Composition {
         let host = DesktopHost::assemble(parts, config);
         host.connect_capability_editor(self.capability_service());
         if let Some(engines) = engines {
+            engines.open_projects(projects);
             let answers = host.sidecar_answers();
             // Weakly: what runs the connectors holds the engines.
             let launcher = customization.as_ref().and_then(|services| services.launcher.as_ref()).map(Arc::downgrade);
@@ -521,6 +543,8 @@ pub struct HostEnvironment {
     pub preview_views: Option<Arc<dyn PreviewViewsPort>>,
     /// Where the network adapters ask the account domain, bound when the host is assembled.
     pub account_link: Option<Arc<AccountLink>>,
+    /// The large parts of the application that are fetched; `None` where nothing fetches them.
+    pub runtimes: Option<Arc<dyn RuntimesPort>>,
     pub diagnostics: Arc<RuntimeDiagnostics>,
     pub start: StartOrder,
 }
@@ -562,6 +586,7 @@ impl HostEnvironment {
             preview_reader: None,
             preview_views: None,
             account_link: None,
+            runtimes: None,
             diagnostics: Arc::new(RuntimeDiagnostics::default()),
             start: StartOrder::BeforeFirstFrame,
         }
@@ -632,11 +657,13 @@ pub(crate) struct HostParts {
     pub system: SystemPorts,
     pub pty: Option<Arc<dyn PtySupervisor>>,
     pub account_link: Option<Arc<AccountLink>>,
+    pub runtimes: Option<Arc<dyn RuntimesPort>>,
     pub diagnostics: Arc<RuntimeDiagnostics>,
     pub start: StartOrder,
     pub runtime_snapshot: ExtensionRuntimeSnapshotStore,
     pub custom_providers: CustomProvidersFileStore,
     pub policy: PolicyJsonStores,
+    pub projects: UserProjects,
     pub automations: Box<dyn codepuppy_automation::AutomationStoragePort>,
     pub cloud_state: Arc<dyn codepuppy_cloud::CloudStoragePorts>,
     pub unsent_texts: UnsentTextsFileStore,

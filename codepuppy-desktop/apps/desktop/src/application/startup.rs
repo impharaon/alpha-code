@@ -333,6 +333,15 @@ impl HostCore {
         }
     }
 
+    /// The engine ended for one that is to take its place, which starts as soon as it is gone. What asks for an
+    /// engine meanwhile joins that start.
+    pub(super) fn start_next_engine(&mut self) {
+        if matches!(self.start.warm_up, WarmUp::Over) {
+            self.start.warm_up = WarmUp::Due;
+            self.start_warm_up();
+        }
+    }
+
     /// The engine that was warmed up is of no use any more, and nobody said yet which chats there are: the
     /// next one is warmed up as the first was.
     pub(super) fn warm_up_again(&mut self) {
@@ -556,7 +565,7 @@ impl DesktopHost {
     pub(crate) fn wake_on_launch(&self, wake: impl Fn() + Send + Sync + 'static) {
         let core = self.core.borrow();
         let wake = Arc::new(wake);
-        if let Some(notices) = core.automation.notices() {
+        if let Some(notices) = core.system.notices() {
             let wake = Arc::clone(&wake);
             notices.clicks.on_click(move || wake());
         }
@@ -584,7 +593,7 @@ impl DesktopHost {
             let mut core = self.core.borrow_mut();
             let arrived = core.kernel.instance.as_ref().map(RunningInstance::take_launches);
             let mut launches = std::mem::take(&mut core.kernel.kept_launches);
-            launches.extend(core.automation.notices().map(|notices| notices.clicks.take()).unwrap_or_default());
+            launches.extend(core.system.notices().map(|notices| notices.clicks.take()).unwrap_or_default());
             (launches, arrived.unwrap_or_default())
         };
         for arrived in arrived {
@@ -614,6 +623,7 @@ impl DesktopHost {
         // Nothing due starts any more.
         core.kernel.ticker = None;
         core.system.updates().stop();
+        core.runtimes.stop();
         core.take_back_sends(|_| true);
         core.store_unsent();
         // Engines go first: a lane may be waiting for one. The lanes keep working meanwhile.
@@ -688,7 +698,7 @@ mod tests {
         let host = runtime.state.host();
         assert_eq!(host.pending_deep_links(), 2, "a refused link takes no other with it");
         let project = CanonicalDirectory::new(project.to_string_lossy().into_owned()).unwrap();
-        assert_eq!(host.core.borrow().workspace.default_directory(), Some(&project));
+        assert_eq!(host.core.borrow().workspace.first_folder(), Some((project, true)), "the user named it");
         drop(runtime);
         // The place stays taken until the process has ended.
         assert!(claim_root(&root).unwrap().is_none());

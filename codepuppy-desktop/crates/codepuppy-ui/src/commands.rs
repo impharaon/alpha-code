@@ -50,12 +50,19 @@ pub enum Command {
     FullScreen,
     CheckForUpdates,
     ExportLogs,
+    Relaunch,
+    BackUpChats,
+    ExportChats,
+    OpenBackups,
     ClearData,
+    UninstallHelp,
+    Licences,
+    About,
 }
 
 impl Command {
     /// Every command; earlier entries win when two share a chord.
-    pub const ALL: [Command; 38] = [
+    pub const ALL: [Command; 45] = [
         Command::SurfaceConversation,
         Command::SurfaceModels,
         Command::SurfaceSettings,
@@ -93,7 +100,14 @@ impl Command {
         Command::FullScreen,
         Command::CheckForUpdates,
         Command::ExportLogs,
+        Command::Relaunch,
+        Command::BackUpChats,
+        Command::ExportChats,
+        Command::OpenBackups,
         Command::ClearData,
+        Command::UninstallHelp,
+        Command::Licences,
+        Command::About,
     ];
 
     /// Wire id (`CommandId` text) used in view trees and as the `keybinds` settings key.
@@ -136,7 +150,14 @@ impl Command {
             Self::FullScreen => "view.toggleFullscreen",
             Self::CheckForUpdates => "app.checkForUpdates",
             Self::ExportLogs => "logs.export",
+            Self::Relaunch => "app.relaunch",
+            Self::BackUpChats => "chats.backup",
+            Self::ExportChats => "chats.export",
+            Self::OpenBackups => "chats.backups.open",
             Self::ClearData => "data.clear",
+            Self::UninstallHelp => "help.uninstall",
+            Self::Licences => "help.licences",
+            Self::About => "app.about",
         }
     }
 
@@ -196,7 +217,14 @@ impl Command {
             | Self::GoForward
             | Self::CheckForUpdates
             | Self::ExportLogs
-            | Self::ClearData => "",
+            | Self::Relaunch
+            | Self::BackUpChats
+            | Self::ExportChats
+            | Self::OpenBackups
+            | Self::ClearData
+            | Self::UninstallHelp
+            | Self::Licences
+            | Self::About => "",
         }
     }
 
@@ -240,7 +268,14 @@ impl Command {
             Self::FullScreen => Message::CommandFullScreen,
             Self::CheckForUpdates => Message::CommandCheckForUpdates,
             Self::ExportLogs => Message::CommandExportLogs,
+            Self::Relaunch => Message::CommandRelaunch,
+            Self::BackUpChats => Message::CommandChatsBackUp,
+            Self::ExportChats => Message::CommandChatsExport,
+            Self::OpenBackups => Message::CommandBackupsOpen,
             Self::ClearData => Message::CommandDataClear,
+            Self::UninstallHelp => Message::CommandUninstallHelp,
+            Self::Licences => Message::CommandLicences,
+            Self::About => Message::MenuAbout,
         }
     }
 }
@@ -458,7 +493,7 @@ pub enum DesktopMenu {
     View,
     /// What this computer keeps.
     Data,
-    /// macOS has what is in it in the menu of the application.
+    /// macOS has the rest of what is in it in the menu of the application.
     Help,
 }
 
@@ -470,11 +505,20 @@ impl DesktopMenu {
     pub const fn commands(self, platform: KeyPlatform) -> &'static [Command] {
         match (self, platform) {
             (Self::Application, KeyPlatform::Mac) => {
-                &[Command::CheckForUpdates, Command::SurfaceSettings, Command::ExportLogs]
+                &[Command::CheckForUpdates, Command::SurfaceSettings, Command::Relaunch, Command::ExportLogs]
             }
-            (Self::Application, KeyPlatform::Windows | KeyPlatform::Linux) | (Self::Help, KeyPlatform::Mac) => &[],
-            (Self::Help, KeyPlatform::Windows | KeyPlatform::Linux) => &[Command::CheckForUpdates, Command::ExportLogs],
-            (Self::Data, _) => &[Command::ClearData],
+            (Self::Application, KeyPlatform::Windows | KeyPlatform::Linux) => &[],
+            (Self::Help, KeyPlatform::Mac) => &[Command::Licences],
+            (Self::Help, KeyPlatform::Windows | KeyPlatform::Linux) => {
+                &[Command::CheckForUpdates, Command::ExportLogs, Command::About, Command::Licences]
+            }
+            (Self::Data, _) => &[
+                Command::BackUpChats,
+                Command::ExportChats,
+                Command::OpenBackups,
+                Command::ClearData,
+                Command::UninstallHelp,
+            ],
             (Self::File, _) => &[Command::SessionNew, Command::WorkspaceChoose, Command::WindowNew],
             (Self::View, KeyPlatform::Mac) => &[
                 Command::SurfaceConversation,
@@ -541,7 +585,15 @@ impl DesktopMenu {
                 None => item,
             };
             for command in menu.commands(platform) {
-                if matches!(command, Command::ThemeToggle | Command::ZoomReset | Command::FullScreen) {
+                let begins_a_group = matches!(
+                    command,
+                    Command::ThemeToggle
+                        | Command::ZoomReset
+                        | Command::FullScreen
+                        | Command::OpenBackups
+                        | Command::ClearData
+                );
+                if begins_a_group {
                     items.push(place(MenuItem::separator()));
                 }
                 let entry = MenuItem::with_action(catalog.text(command.label()), move |state, tx| {
@@ -586,8 +638,8 @@ const fn menu_label(label: Label<'_>) -> Option<Message> {
             b"File" => Some(Message::MenuFile),
             b"Edit" => Some(Message::MenuEdit),
             b"View" => Some(Message::MenuView),
-            b"Window" => Some(Message::MenuWindow),
             b"Data" => Some(Message::MenuData),
+            b"Window" => Some(Message::MenuWindow),
             b"Help" => Some(Message::MenuHelp),
             _ => None,
         },
@@ -861,7 +913,13 @@ mod tests {
                 Command::ZoomIn,
                 Command::ZoomOut,
                 Command::FullScreen,
+                Command::ExportLogs,
+                Command::BackUpChats,
+                Command::ExportChats,
+                Command::OpenBackups,
                 Command::ClearData,
+                Command::UninstallHelp,
+                Command::Licences,
             ] {
                 assert!(unique.contains(&command), "{command:?} is missing on {platform:?}");
             }

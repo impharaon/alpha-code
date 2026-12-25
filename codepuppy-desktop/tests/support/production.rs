@@ -493,10 +493,10 @@ impl MasterKeyStore for CountingKeys {
     }
 }
 
-/// An access token as the platform issues it, unsigned: its claims are what the client decodes.
-fn access_token(subject: &str, purpose: &str) -> String {
+/// An access token as the platform issues it at `at_ms`, unsigned: its claims are what the client decodes.
+fn access_token(subject: &str, purpose: &str, at_ms: i64) -> String {
     let payload = json!({
-        "schema_version": 1, "sub": subject, "scope": [purpose], "iat": NOW_MS / 1000, "exp": NOW_MS / 1000 + 3_600,
+        "schema_version": 1, "sub": subject, "scope": [purpose], "iat": at_ms / 1000, "exp": at_ms / 1000 + 3_600,
         "iss": "codepuppy-web", "aud": "codepuppy-platform-api", "token_use": "platform_access",
         "purpose": purpose, "edition": "intl",
     });
@@ -505,9 +505,14 @@ fn access_token(subject: &str, purpose: &str) -> String {
 
 /// The token endpoint's answer to a completed sign-in of `subject`.
 pub fn token_response(subject: &str) -> Value {
+    token_response_at(subject, NOW_MS)
+}
+
+/// The same with tokens that are good for an hour from `at_ms`.
+pub fn token_response_at(subject: &str, at_ms: i64) -> Value {
     let tokens: Map<String, Value> = PlatformPurposeScope::ROUTE_BUNDLE
         .iter()
-        .map(|scope| (scope.wire().to_owned(), Value::String(access_token(subject, scope.wire()))))
+        .map(|scope| (scope.wire().to_owned(), Value::String(access_token(subject, scope.wire(), at_ms))))
         .collect();
     json!({
         "platform_access_tokens": tokens,

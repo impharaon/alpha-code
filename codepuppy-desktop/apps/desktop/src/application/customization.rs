@@ -19,9 +19,10 @@ use codepuppy_preview::PreviewReadError;
 use codepuppy_storage::packages_db::{LedgerScope, PackageKey};
 use codepuppy_ui::Message;
 use codepuppy_ui::components::{Toast, ToastLook};
+use codepuppy_ui::system::PowerChange;
 use feature_customization::{
-    BuiltinChange, CustomizationChannel, ItemRef, OptionKind, OptionRow, OptionValue, PageDialog, Reading, Shown,
-    SkillRef, option_field,
+    BUILTIN_TEXT_KEY, BuiltinChange, CustomizationChannel, IMPORT_INPUT_KEY, ItemRef, OptionKind, OptionRow,
+    OptionValue, PageDialog, Reading, Shown, SkillRef, option_field,
 };
 
 use super::extensions_host::{
@@ -124,6 +125,8 @@ pub struct CustomizationWindow {
     /// What the window searches for.
     search: String,
     dialog: Option<PageDialog>,
+    /// How many dialogs were opened so far. An answer is for the one its press was made in.
+    opened: u64,
     /// What the window typed for the options of the package that is shown and has not saved, by option.
     option_drafts: BTreeMap<String, Redacted<String>>,
     /// The path of a file to import the window typed.
@@ -147,7 +150,7 @@ impl WindowPart for CustomizationWindow {
         if self.shown == Shown::List && self.channel == CustomizationChannel::default() {
             put_back(&mut self.search, left.search);
             (self.channel, self.shown, self.tab) = (left.channel, left.shown, left.tab);
-            (self.dialog, self.option_drafts) = (left.dialog, left.option_drafts);
+            (self.dialog, self.opened, self.option_drafts) = (left.dialog, left.opened, left.option_drafts);
             self.builtin_text = left.builtin_text;
         }
     }
@@ -178,8 +181,36 @@ impl CustomizationWindow {
         self.dialog
     }
 
+    /// The dialog the field keyed `key` is in, and what it is about.
+    pub fn dialog_of(&self, key: &str) -> Option<(&Shown, PageDialog)> {
+        let is_in = |dialog: &PageDialog| match dialog {
+            PageDialog::Options => option_field(key).is_some(),
+            PageDialog::Import => key == IMPORT_INPUT_KEY,
+            PageDialog::Rewrite(_) => key == BUILTIN_TEXT_KEY,
+            PageDialog::DisableDefault | PageDialog::Defaults => false,
+        };
+        Some((&self.shown, self.dialog.filter(is_in)?))
+    }
+
     pub fn search(&self) -> &str {
         &self.search
+    }
+
+    fn open(&mut self, dialog: PageDialog) {
+        self.dialog = Some(dialog);
+        self.opened += 1;
+    }
+
+    /// The dialog that is open, for [`Self::close`]. `None` when none is.
+    fn open_one(&self) -> Option<u64> {
+        self.dialog.map(|_| self.opened)
+    }
+
+    /// Closes the dialog `one`, unless it is no longer the one that is open.
+    fn close(&mut self, one: Option<u64>) {
+        if one == self.open_one() {
+            self.dialog = None;
+        }
     }
 
     /// Shows `shown`. What was typed for the options of another package is gone.
@@ -290,6 +321,8 @@ impl ExtensionsRestore {
             return;
         }
         put_ledger(host, self.source.open(), self.snapshot.clone(), self.generation, self.clock.as_ref());
+        // Whoever waits for what is installed waits for these as well: the first engine has them.
+        host.lock().unwrap_or_else(PoisonError::into_inner).install_preinstalled(self.clock.now_utc());
     }
 }
 
@@ -711,6 +744,12 @@ impl HostCore {
     /// The data root was emptied: `view` is what is installed there now.
     pub(super) fn extensions_cleared(&mut self, look: ExtensionsLook) {
         self.extensions.show(look);
+        if self.extensions.lock().has_preinstalled() {
+            // It is as new now. A lane that does not take it leaves that to the next start.
+            let clock = Arc::clone(&self.extensions.clock);
+            let again = move |host: &mut ExtensionsHost| host.install_preinstalled(clock.now_utc());
+            self.submit(self.extensions.view_job(again, |_, ()| None)).ok();
+        }
     }
 
     /// `window` typed `text` as the path of a file to import.
@@ -778,7 +817,8 @@ impl HostCore {
         let (snapshot, clock) = (scope.runtime_snapshot.clone(), Arc::clone(&scope.clock));
         let generation = self.server.generation();
         let open = Job::on(LaneName::Host, move || {
-            let look = put_ledger(&host, source.open(), snapshot, generation, clock.as_ref());
+            put_ledger(&host, source.open(), snapshot, generation, clock.as_ref());
+            let ((), look) = act_and_look(&host, |host| host.install_preinstalled(clock.now_utc()));
             let settle: Settle<ExtensionsScope> = Box::new(move |own, _, _| {
                 own.is_read = true;
                 own.show(look);
@@ -1001,6 +1041,20 @@ impl HostCore {
         result
     }
 
+    /// The supervisor of the code of the packages hears that the computer goes to sleep or woke, in that order.
+    pub(super) fn tell_supervisor(&mut self, change: PowerChange) {
+        let (host, clock) = (Arc::clone(&self.extensions.host), Arc::clone(&self.kernel.clock));
+        let tell = move || {
+            let mut host = host.lock().unwrap_or_else(PoisonError::into_inner);
+            match change {
+                PowerChange::WillSleep => host.system_sleeps(),
+                PowerChange::Woke { .. } => host.system_woke(clock.as_ref()),
+            }
+            nothing::<ExtensionsScope>()
+        };
+        self.queue(Job::on(LaneName::Host, tell).within(&[]).lost_untold().in_a_kept_place()).ok();
+    }
+
     /// Queues a ledger change of `window`'s press on the background lane; a lane that cannot take
     /// it refuses the press by name. `removing` is the entry the change takes off the page, with what is told
     /// then.
@@ -1186,8 +1240,7 @@ impl HostCore {
 
     /// The options of the entry `window` has selected.
     fn selected_options(&self, window: WindowId) -> Option<&[OptionRow]> {
-        let state = self.windows.get(&window).filter(|state| state.summary.surface == Surface::Customization)?;
-        let selected = state.parts.extensions().selected()?;
+        let selected = self.windows.get(&window)?.parts.extensions().selected()?;
         let mut rows = self.extensions.view.packages.iter().map(|row| (&row.package.key, &row.options));
         rows.find(|(key, _)| key.id == selected.id && key.scope == selected.scope).map(|(_, options)| &**options)
     }
@@ -1195,6 +1248,12 @@ impl HostCore {
     /// The text field of an option on the page of `window` that is keyed `key`, with what typing goes on
     /// from: what is not shown is typed anew.
     pub(super) fn option_text(&self, window: WindowId, key: &str) -> Option<(PageTextField, String)> {
+        self.windows.get(&window).filter(|state| state.shows(Surface::Customization))?;
+        self.kept_option_text(window, key)
+    }
+
+    /// [`Self::option_text`], whether the window shows the page or not.
+    pub(super) fn kept_option_text(&self, window: WindowId, key: &str) -> Option<(PageTextField, String)> {
         let field = option_field(key)?;
         let row = self.selected_options(window)?.get(field).filter(|row| row.kind != OptionKind::Switch)?;
         let draft = self.windows.get(&window)?.parts.extensions().option_drafts.get(&row.key);
@@ -1220,8 +1279,8 @@ impl HostCore {
     /// has it.
     fn save_options(&mut self, press: Press, item: ItemRef) -> Result<Job<ExtensionsScope>, HostError> {
         let window = press.window;
-        let state = self.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-        let typed = state.parts.extensions().option_drafts.clone();
+        let page = self.windows.get(&window).ok_or(HostError::UnknownWindow)?.parts.extensions();
+        let (dialog, typed) = (page.open_one(), page.option_drafts.clone());
         let key = PackageKey { id: item.id.clone(), scope: item.scope.clone() };
         let save = move |host: &mut ExtensionsHost, clock: &dyn ClockPort| {
             host.save_options(&key, &typed, clock.now_utc()).map(|()| typed)
@@ -1231,7 +1290,7 @@ impl HostCore {
                 // What was typed since is not saved yet.
                 page.option_drafts.retain(|option, typed| saved.get(option) != Some(typed));
                 if page.option_drafts.is_empty() {
-                    page.dialog = None;
+                    page.close(dialog);
                 }
             }
             Step::Ends(Some(Said::new(ToastLook::Success, Message::CommonSaved)))
@@ -1241,7 +1300,7 @@ impl HostCore {
     }
 
     /// Changes the abilities the engine brings itself. The dialog the change was made in stays until the ledger
-    /// has it.
+    /// has it, and longer when something else was typed there since.
     fn change_builtin(&mut self, press: Press, change: BuiltinChange) -> Job<ExtensionsScope> {
         let said = match change {
             BuiltinChange::Defaults => Message::CustomizationBuiltinRestored,
@@ -1249,10 +1308,13 @@ impl HostCore {
         };
         let edit = customization_binding::builtin_edit(change);
         let save = move |host: &mut ExtensionsHost, clock: &dyn ClockPort| host.edit_builtin(&edit, clock.now_utc());
-        let asked = |dialog: &PageDialog| !matches!(dialog, PageDialog::Options | PageDialog::Import);
+        let page = self.windows.get(&press.window).map(|state| state.parts.extensions());
+        let asked = page.map(|page| (page.open_one(), page.builtin_text.clone()));
         self.extensions.step(press, save, move |own, (), _| {
-            if let Some(page) = own.window(press.window) {
-                page.dialog = page.dialog.filter(|open| !asked(open));
+            if let (Some(page), Some((dialog, typed))) = (own.window(press.window), asked)
+                && page.builtin_text == typed
+            {
+                page.close(dialog);
             }
             Step::Ends(Some(Said::new(ToastLook::Success, said)))
         })
@@ -1263,7 +1325,8 @@ impl HostCore {
     fn import_file(&mut self, press: Press) -> Result<Job<ExtensionsScope>, HostError> {
         let window = press.window;
         let state = self.windows.get(&window).ok_or(HostError::UnknownWindow)?;
-        let typed = state.parts.extensions().import_input.clone();
+        let page = state.parts.extensions();
+        let (dialog, typed) = (page.open_one(), page.import_input.clone());
         let folder = state.chat.as_ref().map_or("", |chat| chat.directory.as_str());
         let path = Path::new(folder).join(typed.trim());
         if !path.is_absolute() {
@@ -1281,7 +1344,7 @@ impl HostCore {
             }));
             if let Some(page) = own.window(window).filter(|page| page.import_input == typed) {
                 page.import_input.clear();
-                page.dialog = page.dialog.filter(|open| *open != PageDialog::Import);
+                page.close(dialog);
             }
             Step::GoesOn
         }))
@@ -1389,7 +1452,7 @@ impl DesktopHost {
             CustomizationAction::ShowTab(tab) => page.tab = tab,
             CustomizationAction::ClearSearch => page.search.clear(),
             CustomizationAction::Open(dialog) => {
-                page.dialog = Some(dialog);
+                page.open(dialog);
                 if let PageDialog::Rewrite(at) = dialog {
                     let own = customization_binding::builtin(&core.extensions.view.builtin).into_iter().nth(at);
                     core.type_builtin(window, own.and_then(|own| own.text).unwrap_or_default());
@@ -1404,7 +1467,7 @@ impl DesktopHost {
                 if page.selected() != Some(&item) {
                     page.show(Shown::Package(item));
                 }
-                page.dialog = Some(PageDialog::Options);
+                page.open(PageDialog::Options);
             }
             CustomizationAction::CloseDialog => {
                 page.dialog = None;
@@ -1662,7 +1725,8 @@ mod tests {
     use codepuppy_engine::sidecar_wire::{
         HostCodeBeginReply, HostCodeBeginRequest, HostCodeDigest, HostCodeError, HostCodeOutcome, HostCodeRequestId,
         HostCodeSettleReply, HostCodeSettleRequest, HubInstallRefusal, HubInstallReply, HubInstallRequest,
-        HubStatusReply, HubStatusRequest, HubViewReply, HubViewRequest, ProjectConfigViewRequest, SkillConsentRequest,
+        HubStatusReply, HubStatusRequest, HubViewReply, HubViewRequest, ProjectConfigViewRequest, ReloadOutcome,
+        SkillConsentRequest,
     };
     use codepuppy_engine::{HostReply, SidecarInbound};
     use codepuppy_extensions::archive::read_package_archive;
@@ -1676,7 +1740,7 @@ mod tests {
     use codepuppy_extensions::definition::PackageDefinition;
     use codepuppy_extensions::encoding::{decode_base64, format_iso_utc};
     use codepuppy_extensions::governance::{ConnectorHealth, PackageRuntimeState};
-    use codepuppy_extensions::supervisor::{BeginAttempt, CrashReport, TripReason};
+    use codepuppy_extensions::supervisor::{BeginAttempt, CrashReport, SupervisorEvent, TripReason};
     use codepuppy_permissions::fingerprint::{ApprovalAction, ApprovalFacts};
     use codepuppy_platform::release_manifest::ManifestSignatureVerifier;
     use codepuppy_platform::{
@@ -1689,19 +1753,20 @@ mod tests {
         ConsentDialog, DirectoryRow, Menu, MenuEntry, SettingRow, StatusMark, TextArea, TextField, Toasts,
         menu_item_key, open_key,
     };
-    use codepuppy_ui::host::{Env, Key, KeyEvent, Mods, Runtime};
+    use codepuppy_ui::host::{Env, Ime, Key, KeyEvent, Mods, Runtime};
     use feature_customization::{
-        ADD_KEY, BUILTIN_SAVE_KEY, BUILTIN_TEXT_KEY, CONSENT_KEY, IMPORT_INPUT_KEY, IMPORT_KEY, OPTIONS_SAVE,
-        option_input, option_switch,
+        ADD_KEY, BUILTIN_SAVE_KEY, CONSENT_KEY, IMPORT_KEY, OPTIONS_SAVE, option_input, option_switch,
     };
     use serde_json::{Value, json};
 
+    use super::super::input::tests::system_ended;
     use super::*;
     use crate::application::extensions_host::{
         CatalogSource, ConnectorInstance, ConnectorLaunch, ConnectorLauncher, ConnectorSignIns, applies,
     };
     use crate::bindings::problems::PROBLEMS_KEY;
     use crate::bindings::status::WINDOW_ERROR_KEY;
+    use crate::composition::managed_engine::tests::ReportingEngine;
     use crate::composition::{Composition, PlatformWriteHardening, StartOrder};
     use crate::runtime::{StartContext, StartFailure, StopReport};
 
@@ -1743,9 +1808,21 @@ mod tests {
     struct Signatures;
 
     impl ManifestSignatureVerifier for Signatures {
-        fn verify_ed25519(&self, _key: &[u8], message: &[u8], signature: &[u8]) -> bool {
-            decode_base64(&signature_of(message)).as_deref() == Some(signature)
+        fn verify_ed25519(&self, key: &[u8], message: &[u8], signature: &[u8]) -> bool {
+            // Whoever signed a document says so in it.
+            let signer = serde_json::from_slice::<Value>(message).unwrap()["keyId"].take();
+            let is_signer = [BUILTIN_CATALOG_KEY, NEXT_CATALOG_KEY].into_iter().any(|own| {
+                decode_base64(own).unwrap().ends_with(key) && signer.as_str().is_none_or(|id| id == key_id(own))
+            });
+            is_signer && decode_base64(&signature_of(message)).as_deref() == Some(signature)
         }
+    }
+
+    /// A key the published trust names beside the one the app knows.
+    const NEXT_CATALOG_KEY: &str = "MCowBQYDK2VwAyEAAAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+
+    fn key_id(key: &str) -> String {
+        TrustRoot::from_spki_base64(key).unwrap().key_id.as_str().to_owned()
     }
 
     /// One published package: its definition and its ZIP.
@@ -1798,7 +1875,18 @@ mod tests {
         /// A published package that runs code of its own, which the user has to agree to: the files of
         /// [`superpowers`], as they are in the ZIP.
         fn with_code() -> Offer {
-            let ConvertedPlugin { definition, files } = superpowers();
+            Self::of(sample("opencode"))
+        }
+
+        /// A published package whose command has the name of one the application brings.
+        fn with_a_command_of_ours() -> Offer {
+            let mut plugin = sample("claude:feature-dev");
+            let mut entries = plugin.definition["entries"].as_array_mut().unwrap().iter_mut();
+            entries.find(|entry| entry["kind"] == "command").unwrap()["sourceName"] = json!("review");
+            Self::of(plugin)
+        }
+
+        fn of(ConvertedPlugin { definition, files }: ConvertedPlugin) -> Offer {
             let long = |value: usize| u32::try_from(value).unwrap().to_le_bytes();
             let (mut zip, mut listed) = (Vec::new(), Vec::new());
             for (path, content) in &files {
@@ -1854,6 +1942,8 @@ mod tests {
         once: Mutex<HashMap<String, Vec<u8>>>,
         /// The catalogs, by sequence, that the trust document takes back.
         revoked: Mutex<Vec<u32>>,
+        /// Whether [`NEXT_CATALOG_KEY`] signs what is published.
+        signs_with_next: std::sync::atomic::AtomicBool,
     }
 
     impl Web {
@@ -1895,7 +1985,8 @@ mod tests {
         /// Publishes the `sequence`-th catalog the way alpha-web does (`catalog-channels.ts`).
         fn publish(&self, sequence: u32, offers: &[Offer]) {
             let base = format!("{ORIGIN}/catalog/v2");
-            let key = TrustRoot::from_spki_base64(BUILTIN_CATALOG_KEY).unwrap().key_id;
+            let is_next = self.signs_with_next.load(Ordering::SeqCst);
+            let key = key_id(if is_next { NEXT_CATALOG_KEY } else { BUILTIN_CATALOG_KEY });
             let iso = |millis| format_iso_utc(UtcTimestamp::from_epoch_millis(millis));
             let version = format!("2025-12-06.{sequence}");
             for offer in offers {
@@ -1915,12 +2006,14 @@ mod tests {
                 document.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
                 document.to_string().into_bytes()
             };
-            let trusted = json!({
-                "keyId": key.as_str(),
-                "publicKey": BUILTIN_CATALOG_KEY,
-                "status": "active",
-                "notBefore": iso(NOW - DAY),
-                "notAfter": iso(NOW + 300 * DAY),
+            let trusted = [BUILTIN_CATALOG_KEY, NEXT_CATALOG_KEY].map(|public| {
+                json!({
+                    "keyId": key_id(public),
+                    "publicKey": public,
+                    "status": "active",
+                    "notBefore": iso(NOW - DAY),
+                    "notAfter": iso(NOW + 300 * DAY),
+                })
             });
             let revoked = self.revoked.lock().unwrap();
             let revoked = revoked.iter().map(|sequence| {
@@ -1928,7 +2021,7 @@ mod tests {
                 json!({ "sha256": sha256, "reason": "published by mistake", "revokedAt": iso(NOW) })
             });
             let revoked: Vec<_> = revoked.collect();
-            let trust = document("trust", json!({ "keys": [trusted], "revokedTargets": revoked }));
+            let trust = document("trust", json!({ "keys": trusted, "revokedTargets": revoked }));
             let advisories = document("advisories", json!({ "records": [] }));
             let target = json!({
                 "catalogVersion": version,
@@ -2072,10 +2165,12 @@ mod tests {
         keeps: std::sync::atomic::AtomicBool,
         /// The folders where the user has a connector of their own under every name.
         own: Mutex<Vec<CanonicalDirectory>>,
-        /// An engine runs that has loaded the packages.
-        has_loaded: std::sync::atomic::AtomicBool,
+        /// The engine that runs and has loaded the packages.
+        engine: Mutex<Option<ReportingEngine>>,
         /// What it was asked to load them again with.
         loads: Mutex<Vec<Value>>,
+        /// How often that was for other code of a package.
+        code_changes: AtomicUsize,
     }
 
     struct Instance(Arc<AtomicUsize>);
@@ -2116,12 +2211,12 @@ mod tests {
             left.cloned().collect()
         }
 
-        fn load_packages(&self, builtin: serde_json::Map<String, Value>) -> Option<u64> {
-            let mut loads = self.loads.lock().unwrap();
-            self.has_loaded.load(Ordering::SeqCst).then(|| {
-                loads.push(Value::Object(builtin));
-                loads.len() as u64
-            })
+        fn load_packages(&self, builtin: serde_json::Map<String, Value>, is_new: bool) -> Option<u64> {
+            let engine = self.engine.lock().unwrap();
+            let engine = engine.as_ref()?;
+            self.code_changes.fetch_add(usize::from(is_new), Ordering::SeqCst);
+            self.loads.lock().unwrap().push(Value::Object(builtin));
+            Some(engine.is_asked(is_new))
         }
 
         fn runs(&self, turn: &ConnectorTurn, folder: &CanonicalDirectory) -> bool {
@@ -2201,10 +2296,32 @@ mod tests {
                 catalog: CatalogSource::published(ORIGIN, verifier),
                 authorizer: Some(Arc::<SignIn>::clone(&self.user)),
                 launcher: Some(Arc::<Launcher>::clone(&self.launcher)),
+                preinstalled: None,
             };
             rt.state.host().connect_customization(services).unwrap();
             settle(&mut rt);
             rt
+        }
+
+        /// An engine runs from now on that has loaded what `rt` has installed.
+        fn runs_engine(&self, rt: &Runtime<WindowShell>) {
+            let engine = ReportingEngine::new(&self.root.with_extension("engine"), host(rt).sidecar_answers());
+            *self.launcher.engine.lock().unwrap() = Some(engine);
+        }
+
+        /// Its extension reports how it took up `change`, which `then` is seen to follow from.
+        fn reports(
+            &self,
+            rt: &mut Runtime<WindowShell>,
+            (change, outcome): (u64, ReloadOutcome),
+            then: impl Fn(&Runtime<WindowShell>) -> bool,
+        ) {
+            self.launcher.engine.lock().unwrap().as_ref().unwrap().reports(change, outcome);
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !then(rt) {
+                assert!(std::time::Instant::now() < deadline, "{change} {outcome:?}");
+                settle(rt);
+            }
         }
 
         /// The ledger opened beside the app, as another reader or a process that dies would.
@@ -2519,6 +2636,37 @@ mod tests {
         assert_eq!((failure(&rt), offered(&rt).len()), (untrusted, 1));
     }
 
+    /// The key the app knows signs the trust that names another one, and that one all that follows.
+    #[test]
+    fn the_last_good_catalog_is_there_after_a_start_also_when_a_key_signed_it_that_came_later() {
+        let desk = Desk::new("rotated");
+        let offers = [Offer::connector(false), Offer::with_code()];
+        desk.web.publish(3, &offers[..1]);
+        let mut rt = desk.start();
+        press(&mut rt, "app/customize-packages");
+        refresh(&mut rt);
+        assert_eq!((error(&rt), offered(&rt).len()), (None, 1));
+        desk.web.signs_with_next.store(true, Ordering::SeqCst);
+        for (sequence, count) in [(4, 2), (5, 1)] {
+            desk.web.publish(sequence, &offers[..count]);
+            refresh(&mut rt);
+            assert_eq!((error(&rt), offered(&rt).len()), (None, count));
+        }
+        // Twice: what is kept of a kept one is no less.
+        for _ in 0..2 {
+            drop(rt);
+            rt = desk.start();
+            press(&mut rt, "app/customize-packages");
+            assert_eq!(offered(&rt).len(), 1);
+        }
+        desk.web.publish(6, &offers);
+        refresh(&mut rt);
+        drop(rt);
+        let mut rt = desk.start();
+        press(&mut rt, "app/customize-packages");
+        assert_eq!(offered(&rt).len(), 2);
+    }
+
     #[test]
     fn without_services_a_press_is_refused_by_name_and_never_left_loading() {
         let desk = Desk::new("alone");
@@ -2664,6 +2812,35 @@ mod tests {
         assert_eq!(turn(), [(String::from("supabase"), false)]);
         assert_eq!((host.pending_approvals().len(), turn()), (0, Vec::new()));
         assert_eq!(*desk.replies.0.lock().unwrap(), ["apr_1"]);
+    }
+
+    /// The code of a package that is being loaded as the lid closes is not held to the hours it slept through.
+    #[test]
+    fn the_supervisor_of_the_code_of_packages_hears_of_the_sleep_and_of_the_wake() {
+        let desk = Desk::new("told-of-the-sleep");
+        let rt = desk.start();
+        let host = host(&rt);
+        host.begin_host_code(BeginAttempt {
+            attempt_id: HostCodeAttemptId::new("hca_1").unwrap(),
+            package_id: PackageId::new("superpowers").unwrap(),
+            generation: GENERATION,
+            started_at: desk.clock.now_utc(),
+        })
+        .unwrap();
+        let judged = || {
+            host.flush_background();
+            host.core.borrow_mut().extensions_inline(|host, clock| host.judge_attempts(clock))
+        };
+        host.power_changed(PowerChange::WillSleep);
+        desk.clock.advance_millis(3_600_000);
+        assert_eq!(judged(), [], "nothing is judged while the computer sleeps");
+        host.power_changed(PowerChange::Woke { for_user: true });
+        assert_eq!(judged(), [], "nor by the hour that went by");
+        desk.clock.advance_millis(59_000);
+        assert_eq!(judged(), []);
+        desk.clock.advance_millis(1_000);
+        let failed = SupervisorEvent::GenerationFailed { generation: GENERATION, reason: TripReason::HandshakeTimeout };
+        assert!(judged().contains(&failed), "it has the time it is given at any other start");
     }
 
     /// The connector `notes` of a file of another tool: a process that is given a key.
@@ -2952,8 +3129,13 @@ mod tests {
 
     /// The kernel's conversion of `obra/superpowers`: a skill and an engine plugin module.
     fn superpowers() -> ConvertedPlugin {
+        sample("opencode")
+    }
+
+    /// What the kernel made of a real plugin.
+    fn sample(name: &str) -> ConvertedPlugin {
         let samples = json_file("codepuppy-desktop/crates/codepuppy-extensions/testdata/converted-plugins.json");
-        let sample = &samples["samples"]["opencode"];
+        let sample = &samples["samples"][name];
         let bytes = |value: &Value| decode_base64(value.as_str().unwrap()).unwrap();
         ConvertedPlugin {
             definition: serde_json::from_slice(&bytes(&sample["definition"])).unwrap(),
@@ -3276,6 +3458,25 @@ mod tests {
         assert_eq!((error(&rt), state(&rt, &key)), (None, Some(PackageRuntimeState::NeedsAuth)));
         assert!(on_record(&desk, &key) && desk.published_package(&key).is_some());
         assert!(page(&rt).find("customization/request").is_none());
+    }
+
+    /// As in the released client (`acceptedCatalogPackage`).
+    #[test]
+    fn a_published_package_with_a_command_of_ours_is_not_installed() {
+        let desk = Desk::new("catalog-command");
+        let offer = Offer::with_a_command_of_ours();
+        let id = offer.definition["id"].as_str().unwrap().to_owned();
+        desk.web.publish(1, std::slice::from_ref(&offer));
+        let mut rt = desk.start();
+        press(&mut rt, "app/customize-packages");
+        refresh(&mut rt);
+        let install = first_offer(&rt);
+        press(&mut rt, &install);
+        assert_eq!(failure(&rt), Some(Message::CustomizationCannotRun.key()));
+        let request = install_request(&id, "all-projects", "/tmp/cp-hub-project");
+        let HostReply::HubInstall(reply) = ask(&rt, SidecarInbound::HubInstall(request)) else { panic!() };
+        assert_eq!(reply, HubInstallReply::refused(HubInstallRefusal::Unavailable));
+        assert!(!on_record(&desk, &offer.key()) && desk.web.times(&offer.address()) == 0);
     }
 
     #[test]
@@ -4009,13 +4210,14 @@ mod tests {
     /// The extension of an engine follows most of a change by itself. For the rest the engine loads its
     /// configuration again (`ledgerDelta` of the released client).
     #[test]
-    fn another_content_of_a_skill_counts_once_every_engine_that_runs_has_loaded_it() {
+    fn a_skill_that_came_went_or_changed_counts_once_every_engine_that_runs_has_loaded_it() {
         let desk = Desk::new("load-again");
         let mut rt = desk.start();
-        desk.launcher.has_loaded.store(true, Ordering::SeqCst);
+        desk.runs_engine(&rt);
         let asked = || desk.launcher.loads.lock().unwrap().clone();
-        let loaded = |rt: &Runtime<WindowShell>, change| {
-            host(rt).core.borrow_mut().extensions_inline(|host, _| host.engine_loaded(change));
+        let is = |key: &PackageKey, wanted| {
+            let key = key.clone();
+            move |rt: &Runtime<WindowShell>| state(rt, &key) == Some(wanted)
         };
         let path = desk.root.join("other-tool/skills/notes/SKILL.md");
         let imports = |rt: &mut Runtime<WindowShell>, says: &str| {
@@ -4024,34 +4226,140 @@ mod tests {
             press(rt, "customization/consent:allow");
             assert_eq!(error(rt), None);
         };
-        imports(&mut rt, "Write it down.");
-        let [key] = &imported(&desk)[..] else { panic!("one package") };
-        assert_eq!(
-            (state(&rt, key), asked()),
-            (Some(PackageRuntimeState::Active), vec![]),
-            "a new one is there at once"
+        // It reads what a package says of its agents by itself.
+        press(&mut rt, "app/customize-agents");
+        import_file(
+            &mut rt,
+            &desk.root.join("other-tool/agents/reader.md"),
+            b"---\ndescription: Reads\n---\n\nRead.\n",
         );
+        press(&mut rt, "customization/consent:allow");
+        let [agent] = &imported(&desk)[..] else { panic!("one package") };
+        assert_eq!((state(&rt, agent), asked()), (Some(PackageRuntimeState::Active), vec![]));
 
+        imports(&mut rt, "Write it down.");
+        let mut both = imported(&desk);
+        both.retain(|key| key != agent);
+        let [key] = &both[..] else { panic!("one more package") };
+        let (loads, is_active) = (PackageRuntimeState::PendingReload, is(key, PackageRuntimeState::Active));
+        assert_eq!((state(&rt, key), asked()), (Some(loads), vec![json!({})]), "a new one");
+        desk.reports(&mut rt, (1, ReloadOutcome::Reloaded), &is_active);
         imports(&mut rt, "Write it down twice.");
-        assert_eq!((state(&rt, key), asked()), (Some(PackageRuntimeState::PendingReload), vec![json!({})]));
+        assert_eq!((state(&rt, key), asked().len()), (Some(loads), 2));
         let edit = BuiltinEdit::Hide { agent: String::from("plan"), is_hidden: true };
         host(&rt).core.borrow_mut().extensions_inline(|host, clock| host.edit_builtin(&edit, clock.now_utc())).unwrap();
-        assert_eq!(asked()[1..], [json!({ "agents": { "plan": { "hidden": true } } })]);
-        loaded(&rt, 0);
-        assert_eq!(state(&rt, key), Some(PackageRuntimeState::PendingReload), "of an earlier change");
-        loaded(&rt, 1);
-        assert_eq!(state(&rt, key), Some(PackageRuntimeState::Active));
+        assert_eq!(asked()[2..], [json!({ "agents": { "plan": { "hidden": true } } })]);
+        desk.reports(&mut rt, (2, ReloadOutcome::Reloaded), &is_active);
+        let switch = |rt: &Runtime<WindowShell>, is_on| {
+            let host = host(rt);
+            let mut core = host.core.borrow_mut();
+            core.extensions_inline(|host, clock| host.set_enabled(key, is_on, clock.now_utc())).unwrap();
+        };
+        switch(&rt, false);
+        assert_eq!((state(&rt, key), asked().len()), (Some(PackageRuntimeState::Disabled), 4));
+        switch(&rt, true);
+        assert_eq!((state(&rt, key), asked().len()), (Some(loads), 5), "and on");
 
         // Without an engine there is nothing to wait for: the next one reads what is there.
-        imports(&mut rt, "Write it down three times.");
-        assert_eq!(state(&rt, key), Some(PackageRuntimeState::PendingReload));
-        desk.launcher.has_loaded.store(false, Ordering::SeqCst);
+        desk.launcher.engine.lock().unwrap().take().unwrap().ends();
         imports(&mut rt, "Never mind.");
-        assert_eq!((state(&rt, key), asked().len()), (Some(PackageRuntimeState::Active), 3));
+        assert_eq!((state(&rt, key), asked().len()), (Some(PackageRuntimeState::Active), 5));
         drop(rt);
         let rt = desk.start();
         let builtin = host(&rt).core.borrow().extensions.view.builtin.engine_config();
         assert_eq!(Value::Object(builtin), json!({ "agents": { "plan": { "hidden": true } } }), "it is kept");
+    }
+
+    /// An engine that could not load what changed goes on with what it had. That is said on every page there is
+    /// something of it, until an engine has it.
+    #[test]
+    fn what_an_engine_could_not_load_is_said_until_one_has_it() {
+        let desk = Desk::new("not-loaded");
+        let mut rt = desk.start();
+        let path = desk.root.join("other-tool/skills/notes/SKILL.md");
+        let imports = |rt: &mut Runtime<WindowShell>, says: &str| {
+            press(rt, "app/customize-skills");
+            import_file(rt, &path, format!("---\nname: notes\ndescription: Takes notes\n---\n\n{says}\n").as_bytes());
+            press(rt, "customization/consent:allow");
+            assert_eq!(error(rt), None);
+        };
+        imports(&mut rt, "Write it down.");
+        desk.runs_engine(&rt);
+        let [key] = &imported(&desk)[..] else { panic!("one package") };
+        let beside = format!("customization/installed/all/{}:status", key.id.as_str());
+        let word = |rt: &Runtime<WindowShell>| page(rt).component::<StatusMark>(&beside)?.label.as_ref().map(told);
+        let notice = |rt: &Runtime<WindowShell>| page(rt).find("customization/not-loaded").is_some();
+
+        imports(&mut rt, "Write it down twice.");
+        press(&mut rt, "app/customize-packages");
+        assert_eq!((word(&rt), notice(&rt)), (says(Message::CustomizationWordApplies), false));
+        desk.reports(&mut rt, (1, ReloadOutcome::Failed), notice);
+        assert_eq!(word(&rt), says(Message::CustomizationWordNotLoaded));
+        press(&mut rt, "app/customize-agents");
+        assert!(notice(&rt), "what counts for the engine is not only of one page");
+
+        // Its next try, or that of the engine in its place.
+        desk.reports(&mut rt, (1, ReloadOutcome::Reloaded), |rt| !notice(rt));
+        press(&mut rt, "app/customize-packages");
+        assert_eq!(word(&rt), None);
+
+        // The same of what is no package.
+        let edit = BuiltinEdit::Hide { agent: String::from("plan"), is_hidden: true };
+        host(&rt).core.borrow_mut().extensions_inline(|host, clock| host.edit_builtin(&edit, clock.now_utc())).unwrap();
+        desk.reports(&mut rt, (2, ReloadOutcome::Failed), notice);
+        desk.launcher.engine.lock().unwrap().as_ref().unwrap().ends();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while notice(&rt) {
+            assert!(std::time::Instant::now() < deadline, "the one that starts next has it");
+            settle(&mut rt);
+        }
+    }
+
+    /// An engine takes the code of a package as it starts. Whatever changes which code that is has another take the
+    /// place of the one that runs, and nothing else does (`hostCodeDefinitions` of the released client).
+    #[test]
+    fn other_code_of_a_package_counts_once_an_engine_was_started_with_it() {
+        let desk = Desk::new("code-again");
+        let mut rt = desk.start();
+        desk.runs_engine(&rt);
+        press(&mut rt, "app/customize-packages");
+        let id = superpowers().definition["id"].as_str().unwrap().to_owned();
+        let key = PackageKey { id: PackageId::new(id).unwrap(), scope: InstallScope::Global };
+        host(&rt).import_plugin(rt.state.window(), superpowers(), InstallScope::Global).unwrap();
+        settle(&mut rt);
+        press(&mut rt, "customization/consent:allow");
+        let asked = || (desk.launcher.loads.lock().unwrap().len(), desk.launcher.code_changes.load(Ordering::SeqCst));
+        assert_eq!((state(&rt, &key), asked()), (Some(PackageRuntimeState::PendingReload), (1, 1)));
+
+        // Its skill the engine takes up as it runs.
+        let part = |entry: &str| (key.clone(), entry.to_owned());
+        let switch = |rt: &Runtime<WindowShell>, (key, entry): (PackageKey, String), is_on| {
+            let host = host(rt);
+            let mut core = host.core.borrow_mut();
+            core.extensions_inline(|host, clock| host.set_component_enabled(&key, entry, is_on, clock.now_utc()))
+                .unwrap();
+        };
+        desk.reports(&mut rt, (1, ReloadOutcome::Reloaded), |_| true);
+        settle(&mut rt);
+        assert_eq!(
+            state(&rt, &key),
+            Some(PackageRuntimeState::PendingReload),
+            "the engine is still the one without it"
+        );
+        desk.launcher.engine.lock().unwrap().take().unwrap().ends();
+        desk.runs_engine(&rt);
+        let is_active = |rt: &Runtime<WindowShell>| state(rt, &key) == Some(PackageRuntimeState::Active);
+        desk.reports(&mut rt, (0, ReloadOutcome::Waiting), is_active);
+        switch(&rt, part("skill:skills/using-superpowers/SKILL.md"), false);
+        assert_eq!((state(&rt, &key), asked()), (Some(PackageRuntimeState::PendingReload), (2, 1)));
+
+        let code = plugin_entry(&desk, &key)["entry"]["id"].as_str().unwrap().to_owned();
+        for (is_on, asked_by_then) in [(false, (3, 2)), (true, (4, 3))] {
+            switch(&rt, part(&code), is_on);
+            assert_eq!((state(&rt, &key), asked()), (Some(PackageRuntimeState::PendingReload), asked_by_then));
+        }
+        host(&rt).core.borrow_mut().extensions_inline(|host, clock| host.uninstall(&key, clock.now_utc())).unwrap();
+        assert_eq!((state(&rt, &key), asked()), (None, (5, 4)), "it ran in the engine until now");
     }
 
     /// A press never waits for the ledger. While its lane is busy the window goes on drawing what is on record,
@@ -4085,13 +4393,20 @@ mod tests {
         press_entry(&mut rt, switch);
         assert_eq!(host(&rt).pending_background_jobs(), 2, "the press only queued the change");
         assert_eq!(on_record(&rt), before);
+        let release_next = host(&rt).core.borrow_mut().hold_lane(LaneName::Host);
         press_entry(&mut rt, remove);
         assert_eq!(on_record(&rt), before);
         assert_eq!(desk.published(), published, "nothing was written yet");
 
         release.send(()).unwrap();
+        until(&mut rt, "switched off", |rt| state(rt, &key) == Some(PackageRuntimeState::Disabled));
+        assert_eq!((error(&rt), status(&rt)), (None, says(Message::CustomizationWordOff)));
+        let entries = desk.published_package(&key).unwrap()["entries"].take();
+        assert!(entries.as_array().unwrap().iter().all(|entry| entry["enabled"] == json!(false)), "{entries}");
+
+        release_next.send(()).unwrap();
         settle(&mut rt);
-        assert_eq!((error(&rt), state(&rt, &key), status(&rt)), (None, None, None), "switched off, then removed");
+        assert_eq!((error(&rt), state(&rt, &key), status(&rt)), (None, None, None), "and then removed");
         assert_eq!(desk.published_package(&key), None);
     }
 
@@ -4100,7 +4415,7 @@ mod tests {
     fn the_abilities_of_the_engine_are_changed_on_the_page_and_stay_so() {
         let desk = Desk::new("builtin");
         let mut rt = desk.start();
-        desk.launcher.has_loaded.store(true, Ordering::SeqCst);
+        desk.runs_engine(&rt);
         let review = "customization/builtin/command:review:menu";
         let text = |rt: &Runtime<WindowShell>| page(rt).component::<TextArea>(BUILTIN_TEXT_KEY).unwrap().value.clone();
         let says = |rt: &Runtime<WindowShell>, name: &str| {
@@ -4149,6 +4464,73 @@ mod tests {
         assert_eq!(desk.launcher.loads.lock().unwrap().last(), Some(&json!({})));
     }
 
+    /// What is saved is what the dialog said as it was pressed. What is typed since stays in it, and so does a
+    /// dialog that was opened since, whatever it is for.
+    #[test]
+    fn a_late_answer_closes_only_the_dialog_it_is_for() {
+        let desk = Desk::new("late-answer");
+        let mut offer = Offer::connector(false);
+        let folder =
+            json!({ "type": "string", "title": "Folder", "description": "", "required": false, "sensitive": false });
+        offer.definition["options"] = json!({ "a_folder": folder });
+        let item = ItemRef { id: offer.key().id, scope: offer.key().scope };
+        desk.web.publish(1, std::slice::from_ref(&offer));
+        let mut rt = desk.start();
+        let window = rt.state.window();
+        let act = |rt: &Runtime<WindowShell>, action| host(rt).customization_action(window, action).unwrap();
+        // While the change waits, what the user does meanwhile, and then its answer.
+        let answered_after = |rt: &mut Runtime<WindowShell>, change, meanwhile: &dyn Fn(&Runtime<WindowShell>)| {
+            let release = host(rt).core.borrow_mut().hold_lane(LaneName::Host);
+            act(rt, change);
+            meanwhile(rt);
+            release.send(()).unwrap();
+            settle(rt);
+            assert_eq!(error(rt), None);
+        };
+        press(&mut rt, "app/customize-packages");
+        refresh(&mut rt);
+        act(&rt, CustomizationAction::Install(item.clone()));
+        settle(&mut rt);
+
+        let review = "customization/builtin/command:review:menu";
+        let text = |rt: &Runtime<WindowShell>| Some(page(rt).component::<TextArea>(BUILTIN_TEXT_KEY)?.value.clone());
+        let saves = |rt: &Runtime<WindowShell>| {
+            let host = host(rt);
+            let core = host.core.borrow();
+            let props = core.customization_props(window, core.windows.get(&window).unwrap());
+            feature_customization::intent_action(&props, UiIntent::Command("customization.builtin.save")).unwrap()
+        };
+        press(&mut rt, "app/customize-skills");
+        choose_in(&mut rt, review, Message::CustomizationRewrite);
+        type_text(&mut rt, BUILTIN_TEXT_KEY, "先看接口");
+        let change = saves(&rt);
+        answered_after(&mut rt, change, &|rt| {
+            assert!(host(rt).handle_ime(window, &Ime::Commit(String::from("再看测试")), Some(BUILTIN_TEXT_KEY)));
+        });
+        assert_eq!(text(&rt).as_deref(), Some("先看接口再看测试"), "it was not saved yet");
+        press(&mut rt, "customization/builtin-cancel");
+        choose_in(&mut rt, review, Message::CustomizationRewriteAgain);
+        assert_eq!(text(&rt).as_deref(), Some("先看接口"));
+
+        type_text(&mut rt, BUILTIN_TEXT_KEY, "和测试");
+        let change = saves(&rt);
+        answered_after(&mut rt, change, &|rt| {
+            act(rt, CustomizationAction::CloseDialog);
+            act(rt, CustomizationAction::Open(PageDialog::Defaults));
+        });
+        assert!(page(&rt).find("customization/builtin-defaults").is_some(), "nobody answered it");
+        act(&rt, CustomizationAction::CloseDialog);
+
+        act(&rt, CustomizationAction::OpenOptions(item.clone()));
+        settle(&mut rt);
+        type_text(&mut rt, option_input(0), "/tmp");
+        answered_after(&mut rt, CustomizationAction::SaveOptions(item), &|rt| {
+            act(rt, CustomizationAction::CloseDialog);
+            act(rt, CustomizationAction::Open(PageDialog::Import));
+        });
+        assert!(page(&rt).find(IMPORT_INPUT_KEY).is_some(), "the path was not typed yet");
+    }
+
     #[test]
     fn a_file_that_cannot_be_imported_is_named_so_and_its_path_can_be_corrected() {
         let desk = Desk::new("import-refused");
@@ -4177,6 +4559,78 @@ mod tests {
         .unwrap();
         press(&mut rt, IMPORT_KEY);
         assert_eq!((error(&rt), page(&rt).find("customization/consent").is_some()), (None, true));
+    }
+
+    /// The page is left by a key command, by the press on a notice or for another field while letters are composed
+    /// in a field of a dialog: they stay in the field they were written in, and never go into that of another
+    /// dialog that has the same key.
+    #[test]
+    fn unfinished_letters_stay_with_the_dialog_they_were_written_in() {
+        let desk = Desk::new("options-composed");
+        let mut offer = Offer::connector(false);
+        let option = |title: &str, secret: bool| json!({ "type": "string", "title": title, "description": title, "required": false, "sensitive": secret });
+        offer.definition["options"] = json!({ "a_folder": option("Folder", false), "b_key": option("Key", true) });
+        let mut second = offer.clone();
+        (second.definition["id"], second.definition["name"]) = (json!("package:second"), json!("second"));
+        let [own, other] = [&offer, &second].map(|offer| ItemRef { id: offer.key().id, scope: offer.key().scope });
+        desk.web.publish(1, &[offer, second]);
+        let mut rt = desk.start();
+        let window = rt.state.window();
+        let act = |rt: &mut Runtime<WindowShell>, action: CustomizationAction| {
+            host(rt).customization_action(window, action).unwrap();
+            settle(rt);
+        };
+        press(&mut rt, "app/customize-packages");
+        refresh(&mut rt);
+        act(&mut rt, CustomizationAction::Install(own.clone()));
+        act(&mut rt, CustomizationAction::Install(other.clone()));
+        act(&mut rt, CustomizationAction::OpenOptions(own.clone()));
+        assert_eq!(error(&rt), None);
+        let compose = |rt: &mut Runtime<WindowShell>, at: &str| {
+            press_only(rt, at);
+            rt.ime(Ime::Preedit(String::from("zi ti"), None, Vec::new()));
+            rt.frame(0.0);
+        };
+
+        compose(&mut rt, option_input(0));
+        host(&rt).set_surface(window, Surface::Settings);
+        assert!(system_ended(&mut rt), "the system goes on with it");
+        host(&rt).set_surface(window, Surface::Customization);
+        settle(&mut rt);
+        assert_eq!(field(&rt, option_input(0)).as_deref(), Some("zi ti"), "left by a key command");
+
+        compose(&mut rt, option_input(0));
+        rt.update(|_, tx| tx.focus(option_input(1), true));
+        assert!(system_ended(&mut rt));
+        compose(&mut rt, option_input(1));
+        host(&rt).set_surface(window, Surface::Settings);
+        assert!(system_ended(&mut rt));
+        host(&rt).set_surface(window, Surface::Customization);
+        settle(&mut rt);
+        let both = |rt: &Runtime<WindowShell>| [0, 1].map(|at| field(rt, option_input(at)).unwrap());
+        assert_eq!(both(&rt), ["zi tizi ti", ""], "a secret one keeps no dots");
+
+        compose(&mut rt, option_input(0));
+        host(&rt).customization_action(window, CustomizationAction::OpenOptions(other)).unwrap();
+        system_ended(&mut rt);
+        settle(&mut rt);
+        assert_eq!(field(&rt, option_input(0)).as_deref(), Some(""), "the other package was never typed for");
+        act(&mut rt, CustomizationAction::OpenOptions(own));
+        compose(&mut rt, option_input(0));
+        press(&mut rt, "customization/options-cancel");
+        press(&mut rt, "customization/detail-options");
+        assert_eq!(field(&rt, option_input(0)).as_deref(), Some(""), "what was given up is not there again");
+        press(&mut rt, "customization/options-cancel");
+
+        // The words for one ability of the engine are not those for the next.
+        press(&mut rt, "app/customize-agents");
+        act(&mut rt, CustomizationAction::Open(PageDialog::Rewrite(0)));
+        compose(&mut rt, BUILTIN_TEXT_KEY);
+        host(&rt).customization_action(window, CustomizationAction::Open(PageDialog::Rewrite(1))).unwrap();
+        system_ended(&mut rt);
+        settle(&mut rt);
+        let words = page(&rt).component::<TextArea>(BUILTIN_TEXT_KEY).unwrap().value.clone();
+        assert_eq!(words, "");
     }
 
     /// `PluginOption` of the kernel: a number is one, and what does not fit saves none of the form.

@@ -5,17 +5,15 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use codepuppy_contracts::primitives::UtcTimestamp;
 use codepuppy_contracts::system::SystemFailure;
 use codepuppy_extensions::encoding::format_iso_utc;
-use codepuppy_platform::system::files::{Handed, SystemFilesPort};
+use codepuppy_platform::system::files::Handed;
 use codepuppy_platform::system::log_files::LogPort;
 use codepuppy_platform::system::logs::LogArchivePort;
 use codepuppy_ui::I18nCatalog;
 
 use super::*;
 use crate::composition::engine::{EngineDemand, EngineHold};
-use crate::shell::{Placed, SystemAsk};
 
 /// How long an export waits for the last lines at most.
 const WRITTEN_WITHIN: Duration = Duration::from_secs(2);
@@ -58,8 +56,6 @@ pub enum EngineRestart {
 /// What the host keeps of it.
 pub(in crate::application) struct Diagnosis {
     logs: Option<Logs>,
-    /// Shows a file in its folder.
-    files: Option<Arc<dyn SystemFilesPort>>,
     export: LogsExport,
     restart: EngineRestart,
 }
@@ -67,8 +63,8 @@ pub(in crate::application) struct Diagnosis {
 const RESTART: &str = "engine.restart";
 
 impl Diagnosis {
-    pub(super) fn new(logs: Option<Logs>, files: Option<Arc<dyn SystemFilesPort>>) -> Self {
-        Self { logs, files, export: LogsExport::Idle, restart: EngineRestart::Idle }
+    pub(super) const fn new(logs: Option<Logs>) -> Self {
+        Self { logs, export: LogsExport::Idle, restart: EngineRestart::Idle }
     }
 
     pub(in crate::application) const fn export(&self) -> &LogsExport {
@@ -99,7 +95,7 @@ impl HostCore {
             wanted: Placed::Logs,
             title: I18nCatalog::new(locale).text(Message::CommandExportLogs).trim_end_matches(['…', '.']).to_owned(),
             directory: logs.downloads.clone(),
-            name: format!("codepuppy-debug-{}.zip", stamp(self.kernel.clock.now_utc())),
+            name: format!("codepuppy-debug-{}.zip", stamp(&format_iso_utc(self.kernel.clock.now_utc()))),
         };
         self.windows.ask_system(window, ask);
         Ok(())
@@ -115,10 +111,9 @@ impl HostCore {
         // The settings say it themselves.
         let is_said = self.windows.get(&window).is_some_and(|state| state.shows(Surface::Settings));
         let refused = (!is_said).then_some(NOT_EXPORTED);
-        let Diagnosis { logs, files, .. } = &self.system.diagnosis;
-        let (Some(Logs { log, archive, folders, .. }), files) = (logs.clone(), files.clone()) else {
-            return Err(NOT_EXPORTED);
-        };
+        let logs = self.system.diagnosis.logs.clone();
+        let Some(Logs { log, archive, folders, .. }) = logs else { return Err(NOT_EXPORTED) };
+        let (files, writes) = (self.system.files.clone(), Arc::clone(&self.kernel.writes));
         let to = match place {
             Ok(Some(to)) => to,
             Ok(None) => return Ok(()),
@@ -130,6 +125,8 @@ impl HostCore {
         };
         let about = self.about_this_run();
         let export = move || -> Settle<SystemScope> {
+            // It is put together in the data root, which no clear empties meanwhile.
+            let _writing = writes.enter(|_| {});
             log.settle(WRITTEN_WITHIN);
             let folders = folders.iter().map(|(name, folder)| (*name, folder.as_path())).collect::<Vec<_>>();
             let exported = archive.export(&folders, &about, &to);
@@ -224,10 +221,4 @@ impl DesktopHost {
         let asked = self.core.borrow_mut().restart_engine(window);
         self.record_intent_result(window, asked);
     }
-}
-
-/// The time in the name of a file.
-fn stamp(at: UtcTimestamp) -> String {
-    let iso = format_iso_utc(at);
-    iso.split('.').next().unwrap_or(&iso).replace(['-', ':'], "")
 }

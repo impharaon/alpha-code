@@ -46,7 +46,7 @@ grep -cE '(^|[^A-Za-z0-9_])ALPHA_|\.alpha-code-signing' ~/.codepuppy-signing/sig
   常量在 `packages/ext/host/main/codepuppy-environment.ts` 的 `UPDATE_FEED_HOSTS` 与 `packages/ext/host/shared/codepuppy-config.ts` 的 `CODEPUPPY_GITHUB_RELAY_HOST`;发布步骤不变。
 - `CODEPUPPY_SIGN=1` → Developer ID 签名 + 公证;否则 ad-hoc(仅本机双击)。
 - `notarize` 是 boolean(electron-builder 26.x);team/凭证走 env。
-- 搜索工具随包带 ripgrep:prebuild 的 `scripts/build-ripgrep.ts` 按引擎 `packages/core/src/ripgrep/binary.ts` 钉住的版本与 sha256
+- 搜索工具随包带 ripgrep:prebuild 的 `packages/ext/scripts/build-ripgrep.ts` 按引擎 `packages/core/src/ripgrep/binary.ts` 钉住的版本与 sha256
   取目标架构那一份(不符即红;下载缓存 `~/Library/Caches/codepuppy/ripgrep/`),装进 `<Resources>/ripgrep/`(rg + COPYING / LICENSE-MIT / UNLICENSE),
   随应用签名;afterPack 核对 `ripgrep/rg` 在、可执行、含目标片。运行时 `server.ts` 把 `<Resources>/ripgrep` 追加到引擎 `PATH` **末尾**:
   用户自己的 `rg` 照旧优先;它因此也出现在用户 shell 命令与 MCP 子进程的 `PATH` 末尾。随包文件缺失或不可执行时,引擎退回它原有的下载路径。
@@ -105,7 +105,7 @@ ALPHA_ENV=prod OPENCODE_CHANNEL=prod bun run release:verify <版本> --repo imph
 #    离线校验: bun scripts/sync-catalog-snapshot.mjs --from-dir <目录发布方 checkout 或导出根>
 #    输入必须包含 public/catalog/v2 的 trust、snapshot、stable、advisories、签名及指针载荷。
 #    未构建的 checkout 先按目录发布方的 catalog-publish build 流程导出签名代，再传导出根；脚本不重签。
-#    resources/catalog-v2/snapshot.json 保存原签名字节；元信息在 codepuppy-catalog.snapshot.json，均禁止手编。
+#    packages/ext/resources/catalog-v2/snapshot.json 保存原签名字节；元信息在 codepuppy-catalog.snapshot.json，均禁止手编。
 #    同一份字节同时写进原生端 codepuppy-desktop/apps/desktop/assets/catalog.json（原生端不读本包）。
 #    first-party 包由 resources/bundled-packages 的规范声明经内核 bundled 适配器读取 appResources。
 #    extension seed 与独立 extension-package vendor lock 已退役。清除 cache/ 不清除 state/packages.db 的防回滚基线。
@@ -230,10 +230,10 @@ curl -sL -o /dev/null -w "%{http_code}\n" \
 ### 随包 Office 运行时(#1564)
 
 Word / Excel / PowerPoint / PDF 四个文档工具的命令是 `<Resources>/office-runtime/bin/python3 -I -B <Resources>/office-mcp/server.py <格式> {workspace}`
-—— 不要用户装 uv,也不在第一次使用时下载依赖。`office-runtime/` 由 `packages/ui-mac/scripts/build-office-runtime.ts`
-在 prebuild 里按目标架构产出(落 `native/office-runtime/build/<arch>/`,gitignore;extraResources 只装目标架构那一份):
+—— 不要用户装 uv,也不在第一次使用时下载依赖。`office-runtime/` 由 `packages/ext/scripts/build-office-runtime.ts`
+在 prebuild 里按目标架构产出(落 `packages/ext/native/office-runtime/build/<arch>/`,gitignore;extraResources 只装目标架构那一份):
 
-- 钉版:`resources/office-runtime/requirements.in`(五个顶层包)、`requirements-arm64.lock` / `requirements-x64.lock`
+- 钉版:`packages/ext/resources/office-runtime/requirements.in`(五个顶层包)、`requirements-arm64.lock` / `requirements-x64.lock`
   (完整传递闭包 + sha256,文件头记着生成命令 `uv pip compile … --python-platform <triple> --generate-hashes`;
   升级任何一个包就重跑这两条)、`office-runtime.lock`(python-build-standalone CPython 的 URL + sha256,以及闭包的依赖图)。
   闭包是否完整由 `src/main/office-runtime-lock.test.ts` 判。

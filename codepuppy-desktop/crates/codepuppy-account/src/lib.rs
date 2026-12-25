@@ -5,7 +5,7 @@
 //! resolver; [`claims`] the typed account models; [`overview`] what the account has, for display;
 //! [`credentials`] the purpose-keyed, redacted credential tables; [`service`] the
 //! [`AccountService`] state machine with the account-epoch fence and the single-flight renewal
-//! coalescer; [`gateway`] the sign-in network need
+//! coalescer, and `renewal` when credentials are renewed ahead of their end; [`gateway`] the sign-in network need
 //! ([`AccountGateway`]) and the PKCE encoding; [`sealing`] the key-store need
 //! ([`CredentialSealer`]). The domain performs no I/O: time comes from a `ClockPort`, every
 //! durable write goes through [`Ports`], and `codepuppy-platform` implements the two needs.
@@ -16,6 +16,7 @@ pub mod credentials;
 pub mod environments;
 pub mod gateway;
 pub mod overview;
+mod renewal;
 pub mod sealing;
 pub mod service;
 
@@ -38,8 +39,8 @@ pub use credentials::{
 };
 pub use environments::{
     DiscoveredEndpoints, Edition, EndpointError, EndpointInputs, EndpointKey, EndpointSet, EndpointSource, EndpointUrl,
-    EnvironmentTier, EnvironmentsError, EnvironmentsV1, ModelRoute, ProcessEndpointOverrides, RegistryPolicy,
-    RouteMode, RouteSelection,
+    EnvironmentTier, EnvironmentsError, EnvironmentsV1, GITHUB_RELAY_HOST, ModelRoute, ProcessEndpointOverrides,
+    RegistryPolicy, RouteMode, RouteSelection,
 };
 pub use gateway::{
     AccountGateway, GatewayError, NONCE_BYTES, UnavailableAccountGateway, VERIFIER_BYTES, WalletSession, base64url,

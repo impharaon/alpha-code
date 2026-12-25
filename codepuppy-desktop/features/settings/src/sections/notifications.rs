@@ -102,7 +102,8 @@ impl AlertKind {
         }
     }
 
-    const fn notified(self, notifications: &NotificationSettings) -> bool {
+    /// Whether the user wants a notice of it.
+    pub const fn notified(self, notifications: &NotificationSettings) -> bool {
         match self {
             Self::Agent => notifications.agent,
             Self::Permissions => notifications.permissions,
@@ -110,7 +111,8 @@ impl AlertKind {
         }
     }
 
-    const fn sound_enabled(self, sounds: &SoundSettings) -> bool {
+    /// Whether they want to hear of it.
+    pub const fn sound_enabled(self, sounds: &SoundSettings) -> bool {
         match self {
             Self::Agent => sounds.agent_enabled,
             Self::Permissions => sounds.permissions_enabled,

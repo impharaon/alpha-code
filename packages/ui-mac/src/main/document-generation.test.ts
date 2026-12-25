@@ -40,7 +40,7 @@ test("one generation answers the ext host, shows its preparation as one launch r
   cpSync(join(import.meta.dir, "fixtures/office-python-darwin-arm64.header.bin"), officePythonPath(join(resourcesRoot, "office-runtime"), "darwin"))
   chmodSync(officePythonPath(join(resourcesRoot, "office-runtime"), "darwin"), 0o755)
   ledgers.push(await installOfficePackage(root))
-  cpSync(join(import.meta.dir, "../../resources/document-runtime"), join(resourcesRoot, "document-runtime"), { recursive: true })
+  cpSync(join(import.meta.dir, "../../../ext/resources/document-runtime"), join(resourcesRoot, "document-runtime"), { recursive: true })
   const workspace = join(root, "workspace"); mkdirSync(workspace)
   const caller = { location: { directory: workspace }, sessionID: "ses_document" } as DocumentCaller
   let downloads = 0
@@ -112,7 +112,7 @@ test("an unpack failure gives the row's assistant entry the real diagnostic of t
   cpSync(join(import.meta.dir, "fixtures/office-python-darwin-arm64.header.bin"), officePythonPath(join(resourcesRoot, "office-runtime"), "darwin"))
   chmodSync(officePythonPath(join(resourcesRoot, "office-runtime"), "darwin"), 0o755)
   ledgers.push(await installOfficePackage(root))
-  cpSync(join(import.meta.dir, "../../resources/document-runtime"), join(resourcesRoot, "document-runtime"), { recursive: true })
+  cpSync(join(import.meta.dir, "../../../ext/resources/document-runtime"), join(resourcesRoot, "document-runtime"), { recursive: true })
   const workspace = join(root, "workspace"); mkdirSync(workspace)
   const caller = { location: { directory: workspace }, sessionID: "ses_document" } as DocumentCaller
   const launches = createConnectorLaunchState("4", {
@@ -163,7 +163,7 @@ test("the document environment names a missing or turned-off Office documents pl
   mkdirSync(join(resourcesRoot, "office-runtime", "bin"), { recursive: true })
   cpSync(join(import.meta.dir, "fixtures/office-python-darwin-arm64.header.bin"), officePythonPath(join(resourcesRoot, "office-runtime"), "darwin"))
   chmodSync(officePythonPath(join(resourcesRoot, "office-runtime"), "darwin"), 0o755)
-  cpSync(join(import.meta.dir, "../../resources/document-runtime"), join(resourcesRoot, "document-runtime"), { recursive: true })
+  cpSync(join(import.meta.dir, "../../../ext/resources/document-runtime"), join(resourcesRoot, "document-runtime"), { recursive: true })
   const workspace = join(root, "workspace"); mkdirSync(workspace)
   const caller = { location: { directory: workspace }, sessionID: "ses_document" } as DocumentCaller
   const launches = createConnectorLaunchState("5", {

@@ -16,6 +16,7 @@ use codepuppy_session::DraftKey;
 use codepuppy_session::composer::Offer;
 use codepuppy_ui::{Column, Columns, DesktopTheme, Locale, Node, ThemeChoice};
 use codepuppy_workspace::DeepLinkRoute;
+use feature_customization::{PageDialog, Shown};
 use feature_models::CustomProviderField;
 use feature_models::providers::PLATFORM_SEARCH_KEY;
 use feature_settings::ProblemView;
@@ -146,9 +147,10 @@ pub struct ChatSlot {
 /// Something a window was asked to open and has not opened yet.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Opening {
-    /// The folder the window starts in.
-    Folder(CanonicalDirectory),
-    Link(DeepLinkRoute),
+    /// The folder the window starts in. `by_user` says that they named it.
+    Folder { directory: CanonicalDirectory, by_user: bool },
+    /// The page a link names. A chat of another folder the user goes to themselves (`by_user`) is one too.
+    Link { route: DeepLinkRoute, by_user: bool },
 }
 
 /// What is shown of `typed` in a field for a key: a dot for each character.
@@ -232,6 +234,8 @@ impl PageTextField {
 pub(crate) enum TextOwner {
     Question(ElicitationRequestId),
     Automation(AutomationId),
+    /// Of this dialog of the Customization Center, about what it shows there.
+    Dialog(Shown, PageDialog),
 }
 
 /// What the input method composes in a text field that is no draft and no setting.

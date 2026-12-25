@@ -25,21 +25,21 @@ use crate::runtime_snapshot::ExtensionRuntimeSnapshotV1;
 
 /// One owner-only document at a fixed path.
 #[derive(Clone)]
-struct DocumentFile {
+pub(crate) struct DocumentFile {
     path: PathBuf,
     hardening: Arc<dyn WriteHardening>,
 }
 
 impl DocumentFile {
-    fn new(path: &Path, hardening: Arc<dyn WriteHardening>) -> Self {
+    pub(crate) fn new(path: &Path, hardening: Arc<dyn WriteHardening>) -> Self {
         Self { path: path.to_path_buf(), hardening }
     }
 
-    fn read(&self) -> Result<RawReadOutcome, StorageFailure> {
+    pub(crate) fn read(&self) -> Result<RawReadOutcome, StorageFailure> {
         read_raw(&self.path)
     }
 
-    fn commit(&self, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
+    pub(crate) fn commit(&self, bytes: &[u8]) -> Result<(), MutationFailure<StorageFailure>> {
         write_durable(&self.path, bytes, Confidentiality::OwnerOnly, self.hardening.as_ref())
     }
 }

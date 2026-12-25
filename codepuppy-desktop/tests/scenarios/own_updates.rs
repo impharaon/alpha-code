@@ -310,6 +310,69 @@ fn a_release_that_cannot_be_handed_over_stays_ready_and_the_application_goes_on(
     assert!(quits(&mut rt), "the next press works");
 }
 
+/// Something cleaned the disk since the release was fetched. The user has pressed already: it is fetched once
+/// more and put in place, and they only see that it takes longer.
+#[test]
+fn a_release_whose_files_are_gone_is_fetched_again_and_put_in_place() {
+    let installed = Installed::new("update-gone", Releases::offers("0.5.0"));
+    let (host, window, mut rt) = installed.open();
+    until(&host, "the release", |state| *state == ready("0.5.0"));
+    installed.releases.calls();
+    installed.releases.loses_the_files();
+    redraw(&mut rt);
+    press_only(&mut rt, INSTALL_KEY);
+    poll_until(&host, "the end of it", |host| host.pending_background_jobs() == 0);
+    assert_eq!(installed.releases.calls(), ["install ", "check", "fetch 0.5.0", "install 0.5.0"]);
+    assert_eq!(host.job_error(window), None);
+    says(&mut rt, "正在安装更新 0.5.0…", &[]);
+    assert!(quits(&mut rt));
+}
+
+/// Nothing is ready any more and it cannot be fetched now: the user is told so, and can have it tried again.
+#[test]
+fn a_release_whose_files_are_gone_is_not_called_ready_while_it_cannot_be_fetched() {
+    let installed = Installed::new("update-gone-offline", Releases::offers("0.5.0"));
+    let (host, window, mut rt) = installed.open();
+    until(&host, "the release", |state| *state == ready("0.5.0"));
+    installed.releases.calls();
+    installed.releases.loses_the_files();
+    installed.releases.newest(Err(UNREACHABLE));
+    redraw(&mut rt);
+    press_only(&mut rt, INSTALL_KEY);
+    poll_until(&host, "the end of it", |host| host.pending_background_jobs() == 0);
+    says(&mut rt, "更新没成功", &[RETRY_KEY, DISMISS_KEY]);
+    // The menu asks the feed, too, and does not answer with what is gone.
+    host.run_command(window, Command::CheckForUpdates).unwrap();
+    poll_until(&host, "the end of it", |host| host.pending_background_jobs() == 0);
+    says(&mut rt, "更新没成功", &[RETRY_KEY, DISMISS_KEY]);
+    installed.releases.newest(Ok(Some("0.5.0")));
+    press_only(&mut rt, RETRY_KEY);
+    until(&host, "the release", |state| *state == ready("0.5.0"));
+    assert_eq!(installed.releases.calls(), ["install ", "check", "check", "check", "fetch 0.5.0"]);
+    redraw(&mut rt);
+    press_only(&mut rt, INSTALL_KEY);
+    poll_until(&host, "the hand-over", |host| host.pending_background_jobs() == 0);
+    assert!(quits(&mut rt));
+}
+
+/// Whatever removes the files does it each time. The release is not fetched for ever.
+#[test]
+fn a_release_whose_files_are_gone_again_is_not_fetched_for_ever() {
+    let installed = Installed::new("update-gone-again", Releases::offers("0.5.0"));
+    installed.releases.loses_the_files_each_time();
+    let (host, window, mut rt) = installed.open();
+    until(&host, "the release", |state| *state == ready("0.5.0"));
+    installed.releases.calls();
+    redraw(&mut rt);
+    press_only(&mut rt, INSTALL_KEY);
+    poll_until(&host, "the end of it", |host| host.pending_background_jobs() == 0);
+    let once_more = ["install 0.5.0", "check", "fetch 0.5.0", "install 0.5.0"];
+    assert_eq!(installed.releases.calls(), once_more);
+    assert_eq!(host.job_error(window), None, "it is said once");
+    says(&mut rt, "更新没成功", &[RETRY_KEY, DISMISS_KEY]);
+    assert!(!quits(&mut rt));
+}
+
 /// The application comes back as the old one because the new one did not start: the user is told, and nothing
 /// takes the words away until they do something.
 #[test]

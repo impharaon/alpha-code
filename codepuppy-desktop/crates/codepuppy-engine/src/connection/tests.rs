@@ -4,6 +4,7 @@ use std::time::Instant;
 
 use codepuppy_contracts::entities::CanonicalDirectory;
 use codepuppy_contracts::primitives::Sha256Digest;
+use codepuppy_permissions::tool_policy::ToolPolicyState;
 use codepuppy_session::timeline::{EventSeq, HistoryExecution, SessionTimeline};
 use codepuppy_session::tool_display::TrustedToolBindings;
 use codepuppy_session::{ExecutionStatus, ListedProject};
@@ -734,7 +735,7 @@ fn a_connector_is_found_in_the_folder_that_has_it_and_signed_in_to_there() {
     assert_eq!(engine.connector("absent", Some(&CanonicalDirectory::new("/a").unwrap())), Ok(None));
     let here = engine.connector("notes", Some(&CanonicalDirectory::new("/a").unwrap())).unwrap().unwrap();
     assert_eq!(here.state, ConnectorState::Disabled);
-    assert_eq!(engine.start_sign_in(&here), Err(EngineReadError::Refused), "nothing to sign in to");
+    assert_eq!(engine.start_sign_in(&here), Err(EngineReadError::Refused.into()), "nothing to sign in to");
     engine.disconnect_connector(&here).unwrap();
     assert_eq!(switched_off.load(Ordering::SeqCst), 1, "in the folder it was found in");
 
@@ -781,6 +782,104 @@ fn every_sign_in_an_engine_keeps_is_removed_and_one_that_stays_is_seen() {
     let asked = |line: &str| server.lines().iter().filter(|asked| *asked == line).count();
     let removed = ["cred_1", "cred_2", "cred_3"].map(|id| asked(&format!("DELETE /api/credential/{id}")));
     assert_eq!(removed, [1, 2, 1], "the others went the first time");
+}
+
+/// The connection of the user to `server`, which lasts as long as the first of both.
+pub(super) fn connect(server: &LoopbackServer) -> (EngineConnections, EngineConnectionHandle) {
+    let connections = EngineConnections::new();
+    let handle = connections.open(external(server, 1)).unwrap();
+    (connections, handle)
+}
+
+/// Shapes of `Integration.Info`, `Integration.Attempt` and `Integration.AttemptStatus`.
+#[test]
+fn a_service_that_wants_no_sign_in_is_named_and_a_sign_out_deletes_only_the_sign_ins_with_it() {
+    let begins = AtomicUsize::new(0);
+    let server = LoopbackServer::start(move |request| {
+        let line = request.line();
+        match line.split('?').next().unwrap() {
+            "GET /api/mcp" => {
+                let status = json!({ "status": "needs_auth", "error": "[codepuppy:auth] sign in first" });
+                Reply::Json(200, json!({ "data": [{ "name": "notes", "status": status, "integrationID": "mcp_1" }] }))
+            }
+            "GET /api/integration/mcp_1" => {
+                let held = json!([
+                    { "type": "credential", "id": "cred_1", "method": "oauth", "status": "expired" },
+                    { "type": "credential", "id": "cred_key", "method": "key" },
+                    { "type": "env", "name": "NOTES" },
+                ]);
+                let methods = json!([{ "type": "oauth", "id": "m1" }]);
+                Reply::Json(200, json!({ "data": { "id": "mcp_1", "methods": methods, "connections": held } }))
+            }
+            "POST /api/integration/mcp_1/connect/oauth" if begins.fetch_add(1, Ordering::SeqCst) == 0 => {
+                let message = "[codepuppy:invalid_client] Client registration rejected (HTTP 400)";
+                Reply::Json(400, json!({ "_tag": "InvalidRequestError", "message": message }))
+            }
+            "POST /api/integration/mcp_1/connect/oauth" => {
+                let attempt = json!({ "attemptID": "con_1", "url": "https://sign.in/", "paste": true });
+                Reply::Json(200, json!({ "data": attempt }))
+            }
+            "POST /api/integration/mcp_1/connect/oauth/con_1/complete"
+                if request.json() == json!({ "code": "http://127.0.0.1:1/back?code=c" }) =>
+            {
+                Reply::Json(204, Value::Null)
+            }
+            "GET /api/integration/mcp_1/connect/oauth/con_1" => {
+                let message = "[codepuppy:access_denied] The user said no";
+                Reply::Json(200, json!({ "data": { "status": "failed", "message": message } }))
+            }
+            "DELETE /api/credential/cred_1" => Reply::Json(204, Value::Null),
+            _ => error(404, "NotFound"),
+        }
+    });
+    let (_connections, engine) = connect(&server);
+    let found = engine.connector("notes", Some(&CanonicalDirectory::new("/a").unwrap())).unwrap().unwrap();
+    assert_eq!(found.why(), Some("[codepuppy:auth] sign in first"));
+    assert_eq!(engine.is_signed_in(&found), Ok(false), "what expired signs nobody in");
+
+    let refused =
+        Err(SignInRefusal::NotBegun("[codepuppy:invalid_client] Client registration rejected (HTTP 400)".into()));
+    assert_eq!(engine.start_sign_in(&found), refused);
+    let sign_in = engine.start_sign_in(&found).unwrap();
+    assert!(sign_in.takes_page);
+    engine.hand_in_page(&sign_in, "http://127.0.0.1:1/back?code=c").unwrap();
+    let denied = SignInState::Failed("[codepuppy:access_denied] The user said no".into());
+    assert_eq!(engine.sign_in_state(&sign_in), Ok(denied));
+
+    engine.sign_out(&found).unwrap();
+    let deleted: Vec<_> = server.lines().into_iter().filter(|line| line.contains("DELETE")).collect();
+    assert_eq!(deleted, ["DELETE /api/credential/cred_1"]);
+}
+
+/// A reduced answer of the real extension (`packages/ext/src/policy/inventory.ts`).
+#[test]
+fn the_tools_of_the_connectors_are_read_with_the_rule_each_goes_by() {
+    let server = LoopbackServer::start(|request| {
+        assert_eq!(request.line(), "POST /api/rpc/codepuppy.tool-policy/inventory?location%5Bdirectory%5D=%2Fa");
+        let tool = |source: &str, origin: &str, name: &str, state: &str| {
+            json!({
+                "canonical": format!("{source}:{origin}:{name}"), "technicalId": name,
+                "identity": { "source": source, "origin": origin, "name": name },
+                "effective": { "state": state, "reason": { "kind": "default" } },
+            })
+        };
+        let service =
+            |source: &str, origin: &str, tools: Value| json!({ "source": source, "origin": origin, "tools": tools });
+        let services = json!([
+            service("builtin", "codepuppy", json!([tool("builtin", "codepuppy", "read", "enabled")])),
+            service(
+                "mcp",
+                "notes",
+                json!([tool("mcp", "notes", "search", "ask"), tool("mcp", "notes", "drop", "disabled")])
+            ),
+        ]);
+        Reply::Json(200, json!({ "output": { "services": services } }))
+    });
+    let (_connections, engine) = connect(&server);
+    let tools = engine.connector_tools(&CanonicalDirectory::new("/a").unwrap()).unwrap();
+    let told: Vec<_> = tools["notes"].iter().map(|tool| (tool.name.as_str(), tool.rule)).collect();
+    assert_eq!(told, [("search", ToolPolicyState::Ask), ("drop", ToolPolicyState::Disabled)]);
+    assert_eq!(tools.len(), 1, "the tools of the engine are no connector's");
 }
 
 #[test]

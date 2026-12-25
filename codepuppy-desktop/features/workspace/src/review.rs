@@ -47,7 +47,7 @@ pub(crate) fn change_at(props: &ViewProps, index: usize) -> Option<FeatureAction
     let width = CHANGE_BUTTONS.len();
     let change = props.changes.as_ref()?.get(index / width)?;
     let action = ChangeAction::ALL.get(index % width).copied()?;
-    Some(FeatureAction::Change { path: change.path.clone(), action })
+    Some(FeatureAction::Change { path: change.path.clone(), seen: change.seen.clone(), action })
 }
 
 fn change_entry(change: &ChangedFileView) -> String {

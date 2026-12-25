@@ -578,6 +578,7 @@ mod tests {
                 git(GitError::Refused),
                 git(GitError::TimedOut),
                 git(GitError::TooLarge),
+                git(GitError::Changed),
                 WorkspaceError::TerminalNotStarted.into(),
                 WorkspaceError::UnknownLease.into(),
                 WorkspaceError::ReleaseFailed.into(),

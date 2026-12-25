@@ -723,6 +723,10 @@ messages! {
     }
     WorkspaceGitMissing = "workspace.git.missing" { zh: "没有找到 Git，请先安装", en: "Git wasn’t found. Install it first." }
     WorkspaceGitRefused = "workspace.git.refused" { zh: "Git 没有执行这次操作，文件没有改动", en: "Git didn’t do this. Nothing was changed." }
+    WorkspaceGitChanged = "workspace.git.changed" {
+        zh: "这个文件刚才又变了，没有动它，列表已经更新",
+        en: "This file changed again, so it was left as it is. The list is up to date."
+    }
     WorkspaceGitTimedOut = "workspace.git.timed-out" {
         zh: "Git 没有及时完成，请先核对改动列表",
         en: "Git didn’t finish in time. Check the list of changes first."

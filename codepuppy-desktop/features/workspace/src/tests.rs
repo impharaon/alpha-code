@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use codepuppy_contracts::entities::{CanonicalDirectory, WorkspaceId};
-use codepuppy_contracts::primitives::{LeaseGeneration, LeaseId, LeaseOwner, ResourceLease};
+use codepuppy_contracts::primitives::{LeaseGeneration, LeaseId, LeaseOwner, ResourceLease, RevisionToken};
 use codepuppy_contracts::terminal::{TerminalLine, TerminalLook, TerminalRun};
 use codepuppy_ui::components::{
     CodeView, JsonRow, JsonWords, PreviewCard, PreviewFrame, PreviewPicture, RailEmpty, Status, all_files_key,
@@ -154,8 +154,15 @@ fn page() -> ViewProps {
                 kind: ChangeKind::Modified,
                 additions: 3,
                 deletions: 1,
+                seen: Some(RevisionToken::of_bytes(b"main")),
             },
-            ChangedFileView { path: String::from("README.md"), kind: ChangeKind::Added, additions: 12, deletions: 0 },
+            ChangedFileView {
+                path: String::from("README.md"),
+                kind: ChangeKind::Added,
+                additions: 12,
+                deletions: 0,
+                seen: Some(RevisionToken::of_bytes(b"read me")),
+            },
         ]),
         selected_change: Some(String::from("src/main.rs")),
         hunks: vec![UnifiedDiffHunkView {
@@ -363,20 +370,30 @@ fn changes_offer_open_stage_and_revert_and_show_the_unified_diff() {
     assert_eq!((first.role(), first.label()), (A11yRole::ListItem, Some("M src/main.rs  +3 −1")));
     assert_eq!(a11y(&rt, &action_list_key(CHANGES_KEY, 1, "stage")).role(), A11yRole::Button);
 
+    // The press says which file was seen, for the host to leave another one alone.
+    let main = Some(RevisionToken::of_bytes(b"main"));
     let intent = press(&mut rt, &action_list_key(CHANGES_KEY, 1, "stage")).unwrap();
     assert_eq!(
         intent_action(&props, intent),
-        Some(FeatureAction::Change { path: String::from("README.md"), action: ChangeAction::Stage })
+        Some(FeatureAction::Change {
+            path: String::from("README.md"),
+            seen: Some(RevisionToken::of_bytes(b"read me")),
+            action: ChangeAction::Stage
+        })
     );
     let intent = press(&mut rt, &action_list_key(CHANGES_KEY, 0, "revert")).unwrap();
     assert_eq!(
         intent_action(&props, intent),
-        Some(FeatureAction::Change { path: String::from("src/main.rs"), action: ChangeAction::Revert })
+        Some(FeatureAction::Change {
+            path: String::from("src/main.rs"),
+            seen: main.clone(),
+            action: ChangeAction::Revert
+        })
     );
     let intent = press(&mut rt, &action_list_key(CHANGES_KEY, 0, "open")).unwrap();
     assert_eq!(
         intent_action(&props, intent),
-        Some(FeatureAction::Change { path: String::from("src/main.rs"), action: ChangeAction::Open })
+        Some(FeatureAction::Change { path: String::from("src/main.rs"), seen: main, action: ChangeAction::Open })
     );
 
     let line = |kind, number, text: &str| DiffRow::Line(DiffLine { kind, number: Some(number), text: Arc::from(text) });
@@ -828,6 +845,7 @@ fn a_long_way_to_a_folder_stays_inside_the_rail() {
         kind: ChangeKind::Modified,
         additions: 1200,
         deletions: 3400,
+        seen: None,
     };
     let far = ViewProps {
         directory: Some(directory.clone()),

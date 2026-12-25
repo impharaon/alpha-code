@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use codepuppy_contracts::entities::McpAppViewId;
+use codepuppy_contracts::primitives::RevisionToken;
 use codepuppy_contracts::storage::StorageFailure;
 use codepuppy_platform::pty::{PtySessionSpec, interactive_shell};
 use codepuppy_platform::web_surface::{McpAppBinding, PreviewSurfaces, ViewContainer};
@@ -1587,9 +1588,15 @@ impl HostCore {
         self.look_again(window)
     }
 
-    /// Opens, stages or puts back one changed file. The list and the diff are read again afterwards,
-    /// whether or not git agreed.
-    fn change_file(&mut self, window: WindowId, path: String, action: ChangeAction) -> Result<(), HostError> {
+    /// Opens, stages or puts back one changed file, the one that was `seen`. The list and the diff are read
+    /// again afterwards, whether or not git agreed.
+    fn change_file(
+        &mut self,
+        window: WindowId,
+        path: String,
+        seen: Option<RevisionToken>,
+        action: ChangeAction,
+    ) -> Result<(), HostError> {
         let chat = self.chat_of(window)?;
         self.own::<WorkspaceScope>().view(window)?.selected_change = Some(path.clone());
         let look = self.look_at_changes(&chat.workspace);
@@ -1611,8 +1618,8 @@ impl HostCore {
         let git = Arc::clone(&self.workspace.disk.git);
         let change = move || -> Settle<WorkspaceScope> {
             let done = match action {
-                ChangeAction::Stage | ChangeAction::Open => git.stage(&chat.directory, &path),
-                ChangeAction::Revert => git.revert(&chat.directory, &path),
+                ChangeAction::Stage | ChangeAction::Open => git.stage(&chat.directory, &path, seen.as_ref()),
+                ChangeAction::Revert => git.revert(&chat.directory, &path, seen.as_ref()),
             };
             let found = look.run(&chat.directory);
             Box::new(move |own, _, effects| {
@@ -2079,7 +2086,7 @@ impl DesktopHost {
                 let workspace = core.chat_of(window)?.workspace;
                 core.show_file(window, workspace, path)?;
             }
-            WorkspaceAction::Change { path, action } => core.change_file(window, path, action)?,
+            WorkspaceAction::Change { path, seen, action } => core.change_file(window, path, seen, action)?,
             WorkspaceAction::Review(action) => core.act_on_review(window, action)?,
             WorkspaceAction::OpenWith { path } => core.open_with(window, path)?,
             WorkspaceAction::QuickLook { path } => core.look_at_file(window, path)?,
@@ -2477,7 +2484,7 @@ mod tests {
             WorkspaceAction::NewTerminal,
             WorkspaceAction::CloseWorkspace,
             WorkspaceAction::ShowFolder { path: String::from("src") },
-            WorkspaceAction::Change { path: String::from("a"), action: ChangeAction::Revert },
+            WorkspaceAction::Change { path: String::from("a"), seen: None, action: ChangeAction::Revert },
         ] {
             assert_eq!(host.workspace_action(window, action), Err(HostError::NoWorkspace));
         }
@@ -2599,6 +2606,18 @@ mod tests {
         host.flush_background();
         assert_eq!(folder.read("b.txt"), "b changed\n", "a press on a.txt never puts b.txt back");
         assert_eq!(folder.read("a.txt"), "a changed\n", "what was staged is what is there");
+
+        // What another program saved since the row was drawn is not lost: nothing is done, and it says so.
+        let changed = Some(HostError::Workspace(DomainError::Git(GitError::Changed)));
+        for (part, saved) in [("revert", "another editor\n"), ("stage", "and once more\n")] {
+            draw(&mut one);
+            folder.put("b.txt", saved);
+            press_as_drawn(&mut one, &change_button(0, part));
+            host.flush_background();
+            host.poll_background();
+            assert_eq!((folder.read("b.txt").as_str(), host.job_error(first)), (saved, changed.clone()), "{part}");
+            assert_eq!(changes(&host, first), ["b.txt"], "{part}: the list is read again");
+        }
 
         // Once drawn again, the first row is b.txt and the same press means it.
         draw(&mut one);

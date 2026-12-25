@@ -35,6 +35,7 @@ pub const fn error_message(error: &DomainError) -> Message {
         DomainError::Git(GitError::Missing) => Message::WorkspaceGitMissing,
         DomainError::Git(GitError::TimedOut) => Message::WorkspaceGitTimedOut,
         DomainError::Git(GitError::TooLarge) => Message::WorkspaceGitTooLarge,
+        DomainError::Git(GitError::Changed) => Message::WorkspaceGitChanged,
         DomainError::Git(GitError::NoRepository | GitError::Outside | GitError::Refused | GitError::NotRun(_)) => {
             Message::WorkspaceGitRefused
         }
@@ -285,6 +286,7 @@ pub fn change_items(changes: Vec<GitChange>) -> Vec<ChangedFileView> {
         },
         additions: change.additions,
         deletions: change.deletions,
+        seen: change.seen,
     };
     changes.into_iter().map(item).collect()
 }

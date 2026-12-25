@@ -19,7 +19,7 @@ mod turn;
 use std::sync::Arc;
 
 use codepuppy_contracts::entities::CanonicalDirectory;
-use codepuppy_contracts::primitives::{LeaseId, ResourceLease};
+use codepuppy_contracts::primitives::{LeaseId, ResourceLease, RevisionToken};
 use codepuppy_contracts::terminal::TerminalView;
 pub use turn::{
     TURN_ALL_COMMAND, TURN_KEY, TURN_LAYOUT_KEY, TURN_READ_COMMAND, TurnAction, TurnChangesView, TurnPlace, TurnState,
@@ -306,6 +306,8 @@ pub struct ChangedFileView {
     pub kind: ChangeKind,
     pub additions: u32,
     pub deletions: u32,
+    /// What the file held then, `None` when there was none.
+    pub seen: Option<RevisionToken>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -915,8 +917,10 @@ pub enum FeatureAction {
     OpenFile {
         path: String,
     },
+    /// Do this to a changed file, which is the one that was `seen` ([`ChangedFileView::seen`]).
     Change {
         path: String,
+        seen: Option<RevisionToken>,
         action: ChangeAction,
     },
     /// Read what the last turn changed.

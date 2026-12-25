@@ -1127,8 +1127,8 @@ impl SessionService {
     }
 
     /// Records the admitted message once in the session projection and clears the draft it was sent
-    /// from only if that still equals it. Other windows are never touched. The first message of a new
-    /// chat makes it a session.
+    /// from only while that still is the one it was: the same words typed again are another. Other windows are
+    /// never touched. The first message of a new chat makes it a session.
     fn record_admitted(&mut self, admitted: &SubmissionRecord) -> bool {
         let SubmissionRecord { key, submission, confirmed, typed, .. } = admitted;
         let message_id = &submission.message_id;
@@ -1156,7 +1156,7 @@ impl SessionService {
         }
         self.mark_files_sent(key, message_id, confirmed);
         self.snapshot.keep_text(&key.session, *typed, "", &mut self.typed);
-        let cleared = self.snapshot.drafts.get(key) == Some(confirmed);
+        let cleared = self.typed.of(key) == *typed && self.snapshot.drafts.get(key) == Some(confirmed);
         if cleared {
             self.snapshot.drafts.remove(key);
             self.release_attachments(key);

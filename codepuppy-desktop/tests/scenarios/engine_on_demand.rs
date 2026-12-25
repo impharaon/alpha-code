@@ -30,6 +30,8 @@ use codepuppy_contracts::models::{EngineModelFacts, ModelSource, ProviderId};
 use codepuppy_contracts::ports::{ClockPort, SequentialIdMint};
 use codepuppy_contracts::primitives::{AmbiguousCause, EpochFence, LeaseOwner, Redacted};
 use codepuppy_contracts::runtime::{ActivationReason, RuntimeState, StartupPhase};
+use codepuppy_contracts::session::{DefiniteSendError, PromptAdmission, SendFailure};
+use codepuppy_desktop::bindings::gone::GONE_KEY;
 use codepuppy_desktop::composition::engine::{
     EngineAnswer, EngineChild, EngineDemand, EngineHold, EngineInstanceId, EngineSite, EngineStart,
 };
@@ -45,6 +47,7 @@ use codepuppy_permissions::directory_fence::folder_rule;
 use codepuppy_permissions::egress_cua::EgressDestination;
 use codepuppy_permissions::fingerprint::{ApprovalAction, OutboundTransport};
 use codepuppy_permissions::rules::{AccountPartition, PolicyPartition, SavedAt, WorkspacePartition};
+use codepuppy_platform::system::log_files::LogFiles;
 use codepuppy_platform::{HostTarget, ProcessSpec, RunningInstance, host_target};
 use codepuppy_session::SessionTimeline;
 use codepuppy_session::timeline::{
@@ -192,6 +195,7 @@ fn a_part_of_the_application_that_is_gone_is_named_in_the_window() {
         ("engine-node-missing", Message::ConversationNodeMissing),
         ("engine-files-missing", Message::ConversationEngineIncomplete),
         ("engine-not-installed", Message::ConversationEngineIncomplete),
+        ("engine-chats-not-copied", Message::ConversationChatsNotCopied),
     ];
     // The engine was whole before, so it is known which models it has.
     host.models_action(window, ModelsAction::TogglePicker).unwrap();
@@ -373,6 +377,47 @@ fn a_late_answer_finds_the_chat_it_is_for_and_not_the_new_chat_begun_meanwhile()
         // The first chat is there to be gone back to, on the model it was started with.
         host.open_chat_session(window, sent[0].session_id.clone()).unwrap();
         assert_eq!((host.draft(window), host.window_models(window).selected), (String::new(), Some(picked)), "{name}");
+    }
+}
+
+/// The engine gets a chat with its first message. A window that goes back there before it did, or after it
+/// refused that message, finds what was typed there: this is no chat that was deleted.
+#[test]
+fn a_chat_the_engine_did_not_get_yet_is_not_taken_for_a_deleted_one() {
+    for name in ["back-start", "back-answer", "back-refused"] {
+        let root = TempRoot::new(name, BuildChannel::Dev);
+        let outside = Outside::new(CountingEngine::managed());
+        let (host, window, mut rt) = signed_in_host(&root, &outside);
+        host.set_surface(window, Surface::Conversation);
+        let gate = if name == "back-start" { outside.engine.hold_starts() } else { outside.engine.prompts.hold() };
+        let is_refused = name == "back-refused";
+        if is_refused {
+            let failure = SendFailure::definite(DefiniteSendError::SelectionFailed);
+            outside.engine.prompts.admissions.lock().unwrap().push_back(PromptAdmission::Rejected { failure });
+        }
+        press_send(&host, window, "the first chat");
+        poll_until(&host, "the wait", |_| gate.entered() == 1);
+        host.conversation_action(window, ConversationAction::NewChat).unwrap();
+        if is_refused {
+            gate.open();
+            host.flush_background();
+        }
+
+        let directory = host.chat(window).unwrap().directory;
+        let listed = host.session_snapshot().chats_in(&directory, "the first chat");
+        let [first] = listed.as_slice() else { panic!("{name}: {listed:?}") };
+        host.conversation_action(window, ConversationAction::OpenChat(first.session.clone())).unwrap();
+        gate.open();
+        poll_until(&host, "the first prompt", |host| {
+            outside.engine.prompts.submitted().len() == 1 && host.pending_background_jobs() == 0
+        });
+        rt.frame(0.0);
+        assert!(element(&rt, GONE_KEY).is_none(), "{name}: it is there");
+        let left = is_refused.then_some("the first chat");
+        assert_eq!(host.draft(window), left.unwrap_or_default(), "{name}");
+        let snapshot = host.session_snapshot();
+        assert_eq!(snapshot.unsent.of(Some(&first.session)), left, "{name}: and it outlives the application");
+        assert_eq!(snapshot.chats_in(&directory, "the first chat"), listed, "{name}: it is still in the list");
     }
 }
 
@@ -920,6 +965,46 @@ fn an_engine_process_that_dies_is_replaced_when_something_needs_it_and_not_befor
     let report = engine.registry().shutdown_and_drain(Duration::from_secs(10));
     assert_eq!(report.owned_children_remaining, 0);
     assert!(activator.process(EnginePurpose::Interactive).is_none());
+}
+
+/// The user has it started anew: it ends with the turn it works on, which no idleness would do, and what it
+/// printed is in the log. A log of its own that has become large makes way for a new one.
+#[test]
+fn an_engine_the_user_starts_anew_ends_with_its_turn_and_leaves_what_it_printed_in_the_log() {
+    let (root, folder) = (TempRoot::new("c4-anew", BuildChannel::Dev), TempRoot::new("c4-anew-app", BuildChannel::Dev));
+    let script = protocol_engine() + "\nconsole.error('a word of the engine, token=abcdef')\n";
+    let (activator, _instance) = managed(&root, &folder, &script);
+    let (engine, clock) = lazy(activator.clone());
+    let logs = folder.path.join("logs");
+    engine.registry().diagnostics().write_to(Arc::new(LogFiles::start(&logs, clock).unwrap()));
+    let own_logs = root.path.join("opencode/data/opencode/log");
+    std::fs::create_dir_all(&own_logs).unwrap();
+    std::fs::File::create(own_logs.join("opencode.log")).unwrap().set_len(26 * 1024 * 1024).unwrap();
+
+    let demand = EngineDemand::user("engine.restart");
+    engine.end_running(demand);
+    let first = engine.request_blocking(LeaseOwner::Application, demand).unwrap();
+    let kept: Vec<_> = std::fs::read_dir(&own_logs).unwrap().map(|file| file.unwrap().file_name()).collect();
+    assert!(kept.len() == 1 && kept[0] != "opencode.log", "{kept:?}");
+    let session = SessionId::new("ses_1").unwrap();
+    assert!(engine.turn_started_in(&session, first.ports().generation));
+    let process = activator.process(EnginePurpose::Interactive).unwrap();
+
+    engine.end_running(demand);
+    assert!(engine.running_turns().is_empty(), "the turn ends with its engine");
+    let second = engine.request_blocking(LeaseOwner::Application, demand).unwrap();
+    assert!(second.ports().generation > first.ports().generation, "{second:?}");
+    assert_ne!(activator.process(EnginePurpose::Interactive).unwrap().pid(), process.pid());
+    let left = Command::new("/bin/kill").args(["-0", &process.pid().to_string()]).output().unwrap();
+    assert!(!left.status.success(), "the first one is gone");
+    engine.give_back(second);
+    assert_eq!(engine.registry().shutdown_and_drain(Duration::from_secs(10)).owned_children_remaining, 0);
+
+    engine.registry().diagnostics().log().unwrap().settle(Duration::from_secs(10));
+    let run = std::fs::read_dir(&logs).unwrap().next().unwrap().unwrap().path();
+    let printed = std::fs::read_to_string(run.join("server.log")).unwrap();
+    let words = printed.lines().filter(|line| line.ends_with("a word of the engine, token=[REDACTED]")).count();
+    assert_eq!(words, 2, "{printed}");
 }
 
 #[test]

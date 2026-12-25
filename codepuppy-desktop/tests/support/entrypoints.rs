@@ -25,6 +25,7 @@ use codepuppy_contracts::layout::{BuildChannel, EngineStorageRoots, LayoutKey};
 use codepuppy_contracts::ports::{ManualClock, SequentialIdMint};
 use codepuppy_contracts::primitives::{ResourceLease, UtcTimestamp};
 use codepuppy_desktop::application::approval_desk::EgressDesk;
+use codepuppy_desktop::application::system::SystemPorts;
 use codepuppy_desktop::application::{AskingEngine, SidecarAnswers};
 use codepuppy_desktop::composition::egress::{EngineEgress, WayOut};
 use codepuppy_desktop::composition::engine::{
@@ -1384,6 +1385,7 @@ impl World {
         let desk =
             EgressDesk::new(self.root.compose().policy, clock.clone(), ids.clone(), self.upstream.clone(), [7; 16]);
         let seams = HostSeams {
+            system: SystemPorts::default(),
             clock,
             ids,
             secrets: Arc::new(CountingSecrets::default()),

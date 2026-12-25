@@ -19,6 +19,7 @@ pub mod bootstrap;
 pub mod commands;
 pub mod composition;
 pub mod navigation;
+pub mod recovery;
 pub mod runtime;
 pub mod shell;
 pub mod waiting;
@@ -28,6 +29,7 @@ pub mod windows;
 pub mod bindings {
     pub mod account;
     pub mod automation;
+    pub mod broken;
     pub mod conversation;
     pub mod customization;
     pub mod dialog;
@@ -38,13 +40,15 @@ pub mod bindings {
     pub mod settings;
     pub mod sidebar;
     pub mod status;
+    pub mod updates;
     pub(crate) mod wall_time;
     pub mod workspace;
 }
 
 pub use application::pages::Place;
 pub use application::{
-    BackgroundPlan, BackgroundResume, CustomListState, DesktopHost, EpochPropagation, HostError, LinkOutcome, UserFiles,
+    BackgroundPlan, BackgroundResume, CustomListState, DesktopHost, EpochPropagation, HostError, LinkOutcome,
+    UpdateState, UserFiles,
 };
 pub use bindings::account::{AccountGateway, GatewayError, UnavailableAccountGateway};
 pub use bootstrap::{
@@ -63,6 +67,7 @@ pub use composition::{
     SettingsPortsBox, StartOrder, WalletPagePort, compose, compose_with_sealer,
 };
 pub use navigation::Surface;
+pub use recovery::{RecoveryAction, RecoveryWindow, Trouble};
 pub use runtime::TaskSubmitError;
 pub use shell::{WALLET_SIZE, WalletShell, WindowShell};
 pub use waiting::WaitingWindow;

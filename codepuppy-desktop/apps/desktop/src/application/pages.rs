@@ -8,7 +8,8 @@ use feature_settings::new_chat::{self, NewChatModel};
 
 use super::*;
 use crate::bindings::dialog::{self as dialog_binding, DialogPress};
-use crate::bindings::gone;
+use crate::bindings::updates::{self as updates_binding, UpdatePress};
+use crate::bindings::{broken, gone};
 use crate::windows::PresentedWorkspace;
 
 /// A place of the window frame.
@@ -88,10 +89,20 @@ impl HostCore {
                 let keychain = codepuppy_platform::host_target() == codepuppy_platform::HostTarget::MacOs;
                 let clear =
                     || parts.data_clear().question().map(|asked| dialog_binding::clear_view(asked, keychain, &catalog));
-                parts.shell().dialog().map(|asked| dialog_binding::view(asked, &catalog)).or_else(clear)
+                let news = || {
+                    let text = self.system.news().text(drawing.state.summary.locale);
+                    text.filter(|_| parts.system().reads_news()).map(updates_binding::news_dialog)
+                };
+                let chat = parts.shell().dialog().map(|asked| dialog_binding::view(asked, &catalog));
+                chat.or_else(clear).or_else(news)
             }
             Place::Palette => drawing.state.parts.palette().view(),
-            Place::Tools => None,
+            Place::Tools => {
+                let catalog = codepuppy_ui::I18nCatalog::new(drawing.state.summary.locale);
+                let (updates, listens) = (self.system.updates().state(), drawing.state.parts.system().listens());
+                let news = || Some(updates_binding::news(self.system.news().offered()?, &catalog));
+                updates_binding::update(updates, listens, &catalog).or_else(news)
+            }
         }
     }
 
@@ -144,6 +155,7 @@ impl Unsent {
             SendNotice::EngineUnconfirmed => Some(HostError::OperationRefused(Message::ConversationEngineUnconfirmed)),
             SendNotice::NodeMissing => Some(HostError::OperationRefused(Message::ConversationNodeMissing)),
             SendNotice::EngineIncomplete => Some(HostError::OperationRefused(Message::ConversationEngineIncomplete)),
+            SendNotice::ChatsNotCopied => Some(HostError::OperationRefused(Message::ConversationChatsNotCopied)),
             SendNotice::CommandUnread => Some(HostError::OperationRefused(Message::ConversationCommandUnread)),
             SendNotice::Held | SendNotice::Follows | SendNotice::Rejected(_) | SendNotice::Unconfirmed(_) => None,
         }
@@ -169,10 +181,13 @@ impl DesktopHost {
             _ => {}
         }
         let taken = match place {
+            Place::Page | Place::Rail if broken::is_of(&intent) => self.broken_intent(window, place, intent),
             Place::Page => self.take_on_page(window, surface, intent),
             Place::Rail => self.take_on_page(window, Surface::Workspace, intent),
             Place::Sidebar => self.sidebar_intent(window, intent),
             Place::Account => self.account_menu_intent(window, intent),
+            Place::Tools => self.update_intent(window, intent),
+            Place::Dialog if updates_binding::press(intent).is_some() => self.update_intent(window, intent),
             Place::Dialog => match dialog_binding::press(intent) {
                 Some(DialogPress::Confirm) => self.core.borrow_mut().answer_dialog(window),
                 Some(DialogPress::Cancel) => self.core.borrow_mut().leave_dialog(window),
@@ -181,9 +196,23 @@ impl DesktopHost {
                 None => Ok(()),
             },
             Place::Palette => self.palette_intent(window, intent),
-            Place::Tools | Place::Notices | Place::Toasts => Ok(()),
+            Place::Notices | Place::Toasts => Ok(()),
         };
         self.record_intent_result(window, taken);
+    }
+
+    /// Takes a press on what the window says of an update.
+    fn update_intent(&self, window: WindowId, intent: UiIntent) -> Result<(), HostError> {
+        let mut core = self.core.borrow_mut();
+        match updates_binding::press(intent) {
+            Some(UpdatePress::Install) => return core.install_update(window),
+            Some(UpdatePress::Check) => return core.ask_for_updates(window),
+            Some(UpdatePress::Dismiss) => core.dismiss_update(window),
+            Some(UpdatePress::ShowNews) => core.show_news(window),
+            Some(UpdatePress::LeaveNews) => core.leave_news(window),
+            None => {}
+        }
+        Ok(())
     }
 
     /// Takes a press on the page `surface`.

@@ -59,6 +59,7 @@ use codepuppy_contracts::runtime::{ActivationReason, RuntimeState, StartupPhase}
 use codepuppy_contracts::session::{PromptAdmission, PromptDelivery, PromptSubmissionSnapshot};
 use codepuppy_contracts::settings::CodePuppySettings;
 use codepuppy_desktop::application::SidecarAnswers;
+use codepuppy_desktop::application::system::SystemPorts;
 use codepuppy_desktop::composition::account_link::AccountLink;
 use codepuppy_desktop::composition::egress::EngineEgress;
 use codepuppy_desktop::composition::engine::{
@@ -573,6 +574,7 @@ impl Machine {
             Arc::new(ManagedEngineActivator::new(&self.root.layout(), &roots, config, instance.ownership()).unwrap());
         let observed = Observed { activator: Arc::clone(&activator), traffic: Arc::clone(&self.traffic) };
         let seams = HostSeams {
+            system: SystemPorts::default(),
             engine: Some(Arc::new(observed)),
             // The ids the application mints; the engine takes them as they are.
             ids: Arc::new(TimestampedIdMint::new(fixtures::NOW_MS, 0xc5)),

@@ -227,6 +227,18 @@ impl ConversationScope {
         DraftKey { session: session.or_else(|| asked.session.clone()), ..asked.clone() }
     }
 
+    /// Whether the chat `session` began here and the engine did not get it yet: it does with the first message it
+    /// takes there.
+    fn is_yet_to_begin(&self, session: &SessionId) -> bool {
+        let snapshot = self.session.snapshot();
+        let is_first = |sent: &SubmissionRecord| {
+            sent.key.session.is_none() && sent.submission.session_id.as_ref() == Some(session)
+        };
+        let began_here = self.became.iter().any(|started| &started.session == session)
+            || snapshot.submissions.values().any(is_first);
+        began_here && !snapshot.admitted.contains_key(session) && snapshot.timeline(session).is_none()
+    }
+
     /// The data root was emptied, and the sessions with it.
     pub(super) fn chats_erased(&mut self) {
         self.became.clear();
@@ -934,6 +946,7 @@ impl HostCore {
 
     /// Asks for the history of `session` when this host shows nothing of it yet, could not read it before, or
     /// heard that the chat is gone. The engine holds it: one that does not run is started for it, off the frame.
+    /// It has none of a chat that is [yet to begin](ConversationScope::is_yet_to_begin), and that is not gone.
     fn read_history(&mut self, window: WindowId, session: &SessionId) -> Result<(), HostError> {
         let snapshot = self.conversation.session.snapshot();
         let shown = snapshot.timeline(session).is_some_and(|timeline| !timeline.awaiting_snapshot())
@@ -942,7 +955,7 @@ impl HostCore {
         if shown {
             self.usage_due(session);
         }
-        if shown || self.server.engine().is_none() {
+        if shown || self.server.engine().is_none() || self.conversation.is_yet_to_begin(session) {
             return Ok(());
         }
         if self.engine_reachable() {

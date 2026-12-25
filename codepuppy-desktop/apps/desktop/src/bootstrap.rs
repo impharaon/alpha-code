@@ -24,12 +24,15 @@ use codepuppy_ui::host::{App, Env, single_instance, url_schemes};
 use feature_settings::SettingsSectionTab;
 
 use crate::application::DesktopHost;
+use crate::composition::chats::ChatsOfThisStart;
 use crate::composition::engine::{EngineActivatorPort, EngineStart};
 use crate::composition::managed_engine::{ManagedEngineActivator, end_engines_left_behind};
 use crate::composition::production::HostSeams;
 use crate::composition::profiles::{CompositionProfile, compose_for_profile};
+use crate::composition::system::{log_failed_start, log_panics};
 use crate::composition::{Composition, CompositionError, HostConfig, HostEnvironment, compose};
 use crate::navigation::{FIRST_PAGE, Surface};
+use crate::recovery::{RecoveryWindow, Trouble};
 use crate::runtime::resource_registry::CancelFlag;
 use crate::runtime::{StartFailure, StopReport};
 use crate::shell::WindowShell;
@@ -103,6 +106,9 @@ pub enum LaunchError {
     /// The directory cannot be told from another, so nobody knows whether another process runs on it.
     #[error("the data root cannot be used: {0}")]
     DataRoot(String),
+    /// The window and whoever watches this process know why by now.
+    #[error("the application was not opened")]
+    NotOpened,
     /// A run without a window waits for nobody and hands nothing over.
     #[error("the data root is in use by another process")]
     DataRootInUse,
@@ -379,6 +385,7 @@ pub(crate) fn application(
     let ownership = instance.ownership().clone();
     std::mem::forget(ownership.clone());
     let host = production_host(options.workspace.as_deref(), instance)?;
+    log_panics(&host.runtime_diagnostics());
     // A refused link changes nothing; the window still opens.
     hand_over_links(&host, &options.deep_links);
     hand_over_links(&host, later);
@@ -388,6 +395,36 @@ pub(crate) fn application(
         end_engines_left_behind(&ownership);
     });
     Ok(window.app(WINDOW_TITLE))
+}
+
+/// What a start opens first: the application, or the window that says why that cannot be opened yet or at all.
+pub type FirstWindow = Result<App<WindowShell>, Box<RecoveryWindow>>;
+
+/// The first window of this process as the one of its data root. Chats that are damaged or that a newer application
+/// wrote are the user's to decide on before anything opens them, and a start that fails says why.
+pub fn first_window(options: &LaunchOptions, later: &[String], instance: RunningInstance) -> FirstWindow {
+    let roots = EngineStorageRoots::IsolatedUnderDataRoot;
+    let layout = claimed_layout(instance.ownership());
+    let failed = |error: &LaunchError| {
+        if let Ok(layout) = &layout {
+            log_failed_start(layout, &format!("the application did not open: {error}"));
+        }
+        Box::new(RecoveryWindow::not_opened(error))
+    };
+    let found = layout.clone().and_then(|layout| ChatsOfThisStart::new(&layout, &roots, instance.ownership()));
+    let chats = match found {
+        Ok(chats) => Arc::new(chats),
+        Err(error) => return Err(failed(&error.into())),
+    };
+    if let Some(trouble) = Trouble::of(chats.standing(), chats.newest_backup().is_some()) {
+        if let Ok(layout) = &layout {
+            log_failed_start(layout, &format!("the application asks before it opens the chats: {trouble:?}"));
+        }
+        let (options, later) = (options.clone(), later.to_vec());
+        let opens = move || application(&options, &later, instance);
+        return Err(Box::new(RecoveryWindow::of_chats(trouble, chats, Box::new(opens))));
+    }
+    application(options, later, instance).map_err(|error| failed(&error))
 }
 
 /// The facts this build starts with: the chosen workspace (none unless `workspace` names one; the
@@ -531,8 +568,15 @@ pub fn engine_smoke(options: &LaunchOptions) -> Result<EngineSummary, LaunchErro
 pub fn launch(options: &LaunchOptions) -> Result<(), LaunchError> {
     match options.mode {
         LaunchMode::Window => {
-            match claim_data_root(options)? {
-                InstanceClaim::First(instance) => application(options, &[], instance)?.run(),
+            let claimed = match claim_data_root(options) {
+                Ok(claimed) => claimed,
+                Err(error) => return RecoveryWindow::not_opened(&error).run(WINDOW_TITLE),
+            };
+            match claimed {
+                InstanceClaim::First(instance) => match first_window(options, &[], instance) {
+                    Ok(app) => app.run(),
+                    Err(window) => window.run(WINDOW_TITLE)?,
+                },
                 InstanceClaim::HandedOver => {}
                 InstanceClaim::Unanswered(pending) => {
                     let data_root = channel_layout(options.data_root.as_deref())?.root.as_path().to_path_buf();
@@ -541,7 +585,7 @@ pub fn launch(options: &LaunchOptions) -> Result<(), LaunchError> {
                         // What another process took of the options is not asked for again.
                         let workspace = launch.workspace.map(PathBuf::from);
                         let options = LaunchOptions { workspace, deep_links: launch.deep_links, ..started };
-                        application(&options, &later, instance)
+                        Ok(first_window(&options, &later, instance))
                     };
                     let launch = handed_launch(options);
                     WaitingWindow::new(data_root, launch, pending, Box::new(opens)).run(WINDOW_TITLE)?;

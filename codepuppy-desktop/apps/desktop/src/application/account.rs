@@ -929,6 +929,7 @@ mod tests {
                 egress_listener: None,
                 process_endpoints: system.process_endpoints,
                 user_files: UserFiles::default(),
+                system: crate::application::system::SystemPorts::default(),
             };
             // Composed without the key store: nothing of a test reaches the keychain.
             let composition = compose(&root.layout(), &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();

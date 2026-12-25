@@ -25,6 +25,7 @@ use crate::application::{HostError, WindowParts, WorkspacePart};
 use crate::bindings::sidebar::Sidebar;
 use crate::bindings::{dialog, palette};
 use crate::navigation::Surface;
+use crate::runtime::RuntimeDiagnostics;
 use crate::shell::SystemAsk;
 
 /// Window size of a real window, in points.
@@ -396,14 +397,19 @@ impl LeftInWindow {
 }
 
 /// The open windows.
-#[derive(Default)]
 pub(crate) struct WindowManager {
     windows: BTreeMap<WindowId, WindowState>,
     /// How often something changed that not every window shows.
     changes: u64,
+    /// Has the log of what the windows said.
+    diagnostics: Arc<RuntimeDiagnostics>,
 }
 
 impl WindowManager {
+    pub(crate) fn new(diagnostics: Arc<RuntimeDiagnostics>) -> Self {
+        Self { windows: BTreeMap::new(), changes: 0, diagnostics }
+    }
+
     pub(crate) fn insert(&mut self, window: WindowId, state: WindowState) {
         self.windows.insert(window, state);
     }
@@ -467,8 +473,22 @@ impl WindowManager {
     /// `window` says why something failed, until a later press of it is accepted.
     pub(crate) fn tell(&mut self, window: WindowId, error: HostError) {
         if let Some(state) = self.windows.get_mut(&window) {
+            self.diagnostics.note(|| format!("window {} says: {error}", window.get()));
             state.job_error = Some(error);
             self.redraw(window);
+        }
+    }
+
+    /// `window` says why a press of it failed; a press that was taken takes back what an earlier one said.
+    pub(crate) fn answer(&mut self, window: WindowId, result: Result<(), HostError>) {
+        let Some(state) = self.windows.get_mut(&window) else { return };
+        match result.err() {
+            error if error == state.job_error => {}
+            Some(error) => self.tell(window, error),
+            None => {
+                state.job_error = None;
+                self.redraw(window);
+            }
         }
     }
 

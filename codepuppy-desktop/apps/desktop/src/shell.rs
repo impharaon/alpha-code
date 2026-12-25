@@ -34,6 +34,7 @@ use feature_settings::SettingsTextField;
 
 use crate::application::background::TICK_EVERY;
 use crate::application::pages::Place;
+use crate::application::system::broken::{Step, holds_a_page, instead_of, unless_it_fails};
 use crate::application::{DesktopHost, Frame, LinkOutcome, OpenFrame};
 use crate::bindings::gone;
 use crate::bootstrap::LaterLaunch;
@@ -67,6 +68,16 @@ pub(crate) enum SystemAsk {
     SaveCopy { file: codepuppy_workspace::DraftKey, name: String },
     /// The user says where a file called `name` goes, and it holds `text`.
     SaveText { name: String, text: String },
+    /// The user says where `wanted` goes, beginning in `directory` and called `name` unless they say otherwise.
+    Place { wanted: Placed, title: String, directory: PathBuf, name: String },
+    /// The application quits.
+    Quit,
+}
+
+/// What a function of the application makes a file of, once the user said where it goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Placed {
+    Logs,
 }
 
 /// How long quitting waits for the host's background work and the engines it started.
@@ -750,7 +761,17 @@ pub fn window_view(shell: &WindowShell, cx: &mut Cx<WindowShell>) -> El {
                     let take = move |shell: &mut WindowShell, intent| {
                         shell.host.take(shell.window, place, surface, intent);
                     };
-                    (place, render_node_in(node, context, parts, take))
+                    if !holds_a_page(place) {
+                        return (place, render_node_in(node, context, parts, take));
+                    }
+                    let drawn = unless_it_fails(place, Step::Screen, || render_node_in(node, context, parts, take));
+                    (
+                        place,
+                        drawn.unwrap_or_else(|| {
+                            shell.host.page_failed(shell.window, place, surface);
+                            render_node_in(&instead_of(place), context, parts, take)
+                        }),
+                    )
                 })
                 .collect();
             // What is about the account is drawn under its account epoch: a press on a frame of an earlier
@@ -898,7 +919,11 @@ impl WindowShell {
             }
             SystemAsk::Reveal(key) => tx.scroll_into_view(key),
             SystemAsk::FullScreen => tx.toggle_full_screen(),
-            SystemAsk::ChooseFolder { .. } | SystemAsk::SaveCopy { .. } | SystemAsk::SaveText { .. }
+            SystemAsk::Quit => tx.quit(),
+            SystemAsk::ChooseFolder { .. }
+            | SystemAsk::SaveCopy { .. }
+            | SystemAsk::SaveText { .. }
+            | SystemAsk::Place { .. }
                 if self.has_dialog => {}
             SystemAsk::ChooseFolder { start } => {
                 let title = I18nCatalog::new(locale).text(Message::WorkspaceOpenProjectTitle).to_owned();
@@ -928,6 +953,13 @@ impl WindowShell {
                         Ok(None) => {}
                         Err(_) => shell.host.text_not_saved(shell.window),
                     }
+                });
+            }
+            SystemAsk::Place { wanted, title, directory, name } => {
+                self.has_dialog = true;
+                choose_place(tx, title, directory, name, move |shell: &mut Self, place, _| {
+                    shell.has_dialog = false;
+                    shell.host.placed(shell.window, wanted, place);
                 });
             }
         }

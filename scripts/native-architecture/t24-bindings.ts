@@ -226,28 +226,27 @@ export const SURFACES: Record<string, Binding> = {
     says: { gap: "对话框" },
   },
   "boot.recovery": {
-    action: "repair",
+    action: "RecoveryWindow",
     proof: {
       says: [
-        'press(&mut rt, "settings/repair");',
-        '.ends_with(".corrupt-1.bak"));',
-        "assert_eq!(repaired.state, DocumentState::Valid);",
+        "shown.press(RecoveryAction::Restore);",
+        "assert_eq!(*shown.opened.borrow(), 1);",
+        '"what was there is kept"',
       ],
     },
-    seen: ["Repair"],
-    says: { gap: "恢复窗口" },
+    seen: ["FirstWindow", "opencode-backup", "state/backups", "settings/repair"],
+    says: { gap: "扩展账本" },
   },
   "inline.surface-recovery": {
-    action: "window_error",
+    action: "unless_it_fails",
     proof: {
       says: [
-        "world.platform.state().offline = true;",
-        "assert!(alert(&rt) && host.job_error(id_of(&rt)).is_some(),",
-        'assert!(!alert(&rt) && !entries(&rt, "customization/catalog").is_empty());',
+        "break_at(Some((Place::Page, step)));",
+        "press(&mut rt, broken::RELOAD_KEY);",
+        "assert!(shows(&rt, OF_THE_MODELS) && !shows(&rt, broken::BROKEN_KEY)",
       ],
     },
-    seen: ["LazyEngine"],
-    says: { gap: "页面恢复" },
+    seen: ["LazyEngine", "break_at", "job_error"],
   },
   "dev.surface-map": {
     action: "Surface",
@@ -715,10 +714,10 @@ export const IPC: Record<string, Binding> = {
   },
   "ipc.settings": {
     action: "SettingsService",
-    unserved: 15,
+    unserved: 6,
     proof: { in: "a_larger_font", says: ["type_font_size(&mut run.rt, FONT_SIZE);", ".font_size == FONT_SIZE);"] },
-    seen: ["settings/tab-", "patch_updater", "codepuppy://settings"],
-    absent: ["check_for_updates", "pinch_zoom"],
+    seen: ["settings/tab-", "patch_updater", "codepuppy://settings", "INSTALL_KEY", "RecoveryAction"],
+    absent: ["pinch_zoom"],
     says: { gap: "设置读写", justification: "键值桥" },
     published:
       /^(settings-.+|consume-initial-deep-links|deep-link|acknowledge-deep-links|menu-command|popup-app-menu|run-desktop-menu-action|recovery-.+|STARTUP_TIMELINE_CHANNEL|kill-sidecar|sidecar-generation.*|await-initialization|[gs]et-(default-server-url|display-backend|zoom-factor|pinch-zoom-enabled)|store-.+|get-window-.+|set-window-focus|show-window|set-(titlebar|background-color)|relaunch|codepuppy-(environment|surface-failure|recovery-incident|contract-.+)|record-fatal-renderer-error|updater-.+|app-version|build-identity|(pinch-)?zoom-.+-changed|zoom-factor-changed)$/,
@@ -740,9 +739,9 @@ export const IPC: Record<string, Binding> = {
   },
   "ipc.feedback": {
     action: "submit_feedback",
-    unserved: 2,
-    seen: ["RuntimeInvariantReport"],
-    absent: ["submit_feedback", "export_debug_logs"],
+    unserved: 1,
+    seen: ["FEEDBACK_URL", "codepuppy.cn/feedback", "account/menu-help", "logs_export"],
+    absent: ["submit_feedback"],
     says: { gap: "反馈入口" },
     published: /^(feedback-submit|export-debug-logs)$|\/feedback-ipc\.ts$/,
   },
@@ -911,21 +910,24 @@ export const COMMANDS: Record<string, Binding> = {
     seen: EVERY_PAGE,
   },
   "app.checkForUpdates": {
-    action: "ReleaseManifestV1",
+    action: "CheckForUpdates",
     proof: {
       says: [
-        "manifest.admit_update(&expected(BuildChannel::Dev)).unwrap();",
-        "Err(ReleaseVerifyError::SignatureInvalid)",
+        "host.run_command(window, Command::CheckForUpdates).unwrap();",
+        'says(&mut rt, "已是最新版本", &[DISMISS_KEY]);',
       ],
     },
-    absent: ["check_for_updates", "CheckForUpdates"],
-    says: { gap: "检查更新" },
   },
   "logs.export": {
-    action: "export_logs",
-    seen: ["RuntimeInvariantReport"],
-    absent: ["export_debug_logs", "export_logs"],
-    says: { gap: "导出日志" },
+    action: "ExportLogs",
+    proof: {
+      says: [
+        "asks_for_a_place(&host, window, &mut rt);",
+        "assert_eq!(host.logs_export(), LogsExport::Done { place: place.clone() });",
+        "apiKey=[REDACTED], for [REDACTED]",
+      ],
+    },
+    seen: ["ExportLogs", "LogFiles", "logs_export"],
   },
   "app.relaunch": {
     action: "LazyEngine",
@@ -978,7 +980,7 @@ export const COMMANDS: Record<string, Binding> = {
   },
   "help.static": {
     action: "menu_label",
-    proof: { says: ['assert_eq!(named(Label::Menu("Help")), None,'] },
+    proof: { says: ['assert_eq!(named(Label::Menu("History")), None,'] },
     absent: ["NOTICE"],
     says: { gap: "开源声明" },
     published: /^label:(卸载|关于|开源声明)/,
@@ -1143,16 +1145,15 @@ export const CALLBACKS: Record<string, Binding> = {
     published: /^app:setLoginItemSettings$/,
   },
   updater: {
-    action: "ReleaseManifestV1",
+    action: "install_after_quit",
     proof: {
       says: [
-        "manifest.verify_staged_artifact(zip, ArtifactPlatform::Darwin, &staged).unwrap();",
-        "assert!(manifest.verify_staged_artifact(zip, ArtifactPlatform::Darwin, &swapped).is_err());",
+        'assert_eq!(installed.releases.calls(), ["check", "fetch 0.5.0"], "nothing is put in place by itself");',
+        'assert_eq!(installed.releases.calls(), ["install 0.5.0"]);',
       ],
     },
-    seen: ["NotNewer"],
-    absent: ["check_for_updates"],
-    says: { gap: "安装更新" },
+    seen: ["UpdateState::", "--stage-warm", "ReleaseManifestV1", "NotNewer"],
+    says: { gap: "候选包" },
     published: /^autoUpdater$/,
   },
 }

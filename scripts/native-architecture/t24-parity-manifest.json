@@ -348,40 +348,56 @@
     },
     {
       "id": "boot.recovery",
-      "nativeOwnerCrate": "codepuppy-settings",
+      "nativeOwnerCrate": "codepuppy-desktop",
       "nativeSourceFiles": [
-        "codepuppy-desktop/crates/codepuppy-settings/src/service.rs",
-        "codepuppy-desktop/apps/desktop/src/commands.rs",
+        "codepuppy-desktop/apps/desktop/src/recovery.rs",
         "codepuppy-desktop/apps/desktop/src/bootstrap.rs",
-        "codepuppy-desktop/crates/codepuppy-settings/src/lib.rs"
+        "codepuppy-desktop/apps/desktop/src/composition/chats.rs",
+        "codepuppy-desktop/crates/codepuppy-storage/src/chats.rs",
+        "codepuppy-desktop/crates/codepuppy-settings/src/service.rs"
       ],
-      "requiredSymbols": ["repair", "quarantine_corrupt", "SettingsRepair", "LaunchError"],
+      "requiredSymbols": [
+        "RecoveryWindow",
+        "first_window",
+        "ChatsOfThisStart",
+        "ChatsDatabase",
+        "repair",
+        "LaunchError"
+      ],
       "verificationTests": [
+        "codepuppy-desktop/tests/scenarios/recovery_window.rs::damaged_chats_come_back_from_the_newest_copy_and_the_application_opens",
+        "codepuppy-desktop/tests/scenarios/recovery_window.rs::a_start_on_chats_it_cannot_use_opens_this_window_and_nothing_else",
+        "codepuppy-desktop/tests/scenarios/recovery_window.rs::a_start_that_fails_says_why_and_can_be_left",
+        "codepuppy-desktop/tests/scenarios/recovery_window.rs::a_copy_that_cannot_be_made_leaves_the_other_ways_open",
+        "codepuppy-desktop/tests/integration/production_composition_g6.rs::the_chats_are_copied_before_an_engine_changes_them",
         "codepuppy-desktop/tests/scenarios/multi_window_settings.rs::an_invalid_ui_survives_background_patches_until_an_explicit_repair_keeps_its_bytes",
         "codepuppy-desktop/features/settings/src/full/tests.rs::what_cannot_be_used_says_so_and_offers_the_way_out"
       ],
-      "provenBy": "codepuppy-desktop/tests/scenarios/multi_window_settings.rs::an_invalid_ui_survives_background_patches_until_an_explicit_repair_keeps_its_bytes",
+      "provenBy": "codepuppy-desktop/tests/scenarios/recovery_window.rs::damaged_chats_come_back_from_the_newest_copy_and_the_application_opens",
       "evidenceLevel": "③",
       "status": "partial-with-gap",
-      "gap": "只有设置文件能在页面上修复。启动失败时没有恢复窗口，错误只写到控制台。扩展账本的备份与恢复没有页面入口。"
+      "gap": "恢复窗口和设置修复可用；扩展账本的备份与恢复没有页面入口。候选包上没有打开过恢复窗口。"
     },
     {
       "id": "inline.surface-recovery",
       "nativeOwnerCrate": "codepuppy-desktop",
       "nativeSourceFiles": [
-        "codepuppy-desktop/apps/desktop/src/bindings/status.rs",
+        "codepuppy-desktop/apps/desktop/src/application/system/broken.rs",
+        "codepuppy-desktop/apps/desktop/src/bindings/broken.rs",
         "codepuppy-desktop/apps/desktop/src/application/background.rs",
         "codepuppy-desktop/apps/desktop/src/composition/engine.rs"
       ],
-      "requiredSymbols": ["window_error", "record_intent_result", "LazyEngine"],
+      "requiredSymbols": ["unless_it_fails", "broken_intent", "record_intent_result", "LazyEngine", "RELOAD_KEY"],
       "verificationTests": [
+        "codepuppy-desktop/apps/desktop/src/application/system/broken/tests.rs::a_page_that_fails_says_so_in_its_place_and_can_be_drawn_again",
+        "codepuppy-desktop/apps/desktop/src/application/system/broken/tests.rs::a_page_that_goes_on_failing_leaves_a_way_out",
+        "codepuppy-desktop/apps/desktop/src/application/system/broken/tests.rs::a_rail_that_fails_leaves_the_page_beside_it_alone",
         "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::every_failure_is_said_in_its_window_and_the_next_press_can_succeed",
         "codepuppy-desktop/tests/scenarios/engine_on_demand.rs::an_engine_process_that_dies_is_replaced_when_something_needs_it_and_not_before"
       ],
-      "provenBy": "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::every_failure_is_said_in_its_window_and_the_next_press_can_succeed",
-      "evidenceLevel": "④",
-      "status": "partial-with-gap",
-      "gap": "失败会写在出错的窗口里，引擎在下次需要时重启。没有单独的页面恢复界面和重试按钮。"
+      "provenBy": "codepuppy-desktop/apps/desktop/src/application/system/broken/tests.rs::a_page_that_fails_says_so_in_its_place_and_can_be_drawn_again",
+      "evidenceLevel": "③",
+      "status": "verified"
     },
     {
       "id": "dev.surface-map",
@@ -1130,7 +1146,14 @@
         "codepuppy-desktop/apps/desktop/src/application/workspace.rs",
         "codepuppy-desktop/apps/desktop/src/application/workspace/review.rs"
       ],
-      "requiredSymbols": ["WorkspaceGit", "UnifiedDiffHunkView", "ChangeAction", "turn_changes", "ReviewView", "TurnAction"],
+      "requiredSymbols": [
+        "WorkspaceGit",
+        "UnifiedDiffHunkView",
+        "ChangeAction",
+        "turn_changes",
+        "ReviewView",
+        "TurnAction"
+      ],
       "verificationTests": [
         "codepuppy-desktop/tests/integration/native_review.rs::the_changes_of_a_turn_are_read_file_by_file_from_block_to_block_and_on_two_sides",
         "codepuppy-desktop/tests/integration/native_review.rs::what_keeps_the_changes_from_the_page_is_said_and_read_again_works",
@@ -1156,7 +1179,13 @@
         "codepuppy-desktop/crates/codepuppy-ui/src/terminal.rs",
         "codepuppy-desktop/apps/desktop/src/application/workspace/terminals.rs"
       ],
-      "requiredSymbols": ["SystemPtySupervisor", "TerminalScreen", "terminal_screen", "new_terminal", "key_in_terminal"],
+      "requiredSymbols": [
+        "SystemPtySupervisor",
+        "TerminalScreen",
+        "terminal_screen",
+        "new_terminal",
+        "key_in_terminal"
+      ],
       "verificationTests": [
         "codepuppy-desktop/tests/integration/native_terminal.rs::full_screen_programs_run_in_the_window_and_leave_the_shell_as_it_was",
         "codepuppy-desktop/tests/integration/native_terminal.rs::long_output_is_kept_up_with_scrolled_copied_and_followed",
@@ -1264,7 +1293,17 @@
         "codepuppy-desktop/apps/desktop/src/composition/production.rs",
         "codepuppy-desktop/apps/desktop/src/application/workspace.rs"
       ],
-      "requiredSymbols": ["OFFICE_LAYOUT_CSP", "OfficeLayout", "laid_out_formats", "OfficeRendition", "convert_document", "docx", "xlsx", "pptx", "pdf"],
+      "requiredSymbols": [
+        "OFFICE_LAYOUT_CSP",
+        "OfficeLayout",
+        "laid_out_formats",
+        "OfficeRendition",
+        "convert_document",
+        "docx",
+        "xlsx",
+        "pptx",
+        "pdf"
+      ],
       "verificationTests": [
         "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
         "codepuppy-desktop/apps/desktop/src/application/workspace.rs::a_document_or_image_opened_from_the_page_shows_what_it_says",
@@ -1808,15 +1847,6 @@
         "pinch-zoom-enabled-changed"
       ],
       "unservedChannels": [
-        "codepuppy-recovery-incident",
-        "recovery-boot-current",
-        "recovery-submit",
-        "updater-state",
-        "updater-subscribe",
-        "updater-unsubscribe",
-        "updater-check",
-        "updater-install",
-        "app-version",
         "build-identity",
         "codepuppy-contract-health",
         "codepuppy-contract-failure",
@@ -1851,7 +1881,8 @@
         "relaunch",
         "codepuppy-environment",
         "codepuppy-surface-failure",
-        "record-fatal-renderer-error"
+        "record-fatal-renderer-error",
+        "codepuppy-recovery-incident"
       ],
       "nativeOwnerCrate": "codepuppy-settings",
       "nativeSourceFiles": [
@@ -1859,28 +1890,34 @@
         "codepuppy-desktop/crates/codepuppy-settings/src/capability.rs",
         "codepuppy-desktop/apps/desktop/src/application/settings.rs",
         "codepuppy-desktop/apps/desktop/src/application/settings_writer.rs",
-        "codepuppy-desktop/crates/codepuppy-ui/src/timeline.rs"
+        "codepuppy-desktop/crates/codepuppy-ui/src/timeline.rs",
+        "codepuppy-desktop/apps/desktop/src/application/system/updates.rs",
+        "codepuppy-desktop/apps/desktop/src/recovery.rs"
       ],
       "requiredSymbols": [
         "SettingsService",
         "CapabilityEditService",
         "SettingsWriter",
         "StartupTimeline",
-        "settings_action"
+        "settings_action",
+        "install_update",
+        "RecoveryWindow"
       ],
       "verificationTests": [
         "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
         "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::the_settings_entry_keeps_every_windows_edit_and_a_reset_leaves_nothing_running",
         "codepuppy-desktop/tests/scenarios/multi_window_settings.rs::an_invalid_ui_survives_background_patches_until_an_explicit_repair_keeps_its_bytes",
         "codepuppy-desktop/tests/scenarios/foundation_proof_c5.rs::a_preference_pressed_in_one_window_is_on_disk_in_every_window_and_in_the_next_start",
-        "codepuppy-desktop/tests/scenarios/wave1_settings_memory_deeplink.rs::links_that_arrive_before_any_window_is_ready_wait_and_land_in_order_on_the_first_frame"
+        "codepuppy-desktop/tests/scenarios/wave1_settings_memory_deeplink.rs::links_that_arrive_before_any_window_is_ready_wait_and_land_in_order_on_the_first_frame",
+        "codepuppy-desktop/tests/scenarios/own_updates.rs::a_newer_release_is_fetched_by_itself_and_the_press_hands_it_over_and_quits",
+        "codepuppy-desktop/tests/scenarios/recovery_window.rs::damaged_chats_come_back_from_the_newest_copy_and_the_application_opens"
       ],
       "provenBy": "codepuppy-desktop/tests/scenarios/candidate_core_journey.rs::one_user_works_on_the_candidate_from_a_clean_start_to_the_next_one",
       "evidenceLevel": "⑥",
       "status": "partial-with-gap",
-      "gap": "设置读写、修复、深链和菜单可用。没有检查更新、版本号、契约不兼容提示和启动恢复窗口，触控板双指缩放也没有：检查和安装更新只有平台层代码 `system/app_update.rs`，没有接到页面。候选包上只走过字号。",
+      "gap": "设置读写、修复、深链和菜单可用，检查和安装更新、更新说明、启动恢复窗口也可用，版本号在「关于」里。没有契约不兼容提示，触控板双指缩放也没有。候选包上只走过字号。",
       "justification": "原生只有一个进程：引擎由宿主按需启停，窗口由宿主直接管理，没有渲染进程和键值桥。渠道在编译时固定。",
-      "absentInNative": ["check_for_updates", "pinch_zoom"]
+      "absentInNative": ["pinch_zoom"]
     },
     {
       "id": "ipc.wipe",
@@ -1915,21 +1952,23 @@
       "family": "settings/wipe/feedback/cli",
       "channels": ["feedback-submit", "export-debug-logs"],
       "legacySourceFiles": ["packages/ui-mac/src/main/feedback-ipc.ts"],
-      "unservedChannels": ["feedback-submit", "export-debug-logs"],
+      "unservedChannels": ["feedback-submit"],
       "nativeOwnerCrate": "codepuppy-desktop",
       "nativeSourceFiles": [
-        "codepuppy-desktop/apps/desktop/src/runtime/diagnostics.rs",
-        "codepuppy-desktop/apps/desktop/src/application/startup.rs"
+        "codepuppy-desktop/apps/desktop/src/application/account/menu.rs",
+        "codepuppy-desktop/apps/desktop/src/application/system/diagnosis.rs",
+        "codepuppy-desktop/crates/codepuppy-platform/src/system/logs.rs"
       ],
-      "requiredSymbols": ["RuntimeDiagnostics", "runtime_diagnostics"],
+      "requiredSymbols": ["FEEDBACK_URL", "export_logs", "LogArchivePort"],
       "verificationTests": [
-        "codepuppy-desktop/apps/desktop/src/runtime/diagnostics.rs::a_report_holds_only_when_every_invariant_was_measured_as_zero"
+        "codepuppy-desktop/tests/scenarios/account_usage.rs::the_menu_of_the_picture_leads_everywhere_and_out",
+        "codepuppy-desktop/tests/scenarios/diagnosis.rs::the_logs_become_one_file_where_the_user_says_and_nothing_secret_is_in_it"
       ],
       "evidenceLevel": "②",
       "status": "partial-with-gap",
-      "gap": "反馈入口与正式版相同：头像菜单里的“帮助与反馈”在浏览器里打开反馈页。应用里不能直接提交，也不能导出日志：`system/logs.rs` 能脱敏打包，没有页面调用。引用的脱敏诊断只在内存里，只有用例读取它，是以后做反馈时最近的接缝。旧端的反馈请求本身没有签名，也没有页面调用。",
+      "gap": "反馈入口与正式版相同：头像菜单里的「帮助与反馈」在浏览器里打开反馈页。日志可以从菜单导出成一个包，附在反馈里。应用里不能直接提交反馈：正式版的 `feedback-submit` 没有签名，也没有页面调用，所以没有照搬。",
       "nativeCounterpart": "none",
-      "absentInNative": ["submit_feedback", "export_debug_logs"]
+      "absentInNative": ["submit_feedback"]
     },
     {
       "id": "ipc.cli",
@@ -2133,7 +2172,14 @@
         "codepuppy-desktop/apps/desktop/src/application/startup.rs",
         "codepuppy-desktop/apps/desktop/src/runtime/resource_registry.rs"
       ],
-      "requiredSymbols": ["ShutdownReport", "standard_menus", "name_menus", "about_panel", "on_quit_cleanup", "shutdown"],
+      "requiredSymbols": [
+        "ShutdownReport",
+        "standard_menus",
+        "name_menus",
+        "about_panel",
+        "on_quit_cleanup",
+        "shutdown"
+      ],
       "verificationTests": [
         "codepuppy-desktop/crates/codepuppy-ui/src/commands.rs::the_menus_and_their_standard_entries_are_named_in_chinese",
         "codepuppy-desktop/apps/desktop/src/shell.rs::the_about_panel_names_the_version_and_the_engine",
@@ -2260,37 +2306,45 @@
     {
       "id": "app.checkForUpdates",
       "legacyIds": ["app.checkForUpdates"],
-      "nativeCommands": [],
-      "nativeOwnerCrate": "codepuppy-platform",
+      "nativeCommands": ["CheckForUpdates"],
+      "nativeOwnerCrate": "codepuppy-ui",
       "nativeSourceFiles": [
-        "codepuppy-desktop/crates/codepuppy-platform/src/release_manifest.rs",
-        "codepuppy-desktop/apps/desktop/src/shell.rs"
+        "codepuppy-desktop/crates/codepuppy-ui/src/commands.rs",
+        "codepuppy-desktop/apps/desktop/src/application/system/updates.rs",
+        "codepuppy-desktop/features/account/src/menu.rs"
       ],
-      "requiredSymbols": ["ReleaseManifestV1", "standard_menus"],
+      "requiredSymbols": ["CheckForUpdates", "ask_for_updates", "account/menu-updates"],
       "verificationTests": [
-        "codepuppy-desktop/tests/integration/candidate_packaging_and_backup.rs::a_release_is_accepted_only_as_it_was_signed_and_today_s_client_can_update_to_it"
+        "codepuppy-desktop/tests/scenarios/own_updates.rs::only_a_check_the_user_asked_for_says_what_it_came_to",
+        "codepuppy-desktop/tests/scenarios/own_updates.rs::a_check_on_its_way_answers_whoever_asks_meanwhile",
+        "codepuppy-desktop/tests/scenarios/own_updates.rs::a_copy_that_cannot_be_replaced_says_so_and_looks_for_nothing"
       ],
-      "provenBy": "codepuppy-desktop/tests/integration/candidate_packaging_and_backup.rs::a_release_is_accepted_only_as_it_was_signed_and_today_s_client_can_update_to_it",
-      "evidenceLevel": "③",
-      "status": "partial-with-gap",
-      "gap": "没有检查更新的菜单项。检查、下载和安装有平台层代码与用例，没有接到应用。",
-      "absentInNative": ["check_for_updates", "CheckForUpdates"]
+      "provenBy": "codepuppy-desktop/tests/scenarios/own_updates.rs::only_a_check_the_user_asked_for_says_what_it_came_to",
+      "evidenceLevel": "④",
+      "status": "verified"
     },
     {
       "id": "logs.export",
       "legacyIds": ["logs.export"],
-      "nativeCommands": [],
-      "nativeOwnerCrate": "codepuppy-desktop",
-      "nativeSourceFiles": ["codepuppy-desktop/apps/desktop/src/runtime/diagnostics.rs"],
-      "requiredSymbols": ["RuntimeDiagnostics"],
-      "verificationTests": [
-        "codepuppy-desktop/apps/desktop/src/runtime/diagnostics.rs::a_report_holds_only_when_every_invariant_was_measured_as_zero"
+      "nativeCommands": ["ExportLogs"],
+      "nativeOwnerCrate": "codepuppy-ui",
+      "nativeSourceFiles": [
+        "codepuppy-desktop/crates/codepuppy-ui/src/commands.rs",
+        "codepuppy-desktop/apps/desktop/src/application/system/diagnosis.rs",
+        "codepuppy-desktop/crates/codepuppy-platform/src/system/log_files.rs",
+        "codepuppy-desktop/crates/codepuppy-platform/src/system/logs.rs"
       ],
-      "evidenceLevel": "②",
-      "status": "partial-with-gap",
-      "gap": "没有导出日志的入口。`system/logs.rs` 能把日志脱敏后打成一个包，没有页面调用。脱敏诊断只在内存里。",
-      "nativeCounterpart": "none",
-      "absentInNative": ["export_debug_logs", "export_logs"]
+      "requiredSymbols": ["ExportLogs", "export_logs", "LogFiles", "SystemLogArchive"],
+      "verificationTests": [
+        "codepuppy-desktop/tests/scenarios/diagnosis.rs::the_logs_become_one_file_where_the_user_says_and_nothing_secret_is_in_it",
+        "codepuppy-desktop/tests/scenarios/diagnosis.rs::an_export_that_does_not_finish_says_so_where_it_was_asked_for_and_can_be_asked_for_again",
+        "codepuppy-desktop/tests/scenarios/diagnosis.rs::a_clear_of_the_data_leaves_nothing_of_the_logs_and_the_log_goes_on_after_it",
+        "codepuppy-desktop/crates/codepuppy-platform/src/system/log_files.rs::every_part_has_a_file_of_its_own_and_no_secret_in_it",
+        "codepuppy-desktop/crates/codepuppy-platform/src/system/log_files.rs::a_full_file_makes_way_for_a_new_one_and_what_is_a_week_old_goes"
+      ],
+      "provenBy": "codepuppy-desktop/tests/scenarios/diagnosis.rs::the_logs_become_one_file_where_the_user_says_and_nothing_secret_is_in_it",
+      "evidenceLevel": "④",
+      "status": "verified"
     },
     {
       "id": "app.relaunch",
@@ -2417,12 +2471,7 @@
         "codepuppy-desktop/crates/codepuppy-ui/src/commands.rs",
         "codepuppy-desktop/apps/desktop/src/commands.rs"
       ],
-      "requiredSymbols": [
-        "mode.models",
-        "account.open",
-        "SurfaceModels",
-        "SurfaceAccount"
-      ],
+      "requiredSymbols": ["mode.models", "account.open", "SurfaceModels", "SurfaceAccount"],
       "verificationTests": [
         "codepuppy-desktop/apps/desktop/src/commands.rs::every_surface_has_exactly_one_navigation_command",
         "codepuppy-desktop/tests/integration/c5_product_entrypoints_g8.rs::every_page_is_operated_by_keyboard_and_named_for_a_screen_reader",
@@ -2607,7 +2656,7 @@
       ],
       "evidenceLevel": "②",
       "status": "partial-with-gap",
-      "gap": "没有带签名的反馈报告，也没有提交入口。脱敏诊断可以作为内容来源，但现在只有用例读取。旧端的 `feedback-submit` 同样没有签名。",
+      "gap": "没有带签名的反馈报告，也不在应用里提交；正式版的 `feedback-submit` 同样没有签名，也没有页面调用。反馈在浏览器的反馈页里写，日志可以导出后附上。",
       "nativeCounterpart": "none",
       "absentInNative": ["submit_feedback"]
     },
@@ -2750,18 +2799,34 @@
     {
       "id": "updater",
       "legacyEvents": ["autoUpdater"],
-      "nativeOwnerCrate": "codepuppy-platform",
-      "nativeSourceFiles": ["codepuppy-desktop/crates/codepuppy-platform/src/release_manifest.rs"],
-      "requiredSymbols": ["ReleaseManifestV1"],
+      "nativeOwnerCrate": "codepuppy-desktop",
+      "nativeSourceFiles": [
+        "codepuppy-desktop/apps/desktop/src/application/system/updates.rs",
+        "codepuppy-desktop/apps/desktop/src/composition/system.rs",
+        "codepuppy-desktop/crates/codepuppy-platform/src/system/app_update.rs",
+        "codepuppy-desktop/crates/codepuppy-platform/src/release_manifest.rs",
+        "codepuppy-desktop/apps/desktop/src/main.rs"
+      ],
+      "requiredSymbols": [
+        "follow_updates",
+        "install_after_quit",
+        "ReleaseManifestV1",
+        "run_update_helper",
+        "announce_start"
+      ],
       "verificationTests": [
+        "codepuppy-desktop/tests/scenarios/own_updates.rs::a_newer_release_is_fetched_by_itself_and_the_press_hands_it_over_and_quits",
+        "codepuppy-desktop/tests/scenarios/own_updates.rs::it_is_looked_for_every_ten_minutes_until_one_is_ready",
+        "codepuppy-desktop/tests/scenarios/own_updates.rs::a_release_an_earlier_run_left_is_offered_at_once_and_looked_at_before_it_is_installed",
+        "codepuppy-desktop/tests/scenarios/own_updates.rs::a_release_that_did_not_start_is_told_of_at_the_next_start",
+        "codepuppy-desktop/tests/scenarios/own_updates.rs::the_program_takes_the_calls_of_its_updater_before_its_own_arguments",
         "codepuppy-desktop/tests/integration/candidate_packaging_and_backup.rs::a_release_is_accepted_only_as_it_was_signed_and_today_s_client_can_update_to_it",
         "codepuppy-desktop/crates/codepuppy-platform/src/release_manifest.rs::update_admission_refuses_cross_channel_foreign_repo_mismatch_and_downgrade"
       ],
-      "provenBy": "codepuppy-desktop/tests/integration/candidate_packaging_and_backup.rs::a_release_is_accepted_only_as_it_was_signed_and_today_s_client_can_update_to_it",
-      "evidenceLevel": "③",
+      "provenBy": "codepuppy-desktop/tests/scenarios/own_updates.rs::a_newer_release_is_fetched_by_itself_and_the_press_hands_it_over_and_quits",
+      "evidenceLevel": "④",
       "status": "partial-with-gap",
-      "gap": "不会检查、下载或安装更新。检查、续传、验签、退出后替换和自动重开在 `system/app_update.rs`，用应用副本走过，没有接到应用。",
-      "absentInNative": ["check_for_updates"]
+      "gap": "启动后和每 10 分钟检查一次，自动下载，用户点「重启安装」才替换，状态和文案与正式版相同。发布源在用例里是写好的回答；下载、验签、退出后替换和自动重开只在应用副本上走过，还没有用正式签名的候选包走过。Windows 和 Linux 的副本不能替换自己，会直接说明。"
     }
   ],
   "upstreamGroups": [
@@ -2834,11 +2899,20 @@
       "component": "代理回合编排",
       "planComponents": [],
       "consumers": [
-        { "file": "packages/core/src/session/runner/step.ts", "contains": ["providerStream", "llm.stream"] },
-        { "file": "packages/ext/engine/engine-embed.ts", "contains": ["@opencode/server/process", "start"] }
+        {
+          "file": "packages/core/src/session/runner/step.ts",
+          "contains": ["providerStream", "llm.stream"]
+        },
+        {
+          "file": "packages/ext/engine/engine-embed.ts",
+          "contains": ["@opencode/server/process", "start"]
+        }
       ],
       "probes": [
-        { "file": "docs/verification/2026-12-23-t06-opencode-267-port/README.md", "contains": ["2.6.7"] }
+        {
+          "file": "docs/verification/2026-12-23-t06-opencode-267-port/README.md",
+          "contains": ["2.6.7"]
+        }
       ],
       "facts": [
         {
@@ -2880,8 +2954,14 @@
       "component": "模型协议与流式回答",
       "planComponents": [],
       "consumers": [
-        { "file": "packages/core/src/session/model-request.ts", "contains": ["StreamOptions", "@opencode/ai/effect"] },
-        { "file": "packages/core/src/aisdk.ts", "contains": ["@ai-sdk/provider"] }
+        {
+          "file": "packages/core/src/session/model-request.ts",
+          "contains": ["StreamOptions", "@opencode/ai/effect"]
+        },
+        {
+          "file": "packages/core/src/aisdk.ts",
+          "contains": ["@ai-sdk/provider"]
+        }
       ],
       "probes": [
         {
@@ -2923,15 +3003,24 @@
       "component": "引擎的模型注册事实",
       "planComponents": [],
       "consumers": [
-        { "file": "codepuppy-desktop/crates/codepuppy-contracts/src/models.rs", "contains": ["EngineModelFacts"] },
+        {
+          "file": "codepuppy-desktop/crates/codepuppy-contracts/src/models.rs",
+          "contains": ["EngineModelFacts"]
+        },
         {
           "file": "codepuppy-desktop/crates/codepuppy-engine/src/ports.rs",
           "contains": ["EngineModelFacts", "&[\"api\", \"model\"]"]
         },
-        { "file": "packages/protocol/src/groups/model.ts", "contains": ["\"/api/model\""] }
+        {
+          "file": "packages/protocol/src/groups/model.ts",
+          "contains": ["\"/api/model\""]
+        }
       ],
       "probes": [
-        { "file": "docs/verification/2026-12-22-t06-t07-opencode-267-probe/README.md", "contains": ["2.6.7"] }
+        {
+          "file": "docs/verification/2026-12-22-t06-t07-opencode-267-probe/README.md",
+          "contains": ["2.6.7"]
+        }
       ],
       "facts": [
         {
@@ -2968,17 +3057,49 @@
       "component": "内置工具执行",
       "planComponents": [],
       "consumers": [
-        { "file": "packages/core/src/tool/plugin/shell.ts", "contains": ["export const name = \"shell\""] },
-        { "file": "packages/core/src/tool/plugin/read.ts", "contains": ["export const name = \"read\""] },
-        { "file": "packages/core/src/tool/plugin/edit.ts", "contains": ["export const name = \"edit\""] },
-        { "file": "packages/core/src/tool/plugin/write.ts", "contains": ["export const name = \"write\""] },
-        { "file": "packages/core/src/tool/plugin/glob.ts", "contains": ["export const name = \"glob\""] },
-        { "file": "packages/core/src/tool/plugin/grep.ts", "contains": ["export const name = \"grep\""] },
-        { "file": "packages/ext/host/main/execution-file-worker.ts", "contains": ["localFiles"] },
-        { "file": "packages/ext/engine/execution-local-files.js", "contains": ["localFiles"] },
-        { "file": "packages/ext/host/main/execution-host.ts", "contains": ["createExecutionFileClient"] }
+        {
+          "file": "packages/core/src/tool/plugin/shell.ts",
+          "contains": ["export const name = \"shell\""]
+        },
+        {
+          "file": "packages/core/src/tool/plugin/read.ts",
+          "contains": ["export const name = \"read\""]
+        },
+        {
+          "file": "packages/core/src/tool/plugin/edit.ts",
+          "contains": ["export const name = \"edit\""]
+        },
+        {
+          "file": "packages/core/src/tool/plugin/write.ts",
+          "contains": ["export const name = \"write\""]
+        },
+        {
+          "file": "packages/core/src/tool/plugin/glob.ts",
+          "contains": ["export const name = \"glob\""]
+        },
+        {
+          "file": "packages/core/src/tool/plugin/grep.ts",
+          "contains": ["export const name = \"grep\""]
+        },
+        {
+          "file": "packages/ext/host/main/execution-file-worker.ts",
+          "contains": ["localFiles"]
+        },
+        {
+          "file": "packages/ext/engine/execution-local-files.js",
+          "contains": ["localFiles"]
+        },
+        {
+          "file": "packages/ext/host/main/execution-host.ts",
+          "contains": ["createExecutionFileClient"]
+        }
       ],
-      "probes": [{ "file": "packages/ui-mac/src/main/process-fence-engine.test.ts", "contains": ["fence"] }],
+      "probes": [
+        {
+          "file": "packages/ui-mac/src/main/process-fence-engine.test.ts",
+          "contains": ["fence"]
+        }
+      ],
       "facts": [
         {
           "file": "docs/verification/2026-12-22-t06-t07-opencode-267-probe/probe-manifest.json",
@@ -3017,11 +3138,25 @@
       "component": "通用 MCP 运行时",
       "planComponents": [],
       "consumers": [
-        { "file": "packages/core/src/mcp/index.ts", "contains": ["@opencode/MCP"] },
-        { "file": "packages/core/src/mcp/client.ts", "contains": ["export const connect = "] },
-        { "file": "packages/ui-mac/src/main/plugin-mcp-proxy.ts", "contains": ["bindPluginMcpProxy"] }
+        {
+          "file": "packages/core/src/mcp/index.ts",
+          "contains": ["@opencode/MCP"]
+        },
+        {
+          "file": "packages/core/src/mcp/client.ts",
+          "contains": ["export const connect = "]
+        },
+        {
+          "file": "packages/ui-mac/src/main/plugin-mcp-proxy.ts",
+          "contains": ["bindPluginMcpProxy"]
+        }
       ],
-      "probes": [{ "file": "packages/ui-mac/src/main/plugin-mcp-proxy.test.ts", "contains": ["bindPluginMcpProxy"] }],
+      "probes": [
+        {
+          "file": "packages/ui-mac/src/main/plugin-mcp-proxy.test.ts",
+          "contains": ["bindPluginMcpProxy"]
+        }
+      ],
       "facts": [
         {
           "file": "docs/verification/2026-12-22-t06-t07-opencode-267-probe/probe-manifest.json",
@@ -3068,9 +3203,18 @@
       "component": "插件接口与执行",
       "planComponents": [],
       "consumers": [
-        { "file": "packages/ext/src/plugin.ts", "contains": ["import type { Plugin } from \"@opencode/plugin\""] },
-        { "file": "packages/core/src/plugin/supervisor.ts", "contains": ["plugin-supervisor"] },
-        { "file": "packages/ui-mac/src/main/host-code-supervisor.ts", "contains": ["createHostCodeSupervisor"] }
+        {
+          "file": "packages/ext/src/plugin.ts",
+          "contains": ["import type { Plugin } from \"@opencode/plugin\""]
+        },
+        {
+          "file": "packages/core/src/plugin/supervisor.ts",
+          "contains": ["plugin-supervisor"]
+        },
+        {
+          "file": "packages/ui-mac/src/main/host-code-supervisor.ts",
+          "contains": ["createHostCodeSupervisor"]
+        }
       ],
       "probes": [
         {
@@ -3118,11 +3262,20 @@
           "file": "packages/core/src/database/migration.ts",
           "contains": ["CREATE TABLE ${sql.identifier(\"migration\")}"]
         },
-        { "file": "packages/core/src/database/database.ts", "contains": ["@opencode/storage/Database"] },
-        { "file": "packages/core/src/permission/saved.ts", "contains": ["@opencode/PermissionSaved"] }
+        {
+          "file": "packages/core/src/database/database.ts",
+          "contains": ["@opencode/storage/Database"]
+        },
+        {
+          "file": "packages/core/src/permission/saved.ts",
+          "contains": ["@opencode/PermissionSaved"]
+        }
       ],
       "probes": [
-        { "file": "packages/ui-mac/src/main/engine-db-records.engine.test.ts", "contains": ["engine-db-records"] }
+        {
+          "file": "packages/ui-mac/src/main/engine-db-records.engine.test.ts",
+          "contains": ["engine-db-records"]
+        }
       ],
       "facts": [
         {
@@ -3154,13 +3307,21 @@
       "component": "引擎配置解释",
       "planComponents": [],
       "consumers": [
-        { "file": "packages/core/src/config.ts", "contains": ["@opencode/Config"] },
+        {
+          "file": "packages/core/src/config.ts",
+          "contains": ["@opencode/Config"]
+        },
         {
           "file": "packages/ext/host/main/codepuppy-config-injection.ts",
           "contains": ["CodePuppyConfigInjectionFailure"]
         }
       ],
-      "probes": [{ "file": "packages/ui-mac/src/main/config-injection-throat.test.ts", "contains": ["test"] }],
+      "probes": [
+        {
+          "file": "packages/ui-mac/src/main/config-injection-throat.test.ts",
+          "contains": ["test"]
+        }
+      ],
       "facts": [
         {
           "file": "docs/verification/2026-12-22-t06-t07-opencode-267-probe/probe-manifest.json",
@@ -3201,13 +3362,28 @@
       "component": "引擎服务与事件流运行时",
       "planComponents": ["opencode-kit", "opencode-runtime", "opencode-servers"],
       "consumers": [
-        { "file": "packages/ext/host/main/sidecar.ts", "contains": ["./execution-host", "installExecutionHost"] },
-        { "file": "packages/server/src/process.ts", "contains": ["ServerProcess.start"] },
-        { "file": "packages/server/src/event-feed.ts", "contains": ["EventFeed"] }
+        {
+          "file": "packages/ext/host/main/sidecar.ts",
+          "contains": ["./execution-host", "installExecutionHost"]
+        },
+        {
+          "file": "packages/server/src/process.ts",
+          "contains": ["ServerProcess.start"]
+        },
+        {
+          "file": "packages/server/src/event-feed.ts",
+          "contains": ["EventFeed"]
+        }
       ],
       "probes": [
-        { "file": "docs/verification/2026-12-23-t06-opencode-267-port/README.md", "contains": ["2.6.7"] },
-        { "file": "scripts/native-package/engine-runtime.ts", "contains": ["host/main/sidecar.ts"] },
+        {
+          "file": "docs/verification/2026-12-23-t06-opencode-267-port/README.md",
+          "contains": ["2.6.7"]
+        },
+        {
+          "file": "scripts/native-package/engine-runtime.ts",
+          "contains": ["host/main/sidecar.ts"]
+        },
         {
           "file": "scripts/native-architecture/upstream-rust-inventory.json",
           "contains": [
@@ -3266,11 +3442,20 @@
       "component": "Rust AI SDK 候选",
       "planComponents": ["ai"],
       "consumers": [
-        { "file": "scripts/native-sdk-probe/verify-t12.ts", "contains": ["switchAxes"] },
-        { "file": "packages/codepuppy-engine-native/src/call.rs", "contains": ["opencode_ai"] }
+        {
+          "file": "scripts/native-sdk-probe/verify-t12.ts",
+          "contains": ["switchAxes"]
+        },
+        {
+          "file": "packages/codepuppy-engine-native/src/call.rs",
+          "contains": ["opencode_ai"]
+        }
       ],
       "probes": [
-        { "file": "scripts/native-sdk-probe/switch-axes.ts", "contains": ["credentials", "approvals"] },
+        {
+          "file": "scripts/native-sdk-probe/switch-axes.ts",
+          "contains": ["credentials", "approvals"]
+        },
         {
           "file": "scripts/native-architecture/upstream-rust-inventory.json",
           "contains": ["packages/ai-rs/crates/opencode-ai/Cargo.toml"]
@@ -4392,8 +4577,14 @@
       ],
       "correction": "就绪报告给⑥且没有缺口，那是旧提交的候选包，当时没有 EP-04 的在线围栏改版 `fence-revision` 和 EP-09 的 `FullUnsandboxed` 解围。#2062、#2063 接通两项后，已在 `a0cf8108e1` 构建的候选包上重跑：当前是⑥，一次批准多个文件夹仍只到③。",
       "requires": [
-        { "file": "codepuppy-desktop/crates/codepuppy-engine/src/sidecar_wire.rs", "contains": ["fence-revision"] },
-        { "file": "codepuppy-desktop/crates/codepuppy-engine/src/managed.rs", "contains": ["revise_fence"] },
+        {
+          "file": "codepuppy-desktop/crates/codepuppy-engine/src/sidecar_wire.rs",
+          "contains": ["fence-revision"]
+        },
+        {
+          "file": "codepuppy-desktop/crates/codepuppy-engine/src/managed.rs",
+          "contains": ["revise_fence"]
+        },
         {
           "file": "codepuppy-desktop/apps/desktop/src/composition/managed_engine.rs",
           "contains": ["LiveFence", "revise_fence"]
@@ -4402,7 +4593,10 @@
           "file": "codepuppy-desktop/crates/codepuppy-permissions/src/unfence.rs",
           "contains": ["UNSANDBOXED_AGENT", "may_leave_fence"]
         },
-        { "file": "codepuppy-desktop/apps/desktop/src/application/sidecar_answers.rs", "contains": ["unfence"] }
+        {
+          "file": "codepuppy-desktop/apps/desktop/src/application/sidecar_answers.rs",
+          "contains": ["unfence"]
+        }
       ]
     },
     {
@@ -4422,8 +4616,14 @@
           "file": "packages/ext/host/main/sidecar.ts",
           "contains": ["import { installExecutionHost } from \"./execution-host\"", "await installExecutionHost("]
         },
-        { "file": "scripts/native-package/engine-runtime.ts", "contains": ["\"host/main/sidecar.ts\""] },
-        { "file": "scripts/native-package/candidate.ts", "contains": ["sidecar.js"] },
+        {
+          "file": "scripts/native-package/engine-runtime.ts",
+          "contains": ["\"host/main/sidecar.ts\""]
+        },
+        {
+          "file": "scripts/native-package/candidate.ts",
+          "contains": ["sidecar.js"]
+        },
         {
           "file": "packages/ext/host/main/execution-host.ts",
           "contains": ["export async function installExecutionHost"]
@@ -4451,7 +4651,10 @@
           "file": "codepuppy-desktop/crates/codepuppy-engine/src/project.rs",
           "contains": ["pub fn project_of"]
         },
-        { "file": "codepuppy-desktop/apps/desktop/src/composition/managed_engine.rs", "contains": ["policy_account"] },
+        {
+          "file": "codepuppy-desktop/apps/desktop/src/composition/managed_engine.rs",
+          "contains": ["policy_account"]
+        },
         {
           "file": "codepuppy-desktop/crates/codepuppy-engine/src/sidecar_wire/launch.rs",
           "contains": ["PolicyWire", "policy_account"]
@@ -4475,7 +4678,10 @@
           "file": "codepuppy-desktop/crates/codepuppy-automation/src/lib.rs",
           "contains": ["AUTOMATIC_AGENT", "\"build\""]
         },
-        { "file": "codepuppy-desktop/apps/desktop/src/composition/engine.rs", "contains": ["publish_unattended"] },
+        {
+          "file": "codepuppy-desktop/apps/desktop/src/composition/engine.rs",
+          "contains": ["publish_unattended"]
+        },
         {
           "file": "codepuppy-desktop/apps/desktop/src/application/automation_host.rs",
           "contains": ["publish_unattended", "workspace_directory"]

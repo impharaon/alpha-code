@@ -77,6 +77,9 @@ pub struct AppStateV1 {
     /// The one the user picked; without one it is that of the system.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub language: Option<InterfaceLanguage>,
+    /// The version of the application that ran here last: one that is newer than it says what is new.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_version: Option<String>,
 }
 
 fn left_nothing(window: &WindowRestoreV1) -> bool {
@@ -92,6 +95,7 @@ pub enum AppStateCommand {
     SetSelectedModel(Option<ModelKey>),
     ChangeSidebar(LayoutChange),
     SetLanguage(InterfaceLanguage),
+    SetLastVersion(String),
 }
 
 impl AppStateV1 {
@@ -111,6 +115,7 @@ impl AppStateV1 {
             AppStateCommand::SetSelectedModel(model) => next.window.selected_model = model,
             AppStateCommand::ChangeSidebar(change) => next.sidebar.change(change),
             AppStateCommand::SetLanguage(language) => next.language = Some(language),
+            AppStateCommand::SetLastVersion(version) => next.last_version = Some(version),
         }
         next
     }

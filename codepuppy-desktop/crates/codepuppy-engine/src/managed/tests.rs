@@ -99,11 +99,16 @@ struct Host {
     streams: Mutex<Vec<EngineStreamChannel>>,
     steps: Mutex<Vec<(EngineGeneration, PermissionStep)>>,
     lost: Mutex<Vec<EngineLost>>,
+    printed: Mutex<Vec<(EngineGeneration, String)>>,
     /// The credentials that count now.
     table: Mutex<Option<CredentialsTable>>,
 }
 
 impl SidecarHost for Host {
+    fn printed(&self, generation: EngineGeneration, line: &str) {
+        lock(&self.printed).push((generation, line.to_owned()));
+    }
+
     fn receive(&self, call: SidecarCall) {
         let Some(reply) = call.reply else { return lock(&self.received).push(call.message) };
         let answer = match &call.message {
@@ -297,6 +302,8 @@ fn an_engine_is_ready_once_it_answers_its_password_and_streams_its_events() {
     for line in ["listening with [REDACTED]", "keys [REDACTED]", "printed"] {
         assert!(output.iter().any(|known| known == line), "{line}: {output:?}");
     }
+    let told: Vec<_> = output.into_iter().map(|line| (EngineGeneration::new(1), line)).collect();
+    assert_eq!(*lock(&bench.host.printed), told, "the host hears the same, and no secret either");
 }
 
 /// A clock that moves on by a millisecond at every look, so that two looks never tell the same time.
@@ -909,7 +916,7 @@ fn an_engine_ends_itself_when_the_desktop_is_gone() {
         stdout: child.take_stdout().unwrap(),
         stderr: child.take_stderr().unwrap(),
     };
-    let (link, _calls) = Link::open(spec.generation, pipes).unwrap();
+    let (link, _calls) = Link::open(spec.generation, pipes, bench.host.clone()).unwrap();
     link.start(&launch.command).unwrap();
     eventually("it is ready", || matches!(link.wait_started(SOON), Startup::Ready(_)));
     // Closes the engine's input, as the end of this process would.

@@ -114,6 +114,7 @@ use self::receipts::{Effects, Job, Scope, Settle, Standing};
 use self::settings::{SettingsEffect, SettingsScope, SettingsWindow};
 use self::shell::{ShellEffect, ShellScope, ShellWindow};
 use self::startup::StagedStart;
+use self::system::{SystemEffect, SystemScope, SystemWindow};
 use self::use_cases::{Own, WindowPart, put_back};
 use self::workspace::{WorkspaceEffect, WorkspaceScope, WorkspaceStart};
 use codepuppy_permissions::directory_fence::ProtectedRoots;
@@ -147,6 +148,7 @@ mod shell;
 mod sidebar;
 mod sidecar_answers;
 pub mod startup;
+pub mod system;
 mod use_cases;
 mod web_views;
 mod window;
@@ -159,6 +161,7 @@ pub use models::CustomListState;
 pub(crate) use settings::WindowMemory;
 pub use sidecar_answers::{AdmittedAnswer, AskingEngine, SidecarAnswers};
 pub use startup::{BackgroundPlan, BackgroundResume};
+pub use system::updates::UpdateState;
 pub(crate) use use_cases::WindowParts;
 pub use workspace::{FolderLook, PreviewViewsPort, UserFiles, WorkspaceFacts};
 pub(crate) use workspace::{WorkspacePart, WorkspaceWindow};
@@ -306,6 +309,7 @@ struct HostCore {
     shell: ShellScope,
     palette: PaletteScope,
     data_clear: ClearScope,
+    system: SystemScope,
 }
 
 /// The desktop host of one channel data root. Cloning shares the same services.
@@ -366,6 +370,7 @@ impl DesktopHost {
             workspace_fs,
             workspace_disk,
             user_files,
+            system,
             pty,
             account_link,
             diagnostics,
@@ -449,6 +454,7 @@ impl DesktopHost {
             cloud.read_here(account.epoch());
         }
         let shell = ShellScope::start(app_state.clone());
+        let system = SystemScope::start(system, user_files.system.clone(), app_state.clone());
         let workspace = WorkspaceStart {
             folders: workspace_fs,
             pty,
@@ -462,10 +468,10 @@ impl DesktopHost {
             views: preview_views,
         };
         let mut core = HostCore {
+            windows: WindowManager::new(Arc::clone(&diagnostics)),
             kernel: Kernel::start(diagnostics, writes, clock, ids, locale, timeline),
             start: StagedStart::new(order, credential_files),
             links: DeepLinkQueue::default(),
-            windows: WindowManager::default(),
             settings,
             account,
             server: ServerScope::start(engine_generation, prompts, engine_control, engine),
@@ -479,6 +485,7 @@ impl DesktopHost {
             shell,
             palette: PaletteScope::default(),
             data_clear: ClearScope::start(wiper, engine_database),
+            system,
         };
         if !is_staged {
             core.load_custom_providers();

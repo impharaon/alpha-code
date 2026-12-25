@@ -2,6 +2,7 @@
 
 use codepuppy_ui::{Columns, I18nCatalog};
 
+use super::system::broken::{Step, holds_a_page, instead_of, unless_it_fails};
 use super::*;
 use crate::bindings::gone;
 use crate::shell::SystemAsk;
@@ -13,25 +14,41 @@ impl HostCore {
     fn places(&self, window: WindowId, settings: &SettingsSnapshot) -> Option<Places> {
         let state = self.windows.get(&window)?;
         let models = self.window_models(window, settings);
-        let workspace = state.shows(Surface::Workspace).then(|| PresentedWorkspace {
-            workspace: state.chat.as_ref().map(|chat| chat.workspace.clone()),
-            props: self.workspace_page_props(window, state),
-        });
-        let page = match state.summary.surface {
-            Surface::Settings => Some(PresentedPage::Settings(Box::new(PresentedSettings {
-                rules: state.parts.approvals().saved_rules().cloned(),
-                props: self.settings_props(state, settings),
-            }))),
-            Surface::Models => Some(PresentedPage::Models(Box::new(PresentedModels {
-                new_chat: self.new_chat_model(state, settings, &models),
-                props: self.models_props(window, state, settings, &models),
-            }))),
-            Surface::Customization => {
-                Some(PresentedPage::Customization(Box::new(self.customization_props(window, state))))
+        let surface = state.summary.surface;
+        // A page that failed is left alone until the user wants it again.
+        let mut broken = state.parts.system().broken_on(surface);
+        let of_workspace = if surface == Surface::Workspace { Place::Page } else { Place::Rail };
+        let shows_workspace = state.shows(Surface::Workspace) && !broken.contains(&of_workspace);
+        let workspace = shows_workspace.then(|| {
+            let workspace = state.chat.as_ref().map(|chat| chat.workspace.clone());
+            let props = unless_it_fails(of_workspace, Step::Facts, || self.workspace_page_props(window, state));
+            if props.is_none() {
+                broken.push(of_workspace);
             }
-            Surface::Automations => Some(PresentedPage::Automations(Box::new(self.automation_props(state)))),
-            Surface::Conversation | Surface::Workspace | Surface::Account => None,
-        };
+            Some(PresentedWorkspace { workspace, props: props? })
+        });
+        let workspace = workspace.flatten();
+        let page = (!broken.contains(&Place::Page)).then(|| {
+            unless_it_fails(Place::Page, Step::Facts, || match surface {
+                Surface::Settings => Some(PresentedPage::Settings(Box::new(PresentedSettings {
+                    rules: state.parts.approvals().saved_rules().cloned(),
+                    props: self.settings_props(state, settings),
+                }))),
+                Surface::Models => Some(PresentedPage::Models(Box::new(PresentedModels {
+                    new_chat: self.new_chat_model(state, settings, &models),
+                    props: self.models_props(window, state, settings, &models),
+                }))),
+                Surface::Customization => {
+                    Some(PresentedPage::Customization(Box::new(self.customization_props(window, state))))
+                }
+                Surface::Automations => Some(PresentedPage::Automations(Box::new(self.automation_props(state)))),
+                Surface::Conversation | Surface::Workspace | Surface::Account => None,
+            })
+        });
+        if page.as_ref().is_some_and(Option::is_none) {
+            broken.push(Place::Page);
+        }
+        let page = page.flatten().flatten();
         let sidebar = self.sidebar(window, state, settings);
         let drawing = Drawing {
             window,
@@ -41,12 +58,25 @@ impl HostCore {
             page: page.as_ref(),
             sidebar: &sidebar,
         };
-        let mut nodes: BTreeMap<Place, Node> =
-            Place::ALL.into_iter().filter_map(|place| Some((place, self.draw(place, &drawing, settings)?))).collect();
+        let mut nodes = BTreeMap::new();
+        for place in Place::ALL {
+            let draws = || self.draw(place, &drawing, settings);
+            let drawn = match holds_a_page(place) {
+                true if broken.contains(&place) => None,
+                true => unless_it_fails(place, Step::Page, draws),
+                false => Some(draws()),
+            };
+            if drawn.is_none() && !broken.contains(&place) {
+                broken.push(place);
+            }
+            if let Some(node) = drawn.unwrap_or_else(|| Some(instead_of(place))) {
+                nodes.insert(place, node);
+            }
+        }
         if let Some(open) = &state.page_composing {
             nodes.values_mut().for_each(|node| node.show_composition(open.field, &open.shown));
         }
-        Some(Places { nodes, workspace, page, sidebar })
+        Some(Places { nodes, workspace, page, sidebar, broken })
     }
 
     /// The title of `state`, in its title bar.
@@ -77,6 +107,8 @@ struct Places {
     workspace: Option<PresentedWorkspace>,
     page: Option<PresentedPage>,
     sidebar: Sidebar,
+    /// The places whose page failed.
+    broken: Vec<Place>,
 }
 
 impl DesktopHost {
@@ -144,6 +176,9 @@ impl DesktopHost {
         let settings = core.settings.shared_snapshot();
         let ui = ui_value(&settings);
         let places = core.places(window, &settings);
+        if let Some(places) = &places {
+            core.found_broken(window, &places.broken);
+        }
         let title = core.windows.get(&window).map(|state| core.title(state));
         let is_whole = core.windows.get(&window).is_some_and(shows_no_chat);
         let generation = core.kernel.generation;

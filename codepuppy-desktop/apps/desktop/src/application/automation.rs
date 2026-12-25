@@ -233,8 +233,9 @@ pub(super) enum AutomationEffect {
     ShowReport { window: WindowId, report: PreviewResourceRef },
     /// Show what became of a run in a window that was asked for it.
     ShowRun { window: WindowId, run: AutomationRunId },
-    /// End a schedule of the cloud that no automation has: it was made for one that could not be written.
-    EndSchedule(CloudScheduleId),
+    /// End a schedule of the cloud that no automation has, at the desk it was made at: that of one that could
+    /// not be written, or whose account has left.
+    EndSchedule(Arc<CloudDesk>, CloudScheduleId),
     /// Put on record that what was due then got no engine, and why.
     NotStarted(UtcTimestamp, RunFailureReason),
 }
@@ -397,7 +398,7 @@ impl HostCore {
             AutomationEffect::JobsHeard(heard) => self.cloud_jobs_heard(heard),
             AutomationEffect::ReadBack => self.automation.read_back(),
             AutomationEffect::ShowReport { window, report } => self.show_report(window, report)?,
-            AutomationEffect::EndSchedule(schedule) => self.end_schedule(schedule),
+            AutomationEffect::EndSchedule(desk, schedule) => self.end_schedule(desk, schedule),
             AutomationEffect::NotStarted(at, reason) => self.record_unstarted(at, reason),
             // One without a report is on the page as it ended.
             AutomationEffect::ShowRun { window, run } => {

@@ -153,8 +153,28 @@ impl CloudJobService {
         }
     }
 
-    /// Has the cloud do what `form` says from now on.
+    /// Has the cloud do what `form` says from now on. When the account leaves meanwhile, nobody here knows of
+    /// the schedule, so it ends again.
     pub fn make_schedule(
+        &self,
+        form: &ScheduleForm,
+        enabled: bool,
+        planner: &CloudRequestPlanner<'_>,
+        ctx: &CloudContext<'_>,
+    ) -> Result<KeptSchedule, DomainError> {
+        let epoch = ctx.account.current_epoch();
+        let asker = CloudContext { account: &epoch, ..*ctx };
+        let made = self.make(form, enabled, planner, &asker);
+        if ctx.account.current_epoch() == epoch {
+            return made;
+        }
+        if let Ok(made) = made {
+            self.end_schedule(&made.id, planner, &asker).ok();
+        }
+        Err(DomainError::StaleEpoch)
+    }
+
+    fn make(
         &self,
         form: &ScheduleForm,
         enabled: bool,

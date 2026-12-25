@@ -5,7 +5,7 @@ use codepuppy_contracts::entities::CloudScheduleId;
 use codepuppy_contracts::primitives::{AmbiguousCause, MutationFailure, UtcTimestamp};
 use serde_json::{Value, json};
 
-use super::{Harness, job};
+use super::{Harness, epoch, job};
 use crate::DomainError;
 use crate::jobs::{CloudAnswer, CloudContext, CloudFailure, CloudJobService};
 use crate::limits::CheckedLimits;
@@ -184,4 +184,19 @@ fn an_answer_for_an_account_that_is_gone_is_not_used() {
     harness.transport.switch_account_during_next_send();
     harness.transport.answer(body(&json!({ "schedules": [view("sch_1", "key")] })));
     assert_eq!(ask(&harness, |jobs, planner, ctx| jobs.schedules(planner, ctx)), Err(DomainError::StaleEpoch));
+}
+
+/// It would go on for the account with nobody here who knows of it.
+#[test]
+fn a_schedule_made_for_an_account_that_is_gone_ends_again() {
+    let harness = Harness::new(1);
+    harness.transport.switch_account_during_next_send();
+    harness.transport.answer(body(&view("sch_1", "key")));
+    let made = ask(&harness, |jobs, planner, ctx| jobs.make_schedule(&form(), true, planner, ctx));
+    assert_eq!(made, Err(DomainError::StaleEpoch));
+    let ended = harness.transport.sent(1);
+    assert_eq!(
+        (harness.transport.send_count(), ended.route(), ended.schedule(), ended.epoch()),
+        (2, CloudRoute::ScheduleEnd, Some(&schedule("sch_1")), epoch(1))
+    );
 }

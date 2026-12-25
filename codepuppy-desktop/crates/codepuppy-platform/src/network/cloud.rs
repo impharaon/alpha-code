@@ -228,8 +228,8 @@ impl fmt::Debug for PlatformCloudTransport {
 
 /// A route that reads, a credential, a URL: what [`PlatformCloudTransport::build`] needs.
 struct Target<'a> {
-    epoch: AccountEpoch,
-    auth: CloudAuthMode,
+    /// The credential it is sent with.
+    bearer: Option<Redacted<String>>,
     route: CloudRoute,
     endpoint: &'a CloudEndpoint,
     job: Option<&'a CloudJobId>,
@@ -254,7 +254,7 @@ impl PlatformCloudTransport {
     }
 
     /// The URL and authenticated request of `target`, with the credential it carries. Without endpoints or a valid URL the route
-    /// does not match its contract; without a credential of the request's epoch it is unauthorised.
+    /// does not match its contract; without a credential it is unauthorised.
     fn build(
         &self,
         target: &Target<'_>,
@@ -277,8 +277,7 @@ impl PlatformCloudTransport {
             text.push_str(&pairs.join("&"));
         }
         let url = HttpUrl::parse(&text).map_err(|_| CloudFailure::ContractIncompatible)?;
-        let bearer =
-            self.credentials.bearer(target.epoch, target.auth, target.route).ok_or(CloudFailure::Unauthorized)?;
+        let bearer = target.bearer.clone().ok_or(CloudFailure::Unauthorized)?;
         let timeout = match target.route {
             CloudRoute::AccountOverview | CloudRoute::LedgerPage => self.timeout.min(DISPLAY_READ_TIMEOUT),
             _ => self.timeout,
@@ -289,6 +288,54 @@ impl PlatformCloudTransport {
             .and_then(|request| request.bearer(bearer.clone()))
             .map(|request| (request, bearer))
             .map_err(|_| CloudFailure::ContractIncompatible)
+    }
+
+    /// Sends `request` once with `bearer`.
+    fn exchange(
+        &self,
+        request: &DirectCloudHttpRequest,
+        bearer: Option<Redacted<String>>,
+    ) -> Result<CloudAnswer, MutationFailure<CloudFailure>> {
+        let correlation = request.request_id().as_str();
+        // Nothing has left the machine on any of these refusals.
+        let endpoint = self
+            .routes
+            .endpoint(request.route())
+            .ok_or(MutationFailure::definite(CloudFailure::ContractIncompatible))?;
+        let verb = match request.method() {
+            HttpMethod::Get => HttpVerb::Get,
+            HttpMethod::Post => HttpVerb::Post,
+            HttpMethod::Patch => HttpVerb::Patch,
+            HttpMethod::Delete => HttpVerb::Delete,
+        };
+        let target = Target {
+            bearer,
+            route: request.route(),
+            endpoint,
+            job: request.job(),
+            schedule: request.schedule(),
+            request_id: request.request_id(),
+        };
+        let incompatible = || MutationFailure::definite(CloudFailure::ContractIncompatible);
+        let (mut http, bearer) = self.build(&target, verb, request.query()).map_err(MutationFailure::definite)?;
+        if let Some(key) = request.idempotency_key() {
+            http = http.header("Idempotency-Key", key.as_str()).map_err(|_| incompatible())?;
+        }
+        if matches!(verb, HttpVerb::Post | HttpVerb::Patch) {
+            let body = if upload::uploads(request.route()) {
+                upload::body(request, &bearer, self.uploads.as_ref()).ok_or_else(incompatible)?
+            } else {
+                UploadBody { content_type: String::from("application/json"), bytes: request.body().to_vec() }
+            };
+            http = http.header("Content-Type", &body.content_type).map_err(|_| incompatible())?.body(body.bytes);
+        }
+        match self.http.exchange(&http) {
+            Ok(response) => classify(request.route(), &response, correlation),
+            Err(TransportFailure::NotPermitted) => Err(MutationFailure::definite(CloudFailure::ContractIncompatible)),
+            Err(failure) => {
+                Err(MutationFailure::Ambiguous { correlation_id: correlation.to_owned(), cause: ambiguity(failure) })
+            }
+        }
     }
 }
 
@@ -340,47 +387,19 @@ fn classify(
 
 impl CloudTransportPort for PlatformCloudTransport {
     fn send(&self, request: &DirectCloudHttpRequest) -> Result<CloudAnswer, MutationFailure<CloudFailure>> {
-        let correlation = request.request_id().as_str();
-        // Nothing has left the machine on any of these refusals.
-        let endpoint = self
-            .routes
-            .endpoint(request.route())
-            .ok_or(MutationFailure::definite(CloudFailure::ContractIncompatible))?;
-        let verb = match request.method() {
-            HttpMethod::Get => HttpVerb::Get,
-            HttpMethod::Post => HttpVerb::Post,
-            HttpMethod::Patch => HttpVerb::Patch,
-            HttpMethod::Delete => HttpVerb::Delete,
-        };
-        let target = Target {
-            epoch: request.epoch(),
-            auth: request.auth(),
-            route: request.route(),
-            endpoint,
-            job: request.job(),
-            schedule: request.schedule(),
-            request_id: request.request_id(),
-        };
-        let incompatible = || MutationFailure::definite(CloudFailure::ContractIncompatible);
-        let (mut http, bearer) = self.build(&target, verb, request.query()).map_err(MutationFailure::definite)?;
-        if let Some(key) = request.idempotency_key() {
-            http = http.header("Idempotency-Key", key.as_str()).map_err(|_| incompatible())?;
-        }
-        if matches!(verb, HttpVerb::Post | HttpVerb::Patch) {
-            let body = if upload::uploads(request.route()) {
-                upload::body(request, &bearer, self.uploads.as_ref()).ok_or_else(incompatible)?
-            } else {
-                UploadBody { content_type: String::from("application/json"), bytes: request.body().to_vec() }
-            };
-            http = http.header("Content-Type", &body.content_type).map_err(|_| incompatible())?.body(body.bytes);
-        }
-        match self.http.exchange(&http) {
-            Ok(response) => classify(request.route(), &response, correlation),
-            Err(TransportFailure::NotPermitted) => Err(MutationFailure::definite(CloudFailure::ContractIncompatible)),
-            Err(failure) => {
-                Err(MutationFailure::Ambiguous { correlation_id: correlation.to_owned(), cause: ambiguity(failure) })
-            }
-        }
+        self.exchange(request, self.credentials.bearer(request.epoch(), request.auth(), request.route()))
+    }
+
+    fn credential(&self, epoch: AccountEpoch, route: CloudRoute) -> Option<Redacted<String>> {
+        self.credentials.bearer(epoch, route.required_auth(), route)
+    }
+
+    fn send_with(
+        &self,
+        request: &DirectCloudHttpRequest,
+        bearer: Redacted<String>,
+    ) -> Result<CloudAnswer, MutationFailure<CloudFailure>> {
+        self.exchange(request, Some(bearer))
     }
 
     fn looks_up_requests(&self) -> bool {
@@ -391,8 +410,7 @@ impl CloudTransportPort for PlatformCloudTransport {
         let unreachable = ReconcileFinding::Unreachable { cause: AmbiguousCause::Transport };
         let Some(reconcile) = &self.routes.reconcile else { return unreachable };
         let target = Target {
-            epoch,
-            auth: reconcile.credential_of.required_auth(),
+            bearer: self.credential(epoch, reconcile.credential_of),
             route: reconcile.credential_of,
             endpoint: &reconcile.endpoint,
             job: None,

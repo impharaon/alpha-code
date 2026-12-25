@@ -184,10 +184,29 @@ pub trait AccountEpochPort: Send + Sync {
     fn current_epoch(&self) -> AccountEpoch;
 }
 
+/// One account, whoever is signed in by now.
+impl AccountEpochPort for AccountEpoch {
+    fn current_epoch(&self) -> AccountEpoch {
+        *self
+    }
+}
+
 /// Sends direct HTTP cloud requests. Only [`DirectCloudHttpRequest`]s cross this port.
 pub trait CloudTransportPort: Send + Sync {
     /// Sends `request` once. The adapter never retries a mutating request with another key.
     fn send(&self, request: &DirectCloudHttpRequest) -> Result<CloudAnswer, MutationFailure<CloudFailure>>;
+    /// The credential a request on `route` is sent with for the account of `epoch`; `None` once that has left.
+    fn credential(&self, _epoch: AccountEpoch, _route: CloudRoute) -> Option<Redacted<String>> {
+        None
+    }
+    /// [`Self::send`] with a [credential](Self::credential) kept from before its account left.
+    fn send_with(
+        &self,
+        _request: &DirectCloudHttpRequest,
+        _bearer: Redacted<String>,
+    ) -> Result<CloudAnswer, MutationFailure<CloudFailure>> {
+        Err(MutationFailure::definite(CloudFailure::Unauthorized))
+    }
     /// Whether the cloud can say what it recorded for a request id. Without it an unknown outcome
     /// stays unknown: nothing asks for it, and only the user can find out.
     fn looks_up_requests(&self) -> bool {

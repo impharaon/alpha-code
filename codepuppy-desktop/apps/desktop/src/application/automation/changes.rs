@@ -4,7 +4,7 @@
 
 use std::collections::VecDeque;
 
-use codepuppy_contracts::entities::AutomationId;
+use codepuppy_contracts::entities::{AccountEpoch, AutomationId};
 
 use super::page::Press;
 use super::*;
@@ -15,6 +15,8 @@ struct Wanted {
     press: Press,
     /// Which automation it changes; `None` for all of them.
     of: Option<AutomationId>,
+    /// Whoever was signed in. The cloud is told of it for nobody else.
+    epoch: AccountEpoch,
 }
 
 impl Wanted {
@@ -45,6 +47,11 @@ impl Changes {
         self.begun.retain(|wanted| (wanted.window, &wanted.press) != (window, press));
     }
 
+    /// The account under which `press` of `window` asked for the change that has begun.
+    pub(super) fn asked_under(&self, window: WindowId, press: &Press) -> Option<AccountEpoch> {
+        self.begun.iter().find(|wanted| (wanted.window, &wanted.press) == (window, press)).map(|wanted| wanted.epoch)
+    }
+
     /// The first one that does not have to wait any more.
     fn next(&mut self) -> Option<(Wanted, Begin)> {
         let turn = self.waiting.iter().enumerate().position(|(at, (wanted, _))| !self.has_to_wait(wanted, at))?;
@@ -62,7 +69,7 @@ impl HostCore {
         of: Option<AutomationId>,
         begin: impl FnOnce(&mut Self) -> Result<(), HostError> + Send + Sync + 'static,
     ) -> Result<(), HostError> {
-        let wanted = Wanted { window, press, of };
+        let wanted = Wanted { window, press, of, epoch: self.account.epoch() };
         let changes = &mut self.automation.changes;
         if changes.has_to_wait(&wanted, changes.waiting.len()) {
             changes.waiting.push_back((wanted, Box::new(begin)));

@@ -180,7 +180,7 @@ fn file_name(name: &str) -> Option<String> {
 }
 
 type AskCloud<T> = Box<dyn FnOnce(&CloudDesk) -> Said<T> + Send>;
-type Answered = Box<dyn FnOnce(&mut Own<'_, AutomationScope>, Result<(), HostError>) -> Option<HostError> + Send>;
+type Answered = Arc<dyn Fn(&mut Own<'_, AutomationScope>, Result<(), HostError>) -> Option<HostError> + Send + Sync>;
 
 /// One press that the cloud answers first.
 struct Asked<T> {
@@ -190,8 +190,9 @@ struct Asked<T> {
     work: AskCloud<T>,
     /// Writes what it said into the ledger.
     record: Box<dyn FnOnce(T) -> LedgerChange + Send>,
-    /// The schedule to end when that cannot be written.
+    /// The schedule to end when that cannot be written, or the account has left by then.
     undo: fn(&T) -> Option<CloudScheduleId>,
+    /// Says in the window how it ended.
     settled: Answered,
 }
 
@@ -200,43 +201,54 @@ const fn stays<T>(_: &T) -> Option<CloudScheduleId> {
     None
 }
 
+/// Has the schedule that was `made` at a desk ended there again.
+fn end_again(effects: &mut Effects, made: Option<(Arc<CloudDesk>, CloudScheduleId)>) {
+    if let Some((desk, schedule)) = made {
+        effects.look_again(AutomationEffect::EndSchedule(desk, schedule));
+    }
+}
+
 impl HostCore {
     /// Asks the cloud what `asked` says, and has the ledger follow. Neither depends on an engine or a window.
+    /// What is made in the cloud is for the account that asked, and only what is on its record stays there.
     fn ask_cloud<T: Send + 'static>(&mut self, asked: Asked<T>) -> Result<(), HostError> {
         let Asked { window, press, work, record, undo, settled } = asked;
-        let desk = self.free_cloud_desk()?;
+        let epoch = self.automation.changes.asked_under(window, &press).unwrap_or(self.account.epoch());
+        let desk = Arc::new(self.free_cloud_desk_of(epoch)?);
         let lost = press.clone();
         let work = move || -> Settle<AutomationScope> {
             let said = work(&desk);
             Box::new(move |own, _, effects| {
                 effects.look_again(AccountEffect::CredentialsUsed(desk.credentials()));
+                let made = said.as_ref().ok().and_then(undo).map(|made| (Arc::clone(&desk), made));
                 let said = match said {
-                    Ok(said) => said,
-                    Err(error) => {
-                        let failure = settled(own, Err(refusal(error)));
+                    Ok(said) if made.is_none() || desk.is_current() => said,
+                    said => {
+                        end_again(effects, made);
+                        let failure = settled(own, Err(refusal(said.err().unwrap_or(CloudError::StaleEpoch))));
                         own.end_press(Some(window), Some(&press));
                         return failure;
                     }
                 };
-                let made = undo(&said);
+                let within: &[Scope] = if made.is_some() { &[Scope::Account] } else { &[] };
                 let (unwritten, unheard, ended) = (made.clone(), made, press.clone());
+                let says = Arc::clone(&settled);
                 let job = AutomationJob {
                     window: Some(window),
                     press: Some(press),
                     change: record(said),
                     settled: Box::new(move |own, effects, result| {
-                        if let Some(made) = unwritten.filter(|_| result.is_err()) {
-                            effects.look_again(AutomationEffect::EndSchedule(made));
-                        }
+                        end_again(effects, unwritten.filter(|_| result.is_err()));
                         settled(own, result.map_err(HostError::from))
                     }),
                 };
-                let job = own.job(job, None).within(&[]).if_lost(move |own, _, effects| {
+                let job = own.job(job, None).within(within).if_lost(move |own, standing, effects| {
+                    if !standing.is_current() {
+                        says(own, Err(CloudError::StaleEpoch.into()));
+                    }
                     own.end_press(Some(window), Some(&ended));
                     effects.look_again(AutomationEffect::ReadBack);
-                    if let Some(made) = unheard {
-                        effects.look_again(AutomationEffect::EndSchedule(made));
-                    }
+                    end_again(effects, unheard);
                 });
                 effects.go_on(job);
                 None
@@ -284,7 +296,7 @@ impl HostCore {
                 })
             }),
             undo: |kept| Some(kept.id.clone()),
-            settled: Box::new(move |own, result| own.made(window, made, result)),
+            settled: Arc::new(move |own, result| own.made(window, made.clone(), result)),
         })
     }
 
@@ -304,7 +316,7 @@ impl HostCore {
                 })
             }),
             undo: |kept| Some(kept.id.clone()),
-            settled: Box::new(move |own, result| own.saved(window, ticket, result)),
+            settled: Arc::new(move |own, result| own.saved(window, ticket, result)),
         })
     }
 
@@ -326,7 +338,7 @@ impl HostCore {
                 })
             }),
             undo: stays,
-            settled: Box::new(move |own, result| own.saved(window, ticket, result)),
+            settled: Arc::new(move |own, result| own.saved(window, ticket, result)),
         })
     }
 
@@ -355,7 +367,7 @@ impl HostCore {
                 })
             }),
             undo: stays,
-            settled: Box::new(move |own, result| own.saved(window, ticket, result)),
+            settled: Arc::new(move |own, result| own.saved(window, ticket, result)),
         })
     }
 
@@ -399,7 +411,7 @@ impl HostCore {
                 })
             }),
             undo: |(kept, is_new)| is_new.then(|| kept.id.clone()),
-            settled: Box::new(|_, result| result.err()),
+            settled: Arc::new(|_, result| result.err()),
         })
     }
 
@@ -455,7 +467,7 @@ impl HostCore {
                 })
             }),
             undo: stays,
-            settled: Box::new(move |_, result| {
+            settled: Arc::new(move |_, result| {
                 let refused = why.lock().unwrap_or_else(PoisonError::into_inner).take();
                 refused.map(refusal).or(result.err())
             }),
@@ -478,7 +490,7 @@ impl HostCore {
             work: Box::new(move |desk| desk.run(|jobs, plan, ctx| jobs.end_schedule(&place.schedule, plan, ctx))),
             record: Box::new(move |()| Box::new(move |host, ids, clock| host.delete(&id, ids, clock))),
             undo: stays,
-            settled: Box::new(move |own, result| {
+            settled: Arc::new(move |own, result| {
                 if result.is_ok() {
                     own.left_by_all(&gone);
                 }
@@ -487,11 +499,16 @@ impl HostCore {
         })
     }
 
-    /// Ends a schedule that no automation has. Without an answer it stays, and the cloud goes on with it.
-    pub(super) fn end_schedule(&mut self, schedule: CloudScheduleId) {
-        let Ok(desk) = self.free_cloud_desk() else { return };
-        let end = move |desk: &CloudDesk| desk.run(|jobs, plan, ctx| jobs.end_schedule(&schedule, plan, ctx)).ok();
-        self.submit_cloud::<AutomationScope, _>(None, desk, end, |_, _, _| None).ok();
+    /// Ends a schedule that no automation has.
+    pub(super) fn end_schedule(&mut self, desk: Arc<CloudDesk>, schedule: CloudScheduleId) {
+        let end = move || -> Settle<AutomationScope> {
+            desk.take_back(&schedule);
+            Box::new(move |_, _, effects| {
+                effects.look_again(AccountEffect::CredentialsUsed(desk.credentials()));
+                None
+            })
+        };
+        self.submit(Job::on(LaneName::Cloud, end).within(&[])).ok();
     }
 
     /// Reads now and then how the cloud keeps the automations and what it ran. Returns whether it asked.

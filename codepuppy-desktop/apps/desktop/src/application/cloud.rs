@@ -15,7 +15,7 @@ use codepuppy_cloud::{
     ModerationRefresh, ModerationVerdict, ReconcileFinding, UploadIntent, VideoAction, VideoAnswer, VideoFailure,
     VideoStanding, VideoState, VideoTranscript,
 };
-use codepuppy_contracts::entities::{AccountId, CloudAuthMode, CloudJobId, RiskClassification};
+use codepuppy_contracts::entities::{AccountId, CloudAuthMode, CloudJobId, CloudScheduleId, RiskClassification};
 use codepuppy_contracts::ports::MonotonicInstant;
 use codepuppy_contracts::primitives::{AmbiguousCause, UtcTimestamp};
 use codepuppy_engine::sidecar_wire::{
@@ -236,7 +236,13 @@ struct AccountLine {
     transport: Arc<dyn CloudTransportPort>,
     account: Option<(Arc<AccountService>, Arc<dyn AccountGateway>)>,
     epoch: AccountEpoch,
+    /// What the account was allowed as a schedule was asked for: with this it is taken back when the account
+    /// leaves meanwhile, and nothing else is sent.
+    kept: Mutex<Vec<(CloudRoute, Redacted<String>)>>,
 }
+
+/// How a schedule is found and ended.
+const TAKES_BACK: [CloudRoute; 2] = [CloudRoute::Schedules, CloudRoute::ScheduleEnd];
 
 /// What a renewal for `route` is coalesced by. The issuer renews every platform token together, so
 /// two platform routes that fail at once share one renewal and never spend the refresh credential
@@ -251,6 +257,18 @@ const fn renewed_with(route: CloudRoute) -> TokenPurpose {
 }
 
 impl AccountLine {
+    /// Keeps what a schedule that `route` makes could be taken back with.
+    fn keep(&self, route: CloudRoute) {
+        if matches!(route, CloudRoute::ScheduleMake | CloudRoute::ScheduleChange) {
+            let credential = |route| Some((route, self.transport.credential(self.epoch, route)?));
+            *self.kept() = TAKES_BACK.into_iter().filter_map(credential).collect();
+        }
+    }
+
+    fn kept(&self) -> MutexGuard<'_, Vec<(CloudRoute, Redacted<String>)>> {
+        self.kept.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// The account whose turns the archive keeps; `None` when it was not granted that.
     fn archive_account(&self) -> Option<AccountId> {
         let (service, _) = self.account.as_ref()?;
@@ -289,12 +307,19 @@ impl CloudTransportPort for AccountLine {
             return Err(refused);
         }
         let Some((service, gateway)) = &self.account else { return self.transport.send(request) };
+        if service.current_epoch() != self.epoch {
+            let kept =
+                self.kept().iter().find(|(route, _)| *route == request.route()).map(|(_, bearer)| bearer.clone());
+            return kept.map_or(Err(refused), |bearer| self.transport.send_with(request, bearer));
+        }
+        self.keep(request.route());
         let used = service.snapshot().credential_generation;
         let answer = self.transport.send(request);
         if answer != Err(refused) {
             return answer;
         }
         if renewed(service, gateway.as_ref(), self.epoch, renewed_with(request.route()), used) {
+            self.keep(request.route());
             self.transport.send(request)
         } else {
             answer
@@ -334,17 +359,35 @@ impl CloudDesk {
         &self,
         work: impl FnOnce(&CloudJobService, &CloudRequestPlanner<'_>, &CloudContext<'_>) -> Result<T, CloudError>,
     ) -> Result<T, CloudError> {
-        use codepuppy_cloud::AccountEpochPort;
-        if self.live.current_epoch() != self.line.epoch {
+        if !self.is_current() {
             return Err(CloudError::StaleEpoch);
         }
+        self.run_for(&self.live, work)
+    }
+
+    /// Whether the account the desk was taken under is still signed in.
+    pub(super) fn is_current(&self) -> bool {
+        codepuppy_cloud::AccountEpochPort::current_epoch(&self.live) == self.line.epoch
+    }
+
+    /// Ends `schedule`, which was made at this desk, also when its account has left since. Without an answer
+    /// it stays, and the cloud goes on with it.
+    pub(super) fn take_back(&self, schedule: &CloudScheduleId) {
+        self.run_for(&self.line.epoch, |jobs, planner, ctx| jobs.end_schedule(schedule, planner, ctx)).ok();
+    }
+
+    fn run_for<T>(
+        &self,
+        account: &dyn codepuppy_cloud::AccountEpochPort,
+        work: impl FnOnce(&CloudJobService, &CloudRequestPlanner<'_>, &CloudContext<'_>) -> Result<T, CloudError>,
+    ) -> Result<T, CloudError> {
         let planner = CloudRequestPlanner::new(&self.limits, &self.consents);
         let ctx = CloudContext {
             transport: &self.line,
             storage: self.storage.as_ref(),
             ids: self.ids.as_ref(),
             clock: self.clock.as_ref(),
-            account: &self.live,
+            account,
         };
         work(&self.jobs, &planner, &ctx)
     }
@@ -571,7 +614,7 @@ impl CloudHost {
                         storage: storage.as_ref(),
                         ids: ids.as_ref(),
                         clock: clock.as_ref(),
-                        account: &CurrentEpoch(epoch),
+                        account: &epoch,
                     };
                     Some(service.recover_on_startup(&ctx))
                 }
@@ -643,6 +686,7 @@ impl CloudHost {
                 transport: self.transport.clone().ok_or(HostError::CloudNotConnected)?,
                 account: self.account.clone(),
                 epoch,
+                kept: Mutex::default(),
             },
             storage: Arc::clone(&self.storage),
             limits: self.limits.map_err(CloudError::from)?,
@@ -976,15 +1020,6 @@ impl CloudScope {
     }
 }
 
-/// The account epoch the cloud domain fences its runs with.
-struct CurrentEpoch(AccountEpoch);
-
-impl codepuppy_cloud::AccountEpochPort for CurrentEpoch {
-    fn current_epoch(&self) -> AccountEpoch {
-        self.0
-    }
-}
-
 /// A cloud transport that never connects; used only to fence runs, which sends nothing.
 struct NoCloud;
 
@@ -1047,7 +1082,7 @@ impl HostCore {
                 storage: cloud.storage.as_ref(),
                 ids: cloud.ids.as_ref(),
                 clock: cloud.clock.as_ref(),
-                account: &CurrentEpoch(current),
+                account: &current,
             };
             // A write that fails leaves the ledger marked unsaved: the next one saves this too.
             service.apply(codepuppy_cloud::Command::AccountChanged(current), &ctx).ok();
@@ -1095,7 +1130,13 @@ impl HostCore {
 
     /// The desk for what is only asked and not ledgered: it is there even when the runs are not.
     pub(super) fn free_cloud_desk(&self) -> Result<CloudDesk, HostError> {
-        self.cloud.host.desk_with(self.cloud.host.read().unwrap_or_default(), self.account.epoch())
+        self.free_cloud_desk_of(self.account.epoch())
+    }
+
+    /// The same for what was asked for under `epoch`. An account that has left has nothing sent any more.
+    pub(super) fn free_cloud_desk_of(&self, epoch: AccountEpoch) -> Result<CloudDesk, HostError> {
+        let epoch = if self.account.is_still(epoch) { self.account.epoch() } else { epoch };
+        self.cloud.host.desk_with(self.cloud.host.read().unwrap_or_default(), epoch)
     }
 
     /// Runs `work` on the cloud lane, and has the use case that asked settle what it found.
@@ -2422,7 +2463,7 @@ mod tests {
             }
         }
         let (finds, epoch) = (Arc::new(Finds(Mutex::default())), AccountEpoch::new(2));
-        let line = AccountLine { transport: finds.clone(), account: None, epoch };
+        let line = AccountLine { transport: finds.clone(), account: None, epoch, kept: Mutex::default() };
         let request = RequestId::new("req_1").unwrap();
         let found = line.reconcile_by_request_id(AccountEpoch::new(1), &request);
         assert!(matches!(found, ReconcileFinding::Unreachable { .. }), "{found:?}: it could be sent again");

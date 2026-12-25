@@ -32,6 +32,7 @@ use feature_automation::TextInput;
 use serde_json::{Value, json};
 
 use entrypoints::*;
+use production::account_of;
 use support::*;
 
 /// High enough that the page of a new automation fits.
@@ -526,4 +527,61 @@ fn what_is_changed_while_an_automation_moves_reaches_the_cloud() {
     settled(&mut rt);
     assert_eq!(kept(&world)[1]["cron"], json!("0 20 * * 1-5"), "{:?}", changes(&world));
     assert!(!host.automation_snapshot().unwrap().paused, "{:?}", page(&rt));
+}
+
+/// `subject` signs in while the cloud still owes somebody else an answer, which nobody here waits for.
+fn account_becomes(world: &World, rt: &mut Runtime<WindowShell>, subject: &str) {
+    subject.clone_into(&mut world.platform.state().signing_in);
+    let opened = world.browser.opened().len();
+    start_sign_in(rt, OTHER_ACCOUNT);
+    until(rt, "the page to sign in on", |_| world.browser.opened().len() > opened);
+    let link = format!("codepuppy://auth/callback?state={}&code=code-{subject}", world.browser.last_state());
+    host_of(rt).ingest_deep_link(&link).unwrap();
+    until(rt, "the sign-in", |rt| account_of(host_of(rt)).as_deref() == Some(subject));
+    rt.invalidate();
+    rt.frame(0.0);
+}
+
+/// Who asked the cloud for `line`, in order.
+fn asked_by(world: &World, line: &str) -> Vec<String> {
+    let asked = world.platform.state().asked.clone();
+    asked.into_iter().filter(|(known, _)| known.starts_with(line)).map(|(_, by)| by.unwrap()).collect()
+}
+
+/// What the cloud does is for the account that asked, and what is not on the record of that one does not go on.
+#[test]
+fn what_an_account_asked_for_is_made_for_nobody_else_and_does_not_go_on_without_it() {
+    const MAKES: &str = "POST /v1/cloud/schedules";
+    let world = World::new("cloud-account-left");
+    let (host, mut rt) = opened_on(&world);
+    make(&mut rt, DAILY, true);
+    let mut other = another_window(&host);
+    press(&mut rt, NEW_KEY);
+    fill(&mut rt, TextInput::Sentence.key(), "每天 20 点检查备份");
+    press(&mut rt, PLACE_CLOUD);
+
+    // It waits for another change while the account leaves: the next one did not ask for it.
+    let gate = holds_changes(&world);
+    press_only(&mut other, PAUSE_KEY);
+    gate.wait_entered(1);
+    press_only(&mut rt, "automation/new-create");
+    account_becomes(&world, &mut rt, "acct_b");
+    gate.open();
+    assert_eq!(gate.overstayed(), 0);
+    settled(&mut rt);
+    assert_eq!((asked_by(&world, MAKES), tasks(&host).len()), (vec![String::from("acct_a")], 1));
+    assert!(reads(&rt, &said(&rt, Message::AccountChanged)), "{:?}", page(&rt));
+
+    // It is made while the account leaves.
+    let gate = holds_changes(&world);
+    press_only(&mut rt, "automation/new-create");
+    gate.wait_entered(1);
+    account_becomes(&world, &mut rt, "acct_c");
+    gate.open();
+    assert_eq!(gate.overstayed(), 0);
+    settled(&mut rt);
+    assert_eq!(asked_by(&world, MAKES), ["acct_a", "acct_b"]);
+    assert_eq!(asked_by(&world, "DELETE /v1/cloud/schedules/sch_2"), ["acct_b"]);
+    assert_eq!((kept(&world).len(), tasks(&host).len()), (1, 1), "{:?}", changes(&world));
+    assert!(reads(&rt, &said(&rt, Message::AccountChanged)), "{:?}", page(&rt));
 }

@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use codepuppy_contracts::entities::SessionId;
 use serde::{Deserialize, Serialize};
 
+use crate::comments::ReviewComment;
 use crate::composer::{Mention, mentioned_in};
 use crate::on_its_way::since;
 use crate::{Draft, DraftKey, Snapshot};
@@ -23,16 +24,21 @@ const VERSION: u32 = 2;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Aside {
     pub(crate) draft: Draft,
+    /// Review comments that were over the composer before the edit began.
+    pub(crate) comments: Vec<ReviewComment>,
     /// What the message said and took along, as it came there.
     pub(crate) edited: Draft,
+    /// Review comments restored from the edited message onto the composer.
+    pub(crate) edited_comments: Vec<ReviewComment>,
     /// The user takes the edit back, or it is one of an earlier run: whether it is over the chat says.
     pub(crate) is_undone: bool,
 }
 
 impl Aside {
-    /// `now` is as the edit began: nobody wrote or attached anything.
-    pub(crate) fn is_untouched(&self, now: &Draft) -> bool {
+    /// `now` is as the edit began: nobody wrote, attached, or changed comments.
+    pub(crate) fn is_untouched(&self, now: &Draft, now_comments: &[ReviewComment]) -> bool {
         (&now.text, &now.attachments) == (&self.edited.text, &self.edited.attachments)
+            && now_comments == self.edited_comments.as_slice()
     }
 }
 
@@ -240,7 +246,9 @@ impl Snapshot {
         }
         let aside = before_edit.map(|BeforeEdit { unsent: UnsentText { text, mentions }, edited }| Aside {
             draft: Draft { text, mentions, ..Draft::default() },
+            comments: Vec::new(),
             edited: Draft { text: edited, ..Draft::default() },
+            edited_comments: Vec::new(),
             is_undone: true,
         });
         (!unsent.text.is_empty() || aside.is_some()).then_some((unsent, aside))

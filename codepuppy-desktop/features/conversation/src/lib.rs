@@ -402,6 +402,8 @@ pub struct QueuedPromptView {
     pub comments: usize,
     /// The tier this message will run in when different from the chat's current tier.
     pub tier: Option<PermissionTier>,
+    /// Still on its way to the engine (not yet taken into the engine's inbox).
+    pub is_on_its_way: bool,
 }
 
 /// A message that is on its way to the engine. The page shows it as a question of the chat at once.
@@ -1061,7 +1063,7 @@ pub fn intent_action(props: &ViewProps, intent: UiIntent) -> Option<FeatureActio
             _ => None,
         },
         UiIntent::Choose { listbox: QUEUE, index } => {
-            let queued = props.queued.get(index / 2)?;
+            let queued = props.queued.get(index / 2).filter(|queued| !queued.is_on_its_way)?;
             Some(if index % 2 == 0 {
                 FeatureAction::SteerQueued(queued.id.clone())
             } else {

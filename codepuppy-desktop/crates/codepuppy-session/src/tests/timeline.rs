@@ -620,3 +620,39 @@ fn written_in_strips_attached_review_comments_block() {
     assert_eq!(timeline.written_in(&mid("msg_u0")).as_deref(), Some("看下这两处"));
     assert_eq!(timeline.written_in(&mid("msg_u1")).as_deref(), Some(""));
 }
+
+/// A refused submission never changes the tier the chat's queued messages will run in.
+#[test]
+fn submitted_tier_ignores_a_refused_submission() {
+    use codepuppy_contracts::permissions::PermissionTier;
+    use codepuppy_contracts::ports::SequentialIdMint;
+    use codepuppy_contracts::session::{DefiniteSendError, PromptAdmission};
+
+    use super::{ScriptedEngine, definite, dir, key};
+    use crate::prompt::PromptOrigin;
+    use crate::{Command, DraftKey, ReconcileOutcome};
+
+    let (mut sessions, ids) = (SessionService::new(), SequentialIdMint::default());
+    let engine = ScriptedEngine::new(
+        [PromptAdmission::Admitted, definite(DefiniteSendError::Conflict)],
+        ReconcileOutcome::Absent,
+    );
+    let new = key(1, None);
+    sessions.apply(Command::EditDraft { key: new.clone(), text: String::from("first") }).unwrap();
+    let admitted = sessions.submit_prompt(&new, dir(), PromptOrigin::Composer, &engine, &ids).unwrap();
+    let crate::SubmitOutcome::Admitted { session_id: Some(started), .. } = admitted else { panic!("{admitted:?}") };
+    let chat = DraftKey { session: Some(started), ..new };
+    assert_eq!(sessions.snapshot().submitted_tier(&chat), Some(PermissionTier::Auto));
+
+    // User switches the chat to Ask, sends a message that the engine refuses: submitted_tier stays Auto.
+    sessions.apply(Command::SelectTier { key: chat.clone(), tier: PermissionTier::Ask }).unwrap();
+    sessions.apply(Command::EditDraft { key: chat.clone(), text: String::from("refused") }).unwrap();
+    let outcome = sessions.submit_prompt(&chat, dir(), PromptOrigin::Composer, &engine, &ids).unwrap();
+    assert!(matches!(outcome, crate::SubmitOutcome::Rejected { .. }), "{outcome:?}");
+    assert_eq!(sessions.snapshot().tier(&chat), Some(PermissionTier::Ask));
+    assert_eq!(
+        sessions.snapshot().submitted_tier(&chat),
+        Some(PermissionTier::Auto),
+        "a refused submission must not count as the chat's submitted tier"
+    );
+}

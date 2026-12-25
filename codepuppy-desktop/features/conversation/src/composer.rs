@@ -239,6 +239,9 @@ fn send(props: &ViewProps) -> SendButton {
 fn queue(props: &ViewProps, catalog: &I18nCatalog) -> Option<Node> {
     let rows = props.queued.iter().enumerate().map(|(index, queued)| {
         let mut notes = Vec::new();
+        if queued.is_on_its_way {
+            notes.push(catalog.text(Message::ConversationWaitsToGo).to_owned());
+        }
         if queued.comments > 0 && !queued.text.trim().is_empty() {
             notes.push(catalog.filled(Message::ConversationComments, &queued.comments.to_string()));
         }
@@ -254,9 +257,13 @@ fn queue(props: &ViewProps, catalog: &I18nCatalog) -> Option<Node> {
         if !notes.is_empty() {
             row = row.note(notes.join(" · "));
         }
-        let now = MenuItem::new(Message::ConversationQueuedNow).icon(IconName::Send).press((QUEUE, index * 2));
-        let remove = MenuItem::new(Message::ConversationQueuedRemove).icon(IconName::Trash).danger();
-        row.items(vec![now]).removes(remove.press((QUEUE, index * 2 + 1)))
+        if queued.is_on_its_way {
+            row
+        } else {
+            let now = MenuItem::new(Message::ConversationQueuedNow).icon(IconName::Send).press((QUEUE, index * 2));
+            let remove = MenuItem::new(Message::ConversationQueuedRemove).icon(IconName::Trash).danger();
+            row.items(vec![now]).removes(remove.press((QUEUE, index * 2 + 1)))
+        }
     });
     let rows: Vec<QueuedInput> = rows.collect();
     let bar = |rows| QueuedInputsBar::new(QUEUE, Message::ConversationQueuedLabel, rows).clear(CLEAR_QUEUE_COMMAND);

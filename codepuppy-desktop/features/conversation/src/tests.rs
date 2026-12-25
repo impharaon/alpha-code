@@ -145,7 +145,14 @@ fn answered() -> Vec<TimelineRowView> {
 }
 
 fn queued(id: &str, words: &str, delivery: PromptDelivery) -> QueuedPromptView {
-    QueuedPromptView { id: InboxItemId::new(id).unwrap(), text: text(words), delivery, comments: 0, tier: None }
+    QueuedPromptView {
+        id: InboxItemId::new(id).unwrap(),
+        text: text(words),
+        delivery,
+        comments: 0,
+        tier: None,
+        is_on_its_way: false,
+    }
 }
 
 /// A turn that runs a command only after the user allows it, while more is typed and waits.

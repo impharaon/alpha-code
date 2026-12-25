@@ -27,7 +27,7 @@ pub enum Place {
     Tools,
     /// The lower right corner: what became of something the user does not see on the page.
     Notices,
-    /// Bottom center over any non-conversation page: the waiting approval of this window's chat.
+    /// Bottom center over any non-conversation page: the waiting approval of this window's project.
     Approval,
     /// Above everything, until it is answered.
     Dialog,

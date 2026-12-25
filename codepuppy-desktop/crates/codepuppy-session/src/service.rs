@@ -885,7 +885,8 @@ impl SessionService {
     ) -> Option<EngineControl> {
         let session = key.session.as_ref().filter(|session| !self.snapshot.moving.contains_key(session))?;
         let chat = self.snapshot.timeline(session)?;
-        let (text, files) = (chat.written_in(message)?, chat.sent_with(message));
+        let (text, edited_comments) = chat.written_and_comments_in(message)?;
+        let files = chat.sent_with(message);
         let named = files.iter().filter_map(|file| Some((file.url.as_str(), file.filename.as_deref()?)));
         let mentions = files_named_in(&text, named, &address);
         let is_mentioned = |url: &str| {
@@ -895,7 +896,10 @@ impl SessionService {
         let attachments = beside.filter_map(|file| attached_again(file, &address)).collect();
         let said = Draft { text, attachments, mentions, ..Draft::default() };
         let edited = Some((said, self.snapshot.drafts.get(key).cloned().unwrap_or_default()));
-        self.snapshot.moving.insert(session.clone(), MovingChat { key: key.clone(), edited });
+        let before_comments = self.snapshot.comments_of(key).to_vec();
+        self.snapshot
+            .moving
+            .insert(session.clone(), MovingChat { key: key.clone(), edited, edited_comments, before_comments });
         Some(EngineControl::Revert { session: session.clone(), message: message.clone() })
     }
 
@@ -904,7 +908,10 @@ impl SessionService {
     pub fn undo_edit(&mut self, key: &DraftKey) -> Option<EngineControl> {
         let session = key.session.as_ref().filter(|session| !self.snapshot.moving.contains_key(session))?;
         self.snapshot.timeline(session)?.checkpoint()?;
-        self.snapshot.moving.insert(session.clone(), MovingChat { key: key.clone(), edited: None });
+        self.snapshot.moving.insert(
+            session.clone(),
+            MovingChat { key: key.clone(), edited: None, edited_comments: Vec::new(), before_comments: Vec::new() },
+        );
         self.set_undone(session, true);
         Some(EngineControl::Unrevert { session: session.clone() })
     }
@@ -913,7 +920,10 @@ impl SessionService {
     /// is edited. A chat that was not taken back leaves both as they are, and so does one whose user typed or
     /// attached something since: the message can be edited again.
     fn checkpoint_answered(&mut self, session: &SessionId, result: Result<(), ControlFailure>) {
-        let Some(MovingChat { key, edited }) = self.snapshot.moving.remove(session) else { return };
+        let Some(MovingChat { key, edited, edited_comments, before_comments }) = self.snapshot.moving.remove(session)
+        else {
+            return;
+        };
         let Some((edited, before)) = edited else {
             match result {
                 Ok(()) => self.edits_undone(session),
@@ -924,21 +934,37 @@ impl SessionService {
             return;
         };
         let now = self.snapshot.drafts.get(&key).cloned().unwrap_or_default();
-        if result.is_err() || (&now.text, &now.attachments) != (&before.text, &before.attachments) {
+        let now_comments = self.snapshot.comments_of(&key).to_vec();
+        if result.is_err()
+            || (&now.text, &now.attachments) != (&before.text, &before.attachments)
+            || now_comments != before_comments
+        {
             return;
         }
-        let draft = match self.snapshot.aside.remove(&key) {
-            Some(aside) if aside.is_untouched(&now) => aside.draft,
+        let (draft, comments) = match self.snapshot.aside.remove(&key) {
+            Some(aside) if aside.is_untouched(&now, &now_comments) => (aside.draft, aside.comments),
             // What was made of the last message that was edited is unsent as well.
-            Some(Aside { draft: Draft { text, attachments, mentions, .. }, .. }) => {
+            Some(Aside { draft: Draft { text, attachments, mentions, .. }, mut comments, .. }) => {
                 let mut both = now;
                 both.put_before(&text, attachments, mentions);
-                both
+                for comment in now_comments {
+                    if !comments.iter().any(|kept| kept.id == comment.id) {
+                        comments.push(comment);
+                    }
+                }
+                (both, comments)
             }
-            None => now,
+            None => (now, now_comments),
         };
+        self.snapshot.clear_comments(&key);
+        for crate::comments::RestoredComment { line, note } in edited_comments {
+            self.comment(&key, line, note);
+        }
+        let placed_comments = self.snapshot.comments_of(&key).to_vec();
         let Draft { text, attachments, mentions, .. } = edited.clone();
-        self.snapshot.aside.insert(key.clone(), Aside { draft, edited, is_undone: false });
+        self.snapshot
+            .aside
+            .insert(key.clone(), Aside { draft, comments, edited, edited_comments: placed_comments, is_undone: false });
         self.edit_draft(key.clone(), |draft| {
             (draft.text, draft.attachments, draft.mentions) = (text, attachments, mentions);
         });
@@ -952,7 +978,12 @@ impl SessionService {
         let of_session = |key: &&DraftKey| key.session.as_ref() == Some(session);
         let keys: Vec<DraftKey> = self.snapshot.aside.keys().filter(of_session).cloned().collect();
         for key in keys {
-            let edited = self.snapshot.aside.get(&key).map(|aside| aside.edited.clone()).unwrap_or_default();
+            let (edited, edited_comments) = self
+                .snapshot
+                .aside
+                .get(&key)
+                .map(|aside| (aside.edited.clone(), aside.edited_comments.clone()))
+                .unwrap_or_default();
             self.edit_draft(key.clone(), |now| {
                 if now.text == edited.text {
                     now.text.clear();
@@ -960,6 +991,11 @@ impl SessionService {
                     now.attachments.retain(|file| !edited.attachments.contains(file));
                 }
             });
+            if !edited_comments.is_empty() {
+                self.snapshot.change_comments(&key, |now| {
+                    now.retain(|comment| !edited_comments.iter().any(|restored| restored.is_same_revision(comment)));
+                });
+            }
             self.end_edit(&key);
         }
     }
@@ -972,11 +1008,19 @@ impl SessionService {
 
     /// Puts what was in the composer of `key` before the edit there again, before what was written since.
     fn end_edit(&mut self, key: &DraftKey) {
-        let Some(Aside { draft: Draft { text, attachments, mentions, .. }, .. }) = self.snapshot.aside.remove(key)
+        let Some(Aside { draft: Draft { text, attachments, mentions, .. }, comments, .. }) =
+            self.snapshot.aside.remove(key)
         else {
             return;
         };
         self.edit_draft(key.clone(), |now| now.put_before(&text, attachments, mentions));
+        if !comments.is_empty() {
+            self.snapshot.change_comments(key, |now| {
+                let is_there = |old: &&crate::ReviewComment| now.iter().any(|comment| comment.id == old.id);
+                let back: Vec<_> = comments.iter().filter(|old| !is_there(old)).cloned().collect();
+                now.splice(..0, back);
+            });
+        }
     }
 
     /// The user took an edit back and nobody heard what became of it: the chat `session` says it.

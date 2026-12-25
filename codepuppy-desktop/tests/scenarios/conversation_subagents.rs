@@ -264,12 +264,14 @@ fn two_subagents_that_ask_at_once_are_answered_one_after_the_other() {
     };
     let first = file_of(&run.rt);
     let mut beside = run.window_in(Some(session.clone()));
-    let elsewhere = run.window_in(None);
+    let mut elsewhere = run.window_in(None);
     until_within(&mut beside, ENGINE_PATIENCE, "the same card", |rt| asked(rt).contains(first));
-    assert_eq!((asked(&elsewhere).trim(), helpers(&elsewhere).as_str()), ("", ""), "another chat has nothing of it");
+    // Another chat in the same project shows the waiting approval (naming the chat/subagent), not the subagent list.
+    until_within(&mut elsewhere, ENGINE_PATIENCE, "project-wide card", |rt| asked(rt).contains(first));
+    assert_eq!(helpers(&elsewhere).as_str(), "", "another chat has none of its subagents");
 
     run.host.open_chat_session(id_of(&run.rt), None).unwrap();
-    run.wait("the other chat", |rt| asked(rt).trim().is_empty());
+    run.wait("still visible in another chat of the same project", |rt| asked(rt).contains(first));
     run.host.open_chat_session(id_of(&run.rt), Some(session)).unwrap();
     run.wait("the chat of before", |rt| asked(rt).contains(first));
 

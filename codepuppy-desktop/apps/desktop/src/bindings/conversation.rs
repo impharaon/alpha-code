@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 
 use codepuppy_contracts::entities::{
-    CanonicalDirectory, CanonicalToolId, MessageId, PartId, SessionId, ToolLocation, ToolOrigin,
+    CanonicalDirectory, CanonicalToolId, InboxItemId, MessageId, PartId, SessionId, ToolLocation, ToolOrigin,
 };
 use codepuppy_contracts::models::{EngineModelRef, SelectedInvalidReason};
 use codepuppy_contracts::permissions::PermissionTier;
@@ -30,7 +30,7 @@ use codepuppy_session::tool_display::{
     MAX_TOOL_TITLE_CHARS, ToolCallStatus, ToolDisplaySnapshotV1, ToolProvenance, sanitize,
 };
 use codepuppy_session::{
-    AttachmentRef, Draft, DraftKey, Elicitation, ElicitationState, Helper, OnItsWay, ScrollAnchor,
+    AttachmentRef, Draft, DraftKey, Elicitation, ElicitationState, Helper, OnItsWay, OnItsWayPlace, ScrollAnchor,
     Snapshot as SessionSnapshot, TranscriptPrefetchState, ViewportKey,
 };
 use codepuppy_ui::components::{ChatStatus, OfferIcon, OfferLook};
@@ -47,7 +47,7 @@ use feature_conversation::{
 };
 use feature_models::ByokProviderRow;
 
-use crate::application::approval_desk::PendingApproval;
+use crate::application::approval_desk::{ApprovalAsker, PendingApproval};
 use crate::bindings::models as models_binding;
 
 /// The segments of the canonical id of a tool, as they were before `canonicalToolIdentity` of
@@ -652,10 +652,23 @@ pub fn approval_view(
     asked: &PendingApproval,
     catalog: &I18nCatalog,
 ) -> (InlineApprovalView, ApprovalSubjectView) {
-    let source = chat.and_then(|chat| {
-        let helper = session.helper(&asked.session).filter(|_| asked.session != *chat)?;
-        Some(helper_name(helper, catalog))
-    });
+    let source = if asked.asker == ApprovalAsker::Egress || chat == Some(&asked.session) {
+        None
+    } else if let Some(helper) = session.helper(&asked.session) {
+        let label = helper_name(helper, catalog);
+        let owner = session.chat_of(&asked.session);
+        if chat == Some(owner) {
+            Some(label)
+        } else {
+            let chat_title = session.chat_name(owner).filter(|title| !title.trim().is_empty());
+            Some(match chat_title {
+                Some(title) => format!("{title} · {label}"),
+                None => label,
+            })
+        }
+    } else {
+        session.chat_name(&asked.session).filter(|title| !title.trim().is_empty())
+    };
     let card = InlineApprovalView {
         title: asked.title.clone(),
         scope_detail: String::new(),
@@ -696,20 +709,34 @@ pub fn props(session: &SessionSnapshot, key: Option<&DraftKey>, preedit: Option<
     let admitted = id.as_ref().and_then(|id| session.admitted.get(id)?.last());
     let sent = key.and_then(|key| session.latest_submission(key));
     let on_its_way = key.map(|key| session.on_its_way(key)).unwrap_or_default();
-    let engine_runs = timeline.is_some_and(SessionTimeline::is_at_work);
-    let newest = (!engine_runs).then(|| on_its_way.last().map(|sent| sent.message)).flatten();
-    let newest = newest.or(sent.map(|record| &record.submission.message_id)).or(admitted);
+    let newest = on_its_way
+        .iter()
+        .rev()
+        .find(|sent| sent.place == OnItsWayPlace::InChat)
+        .map(|sent| sent.message)
+        .or(sent.map(|record| &record.submission.message_id))
+        .or(admitted);
     props.newest = newest.map(ToString::to_string);
-    let runs_in = key.and_then(|key| {
-        session
-            .latest_submission(key)
-            .filter(|record| !matches!(record.state, SessionSubmission::Rejected { .. }))
-            .and_then(|record| record.submission.tier)
-            .or_else(|| session.submitted_tier(key))
-    });
+    let runs_in = key.and_then(|key| session.submitted_tier(key));
     let queued_tier = runs_in.filter(|runs| Some(*runs) != props.tier);
-    if !engine_runs {
-        props.sending = on_its_way.into_iter().map(sending).collect();
+    let mut on_its_way_queued = Vec::new();
+    for item in on_its_way {
+        match item.place {
+            OnItsWayPlace::InChat => props.sending.push(sending(item)),
+            OnItsWayPlace::InQueue => {
+                let (said, comments) = codepuppy_session::said(&item.said.text);
+                if let Ok(id) = InboxItemId::new(item.message.as_str()) {
+                    on_its_way_queued.push(QueuedPromptView {
+                        id,
+                        text: said.to_owned(),
+                        delivery: item.delivery,
+                        comments: comments.len().max(item.comments),
+                        tier: item.tier.or(runs_in).filter(|runs| Some(*runs) != props.tier),
+                        is_on_its_way: true,
+                    });
+                }
+            }
+        }
     }
     if let Some(timeline) = timeline {
         props.execution = match timeline.status() {
@@ -737,6 +764,7 @@ pub fn props(session: &SessionSnapshot, key: Option<&DraftKey>, preedit: Option<
                     delivery: queued.delivery,
                     comments: comments.len(),
                     tier: queued_tier,
+                    is_on_its_way: false,
                 }
             })
             .collect();
@@ -751,6 +779,7 @@ pub fn props(session: &SessionSnapshot, key: Option<&DraftKey>, preedit: Option<
             }
         }
     }
+    props.queued.extend(on_its_way_queued);
     // What a message calls is at work before the engine says anything of a turn. What was written since goes out
     // after it.
     if let Some(key) = key
@@ -809,7 +838,7 @@ fn files_of(draft: &Draft, status: impl Fn(&str) -> ChipStatus) -> Vec<Attachmen
     draft.attachments.iter().map(file).collect()
 }
 
-fn sending(OnItsWay { message, said, waits }: OnItsWay<'_>) -> SendingView {
+fn sending(OnItsWay { message, said, waits, .. }: OnItsWay<'_>) -> SendingView {
     let (text, _) = codepuppy_session::said(&said.text);
     SendingView {
         message: message.clone(),

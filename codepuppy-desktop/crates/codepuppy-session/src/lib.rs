@@ -49,7 +49,7 @@ pub use media_prefetch::{
     AttachmentClass, MAX_ATTACHMENT_BYTES, MediaKind, MediaPrefetchCoordinator, PrefetchEffect, PrefetchKey,
     TranscriptBinding, TranscriptPrefetchState, classify_attachment,
 };
-pub use on_its_way::{OnItsWay, send_what_did_not_arrive};
+pub use on_its_way::{OnItsWay, OnItsWayPlace, send_what_did_not_arrive};
 pub use projects::{ChatAge, ChatDay, ChatListing, ListedProject, ProjectChat, ProjectEntry, Projects};
 pub use prompt::{PromptInput, PromptOrigin, prepare_submission};
 pub use recovery::{PromptRecoveryAction, ambiguous_recovery, definite_recovery};
@@ -220,6 +220,10 @@ pub struct MovingChat {
     /// What takes the place of that draft once the engine did it, which is what the message said and took along, and
     /// the draft it is meant to take the place of. `None` leaves the draft.
     pub edited: Option<(Draft, Draft)>,
+    /// Review comments restored from the edited message.
+    pub(crate) edited_comments: Vec<comments::RestoredComment>,
+    /// Review comments that were over the composer when the edit was requested.
+    pub(crate) before_comments: Vec<ReviewComment>,
 }
 
 /// Immutable view published to windows.
@@ -330,10 +334,20 @@ impl Snapshot {
         self.chosen_tiers.get(key).copied().or_else(|| self.submitted_tier(key))
     }
 
-    /// The permission tier the last prompt of `key` went out in, whatever was chosen for the next one since.
+    /// The permission tier the last non-refused prompt of `key` went out in, whatever was chosen for the next one
+    /// since. A prompt that the engine definitely refused does not count.
     pub fn submitted_tier(&self, key: &DraftKey) -> Option<PermissionTier> {
-        if let Some(agent) = self.latest_submission(key).and_then(|record| record.submission.agent.as_deref()) {
-            return Some(PermissionTier::from_agent_name(Some(agent)));
+        let is_active = |record: &&SubmissionRecord| !matches!(record.state, SubmissionState::Rejected { .. });
+        let sent = self
+            .latest_submission(key)
+            .filter(is_active)
+            .or_else(|| self.submissions.values().rev().find(|record| &record.key == key && is_active(record)));
+        if let Some(tier) = sent.and_then(|record| {
+            record.submission.tier.or_else(|| {
+                record.submission.agent.as_deref().map(|agent| PermissionTier::from_agent_name(Some(agent)))
+            })
+        }) {
+            return Some(tier);
         }
         match &key.session {
             None => Some(PermissionTier::Auto),

@@ -117,11 +117,12 @@ fn what_does_not_arrive_is_in_the_composer_before_what_was_typed_since() {
 /// does whatever has the turn that runs or another message before it.
 #[test]
 fn what_is_on_its_way_stands_in_the_chat_until_the_engine_reports_it() {
+    use crate::OnItsWayPlace;
     let shows = |sessions: &SessionService, chat: &DraftKey| {
         let sent = sessions.snapshot().on_its_way(chat).into_iter();
-        sent.map(|sent| (sent.said.text.clone(), sent.waits)).collect::<Vec<_>>()
+        sent.map(|sent| (sent.said.text.clone(), sent.place, sent.waits)).collect::<Vec<_>>()
     };
-    let of = |text: &str, waits| (text.to_owned(), waits);
+    let of = |text: &str, place, waits| (text.to_owned(), place, waits);
     let ids = SequentialIdMint::default();
     let (mut sessions, chat) = (SessionService::new(), key(1, Some("ses_1")));
     let send = |sessions: &mut SessionService, text| {
@@ -129,23 +130,30 @@ fn what_is_on_its_way_stands_in_the_chat_until_the_engine_reports_it() {
         press(sessions, &chat, &ids)
     };
     let first = send(&mut sessions, "one");
-    assert_eq!(shows(&sessions, &chat), [of("one", true)], "no engine has it");
+    assert_eq!(shows(&sessions, &chat), [of("one", OnItsWayPlace::InChat, true)], "no engine has it");
     let message = first.submission().message_id.clone();
     sessions.begin_prompt_submission(first);
-    assert_eq!(shows(&sessions, &chat), [of("one", false)]);
+    assert_eq!(shows(&sessions, &chat), [of("one", OnItsWayPlace::InChat, false)]);
     let second = send(&mut sessions, "two");
     let later = second.submission().message_id.clone();
     sessions.begin_prompt_submission(second);
-    assert_eq!(shows(&sessions, &chat), [of("one", false), of("two", true)]);
+    assert_eq!(
+        shows(&sessions, &chat),
+        [of("one", OnItsWayPlace::InChat, false), of("two", OnItsWayPlace::InChat, true)]
+    );
 
     let heard = |sessions: &mut SessionService, seq, event| {
         sessions.apply_live_event(session("ses_1"), live(1, seq, event));
     };
     let echo = TimelineEvent::MessageStarted { message_id: message, role: MessageRole::User, turn_id: None };
     heard(&mut sessions, 1, echo);
-    assert_eq!(shows(&sessions, &chat), [of("two", false)]);
+    assert_eq!(shows(&sessions, &chat), [of("two", OnItsWayPlace::InChat, false)]);
     heard(&mut sessions, 2, TimelineEvent::ExecutionStarted { turn_id: None });
-    assert_eq!(shows(&sessions, &chat), [of("two", true)], "the turn that runs comes before it");
+    assert_eq!(
+        shows(&sessions, &chat),
+        [of("two", OnItsWayPlace::InQueue, true)],
+        "the turn that runs puts it in the queue"
+    );
     let queued = QueuedPrompt {
         id: InboxItemId::new(later.as_str()).unwrap(),
         text: String::from("two"),
@@ -158,11 +166,19 @@ fn what_is_on_its_way_stands_in_the_chat_until_the_engine_reports_it() {
     let mut sessions = SessionService::new();
     let command = send(&mut sessions, "/deploy now");
     sessions.begin_prompt_submission(command);
-    assert_eq!(shows(&sessions, &chat), [of("/deploy now", false)]);
+    assert_eq!(shows(&sessions, &chat), [of("/deploy now", OnItsWayPlace::InChat, false)]);
+    let _behind = send(&mut sessions, "behind call");
+    assert_eq!(
+        shows(&sessions, &chat),
+        [of("/deploy now", OnItsWayPlace::InChat, false), of("behind call", OnItsWayPlace::InQueue, true)],
+        "a follow-up behind a running slash call waits in the queue"
+    );
     heard(&mut sessions, 1, TimelineEvent::ExecutionStarted { turn_id: None });
-    assert_eq!(shows(&sessions, &chat), [], "the turn that runs is its own");
-    let _next = send(&mut sessions, "then this");
-    assert_eq!(shows(&sessions, &chat), [of("then this", true)]);
+    assert_eq!(
+        shows(&sessions, &chat),
+        [of("behind call", OnItsWayPlace::InQueue, true)],
+        "the turn that runs is the command's own; what waits behind it stays in the queue"
+    );
 }
 
 /// Adding, taking away and replacing are what a page asks of a draft; nobody else writes its text.

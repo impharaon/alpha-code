@@ -64,6 +64,20 @@ fn apply_windows_owner_only(path: &Path) -> io::Result<()> {
     if status.success() { Ok(()) } else { Err(io::Error::from(io::ErrorKind::PermissionDenied)) }
 }
 
+/// Has the files `one` and `other` of one volume change places in one step, so that whoever takes one's place holds
+/// what it had until then. Not every file system can.
+pub fn exchange(one: &Path, other: &Path) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        rune_update::tx::macos::renamex_swap(one, other)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (one, other);
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+}
+
 /// Makes a completed rename inside `directory` durable.
 pub fn sync_directory(directory: &Path) -> io::Result<()> {
     #[cfg(unix)]
@@ -128,6 +142,14 @@ mod tests {
         }
         sync_directory(&dir).unwrap();
         drop(file);
+        if cfg!(target_os = "macos") {
+            let other = dir.join("other.tmp");
+            assert_eq!(exchange(&path, &other).unwrap_err().kind(), io::ErrorKind::NotFound);
+            std::fs::write(&other, "other").unwrap();
+            exchange(&path, &other).unwrap();
+            let now = [&path, &other].map(|file| std::fs::read_to_string(file).unwrap());
+            assert_eq!(now, ["other", ""], "they have changed places");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

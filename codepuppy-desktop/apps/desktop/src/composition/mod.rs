@@ -84,6 +84,10 @@ impl WriteHardening for PlatformWriteHardening {
     fn sync_directory(&self, directory: &Path) -> io::Result<()> {
         codepuppy_platform::sync_directory(directory)
     }
+
+    fn exchange(&self, one: &Path, other: &Path) -> io::Result<()> {
+        codepuppy_platform::exchange(one, other)
+    }
 }
 
 /// The files and the git of this computer, for the folders that are open.

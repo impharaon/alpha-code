@@ -341,6 +341,8 @@ struct Watched {
     looking: bool,
     /// When it was last asked, and for which account.
     looked: Option<(AccountEpoch, MonotonicInstant)>,
+    /// Nobody is signed in, because what is stored of the sign-in cannot be read.
+    is_sign_in_unreadable: bool,
 }
 
 impl ScheduleWatch {
@@ -622,9 +624,21 @@ impl AutomationHost {
         let (told, questions) = (&self.told, self.questions.as_slice());
         let unattended = UnattendedList { engine, on_demand, demand: SCHEDULED, told, questions };
         let zone = LocalZone::read(clock);
-        self.watch.watched().zone_read = Some(clock.monotonic());
+        let is_sign_in_unreadable = {
+            let mut watched = self.watch.watched();
+            watched.zone_read = Some(clock.monotonic());
+            watched.is_sign_in_unreadable
+        };
         let storage = self.storage.as_ref();
-        let ctx = AutomationContext { engine, unattended: &unattended, storage, ids, clock, zone: &zone };
+        let ctx = AutomationContext {
+            engine,
+            unattended: &unattended,
+            storage,
+            ids,
+            clock,
+            zone: &zone,
+            is_sign_in_unreadable,
+        };
         if zone != self.zone {
             service.moved_to_zone(&ctx);
         }
@@ -960,6 +974,12 @@ impl AutomationView {
     /// Whether the ledger was read, so that what is not in it is not there.
     pub(crate) const fn is_read(&self) -> bool {
         self.is_read
+    }
+
+    /// Whether nobody is signed in because what is stored of the sign-in cannot be read. A run that fails
+    /// meanwhile says so.
+    pub(crate) fn sign_in_is_unreadable(&self, is_unreadable: bool) {
+        self.watch.watched().is_sign_in_unreadable = is_unreadable;
     }
 
     /// Why the system does not start the application when something is due, if it does not.

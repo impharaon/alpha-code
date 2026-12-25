@@ -580,6 +580,7 @@ impl HostCore {
     /// What the automations have to do by themselves. While a clear removes what is stored it stays due.
     fn poll_automations(&mut self, woke: bool) -> bool {
         self.keep_automations_current();
+        self.automation.view.sign_in_is_unreadable(self.account.is_sign_in_unreadable());
         !self.data_clear.is_running()
             && (self.poll_schedule(woke)
                 | self.follow_awaited_jobs()
@@ -966,7 +967,9 @@ mod tests {
     use codepuppy_contracts::entities::{
         ApprovalRequestId, AutomationId, MessageId, PreviewResourceRef, ServerOwner, TurnId, WorkspaceId,
     };
-    use codepuppy_contracts::layout::{BuildChannel, CloudStateFile, DataRoot, DataRootLayout, EngineStorageRoots};
+    use codepuppy_contracts::layout::{
+        BuildChannel, CloudStateFile, DataRoot, DataRootLayout, EngineStorageRoots, LayoutKey,
+    };
     use codepuppy_contracts::models::EngineModelFacts;
     use codepuppy_contracts::ports::{ManualClock, MonotonicInstant, SequentialIdMint};
     use codepuppy_contracts::primitives::AmbiguousCause;
@@ -2352,6 +2355,10 @@ mod tests {
 
     /// Beside a process that waits for a run: the engine ends every turn that runs.
     fn ends_every_turn(world: &World) -> impl Drop + use<> {
+        ends_every_turn_as(world, completed())
+    }
+
+    fn ends_every_turn_as(world: &World, outcome: TurnOutcome) -> impl Drop + use<> {
         struct Ends(Arc<AtomicBool>, Option<std::thread::JoinHandle<()>>);
         impl Drop for Ends {
             fn drop(&mut self) {
@@ -2365,7 +2372,7 @@ mod tests {
             while !stop.load(Ordering::SeqCst) {
                 let mut items = engines.inbox.items.lock().unwrap();
                 for item in items.values_mut().filter(|item| matches!(item, Item::Running)) {
-                    *item = Item::Finished(completed());
+                    *item = Item::Finished(outcome.clone());
                 }
                 drop(items);
                 clock.advance_millis(200);
@@ -2477,6 +2484,41 @@ mod tests {
         let_go.send(()).unwrap();
         drive(&host, "the run", runs_now);
         assert_eq!(world.inbox().counts(), (1, 1, 1));
+    }
+
+    /// A sign-in that cannot be read is no sign-in, and the run that fails for it says so, in the message of the
+    /// system as well.
+    #[test]
+    fn a_run_that_fails_without_a_readable_sign_in_says_so() {
+        let ways = [(&b"{ torn"[..], "没能完成：保存的登录信息读不出来，请重新登录"), (&b""[..], "没能完成")];
+        for (at, (stored, words)) in ways.into_iter().enumerate() {
+            let world = World::new(&format!("woken-signed-out-{at}")).with_hourly();
+            let center = Center::with(NotificationPermission::Allowed);
+            world.clock.advance_millis(HOUR);
+            let host = world.start();
+            if !stored.is_empty() {
+                let root = DataRoot::new(std::env::temp_dir().join(&world.name)).unwrap();
+                let layout = DataRootLayout { channel: BuildChannel::Dev, root };
+                let composition = crate::compose(&layout, &EngineStorageRoots::IsolatedUnderDataRoot).unwrap();
+                let auth = composition.layout.path(LayoutKey::Auth);
+                std::fs::create_dir_all(auth.parent().unwrap()).unwrap();
+                std::fs::write(auth, stored).unwrap();
+            }
+            host.notify_by(center.notices());
+            let ends = ends_every_turn_as(&world, TurnOutcome::Failed);
+            assert_eq!(woken(&world, &host), Woken::Done);
+            drop(ends);
+            assert_eq!(center.shown().iter().map(|told| told.body.as_str()).collect::<Vec<_>>(), [words]);
+            host.shutdown(PATIENCE);
+            drop(host);
+
+            let host = world.start();
+            let (_, mut rt) = open(&host);
+            rest(&host);
+            redraw(&mut rt);
+            assert_eq!(drawn(&mut rt, "automation/run-0-result").as_deref(), Some(words));
+            host.shutdown(PATIENCE);
+        }
     }
 
     const NOT_STARTED: &str = "到点时引擎没有启动，这次没有运行";

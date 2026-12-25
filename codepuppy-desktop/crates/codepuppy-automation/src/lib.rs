@@ -281,6 +281,8 @@ pub struct AutomationContext<'a> {
     pub clock: &'a dyn ClockPort,
     /// The clock on the user's wall, by which times of the day are meant.
     pub zone: &'a LocalZone,
+    /// Nobody is signed in, because what is stored of the sign-in cannot be read.
+    pub is_sign_in_unreadable: bool,
 }
 
 #[cfg(test)]

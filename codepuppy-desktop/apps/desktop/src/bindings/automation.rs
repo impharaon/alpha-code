@@ -764,6 +764,17 @@ fn result_label(run: &RunRecord, locale: Locale) -> Option<String> {
             RunFailureReason::EngineRefused
             | RunFailureReason::NotAdmitted
             | RunFailureReason::TurnFailed
+            | RunFailureReason::Interrupted
+                if run.was_sign_in_unreadable =>
+            {
+                said(
+                    "没能完成：保存的登录信息读不出来，请重新登录",
+                    "It could not be completed: the saved sign-in could not be read. Sign in again",
+                )
+            }
+            RunFailureReason::EngineRefused
+            | RunFailureReason::NotAdmitted
+            | RunFailureReason::TurnFailed
             | RunFailureReason::Interrupted => said("没能完成", "It could not be completed"),
         },
     }

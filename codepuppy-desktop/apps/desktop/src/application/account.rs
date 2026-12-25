@@ -178,6 +178,12 @@ impl AccountScope {
         self.service().and_then(|service| service.snapshot().account.clone())
     }
 
+    /// Whether nobody is signed in because what is stored of the sign-in could not be read.
+    pub(super) fn is_sign_in_unreadable(&self) -> bool {
+        let is_unread = |account: &AccountHost| account.unreadable.contains(&LayoutKey::Auth);
+        self.host.as_ref().is_some_and(is_unread) && self.signed_in().is_none()
+    }
+
     /// The region the next sign-in uses.
     pub(super) fn edition(&self) -> Option<AccountEditionChoice> {
         self.host.as_ref().map(|account| account.edition)

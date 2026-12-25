@@ -370,7 +370,15 @@ impl Harness {
 
     pub fn ctx(&self) -> AutomationContext<'_> {
         let (engine, storage) = (&self.engine, &self.storage);
-        AutomationContext { engine, unattended: engine, storage, ids: &self.ids, clock: &self.clock, zone: &self.zone }
+        AutomationContext {
+            engine,
+            unattended: engine,
+            storage,
+            ids: &self.ids,
+            clock: &self.clock,
+            zone: &self.zone,
+            is_sign_in_unreadable: false,
+        }
     }
 }
 

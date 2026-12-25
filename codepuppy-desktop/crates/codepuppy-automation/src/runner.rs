@@ -335,6 +335,9 @@ pub struct RunRecord {
     /// The first line of what it answered, once it succeeded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+    /// It failed while nobody was signed in, because what is stored of the sign-in could not be read.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub was_sign_in_unreadable: bool,
 }
 
 impl RunRecord {
@@ -804,6 +807,7 @@ impl AutomationService {
                 updated_at: at,
                 cloud_jobs: Vec::new(),
                 summary: None,
+                was_sign_in_unreadable: false,
             });
         }
         if unstarted.is_empty() {
@@ -851,6 +855,7 @@ impl AutomationService {
             updated_at: now,
             cloud_jobs: Vec::new(),
             summary: None,
+            was_sign_in_unreadable: false,
         };
         let phase = if run.phase == RunPhase::PendingStage {
             self.start(run, ctx)?
@@ -1299,6 +1304,7 @@ impl AutomationService {
         let now = ctx.clock.now_utc();
         let Some(run) = self.document.runs.iter_mut().find(|run| &run.run_id == run_id) else { return };
         run.phase = phase;
+        run.was_sign_in_unreadable = ctx.is_sign_in_unreadable && matches!(run.phase, RunPhase::Failed { .. });
         run.updated_at = now;
         let ended = run.phase.is_terminal();
         if let RunPhase::Succeeded { report } = &run.phase {
